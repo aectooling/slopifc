@@ -9,7 +9,7 @@ description: >
   queries, exact Rhino Breps & analytics, immutable edits, parametric BIM
   authoring, Rhino geometry export, preview by data and tracked baking with
   IFC identity, layers and UserText. Requires Rhino 8.21+ running .NET 8.
-url: https://github.com/aectooling/slopifc-public
+url: https://github.com/aectooling/slopifc
 keywords:
   - IFC
   - BIM

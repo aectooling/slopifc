@@ -19,7 +19,7 @@ export const ENGINES: Record<EngineId, EngineMeta> = {
     id: 'slopifc',
     label: 'slopifc',
     pkg: '@aectooling/slopifc-wasm',
-    href: 'https://github.com/aectooling/slopifc-public',
+    href: 'https://github.com/aectooling/slopifc',
     blurb:
       'Zig IFC parser, editor, author and STEP writer compiled to wasm32-freestanding.',
     accent: 'border-ink bg-ink text-surface',

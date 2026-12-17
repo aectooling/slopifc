@@ -617,7 +617,7 @@ bypass semantic extraction. A session keeps up to two prepared geometry
 snapshots for active Geometry components within a 128 MiB target, LRU evicted;
 a larger snapshot stays alone until another is prepared or its last consumer
 leaves. Select fewer elements before querying large property sets. See
-[WP1 measurements](https://github.com/aectooling/slopifc-public/blob/main/docs/benchmarks/grasshopper-wp1/README.md).
+[WP1 measurements](https://github.com/aectooling/slopifc/blob/main/docs/benchmarks/grasshopper-wp1/README.md).
 
 Geometry uses best-effort preparation: valid siblings remain available when
 some products/items cannot be converted. **Summary** reports omitted, partial and

@@ -28,10 +28,10 @@ numpy = ["numpy>=1.24"]
 dev = ["pytest>=8.0", "numpy>=1.24"]
 
 [project.urls]
-Homepage = "https://github.com/aectooling/slopifc-public"
-Documentation = "https://github.com/aectooling/slopifc-public/blob/main/docs/python.md"
-Repository = "https://github.com/aectooling/slopifc-public"
-Issues = "https://github.com/aectooling/slopifc-public/issues"
+Homepage = "https://github.com/aectooling/slopifc"
+Documentation = "https://github.com/aectooling/slopifc/blob/main/docs/python.md"
+Repository = "https://github.com/aectooling/slopifc"
+Issues = "https://github.com/aectooling/slopifc/issues"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/slopifc"]

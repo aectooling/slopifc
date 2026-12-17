@@ -117,7 +117,7 @@ Limitations, performance techniques, and repository layout live in
 ## Contributing
 
 Open a PR. The repo is hosted at
-[aectooling/slopifc-public](https://github.com/aectooling/slopifc-public).
+[aectooling/slopifc](https://github.com/aectooling/slopifc).
 
 Enable the local pre-commit hook once
 per clone with `git config core.hooksPath .githooks`; it runs the plugin checks

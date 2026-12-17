@@ -14,7 +14,7 @@ node bench/wasm-session-perf.mjs /path/to/model_1_arc.ifc [package-dist-director
 The script accepts the main checkout's materialized file or an existing LFS
 object path directly. It does not materialize or copy dataset files. To compare
 revisions, retain each revision's built package directory and pass it as the
-second argument. Recorded raw runs: [wasm-session-perf-results.json (raw data in git history, 36f882c)](https://github.com/aectooling/slopifc-public/blob/36f882c9ada0e609ec8309c3a59053c03d65630a/bench/wasm-session-perf-results.json).
+second argument. Recorded raw runs: `wasm-session-perf-results.json` (historical data, not included in this repository).
 Results are JSON lines, including hashes and all seven transfer
 samples. Timed operations exclude hashing and payload setup.
 
@@ -72,7 +72,7 @@ Repeat checks on the rebased branch:
   for cold georeferencing; the latest times were 88 ms and 43 ms respectively.
 
 Raw repeat benchmark data is appended under reviewRound1 in
-[wasm-session-perf-results.json (raw data in git history, 36f882c)](https://github.com/aectooling/slopifc-public/blob/36f882c9ada0e609ec8309c3a59053c03d65630a/bench/wasm-session-perf-results.json).
+`wasm-session-perf-results.json` (historical data, not included in this repository).
 
 ## Initial results (before review corrections)
 

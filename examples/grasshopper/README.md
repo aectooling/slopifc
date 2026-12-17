@@ -19,7 +19,7 @@ For SlopIfc **0.1.0-beta.1**, Rhino **8.21+ / .NET 8**. Install the prerelease
 
 Every definition has numbered groups and scribbles. **Path is blank on purpose**.
 Right-click **Open IFC → Choose IFC file…** and select your file, or the packaged
-`misc/planar-opening.ifc`. In this repository choose [demo.ifc.txt](https://github.com/aectooling/slopifc-public/blob/main/examples/grasshopper/demo.ifc.txt)
+`misc/planar-opening.ifc`. In this repository choose [demo.ifc.txt](https://github.com/aectooling/slopifc/blob/main/examples/grasshopper/demo.ifc.txt)
 using **All files**. The Yak package puts these definitions beside the sample in
 `misc`, with this guide named `EXAMPLES.md`. Nothing uses a saved absolute path.
 
@@ -43,7 +43,7 @@ coverage, including skipped/partial products.
 The former view-everything, inspect-properties and walls examples are folded
 into explore-model/design-context; filter-walls is replaced by the QA workflow.
 The tutorial and complete contracts are in the
-[plugin README](https://github.com/aectooling/slopifc-public/blob/main/packages/dotnet/SlopIfc.Grasshopper/README.md).
+[plugin README](https://github.com/aectooling/slopifc/blob/main/packages/dotnet/SlopIfc.Grasshopper/README.md).
 
 From the repo root, regenerate and check the saved definitions in a licensed
 headless Rhino host:

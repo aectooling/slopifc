@@ -176,7 +176,7 @@ export default function App() {
       <header className="fade-up max-w-3xl">
         <div className="mb-4 flex flex-wrap items-center gap-2.5">
           <a
-            href="https://github.com/aectooling/slopifc-public"
+            href="https://github.com/aectooling/slopifc"
             target="_blank"
             rel="noreferrer"
             className="inline-flex items-center gap-2 border-2 border-ink bg-ink px-2.5 py-1 font-mono text-[11px] font-bold text-surface transition-colors hover:bg-transparent hover:text-ink"
@@ -444,7 +444,7 @@ export default function App() {
         <p>
           Part of the{' '}
           <a
-            href="https://github.com/aectooling/slopifc-public"
+            href="https://github.com/aectooling/slopifc"
             target="_blank"
             rel="noreferrer"
             className="text-ink font-bold underline-offset-2 transition-colors hover:underline"
