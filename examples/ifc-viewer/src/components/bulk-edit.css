@@ -1,0 +1,27 @@
+.bulk-note { color:var(--color-mute); font: var(--type-body); }
+.bulk-note { margin:8px 0; }
+.bulk-edit-field::placeholder { color:var(--color-faint); }
+.template-picker { width:100%; margin:4px 0 10px; }
+.template-rows { display:grid; gap:8px; }
+.template-row { border:1px solid var(--color-rule); padding:8px; }
+.template-row-controls { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr) 24px; gap:6px; }
+.template-row .template-value { display:block; width:100%; margin-top:6px; }
+.template-row-error { margin:6px 0 0; font: var(--type-body); }
+.template-paste { width:100%; min-height:68px; resize:vertical; margin:4px 0 6px; }
+.template-coverage { font: var(--type-body); color:var(--color-mute); }
+
+.template-row:has(> label) { display:grid; grid-template-columns:minmax(0,40%) minmax(0,1fr); align-items:center; gap:6px; padding:6px; }
+.template-row > label { font: var(--type-strong); overflow-wrap:anywhere; }
+.template-row:has(> label) .template-value { margin-top:0; }
+.template-row .inline-type, .template-row .unit, .bulk-scope-users .scope-user-list small { font-size: 12px; }
+.template-row .template-row-error { grid-column:1/-1; }
+.bulk-scope-users .scope-user-list { position:static; }
+
+.template-row:not(:has(> label)) { display:grid; grid-template-columns:minmax(0,1fr) 82px minmax(0,1fr) 20px; gap:5px; align-items:center; }
+.template-row-controls { display:contents; }
+.template-row:not(:has(> label)) .template-value { margin-top:0; }
+
+
+/* The shell must remain a flex container: width:0 is only valid on its flexing control. */
+.template-row .value-shell.template-value { display:flex; }
+.template-row .value-shell > .edit-field.template-value { display:block; flex:1 1 0%; width:0; min-width:0; margin:0; }

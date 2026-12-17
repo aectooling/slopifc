@@ -1,0 +1,115 @@
+const std = @import("std");
+pub const types = @import("types.zig");
+pub const exclusions = @import("exclusions.zig");
+pub const report = @import("report.zig");
+const narrow = @import("narrow.zig");
+const Tree = @import("bvh.zig").Tree;
+const Box = types.Box;
+pub const Scene = struct { meshes: []const types.Mesh, products: []const types.Product, excluded: exclusions.Index };
+pub const Result = struct { rows: []report.Finding, partial: bool, work: u64 };
+const ElementKey = struct { ma: u32, mb: u32, a: u64, b: u64 };
+noinline fn shape(s: Scene, p: types.Product, origin: types.V, trees: []?Tree, arena: std.mem.Allocator, c: *types.Control) !narrow.Shape {
+    const mesh = s.meshes[p.geometry];
+    const n = mesh.indices.len / 3;
+    if (n >= 16 and trees[p.geometry] == null) {
+        const boxes = try arena.alloc(Box, n);
+        for (boxes, 0..) |*b, i| {
+            try c.tick();
+            b.* = Box.triangle(mesh.triangle(@intCast(i)));
+        }
+        trees[p.geometry] = try Tree.build(arena, boxes, c);
+    }
+    var matrix = p.matrix;
+    matrix.offset += p.origin - origin;
+    return .{ .mesh = mesh, .m = matrix, .tree = trees[p.geometry], .flipped = matrix.determinant() < 0 };
+}
+// Allocators are job-owned. Scratch dies on return. The result and its UUIDs
+// live in the caller's result arena.
+pub noinline fn run(result: std.mem.Allocator, scratch: std.mem.Allocator, s: Scene, c: *types.Control) !Result {
+    var arena = std.heap.ArenaAllocator.init(scratch);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var rows: std.ArrayList(report.Finding) = .empty;
+    var seen: std.AutoHashMapUnmanaged(ElementKey, usize) = .{};
+    const trees = try alloc.alloc(?Tree, s.meshes.len);
+    @memset(trees, null);
+    const boxes = try alloc.alloc(Box, s.products.len);
+    var origin: types.V = @splat(types.inf);
+    for (s.products) |p| origin = @min(origin, p.origin);
+    for (s.products, boxes) |p, *b| {
+        try c.tick();
+        var m = p.matrix;
+        m.offset += p.origin - origin;
+        b.* = m.bounds(s.meshes[p.geometry].bounds);
+    }
+    const tree = try Tree.build(alloc, boxes, c);
+    const limit = if (c.req.flags & 2 != 0) c.req.clearance_m * c.req.clearance_m else 0;
+    const cross_set = c.req.flags & 4 != 0;
+    const masks = try alloc.alloc(u32, if (cross_set) tree.nodes.len else 0);
+    for (0..masks.len) |k| {
+        const i = masks.len - 1 - k;
+        const node = tree.nodes[i];
+        var mask: u32 = 0;
+        if (node.count == 0) {
+            mask = masks[node.first] | masks[node.first + 1];
+        } else for (tree.ids[node.first..][0..node.count]) |j| {
+            mask |= s.products[j].set;
+        }
+        masks[i] = mask;
+    }
+    var partial = false;
+    outer: for (s.products, 0..) |prod, i| {
+        const desired = ((prod.set & 1) << 1) | ((prod.set & 2) >> 1);
+        if (cross_set and desired == 0) continue;
+        var stack: [65]u32 = undefined;
+        stack[0] = 0;
+        var sp: usize = 1;
+        while (sp > 0) {
+            try c.tick();
+            sp -= 1;
+            if (cross_set and masks[stack[sp]] & desired == 0) continue;
+            const node = tree.nodes[stack[sp]];
+            if (node.box().distance(boxes[i]) > limit) continue;
+            if (node.count == 0) {
+                stack[sp] = node.first;
+                stack[sp + 1] = node.first + 1;
+                sp += 2;
+                continue;
+            }
+            for (tree.ids[node.first..][0..node.count]) |j| {
+                if (i >= j or boxes[i].distance(boxes[j]) > limit) continue;
+                const other = s.products[j];
+                if (s.excluded.excludes(prod, other, c.req.exclusion_flags)) continue;
+                if (cross_set and desired & other.set == 0) continue;
+                const swap = prod.model > other.model or (prod.model == other.model and prod.id > other.id);
+                const a = if (swap) other else prod;
+                const b = if (swap) prod else other;
+                const sa = try shape(s, a, origin, trees, alloc, c);
+                const sb = try shape(s, b, origin, trees, alloc, c);
+                const h = try narrow.inspect(scratch, sa, sb, c);
+                const hard = h.depth > 0 and h.depth >= c.req.hard_tolerance_m;
+                const kind: report.Kind = if (hard and c.req.flags & 1 != 0) .hard else if (!hard and h.closest.sq < limit) .clearance else continue;
+                const box = if (hard) h.box else Box.point(h.closest.a).join(Box.point(h.closest.b));
+                const k = ElementKey{ .ma = a.model, .mb = b.model, .a = a.id, .b = b.id };
+                const idx = seen.get(k);
+                if (idx == null and rows.items.len >= c.req.max_findings) {
+                    if (c.req.flags & 16 != 0) return error.FindingsLimit;
+                    partial = true;
+                    break :outer;
+                }
+                var row = report.Finding{ .kind = kind, .a = report.Element.from(a), .b = report.Element.from(b), .clash_id = "", .clash_aabb = .{ box.lo + origin, box.hi + origin }, .contact_point = box.center() + origin, .penetration_depth_m = if (hard) h.depth else 0, .clearance_distance_m = if (hard) 0 else @sqrt(h.closest.sq), .containment = h.contained, .witness_a = if (hard) box.center() + origin else h.closest.a + origin, .witness_b = if (hard) box.center() + origin else h.closest.b + origin };
+                if (idx) |n| {
+                    if (!report.Finding.less({}, row, rows.items[n])) continue;
+                }
+                row.clash_id = try report.uuid(result, kind, a, b);
+                if (idx) |n| rows.items[n] = row else {
+                    try seen.put(alloc, k, rows.items.len);
+                    try rows.append(result, row);
+                }
+            }
+        }
+    }
+    if (c.poll) |poll| if (poll()) return error.Cancelled;
+    std.sort.heap(report.Finding, rows.items, {}, report.Finding.less);
+    return .{ .rows = rows.items, .partial = partial, .work = c.work };
+}

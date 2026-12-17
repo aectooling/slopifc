@@ -1,0 +1,498 @@
+using SlopIfc;
+using System.Runtime.InteropServices;
+using System.Text;
+
+// End-to-end smoke paths through the managed binding. Core behaviour is tested in Zig.
+var checks = 0;
+void Check(bool condition, string message) { if (!condition) throw new Exception(message); checks++; }
+void Throws<T>(Action action) where T : Exception
+{
+    try { action(); } catch (T) { checks++; return; }
+    throw new Exception($"Expected {typeof(T).Name}");
+}
+var path = Path.Combine(AppContext.BaseDirectory, "fixture.ifc");
+
+// Managed structs must match include/slopifc_native.h on 64-bit targets.
+Check(Marshal.SizeOf<NativeText>() == 32 && Marshal.SizeOf<NativeEntity>() == 64 && Marshal.SizeOf<NativeValue>() == 96 &&
+    Marshal.OffsetOf<NativeValue>(nameof(NativeValue.Text)).ToInt32() == 48, "parser layouts");
+Check(Marshal.SizeOf<NativeTypeCount>() == 48 && Marshal.OffsetOf<NativeTypeCount>(nameof(NativeTypeCount.Name)).ToInt32() == 32, "type count layout");
+Check(Marshal.SizeOf<RenderDescriptor>() == 488 && Marshal.OffsetOf<RenderDescriptor>(nameof(RenderDescriptor.VertexChunks)).ToInt32() == 424, "geometry layout");
+Check(Marshal.SizeOf<NativeBatchOptions>() == 64 && Marshal.SizeOf<NativeBatchMemory>() == 80, "batch layouts");
+Check(Marshal.SizeOf<NativeCurveQuality>() == 32 && Marshal.OffsetOf<NativeCurveQuality>(nameof(NativeCurveQuality.ChordErrorMetres)).ToInt32() == 8, "quality layout");
+Check(Marshal.SizeOf<EditOptions>() == 48 && Marshal.SizeOf<EditState>() == 96 && Marshal.SizeOf<EditChange>() == 48, "edit option/state layouts");
+Check(Marshal.SizeOf<EditResultView>() == 232 && Marshal.OffsetOf<EditResultView>(nameof(EditResultView.Bytes)).ToInt32() == 216, "edit result layout");
+Check(Marshal.SizeOf<EditReadRow>() == 56 && Marshal.SizeOf<EditCursor>() == 48 && Marshal.SizeOf<EditReadView>() == 104, "edit read layouts");
+Check(Marshal.SizeOf<EditErrorView>() == 304 && Marshal.OffsetOf<EditErrorView>(nameof(EditErrorView.TableRow)).ToInt32() == 296, "edit error layout");
+Check(Marshal.SizeOf<EditBrepColumns>() == 544 && Marshal.OffsetOf<EditBrepColumns>(nameof(EditBrepColumns.ItemKinds)).ToInt32() == 32, "Brep column layout");
+Check(Marshal.SizeOf<NativeClashOptions>() == 88 && Marshal.OffsetOf<NativeClashOptions>(nameof(NativeClashOptions.MaxFindings)).ToInt32() == 48 &&
+    Marshal.OffsetOf<NativeClashOptions>(nameof(NativeClashOptions.SetA)).ToInt32() == 56, "clash option layout");
+Check(Marshal.SizeOf<EditByogRequest>() == 320 && Marshal.OffsetOf<EditByogRequest>(nameof(EditByogRequest.Wire)).ToInt32() == 304, "BYOG request layout");
+Check(Marshal.SizeOf<EditListOptions>() == 48 && Marshal.SizeOf<EditListView>() == 128 &&
+    Marshal.OffsetOf<EditListView>(nameof(EditListView.Report)).ToInt32() == 112, "edit list layouts");
+
+using (var model = IfcModel.Open(path))
+{
+    Check(model.Schema == "IFC4" && model.Count == 19, "schema and count");
+    var walls = model.QueryType("IfcWall");
+    Check(walls.Count == 1 && walls[0].ExpressId == 20 && walls[0].GetAttribute(2).Text == "Wall", "wall attributes");
+    Check(model.ProjectMetadata([20, 50]).GetTypeName(1) == "IFCOPENINGELEMENT", "metadata projection");
+    using var geometry = model.PrepareGeometry();
+    var snapshot = geometry.CopySnapshot();
+    Check(snapshot.EntityExpressIds.SequenceEqual(new ulong[] { 20 }) && snapshot.IndexChunks.Sum(chunk => chunk.Length) > 0, "geometry");
+}
+
+var output = Path.Combine(Path.GetTempPath(), $"slopifc-smoke-{Environment.ProcessId}.ifc");
+try
+{
+    using (var edit = IfcEditModel.Open(path))
+    {
+        edit.SetAttribute(20, "Name", IfcEditValue.Text("Renamed wall"));
+        edit.AddPropertySet(new([20], "Smoke", [new("Status", IfcEditValue.Typed("IFCLABEL", IfcEditValue.Text("Checked")))]));
+        Throws<IfcReferencedEntityException>(() => edit.Delete([20]));
+        edit.Save(output);
+    }
+    using var reopened = IfcModel.Open(output);
+    Check(reopened.Find(20)!.Value.GetAttribute(2).Text == "Renamed wall", "saved attribute edit");
+    Check(reopened.QueryType("IfcPropertySet").Any(set => set.GetAttribute(2).Text == "Smoke"), "saved property set");
+}
+finally { File.Delete(output); }
+
+// Author and reopen an IFC4X3 space and element in the same upper storey.
+using (var edit = IfcEditModel.Create(IfcEditSchema.Ifc4X3,
+    new IfcBootstrapOptions("Rooms") { Spatial = new("Site", "Building", "Ground") }, out var ids))
+{
+    var upper = edit.AddStoreys(ids.Building, [new("Upper", 3.5)]).CreatedIds!.RowIds.Single();
+    var solid = edit.AddSweptSolids(new()
+    {
+        ProfileKinds = [3], ProfileParameters = [0, 0, 0, 0], Placements = new([0, 0, 0]),
+        SweepKinds = [0], Directions = [0, 0, 1], DepthsOrAngles = [2.8],
+        RingPoints = [0, 0, 4, 0, 4, 3, 0, 3], RingOffsets = [0, 4], ProfileRingOffsets = [0, 1],
+    }).CreatedIds!.RowIds.Single();
+    var products = edit.AddProducts(new()
+    {
+        Kinds = [8, 0], Placements = new([0, 0, 0, 0, 0, 0]), Containers = [upper, upper],
+        BodyContext = ids.BodyContext, Items = [solid, solid], ItemOffsets = [0, 1, 2], Names = ["Room", "Wall"],
+    }).CreatedIds!.RowIds;
+    edit.SetAttribute(products[0], "LongName", IfcEditValue.Text("Meeting room"));
+    using var saved = edit.SaveBuffered();
+    using var reopened = IfcModel.Open(saved.Bytes);
+    Check(reopened.QueryType("IfcBuildingStorey").Count == 2 && reopened.Find(upper)!.Value.GetAttribute(9).Real == 3.5, "storeys");
+    var space = reopened.QueryType("IfcSpace").Single();
+    Check(space.ExpressId == products[0] && space.GetAttribute(2).Text == "Room" && space.GetAttribute(7).Text == "Meeting room", "space names");
+    var aggregate = reopened.QueryType("IfcRelAggregates").Single(rel => rel.GetAttribute(4).ReferenceId == upper);
+    Check(aggregate.GetAttribute(5).ChildCount == 1 && aggregate.GetAttribute(5, 0).ReferenceId == space.ExpressId, "space aggregation");
+    var containment = reopened.QueryType("IfcRelContainedInSpatialStructure").Single();
+    Check(containment.GetAttribute(5).ReferenceId == upper && containment.GetAttribute(4).ChildCount == 1 &&
+        containment.GetAttribute(4, 0).ReferenceId == products[1], "wall containment");
+}
+
+// Hybrid attach (M5): a frozen base over an open eager reader's own bytes. It never reads the path
+// again and outlives the reader; an applied overlay exports exactly what a path-opened base does.
+var sourceBytes = File.ReadAllBytes(path);
+var sourceDigest = System.Security.Cryptography.SHA256.HashData(sourceBytes);
+var attachCopy = Path.Combine(Path.GetTempPath(), $"slopifc-attach-{Environment.ProcessId}.ifc");
+var attachOut = Path.Combine(Path.GetTempPath(), $"slopifc-attach-out-{Environment.ProcessId}.ifc");
+var rename = new IfcEditList([new IfcEdit
+{
+    Operation = IfcEditOperation.SetAttribute, Target = new IfcEditTarget(null, new IfcLocalTarget(sourceDigest, 20)),
+    Attribute = "Name", Value = IfcEditValue.Text("Attached wall"),
+}]);
+try
+{
+    File.Copy(path, attachCopy, overwrite: true);
+    IfcEditBase attached;
+    using (var eager = IfcModel.Open(attachCopy))
+    {
+        attached = IfcEditBase.Attach(eager);
+    }
+    using (attached)
+    {
+        Check(attached.GetSourceDigest().AsSpan().SequenceEqual(sourceDigest) && attached.Schema == "IFC4", "attached base digest and schema");
+        File.Delete(attachCopy); // Nothing reads the path after attach.
+        using (var disposedReader = IfcModel.Open(path))
+        {
+            disposedReader.Dispose();
+            Throws<ObjectDisposedException>(() => IfcEditBase.Attach(disposedReader));
+        }
+        using var pristine = attached.Apply(IfcEditList.Empty);
+        using var edited = attached.Apply(rename);
+        using var reference = IfcEditBase.Open(path);
+        using var referenceEdited = reference.Apply(rename);
+        Check(pristine.Report.Revision == 0 && pristine.Count == 19 && pristine.Find(20)!.Value.GetAttribute(2).Text == "Wall",
+            "an empty Apply over an attached base reads the source");
+        Check(edited.Report.Applied == 1 && edited.Find(20)!.Value.GetAttribute(2).Text == "Attached wall", "attached base applies edits after its reader is disposed");
+        using (var stream = new MemoryStream())
+        {
+            pristine.WriteTo(stream);
+            Check(stream.ToArray().AsSpan().SequenceEqual(sourceBytes), "an unedited attached base exports the source byte for byte");
+        }
+        using (var a = new MemoryStream())
+        using (var b = new MemoryStream())
+        {
+            edited.WriteTo(a);
+            referenceEdited.WriteTo(b);
+            Check(a.ToArray().AsSpan().SequenceEqual(b.ToArray()), "attached and path-opened bases export identical edits");
+        }
+        var outcome = edited.Export(attachOut);
+        Check(outcome.Publication == IfcPublication.Installed && File.Exists(attachOut), "attached edits export to a new path");
+        using (var reopened = IfcModel.Open(attachOut))
+            Check(reopened.Find(20)!.Value.GetAttribute(2).Text == "Attached wall", "exported attached edits reopen");
+        using (var from = attached.View)
+        using (var to = edited.View)
+        using (var comparison = IfcComparison.Compare(from, to))
+            Check(comparison.Status == IfcCompareStatus.Complete && comparison.FastPathRan &&
+                comparison.Summary.GetProperty("endpoints").GetProperty("to").GetProperty("revision").GetString() == "1" &&
+                comparison.Summary.GetProperty("endpoints").GetProperty("from").GetProperty("source_digest").GetString() == Convert.ToHexString(sourceDigest).ToLowerInvariant() &&
+                comparison.Summary.GetProperty("counts").GetProperty("products").GetProperty("removed").GetInt64() == 0, "attached base compares against its edits on the same-base fast path");
+    }
+}
+finally
+{
+    if (File.Exists(attachCopy)) File.Delete(attachCopy);
+    if (File.Exists(attachOut)) File.Delete(attachOut);
+}
+
+// A base opened from held bytes hashes exactly what it parsed (Grasshopper's Data only mode).
+using (var held = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+using (var heldBase = IfcEditBase.OpenHeld(held, out var heldDigest, out _))
+    Check(heldDigest.AsSpan().SequenceEqual(sourceDigest) && heldBase.GetSourceDigest().AsSpan().SequenceEqual(sourceDigest), "held base digest");
+
+// Semantic binary format 1 carries exactly the JSON v1 batch. Walk both, field by field, on the
+// eager reader, a live edit model and an applied edited model, with and without type data.
+string Id(ulong value) => value.ToString(System.Globalization.CultureInfo.InvariantCulture);
+string Hex(ReadOnlySpan<byte> bytes) => Convert.ToHexString(bytes).ToLowerInvariant();
+// Leaf comparisons assert without counting; each SameSemantics call counts once.
+void Assert(bool condition, string message) { if (!condition) throw new Exception(message); }
+void SameValue(System.Text.Json.JsonElement json, IfcSemanticValue value, string label)
+{
+    var kind = json.GetProperty("kind").GetString();
+    var expected = value.Kind switch
+    {
+        IfcSemanticValueKind.InvalidUtf8String => "string", IfcSemanticValueKind.Enumeration => "enumeration",
+        IfcSemanticValueKind.Reference => "reference", _ => value.Kind.ToString().ToLowerInvariant(),
+    };
+    Assert(kind == expected, $"{label}: kind {kind} vs {value.Kind}");
+    switch (value.Kind)
+    {
+        case IfcSemanticValueKind.Integer: Assert(json.GetProperty("value").GetString() == value.Integer.ToString(System.Globalization.CultureInfo.InvariantCulture), label); break;
+        case IfcSemanticValueKind.Real:
+            var real = json.GetProperty("value");
+            var parsed = real.ValueKind == System.Text.Json.JsonValueKind.String
+                ? double.Parse(real.GetString()!, System.Globalization.CultureInfo.InvariantCulture) : real.GetDouble();
+            Assert(BitConverter.DoubleToInt64Bits(parsed) == BitConverter.DoubleToInt64Bits(value.Real) || (double.IsNaN(parsed) && double.IsNaN(value.Real)), label + ": real");
+            break;
+        case IfcSemanticValueKind.String: case IfcSemanticValueKind.Enumeration: Assert(json.GetProperty("value").GetString() == value.Text, label); break;
+        case IfcSemanticValueKind.InvalidUtf8String: Assert(json.GetProperty("bytes_hex").GetString() == Hex(value.Bytes), label); break;
+        case IfcSemanticValueKind.Reference: Assert(json.GetProperty("value").GetString() == Id(value.ReferenceId), label); break;
+        case IfcSemanticValueKind.Binary:
+            Assert(json.GetProperty("bytes_hex").GetString() == Hex(value.Bytes) && json.GetProperty("bit_length").GetString() == Id(value.BitLength), label);
+            break;
+        case IfcSemanticValueKind.List: case IfcSemanticValueKind.Typed:
+            if (value.Kind == IfcSemanticValueKind.Typed) Assert(json.GetProperty("name").GetString() == value.Name, label + ": name");
+            var items = json.GetProperty("values");
+            Assert(items.GetArrayLength() == value.Count, label + ": items");
+            for (var i = 0; i < value.Count; i++) SameValue(items[i], value.Item(i), $"{label}[{i}]");
+            break;
+        default: Assert(json.EnumerateObject().Count() == 1, label); break;
+    }
+}
+void SameNode(System.Text.Json.JsonElement json, IfcSemanticNode node, string label)
+{
+    label += " #" + Id(node.ExpressId);
+    Assert(json.GetProperty("express_id").GetString() == Id(node.ExpressId) && json.GetProperty("type_name").GetString() == node.TypeName &&
+        json.GetProperty("status").GetString() == node.Status, label);
+    var attributes = json.GetProperty("attributes");
+    Assert(attributes.GetArrayLength() == node.AttributeCount, label + ": attributes");
+    for (var i = 0; i < node.AttributeCount; i++)
+    {
+        Assert(attributes[i].GetProperty("name").GetString() == node.AttributeName(i), label + ": attribute name");
+        var value = attributes[i].GetProperty("value");
+        if (node.AttributeValue(i) is { } binary) SameValue(value, binary, label + "." + node.AttributeName(i));
+        else Assert(value.ValueKind == System.Text.Json.JsonValueKind.Null, label + ": absent value");
+    }
+    var children = json.GetProperty("children");
+    Assert(children.GetArrayLength() == node.ChildCount, label + ": children");
+    for (var i = 0; i < node.ChildCount; i++)
+    {
+        Assert(children[i].GetProperty("attribute").GetString() == node.ChildAttribute(i), label + ": child attribute");
+        SameNode(children[i].GetProperty("node"), node.Child(i), label);
+    }
+}
+string? Optional(ulong? value) => value is { } id ? Id(id) : null;
+var semanticRows = 0;
+void SameSemantics(IIfcReader reader, ulong[] ids, string label)
+{
+    checks++;
+    foreach (var includeType in new[] { true, false })
+    {
+        var json = reader.QuerySemantics(ids, includeType);
+        var batch = reader.QuerySemanticBatch(ids, includeType);
+        var products = json.GetProperty("products");
+        Assert(products.GetArrayLength() == batch.ProductCount && products.GetArrayLength() > 0, label + ": products");
+        for (var p = 0; p < batch.ProductCount; p++)
+        {
+            var (expected, product) = (products[p], batch.Product(p));
+            var where = $"{label} product #{Id(product.ExpressId)}";
+            var project = expected.GetProperty("project");
+            Assert(expected.GetProperty("express_id").GetString() == Id(product.ExpressId) && expected.GetProperty("status").GetString() == product.Status &&
+                project.GetProperty("status").GetString() == product.ProjectStatus &&
+                (project.GetProperty("express_id").ValueKind == System.Text.Json.JsonValueKind.Null ? null : project.GetProperty("express_id").GetString()) == Optional(product.ProjectId), where);
+            var assignments = expected.GetProperty("assignments");
+            Assert(assignments.GetArrayLength() == product.AssignmentCount, where + ": assignments");
+            for (var a = 0; a < product.AssignmentCount; a++)
+            {
+                var (row, assignment) = (assignments[a], product.Assignment(a));
+                string? Text(string name) => row.GetProperty(name).ValueKind == System.Text.Json.JsonValueKind.Null ? null : row.GetProperty(name).GetString();
+                Assert(Text("kind") == assignment.Kind && Text("origin") == assignment.Origin && Text("owner_id") == Id(assignment.OwnerId) &&
+                    Text("relationship_id") == Optional(assignment.RelationshipId) && Text("type_relationship_id") == Optional(assignment.TypeRelationshipId), where + ": assignment");
+                SameNode(row.GetProperty("definition"), assignment.Definition, where);
+                semanticRows++;
+            }
+        }
+        var units = json.GetProperty("project_units");
+        Assert(units.GetArrayLength() == batch.ProjectUnitCount, label + ": project units");
+        for (var u = 0; u < batch.ProjectUnitCount; u++)
+        {
+            Assert(units[u].GetProperty("project_id").GetString() == Id(batch.ProjectUnits(u).ProjectId), label + ": project unit ID");
+            SameNode(units[u].GetProperty("assignment"), batch.ProjectUnits(u).Assignment, label + " units");
+        }
+    }
+}
+ulong[] AllIds(IIfcReader reader) => [.. Enumerable.Range(0, (int)reader.Count).Select(i => reader.EntityAt((ulong)i).ExpressId), 999_999, ulong.MaxValue];
+foreach (var name in new[] { "fixture.ifc", "rich.ifc", "demo.ifc", "semantic.ifc" })
+{
+    using var eager = IfcModel.Open(Path.Combine(AppContext.BaseDirectory, name));
+    SameSemantics(eager, AllIds(eager), name);
+    if (name == "fixture.ifc")
+    {
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        Throws<OperationCanceledException>(() => eager.QuerySemanticBatch(AllIds(eager), true, cancelled.Token));
+        Check(eager.QuerySemanticBatch([]).ProductCount == 0, "empty semantic batch");
+    }
+}
+using (var live = IfcEditModel.Open(Path.Combine(AppContext.BaseDirectory, "demo.ifc")))
+{
+    live.AddPropertySet(new([20, 120], "Parity", [
+        new("Real", IfcEditValue.Typed("IFCLENGTHMEASURE", IfcEditValue.Real(0.1 + 0.2))),
+        new("Small", IfcEditValue.Typed("IFCREAL", IfcEditValue.Real(1.5e-7))),
+        new("Large", IfcEditValue.Typed("IFCREAL", IfcEditValue.Real(1.2345678901234568e21))),
+        new("Count", IfcEditValue.Typed("IFCINTEGER", IfcEditValue.Integer(long.MinValue))),
+        new("Unknown", IfcEditValue.Typed("IFCLOGICAL", IfcEditValue.Logical(null))),
+        new("Flag", IfcEditValue.Typed("IFCBOOLEAN", IfcEditValue.Boolean(true))),
+        new("Text", IfcEditValue.Typed("IFCLABEL", IfcEditValue.Text("λ 'quoted' \\ \"x\""))),
+        new("Empty", IfcEditValue.Omitted),
+    ]));
+    SameSemantics(live, AllIds(live), "edit model");
+}
+using (var editBase = IfcEditBase.Open(Path.Combine(AppContext.BaseDirectory, "demo.ifc")))
+using (var applied = editBase.Apply(new IfcEditList()
+    .SetProperty("1wallmissing0000000000", "Pset_WallCommon", "FireRating", IfcEditValue.Text("REI 90"))
+    .SetProperty("1GW0000000000000000000", "Parity", "Depth", IfcEditValue.Typed("IFCLENGTHMEASURE", IfcEditValue.Real(2.5)))))
+{
+    Check(applied.Report.Applied == 2, "edited model parity edits apply");
+    SameSemantics(applied, AllIds(applied), "edited model");
+    using var cancelled = new CancellationTokenSource();
+    cancelled.Cancel();
+    Throws<OperationCanceledException>(() => applied.QuerySemanticBatch(AllIds(applied), true, cancelled.Token));
+}
+// Malformed semantic binary payloads are rejected with IfcException (including cyclic references).
+{
+    Throws<IfcException>(() => _ = new IfcSemanticBatch([]));
+    var badReserved = new byte[52];
+    "SLSB"u8.CopyTo(badReserved);
+    BitConverter.TryWriteBytes(badReserved.AsSpan(4, 4), 1u);
+    BitConverter.TryWriteBytes(badReserved.AsSpan(44, 4), 1u);
+    Throws<IfcException>(() => _ = new IfcSemanticBatch(badReserved));
+    var overflowCount = new byte[52];
+    "SLSB"u8.CopyTo(overflowCount);
+    BitConverter.TryWriteBytes(overflowCount.AsSpan(4, 4), 1u);
+    BitConverter.TryWriteBytes(overflowCount.AsSpan(8, 4), 0x8000_0000u);
+    Throws<IfcException>(() => _ = new IfcSemanticBatch(overflowCount));
+    // Craft a self-referential Typed value (index 0 -> first=0, count=1) and verify Count throws IfcException.
+    // Layout: Header(48) + Product(32) + Assignment(32) + Node(32) + Value(16) + Attr(8) + Offsets(4) = 172.
+    var cyclic = new byte[48 + 32 + 32 + 32 + 16 + 8 + 4];
+    "SLSB"u8.CopyTo(cyclic);
+    BitConverter.TryWriteBytes(cyclic.AsSpan(4, 4), 1u);
+    BitConverter.TryWriteBytes(cyclic.AsSpan(8, 4), 1u);  // 1 product
+    BitConverter.TryWriteBytes(cyclic.AsSpan(12, 4), 1u); // 1 assignment
+    BitConverter.TryWriteBytes(cyclic.AsSpan(20, 4), 1u); // 1 node
+    BitConverter.TryWriteBytes(cyclic.AsSpan(24, 4), 1u); // 1 value
+    BitConverter.TryWriteBytes(cyclic.AsSpan(28, 4), 1u); // 1 attr
+    // Product 0 at 48: assignment_first=0, assignment_count=1 (offset +20)
+    BitConverter.TryWriteBytes(cyclic.AsSpan(48 + 20, 4), 1u);
+    // Assignment 0 at 80: definition=0 (all zeros)
+    // Node 0 at 112: attribute_first=0, attribute_count=1 (offset +16)
+    BitConverter.TryWriteBytes(cyclic.AsSpan(112 + 16, 4), 1u);
+    // Value 0 at 144: payload=(first=0 | count=1<<32), kind=Typed(9)
+    BitConverter.TryWriteBytes(cyclic.AsSpan(144, 8), 1UL << 32);
+    cyclic[144 + 12] = (byte)IfcSemanticValueKind.Typed;
+    // Attr 0 at 160: name=0, value=0 (all zeros)
+    var batch = new IfcSemanticBatch(cyclic);
+    var v0 = batch.Product(0).Assignment(0).Definition.AttributeValue(0)!.Value;
+    Throws<IfcException>(() => _ = v0.Count);
+}
+Check(semanticRows > 20, $"semantic parity covered {semanticRows} assignments");
+
+// Workstream 3: live geometry on created and edited models, IDS, clash detection and BIM authoring.
+static long Triangles(GeometrySnapshot s, ulong id)
+{
+    long total = 0;
+    for (var i = 0; i < s.InstanceEntityIndices.Length; i++)
+        if (s.EntityExpressIds[s.InstanceEntityIndices[i]] == id) total += s.GeometryIndexCounts[s.InstanceGeometryIndices[i]] / 3;
+    return total;
+}
+double[] tetraPositions = [0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1];
+uint[] tetraTriangles = [0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3];
+double[] cubePositions = [0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 0, 0, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1];
+uint[] cubeTriangles = [0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7, 0, 1, 5, 0, 5, 4, 3, 7, 6, 3, 6, 2, 0, 4, 7, 0, 7, 3, 1, 2, 6, 1, 6, 5];
+using (var live = IfcEditModel.Create(IfcEditSchema.Ifc4,
+    new IfcBootstrapOptions("Live") { Spatial = new("Site", "Building", "Ground") }, out var liveIds))
+{
+    var swept = live.AddSweptSolids(new()
+    {
+        ProfileKinds = [3], ProfileParameters = [0, 0, 0, 0], Placements = new([0, 0, 0]),
+        SweepKinds = [0], Directions = [0, 0, 1], DepthsOrAngles = [1],
+        RingPoints = [0, 0, 1, 0, 1, 1, 0, 1], RingOffsets = [0, 4], ProfileRingOffsets = [0, 1],
+    }).CreatedIds!.RowIds.Single();
+    var mesh = live.AddTriangleMeshes(tetraPositions.AsSpan(), tetraTriangles, [0UL, 4], [0UL, 4], [1]).CreatedIds!.RowIds.Single();
+    // A faceted tetrahedron: four planes, six lines, outward loops.
+    var brep = live.AddAnalyticBreps(new IfcAnalyticBrepColumns
+    {
+        ItemKinds = [0], SurfaceOffsets = [0, 4], CurveOffsets = [0, 6], VertexOffsets = [0, 4], EdgeOffsets = [0, 6], ShellOffsets = [0, 1],
+        SurfaceKinds = [0, 0, 0, 0], SurfaceRealOffsets = [0, 9, 18, 27, 36],
+        SurfaceReals = [0, 0, 0, 0, 0, -1, 1, 0, 0, 0, 0, 0, 0, -1, 0, 1, 0, 0, 0, 0, 0, -1, 0, 0, 0, 1, 0, 1, 0, 0, 1, 1, 1, 1, -1, 0],
+        CurveKinds = [0, 0, 0, 0, 0, 0], CurveRealOffsets = [0, 6, 12, 18, 24, 30, 36],
+        CurveReals = [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, -1, 1, 0, 1, 0, 0, -1, 0, 1, 0, 1, 0, 0, -1, 1],
+        VertexPositions = tetraPositions, EdgeVertices = [0, 1, 0, 2, 0, 3, 1, 2, 1, 3, 2, 3], EdgeCurves = [0, 1, 2, 3, 4, 5],
+        EdgeSameSense = [1, 1, 1, 1, 1, 1], ShellClosed = [1], ShellFaceOffsets = [0, 4], FaceSurfaces = [0, 1, 2, 3],
+        FaceSameSense = [1, 1, 1, 1], FaceLoopOffsets = [0, 1, 2, 3, 4], LoopOrientations = [1, 1, 1, 1], LoopOuter = [1, 1, 1, 1],
+        LoopEdgeOffsets = [0, 3, 6, 9, 12], UseEdges = [1, 3, 0, 0, 4, 2, 2, 5, 1, 3, 5, 4], UseOrientations = [1, 0, 0, 1, 1, 0, 1, 0, 0, 1, 1, 0],
+    }).CreatedIds!.RowIds.Single();
+    var authored = live.AddProducts(new()
+    {
+        Kinds = [0, 0, 0], Placements = new([0, 0, 0, 3, 0, 0, 6, 0, 0]), Containers = [liveIds.Storey, liveIds.Storey, liveIds.Storey],
+        BodyContext = liveIds.BodyContext, Items = [swept, mesh, brep], ItemOffsets = [0, 1, 2, 3], Names = ["Swept", "Mesh", "Brep"],
+    }).CreatedIds!.RowIds;
+    using (var geometry = live.PrepareGeometry())
+    {
+        var snapshot = geometry.CopySnapshot();
+        Check(Triangles(snapshot, authored[0]) == 12 && Triangles(snapshot, authored[1]) == 4 && Triangles(snapshot, authored[2]) == 4,
+            $"live projection renders swept, mesh and Brep bodies ({Triangles(snapshot, authored[0])}, {Triangles(snapshot, authored[1])}, {Triangles(snapshot, authored[2])})");
+        Check(snapshot.RenderedRevision == live.GetRevision() && !snapshot.IsStale, "live geometry is stamped with the committed revision");
+    }
+    Check(live.QueryAnalytic([authored[0]]).ValueKind != System.Text.Json.JsonValueKind.Undefined, "live analytic query");
+    var rendered = live.GeometryRevision;
+    live.SetAttribute(authored[0], "Name", IfcEditValue.Text("Renamed"));
+    Check(live.GeometryRevision != rendered, "the geometry revision follows commits");
+    // Clash: two overlapping unit boxes and one far away.
+    var boxes = live.AddProducts(new()
+    {
+        Kinds = [0, 0, 0], Placements = new([20, 0, 0, 20.5, 0, 0, 25, 0, 0]), Containers = [liveIds.Storey, liveIds.Storey, liveIds.Storey],
+        BodyContext = liveIds.BodyContext, Items = [swept, swept, swept], ItemOffsets = [0, 1, 2, 3], Names = ["A", "B", "C"],
+    }).CreatedIds!.RowIds;
+    ulong a = boxes[0], b = boxes[1], c = boxes[2];
+    var hard = live.DetectClashes([a, b, c]);
+    var clash = hard.Clashes.SingleOrDefault();
+    Check(clash is { Kind: IfcClashKind.Hard } && new[] { clash.ElementA.ExpressId, clash.ElementB.ExpressId }.Order().SequenceEqual(new[] { a, b }.Order()) &&
+        Math.Abs(clash.Distance - 0.5) < 1e-3 && clash.Point[0] >= 20.5 - 1e-6 && clash.Point[0] <= 21 + 1e-6 &&
+        Math.Abs(clash.BoundsMin[0] - 20.5) < 1e-3 && Math.Abs(clash.BoundsMax[0] - 21) < 1e-3 && clash.ElementA.GlobalId.Length == 22,
+        $"overlapping boxes clash with coordinates: {hard.RawJson}");
+    Check(live.DetectClashes([c]).Clashes.Count == 0, "a separated element has no clash");
+    Check(live.DetectClashes([a], [b]).Clashes.Count == 1 && live.DetectClashes([a], [c]).Clashes.Count == 0, "set A x set B filtering");
+    var near = live.DetectClashes([b], [c], new IfcClashOptions { Clearance = 4 });
+    Check(near.Clashes.Count == 1 && near.Clashes[0].Kind == IfcClashKind.Clearance && Math.Abs(near.Clashes[0].Distance - 3.5) < 1e-3,
+        $"clearance clash: {near.RawJson}");
+    using var cancelledClash = new CancellationTokenSource();
+    cancelledClash.Cancel();
+    Throws<OperationCanceledException>(() => live.DetectClashes(cancellationToken: cancelledClash.Token));
+    using var savedLive = live.SaveBuffered();
+    using var reopenedLive = IfcModel.Open(savedLive.Bytes);
+    Check(IfcClashDetector.Detect(reopenedLive, [a, b, c]).Clashes.Count == 1, "clash detection through IIfcReader");
+}
+
+// An edited model that deletes the opening renders the healed wall.
+using (var editBase = IfcEditBase.Open(path))
+using (var healed = editBase.Apply(new IfcEditList().DeleteElement(new IfcEditTarget(null, new IfcLocalTarget(sourceDigest, 50)))))
+using (var original = IfcModel.Open(path))
+{
+    Check(healed.Report.GeometryChanged && healed.Find(50) is null, "deleting the opening changes geometry");
+    using var before = original.PrepareGeometry();
+    using var after = healed.PrepareGeometry();
+    var cut = Triangles(before.CopySnapshot(), 20);
+    var whole = Triangles(after.CopySnapshot(), 20);
+    Check(cut > whole && whole == 12, $"the edited wall mesh heals ({cut} -> {whole} triangles)");
+    Check(healed.GeometryRevision != editBase.Apply(IfcEditList.Empty).GeometryRevision, "edited geometry has its own revision");
+    Check(healed.DetectClashes().Clashes.Count == 0, "edited model clash detection");
+}
+
+// IDS 1.0 through the managed compiler and the native evaluator.
+var idsModelPath = Path.Combine(AppContext.BaseDirectory, "ids-IFC4.ifc");
+var idsXml = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "walls.ids"));
+using (var idsModel = IfcEditModel.Open(idsModelPath))
+{
+    var passed = idsModel.EvaluateIds(idsXml);
+    Check(passed.Passed && passed.Specifications.Count == 1 && passed.Specifications[0].Passed &&
+        passed.Specifications[0].PassedCount == 1 && passed.Failures.Count == 0, $"IDS passes: {passed.RawJson}");
+    var failed = idsModel.EvaluateIds(idsXml.Replace("3.2", "3200").Replace("Concrete", "Timber"), new IfcIdsOptions { MaxFailures = 1 });
+    var spec = failed.Specifications[0];
+    Check(!failed.Passed && failed.TotalFailures == 2 && failed.Truncated && failed.Failures.Single().ExpressId == 1 &&
+        !spec.Passed && spec.FailedCount == 1 && spec.FailedEntityIds.SequenceEqual([1UL]) && spec.FailureReasons.Count == 1,
+        $"IDS failures: {failed.RawJson}");
+    var limited = idsModel.EvaluateIds(IfcIdsProgram.Compile(idsXml), new IfcIdsOptions { WorkBudget = 1 });
+    Check(limited.Verdict == "indeterminate" && limited.Stop == "work_budget", $"IDS work budget: {limited.RawJson}");
+}
+using (var idsBase = IfcEditBase.Open(idsModelPath))
+using (var idsEdited = idsBase.Apply(IfcEditList.Empty))
+    Check(idsBase.EvaluateIds(idsXml).Passed && idsEdited.EvaluateIds(idsXml).Passed, "IDS on a base and an edited model");
+
+// BIM authoring: wall, hosted window and slab on a new IFC4 model, then live geometry, clash and BYOG.
+using (var bim = IfcEditModel.Create(IfcEditSchema.Ifc4,
+    new IfcBootstrapOptions("BIM") { Spatial = new("Site", "Building", "Ground") }, out var bimIds))
+{
+    var created = bim.CreateStraightWall(bimIds.Storey, (0, 0), (5, 0), 0.2, 3, "Wall");
+    var wall = created.Id("wall_id");
+    Check(created.Mutation!.Revision == bim.GetRevision() && created.Mutation.Change.GeometryChanged, "BIM command is one revision");
+    var hosted = bim.PlaceHostedWindow(wall, 1, 0.9, 1.2, 1.2, "W1");
+    var window = hosted.Id("window_id");
+    var slab = bim.CreateSlab(bimIds.Storey, [(0, 0), (5, 0), (5, 4), (0, 4)], 0.2, "Floor", baseZ: -0.2).Id();
+    var recognized = bim.RecognizeWall(wall);
+    Check(Math.Abs(recognized.GetProperty("length").GetDouble() - 5) < 1e-9 &&
+        recognized.GetProperty("opening_ids").EnumerateArray().Single().GetUInt64() == hosted.Id("opening_id"), $"recognized wall: {recognized}");
+    using (var geometry = bim.PrepareGeometry())
+    {
+        var snapshot = geometry.CopySnapshot();
+        Check(Triangles(snapshot, wall) > 12 && Triangles(snapshot, window) > 0 && Triangles(snapshot, slab) == 12 &&
+            snapshot.VertexChunks.All(chunk => chunk.All(float.IsFinite)) && snapshot.GeometryIndexCounts.All(n => n % 3 == 0),
+            $"authored BIM renders valid meshes ({Triangles(snapshot, wall)}, {Triangles(snapshot, window)}, {Triangles(snapshot, slab)})");
+    }
+    var placed = bim.PlaceGeometry(new IfcGeometryAsset(tetraPositions, tetraTriangles) { Rgba = [1, 0, 0, 1] }, bimIds.Storey, "Proxy",
+        new IfcPlacementFrame([8, 0, 0]));
+    var proxy = placed.CreatedIds!.RowIds[0];
+    // Fixed random bytes mint the same GlobalIds in two copies of one model; drawn bytes do not.
+    {
+        var fixedBytes = Enumerable.Range(0, 32).Select(i => (byte)(i * 7 + 3)).ToArray();
+        string?[] Place(byte[]? bytes)
+        {
+            using var saved = bim.SaveBuffered();
+            using var copy = IfcEditModel.Open(saved.Bytes);
+            var ids = copy.PlaceGeometry(new IfcGeometryAsset(tetraPositions, tetraTriangles), bimIds.Storey, "Seeded", null, "IfcFurniture", bytes).CreatedIds!.RowIds;
+            return [copy.Find(ids[0])?.GlobalId, copy.Find(ids[0])?.TypeName];
+        }
+        var first = Place(fixedBytes);
+        var second = Place(fixedBytes);
+        var drawn = Place(null);
+        Check(first[0] is { Length: 22 } && first[0] == second[0] && drawn[0] != first[0] && string.Equals(first[1], "IfcFurniture", StringComparison.OrdinalIgnoreCase),
+            $"BYOG placement with fixed random bytes mints deterministic GlobalIds ({first[0]}, {second[0]}, {drawn[0]}, {first[1]})");
+    }
+    using (var geometry = bim.PrepareGeometry())
+        Check(Triangles(geometry.CopySnapshot(), proxy) == 4, "BYOG placement renders");
+    bim.ReplaceProductGeometry(proxy, new IfcGeometryAsset(cubePositions, cubeTriangles));
+    using (var geometry = bim.PrepareGeometry())
+        Check(Triangles(geometry.CopySnapshot(), proxy) == 12, "BYOG replacement renders");
+    var report = bim.DetectClashes();
+    Check(report.Clashes.All(x => x.Kind == IfcClashKind.Hard), $"authored model clash report: {report.RawJson}");
+}
+
+Throws<IfcException>(() => IfcModel.Open(Encoding.UTF8.GetBytes("not IFC")).Dispose());
+Console.WriteLine($"SlopIfc managed smoke tests passed: {checks} checks.");

@@ -1,0 +1,1380 @@
+{
+  "IFC2X3": [
+    {
+      "name": "Pset_BeamCommon",
+      "classes": [
+        "IFCBEAM"
+      ],
+      "properties": [
+        {
+          "name": "Reference",
+          "type": "IfcIdentifier",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "Span",
+          "type": "IfcPositiveLengthMeasure",
+          "kind": "real",
+          "supported": true
+        },
+        {
+          "name": "Slope",
+          "type": "IfcPlaneAngleMeasure",
+          "kind": "real",
+          "supported": true
+        },
+        {
+          "name": "IsExternal",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "LoadBearing",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "FireRating",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        }
+      ]
+    },
+    {
+      "name": "Pset_ColumnCommon",
+      "classes": [
+        "IFCCOLUMN"
+      ],
+      "properties": [
+        {
+          "name": "Reference",
+          "type": "IfcIdentifier",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "Slope",
+          "type": "IfcPlaneAngleMeasure",
+          "kind": "real",
+          "supported": true
+        },
+        {
+          "name": "IsExternal",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "LoadBearing",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "FireRating",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        }
+      ]
+    },
+    {
+      "name": "Pset_DoorCommon",
+      "classes": [
+        "IFCDOOR"
+      ],
+      "properties": [
+        {
+          "name": "Reference",
+          "type": "IfcIdentifier",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "FireRating",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "AcousticRating",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "SecurityRating",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "IsExternal",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "Infiltration",
+          "type": "IfcVolumetricFlowRateMeasure",
+          "kind": "real",
+          "supported": true
+        },
+        {
+          "name": "ThermalTransmittance",
+          "type": "IfcThermalTransmittanceMeasure",
+          "kind": "real",
+          "supported": true
+        },
+        {
+          "name": "GlazingAreaFraction",
+          "type": "IfcPositiveRatioMeasure",
+          "kind": "real",
+          "supported": true
+        },
+        {
+          "name": "HandicapAccessible",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "FireExit",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "SelfClosing",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "SmokeStop",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        }
+      ]
+    },
+    {
+      "name": "Pset_SlabCommon",
+      "classes": [
+        "IFCSLAB"
+      ],
+      "properties": [
+        {
+          "name": "Reference",
+          "type": "IfcIdentifier",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "AcousticRating",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "FireRating",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "Combustible",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "SurfaceSpreadOfFlame",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "ThermalTransmittance",
+          "type": "IfcThermalTransmittanceMeasure",
+          "kind": "real",
+          "supported": true
+        },
+        {
+          "name": "IsExternal",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "LoadBearing",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "Compartmentation",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "PitchAngle",
+          "type": "IfcPlaneAngleMeasure",
+          "kind": "real",
+          "supported": true
+        }
+      ]
+    },
+    {
+      "name": "Pset_WallCommon",
+      "classes": [
+        "IFCWALL",
+        "IFCWALLSTANDARDCASE"
+      ],
+      "properties": [
+        {
+          "name": "Reference",
+          "type": "IfcIdentifier",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "AcousticRating",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "FireRating",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "Combustible",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "SurfaceSpreadOfFlame",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "ThermalTransmittance",
+          "type": "IfcThermalTransmittanceMeasure",
+          "kind": "real",
+          "supported": true
+        },
+        {
+          "name": "IsExternal",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "ExtendToStructure",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "LoadBearing",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "Compartmentation",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        }
+      ]
+    },
+    {
+      "name": "Pset_WindowCommon",
+      "classes": [
+        "IFCWINDOW"
+      ],
+      "properties": [
+        {
+          "name": "Reference",
+          "type": "IfcIdentifier",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "FireRating",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "AcousticRating",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "SecurityRating",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "IsExternal",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "Infiltration",
+          "type": "IfcVolumetricFlowRateMeasure",
+          "kind": "real",
+          "supported": true
+        },
+        {
+          "name": "ThermalTransmittance",
+          "type": "IfcThermalTransmittanceMeasure",
+          "kind": "real",
+          "supported": true
+        },
+        {
+          "name": "GlazingAreaFraction",
+          "type": "IfcPositiveRatioMeasure",
+          "kind": "real",
+          "supported": true
+        },
+        {
+          "name": "SmokeStop",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        }
+      ]
+    }
+  ],
+  "IFC4": [
+    {
+      "name": "Pset_BeamCommon",
+      "classes": [
+        "IFCBEAM",
+        "IFCBEAMSTANDARDCASE"
+      ],
+      "properties": [
+        {
+          "name": "Reference",
+          "type": "IfcIdentifier",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "Status",
+          "type": null,
+          "kind": "enumerated",
+          "supported": false
+        },
+        {
+          "name": "Span",
+          "type": "IfcPositiveLengthMeasure",
+          "kind": "real",
+          "supported": true
+        },
+        {
+          "name": "Slope",
+          "type": "IfcPlaneAngleMeasure",
+          "kind": "real",
+          "supported": true
+        },
+        {
+          "name": "Roll",
+          "type": "IfcPlaneAngleMeasure",
+          "kind": "real",
+          "supported": true
+        },
+        {
+          "name": "IsExternal",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "ThermalTransmittance",
+          "type": "IfcThermalTransmittanceMeasure",
+          "kind": "real",
+          "supported": true
+        },
+        {
+          "name": "LoadBearing",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "FireRating",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        }
+      ]
+    },
+    {
+      "name": "Pset_ColumnCommon",
+      "classes": [
+        "IFCCOLUMN",
+        "IFCCOLUMNSTANDARDCASE"
+      ],
+      "properties": [
+        {
+          "name": "Reference",
+          "type": "IfcIdentifier",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "Status",
+          "type": "PEnum_ElementStatus",
+          "kind": "enumerated",
+          "supported": false
+        },
+        {
+          "name": "Slope",
+          "type": "IfcPlaneAngleMeasure",
+          "kind": "real",
+          "supported": true
+        },
+        {
+          "name": "Roll",
+          "type": "IfcPlaneAngleMeasure",
+          "kind": "real",
+          "supported": true
+        },
+        {
+          "name": "IsExternal",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "ThermalTransmittance",
+          "type": "IfcThermalTransmittanceMeasure",
+          "kind": "real",
+          "supported": true
+        },
+        {
+          "name": "LoadBearing",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "FireRating",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        }
+      ]
+    },
+    {
+      "name": "Pset_DoorCommon",
+      "classes": [
+        "IFCDOOR",
+        "IFCDOORSTANDARDCASE"
+      ],
+      "properties": [
+        {
+          "name": "Reference",
+          "type": "IfcIdentifier",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "Status",
+          "type": "PEnum_ElementStatus",
+          "kind": "enumerated",
+          "supported": false
+        },
+        {
+          "name": "FireRating",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "AcousticRating",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "SecurityRating",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "DurabilityRating",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "HygrothermalRating",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "WaterTightnessRating",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "MechanicalLoadRating",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "WindLoadRating",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "Infiltration",
+          "type": "IfcVolumetricFlowRateMeasure",
+          "kind": "real",
+          "supported": true
+        },
+        {
+          "name": "IsExternal",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "ThermalTransmittance",
+          "type": "IfcThermalTransmittanceMeasure",
+          "kind": "real",
+          "supported": true
+        },
+        {
+          "name": "GlazingAreaFraction",
+          "type": "IfcPositiveRatioMeasure",
+          "kind": "real",
+          "supported": true
+        },
+        {
+          "name": "HandicapAccessible",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "FireExit",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "HasDrive",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "SelfClosing",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "SmokeStop",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        }
+      ]
+    },
+    {
+      "name": "Pset_SlabCommon",
+      "classes": [
+        "IFCSLAB",
+        "IFCSLABELEMENTEDCASE",
+        "IFCSLABSTANDARDCASE"
+      ],
+      "properties": [
+        {
+          "name": "Reference",
+          "type": "IfcIdentifier",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "Status",
+          "type": "PEnum_ElementStatus",
+          "kind": "enumerated",
+          "supported": false
+        },
+        {
+          "name": "AcousticRating",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "FireRating",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "PitchAngle",
+          "type": "IfcPlaneAngleMeasure",
+          "kind": "real",
+          "supported": true
+        },
+        {
+          "name": "Combustible",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "SurfaceSpreadOfFlame",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "Compartmentation",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "IsExternal",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "ThermalTransmittance",
+          "type": "IfcThermalTransmittanceMeasure",
+          "kind": "real",
+          "supported": true
+        },
+        {
+          "name": "LoadBearing",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        }
+      ]
+    },
+    {
+      "name": "Pset_WallCommon",
+      "classes": [
+        "IFCWALL",
+        "IFCWALLELEMENTEDCASE",
+        "IFCWALLSTANDARDCASE"
+      ],
+      "properties": [
+        {
+          "name": "Reference",
+          "type": "IfcIdentifier",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "Status",
+          "type": "PEnum_ElementStatus",
+          "kind": "enumerated",
+          "supported": false
+        },
+        {
+          "name": "AcousticRating",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "FireRating",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "Combustible",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "SurfaceSpreadOfFlame",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "ThermalTransmittance",
+          "type": "IfcThermalTransmittanceMeasure",
+          "kind": "real",
+          "supported": true
+        },
+        {
+          "name": "IsExternal",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "LoadBearing",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "ExtendToStructure",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "Compartmentation",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        }
+      ]
+    },
+    {
+      "name": "Pset_WindowCommon",
+      "classes": [
+        "IFCWINDOW",
+        "IFCWINDOWSTANDARDCASE"
+      ],
+      "properties": [
+        {
+          "name": "Reference",
+          "type": "IfcIdentifier",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "Status",
+          "type": "PEnum_ElementStatus",
+          "kind": "enumerated",
+          "supported": false
+        },
+        {
+          "name": "AcousticRating",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "FireRating",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "SecurityRating",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "IsExternal",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "Infiltration",
+          "type": "IfcVolumetricFlowRateMeasure",
+          "kind": "real",
+          "supported": true
+        },
+        {
+          "name": "ThermalTransmittance",
+          "type": "IfcThermalTransmittanceMeasure",
+          "kind": "real",
+          "supported": true
+        },
+        {
+          "name": "GlazingAreaFraction",
+          "type": "IfcPositiveRatioMeasure",
+          "kind": "real",
+          "supported": true
+        },
+        {
+          "name": "HasSillExternal",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "HasSillInternal",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "HasDrive",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "SmokeStop",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "FireExit",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "WaterTightnessRating",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "MechanicalLoadRating",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "WindLoadRating",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        }
+      ]
+    }
+  ],
+  "IFC4X3_ADD2": [
+    {
+      "name": "Pset_BeamCommon",
+      "classes": [
+        "IFCBEAM",
+        "IFCBEAMTYPE"
+      ],
+      "properties": [
+        {
+          "name": "Reference",
+          "type": "IfcIdentifier",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "Status",
+          "type": "PEnum_ElementStatus",
+          "kind": "enumerated",
+          "supported": false
+        },
+        {
+          "name": "Span",
+          "type": "IfcPositiveLengthMeasure",
+          "kind": "real",
+          "supported": true
+        },
+        {
+          "name": "Slope",
+          "type": "IfcPlaneAngleMeasure",
+          "kind": "real",
+          "supported": true
+        },
+        {
+          "name": "Roll",
+          "type": "IfcPlaneAngleMeasure",
+          "kind": "real",
+          "supported": true
+        },
+        {
+          "name": "IsExternal",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "ThermalTransmittance",
+          "type": "IfcThermalTransmittanceMeasure",
+          "kind": "real",
+          "supported": true
+        },
+        {
+          "name": "LoadBearing",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "FireRating",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        }
+      ]
+    },
+    {
+      "name": "Pset_ColumnCommon",
+      "classes": [
+        "IFCCOLUMN",
+        "IFCCOLUMNTYPE"
+      ],
+      "properties": [
+        {
+          "name": "Reference",
+          "type": "IfcIdentifier",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "Status",
+          "type": "PEnum_ElementStatus",
+          "kind": "enumerated",
+          "supported": false
+        },
+        {
+          "name": "Slope",
+          "type": "IfcPlaneAngleMeasure",
+          "kind": "real",
+          "supported": true
+        },
+        {
+          "name": "Roll",
+          "type": "IfcPlaneAngleMeasure",
+          "kind": "real",
+          "supported": true
+        },
+        {
+          "name": "IsExternal",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "ThermalTransmittance",
+          "type": "IfcThermalTransmittanceMeasure",
+          "kind": "real",
+          "supported": true
+        },
+        {
+          "name": "LoadBearing",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "FireRating",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        }
+      ]
+    },
+    {
+      "name": "Pset_DoorCommon",
+      "classes": [
+        "IFCDOOR",
+        "IFCDOORTYPE"
+      ],
+      "properties": [
+        {
+          "name": "Reference",
+          "type": "IfcIdentifier",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "Status",
+          "type": "PEnum_ElementStatus",
+          "kind": "enumerated",
+          "supported": false
+        },
+        {
+          "name": "FireRating",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "AcousticRating",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "SecurityRating",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "DurabilityRating",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "HygrothermalRating",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "WaterTightnessRating",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "MechanicalLoadRating",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "WindLoadRating",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "Infiltration",
+          "type": "IfcVolumetricFlowRateMeasure",
+          "kind": "real",
+          "supported": true
+        },
+        {
+          "name": "IsExternal",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "ThermalTransmittance",
+          "type": "IfcThermalTransmittanceMeasure",
+          "kind": "real",
+          "supported": true
+        },
+        {
+          "name": "GlazingAreaFraction",
+          "type": "IfcPositiveRatioMeasure",
+          "kind": "real",
+          "supported": true
+        },
+        {
+          "name": "HandicapAccessible",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "FireExit",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "HasDrive",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "SelfClosing",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "SmokeStop",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        }
+      ]
+    },
+    {
+      "name": "Pset_SlabCommon",
+      "classes": [
+        "IFCSLAB",
+        "IFCSLABTYPE"
+      ],
+      "properties": [
+        {
+          "name": "Reference",
+          "type": "IfcIdentifier",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "Status",
+          "type": "PEnum_ElementStatus",
+          "kind": "enumerated",
+          "supported": false
+        },
+        {
+          "name": "AcousticRating",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "FireRating",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "PitchAngle",
+          "type": "IfcPlaneAngleMeasure",
+          "kind": "real",
+          "supported": true
+        },
+        {
+          "name": "Combustible",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "SurfaceSpreadOfFlame",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "Compartmentation",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "IsExternal",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "ThermalTransmittance",
+          "type": "IfcThermalTransmittanceMeasure",
+          "kind": "real",
+          "supported": true
+        },
+        {
+          "name": "LoadBearing",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        }
+      ]
+    },
+    {
+      "name": "Pset_WallCommon",
+      "classes": [
+        "IFCWALL",
+        "IFCWALLSTANDARDCASE",
+        "IFCWALLTYPE"
+      ],
+      "properties": [
+        {
+          "name": "Reference",
+          "type": "IfcIdentifier",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "Status",
+          "type": "PEnum_ElementStatus",
+          "kind": "enumerated",
+          "supported": false
+        },
+        {
+          "name": "AcousticRating",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "FireRating",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "Combustible",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "SurfaceSpreadOfFlame",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "ThermalTransmittance",
+          "type": "IfcThermalTransmittanceMeasure",
+          "kind": "real",
+          "supported": true
+        },
+        {
+          "name": "IsExternal",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "LoadBearing",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "ExtendToStructure",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "Compartmentation",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        }
+      ]
+    },
+    {
+      "name": "Pset_WindowCommon",
+      "classes": [
+        "IFCWINDOW",
+        "IFCWINDOWTYPE"
+      ],
+      "properties": [
+        {
+          "name": "Reference",
+          "type": "IfcIdentifier",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "Status",
+          "type": "PEnum_ElementStatus",
+          "kind": "enumerated",
+          "supported": false
+        },
+        {
+          "name": "AcousticRating",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "FireRating",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "SecurityRating",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "IsExternal",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "Infiltration",
+          "type": "IfcVolumetricFlowRateMeasure",
+          "kind": "real",
+          "supported": true
+        },
+        {
+          "name": "ThermalTransmittance",
+          "type": "IfcThermalTransmittanceMeasure",
+          "kind": "real",
+          "supported": true
+        },
+        {
+          "name": "GlazingAreaFraction",
+          "type": "IfcPositiveRatioMeasure",
+          "kind": "real",
+          "supported": true
+        },
+        {
+          "name": "HasSillExternal",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "HasSillInternal",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "HasDrive",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "SmokeStop",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "FireExit",
+          "type": "IfcBoolean",
+          "kind": "boolean",
+          "supported": true
+        },
+        {
+          "name": "WaterTightnessRating",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "MechanicalLoadRating",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        },
+        {
+          "name": "WindLoadRating",
+          "type": "IfcLabel",
+          "kind": "string",
+          "supported": true
+        }
+      ]
+    }
+  ]
+}

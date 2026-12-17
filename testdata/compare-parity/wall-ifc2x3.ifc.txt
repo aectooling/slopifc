@@ -1,0 +1,10 @@
+ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('DesignTransferView'),'2;1');
+FILE_NAME('wall.ifc','2026-11-23T00:00:00',(''),(''),'','','');
+FILE_SCHEMA(('IFC2X3'));
+ENDSEC;
+DATA;
+#110=IFCWALL('0Cmp000000000000000110',$,'Wall 1',$,$,$,$,$);
+ENDSEC;
+END-ISO-10303-21;

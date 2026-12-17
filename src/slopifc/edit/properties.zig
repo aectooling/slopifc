@@ -1,0 +1,1605 @@
+//! Thin, transaction-scoped property helpers. All STEP encoding stays in Zig.
+const std = @import("std");
+const cold_host = @import("cold_host.zig").edit_cold_dependencies;
+const wasm_sort = cold_host.wasm_sort;
+const edit = cold_host.overlay;
+const checks = cold_host.checks;
+const Value = edit.values.Value;
+const Tokenizer = cold_host.parser_step_tokenizer.LazyTokenizer;
+const strings = cold_host.parser_step_string;
+const alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_$";
+
+/// Big-endian 128 host-supplied bits, with four leading zero bits.
+pub fn globalId(bits: [16]u8) [22]u8 {
+    var n = std.mem.readInt(u128, &bits, .big);
+    var out: [22]u8 = undefined;
+    var i: usize = out.len;
+    while (i != 0) {
+        i -= 1;
+        out[i] = alphabet[@intCast(n & 63)];
+        n >>= 6;
+    }
+    return out;
+}
+pub fn validGlobalId(id: []const u8) bool {
+    if (id.len != 22 or id[0] < '0' or id[0] > '3') return false;
+    for (id) |c| if (std.mem.indexOfScalar(u8, alphabet, c) == null) return false;
+    return true;
+}
+const IDs = std.ArrayList(u64);
+const Owner = struct { id: u64, type_object: bool, products: []const u64 };
+const Owners = std.ArrayList(Owner);
+fn appendCompact(comptime T: type, items: *std.ArrayList(T), a: std.mem.Allocator, item: T) !void {
+    if (items.items.len == items.capacity) try items.ensureTotalCapacityPrecise(a, @max(@as(usize, 1), items.capacity * 2));
+    items.appendAssumeCapacity(item);
+}
+
+const reference = cold_host.reference_index;
+fn stagedBound(o: *edit.EditOverlay) u32 {
+    return reference.bound(o);
+}
+fn removeId(ids: *IDs, id: u64) void {
+    var i: usize = 0;
+    while (i < ids.items.len) {
+        if (ids.items[i] == id) _ = ids.orderedRemove(i) else i += 1;
+    }
+}
+fn contains(ids: []const u64, id: u64) bool {
+    return std.mem.indexOfScalar(u64, ids, id) != null;
+}
+// Keep this edit-only decimal reader separate from std.fmt.parseInt: an extra
+// shared parseInt(u64) caller changes LLVM inlining in the immutable record scan.
+fn referenceId(digits: []const u8) !u64 {
+    if (digits.len == 0) return error.InvalidReference;
+    var id: u64 = 0;
+    for (digits) |c| {
+        if (c < '0' or c > '9') return error.InvalidReference;
+        const digit: u64 = c - '0';
+        if (id > (std.math.maxInt(u64) - digit) / 10) return error.InvalidReference;
+        id = id * 10 + digit;
+    }
+    return id;
+}
+pub fn references(a: std.mem.Allocator, text: []const u8) ![]const u64 {
+    var result: IDs = .empty;
+    errdefer result.deinit(a);
+    var tokens = Tokenizer.init(text);
+    while (true) switch (try tokens.next()) {
+        .ref_ => |digits| try appendCompact(u64, &result, a, try referenceId(digits)),
+        .eof => return result.toOwnedSlice(a),
+        else => {},
+    };
+}
+/// Whether `text` (an attribute) references `id`, without allocating. Same
+/// tokenization as `references`.
+pub fn referencesContain(text: []const u8, id: u64) !bool {
+    var tokens = Tokenizer.init(text);
+    while (true) switch (try tokens.next()) {
+        .ref_ => |digits| if (try referenceId(digits) == id) return true,
+        .eof => return false,
+        else => {},
+    };
+}
+pub fn rowFor(o: *edit.EditOverlay, base: edit.Base, id: u64) !u32 {
+    const row = if (o.pending != null and o.pending.?.created_by_id.get(id) != null) o.pending.?.created_by_id.get(id).? else o.appendedRow(id) orelse base.baseRowForId(id) orelse {
+        o.last_write_failure = .{ .entity = id, .reason = .missing_entity, .cause = error.UnknownEntity };
+        return error.UnknownEntity;
+    };
+    if (!o.stagedState(base, row).live()) {
+        o.last_write_failure = .{ .entity = id, .reason = .missing_entity, .cause = error.UnknownEntity };
+        return error.UnknownEntity;
+    }
+    return row;
+}
+pub fn record(o: *edit.EditOverlay, base: edit.Base, id: u64) ![]const u8 {
+    return o.bytes(base, o.stagedState(base, try rowFor(o, base, id)).record);
+}
+fn name(a: std.mem.Allocator, text: []const u8, index: usize) !?[]const u8 {
+    var tokens = Tokenizer.init(edit.EditOverlay.attr(text, index) orelse return error.InvalidPropertyGraph);
+    return switch (try tokens.next()) {
+        .string => |payload| try strings.decodeStringPayloadStrict(payload[1 .. payload.len - 1], try a.alloc(u8, payload.len)),
+        .omitted => null,
+        else => error.InvalidPropertyGraph,
+    };
+}
+/// `name`, borrowing a printable-ASCII string without quotes or backslashes
+/// (which decodes to itself) instead of tokenizing and copying it.
+fn plainName(a: std.mem.Allocator, text: []const u8, index: usize) !?[]const u8 {
+    const raw = edit.EditOverlay.attr(text, index) orelse return error.InvalidPropertyGraph;
+    if (raw.len >= 2 and raw[0] == '\'' and raw[raw.len - 1] == '\'') {
+        const payload = raw[1 .. raw.len - 1];
+        for (payload) |c| {
+            if (c < 0x20 or c > 0x7e or c == '\'' or c == '\\') break;
+        } else return payload;
+    }
+    return name(a, text, index);
+}
+fn sameName(a: ?[]const u8, b: ?[]const u8) bool {
+    return a != null and b != null and std.mem.eql(u8, a.?, b.?);
+}
+/// Typed ownership queries use the session reference index from #352. No second
+/// graph is retained; references always reflect commit, undo and redo.
+fn containsReference(raw: []const u8, id: u64) bool {
+    var scan = cold_host.ref_scan.Scanner.initFragment(raw);
+    while (scan.next()) |reference_id| if (reference_id == id) return true;
+    return false;
+}
+/// Edit-local SplitMix64 ID maps. A distinct context type keeps these from
+/// sharing hash-map instantiations with read-path sets.
+const EditIdContext = struct {
+    pub fn hash(_: EditIdContext, id: u64) u64 {
+        return cold_host.fast_hash.mix64(id);
+    }
+    pub fn eql(_: EditIdContext, left: u64, right: u64) bool {
+        return left == right;
+    }
+};
+fn IdMap(comptime V: type) type {
+    return std.HashMapUnmanaged(u64, V, EditIdContext, std.hash_map.default_max_load_percentage);
+}
+/// Exact membership of a target set, behind a range check and either one
+/// equality (a single target) or a two-probe 32 KiB Bloom filter, so most
+/// scanned references cost no hash-map probe. No false negatives.
+const Targets = struct {
+    const words = 4096;
+    map: IdMap(u32) = .empty,
+    min: u64 = std.math.maxInt(u64),
+    max: u64 = 0,
+    bloom: []u64 = &.{},
+    fn init(a: std.mem.Allocator, bloom_alloc: std.mem.Allocator, ids: []const u64, with_bloom: bool) !Targets {
+        var self: Targets = .{};
+        try self.map.ensureTotalCapacity(a, @intCast(ids.len));
+        for (ids, 0..) |id, i| {
+            const slot = self.map.getOrPutAssumeCapacity(id);
+            if (!slot.found_existing) slot.value_ptr.* = @intCast(i);
+            self.min = @min(self.min, id);
+            self.max = @max(self.max, id);
+        }
+        if (!with_bloom or self.min == self.max) return self;
+        self.bloom = try bloom_alloc.alloc(u64, words);
+        @memset(self.bloom, 0);
+        for (ids) |id| {
+            const h = cold_host.fast_hash.mix64(id);
+            for ([_]u64{ h, h >> 32 }) |probe| self.bloom[word(probe)] |= bit(probe);
+        }
+        return self;
+    }
+    fn deinit(self: *Targets, bloom_alloc: std.mem.Allocator) void {
+        if (self.bloom.len != 0) bloom_alloc.free(self.bloom);
+    }
+    inline fn mayContain(self: *const Targets, id: u64) bool {
+        if (id < self.min or id > self.max) return false;
+        if (self.bloom.len == 0) return true;
+        const h = cold_host.fast_hash.mix64(id);
+        return self.bloom[word(h)] & bit(h) != 0 and self.bloom[word(h >> 32)] & bit(h >> 32) != 0;
+    }
+    inline fn word(probe: u64) usize {
+        return @intCast((probe >> 6) % words);
+    }
+    inline fn bit(probe: u64) u64 {
+        return @as(u64, 1) << @intCast(probe & 63);
+    }
+    inline fn get(self: *const Targets, id: u64) ?u32 {
+        if (!self.mayContain(id)) return null;
+        if (self.min == self.max) return 0;
+        return self.map.get(id);
+    }
+    /// Whether any reference in `raw` (scanned as a fragment) is a target.
+    fn mentionedIn(self: *const Targets, raw: []const u8) bool {
+        var scan = cold_host.ref_scan.Scanner.initFragment(raw);
+        while (scan.next()) |reference_id| if (self.mayContain(reference_id) and self.map.contains(reference_id)) return true;
+        return false;
+    }
+};
+/// A plain `#digits` reference with at most 18 digits (never overflowing),
+/// exactly what `references` returns as its only element; else null.
+fn plainReference(raw: []const u8) ?u64 {
+    if (raw.len < 2 or raw.len > 19 or raw[0] != '#') return null;
+    var id: u64 = 0;
+    for (raw[1..]) |c| {
+        if (c < '0' or c > '9') return null;
+        id = id * 10 + (c - '0');
+    }
+    return id;
+}
+/// Iterates a plain `(#d,#d,...)` list without allocating: `ok` is false
+/// unless the whole list is plain, with 1..18 digits per reference, so the
+/// tokenizer would return the same references without error.
+const PlainList = struct {
+    raw: []const u8,
+    pos: usize = 1,
+    fn init(raw: []const u8) ?PlainList {
+        if (raw.len < 4 or raw[0] != '(' or raw[raw.len - 1] != ')') return null;
+        var digits: usize = 0;
+        for (raw[1 .. raw.len - 1], 1..) |c, i| switch (c) {
+            '#' => {
+                if (raw[i - 1] != '(' and raw[i - 1] != ',') return null;
+                digits = 0;
+            },
+            '0'...'9' => {
+                digits += 1;
+                if (digits > 18 or (raw[i - 1] != '#' and (raw[i - 1] < '0' or raw[i - 1] > '9'))) return null;
+            },
+            ',' => if (digits == 0 or raw[i - 1] < '0' or raw[i - 1] > '9') return null,
+            else => return null,
+        };
+        if (raw[raw.len - 2] < '0' or raw[raw.len - 2] > '9') return null;
+        return .{ .raw = raw };
+    }
+    fn next(self: *PlainList) ?u64 {
+        if (self.pos >= self.raw.len - 1) return null;
+        var i = self.pos + 1;
+        var id: u64 = 0;
+        while (self.raw[i] >= '0' and self.raw[i] <= '9') : (i += 1) id = id * 10 + (self.raw[i] - '0');
+        self.pos = i + 1;
+        return id;
+    }
+};
+/// A relationship's definitions (attribute 5), read once on first use. A
+/// plain single reference needs no tokenizer or allocation.
+const Definitions = struct {
+    text: []const u8,
+    ids: ?[]const u64 = null,
+    single: [1]u64 = undefined,
+    fn get(self: *Definitions, a: std.mem.Allocator) ![]const u64 {
+        if (self.ids) |ids| return ids;
+        const raw = edit.EditOverlay.attr(self.text, 5) orelse return error.InvalidPropertyGraph;
+        if (plainReference(raw)) |set| {
+            self.single[0] = set;
+            self.ids = &self.single;
+        } else self.ids = try references(a, raw);
+        return self.ids.?;
+    }
+};
+/// Fast single-pass parse of attributes 4 (`RelatedObjects`) and optional plain
+/// `#id` attribute 5 (`RelatingPropertyDefinition`) for canonical
+/// `IfcRelDefinesByProperties` records. Returns null on any escape, comment,
+/// whitespace, or non-plain list so the caller falls back to the exact path.
+const CanonicalRel = struct {
+    members: PlainList,
+    single_set: ?u64,
+};
+fn canonicalRel(text: []const u8) ?CanonicalRel {
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) switch (text[i]) {
+        '(' => {
+            i += 1;
+            break;
+        },
+        '\'', '"', '/' => return null,
+        else => {},
+    } else return null;
+    // Skip attributes 0..3 (GlobalId, OwnerHistory, Name, Description).
+    for (0..4) |_| {
+        if (i >= text.len) return null;
+        if (text[i] == '\'') {
+            i += 1;
+            while (i < text.len and text[i] != '\'') : (i += 1) {}
+            if (i >= text.len) return null;
+            i += 1;
+            if (i < text.len and text[i] == '\'') return null;
+        } else {
+            while (i < text.len) : (i += 1) switch (text[i]) {
+                ',' => break,
+                '\'', '"', '(', ')', '/', ';' => return null,
+                else => {},
+            };
+        }
+        if (i >= text.len or text[i] != ',') return null;
+        i += 1;
+    }
+    // Attribute 4: plain `(#d,#d,...)` list.
+    if (i >= text.len or text[i] != '(') return null;
+    const list_start = i;
+    i += 1;
+    var digits: usize = 0;
+    while (i < text.len) : (i += 1) switch (text[i]) {
+        ')' => {
+            if (digits == 0) return null;
+            i += 1;
+            break;
+        },
+        '#' => {
+            if (text[i - 1] != '(' and text[i - 1] != ',') return null;
+            digits = 0;
+        },
+        '0'...'9' => {
+            digits += 1;
+            if (digits > 18 or (text[i - 1] != '#' and (text[i - 1] < '0' or text[i - 1] > '9'))) return null;
+        },
+        ',' => if (digits == 0 or text[i - 1] < '0' or text[i - 1] > '9') return null,
+        else => return null,
+    } else return null;
+    const members: PlainList = .{ .raw = text[list_start..i] };
+    // Require the attribute separator after attribute 4 so malformed suffixes
+    // like `(#10)#11` take the fallback scanner instead of truncating early.
+    if (i >= text.len or text[i] != ',') return null;
+    // Attribute 5: optional fast `#digits` (1..18 digits) followed by `)` or `,`.
+    var single_set: ?u64 = null;
+    if (i + 2 < text.len and text[i + 1] == '#') {
+        const start5 = i + 2;
+        const limit5 = @min(text.len, start5 + 18);
+        var j = start5;
+        var set_id: u64 = 0;
+        while (j < limit5 and text[j] >= '0' and text[j] <= '9') : (j += 1) {
+            set_id = set_id * 10 + (text[j] - '0');
+        }
+        if (j > start5 and j < text.len and (text[j] == ')' or text[j] == ',')) {
+            single_set = set_id;
+        }
+    }
+    return .{ .members = members, .single_set = single_set };
+}
+/// The GlobalId bytes of a record whose argument list starts `('22 bytes',`
+/// (or `)`), borrowed; null for any other shape. As in `argumentListStart`,
+/// the list opens at the first '(' unless a quote or comment comes first.
+fn canonicalGuid(text: []const u8) ?*const [22]u8 {
+    for (text, 0..) |c, open| switch (c) {
+        '(' => {
+            if (text.len - open <= 25 or text[open + 1] != '\'' or text[open + 24] != '\'' or (text[open + 25] != ',' and text[open + 25] != ')')) return null;
+            return text[open + 2 ..][0..22];
+        },
+        '\'', '"', '/' => return null,
+        else => {},
+    };
+    return null;
+}
+/// The few GlobalIds a flush still checks, compared by their first four
+/// bytes before all 22. Keys hold no quote or backslash, so a canonical
+/// record's raw bytes match one exactly when its decoded GlobalId does.
+const ActiveGuids = struct {
+    len: usize = 0,
+    keys: [8][22]u8 = undefined,
+    prefixes: [8]u32 = undefined,
+    fn add(self: *ActiveGuids, key: *const [22]u8) bool {
+        if (self.len == self.keys.len) return false;
+        for (key) |c| if (c == '\'' or c == '\\') return false;
+        self.keys[self.len] = key.*;
+        self.prefixes[self.len] = std.mem.readInt(u32, key[0..4], .little);
+        self.len += 1;
+        return true;
+    }
+    fn find(self: *const ActiveGuids, raw: *const [22]u8) ?[22]u8 {
+        const prefix = std.mem.readInt(u32, raw[0..4], .little);
+        for (self.prefixes[0..self.len], self.keys[0..self.len]) |candidate, key| {
+            if (candidate == prefix and std.mem.eql(u8, &key, raw)) return key;
+        }
+        return null;
+    }
+};
+pub fn referenceOwners(o: *edit.EditOverlay, base: edit.Base, id: u64, kind: u32, a: std.mem.Allocator) ![]const u64 {
+    try o.ensureReferenceIndexForHelper(base);
+    var result: IDs = .empty;
+    if (id == 0) return result.items;
+    for (try o.referenceHolders(base, id, a)) |holder| {
+        const row = try rowFor(o, base, holder);
+        const entry = o.state(base, row).record;
+        const text = try record(o, base, holder);
+        const root: []const u8 = switch (kind) {
+            0 => "IFCPROPERTYSET",
+            1 => "IFCROOT",
+            2, 4 => "IFCRELDEFINESBYTYPE",
+            3 => "IFCRELDEFINESBYPROPERTIES",
+            else => return error.InvalidPropertyRequest,
+        };
+        if (!reference.isA(base, entry.type_id, root)) continue;
+        switch (kind) {
+            0 => {
+                if (containsReference(edit.EditOverlay.attr(text, 4) orelse continue, id)) try result.append(a, holder);
+            },
+            1 => {
+                const attr: usize = if (reference.isA(base, entry.type_id, "IFCTYPEOBJECT")) 5 else if (reference.isA(base, entry.type_id, "IFCRELDEFINESBYPROPERTIES")) 5 else continue;
+                if (containsReference(edit.EditOverlay.attr(text, attr) orelse continue, id)) try result.append(a, holder);
+            },
+            2 => {
+                if (containsReference(edit.EditOverlay.attr(text, 5) orelse continue, id)) try result.appendSlice(a, try references(a, edit.EditOverlay.attr(text, 4).?));
+            },
+            3 => {
+                if (containsReference(edit.EditOverlay.attr(text, 4) orelse continue, id)) try result.append(a, holder);
+            },
+            4 => {
+                if (containsReference(edit.EditOverlay.attr(text, 4) orelse continue, id)) try result.appendSlice(a, try references(a, edit.EditOverlay.attr(text, 5).?));
+            },
+            else => unreachable,
+        }
+    }
+    wasm_sort.sortUnstable(u64, result.items, {}, std.sort.asc(u64));
+    var n: usize = 0;
+    for (result.items) |value| {
+        if (n == 0 or result.items[n - 1] != value) {
+            result.items[n] = value;
+            n += 1;
+        }
+    }
+    return result.items[0..n];
+}
+/// Immutable name candidates only: no product/set links are cached. Live
+/// ownership always comes from #352's current session reference index. Edited
+/// and appended names are overlaid at query time, so renames cannot go stale.
+pub const PropertyNames = struct {
+    const Entry = struct { hash: u64, id: u64 };
+    allocator: std.mem.Allocator,
+    entries: []Entry,
+    pub fn init(a: std.mem.Allocator, base: edit.Base) !PropertyNames {
+        return initCancellable(a, base, null);
+    }
+    /// Native lazy build under the owner lock: polls the caller's token
+    /// between record blocks, as reference index preparation does. A
+    /// cancelled build returns nothing.
+    pub fn initCancellable(a: std.mem.Allocator, base: edit.Base, cancellation: ?reference.Index.Cancellation) !PropertyNames {
+        var entries: std.ArrayList(Entry) = .empty;
+        errdefer entries.deinit(a);
+        var temporary = std.heap.ArenaAllocator.init(a);
+        defer temporary.deinit();
+        for (base.store.type_ids, 0..) |kind, row| {
+            if (cancellation) |token| if (row & 4095 == 0) try token.check();
+            if (!reference.isA(base, kind, "IFCPROPERTYSINGLEVALUE")) continue;
+            const decoded = (name(temporary.allocator(), base.store.recordAt(row).?, 0) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => continue,
+            }) orelse continue;
+            try entries.append(a, .{ .hash = std.hash.Wyhash.hash(0, decoded), .id = base.store.express_ids.at(row) });
+            _ = temporary.reset(.retain_capacity);
+        }
+        wasm_sort.sortUnstable(Entry, entries.items, {}, lessThan);
+        return .{ .allocator = a, .entries = try entries.toOwnedSlice(a) };
+    }
+    fn lessThan(_: void, left: Entry, right: Entry) bool {
+        return left.hash < right.hash or (left.hash == right.hash and left.id < right.id);
+    }
+    pub fn deinit(self: *PropertyNames) void {
+        self.allocator.free(self.entries);
+    }
+    fn matching(self: *const PropertyNames, value: []const u8) []const Entry {
+        const hash = std.hash.Wyhash.hash(0, value);
+        var low: usize = 0;
+        var high: usize = self.entries.len;
+        while (low < high) {
+            const middle = low + (high - low) / 2;
+            if (self.entries[middle].hash < hash) low = middle + 1 else high = middle;
+        }
+        var end = low;
+        while (end < self.entries.len and self.entries[end].hash == hash) end += 1;
+        return self.entries[low..end];
+    }
+};
+/// Occurrence masks/cohorts use exact native naming/ownership publications
+/// and field name. They retain IDs, never body handles or client-owned links.
+/// Commit/undo/redo update visibility_revision for naming/ownership changes;
+/// value-only changes, save points and clearHistory preserve current cohorts.
+pub const VisibilityCache = struct {
+    const Mask = cold_host.map.Map(u64, void);
+    const Item = struct { set_name: []const u8, property_name: []const u8, mask: Mask };
+    const Users = struct { set: u64, property: u64, ids: []const u64 };
+    arena: std.heap.ArenaAllocator,
+    revision: ?u64 = null,
+    items: std.ArrayList(Item) = .empty,
+    users: std.ArrayList(Users) = .empty,
+    fn sync(self: *VisibilityCache, o: *edit.EditOverlay) void {
+        if (self.revision != o.visibility_revision) {
+            _ = self.arena.reset(.retain_capacity);
+            self.items = .empty;
+            self.users = .empty;
+            self.revision = o.visibility_revision;
+        }
+    }
+    pub fn init(a: std.mem.Allocator) VisibilityCache {
+        return .{ .arena = .init(a) };
+    }
+    pub fn deinit(self: *VisibilityCache) void {
+        self.arena.deinit();
+    }
+    pub fn prepare(self: *VisibilityCache, o: *edit.EditOverlay, base: edit.Base, names: *const PropertyNames, scratch: std.mem.Allocator) !void {
+        // Prepare the common query workspace and scanner before the first edit.
+        _ = try self.get(o, base, names, "", "", scratch);
+    }
+    noinline fn get(self: *VisibilityCache, o: *edit.EditOverlay, base: edit.Base, names: *const PropertyNames, set_name: []const u8, property_name: []const u8, a: std.mem.Allocator) !Mask {
+        self.sync(o);
+        for (self.items.items) |item| if (std.mem.eql(u8, item.set_name, set_name) and std.mem.eql(u8, item.property_name, property_name)) return item.mask;
+        // The immutable candidate range is already unique. A small touched/appended
+        // tail can repeat an ID safely: sets_seen deduplicates live set ownership.
+        // Avoid building a second hash table for every same-name definition query.
+        var candidates: IDs = .empty;
+        const matching = names.matching(property_name);
+        try candidates.ensureTotalCapacityPrecise(a, matching.len + o.touched_map.count() + o.appended.items.len + o.bulk_overrides.count());
+        for (matching) |entry| candidates.appendAssumeCapacity(entry.id);
+        var touched = o.touched_map.keyIterator();
+        while (touched.next()) |row| {
+            const state = o.state(base, row.*);
+            if (state == .record and reference.isA(base, state.record.type_id, "IFCPROPERTYSINGLEVALUE")) candidates.appendAssumeCapacity(o.idAt(base, row.*));
+        }
+        for (o.appended.items, 0..) |state, i| if (state == .record and reference.isA(base, state.record.type_id, "IFCPROPERTYSINGLEVALUE")) candidates.appendAssumeCapacity(o.idAt(base, o.ordinaryRow(@intCast(i))));
+        var overrides = o.bulk_overrides.iterator();
+        while (overrides.next()) |item| {
+            const state = item.value_ptr.*;
+            if (state == .record and reference.isA(base, state.record.type_id, "IFCPROPERTYSINGLEVALUE")) candidates.appendAssumeCapacity(o.idAt(base, item.key_ptr.*));
+        }
+        var masked: cold_host.map.Map(u64, void) = .empty;
+        var sets_seen: cold_host.map.Map(u64, void) = .empty;
+        for (candidates.items) |id| {
+            const row = rowFor(o, base, id) catch continue;
+            if (!reference.isA(base, o.state(base, row).record.type_id, "IFCPROPERTYSINGLEVALUE")) continue;
+            if (!std.mem.eql(u8, property_name, (try name(a, try record(o, base, id), 0)) orelse "")) continue;
+            for (try referenceOwners(o, base, id, 0, a)) |occurrence| {
+                if (sets_seen.contains(occurrence)) continue;
+                try sets_seen.put(a, occurrence, {});
+                if (!std.mem.eql(u8, set_name, (try name(a, try record(o, base, occurrence), 2)) orelse "")) continue;
+                for (try referenceOwners(o, base, occurrence, 1, a)) |owner| {
+                    const owner_row = try rowFor(o, base, owner);
+                    if (!reference.isA(base, o.state(base, owner_row).record.type_id, "IFCRELDEFINESBYPROPERTIES")) continue;
+                    for (try references(a, edit.EditOverlay.attr(try record(o, base, owner), 4).?)) |product| try masked.put(self.arena.allocator(), product, {});
+                }
+            }
+        }
+        const retained = self.arena.allocator();
+        try self.items.append(retained, .{ .set_name = try retained.dupe(u8, set_name), .property_name = try retained.dupe(u8, property_name), .mask = masked });
+        return masked;
+    }
+};
+pub fn visibleProducts(o: *edit.EditOverlay, base: edit.Base, names: *const PropertyNames, visibility: *VisibilityCache, set: u64, property: u64, a: std.mem.Allocator) ![]const u64 {
+    if (o.pending != null) return error.TransactionActive;
+    visibility.sync(o);
+    for (visibility.users.items) |cached| if (cached.set == set and cached.property == property) return cached.ids;
+    const set_body = try record(o, base, set);
+    if (!containsReference(edit.EditOverlay.attr(set_body, 4) orelse return error.InvalidPropertyGraph, property)) return &.{};
+    const ids = try visibleProductsUncached(o, base, names, visibility, set, property, a);
+    const retained = visibility.arena.allocator();
+    const copied = try retained.dupe(u64, ids);
+    try visibility.users.append(retained, .{ .set = set, .property = property, .ids = copied });
+    return copied;
+}
+fn visibleProductsUncached(o: *edit.EditOverlay, base: edit.Base, names: *const PropertyNames, visibility: *VisibilityCache, set: u64, property: u64, a: std.mem.Allocator) ![]const u64 {
+    const set_name = try name(a, try record(o, base, set), 2) orelse "";
+    const property_name = try name(a, try record(o, base, property), 0) orelse "";
+    const owners = try referenceOwners(o, base, set, 1, a);
+    if (owners.len == 1) {
+        const row = try rowFor(o, base, owners[0]);
+        if (reference.isA(base, o.state(base, row).record.type_id, "IFCTYPEOBJECT")) {
+            const masked = try visibility.get(o, base, names, set_name, property_name, a);
+            const members = try referenceOwners(o, base, owners[0], 2, a);
+            if (masked.count() == 0) return members;
+            var count: usize = 0;
+            for (members) |id| if (!masked.contains(id)) {
+                @constCast(members)[count] = id;
+                count += 1;
+            };
+            return members[0..count];
+        }
+    }
+    var seen: cold_host.map.Map(u64, void) = .empty;
+    var result: IDs = .empty;
+    for (owners) |owner| {
+        const owner_row = try rowFor(o, base, owner);
+        const inherited = reference.isA(base, o.state(base, owner_row).record.type_id, "IFCTYPEOBJECT");
+        const masked = if (inherited) try visibility.get(o, base, names, set_name, property_name, a) else VisibilityCache.Mask.empty;
+        const members = if (inherited) try referenceOwners(o, base, owner, 2, a) else try references(a, edit.EditOverlay.attr(try record(o, base, owner), 4).?);
+        for (members) |product| if ((!inherited or !masked.contains(product)) and !seen.contains(product)) {
+            try seen.put(a, product, {});
+            try result.append(a, product);
+        };
+    }
+    return result.items;
+}
+
+pub const Property = struct { name: []const u8, value: Value };
+pub const OwnerHistory = union(enum) {
+    /// IFC4+ may omit it. IFC2X3 must supply a reference or request create/reuse.
+    omitted,
+    existing: u64,
+    create_or_reuse: struct { user: u64, application: u64, timestamp: i64 },
+};
+
+/// Resolve a live OwnerHistory or stage a new one for the given user/application.
+pub fn ensureOwnerHistory(o: *edit.EditOverlay, base: edit.Base, request: OwnerHistory) !u64 {
+    if (o.pending == null) return error.NoTransaction;
+    errdefer o.abort();
+    if (request == .omitted) return error.OwnerHistoryRequired;
+    var batch = try Batch.init(o, base, &.{});
+    defer batch.deinit();
+    return (try batch.history(request)).ref;
+}
+pub const ValueRoute = extern struct { product: u64, set: u64, property: u64 };
+pub const Scope = enum { products, shared_definition };
+pub const Edit = struct { products: []const u64, set: u64, property: u64, value: Value, scope: Scope = .products, owner_history: OwnerHistory = .omitted, value_type: ?[]const u8 = null, create_name: ?[]const u8 = null, new_property: bool = false };
+/// The root each GlobalId mint creates (grasshopper-edit.md section 3.4).
+pub const GuidRole = enum { pset, rel_defines, split_pset, split_rel, carry_rel, replacement_pset, type_pset, type_split_pset };
+/// A role-aware GlobalId source. Edit-list lowering passes one instead of the
+/// flat entropy pool; `related` is the relationship a `carry_rel` copies.
+pub const GuidSource = struct {
+    context: *anyopaque,
+    mint: *const fn (context: *anyopaque, role: GuidRole, related: u64) anyerror![22]u8,
+};
+/// One property of a type object's set for `Batch.editHolderValue`.
+pub const HolderProperty = struct { name: []const u8, value: Value, value_type: ?[]const u8 = null };
+
+/// One helper batch is one transaction. A batch can contain several value edits;
+/// memberships are accumulated and each relationship is serialized once at flush.
+pub const Batch = struct {
+    o: *edit.EditOverlay,
+    base: edit.Base,
+    arena: std.heap.ArenaAllocator,
+    entropy: []const u8,
+    entropy_used: usize = 0,
+    /// Replaces `entropy` when set. The flush collision check still runs.
+    guid_source: ?GuidSource = null,
+    /// Property records that are never written in place, even by their sole
+    /// holder: edit-list lowering keeps a record that several base sets shared.
+    keep_records: ?*const std.AutoHashMapUnmanaged(u64, void) = null,
+    collect_results: bool = false,
+    // Exact add-set property being validated; null for set-wide work.
+    property_request_index: ?usize = null,
+    value_results: std.ArrayList(ValueRoute) = .empty,
+    minted: std.AutoHashMapUnmanaged([22]u8, u32) = .empty,
+    definition_routes: std.AutoHashMapUnmanaged(u64, u64) = .empty,
+    source_properties: std.AutoHashMapUnmanaged(u64, []const u64) = .empty,
+    routes: std.AutoHashMapUnmanaged(struct { product: u64, set: u64 }, u64) = .empty,
+    product_types: std.AutoHashMapUnmanaged(u64, []const u64) = .empty,
+    memberships: std.AutoHashMapUnmanaged(u64, []const u64) = .empty,
+    pub fn init(o: *edit.EditOverlay, base: edit.Base, entropy: []const u8) !Batch {
+        if (o.pending == null) return error.NoTransaction;
+        try o.ensureReferenceIndexForHelper(base);
+        return initWithoutPreparingIndex(o, base, entropy);
+    }
+    pub fn initWithoutPreparingIndex(o: *edit.EditOverlay, base: edit.Base, entropy: []const u8) !Batch {
+        if (o.pending == null) return error.NoTransaction;
+        return .{ .o = o, .base = base, .arena = .init(o.allocator), .entropy = entropy };
+    }
+    pub fn deinit(self: *Batch) void {
+        self.arena.deinit();
+    }
+    fn a(self: *Batch) std.mem.Allocator {
+        return self.arena.allocator();
+    }
+    fn recordValueRoutes(self: *Batch, selected_ids: []const u64, target_set: u64, target_property: u64) !void {
+        if (!self.collect_results) return;
+        try self.value_results.ensureUnusedCapacity(self.a(), selected_ids.len);
+        for (selected_ids) |product| self.value_results.appendAssumeCapacity(.{ .product = product, .set = target_set, .property = target_property });
+    }
+    fn sync(self: *Batch) !void {
+        if (self.o.reference_index) |*index| try index.sync(self.o, self.base);
+    }
+    fn guid(self: *Batch, role: GuidRole, related: u64) ![22]u8 {
+        try self.sync();
+        const id = if (self.guid_source) |source| try source.mint(source.context, role, related) else id: {
+            if (self.entropy.len < 16) return error.InsufficientEntropy;
+            const bits = self.entropy[0..16].*;
+            self.entropy = self.entropy[16..];
+            self.entropy_used += 16;
+            break :id globalId(bits);
+        };
+        const entry = try self.minted.getOrPut(self.a(), id);
+        if (entry.found_existing) return error.DuplicateGlobalId;
+        entry.value_ptr.* = if (self.o.reference_index) |*index|
+            if (index.mayHaveGuid(id) or try index.hasBulkGuid(self.o, self.base, id)) 0 else std.math.maxInt(u32)
+        else
+            0;
+        return id;
+    }
+    /// Only minted IDs are retained. One raw live-root pass at flush checks
+    /// collisions with base, replacements and creations, including escaped IDs.
+    fn verifyMinted(self: *Batch) !void {
+        if (self.minted.count() == 0) return;
+        try self.sync();
+        if (self.o.reference_index) |*index| {
+            var minted = self.minted.iterator();
+            while (minted.next()) |entry| {
+                if (entry.value_ptr.* != std.math.maxInt(u32)) continue;
+                if (index.stagedGuidCount(entry.key_ptr.*) > 1) return error.DuplicateGlobalId;
+            }
+        }
+        var hits = self.minted.valueIterator();
+        var needs_exact = false;
+        while (hits.next()) |count| if (count.* != std.math.maxInt(u32)) {
+            needs_exact = true;
+        };
+        if (!needs_exact) return;
+        var candidates: std.AutoHashMapUnmanaged([22]u8, void) = .empty;
+        var minted_entries = self.minted.iterator();
+        while (minted_entries.next()) |entry| {
+            if (entry.value_ptr.* != std.math.maxInt(u32)) try candidates.put(self.a(), entry.key_ptr.*, {});
+            entry.value_ptr.* = std.math.maxInt(u32);
+        }
+        var counts = self.minted.valueIterator();
+        const is_root = try self.typeFlags("IFCROOT");
+        // A batch can mint then delete an intermediate relationship. Only IDs
+        // assigned to final live new roots are collision candidates at flush.
+        if (self.o.pending) |pending| for (pending.created.items) |created| {
+            const state = self.o.stagedState(self.base, created.row);
+            if (state != .record) continue;
+            const t = state.record.type_id;
+            if (t >= is_root.len or !is_root[t]) continue;
+            const raw = edit.EditOverlay.attr(self.o.bytes(self.base, state.record), 0) orelse continue;
+            if (raw.len == 24 and raw[0] == '\'' and raw[23] == '\'') {
+                if (self.minted.getPtr(raw[1..23].*)) |count| {
+                    if (candidates.contains(raw[1..23].*)) count.* = 0;
+                }
+            }
+        };
+        // A flush checks a few IDs (two for an added set): compare canonical
+        // records' bytes on the stack, decoding only the other records.
+        var active: ActiveGuids = .{};
+        var fast = true;
+        var remaining = self.minted.iterator();
+        while (remaining.next()) |entry| if (entry.value_ptr.* != std.math.maxInt(u32)) {
+            fast = fast and active.add(entry.key_ptr);
+        };
+        var count_roots: struct {
+            batch: *Batch,
+            active: ?*const ActiveGuids,
+            fn visit(c: *@This(), _: u32, entry: edit.Entry) !void {
+                const text = c.batch.o.bytes(c.batch.base, entry);
+                if (c.active) |keys| if (canonicalGuid(text)) |raw| return c.tally(keys.find(raw) orelse return);
+                try c.tally(reference.guidFromText(text) orelse return);
+            }
+            fn tally(c: *@This(), key: [22]u8) !void {
+                if (c.batch.minted.getPtr(key)) |seen| {
+                    if (seen.* == std.math.maxInt(u32)) return;
+                    seen.* += 1;
+                    if (seen.* > 1) return error.DuplicateGlobalId;
+                }
+            }
+        } = .{ .batch = self, .active = if (fast) &active else null };
+        try self.eachRowOfTypes(is_root, &count_roots);
+        counts = self.minted.valueIterator();
+        while (counts.next()) |count| if (count.* != 1 and count.* != std.math.maxInt(u32)) return error.DuplicateGlobalId;
+    }
+    fn holders(self: *Batch, target: u64) ![]const u64 {
+        return self.o.referenceHolders(self.base, target, self.a());
+    }
+    fn ownersFor(self: *Batch, set: u64) ![]const Owner {
+        var result: Owners = .empty;
+        for (try self.holders(set)) |id| {
+            const row = try rowFor(self.o, self.base, id);
+            const state = self.o.stagedState(self.base, row);
+            const t = state.record.type_id;
+            const typed = reference.isA(self.base, t, "IFCTYPEOBJECT");
+            if (!typed and !reference.isA(self.base, t, "IFCRELDEFINESBYPROPERTIES")) continue;
+            const definitions = try references(self.a(), edit.EditOverlay.attr(self.o.bytes(self.base, state.record), 5) orelse return error.InvalidPropertyGraph);
+            if (!contains(definitions, set)) continue;
+            try result.append(self.a(), .{ .id = id, .type_object = typed, .products = if (typed) &.{} else try self.membersFor(id) });
+        }
+        return result.items;
+    }
+    fn membersFor(self: *Batch, relationship_id: u64) ![]const u64 {
+        return self.memberships.get(relationship_id) orelse
+            try references(self.a(), edit.EditOverlay.attr(try record(self.o, self.base, relationship_id), 4) orelse return error.InvalidPropertyGraph);
+    }
+    fn hasType(self: *Batch, product: u64, type_id: u64) !bool {
+        if (self.product_types.get(product)) |types| return contains(types, type_id);
+        var types: IDs = .empty;
+        for (try self.holders(product)) |id| {
+            const row = try rowFor(self.o, self.base, id);
+            const state = self.o.stagedState(self.base, row);
+            if (!reference.isA(self.base, state.record.type_id, "IFCRELDEFINESBYTYPE")) continue;
+            const text = self.o.bytes(self.base, state.record);
+            if (!contains(try references(self.a(), edit.EditOverlay.attr(text, 4) orelse return error.InvalidPropertyGraph), product)) continue;
+            try types.appendSlice(self.a(), try references(self.a(), edit.EditOverlay.attr(text, 5) orelse return error.InvalidPropertyGraph));
+        }
+        try self.product_types.put(self.a(), product, types.items);
+        return contains(types.items, type_id);
+    }
+    fn occurrenceSets(self: *Batch, product: u64, ignored: []const u64) ![]const u64 {
+        const rel_props_type = self.base.schema.entityIndex("IFCRELDEFINESBYPROPERTIES");
+        var relationships: IDs = .empty;
+        for (try self.holders(product)) |id| {
+            const row = try rowFor(self.o, self.base, id);
+            const tid = self.o.stagedState(self.base, row).record.type_id;
+            if (rel_props_type) |expected| {
+                if (tid == expected or (tid != edit.unknown_type and self.base.schema.isA(tid, expected))) {
+                    try relationships.append(self.a(), id);
+                }
+            }
+        }
+        if (self.memberships.count() != 0) {
+            var it = self.memberships.iterator();
+            while (it.next()) |entry| if (contains(entry.value_ptr.*, product) and !contains(relationships.items, entry.key_ptr.*)) {
+                try relationships.append(self.a(), entry.key_ptr.*);
+            };
+        }
+        if (relationships.items.len == 0) return &.{};
+        var sets: IDs = .empty;
+        for (relationships.items) |id| {
+            if (contains(ignored, id) or !contains(try self.membersFor(id), product)) continue;
+            for (try references(self.a(), edit.EditOverlay.attr(try record(self.o, self.base, id), 5) orelse return error.InvalidPropertyGraph)) |set| {
+                if (!contains(sets.items, set)) try sets.append(self.a(), set);
+            }
+        }
+        return sets.items;
+    }
+    fn problem(self: *Batch, id: u64, err: anyerror, expected_type: ?[]const u8) anyerror {
+        const row = rowFor(self.o, self.base, id) catch null;
+        const type_id = if (row) |r| self.o.stagedState(self.base, r).record.type_id else edit.unknown_type;
+        self.o.last_write_failure = .{
+            .entity = id,
+            .cause = err,
+            .expected_type = expected_type,
+            .entity_type = if (type_id != edit.unknown_type) self.base.store.opaqueTypeName(type_id) orelse self.base.schema.entityName(type_id) else null,
+            .reason = switch (err) {
+                error.OpaqueEntityNotEditable => .entity_not_editable,
+                error.NotProduct, error.NotPropertySet, error.NotSingleValue, error.NotPropertyRelationship => .wrong_entity_type,
+                error.ProductDoesNotOwnSet => .product_not_owner,
+                error.OwnerHistoryRequired => .owner_history_required,
+                error.DuplicateProperty => .duplicate_property,
+                error.AmbiguousOccurrenceSet => .ambiguous_occurrence_set,
+                else => .invalid_value,
+            },
+        };
+        return err;
+    }
+    fn requireType(self: *Batch, id: u64, expected: []const u8, err: anyerror) !void {
+        const row = try rowFor(self.o, self.base, id);
+        const actual = self.o.stagedState(self.base, row).record.type_id;
+        checks.requireEditableType(self.base, actual) catch |failure| return self.problem(id, failure, null);
+        if (actual == edit.unknown_type or !self.base.schema.isA(actual, self.base.schema.entityIndex(expected).?))
+            return self.problem(id, err, expected);
+    }
+    fn products(self: *Batch, ids: []const u64) !void {
+        if (ids.len == 0) return error.EmptyProducts;
+        const product_type = self.base.schema.entityIndex("IFCPRODUCT").?;
+        var seen: IdMap(void) = .empty;
+        if (ids.len > 16) try seen.ensureTotalCapacity(self.a(), @intCast(ids.len));
+        // Type checks depend only on the type: selections are mostly one class.
+        var last_type: ?u16 = null;
+        for (ids, 0..) |id, i| {
+            const dup = if (ids.len <= 16)
+                contains(ids[0..i], id)
+            else
+                seen.getOrPutAssumeCapacity(id).found_existing;
+            if (dup) return self.problem(id, error.DuplicateProduct, null);
+            const row = try rowFor(self.o, self.base, id);
+            const actual = self.o.stagedState(self.base, row).record.type_id;
+            if (actual == last_type) continue;
+            checks.requireEditableType(self.base, actual) catch |failure| return self.problem(id, failure, null);
+            if (actual == edit.unknown_type or !self.base.schema.isA(actual, product_type))
+                return self.problem(id, error.NotProduct, "IFCPRODUCT");
+            last_type = actual;
+        }
+    }
+    fn refsValue(self: *Batch, ids: []const u64) !Value {
+        const values = try self.a().alloc(Value, ids.len);
+        for (values, ids) |*value, id| value.* = .{ .ref = id };
+        return .{ .list = values };
+    }
+    fn ownerHistoryRows(self: *Batch) ![]const u32 {
+        var rows: std.ArrayList(u32) = .empty;
+        if (self.o.reference_index) |*index| {
+            try rows.appendSlice(self.a(), index.owner_rows);
+            // Raw replacement can turn any original base type into OwnerHistory.
+            var touched = self.o.touched_map.keyIterator();
+            while (touched.next()) |row| try rows.append(self.a(), row.*);
+            const type_id = self.base.schema.entityIndex("IFCOWNERHISTORY").?;
+            if (self.o.per_type_appended.get(type_id)) |appended| try rows.appendSlice(self.a(), appended.items);
+            var overrides = self.o.bulk_overrides.iterator();
+            while (overrides.next()) |item| {
+                const state = item.value_ptr.*;
+                if (state == .record and state.record.type_id == type_id) try rows.append(self.a(), item.key_ptr.*);
+            }
+            if (self.o.pending) |pending| {
+                var staged = pending.latest.keyIterator();
+                while (staged.next()) |row| try rows.append(self.a(), row.*);
+            }
+            wasm_sort.sortUnstable(u32, rows.items, {}, std.sort.asc(u32));
+        } else {
+            var collect: struct {
+                batch: *Batch,
+                rows: *std.ArrayList(u32),
+                fn visit(c: *@This(), row: u32, _: edit.Entry) !void {
+                    try c.rows.append(c.batch.a(), row);
+                }
+            } = .{ .batch = self, .rows = &rows };
+            try self.eachRowOfTypes(try self.typeFlags("IFCOWNERHISTORY"), &collect);
+            wasm_sort.sortUnstable(u32, rows.items, {}, std.sort.asc(u32));
+        }
+        return rows.items;
+    }
+    fn history(self: *Batch, requested: OwnerHistory) !Value {
+        return switch (requested) {
+            .omitted => if (self.base.schema == .ifc2x3) error.OwnerHistoryRequired else .omitted,
+            .existing => |id| blk: {
+                const row = try rowFor(self.o, self.base, id);
+                if (self.o.stagedState(self.base, row).record.type_id != self.base.schema.entityIndex("IFCOWNERHISTORY").?) return self.problem(id, error.InvalidOwnerHistory, "IFCOWNERHISTORY");
+                break :blk .{ .ref = id };
+            },
+            .create_or_reuse => |request| blk: {
+                for ([_]struct { id: u64, type_name: []const u8 }{ .{ .id = request.user, .type_name = "IFCPERSONANDORGANIZATION" }, .{ .id = request.application, .type_name = "IFCAPPLICATION" } }) |item| {
+                    const row = try rowFor(self.o, self.base, item.id);
+                    if (self.o.stagedState(self.base, row).record.type_id != self.base.schema.entityIndex(item.type_name).?) return self.problem(item.id, error.InvalidOwnerHistory, item.type_name);
+                }
+                if (request.timestamp < 0) return error.InvalidOwnerHistory;
+                for (try self.ownerHistoryRows()) |index| {
+                    const state = self.o.stagedState(self.base, @intCast(index));
+                    if (state != .record or state.record.type_id != self.base.schema.entityIndex("IFCOWNERHISTORY").?) continue;
+                    const text = self.o.bytes(self.base, state.record);
+                    const users = try references(self.a(), edit.EditOverlay.attr(text, 0) orelse continue);
+                    const apps = try references(self.a(), edit.EditOverlay.attr(text, 1) orelse continue);
+                    if (users.len == 1 and apps.len == 1 and users[0] == request.user and apps[0] == request.application)
+                        break :blk .{ .ref = self.o.idAt(self.base, @intCast(index)) };
+                }
+                break :blk .{ .ref = try self.o.createTyped(self.base, "IFCOWNERHISTORY", &.{ .{ .ref = request.user }, .{ .ref = request.application }, .omitted, .{ .enumeration = "ADDED" }, .{ .integer = request.timestamp }, .omitted, .omitted, .{ .integer = request.timestamp } }) };
+            },
+        };
+    }
+    fn relationship(self: *Batch, ids: []const u64, set: u64, owner: Value, role: GuidRole) !u64 {
+        const id = try self.guid(role, 0);
+        return self.o.createTyped(self.base, "IFCRELDEFINESBYPROPERTIES", &.{ .{ .string = &id }, owner, .omitted, .omitted, try self.refsValue(ids), .{ .ref = set } });
+    }
+    pub fn addSet(self: *Batch, ids: []const u64, set_name: []const u8, properties: []const Property, requested_history: OwnerHistory) !u64 {
+        errdefer self.o.abort();
+        try self.products(ids);
+        try self.sync();
+        try self.checkOccurrenceNames(ids, &.{}, &.{}, set_name);
+        if (properties.len == 0) return error.EmptyProperties;
+        const owner = self.history(requested_history) catch |err| return if (err == error.OwnerHistoryRequired) self.problem(ids[0], err, "IFCOWNERHISTORY") else err;
+        const properties_ids = try self.a().alloc(u64, properties.len);
+        for (properties, 0..) |property, i| {
+            self.property_request_index = i;
+            for (properties[0..i]) |previous| if (std.mem.eql(u8, previous.name, property.name)) return self.problem(ids[0], error.DuplicateProperty, null);
+            try singleValue(self.o, self.base, 0, property.value);
+            properties_ids[i] = try self.o.createTyped(self.base, "IFCPROPERTYSINGLEVALUE", &.{ .{ .string = property.name }, .omitted, property.value, .omitted });
+        }
+        self.property_request_index = null;
+        const guid_value = try self.guid(.pset, 0);
+        const set = try self.o.createTyped(self.base, "IFCPROPERTYSET", &.{ .{ .string = &guid_value }, owner, .{ .string = set_name }, .omitted, try self.refsValue(properties_ids) });
+        _ = try self.relationship(ids, set, owner, .rel_defines);
+        try self.sync();
+        return set;
+    }
+    fn clone(self: *Batch, id: u64) !u64 {
+        const body = try record(self.o, self.base, id);
+        // Inter-record trivia and tolerated stray bytes belong to the source,
+        // never to the new statement (as with typed attribute replacement).
+        const text = body[0..try cold_host.writer.statementEnd(body)];
+        var tokens = Tokenizer.init(text);
+        if (try tokens.next() != .ref_ or try tokens.next() != .equals) return error.InvalidPropertyGraph;
+        const equals = tokens.position() - 1;
+        const new_id = try self.o.reserveIds(self.base, 1);
+        const statement = try std.fmt.allocPrint(self.a(), "#{d}{s}", .{ new_id, text[equals..] });
+        _ = try self.o.create(self.base, statement);
+        return new_id;
+    }
+    fn ownerValue(self: *Batch, text: []const u8, fallback: OwnerHistory) !Value {
+        const ids = try references(self.a(), edit.EditOverlay.attr(text, 1) orelse return error.InvalidPropertyGraph);
+        if (ids.len == 1) return self.history(.{ .existing = ids[0] });
+        return self.history(fallback) catch |err| {
+            if (err == error.OwnerHistoryRequired) {
+                var tokens = Tokenizer.init(text);
+                const first = try tokens.next();
+                if (first == .ref_) return self.problem(try referenceId(first.ref_), err, "IFCOWNERHISTORY");
+            }
+            return err;
+        };
+    }
+    pub fn editValue(self: *Batch, input: Edit) !u64 {
+        var request = input;
+        errdefer self.o.abort();
+        try self.products(request.products);
+        try self.sync();
+        try self.requireType(request.set, "IFCPROPERTYSET", error.NotPropertySet);
+        const original = try record(self.o, self.base, request.set);
+        const creating = request.create_name != null;
+        if (request.create_name) |property_name| {
+            for (try references(self.a(), edit.EditOverlay.attr(original, 4) orelse return error.NotPropertySet)) |candidate| {
+                if (sameName(try name(self.a(), try record(self.o, self.base, candidate), 0), property_name)) return error.DuplicateProperty;
+            }
+            try singleValue(self.o, self.base, 0, request.value);
+            request.property = try self.o.createTyped(self.base, "IFCPROPERTYSINGLEVALUE", &.{ .{ .string = property_name }, .omitted, request.value, .omitted });
+            request.new_property = true;
+        }
+        // Resolve existence before testing membership: an absent property is
+        // different from an existing property belonging to another definition.
+        const property_text = try record(self.o, self.base, request.property);
+        try self.requireType(request.property, "IFCPROPERTYSINGLEVALUE", error.NotSingleValue);
+        const members = try references(self.a(), edit.EditOverlay.attr(original, 4) orelse return error.NotPropertySet);
+        const source = try self.source_properties.getOrPut(self.a(), request.set);
+        if (!source.found_existing) source.value_ptr.* = members;
+        if (!creating and !contains(members, request.property) and !contains(source.value_ptr.*, request.property)) return error.PropertyNotInSet;
+        const set_name = try name(self.a(), original, 2);
+        const property_name = try name(self.a(), property_text, 0);
+        if (request.scope == .shared_definition) {
+            var effective = request;
+            effective.set = self.definition_routes.get(request.set) orelse request.set;
+            const effective_members = if (effective.set == request.set) members else try references(self.a(), edit.EditOverlay.attr(try record(self.o, self.base, effective.set), 4).?);
+            if (!creating and !contains(effective_members, request.property)) {
+                for (effective_members) |candidate| {
+                    if (sameName(try name(self.a(), try record(self.o, self.base, candidate), 0), property_name)) {
+                        effective.property = candidate;
+                        break;
+                    }
+                } else return error.PropertyNotInSet;
+            }
+            return self.editValueImpl(effective, creating);
+        }
+        const Group = struct { set: u64, property: u64, missing: bool, products: IDs = .empty };
+        var groups: std.ArrayList(Group) = .empty;
+        // Resolve the effective occurrence set before changing any records. A
+        // later edit of another inherited property extends that same override.
+        for (request.products) |product| {
+            var direct = false;
+            var inherited = false;
+            for (try self.ownersFor(request.set)) |owner| {
+                if (owner.type_object) {
+                    if (try self.hasType(product, owner.id)) inherited = true;
+                } else if (contains(self.memberships.get(owner.id) orelse owner.products, product)) {
+                    direct = true;
+                }
+            }
+            const routed = self.routes.get(.{ .product = product, .set = request.set });
+            if (!direct and !inherited and routed == null) return self.problem(product, error.ProductDoesNotOwnSet, null);
+            if (!direct and routed == null and set_name == null) return self.problem(product, error.UnnamedInheritedPropertySet, null);
+            var target = routed orelse request.set;
+            var property = request.property;
+            var missing = creating;
+            if (routed != null or (!creating and !contains(members, request.property))) {
+                const target_text = try record(self.o, self.base, target);
+                missing = true;
+                for (try references(self.a(), edit.EditOverlay.attr(target_text, 4).?)) |candidate| {
+                    if (sameName(try name(self.a(), try record(self.o, self.base, candidate), 0), property_name)) {
+                        if (creating) return error.DuplicateProperty;
+                        property = candidate;
+                        missing = false;
+                        break;
+                    }
+                }
+            } else if (!direct) {
+                for (try self.occurrenceSets(product, &.{})) |set_id| {
+                    if (set_id == request.set) continue;
+                    const text = try record(self.o, self.base, set_id);
+                    const row = try rowFor(self.o, self.base, set_id);
+                    if (self.o.stagedState(self.base, row).record.type_id != self.base.schema.entityIndex("IFCPROPERTYSET").?) continue;
+                    if (!sameName(try name(self.a(), text, 2), set_name)) continue;
+                    if (target != request.set) return self.problem(product, error.AmbiguousOccurrenceSet, null);
+                    target = set_id;
+                    missing = true;
+                    for (try references(self.a(), edit.EditOverlay.attr(text, 4).?)) |candidate| {
+                        if (sameName(try name(self.a(), try record(self.o, self.base, candidate), 0), property_name)) {
+                            if (creating) return error.DuplicateProperty;
+                            property = candidate;
+                            missing = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            var group_index: ?usize = null;
+            for (groups.items, 0..) |group, index| if (group.set == target and group.property == property and group.missing == missing) {
+                group_index = index;
+                break;
+            };
+            if (group_index == null) {
+                group_index = groups.items.len;
+                try groups.append(self.a(), .{ .set = target, .property = property, .missing = missing });
+            }
+            try groups.items[group_index.?].products.append(self.a(), product);
+        }
+        var result: u64 = 0;
+        for (groups.items) |group| {
+            result = try self.editValueImpl(.{ .products = group.products.items, .set = group.set, .property = group.property, .value = request.value, .owner_history = request.owner_history, .value_type = request.value_type, .new_property = request.new_property }, group.missing);
+            for (group.products.items) |product| {
+                var it = self.routes.iterator();
+                while (it.next()) |entry| if (entry.key_ptr.product == product and entry.value_ptr.* == group.set) {
+                    entry.value_ptr.* = result;
+                };
+                try self.routes.put(self.a(), .{ .product = product, .set = request.set }, result);
+                try self.routes.put(self.a(), .{ .product = product, .set = group.set }, result);
+            }
+        }
+        return result;
+    }
+    const Checked = struct { set_text: []const u8, property_ids: []const u64 };
+    /// Value, set and property checks shared by the product and type paths.
+    fn checkValueRequest(self: *Batch, request: Edit, missing: bool) !Checked {
+        try singleValue(self.o, self.base, request.property, request.value);
+        try self.sync();
+        const set_row = try rowFor(self.o, self.base, request.set);
+        if (self.o.stagedState(self.base, set_row).record.type_id != self.base.schema.entityIndex("IFCPROPERTYSET").?) return self.problem(request.set, error.NotPropertySet, "IFCPROPERTYSET");
+        const property_row = try rowFor(self.o, self.base, request.property);
+        if (self.o.stagedState(self.base, property_row).record.type_id != self.base.schema.entityIndex("IFCPROPERTYSINGLEVALUE").?) return self.problem(request.property, error.NotSingleValue, "IFCPROPERTYSINGLEVALUE");
+        if (request.value == .typed) {
+            const previous = cold_host.parser_lazy_value.scan(edit.EditOverlay.attr(try record(self.o, self.base, request.property), 2) orelse return error.InvalidPropertyGraph) orelse return error.InvalidPropertyGraph;
+            if (request.value_type) |explicit| {
+                if (!std.ascii.eqlIgnoreCase(explicit, request.value.typed.name)) {
+                    self.o.last_write_failure = .{ .entity = request.property, .attribute = 2, .reason = .value_kind, .entity_type = "IFCPROPERTYSINGLEVALUE", .attribute_name = "NominalValue", .expected_kind = explicit, .received_kind = @tagName(request.value.typed.value.*) };
+                    return error.WriteCheckFailed;
+                }
+            } else if (previous.kind == .typed and !std.ascii.eqlIgnoreCase(previous.payload, request.value.typed.name)) {
+                self.o.last_write_failure = .{ .entity = request.property, .attribute = 2, .reason = .property_type_change, .entity_type = "IFCPROPERTYSINGLEVALUE", .attribute_name = "NominalValue", .expected_kind = previous.payload, .received_kind = @tagName(request.value.typed.value.*) };
+                return error.WriteCheckFailed;
+            }
+        }
+        const set_text = try record(self.o, self.base, request.set);
+        const property_ids = try references(self.a(), edit.EditOverlay.attr(set_text, 4) orelse return error.InvalidPropertyGraph);
+        if (!missing and !contains(property_ids, request.property)) return error.PropertyNotInSet;
+        return .{ .set_text = set_text, .property_ids = property_ids };
+    }
+    fn otherHolders(self: *Batch, set: u64, owners: []const Owner) !bool {
+        for (try self.holders(set)) |holder| {
+            for (owners) |owner| {
+                if (owner.id == holder) break;
+            } else return true;
+        }
+        return false;
+    }
+    fn editValueImpl(self: *Batch, request: Edit, missing: bool) anyerror!u64 {
+        errdefer self.o.abort();
+        try self.products(request.products);
+        const checked = try self.checkValueRequest(request, missing);
+        const set_text = checked.set_text;
+        const property_ids = checked.property_ids;
+        const owners = try self.ownersFor(request.set);
+        var exclusive = true;
+        var inherited = false;
+        var direct_selection = false;
+        for (owners) |owner| {
+            if (owner.type_object) {
+                exclusive = false;
+                continue;
+            }
+            const members = self.memberships.get(owner.id) orelse owner.products;
+            for (members) |product| if (!contains(request.products, product)) {
+                exclusive = false;
+            };
+        }
+        for (request.products) |product| {
+            var direct = false;
+            var typed = false;
+            for (owners) |owner| {
+                if (owner.type_object) {
+                    if (try self.hasType(product, owner.id)) typed = true;
+                } else if (contains(self.memberships.get(owner.id) orelse owner.products, product)) {
+                    direct = true;
+                }
+            }
+            if (!direct and !typed and !(request.scope == .shared_definition and self.routes.contains(.{ .product = product, .set = request.set }))) return self.problem(product, error.ProductDoesNotOwnSet, null);
+            if (!direct) inherited = true else direct_selection = true;
+        }
+        // Mixed occurrence/type ownership can share one full split set. A
+        // wholly inherited selection needs only the changed property override.
+        inherited = inherited and !direct_selection;
+        // A set with holders outside its known owners is never written in
+        // place for a product selection: that selection gets a split.
+        const shared = request.scope == .shared_definition;
+        if (shared or (exclusive and !inherited)) {
+            const other = try self.otherHolders(request.set, owners);
+            if (shared or !other) return self.writeShared(request, missing, owners, checked, other);
+        }
+        const replacement = if (missing and request.new_property) request.property else try self.clone(request.property);
+        try self.o.setPropertyValue(self.base, replacement, request.value, request.value_type);
+        const owner = try self.ownerValue(set_text, request.owner_history);
+        const new_set = try self.clone(request.set);
+        const new_guid = try self.guid(.split_pset, 0);
+        try self.o.setAttribute(self.base, new_set, 0, .{ .string = &new_guid });
+        try self.o.setAttribute(self.base, new_set, 1, owner);
+        const ids = if (inherited) try self.a().dupe(u64, &.{replacement}) else try self.a().alloc(u64, property_ids.len + @intFromBool(missing));
+        if (!inherited) {
+            @memcpy(ids[0..property_ids.len], property_ids);
+            if (missing) ids[property_ids.len] = replacement;
+        }
+        if (!inherited) for (ids) |*id| if (id.* == request.property) {
+            id.* = replacement;
+        };
+        try self.o.setAttribute(self.base, new_set, 4, try self.refsValue(ids));
+        if (!inherited) for (owners) |set_owner| {
+            if (set_owner.type_object) continue;
+            const members = self.memberships.get(set_owner.id) orelse set_owner.products;
+            var remaining: IDs = .empty;
+            var selected: IDs = .empty;
+            for (members) |product| {
+                if (contains(request.products, product)) try selected.append(self.a(), product) else try remaining.append(self.a(), product);
+            }
+            if (selected.items.len == 0) continue;
+            const definitions = try references(self.a(), edit.EditOverlay.attr(try record(self.o, self.base, set_owner.id), 5).?);
+            if (definitions.len != 1) {
+                // Preserve the selected products' memberships of the other
+                // definitions in an IFC4 IfcPropertySetDefinitionSet SELECT.
+                var preserved: IDs = .empty;
+                for (definitions) |definition| if (definition != request.set) {
+                    try preserved.append(self.a(), definition);
+                };
+                if (preserved.items.len != 0) {
+                    try self.splitPropertyRelationship(set_owner.id, selected.items, preserved.items);
+                }
+            }
+            try self.memberships.put(self.a(), set_owner.id, try remaining.toOwnedSlice(self.a()));
+        };
+        _ = try self.relationship(request.products, new_set, owner, .split_rel);
+        try self.sync();
+        try self.recordValueRoutes(request.products, new_set, replacement);
+        return new_set;
+    }
+    /// Write `request.set` for its known owners. With shared scope and holders
+    /// outside them, the owners get a replacement set; otherwise the set is
+    /// written in place. Products are not re-checked here.
+    fn writeShared(self: *Batch, request: Edit, missing: bool, owners: []const Owner, checked: Checked, other_holders: bool) anyerror!u64 {
+        const set_text = checked.set_text;
+        const property_ids = checked.property_ids;
+        if (other_holders and request.scope == .shared_definition) {
+            // Explicit scope covers the discovered definition owners. Preserve
+            // arbitrary extra holders by replacing that definition for all known
+            // relationships/type objects instead of mutating their shared body.
+            const replacement_set = try self.clone(request.set);
+            const id = try self.guid(.replacement_pset, 0);
+            try self.o.setAttribute(self.base, replacement_set, 0, .{ .string = &id });
+            try self.o.setAttribute(self.base, replacement_set, 1, try self.ownerValue(set_text, request.owner_history));
+            for (owners) |owner| {
+                const text = try record(self.o, self.base, owner.id);
+                const definitions = try references(self.a(), edit.EditOverlay.attr(text, 5).?);
+                const replaced = try self.a().dupe(u64, definitions);
+                for (replaced) |*definition| if (definition.* == request.set) {
+                    definition.* = replacement_set;
+                };
+                const value = try self.refsValue(replaced);
+                if (owner.type_object) {
+                    try self.o.setAttribute(self.base, owner.id, 5, value);
+                } else if (replaced.len == 1) {
+                    try self.o.setAttribute(self.base, owner.id, 5, .{ .ref = replaced[0] });
+                } else {
+                    try self.o.setAttribute(self.base, owner.id, 5, .{ .typed = .{ .name = "IFCPROPERTYSETDEFINITIONSET", .value = &value } });
+                }
+            }
+            try self.definition_routes.put(self.a(), request.set, replacement_set);
+            var next = request;
+            next.set = replacement_set;
+            return if (request.products.len == 0) self.editSharedImpl(next, missing) else self.editValueImpl(next, missing);
+        }
+        const kept = if (self.keep_records) |records| records.contains(request.property) else false;
+        // A kept record is shared by many sets: skip its holder query, which
+        // would list every one of them on each write.
+        const sole_owner = !missing and !kept and sole: {
+            const property_holders = try self.holders(request.property);
+            break :sole property_holders.len == 1 and property_holders[0] == request.set;
+        };
+        var final_property = request.property;
+        if (sole_owner) {
+            try self.o.setPropertyValue(self.base, request.property, request.value, request.value_type);
+        } else {
+            const replacement = if (missing and request.new_property) request.property else try self.clone(request.property);
+            try self.o.setPropertyValue(self.base, replacement, request.value, request.value_type);
+            final_property = replacement;
+            const ids = try self.a().alloc(u64, property_ids.len + @intFromBool(missing));
+            @memcpy(ids[0..property_ids.len], property_ids);
+            if (missing) ids[property_ids.len] = replacement;
+            for (ids) |*id| if (id.* == request.property) {
+                id.* = replacement;
+            };
+            try self.o.setAttribute(self.base, request.set, 4, try self.refsValue(ids));
+        }
+        try self.sync();
+        try self.recordValueRoutes(request.products, request.set, final_property);
+        return request.set;
+    }
+    fn editSharedImpl(self: *Batch, request: Edit, missing: bool) anyerror!u64 {
+        errdefer self.o.abort();
+        const checked = try self.checkValueRequest(request, missing);
+        const owners = try self.ownersFor(request.set);
+        return self.writeShared(request, missing, owners, checked, try self.otherHolders(request.set, owners));
+    }
+    fn propertyNamed(self: *Batch, set: u64, property_name: []const u8) !?u64 {
+        for (try references(self.a(), edit.EditOverlay.attr(try record(self.o, self.base, set), 4) orelse return error.InvalidPropertyGraph)) |candidate| {
+            if (sameName(try name(self.a(), try record(self.o, self.base, candidate), 0), property_name)) return candidate;
+        }
+        return null;
+    }
+    /// Shared-definition write of one named property of `set` for every known
+    /// owner (relationships and type objects), without a product selection:
+    /// the edit-list lowering of a set whose users all end with one map. A
+    /// missing property is created. Holders outside the owners get the
+    /// helper's replacement set, routed for later calls of this batch.
+    pub fn editSharedSet(self: *Batch, set: u64, property_name: []const u8, value: Value, value_type: ?[]const u8, owner_history: OwnerHistory) !u64 {
+        errdefer self.o.abort();
+        try self.sync();
+        try self.requireType(set, "IFCPROPERTYSET", error.NotPropertySet);
+        const effective = self.definition_routes.get(set) orelse set;
+        var request: Edit = .{ .products = &.{}, .set = effective, .property = 0, .value = value, .scope = .shared_definition, .owner_history = owner_history, .value_type = value_type };
+        const existing = try self.propertyNamed(effective, property_name);
+        if (existing) |id| {
+            request.property = id;
+        } else {
+            try singleValue(self.o, self.base, 0, value);
+            request.property = try self.o.createTyped(self.base, "IFCPROPERTYSINGLEVALUE", &.{ .{ .string = property_name }, .omitted, value, .omitted });
+            request.new_property = true;
+        }
+        return self.editSharedImpl(request, existing == null);
+    }
+    /// Edit-list lowering for an IfcTypeObject holder (no C ABI row). The
+    /// type's set `set` is written in place when the type is its only
+    /// holder; otherwise the type gets a split copy (`type_split_pset`) and
+    /// its HasPropertySets is rewritten. A null `set` creates `set_name`
+    /// (`type_pset`) and appends it to HasPropertySets, with no relationship.
+    /// Returns the set that holds the written properties.
+    pub fn editHolderValue(self: *Batch, holder: u64, set: ?u64, set_name: []const u8, props: []const HolderProperty, owner_history: OwnerHistory) !u64 {
+        errdefer self.o.abort();
+        try self.requireType(holder, "IFCTYPEOBJECT", error.NotTypeObject);
+        try self.sync();
+        if (props.len == 0) return error.EmptyProperties;
+        const holder_text = try record(self.o, self.base, holder);
+        const listed_raw = edit.EditOverlay.attr(holder_text, 5) orelse return error.InvalidPropertyGraph;
+        var listed: IDs = .empty;
+        try listed.appendSlice(self.a(), try references(self.a(), listed_raw));
+        if (set) |source| {
+            if (!contains(listed.items, source)) return self.problem(holder, error.TypeDoesNotOwnSet, null);
+            try self.requireType(source, "IFCPROPERTYSET", error.NotPropertySet);
+            var target = source;
+            const set_holders = try self.holders(source);
+            if (!(set_holders.len == 1 and set_holders[0] == holder)) {
+                const source_text = try record(self.o, self.base, source);
+                target = try self.clone(source);
+                const id = try self.guid(.type_split_pset, 0);
+                try self.o.setAttribute(self.base, target, 0, .{ .string = &id });
+                try self.o.setAttribute(self.base, target, 1, try self.ownerValue(source_text, owner_history));
+                for (listed.items) |*definition| if (definition.* == source) {
+                    definition.* = target;
+                };
+                try self.o.setAttribute(self.base, holder, 5, try self.refsValue(listed.items));
+                try self.sync();
+            }
+            for (props) |property| try self.writeHolderProperty(target, property);
+            try self.sync();
+            return target;
+        }
+        const owner = self.history(owner_history) catch |err| return if (err == error.OwnerHistoryRequired) self.problem(holder, err, "IFCOWNERHISTORY") else err;
+        const ids = try self.a().alloc(u64, props.len);
+        for (props, ids, 0..) |property, *id, i| {
+            for (props[0..i]) |previous| if (std.mem.eql(u8, previous.name, property.name)) return self.problem(holder, error.DuplicateProperty, null);
+            try singleValue(self.o, self.base, 0, property.value);
+            id.* = try self.o.createTyped(self.base, "IFCPROPERTYSINGLEVALUE", &.{ .{ .string = property.name }, .omitted, property.value, .omitted });
+        }
+        const guid_value = try self.guid(.type_pset, 0);
+        const created = try self.o.createTyped(self.base, "IFCPROPERTYSET", &.{ .{ .string = &guid_value }, owner, .{ .string = set_name }, .omitted, try self.refsValue(ids) });
+        try listed.append(self.a(), created);
+        try self.o.setAttribute(self.base, holder, 5, try self.refsValue(listed.items));
+        try self.sync();
+        return created;
+    }
+    fn writeHolderProperty(self: *Batch, set: u64, property: HolderProperty) !void {
+        try self.sync();
+        const existing = try self.propertyNamed(set, property.name) orelse {
+            try singleValue(self.o, self.base, 0, property.value);
+            const created = try self.o.createTyped(self.base, "IFCPROPERTYSINGLEVALUE", &.{ .{ .string = property.name }, .omitted, property.value, .omitted });
+            const ids = try references(self.a(), edit.EditOverlay.attr(try record(self.o, self.base, set), 4) orelse return error.InvalidPropertyGraph);
+            const extended = try self.a().alloc(u64, ids.len + 1);
+            @memcpy(extended[0..ids.len], ids);
+            extended[ids.len] = created;
+            try self.o.setAttribute(self.base, set, 4, try self.refsValue(extended));
+            return;
+        };
+        _ = try self.checkValueRequest(.{ .products = &.{}, .set = set, .property = existing, .value = property.value, .value_type = property.value_type }, false);
+        const property_holders = try self.holders(existing);
+        const kept = if (self.keep_records) |records| records.contains(existing) else false;
+        if (!kept and property_holders.len == 1 and property_holders[0] == set) {
+            try self.o.setPropertyValue(self.base, existing, property.value, property.value_type);
+            return;
+        }
+        const replacement = try self.clone(existing);
+        try self.o.setPropertyValue(self.base, replacement, property.value, property.value_type);
+        const ids = try self.a().dupe(u64, try references(self.a(), edit.EditOverlay.attr(try record(self.o, self.base, set), 4) orelse return error.InvalidPropertyGraph));
+        for (ids) |*id| if (id.* == existing) {
+            id.* = replacement;
+        };
+        try self.o.setAttribute(self.base, set, 4, try self.refsValue(ids));
+    }
+    fn checkOccurrenceNames(self: *Batch, products_ids: []const u64, definitions: []const u64, ignored_relationships: []const u64, new_name: ?[]const u8) !void {
+        try self.sync();
+        const pset_type = self.base.schema.entityIndex("IFCPROPERTYSET").?;
+        // Collect every target's occurrence sets, reading each candidate
+        // relationship's member list once: all live property relationships
+        // without the reference index, the targets' holders with it. Staged
+        // memberships win over the parsed lists.
+        var targets = try Targets.init(self.a(), self.o.allocator, products_ids, self.o.reference_index == null);
+        defer targets.deinit(self.o.allocator);
+        const existing = try self.a().alloc(IDs, products_ids.len);
+        @memset(existing, .empty);
+        var collect: struct {
+            batch: *Batch,
+            targets: *const Targets,
+            existing: []IDs,
+            ignored: []const u64,
+            fn visit(c: *@This(), row: u32, entry: edit.Entry) !void {
+                const batch = c.batch;
+                const id = batch.o.idAt(batch.base, row);
+                if (contains(c.ignored, id)) return;
+                const text = batch.o.bytes(batch.base, entry);
+                var sets: Definitions = .{ .text = text };
+                if (batch.memberships.get(id)) |members| {
+                    for (members) |product| try c.add(&sets, product);
+                    return;
+                }
+                if (canonicalRel(text)) |rel| {
+                    if (rel.single_set) |set_id| {
+                        sets.single[0] = set_id;
+                        sets.ids = &sets.single;
+                    }
+                    var members = rel.members;
+                    while (members.next()) |product| try c.add(&sets, product);
+                    return;
+                }
+                // Most relationships name no target at all.
+                if (!c.targets.mentionedIn(text)) return;
+                const raw = edit.EditOverlay.attr(text, 4) orelse return error.InvalidPropertyGraph;
+                if (PlainList.init(raw)) |plain| {
+                    var members = plain;
+                    while (members.next()) |product| try c.add(&sets, product);
+                } else for (try references(batch.a(), raw)) |product| try c.add(&sets, product);
+            }
+            /// Records the relationship's definitions for a target member.
+            fn add(c: *@This(), sets: *Definitions, product: u64) !void {
+                const index = c.targets.get(product) orelse return;
+                for (try sets.get(c.batch.a())) |set| if (!contains(c.existing[index].items, set)) try c.existing[index].append(c.batch.a(), set);
+            }
+        } = .{ .batch = self, .targets = &targets, .existing = existing, .ignored = ignored_relationships };
+        const relationship_types = try self.typeFlags("IFCRELDEFINESBYPROPERTIES");
+        if (self.o.reference_index == null) {
+            try self.eachRowOfTypes(relationship_types, &collect);
+        } else {
+            // The index names each product's holders: visit those once.
+            var visited: std.AutoHashMapUnmanaged(u64, void) = .empty;
+            for (products_ids) |product| for (try self.holders(product)) |id| try self.visitRelationship(&visited, id, relationship_types, &collect);
+            var staged = self.memberships.keyIterator();
+            while (staged.next()) |id| try self.visitRelationship(&visited, id.*, relationship_types, &collect);
+        }
+        var set_names: IdMap(?[]const u8) = .empty;
+        // Multiple relationships pointing to one set are fine; two different
+        // same-named sets are not. Products with few sets compare names on
+        // the stack; others reuse one name map.
+        var names: std.StringHashMapUnmanaged(u64) = .empty;
+        for (products_ids) |product| {
+            const existing_sets = existing[targets.map.get(product).?].items;
+            if (existing_sets.len == 0 and definitions.len == 0) continue;
+            if (existing_sets.len <= 16 and definitions.len == 0) {
+                var seen_names: [16][]const u8 = undefined;
+                var seen_sets: [16]u64 = undefined;
+                var count: usize = 0;
+                for (existing_sets) |set_id| {
+                    const set_name = (try self.propertySetName(&set_names, set_id, pset_type)) orelse continue;
+                    for (seen_names[0..count], seen_sets[0..count]) |seen_name, seen_set| {
+                        if (!std.mem.eql(u8, seen_name, set_name)) continue;
+                        if (seen_set != set_id) return self.problem(product, error.DuplicateOccurrenceSetName, null);
+                        break;
+                    } else {
+                        seen_names[count] = set_name;
+                        seen_sets[count] = set_id;
+                        count += 1;
+                    }
+                }
+                if (new_name) |value| for (seen_names[0..count]) |seen_name| if (std.mem.eql(u8, seen_name, value)) {
+                    return self.problem(product, error.DuplicateOccurrenceSetName, null);
+                };
+                continue;
+            }
+            names.clearRetainingCapacity();
+            for (existing_sets) |set_id| {
+                const set_name = (try self.propertySetName(&set_names, set_id, pset_type)) orelse continue;
+                const slot = try names.getOrPut(self.a(), set_name);
+                if (slot.found_existing and slot.value_ptr.* != set_id) return self.problem(product, error.DuplicateOccurrenceSetName, null);
+                slot.value_ptr.* = set_id;
+            }
+            if (new_name) |value| if (names.contains(value)) {
+                return self.problem(product, error.DuplicateOccurrenceSetName, null);
+            };
+            for (definitions) |set_id| {
+                _ = try rowFor(self.o, self.base, set_id);
+                const value = (try self.propertySetName(&set_names, set_id, pset_type)) orelse continue;
+                const slot = try names.getOrPut(self.a(), value);
+                if (slot.found_existing and slot.value_ptr.* != set_id) return self.problem(product, error.DuplicateOccurrenceSetName, null);
+                slot.value_ptr.* = set_id;
+            }
+        }
+    }
+    /// The name of a live IfcPropertySet; null for an unnamed, dead or other record.
+    fn propertySetName(self: *Batch, cache: *IdMap(?[]const u8), set_id: u64, pset_type: u16) !?[]const u8 {
+        if (cache.get(set_id)) |cached| return cached;
+        const value: ?[]const u8 = if (rowFor(self.o, self.base, set_id)) |row| blk: {
+            const state = self.o.stagedState(self.base, row);
+            break :blk if (state == .record and state.record.type_id == pset_type)
+                try plainName(self.a(), self.o.bytes(self.base, state.record), 2)
+            else
+                null;
+        } else |_| null;
+        try cache.put(self.a(), set_id, value);
+        return value;
+    }
+    /// Per-type flags for `root` and its subtypes in the opened schema.
+    fn typeFlags(self: *Batch, root: []const u8) ![]const bool {
+        const flags = try self.a().alloc(bool, self.base.schema.entityCount());
+        const r = self.base.schema.entityIndex(root).?;
+        for (flags, 0..) |*flag, t| flag.* = self.base.schema.isA(@intCast(t), r);
+        return flags;
+    }
+    /// Calls `visitor.visit(row, entry)` once for each staged live record whose
+    /// type is flagged, without the reference index. Unchanged base rows are
+    /// filtered by their parsed type; changed, appended and bulk rows are read
+    /// through the staged overlay.
+    fn eachRowOfTypes(self: *Batch, wanted: []const bool, visitor: anytype) !void {
+        const o = self.o;
+        const latest = if (o.pending) |*pending| &pending.latest else null;
+        var staged_base = false;
+        if (latest) |staged| {
+            var rows = staged.keyIterator();
+            while (rows.next()) |row| staged_base = staged_base or row.* < o.base_rows;
+        }
+        const changed = struct {
+            fn touched(overlay: *const edit.EditOverlay, row: usize) bool {
+                return overlay.touched.bit_length != 0 and overlay.touched.isSet(row);
+            }
+        }.touched;
+        for (self.base.store.type_ids, 0..) |t, row| {
+            if (t >= wanted.len or !wanted[t] or changed(o, row)) continue;
+            if (staged_base and latest.?.contains(@intCast(row))) continue;
+            try visitor.visit(@intCast(row), edit.EditOverlay.original(self.base, @intCast(row)).record);
+        }
+        // A restored base row stays in touched_map with its bit cleared; the
+        // first loop already visited it.
+        var touched = o.touched_map.keyIterator();
+        while (touched.next()) |row| {
+            if (!changed(o, row.*) or (staged_base and latest.?.contains(row.*))) continue;
+            try self.visitStaged(row.*, wanted, visitor);
+        }
+        if (staged_base) {
+            var rows = latest.?.keyIterator();
+            while (rows.next()) |row| if (row.* < o.base_rows) try self.visitStaged(row.*, wanted, visitor);
+        }
+        for (o.base_rows..stagedBound(o)) |row| try self.visitStaged(@intCast(row), wanted, visitor);
+    }
+    fn visitRelationship(self: *Batch, visited: *std.AutoHashMapUnmanaged(u64, void), id: u64, wanted: []const bool, visitor: anytype) !void {
+        if ((try visited.getOrPut(self.a(), id)).found_existing) return;
+        try self.visitStaged(try rowFor(self.o, self.base, id), wanted, visitor);
+    }
+    fn visitStaged(self: *Batch, row: u32, wanted: []const bool, visitor: anytype) !void {
+        const state = self.o.stagedState(self.base, row);
+        if (state == .record and state.record.type_id < wanted.len and wanted[state.record.type_id]) try visitor.visit(row, state.record);
+    }
+    /// Preserve part of an occurrence relationship when its products and
+    /// definitions must be partitioned. Flush verifies the new GlobalId.
+    pub fn splitPropertyRelationship(self: *Batch, relationship_id: u64, products_ids: []const u64, definitions: []const u64) !void {
+        const other = try self.clone(relationship_id);
+        const new_guid = try self.guid(.carry_rel, relationship_id);
+        try self.o.setAttribute(self.base, other, 0, .{ .string = &new_guid });
+        try self.o.setAttribute(self.base, other, 4, try self.refsValue(products_ids));
+        const values = try self.refsValue(definitions);
+        try self.o.setAttribute(self.base, other, 5, .{ .typed = .{ .name = "IFCPROPERTYSETDEFINITIONSET", .value = &values } });
+    }
+    pub fn updateMembership(self: *Batch, relationship_id: u64, additions: []const u64, removals: []const u64) !void {
+        errdefer self.o.abort();
+        if (additions.len != 0) try self.products(additions);
+        try self.requireType(relationship_id, "IFCRELDEFINESBYPROPERTIES", error.NotPropertyRelationship);
+        const definitions = try references(self.a(), edit.EditOverlay.attr(try record(self.o, self.base, relationship_id), 5).?);
+        if (additions.len != 0) try self.checkOccurrenceNames(additions, definitions, &.{relationship_id}, null);
+        const old = self.memberships.get(relationship_id) orelse try references(self.a(), edit.EditOverlay.attr(try record(self.o, self.base, relationship_id), 4).?);
+        var members: IDs = .empty;
+        for (old) |id| if (!contains(removals, id) and !contains(members.items, id)) {
+            try members.append(self.a(), id);
+        };
+        for (additions) |id| if (!contains(members.items, id)) {
+            try members.append(self.a(), id);
+        };
+        try self.memberships.put(self.a(), relationship_id, try members.toOwnedSlice(self.a()));
+    }
+    pub fn flush(self: *Batch) !void {
+        errdefer self.o.abort();
+        var entries = self.memberships.iterator();
+        while (entries.next()) |entry| {
+            if (entry.value_ptr.len == 0) try self.o.delete(self.base, try rowFor(self.o, self.base, entry.key_ptr.*)) else try self.o.setAttribute(self.base, entry.key_ptr.*, 4, try self.refsValue(entry.value_ptr.*));
+        }
+        try self.verifyMinted();
+        try self.sync();
+    }
+};
+fn singleValue(o: *edit.EditOverlay, base: edit.Base, id: u64, value: Value) !void {
+    if (value != .typed and value != .omitted) return error.ExpectedTypedPropertyValue;
+    if (value == .typed) {
+        switch (value.typed.value.*) {
+            .list, .typed, .ref, .derived, .omitted => return error.ExpectedTypedPropertyValue,
+            else => {},
+        }
+        const table = base.schema.validationTable();
+        const property_type = checks.entityTypeOf(base.schema, "IFCPROPERTYSINGLEVALUE").?;
+        const select = table.node(base.schema.validationTypeAt(property_type, 2));
+        const member = table.selectMember(select, value.typed.name) orelse return error.ExpectedTypedPropertyValue;
+        const encoded = try edit.values.stepAlloc(o.allocator, value.typed.value.*);
+        defer o.allocator.free(encoded);
+        const child = cold_host.parser_lazy_value.scan(encoded) orelse return error.ExpectedTypedPropertyValue;
+        if (!checks.kindMatches(base.schema, table.node(member), child, 0)) {
+            o.last_write_failure = .{ .entity = id, .attribute = 2, .reason = .value_kind, .entity_type = "IFCPROPERTYSINGLEVALUE", .attribute_name = "NominalValue", .expected_kind = @tagName(table.node(member).kind), .received_kind = @tagName(child.kind) };
+            return error.WriteCheckFailed;
+        }
+    }
+}

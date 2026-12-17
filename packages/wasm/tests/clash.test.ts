@@ -1,0 +1,375 @@
+import { execFileSync } from 'node:child_process'
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { describe, it, expect } from 'vitest'
+import { createSlopIfc, type IfcClashFinding, type IfcClashModel, type IfcClashOptions, type IfcModelSession } from '../src/index.js'
+import { exportClashesToBcf } from '../src/bcf/index.js'
+
+import { modelReadViewAccess } from '../src/core/model.js'
+
+const wasmBinary = readFileSync(new URL('../dist/slopifc.wasm', import.meta.url))
+const source = readFileSync(new URL('../../../testdata/wall_with_opening.ifc', import.meta.url), 'utf8')
+const wall = source.replace(
+  "#60=IFCRELVOIDSELEMENT('GV',$,$,$,#20,#50);",
+  "#21=IFCWALL('0123456789ABCDEFGHIJKL',$,'Second wall',$,$,#5,#13,$);",
+)
+const fills = source.replace(
+  '#60=IFCRELVOIDSELEMENT',
+  [
+    "#21=IFCWINDOW('F1',$,'Fill A',$,$,#5,#13,$,$,$,$,$,$);",
+    "#22=IFCWINDOW('F2',$,'Fill B',$,$,#5,#13,$,$,$,$,$,$);",
+    "#61=IFCRELFILLSELEMENT('RF1',$,$,$,#50,#21);",
+    "#62=IFCRELFILLSELEMENT('RF2',$,$,$,#50,#22);",
+    '#60=IFCRELVOIDSELEMENT',
+  ].join('\n'),
+)
+const ids = (rows: IfcClashFinding[]) => rows.map((r) => [r.a.express_id, r.b.express_id])
+const sets = (a?: readonly (number | bigint)[], b?: readonly (number | bigint)[]): IfcClashOptions => ({
+  ...(a ? { setA: [{ expressIds: a }] } : {}),
+  ...(b ? { setB: [{ expressIds: b }] } : {}),
+})
+/** Element sets on the two-wall fixture: 20 and 21 overlap. */
+async function expectWallSets(session: IfcModelSession) {
+  const rows = async (options: IfcClashOptions) => ids((await session.detectClashes(options)).rows)
+  expect(await rows(sets([20]))).toEqual([[20, 21]])
+  expect(await rows(sets(undefined, [21]))).toEqual([[20, 21]])
+  expect(await rows(sets([20], [21]))).toEqual([[20, 21]])
+  expect(await rows(sets([21], [20]))).toEqual([[20, 21]])
+  expect(await rows(sets([20, 21], [20, 21]))).toEqual([[20, 21]])
+  expect(await rows(sets([21], [21]))).toEqual([])
+  expect(await rows(sets([]))).toEqual([])
+  expect(await rows(sets([], []))).toEqual([])
+  expect(await rows(sets([999], [20, 21]))).toEqual([])
+  expect(await rows(sets([20n], [21n]))).toEqual([[20, 21]])
+  expect(await rows({ setA: [{ modelId: 0 }], setB: [{ expressIds: new Uint32Array([21]) }] })).toEqual([[20, 21]])
+  await expect(session.detectClashes({ setA: [{ modelId: 3 }] })).rejects.toThrow(RangeError)
+  await expect(session.detectClashes(sets([0]))).rejects.toThrow(RangeError)
+}
+describe('clash coordination', () => {
+  it('refuses exclusion endpoints that would wrap or lose precision', async () => {
+    const runtime = await createSlopIfc({ wasmBinary })
+    const { renderData } = await runtime.prepareSnapshot(new TextEncoder().encode(wall), { worker: false })
+    const run = (a: number | bigint, b: number | bigint) =>
+      runtime.detectClashes([{ modelId: 0, renderData: renderData!, exclusions: [{ a, b, flags: 1 }] }])
+    for (const id of [0, -1n, 2n ** 64n + 20n, 21n - 2n ** 64n, Number.MAX_SAFE_INTEGER + 1, 20.1]) {
+      await expect(run(id, 21)).rejects.toThrow(RangeError)
+      await expect(run(20, id)).rejects.toThrow(RangeError)
+    }
+    expect((await run(20n, 21)).rows).toHaveLength(0)
+    expect((await run(0xffffffffffffffffn, 21)).rows).toHaveLength(1)
+  })
+
+  it('releases run storage on success and refusal and preserves sealed reads and editing', async () => {
+    const runtime = await createSlopIfc({ wasmBinary })
+    const session = await runtime.openSession(new TextEncoder().encode(wall), { worker: false })
+    try {
+      await session.prepareSnapshot()
+      const report = await session.detectClashes()
+      expect(report.rows).toHaveLength(1)
+      expect(report.rows[0]).toMatchObject({
+        kind: 'hard',
+        a: { express_id: 20, name: 'Wall' },
+        b: { express_id: 21, name: 'Second wall' },
+      })
+      await expect(session.detectClashes({ workBudget: 2 })).rejects.toThrow(/WorkBudget/)
+      await expect(session.detectClashes({ cancelAtWork: 5 })).rejects.toThrow(/Cancelled/)
+      await expect(session.detectClashes({ memoryLimitBytes: 32 })).rejects.toThrow(/OutOfMemory/)
+      expect((await session.detectClashes({ maxFindings: 0 })).summary.partial).toBe(true)
+      await session.getElementData(20)
+      await session.enterEditing()
+      await session.setAttribute(20, 'Name', 'Renamed wall')
+      const live = await session.detectClashes()
+      expect(live.rows[0]?.a.name).toBe('Renamed wall')
+      expect(live.rows[0]?.clash_id).toBe(report.rows[0]?.clash_id)
+    } finally {
+      session.dispose()
+    }
+  })
+  it('selects Set A and Set B by element on sealed and live sessions', async () => {
+    const runtime = await createSlopIfc({ wasmBinary })
+    const session = await runtime.openSession(new TextEncoder().encode(wall), { worker: false })
+    try {
+      await session.prepareSnapshot()
+      await expectWallSets(session)
+      await session.enterEditing()
+      await session.setAttribute(20, 'Name', 'Renamed wall')
+      await expectWallSets(session)
+    } finally {
+      session.dispose()
+    }
+  })
+  it('charges duplicate set members once against a small memory limit', async () => {
+    const runtime = await createSlopIfc({ wasmBinary })
+    const session = await runtime.openSession(new TextEncoder().encode(wall), { worker: false })
+    try {
+      await session.prepareSnapshot()
+      const report = await session.detectClashes({
+        setA: [{ expressIds: new Array(10_000).fill(20) }],
+        setB: [{ expressIds: [21] }],
+        memoryLimitBytes: 262_144,
+      })
+      expect(ids(report.rows)).toEqual([[20, 21]])
+    } finally {
+      session.dispose()
+    }
+  })
+  it('keeps fill exclusions under sets and scopes live geometry to A and B', async () => {
+    const runtime = await createSlopIfc({ wasmBinary })
+    const session = await runtime.openSession(new TextEncoder().encode(fills), { worker: false })
+    try {
+      await session.prepareSnapshot()
+      for (const live of [false, true]) {
+        if (live) {
+          await session.enterEditing()
+          await session.setAttribute(21, 'Name', 'Edited fill')
+        }
+        // Sets never bring back a pair that 0x17 excludes.
+        for (const [a, b] of [[[20], [21, 22]], [[21], [22]], [[20, 21, 22], [20, 21, 22]]] as const) {
+          expect((await session.detectClashes(sets(a, b))).rows).toHaveLength(0)
+        }
+        const full = (await session.detectClashes({ exclusionFlags: 0x16 })).rows
+        expect(ids(full)).toEqual([[20, 21], [20, 22], [21, 22]])
+        // Each scoped run equals the full run filtered by membership.
+        const cases: [number[], number[]][] = [
+          [[20], [21, 22]], [[21], [22]], [[22], [20]], [[20, 21], [20, 21]], [[21], [21, 22]], [[20], []], [[999], [21]],
+        ]
+        for (const [a, b] of cases) {
+          const scoped = await session.detectClashes({ exclusionFlags: 0x16, ...sets(a, b) })
+          const expected = full.filter(({ a: x, b: y }) =>
+            (a.includes(Number(x.express_id)) && b.includes(Number(y.express_id))) ||
+            (b.includes(Number(x.express_id)) && a.includes(Number(y.express_id))))
+          expect(scoped.rows, `A=${a} B=${b} live=${live}`).toEqual(expected)
+        }
+      }
+    } finally {
+      session.dispose()
+    }
+  })
+  it('applies path-connection and non-spatial aggregate rules independently', async () => {
+    const runtime = await createSlopIfc({ wasmBinary })
+    for (const [flag, line] of [
+      [2, "#77=IFCRELCONNECTSPATHELEMENTS('P',$,$,$,$,#20,#21,(),(),.ATEND.,.ATSTART.);"],
+      [8, "#77=IFCRELCONNECTSELEMENTS('P',$,$,$,$,#20,#21);"],
+      [4, "#77=IFCRELAGGREGATES('A',$,$,$,#20,(#21));"],
+    ] as const) {
+      const session = await runtime.openSession(
+        new TextEncoder().encode(wall.replace('#21=IFCWALL', line + '\n#21=IFCWALL')),
+        { worker: false },
+      )
+      try {
+        await session.prepareSnapshot()
+        expect((await session.detectClashes({ exclusionFlags: 0x17 | flag })).rows).toHaveLength(0)
+        expect((await session.detectClashes({ exclusionFlags: 0x17 & ~flag })).rows).toHaveLength(1)
+      } finally {
+        session.dispose()
+      }
+    }
+  })
+  it('excludes hosts and sibling fills that share an opening', async () => {
+    const runtime = await createSlopIfc({ wasmBinary })
+    const records = [
+      "#21=IFCWINDOW('F1',$,'Fill A',$,$,#5,#13,$,$,$,$,$,$);",
+      "#22=IFCWINDOW('F2',$,'Fill B',$,$,#5,#13,$,$,$,$,$,$);",
+      "#61=IFCRELFILLSELEMENT('RF1',$,$,$,#50,#21);",
+      "#62=IFCRELFILLSELEMENT('RF2',$,$,$,#50,#22);",
+      '#60=IFCRELVOIDSELEMENT',
+    ]
+    const session = await runtime.openSession(
+      new TextEncoder().encode(source.replace('#60=IFCRELVOIDSELEMENT', records.join('\n'))),
+      { worker: false },
+    )
+    try {
+      await session.prepareSnapshot()
+      expect((await session.detectClashes()).rows).toHaveLength(0)
+      const all = await session.detectClashes({ exclusionFlags: 0x16 })
+      expect(all.rows.map((r) => [r.a.express_id, r.b.express_id]).sort()).toEqual([
+        [20, 21],
+        [20, 22],
+        [21, 22],
+      ])
+    } finally {
+      session.dispose()
+    }
+  })
+  it('measures federated clearance in absolute engineering metres and preserves IDs on input reversal', async () => {
+    const runtime = await createSlopIfc({ wasmBinary })
+    const prepared = await runtime.prepareSnapshot(new TextEncoder().encode(source), { worker: false })
+    const rd = prepared.renderData!
+    const a: IfcClashModel = {
+      modelId: 4,
+      renderData: rd,
+      digest: 'arc-source',
+      metadata: Array.from(rd.entities.expressIDs, () => ({
+        ifc_class: 'IfcPipeSegment',
+        storey: 'L1',
+        storey_guid: 'storey-1',
+        elevation_m: 3.25,
+      })),
+    }
+    const org = new Float64Array(rd.modelOrigin)
+    org[0]! += 4.025
+    const b: IfcClashModel = {
+      modelId: 9,
+      renderData: { ...rd, modelOrigin: org },
+      metadata: Array.from(rd.entities.expressIDs, () => ({ ifc_class: 'IfcBeam' })),
+    }
+    const options: IfcClashOptions = { clearanceM: 0.03, setA: [{ modelId: 4 }], setB: [{ modelId: 9 }] }
+    const result = await runtime.detectClashes([a, b], options)
+    expect(result.rows).toHaveLength(1)
+    expect(result.rows[0]?.clearance_distance_m).toBeCloseTo(0.025, 8)
+    expect(result.summary.by_discipline).toEqual([{ pair: 'MEP × STR', hard: 0, clearance: 1, total: 1 }])
+    expect(result.summary.model_digests).toEqual([
+      { model_id: 4, digest: 'arc-source' },
+      { model_id: 9, digest: '' },
+    ])
+    expect(result.summary.by_storey).toContainEqual({
+      storey_name: 'L1',
+      storey_guid: 'storey-1',
+      elevation_m: 3.25,
+      hard: 0,
+      clearance: 1,
+      total: 1,
+    })
+    expect((await runtime.detectClashes([b, a], options)).rows).toEqual(result.rows)
+    const swapped = { ...options, setA: options.setB!, setB: options.setA! }
+    expect((await runtime.detectClashes([b, a], swapped)).rows).toEqual(result.rows)
+    expect((await runtime.detectClashes([a, b], { ...options, setB: [{ modelId: 4 }] })).rows).toHaveLength(0)
+    const [left, right] = [result.rows[0]!.a.express_id, result.rows[0]!.b.express_id].map(Number)
+    const byId = { ...options, setA: [{ modelId: 4, expressIds: [left!] }] }
+    expect((await runtime.detectClashes([b, a], byId)).rows).toEqual(result.rows)
+    expect((await runtime.detectClashes([a, b], { ...options, setA: [{ modelId: 9, expressIds: [right!] }], setB: [{ modelId: 4 }] })).rows).toEqual(result.rows)
+    expect((await runtime.detectClashes([a, b], { ...byId, setB: [{ modelId: 9, expressIds: [999] }] })).rows).toHaveLength(0)
+    await expect(runtime.detectClashes([a, b], { ...options, setB: [{ modelId: 5 }] })).rejects.toThrow(RangeError)
+    const space = { ...a, metadata: Array.from(rd.entities.expressIDs, () => ({ ifc_class: 'IFCSPACE' })) }
+    expect((await runtime.detectClashes([space, b], options)).rows).toHaveLength(0)
+    expect((await runtime.detectClashes([space, b], { ...options, exclusionFlags: 0x07 })).rows).toHaveLength(1)
+    const signal = AbortSignal.abort()
+    await expect(runtime.detectClashes([a, b], { signal })).rejects.toThrow()
+  })
+  it('retains full 64-bit product IDs in rows and grouped results', async () => {
+    const runtime = await createSlopIfc({ wasmBinary })
+    const { renderData } = await runtime.prepareSnapshot(new TextEncoder().encode(source), { worker: false })
+    const rd = renderData!
+    const ids = new BigUint64Array(rd.entities.expressIDs.length)
+    for (let i = 0; i < ids.length; i++) ids[i] = (1n << 53n) + BigInt(i + 1)
+    const data = { ...rd, entities: { ...rd.entities, expressIDs: ids } }
+    const result = await runtime.detectClashes([
+      { modelId: 1, renderData: data },
+      { modelId: 2, renderData: data },
+    ])
+    expect(result.rows).toHaveLength(1)
+    const id = String(ids[rd.instances.entityIndices[0]!]!)
+    expect(result.rows[0]!.a.express_id).toBe(id)
+    expect(result.summary.by_element.map((e) => e.express_id)).toEqual([id, id])
+  })
+  it('rejects bad raw pointers, invalidates released handles and frees staging buffers', async () => {
+    const runtime = await createSlopIfc({ wasmBinary })
+    const model = await runtime.open(new TextEncoder().encode(wall))
+    try {
+      const { raw } = modelReadViewAccess(model)
+      const invoke = (name: string, ...args: (number | bigint)[]) =>
+        (raw.exports['slopifc_wasm_edit_clash_' + name] as (...v: (number | bigint)[]) => number)(...args)
+      const s = raw.scratchPtr
+      const read = () => new DataView(raw.memory.buffer).getUint32(s, true)
+      expect(invoke('scene_create', 0n, s + 1)).toBeLessThan(0)
+      expect(invoke('scene_create', 0n, s)).toBe(0)
+      const scene = read()
+      expect(invoke('scene_alloc', scene, 128, s)).toBe(0)
+      const block = read()
+      expect(invoke('scene_free', scene, block)).toBe(0)
+      expect(invoke('scene_free', scene, block)).toBeLessThan(0)
+      expect(invoke('scene_alloc', scene, 32, s)).toBe(0)
+      const members = read()
+      const req = s + 64
+      // A fresh view per write: an allocation may grow and detach memory.
+      const words = (values: Record<number, number>) => Object.assign(new Uint32Array(raw.memory.buffer, req, 24), values)
+      words({ ...new Array(24).fill(0), 0: 2, 1: 96, 2: 1, 17: 4 })
+      const message = () => {
+        invoke('last_error', s)
+        const view = new DataView(raw.memory.buffer)
+        return new TextDecoder().decode(new Uint8Array(raw.memory.buffer, view.getUint32(s, true), view.getUint32(s + 4, true)))
+      }
+      const member = (i: number, id: bigint, model: number, bits: number) => {
+        const view = new DataView(raw.memory.buffer)
+        view.setBigUint64(members + 16 * i, id, true)
+        view.setUint32(members + 16 * i + 8, model, true)
+        view.setUint32(members + 16 * i + 12, bits, true)
+      }
+      const refuse = (flags: number, ptr: number, len: number) => {
+        words({ 2: flags, 4: ptr, 5: len })
+        expect(invoke('run', scene, req, s)).toBeLessThan(0)
+        return message()
+      }
+      member(0, 20n, 0, 1)
+      member(1, 0n, 0, 2)
+      // A v1 request carried set masks at 16/20; ABI v2 refuses it.
+      words({ 0: 1 })
+      expect(refuse(1, 0, 0)).toMatch(/InvalidRequest/)
+      words({ 0: 2 })
+      expect(refuse(1, members, 2)).toMatch(/InvalidRequest/)
+      expect(refuse(5, members + 4, 1)).toMatch(/InvalidSpan/)
+      expect(refuse(5, members, 0x10000000)).toMatch(/InvalidSpan/)
+      for (const bits of [0, 4]) {
+        member(1, 0n, 0, bits)
+        expect(refuse(5, members, 2)).toMatch(/InvalidRequest/)
+      }
+      member(1, 0n, 0, 3)
+      words({ 2: 5, 4: members, 5: 2 })
+      expect(invoke('run', scene, req, s)).toBe(0)
+      expect(invoke('job_release', read())).toBe(0)
+      words({ 2: 1, 4: 0, 5: 0 })
+      expect(invoke('run', scene, req, s)).toBe(0)
+      const job = read()
+      expect(invoke('job_info', job, s)).toBe(0)
+      expect(invoke('job_release', job)).toBe(0)
+      expect(invoke('job_info', job, s)).toBeLessThan(0)
+      expect(invoke('reset')).toBe(0)
+      expect(invoke('scene_close', scene)).toBeLessThan(0)
+    } finally {
+      model.close()
+    }
+  })
+  it('executes the same sealed comparison in the parser worker', () => {
+    execFileSync('bun', [fileURLToPath(new URL('fixtures/clash-worker.mjs', import.meta.url))], { timeout: 30000 })
+  })
+  it('deduplicates topic and viewpoint GUIDs in exportClashesToBcf when federated rows share clash_id', async () => {
+    const baseRow = {
+      clash_id: '11111111-1111-5111-8111-111111111111',
+      kind: 'hard' as const,
+      contact_point: [0.5, 0.5, 0.5] as [number, number, number],
+      containment: false,
+      penetration_depth_m: 0.1,
+      clearance_distance_m: 0,
+      clash_aabb: [
+        [0, 0, 0],
+        [1, 1, 1],
+      ] as [[number, number, number], [number, number, number]],
+      witness_a: [0.5, 0.5, 0.5] as [number, number, number],
+      witness_b: [0.5, 0.5, 0.5] as [number, number, number],
+      a: { model_id: 0, express_id: '10', guid: '0000000000000000000001', ifc_class: 'IfcWall', name: 'W1', storey: 'L1', elevation_m: 0 },
+      b: { model_id: 1, express_id: '20', guid: '0000000000000000000002', ifc_class: 'IfcPipeSegment', name: 'P1', storey: 'L1', elevation_m: 0 },
+    }
+    const report = {
+      summary: {
+        version: 1 as const,
+        hard: 2,
+        clearance: 0,
+        partial: false,
+        by_storey: [],
+        by_discipline: [],
+        by_element: [],
+        peak_bytes: 0,
+      },
+      rows: [
+        baseRow,
+        { ...baseRow, b: { ...baseRow.b, model_id: 2, express_id: '21' } },
+      ],
+    }
+    for (const groupBy of ['clash', 'element'] as const) {
+      const exported = await exportClashesToBcf(report, { groupBy, creationDate: '2026-01-01T00:00:00Z' })
+      expect(exported.bytes.length).toBeGreaterThan(0)
+      const again = await exportClashesToBcf(report, { groupBy, creationDate: '2026-01-01T00:00:00Z' })
+      expect(again.bytes).toEqual(exported.bytes)
+    }
+  })
+})

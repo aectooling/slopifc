@@ -1,0 +1,60 @@
+//! Shared dependencies for cold `edit/` modules so the WASM build can compile
+//! them with ReleaseSmall while keeping every parser, schema, geometry, and
+//! overlay type owned by the main `wasm_mod`.
+pub const edit_cold_dependencies = @This();
+
+pub const analytic_queries = @import("../analytic/queries.zig");
+pub const conversion = @import("../conversion.zig");
+pub const fast_hash = @import("../fast_hash.zig");
+pub const geom_curve_quality = @import("../geom/curve_quality.zig");
+pub const geom_diagnostics = @import("../geom/diagnostics.zig");
+pub const geom = @import("../geom/geom.zig");
+pub const geom_mesh_cache = @import("../geom/mesh_cache.zig");
+pub const geom_prepared_geometry = @import("../geom/prepared_geometry.zig");
+pub const geom_revolution_limits = @import("../geom/revolution_limits.zig");
+pub const geom_scope = @import("../geom/scope.zig");
+pub const geometry_batches = @import("../geometry_batches.zig");
+pub const georeferencing = @import("../georeferencing.zig");
+pub const live_geometry = @import("../live_geometry.zig");
+pub const parser_character_decoder = @import("../parser/character_decoder.zig");
+pub const parser_entity_cursor = @import("../parser/entity_cursor.zig");
+pub const parser_entity_instance = @import("../parser/entity_instance.zig");
+pub const parser_header = @import("../parser/header.zig");
+pub const parser_ifc_file = @import("../parser/ifc_file.zig");
+pub const parser_lazy_value = @import("../parser/lazy_value.zig");
+pub const parser = @import("../parser/parser.zig");
+pub const parser_record_store = @import("../parser/record_store.zig");
+pub const parser_step_string = @import("../parser/step_string.zig");
+pub const parser_step_tokenizer = @import("../parser/step_tokenizer.zig");
+pub const schema_metadata = @import("../schema/metadata.zig");
+pub const schema_validation_types = @import("../schema/validation_types.zig");
+pub const units = @import("../units.zig");
+pub const validation_preflight = @import("../validation_preflight.zig");
+pub const validator = @import("../validator.zig");
+pub const wasm_sort = @import("../wasm_sort.zig");
+
+pub const arena = @import("arena.zig");
+pub const checks = @import("checks.zig");
+pub const compare_placement = @import("compare/placement.zig");
+pub const compare_types = @import("compare/types.zig");
+pub const construct = @import("construct.zig");
+pub const delete_check = @import("delete_check.zig");
+pub const delete_index = @import("delete_index.zig");
+pub const live_validation = @import("live_validation.zig");
+pub const map = @import("map.zig");
+pub const memory = @import("memory.zig");
+pub const meshes = @import("meshes.zig");
+pub const overlay = @import("overlay.zig");
+pub const pin = @import("pin.zig");
+pub const profile_rings = @import("profile_rings.zig");
+pub const properties = @import("properties.zig");
+pub const real = @import("real.zig");
+pub const ref_scan = @import("ref_scan.zig");
+pub const reference_index = @import("reference_index.zig");
+pub const render_dependencies = @import("render_dependencies.zig");
+pub const role_index = @import("role_index.zig");
+pub const safe_delete = @import("safe_delete.zig");
+pub const scoped_geometry = @import("scoped_geometry.zig");
+pub const transform = @import("transform.zig");
+pub const value = @import("value.zig");
+pub const writer = @import("writer.zig");

@@ -1,0 +1,83 @@
+using System.Globalization;
+
+namespace SlopIfc.Grasshopper.Services;
+
+public sealed partial class ModelSession
+{
+    private string projectName = "", unitsSummary = "", georeferencingSummary = "", info = "";
+    public string ProjectName { get { EnsureDetails(); return projectName; } }
+    public string UnitsSummary { get { EnsureDetails(); return unitsSummary; } }
+    public string GeoreferencingSummary { get { EnsureDetails(); return georeferencingSummary; } }
+    public string Info { get { EnsureDetails(); return info; } }
+
+    private void ReadModelInfo(long size, CancellationToken token)
+    {
+        var projects = reader.QueryType("IfcProject");
+        projectName = string.Join("; ", projects.Select(p => StringAttribute(p, "Name")));
+        var units = new List<string>();
+        foreach (var project in projects)
+        {
+            token.ThrowIfCancellationRequested();
+            foreach (var assignmentId in References(project, "UnitsInContext", token))
+            {
+                var assignment = EntityInputs.Resolve(reader, assignmentId);
+                foreach (var unitId in References(assignment, "Units", token))
+                {
+                    var unit = EntityInputs.Resolve(reader, unitId);
+                    units.Add((Attribute(unit, "UnitType")?.Text.Trim('.') ?? "Unit") + ": " +
+                        FormatUnit(unit, token));
+                }
+            }
+        }
+        unitsSummary = units.Count == 0 ? "No project units authored" : string.Join("; ", units.Distinct());
+        if (source.DataOnly) georeferencingSummary = "Not read in Data only mode";
+        else
+        {
+            // An applied model that changed geometry reads its own projection; a live session's
+            // details describe the opened file.
+            var geo = EditedGeometry is { } overlay ? overlay.GetGeoreferencing() : source.Geometry.GetGeoreferencing();
+            // Retain operation status rather than claiming that a map transform was applied.
+            var operations = geo.GetProperty("operations").EnumerateArray().Select(operation =>
+            {
+                var crs = operation.TryGetProperty("crs", out var context) ? TypedValues.Text(context, "name") : "";
+                return $"{(crs.Length > 0 ? crs : "Unnamed CRS")} · {TypedValues.Text(operation, "status")} · map operation #{TypedValues.Text(operation, "id")}";
+            }).ToArray();
+            georeferencingSummary = operations.Length == 0 ? "No map conversion authored" : string.Join("\n", operations);
+        }
+        var productCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var entity in reader.QueryType("IfcProduct"))
+        {
+            token.ThrowIfCancellationRequested();
+            var name = TypeName(entity);
+            productCounts[name] = productCounts.GetValueOrDefault(name) + 1;
+        }
+        var counts = productCounts.OrderBy(g => g.Key, StringComparer.Ordinal)
+            .Select(g => $"  {g.Key}: {g.Value.ToString("N0", CultureInfo.InvariantCulture)}").ToArray();
+        token.ThrowIfCancellationRequested();
+        var storeys = reader.QueryType("IfcBuildingStorey").Select(e => "  " + StringAttribute(e, "Name") + " #" + e.ExpressId).ToArray();
+        info = $"{(source.Virtual ? "Created in memory" : "File")}: {Path}\n{(source.DataOnly ? "Mode: Data only (no geometry)\n" : "")}Size: {size.ToString("N0", CultureInfo.InvariantCulture)} bytes\nProject: {projectName}\nSchema: {Schema}\nEntities: {EntityCount.ToString("N0", CultureInfo.InvariantCulture)}\nUnits: {unitsSummary}\nProducts by type:\n{string.Join("\n", counts)}\nStoreys:\n{string.Join("\n", storeys)}";
+    }
+
+    private string FormatUnit(IfcEntityRef unit, CancellationToken token, int depth = 0)
+    {
+        token.ThrowIfCancellationRequested();
+        if (depth >= 24) return "unit (depth limit)";
+        var name = Attribute(unit, "Name")?.Text ?? "";
+        if (unit.IsA("IfcSIUnit") && name.Length > 0) return UnitFormatting.Symbol(name, Attribute(unit, "Prefix")?.Text ?? "");
+        if (name.Length > 0) return name.Trim('.');
+        if (unit.IsA("IfcDerivedUnit"))
+        {
+            var parts = new List<string>();
+            foreach (var id in References(unit, "Elements", token))
+            {
+                var element = EntityInputs.Resolve(reader, id);
+                var exponent = Attribute(element, "Exponent")?.Integer ?? 1;
+                foreach (var target in References(element, "Unit", token))
+                    parts.Add(FormatUnit(EntityInputs.Resolve(reader, target), token, depth + 1) + (exponent == 1 ? "" : "^" + exponent));
+            }
+            if (parts.Count > 0) return string.Join("·", parts);
+        }
+        if (Attribute(unit, "Currency") is { Kind: IfcValueKind.Enumeration or IfcValueKind.String } currency) return currency.Text.Trim('.');
+        return TypeName(unit) + " #" + unit.ExpressId;
+    }
+}

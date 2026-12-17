@@ -1,0 +1,9 @@
+[project]
+name = "slopifc-bench"
+version = "0.1.0"
+description = "Benchmark harness environment for slopifc"
+requires-python = ">=3.10,<3.14"
+dependencies = []
+
+[tool.uv]
+package = false

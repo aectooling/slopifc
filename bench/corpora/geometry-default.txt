@@ -1,0 +1,14 @@
+# Log-spaced 10-file geometry subset (~1–50 MiB class).
+# Paths are repository-relative. Optional columns are separated by `|`:
+# path | expected render instances | expected geometries | body|snapshot
+# Empty counts still require non-empty render data for `body` entries.
+samples/2025_BIMfundamentals/model_190.ifc
+samples/2025_BIMfundamentals/model_188.ifc
+samples/2025_BIMfundamentals/model_143.ifc
+samples/2025_BIMfundamentals/model_69.ifc
+samples/2025_BIMfundamentals/model_134.ifc
+samples/2025_BIMfundamentals/model_109.ifc
+samples/2025_BIMfundamentals/model_77.ifc
+samples/2025_BIMfundamentals/model_6.ifc
+samples/2025_BIMfundamentals/model_68.ifc
+samples/2025_BIMfundamentals/model_93.ifc

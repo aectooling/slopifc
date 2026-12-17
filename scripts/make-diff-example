@@ -1,0 +1,227 @@
+#!/usr/bin/env python3
+"""Derive the two consultant drops of the Grasshopper IFC Diff example (example 3).
+
+Drop 1 is the sample as it is. Drop 2 is the same model after a deterministic set of
+changes:
+
+- changed: three walls renamed, one wall moved 0.5 m, and one wall given a second
+  property set of the same name with a conflicting value (a property change);
+- removed: two doors deleted, with their references;
+- added: a copy of a wall, 6 m away, under a new GlobalId;
+- unpaired: one beam given another beam's GlobalId, which also leaves that beam's own
+  GlobalId removed and the relationships that list the duplicates partial.
+
+There is no unresolved element. An invalid GlobalId would give one, but it also makes
+every addition (or removal) on the other side unresolved, because M7 can no longer
+prove the counterpart absent; this pair keeps its added and removed elements instead.
+
+The drops are not committed. scripts/release-yak writes them into the Yak package as
+misc/drop-1.ifc and misc/drop-2.ifc, and the Grasshopper example check writes them to
+a temporary folder. The output is byte-for-byte reproducible.
+
+    git lfs pull --include="samples/2025_BIMfundamentals/model_169.ifc"
+    scripts/make-diff-example --out FOLDER
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import re
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SAMPLE = ROOT / "samples/2025_BIMfundamentals/model_169.ifc"
+GUID_CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_$"
+ENTITY = re.compile(r"^#(\d+)=([A-Z0-9]+)\((.*)\);$")
+REFERENCE = re.compile(r"#(\d+)")
+
+
+def guid(label: str) -> str:
+    """A valid compressed IFC GlobalId derived from a label (128 bits, 22 characters)."""
+    number = int.from_bytes(hashlib.sha256(label.encode()).digest()[:16], "big")
+    chars = []
+    for _ in range(21):
+        chars.append(GUID_CHARS[number & 63])
+        number >>= 6
+    chars.append(GUID_CHARS[number & 3])
+    return "".join(reversed(chars))
+
+
+class Model:
+    def __init__(self, text: str):
+        self.head, data = text.split("DATA;\n", 1)
+        body, self.tail = data.split("ENDSEC;\n", 1)
+        self.rows: dict[int, tuple[str, str]] = {}
+        for line in body.splitlines():
+            match = ENTITY.match(line)
+            if not match:
+                raise SystemExit(f"Unexpected DATA line: {line[:80]}")
+            self.rows[int(match[1])] = (match[2], match[3])
+        self.next_id = max(self.rows) + 1
+
+    def of_type(self, entity: str) -> list[int]:
+        return sorted(i for i, (t, _) in self.rows.items() if t == entity)
+
+    def add(self, entity: str, args: str) -> int:
+        identifier = self.next_id
+        self.next_id += 1
+        self.rows[identifier] = (entity, args)
+        return identifier
+
+    def args(self, identifier: int) -> list[str]:
+        return split_args(self.rows[identifier][1])
+
+    def set_args(self, identifier: int, values: list[str]) -> None:
+        self.rows[identifier] = (self.rows[identifier][0], ",".join(values))
+
+    def referrers(self, identifier: int) -> list[int]:
+        token = re.compile(rf"#{identifier}(?!\d)")
+        return sorted(i for i, (_, a) in self.rows.items() if token.search(a))
+
+    def delete(self, identifier: int) -> None:
+        """Delete a row, drop it from every list that holds it, and delete every relationship that
+        then has nothing left to relate (or that names it directly)."""
+        self.rows.pop(identifier)
+        token = re.compile(rf"#{identifier}(?!\d)")
+        for referrer in self.referrers(identifier):
+            entity, args = self.rows[referrer]
+            values = split_args(args)
+            emptied = False
+            for i, value in enumerate(values):
+                if value.startswith("(") and token.search(value):
+                    items = [v for v in split_args(value[1:-1]) if not token.fullmatch(v)]
+                    values[i] = "(" + ",".join(items) + ")"
+                    emptied |= not items
+                elif token.fullmatch(value):
+                    emptied = True
+            if entity.startswith("IFCREL") and emptied:
+                self.delete(referrer)
+            elif not emptied:
+                self.set_args(referrer, values)
+            else:
+                raise SystemExit(f"#{referrer} {entity} needs #{identifier}")
+
+    def text(self) -> str:
+        body = "".join(f"#{i}={t}({a});\n" for i, (t, a) in sorted(self.rows.items()))
+        return self.head + "DATA;\n" + body + "ENDSEC;\n" + self.tail
+
+
+def split_args(text: str) -> list[str]:
+    """Top-level comma split of a STEP argument list, respecting strings and nesting."""
+    values, depth, start, quoted = [], 0, 0, False
+    i = 0
+    while i < len(text):
+        c = text[i]
+        if quoted:
+            if c == "'":
+                if i + 1 < len(text) and text[i + 1] == "'":
+                    i += 1
+                else:
+                    quoted = False
+        elif c == "'":
+            quoted = True
+        elif c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+        elif c == "," and depth == 0:
+            values.append(text[start:i])
+            start = i + 1
+        i += 1
+    values.append(text[start:])
+    return values
+
+
+def moved_placement(model: Model, placement: int, dx: float, dy: float) -> int:
+    """A copy of a local placement whose location point is offset; nothing shared changes."""
+    local = model.args(placement)
+    axis_id = int(local[1][1:])
+    axis = model.args(axis_id)
+    point = model.args(int(axis[0][1:]))
+    coordinates = [float(c) for c in point[0][1:-1].split(",")]
+    coordinates[0] += dx
+    coordinates[1] += dy
+    new_point = model.add("IFCCARTESIANPOINT", "(" + ",".join(f"{c:.6f}" for c in coordinates) + ")")
+    new_axis = model.add("IFCAXIS2PLACEMENT3D", ",".join([f"#{new_point}", *axis[1:]]))
+    return model.add("IFCLOCALPLACEMENT", ",".join([local[0], f"#{new_axis}"]))
+
+
+def derive(model: Model) -> None:
+    walls = model.of_type("IFCWALL")
+    doors = model.of_type("IFCDOOR")
+    beams = model.of_type("IFCBEAM")
+    # Changed: three renames and one move.
+    for wall in walls[:3]:
+        values = model.args(wall)
+        values[2] = values[2][:-1] + " (revised)'"
+        model.set_args(wall, values)
+    moved = walls[3]
+    values = model.args(moved)
+    values[5] = f"#{moved_placement(model, int(values[5][1:]), 0.5, 0.0)}"
+    model.set_args(moved, values)
+    # Removed: two doors.
+    for door in doors[:2]:
+        model.delete(door)
+    # Added: a copy of the last wall, 6 m away, contained where the original is.
+    source = walls[-1]
+    copy = model.args(source)
+    copy[0] = f"'{guid('slopifc e6 example: added wall')}'"
+    copy[2] = copy[2][:-1] + " (added)'"
+    copy[5] = f"#{moved_placement(model, int(copy[5][1:]), 0.0, -6.0)}"
+    added = model.add("IFCWALL", ",".join(copy))
+    for rel in model.referrers(source):
+        entity = model.rows[rel][0]
+        if entity == "IFCRELCONTAINEDINSPATIALSTRUCTURE":
+            values = model.args(rel)
+            values[4] = values[4][:-1] + f",#{added})"
+            model.set_args(rel, values)
+    # Unpaired: one beam takes another's GlobalId.
+    first, second = beams[-2], beams[-1]
+    values = model.args(first)
+    values[0] = model.args(second)[0]
+    model.set_args(first, values)
+    # Changed property: a second property set of the same name with a conflicting value on one wall.
+    wall = walls[4]
+    for rel in model.referrers(wall):
+        entity, _ = model.rows[rel]
+        if entity != "IFCRELDEFINESBYPROPERTIES":
+            continue
+        definition = int(model.args(rel)[5][1:])
+        if model.rows[definition][0] != "IFCPROPERTYSET":
+            continue
+        pset = model.args(definition)
+        first_property = int(split_args(pset[4][1:-1])[0][1:])
+        if model.rows[first_property][0] != "IFCPROPERTYSINGLEVALUE":
+            continue
+        prop = model.args(first_property)
+        prop[2] = "IFCLABEL('conflicting value')"
+        new_property = model.add("IFCPROPERTYSINGLEVALUE", ",".join(prop))
+        owner = pset[1]
+        new_set = model.add("IFCPROPERTYSET", ",".join([f"'{guid('slopifc e6 example: conflicting set')}'", owner, pset[2], "$", f"(#{new_property})"]))
+        model.add("IFCRELDEFINESBYPROPERTIES", ",".join([f"'{guid('slopifc e6 example: conflicting rel')}'", owner, "$", "$", f"(#{wall})", f"#{new_set}"]))
+        break
+    else:
+        raise SystemExit("No property set to duplicate on the chosen wall")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--sample", type=Path, default=SAMPLE)
+    parser.add_argument("--out", type=Path, required=True, help="folder for drop-1.ifc and drop-2.ifc")
+    options = parser.parse_args()
+    raw = options.sample.read_bytes()
+    if raw.startswith(b"version https://git-lfs"):
+        raise SystemExit(f"{options.sample} is a Git LFS pointer. Run: git lfs pull --include=\"{options.sample.relative_to(ROOT).as_posix()}\"")
+    text = raw.decode("latin-1").replace("\r\n", "\n")
+    drop1 = Model(text)
+    drop2 = Model(text)
+    derive(drop2)
+    options.out.mkdir(parents=True, exist_ok=True)
+    for name, model in (("drop-1.ifc", drop1), ("drop-2.ifc", drop2)):
+        (options.out / name).write_bytes(model.text().encode("latin-1"))
+        print(f"wrote {options.out / name}")
+
+
+if __name__ == "__main__":
+    main()

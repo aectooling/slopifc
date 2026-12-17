@@ -1,0 +1,125 @@
+/* The inspector (spec 3.5, 6.8): ported from the mock's screen 2. */
+
+.lbl { font: var(--type-label); text-transform: uppercase; letter-spacing: .06em; color: var(--color-mute); }
+.faint { color: var(--color-faint); }
+
+.btn-s, .btn-q { display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: var(--h-ctl); padding: 0 var(--s3); font: var(--type-strong); color: var(--color-ink); white-space: nowrap; cursor: pointer; }
+.btn-s { background: var(--color-paper); border: 1px solid var(--color-ink); }
+.btn-s:hover, .btn-q:hover { background: var(--color-wash); }
+.btn-q { padding: 0 var(--s2); background: transparent; }
+.btn-q[aria-pressed="true"] { background: var(--color-ink); color: var(--color-paper); }
+.btn-s:disabled, .btn-q:disabled { color: var(--color-faint); border-color: var(--color-line); background: transparent; cursor: default; }
+.ib { display: inline-flex; align-items: center; justify-content: center; width: var(--h-bar); height: var(--h-bar); flex: none; color: var(--color-soft); }
+.ib:hover { background: var(--color-wash); color: var(--color-ink); }
+.ib[aria-expanded="true"] { background: var(--color-ink); color: var(--color-paper); }
+.inp { display: flex; align-items: center; gap: 6px; min-width: 0; height: var(--h-ctl); padding: 0 var(--s2); border: 1px solid var(--color-line); background: var(--color-paper); color: var(--color-mute); }
+.inp:hover { border-color: var(--color-mute); }
+.inp:focus-within { border-color: var(--color-ink); box-shadow: inset 0 0 0 1px var(--color-ink); }
+.inp input, .inp input:hover, .inp input:focus-visible { flex: 1 1 auto; width: 100%; min-height: 0; height: 100%; padding: 0; border: 0; outline: 0; background: none; color: var(--color-ink); }
+.inp input::-webkit-search-cancel-button { display: none; }
+.badge { display: inline-flex; align-items: center; flex: none; height: 16px; padding: 0 4px; border: 1px solid var(--color-ink); font: var(--type-tag); text-transform: uppercase; letter-spacing: .06em; color: var(--color-ink); }
+.notice { position: relative; display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-start; margin: 0; padding: 8px 12px 8px 15px; border: 1px solid var(--color-ink); background: var(--color-paper); }
+.notice[role="alert"]::before, .notice.result-notice[data-tone="fail"]::before { content: ''; position: absolute; left: -1px; top: -1px; bottom: -1px; width: 3px; background: var(--color-fail); }
+.notice.result-notice.dash { border-style: dashed; }
+.notice > span { flex: 1 1 160px; min-width: 0; overflow-wrap: anywhere; }
+
+.inspector { display: flex; flex-direction: column; min-height: 100%; color: var(--color-ink); font: var(--type-body); }
+.ihead { flex: none; padding: 12px; }
+.ihead .l1 { display: flex; align-items: center; gap: 8px; height: 16px; }
+.ihead .l1 > .lbl { color: var(--color-ink); }
+.ihead .ibs { display: flex; margin: 0 -6px 0 auto; }
+.ihead .l2 { margin-top: 6px; font: var(--type-title); overflow-wrap: anywhere; }
+.ihead .l3 { margin-top: 2px; color: var(--color-mute); overflow-wrap: anywhere; }
+.ifind { flex: none; padding: 0 12px 12px; }
+.inotes { display: flex; flex-direction: column; gap: 8px; padding: 0 12px 12px; }
+.inotes:empty { display: none; }
+.inotes .edit-error, .inotes .unapplied-drafts { margin: 0; }
+.istatus { margin: 0; padding: 8px 12px; color: var(--color-mute); overflow-wrap: anywhere; }
+.inotes .istatus { padding: 0; }
+.empty-insp { padding: 24px 12px; }
+.empty-insp p { margin: 4px 0 0; color: var(--color-mute); }
+.ifoot { margin-top: auto; padding: 12px; border-top: 1px solid var(--color-rule); }
+.ifoot .btn-s { width: 100%; }
+
+.more { position: relative; }
+.more-menu { right: 0; top: calc(100% + 4px); z-index: 70; }
+.more-menu .menu-item:not(:disabled) { cursor: pointer; }
+
+.sec { border-top: 1px solid var(--color-rule); }
+.sec[hidden], .prow[hidden], .gsub[hidden] { display: none; }
+.sec > .sh { display: flex; align-items: center; gap: 6px; width: 100%; height: var(--h-row); padding: 0 8px 0 12px; background: var(--color-wash); text-align: left; cursor: pointer; }
+.sec > .sh:hover { background: var(--color-rule); }
+.sec > .sh > .lbl { color: var(--color-ink); }
+.sec > .sh > .chev { margin-left: auto; color: var(--color-soft); }
+.sec.geo:not(:has(.body :is(.prow, .gsub, .istatus, .notice, form, button, p))) { display: none; }
+.inspector.finding .sec.geo:not(.geo-all):not(:has(.body :is(.prow, .gsub, form, .edit-button):not([hidden], [hidden] *))) { display: none; }
+.sec.geo .body [hidden] { display: none; }
+.geo .body > .notice { margin: 8px 12px; }
+.gsub .istatus { padding: 0; }
+.sec .body > .prow:first-child, .sec .body > [role="group"]:first-child > .prow:first-child { border-top: 0; }
+
+/* A property: label 40%, value 60%. At rest the value is text; its input
+ * lies over it, transparent, so focus, ids and typing work before it opens. */
+.prow { position: relative; display: flex; flex-wrap: wrap; align-items: center; min-height: var(--h-row); padding: 0 12px; border-top: 1px solid var(--color-rule); }
+.prow > .k { flex: none; width: 40%; padding-right: 8px; color: var(--color-mute); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.prow > .v { position: relative; flex: none; display: flex; align-items: center; gap: 4px; width: 60%; min-height: var(--h-row); margin-left: -6px; padding: 0 18px 0 6px; }
+.prow > .v.ed:not(.live) { cursor: text; }
+.prow > .v.ed:not(.live):hover { background: var(--color-wash); }
+.prow > .v.ro { color: var(--color-mute); }
+.prow > .v.num { justify-content: flex-end; font: var(--type-data); }
+.prow > .v.mono { font: var(--type-data); }
+.prow > .v .txt { min-width: 0; padding: 5px 0; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+.prow > .v .u { flex: none; color: var(--color-mute); font: var(--type-data); }
+.prow > .us { position: absolute; right: 12px; top: 11px; width: 6px; height: 6px; background: var(--color-ink); }
+.prow > .hint { position: absolute; right: 38px; top: 6px; font: var(--type-data); color: var(--color-mute); pointer-events: none; }
+.prow > .v:not(.live) > .edit-field,
+.prow > .v:not(.live) > .edit-field:hover {
+  position: absolute; inset: 0; width: 100%; height: 100%; min-height: 0; padding: 0;
+  border: 0; background: transparent; color: transparent; caret-color: transparent; cursor: text; outline-offset: -2px;
+}
+.prow > .v:not(.live) > .edit-field::selection { background: transparent; color: transparent; }
+.prow > .v:not(.live) > .edit-field::placeholder { color: transparent; }
+.prow > .v.live { width: calc(60% + 6px); padding: 0 18px 0 0; }
+.prow > .v.live > .edit-field { flex: 1 1 auto; height: 24px; min-height: 24px; padding: 0 6px; border: 1px solid var(--color-line); background: var(--color-paper); color: var(--color-ink); }
+.prow > .v.live.num > .edit-field, .prow > .v.live.mono > .edit-field { font: var(--type-data); }
+.prow[data-field-state="editing"] > .v > .edit-field,
+.prow[data-field-state="preparing"] > .v > .edit-field,
+.prow > .v.live > .edit-field:focus { border-color: var(--color-ink); box-shadow: inset 0 0 0 1px var(--color-ink); outline: 0; }
+.prow:has(> .hint) > .v > .edit-field { padding-right: 72px; }
+.prow[data-field-state="failed"] > .v.live > .edit-field, .prow[data-field-state="failed"] > .v.live > .edit-field:focus { border-color: var(--color-fail); box-shadow: inset 0 0 0 1px var(--color-fail); }
+.prow[data-field-state="applying"] > .v::after,
+.prow[data-field-state="preparing"] > .v::after {
+  content: ''; position: absolute; left: 0; right: 0; bottom: 0; height: 2px;
+  background: repeating-linear-gradient(-45deg, var(--color-ink) 0 4px, transparent 4px 8px);
+  animation: loading-stripes 550ms linear infinite;
+}
+.prow > .perr { flex: 1 0 100%; padding: 0 0 6px 40%; }
+.prow > .perr p { margin: 4px 0 0; overflow-wrap: anywhere; }
+.prow > .perr .acts { display: flex; margin-left: -8px; }
+.prow > .perr .btn-q { height: 24px; }
+@media (prefers-reduced-motion: reduce) { .prow > .v::after { animation: none; } }
+
+/* Geometry: the recognised dimensions, then Ends and Top for walls. */
+.gsub { display: flex; flex-direction: column; gap: 4px; padding: 8px 12px; border-top: 1px solid var(--color-rule); }
+.gsub .hd { display: flex; align-items: center; gap: 8px; }
+.gsub .ln { display: flex; align-items: center; gap: 8px; min-height: 20px; font: var(--type-data); overflow-wrap: anywhere; }
+.gsub .ln > .k { flex: none; width: 40px; color: var(--color-mute); font: var(--type-body); }
+.gsub .acts { display: flex; flex-wrap: wrap; margin-left: -8px; }
+.gsub .acts .btn-q { height: 24px; }
+.gsub .btn-q.link { height: auto; padding: 0; margin-left: 0; font: var(--type-data); text-decoration: underline; text-underline-offset: 2px; }
+.geo .edit-section { margin: 0; border: 0; border-top: 1px solid var(--color-rule); padding: 8px 12px 12px; gap: 8px; }
+.geo .body > .edit-section:first-child { border-top: 0; }
+.geo .edit-section-heading { margin: 0 -12px; padding: 0 12px; border: 0; background: none; min-height: 20px; }
+.geo .m2b-actions { padding: 0; }
+.geo .edit-note { margin: 0; padding: 8px 12px; color: var(--color-mute); }
+
+/* The scope dialog: old → new, who uses it, then two cards. */
+.scope-change { margin: 0 0 12px; font: var(--type-data); overflow-wrap: anywhere; }
+.scope-change .was { color: var(--color-mute); text-decoration: line-through; }
+.scope-cards { display: grid; gap: 8px; margin: 12px 0 0; }
+.scope-cards .edit-option { margin: 0; background: var(--color-paper); }
+.scope-cards .edit-option.selected { box-shadow: inset 0 0 0 1px var(--color-ink); }
+
+/* Import geometry fills the inspector while it is open. */
+.import-geometry .ihead { border-bottom: 1px solid var(--color-rule); }
+.insp-tip { max-width: 240px; }

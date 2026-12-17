@@ -1,0 +1,101 @@
+diff --git a/packages/wasm/src/errors.ts b/packages/wasm/src/errors.ts
+index 0c7012d..04a2bbc 100644
+--- a/packages/wasm/src/errors.ts
++++ b/packages/wasm/src/errors.ts
+@@ -1,3 +1,5 @@
++import type { ParserWorkerResponse } from './snapshot/parser-worker-protocol.js'
++
+ /**
+  * Error hierarchy for `@aectooling/slopifc-wasm`.
+  *
+@@ -63,3 +65,19 @@ export class IfcAbiVersionError extends IfcError {
+ 
+ /** The ABI returned a structurally invalid descriptor or an internal failure. */
+ export class IfcAbiError extends IfcError {}
++
++/** Explicit labels survive worker minification. */
++export function workerErrorName(error: unknown) {
++  return error instanceof IfcGeometryError ? 'IfcGeometryError'
++    : error instanceof IfcOutOfMemoryError ? 'IfcOutOfMemoryError'
++      : error instanceof IfcIntegerRangeError ? 'IfcIntegerRangeError' : 'Error'
++}
++
++export function restoreWorkerError(message: Extract<ParserWorkerResponse, { type: 'error' }>) {
++  const error = message.name === 'IfcGeometryError' ? new IfcGeometryError(message.message)
++    : message.name === 'IfcOutOfMemoryError' ? new IfcOutOfMemoryError(message.message)
++      : message.name === 'IfcIntegerRangeError' ? new IfcIntegerRangeError(message.message)
++        : new IfcParseError(message.message)
++  if (message.report !== undefined) error.report = message.report
++  return error
++}
+diff --git a/packages/wasm/src/parser.worker.ts b/packages/wasm/src/parser.worker.ts
+index c89e526..5ab24e6 100644
+--- a/packages/wasm/src/parser.worker.ts
++++ b/packages/wasm/src/parser.worker.ts
+@@ -1,7 +1,6 @@
+-import { workerErrorName } from './snapshot/parser-worker-protocol.js'
+ import type { IfcModel, IfcPreparedModel } from './core/model.js'
+ import type { CreateSlopIfcOptions, SlopIfcRuntime } from './core/runtime.js'
+-import { IfcError } from './errors.js'
++import { IfcError, workerErrorName } from './errors.js'
+ import {
+   createElementDataResolver,
+   type IfcElementDataResolver,
+diff --git a/packages/wasm/src/snapshot/parser-worker-protocol.ts b/packages/wasm/src/snapshot/parser-worker-protocol.ts
+index 6090bc8..db6eda1 100644
+--- a/packages/wasm/src/snapshot/parser-worker-protocol.ts
++++ b/packages/wasm/src/snapshot/parser-worker-protocol.ts
+@@ -1,7 +1,6 @@
+ /** Message types shared by the parser worker and the main-thread host. */
+ 
+ import type { CreateSlopIfcOptions, IfcSource } from '../core/runtime.types.js'
+-import { IfcGeometryError, IfcIntegerRangeError, IfcOutOfMemoryError, IfcParseError } from '../errors.js'
+ import type {
+   IfcElementDataResolverCacheMetrics,
+   IfcElementDataSnapshot,
+@@ -66,19 +65,3 @@ export type ParserWorkerResponse =
+   | { type: 'cacheCleared'; requestID: number; cacheMetrics: IfcElementDataResolverCacheMetrics }
+   | { type: 'disposed'; requestID: number }
+   | { type: 'error'; requestID?: number; name?: string; message: string; report?: import('../core/geometry-report.js').GeometryReport }
+-
+-/** Explicit labels survive worker minification. */
+-export function workerErrorName(error: unknown) {
+-  return error instanceof IfcGeometryError ? 'IfcGeometryError'
+-    : error instanceof IfcOutOfMemoryError ? 'IfcOutOfMemoryError'
+-      : error instanceof IfcIntegerRangeError ? 'IfcIntegerRangeError' : 'Error'
+-}
+-
+-export function restoreWorkerError(message: Extract<ParserWorkerResponse, { type: 'error' }>) {
+-  const error = message.name === 'IfcGeometryError' ? new IfcGeometryError(message.message)
+-    : message.name === 'IfcOutOfMemoryError' ? new IfcOutOfMemoryError(message.message)
+-      : message.name === 'IfcIntegerRangeError' ? new IfcIntegerRangeError(message.message)
+-        : new IfcParseError(message.message)
+-  if (message.report !== undefined) error.report = message.report
+-  return error
+-}
+diff --git a/packages/wasm/src/snapshot/session.ts b/packages/wasm/src/snapshot/session.ts
+index 50851b5..81abc12 100644
+--- a/packages/wasm/src/snapshot/session.ts
++++ b/packages/wasm/src/snapshot/session.ts
+@@ -1,9 +1,9 @@
+-import { restoreWorkerError } from './parser-worker-protocol.js'
+ import {
+   IfcClosedModelError,
+   IfcInvalidArgumentError,
+   IfcInvalidStateError,
+   IfcParseError,
++  restoreWorkerError,
+ } from '../errors.js'
+ import type {
+   CreateSlopIfcOptions,
+diff --git a/packages/wasm/src/snapshot/snapshot.ts b/packages/wasm/src/snapshot/snapshot.ts
+index 2aabc07..e933f72 100644
+--- a/packages/wasm/src/snapshot/snapshot.ts
++++ b/packages/wasm/src/snapshot/snapshot.ts
+@@ -1,5 +1,4 @@
+-import { restoreWorkerError } from './parser-worker-protocol.js'
+-import { IfcParseError } from '../errors.js'
++import { IfcParseError, restoreWorkerError } from '../errors.js'
+ import { fromSnapshotWire } from './owned-snapshot.js'
+ import type {
+   ParserWorkerRequest,

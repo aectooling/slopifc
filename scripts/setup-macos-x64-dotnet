@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Execute the x64 SDK/runtime under Rosetta on a Blacksmith Apple Silicon host.
+set -euo pipefail
+sudo /usr/sbin/softwareupdate --install-rosetta --agree-to-license
+sdk_dir="${RUNNER_TEMP:?}/dotnet-x64"
+installer="${RUNNER_TEMP}/dotnet-install-x64.sh"
+curl --fail --silent --show-error --location https://dot.net/v1/dotnet-install.sh -o "$installer"
+bash "$installer" --channel 8.0 --architecture x64 --install-dir "$sdk_dir" --no-path
+"$sdk_dir/dotnet" --info
+echo "$sdk_dir" >> "${GITHUB_PATH:?}"
+echo "DOTNET_ROOT=$sdk_dir" >> "${GITHUB_ENV:?}"
+echo "DOTNET_ROOT_X64=$sdk_dir" >> "$GITHUB_ENV"

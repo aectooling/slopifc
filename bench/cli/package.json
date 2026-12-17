@@ -1,0 +1,12 @@
+{
+  "name": "slopifc-bench-cli",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "packageManager": "bun@1.3.14",
+  "scripts": {
+    "parse": "bun run run.ts parse",
+    "export": "bun run run.ts export",
+    "all": "bun run run.ts all"
+  }
+}

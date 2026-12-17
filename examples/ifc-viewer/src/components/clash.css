@@ -1,0 +1,40 @@
+/* Clash drill-in (spec 6.6): the setup line and its form, the summary line, and the 3D markers. */
+.clash-panel { display: flex; flex: 1 1 auto; flex-direction: column; min-height: 0; }
+.clash-setup { display: flex; align-items: center; gap: 8px; width: 100%; height: var(--h-row); flex: none; padding: 0 12px; border-bottom: 1px solid var(--color-rule); background: var(--color-wash); text-align: left; white-space: nowrap; }
+.clash-setup:hover { background: var(--color-rule); }
+.clash-setup .lbl { color: var(--color-ink); }
+.clash-setup > .ell { flex: 0 1 auto; }
+.clash-setup svg { flex: none; color: var(--color-soft); }
+.clash-form { flex: none; max-height: 50%; overflow-y: auto; border-bottom: 1px solid var(--color-rule); }
+.clash-form fieldset { display: flex; flex-direction: column; gap: 10px; margin: 0; padding: 12px; border: 0; }
+.clash-name { display: grid; grid-template-columns: auto 1fr; align-items: center; gap: 6px; color: var(--color-mute); font: var(--type-label); text-transform: uppercase; letter-spacing: .06em; }
+.clash-name input { min-height: 24px; font: var(--type-body); text-transform: none; letter-spacing: 0; }
+.clash-set { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.clash-set > .lbl { width: 20px; color: var(--color-ink); }
+.clash-pill { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; height: 22px; min-height: 22px; padding: 0 6px 0 8px; border: 1px solid var(--color-ink); background-color: var(--color-paper); font: var(--type-body); }
+select.clash-pill { padding-right: 22px; }
+.clash-pill button { display: grid; place-items: center; color: var(--color-faint); }
+.clash-pill button:hover { color: var(--color-ink); }
+.clash-add { border-style: dashed; color: var(--color-mute); }
+.clash-rule { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
+.clash-rule > label { display: inline-flex; align-items: center; gap: 8px; }
+.clash-rule .inp.num { width: 72px; min-height: 24px; height: 24px; padding: 0 6px; }
+.clash-rule details label { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
+.clash-note { flex: none; margin: 8px 12px 0; }
+.clash-summary { display: flex; flex: none; align-items: center; gap: 6px; height: var(--h-row); padding: 0 12px; overflow: hidden; border-bottom: 1px solid var(--color-rule); white-space: nowrap; }
+.clash-summary .sw { display: inline-flex; align-items: center; gap: 4px; font: var(--type-label); letter-spacing: .02em; text-transform: uppercase; color: var(--color-ink); }
+.clash-summary .sw.resolved { color: var(--color-mute); }
+.clash-summary .sw .data { font: var(--type-data); }
+/* The selects shrink to their own word, not below it. */
+.clash-summary .mini { flex: 0 1 auto; min-width: 60px; }
+.clash-bucket { flex: none; padding: 4px 12px; border-bottom: 1px solid var(--color-rule); }
+.mini { height: 20px; min-height: 20px; max-width: 120px; padding: 0 20px 0 6px; border: 1px solid var(--color-line); font: var(--type-body); background-position: right 9px center, right 5px center; }
+.clash-bucket .mini { max-width: 100%; }
+
+.clash-marker { pointer-events: auto; min-width: 20px; height: 20px; padding: 0 3px; border: 1px solid var(--color-ink); background: var(--color-paper); color: var(--color-ink); font: var(--type-tag); cursor: pointer; }
+.clash-marker[data-status=resolved] { border-style: dashed; border-color: var(--color-line); color: var(--color-mute); }
+.clash-marker[data-status=new] { background: var(--color-fail); border-color: var(--color-fail); color: var(--color-paper); }
+.clash-marker[aria-current=true] { background: var(--color-ink); border-color: var(--color-ink); color: var(--color-paper); }
+/* A resolved clash in focus stays quiet: grey, with a dashed ink frame. */
+.clash-marker[aria-current=true][data-status=resolved] { background: var(--color-wash); border: 1px dashed var(--color-ink); color: var(--color-ink); }
+.clash-marker:disabled { border-style: dashed; border-color: var(--color-line); background: var(--color-paper); color: var(--color-faint); cursor: default; }

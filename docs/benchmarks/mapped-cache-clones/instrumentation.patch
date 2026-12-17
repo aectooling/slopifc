@@ -1,0 +1,67 @@
+diff --git a/src/slopifc/geom/mesh_cache.zig b/src/slopifc/geom/mesh_cache.zig
+index 84efb3b..1938bdc 100644
+--- a/src/slopifc/geom/mesh_cache.zig
++++ b/src/slopifc/geom/mesh_cache.zig
+@@ -3,0 +4 @@ const std = @import("std");
++const profile = @import("../profile_mapped.zig");
+@@ -302,0 +304,3 @@ fn cloneAndTransform(
++    profile.add(0, 1);
++    profile.add(1, meshBytes(master) orelse 0);
++    const clone_started = profile.now();
+@@ -307,0 +312,4 @@ fn cloneAndTransform(
++    profile.add(2, profile.now() - clone_started);
++    const transform_started = profile.now();
++    const identity = mapping.Mat4.identity();
++    if (std.mem.eql(f64, &accum.m, &identity.m)) profile.add(3, 1);
+@@ -332,0 +341 @@ fn cloneAndTransform(
++    profile.add(4, profile.now() - transform_started);
+diff --git a/src/slopifc/geom/prepared_geometry.zig b/src/slopifc/geom/prepared_geometry.zig
+index ee981bc..5af678c 100644
+--- a/src/slopifc/geom/prepared_geometry.zig
++++ b/src/slopifc/geom/prepared_geometry.zig
+@@ -3,0 +4 @@ const std = @import("std");
++const profile = @import("../profile_mapped.zig");
+@@ -504,0 +506,2 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
++                    const bounds_started = profile.now();
++                    profile.add(5, group.mesh.nv);
+@@ -527,0 +531 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
++                    profile.add(6, profile.now() - bounds_started);
+@@ -548,0 +553 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
++                        profile.add(7, 1);
+@@ -550,0 +556,4 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
++                        profile.add(8, 1);
++                        if (!can_share) profile.add(9, 1);
++                        const packing_started = profile.now();
++                        defer profile.add(10, profile.now() - packing_started);
+@@ -887,0 +897,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
++            profile.add(11, preparation.map_meshes.retained_bytes);
++            profile.add(12, preparation.map_meshes.hits);
++            profile.add(13, preparation.map_meshes.misses);
++            profile.add(14, preparation.map_meshes.evictions);
++            profile.add(15, @intFromBool(preparation.map_meshes.disabled.load(.monotonic)));
++            profile.add(16, preparation.map_meshes.mapped_items);
++            profile.add(17, preparation.map_meshes.representation_maps);
+diff --git a/src/slopifc/profile_mapped.zig b/src/slopifc/profile_mapped.zig
+new file mode 100644
+index 0000000..876593d
+--- /dev/null
++++ b/src/slopifc/profile_mapped.zig
+@@ -0,0 +1,18 @@
++//! Temporary measurement instrumentation; never ship this module.
++const std = @import("std");
++threadlocal var values: [32]u64 = @splat(0);
++pub fn add(index: usize, value: u64) void { values[index] += value; }
++pub fn now() u64 {
++    var tick: i64 = 0;
++    _ = std.os.windows.ntdll.RtlQueryPerformanceCounter(&tick);
++    return @intCast(tick);
++}
++pub export fn slopifc_profile_reset() void { values = @splat(0); }
++pub export fn slopifc_profile_value(index: u32) u64 {
++    if (index == 31) {
++        var frequency: i64 = 0;
++        _ = std.os.windows.ntdll.RtlQueryPerformanceFrequency(&frequency);
++        return @intCast(frequency);
++    }
++    return values[index];
++}

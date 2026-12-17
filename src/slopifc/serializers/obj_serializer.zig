@@ -1,0 +1,547 @@
+//! Wavefront OBJ serializer with tessellated geometry and optional MTL sidecar.
+
+const std = @import("std");
+const host = @import("host.zig").serializer_dependencies;
+const common = host.common;
+const tess = @import("tess.zig");
+const Mesh = host.mesh.Mesh;
+const geom = host.geom;
+const color_mod = host.color;
+const mat_table_mod = host.material_table;
+const MaterialTable = mat_table_mod.MaterialTable;
+const IfcFile = common.IfcFile;
+
+/// Serialize as Wavefront OBJ. Optional `w_mtl`/`mtl_basename` emit a sidecar MTL.
+pub fn write(
+    file: *IfcFile,
+    w: *std.Io.Writer,
+    w_mtl: ?*std.Io.Writer,
+    mtl_basename: ?[]const u8,
+    geom_opts: common.ConvertGeomOptions,
+) !common.ExportStats {
+    const schema = file.header.schemaName() orelse "(unknown)";
+
+    var prepared = try tess.PreparedGeometry.init(file, geom_opts, false, .stream, geom.targetAllocator());
+    defer prepared.deinit();
+    const a = prepared.allocator();
+    const element_count = prepared.exportable.len;
+
+    try w.writeAll("# slopifc Wavefront OBJ export\n");
+    try w.print("# length unit to metres: {d}\n", .{host.units.resolveLength(file).scale_to_metres});
+    try w.print("# source: {s}\n", .{file.source_name});
+    try w.print("# schema: {s}\n", .{schema});
+    try w.print("# instances: {d}\n", .{file.instanceCount()});
+    try w.print("# elements: {d}\n", .{element_count});
+    try w.writeAll(
+        \\#
+        \\# Geometry: IFC face sets pass through directly; ordinary extrusions
+        \\# and revolutions are tessellated in pure Zig. Full-depth host
+        \\# openings are clipped as a 2D profile hole before the sweep; bounded
+        \\# openings (windows, doors) and solid-solid boolean results are
+        \\# subtracted as convex prisms via per-plane mesh clipping. Meshes are
+        \\# emitted as o / v / vn / f lines. Unsupported entities fall through
+        \\# to the compact diagnostic summary at the end of the file.
+        \\
+    );
+
+    if (w_mtl != null and mtl_basename != null) {
+        try w.print("\nmtllib {s}\n", .{mtl_basename.?});
+    }
+
+    var color_index = try color_mod.ColorIndex.build(file, a);
+    defer color_index.deinit(a);
+    var mat_table: MaterialTable = .{ .colors = &color_index };
+    defer mat_table.deinit(a);
+    var material_names: MaterialNames = .{};
+    defer material_names.deinit(a);
+    var normals = NormalTable.init(prepared.preparation.allocator, max_cached_normals);
+    defer normals.deinit();
+
+    var v_off: u32 = 0;
+    var geom_objs: usize = 0;
+    var products_exported: usize = 0;
+    var total_v: usize = 0;
+    var total_f: usize = 0;
+
+    var skips = common.SkipTally.init(a, file);
+    defer skips.deinit();
+    var skipped_total: usize = 0;
+
+    for (prepared.exportable, 0..) |i, ordinal| {
+        const inst = file.instanceAt(i);
+        const groups = prepared.productGroups(ordinal) orelse {
+            skipped_total += 1;
+            if (prepared.outcomes[ordinal] == .empty_geometry) skips.recordEmpty() else skips.recordSkipped(inst);
+            continue;
+        };
+
+        // Per-item material: IfcStyledItem on item wins over product association.
+        const multi = groups.len > 1;
+        products_exported += 1;
+        skips.recordExported(inst);
+        for (groups) |*g| {
+            if (g.mesh.nv == 0 or g.mesh.nt == 0) continue;
+            var name_buf: [96]u8 = undefined;
+            const name = if (multi)
+                (std.fmt.bufPrint(&name_buf, "{s}_{d}_{d}", .{ inst.type_name, inst.id, g.item_id }) catch inst.type_name)
+            else
+                (std.fmt.bufPrint(&name_buf, "{s}_{d}", .{ inst.type_name, inst.id }) catch inst.type_name);
+            const mat_idx = try mat_table.internItem(a, file, inst, g.item_id);
+            const material_name = if (w_mtl != null) try material_names.nameFor(a, mat_idx, mat_table.get(mat_idx).name) else "";
+            if (prepared.isLocal(ordinal)) {
+                var expanded = try tess.expandedMesh(prepared.preparation.allocator, g.*);
+                defer expanded.deinit();
+                try writeObject(w, name, &expanded, &v_off, &normals, material_name, w_mtl != null);
+            } else try writeObject(w, name, &g.mesh, &v_off, &normals, material_name, w_mtl != null);
+            geom_objs += 1;
+            total_v += g.mesh.nv;
+            total_f += g.mesh.nt;
+        }
+    }
+
+    // Preparation excludes boolean operands and successful empty products.
+    for (prepared.bare_solid_ids) |id| {
+        const solid = file.byId(id).?;
+        var mesh = (try tess.tessellateBareForExportWithQualityReported(
+            prepared.preparation.allocator,
+            file,
+            a,
+            solid,
+            prepared.preparation.curve_quality,
+            geom_opts.diagnostics,
+        )) orelse continue;
+        defer mesh.deinit();
+        var name_buf: [64]u8 = undefined;
+        const name = std.fmt.bufPrint(&name_buf, "ExtrudedAreaSolid_{d}", .{solid.id}) catch "solid";
+        const mat_idx = try mat_table.intern(a, mat_table_mod.DEFAULT_MATERIAL);
+        const material_name = if (w_mtl != null) try material_names.nameFor(a, mat_idx, mat_table.get(mat_idx).name) else "";
+        try writeObject(w, name, &mesh, &v_off, &normals, material_name, w_mtl != null);
+        geom_objs += 1;
+        total_v += mesh.nv;
+        total_f += mesh.nt;
+    }
+
+    try w.print("# geometry totals: {d} object(s), {d} vertices, {d} triangles\n", .{ geom_objs, total_v, total_f });
+    // Cache admission and online bailout depend on worker completion order.
+    // Runtime telemetry is not part of the serialized model: including it here
+    // made otherwise identical geometry differ across runs and thread counts.
+
+    const skip_summary = skips.summary();
+    if (skipped_total > 0) {
+        try w.print("# {d} element(s) exported no geometry of their own:\n", .{skipped_total});
+        try skip_summary.writeLines(w, "#   ");
+    }
+
+    const stats: common.ExportStats = .{
+        .attempted = element_count,
+        .exported = products_exported,
+        .skipped = skipped_total,
+        .skips = skip_summary,
+    };
+
+    if (w_mtl) |mw| {
+        const table_entries = mat_table.entries();
+        for (table_entries, 0..) |entry, i| {
+            try mw.print("newmtl {s}\n", .{material_names.names.items[i]});
+            try mw.print("Kd {d} {d} {d}\n", .{ entry.r, entry.g, entry.b });
+            try mw.print("d {d}\n", .{entry.a});
+            if (i + 1 < table_entries.len) try mw.writeByte('\n');
+        }
+    }
+
+    try common.checkCoordinateRefusals(prepared.coordinate_failures, geom_opts);
+    return stats;
+}
+
+/// OBJ/MTL identifiers belong to material slots, because authored names need
+/// not distinguish colors. Keep simple names and suffix any naming collision.
+const MaterialNames = struct {
+    names: std.ArrayListUnmanaged([]u8) = .empty,
+    used: std.StringHashMapUnmanaged(void) = .empty,
+
+    fn deinit(self: *MaterialNames, a: std.mem.Allocator) void {
+        self.used.deinit(a);
+        for (self.names.items) |name| a.free(name);
+        self.names.deinit(a);
+    }
+
+    fn nameFor(self: *MaterialNames, a: std.mem.Allocator, index: usize, authored: []const u8) ![]const u8 {
+        if (index < self.names.items.len) return self.names.items[index];
+        std.debug.assert(index == self.names.items.len);
+        const base = try a.dupe(u8, if (authored.len == 0) "material" else authored);
+        defer a.free(base);
+        // A single ASCII token avoids whitespace, comments, control characters
+        // and line continuations in either usemtl or newmtl statements.
+        for (base) |*byte| {
+            if (!std.ascii.isAlphanumeric(byte.*) and byte.* != '_' and byte.* != '-' and byte.* != '.') byte.* = '_';
+        }
+        var suffix: usize = 0;
+        while (true) : (suffix += 1) {
+            const candidate = if (suffix == 0)
+                try a.dupe(u8, base)
+            else
+                try a.print("{s}_{d}", .{ base, suffix });
+            errdefer a.free(candidate);
+            if (self.used.contains(candidate)) {
+                a.free(candidate);
+                continue;
+            }
+            try self.used.put(a, candidate, {});
+            errdefer _ = self.used.remove(candidate);
+            try self.names.append(a, candidate);
+            return candidate;
+        }
+    }
+};
+
+const ChunkWriter = tess.ChunkWriter;
+// A 2^19-slot table of 32-byte entries (16 MiB). Clear and refill at the limit
+// so nearby duplicate normals still reuse an index without unbounded growth.
+const max_cached_normals = 262_144;
+
+const NormalKey = struct {
+    x: u64,
+    y: u64,
+    z: u64,
+
+    fn init(x: f64, y: f64, z: f64) NormalKey {
+        return .{
+            .x = normalBits(x),
+            .y = normalBits(y),
+            .z = normalBits(z),
+        };
+    }
+
+    fn normalBits(v: f64) u64 {
+        // OBJ treats both zero signs as the same coordinate. Canonicalizing
+        // them also lets axis-aligned faces reuse a single normal entry.
+        return @bitCast(if (v == 0) @as(f64, 0) else v);
+    }
+};
+
+/// Bounded normal interning. Index assignment depends only on the key
+/// sequence: a hit returns the cached index; a miss takes the next index and,
+/// when `max_cached` keys are retained, first forgets every cached key.
+///
+/// One flat open-addressed table (at most half full) costs one cache miss per
+/// lookup; consecutive triangles of a planar face usually share a normal and
+/// are answered by the most recent entry without probing.
+const NormalTable = struct {
+    const Lookup = struct {
+        index: u32,
+        inserted: bool,
+    };
+    /// `index == 0` marks an empty slot; assigned indices start at 1.
+    const Slot = struct {
+        key: NormalKey,
+        index: u32,
+    };
+
+    allocator: std.mem.Allocator,
+    max_cached: usize,
+    next_index: u32 = 0,
+    count: usize = 0,
+    slots: []Slot = &.{},
+    /// Most recent lookup; valid while its key remains cached.
+    recent: Slot = .{ .key = .{ .x = 0, .y = 0, .z = 0 }, .index = 0 },
+
+    fn init(allocator: std.mem.Allocator, max_cached: usize) NormalTable {
+        return .{ .allocator = allocator, .max_cached = max_cached };
+    }
+
+    fn deinit(self: *NormalTable) void {
+        self.allocator.free(self.slots);
+    }
+
+    fn slotFor(self: *const NormalTable, key: NormalKey) usize {
+        var h = key.x *% 0x9E3779B97F4A7C15;
+        h = (h ^ key.y) *% 0xC2B2AE3D27D4EB4F;
+        h = (h ^ key.z) *% 0x165667B19E3779F9;
+        // High product bits depend on every key bit; axis normals have zero
+        // low mantissa bits. Capacity is a power of two of at least eight.
+        const bits: u6 = @intCast(@ctz(self.slots.len));
+        return @intCast(h >> @intCast(@as(u7, 64) - bits));
+    }
+
+    /// A hint only: start loading the slot an upcoming lookup probes first.
+    fn prefetch(self: *const NormalTable, key: NormalKey) void {
+        if (self.slots.len != 0) @prefetch(&self.slots[self.slotFor(key)], .{});
+    }
+
+    fn getOrPut(self: *NormalTable, key: NormalKey) !Lookup {
+        if (self.max_cached == 0) {
+            if (self.next_index == std.math.maxInt(u32)) return error.TooManyNormals;
+            self.next_index += 1;
+            return .{ .index = self.next_index, .inserted = true };
+        }
+        if (self.recent.index != 0 and std.meta.eql(self.recent.key, key)) {
+            return .{ .index = self.recent.index, .inserted = false };
+        }
+        if (self.slots.len == 0) {
+            const capacity = try std.math.ceilPowerOfTwo(usize, @max(8, try std.math.mul(usize, self.max_cached, 2)));
+            self.slots = try self.allocator.alloc(Slot, capacity);
+            @memset(self.slots, .{ .key = undefined, .index = 0 });
+        }
+        const mask = self.slots.len - 1;
+        var slot = self.slotFor(key);
+        while (self.slots[slot].index != 0) : (slot = (slot + 1) & mask) {
+            if (std.meta.eql(self.slots[slot].key, key)) {
+                self.recent = self.slots[slot];
+                return .{ .index = self.slots[slot].index, .inserted = false };
+            }
+        }
+        if (self.next_index == std.math.maxInt(u32)) return error.TooManyNormals;
+        self.next_index += 1;
+        if (self.count >= self.max_cached) {
+            @memset(self.slots, .{ .key = undefined, .index = 0 });
+            self.count = 0;
+            slot = self.slotFor(key);
+        }
+        self.slots[slot] = .{ .key = key, .index = self.next_index };
+        self.count += 1;
+        self.recent = self.slots[slot];
+        return .{ .index = self.next_index, .inserted = true };
+    }
+};
+
+fn writeObject(
+    w: *std.Io.Writer,
+    name: []const u8,
+    mesh: anytype,
+    v_off: *u32,
+    normals: *NormalTable,
+    material_name: []const u8,
+    emit_usemtl: bool,
+) !void {
+    if (emit_usemtl) {
+        try w.print("usemtl {s}\n", .{material_name});
+    }
+    try w.print("o {s}\n", .{name});
+
+    var cw: ChunkWriter = .{ .w = w };
+
+    const v_line_max = 2 + 3 * ChunkWriter.f64_max_len + 3;
+
+    var vi: usize = 0;
+    while (vi < mesh.nv) : (vi += 1) {
+        try cw.ensure(v_line_max);
+        cw.appendBytes("v ");
+        cw.appendCoordinate(mesh.verts[3 * vi + 0]);
+        cw.appendByte(' ');
+        cw.appendCoordinate(mesh.verts[3 * vi + 2]);
+        cw.appendByte(' ');
+        cw.appendCoordinate(-mesh.verts[3 * vi + 1]);
+        cw.appendByte('\n');
+    }
+
+    // Normal interning is bound by memory latency on large models. Compute a
+    // block of face normals and prefetch their table slots first; lookups,
+    // index assignment and output still follow triangle order exactly.
+    const block = 16;
+    var faces: [block]struct { normal: [3]f64, key: NormalKey } = undefined;
+    var first: usize = 0;
+    while (first < mesh.nt) : (first += block) {
+        const count = @min(block, mesh.nt - first);
+        for (faces[0..count], first..) |*face, ti| {
+            face.normal = objFaceNormal(mesh, ti);
+            face.key = NormalKey.init(face.normal[0], face.normal[1], face.normal[2]);
+            normals.prefetch(face.key);
+        }
+        for (faces[0..count], first..) |face, ti| try writeFace(&cw, mesh, ti, face.normal, face.key, v_off.*, normals);
+    }
+
+    try cw.flush();
+    v_off.* += mesh.nv;
+}
+
+/// Flat face normal (v1-v0) x (v2-v0), unit length or zero, in OBJ Y-up axes.
+fn objFaceNormal(mesh: anytype, ti: usize) [3]f64 {
+    const va_i: usize = mesh.tris[3 * ti + 0];
+    const vb_i: usize = mesh.tris[3 * ti + 1];
+    const vc_i: usize = mesh.tris[3 * ti + 2];
+    const ax = @as(f64, mesh.verts[3 * vb_i + 0]) - @as(f64, mesh.verts[3 * va_i + 0]);
+    const ay = @as(f64, mesh.verts[3 * vb_i + 1]) - @as(f64, mesh.verts[3 * va_i + 1]);
+    const az = @as(f64, mesh.verts[3 * vb_i + 2]) - @as(f64, mesh.verts[3 * va_i + 2]);
+    const bx = @as(f64, mesh.verts[3 * vc_i + 0]) - @as(f64, mesh.verts[3 * va_i + 0]);
+    const by = @as(f64, mesh.verts[3 * vc_i + 1]) - @as(f64, mesh.verts[3 * va_i + 1]);
+    const bz = @as(f64, mesh.verts[3 * vc_i + 2]) - @as(f64, mesh.verts[3 * va_i + 2]);
+    var nx = ay * bz - az * by;
+    var ny = az * bx - ax * bz;
+    var nz = ax * by - ay * bx;
+    const len = @sqrt(nx * nx + ny * ny + nz * nz);
+    if (len > 1e-12) {
+        nx /= len;
+        ny /= len;
+        nz /= len;
+    } else {
+        nx = 0;
+        ny = 0;
+        nz = 0;
+    }
+    return .{ nx, nz, -ny };
+}
+
+fn writeFace(cw: *ChunkWriter, mesh: anytype, ti: usize, normal_value: [3]f64, key: NormalKey, v_off: u32, normals: *NormalTable) !void {
+    const vn_line_max = 3 + 3 * ChunkWriter.f64_max_len + 3;
+    const f_line_max = 2 + 3 * (2 * ChunkWriter.u32_max_len + 2) + 3;
+    const va_i: usize = mesh.tris[3 * ti + 0];
+    const vb_i: usize = mesh.tris[3 * ti + 1];
+    const vc_i: usize = mesh.tris[3 * ti + 2];
+    const normal = try normals.getOrPut(key);
+    if (normal.inserted) {
+        try cw.ensure(vn_line_max);
+        cw.appendBytes("vn ");
+        cw.appendFloat(normal_value[0]);
+        cw.appendByte(' ');
+        cw.appendFloat(normal_value[1]);
+        cw.appendByte(' ');
+        cw.appendFloat(normal_value[2]);
+        cw.appendByte('\n');
+    }
+
+    const ni = normal.index;
+    const va = v_off + @as(u32, @intCast(va_i)) + 1;
+    const vb = v_off + @as(u32, @intCast(vb_i)) + 1;
+    const vc = v_off + @as(u32, @intCast(vc_i)) + 1;
+
+    var ni_buf: [ChunkWriter.u32_max_len]u8 = undefined;
+    const ni_s = ni_buf[0..ChunkWriter.formatU32(&ni_buf, ni)];
+
+    try cw.ensure(f_line_max);
+    cw.appendBytes("f ");
+    cw.appendU32(va);
+    cw.appendBytes("//");
+    cw.appendBytes(ni_s);
+    cw.appendByte(' ');
+    cw.appendU32(vb);
+    cw.appendBytes("//");
+    cw.appendBytes(ni_s);
+    cw.appendByte(' ');
+    cw.appendU32(vc);
+    cw.appendBytes("//");
+    cw.appendBytes(ni_s);
+    cw.appendByte('\n');
+}
+
+const parser = host.parser;
+
+test "OBJ: ChunkWriter renders floats and ints byte-identically to {d}" {
+    const a = std.testing.allocator;
+
+    var aw: std.Io.Writer.Allocating = .init(a);
+    defer aw.deinit();
+    var cw: ChunkWriter = .{ .w = &aw.writer };
+
+    var expected: std.Io.Writer.Allocating = .init(a);
+    defer expected.deinit();
+
+    const f32_vals = [_]f32{
+        0.0,                        -0.0,
+        1.0,                        -1.0,
+        1.0 / 3.0,                  0.1,
+        1e30,                       -1e30,
+        1e-30,                      -1e-30,
+        std.math.floatTrueMin(f32), -std.math.floatTrueMin(f32),
+        std.math.floatMax(f32),     12345.678,
+        -0.025400000386,            3250.75,
+    };
+    for (f32_vals) |v| {
+        try cw.ensure(ChunkWriter.f32_max_len + 1);
+        cw.appendFloat(v);
+        cw.appendByte('\n');
+        try expected.writer.print("{d}\n", .{v});
+    }
+
+    const f64_vals = [_]f64{
+        0.0,                        -0.0,
+        1.0,                        -1.0,
+        1.0 / 3.0,                  0.1,
+        1e30,                       -1e30,
+        1e-30,                      -1e-30,
+        std.math.floatTrueMin(f64), -std.math.floatTrueMin(f64),
+        0.7071067811865476,         -0.5773502691896258,
+    };
+    for (f64_vals) |v| {
+        try cw.ensure(ChunkWriter.f64_max_len + 1);
+        cw.appendFloat(v);
+        cw.appendByte('\n');
+        try expected.writer.print("{d}\n", .{v});
+    }
+
+    const u32_vals = [_]u32{ 0, 1, 9, 10, 99, 100, 1234, 4294967295 };
+    for (u32_vals) |v| {
+        try cw.ensure(ChunkWriter.u32_max_len + 1);
+        cw.appendU32(v);
+        cw.appendByte('\n');
+        try expected.writer.print("{d}\n", .{v});
+    }
+
+    try cw.flush();
+    try std.testing.expectEqualStrings(expected.writer.buffered(), aw.writer.buffered());
+}
+
+test "OBJ: writes IFC Z-up coordinates as right-handed Y-up" {
+    const a = std.testing.allocator;
+    const verts = [_]f32{
+        1, 2, 3,
+        4, 2, 3,
+        1, 2, 5,
+    };
+    const norms: [9]f32 = @splat(0);
+    const tris = [_]u32{ 0, 1, 2 };
+    var mesh = try Mesh.initCopy(a, &verts, &norms, &tris);
+    defer mesh.deinit();
+
+    var aw: std.Io.Writer.Allocating = .init(a);
+    defer aw.deinit();
+    var v_off: u32 = 0;
+    var normals = NormalTable.init(a, max_cached_normals);
+    defer normals.deinit();
+    try writeObject(&aw.writer, "axes", &mesh, &v_off, &normals, "default", false);
+    const out = aw.writer.buffered();
+
+    try std.testing.expect(std.mem.indexOf(u8, out, "v 1 3 -2\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "v 4 3 -2\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "v 1 5 -2\n") != null);
+    // The original triangle normal is -IFC Y, which becomes +OBJ Z.
+    try std.testing.expect(std.mem.indexOf(u8, out, "vn 0 0 1\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "f 1//1 2//1 3//1\n") != null);
+}
+
+test "OBJ: emits v/f lines for an IfcExtrudedAreaSolid (rectangle profile)" {
+    const a = std.testing.allocator;
+    const src =
+        \\ISO-10303-21;
+        \\HEADER;
+        \\FILE_DESCRIPTION((''),'2;1');
+        \\FILE_NAME('r','2024',('a'),('a'),'a','a','');
+        \\FILE_SCHEMA(('IFC2X3'));
+        \\ENDSEC;
+        \\DATA;
+        \\#11=IFCDIRECTION((0.,0.,1.));
+        \\#20=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,3.0,3.0);
+        \\#21=IFCEXTRUDEDAREASOLID(#20,$,#11,4.6);
+        \\ENDSEC;
+        \\END-ISO-10303-21;
+    ;
+    var file = try parser.parseBytes(a, src, "r.ifc");
+    defer file.deinit();
+
+    var aw: std.Io.Writer.Allocating = .init(a);
+    defer aw.deinit();
+    _ = try write(&file, &aw.writer, null, null, common.ConvertGeomOptions.defaultOptions());
+    const out = try aw.toOwnedSlice();
+    defer a.free(out);
+
+    // Real mesh data present.
+    try std.testing.expect(std.mem.indexOf(u8, out, "\nv ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "\nvn ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "\nf ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "o ExtrudedAreaSolid_21") != null);
+
+    // Plausible vertex count for a box-like extrusion (>= 8 corners).
+    const v_lines = std.mem.count(u8, out, "\nv ");
+    const f_lines = std.mem.count(u8, out, "\nf ");
+    try std.testing.expect(v_lines >= 8);
+    try std.testing.expect(f_lines >= 8);
+}

@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+"""Verify wheel tags, native payloads, and legal files."""
+
+from __future__ import annotations
+
+import argparse
+import re
+import sys
+import zipfile
+from pathlib import Path
+
+
+WHEEL_NAME = re.compile(
+    r"^slopifc-(?P<version>[^-]+)-py3-none-(?P<platform>[^.]+)\.whl$"
+)
+NATIVE = re.compile(r"^slopifc/_slopifc_core\.(?:so|dylib|dll)$")
+
+
+def check(path: Path) -> tuple[str, list[str]]:
+    errors: list[str] = []
+    parsed = WHEEL_NAME.fullmatch(path.name)
+    if parsed is None:
+        return "", [f"unexpected wheel filename: {path.name}"]
+    platform_tag = parsed.group("platform")
+    with zipfile.ZipFile(path) as wheel:
+        names = wheel.namelist()
+        native = [name for name in names if NATIVE.fullmatch(name)]
+        if len(native) != 1:
+            errors.append(f"expected one native library, found {native}")
+        else:
+            expected_suffix = (
+                ".so"
+                if platform_tag.startswith("manylinux_")
+                else ".dylib"
+                if platform_tag.startswith("macosx_")
+                else ".dll"
+                if platform_tag.startswith("win_")
+                else None
+            )
+            if expected_suffix is None or not native[0].endswith(expected_suffix):
+                errors.append(
+                    f"native library {native[0]} does not match {platform_tag}"
+                )
+        if "slopifc/include/slopifc_geometry.h" not in names:
+            errors.append("missing native geometry ABI header")
+        if "slopifc/include/slopifc_native.h" not in names:
+            errors.append("missing native edit ABI header")
+        for legal in ["slopifc/LICENSE", "slopifc/THIRD_PARTY_NOTICES.md"]:
+            if legal not in names:
+                errors.append(f"missing {legal}")
+        wheel_metadata = [name for name in names if name.endswith(".dist-info/WHEEL")]
+        if len(wheel_metadata) != 1:
+            errors.append("expected one WHEEL metadata file")
+        else:
+            metadata = wheel.read(wheel_metadata[0]).decode("utf-8")
+            if "Root-Is-Purelib: false" not in metadata:
+                errors.append("WHEEL metadata does not mark the wheel as platform-specific")
+            if f"Tag: py3-none-{platform_tag}" not in metadata:
+                errors.append("filename and WHEEL platform tags disagree")
+    return platform_tag, errors
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("directory", type=Path)
+    parser.add_argument("--expected", action="append", default=[])
+    args = parser.parse_args()
+
+    wheels = sorted(args.directory.glob("*.whl"))
+    if not wheels:
+        print(f"no wheels found in {args.directory}", file=sys.stderr)
+        return 1
+    found: list[str] = []
+    failed = False
+    for wheel in wheels:
+        platform_tag, errors = check(wheel)
+        found.append(platform_tag)
+        if errors:
+            failed = True
+            for error in errors:
+                print(f"{wheel.name}: {error}", file=sys.stderr)
+        else:
+            print(f"{wheel.name}: platform tag and contents are valid")
+
+    if args.expected and sorted(found) != sorted(args.expected):
+        print(
+            f"wheel platforms differ: found {sorted(found)}, expected {sorted(args.expected)}",
+            file=sys.stderr,
+        )
+        failed = True
+    return int(failed)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

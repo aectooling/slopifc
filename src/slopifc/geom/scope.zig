@@ -1,0 +1,239 @@
+//! Geometry export scope — which IFC products to include when converting to OBJ.
+
+const std = @import("std");
+
+const entity_mod = @import("../parser/entity_instance.zig");
+const ifc_file_mod = @import("../parser/ifc_file.zig");
+const common = @import("../serializers/common.zig");
+
+const EntityInstance = entity_mod.EntityInstance;
+const IfcFile = ifc_file_mod.IfcFile;
+
+/// Which geometry layers to emit. Default is building-only.
+pub const ScopeSet = struct {
+    building: bool = false,
+    analytical: bool = false,
+    void: bool = false,
+
+    pub fn isEmpty(self: ScopeSet) bool {
+        return !self.building and !self.analytical and !self.void;
+    }
+
+    pub fn buildingOnly() ScopeSet {
+        return .{ .building = true };
+    }
+};
+
+pub const ConvertGeomOptions = struct {
+    scopes: ScopeSet = .buildingOnly(),
+    subtract_openings: bool = true,
+    /// Optional caller-owned coverage report. Text serializers use best effort when null.
+    diagnostics: ?*@import("diagnostics.zig").Report = null,
+    /// Emitted products only; dependencies still use the complete file.
+    /// Null selects all scoped products, an empty slice selects none.
+    express_ids: ?[]const u64 = null,
+    /// Optional physical-unit sampling control for geometry exporters.
+    curve_quality: ?@import("curve_quality.zig").Options = null,
+    /// Internal to render preparation: when no origin will be applied, check
+    /// f32 instance precision before finalizing coverage. Null preserves the
+    /// ordinary grouped-walk behavior. Do not set this in downstream callers.
+    internal_unrebased_render_unit_scale: ?f64 = null,
+    /// Internal source-witness consumer: f64 text placement is verified by
+    /// final_source_witness.verifyText, without an f32 upload preview.
+    internal_text_output: bool = false,
+    /// Actual prepared stream capability; absent for other grouped callers.
+    internal_render_include_normals: ?bool = null,
+    /// Internal to render preparation: per-product allocator limit flags. An
+    /// allocation failure with either flag set is that product's resource
+    /// limit, not exhaustion of the caller's allocator.
+    internal_product_limit_flags: [3]?*const bool = .{ null, null, null },
+
+    /// True when the last failed allocation hit a per-product limit.
+    pub fn productLimitHit(self: ConvertGeomOptions) bool {
+        for (self.internal_product_limit_flags) |flag| if (flag) |hit| if (hit.*) return true;
+        return false;
+    }
+
+    pub fn defaultOptions() ConvertGeomOptions {
+        return .{};
+    }
+
+    /// True when host elements should have IfcRelVoidsElement openings subtracted.
+    pub fn subtractHostVoids(self: ConvertGeomOptions) bool {
+        return self.scopes.building and self.subtract_openings;
+    }
+
+    /// Parse a comma-separated scope list (`building`, `analytical`, `void`).
+    pub fn parseScopesList(s: []const u8) !ScopeSet {
+        var set: ScopeSet = .{};
+        var any = false;
+        var it = std.mem.splitScalar(u8, s, ',');
+        while (it.next()) |part| {
+            const trimmed = std.mem.trim(u8, part, " \t\r\n");
+            if (trimmed.len == 0) continue;
+            if (std.ascii.eqlIgnoreCase(trimmed, "building")) {
+                set.building = true;
+                any = true;
+            } else if (std.ascii.eqlIgnoreCase(trimmed, "analytical")) {
+                set.analytical = true;
+                any = true;
+            } else if (std.ascii.eqlIgnoreCase(trimmed, "void")) {
+                set.void = true;
+                any = true;
+            } else {
+                return error.UnknownGeometryScope;
+            }
+        }
+        if (!any) return error.UnknownGeometryScope;
+        return set;
+    }
+};
+
+const TypeDecision = enum(u2) {
+    unknown,
+    reject,
+    accept,
+};
+
+/// Cache the export decision once per interned type for generated schemas.
+/// `shouldExportProduct` is type-only for bundled IFC schemas, so repeating schema
+/// name lookup and ancestry traversal for every instance wastes work on large
+/// topology-heavy files. Unknown schemas retain the instance-aware fallback.
+/// Types beyond the fixed cache are classified without caching.
+pub const ProductFilter = struct {
+    file: *const IfcFile,
+    opts: ConvertGeomOptions,
+    decisions: [256]TypeDecision = @splat(.unknown),
+    cache_by_type: bool,
+
+    pub fn init(file: *const IfcFile, opts: ConvertGeomOptions) ProductFilter {
+        const schema_name = file.header.schemaName() orelse return .{
+            .file = file,
+            .opts = opts,
+            .cache_by_type = false,
+        };
+        return .{
+            .file = file,
+            .opts = opts,
+            .cache_by_type = common.schemaIsAFor(schema_name) != null,
+        };
+    }
+
+    pub fn matchesAt(self: *ProductFilter, index: usize) bool {
+        const type_id = self.file.typeIdAt(index);
+        const cache_type = self.cache_by_type and type_id < self.decisions.len;
+        if (cache_type) {
+            switch (self.decisions[type_id]) {
+                .accept => return true,
+                .reject => return false,
+                .unknown => {},
+            }
+        }
+
+        const inst = self.file.instanceAt(index);
+        const matches = shouldExportProduct(self.file, inst.type_name, inst, self.opts);
+        if (cache_type) {
+            self.decisions[type_id] = if (matches) .accept else .reject;
+        }
+        return matches;
+    }
+};
+
+fn schemaIsA(file: *const IfcFile, type_name: []const u8, ancestor: []const u8) bool {
+    const schema = file.header.schemaName() orelse return false;
+    const isA = common.schemaIsAFor(schema) orelse return false;
+    return isA(type_name, ancestor);
+}
+
+/// True when `type_name` is an IfcFeatureElementSubtraction (opening, voiding feature).
+pub fn isFeatureSubtraction(file: *const IfcFile, type_name: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(type_name, "IFCOPENINGELEMENT") or
+        std.ascii.eqlIgnoreCase(type_name, "IFCVOIDINGFEATURE") or
+        schemaIsA(file, type_name, "IFCFEATUREELEMENTSUBTRACTION");
+}
+
+/// True when `type_name` is an IfcSpace (analytical room product).
+pub fn isSpace(file: *const IfcFile, type_name: []const u8) bool {
+    return schemaIsA(file, type_name, "IFCSPACE");
+}
+
+/// Whether a product instance should be walked for mesh export under `opts`.
+pub fn shouldExportProduct(file: *const IfcFile, type_name: []const u8, inst: EntityInstance, opts: ConvertGeomOptions) bool {
+    if (opts.scopes.building and common.isElementFor(file, type_name, inst) and
+        !isFeatureSubtraction(file, type_name))
+    {
+        return true;
+    }
+    if (opts.scopes.analytical and isSpace(file, type_name)) {
+        return true;
+    }
+    if (opts.scopes.void and isFeatureSubtraction(file, type_name)) {
+        return true;
+    }
+    return false;
+}
+
+/// Write the scope filename suffix (including leading dot) into `buf`. Returns
+/// the used slice, or null for the default building-only export.
+fn scopeFilenameSuffixInto(scopes: ScopeSet, buf: []u8) ?[]const u8 {
+    if (scopes.building and !scopes.analytical and !scopes.void) return null;
+    if (scopes.isEmpty()) return null;
+
+    var pos: usize = 0;
+    buf[pos] = '.';
+    pos += 1;
+
+    var first = true;
+    if (scopes.building) {
+        if (!first) {
+            buf[pos] = '-';
+            pos += 1;
+        }
+        @memcpy(buf[pos..][0..8], "building");
+        pos += 8;
+        first = false;
+    }
+    if (scopes.analytical) {
+        if (!first) {
+            buf[pos] = '-';
+            pos += 1;
+        }
+        @memcpy(buf[pos..][0..10], "analytical");
+        pos += 10;
+        first = false;
+    }
+    if (scopes.void) {
+        if (!first) {
+            buf[pos] = '-';
+            pos += 1;
+        }
+        @memcpy(buf[pos..][0..4], "void");
+        pos += 4;
+    }
+    return buf[0..pos];
+}
+
+/// Filename suffix (including leading dot) for non-default scope combinations.
+pub fn scopeFilenameSuffix(scopes: ScopeSet) ?[]const u8 {
+    if (scopes.isEmpty() or
+        (scopes.building and !scopes.analytical and !scopes.void)) return null;
+
+    if (scopes.building and scopes.analytical and scopes.void)
+        return ".building-analytical-void";
+    if (scopes.building and scopes.analytical) return ".building-analytical";
+    if (scopes.building and scopes.void) return ".building-void";
+    if (scopes.analytical and scopes.void) return ".analytical-void";
+    if (scopes.analytical) return ".analytical";
+    return ".void";
+}
+
+/// Insert `scopeFilenameSuffix` before the file extension. Returns an
+/// allocator-owned path when a suffix is added; otherwise duplicates `path`.
+pub fn outputPathWithScopeSuffix(allocator: std.mem.Allocator, path: []const u8, scopes: ScopeSet) ![]u8 {
+    var suffix_buf: [32]u8 = undefined;
+    const suffix = scopeFilenameSuffixInto(scopes, &suffix_buf) orelse return try allocator.dupe(u8, path);
+    const dot = std.mem.lastIndexOfScalar(u8, path, '.') orelse {
+        return try allocator.print("{s}{s}", .{ path, suffix });
+    };
+    return try allocator.print("{s}{s}{s}", .{ path[0..dot], suffix, path[dot..] });
+}

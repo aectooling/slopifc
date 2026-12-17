@@ -1,0 +1,290 @@
+import type { WasmRawApi } from '../abi/raw-api.js'
+import type { IfcClashFinding, IfcClashModel, IfcClashOptions, IfcClashReportSummaryAndRows, IfcClashSetEntry } from './clash.types.js'
+import type { IfcModel } from './model.types.js'
+import { modelReadViewAccess } from './model.js'
+
+const encoder = new TextEncoder()
+function unsigned(n: number, max = 0xffffffff) {
+  if (!Number.isSafeInteger(n) || n < 0 || n > max) throw new RangeError('clash: invalid unsigned integer')
+  return n
+}
+type Call = (name: string, ...args: (number | bigint)[]) => number
+function expressId(id: number | bigint) {
+  const n = typeof id === 'bigint' ? id : Number.isSafeInteger(id) ? BigInt(id) : -1n
+  if (n <= 0n || n > 0xffffffffffffffffn) throw new RangeError('clash: invalid express ID')
+  return n
+}
+
+/**
+ * Set members as u32 words: id low, id high (0 = whole model), model, set bits
+ * (1 = A, 2 = B). An omitted side covers every scene model. Undefined when
+ * neither side is given, which leaves cross-set filtering off.
+ */
+function setMembers(options: ClashCallOptions, models: readonly number[]) {
+  if (!options.setA && !options.setB) return undefined
+  const words: number[] = []
+  for (const [bit, side] of [[1, options.setA], [2, options.setB]] as const) {
+    const entries: readonly IfcClashSetEntry[] = side ?? models.map(modelId => ({ modelId }))
+    for (const entry of entries) {
+      const model = entry.modelId ?? 0
+      if (!models.includes(model)) throw new RangeError('clash: set entry model ' + model + ' is not in the scene')
+      if (entry.expressIds === undefined) words.push(0, 0, model, bit)
+      else for (const id of Array.from(entry.expressIds)) {
+        const n = expressId(id)
+        words.push(Number(n & 0xffffffffn), Number(n >> 32n), model, bit)
+      }
+    }
+  }
+  return Uint32Array.from(words)
+}
+
+/** One relocatable block per input. Every column uses the existing RenderDescriptor layout. */
+function upload(raw: WasmRawApi, scene: number, model: IfcClashModel, call: Call, live = 0) {
+  const data = model.renderData,
+    g = data.geometries,
+    inst = data.instances
+  const meta = model.metadata,
+    edges = model.exclusions ?? []
+  if (meta && meta.length !== data.entities.expressIDs.length) throw new RangeError('clash: metadata length')
+  let length = 328
+  const spans: { at: number; start: number; count: number }[] = []
+  const copies: { start: number; bytes: Uint8Array }[] = []
+  function reserve(bytes: number) {
+    const start = Math.ceil(length / 8) * 8
+    length = unsigned(start + bytes)
+    return start
+  }
+  function span(at: number, count: number, size: number) {
+    const start = reserve(size)
+    spans.push({ at, start, count })
+    return start
+  }
+  function column(at: number, arr: ArrayBufferView & { length: number }) {
+    const start = span(at, arr.length, arr.byteLength)
+    copies.push({ start, bytes: new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength) })
+  }
+  function chunks(at: number, arrays: readonly (Uint32Array | Float32Array)[]) {
+    const table = span(at, arrays.length, arrays.length * 8)
+    arrays.forEach((array, i) => column(table + i * 8, array))
+  }
+  const r = 48
+  chunks(r + 248, data.vertexChunks)
+  chunks(r + 256, data.indexChunks)
+  column(r + 56, g.vertexOffsets)
+  column(r + 64, g.vertexCounts)
+  column(r + 72, g.indexOffsets)
+  column(r + 80, g.indexCounts)
+  if (g.bounds) column(r + 88, g.bounds)
+  column(r + 264, g.vertexChunkIndices)
+  column(r + 272, g.indexChunkIndices)
+  column(r + 104, inst.geometryIndices)
+  column(r + 120, inst.entityIndices)
+  column(r + 128, inst.matrices)
+  column(r + 208, data.entities.expressIDs)
+  column(r + 224, data.modelOrigin)
+  column(40, encoder.encode(model.digest ?? ''))
+  const metadata = span(24, meta?.length ?? 0, (meta?.length ?? 0) * 56)
+  meta?.forEach((m, i) => {
+    for (const [field, text] of [m.guid, m.ifc_class, m.name, m.storey, m.storey_guid].entries())
+      column(metadata + 56 * i + 8 * field, encoder.encode(text ?? ''))
+  })
+  const exclusions = span(32, edges.length, edges.length * 24)
+  call('scene_alloc', scene, length, raw.scratchPtr)
+  const view = new DataView(raw.memory.buffer)
+  const base = view.getUint32(raw.scratchPtr, true)
+  const u32 = (at: number, n: number) => view.setUint32(base + at, unsigned(n), true)
+  try {
+    new Uint8Array(raw.memory.buffer, base, length).fill(0)
+    u32(0, 1)
+    u32(4, 48)
+    u32(8, model.modelId)
+    u32(16, base + r)
+    u32(20, base)
+    u32(r, 10)
+    u32(r + 4, 280)
+    u32(r + 12, data.vertexStride)
+    u32(r + 32, g.count)
+    u32(r + 36, inst.count)
+    u32(r + 48, data.entities.expressIDs.length)
+    for (const { at, start, count } of spans) {
+      u32(at, count ? base + start : 0)
+      u32(at + 4, count)
+    }
+    for (const { start, bytes } of copies) new Uint8Array(raw.memory.buffer, base + start, bytes.length).set(bytes)
+    meta?.forEach((m, i) => {
+      const at = metadata + 56 * i
+      u32(at + 40, Number(m.physical !== false))
+      if (m.elevation_m != null) {
+        if (!Number.isFinite(m.elevation_m)) throw new RangeError('clash: invalid storey elevation')
+        u32(at + 44, 1)
+        view.setFloat64(base + at + 48, m.elevation_m, true)
+      }
+    })
+    edges.forEach((edge, i) => {
+      const at = exclusions + 24 * i
+      view.setBigUint64(base + at, expressId(edge.a), true)
+      view.setBigUint64(base + at + 8, expressId(edge.b), true)
+      u32(at + 16, edge.flags)
+    })
+    call('scene_add_buffers', scene, base, live)
+  } catch (e) {
+    call('scene_free', scene, base)
+    throw e
+  }
+}
+
+export type ClashCallOptions = Omit<IfcClashOptions, 'signal'> & { cancel?: Int32Array }
+export function runClash(
+  raw: WasmRawApi,
+  models: readonly IfcClashModel[],
+  options: ClashCallOptions,
+  handle?: number,
+  poll?: () => boolean,
+  live = 0,
+): IfcClashReportSummaryAndRows {
+  const s = raw.scratchPtr
+  const view = () => new DataView(raw.memory.buffer)
+  const read = () => view().getUint32(s, true)
+  const bytes = () => new TextDecoder().decode(new Uint8Array(raw.memory.buffer, read(), view().getUint32(s + 4, true)))
+  function invoke(name: string, ...args: (bigint | number)[]) {
+    const exp = raw.exports['slopifc_wasm_edit_clash_' + name]
+    if (typeof exp !== 'function') throw new Error('clash: missing ' + name)
+    return exp(...args) as number
+  }
+  const call: Call = (name, ...args) => {
+    const status = invoke(name, ...args)
+    if (status !== 0) {
+      invoke('last_error', s)
+      throw new Error(bytes())
+    }
+    return status
+  }
+  if (invoke('abi_version') !== 2) throw new Error('clash: unsupported ABI')
+  const memory = unsigned(options.memoryLimitBytes ?? 128 * 1024 * 1024, Number.MAX_SAFE_INTEGER)
+  call('scene_create', BigInt(memory), s)
+  const scene = read()
+  try {
+    if (handle !== undefined) {
+      new Uint32Array(raw.memory.buffer, s + 64, 4).set([1, 16, 0, 0])
+      call('scene_add_sealed', scene, handle, s + 64)
+    }
+    for (const model of models) upload(raw, scene, model, call, live)
+    const members = setMembers(options, [...(handle !== undefined ? [0] : []), ...models.map(model => model.modelId)])
+    let membersPtr = 0
+    if (members?.length) {
+      call('scene_alloc', scene, members.byteLength, s)
+      membersPtr = read()
+      new Uint32Array(raw.memory.buffer, membersPtr, members.length).set(members)
+    }
+    const req = s + 64,
+      v = view()
+    new Uint8Array(raw.memory.buffer, req, 96).fill(0)
+    const mode = options.mode ?? ((options.clearanceM ?? 0) > 0 ? 'both' : 'hard')
+    const flags =
+      (mode === 'clearance' ? 2 : mode === 'hard' ? 1 : 3) |
+      (members ? 4 : 0) |
+      (poll || options.cancel ? 8 : 0) |
+      (options.strictComplete ? 16 : 0) |
+      (options.checkContainment !== false ? 32 : 0)
+    const words = [
+      2,
+      96,
+      flags,
+      options.exclusionFlags ?? 0x17,
+      membersPtr,
+      (members?.length ?? 0) / 4,
+    ]
+    words.forEach((n, i) => v.setUint32(req + 4 * i, unsigned(n), true))
+    v.setFloat64(req + 24, options.hardToleranceM ?? 0.001, true)
+    v.setFloat64(req + 32, options.clearanceM ?? 0, true)
+    for (const [i, n] of [options.workBudget ?? 50_000_000, memory, options.cancelAtWork ?? 0].entries())
+      v.setBigUint64(req + 40 + i * 8, BigInt(unsigned(n, Number.MAX_SAFE_INTEGER)), true)
+    v.setUint32(req + 64, unsigned(options.maxFindings ?? 10_000), true)
+    v.setUint32(req + 68, 4, true)
+    raw.clashPolling(
+      () => Boolean(poll?.() || (options.cancel && Atomics.load(options.cancel, 0))),
+      () => call('run', scene, req, s),
+    )
+    const job = read()
+    call('summary', job, s)
+    const summary = JSON.parse(bytes()) as IfcClashReportSummaryAndRows['summary']
+    const rows: IfcClashFinding[] = []
+    const count = summary.hard + summary.clearance
+    for (let i = 0; i < count; i += 500) {
+      new Uint8Array(raw.memory.buffer, req, 48).fill(0)
+      new Uint32Array(raw.memory.buffer, req, 2).set([i, Math.min(500, count - i)])
+      call('page', job, req, s)
+      rows.push(...(JSON.parse(bytes()) as IfcClashFinding[]))
+    }
+    call('job_info', job, s)
+    summary.peak_bytes = Number(view().getBigUint64(s + 24, true))
+    summary.linear_memory_bytes = raw.memory.buffer.byteLength
+    return { summary, rows }
+  } finally {
+    try {
+      call('scene_close', scene)
+    } catch {
+      // Preserve primary error if the WASM instance trapped or the scene was already closed.
+    }
+  }
+}
+
+/** With both sides as explicit id lists, only A∪B needs geometry. */
+function scope({ setA, setB }: ClashCallOptions) {
+  const entries = [...(setA ?? []), ...(setB ?? [])]
+  // A session scene holds only model 0; refuse other models before preparing.
+  for (const { modelId = 0 } of entries) if (modelId !== 0) throw new RangeError('clash: set entry model ' + modelId + ' is not in the scene')
+  if (!setA || !setB || entries.some(entry => entry.expressIds === undefined)) return undefined
+  const ids = new Set<number | bigint>()
+  for (const entry of entries) {
+    for (const id of Array.from(entry.expressIds!)) {
+      const n = expressId(id)
+      ids.add(n <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(n) : n)
+    }
+  }
+  return { expressIDs: [...ids] }
+}
+
+export function sessionClash(model: IfcModel, options: ClashCallOptions) {
+  const { raw, handle } = modelReadViewAccess(model)
+  if (model.getState() === 'sealed') return runClash(raw, [], options, handle)
+  const renderData = model.prepareEditedGeometry({
+    maxRequestBytes: options.memoryLimitBytes ?? 128 * 1024 * 1024,
+    ...(scope(options) ?? {}),
+  }).renderData
+  const view = raw.viewAcquire(handle)
+  try {
+    return runClash(
+      raw,
+      [{ modelId: 0, renderData, digest: model.getSourceDigest() }],
+      options,
+      undefined,
+      undefined,
+      view,
+    )
+  } finally {
+    raw.viewRelease(handle, view)
+  }
+}
+export async function withClashCancellation<T>(
+  options: IfcClashOptions,
+  run: (options: ClashCallOptions) => Promise<T>,
+): Promise<T> {
+  const { signal, ...rest } = options
+  signal?.throwIfAborted()
+  const cancel =
+    signal && typeof SharedArrayBuffer !== 'undefined' && globalThis.crossOriginIsolated !== false
+      ? new Int32Array(new SharedArrayBuffer(4))
+      : undefined
+  const abort = () => {
+    if (cancel) Atomics.store(cancel, 0, 1)
+  }
+  signal?.addEventListener('abort', abort, { once: true })
+  try {
+    const result = await run(cancel ? { ...rest, cancel } : rest)
+    signal?.throwIfAborted()
+    return result
+  } finally {
+    signal?.removeEventListener('abort', abort)
+  }
+}

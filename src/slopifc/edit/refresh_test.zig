@@ -1,0 +1,392 @@
+//! Geometry refresh: every patched scene equals a full preparation of the
+//! target revision in the displayed frame, and the immutable render of its
+//! native save/reopen in that frame.
+const std = @import("std");
+const t = std.testing;
+const a = t.allocator;
+const edit = @import("overlay.zig");
+const pin = @import("pin.zig");
+const pin_test = @import("pin_test.zig");
+const scoped = @import("scoped_geometry.zig");
+const sg = @import("scoped_geometry_test.zig");
+const refresh = @import("refresh.zig");
+const live = @import("../live_geometry.zig");
+const delete_index = @import("delete_index.zig");
+const parser = @import("../parser/parser.zig");
+const prepared = @import("../geom/prepared_geometry.zig");
+const document = @import("../testing/step_fixture.zig").document;
+const Schema = @import("../schema/metadata.zig").Schema;
+const Impl = sg.Impl;
+const Result = Impl.Result;
+const flags = sg.flags;
+
+/// Immutable render of a reopened owner in a forced frame and cache state.
+const ReopenedLookup = struct {
+    file: *parser.IfcFile,
+    schema: Schema,
+    pub fn indexOfExpressId(self: ReopenedLookup, id: u64) u32 {
+        return self.file.rowById(id) orelse std.math.maxInt(u32);
+    }
+    pub fn expressIdAt(self: ReopenedLookup, row: u32) u64 {
+        return self.file.instanceAt(row).id;
+    }
+    pub fn typeIdAt(self: ReopenedLookup, row: u32) u16 {
+        return self.schema.entityIndex(self.file.instanceAt(row).type_name) orelse std.math.maxInt(u16);
+    }
+};
+
+fn reopenedRender(bytes: []const u8, frame: ?prepared.RenderFrame, force_cache: bool) !Result {
+    const model = try pin_test.Model.open(a, bytes, 99);
+    defer model.deinit();
+    var file = parser.IfcFile.init(a, "reopened.ifc");
+    defer file.deinit();
+    try file.loadFromRecordStore(&model.store);
+    const schema = model.schema;
+    var counts: Impl.MappedCounts = .{ .mapped_items = 0, .representation_maps = 0, .force_cache = force_cache };
+    for (model.store.type_ids) |type_id| {
+        if (schema.entityIndex("IFCMAPPEDITEM")) |m| if (schema.isA(type_id, m)) {
+            counts.mapped_items += 1;
+        };
+        if (schema.entityIndex("IFCREPRESENTATIONMAP")) |m| if (schema.isA(type_id, m)) {
+            counts.representation_maps += 1;
+        };
+    }
+    var forced = frame;
+    return Impl.buildScoped(a, &file, ReopenedLookup{ .file = &file, .schema = schema }, flags, null, null, null, null, counts, null, if (forced) |*f| f else null);
+}
+
+fn hasInstances(result: *const Result, product: u64) bool {
+    const s = result.render_storage;
+    for (s.instance_entity_indices) |entity| if (s.entity_express_ids[entity] == product) return true;
+    return false;
+}
+
+fn productsOf(result: *const Result, out: *std.AutoArrayHashMapUnmanaged(u64, void)) !void {
+    const s = result.render_storage;
+    for (s.instance_entity_indices) |entity| try out.put(a, s.entity_express_ids[entity], {});
+}
+
+fn contains(ids: []const u64, id: u64) bool {
+    return std.mem.indexOfScalar(u64, ids, id) != null;
+}
+
+/// The displayed scene with the patch applied equals `oracle`, product by
+/// product: instances, matrices, flags, materials and geometry bytes.
+fn expectPatched(displayed: *const Result, patch: *const refresh.Patch, oracle: *const Result) !void {
+    var expected: std.AutoArrayHashMapUnmanaged(u64, void) = .empty;
+    defer expected.deinit(a);
+    try productsOf(oracle, &expected);
+    const part: ?*const Result = if (patch.batch) |batch| &batch.result else null;
+    for (expected.keys()) |product| {
+        const source = if (contains(patch.plan.prepare, product)) part orelse return error.TestUnexpectedResult else displayed;
+        sg.expectProductSlice(oracle, source, product) catch |err| {
+            std.debug.print("product #{d} differs from the full oracle (patched: {})\n", .{ product, source != displayed });
+            return err;
+        };
+    }
+    var shown: std.AutoArrayHashMapUnmanaged(u64, void) = .empty;
+    defer shown.deinit(a);
+    try productsOf(displayed, &shown);
+    if (part) |r| try productsOf(r, &shown);
+    for (shown.keys()) |product| {
+        if (expected.contains(product)) continue;
+        // Gone from the target: the patch must remove it.
+        if (!contains(patch.removed, product)) {
+            std.debug.print("product #{d} keeps a live pick target\n", .{product});
+            return error.TestUnexpectedResult;
+        }
+    }
+    for (patch.removed) |product| try t.expect(!hasInstances(oracle, product));
+    // Untouched products keep their displayed buffers: the patch carries
+    // only the products it prepared.
+    if (part) |r| {
+        var carried: std.AutoArrayHashMapUnmanaged(u64, void) = .empty;
+        defer carried.deinit(a);
+        try productsOf(r, &carried);
+        for (carried.keys()) |product| try t.expect(contains(patch.plan.prepare, product));
+    }
+    if (part) |r| if (r.render_storage.model_origin.len == 3 and oracle.render_storage.model_origin.len == 3) {
+        try t.expectEqualSlices(f64, oracle.render_storage.model_origin, r.render_storage.model_origin);
+    };
+}
+
+/// One owner with its M2-B reverse index, role index and a displayed scene.
+const Session = struct {
+    owner: sg.Owner,
+    cache: delete_index.Cache,
+    scene: *refresh.Scene,
+    /// The displayed scene's render: a full preparation, then each oracle.
+    displayed: Result,
+    frame: prepared.RenderFrame,
+    /// Cache record of the displayed full preparation.
+    admission: scoped.Admission = .{},
+    options: refresh.RefreshOptions = .{},
+
+    /// A scene registered with the bail state its displayed preparation reports.
+    fn open(bytes: []const u8) !*Session {
+        return openWith(bytes, .{ .flags = flags }, true);
+    }
+
+    /// `scene` gets the displayed origin and, when `report`, the displayed
+    /// preparation's bail state; its other cache fields are taken as given.
+    fn openWith(bytes: []const u8, scene: refresh.SceneOptions, report: bool) !*Session {
+        const self = try a.create(Session);
+        errdefer a.destroy(self);
+        self.options = .{};
+        self.owner = try sg.Owner.open(bytes);
+        errdefer self.owner.deinit();
+        self.cache = delete_index.Cache.init(a);
+        errdefer self.cache.deinit();
+        while (self.cache.index == null) try self.cache.step(self.owner.model.base(), &self.owner.model.overlay, .{}, 1 << 20, false, 0);
+        const snapshot = try self.owner.model.acquire();
+        defer snapshot.releaseLocked();
+        var borrow = try pin.Borrow.begin(snapshot);
+        defer borrow.end();
+        // The displayed full scene, in its own (natural) frame.
+        self.frame = .{};
+        var stats: scoped.Stats = .{};
+        self.displayed = (try scoped.prepare(Impl, a, &borrow, .{ .flags = flags, .scope = .full, .frame = &self.frame, .stats = &stats })).result;
+        errdefer self.displayed.render_storage.deinit(a);
+        self.admission = stats.admission;
+        try t.expect(self.frame.captured);
+        var origin: [3]f64 = undefined;
+        @memcpy(&origin, self.displayed.render_storage.model_origin);
+        var options = scene;
+        options.origin = origin;
+        if (report) options.bail = if (stats.admission.bailed_out) .bailed else .clean;
+        self.scene = try refresh.Scene.open(a, snapshot, self.context(), options);
+        // The captured frame is the full scene's.
+        try t.expectEqual(self.frame.reference, self.scene.frame.?.reference);
+        try t.expectEqual(origin, self.scene.frame.?.origin);
+        return self;
+    }
+
+    fn context(self: *Session) refresh.Context {
+        return .{ .role_base = &self.owner.base, .delta_allocator = a };
+    }
+
+    fn deinit(self: *Session) void {
+        self.scene.close();
+        self.displayed.render_storage.deinit(a);
+        self.cache.deinit();
+        self.owner.deinit();
+        a.destroy(self);
+    }
+
+    fn model(self: *Session) *pin_test.Model {
+        return self.owner.model;
+    }
+
+    fn index(self: *Session) *const delete_index.Index {
+        return &self.cache.index.?;
+    }
+
+    /// Refresh to the current revision.
+    fn refreshNow(self: *Session) !*refresh.Patch {
+        const snapshot = try self.model().acquire();
+        defer snapshot.releaseLocked();
+        return refresh.refresh(a, self.scene, snapshot, self.index(), self.context(), self.options);
+    }
+
+    /// The target revision rendered in full in the scene's frame, live and
+    /// by save/reopen; both must agree.
+    fn oracle(self: *Session, snapshot: *pin.Snapshot) !Result {
+        var borrow = try pin.Borrow.begin(snapshot);
+        defer borrow.end();
+        var frame = self.scene.frame.?;
+        const force = self.scene.cache == .enabled and !scoped.admissionOf(&borrow).preflight_enabled;
+        const result = (try scoped.prepare(Impl, a, &borrow, .{ .flags = flags, .scope = .full, .frame = &frame, .force_cache = force })).result;
+        errdefer {
+            var r = result;
+            r.render_storage.deinit(a);
+        }
+        const bytes = try pin_test.saveSnapshot(a, snapshot);
+        defer a.free(bytes);
+        var reopened = try reopenedRender(bytes, self.scene.frame.?, force);
+        defer reopened.render_storage.deinit(a);
+        sg.expectSameRender(&reopened, &result) catch |err| {
+            std.debug.print("live full prepare differs from save/reopen in the scene frame\n", .{});
+            return err;
+        };
+        return result;
+    }
+
+    /// Refresh, expect a patch, check it against both oracles, publish it.
+    fn expectPatch(self: *Session) !refresh.Counts {
+        const patch = try self.refreshNow();
+        defer patch.destroy();
+        if (patch.reason() != .none) {
+            std.debug.print("unexpected full refresh: {s} (#{d})\n", .{ @tagName(patch.reason()), patch.plan.reason_id });
+            return error.TestUnexpectedResult;
+        }
+        var expected = try self.oracle(patch.target.?);
+        errdefer expected.render_storage.deinit(a);
+        try expectPatched(&self.displayed, patch, &expected);
+        try self.scene.publish(patch);
+        self.displayed.render_storage.deinit(a);
+        self.displayed = expected;
+        return patch.plan.counts;
+    }
+
+    fn expectRoute(self: *Session, reason: refresh.Reason) !void {
+        const patch = try self.refreshNow();
+        defer patch.destroy();
+        try t.expectEqual(reason, patch.reason());
+        try t.expect(patch.batch == null);
+        try t.expectError(error.FullRefreshRequired, self.scene.publish(patch));
+    }
+};
+
+fn print(buffer: []u8, comptime format: []const u8, args: anytype) ![]const u8 {
+    return std.fmt.bufPrint(buffer, format, args);
+}
+
+fn commit(s: *Session) !void {
+    _ = try s.model().overlay.commit(s.model().base());
+}
+
+test "refresh: patched scenes equal the full oracle and save/reopen" {
+    const s = try Session.open(document("IFC4", &sg.base_rows));
+    defer s.deinit();
+    const m = s.model();
+    const o = &m.overlay;
+    const base = m.base();
+    var text: [256]u8 = undefined;
+    const frame = s.scene.frame.?;
+
+    // Placement point of one wall.
+    try o.begin();
+    try m.replace(30, "#30=IFCCARTESIANPOINT((5000.,0.,0.));");
+    try commit(s);
+    var counts = try s.expectPatch();
+    try t.expectEqual(@as(u64, 1), counts.affected);
+
+    // A shared mesh: both walls use profile #10.
+    try o.begin();
+    try m.replace(10, "#10=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,450.,600.);");
+    try commit(s);
+    counts = try s.expectPatch();
+    try t.expectEqual(@as(u64, 2), counts.affected);
+
+    // An ancestor placement: wall A's placement also places its opening.
+    try o.begin();
+    try m.replace(20, "#20=IFCCARTESIANPOINT((1500.,250.,0.));");
+    try commit(s);
+    counts = try s.expectPatch();
+    try t.expectEqual(@as(u64, 2), counts.affected);
+
+    // A style colour reached through a styled item.
+    try o.begin();
+    try m.replace(40, "#40=IFCCOLOURRGB('Red',0.9,0.1,0.1);");
+    try commit(s);
+    counts = try s.expectPatch();
+    try t.expectEqual(@as(u64, 2), counts.affected);
+
+    // Dense topology behind the shared map: both columns, first occurrence
+    // #93 among them.
+    try o.begin();
+    try m.replace(72, "#72=IFCCARTESIANPOINT((700.,700.,0.));");
+    try commit(s);
+    counts = try s.expectPatch();
+    try t.expectEqual(@as(u64, 2), counts.affected);
+    try t.expectEqual(@as(u64, 1), counts.maps);
+    try t.expectEqual(@as(u64, 0), counts.companions);
+
+    // Reroute the opening to the other wall: old and new hosts.
+    try o.begin();
+    try m.replace(66, "#66=IFCRELVOIDSELEMENT('3O2Fr$t4X7Zf8NOew3FLOL',$,$,$,#33,#65);");
+    try commit(s);
+    counts = try s.expectPatch();
+    try t.expectEqual(@as(u64, 2), counts.affected);
+
+    // Remove the void, then add a new one on wall A.
+    try o.begin();
+    try o.delete(base, m.rowOf(66));
+    try commit(s);
+    counts = try s.expectPatch();
+    try t.expectEqual(@as(u64, 1), counts.affected);
+    try o.begin();
+    const voids = try o.reserveIds(base, 1);
+    _ = try o.create(base, try print(&text, "#{d}=IFCRELVOIDSELEMENT('3O2Fr$t4X7Zf8NOew3FLOX',$,$,$,#23,#65);", .{voids}));
+    try commit(s);
+    counts = try s.expectPatch();
+    try t.expectEqual(@as(u64, 1), counts.affected);
+
+    // Delete a map user that is not the first occurrence.
+    try o.begin();
+    try m.replace(100, "#100=IFCRELDEFINESBYTYPE('0O2Fr$t4X7Zf8NOew3FLOQ',$,$,$,(#98),#99);");
+    try o.delete(base, m.rowOf(97));
+    try commit(s);
+    {
+        const patch = try s.refreshNow();
+        defer patch.destroy();
+        try t.expectEqualSlices(u64, &.{97}, patch.plan.deleted);
+        try t.expect(contains(patch.removed, 97));
+    }
+    counts = try s.expectPatch();
+    try t.expectEqual(@as(u64, 1), counts.deleted);
+
+    // Create a product on the shared map: the first occurrence #93 is
+    // prepared with it as a companion.
+    try o.begin();
+    const column = try o.reserveIds(base, 3);
+    _ = try o.create(base, try print(&text, "#{d}=IFCCARTESIANPOINT((4000.,6000.,0.));", .{column}));
+    _ = try o.create(base, try print(&text, "#{d}=IFCLOCALPLACEMENT($,#{d});", .{ column + 1, column + 2 }));
+    _ = try o.create(base, try print(&text, "#{d}=IFCAXIS2PLACEMENT3D(#{d},#2,#3);", .{ column + 2, column }));
+    try commit(s);
+    _ = try s.expectPatch();
+    try o.begin();
+    const product = try o.reserveIds(base, 1);
+    _ = try o.create(base, try print(&text, "#{d}=IFCCOLUMN('0O2Fr$t4X7Zf8NOew3FLOZ',$,'Column C',$,$,#{d},#87,$,$);", .{ product, column + 1 }));
+    try commit(s);
+    {
+        const patch = try s.refreshNow();
+        defer patch.destroy();
+        try t.expectEqualSlices(u64, &.{93}, patch.plan.companions);
+    }
+    counts = try s.expectPatch();
+    try t.expectEqual(@as(u64, 1), counts.companions);
+
+    // A detached representation: the mesh product loses its pick target.
+    try o.begin();
+    try m.replace(117, "#117=IFCBUILDINGELEMENTPROXY('0O2Fr$t4X7Zf8NOew3FLOR',$,'Mesh',$,$,#116,$,$,$);");
+    try commit(s);
+    {
+        const patch = try s.refreshNow();
+        defer patch.destroy();
+        try t.expectEqualSlices(u64, &.{117}, patch.removed);
+    }
+    counts = try s.expectPatch();
+
+    // Delete the bounds-extremum wall: the frame stays fixed.
+    try o.begin();
+    try m.replace(57, "#57=IFCRELASSOCIATESMATERIAL('1O2Fr$t4X7Zf8NOew3FLOJ',$,$,$,(#93),#50);");
+    try o.delete(base, m.rowOf(33));
+    try commit(s);
+    counts = try s.expectPatch();
+    try t.expectEqual(@as(u64, 1), counts.deleted);
+
+    // Delete the map's first occurrence: the master moves to the new column,
+    // so every remaining user of the map is refreshed.
+    try o.begin();
+    try m.replace(57, "#57=IFCRELASSOCIATESMATERIAL('1O2Fr$t4X7Zf8NOew3FLOJ',$,$,$,(#23),#50);");
+    try o.delete(base, m.rowOf(93));
+    try commit(s);
+    {
+        const patch = try s.refreshNow();
+        defer patch.destroy();
+        try t.expect(contains(patch.plan.prepare, product));
+        try t.expect(contains(patch.plan.deleted, 93));
+    }
+    counts = try s.expectPatch();
+
+    // Undo every publication in one refresh, then redo them all.
+    while (o.undo()) |_| {} else |_| {}
+    _ = try s.expectPatch();
+    while (o.redo()) |_| {} else |_| {}
+    _ = try s.expectPatch();
+
+    // Repeated selection on one owner keeps one frame.
+    try t.expectEqual(frame.reference, s.scene.frame.?.reference);
+    try t.expectEqual(frame.origin, s.scene.frame.?.origin);
+}

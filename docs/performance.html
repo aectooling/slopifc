@@ -1,0 +1,3745 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      name="description"
+      content="A source-guided explanation of the performance techniques used by the slopifc IFC parser."
+    />
+    <meta name="theme-color" content="#0b1215" />
+    <title>Why slopifc is fast</title>
+    <style>
+      :root {
+        --ink: #102026;
+        --ink-soft: #3f5258;
+        --paper: #f4f0e7;
+        --paper-bright: #fffdf7;
+        --paper-deep: #e8e1d2;
+        --night: #0b1215;
+        --night-2: #132126;
+        --line: rgba(16, 32, 38, 0.17);
+        --line-dark: rgba(242, 237, 225, 0.16);
+        --orange: #f0652f;
+        --orange-dark: #a73817;
+        --aqua: #47c7bd;
+        --acid: #d7ed68;
+        --yellow: #f0b94c;
+        --radius: 18px;
+        --shadow: 0 20px 60px rgba(16, 32, 38, 0.12);
+        --mono: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+        --sans:
+          Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont,
+          "Segoe UI", sans-serif;
+        --serif: Iowan Old Style, Baskerville, "Times New Roman", serif;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      html {
+        scroll-behavior: smooth;
+        background: var(--paper);
+      }
+
+      body {
+        margin: 0;
+        color: var(--ink);
+        background:
+          linear-gradient(rgba(16, 32, 38, 0.025) 1px, transparent 1px),
+          linear-gradient(90deg, rgba(16, 32, 38, 0.025) 1px, transparent 1px),
+          var(--paper);
+        background-size: 28px 28px;
+        font-family: var(--sans);
+        line-height: 1.55;
+        text-rendering: optimizeLegibility;
+      }
+
+      a {
+        color: inherit;
+        text-underline-offset: 0.22em;
+        text-decoration-thickness: 1px;
+      }
+
+      button,
+      a {
+        -webkit-tap-highlight-color: transparent;
+      }
+
+      button:focus-visible,
+      a:focus-visible,
+      [tabindex]:focus-visible {
+        outline: 3px solid var(--aqua);
+        outline-offset: 4px;
+      }
+
+      code {
+        font-family: var(--mono);
+      }
+
+      .skip-link {
+        position: fixed;
+        z-index: 100;
+        top: 12px;
+        left: 12px;
+        padding: 10px 14px;
+        color: var(--paper-bright);
+        background: var(--night);
+        border-radius: 8px;
+        transform: translateY(-160%);
+        transition: transform 160ms ease;
+      }
+
+      .skip-link:focus {
+        transform: translateY(0);
+      }
+
+      .scroll-progress {
+        position: fixed;
+        z-index: 90;
+        inset: 0 auto auto 0;
+        width: 0;
+        height: 3px;
+        background: var(--orange);
+      }
+
+      .topbar {
+        position: sticky;
+        z-index: 50;
+        top: 0;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+        background: rgba(11, 18, 21, 0.9);
+        color: var(--paper-bright);
+        backdrop-filter: blur(18px);
+      }
+
+      .topbar-inner {
+        width: min(1180px, calc(100% - 36px));
+        min-height: 62px;
+        margin: 0 auto;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 24px;
+      }
+
+      .wordmark {
+        display: inline-flex;
+        align-items: center;
+        gap: 11px;
+        color: inherit;
+        font-family: var(--mono);
+        font-size: 0.8rem;
+        font-weight: 700;
+        letter-spacing: 0.08em;
+        text-decoration: none;
+        text-transform: uppercase;
+      }
+
+      .wordmark-mark {
+        width: 25px;
+        height: 25px;
+        display: grid;
+        place-items: center;
+        border: 1px solid rgba(255, 255, 255, 0.4);
+        border-radius: 7px;
+        color: var(--acid);
+        font-size: 0.68rem;
+        transform: rotate(-3deg);
+      }
+
+      .topnav {
+        display: flex;
+        align-items: center;
+        gap: 22px;
+        font-family: var(--mono);
+        font-size: 0.74rem;
+      }
+
+      .topnav a {
+        color: rgba(255, 253, 247, 0.72);
+        text-decoration: none;
+      }
+
+      .topnav a:hover {
+        color: var(--paper-bright);
+      }
+
+      .shell {
+        width: min(1180px, calc(100% - 36px));
+        margin: 0 auto;
+      }
+
+      .hero {
+        position: relative;
+        overflow: hidden;
+        padding: 96px 0 70px;
+        color: var(--paper-bright);
+        background: var(--night);
+        border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+      }
+
+      .hero::before {
+        content: "";
+        position: absolute;
+        width: 540px;
+        height: 540px;
+        top: -280px;
+        right: -120px;
+        border: 1px solid rgba(71, 199, 189, 0.23);
+        border-radius: 50%;
+        box-shadow:
+          0 0 0 70px rgba(71, 199, 189, 0.04),
+          0 0 0 140px rgba(71, 199, 189, 0.025);
+      }
+
+      .hero::after {
+        content: "#42=IFCWALL(...);";
+        position: absolute;
+        right: 4vw;
+        bottom: 34px;
+        color: rgba(255, 255, 255, 0.035);
+        font-family: var(--mono);
+        font-size: clamp(2.5rem, 8vw, 8.5rem);
+        font-weight: 800;
+        line-height: 1;
+        white-space: nowrap;
+        transform: rotate(-4deg);
+        pointer-events: none;
+      }
+
+      .hero-grid {
+        position: relative;
+        z-index: 1;
+        display: grid;
+        grid-template-columns: minmax(0, 1.3fr) minmax(300px, 0.7fr);
+        gap: clamp(48px, 8vw, 110px);
+        align-items: end;
+      }
+
+      .eyebrow {
+        margin: 0 0 22px;
+        color: var(--aqua);
+        font-family: var(--mono);
+        font-size: 0.76rem;
+        font-weight: 700;
+        letter-spacing: 0.13em;
+        text-transform: uppercase;
+      }
+
+      h1,
+      h2,
+      h3,
+      p {
+        margin-top: 0;
+      }
+
+      h1 {
+        max-width: 850px;
+        margin-bottom: 26px;
+        font-family: var(--serif);
+        font-size: clamp(4rem, 9.6vw, 8.8rem);
+        font-weight: 500;
+        letter-spacing: -0.065em;
+        line-height: 0.82;
+      }
+
+      h1 em {
+        color: var(--orange);
+        font-weight: 500;
+      }
+
+      .hero-copy {
+        max-width: 690px;
+        margin-bottom: 34px;
+        color: rgba(255, 253, 247, 0.76);
+        font-size: clamp(1.03rem, 1.7vw, 1.24rem);
+      }
+
+      .hero-actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 12px;
+      }
+
+      .button {
+        min-height: 46px;
+        padding: 0 18px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 9px;
+        border: 1px solid rgba(255, 255, 255, 0.22);
+        border-radius: 999px;
+        color: var(--paper-bright);
+        background: transparent;
+        font-family: var(--mono);
+        font-size: 0.76rem;
+        font-weight: 700;
+        text-decoration: none;
+        transition:
+          border-color 160ms ease,
+          background 160ms ease,
+          transform 160ms ease;
+      }
+
+      .button:hover {
+        border-color: rgba(255, 255, 255, 0.6);
+        transform: translateY(-2px);
+      }
+
+      .button.primary {
+        border-color: var(--orange);
+        color: var(--night);
+        background: var(--orange);
+      }
+
+      .button.primary:hover {
+        background: #ff7d49;
+      }
+
+      .metric-stack {
+        display: grid;
+        gap: 1px;
+        border: 1px solid var(--line-dark);
+        background: var(--line-dark);
+        box-shadow: 22px 22px 0 rgba(71, 199, 189, 0.08);
+      }
+
+      .metric {
+        min-height: 110px;
+        padding: 20px 22px;
+        display: grid;
+        grid-template-columns: auto 1fr;
+        align-items: baseline;
+        gap: 14px;
+        background: var(--night-2);
+      }
+
+      .metric-value {
+        color: var(--acid);
+        font-family: var(--mono);
+        font-size: clamp(1.8rem, 3vw, 2.6rem);
+        font-weight: 700;
+        letter-spacing: -0.06em;
+        line-height: 1;
+      }
+
+      .metric-label {
+        align-self: center;
+        color: rgba(255, 253, 247, 0.68);
+        font-size: 0.76rem;
+        line-height: 1.4;
+      }
+
+      .metric-label small {
+        display: block;
+        margin-top: 4px;
+        color: rgba(255, 253, 247, 0.42);
+        font-family: var(--mono);
+        font-size: 0.63rem;
+      }
+
+      section {
+        scroll-margin-top: 80px;
+      }
+
+      .section {
+        padding: 96px 0;
+        border-bottom: 1px solid var(--line);
+      }
+
+      .section.dark {
+        color: var(--paper-bright);
+        background: var(--night);
+        border-color: var(--line-dark);
+      }
+
+      .section-header {
+        display: grid;
+        grid-template-columns: minmax(0, 0.75fr) minmax(320px, 1.25fr);
+        gap: clamp(32px, 7vw, 90px);
+        align-items: start;
+        margin-bottom: 54px;
+      }
+
+      .section-number {
+        display: inline-flex;
+        align-items: center;
+        gap: 12px;
+        margin-bottom: 16px;
+        color: var(--orange-dark);
+        font-family: var(--mono);
+        font-size: 0.72rem;
+        font-weight: 700;
+        letter-spacing: 0.1em;
+        text-transform: uppercase;
+      }
+
+      .dark .section-number {
+        color: var(--aqua);
+      }
+
+      .section-number::before {
+        content: "";
+        width: 30px;
+        height: 1px;
+        background: currentColor;
+      }
+
+      h2 {
+        max-width: 660px;
+        margin-bottom: 18px;
+        font-family: var(--serif);
+        font-size: clamp(2.65rem, 5.8vw, 5.1rem);
+        font-weight: 500;
+        letter-spacing: -0.05em;
+        line-height: 0.94;
+      }
+
+      .section-intro {
+        max-width: 710px;
+        margin-bottom: 0;
+        color: var(--ink-soft);
+        font-size: 1.06rem;
+      }
+
+      .dark .section-intro {
+        color: rgba(255, 253, 247, 0.67);
+      }
+
+      .thesis-grid {
+        display: grid;
+        grid-template-columns: minmax(0, 1.08fr) minmax(300px, 0.92fr);
+        gap: 18px;
+      }
+
+      .thesis-statement {
+        min-height: 420px;
+        padding: clamp(28px, 5vw, 58px);
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+        color: var(--paper-bright);
+        background: var(--orange);
+        border-radius: var(--radius);
+        box-shadow: var(--shadow);
+      }
+
+      .thesis-statement blockquote {
+        max-width: 730px;
+        margin: 0;
+        font-family: var(--serif);
+        font-size: clamp(2rem, 4.3vw, 4.05rem);
+        letter-spacing: -0.045em;
+        line-height: 1;
+      }
+
+      .thesis-statement footer {
+        margin-top: 42px;
+        font-family: var(--mono);
+        font-size: 0.72rem;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+      }
+
+      .rules {
+        display: grid;
+        grid-template-rows: repeat(4, 1fr);
+        gap: 10px;
+      }
+
+      .rule {
+        padding: 22px 24px;
+        display: grid;
+        grid-template-columns: 40px 1fr;
+        gap: 16px;
+        align-items: center;
+        border: 1px solid var(--line);
+        border-radius: 14px;
+        background: rgba(255, 253, 247, 0.64);
+      }
+
+      .rule-index {
+        color: var(--orange-dark);
+        font-family: var(--mono);
+        font-size: 0.72rem;
+      }
+
+      .rule strong {
+        display: block;
+        margin-bottom: 3px;
+        font-size: 0.94rem;
+      }
+
+      .rule span:last-child {
+        color: var(--ink-soft);
+        font-size: 0.84rem;
+      }
+
+      .record-lab {
+        margin-top: 18px;
+        padding: clamp(24px, 4vw, 44px);
+        border: 1px solid var(--line);
+        border-radius: var(--radius);
+        background: var(--paper-bright);
+      }
+
+      .lab-label {
+        margin-bottom: 18px;
+        color: var(--ink-soft);
+        font-family: var(--mono);
+        font-size: 0.67rem;
+        font-weight: 700;
+        letter-spacing: 0.09em;
+        text-transform: uppercase;
+      }
+
+      .ifc-line {
+        position: relative;
+        overflow: hidden;
+        margin-bottom: 34px;
+        padding: 22px 24px;
+        color: var(--acid);
+        background: var(--night);
+        border-radius: 12px;
+        font-family: var(--mono);
+        font-size: clamp(0.8rem, 1.8vw, 1.16rem);
+        white-space: nowrap;
+      }
+
+      .ifc-line::after {
+        content: "";
+        position: absolute;
+        inset: 0 auto 0 -15%;
+        width: 18%;
+        background: linear-gradient(
+          90deg,
+          transparent,
+          rgba(71, 199, 189, 0.3),
+          transparent
+        );
+        animation: scan-line 4.5s linear infinite;
+        pointer-events: none;
+      }
+
+      @keyframes scan-line {
+        to {
+          left: 110%;
+        }
+      }
+
+      .comparison {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 14px;
+      }
+
+      .comparison-side {
+        padding: 24px;
+        border: 1px solid var(--line);
+        border-radius: 14px;
+      }
+
+      .comparison-side.fast {
+        border-color: rgba(71, 199, 189, 0.5);
+        background: rgba(71, 199, 189, 0.08);
+      }
+
+      .comparison-side h3 {
+        margin-bottom: 16px;
+        font-size: 1rem;
+      }
+
+      .object-chain {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        align-items: center;
+      }
+
+      .object-node {
+        padding: 8px 10px;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        color: var(--ink-soft);
+        background: var(--paper);
+        font-family: var(--mono);
+        font-size: 0.68rem;
+      }
+
+      .object-arrow {
+        color: var(--orange-dark);
+        font-family: var(--mono);
+        font-size: 0.75rem;
+      }
+
+      .comparison-note {
+        margin: 18px 0 0;
+        color: var(--ink-soft);
+        font-size: 0.79rem;
+      }
+
+      .storage-trace {
+        margin-top: 18px;
+        overflow: hidden;
+        border: 1px solid var(--line);
+        border-radius: var(--radius);
+        background: var(--paper-bright);
+        box-shadow: 0 16px 42px rgba(16, 32, 38, 0.07);
+      }
+
+      .storage-trace-head {
+        padding: clamp(26px, 4vw, 44px);
+        display: grid;
+        grid-template-columns: minmax(0, 0.9fr) minmax(360px, 1.1fr);
+        gap: clamp(24px, 5vw, 60px);
+        align-items: end;
+        border-bottom: 1px solid var(--line);
+      }
+
+      .storage-trace-head h3 {
+        margin-bottom: 12px;
+        font-family: var(--serif);
+        font-size: clamp(2rem, 4vw, 3.5rem);
+        font-weight: 500;
+        letter-spacing: -0.045em;
+        line-height: 1;
+      }
+
+      .storage-trace-head p {
+        max-width: 600px;
+        margin-bottom: 0;
+        color: var(--ink-soft);
+        font-size: 0.88rem;
+      }
+
+      .storage-trace-head .ifc-line {
+        margin-bottom: 0;
+      }
+
+      .storage-layouts {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 1px;
+        background: var(--line);
+      }
+
+      .storage-layout {
+        min-width: 0;
+        padding: clamp(24px, 3.6vw, 40px);
+        background: var(--paper-bright);
+      }
+
+      .storage-layout.compact {
+        background: #eef4ee;
+      }
+
+      .layout-kicker {
+        display: block;
+        margin-bottom: 12px;
+        color: var(--orange-dark);
+        font-family: var(--mono);
+        font-size: 0.64rem;
+        font-weight: 700;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+      }
+
+      .storage-layout.compact .layout-kicker {
+        color: #1d716b;
+      }
+
+      .storage-layout h4 {
+        margin: 0 0 20px;
+        font-family: var(--serif);
+        font-size: clamp(1.45rem, 2.8vw, 2rem);
+        font-weight: 600;
+        letter-spacing: -0.035em;
+      }
+
+      .memory-table-wrap {
+        overflow-x: auto;
+        border: 1px solid var(--line);
+        border-radius: 11px;
+        background: rgba(255, 253, 247, 0.72);
+      }
+
+      .memory-table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 0.72rem;
+      }
+
+      .memory-table th,
+      .memory-table td {
+        padding: 11px 12px;
+        border-bottom: 1px solid var(--line);
+        text-align: left;
+        vertical-align: top;
+      }
+
+      .memory-table tr:last-child th,
+      .memory-table tr:last-child td {
+        border-bottom: 0;
+      }
+
+      .memory-table th {
+        width: 31%;
+        color: var(--ink);
+        font-weight: 500;
+        white-space: nowrap;
+      }
+
+      .memory-table td:nth-child(2) {
+        width: 28%;
+        color: var(--orange-dark);
+        font-family: var(--mono);
+        font-weight: 700;
+        white-space: nowrap;
+      }
+
+      .storage-layout.compact .memory-table td:nth-child(2) {
+        color: #1d716b;
+      }
+
+      .memory-table td:last-child {
+        color: var(--ink-soft);
+      }
+
+      .slot-flow {
+        margin-top: 18px;
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) auto minmax(0, 1.2fr);
+        gap: 9px;
+        align-items: center;
+      }
+
+      .slot-box {
+        min-height: 88px;
+        padding: 13px;
+        display: flex;
+        flex-direction: column;
+        justify-content: center;
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        background: var(--paper);
+        font-family: var(--mono);
+        font-size: 0.67rem;
+        line-height: 1.55;
+      }
+
+      .slot-box strong {
+        margin-bottom: 4px;
+        color: var(--orange-dark);
+        font-size: 0.68rem;
+      }
+
+      .compact .slot-box strong {
+        color: #1d716b;
+      }
+
+      .slot-arrow {
+        color: var(--orange-dark);
+        font-family: var(--mono);
+        font-size: 0.82rem;
+      }
+
+      .compact .slot-arrow {
+        color: #1d716b;
+      }
+
+      .storage-note {
+        margin: 18px 0 0;
+        padding: 14px 16px;
+        border-left: 3px solid var(--orange);
+        color: var(--ink-soft);
+        background: rgba(240, 101, 47, 0.07);
+        font-size: 0.77rem;
+      }
+
+      .compact .storage-note {
+        border-left-color: var(--aqua);
+        background: rgba(71, 199, 189, 0.08);
+      }
+
+      .storage-legend {
+        padding: 18px clamp(24px, 3.6vw, 40px);
+        border-top: 1px solid var(--line);
+        color: var(--ink-soft);
+        background: var(--paper-deep);
+        font-family: var(--mono);
+        font-size: 0.65rem;
+        line-height: 1.65;
+      }
+
+      .storage-legend code {
+        color: var(--ink);
+        font-weight: 700;
+      }
+
+      .path-switcher {
+        display: grid;
+        grid-template-columns: minmax(230px, 0.36fr) minmax(0, 0.64fr);
+        gap: 22px;
+        align-items: stretch;
+      }
+
+      .path-tabs {
+        display: grid;
+        gap: 10px;
+        align-content: start;
+      }
+
+      .path-tab {
+        width: 100%;
+        padding: 20px;
+        border: 1px solid var(--line-dark);
+        border-radius: 12px;
+        color: rgba(255, 253, 247, 0.62);
+        background: transparent;
+        font: inherit;
+        text-align: left;
+        cursor: pointer;
+        transition:
+          color 160ms ease,
+          border-color 160ms ease,
+          background 160ms ease;
+      }
+
+      .path-tab strong,
+      .path-tab span {
+        display: block;
+      }
+
+      .path-tab strong {
+        margin-bottom: 5px;
+        color: inherit;
+        font-size: 0.94rem;
+      }
+
+      .path-tab span {
+        font-family: var(--mono);
+        font-size: 0.66rem;
+      }
+
+      .path-tab[aria-selected="true"] {
+        border-color: var(--aqua);
+        color: var(--paper-bright);
+        background: rgba(71, 199, 189, 0.11);
+      }
+
+      .path-panel {
+        min-height: 430px;
+        padding: clamp(26px, 5vw, 54px);
+        border: 1px solid var(--line-dark);
+        border-radius: var(--radius);
+        background:
+          radial-gradient(
+            circle at 90% 12%,
+            rgba(240, 101, 47, 0.14),
+            transparent 34%
+          ),
+          var(--night-2);
+      }
+
+      .path-panel-top {
+        display: flex;
+        justify-content: space-between;
+        gap: 20px;
+        margin-bottom: 38px;
+      }
+
+      .path-panel h3 {
+        max-width: 600px;
+        margin-bottom: 10px;
+        font-family: var(--serif);
+        font-size: clamp(2rem, 4vw, 3.6rem);
+        font-weight: 500;
+        letter-spacing: -0.04em;
+        line-height: 1;
+      }
+
+      .path-panel-summary {
+        max-width: 660px;
+        color: rgba(255, 253, 247, 0.66);
+      }
+
+      .path-badge {
+        height: max-content;
+        padding: 7px 10px;
+        border: 1px solid rgba(215, 237, 104, 0.4);
+        border-radius: 999px;
+        color: var(--acid);
+        font-family: var(--mono);
+        font-size: 0.63rem;
+        white-space: nowrap;
+      }
+
+      .path-flow {
+        display: grid;
+        grid-template-columns: repeat(5, 1fr);
+        gap: 8px;
+      }
+
+      .path-step {
+        position: relative;
+        min-height: 125px;
+        padding: 14px;
+        border: 1px solid var(--line-dark);
+        border-radius: 10px;
+        background: rgba(255, 255, 255, 0.025);
+      }
+
+      .path-step::after {
+        content: ">";
+        position: absolute;
+        top: 50%;
+        right: -8px;
+        z-index: 2;
+        color: var(--aqua);
+        font-family: var(--mono);
+        transform: translate(50%, -50%);
+      }
+
+      .path-step:last-child::after {
+        display: none;
+      }
+
+      .path-step small,
+      .path-step strong,
+      .path-step span {
+        display: block;
+      }
+
+      .path-step small {
+        margin-bottom: 14px;
+        color: var(--orange);
+        font-family: var(--mono);
+        font-size: 0.61rem;
+      }
+
+      .path-step strong {
+        margin-bottom: 4px;
+        font-size: 0.76rem;
+      }
+
+      .path-step span {
+        color: rgba(255, 253, 247, 0.52);
+        font-size: 0.66rem;
+        line-height: 1.35;
+      }
+
+      .path-footnote {
+        margin: 25px 0 0;
+        padding-top: 20px;
+        border-top: 1px solid var(--line-dark);
+        color: rgba(255, 253, 247, 0.55);
+        font-family: var(--mono);
+        font-size: 0.7rem;
+      }
+
+      .scan-explainer {
+        margin-top: 22px;
+        overflow: hidden;
+        border: 1px solid var(--line-dark);
+        border-radius: var(--radius);
+        background: var(--night-2);
+      }
+
+      .scan-explainer .lab-label {
+        color: var(--aqua);
+      }
+
+      .scan-head {
+        padding: clamp(28px, 5vw, 54px);
+        display: grid;
+        grid-template-columns: minmax(0, 0.8fr) minmax(340px, 1.2fr);
+        gap: clamp(28px, 6vw, 76px);
+        align-items: end;
+        border-bottom: 1px solid var(--line-dark);
+      }
+
+      .scan-head h3 {
+        margin-bottom: 12px;
+        font-family: var(--serif);
+        font-size: clamp(2.1rem, 4.5vw, 4rem);
+        font-weight: 500;
+        letter-spacing: -0.045em;
+        line-height: 0.98;
+      }
+
+      .scan-head p {
+        margin-bottom: 0;
+        color: rgba(255, 253, 247, 0.63);
+        font-size: 0.88rem;
+      }
+
+      .scan-summary {
+        display: grid;
+        grid-template-columns: repeat(2, 1fr);
+        gap: 10px;
+      }
+
+      .scan-summary-item {
+        min-height: 108px;
+        padding: 16px;
+        border: 1px solid var(--line-dark);
+        border-radius: 11px;
+        background: rgba(255, 255, 255, 0.025);
+      }
+
+      .scan-summary-item strong,
+      .scan-summary-item span {
+        display: block;
+      }
+
+      .scan-summary-item strong {
+        margin-bottom: 7px;
+        color: var(--acid);
+        font-family: var(--mono);
+        font-size: 0.78rem;
+      }
+
+      .scan-summary-item span {
+        color: rgba(255, 253, 247, 0.52);
+        font-size: 0.7rem;
+        line-height: 1.45;
+      }
+
+      .scan-paths {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 1px;
+        background: var(--line-dark);
+      }
+
+      .scan-path {
+        min-width: 0;
+        padding: clamp(26px, 4vw, 42px);
+        background: var(--night);
+      }
+
+      .scan-path.compact {
+        background: #101c20;
+      }
+
+      .scan-path-top {
+        min-height: 116px;
+        display: flex;
+        justify-content: space-between;
+        gap: 18px;
+        align-items: start;
+      }
+
+      .scan-path-top h4 {
+        margin: 0 0 8px;
+        font-family: var(--serif);
+        font-size: clamp(1.55rem, 3vw, 2.35rem);
+        font-weight: 500;
+        letter-spacing: -0.035em;
+      }
+
+      .scan-path-top p {
+        max-width: 510px;
+        margin-bottom: 0;
+        color: rgba(255, 253, 247, 0.56);
+        font-size: 0.76rem;
+      }
+
+      .pass-badge {
+        padding: 6px 9px;
+        border: 1px solid rgba(240, 101, 47, 0.45);
+        border-radius: 999px;
+        color: #ff9a74;
+        font-family: var(--mono);
+        font-size: 0.58rem;
+        line-height: 1.3;
+        text-align: center;
+        white-space: nowrap;
+      }
+
+      .compact .pass-badge {
+        border-color: rgba(71, 199, 189, 0.48);
+        color: #82ddd6;
+      }
+
+      .scan-stages {
+        margin: 24px 0 0;
+        padding: 0;
+        border-top: 1px solid var(--line-dark);
+        list-style: none;
+      }
+
+      .scan-stage {
+        padding: 17px 0;
+        display: grid;
+        grid-template-columns: 34px minmax(0, 1fr);
+        gap: 13px;
+        border-bottom: 1px solid var(--line-dark);
+      }
+
+      .scan-stage-number {
+        color: var(--orange);
+        font-family: var(--mono);
+        font-size: 0.65rem;
+      }
+
+      .compact .scan-stage-number {
+        color: var(--aqua);
+      }
+
+      .scan-stage strong,
+      .scan-stage span,
+      .scan-stage code {
+        display: block;
+      }
+
+      .scan-stage strong {
+        margin-bottom: 4px;
+        color: rgba(255, 253, 247, 0.88);
+        font-size: 0.78rem;
+      }
+
+      .scan-stage span {
+        color: rgba(255, 253, 247, 0.52);
+        font-size: 0.71rem;
+        line-height: 1.45;
+      }
+
+      .scan-stage code {
+        width: max-content;
+        max-width: 100%;
+        margin-top: 8px;
+        padding: 5px 7px;
+        overflow-x: auto;
+        border-radius: 6px;
+        color: var(--acid);
+        background: rgba(255, 255, 255, 0.04);
+        font-size: 0.61rem;
+        white-space: nowrap;
+      }
+
+      .scan-result {
+        margin: 22px 0 0;
+        padding: 15px 16px;
+        border-left: 3px solid var(--orange);
+        color: rgba(255, 253, 247, 0.65);
+        background: rgba(240, 101, 47, 0.08);
+        font-size: 0.72rem;
+      }
+
+      .compact .scan-result {
+        border-left-color: var(--aqua);
+        background: rgba(71, 199, 189, 0.08);
+      }
+
+      .scan-result strong {
+        color: var(--paper-bright);
+      }
+
+      .simd-lab {
+        padding: clamp(28px, 5vw, 54px);
+        border-top: 1px solid var(--line-dark);
+        background:
+          radial-gradient(
+            circle at 88% 8%,
+            rgba(215, 237, 104, 0.08),
+            transparent 30%
+          ),
+          var(--night-2);
+      }
+
+      .simd-head {
+        display: grid;
+        grid-template-columns: minmax(0, 0.8fr) minmax(340px, 1.2fr);
+        gap: clamp(28px, 6vw, 74px);
+        align-items: end;
+        margin-bottom: 34px;
+      }
+
+      .simd-head h4 {
+        margin: 0 0 9px;
+        font-family: var(--serif);
+        font-size: clamp(1.8rem, 3.8vw, 3.25rem);
+        font-weight: 500;
+        letter-spacing: -0.04em;
+        line-height: 1;
+      }
+
+      .simd-head p {
+        margin-bottom: 0;
+        color: rgba(255, 253, 247, 0.58);
+        font-size: 0.79rem;
+      }
+
+      .simd-code {
+        margin: 0;
+        padding: 16px 18px;
+        overflow-x: auto;
+        border: 1px solid var(--line-dark);
+        border-radius: 10px;
+        color: var(--acid);
+        background: var(--night);
+        font-family: var(--mono);
+        font-size: 0.7rem;
+        line-height: 1.65;
+        white-space: pre;
+      }
+
+      .simd-lanes-wrap {
+        overflow-x: auto;
+        padding: 4px 0 12px;
+      }
+
+      .simd-lanes {
+        min-width: 790px;
+        display: grid;
+        grid-template-columns: repeat(32, minmax(20px, 1fr));
+        gap: 3px;
+      }
+
+      .simd-lane {
+        min-height: 55px;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 4px;
+        border: 1px solid var(--line-dark);
+        border-radius: 5px;
+        color: rgba(255, 253, 247, 0.28);
+        background: rgba(255, 255, 255, 0.02);
+        font-family: var(--mono);
+      }
+
+      .simd-lane b {
+        font-size: 0.72rem;
+        font-weight: 600;
+      }
+
+      .simd-lane small {
+        color: rgba(255, 253, 247, 0.28);
+        font-size: 0.46rem;
+      }
+
+      .simd-lane.valid {
+        border-color: rgba(71, 199, 189, 0.36);
+        color: #90e6df;
+        background: rgba(71, 199, 189, 0.1);
+      }
+
+      .simd-lane.stop {
+        border-color: var(--orange);
+        color: var(--paper-bright);
+        background: rgba(240, 101, 47, 0.22);
+        box-shadow: 0 0 0 2px rgba(240, 101, 47, 0.12);
+      }
+
+      .lane-legend {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 18px;
+        margin: 8px 0 28px;
+        color: rgba(255, 253, 247, 0.46);
+        font-family: var(--mono);
+        font-size: 0.62rem;
+      }
+
+      .lane-key {
+        width: 9px;
+        height: 9px;
+        display: inline-block;
+        margin-right: 6px;
+        border: 1px solid rgba(71, 199, 189, 0.6);
+        border-radius: 2px;
+        background: rgba(71, 199, 189, 0.14);
+      }
+
+      .lane-key.stop {
+        border-color: var(--orange);
+        background: rgba(240, 101, 47, 0.24);
+      }
+
+      .simd-steps {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 9px;
+      }
+
+      .simd-step {
+        min-height: 155px;
+        padding: 16px;
+        border: 1px solid var(--line-dark);
+        border-radius: 10px;
+        background: rgba(255, 255, 255, 0.025);
+      }
+
+      .simd-step small,
+      .simd-step strong,
+      .simd-step span,
+      .simd-step code {
+        display: block;
+      }
+
+      .simd-step small {
+        margin-bottom: 19px;
+        color: var(--orange);
+        font-family: var(--mono);
+        font-size: 0.58rem;
+      }
+
+      .simd-step strong {
+        margin-bottom: 5px;
+        font-size: 0.75rem;
+      }
+
+      .simd-step span {
+        color: rgba(255, 253, 247, 0.5);
+        font-size: 0.67rem;
+        line-height: 1.42;
+      }
+
+      .simd-step code {
+        margin-top: 9px;
+        color: var(--acid);
+        font-size: 0.61rem;
+      }
+
+      .scan-implementation-note {
+        margin-top: 18px;
+        padding: 18px 20px;
+        display: grid;
+        grid-template-columns: auto 1fr;
+        gap: 14px;
+        border: 1px solid rgba(215, 237, 104, 0.22);
+        border-radius: 10px;
+        color: rgba(255, 253, 247, 0.64);
+        background: rgba(215, 237, 104, 0.045);
+        font-size: 0.72rem;
+      }
+
+      .scan-implementation-note::before {
+        content: "!";
+        width: 24px;
+        height: 24px;
+        display: grid;
+        place-items: center;
+        border: 1px solid rgba(215, 237, 104, 0.5);
+        border-radius: 50%;
+        color: var(--acid);
+        font-family: var(--mono);
+        font-size: 0.7rem;
+      }
+
+      .scan-source-links {
+        padding: 18px clamp(28px, 5vw, 54px);
+        display: flex;
+        flex-wrap: wrap;
+        gap: 18px;
+        border-top: 1px solid var(--line-dark);
+        color: rgba(255, 253, 247, 0.5);
+        background: var(--night);
+        font-family: var(--mono);
+        font-size: 0.62rem;
+      }
+
+      .filters {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 9px;
+        margin-bottom: 28px;
+      }
+
+      .filter-button {
+        padding: 9px 14px;
+        border: 1px solid var(--line);
+        border-radius: 999px;
+        color: var(--ink-soft);
+        background: rgba(255, 253, 247, 0.6);
+        font-family: var(--mono);
+        font-size: 0.69rem;
+        cursor: pointer;
+      }
+
+      .filter-button[aria-pressed="true"] {
+        border-color: var(--ink);
+        color: var(--paper-bright);
+        background: var(--ink);
+      }
+
+      .tech-grid {
+        display: grid;
+        grid-template-columns: repeat(12, 1fr);
+        gap: 14px;
+      }
+
+      .tech-card {
+        grid-column: span 4;
+        min-height: 330px;
+        padding: 25px;
+        display: flex;
+        flex-direction: column;
+        border: 1px solid var(--line);
+        border-radius: 15px;
+        background: rgba(255, 253, 247, 0.76);
+        transition:
+          transform 180ms ease,
+          box-shadow 180ms ease,
+          opacity 180ms ease;
+      }
+
+      .tech-card:nth-child(4n + 1) {
+        grid-column: span 5;
+      }
+
+      .tech-card:nth-child(4n + 2) {
+        grid-column: span 7;
+      }
+
+      .tech-card:hover {
+        transform: translateY(-4px);
+        box-shadow: 0 18px 35px rgba(16, 32, 38, 0.09);
+      }
+
+      .tech-card[hidden] {
+        display: none;
+      }
+
+      .card-top {
+        display: flex;
+        justify-content: space-between;
+        gap: 14px;
+        margin-bottom: 34px;
+      }
+
+      .card-index {
+        color: var(--orange-dark);
+        font-family: var(--mono);
+        font-size: 0.7rem;
+        font-weight: 700;
+      }
+
+      .tag-row {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: flex-end;
+        gap: 5px;
+      }
+
+      .tag {
+        padding: 4px 7px;
+        border: 1px solid var(--line);
+        border-radius: 999px;
+        color: var(--ink-soft);
+        font-family: var(--mono);
+        font-size: 0.57rem;
+        text-transform: uppercase;
+      }
+
+      .tech-card h3 {
+        margin-bottom: 12px;
+        font-family: var(--serif);
+        font-size: clamp(1.45rem, 2.7vw, 2.15rem);
+        font-weight: 600;
+        letter-spacing: -0.035em;
+        line-height: 1.04;
+      }
+
+      .tech-card p {
+        margin-bottom: 18px;
+        color: var(--ink-soft);
+        font-size: 0.86rem;
+      }
+
+      .card-result {
+        margin-top: auto;
+        padding-top: 18px;
+        display: flex;
+        align-items: end;
+        justify-content: space-between;
+        gap: 16px;
+        border-top: 1px solid var(--line);
+      }
+
+      .result-number {
+        color: var(--orange-dark);
+        font-family: var(--mono);
+        font-size: clamp(1.1rem, 2vw, 1.45rem);
+        font-weight: 700;
+        letter-spacing: -0.04em;
+      }
+
+      .result-label {
+        display: block;
+        margin-top: 3px;
+        color: var(--ink-soft);
+        font-size: 0.63rem;
+        letter-spacing: 0;
+      }
+
+      .source-link {
+        color: var(--ink-soft);
+        font-family: var(--mono);
+        font-size: 0.65rem;
+        white-space: nowrap;
+      }
+
+      .metric-note {
+        grid-column: 1 / -1;
+        margin: 0;
+        padding: 16px 22px;
+        background: var(--night-2);
+        color: rgba(255, 253, 247, 0.7);
+        font-size: 0.75rem;
+      }
+      .benchmark-table {
+        width: 100%;
+        min-width: 680px;
+        border-collapse: collapse;
+        font-size: 0.8rem;
+      }
+      .benchmark-table caption {
+        text-align: left;
+        margin: 20px 0 12px;
+        color: var(--aqua);
+      }
+      .benchmark-table th,
+      .benchmark-table td {
+        padding: 12px;
+        border-bottom: 1px solid var(--line-dark);
+        text-align: right;
+      }
+      .benchmark-table th:first-child {
+        text-align: left;
+        overflow-wrap: anywhere;
+      }
+      .benchmark-table td {
+        font-family: var(--mono);
+        white-space: nowrap;
+      }
+      .profile-card.recent > p:last-child {
+        margin-top: 24px;
+      }
+      .profile-card .memory-table-wrap {
+        background: var(--night);
+        border-color: var(--line-dark);
+      }
+      .path-panel[hidden] {
+        display: none;
+      }
+
+      .profile-grid {
+        display: grid;
+        grid-template-columns: minmax(0, 1.12fr) minmax(300px, 0.88fr);
+        gap: 18px;
+        align-items: stretch;
+      }
+
+      .profile-card.recent {
+        grid-column: 1 / -1;
+      }
+
+      .profile-card,
+      .caveat-card {
+        min-width: 0;
+        padding: clamp(26px, 4vw, 44px);
+        border: 1px solid var(--line-dark);
+        border-radius: var(--radius);
+        background: var(--night-2);
+      }
+
+      .profile-card h3,
+      .caveat-card h3 {
+        margin-bottom: 9px;
+        font-family: var(--serif);
+        font-size: 2rem;
+        font-weight: 500;
+        letter-spacing: -0.035em;
+      }
+
+      .profile-card > p,
+      .caveat-card > p {
+        color: rgba(255, 253, 247, 0.6);
+        font-size: 0.84rem;
+      }
+
+      .caveat-list {
+        margin: 28px 0 0;
+        padding: 0;
+        list-style: none;
+      }
+
+      .caveat-list li {
+        padding: 16px 0;
+        display: grid;
+        grid-template-columns: 24px 1fr;
+        gap: 12px;
+        border-top: 1px solid var(--line-dark);
+        color: rgba(255, 253, 247, 0.68);
+        font-size: 0.81rem;
+      }
+
+      .caveat-list li::before {
+        content: "//";
+        color: var(--aqua);
+        font-family: var(--mono);
+        font-size: 0.64rem;
+      }
+
+      .source-tour {
+        display: grid;
+        grid-template-columns: repeat(2, 1fr);
+        gap: 1px;
+        border: 1px solid var(--line);
+        background: var(--line);
+      }
+
+      .source-stop {
+        min-height: 190px;
+        padding: 27px;
+        display: grid;
+        grid-template-columns: 42px 1fr;
+        gap: 17px;
+        color: inherit;
+        background: var(--paper-bright);
+        text-decoration: none;
+        transition: background 160ms ease;
+      }
+
+      .source-stop:hover {
+        background: #fff8e9;
+      }
+
+      .source-stop-number {
+        color: var(--orange-dark);
+        font-family: var(--mono);
+        font-size: 0.76rem;
+      }
+
+      .source-stop code {
+        display: block;
+        margin-bottom: 12px;
+        color: var(--ink);
+        font-size: 0.86rem;
+        font-weight: 700;
+      }
+
+      .source-stop p {
+        margin-bottom: 0;
+        color: var(--ink-soft);
+        font-size: 0.82rem;
+      }
+
+      .takeaway {
+        padding: 80px 0;
+        color: var(--night);
+        background: var(--acid);
+      }
+
+      .takeaway-inner {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) auto;
+        gap: 36px;
+        align-items: end;
+      }
+
+      .takeaway h2 {
+        max-width: 920px;
+        margin-bottom: 16px;
+        font-size: clamp(2.7rem, 6.7vw, 6.5rem);
+      }
+
+      .takeaway p {
+        max-width: 790px;
+        margin-bottom: 0;
+        font-size: 1rem;
+      }
+
+      .takeaway .button {
+        border-color: var(--night);
+        color: var(--paper-bright);
+        background: var(--night);
+      }
+
+      .page-footer {
+        padding: 34px 0;
+        color: rgba(255, 253, 247, 0.55);
+        background: var(--night);
+        font-family: var(--mono);
+        font-size: 0.67rem;
+      }
+
+      .footer-inner {
+        display: flex;
+        justify-content: space-between;
+        gap: 24px;
+      }
+
+      .footer-inner p {
+        margin-bottom: 0;
+      }
+
+      @media (max-width: 900px) {
+        .hero-grid,
+        .section-header,
+        .thesis-grid,
+        .profile-grid,
+        .storage-trace-head,
+        .storage-layouts,
+        .scan-head,
+        .scan-paths,
+        .simd-head {
+          grid-template-columns: 1fr;
+        }
+
+        .hero {
+          padding-top: 72px;
+        }
+
+        .metric-stack {
+          grid-template-columns: repeat(2, 1fr);
+        }
+
+        .path-switcher {
+          grid-template-columns: 1fr;
+        }
+
+        .path-tabs {
+          grid-template-columns: repeat(2, 1fr);
+        }
+
+        .path-flow {
+          grid-template-columns: repeat(2, 1fr);
+        }
+
+        .simd-steps {
+          grid-template-columns: repeat(2, 1fr);
+        }
+
+        .path-step::after {
+          display: none;
+        }
+
+        .tech-card,
+        .tech-card:nth-child(4n + 1),
+        .tech-card:nth-child(4n + 2) {
+          grid-column: span 6;
+        }
+
+        .takeaway-inner {
+          grid-template-columns: 1fr;
+        }
+      }
+
+      @media (max-width: 650px) {
+        .topnav {
+          display: none;
+        }
+
+        .shell,
+        .topbar-inner {
+          width: min(100% - 24px, 1180px);
+        }
+
+        .hero {
+          padding: 56px 0 48px;
+        }
+
+        h1 {
+          font-size: clamp(3.45rem, 20vw, 5.4rem);
+        }
+
+        .section {
+          padding: 72px 0;
+        }
+
+        .metric-stack,
+        .comparison,
+        .path-tabs,
+        .path-flow,
+        .source-tour,
+        .scan-summary,
+        .simd-steps {
+          grid-template-columns: 1fr;
+        }
+
+        .slot-flow {
+          grid-template-columns: 1fr;
+        }
+
+        .slot-arrow {
+          transform: rotate(90deg);
+          justify-self: center;
+        }
+
+        .scan-path-top {
+          flex-direction: column;
+        }
+
+        .metric {
+          min-height: 92px;
+        }
+
+        .tech-card,
+        .tech-card:nth-child(4n + 1),
+        .tech-card:nth-child(4n + 2) {
+          grid-column: 1 / -1;
+        }
+
+        .path-panel-top,
+        .footer-inner {
+          flex-direction: column;
+        }
+
+        .ifc-line {
+          overflow-x: auto;
+        }
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        html {
+          scroll-behavior: auto;
+        }
+
+        *,
+        *::before,
+        *::after {
+          animation-duration: 0.01ms !important;
+          animation-iteration-count: 1 !important;
+          transition-duration: 0.01ms !important;
+        }
+      }
+
+      @media print {
+        .topbar,
+        .scroll-progress,
+        .hero-actions,
+        .filters {
+          display: none;
+        }
+
+        body {
+          background: #fff;
+        }
+
+        .hero,
+        .section.dark,
+        .page-footer {
+          color: #111;
+          background: #fff;
+        }
+
+        .hero-copy,
+        .dark .section-intro,
+        .path-panel-summary,
+        .path-footnote,
+        .profile-card > p,
+        .caveat-card > p,
+        .caveat-list li {
+          color: #333;
+        }
+
+        .metric-stack,
+        .metric,
+        .path-panel,
+        .profile-card,
+        .caveat-card {
+          color: #111;
+          background: #fff;
+          box-shadow: none;
+          border-color: #bbb;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <a class="skip-link" href="#main">Skip to the explanation</a>
+    <div class="scroll-progress" aria-hidden="true"></div>
+
+    <header class="topbar">
+      <div class="topbar-inner">
+        <a
+          class="wordmark"
+          href="#top"
+          aria-label="slopifc performance guide, back to top"
+        >
+          <span class="wordmark-mark">#</span>
+          <span>slopifc / perf notes</span>
+        </a>
+        <nav class="topnav" aria-label="Page sections">
+          <a href="#thesis">the idea</a>
+          <a href="#paths">two paths</a>
+          <a href="#techniques">techniques</a>
+          <a href="#evidence">evidence</a>
+          <a href="#source-tour">source tour</a>
+        </nav>
+      </div>
+    </header>
+
+    <main id="main">
+      <section class="hero" id="top">
+        <div class="shell hero-grid">
+          <div>
+            <p class="eyebrow">
+              Source reviewed 4 October 2026 · slopifc 0.2.0
+            </p>
+            <h1>Why slopifc is <em>fast.</em></h1>
+            <p class="hero-copy">
+              Native parsing uses flat columns and typed mesh records. The WASM
+              path keeps a compact text index and decodes values on demand. Both
+              reuse the same geometry engine. Here is what the current source
+              does, with dated measurements you can inspect.
+            </p>
+            <div class="hero-actions">
+              <a class="button primary" href="#paths"
+                >Trace one file <span aria-hidden="true">↓</span></a
+              >
+              <a class="button" href="#evidence"
+                >Read benchmark context <span aria-hidden="true">↓</span></a
+              >
+            </div>
+          </div>
+
+          <div
+            class="metric-stack"
+            aria-label="September 26 CLI reference measurements"
+          >
+            <div class="metric">
+              <span class="metric-value">42.7 ms</span
+              ><span class="metric-label"
+                >native parse · 12.09 MiB<small
+                  >model_20.ifc · median subprocess wall time</small
+                ></span
+              >
+            </div>
+            <div class="metric">
+              <span class="metric-value">583.5 ms</span
+              ><span class="metric-label"
+                >native parse · 178.38 MiB<small
+                  >model_1_arc.ifc · median subprocess wall time</small
+                ></span
+              >
+            </div>
+            <div class="metric">
+              <span class="metric-value">402.4 ms</span
+              ><span class="metric-label"
+                >OBJ export · 48.30 MiB<small
+                  >model_93.ifc · four export workers</small
+                ></span
+              >
+            </div>
+            <div class="metric">
+              <span class="metric-value">450.9 MB</span
+              ><span class="metric-label"
+                >peak RSS · same OBJ case<small
+                  >Separate memory run; decimal MB</small
+                ></span
+              >
+            </div>
+            <p class="metric-note">
+              Preserved 26 September 2026 control · Apple M4 Max · Zig 0.16.0
+              ReleaseFast. <a href="#evidence">Method and raw results ↓</a>
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="thesis">
+        <div class="shell">
+          <header class="section-header">
+            <div>
+              <span class="section-number">01 / the idea</span>
+              <h2>Most parser time is memory work.</h2>
+            </div>
+            <p class="section-intro">
+              Token recognition matters, but the early profile was dominated by
+              duplicated type names, growing containers, nested argument
+              allocations, and copies. slopifc attacks those costs first. SIMD
+              comes later.
+            </p>
+          </header>
+
+          <div class="thesis-grid">
+            <div class="thesis-statement">
+              <blockquote>
+                The fastest object is the one the parser never creates.
+              </blockquote>
+              <footer>slopifc's practical cost model</footer>
+            </div>
+            <div class="rules" aria-label="Four rules used by the parser">
+              <div class="rule">
+                <span class="rule-index">01</span>
+                <span
+                  ><strong>Borrow bytes.</strong
+                  ><span
+                    >Keep slices into the owned source buffer when text needs no
+                    decoding.</span
+                  ></span
+                >
+              </div>
+              <div class="rule">
+                <span class="rule-index">02</span>
+                <span
+                  ><strong>Store numbers.</strong
+                  ><span
+                    >Use small type IDs, offsets, and dense columns instead of
+                    repeated strings and object headers.</span
+                  ></span
+                >
+              </div>
+              <div class="rule">
+                <span class="rule-index">03</span>
+                <span
+                  ><strong>Specialize repetition.</strong
+                  ><span
+                    >Give dominant mesh records direct decoders and direct
+                    iterators.</span
+                  ></span
+                >
+              </div>
+              <div class="rule">
+                <span class="rule-index">04</span>
+                <span
+                  ><strong>Pay late.</strong
+                  ><span
+                    >Scan attributes or materialize generic arguments only when
+                    a caller asks for them.</span
+                  ></span
+                >
+              </div>
+            </div>
+          </div>
+
+          <div class="record-lab">
+            <div class="lab-label">One ordinary IFC line</div>
+            <div class="ifc-line" aria-label="Example IFC polyloop record">
+              #419=IFCPOLYLOOP((#18,#22,#37));
+            </div>
+            <div class="comparison">
+              <article class="comparison-side">
+                <h3>A generic object-tree parser may build</h3>
+                <div class="object-chain" aria-label="Generic object chain">
+                  <span class="object-node">entity object</span
+                  ><span class="object-arrow">→</span>
+                  <span class="object-node">type string</span
+                  ><span class="object-arrow">→</span>
+                  <span class="object-node">argument list</span
+                  ><span class="object-arrow">→</span>
+                  <span class="object-node">list object</span
+                  ><span class="object-arrow">→</span>
+                  <span class="object-node">3 ref nodes</span>
+                </div>
+                <p class="comparison-note">
+                  Each layer can mean another allocation, pointer, capacity
+                  check, or copy.
+                </p>
+              </article>
+              <article class="comparison-side fast">
+                <h3>The eager typed path stores</h3>
+                <div
+                  class="object-chain"
+                  aria-label="slopifc eager typed representation"
+                >
+                  <span class="object-node">source slice</span
+                  ><span class="object-arrow">+</span>
+                  <span class="object-node">u16 type id</span
+                  ><span class="object-arrow">+</span>
+                  <span class="object-node">usize ref range</span
+                  ><span class="object-arrow">+</span>
+                  <span class="object-node">u64 refs</span>
+                </div>
+                <p class="comparison-note">
+                  The compact path stores record offsets and a u16 schema type
+                  ID, then scans the references from the source when geometry
+                  asks for them. Neither path needs a general Argument tree.
+                </p>
+              </article>
+            </div>
+          </div>
+
+          <div class="storage-trace">
+            <header class="storage-trace-head">
+              <div>
+                <div class="lab-label">Follow one point into memory</div>
+                <h3>Where <code>#37</code> actually goes</h3>
+                <p>
+                  The two parser paths preserve the same entity but pay for its
+                  coordinates at different times.
+                </p>
+              </div>
+              <div
+                class="ifc-line"
+                aria-label="Example IFC Cartesian point record"
+              >
+                #37=IFCCARTESIANPOINT((1.,1.,0.));
+              </div>
+            </header>
+
+            <div class="storage-layouts">
+              <article class="storage-layout eager">
+                <span class="layout-kicker"
+                  >Native eager path · parsed now</span
+                >
+                <h4><code>IfcFile</code> entity row <code>i</code></h4>
+                <div class="memory-table-wrap">
+                  <table class="memory-table">
+                    <tbody>
+                      <tr>
+                        <th scope="row"><code>ids[i]</code></th>
+                        <td>37</td>
+                        <td>The IFC Express ID.</td>
+                      </tr>
+                      <tr>
+                        <th scope="row"><code>type_ids[i]</code></th>
+                        <td>T_POINT</td>
+                        <td>
+                          The interned u16 ID for
+                          <code>IFCCARTESIANPOINT</code>.
+                        </td>
+                      </tr>
+                      <tr>
+                        <th scope="row"><code>sources[i]</code></th>
+                        <td>source slice</td>
+                        <td>A source slice for the original entity record.</td>
+                      </tr>
+                      <tr>
+                        <th scope="row"><code>typed_slots[i]</code></th>
+                        <td>{ point, p }</td>
+                        <td>
+                          Points to row <code>p</code> in the typed point
+                          column.
+                        </td>
+                      </tr>
+                      <tr>
+                        <th scope="row"><code>id_rows[37]</code></th>
+                        <td>i</td>
+                        <td>
+                          Dense files use a direct row table. Sparse or
+                          out-of-range IDs use <code>by_id</code>.
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+
+                <div class="slot-flow" aria-label="Eager point storage flow">
+                  <div class="slot-box">
+                    <strong>typed_slots[i]</strong><span>kind = point</span
+                    ><span>idx = p</span>
+                  </div>
+                  <span class="slot-arrow" aria-hidden="true">→</span>
+                  <div class="slot-box">
+                    <strong>cartesian_points[p]</strong
+                    ><span>c = [1.0, 1.0, 0.0]</span><span>n = 3</span>
+                  </div>
+                </div>
+
+                <p class="storage-note">
+                  <code>args_offsets[i]</code> and
+                  <code>args_offsets[i+1]</code> are equal. The empty range
+                  means the parser built no generic arguments for this point.
+                </p>
+              </article>
+
+              <article class="storage-layout compact">
+                <span class="layout-kicker"
+                  >Compact indexed path · parsed when used</span
+                >
+                <h4><code>RecordStore</code> row <code>r</code></h4>
+                <div class="memory-table-wrap">
+                  <table class="memory-table">
+                    <tbody>
+                      <tr>
+                        <th scope="row"><code>express_ids[r]</code></th>
+                        <td>37</td>
+                        <td>
+                          The IFC Express ID, packed as u32 when possible.
+                        </td>
+                      </tr>
+                      <tr>
+                        <th scope="row"><code>type_ids[r]</code></th>
+                        <td>T_POINT_SCHEMA</td>
+                        <td>The generated u16 schema ID for the point type.</td>
+                      </tr>
+                      <tr>
+                        <th scope="row"><code>record_starts[r]</code></th>
+                        <td>s</td>
+                        <td>The byte offset where <code>#37</code> starts.</td>
+                      </tr>
+                      <tr>
+                        <th scope="row"><code>record_starts[r+1]</code></th>
+                        <td>e</td>
+                        <td>The end boundary for this record.</td>
+                      </tr>
+                      <tr>
+                        <th scope="row"><code>source[s..e]</code></th>
+                        <td>original record</td>
+                        <td>The source remains the value store.</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+
+                <div class="slot-flow" aria-label="Compact point decoding flow">
+                  <div class="slot-box">
+                    <strong>EntityCursor(r)</strong
+                    ><span>reads source[s..e]</span>
+                  </div>
+                  <span class="slot-arrow" aria-hidden="true">→</span>
+                  <div class="slot-box">
+                    <strong>temporary point value</strong
+                    ><span>coordinates = [1.0, 1.0, 0.0]</span
+                    ><span>dimension = 3</span>
+                  </div>
+                </div>
+
+                <p class="storage-note">
+                  Opening the file stores no coordinate array for this row.
+                  <code>EntityCursor</code> scans the three numbers only when
+                  geometry requests the point.
+                </p>
+              </article>
+            </div>
+
+            <div class="storage-legend">
+              Symbols used above: <code>i</code> is an eager entity row,
+              <code>p</code> is a typed point slot, <code>r</code> is a
+              RecordStore row, and <code>s..e</code> is a byte range in the
+              owned IFC source. <code>T_POINT</code> and
+              <code>T_POINT_SCHEMA</code> are readable placeholders, not fixed
+              numeric values.
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section dark" id="paths">
+        <div class="shell">
+          <header class="section-header">
+            <div>
+              <span class="section-number">02 / two paths</span>
+              <h2>Same rule, different parser path.</h2>
+            </div>
+            <p class="section-intro">
+              The native eager model and the browser's compact RecordStore do
+              not run every optimization together. Click each path to see what
+              gets built and what stays as text.
+            </p>
+          </header>
+
+          <div class="path-switcher">
+            <div class="path-tabs" role="tablist" aria-label="Parser paths">
+              <button
+                class="path-tab"
+                type="button"
+                role="tab"
+                id="tab-eager"
+                aria-controls="path-eager"
+                aria-selected="true"
+                data-path="eager"
+              >
+                <strong>Native eager path</strong>
+                <span>CLI, Python and .NET parsing</span>
+              </button>
+              <button
+                class="path-tab"
+                type="button"
+                role="tab"
+                id="tab-lazy"
+                aria-controls="path-lazy"
+                aria-selected="false"
+                data-path="lazy"
+              >
+                <strong>Compact indexed path</strong>
+                <span>WASM models and worker sessions</span>
+              </button>
+            </div>
+
+            <article
+              class="path-panel"
+              id="path-eager"
+              role="tabpanel"
+              aria-labelledby="tab-eager"
+              tabindex="0"
+            >
+              <div class="path-panel-top">
+                <div>
+                  <h3>Build the general model once, but keep it flat.</h3>
+                  <p class="path-panel-summary">
+                    The eager path tokenizes every entity. A count scan reserves
+                    the major containers first, then common mesh records bypass
+                    generic argument parsing.
+                  </p>
+                </div>
+                <span class="path-badge">IfcFile</span>
+              </div>
+              <div class="path-flow">
+                <div class="path-step">
+                  <small>01</small><strong>Adopt bytes</strong
+                  ><span
+                    >Disk reads transfer their source buffer; in-memory opens
+                    copy input.</span
+                  >
+                </div>
+                <div class="path-step">
+                  <small>02</small><strong>Count shapes</strong
+                  ><span>Estimate records and four hot mesh types.</span>
+                </div>
+                <div class="path-step">
+                  <small>03</small><strong>Reserve</strong
+                  ><span>Reserve ID lookups, columns and argument slabs.</span>
+                </div>
+                <div class="path-step">
+                  <small>04</small><strong>Decode</strong
+                  ><span
+                    >Common mesh records write directly to typed columns.</span
+                  >
+                </div>
+                <div class="path-step">
+                  <small>05</small><strong>Expose rows</strong
+                  ><span>ID, type and GUID indexes resolve entity rows.</span>
+                </div>
+              </div>
+              <p class="path-footnote">
+                CLI, Python and public native/.NET parsing use this path.
+                Generic views of typed mesh arguments are materialized only when
+                requested.
+              </p>
+            </article>
+            <article
+              class="path-panel"
+              id="path-lazy"
+              role="tabpanel"
+              aria-labelledby="tab-lazy"
+              tabindex="0"
+            >
+              <div class="path-panel-top">
+                <div>
+                  <h3>Index the text now. Decode values when asked.</h3>
+                  <p class="path-panel-summary">
+                    The compact path retains record offsets, Express IDs and
+                    type IDs. Most attributes remain source text until an
+                    accessor or geometry mapper requests them.
+                  </p>
+                </div>
+                <span class="path-badge">RecordStore / LazyFile</span>
+              </div>
+              <div class="path-flow">
+                <div class="path-step">
+                  <small>01</small><strong>Adopt bytes</strong
+                  ><span
+                    >WASM can adopt the exact linear-memory allocation.</span
+                  >
+                </div>
+                <div class="path-step">
+                  <small>02</small><strong>Index rows</strong
+                  ><span>Keep u32 starts, u32/u64 IDs and u16 type IDs.</span>
+                </div>
+                <div class="path-step">
+                  <small>03</small><strong>Memoize types</strong
+                  ><span>Cache repeated type spellings during scanning.</span>
+                </div>
+                <div class="path-step">
+                  <small>04</small><strong>Prepare geometry</strong
+                  ><span
+                    >Project semantic rows and stream topology on demand.</span
+                  >
+                </div>
+                <div class="path-step">
+                  <small>05</small><strong>Query lazily</strong
+                  ><span
+                    >Retain a worker session for cached element queries.</span
+                  >
+                </div>
+              </div>
+              <p class="path-footnote">
+                The three record columns hold 10 or 14 bytes per row plus a
+                sentinel offset. Source storage, capacity, indexes, scratch,
+                geometry and owned snapshots are additional memory. Render-first
+                sessions defer element property decoding.
+              </p>
+            </article>
+          </div>
+
+          <div class="scan-explainer" id="scanning">
+            <header class="scan-head">
+              <div>
+                <div class="lab-label">How the bytes are scanned</div>
+                <h3>Two paths read the same file differently.</h3>
+                <p>
+                  The eager path scans the <code>DATA</code> section twice so it
+                  can allocate once. The compact path indexes records once, then
+                  projects semantic rows in one pass when snapshot preparation
+                  starts.
+                </p>
+              </div>
+              <div class="scan-summary" aria-label="Scan path summary">
+                <div class="scan-summary-item">
+                  <strong>Eager IfcFile</strong
+                  ><span
+                    >One count pass, then one token and decode pass through
+                    <code>DATA</code>.</span
+                  >
+                </div>
+                <div class="scan-summary-item">
+                  <strong>Compact RecordStore</strong
+                  ><span
+                    >One index pass, one semantic projection pass, then targeted
+                    scans of source-backed topology.</span
+                  >
+                </div>
+              </div>
+            </header>
+
+            <div class="scan-paths">
+              <article class="scan-path eager">
+                <div class="scan-path-top">
+                  <div>
+                    <h4>Eager scan</h4>
+                    <p>
+                      Used by native full-file parsing. The tokenizer produces
+                      source-backed tokens and the parser stores decoded values
+                      immediately.
+                    </p>
+                  </div>
+                  <span class="pass-badge">2 DATA passes</span>
+                </div>
+                <ol class="scan-stages">
+                  <li class="scan-stage">
+                    <span class="scan-stage-number">01</span>
+                    <span
+                      ><strong>Adopt and classify the bytes</strong
+                      ><span
+                        >The file read becomes <code>IfcFile.source</code>. A
+                        UTF-8 BOM becomes a suffix view instead of a second
+                        buffer.</span
+                      ><code>loadFromOwnedSource(owned)</code></span
+                    >
+                  </li>
+                  <li class="scan-stage">
+                    <span class="scan-stage-number">02</span>
+                    <span
+                      ><strong>Tokenize the header</strong
+                      ><span
+                        >A cursor starts at byte zero, skips whitespace and
+                        block comments, then verifies the STEP marker, header,
+                        schema, and <code>DATA;</code>.</span
+                      ><code>ISO-10303-21; ... HEADER; ... DATA;</code></span
+                    >
+                  </li>
+                  <li class="scan-stage">
+                    <span class="scan-stage-number">03</span>
+                    <span
+                      ><strong>Count records and hot shapes</strong
+                      ><span
+                        >The first <code>DATA</code> pass finds
+                        <code>#digits=</code> markers. It also counts points,
+                        faces, outer bounds, and polyloops so their columns can
+                        reserve exact-looking capacities.</span
+                      ><code
+                        >countRecordsAndTypes(source[data_start..])</code
+                      ></span
+                    >
+                  </li>
+                  <li class="scan-stage">
+                    <span class="scan-stage-number">04</span>
+                    <span
+                      ><strong>Reserve the columns</strong
+                      ><span
+                        >A dense ID table or hash fallback, entity columns,
+                        argument slabs, and typed mesh columns grow to the
+                        estimate before entity decoding begins.</span
+                      ><code>ensureTotalCapacity(...)</code></span
+                    >
+                  </li>
+                  <li class="scan-stage">
+                    <span class="scan-stage-number">05</span>
+                    <span
+                      ><strong>Tokenize and decode every entity</strong
+                      ><span
+                        >The second <code>DATA</code> pass returns punctuation
+                        immediately and returns names, numbers, references,
+                        enums, and strings as slices into the source. Four mesh
+                        types take direct decoders.</span
+                      ><code>#37 → ref("37") → u64 37</code></span
+                    >
+                  </li>
+                </ol>
+                <p class="scan-result">
+                  <strong>Why accept a second pass?</strong> The count walk is
+                  simple and sequential. It prevents repeated allocations and
+                  copies during the more expensive decode pass.
+                </p>
+              </article>
+
+              <article class="scan-path compact">
+                <div class="scan-path-top">
+                  <div>
+                    <h4>Compact index scan</h4>
+                    <p>
+                      Used when the browser opens a model. It finds record
+                      boundaries and IDs without building the attributes inside
+                      each record.
+                    </p>
+                  </div>
+                  <span class="pass-badge">1 index pass</span>
+                </div>
+                <ol class="scan-stages">
+                  <li class="scan-stage">
+                    <span class="scan-stage-number">01</span>
+                    <span
+                      ><strong>Adopt and validate the source</strong
+                      ><span
+                        >The WASM ABI hands the exact linear-memory allocation
+                        to <code>RecordStore</code>. Token-aware header scanning
+                        locates the schema and <code>DATA</code> section without
+                        matching markers inside strings or comments.</span
+                      ><code
+                        >initAdoptedWithLookup(source, schema_lookup)</code
+                      ></span
+                    >
+                  </li>
+                  <li class="scan-stage">
+                    <span class="scan-stage-number">02</span>
+                    <span
+                      ><strong>Walk to the next record</strong
+                      ><span
+                        ><code>nextRecord</code> advances until <code>#</code>,
+                        reads the decimal ID, checks <code>=</code>, and slices
+                        the type name.</span
+                      ><code>#37=IFCCARTESIANPOINT...</code></span
+                    >
+                  </li>
+                  <li class="scan-stage">
+                    <span class="scan-stage-number">03</span>
+                    <span
+                      ><strong>Find the record's semicolon</strong
+                      ><span
+                        >The cursor skips quoted strings, binary literals and
+                        comments. A semicolon ends the record only outside those
+                        regions; string directives and binary payloads are
+                        validated along the way.</span
+                      ><code>start = s, end = e</code></span
+                    >
+                  </li>
+                  <li class="scan-stage">
+                    <span class="scan-stage-number">04</span>
+                    <span
+                      ><strong>Append only the index fields</strong
+                      ><span
+                        >The store records <code>s</code>, Express ID 37, and
+                        the u16 schema type ID. A small type cache avoids
+                        repeating schema lookup for every occurrence of the same
+                        type spelling.</span
+                      ><code
+                        >{ start: s, id: 37, type: T_POINT_SCHEMA }</code
+                      ></span
+                    >
+                  </li>
+                  <li class="scan-stage">
+                    <span class="scan-stage-number">05</span>
+                    <span
+                      ><strong>Estimate capacity after real samples</strong
+                      ><span
+                        >After 4,096 records, average record length predicts the
+                        remaining count. The reservation is capped at 64 times
+                        the confirmed rows and recalibrated later.</span
+                      ><code
+                        >estimate = indexed + remaining_bytes /
+                        average_len</code
+                      ></span
+                    >
+                  </li>
+                  <li class="scan-stage">
+                    <span class="scan-stage-number">06</span>
+                    <span
+                      ><strong>Project once, then scan values on demand</strong
+                      ><span
+                        >Snapshot preparation sizes semantic storage from
+                        per-type counts and fills reverse indexes while
+                        projecting rows once. Geometry later scans point
+                        triples, triangle indices, or <code>#ref</code> digits
+                        only when needed.</span
+                      ><code>loadFromRecordStore(store)</code></span
+                    >
+                  </li>
+                </ol>
+                <p class="scan-result">
+                  <strong>What changed in PR #135?</strong> The projection now
+                  reuses maximum-ID and type-count metadata collected by
+                  <code>RecordStore</code>. That removed two complete scans over
+                  10.9 million rows in the measured 536 MiB model.
+                </p>
+              </article>
+            </div>
+
+            <div class="simd-lab">
+              <header class="simd-head">
+                <div>
+                  <div class="lab-label">SIMD microscope</div>
+                  <h4>Find a delimiter across 32 bytes at once.</h4>
+                  <p>
+                    The optimized eager tokenizer uses the same pattern for
+                    identifier runs and digit runs. This example starts at the
+                    <code>I</code> in <code>IFCCARTESIANPOINT</code>.
+                  </p>
+                </div>
+                <pre
+                  class="simd-code"
+                ><code>const chunk: @Vector(32, u8) = load(source + pos);
+const is_ident = is_digit | is_upper | is_lower |
+                 (chunk == '_') | (chunk == '-');
+const stop: @Vector(32, bool) = (is_ident == @splat(false));
+const stop_bits: u32 = @bitCast(stop);
+const first_stop = @ctz(stop_bits);</code></pre>
+              </header>
+
+              <div
+                class="simd-lanes-wrap"
+                aria-label="Thirty-two input bytes. The opening parenthesis at lane 17 is the first non-identifier byte."
+              >
+                <div class="simd-lanes">
+                  <span class="simd-lane valid"><b>I</b><small>00</small></span>
+                  <span class="simd-lane valid"><b>F</b><small>01</small></span>
+                  <span class="simd-lane valid"><b>C</b><small>02</small></span>
+                  <span class="simd-lane valid"><b>C</b><small>03</small></span>
+                  <span class="simd-lane valid"><b>A</b><small>04</small></span>
+                  <span class="simd-lane valid"><b>R</b><small>05</small></span>
+                  <span class="simd-lane valid"><b>T</b><small>06</small></span>
+                  <span class="simd-lane valid"><b>E</b><small>07</small></span>
+                  <span class="simd-lane valid"><b>S</b><small>08</small></span>
+                  <span class="simd-lane valid"><b>I</b><small>09</small></span>
+                  <span class="simd-lane valid"><b>A</b><small>10</small></span>
+                  <span class="simd-lane valid"><b>N</b><small>11</small></span>
+                  <span class="simd-lane valid"><b>P</b><small>12</small></span>
+                  <span class="simd-lane valid"><b>O</b><small>13</small></span>
+                  <span class="simd-lane valid"><b>I</b><small>14</small></span>
+                  <span class="simd-lane valid"><b>N</b><small>15</small></span>
+                  <span class="simd-lane valid"><b>T</b><small>16</small></span>
+                  <span class="simd-lane stop"><b>(</b><small>17</small></span>
+                  <span class="simd-lane"><b>(</b><small>18</small></span>
+                  <span class="simd-lane"><b>1</b><small>19</small></span>
+                  <span class="simd-lane"><b>.</b><small>20</small></span>
+                  <span class="simd-lane"><b>,</b><small>21</small></span>
+                  <span class="simd-lane"><b>1</b><small>22</small></span>
+                  <span class="simd-lane"><b>.</b><small>23</small></span>
+                  <span class="simd-lane"><b>,</b><small>24</small></span>
+                  <span class="simd-lane"><b>0</b><small>25</small></span>
+                  <span class="simd-lane"><b>.</b><small>26</small></span>
+                  <span class="simd-lane"><b>)</b><small>27</small></span>
+                  <span class="simd-lane"><b>)</b><small>28</small></span>
+                  <span class="simd-lane"><b>;</b><small>29</small></span>
+                  <span class="simd-lane"><b>·</b><small>30</small></span>
+                  <span class="simd-lane"><b>·</b><small>31</small></span>
+                </div>
+              </div>
+
+              <div class="lane-legend">
+                <span
+                  ><span class="lane-key"></span>accepted identifier byte</span
+                >
+                <span
+                  ><span class="lane-key stop"></span>first rejected byte</span
+                >
+                <span><code>·</code> shows a space</span>
+              </div>
+
+              <div class="simd-steps">
+                <div class="simd-step">
+                  <small>01 / load</small><strong>Read one 32-byte chunk</strong
+                  ><span
+                    >One vector load brings 32 adjacent source bytes into
+                    lanes.</span
+                  ><code>@Vector(32, u8)</code>
+                </div>
+                <div class="simd-step">
+                  <small>02 / compare</small
+                  ><strong>Classify every lane together</strong
+                  ><span
+                    >Range comparisons mark digits, uppercase letters, and
+                    lowercase letters. Equality adds underscore and
+                    hyphen.</span
+                  ><code>is_ident: @Vector(32, bool)</code>
+                </div>
+                <div class="simd-step">
+                  <small>03 / collapse</small
+                  ><strong>Turn stops into one bitset</strong
+                  ><span
+                    >The parser inverts the valid mask and bitcasts the 32
+                    booleans into one <code>u32</code>.</span
+                  ><code>stop_bits</code>
+                </div>
+                <div class="simd-step">
+                  <small>04 / advance</small
+                  ><strong>Locate the first stop</strong
+                  ><span
+                    >Count trailing zero bits. Lane 17 is the first rejected
+                    byte, so the token is the preceding 17-byte slice.</span
+                  ><code>@ctz(stop_bits) = 17</code>
+                </div>
+              </div>
+
+              <div class="scan-implementation-note">
+                <span
+                  >SIMD is selective. The eager count pass also compares 32
+                  bytes with <code>#</code> and jumps to the first matching
+                  lane. Short tails, strings, comments, and Debug builds use
+                  scalar loops. The compact RecordStore scan is scalar, and its
+                  one-pass design avoids work that the baseline WASM target
+                  cannot vectorize.</span
+                >
+              </div>
+            </div>
+
+            <div class="scan-source-links">
+              <a
+                href="https://github.com/aectooling/slopifc-public/blob/main/src/slopifc/parser/ifc_file.zig"
+                target="_blank"
+                rel="noreferrer"
+                >eager count and parse ↗</a
+              >
+              <a
+                href="https://github.com/aectooling/slopifc-public/blob/main/src/slopifc/parser/step_tokenizer.zig"
+                target="_blank"
+                rel="noreferrer"
+                >SIMD tokenizer ↗</a
+              >
+              <a
+                href="https://github.com/aectooling/slopifc-public/blob/main/src/slopifc/parser/record_store.zig"
+                target="_blank"
+                rel="noreferrer"
+                >compact index loop ↗</a
+              >
+              <a
+                href="https://github.com/aectooling/slopifc-public/blob/main/build.zig"
+                target="_blank"
+                rel="noreferrer"
+                >WASM target ↗</a
+              >
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="techniques">
+        <div class="shell">
+          <header class="section-header">
+            <div>
+              <span class="section-number">03 / techniques</span>
+              <h2>The mechanisms in the current source.</h2>
+            </div>
+            <p class="section-intro">
+              These cards describe implemented behavior. Their sizes and counts
+              are structural facts, not isolated speedup claims. Workload
+              timings and their limits appear in the evidence section.
+            </p>
+          </header>
+
+          <div class="filters" role="group" aria-label="Filter techniques">
+            <button
+              class="filter-button"
+              type="button"
+              aria-pressed="true"
+              data-filter="all"
+            >
+              all techniques
+            </button>
+            <button
+              class="filter-button"
+              type="button"
+              aria-pressed="false"
+              data-filter="work"
+            >
+              avoid work
+            </button>
+            <button
+              class="filter-button"
+              type="button"
+              aria-pressed="false"
+              data-filter="memory"
+            >
+              memory
+            </button>
+            <button
+              class="filter-button"
+              type="button"
+              aria-pressed="false"
+              data-filter="cpu"
+            >
+              CPU
+            </button>
+            <button
+              class="filter-button"
+              type="button"
+              aria-pressed="false"
+              data-filter="lookup"
+            >
+              lookup
+            </button>
+          </div>
+
+          <div class="tech-grid">
+            <article class="tech-card" data-tags="memory lookup work">
+              <div class="card-top">
+                <span class="card-index">01</span
+                ><span class="tag-row"
+                  ><span class="tag">memory</span
+                  ><span class="tag">lookup</span></span
+                >
+              </div>
+              <h3>Intern type names once</h3>
+              <p>
+                Repeated names such as <code>IFCWALL</code> share a canonical
+                first spelling and a u16 ID. Tiny tables use linear lookup;
+                larger tables use a case-insensitive hash index.
+              </p>
+              <div class="card-result">
+                <span class="result-number"
+                  >u16<span class="result-label"
+                    >stable file-local type IDs</span
+                  ></span
+                >
+                <a
+                  class="source-link"
+                  href="https://github.com/aectooling/slopifc-public/blob/main/src/slopifc/parser/type_interner.zig"
+                  target="_blank"
+                  rel="noreferrer"
+                  >source ↗</a
+                >
+              </div>
+            </article>
+
+            <article class="tech-card" data-tags="memory work">
+              <div class="card-top">
+                <span class="card-index">02</span
+                ><span class="tag-row"
+                  ><span class="tag">memory</span
+                  ><span class="tag">avoid work</span></span
+                >
+              </div>
+              <h3>Reserve before the lists grow</h3>
+              <p>
+                The eager path counts <code>#digits=</code> records and four hot
+                types before parsing. Hash maps, columns, and slabs reserve
+                near-final capacity instead of reallocating through repeated
+                doubling.
+              </p>
+              <div class="card-result">
+                <span class="result-number"
+                  >reserve<span class="result-label"
+                    >capacity before eager decoding</span
+                  ></span
+                >
+                <a
+                  class="source-link"
+                  href="https://github.com/aectooling/slopifc-public/blob/main/src/slopifc/parser/ifc_file.zig"
+                  target="_blank"
+                  rel="noreferrer"
+                  >source ↗</a
+                >
+              </div>
+            </article>
+
+            <article class="tech-card" data-tags="memory work lookup">
+              <div class="card-top">
+                <span class="card-index">03</span
+                ><span class="tag-row"
+                  ><span class="tag">memory</span
+                  ><span class="tag">lazy</span></span
+                >
+              </div>
+              <h3>Keep a compact source-backed index</h3>
+              <p>
+                The RecordStore owns the IFC bytes once. Per row it keeps record
+                starts, Express IDs, and schema type IDs. Values are decoded on
+                request; record scanning still checks boundaries and
+                string/binary payloads. Column payload excludes source bytes,
+                capacity, lookup tables, scratch and render output.
+              </p>
+              <div class="card-result">
+                <span class="result-number"
+                  >10 / 14 B<span class="result-label"
+                    >column payload per row; packed / full-width IDs</span
+                  ></span
+                >
+                <a
+                  class="source-link"
+                  href="https://github.com/aectooling/slopifc-public/blob/main/src/slopifc/parser/record_store.zig"
+                  target="_blank"
+                  rel="noreferrer"
+                  >source ↗</a
+                >
+              </div>
+            </article>
+
+            <article class="tech-card" data-tags="memory cpu">
+              <div class="card-top">
+                <span class="card-index">04</span
+                ><span class="tag-row"
+                  ><span class="tag">cache</span
+                  ><span class="tag">memory</span></span
+                >
+              </div>
+              <h3>Use columns and shared slabs</h3>
+              <p>
+                <code>ids</code>, <code>type_ids</code>,
+                <code>args_offsets</code>, and source slices live in separate
+                contiguous columns. Top-level arguments share one slab.
+                Sequential consumers read only the columns they need.
+              </p>
+              <div class="card-result">
+                <span class="result-number"
+                  >SoA<span class="result-label"
+                    >contiguous columns and shared argument slab</span
+                  ></span
+                >
+                <a
+                  class="source-link"
+                  href="https://github.com/aectooling/slopifc-public/blob/main/src/slopifc/parser/ifc_file.zig"
+                  target="_blank"
+                  rel="noreferrer"
+                  >source ↗</a
+                >
+              </div>
+            </article>
+
+            <article class="tech-card" data-tags="work memory cpu">
+              <div class="card-top">
+                <span class="card-index">05</span
+                ><span class="tag-row"
+                  ><span class="tag">hot path</span
+                  ><span class="tag">avoid work</span></span
+                >
+              </div>
+              <h3>Decode the four dominant mesh shapes directly</h3>
+              <p>
+                Points, polyloops, faces, and outer bounds write straight into
+                typed columns. Their generic <code>Argument</code> lists stay
+                empty. A shape that does not fit the typed decoder rewinds and
+                uses the general parser.
+              </p>
+              <div class="card-result">
+                <span class="result-number"
+                  >4 types<span class="result-label"
+                    >point, face, outer bound, polyloop</span
+                  ></span
+                >
+                <a
+                  class="source-link"
+                  href="https://github.com/aectooling/slopifc-public/blob/main/src/slopifc/parser/ifc_file.zig"
+                  target="_blank"
+                  rel="noreferrer"
+                  >source ↗</a
+                >
+              </div>
+            </article>
+
+            <article class="tech-card" data-tags="cpu">
+              <div class="card-top">
+                <span class="card-index">06</span
+                ><span class="tag-row"
+                  ><span class="tag">SIMD</span
+                  ><span class="tag">CPU</span></span
+                >
+              </div>
+              <h3>Scan 32 bytes at a time</h3>
+              <p>
+                Release builds use <code>@Vector(32, u8)</code> comparisons for
+                identifier and digit runs, then <code>@ctz</code> finds the
+                first delimiter. Debug uses scalar loops. Target code generation
+                determines the actual instructions; baseline WASM does not
+                explicitly enable SIMD.
+              </p>
+              <div class="card-result">
+                <span class="result-number"
+                  >32 B<span class="result-label"
+                    >per identifier/digit vector scan</span
+                  ></span
+                >
+                <a
+                  class="source-link"
+                  href="https://github.com/aectooling/slopifc-public/blob/main/src/slopifc/parser/step_tokenizer.zig"
+                  target="_blank"
+                  rel="noreferrer"
+                  >source ↗</a
+                >
+              </div>
+            </article>
+
+            <article class="tech-card" data-tags="cpu work">
+              <div class="card-top">
+                <span class="card-index">07</span
+                ><span class="tag-row"
+                  ><span class="tag">CPU</span
+                  ><span class="tag">hot loop</span></span
+                >
+              </div>
+              <h3>Fold decimal digits by hand</h3>
+              <p>
+                References and integers already arrive as validated ASCII runs.
+                Small checked loops multiply by ten and add the next digit
+                without the general radix machinery of a formatting parser.
+              </p>
+              <div class="card-result">
+                <span class="result-number"
+                  >checked<span class="result-label"
+                    >u64 references and i64 integer arguments</span
+                  ></span
+                >
+                <a
+                  class="source-link"
+                  href="https://github.com/aectooling/slopifc-public/blob/main/src/slopifc/parser/step_tokenizer.zig"
+                  target="_blank"
+                  rel="noreferrer"
+                  >source ↗</a
+                >
+              </div>
+            </article>
+
+            <article class="tech-card" data-tags="memory work lookup">
+              <div class="card-top">
+                <span class="card-index">08</span
+                ><span class="tag-row"
+                  ><span class="tag">zero copy</span
+                  ><span class="tag">memory</span></span
+                >
+              </div>
+              <h3>Borrow ordinary strings and GUIDs</h3>
+              <p>
+                A string without STEP escapes becomes a slice into the source
+                buffer. GUID hash keys borrow the same storage. The parser
+                allocates only when it must decode doubled quotes or controlled
+                characters.
+              </p>
+              <div class="card-result">
+                <span class="result-number"
+                  >0 copies<span class="result-label"
+                    >for borrowed unescaped string payloads</span
+                  ></span
+                >
+                <a
+                  class="source-link"
+                  href="https://github.com/aectooling/slopifc-public/blob/main/src/slopifc/parser/entity_instance.zig"
+                  target="_blank"
+                  rel="noreferrer"
+                  >source ↗</a
+                >
+              </div>
+            </article>
+
+            <article class="tech-card" data-tags="memory work">
+              <div class="card-top">
+                <span class="card-index">09</span
+                ><span class="tag-row"
+                  ><span class="tag">arena</span
+                  ><span class="tag">reuse</span></span
+                >
+              </div>
+              <h3>Reuse one nested-argument scratch list</h3>
+              <p>
+                Nested aggregates and typed wrappers borrow a single scratch
+                buffer on <code>IfcFile</code>. Finished slices move into an
+                arena, and teardown frees that arena wholesale.
+              </p>
+              <div class="card-result">
+                <span class="result-number"
+                  >1 scratch<span class="result-label"
+                    >reused for nested argument parsing</span
+                  ></span
+                >
+                <a
+                  class="source-link"
+                  href="https://github.com/aectooling/slopifc-public/blob/main/src/slopifc/parser/entity_instance.zig"
+                  target="_blank"
+                  rel="noreferrer"
+                  >source ↗</a
+                >
+              </div>
+            </article>
+
+            <article class="tech-card" data-tags="work memory cpu">
+              <div class="card-top">
+                <span class="card-index">10</span
+                ><span class="tag-row"
+                  ><span class="tag">stream</span
+                  ><span class="tag">geometry</span></span
+                >
+              </div>
+              <h3>Stream dense topology from text</h3>
+              <p>
+                Geometry iterators scan reference lists, point triples, and
+                triangle indices directly from a record. They skip general
+                attribute splitting and never build nested value nodes.
+              </p>
+              <div class="card-result">
+                <span class="result-number"
+                  >0 nodes<span class="result-label"
+                    >for streamed topology values</span
+                  ></span
+                >
+                <a
+                  class="source-link"
+                  href="https://github.com/aectooling/slopifc-public/blob/main/src/slopifc/parser/entity_cursor.zig"
+                  target="_blank"
+                  rel="noreferrer"
+                  >source ↗</a
+                >
+              </div>
+            </article>
+
+            <article class="tech-card" data-tags="work memory">
+              <div class="card-top">
+                <span class="card-index">11</span
+                ><span class="tag-row"
+                  ><span class="tag">lazy</span
+                  ><span class="tag">cache</span></span
+                >
+              </div>
+              <h3>Materialize only on demand</h3>
+              <p>
+                Serializers that need a generic argument view can request one
+                for a typed row. The result is built once in the arena and
+                cached. Direct typed geometry accessors avoid this
+                materialization.
+              </p>
+              <div class="card-result">
+                <span class="result-number"
+                  >once<span class="result-label"
+                    >per materialized typed row</span
+                  ></span
+                >
+                <a
+                  class="source-link"
+                  href="https://github.com/aectooling/slopifc-public/blob/main/src/slopifc/parser/ifc_file.zig"
+                  target="_blank"
+                  rel="noreferrer"
+                  >source ↗</a
+                >
+              </div>
+            </article>
+
+            <article class="tech-card" data-tags="lookup memory">
+              <div class="card-top">
+                <span class="card-index">12</span
+                ><span class="tag-row"
+                  ><span class="tag">lookup</span
+                  ><span class="tag">adaptive</span></span
+                >
+              </div>
+              <h3>Use dense IDs when the file permits</h3>
+              <p>
+                Ordinary eager parses and compact snapshot projection use
+                four-byte direct row tables when Express IDs are dense. Sparse
+                files keep hash fallbacks, and an out-of-range ID can fall back
+                without invalidating the dense table.
+              </p>
+              <div class="card-result">
+                <span class="result-number"
+                  >4 B<span class="result-label"
+                    >per dense ID lookup slot</span
+                  ></span
+                >
+                <a
+                  class="source-link"
+                  href="https://github.com/aectooling/slopifc-public/blob/main/src/slopifc/parser/ifc_file.zig"
+                  target="_blank"
+                  rel="noreferrer"
+                  >source ↗</a
+                >
+              </div>
+            </article>
+
+            <article class="tech-card" data-tags="work memory lookup">
+              <div class="card-top">
+                <span class="card-index">13</span
+                ><span class="tag-row"
+                  ><span class="tag">one pass</span
+                  ><span class="tag">WASM</span></span
+                >
+              </div>
+              <h3>Project semantic rows once</h3>
+              <p>
+                <code>RecordStore</code> retains its maximum Express ID, present
+                type IDs, and per-type counts. Snapshot preparation uses that
+                metadata to size semantic columns and build topology lookups
+                while it projects rows in one pass.
+              </p>
+              <div class="card-result">
+                <span class="result-number"
+                  >1 pass<span class="result-label"
+                    >semantic projection during geometry preparation</span
+                  ></span
+                >
+                <a
+                  class="source-link"
+                  href="https://github.com/aectooling/slopifc-public/blob/main/src/slopifc/parser/ifc_file.zig"
+                  target="_blank"
+                  rel="noreferrer"
+                  >source ↗</a
+                >
+              </div>
+            </article>
+
+            <article class="tech-card" data-tags="work lookup cpu">
+              <div class="card-top">
+                <span class="card-index">14</span
+                ><span class="tag-row"
+                  ><span class="tag">type index</span
+                  ><span class="tag">cache</span></span
+                >
+              </div>
+              <h3>Keep repeated type work out of entity loops</h3>
+              <p>
+                <code>byType</code> stores entity rows, so callers skip a second
+                ID lookup. Unit and relationship searches use that index, and
+                generated schemas cache the product-export decision once per
+                interned type.
+              </p>
+              <div class="card-result">
+                <span class="result-number"
+                  >per type<span class="result-label"
+                    >index and schema decisions reused</span
+                  ></span
+                >
+                <a
+                  class="source-link"
+                  href="https://github.com/aectooling/slopifc-public/blob/main/src/slopifc/geom/scope.zig"
+                  target="_blank"
+                  rel="noreferrer"
+                  >source ↗</a
+                >
+              </div>
+            </article>
+
+            <article class="tech-card" data-tags="work memory cpu">
+              <div class="card-top">
+                <span class="card-index">15</span
+                ><span class="tag-row"
+                  ><span class="tag">OBJ</span
+                  ><span class="tag">dedupe</span></span
+                >
+              </div>
+              <h3>Reuse exact flat normals in OBJ output</h3>
+              <p>
+                OBJ export interns exact face normals across triangles and
+                objects. The cache resets after 262,144 entries to bound
+                retained keys, while emitted indices remain valid for the whole
+                file.
+              </p>
+              <div class="card-result">
+                <span class="result-number"
+                  >262,144<span class="result-label"
+                    >maximum cached OBJ normal keys</span
+                  ></span
+                >
+                <a
+                  class="source-link"
+                  href="https://github.com/aectooling/slopifc-public/blob/main/src/slopifc/serializers/obj_serializer.zig"
+                  target="_blank"
+                  rel="noreferrer"
+                  >source ↗</a
+                >
+              </div>
+            </article>
+            <article class="tech-card" data-tags="work cpu">
+              <div class="card-top">
+                <span class="card-index">16</span
+                ><span class="tag-row"
+                  ><span class="tag">implemented</span></span
+                >
+              </div>
+              <h3>Forward-only aggregate decoding</h3>
+              <p>
+                Large and nested values use a token stream and an explicit
+                stack, avoiding a fresh source scan for every child. Small flat
+                values retain a bounded fast path.
+              </p>
+              <div class="card-result">
+                <span class="result-number"
+                  >linear<span class="result-label"
+                    >traversal of a selected aggregate</span
+                  ></span
+                ><a
+                  class="source-link"
+                  href="https://github.com/aectooling/slopifc-public/blob/main/packages/wasm/src/core/decode-value.ts"
+                  target="_blank"
+                  rel="noreferrer"
+                  >source ↗</a
+                >
+              </div>
+            </article>
+            <article class="tech-card" data-tags="lookup work">
+              <div class="card-top">
+                <span class="card-index">17</span
+                ><span class="tag-row"
+                  ><span class="tag">implemented</span></span
+                >
+              </div>
+              <h3>Cache indexed selections</h3>
+              <p>
+                Repeated selection.at(i) calls fill a row-index cache
+                incrementally. Iteration keeps its own forward scan and does not
+                require the indexed cache.
+              </p>
+              <div class="card-result">
+                <span class="result-number"
+                  >reuse<span class="result-label"
+                    >previously discovered selection rows</span
+                  ></span
+                ><a
+                  class="source-link"
+                  href="https://github.com/aectooling/slopifc-public/blob/main/packages/wasm/src/core/entities.ts"
+                  target="_blank"
+                  rel="noreferrer"
+                  >source ↗</a
+                >
+              </div>
+            </article>
+            <article class="tech-card" data-tags="work memory">
+              <div class="card-top">
+                <span class="card-index">18</span
+                ><span class="tag-row"
+                  ><span class="tag">implemented</span></span
+                >
+              </div>
+              <h3>Keep semantic queries lazy</h3>
+              <p>
+                The worker session retains the model and relationship index. An
+                element-data cache and in-flight request reuse avoid eagerly
+                decoding every property set.
+              </p>
+              <div class="card-result">
+                <span class="result-number"
+                  >on demand<span class="result-label"
+                    >properties, quantities and semantic materials</span
+                  ></span
+                ><a
+                  class="source-link"
+                  href="https://github.com/aectooling/slopifc-public/blob/main/packages/wasm/src/snapshot/session.ts"
+                  target="_blank"
+                  rel="noreferrer"
+                  >source ↗</a
+                >
+              </div>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <section class="section dark" id="evidence">
+        <div class="shell">
+          <header class="section-header">
+            <div>
+              <span class="section-number">04 / evidence</span>
+              <h2>What the measurements actually say.</h2>
+            </div>
+            <p class="section-intro">
+              The latest preserved CLI control is dated 26 September 2026. It
+              measures native parse and OBJ subprocesses, with source and binary
+              identity recorded. These are workload references, not a new
+              speedup claim.
+            </p>
+          </header>
+          <div class="profile-grid">
+            <article class="profile-card recent">
+              <h3>Native CLI · fixed control</h3>
+              <p>
+                Apple M4 Max, macOS arm64, Zig 0.16.0 ReleaseFast, commit
+                <code>73b14450</code> (geometry failure fixes subsequently
+                merged). Seven measured runs after one warmup per case; four OBJ
+                workers. Input sizes use MiB; RSS uses decimal MB.
+              </p>
+              <div
+                class="memory-table-wrap"
+                role="region"
+                aria-label="CLI benchmark table"
+                tabindex="0"
+              >
+                <table class="benchmark-table">
+                  <caption>
+                    Median subprocess wall time, observed first-output upper
+                    bound, and separate peak RSS
+                  </caption>
+                  <thead>
+                    <tr>
+                      <th scope="col">Workload / fixture</th>
+                      <th scope="col">Input MiB</th>
+                      <th scope="col">Wall ms</th>
+                      <th scope="col">First output ms</th>
+                      <th scope="col">RSS MB</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <th scope="row">PARSE · model_190.ifc</th>
+                      <td>0.55</td>
+                      <td>4.896</td>
+                      <td>—</td>
+                      <td>6.96</td>
+                    </tr>
+                    <tr>
+                      <th scope="row">PARSE · model_20.ifc</th>
+                      <td>12.09</td>
+                      <td>42.737</td>
+                      <td>—</td>
+                      <td>73.09</td>
+                    </tr>
+                    <tr>
+                      <th scope="row">PARSE · model_1_arc.ifc</th>
+                      <td>178.38</td>
+                      <td>583.487</td>
+                      <td>—</td>
+                      <td>725.35</td>
+                    </tr>
+                    <tr>
+                      <th scope="row">OBJ · model_190.ifc</th>
+                      <td>0.55</td>
+                      <td>6.843</td>
+                      <td>6.778</td>
+                      <td>10.04</td>
+                    </tr>
+                    <tr>
+                      <th scope="row">OBJ · model_109.ifc</th>
+                      <td>16.82</td>
+                      <td>119.173</td>
+                      <td>75.570</td>
+                      <td>171.31</td>
+                    </tr>
+                    <tr>
+                      <th scope="row">OBJ · model_93.ifc</th>
+                      <td>48.30</td>
+                      <td>402.402</td>
+                      <td>216.377</td>
+                      <td>450.92</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <p>
+                <a href="https://github.com/aectooling/slopifc-public/blob/main/bench/review/2026-09-26/geometry-fixes-control.json"
+                  >Raw data and provenance: git history at 36f882c</a
+                >
+                ·
+                <a href="../bench/review/2026-09-26/README.md"
+                  >Baseline, controls and reproduction</a
+                >
+                · <a href="benchmarks.md">All benchmark suites</a>
+              </p>
+            </article>
+            <article class="profile-card">
+              <h3>What changed since the early profiles</h3>
+              <p>
+                The implementation now includes forward aggregate decoding,
+                cached selections, hashed type interning, indexed native type
+                queries, Python attribute-name reuse, convex profile fans, and
+                render-first semantic sessions.
+              </p>
+              <ul class="caveat-list">
+                <li>
+                  <a
+                    href="../bench/review/2026-09-05/aggregate-review-fixes/README.md"
+                    >Aggregate controls: large lists, small values and nested
+                    cases</a
+                  >
+                </li>
+                <li>
+                  <a href="../bench/review/2026-09-05-convex-profile/README.md"
+                    >Convex-profile preparation: measured fixtures and parity
+                    limits</a
+                  >
+                </li>
+                <li>
+                  <a href="../bench/review/2026-09-21/lazy-semantic/README.md"
+                    >Lazy sessions: render preparation and selected-element
+                    workloads</a
+                  >
+                </li>
+                <li>
+                  <a href="performance-roadmap.md"
+                    >Roadmap: completed items and remaining memory/diagnostic
+                    work</a
+                  >
+                </li>
+              </ul>
+            </article>
+            <aside class="caveat-card">
+              <h3>Read the numbers with their boundaries</h3>
+              <ul class="caveat-list">
+                <li>
+                  CLI wall time includes startup, input reads, parsing, export
+                  writes and cleanup. In-process Python/WASM probes use
+                  different boundaries.
+                </li>
+                <li>
+                  First output means a nonempty OBJ file observed with 1 ms
+                  polling, including writer buffering. It is an upper bound, not
+                  first mesh or browser paint.
+                </li>
+                <li>
+                  RSS comes from a separate run. Seven samples on one machine do
+                  not establish a cross-platform improvement or the cost of an
+                  individual optimization.
+                </li>
+                <li>
+                  The historical 8.01× IfcOpenShell ratio used 258
+                  external-corpus files and an earlier build. It is not a
+                  measurement of the current 224-file sample corpus.
+                </li>
+                <li>
+                  Matched schema/entity and OBJ object/vertex/face counts check
+                  repeatability; they do not certify every coordinate or all IFC
+                  geometry.
+                </li>
+              </ul>
+            </aside>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="source-tour">
+        <div class="shell">
+          <header class="section-header">
+            <div>
+              <span class="section-number">05 / source tour</span>
+              <h2>Read the implementation in this order.</h2>
+            </div>
+            <p class="section-intro">
+              These entry points connect parsing to geometry and host bindings.
+              Source links are pinned to the reviewed revision and omit fragile
+              line numbers.
+            </p>
+          </header>
+
+          <div class="source-tour">
+            <a
+              class="source-stop"
+              href="https://github.com/aectooling/slopifc-public/blob/main/src/slopifc/parser/parser.zig"
+              target="_blank"
+              rel="noreferrer"
+            >
+              <span class="source-stop-number">01</span>
+              <span
+                ><code>parser.zig</code>
+                <p>
+                  Start at the owned file buffer. The native entry point reads
+                  without a size cap and hands ownership to
+                  <code>IfcFile</code>.
+                </p></span
+              >
+            </a>
+            <a
+              class="source-stop"
+              href="https://github.com/aectooling/slopifc-public/blob/main/src/slopifc/parser/record_store.zig"
+              target="_blank"
+              rel="noreferrer"
+            >
+              <span class="source-stop-number">02</span>
+              <span
+                ><code>record_store.zig</code>
+                <p>
+                  Inspect the compact record index, token-aware header scan,
+                  type memoization, adaptive reservation, packed Express IDs and
+                  per-type counts.
+                </p></span
+              >
+            </a>
+            <a
+              class="source-stop"
+              href="https://github.com/aectooling/slopifc-public/blob/main/src/slopifc/parser/ifc_file.zig"
+              target="_blank"
+              rel="noreferrer"
+            >
+              <span class="source-stop-number">03</span>
+              <span
+                ><code>ifc_file.zig</code>
+                <p>
+                  Follow the SoA layout, dense ID rows, one-pass semantic
+                  projection, typed columns, and on-demand materialization
+                  cache.
+                </p></span
+              >
+            </a>
+            <a
+              class="source-stop"
+              href="https://github.com/aectooling/slopifc-public/blob/main/src/slopifc/parser/step_tokenizer.zig"
+              target="_blank"
+              rel="noreferrer"
+            >
+              <span class="source-stop-number">04</span>
+              <span
+                ><code>step_tokenizer.zig</code>
+                <p>
+                  Compare the scalar and 32-byte SIMD scanners, then inspect the
+                  manual checked decimal loops.
+                </p></span
+              >
+            </a>
+            <a
+              class="source-stop"
+              href="https://github.com/aectooling/slopifc-public/blob/main/src/slopifc/parser/entity_instance.zig"
+              target="_blank"
+              rel="noreferrer"
+            >
+              <span class="source-stop-number">05</span>
+              <span
+                ><code>entity_instance.zig</code>
+                <p>
+                  Look at the inline scalar argument cases, the shared nested
+                  scratch list, and the no-unescape string branch.
+                </p></span
+              >
+            </a>
+            <a
+              class="source-stop"
+              href="https://github.com/aectooling/slopifc-public/blob/main/src/slopifc/parser/entity_cursor.zig"
+              target="_blank"
+              rel="noreferrer"
+            >
+              <span class="source-stop-number">06</span>
+              <span
+                ><code>entity_cursor.zig</code>
+                <p>
+                  Finish with the allocation-free value accessors and direct
+                  topology iterators used during geometry preparation.
+                </p></span
+              >
+            </a>
+            <a
+              class="source-stop"
+              href="https://github.com/aectooling/slopifc-public/blob/main/src/slopifc/geom/prepared_geometry.zig"
+              target="_blank"
+              rel="noreferrer"
+              ><span class="source-stop-number">07</span
+              ><span
+                ><code>prepared_geometry.zig</code>
+                <p>
+                  The shared render builder supplies native and WASM adapters;
+                  Python and .NET wrap copied owned buffers.
+                </p></span
+              ></a
+            >
+            <a
+              class="source-stop"
+              href="https://github.com/aectooling/slopifc-public/blob/main/packages/wasm/src/snapshot/session.ts"
+              target="_blank"
+              rel="noreferrer"
+              ><span class="source-stop-number">08</span
+              ><span
+                ><code>snapshot/session.ts</code>
+                <p>
+                  Follow retained worker sessions, lazy element requests, cache
+                  accounting and disposal.
+                </p></span
+              ></a
+            >
+          </div>
+        </div>
+      </section>
+
+      <section class="takeaway">
+        <div class="shell takeaway-inner">
+          <div>
+            <h2>Speed here is mostly restraint.</h2>
+            <p>
+              One owned byte buffer. Small numeric indexes. Flat storage. Direct
+              loops for dominant shapes. General object construction only when a
+              consumer needs it. The CPU tricks help, but the missing
+              allocations do most of the explaining.
+            </p>
+          </div>
+          <a
+            class="button"
+            href="https://github.com/aectooling/slopifc-public"
+            target="_blank"
+            rel="noreferrer"
+            >Browse slopifc <span aria-hidden="true">↗</span></a
+          >
+        </div>
+      </section>
+    </main>
+
+    <footer class="page-footer">
+      <div class="shell footer-inner">
+        <p>
+          Source reviewed <time datetime="2026-10-04">4 October 2026</time> at
+          <a
+            href="https://github.com/aectooling/slopifc-public/commit/89900fc256dc60a7353210e35b675eb925eb5e61"
+            >89900fc2</a
+          >. Measurements retain their own dates and revisions.
+        </p>
+        <p>
+          <a href="internals.md">Implementation guide</a> ·
+          <a href="benchmarks.md">Benchmark methods</a> ·
+          <a href="performance-roadmap.md">Roadmap status</a>
+        </p>
+      </div>
+    </footer>
+
+    <noscript>
+      <style>
+        .path-switcher {
+          grid-template-columns: 1fr;
+        }
+        .path-tabs,
+        .filters {
+          display: none;
+        }
+      </style>
+    </noscript>
+
+    <script>
+      const pathTabs = [...document.querySelectorAll(".path-tab")];
+      const renderPath = (selectedTab) => {
+        pathTabs.forEach((tab) => {
+          const selected = tab === selectedTab;
+          tab.setAttribute("aria-selected", String(selected));
+          tab.tabIndex = selected ? 0 : -1;
+          document.getElementById(tab.getAttribute("aria-controls")).hidden =
+            !selected;
+        });
+      };
+      pathTabs.forEach((tab, index) => {
+        tab.addEventListener("click", () => renderPath(tab));
+        tab.addEventListener("keydown", (event) => {
+          let next;
+          if (event.key === "ArrowRight") next = (index + 1) % pathTabs.length;
+          else if (event.key === "ArrowLeft")
+            next = (index + pathTabs.length - 1) % pathTabs.length;
+          else if (event.key === "Home") next = 0;
+          else if (event.key === "End") next = pathTabs.length - 1;
+          else return;
+          event.preventDefault();
+          renderPath(pathTabs[next]);
+          pathTabs[next].focus();
+        });
+      });
+      renderPath(pathTabs[0]);
+
+      document.querySelectorAll(".filter-button").forEach((button) => {
+        button.addEventListener("click", () => {
+          const filter = button.dataset.filter;
+          document.querySelectorAll(".filter-button").forEach((item) => {
+            item.setAttribute("aria-pressed", String(item === button));
+          });
+          document.querySelectorAll(".tech-card").forEach((card) => {
+            card.hidden =
+              filter !== "all" &&
+              !card.dataset.tags.split(" ").includes(filter);
+          });
+          updateProgress();
+        });
+      });
+
+      const progress = document.querySelector(".scroll-progress");
+      const updateProgress = () => {
+        const max = document.documentElement.scrollHeight - window.innerHeight;
+        progress.style.width = `${max > 0 ? (window.scrollY / max) * 100 : 0}%`;
+      };
+      updateProgress();
+      window.addEventListener("scroll", updateProgress, { passive: true });
+      window.addEventListener("resize", updateProgress);
+    </script>
+  </body>
+</html>

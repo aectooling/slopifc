@@ -1,0 +1,1287 @@
+import { IfcError, namedEditError } from '../errors.js'
+import { editEntityId, type EditValue } from '../abi/edit-values.js'
+import { copyMutationOptions, type IfcMutationOptions } from './named-editor.js'
+import type { IfcPlacementFrame, IfcPoint3 } from './coordinates.js'
+
+type ID = bigint | number
+type XY = readonly [number, number]
+type RGBA = readonly [number, number, number, number]
+export interface IfcWallInput {
+  storeyId: ID
+  start: XY
+  end: XY
+  baseZ: number
+  thickness: number
+  height: number
+  justification?: 'center' | 'left' | 'right'
+  name: string
+  bodyRgba?: RGBA
+  ownerHistory?: ID
+  randomBytes?: Uint8Array
+}
+export interface IfcHostedWindowInput {
+  wallId: ID
+  offsetAlongWall: number
+  sillHeight: number
+  width: number
+  height: number
+  frameWidth: number
+  frameDepth: number
+  name: string
+  frameRgba?: RGBA
+  glassRgba?: RGBA
+  randomBytes?: Uint8Array
+}
+export type IfcWallUpdate = { wallId: ID } & Partial<
+  Pick<IfcWallInput, 'start' | 'end' | 'baseZ' | 'thickness' | 'height'>
+>
+export type IfcHostedWindowUpdate = { windowId: ID } & Partial<
+  Pick<IfcHostedWindowInput, 'offsetAlongWall' | 'sillHeight' | 'width' | 'height'>
+>
+export interface IfcBimResult {
+  revision: bigint
+  wallId: bigint
+  openingId?: bigint
+  windowId?: bigint
+}
+export interface IfcAuthoringContext {
+  revision: bigint
+  containerId: bigint
+  project: bigint
+  modelContext: bigint
+  bodyContext: bigint
+  axisContext?: bigint
+  placement?: bigint
+  world: IfcPlacementFrame
+  metresPerUnit: number
+  ownerHistory?: bigint
+}
+export interface IfcRecognizedWall {
+  revision: bigint
+  length: number
+  thickness: number
+  height: number
+  startLocal: XY
+  endLocal: XY
+  baseZ: number
+  storeyId: bigint
+  localOrigin: IfcPoint3
+  xDir: IfcPoint3
+  openingIds: bigint[]
+  sharedRepresentation: boolean
+  sharedPlacement: boolean
+}
+export interface IfcRecognizedWindow {
+  revision: bigint
+  windowId: bigint
+  openingId: bigint
+  wallId: bigint
+  offsetAlongWall: number
+  sillHeight: number
+  width: number
+  height: number
+  sharedRepresentation: boolean
+  sharedPlacement: boolean
+}
+export interface IfcGridAxisInput {
+  tag: string
+  start: XY
+  end: XY
+}
+export interface IfcGridAxisUpdate extends IfcGridAxisInput {
+  axisId?: ID
+}
+export interface IfcRecognizedGridAxis {
+  axisId: bigint
+  tag: string | undefined
+  start: XY
+  end: XY
+}
+export interface IfcSingleId {
+  revision: bigint
+  id: bigint
+}
+export interface IfcGridIds {
+  revision: bigint
+  gridId: bigint
+  uAxisIds: bigint[]
+  vAxisIds: bigint[]
+}
+export interface IfcDoorIds {
+  revision: bigint
+  wallId: bigint
+  openingId: bigint
+  doorId: bigint
+}
+export interface IfcCurtainWallIds {
+  revision: bigint
+  curtainWallId: bigint
+  memberIds: bigint[]
+  plateIds: bigint[]
+}
+export interface IfcStoreyInput {
+  buildingId: ID
+  name: string
+  elevation: number
+  ownerHistory?: ID
+  randomBytes?: Uint8Array
+}
+export interface IfcStoreyUpdate {
+  storeyId: ID
+  elevation?: number
+  name?: string
+}
+export interface IfcGridInput {
+  containerId: ID
+  name: string
+  elevation?: number
+  uAxes: readonly IfcGridAxisInput[]
+  vAxes: readonly IfcGridAxisInput[]
+  ownerHistory?: ID
+  randomBytes?: Uint8Array
+}
+export interface IfcGridUpdate {
+  gridId: ID
+  name?: string
+  elevation?: number
+  uAxes?: readonly IfcGridAxisUpdate[]
+  vAxes?: readonly IfcGridAxisUpdate[]
+}
+export interface IfcSlabInput {
+  storeyId: ID
+  outline: readonly XY[]
+  voids?: readonly (readonly XY[])[]
+  baseZ: number
+  thickness: number
+  predefinedType?: 'FLOOR' | 'ROOF' | 'LANDING' | 'BASESLAB' | 'NOTDEFINED'
+  name: string
+  bodyRgba?: RGBA
+  ownerHistory?: ID
+  randomBytes?: Uint8Array
+}
+export interface IfcSlabUpdate {
+  slabId: ID
+  outline?: readonly XY[]
+  voids?: readonly (readonly XY[])[]
+  baseZ?: number
+  thickness?: number
+  name?: string
+}
+export interface IfcSlabVoidInput {
+  slabId: ID
+  voidRing: readonly XY[]
+}
+export interface IfcHostedDoorInput {
+  wallId: ID
+  offsetAlongWall: number
+  sillHeight?: number
+  width: number
+  height: number
+  frameWidth: number
+  frameDepth: number
+  name: string
+  frameRgba?: RGBA
+  panelRgba?: RGBA
+  randomBytes?: Uint8Array
+}
+export interface IfcHostedDoorUpdate {
+  doorId: ID
+  offsetAlongWall?: number
+  sillHeight?: number
+  width?: number
+  height?: number
+}
+export interface IfcSpaceInput {
+  storeyId: ID
+  outline: readonly XY[]
+  baseZ?: number
+  height: number
+  name: string
+  longName?: string
+  bodyRgba?: RGBA
+  ownerHistory?: ID
+  randomBytes?: Uint8Array
+}
+export interface IfcSpaceUpdate {
+  spaceId: ID
+  outline?: readonly XY[]
+  baseZ?: number
+  height?: number
+  name?: string
+  longName?: string
+}
+export interface IfcRoofInput {
+  storeyId: ID
+  outline: readonly XY[]
+  eaveZ: number
+  thickness: number
+  pitchRadians?: number
+  slopeDirection?: XY
+  name: string
+  bodyRgba?: RGBA
+  ownerHistory?: ID
+  randomBytes?: Uint8Array
+}
+export interface IfcRoofUpdate {
+  roofId: ID
+  outline?: readonly XY[]
+  eaveZ?: number
+  thickness?: number
+  pitchRadians?: number
+  slopeDirection?: XY
+  name?: string
+}
+export interface IfcCurtainWallInput {
+  storeyId: ID
+  start: XY
+  end: XY
+  baseZ: number
+  height: number
+  columns: number
+  rows: number
+  mullionWidth: number
+  mullionDepth: number
+  transomHeight: number
+  panelThickness: number
+  name: string
+  frameRgba?: RGBA
+  glassRgba?: RGBA
+  ownerHistory?: ID
+  randomBytes?: Uint8Array
+}
+export interface IfcCurtainWallUpdate {
+  curtainWallId: ID
+  start?: XY
+  end?: XY
+  baseZ?: number
+  height?: number
+  columns?: number
+  rows?: number
+  mullionWidth?: number
+  mullionDepth?: number
+  transomHeight?: number
+  panelThickness?: number
+  name?: string
+  randomBytes?: Uint8Array
+}
+export interface IfcRecognizedStorey {
+  revision: bigint
+  storeyId: bigint
+  buildingId: bigint
+  name: string | undefined
+  elevation: number
+  sharedPlacement: boolean
+}
+export interface IfcRecognizedGrid {
+  revision: bigint
+  gridId: bigint
+  containerId: bigint
+  name: string | undefined
+  elevation: number
+  uAxes: IfcRecognizedGridAxis[]
+  vAxes: IfcRecognizedGridAxis[]
+  sharedPlacement: boolean
+}
+export interface IfcRecognizedSlab {
+  revision: bigint
+  slabId: bigint
+  storeyId: bigint
+  baseZ: number
+  thickness: number
+  outline: readonly XY[]
+  voids: readonly (readonly XY[])[]
+  sharedRepresentation: boolean
+  sharedPlacement: boolean
+}
+export interface IfcRecognizedDoor {
+  revision: bigint
+  doorId: bigint
+  openingId: bigint
+  wallId: bigint
+  offsetAlongWall: number
+  sillHeight: number
+  width: number
+  height: number
+  sharedRepresentation: boolean
+  sharedPlacement: boolean
+}
+export interface IfcRecognizedSpace {
+  revision: bigint
+  spaceId: bigint
+  storeyId: bigint
+  name: string | undefined
+  longName: string | undefined
+  baseZ: number
+  height: number
+  outline: readonly XY[]
+  sharedRepresentation: boolean
+  sharedPlacement: boolean
+}
+export interface IfcRecognizedRoof {
+  revision: bigint
+  roofId: bigint
+  storeyId: bigint
+  eaveZ: number
+  thickness: number
+  pitchRadians: number
+  slopeDirection: XY
+  outline: readonly XY[]
+  sharedRepresentation: boolean
+  sharedPlacement: boolean
+}
+export interface IfcRecognizedCurtainWall {
+  revision: bigint
+  curtainWallId: bigint
+  storeyId: bigint
+  startLocal: XY
+  endLocal: XY
+  baseZ: number
+  length: number
+  height: number
+  columns: number
+  rows: number
+  mullionWidth: number
+  mullionDepth: number
+  transomHeight: number
+  panelThickness: number
+  memberIds: bigint[]
+  plateIds: bigint[]
+  sharedPlacement: boolean
+}
+
+export interface IfcWallJoinInput {
+  wallAId: ID
+  wallBId: ID
+  mode?: 'auto' | 'l_miter' | 'l_butt' | 't_butt'
+  maxExtension?: number
+  minAngleRadians?: number
+  ownerHistory?: ID
+  randomBytes?: Uint8Array
+}
+export interface IfcWallJoinIds {
+  revision: bigint
+  wallAId: bigint
+  wallBId: bigint
+  connectionId: bigint
+}
+export interface IfcGableRoofInput
+  extends Pick<
+    IfcRoofInput,
+    'storeyId' | 'name' | 'ownerHistory' | 'randomBytes' | 'bodyRgba' | 'thickness' | 'eaveZ'
+  > {
+  ridgeStart: XY
+  ridgeEnd: XY
+  span: number
+  pitchRadians: number
+}
+export type IfcGableRoofUpdate = { roofId: ID } & Partial<
+  Omit<IfcGableRoofInput, 'storeyId' | 'ownerHistory' | 'randomBytes' | 'bodyRgba'>
+>
+export interface IfcGableRoofIds {
+  revision: bigint
+  roofId: bigint
+  slab1Id: bigint
+  slab2Id: bigint
+}
+export interface IfcWallDetails {
+  revision: bigint
+  wallId: bigint
+  startSkew: number
+  endSkew: number
+  safeStartX: number
+  safeEndX: number
+  clipCount: number
+  connectedWallIds: bigint[]
+}
+export interface IfcRecognizedGableRoof
+  extends Pick<IfcGableRoofInput, 'ridgeStart' | 'ridgeEnd' | 'span' | 'eaveZ' | 'thickness' | 'pitchRadians'> {
+  revision: bigint
+  roofId: bigint
+  storeyId: bigint
+  slabIds: [bigint, bigint]
+  sharedPlacement: boolean
+}
+export interface IfcRoomDetectInput {
+  storeyId: ID
+  point: XY
+  snapTolerance?: number
+  includeCurtainWalls?: boolean
+  extraLines?: readonly (readonly [XY, XY])[]
+}
+export interface IfcDetectedRoomBoundary {
+  revision: bigint
+  storeyId: bigint
+  outline: XY[]
+  area: number
+  wallIds: bigint[]
+  recommendedHeight: number
+}
+
+export interface IfcBimEditor {
+  joinWalls(input: IfcWallJoinInput, options?: IfcMutationOptions): IfcWallJoinIds
+  unjoinWall(wallId: ID, options?: IfcMutationOptions): IfcSingleId
+  createGableRoof(input: IfcGableRoofInput, options?: IfcMutationOptions): IfcGableRoofIds
+  updateGableRoof(input: IfcGableRoofUpdate, options?: IfcMutationOptions): IfcGableRoofIds
+  clipWallToRoof(input: { wallId: ID; roofId: ID }, options?: IfcMutationOptions): IfcSingleId
+  unclipWall(wallId: ID, options?: IfcMutationOptions): IfcSingleId
+  recognizeWallDetails(wallId: ID, options?: IfcMutationOptions): IfcWallDetails
+  recognizeGableRoof(id: ID, options?: IfcMutationOptions): IfcRecognizedGableRoof
+  detectRoomBoundary(input: IfcRoomDetectInput, options?: IfcMutationOptions): IfcDetectedRoomBoundary
+  createStorey(input: IfcStoreyInput, options?: IfcMutationOptions): IfcSingleId
+  updateStorey(input: IfcStoreyUpdate, options?: IfcMutationOptions): IfcSingleId
+  createGrid(input: IfcGridInput, options?: IfcMutationOptions): IfcGridIds
+  updateGrid(input: IfcGridUpdate, options?: IfcMutationOptions): IfcGridIds
+  createSlab(input: IfcSlabInput, options?: IfcMutationOptions): IfcSingleId
+  updateSlab(input: IfcSlabUpdate, options?: IfcMutationOptions): IfcSingleId
+  addSlabVoid(input: IfcSlabVoidInput, options?: IfcMutationOptions): IfcSingleId
+  placeHostedDoor(input: IfcHostedDoorInput, options?: IfcMutationOptions): IfcDoorIds
+  updateHostedDoor(input: IfcHostedDoorUpdate, options?: IfcMutationOptions): IfcDoorIds
+  createSpace(input: IfcSpaceInput, options?: IfcMutationOptions): IfcSingleId
+  updateSpace(input: IfcSpaceUpdate, options?: IfcMutationOptions): IfcSingleId
+  createRoof(input: IfcRoofInput, options?: IfcMutationOptions): IfcSingleId
+  updateRoof(input: IfcRoofUpdate, options?: IfcMutationOptions): IfcSingleId
+  createCurtainWall(input: IfcCurtainWallInput, options?: IfcMutationOptions): IfcCurtainWallIds
+  updateCurtainWall(input: IfcCurtainWallUpdate, options?: IfcMutationOptions): IfcCurtainWallIds
+  recognizeStorey(id: ID, options?: IfcMutationOptions): IfcRecognizedStorey
+  recognizeGrid(id: ID, options?: IfcMutationOptions): IfcRecognizedGrid
+  recognizeSlab(id: ID, options?: IfcMutationOptions): IfcRecognizedSlab
+  recognizeHostedDoor(id: ID, options?: IfcMutationOptions): IfcRecognizedDoor
+  recognizeSpace(id: ID, options?: IfcMutationOptions): IfcRecognizedSpace
+  recognizeRoof(id: ID, options?: IfcMutationOptions): IfcRecognizedRoof
+  recognizeCurtainWall(id: ID, options?: IfcMutationOptions): IfcRecognizedCurtainWall
+  resolveAuthoringContext(containerId: ID, options?: IfcMutationOptions): IfcAuthoringContext
+  recognizeWall(wallId: ID, options?: IfcMutationOptions): IfcRecognizedWall
+  recognizeHostedWindow(windowId: ID, options?: IfcMutationOptions): IfcRecognizedWindow
+  createWall(input: IfcWallInput, options?: IfcMutationOptions): IfcBimResult
+  placeHostedWindow(input: IfcHostedWindowInput, options?: IfcMutationOptions): IfcBimResult
+  updateWall(input: IfcWallUpdate, options?: IfcMutationOptions): IfcBimResult
+  updateHostedWindow(input: IfcHostedWindowUpdate, options?: IfcMutationOptions): IfcBimResult
+}
+
+const omitted: EditValue = { kind: 'omitted' }
+const id = (v: ID | undefined): EditValue => (v === undefined ? omitted : { kind: 'ref', expressID: editEntityId(v) })
+const num = (v: number | undefined): EditValue => (v === undefined ? omitted : { kind: 'real64', value: v })
+const tuple = (values: readonly EditValue[]): EditValue => ({ kind: 'list', values })
+const vec = (v: readonly number[] | undefined) => (v === undefined ? omitted : tuple(Array.from(v, num)))
+const name = (value: string | undefined): EditValue => (value === undefined ? omitted : { kind: 'string', value })
+const request = (op: number, payload: EditValue) => tuple([{ kind: 'integer', value: BigInt(op) }, payload])
+
+type Call = (
+  command: boolean,
+  payload: () => EditValue,
+  options?: IfcMutationOptions,
+) => { revision: bigint; fields: unknown[] }
+type Reply = ReturnType<Call>
+type AxisTuple = [bigint, string | undefined, XY, XY]
+const gridAxis = ([axisId, tag, start, end]: AxisTuple): IfcRecognizedGridAxis => ({ axisId, tag, start, end })
+function integer(n?: number): EditValue {
+  if (n === undefined) return omitted
+  if (!Number.isInteger(n) || n < 0 || n > 0xffffffff) {
+    namedEditError(
+      'invalid_dimensions',
+      'Invalid curtain wall subdivision count',
+      {},
+      'Supply positive integer columns and rows.',
+    )
+  }
+  return { kind: 'integer', value: BigInt(n) }
+}
+const slabType = (value?: IfcSlabInput['predefinedType']): EditValue =>
+  value === undefined ? omitted : { kind: 'enumeration', value }
+const ring = (points?: readonly XY[]) => (points === undefined ? omitted : tuple(points.map(vec)))
+const holes = (rings?: readonly (readonly XY[])[]) => (rings === undefined ? omitted : tuple(rings.map(ring)))
+const axisInputs = (axes: readonly IfcGridAxisInput[]) =>
+  tuple(axes.map((a) => tuple([name(a.tag), vec(a.start), vec(a.end)])))
+const axisUpdates = (axes?: readonly IfcGridAxisUpdate[]) =>
+  axes === undefined ? omitted : tuple(axes.map((a) => tuple([id(a.axisId), name(a.tag), vec(a.start), vec(a.end)])))
+function singleId({ revision, fields }: Reply): IfcSingleId {
+  return { revision, id: fields[0] as bigint }
+}
+function gridIds({ revision, fields }: Reply): IfcGridIds {
+  const [gridId, uAxisIds, vAxisIds] = fields as [bigint, bigint[], bigint[]]
+  return { revision, gridId, uAxisIds, vAxisIds }
+}
+function curtainIds({ revision, fields }: Reply): IfcCurtainWallIds {
+  const [curtainWallId, memberIds, plateIds] = fields as [bigint, bigint[], bigint[]]
+  return { revision, curtainWallId, memberIds, plateIds }
+}
+function gableIds({ revision, fields }: Reply): IfcGableRoofIds {
+  const [roofId, slab1Id, slab2Id] = fields as [bigint, bigint, bigint]
+  return { revision, roofId, slab1Id, slab2Id }
+}
+function doorIds({ revision, fields }: Reply): IfcDoorIds {
+  const [wallId, openingId, doorId] = fields as [bigint, bigint, bigint]
+  return { revision, wallId, openingId, doorId }
+}
+function curtainEntropy(cols: number, rows: number) {
+  return Number.isInteger(cols) && cols >= 1 && cols <= 64 && Number.isInteger(rows) && rows >= 1 && rows <= 32
+    ? 16 * (4 + cols * (2 * rows + 2))
+    : 0
+}
+export function bimEditor(call: Call, entropy: (n: number, bytes?: Uint8Array) => Uint8Array): IfcBimEditor {
+  const random = (n: number, bytes?: Uint8Array): EditValue => {
+    const pool = entropy(n, bytes)
+    return { kind: 'binary', bytes: pool, bitLength: BigInt(pool.length * 8) }
+  }
+  function command(op: number, args: () => EditValue[], options?: IfcMutationOptions): IfcBimResult {
+    const { revision, fields } = call(true, () => request(op, tuple(args())), options)
+    const [wallId, openingId, windowId] = fields as [bigint, bigint | undefined, bigint | undefined]
+    return { revision, wallId, ...(openingId && { openingId }), ...(windowId && { windowId }) }
+  }
+  return {
+    joinWalls(i, options) {
+      const { revision, fields } = call(
+        true,
+        () =>
+          request(
+            20,
+            tuple([
+              id(i.wallAId),
+              id(i.wallBId),
+              i.mode === undefined ? omitted : { kind: 'enumeration', value: i.mode },
+              num(i.maxExtension),
+              num(i.minAngleRadians),
+              id(i.ownerHistory),
+              random(16, i.randomBytes),
+            ]),
+          ),
+        copyMutationOptions(options),
+      )
+      const [wallAId, wallBId, connectionId] = fields as [bigint, bigint, bigint]
+      return { revision, wallAId, wallBId, connectionId }
+    },
+    unjoinWall(target, options) {
+      return singleId(call(true, () => request(21, id(target)), options))
+    },
+    createGableRoof(i, options) {
+      return gableIds(
+        call(
+          true,
+          () =>
+            request(
+              22,
+              tuple([
+                id(i.storeyId),
+                vec(i.ridgeStart),
+                vec(i.ridgeEnd),
+                num(i.span),
+                num(i.eaveZ),
+                num(i.thickness),
+                num(i.pitchRadians),
+                name(i.name),
+                vec(i.bodyRgba),
+                id(i.ownerHistory),
+                random(80, i.randomBytes),
+              ]),
+            ),
+          copyMutationOptions(options),
+        ),
+      )
+    },
+    updateGableRoof(i, options) {
+      return gableIds(
+        call(
+          true,
+          () =>
+            request(
+              23,
+              tuple([
+                id(i.roofId),
+                vec(i.ridgeStart),
+                vec(i.ridgeEnd),
+                num(i.span),
+                num(i.eaveZ),
+                num(i.thickness),
+                num(i.pitchRadians),
+                name(i.name),
+              ]),
+            ),
+          copyMutationOptions(options),
+        ),
+      )
+    },
+    clipWallToRoof(i, options) {
+      return singleId(call(true, () => request(24, tuple([id(i.wallId), id(i.roofId)])), copyMutationOptions(options)))
+    },
+    unclipWall(target, options) {
+      return singleId(call(true, () => request(25, id(target)), options))
+    },
+    recognizeWallDetails(target, options) {
+      const { revision, fields } = call(false, () => request(11, id(target)), options)
+      const [wallId, startSkew, endSkew, safeStartX, safeEndX, clipCount, connectedWallIds] = fields as [
+        bigint,
+        number,
+        number,
+        number,
+        number,
+        number,
+        bigint[],
+      ]
+      return { revision, wallId, startSkew, endSkew, safeStartX, safeEndX, clipCount, connectedWallIds }
+    },
+    recognizeGableRoof(target, options) {
+      const { revision, fields } = call(false, () => request(12, id(target)), options)
+      const [roofId, storeyId, ridgeStart, ridgeEnd, span, eaveZ, thickness, pitchRadians, slabIds, sharedPlacement] =
+        fields as [bigint, bigint, XY, XY, number, number, number, number, [bigint, bigint], boolean]
+      return {
+        revision,
+        roofId,
+        storeyId,
+        ridgeStart,
+        ridgeEnd,
+        span,
+        eaveZ,
+        thickness,
+        pitchRadians,
+        slabIds,
+        sharedPlacement,
+      }
+    },
+    detectRoomBoundary(i, options) {
+      const { revision, fields } = call(
+        false,
+        () =>
+          request(
+            13,
+            tuple([
+              id(i.storeyId),
+              vec(i.point),
+              num(i.snapTolerance),
+              i.includeCurtainWalls === undefined ? omitted : { kind: 'boolean', value: i.includeCurtainWalls },
+              holes(i.extraLines),
+            ]),
+          ),
+        copyMutationOptions(options),
+      )
+      const [storeyId, outline, area, wallIds, recommendedHeight] = fields as [bigint, XY[], number, bigint[], number]
+      return { revision, storeyId, outline, area, wallIds, recommendedHeight }
+    },
+    createStorey(i, options) {
+      const settings = copyMutationOptions(options)
+      return singleId(
+        call(
+          true,
+          () =>
+            request(
+              5,
+              tuple([id(i.buildingId), name(i.name), num(i.elevation), id(i.ownerHistory), random(32, i.randomBytes)]),
+            ),
+          settings,
+        ),
+      )
+    },
+    updateStorey(i, options) {
+      const settings = copyMutationOptions(options)
+      return singleId(call(true, () => request(6, tuple([id(i.storeyId), num(i.elevation), name(i.name)])), settings))
+    },
+    createGrid(i, options) {
+      const settings = copyMutationOptions(options)
+      return gridIds(
+        call(
+          true,
+          () =>
+            request(
+              7,
+              tuple([
+                id(i.containerId),
+                name(i.name),
+                num(i.elevation),
+                axisInputs(i.uAxes),
+                axisInputs(i.vAxes),
+                id(i.ownerHistory),
+                random(32, i.randomBytes),
+              ]),
+            ),
+          settings,
+        ),
+      )
+    },
+    updateGrid(i, options) {
+      const settings = copyMutationOptions(options)
+      return gridIds(
+        call(
+          true,
+          () =>
+            request(
+              8,
+              tuple([id(i.gridId), name(i.name), num(i.elevation), axisUpdates(i.uAxes), axisUpdates(i.vAxes)]),
+            ),
+          settings,
+        ),
+      )
+    },
+    createSlab(i, options) {
+      const settings = copyMutationOptions(options)
+      return singleId(
+        call(
+          true,
+          () =>
+            request(
+              9,
+              tuple([
+                id(i.storeyId),
+                ring(i.outline),
+                holes(i.voids),
+                num(i.baseZ),
+                num(i.thickness),
+                slabType(i.predefinedType),
+                name(i.name),
+                vec(i.bodyRgba),
+                id(i.ownerHistory),
+                random(32, i.randomBytes),
+              ]),
+            ),
+          settings,
+        ),
+      )
+    },
+    updateSlab(i, options) {
+      const settings = copyMutationOptions(options)
+      return singleId(
+        call(
+          true,
+          () =>
+            request(
+              10,
+              tuple([id(i.slabId), ring(i.outline), holes(i.voids), num(i.baseZ), num(i.thickness), name(i.name)]),
+            ),
+          settings,
+        ),
+      )
+    },
+    addSlabVoid(i, options) {
+      const settings = copyMutationOptions(options)
+      return singleId(call(true, () => request(11, tuple([id(i.slabId), ring(i.voidRing)])), settings))
+    },
+    placeHostedDoor(i, options) {
+      const settings = copyMutationOptions(options)
+      return doorIds(
+        call(
+          true,
+          () =>
+            request(
+              12,
+              tuple([
+                id(i.wallId),
+                num(i.offsetAlongWall),
+                num(i.sillHeight),
+                num(i.width),
+                num(i.height),
+                num(i.frameWidth),
+                num(i.frameDepth),
+                name(i.name),
+                vec(i.frameRgba),
+                vec(i.panelRgba),
+                random(80, i.randomBytes),
+              ]),
+            ),
+          settings,
+        ),
+      )
+    },
+    updateHostedDoor(i, options) {
+      const settings = copyMutationOptions(options)
+      return doorIds(
+        call(
+          true,
+          () =>
+            request(13, tuple([id(i.doorId), num(i.offsetAlongWall), num(i.sillHeight), num(i.width), num(i.height)])),
+          settings,
+        ),
+      )
+    },
+    createSpace(i, options) {
+      const settings = copyMutationOptions(options)
+      return singleId(
+        call(
+          true,
+          () =>
+            request(
+              14,
+              tuple([
+                id(i.storeyId),
+                ring(i.outline),
+                num(i.baseZ),
+                num(i.height),
+                name(i.name),
+                name(i.longName),
+                vec(i.bodyRgba),
+                id(i.ownerHistory),
+                random(32, i.randomBytes),
+              ]),
+            ),
+          settings,
+        ),
+      )
+    },
+    updateSpace(i, options) {
+      const settings = copyMutationOptions(options)
+      return singleId(
+        call(
+          true,
+          () =>
+            request(
+              15,
+              tuple([id(i.spaceId), ring(i.outline), num(i.baseZ), num(i.height), name(i.name), name(i.longName)]),
+            ),
+          settings,
+        ),
+      )
+    },
+    createRoof(i, options) {
+      const settings = copyMutationOptions(options)
+      return singleId(
+        call(
+          true,
+          () =>
+            request(
+              16,
+              tuple([
+                id(i.storeyId),
+                ring(i.outline),
+                num(i.eaveZ),
+                num(i.thickness),
+                num(i.pitchRadians),
+                vec(i.slopeDirection),
+                name(i.name),
+                vec(i.bodyRgba),
+                id(i.ownerHistory),
+                random(32, i.randomBytes),
+              ]),
+            ),
+          settings,
+        ),
+      )
+    },
+    updateRoof(i, options) {
+      const settings = copyMutationOptions(options)
+      return singleId(
+        call(
+          true,
+          () =>
+            request(
+              17,
+              tuple([
+                id(i.roofId),
+                ring(i.outline),
+                num(i.eaveZ),
+                num(i.thickness),
+                num(i.pitchRadians),
+                vec(i.slopeDirection),
+                name(i.name),
+              ]),
+            ),
+          settings,
+        ),
+      )
+    },
+    createCurtainWall(i, options) {
+      const settings = copyMutationOptions(options)
+      return curtainIds(
+        call(
+          true,
+          () =>
+            request(
+              18,
+              tuple([
+                id(i.storeyId),
+                vec(i.start),
+                vec(i.end),
+                num(i.baseZ),
+                num(i.height),
+                integer(i.columns),
+                integer(i.rows),
+                num(i.mullionWidth),
+                num(i.mullionDepth),
+                num(i.transomHeight),
+                num(i.panelThickness),
+                name(i.name),
+                vec(i.frameRgba),
+                vec(i.glassRgba),
+                id(i.ownerHistory),
+                random(curtainEntropy(i.columns, i.rows), i.randomBytes),
+              ]),
+            ),
+          settings,
+        ),
+      )
+    },
+    updateCurtainWall(i, options) {
+      const settings = copyMutationOptions(options)
+      let fields: EditValue[] | undefined
+      let supplied: Uint8Array | undefined
+      const send = (required: number) =>
+        curtainIds(
+          call(
+            true,
+            () => {
+              if (!fields) {
+                fields = [
+                  id(i.curtainWallId),
+                  vec(i.start),
+                  vec(i.end),
+                  num(i.baseZ),
+                  num(i.height),
+                  integer(i.columns),
+                  integer(i.rows),
+                  num(i.mullionWidth),
+                  num(i.mullionDepth),
+                  num(i.transomHeight),
+                  num(i.panelThickness),
+                  name(i.name),
+                ]
+                supplied = i.randomBytes
+              }
+              return request(19, tuple([...fields, random(required, supplied)]))
+            },
+            settings,
+          ),
+        )
+      try {
+        return send(0)
+      } catch (error) {
+        if (
+          supplied !== undefined ||
+          !(error instanceof IfcError) ||
+          error.code !== 'insufficient_entropy' ||
+          error.requiredRandomBytes === undefined
+        )
+          throw error
+        return send(error.requiredRandomBytes)
+      }
+    },
+    recognizeStorey(target, options) {
+      const { revision, fields } = call(false, () => request(4, id(target)), options)
+      const [storeyId, buildingId, name, elevation, sharedPlacement] = fields as [
+        bigint,
+        bigint,
+        string | undefined,
+        number,
+        boolean,
+      ]
+      return { revision, storeyId, buildingId, name, elevation, sharedPlacement }
+    },
+    recognizeGrid(target, options) {
+      const { revision, fields } = call(false, () => request(5, id(target)), options)
+      const [gridId, containerId, name, elevation, uAxes, vAxes, sharedPlacement] = fields as [
+        bigint,
+        bigint,
+        string | undefined,
+        number,
+        AxisTuple[],
+        AxisTuple[],
+        boolean,
+      ]
+      return {
+        revision,
+        gridId,
+        containerId,
+        name,
+        elevation,
+        uAxes: uAxes.map(gridAxis),
+        vAxes: vAxes.map(gridAxis),
+        sharedPlacement,
+      }
+    },
+    recognizeSlab(target, options) {
+      const { revision, fields } = call(false, () => request(6, id(target)), options)
+      const [slabId, storeyId, baseZ, thickness, outline, voids, sharedRepresentation, sharedPlacement] = fields as [
+        bigint,
+        bigint,
+        number,
+        number,
+        readonly XY[],
+        readonly (readonly XY[])[],
+        boolean,
+        boolean,
+      ]
+      return { revision, slabId, storeyId, baseZ, thickness, outline, voids, sharedRepresentation, sharedPlacement }
+    },
+    recognizeHostedDoor(target, options) {
+      const { revision, fields } = call(false, () => request(7, id(target)), options)
+      const [
+        doorId,
+        openingId,
+        wallId,
+        offsetAlongWall,
+        sillHeight,
+        width,
+        height,
+        sharedRepresentation,
+        sharedPlacement,
+      ] = fields as [bigint, bigint, bigint, number, number, number, number, boolean, boolean]
+      return {
+        revision,
+        doorId,
+        openingId,
+        wallId,
+        offsetAlongWall,
+        sillHeight,
+        width,
+        height,
+        sharedRepresentation,
+        sharedPlacement,
+      }
+    },
+    recognizeSpace(target, options) {
+      const { revision, fields } = call(false, () => request(8, id(target)), options)
+      const [spaceId, storeyId, name, longName, baseZ, height, outline, sharedRepresentation, sharedPlacement] =
+        fields as [
+          bigint,
+          bigint,
+          string | undefined,
+          string | undefined,
+          number,
+          number,
+          readonly XY[],
+          boolean,
+          boolean,
+        ]
+      return {
+        revision,
+        spaceId,
+        storeyId,
+        name,
+        longName,
+        baseZ,
+        height,
+        outline,
+        sharedRepresentation,
+        sharedPlacement,
+      }
+    },
+    recognizeRoof(target, options) {
+      const { revision, fields } = call(false, () => request(9, id(target)), options)
+      const [
+        roofId,
+        storeyId,
+        eaveZ,
+        thickness,
+        pitchRadians,
+        slopeDirection,
+        outline,
+        sharedRepresentation,
+        sharedPlacement,
+      ] = fields as [bigint, bigint, number, number, number, XY, readonly XY[], boolean, boolean]
+      return {
+        revision,
+        roofId,
+        storeyId,
+        eaveZ,
+        thickness,
+        pitchRadians,
+        slopeDirection,
+        outline,
+        sharedRepresentation,
+        sharedPlacement,
+      }
+    },
+    recognizeCurtainWall(target, options) {
+      const { revision, fields } = call(false, () => request(10, id(target)), options)
+      const [
+        curtainWallId,
+        storeyId,
+        startLocal,
+        endLocal,
+        baseZ,
+        length,
+        height,
+        columns,
+        rows,
+        mullionWidth,
+        mullionDepth,
+        transomHeight,
+        panelThickness,
+        memberIds,
+        plateIds,
+        sharedPlacement,
+      ] = fields as [
+        bigint,
+        bigint,
+        XY,
+        XY,
+        number,
+        number,
+        number,
+        number,
+        number,
+        number,
+        number,
+        number,
+        number,
+        bigint[],
+        bigint[],
+        boolean,
+      ]
+      return {
+        revision,
+        curtainWallId,
+        storeyId,
+        startLocal,
+        endLocal,
+        baseZ,
+        length,
+        height,
+        columns,
+        rows,
+        mullionWidth,
+        mullionDepth,
+        transomHeight,
+        panelThickness,
+        memberIds,
+        plateIds,
+        sharedPlacement,
+      }
+    },
+    resolveAuthoringContext(container, options) {
+      const { revision, fields } = call(false, () => request(1, id(container)), options)
+      const [
+        containerId,
+        project,
+        modelContext,
+        bodyContext,
+        axisContext,
+        placement,
+        [axes, origin],
+        metresPerUnit,
+        ownerHistory,
+      ] = fields as [
+        bigint,
+        bigint,
+        bigint,
+        bigint,
+        bigint | undefined,
+        bigint | undefined,
+        [IfcPlacementFrame['axes'], IfcPoint3],
+        number,
+        bigint | undefined,
+      ]
+      return {
+        revision,
+        containerId,
+        project,
+        modelContext,
+        bodyContext,
+        ...(axisContext && { axisContext }),
+        ...(placement && { placement }),
+        world: { axes, origin },
+        metresPerUnit,
+        ...(ownerHistory && { ownerHistory }),
+      }
+    },
+    recognizeWall(wall, options) {
+      const { revision, fields } = call(false, () => request(2, id(wall)), options)
+      const [
+        length,
+        thickness,
+        height,
+        startLocal,
+        endLocal,
+        baseZ,
+        storeyId,
+        localOrigin,
+        xDir,
+        openingIds,
+        sharedRepresentation,
+        sharedPlacement,
+      ] = fields as [number, number, number, XY, XY, number, bigint, IfcPoint3, IfcPoint3, bigint[], boolean, boolean]
+      return {
+        revision,
+        length,
+        thickness,
+        height,
+        startLocal,
+        endLocal,
+        baseZ,
+        storeyId,
+        localOrigin,
+        xDir,
+        openingIds,
+        sharedRepresentation,
+        sharedPlacement,
+      }
+    },
+    recognizeHostedWindow(window, options) {
+      const { revision, fields } = call(false, () => request(3, id(window)), options)
+      const [
+        windowId,
+        openingId,
+        wallId,
+        offsetAlongWall,
+        sillHeight,
+        width,
+        height,
+        sharedRepresentation,
+        sharedPlacement,
+      ] = fields as [bigint, bigint, bigint, number, number, number, number, boolean, boolean]
+      return {
+        revision,
+        windowId,
+        openingId,
+        wallId,
+        offsetAlongWall,
+        sillHeight,
+        width,
+        height,
+        sharedRepresentation,
+        sharedPlacement,
+      }
+    },
+    createWall(i, options) {
+      const o = copyMutationOptions(options)
+      return command(
+        1,
+        () => [
+          id(i.storeyId),
+          vec(i.start),
+          vec(i.end),
+          num(i.baseZ),
+          num(i.thickness),
+          num(i.height),
+          { kind: 'enumeration', value: i.justification ?? 'center' },
+          name(i.name),
+          vec(i.bodyRgba),
+          id(i.ownerHistory),
+          random(32, i.randomBytes),
+        ],
+        o,
+      )
+    },
+    placeHostedWindow(i, options) {
+      const o = copyMutationOptions(options)
+      return command(
+        2,
+        () => [
+          id(i.wallId),
+          num(i.offsetAlongWall),
+          num(i.sillHeight),
+          num(i.width),
+          num(i.height),
+          num(i.frameWidth),
+          num(i.frameDepth),
+          name(i.name),
+          vec(i.frameRgba),
+          vec(i.glassRgba),
+          random(80, i.randomBytes),
+        ],
+        o,
+      )
+    },
+    updateWall(i, options) {
+      const o = copyMutationOptions(options)
+      return command(
+        3,
+        () => [id(i.wallId), vec(i.start), vec(i.end), num(i.baseZ), num(i.thickness), num(i.height)],
+        o,
+      )
+    },
+    updateHostedWindow(i, options) {
+      const o = copyMutationOptions(options)
+      return command(
+        4,
+        () => [id(i.windowId), num(i.offsetAlongWall), num(i.sillHeight), num(i.width), num(i.height)],
+        o,
+      )
+    },
+  }
+}

@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType><TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable>
+    <FixturePath Condition="'$(FixturePath)' == ''">../../../testdata/wall_with_opening.ifc</FixturePath>
+    <SlopIfcVersion Condition="'$(SlopIfcVersion)' == ''">0.2.1</SlopIfcVersion>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="SlopIfc" Version="$(SlopIfcVersion)" />
+    <None Include="$(FixturePath)" Link="fixture.ifc" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

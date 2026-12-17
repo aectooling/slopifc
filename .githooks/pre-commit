@@ -1,0 +1,49 @@
+#!/bin/sh
+# Local Grasshopper/Rhino checks. CI does not build the plugin, so this hook does.
+# Enable once with: git config core.hooksPath .githooks
+# Skip one commit with: git commit --no-verify
+set -eu
+
+staged=$(git diff --cached --name-only --diff-filter=ACMRD)
+relevant=$(printf '%s\n' "$staged" | grep -E \
+  '^(packages/dotnet/SlopIfc(\.Grasshopper|\.Rhino)[^/]*/|packages/dotnet/SlopIfc/|examples/grasshopper/|shared/geometry-advice\.json$|scripts/build-dotnet-package$)' \
+  || true)
+[ -n "$relevant" ] || exit 0
+
+cd "$(git rev-parse --show-toplevel)"
+
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*) os=win ;;
+  Darwin) os=osx ;;
+  *) os=linux ;;
+esac
+case "$(uname -m)" in
+  arm64|aarch64) arch=arm64 ;;
+  *) arch=x64 ;;
+esac
+rid="$os-$arch"
+
+step() { printf '\npre-commit: %s\n' "$*"; }
+
+if ! ls "packages/dotnet/SlopIfc/runtimes/$rid/native/"* >/dev/null 2>&1; then
+  step "building the $rid native library"
+  py=$(command -v python || command -v python3)
+  "$py" scripts/build-dotnet-package --rid "$rid" --native-only
+fi
+
+step "building the Grasshopper plugin"
+dotnet build packages/dotnet/SlopIfc.Grasshopper -c Release -nologo -v quiet
+
+step "running the managed Rhino conversion tests"
+dotnet run --project packages/dotnet/SlopIfc.Rhino.Tests -c Release -- --managed
+
+rhino="${SLOPIFC_RHINO_SYSTEM:-C:/Program Files/Rhino 8/System}"
+if [ -f "$rhino/RhinoCommon.dll" ]; then
+  step "checking the Grasshopper examples in Rhino ($rhino)"
+  dotnet run --project packages/dotnet/SlopIfc.Grasshopper.Tests -c Release -- \
+    --rhino "$rhino" --check-examples examples/grasshopper
+else
+  step "skipping the Rhino example check: no RhinoCommon.dll in '$rhino' (set SLOPIFC_RHINO_SYSTEM)"
+fi
+
+step "Grasshopper checks passed"

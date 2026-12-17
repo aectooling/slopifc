@@ -1,0 +1,7 @@
+node_modules/
+dist/
+public/slopifc.wasm
+public/web-ifc.wasm
+public/web-ifc-mt.wasm
+*.tsbuildinfo
+public/demo.ifc

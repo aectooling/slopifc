@@ -1,0 +1,24 @@
+#!/usr/bin/env python3
+"""Check the public native exports against the shipped C header."""
+import importlib.machinery
+import importlib.util
+from pathlib import Path
+import re
+import sys
+
+root = Path(__file__).resolve().parent.parent
+loader = importlib.machinery.SourceFileLoader("python_abi_symbols", str(root / "scripts/check-python-abi-symbols"))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+module = importlib.util.module_from_spec(spec)
+loader.exec_module(module)
+expected = set(re.findall(r"\b(slopifc_\w+)\s*\(", (root / "include/slopifc_native.h").read_text()))
+expected |= set(re.findall(r"\b(slopifc_\w+)\s*\(", (root / "include/slopifc_geometry.h").read_text()))
+for arg in sys.argv[1:]:
+    actual = module.exported_symbols(Path(arg))
+    missing = expected - actual
+    unexpected = actual - expected - module.ALLOWLIST
+    if missing or unexpected:
+        raise SystemExit(f"Export mismatch in {arg}: missing={sorted(missing)}, unexpected={sorted(unexpected)}")
+    print(f"Native ABI exports present: {arg}")
+if len(sys.argv) < 2:
+    raise SystemExit("Usage: check-native-abi-symbols <library> [...]")

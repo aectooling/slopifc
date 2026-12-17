@@ -1,0 +1,20 @@
+---
+name: slopifc
+version: 0.1.0-beta.1
+authors:
+  - aectooling by tomoS
+description: >
+  Read, edit, diff, validate, check (IDS 1.0 & BVH clash) and author IFC2X3,
+  IFC4 and IFC4X3 models natively in Grasshopper. Includes fast binary semantic
+  queries, exact Rhino Breps & analytics, immutable edits, parametric BIM
+  authoring, Rhino geometry export, preview by data and tracked baking with
+  IFC identity, layers and UserText. Requires Rhino 8.21+ running .NET 8.
+url: https://github.com/aectooling/slopifc-public
+keywords:
+  - IFC
+  - BIM
+  - Grasshopper
+  - geometry
+  - IDS
+  - clash
+  - authoring

@@ -1,0 +1,695 @@
+{
+  "checks": {
+    "unknown": "Compare this element in your authoring tool and another IFC viewer before editing the model. This diagnostic cannot distinguish a model defect from a {host} limitation.",
+    "engine": "This is a {host} limitation; no authoring-tool change is required. Compare in another IFC viewer or report this example to slopifc.",
+    "tolerance": "Tolerance clean-up was applied. Compare the shape if it matters; no authoring-tool change is normally needed.",
+    "model": "Inspect the referenced element and dependency chain in your authoring tool."
+  },
+  "reasons": {
+    "absent_representation": "This element has no representation. Check whether it is intended to carry visible geometry.",
+    "unsupported_item": "Compare the element in another IFC viewer. Try exporting a simpler boundary representation or native solid from your authoring tool.",
+    "invalid_geometry": "Check profiles, dimensions and extrusion directions for zero-length edges or self-intersections. Repair the family and export again.",
+    "missing_reference": "A referenced item could not be found. Rebuild the affected family or element and export again.",
+    "invalid_representation": "Check that the element has a valid Body representation and referenced items. Try the authoring tool’s IFC export settings.",
+    "mapping_cycle": "Check the family/type nesting for circular mapped representations. Rebuild the nested family before exporting.",
+    "mapping_depth": "Simplify deeply nested families or export their geometry as a simpler solid.",
+    "unsupported_placement": "Compare the placement in another IFC viewer. Try a local placement or a newer IFC exporter.",
+    "invalid_placement": "Check the element and parent placements for missing references, invalid axes or circular relationships.",
+    "placement_cycle": "Check element and parent placements for circular relationships. Recreate the affected element placement.",
+    "extrusion_direction_fallback": "Check the profile plane and extrusion direction in the family. Compare the result with another IFC viewer.",
+    "representation_fallback": "An alternate representation was used. Compare the shape with the authoring model and check IFC export settings.",
+    "bare_solid_fallback": "A bare solid was used. Compare the shape and IFC representation with another IFC tool.",
+    "profile_void_fallback": "A profile hole was not cut. Check the inner loop for intersections, zero-length edges and contact with the outer loop.",
+    "face_void_fallback": "A face hole was not cut. Compare with another IFC tool before editing; the {host} may lack support for this face topology.",
+    "opening_fallback": "The opening may not intersect its host wall or may lie outside the wall body. Check the hosted family or opening and its host in your authoring tool.",
+    "unsupported_boolean": "The {host} cannot evaluate this Boolean operation. Compare with another IFC tool and try simpler solid geometry in the IFC export.",
+    "invalid_boolean": "Check that both Boolean operands exist and form valid solids with a real intersection.",
+    "boolean_cycle": "Check the cutter/host relationship for circular Boolean references. Rebuild the affected cut.",
+    "boolean_depth": "Simplify deeply nested solid cuts or export a boundary representation.",
+    "boolean_failed": "Check for coplanar or coincident faces between the host and cutter. Adjust the cutter to pass fully through the host and export again.",
+    "dropped_topology": "Check for degenerate faces, missing points or loops with too few points, often from imported mesh, SketchUp or CAD families. Clean the imported geometry or rebuild it as a native extrusion.",
+    "dropped_profile": "Check the profile for open loops, self-intersections or zero-length edges. Rebuild the sketch and export again.",
+    "out_of_memory": "The {host} ran out of memory. Open a smaller IFC or use a machine with more available memory; no model repair is implied.",
+    "resource_limit": "The {host} hit a geometry complexity or size limit. Try a smaller export or simplify the affected imported family.",
+    "cancelled": "Geometry preparation was cancelled. Reopen the model to try again.",
+    "opening_cycle": "Check the host and opening relationships for circular references."
+  },
+  "pairs": {
+    "dropped_topology:render_sliver": {
+      "happened": "A triangle under 0.1 mm wide could not be represented at this distance from the model origin, so it isn't drawn.",
+      "check": "Check for degenerate faces, missing points or loops with too few points, often from imported mesh, SketchUp or CAD families. Clean the imported geometry or rebuild it as a native extrusion.",
+      "specialCheck": "It's still in the IFC file. Use source/OBJ geometry to inspect the thin feature; export coverage can differ."
+    },
+    "dropped_topology:render_damage": {
+      "happened": "A triangle collapsed or reversed during {host} placement.",
+      "check": "Check for degenerate faces, missing points or loops with too few points, often from imported mesh, SketchUp or CAD families. Clean the imported geometry or rebuild it as a native extrusion.",
+      "specialCheck": "Compare source/OBJ geometry and report this example to slopifc."
+    },
+    "absent_representation:unspecified": {
+      "happened": "The element has no geometry representation.",
+      "check": "This element has no representation. Check whether it is intended to carry visible geometry."
+    },
+    "unsupported_item:unspecified": {
+      "happened": "The {host} cannot display one of the element’s representation items.",
+      "check": "Compare the element in another IFC viewer. Try exporting a simpler boundary representation or native solid from your authoring tool."
+    },
+    "unsupported_item:unsupported_type": {
+      "happened": "The engine does not implement the supplied entity/operator type.",
+      "check": "Compare the element in another IFC viewer. Try exporting a simpler boundary representation or native solid from your authoring tool."
+    },
+    "unsupported_item:unsupported_curve": {
+      "happened": "The curve/segment form is outside the implemented mapping path.",
+      "check": "Compare the element in another IFC viewer. Try exporting a simpler boundary representation or native solid from your authoring tool."
+    },
+    "unsupported_item:unsupported_profile": {
+      "happened": "The profile form is outside the implemented mapping path.",
+      "check": "Compare the element in another IFC viewer. Try exporting a simpler boundary representation or native solid from your authoring tool."
+    },
+    "invalid_geometry:unspecified": {
+      "happened": "Some geometry could not form a usable shape and was omitted.",
+      "check": "Check profiles, dimensions and extrusion directions for zero-length edges or self-intersections. Repair the family and export again."
+    },
+    "invalid_geometry:invalid_attribute": {
+      "happened": "A required attribute has an invalid value, shape or declared semantics.",
+      "check": "Check the named entity’s required attributes, units and declared geometry semantics."
+    },
+    "invalid_geometry:invalid_dimension": {
+      "happened": "A supplied length, radius, angle or other dimension is unusable.",
+      "check": "Check positive dimensions, radius/angle ranges and unit assignments."
+    },
+    "invalid_geometry:invalid_placement": {
+      "happened": "A supplied placement or transform cannot form a valid finite frame.",
+      "check": "Check the element/type placement, axes and finite transform values."
+    },
+    "invalid_geometry:triangulation_failed": {
+      "happened": "The {host} could not triangulate this face or profile.",
+      "check": "Check profiles, dimensions and extrusion directions for zero-length edges or self-intersections. Repair the family and export again."
+    },
+    "invalid_geometry:render_precision": {
+      "happened": "Not shown in {view}. The {host} could not place this element accurately enough to draw it, because of the model’s size and distance from the origin.",
+      "check": "Check profiles, dimensions and extrusion directions for zero-length edges or self-intersections. Repair the family and export again.",
+      "specialCheck": "This is a {host} limitation; no model repair is implied. The element is still in the IFC file. Compare source/OBJ geometry; export coverage can differ."
+    },
+    "invalid_geometry:precision_loss": {
+      "happened": "Geometry could not pass a coordinate, topology or final precision proof; source degeneracy and engine representation loss may be indistinguishable.",
+      "check": "Check profiles, dimensions and extrusion directions for zero-length edges or self-intersections. Repair the family and export again."
+    },
+    "invalid_geometry:missing_reference": {
+      "happened": "A required referenced entity is absent or unresolved.",
+      "check": "Audit/re-export the referenced entity and its owning element; repair broken links."
+    },
+    "invalid_geometry:too_few_points": {
+      "happened": "A loop/ring has too few usable points to form its geometry.",
+      "check": "Repair the face/profile loop so it contains at least three distinct valid points."
+    },
+    "invalid_geometry:alignment": {
+      "happened": "The {host} could not align the geometry with its source representation.",
+      "check": "Check profiles, dimensions and extrusion directions for zero-length edges or self-intersections. Repair the family and export again."
+    },
+    "invalid_geometry:source_witness": {
+      "happened": "The {host} could not verify the generated shape against its source geometry.",
+      "check": "Check profiles, dimensions and extrusion directions for zero-length edges or self-intersections. Repair the family and export again."
+    },
+    "invalid_geometry:missing_precision": {
+      "happened": "The {host} could not resolve the precision needed to prepare this geometry.",
+      "check": "Check profiles, dimensions and extrusion directions for zero-length edges or self-intersections. Repair the family and export again."
+    },
+    "invalid_geometry:all_degenerate_triangles": {
+      "happened": "The {host}'s triangulation produced only collapsed triangles.",
+      "check": "Check profiles, dimensions and extrusion directions for zero-length edges or self-intersections. Repair the family and export again."
+    },
+    "invalid_geometry:self_intersecting_loop": {
+      "happened": "A face outline crosses itself (figure-eight). Common in imported or hand-edited mesh families; rebuild or clean that face.",
+      "check": "Rebuild or clean the crossing face outline in the imported mesh or family, then export again."
+    },
+    "invalid_geometry:non_planar_loop": {
+      "happened": "The points in a face outline do not lie in one plane.",
+      "check": "Flatten the face outline to its intended plane or split the warped face into planar faces in the family."
+    },
+    "invalid_geometry:source_walk": {
+      "happened": "The {host} could not complete a reliable walk of the source geometry.",
+      "check": "Check profiles, dimensions and extrusion directions for zero-length edges or self-intersections. Repair the family and export again."
+    },
+    "missing_reference:unspecified": {
+      "happened": "A referenced geometry entity is missing.",
+      "check": "Inspect the referenced element and dependency chain; the engine could not localize the model defect further."
+    },
+    "missing_reference:missing_reference": {
+      "happened": "A required referenced entity is absent or unresolved.",
+      "check": "Audit/re-export the referenced entity and its owning element; repair broken links."
+    },
+    "invalid_representation:unspecified": {
+      "happened": "The element’s representation is incomplete or invalid.",
+      "check": "Check that the element has a valid Body representation and referenced items. Try the authoring tool’s IFC export settings."
+    },
+    "invalid_representation:invalid_attribute": {
+      "happened": "A required attribute has an invalid value, shape or declared semantics.",
+      "check": "Check the named entity’s required attributes, units and declared geometry semantics."
+    },
+    "invalid_representation:non_reference_member": {
+      "happened": "An aggregate or reference attribute contains a non-reference value.",
+      "check": "Rebuild the owning topology/representation and re-export valid entity references."
+    },
+    "invalid_representation:empty_representation": {
+      "happened": "A present representation has no usable item aggregate.",
+      "check": "Regenerate the element/type Body representation with its intended items."
+    },
+    "invalid_representation:unexpected_type": {
+      "happened": "A referenced entity has the wrong type for this topology/representation edge.",
+      "check": "Rebuild the relationship/topology so it references the required IFC entity type."
+    },
+    "mapping_cycle:unspecified": {
+      "happened": "Nested mapped geometry refers back to itself.",
+      "check": "Inspect the referenced element and dependency chain; the engine could not localize the model defect further."
+    },
+    "mapping_cycle:cycle": {
+      "happened": "A placement, mapped-representation or Boolean dependency repeats on its active path.",
+      "check": "Break cyclic placement/type/mapping/Boolean dependencies and re-export."
+    },
+    "mapping_depth:unspecified": {
+      "happened": "The mapped geometry nesting exceeds the {host}’s limit.",
+      "check": "Simplify deeply nested families or export their geometry as a simpler solid."
+    },
+    "mapping_depth:depth_limit": {
+      "happened": "A structural mapping/Boolean nesting guard was reached.",
+      "check": "Simplify deeply nested families or export their geometry as a simpler solid."
+    },
+    "unsupported_placement:unspecified": {
+      "happened": "The {host} cannot resolve this placement format.",
+      "check": "Compare the placement in another IFC viewer. Try a local placement or a newer IFC exporter."
+    },
+    "unsupported_placement:unsupported_type": {
+      "happened": "The engine does not implement the supplied entity/operator type.",
+      "check": "Compare the placement in another IFC viewer. Try a local placement or a newer IFC exporter."
+    },
+    "invalid_placement:unspecified": {
+      "happened": "The element’s position or axes could not be resolved safely.",
+      "check": "Inspect the referenced element and dependency chain; the engine could not localize the model defect further."
+    },
+    "invalid_placement:invalid_placement": {
+      "happened": "A supplied placement or transform cannot form a valid finite frame.",
+      "check": "Check the element/type placement, axes and finite transform values."
+    },
+    "invalid_placement:missing_reference": {
+      "happened": "A required referenced entity is absent or unresolved.",
+      "check": "Audit/re-export the referenced entity and its owning element; repair broken links."
+    },
+    "invalid_placement:non_reference_member": {
+      "happened": "An aggregate or reference attribute contains a non-reference value.",
+      "check": "Rebuild the owning topology/representation and re-export valid entity references."
+    },
+    "placement_cycle:unspecified": {
+      "happened": "The placement chain refers back to itself.",
+      "check": "Inspect the referenced element and dependency chain; the engine could not localize the model defect further."
+    },
+    "placement_cycle:cycle": {
+      "happened": "A placement, mapped-representation or Boolean dependency repeats on its active path.",
+      "check": "Break cyclic placement/type/mapping/Boolean dependencies and re-export."
+    },
+    "extrusion_direction_fallback:unspecified": {
+      "happened": "The {host} used an alternate extrusion direction.",
+      "check": "Check the profile plane and extrusion direction in the family. Compare the result with another IFC viewer."
+    },
+    "extrusion_direction_fallback:invalid_direction": {
+      "happened": "Extrusion direction is missing, non-finite or unusable; fallback was used.",
+      "check": "Supply a finite, nonzero extrusion direction consistent with the profile."
+    },
+    "representation_fallback:unspecified": {
+      "happened": "The {host} displayed an alternate representation.",
+      "check": "An alternate representation was used. Compare the shape with the authoring model and check IFC export settings."
+    },
+    "representation_fallback:alternate_representation": {
+      "happened": "A non-preferred representation was used; attribution alone cannot establish fault.",
+      "check": "An alternate representation was used. Compare the shape with the authoring model and check IFC export settings."
+    },
+    "bare_solid_fallback:unspecified": {
+      "happened": "The {host} displayed a bare solid instead of the full representation.",
+      "check": "A bare solid was used. Compare the shape and IFC representation with another IFC tool."
+    },
+    "bare_solid_fallback:standalone_solid": {
+      "happened": "A standalone solid was exported without a selected product.",
+      "check": "A bare solid was used. Compare the shape and IFC representation with another IFC tool."
+    },
+    "profile_void_fallback:unspecified": {
+      "happened": "A hole in the profile was not cut.",
+      "check": "A profile hole was not cut. Check the inner loop for intersections, zero-length edges and contact with the outer loop."
+    },
+    "profile_void_fallback:invalid_attribute": {
+      "happened": "A required attribute has an invalid value, shape or declared semantics.",
+      "check": "Check the named entity’s required attributes, units and declared geometry semantics."
+    },
+    "profile_void_fallback:unsupported_profile": {
+      "happened": "The profile form is outside the implemented mapping path.",
+      "check": "A profile hole was not cut. Check the inner loop for intersections, zero-length edges and contact with the outer loop."
+    },
+    "profile_void_fallback:triangulation_failed": {
+      "happened": "The {host} could not triangulate this face or profile.",
+      "check": "A profile hole was not cut. Check the inner loop for intersections, zero-length edges and contact with the outer loop."
+    },
+    "profile_void_fallback:invalid_point": {
+      "happened": "Point coordinates are malformed, incomplete or unusable.",
+      "check": "Repair point coordinates and remove non-finite or incomplete coordinate values."
+    },
+    "profile_void_fallback:too_few_points": {
+      "happened": "A loop/ring has too few usable points to form its geometry.",
+      "check": "Repair the face/profile loop so it contains at least three distinct valid points."
+    },
+    "profile_void_fallback:unsupported_curve": {
+      "happened": "The curve/segment form is outside the implemented mapping path.",
+      "check": "A profile hole was not cut. Check the inner loop for intersections, zero-length edges and contact with the outer loop."
+    },
+    "profile_void_fallback:invalid_index": {
+      "happened": "A coordinate/index mapping is malformed or outside the available points.",
+      "check": "Rebuild the tessellated face indices and point-list mapping."
+    },
+    "profile_void_fallback:invalid_dimension": {
+      "happened": "A supplied length, radius, angle or other dimension is unusable.",
+      "check": "Check positive dimensions, radius/angle ranges and unit assignments."
+    },
+    "profile_void_fallback:non_reference_member": {
+      "happened": "An aggregate or reference attribute contains a non-reference value.",
+      "check": "Rebuild the owning topology/representation and re-export valid entity references."
+    },
+    "profile_void_fallback:missing_reference": {
+      "happened": "A required referenced entity is absent or unresolved.",
+      "check": "Audit/re-export the referenced entity and its owning element; repair broken links."
+    },
+    "profile_void_fallback:coincident_vertices": {
+      "happened": "Coincident-vertex cleanup left insufficient distinct support.",
+      "check": "A profile hole was not cut. Check the inner loop for intersections, zero-length edges and contact with the outer loop."
+    },
+    "profile_void_fallback:hole_outside_boundary": {
+      "happened": "An opening in this face extends past the face's edge; check the sketch or family.",
+      "check": "Move or resize the opening so its complete outline lies inside the face boundary, then export again."
+    },
+    "profile_void_fallback:overlapping_holes": {
+      "happened": "Two openings in one face overlap.",
+      "check": "Separate the opening sketches or combine them into one valid opening in the family, then export again."
+    },
+    "profile_void_fallback:duplicate_points": {
+      "happened": "A face or opening outline repeats a point.",
+      "check": "Remove repeated sketch points and zero-length edges from the face or opening, then export again."
+    },
+    "profile_void_fallback:self_intersecting_loop": {
+      "happened": "A face outline crosses itself (figure-eight). Common in imported or hand-edited mesh families; rebuild or clean that face.",
+      "check": "Rebuild or clean the crossing face outline in the imported mesh or family, then export again."
+    },
+    "profile_void_fallback:non_planar_loop": {
+      "happened": "The points in a face outline do not lie in one plane.",
+      "check": "Flatten the face outline to its intended plane or split the warped face into planar faces in the family."
+    },
+    "profile_void_fallback:degenerate_ring": {
+      "happened": "A face or opening outline collapses to a line or point.",
+      "check": "Rebuild the face or opening sketch with at least three distinct points enclosing an area."
+    },
+    "profile_void_fallback:classification_limit": {
+      "happened": "The {host} reached its work limit while checking face and opening boundaries.",
+      "check": "A profile hole was not cut. Check the inner loop for intersections, zero-length edges and contact with the outer loop."
+    },
+    "profile_void_fallback:precision_loss": {
+      "happened": "Geometry could not pass a coordinate, topology or final precision proof; source degeneracy and engine representation loss may be indistinguishable.",
+      "check": "A profile hole was not cut. Check the inner loop for intersections, zero-length edges and contact with the outer loop."
+    },
+    "face_void_fallback:unspecified": {
+      "happened": "A hole in a boundary face was not cut.",
+      "check": "A face hole was not cut. Compare with another IFC tool before editing; the {host} may lack support for this face topology."
+    },
+    "face_void_fallback:unsupported_void": {
+      "happened": "The face-void operation is not implemented by this path.",
+      "check": "A face hole was not cut. Compare with another IFC tool before editing; the {host} may lack support for this face topology."
+    },
+    "face_void_fallback:empty_bound": {
+      "happened": "A supplied face, bound, loop or face aggregate is empty or malformed.",
+      "check": "Recreate the empty face, bound or loop and re-export the element."
+    },
+    "face_void_fallback:triangulation_failed": {
+      "happened": "The {host} could not triangulate this face or profile.",
+      "check": "A face hole was not cut. Compare with another IFC tool before editing; the {host} may lack support for this face topology."
+    },
+    "face_void_fallback:multiple_outer_bounds": {
+      "happened": "A face declares more than one outer outline.",
+      "check": "Rebuild this face with one outer outline; define inner outlines as openings or split separate faces."
+    },
+    "face_void_fallback:resource_limit": {
+      "happened": "An engine work, size or scratch/output budget was reached.",
+      "check": "A face hole was not cut. Compare with another IFC tool before editing; the {host} may lack support for this face topology."
+    },
+    "face_void_fallback:hole_outside_boundary": {
+      "happened": "An opening in this face extends past the face's edge; check the sketch or family.",
+      "check": "Move or resize the opening so its complete outline lies inside the face boundary, then export again."
+    },
+    "face_void_fallback:overlapping_holes": {
+      "happened": "Two openings in one face overlap.",
+      "check": "Separate the opening sketches or combine them into one valid opening in the family, then export again."
+    },
+    "face_void_fallback:duplicate_points": {
+      "happened": "A face or opening outline repeats a point.",
+      "check": "Remove repeated sketch points and zero-length edges from the face or opening, then export again."
+    },
+    "face_void_fallback:self_intersecting_loop": {
+      "happened": "A face outline crosses itself (figure-eight). Common in imported or hand-edited mesh families; rebuild or clean that face.",
+      "check": "Rebuild or clean the crossing face outline in the imported mesh or family, then export again."
+    },
+    "face_void_fallback:non_planar_loop": {
+      "happened": "The points in a face outline do not lie in one plane.",
+      "check": "Flatten the face outline to its intended plane or split the warped face into planar faces in the family."
+    },
+    "face_void_fallback:degenerate_ring": {
+      "happened": "A face or opening outline collapses to a line or point.",
+      "check": "Rebuild the face or opening sketch with at least three distinct points enclosing an area."
+    },
+    "face_void_fallback:classification_limit": {
+      "happened": "The {host} reached its work limit while checking face and opening boundaries.",
+      "check": "A face hole was not cut. Compare with another IFC tool before editing; the {host} may lack support for this face topology."
+    },
+    "face_void_fallback:precision_loss": {
+      "happened": "Geometry could not pass a coordinate, topology or final precision proof; source degeneracy and engine representation loss may be indistinguishable.",
+      "check": "A face hole was not cut. Compare with another IFC tool before editing; the {host} may lack support for this face topology."
+    },
+    "opening_fallback:unspecified": {
+      "happened": "The {host} kept the host without cutting one or more openings.",
+      "check": "The opening may not intersect its host wall or may lie outside the wall body. Check the hosted family or opening and its host in your authoring tool."
+    },
+    "opening_fallback:unsupported_opening": {
+      "happened": "The opening geometry/operation cannot be represented by the selected engine path.",
+      "check": "The opening may not intersect its host wall or may lie outside the wall body. Check the hosted family or opening and its host in your authoring tool."
+    },
+    "opening_fallback:resource_limit": {
+      "happened": "An engine work, size or scratch/output budget was reached.",
+      "check": "The opening may not intersect its host wall or may lie outside the wall body. Check the hosted family or opening and its host in your authoring tool."
+    },
+    "opening_fallback:boolean_operation_failed": {
+      "happened": "CSG failed after supported parsing; input topology and engine failure are not distinguishable here.",
+      "check": "The opening may not intersect its host wall or may lie outside the wall body. Check the hosted family or opening and its host in your authoring tool."
+    },
+    "opening_fallback:invalid_placement": {
+      "happened": "A supplied placement or transform cannot form a valid finite frame.",
+      "check": "Check the element/type placement, axes and finite transform values."
+    },
+    "opening_fallback:missing_reference": {
+      "happened": "A required referenced entity is absent or unresolved.",
+      "check": "Audit/re-export the referenced entity and its owning element; repair broken links."
+    },
+    "opening_fallback:invalid_attribute": {
+      "happened": "A required attribute has an invalid value, shape or declared semantics.",
+      "check": "Check the named entity’s required attributes, units and declared geometry semantics."
+    },
+    "opening_fallback:alternate_representation": {
+      "happened": "A non-preferred representation was used; attribution alone cannot establish fault.",
+      "check": "The opening may not intersect its host wall or may lie outside the wall body. Check the hosted family or opening and its host in your authoring tool."
+    },
+    "opening_fallback:non_reference_member": {
+      "happened": "An aggregate or reference attribute contains a non-reference value.",
+      "check": "Rebuild the owning topology/representation and re-export valid entity references."
+    },
+    "opening_fallback:empty_representation": {
+      "happened": "A present representation has no usable item aggregate.",
+      "check": "Regenerate the element/type Body representation with its intended items."
+    },
+    "opening_fallback:opening_no_intersection": {
+      "happened": "Swept bounds prove the uncut opening is disjoint from its host.",
+      "check": "Move/resize the opening to cut its intended host and check the host relationship."
+    },
+    "unsupported_boolean:unspecified": {
+      "happened": "The {host} does not support this solid cut or Boolean operation.",
+      "check": "The {host} cannot evaluate this Boolean operation. Compare with another IFC tool and try simpler solid geometry in the IFC export."
+    },
+    "unsupported_boolean:unsupported_type": {
+      "happened": "The engine does not implement the supplied entity/operator type.",
+      "check": "The {host} cannot evaluate this Boolean operation. Compare with another IFC tool and try simpler solid geometry in the IFC export."
+    },
+    "unsupported_boolean:unsupported_operator": {
+      "happened": "The Boolean operator is valid IFC but not implemented by this engine path.",
+      "check": "The {host} cannot evaluate this Boolean operation. Compare with another IFC tool and try simpler solid geometry in the IFC export."
+    },
+    "unsupported_boolean:unsupported_operand": {
+      "happened": "A Boolean operand form is outside the supported engine path.",
+      "check": "The {host} cannot evaluate this Boolean operation. Compare with another IFC tool and try simpler solid geometry in the IFC export."
+    },
+    "invalid_boolean:unspecified": {
+      "happened": "A solid cut has an invalid or missing operand.",
+      "check": "Check that both Boolean operands exist and form valid solids with a real intersection."
+    },
+    "invalid_boolean:invalid_attribute": {
+      "happened": "A required attribute has an invalid value, shape or declared semantics.",
+      "check": "Check the named entity’s required attributes, units and declared geometry semantics."
+    },
+    "invalid_boolean:missing_reference": {
+      "happened": "A required referenced entity is absent or unresolved.",
+      "check": "Audit/re-export the referenced entity and its owning element; repair broken links."
+    },
+    "invalid_boolean:non_reference_member": {
+      "happened": "An aggregate or reference attribute contains a non-reference value.",
+      "check": "Rebuild the owning topology/representation and re-export valid entity references."
+    },
+    "invalid_boolean:invalid_placement": {
+      "happened": "A supplied placement or transform cannot form a valid finite frame.",
+      "check": "Check the element/type placement, axes and finite transform values."
+    },
+    "invalid_boolean:unexpected_type": {
+      "happened": "A referenced entity has the wrong type for this topology/representation edge.",
+      "check": "Rebuild the relationship/topology so it references the required IFC entity type."
+    },
+    "boolean_cycle:unspecified": {
+      "happened": "A Boolean operation refers back to itself.",
+      "check": "Inspect the referenced element and dependency chain; the engine could not localize the model defect further."
+    },
+    "boolean_cycle:cycle": {
+      "happened": "A placement, mapped-representation or Boolean dependency repeats on its active path.",
+      "check": "Break cyclic placement/type/mapping/Boolean dependencies and re-export."
+    },
+    "boolean_depth:unspecified": {
+      "happened": "The solid-cut nesting exceeds the {host}’s limit.",
+      "check": "Simplify deeply nested solid cuts or export a boundary representation."
+    },
+    "boolean_depth:depth_limit": {
+      "happened": "A structural mapping/Boolean nesting guard was reached.",
+      "check": "Simplify deeply nested solid cuts or export a boundary representation."
+    },
+    "boolean_failed:unspecified": {
+      "happened": "The {host} could not complete a solid cut or Boolean operation.",
+      "check": "Check for coplanar or coincident faces between the host and cutter. Adjust the cutter to pass fully through the host and export again."
+    },
+    "boolean_failed:boolean_operation_failed": {
+      "happened": "CSG failed after supported parsing; input topology and engine failure are not distinguishable here.",
+      "check": "Check for coplanar or coincident faces between the host and cutter. Adjust the cutter to pass fully through the host and export again."
+    },
+    "dropped_topology:unspecified": {
+      "happened": "Some faces or boundary loops were omitted.",
+      "check": "Check for degenerate faces, missing points or loops with too few points, often from imported mesh, SketchUp or CAD families. Clean the imported geometry or rebuild it as a native extrusion."
+    },
+    "dropped_topology:too_few_points": {
+      "happened": "A loop/ring has too few usable points to form its geometry.",
+      "check": "Repair the face/profile loop so it contains at least three distinct valid points."
+    },
+    "dropped_topology:triangulation_failed": {
+      "happened": "The {host} could not triangulate this face or profile.",
+      "check": "Check for degenerate faces, missing points or loops with too few points, often from imported mesh, SketchUp or CAD families. Clean the imported geometry or rebuild it as a native extrusion."
+    },
+    "dropped_topology:missing_reference": {
+      "happened": "A required referenced entity is absent or unresolved.",
+      "check": "Audit/re-export the referenced entity and its owning element; repair broken links."
+    },
+    "dropped_topology:invalid_point": {
+      "happened": "Point coordinates are malformed, incomplete or unusable.",
+      "check": "Repair point coordinates and remove non-finite or incomplete coordinate values."
+    },
+    "dropped_topology:non_reference_member": {
+      "happened": "An aggregate or reference attribute contains a non-reference value.",
+      "check": "Rebuild the owning topology/representation and re-export valid entity references."
+    },
+    "dropped_topology:unexpected_type": {
+      "happened": "A referenced entity has the wrong type for this topology/representation edge.",
+      "check": "Rebuild the relationship/topology so it references the required IFC entity type."
+    },
+    "dropped_topology:empty_bound": {
+      "happened": "A supplied face, bound, loop or face aggregate is empty or malformed.",
+      "check": "Recreate the empty face, bound or loop and re-export the element."
+    },
+    "dropped_topology:invalid_index": {
+      "happened": "A coordinate/index mapping is malformed or outside the available points.",
+      "check": "Rebuild the tessellated face indices and point-list mapping."
+    },
+    "dropped_topology:unsupported_type": {
+      "happened": "The engine does not implement the supplied entity/operator type.",
+      "check": "Check for degenerate faces, missing points or loops with too few points, often from imported mesh, SketchUp or CAD families. Clean the imported geometry or rebuild it as a native extrusion."
+    },
+    "dropped_topology:zero_area_triangle": {
+      "happened": "Precision checks removed triangles with zero stored area.",
+      "check": "Check for degenerate faces, missing points or loops with too few points, often from imported mesh, SketchUp or CAD families. Clean the imported geometry or rebuild it as a native extrusion."
+    },
+    "dropped_topology:coincident_vertices": {
+      "happened": "Coincident-vertex cleanup left insufficient distinct support.",
+      "check": "Check for degenerate faces, missing points or loops with too few points, often from imported mesh, SketchUp or CAD families. Clean the imported geometry or rebuild it as a native extrusion."
+    },
+    "dropped_topology:self_intersecting_loop": {
+      "happened": "A face outline crosses itself (figure-eight). Common in imported or hand-edited mesh families; rebuild or clean that face.",
+      "check": "Rebuild or clean the crossing face outline in the imported mesh or family, then export again."
+    },
+    "dropped_topology:non_planar_loop": {
+      "happened": "The points in a face outline do not lie in one plane.",
+      "check": "Flatten the face outline to its intended plane or split the warped face into planar faces in the family."
+    },
+    "dropped_topology:welded_collapse": {
+      "happened": "The {host}'s vertex welding collapsed this face or loop.",
+      "check": "Check for degenerate faces, missing points or loops with too few points, often from imported mesh, SketchUp or CAD families. Clean the imported geometry or rebuild it as a native extrusion."
+    },
+    "dropped_topology:degenerate_ring": {
+      "happened": "A face or opening outline collapses to a line or point.",
+      "check": "Rebuild the face or opening sketch with at least three distinct points enclosing an area."
+    },
+    "dropped_topology:classification_limit": {
+      "happened": "The {host} reached its work limit while checking face and opening boundaries.",
+      "check": "Check for degenerate faces, missing points or loops with too few points, often from imported mesh, SketchUp or CAD families. Clean the imported geometry or rebuild it as a native extrusion."
+    },
+    "dropped_topology:precision_loss": {
+      "happened": "Geometry could not pass a coordinate, topology or final precision proof; source degeneracy and engine representation loss may be indistinguishable.",
+      "check": "Check for degenerate faces, missing points or loops with too few points, often from imported mesh, SketchUp or CAD families. Clean the imported geometry or rebuild it as a native extrusion."
+    },
+    "dropped_topology:hole_outside_boundary": {
+      "happened": "An opening in this face extends past the face's edge; check the sketch or family.",
+      "check": "Move or resize the opening so its complete outline lies inside the face boundary, then export again."
+    },
+    "dropped_topology:overlapping_holes": {
+      "happened": "Two openings in one face overlap.",
+      "check": "Separate the opening sketches or combine them into one valid opening in the family, then export again."
+    },
+    "dropped_topology:duplicate_points": {
+      "happened": "A face or opening outline repeats a point.",
+      "check": "Remove repeated sketch points and zero-length edges from the face or opening, then export again."
+    },
+    "dropped_profile:unspecified": {
+      "happened": "A profile could not be used and was omitted.",
+      "check": "Check the profile for open loops, self-intersections or zero-length edges. Rebuild the sketch and export again."
+    },
+    "dropped_profile:invalid_point": {
+      "happened": "Point coordinates are malformed, incomplete or unusable.",
+      "check": "Repair point coordinates and remove non-finite or incomplete coordinate values."
+    },
+    "dropped_profile:too_few_points": {
+      "happened": "A loop/ring has too few usable points to form its geometry.",
+      "check": "Repair the face/profile loop so it contains at least three distinct valid points."
+    },
+    "dropped_profile:unsupported_curve": {
+      "happened": "The curve/segment form is outside the implemented mapping path.",
+      "check": "Check the profile for open loops, self-intersections or zero-length edges. Rebuild the sketch and export again."
+    },
+    "dropped_profile:invalid_index": {
+      "happened": "A coordinate/index mapping is malformed or outside the available points.",
+      "check": "Rebuild the tessellated face indices and point-list mapping."
+    },
+    "dropped_profile:invalid_dimension": {
+      "happened": "A supplied length, radius, angle or other dimension is unusable.",
+      "check": "Check positive dimensions, radius/angle ranges and unit assignments."
+    },
+    "dropped_profile:non_reference_member": {
+      "happened": "An aggregate or reference attribute contains a non-reference value.",
+      "check": "Rebuild the owning topology/representation and re-export valid entity references."
+    },
+    "dropped_profile:missing_reference": {
+      "happened": "A required referenced entity is absent or unresolved.",
+      "check": "Audit/re-export the referenced entity and its owning element; repair broken links."
+    },
+    "dropped_profile:coincident_vertices": {
+      "happened": "Coincident-vertex cleanup left insufficient distinct support.",
+      "check": "Check the profile for open loops, self-intersections or zero-length edges. Rebuild the sketch and export again."
+    },
+    "dropped_profile:invalid_attribute": {
+      "happened": "A required attribute has an invalid value, shape or declared semantics.",
+      "check": "Check the named entity’s required attributes, units and declared geometry semantics."
+    },
+    "out_of_memory:unspecified": {
+      "happened": "Geometry preparation ran out of available memory.",
+      "check": "The {host} ran out of memory. Open a smaller IFC or use a machine with more available memory; no model repair is implied."
+    },
+    "out_of_memory:out_of_memory": {
+      "happened": "The caller allocator could not provide memory.",
+      "check": "The {host} ran out of memory. Open a smaller IFC or use a machine with more available memory; no model repair is implied."
+    },
+    "resource_limit:unspecified": {
+      "happened": "The element exceeded a {host} size or complexity limit.",
+      "check": "The {host} hit a geometry complexity or size limit. Try a smaller export or simplify the affected imported family."
+    },
+    "resource_limit:resource_limit": {
+      "happened": "An engine work, size or scratch/output budget was reached.",
+      "check": "The {host} hit a geometry complexity or size limit. Try a smaller export or simplify the affected imported family."
+    },
+    "cancelled:unspecified": {
+      "happened": "Geometry preparation was cancelled.",
+      "check": "Geometry preparation was cancelled. Reopen the model to try again."
+    },
+    "cancelled:cancelled": {
+      "happened": "The caller requested cancellation.",
+      "check": "Geometry preparation was cancelled. Reopen the model to try again."
+    },
+    "unsupported_item:depth_limit": {
+      "happened": "A structural mapping/Boolean nesting guard was reached.",
+      "check": "Compare the element in another IFC viewer. Try exporting a simpler boundary representation or native solid from your authoring tool."
+    },
+    "unsupported_item:unsupported_curve_parameter": {
+      "happened": "The {host} does not support this curve parameterization.",
+      "check": "Compare the element in another IFC viewer. Try exporting a simpler boundary representation or native solid from your authoring tool."
+    },
+    "invalid_geometry:disconnected_directrix": {
+      "happened": "The swept path contains disconnected curve segments.",
+      "check": "Check the curve segments, connections and dimensions in the authoring tool, then export again."
+    },
+    "invalid_geometry:invalid_composite_closure": {
+      "happened": "The composite curve does not meet its declared closure.",
+      "check": "Check the curve segments, connections and dimensions in the authoring tool, then export again."
+    },
+    "invalid_geometry:bend_radius": {
+      "happened": "The supplied bend radius is unusable for this path.",
+      "check": "Check the curve segments, connections and dimensions in the authoring tool, then export again."
+    },
+    "invalid_geometry:invalid_index": {
+      "happened": "A coordinate/index mapping is malformed or outside the available points.",
+      "check": "Rebuild the tessellated face indices and point-list mapping."
+    },
+    "invalid_geometry:invalid_point": {
+      "happened": "Point coordinates are malformed, incomplete or unusable.",
+      "check": "Repair point coordinates and remove non-finite or incomplete coordinate values."
+    },
+    "invalid_geometry:cycle": {
+      "happened": "A placement, mapped-representation or Boolean dependency repeats on its active path.",
+      "check": "Break cyclic placement/type/mapping/Boolean dependencies and re-export."
+    },
+    "invalid_geometry:invalid_direction": {
+      "happened": "Extrusion direction is missing, non-finite or unusable; fallback was used.",
+      "check": "Supply a finite, nonzero extrusion direction consistent with the profile."
+    },
+    "invalid_geometry:non_reference_member": {
+      "happened": "An aggregate or reference attribute contains a non-reference value.",
+      "check": "Rebuild the owning topology/representation and re-export valid entity references."
+    }
+  },
+  "reasonHappened": {
+    "absent_representation": "The element has no geometry representation.",
+    "unsupported_item": "The {host} cannot display one of the element’s representation items.",
+    "invalid_geometry": "Some geometry could not form a usable shape and was omitted.",
+    "missing_reference": "A referenced geometry entity is missing.",
+    "invalid_representation": "The element’s representation is incomplete or invalid.",
+    "mapping_cycle": "Nested mapped geometry refers back to itself.",
+    "mapping_depth": "The mapped geometry nesting exceeds the {host}’s limit.",
+    "unsupported_placement": "The {host} cannot resolve this placement format.",
+    "invalid_placement": "The element’s position or axes could not be resolved safely.",
+    "placement_cycle": "The placement chain refers back to itself.",
+    "extrusion_direction_fallback": "The {host} used an alternate extrusion direction.",
+    "representation_fallback": "The {host} displayed an alternate representation.",
+    "bare_solid_fallback": "The {host} displayed a bare solid instead of the full representation.",
+    "profile_void_fallback": "A hole in the profile was not cut.",
+    "face_void_fallback": "A hole in a boundary face was not cut.",
+    "opening_fallback": "The {host} kept the host without cutting one or more openings.",
+    "unsupported_boolean": "The {host} does not support this solid cut or Boolean operation.",
+    "invalid_boolean": "A solid cut has an invalid or missing operand.",
+    "boolean_cycle": "A Boolean operation refers back to itself.",
+    "boolean_depth": "The solid-cut nesting exceeds the {host}’s limit.",
+    "boolean_failed": "The {host} could not complete a solid cut or Boolean operation.",
+    "dropped_topology": "Some faces or boundary loops were omitted.",
+    "dropped_profile": "A profile could not be used and was omitted.",
+    "out_of_memory": "Geometry preparation ran out of available memory.",
+    "resource_limit": "The element exceeded a {host} size or complexity limit.",
+    "cancelled": "Geometry preparation was cancelled.",
+    "opening_cycle": "The opening relationship refers back to itself."
+  }
+}

@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../TestSupport/RhinoHostExit.cs" Link="RhinoHostExit.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../SlopIfc.Rhino/SlopIfc.Rhino.csproj" />
+    <PackageReference Include="RhinoCommon" Version="8.21.25188.17001" ExcludeAssets="runtime" />
+    <None Include="../../../testdata/wall_with_opening.ifc" Link="fixture.ifc" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

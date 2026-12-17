@@ -1,0 +1,33 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <DisableTransitiveProjectReferences>true</DisableTransitiveProjectReferences>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../TestSupport/RhinoHostExit.cs" Link="RhinoHostExit.cs" />
+    <Compile Include="../TestSupport/TempFileCleanup.cs" Link="TempFileCleanup.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- Keep compile-time references out of the runtime manifest. The host resolves
+         the assemblies beside the selected GHA, including when testing a Yak archive. -->
+    <ProjectReference Include="../SlopIfc.Grasshopper/SlopIfc.Grasshopper.csproj" Private="false" ExcludeAssets="runtime" />
+    <ProjectReference Include="../SlopIfc/SlopIfc.csproj" Private="false" ExcludeAssets="runtime" />
+    <ProjectReference Include="../SlopIfc.Rhino/SlopIfc.Rhino.csproj" Private="false" ExcludeAssets="runtime" />
+    <PackageReference Include="RhinoCommon" Version="8.21.25188.17001" ExcludeAssets="runtime" />
+    <PackageReference Include="Grasshopper" Version="8.21.25188.17001" ExcludeAssets="runtime" />
+    <None Include="../../../testdata/wall_with_opening.ifc" Link="fixture.ifc" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../../../examples/grasshopper/demo.ifc.txt" Link="demo.ifc.txt" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <Target Name="CopyPlugin" AfterTargets="Build">
+    <ItemGroup>
+      <PluginFiles Include="../SlopIfc.Grasshopper/bin/$(Configuration)/net8.0/*.dll;../SlopIfc.Grasshopper/bin/$(Configuration)/net8.0/*.gha" />
+      <NativeFiles Include="../SlopIfc.Grasshopper/bin/$(Configuration)/net8.0/runtimes/**/*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(PluginFiles)" DestinationFiles="@(PluginFiles->'$(OutDir)%(RecursiveDir)%(Filename)%(Extension)')" />
+    <Copy SourceFiles="@(NativeFiles)" DestinationFiles="@(NativeFiles->'$(OutDir)runtimes/%(RecursiveDir)%(Filename)%(Extension)')" />
+  </Target>
+</Project>

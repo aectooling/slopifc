@@ -1,0 +1,330 @@
+{
+  "ifcopenshell": "0.9.0.post1",
+  "cases": [
+    {
+      "fixture": "shared-graph.ifc.txt",
+      "case": "shared-map-point",
+      "input_sha256": "335ef975e89d9ce6c65da675928789667accb63dad04d38eddc850e8b5cd82b0",
+      "mutation": {
+        "204": "#204=IFCCARTESIANPOINT((1.,2.,0.));"
+      },
+      "queries": [
+        "traverse(Representation)",
+        "IsTypedBy.RelatingType.RepresentationMaps"
+      ],
+      "affected_products": [
+        {
+          "guid": "0Orc000000000000000230",
+          "from": 230,
+          "to": 230,
+          "routes": [
+            "IsTypedBy.RepresentationMaps",
+            "Representation"
+          ]
+        },
+        {
+          "guid": "0Orc000000000000000240",
+          "from": 240,
+          "to": 240,
+          "routes": [
+            "Representation"
+          ]
+        }
+      ],
+      "affected_types": [
+        {
+          "guid": "0Orc000000000000000220",
+          "from": 220
+        }
+      ]
+    },
+    {
+      "fixture": "edge-loop.ifc.txt",
+      "case": "redirect-vertex",
+      "input_sha256": "3cf69631a1b92ab88b42219a773ff8b8274beb60c6ba8746d64bff5bcab64c58",
+      "mutation": {
+        "52": "#52=IFCEDGE(#42,#43);"
+      },
+      "queries": [
+        "traverse(Representation)",
+        "IsTypedBy.RelatingType.RepresentationMaps"
+      ],
+      "affected_products": [
+        {
+          "guid": "0Orc000000000000000090",
+          "from": 90,
+          "to": 90,
+          "routes": [
+            "Representation"
+          ]
+        }
+      ],
+      "affected_types": [],
+      "topology": {
+        "adjacent_edges_share_vertex": {
+          "before": true,
+          "after": false
+        },
+        "loop_head_to_tail": {
+          "before": true,
+          "after": false
+        },
+        "redirected_coordinates_equal": true
+      }
+    },
+    {
+      "fixture": "model_149.ifc",
+      "case": "duplicate-missing-keys",
+      "input_sha256": "dbdfe701c87bff74275133bbdf7a77c243e67d9ed411dedf8c460aee37dd0457",
+      "mutation": {
+        "783": "GlobalId := GlobalId(#726)",
+        "832": "GlobalId := ''"
+      },
+      "queries": [
+        "by_type(IfcRoot).GlobalId on both sides"
+      ],
+      "duplicate_groups": [
+        {
+          "guid": "283iHQvir269IsLm$m90EW",
+          "from": [
+            726
+          ],
+          "to": [
+            726,
+            783
+          ]
+        }
+      ],
+      "invalid_to": [
+        832
+      ],
+      "unmatched_from": [
+        783,
+        832
+      ]
+    },
+    {
+      "fixture": "model_149.ifc",
+      "case": "pset-owners",
+      "input_sha256": "dbdfe701c87bff74275133bbdf7a77c243e67d9ed411dedf8c460aee37dd0457",
+      "mutation": {
+        "734": "#734=IFCPROPERTYSINGLEVALUE('LoadBearing',$,IFCBOOLEAN(.F.),$);"
+      },
+      "queries": [
+        "effective(IsTypedBy.RelatingType.HasPropertySets, then IsDefinedBy overriding by set and property name)"
+      ],
+      "field": "Pset_ColumnCommon.LoadBearing",
+      "affected_products": [
+        726,
+        783,
+        832,
+        892,
+        933,
+        982,
+        1031,
+        1108,
+        1149,
+        1202,
+        1288,
+        1329,
+        1370,
+        1411,
+        1452,
+        1511,
+        1552,
+        1593,
+        1634,
+        1675,
+        1697,
+        1719,
+        1741,
+        1763,
+        1816,
+        1869,
+        1918,
+        1967,
+        2016,
+        2065,
+        2106,
+        2155,
+        2204,
+        2281,
+        2322,
+        2371,
+        2416,
+        2493,
+        2534,
+        2591,
+        2684,
+        2779,
+        2820,
+        2861,
+        2902,
+        2979,
+        3020,
+        3061,
+        3102,
+        3143,
+        3195,
+        3218,
+        3267,
+        3316,
+        3388,
+        3441,
+        3490,
+        3539,
+        3576,
+        3737,
+        3776,
+        3812,
+        3841,
+        3877,
+        3895,
+        3911,
+        3927,
+        3965,
+        3982,
+        4016,
+        4052,
+        4112,
+        4129,
+        4145,
+        4162,
+        4188,
+        4205,
+        4221,
+        4237,
+        4253,
+        4291,
+        4308,
+        4324,
+        4341,
+        4400,
+        4417,
+        4433,
+        4450,
+        4476,
+        4493,
+        4509,
+        4525,
+        4541,
+        4579,
+        4596,
+        4612,
+        4629,
+        4688,
+        4705,
+        4721,
+        4737,
+        4753,
+        4769,
+        4785,
+        4801,
+        4817,
+        4849,
+        4865,
+        4879,
+        4893,
+        4907,
+        4921,
+        4935,
+        4949,
+        4963,
+        4977,
+        4991,
+        5005,
+        5019,
+        5033,
+        5062,
+        5077,
+        5091,
+        5105,
+        5119,
+        5133,
+        5147,
+        5161,
+        5175,
+        5189,
+        5203,
+        5217,
+        5231,
+        5245,
+        5274,
+        5289,
+        5303,
+        5317,
+        5331,
+        5345,
+        5359,
+        5373,
+        5387,
+        5401,
+        5415,
+        5429,
+        5443,
+        5457,
+        5486,
+        5501,
+        5515,
+        5529,
+        5543,
+        5557,
+        5571,
+        5585,
+        5599,
+        5613,
+        5627,
+        5641,
+        5655,
+        5669,
+        6740,
+        7070,
+        7972,
+        8292,
+        8314,
+        8858,
+        8880,
+        8902,
+        8924,
+        10420,
+        10475,
+        10476,
+        10477,
+        11869,
+        11870,
+        11871,
+        11872,
+        11873,
+        11874,
+        11944,
+        12848,
+        13020,
+        13127
+      ]
+    },
+    {
+      "fixture": "model_149.ifc",
+      "case": "containment-726",
+      "input_sha256": "dbdfe701c87bff74275133bbdf7a77c243e67d9ed411dedf8c460aee37dd0457",
+      "queries": [
+        "IfcWall(#726).ContainedInStructure.RelatingStructure"
+      ],
+      "storey": [
+        35
+      ]
+    },
+    {
+      "fixture": "model_149.ifc",
+      "case": "placement-726",
+      "input_sha256": "dbdfe701c87bff74275133bbdf7a77c243e67d9ed411dedf8c460aee37dd0457",
+      "queries": [
+        "IfcLocalPlacement chain of #726"
+      ],
+      "origin": [
+        -13.134059171,
+        10.753149892,
+        0.0
+      ]
+    }
+  ]
+}

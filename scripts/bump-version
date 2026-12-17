@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""Bump every public package version. Does not change the WASM ABI."""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SEMVER = re.compile(r"^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[-0-9A-Za-z.]+)?$")
+CHECKER = ROOT / "scripts" / "check-release-version"
+
+REPLACEMENTS = (
+    (
+        "packages/python/pyproject.toml",
+        re.compile(r'^(version\s*=\s*")([^"]+)(")', re.MULTILINE),
+    ),
+    (
+        "packages/python/src/slopifc/__init__.py",
+        re.compile(r'^(__version__\s*=\s*")([^"]+)(")', re.MULTILINE),
+    ),
+    (
+        "packages/wasm/src/core/runtime.ts",
+        re.compile(r"^(\s*version:\s*')([^']+)(')", re.MULTILINE),
+    ),
+    (
+        "src/slopifc/root.zig",
+        re.compile(r'^(pub const version\s*=\s*")([^"]+)(")', re.MULTILINE),
+    ),
+    (
+        "src/slopifc/c_abi.zig",
+        re.compile(r'(return\s+"slopifc )([^"]+)(")'),
+    ),
+    (
+        "build.zig.zon",
+        re.compile(r'^(\s*\.version\s*=\s*")([^"]+)(")', re.MULTILINE),
+    ),
+    (
+        "src/slopifc/native_abi.zig",
+        re.compile(r'(pub export fn slopifc_native_version\(\)[^{]+\{\s*return ")([^"]+)(")'),
+    ),
+    (
+        "packages/dotnet/SlopIfc/SlopIfc.csproj",
+        re.compile(r'(<Version>)([^<]+)(</Version>)'),
+    ),
+    (
+        "packages/dotnet/Consumer/Consumer.csproj",
+        re.compile(r'(<SlopIfcVersion\b[^>]*>)([^<]+)(</SlopIfcVersion>)'),
+    ),
+)
+
+
+def replace_one(path: Path, pattern: re.Pattern[str], new_version: str) -> None:
+    text = path.read_text(encoding="utf-8")
+    updated, count = pattern.subn(rf"\g<1>{new_version}\g<3>", text, count=1)
+    if count != 1:
+        raise SystemExit(f"{path}: expected one version literal, found {count}")
+    path.write_text(updated, encoding="utf-8")
+
+
+def bump_npm(new_version: str) -> None:
+    path = ROOT / "packages/wasm/package.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if "version" not in data:
+        raise SystemExit(f"{path}: missing version field")
+    data["version"] = new_version
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+def bump_changelog(new_version: str) -> None:
+    path = ROOT / "CHANGELOG.md"
+    text = path.read_text(encoding="utf-8")
+    heading = f"## {new_version}"
+    if re.search(rf"^## {re.escape(new_version)}$", text, re.MULTILINE):
+        return
+    prefix = "# Changelog\n"
+    if not text.startswith(prefix):
+        raise SystemExit(f"{path}: expected to start with '# Changelog'")
+    path.write_text(
+        f"{prefix}\n{heading}\n\n-\n\n{text[len(prefix):].lstrip()}",
+        encoding="utf-8",
+    )
+
+
+def main() -> int:
+    if len(sys.argv) != 2:
+        print("usage: scripts/bump-version <version>", file=sys.stderr)
+        return 2
+    parsed = SEMVER.fullmatch(sys.argv[1])
+    if parsed is None:
+        print(f"not semantic version syntax: {sys.argv[1]}", file=sys.stderr)
+        return 1
+    new_version = sys.argv[1].removeprefix("v")
+
+    check = subprocess.run([sys.executable, CHECKER], cwd=ROOT)
+    if check.returncode != 0:
+        print("refusing to bump until current versions already agree", file=sys.stderr)
+        return check.returncode
+
+    bump_npm(new_version)
+    for relative, pattern in REPLACEMENTS:
+        replace_one(ROOT / relative, pattern, new_version)
+    bump_changelog(new_version)
+
+    verify = subprocess.run([sys.executable, CHECKER, f"v{new_version}"], cwd=ROOT)
+    if verify.returncode != 0:
+        return verify.returncode
+    print(f"bumped public package versions to {new_version}")
+    print("edit CHANGELOG.md, then commit and merge before creating the GitHub release")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

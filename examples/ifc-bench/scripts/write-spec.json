@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "timestamp": "2026-01-01T00:00:00Z",
+  "editProducts": 10002,
+  "rename": 1000,
+  "pset": 10000,
+  "mesh": 10000,
+  "extrusion": 100000,
+  "mapped": 1000000,
+  "brep": 1,
+  "mappedPerProduct": 100,
+  "meshBatch": 500,
+  "extrusionBatch": 5000,
+  "psetName": "Pset_M4E",
+  "properties": [
+    ["Phase", "IfcLabel", "Review"],
+    ["Count", "IfcInteger", 7],
+    ["Length", "IfcLengthMeasure", 1.25],
+    ["Approved", "IfcBoolean", true],
+    ["Note", "IfcText", "M4-E benchmark"]
+  ],
+  "tetraPoints": [[0,0,0],[1,0,0],[0,1,0],[0,0,1]],
+  "tetraFaces": [[0,2,1],[0,1,3],[0,3,2],[1,2,3]]
+}

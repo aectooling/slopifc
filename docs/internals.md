@@ -1,0 +1,203 @@
+# Internals
+
+Technical notes for contributors: known limitations, performance techniques,
+and repository layout. For how to *use* slopifc, see the [README](../README.md)
+and the usage docs linked from there.
+
+## Known limitations
+
+Things that work today, and things that don't, listed by feature area.
+
+### Materials (color-only)
+
+- **Color only.** Diffuse RGB + alpha are extracted via the
+  `IfcRelAssociatesMaterial` → `IfcMaterial` →
+  `IfcMaterialDefinitionRepresentation` → `IfcRepresentation` →
+  `IfcStyledItem` → `IfcSurfaceStyle` → `IfcSurfaceStyleRendering` →
+  `IfcColourRgb` walk. Density, fire rating, thermal, acoustic, and
+  other physical properties are NOT extracted.
+- **No textures.** `IfcImageTexture` and `IfcBlobTexture` are
+  skipped. The resolver and OBJ/STEP/JSON emitters never reference
+  texture bindings.
+- **One representative profile material.** `IfcMaterialProfileSet` and its
+  usages resolve the first usable profile material for display, rather than
+  assigning separate colors to each profile in the set. If no usable material
+  is found, the product can fall back to the neutral default.
+- **Multi-language material names:** when a name is a
+  `IfcLabel`-with-locales, only the first locale is taken.
+- **Custom shader effects** (reflectivity and other rendering properties) are
+  reduced to diffuse color. OBJ MTL and JSON retain alpha; STEP currently
+  emits diffuse RGB and encodes nonopaque alpha as STEP rendering transparency (1 - alpha).
+- **Standalone `IfcStyledItem` bindings** on representation items are resolved
+  by OBJ and STEP and take precedence over product-level material color.
+
+### Geometry export
+
+- **`--geometry-scope`** on `convert` (OBJ / STEP / DXF): `building` (default),
+  `analytical` (`IfcSpace` / FootPrint reps), `void` (`IfcOpeningElement` debug
+  geometry). Comma-separated scopes are supported (`building,void`).
+- **IfcRelVoidsElement and booleans**: compatible full-depth openings are
+  subtracted as profile holes, including when the host profile already has
+  voids. Unsupported additional cuts on an already-voided profile retain its
+  existing hole-aware mesh in best-effort and unreported preparation, marked
+  incomplete with `opening_fallback`; strict preparation rejects that result.
+  In best-effort and unreported render preparation, a product whose geometry
+  fails a final precision check or its own work limit is excluded; strict
+  preparation rejects it.
+  Extruded Boolean cutters support simple planar
+  convex and concave profiles. Concave cutters are partitioned into convex
+  prisms and subtracted in sequence; plain half-spaces use mesh-plane clipping.
+  Unsupported or invalid Boolean operations report failure rather than restoring
+  an uncut operand. Best-effort diagnostics retain other supported items and
+  identify incomplete products. Clipped meshes can contain touching closed
+  fragments and internal faces; they are not necessarily a welded manifold
+  boundary suitable for solid Brep conversion.
+- **Geometry precision checks** on supported paths bound conversion of the
+  interpreted f64 mesh and its stored placements to serialized f32 geometry
+  against the selected IFC context precision. This does not establish exact
+  STEP-decimal or analytic-surface accuracy. Positional bounds and checks for
+  collapsed surfaces or solids do not establish global topology or manifoldness.
+- **Faceted normals** retain the established accumulation order and `+Z`
+  fallback for small finite sums. This preserves existing shading; it does not
+  correct every tiny-face or cancellation error. Nonfinite sums are rejected,
+  and finite sums whose squared length overflows use scaled normalization.
+- **IFC-XML (`.ifcxml`)** is still skipped. The corpus has 2 such
+  files; we report a clean format-gap error instead of segfaulting.
+- **1 file (`invalid.ifc`)** is genuinely broken — expected failure.
+
+## Parser architecture
+
+There are two active storage paths. Neither is a deprecated implementation.
+
+| Consumer | Storage | When values are decoded |
+| --- | --- | --- |
+| CLI, Python and public native/.NET parser | `IfcFile` | Eagerly at open; four common mesh types use typed columns. |
+| WASM model/session | `RecordStore` (`LazyFile` alias) | Record boundaries and string/binary payloads are checked at open; attribute values are decoded on demand. Geometry preparation projects the semantic rows it needs into a temporary `IfcFile`. |
+
+The strict parser and supported STEP profile are documented in
+[parser-contract.md](parser-contract.md). Indexed opening checks exchange markers, record boundaries and encoded
+payloads; it does not run the strict eager parser or schema validation profile.
+
+### Eager storage
+
+[`IfcFile`](../src/slopifc/parser/ifc_file.zig) owns source bytes, header,
+flat entity columns, and ID/type/GUID indexes. Express IDs and references are
+`u64`; file-local type IDs are `u16`. The
+[`TypeInterner`](../src/slopifc/parser/type_interner.zig) preserves the first
+spelling, compares names without ASCII case, scans tiny tables, and uses a
+hash index after the small-table threshold.
+
+A count pass reserves columns before the decode pass. Points, faces, outer
+bounds and polyloops have transactional typed decoders; other records use the
+general argument parser. Generic views of typed arguments are materialized
+once and cached. Nested argument lists share scratch storage. Unescaped strings
+borrow the source; escaped strings are decoded into the file's arena.
+
+Disk reads transfer their buffer to the parser. A UTF-8 BOM produces a suffix
+view while the original allocation remains available for cleanup. In-memory
+`parseBytes` copies input so the caller can release its buffer independently.
+Dense IDs use direct `u32` row tables; sparse IDs use hash indexes.
+
+### Indexed storage and browser sessions
+
+[`RecordStore`](../src/slopifc/parser/record_store.zig) retains source text,
+`u32` record starts, packed `u32` or full-width `u64` Express IDs, and `u16`
+type IDs. These three columns require **10 or 14 bytes per row**, plus the
+sentinel offset. That is a column payload calculation, not total model memory:
+source bytes, capacity, type tables, lookup indexes, scratch, render buffers
+and copied snapshots are additional allocations.
+
+[`EntityCursor`](../src/slopifc/parser/entity_cursor.zig) provides source-backed
+attribute access and topology iterators. Large aggregate values use a forward
+[token stream](../src/slopifc/parser/lazy_value.zig); the TypeScript
+[decoder](../packages/wasm/src/core/decode-value.ts) retains a bounded fast path
+for small flat aggregates. Selection indexing caches rows on demand. Semantic
+relationships are indexed in the [shared Zig core](../src/slopifc/semantic/relation_index.zig).
+
+The [session API](wasm.md) retains the worker model for lazy element queries
+and caches results. A one-shot snapshot owns copies that survive model closure;
+borrowed WASM table views require their prepared model to remain alive.
+
+### Scanning
+
+The [tokenizer](../src/slopifc/parser/step_tokenizer.zig) has checked decimal
+loops and 32-byte vector identifier/digit scans in non-Debug builds. Debug uses
+scalar scans. Source-level vector operations do not establish which instructions
+a particular target emits; an explicit WASM SIMD experiment remains separate.
+
+## Geometry and conversion
+
+- [`conversion.zig`](../src/slopifc/conversion.zig) shares format dispatch and
+  geometry STEP fallback between CLI and WASM. `.ifc` writes STEP exchange
+  syntax; `.step`/`.stp` export geometry. The legacy serializer-name helper
+  calls both “step”; use `conversion.Format` when choosing conversion behavior.
+- [`geom/prepared_geometry.zig`](../src/slopifc/geom/prepared_geometry.zig)
+  supplies the render builder used by native and WASM ABI adapters. Python
+  defaults to copied snapshots and supports retained native numeric arrays with
+  `copy=False`; .NET snapshots copy buffers. Owned geometry batches are available
+  in Zig, native, Python, .NET and WASM. WASM batches copy numeric buffers into
+  JavaScript-owned arrays; see [geometry batches](geometry-batches.md).
+- [`serializers/tess.zig`](../src/slopifc/serializers/tess.zig) shares product
+  source selection, scopes, opening/Boolean policy, proofs, per-product outcomes
+  and cleanup among text exporters, using the same source walker as rendering.
+  Workers claim products one at a time from a shared counter (cost is skewed
+  and clustered in source order); results and diagnostics commit in source
+  order. Measured local-source geometry is proved against final f64 text
+  coordinates, independently of GLB's model frame and f32 uploads. Incomplete
+  or unprovable routes can retain main's admitted world-f32 text geometry;
+  replacing that route must preserve admitted occurrences and source topology. Text zero-area triangles are reported and
+  removed. Writers expand local groups one at a time, borrowing indices and
+  allocating only f64 positions. STEP shares preparation across B-Rep and
+  tessellated fallback. Only products capable of carrying curves receive an
+  analytic metadata walk, in parallel; matching occurrence/topology/precision
+  is required, and enrichment never replaces canonical meshes or outcomes.
+- Mapped mesh caching still clones/transforms buffers on hits. Render output
+  deduplicates shared geometry, but that does not remove the preceding clone
+  work. Cache eviction and streaming need measured memory/ownership contracts.
+- [`MaterialTable`](../src/slopifc/materials/material_table.zig) shares color
+  deduplication across exporters. OBJ also interns exact flat normals with a
+  bounded lookup cache; resetting it can emit a duplicate normal later without
+  invalidating earlier face indices.
+- Allocation failures propagate through geometry mapping and preparation.
+  Opt-in [geometry diagnostics](geometry-diagnostics.md) report item and
+  product outcomes and fallbacks, with bounded detail records. Nested losses
+  are attributed to their owning leaf rather than individual faces or vertices;
+  diagnostics do not prove full IFC semantic or manifold correctness.
+
+## Performance evidence
+
+The [interactive explainer](performance.html) walks through these mechanisms.
+[benchmarks.md](benchmarks.md) identifies preserved measurements and reproduction
+commands. The September 26 CLI reference records raw samples, executable and
+fixture hashes, first-output observations and RSS. Older corpus speed ratios
+and per-technique percentages describe earlier builds; they are not current
+performance guarantees and cannot be added together.
+
+Use the compiler declared in [`build.zig.zon`](../build.zig.zon), currently Zig
+**0.17.1**, and a release build for current comparisons. CI reads that compiler
+version from the same file. Preserved benchmarks retain their original compiler
+versions; use those versions when reproducing historical measurements. Do not
+erase the build cache as a routine benchmark step: record the source, actual
+compiler, build command and artifact hash instead. CLI subprocess timing includes
+input reads and cleanup; Python/WASM in-process probes have different boundaries.
+
+## Repository map
+
+| Path | Responsibility |
+| --- | --- |
+| `src/cli/` | Commands, filesystem I/O, reporting and exit codes |
+| `src/slopifc/parser/` | STEP syntax, eager/indexed storage and value decoding |
+| `src/slopifc/schema/`, `codegen/` | Generated IFC metadata and EXPRESS generator |
+| `src/slopifc/semantic/` | Reusable relationship index |
+| `src/slopifc/geom/`, `materials/` | Geometry preparation, mapping and appearance |
+| `src/slopifc/tests/` | Precision and export fixtures shared by the CLI and WASM package tests |
+| `src/slopifc/serializers/` | Output writers and shared export preparation |
+| `src/slopifc/{c_abi,native_abi,wasm_abi}.zig` | Binding adapters and descriptors |
+| `include/`, `packages/{python,wasm,dotnet}/` | Public contracts and host wrappers |
+| `examples/`, `examples/scripts/` | Demo applications and shared asset staging |
+| `bench/`, `testdata/` | Measurement harnesses, summary reports and fixtures |
+
+`zig build test` runs the core, CLI and downstream public API tests;
+`zig build native-test` checks the public native ABI. Package and example checks
+remain separate. Generated schemas must be changed through their generator,
+then checked with `scripts/check-generated-schemas`.

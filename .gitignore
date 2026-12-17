@@ -1,0 +1,81 @@
+# Build artifacts
+.build/
+zig-cache/
+zig-out/
+.zig-cache/
+out/
+dist/
+examples/.site/
+
+# WASM artifacts (produced by `zig build wasm`)
+examples/wasm/slopifc.wasm
+
+# `.work/` is local scratch — plans, test scripts, summaries from agent runs
+.work/
+
+# Python C-extension artifacts (produced by `zig build python`)
+packages/python/src/slopifc/_slopifc_core.so
+packages/python/src/slopifc/lib_slopifc_core.so
+packages/python/**/*.so
+packages/python/**/*.dylib
+packages/python/**/*.pyd
+packages/python/**/*.dll
+packages/python/.hatch-native/
+
+# Managed build output and staged native NuGet assets
+packages/dotnet/**/bin/
+packages/dotnet/**/obj/
+packages/dotnet/SlopIfc/runtimes/
+packages/dotnet/**/*.nupkg
+packages/dotnet/**/*.snupkg
+
+# Vendored deps
+vendor/
+.opencascade/
+.cgal/
+
+# Test outputs (we keep testdata; goldens are regenerable)
+testdata/golden/
+testdata/output/
+
+# Conversion outputs (regenerate with `zigcconvert convert`)
+*.obj
+*.mtl
+*.dxf
+*.stp
+*.step
+
+# Local overrides
+.env
+.env.*
+!.env.example
+.dev.vars
+.dev.vars.*
+!.dev.vars.example
+.wrangler/
+*.local
+.DS_Store
+wt-phase0-fixes/
+wt-*
+
+# Python bytecode (codegen is build-time only)
+__pycache__/
+*.pyc
+# Bench outputs (regenerate via bench/README.md recipes)
+docs/bench-results.md
+bench/results/
+bench/**/.venv/
+bench/**/node_modules/
+/tmp/bench-results/
+
+# Historical review harnesses may still write raw output beside their reports.
+bench/**/raw/
+bench/**/final-raw/
+docs/benchmarks/**/raw/
+bench/**/*.cpuprofile
+docs/benchmarks/**/*.cpuprofile
+
+/examples/ifc-viewer/dist-profile/
+
+# Optional external benchmark models
+/samples/

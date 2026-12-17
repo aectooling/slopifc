@@ -1,0 +1,432 @@
+//! JSON serializer: metadata, grouped views, type counts, and entities.
+
+const std = @import("std");
+const host = @import("host.zig").serializer_dependencies;
+const common = host.common;
+const IfcFile = common.IfcFile;
+const EntityInstance = common.EntityInstance;
+const Argument = common.Argument;
+const ArgumentValue = common.ArgumentValue;
+
+/// JSON entity representations. The default retains the original numeric form.
+/// `exact_integers_v2` writes entity IDs and emitted references as decimal strings and
+/// wraps EXPRESS integers as `{"_integer":"..."}`. Real arguments remain JSON
+/// numbers. This preserves integer precision and distinguishes integer from real
+/// values even in consumers such as JavaScript's JSON.parse. STEP lexical spelling
+/// is not preserved. Complex instance bodies are not exposed as argument trees.
+/// Legacy numeric IDs and integers may be rounded by JSON.parse.
+/// The CLI uses the legacy form; Zig callers can opt in with
+/// `writeWithOptions(file, writer, .{ .format = .exact_integers_v2 })`.
+pub const Format = enum { legacy, exact_integers_v2 };
+
+pub const Options = struct {
+    format: Format = .legacy,
+};
+
+const ElementDecision = enum(u2) { unknown, reject, accept };
+
+/// Known schemas classify elements by type; unknown schemas depend on each
+/// instance. Reuse decisions between the group and entity passes, without
+/// allocating, and classify types beyond the bounded cache normally.
+const ElementFilter = struct {
+    file: *const IfcFile,
+    cache_by_type: bool,
+    decisions: [256]ElementDecision = @splat(.unknown),
+
+    fn init(file: *const IfcFile) ElementFilter {
+        const schema = file.header.schemaName() orelse return .{ .file = file, .cache_by_type = false };
+        return .{ .file = file, .cache_by_type = common.schemaIsAFor(schema) != null };
+    }
+
+    fn matchesAt(self: *ElementFilter, index: usize, inst: EntityInstance) bool {
+        if (!self.cache_by_type) return common.isElementFor(self.file, inst.type_name, inst);
+        const type_id = self.file.typeIdAt(index);
+        if (type_id >= self.decisions.len) return common.isElementFor(self.file, inst.type_name, inst);
+        return switch (self.decisions[type_id]) {
+            .accept => true,
+            .reject => false,
+            .unknown => blk: {
+                const matches = common.isElementFor(self.file, inst.type_name, inst);
+                self.decisions[type_id] = if (matches) .accept else .reject;
+                break :blk matches;
+            },
+        };
+    }
+};
+
+/// Serialize `file` as pretty-printed legacy JSON. Streams directly.
+pub fn write(file: *IfcFile, w: *std.Io.Writer) !void {
+    return writeWithOptions(file, w, .{});
+}
+
+/// Serialize with an explicit representation. `exact_integers_v2` includes the
+/// top-level `"formatVersion": 2` marker; the default adds no new fields.
+pub fn writeWithOptions(file: *IfcFile, w: *std.Io.Writer, options: Options) !void {
+    const format = options.format;
+    var element_filter = ElementFilter.init(file);
+    try w.writeAll("{\n");
+    if (format == .exact_integers_v2) try w.writeAll("  \"formatVersion\": 2,\n");
+
+    // ---- metadata ----
+    try w.writeAll("  \"metadata\": {\n");
+    const schema = file.header.schemaName() orelse "";
+    try w.print("    \"schema\": ", .{});
+    try common.writeJsonString(w, schema);
+    try w.writeAll(",\n");
+    try w.print("    \"source\": ", .{});
+    try common.writeJsonString(w, file.source_name);
+    try w.writeAll(",\n");
+    try w.print("    \"instanceCount\": {d},\n", .{file.instanceCount()});
+    try writeOptHeaderString(w, "fileDescription", file.header.file_description);
+    try writeOptHeaderString(w, "fileName", file.header.file_name);
+    try w.writeAll("    \"encoding\": ");
+    try common.writeJsonString(w, @tagName(file.encoding));
+    try w.writeAll("\n  },\n");
+
+    // ---- groups ----
+    // Last group ("relationships") must not emit a trailing comma.
+    try w.writeAll("  \"groups\": {\n");
+    const group_keys = [_][]const u8{ "projects", "sites", "buildings", "storeys", "units", "contexts", "elements", "relationships" };
+    for (group_keys, 0..) |gkey, i| {
+        const is_first = i == 0;
+        const is_last = i == group_keys.len - 1;
+        if (!is_first) try w.writeAll(",\n");
+        try writeGroupFor(file, w, gkey, format, &element_filter);
+        if (is_last) try w.writeByte('\n');
+    }
+    try w.writeAll("  },\n");
+
+    // ---- typeCounts ----
+    try writeTypeCounts(file, w);
+    try w.writeAll(",\n");
+
+    // ---- entities ----
+    try writeEntities(file, w, format, &element_filter);
+
+    try w.writeAll("}\n");
+}
+
+fn writeOptHeaderString(w: *std.Io.Writer, key: []const u8, value: ?[]const u8) !void {
+    try w.print("    \"{s}\": ", .{key});
+    if (value) |v| {
+        try common.writeJsonString(w, v);
+    } else {
+        try w.writeAll("null");
+    }
+    try w.writeAll(",\n");
+}
+
+fn writeGroupFor(file: *IfcFile, w: *std.Io.Writer, name: []const u8, format: Format, element_filter: *ElementFilter) !void {
+    try w.print("    \"{s}\": [", .{name});
+    if (std.mem.eql(u8, name, "projects")) {
+        try writeGroupByType(file, w, "IFCPROJECT", format);
+    } else if (std.mem.eql(u8, name, "sites")) {
+        try writeGroupByType(file, w, "IFCSITE", format);
+    } else if (std.mem.eql(u8, name, "buildings")) {
+        try writeGroupByType(file, w, "IFCBUILDING", format);
+    } else if (std.mem.eql(u8, name, "storeys")) {
+        try writeGroupByType(file, w, "IFCBUILDINGSTOREY", format);
+    } else if (std.mem.eql(u8, name, "units")) {
+        try writeGroupByPred(file, w, common.isUnit, format);
+    } else if (std.mem.eql(u8, name, "contexts")) {
+        try writeGroupByPred(file, w, common.isContext, format);
+    } else if (std.mem.eql(u8, name, "elements")) {
+        try writeElementGroup(file, w, format, element_filter);
+    } else if (std.mem.eql(u8, name, "relationships")) {
+        try writeGroupByPred(file, w, common.isRelationship, format);
+    } else {
+        unreachable;
+    }
+    try w.writeByte(']');
+}
+
+fn writeElementGroup(file: *const IfcFile, w: *std.Io.Writer, format: Format, element_filter: *ElementFilter) !void {
+    var first = true;
+    for (0..file.instanceCount()) |i| {
+        const inst = file.instanceAt(i);
+        if (!element_filter.matchesAt(i, inst)) continue;
+        if (!first) try w.writeByte(',');
+        first = false;
+        try writeGroupEntry(w, inst, format);
+    }
+}
+
+fn writeGroupByType(file: *IfcFile, w: *std.Io.Writer, type_name: []const u8, format: Format) !void {
+    var first = true;
+    var it = file.byType(type_name);
+    while (it.next()) |inst| {
+        if (!first) try w.writeByte(',');
+        first = false;
+        try writeGroupEntry(w, inst, format);
+    }
+}
+
+fn writeGroupByPred(
+    file: *const IfcFile,
+    w: *std.Io.Writer,
+    pred: *const fn (type_name: []const u8, inst: EntityInstance) bool,
+    format: Format,
+) !void {
+    var first = true;
+    for (0..file.instanceCount()) |i| {
+        const inst = file.instanceAt(i);
+        if (!pred(inst.type_name, inst)) continue;
+        if (!first) try w.writeByte(',');
+        first = false;
+        try writeGroupEntry(w, inst, format);
+    }
+}
+
+fn writeGroupEntry(w: *std.Io.Writer, inst: EntityInstance, format: Format) !void {
+    try w.writeAll("\n      {");
+    switch (format) {
+        .legacy => try w.print("\"id\": {d}, ", .{inst.id}),
+        .exact_integers_v2 => try w.print("\"id\": \"{d}\", ", .{inst.id}),
+    }
+    try w.writeAll("\"type\": ");
+    try common.writeJsonString(w, inst.type_name);
+    try w.writeAll(", \"guid\": ");
+    if (common.guidOf(inst)) |g| {
+        try common.writeJsonString(w, g);
+    } else {
+        try w.writeAll("null");
+    }
+    try w.writeAll(", \"name\": ");
+    if (common.nameOf(inst)) |n| {
+        try common.writeJsonString(w, n);
+    } else {
+        try w.writeAll("null");
+    }
+    try w.writeByte('}');
+}
+
+fn writeTypeCounts(file: *const IfcFile, w: *std.Io.Writer) !void {
+    try w.writeAll("  \"typeCounts\": {");
+    var first = true;
+    var it = file.by_type.iterator();
+    while (it.next()) |entry| {
+        if (!first) try w.writeAll(", ");
+        first = false;
+        try common.writeJsonString(w, file.types.name(entry.key_ptr.*));
+        try w.print(": {d}", .{entry.value_ptr.items.len});
+    }
+    try w.writeAll("}");
+}
+
+fn writeEntities(file: *IfcFile, w: *std.Io.Writer, format: Format, element_filter: *ElementFilter) !void {
+    const color_mod = host.color;
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    var color_index = try color_mod.ColorIndex.build(file, arena.allocator());
+
+    try w.writeAll("  \"entities\": [");
+    for (0..file.instanceCount()) |i| {
+        const inst = file.instanceAt(i);
+        if (i != 0) try w.writeByte(',');
+        try w.writeAll("\n    {");
+        switch (format) {
+            .legacy => try w.print("\"id\": {d}, \"type\": ", .{inst.id}),
+            .exact_integers_v2 => try w.print("\"id\": \"{d}\", \"type\": ", .{inst.id}),
+        }
+        try common.writeJsonString(w, inst.type_name);
+        try w.writeAll(", \"args\": ");
+        // Typed mesh types have empty `.args`; materialize before writing.
+        const args = if (inst.args.len == 0)
+            ((try file.materializeTypedArgsAt(i)) orelse inst.args)
+        else
+            inst.args;
+        try writeArgList(w, args, format);
+
+        // Per-entity material for IfcElement descendants only.
+        try w.writeAll(", \"material\": ");
+        if (element_filter.matchesAt(i, inst)) {
+            if (color_index.colorFor(file, inst.id)) |c| {
+                try w.writeAll("{\"name\":");
+                try common.writeJsonString(w, c.name);
+                try w.print(",\"color\":[{d},{d},{d},{d}]", .{ c.r, c.g, c.b, c.a });
+                try w.writeByte('}');
+            } else {
+                try w.writeAll("null");
+            }
+        } else {
+            try w.writeAll("null");
+        }
+        try w.writeByte('}');
+    }
+    if (file.instanceCount() != 0) try w.writeByte('\n');
+    try w.writeAll("  ]\n");
+}
+
+fn writeArgList(w: *std.Io.Writer, args: []const Argument, format: Format) !void {
+    try w.writeByte('[');
+    for (args, 0..) |arg, i| {
+        if (i != 0) try w.writeAll(", ");
+        try writeArg(w, &arg.value, format);
+    }
+    try w.writeByte(']');
+}
+
+fn writeArg(w: *std.Io.Writer, v: *const ArgumentValue, format: Format) !void {
+    switch (v.*) {
+        .omitted => try w.writeAll("null"),
+        .derived => try w.writeAll("{\"_derived\":true}"),
+        .integer => |i| switch (format) {
+            .legacy => try w.print("{d}", .{i}),
+            .exact_integers_v2 => try w.print("{{\"_integer\":\"{d}\"}}", .{i}),
+        },
+        .real => |r| try writeReal(w, r),
+        .string => |s| try common.writeJsonString(w, s),
+        .enum_ => |e| {
+            try w.writeAll("{\"_enum\":");
+            try common.writeJsonString(w, e);
+            try w.writeByte('}');
+        },
+        .ref_ => |r| switch (format) {
+            .legacy => try w.print("{{\"_ref\":{d}}}", .{r}),
+            .exact_integers_v2 => try w.print("{{\"_ref\":\"{d}\"}}", .{r}),
+        },
+        .binary => |b| {
+            try w.writeAll("{\"_binary\":{\"hex\":\"");
+            for (b.data) |byte| try w.print("{X:0>2}", .{byte});
+            try w.print("\",\"bitLength\":{d}}}}}", .{b.bit_length});
+        },
+        .list => |l| {
+            try w.writeByte('[');
+            for (l, 0..) |arg, i| {
+                if (i != 0) try w.writeAll(", ");
+                try writeArg(w, &arg.value, format);
+            }
+            try w.writeByte(']');
+        },
+        .typed_wrapper => |w2| {
+            try w.writeAll("{\"_typed_wrapper\":{\"name\":");
+            try common.writeJsonString(w, w2.name);
+            try w.writeAll(",\"inner\":[");
+            for (w2.inner, 0..) |arg, i| {
+                if (i != 0) try w.writeAll(", ");
+                try writeArg(w, &arg.value, format);
+            }
+            try w.writeAll("]}}");
+        },
+    }
+}
+
+/// NaN/Inf → null (invalid JSON numbers).
+fn writeReal(w: *std.Io.Writer, r: f64) !void {
+    if (std.math.isNan(r) or std.math.isInf(r)) {
+        try w.writeAll("null");
+    } else {
+        try w.print("{d}", .{r});
+    }
+}
+
+const parser = host.parser;
+
+const SAMPLE =
+    \\ISO-10303-21;
+    \\HEADER;
+    \\FILE_DESCRIPTION(('ViewDefinition [CoordinationView]'),'2;1');
+    \\FILE_NAME('rich.ifc','2026-06-20',(''),(''),'IfcOpenShell','x','y');
+    \\FILE_SCHEMA(('IFC4'));
+    \\ENDSEC;
+    \\DATA;
+    \\#1=IFCPROJECT('1xLPuw44rDRAZJaC2RCn6j',$,'Test Project',$,$,$,$,$,#5);
+    \\#2=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);
+    \\#5=IFCUNITASSIGNMENT((#3,#4,#2));
+    \\#9=IFCWALL('0hlbzyqa16BeGRMTUy_NEt',$,'Wall 1',$,$,$,$,$,.STANDARD.);
+    \\#10=IFCRELCONTAINEDINSPATIALSTRUCTURE('1JpO8v$w50n8$xPN37el8I',$,$,$,(#9),#8);
+    \\ENDSEC;
+    \\END-ISO-10303-21;
+;
+
+fn serializeSample(a: std.mem.Allocator) ![]u8 {
+    var file = try parser.parseBytes(a, SAMPLE, "rich.ifc");
+    defer file.deinit();
+    var aw: std.Io.Writer.Allocating = .init(a);
+    defer aw.deinit();
+    try write(&file, &aw.writer);
+    return try aw.toOwnedSlice();
+}
+
+test "JSON: entity count and types survive decoding" {
+    const a = std.testing.allocator;
+
+    var file = try parser.parseBytes(a, SAMPLE, "rich.ifc");
+    defer file.deinit();
+    const expected_count = file.instanceCount();
+
+    const json_bytes = try serializeSample(a);
+    defer a.free(json_bytes);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, json_bytes, .{});
+    defer parsed.deinit();
+
+    const entities = parsed.value.object.get("entities").?.array.items;
+    try std.testing.expectEqual(expected_count, entities.len);
+
+    var expected = std.StringHashMap(usize).init(a);
+    defer expected.deinit();
+    var it = file.by_type.iterator();
+    while (it.next()) |entry| {
+        try expected.put(file.types.name(entry.key_ptr.*), entry.value_ptr.items.len);
+    }
+    for (entities) |e| {
+        const t = e.object.get("type").?.string;
+        const cnt = expected.get(t) orelse 0;
+        try std.testing.expect(cnt > 0);
+        try expected.put(t, cnt - 1);
+    }
+}
+
+test "JSON: v2 preserves wide IDs, nested references and integer arguments" {
+    const a = std.testing.allocator;
+    const src = host.step_fixture.document("IFC4", &.{
+        "#9007199254740991=IFCPROJECT($);",
+        "#9007199254740993=IFCWALL('0hlbzyqa16BeGRMTUy_NEt');",
+        "#18446744073709551615=IFCCARTESIANPOINT((9007199254740993,-9223372036854775808,3.0));",
+        "#18446744073709551614=IFCFACEOUTERBOUND(#18446744073709551615,.T.);",
+        "#7=IFCX((#9007199254740993,#18446744073709551615),IFCANY(#18446744073709551615,9223372036854775807));",
+    });
+    var file = try parser.parseBytes(a, src, "wide");
+    defer file.deinit();
+
+    var legacy: std.Io.Writer.Allocating = .init(a);
+    defer legacy.deinit();
+    try write(&file, &legacy.writer);
+    var legacy_explicit: std.Io.Writer.Allocating = .init(a);
+    defer legacy_explicit.deinit();
+    try writeWithOptions(&file, &legacy_explicit.writer, .{});
+    try std.testing.expectEqualStrings(legacy.written(), legacy_explicit.written());
+    try std.testing.expect(std.mem.indexOf(u8, legacy.written(), "\"formatVersion\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, legacy.written(), "\"id\": 9007199254740993") != null);
+    try std.testing.expect(std.mem.indexOf(u8, legacy.written(), "{\"_ref\":18446744073709551615}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, legacy.written(), "9007199254740993, -9223372036854775808") != null);
+
+    var v2: std.Io.Writer.Allocating = .init(a);
+    defer v2.deinit();
+    try writeWithOptions(&file, &v2.writer, .{ .format = .exact_integers_v2 });
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, v2.written(), .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    try std.testing.expectEqual(@as(i64, 2), root.get("formatVersion").?.integer);
+    const groups = root.get("groups").?.object;
+    try std.testing.expectEqualStrings("9007199254740991", groups.get("projects").?.array.items[0].object.get("id").?.string);
+    try std.testing.expectEqualStrings("9007199254740993", groups.get("elements").?.array.items[0].object.get("id").?.string);
+
+    const entities = root.get("entities").?.array.items;
+    try std.testing.expectEqualStrings("9007199254740991", entities[0].object.get("id").?.string);
+    try std.testing.expectEqualStrings("9007199254740993", entities[1].object.get("id").?.string);
+    try std.testing.expectEqualStrings("18446744073709551615", entities[2].object.get("id").?.string);
+    const coordinates = entities[2].object.get("args").?.array.items[0].array.items;
+    try std.testing.expectEqualStrings("9007199254740993", coordinates[0].object.get("_integer").?.string);
+    try std.testing.expectEqualStrings("-9223372036854775808", coordinates[1].object.get("_integer").?.string);
+    try std.testing.expectEqual(@as(i64, 3), coordinates[2].integer); // real remains a JSON number
+    const fob = entities[3].object.get("args").?.array.items;
+    try std.testing.expectEqualStrings("18446744073709551615", fob[0].object.get("_ref").?.string);
+    const args = entities[4].object.get("args").?.array.items;
+    try std.testing.expectEqualStrings("9007199254740993", args[0].array.items[0].object.get("_ref").?.string);
+    try std.testing.expectEqualStrings("18446744073709551615", args[0].array.items[1].object.get("_ref").?.string);
+    const inner = args[1].object.get("_typed_wrapper").?.object.get("inner").?.array.items;
+    try std.testing.expectEqualStrings("18446744073709551615", inner[0].object.get("_ref").?.string);
+    try std.testing.expectEqualStrings("9223372036854775807", inner[1].object.get("_integer").?.string);
+}

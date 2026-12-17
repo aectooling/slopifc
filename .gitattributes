@@ -1,0 +1,12 @@
+*.ifc text eol=lf
+*.zig text eol=lf
+# Embedded IFC text fixtures use LF-sensitive test replacements.
+*.ifc.txt text eol=lf
+bench/review/2026-10-10/**/*.json linguist-generated=true
+docs/plans/ifc-write-edit-m0/*-results.json linguist-generated=true
+bench/read-guard/** text eol=lf
+# Compare v1 oracle and golden fixtures are byte-pinned.
+src/slopifc/edit/compare/oracle/** text eol=lf
+src/slopifc/edit/compare/golden/** text eol=lf
+# Git hooks run under sh on Linux, so keep LF endings.
+.githooks/* text eol=lf

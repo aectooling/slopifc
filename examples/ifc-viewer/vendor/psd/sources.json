@@ -1,0 +1,114 @@
+{
+  "repository": "https://github.com/buildingSMART/Standards-builds",
+  "commit": "a97ada52869d78dfdd2166735fa33f54fa712f81",
+  "files": [
+    {
+      "file": "IFC2X3/Pset_WallCommon.xml",
+      "url": "https://raw.githubusercontent.com/buildingSMART/Standards-builds/a97ada52869d78dfdd2166735fa33f54fa712f81/IFC/RELEASE/IFC2x3/TC1/PSD/IfcSharedBldgElements/Pset_WallCommon.xml",
+      "archiveEntry": null,
+      "sha256": "d53c3e410ece094bcd9d3ff761206f44d114692049551c82d8599493f0ee67c8"
+    },
+    {
+      "file": "IFC2X3/Pset_SlabCommon.xml",
+      "url": "https://raw.githubusercontent.com/buildingSMART/Standards-builds/a97ada52869d78dfdd2166735fa33f54fa712f81/IFC/RELEASE/IFC2x3/TC1/PSD/IfcSharedBldgElements/Pset_SlabCommon.xml",
+      "archiveEntry": null,
+      "sha256": "28d1a8e9128b93b81bc96ba1a419c98fdd316c91d62585adb02574d2d4bca7c9"
+    },
+    {
+      "file": "IFC2X3/Pset_ColumnCommon.xml",
+      "url": "https://raw.githubusercontent.com/buildingSMART/Standards-builds/a97ada52869d78dfdd2166735fa33f54fa712f81/IFC/RELEASE/IFC2x3/TC1/PSD/IfcSharedBldgElements/Pset_ColumnCommon.xml",
+      "archiveEntry": null,
+      "sha256": "fb317fc7c7d8a7524c9d6dbaefa7c4ccfeeedc8316e1ef9acb4cf43ff88c565a"
+    },
+    {
+      "file": "IFC2X3/Pset_BeamCommon.xml",
+      "url": "https://raw.githubusercontent.com/buildingSMART/Standards-builds/a97ada52869d78dfdd2166735fa33f54fa712f81/IFC/RELEASE/IFC2x3/TC1/PSD/IfcSharedBldgElements/Pset_BeamCommon.xml",
+      "archiveEntry": null,
+      "sha256": "37dc0f0a3741c75ccacc1d47095bbe8aec6b36d4418ec3d42632035314d454b3"
+    },
+    {
+      "file": "IFC2X3/Pset_DoorCommon.xml",
+      "url": "https://raw.githubusercontent.com/buildingSMART/Standards-builds/a97ada52869d78dfdd2166735fa33f54fa712f81/IFC/RELEASE/IFC2x3/TC1/PSD/IfcSharedBldgElements/Pset_DoorCommon.xml",
+      "archiveEntry": null,
+      "sha256": "f6272d083070f4b6685f9271ed20cfde9818383832f6f55e16e714929cba4642"
+    },
+    {
+      "file": "IFC2X3/Pset_WindowCommon.xml",
+      "url": "https://raw.githubusercontent.com/buildingSMART/Standards-builds/a97ada52869d78dfdd2166735fa33f54fa712f81/IFC/RELEASE/IFC2x3/TC1/PSD/IfcSharedBldgElements/Pset_WindowCommon.xml",
+      "archiveEntry": null,
+      "sha256": "fc1531602e6e92269e9a980f0bb9ec5e33f9640d8d6b63f3b58c7abaf0ae565c"
+    },
+    {
+      "file": "IFC4/Pset_WallCommon.xml",
+      "url": "https://raw.githubusercontent.com/buildingSMART/Standards-builds/a97ada52869d78dfdd2166735fa33f54fa712f81/IFC/RELEASE/IFC4/ADD2_TC1/HTML/psd/Pset_WallCommon.xml",
+      "archiveEntry": null,
+      "sha256": "996d546c74654213a3b5a708ec7776625bf4876daba5ba1d4d54bcfcdc6d7b27"
+    },
+    {
+      "file": "IFC4/Pset_SlabCommon.xml",
+      "url": "https://raw.githubusercontent.com/buildingSMART/Standards-builds/a97ada52869d78dfdd2166735fa33f54fa712f81/IFC/RELEASE/IFC4/ADD2_TC1/HTML/psd/Pset_SlabCommon.xml",
+      "archiveEntry": null,
+      "sha256": "b5aa22772fc437de093d785abe4d6340f7e4ea0ca816df095029aad48fdad182"
+    },
+    {
+      "file": "IFC4/Pset_ColumnCommon.xml",
+      "url": "https://raw.githubusercontent.com/buildingSMART/Standards-builds/a97ada52869d78dfdd2166735fa33f54fa712f81/IFC/RELEASE/IFC4/ADD2_TC1/HTML/psd/Pset_ColumnCommon.xml",
+      "archiveEntry": null,
+      "sha256": "1097138003d2703a8dccafd373187ef6e6fec06636b402dcc7e430c2fa563345"
+    },
+    {
+      "file": "IFC4/Pset_BeamCommon.xml",
+      "url": "https://raw.githubusercontent.com/buildingSMART/Standards-builds/a97ada52869d78dfdd2166735fa33f54fa712f81/IFC/RELEASE/IFC4/ADD2_TC1/HTML/psd/Pset_BeamCommon.xml",
+      "archiveEntry": null,
+      "sha256": "2843abf8891b0f74373970c548fa537696e82db4dfcf4dc5e4c34cd52aaeb00d"
+    },
+    {
+      "file": "IFC4/Pset_DoorCommon.xml",
+      "url": "https://raw.githubusercontent.com/buildingSMART/Standards-builds/a97ada52869d78dfdd2166735fa33f54fa712f81/IFC/RELEASE/IFC4/ADD2_TC1/HTML/psd/Pset_DoorCommon.xml",
+      "archiveEntry": null,
+      "sha256": "81e331565b4e97048c46f8cd2faa3745c5427585ed81aeeb838176b925cad52a"
+    },
+    {
+      "file": "IFC4/Pset_WindowCommon.xml",
+      "url": "https://raw.githubusercontent.com/buildingSMART/Standards-builds/a97ada52869d78dfdd2166735fa33f54fa712f81/IFC/RELEASE/IFC4/ADD2_TC1/HTML/psd/Pset_WindowCommon.xml",
+      "archiveEntry": null,
+      "sha256": "4543504eb0fb3c0b8a54a1803b47d3b675ad1bb3766df1af6de9c9f6677109d4"
+    },
+    {
+      "file": "IFC4X3_ADD2/Pset_WallCommon.xml",
+      "url": "https://raw.githubusercontent.com/buildingSMART/Standards-builds/a97ada52869d78dfdd2166735fa33f54fa712f81/IFC/RELEASE/IFC4_3/HTML/annex-a-psd.zip",
+      "archiveEntry": "Pset_WallCommon.xml",
+      "sha256": "7efd3b2fb33d8f4b7362eebd8406815df4844475f580865494ce4a5661cbf95d"
+    },
+    {
+      "file": "IFC4X3_ADD2/Pset_SlabCommon.xml",
+      "url": "https://raw.githubusercontent.com/buildingSMART/Standards-builds/a97ada52869d78dfdd2166735fa33f54fa712f81/IFC/RELEASE/IFC4_3/HTML/annex-a-psd.zip",
+      "archiveEntry": "Pset_SlabCommon.xml",
+      "sha256": "fdd5e275fdc6e2d39180c096c63d07c3becabfb6728cabdb892acd1611388fcf"
+    },
+    {
+      "file": "IFC4X3_ADD2/Pset_ColumnCommon.xml",
+      "url": "https://raw.githubusercontent.com/buildingSMART/Standards-builds/a97ada52869d78dfdd2166735fa33f54fa712f81/IFC/RELEASE/IFC4_3/HTML/annex-a-psd.zip",
+      "archiveEntry": "Pset_ColumnCommon.xml",
+      "sha256": "a4f21f03c9ca55872912502803a8d869d96c895a6a12115b11207e8fbce42589"
+    },
+    {
+      "file": "IFC4X3_ADD2/Pset_BeamCommon.xml",
+      "url": "https://raw.githubusercontent.com/buildingSMART/Standards-builds/a97ada52869d78dfdd2166735fa33f54fa712f81/IFC/RELEASE/IFC4_3/HTML/annex-a-psd.zip",
+      "archiveEntry": "Pset_BeamCommon.xml",
+      "sha256": "c85bc5c5a9841d9015bb2fc0dc7247c56e9680e646580554ffbf2447794b7b5c"
+    },
+    {
+      "file": "IFC4X3_ADD2/Pset_DoorCommon.xml",
+      "url": "https://raw.githubusercontent.com/buildingSMART/Standards-builds/a97ada52869d78dfdd2166735fa33f54fa712f81/IFC/RELEASE/IFC4_3/HTML/annex-a-psd.zip",
+      "archiveEntry": "Pset_DoorCommon.xml",
+      "sha256": "23e3946d4aabd7daaa3a2646cb59d4b0b1037761266b1955f5dfa59688bfa010"
+    },
+    {
+      "file": "IFC4X3_ADD2/Pset_WindowCommon.xml",
+      "url": "https://raw.githubusercontent.com/buildingSMART/Standards-builds/a97ada52869d78dfdd2166735fa33f54fa712f81/IFC/RELEASE/IFC4_3/HTML/annex-a-psd.zip",
+      "archiveEntry": "Pset_WindowCommon.xml",
+      "sha256": "117bba1db9946e3fde201e90ce715c8a2bffecdb2f39f30c042a84703fc60711"
+    }
+  ]
+}

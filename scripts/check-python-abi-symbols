@@ -1,0 +1,347 @@
+#!/usr/bin/env python3
+"""Reject missing or unexpected slopifc symbols in Python native libraries."""
+
+from __future__ import annotations
+
+import re
+import subprocess
+import sys
+import tempfile
+import zipfile
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+ALLOWLIST = {
+    "slopifc_native_geometry_iterator_create",
+    "slopifc_native_geometry_iterator_create_quality",
+    "slopifc_native_geometry_iterator_next",
+    "slopifc_native_geometry_iterator_cancel",
+    "slopifc_native_geometry_iterator_close",
+    "slopifc_native_geometry_iterator_memory",
+    "slopifc_native_geometry_iterator_report",
+    "slopifc_native_geometry_batch_descriptor",
+    "slopifc_native_geometry_batch_close",
+    "slopifc_analytic_context_create",
+    "slopifc_analytic_context_close",
+    "slopifc_analytic_query",
+    "slopifc_analytic_json",
+    "slopifc_analytic_result_close",
+    "slopifc_semantic_context_create",
+    "slopifc_semantic_context_close",
+    "slopifc_semantic_query",
+    "slopifc_semantic_json",
+    "slopifc_semantic_query_binary",
+    "slopifc_semantic_binary",
+    "slopifc_semantic_result_close",
+    "slopifc_geometry_abi_version",
+    "slopifc_geometry_prepare",
+    "slopifc_geometry_prepare_selected",
+    "slopifc_geometry_prepare_reported",
+    "slopifc_geometry_prepare_quality",
+    "slopifc_geometry_report_json",
+    "slopifc_geometry_report_close",
+    "slopifc_geometry_descriptor",
+    "slopifc_geometry_close",
+    "slopifc_close",
+    "slopifc_python_close_owned",
+    "slopifc_python_file_schema",
+    "slopifc_python_entity_type",
+    "slopifc_python_entity_get_attr_name",
+    "slopifc_python_file_validate_json",
+    "slopifc_python_file_georeferencing_json",
+    "slopifc_python_file_validate_json_with_error",
+    "slopifc_python_file_georeferencing_json_with_error",
+    "slopifc_c_abi_version",
+    "slopifc_entity_get_attr_count",
+    "slopifc_entity_get_attr_name",
+    "slopifc_entity_is_a",
+    "slopifc_entity_query_value",
+    "slopifc_entity_query_children",
+    "slopifc_entity_query_numeric",
+    "slopifc_entity_type",
+    "slopifc_file_by_guid",
+    "slopifc_file_by_id",
+    "slopifc_file_count",
+    "slopifc_file_entity_id_at",
+    "slopifc_file_entity_ids",
+    "slopifc_file_query_type_ids",
+    "slopifc_file_schema",
+    "slopifc_file_validate_json",
+    "slopifc_file_georeferencing_json",
+    "slopifc_free_string",
+    "slopifc_last_error",
+    "slopifc_open_bytes",
+    "slopifc_open_owned_source",
+    "slopifc_source_alloc",
+    "slopifc_source_free",
+    "slopifc_version",
+    "slopifc_native_edit_abi_version",
+    "slopifc_native_edit_features",
+    "slopifc_native_edit_value_wire_version",
+    "slopifc_native_edit_last_error",
+    "slopifc_native_edit_error_view",
+    "slopifc_native_edit_error_release",
+    "slopifc_native_edit_result_view",
+    "slopifc_native_edit_result_release",
+    "slopifc_native_edit_cancel_create",
+    "slopifc_native_edit_cancel_request",
+    "slopifc_native_edit_cancel_release",
+    "slopifc_native_edit_open_bytes",
+    "slopifc_native_edit_open_path",
+    "slopifc_native_edit_close",
+    "slopifc_native_edit_retain",
+    "slopifc_native_edit_release",
+    "slopifc_native_edit_is_closed",
+    "slopifc_native_edit_get_revision",
+    "slopifc_native_edit_get_state",
+    "slopifc_native_edit_get_change_summary",
+    "slopifc_native_edit_commit",
+    "slopifc_native_edit_undo",
+    "slopifc_native_edit_redo",
+    "slopifc_native_edit_can_clear_history",
+    "slopifc_native_edit_clear_history",
+    "slopifc_native_edit_save_begin",
+    "slopifc_native_edit_save_next",
+    "slopifc_native_edit_save_accept",
+    "slopifc_native_edit_save_buffered",
+    "slopifc_native_edit_mark_saved",
+    "slopifc_native_edit_release_save",
+    "slopifc_native_edit_save_publish_path",
+    "slopifc_native_edit_save_publish_path_ex",
+    "slopifc_native_edit_path_identity",
+    "slopifc_native_edit_path_identity_view",
+    "slopifc_native_edit_path_identity_release",
+    "slopifc_native_edit_drain_path_verifiers",
+    "slopifc_native_edit_mark_path_saved",
+    "slopifc_native_edit_path_publication_status",
+    "slopifc_native_edit_release_path_receipt",
+    "slopifc_native_edit_path_outcome_view",
+    "slopifc_native_edit_path_outcome_release",
+    "slopifc_native_edit_cursor_begin",
+    "slopifc_native_edit_read_entities",
+    "slopifc_native_edit_find_entity",
+    "slopifc_native_edit_find_element_by_guid",
+    "slopifc_native_edit_project_metadata",
+    "slopifc_native_edit_get_type_counts",
+    "slopifc_native_edit_query_type",
+    "slopifc_native_edit_get_schema",
+    "slopifc_native_edit_get_attribute_name",
+    "slopifc_native_edit_read_value",
+    "slopifc_native_edit_query_semantics",
+    "slopifc_native_edit_query_semantics_binary",
+    "slopifc_native_edit_get_source_digest",
+    "slopifc_native_edit_diff",
+    "slopifc_native_edit_result_read_view",
+    "slopifc_native_edit_result_helper_view",
+    "slopifc_native_edit_error_referrers",
+    "slopifc_native_edit_set_property_value",
+    "slopifc_native_edit_set_property_values",
+    "slopifc_native_edit_add_property_set",
+    "slopifc_native_edit_update_relationship_members",
+    "slopifc_native_edit_remove_added_property_set",
+    "slopifc_native_edit_generate_global_id",
+    "slopifc_native_edit_freeze_base",
+    "slopifc_native_edit_open_overlay",
+    "slopifc_native_edit_apply_edit_list",
+    "slopifc_native_edit_result_edit_list_view",
+    "slopifc_native_edit_canonical_edit_list",
+    "slopifc_native_edit_get_edit_ledger",
+    "slopifc_native_edit_get_ledger_elements",
+    "slopifc_native_edit_enumeration_values",
+    "slopifc_native_edit_get_element_data",
+    "slopifc_native_edit_get_element_identity",
+    "slopifc_native_edit_get_edit_context",
+    "slopifc_native_edit_clear_cache",
+    "slopifc_native_edit_attach",
+    "slopifc_native_edit_abort_transaction",
+    "slopifc_native_edit_begin_transaction",
+    "slopifc_native_edit_bootstrap",
+    "slopifc_native_edit_storeys",
+    "slopifc_native_edit_create",
+    "slopifc_native_edit_create_typed",
+    "slopifc_native_edit_create_typed_at",
+    "slopifc_native_edit_bim_command",
+    "slopifc_native_edit_bim_execute",
+    "slopifc_native_edit_bim_query",
+    "slopifc_native_edit_byog",
+    "slopifc_native_edit_mapped_items",
+    "slopifc_native_edit_products",
+    "slopifc_native_edit_publish_transaction",
+    "slopifc_native_edit_reserve_ids",
+    "slopifc_native_edit_result_created_view",
+    "slopifc_native_edit_stage_attributes",
+    "slopifc_native_edit_stamp_header",
+    "slopifc_native_edit_swept_solids",
+    "slopifc_native_edit_triangle_meshes",
+    "slopifc_native_edit_view_acquire",
+    "slopifc_native_edit_view_acquire_pair",
+    "slopifc_native_edit_view_info",
+    "slopifc_native_edit_view_read",
+    "slopifc_native_edit_view_release",
+    "slopifc_native_edit_view_stats",
+    "slopifc_native_edit_reference_owners",
+    "slopifc_native_edit_visible_property_users",
+    "slopifc_native_edit_visible_property_user_count",
+    "slopifc_native_edit_get_owner_history",
+    "slopifc_native_edit_find_property_by_name",
+    "slopifc_native_edit_find_properties_by_name",
+    "slopifc_native_edit_prepare_reference_index",
+    "slopifc_native_edit_get_reference_index_info",
+    "slopifc_native_edit_release_reference_index",
+    "slopifc_native_edit_set_attribute",
+    "slopifc_native_edit_set_attributes",
+    "slopifc_native_edit_set_property",
+    "slopifc_native_edit_inspect_edit",
+    "slopifc_native_edit_inspect_edits",
+    "slopifc_native_edit_get_property_scope",
+    "slopifc_native_edit_delete",
+    "slopifc_native_edit_delete_index",
+    "slopifc_native_edit_remove_product",
+    "slopifc_native_edit_remove_relationship_member",
+    "slopifc_native_edit_drop_property_set",
+    "slopifc_native_edit_purge_unreferenced",
+    "slopifc_native_edit_apply_commands",
+    "slopifc_native_edit_error_command_index",
+    # M6 A1b live validation.
+    "slopifc_native_edit_validate",
+    "slopifc_native_edit_validate_preflight",
+    "slopifc_native_edit_point_retain",
+    "slopifc_native_edit_point_release",
+    "slopifc_native_edit_point_list",
+    "slopifc_native_edit_compare_views",
+    "slopifc_native_edit_result_compare_view",
+    "slopifc_native_edit_compare_page",
+    # Public slopifc_native.h exports added on ifc-write-edit (analytic Breps, open
+    # diagnostics, checked close, transform).
+    "slopifc_native_edit_analytic_breps",
+    "slopifc_native_edit_close_checked",
+    "slopifc_native_edit_get_open_diagnostics",
+    "slopifc_native_edit_transform_plan",
+    "slopifc_native_edit_transform_release",
+    "slopifc_native_edit_transform_report",
+    "slopifc_native_edit_transform_write",
+    "slopifc_native_edit_compare_value",
+    "slopifc_native_ids_evaluate",
+}
+LIBRARY_GLOBS = (
+    "zig-out/lib/_slopifc_core.so",
+    "zig-out/lib/_slopifc_core.dylib",
+    "zig-out/lib/_slopifc_core.dll",
+    "packages/python/src/slopifc/_slopifc_core.so",
+    "packages/python/src/slopifc/_slopifc_core.dylib",
+    "packages/python/src/slopifc/_slopifc_core.dll",
+    "packages/python/.hatch-native/lib/_slopifc_core.so",
+    "packages/python/.hatch-native/lib/_slopifc_core.dylib",
+    "packages/python/.hatch-native/lib/_slopifc_core.dll",
+)
+
+
+def exported_symbols(library: Path) -> set[str]:
+    attempts = (
+        ["nm", "-gU", str(library)],
+        ["nm", "-g", "--defined-only", str(library)],
+        ["objdump", "-p", str(library)],
+        ["dumpbin", "/exports", str(library)],
+        ["zig", "objdump", "--exports", str(library)],
+    )
+    inspected = False
+    for command in attempts:
+        try:
+            result = subprocess.run(command, capture_output=True, text=True)
+        except FileNotFoundError:
+            continue
+        if result.returncode != 0:
+            continue
+        inspected = True
+        # Match export rows, never DLL names, import tables, or diagnostic text.
+        if command[0] == "nm":
+            pattern = r"^\s*[0-9a-fA-F]+\s+[A-Za-z]\s+_?(slopifc_[A-Za-z0-9_]+)\s*$"
+            output = result.stdout
+        elif command[0] == "dumpbin":
+            pattern = r"^\s*\d+\s+[0-9a-fA-F]+\s+[0-9a-fA-F]+\s+(slopifc_[A-Za-z0-9_]+)(?:\s|$)"
+            output = result.stdout
+        elif command[0] == "zig":
+            output = result.stdout.partition("Exports from ")[2]
+            pattern = r"^\s*[0-9a-fA-F]+\s+[0-9a-fA-F]+\s+[0-9a-fA-F]+\s+\|\s+(slopifc_[A-Za-z0-9_]+)\s*$"
+        else:
+            # GNU objdump lists names after this heading; imports precede it.
+            if "[Ordinal/Name Pointer] Table" in result.stdout:
+                output = result.stdout.partition("[Ordinal/Name Pointer] Table")[2]
+                pattern = r"^\s*\[\s*\d+\]\s+(slopifc_[A-Za-z0-9_]+)\s*$"
+            else:
+                # LLVM objdump uses ordinal/RVA rows, including on macOS.
+                output = result.stdout.partition("Export Table:")[2]
+                pattern = r"^\s*\d+\s+0x[0-9a-fA-F]+\s+(slopifc_[A-Za-z0-9_]+)\s*$"
+        symbols = set(re.findall(pattern, output, re.MULTILINE))
+        if symbols:
+            return symbols
+    if not inspected:
+        raise RuntimeError(f"no supported export tool could inspect {library}")
+    return set()
+
+
+def wheel_symbols(wheel: Path) -> tuple[str, set[str]]:
+    with zipfile.ZipFile(wheel) as archive:
+        members = [
+            name
+            for name in archive.namelist()
+            if Path(name).name.startswith("_slopifc_core.")
+        ]
+        if len(members) != 1:
+            raise RuntimeError(
+                f"expected one Python native library in {wheel}, found {len(members)}"
+            )
+        member = members[0]
+        with tempfile.TemporaryDirectory(prefix="slopifc-abi-") as directory:
+            archive.extract(member, directory)
+            return f"{wheel}!{member}", exported_symbols(Path(directory) / member)
+
+
+def expand_inputs(arguments: list[str]) -> list[Path]:
+    paths: list[Path] = []
+    for argument in arguments:
+        path = Path(argument).resolve()
+        if path.is_dir():
+            paths.extend(sorted(path.glob("*.whl")))
+        else:
+            paths.append(path)
+    return list(dict.fromkeys(paths))
+
+
+def main() -> int:
+    if len(sys.argv) > 1:
+        libraries = expand_inputs(sys.argv[1:])
+    else:
+        libraries = [ROOT / pattern for pattern in LIBRARY_GLOBS if (ROOT / pattern).is_file()]
+    libraries = list(dict.fromkeys(libraries))
+    if not libraries:
+        print("no Python native library found; run `zig build python` first", file=sys.stderr)
+        return 1
+
+    failed = False
+    for library in libraries:
+        if not library.is_file():
+            print(f"missing library: {library}", file=sys.stderr)
+            failed = True
+            continue
+        if library.suffix == ".whl":
+            label, actual = wheel_symbols(library)
+        else:
+            label, actual = str(library), exported_symbols(library)
+        missing = sorted(ALLOWLIST - actual)
+        unexpected = sorted(actual - ALLOWLIST)
+        if missing or unexpected:
+            failed = True
+            print(f"Python ABI mismatch in {label}:", file=sys.stderr)
+            for symbol in missing:
+                print(f"  missing: {symbol}", file=sys.stderr)
+            for symbol in unexpected:
+                print(f"  unexpected: {symbol}", file=sys.stderr)
+        else:
+            print(f"Python ABI symbols match: {label}")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

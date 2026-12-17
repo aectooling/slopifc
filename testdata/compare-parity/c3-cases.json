@@ -1,0 +1,1073 @@
+{
+  "version": 1,
+  "rows": 2,
+  "cases": [
+    {
+      "id": "golden_walls",
+      "before": "walls-before.ifc.txt",
+      "after": "walls-after.ifc.txt"
+    },
+    {
+      "id": "original_current",
+      "before": "walls-before.ifc.txt",
+      "after_edits": [
+        {
+          "op": "set_attribute",
+          "target": "110",
+          "name": "Name",
+          "value": {
+            "kind": "string",
+            "value": "Edited"
+          }
+        }
+      ],
+      "fast": true
+    },
+    {
+      "id": "swapped",
+      "before": "walls-before.ifc.txt",
+      "before_edits": [
+        {
+          "op": "set_attribute",
+          "target": "110",
+          "name": "Name",
+          "value": {
+            "kind": "string",
+            "value": "Edited"
+          }
+        }
+      ],
+      "fast": true
+    },
+    {
+      "id": "u64",
+      "before": "walls-u64.ifc.txt",
+      "after_edits": [
+        {
+          "op": "set_attribute",
+          "target": "18446744073709550110",
+          "name": "Name",
+          "value": {
+            "kind": "string",
+            "value": "High"
+          }
+        }
+      ],
+      "fast": true
+    },
+    {
+      "id": "sibling_overlays",
+      "before": "walls-before.ifc.txt",
+      "before_edits": [
+        {
+          "op": "set_attribute",
+          "target": "110",
+          "name": "Name",
+          "value": {
+            "kind": "string",
+            "value": "First"
+          }
+        }
+      ],
+      "after_edits": [
+        {
+          "op": "set_attribute",
+          "target": "110",
+          "name": "Name",
+          "value": {
+            "kind": "string",
+            "value": "Second"
+          }
+        }
+      ],
+      "fast": true
+    },
+    {
+      "id": "global_context",
+      "before": "walls-before.ifc.txt",
+      "after_edits": [
+        {
+          "op": "set_attribute",
+          "target": "1",
+          "name": "Name",
+          "value": {
+            "kind": "string",
+            "value": "Project"
+          }
+        }
+      ],
+      "fallback": "global_context"
+    },
+    {
+      "id": "walk_overflow",
+      "before": "walls-before.ifc.txt",
+      "after_edits": [
+        {
+          "op": "set_attribute",
+          "target": "110",
+          "name": "Name",
+          "value": {
+            "kind": "string",
+            "value": "One"
+          }
+        },
+        {
+          "op": "set_attribute",
+          "target": "120",
+          "name": "Name",
+          "value": {
+            "kind": "string",
+            "value": "Two"
+          }
+        }
+      ],
+      "request": {
+        "limits": {
+          "walk_rows": 1
+        }
+      },
+      "fallback": "walk_overflow"
+    },
+    {
+      "id": "depth_limit",
+      "before": "walls-before.ifc.txt",
+      "after_edits": [
+        {
+          "op": "set_attribute",
+          "target": "110",
+          "name": "Name",
+          "value": {
+            "kind": "string",
+            "value": "One"
+          }
+        }
+      ],
+      "request": {
+        "limits": {
+          "depth": 32
+        }
+      },
+      "fallback": "depth_limit"
+    },
+    {
+      "id": "scope_properties",
+      "before": "walls-before.ifc.txt",
+      "after": "walls-after.ifc.txt",
+      "request": {
+        "categories": [
+          "properties"
+        ]
+      }
+    },
+    {
+      "id": "schema_mismatch",
+      "before": "walls-before.ifc.txt",
+      "after": "wall-ifc2x3.ifc.txt"
+    },
+    {
+      "id": "guid_only",
+      "before": "walls-before.ifc.txt",
+      "after": "wall-ifc2x3.ifc.txt",
+      "request": {
+        "mode": "guid_only"
+      }
+    },
+    {
+      "id": "unsupported_version",
+      "before": "walls-before.ifc.txt",
+      "after": "walls-after.ifc.txt",
+      "request": {
+        "version": 2
+      },
+      "refusal": "unsupported_version"
+    },
+    {
+      "id": "bad_tolerance",
+      "before": "walls-before.ifc.txt",
+      "after": "walls-after.ifc.txt",
+      "request": {
+        "geometryToleranceMetres": 0.5
+      },
+      "refusal": "invalid_argument"
+    },
+    {
+      "id": "root_capacity",
+      "before": "walls-before.ifc.txt",
+      "after": "walls-after.ifc.txt",
+      "request": {
+        "limits": {
+          "roots": 1
+        }
+      },
+      "refusal": "capacity_exceeded"
+    },
+    {
+      "id": "scratch_capacity",
+      "before": "walls-before.ifc.txt",
+      "after": "walls-after.ifc.txt",
+      "request": {
+        "limits": {
+          "scratch_limit_bytes": 32
+        }
+      },
+      "refusal": "capacity_exceeded"
+    },
+    {
+      "id": "cancel_at_work",
+      "before": "walls-before.ifc.txt",
+      "after": "walls-after.ifc.txt",
+      "request": {
+        "limits": {
+          "cancel_at_work": 1
+        }
+      },
+      "refusal": "cancelled"
+    }
+  ],
+  "scenarios": [
+    {
+      "id": "session_points",
+      "group": "session",
+      "before": "walls-u64.ifc.txt",
+      "steps": [
+        {
+          "op": "retain_point",
+          "observe": "stamp"
+        },
+        {
+          "op": "set_attribute",
+          "target": "18446744073709550110",
+          "name": "Name",
+          "value": {
+            "kind": "string",
+            "value": "Saved"
+          }
+        },
+        {
+          "op": "save_buffered",
+          "markSaved": true
+        },
+        {
+          "op": "save_buffered",
+          "markSaved": true
+        },
+        {
+          "op": "points",
+          "observe": "points"
+        },
+        {
+          "op": "compare",
+          "from": "saved",
+          "to": "current",
+          "as": "same-save",
+          "observe": "summary"
+        },
+        {
+          "op": "compare",
+          "from": "saved",
+          "to": "current",
+          "as": "same-save-full",
+          "observe": "summary",
+          "request": {
+            "fastPathOff": true
+          }
+        },
+        {
+          "op": "set_attribute",
+          "target": "18446744073709550110",
+          "name": "Name",
+          "value": {
+            "kind": "string",
+            "value": "Abandoned"
+          }
+        },
+        {
+          "op": "retain_point",
+          "name": "abandoned",
+          "observe": "stamp"
+        },
+        {
+          "op": "undo"
+        },
+        {
+          "op": "set_attribute",
+          "target": "18446744073709550110",
+          "name": "Name",
+          "value": {
+            "kind": "string",
+            "value": "Current"
+          }
+        },
+        {
+          "op": "retain_point",
+          "observe": "stamp"
+        },
+        {
+          "op": "compare",
+          "from": {
+            "revision": "0",
+            "storage": "0"
+          },
+          "to": {
+            "revision": "4",
+            "storage": "0"
+          },
+          "as": "points",
+          "observe": "summary"
+        },
+        {
+          "op": "compare_page",
+          "report": "points",
+          "observe": "page"
+        },
+        {
+          "op": "compare",
+          "from": "saved",
+          "to": "current",
+          "as": "saved",
+          "observe": "summary"
+        },
+        {
+          "op": "compare_page",
+          "report": "saved",
+          "observe": "page"
+        },
+        {
+          "op": "clear_history"
+        },
+        {
+          "op": "compare",
+          "from": {
+            "point": "abandoned"
+          },
+          "to": "current",
+          "as": "branch",
+          "observe": "summary"
+        },
+        {
+          "op": "compare_page",
+          "report": "branch",
+          "observe": "page",
+          "side": "to",
+          "id": "18446744073709550110"
+        },
+        {
+          "op": "compare_page",
+          "report": "branch",
+          "observe": "page",
+          "product": 0,
+          "section": "entity",
+          "kind": "attribute_changed"
+        },
+        {
+          "op": "compare_value",
+          "report": "branch",
+          "side": "to",
+          "id": "18446744073709550110",
+          "attribute": 2,
+          "offset": 1,
+          "length": 3,
+          "observe": "value",
+          "cli": false
+        }
+      ]
+    },
+    {
+      "id": "pages",
+      "group": "pages",
+      "before": "walls-before.ifc.txt",
+      "steps": [
+        {
+          "op": "set_attribute",
+          "target": "110",
+          "name": "Name",
+          "value": {
+            "kind": "string",
+            "value": "One"
+          }
+        },
+        {
+          "op": "set_attribute",
+          "target": "120",
+          "name": "Name",
+          "value": {
+            "kind": "string",
+            "value": "Two"
+          }
+        },
+        {
+          "op": "set_attribute",
+          "target": "130",
+          "name": "Name",
+          "value": {
+            "kind": "string",
+            "value": "Three"
+          }
+        },
+        {
+          "op": "compare",
+          "from": "original",
+          "to": "current",
+          "as": "a",
+          "observe": "summary"
+        },
+        {
+          "op": "compare_page",
+          "report": "a",
+          "observe": "page",
+          "rows": 1,
+          "label": "one"
+        },
+        {
+          "op": "compare_page",
+          "report": "a",
+          "observe": "page",
+          "rows": 1,
+          "next": true,
+          "label": "two"
+        },
+        {
+          "op": "compare_page",
+          "report": "a",
+          "observe": "page",
+          "rows": 1,
+          "next": true,
+          "label": "three"
+        },
+        {
+          "op": "compare_page",
+          "report": "a",
+          "observe": "page",
+          "rows": 500,
+          "label": "bulk"
+        },
+        {
+          "op": "compare_page",
+          "report": "a",
+          "observe": "page",
+          "rows": 1
+        },
+        {
+          "op": "compare_page",
+          "report": "a",
+          "observe": "page",
+          "rows": 1,
+          "next": true,
+          "label": "replayed"
+        },
+        {
+          "op": "compare_page",
+          "report": "a",
+          "observe": "page",
+          "product": 0,
+          "section": "entity",
+          "kind": "attribute_changed",
+          "side": "to",
+          "id": "110"
+        },
+        {
+          "op": "compare_page",
+          "report": "a",
+          "observe": "page",
+          "page": "products",
+          "status": "changed",
+          "category": "attributes"
+        },
+        {
+          "op": "compare",
+          "from": "original",
+          "to": "current",
+          "as": "b",
+          "observe": "summary"
+        },
+        {
+          "op": "compare_page",
+          "report": "b",
+          "observe": "page",
+          "rows": 1
+        },
+        {
+          "op": "compare_page",
+          "report": "a",
+          "observe": "page",
+          "rows": 1,
+          "cursorFrom": "b",
+          "expect": "invalid_cursor"
+        },
+        {
+          "op": "compare_page",
+          "report": "a",
+          "observe": "page",
+          "rows": 1,
+          "section": "entity",
+          "cursorFrom": "b",
+          "expect": "invalid_cursor"
+        },
+        {
+          "op": "compare_page",
+          "report": "a",
+          "observe": "page",
+          "rows": 1
+        },
+        {
+          "op": "compare_page",
+          "report": "a",
+          "observe": "page",
+          "rows": 1,
+          "section": "entity",
+          "next": true,
+          "expect": "invalid_cursor"
+        },
+        {
+          "op": "compare_page",
+          "report": "a",
+          "observe": "page",
+          "rows": 1,
+          "cursor": "01000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+          "expect": "invalid_cursor"
+        },
+        {
+          "op": "compare_page",
+          "report": "a",
+          "observe": "page",
+          "rows": 501,
+          "expect": "invalid_argument"
+        },
+        {
+          "op": "compare_page",
+          "report": "a",
+          "id": "110",
+          "expect": "invalid_argument"
+        },
+        {
+          "op": "compare_page",
+          "report": "a",
+          "product": -2,
+          "expect": "invalid_argument"
+        }
+      ],
+      "equal_rows": [
+        {
+          "parts": [
+            "one",
+            "two",
+            "three"
+          ],
+          "whole": "bulk"
+        },
+        {
+          "parts": [
+            "replayed"
+          ],
+          "whole": "two"
+        }
+      ]
+    },
+    {
+      "id": "point_refusals",
+      "group": "refusals",
+      "before": "walls-before.ifc.txt",
+      "steps": [
+        {
+          "op": "retain_point"
+        },
+        {
+          "op": "retain_point",
+          "name": "same"
+        },
+        {
+          "op": "retain_point",
+          "name": "same",
+          "expect": "invalid_state"
+        },
+        {
+          "op": "retain_point",
+          "name": "point-0"
+        },
+        {
+          "op": "retain_point",
+          "name": "point-1"
+        },
+        {
+          "op": "retain_point",
+          "name": "point-2"
+        },
+        {
+          "op": "retain_point",
+          "name": "point-3"
+        },
+        {
+          "op": "retain_point",
+          "name": "point-4"
+        },
+        {
+          "op": "retain_point",
+          "name": "point-5"
+        },
+        {
+          "op": "retain_point",
+          "name": "point-6"
+        },
+        {
+          "op": "retain_point",
+          "name": "point-7"
+        },
+        {
+          "op": "retain_point",
+          "name": "point-8"
+        },
+        {
+          "op": "retain_point",
+          "name": "point-9"
+        },
+        {
+          "op": "retain_point",
+          "name": "point-10"
+        },
+        {
+          "op": "retain_point",
+          "name": "point-11"
+        },
+        {
+          "op": "retain_point",
+          "name": "point-12"
+        },
+        {
+          "op": "retain_point",
+          "name": "point-13"
+        },
+        {
+          "op": "retain_point",
+          "name": "over-capacity",
+          "expect": "resource_limit"
+        },
+        {
+          "op": "release_point",
+          "stamp": {
+            "revision": "0",
+            "storage": "0",
+            "owner": "other"
+          },
+          "expect": "wrong_owner"
+        },
+        {
+          "op": "acquire_view",
+          "on": "other",
+          "as": "foreign",
+          "cli": false
+        },
+        {
+          "op": "compare",
+          "from": {
+            "view": "foreign"
+          },
+          "to": "current",
+          "as": "invalid-view",
+          "observe": "summary",
+          "expect": "wrong_owner",
+          "cli": {
+            "op": "compare",
+            "from": {
+              "revision": "0",
+              "storage": "0",
+              "owner": "other"
+            }
+          }
+        },
+        {
+          "op": "compare",
+          "from": "current",
+          "to": {
+            "revision": "0",
+            "storage": "0",
+            "owner": "main"
+          },
+          "as": "pair-refusal",
+          "observe": "summary",
+          "expect": "wrong_owner",
+          "toOwner": "other",
+          "cli": {
+            "to": {
+              "revision": "0",
+              "storage": "0",
+              "owner": "other"
+            }
+          }
+        },
+        {
+          "op": "compare",
+          "from": {
+            "revision": "999",
+            "storage": "0"
+          },
+          "to": "current",
+          "as": "never",
+          "observe": "summary",
+          "expect": "endpoint_expired"
+        },
+        {
+          "op": "set_attribute",
+          "target": "110",
+          "name": "Name",
+          "value": {
+            "kind": "string",
+            "value": "Saved"
+          }
+        },
+        {
+          "op": "save_buffered",
+          "markSaved": true
+        },
+        {
+          "op": "set_attribute",
+          "target": "110",
+          "name": "Name",
+          "value": {
+            "kind": "string",
+            "value": "Current"
+          }
+        },
+        {
+          "op": "compare",
+          "from": {
+            "at": "saved",
+            "expected": {
+              "revision": "0",
+              "storage": "0"
+            }
+          },
+          "to": "current",
+          "as": "saved-mismatch",
+          "observe": "summary",
+          "expect": "endpoint_expired"
+        },
+        {
+          "op": "release_point",
+          "stamp": {
+            "revision": "0",
+            "storage": "0"
+          }
+        },
+        {
+          "op": "retain_point",
+          "observe": "stamp"
+        },
+        {
+          "op": "clear_history"
+        },
+        {
+          "op": "compare",
+          "from": {
+            "revision": "2",
+            "storage": "0"
+          },
+          "to": "current",
+          "as": "expired",
+          "observe": "summary",
+          "expect": "endpoint_expired"
+        }
+      ],
+      "other": "walls-after.ifc.txt"
+    },
+    {
+      "id": "foreign_cursor",
+      "group": "refusals",
+      "before": "walls-before.ifc.txt",
+      "steps": [
+        {
+          "op": "set_attribute",
+          "target": "110",
+          "name": "Name",
+          "value": {
+            "kind": "string",
+            "value": "Left"
+          }
+        },
+        {
+          "op": "set_attribute",
+          "target": "120",
+          "name": "Name",
+          "value": {
+            "kind": "string",
+            "value": "Left"
+          }
+        },
+        {
+          "op": "set_attribute",
+          "on": "other",
+          "target": "110",
+          "name": "Name",
+          "value": {
+            "kind": "string",
+            "value": "Left"
+          },
+          "cli": false
+        },
+        {
+          "op": "set_attribute",
+          "on": "other",
+          "target": "120",
+          "name": "Name",
+          "value": {
+            "kind": "string",
+            "value": "Left"
+          },
+          "cli": false
+        },
+        {
+          "op": "compare",
+          "from": "original",
+          "to": "current",
+          "as": "local",
+          "observe": "summary"
+        },
+        {
+          "op": "compare",
+          "from": "original",
+          "to": "current",
+          "as": "foreign",
+          "observe": "summary",
+          "on": "other",
+          "cli": {
+            "op": "compare",
+            "as": "foreign"
+          }
+        },
+        {
+          "op": "compare_page",
+          "report": "foreign",
+          "observe": "page",
+          "rows": 1
+        },
+        {
+          "op": "compare_page",
+          "report": "local",
+          "observe": "page",
+          "rows": 1,
+          "cursorFrom": "foreign",
+          "expect": "invalid_cursor"
+        }
+      ],
+      "other": "walls-before.ifc.txt"
+    },
+    {
+      "id": "view_report_lifetime",
+      "group": "lifetime",
+      "before": "walls-before.ifc.txt",
+      "steps": [
+        {
+          "op": "retain_point",
+          "name": "held"
+        },
+        {
+          "op": "acquire_view",
+          "as": "held",
+          "cli": false
+        },
+        {
+          "op": "set_attribute",
+          "target": "110",
+          "name": "Name",
+          "value": {
+            "kind": "string",
+            "value": "Current"
+          }
+        },
+        {
+          "op": "clear_history"
+        },
+        {
+          "op": "compare",
+          "from": {
+            "view": "held"
+          },
+          "to": "current",
+          "as": "report",
+          "observe": "summary",
+          "cli": {
+            "op": "compare",
+            "from": {
+              "point": "held"
+            },
+            "as": "report"
+          }
+        },
+        {
+          "op": "release_view",
+          "view": "held",
+          "cli": false
+        },
+        {
+          "op": "compare_page",
+          "report": "report",
+          "observe": "page"
+        },
+        {
+          "op": "close"
+        },
+        {
+          "op": "compare_page",
+          "report": "report",
+          "observe": "page",
+          "expect": "closed_model"
+        },
+        {
+          "op": "compare_value",
+          "report": "report",
+          "side": "to",
+          "id": "110",
+          "attribute": 2,
+          "offset": 0,
+          "length": 16,
+          "expect": "closed_model",
+          "cli": false
+        }
+      ]
+    },
+    {
+      "id": "buffered_save_retry",
+      "group": "session",
+      "before": "walls-before.ifc.txt",
+      "steps": [
+        { "op": "save_buffered", "markSaved": true, "as": "saved-once" },
+        { "op": "mark_saved", "receipt": "saved-once" },
+        { "op": "points", "observe": "points" },
+        { "op": "release_save", "receipt": "saved-once" },
+        { "op": "save_buffered", "markSaved": true },
+        { "op": "points", "observe": "points" }
+      ]
+    },
+    {
+      "id": "buffered_save_expired_by_clear",
+      "group": "session",
+      "before": "walls-before.ifc.txt",
+      "steps": [
+        { "op": "set_attribute", "target": "110", "name": "Name", "value": { "kind": "string", "value": "Edited" } },
+        { "op": "save_buffered", "as": "before-clear" },
+        { "op": "clear_history" },
+        { "op": "mark_saved", "receipt": "before-clear", "expect": "stale_revision" },
+        { "op": "release_save", "receipt": "before-clear" },
+        { "op": "points", "observe": "points" }
+      ]
+    },
+    {
+      "id": "pristine_clear_invalidates_point_stamp",
+      "group": "session",
+      "before": "walls-before.ifc.txt",
+      "steps": [
+        { "op": "retain_point", "observe": "stamp" },
+        { "op": "clear_history" },
+        { "op": "retain_point", "observe": "stamp" },
+        { "op": "release_point", "stamp": { "revision": "0", "storage": "0" }, "expect": "endpoint_expired" },
+        { "op": "points", "observe": "points" },
+        { "op": "release_point", "stamp": { "revision": "0", "storage": "1" } },
+        { "op": "set_attribute", "target": "110", "name": "Name", "value": { "kind": "string", "value": "Edited" } },
+        { "op": "retain_point", "observe": "stamp" }
+      ]
+    },
+    {
+      "id": "malformed_point_name",
+      "group": "refusals",
+      "before": "walls-before.ifc.txt",
+      "steps": [
+        { "op": "retain_point", "name": "�" },
+        { "op": "acquire_view", "at": { "point_utf16": 55296 }, "as": "malformed", "expect": "invalid_argument" },
+        { "op": "release_point", "name_utf16": 55296, "expect": "invalid_argument" },
+        { "op": "retain_point", "name_utf16": 55296, "expect": "invalid_argument" },
+        { "op": "points", "observe": "points" },
+        { "op": "release_point", "name": "�" }
+      ]
+    },
+    {
+      "id": "tokens",
+      "group": "refusals",
+      "before": "walls-before.ifc.txt",
+      "steps": [
+        {
+          "op": "set_attribute",
+          "target": "110",
+          "name": "Name",
+          "value": {
+            "kind": "string",
+            "value": "Current"
+          }
+        },
+        {
+          "op": "compare",
+          "from": "original",
+          "to": "current",
+          "as": "first",
+          "observe": "summary",
+          "token": "token",
+          "cli": {
+            "op": "compare",
+            "as": "first"
+          }
+        },
+        {
+          "op": "compare",
+          "from": "original",
+          "to": "current",
+          "as": "second",
+          "observe": "summary",
+          "token": "token",
+          "cli": {
+            "op": "compare",
+            "as": "second"
+          }
+        },
+        {
+          "op": "cancel",
+          "token": "token",
+          "cli": false
+        },
+        {
+          "op": "compare_page",
+          "report": "first",
+          "observe": "page"
+        },
+        {
+          "op": "compare_page",
+          "report": "second",
+          "observe": "page"
+        },
+        {
+          "op": "compare",
+          "from": "original",
+          "to": "current",
+          "as": "pre-cancelled",
+          "observe": "summary",
+          "token": "token",
+          "expect": "cancelled",
+          "cli": {
+            "op": "compare",
+            "request": {
+              "limits": {
+                "cancel_at_work": 1
+              }
+            }
+          }
+        },
+        {
+          "op": "compare_value",
+          "report": "first",
+          "side": "to",
+          "id": "110",
+          "attribute": 2,
+          "offset": 0,
+          "length": 16,
+          "observe": "value",
+          "cli": false
+        },
+        {
+          "op": "close"
+        },
+        {
+          "op": "compare_page",
+          "report": "first",
+          "expect": "closed_model"
+        }
+      ]
+    }
+  ]
+}

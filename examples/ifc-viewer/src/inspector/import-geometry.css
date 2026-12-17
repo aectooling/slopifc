@@ -1,0 +1,8 @@
+/* Import geometry, as the inspector's content while an import is active. */
+.byog-fields { margin: 0; padding: 0 12px 12px; min-width: 0; border: 0; }
+.byog-grid { display: grid; gap: 8px; grid-template-columns: repeat(2,minmax(0,1fr)); }
+.byog-fields .authoring-fields { grid-template-columns: repeat(4,minmax(0,1fr)); }
+.byog-fields label.byog-swatch, .byog-fields label.byog-guard { display: flex; flex-direction: row; align-items: center; gap: 8px; }
+.byog-report { border-left: 3px solid var(--color-ink); padding: 6px 10px; background: var(--color-wash); font-size: 12px; }
+.byog-report ul { list-style: disc; padding-left: 18px; }
+.byog-fields input[type=color] { width: 32px; }

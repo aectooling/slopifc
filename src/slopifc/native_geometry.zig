@@ -1,0 +1,183 @@
+//! Versioned native geometry descriptors. No Python or managed-runtime types.
+const std = @import("std");
+const IfcFile = @import("parser/ifc_file.zig").IfcFile;
+const Schema = @import("schema/metadata.zig").Schema;
+const prepared = @import("geom/prepared_geometry.zig");
+
+pub const Span = extern struct {
+    ptr: ?*const anyopaque = null,
+    len: u64 = 0,
+
+    pub fn of(data: []const u8) Span {
+        return ofSlice(u8, data);
+    }
+
+    pub fn ofSlice(comptime T: type, items: []const T) Span {
+        if (items.len == 0) return .{};
+        return .{ .ptr = items.ptr, .len = @intCast(items.len) };
+    }
+};
+
+pub const RenderDescriptor = extern struct {
+    abi_version: u32 = 1,
+    descriptor_size: u32 = @sizeOf(RenderDescriptor),
+    feature_flags: u32 = 0,
+    vertex_stride: u32 = 6,
+    geometry_count: u32 = 0,
+    instance_count: u32 = 0,
+    batch_count: u32 = 0,
+    material_count: u32 = 0,
+    entity_count: u32 = 0,
+    reserved0: u32 = 0,
+    geometry_vertex_offsets: Span = .{},
+    geometry_vertex_counts: Span = .{},
+    geometry_index_offsets: Span = .{},
+    geometry_index_counts: Span = .{},
+    geometry_bounds: Span = .{},
+    geometry_representation_item_ids: Span = .{},
+    instance_geometry_indices: Span = .{},
+    instance_material_indices: Span = .{},
+    instance_entity_indices: Span = .{},
+    instance_matrices: Span = .{},
+    instance_flags: Span = .{},
+    batch_geometry_indices: Span = .{},
+    batch_material_indices: Span = .{},
+    batch_instance_offsets: Span = .{},
+    batch_instance_counts: Span = .{},
+    batch_flags: Span = .{},
+    material_rgba: Span = .{},
+    material_name_data: Span = .{},
+    material_name_offsets: Span = .{},
+    entity_express_ids: Span = .{},
+    entity_type_ids: Span = .{},
+    model_origin: Span = .{},
+    world_from_model: Span = .{},
+    model_bounds: Span = .{},
+    vertex_chunks: Span = .{},
+    index_chunks: Span = .{},
+    geometry_vertex_chunk_indices: Span = .{},
+    geometry_index_chunk_indices: Span = .{},
+};
+
+pub const implementation = prepared.Implementation(Span, RenderDescriptor);
+pub const Result = implementation.Result;
+
+const EntityLookup = struct {
+    file: *IfcFile,
+    schema: Schema,
+
+    pub fn indexOfExpressId(self: EntityLookup, id: u64) u32 {
+        return self.file.rowById(id) orelse std.math.maxInt(u32);
+    }
+
+    pub fn expressIdAt(self: EntityLookup, row: u32) u64 {
+        return self.file.instanceAt(row).id;
+    }
+
+    pub fn typeIdAt(self: EntityLookup, row: u32) u16 {
+        return self.schema.entityIndex(self.file.instanceAt(row).type_name) orelse std.math.maxInt(u16);
+    }
+};
+
+pub const allowed_flags = prepared.prepare_flag_scope_building |
+    prepared.prepare_flag_scope_analytical | prepared.prepare_flag_scope_void |
+    prepared.prepare_flag_subtract_openings | prepared.prepare_flag_coordinate_to_origin |
+    prepared.prepare_flag_include_bounds | prepared.prepare_flag_include_normals;
+
+pub fn build(allocator: std.mem.Allocator, file: *IfcFile, flags: u32) !Result {
+    return buildCancellable(allocator, file, flags, null);
+}
+
+pub fn buildCancellable(allocator: std.mem.Allocator, file: *IfcFile, flags: u32, cancellation: ?*const std.atomic.Value(u32)) !Result {
+    return buildSelected(allocator, file, flags, cancellation, null);
+}
+
+pub fn buildSelected(allocator: std.mem.Allocator, file: *IfcFile, flags: u32, cancellation: ?*const std.atomic.Value(u32), express_ids: ?[]const u64) !Result {
+    return buildSelectedReported(allocator, file, flags, cancellation, express_ids, null);
+}
+
+/// Opt-in Zig coverage API. The report and its bounded detail storage belong to
+/// the caller and remain readable if strict preparation rejects the geometry.
+pub fn buildReported(allocator: std.mem.Allocator, file: *IfcFile, flags: u32, cancellation: ?*const std.atomic.Value(u32), report: ?*@import("geom/diagnostics.zig").Report) !Result {
+    return buildSelectedReported(allocator, file, flags, cancellation, null, report);
+}
+
+/// Report only selected products while retaining the complete dependency model.
+pub fn buildSelectedReported(allocator: std.mem.Allocator, file: *IfcFile, flags: u32, cancellation: ?*const std.atomic.Value(u32), express_ids: ?[]const u64, report: ?*@import("geom/diagnostics.zig").Report) !Result {
+    return buildSelectedReportedQuality(allocator, file, flags, cancellation, express_ids, report, null);
+}
+
+/// Curve quality is immutable for this preparation and its mapped-mesh cache.
+pub fn buildSelectedReportedQuality(allocator: std.mem.Allocator, file: *IfcFile, flags: u32, cancellation: ?*const std.atomic.Value(u32), express_ids: ?[]const u64, report: ?*@import("geom/diagnostics.zig").Report, quality: ?@import("geom/curve_quality.zig").Options) !Result {
+    return buildSelectedWithFrame(allocator, file, flags, cancellation, express_ids, report, quality, false);
+}
+
+/// Internal conversion entry: direct prepare calls retain their requested frame.
+pub fn buildSelectedForGlb(allocator: std.mem.Allocator, file: *IfcFile, flags: u32, cancellation: ?*const std.atomic.Value(u32), express_ids: ?[]const u64, report: ?*@import("geom/diagnostics.zig").Report, quality: ?@import("geom/curve_quality.zig").Options) !Result {
+    return buildSelectedWithFrame(allocator, file, flags, cancellation, express_ids, report, quality, true);
+}
+
+fn buildSelectedWithFrame(allocator: std.mem.Allocator, file: *IfcFile, flags: u32, cancellation: ?*const std.atomic.Value(u32), express_ids: ?[]const u64, report: ?*@import("geom/diagnostics.zig").Report, quality: ?@import("geom/curve_quality.zig").Options, auto_glb_frame: bool) !Result {
+    if (flags & ~allowed_flags != 0 or flags & (prepared.prepare_flag_scope_building |
+        prepared.prepare_flag_scope_analytical | prepared.prepare_flag_scope_void) == 0)
+        return error.InvalidOptions;
+    const schema = Schema.forName(file.header.schemaName() orelse "") orelse return error.UnsupportedSchema;
+    return (if (auto_glb_frame)
+        implementation.buildSelectedForGlb(allocator, file, EntityLookup{ .file = file, .schema = schema }, flags, cancellation, express_ids, report, quality)
+    else
+        implementation.buildSelectedReportedQuality(allocator, file, EntityLookup{ .file = file, .schema = schema }, flags, cancellation, express_ids, report, quality)) catch |err| {
+        if (report) |r| switch (err) {
+            error.OutOfMemory => r.fatal(.out_of_memory),
+            error.GeometryTooLarge => r.fatal(.resource_limit),
+            error.Cancelled => r.fatal(.cancelled),
+            else => {},
+        };
+        return err;
+    };
+}
+
+comptime {
+    if (@sizeOf(usize) == 8) {
+        std.debug.assert(@sizeOf(Span) == 16);
+        std.debug.assert(@offsetOf(Span, "len") == 8);
+        std.debug.assert(@offsetOf(RenderDescriptor, "geometry_vertex_offsets") == 40);
+        std.debug.assert(@sizeOf(RenderDescriptor) == 488);
+    }
+}
+
+test "native geometry releases allocations on preparation failure" {
+    var file = IfcFile.init(std.testing.allocator, "geometry.ifc");
+    defer file.deinit();
+    try file.loadFromBytes(@embedFile("testing/geometry.ifc.txt"));
+    const flags = prepared.prepare_flag_scope_building | prepared.prepare_flag_include_normals |
+        prepared.prepare_flag_include_bounds;
+    const selected = &.{ @as(u64, 4294967396), 100, 100 };
+    var counter = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var baseline = try buildSelected(counter.allocator(), &file, flags, null, selected);
+    defer baseline.render_storage.deinit(counter.allocator());
+    const allocation_count = counter.alloc_index;
+    for (0..allocation_count + 1) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+        const allocator = failing.allocator();
+        if (buildSelected(allocator, &file, flags, null, selected)) |value| {
+            var result = value;
+            defer result.render_storage.deinit(allocator);
+            inline for (@typeInfo(implementation.RenderStorage).@"struct".field_names) |field_name| {
+                const expected = @field(baseline.render_storage, field_name);
+                const actual = @field(result.render_storage, field_name);
+                if (comptime std.mem.eql(u8, field_name, "vertex_chunks") or std.mem.eql(u8, field_name, "index_chunks")) {
+                    try std.testing.expectEqual(expected.spans.len, actual.spans.len);
+                    for (expected.chunks, expected.spans, actual.chunks, actual.spans) |want, want_span, got, got_span| {
+                        try std.testing.expectEqual(want_span.len, got_span.len);
+                        try std.testing.expectEqualDeep(want[0..@intCast(want_span.len)], got[0..@intCast(got_span.len)]);
+                    }
+                } else {
+                    try std.testing.expectEqualDeep(expected, actual);
+                }
+            }
+        } else |err| {
+            try std.testing.expect(err == error.OutOfMemory);
+        }
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+    }
+}

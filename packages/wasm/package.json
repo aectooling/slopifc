@@ -1,0 +1,92 @@
+{
+  "name": "@aectooling/slopifc-wasm",
+  "version": "0.2.1",
+  "private": false,
+  "description": "WebAssembly bindings for slopifc: IFC parsing, metadata and render data for browsers and Node",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/aectooling/slopifc-public.git",
+    "directory": "packages/wasm"
+  },
+  "homepage": "https://github.com/aectooling/slopifc-public#readme",
+  "bugs": {
+    "url": "https://github.com/aectooling/slopifc-public/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "packageManager": "bun@1.3.14",
+  "engines": {
+    "node": ">=20.19.0"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./importers": {
+      "types": "./dist/importers/index.d.ts",
+      "default": "./dist/importers/index.js"
+    },
+    "./ids": {
+      "types": "./dist/ids/index.d.ts",
+      "default": "./dist/ids/index.js"
+    },
+    "./bcf": {
+      "types": "./dist/bcf/index.d.ts",
+      "default": "./dist/bcf/index.js"
+    },
+    "./plan": {
+      "types": "./dist/plan/index.d.ts",
+      "default": "./dist/plan/index.js"
+    },
+    "./three": {
+      "types": "./dist/three/index.d.ts",
+      "default": "./dist/three/index.js"
+    },
+    "./parser.worker": {
+      "types": "./dist/parser.worker.d.ts",
+      "default": "./dist/parser.worker.js"
+    },
+    "./slopifc.wasm": "./dist/slopifc.wasm",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md"
+  ],
+  "scripts": {
+    "wasm": "bun scripts/copy-wasm.mjs",
+    "legal": "bun scripts/copy-legal-files.mjs",
+    "docs:edit": "bun scripts/generate-edit-reference.mjs",
+    "build": "bun scripts/clean-dist.mjs && bun run wasm && bun run legal && tsc -p tsconfig.build.json",
+    "prepack": "bun run legal",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "bun run build && vitest run",
+    "check:pack": "bun scripts/check-pack-contents.mjs",
+    "check:consumers": "bun scripts/check-consumers.mjs",
+    "check": "bun run typecheck && bun run test && bun run check:pack && bun run check:consumers"
+  },
+  "peerDependencies": {
+    "three": ">=0.160.0"
+  },
+  "peerDependenciesMeta": {
+    "three": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.10",
+    "@types/three": "^0.178.1",
+    "three": "^0.178.0",
+    "typescript": "~5.8.3",
+    "vite": "^8.2.1",
+    "vitest": "^4.1.10"
+  }
+}

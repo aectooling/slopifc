@@ -1,0 +1,57 @@
+{
+  "name": "slopifc-ifc-viewer-example",
+  "private": true,
+  "version": "0.1.0",
+  "packageManager": "bun@1.3.14",
+  "engines": {
+    "bun": ">=1.3.0"
+  },
+  "type": "module",
+  "slopifc": {
+    "consumerFiles": ["../../shared/geometry-advice.json", "../../scripts/corpus-fixture.mjs", "../../scripts/corpus-fixture.d.mts", "../../packages/wasm/scripts/check-consumers.mjs"]
+  },
+  "scripts": {
+    "assets": "bun scripts/prepare-assets.mjs",
+    "test:browser": "playwright test",
+    "check": "bun run lint && bun run test && bun run build",
+    "predev": "bun run assets",
+    "dev": "vite",
+    "prebuild": "bun run assets",
+    "build": "tsc -b && vite build",
+    "lint": "eslint .",
+    "test": "vitest run",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@aectooling/slopifc-wasm": "file:../../packages/wasm",
+    "@radix-ui/react-select": "^2.3.7",
+    "@radix-ui/react-tooltip": "^1.2.16",
+    "@react-three/drei": "^10.7.7",
+    "@react-three/fiber": "^9.6.1",
+    "lucide-react": "^0.525.0",
+    "react": "~19.2.8",
+    "react-dom": "~19.2.8",
+    "three": "^0.178.0",
+    "zustand": "^5.0.14"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.39.5",
+    "@playwright/test": "1.63.0",
+    "@tailwindcss/vite": "^4.1.18",
+    "@types/node": "^24.13.3",
+    "@types/react": "^19.2.17",
+    "@types/react-dom": "^19.2.3",
+    "@types/three": "^0.178.1",
+    "@vitejs/plugin-react": "^4.7.0",
+    "eslint": "^9.39.5",
+    "eslint-plugin-react-hooks": "^5.2.0",
+    "eslint-plugin-react-refresh": "^0.4.26",
+    "globals": "^16.5.0",
+    "tailwindcss": "^4.1.18",
+    "typescript": "~5.8.3",
+    "typescript-eslint": "^8.65.0",
+    "vite": "^7.3.6",
+    "vitest": "^4.1.10",
+    "xmllint-wasm": "5.3.0"
+  }
+}

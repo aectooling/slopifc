@@ -1,0 +1,19 @@
+.{
+    .name = .slopifc,
+    .fingerprint = 0xef9d9685fc212e82,
+    .version = "0.2.1",
+
+    .minimum_zig_version = "0.17.1",
+
+    // What `zig build` needs, the public C headers and the legal files.
+    // codegen/, scripts/, docs/ and the testdata/ stay out.
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "include",
+        "README.md",
+        "LICENSE",
+        "THIRD_PARTY_NOTICES.md",
+    },
+}

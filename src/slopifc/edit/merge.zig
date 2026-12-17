@@ -1,0 +1,2212 @@
+//! A merge plans against two immutable inputs. The target remains in saved
+//! order and donor statements are inserted just before its DATA terminator.
+const std = @import("std");
+const cold_host = @import("cold_host.zig").edit_cold_dependencies;
+const wasm_sort = cold_host.wasm_sort;
+const pin = cold_host.pin;
+const transform = cold_host.transform;
+const writer = cold_host.writer;
+const edit = cold_host.overlay.EditOverlay;
+const Tokens = cold_host.parser_step_tokenizer.LazyTokenizer;
+const unescapeString = cold_host.parser_step_tokenizer.unescapeString;
+const lazy = cold_host.parser_lazy_value;
+const Scanner = cold_host.ref_scan.Scanner;
+const Schema = cold_host.schema_metadata.Schema;
+const AggregateKind = cold_host.schema_metadata.AggregateKind;
+const validGuid = cold_host.compare_types.validGuid;
+const placement_math = cold_host.compare_placement;
+const validator = cold_host.validator;
+const Allocator = std.mem.Allocator;
+const Row = pin.Row;
+const Mask = std.DynamicBitSetUnmanaged;
+const Hash = std.crypto.hash.blake2.Blake2s256;
+const Digest = [Hash.digest_length]u8;
+
+// Keep merge's sparse index independent of the eager reader's u64 ID map.
+// Sharing its generic instantiation changes the prepare path's inlining.
+const IdMap = std.HashMapUnmanaged(u64, u32, struct {
+    pub fn hash(_: @This(), id: u64) u64 {
+        return std.hash.Wyhash.hash(0, std.mem.asBytes(&id));
+    }
+    pub fn eql(_: @This(), left: u64, right: u64) bool {
+        return left == right;
+    }
+}, 80);
+
+// All STEP numbers are finite decimal tokens. Hash the signed coefficient and
+// its decimal exponent so integral REALs and INTEGERs share a value domain.
+fn hashNumber(hash: *Hash, text: []const u8, allocator: Allocator) !void {
+    const unsigned = if (text[0] == '+' or text[0] == '-') text[1..] else text;
+    const exp_at = std.mem.indexOfAny(u8, unsigned, "eE") orelse unsigned.len;
+    const coefficient = unsigned[0..exp_at];
+    const digits = std.mem.trim(u8, coefficient, "0.");
+    hash.update(&.{0xfe});
+    if (digits.len == 0) {
+        hash.update(&.{0});
+        return;
+    }
+    hash.update(&.{if (text[0] == '-') 1 else 2});
+    const tail = coefficient[@intFromPtr(digits.ptr) - @intFromPtr(coefficient.ptr) + digits.len ..];
+    const trailing_zeroes = tail.len - std.mem.count(u8, tail, ".");
+    const decimal = std.mem.indexOfScalar(u8, coefficient, '.');
+    const fractional = if (decimal) |at| coefficient.len - at - 1 else 0;
+    const exponent = if (exp_at == unsigned.len) "" else unsigned[exp_at + 1 ..];
+    try hashScale(hash, exponent, @as(i128, trailing_zeroes) - @as(i128, fractional), allocator);
+    const dot = std.mem.indexOfScalar(u8, digits, '.');
+    const count = digits.len - @intFromBool(dot != null);
+    hash.update(std.mem.asBytes(&count));
+    if (dot) |at| {
+        hash.update(digits[0..at]);
+        hash.update(digits[at + 1 ..]);
+    } else hash.update(digits);
+}
+
+// Adjust a decimal exponent by the number of digits shifted out of the
+// coefficient. The token grammar accepts arbitrary-length exponents.
+fn hashScale(hash: *Hash, exponent: []const u8, shift: i128, allocator: Allocator) !void {
+    var negative = exponent.len != 0 and exponent[0] == '-';
+    const sign = if (exponent.len != 0 and (negative or exponent[0] == '+')) @as(usize, 1) else 0;
+    var left = std.mem.trimStart(u8, exponent[sign..], "0");
+    var shift_text: [40]u8 = undefined;
+    var right: []const u8 = if (shift == 0) "" else std.fmt.bufPrint(&shift_text, "{d}", .{@abs(shift)}) catch unreachable;
+    const subtract = negative != (shift < 0);
+    const order = if (left.len == right.len) std.mem.order(u8, left, right) else std.math.order(left.len, right.len);
+    if (order == .lt) {
+        std.mem.swap([]const u8, &left, &right);
+        negative = shift < 0;
+    }
+    var stack: [64]u8 = undefined;
+    const size = left.len + 1;
+    const buffer = if (size <= stack.len) stack[0..size] else try allocator.alloc(u8, size);
+    defer if (size > stack.len) allocator.free(buffer);
+    var carry: i8 = 0;
+    var i = left.len;
+    while (i != 0) {
+        i -= 1;
+        const j = left.len - 1 - i;
+        const a: i8 = @intCast(left[i] - '0');
+        const b: i8 = if (j < right.len) @intCast(right[right.len - 1 - j] - '0') else 0;
+        const digit = if (subtract) a - b + carry else a + b + carry;
+        buffer[i + 1] = '0' + @as(u8, @intCast(@mod(digit, 10)));
+        carry = @divFloor(digit, 10);
+    }
+    std.debug.assert(carry >= 0);
+    buffer[0] = '0' + @as(u8, @intCast(carry));
+    const normalized = std.mem.trimStart(u8, buffer, "0");
+    hash.update(&.{@intFromBool(negative and normalized.len != 0)});
+    hash.update(std.mem.asBytes(&normalized.len));
+    hash.update(normalized);
+}
+
+pub const Request = struct {
+    regenerate_donor_conflicts: bool = false,
+    entropy: ?[16]u8 = null,
+};
+
+/// Relay rows are plain STEP statements, indexed by side-local ID for checks
+/// and canonical anchor comparison. No parsed model or edit owner is opened.
+pub const Relay = struct {
+    stamp: pin.Stamp,
+    schema: Schema,
+    bom: bool,
+    records: std.ArrayList(Record) = .empty,
+    ids: IdMap = .empty,
+    roots: u32 = 0,
+
+    const Record = struct { id: u64, type_id: u16, bytes: []u8 };
+
+    pub fn add(self: *Relay, a: Allocator, bytes: []u8) !void {
+        var tokens = Tokens.init(bytes);
+        const definition = try tokens.next();
+        if (definition != .ref_ or try tokens.next() != .equals) return error.InvalidArgument;
+        const id = try parseID(definition.ref_);
+        const entity = try tokens.next();
+        if (entity != .keyword) return error.InvalidArgument;
+        const type_id = self.schema.entityIndex(entity.keyword) orelse blk: {
+            var strict = cold_host.parser_step_tokenizer.Tokenizer.initStrict(bytes[tokens.position()..]);
+            if (try strict.next() != .l_paren) return error.MalformedToken;
+            try cold_host.parser_entity_instance.validateParameterList(&strict, 0);
+            if (try strict.next() != .semicolon) return error.MalformedToken;
+            break :blk cold_host.overlay.unknown_type;
+        };
+        if (try writer.statementEnd(bytes) != bytes.len) return error.InvalidArgument;
+        const slot = std.math.cast(u32, self.records.items.len) orelse return error.ResourceLimit;
+        try self.records.ensureUnusedCapacity(a, 1);
+        const entry = try self.ids.getOrPut(a, id);
+        if (entry.found_existing) return error.DuplicateId;
+        entry.value_ptr.* = slot;
+        self.records.appendAssumeCapacity(.{ .id = id, .type_id = type_id, .bytes = bytes });
+        if (self.schema.isA(type_id, self.schema.entityIndex("IFCROOT").?)) self.roots += 1;
+    }
+
+    pub fn deinit(self: *Relay, a: Allocator) void {
+        for (self.records.items) |record| a.free(record.bytes);
+        self.records.deinit(a);
+        self.ids.deinit(a);
+    }
+};
+
+pub const Source = union(enum) {
+    pinned: *const pin.Borrow,
+    relay: *const Relay,
+
+    pub fn stamp(self: Source) pin.Stamp {
+        return switch (self) {
+            .pinned => |v| v.stamp(),
+            .relay => |r| r.stamp,
+        };
+    }
+    fn schema(self: Source) Schema {
+        return switch (self) {
+            .pinned => |v| v.schema(),
+            .relay => |r| r.schema,
+        };
+    }
+    fn bound(self: Source) bool {
+        return switch (self) {
+            .pinned => |v| v.reader().editBase().schemaBound(),
+            .relay => true,
+        };
+    }
+    fn bom(self: Source) bool {
+        return switch (self) {
+            .pinned => |v| v.encoding().utf8_bom,
+            .relay => |r| r.bom,
+        };
+    }
+    fn count(self: Source) u32 {
+        return switch (self) {
+            .pinned => |v| v.count(),
+            .relay => |r| @intCast(r.records.items.len),
+        };
+    }
+    fn rootCount(self: Source, root: u16) u32 {
+        return switch (self) {
+            .pinned => |v| v.reader().typeSelectionCount(root, true),
+            .relay => |r| r.roots,
+        };
+    }
+    fn check(self: Source) !void {
+        if (self == .pinned) try self.pinned.check();
+    }
+    fn byID(self: Source, id: u64) ?Row {
+        return switch (self) {
+            .pinned => |v| v.byId(id),
+            .relay => |r| if (r.ids.get(id)) |slot| rowAt(r, slot) else null,
+        };
+    }
+    fn rowAt(r: *const Relay, slot: u32) Row {
+        const item = r.records.items[slot];
+        return .{ .id = item.id, .type_id = item.type_id, .slot = slot };
+    }
+    fn record(self: Source, row: Row) []const u8 {
+        return switch (self) {
+            .pinned => |v| v.record(row),
+            .relay => |r| r.records.items[row.slot].bytes,
+        };
+    }
+    fn rows(self: Source) Rows {
+        return switch (self) {
+            .pinned => |v| .{ .pinned = v.rows() },
+            .relay => |r| .{ .relay = .{ .source = r } },
+        };
+    }
+
+    const Rows = union(enum) {
+        pinned: pin.Rows,
+        relay: struct { source: *const Relay, next_slot: u32 = 0 },
+
+        fn next(self: *Rows) !?Row {
+            return self.nextWithin(null);
+        }
+
+        fn scanned(self: Rows) u64 {
+            return switch (self) {
+                .pinned => |rows_| rows_.scanned,
+                .relay => |r| r.next_slot,
+            };
+        }
+
+        fn nextWithin(self: *Rows, limit: ?u64) !?Row {
+            switch (self.*) {
+                .pinned => |*rows_| return rows_.nextWithin(limit),
+                .relay => |*r| {
+                    if (r.next_slot == r.source.records.items.len) return null;
+                    if (limit) |end| if (r.next_slot >= end) return error.ScanBudget;
+                    const row = rowAt(r.source, r.next_slot);
+                    r.next_slot += 1;
+                    return row;
+                },
+            }
+        }
+    };
+};
+
+pub const Mapping = struct {
+    donor: u64,
+    target: u64,
+    kind: enum { remapped, project, units, context, subcontext, coordinate_operation, spatial, placement, relationship, unique, pruned } = .remapped,
+    metadata_differs: bool = false,
+    metadata_fields: []const []const u8 = &.{},
+    metadata_fields_truncated: bool = false,
+
+    fn reboundTarget(self: Mapping) ?u64 {
+        return switch (self.kind) {
+            .remapped, .pruned => null,
+            else => self.target,
+        };
+    }
+};
+const InputSide = enum { target, donor };
+const Holder = union(enum) { same: u64, target: u64, donor: u64 };
+pub const GuidChange = struct { donor: u64, old: [22]u8, new: [22]u8 };
+
+pub const Plan = struct {
+    allocator: Allocator,
+    stamp: pin.Stamp,
+    donor_stamp: pin.Stamp,
+    summary: transform.Summary,
+    conflict: ?transform.Conflict = null,
+    conflict_side: InputSide = .donor,
+    conflict_holder_side: ?InputSide = null,
+    regenerate_donor_conflicts: bool,
+    metadata: std.heap.ArenaAllocator,
+    keep: Mask = .{},
+    unchanged: Mask = .{},
+    mappings: std.ArrayList(Mapping) = .empty,
+    guid_changes: std.ArrayList(GuidChange) = .empty,
+    donor_index: IdMap = .empty,
+    patches: std.AutoHashMapUnmanaged(u32, []const u8) = .empty,
+    new_guids: std.AutoHashMapUnmanaged(u64, [22]u8) = .empty,
+
+    pub fn deinit(self: *Plan) void {
+        const a = self.allocator;
+        var patches = self.patches.valueIterator();
+        while (patches.next()) |patch| a.free(patch.*);
+        self.patches.deinit(a);
+        self.keep.deinit(a);
+        self.unchanged.deinit(a);
+        self.mappings.deinit(a);
+        self.guid_changes.deinit(a);
+        self.donor_index.deinit(a);
+        self.new_guids.deinit(a);
+        self.metadata.deinit();
+    }
+    fn mapping(self: *Plan, id: u64) *Mapping {
+        return &self.mappings.items[self.donor_index.get(id).?];
+    }
+    fn choice(context: *const anyopaque, slot: u32) writer.RecordChoice {
+        const self: *const Plan = @ptrCast(@alignCast(context));
+        if (!self.keep.isSet(slot)) return .drop;
+        return if (self.patches.get(slot)) |bytes| .{ .replace = bytes } else .keep;
+    }
+    pub fn mappingPage(self: *const Plan, offset: u32, limit: u32) []const Mapping {
+        const items = self.mappings.items[@min(offset, self.mappings.items.len)..];
+        return items[0..@min(limit, items.len)];
+    }
+    fn check(self: *const Plan, target: *const pin.Borrow, donor: Source) !void {
+        try target.check();
+        try donor.check();
+        try pin.checkExpected(target.stamp(), self.stamp);
+        try pin.checkExpected(donor.stamp(), self.donor_stamp);
+        if (self.conflict != null) return error.TransformConflict;
+    }
+};
+
+pub fn planMerge(a: Allocator, target: *const pin.Borrow, donor: Source, request: Request, options: transform.Options) !Plan {
+    var planner: Planner = undefined;
+    try planner.init(a, target, donor, request, options);
+    defer planner.deinit();
+    while (!try planner.step(std.math.maxInt(usize))) {}
+    return planner.take();
+}
+
+pub const Planner = struct {
+    work: Work,
+    plan: Plan,
+    arena: std.heap.ArenaAllocator,
+    request: Request,
+    rows: Source.Rows,
+    target_types: Types,
+    donor_types: Types,
+    parents: std.AutoHashMapUnmanaged(u64, Parent).Iterator = undefined,
+    cursor: ?Cursor = null,
+    contexts: ContextCursor = undefined,
+    owns_plan: bool = true,
+    phase: enum {
+        begin,
+        target,
+        target_parents,
+        target_spatial,
+        donor,
+        donor_parents,
+        donor_spatial,
+        project,
+        target_contexts,
+        donor_contexts,
+        target_coordinates,
+        donor_coordinates,
+        target_subcontexts,
+        donor_subcontexts,
+        spatial,
+        unique,
+        match,
+        prune_seed,
+        prune_candidates,
+        prune_members,
+        prune_retain_seed,
+        prune_retain,
+        remap,
+        metadata_index,
+        metadata_unresolved,
+        metadata_report,
+        combine,
+        patch_relations,
+        finish,
+        output,
+        done,
+    } = .begin,
+    index: usize = 0,
+    next_id: u64 = 0,
+
+    pub fn init(self: *Planner, a: Allocator, target: *const pin.Borrow, donor: Source, request: Request, options: transform.Options) !void {
+        try target.check();
+        try donor.check();
+        if (target.stamp().owner == donor.stamp().owner) return error.WrongOwner;
+        const left: Source = .{ .pinned = target };
+        self.* = .{
+            .arena = .init(a),
+            .work = undefined,
+            .request = request,
+            .rows = left.rows(),
+            .target_types = Types.init(left.schema()),
+            .donor_types = Types.init(donor.schema()),
+            .plan = .{
+                .allocator = a,
+                .stamp = target.stamp(),
+                .donor_stamp = donor.stamp(),
+                .regenerate_donor_conflicts = request.regenerate_donor_conflicts,
+                .metadata = .init(a),
+                .summary = .{ .input_rows = std.math.add(u32, target.count(), donor.count()) catch return error.ResourceLimit },
+            },
+        };
+        self.work = .{
+            .a = self.arena.allocator(),
+            .plan = &self.plan,
+            .target = .{ .source = left },
+            .donor = .{ .source = donor },
+            .options = options,
+        };
+    }
+
+    pub fn deinit(self: *Planner) void {
+        if (self.cursor) |*cursor| cursor.deinit();
+        // The GUID tables dominate merge planning for property-heavy inputs.
+        // Allocate them outside the arena so growth frees each old table.
+        self.work.target.guids.deinit(self.plan.allocator);
+        self.work.donor.guids.deinit(self.plan.allocator);
+        self.work.anchor_keys.deinit(self.plan.allocator);
+        self.work.prune_candidates.deinit(self.plan.allocator);
+        self.work.prune_queue.deinit(self.plan.allocator);
+        for (&self.work.metadata_peers) |*peers| peers.deinit(self.plan.allocator);
+        self.work.metadata_seen.deinit(self.plan.allocator);
+        self.work.metadata_unresolved.deinit(self.plan.allocator);
+        self.arena.deinit();
+        if (self.owns_plan) self.plan.deinit();
+    }
+    pub fn take(self: *Planner) Plan {
+        std.debug.assert(self.phase == .done and self.owns_plan);
+        self.owns_plan = false;
+        return self.plan;
+    }
+    pub fn step(self: *Planner, quota: usize) !bool {
+        self.work.spent = 0;
+        try self.work.poll();
+        return self.advance(quota) catch |err| switch (err) {
+            error.ScanBudget => false,
+            error.TransformConflict => conflict: {
+                self.plan.summary.conflicts = 1;
+                self.phase = .done;
+                break :conflict true;
+            },
+            else => return err,
+        };
+    }
+    fn next(self: *Planner, quota: usize) !?Row {
+        const before = self.rows.scanned();
+        const limit = if (quota == std.math.maxInt(usize)) null else before +| @max(1, (quota - self.work.spent) / 32);
+        const row = try self.rows.nextWithin(limit);
+        try self.work.charge(@as(usize, @intCast(self.rows.scanned() - before)) *| 32);
+        return row;
+    }
+    fn advance(self: *Planner, quota: usize) !bool {
+        const w = &self.work;
+        while (w.spent < quota) switch (self.phase) {
+            .begin => {
+                try w.begin();
+                self.phase = .target;
+            },
+            .target, .donor => {
+                const target = self.phase == .target;
+                const side = if (target) &w.target else &w.donor;
+                if (try self.next(quota)) |row| {
+                    try w.scanRow(side, row, if (target) self.target_types else self.donor_types);
+                } else {
+                    if (side.project == null) return w.fail(side, .spatial_anchor_conflict, 0, null, "IfcProject");
+                    self.parents = side.parents.iterator();
+                    self.phase = if (target) .target_parents else .donor_parents;
+                }
+            },
+            .target_parents, .donor_parents => {
+                const target = self.phase == .target_parents;
+                const side = if (target) &w.target else &w.donor;
+                if (self.parents.next()) |entry| {
+                    var id = entry.key_ptr.*;
+                    var depth: usize = 0;
+                    while (side.parents.get(id)) |parent| : (depth += 1) {
+                        if (depth >= 256) return w.fail(side, .spatial_cycle, id, .{ .same = parent.relation }, "Decomposes");
+                        id = parent.owner;
+                    }
+                    try w.charge(depth * 16 + 16);
+                } else {
+                    self.index = 0;
+                    self.phase = if (target) .target_spatial else .donor_spatial;
+                }
+            },
+            .target_spatial, .donor_spatial => {
+                const target = self.phase == .target_spatial;
+                const side = if (target) &w.target else &w.donor;
+                if (self.index < side.spatial.items.len) {
+                    try w.checkSpatial(side, side.spatial.items[self.index]);
+                    self.index += 1;
+                } else {
+                    self.index = 0;
+                    self.rows = w.donor.source.rows();
+                    self.phase = if (target) .donor else .project;
+                }
+            },
+            .project => {
+                try w.anchorProject();
+                self.contexts = try ContextCursor.init(w, &w.target);
+                self.phase = .target_contexts;
+            },
+            .target_contexts, .donor_contexts => {
+                const is_target = self.phase == .target_contexts;
+                const side = if (is_target) &w.target else &w.donor;
+                if (try self.contexts.next(w, side)) |id| {
+                    try w.matchAnchor(side, id, .context);
+                } else if (is_target) {
+                    self.contexts = try ContextCursor.init(w, &w.donor);
+                    self.phase = .donor_contexts;
+                } else {
+                    try w.finishAnchors(.context);
+                    self.phase = .target_coordinates;
+                }
+            },
+            .target_coordinates, .donor_coordinates => {
+                const is_target = self.phase == .target_coordinates;
+                const side = if (is_target) &w.target else &w.donor;
+                if (self.index < side.coordinates.items.len) {
+                    try w.matchAnchor(side, side.coordinates.items[self.index].id, .coordinate_operation);
+                    self.index += 1;
+                } else if (is_target) {
+                    self.index = 0;
+                    self.phase = .donor_coordinates;
+                } else {
+                    try w.finishAnchors(.coordinate_operation);
+                    self.index = 0;
+                    self.phase = .target_subcontexts;
+                }
+            },
+            .target_subcontexts, .donor_subcontexts => {
+                const is_target = self.phase == .target_subcontexts;
+                const side = if (is_target) &w.target else &w.donor;
+                if (self.index < side.subcontexts.items.len) {
+                    try w.matchSubcontext(side, side.subcontexts.items[self.index]);
+                    self.index += 1;
+                } else {
+                    self.index = 0;
+                    self.phase = if (is_target) .donor_subcontexts else .spatial;
+                }
+            },
+            .spatial => {
+                const row = (try self.next(quota)) orelse {
+                    self.phase = .unique;
+                    continue;
+                };
+                if (Work.spatialAnchor(w.donor.source.schema(), row)) try w.spatial(row, 0);
+            },
+            .unique => {
+                if (self.index == w.donor.unique_rows.items.len) {
+                    self.index = 0;
+                    self.phase = .match;
+                    continue;
+                }
+                try w.joinUnique(w.donor.unique_rows.items[self.index]);
+                self.index += 1;
+            },
+            .match, .combine => {
+                const match = self.phase == .match;
+                if (self.index == w.donor.relations.items.len) {
+                    self.index = 0;
+                    self.next_id = w.target.highest;
+                    self.rows = w.donor.source.rows();
+                    self.plan.summary.output_rows = w.target.source.count();
+                    if (match) {
+                        w.prune_candidates = try Mask.initEmpty(self.plan.allocator, self.plan.mappings.items.len);
+                        self.phase = .prune_seed;
+                    } else {
+                        self.phase = .patch_relations;
+                    }
+                    continue;
+                }
+                const relation = w.donor.relations.items[self.index];
+                self.index += 1;
+                if (match) try w.matchRelation(relation) else try w.combineRelation(relation);
+            },
+            .prune_seed => {
+                if (self.index == self.plan.mappings.items.len) {
+                    self.index = 0;
+                    self.phase = if (w.prune_queue.items.len == 0) .remap else .prune_candidates;
+                    continue;
+                }
+                const map = self.plan.mappings.items[self.index];
+                self.index += 1;
+                try w.charge(16);
+                if (map.kind != .remapped) try w.pruneRefs(map.donor, .candidate);
+            },
+            .prune_candidates, .prune_retain => {
+                const candidate = self.phase == .prune_candidates;
+                if (self.index == w.prune_queue.items.len) {
+                    w.prune_queue.clearRetainingCapacity();
+                    self.index = 0;
+                    self.phase = if (candidate) .prune_members else .remap;
+                    continue;
+                }
+                const slot = w.prune_queue.items[self.index];
+                self.index += 1;
+                try w.pruneRefs(self.plan.mappings.items[slot].donor, if (candidate) .candidate else .retain);
+            },
+            .prune_members => {
+                if (self.index == w.donor.relations.items.len) {
+                    self.index = 0;
+                    self.phase = .prune_retain_seed;
+                    continue;
+                }
+                const relation = w.donor.relations.items[self.index];
+                self.index += 1;
+                try w.charge(relation.members.len *| 16 +| 16);
+                if (self.plan.mapping(relation.row.id).kind == .relationship)
+                    for (relation.members) |id| try w.pruneMark(id, .retain);
+            },
+            .prune_retain_seed => {
+                if (self.index == self.plan.mappings.items.len) {
+                    self.index = 0;
+                    self.phase = .prune_retain;
+                    continue;
+                }
+                const index = self.index;
+                self.index += 1;
+                try w.charge(16);
+                const map = self.plan.mappings.items[index];
+                if (map.kind == .remapped and !w.prune_candidates.isSet(index))
+                    try w.pruneRefs(map.donor, .retain);
+            },
+            .remap => {
+                if (self.index == self.plan.mappings.items.len) {
+                    self.index = 0;
+                    self.phase = .metadata_index;
+                    continue;
+                }
+                const index = self.index;
+                const map = &self.plan.mappings.items[index];
+                self.index += 1;
+                try w.charge(16);
+                if (map.kind != .remapped) continue;
+                if (w.prune_candidates.isSet(index)) {
+                    map.kind = .pruned;
+                    continue;
+                }
+                self.next_id = std.math.add(u64, self.next_id, 1) catch return w.fail(&w.donor, .id_overflow, map.donor, null, "Express ID");
+                map.target = self.next_id;
+            },
+            .metadata_index, .metadata_report => {
+                const mode: MetadataWalk.Mode = if (self.phase == .metadata_index) .index else .report;
+                if (self.index == self.plan.mappings.items.len) {
+                    self.index = 0;
+                    if (mode == .index) {
+                        self.phase = .metadata_unresolved;
+                    } else {
+                        try w.prepareRuns();
+                        self.cursor = try Cursor.init(&self.plan, w.target.source.pinned, w.donor.source, w.options);
+                        self.phase = .output;
+                    }
+                    continue;
+                }
+                const map = &self.plan.mappings.items[self.index];
+                self.index += 1;
+                try w.charge(16);
+                if (map.reboundTarget() != null) try w.describeMapping(map, mode);
+            },
+            .metadata_unresolved => {
+                if (self.index == w.metadata_unresolved.items.len) {
+                    self.index = 0;
+                    self.phase = .combine;
+                    continue;
+                }
+                const ref = w.metadata_unresolved.items[self.index];
+                self.index += 1;
+                const source = if (ref.side == .target) w.target.source else w.donor.source;
+                if (source.byID(ref.id)) |row| {
+                    const bytes = source.record(row);
+                    try w.charge(bytes.len +| 32);
+                    try w.markUnresolvedRefs(ref.side, Scanner.init(bytes));
+                }
+            },
+            .patch_relations => {
+                if (self.index == w.target.relations.items.len) {
+                    self.phase = .finish;
+                    continue;
+                }
+                const relation = w.target.relations.items[self.index];
+                self.index += 1;
+                try w.charge(16);
+                if (w.relation_additions.get(relation.row.slot)) |extra| {
+                    try w.charge(extra.items.len *| 32);
+                    try w.appendMembers(relation, extra.items);
+                }
+            },
+            .finish => {
+                if (try self.next(quota)) |row| {
+                    try w.finishDonorRow(self.request, row, self.donor_types.root);
+                } else {
+                    self.index = 0;
+                    self.phase = .metadata_report;
+                }
+            },
+            .output => {
+                const span = (try self.cursor.?.nextWithin(if (quota == std.math.maxInt(usize)) null else @max(1, (quota - w.spent) / 32))) orelse {
+                    self.phase = .done;
+                    return true;
+                };
+                try w.charge(span.len +| 32);
+                self.plan.summary.output_bytes = try writer.addOutputLength(self.plan.summary.output_bytes, span.len);
+            },
+            .done => return true,
+        };
+        return false;
+    }
+};
+
+const Types = struct {
+    root: u16,
+    project: u16,
+    aggregate: u16,
+    containment: u16,
+    coordinate: ?u16,
+    spatial: u16,
+    subcontext: u16,
+    person_and_organization: u16,
+    organization_relationship: u16,
+
+    fn init(schema: Schema) Types {
+        return .{
+            .root = schema.entityIndex("IFCROOT").?,
+            .project = schema.entityIndex("IFCPROJECT").?,
+            .aggregate = schema.entityIndex("IFCRELAGGREGATES").?,
+            .containment = schema.entityIndex("IFCRELCONTAINEDINSPATIALSTRUCTURE").?,
+            .coordinate = schema.entityIndex("IFCCOORDINATEOPERATION"),
+            .spatial = schema.entityIndex("IFCSPATIALSTRUCTUREELEMENT").?,
+            .subcontext = schema.entityIndex("IFCGEOMETRICREPRESENTATIONSUBCONTEXT").?,
+            .person_and_organization = schema.entityIndex("IFCPERSONANDORGANIZATION").?,
+            .organization_relationship = schema.entityIndex("IFCORGANIZATIONRELATIONSHIP").?,
+        };
+    }
+};
+
+const Parent = struct { owner: u64, relation: u64 };
+const Role = enum { aggregate, containment };
+const Relation = struct {
+    row: Row,
+    role: Role,
+    owner: u64,
+    members: []const u64,
+    members_column: u16,
+};
+const RelationKey = struct { owner: u64, role: Role };
+const AnchorKind = enum { context, coordinate_operation };
+const AnchorKeyIndex = std.HashMapUnmanaged(Digest, struct { id: u64, matched: bool = false }, struct {
+    pub fn hash(_: @This(), digest: Digest) u64 {
+        return std.mem.readInt(u64, digest[0..8], .little);
+    }
+    pub fn eql(_: @This(), left: Digest, right: Digest) bool {
+        return std.mem.eql(u8, &left, &right);
+    }
+}, 80);
+const Side = struct {
+    source: Source,
+    project: ?Row = null,
+    highest: u64 = 0,
+    guids: std.StringHashMapUnmanaged(u64) = .empty,
+    parents: std.AutoHashMapUnmanaged(u64, Parent) = .empty,
+    containers: std.AutoHashMapUnmanaged(u64, Parent) = .empty,
+    relations: std.ArrayList(Relation) = .empty,
+    relation_by_owner: std.AutoHashMapUnmanaged(RelationKey, usize) = .empty,
+    coordinates: std.ArrayList(Row) = .empty,
+    subcontexts: std.ArrayList(Row) = .empty,
+    unique: validator.UniqueIndex = .empty,
+    unique_rows: std.ArrayList(Row) = .empty,
+    spatial: std.ArrayList(Row) = .empty,
+    canonical: std.AutoHashMapUnmanaged(u64, Digest) = .empty,
+    paths: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    organization_links: IdMap = .empty,
+};
+const OrganizationLink = enum(u5) {
+    engages,
+    relates,
+    is_related_by,
+
+    fn field(self: OrganizationLink) []const u8 {
+        return switch (self) {
+            .engages => "ApplicationDeveloper.Engages",
+            .relates => "ApplicationDeveloper.Relates",
+            .is_related_by => "ApplicationDeveloper.IsRelatedBy",
+        };
+    }
+};
+
+// Index paired instances across every reuse before reporting. A row paired
+// with multiple peers represents a split or collapse in reference sharing.
+const MetadataPeer = struct {
+    first: ?struct { id: u64, mapping: u64 } = null,
+    shared: bool = false,
+    differs: bool = false,
+    incomplete_walk: bool = false,
+    unresolved: bool = false,
+    retained_holder: ?u64 = null,
+
+    fn uncertain(self: MetadataPeer) bool {
+        return self.unresolved or (self.incomplete_walk and (self.shared or self.retained_holder != null));
+    }
+};
+
+const MetadataWalk = struct {
+    const max_depth = 12;
+    const max_items = 128;
+    const max_rows = 512;
+    const max_fields = 64;
+    const Token = cold_host.parser_step_tokenizer.Token;
+    const Pair = struct { target: u64, donor: u64 };
+    const Mode = enum { index, report };
+    const Frontier = union(enum) { row: Pair, attribute: [2]?[]const u8 };
+
+    path: std.Io.Writer,
+    mode: Mode,
+    mapping: u64,
+    frontier: ?Frontier = null,
+    fields: std.ArrayList([]const u8) = .empty,
+    truncated: bool = false,
+    remaining_values: usize = 16_384,
+
+    fn add(self: *MetadataWalk, work: *Work, name: []const u8) !void {
+        if (self.mode == .index) return;
+        for (self.fields.items) |field| if (std.mem.eql(u8, field, name)) return;
+        if (self.fields.items.len == max_fields) {
+            self.truncated = true;
+            return;
+        }
+        const a = work.plan.metadata.allocator();
+        try self.fields.append(a, try a.dupe(u8, name));
+    }
+
+    fn note(self: *MetadataWalk, work: *Work) !void {
+        const name = self.path.buffered();
+        try self.add(work, if (name.len == 0) "Record" else name);
+    }
+
+    fn cut(self: *MetadataWalk, work: *Work) !void {
+        self.truncated = true;
+        if (self.mode == .index) if (self.frontier) |frontier| {
+            self.frontier = null;
+            switch (frontier) {
+                .row => |pair| {
+                    try work.markUnresolved(.target, pair.target);
+                    try work.markUnresolved(.donor, pair.donor);
+                },
+                .attribute => |values| {
+                    if (values[0]) |raw| try work.markUnresolvedRefs(.target, Scanner.initFragment(raw));
+                    if (values[1]) |raw| try work.markUnresolvedRefs(.donor, Scanner.initFragment(raw));
+                },
+            }
+        };
+        try self.note(work);
+    }
+
+    fn stop(self: *MetadataWalk, work: *Work) error{ OutOfMemory, StopAttribute } {
+        self.cut(work) catch |err| return err;
+        return error.StopAttribute;
+    }
+
+    fn next(self: *MetadataWalk, work: *Work, tokens: *Tokens) !Token {
+        return tokens.next() catch return self.stop(work);
+    }
+
+    fn row(self: *MetadataWalk, work: *Work, left: Row, right: Row, depth: u32) anyerror!void {
+        const pair: Pair = .{ .target = left.id, .donor = right.id };
+        // A repeated pair was already compared. A new pair can still expose
+        // nested differences even when either member was seen with a peer.
+        if (work.metadata_seen.contains(pair)) return;
+        const frontier = self.frontier;
+        defer self.frontier = frontier;
+        self.frontier = .{ .row = pair };
+        if (self.mode == .index) {
+            try work.indexMetadataPair(pair, self.mapping);
+        } else {
+            try self.sharing(work, pair);
+        }
+        if (depth >= max_depth or work.metadata_seen.count() >= max_rows) return self.cut(work);
+        try work.metadata_seen.put(work.plan.allocator, pair, {});
+
+        if (left.type_id != right.type_id) {
+            try self.cut(work);
+            if (self.path.end == 0) return self.add(work, "EntityType");
+            return;
+        }
+        const t = work.target.source;
+        const d = work.donor.source;
+        const lb = t.record(left);
+        const rb = d.record(right);
+        try work.charge(lb.len +| rb.len +| 32);
+        const AttrIterator = cold_host.parser_record_store.AttrIterator;
+        var ta = AttrIterator.init(lb);
+        var da = AttrIterator.init(rb);
+        var column: u16 = 0;
+        while (true) : (column += 1) {
+            const lhs = ta.next();
+            const rhs = da.next();
+            if (lhs == null and rhs == null) break;
+            const before = self.path.end;
+            defer self.path.end = before;
+            const name = t.schema().attributeNameAt(left.type_id, column) orelse "Record";
+            if (before != 0) self.path.writeByte('.') catch return self.cut(work);
+            self.path.writeAll(name) catch return self.cut(work);
+            const row_frontier = self.frontier;
+            defer self.frontier = row_frontier;
+            self.frontier = .{ .attribute = .{ lhs, rhs } };
+            if (lhs == null or rhs == null) {
+                try self.cut(work);
+                continue;
+            }
+            const aggregate = t.schema().attributeAggregateAt(left.type_id, column);
+            self.attribute(work, lhs.?, rhs.?, depth, aggregate) catch |err| switch (err) {
+                error.StopAttribute => {},
+                else => return err,
+            };
+        }
+    }
+
+    fn sharing(self: *MetadataWalk, work: *Work, pair: Pair) !void {
+        const target = work.metadata_peers[0].get(pair.target) orelse return self.cut(work);
+        const donor = work.metadata_peers[1].get(pair.donor) orelse return self.cut(work);
+        if (target.uncertain() or donor.uncertain()) self.truncated = true;
+        if (target.differs or donor.differs) try self.note(work);
+        if (donor.retained_holder) |holder| {
+            if (work.plan.mapping(pair.donor).target == pair.target) return;
+            var storage: [560]u8 = undefined;
+            const path = self.path.buffered();
+            const name = std.fmt.bufPrint(&storage, "{s} (shared with retained #{d})", .{
+                if (path.len == 0) "Record" else path, holder,
+            }) catch return self.cut(work);
+            try self.add(work, name);
+        }
+    }
+
+    fn attribute(self: *MetadataWalk, work: *Work, left: []const u8, right: []const u8, depth: u32, aggregate: AggregateKind) !void {
+        var t = Tokens.init(left);
+        var d = Tokens.init(right);
+        const lhs = try self.next(work, &t);
+        const rhs = try self.next(work, &d);
+        if ((aggregate == .set or aggregate == .bag) and lhs == .l_paren and rhs == .l_paren)
+            return self.unordered(work, left, right, depth + 1);
+        try self.value(work, &t, &d, lhs, rhs, depth);
+        const x = try self.next(work, &t);
+        const y = try self.next(work, &d);
+        if (x != .eof or y != .eof) return self.stop(work);
+    }
+
+    const Member = struct {
+        raw: []const u8,
+        digest: Digest = undefined,
+        index: usize,
+
+        fn collect(raw: []const u8, members: *[max_items]Member) ?[]Member {
+            const list = lazy.scan(raw) orelse return null;
+            if (list.kind != .list) return null;
+            var it = lazy.ElementIterator.init(list.inner);
+            var len: usize = 0;
+            while (it.nextChecked() catch return null) |item| {
+                if (len == max_items) return null;
+                members[len] = .{ .raw = item, .index = len };
+                len += 1;
+            }
+            return members[0..len];
+        }
+
+        fn less(_: void, left: Member, right: Member) bool {
+            return switch (std.mem.order(u8, &left.digest, &right.digest)) {
+                .lt => true,
+                .gt => false,
+                .eq => left.index < right.index,
+            };
+        }
+
+        fn sameDigest(left: Member, right: Member) bool {
+            return std.mem.eql(u8, &left.digest, &right.digest);
+        }
+    };
+
+    fn hashMembers(work: *Work, side: *Side, members: []Member) !void {
+        for (members) |*item| {
+            var hash: Hash = .init(.{});
+            try work.hashTokens(side, &hash, item.raw, 0);
+            item.digest = hash.finalResult();
+        }
+        wasm_sort.sortUnstable(Member, members, {}, Member.less);
+    }
+
+    fn unordered(self: *MetadataWalk, work: *Work, left: []const u8, right: []const u8, depth: u32) anyerror!void {
+        const digest_budget = 128 * 1024;
+        if (depth >= max_depth or left.len +| right.len > digest_budget) return self.cut(work);
+        var lhs: [max_items]Member = undefined;
+        var rhs: [max_items]Member = undefined;
+        const t = Member.collect(left, &lhs) orelse return self.cut(work);
+        const d = Member.collect(right, &rhs) orelse return self.cut(work);
+        {
+            // Bound new canonical work for metadata. Reuse the anchor and
+            // UNIQUE digest cache whenever a member was already compared.
+            const end = work.metadata_digest_end;
+            defer work.metadata_digest_end = end;
+            work.metadata_digest_end = work.spent +| digest_budget;
+            hashMembers(work, &work.target, t) catch |err| switch (err) {
+                error.InvalidAnchor, error.MetadataLimit => return self.cut(work),
+                else => return err,
+            };
+            hashMembers(work, &work.donor, d) catch |err| switch (err) {
+                error.InvalidAnchor, error.MetadataLimit => return self.cut(work),
+                else => return err,
+            };
+        }
+        var i: usize = 0;
+        var j: usize = 0;
+        var unmatched_t: ?Member = null;
+        var unmatched_d: ?Member = null;
+        var ambiguous = false;
+        while (i < t.len and j < d.len) {
+            switch (std.mem.order(u8, &t[i].digest, &d[j].digest)) {
+                .eq => {
+                    const first_t = i;
+                    const first_d = j;
+                    i += 1;
+                    j += 1;
+                    while (i < t.len and t[first_t].sameDigest(t[i])) i += 1;
+                    while (j < d.len and d[first_d].sameDigest(d[j])) j += 1;
+                    if (i - first_t == 1 and j - first_d == 1) {
+                        try self.member(work, t[first_t], d[first_d], depth);
+                    } else {
+                        try self.cut(work);
+                    }
+                },
+                .lt => {
+                    ambiguous = ambiguous or unmatched_t != null;
+                    unmatched_t = t[i];
+                    i += 1;
+                },
+                .gt => {
+                    ambiguous = ambiguous or unmatched_d != null;
+                    unmatched_d = d[j];
+                    j += 1;
+                },
+            }
+        }
+        if (t.len - i > 1 or d.len - j > 1) return self.cut(work);
+        if (i < t.len) {
+            ambiguous = ambiguous or unmatched_t != null;
+            unmatched_t = t[i];
+        }
+        if (j < d.len) {
+            ambiguous = ambiguous or unmatched_d != null;
+            unmatched_d = d[j];
+        }
+        if (ambiguous or (unmatched_t == null) != (unmatched_d == null)) return self.cut(work);
+        // After digest matching, a sole unmatched member on each side can
+        // still explain the difference without depending on SET order.
+        if (unmatched_t) |a| try self.member(work, a, unmatched_d.?, depth);
+    }
+
+    fn member(self: *MetadataWalk, work: *Work, left: Member, right: Member, depth: u32) !void {
+        const before = self.path.end;
+        defer self.path.end = before;
+        self.path.print("[{d}]", .{left.index}) catch return self.cut(work);
+        self.attribute(work, left.raw, right.raw, depth, .none) catch |err| switch (err) {
+            error.StopAttribute => {},
+            else => return err,
+        };
+    }
+
+    fn value(self: *MetadataWalk, work: *Work, t: *Tokens, d: *Tokens, left: Token, right: Token, depth: u32) anyerror!void {
+        if (self.remaining_values == 0) return self.stop(work);
+        self.remaining_values -= 1;
+        if (@backingInt(left) != @backingInt(right)) {
+            try self.note(work);
+            try self.skipValue(work, t, left);
+            try self.skipValue(work, d, right);
+            return;
+        }
+        switch (left) {
+            .ref_ => |digits| {
+                const lhs = work.target.source.byID(parseID(digits) catch return self.cut(work)) orelse return self.cut(work);
+                const rhs = work.donor.source.byID(parseID(right.ref_) catch return self.cut(work)) orelse return self.cut(work);
+                try self.row(work, lhs, rhs, depth + 1);
+            },
+            .l_paren => try self.items(work, t, d, depth + 1, true),
+            .keyword => |name| {
+                if (!std.mem.eql(u8, name, right.keyword)) try self.note(work);
+                const a = try self.next(work, t);
+                const b = try self.next(work, d);
+                if (a != .l_paren or b != .l_paren) return self.stop(work);
+                try self.items(work, t, d, depth + 1, false);
+            },
+            .omitted, .asterisk => {},
+            inline .integer, .real, .string, .binary, .enum_ => |literal, tag| {
+                if (!std.mem.eql(u8, literal, @field(right, @tagName(tag)))) try self.note(work);
+            },
+            else => return self.stop(work),
+        }
+    }
+
+    fn skipValue(self: *MetadataWalk, work: *Work, tokens: *Tokens, first: Token) !void {
+        const token = if (first == .keyword) try self.next(work, tokens) else first;
+        switch (token) {
+            .l_paren => {},
+            .comma, .r_paren, .eof => return self.stop(work),
+            else => {
+                if (first == .keyword) return self.stop(work);
+                if (first == .ref_) try self.cut(work);
+                return;
+            },
+        }
+        // The other value has a different shape. Consume the group so the
+        // next element still compares, and mark its unpaired children.
+        try self.cut(work);
+        try self.skipGroup(work, tokens, 1);
+    }
+
+    fn skipGroup(self: *MetadataWalk, work: *Work, tokens: *Tokens, depth: usize) !void {
+        var open = depth;
+        while (open != 0) {
+            if (self.remaining_values == 0) return self.stop(work);
+            self.remaining_values -= 1;
+            switch (try self.next(work, tokens)) {
+                .l_paren => open += 1,
+                .r_paren => open -= 1,
+                .eof => return self.stop(work),
+                else => {},
+            }
+        }
+    }
+
+    fn items(self: *MetadataWalk, work: *Work, t: *Tokens, d: *Tokens, depth: u32, indexed: bool) !void {
+        if (depth >= max_depth) {
+            try self.cut(work);
+            return error.StopAttribute;
+        }
+        var i: usize = 0;
+        while (true) : (i += 1) {
+            const left = try self.next(work, t);
+            const right = try self.next(work, d);
+            if (left == .r_paren or right == .r_paren) {
+                if (left == .r_paren and right == .r_paren) return;
+                try self.cut(work);
+                const other = if (left == .r_paren) right else left;
+                if (other == .eof) return self.stop(work);
+                return self.skipGroup(work, if (left == .r_paren) d else t, if (other == .l_paren) 2 else 1);
+            }
+            if (i == max_items) {
+                try self.cut(work);
+                return error.StopAttribute;
+            }
+            {
+                const before = self.path.end;
+                defer self.path.end = before;
+                if (indexed) self.path.print("[{d}]", .{i}) catch {
+                    try self.cut(work);
+                    return error.StopAttribute;
+                };
+                try self.value(work, t, d, left, right, depth);
+            }
+            const a = try self.next(work, t);
+            const b = try self.next(work, d);
+            if (a == .r_paren and b == .r_paren) return;
+            if ((a == .r_paren and b == .comma) or (a == .comma and b == .r_paren)) {
+                try self.cut(work);
+                return self.skipGroup(work, if (a == .r_paren) d else t, 1);
+            }
+            if (a != .comma or b != .comma) return self.stop(work);
+        }
+    }
+};
+
+const ContextCursor = struct {
+    tokens: Tokens,
+    finished: bool = false,
+
+    fn init(work: *Work, side: *Side) !ContextCursor {
+        const project = side.project.?;
+        var tokens = Tokens.init(attr(side.source, project, "RepresentationContexts") orelse "");
+        const token = tokens.next() catch return invalid(work, side);
+        if (token != .l_paren) return invalid(work, side);
+        return .{ .tokens = tokens };
+    }
+
+    fn next(self: *ContextCursor, work: *Work, side: *Side) !?u64 {
+        if (self.finished) return null;
+        const token = self.tokens.next() catch return invalid(work, side);
+        if (token != .ref_) return invalid(work, side);
+        const id = parseID(token.ref_) catch return invalid(work, side);
+        switch (self.tokens.next() catch return invalid(work, side)) {
+            .comma => {},
+            .r_paren => {
+                const end = self.tokens.next() catch return invalid(work, side);
+                if (end != .eof) return invalid(work, side);
+                self.finished = true;
+            },
+            else => return invalid(work, side),
+        }
+        const row = side.source.byID(id).?;
+        const schema = side.source.schema();
+        if (!isA(schema, row, "IFCGEOMETRICREPRESENTATIONCONTEXT") or isA(schema, row, "IFCGEOMETRICREPRESENTATIONSUBCONTEXT"))
+            return work.fail(side, .incompatible_context, id, .{ .same = side.project.?.id }, "RepresentationContexts");
+        return id;
+    }
+
+    fn invalid(work: *Work, side: *Side) error{TransformConflict} {
+        return work.fail(side, .incompatible_context, side.project.?.id, null, "RepresentationContexts");
+    }
+};
+
+fn parseID(digits: []const u8) !u64 {
+    // The tokenizer supplies ASCII digits. Use edit-local arithmetic so the
+    // record indexer's checked integer parser keeps its read-path codegen.
+    var id: u64 = 0;
+    for (digits) |byte| {
+        const digit: u64 = byte - '0';
+        if (id > (std.math.maxInt(u64) - digit) / 10) return error.IdOverflow;
+        id = id * 10 + digit;
+    }
+    if (id == 0) return error.InvalidArgument;
+    return id;
+}
+
+fn isA(schema: Schema, row: Row, name: []const u8) bool {
+    return if (schema.entityIndex(name)) |base| schema.isA(row.type_id, base) else false;
+}
+
+fn attr(source: Source, row: Row, name: []const u8) ?[]const u8 {
+    const column = source.schema().attrIndex(row.type_id, name) orelse return null;
+    return edit.attr(source.record(row), column);
+}
+
+fn readRef(raw: []const u8) !u64 {
+    var tokens = Tokens.init(raw);
+    const token = try tokens.next();
+    if (token != .ref_ or try tokens.next() != .eof) return error.InvalidAnchor;
+    return parseID(token.ref_);
+}
+
+fn refList(a: Allocator, raw: []const u8) ![]const u64 {
+    var tokens = Tokens.init(raw);
+    if (try tokens.next() != .l_paren) return error.InvalidAnchor;
+    var list: std.ArrayList(u64) = .empty;
+    errdefer list.deinit(a);
+    while (true) {
+        const token = try tokens.next();
+        if (token != .ref_) return error.InvalidAnchor;
+        try list.append(a, try parseID(token.ref_));
+        switch (try tokens.next()) {
+            .r_paren => break,
+            .comma => {},
+            else => return error.InvalidAnchor,
+        }
+    }
+    if (try tokens.next() != .eof) return error.InvalidAnchor;
+    return list.toOwnedSlice(a);
+}
+
+const Work = struct {
+    a: Allocator,
+    plan: *Plan,
+    target: Side,
+    donor: Side,
+    options: transform.Options,
+    joined: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    visiting: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    minted: std.StringHashMapUnmanaged(void) = .empty,
+    rebound_unique: validator.UniqueIndex = .empty,
+    relation_additions: std.AutoHashMapUnmanaged(u32, std.ArrayList(u64)) = .empty,
+    prune_candidates: Mask = .{},
+    prune_queue: std.ArrayList(u32) = .empty,
+    metadata_peers: [2]std.AutoHashMapUnmanaged(u64, MetadataPeer) = @splat(.empty),
+    metadata_seen: std.AutoHashMapUnmanaged(MetadataWalk.Pair, void) = .empty,
+    metadata_unresolved: std.ArrayList(struct { side: InputSide, id: u64 }) = .empty,
+    metadata_digest_end: ?usize = null,
+    anchor_keys: AnchorKeyIndex = .empty,
+    unmatched_anchors: usize = 0,
+    spent: usize = 0,
+
+    fn poll(self: *Work) !void {
+        try self.target.source.check();
+        try self.donor.source.check();
+        if (self.options.cancellation) |signal| try signal.check();
+    }
+
+    fn charge(self: *Work, units: usize) !void {
+        self.spent +|= units;
+        try self.poll();
+    }
+
+    fn fail(self: *Work, side: *const Side, kind: @FieldType(transform.Conflict, "kind"), id: u64, holder: ?Holder, role: []const u8) error{TransformConflict} {
+        self.plan.conflict_side = if (side == &self.target) .target else .donor;
+        self.plan.conflict_holder_side = if (holder) |source| switch (source) {
+            .same => self.plan.conflict_side,
+            .target => .target,
+            .donor => .donor,
+        } else null;
+        self.plan.conflict = .{ .kind = kind, .entity = id, .holder = if (holder) |source| switch (source) {
+            inline else => |value| value,
+        } else null, .role = role };
+        return error.TransformConflict;
+    }
+
+    fn begin(self: *Work) !void {
+        try self.poll();
+        const target = self.target.source.pinned;
+        const schema = target.schema();
+        if (!self.target.source.bound() or !self.donor.source.bound() or schema != self.donor.source.schema())
+            return self.fail(&self.donor, .incompatible_schema, 0, null, "FILE_SCHEMA");
+        if (self.target.source.bom() != self.donor.source.bom())
+            return self.fail(&self.donor, .incompatible_encoding, 0, null, "STEP encoding");
+        self.plan.keep = try Mask.initEmpty(self.plan.allocator, target.slotBound());
+        // Base type counts and overlay deltas are available from the pin.
+        // Reserving once avoids rehashing hundreds of thousands of keys
+        // inside one worker slice.
+        const root = schema.entityIndex("IFCROOT").?;
+        try self.target.guids.ensureTotalCapacity(self.plan.allocator, self.target.source.rootCount(root));
+        try self.donor.guids.ensureTotalCapacity(self.plan.allocator, self.donor.source.rootCount(root));
+    }
+
+    fn prepareRuns(self: *Work) !void {
+        const target = self.target.source.pinned;
+        self.plan.unchanged = try self.plan.keep.clone(self.plan.allocator);
+        var patches = self.plan.patches.keyIterator();
+        while (patches.next()) |slot| self.plan.unchanged.unset(slot.*);
+        if (target.snapshot.overlay()) |overlay| {
+            var touched = overlay.touched.iterator(.{});
+            while (touched.next()) |slot| self.plan.unchanged.unset(slot);
+        }
+        self.plan.summary.rewritten_rows += self.plan.patches.count();
+    }
+
+    fn scanRow(self: *Work, side: *Side, row: Row, kinds: Types) !void {
+        const target = side == &self.target;
+        const schema = side.source.schema();
+        if (target) {
+            self.plan.keep.set(row.slot);
+            side.highest = @max(side.highest, row.id);
+        } else {
+            const a = self.plan.allocator;
+            try self.plan.donor_index.put(a, row.id, @intCast(self.plan.mappings.items.len));
+            try self.plan.mappings.append(a, .{ .donor = row.id, .target = 0 });
+        }
+        const bytes = side.source.record(row);
+        try self.charge(bytes.len +| 32);
+        var refs = Scanner.init(bytes);
+        while (refs.nextChecked() catch return self.fail(side, .id_overflow, row.id, null, "Express reference")) |id| {
+            self.spent +|= 32;
+            if (target) side.highest = @max(side.highest, id);
+            if (side.source.byID(id) == null)
+                return self.fail(side, .missing_reference, id, .{ .same = row.id }, "");
+        }
+        if (schema.isA(row.type_id, kinds.root)) {
+            const guid = guidOf(bytes) orelse return self.fail(side, .invalid_global_id, row.id, null, "GlobalId");
+            const entry = try side.guids.getOrPut(self.plan.allocator, guid);
+            if (entry.found_existing) return self.fail(side, .duplicate_global_id, row.id, .{ .same = entry.value_ptr.* }, "GlobalId");
+            entry.value_ptr.* = row.id;
+        }
+        try self.indexUnique(side, row);
+        if (schema.isA(row.type_id, kinds.spatial)) try side.spatial.append(self.a, row);
+        if (row.type_id == kinds.project) {
+            if (side.project != null) return self.fail(side, .spatial_anchor_conflict, row.id, .{ .same = side.project.?.id }, "IfcProject");
+            side.project = row;
+        } else if (row.type_id == kinds.aggregate or row.type_id == kinds.containment) {
+            try self.addRelation(side, row, if (row.type_id == kinds.aggregate) .aggregate else .containment);
+        } else if (kinds.coordinate != null and schema.isA(row.type_id, kinds.coordinate.?)) {
+            try side.coordinates.append(self.a, row);
+        } else if (row.type_id == kinds.subcontext) {
+            try side.subcontexts.append(self.a, row);
+        } else if (row.type_id == kinds.person_and_organization) {
+            if (readRef(attr(side.source, row, "TheOrganization") orelse "")) |id| {
+                try self.noteOrganizationLink(side, id, .engages);
+            } else |_| {}
+        } else if (row.type_id == kinds.organization_relationship) {
+            if (readRef(attr(side.source, row, "RelatingOrganization") orelse "")) |id| {
+                try self.noteOrganizationLink(side, id, .relates);
+            } else |_| {}
+            const ids = refList(self.a, attr(side.source, row, "RelatedOrganizations") orelse "") catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return,
+            };
+            defer self.a.free(ids);
+            for (ids) |id| try self.noteOrganizationLink(side, id, .is_related_by);
+        }
+    }
+
+    fn noteOrganizationLink(self: *Work, side: *Side, id: u64, link: OrganizationLink) !void {
+        const found = try side.organization_links.getOrPut(self.a, id);
+        if (!found.found_existing) found.value_ptr.* = 0;
+        found.value_ptr.* |= @as(u32, 1) << @backingInt(link);
+    }
+
+    fn checkSpatial(self: *Work, side: *Side, row: Row) !void {
+        try self.charge(16);
+        const source = side.source;
+        const schema = source.schema();
+        var id = row.id;
+        while (id != side.project.?.id) {
+            const parent = side.parents.get(id) orelse
+                return self.fail(side, .missing_required_inverse, id, null, "Decomposes");
+            id = parent.owner;
+            if (id != side.project.?.id and !isA(schema, source.byID(id).?, "IFCSPATIALSTRUCTUREELEMENT"))
+                return self.fail(side, .spatial_unreachable, row.id, .{ .same = id }, "Decomposes");
+        }
+    }
+
+    fn addRelation(self: *Work, side: *Side, row: Row, role: Role) !void {
+        const source = side.source;
+        const schema = source.schema();
+        const owner_name = if (role == .aggregate) "RelatingObject" else "RelatingStructure";
+        const members_name = if (role == .aggregate) "RelatedObjects" else "RelatedElements";
+        const owner = readRef(attr(source, row, owner_name) orelse "") catch
+            return self.fail(side, .invalid_endpoint, row.id, null, owner_name);
+        const owner_row = source.byID(owner) orelse return self.fail(side, .missing_reference, owner, .{ .same = row.id }, owner_name);
+        const owner_type = if (role == .aggregate) "IFCOBJECTDEFINITION" else if (schema == .ifc2x3) "IFCSPATIALSTRUCTUREELEMENT" else "IFCSPATIALELEMENT";
+        if (!isA(schema, owner_row, owner_type)) return self.fail(side, .invalid_endpoint, owner, .{ .same = row.id }, owner_name);
+        const members = refList(self.a, attr(source, row, members_name) orelse "") catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return self.fail(side, .list_cardinality, row.id, null, members_name),
+        };
+        const relations = try side.relation_by_owner.getOrPut(self.a, .{ .owner = owner, .role = role });
+        if (!relations.found_existing) relations.value_ptr.* = side.relations.items.len;
+        const parents = if (role == .aggregate) &side.parents else &side.containers;
+        const member_type = if (role == .aggregate) "IFCOBJECTDEFINITION" else "IFCPRODUCT";
+        for (members) |member| {
+            const member_row = source.byID(member) orelse return self.fail(side, .missing_reference, member, .{ .same = row.id }, members_name);
+            if (!isA(schema, member_row, member_type) or isA(schema, member_row, "IFCPROJECT") or
+                (role == .containment and isA(schema, member_row, "IFCSPATIALSTRUCTUREELEMENT")))
+                return self.fail(side, .invalid_endpoint, member, .{ .same = row.id }, members_name);
+            const parent = try parents.getOrPut(self.a, member);
+            if (parent.found_existing) return self.fail(side, .inverse_cardinality, member, .{ .same = row.id }, members_name);
+            parent.value_ptr.* = .{ .owner = owner, .relation = row.id };
+        }
+        try side.relations.append(self.a, .{
+            .row = row,
+            .role = role,
+            .owner = owner,
+            .members = members,
+            .members_column = schema.attrIndex(row.type_id, members_name).?,
+        });
+    }
+
+    fn anchor(self: *Work, row: Row, target: u64, kind: @FieldType(Mapping, "kind")) !void {
+        const item = self.plan.mapping(row.id);
+        if (item.kind != .remapped and item.target != target)
+            return self.fail(&self.donor, .spatial_anchor_conflict, row.id, .{ .target = target }, "Ambiguous anchor");
+        item.* = .{ .donor = row.id, .target = target, .kind = kind };
+    }
+
+    fn anchorProject(self: *Work) !void {
+        const t = &self.target;
+        const d = &self.donor;
+        const target = t.project.?;
+        const donor = d.project.?;
+        try self.anchor(donor, target.id, .project);
+        const tu = readRef(attr(t.source, target, "UnitsInContext") orelse "") catch
+            return self.fail(t, .incompatible_units, target.id, null, "UnitsInContext");
+        const du = readRef(attr(d.source, donor, "UnitsInContext") orelse "") catch
+            return self.fail(d, .incompatible_units, donor.id, null, "UnitsInContext");
+        const unit = d.source.byID(du).?;
+        const target_key = try self.anchorDigest(t, tu, .incompatible_units);
+        const donor_key = try self.anchorDigest(d, du, .incompatible_units);
+        if (!isA(d.source.schema(), unit, "IFCUNITASSIGNMENT") or !std.mem.eql(u8, &target_key, &donor_key))
+            return self.fail(d, .incompatible_units, du, .{ .target = tu }, "UnitsInContext");
+        try self.anchor(unit, tu, .units);
+    }
+
+    fn matchAnchor(self: *Work, side: *Side, id: u64, kind: AnchorKind) !void {
+        try self.charge(128);
+        const digest = try self.anchorDigest(side, id, .incompatible_context);
+        if (side == &self.target) {
+            const entry = try self.anchor_keys.getOrPut(self.plan.allocator, digest);
+            if (entry.found_existing)
+                return self.fail(side, .incompatible_context, id, .{ .same = entry.value_ptr.id }, "Ambiguous context");
+            entry.value_ptr.* = .{ .id = id };
+            self.unmatched_anchors += 1;
+        } else {
+            const found = self.anchor_keys.getPtr(digest) orelse
+                return self.fail(side, .incompatible_context, id, null, @tagName(kind));
+            if (found.matched) return self.fail(side, .incompatible_context, id, .{ .target = found.id }, "Ambiguous context");
+            try self.anchor(side.source.byID(id).?, found.id, switch (kind) {
+                .context => .context,
+                .coordinate_operation => .coordinate_operation,
+            });
+            found.matched = true;
+            self.unmatched_anchors -= 1;
+        }
+    }
+
+    fn finishAnchors(self: *Work, kind: AnchorKind) !void {
+        if (self.unmatched_anchors != 0) return self.fail(&self.donor, .incompatible_context, 0, null, @tagName(kind));
+        self.anchor_keys.clearRetainingCapacity();
+    }
+
+    fn matchSubcontext(self: *Work, side: *Side, row: Row) !void {
+        try self.charge(128);
+        const parent = readRef(attr(side.source, row, "ParentContext") orelse "") catch
+            return self.fail(side, .incompatible_context, row.id, null, "ParentContext");
+        const target = side == &self.target;
+        const parent_id = if (target) parent else blk: {
+            const mapped = self.plan.mapping(parent);
+            if (mapped.kind != .context) return;
+            break :blk mapped.target;
+        };
+        var hash: Hash = .init(.{});
+        hash.update(std.mem.asBytes(&parent_id));
+        hash.update(&(try self.anchorDigest(side, row.id, .incompatible_context)));
+        const key = hash.finalResult();
+        if (target) {
+            const entry = try self.anchor_keys.getOrPut(self.plan.allocator, key);
+            if (!entry.found_existing) entry.value_ptr.* = .{ .id = row.id };
+        } else if (self.anchor_keys.get(key)) |peer| {
+            try self.anchor(row, peer.id, .subcontext);
+        }
+    }
+
+    fn anchorDigest(self: *Work, side: *Side, id: u64, kind: @FieldType(transform.Conflict, "kind")) !Digest {
+        return self.canonical(side, id, 0) catch |err| switch (err) {
+            error.InvalidAnchor => return self.fail(side, kind, id, null, "Anchor evidence"),
+            else => return err,
+        };
+    }
+
+    fn canonical(self: *Work, side: *Side, id: u64, depth: u32) anyerror!Digest {
+        try self.poll();
+        if (side.canonical.get(id)) |seen| return seen;
+        if (depth >= 128 or side.paths.contains(id)) return error.InvalidAnchor;
+        const row = side.source.byID(id) orelse return error.InvalidAnchor;
+        const bytes = side.source.record(row);
+        if (self.metadata_digest_end) |end| {
+            if (self.spent +| bytes.len +| 128 > end) return error.MetadataLimit;
+        }
+        try self.charge(bytes.len +| 128);
+        try side.paths.put(self.a, id, {});
+        defer _ = side.paths.remove(id);
+        const schema = side.source.schema();
+        var hash: Hash = .init(.{});
+        hash.update(std.mem.asBytes(&row.type_id));
+        var attrs = cold_host.parser_record_store.AttrIterator.init(bytes);
+        var column: u16 = 0;
+        while (attrs.next()) |raw| : (column += 1) {
+            if (schema.attributeAggregateAt(row.type_id, column) == .set) {
+                const ids = refList(self.a, raw) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => {
+                        try self.hashTokens(side, &hash, raw, depth);
+                        hash.update(&.{0xff});
+                        continue;
+                    },
+                };
+                const hashes = try self.a.alloc(Digest, ids.len);
+                for (ids, hashes) |child, *digest| digest.* = try self.canonical(side, child, depth + 1);
+                wasm_sort.sortUnstable(Digest, hashes, {}, struct {
+                    fn less(_: void, a: Digest, b: Digest) bool {
+                        return std.mem.order(u8, &a, &b) == .lt;
+                    }
+                }.less);
+                hash.update(std.mem.sliceAsBytes(hashes));
+            } else try self.hashTokens(side, &hash, raw, depth);
+            hash.update(&.{0xff});
+        }
+        const digest = hash.finalResult();
+        try side.canonical.put(self.a, id, digest);
+        return digest;
+    }
+
+    fn hashTokens(self: *Work, side: *Side, hash: *Hash, raw: []const u8, depth: u32) !void {
+        var tokens = Tokens.init(raw);
+        while (true) {
+            const token = tokens.next() catch return error.InvalidAnchor;
+            if (token == .eof) break;
+            switch (token) {
+                .integer, .real => |text| try hashNumber(hash, text, self.a),
+                .ref_ => |digits| {
+                    hash.update(&.{0xfd});
+                    const id = parseID(digits) catch return error.InvalidAnchor;
+                    hash.update(&(try self.canonical(side, id, depth + 1)));
+                },
+                .keyword, .enum_ => |text| {
+                    hash.update(&.{@backingInt(token)});
+                    for (text) |byte| hash.update(&.{std.ascii.toUpper(byte)});
+                    hash.update(&.{0});
+                },
+                .string => |text| {
+                    const payload = text[1 .. text.len - 1];
+                    if (std.mem.indexOfAny(u8, payload, "'\\") != null) {
+                        const decoded = try unescapeString(self.a, text);
+                        defer self.a.free(decoded);
+                        hashLiteral(hash, @backingInt(token), decoded);
+                    } else hashLiteral(hash, @backingInt(token), payload);
+                },
+                .binary => |text| {
+                    // Input ingestion validates the unused-bit count and
+                    // padding. This non-strict scan only folds hex case.
+                    hash.update(&.{@backingInt(token)});
+                    hash.update(std.mem.asBytes(&text.len));
+                    for (text) |byte| hash.update(&.{std.ascii.toUpper(byte)});
+                },
+                // An omitted value ($) and a derived value (*) are distinct.
+                else => hash.update(&.{@backingInt(token)}),
+            }
+        }
+    }
+
+    fn hashLiteral(hash: *Hash, tag: u8, text: []const u8) void {
+        hash.update(&.{tag});
+        hash.update(std.mem.asBytes(&text.len));
+        hash.update(text);
+    }
+
+    fn indexMetadataPair(self: *Work, pair: MetadataWalk.Pair, mapping: u64) !void {
+        for (&self.metadata_peers, [_]u64{ pair.target, pair.donor }, [_]u64{ pair.donor, pair.target }) |*peers, key, peer| {
+            const entry = try peers.getOrPut(self.plan.allocator, key);
+            if (!entry.found_existing) entry.value_ptr.* = .{};
+            if (entry.value_ptr.first) |first| {
+                if (first.id != peer) entry.value_ptr.differs = true;
+                if (first.mapping != mapping) entry.value_ptr.shared = true;
+            } else {
+                entry.value_ptr.first = .{ .id = peer, .mapping = mapping };
+            }
+        }
+    }
+
+    fn markUnresolved(self: *Work, side: InputSide, id: u64) !void {
+        const peers = &self.metadata_peers[@backingInt(side)];
+        const entry = try peers.getOrPut(self.plan.allocator, id);
+        if (!entry.found_existing) entry.value_ptr.* = .{};
+        if (entry.value_ptr.unresolved) return;
+        entry.value_ptr.unresolved = true;
+        try self.metadata_unresolved.append(self.plan.allocator, .{ .side = side, .id = id });
+    }
+
+    fn markUnresolvedRefs(self: *Work, side: InputSide, scanner: Scanner) !void {
+        var refs = scanner;
+        while (refs.next()) |id| try self.markUnresolved(side, id);
+    }
+
+    fn recordRetainedReference(self: *Work, id: u64, holder: u64) void {
+        if (self.metadata_peers[1].getPtr(id)) |peer| {
+            if (peer.retained_holder == null) peer.retained_holder = holder;
+        }
+    }
+
+    fn describeMapping(self: *Work, map: *Mapping, mode: MetadataWalk.Mode) !void {
+        const t = &self.target;
+        const d = &self.donor;
+        var storage: [512]u8 = undefined;
+        var walk: MetadataWalk = .{ .path = .fixed(&storage), .mode = mode, .mapping = map.donor };
+        self.metadata_seen.clearRetainingCapacity();
+        const left = t.source.byID(map.target);
+        const right = d.source.byID(map.donor);
+        if (left != null and right != null) {
+            try walk.row(self, left.?, right.?, 0);
+        } else {
+            try walk.cut(self);
+        }
+        if (mode == .index) {
+            if (walk.truncated) {
+                map.metadata_fields_truncated = true;
+                // Even a fully visited pair may have an unknown peer in a
+                // skipped part of this walk. Propagate that uncertainty to
+                // other walks which touched either instance.
+                var visited = self.metadata_seen.keyIterator();
+                while (visited.next()) |pair| {
+                    self.metadata_peers[0].getPtr(pair.target).?.incomplete_walk = true;
+                    self.metadata_peers[1].getPtr(pair.donor).?.incomplete_walk = true;
+                }
+            }
+            return;
+        }
+        if (map.kind == .unique and right != null and left != null and right.?.type_id == d.source.schema().entityIndex("IFCAPPLICATION")) {
+            if (developer(t.source, left.?)) |target_dev| if (developer(d.source, right.?)) |donor_dev| {
+                const target_links = t.organization_links.get(target_dev.id) orelse 0;
+                const donor_links = d.organization_links.get(donor_dev.id) orelse 0;
+                // Retained donor references still point to the donor's own
+                // developer, even when its application is rebound.
+                if (self.plan.mapping(donor_dev.id).kind == .remapped)
+                    try walk.add(self, "ApplicationDeveloper");
+                for (std.meta.tags(OrganizationLink)) |link| {
+                    if (((target_links | donor_links) & (@as(u32, 1) << @backingInt(link))) != 0)
+                        try walk.add(self, link.field());
+                }
+            };
+        }
+        map.metadata_fields = walk.fields.items;
+        map.metadata_fields_truncated = map.metadata_fields_truncated or walk.truncated;
+        map.metadata_differs = walk.fields.items.len != 0 or map.metadata_fields_truncated;
+    }
+
+    fn spatialAnchor(schema: Schema, row: Row) bool {
+        return row.type_id == schema.entityIndex("IFCSITE") or row.type_id == schema.entityIndex("IFCBUILDING") or
+            row.type_id == schema.entityIndex("IFCBUILDINGSTOREY");
+    }
+
+    fn spatial(self: *Work, row: Row, depth: u32) anyerror!void {
+        const t = &self.target;
+        const d = &self.donor;
+        if (self.joined.contains(row.id)) return;
+        const schema = d.source.schema();
+        const guid = guidOf(d.source.record(row)).?;
+        const peer = t.source.byID(t.guids.get(guid) orelse return).?;
+        if (row.type_id != peer.type_id or depth >= 128 or self.visiting.contains(row.id))
+            return self.fail(d, .spatial_anchor_conflict, row.id, .{ .target = peer.id }, "Spatial anchor identity");
+        try self.visiting.put(self.a, row.id, {});
+        defer _ = self.visiting.remove(row.id);
+        const dp = d.parents.get(row.id) orelse return self.fail(d, .spatial_anchor_conflict, row.id, .{ .target = peer.id }, "Decomposes");
+        const tp = t.parents.get(peer.id) orelse return self.fail(t, .spatial_anchor_conflict, peer.id, .{ .donor = row.id }, "Decomposes");
+        const donor_parent = d.source.byID(dp.owner).?;
+        if (spatialAnchor(schema, donor_parent)) try self.spatial(donor_parent, depth + 1);
+        if (self.plan.mapping(dp.owner).target != tp.owner)
+            return self.fail(d, .spatial_anchor_conflict, row.id, .{ .target = peer.id }, "Decomposes");
+        const dr = attr(d.source, row, "ObjectPlacement") orelse "";
+        const tr = attr(t.source, peer, "ObjectPlacement") orelse "";
+        const dl = lazy.scan(dr) orelse return self.fail(d, .spatial_anchor_conflict, row.id, .{ .target = peer.id }, "ObjectPlacement");
+        const tl = lazy.scan(tr) orelse return self.fail(t, .spatial_anchor_conflict, peer.id, .{ .donor = row.id }, "ObjectPlacement");
+        if (dl.kind == .ref and tl.kind == .ref) {
+            const did = try readRef(dr);
+            const tid = try readRef(tr);
+            const placement = d.source.byID(did).?;
+            const a = self.composed(t, tid, 0) catch |err| switch (err) {
+                error.InvalidAnchor => return self.fail(t, .spatial_anchor_conflict, peer.id, .{ .same = tid }, "ObjectPlacement"),
+                else => return err,
+            };
+            const b = self.composed(d, did, 0) catch |err| switch (err) {
+                error.InvalidAnchor => return self.fail(d, .spatial_anchor_conflict, row.id, .{ .same = did }, "ObjectPlacement"),
+                else => return err,
+            };
+            const delta = placement_math.delta(a, 1, b, 1);
+            if (!(delta.translation <= 1e-9 and delta.basis <= 1e-12))
+                return self.fail(d, .spatial_anchor_conflict, row.id, .{ .target = peer.id }, "ObjectPlacement");
+            try self.anchor(placement, tid, .placement);
+        } else if (!std.mem.eql(u8, std.mem.trim(u8, dr, " \r\n\t"), "$") or !std.mem.eql(u8, std.mem.trim(u8, tr, " \r\n\t"), "$")) {
+            return self.fail(d, .spatial_anchor_conflict, row.id, .{ .target = peer.id }, "ObjectPlacement");
+        }
+        try self.anchor(row, peer.id, .spatial);
+        try self.joined.put(self.a, row.id, {});
+    }
+
+    fn composed(self: *Work, side: *const Side, id: u64, depth: u32) anyerror!placement_math.Transform {
+        try self.charge(16);
+        const source = side.source;
+        const schema = source.schema();
+        const local = source.byID(id) orelse return error.InvalidAnchor;
+        if (depth >= 128 or !isA(schema, local, "IFCLOCALPLACEMENT")) return error.InvalidAnchor;
+        const relative = try placementRef(source, local, "RelativePlacement", null) orelse return error.InvalidAnchor;
+        const three = isA(schema, relative, "IFCAXIS2PLACEMENT3D");
+        if (!three and !isA(schema, relative, "IFCAXIS2PLACEMENT2D")) return error.InvalidAnchor;
+        const point = try placementRef(source, relative, "Location", "IFCCARTESIANPOINT") orelse return error.InvalidAnchor;
+        const origin = placementVector(source, point) orelse return error.InvalidAnchor;
+        const axis = if (three) try placementRef(source, relative, "Axis", "IFCDIRECTION") else null;
+        const direction = try placementRef(source, relative, "RefDirection", "IFCDIRECTION");
+        const z = if (axis) |r| placementVector(source, r) orelse return error.InvalidAnchor else .{ 0, 0, 1 };
+        const x = if (direction) |r| placementVector(source, r) orelse return error.InvalidAnchor else .{ 1, 0, 0 };
+        const matrix = placement_math.axisTransform(origin, z, x) orelse return error.InvalidAnchor;
+        const parent = try placementRef(source, local, "PlacementRelTo", "IFCLOCALPLACEMENT") orelse return matrix;
+        return (try self.composed(side, parent.id, depth + 1)).compose(matrix);
+    }
+
+    fn combineRelation(self: *Work, relation: Relation) !void {
+        const d = &self.donor;
+        const t = &self.target;
+        try self.charge(relation.members.len *| 32 +| 16);
+        const owner = self.plan.mapping(relation.owner).target;
+        const mapped = self.plan.mapping(relation.row.id);
+        const kept = mapped.kind == .relationship;
+        const target_slot = if (kept) t.source.byID(mapped.target).?.slot else null;
+        const peers = if (relation.role == .aggregate) &t.parents else &t.containers;
+        for (relation.members) |member| {
+            const id = self.plan.mapping(member).target;
+            if (peers.get(id)) |previous| {
+                if (previous.owner != owner or !kept)
+                    return self.fail(d, .spatial_anchor_conflict, member, .{ .same = relation.row.id }, @tagName(relation.role));
+            } else if (target_slot) |slot| {
+                const entry = try self.relation_additions.getOrPut(self.a, slot);
+                if (!entry.found_existing) entry.value_ptr.* = .empty;
+                try entry.value_ptr.append(self.a, id);
+                self.recordRetainedReference(member, relation.row.id);
+            }
+        }
+    }
+
+    fn matchRelation(self: *Work, relation: Relation) !void {
+        try self.charge(relation.members.len *| 16 +| 16);
+        const owner = self.plan.mapping(relation.owner);
+        if (owner.kind == .remapped) return;
+        const t = &self.target;
+        const key: RelationKey = .{ .owner = owner.target, .role = relation.role };
+        const first = t.relation_by_owner.get(key) orelse return;
+        const peers = if (relation.role == .aggregate) &t.parents else &t.containers;
+        var selected: ?u64 = null;
+        for (relation.members) |member| {
+            const id = self.plan.mapping(member).reboundTarget() orelse continue;
+            const prior = peers.get(id) orelse continue;
+            if (prior.owner != owner.target or (selected != null and selected.? != prior.relation))
+                return self.fail(&self.donor, .spatial_anchor_conflict, member, .{ .same = relation.row.id }, @tagName(relation.role));
+            selected = prior.relation;
+        }
+        try self.anchor(relation.row, selected orelse t.relations.items[first].row.id, .relationship);
+    }
+
+    const Prune = enum { candidate, retain };
+
+    fn pruneMark(self: *Work, id: u64, mode: Prune) !void {
+        const index = self.plan.donor_index.get(id).?;
+        if (self.plan.mappings.items[index].kind != .remapped) return;
+        const candidate = self.prune_candidates.isSet(index);
+        switch (mode) {
+            .candidate => if (candidate) return else self.prune_candidates.set(index),
+            .retain => if (!candidate) return else self.prune_candidates.unset(index),
+        }
+        try self.prune_queue.append(self.plan.allocator, index);
+    }
+
+    // Only consider descendants of absorbed rows. A surviving donor row or
+    // a membership carried in a target patch can protect those descendants.
+    fn pruneRefs(self: *Work, id: u64, mode: Prune) !void {
+        const d = self.donor.source;
+        const bytes = d.record(d.byID(id).?);
+        try self.charge(bytes.len);
+        var refs = Scanner.init(bytes);
+        while (refs.next()) |ref| try self.pruneMark(ref, mode);
+    }
+
+    fn appendMembers(self: *Work, relation: Relation, extra: []const u64) !void {
+        const raw = self.target.source.record(relation.row);
+        const members = edit.attr(raw, relation.members_column).?;
+        var tokens = Tokens.init(members);
+        const close = while (true) {
+            switch (try tokens.next()) {
+                .r_paren => break tokens.position() - 1,
+                .eof => return error.InvalidAnchor,
+                else => {},
+            }
+        };
+        const split = @intFromPtr(members.ptr) - @intFromPtr(raw.ptr) + close;
+        var output: std.Io.Writer.Allocating = .init(self.plan.allocator);
+        defer output.deinit();
+        const out = &output.writer;
+        out.writeAll(raw[0..split]) catch return error.OutOfMemory;
+        for (extra) |id| out.print(",#{d}", .{id}) catch return error.OutOfMemory;
+        out.writeAll(raw[split..]) catch return error.OutOfMemory;
+        const bytes = try output.toOwnedSlice();
+        errdefer self.plan.allocator.free(bytes);
+        try self.plan.patches.put(self.plan.allocator, relation.row.slot, bytes);
+    }
+
+    fn finishDonorRow(self: *Work, request: Request, row: Row, root: u16) !void {
+        const d = &self.donor;
+        const t = &self.target;
+        try self.charge(16);
+        const map = self.plan.mapping(row.id);
+        const is_opaque = row.type_id >= d.source.schema().entityCount();
+        if (is_opaque and (map.kind != .remapped or map.target != row.id)) return error.OpaqueEntityNotEditable;
+        if (map.kind != .remapped) return;
+        try self.checkReboundUnique(row);
+        self.plan.summary.output_rows += 1;
+        if (!is_opaque) self.plan.summary.rewritten_rows += 1;
+        const bytes = d.source.record(row);
+        try self.charge(bytes.len);
+        var refs = Scanner.init(bytes);
+        while (refs.next()) |id| {
+            self.recordRetainedReference(id, row.id);
+            const reference = self.plan.mapping(id);
+            if (is_opaque and reference.target != id) return error.OpaqueEntityNotEditable;
+            const kind = reference.kind;
+            if (kind == .pruned) return error.TransformIncomplete;
+            if (kind == .relationship)
+                return self.fail(d, .unsupported_edge, id, .{ .same = row.id }, "Absorbed relationship");
+            if (kind == .project and (d.parents.get(row.id) != null or row.type_id != d.source.schema().entityIndex("IFCRELAGGREGATES")))
+                return self.fail(d, .unsupported_edge, id, .{ .same = row.id }, "IfcProject");
+        }
+        if (!d.source.schema().isA(row.type_id, root)) return;
+        const old = guidOf(bytes).?;
+        if (t.guids.contains(old)) {
+            if (!request.regenerate_donor_conflicts or spatialAnchor(d.source.schema(), row))
+                return self.fail(d, .duplicate_global_id, row.id, .{ .target = t.guids.get(old).? }, "GlobalId");
+            const seed = request.entropy orelse return self.fail(d, .missing_entropy, row.id, null, "GlobalId");
+            var attempt: u32 = 0;
+            while (attempt < 1024) : (attempt += 1) {
+                const new = mint(seed, row.id, attempt);
+                if (t.guids.contains(&new) or d.guids.contains(&new) or self.minted.contains(&new)) continue;
+                try self.minted.put(self.a, try self.a.dupe(u8, &new), {});
+                try self.plan.new_guids.put(self.plan.allocator, row.id, new);
+                try self.plan.guid_changes.append(self.plan.allocator, .{ .donor = row.id, .old = old[0..22].*, .new = new });
+                break;
+            } else return self.fail(d, .duplicate_global_id, row.id, null, "GlobalId");
+        }
+    }
+
+    fn uniqueKey(self: *Work, source: Source, row: Row, ordinal: u5) !?validator.UniqueKey {
+        const schema = source.schema();
+        const table = schema.validationTable();
+        const rule = table.unique_rules[ordinal];
+        if (!rule.supported or rule.owner == schema.entityIndex("IFCROOT")) return null;
+        var key: validator.UniqueKey = .{ .rule = ordinal, .count = rule.count, .parts = undefined };
+        for (rule.attributes[0..rule.count], 0..) |column, i| {
+            const value = lazy.scan(edit.attr(source.record(row), column) orelse "") orelse return null;
+            const node = table.node(schema.validationTypeAt(rule.owner, column));
+            key.parts[i] = if (node.kind == .string and value.kind == .string)
+                .{ .string = try self.stepString(value) }
+            else if (node.kind == .entity and value.kind == .ref)
+                .{ .ref_ = value.ref }
+            else
+                return null;
+        }
+        return key;
+    }
+
+    fn stepString(self: *Work, value: lazy.Value) ![]const u8 {
+        if (std.mem.indexOfAny(u8, value.payload, "'\\") == null) return value.payload;
+        return unescapeString(self.a, value.text);
+    }
+
+    fn uniqueConflict(self: *Work, side: *Side, row: Row, holder: u64, holder_side: InputSide, rule: u8) error{TransformConflict} {
+        const table = side.source.schema().validationTable();
+        return self.fail(side, .duplicate_unique, row.id, switch (holder_side) {
+            .target => .{ .target = holder },
+            .donor => .{ .donor = holder },
+        }, table.uniqueName(table.unique_rules[rule]));
+    }
+
+    fn indexUnique(self: *Work, side: *Side, row: Row) !void {
+        var mask = side.source.schema().validationTable().uniqueMask(row.type_id);
+        var indexed = false;
+        while (mask != 0) : (mask &= mask - 1) {
+            const key = (try self.uniqueKey(side.source, row, @intCast(@ctz(mask)))) orelse continue;
+            const entry = try side.unique.getOrPut(self.a, key);
+            if (entry.found_existing)
+                return self.uniqueConflict(side, row, entry.value_ptr.*, if (side == &self.target) .target else .donor, key.rule);
+            entry.value_ptr.* = row.id;
+            indexed = true;
+        }
+        if (indexed and side == &self.donor) try side.unique_rows.append(self.a, row);
+    }
+
+    fn joinUnique(self: *Work, row: Row) !void {
+        try self.charge(128);
+        const d = &self.donor;
+        var mask = d.source.schema().validationTable().uniqueMask(row.type_id);
+        var peer: ?u64 = null;
+        var matched_rule: u8 = 0;
+        keys: while (mask != 0) : (mask &= mask - 1) {
+            var key = (try self.uniqueKey(d.source, row, @intCast(@ctz(mask)))) orelse continue;
+            for (key.parts[0..key.count]) |*part| if (part.* == .ref_) {
+                part.ref_ = self.plan.mapping(part.ref_).reboundTarget() orelse continue :keys;
+            };
+            const id = self.target.unique.get(key) orelse continue;
+            if (peer != null and peer.? != id) return self.uniqueConflict(d, row, id, .target, key.rule);
+            if (peer == null) matched_rule = key.rule;
+            peer = id;
+        }
+        if (peer) |id| {
+            const target = self.target.source.byID(id).?;
+            if (!try self.compatibleUnique(target, row))
+                return self.uniqueConflict(d, row, id, .target, matched_rule);
+            try self.anchor(row, id, .unique);
+        }
+    }
+
+    fn compatibleUnique(self: *Work, left: Row, right: Row) !bool {
+        if (left.type_id != right.type_id) return false;
+        const t = &self.target;
+        const d = &self.donor;
+        const schema = t.source.schema();
+        const application = left.type_id == schema.entityIndex("IFCAPPLICATION");
+        if (!application and left.type_id != schema.entityIndex("IFCPROPERTYENUMERATION")) return false;
+        if (try self.sameCanonical(t, left.id, d, right.id)) return true;
+        if (!application) return false;
+        for ([_][]const u8{ "ApplicationIdentifier", "Version", "ApplicationFullName" }) |name| {
+            const a = lazy.scan(attr(t.source, left, name) orelse "") orelse return false;
+            const b = lazy.scan(attr(d.source, right, name) orelse "") orelse return false;
+            if (a.kind != .string or b.kind != .string) return false;
+            const lhs = try self.stepString(a);
+            const rhs = try self.stepString(b);
+            if (std.mem.eql(u8, lhs, rhs)) continue;
+            if (!std.mem.eql(u8, name, "ApplicationFullName") or
+                !std.mem.eql(u8, englishProductName(lhs), englishProductName(rhs))) return false;
+        }
+        const a = developer(t.source, left) orelse return false;
+        const b = developer(d.source, right) orelse return false;
+        return try self.sameCanonical(t, a.id, d, b.id) or
+            (nameOnlyOrganization(t.source, a) and nameOnlyOrganization(d.source, b));
+    }
+
+    fn sameCanonical(self: *Work, t: *Side, left: u64, d: *Side, right: u64) !bool {
+        const a = self.canonical(t, left, 0) catch |err| switch (err) {
+            error.InvalidAnchor => return false,
+            else => return err,
+        };
+        const b = self.canonical(d, right, 0) catch |err| switch (err) {
+            error.InvalidAnchor => return false,
+            else => return err,
+        };
+        return std.mem.eql(u8, &a, &b);
+    }
+
+    fn checkReboundUnique(self: *Work, row: Row) !void {
+        const d = &self.donor;
+        var mask = d.source.schema().validationTable().uniqueMask(row.type_id);
+        while (mask != 0) : (mask &= mask - 1) {
+            var key = (try self.uniqueKey(d.source, row, @intCast(@ctz(mask)))) orelse continue;
+            var references = false;
+            for (key.parts[0..key.count]) |*part| if (part.* == .ref_) {
+                references = true;
+                part.ref_ = self.plan.mapping(part.ref_).target;
+            };
+            if (!references) continue;
+            if (self.target.unique.get(key)) |holder| return self.uniqueConflict(d, row, holder, .target, key.rule);
+            const entry = try self.rebound_unique.getOrPut(self.a, key);
+            if (entry.found_existing) return self.uniqueConflict(d, row, entry.value_ptr.*, .donor, key.rule);
+            entry.value_ptr.* = row.id;
+        }
+    }
+};
+
+fn englishProductName(name: []const u8) []const u8 {
+    for ([_][]const u8{ " (ENG)", " (ENU)" }) |suffix|
+        if (std.mem.endsWith(u8, name, suffix)) return name[0 .. name.len - suffix.len];
+    return name;
+}
+
+fn developer(source: Source, application: Row) ?Row {
+    const id = readRef(attr(source, application, "ApplicationDeveloper") orelse "") catch return null;
+    const row = source.byID(id) orelse return null;
+    return if (isA(source.schema(), row, "IFCORGANIZATION")) row else null;
+}
+
+fn nameOnlyOrganization(source: Source, row: Row) bool {
+    for ([_]u16{ 0, 2, 3, 4 }) |column| {
+        const value = lazy.scan(edit.attr(source.record(row), column) orelse "") orelse return false;
+        if (value.kind != .omitted) return false;
+    }
+    const name = lazy.scan(attr(source, row, "Name") orelse "") orelse return false;
+    return name.kind == .string and name.payload.len != 0;
+}
+
+fn placementRef(source: Source, row: Row, name: []const u8, expected: ?[]const u8) !?Row {
+    const raw = attr(source, row, name) orelse return error.InvalidAnchor;
+    const value = lazy.scan(raw) orelse return error.InvalidAnchor;
+    if (value.kind == .omitted) return null;
+    if (value.kind != .ref) return error.InvalidAnchor;
+    const referred = source.byID(value.ref) orelse return error.InvalidAnchor;
+    if (expected) |kind| if (!isA(source.schema(), referred, kind)) return error.InvalidAnchor;
+    return referred;
+}
+
+fn placementVector(source: Source, row: Row) ?[3]f64 {
+    const raw = edit.attr(source.record(row), 0) orelse return null;
+    const vector = placement_math.coordinatesFromRaw(raw) orelse return null;
+    for (vector) |n| if (!std.math.isFinite(n)) return null;
+    return vector;
+}
+
+fn guidOf(bytes: []const u8) ?[]const u8 {
+    const value = lazy.scan(edit.attr(bytes, 0) orelse return null) orelse return null;
+    if (value.kind != .string or !validGuid(value.payload)) return null;
+    return value.payload;
+}
+
+fn mint(seed: [16]u8, id: u64, attempt: u32) [22]u8 {
+    var hash: Hash = .init(.{});
+    hash.update("slopifc merge GlobalId v1");
+    hash.update(&seed);
+    var key: [12]u8 = undefined;
+    std.mem.writeInt(u64, key[0..8], id, .little);
+    std.mem.writeInt(u32, key[8..12], attempt, .little);
+    hash.update(&key);
+    const digest = hash.finalResult();
+    var value = std.mem.readInt(u128, digest[0..16], .big);
+    const alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_$";
+    var guid: [22]u8 = undefined;
+    var i: usize = guid.len;
+    while (i != 0) {
+        i -= 1;
+        guid[i] = alphabet[@as(u6, @truncate(value))];
+        value >>= 6;
+    }
+    return guid;
+}
+
+fn rewrite(plan: *const Plan, row: Row, bytes: []const u8, out: *std.Io.Writer) !void {
+    var tokens = Tokens.init(bytes);
+    var at: usize = 0;
+    const guid = plan.new_guids.get(row.id);
+    var pending_guid = guid != null;
+    while (true) switch (try tokens.next()) {
+        .ref_ => |digits| {
+            const start = @intFromPtr(digits.ptr) - @intFromPtr(bytes.ptr);
+            const id = try parseID(digits);
+            const index = plan.donor_index.get(id) orelse return error.TransformIncomplete;
+            try out.writeAll(bytes[at..start]);
+            try out.print("{d}", .{plan.mappings.items[index].target});
+            at = tokens.position();
+        },
+        .string => |value| if (pending_guid) {
+            const start = @intFromPtr(value.ptr) - @intFromPtr(bytes.ptr);
+            try out.writeAll(bytes[at .. start + 1]);
+            try out.writeAll(&guid.?);
+            at = tokens.position() - 1;
+            pending_guid = false;
+        },
+        .semicolon => {
+            try out.writeAll(bytes[at..tokens.position()]);
+            return;
+        },
+        .eof => return error.UnexpectedEof,
+        else => {},
+    };
+}
+
+const Cursor = struct {
+    plan: *const Plan,
+    target: writer.Filtered,
+    donor: Source,
+    rows: Source.Rows,
+    scratch: std.Io.Writer.Allocating,
+    stage: enum { target, donor, tail } = .target,
+    options: transform.Options,
+
+    fn init(plan: *const Plan, target: *const pin.Borrow, donor: Source, options: transform.Options) !Cursor {
+        try plan.check(target, donor);
+        var filtered = try writer.Filtered.init(target, plan.keep, plan.unchanged, plan, Plan.choice, options.cancellation);
+        filtered.pause_before_tail = true;
+        return .{
+            .plan = plan,
+            .target = filtered,
+            .donor = donor,
+            .rows = donor.rows(),
+            .scratch = .init(plan.allocator),
+            .options = options,
+        };
+    }
+
+    fn deinit(self: *Cursor) void {
+        self.scratch.deinit();
+    }
+
+    fn check(self: *const Cursor) !void {
+        try self.target.rows.borrow.check();
+        try self.donor.check();
+        if (self.options.cancellation) |signal| try signal.check();
+    }
+
+    pub fn next(self: *Cursor) !?[]const u8 {
+        return self.nextWithin(null);
+    }
+
+    fn nextWithin(self: *Cursor, slots: ?usize) !?[]const u8 {
+        try self.check();
+        if (self.stage == .target) {
+            const span = (try self.target.nextWithin(if (slots) |limit| self.target.rows.scanned +| limit else null)) orelse return error.TransformIncomplete;
+            if (span.len != 0 or self.target.phase != .trailing) return span;
+            self.stage = .donor;
+        }
+        if (self.stage == .donor) {
+            const limit = if (slots) |count| self.rows.scanned() +| count else null;
+            while (try self.rows.nextWithin(limit)) |row| {
+                const map = self.plan.mappings.items[self.plan.donor_index.get(row.id).?];
+                if (map.kind != .remapped) continue;
+                self.scratch.clearRetainingCapacity();
+                self.scratch.writer.writeAll(self.target.newline()) catch return error.OutOfMemory;
+                if (row.type_id >= self.donor.schema().entityCount()) {
+                    // Planning already verified that the ID and every
+                    // reference keep their identity. Copy the original bytes.
+                    const original = self.donor.record(row);
+                    self.scratch.writer.writeAll(original[0..try writer.statementEnd(original)]) catch return error.OutOfMemory;
+                } else {
+                    rewrite(self.plan, row, self.donor.record(row), &self.scratch.writer) catch |err|
+                        return if (err == error.WriteFailed) error.OutOfMemory else err;
+                }
+                return self.scratch.written();
+            }
+            self.stage = .tail;
+        }
+        return self.target.next();
+    }
+};
+
+pub const Pull = struct {
+    cursor: Cursor,
+    remaining: []const u8 = "",
+    count: u64 = 0,
+    accepted: u64 = 0,
+    hash: Hash = .init(.{}),
+    failed: bool = false,
+
+    pub fn init(plan: *const Plan, target: *const pin.Borrow, donor: Source, options: transform.Options) !Pull {
+        return .{ .cursor = try Cursor.init(plan, target, donor, options) };
+    }
+    pub fn deinit(self: *Pull) void {
+        self.cursor.deinit();
+    }
+    pub fn next(self: *Pull, buffer: []u8) !?[]const u8 {
+        if (self.failed) return error.TransformIncomplete;
+        if (self.count != self.accepted) return error.ChunkPending;
+        if (buffer.len == 0) return error.InvalidChunkSize;
+        errdefer self.failed = true;
+        try self.cursor.check();
+        const expected = self.cursor.plan.summary.output_bytes;
+        if (self.count == expected) return null;
+        const chunk = try writer.copySpans(&self.cursor, &self.remaining, buffer);
+        if (chunk.len == 0 or self.count + chunk.len > expected) return error.TransformIncomplete;
+        self.hash.update(chunk);
+        self.count += chunk.len;
+        return chunk;
+    }
+    pub fn accept(self: *Pull) !void {
+        if (self.failed or self.accepted == self.count) return error.NoPendingChunk;
+        errdefer self.failed = true;
+        try self.cursor.check();
+        self.accepted = self.count;
+    }
+    pub fn result(self: *const Pull) !transform.Result {
+        try self.cursor.check();
+        const plan = self.cursor.plan;
+        if (self.failed or self.accepted != plan.summary.output_bytes) return error.TransformIncomplete;
+        var hash = self.hash;
+        return .{
+            .input = plan.stamp,
+            .donor = plan.donor_stamp,
+            .policy = .{ .merge = .{ .regenerate_donor_conflicts = plan.regenerate_donor_conflicts } },
+            .emitted_bytes = self.accepted,
+            .digest = hash.finalResult(),
+        };
+    }
+};

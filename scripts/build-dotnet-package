@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""Build the native runtime assets and a local SlopIfc NuGet package."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+import zipfile
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+PROJECT = ROOT / "packages/dotnet/SlopIfc/SlopIfc.csproj"
+RUNTIMES = PROJECT.parent / "runtimes"
+TARGETS = {
+    "win-x64": ("x86_64-windows-gnu", "slopifc_native.dll"),
+    # Preserve the macOS baseline used before Zig 0.17 raised its default to 15.
+    "osx-arm64": ("aarch64-macos.13.0", "libslopifc_native.dylib"),
+    "osx-x64": ("x86_64-macos.13.0", "libslopifc_native.dylib"),
+    "linux-x64": ("x86_64-linux-gnu.2.17", "libslopifc_native.so"),
+    "linux-arm64": ("aarch64-linux-gnu.2.17", "libslopifc_native.so"),
+}
+
+
+def run(command: list[str]) -> None:
+    print("+ " + " ".join(command), flush=True)
+    subprocess.run(command, cwd=ROOT, check=True)
+
+
+def package_version() -> str:
+    native = re.search(
+        r'^pub const version = "([^"]+)";',
+        (ROOT / "src/slopifc/root.zig").read_text(encoding="utf-8"),
+        re.MULTILINE,
+    )
+    managed = ET.parse(PROJECT).findtext(".//Version")
+    if native is None or managed != native.group(1):
+        raise ValueError(f"managed Version {managed!r} must match src/slopifc/root.zig")
+    public_native = re.search(
+        r'pub export fn slopifc_native_version\(\)[^{]+\{\s*return "([^"]+)"',
+        (ROOT / "src/slopifc/native_abi.zig").read_text(encoding="utf-8"),
+    )
+    if public_native is None or managed != public_native.group(1):
+        raise ValueError("managed Version must match slopifc_native_version")
+    return managed
+
+
+def build_native(rid: str) -> None:
+    target, filename = TARGETS[rid]
+    prefix = ROOT / "out/dotnet/native" / rid
+    run([
+        "zig", "build", "native", "-Doptimize=fast",
+        f"-Dtarget={target}", "--prefix", str(prefix),
+    ])
+    libraries = [prefix / directory / filename for directory in ("bin", "lib")]
+    library = next((path for path in libraries if path.is_file()), None)
+    if library is None:
+        raise ValueError(f"native build did not install {filename} under {prefix}")
+    destination = RUNTIMES / rid / "native" / filename
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(library, destination)
+    print(f"Staged {destination.relative_to(ROOT)}", flush=True)
+
+
+def pack(output: Path) -> None:
+    version = package_version()
+    expected = {"lib/net8.0/SlopIfc.dll"}
+    for rid, (_, filename) in TARGETS.items():
+        member = f"runtimes/{rid}/native/{filename}"
+        if not (PROJECT.parent / member).is_file():
+            raise ValueError(f"missing {member}; build all supported RIDs before packing")
+        expected.add(member)
+    output.mkdir(parents=True, exist_ok=True)
+    run(["dotnet", "pack", str(PROJECT), "-c", "Release", "-o", str(output)])
+    package = output / f"SlopIfc.{version}.nupkg"
+    with zipfile.ZipFile(package) as archive:
+        missing = expected - set(archive.namelist())
+        if missing:
+            raise ValueError(f"NuGet package is missing: {', '.join(sorted(missing))}")
+        for member in expected:
+            if archive.getinfo(member).file_size == 0:
+                raise ValueError(f"NuGet package has an empty asset: {member}")
+    print(f"Verified local package: {package}", flush=True)
+
+
+def check_consumer(output: Path) -> None:
+    """Restore and run outside the checkout with a new, isolated NuGet cache."""
+    version = package_version()
+    package = output / f"SlopIfc.{version}.nupkg"
+    if not package.is_file():
+        raise ValueError(f"local package is missing: {package}")
+    fixture = ROOT / "testdata/wall_with_opening.ifc"
+    if fixture.read_bytes().startswith(b"version https://git-lfs.github.com/spec/v1"):
+        raise ValueError("wall_with_opening.ifc is an LFS pointer; fetch this fixture first")
+    with tempfile.TemporaryDirectory(prefix="slopifc-consumer-") as temporary:
+        scratch = Path(temporary)
+        consumer = scratch / "Consumer"
+        shutil.copytree(ROOT / "packages/dotnet/Consumer", consumer,
+                        ignore=shutil.ignore_patterns("bin", "obj"))
+        shutil.copy2(fixture, scratch / "fixture.ifc")
+        config = scratch / "NuGet.Config"
+        settings = ET.Element("configuration")
+        sources = ET.SubElement(settings, "packageSources")
+        ET.SubElement(sources, "clear")
+        ET.SubElement(sources, "add", key="local", value=str(output))
+        ET.ElementTree(settings).write(config, encoding="utf-8", xml_declaration=True)
+        env = os.environ.copy()
+        env["NUGET_PACKAGES"] = str(scratch / "nuget-cache")
+        # The consumer must resolve its library from the installed package.
+        for name in ("SLOPIFC_NATIVE_LIBRARY", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"):
+            env.pop(name, None)
+        project = consumer / "Consumer.csproj"
+        properties = [f"-p:SlopIfcVersion={version}", f"-p:FixturePath={scratch / 'fixture.ifc'}"]
+        for command in (
+            ["dotnet", "restore", str(project), "--configfile", str(config), *properties],
+            ["dotnet", "run", "--project", str(project), "-c", "Release", "--no-restore", *properties],
+        ):
+            print("+ " + " ".join(command), flush=True)
+            subprocess.run(command, cwd=scratch, env=env, check=True)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--rid", action="append", choices=TARGETS,
+                        help="runtime to build; repeat to select several, default: all")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--native-only", action="store_true", help="stage native assets without packing")
+    mode.add_argument("--pack-only", action="store_true", help="pack already staged assets without Zig")
+    mode.add_argument("--consumer-only", action="store_true", help="test an existing local package outside the checkout")
+    parser.add_argument("--check-consumer", action="store_true", help="test the resulting package outside the checkout")
+    parser.add_argument("--output", type=Path, default=ROOT / "out/dotnet/packages")
+    args = parser.parse_args()
+    if (args.pack_only or args.consumer_only) and args.rid:
+        parser.error("--rid requires a native build")
+    if args.native_only and args.check_consumer:
+        parser.error("--check-consumer requires a package build")
+    try:
+        if not args.pack_only and not args.consumer_only:
+            for rid in dict.fromkeys(args.rid or TARGETS):
+                build_native(rid)
+        if not args.native_only and not args.consumer_only:
+            pack(args.output.resolve())
+        if args.check_consumer or args.consumer_only:
+            check_consumer(args.output.resolve())
+    except (OSError, ValueError, subprocess.CalledProcessError, zipfile.BadZipFile) as error:
+        print(f"SlopIfc package build failed: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

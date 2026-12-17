@@ -1,0 +1,18 @@
+ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('curve sampling fixture'),'2;1');
+FILE_NAME('curve-quality.ifc','2026',('a'),('a'),'a','a','');
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCDIRECTION((0.,0.,1.));
+#2=IFCCIRCLEPROFILEDEF(.AREA.,$,$,1000.);
+#3=IFCEXTRUDEDAREASOLID(#2,$,#1,2000.);
+#4=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#3));
+#5=IFCPRODUCTDEFINITIONSHAPE($,$,(#4));
+#10=IFCWALL('circle-wall',$,$,$,$,$,#5,$,.STANDARD.);
+#20=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);
+#21=IFCUNITASSIGNMENT((#20));
+#22=IFCPROJECT('project',$,$,$,$,$,$,$,#21);
+ENDSEC;
+END-ISO-10303-21;

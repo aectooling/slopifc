@@ -1,0 +1,60 @@
+# Known limitations and follow-up work
+
+Status reviewed on 2026-11-05, including the bounded rigid-operation subset. This is a
+navigation and follow-up list, not a claim that all IFC features are supported.
+The linked contracts define current behavior; dated audits and benchmarks preserve
+their original evidence rather than tracking every subsequent change.
+
+## Current limitations
+
+- **Validation is incomplete.** The `ifc-instance-v1` profile does not evaluate
+  WHERE rules and has other unchecked constraints. Aggregate UNIQUE checks do
+  not support enumeration, binary, mixed SELECT or SET/BAG/ARRAY-valued element
+  equality. Even otherwise clean reports
+  are indeterminate, not proof of IFC conformance. Strict parsing also supports
+  only a subset of Part 21. See [parser and validation contract](parser-contract.md).
+- **Geometry and materials have bounded coverage.** Some openings and Boolean
+  operations are unsupported or can produce incomplete results in best-effort
+  mode. Shell faces cut valid inner bounds with welded vertices and consistent
+  bound orientation. Rejected or resource-limited hole cuts and multiple outer
+  markers retain per-bound surfaces with `face_void_fallback`. Malformed loop
+  data and degenerate rings report `dropped_topology`; discarded degenerate
+  holes alone do not trigger a hole-cut fallback. Clipped meshes are not
+  guaranteed to be manifold solids. Textures and separate display colors for
+  each material profile are not supported, and
+  IFC-XML is not parsed. See
+  [geometry and material limitations](internals.md#known-limitations),
+  [geometry diagnostics](geometry-diagnostics.md), and
+  [swept-disk coverage](swept-disk-geometry.md). Swept disks now support open and
+  closed line/circular-arc rails with mitres and hollow sections. Contradictory
+  composite closure remains a partial-output model diagnostic. Explicit trimming
+  of indexed arcs, reparameterized segments and other conics/splines remain
+  unsupported; malformed gaps and bends at or below the disk radius fail.
+  IfcAdvancedBrep has no native mesh witness; Grasshopper Brep phase B3 is
+  deferred until a real input requires it.
+- **Georeferencing is a subset.** CRS-to-CRS operation chains, geographic
+  projection between CRSs and IFC2X3 legacy georeferencing property sets are not
+  supported. Rigid operations support only Cartesian length coordinates with
+  equal source and target unit scales. See
+  [georeferencing](georeferencing.md).
+- **Diagnostics and batching have boundaries.** Geometry diagnostics attribute
+  nested losses at leaf level, not every face or vertex. Owned geometry batches
+  are available in Zig, native, Python, .NET and WASM. The public synchronous
+  `model.iterGeometry()` and async `session.iterGeometry()` copy batches into
+  JavaScript-owned arrays; WASM reports are counters-only. Session iteration
+  supports local and worker execution. See
+  [internals](internals.md) and [geometry batches](geometry-batches.md).
+
+## Follow-up items
+
+- Complete NuGet trusted publishing setup for stable .NET releases. Automatic
+  affected PR checks run on Linux; manual runs and core
+  releases validate all five runtimes and local NuGet consumers. See the
+  [.NET guide](../packages/dotnet/README.md) and
+  [workflow](../.github/workflows/dotnet.yml).
+- Complete macOS Grasshopper host validation; Windows is the validated release
+  host. See the [Grasshopper guide](../packages/dotnet/SlopIfc.Grasshopper/README.md).
+- Consider broader validation coverage, geometry diagnostics, and representative
+  corpus and fuzz testing as separate work. Historical audit suggestions are
+  candidates for investigation, not a list of confirmed current defects; see
+  the [2026-10-15 audit](audits/2026-10-15.md).

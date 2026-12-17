@@ -1,0 +1,354 @@
+"""Edit values: Python wrappers, value wire v1 and the TS ``EditValue`` JSON.
+
+Plain ``None``, ``bool``, ``int``, ``float`` and ``str`` map to the
+unambiguous wire kinds (omitted, boolean, integer, real64, string). Lists and
+tuples are aggregates. Use :class:`Real32` or a NumPy ``float32`` to keep a
+32-bit real, :class:`Enumeration` for ``.ELEMENT.``, :class:`Logical` for a
+LOGICAL (including ``Logical.UNKNOWN``), :class:`Ref` (or an ``Entity``) for
+``#id``, :data:`DERIVED` for ``*``, :class:`TypedValue` for a wrapper such as
+``IFCLABEL('x')`` and :class:`BinaryValue` for BINARY.
+
+The JSON form uses the TS literal vocabulary verbatim (``omitted``,
+``derived``, ``integer``, ``real32``, ``real64``, ``boolean``, ``logical``,
+``string``, ``enumeration``, ``binary``, ``ref``, ``typed``, ``list``) with
+decimal strings for 64-bit integers (``value`` of an integer, ``expressID`` of
+a ref and ``bitLength`` of a binary) and byte arrays as integers 0..255.
+"""
+
+from __future__ import annotations
+
+import math
+import struct
+from dataclasses import dataclass
+from numbers import Integral, Real
+from typing import Any
+
+from . import TypedValue, BinaryValue
+
+__all__ = [
+    "Ref", "Enumeration", "Logical", "Real32", "DERIVED", "OMITTED",
+    "TypedValue", "BinaryValue", "encode_value", "encode_attributes",
+    "value_from_json", "value_to_json",
+]
+
+_OMITTED, _DERIVED, _INTEGER, _REAL32, _REAL64, _BOOLEAN, _LOGICAL, _STRING, _BINARY, _ENUM, _REF, _TYPED, _LIST = range(13)
+_KINDS = ("omitted", "derived", "integer", "real32", "real64", "boolean", "logical", "string",
+          "binary", "enumeration", "ref", "typed", "list")
+_MAX_DEPTH = 64
+
+
+class _Sentinel:
+    __slots__ = ("_name",)
+
+    def __init__(self, name: str):
+        self._name = name
+
+    def __repr__(self) -> str:
+        return f"slopifc.edit_values.{self._name}"
+
+    def __reduce__(self):
+        return self._name
+
+
+DERIVED = _Sentinel("DERIVED")
+"""The STEP ``*`` derived-value marker."""
+OMITTED = _Sentinel("OMITTED")
+"""An explicit ``$``; ``None`` means the same."""
+
+
+@dataclass(frozen=True)
+class Ref:
+    """A reference ``#express_id``."""
+
+    express_id: int
+
+    def __post_init__(self):
+        if isinstance(self.express_id, bool) or not isinstance(self.express_id, Integral) or not 0 < self.express_id < 2**64:
+            raise ValueError("Ref express_id must be a positive unsigned 64-bit integer")
+
+
+@dataclass(frozen=True)
+class Enumeration:
+    """An enumeration literal without dots, such as ``Enumeration("ELEMENT")``."""
+
+    value: str
+
+
+@dataclass(frozen=True)
+class Real32:
+    """A real that keeps 32-bit width on the wire."""
+
+    value: float
+
+
+class Logical:
+    """A LOGICAL: ``Logical(True)``, ``Logical(False)`` or ``Logical.UNKNOWN``."""
+
+    __slots__ = ("value",)
+    UNKNOWN: "Logical"
+
+    def __init__(self, value):
+        if value is not True and value is not False and value != "unknown":
+            raise ValueError("Logical takes True, False or 'unknown'")
+        self.value = value
+
+    def __eq__(self, other):
+        return isinstance(other, Logical) and other.value == self.value
+
+    def __hash__(self):
+        return hash(("Logical", self.value))
+
+    def __repr__(self):
+        return "Logical.UNKNOWN" if self.value == "unknown" else f"Logical({self.value!r})"
+
+
+Logical.UNKNOWN = Logical("unknown")
+
+
+def _numpy_kind(value):
+    module = type(value).__module__
+    if module != "numpy":
+        return None
+    name = type(value).__name__
+    if name == "float32":
+        return _REAL32
+    if name in ("float64", "float16", "longdouble"):
+        return _REAL64
+    if name.startswith(("int", "uint")):
+        return _INTEGER
+    if name == "bool_":
+        return _BOOLEAN
+    return None
+
+
+def _u32(n: int) -> bytes:
+    return struct.pack("<I", n)
+
+
+def _blob(text: str, what: str) -> bytes:
+    if not isinstance(text, str):
+        raise TypeError(f"{what} must be a string")
+    data = text.encode("utf-8")
+    if len(data) >= 2**32:
+        raise ValueError(f"{what} is too long")
+    return _u32(len(data)) + data
+
+
+def _identifier(name: str, what: str) -> str:
+    if not isinstance(name, str) or not name or not name[0].isascii() or not name[0].isalpha() or not all(
+            c.isascii() and (c.isalnum() or c == "_") for c in name):
+        raise ValueError(f"{what} must be an EXPRESS identifier, got {name!r}")
+    return name
+
+
+def _finite(value: float) -> float:
+    value = float(value)
+    if not math.isfinite(value):
+        raise ValueError("edit reals must be finite")
+    return value
+
+
+def _encode(value: Any, out: list, depth: int) -> None:
+    if depth > _MAX_DEPTH:
+        raise ValueError("edit value nesting is too deep")
+    from . import Entity  # local: Entity is defined in the package root
+
+    if value is None or value is OMITTED:
+        out.append(bytes((_OMITTED,)))
+    elif value is DERIVED:
+        out.append(bytes((_DERIVED,)))
+    elif isinstance(value, bool):
+        out.append(bytes((_BOOLEAN, int(value))))
+    elif isinstance(value, Logical):
+        out.append(bytes((_LOGICAL, {False: 0, True: 1, "unknown": 2}[value.value])))
+    elif isinstance(value, Real32):
+        out.append(bytes((_REAL32,)) + struct.pack("<f", _finite(value.value)))
+    elif isinstance(value, Ref):
+        out.append(bytes((_REF,)) + struct.pack("<Q", value.express_id))
+    elif isinstance(value, Entity):
+        out.append(bytes((_REF,)) + struct.pack("<Q", value.id))
+    elif isinstance(value, Enumeration):
+        out.append(bytes((_ENUM,)) + _blob(_identifier(value.value, "enumeration"), "enumeration"))
+    elif isinstance(value, str):
+        out.append(bytes((_STRING,)) + _blob(value, "string"))
+    elif isinstance(value, TypedValue):
+        inner = value.values
+        if isinstance(inner, tuple):
+            if len(inner) != 1:
+                raise ValueError("an edit TypedValue wraps exactly one value")
+            inner = inner[0]
+        out.append(bytes((_TYPED,)) + _blob(_identifier(value.type_name, "typed value name"), "typed value name"))
+        _encode(inner, out, depth + 1)
+    elif isinstance(value, BinaryValue):
+        bits = value.bit_length
+        if isinstance(bits, bool) or not isinstance(bits, Integral) or bits < 0:
+            raise ValueError("BinaryValue bit_length must be a non-negative integer")
+        data = bytes(value.data)
+        if len(data) != (bits + 7) // 8:
+            raise ValueError("BinaryValue data length must match bit_length")
+        out.append(bytes((_BINARY,)) + struct.pack("<Q", bits) + data)
+    elif isinstance(value, dict):
+        _encode(value_from_json(value), out, depth)
+    elif isinstance(value, (list, tuple)):
+        if len(value) >= 2**32:
+            raise ValueError("edit list is too long")
+        out.append(bytes((_LIST,)) + _u32(len(value)))
+        for item in value:
+            _encode(item, out, depth + 1)
+    else:
+        kind = _numpy_kind(value)
+        if kind == _REAL32:
+            out.append(bytes((_REAL32,)) + struct.pack("<f", _finite(value)))
+        elif kind == _REAL64:
+            out.append(bytes((_REAL64,)) + struct.pack("<d", _finite(value)))
+        elif kind == _INTEGER:
+            _encode(int(value), out, depth)
+        elif kind == _BOOLEAN:
+            out.append(bytes((_BOOLEAN, int(bool(value)))))
+        elif isinstance(value, Integral):
+            number = int(value)
+            if not -2**63 <= number < 2**63:
+                raise ValueError("edit integers must fit in a signed 64-bit integer")
+            out.append(bytes((_INTEGER,)) + struct.pack("<q", number))
+        elif isinstance(value, Real):
+            out.append(bytes((_REAL64,)) + struct.pack("<d", _finite(value)))
+        else:
+            raise TypeError(f"cannot encode {type(value).__name__} as an edit value")
+
+
+def encode_value(value: Any) -> bytes:
+    """Encode one value as value wire v1 bytes."""
+    out: list = []
+    _encode(value, out, 0)
+    return b"".join(out)
+
+
+def encode_attributes(values) -> bytes:
+    """Encode an entity argument tuple: a u32 count, then one value each."""
+    values = list(values)
+    out: list = [_u32(len(values))]
+    for value in values:
+        _encode(value, out, 0)
+    return b"".join(out)
+
+
+def _u64_field(raw, what: str, signed: bool = False) -> int:
+    if isinstance(raw, bool):
+        raise ValueError(f"{what} must be a decimal string")
+    if isinstance(raw, str):
+        if not raw.isascii() or not (raw.isdigit() or (signed and raw.startswith("-") and raw[1:].isdigit())):
+            raise ValueError(f"{what} must be a decimal string, got {raw!r}")
+        number = int(raw)
+    elif isinstance(raw, int):
+        number = raw
+    else:
+        raise ValueError(f"{what} must be a decimal string")
+    low, high = (-2**63, 2**63) if signed else (0, 2**64)
+    if not low <= number < high:
+        raise ValueError(f"{what} is out of range")
+    return number
+
+
+def value_from_json(obj: Any) -> Any:
+    """Decode a TS ``EditValue`` JSON object into Python wrapper values."""
+    if not isinstance(obj, dict) or not isinstance(obj.get("kind"), str):
+        raise ValueError(f"edit value must be an object with a kind, got {obj!r}")
+    kind = obj["kind"]
+    allowed = {
+        "omitted": set(), "derived": set(), "integer": {"value"}, "real32": {"value"},
+        "real64": {"value"}, "boolean": {"value"}, "logical": {"value"}, "string": {"value"},
+        "enumeration": {"value"}, "binary": {"bytes", "bitLength"}, "ref": {"expressID"},
+        "typed": {"name", "value"}, "list": {"values"},
+    }.get(kind)
+    if allowed is None:
+        raise ValueError(f"unknown edit value kind {kind!r}")
+    extra = set(obj) - allowed - {"kind"}
+    missing = allowed - set(obj)
+    if extra or missing:
+        raise ValueError(f"edit value {kind!r} fields: missing {sorted(missing)}, unexpected {sorted(extra)}")
+    if kind == "omitted":
+        return None
+    if kind == "derived":
+        return DERIVED
+    if kind == "integer":
+        return _u64_field(obj["value"], "integer value", signed=True)
+    if kind in ("real32", "real64"):
+        raw = obj["value"]
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            raise ValueError(f"{kind} value must be a number")
+        return Real32(float(raw)) if kind == "real32" else float(raw)
+    if kind == "boolean":
+        if not isinstance(obj["value"], bool):
+            raise ValueError("boolean value must be true or false")
+        return obj["value"]
+    if kind == "logical":
+        return Logical(obj["value"])
+    if kind in ("string", "enumeration"):
+        if not isinstance(obj["value"], str):
+            raise ValueError(f"{kind} value must be a string")
+        return obj["value"] if kind == "string" else Enumeration(obj["value"])
+    if kind == "binary":
+        data = obj["bytes"]
+        if not isinstance(data, list) or any(isinstance(b, bool) or not isinstance(b, int) or not 0 <= b <= 255 for b in data):
+            raise ValueError("binary bytes must be an array of integers 0..255")
+        return BinaryValue(bytes(data), _u64_field(obj["bitLength"], "bitLength"))
+    if kind == "ref":
+        return Ref(_u64_field(obj["expressID"], "expressID"))
+    if kind == "typed":
+        if not isinstance(obj["name"], str):
+            raise ValueError("typed name must be a string")
+        return TypedValue(obj["name"], (value_from_json(obj["value"]),))
+    values = obj["values"]
+    if not isinstance(values, list):
+        raise ValueError("list values must be an array")
+    return [value_from_json(item) for item in values]
+
+
+def value_to_json(value: Any) -> dict:
+    """Encode a Python edit value as a TS ``EditValue`` JSON object."""
+    from . import Entity
+
+    if value is None or value is OMITTED:
+        return {"kind": "omitted"}
+    if value is DERIVED:
+        return {"kind": "derived"}
+    if isinstance(value, dict):
+        return value_to_json(value_from_json(value))
+    if isinstance(value, bool):
+        return {"kind": "boolean", "value": value}
+    if isinstance(value, Logical):
+        return {"kind": "logical", "value": value.value}
+    if isinstance(value, Real32):
+        return {"kind": "real32", "value": _finite(value.value)}
+    if isinstance(value, Ref):
+        return {"kind": "ref", "expressID": str(value.express_id)}
+    if isinstance(value, Entity):
+        return {"kind": "ref", "expressID": str(value.id)}
+    if isinstance(value, Enumeration):
+        return {"kind": "enumeration", "value": value.value}
+    if isinstance(value, str):
+        return {"kind": "string", "value": value}
+    if isinstance(value, TypedValue):
+        inner = value.values
+        if isinstance(inner, tuple):
+            if len(inner) != 1:
+                raise ValueError("an edit TypedValue wraps exactly one value")
+            inner = inner[0]
+        return {"kind": "typed", "name": value.type_name, "value": value_to_json(inner)}
+    if isinstance(value, BinaryValue):
+        return {"kind": "binary", "bytes": list(bytes(value.data)), "bitLength": str(value.bit_length)}
+    if isinstance(value, (list, tuple)):
+        return {"kind": "list", "values": [value_to_json(item) for item in value]}
+    kind = _numpy_kind(value)
+    if kind == _REAL32:
+        return {"kind": "real32", "value": _finite(value)}
+    if kind == _BOOLEAN:
+        return {"kind": "boolean", "value": bool(value)}
+    if kind == _INTEGER or (kind is None and isinstance(value, Integral)):
+        number = int(value)
+        if not -2**63 <= number < 2**63:
+            raise ValueError("edit integers must fit in a signed 64-bit integer")
+        return {"kind": "integer", "value": str(number)}
+    if isinstance(value, Real):
+        return {"kind": "real64", "value": _finite(value)}
+    raise TypeError(f"cannot encode {type(value).__name__} as an edit value")

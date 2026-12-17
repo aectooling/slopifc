@@ -1,0 +1,350 @@
+# Python (`import slopifc`)
+
+`File.validate(max_diagnostics=1000, work_budget=None)` returns an owned partial
+validation report as a dictionary. See [validation reports](validation-api.md)
+for outcomes, limits, and lifetime rules.
+
+A ctypes binding over a Zig shared library. Entities are views into the owning
+file and must not outlive it. Close files explicitly or use a context manager.
+If `KeyboardInterrupt` interrupts a file or geometry iterator's `close()`,
+retain the object and retry the close. Python finalization is best effort: an
+interruption before its retry guard is established, or another interruption
+during its retry, can leave a native allocation or iterator lease unreleased.
+
+The installable package lives in [`packages/python/`](../packages/python/).
+
+## Build and run
+
+Build the binding and run the complete example:
+
+```bash
+./examples/python/run.sh
+```
+
+Or build and install the package yourself:
+
+```bash
+zig build python -Doptimize=fast
+pip install -e ./packages/python
+python3 -c "import slopifc; print(slopifc.__version__)"
+```
+
+Without pip, set `PYTHONPATH` to the src tree:
+
+```bash
+zig build python -Doptimize=fast
+PYTHONPATH=./packages/python/src python3 -c "import slopifc; print(slopifc.__version__)"
+```
+
+`packages/python/src/slopifc/__init__.py` lives in the source tree; the native
+library (`.so`, `.dylib`, or `.dll`) is copied next to it by `zig build python`.
+
+## Quick example
+
+```python
+import slopifc
+f = slopifc.open("testdata/rich.ifc")
+f.schema, len(f)              # ('IFC4', 16)
+walls = f.by_type("IfcWall")
+for w in walls:
+    info = w.get_info()
+    print(info["type"], info["GlobalId"], info["Name"])
+# IFCWALL 0hlbzyqa16BeGRMTUy_NEt Wall 1
+# IFCWALL 3oRNWGaz9FJOiqHKQFWu2H Wall 2
+# ...
+```
+
+`slopifc.open()` reads paths in Python and passes the bytes to the native
+parser, so the same code works on Linux, macOS, and Windows. It accepts string,
+bytes, and path-like paths. `slopifc.open_bytes()` parses an in-memory byte
+string.
+
+## Type and value behavior
+
+`File.by_type(name)` and `File.fast_by_type_ids(name)` include schema subtypes
+by default. Pass `include_subtypes=False` for exact-type lookup. Both methods
+match names without regard to case, keep source-file order, and return no
+duplicates. Unknown types return an empty result.
+
+`Entity.is_a()` returns the concrete IFC type name. `Entity.is_a(name)` checks
+the concrete type and its IFC2X3, IFC4, or IFC4X3 ADD2 ancestors.
+
+Entity attributes map to Python values as follows:
+
+| IFC value | Python value |
+| --- | --- |
+| omitted or derived | `None` |
+| integer | `int` |
+| real | `float` |
+| decoded string | `str` |
+| enum | `str`, without surrounding dots |
+| reference | `Entity` |
+| aggregate | `list` |
+| typed wrapper | immutable `TypedValue(type_name, values)` |
+
+`TypedValue.values` is always a tuple. Aggregates may contain nested
+aggregates and typed wrappers.
+
+## Editing
+
+`slopifc.open_for_edit(path)`, `slopifc.open_for_edit_bytes(data)` and
+`slopifc.create(schema="IFC4", ...)` return an `EditableFile`: a native edit
+session over the [edit ABI v1](plans/ifc-write-edit-m5/bindings.md) in
+`include/slopifc_native.h`, which the wheel ships. Each method is atomic,
+publishes at most once and mirrors its `@slopifc/wasm` counterpart in
+snake_case (`set_attribute`, `set_property`, `add_property_set`, `undo`,
+`diff`, `get_edit_ledger`, `inspect_edits` ...).
+
+```python
+import slopifc
+from slopifc import TypedValue
+
+with slopifc.open_for_edit("input.ifc") as model:
+    model.set_attribute(9, "Name", "Exterior", expected_revision=model.get_revision())
+    model.add_property_set({"products": [9], "name": "Pset_Audit", "properties": [
+        {"name": "Status", "value": TypedValue("IFCLABEL", "Reviewed")},
+    ]})
+    model.save("reviewed.ifc")
+```
+
+- IDs and revisions are unsigned 64-bit ints. Mutations return a
+  `MutationResult` (`content_revision`, `editing`, `change`, and
+  `property_set_id`, routes, removed/updated/created IDs where they apply);
+  named edits return `NamedEditResult(revision, products)`. `to_json()` gives
+  the TS field names with 64-bit values as decimal strings. Inspection, ledger,
+  scope, semantics and validation return the native JSON, like
+  `File.query_semantics`.
+- Values: `None`, `bool`, `int`, `float` and `str` map to omitted, boolean,
+  integer, real64 and string. `Real32` (or NumPy `float32`), `Enumeration`,
+  `Logical` (with `Logical.UNKNOWN`), `Ref`, `DERIVED`, `TypedValue` and
+  `BinaryValue` cover the rest. Request dicts may use the TS field names and
+  the TS `EditValue` JSON (`{"kind": "ref", "expressID": "9"}`); see
+  `slopifc.edit_values`.
+- Failures raise `IfcEditError` (a `RuntimeError`) with a stable `code` and
+  the TS `IfcEditErrorDetails` fields in `details`. Subclasses include
+  `StaleRevisionError`, `ReferencedEntityError` (every holder and target
+  pair), `UnsupportedOperationError`, `InstalledNotAcknowledgedError` and
+  `SupersededError`.
+- `save(path)` streams into a temporary beside the resolved destination,
+  renames it atomically and acknowledges the save; `no_replace=True` refuses
+  an existing file atomically. An `InstalledNotAcknowledgedError` carries the
+  installed `publication`, whose `receipt.mark_saved()` retries without
+  writing again. `save_buffered()`, `mark_saved()`, `release_save()` and
+  `write_to(stream)` follow the TS `saveBuffered` protocol. The stream must
+  return a positive byte count for each write. Short writes are retried.
+  A write returning zero or `None`, a write exception or a failed flush raises
+  `ExternalOutcomeUnknownError` and leaves the saved baseline alone.
+- `with model.transaction() as tx:` stages `create_typed`, `create_typed_at`,
+  `reserve_ids` and `stage_attributes` and publishes once on exit. A staged
+  failure aborts the transaction even if caught inside the block.
+  `apply_commands` runs ordered property and named commands in one staged
+  transaction. Builders (`add_triangle_meshes`, `add_swept_solids`,
+  `add_products`, `add_mapped_items`, `add_analytic_breps`) pin C-contiguous
+  NumPy columns of the stated dtype and report dtype, byte order or
+  contiguity mismatches instead of copying.
+- `add_storeys(building_id, [{"name": "Upper", "elevation": 3.5}])` adds
+  storeys at building-local Z elevations in project units and returns their
+  IDs in `created_ids.row_ids`. In `add_products`, kind `8` creates an
+  `IfcSpace` aggregated under its storey. Attach a polyline extrusion from
+  `add_swept_solids`, pass `names` for `Name`, and call
+  `set_attribute(space_id, "LongName", "Meeting room")` for `LongName`.
+- `EditableFile` implements the `slopifc.IfcReader` protocol shared with
+  `File`. Reads observe the committed revision; entities re-resolve on each
+  read. Semantics and validation run on the live revision. Geometry,
+  analytics and georeferencing are served from the opening bytes while the
+  content equals them (revision zero, or edits undone) and otherwise raise
+  `UnsupportedOperationError`, until the native M4 projections are exported.
+- The native owner has its own mutex, so methods may be called from several
+  threads. `close()` returns immediately and cancels operations in flight.
+  `CancellationToken` cancels long reference-index, semantic and builder work.
+
+## Private native ABI
+
+The parser C ABI belongs to the Python wheel. It has no third-party
+compatibility promise. The `slopifc_geometry_*` exports have a separate
+[versioned geometry contract](native-geometry.md). `scripts/check-python-abi-symbols` checks each built
+native library against the functions the binding calls.
+
+The schema, entity-type and attribute-name string exports return an owned,
+non-null string on success, including when the value is empty. Allocation
+failure returns null and sets `slopifc_last_error()` to `OutOfMemory`; a
+successful metadata call leaves the previous error unchanged. The Python binding raises
+`MemoryError` for that null result and releases successful results through
+the owned-holder operation.
+
+Validation and georeferencing error text is copied into a caller-owned
+1024-byte buffer during the native call, so a reentrant Python signal handler
+cannot replace the error before the binding reads it.
+
+`slopifc_entity_query_value` accepts a path of unsigned 64-bit indices. The
+first index selects an entity attribute and each later index selects a list or
+typed-wrapper child. It writes one caller-owned descriptor and allocates no
+memory. Text pointers borrow UTF-8 bytes from the open file and become invalid
+when `File.close()` runs.
+
+The distributed wheels are 64-bit. The descriptor has 8-byte alignment and
+this layout:
+
+| Field | C-compatible type | Offset |
+| --- | --- | ---: |
+| `kind` | `uint8_t` | 0 |
+| reserved | 7 bytes | 1 |
+| `child_count` | `uint64_t` | 8 |
+| `integer` | `int64_t` | 16 |
+| `real` | `double` | 24 |
+| `text_ptr` | 64-bit pointer | 32 |
+| `text_len` | 64-bit `size_t` | 40 |
+| `ref_id` | `uint64_t` | 48 |
+| `binary_ptr` | 64-bit pointer | 56 |
+| `binary_len` | 64-bit `size_t` | 64 |
+| `bit_length` | `uint64_t` | 72 |
+
+The descriptor size is 80 bytes. `slopifc_c_abi_version()` returns 6. Kind
+values are omitted 0, derived 1, integer 2, real 3, string 4, enum 5,
+reference 6, list 7, typed wrapper 8, and binary 9.
+Status 0 means success. Error statuses are null file 1, missing entity 2, empty
+path 3, invalid attribute 4, scalar child access 5, child out of range 6, and
+null output descriptor 7. The function clears the descriptor before returning
+an error.
+
+Binary descriptors borrow `binary_ptr` from the open file and pair it with a
+significant bit length. Python copies that span and returns immutable
+`BinaryValue(data: bytes, bit_length: int)`, so the Python value remains valid
+after `File.close()`.
+
+## Example script
+
+```bash
+./examples/python/run.sh path/to/model.ifc
+./examples/python/run.sh --path path/to/model.ifc
+```
+
+See [`examples/python/README.md`](../examples/python/README.md) and
+[`packages/python/README.md`](../packages/python/README.md) for more detail.
+
+The Hatch build hook runs `zig build python-release` and includes the matching
+`.so`, `.dylib`, or `.dll` in the wheel.
+
+## Geometry
+
+Install the optional NumPy dependency:
+
+```bash
+python -m pip install "slopifc[numpy]"
+```
+
+```python
+import slopifc
+
+with slopifc.open("model.ifc") as model:
+    geometry = model.prepare_geometry(slopifc.GeometryOptions(
+        coordinate_to_origin=True,
+    ))
+    for express_id in geometry.entities.express_ids:
+        print(model.by_id(int(express_id)).get_info())
+
+# Geometry is owned by Python and remains valid after model.close().
+mesh = geometry.mesh(0)                 # one unique mesh, local coordinates
+placed = geometry.instance_mesh(0)     # one placement, original world coordinates
+print(mesh.vertices.shape)             # (vertex_count, 3)
+print(mesh.triangles.shape)            # (triangle_count, 3), local uint32 indices
+print(placed.vertices)
+```
+
+Geometry preparation uses the same Zig builder as WASM. It exposes the engine's
+existing tessellation support; it does not add support for every IFC geometry
+representation. Products without supported mesh output are omitted. With the
+default diagnostics, a product whose geometry fails final precision checks or
+its own work limit is also omitted; `diagnostics="strict"` raises instead.
+An empty result is valid, so check `len(geometry.instances)` before requesting a mesh.
+The input file remains available for queries and repeated preparations.
+
+For real models with unsupported geometry, opt into
+`GeometryOptions(diagnostics="best_effort", diagnostic_capacity=100)` and inspect
+`geometry.report["counts"]`. It includes attempted/exported/skipped products,
+complete/partial/empty/unsupported/failed outcomes and fallbacks. Exported does
+not imply complete. `diagnostics="strict"` rejects incomplete or fallback output;
+`GeometryError.report` retains coverage on failure. The default is `"off"`.
+Capacity defaults to zero (counters only); `truncated` indicates omitted detail
+records. Fatal errors remain fatal with best effort. The
+[geometry example](../examples/python/README.md#geometry-example) prints coverage
+and exposes strict mode as `--strict`.
+
+`GeometryOptions` defaults to building scope, opening subtraction, normals,
+and per-mesh bounds. `analytical=True` and `void=True` add those scopes;
+`building=False, void=True` extracts openings separately. At least one scope
+must be enabled. Set `include_normals=False` for position-only buffers and
+`include_bounds=False` to omit per-mesh bounds. Model bounds are always present.
+
+`express_ids=[20, 42]` and `entity_types=["IfcWall", "IfcColumn"]` select products
+before tessellation. Types are unioned and include descendants by default;
+set `include_subtypes=False` for exact types. IDs, types and scopes intersect.
+Omit a filter (`None`) to leave it unrestricted; an empty list selects nothing.
+Missing IDs/types produce no matches, and repeated IDs do not duplicate output.
+Selection preserves unselected dependencies, including a selected wall's
+openings. Bounds and coordinate rebasing cover the selected geometry. Output
+keeps the existing batch order, independently of the order of supplied IDs.
+
+All positions, bounds, and translations are in **metres**. With
+`coordinate_to_origin=True`, the builder subtracts the centre of the world
+bounds from instance translations. `model_origin` records that centre and
+`world_from_model` restores it. This restores original IFC placements; it does
+not perform a map-projection or EPSG transformation.
+
+| Data | Shape and meaning |
+| --- | --- |
+| `vertex_chunks` | Tuple of `float32` arrays `(N, 6)` for positions and normals, or `(N, 3)` for positions only |
+| `index_chunks` | Tuple of `uint32` arrays; triangle indices address vertices within the corresponding chunk |
+| `geometries` | Offsets, counts, chunk indices, representation item IDs, and optional `(N, 2, 3)` bounds |
+| `instances` | Geometry/material/entity indices, `(N, 4, 4)` matrices, and flags |
+| `batches` | Contiguous instance runs grouped by geometry, material, and flags |
+| `materials` | `(N, 4)` float32 RGBA and a tuple of UTF-8 names |
+| `entities` | uint64 Express IDs and generated uint16 schema type IDs |
+| `model_bounds` | `(2, 3)` min/max in rebased model coordinates |
+| `model_origin` | Three float64 values in metres |
+| `world_from_model` | `(4, 4)` float64 transform from rebased model to original world placement |
+
+Python matrices are indexed by `[row, column]` and act on column vectors.
+Instance matrices are indexed by `[instance, row, column]`. The wrapper converts
+native column-major storage into that indexing convention.
+
+`geometry.mesh(i)` returns positions, optional normals, and local triangle
+indices for unique mesh `i`. `geometry.instance_mesh(i)` applies the placement,
+restores the world origin, transforms normals, and corrects triangle winding
+for reflected placements. Pass `world_coordinates=False` to keep rebased
+coordinates. Instance flags are reflected `0x01`, transparent `0x02`, and
+non-rigid `0x04`.
+
+Join an instance to its IFC entity with:
+
+```python
+row = int(geometry.instances.entity_indices[instance_index])
+express_id = int(geometry.entities.express_ids[row])
+```
+
+Arrays are read-only. Use `.copy()` to edit them. By default the wrapper copies
+used native buffers once and frees the native geometry handle before returning;
+preparation temporarily retains both native output and the Python copy.
+Pass `copy=False` to `prepare_geometry()` to retain native numeric buffers through
+NumPy base owners, including derived views. Arrays survive file closure, and
+Python geometry has no `close()` requirement. Material names and reports still
+copy; mesh index rebasing and placed meshes also allocate. The final view releases
+native storage, with cleanup deferred if the model lock is contended. See
+[retained ownership and cleanup](geometry-batches.md#native-and-python-adapters).
+Repeated representation maps remain instanced until the caller asks for placed
+meshes.
+
+Use a model from one thread at a time. Preparation and `File.close()` serialize
+with each other, and independent models may prepare concurrently. Existing
+parser queries are not a general thread-safe API.
+
+The complete [geometry example](../examples/python/geometry.py) exports OBJ/MTL
+and can render a PNG preview. See [example commands](../examples/python/README.md).
+The [native geometry ABI](native-geometry.md) is independent of NumPy and is
+also used by the [.NET binding](../packages/dotnet/README.md).
+
+## Georeferencing
+
+`File.get_georeferencing()` returns owned map metadata and explicit f64 matrices.
+Check each operation's status; this does not change geometry coordinates.
+See [units, WCS composition, and supported operations](georeferencing.md).

@@ -1,0 +1,16 @@
+{
+  "name": "slopifc-bench-wasm",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "packageManager": "bun@1.3.14",
+  "scripts": {
+    "open": "bun run run.mjs open",
+    "geometry": "bun run run.mjs geometry",
+    "lazy-element": "bun run run.mjs lazy-element",
+    "all": "bun run run.mjs all"
+  },
+  "dependencies": {
+    "@aectooling/slopifc-wasm": "file:../../packages/wasm"
+  }
+}

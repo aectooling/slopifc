@@ -1,0 +1,222 @@
+# Native geometry ABI v1
+
+[`include/slopifc_geometry.h`](../include/slopifc_geometry.h) declares geometry
+exports shared by `slopifc_native` and the Python wheel's `_slopifc_core` library.
+The same header is included in wheels under `slopifc/include/`. These functions use ordinary C
+pointers and fixed-width integers and have no Python or NumPy dependency.
+
+`slopifc_geometry_abi_version()` returns `1`. Check it before preparing geometry,
+and check `abi_version` and `descriptor_size` on the returned descriptor. An
+incompatible layout will require a new geometry ABI version. Existing parser
+functions retain their separate Python-private ABI version 6. New native clients
+use the [public parser ABI](native-abi.md), and .NET callers use the
+[`SlopIfc` package](../packages/dotnet/README.md).
+
+For pull-based preparation with byte budgets, use the additive
+[owned batch API](geometry-batches.md#native-and-python-adapters). Its handles
+have a separate close function; existing snapshot entrypoints are unchanged.
+
+1. Obtain a file handle using `slopifc_native_open_path` or
+   `slopifc_native_open_bytes` in `slopifc_native`. Python compatibility callers
+   can continue using `_slopifc_core` and `slopifc_open_bytes`.
+2. Call `slopifc_geometry_prepare(file, flags, &geometry)`.
+3. Read `slopifc_geometry_descriptor(geometry)` and its borrowed spans.
+4. Release the geometry with `slopifc_geometry_close(geometry)` exactly once.
+
+Preparation borrows the input file only for the duration of the call. The
+geometry result owns all output arrays and names, independently of the file.
+Closing the file after preparation does not invalidate geometry. Geometry
+handles may coexist and have no global singleton. Do not close a handle during
+an active call or use a non-null handle after it has been released. Closing null
+is a no-op; obtaining the descriptor of null returns null.
+
+The output handle is cleared before preparation and stays null on failure.
+Statuses are success `0`, invalid input/options `1`, unsupported schema `2`,
+allocation failure `3`, geometry size limit `4`, and other preparation failure
+`5`. `slopifc_last_error()` supplies a thread-local UTF-8 message. Consume it
+before another operation on that thread overwrites it.
+
+Unsupported boolean operators/operands, malformed booleans, cycles, and nesting
+beyond 64 boolean levels skip the affected item with diagnostics off or in best
+effort, as do product-local work limits and failed final precision checks for
+their product; preparation succeeds without that geometry. Strict preparation
+rejects them. Remaining preparation failures return status `5` with the reason
+in the error message. The public `slopifc_native_geometry_prepare` entry point
+instead returns `SLOPIFC_GEOMETRY_ERROR` (`8`) for geometry failures, including
+whole-result size limits.
+A difference that removes the whole solid succeeds with empty geometry.
+Geometry exporters count that product as successfully evaluated to empty,
+separately from unresolved Body geometry; no operand is restored as fallback.
+
+Extruded `DIFFERENCE` cutters support simple planar convex and concave profiles.
+Concave profiles are triangulated into convex prisms and subtracted in sequence.
+Self-intersecting, degenerate and nonplanar profiles are rejected; general mesh
+Boolean operands, `UNION` and `INTERSECTION` remain unsupported. Decomposition
+is limited to 256 profile vertices for concave cutters, with a cumulative
+10,000,000 triangle-visit clipping budget; larger convex profiles retain their
+existing path. Exceeding a limit fails without
+publishing an approximate or uncut replacement. The existing fragment output
+can contain paired internal faces; this does not guarantee a welded manifold
+boundary for subsequent solid conversion. Clip caps with nested cavity loops
+are explicitly rejected instead of filling the cavity. Mesh coordinates remain
+float32, and clipping uses a 1e-6 on-plane tolerance in the geometry's current
+coordinate units.
+
+Geometry flags use the values in the header. At least one scope is required.
+Unknown bits are rejected. Geometry uses the same preparation implementation,
+per-product scratch limits and 512 MiB vertex/index capacity budget as WASM.
+The engine can omit products it cannot tessellate; success does not certify
+complete geometric coverage of an IFC file.
+
+`slopifc_geometry_prepare_selected(file, flags, ids, count, &geometry)` is an
+additive ABI v1 entrypoint that tessellates only the requested Express IDs,
+intersected with the enabled scopes. The cancellable public native equivalent
+is `slopifc_native_geometry_prepare_selected`. Input IDs are borrowed during
+the call. Zero IDs selects nothing; duplicates and input order do not change
+output, and missing IDs are ignored. Original prepare entrypoints remain
+unfiltered. Type filters can use the existing bulk type queries to obtain IDs.
+Dependencies such as openings, placements, units and material styles remain
+available even when unselected. Bounds and rebasing describe the selected
+geometry. Traversal follows file order; final tables retain their existing
+batch ordering. Selection applies to render preparation, not file conversion.
+
+The Zig core also offers opt-in [geometry coverage reports](geometry-diagnostics.md)
+with bounded details and strict or best-effort preparation. Binding report
+adapters are separate from the existing descriptor ABI.
+
+## Plane-angle units
+
+Circle trim parameters and revolved-solid angles use the plane-angle unit in
+`IfcProject.UnitsInContext`. Unit names such as `DEGREE` are labels, not conversion
+rules: radians, SI prefixes and bounded conversion chains determine the scale.
+An absent angle unit defaults to radians; only project-less fixtures may use a
+standalone unit assignment. Unrelated declarations cannot override a project's
+assignment, including an omitted assignment.
+
+Malformed assignments, cyclic/deep conversion chains, inconsistent dimensions or
+SI kinds, nonpositive/nonfinite factors, and nonzero conversion offsets cannot
+supply an angular scale. Angle-dependent geometry records `invalid_geometry` in
+reported mode, and strict mode rejects incomplete output. These checks run only
+when a circle trim or revolution needs an angle; length-unit behavior and ordinary
+mesh preparation are unchanged. Converted revolutions must fit one positive turn
+(with the existing full-turn numerical tolerance).
+
+These rules follow the units specified for
+[IfcCircle parameters](https://standards.buildingsmart.org/IFC/RELEASE/IFC4/ADD2_TC1/HTML/schema/ifcgeometryresource/lexical/ifccircle.htm)
+and [IfcRevolvedAreaSolid.Angle](https://standards.buildingsmart.org/IFC/RELEASE/IFC4/ADD2_TC1/HTML/schema/ifcgeometricmodelresource/lexical/ifcrevolvedareasolid.htm).
+
+## Optional curve sampling in the Zig core
+
+`geom.curve_quality.Options` requires `chord_error_metres` and optionally accepts
+`max_angle_radians` (default `0.1`) and `max_segments` (default `4096`). The error
+and angle must be finite and positive, the angle cannot exceed pi, and the cap
+must be at least three. These options control segment selection for circle and
+hollow-circle profiles, rounded rectangle corners, indexed arcs, trimmed
+circles, straight swept-disk rings, and revolution sweeps. The cap applies to
+each sampled arc or sweep, not to a whole model or composite profile.
+
+Use `PreparationContext.initWithQuality(allocator, file, cache_budget, options)`
+for the core walkers, or `native_geometry.buildSelectedReportedQuality` with
+the existing selection/report arguments followed by the optional options.
+The context resolves units once and retains one immutable quality for its
+whole cache lifetime. Existing entrypoints pass `null` and retain their existing
+sampling. Native, Python and .NET adapters expose these options as described below;
+WASM and CLI adapters are maintained separately.
+
+The chord error is a **physical-unit curve-sampling control**, not a certified
+final-mesh Hausdorff error. Segment selection uses stable sagitta inversion and
+a conservative bound on the composed mapping/placement stretch. Existing
+profile cleanup, triangulation tolerances, floating-point arithmetic, and final
+float32 storage still apply; choosing a smaller tolerance cannot override those
+limits. Nonuniform mappings tighten the local sampling tolerance. Rigid mapped
+masters share a fixed tolerance with a small conservative allowance for rotation
+roundoff; mappings above that allowance sample independently.
+
+Absent length units mean metres. Unusable assigned units, including cyclic
+conversion chains or inconsistent dimensions, prevent affected curved items
+from being sampled and are visible in geometry diagnostics. An ambiguous model
+whose strict unit scale differs from the existing output conversion is rejected
+for these curved items too; the legacy unit resolver is unchanged. Best-effort
+reports expose the loss and strict preparation rejects it. Invalid options fail
+with `InvalidOptions`. The cap never weakens the requested sampling: a product
+that exceeds the segment cap or representable storage size is excluded with a
+`resource_limit` record with diagnostics off or in best-effort mode, and strict
+preparation fails with `GeometryTooLarge`.
+
+Native callers can pass a `SlopIfcCurveQuality` to
+`slopifc_native_geometry_prepare_quality` (cancellable native API),
+`slopifc_geometry_prepare_quality` (Python-library C API), or
+`slopifc_native_geometry_iterator_create_quality` (both libraries).
+The 32-byte descriptor requires version 1, size 32 and zero reserved bits;
+its two doubles are the chord error and angle, followed by a uint32 segment cap.
+Every supplied field is explicit. A null descriptor retains legacy sampling.
+Existing preparation functions and batch-option layouts remain unchanged.
+
+The full-preparation functions preserve the selection, diagnostic mode, output
+ownership and status mapping of their `prepare_reported` counterparts. The
+quality descriptor is borrowed only during the call; iterators resolve and copy
+it once when created. Later changes to caller storage cannot change cached
+sampling. In strict mode a cap failure during a pull is a terminal resource
+error; best effort excludes the capped product and records `resource_limit`.
+Coverage is available through the existing report API. Geometry and report ownership,
+cancellation and batch memory budgets keep their existing contracts.
+
+Python uses `GeometryOptions(curve_quality=CurveQuality(0.001))`; .NET uses
+`new GeometryOptions { CurveQuality = new CurveQualityOptions {
+ChordErrorMetres = 0.001 } }`. These work for both full and batch preparation.
+Omitted quality keeps the existing binding calls and legacy sampling.
+
+## Descriptor layout and arrays
+
+The initial ABI supports 64-bit targets. `SlopIfcSpan` is 16 bytes, with a pointer
+at offset 0 and a uint64 **element count** at offset 8. Empty spans have a null
+pointer and zero count. The render descriptor is 488 bytes, aligned to 8 bytes.
+Its first four fields are uint32 version, size, feature flags, and vertex stride.
+Six uint32 count/reserved fields follow. The first span starts at byte 40;
+subsequent spans follow in the order declared in the header. `reserved0` is zero.
+Feature flag `0x01` indicates per-mesh bounds. Native tests and Python tests check
+layout; native and WASM output columns are compared on the same fixture.
+
+| Spans | Element type |
+| --- | --- |
+| `vertex_chunks`, `index_chunks` | `SlopIfcSpan`, each pointing to float32 vertex values or uint32 indices |
+| Geometry offsets, counts, chunk indices | uint32 |
+| `geometry_bounds` | float32, six values per mesh, min XYZ then max XYZ |
+| `geometry_representation_item_ids` | uint64 |
+| Instance geometry, material, entity indices | uint32 |
+| `instance_matrices` | float32, 16 column-major values per instance |
+| Instance and batch flags | uint8 |
+| Batch geometry, material, offsets, counts | uint32 |
+| `material_rgba` | float32, four values per material |
+| `material_name_data`, `material_name_offsets` | UTF-8 bytes and uint32 offsets, with a final sentinel offset |
+| `entity_express_ids`, `entity_type_ids` | uint64 Express IDs and uint16 generated schema type IDs |
+| `model_origin`, `world_from_model` | float64, 3 values and 16 column-major values |
+| `model_bounds` | float32, min XYZ then max XYZ |
+
+Vertex stride is 6 for XYZ plus normal XYZ, or 3 for positions only. Geometry
+vertex offsets count vertices, not scalar values. Index offsets count indices.
+Triangle indices address the selected chunk's vertex pool. Subtract the mesh's
+vertex offset to obtain local triangle indices. Instance entity indices join to
+the compact `entity_express_ids` table, not to parser record order.
+
+Coordinates and translations use metres. The model transform restores the
+origin translation without performing a geographic CRS conversion. Instance
+flags are reflected `0x01`, transparent `0x02`, and non-rigid `0x04`. Repeated
+geometry remains shared. A C# consumer can copy buffers into managed arrays or
+retain the geometry handle while accessing read-only spans.
+
+## Display material selection
+
+An item's explicit surface style takes priority over its product's associated
+material color. Layer, constituent and profile sets provide one representative
+display material: the first member that resolves to a material. Profile-set
+usage follows `ForProfileSet`; tapering usage uses that same start set. Profile
+members with offsets share their inherited material reference. Missing or
+wrong-type profile members are skipped, allowing a later valid member to supply
+the color. The same selection runs in indexed and scan-based paths.
+
+This representative color does not describe separate material regions within
+a composite section. The source profile/material relationships remain available
+through the semantic APIs. The attribute links follow
+[IfcMaterialProfile](https://standards.buildingsmart.org/IFC/RELEASE/IFC4/ADD2_TC1/HTML/schema/ifcmaterialresource/lexical/ifcmaterialprofile.htm)
+and [IfcMaterialProfileSetUsage](https://standards.buildingsmart.org/IFC/RELEASE/IFC4/ADD2_TC1/HTML/schema/ifcmaterialresource/lexical/ifcmaterialprofilesetusage.htm).

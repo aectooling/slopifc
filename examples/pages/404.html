@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#e8e5dc" />
+    <title>Not found — slopifc examples</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@500;600&family=Space+Grotesk:wght@400;500;700&display=swap"
+      rel="stylesheet"
+    />
+    <style>
+      :root {
+        --paper: #e8e5dc;
+        --ink: #0d0d0d;
+        --mute: #6b6b6b;
+      }
+      * { box-sizing: border-box; }
+      html, body { margin: 0; min-height: 100%; }
+      body {
+        display: grid;
+        place-items: center;
+        padding: 32px;
+        font-family: "Space Grotesk", ui-sans-serif, system-ui, sans-serif;
+        color: var(--ink);
+        background: var(--paper);
+      }
+      main { width: min(36rem, 100%); }
+      p.kicker {
+        margin: 0 0 12px;
+        font-family: "IBM Plex Mono", ui-monospace, monospace;
+        font-size: 11px;
+        font-weight: 600;
+        letter-spacing: 0.16em;
+        text-transform: uppercase;
+        color: var(--mute);
+      }
+      h1 { margin: 0 0 12px; font-size: clamp(2rem, 6vw, 3rem); letter-spacing: -0.04em; }
+      p { margin: 0 0 24px; color: var(--mute); line-height: 1.5; }
+      a {
+        display: inline-block;
+        padding: 10px 16px;
+        color: var(--paper);
+        font-weight: 700;
+        text-decoration: none;
+        background: var(--ink);
+        border: 2px solid var(--ink);
+      }
+      a:hover { color: var(--ink); background: transparent; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <p class="kicker">slopifc / examples</p>
+      <h1>This page is not in the build.</h1>
+      <p>The hosted demos live at /viewer/, /converter/, and /bench/.</p>
+      <a href="/">Back to examples</a>
+    </main>
+  </body>
+</html>

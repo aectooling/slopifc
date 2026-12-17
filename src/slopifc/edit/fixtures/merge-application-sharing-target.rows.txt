@@ -1,0 +1,3 @@
+#30=IFCPOSTALADDRESS($,$,$,$,$,$,'London',$,$,$);
+#31=IFCORGANIZATION($,'Publisher',$,$,(#30));
+#32=IFCAPPLICATION(#31,'2024','Authoring tool','PublisherApp');

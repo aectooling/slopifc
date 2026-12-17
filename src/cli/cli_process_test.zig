@@ -1,0 +1,236 @@
+//! Smoke test of the CLI executable's commands and exit statuses, run by
+//! `zig build cli-process-test`.
+const std = @import("std");
+const Io = std.Io;
+
+// A narrow profile gap collapses when represented as f32, so conversion must
+// fail rather than silently emit incomplete geometry.
+const incomplete_geometry =
+    \\ISO-10303-21;
+    \\HEADER;
+    \\FILE_DESCRIPTION((''),'2;1');
+    \\FILE_NAME('t','2026',('a'),('a'),'a','a','');
+    \\FILE_SCHEMA(('IFC4'));
+    \\ENDSEC;
+    \\DATA;
+    \\#1=IFCCARTESIANPOINT((0.,0.,0.));
+    \\#2=IFCAXIS2PLACEMENT3D(#1,$,$);
+    \\#3=IFCDIRECTION((0.,0.,1.));
+    \\#100=IFCCARTESIANPOINT((0.,100000));
+    \\#101=IFCCARTESIANPOINT((100001008.,100000));
+    \\#102=IFCCARTESIANPOINT((100001008.,100016));
+    \\#103=IFCCARTESIANPOINT((0.,100016));
+    \\#104=IFCCARTESIANPOINT((0.,100004));
+    \\#105=IFCCARTESIANPOINT((8.,100004));
+    \\#106=IFCCARTESIANPOINT((100000000.,100000.001));
+    \\#107=IFCCARTESIANPOINT((8.,100001.5));
+    \\#108=IFCCARTESIANPOINT((0.,100001.5));
+    \\#110=IFCPOLYLINE((#100,#101,#102,#103,#104,#105,#106,#107,#108,#100));
+    \\#111=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#110);
+    \\#112=IFCEXTRUDEDAREASOLID(#111,$,#3,16.);
+    \\#113=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#112));
+    \\#114=IFCREPRESENTATIONMAP(#2,#113);
+    \\#115=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#1,1.,$);
+    \\#116=IFCMAPPEDITEM(#114,#115);
+    \\#117=IFCSHAPEREPRESENTATION($,'Body','MappedRepresentation',(#116));
+    \\#118=IFCPRODUCTDEFINITIONSHAPE($,$,(#117));
+    \\#119=IFCCOLUMN('column',$,$,$,$,$,#118,$);
+    \\ENDSEC;
+    \\END-ISO-10303-21;
+;
+
+const duplicate_id =
+    \\ISO-10303-21;
+    \\HEADER;FILE_DESCRIPTION((''),'2;1');
+    \\FILE_NAME('t','2026',('a'),('a'),'a','a','');FILE_SCHEMA(('IFC4'));
+    \\ENDSEC;DATA;
+    \\#1=IFCWALL($,$,$,$,$,$,$,$,$);
+    \\#1=IFCWALL($,$,$,$,$,$,$,$,$);
+    \\ENDSEC;END-ISO-10303-21;
+;
+
+// A wall with an occurrence set, plus specs for the edit commands.
+const edit_model =
+    \\ISO-10303-21;
+    \\HEADER;FILE_DESCRIPTION((''),'2;1');
+    \\FILE_NAME('t','2026',('a'),('a'),'a','a','');FILE_SCHEMA(('IFC4'));
+    \\ENDSEC;DATA;
+    \\#10=IFCWALL('0000000000000000000010',$,'Wall',$,$,$,$,$,$);
+    \\#20=IFCPROPERTYSINGLEVALUE('P',$,IFCLABEL('old'),$);
+    \\#30=IFCPROPERTYSET('0000000000000000000030',$,'Set',$,(#20));
+    \\#40=IFCRELDEFINESBYPROPERTIES('0000000000000000000040',$,$,$,(#10),#30);
+    \\ENDSEC;END-ISO-10303-21;
+;
+const edit_json =
+    \\{"version":1,"operations":[
+    \\{"op":"set_attribute","target":"10","name":"Name","value":{"kind":"string","value":"Edited"}},
+    \\{"op":"set_property","target":10,"set":"Set","property":"P","value":{"kind":"string","value":"new"}}]}
+;
+const edit_csv = "op,expressID,attribute,pset,property,value_kind,value,value_type,scope\n" ++
+    "set_attribute,10,Description,,,string,\"from, csv\",,\n";
+const refused_json =
+    \\{"version":1,"operations":[{"op":"delete","ids":["20"]}]}
+;
+const session_json =
+    \\{"version":1,"operations":[{"op":"set_attribute","target":10,"name":"Name","value":{"kind":"string","value":"S"}},
+    \\{"op":"undo"},{"op":"get_revision"},{"op":"save","path":"session.ifc","as":"r"},{"op":"path_publication_status","receipt":"r"}]}
+;
+const create_json =
+    \\{"version":1,"operations":[
+    \\{"op":"bootstrap","projectName":"P","spatial":{"site":"Site","building":"Building","storey":"Ground"}},
+    \\{"op":"add_storeys","building":"$building","storeys":[{"name":"Upper","elevation":3.5,"as":"upper"}]},
+    \\{"op":"add_swept_solids","profileKinds":[3],"profileParameters":[0,0,0,0],"placements":{"positions":[0,0,0]},
+    \\ "kinds":[0],"directions":[0,0,1],"depthsOrAngles":[2.8],"ringPoints":[0,0,4,0,4,3,0,3],"ringOffsets":[0,4],"profileRingOffsets":[0,1]},
+    \\{"op":"add_products","bodyContext":"$bodyContext","kinds":[8,0],"placements":{"positions":[0,0,0,0,0,0]},
+    \\ "containers":["$upper","$upper"],"items":[35,35],"itemOffsets":[0,1,2],"names":["Room","Wall"]},
+    \\{"op":"set_attribute","target":46,"name":"LongName","value":{"kind":"string","value":"Meeting room"}}]}
+;
+
+pub fn main(init: std.process.Init) !void {
+    const allocator = init.gpa;
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len != 6) return error.InvalidTestArguments;
+    const exe = args[1];
+    const fixture_path = args[2];
+    const merge_target = args[3];
+    const merge_donor = args[4];
+    const wd = args[5];
+
+    // The output directory can survive a restored Zig cache; start empty so
+    // the destination-exists case is not hit early.
+    try Io.Dir.cwd().deleteTree(io, wd);
+    try Io.Dir.cwd().createDirPath(io, wd);
+    const dir = try Io.Dir.cwd().openDir(io, wd, .{});
+    defer dir.close(io);
+    const fixture = try Io.Dir.cwd().readFileAlloc(io, fixture_path, allocator, .unlimited);
+    defer allocator.free(fixture);
+    try dir.writeFile(io, .{ .sub_path = "fixture.ifc", .data = fixture });
+    try dir.writeFile(io, .{ .sub_path = "incomplete.ifc", .data = incomplete_geometry });
+    try dir.writeFile(io, .{ .sub_path = "duplicate.ifc", .data = duplicate_id });
+    try dir.writeFile(io, .{ .sub_path = "edit.ifc", .data = edit_model });
+    try dir.writeFile(io, .{ .sub_path = "edit.json", .data = edit_json });
+    try dir.writeFile(io, .{ .sub_path = "edit.csv", .data = edit_csv });
+    try dir.writeFile(io, .{ .sub_path = "refused.json", .data = refused_json });
+    try dir.writeFile(io, .{ .sub_path = "session.json", .data = session_json });
+    try dir.writeFile(io, .{ .sub_path = "create.json", .data = create_json });
+
+    // Exit statuses: 0 ok, 1 usage, 2 parse, 3 geometry, 4 I/O, 6 schema-invalid,
+    // 8 refused, 9 exists.
+    try check(allocator, io, exe, wd, &.{"version"}, 0, "slopifc", null);
+    try check(allocator, io, exe, wd, &.{ "parse", "fixture.ifc", "--typo" }, 1, null, "unexpected argument '--typo'");
+    try check(allocator, io, exe, wd, &.{ "parse", "missing.ifc" }, 4, null, null);
+    try check(allocator, io, exe, wd, &.{ "parse", "duplicate.ifc" }, 2, null, "parse error: DuplicateId");
+    for ([_][]const u8{ "parse", "step-roundtrip", "schema-entities", "corpus-compare" }) |command|
+        try check(allocator, io, exe, wd, &.{ command, "fixture.ifc" }, 0, null, null);
+    try check(allocator, io, exe, wd, &.{ "schema-check", "--profile", "ifc-instance-v1", "fixture.ifc" }, 6, null, "schema-check: invalid");
+
+    try check(allocator, io, exe, wd, &.{ "convert", "fixture.ifc", "--output", "out.json" }, 0, "wrote: out.json", null);
+    try expectContains(io, allocator, dir, "out.json", "\"entities\"");
+    try check(allocator, io, exe, wd, &.{ "convert", "fixture.ifc", "--output", "out.obj" }, 0, "wrote: out.obj", null);
+    try expectContains(io, allocator, dir, "out.obj", "mtllib out.mtl");
+    try check(allocator, io, exe, wd, &.{ "convert", "incomplete.ifc", "--output", "incomplete.obj" }, 3, null, "IncompleteGeometry");
+
+    const strict = &[_][]const u8{ "--geometry-mode", "strict", "--geometry-report", "report.json" };
+    try dir.writeFile(io, .{ .sub_path = "keep.obj", .data = "old obj" });
+    try dir.writeFile(io, .{ .sub_path = "keep.mtl", .data = "old mtl" });
+    try check(allocator, io, exe, wd, &([_][]const u8{ "convert", "incomplete.ifc", "--output", "keep.obj" } ++ strict.*), 3, null, "IncompleteGeometry");
+    try expectBytes(io, allocator, dir, "keep.obj", "old obj");
+    try expectBytes(io, allocator, dir, "keep.mtl", "old mtl");
+    try expectContains(io, allocator, dir, "report.json", "\"failure\":\"invalid_geometry\"");
+    try dir.createDir(io, "exports", .default_dir);
+    const exports = try dir.openDir(io, "exports", .{ .iterate = true });
+    defer exports.close(io);
+    try check(allocator, io, exe, wd, &([_][]const u8{ "convert", "incomplete.ifc", "--output", "exports/model.obj" } ++ strict.*), 3, null, "IncompleteGeometry");
+    var refused = exports.iterate();
+    try std.testing.expect(try refused.next(io) == null);
+    try check(allocator, io, exe, wd, &([_][]const u8{ "convert", "fixture.ifc", "--output", "exports/model.obj" } ++ strict.*), 0, null, null);
+    try expectContains(io, allocator, exports, "model.obj", "mtllib model.mtl");
+    try expectContains(io, allocator, exports, "model.mtl", "newmtl");
+    var published = exports.iterate();
+    var files: usize = 0;
+    while (try published.next(io) != null) files += 1;
+    try std.testing.expectEqual(2, files);
+    try check(allocator, io, exe, wd, &([_][]const u8{ "convert", "fixture.ifc", "--output", "keep.obj" } ++ strict.*), 0, "wrote: keep.obj", null);
+    try expectContains(io, allocator, dir, "keep.obj", "mtllib keep.mtl");
+    try expectContains(io, allocator, dir, "keep.mtl", "newmtl");
+    try dir.createDir(io, "blocked.mtl", .default_dir);
+    try dir.writeFile(io, .{ .sub_path = "blocked.obj", .data = "old obj" });
+    try check(allocator, io, exe, wd, &([_][]const u8{ "convert", "fixture.ifc", "--output", "blocked.obj" } ++ strict.*), 4, null, "sidecar");
+    try expectBytes(io, allocator, dir, "blocked.obj", "old obj");
+
+    try check(allocator, io, exe, wd, &.{ "merge", merge_target, merge_donor, "--output", "merged.ifc" }, 0, "\"digest_algorithm\":\"blake2s-256\"", null);
+    try check(allocator, io, exe, wd, &.{ "parse", "merged.ifc" }, 0, "IFC4", null);
+    try check(allocator, io, exe, wd, &.{ "merge", merge_target, merge_target, "--dry-run" }, 8, null, "\"kind\":\"duplicate_global_id\"");
+    try check(allocator, io, exe, wd, &.{ "extract", merge_target, "--product", "9007199254740993", "--output", "extracted.ifc" }, 0, "\"digest_algorithm\":\"blake2s-256\"", null);
+    try check(allocator, io, exe, wd, &.{ "strip", merge_donor, "--properties", "--output", "stripped.ifc" }, 0, "\"digest_algorithm\":\"blake2s-256\"", null);
+
+    try check(allocator, io, exe, wd, &.{ "edit", "edit.ifc", "--spec", "edit.json", "--output", "edit.json" }, 1, null, "overwrite the --spec");
+    try check(allocator, io, exe, wd, &.{ "create", "--schema", "IFC4", "--spec", "create.json", "--output", "./create.json" }, 1, null, "overwrite the --spec");
+    try expectBytes(io, allocator, dir, "edit.json", edit_json);
+    try expectBytes(io, allocator, dir, "create.json", create_json);
+    try check(allocator, io, exe, wd, &.{ "edit", "edit.ifc", "--spec", "edit.json", "--output", "edited.ifc" }, 0, "\"publication\":\"installed\"", null);
+    try expectContains(io, allocator, dir, "edited.ifc", "IFCLABEL('new')");
+    try check(allocator, io, exe, wd, &.{ "edit", "edited.ifc", "--spec", "edit.csv", "--dry-run" }, 0, "\"dryRun\":true", null);
+    try check(allocator, io, exe, wd, &.{ "edit", "edit.ifc", "--spec", "refused.json", "--output", "never.ifc" }, 8, null, "entity_referenced");
+    try check(allocator, io, exe, wd, &.{ "edit", "edit.ifc", "--spec", "edit.csv", "--output", "edited.ifc", "--no-replace" }, 9, null, "destination_exists");
+    try check(allocator, io, exe, wd, &.{ "session", "edit.ifc", "--spec", "session.json" }, 0, "\"publication\":\"current\"", null);
+    try check(allocator, io, exe, wd, &.{ "compare", "edit.ifc", "--after-spec", "edit.json", "--value", "to", "10", "2" }, 0, "'Edited'", null);
+    try check(allocator, io, exe, wd, &.{ "create", "--schema", "IFC4", "--spec", "create.json", "--output", "created.ifc" }, 0, "\"bootstrap\"", null);
+    try check(allocator, io, exe, wd, &.{ "parse", "created.ifc" }, 0, "IFC4", null);
+    try expectOccurrences(io, allocator, dir, "created.ifc", "=IFCBUILDINGSTOREY(", 2);
+    try expectContains(io, allocator, dir, "created.ifc", "#46=IFCSPACE(");
+    try expectContains(io, allocator, dir, "created.ifc", "'Meeting room',.ELEMENT.");
+    try expectContains(io, allocator, dir, "created.ifc", "#24,(#46));");
+    try expectContains(io, allocator, dir, "created.ifc", "(#47),#24);");
+}
+
+fn expectBytes(io: Io, allocator: std.mem.Allocator, dir: Io.Dir, name: []const u8, expected: []const u8) !void {
+    const bytes = try dir.readFileAlloc(io, name, allocator, .unlimited);
+    defer allocator.free(bytes);
+    try std.testing.expectEqualStrings(expected, bytes);
+}
+
+fn expectOccurrences(io: Io, allocator: std.mem.Allocator, dir: Io.Dir, name: []const u8, needle: []const u8, expected: usize) !void {
+    const bytes = try dir.readFileAlloc(io, name, allocator, .unlimited);
+    defer allocator.free(bytes);
+    try std.testing.expectEqual(expected, std.mem.count(u8, bytes, needle));
+}
+
+fn expectContains(io: Io, allocator: std.mem.Allocator, dir: Io.Dir, name: []const u8, needle: []const u8) !void {
+    const bytes = try dir.readFileAlloc(io, name, allocator, .unlimited);
+    defer allocator.free(bytes);
+    if (std.mem.indexOf(u8, bytes, needle) == null) {
+        std.debug.print("{s} does not contain {s}\n", .{ name, needle });
+        return error.CommandBoundaryTestFailed;
+    }
+}
+
+fn check(
+    allocator: std.mem.Allocator,
+    io: Io,
+    exe: []const u8,
+    working_directory: []const u8,
+    arguments: []const []const u8,
+    expected_status: u8,
+    stdout_contains: ?[]const u8,
+    stderr_contains: ?[]const u8,
+) !void {
+    const argv = try allocator.alloc([]const u8, arguments.len + 1);
+    defer allocator.free(argv);
+    argv[0] = exe;
+    @memcpy(argv[1..], arguments);
+    const result = try std.process.run(allocator, io, .{ .argv = argv, .cwd = .{ .path = working_directory } });
+    defer allocator.free(result.stdout);
+    defer allocator.free(result.stderr);
+
+    if (result.term != .exited or result.term.exited != expected_status or
+        (stdout_contains != null and std.mem.indexOf(u8, result.stdout, stdout_contains.?) == null) or
+        (stderr_contains != null and std.mem.indexOf(u8, result.stderr, stderr_contains.?) == null))
+    {
+        std.debug.print("CLI case {any} failed: expected exit {d}, got {f}\nstdout: {s}\nstderr: {s}\n", .{
+            arguments, expected_status, result.term, result.stdout, result.stderr,
+        });
+        return error.CommandBoundaryTestFailed;
+    }
+}

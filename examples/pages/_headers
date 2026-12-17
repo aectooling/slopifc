@@ -1,0 +1,32 @@
+/*
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: strict-origin-when-cross-origin
+
+/viewer/assets/*
+  Cache-Control: public, max-age=31536000, immutable
+
+/converter/assets/*
+  Cache-Control: public, max-age=31536000, immutable
+
+/bench/assets/*
+  Cache-Control: public, max-age=31536000, immutable
+
+# Bench WASM binaries are content-hashed under /bench/assets/ so fresh workers
+# reuse immutable browser caches instead of paying a revalidation round-trip.
+/bench/assets/*.wasm
+  Content-Type: application/wasm
+
+# Viewer and converter keep slopifc.wasm at a fixed URL while the JS that loads
+# it is content-hashed. Revalidate it on every load (ETag) so a deploy never
+# pairs new JS with old WASM.
+/viewer/*.wasm
+  Content-Type: application/wasm
+  Cache-Control: no-cache
+
+/converter/*.wasm
+  Content-Type: application/wasm
+  Cache-Control: no-cache
+
+# Deployed commit, read by the deploy workflow; never cache it.
+/version.json
+  Cache-Control: no-store

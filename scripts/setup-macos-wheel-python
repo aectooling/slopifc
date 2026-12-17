@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Select a wheel's actual interpreter architecture, including x64 under Rosetta.
+set -euo pipefail
+version="${1:?Python minor version required}"
+arch="${2:?Python architecture required}"
+case "$version" in 3.10|3.13) ;; *) echo "Unsupported Python version" >&2; exit 1 ;; esac
+case "$arch" in aarch64|x86_64) ;; *) echo "Unsupported Python architecture" >&2; exit 1 ;; esac
+if [[ "$arch" == x86_64 && "$(uname -m)" == arm64 ]]; then
+  sudo /usr/sbin/softwareupdate --install-rosetta --agree-to-license
+fi
+wheel_env="${RUNNER_TEMP:?}/wheel-python-${version}-${arch}"
+if [[ ! -x "$wheel_env/bin/python" ]]; then
+  uv venv --seed --python "cpython-${version}-macos-${arch}-none" "$wheel_env"
+fi
+"$wheel_env/bin/python" - "$arch" <<'PY'
+import platform
+import sys
+expected = "arm64" if sys.argv[1] == "aarch64" else "x86_64"
+assert platform.system() == "Darwin", platform.system()
+assert platform.machine() == expected, (platform.machine(), expected)
+print(f"Wheel interpreter: Python {platform.python_version()}, {platform.machine()}")
+PY
+echo "$wheel_env/bin" >> "${GITHUB_PATH:?}"

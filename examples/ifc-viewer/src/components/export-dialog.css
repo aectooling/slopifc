@@ -1,0 +1,77 @@
+.edit-dialog:has(.export-dialog) { --w-dialog: 640px; }
+.export-dialog { display: grid; gap: 10px; font-size: 12px; }
+.export-dialog h5 { margin: 0 0 6px; font: var(--type-label); text-transform: uppercase; letter-spacing: .06em; }
+.export-meta { display: flex; justify-content: space-between; gap: 10px; margin: 0; font: var(--type-data); overflow-wrap: anywhere; }
+.export-meta strong { font-weight: 400; }
+.export-meta span { white-space: nowrap; }
+/* The dialog's fallback focus target (never a tab stop): keeps keys inside the modal without a ring. */
+.export-meta:focus { outline: none; }
+.export-fieldset { border: 1px solid var(--color-ink); margin: 0; padding: 8px 10px 10px; min-width: 0; }
+.export-fieldset legend, .export-fieldset > summary { padding: 0 4px; font: var(--type-label); text-transform: uppercase; letter-spacing: .06em; }
+.export-fieldset > summary { cursor: pointer; padding: 0; }
+.export-header[open] > summary { margin-bottom: 8px; }
+.export-choices { display: flex; flex-wrap: wrap; gap: 6px 16px; margin: 4px 0 8px; }
+.export-choices label { display: inline-flex; align-items: center; gap: 6px; }
+.export-field { display: grid; gap: 3px; margin: 6px 0; }
+.export-field span { font-weight: 600; }
+.export-field input { width: 100%; }
+.export-check { border: 1px solid var(--color-ink); padding: 8px 10px; min-width: 0; }
+.export-check.stale, .export-check.skipped { border-style: dashed; }
+.export-check.failed { border-left: 3px solid var(--color-fail); }
+.export-status { display: block; font: var(--type-title); }
+.export-check.issues > .export-status, .export-check.incomplete > .export-status { background: var(--color-ink); color: var(--color-paper); padding: 4px 6px; }
+.export-counts { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); margin: 8px 0; border: 1px solid var(--color-ink); }
+.export-counts > div { padding: 5px 6px; border-left: 1px solid var(--color-ink); min-width: 0; }
+.export-counts > div:first-child { border-left: 0; }
+.export-counts dt { font: var(--type-label); text-transform: uppercase; letter-spacing: .06em; color: var(--color-mute); }
+.export-counts dd { margin: 0; font: var(--type-data); }
+.export-reasons { margin: 6px 0; padding-left: 16px; }
+.export-preview { margin-top: 8px; border-top: 1px solid var(--color-rule); padding-top: 6px; }
+.export-preview > summary { cursor: pointer; font-weight: 600; }
+.export-rows { list-style: none; margin: 4px 0; padding: 0; max-height: 220px; overflow: auto; }
+.export-rows li { display: grid; grid-template-columns: minmax(0, auto) minmax(0, 1fr) auto; gap: 2px 8px; padding: 5px 0; border-top: 1px solid var(--color-rule); align-items: baseline; }
+.export-rows li:first-child { border-top: 0; }
+.export-rows .receipt-jump, .export-target { font: var(--type-data); white-space: nowrap; }
+.export-text { overflow-wrap: anywhere; }
+.export-text.truncated { border-bottom: 1px dotted var(--color-ink); }
+.export-rows small { font: var(--type-data); }
+.export-confirm { display: flex; gap: 8px; align-items: flex-start; border: 1px solid var(--color-ink); padding: 8px 10px; font-weight: 600; }
+.export-confirm input { margin-top: 2px; }
+.export-message, .export-reason { margin: 0; padding: 6px 8px; border: 1px dashed var(--color-ink); overflow-wrap: anywhere; }
+.export-actions { justify-content: flex-end; flex-wrap: wrap; }
+.export-progress { display: grid; gap: 8px; border: 1px solid var(--color-ink); padding: 10px; }
+.export-progress progress { width: 100%; height: 2px; appearance: none; border: 0; background: var(--color-paper); }
+.export-progress progress::-webkit-progress-bar { background: var(--color-paper); }
+.export-progress progress::-webkit-progress-value { background: var(--color-ink); }
+.export-progress progress::-moz-progress-bar { background: var(--color-ink); }
+.export-held { border: 1px dashed var(--color-ink); padding: 8px 10px; }
+.export-held p { margin: 4px 0 6px; }
+.export-receipt { display: grid; gap: 8px; }
+.export-receipt > h4 { margin: 0; padding: 6px 8px; border: 1px solid var(--color-ink); font: var(--type-label); text-transform: uppercase; letter-spacing: .06em; }
+.export-receipt.saved > h4 { background: var(--color-ink); color: var(--color-paper); }
+.export-receipt.download-requested > h4, .export-receipt.unacknowledged > h4,
+.export-receipt.cancelled > h4, .export-receipt.superseded > h4 { border-style: dashed; }
+.export-receipt.failed > h4 { border-left: 3px solid var(--color-fail); }
+.export-facts { display: grid; margin: 0; border: 1px solid var(--color-ink); }
+.export-facts > div { display: grid; grid-template-columns: 110px minmax(0, 1fr); gap: 8px; padding: 5px 8px; border-top: 1px solid var(--color-rule); }
+.export-facts > div:first-child { border-top: 0; }
+.export-facts dt { font-weight: 600; }
+.export-facts dd { margin: 0; overflow-wrap: anywhere; font: var(--type-data); }
+@media (max-width: 719px) {
+  .export-counts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .export-counts > div:nth-child(3) { border-left: 0; }
+  .export-counts > div:nth-child(n+3) { border-top: 1px solid var(--color-ink); }
+  .export-facts > div { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+  .export-rows li { grid-template-columns: minmax(0, 1fr) auto; }
+  .export-rows li .export-text { grid-column: 1 / -1; }
+}
+.export-last { margin: 0; padding: 6px 8px; border: 1px solid var(--color-rule); font: var(--type-data); overflow-wrap: anywhere; }
+.export-copied { margin: 0; min-height: 0; font-size: 12px; }
+.export-copied:empty { display: none; }
+
+/* Receipt identities (moved with the change ledger's stylesheet). */
+.receipt-name { display: block; overflow-wrap: anywhere; font-weight: 600; }
+.receipt-digest { word-break: break-all; font-size: 12px; }
+.receipt-digest > span { display: block; overflow-wrap: anywhere; }
+.receipt-jump { border: 0; text-align: left; padding: 3px 0; color: var(--color-ink); background: transparent; text-decoration: underline; cursor: pointer; }
+.receipt-jump:hover { background: var(--color-wash); }

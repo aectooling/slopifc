@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""Run strict eager/lazy differential checks over the pinned certification corpus."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+
+COMMIT = "e6f1c1d80ac216e1c1d6f88d4650f13d8c8277b7"
+ARCHIVE_URL = (
+    "https://github.com/buildingSMART/Certification-datasets/archive/"
+    f"{COMMIT}.tar.gz"
+)
+ARCHIVE_SHA256 = "2ad80433565d5d83c1dd0ab7cae2ad6edc4c8a0d04bfdc9a8f61193eb6e09fb9"
+
+
+def sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def acquire(cache_dir: Path) -> Path:
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    archive = cache_dir / f"certification-datasets-{COMMIT}.tar.gz"
+    if archive.is_file() and sha256(archive) == ARCHIVE_SHA256:
+        return archive
+    archive.unlink(missing_ok=True)
+    temporary = archive.with_suffix(".download")
+    temporary.unlink(missing_ok=True)
+    with urllib.request.urlopen(ARCHIVE_URL, timeout=60) as response, temporary.open("wb") as output:
+        shutil.copyfileobj(response, output)
+    actual = sha256(temporary)
+    if actual != ARCHIVE_SHA256:
+        temporary.unlink(missing_ok=True)
+        raise RuntimeError(f"archive checksum mismatch: {actual}")
+    temporary.replace(archive)
+    return archive
+
+
+def run(binary: Path, source: Path, display_path: str) -> dict[str, object]:
+    completed = subprocess.run(
+        [str(binary), "corpus-compare", str(source)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    decoded: dict[str, object] = {}
+    if completed.returncode == 0:
+        decoded = json.loads(completed.stdout)
+    return {
+        "path": display_path,
+        "size_bytes": source.stat().st_size,
+        "sha256": sha256(source),
+        "status": "passed" if completed.returncode == 0 else "failed",
+        "exit_status": completed.returncode,
+        "schema": decoded.get("schema"),
+        "entity_count": decoded.get("entities"),
+        "eager_lazy_equal": decoded.get("eager_lazy_equal", False),
+        "diagnostic": completed.stderr.strip() or None,
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--binary", type=Path, default=Path("zig-out/bin/zigcconvert"))
+    parser.add_argument("--cache-dir", type=Path, default=Path(tempfile.gettempdir()) / "slopifc-certification-cache")
+    parser.add_argument("--archive", type=Path)
+    parser.add_argument("--output", type=Path, default=Path("bench/results/certification-corpus.json"))
+    args = parser.parse_args()
+
+    binary = args.binary.resolve()
+    if not binary.is_file():
+        parser.error(f"binary not found: {binary}; run `zig build -Doptimize=safe`")
+    archive = args.archive.resolve() if args.archive else acquire(args.cache_dir.resolve())
+    actual_archive_hash = sha256(archive)
+    if actual_archive_hash != ARCHIVE_SHA256:
+        raise RuntimeError(f"archive checksum mismatch: {actual_archive_hash}")
+
+    with tempfile.TemporaryDirectory(prefix="slopifc-certification-") as directory:
+        root = Path(directory)
+        with tarfile.open(archive, "r:gz") as bundle:
+            bundle.extractall(root, filter="data")
+        roots = [path for path in root.iterdir() if path.is_dir()]
+        if len(roots) != 1:
+            raise RuntimeError(f"expected one archive root, found {len(roots)}")
+        dataset_root = roots[0]
+        files = sorted(dataset_root.rglob("*.ifc"), key=lambda path: path.as_posix().lower())
+        if not files:
+            raise RuntimeError("pinned archive contains no .ifc files")
+        rows = [run(binary, path, path.relative_to(dataset_root).as_posix()) for path in files]
+
+    passed = sum(row["status"] == "passed" for row in rows)
+    payload = {
+        "schema_version": 1,
+        "generated_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+        "dataset": {
+            "repository": "buildingSMART/Certification-datasets",
+            "commit": COMMIT,
+            "archive_url": ARCHIVE_URL,
+            "archive_sha256": ARCHIVE_SHA256,
+        },
+        "aggregate": {
+            "files": len(rows),
+            "passed": passed,
+            "failed": len(rows) - passed,
+            "bytes": sum(int(row["size_bytes"]) for row in rows),
+            "entities": sum(int(row["entity_count"] or 0) for row in rows),
+        },
+        "rows": rows,
+    }
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    print(
+        f"certification corpus: {passed}/{len(rows)} passed, "
+        f"{payload['aggregate']['entities']} entities; wrote {args.output}"
+    )
+    return 0 if passed == len(rows) else 1
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except (OSError, RuntimeError, tarfile.TarError) as error:
+        print(f"certification corpus error: {error}", file=sys.stderr)
+        raise SystemExit(2)

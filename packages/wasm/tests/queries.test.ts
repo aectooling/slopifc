@@ -1,0 +1,300 @@
+import { readFileSync } from 'node:fs'
+import { describe, expect, it, vi } from 'vitest'
+
+import { IfcClosedModelError, IfcInvalidArgumentError, IfcStaleRevisionError, createSlopIfc } from '../src/index.js'
+import type { IfcEntitySelection } from '../src/index.js'
+
+const wasmBinary = readFileSync(new URL('../dist/slopifc.wasm', import.meta.url))
+const label = (value: string) => ({ kind: 'typed', name: 'IFCLABEL', value: { kind: 'string', value } }) as const
+
+// File order differs from Express ID order (#5 is last) to exercise id_order.
+const ifc = (records: readonly string[]) => new TextEncoder().encode([
+  'ISO-10303-21;', 'HEADER;', "FILE_DESCRIPTION((''),'2;1');",
+  "FILE_NAME('q.ifc','2026-01-01T00:00:00',(''),(''),'','','');", "FILE_SCHEMA(('IFC4'));", 'ENDSEC;', 'DATA;',
+  ...records, 'ENDSEC;', 'END-ISO-10303-21;', '',
+].join('\n'))
+const source = ifc([
+  "#1=IFCPROJECT('0Yj$4Ad$L9QuMOSyGoOAgE',$,'Proj',$,$,$,$,$,$);",
+  "#10=IFCWALL('2Ab$4Ad$L9QuMOSyGoOAgE',$,'It''s a wall',$,'Caf\\X\\E9',#5,$,'\\X2\\00E9\\X0\\',.SOLIDWALL.);",
+  "#11=IFCSLAB('3Ab$4Ad$L9QuMOSyGoOAgE',$,'Slab \\S\\i',$,$,$,$,$,$);",
+  "#12=IFCWALL('4Ab$4Ad$L9QuMOSyGoOAgE',$,$,'plain description',$,$,$,$,$);",
+  "#20=IFCPROPERTYSINGLEVALUE('P',$,IFCLABEL('t'),$);",
+  '#5=IFCCARTESIANPOINT((1.,2.,3.));',
+])
+
+/** Every access path of a selection must agree on membership and order. */
+function idsOf(selection: IfcEntitySelection) {
+  const ids = Array.from(selection.expressIDs(), BigInt)
+  expect([...selection].map(entity => entity.getExpressID())).toEqual(ids)
+  expect(Array.from({ length: selection.getCount() }, (_, i) => selection.at(i).getExpressID())).toEqual(ids)
+  return ids
+}
+
+/**
+ * A runtime whose models' WASM exports count `base_rows` calls and, while
+ * `inflate` is set, report one more type-selection row than exist (a
+ * truncated scan). Models instantiate on open: call `restore` afterwards.
+ */
+async function instrumentedRuntime() {
+  const probe = { baseRows: 0, inflate: false }
+  const instantiate = WebAssembly.instantiate.bind(WebAssembly) as (module: WebAssembly.Module, imports: WebAssembly.Imports) => Promise<WebAssembly.Instance>
+  const spy = vi.spyOn(WebAssembly, 'instantiate').mockImplementation((async (module: WebAssembly.Module, imports: WebAssembly.Imports) => {
+    const instance = await instantiate(module, imports)
+    const memory = (imports.env as { memory: WebAssembly.Memory }).memory
+    const exports = { ...instance.exports } as Record<string, (...args: number[]) => number>
+    const baseRows = exports.slopifc_wasm_base_rows!
+    const count = exports.slopifc_wasm_type_selection_count!
+    exports.slopifc_wasm_base_rows = (...args) => { probe.baseRows++; return baseRows(...args) }
+    exports.slopifc_wasm_type_selection_count = (...args) => {
+      const status = count(...args)
+      if (probe.inflate && status === 0) {
+        const view = new DataView(memory.buffer)
+        view.setUint32(args[3]!, view.getUint32(args[3]!, true) + 1, true)
+      }
+      return status
+    }
+    return { exports } as unknown as WebAssembly.Instance
+  }) as unknown as typeof WebAssembly.instantiate)
+  return { runtime: await createSlopIfc({ wasmBinary }), probe, restore: () => spy.mockRestore() }
+}
+
+describe('entity queries', () => {
+  it('answers type selections from a lazy JS index, then from WASM once editing', async () => {
+    const runtime = await createSlopIfc({ wasmBinary })
+    const model = await runtime.open(source)
+    try {
+      const entities = model.getEntities()
+      const cases = [
+        ['IfcWall', false, [10n, 12n]],
+        ['IfcBuildingElement', true, [10n, 11n, 12n]],
+        ['IfcRoot', true, [1n, 10n, 11n, 12n]],
+        ['IfcColumn', false, []],
+        ['IfcNotAType', true, []],
+      ] as const
+      for (const [type, includeSubtypes, expected] of cases) {
+        const selection = entities.byType(type, { includeSubtypes })
+        expect(selection.expressIDs()).toBeInstanceOf(Uint32Array)
+        expect(idsOf(selection)).toEqual(expected)
+      }
+      // Each call returns a fresh caller-owned array.
+      const walls = entities.byType('IfcWall')
+      ;(walls.expressIDs() as Uint32Array).fill(0)
+      expect(Array.from(walls.expressIDs() as Uint32Array)).toEqual([10, 12])
+      expect(walls.has(12)).toBe(true)
+      expect(walls.has(11)).toBe(false)
+
+      // Building the index allocates no WASM memory: sealed views stay attached.
+      const prepared = await model.prepare({ render: false, metadata: { entityTypes: ['IfcWall'], attributes: ['Name'] } })
+      const names = prepared.getMetadata()!.column('Name')!
+      expect(idsOf(entities.byType('IfcSlab'))).toEqual([11n])
+      expect(names.kind === 'utf8' && names.get(0)).toBe("It's a wall")
+
+      model.enterEditing()
+      expect(() => walls.expressIDs()).toThrow(IfcStaleRevisionError)
+      const editedWalls = entities.byType('IfcWall')
+      expect(editedWalls.expressIDs()).toBeInstanceOf(Uint32Array)
+      expect(idsOf(editedWalls)).toEqual([10n, 12n])
+      expect(idsOf(entities.byType('IfcPropertySet'))).toEqual([])
+      model.edit.addPropertySet({ products: [10], name: 'Added', properties: [{ name: 'Status', value: label('Checked') }] })
+      expect(() => editedWalls.getCount()).toThrow(IfcStaleRevisionError)
+      expect(idsOf(entities.byType('IfcPropertySet'))).toHaveLength(1)
+      expect(idsOf(entities.byType('IfcRoot', { includeSubtypes: true }))).toHaveLength(6)
+    } finally { model.close() }
+  })
+
+  it('drops the index after an edit while open', async () => {
+    const runtime = await createSlopIfc({ wasmBinary })
+    const model = await runtime.open(source)
+    try {
+      const entities = model.getEntities()
+      const walls = entities.byType('IfcWall')
+      expect(walls.at(1).getExpressID()).toBe(12n)
+      expect(idsOf(entities.byType('IfcPropertySet'))).toEqual([])
+      // A failed commit leaves the model readable, with u32 IDs as Uint32Array.
+      expect(() => model.edit.commit([{ expressID: 999, attribute: 2, value: { kind: 'string', value: 'x' } }])).toThrow()
+      const afterFailure = entities.byType('IfcWall')
+      expect(afterFailure.expressIDs()).toBeInstanceOf(Uint32Array)
+      expect(idsOf(afterFailure)).toEqual([10n, 12n])
+      model.edit.addPropertySet({ products: [12], name: 'Added', properties: [{ name: 'Status', value: label('Checked') }] })
+      expect(() => walls.at(0)).toThrow(IfcStaleRevisionError)
+      const added = entities.byType('IfcPropertySet')
+      expect(added.expressIDs()).toBeInstanceOf(Uint32Array)
+      expect(idsOf(added)).toHaveLength(1)
+      const editedRoots = entities.byType('IfcRoot', { includeSubtypes: true })
+      expect(editedRoots.expressIDs()).toBeInstanceOf(Uint32Array)
+      expect(idsOf(editedRoots)).toHaveLength(6)
+      expect(idsOf(entities.byType('IfcWall'))).toEqual([10n, 12n])
+    } finally { model.close() }
+  })
+
+  it('returns an empty Uint32Array for an empty model', async () => {
+    const runtime = await createSlopIfc({ wasmBinary })
+    const model = await runtime.open(ifc([]))
+    try {
+      const entities = model.getEntities()
+      for (const [type, includeSubtypes] of [['IfcWall', false], ['IfcRoot', true], ['IfcNotAType', false]] as const) {
+        const selection = entities.byType(type, { includeSubtypes })
+        const ids = selection.expressIDs()
+        expect(ids).toBeInstanceOf(Uint32Array)
+        expect(ids).toHaveLength(0)
+        expect(idsOf(selection)).toEqual([])
+      }
+    } finally { model.close() }
+  })
+
+  it('returns u64 Express IDs and finds sparse IDs exactly', async () => {
+    const runtime = await createSlopIfc({ wasmBinary })
+    const model = await runtime.open(ifc([
+      "#3=IFCWALL('2Ab$4Ad$L9QuMOSyGoOAgE',$,'low',$,$,$,$,$,$);",
+      "#18446744073709551615=IFCWALL('3Ab$4Ad$L9QuMOSyGoOAgE',$,'max',$,$,$,$,$,$);",
+      "#5000000000=IFCSLAB('4Ab$4Ad$L9QuMOSyGoOAgE',$,'wide',$,$,$,$,$,$);",
+      "#7=IFCCOLUMN('5Ab$4Ad$L9QuMOSyGoOAgE',$,'narrow',$,$,$,$,$,$);",
+    ]))
+    try {
+      const entities = model.getEntities()
+      const walls = entities.byType('IfcWall')
+      expect(walls.expressIDs()).toBeInstanceOf(BigUint64Array)
+      expect(idsOf(walls)).toEqual([3n, 18446744073709551615n])
+      // Only IDs above u32 need a BigUint64Array, even in a u64-ID file.
+      const columns = entities.byType('IfcColumn')
+      expect(columns.expressIDs()).toBeInstanceOf(Uint32Array)
+      expect(idsOf(columns)).toEqual([7n])
+      expect(idsOf(entities.byType('IfcBuildingElement', { includeSubtypes: true }))).toEqual([3n, 18446744073709551615n, 5000000000n, 7n])
+      expect(entities.get(5000000000n)?.getString('Name')).toBe('wide')
+      expect(entities.get(18446744073709551615n)?.getString('Name')).toBe('max')
+      for (const missing of [0n, 2n, 4n, 4999999999n, 5000000001n, 18446744073709551614n]) {
+        expect(entities.get(missing)).toBeUndefined()
+      }
+    } finally { model.close() }
+  })
+
+  it('reads strings without a value object, matching get()', async () => {
+    const runtime = await createSlopIfc({ wasmBinary })
+    const model = await runtime.open(source)
+    try {
+      const entities = model.getEntities()
+      const wall = entities.get(10)!
+      expect(wall.getString('GlobalId')).toBe('2Ab$4Ad$L9QuMOSyGoOAgE')
+      expect(wall.getString('Name')).toBe("It's a wall")
+      expect(wall.getString('ObjectType')).toBe('Café')
+      expect(wall.getString('Tag')).toBe('é')
+      expect(wall.getString('PredefinedType')).toBe('SOLIDWALL')
+      expect(wall.getString('Description')).toBeUndefined()
+      expect(wall.getString('ObjectPlacement')).toBeUndefined()
+      expect(entities.get(11)!.getString(2)).toBe('Slab é')
+      expect(entities.get(20)!.getString('NominalValue')).toBeUndefined()
+      expect(entities.get(5)!.getString(0)).toBeUndefined()
+      expect(() => wall.getString(9)).toThrow()
+      expect(() => wall.getString('NoSuchAttribute')).toThrow()
+      // Wrappers use no hard-private fields, so proxies (Vue, MobX) work.
+      const proxied = new Proxy(wall, {})
+      expect(proxied.getString('Name')).toBe("It's a wall")
+      expect(proxied.getNumber(0)).toBeUndefined()
+      expect(proxied.getTypeName()).toBe('IFCWALL')
+      const sameAsGet = () => {
+        for (const id of [1, 5, 10, 11, 12, 20]) {
+          const entity = entities.get(id)!
+          for (let index = 0; index < entity.getAttributeCount(); index++) {
+            const value = entity.get(index)
+            expect(entity.getString(index)).toBe(value.kind === 'string' || value.kind === 'enum' ? value.value : undefined)
+          }
+        }
+      }
+      sameAsGet()
+      model.edit.commit([{ expressID: 12, attribute: 2, value: { kind: 'string', value: "Edited 'wall' \\ é" } }])
+      expect(entities.get(12)!.getString('Name')).toBe("Edited 'wall' \\ é")
+      sameAsGet()
+    } finally { model.close() }
+  })
+
+  it('projects several UTF-8 columns in order, with absent and non-ASCII values', async () => {
+    const runtime = await createSlopIfc({ wasmBinary })
+    const model = await runtime.open(source)
+    const prepared = await model.prepare({
+      render: false,
+      metadata: { entityTypes: ['IfcRoot'], includeSubtypes: true, attributes: ['Name', 'GlobalId', 'Description'] },
+    })
+    const table = prepared.getMetadata()!
+    expect(table.columnNames).toEqual(['Name', 'GlobalId', 'Description'])
+    const entities = model.getEntities()
+    for (const column of table.columnNames) {
+      const values = table.column(column)!
+      if (values.kind !== 'utf8') throw new Error(`${column} is not UTF-8`)
+      for (let row = 0; row < table.count; row++) {
+        const entity = entities.get(table.expressIDs[row]!)!
+        expect(values.get(row)).toBe(entity.getString(column))
+        expect(values.present[row]).toBe(entity.getString(column) === undefined ? 0 : 1)
+      }
+    }
+    const names = table.column('Name')!
+    expect(names.kind === 'utf8' && Array.from({ length: table.count }, (_, row) => names.get(row)))
+      .toEqual(['Proj', "It's a wall", 'Slab é', undefined])
+    prepared.dispose()
+    expect(() => names.kind === 'utf8' && names.get(0)).toThrow(IfcClosedModelError)
+  })
+
+  it('counts type selections without building the type index', async () => {
+    const { runtime, probe, restore } = await instrumentedRuntime()
+    const model = await runtime.open(source).finally(restore)
+    try {
+      const entities = model.getEntities()
+      expect(entities.byType('IfcWall').getCount()).toBe(2)
+      expect(entities.byType('IfcRoot', { includeSubtypes: true }).getCount()).toBe(4)
+      expect(entities.byType('IfcNotAType').getCount()).toBe(0)
+      expect(probe.baseRows).toBe(0)
+      expect(idsOf(entities.byType('IfcWall'))).toEqual([10n, 12n])
+      expect(probe.baseRows).toBeGreaterThan(0)
+    } finally { model.close() }
+  })
+
+  it('keeps failing a truncated type selection on retry', async () => {
+    const { runtime, probe, restore } = await instrumentedRuntime()
+    const model = await runtime.open(source).finally(restore)
+    try {
+      const entities = model.getEntities()
+      probe.inflate = true
+      // Indexed rows: fewer than the declared count.
+      const indexed = entities.byType('IfcColumn')
+      probe.inflate = false
+      expect(indexed.getCount()).toBe(1)
+      expect(() => indexed.at(0)).toThrow(IfcInvalidArgumentError)
+      expect(() => indexed.expressIDs()).toThrow(IfcInvalidArgumentError)
+      expect(() => indexed.at(0)).toThrow(IfcInvalidArgumentError)
+
+      // Scanned rows once editing: a retry must not expose row 0.
+      await model.prepare({ render: false, metadata: { entityTypes: ['IfcWall'], attributes: ['Name'] } })
+      model.enterEditing()
+      probe.inflate = true
+      const scanned = entities.byType('IfcColumn')
+      const walls = entities.byType('IfcWall')
+      probe.inflate = false
+      expect(() => scanned.at(0)).toThrow(IfcInvalidArgumentError)
+      expect(() => scanned.at(0)).toThrow(IfcInvalidArgumentError)
+      expect(walls.at(1).getExpressID()).toBe(12n)
+      expect(() => walls.at(2)).toThrow(IfcInvalidArgumentError)
+      expect(() => walls.at(2)).toThrow(IfcInvalidArgumentError)
+      expect(walls.at(0).getExpressID()).toBe(10n)
+    } finally { model.close() }
+  })
+
+  it('reads sparse and dense UTF-8 metadata cells alike', async () => {
+    const runtime = await createSlopIfc({ wasmBinary })
+    const walls = Array.from({ length: 80 }, (_, i) =>
+      `#${100 + i}=IFCWALL('${String(i).padStart(22, '0')}',$,${i === 70 ? "'Caf\\X\\E9'" : i % 9 === 0 ? '$' : `'Wall ${i}'`},$,$,$,$,$,$);`)
+    for (const variant of [walls, walls.map(line => line.replace("'Caf\\X\\E9'", "'Cafe'"))]) {
+      const model = await runtime.open(ifc(variant))
+      try {
+        const prepared = await model.prepare({ render: false, metadata: { entityTypes: ['IfcWall'], attributes: ['Name'] } })
+        const table = prepared.getMetadata()!
+        const names = table.column('Name')!
+        if (names.kind !== 'utf8') throw new Error('Name is not UTF-8')
+        const expected = Array.from({ length: table.count }, (_, row) => model.getEntities().get(table.expressIDs[row]!)!.getString('Name'))
+        // Past 64 reads the whole pool decodes once; every cell still matches.
+        for (let pass = 0; pass < 2; pass++) {
+          expect(Array.from({ length: table.count }, (_, row) => names.get(row))).toEqual(expected)
+        }
+        expect(expected).toContain(variant === walls ? 'Café' : 'Cafe')
+      } finally { model.close() }
+    }
+  })
+})

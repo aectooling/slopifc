@@ -1,0 +1,296 @@
+//! Compare: the fast path equals the full path over random edit scripts.
+//! Platform-neutral (also wasm32-wasi).
+const std = @import("std");
+const t = std.testing;
+const pin = @import("pin.zig");
+const compare = @import("compare.zig");
+const Model = @import("pin_test.zig").Model;
+const ct = @import("compare_test.zig");
+const a = t.allocator;
+
+fn edit(model: *Model, script: []const []const u8) !void {
+    const o = &model.overlay;
+    try o.begin();
+    for (script) |statement| {
+        const hash = std.mem.indexOfScalar(u8, statement, '=').?;
+        const id = try std.fmt.parseInt(u64, statement[1..hash], 10);
+        try model.replace(id, statement);
+    }
+    _ = try o.commit(model.base());
+}
+
+fn insertRows(allocator: std.mem.Allocator, source: []const u8, rows: []const u8) ![]u8 {
+    const at = std.mem.lastIndexOf(u8, source, "ENDSEC;").?;
+    return std.mem.concat(allocator, u8, &.{ source[0..at], rows, source[at..] });
+}
+
+fn replaceOnce(allocator: std.mem.Allocator, source: []const u8, needle: []const u8, with: []const u8) ![]u8 {
+    const at = std.mem.indexOf(u8, source, needle).?;
+    return std.mem.concat(allocator, u8, &.{ source[0..at], with, source[at + needle.len ..] });
+}
+
+/// Run both paths over one pair of pinned views; require equal content.
+fn expectParity(base: *pin.Snapshot, head: *pin.Snapshot, request: compare.Request) !*compare.Result {
+    var pair = try ct.Pair.initSnapshots(base, head);
+    defer pair.deinit();
+    var fast_request = request;
+    fast_request.fast_path = .auto;
+    const fast = try pair.runWithCensus(fast_request);
+    errdefer fast.destroy();
+    var full_request = request;
+    full_request.fast_path = .off;
+    const full = try pair.run(full_request);
+    defer full.destroy();
+    try t.expect(full.execution.fast_path_eligible);
+    // The descent made the same decisions: the same visits and leaves.
+    try t.expectEqual(full.execution.descent_visits, fast.execution.descent_visits);
+    try t.expectEqual(full.execution.verified_coordinates, fast.execution.verified_coordinates);
+    const x = try ct.content(a, fast, 3);
+    defer a.free(x);
+    const y = try ct.content(a, full, 3);
+    defer a.free(y);
+    try t.expectEqualStrings(y, x);
+    return fast;
+}
+
+/// Rows the parity controls add to the golden fixture: equal-content
+/// materials and enumerations, an enumerated property and a second body item.
+const extra_rows =
+    \\#64=IFCPROPERTYENUMERATION('Colours',(IFCLABEL('Red'),IFCLABEL('Blue')),$);
+    \\#65=IFCPROPERTYENUMERATION('Colours',(IFCLABEL('Red'),IFCLABEL('Blue')),$);
+    \\#66=IFCPROPERTYENUMERATEDVALUE('Colour',$,(IFCLABEL('Red')),#64);
+    \\#67=IFCPROPERTYSET('0Cmp000000000000000067',#2,'Pset_Colour',$,(#66));
+    \\#68=IFCRELDEFINESBYPROPERTIES('0Cmp000000000000000068',#2,$,$,(#110,#130),#67);
+    \\#70=IFCMATERIAL('Concrete',$,$);
+    \\#71=IFCMATERIAL('Concrete',$,$);
+    \\#74=IFCMATERIAL('Brick',$,$);
+    \\#72=IFCRELASSOCIATESMATERIAL('0Cmp000000000000000072',#2,$,$,(#110),#70);
+    \\#73=IFCRELASSOCIATESMATERIAL('0Cmp000000000000000073',#2,$,$,(#120),#71);
+    \\#118=IFCEXTRUDEDAREASOLID(#117,#21,#23,1.);
+    \\
+;
+
+fn paritySource() ![]u8 {
+    const plain = try ct.Fixture.source(a, .{});
+    defer a.free(plain);
+    const rows = try insertRows(a, plain, extra_rows);
+    defer a.free(rows);
+    return replaceOnce(a, rows, "#115=IFCSHAPEREPRESENTATION(#20,'Body','SweptSolid',(#116));", "#115=IFCSHAPEREPRESENTATION(#20,'Body','SweptSolid',(#116,#118));");
+}
+
+/// Deterministic random edit scripts over the parity fixture.
+const Script = struct {
+    model: *Model,
+    random: std.Random,
+    mat72: u64 = 70,
+    mat73: u64 = 71,
+    enum66: u64 = 64,
+    items: [2]u64 = .{ 116, 118 },
+    items_len: usize = 2,
+    contained: [3]u64 = .{ 110, 120, 130 },
+    contained_len: usize = 3,
+    xdim: []const u8 = "4.",
+    name: []const u8 = "Wall 1",
+    point: u64 = 114,
+    pset_swapped: bool = false,
+    fire: []const u8 = "EI60",
+    profile126: u64 = 127,
+    colour: []const u8 = "Red",
+    owner: u64 = 2,
+
+    fn fresh(self: *Script, comptime format: []const u8, args: anytype) !u64 {
+        const o = &self.model.overlay;
+        const id = try o.reserveIds(self.model.base(), 1);
+        var buffer: [256]u8 = undefined;
+        var line: std.Io.Writer = .fixed(&buffer);
+        try line.print("#{d}=", .{id});
+        try line.print(format, args);
+        _ = try o.create(self.model.base(), line.buffered());
+        return id;
+    }
+
+    fn put(self: *Script, comptime format: []const u8, args: anytype) !void {
+        var buffer: [256]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buffer, format, args);
+        const hash = std.mem.indexOfScalar(u8, text, '=').?;
+        try self.model.replace(try std.fmt.parseInt(u64, text[1..hash], 10), text);
+    }
+
+    fn pick(self: *Script, comptime T: type, options: []const T) T {
+        return options[self.random.uintLessThan(usize, options.len)];
+    }
+
+    fn material(self: *Script) !u64 {
+        return switch (self.random.uintLessThan(u8, 5)) {
+            0 => 70,
+            1 => 71,
+            2 => 74,
+            3 => self.fresh("IFCMATERIAL('Concrete',$,$);", .{}),
+            else => self.fresh("IFCMATERIAL('Brick',$,$);", .{}),
+        };
+    }
+
+    fn solid(self: *Script) !u64 {
+        return switch (self.random.uintLessThan(u8, 6)) {
+            0 => 116,
+            1 => 118,
+            2 => self.fresh("IFCEXTRUDEDAREASOLID(#117,#21,#23,3.);", .{}),
+            3 => self.fresh("IFCEXTRUDEDAREASOLID(#117,#21,#23,1.);", .{}),
+            4 => self.fresh("IFCEXTRUDEDAREASOLID(#127,#21,#23,3.);", .{}),
+            else => self.fresh("IFCEXTRUDEDAREASOLID(#117,#21,#23,2.);", .{}),
+        };
+    }
+
+    fn step(self: *Script) !void {
+        switch (self.random.uintLessThan(u8, 15)) {
+            0 => {
+                self.mat72 = try self.material();
+                try self.put("#72=IFCRELASSOCIATESMATERIAL('0Cmp000000000000000072',#2,$,$,(#110),#{d});", .{self.mat72});
+            },
+            1 => {
+                self.mat73 = try self.material();
+                try self.put("#73=IFCRELASSOCIATESMATERIAL('0Cmp000000000000000073',#2,$,$,(#120),#{d});", .{self.mat73});
+            },
+            2 => {
+                self.enum66 = switch (self.random.uintLessThan(u8, 4)) {
+                    0 => 64,
+                    1 => 65,
+                    2 => try self.fresh("IFCPROPERTYENUMERATION('Colours',(IFCLABEL('Red'),IFCLABEL('Blue')),$);", .{}),
+                    else => try self.fresh("IFCPROPERTYENUMERATION('Colours',(IFCLABEL('Red'),IFCLABEL('Green')),$);", .{}),
+                };
+                try self.put("#66=IFCPROPERTYENUMERATEDVALUE('Colour',$,(IFCLABEL('{s}')),#{d});", .{ self.colour, self.enum66 });
+            },
+            3 => {
+                self.items_len = if (self.random.uintLessThan(u8, 5) == 0) 1 else 2;
+                for (self.items[0..self.items_len]) |*item| item.* = try self.solid();
+                if (self.items_len == 1) {
+                    try self.put("#115=IFCSHAPEREPRESENTATION(#20,'Body','SweptSolid',(#{d}));", .{self.items[0]});
+                } else try self.put("#115=IFCSHAPEREPRESENTATION(#20,'Body','SweptSolid',(#{d},#{d}));", .{ self.items[0], self.items[1] });
+            },
+            4 => {
+                self.random.shuffle(u64, &self.contained);
+                self.contained_len = 2 + self.random.uintLessThan(usize, 2);
+                var buffer: [64]u8 = undefined;
+                var list: std.Io.Writer = .fixed(&buffer);
+                for (self.contained[0..self.contained_len], 0..) |id, i| try list.print("{s}#{d}", .{ if (i == 0) "" else ",", id });
+                try self.put("#50=IFCRELCONTAINEDINSPATIALSTRUCTURE('0Cmp000000000000000050',#2,$,$,({s}),#40);", .{list.buffered()});
+            },
+            5 => {
+                self.xdim = self.pick([]const u8, &.{ "4.", "4.0", "0.4E1", "5.", "4.000001" });
+                try self.put("#117=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,{s},0.3);", .{self.xdim});
+            },
+            6 => {
+                self.name = self.pick([]const u8, &.{ "Wall 1", "Renamed", "Wall #1" });
+                try self.put("#110=IFCWALL('0Cmp000000000000000110',#{d},'{s}',$,$,#111,#112,$,$);", .{ self.owner, self.name });
+            },
+            7 => {
+                self.point = switch (self.random.uintLessThan(u8, 3)) {
+                    0 => 114,
+                    1 => try self.fresh("IFCCARTESIANPOINT((1.,0.,0.));", .{}),
+                    else => try self.fresh("IFCCARTESIANPOINT((1.5,0.,0.));", .{}),
+                };
+                try self.put("#113=IFCAXIS2PLACEMENT3D(#{d},$,$);", .{self.point});
+            },
+            8 => {
+                self.pset_swapped = !self.pset_swapped;
+                if (self.pset_swapped) {
+                    try self.put("#60=IFCPROPERTYSET('0Cmp000000000000000060',#2,'Pset_WallCommon',$,(#62,#61));", .{});
+                } else try self.put("#60=IFCPROPERTYSET('0Cmp000000000000000060',#2,'Pset_WallCommon',$,(#61,#62));", .{});
+            },
+            9 => {
+                self.fire = self.pick([]const u8, &.{ "EI60", "EI90" });
+                try self.put("#61=IFCPROPERTYSINGLEVALUE('FireRating',$,IFCLABEL('{s}'),$);", .{self.fire});
+            },
+            10 => {
+                self.profile126 = self.pick(u64, &.{ 117, 127 });
+                try self.put("#126=IFCEXTRUDEDAREASOLID(#{d},#21,#23,3.);", .{self.profile126});
+            },
+            11 => {
+                // Wall 3's key: valid, missing, or shared with the twins.
+                switch (self.random.uintLessThan(u8, 3)) {
+                    0 => try self.put("#130=IFCWALL('0Cmp000000000000000130',#2,'Wall 3',$,$,#131,#132,$,$);", .{}),
+                    1 => try self.put("#130=IFCWALL($,#2,'Wall 3',$,$,#131,#132,$,$);", .{}),
+                    else => try self.put("#130=IFCWALL('0Cmp000000000000000077',#2,'Wall 3',$,$,#131,#132,$,$);", .{}),
+                }
+            },
+            12 => {
+                // Re-point wall 2's placement at an equal or a moved copy.
+                const point = switch (self.random.uintLessThan(u8, 3)) {
+                    0 => 124,
+                    1 => try self.fresh("IFCCARTESIANPOINT((2.,0.,0.));", .{}),
+                    else => try self.fresh("IFCCARTESIANPOINT((2.,1.,0.));", .{}),
+                };
+                try self.put("#123=IFCAXIS2PLACEMENT3D(#{d},$,$);", .{point});
+            },
+            13 => {
+                // Wall 1's owner history: the shared one, an equal copy or a later one.
+                self.owner = switch (self.random.uintLessThan(u8, 3)) {
+                    0 => 2,
+                    1 => try self.fresh("IFCOWNERHISTORY(#3,#4,$,.ADDED.,$,$,$,1700000000);", .{}),
+                    else => try self.fresh("IFCOWNERHISTORY(#3,#4,$,.MODIFIED.,$,$,$,1800000000);", .{}),
+                };
+                try self.put("#110=IFCWALL('0Cmp000000000000000110',#{d},'{s}',$,$,#111,#112,$,$);", .{ self.owner, self.name });
+            },
+            else => {
+                // A touched row whose text is unchanged.
+                try self.put("#116=IFCEXTRUDEDAREASOLID(#117,#21,#23,3.);", .{});
+            },
+        }
+    }
+};
+
+/// Untouched incomplete evidence in the base store: a GlobalId-less wall and
+/// duplicated twins with relationships to them, a dangling material, and a
+/// dangling item inside wall 3's representation. The walk must seed them.
+const incomplete_rows =
+    \\#140=IFCWALL($,#2,'Loose',$,$,$,$,$,$);
+    \\#75=IFCRELASSOCIATESMATERIAL('0Cmp000000000000000075',#2,$,$,(#140),#74);
+    \\#76=IFCRELASSOCIATESMATERIAL('0Cmp000000000000000076',#2,$,$,(#120),#9999);
+    \\#77=IFCWALL('0Cmp000000000000000077',#2,'Twin',$,$,$,$,$,$);
+    \\#78=IFCWALL('0Cmp000000000000000077',#2,'Twin 2',$,$,$,$,$,$);
+    \\#79=IFCRELCONTAINEDINSPATIALSTRUCTURE('0Cmp000000000000000079',#2,$,$,(#77),#40);
+    \\#119=IFCSHAPEREPRESENTATION(#20,'Axis','Curve2D',(#9997));
+    \\
+;
+
+fn randomSource() ![]u8 {
+    const plain = try paritySource();
+    defer a.free(plain);
+    const rows = try insertRows(a, plain, incomplete_rows);
+    defer a.free(rows);
+    return replaceOnce(a, rows, "#132=IFCPRODUCTDEFINITIONSHAPE($,$,(#135));", "#132=IFCPRODUCTDEFINITIONSHAPE($,$,(#135,#119));");
+}
+
+test "compare review: fast path equals the full path over random edit scripts" {
+    var categories = compare.types.defaultCategories(.semantic);
+    categories.insert(.provenance);
+    for ([_]u64{ 1, 2, 3, 4, 5, 6, 7, 8 }) |seed| {
+        const bytes = try if (seed % 2 == 0) randomSource() else paritySource();
+        defer a.free(bytes);
+        const model = try Model.open(a, bytes, 100 + seed);
+        defer model.deinit();
+        var prng: std.Random.DefaultPrng = .init(seed);
+        var script: Script = .{ .model = model, .random = prng.random() };
+        // The base revision and the previous one stay pinned.
+        const base = try model.acquire();
+        defer base.releaseLocked();
+        var previous = try model.acquire();
+        defer previous.releaseLocked();
+        for (0..12) |_| {
+            try model.overlay.begin();
+            const steps = 1 + prng.random().uintLessThan(usize, 3);
+            for (0..steps) |_| try script.step();
+            _ = try model.overlay.commit(model.base());
+            const head = try model.acquire();
+            defer {
+                previous.releaseLocked();
+                previous = head;
+            }
+            for ([_]*pin.Snapshot{ base, previous }, 0..) |earlier, k| {
+                const request: compare.Request = if (k == 0) .{} else .{ .categories = categories };
+                const fast = try expectParity(earlier, head, request);
+                defer fast.destroy();
+            }
+        }
+    }
+}

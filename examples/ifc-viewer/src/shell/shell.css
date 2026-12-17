@@ -1,0 +1,414 @@
+/* The Frame shell (spec sections 4 and 6), ported from the approved mock's style.css.
+   Z-order (spec 4.5): canvas 0, scene labels 10, view strip 20, toolbar, context bar and
+   cube 30, status 35, sheets 40, title block 45, popovers 60, drop 70, dialogs 80/90. */
+
+.frame { position: fixed; inset: 0; overflow: hidden; background: var(--color-canvas); }
+.frame-canvas { position: absolute; inset: 0; z-index: 0; isolation: isolate; overflow: hidden; }
+.frame-canvas > canvas { touch-action: none; }
+.frame-canvas:focus { outline: none; }
+
+.sq { display: inline-block; width: 6px; height: 6px; flex: none; }
+.sq.ink { background: var(--color-ink); }
+.sq.sel { background: var(--color-select); }
+.mute { color: var(--color-mute); }
+.ell { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cnt { display: inline-flex; align-items: center; justify-content: center; height: 16px; min-width: 16px; padding: 0 4px; flex: none; font: var(--type-label); text-transform: uppercase; }
+.cnt.att { background: var(--color-ink); color: var(--color-paper); }
+
+/* ---------- title block ---------- */
+.top-edge { position: absolute; left: 0; right: var(--top-edge-right, 0px); top: 0; z-index: 45; display: flex; align-items: flex-start; pointer-events: none; }
+.top-edge > * { pointer-events: auto; }
+.title-block { position: relative; display: flex; flex: none; min-width: var(--w-nav); height: var(--h-bar); background: var(--color-paper); border-right: 1px solid var(--color-ink); border-bottom: 1px solid var(--color-ink); }
+.title-block button { cursor: default; }
+.tb-find { display: flex; align-items: center; justify-content: center; width: 32px; height: 31px; flex: none; background: var(--color-ink); color: var(--color-paper); }
+.tb-find:hover { background: var(--color-soft); }
+.tb-name { display: flex; flex: 1 0 auto; align-items: center; gap: 6px; height: 31px; padding: 0 8px 0 12px; font: var(--type-strong); text-align: left; }
+.tb-name:hover, .tb-name[aria-expanded="true"] { background: var(--color-wash); }
+.tb-name .plus { flex: none; color: var(--color-mute); font-weight: 400; }
+.tb-tab { display: flex; align-items: center; gap: 6px; height: 31px; padding: 0 12px; flex: none; border-left: 1px solid var(--color-rule); font: var(--type-strong); }
+.tb-tab:hover { background: var(--color-wash); }
+.tb-tab[aria-expanded="true"] { background: var(--color-ink); color: var(--color-paper); border-left-color: var(--color-ink); }
+.tb-tab[aria-expanded="true"] .cnt.att { background: var(--color-paper); color: var(--color-ink); }
+.tb-tab:disabled { color: var(--color-faint); }
+.tb-tab:disabled:hover { background: none; }
+.sheet:focus-visible, .title-block :focus-visible, .toolbar :focus-visible, .ctx :focus-visible, .view-strip :focus-visible, .status-block :focus-visible, .sheet-head :focus-visible, .menu :focus-visible, .vpop :focus-visible { outline: 2px solid var(--color-ink); outline-offset: -2px; }
+
+/* ---------- sheets ---------- */
+.sheet { position: absolute; z-index: 40; display: flex; flex-direction: column; min-height: 0; background: var(--color-paper); }
+.sheet[hidden] { display: none; }
+.sheet-nav { left: 0; top: var(--h-bar); bottom: 0; width: var(--w-nav); border-right: 1px solid var(--color-ink); }
+.sheet-insp { right: 0; top: 0; bottom: 0; width: var(--w-inspector); border-left: 1px solid var(--color-ink); }
+.frame.narrow .sheet-nav, .frame.narrow .sheet-insp { width: 320px; }
+.sheet-scroll { flex: 1 1 auto; min-height: 0; overflow-x: hidden; overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--color-line) transparent; }
+.sheet-ctl { display: flex; align-items: center; gap: 8px; height: var(--h-bar); flex: none; padding: 0 12px; border-bottom: 1px solid var(--color-rule); white-space: nowrap; }
+.sheet-ctl .back { display: inline-flex; align-items: center; gap: 2px; margin-left: -6px; padding: 0 6px 0 2px; height: 28px; font: var(--type-body); }
+.sheet-ctl .back:hover { background: var(--color-wash); }
+.sheet-ctl .title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; font: var(--type-strong); }
+.sheet-ctl .quiet { height: 28px; padding: 0 8px; font: var(--type-strong); }
+.sheet-ctl .quiet:hover, .sheet-x:hover { background: var(--color-wash); }
+.sheet-x { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; flex: none; color: var(--color-soft); }
+
+/* Check tab, list. */
+.check-row { position: relative; display: block; width: 100%; height: 44px; padding: 5px 12px 0; border-bottom: 1px solid var(--color-rule); text-align: left; }
+.check-row:hover { background: var(--color-wash); }
+.check-row .l1 { display: flex; align-items: center; gap: 8px; height: 18px; font: var(--type-strong); }
+.check-row .l1 .cnt { margin-left: auto; }
+.check-row .l2 { padding-left: 14px; overflow: hidden; color: var(--color-mute); font: var(--type-data); text-overflow: ellipsis; white-space: nowrap; }
+.sheet-empty { padding: 24px 12px; color: var(--color-mute); }
+.sheet-empty strong { display: block; margin-bottom: 4px; color: var(--color-ink); font: var(--type-strong); }
+.sheet-empty .edit-button { margin-top: 12px; }
+
+/* ---------- model tree (spec 3.4) ---------- */
+.seg.sm { display: inline-flex; height: 24px; flex: none; border: 1px solid var(--color-ink); }
+.seg.sm > button { display: flex; align-items: center; padding: 0 10px; border-left: 1px solid var(--color-ink); font: var(--type-strong); white-space: nowrap; }
+.seg.sm > button:first-child { border-left: 0; }
+.seg.sm > button:hover { background: var(--color-wash); }
+.seg.sm > button[aria-pressed="true"] { background: var(--color-ink); color: var(--color-paper); }
+.tree-ctl .find { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1 1 auto; max-width: 180px; height: 24px; margin-left: auto; padding: 0 8px; border: 1px solid var(--color-line); color: var(--color-mute); }
+.tree-ctl .find:hover { border-color: var(--color-mute); }
+.tree-ctl .find:focus-within { border-color: var(--color-ink); box-shadow: inset 0 0 0 1px var(--color-ink); }
+.tree-ctl .find input { width: 100%; min-width: 0; height: 100%; border: 0; outline: 0; background: none; color: var(--color-ink); font: var(--type-body); }
+.tree-ctl .find input::placeholder { color: var(--color-faint); }
+/* Rows are controls: a Shift-click range selects rows, not their text (#536). */
+.tree { position: relative; user-select: none; }
+.tree .row { position: absolute; left: 0; right: 0; display: flex; align-items: center; height: 28px; padding-right: 8px; white-space: nowrap; cursor: default; }
+.tree .row:hover { background: var(--color-wash); }
+.tree .row:focus-visible { outline: 2px solid var(--color-ink); outline-offset: -2px; }
+.tree .row .chev { display: inline-flex; width: 12px; height: 12px; flex: none; margin-right: 4px; color: var(--color-soft); }
+.tree .row .mk { width: 6px; height: 6px; flex: none; margin-right: 8px; }
+.tree .row .mk.fail { background: var(--color-fail); }
+.tree .row .dot { width: 6px; height: 6px; flex: none; margin-right: 8px; background: var(--color-ink); }
+.tree .row .swatch { width: 10px; height: 10px; flex: none; margin-right: 6px; border: 1px solid var(--color-ink); }
+.tree .row .nm { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.tree .row .el, .tree .row .fig { font: var(--type-data); color: var(--color-mute); }
+.tree .row .el { margin-left: 6px; }
+.tree .row .fig { flex: none; margin-left: 8px; }
+.tree .row .acts { display: none; flex: none; margin-left: 4px; }
+.tree .row:hover .acts, .tree .row:focus-within .acts, .tree .row .acts.keep { display: flex; }
+.tree .row:hover .fig.hideonhover, .tree .row:focus-within .fig.hideonhover { display: none; }
+.tree .row .acts .ib { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; color: var(--color-soft); }
+.tree .row .acts .ib:hover, .tree .row .acts .cut:hover { background: var(--color-wash); color: var(--color-ink); }
+.tree .row .acts .ib:disabled { color: var(--color-faint); background: none; }
+.tree .row .acts .ib.on, .tree .row .acts .cut.on { background: var(--color-ink); color: var(--color-paper); }
+.tree .row .acts .cut { height: 24px; padding: 0 6px; font: var(--type-body); color: var(--color-soft); }
+.tree .row.sel { background: var(--color-wash); }
+.tree .row.sel::before, .tree .row.part::before { content: ''; position: absolute; left: 0; top: 0; bottom: 0; width: 3px; background: var(--color-select); }
+.tree .row.part::before { background: var(--color-line); }
+.tree .row.hid .nm { color: var(--color-faint); text-decoration: line-through; }
+.tree .row.root.on .nm, .tree .row.storey .nm { font: var(--type-strong); }
+.tree .row.more .nm { color: var(--color-mute); }
+.tree-empty { padding: 12px; color: var(--color-mute); }
+
+/* ---------- toolbar ---------- */
+/* ---------- bottom edge (A3) ----------
+   One flow, nothing overlaps: a stack row (a status block or view strip whose
+   side cell is too narrow), then view strip | context bar on toolbar | status. */
+.bottom-edge { position: absolute; bottom: 0; z-index: 30; display: flex; flex-direction: column; pointer-events: none; }
+.edge-stack { display: flex; flex-direction: column; align-items: center; min-width: 0; }
+.edge-stack .view-strip { align-self: flex-start; border-top: 1px solid var(--color-ink); }
+.edge-stack .status-block { max-width: min(420px, calc(100% - 24px)); border-right: 1px solid var(--color-ink); }
+.edge-row { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: end; }
+.edge-cell { display: flex; align-items: flex-end; min-width: 0; }
+.edge-cell.end { justify-content: flex-end; }
+.edge-bar { display: flex; flex-direction: column; align-items: center; min-width: 0; }
+.bottom-edge .toolbar, .bottom-edge .ctx, .bottom-edge .view-strip, .bottom-edge .status-block { pointer-events: auto; }
+
+.toolbar { position: relative; display: flex; height: var(--h-bar); background: var(--color-paper); border: 1px solid var(--color-ink); border-bottom: 0; }
+.toolbar button { cursor: default; }
+.tool { display: flex; align-items: center; justify-content: center; gap: 6px; min-width: 32px; height: 31px; color: var(--color-soft); }
+.tool:hover { background: var(--color-wash); color: var(--color-ink); }
+.tool[aria-pressed="true"] { padding: 0 12px; background: var(--color-ink); color: var(--color-paper); font: var(--type-strong); }
+.tool.menu-trigger { gap: 2px; padding: 0 4px 0 8px; }
+.tool[aria-expanded="true"] { background: var(--color-wash); color: var(--color-ink); }
+.tool:disabled { color: var(--color-faint); }
+.tool:disabled:hover { background: none; }
+.toolbar .div { width: 1px; flex: none; background: var(--color-ink); }
+
+/* ---------- context bar ---------- */
+/* It sits on the toolbar and shares its top rule. */
+.ctx { position: relative; z-index: 1; display: flex; height: var(--h-bar); margin-bottom: -1px; overflow: hidden; background: var(--color-paper); border: 1px solid var(--color-ink); white-space: nowrap; }
+.ctx > .c { display: flex; align-items: center; gap: 8px; height: 30px; flex: none; padding: 0 12px; border-left: 1px solid var(--color-rule); }
+.ctx > .c:first-child { border-left: 0; }
+.ctx > button.c { font: var(--type-strong); cursor: default; }
+.ctx > button.c:hover { background: var(--color-wash); }
+.ctx > button.c:disabled { color: var(--color-faint); }
+.ctx > button.c:disabled:hover { background: none; }
+.ctx > .c.fill { flex: 0 1 auto; min-width: 120px; overflow: hidden; }
+.ctx[data-fit="2"] > .c.fill { min-width: 0; }
+.ctx > .c.esc { color: var(--color-mute); font: var(--type-data); }
+.ctx .lbl { color: var(--color-ink); font: var(--type-label); letter-spacing: .06em; text-transform: uppercase; }
+.ctx .seg { display: inline-flex; height: 24px; border: 1px solid var(--color-ink); }
+.ctx .seg > button { display: flex; align-items: center; padding: 0 10px; border-left: 1px solid var(--color-ink); font: var(--type-strong); }
+.ctx .seg > button:first-child { border-left: 0; }
+.ctx .seg > button:hover { background: var(--color-wash); }
+.ctx .seg > button[aria-pressed="true"] { background: var(--color-ink); color: var(--color-paper); }
+.ctx .data { font: var(--type-data); font-variant-numeric: tabular-nums; }
+.ctx .strong { font: var(--type-strong); }
+.ctx > label.c { font: var(--type-body); }
+.ctx .inp { height: 24px; min-height: 0; padding: 0 6px; }
+.ctx .inp.num { width: 56px; }
+.ctx .inp.sel { width: auto; max-width: 160px; padding-right: 24px; }
+.ctx .typed { display: inline-flex; align-items: center; justify-content: flex-end; height: 24px; min-width: 56px; padding: 0 6px; border: 1px solid var(--color-ink); box-shadow: inset 0 0 0 1px var(--color-ink); font: var(--type-data); }
+.ctx .caret { display: inline-block; width: 1px; height: 13px; margin-left: 1px; background: var(--color-ink); animation: caret-blink 1s steps(1) infinite; }
+@keyframes caret-blink { 50% { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .ctx .caret { animation: none; } }
+.ctx > .readout:empty { display: none; }
+.ctx > .sel-cell { gap: 8px; text-align: left; font: var(--type-body); }
+.ctx > .sel-cell .ell { flex: 0 1 auto; }
+/* ⋯ stays at the bar's right edge even when the cells before it overflow (A2). */
+.ctx > .more { position: sticky; right: 0; padding: 0; background: var(--color-paper); }
+.ctx > .more .ib { display: flex; align-items: center; justify-content: center; width: 30px; height: 30px; color: var(--color-ink); }
+.ctx > .more .ib:hover, .ctx > .more .ib[aria-expanded="true"] { background: var(--color-wash); }
+/* The ⋯ popover and the Build menu open upward over the context bar. */
+.pop.settings-pop { position: fixed; z-index: 60; transform: translate(calc(-100% + 30px), calc(-100% - 1px)); display: flex; flex-direction: column; gap: 8px; min-width: 240px; max-height: 60vh; overflow-y: auto; padding: 10px 12px 12px; white-space: normal; }
+.settings-pop .toggles, .settings-pop .fields { display: grid; grid-template-columns: 1fr; gap: 6px; }
+.settings-pop .toggles > .c { display: flex; align-items: center; gap: 8px; }
+.settings-pop .fields label { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.settings-pop .fields input { width: 96px; height: 24px; }
+.build-menu { left: -1px; bottom: 100%; }
+
+/* ---------- view strip ---------- */
+.view-strip { display: flex; flex: none; height: var(--h-strip); background: var(--color-paper); border-top: 1px solid var(--color-ink); border-right: 1px solid var(--color-ink); }
+.view-strip { position: relative; }
+.view-strip .chip { display: flex; align-items: stretch; flex: none; height: 23px; border-right: 1px solid var(--color-ink); }
+.view-strip .chip .l { display: flex; align-items: center; gap: 6px; padding: 0 8px; white-space: nowrap; }
+.view-strip .chip .l:disabled { color: inherit; }
+.view-strip .chip .l:not(:disabled):hover, .view-strip .chip .x:hover, .view-strip .reset:hover { background: var(--color-wash); }
+.view-strip .chip .v { font: var(--type-data); }
+.view-strip .chip .x { display: flex; align-items: center; justify-content: center; width: 22px; border-left: 1px solid var(--color-rule); color: var(--color-soft); }
+.view-strip .reset { display: flex; align-items: center; height: 23px; padding: 0 8px; font: var(--type-strong); white-space: nowrap; }
+.vs-measure { position: absolute; left: 0; top: 0; display: flex; width: max-content; visibility: hidden; pointer-events: none; }
+.view-strip-pop { left: -1px; bottom: 100%; display: flex; flex-direction: column; min-width: 180px; }
+.view-strip-pop .chip { justify-content: space-between; border-right: 0; border-bottom: 1px solid var(--color-rule); height: 28px; }
+.view-strip-pop .chip:last-child { border-bottom: 0; }
+.view-strip-pop .chip .l { flex: 1; }
+
+/* ---------- status block ---------- */
+.status-block { position: relative; display: flex; flex: 0 1 auto; align-items: center; gap: 12px; height: var(--h-bar); max-width: 420px; min-width: 0; padding: 0 0 0 12px; background: var(--color-paper); border-top: 1px solid var(--color-ink); border-left: 1px solid var(--color-ink); white-space: nowrap; }
+/* Errors and warnings wrap so the whole reason shows; long ones scroll. */
+.status-block.wrap { height: auto; min-height: var(--h-bar); align-items: flex-start; }
+.status-block.wrap .msg { align-items: flex-start; padding: 7px 0; max-height: 40vh; overflow-y: auto; }
+.status-block.wrap .err { line-height: 18px; }
+.status-block .msg > .txt { flex: 0 1 auto; min-width: 0; white-space: pre-line; overflow-wrap: anywhere; }
+.status-block .msg { display: flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; }
+.status-block .msg > * { flex: none; }
+.status-block .msg > .ell { flex: 0 1 auto; }
+.status-block .act { display: flex; align-items: center; height: 31px; padding: 0 12px; flex: none; border-left: 1px solid var(--color-rule); font: var(--type-strong); }
+.status-block .act:hover { background: var(--color-wash); }
+.status-block .end { width: 12px; flex: none; }
+.status-block .prog { position: absolute; left: -1px; top: -1px; height: 2px; background: var(--color-ink); }
+.status-block .err { color: var(--color-fail); font: var(--type-label); letter-spacing: .06em; text-transform: uppercase; }
+.status-block.centred { position: fixed; z-index: 35; left: 50%; bottom: auto; top: 50%; transform: translate(-50%, -50%); width: 360px; border: 1px solid var(--color-ink); }
+.status-block .msg .link { padding: 0; font: var(--type-body); text-decoration: underline; text-underline-offset: 3px; }
+.status-block .msg .link:hover { text-decoration-thickness: 2px; }
+
+/* ---------- popovers and menus ---------- */
+.pop { position: absolute; z-index: 60; background: var(--color-paper); border: 1px solid var(--color-ink); }
+.menu { min-width: 220px; padding: 4px 0; }
+.menu-item { display: flex; align-items: center; gap: 12px; width: 100%; height: 28px; padding: 0 12px; white-space: nowrap; text-align: left; cursor: default; }
+.menu-item:hover { background: var(--color-wash); }
+.menu-item:disabled { color: var(--color-faint); }
+.menu-item:disabled:hover { background: none; }
+.menu-item[aria-checked="true"] { background: var(--color-ink); color: var(--color-paper); }
+.menu-item .k { margin-left: auto; color: var(--color-mute); font: var(--type-data); }
+.menu hr { margin: 4px 0; border: 0; border-top: 1px solid var(--color-rule); }
+.vpop { left: -1px; bottom: 100%; width: 280px; }
+.vpop .g { padding: 10px 12px 12px; border-top: 1px solid var(--color-rule); }
+.vpop .g:first-child { border-top: 0; }
+.vpop .g > .lbl { display: block; margin-bottom: 6px; color: var(--color-mute); font: var(--type-label); letter-spacing: .06em; text-transform: uppercase; }
+.vpop .seg { display: flex; width: 100%; height: 28px; border: 1px solid var(--color-ink); }
+.vpop .seg > button { display: flex; flex: 1 1 0; align-items: center; justify-content: center; border-left: 1px solid var(--color-ink); font: var(--type-strong); }
+.vpop .seg > button:first-child { border-left: 0; }
+.vpop .seg > button:hover { background: var(--color-wash); }
+.vpop .seg > button[aria-pressed="true"] { background: var(--color-ink); color: var(--color-paper); }
+.vpop .seg > button:disabled { color: var(--color-faint); }
+.vpop .opt { display: flex; align-items: center; gap: 8px; min-height: 24px; }
+.vpop .g > .opt, .vpop .g > div:not(.row) > .opt:first-child { width: 100%; }
+.vpop .opt input { margin: 0; }
+.vpop .opt .r { margin-left: auto; font: var(--type-strong); }
+.vpop .opt .r:hover { text-decoration: underline; }
+.vpop .opt.dis { color: var(--color-faint); }
+.vpop .row { display: flex; align-items: center; gap: 16px; }
+.vpop .slider { display: flex; align-items: center; gap: 12px; }
+.vpop .slider input[type="range"] { flex: 1; min-width: 0; }
+.vpop .num { display: flex; align-items: center; gap: 4px; width: 56px; height: 28px; padding: 0 6px; border: 1px solid var(--color-line); }
+.vpop .num input { width: 100%; min-height: 0; height: 26px; padding: 0; border: 0; outline: 0; }
+.vpop .num:focus-within { border-color: var(--color-ink); box-shadow: inset 0 0 0 1px var(--color-ink); }
+
+/* ---------- dialogs ---------- */
+.info-table { width: 100%; border-collapse: collapse; }
+.info-table td { padding: 5px 0; border-bottom: 1px solid var(--color-rule); vertical-align: top; }
+.info-table td:last-child { font: var(--type-data); text-align: right; }
+.info-table td.k { font: var(--type-data); text-align: left; }
+.info-table td.k kbd { padding: 0 4px; border: 1px solid var(--color-line); font: inherit; }
+
+/* Shortcuts: groups of rows generated from the command registry. */
+.info-table th { padding: 12px 0 4px; color: var(--color-mute); font: var(--type-label); letter-spacing: .06em; text-align: left; text-transform: uppercase; }
+.info-table tr:first-child th { padding-top: 0; }
+/* Two columns at desktop width, so the whole list shows without scrolling. */
+.edit-dialog:has(.shortcuts) { --w-dialog: 760px; }
+.shortcuts { columns: 2; column-gap: 32px; }
+.shortcuts .info-table { break-inside: avoid; margin-bottom: 12px; }
+.shortcuts td.keys { padding-left: 12px; white-space: nowrap; }
+/* One column where edit dialogs become phone sheets (EditDialog). */
+@media (max-width: 719px) { .shortcuts { columns: 1; } }
+
+/* ---------- command palette (spec 6.11) ---------- */
+.pal-scrim { position: fixed; inset: 0; z-index: 80; background: rgb(13 13 13 / 20%); }
+.pop.pal { position: fixed; z-index: 100; display: flex; flex-direction: column; max-height: calc(100dvh - 120px); transform: translateX(-50%); }
+.pal .q { height: 40px; flex: none; display: flex; align-items: center; gap: 10px; padding: 0 12px; border-bottom: 1px solid var(--color-rule); }
+.pal .q input { flex: 1; min-width: 0; height: 100%; padding: 0; border: 0; outline: 0; background: none; font: var(--type-title); }
+.pal .q input::placeholder { color: var(--color-faint); font-weight: 400; }
+.pal .list { min-height: 0; max-height: 420px; overflow-y: auto; padding-bottom: 4px; scrollbar-width: thin; scrollbar-color: var(--color-line) transparent; }
+.pal .grp { padding: 8px 12px 4px; color: var(--color-mute); font: var(--type-label); letter-spacing: .06em; text-transform: uppercase; }
+.pal .pr { height: 32px; display: flex; align-items: center; gap: 8px; padding: 0 12px; white-space: nowrap; cursor: default; font: var(--type-body); }
+.pal .pr .ell { flex: 0 1 auto; }
+.pal .pr .mute { flex: none; }
+.pal .pr .mute.ell { flex: 0 1 auto; }
+.pal .pr .k { margin-left: auto; flex: none; color: var(--color-mute); font: var(--type-data); }
+.pal .pr .strong { font: var(--type-strong); }
+.pal .pr.hl { background: var(--color-ink); color: var(--color-paper); }
+.pal .pr.hl .k { color: var(--color-paper); }
+.pal .pr.hl .mute { color: color-mix(in srgb, var(--color-paper) 65%, var(--color-ink)); }
+.pal .all { margin-top: 4px; border-top: 1px solid var(--color-rule); }
+.pal .none { margin: 0; padding: 12px; font: var(--type-body); }
+
+/* ---------- empty state ---------- */
+.empty-state { position: absolute; left: 50%; top: 50%; z-index: 20; display: flex; flex-direction: column; align-items: center; transform: translate(-50%, -50%); text-align: center; }
+.empty-state .actions { display: flex; gap: 8px; margin-top: 20px; }
+.empty-state .actions .edit-button { height: 28px; }
+
+/* ---------- minimap ---------- */
+.frame [aria-label="Floor minimap"] { top: auto; bottom: 44px; left: auto; right: var(--minimap-right, 12px); z-index: 20; }
+
+/* ---------- phone (spec 4.4, S15) ----------
+   One top bar, one bottom toolbar, one bottom sheet; every target 44 px.
+   Safe-area insets pad the outer edges (index.html sets viewport-fit=cover). */
+.frame.phone { --safe-top: env(safe-area-inset-top, 0px); --safe-bottom: env(safe-area-inset-bottom, 0px); --safe-left: env(safe-area-inset-left, 0px); --safe-right: env(safe-area-inset-right, 0px); --h-phone-bar: calc(var(--h-touch) + 1px); }
+/* Landscape: the bars and the sheet keep their controls clear of a notch on either side. */
+.frame.phone :is(.title-block, .toolbar, .ctx, .sheet, .view-strip, .vpop) { padding-left: var(--safe-left); padding-right: var(--safe-right); }
+.frame.phone .top-edge { right: 0; flex-direction: column; }
+.frame.phone .title-block { width: 100%; height: calc(var(--h-phone-bar) + var(--safe-top)); padding-top: var(--safe-top); border-right: 0; }
+.frame.phone .tb-find { width: 44px; height: 44px; }
+.frame.phone .tb-name { flex: 1 1 auto; min-width: 0; height: 44px; }
+.frame.phone .tb-tab { height: 44px; padding: 0 9px; }
+.frame.phone .menu-item { height: var(--h-touch); }
+/* The phone's bars are placed one by one, not by the bottom-edge grid. */
+.frame.phone :is(.bottom-edge, .edge-stack, .edge-row, .edge-cell, .edge-bar) { display: contents; }
+.frame.phone .toolbar { position: absolute; bottom: 0; z-index: 30; left: 0; right: 0; height: calc(48px + var(--safe-bottom)); padding-bottom: var(--safe-bottom); border-left: 0; border-right: 0; }
+.frame.phone .tool { flex: 1 1 0; height: 47px; min-width: 0; padding: 0; }
+.frame.phone .tool > span, .frame.phone .tool > .chev { display: none; }
+.frame.phone .tool-slot { flex: 1 1 0; min-width: 0; }
+.frame.phone .tool-slot > .tool { flex: 1 1 auto; }
+.frame.phone .toolbar .div { display: none; }
+/* Its menus and popovers open over the sheet, and a short (landscape) screen scrolls the Build menu. */
+.frame.phone .toolbar:has(.pop) { z-index: 41; }
+.frame.phone .build-menu { position: fixed; left: auto; right: var(--safe-right); bottom: calc(48px + var(--safe-bottom)); max-width: calc(100vw - var(--safe-left) - var(--safe-right)); max-height: calc(100dvh - 48px - var(--h-phone-bar) - var(--safe-top) - var(--safe-bottom)); overflow-y: auto; }
+/* The context bar: one line that scrolls sideways. */
+.frame.phone .ctx { position: absolute; z-index: 30; margin: 0; left: 0; right: 0; bottom: calc(47px + var(--safe-bottom)); transform: none; height: calc(var(--h-touch) + 2px); max-width: none; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none; border-left: 0; border-right: 0; }
+.frame.phone .ctx::-webkit-scrollbar { display: none; }
+/* Its ⋯ popover opens upward over the sheet, so the bar rises above the sheet while it is open. */
+.frame.phone .ctx:has(.settings-pop) { z-index: 41; }
+.frame.phone .ctx > .c { height: 44px; padding: 0 10px; }
+.frame.phone .ctx > .c.fill { flex: 1 1 auto; }
+/* The selection keeps its class and name (mock 7b): the express ID gives way, and the actions after
+   Hide scroll in from the right. */
+.frame.phone .ctx > .sel-cell { flex: 0 1 auto; min-width: 200px; }
+.frame.phone .ctx > .sel-cell .data { display: none; }
+.frame.phone .ctx > .sel-cell .ell { min-width: 64px; }
+.frame.phone .ctx > .c.esc { display: none; }
+.frame.phone .ctx > .more .ib { width: 44px; height: 44px; }
+.frame.phone .ctx > .c.ib { justify-content: center; min-width: 44px; }
+/* Tool settings (⋯): each field and toggle is its own 44 px row, so one tap cannot land on the next.
+   It opens at the right edge above the context bar and scrolls when a short screen cannot hold it. */
+.frame.phone .pop.settings-pop { left: auto; right: var(--safe-right); bottom: calc(93px + var(--safe-bottom)); transform: none; max-width: calc(100vw - var(--safe-left) - var(--safe-right)); max-height: calc(100dvh - 93px - var(--h-phone-bar) - var(--safe-top) - var(--safe-bottom)); }
+.frame.phone .settings-pop :is(.toggles, .fields) { gap: 0; }
+.frame.phone .settings-pop :is(.fields label, .toggles > .c, .toggles > label) { min-height: var(--h-touch); }
+.frame.phone .settings-pop .fields input { height: 36px; }
+.frame.phone .view-strip { position: absolute; z-index: 20; left: 0; top: calc(var(--h-phone-bar) + var(--safe-top)); bottom: auto; height: var(--h-phone-bar); border-top: 0; border-bottom: 1px solid var(--color-ink); }
+.frame.phone .view-strip .reset { height: 44px; padding: 0 12px; }
+.frame.phone .view-strip .chip, .frame.phone .view-strip .chip .l { height: 44px; }
+.frame.phone .view-strip .chip .l { padding: 0 12px; }
+.frame.phone .view-strip .chip .x { width: 44px; }
+.frame.phone .view-strip-pop { top: 100%; bottom: auto; }
+.frame.phone .view-strip-pop .chip { height: var(--h-touch); }
+.frame.phone .status-block { position: absolute; z-index: 35; max-width: 100%; right: 0; bottom: calc(var(--phone-status-bottom, 48px) + var(--safe-bottom)); }
+.frame.phone .status-block { height: auto; min-height: var(--h-touch); }
+.frame.phone .status-block .act { align-self: stretch; height: auto; min-height: 44px; }
+/* The first load's card stays a compact card in the middle, as on a desktop. */
+.frame.phone .status-block.centred { position: fixed; top: 50%; bottom: auto; left: 50%; right: auto; width: min(360px, calc(100% - 32px)); }
+.frame.phone .empty-state { width: calc(100% - 32px); }
+.frame.phone .empty-state .actions { flex-wrap: wrap; justify-content: center; }
+.frame.phone .empty-state .edit-button { height: var(--h-touch); }
+/* The bottom sheet: peek or full; the header drags between them (Shell's PhoneHead). */
+.frame.phone .sheet { left: 0; right: 0; top: auto; width: auto; height: var(--phone-sheet-height, 320px); bottom: calc(var(--phone-sheet-bottom, 92px) + var(--safe-bottom)); border: 0; border-top: 1px solid var(--color-ink); }
+.frame.phone .sheet.full { top: calc(var(--h-phone-bar) + var(--safe-top)); height: auto; }
+/* At peek a tall header (Changes: endpoints, view, Before geometry) would leave its list no room:
+   the list keeps three rows, and the sheet scrolls under its sticky header instead. */
+.frame.phone .sheet { overflow-y: auto; overscroll-behavior: contain; }
+.frame.phone .sheet .sheet-scroll { flex: 1 0 132px; }
+.frame.phone .sheet-head { position: sticky; top: 0; z-index: 2; background: var(--color-paper); }
+/* The on-screen keyboard is up: the sheet takes the whole height above it and the bars step aside. */
+.frame.phone.keyboard .sheet { top: calc(var(--h-phone-bar) + var(--safe-top)); bottom: 0; height: auto; }
+.frame.phone.keyboard :is(.toolbar, .ctx, .status-block, .view-strip) { display: none; }
+.sheet-head { position: relative; display: flex; align-items: center; height: calc(var(--h-touch) + 1px); flex: none; padding-left: 12px; border-bottom: 1px solid var(--color-rule); touch-action: none; user-select: none; }
+.sheet-head .t { flex: 1; font: var(--type-strong); }
+.sheet-head .grip { position: absolute; left: 50%; top: 5px; width: 32px; height: 3px; background: var(--color-line); transform: translateX(-50%); }
+.sheet-head .ib { display: inline-flex; align-items: center; justify-content: center; width: 44px; height: 44px; }
+.sheet-head .ib:hover { background: var(--color-wash); }
+/* Controls rows inside the sheet keep their look; their targets reach 44 px. */
+.frame.phone .sheet-ctl { height: var(--h-touch); }
+.frame.phone .sheet-ctl :is(button, label) { position: relative; }
+.frame.phone .sheet-ctl :is(button, label)::after { content: ''; position: absolute; inset: -11px 0; }
+.frame.phone .sheet-x { width: 44px; height: 44px; }
+/* View opens as a full-width sheet above the toolbar. */
+.frame.phone .vpop { position: fixed; left: 0; right: 0; bottom: calc(48px + var(--safe-bottom)); width: auto; max-height: calc(100% - 100px); overflow-y: auto; border-left: 0; border-right: 0; }
+.frame.phone .vpop .opt { min-height: var(--h-touch); }
+.frame.phone .vpop .num, .frame.phone .vpop .num input { height: var(--h-touch); }
+.frame.phone [aria-label="Floor minimap"] { bottom: calc(100px + var(--safe-bottom)); right: calc(12px + var(--safe-right)); }
+/* The palette's rows are touch targets. */
+.frame.phone .pal .pr { height: var(--h-touch); }
+.frame.phone .tree .row { height: var(--h-touch); }
+.frame.phone .pal .q { height: 48px; }
+/* Targets inside the sheets and the View popover reach 44 px too: a 44 px box where the row has
+   room, else a hit area (::after) around a control whose look stays small. */
+.frame.phone :is(.tree .row .chev, .sheet .seg.sm > button, .ihead .ib, .vpop .opt .r) { position: relative; }
+.frame.phone :is(.tree .row .chev, .sheet .seg.sm > button, .ihead .ib, .vpop .opt .r)::after { content: ''; position: absolute; }
+.frame.phone .tree { --tree-indent: 16px; }
+.frame.phone .tree .row .chev::after { inset: -16px; }
+.frame.phone .sheet .seg.sm > button::after { inset: -11px 0; }
+.frame.phone .ihead .ib::after { inset: -6px; }
+.frame.phone .ihead { padding-top: 18px; }
+.frame.phone .ihead .ib { z-index: 1; }
+.frame.phone .vpop .opt .r { padding: 0 3px; }
+.frame.phone .vpop .opt .r::after { inset: -13px -3px; }
+/* A grid bubble's 44 px pad sits in a layer under every tag (Viewer's GridAxisDatum): a tag's own box always wins. */
+.datum-hit { display: block; width: 44px; height: 44px; cursor: pointer; }
+.frame.phone .tree .row .acts .ib { width: 44px; height: 44px; }
+.frame.phone .tree .row .acts .cut { height: 44px; }
+.frame.phone .changes-view { padding: 11px 12px; }
+.frame.phone .ends { gap: 0; }
+.frame.phone .swaprow { height: var(--h-touch); margin: 0; }
+.frame.phone .endpt .field { height: calc(var(--h-touch) + 2px); }
+.frame.phone .ifind .inp { height: var(--h-touch); }
+.frame.phone .sec > .sh { height: var(--h-touch); }
+.frame.phone .prow, .frame.phone .prow > .v { min-height: var(--h-touch); }
+.frame.phone .prow > .v.live > .edit-field { height: var(--h-touch); min-height: var(--h-touch); }
+.frame.phone .prow > .us { top: 19px; }
+.frame.phone .prow > .hint { top: 14px; }
+.frame.phone .sheet :is(.btn-s, .btn-q, .edit-button):not(.sheet-ctl *) { min-height: var(--h-touch); height: auto; }
+.frame.phone .sheet select:not(.sheet-ctl *) { min-height: var(--h-touch); }
+.frame.phone .vpop .seg { height: calc(var(--h-touch) + 2px); }
+.frame.phone .vpop .slider input[type=range] { height: var(--h-touch); }
+.frame.phone .vpop .num { width: auto; padding: 0; }
+.frame.phone .vpop .num input { width: 56px; padding: 0 6px; }
+/* Clash markers: only the focused one is solid; the others are outlined. */
+.frame.phone .clash-marker[data-status=new] { background: var(--color-paper); border-color: var(--color-fail); color: var(--color-fail); }
+.frame.phone .clash-marker[aria-current=true]:not([data-status=resolved]) { background: var(--color-fail); border-color: var(--color-fail); color: var(--color-paper); }
+
+/* Changes tab controls row (spec 6.6): Undo, Redo, the state, Export IFC…. */
+.changes-head { gap: 4px; padding-left: 6px; }
+.changes-head .sheet-x { color: var(--color-ink); }
+.changes-head .sheet-x:disabled { color: var(--color-line); background: none; }
+.changes-head .state { flex: 1 1 auto; min-width: 0; padding-left: 4px; overflow: hidden; text-overflow: ellipsis; color: var(--color-mute); font: var(--type-data); }
+.changes-head .edit-button { height: 28px; }

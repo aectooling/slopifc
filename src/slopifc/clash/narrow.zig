@@ -1,0 +1,426 @@
+const std = @import("std");
+const t = @import("types.zig");
+const Tree = @import("bvh.zig").Tree;
+const V = t.V;
+const Tri = t.Tri;
+const Box = t.Box;
+const dot = t.dot;
+const cross = t.cross;
+const scale = t.scale;
+const eps = 1e-9;
+
+noinline fn unit(v: V) V {
+    const l = @sqrt(dot(v, v));
+    return if (l == 0) @splat(0) else scale(v, 1 / l);
+}
+noinline fn normal(tr: Tri) V {
+    return unit(cross(tr[1] - tr[0], tr[2] - tr[0]));
+}
+fn clamp(v: f64) f64 {
+    return @min(1, @max(0, v));
+}
+noinline fn closestSegment(p: V, a: V, b: V) V {
+    const d = b - a;
+    const dd = dot(d, d);
+    return if (dd == 0) a else a + scale(d, clamp(dot(p - a, d) / dd));
+}
+pub noinline fn closestPoint(p: V, tr: Tri) V {
+    const n = normal(tr);
+    const q = p - scale(n, dot(p - tr[0], n));
+    var inside = dot(n, n) > 0;
+    var best = t.inf;
+    var near = tr[0];
+    for (0..3) |i| {
+        const a = tr[i];
+        const b = tr[(i + 1) % 3];
+        if (dot(cross(b - a, q - a), n) < 0) inside = false;
+        const e = closestSegment(p, a, b);
+        const d = dot(e - p, e - p);
+        if (d < best) {
+            best = d;
+            near = e;
+        }
+    }
+    return if (inside) q else near;
+}
+pub const Distance = struct {
+    sq: f64 = t.inf,
+    a: V = @splat(0),
+    b: V = @splat(0),
+    fn consider(d: *Distance, a: V, b: V) void {
+        const sq = dot(a - b, a - b);
+        if (sq < d.sq) d.* = .{ .sq = sq, .a = a, .b = b };
+    }
+};
+// Plane cuts along the line of intersection. Endpoints on the plane count
+// here; the solid interior probe distinguishes an edge touch from penetration.
+noinline fn cut(tr: Tri, p: V, n: V, dir: V, tolerance: f64) ?[2]V {
+    var lo = t.inf;
+    var hi = -t.inf;
+    var out: [2]V = undefined;
+    for (0..3) |i| {
+        const a = tr[i];
+        const b = tr[(i + 1) % 3];
+        const da = dot(a - p, n);
+        const db = dot(b - p, n);
+        const q = if (@abs(da) <= tolerance) a else if ((da < 0) != (db < 0)) a + scale(b - a, da / (da - db)) else continue;
+        const u = dot(q, dir);
+        if (u < lo) {
+            lo = u;
+            out[0] = q;
+        }
+        if (u > hi) {
+            hi = u;
+            out[1] = q;
+        }
+    }
+    return if (lo <= hi) out else null;
+}
+// Clip the first triangle against the three inside half-planes of the
+// second. Only a positive-area intersection of co-oriented faces is a
+// candidate for interior probing. The centroid is strictly inside the patch.
+noinline fn coplanar(a: Tri, b: Tri, n: V) ?[2]V {
+    var vertices: [2][8]V = undefined;
+    vertices[0][0..3].* = a;
+    var count: usize = 3;
+    for (0..3) |i| {
+        const from = &vertices[i % 2];
+        const to = &vertices[(i + 1) % 2];
+        const inward = cross(n, b[(i + 1) % 3] - b[i]);
+        var next: usize = 0;
+        var prev = from[count - 1];
+        var dp = dot(prev - b[i], inward);
+        for (from[0..count]) |v| {
+            const dv = dot(v - b[i], inward);
+            if ((dp < 0 and dv > 0) or (dp > 0 and dv < 0)) {
+                to[next] = prev + scale(v - prev, dp / (dp - dv));
+                next += 1;
+            }
+            if (dv >= 0) {
+                to[next] = v;
+                next += 1;
+            }
+            prev = v;
+            dp = dv;
+        }
+        if (next < 3) return null;
+        count = next;
+    }
+    const patch = vertices[1][0..count];
+    var area: f64 = 0;
+    var sum: V = @splat(0);
+    for (patch, 0..) |v, i| {
+        area += dot(n, cross(v - patch[0], patch[(i + 1) % count] - patch[0]));
+        sum += v;
+    }
+    if (area <= 0) return null;
+    const center = scale(sum, 1 / @as(f64, @floatFromInt(count)));
+    return .{ center, center };
+}
+pub noinline fn chord(a: Tri, b: Tri, surface: bool) ?[2]V {
+    const na = normal(a);
+    const nb = normal(b);
+    const axis = cross(na, nb);
+    if (dot(axis, axis) <= (if (surface) @as(f64, 1e-24) else 0)) {
+        if (!surface or dot(na, nb) <= 0 or @abs(dot(b[0] - a[0], na)) > eps) return null;
+        return coplanar(a, b, na);
+    }
+    const d = unit(axis);
+    const tolerance: f64 = if (surface) eps else 0;
+    const ac = cut(a, b[0], nb, d, tolerance) orelse return null;
+    const bc = cut(b, a[0], na, d, tolerance) orelse return null;
+    const lo = if (dot(ac[0] - bc[0], d) > 0) ac[0] else bc[0];
+    const hi = if (dot(ac[1] - bc[1], d) < 0) ac[1] else bc[1];
+    return if (dot(hi - lo, d) >= 0) .{ lo, hi } else null;
+}
+// A zero-area triangle can still be a segment piercing the interior of a
+// face. Its endpoints and the three face edges alone do not witness that hit.
+noinline fn segmentFace(segment: Tri, face: Tri, n: V) ?V {
+    for (0..3) |i| {
+        const a = segment[i];
+        const b = segment[(i + 1) % 3];
+        const da = dot(a - face[0], n);
+        const db = dot(b - face[0], n);
+        if ((da < 0) == (db < 0)) continue;
+        const p = a + scale(b - a, da / (da - db));
+        for (0..3) |j| {
+            if (dot(cross(face[(j + 1) % 3] - face[j], p - face[j]), n) < 0) break;
+        } else return p;
+    }
+    return null;
+}
+pub noinline fn distance(a: Tri, b: Tri, best: *Distance) void {
+    if (chord(a, b, false)) |c| {
+        best.consider(c[0], c[0]);
+        return;
+    }
+    const na = normal(a);
+    const nb = normal(b);
+    const hit = if (dot(na, na) == 0) segmentFace(a, b, nb) else if (dot(nb, nb) == 0) segmentFace(b, a, na) else null;
+    if (hit) |p| {
+        best.consider(p, p);
+        return;
+    }
+    for (a, b) |p, q| {
+        best.consider(p, closestPoint(p, b));
+        best.consider(closestPoint(q, a), q);
+    }
+    for (0..3) |i| {
+        const u = a[(i + 1) % 3] - a[i];
+        for (0..3) |j| {
+            const v = b[(j + 1) % 3] - b[j];
+            const w = b[j] - a[i];
+            const n = cross(u, v);
+            const det = dot(n, n);
+            if (det == 0) continue;
+            const s = dot(cross(w, v), n) / det;
+            const h = dot(cross(w, u), n) / det;
+            if (s > 0 and s < 1 and h > 0 and h < 1) best.consider(a[i] + scale(u, s), b[j] + scale(v, h));
+        }
+    }
+}
+pub const Shape = struct {
+    mesh: t.Mesh,
+    m: t.Transform,
+    tree: ?Tree,
+    flipped: bool = false,
+    pub noinline fn tri(s: Shape, i: u32) Tri {
+        var a = s.mesh.triangle(i);
+        for (&a) |*p| p.* = s.m.apply(p.*);
+        if (s.flipped) std.mem.swap(V, &a[1], &a[2]);
+        return a;
+    }
+    noinline fn bounds(s: Shape, i: u32) Box {
+        return s.m.bounds(s.local(i));
+    }
+    fn local(s: Shape, i: u32) Box {
+        return if (s.tree) |tr| tr.nodes[i].box() else s.mesh.bounds;
+    }
+    fn count(s: Shape, i: u32) u32 {
+        return if (s.tree) |tr| tr.nodes[i].count else @intCast(s.mesh.indices.len / 3);
+    }
+    noinline fn prim(s: Shape, i: u32, k: usize) u32 {
+        return if (s.tree) |tr| tr.ids[tr.nodes[i].first + k] else @intCast(k);
+    }
+};
+noinline fn rayHit(p: V, d: V, tr: Tri) ?f64 {
+    // Shear into ray space and give each projected shared edge to exactly
+    // one triangle, including when the hit is on a tessellation diagonal.
+    const dir: [3]f64 = d;
+    const z: usize = if (@abs(dir[0]) >= @abs(dir[1]) and @abs(dir[0]) >= @abs(dir[2])) 0 else if (@abs(dir[1]) >= @abs(dir[2])) 1 else 2;
+    if (dir[z] == 0) return null;
+    const x = (z + 1) % 3;
+    const y = (z + 2) % 3;
+    var u: [3]f64 = undefined;
+    var v: [3]f64 = undefined;
+    var height: [3]f64 = undefined;
+    for (tr, 0..) |vertex, i| {
+        const q: [3]f64 = vertex - p;
+        height[i] = q[z] / dir[z];
+        u[i] = q[x] - height[i] * dir[x];
+        v[i] = q[y] - height[i] * dir[y];
+    }
+    var e: [3]f64 = undefined;
+    var det: f64 = 0;
+    for (0..3) |i| {
+        const j = (i + 1) % 3;
+        e[i] = u[i] * v[j] - u[j] * v[i];
+        det += e[i];
+    }
+    if (det == 0) return null;
+    for (e, 0..) |edge, i| {
+        if (edge != 0) {
+            if ((edge < 0) != (det < 0)) return null;
+        } else {
+            const j = (i + 1) % 3;
+            const ascending = v[i] < v[j] or (v[i] == v[j] and u[i] > u[j]);
+            if (ascending != (det > 0)) return null;
+        }
+    }
+    const k = (e[0] * height[2] + e[1] * height[0] + e[2] * height[1]) / det;
+    return if (k > eps) k else null;
+}
+fn rayBox(p: V, d: V, b: Box) bool {
+    var lo: f64 = 0;
+    var hi = t.inf;
+    for (0..3) |i| {
+        if (@as([3]f64, d)[i] == 0) {
+            if (@as([3]f64, p)[i] < @as([3]f64, b.lo)[i] or @as([3]f64, p)[i] > @as([3]f64, b.hi)[i]) return false;
+            continue;
+        }
+        const a = (@as([3]f64, b.lo)[i] - @as([3]f64, p)[i]) / @as([3]f64, d)[i];
+        const z = (@as([3]f64, b.hi)[i] - @as([3]f64, p)[i]) / @as([3]f64, d)[i];
+        lo = @max(lo, @min(a, z));
+        hi = @min(hi, @max(a, z));
+    }
+    return hi >= lo;
+}
+noinline fn ray(s: Shape, p: V, d: V, c: *t.Control) !struct { inside: bool, exit: f64 } {
+    var count: u32 = 0;
+    var near = t.inf;
+    var stack: [65]u32 = undefined;
+    stack[0] = 0;
+    var sp: usize = 1;
+    while (sp > 0) {
+        sp -= 1;
+        const i = stack[sp];
+        try c.tick();
+        if (!rayBox(p, d, s.bounds(i))) continue;
+        const n = s.count(i);
+        if (n == 0) {
+            const tr = s.tree orelse continue;
+            const first = tr.nodes[i].first;
+            stack[sp] = first;
+            stack[sp + 1] = first + 1;
+            sp += 2;
+            continue;
+        }
+        for (0..n) |k| {
+            try c.tick();
+            if (rayHit(p, d, s.tri(s.prim(i, k)))) |h| {
+                near = @min(near, h);
+                count += 1;
+            }
+        }
+    }
+    return .{ .inside = count % 2 == 1, .exit = near };
+}
+const tilt: V = .{ 1, 0.13719, 0.27183 };
+noinline fn surfaceDistance(s: Shape, p: V, c: *t.Control) !f64 {
+    var best = t.inf;
+    var stack: [65]u32 = undefined;
+    stack[0] = 0;
+    var sp: usize = 1;
+    while (sp > 0) {
+        sp -= 1;
+        const i = stack[sp];
+        try c.tick();
+        if (s.bounds(i).distance(Box.point(p)) >= best) continue;
+        const n = s.count(i);
+        if (n == 0) {
+            const tr = s.tree orelse continue;
+            const first = tr.nodes[i].first;
+            stack[sp] = first;
+            stack[sp + 1] = first + 1;
+            sp += 2;
+            continue;
+        }
+        for (0..n) |k| {
+            try c.tick();
+            const v = closestPoint(p, s.tri(s.prim(i, k))) - p;
+            best = @min(best, dot(v, v));
+        }
+    }
+    return @sqrt(best);
+}
+pub const Hit = struct { depth: f64 = 0, contained: bool = false, box: Box = .{}, closest: Distance = .{} };
+const Entry = struct {
+    a: u32,
+    b: u32,
+    lb: f64,
+    fn order(_: void, x: Entry, y: Entry) std.math.Order {
+        return std.math.order(x.lb, y.lb);
+    }
+};
+noinline fn overlapDepth(a: Shape, b: Shape, relative: ?t.Transform) f64 {
+    const m = relative orelse return t.inf;
+    const local = a.mesh.bounds;
+    const remote = m.bounds(b.mesh.bounds);
+    const widths: [3]f64 = @min(local.hi, remote.hi) - @max(local.lo, remote.lo);
+    const cols = a.m.cols;
+    const volume = @abs(a.m.determinant());
+    var upper = t.inf;
+    for (0..3) |i| {
+        const n = cross(cols[(i + 1) % 3], cols[(i + 2) % 3]);
+        upper = @min(upper, widths[i] * volume / @sqrt(dot(n, n)));
+    }
+    return upper;
+}
+pub noinline fn inspect(alloc: std.mem.Allocator, a: Shape, b: Shape, c: *t.Control) !Hit {
+    if (a.mesh.indices.len < 3 or b.mesh.indices.len < 3) return .{};
+    const ab = a.bounds(0);
+    const bb = b.bounds(0);
+    const overlap = Box{ .lo = @max(ab.lo, bb.lo), .hi = @min(ab.hi, bb.hi) };
+    const a_from_b = a.m.relative(b.m);
+    const b_from_a = b.m.relative(a.m);
+    const extent = @min(@reduce(.Min, overlap.hi - overlap.lo), overlapDepth(a, b, a_from_b), overlapDepth(b, a, b_from_a));
+    const hard = extent > eps and extent >= c.req.hard_tolerance_m;
+    var hit = Hit{};
+    hit.closest.sq = if (c.req.flags & 2 != 0) c.req.clearance_m * c.req.clearance_m else 0;
+    if (!hard and hit.closest.sq == 0) return hit;
+    var heap = std.PriorityQueue(Entry, void, Entry.order).initContext({});
+    defer heap.deinit(alloc);
+    try heap.push(alloc, .{ .a = 0, .b = 0, .lb = ab.distance(bb) });
+    var crossed = false;
+    while (heap.pop()) |e| {
+        try c.tick();
+        if (e.lb > 0 and e.lb >= hit.closest.sq) break;
+        const an = a.count(e.a);
+        const bn = b.count(e.b);
+        if (an == 0 or bn == 0) {
+            const splitA = bn != 0 or (an == 0 and a.bounds(e.a).area() >= b.bounds(e.b).area());
+            const first = if (splitA) a.tree.?.nodes[e.a].first else b.tree.?.nodes[e.b].first;
+            for (0..2) |k| {
+                const child = first + @as(u32, @intCast(k));
+                const ai = if (splitA) child else e.a;
+                const bi = if (splitA) e.b else child;
+                const lb = a.bounds(ai).distance(b.bounds(bi));
+                if (lb == 0 and hit.closest.sq == 0) {
+                    const al = a.local(ai);
+                    const bl = b.local(bi);
+                    if (a_from_b) |m| if (al.distance(m.bounds(bl)) > eps * eps) continue;
+                    if (b_from_a) |m| if (bl.distance(m.bounds(al)) > eps * eps) continue;
+                }
+                if (lb == 0 or lb < hit.closest.sq) try heap.push(alloc, .{ .a = ai, .b = bi, .lb = lb });
+            }
+            continue;
+        }
+        for (0..an) |ai| {
+            const ta = a.tri(a.prim(e.a, ai));
+            for (0..bn) |bi| {
+                try c.tick();
+                const tb = b.tri(b.prim(e.b, bi));
+                const lb = Box.triangle(ta).distance(Box.triangle(tb));
+                if (lb > 0 and lb >= hit.closest.sq) continue;
+                if (c.req.flags & 2 != 0 and hit.closest.sq > 0) distance(ta, tb, &hit.closest);
+                if (!hard or lb > 0) continue;
+                const seg = chord(ta, tb, true) orelse continue;
+                crossed = true;
+                const m = t.scale(seg[0] + seg[1], 0.5);
+                const d = unit(-normal(ta) - normal(tb));
+                if (dot(d, d) == 0) continue;
+                // Confirm a point immediately inside both surfaces before measuring the
+                // inward chord. This also rejects shared edges and opposite flush faces.
+                const p = m + scale(d, eps * 8);
+                if (!(try ray(a, p, tilt, c)).inside or !(try ray(b, p, tilt, c)).inside) continue;
+                const exit = @min((try ray(a, p, d, c)).exit, (try ray(b, p, d, c)).exit);
+                if (std.math.isFinite(exit)) {
+                    hit.depth = @max(hit.depth, @min(extent, exit + eps * 8));
+                    hit.box = hit.box.join(Box.point(seg[0])).join(Box.point(seg[1]));
+                }
+            }
+        }
+    }
+    if (hard and (crossed or c.req.flags & 32 != 0)) {
+        for ([2]Shape{ a, b }, [2]Shape{ b, a }) |s, other| {
+            for (0..s.mesh.indices.len / 3) |i| {
+                const tr = s.tri(@intCast(i));
+                for (tr) |v| {
+                    try c.tick();
+                    if (!other.bounds(0).contains(Box.point(v)) or !(try ray(other, v, tilt, c)).inside) continue;
+                    const depth = try surfaceDistance(other, v, c);
+                    if (depth <= eps) continue;
+                    if (!crossed and other.bounds(0).contains(s.bounds(0))) {
+                        hit.contained = true;
+                        hit.depth = extent;
+                        hit.box = s.bounds(0);
+                        return hit;
+                    }
+                    hit.depth = @max(hit.depth, @min(depth, extent));
+                    hit.box = hit.box.join(Box.point(v));
+                }
+            }
+        }
+    }
+    return hit;
+}

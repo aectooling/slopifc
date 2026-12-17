@@ -1,0 +1,1112 @@
+{
+  "version": 1,
+  "cases": {
+    "golden_walls": {
+      "status": "complete",
+      "sha256": "1a68e42322052f135ae710f57bf7570d2702765767046930e5cb4bf67c9ed354"
+    },
+    "original_current": {
+      "status": "complete",
+      "sha256": "3fb7d91f870bd450c430edb8ed5b572e473500a065900e54f108d384a0d43c36",
+      "hashed_base_rows_max": 15
+    },
+    "swapped": {
+      "status": "complete",
+      "sha256": "7881920c6c880a6cd8a91a44093da261028b9d4ab13f4453fa5d302a1928e186",
+      "hashed_base_rows_max": 15
+    },
+    "u64": {
+      "status": "complete",
+      "sha256": "6cfac48f1540d7b693a3310087e467f775016cfcdca12f4280b721cdba94a14d",
+      "hashed_base_rows_max": 11
+    },
+    "sibling_overlays": {
+      "status": "complete",
+      "sha256": "53edfdd57a1f20f7a3bdda2c1004365407dd7c6eb4e80a86023c1a6580c66ccf",
+      "hashed_base_rows_max": 14
+    },
+    "global_context": {
+      "status": "complete",
+      "sha256": "c28111917d1ee397d02e0a0ee2fa40313a4e789ef434922e5164788144727586"
+    },
+    "walk_overflow": {
+      "status": "complete",
+      "sha256": "db312720b1c9a559632f3d67b4ce1519a70cb3d4647ed0489884f33378c75d13"
+    },
+    "depth_limit": {
+      "status": "complete",
+      "sha256": "a507d500bf6829306b39c4f6fbe75bbda9b7b6f4db77eefcd22c2bd7f426042a"
+    },
+    "scope_properties": {
+      "status": "complete",
+      "sha256": "4432fa04f62b0690fd6e43d48505a23d3aec08179906f041ca6ef0a29c994485"
+    },
+    "schema_mismatch": {
+      "status": "schema_mismatch",
+      "sha256": "7cb4b934397ac59e1ec443f49c3cb66d5ea6edcf55c70f20a03e8a84d56e6717"
+    },
+    "guid_only": {
+      "status": "complete",
+      "sha256": "8edb5798b49beeaff3d5cd4b4d609fee8448cd49946889df1f0c61dc1e89f929"
+    },
+    "unsupported_version": {
+      "status": "unsupported_version"
+    },
+    "bad_tolerance": {
+      "status": "invalid_argument"
+    },
+    "root_capacity": {
+      "status": "capacity_exceeded"
+    },
+    "scratch_capacity": {
+      "status": "capacity_exceeded"
+    },
+    "cancel_at_work": {
+      "status": "cancelled"
+    }
+  },
+  "scenarios": {
+    "session_points": [
+      {
+        "status": "ok",
+        "revision": "0",
+        "storage": "0"
+      },
+      {
+        "status": "ok"
+      },
+      {
+        "status": "ok"
+      },
+      {
+        "status": "ok"
+      },
+      {
+        "status": "ok",
+        "points": [
+          {
+            "kind": "original",
+            "revision": "0",
+            "storage": "0"
+          },
+          {
+            "kind": "saved",
+            "revision": "1",
+            "storage": "0",
+            "save_generation": "2",
+            "retained": true
+          },
+          {
+            "kind": "revision",
+            "revision": "0",
+            "storage": "0"
+          }
+        ]
+      },
+      {
+        "status": "ok",
+        "compare_status": "complete",
+        "counts": {
+          "roots": {
+            "from": 11,
+            "to": 11
+          },
+          "paired": 11,
+          "owner_path_pairs": 0,
+          "added": 0,
+          "removed": 0,
+          "type_changed": 0,
+          "duplicate_groups": 0,
+          "invalid": {
+            "from": 0,
+            "to": 0
+          },
+          "unmatched": {
+            "from": 0,
+            "to": 0
+          },
+          "products": {
+            "added": 0,
+            "removed": 0,
+            "changed": 0,
+            "unresolved": 0
+          },
+          "entries": {
+            "entity": 0,
+            "relationship": 0,
+            "property": 0,
+            "representation": 0,
+            "placement": 0,
+            "provenance": 0,
+            "unresolved": 0
+          },
+          "issues_dropped": 0
+        },
+        "fast": true,
+        "fallback": null
+      },
+      {
+        "status": "ok",
+        "compare_status": "complete",
+        "counts": {
+          "roots": {
+            "from": 11,
+            "to": 11
+          },
+          "paired": 11,
+          "owner_path_pairs": 0,
+          "added": 0,
+          "removed": 0,
+          "type_changed": 0,
+          "duplicate_groups": 0,
+          "invalid": {
+            "from": 0,
+            "to": 0
+          },
+          "unmatched": {
+            "from": 0,
+            "to": 0
+          },
+          "products": {
+            "added": 0,
+            "removed": 0,
+            "changed": 0,
+            "unresolved": 0
+          },
+          "entries": {
+            "entity": 0,
+            "relationship": 0,
+            "property": 0,
+            "representation": 0,
+            "placement": 0,
+            "provenance": 0,
+            "unresolved": 0
+          },
+          "issues_dropped": 0
+        },
+        "fast": false,
+        "fallback": "disabled"
+      },
+      {
+        "status": "ok"
+      },
+      {
+        "status": "ok",
+        "revision": "2",
+        "storage": "0"
+      },
+      {
+        "status": "ok"
+      },
+      {
+        "status": "ok"
+      },
+      {
+        "status": "ok",
+        "revision": "4",
+        "storage": "0"
+      },
+      {
+        "status": "ok",
+        "compare_status": "complete",
+        "counts": {
+          "roots": {
+            "from": 11,
+            "to": 11
+          },
+          "paired": 11,
+          "owner_path_pairs": 0,
+          "added": 0,
+          "removed": 0,
+          "type_changed": 0,
+          "duplicate_groups": 0,
+          "invalid": {
+            "from": 0,
+            "to": 0
+          },
+          "unmatched": {
+            "from": 0,
+            "to": 0
+          },
+          "products": {
+            "added": 0,
+            "removed": 0,
+            "changed": 1,
+            "unresolved": 0
+          },
+          "entries": {
+            "entity": 1,
+            "relationship": 0,
+            "property": 0,
+            "representation": 0,
+            "placement": 0,
+            "provenance": 0,
+            "unresolved": 0
+          },
+          "issues_dropped": 0
+        },
+        "fast": true,
+        "fallback": null
+      },
+      {
+        "status": "ok",
+        "sha256": "68e42e0af22080fc87418a301817e177ba4a1a57553ea8ac7d5decf2e1d7d3c1",
+        "total": 1,
+        "continued": false
+      },
+      {
+        "status": "ok",
+        "compare_status": "complete",
+        "counts": {
+          "roots": {
+            "from": 11,
+            "to": 11
+          },
+          "paired": 11,
+          "owner_path_pairs": 0,
+          "added": 0,
+          "removed": 0,
+          "type_changed": 0,
+          "duplicate_groups": 0,
+          "invalid": {
+            "from": 0,
+            "to": 0
+          },
+          "unmatched": {
+            "from": 0,
+            "to": 0
+          },
+          "products": {
+            "added": 0,
+            "removed": 0,
+            "changed": 1,
+            "unresolved": 0
+          },
+          "entries": {
+            "entity": 1,
+            "relationship": 0,
+            "property": 0,
+            "representation": 0,
+            "placement": 0,
+            "provenance": 0,
+            "unresolved": 0
+          },
+          "issues_dropped": 0
+        },
+        "fast": true,
+        "fallback": null
+      },
+      {
+        "status": "ok",
+        "sha256": "a3c55b597bfb92c4a49a8a9079f2b763134420d3362f89ec893c9e3b6910904c",
+        "total": 1,
+        "continued": false
+      },
+      {
+        "status": "ok"
+      },
+      {
+        "status": "ok",
+        "compare_status": "complete",
+        "counts": {
+          "roots": {
+            "from": 11,
+            "to": 11
+          },
+          "paired": 11,
+          "owner_path_pairs": 0,
+          "added": 0,
+          "removed": 0,
+          "type_changed": 0,
+          "duplicate_groups": 0,
+          "invalid": {
+            "from": 0,
+            "to": 0
+          },
+          "unmatched": {
+            "from": 0,
+            "to": 0
+          },
+          "products": {
+            "added": 0,
+            "removed": 0,
+            "changed": 1,
+            "unresolved": 0
+          },
+          "entries": {
+            "entity": 1,
+            "relationship": 0,
+            "property": 0,
+            "representation": 0,
+            "placement": 0,
+            "provenance": 0,
+            "unresolved": 0
+          },
+          "issues_dropped": 0
+        },
+        "fast": true,
+        "fallback": null
+      },
+      {
+        "status": "ok",
+        "sha256": "f6f7e94e83a8bf358e3b24d07cf32778841d5471075532b9633e35e1d9e139aa",
+        "total": 1,
+        "continued": false
+      },
+      {
+        "status": "ok",
+        "sha256": "f6f7e94e83a8bf358e3b24d07cf32778841d5471075532b9633e35e1d9e139aa",
+        "total": 1,
+        "continued": false
+      },
+      {
+        "status": "ok",
+        "hex": "437572"
+      }
+    ],
+    "pages": [
+      {
+        "status": "ok"
+      },
+      {
+        "status": "ok"
+      },
+      {
+        "status": "ok"
+      },
+      {
+        "status": "ok",
+        "compare_status": "complete",
+        "counts": {
+          "roots": {
+            "from": 12,
+            "to": 12
+          },
+          "paired": 12,
+          "owner_path_pairs": 0,
+          "added": 0,
+          "removed": 0,
+          "type_changed": 0,
+          "duplicate_groups": 0,
+          "invalid": {
+            "from": 0,
+            "to": 0
+          },
+          "unmatched": {
+            "from": 0,
+            "to": 0
+          },
+          "products": {
+            "added": 0,
+            "removed": 0,
+            "changed": 3,
+            "unresolved": 0
+          },
+          "entries": {
+            "entity": 3,
+            "relationship": 0,
+            "property": 0,
+            "representation": 0,
+            "placement": 0,
+            "provenance": 0,
+            "unresolved": 0
+          },
+          "issues_dropped": 0
+        },
+        "fast": true,
+        "fallback": null
+      },
+      {
+        "status": "ok",
+        "sha256": "8064bb4e6d35ad3c57f33315c424aca4fdec0e0f61a34536eda220fd9372701e",
+        "total": 3,
+        "continued": true
+      },
+      {
+        "status": "ok",
+        "sha256": "b95c2b1ccfae2cb44cd2957a37bc3fd0a061b550eeb0763ab63a8f2410994e25",
+        "total": 3,
+        "continued": true
+      },
+      {
+        "status": "ok",
+        "sha256": "8e41d874a0ae8f3d89a612f54e33823bfde03a5e49f0440b4ce86570fd5aceb9",
+        "total": 3,
+        "continued": false
+      },
+      {
+        "status": "ok",
+        "sha256": "e21769f6b3267db86708473a46b457e3f68d0c20392ceb48ca0ad497e34a3d16",
+        "total": 3,
+        "continued": false
+      },
+      {
+        "status": "ok",
+        "sha256": "8064bb4e6d35ad3c57f33315c424aca4fdec0e0f61a34536eda220fd9372701e",
+        "total": 3,
+        "continued": true
+      },
+      {
+        "status": "ok",
+        "sha256": "b95c2b1ccfae2cb44cd2957a37bc3fd0a061b550eeb0763ab63a8f2410994e25",
+        "total": 3,
+        "continued": true
+      },
+      {
+        "status": "ok",
+        "sha256": "8064bb4e6d35ad3c57f33315c424aca4fdec0e0f61a34536eda220fd9372701e",
+        "total": 1,
+        "continued": false
+      },
+      {
+        "status": "ok",
+        "sha256": "48f9014cb58570ea1d0625cc7ff0c7d4f1210414f9daca05f02ecc89ef5d49ec",
+        "total": 3,
+        "continued": false
+      },
+      {
+        "status": "ok",
+        "compare_status": "complete",
+        "counts": {
+          "roots": {
+            "from": 12,
+            "to": 12
+          },
+          "paired": 12,
+          "owner_path_pairs": 0,
+          "added": 0,
+          "removed": 0,
+          "type_changed": 0,
+          "duplicate_groups": 0,
+          "invalid": {
+            "from": 0,
+            "to": 0
+          },
+          "unmatched": {
+            "from": 0,
+            "to": 0
+          },
+          "products": {
+            "added": 0,
+            "removed": 0,
+            "changed": 3,
+            "unresolved": 0
+          },
+          "entries": {
+            "entity": 3,
+            "relationship": 0,
+            "property": 0,
+            "representation": 0,
+            "placement": 0,
+            "provenance": 0,
+            "unresolved": 0
+          },
+          "issues_dropped": 0
+        },
+        "fast": true,
+        "fallback": null
+      },
+      {
+        "status": "ok",
+        "sha256": "8064bb4e6d35ad3c57f33315c424aca4fdec0e0f61a34536eda220fd9372701e",
+        "total": 3,
+        "continued": true
+      },
+      {
+        "status": "invalid_cursor"
+      },
+      {
+        "status": "invalid_cursor"
+      },
+      {
+        "status": "ok",
+        "sha256": "8064bb4e6d35ad3c57f33315c424aca4fdec0e0f61a34536eda220fd9372701e",
+        "total": 3,
+        "continued": true
+      },
+      {
+        "status": "invalid_cursor"
+      },
+      {
+        "status": "invalid_cursor"
+      },
+      {
+        "status": "invalid_argument"
+      },
+      {
+        "status": "invalid_argument"
+      },
+      {
+        "status": "invalid_argument"
+      }
+    ],
+    "point_refusals": [
+      {
+        "status": "ok"
+      },
+      {
+        "status": "ok"
+      },
+      {
+        "status": "invalid_state"
+      },
+      {
+        "status": "ok"
+      },
+      {
+        "status": "ok"
+      },
+      {
+        "status": "ok"
+      },
+      {
+        "status": "ok"
+      },
+      {
+        "status": "ok"
+      },
+      {
+        "status": "ok"
+      },
+      {
+        "status": "ok"
+      },
+      {
+        "status": "ok"
+      },
+      {
+        "status": "ok"
+      },
+      {
+        "status": "ok"
+      },
+      {
+        "status": "ok"
+      },
+      {
+        "status": "ok"
+      },
+      {
+        "status": "ok"
+      },
+      {
+        "status": "ok"
+      },
+      {
+        "status": "resource_limit"
+      },
+      {
+        "status": "wrong_owner"
+      },
+      {
+        "status": "ok"
+      },
+      {
+        "status": "wrong_owner"
+      },
+      {
+        "status": "wrong_owner"
+      },
+      {
+        "status": "endpoint_expired"
+      },
+      {
+        "status": "ok"
+      },
+      {
+        "status": "ok"
+      },
+      {
+        "status": "ok"
+      },
+      {
+        "status": "endpoint_expired"
+      },
+      {
+        "status": "ok"
+      },
+      {
+        "status": "ok",
+        "revision": "2",
+        "storage": "0"
+      },
+      {
+        "status": "ok"
+      },
+      {
+        "status": "endpoint_expired"
+      }
+    ],
+    "foreign_cursor": [
+      {
+        "status": "ok"
+      },
+      {
+        "status": "ok"
+      },
+      {
+        "status": "ok"
+      },
+      {
+        "status": "ok"
+      },
+      {
+        "status": "ok",
+        "compare_status": "complete",
+        "counts": {
+          "roots": {
+            "from": 12,
+            "to": 12
+          },
+          "paired": 12,
+          "owner_path_pairs": 0,
+          "added": 0,
+          "removed": 0,
+          "type_changed": 0,
+          "duplicate_groups": 0,
+          "invalid": {
+            "from": 0,
+            "to": 0
+          },
+          "unmatched": {
+            "from": 0,
+            "to": 0
+          },
+          "products": {
+            "added": 0,
+            "removed": 0,
+            "changed": 2,
+            "unresolved": 0
+          },
+          "entries": {
+            "entity": 2,
+            "relationship": 0,
+            "property": 0,
+            "representation": 0,
+            "placement": 0,
+            "provenance": 0,
+            "unresolved": 0
+          },
+          "issues_dropped": 0
+        },
+        "fast": true,
+        "fallback": null
+      },
+      {
+        "status": "ok",
+        "compare_status": "complete",
+        "counts": {
+          "roots": {
+            "from": 12,
+            "to": 12
+          },
+          "paired": 12,
+          "owner_path_pairs": 0,
+          "added": 0,
+          "removed": 0,
+          "type_changed": 0,
+          "duplicate_groups": 0,
+          "invalid": {
+            "from": 0,
+            "to": 0
+          },
+          "unmatched": {
+            "from": 0,
+            "to": 0
+          },
+          "products": {
+            "added": 0,
+            "removed": 0,
+            "changed": 2,
+            "unresolved": 0
+          },
+          "entries": {
+            "entity": 2,
+            "relationship": 0,
+            "property": 0,
+            "representation": 0,
+            "placement": 0,
+            "provenance": 0,
+            "unresolved": 0
+          },
+          "issues_dropped": 0
+        },
+        "fast": true,
+        "fallback": null
+      },
+      {
+        "status": "ok",
+        "sha256": "c75f8ef381507d24dd8813d1d79b24cab85f94cb8c7c250864a382f8f2cffdb3",
+        "total": 2,
+        "continued": true
+      },
+      {
+        "status": "invalid_cursor"
+      }
+    ],
+    "view_report_lifetime": [
+      {
+        "status": "ok"
+      },
+      {
+        "status": "ok"
+      },
+      {
+        "status": "ok"
+      },
+      {
+        "status": "ok"
+      },
+      {
+        "status": "ok",
+        "compare_status": "complete",
+        "counts": {
+          "roots": {
+            "from": 12,
+            "to": 12
+          },
+          "paired": 12,
+          "owner_path_pairs": 0,
+          "added": 0,
+          "removed": 0,
+          "type_changed": 0,
+          "duplicate_groups": 0,
+          "invalid": {
+            "from": 0,
+            "to": 0
+          },
+          "unmatched": {
+            "from": 0,
+            "to": 0
+          },
+          "products": {
+            "added": 0,
+            "removed": 0,
+            "changed": 1,
+            "unresolved": 0
+          },
+          "entries": {
+            "entity": 1,
+            "relationship": 0,
+            "property": 0,
+            "representation": 0,
+            "placement": 0,
+            "provenance": 0,
+            "unresolved": 0
+          },
+          "issues_dropped": 0
+        },
+        "fast": true,
+        "fallback": null
+      },
+      {
+        "status": "ok"
+      },
+      {
+        "status": "ok",
+        "sha256": "d276acbdbc0f7f1503f163449ecb072c9fa652a938ee62eb6786ecee002171c4",
+        "total": 1,
+        "continued": false
+      },
+      {
+        "status": "ok"
+      },
+      {
+        "status": "closed_model"
+      },
+      {
+        "status": "closed_model"
+      }
+    ],
+    "buffered_save_retry": [
+      {
+        "status": "ok"
+      },
+      {
+        "status": "ok"
+      },
+      {
+        "status": "ok",
+        "points": [
+          {
+            "kind": "original",
+            "revision": "0",
+            "storage": "0"
+          },
+          {
+            "kind": "saved",
+            "revision": "0",
+            "storage": "0",
+            "save_generation": "1",
+            "retained": true
+          }
+        ]
+      },
+      {
+        "status": "ok"
+      },
+      {
+        "status": "ok"
+      },
+      {
+        "status": "ok",
+        "points": [
+          {
+            "kind": "original",
+            "revision": "0",
+            "storage": "0"
+          },
+          {
+            "kind": "saved",
+            "revision": "0",
+            "storage": "0",
+            "save_generation": "2",
+            "retained": true
+          }
+        ]
+      }
+    ],
+    "buffered_save_expired_by_clear": [
+      {
+        "status": "ok"
+      },
+      {
+        "status": "ok"
+      },
+      {
+        "status": "ok"
+      },
+      {
+        "status": "stale_revision"
+      },
+      {
+        "status": "ok"
+      },
+      {
+        "status": "ok",
+        "points": [
+          {
+            "kind": "original",
+            "revision": "0",
+            "storage": "0"
+          },
+          {
+            "kind": "saved",
+            "revision": "0",
+            "storage": "0",
+            "save_generation": "0",
+            "retained": true
+          }
+        ]
+      }
+    ],
+    "pristine_clear_invalidates_point_stamp": [
+      {
+        "status": "ok",
+        "revision": "0",
+        "storage": "0"
+      },
+      {
+        "status": "ok"
+      },
+      {
+        "status": "ok",
+        "revision": "0",
+        "storage": "1"
+      },
+      {
+        "status": "endpoint_expired"
+      },
+      {
+        "status": "ok",
+        "points": [
+          {
+            "kind": "original",
+            "revision": "0",
+            "storage": "0"
+          },
+          {
+            "kind": "saved",
+            "revision": "0",
+            "storage": "0",
+            "save_generation": "0",
+            "retained": true
+          },
+          {
+            "kind": "revision",
+            "revision": "0",
+            "storage": "1"
+          }
+        ]
+      },
+      {
+        "status": "ok"
+      },
+      {
+        "status": "ok"
+      },
+      {
+        "status": "ok",
+        "revision": "1",
+        "storage": "1"
+      }
+    ],
+    "malformed_point_name": [
+      {
+        "status": "ok"
+      },
+      {
+        "status": "invalid_argument"
+      },
+      {
+        "status": "invalid_argument"
+      },
+      {
+        "status": "invalid_argument"
+      },
+      {
+        "status": "ok",
+        "points": [
+          {
+            "kind": "original",
+            "revision": "0",
+            "storage": "0"
+          },
+          {
+            "kind": "saved",
+            "revision": "0",
+            "storage": "0",
+            "save_generation": "0",
+            "retained": true
+          },
+          {
+            "kind": "named",
+            "name": "\ufffd",
+            "revision": "0",
+            "storage": "0"
+          }
+        ]
+      },
+      {
+        "status": "ok"
+      }
+    ],
+    "tokens": [
+      {
+        "status": "ok"
+      },
+      {
+        "status": "ok",
+        "compare_status": "complete",
+        "counts": {
+          "roots": {
+            "from": 12,
+            "to": 12
+          },
+          "paired": 12,
+          "owner_path_pairs": 0,
+          "added": 0,
+          "removed": 0,
+          "type_changed": 0,
+          "duplicate_groups": 0,
+          "invalid": {
+            "from": 0,
+            "to": 0
+          },
+          "unmatched": {
+            "from": 0,
+            "to": 0
+          },
+          "products": {
+            "added": 0,
+            "removed": 0,
+            "changed": 1,
+            "unresolved": 0
+          },
+          "entries": {
+            "entity": 1,
+            "relationship": 0,
+            "property": 0,
+            "representation": 0,
+            "placement": 0,
+            "provenance": 0,
+            "unresolved": 0
+          },
+          "issues_dropped": 0
+        },
+        "fast": true,
+        "fallback": null
+      },
+      {
+        "status": "ok",
+        "compare_status": "complete",
+        "counts": {
+          "roots": {
+            "from": 12,
+            "to": 12
+          },
+          "paired": 12,
+          "owner_path_pairs": 0,
+          "added": 0,
+          "removed": 0,
+          "type_changed": 0,
+          "duplicate_groups": 0,
+          "invalid": {
+            "from": 0,
+            "to": 0
+          },
+          "unmatched": {
+            "from": 0,
+            "to": 0
+          },
+          "products": {
+            "added": 0,
+            "removed": 0,
+            "changed": 1,
+            "unresolved": 0
+          },
+          "entries": {
+            "entity": 1,
+            "relationship": 0,
+            "property": 0,
+            "representation": 0,
+            "placement": 0,
+            "provenance": 0,
+            "unresolved": 0
+          },
+          "issues_dropped": 0
+        },
+        "fast": true,
+        "fallback": null
+      },
+      {
+        "status": "ok"
+      },
+      {
+        "status": "ok",
+        "sha256": "d276acbdbc0f7f1503f163449ecb072c9fa652a938ee62eb6786ecee002171c4",
+        "total": 1,
+        "continued": false
+      },
+      {
+        "status": "ok",
+        "sha256": "d276acbdbc0f7f1503f163449ecb072c9fa652a938ee62eb6786ecee002171c4",
+        "total": 1,
+        "continued": false
+      },
+      {
+        "status": "cancelled"
+      },
+      {
+        "status": "ok",
+        "hex": "2743757272656e7427"
+      },
+      {
+        "status": "ok"
+      },
+      {
+        "status": "closed_model"
+      }
+    ]
+  }
+}

@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#e8e5dc" />
+    <meta
+      name="description"
+      content="Browser demos for slopifc: a local IFC viewer, file converter, and engine benchmark. Files never leave the tab."
+    />
+    <title>slopifc examples</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@500;600&family=Space+Grotesk:wght@400;500;700&display=swap"
+      rel="stylesheet"
+    />
+    <style>
+      :root {
+        --paper: #e8e5dc;
+        --surface: #f3f1ea;
+        --ink: #0d0d0d;
+        --mute: #6b6b6b;
+        --line: #c9c5ba;
+      }
+      * { box-sizing: border-box; }
+      html, body { margin: 0; min-height: 100%; }
+      body {
+        font-family: "Space Grotesk", ui-sans-serif, system-ui, sans-serif;
+        color: var(--ink);
+        background: var(--paper);
+        font-synthesis: none;
+      }
+      a { color: inherit; }
+      code {
+        font-family: "IBM Plex Mono", ui-monospace, monospace;
+        font-size: 0.92em;
+      }
+      main {
+        width: min(72rem, calc(100% - 40px));
+        margin: 0 auto;
+        padding: 56px 0 80px;
+      }
+      .kicker {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 10px 14px;
+        margin: 0 0 22px;
+      }
+      .mark {
+        display: inline-flex;
+        align-items: center;
+        padding: 4px 10px;
+        font-family: "IBM Plex Mono", ui-monospace, monospace;
+        font-size: 11px;
+        font-weight: 700;
+        color: var(--surface);
+        background: var(--ink);
+        border: 2px solid var(--ink);
+        text-decoration: none;
+      }
+      .mark:hover { color: var(--ink); background: transparent; }
+      .kicker span {
+        font-family: "IBM Plex Mono", ui-monospace, monospace;
+        font-size: 11px;
+        font-weight: 600;
+        letter-spacing: 0.18em;
+        text-transform: uppercase;
+        color: var(--mute);
+      }
+      h1 {
+        margin: 0 0 14px;
+        font-size: clamp(2.4rem, 7vw, 4.2rem);
+        letter-spacing: -0.045em;
+        line-height: 0.95;
+      }
+      .lede {
+        max-width: 38rem;
+        margin: 0 0 40px;
+        color: var(--mute);
+        font-size: 1.15rem;
+        line-height: 1.5;
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 16px;
+      }
+      article {
+        display: flex;
+        flex-direction: column;
+        min-height: 100%;
+        padding: 24px;
+        background: var(--surface);
+        border: 2px solid var(--ink);
+      }
+      article p.kind {
+        margin: 0 0 18px;
+        font-family: "IBM Plex Mono", ui-monospace, monospace;
+        font-size: 11px;
+        font-weight: 600;
+        letter-spacing: 0.16em;
+        text-transform: uppercase;
+        color: var(--mute);
+      }
+      article h2 {
+        margin: 0 0 10px;
+        font-size: 1.65rem;
+        letter-spacing: -0.03em;
+      }
+      article p.body {
+        flex: 1;
+        margin: 0 0 22px;
+        color: var(--mute);
+        line-height: 1.5;
+      }
+      article a.open {
+        width: fit-content;
+        padding: 9px 14px;
+        font-weight: 700;
+        text-decoration: none;
+        color: var(--surface);
+        background: var(--ink);
+        border: 2px solid var(--ink);
+      }
+      article a.open:hover { color: var(--ink); background: transparent; }
+      footer {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 10px 18px;
+        margin-top: 36px;
+        padding-top: 22px;
+        border-top: 1px solid var(--line);
+        color: var(--mute);
+        font-size: 0.95rem;
+      }
+      footer a { font-weight: 600; }
+      @media (max-width: 860px) {
+        .grid { grid-template-columns: 1fr; }
+        main { padding-top: 36px; }
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <div class="kicker">
+        <a class="mark" href="https://github.com/aectooling/slopifc-public">slopifc</a>
+        <span>examples</span>
+      </div>
+      <h1>IFC in the browser.</h1>
+      <p class="lede">
+        Three static apps on the same Cloudflare Worker. Each one runs
+        <code>@aectooling/slopifc-wasm</code> locally &mdash; opening a file does not upload it.
+      </p>
+      <div class="grid">
+        <article>
+          <p class="kind">viewer</p>
+          <h2>3D IFC viewer</h2>
+          <p class="body">
+            Parse, tessellate, and inspect a model with React Three Fiber.
+            Pick elements, hide categories, and clip a section plane.
+          </p>
+          <a class="open" href="/viewer/">Open viewer</a>
+        </article>
+        <article>
+          <p class="kind">converter</p>
+          <h2>File converter</h2>
+          <p class="body">
+            Turn a local IFC file into OBJ, geometry STEP, or DXF in a
+            short-lived worker, then download the owned blobs.
+          </p>
+          <a class="open" href="/converter/">Open converter</a>
+        </article>
+        <article>
+          <p class="kind">bench</p>
+          <h2>Engine bench</h2>
+          <p class="body">
+            The same product-extract and query workload on slopifc, ifc-lite,
+            and web-ifc, with agreement checks before timing.
+          </p>
+          <a class="open" href="/bench/">Open bench</a>
+        </article>
+      </div>
+      <footer>
+        <span>Built from <code>main</code> by GitHub Actions.</span>
+        <a href="https://github.com/aectooling/slopifc-public">Source</a>
+      </footer>
+    </main>
+  </body>
+</html>

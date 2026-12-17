@@ -1,0 +1,180 @@
+/** Compact value format v1 from edit/value.zig; canonical STEP stays in Zig. */
+import { IfcError, IfcInvalidArgumentError, editErrorContext } from '../errors.js'
+import { toExpressID } from '../core/values.js'
+
+/** Edit IDs accept safe integer numbers or lossless u64 bigints. Zero is invalid. */
+export function editEntityId(id: number | bigint): bigint {
+  try {
+    const normalized = toExpressID(id)
+    if (normalized === 0n) throw new IfcInvalidArgumentError('entity ID must be greater than zero')
+    return normalized
+  } catch (error) {
+    if (error instanceof IfcError) {
+      error.code = 'invalid_entity_id'
+      const recovery = typeof id === 'number' && Number.isInteger(id) && id > Number.MAX_SAFE_INTEGER
+        ? 'Pass the original lossless ID as a bigint; do not convert an already rounded number.'
+        : 'Use a positive whole-number entity ID within the unsigned 64-bit range.'
+      error.message = `Invalid entity ID ${String(id)} (${typeof id}): ${id === 0 || id === 0n ? 'entity ID must be greater than zero' : typeof id === 'number' && id > Number.MAX_SAFE_INTEGER ? 'number is outside the safe integer range' : 'expected a positive whole number in the unsigned 64-bit range'}. Recovery: ${recovery}`
+      error.receivedKind = typeof id
+      error.expectedKind = 'positive u64 bigint or safe integer number'
+    }
+    return editErrorContext(error, {})
+  }
+}
+
+export type EditValue =
+  | { kind: 'omitted' | 'derived' }
+  | { kind: 'integer'; value: bigint }
+  | { kind: 'real32' | 'real64'; value: number }
+  | { kind: 'boolean'; value: boolean }
+  | { kind: 'logical'; value: boolean | 'unknown' }
+  | { kind: 'string' | 'enumeration'; value: string }
+  | { kind: 'binary'; bytes: Uint8Array; bitLength: bigint }
+  | { kind: 'ref'; expressID: bigint | number }
+  | { kind: 'typed'; name: string; value: EditValue }
+  | { kind: 'list'; values: readonly EditValue[] }
+
+/**
+ * Copy caller arrays by index, never through their iterator, so an array
+ * subclass or custom iterator cannot change which items are read.
+ */
+export function copyArray<T, U = T>(values: ArrayLike<T>, map?: (value: T, index: number) => U): U[] {
+  const length = values.length
+  const copy = new Array<U>(length)
+  for (let index = 0; index < length; index++) copy[index] = map ? map(values[index]!, index) : values[index] as unknown as U
+  return copy
+}
+
+/**
+ * Read a caller string once, before revision checks. Objects with toString are
+ * converted here; a missing or null value stays as is so validation refuses it
+ * instead of writing the text 'undefined' or 'null'.
+ */
+export function copyText<T>(value: T): T | string {
+  return value === undefined || value === null || typeof value === 'string' ? value : String(value)
+}
+
+/** Copy caller bytes. Non-views are refused rather than coerced (a number would become zero-filled bytes). */
+// Intrinsic getters read a typed array's internal slots, so a subclass can't
+// change the answer by overriding `buffer`, `length` or Symbol.toStringTag.
+// They also work for arrays from another realm.
+const typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype) as object
+const typedArrayName = Object.getOwnPropertyDescriptor(typedArrayPrototype, Symbol.toStringTag)!.get!
+
+/** Only a real Uint8Array is accepted; a DataView or other view would be reinterpreted. */
+export function copyBytes(bytes: Uint8Array, name: string): Uint8Array {
+  if (typedArrayName.call(bytes) !== 'Uint8Array') throw new IfcInvalidArgumentError(`${name} must be a Uint8Array`)
+  // One snapshot from internal slots: sizing and copying separately could race
+  // with another worker growing a shared buffer (#370 final check, Sol).
+  return new Uint8Array(bytes)
+}
+
+/** Materialize caller-provided values before validation and publication. */
+export function copyEditValue(value: EditValue, depth = 0): EditValue {
+  const kind = value.kind
+  if (depth > 64 || (depth === 64 && (kind === 'list' || kind === 'typed'))) {
+    throw new IfcInvalidArgumentError('edit value nesting exceeds 64')
+  }
+  switch (kind) {
+    case 'typed': return { kind, name: value.name, value: copyEditValue(value.value, depth + 1) }
+    case 'list': return { kind, values: copyArray(value.values, child => copyEditValue(child, depth + 1)) }
+    case 'binary': return { kind, bytes: copyBytes(value.bytes, 'binary edit value'), bitLength: value.bitLength }
+    case 'ref': return { kind, expressID: value.expressID }
+    case 'omitted': case 'derived': return { kind }
+    case 'string': case 'enumeration': return { kind, value: copyText(value.value) as string }
+    case 'integer': case 'real32': case 'real64': case 'boolean': case 'logical':
+      return { kind, value: value.value } as EditValue
+    default: return { kind } as EditValue
+  }
+}
+
+/** TextEncoder replaces unpaired UTF-16 surrogates; edit input must be exact. */
+export function validateEditString(value: string): void {
+  if (typeof value !== 'string') throw new IfcInvalidArgumentError(`edit string value must be a string, received ${value === null ? 'null' : typeof value}`)
+  for (let i = 0; i < value.length; i++) {
+    const unit = value.charCodeAt(i)
+    if (unit >= 0xd800 && unit <= 0xdbff) {
+      const low = value.charCodeAt(++i)
+      if (!(low >= 0xdc00 && low <= 0xdfff)) throw new IfcInvalidArgumentError('edit string contains a lone UTF-16 surrogate')
+    } else if (unit >= 0xdc00 && unit <= 0xdfff) {
+      throw new IfcInvalidArgumentError('edit string contains a lone UTF-16 surrogate')
+    }
+  }
+}
+
+class Encoder {
+  private chunks: Uint8Array[] = []
+  private length = 0
+  add(bytes: Uint8Array) {
+    if (this.length + bytes.length > 0xffffffff) throw new IfcInvalidArgumentError('edit value exceeds wasm32 byte length')
+    this.chunks.push(bytes); this.length += bytes.length
+  }
+  byte(value: number) { this.add(Uint8Array.of(value)) }
+  word(value: number) {
+    if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) throw new IfcInvalidArgumentError('edit count/length must be u32')
+    const bytes = new Uint8Array(4); new DataView(bytes.buffer).setUint32(0, value, true); this.add(bytes)
+  }
+  blob(value: string) { validateEditString(value); const bytes = new TextEncoder().encode(value); this.word(bytes.length); this.add(bytes) }
+  value(value: EditValue, depth = 0): void {
+    if (depth > 64 || (depth === 64 && (value.kind === 'list' || value.kind === 'typed'))) throw new IfcInvalidArgumentError('edit value nesting exceeds 64')
+    const integer = (v: bigint, signed = false) => {
+      if (typeof v !== 'bigint') {
+        const error = new IfcInvalidArgumentError('integer values must be bigint')
+        Object.assign(error, { code: 'invalid_value', expectedKind: 'bigint', receivedKind: typeof v })
+        throw error
+      }
+      if (v < (signed ? -(1n << 63n) : 0n) || v > (signed ? (1n << 63n) - 1n : (1n << 64n) - 1n)) throw new IfcInvalidArgumentError('edit integer is outside its 64-bit range')
+      const bytes = new Uint8Array(8), view = new DataView(bytes.buffer)
+      if (signed) view.setBigInt64(0, v, true); else view.setBigUint64(0, v, true)
+      this.add(bytes)
+    }
+    switch (value.kind) {
+      case 'omitted': this.byte(0); break
+      case 'derived': this.byte(1); break
+      case 'integer': this.byte(2); integer(value.value, true); break
+      case 'real32': case 'real64': {
+        this.byte(value.kind === 'real32' ? 3 : 4)
+        const bytes = new Uint8Array(value.kind === 'real32' ? 4 : 8), view = new DataView(bytes.buffer)
+        if (value.kind === 'real32') view.setFloat32(0, value.value, true); else view.setFloat64(0, value.value, true)
+        this.add(bytes); break
+      }
+      case 'boolean': this.byte(5); this.byte(value.value ? 1 : 0); break
+      case 'logical': this.byte(6); this.byte(value.value === 'unknown' ? 2 : value.value ? 1 : 0); break
+      case 'string': this.byte(7); this.blob(value.value); break
+      case 'binary': {
+        const bits = value.bitLength
+        if (typeof bits !== 'bigint' || bits < 0n || bits > 0xffffffffffffffffn || BigInt(value.bytes.length) !== (bits + 7n) / 8n) {
+          throw new IfcInvalidArgumentError('edit binary byte count must equal ceil(bitLength / 8) for a u64 bit length')
+        }
+        const unused = Number((8n - bits % 8n) % 8n)
+        if (unused !== 0 && (value.bytes[value.bytes.length - 1]! & ((1 << unused) - 1)) !== 0) {
+          throw new IfcInvalidArgumentError('edit binary unused trailing bits must be zero')
+        }
+        this.byte(8); integer(bits); this.add(value.bytes); break
+      }
+      case 'enumeration': this.byte(9); this.blob(value.value); break
+      case 'ref': this.byte(10); integer(editEntityId(value.expressID)); break
+      case 'typed': this.byte(11); this.blob(value.name); this.value(value.value, depth + 1); break
+      case 'list': this.byte(12); this.word(value.values.length); for (const child of value.values) this.value(child, depth + 1); break
+      default: throw new IfcInvalidArgumentError(`unknown edit value kind '${String((value as { kind: unknown }).kind)}'`)
+    }
+  }
+  finish() {
+    const bytes = new Uint8Array(this.length)
+    let offset = 0
+    for (const chunk of this.chunks) { bytes.set(chunk, offset); offset += chunk.length }
+    return bytes
+  }
+}
+export function encodeEditValue(value: EditValue): Uint8Array {
+  try { const encoder = new Encoder(); encoder.value(value); return encoder.finish() }
+  catch (error) { return editErrorContext(error, {}) }
+}
+/** Entity tuple: count + v1 values; tuple is excluded from container depth. */
+export function encodeEditAttributes(values: readonly EditValue[]): Uint8Array {
+  try {
+    const encoder = new Encoder(); encoder.word(values.length)
+    for (const value of values) encoder.value(value)
+    return encoder.finish()
+  } catch (error) { return editErrorContext(error, {}) }
+}

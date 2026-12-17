@@ -1,0 +1,501 @@
+#!/usr/bin/env python3
+"""Classify changed paths for the Pure build workflow."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import tempfile
+import tomllib
+from pathlib import Path
+
+
+FLAGS = (
+    "native", "python", "wasm", "viewer", "converter", "bench", "deploy",
+    "release", "release_wheel",
+)
+
+# Deploy examples publishes all three apps. Routine CI runs on pushes to main
+# (not PR branches), so a push runs every affected check and widens any site
+# change to all three apps so the deployed commit is checked as a whole.
+SITE_FLAGS = ("viewer", "converter", "bench", "deploy")
+
+RELEASE_HELPERS = {
+    ".github/workflows/deploy-examples.yml",
+    ".github/workflows/release.yml",
+    "scripts/bump-version",
+    "scripts/check-release-version",
+    "scripts/check-wheel-contents",
+    "scripts/check-python-abi-symbols",
+    "scripts/collect-wheel-artifacts",
+    "scripts/install-and-smoke-wheel",
+    "scripts/publish-npm-tarball",
+    "scripts/setup-macos-wheel-python",
+    "scripts/smoke-python-wheel.py",
+    "packages/python/hatch_build.py",
+    "packages/python/pyproject.toml",
+    "packages/python/tests/conftest.py",
+    "packages/wasm/scripts/clean-dist.mjs",
+    "packages/wasm/scripts/copy-legal-files.mjs",
+    "packages/wasm/scripts/copy-wasm.mjs",
+    "packages/wasm/scripts/strip-dwarf.mjs",
+    "packages/wasm/scripts/check-pack-contents.mjs",
+    "packages/wasm/scripts/check-consumers.mjs",
+    "packages/wasm/scripts/check-example-consumer.mjs",
+}
+
+# These changes affect the real wheel build or its verification. Other release
+# helpers still run their contract tests, but do not need to compile a wheel.
+WHEEL_RELEASE_HELPERS = {
+    ".github/workflows/release.yml",
+    "scripts/check-wheel-contents",
+    "scripts/check-python-abi-symbols",
+    "scripts/collect-wheel-artifacts",
+    "scripts/install-and-smoke-wheel",
+    "scripts/smoke-python-wheel.py",
+    "packages/python/hatch_build.py",
+    "packages/python/pyproject.toml",
+}
+
+# The workflow invokes these paths from the release source checkout. The npm
+# verifiers come from the workflow commit, but consume fixtures and examples
+# from that checkout. Check them before starting any artifact builds.
+RELEASE_SOURCE_FILES = (
+    "scripts/check-release-version",
+    "scripts/check-wheel-contents",
+    "scripts/check-python-abi-symbols",
+    "scripts/collect-wheel-artifacts",
+    "scripts/install-and-smoke-wheel",
+    "scripts/setup-macos-wheel-python",
+    "scripts/smoke-python-wheel.py",
+    "packages/python/pyproject.toml",
+    "packages/wasm/package.json",
+    "packages/wasm/tests/consumer/node.mjs",
+    "packages/wasm/tests/consumer/public-api.ts",
+    "packages/wasm/tests/consumer/tsconfig.json",
+    "packages/wasm/tests/consumer/vite/index.html",
+    *(
+        f"examples/{name}/{file}"
+        for name in ("ifc-viewer", "ifc-converter", "ifc-bench")
+        for file in ("package.json", "tsconfig.json")
+    ),
+)
+RELEASE_SOURCE_DIRS = (
+    "packages/wasm/src",
+    "packages/wasm/scripts",
+    "packages/wasm/tests/consumer/vite",
+)
+
+
+def check_python_metadata(root: Path) -> None:
+    """Read the declared project readme without invoking the wheel build hook."""
+    project_file = root / "packages/python/pyproject.toml"
+    try:
+        with project_file.open("rb") as stream:
+            metadata = tomllib.load(stream)
+    except (OSError, UnicodeError, tomllib.TOMLDecodeError) as error:
+        raise ValueError(f"cannot read Python project metadata {project_file}: {error}") from error
+
+    project = metadata.get("project")
+    if not isinstance(project, dict):
+        raise ValueError(f"missing [project] in {project_file}")
+    readme = project.get("readme")
+    if readme is None:
+        return  # PEP 621 allows projects without a readme.
+    if isinstance(readme, str):
+        filename = readme
+    elif isinstance(readme, dict):
+        if not isinstance(readme.get("content-type"), str) or not readme["content-type"]:
+            raise ValueError(f"readme in {project_file} needs a content-type")
+        if ("file" in readme) == ("text" in readme):
+            raise ValueError(f"readme in {project_file} must specify exactly one of file or text")
+        if "text" in readme:
+            if not isinstance(readme["text"], str):
+                raise ValueError(f"readme text in {project_file} must be a string")
+            return
+        filename = readme["file"]
+    else:
+        raise ValueError(f"readme in {project_file} must be a path or table")
+    if not isinstance(filename, str) or not filename:
+        raise ValueError(f"readme file in {project_file} must be a nonempty path")
+    readme_file = project_file.parent / filename
+    try:
+        readme_file.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as error:
+        raise ValueError(f"cannot read Python project readme {readme_file} as UTF-8: {error}") from error
+
+
+def check_release_source(root: Path) -> None:
+    """Check the inputs this workflow needs before launching build jobs."""
+    missing = [path for path in RELEASE_SOURCE_FILES if not (root / path).is_file()]
+    missing += [path + "/" for path in RELEASE_SOURCE_DIRS if not (root / path).is_dir()]
+    if missing:
+        raise ValueError("release source is missing required files: " + ", ".join(missing))
+    check_python_metadata(root)
+
+
+def classify(paths: list[str]) -> dict[str, bool]:
+    selected = {flag: False for flag in FLAGS}
+
+    def enable(*flags: str) -> None:
+        for flag in flags:
+            selected[flag] = True
+
+    for path in paths:
+        if path in {"scripts/ci-changes", "scripts/ci_policy.py", ".github/workflows/pure-build.yml"}:
+            enable(*FLAGS)
+            continue
+
+        if path in RELEASE_HELPERS:
+            enable("release")
+            if path in WHEEL_RELEASE_HELPERS:
+                enable("release_wheel")
+        if path == ".github/workflows/release.yml":
+            enable("wasm")
+        if path == "scripts/check-python-abi-symbols":
+            enable("python")
+
+        if path in {"LICENSE", "THIRD_PARTY_NOTICES.md"}:
+            enable("python", "wasm")
+            continue
+
+        # The routing self-test always validates the Python metadata and its
+        # declared readme, including deletions, without starting a build job.
+        if path.endswith(".md"):
+            continue
+
+        if path in {"build.zig", "build.zig.zon"} or path.startswith(
+            ("src/slopifc/", "codegen/")
+        ):
+            enable("native", "python", "wasm", "viewer", "converter", "bench")
+        elif path.startswith("src/cli/"):
+            enable("native")
+        elif path.startswith(("packages/python/", "include/", "examples/python/")):
+            enable("python")
+        elif path.startswith("packages/wasm/"):
+            enable("wasm")
+            if (
+                path.startswith("packages/wasm/src/")
+                or path
+                in {
+                    "packages/wasm/package.json",
+                    "packages/wasm/bun.lock",
+                    "packages/wasm/tsconfig.base.json",
+                    "packages/wasm/tsconfig.build.json",
+                    "packages/wasm/tsconfig.json",
+                    "packages/wasm/scripts/copy-wasm.mjs",
+                    "packages/wasm/scripts/strip-dwarf.mjs",
+                    "packages/wasm/scripts/check-example-consumer.mjs",
+                    "packages/wasm/scripts/check-consumers.mjs",
+                }
+            ):
+                enable("viewer", "converter", "bench")
+        elif path == "testdata/column.ifc":
+            enable("python", "wasm")
+        elif path == "testdata/wall_with_opening.ifc":
+            enable("python", "wasm", "viewer")
+        elif path == "testdata/rich.ifc":
+            enable("bench", "deploy")
+        elif path.startswith("examples/ifc-viewer/") or path == "shared/geometry-advice.json":
+            enable("viewer")
+        elif path.startswith("examples/ifc-converter/"):
+            enable("converter")
+        elif path.startswith("examples/ifc-bench/"):
+            enable("bench")
+        elif path.startswith("examples/scripts/"):
+            enable("viewer", "converter", "bench", "deploy")
+        elif (
+            path.startswith("examples/pages/")
+            or path == "examples/wrangler.toml"
+            or path == ".github/workflows/deploy-examples.yml"
+        ):
+            enable("deploy")
+
+    return selected
+
+
+def route(event: str, paths: list[str], tag: str = "") -> dict[str, str]:
+    # Release preflight copies this file alone into .release-verifier; only CI
+    # routing uses the shared policy module from the complete checkout.
+    from ci_policy import LINUX_RUNNER, NATIVE_RUNNERS, full_validation
+
+    full = full_validation(event, tag)
+    selected = classify(paths) if event in {"pull_request", "push"} else dict.fromkeys(FLAGS, full)
+    if event == "push" and any(selected[flag] for flag in SITE_FLAGS):
+        for flag in SITE_FLAGS:
+            selected[flag] = True
+    return {
+        **{flag: str(enabled).lower() for flag, enabled in selected.items()},
+        "full": str(full).lower(),
+        "native_matrix": json.dumps(NATIVE_RUNNERS if full else [LINUX_RUNNER], separators=(",", ":")),
+    }
+
+
+def self_test() -> None:
+    cases = {
+        "docs": (["docs/releasing.md"], set()),
+        "release workflow": ([".github/workflows/release.yml"], {"release", "release_wheel", "wasm"}),
+        "wheel release helper": (["scripts/check-wheel-contents"], {"release", "release_wheel"}),
+        "wheel collection": (["scripts/collect-wheel-artifacts"], {"release", "release_wheel"}),
+        "wheel smoke": (["scripts/install-and-smoke-wheel"], {"release", "release_wheel"}),
+        "macOS wheel setup": (["scripts/setup-macos-wheel-python"], {"release"}),
+        "Python test provenance": (["packages/python/tests/conftest.py"], {"python", "release"}),
+        "deployment workflow contract": ([".github/workflows/deploy-examples.yml"], {"deploy", "release"}),
+        # Checked on every routing run; a readme-only change needs no build job.
+        "Python package readme": (["packages/python/README.md"], set()),
+        "Python ABI check": (["scripts/check-python-abi-symbols"], {"python", "release", "release_wheel"}),
+        "wheel build hook": (["packages/python/hatch_build.py"], {"python", "release", "release_wheel"}),
+        "Python package metadata": (["packages/python/pyproject.toml"], {"python", "release", "release_wheel"}),
+        "npm legal files": (["packages/wasm/scripts/copy-legal-files.mjs"], {"wasm", "release"}),
+        "release version": (["scripts/check-release-version"], {"release"}),
+        "local npm publisher": (["scripts/publish-npm-tarball"], {"release"}),
+        "npm and wheel helpers": (
+            ["scripts/publish-npm-tarball", "scripts/check-wheel-contents"],
+            {"release", "release_wheel"},
+        ),
+        "native CLI": (["src/cli/main.zig"], {"native"}),
+        "Python": (["packages/python/tests/test_smoke.py"], {"python"}),
+        "WASM test": (["packages/wasm/tests/smoke.test.ts"], {"wasm"}),
+        "WASM check script": (
+            ["packages/wasm/scripts/check-consumers.mjs"],
+            {"wasm", "viewer", "converter", "bench", "release"},
+        ),
+        "packed example consumer check": (
+            ["packages/wasm/scripts/check-example-consumer.mjs"],
+            {"wasm", "viewer", "converter", "bench", "release"},
+        ),
+        "WASM source": (
+            ["packages/wasm/src/core/runtime.ts"],
+            {"wasm", "viewer", "converter", "bench"},
+        ),
+        "viewer": (["examples/ifc-viewer/src/Viewer.tsx"], {"viewer"}),
+        "shared geometry advice": (["shared/geometry-advice.json"], {"viewer"}),
+        "viewer docs": (["examples/ifc-viewer/README.md"], set()),
+        "deployment": (["examples/pages/index.html"], {"deploy"}),
+        "benchmark demo fixture": (["testdata/rich.ifc"], {"bench", "deploy"}),
+        "shared example scripts": (
+            ["examples/scripts/prepare-assets.mjs"],
+            {"viewer", "converter", "bench", "deploy"},
+        ),
+        "core": (
+            ["src/slopifc/root.zig"],
+            {"native", "python", "wasm", "viewer", "converter", "bench"},
+        ),
+        "core rename": (
+            ["src/slopifc/old.zig", "src/cli/new.zig"],
+            {"native", "python", "wasm", "viewer", "converter", "bench"},
+        ),
+        "schema generator": (
+            ["codegen/templates.py"],
+            {"native", "python", "wasm", "viewer", "converter", "bench"},
+        ),
+        "schema source": (
+            ["codegen/schemas/IFC4.exp"],
+            {"native", "python", "wasm", "viewer", "converter", "bench"},
+        ),
+        "routing": (["scripts/ci-changes"], set(FLAGS)),
+    }
+    for name, (paths, expected) in cases.items():
+        actual = {flag for flag, enabled in classify(paths).items() if enabled}
+        if actual != expected:
+            raise SystemExit(f"{name}: got {sorted(actual)}, expected {sorted(expected)}")
+    for path in RELEASE_HELPERS:
+        if not classify([path])["release"]:
+            raise AssertionError(f"release helper is not routed: {path}")
+    if not WHEEL_RELEASE_HELPERS <= RELEASE_HELPERS:
+        raise AssertionError("wheel helpers must also run the release contract tests")
+    for path in WHEEL_RELEASE_HELPERS:
+        if not classify([path])["release_wheel"]:
+            raise AssertionError(f"wheel helper is not routed: {path}")
+    for path in RELEASE_HELPERS - WHEEL_RELEASE_HELPERS:
+        if classify([path])["release_wheel"]:
+            raise AssertionError(f"unrelated helper builds a wheel: {path}")
+    for tag, flag, valid in (
+        ("v1.2.3", "false", True),
+        ("v1.2.3-rc.1", "true", True),
+        ("v1.2.3", "true", False),
+        ("v1.2.3-rc.1", "false", False),
+        ("v1.2.3", "", False),
+    ):
+        try:
+            check_release_flags(tag, flag)
+        except ValueError:
+            if valid:
+                raise
+        else:
+            if not valid:
+                raise AssertionError(f"accepted inconsistent release flags: {tag}, {flag}")
+    self_test_python_metadata()
+    self_test_release_source()
+    root = Path(__file__).resolve().parents[1]
+    check_python_metadata(root)
+    check_release_preflight_workflow(root)
+    print("CI change routing self-test passed")
+
+
+def expect_invalid(action, message: str) -> None:
+    try:
+        action()
+    except ValueError as error:
+        if message not in str(error):
+            raise AssertionError(f"expected {message!r}, got {error!s}") from error
+    else:
+        raise AssertionError(f"expected validation failure containing {message!r}")
+
+
+def self_test_python_metadata() -> None:
+    with tempfile.TemporaryDirectory(prefix="slopifc-metadata-") as directory:
+        root = Path(directory)
+        package = root / "packages/python"
+        package.mkdir(parents=True)
+        project = package / "pyproject.toml"
+        readme = package / "README.md"
+        project.write_text('[project]\nreadme = "README.md"\n', encoding="utf-8")
+        readme.write_text("Valid UTF-8: café\n", encoding="utf-8")
+        check_python_metadata(root)
+        readme.unlink()
+        expect_invalid(lambda: check_python_metadata(root), "README.md")
+        readme.write_bytes(b"\xff")
+        expect_invalid(lambda: check_python_metadata(root), "UTF-8")
+        readme.write_text("A readme\n", encoding="utf-8")
+        project.write_text(
+            '[project]\nreadme = {file = "README.md", content-type = "text/markdown"}\n',
+            encoding="utf-8",
+        )
+        check_python_metadata(root)
+        project.write_text(
+            '[project]\nreadme = {text = "inline", content-type = "text/plain"}\n',
+            encoding="utf-8",
+        )
+        readme.unlink()
+        check_python_metadata(root)
+        project.write_text('[project]\nreadme = {file = "README.md"}\n', encoding="utf-8")
+        expect_invalid(lambda: check_python_metadata(root), "content-type")
+        project.write_text('[project\n', encoding="utf-8")
+        expect_invalid(lambda: check_python_metadata(root), "project metadata")
+
+
+def self_test_release_source() -> None:
+    with tempfile.TemporaryDirectory(prefix="slopifc-release-source-") as directory:
+        root = Path(directory)
+        for path in RELEASE_SOURCE_FILES:
+            target = root / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("", encoding="utf-8")
+        for path in RELEASE_SOURCE_DIRS:
+            (root / path).mkdir(parents=True, exist_ok=True)
+        project = root / "packages/python/pyproject.toml"
+        project.write_text('[project]\nreadme = "README.md"\n', encoding="utf-8")
+        (project.parent / "README.md").write_text("readme\n", encoding="utf-8")
+        check_release_source(root)
+        for path in (
+            "packages/wasm/tests/consumer/public-api.ts",
+            "packages/wasm/tests/consumer/tsconfig.json",
+            "scripts/check-python-abi-symbols",
+            "scripts/setup-macos-wheel-python",
+        ):
+            target = root / path
+            target.unlink()
+            expect_invalid(lambda: check_release_source(root), path)
+            target.write_text("", encoding="utf-8")
+        (project.parent / "README.md").write_bytes(b"\xff")
+        expect_invalid(lambda: check_release_source(root), "UTF-8")
+
+
+def check_release_preflight_workflow(root: Path) -> None:
+    workflow = (root / ".github/workflows/release.yml").read_text(encoding="utf-8")
+    validation = workflow.split("  validate-release:\n", 1)[1].split("\n  build-npm:", 1)[0]
+    name = "Check out release verifier from the workflow commit"
+    checkout = validation.split(f"      - name: {name}\n", 1)[1].split("\n      - ", 1)[0]
+    if "        if:" in checkout:
+        raise AssertionError("release verifier checkout must cover releases and dry runs")
+    for item in (
+        "ref: ${{ github.workflow_sha }}",
+        "path: .release-verifier",
+        "sparse-checkout: scripts/ci-changes",
+    ):
+        if item not in checkout:
+            raise AssertionError(f"{name} must contain {item}")
+    preflight = 'python3 .release-verifier/scripts/ci-changes --check-release-source .'
+    if preflight not in validation or validation.index(preflight) > validation.index("      - name: Check release version contract"):
+        raise AssertionError("release source preflight must run before release version checks and artifact jobs")
+
+
+def check_release_flags(tag: str, prerelease: str) -> None:
+    # The version checker validates the tag first. A hyphen denotes the
+    # prerelease portion of the supported semantic-version syntax.
+    if prerelease not in {"true", "false"} or ("-" in tag) != (prerelease == "true"):
+        raise ValueError(f"release prerelease flag {prerelease!r} does not match tag {tag!r}")
+
+
+def check_workflow(path: str) -> None:
+    workflow = Path(path).read_text(encoding="utf-8")
+    command = 'git diff --no-renames --name-only -z "$base" "$head"'
+    if command not in workflow:
+        raise SystemExit(f"{path} must classify both sides of renamed paths")
+    python_abi_step = """      - name: Check Python ABI symbols
+        if: needs.changes.outputs.python == 'true' && needs.changes.outputs.release_wheel != 'true'
+        run: python scripts/check-python-abi-symbols packages/python/src/slopifc/_slopifc_core.so"""
+    if python_abi_step not in workflow:
+        raise SystemExit(f"{path} must check the source ABI on source-only Python changes")
+    if "python scripts/check-python-abi-symbols wheelhouse" not in workflow:
+        raise SystemExit(f"{path} must check the release wheel ABI")
+    print(f"{path}: routing and Python ABI guards are present")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--null", action="store_true", help="read NUL-separated paths")
+    parser.add_argument("--event", help="emit event-aware routes and platform matrix")
+    parser.add_argument("--tag", default="", help="release tag for event routing")
+    checks = parser.add_mutually_exclusive_group()
+    checks.add_argument("--self-test", action="store_true")
+    checks.add_argument("--check-workflow", metavar="PATH")
+    checks.add_argument("--check-release-flags", nargs=2, metavar=("TAG", "PRERELEASE"))
+    checks.add_argument("--check-release-source", metavar="PATH")
+    args = parser.parse_args()
+
+    if args.self_test:
+        try:
+            self_test()
+        except ValueError as error:
+            print(error, file=sys.stderr)
+            return 1
+        return 0
+
+    if args.check_workflow:
+        check_workflow(args.check_workflow)
+        return 0
+
+    if args.check_release_flags:
+        try:
+            check_release_flags(*args.check_release_flags)
+        except ValueError as error:
+            print(error, file=sys.stderr)
+            return 1
+        return 0
+
+    if args.check_release_source:
+        try:
+            check_release_source(Path(args.check_release_source))
+        except ValueError as error:
+            print(error, file=sys.stderr)
+            return 1
+        print("release source compatibility preflight passed")
+        return 0
+
+    raw = sys.stdin.buffer.read() if not args.event or args.event in {"pull_request", "push"} else b""
+    separator = b"\0" if args.null else b"\n"
+    paths = [item.decode("utf-8") for item in raw.split(separator) if item]
+    if args.event:
+        for key, value in route(args.event, paths, args.tag).items():
+            print(f"{key}={value}")
+        return 0
+    for flag, enabled in classify(paths).items():
+        print(f"{flag}={'true' if enabled else 'false'}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

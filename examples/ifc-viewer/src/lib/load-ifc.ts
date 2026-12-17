@@ -1,0 +1,456 @@
+import {
+  Box3,
+  Matrix4,
+  Vector3,
+} from 'three'
+import {
+  createSlopIfc,
+  toSafeNumber,
+  type IfcOwnedSnapshot,
+  type IfcBootstrapOptions,
+  type IfcRenderData,
+  type PrepareSnapshotPhase,
+  type PrepareSnapshotProgress,
+} from '@aectooling/slopifc-wasm'
+import { coverageSummary, GEOMETRY_DIAGNOSTIC_CAPACITY, geometryCoverage } from './geometry-coverage'
+import { createViewerRenderResources, rootTransformFromRenderData } from './batched-mesh-groups'
+import { extractModelStructure } from './model-structure'
+import { SectionOutlineController } from './section-outline-controller'
+import { resolveInstanceLevels } from './viewer-spatial'
+import { createElementPropertyResolver, PROPERTY_CACHE_ENTRIES } from './element-properties'
+import { extractRooms } from './room-data'
+import { LoadPerformance } from './load-performance'
+import { createExportIdentity } from './export-identity'
+import type {
+  IfcLoadProgress,
+  IfcLoadSource,
+  LoadedIfc,
+  ViewerInstance,
+  ViewerWorldOffset,
+} from '../types'
+
+let runtimePromise: ReturnType<typeof createSlopIfc> | undefined
+
+export function viewerRuntime() {
+  if (runtimePromise !== undefined) return runtimePromise
+  const wasmUrl = new URL(
+    `${import.meta.env.BASE_URL}slopifc.wasm`,
+    window.location.href,
+  ).href
+  runtimePromise = createSlopIfc({ wasmUrl })
+  runtimePromise.catch(() => {
+    runtimePromise = undefined
+  })
+  return runtimePromise
+}
+
+function abortError() {
+  return new DOMException('The IFC load was cancelled.', 'AbortError')
+}
+
+export const VIEWER_SNAPSHOT_OPTIONS = {
+  includeGridAxes: true,
+  includeLevels: true,
+  includeProductStructure: true,
+  semanticIndex: 'tolerant',
+  render: {
+    // Keep voids for optional room-view overlays. Native preparation chooses
+    // the primary building/analytical frame independently of these overlays.
+    scopes: ['building', 'analytical', 'void'],
+    // Keep every product that prepares and report the rest. Strict mode
+    // rejects the whole model on the first partial product or fallback; the
+    // viewer discloses coverage instead (see geometry-coverage.ts).
+    diagnostics: 'best_effort',
+    diagnosticCapacity: GEOMETRY_DIAGNOSTIC_CAPACITY,
+    coordinateToOrigin: true,
+    subtractOpenings: true,
+    includeBounds: true,
+    // The viewer uses flat shading, so face normals come from screen-space
+    // derivatives. Omitting unused vertex normals halves the vertex payload.
+    includeNormals: false,
+  },
+  metadata: {
+    entityTypes: ['IFCPRODUCT', 'IFCPROJECT'],
+    includeSubtypes: true,
+    attributes: [
+      'Name',
+      'GlobalId',
+      'Description',
+      'ObjectType',
+      'PredefinedType',
+      'Tag',
+      'LongName',
+    ],
+  },
+} as const
+
+const SNAPSHOT_PHASE_PROGRESS: Record<PrepareSnapshotPhase, number> = {
+  initializing: 0.04,
+  opening: 0.1,
+  preparing: 0.42,
+  structure: 0.46,
+  copying: 0.88,
+  transferring: 0.95,
+}
+
+export function boundsFromRenderData(renderData: IfcRenderData, root: Matrix4) {
+  const box = new Box3(
+    new Vector3(
+      renderData.modelBounds[0] ?? 0,
+      renderData.modelBounds[1] ?? 0,
+      renderData.modelBounds[2] ?? 0,
+    ),
+    new Vector3(
+      renderData.modelBounds[3] ?? 0,
+      renderData.modelBounds[4] ?? 0,
+      renderData.modelBounds[5] ?? 0,
+    ),
+  )
+  box.applyMatrix4(root)
+  return {
+    minElevation: box.min.y,
+    maxElevation: box.max.y,
+    minX: box.min.x,
+    maxX: box.max.x,
+    minZ: box.min.z,
+    maxZ: box.max.z,
+  }
+}
+
+export function buildInstances(
+  renderData: IfcRenderData,
+  typeNames: ReadonlyMap<number, string>,
+  root: Matrix4,
+  productStructure: NonNullable<IfcOwnedSnapshot['productStructure']> = [],
+): { instances: ViewerInstance[]; categories: Map<string, number>; triangleCount: number } {
+  const instances: ViewerInstance[] = []
+  const categories = new Map<string, number>()
+  const counted = new Set<number>()
+  const local = new Matrix4()
+  const world = new Box3()
+  const scratch = new Box3()
+  const min = new Vector3()
+  const max = new Vector3()
+  let triangleCount = 0
+  const structureByExpressID = new Map(
+    productStructure.map((item) => [item.expressID, item]),
+  )
+
+  for (let instanceIndex = 0; instanceIndex < renderData.instances.count; instanceIndex++) {
+    const geometryIndex = renderData.instances.geometryIndices[instanceIndex] ?? 0
+    const materialIndex = renderData.instances.materialIndices[instanceIndex] ?? 0
+    const entityIndex = renderData.instances.entityIndices[instanceIndex] ?? 0
+    const expressID = toSafeNumber(
+      renderData.entities.expressIDs[entityIndex] ?? 0n,
+      'express ID',
+    )
+    const typeID = renderData.entities.typeIDs[entityIndex] ?? 0
+    const category = typeNames.get(typeID) ?? `TYPE_${typeID}`
+    const structure = structureByExpressID.get(expressID)
+    if (!counted.has(expressID)) {
+      counted.add(expressID)
+      categories.set(category, (categories.get(category) ?? 0) + 1)
+    }
+
+    const indexCount = renderData.geometries.indexCounts[geometryIndex] ?? 0
+    triangleCount += Math.floor(indexCount / 3)
+
+    const bounds = renderData.geometries.bounds
+    let minElevation = 0
+    let maxElevation = 0
+    let minX = 0
+    let maxX = 0
+    let minZ = 0
+    let maxZ = 0
+    if (bounds !== undefined) {
+      const offset = geometryIndex * 6
+      scratch.set(
+        min.set(bounds[offset] ?? 0, bounds[offset + 1] ?? 0, bounds[offset + 2] ?? 0),
+        max.set(bounds[offset + 3] ?? 0, bounds[offset + 4] ?? 0, bounds[offset + 5] ?? 0),
+      )
+      local.fromArray(renderData.instances.matrices, instanceIndex * 16)
+      local.premultiply(root)
+      world.copy(scratch).applyMatrix4(local)
+      minElevation = world.min.y
+      maxElevation = world.max.y
+      minX = world.min.x
+      maxX = world.max.x
+      minZ = world.min.z
+      maxZ = world.max.z
+    }
+
+    const opacity = renderData.materials.rgba[materialIndex * 4 + 3] ?? 1
+    instances.push({
+      key: `${expressID}-${instanceIndex}`,
+      expressID,
+      entityIndex,
+      category,
+      levelExpressID: structure?.levelExpressID ?? null,
+      geometryIndex,
+      instanceIndex,
+      minElevation,
+      maxElevation,
+      minX,
+      maxX,
+      minZ,
+      maxZ,
+      opacity,
+    })
+  }
+
+  return {
+    instances,
+    categories: new Map([...categories].sort(([a], [b]) => a.localeCompare(b))),
+    triangleCount,
+  }
+}
+
+export function sourceByteLength(source: IfcLoadSource): number {
+  if (source instanceof Uint8Array) return source.byteLength
+  if (source instanceof ArrayBuffer) return source.byteLength
+  if (typeof Blob !== 'undefined' && source instanceof Blob) return source.size
+  return 0
+}
+
+export async function loadIfc(
+  name: string,
+  source: IfcLoadSource,
+  onProgress?: (progress: IfcLoadProgress) => void,
+  signal?: AbortSignal,
+  requestedWorkspaceOffset?: ViewerWorldOffset,
+): Promise<LoadedIfc> {
+  const measurement = new LoadPerformance(name)
+  try {
+    return await loadMeasuredIfc(measurement, name, source, onProgress, signal, requestedWorkspaceOffset)
+  } catch (reason) {
+    measurement.dispose()
+    throw reason
+  }
+}
+
+export async function loadNewIfc(name: string, bootstrap: IfcBootstrapOptions, signal: AbortSignal, offset?: ViewerWorldOffset): Promise<LoadedIfc> {
+  const measurement = new LoadPerformance(name)
+  try { return await loadMeasuredIfc(measurement, name, bootstrap, undefined, signal, offset) }
+  catch (error) { measurement.dispose(); throw error }
+}
+
+async function loadMeasuredIfc(
+  measurement: LoadPerformance,
+  name: string,
+  source: IfcLoadSource | IfcBootstrapOptions,
+  onProgress?: (progress: IfcLoadProgress) => void,
+  signal?: AbortSignal,
+  requestedWorkspaceOffset?: ViewerWorldOffset,
+): Promise<LoadedIfc> {
+  const started = performance.now()
+  const timings: Record<string, number> = {}
+  let phaseStarted = started
+  const authored = 'projectName' in source
+  // Copy mutable byte inputs synchronously before handing them to the worker.
+  const receipt = 'projectName' in source ? undefined : source instanceof Blob ? source : new Blob([source instanceof Uint8Array ? new Uint8Array(source).buffer : source.slice(0)])
+
+  onProgress?.({ phase: 'initializing', progress: 0.02 })
+  signal?.throwIfAborted()
+
+  const runtime = await viewerRuntime()
+  signal?.throwIfAborted()
+  timings.runtimeReadyMs = performance.now() - phaseStarted
+  phaseStarted = performance.now()
+
+  const reportSnapshotProgress = (progress: PrepareSnapshotProgress) => {
+    timings[`${progress.phase}AtMs`] = progress.elapsedMs
+    onProgress?.({
+      phase: progress.phase,
+      progress: SNAPSHOT_PHASE_PROGRESS[progress.phase],
+      ...(progress.schema === undefined ? {} : { schema: progress.schema }),
+      ...(progress.entityCount === undefined ? {} : { entityCount: progress.entityCount }),
+    })
+  }
+
+  // One session and one best-effort preparation. File/Blob sources stream
+  // into the parser worker without a main-thread copy; caller-provided
+  // buffers use the immutable receipt snapshot, so parser and verifier receive
+  // identical bytes even if the caller mutates its original buffer.
+  const sessionOptions = { sourceName: name, signal, maxCacheEntries: PROPERTY_CACHE_ENTRIES }
+  const opened = await ('projectName' in source ? runtime.createSession(source, sessionOptions) :
+    runtime.openSession(receipt!, sessionOptions).then(session => ({ session, source: receipt! })))
+    .catch((reason: unknown) => { throw signal?.aborted ? abortError() : reason })
+  const { session, source: receiptSource } = opened
+  const fileSize = receiptSource.size
+  const abortSession = () => session.dispose()
+  signal?.addEventListener('abort', abortSession, { once: true })
+  let snapshot: IfcOwnedSnapshot
+  try {
+    signal?.throwIfAborted()
+    snapshot = await session.prepareSnapshot({
+      ...VIEWER_SNAPSHOT_OPTIONS,
+      onProgress: (progress: PrepareSnapshotProgress) => {
+        if (signal?.aborted) throw abortError()
+        reportSnapshotProgress(progress)
+      },
+    })
+  } catch (reason) {
+    session.dispose()
+    throw signal?.aborted ? abortError() : reason
+  } finally {
+    signal?.removeEventListener('abort', abortSession)
+  }
+  if (signal?.aborted) {
+    snapshot.dispose()
+    session.dispose()
+    throw abortError()
+  }
+  timings.prepareSnapshotMs = performance.now() - phaseStarted
+
+  measurement.snapshotReady(snapshot.retainedByteLength())
+  void session.getMemoryStats?.().then((stats) => measurement.setWasmPages(stats.wasmPagesCurrent)).catch(() => {})
+  const renderData = snapshot.renderData
+  if (renderData === undefined || (!authored && renderData.instances.count === 0)) {
+    const coverage = geometryCoverage(snapshot.report)
+    snapshot.dispose()
+    session.dispose()
+    throw new Error(`The IFC parsed successfully, but it contains no renderable geometry${coverage === undefined ? '' : ` (products: ${coverageSummary(coverage)})`}`)
+  }
+
+  let renderResources: ReturnType<typeof createViewerRenderResources> | undefined
+  let sectionOutlines: SectionOutlineController | undefined
+  const disposeOwned = () => {
+    try {
+      sectionOutlines?.dispose()
+    } finally {
+      try {
+        renderResources?.dispose()
+      } finally {
+        try {
+          snapshot.dispose()
+        } finally {
+          session.dispose()
+        }
+      }
+    }
+  }
+
+  try {
+    phaseStarted = performance.now()
+    const exportIdentity = createExportIdentity(snapshot, session)
+    // Returned session callbacks share this lexical scope. Release our input
+    // reference now; the retained parser already owns its independent source.
+    source = new ArrayBuffer(0)
+    signal?.throwIfAborted()
+    onProgress?.({
+      phase: 'scene',
+      progress: 0.98,
+      performance: { ...measurement.report },
+      schema: snapshot.schema,
+      entityCount: snapshot.entityCount,
+      geometryCount: renderData.geometries.count,
+      instanceCount: renderData.instances.count,
+    })
+    const authoredRoot = rootTransformFromRenderData(renderData)
+    const authoredBounds = boundsFromRenderData(renderData, authoredRoot)
+    const workspaceOffset: ViewerWorldOffset = requestedWorkspaceOffset ?? (authored ? [0, 0, 0] : [
+      -(authoredBounds.minX + authoredBounds.maxX) / 2,
+      -authoredBounds.minElevation,
+      -(authoredBounds.minZ + authoredBounds.maxZ) / 2,
+    ])
+    const root = new Matrix4().makeTranslation(...workspaceOffset).multiply(authoredRoot)
+    const built = buildInstances(
+      renderData,
+      snapshot.typeNames,
+      root,
+      snapshot.productStructure,
+    )
+    renderResources = createViewerRenderResources(renderData, root)
+    sectionOutlines = new SectionOutlineController(renderData, root)
+    const { levels, grids } = extractModelStructure(snapshot.levels, snapshot.grids, workspaceOffset)
+    const instances = resolveInstanceLevels(built.instances, levels)
+    const rooms = extractRooms(snapshot, instances)
+    const liveIdentity = new Map<number, Readonly<Record<string, string>>>()
+    const properties = createElementPropertyResolver(
+      snapshot,
+      instances,
+      levels,
+      // This loader runs when properties become visible, never during plain
+      // identity/geometry inspection or the initial snapshot.
+      (expressID) => session.getElementData(expressID, { includeContext: true }),
+      PROPERTY_CACHE_ENTRIES,
+      liveIdentity,
+    )
+    // The viewer owns this session: its public clear operation clears both layers.
+    const clearSessionCache = session.clearCache.bind(session)
+    session.clearCache = () => {
+      properties.clearCache()
+      return clearSessionCache()
+    }
+    timings.renderResourcesMs = performance.now() - phaseStarted
+    timings.totalMs = performance.now() - started
+
+    measurement.sceneBuilt(renderResources)
+    const resources = renderResources
+    const afterRender = () => {
+      for (const { mesh } of resources.groups) mesh.onAfterRender = () => {}
+      measurement.rendered()
+    }
+    for (const { mesh } of resources.groups) mesh.onAfterRender = afterRender
+    let disposed = false
+    // Computed once per model; the notice renders from this summary.
+    const coverage = geometryCoverage(snapshot.report)
+    const skippedRelationships =
+      snapshot.semanticWarnings?.skippedOmittedSubjectCount ?? 0
+    const warnings = skippedRelationships === 0
+      ? []
+      : [
+          `Ignored ${skippedRelationships} invalid IFC relationship${skippedRelationships === 1 ? '' : 's'} because required RelatedObjects was omitted. Geometry is unaffected, but relationship data is incomplete.`,
+        ]
+    const model: LoadedIfc = {
+      name,
+      authored,
+      sceneRenderData: renderData,
+      receiptSource,
+      exportIdentity,
+      performance: measurement,
+      warnings,
+      coverage,
+      session,
+      snapshot,
+      instances,
+      renderResources,
+      sectionOutlines,
+      categories: built.categories,
+      rooms,
+      levels,
+      grids,
+      stats: {
+        schema: snapshot.schema,
+        entityCount: snapshot.entityCount,
+        meshCount: instances.length,
+        triangleCount: built.triangleCount,
+        fileSize,
+        parseMs: timings.totalMs,
+        slopifcVersion: `slopifc ${runtime.version} (ABI ${runtime.abiVersion})`,
+        retainedCpuBytes: snapshot.retainedByteLength(),
+      },
+      bounds: boundsFromRenderData(renderData, root),
+      workspaceOffset,
+      properties,
+      liveIdentity,
+      clearPropertyCache: properties.clearCache,
+      dispose: () => {
+        if (disposed) return
+        disposed = true
+        measurement.dispose()
+        model.disposeScene?.()
+        properties.dispose()
+        disposeOwned()
+      },
+    }
+    return model
+  } catch (reason) {
+    try {
+      disposeOwned()
+    } catch {
+      // Preserve the load error; cleanup is best effort after construction fails.
+    }
+    throw reason
+  }
+}

@@ -1,0 +1,1156 @@
+import { sceneTheme as theme } from './scene-theme'
+import {
+  BatchedMesh,
+  Box3,
+  BufferAttribute,
+  BufferGeometry,
+  Color,
+  DataTexture,
+  DoubleSide,
+  Group,
+  InstancedMesh,
+  InstancedBufferAttribute,
+  InterleavedBuffer,
+  InterleavedBufferAttribute,
+  Matrix4,
+  Mesh,
+  MeshDepthMaterial,
+  RGBADepthPacking,
+  MeshStandardMaterial,
+  MeshToonMaterial,
+  NearestFilter,
+  Plane,
+  RedFormat,
+  Sphere,
+  StaticDrawUsage,
+  Vector3,
+} from 'three'
+import type { Intersection, Object3D } from 'three'
+import {
+  INSTANCE_FLAG_HIDDEN,
+  INSTANCE_FLAG_MIRRORED,
+  INSTANCE_FLAG_NO_INSTANCING,
+  type IfcRenderData,
+  type IfcCompareProductStatus,
+} from '@aectooling/slopifc-wasm'
+import { viewerMaterial, type ViewerMaterial } from './material-colors'
+
+export const OPAQUE_OPACITY_THRESHOLD = 0.999
+const selectedColor = new Color(theme.selected)
+const canvasColor = new Color(theme.canvas)
+
+export function isOpaque(opacity: number) {
+  return opacity >= OPAQUE_OPACITY_THRESHOLD
+}
+
+// Repeated geometry stays zero-copy in InstancedMesh. Low-reuse geometry is
+// repacked by material into BatchedMesh to collapse thousands of draw calls.
+export const INSTANCE_REUSE_THRESHOLD = 16
+export const MAX_BATCH_REPACK_BYTES = 128 * 1024 * 1024
+
+const FALLBACK_BATCH_FLAGS =
+  INSTANCE_FLAG_MIRRORED | INSTANCE_FLAG_NO_INSTANCING
+
+export type ViewerRenderMesh = BatchedMesh | InstancedMesh | Mesh
+
+type ViewerBatchedGroup = {
+  kind: 'batched'
+  mesh: BatchedMesh
+  material: MeshStandardMaterial
+  /** BatchedMesh draw id -> source instance index. */
+  sourceInstanceIndices: number[]
+  visibility: Uint8Array
+  geometryCount: number
+}
+
+type ViewerInstancedGroup = {
+  kind: 'instanced'
+  mesh: InstancedMesh
+  material: MeshStandardMaterial
+  /** Source instance indices into {@link IfcRenderData.instances}. */
+  sourceInstanceIndices: number[]
+  /** Compacted instance indices currently drawn (same order as GPU slots). */
+  drawnInstanceIndices: number[]
+  visibility: Uint8Array
+  geometryCount: 1
+}
+
+type ViewerFallbackGroup = {
+  kind: 'fallback'
+  mesh: Mesh
+  material: MeshStandardMaterial
+  instanceIndex: number
+  expressID: number
+  visible: boolean
+  geometryCount: 1
+  appearanceMaterial?: MeshStandardMaterial
+}
+
+export type ViewerRenderGroup = ViewerBatchedGroup | ViewerInstancedGroup | ViewerFallbackGroup
+
+type RenderBatch = {
+  flags: number
+  geometryIndex: number
+  materialIndex: number
+  instanceOffset: number
+  instanceCount: number
+}
+
+export function rootTransformFromRenderData(renderData: IfcRenderData): Matrix4 {
+  const worldFromModel = new Matrix4().fromArray(renderData.worldFromModel)
+  const zUpToYUp = new Matrix4().makeRotationX(-Math.PI / 2)
+  return zUpToYUp.multiply(worldFromModel)
+}
+
+/** World matrices used by overlays and section bounds outside the root group. */
+function buildInstanceWorldMatrices(
+  renderData: IfcRenderData,
+  root: Matrix4,
+): Float32Array {
+  const baked = new Float32Array(renderData.instances.count * 16)
+  const local = new Matrix4()
+  const world = new Matrix4()
+  for (let i = 0; i < renderData.instances.count; i++) {
+    local.fromArray(renderData.instances.matrices, i * 16)
+    world.multiplyMatrices(root, local)
+    world.toArray(baked, i * 16)
+  }
+  return baked
+}
+
+// Batches share one material. Signed instance channels carry the appearance
+// through visibility compaction without another attribute or texture lookup.
+const instanceStyle = `
+  vec3 viewerStyle = vec3(1.0);
+  #ifdef USE_INSTANCING_COLOR
+    viewerStyle = instanceColor.xyz;
+  #endif
+  #ifdef USE_BATCHING_COLOR
+    viewerStyle = getBatchingColor(getIndirectIndex(gl_DrawID));
+  #endif
+`
+
+/** The transparency pass owns ghost fragments, including their silhouettes. */
+export function omitGhostVertices(vertexShader: string) {
+  return vertexShader.replace('#include <project_vertex>', `#include <project_vertex>
+    {
+      ${instanceStyle}
+      if (viewerStyle.r < 0.0) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    }`)
+}
+
+function applyViewerAppearanceShader(material: MeshStandardMaterial | MeshToonMaterial) {
+  material.onBeforeCompile = shader => {
+    shader.uniforms.viewerCompare = material.userData.viewerCompare ??= { value: -1 }
+    shader.uniforms.viewerSelected = material.userData.viewerSelected ??= { value: 0 }
+    shader.uniforms.viewerCanvas = { value: canvasColor }
+    shader.uniforms.viewerYellow = { value: selectedColor }
+    shader.vertexShader = omitGhostVertices(shader.vertexShader)
+      .replace('#include <color_pars_vertex>', `#include <color_pars_vertex>
+        uniform float viewerCompare, viewerSelected;
+        varying float vCompare, vSelected;`)
+      .replace('#include <color_vertex>', `#include <color_vertex>
+        ${instanceStyle}
+        vCompare = viewerCompare;
+        vSelected = viewerSelected;
+        #if defined(USE_INSTANCING_COLOR) || defined(USE_BATCHING_COLOR)
+          if (viewerStyle.g < 0.0) vSelected = 1.0;
+          if (viewerStyle.b < 0.0) {
+            vCompare = -viewerStyle.b - 1.0;
+            vColor.xyz = vec3(1.0);
+          }
+        #endif`)
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <color_pars_fragment>', `#include <color_pars_fragment>
+        uniform vec3 viewerCanvas, viewerYellow;
+        varying float vCompare, vSelected;`)
+      .replace('#include <opaque_fragment>', `#include <opaque_fragment>
+        if (vCompare >= 0.0) {
+          float grey = dot(gl_FragColor.rgb, vec3(0.2126, 0.7152, 0.0722));
+          if (vCompare == 0.0) grey *= ${theme.compare.darken};
+          gl_FragColor.rgb = mix(vec3(grey), viewerCanvas, vCompare);
+        }
+        if (vSelected > 0.5) gl_FragColor = vec4(viewerYellow, 1.0);`)
+  }
+  material.customProgramCacheKey = () => 'viewer-appearance'
+}
+
+function createToonGradient(): DataTexture {
+  const gradient = new DataTexture(
+    new Uint8Array([45, 105, 175, 235]),
+    4,
+    1,
+    RedFormat,
+  )
+  gradient.minFilter = NearestFilter
+  gradient.magFilter = NearestFilter
+  gradient.needsUpdate = true
+  gradient.name = 'viewer-toon-gradient'
+  return gradient
+}
+
+function syncToonMaterial(material: MeshToonMaterial, source: MeshStandardMaterial) {
+  material.userData.viewerCompare = source.userData.viewerCompare ??= { value: -1 }
+  material.userData.viewerSelected = source.userData.viewerSelected ??= { value: 0 }
+  material.visible = source.visible
+  material.name = source.name
+  material.color.copy(source.color)
+  material.opacity = source.opacity
+  material.transparent = source.transparent
+  material.depthWrite = source.depthWrite
+  material.side = source.side
+  const toonWithFlatShading = material as MeshToonMaterial & { flatShading: boolean }
+  toonWithFlatShading.flatShading = source.flatShading
+  material.forceSinglePass = source.forceSinglePass
+  material.alphaHash = source.alphaHash
+  material.clippingPlanes = source.clippingPlanes
+  material.clipShadows = source.clipShadows
+  material.needsUpdate = true
+}
+
+function createToonMaterial(
+  source: MeshStandardMaterial,
+  gradientMap: DataTexture,
+): MeshToonMaterial {
+  const material = new MeshToonMaterial({ gradientMap })
+  applyViewerAppearanceShader(material)
+  syncToonMaterial(material, source)
+  return material
+}
+
+function createMaterial(renderData: IfcRenderData, materialIndex: number) {
+  const offset = materialIndex * 4
+  const alpha = renderData.materials.rgba[offset + 3] ?? 1
+  const material = new MeshStandardMaterial({
+    color: new Color(
+      renderData.materials.rgba[offset] ?? 1,
+      renderData.materials.rgba[offset + 1] ?? 1,
+      renderData.materials.rgba[offset + 2] ?? 1,
+    ),
+    opacity: isOpaque(alpha) ? 1 : alpha,
+    transparent: !isOpaque(alpha),
+    depthWrite: isOpaque(alpha),
+    side: DoubleSide,
+    // IFC tessellation stores crease-averaged normals; smooth shading makes
+    // planar walls look mottled. Flat shading matches typical BIM viewers.
+    flatShading: true,
+    roughness: 0.72,
+    metalness: 0.04,
+  })
+  material.forceSinglePass = !isOpaque(alpha)
+  applyViewerAppearanceShader(material)
+  const name = renderData.materials.name(materialIndex)
+  if (name !== undefined) material.name = name
+  return material
+}
+
+function createGeometryWrappers(
+  renderData: IfcRenderData,
+): BufferGeometry[] {
+  const vertexBuffers = renderData.vertexChunks.map(
+    (chunk) => new InterleavedBuffer(chunk, renderData.vertexStride),
+  )
+  const indexBuffers = renderData.indexChunks.map(
+    (chunk) => new BufferAttribute(chunk, 1),
+  )
+
+  return Array.from({ length: renderData.geometries.count }, (_, geometryIndex) => {
+    const geometry = new BufferGeometry()
+    const vertexChunk = renderData.geometries.vertexChunkIndices[geometryIndex] ?? 0
+    const indexChunk = renderData.geometries.indexChunkIndices[geometryIndex] ?? 0
+    const vertices = vertexBuffers[vertexChunk]
+    const index = indexBuffers[indexChunk]
+    if (vertices === undefined || index === undefined) return geometry
+    const position = new InterleavedBufferAttribute(vertices, 3, 0)
+    geometry.setAttribute('position', position)
+    if (renderData.vertexStride === 6) {
+      geometry.setAttribute('normal', new InterleavedBufferAttribute(vertices, 3, 3))
+    }
+    geometry.setIndex(index)
+    geometry.setDrawRange(
+      renderData.geometries.indexOffsets[geometryIndex] ?? 0,
+      renderData.geometries.indexCounts[geometryIndex] ?? 0,
+    )
+
+    const bounds = renderData.geometries.bounds
+    if (bounds !== undefined) {
+      const offset = geometryIndex * 6
+      geometry.boundingBox = new Box3(
+        new Vector3(bounds[offset] ?? 0, bounds[offset + 1] ?? 0, bounds[offset + 2] ?? 0),
+        new Vector3(bounds[offset + 3] ?? 0, bounds[offset + 4] ?? 0, bounds[offset + 5] ?? 0),
+      )
+      geometry.boundingSphere = geometry.boundingBox.getBoundingSphere(new Sphere())
+    }
+    return geometry
+  })
+}
+
+function batchRepackByteLength(renderData: IfcRenderData, batches: readonly RenderBatch[]) {
+  const geometries = new Set(batches.map((batch) => batch.geometryIndex))
+  let bytes = 0
+  for (const geometryIndex of geometries) {
+    const vertices = renderData.geometries.vertexCounts[geometryIndex] ?? 0
+    const indices = renderData.geometries.indexCounts[geometryIndex] ?? 0
+    bytes += vertices * renderData.vertexStride * Float32Array.BYTES_PER_ELEMENT
+    bytes += indices * Uint32Array.BYTES_PER_ELEMENT
+  }
+  return bytes
+}
+
+/**
+ * Make a geometry-local view for BatchedMesh.addGeometry(). The snapshot
+ * indices are chunk-relative, while BatchedMesh expects indices relative to
+ * this geometry. Passing the shared chunk wrapper directly would copy the
+ * complete chunk once per geometry.
+ */
+export function createTightGeometry(renderData: IfcRenderData, geometryIndex: number, borrowPositions = false) {
+  const geometry = new BufferGeometry()
+  const vertexOffset = renderData.geometries.vertexOffsets[geometryIndex] ?? 0
+  const vertexCount = renderData.geometries.vertexCounts[geometryIndex] ?? 0
+  const vertexChunkIndex = renderData.geometries.vertexChunkIndices[geometryIndex] ?? 0
+  const vertexChunk = renderData.vertexChunks[vertexChunkIndex]
+  const indexOffset = renderData.geometries.indexOffsets[geometryIndex] ?? 0
+  const indexCount = renderData.geometries.indexCounts[geometryIndex] ?? 0
+  const indexChunkIndex = renderData.geometries.indexChunkIndices[geometryIndex] ?? 0
+  const indexChunk = renderData.indexChunks[indexChunkIndex]
+  if (vertexChunk === undefined || indexChunk === undefined) return geometry
+
+  // BatchedMesh.addGeometry copies synchronously into its own buffer. With the
+  // viewer's position-only payload the tight range can borrow the snapshot,
+  // avoiding a second position allocation/copy before that upload.
+  const packedPositions = borrowPositions && renderData.vertexStride === 3
+    && vertexOffset >= 0 && (vertexOffset + vertexCount) * 3 <= vertexChunk.length
+  const positions = packedPositions
+    ? vertexChunk.subarray(vertexOffset * 3, (vertexOffset + vertexCount) * 3)
+    : new Float32Array(vertexCount * 3)
+  const normals = renderData.vertexStride === 6
+    ? new Float32Array(vertexCount * 3)
+    : undefined
+  for (let vertex = 0; !packedPositions && vertex < vertexCount; vertex++) {
+    const source = (vertexOffset + vertex) * renderData.vertexStride
+    const target = vertex * 3
+    positions[target] = vertexChunk[source] ?? 0
+    positions[target + 1] = vertexChunk[source + 1] ?? 0
+    positions[target + 2] = vertexChunk[source + 2] ?? 0
+    if (normals !== undefined) {
+      normals[target] = vertexChunk[source + 3] ?? 0
+      normals[target + 1] = vertexChunk[source + 4] ?? 0
+      normals[target + 2] = vertexChunk[source + 5] ?? 0
+    }
+  }
+  geometry.setAttribute('position', new BufferAttribute(positions, 3))
+  if (normals !== undefined) geometry.setAttribute('normal', new BufferAttribute(normals, 3))
+
+  const indices = new Uint32Array(indexCount)
+  for (let index = 0; index < indexCount; index++) {
+    const sourceIndex = indexChunk[indexOffset + index] ?? vertexOffset
+    if (sourceIndex < vertexOffset || sourceIndex >= vertexOffset + vertexCount) {
+      throw new Error(`geometry ${geometryIndex} has an index outside its vertex range`)
+    }
+    indices[index] = sourceIndex - vertexOffset
+  }
+  geometry.setIndex(new BufferAttribute(indices, 1))
+
+  const bounds = renderData.geometries.bounds
+  if (bounds !== undefined) {
+    const offset = geometryIndex * 6
+    geometry.boundingBox = new Box3(
+      new Vector3(bounds[offset] ?? 0, bounds[offset + 1] ?? 0, bounds[offset + 2] ?? 0),
+      new Vector3(bounds[offset + 3] ?? 0, bounds[offset + 4] ?? 0, bounds[offset + 5] ?? 0),
+    )
+    geometry.boundingSphere = geometry.boundingBox.getBoundingSphere(new Sphere())
+  }
+  return geometry
+}
+
+function createInstancedGroup(
+  renderData: IfcRenderData,
+  geometry: BufferGeometry,
+  material: MeshStandardMaterial,
+  batch: RenderBatch,
+): ViewerInstancedGroup {
+  const mesh = new InstancedMesh(geometry, material, batch.instanceCount)
+  mesh.matrixAutoUpdate = false
+  mesh.matrixWorldNeedsUpdate = true
+  mesh.castShadow = isOpaque(material.opacity)
+  mesh.receiveShadow = mesh.castShadow
+  mesh.instanceMatrix.setUsage(StaticDrawUsage)
+  // Keep the instance-color shader variant ready from the first frame. Lazily
+  // adding this attribute on first selection can synchronously compile shaders
+  // while an unrelated edit is committing.
+  const colors = new Float32Array(batch.instanceCount * 3)
+  colors.fill(1)
+  mesh.instanceColor = new InstancedBufferAttribute(colors, 3)
+  const sourceInstanceIndices: number[] = []
+  const matrices = mesh.instanceMatrix.array
+  for (let local = 0; local < batch.instanceCount; local++) {
+    const instanceIndex = batch.instanceOffset + local
+    sourceInstanceIndices.push(instanceIndex)
+    matrices.set(
+      renderData.instances.matrices.subarray(instanceIndex * 16, instanceIndex * 16 + 16),
+      local * 16,
+    )
+  }
+  mesh.instanceMatrix.needsUpdate = true
+
+  const visibility = new Uint8Array(batch.instanceCount)
+  visibility.fill(1)
+  return {
+    kind: 'instanced',
+    mesh,
+    material,
+    sourceInstanceIndices,
+    drawnInstanceIndices: [...sourceInstanceIndices],
+    visibility,
+    geometryCount: 1,
+  }
+}
+
+function createBatchedGroup(
+  renderData: IfcRenderData,
+  material: MeshStandardMaterial,
+  batches: readonly RenderBatch[],
+): ViewerBatchedGroup {
+  const geometryIndices = [...new Set(batches.map((batch) => batch.geometryIndex))]
+  const instanceCount = batches.reduce((sum, batch) => sum + batch.instanceCount, 0)
+  const vertexCount = geometryIndices.reduce(
+    (sum, geometryIndex) => sum + (renderData.geometries.vertexCounts[geometryIndex] ?? 0),
+    0,
+  )
+  const indexCount = geometryIndices.reduce(
+    (sum, geometryIndex) => sum + (renderData.geometries.indexCounts[geometryIndex] ?? 0),
+    0,
+  )
+  const mesh = new BatchedMesh(instanceCount, vertexCount, indexCount, material)
+  try {
+    mesh.matrixAutoUpdate = false
+    mesh.matrixWorldNeedsUpdate = true
+    mesh.castShadow = isOpaque(material.opacity)
+    mesh.receiveShadow = mesh.castShadow
+    mesh.perObjectFrustumCulled = true
+    mesh.sortObjects = !isOpaque(material.opacity)
+
+    const batchedGeometryIds = new Map<number, number>()
+    for (const geometryIndex of geometryIndices) {
+      const geometry = createTightGeometry(renderData, geometryIndex, true)
+      try {
+        batchedGeometryIds.set(geometryIndex, mesh.addGeometry(geometry))
+      } finally {
+        geometry.dispose()
+      }
+    }
+
+    const sourceInstanceIndices: number[] = []
+    const matrix = new Matrix4()
+    const neutral = new Color(1, 1, 1)
+    for (const batch of batches) {
+      const geometryId = batchedGeometryIds.get(batch.geometryIndex)
+      if (geometryId === undefined) continue
+      for (let local = 0; local < batch.instanceCount; local++) {
+        const instanceIndex = batch.instanceOffset + local
+        const drawId = mesh.addInstance(geometryId)
+        matrix.fromArray(renderData.instances.matrices, instanceIndex * 16)
+        mesh.setMatrixAt(drawId, matrix)
+        mesh.setColorAt(drawId, neutral)
+        sourceInstanceIndices[drawId] = instanceIndex
+      }
+    }
+    mesh.computeBoundingBox()
+    mesh.computeBoundingSphere()
+    const visibility = new Uint8Array(sourceInstanceIndices.length)
+    visibility.fill(1)
+    return {
+      kind: 'batched',
+      mesh,
+      material,
+      sourceInstanceIndices,
+      visibility,
+      geometryCount: geometryIndices.length,
+    }
+  } catch (error) {
+    mesh.dispose()
+    throw error
+  }
+}
+
+/**
+ * Final viewer GPU objects built once from sealed/owned render buckets.
+ *
+ * Repeated geometries stay zero-copy in InstancedMesh. Low-reuse geometry is
+ * tightly repacked by material into BatchedMesh within a fixed memory budget.
+ */
+export class ViewerRenderResources {
+  readonly group: Group
+  readonly groups: readonly ViewerRenderGroup[]
+  readonly fallbackItems: readonly ViewerFallbackGroup[]
+  readonly geometries: readonly BufferGeometry[]
+  /** Base instance matrices in Three.js Y-up world space, before explode offsets. */
+  readonly worldMatrices: Float32Array
+  readonly rootMatrix: Matrix4
+  /** Extra CPU/GPU geometry bytes allocated to collapse low-reuse draw calls. */
+  readonly repackedByteLength: number
+  readonly repackMs: number
+  private readonly renderData: IfcRenderData
+  private readonly groupByMesh = new WeakMap<Object3D, ViewerRenderGroup>()
+  private readonly materials = new Set<MeshStandardMaterial>()
+  private readonly shadowDepth = new MeshDepthMaterial({ depthPacking: RGBADepthPacking })
+  private toonGradient: DataTexture | null = null
+  private readonly toonMaterials = new Map<MeshStandardMaterial, MeshToonMaterial>()
+  private readonly baseMaterialColors = new Map<MeshStandardMaterial, Color>()
+  private readonly baseMaterialRenderStates = new Map<MeshStandardMaterial, {
+    opacity: number
+    transparent: boolean
+    depthWrite: boolean
+    forceSinglePass: boolean
+  }>()
+  private readonly materialInfoByMaterial = new Map<MeshStandardMaterial, ViewerMaterial>()
+  private materialDiagramColors: Map<string, string> | null = null
+  private readonly localElevationAxis: Vector3
+  private verticalOffsets = new Map<number, number>()
+  private appearanceColors = new Map<number, string>()
+  private dimmedExpressIDs = new Set<number>()
+  private ghostedExpressIDs = new Set<number>()
+  private compared?: ReadonlyMap<number, IfcCompareProductStatus>
+  private forceOpaque = false
+  private selectedExpressIDs = new Set<number>()
+  private hasCustomAppearance = false
+  private toonShading = false
+  private isDisposed = false
+  private allItemsVisible = true
+
+  constructor(renderData: IfcRenderData, rootMatrix?: Matrix4) {
+    this.renderData = renderData
+    this.group = new Group()
+    this.group.matrixAutoUpdate = false
+    this.rootMatrix = rootMatrix?.clone() ?? rootTransformFromRenderData(renderData)
+    this.localElevationAxis = new Vector3(0, 1, 0)
+      .transformDirection(this.rootMatrix.clone().invert())
+    this.group.matrix.copy(this.rootMatrix)
+    this.group.matrixWorldNeedsUpdate = true
+    this.worldMatrices = buildInstanceWorldMatrices(renderData, this.rootMatrix)
+    this.geometries = createGeometryWrappers(renderData)
+
+    const groups: ViewerRenderGroup[] = []
+    const fallbackItems: ViewerFallbackGroup[] = []
+    const materialByIndex = new Map<number, MeshStandardMaterial>()
+    const lowReuseByMaterial = new Map<number, RenderBatch[]>()
+    let repackedByteLength = 0
+    let repackMs = 0
+
+    const materialFor = (materialIndex: number) => {
+      let material = materialByIndex.get(materialIndex)
+      if (material === undefined) {
+        material = createMaterial(renderData, materialIndex)
+        materialByIndex.set(materialIndex, material)
+        this.materials.add(material)
+        this.baseMaterialColors.set(material, material.color.clone())
+        this.materialInfoByMaterial.set(material, viewerMaterial(renderData, materialIndex))
+        this.baseMaterialRenderStates.set(material, {
+          opacity: material.opacity,
+          transparent: material.transparent,
+          depthWrite: material.depthWrite,
+          forceSinglePass: material.forceSinglePass,
+        })
+      }
+      return material
+    }
+
+    this.shadowDepth.onBeforeCompile = shader => { shader.vertexShader = omitGhostVertices(shader.vertexShader) }
+    const addGroup = (group: ViewerRenderGroup) => {
+      if (group.kind !== 'fallback') group.mesh.customDepthMaterial = this.shadowDepth
+      groups.push(group)
+      this.groupByMesh.set(group.mesh, group)
+      this.group.add(group.mesh)
+    }
+
+    try {
+      for (let batchIndex = 0; batchIndex < renderData.batches.count; batchIndex++) {
+        const flags = renderData.batches.flags[batchIndex] ?? 0
+        if ((flags & INSTANCE_FLAG_HIDDEN) !== 0) continue
+
+        const geometryIndex = renderData.batches.geometryIndices[batchIndex] ?? 0
+        const materialIndex = renderData.batches.materialIndices[batchIndex] ?? 0
+        const instanceOffset = renderData.batches.instanceOffsets[batchIndex] ?? 0
+        const instanceCount = renderData.batches.instanceCounts[batchIndex] ?? 0
+        const geometry = this.geometries[geometryIndex]
+        if (geometry === undefined || instanceCount <= 0) continue
+        const batch: RenderBatch = {
+          flags,
+          geometryIndex,
+          materialIndex,
+          instanceOffset,
+          instanceCount,
+        }
+        const material = materialFor(materialIndex)
+
+        if ((flags & FALLBACK_BATCH_FLAGS) !== 0) {
+          for (let local = 0; local < instanceCount; local++) {
+            const instanceIndex = instanceOffset + local
+            const mesh = new Mesh(geometry, material)
+            mesh.matrix.fromArray(renderData.instances.matrices, instanceIndex * 16)
+            mesh.matrixAutoUpdate = false
+            mesh.matrixWorldNeedsUpdate = true
+            mesh.castShadow = isOpaque(material.opacity)
+            mesh.receiveShadow = mesh.castShadow
+            const entityIndex = renderData.instances.entityIndices[instanceIndex] ?? 0
+            const expressID = Number(renderData.entities.expressIDs[entityIndex] ?? 0n)
+            const group: ViewerFallbackGroup = {
+              kind: 'fallback',
+              mesh,
+              material,
+              instanceIndex,
+              expressID,
+              visible: true,
+              geometryCount: 1,
+            }
+            fallbackItems.push(group)
+            addGroup(group)
+          }
+          continue
+        }
+
+        if (instanceCount >= INSTANCE_REUSE_THRESHOLD) {
+          addGroup(createInstancedGroup(renderData, geometry, material, batch))
+        } else {
+          const candidates = lowReuseByMaterial.get(materialIndex)
+          if (candidates === undefined) lowReuseByMaterial.set(materialIndex, [batch])
+          else candidates.push(batch)
+        }
+      }
+
+      for (const [materialIndex, batches] of lowReuseByMaterial) {
+        const material = materialFor(materialIndex)
+        const bytes = batchRepackByteLength(renderData, batches)
+        const canBatch = batches.length > 1
+          && bytes <= MAX_BATCH_REPACK_BYTES - repackedByteLength
+        if (canBatch) {
+          try {
+            const repackStarted = performance.now()
+            addGroup(createBatchedGroup(renderData, material, batches))
+            repackMs += performance.now() - repackStarted
+            repackedByteLength += bytes
+            continue
+          } catch {
+            // Invalid geometry or a BatchedMesh allocation failure should not
+            // make the model unloadable. Preserve the zero-copy render path.
+          }
+        }
+        for (const batch of batches) {
+          const geometry = this.geometries[batch.geometryIndex]
+          if (geometry !== undefined) {
+            addGroup(createInstancedGroup(renderData, geometry, material, batch))
+          }
+        }
+      }
+    } catch (error) {
+      for (const group of groups) {
+        if (group.kind !== 'fallback') group.mesh.dispose()
+      }
+      for (const material of this.materials) material.dispose()
+      this.shadowDepth.dispose()
+      this.toonGradient?.dispose()
+      for (const geometry of this.geometries) geometry.dispose()
+      throw error
+    }
+
+    this.group.updateMatrixWorld(true)
+    this.group.matrixWorldAutoUpdate = false
+    for (const group of groups) group.mesh.matrixWorldAutoUpdate = false
+    this.groups = groups
+    this.fallbackItems = fallbackItems
+    this.repackedByteLength = repackedByteLength
+    this.repackMs = repackMs
+  }
+
+  /** Buffer storage estimate, deduplicating shared attributes; excludes textures/driver overhead. */
+  estimatedGpuBufferBytes() {
+    const arrays = new Set<ArrayBufferView>()
+    for (const { mesh } of this.groups) {
+      const geometry = mesh.geometry
+      if (geometry.index) arrays.add(geometry.index.array)
+      for (const attribute of Object.values(geometry.attributes)) {
+        arrays.add(attribute instanceof InterleavedBufferAttribute ? attribute.data.array : attribute.array)
+      }
+      if (mesh instanceof InstancedMesh) {
+        arrays.add(mesh.instanceMatrix.array)
+        if (mesh.instanceColor) arrays.add(mesh.instanceColor.array)
+      }
+    }
+    return [...arrays].reduce((bytes, array) => bytes + array.byteLength, 0)
+  }
+
+  get disposed() {
+    return this.isDisposed
+  }
+
+  /** Copy one logical geometry out of its shared chunk for CPU-side overlays. */
+  createOverlayGeometry(geometryIndex: number): BufferGeometry | undefined {
+    this.assertActive()
+    if (geometryIndex < 0 || geometryIndex >= this.renderData.geometries.count) return undefined
+    return createTightGeometry(this.renderData, geometryIndex)
+  }
+
+  private toonMaterialFor(source: MeshStandardMaterial): MeshToonMaterial {
+    let material = this.toonMaterials.get(source)
+    if (material === undefined) {
+      this.toonGradient ??= createToonGradient()
+      material = createToonMaterial(source, this.toonGradient)
+      this.toonMaterials.set(source, material)
+    } else {
+      syncToonMaterial(material, source)
+    }
+    return material
+  }
+
+  private forgetToonMaterial(source: MeshStandardMaterial) {
+    const material = this.toonMaterials.get(source)
+    material?.dispose()
+    this.toonMaterials.delete(source)
+  }
+
+  private refreshDisplayMaterials() {
+    for (const group of this.groups) {
+      const source = group.kind === 'fallback'
+        ? group.appearanceMaterial ?? group.material
+        : group.material
+      group.mesh.material = this.toonShading
+        ? this.toonMaterialFor(source)
+        : source
+    }
+  }
+
+  setToonShading(enabled: boolean) {
+    this.assertActive()
+    if (this.toonShading === enabled) return
+    this.toonShading = enabled
+    this.refreshDisplayMaterials()
+  }
+
+  private activeBaseRenderState(material: MeshStandardMaterial) {
+    const original = this.baseMaterialRenderStates.get(material)!
+    const info = this.materialInfoByMaterial.get(material)
+    if (this.materialDiagramColors == null || info === undefined) return original
+    const transparent = !isOpaque(info.diagramOpacity)
+    return {
+      opacity: info.diagramOpacity,
+      transparent,
+      depthWrite: !transparent,
+      forceSinglePass: transparent,
+    }
+  }
+
+  setMaterialDiagramColors(colors: ReadonlyMap<string, string> | null) {
+    this.assertActive()
+    const previous = this.materialDiagramColors
+    let unchanged = colors == null ? previous == null : previous != null && colors.size === previous.size
+    if (unchanged && colors != null && previous != null) for (const [key, color] of colors) {
+      if (previous.get(key) !== color) { unchanged = false; break }
+    }
+    // A metadata notification can recreate an equivalent map. Re-dirtying every
+    // material here forces synchronous WebGL program checks on the next frame.
+    if (unchanged) return
+    this.materialDiagramColors = colors == null ? null : new Map(colors)
+    const semanticMode = this.appearanceColors.size > 0
+    for (const [material, originalColor] of this.baseMaterialColors) {
+      const info = this.materialInfoByMaterial.get(material)
+      const diagramColor = info === undefined || this.materialDiagramColors == null
+        ? undefined
+        : this.materialDiagramColors.get(info.key) ?? info.suggestedColor
+      material.color.copy(semanticMode
+        ? new Color('#ffffff')
+        : diagramColor === undefined ? originalColor : new Color(diagramColor))
+      const baseState = this.activeBaseRenderState(material)
+      material.opacity = baseState.opacity
+      material.transparent = baseState.transparent
+      material.depthWrite = baseState.depthWrite
+      material.forceSinglePass = baseState.forceSinglePass
+      material.needsUpdate = true
+    }
+    if (this.hasCustomAppearance) {
+      this.setAppearance(
+        this.appearanceColors,
+        this.dimmedExpressIDs,
+        this.ghostedExpressIDs,
+        this.forceOpaque,
+        this.selectedExpressIDs,
+        this.compared,
+      )
+    } else {
+      for (const group of this.groups) {
+        group.mesh.castShadow = isOpaque(group.material.opacity)
+        group.mesh.receiveShadow = group.mesh.castShadow
+        if (group.kind === 'batched') group.mesh.sortObjects = group.material.transparent
+      }
+      this.refreshDisplayMaterials()
+    }
+  }
+
+  getExpressID(mesh: Object3D, slotId: number): number | undefined {
+    this.assertActive()
+    const group = this.groupByMesh.get(mesh)
+    if (group === undefined) return undefined
+    if (group.kind === 'fallback') return group.expressID
+    const instanceIndex = group.kind === 'batched'
+      ? group.sourceInstanceIndices[slotId]
+      : group.drawnInstanceIndices[slotId]
+    if (instanceIndex === undefined) return undefined
+    const entityIndex = this.renderData.instances.entityIndices[instanceIndex]
+    if (entityIndex === undefined) return undefined
+    return Number(this.renderData.entities.expressIDs[entityIndex] ?? 0n)
+  }
+
+  isGhosted(expressID: number) {
+    return this.ghostedExpressIDs.has(expressID) && !this.selectedExpressIDs.has(expressID)
+  }
+
+  /** A standalone copy of one geometry, sized for BatchedMesh.addGeometry(). */
+  tightGeometry(geometryIndex: number) {
+    return createTightGeometry(this.renderData, geometryIndex, true)
+  }
+
+  isSelected(expressID: number) {
+    return this.selectedExpressIDs.has(expressID)
+  }
+
+  /** A ghost or receding compare glass: drawn as a veil, so picking looks through it. */
+  isSeeThrough(expressID: number, mesh: Object3D) {
+    if (this.isSelected(expressID)) return false
+    const group = this.groupByMesh.get(mesh)
+    return this.ghostedExpressIDs.has(expressID) || (!!group && this.contextGlass(expressID, group.material))
+  }
+
+  private expressIDForInstance(instanceIndex: number): number {
+    const entityIndex = this.renderData.instances.entityIndices[instanceIndex] ?? 0
+    return Number(this.renderData.entities.expressIDs[entityIndex] ?? 0n)
+  }
+
+  private localMatrixForInstance(instanceIndex: number, target: Matrix4): Matrix4 {
+    target.fromArray(this.renderData.instances.matrices, instanceIndex * 16)
+    const offset = this.verticalOffsets.get(this.expressIDForInstance(instanceIndex)) ?? 0
+    if (offset !== 0) {
+      target.elements[12] += this.localElevationAxis.x * offset
+      target.elements[13] += this.localElevationAxis.y * offset
+      target.elements[14] += this.localElevationAxis.z * offset
+    }
+    return target
+  }
+
+  private uncoloredInstanceColor(material: MeshStandardMaterial): Color {
+    if (!this.appearanceColors.size) return new Color(0xffffff)
+    // Semantic colors whiten the shared material. Restore its underlying IFC
+    // or diagram color on slots that a sparse BCF coloring does not mention.
+    const info = this.materialInfoByMaterial.get(material)
+    if (this.materialDiagramColors && info) return new Color(this.materialDiagramColors.get(info.key) ?? info.suggestedColor)
+    return this.baseMaterialColors.get(material)!
+  }
+
+  private contextGlass(expressID: number, material: MeshStandardMaterial) {
+    return !!this.compared && !this.compared.has(expressID) && !isOpaque(this.baseMaterialRenderStates.get(material)!.opacity)
+  }
+
+  private compareMix(expressID: number, material: MeshStandardMaterial) {
+    if (!this.compared) return -1
+    if (this.compared.has(expressID)) return 0
+    return /frame|mullion/i.test(material.name) ? theme.compare.frameRecede : theme.compare.recede
+  }
+
+  private appearanceColorForInstance(instanceIndex: number, target: Color, fallback: Color, material: MeshStandardMaterial): Color {
+    const expressID = this.expressIDForInstance(instanceIndex)
+    const semantic = this.appearanceColors.get(expressID)
+    if (semantic === undefined) target.copy(fallback)
+    else target.set(semantic)
+    const selected = this.selectedExpressIDs.has(expressID)
+    if (this.dimmedExpressIDs.has(expressID)) target.multiplyScalar(0.28)
+    if (selected) target.g = -1
+    const mix = this.compareMix(expressID, material)
+    if (mix >= 0) target.b = -1 - mix
+    if (!selected && (this.ghostedExpressIDs.has(expressID) || this.contextGlass(expressID, material))) target.r = -1
+    return target
+  }
+
+  private writeInstancedAppearance(group: ViewerInstancedGroup) {
+    if (group.mesh.instanceColor === null) {
+      group.mesh.instanceColor = new InstancedBufferAttribute(
+        new Float32Array(group.sourceInstanceIndices.length * 3),
+        3,
+      )
+    }
+    const color = new Color()
+    const fallback = this.uncoloredInstanceColor(group.material)
+    for (let slot = 0; slot < group.drawnInstanceIndices.length; slot++) {
+      group.mesh.setColorAt(
+        slot,
+        this.appearanceColorForInstance(group.drawnInstanceIndices[slot]!, color, fallback, group.material),
+      )
+    }
+    group.mesh.instanceColor.needsUpdate = true
+  }
+
+  entityIndexForIntersection(intersection: Intersection): number | undefined {
+    this.assertActive()
+    const group = this.groupByMesh.get(intersection.object)
+    if (group === undefined) return undefined
+    if (group.kind === 'fallback') {
+      return this.renderData.instances.entityIndices[group.instanceIndex]
+    }
+    const slotId = group.kind === 'batched'
+      ? intersection.batchId
+      : intersection.instanceId
+    if (slotId === undefined) return undefined
+    const instanceIndex = group.kind === 'batched'
+      ? group.sourceInstanceIndices[slotId]
+      : group.drawnInstanceIndices[slotId]
+    if (instanceIndex === undefined) return undefined
+    return this.renderData.instances.entityIndices[instanceIndex]
+  }
+
+  setVisibleExpressIDs(visibleIds: ReadonlySet<number>, allItemsVisible = false) {
+    this.assertActive()
+    if (allItemsVisible && this.allItemsVisible) return 0
+    let changes = 0
+    for (const group of this.groups) {
+      if (group.kind === 'fallback') {
+        const visible = visibleIds.has(group.expressID)
+        if (group.visible === visible) continue
+        group.visible = visible
+        group.mesh.visible = visible
+        changes++
+        continue
+      }
+
+      if (group.kind === 'batched') {
+        for (let sourceId = 0; sourceId < group.sourceInstanceIndices.length; sourceId++) {
+          const instanceIndex = group.sourceInstanceIndices[sourceId]!
+          const entityIndex = this.renderData.instances.entityIndices[instanceIndex] ?? 0
+          const expressID = Number(this.renderData.entities.expressIDs[entityIndex] ?? 0n)
+          const visible = visibleIds.has(expressID) ? 1 : 0
+          if (group.visibility[sourceId] === visible) continue
+          group.visibility[sourceId] = visible
+          group.mesh.setVisibleAt(sourceId, visible === 1)
+          changes++
+        }
+        continue
+      }
+
+      let changed = false
+      for (let sourceId = 0; sourceId < group.sourceInstanceIndices.length; sourceId++) {
+        const instanceIndex = group.sourceInstanceIndices[sourceId]!
+        const expressID = this.expressIDForInstance(instanceIndex)
+        const visible = visibleIds.has(expressID) ? 1 : 0
+        if (group.visibility[sourceId] !== visible) {
+          group.visibility[sourceId] = visible
+          changed = true
+          changes++
+        }
+      }
+      if (!changed) continue
+
+      const matrices = group.mesh.instanceMatrix.array
+      const matrix = new Matrix4()
+      let targetId = 0
+      group.drawnInstanceIndices.length = 0
+      for (let sourceId = 0; sourceId < group.sourceInstanceIndices.length; sourceId++) {
+        if (group.visibility[sourceId] === 0) continue
+        const instanceIndex = group.sourceInstanceIndices[sourceId]!
+        this.localMatrixForInstance(instanceIndex, matrix).toArray(matrices, targetId * 16)
+        group.drawnInstanceIndices.push(instanceIndex)
+        targetId++
+      }
+      group.mesh.count = targetId
+      group.mesh.instanceMatrix.needsUpdate = true
+      this.writeInstancedAppearance(group)
+    }
+    this.allItemsVisible = allItemsVisible
+    return changes
+  }
+
+  /** Move products along the viewer's Y-up elevation axis without rebuilding batches. */
+  setVerticalOffsets(offsets: ReadonlyMap<number, number>) {
+    this.assertActive()
+    this.verticalOffsets = new Map(offsets)
+    const local = new Matrix4()
+
+    for (const group of this.groups) {
+      if (group.kind === 'fallback') {
+        group.mesh.matrix.copy(this.localMatrixForInstance(group.instanceIndex, local))
+        group.mesh.matrixWorldNeedsUpdate = true
+        continue
+      }
+      if (group.kind === 'batched') {
+        for (let slot = 0; slot < group.sourceInstanceIndices.length; slot++) {
+          group.mesh.setMatrixAt(
+            slot,
+            this.localMatrixForInstance(group.sourceInstanceIndices[slot]!, local),
+          )
+        }
+        group.mesh.computeBoundingBox()
+        group.mesh.computeBoundingSphere()
+        continue
+      }
+      const matrices = group.mesh.instanceMatrix.array
+      for (let slot = 0; slot < group.drawnInstanceIndices.length; slot++) {
+        this.localMatrixForInstance(group.drawnInstanceIndices[slot]!, local)
+          .toArray(matrices, slot * 16)
+      }
+      group.mesh.instanceMatrix.needsUpdate = true
+      group.mesh.computeBoundingBox()
+      group.mesh.computeBoundingSphere()
+    }
+    this.group.updateMatrixWorld(true)
+  }
+
+  /** Apply per-instance semantic, visibility-focus, and selection appearance. */
+  setAppearance(
+    colors: ReadonlyMap<number, string>,
+    dimmedExpressIDs: ReadonlySet<number>,
+    ghostedExpressIDs: ReadonlySet<number> = new Set<number>(),
+    forceOpaque = false,
+    selectedExpressIDs: ReadonlySet<number> = new Set<number>(),
+    compared?: ReadonlyMap<number, IfcCompareProductStatus>,
+  ) {
+    this.assertActive()
+    const hasCustomAppearance = colors.size > 0
+      || dimmedExpressIDs.size > 0
+      || ghostedExpressIDs.size > 0
+      || forceOpaque
+      || selectedExpressIDs.size > 0
+    if (!hasCustomAppearance && !this.hasCustomAppearance) return
+
+    this.appearanceColors = new Map(colors)
+    this.dimmedExpressIDs = new Set(dimmedExpressIDs)
+    this.ghostedExpressIDs = new Set(ghostedExpressIDs)
+    this.compared = compared
+    this.forceOpaque = forceOpaque
+    this.selectedExpressIDs = new Set(selectedExpressIDs)
+    const semanticMode = colors.size > 0
+    for (const [material, original] of this.baseMaterialColors) {
+      const info = this.materialInfoByMaterial.get(material)
+      const diagramColor = info === undefined || this.materialDiagramColors == null
+        ? undefined
+        : this.materialDiagramColors.get(info.key) ?? info.suggestedColor
+      material.color.copy(semanticMode
+        ? new Color('#ffffff')
+        : compared || diagramColor === undefined ? original : new Color(diagramColor))
+      const baseState = this.activeBaseRenderState(material)
+      material.opacity = forceOpaque ? 1 : baseState.opacity
+      const transparent = !forceOpaque && baseState.transparent
+      const depthWrite = forceOpaque ? true : baseState.depthWrite
+      if (material.transparent !== transparent
+        || material.depthWrite !== depthWrite
+        || material.alphaHash) {
+        material.transparent = transparent
+        material.depthWrite = depthWrite
+        material.alphaHash = false
+        material.needsUpdate = true
+      }
+      material.forceSinglePass = transparent || (!forceOpaque && baseState.forceSinglePass)
+    }
+
+    const color = new Color()
+    for (const group of this.groups) {
+      if (group.kind === 'fallback') {
+        const expressID = group.expressID
+        const hasInstanceAppearance = !!compared || semanticMode
+          || dimmedExpressIDs.has(expressID)
+          || ghostedExpressIDs.has(expressID)
+          || selectedExpressIDs.has(expressID)
+        if (!hasInstanceAppearance) {
+          const material = group.appearanceMaterial
+          if (material !== undefined) {
+            group.mesh.material = group.material
+            this.materials.delete(material)
+            this.forgetToonMaterial(material)
+            material.dispose()
+            delete group.appearanceMaterial
+          }
+          group.mesh.castShadow = isOpaque(group.material.opacity)
+          group.mesh.receiveShadow = group.mesh.castShadow
+          continue
+        }
+        let material = group.appearanceMaterial
+        if (material === undefined) {
+          material = group.material.clone()
+          applyViewerAppearanceShader(material)
+          group.appearanceMaterial = material
+          group.mesh.material = material
+          this.materials.add(material)
+        }
+        const semantic = colors.get(expressID)
+        const selected = selectedExpressIDs.has(expressID)
+        const ghosted = ghostedExpressIDs.has(expressID) && !selected
+        const baseState = this.activeBaseRenderState(group.material)
+        material.color.copy(semantic === undefined
+          ? semanticMode ? this.uncoloredInstanceColor(group.material) : group.material.color
+          : color.set(semantic))
+        const mix = this.compareMix(expressID, group.material)
+        const compareUniform = material.userData.viewerCompare ??= { value: -1 }
+        const selectionUniform = material.userData.viewerSelected ??= { value: 0 }
+        compareUniform.value = mix
+        selectionUniform.value = selected ? 1 : 0
+        material.visible = !ghosted && (selected || !this.contextGlass(expressID, group.material))
+        if (dimmedExpressIDs.has(expressID)) material.color.multiplyScalar(0.28)
+        const baseOpacity = forceOpaque ? 1 : baseState.opacity
+        material.opacity = selected ? 1 : baseOpacity
+        material.transparent = (!forceOpaque && baseState.transparent) || ghosted
+        material.depthWrite = (forceOpaque || baseState.depthWrite) && !ghosted
+        material.alphaHash = false
+        material.forceSinglePass = material.transparent || (!forceOpaque && baseState.forceSinglePass)
+        material.needsUpdate = true
+        group.mesh.castShadow = !ghosted && (forceOpaque || isOpaque(baseState.opacity))
+        group.mesh.receiveShadow = group.mesh.castShadow
+        continue
+      }
+      if (group.kind === 'batched') {
+        const fallback = this.uncoloredInstanceColor(group.material)
+        group.mesh.sortObjects = group.material.transparent
+        for (let slot = 0; slot < group.sourceInstanceIndices.length; slot++) {
+          group.mesh.setColorAt(
+            slot,
+            this.appearanceColorForInstance(group.sourceInstanceIndices[slot]!, color, fallback, group.material),
+          )
+        }
+        continue
+      }
+      this.writeInstancedAppearance(group)
+    }
+    this.hasCustomAppearance = hasCustomAppearance
+    this.refreshDisplayMaterials()
+  }
+
+  setClipping(enabled: boolean, planes: Plane[]) {
+    this.assertActive()
+    for (const material of this.materials) {
+      const nextPlanes = enabled ? planes : []
+      const shaderShapeChanged = (material.clippingPlanes?.length ?? 0) !== nextPlanes.length
+        || material.clipShadows !== enabled
+      material.clippingPlanes = nextPlanes
+      material.clipShadows = enabled
+      if (shaderShapeChanged) material.needsUpdate = true
+    }
+    this.refreshDisplayMaterials()
+  }
+
+  dispose() {
+    if (this.isDisposed) return
+    this.isDisposed = true
+    this.group.clear()
+    for (const group of this.groups) {
+      if (group.kind !== 'fallback') group.mesh.dispose()
+    }
+    for (const material of this.materials) material.dispose()
+    this.materials.clear()
+    for (const material of this.toonMaterials.values()) material.dispose()
+    this.toonMaterials.clear()
+    this.shadowDepth.dispose()
+    this.toonGradient?.dispose()
+    for (const geometry of this.geometries) geometry.dispose()
+  }
+
+  private assertActive() {
+    if (this.isDisposed) throw new Error('ViewerRenderResources has been disposed')
+  }
+}
+
+export function createViewerRenderResources(renderData: IfcRenderData, rootMatrix?: Matrix4) {
+  return new ViewerRenderResources(renderData, rootMatrix)
+}

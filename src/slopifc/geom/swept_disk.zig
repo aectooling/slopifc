@@ -1,0 +1,548 @@
+//! Bounded 3D swept-disk rails. Decode native curve domains before sampling;
+//! never close an open rail or bridge a missing segment.
+const std = @import("std");
+const parser = @import("../parser/parser.zig");
+const entity = @import("../parser/entity_instance.zig");
+const mapping = @import("mapping.zig");
+const vec = @import("vec.zig");
+const diag = @import("diagnostics.zig");
+const quality_mod = @import("curve_quality.zig");
+const absolute = @import("faceted_error.zig");
+const Mesh = @import("mesh.zig").Mesh;
+const V = [3]f64;
+const File = parser.IfcFile;
+const Entity = entity.EntityInstance;
+const Error = error{ MalformedGeometry, UnsupportedEntity, MissingReference, OutOfMemory, GeometryTooLarge, IncompleteGeometry };
+
+fn unit(v: V) ?V {
+    const largest = @max(@abs(v[0]), @max(@abs(v[1]), @abs(v[2])));
+    if (!std.math.isFinite(largest) or largest == 0) return null;
+    const scaled = V{ v[0] / largest, v[1] / largest, v[2] / largest };
+    const length = vec.length(scaled);
+    return if (std.math.isFinite(length) and length > 0) vec.scale(scaled, 1 / length) else null;
+}
+
+const Segment = struct {
+    a: V,
+    b: V,
+    // Circle: centre, initial radius vector, oriented unit normal and span.
+    arc: ?struct { center: V, x: V, normal: V, span: f64 } = null,
+    domain: f64 = 1,
+
+    fn point(s: Segment, t: f64) V {
+        if (s.arc) |c| {
+            const angle = c.span * t;
+            return vec.add(c.center, vec.add(vec.scale(c.x, @cos(angle)), vec.scale(vec.cross(c.normal, c.x), @sin(angle))));
+        }
+        return vec.add(s.a, vec.scale(vec.sub(s.b, s.a), t));
+    }
+    fn tangent(s: Segment, t: f64) V {
+        if (s.arc) |c| {
+            const angle = c.span * t;
+            return unit(vec.add(vec.scale(c.x, -@sin(angle)), vec.scale(vec.cross(c.normal, c.x), @cos(angle)))).?;
+        }
+        return unit(vec.sub(s.b, s.a)).?;
+    }
+    fn reverse(s: *Segment) void {
+        if (s.arc) |*c| {
+            c.x = vec.sub(s.b, c.center);
+            c.normal = vec.scale(c.normal, -1);
+        }
+        std.mem.swap(V, &s.a, &s.b);
+    }
+};
+
+const Reader = struct {
+    file: *const File,
+    alloc: std.mem.Allocator,
+    issues: ?*diag.Issues,
+    segments: std.ArrayListUnmanaged(Segment) = .empty,
+    ancestors: [16]u64 = undefined,
+    indexed_arcs: bool = false,
+
+    fn bad(r: *Reader, id: u64, detail: diag.Detail) Error {
+        diag.noteDetail(r.issues, .invalid_geometry, detail, id);
+        return error.MalformedGeometry;
+    }
+    fn unsupported(r: *Reader, id: u64, detail: diag.Detail) Error {
+        diag.noteDetail(r.issues, .unsupported_item, detail, id);
+        return error.UnsupportedEntity;
+    }
+    fn ref(r: *Reader, e: Entity, attribute_index: usize) Error!Entity {
+        const id = e.refIdAt(attribute_index) orelse return r.bad(e.id, .missing_reference);
+        return r.file.byId(id) orelse error.MissingReference;
+    }
+    fn sense(r: *Reader, e: Entity, attribute_index: usize) Error!bool {
+        const value = e.enumAt(attribute_index) orelse return r.bad(e.id, .invalid_attribute);
+        if (std.ascii.eqlIgnoreCase(value, ".T.")) return true;
+        if (std.ascii.eqlIgnoreCase(value, ".F.")) return false;
+        return r.bad(e.id, .invalid_attribute);
+    }
+    fn validateDirection(r: *Reader, position: Entity, i: usize) Error!void {
+        const value = position.valueAt(i) orelse return r.bad(position.id, .invalid_placement);
+        if (value == .omitted) return;
+        const direction = try r.ref(position, i);
+        if (!direction.isType("IFCDIRECTION")) return r.bad(direction.id, .invalid_direction);
+        const coords = direction.listAt(0) orelse return r.bad(direction.id, .invalid_direction);
+        if (coords.len != 3) return r.bad(direction.id, .invalid_direction);
+        var v: V = undefined;
+        for (coords, &v) |c, *component| component.* = c.value.asReal() orelse return r.bad(direction.id, .invalid_direction);
+        if (unit(v) == null) return r.bad(direction.id, .invalid_direction);
+    }
+    fn append(r: *Reader, s: Segment) Error!void {
+        if (r.segments.items.len == 4096) return error.GeometryTooLarge;
+        if (!std.math.isFinite(s.domain) or s.domain <= 0 or
+            (!std.math.isFinite(vec.distance(s.a, s.b))) or
+            (s.arc == null and unit(vec.sub(s.b, s.a)) == null)) return r.bad(0, .invalid_dimension);
+        try r.segments.append(r.alloc, s);
+    }
+    fn line(r: *Reader, a: V, b: V) Error!void {
+        try r.append(.{ .a = a, .b = b });
+    }
+    fn point(r: *Reader, value: entity.ArgumentValue) Error!V {
+        return mapping.strictCurvePoint(r.file, value);
+    }
+    fn index(r: *Reader, pool: []const V, arg: entity.Argument) Error!V {
+        const i = switch (arg.value) {
+            .integer => |i| i,
+            else => return r.bad(0, .invalid_index),
+        };
+        if (i <= 0 or i > pool.len) return r.bad(0, .invalid_index);
+        return pool[@intCast(i - 1)];
+    }
+    fn indexedArc(r: *Reader, a: V, mid: V, b: V) Error!void {
+        // Work relative to a: fitting at building/world coordinates loses the
+        // small bend to cancellation in squared absolute coordinates.
+        const u = vec.sub(mid, a);
+        const v = vec.sub(b, a);
+        const n = vec.cross(u, v);
+        const nn = vec.dot(n, n);
+        if (!std.math.isFinite(nn) or nn <= 0) return r.bad(0, .invalid_point);
+        const offset = vec.scale(vec.add(vec.scale(vec.cross(v, n), vec.dot(u, u)), vec.scale(vec.cross(n, u), vec.dot(v, v))), 0.5 / nn);
+        const center = vec.add(a, offset);
+        const normal = unit(n) orelse return r.bad(0, .invalid_point);
+        const x = vec.scale(offset, -1);
+        const y = vec.cross(normal, x);
+        const end = vec.sub(b, center);
+        const m = vec.sub(mid, center);
+        var span = mapping.normalizeAnglePositive(std.math.atan2(vec.dot(end, y), vec.dot(end, x)));
+        var oriented = normal;
+        if (mapping.normalizeAnglePositive(std.math.atan2(vec.dot(m, y), vec.dot(m, x))) > span) {
+            span = 2 * std.math.pi - span;
+            oriented = vec.scale(normal, -1);
+        }
+        try r.append(.{ .a = a, .b = b, .domain = 1, .arc = .{ .center = center, .x = x, .normal = oriented, .span = span } });
+    }
+    fn trim(r: *Reader, e: Entity, i: usize, center: V, x: V, y: V, radius: f64, factor: f64) Error!f64 {
+        const set = e.listAt(i) orelse return r.bad(e.id, .invalid_attribute);
+        var parameter: ?f64 = null;
+        var point_value: ?V = null;
+        for (set) |arg| switch (arg.value) {
+            .ref_ => point_value = try r.point(arg.value),
+            .typed_wrapper => |w| {
+                if (!std.ascii.eqlIgnoreCase(w.name, "IFCPARAMETERVALUE") or w.inner.len != 1) return r.bad(e.id, .invalid_attribute);
+                parameter = (w.inner[0].value.asReal() orelse return r.bad(e.id, .invalid_attribute)) * factor;
+            },
+            else => return r.bad(e.id, .invalid_attribute),
+        };
+        const master = e.enumAt(4) orelse return r.bad(e.id, .invalid_attribute);
+        if (!std.ascii.eqlIgnoreCase(master, ".CARTESIAN.") and !std.ascii.eqlIgnoreCase(master, ".PARAMETER.") and !std.ascii.eqlIgnoreCase(master, ".UNSPECIFIED.")) return r.bad(e.id, .invalid_attribute);
+        if (parameter != null and (!std.ascii.eqlIgnoreCase(master, ".CARTESIAN.") or point_value == null)) {
+            if (!std.math.isFinite(parameter.?)) return r.bad(e.id, .invalid_attribute);
+            return parameter.?;
+        }
+        const p = vec.sub(point_value orelse return r.bad(e.id, .invalid_attribute), center);
+        const t = std.math.atan2(vec.dot(p, y), vec.dot(p, x));
+        const projected = vec.add(vec.scale(x, radius * @cos(t)), vec.scale(y, radius * @sin(t)));
+        if (vec.distance(p, projected) > @max(radius * 1e-8, 1e-9)) return r.bad(e.id, .invalid_point);
+        return t;
+    }
+    fn curve(r: *Reader, e: Entity, depth: usize) Error!void {
+        if (depth == r.ancestors.len) return r.unsupported(e.id, .depth_limit);
+        for (r.ancestors[0..depth]) |id| if (id == e.id) return r.bad(e.id, .cycle);
+        r.ancestors[depth] = e.id;
+        if (e.isType("IFCPOLYLINE")) {
+            const points = e.listAt(0) orelse return r.bad(e.id, .invalid_attribute);
+            if (points.len < 2) return r.bad(e.id, .too_few_points);
+            var a = try r.point(points[0].value);
+            for (points[1..]) |p| {
+                const b = try r.point(p.value);
+                try r.line(a, b);
+                a = b;
+            }
+        } else if (e.isType("IFCINDEXEDPOLYCURVE")) {
+            if (e.enumAt(2)) |value| if (std.ascii.eqlIgnoreCase(value, ".T.")) return r.bad(e.id, .self_intersecting_loop);
+            const list = try r.ref(e, 0);
+            if (!list.isType("IFCCARTESIANPOINTLIST3D")) return r.bad(list.id, .invalid_point);
+            var points: std.ArrayListUnmanaged(V) = .empty;
+            defer points.deinit(r.alloc);
+            if (r.file.cursorById(list.id)) |cursor| {
+                var coordinates = cursor.cartesianPointList3DCoordinates() orelse return r.bad(list.id, .invalid_point);
+                while (coordinates.next()) |p| {
+                    if (points.items.len == 16384) return error.GeometryTooLarge;
+                    for (p) |v| if (!std.math.isFinite(v)) return r.bad(list.id, .invalid_point);
+                    try points.append(r.alloc, p);
+                }
+                if (coordinates.discarded) return r.bad(list.id, .invalid_point);
+            } else {
+                const coords = list.listAt(0) orelse return r.bad(list.id, .invalid_point);
+                if (coords.len > 16384) return error.GeometryTooLarge;
+                for (coords) |row| {
+                    const values = switch (row.value) {
+                        .list => |v| v,
+                        else => return r.bad(list.id, .invalid_point),
+                    };
+                    if (values.len != 3) return r.bad(list.id, .invalid_point);
+                    var p: V = undefined;
+                    for (values, &p) |value, *coordinate| {
+                        coordinate.* = value.value.asReal() orelse return r.bad(list.id, .invalid_point);
+                        if (!std.math.isFinite(coordinate.*)) return r.bad(list.id, .invalid_point);
+                    }
+                    try points.append(r.alloc, p);
+                }
+            }
+            const pool = points.items;
+            if (pool.len < 2) return r.bad(list.id, .too_few_points);
+            if (e.valueAt(1) == null) return r.bad(e.id, .invalid_attribute);
+            if (e.valueAt(1).? == .omitted) {
+                for (pool[0 .. pool.len - 1], pool[1..]) |a, b| try r.line(a, b);
+            } else {
+                const segments = e.listAt(1) orelse return r.bad(e.id, .invalid_attribute);
+                if (segments.len == 0) return r.bad(e.id, .too_few_points);
+                for (segments) |seg| {
+                    const w = switch (seg.value) {
+                        .typed_wrapper => |w| w,
+                        else => return r.bad(e.id, .invalid_attribute),
+                    };
+                    if (w.inner.len != 1) return r.bad(e.id, .invalid_attribute);
+                    const indices = switch (w.inner[0].value) {
+                        .list => |v| v,
+                        else => return r.bad(e.id, .invalid_index),
+                    };
+                    if (std.ascii.eqlIgnoreCase(w.name, "IFCARCINDEX")) {
+                        if (indices.len != 3) return r.bad(e.id, .invalid_index);
+                        r.indexed_arcs = true;
+                        try r.indexedArc(try r.index(pool, indices[0]), try r.index(pool, indices[1]), try r.index(pool, indices[2]));
+                    } else if (std.ascii.eqlIgnoreCase(w.name, "IFCLINEINDEX")) {
+                        if (indices.len < 2) return r.bad(e.id, .invalid_index);
+                        for (indices[0 .. indices.len - 1], indices[1..]) |a, b| try r.line(try r.index(pool, a), try r.index(pool, b));
+                    } else return r.unsupported(e.id, .unsupported_curve);
+                }
+            }
+        } else if (e.isType("IFCCOMPOSITECURVE")) {
+            if (e.enumAt(1)) |value| if (std.ascii.eqlIgnoreCase(value, ".T.")) return r.bad(e.id, .self_intersecting_loop);
+            const segments = e.listAt(0) orelse return r.bad(e.id, .invalid_attribute);
+            if (segments.len == 0) return r.bad(e.id, .too_few_points);
+            const begin = r.segments.items.len;
+            for (segments, 0..) |arg, i| {
+                const id = arg.value.asRef() orelse return r.bad(e.id, .non_reference_member);
+                const seg = r.file.byId(id) orelse return error.MissingReference;
+                if (!seg.isType("IFCCOMPOSITECURVESEGMENT")) {
+                    if (seg.isType("IFCREPARAMETRISEDCOMPOSITECURVESEGMENT")) return r.unsupported(seg.id, .unsupported_curve_parameter);
+                    return r.bad(seg.id, .invalid_attribute);
+                }
+                const transition = seg.enumAt(0) orelse return r.bad(seg.id, .invalid_attribute);
+                const open = std.ascii.eqlIgnoreCase(transition, ".DISCONTINUOUS.");
+                if (!open and !std.ascii.eqlIgnoreCase(transition, ".CONTINUOUS.") and !std.ascii.eqlIgnoreCase(transition, ".CONTSAMEGRADIENT.") and !std.ascii.eqlIgnoreCase(transition, ".CONTSAMEGRADIENTSAMECURVATURE.")) return r.bad(seg.id, .invalid_attribute);
+                if (open and i + 1 != segments.len) return r.bad(seg.id, .disconnected_directrix);
+                const start = r.segments.items.len;
+                try r.curve(try r.ref(seg, 2), depth + 1);
+                if (!try r.sense(seg, 1)) {
+                    std.mem.reverse(Segment, r.segments.items[start..]);
+                    for (r.segments.items[start..]) |*s| s.reverse();
+                }
+                if (i > 0) {
+                    const previous_id = segments[i - 1].value.asRef().?;
+                    const previous = r.file.byId(previous_id).?;
+                    const code = previous.enumAt(0).?;
+                    if (!std.ascii.eqlIgnoreCase(code, ".CONTINUOUS.") and vec.dot(r.segments.items[start - 1].tangent(1), r.segments.items[start].tangent(0)) < 1 - 1e-8) return r.bad(previous_id, .invalid_direction);
+                }
+                if (i + 1 == segments.len and !open and vec.distance(r.segments.items[begin].a, r.segments.items[r.segments.items.len - 1].b) > 1e-7) {
+                    // Existing best-effort contract: retain explicit bounded
+                    // geometry, report the contradictory declaration as partial.
+                    diag.noteDetail(r.issues, .invalid_geometry, .invalid_composite_closure, seg.id);
+                }
+            }
+        } else if (e.isType("IFCTRIMMEDCURVE")) {
+            const circle = try r.ref(e, 0);
+            if (!circle.isType("IFCCIRCLE")) return r.unsupported(circle.id, .unsupported_curve);
+            const pos = try r.ref(circle, 0);
+            if (!pos.isType("IFCAXIS2PLACEMENT3D")) return r.bad(pos.id, .invalid_placement);
+            _ = try r.point(pos.valueAt(0) orelse return r.bad(pos.id, .invalid_point));
+            try r.validateDirection(pos, 1);
+            try r.validateDirection(pos, 2);
+            const basis = mapping.placement3Basis(r.file, pos) orelse return r.bad(pos.id, .invalid_placement);
+            const radius = (circle.valueAt(1) orelse return r.bad(circle.id, .invalid_dimension)).asReal() orelse return r.bad(circle.id, .invalid_dimension);
+            if (!std.math.isFinite(radius) or radius <= 0) return r.bad(circle.id, .invalid_dimension);
+            const factor = @import("../units.zig").resolvePlaneAngle(r.file).factor() orelse return r.bad(e.id, .invalid_attribute);
+            const a = try r.trim(e, 1, basis.origin, basis.x, basis.y, radius, factor);
+            const b = try r.trim(e, 2, basis.origin, basis.x, basis.y, radius, factor);
+            const sense_value = try r.sense(e, 3);
+            var span = mapping.normalizeAnglePositive(if (sense_value) b - a else a - b);
+            if (span < 1e-12) {
+                if (@abs(b - a) < 1e-12) return r.bad(e.id, .invalid_dimension);
+                span = 2 * std.math.pi;
+            }
+            const x = vec.scale(vec.add(vec.scale(basis.x, @cos(a)), vec.scale(basis.y, @sin(a))), radius);
+            var s = Segment{ .a = vec.add(basis.origin, x), .b = undefined, .domain = span / factor, .arc = .{ .center = basis.origin, .x = x, .normal = vec.scale(basis.z, if (sense_value) @as(f64, 1) else -1), .span = span } };
+            s.b = s.point(1);
+            try r.append(s);
+        } else {
+            const Schema = @import("../schema/metadata.zig").Schema;
+            if (Schema.forName(r.file.header.schemaName() orelse "")) |schema| {
+                const actual = schema.entityIndex(e.type_name) orelse return r.unsupported(e.id, .unsupported_curve);
+                const parent = schema.entityIndex("IFCCURVE").?;
+                if (!schema.isA(actual, parent)) return r.bad(e.id, .invalid_attribute);
+            }
+            return r.unsupported(e.id, .unsupported_curve);
+        }
+    }
+};
+
+pub const Result = struct { mesh: Mesh, anchor: V, error_bound: absolute.Bound };
+
+pub fn build(file: *const File, alloc: std.mem.Allocator, scratch: std.mem.Allocator, solid: Entity, transform: mapping.Mat4, quality: ?quality_mod.Resolved, localize: bool, issues: ?*diag.Issues) error{ OutOfMemory, GeometryTooLarge, IncompleteGeometry }!?Result {
+    var reader = Reader{ .file = file, .alloc = scratch, .issues = issues };
+    defer reader.segments.deinit(scratch);
+    return buildImpl(&reader, alloc, solid, transform, quality, localize) catch |err| switch (err) {
+        error.OutOfMemory, error.GeometryTooLarge, error.IncompleteGeometry => return @errorCast(err),
+        else => {
+            const reason: diag.Reason = if (err == error.MissingReference) .missing_reference else if (err == error.UnsupportedEntity) .unsupported_item else .invalid_geometry;
+            if (issues == null or !issues.?.has(reason)) diag.noteDetail(issues, reason, if (err == error.MissingReference) .missing_reference else if (err == error.UnsupportedEntity) .unsupported_curve else .invalid_attribute, solid.id);
+            return null;
+        },
+    };
+}
+
+const Station = struct { point: V, incoming: V, outgoing: V };
+
+fn buildImpl(r: *Reader, alloc: std.mem.Allocator, solid: Entity, transform: mapping.Mat4, quality: ?quality_mod.Resolved, localize: bool) Error!Result {
+    if (solid.args.len != 5) return r.bad(solid.id, .invalid_attribute);
+    const radius = solid.args[1].value.asReal() orelse return r.bad(solid.id, .invalid_dimension);
+    const inner: ?f64 = if (solid.args[2].value == .omitted) null else solid.args[2].value.asReal() orelse return r.bad(solid.id, .invalid_dimension);
+    if (!std.math.isFinite(radius) or radius <= 0) return r.bad(solid.id, .invalid_dimension);
+    if (inner) |v| if (!std.math.isFinite(v) or v <= 0 or v >= radius) return r.bad(solid.id, .invalid_dimension);
+    try r.curve(try r.ref(solid, 0), 0);
+    const segments = r.segments.items;
+    if (segments.len == 0) return r.bad(solid.id, .too_few_points);
+    var domain: f64 = 0;
+    for (segments, 0..) |s, i| {
+        if (i > 0 and vec.distance(segments[i - 1].b, s.a) > 1e-7) return r.bad(solid.id, .disconnected_directrix);
+        if (s.arc) |c| if (vec.length(c.x) <= radius) return r.bad(solid.id, .bend_radius);
+        domain += s.domain;
+    }
+    if (r.indexed_arcs and (solid.args[3].value != .omitted or solid.args[4].value != .omitted)) return r.unsupported(solid.id, .unsupported_curve_parameter);
+    var parameters = [2]f64{ 0, domain };
+    for (solid.args[3..5], 0..) |arg, i| {
+        if (arg.value == .omitted) {
+            if (std.ascii.startsWithIgnoreCase(r.file.header.schemaName() orelse "", "IFC2X3")) return r.bad(solid.id, .invalid_attribute);
+        } else parameters[i] = arg.value.asReal() orelse return r.bad(solid.id, .invalid_attribute);
+        if (!std.math.isFinite(parameters[i]) or parameters[i] < 0 or parameters[i] > domain + 1e-9) return r.bad(solid.id, .invalid_attribute);
+        parameters[i] = @min(parameters[i], domain);
+    }
+    if (parameters[0] >= parameters[1]) return r.bad(solid.id, .invalid_attribute);
+    var stations: std.ArrayListUnmanaged(Station) = .empty;
+    defer stations.deinit(r.alloc);
+    var cursor: f64 = 0;
+    for (segments) |s| {
+        const start = @max(parameters[0], cursor);
+        const end = @min(parameters[1], cursor + s.domain);
+        if (end > start) {
+            const lo = (start - cursor) / s.domain;
+            const hi = (end - cursor) / s.domain;
+            const n: usize = if (s.arc) |c| try mapping.qualitySampleCount(quality, vec.length(c.x) + radius, c.span * (hi - lo), 2) else 1;
+            if (n >= 16384 - stations.items.len) return error.GeometryTooLarge;
+            for (0..n + 1) |i| {
+                const t = lo + (hi - lo) * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(n));
+                const tangent = s.tangent(t);
+                if (i == 0 and stations.items.len != 0) {
+                    stations.items[stations.items.len - 1].outgoing = tangent;
+                } else try stations.append(r.alloc, .{ .point = s.point(t), .incoming = tangent, .outgoing = tangent });
+            }
+        }
+        cursor += s.domain;
+    }
+    const closed = stations.items.len > 2 and vec.distance(stations.items[0].point, stations.items[stations.items.len - 1].point) <= 1e-7;
+    if (closed) {
+        stations.items[0].incoming = stations.items[stations.items.len - 1].incoming;
+        _ = stations.pop();
+    }
+    const rings = stations.items.len;
+    if (rings < 2) return r.bad(solid.id, .too_few_points);
+    try checkIntersections(r, stations.items, closed, solid.id);
+    var section_radius = radius;
+    for (stations.items) |station| {
+        const bisector = unit(vec.add(station.incoming, station.outgoing)) orelse return r.bad(solid.id, .invalid_direction);
+        const cosine = vec.dot(station.incoming, bisector);
+        if (cosine <= 1e-6) return r.bad(solid.id, .invalid_direction);
+        section_radius = @max(section_radius, radius / cosine);
+    }
+    // A mitre stretches the circular section into an ellipse. Its largest
+    // radius, rather than the uncut disk radius, bounds section chord sampling.
+    if (!std.math.isFinite(section_radius)) return error.GeometryTooLarge;
+    const sides: usize = if (quality) |q| try q.segments(section_radius, 2 * std.math.pi, 3) else 64;
+    const layers: usize = if (inner != null) 2 else 1;
+    const vertices = std.math.mul(usize, rings * layers, sides) catch return error.GeometryTooLarge;
+    const joins = if (closed) rings else rings - 1;
+    const caps = if (closed) 0 else std.math.mul(usize, if (inner != null) 4 else 2, if (inner != null) sides else sides - 2) catch return error.GeometryTooLarge;
+    const triangles = std.math.add(usize, std.math.mul(usize, joins * layers * 2, sides) catch return error.GeometryTooLarge, caps) catch return error.GeometryTooLarge;
+    Mesh.checkCounts(vertices, triangles) catch return error.GeometryTooLarge;
+    var mesh = Mesh{ .allocator = alloc, .nv = @intCast(vertices), .nt = @intCast(triangles), .verts = try alloc.alloc(f32, vertices * 3), .norms = &.{}, .tris = &.{} };
+    errdefer mesh.deinit();
+    mesh.norms = try alloc.alloc(f32, vertices * 3);
+    @memset(mesh.norms, 0);
+    mesh.tris = try alloc.alloc(u32, triangles * 3);
+    const origin = if (localize) stations.items[0].point else V{ 0, 0, 0 };
+    const anchor = if (localize) transform.transformPoint(origin) else V{ 0, 0, 0 };
+    var bound: absolute.Bound = .{ 0, 0, 0 };
+    const first_tangent = stations.items[0].outgoing;
+    const reference: V = if (@abs(first_tangent[2]) < 0.9) .{ 0, 0, 1 } else .{ 0, 1, 0 };
+    var x = unit(vec.cross(reference, first_tangent)).?;
+    var previous_tangent = first_tangent;
+    var seam_roll: f64 = 0;
+    var rail_length: f64 = 0;
+    if (closed) {
+        var probe = x;
+        var previous = first_tangent;
+        var first_frame: V = undefined;
+        for (stations.items, 0..) |station, i| {
+            probe = transport(probe, previous, station.incoming) orelse return r.bad(solid.id, .invalid_direction);
+            if (i == 0) first_frame = probe;
+            probe = transport(probe, station.incoming, station.outgoing) orelse return r.bad(solid.id, .invalid_direction);
+            previous = station.outgoing;
+            rail_length += vec.distance(station.point, stations.items[(i + 1) % rings].point);
+        }
+        probe = transport(probe, previous, stations.items[0].incoming) orelse return r.bad(solid.id, .invalid_direction);
+        seam_roll = std.math.atan2(vec.dot(vec.cross(probe, first_frame), stations.items[0].incoming), vec.dot(probe, first_frame));
+    }
+    var travelled: f64 = 0;
+    // Parallel transport section frames, using analytic tangents on bends.
+    for (stations.items, 0..) |station, ring| {
+        const tangent = station.incoming;
+        x = transport(x, previous_tangent, tangent) orelse return r.bad(solid.id, .invalid_direction);
+        if (ring > 0) travelled += vec.distance(stations.items[ring - 1].point, station.point);
+        // A closed spatial rail can have transport holonomy. Spread the seam
+        // roll along it instead of twisting the final strip onto the first ring.
+        const roll = if (closed) seam_roll * travelled / rail_length else 0;
+        const section_x = vec.add(vec.scale(x, @cos(roll)), vec.scale(vec.cross(tangent, x), @sin(roll)));
+        const y = vec.cross(tangent, section_x);
+        const bisector = unit(vec.add(tangent, station.outgoing)) orelse return r.bad(solid.id, .invalid_direction);
+        const denominator = vec.dot(tangent, bisector);
+        if (denominator <= 1e-6) return r.bad(solid.id, .invalid_direction);
+        for (0..layers) |layer| for (0..sides) |side| {
+            const angle = 2 * std.math.pi * @as(f64, @floatFromInt(side)) / @as(f64, @floatFromInt(sides));
+            const radial = vec.scale(vec.add(vec.scale(section_x, @cos(angle)), vec.scale(y, @sin(angle))), if (layer == 0) radius else inner.?);
+            const mitred = vec.sub(radial, vec.scale(tangent, vec.dot(radial, bisector) / denominator));
+            const relative = vec.add(vec.sub(station.point, origin), mitred);
+            const p = if (localize) transform.transformVec(relative) else transform.transformPoint(relative);
+            const index = (ring * layers + layer) * sides + side;
+            var q: [3]f32 = undefined;
+            for (0..3) |axis| {
+                q[axis] = @floatCast(p[axis]);
+                if (!std.math.isFinite(q[axis])) return error.GeometryTooLarge;
+                mesh.verts[index * 3 + axis] = q[axis];
+            }
+            try absolute.cast(&bound, p, q);
+        };
+        // Carry a frame perpendicular to the outgoing segment through a mitre.
+        x = transport(x, tangent, station.outgoing) orelse return r.bad(solid.id, .invalid_direction);
+        previous_tangent = station.outgoing;
+    }
+    var ti: usize = 0;
+    for (0..joins) |ring| for (0..layers) |layer| for (0..sides) |side| {
+        const a = (ring * layers + layer) * sides + side;
+        const b = (ring * layers + layer) * sides + (side + 1) % sides;
+        const c = (((ring + 1) % rings) * layers + layer) * sides + side;
+        const d = (((ring + 1) % rings) * layers + layer) * sides + (side + 1) % sides;
+        const forward = vec.sub(stations.items[(ring + 1) % rings].point, stations.items[ring].point);
+        const along = transform.transformVec(forward);
+        const edge = V{ @as(f64, mesh.verts[c * 3]) - mesh.verts[a * 3], @as(f64, mesh.verts[c * 3 + 1]) - mesh.verts[a * 3 + 1], @as(f64, mesh.verts[c * 3 + 2]) - mesh.verts[a * 3 + 2] };
+        if (vec.dot(edge, along) <= 0) return r.bad(solid.id, .precision_loss);
+        triangle(&mesh, &ti, a, b, d, layer != 0);
+        triangle(&mesh, &ti, a, d, c, layer != 0);
+    };
+    if (!closed) for (0..2) |end| {
+        const offset = end * (rings - 1) * layers * sides;
+        if (inner != null) {
+            for (0..sides) |side| {
+                const next = (side + 1) % sides;
+                triangle(&mesh, &ti, offset + side, offset + sides + side, offset + sides + next, end == 1);
+                triangle(&mesh, &ti, offset + side, offset + sides + next, offset + next, end == 1);
+            }
+        } else for (1..sides - 1) |side| triangle(&mesh, &ti, offset, offset + side, offset + side + 1, end == 0);
+    };
+    std.debug.assert(ti == mesh.tris.len);
+    // Transform reflections reverse winding once. Reject collapsed output;
+    // diagnostics must never publish it as a successful sampled solid.
+    const det = vec.dot(transform.transformVec(.{ 1, 0, 0 }), vec.cross(transform.transformVec(.{ 0, 1, 0 }), transform.transformVec(.{ 0, 0, 1 })));
+    for (0..mesh.nt) |i| {
+        const ids = mesh.tris[i * 3 ..][0..3];
+        if (det < 0) std.mem.swap(u32, &ids[1], &ids[2]);
+        var p: [3]V = undefined;
+        for (ids, &p) |id, *v| v.* = .{ mesh.verts[id * 3], mesh.verts[id * 3 + 1], mesh.verts[id * 3 + 2] };
+        const normal = unit(vec.cross(vec.sub(p[1], p[0]), vec.sub(p[2], p[0]))) orelse return r.bad(solid.id, .precision_loss);
+        for (ids) |id| for (0..3) |axis| {
+            mesh.norms[id * 3 + axis] += @floatCast(normal[axis]);
+        };
+    }
+    for (0..mesh.nv) |i| {
+        const normal = unit(.{ mesh.norms[i * 3], mesh.norms[i * 3 + 1], mesh.norms[i * 3 + 2] }) orelse return r.bad(solid.id, .invalid_direction);
+        for (0..3) |axis| mesh.norms[i * 3 + axis] = @floatCast(normal[axis]);
+    }
+    return .{ .mesh = mesh, .anchor = anchor, .error_bound = bound };
+}
+
+fn transport(x: V, from: V, to: V) ?V {
+    const cosine = vec.dot(from, to);
+    if (cosine < -0.999999) return null;
+    const cross = vec.cross(from, to);
+    const rotated = vec.add(x, vec.add(vec.cross(cross, x), vec.scale(vec.cross(cross, vec.cross(cross, x)), 1 / (1 + cosine))));
+    return unit(vec.sub(rotated, vec.scale(to, vec.dot(rotated, to))));
+}
+
+fn triangle(mesh: *Mesh, cursor: *usize, a: usize, b: usize, c: usize, reverse: bool) void {
+    mesh.tris[cursor.*..][0..3].* = .{ @intCast(a), @intCast(if (reverse) c else b), @intCast(if (reverse) b else c) };
+    cursor.* += 3;
+}
+
+fn pointSegmentDistance(p: V, a: V, b: V) f64 {
+    const u = vec.sub(b, a);
+    const t = std.math.clamp(vec.dot(vec.sub(p, a), u) / vec.dot(u, u), 0, 1);
+    return vec.distance(p, vec.add(a, vec.scale(u, t)));
+}
+
+fn checkIntersections(r: *Reader, stations: []const Station, closed: bool, id: u64) Error!void {
+    const n = if (closed) stations.len else stations.len - 1;
+    if (n * n > 8_000_000) return error.GeometryTooLarge;
+    for (0..n) |i| {
+        if (i + 2 >= n) continue;
+        const a = stations[i].point;
+        const b = stations[(i + 1) % stations.len].point;
+        for (i + 2..n) |j| {
+            if (closed and i == 0 and j == n - 1) continue;
+            const c = stations[j].point;
+            const d = stations[(j + 1) % stations.len].point;
+            const tolerance = 1e-9;
+            var disjoint = false;
+            for (0..3) |axis| if (@max(a[axis], b[axis]) + tolerance < @min(c[axis], d[axis]) or @max(c[axis], d[axis]) + tolerance < @min(a[axis], b[axis])) {
+                disjoint = true;
+            };
+            if (disjoint) continue;
+            const u = vec.sub(b, a);
+            const v = vec.sub(d, c);
+            const w = vec.sub(a, c);
+            const aa = vec.dot(u, u);
+            const bb = vec.dot(u, v);
+            const cc = vec.dot(v, v);
+            const dd = vec.dot(u, w);
+            const ee = vec.dot(v, w);
+            const denominator = aa * cc - bb * bb;
+            if (denominator > aa * cc * 1e-12) {
+                const t = (bb * ee - cc * dd) / denominator;
+                const s = (aa * ee - bb * dd) / denominator;
+                if (t >= 0 and t <= 1 and s >= 0 and s <= 1 and vec.distance(vec.add(a, vec.scale(u, t)), vec.add(c, vec.scale(v, s))) <= tolerance) return r.bad(id, .self_intersecting_loop);
+            }
+            if (@min(@min(pointSegmentDistance(a, c, d), pointSegmentDistance(b, c, d)), @min(pointSegmentDistance(c, a, b), pointSegmentDistance(d, a, b))) <= tolerance) return r.bad(id, .self_intersecting_loop);
+        }
+    }
+}

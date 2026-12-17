@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType><TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../SlopIfc/SlopIfc.csproj" />
+    <None Include="../../../testdata/wall_with_opening.ifc" Link="fixture.ifc" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../../../testdata/rich.ifc" Link="rich.ifc" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../../../examples/grasshopper/demo.ifc.txt" Link="demo.ifc" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../../../src/slopifc/testing/semantic.ifc.txt" Link="semantic.ifc" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../../../testdata/ids/IFC4.ifc.txt" Link="ids-IFC4.ifc" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../../../testdata/ids/walls.ids" Link="walls.ids" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

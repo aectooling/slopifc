@@ -1,0 +1,19 @@
+//! Shared BIM dependencies use the owning model and overlay types in every build.
+pub const bim_dependencies = @This();
+pub const placement = @import("compare/placement.zig");
+pub const units = @import("../units.zig");
+pub const ref_scan = @import("ref_scan.zig");
+pub const authoring = @import("authoring.zig");
+pub const construct = @import("construct.zig");
+pub const meshes = @import("meshes.zig");
+pub const mapped = @import("mapped_items.zig");
+pub const products = @import("products.zig");
+pub const safe_delete = @import("safe_delete.zig");
+pub const properties = @import("properties.zig");
+pub const profile_rings = @import("profile_rings.zig");
+pub const value = @import("value.zig");
+pub const lazy_value = @import("../parser/lazy_value.zig");
+pub const real = @import("real.zig");
+pub const validation = @import("../schema/validation_types.zig");
+pub const Binary = @import("../parser/step_binary.zig").Binary;
+pub const max_aggregate_nesting = @import("../parser/entity_instance.zig").max_aggregate_nesting;

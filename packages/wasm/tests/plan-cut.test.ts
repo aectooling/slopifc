@@ -1,0 +1,255 @@
+import { spawnSync } from 'node:child_process'
+import { readFileSync } from 'node:fs'
+import { expect, it } from 'vitest'
+import { createSlopIfc, engineeringToViewer, viewerToEngineering, INSTANCE_FLAG_TRANSPARENT } from '../src/index.js'
+import { parseXml, type XmlElement } from '../src/bcf/xml-tree.js'
+import { chainSegments, cropContours, ringEdges, signedArea } from '../src/plan/plan-loops.js'
+import { emitPlanDxf, emitPlanSvg, readPlanTrueNorth, slicePlanCut, type PlanCutResult, type PlanPoint } from '../src/plan/index.js'
+
+const box = (x: number, y: number, w: number, h: number): PlanPoint[] => [[x, y], [x + w, y], [x + w, y + h], [x, y + h]]
+it('welds across cell boundaries, merges collinear edges and nests holes and islands independently of edge order', () => {
+  const edges = [...ringEdges(box(0, 0, 8, 8)), ...ringEdges(box(1, 1, 6, 6)), ...ringEdges(box(2, 2, 2, 2))]
+  edges.push(edges[0]!, [[10, 0], [11.0000008, 0]], [[11.0000011, 0], [12, 0]])
+  edges.push([[10.5, 0], [11.5, 0]])
+  const shape = chainSegments(edges)
+  expect(chainSegments(edges.reverse().map(([a, b]) => [b, a]))).toEqual(shape)
+  expect(shape.segments).toEqual([[[10, 0], [12, 0]]])
+  expect(shape.polygons.map(p => [signedArea(p.outer), ...p.holes.map(signedArea)])).toEqual([[64, -36], [4]])
+  const cropped = cropContours(shape, [3, -1, 6, 9])
+  expect(cropped.polygons.map(p => signedArea(p.outer)).sort()).toEqual([2, 3, 3])
+})
+
+// Millimetre project. The host, fills, voids and grid inherit the rotated building
+// placement, while the storey contributes its own vertical translation.
+function source() {
+  const seed = readFileSync(new URL('../../../src/slopifc/testing/bootstrap-ifc4.ifc.txt', import.meta.url), 'utf8')
+  const rows = [
+    '#21=IFCCARTESIANPOINT((500000000.,5000000000.,10000.));',
+    '#22=IFCDIRECTION((0.8,0.6,0.));', '#23=IFCAXIS2PLACEMENT3D(#21,#26,#22);',
+    '#24=IFCCARTESIANPOINT((0.,0.,3200.));', '#25=IFCAXIS2PLACEMENT3D(#24,$,$);',
+    '#26=IFCDIRECTION((0.,0.,1.));', '#27=IFCDIRECTION((0.6,0.8));',
+  ]
+  let id = 50
+  const add = (type: string, args: string) => {
+    const ref = '#' + id++
+    rows.push(ref + '=' + type + '(' + args + ');')
+    return ref
+  }
+  const guid = () => "'" + String(id).padStart(22, '0') + "'"
+  function product(type: string, x: number, z: number, width: number, depth: number, height: number) {
+    const pt = add('IFCCARTESIANPOINT', '(' + [x, 0, z].map(n => n + '.').join(',') + ')')
+    const axes = add('IFCAXIS2PLACEMENT3D', pt + ',$,$')
+    const placement = add('IFCLOCALPLACEMENT', '#16,' + axes)
+    const profile = add('IFCRECTANGLEPROFILEDEF', ".AREA.,$,$," + width + '.,' + depth + '.')
+    const solid = add('IFCEXTRUDEDAREASOLID', profile + ',#7,#26,' + height + '.')
+    const rep = add('IFCSHAPEREPRESENTATION', "#9,'Body','SweptSolid',(" + solid + ')')
+    const shape = add('IFCPRODUCTDEFINITIONSHAPE', '$,$,(' + rep + ')')
+    const tail = type === 'IFCDOOR' || type === 'IFCWINDOW' ? ',$,$,$,$,$,$' : ',$,$'
+    return add(type, guid() + ",$,'Fixture',$,$," + placement + ',' + shape + tail)
+  }
+  const wall = product('IFCWALL', 4000, 0, 8000, 220, 3000)
+  const products = [wall]
+  for (const [type, center, sill, width, height] of [
+    ['IFCWINDOW', 2200, 700, 1200, 1400], ['IFCDOOR', 5700, 0, 900, 2200],
+  ] as const) {
+    const opening = product('IFCOPENINGELEMENT', center, sill, width, 260, height)
+    const fill = product(type, center, sill, width, 60, height)
+    add('IFCRELVOIDSELEMENT', guid() + ',$,$,$,' + wall + ',' + opening)
+    add('IFCRELFILLSELEMENT', guid() + ',$,$,$,' + opening + ',' + fill)
+    products.push(fill)
+  }
+  products.push(product('IFCSLAB', 4000, 0, 9000, 1500, 180))
+  const axes = [1000, 5000].map((x, i) => {
+    const a = add('IFCCARTESIANPOINT', '(' + x + '.,-10.)'), b = add('IFCCARTESIANPOINT', '(' + x + '.,10.)')
+    const line = add('IFCPOLYLINE', '(' + a + ',' + b + ')')
+    return add('IFCGRIDAXIS', "'" + ['A', 'B'][i] + "'," + line + ',.T.')
+  })
+  products.push(add('IFCGRID', guid() + ",$,'Grid',$,$,#16,$,(" + axes[0] + '),(' + axes[1] + '),$,$'))
+  add('IFCRELCONTAINEDINSPATIALSTRUCTURE', guid() + ',$,$,$,(' + products.join(',') + '),#17')
+  return new TextEncoder().encode(seed.replace('0.01,#7,$', '0.01,#7,#27').replace('#14=IFCLOCALPLACEMENT(#12,#7)', '#14=IFCLOCALPLACEMENT(#12,#23)')
+    .replace('#16=IFCLOCALPLACEMENT(#14,#7)', '#16=IFCLOCALPLACEMENT(#14,#25)').replace(/ENDSEC;\s*END-ISO/, rows.join('\n') + '\nENDSEC;\nEND-ISO'))
+}
+
+async function snapshots() {
+  const wasmBinary = readFileSync(new URL('../dist/slopifc.wasm', import.meta.url))
+  const runtime = await createSlopIfc({ wasmBinary }), bytes = source()
+  const options = { worker: false, includeLevels: true, includeGridAxes: true,
+    metadata: { attributes: ['GlobalId'] }, render: { scopes: ['building', 'void'] as const } }
+  const before = await runtime.prepareSnapshot(bytes, options)
+  const editable = await runtime.open(bytes)
+  try {
+    expect(readPlanTrueNorth(editable)).toEqual([0.6, 0.8])
+    editable.edit.setAttribute(17, 'Name', 'Reopened level')
+    return [before, await runtime.prepareSnapshot(editable.edit.save(), options)]
+  } finally { editable.close() }
+}
+
+function descendants(node: XmlElement): XmlElement[] {
+  return [node, ...node.children.flatMap(child => typeof child === 'string' ? [] : descendants(child))]
+}
+function readSvg(svg: string) {
+  const root = parseXml(svg), attrs = root.attributes
+  const scale = Number(attrs['data-scale']), margin = Number(attrs['data-margin-mm'])
+  const eng = (x: number, y: number): PlanPoint => [Number(attrs['data-origin-x-m']) + (x - margin) * scale / 1000,
+    Number(attrs['data-max-y-m']) - (y - margin) * scale / 1000]
+  const groups = descendants(root).filter(n => n.name === 'g')
+  const walls = groups.filter(g => g.attributes['data-layer'] === 'A-WALL-CUT').flatMap(g => descendants(g)
+    .filter(n => n.name === 'path').flatMap(n => n.attributes.d!.split('Z').filter(r => r.trim()).map(r =>
+      [...r.matchAll(/[ML]\s+([-\d.]+)\s+([-\d.]+)/g)].map(m => eng(Number(m[1]), Number(m[2]))))))
+  const grids = groups.filter(g => g.attributes['data-layer'] === 'A-GRID').flatMap(g => descendants(g)
+    .filter(n => n.name === 'line').map(({ attributes: a }) => [eng(+a.x1!, +a.y1!), eng(+a.x2!, +a.y2!)]))
+  return { walls, grids }
+}
+
+function readDxf(dxf: string) {
+  const data = dxf.trimEnd().split('\n')
+  const records: { type: string; tags: Map<number, string[]> }[] = []
+  for (let i = 0; i < data.length; i += 2) {
+    const code = +data[i]!, value = data[i + 1]!
+    if (code === 0) records.push({ type: value, tags: new Map() })
+    const tags = records.at(-1)!.tags
+    if (!tags.has(code)) tags.set(code, [])
+    tags.get(code)!.push(value)
+  }
+  const walls: PlanPoint[][] = [], grids: PlanPoint[][] = []
+  for (const { type, tags } of records) {
+    const point = (code: number, i: number): PlanPoint => [+tags.get(code)![i]!, +tags.get(code + 10)![i]!]
+    if (type === 'LWPOLYLINE' && tags.get(8)![0] === 'A-WALL-CUT') walls.push(tags.get(10)!.map((_, i) => point(10, i)))
+    if (type === 'LINE' && tags.get(8)![0] === 'A-GRID') grids.push([point(10, 0), point(11, 0)])
+  }
+  return { walls, grids }
+}
+
+function measure({ walls, grids }: ReturnType<typeof readSvg>) {
+  const errors: number[] = []
+  const distance = (a: PlanPoint, b: PlanPoint) => Math.hypot(a[0] - b[0], a[1] - b[1])
+  const world = (x: number, y: number): PlanPoint => [500000 + 0.8 * x - 0.6 * y, 5000000 + 0.6 * x + 0.8 * y]
+  const station = ([x, y]: PlanPoint) => (x - 500000) * 0.8 + (y - 5000000) * 0.6
+  const corners = walls.flat()
+  expect(walls.map(r => r.length)).toEqual([4, 4, 4])
+  const nearest = (p: PlanPoint) => corners.reduce((best, q) => distance(p, q) < distance(p, best) ? q : best)
+  for (const x of [0, 1.6, 2.8, 5.25, 6.15, 8]) {
+    for (const y of [-0.11, 0.11]) {
+      const p = world(x, y)
+      const viewer = engineeringToViewer([...p, 14.4], [-499990, -13, 4999995])
+      const eng = viewerToEngineering(viewer, [-499990, -13, 4999995])
+      errors.push(distance(nearest(p), [eng[0], eng[1]]))
+    }
+    errors.push(Math.abs(distance(nearest(world(x, -0.11)), nearest(world(x, 0.11))) - 0.22))
+  }
+  for (const [x, width] of [[1.6, 1.2], [5.25, 0.9]] as const) {
+    errors.push(Math.abs(distance(nearest(world(x, 0.11)), nearest(world(x + width, 0.11))) - width))
+  }
+  expect(grids).toHaveLength(2)
+  grids.forEach((line, i) => line.forEach(p => errors.push(Math.abs(station(p) - [1, 5][i]!))))
+  errors.push(Math.abs(station(grids[1]![0]!) - station(grids[0]![0]!) - 4))
+  const max = Math.max(...errors)
+  expect(max).toBeLessThan(1e-4)
+  return max
+}
+
+it('recovers rotated engineering dimensions from saved and reopened IFC at 1:50 and 1:100', async () => {
+  const models = await snapshots()
+  let svgError = 0, dxfError = 0
+  for (const scaleDenominator of [50, 100]) {
+    const outputs = models.map(snapshot => {
+      const input = { ...snapshot, storeyId: 17, scaleDenominator, trueNorth: [0.6, 0.8] as const }
+      const plan = slicePlanCut(input)
+      expect(plan.cutElevationMetres).toBeCloseTo(14.4)
+      expect(plan.elements.some(e => e.layer === 'A-GLAZ-CUT' && e.globalId)).toBe(true)
+      expect(plan.elements.some(e => e.layer === 'A-DOOR-CUT')).toBe(true)
+      expect(plan.elements.filter(e => e.layer === 'A-OPEN-CUT')).toHaveLength(2)
+      const svg = emitPlanSvg(plan), dxf = emitPlanDxf(plan)
+      const again = slicePlanCut(input)
+      expect(emitPlanSvg(again)).toBe(svg)
+      expect(emitPlanDxf(again)).toBe(dxf)
+      svgError = Math.max(svgError, measure(readSvg(svg)))
+      dxfError = Math.max(dxfError, measure(readDxf(dxf)))
+      return [svg, dxf]
+    })
+    expect(outputs[0]).toEqual(outputs[1])
+  }
+  const snapshot = models[0]!, plan = slicePlanCut({ ...snapshot, storeyId: 17, includeBelowCut: true })
+  expect(plan.elements.find(e => e.ifcClass === 'IfcSlab')?.segments.length).toBe(4)
+  const filtered = slicePlanCut({ ...snapshot, absoluteElevationMetres: 14.4, includeOpenings: false, includeGrids: false })
+  expect(filtered.elements.some(e => e.layer === 'A-OPEN-CUT')).toBe(false)
+  expect(filtered.grids).toEqual([])
+  console.log('Maximum coordinate/dimension error (m): SVG', svgError, 'DXF', dxfError)
+})
+
+it('pulls a tilted engineering plane through a transparent instance and clips in engineering XY', async () => {
+  const [snapshot] = await snapshots()
+  const data = snapshot!.renderData!
+  const i = Array.from(data.instances.entityIndices).findIndex(e => snapshot!.typeNames.get(data.entities.typeIDs[e]!)?.toUpperCase() === 'IFCWINDOW')
+  const id = Number(data.entities.expressIDs[data.instances.entityIndices[i]!]!)
+  // Engineering Z is local Y. Translation in the instance (2, 3, 4)
+  // must be composed before the rotation and the large world translation.
+  const matrices = data.instances.matrices.slice(), flags = data.instances.flags.slice()
+  matrices.set([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 2, 3, 4, 1], i * 16)
+  flags[i] = INSTANCE_FLAG_TRANSPARENT
+  const input = {
+    ...snapshot!, absoluteElevationMetres: 16.02, visibleExpressIDs: new Set([id]),
+    renderData: { ...data, instances: { ...data.instances, matrices, flags },
+      worldFromModel: Float64Array.of(1, 0, 0, 0, 0, 0, 1, 0, 0, -1, 0, 0, 500000, 5000000, 13, 1) },
+    cropEngineeringXY: [500002, 4999990, 500010, 5000000] as const,
+  }
+  const plan = slicePlanCut(input)
+  expect(plan.grids).toEqual([])
+  expect(plan.elements.map(e => e.expressID)).toEqual([id])
+  const ring = plan.elements[0]!.polygons[0]!.outer
+  expect(ring).toHaveLength(4)
+  const expected = box(500002, 4999994.6, 0.6, 1.4)
+  ring.forEach((p, k) => expect(Math.hypot(p[0] - expected[k]![0], p[1] - expected[k]![1])).toBeLessThan(1e-6))
+  expect(slicePlanCut({ ...input, absoluteElevationMetres: 16.1 }).elements).toEqual([])
+})
+
+it.runIf(process.env.PLAN_DXF_PYTHON)('audits R2000 exports in both unit modes with independent hatch and grid toggles', async () => {
+  const [snapshot] = await snapshots()
+  const jobs: { text: string; units: number; hatches: boolean; grids: boolean }[] = []
+  for (const units of ['engineering_m', 'paper_mm'] as const) for (const includeHatches of [false, true]) for (const grids of [false, true]) {
+    const plan: PlanCutResult = slicePlanCut({ ...snapshot!, storeyId: 17, includeGrids: grids })
+    jobs.push({ text: emitPlanDxf(plan, { units, includeHatches }), units: units === 'paper_mm' ? 4 : 6, hatches: includeHatches, grids })
+  }
+  const script = [
+    'import io, json, sys, ezdxf',
+    'for job in json.load(sys.stdin):',
+    '    doc = ezdxf.read(io.StringIO(job["text"]))',
+    '    assert doc.dxfversion == "AC1015" and doc.units == job["units"]',
+    '    assert bool(doc.modelspace().query("HATCH")) == job["hatches"]',
+    '    assert bool(doc.modelspace().query("CIRCLE")) == job["grids"]',
+    '    audit = doc.audit()',
+    '    assert not (audit.errors or audit.fixes), [f.message for f in audit.errors + audit.fixes]',
+    'print("8 AC1015 drawings audited: 0 errors, 0 fixes")',
+  ].join('\n')
+  const audit = spawnSync(process.env.PLAN_DXF_PYTHON!, ['-c', script], { input: JSON.stringify(jobs), encoding: 'utf8' })
+  expect(audit.status, audit.error?.message ?? audit.stderr).toBe(0)
+  console.log(audit.stdout.trim())
+})
+
+it('handles negative cut offsets with includeBelowCut, control chars in DXF text, and boundary-touching holes', async () => {
+  const [snapshot] = await snapshots()
+  // P1-1: storey.elevation > cut with includeBelowCut must not drop cut-plane slabs.
+  const negCut = slicePlanCut({
+    ...snapshot!,
+    storey: { expressID: 17, name: 'Above', elevation: 14.0 },
+    absoluteElevationMetres: 13.29,
+    includeBelowCut: true,
+  })
+  expect(negCut.elements.some(e => e.ifcClass === 'IfcSlab')).toBe(true)
+
+  // P1-2: control chars in grid tags must collapse to spaces, never emit \U+000A or \U+000D.
+  const dirtyGridPlan: PlanCutResult = {
+    ...slicePlanCut({ ...snapshot!, storeyId: 17 }),
+    grids: [{ axisExpressID: 1, gridExpressID: 2, tag: 'A\r\n1\tB', segments: [[[0, 0], [1, 0]]] }],
+  }
+  const dxf = emitPlanDxf(dirtyGridPlan)
+  expect(dxf).not.toMatch(/\\U\+000[AD09]/i)
+  expect(dxf).toContain('A 1 B')
+
+  // P1-3: a hole sharing a vertex with the outer boundary on the right edge stays a hole.
+  const outer = box(0, 0, 10, 10)
+  const holeTouchingRight: [number, number][] = [[10, 5], [7, 7], [7, 3]]
+  const chained = chainSegments([...ringEdges(outer), ...ringEdges(holeTouchingRight)])
+  expect(chained.polygons).toHaveLength(1)
+  expect(chained.polygons[0]!.holes).toHaveLength(1)
+})

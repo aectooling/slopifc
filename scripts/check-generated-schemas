@@ -1,0 +1,55 @@
+#!/usr/bin/env python3
+"""Regenerate bundled schemas in a temporary directory and check exact bytes."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SCHEMAS = {
+    "IFC2X3": "src/slopifc/schema/ifc2x3.zig",
+    "IFC4": "src/slopifc/schema/ifc4.zig",
+    "IFC4X3_ADD2": "src/slopifc/schema/ifc4x3_add2.zig",
+}
+
+
+def check(root: Path = ROOT) -> int:
+    failed = False
+    with tempfile.TemporaryDirectory(prefix="slopifc-schemas-") as directory:
+        for schema, relative_path in SCHEMAS.items():
+            generated = Path(directory) / Path(relative_path).name
+            command = [
+                sys.executable, "-m", "codegen", "--schema", schema,
+                "--output", str(generated),
+            ]
+            try:
+                subprocess.run(command, cwd=root, check=True, capture_output=True, text=True)
+            except subprocess.CalledProcessError as error:
+                print(f"{schema}: generation failed (exit {error.returncode})", file=sys.stderr)
+                print(error.stdout + error.stderr, file=sys.stderr, end="")
+                failed = True
+                continue
+            try:
+                matches = generated.read_bytes() == (root / relative_path).read_bytes()
+            except OSError as error:
+                print(f"{schema}: cannot compare generated schema: {error}", file=sys.stderr)
+                failed = True
+                continue
+            if not matches:
+                print(f"{relative_path}: generated schema differs; regenerate with:", file=sys.stderr)
+                print(
+                    f"  python3 -m codegen --schema {schema} --output {relative_path}",
+                    file=sys.stderr,
+                )
+                failed = True
+            else:
+                print(f"{relative_path}: matches generated schema")
+    return int(failed)
+
+
+if __name__ == "__main__":
+    raise SystemExit(check())

@@ -1,0 +1,296 @@
+//! Native create ABI smoke: bootstrap a model, save and reopen it.
+const std = @import("std");
+const native = @import("native_edit_abi.zig");
+const create = @import("native_edit_create.zig");
+const session = @import("native_edit_session.zig");
+const authoring = @import("edit/authoring.zig");
+const t = std.testing;
+const eq = t.expectEqual;
+const expect = t.expect;
+const Status = native.Status;
+const Owner = session.Owner;
+const Result = session.Result;
+const Bytes = session.Bytes;
+
+pub const timestamp = "2026-11-23T00:00:00Z";
+
+pub fn newModel(schema: u32) !*Owner {
+    var owner: ?*Owner = null;
+    try eq(Status.ok, create.slopifc_native_edit_create(schema, timestamp, timestamp.len, null, &owner, null));
+    return owner.?;
+}
+pub fn close(owner: *Owner) void {
+    native.slopifc_native_edit_close(owner);
+    native.slopifc_native_edit_release(owner);
+}
+pub fn state(owner: *Owner) !session.State {
+    var result: ?*Result = null;
+    try eq(Status.ok, native.slopifc_native_edit_get_state(owner, &result, null));
+    defer result.?.release();
+    return result.?.view.state;
+}
+/// A created view with its row IDs copied out of the result.
+pub const Made = struct {
+    view: session.CreatedView,
+    ids: [8]u64 = @splat(0),
+
+    pub fn id(self: Made, i: usize) u64 {
+        return self.ids[i];
+    }
+};
+pub fn created(result: *Result) !Made {
+    var made: Made = .{ .view = undefined };
+    try eq(Status.ok, create.slopifc_native_edit_result_created_view(result, &made.view, @sizeOf(session.CreatedView)));
+    const count: usize = @intCast(@min(made.view.row_count, made.ids.len));
+    if (count != 0) @memcpy(made.ids[0..count], made.view.row_ids.?[0..count]);
+    return made;
+}
+/// Saved bytes, caller frees. Acknowledges the save when `mark`.
+pub fn save(owner: *Owner, mark: bool) ![]u8 {
+    var bytes: ?*Result = null;
+    var receipt: ?*session.Save = null;
+    try eq(Status.ok, native.slopifc_native_edit_save_buffered(owner, null, &bytes, &receipt, null));
+    defer native.slopifc_native_edit_release_save(receipt);
+    defer bytes.?.release();
+    if (mark) try eq(Status.ok, native.slopifc_native_edit_mark_saved(owner, receipt, null, null));
+    return t.allocator.dupe(u8, bytes.?.bytes);
+}
+pub fn reopen(bytes: []const u8) !*Owner {
+    var owner: ?*Owner = null;
+    try eq(Status.ok, native.slopifc_native_edit_open_bytes(bytes.ptr, bytes.len, null, &owner, null));
+    return owner.?;
+}
+fn utf8(text: []const u8) Bytes {
+    return .from(text);
+}
+
+pub const BootstrapIds = authoring.Result;
+/// Fixed entropy: block i is filled with byte i + seed.
+pub fn fixedEntropy(comptime n: usize, seed: u8) [n]u8 {
+    var out: [n]u8 = undefined;
+    for (&out, 0..) |*b, i| b.* = @intCast((i / 16 + seed) % 256 ^ (i % 16));
+    return out;
+}
+
+pub fn bootstrapRequest(random: []const u8, owner_history: bool, spatial: bool) create.Bootstrap {
+    var request: create.Bootstrap = .{
+        .flags = create.bootstrap_header_stamp | create.bootstrap_random_bytes | create.bootstrap_length_prefix,
+        .project_name = utf8("Native project"),
+        .length_prefix = utf8("MILLI"),
+        .header_stamp = .{ .timestamp = utf8(timestamp), .authors = &author_list, .author_count = author_list.len, .originating_system = utf8("slopifc native tests") },
+        .random_bytes = utf8(random),
+    };
+    if (spatial) {
+        request.flags |= create.bootstrap_spatial;
+        request.site = utf8("Site");
+        request.building = utf8("Building");
+        request.storey = utf8("Level 1");
+    }
+    if (owner_history) {
+        request.flags |= create.bootstrap_owner;
+        request.person = utf8("Person");
+        request.organization = utf8("Org");
+        request.application = utf8("slopifc");
+        request.application_identifier = utf8("slopifc-native");
+        request.application_version = utf8("0.0.0");
+        request.owner_timestamp = 1_700_000_000;
+    }
+    return request;
+}
+const author_list = [_]Bytes{ .{ .ptr = "Author A", .len = 8 }, .{ .ptr = "Author B", .len = 8 } };
+
+pub fn bootstrap(owner: *Owner, request: *const create.Bootstrap) !BootstrapIds {
+    var result: ?*Result = null;
+    try eq(Status.ok, create.slopifc_native_edit_bootstrap(owner, request, null, &result, null));
+    defer result.?.release();
+    return (try created(result.?)).view.bootstrap;
+}
+
+fn findGuid(owner: *Owner, guid: []const u8) !u64 {
+    var result: ?*Result = null;
+    try eq(Status.ok, native.slopifc_native_edit_find_element_by_guid(owner, guid.ptr, guid.len, &result, null));
+    defer result.?.release();
+    return result.?.read.?.view.rows.?[0].id;
+}
+fn typeName(owner: *Owner, id: u64) ![]u8 {
+    var result: ?*Result = null;
+    try eq(Status.ok, native.slopifc_native_edit_find_entity(owner, id, &result, null));
+    defer result.?.release();
+    return t.allocator.dupe(u8, try result.?.read.?.view.rows.?[0].type_name.slice());
+}
+fn expectType(owner: *Owner, id: u64, expected: []const u8) !void {
+    const name = try typeName(owner, id);
+    defer t.allocator.free(name);
+    try t.expectEqualStrings(expected, name);
+}
+fn valueJson(owner: *Owner, id: u64, path: []const u32) ![]u8 {
+    var result: ?*Result = null;
+    try eq(Status.ok, native.slopifc_native_edit_read_value(owner, id, path.ptr, path.len, &result, null));
+    defer result.?.release();
+    return t.allocator.dupe(u8, try result.?.read.?.view.bytes.slice());
+}
+fn expectValue(owner: *Owner, id: u64, path: []const u32, expected: []const u8) !void {
+    const json = try valueJson(owner, id, path);
+    defer t.allocator.free(json);
+    try t.expectEqualStrings(expected, json);
+}
+
+test "bootstrap stamps the header, creates project, units and contexts and round-trips GlobalIds" {
+    const random = fixedEntropy(7 * 16, 3);
+    for ([_]u32{ 0, 1, 2 }) |schema| {
+        const owner = try newModel(schema);
+        defer close(owner);
+        const request = bootstrapRequest(&random, true, true);
+        const ids = try bootstrap(owner, &request);
+        const after = try state(owner);
+        try eq(@as(u64, 1), after.revision);
+        try eq(@as(u32, 1), after.dirty);
+        try expect(ids.project != 0 and ids.units != 0 and ids.model_context != 0 and ids.body_context != 0 and ids.axis_context != 0);
+        try expect(ids.site != 0 and ids.building != 0 and ids.storey != 0 and ids.owner_history != 0);
+        const project_guid = authoring.globalId(random[0..16].*);
+        try eq(ids.project, try findGuid(owner, &project_guid));
+        const saved = try save(owner, true);
+        defer t.allocator.free(saved);
+        try eq(@as(u32, 0), (try state(owner)).dirty);
+        try expect(std.mem.indexOf(u8, saved, "'Author A','Author B'") != null);
+        try expect(std.mem.indexOf(u8, saved, "'slopifc native tests'") != null);
+        try expect(std.mem.indexOf(u8, saved, ".MILLI.") != null);
+        const again = try reopen(saved);
+        defer close(again);
+        try eq(ids.project, try findGuid(again, &project_guid));
+        try eq(ids.storey, try findGuid(again, &authoring.globalId(random[48..64].*)));
+        try expectType(again, ids.project, "IFCPROJECT");
+        try expectType(again, ids.units, "IFCUNITASSIGNMENT");
+        try expectType(again, ids.model_context, "IFCGEOMETRICREPRESENTATIONCONTEXT");
+        try expectType(again, ids.body_context, "IFCGEOMETRICREPRESENTATIONSUBCONTEXT");
+        try expectType(again, ids.axis_context, "IFCGEOMETRICREPRESENTATIONSUBCONTEXT");
+        try expectType(again, ids.storey, "IFCBUILDINGSTOREY");
+        try expectType(again, ids.owner_history, "IFCOWNERHISTORY");
+        // Exact refs: the project's contexts and units, and the body context's parent.
+        var expected_contexts: [64]u8 = undefined;
+        try expectValue(again, ids.project, &.{ 7, 0 }, try std.fmt.bufPrint(&expected_contexts, "{{\"kind\":\"reference\",\"value\":\"{d}\"}}", .{ids.model_context}));
+        try expectValue(again, ids.project, &.{8}, try std.fmt.bufPrint(&expected_contexts, "{{\"kind\":\"reference\",\"value\":\"{d}\"}}", .{ids.units}));
+        try expectValue(again, ids.body_context, &.{6}, try std.fmt.bufPrint(&expected_contexts, "{{\"kind\":\"reference\",\"value\":\"{d}\"}}", .{ids.model_context}));
+        // Undo makes the acknowledged baseline dirty again; redo restores it.
+        var result: ?*Result = null;
+        try eq(Status.ok, native.slopifc_native_edit_undo(owner, null, &result, null));
+        result.?.release();
+        try eq(@as(u32, 1), (try state(owner)).dirty);
+        try eq(Status.ok, native.slopifc_native_edit_redo(owner, null, &result, null));
+        result.?.release();
+        try eq(@as(u32, 0), (try state(owner)).dirty);
+    }
+}
+
+pub const Building = struct {
+    ids: BootstrapIds,
+    slab: u64,
+    wall: u64,
+    products: [2]u64,
+    map: u64,
+    mapped: [2]u64,
+};
+test "BIM query and command v1 publish under the owner's revision lock" {
+    const values = @import("edit/value.zig");
+    const v = @import("edit/authoring_context.zig");
+    const model = try newModel(0);
+    defer close(model);
+    const boot = try bootstrap(model, &bootstrapRequest(&fixedEntropy(112, 7), false, true));
+    try expect(create.features & create.feature_bim != 0);
+    const query = try values.encode(t.allocator, v.list(&.{ .{ .integer = 1 }, v.ref(boot.storey) }));
+    defer t.allocator.free(query);
+    var result: ?*Result = null;
+    try eq(Status.ok, create.slopifc_native_edit_bim_query(model, 1, query.ptr, query.len, null, &result, null));
+    try eq(@as(u64, 1), result.?.view.state.revision);
+    var parsed = try values.decode(t.allocator, try result.?.view.bytes.slice());
+    defer parsed.deinit();
+    try eq(boot.project, parsed.value.list[1].ref);
+    try eq(@as(u32, 6), result.?.view.kind);
+    result.?.release();
+    const random = fixedEntropy(32, 31);
+    const short = try nativeWallRequest(boot.storey, random[0..16]);
+    defer t.allocator.free(short);
+    var refusal: ?*native.Error = null;
+    try eq(Status.insufficient_entropy, create.slopifc_native_edit_bim_command(model, 1, short.ptr, short.len, null, &result, &refusal));
+    defer native.slopifc_native_edit_error_release(refusal);
+    try eq(@as(u64, 32), refusal.?.view.required_random_bytes);
+    try t.expectEqualStrings("randomBytes", try refusal.?.view.column.slice());
+    const command = try nativeWallRequest(boot.storey, &random);
+    defer t.allocator.free(command);
+    const options: native.Options = .{ .flags = native.expected_flag, .expected_revision = 1 };
+    try eq(Status.ok, create.slopifc_native_edit_bim_command(model, 1, command.ptr, command.len, &options, &result, null));
+    try eq(@as(u64, 2), result.?.view.change.revision);
+    var ids = try values.decode(t.allocator, try result.?.view.bytes.slice());
+    defer ids.deinit();
+    const wall = ids.value.list[0];
+    result.?.release();
+    try eq(Status.stale_revision, create.slopifc_native_edit_bim_command(model, 1, command.ptr, command.len, &options, &result, null));
+    try expect(result == null);
+    try eq(Status.unsupported_version, create.slopifc_native_edit_bim_query(model, 2, query.ptr, query.len, null, &result, null));
+    const pool = fixedEntropy(80, 75);
+    const placed = try nativeBim(model, 2, v.list(&.{ wall, v.real(500), v.real(800), v.real(1000), v.real(1200), v.real(50), v.real(90), v.str("Window"), .omitted, .omitted, .{ .binary = .{ .data = &pool, .bit_length = 640 } } }));
+    defer placed.release();
+    var window_ids = try values.decode(t.allocator, try placed.view.bytes.slice());
+    defer window_ids.deinit();
+    const moved = try nativeBim(model, 3, v.list(&.{ wall, .omitted, .omitted, v.real(300), v.real(250), .omitted }));
+    moved.release();
+    const resized = try nativeBim(model, 4, v.list(&.{ window_ids.value.list[2], v.real(1200), .omitted, v.real(1300), .omitted }));
+    defer resized.release();
+    try eq(@as(u64, 5), resized.view.change.revision);
+}
+
+test "native BIM v1 grid round trip owns nested axis tuples and UTF-8 tags" {
+    const values = @import("edit/value.zig");
+    const v = @import("edit/authoring_context.zig");
+    const model = try newModel(0);
+    defer close(model);
+    const boot = try bootstrap(model, &bootstrapRequest(&fixedEntropy(112, 7), false, true));
+    const pool = fixedEntropy(32, 71);
+    const axis = v.list(&.{ v.str("A'1"), v.list(&.{ v.real(0), v.real(1) }), v.list(&.{ v.real(0), v.real(101) }) });
+    const grid_result = try nativeBim(model, 7, v.list(&.{ v.ref(boot.storey), v.str("Grid"), v.real(25), v.list(&.{axis}), v.list(&.{axis}), .omitted, .{ .binary = .{ .data = &pool, .bit_length = 256 } } }));
+    defer grid_result.release();
+    var ids = try values.decode(t.allocator, try grid_result.view.bytes.slice());
+    defer ids.deinit();
+    const bytes = try values.encode(t.allocator, v.list(&.{ .{ .integer = 5 }, ids.value.list[0] }));
+    defer t.allocator.free(bytes);
+    var result: ?*Result = null;
+    try eq(Status.ok, create.slopifc_native_edit_bim_query(model, 1, bytes.ptr, bytes.len, null, &result, null));
+    defer result.?.release();
+    var parsed = try values.decode(t.allocator, try result.?.view.bytes.slice());
+    defer parsed.deinit();
+    const fields = parsed.value.list;
+    try t.expectEqualStrings("Grid", fields[2].string);
+    try eq(@as(f64, 25), fields[3].real64);
+    try eq(ids.value.list[1].list[0].ref, fields[4].list[0].list[0].ref);
+    try t.expectEqualStrings("A'1", fields[4].list[0].list[1].string);
+}
+
+fn nativeBim(model: *Owner, op: i64, payload: @import("edit/value.zig").Value) !*Result {
+    const values = @import("edit/value.zig");
+    const bytes = try values.encode(t.allocator, .{ .list = &.{ .{ .integer = op }, payload } });
+    defer t.allocator.free(bytes);
+    var out: ?*Result = null;
+    try eq(Status.ok, create.slopifc_native_edit_bim_command(model, 1, bytes.ptr, bytes.len, null, &out, null));
+    return out.?;
+}
+
+fn nativeWallRequest(storey: u64, pool: []const u8) ![]u8 {
+    const values = @import("edit/value.zig");
+    const v = @import("edit/authoring_context.zig");
+    return values.encode(t.allocator, v.list(&.{ .{ .integer = 1 }, v.list(&.{
+        v.ref(storey), v.list(&.{ v.real(0), v.real(0) }), v.list(&.{ v.real(5000), v.real(0) }), v.real(0), v.real(200), v.real(3000), .omitted, v.str("ABI wall"), .omitted, .omitted, .{ .binary = .{ .data = pool, .bit_length = pool.len * 8 } },
+    }) }));
+}
+
+test "BYOG rejects invalid columns without publishing or leaking a pending transaction" {
+    const model = try newModel(0);
+    defer close(model);
+    const before = try state(model);
+    var result: ?*Result = null;
+    var request: create.ByogRequest = .{ .mode = 2 };
+    try eq(Status.invalid_argument, create.slopifc_native_edit_byog(model, &request, null, &result, null));
+    try expect(result == null);
+    try eq(before.revision, (try state(model)).revision);
+    try expect(model.overlay.pending == null);
+    try expect(native.slopifc_native_edit_features() & native.feature_byog != 0);
+}

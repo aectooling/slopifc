@@ -1,0 +1,18 @@
+<?xml version="1.0"?>
+<ids xmlns="http://standards.buildingsmart.org/IDS" xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <info><title>Wall information requirements</title></info>
+  <specifications>
+    <specification name="Exterior walls" identifier="walls" ifcVersion="IFC2X3 IFC4 IFC4X3_ADD2">
+      <applicability minOccurs="1" maxOccurs="unbounded">
+        <entity><name><simpleValue>IFCWALL</simpleValue></name></entity>
+      </applicability>
+      <requirements>
+        <attribute><name><simpleValue>Name</simpleValue></name><value><xs:restriction base="xs:string"><xs:pattern value="Wall [0-9]{2}"/></xs:restriction></value></attribute>
+        <property dataType="IFCLENGTHMEASURE"><propertySet><simpleValue>Common</simpleValue></propertySet><baseName><simpleValue>Height</simpleValue></baseName><value><simpleValue>3.2</simpleValue></value></property>
+        <material><value><simpleValue>Concrete</simpleValue></value></material>
+        <classification><value><simpleValue>A12</simpleValue></value><system><simpleValue>Test</simpleValue></system></classification>
+        <partOf relation="IFCRELASSIGNSTOGROUP"><entity><name><simpleValue>IFCGROUP</simpleValue></name></entity></partOf>
+      </requirements>
+    </specification>
+  </specifications>
+</ids>

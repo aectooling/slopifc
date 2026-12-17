@@ -1,0 +1,387 @@
+//! Native BVH clash detection over one prepared geometry. The optional file
+//! adds element metadata (GlobalId, class, name, storey) and the relationship
+//! exclusions the WASM scene derives (voids, fills, connections, assemblies).
+const std = @import("std");
+const c = @import("c_abi.zig");
+const geometry = @import("native_geometry.zig");
+const engine = @import("clash/clash.zig");
+const Counter = @import("edit/compare/counter.zig").Counter;
+const File = @import("parser/parser.zig").IfcFile;
+const Instance = @import("parser/entity_instance.zig").EntityInstance;
+const Argument = @import("parser/entity_instance.zig").Argument;
+const Text = @import("native_abi.zig").Text;
+const t = engine.types;
+const a = std.heap.c_allocator;
+const Cancellation = std.atomic.Value(u32);
+
+/// Mirrored in include/slopifc_native.h as SlopIfcClashOptions.
+pub const Options = extern struct {
+    abi_version: u32 = 1,
+    descriptor_size: u32 = @sizeOf(Options),
+    /// 1 hard, 2 clearance, 16 fail when max_findings is reached, 32 check containment.
+    flags: u32 = 33,
+    /// 1 hosted (voids/fills), 2 path-connected, 4 same assembly, 8 connected, 16 non-physical.
+    exclusion_flags: u32 = 0x17,
+    hard_tolerance_m: f64 = 0.001,
+    clearance_m: f64 = 0,
+    /// 0 is the engine default (50,000,000 steps).
+    work_budget: u64 = 0,
+    /// 0 is unlimited.
+    memory_limit_bytes: u64 = 0,
+    max_findings: u32 = 10_000,
+    /// Bit 0: set_a is given; bit 1: set_b is given. An absent side is every element.
+    set_flags: u32 = 0,
+    set_a: ?[*]const u64 = null,
+    set_a_count: u64 = 0,
+    set_b: ?[*]const u64 = null,
+    set_b_count: u64 = 0,
+};
+comptime {
+    std.debug.assert(@sizeOf(Options) == 88 and @offsetOf(Options, "set_a") == 56);
+}
+
+pub const Report = struct { json: [:0]u8 };
+
+const Error = error{ InvalidArgument, InvalidGeometry, Cancelled, WorkBudget, FindingsLimit, MemoryLimit, OutOfMemory, AggregateCycle };
+
+fn fail(status: u32, message: []const u8) u32 {
+    c.setLastError("{s}", .{message});
+    return status;
+}
+
+threadlocal var active_token: ?*const Cancellation = null;
+fn poll() bool {
+    const token = active_token orelse return false;
+    return token.load(.acquire) != 0;
+}
+
+fn span(comptime T: type, s: geometry.Span) Error![]const T {
+    if (s.len == 0) return &.{};
+    const ptr = s.ptr orelse return error.InvalidGeometry;
+    if (@intFromPtr(ptr) % @alignOf(T) != 0) return error.InvalidGeometry;
+    return @as([*]const T, @ptrCast(@alignCast(ptr)))[0 .. std.math.cast(usize, s.len) orelse return error.InvalidGeometry];
+}
+fn column(comptime T: type, s: geometry.Span, n: usize) Error![]const T {
+    const values = try span(T, s);
+    if (values.len != n) return error.InvalidGeometry;
+    return values;
+}
+fn finite(v: t.V) bool {
+    return @reduce(.And, @abs(v) < @as(t.V, @splat(t.inf)));
+}
+fn ids(ptr: ?[*]const u64, count: u64) Error![]const u64 {
+    if (count == 0) return &.{};
+    return (ptr orelse return error.InvalidArgument)[0 .. std.math.cast(usize, count) orelse return error.InvalidArgument];
+}
+
+const IdSet = std.AutoHashMapUnmanaged(u64, void);
+fn idSet(al: std.mem.Allocator, values: []const u64) !IdSet {
+    var set: IdSet = .{};
+    try set.ensureTotalCapacity(al, std.math.cast(u32, values.len) orelse return error.InvalidArgument);
+    for (values) |id| set.putAssumeCapacity(id, {});
+    return set;
+}
+
+fn load(r: *const geometry.RenderDescriptor, o: Options, al: std.mem.Allocator, meshes: *std.ArrayList(t.Mesh), products: *std.ArrayList(t.Product), control: *t.Control) !void {
+    const ng = r.geometry_count;
+    const stride = r.vertex_stride;
+    if (stride != 3 and stride != 6) return error.InvalidGeometry;
+    const vertex_chunks = try span(geometry.Span, r.vertex_chunks);
+    const index_chunks = try span(geometry.Span, r.index_chunks);
+    const vci = try column(u32, r.geometry_vertex_chunk_indices, ng);
+    const ici = try column(u32, r.geometry_index_chunk_indices, ng);
+    const starts = try column(u32, r.geometry_index_offsets, ng);
+    const counts = try column(u32, r.geometry_index_counts, ng);
+    const vstarts = try column(u32, r.geometry_vertex_offsets, ng);
+    const vcounts = try column(u32, r.geometry_vertex_counts, ng);
+    for (0..ng) |i| {
+        try control.tick();
+        if (vci[i] >= vertex_chunks.len or ici[i] >= index_chunks.len) return error.InvalidGeometry;
+        const vertices = try span(f32, vertex_chunks[vci[i]]);
+        const indices = try span(u32, index_chunks[ici[i]]);
+        const end = @as(u64, vstarts[i]) + vcounts[i];
+        if (@as(u64, starts[i]) + counts[i] > indices.len or counts[i] % 3 != 0 or end * stride > vertices.len) return error.InvalidGeometry;
+        const idx = indices[starts[i]..][0..counts[i]];
+        var box = t.Box{};
+        for (idx) |v| {
+            try control.tick();
+            if (v < vstarts[i] or v >= end) return error.InvalidGeometry;
+            const xyz = vertices[@as(usize, v) * stride ..][0..3];
+            const p: t.V = .{ xyz[0], xyz[1], xyz[2] };
+            if (!finite(p)) return error.InvalidGeometry;
+            box = box.join(t.Box.point(p));
+        }
+        try meshes.append(al, .{ .vertices = vertices, .indices = idx, .stride = stride, .bounds = box });
+    }
+    const ni = r.instance_count;
+    const ne = r.entity_count;
+    const gi = try column(u32, r.instance_geometry_indices, ni);
+    const ei = try column(u32, r.instance_entity_indices, ni);
+    const matrices = try column(f32, r.instance_matrices, try std.math.mul(usize, ni, 16));
+    const express = try column(u64, r.entity_express_ids, ne);
+    const origin_column = try column(f64, r.model_origin, 3);
+    const origin: t.V = origin_column[0..3].*;
+    if (!finite(origin)) return error.InvalidGeometry;
+
+    const has_a = o.set_flags & 1 != 0;
+    const has_b = o.set_flags & 2 != 0;
+    const set_a = try idSet(al, try ids(o.set_a, o.set_a_count));
+    const set_b = try idSet(al, try ids(o.set_b, o.set_b_count));
+    for (0..ni) |i| {
+        try control.tick();
+        if (gi[i] >= ng or ei[i] >= ne) return error.InvalidGeometry;
+        if (meshes.items[gi[i]].indices.len == 0) continue;
+        const id = express[ei[i]];
+        const set = @as(u32, @intFromBool(!has_a or set_a.contains(id))) | (@as(u32, @intFromBool(!has_b or set_b.contains(id))) << 1);
+        if (set == 0) continue;
+        const m = matrices[i * 16 ..];
+        var matrix: t.Transform = undefined;
+        for (0..4) |k| {
+            const p: t.V = .{ m[k * 4], m[k * 4 + 1], m[k * 4 + 2] };
+            if (!finite(p)) return error.InvalidGeometry;
+            if (k == 3) matrix.offset = p else matrix.cols[k] = p;
+        }
+        try products.append(al, .{ .id = id, .model = 0, .set = set, .origin = origin, .geometry = gi[i], .matrix = matrix });
+    }
+}
+
+fn classIs(x: []const u8, y: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(x, y);
+}
+fn nonPhysical(cls: []const u8) bool {
+    for ([_][]const u8{ "IFCSPACE", "IFCOPENINGELEMENT", "IFCSITE", "IFCBUILDING", "IFCBUILDINGSTOREY", "IFCPROJECT", "IFCANNOTATION", "IFCVIRTUALELEMENT", "IFCVOIDINGFEATURE", "IFCGRID", "IFCEXTERNALSPATIALELEMENT" }) |name| if (classIs(name, cls)) return true;
+    return false;
+}
+fn text(al: std.mem.Allocator, inst: Instance, index: usize) ![]const u8 {
+    const raw = inst.stringAt(index) orelse return "";
+    return if (try @import("parser/step_string.zig").decodeOwnedIfNeeded(al, raw)) |owned| owned.text else raw;
+}
+fn refs(inst: Instance, index: usize) []const Argument {
+    const value = inst.valueAt(index) orelse return &.{};
+    return switch (value) {
+        .list => |items| items,
+        .ref_ => inst.args[index .. index + 1],
+        else => &.{},
+    };
+}
+
+/// The relationship pass of `wasm/clash_exports.zig` over an eager file.
+fn metadata(f: *File, al: std.mem.Allocator, products: []t.Product, x: *engine.exclusions.Index, control: *t.Control) !void {
+    const IdMap = std.AutoHashMapUnmanaged(u64, u64);
+    var hosts: IdMap = .{};
+    var parents: IdMap = .{};
+    var spatial: IdMap = .{};
+    var fills: std.ArrayList([2]u64) = .empty;
+    for (0..f.instanceCount()) |row| {
+        try control.tick();
+        const inst = f.instanceAt(row);
+        const cls = inst.type_name;
+        const path = classIs(cls, "IFCRELCONNECTSPATHELEMENTS");
+        const general = classIs(cls, "IFCRELCONNECTSELEMENTS");
+        const voids = classIs(cls, "IFCRELVOIDSELEMENT");
+        const fill = classIs(cls, "IFCRELFILLSELEMENT");
+        const agg = classIs(cls, "IFCRELAGGREGATES");
+        const contained = classIs(cls, "IFCRELCONTAINEDINSPATIALSTRUCTURE");
+        if (!path and !general and !voids and !fill and !agg and !contained) continue;
+        const left: usize = if (path or general) 5 else 4;
+        if (agg) {
+            const parent = inst.refIdAt(4) orelse continue;
+            for (refs(inst, 5)) |child| if (child.value.asRef()) |id| try parents.put(al, id, parent);
+            continue;
+        }
+        if (contained) {
+            const structure = inst.refIdAt(5) orelse continue;
+            for (refs(inst, 4)) |child| if (child.value.asRef()) |id| try spatial.put(al, id, structure);
+            continue;
+        }
+        const l = inst.refIdAt(left) orelse continue;
+        const r = inst.refIdAt(left + 1) orelse continue;
+        try x.add(al, 0, l, r, if (path) 2 else if (general) 8 else 1);
+        if (voids) try hosts.put(al, r, l);
+        if (fill) try fills.append(al, .{ l, r });
+    }
+    // A filling clashes with neither its opening's host nor another filling of that opening.
+    std.sort.heap([2]u64, fills.items, {}, struct {
+        fn less(_: void, l: [2]u64, r: [2]u64) bool {
+            return l[0] < r[0];
+        }
+    }.less);
+    var first: usize = 0;
+    for (fills.items, 0..) |item, i| {
+        if (hosts.get(item[0])) |host| try x.add(al, 0, host, item[1], 1);
+        if (fills.items[first][0] != item[0]) first = i;
+        for (fills.items[first..i]) |other| {
+            try control.tick();
+            try x.add(al, 0, other[1], item[1], 1);
+        }
+    }
+    for (products) |*p| {
+        try control.tick();
+        const inst = f.byId(p.id) orelse continue;
+        p.ifc_class = inst.type_name;
+        p.physical = !nonPhysical(inst.type_name);
+        p.guid = inst.stringAt(0) orelse "";
+        p.name = try text(al, inst, 2);
+        var current = p.id;
+        var storey = spatial.get(current);
+        var steps: usize = 0;
+        while (parents.get(current)) |parent| {
+            try control.tick();
+            steps += 1;
+            if (steps > parents.count()) return error.AggregateCycle;
+            const owner = f.byId(parent) orelse break;
+            if (nonPhysical(owner.type_name)) break;
+            current = parent;
+            storey = storey orelse spatial.get(current);
+        }
+        p.family = current;
+        if (storey) |id| if (f.byId(id)) |s| {
+            p.storey_guid = s.stringAt(0) orelse "";
+            p.storey = try text(al, s, 2);
+        };
+    }
+}
+
+fn detect(file: ?*File, r: *const geometry.Result, o: Options, token: ?*const Cancellation) ![:0]u8 {
+    if (o.abi_version != 1 or o.descriptor_size != @sizeOf(Options)) return error.InvalidArgument;
+    if (o.flags & 3 == 0 or o.flags & ~@as(u32, 51) != 0 or o.exclusion_flags & ~@as(u32, 31) != 0 or o.set_flags > 3) return error.InvalidArgument;
+    if (!std.math.isFinite(o.clearance_m) or !std.math.isFinite(o.hard_tolerance_m) or o.clearance_m < 0 or o.hard_tolerance_m < 0) return error.InvalidArgument;
+    var counter: Counter = .{ .child = a, .limit = o.memory_limit_bytes };
+    var arena = std.heap.ArenaAllocator.init(counter.interface());
+    defer arena.deinit();
+    const al = arena.allocator();
+    const request = t.Request{
+        .flags = o.flags | (if (o.set_flags != 0) @as(u32, 4) else 0),
+        .exclusion_flags = o.exclusion_flags,
+        .hard_tolerance_m = o.hard_tolerance_m,
+        .clearance_m = o.clearance_m,
+        .work_budget = o.work_budget,
+        .memory_limit_bytes = o.memory_limit_bytes,
+        .max_findings = o.max_findings,
+    };
+    const previous = active_token;
+    active_token = token;
+    defer active_token = previous;
+    var control = t.Control{ .req = request, .poll = if (token != null) poll else null };
+
+    var meshes: std.ArrayList(t.Mesh) = .empty;
+    var products: std.ArrayList(t.Product) = .empty;
+    var excluded = engine.exclusions.Index{};
+    load(&r.render, o, al, &meshes, &products, &control) catch |err| return if (err == error.OutOfMemory and counter.refused) error.MemoryLimit else err;
+    if (file) |f| metadata(f, al, products.items, &excluded, &control) catch |err| return if (err == error.OutOfMemory and counter.refused) error.MemoryLimit else err;
+    if (o.exclusion_flags & 16 != 0) {
+        var write: usize = 0;
+        for (products.items) |p| if (p.physical) {
+            products.items[write] = p;
+            write += 1;
+        };
+        products.items.len = write;
+    }
+    const result = if (products.items.len < 2)
+        engine.Result{ .rows = &.{}, .partial = false, .work = control.work }
+    else
+        engine.run(al, al, .{ .meshes = meshes.items, .products = products.items, .excluded = excluded }, &control) catch |err| return if (err == error.OutOfMemory and counter.refused) error.MemoryLimit else err;
+
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    const w = &out.writer;
+    w.print("{{\"version\":1,\"partial\":{},\"work\":{d},\"peak_bytes\":{d},\"count\":{d},\"findings\":", .{ result.partial, result.work, counter.peak, result.rows.len }) catch return error.OutOfMemory;
+    engine.report.write(w, result.rows) catch return error.OutOfMemory;
+    w.writeByte('}') catch return error.OutOfMemory;
+    return out.toOwnedSliceSentinel(0) catch error.OutOfMemory;
+}
+
+/// Hard and clearance clashes between the instances of one prepared geometry.
+/// The file is optional; when given it must be the one the geometry was
+/// prepared from. The report owns its JSON independently of both.
+pub export fn slopifc_native_clash_detect(file: ?*File, prepared: ?*const geometry.Result, options: ?*const Options, token: ?*Cancellation, out: ?*?*Report) u32 {
+    const o = out orelse return fail(1, "null output");
+    o.* = null;
+    const r = prepared orelse return fail(1, "null geometry");
+    const opts = if (options) |value| value.* else Options{};
+    const json = detect(file, r, opts, token) catch |err| return fail(switch (err) {
+        error.InvalidArgument, error.InvalidGeometry => 1,
+        error.OutOfMemory => 5,
+        error.Cancelled => 7,
+        error.WorkBudget, error.FindingsLimit, error.MemoryLimit => 10,
+        else => 8,
+    }, @errorName(err));
+    const report = a.create(Report) catch {
+        a.free(json);
+        return fail(5, "allocation failed");
+    };
+    report.* = .{ .json = json };
+    o.* = report;
+    c.setLastError("", .{});
+    return 0;
+}
+
+pub export fn slopifc_native_clash_report_json(report: ?*const Report, out: ?*Text) u32 {
+    const o = out orelse return fail(1, "null output");
+    o.* = .{};
+    const r = report orelse return fail(1, "null report");
+    o.* = .{ .ptr = r.json.ptr, .len = r.json.len };
+    return 0;
+}
+
+pub export fn slopifc_native_clash_report_close(report: ?*Report) void {
+    const r = report orelse return;
+    a.free(r.json);
+    a.destroy(r);
+}
+
+test "native clash finds overlapping walls, honours sets and clearance" {
+    const native = @import("native_abi.zig");
+    const src =
+        \\ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;
+        \\#1=IFCDIRECTION((0.,0.,1.));#2=IFCDIRECTION((1.,0.,0.));#3=IFCCARTESIANPOINT((0.,0.,0.));
+        \\#4=IFCAXIS2PLACEMENT3D(#3,#1,#2);#5=IFCLOCALPLACEMENT($,#4);
+        \\#10=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,4.0,0.2);#11=IFCEXTRUDEDAREASOLID(#10,#4,#1,3.0);
+        \\#12=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#11));#13=IFCPRODUCTDEFINITIONSHAPE($,$,(#12));
+        \\#20=IFCWALL('0000000000000000000020',$,'A',$,$,#5,#13,$,$);
+        \\#22=IFCCARTESIANPOINT((1.,0.1,0.));#23=IFCAXIS2PLACEMENT3D(#22,#1,#2);#24=IFCLOCALPLACEMENT($,#23);
+        \\#21=IFCWALL('0000000000000000000021',$,'B',$,$,#24,#13,$,$);
+        \\#30=IFCCARTESIANPOINT((0.,1.,0.));#31=IFCAXIS2PLACEMENT3D(#30,#1,#2);#32=IFCLOCALPLACEMENT($,#31);
+        \\#33=IFCWALL('0000000000000000000033',$,'C',$,$,#32,#13,$,$);
+        \\ENDSEC;END-ISO-10303-21;
+    ;
+    var file: ?*File = null;
+    try std.testing.expectEqual(@as(u32, 0), native.slopifc_native_open_bytes(src.ptr, src.len, &file));
+    defer native.slopifc_native_close(file);
+    var prepared: ?*geometry.Result = null;
+    try std.testing.expectEqual(@as(u32, 0), native.slopifc_native_geometry_prepare(file, 0x08 | 0x20 | 0x80, null, &prepared));
+    defer c.slopifc_geometry_close(prepared);
+
+    var report: ?*Report = null;
+    try std.testing.expectEqual(@as(u32, 0), slopifc_native_clash_detect(file, prepared, null, null, &report));
+    var json: Text = undefined;
+    try std.testing.expectEqual(@as(u32, 0), slopifc_native_clash_report_json(report, &json));
+    const all = json.ptr.?[0..json.len];
+    try std.testing.expect(std.mem.indexOf(u8, all, "\"count\":1,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, all, "\"kind\":\"hard\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, all, "\"guid\":\"0000000000000000000020\"") != null);
+    slopifc_native_clash_report_close(report);
+
+    // Set A = {33} has nothing within reach without clearance.
+    const only: [1]u64 = .{33};
+    var options = Options{ .set_flags = 1, .set_a = &only, .set_a_count = 1 };
+    try std.testing.expectEqual(@as(u32, 0), slopifc_native_clash_detect(null, prepared, &options, null, &report));
+    _ = slopifc_native_clash_report_json(report, &json);
+    try std.testing.expect(std.mem.indexOf(u8, json.ptr.?[0..json.len], "\"count\":0,") != null);
+    slopifc_native_clash_report_close(report);
+
+    // A 1 m clearance finds the 0.8 m and 0.7 m gaps to both walls.
+    options.flags = 3;
+    options.clearance_m = 1;
+    try std.testing.expectEqual(@as(u32, 0), slopifc_native_clash_detect(null, prepared, &options, null, &report));
+    _ = slopifc_native_clash_report_json(report, &json);
+    try std.testing.expect(std.mem.indexOf(u8, json.ptr.?[0..json.len], "\"count\":2,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json.ptr.?[0..json.len], "\"kind\":\"clearance\"") != null);
+    slopifc_native_clash_report_close(report);
+
+    var cancelled = Cancellation.init(1);
+    try std.testing.expectEqual(@as(u32, 7), slopifc_native_clash_detect(null, prepared, null, &cancelled, &report));
+    try std.testing.expect(report == null);
+    options.flags = 0;
+    try std.testing.expectEqual(@as(u32, 1), slopifc_native_clash_detect(null, prepared, &options, null, &report));
+}
