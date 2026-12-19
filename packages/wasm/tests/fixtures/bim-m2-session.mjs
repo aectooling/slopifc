@@ -3,11 +3,36 @@ import { runInNewContext } from 'node:vm'
 import { readFile } from 'node:fs/promises'
 import { createSlopIfc, IfcError } from '../../dist/index.js'
 
-import { exerciseForeignWall } from '../../../../bench/bulk-write/foreign-layered-wall.mjs'
-
 const runtime = await createSlopIfc()
 const source = await readFile(new URL('../../../../src/slopifc/testing/bootstrap-ifc4.ifc.txt', import.meta.url))
-await exerciseForeignWall(runtime, source, 17, 'IFC4', process.argv[2] === 'worker')
+// Import a layered wall without relying on a benchmark checkout or the authoring API.
+const rows = `#21=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,4000.,220.);
+#22=IFCDIRECTION((0.,0.,1.));
+#23=IFCEXTRUDEDAREASOLID(#21,#7,#22,3200.);
+#24=IFCSHAPEREPRESENTATION(#9,'Body','SweptSolid',(#23));
+#25=IFCPRODUCTDEFINITIONSHAPE($,$,(#24));
+#26=IFCLOCALPLACEMENT(#16,#7);
+#27=IFCWALL('0U0oF1wNT4JAc2nDVNnrpA',$,'Imported',$,$,#26,#25,$,$);
+#28=IFCRELCONTAINEDINSPATIALSTRUCTURE('1U0oF1wNT4JAc2nDVNnrpA',$,$,$,(#27),#17);
+#29=IFCMATERIAL('Concrete',$,$);
+#30=IFCMATERIALLAYER(#29,220.,$,$,$,$,$);
+#31=IFCMATERIALLAYERSET((#30),'Core',$);
+#32=IFCMATERIALLAYERSETUSAGE(#31,.AXIS2.,.POSITIVE.,-110.,$);
+#33=IFCRELASSOCIATESMATERIAL('2U0oF1wNT4JAc2nDVNnrpA',$,$,$,(#27),#32);`
+const imported = Buffer.from(source.toString().replace(/ENDSEC;\s*END-ISO/, rows + '\nENDSEC;\nEND-ISO'))
+const layered = await runtime.openSession(imported, { worker: process.argv[2] === 'worker' })
+try {
+  const before = await layered.save()
+  await assert.rejects(layered.updateWall({ wallId: 27, thickness: 250 }), {
+    code: 'material_layer_set_thickness_locked',
+  })
+  assert.deepEqual(await layered.save(), before)
+  await layered.updateWall({ wallId: 27, height: 3500 })
+  assert.equal((await layered.recognizeWall(27)).height, 3500)
+  assert.equal((await layered.recognizeWall(27)).thickness, 220)
+} finally {
+  layered.dispose()
+}
 const session = await runtime.openSession(source, { worker: process.argv[2] === 'worker' })
 const outline = [
   [0, 0],
