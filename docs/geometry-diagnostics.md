@@ -173,8 +173,8 @@ routes instead reference the completed local f32 CSG mesh (zero upload bound
 when units are metres), not the authored Boolean surface. Legacy routes retain
 their existing shape/placement screens and do not establish a separate authored
 source-to-upload bound at `P`. Source planarity, representation selection,
-openings and Boolean proofs are unchanged. OBJ/text use their existing source
-precision and f64 writer path.
+openings and Boolean proofs are unchanged. OBJ/STEP/DXF use an f64 writer path with
+their own allowance for storage rounding, described below.
 
 The first render proof stage uses #327's budget
 `B = max(P, min(0.0001 m, 2 * sqrt(ulp(x)^2 + ulp(y)^2 + ulp(z)^2)))`.
@@ -234,7 +234,18 @@ including rejection of actual incomplete output. Its placement budget remains
 `B = max(P, min(0.0001 m, 2 * sqrt(ulp(x)^2 + ulp(y)^2 + ulp(z)^2)))`, with the
 existing source-at-P, supported-orientation, facet-cone and distinct-seam gates.
 Best effort and off alone use the additional bounded-displacement admission.
-OBJ/STEP/DXF and their reports retain their source/f64 paths unchanged.
+
+OBJ/STEP/DXF place vertices in f64, but the local mesh they place is stored in
+binary32. Many exporters declare a precision below what that storage can hold
+(Revit writes 1e-9 m; 1e-5 in a millimetre file is 1e-8 m). Best effort and off
+therefore admit measured and placement-only meshes at `max(P, storage rounding)`: the world
+displacement of one binary32 bin per local coordinate, capped at 0.1 mm. It
+depends only on the mesh's local coordinates, not on distance from the origin.
+STEP uses the same allowance to match a mesh with its analytic cylinder. Edge,
+orientation and triangle-area checks are unchanged, and strict keeps `P`.
+Profiles with voids that use the authenticated source witness also keep `P`.
+STEP still writes the whole model as tessellated AP242 when any product can't be a
+B-Rep, so a model can change representation when it gains such a product.
 
 Automatic GLB frame selection preflights both frames before retrying placement.
 The historical alternate can be retained only if it loses no occurrence that

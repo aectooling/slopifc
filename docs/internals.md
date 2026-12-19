@@ -54,7 +54,8 @@ Things that work today, and things that don't, listed by feature area.
   boundary suitable for solid Brep conversion.
 - **Geometry precision checks** on supported paths bound conversion of the
   interpreted f64 mesh and its stored placements to serialized f32 geometry
-  against the selected IFC context precision. This does not establish exact
+  against the selected IFC context precision, or against the rounding of that
+  storage where it is coarser (see `geometry-diagnostics.md`). This does not establish exact
   STEP-decimal or analytic-surface accuracy. Positional bounds and checks for
   collapsed surfaces or solids do not establish global topology or manifoldness.
 - **Faceted normals** retain the established accumulation order and `+Z`
