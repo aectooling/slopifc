@@ -173,6 +173,31 @@ const padding = blk: {
     break :blk rows;
 };
 
+test "building scope selects non-element bodies in edited stream windows" {
+    var owner = try sg.Owner.open(document("IFC4", &.{
+        "#1=IFCDIRECTION((0.,0.,1.));",
+        "#2=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,2.,3.);",
+        "#3=IFCEXTRUDEDAREASOLID(#2,$,#1,4.);",
+        "#4=IFCSHAPEREPRESENTATION($,'B\\X\\6Fdy','SweptSolid',(#3));",
+        "#5=IFCPRODUCTDEFINITIONSHAPE($,$,(#4));",
+        "#6=IFCBUILDINGSTOREY('0O2Fr$t4X7Zf8NOew3FLOQ',$,$,$,$,$,#5,$,$,$);",
+        "#7=IFCBUILDINGSTOREY('0O2Fr$t4X7Zf8NOew3FLOR',$,$,$,$,$,$,$,$,$);",
+        "#8=IFCPROXY('0O2Fr$t4X7Zf8NOew3FLOS',$,$,$,$,$,#5,.PRODUCT.,$);",
+        "#9=IFCCARTESIANPOINT((0.,0.,0.));",
+        "#10=IFCSHAPEREPRESENTATION($,'Body','Point',(#9));",
+        "#11=IFCPRODUCTDEFINITIONSHAPE($,$,(#10));",
+        "#12=IFCANNOTATION('0O2Fr$t4X7Zf8NOew3FLOT',$,$,$,$,$,#11);",
+        "#13=IFCANNOTATION('0O2Fr$t4X7Zf8NOew3FLOU',$,$,$,$,$,#5);",
+    }));
+    defer owner.deinit();
+    var revision = try sg.Revision.acquire(&owner);
+    defer revision.release();
+    var run = try stream(&revision, &owner, .{ .flags = flags, .index = undefined });
+    defer run.deinit();
+    try t.expectEqual(@as(u64, 3), run.stats.rendered_products);
+    try expectParity(&revision, &run);
+}
+
 test "a stream equals save/reopen product by product across edits and modes" {
     // The fixture's IDs are sparse; padded, they are dense.
     try editSequence(&sg.base_rows, false);

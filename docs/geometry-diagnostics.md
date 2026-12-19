@@ -23,6 +23,17 @@ model, which remains usable for metadata and later conversions.
 Native, Python, .NET, WASM and CLI callers use the same
 [owned report adapters](geometry-report-bindings.md).
 
+The default `building` scope includes elements, represented sites and other
+`IfcProduct` instances with a `Body` representation, such as road parts,
+referents, alignments and storeys. Spaces and subtraction features retain
+their separate `analytical` and `void` scopes. For products selected by
+`Body`, a linear or grid placement that cannot be resolved counts as
+`unsupported_placement` and the product is skipped. Axis-only alignments
+and unrepresented spatial containers stay outside the attempted count.
+Mesh export also skips `IfcAnnotation` bodies declared as points, point
+clouds, curves, geometric curve sets or 2D annotations. Surface annotations
+such as road markings and solid `IfcProxy` bodies remain in scope.
+
 ```zig
 var details: [64]geom.diagnostics.Record = undefined;
 var report = geom.diagnostics.Report{
