@@ -111,6 +111,12 @@ best-effort report), and `diagnostics="strict"` raises. This controls curve samp
 cleanup and float32 conversion. Omit quality to keep legacy sampling. See the
 [shared quality contract](../../docs/native-geometry.md#optional-curve-sampling-in-the-zig-core).
 
+For lighter interactive previews of curve-heavy models, try
+`slopifc.GeometryOptions(curve_quality=slopifc.CurveQuality(0.0005, 0.35))`.
+This uses a 0.5 mm chord error and a 0.35 radian angle limit. Opening cuts
+remain enabled. Check coverage and accuracy on your models before using
+preview meshes for quantities or export.
+
 `model.iter_geometry(batches=slopifc.GeometryBatchOptions(...))` prepares owned
 snapshots in batches with explicit native byte budgets. Use the iterator as a
 context manager and consume each batch before requesting the next. See

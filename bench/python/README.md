@@ -113,3 +113,61 @@ input/output fingerprints, source revision, and native library path/hash.
 `--source-root` selects an isolated binding and native build for comparisons;
 build it with `zig build python -Doptimize=fast -j2` first. Use distinct
 `--out` files and run baseline/changed measurements sequentially.
+
+## IfcOpenShell comparison
+
+Build with `zig build python -Doptimize=fast`. From the repository root in
+PowerShell 7, point `$samples` at the GNI dataset's samples directory.
+
+```powershell
+$samples = "samples"
+foreach ($v in "0.8.5", "0.9.0.post1", "slopifc") {
+    $dep = if ($v -eq "slopifc") { "numpy" } else { "ifcopenshell==$v" }
+    uv run --no-project --python 3.12 --with $dep python bench/python/compare_open.py $v $samples > "$v.jsonl"
+    if ($LASTEXITCODE) { throw "Failed on $v" }
+}
+python bench/python/compare_summary.py 0.8.5.jsonl 0.9.0.post1.jsonl slopifc.jsonl
+```
+
+The comparison uses the ten geometry-default models. Append model numbers
+after the samples path to select a subset. Each run opens a fresh file from
+a warm filesystem cache, calls `by_type("IfcProduct")` once and reads each
+product's `Name`. The summary discards run zero and sums per-model medians.
+It checks entity counts and sorted product ID/name fingerprints across engines.
+
+Models 190 and 188 also exercise geometry after the reads. IfcOpenShell
+uses a one-worker default iterator and counts triangles via the face buffer
+while each shape is live. SlopIFC prepares an owned snapshot with default
+options. The timer covers snapshot creation, with instance triangle counts
+computed afterward. Rendered IDs and tessellation can differ across engines.
+
+## Opening subtraction
+
+Save a copy of the baseline `packages/python/src/slopifc` directory including
+its native library before rebuilding. Compare both packages in one process
+with NumPy installed. Omit the final model number for the full ten files.
+
+```powershell
+uv run --no-project --python 3.12 --with numpy python bench/python/boolean_mesh.py $samples path/to/baseline/slopifc 188
+```
+
+The harness alternates execution order, excludes parsing and one warmup,
+and reports median preparation times in milliseconds (five full-model runs
+and eleven runs restricted to products with changed triangle counts).
+It checks rendered ID sets and reports maximum relative changes in triangle
+area and absolute signed volume on changed products. Internal partition
+faces count toward triangle area. These comparisons alone cannot establish
+geometric equivalence.
+
+Set `$env:IFCOPENSHELL_REFERENCE = "1"` and add
+`--with ifcopenshell==0.9.0.post1` before `python` to time the same changed
+products using a one-worker IfcOpenShell iterator. The reference includes
+reading each face buffer and reports whether per-product counts match.
+
+For isolated window and door cuts, replace the samples path with
+`--fixtures` and omit the model number. This uses the bundled wall fixture
+with one window, one door, two doors, a door plus a window, and a door
+extending below the floor. Three additional cases place a door and a window
+in a rotated rectangle, a trapezoidal wall with mitred ends, and a rotated
+trapezoidal wall. Output times are median microseconds over 101
+measured preparations per build, alternating order after one warmup.

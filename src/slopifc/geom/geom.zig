@@ -548,9 +548,32 @@ fn firstOpeningId(index: *const void_graph_mod.OpeningsIndex, host_id: u64) u64 
     return if (openings.items.len != 0) openings.items[0].id else 0;
 }
 
+/// Probe without publishing diagnostics. Rejected layouts are mapped by the
+/// ordinary subtractor, which owns all fallback and error reporting.
+fn tryThroughBoxes(source: ?taxonomy_mod.Extrude, file: *const IfcFile, alloc: std.mem.Allocator, mesh: Mesh, openings: []const EntityInstance, world_to_host: mapping_mod.Mat4, mesh_alloc: std.mem.Allocator, quality: ?curve_quality.Resolved) error{ OutOfMemory, GeometryTooLarge }!?Mesh {
+    if (openings.len == 0 or openings.len > 16) return null;
+    var boxes = pure_mesh_mod.ThroughBoxes.init(mesh) orelse pure_mesh_mod.ThroughBoxes.oriented(source orelse return null) orelse return null;
+    var probe: diagnostics.Issues = .{};
+    for (openings) |opening| {
+        const node = (mapping_mod.mapProductExtrudeWithQuality(file, alloc, opening, &probe, quality) catch |err| {
+            try errors.propagateResource(err);
+            return null;
+        }) orelse return null;
+        if (node != .extrude) return null;
+        const ex = try transformExtrude(alloc, node.extrude, world_to_host);
+        defer alloc.free(ex.base_loop);
+        if (probe.bits != 0 or !boxes.add(ex)) return null;
+    }
+    return boxes.finish(mesh_alloc, alloc) catch |err| {
+        try errors.propagateResource(err);
+        return null;
+    };
+}
+
 /// Subtract host openings from an existing mesh. The caller retains ownership
 /// of the mesh, including when a resource error interrupts the operation.
 fn subtractHostOpenings(
+    source: ?taxonomy_mod.Extrude,
     file: *const IfcFile,
     alloc: std.mem.Allocator,
     host: EntityInstance,
@@ -565,6 +588,11 @@ fn subtractHostOpenings(
     defer openings.deinit(alloc);
     try void_graph_mod.openingsForHostIndexed(alloc, openings_index, host.id, &openings);
     var result: OpeningSubtraction = .{ .incomplete = openings.items.len == 0 and openings_index.contains(host.id) };
+    if (try tryThroughBoxes(source, file, alloc, mesh.*, openings.items, world_to_host, mesh_alloc, quality)) |cut| {
+        mesh.deinit();
+        mesh.* = cut;
+        return .{ .cut_any = true };
+    }
     var subtraction = pure_mesh_mod.OpeningSubtractor.init(mesh_alloc, alloc, mesh.*) catch |err| {
         try errors.propagateResource(err);
         return error.IncompleteGeometry;
@@ -661,11 +689,28 @@ fn tessellateGeneralHostVoids(
         return null;
     };
     errdefer mesh.deinit();
+    // A near-collinear ear can collapse when stored as f32. A closed
+    // single-ring extrusion has 2n vertices and 4n-4 triangles. Re-select
+    // cap diagonals before cutting, preserving all source endpoints.
+    if (mesh.nv >= 6 and mesh.nt < 2 * @as(usize, mesh.nv) - 4) {
+        const replacement = pure_mesh_mod.tessellateExtrudeRenderedCaps(
+            mesh_alloc,
+            alloc,
+            host_ex.base_loop,
+            host_ex.dir,
+            host_ex.depth,
+        ) catch |err| {
+            try errors.propagateResource(err);
+            return error.IncompleteGeometry;
+        };
+        mesh.deinit();
+        mesh = replacement;
+    }
     if (required_host_precision) |precision| {
         var host_bound: ?absolute.Bound = null;
         if (!try measureExtrudeOutput(alloc, host_ex, mesh, &host_bound) or !absolute.within(host_bound.?, precision)) return error.IncompleteGeometry;
     }
-    const result = try subtractHostOpenings(file, alloc, host, &mesh, world_to_host, openings_index, mesh_alloc, issues, quality);
+    const result = try subtractHostOpenings(if (required_host_precision == null and mesh.nv == 8 and mesh.nt == 12) host_ex else null, file, alloc, host, &mesh, world_to_host, openings_index, mesh_alloc, issues, quality);
     incomplete.* = result.incomplete;
     if (!result.cut_any) {
         mesh.deinit();

@@ -675,6 +675,29 @@ fn queryTypedValue(f: *const IfcFile, inst: EntityInstance, indices: []const u64
     return null;
 }
 
+// Return the resolved index so Python can walk nested values. A miss falls
+// back to the ordinary name map for synthetic names and detailed errors.
+pub export fn slopifc_python_query_named_value(
+    file: ?*IfcFile,
+    id: u64,
+    name: [*:0]const u8,
+    out: *ValueDescriptor,
+) i32 {
+    const f = file orelse return -1;
+    const inst = lookupEntity(f, id) orelse return -1;
+    const schema = Schema.forName(f.header.schemaName() orelse "") orelse return -1;
+    const entity_type = schema.entityIndex(inst.type_name) orelse return -1;
+    const wanted = std.mem.span(name);
+    var index: u16 = 0;
+    while (schema.attributeNameAt(entity_type, index)) |candidate| : (index += 1) {
+        if (!std.mem.eql(u8, wanted, candidate)) continue;
+        const path = [_]u64{index};
+        if (slopifc_entity_query_value(f, id, &path, 1, out) != 0) return -1;
+        return index;
+    }
+    return -1;
+}
+
 /// Resolve `[attribute_index, child_index, ...]` without allocating.
 pub export fn slopifc_entity_query_value(
     file: ?*IfcFile,

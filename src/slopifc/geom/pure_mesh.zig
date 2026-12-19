@@ -3212,6 +3212,293 @@ fn boundsDisjoint(a: PrismBounds, b: ?PrismBounds) bool {
     return false;
 }
 
+/// Work in the common span of two parallel wall faces. Extending its four
+/// end corners back to the source corners preserves mitres without shearing
+/// the opening jambs. A failed orientation check declines the entire cut.
+const WallFrame = struct {
+    axes: [3]Vec3,
+    corners: [4]Point3,
+    depth: f64,
+
+    fn project(self: WallFrame, v: Vec3) Vec3 {
+        var p: Vec3 = undefined;
+        for (self.axes, 0..) |axis, i| {
+            const value = vec.dot(v, axis);
+            p[i] = if (@abs(value) <= epsilon) 0 else value;
+        }
+        return p;
+    }
+
+    fn rotate(self: WallFrame, v: Vec3) Vec3 {
+        var out: Vec3 = @splat(0);
+        for (self.axes, v) |axis, k| out = vec.add(out, vec.scale(axis, k));
+        return out;
+    }
+
+    fn restore(self: WallFrame, allocator: std.mem.Allocator, mesh: Mesh, bounds: PrismBounds) !Mesh {
+        var builder: MeshBuilder = .{ .allocator = allocator };
+        errdefer builder.deinit();
+        for (0..mesh.nv) |i| {
+            const p = meshPoint(mesh, @intCast(i));
+            var point = vec.add(self.corners[0], self.rotate(p));
+            if (p[0] == bounds[0].low or p[0] == bounds[0].high) {
+                const front: usize = if (p[0] == bounds[0].low) 0 else 1;
+                const corner = if (p[1] == 0) front else 3 - front;
+                point = vec.add(self.corners[corner], vec.scale(self.axes[2], if (p[2] == 0) 0 else self.depth));
+            }
+            _ = try builder.addVertex(point);
+        }
+        var i: usize = 0;
+        while (i < mesh.tris.len) : (i += 3) {
+            const t = mesh.tris[i..][0..3];
+            const a = meshPoint(mesh, t[0]);
+            const normal = vec.cross(vec.sub(meshPoint(mesh, t[1]), a), vec.sub(meshPoint(mesh, t[2]), a));
+            try builder.addTriangleChecked(t[0], t[1], t[2], self.rotate(normal));
+        }
+        return builder.finish();
+    }
+};
+
+/// A rectangular host with disjoint through-openings can be swept once
+/// along the cutter axis. Avoid clipping already triangulated faces again.
+pub const ThroughBoxes = struct {
+    host: PrismBounds,
+    frame: ?WallFrame = null,
+    axis: ?usize = null,
+    count: usize = 0,
+    rings: [16][4]Point3 = undefined,
+    edges: [16]?usize = @splat(null),
+
+    pub fn init(mesh: Mesh) ?ThroughBoxes {
+        if (mesh.nv != 8 or mesh.nt != 12) return null;
+        const bounds = meshBounds(mesh);
+        if (!certifiedBox(mesh, bounds)) return null;
+        return .{ .host = bounds };
+    }
+
+    fn rectangle(bounds: PrismBounds, axis: usize, plane: f64) [4]Point3 {
+        var points: [4]Point3 = undefined;
+        for (&points, 0..) |*p, i| {
+            p[axis] = plane;
+            const x = (axis + 1) % 3;
+            const y = (axis + 2) % 3;
+            p[x] = if (i == 1 or i == 2) bounds[x].high else bounds[x].low;
+            p[y] = if (i >= 2) bounds[y].high else bounds[y].low;
+        }
+        return points;
+    }
+
+    pub fn oriented(ex: taxonomy.Extrude) ?ThroughBoxes {
+        if (ex.base_loop.len != 4 or !(ex.depth > coincidence_epsilon)) return null;
+        const z = vec.normalize(ex.dir) orelse return null;
+        var best: ?ThroughBoxes = null;
+        for (0..2) |start| {
+            var corners: [4]Point3 = undefined;
+            for (&corners, 0..) |*p, i| p.* = ex.base_loop[(start + i) % 4];
+            const edge = vec.sub(corners[1], corners[0]);
+            const x = vec.normalize(edge) orelse continue;
+            const y = vec.normalize(vec.cross(z, x)) orelse continue;
+            if (vec.dot(vec.sub(corners[3], corners[0]), y) < 0) std.mem.reverse(Point3, &corners);
+            const frame = WallFrame{ .axes = .{ x, y, z }, .corners = corners, .depth = ex.depth };
+            const a = frame.project(vec.sub(corners[1], corners[0]));
+            const b = frame.project(vec.sub(corners[2], corners[0]));
+            const c = frame.project(vec.sub(corners[3], corners[0]));
+            if (a[2] != 0 or b[2] != 0 or c[2] != 0 or a[1] != 0 or @abs(b[1] - c[1]) > epsilon) continue;
+            const lo = @max(0, c[0]);
+            const hi = @min(a[0], b[0]);
+            if (hi - lo <= coincidence_epsilon or c[1] <= coincidence_epsilon) continue;
+            if (best) |prior| if (hi - lo <= prior.host[0].high - prior.host[0].low) continue;
+            var bounds: PrismBounds = .{ .{ .low = lo, .high = hi }, .{ .low = 0, .high = c[1] }, .{ .low = 0, .high = ex.depth } };
+            for (&bounds) |*r| {
+                r.low = @as(f32, @floatCast(r.low));
+                r.high = @as(f32, @floatCast(r.high));
+            }
+            best = .{ .host = bounds, .frame = frame };
+        }
+        return best;
+    }
+
+    pub fn add(self: *ThroughBoxes, ex: taxonomy.Extrude) bool {
+        const frame = self.frame orelse return self.addLocal(ex);
+        if (ex.base_loop.len != 4) return false;
+        var points: [4]Point3 = undefined;
+        for (&points, ex.base_loop) |*p, world| p.* = frame.project(vec.sub(world, frame.corners[0]));
+        if (!self.addLocal(.{ .base_loop = &points, .dir = frame.project(ex.dir), .depth = ex.depth })) return false;
+        // Only floor and lintel notches are independent of the mitred ends.
+        const edge = self.edges[self.count - 1];
+        return self.axis == 1 and (edge == null or edge == 1 or edge == 3);
+    }
+
+    fn addLocal(self: *ThroughBoxes, ex: taxonomy.Extrude) bool {
+        if (self.count == self.rings.len or ex.base_loop.len != 4 or !(ex.depth > 0)) return false;
+        const sweep = vec.scale(vec.normalize(ex.dir) orelse return false, ex.depth);
+        const bounds = axisPrismBounds(ex.base_loop, sweep) orelse return false;
+        var sweep_axis: usize = 0;
+        for (sweep, 0..) |d, i| if (d != 0) {
+            sweep_axis = i;
+        };
+        // Exporters introduce roundoff even along a straight edge. Require
+        // exact alignment in storage AND a tiny source-space deviation.
+        const u = (sweep_axis + 1) % 3;
+        const v_axis = (sweep_axis + 2) % 3;
+        for (ex.base_loop, 0..) |p, i| {
+            const q = ex.base_loop[(i + 1) % 4];
+            const r = ex.base_loop[(i + 2) % 4];
+            const vertical = samePlane(p[u], q[u]);
+            if (vertical == samePlane(p[v_axis], q[v_axis]) or vertical == samePlane(q[u], r[u])) return false;
+        }
+        // Accept only cuts spanning the entire stored thickness. Permit
+        // coincidence at either end only on the same stored f32 plane.
+        // A window may itself be extruded vertically through a horizontal
+        // footprint. Find the penetrated axis independently of its sweep.
+        const axis = for (self.host, bounds, 0..) |host, cut, k| {
+            if (cut.low > host.low + coincidence_epsilon or cut.high < host.high - coincidence_epsilon) continue;
+            if (@as(f32, @floatCast(cut.low)) <= host.low and @as(f32, @floatCast(cut.high)) >= host.high) break k;
+        } else return false;
+        if (self.axis != null and self.axis.? != axis) return false;
+        const x = (axis + 1) % 3;
+        const y = (axis + 2) % 3;
+        const h = self.host[axis];
+        var clipped = bounds;
+        var edge: ?usize = null;
+        for ([_]usize{ x, y }) |k| {
+            const side = self.host[k];
+            if (bounds[k].low <= side.low or samePlane(bounds[k].low, side.low)) {
+                if (edge != null) return false;
+                edge = if (k == x) 3 else 0;
+                clipped[k].low = side.low;
+            }
+            if (bounds[k].high >= side.high or samePlane(bounds[k].high, side.high)) {
+                if (edge != null) return false;
+                edge = if (k == x) 1 else 2;
+                clipped[k].high = side.high;
+            }
+        }
+        var ring = rectangle(clipped, axis, h.low);
+        for (&ring) |*p| {
+            for ([_]usize{ x, y }) |k| {
+                const v: f64 = @as(f32, @floatCast(p[k]));
+                const gap = @min(p[k] - self.host[k].low, self.host[k].high - p[k]);
+                if (gap == 0) continue;
+                if (@abs(v - p[k]) > gap / 256 or v <= self.host[k].low + coincidence_epsilon or v >= self.host[k].high - coincidence_epsilon) return false;
+                p[k] = v;
+            }
+        }
+        if (ring[2][x] - ring[0][x] <= coincidence_epsilon or ring[2][y] - ring[0][y] <= coincidence_epsilon) return false;
+        for (self.rings[0..self.count]) |other| {
+            if (ring[0][x] <= other[2][x] + coincidence_epsilon and other[0][x] <= ring[2][x] + coincidence_epsilon and
+                ring[0][y] <= other[2][y] + coincidence_epsilon and other[0][y] <= ring[2][y] + coincidence_epsilon) return false;
+        }
+        self.rings[self.count] = ring;
+        self.edges[self.count] = edge;
+        self.count += 1;
+        self.axis = axis;
+        return true;
+    }
+
+    fn samePlane(a: f64, b: f64) bool {
+        return @abs(a - b) <= epsilon and @as(f32, @floatCast(a)) == @as(f32, @floatCast(b));
+    }
+
+    pub fn finish(self: *const ThroughBoxes, allocator: std.mem.Allocator, scratch: std.mem.Allocator) !Mesh {
+        const axis = self.axis orelse return error.InvalidPolygon;
+        const h = self.host[axis];
+        const corners = rectangle(self.host, axis, h.low);
+        var outer: [4 + 16 * 4]Point3 = undefined;
+        var n: usize = 0;
+        var holes: [16][]const Point3 = undefined;
+        var nh: usize = 0;
+        for (self.rings[0..self.count], 0..) |*ring, i| {
+            if (self.edges[i] == null) {
+                holes[nh] = ring;
+                nh += 1;
+            }
+        }
+        // Walk each edge in perimeter order. Splice notches clockwise into
+        // the counterclockwise outline, independent of IFC relation order.
+        var pending = self.edges;
+        for (corners, 0..) |corner, e| {
+            outer[n] = corner;
+            n += 1;
+            const k = (axis + 1 + e % 2) % 3;
+            while (true) {
+                var nearest: ?usize = null;
+                var distance = std.math.inf(f64);
+                for (pending[0..self.count], 0..) |side, i| {
+                    if (side != e) continue;
+                    const d = @abs(self.rings[i][e][k] - corner[k]);
+                    if (d < distance) {
+                        distance = d;
+                        nearest = i;
+                    }
+                }
+                const i = nearest orelse break;
+                pending[i] = null;
+                for (0..4) |j| {
+                    outer[n] = self.rings[i][(e + 4 - j) % 4];
+                    n += 1;
+                }
+            }
+        }
+        var dir: Vec3 = @splat(0);
+        dir[axis] = 1;
+        if (h.low + (h.high - h.low) != h.high) return error.InvalidPolygon;
+        var mesh = if (nh == 0) try tessellateExtrudeRenderedCaps(allocator, scratch, outer[0..n], dir, h.high - h.low) else try tessellateExtrudeWithHoles(allocator, scratch, outer[0..n], holes[0..nh], dir, h.high - h.low);
+        const frame = self.frame orelse return mesh;
+        defer mesh.deinit();
+        return frame.restore(allocator, mesh, self.host);
+    }
+};
+
+test "oriented through boxes preserve reversed mitres and decline unsupported cuts" {
+    const a = std.testing.allocator;
+    var profile = [_]Point3{ .{ 0, 0, 0 }, .{ 1, 1, 0 }, .{ 9, 1, 0 }, .{ 10, 0, 0 } };
+    const host = taxonomy.Extrude{ .base_loop = &profile, .dir = .{ 0, 0, 1 }, .depth = 3 };
+    const boxes = ThroughBoxes.oriented(host).?;
+    var valid = boxes;
+    try std.testing.expect(valid.add(.{
+        .base_loop = &.{ .{ 2, 0, 0 }, .{ 3, 0, 0 }, .{ 3, 1, 0 }, .{ 2, 1, 0 } },
+        .dir = .{ 0, 0, 1 },
+        .depth = 2,
+    }));
+    var cut = try valid.finish(a, a);
+    defer cut.deinit();
+    try std.testing.expectEqual(@as(u32, 28), cut.nt);
+    var at_end = boxes;
+    try std.testing.expect(!at_end.add(.{
+        .base_loop = &.{ .{ 0, 0, 1 }, .{ 2, 0, 1 }, .{ 2, 1, 1 }, .{ 0, 1, 1 } },
+        .dir = .{ 0, 0, 1 },
+        .depth = 1,
+    }));
+    profile[2][1] = 1.25;
+    try std.testing.expect(ThroughBoxes.oriented(host) == null);
+}
+
+test "through boxes reject recesses, overlap, skew and corner cuts" {
+    const a = std.testing.allocator;
+    var host = try tessellateExtrude(a, a, &.{
+        .{ 0, 0, 0 }, .{ 10, 0, 0 }, .{ 10, 4, 0 }, .{ 0, 4, 0 },
+    }, .{ 0, 0, 1 }, 1);
+    defer host.deinit();
+    var boxes = ThroughBoxes.init(host).?;
+    var points = [_]Point3{ .{ 1, 1, 0 }, .{ 3, 1, 0 }, .{ 3, 3, 0 }, .{ 1, 3, 0 } };
+    var cut = taxonomy.Extrude{ .base_loop = &points, .dir = .{ 0, 0, 1 }, .depth = 0.8 };
+    try std.testing.expect(!boxes.add(cut));
+    cut.depth = 1;
+    try std.testing.expect(boxes.add(cut));
+    try std.testing.expect(!boxes.add(cut));
+    for (&points) |*p| p[0] += 4;
+    points[0][0] += 0.01;
+    try std.testing.expect(!boxes.add(cut));
+    points[0][0] = 5;
+    points[0][1] = 0;
+    points[1][1] = 0;
+    points[1][0] = 10;
+    points[2][0] = 10;
+    try std.testing.expect(!boxes.add(cut));
+    try std.testing.expectEqual(@as(usize, 1), boxes.count);
+}
+
 // This shortcut accepts only an exact stored box, never an AABB approximation
 // of arbitrary geometry. Directed edge cancellation, outward face winding,
 // and two triangles on each face certify the complete box boundary.

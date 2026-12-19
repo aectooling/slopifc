@@ -48,6 +48,7 @@ ALLOWLIST = {
     "slopifc_python_file_schema",
     "slopifc_python_entity_type",
     "slopifc_python_entity_get_attr_name",
+    "slopifc_python_query_named_value",
     "slopifc_python_file_validate_json",
     "slopifc_python_file_georeferencing_json",
     "slopifc_python_file_validate_json_with_error",

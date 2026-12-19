@@ -37,6 +37,32 @@ def test_ctypes_layouts_and_statuses_match_the_header():
     assert {k: ("entity_referenced" if v == "referrers_blocked" else v) for k, v in statuses.items()} == abi.STATUS_NAMES
 
 
+def test_named_reads_match_positional_without_building_a_name_map():
+    with slopifc.open(WALL) as model:
+        wall = model.by_id(20)
+        assert wall.Name == wall[2] == "Wall"
+        assert wall.Description is None
+        with pytest.raises(AttributeError):
+            _ = model.by_id(30).Name
+        assert wall.ObjectPlacement.id == wall[5].id
+        assert model.by_id(30).Coordinates == [1.5, 0.0, 0.5]
+        assert model.by_id(12).Items[0].id == 11
+        assert wall._names is None
+        for name in ("Name\x00extra", "name", "PredefinedType"):
+            with pytest.raises(AttributeError):
+                getattr(wall, name)
+        assert wall.Name == "Wall"
+    with pytest.raises(AttributeError):
+        _ = wall.Name
+
+
+@pytest.mark.parametrize(("step", "expected"), [(b"$", None), (b"''", ""), (b"'O''Neil'", "O'Neil")])
+def test_name_preserves_optional_and_escaped_strings(step, expected):
+    with slopifc.open_bytes(WALL.read_bytes().replace(b"'Wall'", step)) as model:
+        wall = model.by_id(20)
+        assert wall.Name == wall[2] == expected
+
+
 def test_reads_entities_from_real_files():
     with slopifc.open(WALL) as model:
         assert model.schema == "IFC4"
@@ -54,6 +80,108 @@ def test_prepares_geometry_with_the_opening_cut():
     assert geometry.entities.express_ids.tolist() == [20]
     vertices = geometry.instance_mesh(0).vertices
     np.testing.assert_allclose(sorted(vertices.max(axis=0) - vertices.min(axis=0)), [0.2, 3, 4], rtol=1e-5)
+
+
+def test_cuts_opening_in_nearly_collinear_host():
+    np = pytest.importorskip("numpy")
+    # Tiny deviations along the bottom edge disappear at f32 precision.
+    data = WALL.read_text().split("#10=")[0] + """#6=IFCDIRECTION((0.,-1.,0.));
+#7=IFCDIRECTION((0.,0.,-1.));
+#8=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,0.01,#4,$);
+#9=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);
+#10=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#15);
+#11=IFCEXTRUDEDAREASOLID(#10,#4,#1,4200.);
+#12=IFCSHAPEREPRESENTATION(#8,'Body','SweptSolid',(#11));
+#13=IFCPRODUCTDEFINITIONSHAPE($,$,(#12));
+#14=IFCCARTESIANPOINTLIST2D(((17000.,-144.99999999999),(17300.,-145.),
+(20000.,-145.),(20300.,-145.),(37000.,-145.00000000003),
+(37000.,-132.5),(0.,-132.5),(0.,-144.99999999997),(17000.,-144.99999999999)));
+#15=IFCINDEXEDPOLYCURVE(#14,$,.F.);
+#16=IFCUNITASSIGNMENT((#9));
+#17=IFCPROJECT('GP',$,'Project',$,$,$,$,(#8),#16);
+#20=IFCWALL('GW',$,'Wall',$,$,#5,#13,$);
+#30=IFCCARTESIANPOINT((1855.,-132.5,1505.));
+#31=IFCAXIS2PLACEMENT3D(#30,#6,#7);
+#40=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,1210.,910.);
+#41=IFCEXTRUDEDAREASOLID(#40,#31,#1,12.5);
+#42=IFCSHAPEREPRESENTATION(#8,'Body','SweptSolid',(#41));
+#43=IFCPRODUCTDEFINITIONSHAPE($,$,(#42));
+#50=IFCOPENINGELEMENT('GO',$,'Opening',$,$,#5,#43,$,$);
+#60=IFCRELVOIDSELEMENT('GV',$,$,$,#20,#50);
+ENDSEC;
+END-ISO-10303-21;
+"""
+    with slopifc.open_bytes(data.encode()) as model:
+        geometry = model.prepare_geometry()
+    assert geometry.entities.express_ids.tolist() == [20]
+    mesh = geometry.instance_mesh(0)
+    a, b, c = mesh.vertices.astype(float)[mesh.triangles].transpose(1, 0, 2)
+    volume = abs((np.cross(a, b) * c).sum() / 6)
+    assert volume == pytest.approx((37 * 4.2 - 1.21 * 0.91) * 0.0125, rel=1e-5)
+
+
+@pytest.mark.parametrize(("positions", "triangles", "perimeter"), [
+    ([(0, 0.5)], 32, 20),                 # single window
+    ([(0, 0)], 28, 18),                   # door
+    ([(1.5, 0.5)], 28, 16),               # right edge
+    ([(-1.5, 0.5)], 28, 16),              # left edge
+    ([(0, 1)], 28, 18),                   # top edge
+    ([(1, 0), (-1, 0)], 44, 22),          # reversed door order
+    ([(-1, 0), (1, 0.5)], 48, 24),        # door and window
+    ([(1, 0.5), (-1, 0.5)], 52, 26),      # two windows
+])
+def test_through_openings_share_one_closed_boundary(positions, triangles, perimeter):
+    np = pytest.importorskip("numpy")
+
+    def point(i):
+        x, z = positions[i]
+        return f"({x:.1f},0.,{z:.1f})"
+
+    source = WALL.read_text().replace("(1.5,0.,0.5)", point(0))
+    if len(positions) == 2:
+        source = source.replace("#60=", f"""#51=IFCCARTESIANPOINT({point(1)});
+#52=IFCAXIS2PLACEMENT3D(#51,#1,#2);
+#53=IFCLOCALPLACEMENT(#5,#52);
+#54=IFCOPENINGELEMENT('GO2',$,'Opening',$,$,#53,#43,$,$);
+#55=IFCRELVOIDSELEMENT('GV2',$,$,$,#20,#54);
+#60=""")
+    with slopifc.open_bytes(source.encode()) as model:
+        mesh = model.prepare_geometry().instance_mesh(0)
+    assert len(mesh.triangles) == triangles
+    edges = np.concatenate([mesh.triangles[:, [i, (i + 1) % 3]] for i in range(3)])
+    directed = set(map(tuple, edges))
+    assert len(directed) == len(edges)
+    assert all((v, u) in directed for u, v in directed)
+    a, b, c = mesh.vertices.astype(float)[mesh.triangles].transpose(1, 0, 2)
+    volume = (np.cross(a, b) * c).sum() / 6
+    area = np.linalg.norm(np.cross(b - a, c - a), axis=1).sum() / 2
+    face_area = 12 - 2 * len(positions)
+    assert volume == pytest.approx(face_area * 0.2)
+    assert area == pytest.approx(2 * face_area + perimeter * 0.2)
+
+
+@pytest.mark.parametrize("rotated,mitred", [(True, False), (False, True), (True, True)])
+def test_wall_frame_preserves_mitres_and_openings(rotated, mitred):
+    np = pytest.importorskip("numpy")
+    source = (ROOT / "testdata/mitred_wall.ifc").read_text()
+    if not rotated:
+        source = source.replace("0.8,0.6", "1.,0.").replace("-0.8,-0.6", "-1.,0.")
+    if not mitred:
+        source = source.replace("1.8,", "2.,")
+    with slopifc.open_bytes(source.encode()) as model:
+        mesh = model.prepare_geometry().instance_mesh(0)
+    assert len(mesh.triangles) == 48
+    a, b, c = mesh.vertices.astype(float)[mesh.triangles].transpose(1, 0, 2)
+    length = 3.8 if mitred else 4.0
+    end = np.hypot(0.2, 0.2 if mitred else 0)
+    # Front and rear, two sloped ends, top and bottom, reveals less door sill.
+    area = 2 * (3 * length - 4) + 6 * end + 2 * length * 0.2 + (6 + 5 - 1) * 0.2
+    assert np.linalg.norm(np.cross(b - a, c - a), axis=1).sum() / 2 == pytest.approx(area)
+    assert (np.cross(a, b) * c).sum() / 6 == pytest.approx((3 * length - 4) * 0.2)
+    edges = np.concatenate([mesh.triangles[:, [i, (i + 1) % 3]] for i in range(3)])
+    directed = set(map(tuple, edges))
+    assert len(directed) == len(edges)
+    assert all((v, u) in directed for u, v in directed)
 
 
 def test_edit_save_and_reopen(tmp_path):
