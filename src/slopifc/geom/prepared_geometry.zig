@@ -1954,7 +1954,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                         const index_chunk = indices.chunks.items[geometry_index_chunk_indices.items[g]];
                         const index_start = geometry_index_offsets.items[g];
                         clearProductLimits(product_scratch, &product_mesh_limit, context.scratch_backing_limit);
-                        if (!(final_source.verifyReported(scratch, geom_file, obligation, vertex_chunk[vertex_start..][0 .. @as(usize, vertex_count) * vertex_stride], index_chunk[index_start..][0..geometry_index_counts.items[g]], vertex_stride, geometry_vertex_offsets.items[g], vertex_count, serialized, origin, unit_scale, preparation.curve_quality, cancellation, &failure_detail, instance.matrix) catch |err| {
+                        if (!(final_source.verifyReported(scratch, geom_file, obligation, vertex_chunk[vertex_start..][0 .. @as(usize, vertex_count) * vertex_stride], index_chunk[index_start..][0..geometry_index_counts.items[g]], vertex_stride, geometry_vertex_offsets.items[g], vertex_count, serialized, origin, unit_scale, preparation.curve_quality, cancellation, &failure_detail, instance.matrix, !exclude_failed_products) catch |err| {
                             if (cancellation) |token| if (token.load(.acquire) != 0) break :instance_check error.Cancelled;
                             const limited = err == error.OutOfMemory and (product_scratch.last_failure_was_limit or
                                 if (context.scratch_backing_limit) |flag| flag.* else false);

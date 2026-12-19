@@ -7,6 +7,7 @@ const mapping = @import("mapping.zig");
 const frame = @import("source_frame.zig");
 const rounding = @import("render_rounding.zig");
 const slab = @import("slab_source.zig");
+const tolerance = @import("render_tolerance.zig");
 const identity_map = @import("identity_map_source.zig");
 const Marker = @import("preparation_context.zig").SourceMarker;
 const Error = @import("errors.zig").Error || error{Cancelled};
@@ -39,24 +40,6 @@ fn referenceFields(allocator: std.mem.Allocator, mapped: *const mapping.Extruded
 
 /// Every input slice is borrowed from the actual final output allocations.
 /// `vertices` starts at geometry-local vertex zero, `indices` stays absolute.
-pub fn verify(
-    allocator: std.mem.Allocator,
-    file: *const parser.IfcFile,
-    marker: Marker,
-    vertices: []const f32,
-    indices: []const u32,
-    stride: usize,
-    vertex_offset: u32,
-    vertex_count: usize,
-    matrix: []const f32,
-    origin: [3]f64,
-    unit_scale: f64,
-    quality: ?geom.curve_quality.Resolved,
-    cancellation: ?*const std.atomic.Value(u32),
-) Error!bool {
-    return verifyReported(allocator, file, marker, vertices, indices, stride, vertex_offset, vertex_count, matrix, origin, unit_scale, quality, cancellation, null, null);
-}
-
 pub fn verifyReported(
     allocator: std.mem.Allocator,
     file: *const parser.IfcFile,
@@ -73,6 +56,7 @@ pub fn verifyReported(
     cancellation: ?*const std.atomic.Value(u32),
     detail: ?*@import("diagnostics.zig").Detail,
     nominal: ?mapping.Mat4,
+    strict: bool,
 ) Error!bool {
     if (cancellation) |token| if (token.load(.acquire) != 0) return error.Cancelled;
     if (matrix.len != 16 or (stride != 3 and stride != 6) or
@@ -102,8 +86,16 @@ pub fn verifyReported(
     };
     if (selected.representation_id != marker.representation_id or !canonicalContext(file, selected.representation_id)) return false;
     const source_precision = frame.parsed(selected.precision) orelse return false;
-    const precision = if (unit_scale == 1) source_precision.low else rounding.multiply(source_precision, scale).low;
-    if (precision <= 0) return false;
+    const declared = if (unit_scale == 1) source_precision.low else rounding.multiply(source_precision, scale).low;
+    if (declared <= 0) return false;
+    // A context can declare less than binary32 holds (Revit writes 1e-9 m), and the
+    // rounding of the stored local coordinates is no defect. Distance from the
+    // origin earns no allowance here, and strict keeps the declared precision.
+    var stored: [3]f64 = .{ 0, 0, 0 };
+    if (nominal) |placement| for (0..vertex_count) |i| for (0..3) |axis| for (0..3) |column| {
+        stored[axis] = @max(stored[axis], @abs(placement.m[4 * axis + column] * vertices[i * stride + column]));
+    };
+    const precision = if (strict) declared else tolerance.absolute(declared, stored);
     const outer = frame.product(file, product) orelse return false;
 
     var issues: geom.diagnostics.Issues = .{};
@@ -157,7 +149,6 @@ pub fn verifyReported(
         const actual = [3]f32{ vertices[i * stride], vertices[i * stride + 1], vertices[i * stride + 2] };
         if (nominal) |placement| {
             // Isolate source -> uploaded positions from shader quantization.
-            // A tiny selected context cannot borrow the final render allowance.
             var uploaded: [3]rounding.Interval = undefined;
             for (0..3) |axis| {
                 uploaded[axis] = upload_translation[axis];
@@ -173,7 +164,7 @@ pub fn verifyReported(
     for (witness.source) |point| for (0..3) |axis| {
         magnitude[axis] = @max(magnitude[axis], @abs(point[axis]));
     };
-    const render_precision = if (nominal != null) @import("render_tolerance.zig").absolute(precision, magnitude) else precision;
+    const render_precision = if (nominal != null) tolerance.absolute(precision, magnitude) else precision;
     var ignored: @import("diagnostics.zig").Detail = .precision_loss;
     const proved = slab.verifyAxisSweepTopologyReported(allocator, &witness, indices, vertex_offset, possible, render_precision, detail orelse &ignored) catch |err| {
         try @import("errors.zig").propagateResource(err);
