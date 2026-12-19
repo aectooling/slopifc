@@ -12,10 +12,13 @@ or call raw exports.
 > metadata, file conversion, retained zero-copy semantic and render tables,
 > Three.js wrappers and deterministic disposal are included in the package.
 
-The current generated runtime accepts IFC2X3 (`IFC2X3`, `IFC2X3TC1`), IFC4
+Generated schema support covers IFC2X3 (`IFC2X3`, `IFC2X3TC1`), IFC4
 (`IFC4`, `IFC4ADD2`, `IFC4ADD2TC1`), and IFC 4.3 ADD2 (`IFC4X3_ADD2`). Other
-schema releases are rejected at open time until their generated metadata tables
-are added.
+schema releases open for reading by Express ID, exact type and positional
+attribute index. `getOpenDiagnostics()` reports all their records as opaque.
+GlobalId lookups return `undefined` because opaque types have no known
+`GlobalId` attribute.
+Named attributes, editing and geometry preparation require a supported schema.
 
 ## Editing
 

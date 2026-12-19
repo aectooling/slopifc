@@ -41,6 +41,16 @@ using (var model = IfcModel.Open(path))
     Check(snapshot.EntityExpressIds.SequenceEqual(new ulong[] { 20 }) && snapshot.IndexChunks.Sum(chunk => chunk.Length) > 0, "geometry");
 }
 
+var emptyGuidBytes = Encoding.UTF8.GetBytes(File.ReadAllText(path).Replace("'GW'", "''").Replace("'GO'", "$"));
+void CheckEmptyGuid(IIfcReader reader)
+{
+    var metadata = reader.ProjectMetadata([20, 50]);
+    Check(metadata.GetGlobalId(0) == "" && metadata.GetGlobalId(1) is null, "empty and omitted metadata GlobalId");
+    Check(reader.Find(20)!.Value.GlobalId == "" && reader.Find(50)!.Value.GlobalId is null, "empty and omitted entity GlobalId");
+}
+using (var model = IfcModel.Open(emptyGuidBytes)) CheckEmptyGuid(model);
+using (var edit = IfcEditModel.Open(emptyGuidBytes)) CheckEmptyGuid(edit);
+
 var output = Path.Combine(Path.GetTempPath(), $"slopifc-smoke-{Environment.ProcessId}.ifc");
 try
 {

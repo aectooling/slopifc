@@ -28,10 +28,10 @@ pub const Query = union(enum) {
 
 fn metadata(reader: *const common.Reader, allocator: std.mem.Allocator, slot: u32) !session.ReadRow {
     const type_id = reader.liveType(slot) orelse return error.UnknownEntity;
-    const guid = if (reader.rootGuid(slot, type_id)) |payload| guid: {
+    const guid: ?[]const u8 = if (reader.rootGuid(slot, type_id)) |payload| guid: {
         if (!step_string.needsDecoding(payload)) break :guid try allocator.dupe(u8, payload);
         break :guid common.decodeText(try allocator.alloc(u8, payload.len), payload);
-    } else "";
+    } else null;
     return .{
         .id = reader.idAt(slot),
         .slot = slot,
@@ -41,7 +41,8 @@ fn metadata(reader: *const common.Reader, allocator: std.mem.Allocator, slot: u3
             try allocator.dupe(u8, name)
         else
             reader.schema.entityName(type_id)),
-        .guid = session.Bytes.from(guid),
+        // Like the eager ABI, only an absent GlobalId has a null pointer.
+        .guid = if (guid) |text| .{ .ptr = if (text.len == 0) "".ptr else text.ptr, .len = text.len } else .{},
     };
 }
 

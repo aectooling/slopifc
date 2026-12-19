@@ -42,6 +42,38 @@ test "open indexes the model and reports its identity" {
     try testing.expectEqual(stats.source_bytes, stats.owned_source_bytes);
 }
 
+test "interim schema permits positional reads without binding a different release" {
+    const entities = @import("entity_exports.zig");
+    const guid = "2Ab$4Ad$L9QuMOSyGoOAgE";
+    const source = @import("../testing/step_fixture.zig").document("IFC4X3_ADD1", &.{
+        "#10=IFCWALL('" ++ guid ++ "',$,'Wall',$,$,$,$,$,$);",
+        "#11=IFCSLAB('def',$,'Slab',$,$,$,$,$,$);",
+    });
+    const handle = try openTestModel(source);
+    defer _ = slopifc_wasm_close(handle);
+    var info: ModelInfo = .{};
+    try testing.expectEqual(ok, slopifc_wasm_model_info(handle, &info));
+    try testing.expectEqualStrings("IFC4X3_ADD1", info.schema.bytes());
+    var count: u32 = 0;
+    try testing.expectEqual(ok, entities.slopifc_wasm_type_count(handle, &count));
+    try testing.expectEqual(2, count);
+    var ids: [1]u64 = undefined;
+    try testing.expectEqual(ok, entities.slopifc_wasm_type_selection_ids(handle, 0, 1, &ids, ids.len));
+    try testing.expectEqual(10, ids[0]);
+    // The legacy raw lookup checks the first positional string. The SDK
+    // lookup requires a declared GlobalId attribute.
+    var row: u32 = undefined;
+    try testing.expectEqual(ok, entities.slopifc_wasm_entity_index_for_guid(handle, guid, guid.len, &row));
+    try testing.expectEqual(0, row);
+    try testing.expectEqual(ok, @import("edit_exports.zig").slopifc_wasm_edit_entity_index_for_global_id(handle, guid, guid.len, &row));
+    try testing.expectEqual(@import("types.zig").unresolved_entity_index, row);
+    const prepare = @import("prepare_exports.zig");
+    try testing.expectEqual(@backingInt(Status.parse), prepare.slopifc_wasm_prepare(handle, prepare.prepare_flag_render));
+    try testing.expectEqual(@backingInt(Status.parse), @import("edit_exports.zig").slopifc_wasm_edit_begin(handle));
+    const name = try @import("testing.zig").valueAt(handle, 0, &.{2});
+    try testing.expectEqualStrings("Wall", name.text.bytes());
+}
+
 test "a source that is not STEP is rejected as a parse error" {
     const source = "not an ifc file at all";
     var ptr_offset: u32 = 0;

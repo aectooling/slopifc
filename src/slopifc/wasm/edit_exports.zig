@@ -1017,12 +1017,15 @@ pub export fn slopifc_wasm_edit_global_id(ptr: [*]const u8, len: u32, out: [*]u8
 /// the read guard. The SDK's GUID lookups use this export.
 pub export fn slopifc_wasm_edit_entity_index_for_global_id(handle: u32, ptr: [*]const u8, len: u32, out: *align(1) u32) i32 {
     if (mem.validateOutput(u32, out, "out is not 4-byte aligned")) |status| return status;
-    const model = switch (models.requireReadModel(handle, types.readable)) {
+    const model = switch (models.requireRawModel(handle, types.readable)) {
         .status => |s| return s,
         .model => |m| m,
     };
     out.* = types.unresolved_entity_index;
     const guid = mem.borrowed(ptr, len) orelse return mem.fail(.invalid_argument, "the guid span is empty", .{});
+    // Opaque types have no known GlobalId attribute. Match the SDK's
+    // attribute-based index even on the first, uncached lookup.
+    if (model.schema.bound == null) return ok;
     if (model.findRootGuid(guid)) |row| out.* = row;
     return ok;
 }

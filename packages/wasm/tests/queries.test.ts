@@ -21,6 +21,7 @@ const source = ifc([
   "#20=IFCPROPERTYSINGLEVALUE('P',$,IFCLABEL('t'),$);",
   '#5=IFCCARTESIANPOINT((1.,2.,3.));',
 ])
+const withSchema = (schema: string) => new TextEncoder().encode(new TextDecoder().decode(source).replace("'IFC4'", `'${schema}'`))
 
 /** Every access path of a selection must agree on membership and order. */
 function idsOf(selection: IfcEntitySelection) {
@@ -59,6 +60,41 @@ async function instrumentedRuntime() {
 }
 
 describe('entity queries', () => {
+  it.each([['IFC4', 10n], ['IFC4X3', undefined]] as const)('keeps %s session GlobalId lookups consistent', async (schema, expected) => {
+    const runtime = await createSlopIfc({ wasmBinary })
+    const session = await runtime.openSession(withSchema(schema), { worker: false })
+    try {
+      for (let i = 0; i < 3; i++) expect(await session.findElementByGuid('2Ab$4Ad$L9QuMOSyGoOAgE')).toBe(expected)
+    } finally {
+      session.dispose()
+    }
+  })
+
+  it.each(['IFC4X3', 'IFC4X3_ADD1', 'IFC4X3_RC2', 'IFC4X2'])('reads %s without guessing a schema', async schema => {
+    const runtime = await createSlopIfc({ wasmBinary })
+    const model = await runtime.open(withSchema(schema))
+    try {
+      expect(model.getSchema()).toBe(schema)
+      expect(model.getOpenDiagnostics().opaqueCount).toBe(6)
+      const entities = model.getEntities()
+      const wall = entities.get(10)!
+      expect(wall.getTypeName()).toBe('IFCWALL')
+      expect(wall.getString(2)).toBe("It's a wall")
+      const guid = '2Ab$4Ad$L9QuMOSyGoOAgE'
+      expect(wall.getString(0)).toBe(guid)
+      // Exercise the first native scan, the index build and a cached miss.
+      for (let i = 0; i < 3; i++) expect(entities.byGuid(guid)).toBeUndefined()
+      expect(wall.getRef(5)?.getExpressID()).toBe(5n)
+      expect(() => wall.getString('Name')).toThrow(/unknown attribute/)
+      expect(idsOf(entities.byType('IfcWall', { includeSubtypes: true }))).toEqual([10n, 12n])
+      expect(entities.byType('IfcRoot', { includeSubtypes: true }).getCount()).toBe(0)
+      expect(await model.validate()).toMatchObject({ phase: 'bind', verdict: null })
+      await expect(model.prepare({ render: {} })).rejects.toThrow(/unsupported IFC schema/)
+    } finally {
+      model.close()
+    }
+  })
+
   it('answers type selections from a lazy JS index, then from WASM once editing', async () => {
     const runtime = await createSlopIfc({ wasmBinary })
     const model = await runtime.open(source)

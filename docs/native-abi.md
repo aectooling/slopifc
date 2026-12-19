@@ -34,6 +34,8 @@ keep the model alive for all access. Do not free these pointers. Attribute names
 for unknown extension entities return NOT_FOUND. Type IDs are schema entity
 indexes and only have meaning together with the schema. Unknown types use
 UINT32_MAX. Metadata reports a GUID only for a schema GlobalId attribute.
+In both eager and edit metadata, a null GUID pointer indicates an absent
+value. An authored empty string has a non-null pointer and zero length.
 Selections preserve source order. Count probes require a null buffer and zero
 capacity. Short buffers report the required count and write no partial results.
 Metadata projection validates all requested IDs before writing any row.

@@ -56,7 +56,7 @@ public sealed class IfcMetadata
     public uint[] TypeIds { get; }
     public uint[] AttributeCounts { get; }
     private readonly byte[][] typeNames;
-    private readonly byte[][] guids;
+    private readonly byte[]?[] guids;
     internal IfcMetadata(NativeEntity[] rows)
     {
         ExpressIds = new ulong[rows.Length]; TypeIds = new uint[rows.Length]; AttributeCounts = new uint[rows.Length];
@@ -77,11 +77,11 @@ public sealed class IfcMetadata
             previousType = rows[i].TypeId;
             previousName = typeNames[i];
             previousSource = rows[i].TypeName;
-            guids[i] = Native.Copy<byte>(rows[i].Guid);
+            guids[i] = rows[i].Guid.Pointer == 0 ? null : Native.Copy<byte>(rows[i].Guid);
         }
     }
     public string GetTypeName(int index) => Encoding.UTF8.GetString(typeNames[index]);
-    public string? GetGlobalId(int index) => guids[index].Length == 0 ? null : Encoding.UTF8.GetString(guids[index]);
+    public string? GetGlobalId(int index) => guids[index] is { } guid ? Encoding.UTF8.GetString(guid) : null;
 }
 
 /// <summary>Owns an IFC parser. Operations on one model are serialized; independent models may run concurrently.</summary>
@@ -502,7 +502,7 @@ public sealed partial class IfcModel : IIfcReader, IEntityBackend
     internal string EntityTypeName(ulong id) { lock (gate) { using var lease = new HandleLease(handle); return Native.Decode(Entity(id).TypeName); } }
     internal uint EntityTypeId(ulong id) { lock (gate) return Entity(id).TypeId; }
     internal uint EntityAttributeCount(ulong id) { lock (gate) return Entity(id).AttributeCount; }
-    internal string? EntityGlobalId(ulong id) { lock (gate) { using var lease = new HandleLease(handle); var row = Entity(id); return row.Guid.Length == 0 ? null : Native.Decode(row.Guid); } }
+    internal string? EntityGlobalId(ulong id) { lock (gate) { using var lease = new HandleLease(handle); var row = Entity(id); return row.Guid.Pointer == 0 ? null : Native.Decode(row.Guid); } }
     internal (uint TypeId, uint AttributeCount, string? TypeName, string? GlobalId) DescribeIdentity(ulong id)
     {
         lock (gate)
@@ -510,7 +510,7 @@ public sealed partial class IfcModel : IIfcReader, IEntityBackend
             using var lease = new HandleLease(handle);
             var row = Entity(id);
             return (row.TypeId, row.AttributeCount, row.TypeId == uint.MaxValue ? Native.Decode(row.TypeName) : null,
-                row.Guid.Length == 0 ? null : Native.Decode(row.Guid));
+                row.Guid.Pointer == 0 ? null : Native.Decode(row.Guid));
         }
     }
     internal unsafe bool IsA(ulong id, string typeName)

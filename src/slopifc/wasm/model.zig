@@ -43,6 +43,34 @@ noinline fn overlayBlocksBaseRead(overlay: *const EditOverlay) bool {
     return !overlay.baseReadable();
 }
 
+/// In a schema-neutral session every type is model-local. No generated
+/// attribute positions or subtype relationships apply to those IDs.
+const ReadSchema = struct {
+    bound: ?Schema,
+
+    pub fn entityCount(self: ReadSchema) u16 {
+        return if (self.bound) |schema| schema.entityCount() else 0;
+    }
+    pub fn entityIndex(self: ReadSchema, name: []const u8) ?u16 {
+        return (self.bound orelse return null).entityIndex(name);
+    }
+    pub fn entityName(self: ReadSchema, id: u16) []const u8 {
+        return self.bound.?.entityName(id);
+    }
+    pub fn isA(self: ReadSchema, id: u16, query: u16) bool {
+        return (self.bound orelse return id == query).isA(id, query);
+    }
+    pub fn attrIndex(self: ReadSchema, id: u16, name: []const u8) ?u16 {
+        return (self.bound orelse return null).attrIndex(id, name);
+    }
+    pub fn attrKind(self: ReadSchema, id: u16, name: []const u8) schema_metadata.AttributeKind {
+        return self.bound.?.attrKind(id, name);
+    }
+    pub fn hasGlobalId(self: ReadSchema, id: u16) bool {
+        return (self.bound orelse return false).hasGlobalId(id);
+    }
+};
+
 pub const Model = struct {
     // Immutable source; one cached projection, freed on close or mode switch.
     // Compact geometry and lossless serialization must preserve their distinct
@@ -54,7 +82,7 @@ pub const Model = struct {
     batch_cancel: std.atomic.Value(u32) = .init(0),
 
     file: LazyFile,
-    schema: Schema,
+    schema: ReadSchema,
     state: State = .open,
     source_byte_length: u32,
     /// A pristine clear advances storage without allocating an overlay.
@@ -228,7 +256,7 @@ pub const Model = struct {
     }
 
     pub fn editBase(self: *const Model) edit.Base {
-        return .{ .store = &self.file, .schema = self.schema, .lookup = .{ .context = self, .rowForId = editBaseRowForId } };
+        return .{ .store = &self.file, .schema = self.schema.bound.?, .lookup = .{ .context = self, .rowForId = editBaseRowForId } };
     }
     pub fn storageGeneration(self: *const Model) u64 {
         return if (self.overlay) |overlay| overlay.storage_generation else self.base_storage_generation;
@@ -413,8 +441,16 @@ const EntityValidation = union(enum) {
     status: i32,
 };
 
-/// Look up a live model and require it to be in one of `allowed`.
+/// Schema-dependent operations, including preparation and editing, require
+/// an exact registry match. Raw entity reads and validation can run without it.
 pub fn requireModel(handle: u32, comptime allowed: []const State) ModelValidation {
+    const result = requireRawModel(handle, allowed);
+    if (result == .model and result.model.schema.bound == null)
+        return .{ .status = fail(.parse, "unsupported IFC schema \"{s}\"", .{result.model.file.schema()}) };
+    return result;
+}
+
+pub fn requireRawModel(handle: u32, comptime allowed: []const State) ModelValidation {
     const model = resolve(handle) orelse {
         return .{ .status = fail(.invalid_handle, "unknown model handle {d}", .{handle}) };
     };
@@ -452,7 +488,7 @@ pub inline fn requireReadModel(handle: u32, comptime allowed: []const State) Mod
 /// Dispatch after shared handle/state validation. An overlay handler completes
 /// the call and returns its status; the base arm keeps the existing view union.
 pub inline fn requireDispatchedReadModel(handle: u32, comptime allowed: []const State, comptime overlay_read: anytype, args: anytype) ModelValidation {
-    const model = switch (requireModel(handle, allowed)) {
+    const model = switch (requireRawModel(handle, allowed)) {
         .status => |status| return .{ .status = status },
         .model => |value| value,
     };
@@ -461,7 +497,7 @@ pub inline fn requireDispatchedReadModel(handle: u32, comptime allowed: []const 
 }
 
 pub inline fn requireDispatchedEntity(handle: u32, entity_index: u32, comptime allowed: []const State, comptime overlay_read: anytype, args: anytype) EntityValidation {
-    const model = switch (requireModel(handle, allowed)) {
+    const model = switch (requireRawModel(handle, allowed)) {
         .status => |status| return .{ .status = status },
         .model => |value| value,
     };
@@ -542,7 +578,7 @@ pub fn allocateTextBuffer(model: *Model) !void {
     // buffer, so its lower bound must track the generated schema.
     model.text_buf = try abi_allocator.alloc(
         u8,
-        @max(model.file.longestDecodeSpan(), model.schema.maxEntityNameLen()),
+        @max(model.file.longestDecodeSpan(), if (model.schema.bound) |schema| schema.maxEntityNameLen() else 0),
     );
 }
 

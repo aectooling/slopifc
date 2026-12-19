@@ -1495,9 +1495,11 @@ def _decode_json_value(model: "EditableFile", node):
         value = node["value"]
         return value[1:-1] if len(value) >= 2 and value[0] == "." and value[-1] == "." else value
     if kind == "reference":
-        # Like the eager reader, a reference to a missing row raises KeyError.
         ref = int(node["value"])
-        return model.by_id(ref) if ref else None
+        try:
+            return model.by_id(ref) if ref else None
+        except KeyError:
+            return None
     if kind == "list":
         return [_decode_json_value(model, child) for child in node["values"]]
     if kind == "typed":

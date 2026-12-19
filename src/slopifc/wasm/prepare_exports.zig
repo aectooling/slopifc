@@ -400,11 +400,11 @@ pub export fn slopifc_wasm_semantic_index_descriptor(handle: u32, out_ptr: *alig
 fn rebuildSemanticIndex(model: *Model, tolerant: bool) i32 {
     var diagnostic: semantic.BuildDiagnostic = .{};
     const result = if (model.overlay != null)
-        SemanticRelationIndex.initSource(abi_allocator, model.schema, .{ .overlay = model.semanticSource() }, .{ .skip_omitted_subjects = tolerant }, &diagnostic)
+        SemanticRelationIndex.initSource(abi_allocator, model.schema.bound.?, .{ .overlay = model.semanticSource() }, .{ .skip_omitted_subjects = tolerant }, &diagnostic)
     else
         SemanticRelationIndex.initWithOptionsAndDiagnostic(
             abi_allocator,
-            model.schema,
+            model.schema.bound.?,
             model.recordStore(),
             .{
                 .context = model,
