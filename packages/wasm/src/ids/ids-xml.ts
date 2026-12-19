@@ -65,7 +65,7 @@ export function compileIds(xml: string): Uint8Array {
     states: State[] = [],
     facets: number[][] = [],
     specs: number[][] = []
-  function matcher(element?: XmlElement): number {
+  function matcher(element?: XmlElement, integerValue = false): number {
     if (!element) return 0
     if (matchers.length >= 65536) invalid()
     const start = matchers.length
@@ -74,7 +74,9 @@ export function compileIds(xml: string): Uint8Array {
     const node = nodes[0]!
     if (localName(node.name) === 'simpleValue') {
       if (children(node).length) invalid()
-      matchers.push([1, intern(node.children.join('')), 0, 0])
+      const value = node.children.join('')
+      if (integerValue && !/^[+-]?[0-9]+$/.test(value)) invalid()
+      matchers.push([1, intern(value), 0, 0])
     } else if (localName(node.name) === 'restriction') {
       const clauses = children(node).sort(
         (a, b) => Number(localName(b.name) === 'enumeration') - Number(localName(a.name) === 'enumeration')
@@ -84,6 +86,7 @@ export function compileIds(xml: string): Uint8Array {
       for (const c of clauses) {
         const value = c.attributes.value ?? invalid(),
           name = localName(c.name)
+        if (integerValue && name === 'enumeration' && !/^[+-]?[0-9]+$/.test(value)) invalid()
         let op = ops.indexOf(name),
           arg = 0,
           count = 0
@@ -129,7 +132,9 @@ export function compileIds(xml: string): Uint8Array {
       if (kind === 2 && (!child(source, 'propertySet') || !child(source, 'baseName'))) invalid()
       if (children(source).some((n) => n.namespace !== root.namespace || !fields[kind]!.includes(localName(n.name))))
         invalid()
-      const args = fields[kind]!.map((key) => matcher(child(source, key)))
+      const integerValue =
+        kind === 2 && ['INTEGER', 'IFCINTEGER', 'IFCPOSITIVEINTEGER'].includes((facet.attributes.dataType ?? '').toUpperCase())
+      const args = fields[kind]!.map((key) => matcher(child(source, key), integerValue && key === 'value'))
       while (args.length < 3) args.push(0)
       const extra =
         kind === 5 ? relations.indexOf(facet.attributes.relation ?? '') : intern(facet.attributes.dataType ?? '')

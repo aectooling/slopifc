@@ -246,7 +246,7 @@ def compile_ids(xml: str) -> bytes:
 
     intern("")
 
-    def matcher(element):
+    def matcher(element, integer=False):
         if element is None:
             return 0
         if len(matchers) >= 65536:
@@ -254,12 +254,20 @@ def compile_ids(xml: str) -> bytes:
         (node,) = element
         start = len(matchers)
         if node.tag == "simpleValue" and not len(node):
+            if integer and not re.fullmatch(r"[+-]?[0-9]+", node.text or ""):
+                raise ValueError("invalid IDS integer literal")
             matchers.append([1, intern(node.text or ""), 0, 0])
         elif node.tag == "restriction" and len(node):
             if len(matchers) + len(node) > 65536:
                 raise ValueError("too many IDS matchers")
             for clause in sorted(node, key=lambda c: c.tag != "enumeration"):
                 value = clause.attrib["value"]
+                if (
+                    integer
+                    and clause.tag == "enumeration"
+                    and not re.fullmatch(r"[+-]?[0-9]+", value)
+                ):
+                    raise ValueError("invalid IDS integer literal")
                 count = 0
                 if clause.tag == "pattern":
                     fast = re.fullmatch(r"(\.\*)?([A-Za-z0-9 _-]+)(\.\*)?", value)
@@ -308,7 +316,15 @@ def compile_ids(xml: str) -> bytes:
                 {node.tag for node in source}
             ) != len(source):
                 raise ValueError("unexpected facet parameter")
-            args = [matcher(source.find(field)) for field in _FIELDS[kind]]
+            integer = kind == 2 and facet.get("dataType", "").upper() in (
+                "INTEGER",
+                "IFCINTEGER",
+                "IFCPOSITIVEINTEGER",
+            )
+            args = [
+                matcher(source.find(field), integer and field == "value")
+                for field in _FIELDS[kind]
+            ]
             extra = (
                 _RELATIONS.index(facet.get("relation", ""))
                 if kind == 5

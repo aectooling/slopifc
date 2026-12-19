@@ -22,7 +22,7 @@ pub fn Engine(comptime support: type) type {
         // failed matcher and its evidence together, including on cache hits.
         const Classification = struct { result: Result, matcher: u32, actual: ?[]const u8 };
         pub const Options = struct { max_failures: u32 = 10000, work_budget: u64 = std.math.maxInt(u64), memory_limit: u64 = 64 * 1024 * 1024, control: Control = .{} };
-        const Value = struct { text: []const u8, number: ?f64 = null, insensitive: bool = false, boolean: bool = false };
+        const Value = struct { text: []const u8, number: ?f64 = null, integer: ?i64 = null, insensitive: bool = false, boolean: bool = false };
         const Field = struct { set: []const u8, name: []const u8, row: Row, attribute: ?u16 = null };
         const Context = struct {
             a: std.mem.Allocator,
@@ -68,23 +68,53 @@ pub fn Engine(comptime support: type) type {
                 c.work += n;
                 if (before == 0 or before >> 8 != c.work >> 8) try c.opt.control.check(.walk, 0);
             }
+            fn integerType(dt: []const u8) bool {
+                return ci(dt, "INTEGER") or ci(dt, "IFCINTEGER") or ci(dt, "IFCPOSITIVEINTEGER");
+            }
+            fn simple(c: *Context, index: u32) ?[]const u8 {
+                const m = c.p.matchers[index];
+                return if (m[0] == @backingInt(ir.Op.simple) and m[3] == 0) c.p.string(m[1]) else null;
+            }
+            fn integerValueIndex(c: *Context, entity_type: ?u16, f: ir.Facet) ?u32 {
+                if (f[0] == @backingInt(ir.Kind.property) and integerType(c.p.string(f[5]))) return f[4];
+                if (f[0] != @backingInt(ir.Kind.attribute)) return null;
+                const t = entity_type orelse return null;
+                const schema = c.b.schema();
+                const ix = schema.attrIndex(t, c.simple(f[2]) orelse return null) orelse return null;
+                return if (schema.attributeKindAt(t, ix) == .integer) f[3] else null;
+            }
             fn match(c: *Context, index: u32, v: Value) !bool {
                 if (index == 0) return true;
                 var i = index;
-                var choices = false;
-                var chosen = false;
+                var enumeration: ?bool = null;
+                var pattern: ?bool = null;
                 while (true) : (i += 1) {
                     try c.charge(1);
                     const m = c.p.matchers[i];
                     const op: ir.Op = @fromBackingInt(@intCast(m[0]));
+                    // The compilers place the complete enumeration group first.
+                    if (op != .enumeration and enumeration == false) return false;
+                    if (pattern == true and switch (op) {
+                        .prefix, .suffix, .contains, .pattern => true,
+                        else => false,
+                    }) {
+                        if (m[3] == 0) return true;
+                        continue;
+                    }
                     const s = if (op == .pattern) "" else c.p.string(m[1]);
-                    if (op != .enumeration and choices and !chosen) return false;
                     const ok = switch (op) {
                         .any => true,
                         .simple, .enumeration => blk: {
+                            if (v.integer) |x| {
+                                const y = support.tokenizer.parseI64Decimal(s) orelse break :blk false;
+                                break :blk x == y;
+                            }
                             if (v.number) |x| {
                                 const y = support.tokenizer.parseFiniteF64(s) orelse break :blk false;
-                                break :blk @abs(x - y) <= 0.000001 * @max(1, @abs(x), @abs(y));
+                                // Inclusive IDS bounds are relative to the requested value.
+                                // Round the tolerance outward to retain decimal endpoints.
+                                const tolerance = std.math.nextAfter(f64, 1e-6 * @abs(y) + 1e-6, std.math.inf(f64));
+                                break :blk x >= y - tolerance and x <= y + tolerance;
                             }
                             if (v.boolean) break :blk if (ci(v.text, "T")) eq(u8, s, "true") or eq(u8, s, "1") else eq(u8, s, "false") or eq(u8, s, "0");
                             break :blk if (v.insensitive) ci(v.text, s) else eq(u8, v.text, s);
@@ -118,11 +148,12 @@ pub fn Engine(comptime support: type) type {
                         },
                         .unsupported_pattern => return error.UnsupportedPattern,
                     };
-                    if (op == .enumeration) {
-                        choices = true;
-                        chosen = chosen or ok;
-                    } else if (!ok) return false;
-                    if (m[3] == 0) return !choices or chosen;
+                    switch (op) {
+                        .enumeration => enumeration = (enumeration orelse false) or ok,
+                        .prefix, .suffix, .contains, .pattern => pattern = (pattern orelse false) or ok,
+                        else => if (!ok) return false,
+                    }
+                    if (m[3] == 0) return (enumeration orelse true) and (pattern orelse true);
                 }
             }
             fn val(c: *Context, row: Row, index: u32) ?lazy.Value {
@@ -171,7 +202,16 @@ pub fn Engine(comptime support: type) type {
                     .real => v.real,
                     else => null,
                 };
-                return if (try c.match(idx, .{ .text = t, .number = if (num) |x| x * unit.scale + unit.offset else null, .insensitive = v.kind == .enum_, .boolean = ci(dt, "IFCBOOLEAN") or ci(dt, "IFCLOGICAL") and !ci(t, "U") })) .match else .mismatch;
+                // A measure may use an integer STEP token and still need unit conversion.
+                const integer = integerType(dt);
+                if (integer and v.kind != .integer) return .mismatch;
+                return if (try c.match(idx, .{
+                    .text = t,
+                    .number = if (num) |x| x * unit.scale + unit.offset else null,
+                    .integer = if (integer) v.integer else null,
+                    .insensitive = v.kind == .enum_,
+                    .boolean = ci(dt, "IFCBOOLEAN") or ci(dt, "IFCLOGICAL") and !ci(t, "U"),
+                })) .match else .mismatch;
             }
             // IFC2X3 has type products whose corresponding occurrence class
             // did not yet exist. A generic occurrence can carry that exact
@@ -505,14 +545,27 @@ pub fn Engine(comptime support: type) type {
                 const masks = try c.a.alloc(u64, c.b.schema().entityCount());
                 @memset(masks, 0);
                 var roles = std.EnumSet(routing.Role).empty;
-                for (c.p.specs, 0..) |s, i| {
+                specs: for (c.p.specs, 0..) |s, i| {
                     const summary = &c.r.specs[i];
-                    if (summary.status == .skipped) continue;
-                    for ([2][]align(1) const ir.Facet{ c.p.facets[s[5]..][0..s[6]], c.p.facets[s[7]..][0..s[8]] }) |fs| for (fs) |f| {
+                    const app_facets = c.p.facets[s[5]..][0..s[6]];
+                    const entity_type = for (app_facets) |f| {
+                        if (f[0] == @backingInt(ir.Kind.entity)) break c.b.schema().entityIndex(c.simple(f[2]) orelse continue);
+                    } else null;
+                    for ([2][]align(1) const ir.Facet{ app_facets, c.p.facets[s[7]..][0..s[8]] }) |fs| for (fs) |f| {
+                        // Typed literals must be valid even on a prohibited facet
+                        // or a specification with no applicable rows.
+                        const integer_index = c.integerValueIndex(entity_type, f);
                         for (f[2..5]) |start| {
                             var m = start;
                             while (true) : (m += 1) {
                                 try c.charge(1);
+                                const matcher = c.p.matchers[m];
+                                if (integer_index == start and (matcher[0] == @backingInt(ir.Op.simple) or matcher[0] == @backingInt(ir.Op.enumeration)) and
+                                    support.tokenizer.parseI64Decimal(c.p.string(matcher[1])) == null)
+                                {
+                                    summary.status = .fail;
+                                    continue :specs;
+                                }
                                 if (c.p.matchers[m][0] == 14) summary.status = .unsupported_pattern;
                                 if (c.p.matchers[m][3] == 0) break;
                             }
@@ -677,12 +730,8 @@ pub fn Engine(comptime support: type) type {
             var arena = std.heap.ArenaAllocator.init(counter.interface());
             defer arena.deinit();
             var report: Report = .{ .count = p.specs.len };
-            const schema: u32 = switch (b.schema()) {
-                .ifc2x3 => 1,
-                .ifc4 => 2,
-                .ifc4x3_add2 => 4,
-            };
-            for (p.specs, 0..) |s, i| report.specs[i] = .{ .specId = p.string(s[0]), .name = p.string(s[1]), .status = if (s[2] & schema == 0) .skipped else .pass, .minOccurs = s[3], .maxOccurs = s[4] };
+            // ifcVersion is metadata. Applicability facets select the model rows.
+            for (p.specs, 0..) |s, i| report.specs[i] = .{ .specId = p.string(s[0]), .name = p.string(s[1]), .minOccurs = s[3], .maxOccurs = s[4] };
             var c: Context = .{ .a = arena.allocator(), .b = b, .p = p, .r = &report, .opt = opt };
             c.run() catch |err| return report.json(a, b, switch (err) {
                 error.WorkLimit => .work_budget,

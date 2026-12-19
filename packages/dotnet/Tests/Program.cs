@@ -434,6 +434,12 @@ using (var idsModel = IfcEditModel.Open(idsModelPath))
     var passed = idsModel.EvaluateIds(idsXml);
     Check(passed.Passed && passed.Specifications.Count == 1 && passed.Specifications[0].Passed &&
         passed.Specifications[0].PassedCount == 1 && passed.Failures.Count == 0, $"IDS passes: {passed.RawJson}");
+    var alternate = idsXml.Replace("IFC2X3 IFC4 IFC4X3_ADD2", "IFC2X3")
+        .Replace("<xs:pattern", "<xs:pattern value=\"Door.*\"/><xs:pattern");
+    Check(idsModel.EvaluateIds(alternate).Specifications.Single().Passed, "IDS version metadata and pattern alternatives");
+    var integerXml = idsXml.Replace("IFCLENGTHMEASURE", "IFCINTEGER").Replace("<property ", "<property cardinality=\"prohibited\" ");
+    Throws<ArgumentException>(() => IfcIdsProgram.Compile(integerXml.Replace("3.2", "42.0")));
+    IfcIdsProgram.Compile(integerXml.Replace("3.2", "+42"));
     var failed = idsModel.EvaluateIds(idsXml.Replace("3.2", "3200").Replace("Concrete", "Timber"), new IfcIdsOptions { MaxFailures = 1 });
     var spec = failed.Specifications[0];
     Check(!failed.Passed && failed.TotalFailures == 2 && failed.Truncated && failed.Failures.Single().ExpressId == 1 &&

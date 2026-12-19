@@ -236,7 +236,7 @@ pub fn tessellateExtrude(
         const sweep = [4]f64{ direction[0], direction[1], direction[2], depth };
         const points = std.mem.sliceAsBytes(base_loop);
         const hash = std.hash.Wyhash.hash(std.hash.Wyhash.hash(0, std.mem.asBytes(&sweep)), points);
-        const slot = &cache.slots[hash % cache.slots.len];
+        const slot = &cache.slots[@intCast(hash % cache.slots.len)];
         if (slot.load(.acquire)) |entry| {
             if (std.mem.eql(u8, points, std.mem.sliceAsBytes(entry.loop)) and
                 std.mem.eql(u8, std.mem.asBytes(&sweep), std.mem.asBytes(&entry.sweep)))

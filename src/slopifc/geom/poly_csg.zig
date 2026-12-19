@@ -549,8 +549,8 @@ noinline fn straightBoundary(a: A, file: *File, curve: Entity) ![]V {
     const ring = outline.items;
     if (ring.len < 4 or !std.meta.eql(ring[0], ring[ring.len - 1])) return error.InvalidBoolean;
     const unique = ring[0 .. ring.len - 1];
-    var work: usize = @import("bridge_holes.zig").max_work;
-    try @import("bridge_holes.zig").validateSimple(1e-12, unique, false, &work);
+    var work: usize = geom.bridge_holes.max_work;
+    try geom.bridge_holes.validateSimple(1e-12, unique, false, &work);
     const pts = try @call(.never_inline, A.alloc, .{ a, V, unique.len });
     for (unique, pts) |xy, *pt| pt.* = .{ xy[0], xy[1], 0 };
     return pts;

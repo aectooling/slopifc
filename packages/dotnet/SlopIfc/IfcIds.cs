@@ -24,7 +24,7 @@ public sealed record IfcIdsFailure(ulong ExpressId, string? GlobalId, string Ent
     string SpecificationId, int FacetIndex, string FacetKind, string Cardinality, string Expected, string? Actual);
 
 /// <summary>The outcome of one specification. <see cref="Status"/> is <c>pass</c>, <c>fail</c>,
-/// <c>indeterminate</c>, <c>unsupported_pattern</c> or <c>skipped</c> (another IFC version).</summary>
+/// <c>indeterminate</c> or <c>unsupported_pattern</c>. The IFC version is informational.</summary>
 public sealed record IfcIdsSpecification(string Id, string Name, string Status, uint ApplicableCount, uint PassedCount,
     uint FailedCount, uint UnsupportedCount, uint MinOccurs, uint MaxOccurs)
 {
@@ -174,6 +174,7 @@ internal static partial class IdsCompiler
 
     [GeneratedRegex("<!DOCTYPE|<!ENTITY", RegexOptions.IgnoreCase)] private static partial Regex Forbidden();
     [GeneratedRegex(@"^(\.\*)?([A-Za-z0-9 _-]+)(\.\*)?\z")] private static partial Regex FastPattern();
+    [GeneratedRegex(@"\A[+-]?[0-9]+\z")] private static partial Regex IntegerLiteral();
 
     private static Exception Invalid(string message) => new FormatException(message);
 
@@ -217,7 +218,7 @@ internal static partial class IdsCompiler
         static XElement? Find(XElement? parent, string name) => parent?.Elements().FirstOrDefault(e => e.Name.LocalName == name);
         static string Tag(XElement element) => element.Name.LocalName;
 
-        uint Matcher(XElement? element)
+        uint Matcher(XElement? element, bool integerValue)
         {
             if (element is null) return 0;
             if (matchers.Count >= 65536) throw Invalid("too many IDS matchers");
@@ -227,7 +228,10 @@ internal static partial class IdsCompiler
             var start = (uint)matchers.Count;
             var clauses = node.Elements().ToArray();
             if (Tag(node) == "simpleValue" && clauses.Length == 0)
+            {
+                if (integerValue && !IntegerLiteral().IsMatch(node.Value)) throw Invalid("invalid IDS integer literal");
                 matchers.Add([1, Intern(node.Value), 0, 0]);
+            }
             else if (Tag(node) == "restriction" && clauses.Length != 0)
             {
                 if (matchers.Count + clauses.Length > 65536) throw Invalid("too many IDS matchers");
@@ -235,6 +239,8 @@ internal static partial class IdsCompiler
                 foreach (var clause in clauses.OrderBy(c => Tag(c) != "enumeration"))
                 {
                     var value = clause.Attribute("value")?.Value ?? throw Invalid("missing restriction value");
+                    if (integerValue && Tag(clause) == "enumeration" && !IntegerLiteral().IsMatch(value))
+                        throw Invalid("invalid IDS integer literal");
                     uint op, arg, count = 0;
                     if (Tag(clause) == "pattern")
                     {
@@ -284,7 +290,9 @@ internal static partial class IdsCompiler
                 var parameters = source.Elements().Select(Tag).ToArray();
                 if (parameters.Any(tag => !Fields[kind].Contains(tag)) || parameters.Distinct().Count() != parameters.Length)
                     throw Invalid("unexpected facet parameter");
-                var args = Fields[kind].Select(field => Matcher(Find(source, field))).ToArray();
+                var integerValue = kind == 2 && facet.Attribute("dataType")?.Value.ToUpperInvariant()
+                    is "INTEGER" or "IFCINTEGER" or "IFCPOSITIVEINTEGER";
+                var args = Fields[kind].Select(field => Matcher(Find(source, field), integerValue && field == "value")).ToArray();
                 uint extra;
                 if (kind == 5)
                 {

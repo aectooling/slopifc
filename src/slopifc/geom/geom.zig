@@ -3687,6 +3687,7 @@ fn mapBodyItemMeshWithBooleans(
 }
 
 pub const PolyContext = struct {
+    pub const bridge_holes = @import("bridge_holes.zig");
     pub const step_fixture = @import("../testing/step_fixture.zig");
     pub const step_parser = @import("../parser/parser.zig");
     pub const profiles = @import("../analytic/profiles.zig");
