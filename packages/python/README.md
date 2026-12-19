@@ -131,28 +131,23 @@ allocate new NumPy metadata arrays.
 
 Strict render preparation can accept bounded final placement quantization above the declared precision `P` (up to the 0.1 mm positional allowance when `P` is smaller); see the [render precision contract](../../docs/geometry-diagnostics.md#render-precision-contract) for route-specific source guarantees and thin-feature/shading trade-offs.
 
-For physical curve sampling, pass
-`slopifc.GeometryOptions(curve_quality=slopifc.CurveQuality(0.001))` to full or
-batch preparation. The chord error is in metres; optional `max_angle_radians`
-and `max_segments` default to 0.1 and 4096. A cap never weakens the requested
-sampling: by default the capped product is omitted (`resource_limit` in a
-best-effort report), and `diagnostics="strict"` raises. This controls curve samples, not final-mesh distance after
-cleanup and float32 conversion. Omit quality to keep legacy sampling. See the
-[shared quality contract](../../docs/native-geometry.md#optional-curve-sampling-in-the-zig-core).
-
-For lighter interactive previews of curve-heavy models, use the adaptive preset.
+Python snapshots and batch iterators now use `CurveQuality.adaptive()` by
+default. The sampler limits chord error to 0.5 mm and angular steps to
+0.35 radians. Small curves can use fewer segments and broad curves may
+need more. Mesh vertices, indices and triangle counts can change.
 
 ```python
-options = slopifc.GeometryOptions(curve_quality=slopifc.CurveQuality.adaptive())
-geometry = model.prepare_geometry(options, workers=8)
+geometry = model.prepare_geometry(workers=8)
+legacy = model.prepare_geometry(slopifc.GeometryOptions(curve_quality=None))
 ```
 
-The sampler takes fewer steps on small radii and more on broad curves when
-needed to meet the chord tolerance. You can also combine custom
-`CurveQuality` values with workers and implicit instancing.
-The preset uses a 0.5 mm chord error and a 0.35 radian angle limit. Opening cuts
-remain enabled. Check coverage and accuracy on your models before using
-preview meshes for quantities or export.
+For custom tolerances, pass `GeometryOptions(curve_quality=CurveQuality(0.001))`.
+The constructor takes a chord error in metres and defaults to a 0.1 radian
+angle limit and 4096 segments. Physical sampling requires unambiguous length
+units. If the segment cap prevents sampling, best effort omits the product
+and reports `resource_limit`. Strict mode raises. The tolerance applies to
+curve samples before cleanup and float32 conversion. See the
+[shared quality contract](../../docs/native-geometry.md#optional-curve-sampling-in-the-zig-core).
 
 `model.iter_geometry(batches=slopifc.GeometryBatchOptions(...))` prepares owned
 snapshots in batches with explicit native byte budgets. Use the iterator as a

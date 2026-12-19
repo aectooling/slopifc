@@ -80,8 +80,8 @@ def _decode_geometry_report(data: bytes) -> GeometryReport:
 class CurveQuality:
     """Physical curve sampling, not a certified final-mesh distance bound.
 
-    Segment caps fail rather than weaken sampling. Omit quality entirely for
-    legacy sampling; one immutable value applies to a batch iterator's cache.
+    Segment caps fail rather than weaken sampling. One immutable value
+    applies to a batch iterator's cache.
     """
 
     chord_error_metres: float
@@ -120,6 +120,8 @@ class _CurveQuality(ctypes.Structure):
 class GeometryOptions:
     """Building meshes in metres, with opening subtraction, normals and bounds.
 
+    Adaptive sampling defaults to 0.5 mm chord error and 0.35 radians.
+    Set curve_quality=None for legacy fixed-angle sampling.
     Enable analytical and/or void scopes to include those products too.
     Coordinate rebasing subtracts the model bounds' centre from placements;
     ``world_from_model`` restores that translation, in metres.
@@ -137,7 +139,7 @@ class GeometryOptions:
     include_subtypes: bool = True
     diagnostics: Literal["off", "best_effort", "strict"] = "off"
     diagnostic_capacity: int = 0
-    curve_quality: CurveQuality | None = None
+    curve_quality: CurveQuality | None = CurveQuality.adaptive()
 
     def _flags(self) -> int:
         if self.curve_quality is not None and not isinstance(self.curve_quality, CurveQuality):

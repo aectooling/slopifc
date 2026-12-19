@@ -205,3 +205,12 @@ sampling policies and exact mesh equality between worker counts within
 each policy. It warms each case once, rotates timed calls and reports
 medians. Triangle counts include each occurrence. Bytes count returned
 vertex and index buffers once per upload.
+
+Pass paths relative to the samples directory after the repeat count to
+test other files. Use `--rebase` to center coordinates for both policies.
+For exploratory runs, `--explore` records coverage differences and
+`matches_serial` in the output instead of aborting on a mismatch.
+
+```powershell
+uv run --no-project --python 3.12 --with numpy python bench/python/adaptive_geometry.py --explore $samples 3 2026_BIMprojects/model_1_arc.ifc 2026_BIMprojects/model_6_arc.ifc
+```

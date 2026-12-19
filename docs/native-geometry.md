@@ -164,7 +164,9 @@ cancellation and batch memory budgets keep their existing contracts.
 Python uses `GeometryOptions(curve_quality=CurveQuality(0.001))`; .NET uses
 `new GeometryOptions { CurveQuality = new CurveQualityOptions {
 ChordErrorMetres = 0.001 } }`. These work for both full and batch preparation.
-Omitted quality keeps the existing binding calls and legacy sampling.
+Python defaults to `CurveQuality.adaptive()` for full and batch preparation
+(0.5 mm chord error, 0.35 radians). Pass `GeometryOptions(curve_quality=None)`
+for legacy sampling. The .NET default and null native descriptor retain legacy sampling.
 
 ## Descriptor layout and arrays
 

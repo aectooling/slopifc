@@ -232,14 +232,22 @@ END-ISO-10303-21;
     quality = slopifc.CurveQuality.adaptive()
     options = slopifc.GeometryOptions(curve_quality=quality)
     with slopifc.open_bytes(data.encode()) as f:
-        legacy = f.prepare_geometry()
-        serial = f.prepare_geometry(options)
-        parallel = f.prepare_geometry(options, workers=2, implicit_instancing=True)
-        again = f.prepare_geometry()
+        assert slopifc.GeometryOptions().curve_quality == quality
+        legacy_options = slopifc.GeometryOptions(curve_quality=None)
+        legacy = f.prepare_geometry(legacy_options)
+        serial = f.prepare_geometry()
+        parallel = f.prepare_geometry(workers=2, implicit_instancing=True)
+        again = f.prepare_geometry(legacy_options, workers=2)
+        explicit = f.prepare_geometry(options)
+        with f.iter_geometry() as batches:
+            batch_counts = [len(batch.instance_mesh(i).triangles)
+                            for batch in batches for i in range(len(batch.instances))]
+        assert batch_counts == [len(serial.instance_mesh(i).triangles) for i in range(2)]
     for g in (legacy, serial, parallel, again):
         assert len(g.instances) == 2
     for i, radius in enumerate((0.05, 2.0)):
         mesh = parallel.instance_mesh(i)
+        np.testing.assert_array_equal(mesh.vertices, explicit.instance_mesh(i).vertices)
         np.testing.assert_array_equal(mesh.vertices, serial.instance_mesh(i).vertices)
         np.testing.assert_array_equal(mesh.triangles, serial.instance_mesh(i).triangles)
         np.testing.assert_array_equal(legacy.instance_mesh(i).vertices, again.instance_mesh(i).vertices)
