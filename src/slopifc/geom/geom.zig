@@ -436,7 +436,7 @@ fn tessellateCompatibleHostVoidsMeasured(
 
     var openings: std.ArrayListUnmanaged(EntityInstance) = .empty;
     defer openings.deinit(alloc);
-    try void_graph_mod.openingsForHostIndexed(alloc, openings_index, host.id, &openings);
+    const direct_count = try void_graph_mod.openingsForHostIndexed(alloc, openings_index, host.id, &openings);
     if (openings.items.len == 0) return null;
 
     var holes: std.ArrayListUnmanaged([]const taxonomy_mod.Point3) = .empty;
@@ -445,8 +445,8 @@ fn tessellateCompatibleHostVoidsMeasured(
         holes.deinit(alloc);
     }
     try holes.appendSlice(alloc, existing_holes);
-    for (openings.items) |opening| {
-        if (openingComponents(file, opening) != null) return null;
+    for (openings.items, 0..) |opening, i| {
+        if (openingComponents(file, opening) != null or openingBrep(file, opening) != null) return null;
         const node = mapping_mod.mapProductExtrudeWithQuality(file, alloc, opening, issues, quality) catch |err| {
             try errors.propagateResource(err);
             return null;
@@ -455,10 +455,12 @@ fn tessellateCompatibleHostVoidsMeasured(
         if (n != .extrude) return null;
         const opening_ex = try transformExtrude(alloc, n.extrude, world_to_host);
         defer alloc.free(opening_ex.base_loop);
-        // Disjoint swept bounds prove a model relationship error, without
-        // changing retry selection, cuts or strict acceptance. Keep this only
-        // as evidence until an existing fallback site reports a coverage loss.
-        if (issues) |observed| if (observed.opening_no_intersection_id == 0 and extrudeBoundsDisjoint(host_ex, opening_ex, tolerance)) {
+        // An assembly opening can belong entirely to another part. Skip it
+        // before testing sweep compatibility or adding an outlying hole.
+        // For direct relationships retain the evidence for fallback reports.
+        if (i >= direct_count) {
+            if (extrudeBoundsDisjoint(host_ex, opening_ex, tolerance)) continue;
+        } else if (issues) |observed| if (observed.opening_no_intersection_id == 0 and extrudeBoundsDisjoint(host_ex, opening_ex, tolerance)) {
             observed.opening_no_intersection_id = opening.id;
         };
         if (opening_ex.base_loop.len < 3) return null;
@@ -544,10 +546,7 @@ const OpeningSubtraction = struct {
     incomplete: bool = false,
 };
 
-fn firstOpeningId(index: *const void_graph_mod.OpeningsIndex, host_id: u64) u64 {
-    const openings = index.get(host_id) orelse return 0;
-    return if (openings.items.len != 0) openings.items[0].id else 0;
-}
+const firstOpeningId = void_graph_mod.firstOpeningId;
 
 /// Probe without publishing diagnostics. Rejected layouts are mapped by the
 /// ordinary subtractor, which owns all fallback and error reporting.
@@ -591,20 +590,118 @@ fn joinOpposed(alloc: std.mem.Allocator, a: taxonomy_mod.Extrude, b: taxonomy_mo
     return null;
 }
 
-// A single opening may have several direct sweeps, e.g. a stepped door.
-fn openingComponents(file: *const IfcFile, opening: EntityInstance) ?[]const @import("../parser/entity_instance.zig").Argument {
+// Resolve direct Body items without counting an auxiliary Box as a cutter.
+fn openingBody(file: *const IfcFile, opening: EntityInstance) ?[]const entity_mod.Argument {
     const pds = file.refAt(opening, 6) orelse return null;
     const reps = pds.listAt(2) orelse return null;
-    if (reps.len != 1) return null;
-    const rep = file.byId(reps[0].value.asRef() orelse return null) orelse return null;
-    if (!rep.isType("IFCSHAPEREPRESENTATION") or !std.ascii.eqlIgnoreCase(rep.stringAt(1) orelse return null, "Body")) return null;
-    const members = rep.listAt(3) orelse return null;
+    var body: ?[]const entity_mod.Argument = null;
+    for (reps) |ref| {
+        const rep = file.byId(ref.value.asRef() orelse return null) orelse return null;
+        if (!std.ascii.eqlIgnoreCase(rep.stringAt(1) orelse continue, "Body")) continue;
+        if (body != null or !rep.isType("IFCSHAPEREPRESENTATION")) return null;
+        body = rep.listAt(3) orelse return null;
+    }
+    return body;
+}
+
+fn openingBrep(file: *const IfcFile, opening: EntityInstance) ?EntityInstance {
+    const members = openingBody(file, opening) orelse return null;
+    if (members.len != 1) return null;
+    const item = file.byId(members[0].value.asRef() orelse return null) orelse return null;
+    return if (item.isType("IFCFACETEDBREP")) item else null;
+}
+
+// A single opening may have several direct sweeps, e.g. a stepped door.
+fn openingComponents(file: *const IfcFile, opening: EntityInstance) ?[]const entity_mod.Argument {
+    const members = openingBody(file, opening) orelse return null;
     if (members.len < 2) return null;
     for (members) |member| {
         const item = file.byId(member.value.asRef() orelse return null) orelse return null;
         if (!item.isType("IFCEXTRUDEDAREASOLID")) return null;
     }
     return members;
+}
+
+fn openingSolid(file: *const IfcFile, a: std.mem.Allocator, opening: EntityInstance, item: EntityInstance, world_to_host: mapping_mod.Mat4, budget: *poly.Budget) !poly.PolySolid {
+    const shell = file.refAt(item, 0) orelse return error.UnsupportedBooleanOperand;
+    if (!shell.isType("IFCCLOSEDSHELL")) return error.UnsupportedBooleanOperand;
+    var observed: diagnostics.Issues = .{};
+    const placement = mapping_mod.productPlacementReported(file, opening, &observed);
+    const local = mapping_mod.Mat4.mul(world_to_host, placement);
+    const faceted = (try mapping_mod.collectFacetedReported(file, a, item, local, &observed)) orelse return error.UnsupportedBooleanOperand;
+    if (observed.bits != 0) return error.UnsupportedBooleanOperand;
+    return poly.admit(a, budget, faceted);
+}
+
+const OpeningFailure = struct { detail: diagnostics.Detail, id: u64 };
+
+// Keep faceted cutters in f64 until the difference passes the closed-boundary
+// and storage checks. A malformed sibling cannot invalidate a valid opening.
+noinline fn cutBreps(file: *const IfcFile, a: std.mem.Allocator, openings: []const EntityInstance, direct_count: usize, mesh: Mesh, source: ?taxonomy_mod.Extrude, world_to_host: mapping_mod.Mat4, mesh_alloc: std.mem.Allocator, skipped: *?OpeningFailure) !Mesh {
+    var budget: poly.Budget = .{};
+    if (mesh.nt > poly.max_faces or mesh.nv > poly.max_faces * 3) return error.UnsupportedBooleanOperand;
+    const verts = try a.alloc(taxonomy_mod.Point3, mesh.nv);
+    for (verts, 0..) |*p, i| p.* = .{ mesh.verts[3 * i], mesh.verts[3 * i + 1], mesh.verts[3 * i + 2] };
+    const host = try poly.admit(a, &budget, .{ .verts = verts, .tris = std.mem.bytesAsSlice([3]u32, std.mem.sliceAsBytes(mesh.tris)) });
+    var cutters: std.ArrayList(poly.PolySolid) = .empty;
+    const bounds = poly.Box.of(host.verts);
+    var all_faceted = true;
+    for (openings, 0..) |opening, i| {
+        const item = openingBrep(file, opening) orelse {
+            all_faceted = false;
+            continue;
+        };
+        const cutter = openingSolid(file, a, opening, item, world_to_host, &budget) catch |err| {
+            try errors.propagateResource(err);
+            if (skipped.* == null) skipped.* = .{ .detail = .unsupported_opening, .id = item.id };
+            continue;
+        };
+        if (!bounds.overlapsVolume(poly.Box.of(cutter.verts))) {
+            if (i < direct_count and skipped.* == null) skipped.* = .{ .detail = .opening_no_intersection, .id = opening.id };
+            continue;
+        }
+        try cutters.append(a, cutter);
+    }
+    if (cutters.items.len == 0) return mesh.clone(mesh_alloc);
+    // Leave a mixed wall on the polygon path. Cutting the cell lattice again
+    // with a sweep can introduce slivers along the internal diagonals.
+    if (all_faceted) if (try @import("orthogonal_openings.zig").batch(a, host, cutters.items)) |batch| fast: {
+        const grid = batch.grid;
+        if (grid.tris.len == 0) return Mesh.empty(mesh_alloc);
+        poly.validate(a, &budget, grid) catch |err| {
+            try errors.propagateResource(err);
+            break :fast;
+        };
+        return subtractBreps(a, &budget, grid, batch.remaining, mesh_alloc) catch |err| {
+            try errors.propagateResource(err);
+            break :fast;
+        };
+    };
+    // Equivalent cuts can encounter different coincident diagonals. Retry
+    // once with the union of the cutters and alternate wall triangulation,
+    // sharing the same work and memory limits.
+    return subtractBreps(a, &budget, host, cutters.items, mesh_alloc) catch |err| {
+        if (err != error.BooleanOperationFailed) return err;
+        var alternate = host;
+        if (source) |ex| {
+            const base = try a.dupe(taxonomy_mod.Point3, ex.base_loop);
+            std.mem.reverse(taxonomy_mod.Point3, base);
+            alternate = try poly.admit(a, &budget, try poly.extrude(a, base, ex.dir, ex.depth));
+        } else if (cutters.items.len == 1) return err;
+        var combined = cutters.items[0];
+        for (cutters.items[1..]) |cutter| combined = try poly.combine(a, &budget, combined, cutter, .join);
+        return subtractBreps(a, &budget, alternate, &.{combined}, mesh_alloc);
+    };
+}
+
+fn subtractBreps(a: std.mem.Allocator, budget: *poly.Budget, host: poly.PolySolid, cutters: []const poly.PolySolid, mesh_alloc: std.mem.Allocator) !Mesh {
+    var solid = host;
+    for (cutters) |cutter| solid = try poly.combine(a, budget, solid, cutter, .subtract);
+    if (solid.tris.len == 0) return Mesh.empty(mesh_alloc);
+    var cut = (try buildMeshFromIndexedFaceted(mesh_alloc, solid, null)) orelse return error.BooleanOperationFailed;
+    errdefer cut.deinit();
+    if (!try poly.castPreservesBoundary(a, solid, cut) or !(meshSignedVolume6(cut) > 0)) return error.BooleanOperationFailed;
+    return cut;
 }
 
 /// Subtract host openings from an existing mesh. The caller retains ownership
@@ -623,13 +720,43 @@ fn subtractHostOpenings(
 ) error{ OutOfMemory, GeometryTooLarge, IncompleteGeometry }!OpeningSubtraction {
     var openings: std.ArrayListUnmanaged(EntityInstance) = .empty;
     defer openings.deinit(alloc);
-    try void_graph_mod.openingsForHostIndexed(alloc, openings_index, host.id, &openings);
+    const direct_count = try void_graph_mod.openingsForHostIndexed(alloc, openings_index, host.id, &openings);
     var result: OpeningSubtraction = .{ .incomplete = openings.items.len == 0 and openings_index.contains(host.id) };
-    if (try tryThroughBoxes(source, file, alloc, mesh.*, openings.items, world_to_host, mesh_alloc, quality)) |cut| {
+    var breps_cut = false;
+    for (openings.items) |opening| {
+        if (openingBrep(file, opening) == null) continue;
+        var limit = PolyContext.limit.LimitedAllocator.init(alloc, 32 * 1024 * 1024);
+        var arena = std.heap.ArenaAllocator.init(limit.allocator());
+        defer arena.deinit();
+        var skipped: ?OpeningFailure = null;
+        const cut = cutBreps(file, arena.allocator(), openings.items, direct_count, mesh.*, source, world_to_host, mesh_alloc, &skipped) catch |err| {
+            if (!limit.last_failure_was_limit) try errors.propagateResource(err);
+            break;
+        };
+        if (skipped) |failure| {
+            diagnostics.noteDetail(issues, .opening_fallback, failure.detail, failure.id);
+            result.incomplete = true;
+        }
+        mesh.deinit();
+        mesh.* = cut;
+        breps_cut = true;
+        result.cut_any = true;
+        if (cut.nt == 0) return result;
+        var count: usize = 0;
+        for (openings.items) |remaining| {
+            if (openingBrep(file, remaining) != null) continue;
+            openings.items[count] = remaining;
+            count += 1;
+        }
+        if (count == 0) return result;
+        openings.items.len = count;
+        break;
+    }
+    if (!breps_cut) if (try tryThroughBoxes(source, file, alloc, mesh.*, openings.items, world_to_host, mesh_alloc, quality)) |cut| {
         mesh.deinit();
         mesh.* = cut;
         return .{ .cut_any = true };
-    }
+    };
     var subtraction = pure_mesh_mod.OpeningSubtractor.init(mesh_alloc, alloc, mesh.*) catch |err| {
         try errors.propagateResource(err);
         return error.IncompleteGeometry;
@@ -685,10 +812,10 @@ fn subtractHostOpenings(
                 opening_ex.dir,
                 opening_ex.depth,
             ) catch |err| {
-                if (err == error.OpeningWorkLimit) {
-                    if (failed_opening_id == 0) failed_opening_id = opening.id;
-                    // The failed cut is transactional. Publish the prior committed
-                    // cuts with an attributed incomplete outcome, then stop work.
+                if (err == error.OpeningWorkLimit or err == error.MeshTooLarge) {
+                    // Only this transactional cut exceeded its work, cap or
+                    // mesh-size budget. Keep the previous cuts. Allocation
+                    // failures and limits on the final mesh still propagate.
                     diagnostics.noteDetail(issues, .opening_fallback, .resource_limit, opening.id);
                     result.incomplete = true;
                     stopped_on_limit = true;
@@ -705,8 +832,8 @@ fn subtractHostOpenings(
             if (subtraction.fragments.items.len == 0) break :opening_loop;
         }
     }
-    result.cut_any = subtraction.committed_any or stopped_on_limit;
-    if (subtraction.incomplete) {
+    result.cut_any = breps_cut or subtraction.committed_any or stopped_on_limit;
+    if (subtraction.incomplete and failed_opening_id != 0) {
         diagnostics.noteDetail(issues, .opening_fallback, .boolean_operation_failed, failed_opening_id);
         result.incomplete = true;
     }
@@ -2838,6 +2965,17 @@ fn retryExtrudeWithContextPrecision(
     const ex = try transformExtrude(alloc, node.extrude, accum);
     defer alloc.free(ex.base_loop);
     if (mapping_issues.incomplete() or ex.base_loop.len > max_precision_profile_points) return null;
+    var mesh = (try measuredExtrudeWithinPrecision(mesh_alloc, alloc, ex, precision, measured_out)) orelse return null;
+    errdefer mesh.deinit();
+    if (analytic_out) |out| if (isSimilarity(accum)) {
+        out.* = try buildAnalyticExtrude(mesh_alloc, ex.base_loop, ex.dir, ex.depth);
+    };
+    return mesh;
+}
+
+/// Prove both caps and every side against the original extrusion, including
+/// short edges for which a relative rounding screen alone is inconclusive.
+fn measuredExtrudeWithinPrecision(mesh_alloc: std.mem.Allocator, alloc: std.mem.Allocator, ex: taxonomy_mod.Extrude, precision: f64, measured_out: ?*?absolute.Bound) Error!?Mesh {
     var mesh = pure_mesh_mod.tessellateExtrude(mesh_alloc, alloc, ex.base_loop, ex.dir, ex.depth) catch |err| {
         try errors.propagateResource(err);
         return null;
@@ -2863,9 +3001,6 @@ fn retryExtrudeWithContextPrecision(
         mesh.deinit();
         return null;
     }
-    if (analytic_out) |out| if (isSimilarity(accum)) {
-        out.* = try buildAnalyticExtrude(mesh_alloc, ex.base_loop, ex.dir, ex.depth);
-    };
     if (measured_out) |out| out.* = measured;
     return mesh;
 }
@@ -3116,10 +3251,47 @@ fn sameProjectedRing(hole: []const taxonomy_mod.Point3, ring: []const taxonomy_m
     return false;
 }
 
+// Extra vertices must follow the sides monotonically between matching
+// corners. Matching only the bounding box would also admit notches.
+fn matchSubdividedRectangle(ring: []taxonomy_mod.Point3, rect: []const taxonomy_mod.Point3, anchor: taxonomy_mod.Point3) ?[]taxonomy_mod.Point3 {
+    if (rect.len != 4 or ring.len <= 4) return null;
+    const tolerance = 1e-8;
+    const start = for (ring, 0..) |p, i| {
+        if (vec.distance(p, vec.sub(rect[0], anchor)) <= tolerance) break i;
+    } else return null;
+    directions: for ([_]usize{ 1, 3 }) |step| {
+        var next: usize = 1;
+        var corners: [4]taxonomy_mod.Point3 = undefined;
+        for (&corners, 0..) |*corner, j| {
+            const u = vec.sub(rect[(j * step) % 4], anchor);
+            const w = vec.sub(rect[((j + 1) * step) % 4], anchor);
+            const edge = vec.sub(w, u);
+            const length2 = vec.dot(edge, edge);
+            if (length2 <= 4 * tolerance * tolerance) return null;
+            corner.* = ring[(start + next - 1) % ring.len];
+            var last: f64 = 0;
+            while (next <= ring.len) {
+                const p = ring[(start + next) % ring.len];
+                next += 1;
+                if (vec.distance(p, w) <= tolerance) break;
+                const delta = vec.sub(p, u);
+                const t = vec.dot(delta, edge) / length2;
+                if (t <= last or t >= 1 or vec.distance(delta, vec.scale(edge, t)) > tolerance) continue :directions;
+                last = t;
+            } else continue :directions;
+        }
+        if (next != ring.len + 1) continue;
+        @memcpy(ring[0..4], &corners);
+        return ring[0..4];
+    }
+    return null;
+}
+
 const LocalSweep = struct {
     mesh: Mesh,
     offset: mapping_mod.Mat4,
     bound: ?absolute.Bound,
+    projected_openings: bool = false,
 };
 
 // Retry vertical through-cuts as one planar domain. Recenter in f64 before
@@ -3137,11 +3309,11 @@ fn localSweep(mesh_alloc: std.mem.Allocator, scratch: std.mem.Allocator, file: *
         count += 1;
         item = file.refAt(item, 1) orelse return null;
     }
-    // A blind recess can also be encoded twice, as an upper half-space
-    // and a matching extrusion reaching the top face.
-    var pocket: ?[]taxonomy_mod.Point3 = null;
+    // A blind recess can be encoded twice, as a half-space and a matching
+    // extrusion reaching the same outer face of the slab.
+    var pocket: ?poly.Pocket = null;
     if (item.isType("IFCBOOLEANCLIPPINGRESULT")) {
-        if (count < 2 or !mapping_mod.sameType(item.enumAt(0) orelse return null, ".DIFFERENCE.")) return null;
+        if (count == 0 or !mapping_mod.sameType(item.enumAt(0) orelse return null, ".DIFFERENCE.")) return null;
         const half = file.refAt(item, 2) orelse return null;
         if (!half.isType("IFCPOLYGONALBOUNDEDHALFSPACE")) return null;
         pocket = try poly.horizontalPocket(a, file, half);
@@ -3164,17 +3336,35 @@ fn localSweep(mesh_alloc: std.mem.Allocator, scratch: std.mem.Allocator, file: *
         const delta = vec.scale(vec.normalize(ex.dir) orelse return null, ex.depth);
         if (i == 0) {
             anchor = ex.base_loop[0];
+            if (count == 0 and host != null and openings.contains(host.?.id)) {
+                // Minimize the largest coordinate at both the f32 cast and
+                // the metre conversion. The first point can lie on an edge.
+                var lo = anchor;
+                var hi = anchor;
+                for (ex.base_loop) |p| for (0..3) |k| {
+                    lo[k] = @min(lo[k], p[k]);
+                    hi[k] = @max(hi[k], p[k]);
+                };
+                anchor = vec.add(lo, vec.scale(vec.sub(hi, lo), 0.5));
+            }
             for (0..3) |k| offset.m[k * 4 + 3] = anchor[k];
             sweep = delta;
             height = ex.depth;
         }
         if (pocket != null and i == count) {
-            const ring = pocket.?;
-            if (delta[0] != 0 or delta[1] != 0 or delta[2] <= 0 or sweep[2] >= 0 or ring.len != ex.base_loop.len) return null;
+            const ring = pocket.?.ring;
+            const sign = pocket.?.direction;
+            if (delta[0] != 0 or delta[1] != 0 or delta[2] * sign <= 0 or sweep[2] >= 0) return null;
             for (ring) |*pt| pt.* = vec.sub(pt.*, anchor);
-            if (!sameProjectedRing(ring, ex.base_loop, anchor)) return null;
+            if (ring.len == ex.base_loop.len) {
+                if (!sameProjectedRing(ring, ex.base_loop, anchor)) return null;
+            } else {
+                if (!(file.refAt(solid, 0) orelse return null).isType("IFCRECTANGLEPROFILEDEF")) return null;
+                pocket.?.ring = matchSubdividedRectangle(ring, ex.base_loop, anchor) orelse return null;
+            }
+            const end_z = if (sign > 0) 0 else sweep[2];
             for (ex.base_loop) |pt| {
-                if (@abs(pt[2] - anchor[2] - ring[0][2]) > 1e-8 or @abs(pt[2] + delta[2] - anchor[2]) > 1e-8) return null;
+                if (@abs(pt[2] - anchor[2] - ring[0][2]) > 1e-8 or @abs(pt[2] + delta[2] - anchor[2] - end_z) > 1e-8) return null;
             }
             if (ring[0][2] >= 0 or ring[0][2] <= sweep[2]) return null;
             count -= 1;
@@ -3194,13 +3384,28 @@ fn localSweep(mesh_alloc: std.mem.Allocator, scratch: std.mem.Allocator, file: *
         }
         loops[i] = points;
     }
-    // Some exporters encode the same through-cut both in the boolean
-    // expression and in IfcRelVoidsElement. Only consume a relation when
-    // its projected ring matches a cutter in cyclic or reverse order.
     if (host) |h| if (openings.contains(h.id)) {
-        if (count == 0 or !placement.isRigid()) return null;
+        if (!placement.isRigid()) return null;
+        if (count == 0) {
+            // A distant curved slab can lose small turns when stored in f32.
+            // Keep the sampled profile and project the through-openings into
+            // the same local frame before either is stored.
+            if (pocket != null or !root.isType("IFCEXTRUDEDAREASOLID")) return null;
+            const ex = taxonomy_mod.Extrude{ .base_loop = loops[0], .dir = sweep, .depth = height };
+            try checkExtrudeCoordinates(a, ex.base_loop, ex.dir, ex.depth);
+            const world_to_local = mapping_mod.Mat4.mul(offset.invertOrthonormal(), placement.invertOrthonormal());
+            var measured: ?absolute.Bound = null;
+            var mesh = (try tessellateCompatibleHostVoidsMeasured(file, a, h, ex, &.{}, world_to_local, openings, mesh_alloc, &observed, quality, &measured)) orelse return null;
+            if (observed.incomplete() or measured == null) {
+                mesh.deinit();
+                return null;
+            }
+            return .{ .mesh = mesh, .offset = offset, .bound = measured.?, .projected_openings = true };
+        }
+        // Some exporters encode the same through-cut both in the boolean
+        // expression and in IfcRelVoidsElement. Require matching rings.
         var related: std.ArrayListUnmanaged(EntityInstance) = .empty;
-        try void_graph_mod.openingsForHostIndexed(a, openings, h.id, &related);
+        _ = try void_graph_mod.openingsForHostIndexed(a, openings, h.id, &related);
         for (related.items) |opening| {
             const node = (try mapping_mod.mapProductExtrudeWithQuality(file, a, opening, &observed, quality)) orelse return null;
             if (node != .extrude or observed.incomplete()) return null;
@@ -3227,10 +3432,10 @@ fn localSweep(mesh_alloc: std.mem.Allocator, scratch: std.mem.Allocator, file: *
         rejected.deinit();
         return null;
     }
-    if (pocket) |ring| {
+    if (pocket) |recess| {
         var base = mesh;
         defer base.deinit();
-        const cut = try pure_mesh_mod.subtractPrism(mesh_alloc, a, base, ring, .{ 0, 0, 1 }, -ring[0][2] + 1);
+        const cut = try pure_mesh_mod.subtractPrism(mesh_alloc, a, base, recess.ring, .{ 0, 0, recess.direction }, height + 1);
         return .{ .mesh = cut, .offset = offset, .bound = null };
     }
     return .{ .mesh = mesh, .offset = offset, .bound = bound.? };
@@ -3253,12 +3458,49 @@ fn mapBodyItemMeshUncached(
     quality: ?curve_quality.Resolved,
     error_out: ?*?absolute.Bound,
 ) Error!?Mesh {
-    const mesh = try mapBodyItemMeshWithBooleans(mesh_alloc, openings_index, file, alloc, item, accum, host, subtract_voids, placement, analytic_out, null, issues, quality, error_out);
+    const before = if (issues) |observed| observed.* else diagnostics.Issues{};
+    const mesh = mapBodyItemMeshWithBooleans(mesh_alloc, openings_index, file, alloc, item, accum, host, subtract_voids, placement, analytic_out, null, issues, quality, error_out) catch |err| {
+        // Opening cuts split the wall into fragments. Clipping across their
+        // seams can collapse a crossing in f32 or leave an ambiguous cap.
+        // For a chain of differences we can clip the intact wall first.
+        if (err != error.BooleanOperationFailed or !subtract_voids or host == null or
+            !accum.isIdentity() or !openings_index.contains(host.?.id) or
+            !isClippedExtrusion(file, item)) return err;
+        var retry = before;
+        var wall = (mapBodyItemMeshWithBooleans(mesh_alloc, openings_index, file, alloc, item, accum, host, false, placement, null, null, if (issues != null) &retry else null, quality, null) catch |failure| {
+            try errors.propagateResource(failure);
+            return err;
+        }) orelse return err;
+        errdefer wall.deinit();
+        if (wall.nt != 0) {
+            const cut = subtractHostOpenings(null, file, alloc, host.?, &wall, placement.invertOrthonormal(), openings_index, mesh_alloc, &retry, quality) catch |failure| {
+                try errors.propagateResource(failure);
+                return err;
+            };
+            if (cut.incomplete and issues == null) return err;
+        }
+        if (issues) |observed| observed.* = retry;
+        return wall;
+    };
     if (mesh == null) if (issues) |observed| if (observed.bits == 0) observed.addDetail(.invalid_geometry, .source_walk, item.id);
     return mesh;
 }
 
 const max_boolean_depth = 64;
+
+fn isClippedExtrusion(file: *const IfcFile, root: EntityInstance) bool {
+    var item = root;
+    for (0..max_boolean_depth) |_| {
+        if (!item.isType("IFCBOOLEANCLIPPINGRESULT") or
+            !mapping_mod.sameType(item.enumAt(0) orelse return false, ".DIFFERENCE.")) return false;
+        const cutter = file.refAt(item, 2) orelse return false;
+        if (!cutter.isType("IFCPOLYGONALBOUNDEDHALFSPACE") and !cutter.isType("IFCHALFSPACESOLID")) return false;
+        item = file.refAt(item, 1) orelse return false;
+        if (item.isType("IFCEXTRUDEDAREASOLID")) return true;
+    }
+    return false;
+}
+
 // IfcBooleanOperand SELECT roots from codegen/schemas/*.exp. Generated
 // inheritance tables include every legal concrete subtype in each release.
 fn legalBooleanOperand(file: *const IfcFile, item: EntityInstance) bool {
@@ -3275,6 +3517,17 @@ const BooleanFrame = struct {
     id: u64,
     depth: usize,
     parent: ?*const BooleanFrame,
+
+    // The selected representation contains the outer clipping result, not
+    // its extrusion. Never borrow a context from another use of that solid.
+    fn clippingPrecision(self: *const BooleanFrame, file: *const IfcFile, product: EntityInstance) ?f64 {
+        var root = self;
+        while (root.parent) |p| root = p;
+        const clip = file.byId(root.id) orelse return null;
+        if (!clip.isType("IFCBOOLEANCLIPPINGRESULT")) return null;
+        _ = @import("../units.zig").resolveLengthStrict(file) orelse return null;
+        return productItemPrecision(file, product, clip, false);
+    }
 };
 
 fn mapBodyItemMeshWithBooleans(
@@ -3301,6 +3554,25 @@ fn mapBodyItemMeshWithBooleans(
         return error.IncompleteGeometry;
     };
     if (issues == null and invalidSolidPlacement(file, item)) return error.IncompleteGeometry;
+    // Apply inherited openings to the finished part. Cutting an operand
+    // first can leave a fragmented input unsuitable for the Boolean tree.
+    if (subtract_voids and boolean_parent == null and host != null and
+        (item.isType("IFCBOOLEANRESULT") or item.isType("IFCCSGSOLID")))
+    {
+        const h = host.?;
+        if (openings_index.get(h.id)) |entry| if (entry.ancestor != null) {
+            var mesh = (try mapBodyItemMeshWithBooleans(mesh_alloc, openings_index, file, alloc, item, accum, h, false, placement, null, null, issues, quality, null)) orelse return null;
+            errdefer mesh.deinit();
+            const result = subtractHostOpenings(null, file, alloc, h, &mesh, placement.invertOrthonormal(), openings_index, mesh_alloc, issues, quality) catch |err| {
+                try errors.propagateResource(err);
+                if (issues == null) return error.IncompleteGeometry;
+                diagnostics.noteDetail(issues, .opening_fallback, .boolean_operation_failed, firstOpeningId(openings_index, h.id));
+                return mesh;
+            };
+            if (result.incomplete and issues == null) return error.IncompleteGeometry;
+            return mesh;
+        };
+    }
     if (subtract_voids and !item.isType("IFCEXTRUDEDAREASOLID") and
         !item.isType("IFCBOOLEANRESULT") and !item.isType("IFCBOOLEANCLIPPINGRESULT"))
     {
@@ -3386,7 +3658,21 @@ fn mapBodyItemMeshWithBooleans(
         const ex = try transformExtrude(alloc, n.extrude, accum);
         defer alloc.free(ex.base_loop);
         var used_precision = false;
-        try checkOrdinaryExtrudeCoordinates(alloc, file, if (boolean_parent == null and error_out != null) host else null, item, ex.base_loop, ex.dir, ex.depth, &used_precision);
+        checkOrdinaryExtrudeCoordinates(alloc, file, if (boolean_parent == null and error_out != null) host else null, item, ex.base_loop, ex.dir, ex.depth, &used_precision) catch |err| {
+            if (err != error.IncompleteGeometry or !accum.isIdentity() or !placement.isRigid() or ex.base_loop.len > max_precision_profile_points) return err;
+            const parent = boolean_parent orelse return err;
+            const h = host orelse return err;
+            if (invalidSolidPlacement(file, item) or (if (issues) |observed| observed.incomplete() else false)) return err;
+            const precision = parent.clippingPrecision(file, h) orelse return err;
+            // The bound certifies only the operand. Never propagate it as a
+            // measurement of the Boolean result or store it in a map cache.
+            var operand = (try measuredExtrudeWithinPrecision(mesh_alloc, alloc, ex, precision, null)) orelse return err;
+            errdefer operand.deinit();
+            if (subtract_voids and openings_index.contains(h.id)) {
+                _ = try subtractHostOpenings(null, file, alloc, h, &operand, placement.invertOrthonormal(), openings_index, mesh_alloc, issues, quality);
+            }
+            return operand;
+        };
         if (subtract_voids) {
             if (host) |h| {
                 const world_to_host = placement.invertOrthonormal();
@@ -3580,6 +3866,15 @@ fn mapBodyItemMeshWithBooleans(
             // The tree gives one closed solid but needs closed operands, which
             // openings can split. Cut the mesh below then, or when it refuses.
             const opened = subtract_voids and if (host) |h| openings_index.contains(h.id) else false;
+            // Adjacent end cuts on a rectangular extrusion share a seam.
+            // Building that seam directly avoids splitting both polyhedra
+            // (and often exhausting the tree budget before the same retry).
+            if (!opened and accum.isIdentity() and first_ref.isType("IFCBOOLEANCLIPPINGRESULT") and item.isType("IFCBOOLEANCLIPPINGRESULT")) {
+                if (poly.clipTiledEnd(mesh_alloc, alloc, file, item, null) catch |failure| failed: {
+                    try errors.propagateResource(failure);
+                    break :failed null;
+                }) |solid| return solid;
+            }
             if (!opened) if (poly.evaluateBooleanTree(mesh_alloc, openings_index, file, alloc, item, accum, host, subtract_voids, placement, boolean_parent, null, quality)) |solid| return solid else |err| {
                 try errors.propagateResource(err);
                 // Retry straight, unmapped clipping chains before the general
@@ -3599,12 +3894,6 @@ fn mapBodyItemMeshWithBooleans(
                         base = file.refAt(base, 1) orelse break;
                     }
                     if (base.isType("IFCEXTRUDEDAREASOLID") and n > 0) {
-                        {
-                            if (poly.tiledRoof(mesh_alloc, alloc, file, base, cuts[0..n]) catch |failure| failed: {
-                                try errors.propagateResource(failure);
-                                break :failed null;
-                            }) |roof| return roof;
-                        }
                         var lhs = (try mapBodyItemMeshWithBooleans(mesh_alloc, openings_index, file, alloc, base, accum, host, subtract_voids, placement, null, &frame, issues, quality, null)) orelse return booleanIssue(issues, err, .unsupported_operand, base.id);
                         defer lhs.deinit();
                         for (0..@min(n, 4)) |start| {
@@ -3651,9 +3940,35 @@ fn mapBodyItemMeshWithBooleans(
                 const mapped = affine.normal(resolved_plane.normal) orelse return booleanIssue(issues, error.InvalidBoolean, .invalid_placement, second_ref.id);
                 const normal = .{ -mapped[0], -mapped[1], -mapped[2] };
                 if (bounded) return try subtractPolygonalHalfSpace(mesh_alloc, file, alloc, first_mesh, item, second_ref, accum, placement, origin, normal, issues, quality);
+                // Two caps with 12 corners and at least two chords at four
+                // roots or tips. Skip the chain walk for ordinary box cuts.
+                if (first_mesh.nv >= 40 and first_mesh.nv % 8 == 0 and
+                    first_mesh.nt == 2 * @as(usize, first_mesh.nv) - 4 and
+                    (!subtract_voids or host == null or !openings_index.contains(host.?.id)) and
+                    isRoundedISectionSweep(file, first_ref))
+                {
+                    if (pure_mesh_mod.clipExtrusionEnd(mesh_alloc, first_mesh, origin, normal) catch |err| fallback: {
+                        try errors.propagateResource(err);
+                        break :fallback null;
+                    }) |cut| return cut;
+                }
                 if (pure_mesh_mod.clipMeshByPlane(mesh_alloc, alloc, first_mesh, origin, normal)) |clipped| {
                     return clipped;
                 } else |err| {
+                    if (err == error.InvalidPolygon and accum.isIdentity() and first_ref.isType("IFCBOOLEANCLIPPINGRESULT") and
+                        (!subtract_voids or host == null or !openings_index.contains(host.?.id)) and !plane_issues.incomplete())
+                    {
+                        if (poly.clipTiledEnd(mesh_alloc, alloc, file, first_ref, .{ .origin = origin, .inward = mapped }) catch |failure| failed: {
+                            try errors.propagateResource(failure);
+                            break :failed null;
+                        }) |solid| return solid;
+                    }
+                    // A plane through an extrusion corner can intersect the
+                    // rounded f32 edge just short of its endpoint. Recompute
+                    // the cut in source f64 and certify its rounded boundary.
+                    if (err == error.InvalidPolygon and first_ref.isType("IFCEXTRUDEDAREASOLID")) {
+                        if (poly.evaluateBooleanTree(mesh_alloc, openings_index, file, alloc, item, accum, host, subtract_voids, placement, boolean_parent, null, quality)) |solid| return solid else |failure| try errors.propagateResource(failure);
+                    }
                     return try booleanMeshFailure(mesh_alloc, err, issues, item.id, second_ref.id);
                 }
             }
@@ -3687,6 +4002,9 @@ fn mapBodyItemMeshWithBooleans(
 }
 
 pub const PolyContext = struct {
+    pub const orthogonal_openings = @import("orthogonal_openings.zig");
+    pub const product_precision = productItemPrecision;
+    pub const length_scale = @import("../units.zig").resolveLengthStrict;
     pub const bridge_holes = @import("bridge_holes.zig");
     pub const step_fixture = @import("../testing/step_fixture.zig");
     pub const step_parser = @import("../parser/parser.zig");
@@ -3831,6 +4149,22 @@ fn transformedQuality(quality: ?curve_quality.Resolved, placement: mapping_mod.M
         diagnostics.noteDetail(issues, .invalid_geometry, .invalid_placement, 0);
         return err;
     } else null;
+}
+
+fn isRoundedISectionSweep(file: *const IfcFile, item: EntityInstance) bool {
+    var base = item;
+    var depth: usize = 0;
+    while (base.isType("IFCBOOLEANCLIPPINGRESULT")) : (depth += 1) {
+        if (depth == max_boolean_depth or !std.ascii.eqlIgnoreCase(base.enumAt(0) orelse return false, ".DIFFERENCE.")) return false;
+        const plane = file.refAt(base, 2) orelse return false;
+        if (!plane.isType("IFCHALFSPACESOLID")) return false;
+        base = file.refAt(base, 1) orelse return false;
+    }
+    if (!base.isType("IFCEXTRUDEDAREASOLID")) return false;
+    const profile = file.refAt(base, 0) orelse return false;
+    if (!profile.isType("IFCISHAPEPROFILEDEF")) return false;
+    for (7..9) |i| if (profile.valueAt(i)) |v| if ((v.asReal() orelse 0) > 0) return true;
+    return false;
 }
 
 fn booleanIssue(issues: ?*diagnostics.Issues, err: Error, detail: diagnostics.Detail, sub_id: u64) Error {
@@ -4090,6 +4424,7 @@ fn pairedSheets(mesh: Mesh) bool {
 /// One world-space mesh with its source representation-item id (for per-item materials).
 pub const ItemMesh = struct {
     double_sided_surface: bool = false,
+    projected_openings: bool = false,
     mesh: Mesh,
     /// An inconclusive render proof must be discharged on the final upload/matrix.
     deferred_render: bool = false,
@@ -4252,7 +4587,7 @@ fn rejectInvalidOpeningTransforms(
     if (!index.contains(host.id)) return false;
     var openings: std.ArrayListUnmanaged(EntityInstance) = .empty;
     defer openings.deinit(alloc);
-    try void_graph_mod.openingsForHostIndexed(alloc, index, host.id, &openings);
+    _ = try void_graph_mod.openingsForHostIndexed(alloc, index, host.id, &openings);
     for (openings.items) |opening| {
         var issues = try mappedTransformIssues(file, alloc, opening, false);
         _ = mapping_mod.productPlacementReported(file, opening, &issues);
@@ -4546,7 +4881,7 @@ fn walkElementGroupedCore(
                     var owned = value.mesh;
                     errdefer owned.deinit();
                     try measurements.?.values.append(measurements.?.allocator, if (value.bound) |b| .{ .source = b } else .none);
-                    try groups.append(alloc, .{ .mesh = owned, .source_issues = .{}, .source_ordinal = body_ordinal, .item_id = bi.item.id, .diagnostic_location = .{ .item_id = bi.item.id, .source_id = bi.item.id }, .representation_map_id = null, .map_transform = value.offset, .map_transform_baked = false, .placement_transform = placement });
+                    try groups.append(alloc, .{ .mesh = owned, .source_issues = .{}, .source_ordinal = body_ordinal, .item_id = bi.item.id, .diagnostic_location = .{ .item_id = bi.item.id, .source_id = bi.item.id }, .representation_map_id = null, .map_transform = value.offset, .map_transform_baked = false, .placement_transform = placement, .projected_openings = value.projected_openings });
                     if (observer) |observed| observed.item(bi.item.id, .complete, .{});
                     continue;
                 }
@@ -5001,6 +5336,58 @@ test "straight swept disks preserve trimming, reversed curves and annular volume
     }
 }
 
+test "an oversized opening preserves earlier cuts and fails strict preparation" {
+    const a = std.testing.allocator;
+    const src = step_fixture.document("IFC4", &.{
+        "#1=IFCDIRECTION((0.,0.,1.));",
+        "#2=IFCCARTESIANPOINT((0.,0.,0.));",
+        "#3=IFCAXIS2PLACEMENT3D(#2,$,$);",
+        "#4=IFCLOCALPLACEMENT($,#3);",
+        "#5=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,800.,20.);",
+        "#6=IFCEXTRUDEDAREASOLID(#5,#3,#1,30.);",
+        "#7=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#6));",
+        "#8=IFCPRODUCTDEFINITIONSHAPE($,$,(#7));",
+        "#9=IFCWALL('w',$,$,$,$,#4,#8,$,$);",
+        "#10=IFCCARTESIANPOINT((-200.,0.,5.));",
+        "#11=IFCAXIS2PLACEMENT3D(#10,$,$);",
+        "#12=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,100.,20.);",
+        "#13=IFCEXTRUDEDAREASOLID(#12,#11,#1,20.);",
+        "#14=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#13));",
+        "#15=IFCPRODUCTDEFINITIONSHAPE($,$,(#14));",
+        "#16=IFCOPENINGELEMENT('cut',$,$,$,$,#4,#15,$,$);",
+        "#17=IFCRELVOIDSELEMENT('r',$,$,$,#9,#16);",
+        // A concave opening beyond the prism decomposition limit.
+        "#20=IFCCARTESIANPOINTLIST2D((" ++ comptime zigzag: {
+            @setEvalBranchQuota(100_000);
+            var points: []const u8 = "(0.,-1.)";
+            for (0..300) |i| points = points ++ std.fmt.comptimePrint(",({d}.,{d}.)", .{ i, 1 + i % 2 });
+            break :zigzag points;
+        } ++ ",(299.,-1.),(0.,-1.)));",
+        "#21=IFCINDEXEDPOLYCURVE(#20,$,.F.);",
+        "#22=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#21);",
+        "#23=IFCEXTRUDEDAREASOLID(#22,#3,#1,30.);",
+        "#24=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#23));",
+        "#25=IFCPRODUCTDEFINITIONSHAPE($,$,(#24));",
+        "#26=IFCOPENINGELEMENT('limit',$,$,$,$,#4,#25,$,$);",
+        "#27=IFCRELVOIDSELEMENT('r2',$,$,$,#9,#26);",
+    });
+    var file = try parser.parseBytes(a, src, "large-opening.ifc");
+    defer file.deinit();
+    const wall = file.byId(9).?;
+    var records: [4]diagnostics.Record = undefined;
+    var report = diagnostics.Report{ .records = &records };
+    var partial = try GroupedTestGeometry.init(a, &file, wall, .{ .diagnostics = &report });
+    defer partial.deinit();
+    try std.testing.expectApproxEqAbs(@as(f64, 440000), signedVolume(try partial.onlyMesh()), 1e-4);
+    try std.testing.expectEqual(1, report.counts.products[@backingInt(diagnostics.Outcome.partial)]);
+    try std.testing.expectEqual(1, report.details().len);
+    try std.testing.expectEqual(diagnostics.Reason.opening_fallback, report.details()[0].reason);
+    try std.testing.expectEqual(diagnostics.Detail.resource_limit, report.details()[0].detail);
+    try std.testing.expectEqual(26, report.details()[0].sub_id);
+    var strict = diagnostics.Report{ .mode = .strict };
+    try std.testing.expectError(error.IncompleteGeometry, GroupedTestGeometry.init(a, &file, wall, .{ .diagnostics = &strict }));
+}
+
 test "IfcRelVoidsElement subtracts an opening from its host wall" {
     const a = std.testing.allocator;
     const src = step_fixture.document("IFC4", &.{
@@ -5023,6 +5410,37 @@ test "IfcRelVoidsElement subtracts an opening from its host wall" {
         "#43=IFCPRODUCTDEFINITIONSHAPE($,$,(#42));",
         "#50=IFCOPENINGELEMENT('GO',$,'Opening',$,$,#32,#43,$,$);",
         "#60=IFCRELVOIDSELEMENT('GV',$,$,$,#20,#50);",
+        "#61=IFCBUILDINGELEMENTPART('GP',$,$,$,$,#5,#13,$,$);",
+        "#62=IFCRELAGGREGATES('GA',$,$,$,#20,(#61,#69,#88));",
+        "#63=IFCCARTESIANPOINT((4.,0.,0.));",
+        "#64=IFCAXIS2PLACEMENT3D(#63,#1,#2);",
+        "#65=IFCEXTRUDEDAREASOLID(#10,#64,#1,3.0);",
+        "#66=IFCBOOLEANRESULT(.UNION.,#11,#65);",
+        "#67=IFCSHAPEREPRESENTATION($,'Body','CSG',(#66));",
+        "#68=IFCPRODUCTDEFINITIONSHAPE($,$,(#67));",
+        "#69=IFCBUILDINGELEMENTPART('GP2',$,$,$,$,#5,#68,$,$);",
+        // The opening misses a sibling with an existing inner profile loop.
+        "#71=IFCCARTESIANPOINT((10.,0.,0.));",
+        "#72=IFCAXIS2PLACEMENT3D(#71,#1,#2);",
+        "#73=IFCLOCALPLACEMENT(#5,#72);",
+        "#74=IFCCARTESIANPOINT((0.,0.));",
+        "#75=IFCCARTESIANPOINT((2.,0.));",
+        "#76=IFCCARTESIANPOINT((2.,2.));",
+        "#77=IFCCARTESIANPOINT((0.,2.));",
+        "#78=IFCCARTESIANPOINT((0.5,0.5));",
+        "#79=IFCCARTESIANPOINT((1.,0.5));",
+        "#80=IFCCARTESIANPOINT((1.,1.));",
+        "#81=IFCCARTESIANPOINT((0.5,1.));",
+        "#82=IFCPOLYLINE((#74,#75,#76,#77,#74));",
+        "#83=IFCPOLYLINE((#78,#81,#80,#79,#78));",
+        "#84=IFCARBITRARYPROFILEDEFWITHVOIDS(.AREA.,$,#82,(#83));",
+        "#85=IFCEXTRUDEDAREASOLID(#84,#4,#1,3.);",
+        "#86=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#85));",
+        "#87=IFCPRODUCTDEFINITIONSHAPE($,$,(#86));",
+        "#88=IFCBUILDINGELEMENTPART('other',$,$,$,$,#73,#87,$,$);",
+        "#89=IFCBUILDINGELEMENTPART('direct',$,$,$,$,#73,#87,$,$);",
+        "#90=IFCOPENINGELEMENT('distant',$,$,$,$,#32,#43,$,$);",
+        "#91=IFCRELVOIDSELEMENT('direct_void',$,$,$,#89,#90);",
     });
     var file = try parser.parseBytes(a, src, "wall_with_opening.ifc");
     defer file.deinit();
@@ -5046,6 +5464,26 @@ test "IfcRelVoidsElement subtracts an opening from its host wall" {
     try std.testing.expect(mesh_cut.nt > 0);
     try std.testing.expect(mesh_cut.nt != mesh_plain.nt);
     try std.testing.expectApproxEqAbs(@as(f64, 2.0), signedVolume(mesh_cut), 1e-4);
+    // The same geometry on an aggregate part inherits its wall's opening.
+    var part = try GroupedTestGeometry.init(a, &file, file.byId(61).?, building_opts);
+    defer part.deinit();
+    try std.testing.expectApproxEqAbs(@as(f64, 2.0), signedVolume(try part.onlyMesh()), 1e-4);
+    // The opening is applied to the completed union, not to a single operand.
+    var joined = try GroupedTestGeometry.init(a, &file, file.byId(69).?, building_opts);
+    defer joined.deinit();
+    try std.testing.expectApproxEqAbs(@as(f64, 4.4), signedVolume(try joined.onlyMesh()), 1e-4);
+    var report = diagnostics.Report{ .mode = .strict };
+    var sibling = try GroupedTestGeometry.init(a, &file, file.byId(88).?, .{ .diagnostics = &report });
+    defer sibling.deinit();
+    try std.testing.expectApproxEqAbs(@as(f64, 11.25), signedVolume(try sibling.onlyMesh()), 1e-4);
+    try std.testing.expectEqual(1, report.counts.products[@backingInt(diagnostics.Outcome.complete)]);
+    // The same disjoint geometry linked directly still indicates a model error.
+    var records: [4]diagnostics.Record = undefined;
+    var direct_report = diagnostics.Report{ .records = &records };
+    var direct = try GroupedTestGeometry.init(a, &file, file.byId(89).?, .{ .diagnostics = &direct_report });
+    defer direct.deinit();
+    try std.testing.expectEqual(1, direct_report.details().len);
+    try std.testing.expectEqual(diagnostics.Detail.opening_no_intersection, direct_report.details()[0].detail);
     try @import("../testing/allocation_failures.zig").checkAllAllocationFailures(a, checkGroupedAllocations, .{ &file, @as(u64, 20), true, building_opts, cut.groups });
 
     // Opening excluded under building-only scope.
@@ -5066,6 +5504,117 @@ const test_model_context =
     "#990003=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#990002,$);" ++
     "#990004=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);#990005=IFCUNITASSIGNMENT((#990004));" ++
     "#990006=IFCPROJECT('test-project',$,$,$,$,$,$,(#990003),#990005);";
+
+test "opening with an auxiliary Box retains both opposed Body sweeps" {
+    const a = std.testing.allocator;
+    const src = step_fixture.document("IFC4", &.{
+        "#1=IFCDIRECTION((0.,0.,1.));",
+        "#2=IFCDIRECTION((1.,0.,0.));",
+        "#3=IFCDIRECTION((0.,1.,0.));",
+        "#4=IFCDIRECTION((0.,0.,-1.));",
+        "#5=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,4.,1.);",
+        "#6=IFCEXTRUDEDAREASOLID(#5,$,#1,3.);",
+        "#7=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#6));",
+        "#8=IFCPRODUCTDEFINITIONSHAPE($,$,(#7));",
+        "#9=IFCWALL('w',$,$,$,$,$,#8,$,$);",
+        "#10=IFCCARTESIANPOINT((0.,0.,1.5));",
+        "#11=IFCAXIS2PLACEMENT3D(#10,#3,#2);",
+        "#12=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,1.,1.);",
+        "#13=IFCEXTRUDEDAREASOLID(#12,#11,#1,0.6);",
+        "#14=IFCEXTRUDEDAREASOLID(#12,#11,#4,0.6);",
+        "#15=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#13,#14));",
+        "#16=IFCCARTESIANPOINT((-0.5,-0.6,1.));",
+        "#17=IFCBOUNDINGBOX(#16,1.,1.2,1.);",
+        "#18=IFCSHAPEREPRESENTATION($,'Box','BoundingBox',(#17));",
+        "#19=IFCPRODUCTDEFINITIONSHAPE($,$,(#18,#15));",
+        "#20=IFCOPENINGELEMENT('o',$,$,$,$,$,#19,$,$);",
+        "#21=IFCRELVOIDSELEMENT('r',$,$,$,#9,#20);",
+    });
+    var file = try parser.parseBytes(a, src, "opposed-sweeps.ifc");
+    defer file.deinit();
+    var report = diagnostics.Report{ .mode = .strict };
+    var grouped = try GroupedTestGeometry.init(a, &file, file.byId(9).?, .{ .diagnostics = &report });
+    defer grouped.deinit();
+    try std.testing.expectApproxEqAbs(@as(f64, 11), signedVolume(try grouped.onlyMesh()), 1e-5);
+    try std.testing.expectEqual(1, report.counts.products[@backingInt(diagnostics.Outcome.complete)]);
+}
+
+test "IfcFacetedBrep opening cuts the wall only with a closed shell" {
+    const a = std.testing.allocator;
+    inline for (.{ .valid, .broken, .mixed, .disjoint }) |case| {
+        const src = step_fixture.document("IFC4", &.{
+            "#1=IFCDIRECTION((0.,0.,1.));",
+            "#2=IFCCARTESIANPOINT((20.,10.,0.));",
+            "#3=IFCAXIS2PLACEMENT3D(#2,$,$);",
+            "#4=IFCLOCALPLACEMENT($,#3);",
+            "#5=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,4.,1.);",
+            "#6=IFCEXTRUDEDAREASOLID(#5,$,#1,3.);",
+            "#7=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#6));",
+            "#8=IFCPRODUCTDEFINITIONSHAPE($,$,(#7));",
+            "#9=IFCWALL('w',$,$,$,$,#4,#8,$,$);",
+            "#10=IFCCARTESIANPOINT((0.,0.,0.));",
+            "#11=IFCCARTESIANPOINT((1.,0.,0.));",
+            "#12=IFCCARTESIANPOINT((0.,1.,0.));",
+            "#13=IFCCARTESIANPOINT((0.,0.,1.));",
+            "#20=IFCPOLYLOOP((#10,#12,#11));",
+            "#21=IFCPOLYLOOP((#10,#11,#13));",
+            "#22=IFCPOLYLOOP((#10,#13,#12));",
+            "#23=IFCPOLYLOOP((#11,#12,#13));",
+            "#30=IFCFACEOUTERBOUND(#20,.T.);",
+            "#31=IFCFACEOUTERBOUND(#21,.T.);",
+            "#32=IFCFACEOUTERBOUND(#22,.T.);",
+            "#33=IFCFACEOUTERBOUND(#23,.T.);",
+            "#40=IFCFACE((#30));",
+            "#41=IFCFACE((#31));",
+            "#42=IFCFACE((#32));",
+            "#43=IFCFACE((#33));",
+            if (case == .broken) "#50=IFCCLOSEDSHELL((#40,#41,#42));" else "#50=IFCCLOSEDSHELL((#40,#41,#42,#43));",
+            "#51=IFCFACETEDBREP(#50);",
+            "#52=IFCSHAPEREPRESENTATION($,'Body','Brep',(#51));",
+            "#53=IFCPRODUCTDEFINITIONSHAPE($,$,(#52));",
+            if (case == .disjoint) "#54=IFCCARTESIANPOINT((5.,0.,1.));" else "#54=IFCCARTESIANPOINT((0.,0.,1.));",
+            "#55=IFCAXIS2PLACEMENT3D(#54,$,$);",
+            "#56=IFCLOCALPLACEMENT(#4,#55);",
+            "#57=IFCOPENINGELEMENT('o',$,$,$,$,#56,#53,$,$);",
+            "#58=IFCRELVOIDSELEMENT('r',$,$,$,#9,#57);",
+            "#60=IFCOPENSHELL((#40,#41,#42,#43));",
+            "#61=IFCFACETEDBREP(#60);",
+            "#62=IFCSHAPEREPRESENTATION($,'Body','Brep',(#61));",
+            "#63=IFCPRODUCTDEFINITIONSHAPE($,$,(#62));",
+            "#67=IFCOPENINGELEMENT('bad',$,$,$,$,#56,#63,$,$);",
+            if (case == .mixed) "#68=IFCRELVOIDSELEMENT('badrel',$,$,$,#9,#67);" else "",
+        });
+        var file = try parser.parseBytes(a, src, "faceted-opening.ifc");
+        defer file.deinit();
+        var records: [4]diagnostics.Record = undefined;
+        var report: diagnostics.Report = .{ .records = &records };
+        var grouped = try GroupedTestGeometry.init(a, &file, file.byId(9).?, .{ .diagnostics = &report });
+        defer grouped.deinit();
+        // The wall contains the lower half in Y, or 7/8 of the tetrahedron.
+        try std.testing.expectApproxEqAbs(@as(f64, if (case == .valid or case == .mixed) 12.0 - 7.0 / 48.0 else 12.0), signedVolume(try grouped.onlyMesh()), 1e-5);
+        try std.testing.expectEqual(@as(u64, 1), report.counts.products[@backingInt(if (case == .valid) diagnostics.Outcome.complete else diagnostics.Outcome.partial)]);
+        if (case == .mixed) try std.testing.expectEqual(61, report.details()[0].sub_id);
+        if (case == .disjoint) try std.testing.expectEqual(diagnostics.Detail.opening_no_intersection, report.details()[0].detail);
+    }
+}
+
+test "orthogonal openings preserve steps and reject colliding f32 planes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const orthogonal = @import("orthogonal_openings.zig");
+    const host = try poly.extrude(a, &.{ .{ 0, 0, 0 }, .{ 4, 0, 0 }, .{ 4, 1, 0 }, .{ 0, 1, 0 } }, .{ 0, 0, 1 }, 3);
+    const stepped = try poly.extrude(a, &.{ .{ 1, 0, 0 }, .{ 3, 0, 0 }, .{ 3, 0.25, 0 }, .{ 2, 0.25, 0 }, .{ 2, 1, 0 }, .{ 1, 1, 0 } }, .{ 0, 0, 1 }, 2);
+    const grid = (try orthogonal.subtract(a, host, &.{stepped})).?;
+    var budget: poly.Budget = .{};
+    try poly.validate(a, &budget, grid);
+    const mesh = (try buildMeshFromIndexedFaceted(a, grid, null)).?;
+    try std.testing.expectApproxEqAbs(@as(f64, 9.5), signedVolume(mesh), 1e-6);
+
+    const far = try poly.extrude(a, &.{ .{ 1000000, 0, 0 }, .{ 1000004, 0, 0 }, .{ 1000004, 1, 0 }, .{ 1000000, 1, 0 } }, .{ 0, 0, 1 }, 3);
+    const slit = try poly.extrude(a, &.{ .{ 1000001, 0, 0 }, .{ 1000001.01, 0, 0 }, .{ 1000001.01, 1, 0 }, .{ 1000001, 1, 0 } }, .{ 0, 0, 1 }, 2);
+    try std.testing.expect(try orthogonal.subtract(a, far, &.{slit}) == null);
+}
 
 test "IfcFacetedBrep box resolves via direct passthrough" {
     const a = std.testing.allocator;
@@ -5131,6 +5680,47 @@ test "IfcFacetedBrep box resolves via direct passthrough" {
     try std.testing.expectApproxEqAbs(@as(f64, 0.0), minp[0], 1e-4);
     try std.testing.expectApproxEqAbs(@as(f64, 1.0), maxp[0], 1e-4);
     try std.testing.expectApproxEqAbs(@as(f64, 1.0), maxp[2], 1e-4);
+}
+
+test "clipped near-collinear extrusion uses only the selected outer context precision" {
+    const a = std.testing.allocator;
+    const src = step_fixture.document("IFC2X3", &.{
+        test_model_context,
+        "#1=IFCCARTESIANPOINT((0.,0.));",
+        "#2=IFCCARTESIANPOINT((4.,0.));",
+        "#3=IFCCARTESIANPOINT((4.,1.));",
+        "#4=IFCCARTESIANPOINT((2.,1.00000001));",
+        "#5=IFCCARTESIANPOINT((0.,1.));",
+        "#6=IFCPOLYLINE((#1,#2,#3,#4,#5,#1));",
+        "#7=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#6);",
+        "#8=IFCDIRECTION((0.,0.,1.));",
+        "#9=IFCEXTRUDEDAREASOLID(#7,#990002,#8,3.);",
+        "#10=IFCCARTESIANPOINT((0.,0.,1.));",
+        "#11=IFCAXIS2PLACEMENT3D(#10,$,$);",
+        "#12=IFCPLANE(#11);",
+        "#13=IFCHALFSPACESOLID(#12,.T.);",
+        "#14=IFCBOOLEANCLIPPINGRESULT(.DIFFERENCE.,#9,#13);",
+        "#15=IFCPLANE(#990002);",
+        "#16=IFCHALFSPACESOLID(#15,.T.);",
+        "#17=IFCBOOLEANCLIPPINGRESULT(.DIFFERENCE.,#14,#16);",
+        "#20=IFCSHAPEREPRESENTATION(#990003,'Body','Clipping',(#17));",
+        "#21=IFCPRODUCTDEFINITIONSHAPE($,$,(#20));",
+        "#22=IFCWALL('loose',$,$,$,$,$,#21,$);",
+        "#30=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-10,#990002,$);",
+        "#31=IFCSHAPEREPRESENTATION(#30,'Body','Clipping',(#17));",
+        "#32=IFCPRODUCTDEFINITIONSHAPE($,$,(#31));",
+        "#33=IFCWALL('tight',$,$,$,$,$,#32,$);",
+    });
+    var file = try parser.parseBytes(a, src, "clipped.ifc");
+    defer file.deinit();
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    const openings: void_graph_mod.OpeningsIndex = .empty;
+    const identity = mapping_mod.Mat4.identity();
+    var mesh = (try mapBodyItemMeshUncached(a, &openings, &file, scratch.allocator(), file.byId(17).?, identity, file.byId(22), true, identity, null, null, null, null)).?;
+    defer mesh.deinit();
+    try std.testing.expectApproxEqAbs(@as(f64, 8), signedVolume(mesh), 1e-5);
+    try std.testing.expectError(error.IncompleteGeometry, mapBodyItemMeshUncached(a, &openings, &file, scratch.allocator(), file.byId(17).?, identity, file.byId(33), true, identity, null, null, null, null));
 }
 
 test "IfcBooleanClippingResult subtracts an extruded operand" {
@@ -5528,6 +6118,71 @@ test "IfcHalfSpaceSolid with AgreementFlag .T. keeps the complement above the pl
     try expectHalfSpaceClip(".T.", 1, 3, 8);
 }
 
+test "oblique half-space through the unrounded top edge of an extrusion" {
+    const a = std.testing.allocator;
+    const src = step_fixture.document("IFC2X3", &.{
+        "#1=IFCDIRECTION((0.,0.,1.));",
+        "#2=IFCCARTESIANPOINT((40.,105.,0.));",
+        "#3=IFCAXIS2PLACEMENT3D(#2,$,$);",
+        "#4=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,80.,190.);",
+        "#5=IFCEXTRUDEDAREASOLID(#4,#3,#1,315.000133946);",
+        "#6=IFCCARTESIANPOINT((0.,162.500066973,162.500066973));",
+        "#7=IFCDIRECTION((0.,-1.,-1.));",
+        "#15=IFCDIRECTION((0.,1.,-1.));",
+        "#8=IFCAXIS2PLACEMENT3D(#6,#7,#15);",
+        "#9=IFCPLANE(#8);",
+        "#10=IFCHALFSPACESOLID(#9,.T.);",
+        "#11=IFCBOOLEANCLIPPINGRESULT(.DIFFERENCE.,#5,#10);",
+        "#12=IFCSHAPEREPRESENTATION($,'Body','Clipping',(#11));",
+        "#13=IFCPRODUCTDEFINITIONSHAPE($,$,(#12));",
+        "#14=IFCBUILDINGELEMENTPROXY('G',$,$,$,$,$,#13,$,$);",
+    });
+    var file = try parser.parseBytes(a, src, "edge.ifc");
+    defer file.deinit();
+    var grouped = try GroupedTestGeometry.init(a, &file, file.byId(14).?, .{});
+    defer grouped.deinit();
+    const mesh = try grouped.onlyMesh();
+    try std.testing.expectApproxEqRel(@as(f64, 80 * (190 * 315.000133946 - 190 * 190 / 2)), signedVolume(mesh), 1e-6);
+}
+
+test "clipped I-section retains all four web fillets" {
+    const a = std.testing.allocator;
+    const src = step_fixture.document("IFC2X3", &.{
+        "#1=IFCDIRECTION((0.,0.,1.));",
+        "#2=IFCISHAPEPROFILEDEF(.AREA.,'HEA180',$,180.,171.,6.,9.5,15.);",
+        "#3=IFCEXTRUDEDAREASOLID(#2,$,#1,400.);",
+        "#4=IFCCARTESIANPOINT((0.,0.,300.));",
+        "#5=IFCAXIS2PLACEMENT3D(#4,$,$);",
+        "#6=IFCPLANE(#5);",
+        "#7=IFCHALFSPACESOLID(#6,.F.);",
+        "#8=IFCBOOLEANCLIPPINGRESULT(.DIFFERENCE.,#3,#7);",
+        "#9=IFCSHAPEREPRESENTATION($,'Body','Clipping',(#17));",
+        "#10=IFCPRODUCTDEFINITIONSHAPE($,$,(#9));",
+        "#11=IFCBEAM('G',$,$,$,$,$,#10,$);",
+        "#12=IFCCARTESIANPOINT((0.,0.,50.));",
+        "#13=IFCDIRECTION((0.1,0.,1.));",
+        "#14=IFCAXIS2PLACEMENT3D(#12,#13,#18);",
+        "#15=IFCPLANE(#14);",
+        "#16=IFCHALFSPACESOLID(#15,.T.);",
+        "#17=IFCBOOLEANCLIPPINGRESULT(.DIFFERENCE.,#8,#16);",
+        "#18=IFCDIRECTION((0.,1.,0.));",
+    });
+    var file = try parser.parseBytes(a, src, "fillets.ifc");
+    defer file.deinit();
+    var grouped = try GroupedTestGeometry.init(a, &file, file.byId(11).?, .{});
+    defer grouped.deinit();
+    const mesh = try grouped.onlyMesh();
+    // The oblique end cuts the symmetric section at z = 50 - 0.1 x.
+    // Each generator has just two endpoints, one on each plane.
+    for (0..mesh.nv) |i| {
+        const x = mesh.verts[3 * i];
+        const z = mesh.verts[3 * i + 2];
+        try std.testing.expect(z == 300 or @abs(z - (50 - 0.1 * x)) < 1e-5);
+    }
+    const area = 2 * 180 * 9.5 + (171 - 2 * 9.5) * 6 + (4 - std.math.pi) * 15 * 15;
+    try std.testing.expectApproxEqRel(@as(f64, area * 250), @abs(signedVolume(mesh)), 0.001);
+}
+
 fn affineFixture(comptime geometry: []const u8, comptime item: []const u8, comptime operator: []const u8) []const u8 {
     return step_fixture.document("IFC4", &.{
         test_model_context,
@@ -5851,6 +6506,61 @@ test "nested CSG and oblique bounded half-spaces use the polyhedral depth limit"
     try std.testing.expect(issues.has(.boolean_depth));
 }
 
+test "adjacent bounded roof cuts preserve a doorway through a thin wall" {
+    const a = std.testing.allocator;
+    const source = step_fixture.document("IFC4", &.{
+        "#1=IFCCARTESIANPOINT((0.,0.,0.));",
+        "#2=IFCAXIS2PLACEMENT3D(#1,$,$);",
+        "#3=IFCDIRECTION((0.,0.,1.));",
+        "#4=IFCCARTESIANPOINT((0.85,0.));",
+        "#5=IFCAXIS2PLACEMENT2D(#4,$);",
+        "#6=IFCRECTANGLEPROFILEDEF(.AREA.,$,#5,1.7,0.125);",
+        "#7=IFCEXTRUDEDAREASOLID(#6,#2,#3,4.25360372736966);",
+        "#8=IFCLOCALPLACEMENT($,#2);",
+        "#9=IFCCARTESIANPOINT((1.075,0.45));",
+        "#10=IFCAXIS2PLACEMENT2D(#9,$);",
+        "#11=IFCRECTANGLEPROFILEDEF(.AREA.,$,#10,2.15,0.9);",
+        "#12=IFCCARTESIANPOINT((0.585,-0.0625,0.));",
+        "#13=IFCAXIS2PLACEMENT3D(#12,#20,#3);",
+        "#14=IFCEXTRUDEDAREASOLID(#11,#13,#3,0.125);",
+        "#15=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#14));",
+        "#16=IFCPRODUCTDEFINITIONSHAPE($,$,(#15));",
+        "#17=IFCWALL('w',$,$,$,$,#8,$,$,$);",
+        "#18=IFCOPENINGELEMENT('o',$,$,$,$,#8,#16,$,$);",
+        "#19=IFCRELVOIDSELEMENT('r',$,$,$,#17,#18);",
+        "#20=IFCDIRECTION((0.,1.,0.));",
+        "#21=IFCCARTESIANPOINT((0.,-0.0625,4.23380567232909));",
+        "#22=IFCDIRECTION((0.,0.156434465040231,-0.987688340595138));",
+        "#23=IFCDIRECTION((1.,0.,0.));",
+        "#24=IFCAXIS2PLACEMENT3D(#21,#22,#23);",
+        "#25=IFCPLANE(#24);",
+        "#26=IFCAXIS2PLACEMENT3D(#21,$,$);",
+        "#27=IFCCARTESIANPOINT((0.,0.));",
+        "#28=IFCCARTESIANPOINT((0.2,0.));",
+        "#29=IFCCARTESIANPOINT((0.2,0.125));",
+        "#30=IFCCARTESIANPOINT((0.,0.125));",
+        "#31=IFCPOLYLINE((#27,#28,#29,#30,#27));",
+        "#32=IFCPOLYGONALBOUNDEDHALFSPACE(#25,.T.,#26,#31);",
+        "#33=IFCBOOLEANCLIPPINGRESULT(.DIFFERENCE.,#7,#32);",
+        "#34=IFCCARTESIANPOINT((1.7,0.));",
+        "#35=IFCCARTESIANPOINT((1.7,0.125));",
+        "#36=IFCPOLYLINE((#28,#34,#35,#29,#28));",
+        "#37=IFCPOLYGONALBOUNDEDHALFSPACE(#25,.T.,#26,#36);",
+        "#38=IFCBOOLEANCLIPPINGRESULT(.DIFFERENCE.,#33,#37);",
+    });
+    var file = try parser.parseBytes(a, source, "roof.ifc");
+    defer file.deinit();
+    var openings = try void_graph_mod.buildOpeningsIndex(&file, a);
+    defer void_graph_mod.deinitOpeningsIndex(&openings, a);
+    const id = mapping_mod.Mat4.identity();
+    var issues = diagnostics.Issues{};
+    var wall = (try mapBodyItemMeshUncached(a, &openings, &file, a, file.byId(38).?, id, file.byId(17).?, true, id, null, &issues, null, null)).?;
+    defer wall.deinit();
+    try std.testing.expect(!issues.incomplete());
+    const height = (4.23380567232909 + 4.25360372736966) / 2.0;
+    try std.testing.expectApproxEqAbs(@as(f64, (1.7 * height - 0.9 * 2.15) * 0.125), meshSignedVolume6(wall) / 6, 1e-6);
+}
+
 test "polygonal clipping results cut solids, walls with openings and mapped walls" {
     const a = std.testing.allocator;
     const source = @import("../testing/step_fixture.zig").document("IFC4", &.{
@@ -5979,7 +6689,119 @@ test "polygonal clipping results cut solids, walls with openings and mapped wall
     }
 }
 
-test "polygonal clipping boundary follows circle and ellipse arcs" {
+test "adaptive curved slab recenters its full-depth opening with the host" {
+    const a = std.testing.allocator;
+    const source = step_fixture.document("IFC4", &.{
+        test_model_context,
+        "#1=IFCCARTESIANPOINT((194.48854,219.62223,-0.32));",
+        "#2=IFCAXIS2PLACEMENT3D(#1,$,$);",
+        "#3=IFCDIRECTION((0.,0.,1.));",
+        "#4=IFCCIRCLEPROFILEDEF(.AREA.,$,$,2.1);",
+        "#5=IFCEXTRUDEDAREASOLID(#4,#2,#3,0.47);",
+        "#6=IFCSHAPEREPRESENTATION(#990003,'Body','SweptSolid',(#5));",
+        "#7=IFCPRODUCTDEFINITIONSHAPE($,$,(#6));",
+        "#8=IFCSLAB('slab',$,$,$,$,$,#7,$,.ROOF.);",
+        "#9=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,1.,0.8);",
+        "#10=IFCEXTRUDEDAREASOLID(#9,#2,#3,0.47);",
+        "#11=IFCSHAPEREPRESENTATION(#990003,'Body','SweptSolid',(#10));",
+        "#12=IFCPRODUCTDEFINITIONSHAPE($,$,(#11));",
+        "#13=IFCOPENINGELEMENT('opening',$,$,$,$,$,#12,$,$);",
+        "#14=IFCRELVOIDSELEMENT('void',$,$,$,#8,#13);",
+    });
+    var file = try parser.parseBytes(a, source, "curved-slab.ifc");
+    defer file.deinit();
+    var context = try PreparationContext.initWithQuality(a, &file, 0, .{ .chord_error_metres = 0.0005, .max_angle_radians = 0.35 });
+    defer context.deinit();
+    var markers: preparation_context_mod.SourceMarkers = .{};
+    defer markers.deinit(a);
+    var measurements: absolute.Groups = .{ .allocator = a };
+    defer measurements.values.deinit(a);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const groups = (try walkElementGroupedForRenderMeasured(&context, &file, arena.allocator(), a, file.byId(8).?, .{}, &markers, &measurements)).?;
+    defer for (groups) |*group| group.mesh.deinit();
+    try std.testing.expectEqual(@as(usize, 1), groups.len);
+    const n: f64 = @floatFromInt(try context.curve_quality.?.segments(2.1, std.math.tau, 3));
+    const area = n * 2.1 * 2.1 * @sin(std.math.tau / n) / 2;
+    try std.testing.expect(groups[0].projected_openings);
+    try std.testing.expectApproxEqAbs((area - 0.8) * 0.47, signedVolume(groups[0].mesh), 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f64, 194.48854), groups[0].map_transform.m[3], 0.001);
+}
+
+test "a duplicate bottom recess accepts edge subdivisions but never a notch" {
+    const a = std.testing.allocator;
+    const source = @import("../testing/step_fixture.zig").document("IFC4", &.{
+        "#1=IFCCARTESIANPOINT((0.,0.,2.));",
+        "#2=IFCAXIS2PLACEMENT3D(#1,$,$);",
+        "#3=IFCDIRECTION((0.,0.,-1.));",
+        "#4=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,6.,4.);",
+        "#5=IFCEXTRUDEDAREASOLID(#4,#2,#3,2.);",
+        "#6=IFCCARTESIANPOINT((0.,0.,0.5));",
+        "#7=IFCDIRECTION((1.,0.,0.));",
+        "#8=IFCAXIS2PLACEMENT3D(#6,#3,#7);",
+        "#9=IFCPLANE(#8);",
+        "#10=IFCCARTESIANPOINT((-1.,-1.));",
+        "#11=IFCCARTESIANPOINT((1.,-1.));",
+        "#12=IFCCARTESIANPOINT((1.,1.));",
+        "#13=IFCCARTESIANPOINT((-1.,1.));",
+        "#14=IFCCARTESIANPOINT((0.,-1.));",
+        "#15=IFCPOLYLINE((#10,#14,#11,#12,#13,#10));",
+        "#16=IFCPOLYGONALBOUNDEDHALFSPACE(#9,.F.,#2,#15);",
+        "#17=IFCBOOLEANCLIPPINGRESULT(.DIFFERENCE.,#5,#16);",
+        "#18=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,2.,2.);",
+        "#19=IFCAXIS2PLACEMENT3D(#6,$,$);",
+        "#20=IFCEXTRUDEDAREASOLID(#18,#19,#3,0.5);",
+        "#21=IFCBOOLEANRESULT(.DIFFERENCE.,#17,#20);",
+        "#22=IFCCARTESIANPOINT((0.,-0.9));",
+        "#23=IFCPOLYLINE((#10,#22,#11,#12,#13,#10));",
+        "#24=IFCPOLYGONALBOUNDEDHALFSPACE(#9,.F.,#2,#23);",
+        "#25=IFCBOOLEANCLIPPINGRESULT(.DIFFERENCE.,#5,#24);",
+        "#26=IFCBOOLEANRESULT(.DIFFERENCE.,#25,#20);",
+    });
+    var file = try @import("../parser/parser.zig").parseBytes(a, source, "recess.ifc");
+    defer file.deinit();
+    const id = mapping_mod.Mat4.identity();
+    var result = (try localSweep(a, a, &file, file.byId(21).?, null, null, id, &.empty)).?;
+    defer result.mesh.deinit();
+    try std.testing.expectApproxEqAbs(@as(f64, 46), meshSignedVolume6(result.mesh) / 6, 1e-6);
+    try std.testing.expect(try localSweep(a, a, &file, file.byId(26).?, null, null, id, &.empty) == null);
+}
+
+test "tiled cuts on a horizontal beam can trim the opposite end" {
+    const a = std.testing.allocator;
+    const source = @import("../testing/step_fixture.zig").document("IFC4", &.{
+        "#1=IFCCARTESIANPOINT((0.,0.,0.));",
+        "#2=IFCDIRECTION((1.,0.,0.));",
+        "#3=IFCDIRECTION((0.,0.,1.));",
+        "#4=IFCAXIS2PLACEMENT3D(#1,#2,#3);",
+        "#5=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,2.,2.);",
+        "#6=IFCEXTRUDEDAREASOLID(#5,#4,#3,5.);",
+        "#7=IFCCARTESIANPOINT((4.,0.,0.));",
+        "#8=IFCAXIS2PLACEMENT3D(#7,#2,#3);",
+        "#9=IFCPLANE(#8);",
+        "#10=IFCCARTESIANPOINT((-1.,-1.));",
+        "#11=IFCCARTESIANPOINT((1.,-1.));",
+        "#12=IFCCARTESIANPOINT((1.,1.));",
+        "#13=IFCCARTESIANPOINT((-1.,1.));",
+        "#14=IFCCARTESIANPOINT((0.,-1.));",
+        "#15=IFCCARTESIANPOINT((0.,1.));",
+        "#16=IFCPOLYLINE((#10,#14,#15,#13,#10));",
+        "#17=IFCPOLYLINE((#14,#11,#12,#15,#14));",
+        "#18=IFCPOLYGONALBOUNDEDHALFSPACE(#9,.F.,#4,#16);",
+        "#19=IFCPOLYGONALBOUNDEDHALFSPACE(#9,.F.,#4,#17);",
+        "#20=IFCBOOLEANCLIPPINGRESULT(.DIFFERENCE.,#6,#18);",
+        "#21=IFCBOOLEANCLIPPINGRESULT(.DIFFERENCE.,#20,#19);",
+    });
+    var file = try @import("../parser/parser.zig").parseBytes(a, source, "beam.ifc");
+    defer file.deinit();
+    const item = file.byId(21).?;
+    var mesh = (try poly.clipTiledEnd(a, a, &file, item, .{ .origin = .{ 0.25, 0, 0 }, .inward = .{ 1, 0.1, 0 } })).?;
+    defer mesh.deinit();
+    try std.testing.expectApproxEqAbs(@as(f64, 15), meshSignedVolume6(mesh) / 6, 1e-6);
+    try std.testing.expect(try poly.clipTiledEnd(a, a, &file, item, .{ .origin = .{ 0, 0, 0 }, .inward = .{ 1, 0.1, 0 } }) == null);
+}
+
+test "polygonal clipping boundary follows trimmed lines and conic arcs" {
     const a = std.testing.allocator;
     const source = @import("../testing/step_fixture.zig").document("IFC4", &.{
         "#1=IFCCARTESIANPOINT((0.,0.,0.));",
@@ -6011,16 +6833,37 @@ test "polygonal clipping boundary follows circle and ellipse arcs" {
         "#27=IFCCOMPOSITECURVE((#22,#26),.F.);",
         "#28=IFCPOLYGONALBOUNDEDHALFSPACE(#6,.F.,#2,#27);",
         "#29=IFCBOOLEANCLIPPINGRESULT(.DIFFERENCE.,#3,#28);",
+        // Replace the ellipse's closing chord with equivalent trimmed lines.
+        "#30=IFCDIRECTION((3.,0.));",
+        "#31=IFCVECTOR(#30,2.);",
+        "#32=IFCLINE(#7,#31);",
+        "#33=IFCTRIMMEDCURVE(#32,(IFCPARAMETERVALUE(2.)),(IFCPARAMETERVALUE(-2.)),.F.,.PARAMETER.);",
+        "#34=IFCCOMPOSITECURVESEGMENT(.CONTINUOUS.,.F.,#33);",
+        "#35=IFCCOMPOSITECURVE((#11,#34),.F.);",
+        "#36=IFCPOLYGONALBOUNDEDHALFSPACE(#6,.F.,#2,#35);",
+        "#37=IFCBOOLEANCLIPPINGRESULT(.DIFFERENCE.,#3,#36);",
+        "#38=IFCTRIMMEDCURVE(#32,(#12),(#13),.T.,.CARTESIAN.);",
+        "#39=IFCCOMPOSITECURVESEGMENT(.CONTINUOUS.,.T.,#38);",
+        "#40=IFCCOMPOSITECURVE((#11,#39),.F.);",
+        "#41=IFCPOLYGONALBOUNDEDHALFSPACE(#6,.F.,#2,#40);",
+        "#42=IFCBOOLEANCLIPPINGRESULT(.DIFFERENCE.,#3,#41);",
+        "#43=IFCCARTESIANPOINT((9.,6.));",
+        "#44=IFCTRIMMEDCURVE(#32,(#12),(#43),.T.,.CARTESIAN.);",
+        "#45=IFCCOMPOSITECURVESEGMENT(.CONTINUOUS.,.T.,#44);",
+        "#46=IFCCOMPOSITECURVE((#11,#45),.F.);",
+        "#47=IFCPOLYGONALBOUNDEDHALFSPACE(#6,.F.,#2,#46);",
     });
     var file = try @import("../parser/parser.zig").parseBytes(a, source, "arcs.ifc");
     defer file.deinit();
     const openings: void_graph_mod.OpeningsIndex = .empty;
     const id = mapping_mod.Mat4.identity();
-    for ([_]struct { u64, f64 }{ .{ 18, 4 * std.math.pi }, .{ 29, 2 * std.math.pi } }) |case| {
+    try std.testing.expectError(error.MalformedGeometry, mapping_mod.mapHalfSpaceBoundary(&file, a, file.byId(47).?, null, null));
+    for ([_]struct { u64, f64 }{ .{ 18, 4 * std.math.pi }, .{ 29, 2 * std.math.pi }, .{ 37, 4 * std.math.pi }, .{ 42, 4 * std.math.pi } }) |case| {
         var issues = diagnostics.Issues{};
         var mesh = (try mapBodyItemMeshWithBooleans(a, &openings, &file, a, file.byId(case[0]).?, id, null, false, id, null, null, &issues, null, null)).?;
         defer mesh.deinit();
         // The removed half disc is one deep; sampled arcs lose under 1 % of it.
+        try std.testing.expect(!issues.incomplete());
         const removed = 200 - meshSignedVolume6(mesh) / 6;
         try std.testing.expect(removed < case[1] + 1e-4 and removed > 0.99 * case[1]);
     }

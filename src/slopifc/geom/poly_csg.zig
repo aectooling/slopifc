@@ -28,38 +28,46 @@ pub const Budget = struct {
     }
 };
 
-noinline fn normalAt(a: V, b: V, c: V) V {
+// Share vector routines in size-sensitive WASM builds. On native targets
+// keep intermediate vectors in registers inside the CSG inner loops.
+const vector_call = if (@import("builtin").target.cpu.arch.isWasm()) .never_inline else .always_inline;
+
+inline fn normalAt(a: V, b: V, c: V) V {
+    return @call(vector_call, triangleNormal, .{ a, b, c });
+}
+fn triangleNormal(a: V, b: V, c: V) V {
     return v.cross(v.sub(b, a), v.sub(c, a));
 }
-noinline fn distanceToPlane(p: V, origin: V, normal: V) f64 {
+inline fn distanceToPlane(p: V, origin: V, normal: V) f64 {
+    return @call(vector_call, signedDistance, .{ p, origin, normal });
+}
+fn signedDistance(p: V, origin: V, normal: V) f64 {
     return v.dot(v.sub(p, origin), normal);
 }
 
-// Share the scalar vector routines between the cold splitting, classification
-// and stitching loops in ReleaseFast WASM.
-noinline fn add(a: V, b: V) V {
-    return v.add(a, b);
+inline fn add(a: V, b: V) V {
+    return @call(vector_call, v.add, .{ a, b });
 }
-noinline fn sub(a: V, b: V) V {
-    return v.sub(a, b);
+inline fn sub(a: V, b: V) V {
+    return @call(vector_call, v.sub, .{ a, b });
 }
-noinline fn cross(a: V, b: V) V {
-    return v.cross(a, b);
+inline fn cross(a: V, b: V) V {
+    return @call(vector_call, v.cross, .{ a, b });
 }
-noinline fn scale(a: V, b: f64) V {
-    return v.scale(a, b);
+inline fn scale(a: V, b: f64) V {
+    return @call(vector_call, v.scale, .{ a, b });
 }
-noinline fn length(a: V) f64 {
-    return v.length(a);
+inline fn length(a: V) f64 {
+    return @call(vector_call, v.length, .{a});
 }
-noinline fn dot(a: V, b: V) f64 {
-    return v.dot(a, b);
+inline fn dot(a: V, b: V) f64 {
+    return @call(vector_call, v.dot, .{ a, b });
 }
-const Box = struct {
+pub const Box = struct {
     lo: V,
     hi: V,
 
-    noinline fn of(points: []const V) Box {
+    pub noinline fn of(points: []const V) Box {
         @branchHint(.cold);
         var b: Box = .{ .lo = points[0], .hi = points[0] };
         for (points[1..]) |p| for (0..3) |i| {
@@ -69,9 +77,20 @@ const Box = struct {
         return b;
     }
 
-    noinline fn overlaps(b: Box, c: Box, eps: f64) bool {
+    inline fn overlaps(b: Box, c: Box, eps: f64) bool {
+        return @call(vector_call, overlapsExpanded, .{ b, c, eps });
+    }
+
+    fn overlapsExpanded(b: Box, c: Box, eps: f64) bool {
         @branchHint(.cold);
         for (0..3) |i| if (b.lo[i] > c.hi[i] + eps or c.lo[i] > b.hi[i] + eps) return false;
+        return true;
+    }
+
+    // Regularized subtraction cannot remove volume across a shared face,
+    // edge or vertex. Do not subdivide a host along a touching cutter.
+    pub fn overlapsVolume(b: Box, c: Box) bool {
+        for (0..3) |i| if (b.hi[i] <= c.lo[i] or c.hi[i] <= b.lo[i]) return false;
         return true;
     }
 };
@@ -158,7 +177,7 @@ const Edges = struct {
     }
 };
 
-noinline fn validate(a: A, budget: *Budget, s: PolySolid) E!void {
+pub noinline fn validate(a: A, budget: *Budget, s: PolySolid) E!void {
     @branchHint(.cold);
     if (s.tris.len == 0 or s.verts.len == 0) return error.BooleanOperationFailed;
     const edges = try Edges.init(a, budget, s);
@@ -402,6 +421,7 @@ pub noinline fn combine(a: A, budget: *Budget, lhs: PolySolid, rhs: PolySolid, o
     };
     const l = Box.of(lhs.verts);
     const r = Box.of(rhs.verts);
+    if (op == .subtract and !l.overlapsVolume(r)) return lhs;
     var org: V = undefined;
     var span: V = undefined;
     for (0..3) |i| {
@@ -556,9 +576,11 @@ noinline fn straightBoundary(a: A, file: *File, curve: Entity) ![]V {
     return pts;
 }
 
+pub const EndPlane = struct { origin: V, inward: V };
+
 // When bounded top cuts tile a rectangular wall, build the roof directly.
 // Omit interior sides and require every seam to close in the welded solid.
-pub noinline fn tiledRoof(allocator: A, scratch: A, file: *File, base: Entity, cuts: []const Entity) !?geom.MeshType {
+noinline fn tiledRoof(allocator: A, scratch: A, file: *File, base: Entity, cuts: []const Entity, lower: ?EndPlane) !?geom.MeshType {
     if (cuts.len < 2 or !(try refAt(file, base, 0)).isType("IFCRECTANGLEPROFILEDEF")) return null;
     var arena = std.heap.ArenaAllocator.init(scratch);
     defer arena.deinit();
@@ -567,10 +589,21 @@ pub noinline fn tiledRoof(allocator: A, scratch: A, file: *File, base: Entity, c
     const node = (try mapping.mapExtrudedAreaSolidWithQuality(file, a, base, &issues, null)) orelse return null;
     if (node != .extrude or issues.incomplete()) return null;
     const ex = node.extrude;
-    if (ex.dir[0] != 0 or ex.dir[1] != 0 or ex.dir[2] <= 0 or ex.base_loop.len != 4) return null;
-    const box = Box.of(ex.base_loop);
+    if (ex.base_loop.len != 4) return null;
+    // The tiled end can face along the length of a beam. Compare footprints
+    // and plane heights in the extrusion frame, then restore item coordinates.
+    const placement = if (ex.dir[0] != 0 or ex.dir[1] != 0 or ex.dir[2] < 0)
+        try placement3(file, base, 1)
+    else
+        mapping.Mat4.identity();
+    const inverse = placement.invertOrthonormal();
+    const dir = inverse.transformVec(ex.dir);
+    if (dir[0] != 0 or dir[1] != 0 or dir[2] <= 0) return null;
+    var corners: [4]V = undefined;
+    for (ex.base_loop, &corners) |pt, *q| q.* = inverse.transformPoint(pt);
+    const box = Box.of(&corners);
     if (box.lo[2] != box.hi[2]) return null;
-    for (ex.base_loop) |pt| for (0..2) |k| {
+    for (corners) |pt| for (0..2) |k| {
         if (pt[k] != box.lo[k] and pt[k] != box.hi[k]) return null;
     };
     var budget = Budget{};
@@ -580,8 +613,8 @@ pub noinline fn tiledRoof(allocator: A, scratch: A, file: *File, base: Entity, c
     for (cuts) |cut| {
         const surface = try refAt(file, cut, 0);
         if (!surface.isType("IFCPLANE")) return null;
-        const plane = try placement3(file, surface, 0);
-        const frame = try placement3(file, cut, 2);
+        const plane = mapping.Mat4.mul(inverse, try placement3(file, surface, 0));
+        const frame = mapping.Mat4.mul(inverse, try placement3(file, cut, 2));
         const sense = try enumAt(cut, 1);
         if (!mapping.sameType(sense, ".T.") and !mapping.sameType(sense, ".F.")) return null;
         const normal = scale(axisZ(&plane), if (mapping.sameType(sense, ".T.")) 1 else -1);
@@ -616,7 +649,23 @@ pub noinline fn tiledRoof(allocator: A, scratch: A, file: *File, base: Entity, c
     }
     const expected = (box.hi[0] - box.lo[0]) * (box.hi[1] - box.lo[1]);
     if (@abs(area - expected) > eps * expected) return null;
+    // A nearly flush cut of the opposite end can collapse the thin triangles
+    // produced by clipping the f32 mesh. Move that cap in f64 only if the
+    // plane spans the entire footprint and stays strictly below the roof.
+    if (lower) |end| {
+        const normal = inverse.transformVec(end.inward);
+        if (normal[2] <= 1e-9) return null;
+        const origin = inverse.transformPoint(end.origin);
+        for (b.verts.items) |*p| {
+            const dz = dot(normal, sub(origin, p.*)) / normal[2];
+            if (p[2] == box.lo[2]) {
+                if (dz < -eps) return null;
+                p[2] += @max(0, dz);
+            } else if (dz >= -eps) return null;
+        }
+    }
     try validate(a, &budget, b.solid());
+    for (b.verts.items) |*pt| pt.* = placement.transformPoint(pt.*);
     var mesh = (try geom.build_mesh(allocator, b.solid(), null)) orelse return null;
     errdefer mesh.deinit();
     if (!try castPreservesBoundary(a, b.solid(), mesh) or !(geom.volume6(mesh) > 0)) {
@@ -626,18 +675,36 @@ pub noinline fn tiledRoof(allocator: A, scratch: A, file: *File, base: Entity, c
     return mesh;
 }
 
-pub fn horizontalPocket(a: A, file: *File, item: Entity) ![]V {
+pub noinline fn clipTiledEnd(allocator: A, scratch: A, file: *File, item: Entity, lower: ?EndPlane) !?geom.MeshType {
+    var cuts: [max_depth]Entity = undefined;
+    var n: usize = 0;
+    var base = item;
+    while (base.isType("IFCBOOLEANCLIPPINGRESULT") and n < cuts.len) {
+        if (!mapping.sameType(try enumAt(base, 0), ".DIFFERENCE.")) return null;
+        const cut = try refAt(file, base, 2);
+        if (!cut.isType("IFCPOLYGONALBOUNDEDHALFSPACE")) return null;
+        cuts[n] = cut;
+        n += 1;
+        base = try refAt(file, base, 1);
+    }
+    if (!base.isType("IFCEXTRUDEDAREASOLID")) return null;
+    return tiledRoof(allocator, scratch, file, base, cuts[0..n], lower);
+}
+
+pub const Pocket = struct { ring: []V, direction: f64 };
+
+pub fn horizontalPocket(a: A, file: *File, item: Entity) !Pocket {
     const surface = try refAt(file, item, 0);
     if (!surface.isType("IFCPLANE") or !mapping.sameType(try enumAt(item, 1), ".F.")) return error.InvalidBoolean;
     const plane = try placement3(file, surface, 0);
     const frame = try placement3(file, item, 2);
-    if (axisZ(&plane)[2] != 1 or @abs(axisZ(&frame)[2]) != 1) return error.InvalidBoolean;
+    if (@abs(axisZ(&plane)[2]) != 1 or @abs(axisZ(&frame)[2]) != 1) return error.InvalidBoolean;
     const base = try straightBoundary(a, file, try refAt(file, item, 3));
     for (base) |*pt| {
         pt.* = frame.transformPoint(pt.*);
         pt[2] = axisOrigin(&plane)[2];
     }
-    return base;
+    return .{ .ring = base, .direction = axisZ(&plane)[2] };
 }
 
 // For an already tessellated host, sweep the bounded base plane far
@@ -767,6 +834,115 @@ noinline fn isRigidOrthonormal(m: geom.mapping.Mat4) bool {
     return true;
 }
 
+// A mitre cutter may be the entire end of the sweep, already bounded by
+// the same side faces. Recognize a pair of caps joined only by the sides
+// of the profile. The cutter's triangulation and vertex order can differ.
+fn hasSweepSides(s: PolySolid, order: ?[]const usize, axis: V) bool {
+    const n = s.verts.len / 2;
+    var caps = [_]usize{ 0, 0 };
+    for (s.tris) |t| {
+        var ids: [3]usize = undefined;
+        for (t, &ids) |i, *j| j.* = if (order) |map| map[i] else i;
+        const end = ids[0] / n;
+        if (ids[1] / n == end and ids[2] / n == end) {
+            const normal = normalAt(s.verts[t[0]], s.verts[t[1]], s.verts[t[2]]);
+            if (if (end == 0) dot(normal, axis) >= 0 else dot(normal, axis) <= 0) return false;
+            caps[end] += 1;
+        } else {
+            const i = ids[0] % n;
+            const j = if (ids[1] % n != i) ids[1] % n else ids[2] % n;
+            if ((i + 1) % n != j and (j + 1) % n != i) return false;
+            for (ids) |k| if (k % n != i and k % n != j) return false;
+        }
+    }
+    return caps[0] == n - 2 and caps[1] == n - 2;
+}
+
+noinline fn matchedEnd(a: A, budget: *Budget, lhs: PolySolid, rhs: PolySolid, tolerance: f64) E!?PolySolid {
+    const n = lhs.verts.len / 2;
+    if (n < 3 or n > 128 or lhs.verts.len != 2 * n or rhs.verts.len != 2 * n or
+        lhs.tris.len != 4 * n - 4 or rhs.tris.len != 4 * n - 4) return null;
+    const axis = v.normalize(sub(lhs.verts[n], lhs.verts[0])) orelse return null;
+    if (!hasSweepSides(lhs, null, axis)) return null;
+    try budget.charge(n * rhs.verts.len);
+    const order = try a.alloc(usize, 2 * n);
+    @memset(order, 2 * n);
+    const points = try a.dupe(V, lhs.verts);
+    var cut_base: ?bool = null;
+    for (lhs.verts[0..n], lhs.verts[n..], 0..) |p, q, i| {
+        const h = dot(sub(q, p), axis);
+        if (h <= 2 * tolerance or length(cross(sub(q, p), axis)) > tolerance * 1e-3) return null;
+        var end: ?usize = null;
+        var cut: ?usize = null;
+        for (rhs.verts, 0..) |r, j| {
+            const d = sub(r, p);
+            if (length(cross(d, axis)) > tolerance) continue;
+            if (order[j] != 2 * n) return null;
+            const base = length(d) <= tolerance;
+            if (base or length(sub(r, q)) <= tolerance) {
+                if (end != null or (cut_base != null and cut_base.? != base)) return null;
+                cut_base = base;
+                end = j;
+            } else {
+                const z = dot(d, axis);
+                if (cut != null or z <= tolerance or z >= h - tolerance or length(cross(d, axis)) > 0.5 * tolerance) return null;
+                cut = j;
+            }
+        }
+        const endpoint = end orelse return null;
+        const crossing = cut orelse return null;
+        const index = if (cut_base.?) i else n + i;
+        order[endpoint] = index;
+        order[crossing] = if (cut_base.?) n + i else i;
+        points[index] = add(p, scale(axis, dot(sub(rhs.verts[crossing], p), axis)));
+    }
+    if (!hasSweepSides(rhs, order, axis)) return null;
+    const face = if (cut_base.?) points[0..n] else points[n..];
+    const normal = v.newellUnitNormal(face) orelse return null;
+    // Keep the cut planar even when the section dimensions on the two
+    // operands differ slightly. Reserve half the allowance for this step.
+    const origin = face[0];
+    const alignment = dot(axis, normal);
+    if (@abs(alignment) < 1e-6) return null;
+    for (face) |*p| {
+        const delta = distanceToPlane(p.*, origin, normal) / alignment;
+        if (@abs(delta) > 0.5 * tolerance) return null;
+        p.* = sub(p.*, scale(axis, delta));
+    }
+    const trimmed: PolySolid = .{ .verts = points, .tris = lhs.tris, .verts_are_welded = true };
+    try validate(a, budget, trimmed);
+    return trimmed;
+}
+
+// Some faceted cutters trace the ends of an extruded layer with sub-micron
+// discrepancies. Only retry a failed difference, using the selected body's
+// precision. Keep the host fixed, and reject a collapsed or turned cutter.
+noinline fn alignedDifference(a: A, budget: *Budget, lhs: PolySolid, rhs: PolySolid, tolerance: f64) E!PolySolid {
+    const box = Box.of(lhs.verts);
+    const points = try a.dupe(V, rhs.verts);
+    var changed = false;
+    for (points) |*p| {
+        const before = p.*;
+        for (0..3) |j| {
+            if (box.hi[j] - box.lo[j] <= 2 * tolerance) continue;
+            if (@abs(p[j] - box.lo[j]) <= tolerance) p[j] = box.lo[j];
+            if (@abs(p[j] - box.hi[j]) <= tolerance) p[j] = box.hi[j];
+        }
+        const displacement = length(sub(before, p.*));
+        if (displacement > tolerance) return error.BooleanOperationFailed;
+        changed = changed or displacement > 0;
+    }
+    if (!changed) return error.BooleanOperationFailed;
+    for (rhs.tris) |t| {
+        const old = normalAt(rhs.verts[t[0]], rhs.verts[t[1]], rhs.verts[t[2]]);
+        const new = normalAt(points[t[0]], points[t[1]], points[t[2]]);
+        if (length(sub(old, new)) > 0.01 * length(old)) return error.BooleanOperationFailed;
+    }
+    const cutter = admit(a, budget, .{ .verts = points, .tris = rhs.tris }) catch |err| return if (err == error.OutOfMemory) err else error.BooleanOperationFailed;
+    if (cutter.verts.len != rhs.verts.len) return error.BooleanOperationFailed;
+    return combine(a, budget, lhs, cutter, .subtract);
+}
+
 const PolyTree = struct {
     a: std.mem.Allocator,
     file: *geom.SchemaFile,
@@ -782,6 +958,16 @@ const PolyTree = struct {
 
     fn hasHostOpenings(tree: *const PolyTree, host_side: bool) bool {
         return host_side and tree.subtract_voids and if (tree.host) |h| tree.openings.contains(h.id) else false;
+    }
+
+    fn cutterTolerance(tree: *const PolyTree, frame: *const geom.frame) ?f64 {
+        const product = tree.host orelse return null;
+        var root = frame;
+        while (root.parent) |p| root = p;
+        const body = tree.file.byId(root.id) orelse return null;
+        const precision = geom.product_precision(tree.file, product, body, false) orelse return null;
+        const units = geom.length_scale(tree.file) orelse return null;
+        return @min(precision, 1e-6 / units);
     }
 
     noinline fn operand(tree: *PolyTree, item: geom.Instance, parent: ?*const geom.frame, host_side: bool) geom.GeomError!PolySolid {
@@ -818,7 +1004,19 @@ const PolyTree = struct {
                 break :hs if (cutter.tris.len == 0) cutter else try admit(tree.a, &tree.budget, cutter);
             } else try tree.operand(r, &frame, false);
             tree.culprit = item.id;
-            return combine(tree.a, &tree.budget, lhs, rhs, op);
+            const faceted_cut = op == .subtract and host_side and r.isType("IFCFACETEDBREP") and
+                tree.accum.isIdentity() and !tree.hasHostOpenings(true);
+            // Preserve the sweep layout for a second mitre on the other end.
+            // The general operation splits coincident faces into fragments.
+            if (faceted_cut and lhs.verts.len == rhs.verts.len and lhs.verts.len <= 256) {
+                if (tree.cutterTolerance(&frame)) |tolerance| {
+                    if (try matchedEnd(tree.a, &tree.budget, lhs, rhs, tolerance)) |trimmed| return trimmed;
+                }
+            }
+            return combine(tree.a, &tree.budget, lhs, rhs, op) catch |err| {
+                if (err != error.BooleanOperationFailed or !faceted_cut) return err;
+                return alignedDifference(tree.a, &tree.budget, lhs, rhs, tree.cutterTolerance(&frame) orelse return err);
+            };
         }
         const solid = tree.leaf(item, host_side) catch |err| {
             try geom.errors_mod.propagateResource(err);
@@ -927,8 +1125,102 @@ fn checkVolumes(backing: A) !void {
         }
     }
 }
+test "remote and touching cutters do not disqualify the remaining openings" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const host = try unitBox(a, 0);
+    const remote = try extrude(a, &.{ .{ 0, -2, 0 }, .{ 1, -2, 0 }, .{ 1, -1, 0 }, .{ 0, -1.00001, 0 } }, .{ 0, 0, 1 }, 1);
+    const touching = try unitBox(a, 1);
+    const narrow = try unitBox(a, 1 - 1e-9);
+    const left = try unitBox(a, -0.5);
+    const bounds = Box.of(host.verts);
+    try std.testing.expect(!bounds.overlapsVolume(Box.of(remote.verts)));
+    try std.testing.expect(!bounds.overlapsVolume(Box.of(touching.verts)));
+    try std.testing.expect(bounds.overlapsVolume(Box.of(narrow.verts)));
+    try std.testing.expect(bounds.overlapsVolume(Box.of(left.verts)));
+}
+
 test "regularized identical, overlapping, face-touching and disjoint cubes" {
     try checkVolumes(std.testing.allocator);
+}
+
+test "touching difference preserves the original boundary without subdivision" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var budget = Budget{};
+    const box = try admit(a, &budget, try unitBox(a, 0));
+    const touching = try admit(a, &budget, try unitBox(a, 1));
+    budget.work = 0;
+    const result = try combine(a, &budget, box, touching, .subtract);
+    try std.testing.expect(result.tris.ptr == box.tris.ptr);
+}
+
+test "mitred wall batches straight openings before one oblique cutter in either order" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var budget = Budget{};
+    const z: V = .{ 0, 0, 1 };
+    const wall = try admit(a, &budget, try extrude(a, &.{ .{ 0, 0, 0 }, .{ 10, 0, 0 }, .{ 9.5, 1, 0 }, .{ 0, 1, 0 } }, z, 3));
+    const door = try admit(a, &budget, try extrude(a, &.{ .{ 1, -1, -1 }, .{ 2, -1, -1 }, .{ 2, 2, -1 }, .{ 1, 2, -1 } }, z, 3));
+    const sloped = try admit(a, &budget, try extrude(a, &.{ .{ 6, -1, -1 }, .{ 7, -1, -1 }, .{ 7.6, 2, -1 }, .{ 6.6, 2, -1 } }, z, 3));
+    const openings = geom.orthogonal_openings;
+    for ([_][2]PolySolid{ .{ door, sloped }, .{ sloped, door } }) |cutters| {
+        const batch = (try openings.batch(a, wall, &cutters)).?;
+        try std.testing.expectEqual(1, batch.remaining.len);
+        try std.testing.expect(batch.remaining[0].verts.ptr == sloped.verts.ptr);
+        try validate(a, &budget, batch.grid);
+        const result = try combine(a, &budget, batch.grid, batch.remaining[0], .subtract);
+        var volume: f64 = 0;
+        for (result.tris) |t| volume += dot(result.verts[t[0]], cross(result.verts[t[1]], result.verts[t[2]])) / 6;
+        try std.testing.expectApproxEqAbs(@as(f64, 9.75 * 3 - 2 * 2), volume, 1e-10);
+    }
+    try std.testing.expect(try openings.batch(a, wall, &.{ door, sloped, sloped }) == null);
+}
+
+test "faceted difference aligns within precision and refuses collapsed faces" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var budget = Budget{};
+    const box = try admit(a, &budget, try unitBox(a, 0));
+    const cutter = try admit(a, &budget, try unitBox(a, 0.5));
+    const points = @constCast(cutter.verts);
+    for (points) |*p| {
+        if (p[1] == 1) p[1] -= 0.0000004;
+    }
+    try std.testing.expectError(error.BooleanOperationFailed, alignedDifference(a, &budget, box, cutter, 1e-8));
+    const result = try alignedDifference(a, &budget, box, cutter, 1e-6);
+    var volume: f64 = 0;
+    for (result.tris) |t| volume += dot(result.verts[t[0]], cross(result.verts[t[1]], result.verts[t[2]])) / 6;
+    try std.testing.expectApproxEqAbs(@as(f64, 0.5), volume, 1e-10);
+    for (points) |*p| {
+        if (p[1] > 0) p[1] = 0.0000004;
+    }
+    try std.testing.expectError(error.BooleanOperationFailed, alignedDifference(a, &budget, box, cutter, 1e-6));
+}
+
+test "matching mitre cutters trim both ends, rejecting an unmatched or warped cut" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var budget = Budget{};
+    const box = try admit(a, &budget, try unitBox(a, 0));
+    const cutter = try admit(a, &budget, try unitBox(a, 0.0000002));
+    const points = @constCast(cutter.verts);
+    for (points[4..], 0..) |*p, i| p[2] = if (i < 2) 0.25 else 0.125;
+    try std.testing.expect(try matchedEnd(a, &budget, box, cutter, 1e-8) == null);
+    const first = (try matchedEnd(a, &budget, box, cutter, 1e-6)).?;
+    for (points[0..4]) |*p| p[2] = 0.75;
+    for (points[4..]) |*p| p[2] = 1;
+    const second = (try matchedEnd(a, &budget, first, cutter, 1e-6)).?;
+    var volume: f64 = 0;
+    for (second.tris) |t| volume += dot(second.verts[t[0]], cross(second.verts[t[1]], second.verts[t[2]])) / 6;
+    try std.testing.expectApproxEqAbs(@as(f64, 0.5625), volume, 1e-10);
+    points[0][2] -= 0.1;
+    try std.testing.expect(try matchedEnd(a, &budget, first, cutter, 1e-6) == null);
 }
 
 fn allocationCase(backing: A) !void {

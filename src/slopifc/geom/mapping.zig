@@ -421,7 +421,13 @@ fn profileLoop2D(file: *const IfcFile, alloc: std.mem.Allocator, prof: EntityIns
         if (loop == null) diagnostics.noteDetail(issues, .invalid_geometry, .invalid_dimension, prof.id);
         return loop;
     } else if (prof.isType("IFCISHAPEPROFILEDEF")) {
-        const loop = try iShapeLoop2D(file, alloc, prof);
+        const loop = iShapeLoop2D(file, alloc, prof, quality, issues) catch |err| switch (err) {
+            error.UnsupportedEntity => {
+                diagnostics.noteDetail(issues, .unsupported_item, .unsupported_profile, prof.id);
+                return null;
+            },
+            else => return err,
+        };
         if (loop == null) diagnostics.noteDetail(issues, .invalid_geometry, .invalid_dimension, prof.id);
         return loop;
     }
@@ -540,8 +546,8 @@ fn circleRadiusLoop2D(
     return out;
 }
 
-/// I-shape profile -> 12-corner loop (no fillets).
-fn iShapeLoop2D(file: *const IfcFile, alloc: std.mem.Allocator, prof: EntityInstance) Error!?[]V2 {
+/// Sample the same I-section for ordinary, clipped and tapered extrusions.
+fn iShapeLoop2D(file: *const IfcFile, alloc: std.mem.Allocator, prof: EntityInstance, quality: ?curve_quality.Resolved, issues: ?*diagnostics.Issues) Error!?[]V2 {
     const w = realArg(prof, 3) orelse return null;
     const d = realArg(prof, 4) orelse return null;
     const tw = realArg(prof, 5) orelse return null;
@@ -568,8 +574,13 @@ fn iShapeLoop2D(file: *const IfcFile, alloc: std.mem.Allocator, prof: EntityInst
         .{ -hw, -hd + tf },
     };
 
-    const out = try alloc.alloc(V2, local_corners.len);
-    for (local_corners, 0..) |corner, i| out[i] = mapPoint2(b, corner);
+    // Quarter circles presume parallel flanges. Keep the original sharp,
+    // parallel approximation for sloped flanges and mark the item partial.
+    const out = if ((realArg(prof, 9) orelse 0) != 0) approximate: {
+        diagnostics.noteDetail(issues, .unsupported_item, .unsupported_profile, prof.id);
+        break :approximate try alloc.dupe(V2, &local_corners);
+    } else try roundedISection(alloc, prof, &local_corners, quality);
+    for (out) |*point| point.* = mapPoint2(b, point.*);
     return out;
 }
 
@@ -856,12 +867,52 @@ fn curveForwardPoints2D(file: *const IfcFile, alloc: std.mem.Allocator, curve: E
     if (curve.isType("IFCPOLYLINE")) {
         try polylinePoints2D(file, alloc, curve, out, issues);
     } else if (curve.isType("IFCTRIMMEDCURVE")) {
-        try arcForwardPoints2D(file, alloc, curve, out, issues, quality);
+        const basis = file.refAt(curve, 0) orelse return error.MalformedGeometry;
+        if (basis.isType("IFCLINE")) {
+            const ends = try trimmedLine2D(file, alloc, curve, basis);
+            try out.appendSlice(alloc, &ends);
+        } else if (basis.isType("IFCCIRCLE") or basis.isType("IFCELLIPSE")) {
+            try arcForwardPoints2D(file, alloc, curve, out, issues, quality);
+        } else return error.UnsupportedEntity;
     } else if (curve.isType("IFCINDEXEDPOLYCURVE")) {
         try indexedPolyCurvePoints2D(file, alloc, curve, out, issues, quality);
     } else {
         return error.UnsupportedEntity;
     }
+}
+
+// A line parameter multiplies the full IfcVector, independent of angle units.
+// Trim1 is always the start. The composite segment handles SameSense separately.
+fn trimmedLine2D(file: *const IfcFile, alloc: std.mem.Allocator, curve: EntityInstance, basis: EntityInstance) Error![2]V2 {
+    const curves = @import("../analytic/curves.zig");
+    const origin = file.refAt(basis, 0) orelse return error.MalformedGeometry;
+    const vector = file.refAt(basis, 1) orelse return error.MalformedGeometry;
+    if (!vector.isType("IFCVECTOR")) return error.MalformedGeometry;
+    const orientation = file.refAt(vector, 0) orelse return error.MalformedGeometry;
+    if ((orientation.listAt(0) orelse return error.MalformedGeometry).len != 2 or
+        (file.cartesianPointAt(origin.id) orelse return error.MalformedGeometry).n != 2) return error.MalformedGeometry;
+    const p = curves.point(file, origin.id) catch return error.MalformedGeometry;
+    const magnitude = curves.number(vector, 1) catch return error.MalformedGeometry;
+    if (magnitude <= 0) return error.MalformedGeometry;
+    const v = vec.scale(curves.direction(file, orientation) catch return error.MalformedGeometry, magnitude);
+    const master = curve.enumAt(4) orelse return error.MalformedGeometry;
+    var reader = curves.Reader{ .file = file, .a = alloc, .angle_scale = null };
+    var result: [2]V2 = undefined;
+    var parameters: [2]f64 = undefined;
+    for (&result, &parameters, 1..) |*xy, *t, i| {
+        for (curve.listAt(i) orelse return error.MalformedGeometry) |arg| {
+            if (arg.value.asRef()) |id| {
+                if ((file.cartesianPointAt(id) orelse return error.MalformedGeometry).n != 2) return error.MalformedGeometry;
+            }
+        }
+        t.* = reader.trimLine(curve, i, master, p, v) catch return error.MalformedGeometry;
+        const point = vec.add(p, vec.scale(v, t.*));
+        if (!std.math.isFinite(point[0]) or !std.math.isFinite(point[1])) return error.MalformedGeometry;
+        xy.* = point[0..2].*;
+    }
+    if (std.meta.eql(result[0], result[1]) or
+        (parameters[1] > parameters[0]) != try requiredProfileSense(curve, 3)) return error.MalformedGeometry;
+    return result;
 }
 
 fn polylinePoints2D(file: *const IfcFile, alloc: std.mem.Allocator, pl: EntityInstance, out: *std.ArrayListUnmanaged(V2), issues: ?*diagnostics.Issues) Error!void {
@@ -913,23 +964,6 @@ fn checkArcPointCount(existing: usize, segments: usize) Error!void {
     try curve_quality.checkPointCount(total, V2);
 }
 
-/// Trim parameter from IfcTrimmedCurve (IFCPARAMETERVALUE wrapper).
-fn paramValue(tc: EntityInstance, idx: usize) ?f64 {
-    if (idx >= tc.args.len) return null;
-    const set = switch (tc.args[idx].value) {
-        .list => |l| l,
-        else => return null,
-    };
-    if (set.len == 0) return null;
-    return switch (set[0].value) {
-        .typed_wrapper => |w| if (std.ascii.eqlIgnoreCase(w.name, "IFCPARAMETERVALUE") and w.inner.len >= 1)
-            w.inner[0].value.asReal()
-        else
-            null,
-        else => null,
-    };
-}
-
 fn containsCI(haystack: []const u8, needle: []const u8) bool {
     if (needle.len == 0) return true;
     var i: usize = 0;
@@ -959,13 +993,21 @@ fn arcForwardPoints2D(file: *const IfcFile, alloc: std.mem.Allocator, tc: Entity
         if (placement2Basis(file, pos)) |bb| b = bb;
     }
 
-    // IfcCircle parameters are angles in the file's plane-angle unit
-    // (radians normally, degrees in Revit IFC2x3 exports). Scale to radians.
-    const factor = try planeAngleFactor(file, issues);
-    const raw_t1 = paramValue(tc, 1) orelse return error.MalformedGeometry;
-    const raw_t2 = paramValue(tc, 2) orelse return error.MalformedGeometry;
-    const t1 = raw_t1 * factor;
-    const t2 = raw_t2 * factor;
+    // Trim selectors are unordered. Follow MasterRepresentation and check
+    // Cartesian trims against the same conic used to sample the profile.
+    const curves = @import("../analytic/curves.zig");
+    var reader = curves.Reader{ .file = file, .a = alloc, .angle_scale = try planeAngleFactor(file, issues) };
+    const master = tc.enumAt(4) orelse return error.MalformedGeometry;
+    const conic: @import("../analytic/types.zig").Segment = .{
+        .type = if (circle.isType("IFCELLIPSE")) .ellipse else .circle,
+        .centre = .{ b.origin[0], b.origin[1], 0 },
+        .normal = .{ 0, 0, 1 },
+        .x_axis = .{ b.x[0], b.x[1], 0 },
+        .radius = radius,
+        .radius_y = radius * flattening,
+    };
+    const t1 = reader.trimAngle(tc, 1, master, conic) catch return error.MalformedGeometry;
+    const t2 = reader.trimAngle(tc, 2, master, conic) catch return error.MalformedGeometry;
     if (!std.math.isFinite(t1) or !std.math.isFinite(t2) or !std.math.isFinite(t2 - t1)) {
         diagnostics.noteDetail(issues, .invalid_geometry, .invalid_attribute, tc.id);
         return error.MalformedGeometry;
@@ -2147,32 +2189,30 @@ pub noinline fn taperedProfileRings(file: *const IfcFile, arena: std.mem.Allocat
     }
     if (sameType(profile.type_name, "IFCRECTANGLEHOLLOWPROFILEDEF") or sameType(profile.type_name, "IFCCIRCLEHOLLOWPROFILEDEF")) return error.MalformedGeometry;
     const loop = (try profileLoop2D(file, arena, profile, &issues, quality)) orelse return error.UnsupportedEntity;
+    if (issues.has(.unsupported_item)) return error.UnsupportedEntity;
     if (issues.bits != 0) return error.MalformedGeometry;
-    const boundary = if (sameType(profile.type_name, "IFCISHAPEPROFILEDEF"))
-        try roundedISection(arena, profile, loop, quality)
-    else
-        loop;
-    return arena.dupe([]V2, &.{boundary});
+    return arena.dupe([]V2, &.{loop});
 }
 
-/// The existing profile mapper provides the twelve ordered corners in the
-/// profile's own placement. Insert tangent quarter circles at web roots and
-/// inner flange tips without changing that mapper's ordinary extrusion path.
-noinline fn roundedISection(arena: std.mem.Allocator, p: EntityInstance, corners: []V2, quality: ?curve_quality.Resolved) ![]V2 {
+/// Insert tangent quarter circles at web roots and inner flange tips.
+noinline fn roundedISection(alloc: std.mem.Allocator, p: EntityInstance, corners: *const [12]V2, quality: ?curve_quality.Resolved) Error![]V2 {
     @branchHint(.cold);
     const root = realArg(p, 7) orelse 0;
     const tip = realArg(p, 8) orelse 0;
-    if ((realArg(p, 9) orelse 0) != 0) return error.UnsupportedEntity;
-    if (root == 0 and tip == 0) return corners;
+    if (root == 0 and tip == 0) return alloc.dupe(V2, corners);
     const flange = realArg(p, 6) orelse return error.MalformedGeometry;
     const overhang = ((realArg(p, 3) orelse return error.MalformedGeometry) - (realArg(p, 5) orelse return error.MalformedGeometry)) / 2;
     const clear = (realArg(p, 4) orelse return error.MalformedGeometry) / 2 - flange;
     if (root < 0 or tip < 0 or root >= clear or tip >= flange or root + tip >= overhang) return error.UnsupportedEntity;
-    const count = try qualitySampleCount(quality, @max(root, tip), std.math.pi / 2.0, 2);
+    // Twelve chords per quarter turn keep the default sagitta below 0.22%
+    // of the radius without packing short chords along the thin web.
+    const count: usize = if (quality != null) try qualitySampleCount(quality, @max(root, tip), std.math.pi / 2.0, 2) else 12;
     const extra = std.math.mul(usize, count, if (root != 0 and tip != 0) 8 else 4) catch return error.GeometryTooLarge;
     const n = std.math.add(usize, corners.len, extra) catch return error.GeometryTooLarge;
     try curve_quality.checkPointCount(n, V2);
-    var result = std.ArrayList(V2).initBuffer(try arena.alloc(V2, n));
+    const buffer = try alloc.alloc(V2, n);
+    errdefer alloc.free(buffer);
+    var result = std.ArrayList(V2).initBuffer(buffer);
     for (corners, 0..) |corner, i| {
         const r = switch (i) {
             3, 4, 9, 10 => root,
@@ -4349,6 +4389,32 @@ pub fn resolveLocalPlacement(file: *const IfcFile, lp: EntityInstance) Placement
 }
 
 const parser = @import("../parser/parser.zig");
+
+test "profile arcs respect unordered Cartesian and parameter trims" {
+    const a = std.testing.allocator;
+    const src = step_fixture.document("IFC2X3", &.{
+        "#1=IFCCARTESIANPOINT((10.,20.));",
+        "#2=IFCDIRECTION((0.,1.));",
+        "#3=IFCAXIS2PLACEMENT2D(#1,#2);",
+        "#4=IFCELLIPSE(#3,4.,2.);",
+        "#5=IFCCARTESIANPOINT((10.,24.));",
+        "#6=IFCCARTESIANPOINT((8.,20.));",
+        "#7=IFCCARTESIANPOINT((7.,20.));",
+        "#8=IFCTRIMMEDCURVE(#4,(#5,IFCPARAMETERVALUE(0.)),(IFCPARAMETERVALUE(3.141592653589793),#6),.T.,.CARTESIAN.);",
+        "#9=IFCTRIMMEDCURVE(#4,(#5,IFCPARAMETERVALUE(0.)),(#6,IFCPARAMETERVALUE(3.141592653589793)),.T.,.PARAMETER.);",
+        "#10=IFCTRIMMEDCURVE(#4,(#5),(#7),.T.,.CARTESIAN.);",
+    });
+    var file = try parser.parseBytes(a, src, "trim.ifc");
+    defer file.deinit();
+    var pts: std.ArrayListUnmanaged(V2) = .empty;
+    defer pts.deinit(a);
+    try arcForwardPoints2D(&file, a, file.byId(8).?, &pts, null, null);
+    try std.testing.expectApproxEqAbs(@as(f64, 0), vec.distance2(pts.items[pts.items.len - 1], .{ 8, 20 }), 1e-10);
+    pts.clearRetainingCapacity();
+    try arcForwardPoints2D(&file, a, file.byId(9).?, &pts, null, null);
+    try std.testing.expectApproxEqAbs(@as(f64, 0), vec.distance2(pts.items[pts.items.len - 1], .{ 10, 16 }), 1e-10);
+    try std.testing.expectError(error.MalformedGeometry, arcForwardPoints2D(&file, a, file.byId(10).?, &pts, null, null));
+}
 
 test "Cartesian mapped transforms follow IFC bases and per-axis scales" {
     const a = std.testing.allocator;

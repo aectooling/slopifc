@@ -3,6 +3,19 @@ const q = @import("queries.zig");
 const parser = @import("../parser/parser.zig");
 const test_a = std.testing.allocator;
 pub const source = @embedFile("../testing/analytic.ifc.txt");
+test "analytic inherited openings mark the uncut prism" {
+    const rows = @import("../edit/scoped_geometry_fixture.zig").aggregate_rows;
+    var file = try parser.parseBytes(test_a, @import("../testing/step_fixture.zig").document("IFC4", &rows), "aggregate.ifc");
+    defer file.deinit();
+    var context = try q.Context.initFile(test_a, &file);
+    defer context.deinit();
+    var batch = try context.query(test_a, &.{301}, .{});
+    defer batch.deinit();
+    const prism = batch.products[0].records[1];
+    try std.testing.expectEqual(q.Kind.prism, prism.kind);
+    try std.testing.expect(prism.uncut);
+}
+
 test "analytic all kinds, authored and derived candidates, units and lifetime" {
     var file = try parser.parseBytes(test_a, source, "analytic.ifc");
     var context = try q.Context.initFile(test_a, &file);

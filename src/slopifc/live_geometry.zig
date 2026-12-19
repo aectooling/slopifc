@@ -299,31 +299,6 @@ pub const Batches = struct {
 
 pub const StreamMode = stream.Mode;
 
-/// `void_graph.buildOpeningsIndex` for a window file. A separate copy: a
-/// second caller of the original outlines it from the immutable
-/// preparation's context (fuel read guard), as `initForCountsWithBudget`
-/// is a copy of the cache's file preflight. Keep the two in step; the test
-/// "the window openings index equals the immutable one" compares them.
-fn openingsIndex(file: *const IfcFile, alloc: std.mem.Allocator) !void_graph.OpeningsIndex {
-    var idx: void_graph.OpeningsIndex = .empty;
-    errdefer void_graph.deinitOpeningsIndex(&idx, alloc);
-    var relationships = file.byType("IFCRELVOIDSELEMENT");
-    while (relationships.next()) |inst| {
-        const host_id = inst.refIdAt(4) orelse continue; // RelatingBuildingElement
-        // Keep an unresolved dependency visible to the host's reported walk.
-        const opening = file.refAt(inst, 5) orelse @import("parser/entity_instance.zig").EntityInstance{
-            .id = inst.refIdAt(5) orelse 0,
-            .type_name = "",
-            .args = &.{},
-            .source = "",
-        };
-        const entry = try idx.getOrPut(alloc, host_id);
-        if (!entry.found_existing) entry.value_ptr.* = .empty;
-        try entry.value_ptr.append(alloc, opening);
-    }
-    return idx;
-}
-
 /// Statistics of one geometry stream, written on success and failure.
 pub const StreamStats = struct {
     mode: StreamMode = .base,
@@ -750,7 +725,7 @@ pub const Windows = struct {
         {
             const previous = self.bind();
             defer self.unbind(previous);
-            self.preparation.openings = try openingsIndex(&w.file, a);
+            self.preparation.openings = try void_graph.buildOpeningsIndex(&w.file, a);
             if (self.quality) |wanted| if (self.preparation.curve_quality == null) {
                 self.preparation.curve_quality = try geom.curve_quality.Resolved.init(&w.file, wanted);
             };

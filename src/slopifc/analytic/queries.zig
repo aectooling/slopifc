@@ -11,6 +11,7 @@ const profiles = @import("profiles.zig");
 const mapping = @import("../geom/mapping.zig");
 const vec = @import("../geom/vec.zig");
 const units = @import("../units.zig");
+const void_graph = @import("../geom/void_graph.zig");
 const File = @import("../parser/ifc_file.zig").IfcFile;
 const E = @import("../parser/entity_instance.zig").EntityInstance;
 const Schema = @import("../schema/metadata.zig").Schema;
@@ -46,8 +47,8 @@ pub const Context = struct {
             .reader = .{ .file = self.file, .a = a, .angle_scale = units.resolvePlaneAngle(self.file).factor() },
             .length_scale = units.resolveLengthStrict(self.file),
         };
-        var voids = self.file.byType("IFCRELVOIDSELEMENT");
-        while (voids.next()) |relation| if (relation.refIdAt(4)) |id| try extract.openings.put(a, id, {});
+        extract.openings = try void_graph.buildOpeningsIndex(self.file, allocator);
+        defer void_graph.deinitOpeningsIndex(&extract.openings, allocator);
         for (ids) |id| {
             if ((try seen.getOrPut(allocator, id)).found_existing) continue;
             try products.append(a, try extract.extractProduct(id));
@@ -74,7 +75,7 @@ const Extraction = struct {
     reader: c.Reader,
     length_scale: ?f64,
     records: std.ArrayListUnmanaged(t.Record) = .empty,
-    openings: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    openings: void_graph.OpeningsIndex = .empty,
     path: [32]u64 = undefined,
     has_openings: bool = false,
 

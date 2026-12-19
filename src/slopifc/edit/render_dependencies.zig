@@ -122,7 +122,7 @@ fn flagTable(comptime schema: Schema) [schema.entityCount()]TypeFlags {
 // geometry reader consumes; the render closure skips them.
 
 /// Bumped whenever an entry, profile or consumption changes.
-pub const role_coverage_version: u32 = 1;
+pub const role_coverage_version: u32 = 2;
 
 pub const Direction = enum(u8) { forward, inverse };
 pub const Pruning = enum(u8) { none, endpoint, membership };
@@ -192,7 +192,7 @@ pub const roles = [_]Role{
     .{ .key = "type_product.representation_maps", .family = "IFCTYPEPRODUCT", .attribute = "RepresentationMaps", .direction = .forward, .consumption = .conservative, .profiles = graph_only },
     // Hierarchy and shape aspects.
     .{ .key = "rel_aggregates.relating_object", .family = "IFCRELAGGREGATES", .attribute = "RelatingObject", .direction = .inverse, .pruning = .endpoint, .consumption = .conservative, .profiles = graph_only },
-    .{ .key = "rel_aggregates.related_objects", .family = "IFCRELAGGREGATES", .attribute = "RelatedObjects", .direction = .inverse, .pruning = .membership, .consumption = .conservative, .profiles = graph_only },
+    .{ .key = "rel_aggregates.related_objects", .family = "IFCRELAGGREGATES", .attribute = "RelatedObjects", .direction = .inverse, .pruning = .membership, .consumption = .consumed, .profiles = render_openings },
     .{ .key = "rel_nests.relating_object", .family = "IFCRELNESTS", .attribute = "RelatingObject", .direction = .inverse, .pruning = .endpoint, .consumption = .conservative, .profiles = graph_only },
     .{ .key = "rel_nests.related_objects", .family = "IFCRELNESTS", .attribute = "RelatedObjects", .direction = .inverse, .pruning = .membership, .consumption = .conservative, .profiles = graph_only },
     .{ .key = "rel_contained_in_spatial_structure.related_elements", .family = "IFCRELCONTAINEDINSPATIALSTRUCTURE", .attribute = "RelatedElements", .direction = .inverse, .pruning = .membership, .consumption = .conservative, .profiles = graph_only },

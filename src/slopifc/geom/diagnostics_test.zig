@@ -24,6 +24,27 @@ fn fixture(comptime extra: []const u8, comptime items: []const u8, comptime plac
     });
 }
 
+test "sloped I-section keeps a reported approximation only in best effort" {
+    const source = fixture(
+        "#6=IFCISHAPEPROFILEDEF(.AREA.,$,$,5.,6.,1.,1.,0.1,$,0.05);\n#7=IFCEXTRUDEDAREASOLID(#6,$,#1,3.);",
+        "#7",
+        "$",
+    );
+    var file = try parser.parseBytes(a, source, "sloped.ifc");
+    defer file.deinit();
+    var records: [2]diag.Record = undefined;
+    var report = diag.Report{ .records = &records };
+    var result = try native.buildReported(a, &file, flags, null, &report);
+    defer result.render_storage.deinit(a);
+    try std.testing.expectEqual(@as(u32, 1), result.render.instance_count);
+    try std.testing.expectEqual(@as(u64, 1), report.counts.partial_items);
+    try std.testing.expectEqual(@as(usize, 1), report.details().len);
+    try std.testing.expectEqual(diag.Detail.unsupported_profile, records[0].detail);
+    try std.testing.expectEqual(@as(u64, 6), records[0].sub_id);
+    var strict = diag.Report{ .mode = .strict };
+    try std.testing.expectError(error.IncompleteGeometry, native.buildReported(a, &file, flags, null, &strict));
+}
+
 test "reported geometry keeps successful siblings with exact bounded reasons and strict rejects" {
     const source = fixture("#50=IFCBOOLEANRESULT(.UNION.,#3,#51);\n#51=IFCADVANCEDBREP(#999);", "#3,#50,#51,#999", "$");
     var file = try parser.parseBytes(a, source, "diagnostics.ifc");

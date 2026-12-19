@@ -687,6 +687,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
         const RenderPrecision = struct {
             declared: f64 = 0,
             error_bound: absolute.Measurement = .none,
+            holed_extrusion: bool = false,
             // Placement-only residual from a completed local mesh through SI upload.
             // It confers no source, profile, opening or Boolean approval.
             placement_upload_error: absolute.Bound = .{ 0, 0, 0 },
@@ -1214,7 +1215,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                     false;
                 const measured_extrude = data.geometry_precision.items[instance.geometry_index].error_bound == .source and if (representation_item) |item| geom.measuredExtrusionItem(data.geom_file, item) else false;
                 const measured_sweep = data.geometry_precision.items[instance.geometry_index].error_bound == .source and if (representation_item) |item| item.isType("IFCSWEPTDISKSOLID") else false;
-                const measured_holed = measured_extrude and geom.hasVoidedProfile(data.geom_file, representation_item.?);
+                const measured_holed = data.geometry_precision.items[instance.geometry_index].holed_extrusion;
                 const ordinary_precision = if (ordinary_faceted or measured_extrude or measured_sweep) precision: {
                     const product = data.geom_file.byId(data.model.expressIdAt(instance.entity_index)) orelse break :instance_check error.IncompleteGeometry;
                     const item = representation_item orelse break :instance_check error.IncompleteGeometry;
@@ -1834,7 +1835,11 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                     const group_item = geom_file.byId(group.item_id);
                     const measured_sweep = measured != null and if (group_item) |item| item.isType("IFCSWEPTDISKSOLID") else false;
                     const measured_extrude = measured != null and if (group_item) |item| geom.measuredExtrusionItem(geom_file, item) else false;
-                    const nonvoided_extrude = measured_extrude and if (group_item) |item| !geom.hasVoidedProfile(geom_file, item) else false;
+                    // Recentered through-openings produce the same multi-ring
+                    // topology as a voided profile. Single-ring domain checks
+                    // would reject the additional cap and opening triangles.
+                    const holed_extrusion = measured_extrude and (group.projected_openings or geom.hasVoidedProfile(geom_file, group_item.?));
+                    const nonvoided_extrude = measured_extrude and !holed_extrusion;
                     const placement_owed = measurement == .placement;
                     const placement_candidate = coordinate_to_origin and measurement == .none and !marked and !can_share and
                         ((unit_scale == 1 and placement_rigid) or @import("render_matrix.zig").signedAxis(instance_matrix)) and group.map_transform.isIdentity() and
@@ -1930,6 +1935,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                         }
                         try appendChecked(RenderPrecision, abi_allocator, &geometry_precision, .{
                             .error_bound = if (measured != null) .{ .source = .{ 0, 0, 0 } } else .none,
+                            .holed_extrusion = holed_extrusion,
                             // Numeric property of these immutable uploaded fields, not source approval.
                             .minimum_altitude = if (nonvoided_extrude or (measured == null and coordinate_to_origin)) renderMinimumAltitude(vertex_output.items, index_output.items, vertex_stride, vertex_offset) else 0,
                             .magnitude = .{
