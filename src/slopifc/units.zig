@@ -139,14 +139,20 @@ fn strictUnitScale(file: *const IfcFile, unit: EntityInstance, visited: *[max_co
         .integer => |exponent| if (exponent != @as(i64, if (kind == .length and index == 0) 1 else 0)) return null,
         else => return null,
     };
+    const factor = conversionFactor(file, unit) orelse return null;
+    const base_scale = strictUnitScale(file, factor.base, visited, depth + 1, kind) orelse return null;
+    const scale = factor.ratio * base_scale;
+    return if (validScale(scale)) scale else null;
+}
+
+/// Return a single factor for a conversion unit. The strict resolver validates
+/// the dimensions and the complete chain separately.
+pub fn conversionFactor(file: *const IfcFile, unit: EntityInstance) ?struct { ratio: f64, base: EntityInstance } {
     const measure = file.refAt(unit, 3) orelse return null;
     if (!measure.isType("IFCMEASUREWITHUNIT")) return null;
     const ratio = boundedNumericMeasure(measure.valueAt(0) orelse return null, 0) orelse return null;
     if (!validScale(ratio)) return null;
-    const base = file.refAt(measure, 1) orelse return null;
-    const base_scale = strictUnitScale(file, base, visited, depth + 1, kind) orelse return null;
-    const scale = ratio * base_scale;
-    return if (validScale(scale)) scale else null;
+    return .{ .ratio = ratio, .base = file.refAt(measure, 1) orelse return null };
 }
 
 fn boundedNumericMeasure(value: ArgumentValue, depth: usize) ?f64 {

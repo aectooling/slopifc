@@ -268,33 +268,72 @@ pub fn zeroOrigin(file: *const IfcFile, owner: Entity, attribute: usize) bool {
     return true;
 }
 
-/// The legacy resolver skips unusable assignments and defaults to metres.
-/// Exceptional source proof instead requires one explicit project assignment,
-/// exactly one directly assigned SI length unit (no implicit/conversion fallback).
-pub fn explicitSIScale(file: *const IfcFile, actual_scale: f64) ?I {
+/// The strict resolver has already bounded the chain and checked its dimensions,
+/// offsets and SI base. Enclose each authored factor, not just the rounded product.
+fn scaleBounds(file: *const IfcFile, unit: Entity) ?I {
+    if (unit.isType("IFCSIUNIT")) {
+        const scale = (units.resolveNamedLengthStrict(file, unit.id) orelse return null).scale_to_metres;
+        return if (scale == 1) exact(1) else parsed(scale);
+    }
+    const factor = units.conversionFactor(file, unit) orelse return null;
+    return rounding.multiply(parsed(factor.ratio) orelse return null, scaleBounds(file, factor.base) orelse return null);
+}
+
+/// Require a single project with an explicit, unambiguous length assignment.
+/// The legacy resolver alone can silently default to metres.
+pub fn explicitLengthScale(file: *const IfcFile, actual_scale: f64) ?I {
     if (!std.math.isFinite(actual_scale) or actual_scale <= 0 or
-        units.resolveLength(file).scale_to_metres != actual_scale or
-        (units.resolveLengthStrict(file) orelse return null) != actual_scale) return null;
+        (units.resolveAssignedLength(file) orelse return null) != actual_scale or
+        units.resolveLength(file).scale_to_metres != actual_scale) return null;
     var projects = file.byType("IFCPROJECT");
     const project = projects.next() orelse return null;
     if (projects.next() != null) return null;
     const assignment = file.refAt(project, 8) orelse return null;
     if (!assignment.isType("IFCUNITASSIGNMENT")) return null;
     const assigned = assignment.listAt(0) orelse return null;
-    var count: usize = 0;
     for (assigned) |arg| {
         const unit = file.byId(arg.value.asRef() orelse return null) orelse return null;
         if (unit.isType("IFCMONETARYUNIT")) continue;
         const kind = unit.enumAt(1) orelse return null;
         if (!std.ascii.eqlIgnoreCase(kind, ".LENGTHUNIT.")) continue;
-        count += 1;
-        if (count != 1 or !unit.isType("IFCSIUNIT") or
-            (unit.valueAt(0) orelse return null) != .derived or
-            !std.ascii.eqlIgnoreCase(unit.enumAt(3) orelse return null, ".METRE.")) return null;
+        const bounds = scaleBounds(file, unit) orelse return null;
+        if (!finite(bounds) or bounds.low <= 0 or actual_scale < bounds.low or actual_scale > bounds.high) return null;
+        return bounds;
     }
-    if (count != 1) return null;
-    // SI decimal powers are enclosed by the existing parsed-f64 contract.
-    return if (actual_scale == 1) exact(1) else parsed(actual_scale);
+    return null;
+}
+
+test "explicit length scale encloses chained factors and rejects ambiguous or malformed units" {
+    const parser = @import("../parser/parser.zig");
+    const document = @import("../testing/step_fixture.zig").document;
+    const a = std.testing.allocator;
+    const source = comptime document("IFC4", &.{
+        "#1=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);",
+        "#2=IFCDIMENSIONALEXPONENTS(1,0,0,0,0,0,0);",
+        "#3=IFCMEASUREWITHUNIT(IFCLENGTHMEASURE(100.),#1);",
+        "#4=IFCCONVERSIONBASEDUNIT(#2,.LENGTHUNIT.,'dm',#3);",
+        "#5=IFCMEASUREWITHUNIT(IFCLENGTHMEASURE(10.),#4);",
+        "#6=IFCCONVERSIONBASEDUNIT(#2,.LENGTHUNIT.,'m',#5);",
+        "#7=IFCUNITASSIGNMENT((#6));",
+        "#8=IFCPROJECT('project',$,$,$,$,$,$,$,#7);",
+    });
+    var file = try parser.parseBytes(a, source, "chained-units.ifc");
+    defer file.deinit();
+    const bounds = explicitLengthScale(&file, 1) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(bounds.low < 1 and bounds.high > 1);
+    try std.testing.expect(explicitLengthScale(&file, 0.1) == null);
+    for ([_]struct { from: []const u8, to: []const u8 }{
+        .{ .from = "((#6))", .to = "((#6,#1))" },
+        .{ .from = "(1,0,0,0,0,0,0)", .to = "(2,0,0,0,0,0,0)" },
+        .{ .from = "(100.),#1", .to = "(100.),#6" },
+        .{ .from = "IFCCONVERSIONBASEDUNIT(#2,.LENGTHUNIT.,'m',#5)", .to = "IFCCONVERSIONBASEDUNITWITHOFFSET(#2,.LENGTHUNIT.,'m',#5,1.)" },
+    }) |change| {
+        const invalid = try std.mem.replaceOwned(u8, a, source, change.from, change.to);
+        defer a.free(invalid);
+        var malformed = try parser.parseBytes(a, invalid, "invalid-units.ifc");
+        defer malformed.deinit();
+        try std.testing.expect(explicitLengthScale(&malformed, 1) == null);
+    }
 }
 
 // The producer does not compose a context WCS. Do not silently claim a proof

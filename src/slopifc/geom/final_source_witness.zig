@@ -68,7 +68,7 @@ pub fn verifyReported(
     // Includes real serialized normals when present. No synthetic normal data.
     for (vertices) |value| if (!std.math.isFinite(value)) return false;
     for (indices) |index| if (index < vertex_offset or index - vertex_offset >= vertex_count) return false;
-    const scale = frame.explicitSIScale(file, unit_scale) orelse return false;
+    const scale = frame.explicitLengthScale(file, unit_scale) orelse return false;
     const product = file.byId(marker.product_id) orelse return false;
     const item = file.byId(marker.item_id) orelse return false;
     if (product.refIdAt(6) != marker.shape_id) return false;
@@ -86,7 +86,7 @@ pub fn verifyReported(
     };
     if (selected.representation_id != marker.representation_id or !canonicalContext(file, selected.representation_id)) return false;
     const source_precision = frame.parsed(selected.precision) orelse return false;
-    const declared = if (unit_scale == 1) source_precision.low else rounding.multiply(source_precision, scale).low;
+    const declared = rounding.multiply(source_precision, scale).low;
     if (declared <= 0) return false;
     // A context can declare less than binary32 holds (Revit writes 1e-9 m), and the
     // rounding of the stored local coordinates is no defect. Distance from the
@@ -121,7 +121,7 @@ pub fn verifyReported(
     }
     if (cancellation) |token| if (token.load(.acquire) != 0) return error.Cancelled;
 
-    // Apply the authenticated positive SI scale once, then the actual f64
+    // Apply the authenticated positive length scale once, then the actual f64
     // descriptor origin. Recompute one total source error from these boxes;
     // the early error is not added a second time.
     for (&witness.sweep) |*value| value.* *= unit_scale;
@@ -129,7 +129,7 @@ pub fn verifyReported(
     for (witness.source, witness.boxes) |*source, *box| {
         for (0..3) |axis| {
             source[axis] = source[axis] * unit_scale - origin[axis];
-            if (unit_scale != 1) box[axis] = rounding.multiply(box[axis], scale);
+            box[axis] = rounding.multiply(box[axis], scale);
             box[axis] = rounding.subtract(box[axis], frame.exact(origin[axis]));
             const error_box = rounding.subtract(box[axis], frame.exact(source[axis]));
             if (!std.math.isFinite(source[axis]) or !frame.finite(box[axis]) or !frame.finite(error_box)) return false;
@@ -180,7 +180,7 @@ pub fn verifyReported(
 pub fn verifyText(allocator: std.mem.Allocator, file: *const parser.IfcFile, marker: Marker, mesh: @import("mesh.zig").Mesh, vertices: []const f64, quality: ?geom.curve_quality.Resolved) Error!bool {
     if (mesh.nv == 0 or mesh.nv > 512 or mesh.tris.len > 3252 or vertices.len != @as(usize, mesh.nv) * 3) return false;
     const scale = @import("../units.zig").resolveAssignedLength(file) orelse return false;
-    _ = frame.explicitSIScale(file, scale) orelse return false;
+    _ = frame.explicitLengthScale(file, scale) orelse return false;
     const product = file.byId(marker.product_id) orelse return false;
     const item = file.byId(marker.item_id) orelse return false;
     if (product.refIdAt(6) != marker.shape_id) return false;
