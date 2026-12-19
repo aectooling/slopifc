@@ -10,7 +10,7 @@ from slopifc.geometry import GeometryOptions
 path = Path(sys.argv[1]).resolve()
 with slopifc.open(path) as model:
     solids = {item.id: item[3] for item in model.by_type("IfcRevolvedAreaSolid", include_subtypes=False)}
-    result = model.prepare_geometry(GeometryOptions(subtract_openings=False, diagnostics="best_effort"))
+    result = model.prepare_geometry(GeometryOptions(subtract_openings=False, coordinate_to_origin=False, diagnostics="best_effort"))
     rendered = []
     for index, item_id in enumerate(result.geometries.representation_item_ids):
         if int(item_id) not in solids:

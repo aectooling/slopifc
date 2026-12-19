@@ -116,15 +116,17 @@ class GeometryOptions:
     """Building meshes in metres, with opening subtraction, normals and bounds.
 
     Enable analytical and/or void scopes to include those products too.
-    Coordinate rebasing subtracts the model bounds' centre from placements;
-    ``world_from_model`` restores that translation, in metres.
+    By default the centre of the model bounds is subtracted from placements, so
+    models far from the origin keep their precision; ``world_from_model`` restores
+    that translation, in metres. ``coordinate_to_origin=False`` keeps placements
+    in world coordinates.
     """
 
     building: bool = True
     analytical: bool = False
     void: bool = False
     subtract_openings: bool = True
-    coordinate_to_origin: bool = False
+    coordinate_to_origin: bool = True
     include_bounds: bool = True
     include_normals: bool = True
     express_ids: Sequence[int] | None = None
@@ -269,7 +271,7 @@ class Geometry:
     def instance_mesh(self, index: int, *, world_coordinates: bool = True) -> Mesh:
         """Materialize one placement; reflected placements reverse winding.
 
-        ``world_coordinates=False`` keeps the optional origin rebasing.
+        ``world_coordinates=False`` keeps the origin rebasing, if any.
         Normals use the inverse transpose and are normalized after placement.
         """
         import numpy as np

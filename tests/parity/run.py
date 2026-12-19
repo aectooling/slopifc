@@ -34,8 +34,8 @@ NOT_OFFERED = {
     "cli": {"geometry default", "geometry to-origin", *(f"origin {mode}" for mode in MODES)},
 }
 
-# Which of the other two modes a binding uses when no geometry options are passed. They are not the same.
-DEFAULT_MODE = {"python": "as-placed", "dotnet": "to-origin", "wasm": "to-origin"}
+# Which of the other two modes every binding uses when no geometry options are passed.
+DEFAULT_MODE = "to-origin"
 
 Difference = namedtuple("Difference", "surface file section entity field value reference expected")
 
@@ -98,7 +98,7 @@ def compare(file, tables):
     for section in SECTIONS:
         offering = [surface for surface in SURFACES if surface in tables and section in tables[surface]]
         if section == "origin default":  # compared with the mode that the binding documents as its default
-            pairs = [(surface, surface, f"origin {DEFAULT_MODE[surface]}") for surface in offering]
+            pairs = [(surface, surface, f"origin {DEFAULT_MODE}") for surface in offering]
         else:
             pairs = [(surface, offering[0], section) for surface in offering[1:]]
         for surface, reference, base_section in pairs:

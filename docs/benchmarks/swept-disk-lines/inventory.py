@@ -14,7 +14,7 @@ for argument in sys.argv[1:]:
     path = Path(argument).resolve()
     with slopifc.open(path) as model:
         result = model.prepare_geometry(GeometryOptions(
-            subtract_openings=False, diagnostics="best_effort", diagnostic_capacity=30000,
+            subtract_openings=False, coordinate_to_origin=False, diagnostics="best_effort", diagnostic_capacity=30000,
         ))
         report = result.report
         assert report is not None and not report["truncated"]

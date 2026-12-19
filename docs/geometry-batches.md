@@ -119,7 +119,9 @@ Releasing the last native view takes the model lock. If another thread owns it,
 finalization defers cleanup as described below.
 
 Arrays survive file and iterator closure. Each array set retains its own origin
-and local table indices; do not concatenate indices without remapping.
+and local table indices; do not concatenate indices without remapping. Python
+moves each batch to its origin by default, so apply that batch's
+`world_from_model` before combining raw instance matrices.
 
 The iterator pins native file storage, so an active iterator can finish after
 `File.close()`. That file is logically closed to new preparation, and its parser
