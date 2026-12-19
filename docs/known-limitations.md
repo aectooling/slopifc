@@ -30,8 +30,9 @@ their original evidence rather than tracking every subsequent change.
   composite closure remains a partial-output model diagnostic. Explicit trimming
   of indexed arcs, reparameterized segments and other conics/splines remain
   unsupported; malformed gaps and bends at or below the disk radius fail.
-  IfcAdvancedBrep has no native mesh witness; Grasshopper Brep phase B3 is
-  deferred until a real input requires it.
+  Native tessellation supports a subset of closed `IfcAdvancedBrep` shells.
+  See [geometry export](internals.md#geometry-export) for supported faces.
+  Grasshopper Brep phase B3 remains deferred.
 - **Georeferencing is a subset.** CRS-to-CRS operation chains, geographic
   projection between CRSs and IFC2X3 legacy georeferencing property sets are not
   supported. Rigid operations support only Cartesian length coordinates with

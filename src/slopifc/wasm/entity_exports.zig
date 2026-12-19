@@ -74,7 +74,7 @@ pub export fn slopifc_wasm_product_anchor(handle: u32, express_id: u64, out: *al
     const file = model.projection_file orelse return ok;
     const product = file.byId(express_id) orelse return ok;
     const placement = file.refAt(product, 5) orelse return ok;
-    if (!placement.isType("IFCLOCALPLACEMENT")) return ok;
+    if (!placement.isType("IFCLOCALPLACEMENT") and !placement.isType("IFCLINEARPLACEMENT")) return ok;
     var issues: @import("../geom/diagnostics.zig").Issues = .{};
     const matrix = @import("../geom/mapping.zig").productPlacementReported(file, product, &issues);
     if (issues.bits != 0) return ok;

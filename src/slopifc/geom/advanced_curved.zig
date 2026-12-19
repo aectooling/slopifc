@@ -1,0 +1,613 @@
+//! Tessellation of clamped cubic edges and trimmed surfaces in an advanced shell.
+//! Face boundaries always reuse the edge sampler's vertices, including seams.
+const std = @import("std");
+const mapping = @import("mapping.zig");
+const vec = @import("vec.zig");
+const Context = @import("advanced_brep.zig").Context;
+const Entity = @import("../parser/entity_instance.zig").EntityInstance;
+const V = @import("taxonomy.zig").Point3;
+const Error = mapping.Error;
+const invalid = error.MalformedGeometry;
+const unsupported = error.UnsupportedEntity;
+
+fn lerp(a: V, b: V, t: f64) V {
+    return vec.add(a, vec.scale(vec.sub(b, a), t));
+}
+
+fn number(e: Entity, i: usize) Error!f64 {
+    const x = (e.valueAt(i) orelse return invalid).asReal() orelse return invalid;
+    if (!std.math.isFinite(x)) return invalid;
+    return x;
+}
+
+fn location(ctx: *Context, e: Entity, i: usize) Error!V {
+    return mapping.strictCurvePoint(ctx.file, e.valueAt(i) orelse return invalid) catch return invalid;
+}
+
+fn knots(ctx: *Context, e: Entity, n: usize, mi: usize, ki: usize) Error![]const f64 {
+    const mult = e.listAt(mi) orelse return invalid;
+    const values = e.listAt(ki) orelse return invalid;
+    if (n < 4 or values.len < 2 or values.len != mult.len or values.len > n) return invalid;
+    if (n > 4096) return error.GeometryTooLarge;
+    const out = try ctx.alloc.alloc(f64, n + 4);
+    var written: usize = 0;
+    for (values, mult, 0..) |arg, count, i| {
+        const u = arg.value.asReal() orelse return invalid;
+        if (!std.math.isFinite(u) or (written > 0 and u <= out[written - 1])) return invalid;
+        if (count.value != .integer) return invalid;
+        const m = std.math.cast(usize, count.value.integer) orelse return invalid;
+        if (i == 0 or i + 1 == values.len) {
+            if (m != 4) return unsupported;
+        } else if (m == 0 or m > 3) return invalid;
+        if (m > out.len - written) return invalid;
+        @memset(out[written..][0..m], u);
+        written += m;
+    }
+    if (written != out.len or !std.math.isFinite(out[written - 1] - out[0])) return invalid;
+    return out;
+}
+
+const Cubic = [4]V;
+
+// de Boor's triangular scheme with a distinct argument per column (blossom).
+// The four combinations of span endpoints give the exact Bezier control net.
+fn bezier(cp: []const V, k: []const f64, i: usize, start: f64, end: f64) Cubic {
+    var result: Cubic = undefined;
+    for (0..4) |j| {
+        var d = cp[i - 3 ..][0..4].*;
+        for (1..4) |r| {
+            const u = if (r <= j) end else start;
+            var h: usize = 3;
+            while (h >= r) : (h -= 1) {
+                const lo = k[i - 3 + h];
+                const hi = k[i + 1 + h - r];
+                d[h] = lerp(d[h - 1], d[h], (u - lo) / (hi - lo));
+            }
+        }
+        result[j] = d[3];
+    }
+    return result;
+}
+
+fn bisect(b: Cubic) [2]Cubic {
+    const ab = lerp(b[0], b[1], 0.5);
+    const bc = lerp(b[1], b[2], 0.5);
+    const cd = lerp(b[2], b[3], 0.5);
+    const left = lerp(ab, bc, 0.5);
+    const right = lerp(bc, cd, 0.5);
+    const mid = lerp(left, right, 0.5);
+    return .{ .{ b[0], ab, left, mid }, .{ mid, right, cd, b[3] } };
+}
+
+const Sampler = struct {
+    ctx: *Context,
+    chord: f64,
+    cos_turn: f64,
+    remaining: usize,
+
+    fn flat(self: Sampler, b: Cubic) bool {
+        const line = vec.sub(b[3], b[0]);
+        const direction = vec.normalize(line) orelse return false;
+        // The entire convex hull must lie inside the chord's error tube.
+        for (b[1..3]) |p| if (!(vec.length(vec.cross(direction, vec.sub(p, b[0]))) <= self.chord)) return false;
+        for (b[1..], b[0..3]) |p, q| {
+            const delta = vec.sub(p, q);
+            if (!(vec.dot(delta, direction) >= self.cos_turn * vec.length(delta))) return false;
+        }
+        return true;
+    }
+
+    fn emit(self: *Sampler, b: Cubic, depth: usize) Error!void {
+        if (self.remaining == 0) return error.GeometryTooLarge;
+        if (self.flat(b)) {
+            self.remaining -= 1;
+            try self.ctx.verts.append(self.ctx.alloc, b[3]);
+            return;
+        }
+        if (depth >= 16) return error.GeometryTooLarge;
+        for (bisect(b)) |part| try self.emit(part, depth + 1);
+    }
+};
+
+pub fn sample(ctx: *Context, curve: Entity, start: V, end: V, forward: bool) Error!void {
+    if (!curve.isType("IFCBSPLINECURVEWITHKNOTS") or try number(curve, 0) != 3) return unsupported;
+    const refs = curve.listAt(1) orelse return invalid;
+    const k = try knots(ctx, curve, refs.len, 5, 6);
+    const cp = try ctx.alloc.alloc(V, refs.len);
+    for (cp, refs) |*p, arg| p.* = mapping.strictCurvePoint(ctx.file, arg.value) catch return invalid;
+    const tol = @import("../analytic/curves.zig").lengthTolerance(&.{ start, end }, vec.distance(start, end));
+    if (!(vec.distance(cp[0], if (forward) start else end) <= tol and vec.distance(cp[cp.len - 1], if (forward) end else start) <= tol)) return invalid;
+    const q = ctx.quality;
+    var sampler = Sampler{
+        .ctx = ctx,
+        .chord = if (q) |v| v.chord_error orelse return invalid else std.math.inf(f64),
+        .cos_turn = @cos(if (q) |v| v.max_angle / 2 else @as(f64, std.math.pi / 32.0)),
+        .remaining = if (q) |v| @min(v.max_segments, 65536) else 4096,
+    };
+    const first = ctx.verts.items.len;
+    errdefer ctx.verts.shrinkRetainingCapacity(first);
+    for (3..cp.len) |i| if (k[i] < k[i + 1]) {
+        try sampler.emit(bezier(cp, k, i, k[i], k[i + 1]), 0);
+    };
+    // The edge already owns its exact end points.
+    _ = ctx.verts.pop();
+    if (!forward) std.mem.reverse(V, ctx.verts.items[first..]);
+}
+
+pub fn append(ctx: *Context, surface: Entity, same_sense: bool, loops: []const []const u32, edge_sizes: []const usize) Error!void {
+    _ = same_sense; // FaceBound.Orientation has already determined traversal.
+    if (loops.len != 1 or (edge_sizes.len != 3 and edge_sizes.len != 4)) return unsupported;
+    const ring = loops[0];
+    var edges: [4][]u32 = undefined;
+    var offset: usize = 0;
+    for (edge_sizes, 0..) |n, i| {
+        if (n == 0 or n > ring.len - offset) return invalid;
+        edges[i] = try ctx.alloc.alloc(u32, n + 1);
+        @memcpy(edges[i][0..n], ring[offset..][0..n]);
+        offset += n;
+        edges[i][n] = ring[offset % ring.len];
+    }
+    if (offset != ring.len) return invalid;
+    if (surface.isType("IFCSURFACEOFREVOLUTION")) return revolve(ctx, surface, edges[0..edge_sizes.len]);
+    if (surface.isType("IFCRATIONALBSPLINESURFACEWITHKNOTS") and edge_sizes.len == 4) return ruled(ctx, surface, edges);
+    return unsupported;
+}
+
+// Join two polylines traversed in the same direction, including unequal
+// segment counts. A one-vertex row is a pole of the surface.
+fn strip(ctx: *Context, a: []const u32, b: []const u32) Error!void {
+    const na = a.len - 1;
+    const nb = b.len - 1;
+    var i: usize = 0;
+    var j: usize = 0;
+    try ctx.tris.ensureUnusedCapacity(ctx.alloc, na + nb);
+    while (i < na or j < nb) {
+        if (j == nb or (i < na and (2 * i + 1) * @as(u64, nb) <= (2 * j + 1) * @as(u64, na))) {
+            ctx.tris.appendAssumeCapacity(.{ a[i], a[i + 1], b[j] });
+            i += 1;
+        } else {
+            ctx.tris.appendAssumeCapacity(.{ a[i], b[j + 1], b[j] });
+            j += 1;
+        }
+    }
+}
+
+const Axis = struct {
+    origin: V,
+    normal: V,
+    fn split(self: Axis, p: V) struct { height: f64, radius: f64, radial: V } {
+        const delta = vec.sub(p, self.origin);
+        const h = vec.dot(delta, self.normal);
+        const d = vec.sub(delta, vec.scale(self.normal, h));
+        return .{ .height = h, .radius = vec.length(d), .radial = d };
+    }
+    fn turn(self: Axis, a: V, b: V) f64 {
+        return std.math.atan2(vec.dot(self.normal, vec.cross(a, b)), vec.dot(a, b));
+    }
+    fn rim(self: Axis, ctx: *Context, edge: []const u32) ?f64 {
+        if (edge.len < 3) return null;
+        const start = self.split(ctx.verts.items[edge[0]]);
+        const tol = 1e-7 * @max(1, start.radius);
+        if (start.radius < tol) return null;
+        var previous = start.radial;
+        var angle: f64 = 0;
+        for (edge[1..]) |i| {
+            const next = self.split(ctx.verts.items[i]);
+            if (@abs(next.height - start.height) > tol or @abs(next.radius - start.radius) > tol) return null;
+            const step = self.turn(previous, next.radial);
+            if (step == 0 or step * angle < 0 or @abs(step) >= std.math.pi) return null;
+            angle += step;
+            previous = next.radial;
+        }
+        if (!(@abs(angle) <= std.math.tau + 1e-7)) return null;
+        return angle;
+    }
+};
+
+fn fraction(index: usize, total: usize) f64 {
+    return @as(f64, @floatFromInt(index)) / @as(f64, @floatFromInt(total));
+}
+
+fn revolve(ctx: *Context, surface: Entity, edges: []const []u32) Error!void {
+    if ((surface.valueAt(1) orelse return invalid) != .omitted) return unsupported;
+    const placement = ctx.file.refAt(surface, 2) orelse return invalid;
+    if (!placement.isType("IFCAXIS1PLACEMENT")) return invalid;
+    const axis = Axis{ .origin = try location(ctx, placement, 0), .normal = mapping.strictPlacementDirection(ctx.file, placement, 1, 3, .{ 0, 0, 1 }) orelse return invalid };
+    const profile = ctx.file.refAt(surface, 0) orelse return invalid;
+    if (!profile.isType("IFCARBITRARYOPENPROFILEDEF")) return unsupported;
+    const trim = ctx.file.refAt(profile, 2) orelse return invalid;
+    if (!trim.isType("IFCTRIMMEDCURVE")) return unsupported;
+    const basis = ctx.file.refAt(trim, 0) orelse return invalid;
+
+    // The other two edges follow the generator, possibly at a varying
+    // longitude where a pipe elbow meets another cylindrical surface.
+    const first = for (edges, 0..) |edge, i| {
+        if (axis.rim(ctx, edge) != null) break i;
+    } else return unsupported;
+    const top = edges[first];
+    const right = edges[(first + 1) % edges.len];
+    const left = edges[(first + edges.len - 1) % edges.len];
+    const bottom = if (edges.len == 4) edges[(first + 2) % 4] else right[right.len - 1 ..];
+    std.mem.reverse(u32, left);
+    std.mem.reverse(u32, bottom);
+    const sweep = axis.rim(ctx, top).?;
+    const end_sweep = if (bottom.len == 1) sweep else axis.rim(ctx, bottom) orelse return unsupported;
+    if (!(end_sweep * sweep > 0)) return invalid;
+    const a = axis.split(ctx.verts.items[top[0]]);
+    const b = axis.split(ctx.verts.items[bottom[0]]);
+    const tol = 1e-7 * @max(1, a.radius, b.radius);
+    if (bottom.len == 1 and b.radius > tol) return unsupported;
+    if (basis.isType("IFCLINE")) {
+        if (left.len != 2 or right.len != 2 or @abs(sweep - end_sweep) > 1e-6) return unsupported;
+        const p = axis.split(try location(ctx, basis, 0));
+        const vector = ctx.file.refAt(basis, 1) orelse return invalid;
+        if (!vector.isType("IFCVECTOR") or !(try number(vector, 1) > 0)) return invalid;
+        const dir = mapping.strictPlacementDirection(ctx.file, vector, 0, 3, .{ 0, 0, 0 }) orelse return invalid;
+        const radial = vec.normalize(p.radial) orelse return unsupported;
+        const dz = vec.dot(dir, axis.normal);
+        const dr = vec.dot(dir, radial);
+        if (@abs(vec.dot(dir, vec.cross(radial, axis.normal))) > 1e-7) return unsupported;
+        for ([_]V{ ctx.verts.items[top[0]], ctx.verts.items[bottom[0]] }) |point| {
+            const v = axis.split(point);
+            if (@abs((v.height - p.height) * dr - (v.radius - p.radius) * dz) > tol) return unsupported;
+        }
+        if (bottom.len > 1 and @abs(axis.turn(a.radial, b.radial)) > 1e-6) return unsupported;
+        return strip(ctx, top, bottom);
+    }
+    if (!basis.isType("IFCCIRCLE")) return unsupported;
+    const frame = ctx.file.refAt(basis, 0) orelse return invalid;
+    if (!frame.isType("IFCAXIS2PLACEMENT3D")) return unsupported;
+    const normal = mapping.strictPlacementDirection(ctx.file, frame, 1, 3, .{ 0, 0, 1 }) orelse return invalid;
+    const centre = axis.split(try location(ctx, frame, 0));
+    const radius = try number(basis, 1);
+    if (!(radius > 0) or @abs(vec.dot(normal, axis.normal)) > 1e-7 or @abs(vec.dot(normal, centre.radial)) > tol) return unsupported;
+    const tube = Tube{ .axis = axis, .major = centre.radius, .height = centre.height, .minor = radius };
+    try tube.fill(ctx, .{ top, right, bottom, left }, sweep, end_sweep);
+}
+
+const Tube = struct {
+    axis: Axis,
+    major: f64,
+    height: f64,
+    minor: f64,
+
+    const Side = struct { angle: f64, azimuth: f64 };
+    fn parameters(self: Tube, ctx: *Context, edge: []const u32) Error![]Side {
+        const samples = try ctx.alloc.alloc(Side, edge.len);
+        const tolerance = @max(1e-7 * @max(1, self.minor), self.minor * 0.001);
+        var previous = self.axis.split(ctx.verts.items[edge[0]]).radial;
+        var azimuth: f64 = 0;
+        for (edge, 0..) |id, i| {
+            const p = self.axis.split(ctx.verts.items[id]);
+            const x = p.radius - self.major;
+            const y = p.height - self.height;
+            if (!(@abs(@sqrt(x * x + y * y) - self.minor) <= tolerance)) return unsupported;
+            if (p.radius > tolerance) {
+                azimuth += self.axis.turn(previous, p.radial);
+                previous = p.radial;
+            } else if (i != edge.len - 1) return unsupported;
+            var angle = std.math.atan2(y, x);
+            if (i != 0) {
+                const prior = samples[i - 1].angle;
+                if (angle - prior > std.math.pi) angle -= std.math.tau;
+                if (angle - prior < -std.math.pi) angle += std.math.tau;
+                if ((angle - prior) * (prior - samples[0].angle) < 0) return unsupported;
+            }
+            samples[i] = .{ .angle = angle, .azimuth = azimuth };
+        }
+        return samples;
+    }
+    fn longitude(side: []const Side, t: f64, cursor: *usize) f64 {
+        const theta = side[0].angle + (side[side.len - 1].angle - side[0].angle) * t;
+        while (cursor.* + 1 < side.len - 1 and (side[cursor.* + 1].angle - theta) * (side[0].angle - theta) > 0) cursor.* += 1;
+        const a = side[cursor.*];
+        const b = side[cursor.* + 1];
+        const u = if (a.angle == b.angle) 0 else (theta - a.angle) / (b.angle - a.angle);
+        return a.azimuth + u * (b.azimuth - a.azimuth);
+    }
+    fn fill(self: Tube, ctx: *Context, edges: [4][]u32, sweep: f64, end_sweep: f64) Error!void {
+        const top, const right, const bottom, const left = edges;
+        const l = try self.parameters(ctx, left);
+        const r = try self.parameters(ctx, right);
+        const arc = l[l.len - 1].angle - l[0].angle;
+        if (!(@abs(arc) > 1e-8 and @abs(arc - (r[r.len - 1].angle - r[0].angle)) < 1e-5 and @abs(end_sweep - sweep - r[r.len - 1].azimuth + l[l.len - 1].azimuth) < 1e-5)) return unsupported;
+        const x = vec.normalize(self.axis.split(ctx.verts.items[top[0]]).radial) orelse return invalid;
+        const y = vec.cross(self.axis.normal, x);
+        const rim_segments = @max(top.len, bottom.len) - 1;
+        var nv = @max(left.len, right.len, 3) - 1;
+        if (ctx.quality) |q| nv = @max(nv, try q.segments(self.minor, @abs(arc), 2));
+        if (rim_segments < 2 or rim_segments > 65536 / nv) return error.GeometryTooLarge;
+        var remaining: usize = 65536 - rim_segments;
+        var prev: []const u32 = top;
+        const near_left = try ctx.alloc.alloc(u32, nv - 1);
+        const near_right = try ctx.alloc.alloc(u32, nv - 1);
+        var lc: usize = 0;
+        var rc: usize = 0;
+        for (1..nv) |j| {
+            const t = fraction(j, nv);
+            const h = self.height + self.minor * @sin(l[0].angle + arc * t);
+            const radius = self.major + self.minor * @cos(l[0].angle + arc * t);
+            if (!(radius > 0)) return unsupported;
+            const centre = vec.add(self.axis.origin, vec.scale(self.axis.normal, h));
+            const from = longitude(l, t, &lc);
+            const span = sweep + longitude(r, t, &rc) - from;
+            if (!(span * sweep > 0 and @abs(span) <= std.math.tau)) return unsupported;
+            // A sphere's equator or a torus's outer arc can be much
+            // wider than either rim. Size each parallel independently
+            // without changing any vertices shared with adjacent faces.
+            var nu = rim_segments;
+            if (ctx.quality) |q| nu = @max(nu, try q.segments(radius, @abs(span), 2));
+            if (nu > remaining) return error.GeometryTooLarge;
+            remaining -= nu;
+            const row = try ctx.alloc.alloc(u32, nu - 1);
+            for (1..nu) |i| {
+                const angle = from + span * fraction(i, nu);
+                const delta = vec.add(vec.scale(x, @cos(angle)), vec.scale(y, @sin(angle)));
+                row[i - 1] = @intCast(ctx.verts.items.len);
+                try ctx.verts.append(ctx.alloc, vec.add(centre, vec.scale(delta, radius)));
+            }
+            near_left[j - 1] = row[0];
+            near_right[j - 1] = row[row.len - 1];
+            try strip(ctx, prev, row);
+            prev = row;
+        }
+        try strip(ctx, prev, bottom);
+        try strip(ctx, right, near_right);
+        try strip(ctx, near_left, left);
+    }
+};
+
+// An interior control point can lie outside the tolerance ball even
+// when the entire curve stays inside it. Tighten the convex hull bound
+// with a bounded number of subdivisions before rejecting the patch.
+fn withinTolerance(diff: Cubic, tol: f64, depth: usize) bool {
+    if (!(vec.length(diff[0]) <= tol and vec.length(diff[3]) <= tol)) return false;
+    if (vec.length(diff[1]) <= tol and vec.length(diff[2]) <= tol) return true;
+    if (depth == 0) return false;
+    for (bisect(diff)) |part| if (!withinTolerance(part, tol, depth - 1)) return false;
+    return true;
+}
+
+fn ruled(ctx: *Context, surface: Entity, edges: [4][]u32) Error!void {
+    // A clamped two-column net is linear along each ruling. For unit
+    // weights the opposite cubic rails share a common U parameter.
+    if (try number(surface, 0) != 3 or try number(surface, 1) != 1 or
+        !std.ascii.eqlIgnoreCase(surface.enumAt(3) orelse return invalid, ".RULED_SURF.")) return unsupported;
+    if (edges[1].len != 2 or edges[3].len != 2) return unsupported;
+    const rows = surface.listAt(2) orelse return invalid;
+    const weights = surface.listAt(12) orelse return invalid;
+    const k = try knots(ctx, surface, rows.len, 7, 9);
+    const vm = surface.listAt(8) orelse return invalid;
+    const vk = surface.listAt(10) orelse return invalid;
+    if (weights.len != rows.len or vm.len != 2 or vk.len != 2) return invalid;
+    for (vm) |m| if (m.value != .integer or m.value.integer != 2) return invalid;
+    const v0 = vk[0].value.asReal() orelse return invalid;
+    const v1 = vk[1].value.asReal() orelse return invalid;
+    if (!(v1 > v0 and std.math.isFinite(v1 - v0))) return invalid;
+
+    std.mem.reverse(u32, edges[2]);
+    // Restrict a single strip to parallel rails related by positive
+    // scale and translation. A twisted ruled surface needs interior rows.
+    const first = try ctx.alloc.alloc(V, rows.len);
+    const second = try ctx.alloc.alloc(V, rows.len);
+    for ([_][]u32{ edges[0], edges[2] }, [_][]V{ first, second }, 0..) |edge, cp, column| {
+        for (rows, weights, cp) |row, weight, *point| {
+            const pair = row.value.asList() orelse return invalid;
+            const w = weight.value.asList() orelse return invalid;
+            if (pair.len != 2 or w.len != 2) return invalid;
+            if ((w[column].value.asReal() orelse return invalid) != 1) return unsupported;
+            point.* = mapping.strictCurvePoint(ctx.file, pair[column].value) catch return invalid;
+        }
+        // Only zip full-length rails with trims matching the surface
+        // parameterization. Reject partial or mismatched bounds.
+        const diameter = vec.distance(cp[0], cp[cp.len - 1]);
+        const tol = if (ctx.quality) |q| q.chord_error orelse return invalid else diameter * (1 - @cos(std.math.pi / 32.0));
+        if (!(tol > 0 and std.math.isFinite(tol))) return invalid;
+        var span: usize = 3;
+        var start_u = k[3];
+        for (edge[1..], 1..) |id, j| {
+            const end_u = if (j == edge.len - 1) k[cp.len] else k[3] + fraction(j, edge.len - 1) * (k[cp.len] - k[3]);
+            if (!(end_u > start_u and end_u <= k[cp.len])) return invalid;
+            const a = ctx.verts.items[edge[j - 1]];
+            const b = ctx.verts.items[id];
+            // On each knot interval the difference between the rail and
+            // this linear segment is itself a cubic. Bound its whole hull,
+            // so a large excursion between two trim samples cannot pass.
+            var lo = start_u;
+            while (lo < end_u) {
+                while (span + 1 < cp.len and lo >= k[span + 1]) span += 1;
+                const hi = @min(k[span + 1], end_u);
+                const net = bezier(cp, k, span, lo, hi);
+                const from = (lo - start_u) / (end_u - start_u);
+                const delta = (hi - lo) / (end_u - start_u);
+                var diff: Cubic = undefined;
+                for (net, 0..) |p, i| {
+                    const target = lerp(a, b, from + fraction(i, 3) * delta);
+                    diff[i] = vec.sub(p, target);
+                }
+                if (!withinTolerance(diff, tol, 4)) return unsupported;
+                lo = hi;
+            }
+            start_u = end_u;
+        }
+    }
+    const width = vec.distance(second[0], second[second.len - 1]);
+    const scale = width / vec.distance(first[0], first[first.len - 1]);
+    for (first, second) |a, b| {
+        const delta = vec.scale(vec.sub(a, first[0]), scale);
+        if (!(vec.distance(delta, vec.sub(b, second[0])) <= width * 1e-7)) return unsupported;
+    }
+    return strip(ctx, edges[0], edges[2]);
+}
+
+const document = @import("../testing/step_fixture.zig").document;
+const parseBytes = @import("../parser/parser.zig").parseBytes;
+
+test "advanced curved cubic samples reverse, retain interior knots and respect budgets" {
+    const source = document("IFC4", &.{
+        "#1=IFCCARTESIANPOINT((0.,0.,0.));",
+        "#2=IFCCARTESIANPOINT((0.,1.,0.));",
+        "#3=IFCCARTESIANPOINT((1.,1.,0.));",
+        "#4=IFCCARTESIANPOINT((1.,0.,0.));",
+        "#5=IFCBSPLINECURVEWITHKNOTS(3,(#1,#2,#3,#4),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.);",
+        "#6=IFCBSPLINECURVEWITHKNOTS(3,(#1,#2,#3,#4),.UNSPECIFIED.,.F.,.F.,(4,4),(1.,1.),.UNSPECIFIED.);",
+        "#7=IFCCARTESIANPOINT((2.,0.,0.));",
+        "#8=IFCBSPLINECURVEWITHKNOTS(3,(#1,#2,#3,#4,#7),.UNSPECIFIED.,.F.,.F.,(4,1,4),(0.,0.5,1.),.UNSPECIFIED.);",
+    });
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var file = try parseBytes(alloc, source, "cubic.ifc");
+    defer file.deinit();
+    var ctx = Context{ .alloc = alloc, .file = &file, .quality = null };
+    const a = V{ 0, 0, 0 };
+    const b = V{ 1, 0, 0 };
+    const curve = file.byId(5).?;
+    try sample(&ctx, curve, a, b, true);
+    const n = ctx.verts.items.len;
+    try std.testing.expect(n > 1);
+    try std.testing.expectEqual(V{ 0.5, 0.75, 0 }, ctx.verts.items[n / 2]);
+    try sample(&ctx, curve, b, a, false);
+    try std.testing.expectEqual(2 * n, ctx.verts.items.len);
+    for (ctx.verts.items[0..n], 0..) |p, i| try std.testing.expectEqual(p, ctx.verts.items[2 * n - 1 - i]);
+    try std.testing.expectError(invalid, sample(&ctx, curve, b, a, true));
+    try std.testing.expectError(invalid, sample(&ctx, file.byId(6).?, a, b, true));
+    ctx.quality = .{ .chord_error = 0.001, .max_angle = 0.1, .max_segments = 3 };
+    try std.testing.expectError(error.GeometryTooLarge, sample(&ctx, curve, a, b, true));
+    try std.testing.expectEqual(2 * n, ctx.verts.items.len);
+    ctx.quality = null;
+    try sample(&ctx, file.byId(8).?, a, .{ 2, 0, 0 }, true);
+    for (ctx.verts.items[2 * n ..]) |p| {
+        if (std.meta.eql(p, V{ 0.75, 0.75, 0 })) return;
+    }
+    return error.MissingKnot;
+}
+
+test "advanced curved revolution preserves a single pole and the directed boundary" {
+    const source = document("IFC4", &.{
+        "#1=IFCCARTESIANPOINT((0.,0.,0.));",
+        "#2=IFCDIRECTION((0.,1.,0.));",
+        "#3=IFCDIRECTION((1.,0.,0.));",
+        "#4=IFCAXIS2PLACEMENT3D(#1,#2,#3);",
+        "#5=IFCCIRCLE(#4,1.);",
+        "#6=IFCTRIMMEDCURVE(#5,(IFCPARAMETERVALUE(0.)),(IFCPARAMETERVALUE(1.5707963267948966)),.F.,.PARAMETER.);",
+        "#7=IFCARBITRARYOPENPROFILEDEF(.CURVE.,$,#6);",
+        "#8=IFCAXIS1PLACEMENT(#1,$);",
+        "#9=IFCSURFACEOFREVOLUTION(#7,$,#8);",
+    });
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var file = try parseBytes(alloc, source, "dome.ifc");
+    defer file.deinit();
+    var ctx = Context{ .alloc = alloc, .file = &file, .quality = null };
+    const d = @sqrt(0.5);
+    try ctx.verts.appendSlice(alloc, &.{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ -1, 0, 0 }, .{ -d, 0, d }, .{ 0, 0, 1 }, .{ d, 0, d } });
+    const ring = [_]u32{ 0, 1, 2, 3, 4, 5 };
+    try append(&ctx, file.byId(9).?, true, &.{&ring}, &.{ 2, 2, 2 });
+    try std.testing.expectEqual(7, ctx.verts.items.len);
+    try std.testing.expectEqual(6, ctx.tris.items.len);
+    try std.testing.expect(vec.distance(.{ 0, d, d }, ctx.verts.items[6]) < 1e-12);
+    for (ring, 0..) |id, i| {
+        const next = ring[(i + 1) % ring.len];
+        var count: usize = 0;
+        for (ctx.tris.items) |tri| {
+            for (tri, 0..) |v, j| {
+                if (v == id and tri[(j + 1) % 3] == next) count += 1;
+            }
+        }
+        try std.testing.expectEqual(1, count);
+    }
+}
+
+test "advanced curved ruled patch rejects an excursion hidden between matching endpoints" {
+    const source = document("IFC4", &.{
+        "#1=IFCCARTESIANPOINT((0.,0.,0.));",
+        "#2=IFCCARTESIANPOINT((1.,0.,0.));",
+        "#3=IFCCARTESIANPOINT((2.,0.,0.));",
+        "#4=IFCCARTESIANPOINT((3.,0.,0.));",
+        "#5=IFCCARTESIANPOINT((0.,1.,0.));",
+        "#6=IFCCARTESIANPOINT((1.,1.,0.));",
+        "#7=IFCCARTESIANPOINT((2.,1.,0.));",
+        "#8=IFCCARTESIANPOINT((3.,1.,0.));",
+        "#9=IFCCARTESIANPOINT((1.,1.,2.));",
+        "#10=IFCRATIONALBSPLINESURFACEWITHKNOTS(3,1,((#1,#5),(#2,#6),(#3,#7),(#4,#8)),.RULED_SURF.,.F.,.F.,.U.,(4,4),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.,((1.,1.),(1.,1.),(1.,1.),(1.,1.)));",
+        "#11=IFCRATIONALBSPLINESURFACEWITHKNOTS(3,1,((#1,#5),(#2,#9),(#3,#7),(#4,#8)),.RULED_SURF.,.F.,.F.,.U.,(4,4),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.,((1.,1.),(1.,1.),(1.,1.),(1.,1.)));",
+    });
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var file = try parseBytes(alloc, source, "ruled.ifc");
+    defer file.deinit();
+    var ctx = Context{ .alloc = alloc, .file = &file, .quality = null };
+    try ctx.verts.appendSlice(alloc, &.{ .{ 0, 0, 0 }, .{ 3, 0, 0 }, .{ 3, 1, 0 }, .{ 0, 1, 0 } });
+    const ring = [_]u32{ 0, 1, 2, 3 };
+    const sizes = [_]usize{ 1, 1, 1, 1 };
+    try append(&ctx, file.byId(10).?, true, &.{&ring}, &sizes);
+    try std.testing.expectError(unsupported, append(&ctx, file.byId(11).?, true, &.{&ring}, &sizes));
+    try std.testing.expectEqual(2, ctx.tris.items.len);
+}
+
+test "advanced curved interior parallels respect sagitta and segment limits beyond small rims" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var file = try parseBytes(alloc, document("IFC4", &.{"#1=IFCCARTESIANPOINT((0.,0.,0.));"}), "sphere.ifc");
+    defer file.deinit();
+    const q = @import("curve_quality.zig").Resolved{ .chord_error = 0.001, .max_angle = 0.1, .max_segments = 4096 };
+    var ctx = Context{ .alloc = alloc, .file = &file, .quality = q };
+    const sphere = Tube{
+        .axis = .{ .origin = .{ 0, 0, 0 }, .normal = .{ 0, 0, 1 } },
+        .major = 0,
+        .minor = 10,
+        .height = 0,
+    };
+    const sweep = std.math.pi;
+    const latitude = 1.5;
+    // Round up to an even number of rows so one lies on the equator.
+    const nv = (try q.segments(10, 2 * latitude, 2) + 1) & ~@as(usize, 1);
+    const nu = try q.segments(10 * @cos(latitude), sweep, 2);
+    var edges: [4][]u32 = undefined;
+    for (&edges, 0..) |*edge, k| {
+        const rim = k % 2 == 0;
+        const count = if (rim) nu else nv;
+        edge.* = try alloc.alloc(u32, count + 1);
+        for (edge.*, 0..) |*id, j| {
+            const t = fraction(j, count);
+            if (!rim and (j == 0 or j == count)) continue;
+            const phi = if (!rim) latitude * (1 - 2 * t) else if (k == 0) @as(f64, latitude) else -latitude;
+            const theta = if (rim) sweep * t else if (k == 1) @as(f64, sweep) else 0;
+            id.* = @intCast(ctx.verts.items.len);
+            try ctx.verts.append(alloc, .{ 10 * @cos(phi) * @cos(theta), 10 * @cos(phi) * @sin(theta), 10 * @sin(phi) });
+        }
+    }
+    edges[1][0] = edges[0][nu];
+    edges[1][nv] = edges[2][nu];
+    edges[3][0] = edges[0][0];
+    edges[3][nv] = edges[2][0];
+    const boundary = try alloc.dupe(V, ctx.verts.items);
+    try sphere.fill(&ctx, edges, sweep, sweep);
+    try std.testing.expectEqualSlices(V, boundary, ctx.verts.items[0..boundary.len]);
+    var equator_edges: usize = 0;
+    for (ctx.tris.items) |tri| {
+        for (tri, 0..) |id, j| {
+            const a = ctx.verts.items[id];
+            const b = ctx.verts.items[tri[(j + 1) % 3]];
+            if (@abs(a[2]) > 1e-10 or @abs(b[2]) > 1e-10) continue;
+            try std.testing.expect(10 - vec.length(lerp(a, b, 0.5)) <= q.chord_error.?);
+            equator_edges += 1;
+        }
+    }
+    const required = try q.segments(10, sweep, 2);
+    try std.testing.expect(required > nu);
+    try std.testing.expectEqual(2 * required, equator_edges);
+    ctx.quality.?.max_segments = @intCast(required - 1);
+    try std.testing.expectError(error.GeometryTooLarge, sphere.fill(&ctx, edges, sweep, sweep));
+}
+
+test "advanced curved spline hull refinement preserves the tolerance" {
+    // A cubic with these interior control values peaks at 0.9375.
+    const diff = Cubic{ .{ 0, 0, 0 }, .{ 1.25, 0, 0 }, .{ 1.25, 0, 0 }, .{ 0, 0, 0 } };
+    try std.testing.expect(withinTolerance(diff, 1, 4));
+    try std.testing.expect(!withinTolerance(diff, 0.93, 4));
+}

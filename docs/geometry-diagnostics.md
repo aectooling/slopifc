@@ -27,8 +27,9 @@ The default `building` scope includes elements, represented sites and other
 `IfcProduct` instances with a `Body` representation, such as road parts,
 referents, alignments and storeys. `IfcSpace`, `IfcSpatialZone` and
 `IfcExternalSpatialElement` use the `analytical` scope. Subtraction
-features use the `void` scope. For products selected by
-`Body`, a linear or grid placement that cannot be resolved counts as
+features use the `void` scope. Linear placements can resolve length-based
+stations on polylines and supported alignment curves. For products selected
+by `Body`, a linear or grid placement that cannot be resolved counts as
 `unsupported_placement` and the product is skipped. Axis-only alignments
 and unrepresented spatial containers stay outside the attempted count.
 Mesh export also skips `IfcAnnotation` bodies declared as points, point

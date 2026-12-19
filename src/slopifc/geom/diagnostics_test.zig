@@ -80,7 +80,7 @@ fn expectApproximateISection(comptime radii_and_slope: []const u8) !void {
 }
 
 test "reported geometry keeps successful siblings with exact bounded reasons and strict rejects" {
-    const source = fixture("#50=IFCBOOLEANRESULT(.UNION.,#3,#51);\n#51=IFCADVANCEDBREP(#999);", "#3,#50,#51,#999", "$");
+    const source = fixture("#50=IFCBOOLEANRESULT(.UNION.,#3,#51);\n#51=IFCADVANCEDBREPWITHVOIDS(#999,(#998));", "#3,#50,#51,#999", "$");
     var file = try parser.parseBytes(a, source, "diagnostics.ifc");
     defer file.deinit();
     var records: [2]diag.Record = undefined;

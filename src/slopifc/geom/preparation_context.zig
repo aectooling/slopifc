@@ -16,6 +16,7 @@ pub const PreparationContext = struct {
     allocator: std.mem.Allocator,
     openings: void_graph.OpeningsIndex,
     map_meshes: mesh_cache_mod.MapMeshCache,
+    linear_placement: @import("mapping.zig").LinearPlacementCache = .{},
     /// Fixed at construction. Changing this while retaining cache entries is invalid.
     curve_quality: ?quality.Resolved = null,
 

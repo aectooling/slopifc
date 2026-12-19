@@ -37,6 +37,20 @@ Things that work today, and things that don't, listed by feature area.
   `analytical` (`IfcSpace`, `IfcSpatialZone` and `IfcExternalSpatialElement`,
   preferring FootPrint representations), `void` (`IfcOpeningElement` debug
   geometry). Comma-separated scopes are supported (`building,void`).
+- **Linear placements**. IFC4.3 stations use distance along a 3D polyline
+  or plan distance on an alignment. The station frame includes the gradient
+  on supported alignments. Repeated placements reuse the resolved transform
+  during preparation. A new preparation starts with an empty cache.
+- **Horizontal sectioned solids**. `IfcSectionedSolidHorizontal` supports
+  straight lines and selected composite and gradient curves. Adjacent
+  sections must have a single ring with matching vertex counts. Rectangular,
+  arbitrary closed and derived profiles are supported. Explicit section
+  axes, section offsets and holes are outside this subset.
+- **Advanced boundary representations**. Supported closed `IfcAdvancedBrep`
+  shells reuse samples on shared edges. Faces may be planar, cylindrical
+  or drawn from a subset of surfaces of revolution and ruled spline patches.
+  Inconsistent trims or unsupported faces can prevent the entire shell
+  from being exported.
 - **IfcRelVoidsElement and booleans**. Parts inherit openings through
   `IfcRelAggregates`, including nested assemblies. Each part uses its own
   placement to cut the inherited openings. An inherited opening can miss
@@ -49,7 +63,8 @@ Things that work today, and things that don't, listed by feature area.
   In best-effort and unreported render preparation, a product whose geometry
   fails a final precision check or its own work limit is excluded; strict
   preparation rejects it.
-  Closed `IfcFacetedBrep` opening bodies can cut a host in its local frame.
+  Closed `IfcFacetedBrep` and supported `IfcAdvancedBrep` opening bodies
+  can cut a host in its local frame.
   Orthogonal cutters can share a grid of face coordinates, including for
   stepped openings. Other supported shells use bounded polyhedral subtraction.
   Invalid shells and unsupported `IfcAdvancedBrep` openings can leave the
