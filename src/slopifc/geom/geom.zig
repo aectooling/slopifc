@@ -36,6 +36,25 @@ pub const AnalyticExtrude = struct {
     edges: []profile_curves_mod.ProfileEdge,
     dir: taxonomy_mod.Vec3,
     depth: f64,
+
+    /// Product placement preserves arc radii, winding and extrusion depth.
+    pub fn place(self: *AnalyticExtrude, placement: mapping_mod.Mat4) bool {
+        if (!placement.isRigid()) return false;
+        self.dir = placement.transformVec(self.dir);
+        for (self.edges) |*edge| switch (edge.*) {
+            .line => |*line| {
+                line.a = placement.transformPoint(line.a);
+                line.b = placement.transformPoint(line.b);
+            },
+            .arc => |*arc| {
+                arc.a = placement.transformPoint(arc.a);
+                arc.b = placement.transformPoint(arc.b);
+                arc.center = placement.transformPoint(arc.center);
+                arc.axis = placement.transformVec(arc.axis);
+            },
+        };
+        return true;
+    }
 };
 
 pub const ConvertGeomOptions = scope_mod.ConvertGeomOptions;
@@ -4128,6 +4147,12 @@ pub fn walkElementGrouped(
     return walkElementGroupedImpl(context, file, alloc, context.allocator, inst, opts, want_analytic, true, null, null, null);
 }
 
+/// STEP's independent analytic candidate for an admitted product-local mesh.
+/// Keep both the mesh and the detected arcs in the product frame until matched.
+pub fn walkElementGroupedForLocalAnalytic(context: *PreparationContext, file: *IfcFile, alloc: std.mem.Allocator, inst: EntityInstance, opts: ConvertGeomOptions) Error!?[]ItemMesh {
+    return walkElementGroupedImpl(context, file, alloc, context.allocator, inst, opts, true, false, null, null, null);
+}
+
 /// Render-package variant: retain the product ObjectPlacement in f64 instead
 /// of baking it into f32 vertices, so large-coordinate rebasing happens before
 /// precision is lost.
@@ -4507,7 +4532,7 @@ fn walkElementGroupedCore(
             // No ordinary/cache mesh is built first, and no pending mesh is cached.
             preserve_map_transform = true;
             break :reference mappedVoidedReference(mesh_alloc, alloc, file, bi.item, context.curve_quality);
-        } else mapBodyItemMesh(context, file, alloc, mesh_alloc, bi.item, item_transform, host, subtract_voids, item_placement, bi.via_map, &preserve_map_transform, &defer_map_translation, !bake_product_placement or !want_analytic, analytic_out, if (observer != null) &item_issues else null, if ((ordinary_faceted or (!bake_product_placement and bi.item.isType("IFCEXTRUDEDAREASOLID"))) and (measurements != null or bake_product_placement)) &measured else null)) catch |err| retry: {
+        } else mapBodyItemMesh(context, file, alloc, mesh_alloc, bi.item, item_transform, host, subtract_voids, item_placement, bi.via_map, &preserve_map_transform, &defer_map_translation, !want_analytic, analytic_out, if (observer != null) &item_issues else null, if ((ordinary_faceted or (!bake_product_placement and bi.item.isType("IFCEXTRUDEDAREASOLID"))) and (measurements != null or bake_product_placement)) &measured else null)) catch |err| retry: {
             if (mapped_source == null and err == error.IncompleteGeometry and !item_issues.incomplete() and !placement_issues.incomplete()) {
                 const retry_mesh = try retryExtrudeWithContextPrecision(
                     mesh_alloc,
@@ -5299,19 +5324,15 @@ test "large mapped translation retains full cube through render rebasing" {
     }
 }
 
-test "a mapped window frame survives a precision below f32 storage" {
-    // The first frame is stored 20 m from its own placement, so its rounding
-    // exceeds the bins of the rebased coordinates. The second is stored 100 km
-    // away, where rounding really moves its vertices. The third is the first one
-    // on a site far from the origin, which only fits after rebasing.
-    const source = comptime @import("../testing/step_fixture.zig").document("IFC4", &.{
+fn mappedWindowFrameFixture(comptime precision: []const u8, comptime length_unit: []const u8) []const u8 {
+    return step_fixture.document("IFC4", &.{
         "#1=IFCCARTESIANPOINT((0.,0.,0.));",
         "#2=IFCAXIS2PLACEMENT3D(#1,$,$);",
         "#3=IFCCARTESIANPOINT((3.548,-0.417,0.1));",
         "#4=IFCAXIS2PLACEMENT3D(#3,$,$);",
         "#5=IFCLOCALPLACEMENT($,#4);",
-        "#6=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-9,#2,$);",
-        "#7=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);",
+        "#6=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3," ++ precision ++ ",#2,$);",
+        length_unit,
         "#8=IFCUNITASSIGNMENT((#7));",
         "#9=IFCPROJECT('project',$,$,$,$,$,$,(#6),#8);",
         "#10=IFCCARTESIANPOINTLIST2D(((-2.3985,-1.191),(2.3985,-1.191),(2.3985,1.191),(-2.3985,1.191),(-2.3985,-1.191)));",
@@ -5349,6 +5370,98 @@ test "a mapped window frame survives a precision below f32 storage" {
         "#47=IFCPRODUCTDEFINITIONSHAPE($,$,(#46));",
         "#48=IFCWINDOW('site',$,$,$,$,#42,#47,$,$,$,$,$,$);",
     });
+}
+
+fn checkMappedWindowFrame(file: *IfcFile, flags: u32, scale: f64, report: ?*diagnostics.Report) !void {
+    const a = std.testing.allocator;
+    const native = @import("../native_geometry.zig");
+    var result = try native.buildSelectedReported(a, file, flags, null, &.{28}, report);
+    defer result.render_storage.deinit(a);
+    if (report) |r| try std.testing.expectEqual(@as(u64, 1), r.counts.products[@backingInt(diagnostics.Outcome.complete)]);
+    try std.testing.expectEqual(@as(u32, 1), result.render.instance_count);
+    try std.testing.expectEqual(@as(u32, 3 * 32), result.render_storage.geometry_index_counts[0]);
+    for ([_]f64{ 18.019, 0.354, 0.019, 22.816, 0.398, 2.401 }, result.render_storage.geometry_bounds[0..6]) |expected, actual|
+        try std.testing.expectApproxEqAbs(expected * scale, actual, 2e-6);
+}
+
+fn windowConversionUnit(comptime name: []const u8, comptime ratio: []const u8, comptime prefix: []const u8) []const u8 {
+    return "#7=IFCCONVERSIONBASEDUNIT(#50,.LENGTHUNIT.,'" ++ name ++ "',#51);\n" ++
+        "#50=IFCDIMENSIONALEXPONENTS(1,0,0,0,0,0,0);\n" ++
+        "#51=IFCMEASUREWITHUNIT(IFCLENGTHMEASURE(" ++ ratio ++ "),#52);\n" ++
+        "#52=IFCSIUNIT(*,.LENGTHUNIT.," ++ prefix ++ ",.METRE.);";
+}
+
+test "a mapped window frame in feet retains its void and metre bounds" {
+    const a = std.testing.allocator;
+    const prepared = @import("prepared_geometry.zig");
+    const feet = comptime windowConversionUnit("FOOT", "0.3048", "$");
+    inline for (.{ "1.E-9", "1.E-5", "1.E-2" }) |precision| {
+        const source = comptime mappedWindowFrameFixture(precision, feet);
+        var file = try parser.parseBytes(a, source, "mapped-window-feet.ifc");
+        defer file.deinit();
+        for ([_]u32{ 0, prepared.prepare_flag_coordinate_to_origin }) |origin| {
+            const flags = prepared.prepare_flag_scope_building | prepared.prepare_flag_include_bounds | origin;
+            var report: diagnostics.Report = .{};
+            try checkMappedWindowFrame(&file, flags, 0.3048, &report);
+            try checkMappedWindowFrame(&file, flags, 0.3048, null);
+            var strict: diagnostics.Report = .{ .mode = .strict };
+            if (comptime std.mem.eql(u8, precision, "1.E-9")) {
+                try std.testing.expectError(error.IncompleteGeometry, checkMappedWindowFrame(&file, flags, 0.3048, &strict));
+            } else {
+                try checkMappedWindowFrame(&file, flags, 0.3048, &strict);
+            }
+        }
+    }
+}
+
+test "a mapped window frame with conversion units uses metres once in strict render and STEP" {
+    const a = std.testing.allocator;
+    const prepared = @import("prepared_geometry.zig");
+    const conversion = @import("../conversion.zig");
+    inline for (comptime .{
+        .{ windowConversionUnit("FOOT", "0.3048", "$"), 0.3048 },
+        .{ windowConversionUnit("FOOT", "304.8", ".MILLI."), 0.3048 },
+        .{ windowConversionUnit("INCH", "25.4", ".MILLI."), 0.0254 },
+    }) |case| {
+        const source = comptime mappedWindowFrameFixture("1.E-5", case[0]);
+        var file = try parser.parseBytes(a, source, "mapped-window-conversion.ifc");
+        defer file.deinit();
+        var render_report: diagnostics.Report = .{ .mode = .strict };
+        try checkMappedWindowFrame(&file, prepared.prepare_flag_scope_building | prepared.prepare_flag_include_bounds, case[1], &render_report);
+
+        // A successful export alone could be the independent world mesh fallback.
+        const tess = @import("../serializers/serializers.zig").tess;
+        var source_report: diagnostics.Report = .{ .mode = .strict };
+        var text = try tess.PreparedGeometry.init(&file, .{ .express_ids = &.{28}, .diagnostics = &source_report }, true, .collect, a);
+        defer text.deinit();
+        try std.testing.expectEqualSlices(tess.SourceProof, &.{.none}, text.fallback_reasons);
+
+        var text_report: diagnostics.Report = .{ .mode = .strict };
+        var out: std.Io.Writer.Allocating = .init(a);
+        defer out.deinit();
+        const result = try conversion.write(&file, .step, .{ .main = &out.writer }, .{ .express_ids = &.{28}, .diagnostics = &text_report });
+        try std.testing.expectEqual(@as(usize, 1), result.stats.?.exported);
+        try std.testing.expectEqual(conversion.StepMode.faceted_brep, result.step_mode);
+        try std.testing.expect(std.mem.indexOf(u8, out.written(), "SI_UNIT($,.METRE.)") != null);
+        var output = try parser.parseBytes(a, out.written(), "mapped-window.step");
+        defer output.deinit();
+        var points = output.byType("CARTESIAN_POINT");
+        var max_x: f64 = -std.math.inf(f64);
+        while (points.next()) |point| {
+            const xyz = point.listAt(1) orelse return error.BadPoint;
+            max_x = @max(max_x, xyz[0].value.asReal() orelse return error.BadPoint);
+        }
+        // STEP flattens both the product placement and local profile into metres.
+        try std.testing.expectApproxEqAbs(@as(f64, (3.548 + 22.816) * case[1]), max_x, 2e-6);
+    }
+}
+
+test "a mapped window frame survives a precision below f32 storage" {
+    // The first frame is stored 20 m from its own placement, so its rounding
+    // exceeds the bins of the rebased coordinates. The second is stored 100 km
+    // away, where rounding really moves its vertices. The third is the first one
+    // on a site far from the origin, which only fits after rebasing.
+    const source = comptime mappedWindowFrameFixture("1.E-9", "#7=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);");
     const a = std.testing.allocator;
     const native = @import("../native_geometry.zig");
     const prepared = @import("prepared_geometry.zig");
@@ -5357,13 +5470,7 @@ test "a mapped window frame survives a precision below f32 storage" {
     for ([_]u32{ 0, prepared.prepare_flag_coordinate_to_origin }) |origin| {
         const flags = prepared.prepare_flag_scope_building | prepared.prepare_flag_include_bounds | origin;
         var report: diagnostics.Report = .{};
-        var result = try native.buildSelectedReported(a, &file, flags, null, &.{28}, &report);
-        defer result.render_storage.deinit(a);
-        try std.testing.expectEqual(@as(u64, 1), report.counts.products[@backingInt(diagnostics.Outcome.complete)]);
-        try std.testing.expectEqual(@as(u32, 1), result.render.instance_count);
-        try std.testing.expectEqual(@as(u32, 3 * 32), result.render_storage.geometry_index_counts[0]);
-        for ([_]f64{ 18.019, 0.354, 0.019, 22.816, 0.398, 2.401 }, result.render_storage.geometry_bounds[0..6]) |expected, actual|
-            try std.testing.expectApproxEqAbs(expected, actual, 2e-6);
+        try checkMappedWindowFrame(&file, flags, 1, &report);
 
         var far: diagnostics.Report = .{};
         var refused = try native.buildSelectedReported(a, &file, flags, null, &.{38}, &far);

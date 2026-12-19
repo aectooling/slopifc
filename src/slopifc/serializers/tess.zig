@@ -454,6 +454,45 @@ test "PreparedGeometry exports and cleans analytic results" {
     try std.testing.expect(analytic.productGroups(0).?[0].analytic_extrude != null);
 }
 
+test "local STEP metadata must match the canonical vertices within the selected tolerance" {
+    const source = comptime host.step_fixture.document("IFC4", &.{
+        "#1=IFCCARTESIANPOINT((0.,0.,0.));",
+        "#2=IFCAXIS2PLACEMENT3D(#1,$,$);",
+        "#3=IFCCARTESIANPOINT((2500.1,1750.2,0.3));",
+        "#4=IFCAXIS2PLACEMENT3D(#3,$,$);",
+        "#5=IFCLOCALPLACEMENT($,#4);",
+        "#6=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-9,#2,$);",
+        "#7=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);",
+        "#8=IFCUNITASSIGNMENT((#7));",
+        "#9=IFCPROJECT('project',$,$,$,$,$,$,(#6),#8);",
+        "#10=IFCCIRCLEPROFILEDEF(.AREA.,$,$,7.);",
+        "#11=IFCDIRECTION((0.,0.,1.));",
+        "#12=IFCEXTRUDEDAREASOLID(#10,#2,#11,3.1);",
+        "#13=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#12));",
+        "#14=IFCPRODUCTDEFINITIONSHAPE($,$,(#13));",
+        "#15=IFCCOLUMN('column',$,$,$,$,#5,#14,$,$);",
+    });
+    const a = std.testing.allocator;
+    var file = try host.parser.parseBytes(a, source, "analytic-match.ifc");
+    defer file.deinit();
+    var prepared = try PreparedGeometry.init(&file, .{}, false, .collect, a);
+    defer prepared.deinit();
+    try std.testing.expect(prepared.isLocal(0));
+    const groups = prepared.productGroups(0).?;
+    const product = file.byId(15).?;
+    const x = groups[0].mesh.verts[0];
+    // A different local mesh cannot borrow rounding from the world offset.
+    groups[0].mesh.verts[0] = x + 0.00005;
+    try enrichAnalytic(&prepared.preparation, &file, prepared.allocator(), product, .{}, groups, true, false);
+    try std.testing.expect(groups[0].analytic_extrude == null);
+    // A change within storage rounding exceeds the declared precision in strict mode.
+    groups[0].mesh.verts[0] = x + 0.0000005;
+    try enrichAnalytic(&prepared.preparation, &file, prepared.allocator(), product, .{}, groups, true, true);
+    try std.testing.expect(groups[0].analytic_extrude == null);
+    try enrichAnalytic(&prepared.preparation, &file, prepared.allocator(), product, .{}, groups, true, false);
+    try std.testing.expect(groups[0].analytic_extrude != null);
+}
+
 const wall_scope_fixture = host.step_fixture.document("IFC4", &.{
     "#1=IFCDIRECTION((0.,0.,1.));",
     "#2=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,2.,3.);",
@@ -781,7 +820,10 @@ fn enrichAnalytic(context: *PreparationContext, file: *IfcFile, scratch: std.mem
     var ignored: geom.diagnostics.Report = .{ .capture_details = false };
     var options = opts;
     options.diagnostics = &ignored;
-    const supplemental = (try geom.walkElementGrouped(context, file, scratch, product, options, true)) orelse return;
+    const supplemental = (if (local)
+        try geom.walkElementGroupedForLocalAnalytic(context, file, scratch, product, options)
+    else
+        try geom.walkElementGrouped(context, file, scratch, product, options, true)) orelse return;
     defer for (supplemental) |*group| {
         group.mesh.deinit();
         if (group.analytic_extrude) |ae| context.allocator.free(ae.edges);
@@ -806,20 +848,23 @@ fn enrichAnalytic(context: *PreparationContext, file: *IfcFile, scratch: std.mem
             // analytic contract. Bound metadata matching by the shape's f32
             // rounding, never by its possibly enormous world translation.
             const declared = geom.productItemPrecision(file, product, file.byId(group.item_id).?, scope.isSpace(file, product.type_name)) orelse extent * std.math.floatEps(f32) * 4;
-            // The candidate is stored in world f32, so both sides have rounded.
+            // Both local meshes round independently. Their common product
+            // placement is applied in f64 and earns no additional allowance.
             const precision = if (!local or strict or metres_per_unit == null) declared else @max(declared, text.storageRounding(group.*, metres_per_unit.?) + text.storageRounding(candidate.*, metres_per_unit.?));
-            var expanded: ?text.Mesh = if (local) try text.expand(scratch, group.*) else null;
-            defer if (expanded) |*mesh| mesh.deinit();
+            const placement = text.world(candidate.*);
+            const canonical = text.world(group.*);
             var compatible = true;
             for (0..group.mesh.nv) |vertex| {
-                const expected = if (expanded) |mesh| text.point(mesh, @intCast(vertex)) else text.point(group.mesh, @intCast(vertex));
-                const actual = text.point(candidate.mesh, @intCast(vertex));
+                const point = text.point(group.mesh, @intCast(vertex));
+                const other = text.point(candidate.mesh, @intCast(vertex));
+                const expected = if (local) canonical.transformPoint(point) else point;
+                const actual = if (local) placement.transformPoint(other) else other;
                 if (@max(@abs(expected[0] - actual[0]), @abs(expected[1] - actual[1]), @abs(expected[2] - actual[2])) > precision) {
                     compatible = false;
                     break;
                 }
             }
-            if (compatible) {
+            if (compatible and (!local or candidate.analytic_extrude.?.place(placement))) {
                 group.analytic_extrude = candidate.analytic_extrude;
                 candidate.analytic_extrude = null;
             }

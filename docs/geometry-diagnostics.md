@@ -247,10 +247,13 @@ binary32. Many exporters declare a precision below what that storage can hold
 therefore admit measured and placement-only meshes at `max(P, storage rounding)`: the world
 displacement of one binary32 bin per local coordinate, capped at 0.1 mm. It
 depends only on the mesh's local coordinates, not on distance from the origin.
-STEP uses the same allowance to match a mesh with its analytic cylinder. Edge,
-orientation and triangle-area checks are unchanged, and strict keeps `P`.
-In text export, profiles with voids that use the authenticated source witness
-also keep `P`.
+STEP matches a local mesh to its analytic candidate after placing both in f64.
+The two meshes round independently, so the per-axis match tolerance is the
+larger of `P` and the sum of their storage allowances (at most 0.2 mm for
+the sum). Edge, orientation and triangle-area checks are unchanged. Strict
+mode and files without a resolved length unit keep `P` for admission and
+matching. Profiles with voids that use the authenticated source witness
+also keep `P` for admission.
 STEP still writes the whole model as tessellated AP242 when any product can't be a
 B-Rep, so a model can change representation when it gains such a product.
 

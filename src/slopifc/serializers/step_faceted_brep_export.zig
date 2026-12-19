@@ -1663,7 +1663,11 @@ const parser = host.parser;
 // Analytic B-Rep tests
 // -----------------------------------------------------------------------------
 
-const AnalyticEdgeCounts = struct { circles: usize = 0, lines: usize = 0 };
+const AnalyticEdgeCounts = struct {
+    circles: usize = 0,
+    lines: usize = 0,
+    rim_centers: [2]Point3 = undefined,
+};
 
 /// Decode emitted STEP entities and check the written vertices against their
 /// written curves, independently of the analytic preflight calculations.
@@ -1702,6 +1706,7 @@ fn checkWrittenAnalyticEdges(a: std.mem.Allocator, text: []const u8) !AnalyticEd
             defer a.free(placement_refs);
             if (placement_refs.len < 2) return error.InvalidStepTestEntity;
             const center = try stepVector(entities.get(placement_refs[0]) orelse return error.InvalidStepTestEntity);
+            if (counts.circles <= counts.rim_centers.len) counts.rim_centers[counts.circles - 1] = center;
             const axis = vec.normalize(try stepVector(entities.get(placement_refs[1]) orelse return error.InvalidStepTestEntity)) orelse return error.InvalidStepTestEntity;
             const comma = std.mem.lastIndexOfScalar(u8, curve, ',') orelse return error.InvalidStepTestEntity;
             const end = std.mem.indexOfPos(u8, curve, comma, ")") orelse return error.InvalidStepTestEntity;
@@ -1740,14 +1745,14 @@ test "faceted B-Rep STEP: a precision below f32 storage keeps the analytic cylin
         \\#2=IFCDIRECTION((1.,0.,0.));
         \\#3=IFCCARTESIANPOINT((0.,0.,0.));
         \\#4=IFCAXIS2PLACEMENT3D(#3,#1,#2);
-        \\#5=IFCCARTESIANPOINT((10.1,20.2,0.3));
-        \\#6=IFCAXIS2PLACEMENT3D(#5,#1,#2);
+        \\#5=IFCCARTESIANPOINT(({d},{d},0.3));
+        \\#6=IFCAXIS2PLACEMENT3D(#5,{s});
         \\#7=IFCLOCALPLACEMENT($,#6);
-        \\#8=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-9,#4,$);
+        \\#8=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,{s},#4,$);
         \\#9=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
         \\#10=IFCUNITASSIGNMENT((#9));
         \\#11=IFCPROJECT('project',$,$,$,$,$,$,(#8),#10);
-        \\#12=IFCCIRCLEPROFILEDEF(.AREA.,$,$,0.15);
+        \\#12=IFCCIRCLEPROFILEDEF(.AREA.,$,$,{s});
         \\#13=IFCEXTRUDEDAREASOLID(#12,#4,#1,3.1);
         \\#14=IFCSHAPEREPRESENTATION(#8,'Body','SweptSolid',(#13));
         \\#15=IFCPRODUCTDEFINITIONSHAPE($,$,(#14));
@@ -1755,13 +1760,44 @@ test "faceted B-Rep STEP: a precision below f32 storage keeps the analytic cylin
         \\ENDSEC;
         \\END-ISO-10303-21;
     ;
-    var file = try parser.parseBytes(a, source, "fine-precision-column.ifc");
-    defer file.deinit();
-    var output: std.Io.Writer.Allocating = .init(a);
-    defer output.deinit();
-    _ = try write(&file, &output.writer, common.ConvertGeomOptions.defaultOptions());
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, output.written(), "=MANIFOLD_SOLID_BREP("));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, output.written(), "=CYLINDRICAL_SURFACE("));
+    for ([_]struct { x: f64, y: f64, radius: []const u8, rotated: bool = false, precision: []const u8 = "1.E-9", strict_reject: bool = false }{
+        .{ .x = 10.1, .y = 20.2, .radius = "0.15" },
+        .{ .x = 100.1, .y = 200.2, .radius = "0.15", .strict_reject = true },
+        .{ .x = 100.1, .y = 200.2, .radius = "7." },
+        .{ .x = 100.1, .y = 200.2, .radius = "7.", .precision = "1.E-5" },
+        .{ .x = 2500.1, .y = 1750.2, .radius = "10." },
+        .{ .x = 2500.1, .y = 1750.2, .radius = "10.", .rotated = true },
+    }) |case| {
+        const input = try std.fmt.allocPrint(a, source, .{ case.x, case.y, if (case.rotated) "#2,#1" else "#1,#2", case.precision, case.radius });
+        defer a.free(input);
+        var file = try parser.parseBytes(a, input, "fine-precision-column.ifc");
+        defer file.deinit();
+        var output: std.Io.Writer.Allocating = .init(a);
+        defer output.deinit();
+        _ = try write(&file, &output.writer, common.ConvertGeomOptions.defaultOptions());
+        const out = output.written();
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, "=MANIFOLD_SOLID_BREP("));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, "=CYLINDRICAL_SURFACE("));
+        const edges = try checkWrittenAnalyticEdges(a, out);
+        try std.testing.expectEqual(@as(usize, 2), edges.circles);
+        const base: Point3 = .{ case.x, case.y, 0.3 };
+        const top = vec.add(base, if (case.rotated) .{ 3.1, 0, 0 } else .{ 0, 0, 3.1 });
+        for ([_]Point3{ base, top }) |p| {
+            try std.testing.expect(vec.length(vec.sub(p, edges.rim_centers[0])) < 1e-7 or
+                vec.length(vec.sub(p, edges.rim_centers[1])) < 1e-7);
+        }
+        var strict: geom.diagnostics.Report = .{ .mode = .strict };
+        var strict_output: std.Io.Writer.Allocating = .init(a);
+        defer strict_output.deinit();
+        const result = write(&file, &strict_output.writer, .{ .diagnostics = &strict });
+        if (case.strict_reject) {
+            try std.testing.expectError(error.IncompleteGeometry, result);
+            try std.testing.expectEqual(@as(usize, 0), strict_output.written().len);
+        } else {
+            _ = try result;
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, strict_output.written(), "=CYLINDRICAL_SURFACE("));
+        }
+    }
 }
 
 test "faceted B-Rep STEP: round column collapses to 1 cylinder + 2 disks, independent of tessellation" {
