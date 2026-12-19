@@ -7,6 +7,9 @@ const V = tax.Point3;
 const A = std.mem.Allocator;
 const Index = [3]usize;
 const max_planes = 96;
+// A ray can cross each triangle at most once. Keep the worst possible
+// intermediate winding representable, even for overlapping openings.
+const max_triangles = std.math.maxInt(i16);
 const eps = 1e-8;
 const Grid = struct {
     axes: [3]std.ArrayList(f64) = @splat(.empty),
@@ -49,16 +52,19 @@ const Grid = struct {
             if (hi[i] - lo[i] <= eps) return null;
             try grid.axes[i].appendSlice(a, &.{ lo[i], hi[i] });
         }
+        var work: usize = 2_000_000;
         var ntris: usize = 0;
         for (cutters) |cutter| {
+            if (cutter.tris.len > max_triangles - ntris) return null;
             ntris += cutter.tris.len;
-            if (ntris > 1024) return null;
             for (cutter.verts) |p| {
                 if ((grid.ends[0][0] != grid.ends[0][1] and p[0] <= lo[0]) or
                     (grid.ends[1][0] != grid.ends[1][1] and p[0] >= hi[0])) return null;
                 for (p, 0..) |x, axis| {
                     if (x <= lo[axis] or x >= hi[axis]) continue;
                     const planes = &grid.axes[axis];
+                    if (planes.items.len > work) return null;
+                    work -= planes.items.len;
                     for (planes.items) |v| {
                         // Allow placement noise only. Two distinct planes
                         // can round to one f32 far from the local origin.
@@ -75,7 +81,13 @@ const Grid = struct {
             std.mem.sort(f64, axis.items, {}, std.sort.asc(f64));
             grid.shape[i] = axis.items.len;
         }
-        if (grid.size() > 16384 or grid.size() * ntris > 2_000_000) return null;
+        // Each triangle visits at most one ray per YZ cell. Each ray takes
+        // one coverage check and at most nx - 1 winding updates. Repeated
+        // rows of windows share planes, so input face count alone is a poor
+        // predictor of this cost.
+        const nx, const ny, const nz = grid.shape;
+        const per_triangle = nx * (ny - 1) * (nz - 1);
+        if (grid.size() > 16384 or ntris > work / per_triangle) return null;
         return grid;
     }
 
@@ -158,8 +170,8 @@ pub fn batch(a: A, host: tax.Faceted, cutters: []const tax.Faceted) !?Batch {
     var oblique: ?usize = null;
     var ntris: usize = 0;
     for (cutters, 0..) |cutter, i| {
+        if (cutter.tris.len > max_triangles - ntris) return null;
         ntris += cutter.tris.len;
-        if (ntris > 1024) return null;
         for (cutter.tris) |t| {
             if (crossesX(.{ cutter.verts[t[0]], cutter.verts[t[1]], cutter.verts[t[2]] }) != null) continue;
             if (oblique != null or cutters.len == 1) return null;
@@ -228,4 +240,27 @@ pub fn subtract(a: A, host: tax.Faceted, cutters: []const tax.Faceted) !?tax.Fac
         };
     };
     return .{ .verts = verts.items, .tris = tris.items, .verts_are_welded = true };
+}
+
+test "orthogonal openings cut all one hundred windows in a ten by ten grid" {
+    const poly = @import("poly_csg.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const up: V = .{ 0, 0, 1 };
+    const wall = try poly.extrude(a, &.{ .{ 0, 0, 0 }, .{ 21, 0, 0 }, .{ 21, 1, 0 }, .{ 0, 1, 0 } }, up, 21);
+    const cutters = try a.alloc(tax.Faceted, 100);
+    for (cutters, 0..) |*cut, i| {
+        const x: f64 = @floatFromInt(2 * (i % 10) + 1);
+        const z: f64 = @floatFromInt(2 * (i / 10) + 1);
+        cut.* = try poly.extrude(a, &.{ .{ x, -1, z }, .{ x + 1, -1, z }, .{ x + 1, 2, z }, .{ x, 2, z } }, up, 1);
+    }
+    const result = (try batch(a, wall, cutters)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(0, result.remaining.len);
+    var budget = poly.Budget{};
+    try poly.validate(a, &budget, result.grid);
+    var volume6: f64 = 0;
+    const pts = result.grid.verts;
+    for (result.grid.tris) |t| volume6 += vec.dot(pts[t[0]], vec.cross(pts[t[1]], pts[t[2]]));
+    try std.testing.expectEqual(@as(f64, 6 * (21 * 21 - 100)), volume6);
 }

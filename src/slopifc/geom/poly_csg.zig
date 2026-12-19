@@ -918,6 +918,10 @@ noinline fn matchedEnd(a: A, budget: *Budget, lhs: PolySolid, rhs: PolySolid, to
 // discrepancies. Only retry a failed difference, using the selected body's
 // precision. Keep the host fixed, and reject a collapsed or turned cutter.
 noinline fn alignedDifference(a: A, budget: *Budget, lhs: PolySolid, rhs: PolySolid, tolerance: f64) E!PolySolid {
+    return combine(a, budget, lhs, try alignedCutter(a, budget, lhs, rhs, tolerance), .subtract);
+}
+
+noinline fn alignedCutter(a: A, budget: *Budget, lhs: PolySolid, rhs: PolySolid, tolerance: f64) E!PolySolid {
     const box = Box.of(lhs.verts);
     const points = try a.dupe(V, rhs.verts);
     var changed = false;
@@ -940,7 +944,7 @@ noinline fn alignedDifference(a: A, budget: *Budget, lhs: PolySolid, rhs: PolySo
     }
     const cutter = admit(a, budget, .{ .verts = points, .tris = rhs.tris }) catch |err| return if (err == error.OutOfMemory) err else error.BooleanOperationFailed;
     if (cutter.verts.len != rhs.verts.len) return error.BooleanOperationFailed;
-    return combine(a, budget, lhs, cutter, .subtract);
+    return cutter;
 }
 
 const PolyTree = struct {
@@ -1013,10 +1017,33 @@ const PolyTree = struct {
                     if (try matchedEnd(tree.a, &tree.budget, lhs, rhs, tolerance)) |trimmed| return trimmed;
                 }
             }
-            return combine(tree.a, &tree.budget, lhs, rhs, op) catch |err| {
+            const result = combine(tree.a, &tree.budget, lhs, rhs, op) catch |err| {
                 if (err != error.BooleanOperationFailed or !faceted_cut) return err;
                 return alignedDifference(tree.a, &tree.budget, lhs, rhs, tree.cutterTolerance(&frame) orelse return err);
             };
+            // A valid f64 cut can still lose a seam on conversion to f32.
+            // Retry only boxes with a through cutter on both wall planes.
+            if (faceted_cut and lhs.verts.len == 8 and lhs.tris.len == 12 and rhs.verts.len <= 64 and
+                result.tris.len != 0 and result.verts.ptr != lhs.verts.ptr)
+            {
+                const box = Box.of(lhs.verts);
+                for (lhs.verts) |p| for (0..3) |j| {
+                    if (p[j] != box.lo[j] and p[j] != box.hi[j]) return result;
+                };
+                const tolerance = tree.cutterTolerance(&frame) orelse return result;
+                for (rhs.verts) |p| if (@min(@abs(p[1] - box.lo[1]), @abs(p[1] - box.hi[1])) > tolerance) return result;
+                const mesh = (try geom.build_mesh(tree.a, result, null)) orelse return result;
+                if (try castPreservesBoundary(tree.a, result, mesh)) return result;
+                const cutter = alignedCutter(tree.a, &tree.budget, lhs, rhs, tolerance) catch |err| {
+                    try geom.errors_mod.propagateResource(err);
+                    return result;
+                };
+                const grid = try geom.orthogonal_openings.subtract(tree.a, lhs, &.{cutter}) orelse return result;
+                if (grid.tris.len == 0) return result;
+                try validate(tree.a, &tree.budget, grid);
+                return grid;
+            }
+            return result;
         }
         const solid = tree.leaf(item, host_side) catch |err| {
             try geom.errors_mod.propagateResource(err);

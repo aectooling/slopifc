@@ -622,7 +622,7 @@ fn openingComponents(file: *const IfcFile, opening: EntityInstance) ?[]const ent
     return members;
 }
 
-fn openingSolid(file: *const IfcFile, a: std.mem.Allocator, opening: EntityInstance, item: EntityInstance, world_to_host: mapping_mod.Mat4, budget: *poly.Budget) !poly.PolySolid {
+fn openingFaces(file: *const IfcFile, a: std.mem.Allocator, opening: EntityInstance, item: EntityInstance, world_to_host: mapping_mod.Mat4) !poly.PolySolid {
     const shell = file.refAt(item, 0) orelse return error.UnsupportedBooleanOperand;
     if (!shell.isType("IFCCLOSEDSHELL")) return error.UnsupportedBooleanOperand;
     var observed: diagnostics.Issues = .{};
@@ -630,7 +630,10 @@ fn openingSolid(file: *const IfcFile, a: std.mem.Allocator, opening: EntityInsta
     const local = mapping_mod.Mat4.mul(world_to_host, placement);
     const faceted = (try mapping_mod.collectFacetedReported(file, a, item, local, &observed)) orelse return error.UnsupportedBooleanOperand;
     if (observed.bits != 0) return error.UnsupportedBooleanOperand;
-    return poly.admit(a, budget, faceted);
+    for (faceted.verts) |p| for (p) |x| {
+        if (!std.math.isFinite(x)) return error.UnsupportedBooleanOperand;
+    };
+    return faceted;
 }
 
 const OpeningFailure = struct { detail: diagnostics.Detail, id: u64 };
@@ -651,13 +654,22 @@ noinline fn cutBreps(file: *const IfcFile, a: std.mem.Allocator, openings: []con
             all_faceted = false;
             continue;
         };
-        const cutter = openingSolid(file, a, opening, item, world_to_host, &budget) catch |err| {
+        const faces = openingFaces(file, a, opening, item, world_to_host) catch |err| {
             try errors.propagateResource(err);
             if (skipped.* == null) skipped.* = .{ .detail = .unsupported_opening, .id = item.id };
             continue;
         };
-        if (!bounds.overlapsVolume(poly.Box.of(cutter.verts))) {
-            if (i < direct_count and skipped.* == null) skipped.* = .{ .detail = .opening_no_intersection, .id = opening.id };
+        // A shell with a missing face can still have trustworthy vertex bounds.
+        // Only test closure on parts that the inherited cutter could reach.
+        const overlaps = bounds.overlapsVolume(poly.Box.of(faces.verts));
+        if (i >= direct_count and !overlaps) continue;
+        const cutter = poly.admit(a, &budget, faces) catch |err| {
+            try errors.propagateResource(err);
+            if (skipped.* == null) skipped.* = .{ .detail = .unsupported_opening, .id = item.id };
+            continue;
+        };
+        if (!overlaps) {
+            if (skipped.* == null) skipped.* = .{ .detail = .opening_no_intersection, .id = opening.id };
             continue;
         }
         try cutters.append(a, cutter);
@@ -3124,6 +3136,7 @@ fn retryAnalyticalExtrude(
 
 fn mapBodyItemMesh(
     context: *PreparationContext,
+    openings_index: *const void_graph_mod.OpeningsIndex,
     file: *IfcFile,
     alloc: std.mem.Allocator,
     mesh_alloc: std.mem.Allocator,
@@ -3142,7 +3155,7 @@ fn mapBodyItemMesh(
 ) Error!?Mesh {
     if (error_out) |out| out.* = null;
     // Cache bypassed when `analytic_out` is set (STEP B-Rep arc detection).
-    if (analytic_out == null and mapCacheEligible(&context.openings, via_map, accum, host, subtract_voids) and qualityCacheEligible(context, placement, accum)) {
+    if (analytic_out == null and mapCacheEligible(openings_index, via_map, accum, host, subtract_voids) and qualityCacheEligible(context, placement, accum)) {
         const buildIdentity = struct {
             fn build(
                 f: *const IfcFile,
@@ -3207,7 +3220,7 @@ fn mapBodyItemMesh(
     // render rebasing: bake its linear part, then retain only the translation.
     // A large source that needs the translation for cancellation is rejected
     // by the same resolution check and mapped in the original frame instead.
-    const host_has_openings = subtract_voids and if (host) |h| context.openings.contains(h.id) else false;
+    const host_has_openings = subtract_voids and if (host) |h| openings_index.contains(h.id) else false;
     if (render_output and via_map and !host_has_openings and
         (accum.m[3] != 0 or accum.m[7] != 0 or accum.m[11] != 0))
     {
@@ -3216,7 +3229,7 @@ fn mapBodyItemMesh(
         linear.m[7] = 0;
         linear.m[11] = 0;
         var local_issues: diagnostics.Issues = .{};
-        const local = mapBodyItemMeshUncached(mesh_alloc, &context.openings, file, alloc, item, linear, null, false, placement, null, if (issues != null) &local_issues else null, context.curve_quality, error_out) catch |err| fallback: {
+        const local = mapBodyItemMeshUncached(mesh_alloc, openings_index, file, alloc, item, linear, null, false, placement, null, if (issues != null) &local_issues else null, context.curve_quality, error_out) catch |err| fallback: {
             try errors.propagateResource(err);
             break :fallback null;
         };
@@ -3236,7 +3249,7 @@ fn mapBodyItemMesh(
     }
 
     if (error_out) |out| out.* = null;
-    return mapBodyItemMeshUncached(mesh_alloc, &context.openings, file, alloc, item, accum, host, subtract_voids, placement, analytic_out, issues, context.curve_quality, error_out);
+    return mapBodyItemMeshUncached(mesh_alloc, openings_index, file, alloc, item, accum, host, subtract_voids, placement, analytic_out, issues, context.curve_quality, error_out);
 }
 
 fn sameProjectedRing(hole: []const taxonomy_mod.Point3, ring: []const taxonomy_mod.Point3, anchor: taxonomy_mod.Point3) bool {
@@ -4577,30 +4590,52 @@ fn hasInvalidMappedTransform(file: *const IfcFile, alloc: std.mem.Allocator, pro
 
 /// Opening mapping has its own representation and placement. Check those
 /// before cutting the host, so a fallback transform cannot cut the wrong area.
-fn rejectInvalidOpeningTransforms(
+fn validatedOpeningIndex(
     file: *const IfcFile,
     alloc: std.mem.Allocator,
     index: *const void_graph_mod.OpeningsIndex,
     host: EntityInstance,
     observer: ?*diagnostics.Product,
-) Error!bool {
-    if (!index.contains(host.id)) return false;
+    filtered: *void_graph_mod.OpeningsIndex,
+) Error!?*const void_graph_mod.OpeningsIndex {
+    const entry = index.get(host.id) orelse return index;
     var openings: std.ArrayListUnmanaged(EntityInstance) = .empty;
     defer openings.deinit(alloc);
-    _ = try void_graph_mod.openingsForHostIndexed(alloc, index, host.id, &openings);
-    for (openings.items) |opening| {
+    const direct_count = try void_graph_mod.openingsForHostIndexed(alloc, index, host.id, &openings);
+    var kept: usize = 0;
+    for (openings.items, 0..) |opening, i| {
         var issues = try mappedTransformIssues(file, alloc, opening, false);
         _ = mapping_mod.productPlacementReported(file, opening, &issues);
         if (issues.has(.invalid_placement) or issues.has(.unsupported_placement) or issues.has(.placement_cycle)) {
             issues.addDetail(.opening_fallback, .invalid_placement, opening.id);
+            // The relationship belongs to an ancestor. Its broken placement
+            // cannot establish a cut on this part or invalidate the part.
+            if (i >= direct_count) {
+                if (observer) |observed| observed.record(opening.id, issues);
+                continue;
+            }
             if (observer) |observed| {
                 observed.item(opening.id, .failed, issues);
-                return true;
+                return null;
             }
             return error.IncompleteGeometry;
         }
+        openings.items[kept] = opening;
+        kept += 1;
     }
-    return false;
+    if (kept == openings.items.len) return index;
+    if (kept == 0) return filtered;
+
+    // Keep the shared index immutable. Only a part with rejected inherited
+    // openings needs a private view, including for precision retries.
+    const parent = if (kept > direct_count) entry.ancestor else null;
+    try filtered.put(alloc, host.id, .{ .ancestor = parent });
+    try filtered.getPtr(host.id).?.direct.appendSlice(alloc, openings.items[0..direct_count]);
+    if (parent) |id| {
+        try filtered.put(alloc, id, .{});
+        try filtered.getPtr(id).?.direct.appendSlice(alloc, openings.items[direct_count..kept]);
+    }
+    return filtered;
 }
 
 fn walkElementGroupedImpl(
@@ -4680,7 +4715,12 @@ fn walkElementGroupedCore(
     measurements: ?*absolute.Groups,
 ) Error!?[]ItemMesh {
     const subtract_voids = opts.subtractHostVoids();
-    if (subtract_voids and try rejectInvalidOpeningTransforms(file, alloc, &context.openings, inst, observer)) return null;
+    var filtered: void_graph_mod.OpeningsIndex = .empty;
+    defer void_graph_mod.deinitOpeningsIndex(&filtered, alloc);
+    const openings_index = if (subtract_voids)
+        (try validatedOpeningIndex(file, alloc, &context.openings, inst, observer, &filtered)) orelse return null
+    else
+        &context.openings;
 
     // An explicit analytical FootPrint takes precedence. Body-only spaces use
     // the grouped path below, including every boolean and sibling Body item.
@@ -4763,8 +4803,8 @@ fn walkElementGroupedCore(
                 if (observer) |observed| observed.item(bi.item.id, .failed, sweep_issues);
                 continue;
             }
-            if (subtract_voids and context.openings.contains(inst.id))
-                sweep_issues.addDetail(.opening_fallback, .unsupported_opening, firstOpeningId(&context.openings, inst.id));
+            if (subtract_voids and openings_index.contains(inst.id))
+                sweep_issues.addDetail(.opening_fallback, .unsupported_opening, firstOpeningId(openings_index, inst.id));
             const sweep_quality = transformedQuality(context.curve_quality, placement, bi.transform, &sweep_issues) catch |err| {
                 try errors.propagateResource(err);
                 if (observer) |observed| observed.item(bi.item.id, .failed, sweep_issues);
@@ -4807,7 +4847,7 @@ fn walkElementGroupedCore(
         const item_transform = if (bake_product_placement) mapping_mod.Mat4.mul(placement, bi.transform) else bi.transform;
         const item_placement = if (bake_product_placement) mapping_mod.Mat4.identity() else placement;
         var preserve_map_transform = !want_analytic and mapCacheEligible(
-            &context.openings,
+            openings_index,
             bi.via_map,
             item_transform,
             host,
@@ -4829,7 +4869,7 @@ fn walkElementGroupedCore(
         const precision_faceted = ordinary_faceted and ordinary_precision != null;
         if (markers != null and !bake_product_placement and !want_analytic and bi.via_map and
             hasVoidedProfile(file, bi.item) and !placement_issues.incomplete() and
-            !(subtract_voids and context.openings.contains(inst.id)))
+            !(subtract_voids and openings_index.contains(inst.id)))
         {
             mapped_source = mappedVoidedSelection(file, inst, bi.item, analytical);
             // This restricted source decoder is eligibility, not ordinary
@@ -4842,7 +4882,7 @@ fn walkElementGroupedCore(
             // No ordinary/cache mesh is built first, and no pending mesh is cached.
             preserve_map_transform = true;
             break :reference mappedVoidedReference(mesh_alloc, alloc, file, bi.item, context.curve_quality);
-        } else mapBodyItemMesh(context, file, alloc, mesh_alloc, bi.item, item_transform, host, subtract_voids, item_placement, bi.via_map, &preserve_map_transform, &defer_map_translation, !bake_product_placement or !want_analytic, analytic_out, if (observer != null) &item_issues else null, if ((ordinary_faceted or (!bake_product_placement and bi.item.isType("IFCEXTRUDEDAREASOLID"))) and (measurements != null or bake_product_placement)) &measured else null)) catch |err| retry: {
+        } else mapBodyItemMesh(context, openings_index, file, alloc, mesh_alloc, bi.item, item_transform, host, subtract_voids, item_placement, bi.via_map, &preserve_map_transform, &defer_map_translation, !bake_product_placement or !want_analytic, analytic_out, if (observer != null) &item_issues else null, if ((ordinary_faceted or (!bake_product_placement and bi.item.isType("IFCEXTRUDEDAREASOLID"))) and (measurements != null or bake_product_placement)) &measured else null)) catch |err| retry: {
             if (mapped_source == null and err == error.IncompleteGeometry and !item_issues.incomplete() and !placement_issues.incomplete()) {
                 const retry_mesh = try retryExtrudeWithContextPrecision(
                     mesh_alloc,
@@ -4855,7 +4895,7 @@ fn walkElementGroupedCore(
                     bi.transform,
                     placement,
                     item_placement,
-                    subtract_voids and context.openings.contains(inst.id),
+                    subtract_voids and openings_index.contains(inst.id),
                     analytic_out,
                     context.curve_quality,
                     markers != null,
@@ -4873,7 +4913,7 @@ fn walkElementGroupedCore(
                 !placement_issues.incomplete() and placement.isRigid() and
                 (bi.item.isType("IFCBOOLEANRESULT") or bi.item.isType("IFCEXTRUDEDAREASOLID")))
             {
-                const local = localSweep(mesh_alloc, alloc, file, bi.item, context.curve_quality, host, placement, &context.openings) catch |failure| failed: {
+                const local = localSweep(mesh_alloc, alloc, file, bi.item, context.curve_quality, host, placement, openings_index) catch |failure| failed: {
                     try errors.propagateResource(failure);
                     break :failed null;
                 };
@@ -4909,7 +4949,7 @@ fn walkElementGroupedCore(
                 !bake_product_placement and !want_analytic and item_transform.isIdentity() and
                 hasVoidedProfile(file, bi.item) and !placement_issues.incomplete() and
                 (item_issues.bits == 0 or item_issues.bits == opening_only.bits) and
-                (!(subtract_voids and context.openings.contains(inst.id)) or item_issues.bits == opening_only.bits))
+                (!(subtract_voids and openings_index.contains(inst.id)) or item_issues.bits == opening_only.bits))
             reference: {
                 const source_frame = @import("source_frame.zig");
                 const outer = source_frame.product(file, inst) orelse break :reference;
@@ -4970,7 +5010,7 @@ fn walkElementGroupedCore(
                         mesh.deinit();
                         item_issues = .{};
                         measured = null;
-                        const direct = mapBodyItemMeshUncached(mesh_alloc, &context.openings, file, alloc, bi.item, item_transform, host, subtract_voids, item_placement, analytic_out, if (observer != null) &item_issues else null, context.curve_quality, &measured) catch |err| {
+                        const direct = mapBodyItemMeshUncached(mesh_alloc, openings_index, file, alloc, bi.item, item_transform, host, subtract_voids, item_placement, analytic_out, if (observer != null) &item_issues else null, context.curve_quality, &measured) catch |err| {
                             try errors.propagateResource(err);
                             if (item_issues.bits == 0) item_issues.addDetail(.invalid_geometry, .source_walk, bi.item.id);
                             if (observer) |observed| observed.item(bi.item.id, .failed, item_issues) else return err;
@@ -5033,7 +5073,7 @@ fn walkElementGroupedCore(
                     continue;
                 }
                 if (!precision_faceted and !measured_extrude and bake_product_placement and !retained_local and !worldMeshHasResolution(mesh.*)) {
-                    const exact_extrude = if (host == null or !context.openings.contains(inst.id))
+                    const exact_extrude = if (host == null or !openings_index.contains(inst.id))
                         sourceExtrudeOutputAccurate(file, alloc, bi.item, item_transform, mesh.*, context.curve_quality) catch |err| {
                             mesh.deinit();
                             if (analytic_slot) |ae| mesh_alloc.free(ae.edges);
@@ -5041,7 +5081,7 @@ fn walkElementGroupedCore(
                         }
                     else
                         null;
-                    const matches = if (exact_extrude) |accurate| accurate else worldMeshMatchesRebasedSource(file, alloc, &context.openings, bi.item, item_transform, host, subtract_voids, mesh.*, context.curve_quality, if (observer != null) &item_issues else null) catch |err| {
+                    const matches = if (exact_extrude) |accurate| accurate else worldMeshMatchesRebasedSource(file, alloc, openings_index, bi.item, item_transform, host, subtract_voids, mesh.*, context.curve_quality, if (observer != null) &item_issues else null) catch |err| {
                         mesh.deinit();
                         if (analytic_slot) |ae| mesh_alloc.free(ae.edges);
                         return err;
@@ -5102,7 +5142,7 @@ fn walkElementGroupedCore(
                             // from source conversion error and never cache approval.
                             if (err == error.IncompleteGeometry and measurements != null and
                                 measured == null and !axis_voided_retry and !want_analytic and !bake_product_placement and
-                                bi.item.isType("IFCEXTRUDEDAREASOLID") and subtract_voids and context.openings.contains(inst.id) and
+                                bi.item.isType("IFCEXTRUDEDAREASOLID") and subtract_voids and openings_index.contains(inst.id) and
                                 unit_scale == 1 and remaining.isIdentity() and placement.isRigid())
                             stage: {
                                 const declared = ordinaryProductPrecision(file, inst, bi.item, analytical) catch break :stage;
@@ -5124,7 +5164,7 @@ fn walkElementGroupedCore(
                             }
                             const accurate = if (err == error.IncompleteGeometry and preserve_map_transform and !defer_map_translation and
                                 !item_issues.incomplete() and !placement_issues.incomplete() and
-                                !(subtract_voids and context.openings.contains(inst.id)))
+                                !(subtract_voids and openings_index.contains(inst.id)))
                                 sourceExtrudeRenderAccurate(file, alloc, inst, bi.item, mesh.*, world, unit_scale, observer != null and opts.scopes.analytical and scope_mod.isSpace(file, inst.type_name)) catch |resource| {
                                     mesh.deinit();
                                     if (analytic_slot) |ae| mesh_alloc.free(ae.edges);
@@ -5138,7 +5178,7 @@ fn walkElementGroupedCore(
                             if (err == error.IncompleteGeometry and markers != null and !bake_product_placement and !want_analytic and
                                 bi.via_map and preserve_map_transform and !defer_map_translation and item_transform.isIdentity() and
                                 !item_issues.incomplete() and !placement_issues.incomplete() and
-                                !(subtract_voids and context.openings.contains(inst.id)) and
+                                !(subtract_voids and openings_index.contains(inst.id)) and
                                 @import("slab_source.zig").straightClosedProfile(file, bi.item))
                             source_retry: {
                                 const selected = mappedVoidedSelection(file, inst, bi.item, analytical) orelse break :source_retry;
@@ -5334,6 +5374,50 @@ test "straight swept disks preserve trimming, reversed curves and annular volume
             try std.testing.expectEqual(@as(u64, 1), report.counts.products[@backingInt(diagnostics.Outcome.complete)]);
         }
     }
+}
+
+test "invalid inherited opening placement keeps the part and its valid cuts" {
+    const a = std.testing.allocator;
+    const src = step_fixture.document("IFC4", &.{
+        "#1=IFCDIRECTION((0.,0.,1.));",
+        "#2=IFCCARTESIANPOINT((0.,0.,0.));",
+        "#3=IFCAXIS2PLACEMENT3D(#2,$,$);",
+        "#4=IFCLOCALPLACEMENT($,#3);",
+        "#5=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,4.,0.2);",
+        "#6=IFCEXTRUDEDAREASOLID(#5,#3,#1,3.);",
+        "#7=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#6));",
+        "#8=IFCPRODUCTDEFINITIONSHAPE($,$,(#7));",
+        "#9=IFCWALL('w',$,$,$,$,#4,$,$,$);",
+        "#10=IFCBUILDINGELEMENTPART('part',$,$,$,$,#4,#8,$,$);",
+        "#11=IFCRELAGGREGATES('parts',$,$,$,#9,(#10));",
+        "#12=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,1.,0.2);",
+        "#13=IFCEXTRUDEDAREASOLID(#12,#3,#1,2.);",
+        "#14=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#13));",
+        "#15=IFCPRODUCTDEFINITIONSHAPE($,$,(#14));",
+        "#16=IFCAXIS2PLACEMENT3D(#2,#1,#1);",
+        "#17=IFCLOCALPLACEMENT(#4,#16);",
+        "#18=IFCOPENINGELEMENT('bad',$,$,$,$,#17,#15,$,$);",
+        "#19=IFCRELVOIDSELEMENT('r1',$,$,$,#9,#18);",
+        "#20=IFCCARTESIANPOINT((1.5,0.,0.5));",
+        "#21=IFCAXIS2PLACEMENT3D(#20,$,$);",
+        "#22=IFCLOCALPLACEMENT(#4,#21);",
+        "#23=IFCOPENINGELEMENT('good',$,$,$,$,#22,#15,$,$);",
+        "#24=IFCRELVOIDSELEMENT('r2',$,$,$,#9,#23);",
+    });
+    var file = try parser.parseBytes(a, src, "inherited-placement.ifc");
+    defer file.deinit();
+    const part = file.byId(10).?;
+    var records: [4]diagnostics.Record = undefined;
+    var report = diagnostics.Report{ .records = &records };
+    var partial = try GroupedTestGeometry.init(a, &file, part, .{ .diagnostics = &report });
+    defer partial.deinit();
+    try std.testing.expectApproxEqAbs(@as(f64, 2), signedVolume(try partial.onlyMesh()), 1e-4);
+    try std.testing.expectEqual(1, report.counts.products[@backingInt(diagnostics.Outcome.partial)]);
+    for (report.details()) |record| {
+        if (record.reason == .opening_fallback and record.detail == .invalid_placement and record.sub_id == 18) break;
+    } else return error.TestUnexpectedResult;
+    var strict = diagnostics.Report{ .mode = .strict };
+    try std.testing.expectError(error.IncompleteGeometry, GroupedTestGeometry.init(a, &file, part, .{ .diagnostics = &strict }));
 }
 
 test "an oversized opening preserves earlier cuts and fails strict preparation" {
@@ -5583,6 +5667,12 @@ test "IfcFacetedBrep opening cuts the wall only with a closed shell" {
             "#63=IFCPRODUCTDEFINITIONSHAPE($,$,(#62));",
             "#67=IFCOPENINGELEMENT('bad',$,$,$,$,#56,#63,$,$);",
             if (case == .mixed) "#68=IFCRELVOIDSELEMENT('badrel',$,$,$,#9,#67);" else "",
+            "#70=IFCCARTESIANPOINT((5.,0.,0.));",
+            "#71=IFCAXIS2PLACEMENT3D(#70,$,$);",
+            "#72=IFCLOCALPLACEMENT(#4,#71);",
+            "#73=IFCBUILDINGELEMENTPART('near',$,$,$,$,#4,#8,$,$);",
+            "#74=IFCBUILDINGELEMENTPART('far',$,$,$,$,#72,#8,$,$);",
+            if (case == .broken) "#75=IFCRELAGGREGATES('parts',$,$,$,#9,(#73,#74));" else "",
         });
         var file = try parser.parseBytes(a, src, "faceted-opening.ifc");
         defer file.deinit();
@@ -5595,6 +5685,17 @@ test "IfcFacetedBrep opening cuts the wall only with a closed shell" {
         try std.testing.expectEqual(@as(u64, 1), report.counts.products[@backingInt(if (case == .valid) diagnostics.Outcome.complete else diagnostics.Outcome.partial)]);
         if (case == .mixed) try std.testing.expectEqual(61, report.details()[0].sub_id);
         if (case == .disjoint) try std.testing.expectEqual(diagnostics.Detail.opening_no_intersection, report.details()[0].detail);
+        if (case == .broken) {
+            var near_report: diagnostics.Report = .{};
+            var near = try GroupedTestGeometry.init(a, &file, file.byId(73).?, .{ .diagnostics = &near_report });
+            defer near.deinit();
+            try std.testing.expectEqual(1, near_report.counts.products[@backingInt(diagnostics.Outcome.partial)]);
+            var far_report = diagnostics.Report{ .mode = .strict };
+            var far = try GroupedTestGeometry.init(a, &file, file.byId(74).?, .{ .diagnostics = &far_report });
+            defer far.deinit();
+            try std.testing.expectEqual(1, far_report.counts.products[@backingInt(diagnostics.Outcome.complete)]);
+            try std.testing.expectApproxEqAbs(@as(f64, 12), signedVolume(try far.onlyMesh()), 1e-5);
+        }
     }
 }
 
