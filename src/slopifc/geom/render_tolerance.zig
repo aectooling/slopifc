@@ -1,5 +1,6 @@
-//! SI budgets for render conversion only. Source and text proofs keep their
-//! declared precision. See docs/geometry-diagnostics.md for the render contract.
+//! SI budgets for render conversion. Source proofs keep their declared
+//! precision; text also allows its own f32 storage rounding
+//! (`text_geometry.storageRounding`). See docs/geometry-diagnostics.md for the render contract.
 const std = @import("std");
 
 /// One binary32 bin at this magnitude. Include the larger bin at boundaries.

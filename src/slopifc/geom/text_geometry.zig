@@ -6,6 +6,7 @@ const mapping = @import("mapping.zig");
 const absolute = @import("faceted_error.zig");
 const frame = @import("source_frame.zig");
 const rounding = @import("render_rounding.zig");
+const tolerance = @import("render_tolerance.zig");
 const vec = @import("vec.zig");
 pub const Mesh = struct {
     allocator: std.mem.Allocator,
@@ -47,6 +48,23 @@ pub fn point(mesh: anytype, index: u32) [3]f64 {
 pub fn hasArea(a: [3]f64, b: [3]f64, c: [3]f64) bool {
     const cross = vec.cross(vec.sub(b, a), vec.sub(c, a));
     return cross[0] != 0 or cross[1] != 0 or cross[2] != 0;
+}
+
+/// World displacement of one binary32 bin per stored local coordinate, in file
+/// units and capped at 0.1 mm. Contexts such as Revit's 1e-9 m declare less than
+/// a local f32 mesh can store; its own rounding is not a geometry defect.
+/// Placement is f64 here, so distance from the origin earns no allowance.
+pub fn storageRounding(group: geom.ItemMesh, metres_per_unit: f64) f64 {
+    var largest: [3]f64 = .{ 0, 0, 0 };
+    for (group.mesh.verts, 0..) |value, i| largest[i % 3] = rounding.maxF64(largest[i % 3], @abs(value));
+    const matrix = world(group);
+    var squared: f64 = 0;
+    for (0..3) |row| {
+        var bin: f64 = 0;
+        for (0..3) |column| bin += @abs(matrix.m[row * 4 + column]) * tolerance.step(largest[column]);
+        squared += bin * bin;
+    }
+    return rounding.minF64(@sqrt(squared), tolerance.cleanup_metres / metres_per_unit);
 }
 
 /// Charge source conversion and actual f64 placement together, canceling
