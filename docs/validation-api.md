@@ -12,8 +12,8 @@ schema declarations produce `phase: "bind"` with a null verdict. Current generat
 metadata does not cover every EXPRESS rule, so a report without detected errors
 is generally `indeterminate`, not proof of IFC conformance.
 
-WASM currently rejects unsupported schema declarations during `open()`, before
-validation can run; this existing opening behavior is unchanged.
+WASM can open an unsupported schema for positional reads and validation.
+A missing schema declaration still fails during WASM indexing.
 
 `diagnostics[*].instance_id` is a decimal string, preserving all unsigned 64-bit
 Express IDs. Reports are owned and remain usable after the model is closed.

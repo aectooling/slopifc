@@ -78,7 +78,7 @@ Entity attributes map to Python values as follows:
 | real | `float` |
 | decoded string | `str` |
 | enum | `str`, without surrounding dots |
-| reference | `Entity` |
+| reference | `Entity`, or `None` for a missing target. Lists retain the original positions. Explicit `by_id` lookups still raise `KeyError` on a miss. |
 | aggregate | `list` |
 | typed wrapper | immutable `TypedValue(type_name, values)` |
 

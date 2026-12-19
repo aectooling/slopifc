@@ -63,6 +63,16 @@ def test_name_preserves_optional_and_escaped_strings(step, expected):
         assert wall.Name == wall[2] == expected
 
 
+@pytest.mark.parametrize("open_model", [slopifc.open_bytes, slopifc.open_for_edit_bytes])
+def test_dangling_references_preserve_list_positions(open_model):
+    data = WALL.read_bytes().replace(b"#20=", b"#19=IFCPOLYLINE((#3,#99,#30));\n#20=")
+    with open_model(data) as model:
+        first, missing, last = model.by_id(19)[0]
+        assert first.id == 3 and missing is None and last.id == 30
+        with pytest.raises(KeyError):
+            model.by_id(99)
+
+
 def test_reads_entities_from_real_files():
     with slopifc.open(WALL) as model:
         assert model.schema == "IFC4"

@@ -512,11 +512,13 @@ the next ABI call on the same instance. If the accessor itself fails, the
 package reports the original status without a message; it never decodes the
 scratch block that the accessor did not fill.
 
-Opening is intentionally limited to the generated schema tables. Accepted
-`FILE_SCHEMA` values are `IFC2X3`, `IFC2X3TC1`, `IFC4`, `IFC4ADD2`,
-`IFC4ADD2TC1`, and `IFC4X3_ADD2`, compared case-insensitively. Other schemas
-fail with `ERR_PARSE`. A file declaring a supported schema but containing an
-entity type absent from that generated table also fails with `ERR_PARSE`.
+Generated schema tables match the `FILE_SCHEMA` values
+`IFC2X3`, `IFC2X3TC1`, `IFC4`, `IFC4ADD2`,
+`IFC4ADD2TC1`, and `IFC4X3_ADD2`, compared case-insensitively. For other
+declarations every type is opaque. Such models support positional reads,
+exact type queries and validation, which reports an unsupported schema at
+binding. Schema-dependent operations such as preparation and editing fail
+with `ERR_PARSE`. A supported schema can also contain opaque extension types.
 
 ### 7.1 Memory layout
 
@@ -855,11 +857,11 @@ The version-10 runtime surface is rooted at `slopifc_wasm_*`:
 - borrowed last-error span access.
 
 An instance accepts one successful open. Source ownership transfers to the ABI
-on every open attempt. Type IDs are stable indices into the selected generated
+on every open attempt. Known type IDs are stable indices into the selected generated
 IFC2X3, IFC4, or IFC4X3 ADD2 entity table, including abstract types with no
-exact instance in the file. Consequently `type_count` reports the complete
-generated table: 653 for IFC2X3, 776 for IFC4, and 876 for IFC4X3 ADD2. It does
-not report only the types present in the file.
+exact instance in the file. `type_count` includes the generated table
+(653 for IFC2X3, 776 for IFC4, 876 for IFC4X3 ADD2, zero for unbound models)
+and one additional ID per distinct opaque type present in the file.
 Projection configuration copies its inputs while the model is open; `prepare`
 materialises the requested rows and scalar columns before sealing. An
 `ERR_UNSUPPORTED_PROJECTION` denotes an unsupported/heterogeneous scalar shape;

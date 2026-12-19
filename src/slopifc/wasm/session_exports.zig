@@ -36,13 +36,12 @@ const outOfMemory = @import("memory.zig").outOfMemory;
 const peekSchemaName = @import("model.zig").peekSchemaName;
 const releaseUnadoptedSource = @import("memory.zig").releaseUnadoptedSource;
 const requireReadModel = @import("model.zig").requireReadModel;
-const requireModel = @import("model.zig").requireModel;
+const requireRawModel = @import("model.zig").requireRawModel;
 const resolve = @import("model.zig").resolve;
 const saturatingU32 = @import("memory.zig").saturatingU32;
 const schemaContext = @import("model.zig").schemaContext;
 const schemaEntityIndex = @import("model.zig").schemaEntityIndex;
 const schemaEntityName = @import("model.zig").schemaEntityName;
-const setError = @import("memory.zig").setError;
 const validSlice = @import("memory.zig").validSlice;
 const validateOutput = @import("memory.zig").validateOutput;
 
@@ -169,17 +168,19 @@ pub export fn slopifc_wasm_open(ptr: ?[*]u8, len: u32, out_handle: *align(1) u32
         abi_allocator.destroy(model);
         return fail(.parse, "could not index the IFC source: UnknownSchema", .{});
     };
-    const schema = Schema.forName(schema_name) orelse {
-        setError("unsupported IFC schema \"{s}\"", .{schema_name});
-        releaseUnadoptedSource(source);
-        abi_allocator.destroy(model);
-        return @backingInt(Status.parse);
-    };
-    const lookup = TypeLookup{
-        .context = schemaContext(schema),
+    const schema = Schema.forName(schema_name);
+    // The extension index already handles exact type selection, local IDs
+    // and diagnostics. With an empty table all records are opaque.
+    const lookup: TypeLookup = if (schema) |s| .{
+        .context = schemaContext(s),
         .entityIndex = schemaEntityIndex,
-        .entityCount = schema.entityCount(),
+        .entityCount = s.entityCount(),
         .entityName = schemaEntityName,
+    } else .{
+        .context = model,
+        .entityIndex = noSchemaIndex,
+        .entityCount = 0,
+        .entityName = noSchemaName,
     };
     const file = (if (is_wasm)
         LazyFile.initAdoptedWithLookup(abi_allocator, source, lookup)
@@ -192,15 +193,23 @@ pub export fn slopifc_wasm_open(ptr: ?[*]u8, len: u32, out_handle: *align(1) u32
     return finishOpen(model, file, schema, len, out_handle);
 }
 
-noinline fn reopenOpaqueSource(model: *Model, source: []u8, schema: Schema, lookup: TypeLookup, out_handle: *align(1) u32) i32 {
+fn noSchemaIndex(_: *const anyopaque, _: []const u8) ?u16 {
+    return null;
+}
+
+fn noSchemaName(_: *const anyopaque, _: u16) []const u8 {
+    unreachable;
+}
+
+noinline fn reopenOpaqueSource(model: *Model, source: []u8, schema: ?Schema, lookup: TypeLookup, out_handle: *align(1) u32) i32 {
     const file = LazyFile.indexOpaqueSource(abi_allocator, source, lookup, false, null) catch |err| return failedOpen(model, source, err);
     return finishOpen(model, file, schema, @intCast(source.len), out_handle);
 }
 
-inline fn finishOpen(model: *Model, file: LazyFile, schema: Schema, len: u32, out_handle: *align(1) u32) i32 {
+inline fn finishOpen(model: *Model, file: LazyFile, schema: ?Schema, len: u32, out_handle: *align(1) u32) i32 {
     if (is_wasm) wasm_memory.pending_exact_source = null;
 
-    model.* = .{ .file = file, .schema = schema, .source_byte_length = len };
+    model.* = .{ .file = file, .schema = .{ .bound = schema }, .source_byte_length = len };
     // Schema type IDs and counts live in the record store — borrow them.
     model.entity_type_ids = model.file.type_ids;
     model.type_instance_counts = model.file.type_counts;
@@ -270,7 +279,7 @@ pub export fn slopifc_wasm_close(handle: u32) i32 {
 /// Hash the already-owned input on demand without allocating or exposing source bytes.
 pub export fn slopifc_wasm_source_digest(handle: u32, out: *align(1) [32]u8) i32 {
     if (validateOutput([32]u8, out, "invalid digest output")) |status| return status;
-    const model = switch (requireModel(handle, &.{ .open, .sealed, .editing })) {
+    const model = switch (requireRawModel(handle, &.{ .open, .sealed, .editing })) {
         .status => |s| return s,
         .model => |m| m,
     };

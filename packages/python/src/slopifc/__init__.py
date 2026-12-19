@@ -848,7 +848,11 @@ class Entity:
             ref_id = int(descriptor.ref_id)
             if ref_id == 0:
                 return None
-            return self._file.by_id(ref_id)
+            try:
+                return self._file.by_id(ref_id)
+            except KeyError:
+                # A dangling reference must not hide its siblings in a list.
+                return None
         if kind == _LIST:
             return self._children_at_path(path, descriptor.child_count)
         if kind == _TYPED_WRAPPER:

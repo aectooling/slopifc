@@ -101,7 +101,7 @@ internal sealed class EditReader(EditModelHandle handle, bool immutable) : IEnti
         EditNative.Check(status, error);
         var row = owned.Rows()[0];
         return new(row.Id, row.TypeId, row.AttributeCount, Native.Decode(row.TypeName),
-            row.Guid.Length == 0 ? null : Native.Decode(row.Guid));
+            row.Guid.Pointer == 0 ? null : Native.Decode(row.Guid));
     }
 
     public IfcEntityRef? Find(ulong expressId) => Row(expressId, false) is { } row ? new IfcEntityRef(this, row.Id) : null;

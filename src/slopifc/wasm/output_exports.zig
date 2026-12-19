@@ -153,7 +153,7 @@ pub export fn slopifc_wasm_query_semantics(handle: u32, ids: ?[*]align(1) const 
         const Context = @import("../semantic/queries.zig").Context;
         const context = abi_allocator.create(Context) catch return outOfMemory();
         if (model.overlay != null) {
-            context.* = .{ .allocator = abi_allocator, .source = .{ .overlay = model.semanticSource() }, .schema = model.schema };
+            context.* = .{ .allocator = abi_allocator, .source = .{ .overlay = model.semanticSource() }, .schema = model.schema.bound.? };
         } else {
             context.* = Context.initRecords(abi_allocator, model.recordStore(), .{
                 .context = model,
@@ -234,7 +234,7 @@ pub export fn slopifc_wasm_validate(handle: u32, max_diagnostics: u32, work_budg
     // An OOM here must not report an earlier edit's request size.
     edit_memory.last_request = 0;
     // Check state before any allocation: sealed models expose borrowed views.
-    const model = switch (requireModel(handle, &.{.open})) {
+    const model = switch (@import("model.zig").requireRawModel(handle, &.{.open})) {
         .status => |s| return s,
         .model => |m| m,
     };

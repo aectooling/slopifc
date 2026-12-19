@@ -18,7 +18,7 @@ const readable = @import("types.zig").readable;
 const requireEntity = @import("model.zig").requireEntity;
 const requireBaseModel = @import("model.zig").requireBaseModel;
 const requireReadModel = @import("model.zig").requireReadModel;
-const requireModel = @import("model.zig").requireModel;
+const requireRawModel = @import("model.zig").requireRawModel;
 const unresolved_entity_index = @import("types.zig").unresolved_entity_index;
 const validSlice = @import("memory.zig").validSlice;
 const validateOutput = @import("memory.zig").validateOutput;
@@ -136,7 +136,7 @@ pub export fn slopifc_wasm_entity_index_for_guid(
     out: *align(1) u32,
 ) i32 {
     if (validateOutput(u32, out, "out is not 4-byte aligned")) |status| return status;
-    const model = switch (requireReadModel(handle, readable)) {
+    const model = switch (requireRawModel(handle, readable)) {
         .status => |s| return s,
         .model => |m| m,
     };
@@ -273,7 +273,7 @@ pub export fn slopifc_wasm_attribute_index(
     out: *align(1) u32,
 ) i32 {
     if (validateOutput(u32, out, "out is not 4-byte aligned")) |status| return status;
-    const model = switch (requireModel(handle, readable)) {
+    const model = switch (requireRawModel(handle, readable)) {
         .status => |s| return s,
         .model => |m| m,
     };
@@ -462,7 +462,7 @@ pub export fn slopifc_wasm_value_next(
     if (validateOutput(ValueDescriptor, out, "invalid value token output")) |status| return status;
     // This runs once per token. Keep handle/state admission inline instead of
     // materializing ModelValidation through a call and stack return slot.
-    const model = switch (@call(.always_inline, requireModel, .{ handle, readable })) {
+    const model = switch (@call(.always_inline, requireRawModel, .{ handle, readable })) {
         .status => |s| return s,
         .model => |m| m,
     };
@@ -660,7 +660,7 @@ pub fn plainString(raw: []const u8) ?[]const u8 {
 
 pub export fn slopifc_wasm_type_count(handle: u32, out: *align(1) u32) i32 {
     if (validateOutput(u32, out, "out is not 4-byte aligned")) |status| return status;
-    const model = switch (requireModel(handle, readable)) {
+    const model = switch (requireRawModel(handle, readable)) {
         .status => |s| return s,
         .model => |m| m,
     };
@@ -670,7 +670,7 @@ pub export fn slopifc_wasm_type_count(handle: u32, out: *align(1) u32) i32 {
 
 pub export fn slopifc_wasm_type_name(handle: u32, type_id: u32, out: *align(1) Span) i32 {
     if (validateOutput(Span, out, "out is not 4-byte aligned")) |status| return status;
-    const model = switch (requireModel(handle, readable)) {
+    const model = switch (requireRawModel(handle, readable)) {
         .status => |s| return s,
         .model => |m| m,
     };
@@ -731,7 +731,7 @@ pub export fn slopifc_wasm_type_is_a(
     out: *align(1) u32,
 ) i32 {
     if (validateOutput(u32, out, "out is not 4-byte aligned")) |status| return status;
-    const model = switch (requireModel(handle, readable)) {
+    const model = switch (requireRawModel(handle, readable)) {
         .status => |s| return s,
         .model => |m| m,
     };
@@ -757,7 +757,7 @@ pub export fn slopifc_wasm_type_id_for_name(
     out: *align(1) u32,
 ) i32 {
     if (validateOutput(u32, out, "out is not 4-byte aligned")) |status| return status;
-    const model = switch (requireModel(handle, readable)) {
+    const model = switch (requireRawModel(handle, readable)) {
         .status => |s| return s,
         .model => |m| m,
     };
@@ -948,7 +948,7 @@ pub const BaseRows = extern struct {
 
 pub export fn slopifc_wasm_base_rows(handle: u32, out: *align(1) BaseRows) i32 {
     if (validateOutput(BaseRows, out, "out is not 4-byte aligned")) |status| return status;
-    const model = switch (requireModel(handle, readable)) {
+    const model = switch (requireRawModel(handle, readable)) {
         .status => |s| return s,
         .model => |m| m,
     };

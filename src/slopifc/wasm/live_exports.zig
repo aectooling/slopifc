@@ -294,7 +294,7 @@ fn ownedPin(state: *LiveState, id: u32, owner: u64) union(enum) { status: i32, s
 }
 
 pub fn ensureIndex(model: *Model, state: *LiveState) !*const roles.Base {
-    if (state.base == null) state.base = try roles.Base.build(owner_allocator, model.editBase().store, model.schema);
+    if (state.base == null) state.base = try roles.Base.build(owner_allocator, model.editBase().store, model.schema.bound.?);
     return &state.base.?;
 }
 
