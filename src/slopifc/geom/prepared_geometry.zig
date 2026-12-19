@@ -348,6 +348,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
         const shared_geometry_cache_budget_bytes = mesh_cache.defaultBudgetBytes;
 
         const TempInstance = struct {
+            double_sided_surface: bool = false,
             geometry_index: u32,
             material_index: u32,
             entity_index: u32,
@@ -1198,8 +1199,12 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
         const LossMap = std.AutoHashMapUnmanaged(u32, struct { loss: Loss, location: geom.diagnostics.Location });
         const Marker = @import("preparation_context.zig").SourceMarker;
 
-        // Keep fatal errors from try distinct from recoverable occurrence failures.
-        fn checkFinal(data: anytype, instance: TempInstance, index: usize, marker: ?Marker, render_losses: *LossMap, failure_detail: *geom.diagnostics.Detail) RenderBuildError!?RenderBuildError {
+        // A bare error returned from E!?E propagates through the outer error
+        // union. Wrap occurrence failures so the ordered caller can apply
+        // best-effort exclusion or strict reporting, even after worker replay.
+        const OccurrenceFailure = struct { reason: RenderBuildError };
+
+        fn checkFinal(data: anytype, instance: TempInstance, index: usize, marker: ?Marker, render_losses: *LossMap, failure_detail: *geom.diagnostics.Detail) RenderBuildError!?OccurrenceFailure {
             const checked: RenderBuildError!void = instance_check: {
                 const serialized = data.instance_matrices.items[16 * index ..][0..16];
                 const representation_item = data.geom_file.byId(data.representation_item_ids.items[instance.geometry_index]);
@@ -1338,9 +1343,9 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                         const item = representation_item orelse break :render_check error.IncompleteGeometry;
                         const corners = data.indices.chunks.items[data.geometry_index_chunk_indices.items[g]][data.geometry_index_offsets.items[g]..][0..data.geometry_index_counts.items[g]];
                         if (ordinary_faceted) {
-                            const closed = geom.closedSolidItem(data.geom_file, item);
+                            const closed = !instance.double_sided_surface and geom.closedSolidItem(data.geom_file, item);
                             // The preceding absolute proof covers every actual point;
-                            // upload data.indices remain validated and immutable here.
+                            // upload indices remain validated and immutable here.
                             const supported = if (!legacy_measured and !closed)
                                 @import("render_matrix.zig").preparedOpenSupport(fields, corners, data.vertex_stride, data.geometry_vertex_offsets.items[g], data.geometry_vertex_counts.items[g], serialized)
                             else
@@ -1400,7 +1405,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                     const g = instance.geometry_index;
                     const fields = data.vertex_data.chunks.items[data.geometry_vertex_chunk_indices.items[g]][@as(usize, data.geometry_vertex_offsets.items[g]) * data.vertex_stride ..];
                     const corners = data.indices.chunks.items[data.geometry_index_chunk_indices.items[g]][data.geometry_index_offsets.items[g]..][0..data.geometry_index_counts.items[g]];
-                    if (!acceptableRender(fields, corners, data.vertex_stride, data.geometry_vertex_offsets.items[g], data.geometry_vertex_counts.items[g], data.geometry_precision.items[g], instance.render_upload_error, instance.matrix, serialized, data.unit_scale, if (data.frame_rebased) data.bounds_reference else .{ 0, 0, 0 }, if (data.frame_rebased) data.origin_offset else .{ 0, 0, 0 }, if (representation_item) |item| (geom.closedSolidItem(data.geom_file, item) or item.isType("IFCBOOLEANRESULT") or item.isType("IFCBOOLEANCLIPPINGRESULT")) else false, data.geometry_bounds.items[6 * @as(usize, g) ..][0..6].*)) break :instance_check error.IncompleteGeometry;
+                    if (!acceptableRender(fields, corners, data.vertex_stride, data.geometry_vertex_offsets.items[g], data.geometry_vertex_counts.items[g], data.geometry_precision.items[g], instance.render_upload_error, instance.matrix, serialized, data.unit_scale, if (data.frame_rebased) data.bounds_reference else .{ 0, 0, 0 }, if (data.frame_rebased) data.origin_offset else .{ 0, 0, 0 }, if (representation_item) |item| !instance.double_sided_surface and (geom.closedSolidItem(data.geom_file, item) or item.isType("IFCBOOLEANRESULT") or item.isType("IFCBOOLEANCLIPPINGRESULT")) else false, data.geometry_bounds.items[6 * @as(usize, g) ..][0..6].*)) break :instance_check error.IncompleteGeometry;
                     recovered = true;
                 }
                 const g = instance.geometry_index;
@@ -1423,7 +1428,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
 
                 break :instance_check;
             };
-            checked catch |err| return err;
+            checked catch |err| return .{ .reason = err };
             return null;
         }
 
@@ -2081,6 +2086,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                         .walked = walked,
                         .location = group.diagnosticLocation(),
                         .deferred_render = group.deferred_render,
+                        .double_sided_surface = group.double_sided_surface,
                         .render_upload_error = render_upload_error,
                     });
                 } else if (group_marker != source_markers.entries.items.len) error.IncompleteGeometry else {};
@@ -2411,7 +2417,8 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 // remaining checks cannot publish anything.
                 if (excluded.contains(instance.entity_index)) continue;
                 if (proofs) |results| if (results[index] == .passed) continue;
-                if (try checkFinal(&validation, instance, index, marker, &render_losses, &failure_detail)) |err| {
+                if (try checkFinal(&validation, instance, index, marker, &render_losses, &failure_detail)) |failure| {
+                    const err = failure.reason;
                     if (!exclude_failed_products or (err != error.IncompleteGeometry and err != error.GeometryTooLarge)) return sourceFailure(report, err);
                     try noteExclusion(abi_allocator, &excluded, instance, failureReason(err), if (err == error.IncompleteGeometry) failure_detail else geom.diagnostics.defaultDetail(failureReason(err)));
                 }

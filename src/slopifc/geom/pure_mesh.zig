@@ -1381,7 +1381,7 @@ fn convexPrismPlanes(
 }
 
 /// Merge mesh fragments; frees `pieces` on success, leaves them intact on failure.
-fn mergePieces(allocator: std.mem.Allocator, scratch: std.mem.Allocator, pieces: *std.ArrayListUnmanaged(Mesh)) !Mesh {
+pub fn mergePieces(allocator: std.mem.Allocator, scratch: std.mem.Allocator, pieces: *std.ArrayListUnmanaged(Mesh)) !Mesh {
     if (pieces.items.len == 0) return error.EmptyMesh;
     if (pieces.items.len == 1) {
         const only = pieces.items[0];

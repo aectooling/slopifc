@@ -131,7 +131,7 @@ fn area(points: []const Point) f64 {
     }
     return sum * 0.5;
 }
-fn validateSimple(comptime tolerance: f64, points: []const Point, convex: bool, work: *usize) Error!void {
+pub fn validateSimple(comptime tolerance: f64, points: []const Point, convex: bool, work: *usize) Error!void {
     if (convex) return;
     try spendProduct(work, points.len, points.len);
     for (points, 0..) |a, i| {

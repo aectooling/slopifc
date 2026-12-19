@@ -446,6 +446,7 @@ fn tessellateCompatibleHostVoidsMeasured(
     }
     try holes.appendSlice(alloc, existing_holes);
     for (openings.items) |opening| {
+        if (openingComponents(file, opening) != null) return null;
         const node = mapping_mod.mapProductExtrudeWithQuality(file, alloc, opening, issues, quality) catch |err| {
             try errors.propagateResource(err);
             return null;
@@ -570,6 +571,42 @@ fn tryThroughBoxes(source: ?taxonomy_mod.Extrude, file: *const IfcFile, alloc: s
     };
 }
 
+// Opposed prisms sharing a base form one cutter. Removing the common
+// internal face avoids leaving slivers at the join during successive cuts.
+fn joinOpposed(alloc: std.mem.Allocator, a: taxonomy_mod.Extrude, b: taxonomy_mod.Extrude) !?taxonomy_mod.Extrude {
+    if (a.base_loop.len != 4 or b.base_loop.len != 4 or !(a.depth > 0 and b.depth > 0)) return null;
+    const dir = vec.normalize(a.dir) orelse return null;
+    if (vec.length(vec.add(dir, vec.normalize(b.dir) orelse return null)) > 1e-12) return null;
+    for (0..4) |start| {
+        for ([_]usize{ 1, 3 }) |step| {
+            for (a.base_loop, 0..) |p, i| {
+                if (!(vec.length(vec.sub(p, b.base_loop[(start + i * step) % 4])) <= 1e-8)) break;
+            } else {
+                const loop = try alloc.dupe(taxonomy_mod.Point3, a.base_loop);
+                for (loop) |*p| p.* = vec.sub(p.*, vec.scale(dir, b.depth));
+                return .{ .base_loop = loop, .dir = dir, .depth = a.depth + b.depth };
+            }
+        }
+    }
+    return null;
+}
+
+// A single opening may have several direct sweeps, e.g. a stepped door.
+fn openingComponents(file: *const IfcFile, opening: EntityInstance) ?[]const @import("../parser/entity_instance.zig").Argument {
+    const pds = file.refAt(opening, 6) orelse return null;
+    const reps = pds.listAt(2) orelse return null;
+    if (reps.len != 1) return null;
+    const rep = file.byId(reps[0].value.asRef() orelse return null) orelse return null;
+    if (!rep.isType("IFCSHAPEREPRESENTATION") or !std.ascii.eqlIgnoreCase(rep.stringAt(1) orelse return null, "Body")) return null;
+    const members = rep.listAt(3) orelse return null;
+    if (members.len < 2) return null;
+    for (members) |member| {
+        const item = file.byId(member.value.asRef() orelse return null) orelse return null;
+        if (!item.isType("IFCEXTRUDEDAREASOLID")) return null;
+    }
+    return members;
+}
+
 /// Subtract host openings from an existing mesh. The caller retains ownership
 /// of the mesh, including when a resource error interrupts the operation.
 fn subtractHostOpenings(
@@ -604,48 +641,69 @@ fn subtractHostOpenings(
     subtraction.rectilinear = subtraction.batch;
     var stopped_on_limit = false;
     var failed_opening_id: u64 = 0;
-    for (openings.items) |opening| {
-        const node = mapping_mod.mapProductExtrudeWithQuality(file, alloc, opening, issues, quality) catch |err| {
-            try errors.propagateResource(err);
-            diagnostics.noteDetail(issues, .opening_fallback, .unsupported_opening, opening.id);
-            result.incomplete = true;
-            continue;
-        };
-        const n = node orelse {
-            diagnostics.noteDetail(issues, .opening_fallback, .unsupported_opening, opening.id);
-            result.incomplete = true;
-            continue;
-        };
-        if (n != .extrude) {
-            diagnostics.noteDetail(issues, .opening_fallback, .unsupported_opening, opening.id);
-            result.incomplete = true;
-            continue;
-        }
-        const opening_ex = try transformExtrude(alloc, n.extrude, world_to_host);
-        defer alloc.free(opening_ex.base_loop);
-        subtraction.subtract(
-            opening_ex.base_loop,
-            opening_ex.dir,
-            opening_ex.depth,
-        ) catch |err| {
-            if (err == error.OpeningWorkLimit) {
-                if (failed_opening_id == 0) failed_opening_id = opening.id;
-                // The failed cut is transactional. Publish the prior committed
-                // cuts with an attributed incomplete outcome, then stop work.
-                diagnostics.noteDetail(issues, .opening_fallback, .resource_limit, opening.id);
+    opening_loop: for (openings.items) |opening| {
+        const parts = openingComponents(file, opening);
+        var ignored: diagnostics.Issues = .{};
+        var joined = false;
+        for (0..if (parts) |members| members.len else @as(usize, 1)) |index| {
+            if (joined) break;
+            const node = (if (parts) |members| mapping_mod.mapOpeningComponent(file, alloc, opening, .{ .item = file.byId(members[index].value.asRef().?).?, .transform = mapping_mod.Mat4.identity() }, issues orelse &ignored, quality) else mapping_mod.mapProductExtrudeWithQuality(file, alloc, opening, issues, quality)) catch |err| {
+                try errors.propagateResource(err);
+                diagnostics.noteDetail(issues, .opening_fallback, .unsupported_opening, opening.id);
                 result.incomplete = true;
-                stopped_on_limit = true;
-                break;
+                continue;
+            };
+            const n = node orelse {
+                diagnostics.noteDetail(issues, .opening_fallback, .unsupported_opening, opening.id);
+                result.incomplete = true;
+                continue;
+            };
+            if (n != .extrude) {
+                diagnostics.noteDetail(issues, .opening_fallback, .unsupported_opening, opening.id);
+                result.incomplete = true;
+                continue;
             }
-            try errors.propagateResource(err);
-            if (failed_opening_id == 0) failed_opening_id = opening.id;
-            // CSG failure attribution is finalized after any legacy replay.
-            // A speculative local failure may succeed in whole-solid context.
-            continue;
-        };
-        if (subtraction.incomplete and failed_opening_id == 0) failed_opening_id = opening.id;
-        result.cut_any = true;
-        if (subtraction.fragments.items.len == 0) break;
+            var opening_ex = try transformExtrude(alloc, n.extrude, world_to_host);
+            defer alloc.free(opening_ex.base_loop);
+            if (index == 0 and parts != null and parts.?.len == 2) probe: {
+                const other = file.byId(parts.?[1].value.asRef().?).?;
+                var observed: diagnostics.Issues = .{};
+                const second = (mapping_mod.mapOpeningComponent(file, alloc, opening, .{ .item = other, .transform = mapping_mod.Mat4.identity() }, &observed, quality) catch |err| {
+                    try errors.propagateResource(err);
+                    break :probe;
+                }) orelse break :probe;
+                const ex = try transformExtrude(alloc, second.extrude, world_to_host);
+                defer alloc.free(ex.base_loop);
+                if (observed.bits == 0) if (try joinOpposed(alloc, opening_ex, ex)) |both| {
+                    alloc.free(opening_ex.base_loop);
+                    opening_ex = both;
+                    joined = true;
+                };
+            }
+            subtraction.subtract(
+                opening_ex.base_loop,
+                opening_ex.dir,
+                opening_ex.depth,
+            ) catch |err| {
+                if (err == error.OpeningWorkLimit) {
+                    if (failed_opening_id == 0) failed_opening_id = opening.id;
+                    // The failed cut is transactional. Publish the prior committed
+                    // cuts with an attributed incomplete outcome, then stop work.
+                    diagnostics.noteDetail(issues, .opening_fallback, .resource_limit, opening.id);
+                    result.incomplete = true;
+                    stopped_on_limit = true;
+                    break :opening_loop;
+                }
+                try errors.propagateResource(err);
+                if (failed_opening_id == 0) failed_opening_id = opening.id;
+                // CSG failure attribution is finalized after any legacy replay.
+                // A speculative local failure may succeed in whole-solid context.
+                continue;
+            };
+            if (subtraction.incomplete and failed_opening_id == 0) failed_opening_id = opening.id;
+            result.cut_any = true;
+            if (subtraction.fragments.items.len == 0) break :opening_loop;
+        }
     }
     result.cut_any = subtraction.committed_any or stopped_on_limit;
     if (subtraction.incomplete) {
@@ -3046,6 +3104,138 @@ fn mapBodyItemMesh(
     return mapBodyItemMeshUncached(mesh_alloc, &context.openings, file, alloc, item, accum, host, subtract_voids, placement, analytic_out, issues, context.curve_quality, error_out);
 }
 
+fn sameProjectedRing(hole: []const taxonomy_mod.Point3, ring: []const taxonomy_mod.Point3, anchor: taxonomy_mod.Point3) bool {
+    for (0..ring.len) |start| {
+        for ([_]usize{ 1, ring.len - 1 }) |step| {
+            for (hole, 0..) |p, i| {
+                const q = vec.sub(ring[(start + i * step) % ring.len], anchor);
+                if (@abs(q[0] - p[0]) > 1e-8 or @abs(q[1] - p[1]) > 1e-8) break;
+            } else return true;
+        }
+    }
+    return false;
+}
+
+const LocalSweep = struct {
+    mesh: Mesh,
+    offset: mapping_mod.Mat4,
+    bound: ?absolute.Bound,
+};
+
+// Retry vertical through-cuts as one planar domain. Recenter in f64 before
+// building the mesh so distant profiles retain their small features.
+fn localSweep(mesh_alloc: std.mem.Allocator, scratch: std.mem.Allocator, file: *IfcFile, root: EntityInstance, quality: ?curve_quality.Resolved, host: ?EntityInstance, placement: mapping_mod.Mat4, openings: *const void_graph_mod.OpeningsIndex) !?LocalSweep {
+    var arena = std.heap.ArenaAllocator.init(scratch);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cuts: [max_boolean_depth]EntityInstance = undefined;
+    var count: usize = 0;
+    var item = root;
+    while (item.isType("IFCBOOLEANRESULT")) {
+        if (count == cuts.len or !mapping_mod.sameType(item.enumAt(0) orelse return null, ".DIFFERENCE.")) return null;
+        cuts[count] = file.refAt(item, 2) orelse return null;
+        count += 1;
+        item = file.refAt(item, 1) orelse return null;
+    }
+    // A blind recess can also be encoded twice, as an upper half-space
+    // and a matching extrusion reaching the top face.
+    var pocket: ?[]taxonomy_mod.Point3 = null;
+    if (item.isType("IFCBOOLEANCLIPPINGRESULT")) {
+        if (count < 2 or !mapping_mod.sameType(item.enumAt(0) orelse return null, ".DIFFERENCE.")) return null;
+        const half = file.refAt(item, 2) orelse return null;
+        if (!half.isType("IFCPOLYGONALBOUNDEDHALFSPACE")) return null;
+        pocket = try poly.horizontalPocket(a, file, half);
+        item = file.refAt(item, 1) orelse return null;
+        std.mem.swap(EntityInstance, &cuts[0], &cuts[count - 1]);
+    }
+    var loops: [max_boolean_depth + 1][]const taxonomy_mod.Point3 = undefined;
+    var offset = mapping_mod.Mat4.identity();
+    var anchor: taxonomy_mod.Point3 = undefined;
+    var sweep: taxonomy_mod.Vec3 = undefined;
+    var height: f64 = undefined;
+    var observed: diagnostics.Issues = .{};
+    for (0..count + 1) |i| {
+        const solid = if (i == 0) item else cuts[i - 1];
+        if (!solid.isType("IFCEXTRUDEDAREASOLID") or hasVoidedProfile(file, solid)) return null;
+        const node = (try mapping_mod.mapExtrudedAreaSolidWithQuality(file, a, solid, &observed, quality)) orelse return null;
+        if (node != .extrude or observed.incomplete()) return null;
+        const ex = node.extrude;
+        if (ex.base_loop.len < 3) return null;
+        const delta = vec.scale(vec.normalize(ex.dir) orelse return null, ex.depth);
+        if (i == 0) {
+            anchor = ex.base_loop[0];
+            for (0..3) |k| offset.m[k * 4 + 3] = anchor[k];
+            sweep = delta;
+            height = ex.depth;
+        }
+        if (pocket != null and i == count) {
+            const ring = pocket.?;
+            if (delta[0] != 0 or delta[1] != 0 or delta[2] <= 0 or sweep[2] >= 0 or ring.len != ex.base_loop.len) return null;
+            for (ring) |*pt| pt.* = vec.sub(pt.*, anchor);
+            if (!sameProjectedRing(ring, ex.base_loop, anchor)) return null;
+            for (ex.base_loop) |pt| {
+                if (@abs(pt[2] - anchor[2] - ring[0][2]) > 1e-8 or @abs(pt[2] + delta[2] - anchor[2]) > 1e-8) return null;
+            }
+            if (ring[0][2] >= 0 or ring[0][2] <= sweep[2]) return null;
+            count -= 1;
+            break;
+        }
+        const points = try a.alloc(taxonomy_mod.Point3, ex.base_loop.len);
+        for (points, ex.base_loop) |*q, pt| {
+            q.* = vec.sub(pt, anchor);
+            if (count != 0) {
+                if (delta[0] != 0 or delta[1] != 0 or sweep[2] == 0) return null;
+                const z0 = q[2] / sweep[2];
+                const z1 = (q[2] + delta[2]) / sweep[2];
+                if (i == 0 and z0 != 0) return null;
+                if (@min(z0, z1) > 1e-12 or @max(z0, z1) < 1 - 1e-12) return null;
+                q[2] = 0;
+            }
+        }
+        loops[i] = points;
+    }
+    // Some exporters encode the same through-cut both in the boolean
+    // expression and in IfcRelVoidsElement. Only consume a relation when
+    // its projected ring matches a cutter in cyclic or reverse order.
+    if (host) |h| if (openings.contains(h.id)) {
+        if (count == 0 or !placement.isRigid()) return null;
+        var related: std.ArrayListUnmanaged(EntityInstance) = .empty;
+        try void_graph_mod.openingsForHostIndexed(a, openings, h.id, &related);
+        for (related.items) |opening| {
+            const node = (try mapping_mod.mapProductExtrudeWithQuality(file, a, opening, &observed, quality)) orelse return null;
+            if (node != .extrude or observed.incomplete()) return null;
+            const ex = try transformExtrude(a, node.extrude, placement.invertOrthonormal());
+            if (@abs(ex.dir[0]) > 1e-12 or @abs(ex.dir[1]) > 1e-12) return null;
+            const ring = ex.base_loop;
+            if (ring.len < 3 or ring.len > 1024) return null;
+            for (loops[1 .. count + 1]) |hole| {
+                if (hole.len != ring.len) continue;
+                if (sameProjectedRing(hole, ring, anchor)) break;
+            } else return null;
+        }
+    };
+    var bound: ?absolute.Bound = null;
+    const mesh = if (count == 0) plain: {
+        const ex = taxonomy_mod.Extrude{ .base_loop = loops[0], .dir = sweep, .depth = height };
+        var m = try pure_mesh_mod.tessellateExtrude(mesh_alloc, a, loops[0], sweep, height);
+        errdefer m.deinit();
+        _ = try measureExtrudeOutput(a, ex, m, &bound);
+        break :plain m;
+    } else try pure_mesh_mod.tessellateExtrudeWithHolesMeasured(mesh_alloc, a, loops[0], loops[1 .. count + 1], sweep, height, &bound);
+    if (bound == null) {
+        var rejected = mesh;
+        rejected.deinit();
+        return null;
+    }
+    if (pocket) |ring| {
+        var base = mesh;
+        defer base.deinit();
+        const cut = try pure_mesh_mod.subtractPrism(mesh_alloc, a, base, ring, .{ 0, 0, 1 }, -ring[0][2] + 1);
+        return .{ .mesh = cut, .offset = offset, .bound = null };
+    }
+    return .{ .mesh = mesh, .offset = offset, .bound = bound.? };
+}
+
 /// Uncached item mapping core. Cache master builds pass an empty openings index:
 /// they have no host and never subtract voids, so a full model index is unused.
 fn mapBodyItemMeshUncached(
@@ -3144,6 +3334,47 @@ fn mapBodyItemMeshWithBooleans(
         }
         if (void_mesh) |mesh| {
             return mesh;
+        }
+        // Disconnected closed profiles form separate solids. Reuse the ordinary
+        // extrusion path so openings are applied to every intersected component.
+        if (file.refAt(item, 0)) |profile| {
+            if (profile.isType("IFCCOMPOSITEPROFILEDEF") and item.args.len == 4) composite: {
+                const parts = profile.listAt(2) orelse break :composite;
+                if (parts.len < 2) break :composite;
+                for (parts) |part| {
+                    const component = file.byId(part.value.asRef() orelse break :composite) orelse break :composite;
+                    if (!component.isType("IFCARBITRARYCLOSEDPROFILEDEF")) break :composite;
+                }
+                var pieces: std.ArrayListUnmanaged(Mesh) = .empty;
+                errdefer {
+                    for (pieces.items) |*piece| piece.deinit();
+                    pieces.deinit(alloc);
+                }
+                try pieces.ensureTotalCapacity(alloc, parts.len);
+                var combined: absolute.Bound = .{ 0, 0, 0 };
+                var all_measured = true;
+                for (parts) |part| {
+                    var bound: ?absolute.Bound = null;
+                    var component = item;
+                    const args = [_]@TypeOf(part){ part, item.args[1], item.args[2], item.args[3] };
+                    component.args = &args;
+                    const piece = (mapBodyItemMeshWithBooleans(mesh_alloc, openings_index, file, alloc, component, accum, host, subtract_voids, placement, null, boolean_parent, issues, quality, if (error_out != null) &bound else null) catch |failure| retry: {
+                        if (failure != error.IncompleteGeometry or host == null or !accum.isIdentity() or boolean_parent != null or error_out == null) return failure;
+                        break :retry try retryExtrudeWithContextPrecision(mesh_alloc, alloc, file, host.?, component, false, accum, accum, placement, placement, subtract_voids and openings_index.contains(host.?.id), null, quality, false, &bound);
+                    }) orelse return error.IncompleteGeometry;
+                    if (bound) |b| {
+                        for (&combined, b) |*axis, value| axis.* = @max(axis.*, value);
+                    } else all_measured = false;
+                    pieces.appendAssumeCapacity(piece);
+                }
+                if (all_measured) if (error_out) |out| {
+                    out.* = combined;
+                };
+                return pure_mesh_mod.mergePieces(mesh_alloc, alloc, &pieces) catch |err| {
+                    try errors.propagateResource(err);
+                    return error.IncompleteGeometry;
+                };
+            }
         }
         const node = mapping_mod.mapExtrudedAreaSolidWithQuality(file, alloc, item, issues, local_quality) catch |err| {
             if (err == error.MalformedGeometry) return error.IncompleteGeometry;
@@ -3345,9 +3576,66 @@ fn mapBodyItemMeshWithBooleans(
         const frame = BooleanFrame{ .id = item.id, .depth = if (boolean_parent) |p| p.depth + 1 else 1, .parent = boolean_parent };
         if (frame.depth > max_boolean_depth) return booleanIssue(issues, error.BooleanDepthExceeded, .depth_limit, item.id);
         if (!second_ref.isType("IFCHALFSPACESOLID") and (!second_ref.isType("IFCEXTRUDEDAREASOLID") or @call(.never_inline, hasVoidedProfile, .{ file, second_ref }))) {
-            // The standalone clipping reader keeps its existing operand contract.
-            // Clipping nodes inside a general boolean tree are evaluated in f64.
-            if (mapping_mod.sameType(tn, "IFCBOOLEANCLIPPINGRESULT")) return booleanIssue(issues, error.UnsupportedBooleanOperand, .unsupported_operand, second_ref.id);
+            // Bounded clipping needs both the footprint and the cutting plane.
+            const bounded_clip = second_ref.isType("IFCPOLYGONALBOUNDEDHALFSPACE") and
+                (first_ref.isType("IFCEXTRUDEDAREASOLID") or first_ref.isType("IFCBOOLEANCLIPPINGRESULT"));
+            if (bounded_clip and accum.isIdentity()) {
+                var local_issues: diagnostics.Issues = .{};
+                const result = poly.evaluateBooleanTree(mesh_alloc, openings_index, file, alloc, item, accum, host, subtract_voids, placement, boolean_parent, &local_issues, quality) catch |err| {
+                    try errors.propagateResource(err);
+                    if (err != error.BooleanOperationFailed and err != error.UnsupportedBooleanOperand) {
+                        if (issues) |observed| observed.merge(local_issues);
+                        return err;
+                    }
+                    // A chain of differences removes the union of its cutters.
+                    // Retry with a different order when intermediate caps collapse.
+                    var cuts: [poly.max_depth]EntityInstance = undefined;
+                    var n: usize = 0;
+                    var base = item;
+                    while (base.isType("IFCBOOLEANCLIPPINGRESULT") and n < cuts.len) {
+                        if (!mapping_mod.sameType(base.enumAt(0) orelse break, ".DIFFERENCE.")) break;
+                        const cut = file.refAt(base, 2) orelse break;
+                        if (!cut.isType("IFCPOLYGONALBOUNDEDHALFSPACE")) break;
+                        cuts[n] = cut;
+                        n += 1;
+                        base = file.refAt(base, 1) orelse break;
+                    }
+                    if (base.isType("IFCEXTRUDEDAREASOLID") and n > 0) {
+                        if (!(subtract_voids and if (host) |h| openings_index.contains(h.id) else false)) {
+                            if (poly.tiledRoof(mesh_alloc, alloc, file, base, cuts[0..n]) catch |failure| failed: {
+                                try errors.propagateResource(failure);
+                                break :failed null;
+                            }) |roof| return roof;
+                        }
+                        var lhs = (try mapBodyItemMeshWithBooleans(mesh_alloc, openings_index, file, alloc, base, accum, host, subtract_voids, placement, null, &frame, issues, quality, null)) orelse return booleanIssue(issues, err, .unsupported_operand, base.id);
+                        defer lhs.deinit();
+                        for (0..@min(n, 4)) |start| {
+                            var current = lhs.clone(mesh_alloc) catch |failure| {
+                                try errors.propagateResource(failure);
+                                return error.BooleanOperationFailed;
+                            };
+                            var complete = false;
+                            defer if (!complete) current.deinit();
+                            for (0..n) |k| {
+                                const next = poly.subtractBounded(mesh_alloc, alloc, file, cuts[(n - 1 - k + start) % n], current) catch |failure| {
+                                    try errors.propagateResource(failure);
+                                    break;
+                                };
+                                current.deinit();
+                                current = next;
+                            } else {
+                                complete = true;
+                                return current;
+                            }
+                        }
+                    }
+                    if (issues) |observed| observed.merge(local_issues);
+                    return err;
+                };
+                if (issues) |observed| observed.merge(local_issues);
+                return result;
+            }
+            if (!bounded_clip and mapping_mod.sameType(tn, "IFCBOOLEANCLIPPINGRESULT")) return booleanIssue(issues, error.UnsupportedBooleanOperand, .unsupported_operand, second_ref.id);
             return poly.evaluateBooleanTree(mesh_alloc, openings_index, file, alloc, item, accum, host, subtract_voids, placement, boolean_parent, issues, quality);
         }
 
@@ -3742,8 +4030,32 @@ fn mapExtrudeWithVoidsMeshMeasured(
     return mesh;
 }
 
+// Decorative surfaces in multipart bodies can be declared closed despite
+// containing only opposite triangle pairs. Require an exact pairing.
+fn pairedSheets(mesh: Mesh) bool {
+    if (mesh.nt == 0 or mesh.nt > 256 or mesh.nt % 2 != 0) return false;
+    var paired: [256]bool = @splat(false);
+    for (0..mesh.nt) |i| {
+        if (paired[i]) continue;
+        const face = mesh.tris[3 * i ..][0..3];
+        for (i + 1..mesh.nt) |j| {
+            if (paired[j]) continue;
+            const other = mesh.tris[3 * j ..][0..3];
+            for (0..3) |k| {
+                if (face[0] == other[k] and face[1] == other[(k + 2) % 3] and face[2] == other[(k + 1) % 3]) {
+                    paired[j] = true;
+                    break;
+                }
+            }
+            if (paired[j]) break;
+        } else return false;
+    }
+    return true;
+}
+
 /// One world-space mesh with its source representation-item id (for per-item materials).
 pub const ItemMesh = struct {
+    double_sided_surface: bool = false,
     mesh: Mesh,
     /// An inconclusive render proof must be discharged on the final upload/matrix.
     deferred_render: bool = false,
@@ -4187,6 +4499,24 @@ fn walkElementGroupedCore(
                     break :retry mesh;
                 }
             }
+            if ((err == error.IncompleteGeometry or err == error.BooleanOperationFailed) and
+                measurements != null and !bake_product_placement and !want_analytic and bi.transform.isIdentity() and
+                !placement_issues.incomplete() and placement.isRigid() and
+                (bi.item.isType("IFCBOOLEANRESULT") or bi.item.isType("IFCEXTRUDEDAREASOLID")))
+            {
+                const local = localSweep(mesh_alloc, alloc, file, bi.item, context.curve_quality, host, placement, &context.openings) catch |failure| failed: {
+                    try errors.propagateResource(failure);
+                    break :failed null;
+                };
+                if (local) |value| {
+                    var owned = value.mesh;
+                    errdefer owned.deinit();
+                    try measurements.?.values.append(measurements.?.allocator, if (value.bound) |b| .{ .source = b } else .none);
+                    try groups.append(alloc, .{ .mesh = owned, .source_issues = .{}, .source_ordinal = body_ordinal, .item_id = bi.item.id, .diagnostic_location = .{ .item_id = bi.item.id, .source_id = bi.item.id }, .representation_map_id = null, .map_transform = value.offset, .map_transform_baked = false, .placement_transform = placement });
+                    if (observer) |observed| observed.item(bi.item.id, .complete, .{});
+                    continue;
+                }
+            }
             if (err == error.OutOfMemory or err == error.GeometryTooLarge or observer == null) return err;
             const reason: diagnostics.Reason = switch (err) {
                 error.UnsupportedBooleanOperator, error.UnsupportedBooleanOperand => .unsupported_boolean,
@@ -4478,6 +4808,10 @@ fn walkElementGroupedCore(
                 }
             };
         }
+        const sheet = measurements != null and body_items.len > 1 and observer != null and
+            observer.?.report.mode == .best_effort and bi.item.isType("IFCPOLYGONALFACESET") and
+            closedFacetedItem(file, bi.item) and mapped != null and pairedSheets(mapped.?);
+        if (sheet) item_issues.addDetail(.invalid_geometry, .invalid_attribute, bi.item.id);
         if (observer) |observed| {
             if (mapped) |mesh| {
                 const outcome: diagnostics.Outcome = if (mesh.nt == 0 or mesh.nv == 0) .empty else if (item_issues.incomplete()) .partial else .complete;
@@ -4501,6 +4835,7 @@ fn walkElementGroupedCore(
             }
             groups.append(alloc, .{
                 .mesh = mm,
+                .double_sided_surface = sheet,
                 .deferred_render = deferred_render,
                 .source_issues = item_issues,
                 .source_ordinal = body_ordinal,

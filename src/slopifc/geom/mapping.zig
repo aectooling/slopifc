@@ -375,9 +375,36 @@ fn threeDistinctProfilePoints(points: []const V2) bool {
 }
 
 /// Profile -> closed 2D loop in profile-local frame.
+// A rectangular core filling the entire hollow profile has exactly the
+// shell's outer boundary. Do not fuse unrelated or offset components.
+fn filledRectangle(file: *const IfcFile, alloc: std.mem.Allocator, profile: EntityInstance, issues: ?*diagnostics.Issues) Error!?[]V2 {
+    const parts = profile.listAt(2) orelse return null;
+    if (parts.len != 2) return null;
+    var shell = file.byId(parts[0].value.asRef() orelse return null) orelse return null;
+    var core = file.byId(parts[1].value.asRef() orelse return null) orelse return null;
+    if (core.isType("IFCRECTANGLEHOLLOWPROFILEDEF")) std.mem.swap(EntityInstance, &shell, &core);
+    if (!shell.isType("IFCRECTANGLEHOLLOWPROFILEDEF") or !core.isType("IFCRECTANGLEPROFILEDEF")) return null;
+    inspectPlacementAttribute(file, shell, 2, issues);
+    inspectPlacementAttribute(file, core, 2, issues);
+    if (!std.meta.eql(profileBasis2(file, shell), profileBasis2(file, core))) return null;
+    const t = realArg(shell, 5) orelse return null;
+    if (!(t > 0) or (realArg(shell, 6) orelse 0) != 0 or (realArg(shell, 7) orelse 0) != 0) return null;
+    inline for (.{ 3, 4 }) |axis| {
+        const outer = realArg(shell, axis) orelse return null;
+        const inner = realArg(core, axis) orelse return null;
+        if (!(inner > 0) or @abs(outer - 2 * t - inner) > 1e-12 * outer) return null;
+    }
+    return rectangleLoop2D(file, alloc, shell);
+}
+
 fn profileLoop2D(file: *const IfcFile, alloc: std.mem.Allocator, prof: EntityInstance, issues: ?*diagnostics.Issues, quality: ?curve_quality.Resolved) Error!?[]V2 {
     const diagnostic_context = diagnostics.enter(issues, prof.id);
     defer diagnostics.leave(issues, diagnostic_context);
+    if (prof.isType("IFCCOMPOSITEPROFILEDEF")) {
+        const loop = try filledRectangle(file, alloc, prof, issues);
+        if (loop == null) diagnostics.noteDetail(issues, .unsupported_item, .unsupported_profile, prof.id);
+        return loop;
+    }
     if (!prof.isType("IFCARBITRARYCLOSEDPROFILEDEF")) inspectPlacementAttribute(file, prof, 2, issues);
     if (prof.isType("IFCRECTANGLEPROFILEDEF")) {
         const loop = try rectangleLoop2D(file, alloc, prof);
@@ -4261,6 +4288,10 @@ pub fn mapProductExtrudeWithQuality(file: *const IfcFile, alloc: std.mem.Allocat
         observed.addDetail(.opening_fallback, .unsupported_opening, product.id);
         return null;
     };
+    return mapOpeningComponent(file, alloc, product, resolved, observed, quality);
+}
+
+pub fn mapOpeningComponent(file: *const IfcFile, alloc: std.mem.Allocator, product: EntityInstance, resolved: BodyItem, observed: *diagnostics.Issues, quality: ?curve_quality.Resolved) Error!?Node {
     const placement = productPlacementReported(file, product, observed);
     const transform = Mat4.mul(placement, resolved.transform);
     const local_quality = if (quality) |requested| try requested.withTransform(transform.m) else null;
