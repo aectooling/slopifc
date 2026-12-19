@@ -34,7 +34,8 @@ Things that work today, and things that don't, listed by feature area.
 ### Geometry export
 
 - **`--geometry-scope`** on `convert` (OBJ / STEP / DXF): `building` (default),
-  `analytical` (`IfcSpace` / FootPrint reps), `void` (`IfcOpeningElement` debug
+  `analytical` (`IfcSpace`, `IfcSpatialZone` and `IfcExternalSpatialElement`,
+  preferring FootPrint representations), `void` (`IfcOpeningElement` debug
   geometry). Comma-separated scopes are supported (`building,void`).
 - **IfcRelVoidsElement and booleans**: compatible full-depth openings are
   subtracted as profile holes, including when the host profile already has

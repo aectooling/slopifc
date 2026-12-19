@@ -25,8 +25,9 @@ Native, Python, .NET, WASM and CLI callers use the same
 
 The default `building` scope includes elements, represented sites and other
 `IfcProduct` instances with a `Body` representation, such as road parts,
-referents, alignments and storeys. Spaces and subtraction features retain
-their separate `analytical` and `void` scopes. For products selected by
+referents, alignments and storeys. `IfcSpace`, `IfcSpatialZone` and
+`IfcExternalSpatialElement` use the `analytical` scope. Subtraction
+features use the `void` scope. For products selected by
 `Body`, a linear or grid placement that cannot be resolved counts as
 `unsupported_placement` and the product is skipped. Axis-only alignments
 and unrepresented spatial containers stay outside the attempted count.

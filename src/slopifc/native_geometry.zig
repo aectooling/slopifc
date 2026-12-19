@@ -170,6 +170,8 @@ test "building scope selects non-element bodies per instance and reports unsuppo
         "#21=IFCPRODUCTDEFINITIONSHAPE($,$,(#20));",
         "#22=IFCANNOTATION('survey',$,$,$,$,$,#21,.SURVEY.);",
         "#23=IFCANNOTATION('solid',$,$,$,$,$,#6,$);",
+        "#24=IFCSPATIALZONE('zone',$,$,$,$,$,#6,$,$);",
+        "#25=IFCEXTERNALSPATIALELEMENT('external',$,$,$,$,$,#6,$,$);",
     });
     const a = std.testing.allocator;
     var file = IfcFile.init(a, "products.ifc");
@@ -185,6 +187,9 @@ test "building scope selects non-element bodies per instance and reports unsuppo
     try std.testing.expectEqual(@as(usize, 1), report.stored_count);
     try std.testing.expectEqual(@as(u64, 18), records[0].product_id);
     try std.testing.expectEqual(diagnostics.Reason.unsupported_placement, records[0].reason);
+    var analytical = try build(a, &file, prepared.prepare_flag_scope_analytical);
+    defer analytical.render_storage.deinit(a);
+    try std.testing.expectEqualSlices(u64, &.{ 16, 24, 25 }, analytical.render_storage.entity_express_ids);
     var strict: diagnostics.Report = .{ .mode = .strict };
     try std.testing.expectError(error.IncompleteGeometry, buildSelectedReported(a, &file, prepared.prepare_flag_scope_building, null, &.{18}, &strict));
 }

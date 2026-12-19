@@ -312,7 +312,7 @@ writes it in the format implied by the `--output` extension. Flags:
 | Flag | Applies to | Description |
 |---|---|---|
 | `--output <path>` / `-o <path>` | all | **Required.** Destination file; its extension selects the format (`.json`, `.obj`, `.step`, `.dxf`, `.glb`). |
-| `--geometry-scope <scope>` | OBJ / STEP / DXF / GLB | Which body representations to export: `building` (default), `analytical` (`IfcSpace` / footprint reps), or `void` (`IfcOpeningElement` debug geometry). Comma-separated combos are allowed, e.g. `building,void`. A non-default scope is appended to the output stem (e.g. `wall.obj` + `--geometry-scope void` → `wall.void.obj`). |
+| `--geometry-scope <scope>` | OBJ / STEP / DXF / GLB | Choose `building` (default), `analytical` (`IfcSpace`, `IfcSpatialZone` and `IfcExternalSpatialElement`, preferring footprints), or `void` (`IfcOpeningElement` debug geometry). Comma-separated combos are allowed, e.g. `building,void`. A non-default scope is appended to the output stem (e.g. `wall.obj` + `--geometry-scope void` → `wall.void.obj`). |
 
 ## Product selection
 

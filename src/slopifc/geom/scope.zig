@@ -158,9 +158,13 @@ pub fn isFeatureSubtraction(file: *const IfcFile, type_name: []const u8) bool {
         schemaIsA(file, type_name, "IFCFEATUREELEMENTSUBTRACTION");
 }
 
-/// True when `type_name` is an IfcSpace (analytical room product).
+/// Spatial volumes use the analytical scope and its FootPrint preference.
+pub const analytical_types = [_][]const u8{ "IFCSPACE", "IFCSPATIALZONE", "IFCEXTERNALSPATIALELEMENT" };
+
 pub fn isSpace(file: *const IfcFile, type_name: []const u8) bool {
-    return schemaIsA(file, type_name, "IFCSPACE");
+    const isA = common.schemaIsAFor(file.header.schemaName() orelse return false) orelse return false;
+    for (analytical_types) |root| if (isA(type_name, root)) return true;
+    return false;
 }
 
 /// Whether a product instance should be walked for mesh export under `opts`.

@@ -168,7 +168,7 @@ pub const Kinds = struct {
                 .mapped_item = deps.isA(schema, t, &.{"IFCMAPPEDITEM"}),
                 .subtraction = deps.isA(schema, t, &.{"IFCFEATUREELEMENTSUBTRACTION"}),
                 .element = deps.isA(schema, t, &.{"IFCELEMENT"}),
-                .space = deps.isA(schema, t, &.{"IFCSPACE"}),
+                .space = deps.isA(schema, t, &cold_host.geom_scope.analytical_types),
                 .site = deps.isA(schema, t, &.{"IFCSITE"}),
                 .annotation = deps.isA(schema, t, &.{"IFCANNOTATION"}),
             };

@@ -188,6 +188,8 @@ test "building scope selects non-element bodies in edited stream windows" {
         "#11=IFCPRODUCTDEFINITIONSHAPE($,$,(#10));",
         "#12=IFCANNOTATION('0O2Fr$t4X7Zf8NOew3FLOT',$,$,$,$,$,#11);",
         "#13=IFCANNOTATION('0O2Fr$t4X7Zf8NOew3FLOU',$,$,$,$,$,#5);",
+        "#14=IFCSPATIALZONE('0O2Fr$t4X7Zf8NOew3FLOV',$,$,$,$,$,#5,$,$);",
+        "#15=IFCEXTERNALSPATIALELEMENT('0O2Fr$t4X7Zf8NOew3FLOW',$,$,$,$,$,#5,$,$);",
     }));
     defer owner.deinit();
     var revision = try sg.Revision.acquire(&owner);
@@ -196,6 +198,9 @@ test "building scope selects non-element bodies in edited stream windows" {
     defer run.deinit();
     try t.expectEqual(@as(u64, 3), run.stats.rendered_products);
     try expectParity(&revision, &run);
+    var analytical = try stream(&revision, &owner, .{ .flags = prepared.prepare_flag_scope_analytical, .index = undefined });
+    defer analytical.deinit();
+    try t.expectEqual(@as(u64, 2), analytical.stats.rendered_products);
 }
 
 test "a stream equals save/reopen product by product across edits and modes" {
