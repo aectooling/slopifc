@@ -512,50 +512,7 @@ fn placement3(file: *File, owner: Entity, index: usize) !mapping.Mat4 {
     return @call(.never_inline, mapping.strictAxisPlacementTransform, .{ file, pos.id }) orelse error.InvalidBoolean;
 }
 
-fn appendPolyline(file: *File, line: Entity, reverse: bool, outline: *std.ArrayList([2]f64), a: A) !void {
-    if (!mapping.sameType(line.type_name, "IFCPOLYLINE")) return error.UnsupportedBooleanOperand;
-    const points = line.listAt(0) orelse return error.InvalidBoolean;
-    if (points.len < 2 or points.len > max_faces / 4 + 1) return error.UnsupportedBooleanOperand;
-    for (0..points.len) |i| {
-        const j = if (reverse) points.len - i - 1 else i;
-        const id = points[j].value.asRef() orelse return error.InvalidBoolean;
-        const point = @call(.never_inline, File.cartesianPointAt, .{ file, id }) orelse return error.InvalidBoolean;
-        if (point.n != 2) return error.InvalidBoolean;
-        const xy = point.c[0..2].*;
-        if (i == 0 and outline.items.len != 0) {
-            if (!std.meta.eql(outline.items[outline.items.len - 1], xy)) return error.InvalidBoolean;
-            continue;
-        }
-        if (outline.items.len >= max_faces / 4 + 1) return error.UnsupportedBooleanOperand;
-        try outline.append(a, xy);
-    }
-}
-
-noinline fn boundary(a: A, file: *File, curve: Entity) ![]V {
-    var outline: std.ArrayList([2]f64) = .empty;
-    if (mapping.sameType(curve.type_name, "IFCCOMPOSITECURVE")) {
-        const segments = curve.listAt(0) orelse return error.InvalidBoolean;
-        if (segments.len > max_faces / 4) return error.UnsupportedBooleanOperand;
-        for (segments) |arg| {
-            const segment = @call(.never_inline, File.byId, .{ file, arg.value.asRef() orelse return error.InvalidBoolean }) orelse return error.InvalidBoolean;
-            if (!mapping.sameType(segment.type_name, "IFCCOMPOSITECURVESEGMENT")) return error.InvalidBoolean;
-            const sense = try enumAt(segment, 1);
-            const reverse = mapping.sameType(sense, ".F.");
-            if (!reverse and !mapping.sameType(sense, ".T.")) return error.InvalidBoolean;
-            const line = try refAt(file, segment, 2);
-            try appendPolyline(file, line, reverse, &outline, a);
-        }
-    } else try appendPolyline(file, curve, false, &outline, a);
-    const ring = outline.items;
-    if (ring.len < 4 or !std.meta.eql(ring[0], ring[ring.len - 1])) return error.InvalidBoolean;
-    const unique = ring[0 .. ring.len - 1];
-    _ = @call(.never_inline, geom.convex.weakConvexWinding, .{unique}) orelse return error.UnsupportedBooleanOperand;
-    const pts = try @call(.never_inline, A.alloc, .{ a, V, unique.len });
-    for (unique, pts) |xy, *pt| pt.* = .{ xy[0], xy[1], 0 };
-    return pts;
-}
-
-pub noinline fn halfSpace(a: A, file: *File, item: Entity, left: PolySolid) !PolySolid {
+pub noinline fn halfSpace(a: A, file: *File, item: Entity, left: PolySolid, issues: ?*geom.diagnostic.Issues, quality: ?geom.quality_options.Resolved) !PolySolid {
     @branchHint(.cold);
     const surface = try refAt(file, item, 0);
     if (!mapping.sameType(surface.type_name, "IFCPLANE")) return error.UnsupportedBooleanOperand;
@@ -565,8 +522,11 @@ pub noinline fn halfSpace(a: A, file: *File, item: Entity, left: PolySolid) !Pol
     if (!agreement and !mapping.sameType(flag, ".F.")) return error.InvalidBoolean;
     const plane_origin = axisOrigin(&surface_frame);
     const plane_normal = scale(axisZ(&surface_frame), if (agreement) 1 else -1);
-    const bounded = mapping.sameType(item.type_name, "IFCPOLYGONALBOUNDEDHALFSPACE");
-    const frame = if (bounded) try placement3(file, item, 2) else surface_frame;
+    const boundary = if (mapping.sameType(item.type_name, "IFCPOLYGONALBOUNDEDHALFSPACE"))
+        mapping.mapHalfSpaceBoundary(file, a, item, issues, quality) catch |err| return if (err == error.MalformedGeometry) error.InvalidBoolean else err
+    else
+        null;
+    const frame = if (boundary) |b| b.frame else surface_frame;
     const center = axisOrigin(&frame);
     const axis = axisZ(&frame);
     const nz = dot(plane_normal, axis);
@@ -576,9 +536,11 @@ pub noinline fn halfSpace(a: A, file: *File, item: Entity, left: PolySolid) !Pol
     var extent: f64 = 0;
     for (left.verts) |p| extent = @max(extent, length(sub(p, center)));
     extent += @max(1.0, extent * 1e-6);
-    const base = if (bounded) pts: {
-        const curve = try refAt(file, item, 3);
-        break :pts try boundary(a, file, curve);
+    const base = if (boundary) |b| pts: {
+        _ = geom.mesh_ops.requireSimpleLoop(b.points) catch |err| return if (err == error.MeshTooLarge) error.UnsupportedBooleanOperand else err;
+        const pts = try @call(.never_inline, A.alloc, .{ a, V, b.points.len });
+        for (b.points, pts) |xy, *p| p.* = .{ xy[0], xy[1], 0 };
+        break :pts pts;
     } else try a.dupe(V, &.{ .{ -extent, -extent, 0 }, .{ extent, -extent, 0 }, .{ extent, extent, 0 }, .{ -extent, extent, 0 } });
 
     if (left.tris.len == 0) return empty;
@@ -680,7 +642,7 @@ const PolyTree = struct {
             tree.culprit = r.id;
             const rhs = if (geom.mapping.sameType(r.type_name, "IFCPOLYGONALBOUNDEDHALFSPACE") or geom.mapping.sameType(r.type_name, "IFCHALFSPACESOLID")) hs: {
                 if (op == .join) return error.UnsupportedBooleanOperand;
-                const cutter = halfSpace(tree.a, tree.file, r, lhs) catch |err| {
+                const cutter = halfSpace(tree.a, tree.file, r, lhs, tree.issues, tree.quality) catch |err| {
                     try geom.errors_mod.propagateResource(err);
                     return if (err == error.InvalidBoolean) error.InvalidBoolean else error.UnsupportedBooleanOperand;
                 };

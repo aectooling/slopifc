@@ -47,6 +47,9 @@ Things that work today, and things that don't, listed by feature area.
   Extruded Boolean cutters support simple planar
   convex and concave profiles. Concave cutters are partitioned into convex
   prisms and subtracted in sequence; plain half-spaces use mesh-plane clipping.
+  Polygonal half-spaces are evaluated as closed solids first. When that refuses,
+  or the host has openings to cut, the mesh is split at the plane and the swept
+  boundary is subtracted from the part inside the half-space.
   Unsupported or invalid Boolean operations report failure rather than restoring
   an uncut operand. Best-effort diagnostics retain other supported items and
   identify incomplete products. Clipped meshes can contain touching closed
