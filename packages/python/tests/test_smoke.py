@@ -216,6 +216,47 @@ def test_implicit_instancing_preserves_source_items_and_batches(copy, workers):
     assert not g.instances.representation_item_ids.flags.writeable
 
 
+def test_site_surface_and_mapped_hollow_beam():
+    np = pytest.importorskip("numpy")
+    data = COLUMN.read_text().replace("IFC2X3", "IFC4").split("#13=")[0]
+    data += """
+#13=IFCSITE('S1',#5,'Container',$,$,#12,$,$,.ELEMENT.,$,$,$,$,$);
+#14=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(2.,0.,0.),(2.,2.,0.),(0.,2.,0.)));
+#15=IFCINDEXEDPOLYGONALFACE((1,2,3,4));
+#16=IFCPOLYGONALFACESET(#14,.F.,(#15),$);
+#17=IFCSHAPEREPRESENTATION(#8,'Body','SurfaceModel',(#16));
+#18=IFCPRODUCTDEFINITIONSHAPE($,$,(#17));
+#19=IFCSITE('S2',#5,'Terrain',$,$,#12,#18,$,.ELEMENT.,$,$,$,$,$);
+#20=IFCCARTESIANPOINTLIST2D(((-1.,-1.),(1.,-1.),(2.,0.),(1.,1.),(-1.,1.),(-2.,0.)));
+#21=IFCINDEXEDPOLYCURVE(#20,(IFCLINEINDEX((1,2)),IFCARCINDEX((2,3,4)),IFCLINEINDEX((4,5)),IFCARCINDEX((5,6,1))),.F.);
+#22=IFCCARTESIANPOINTLIST2D(((-1.,-0.5),(-1.5,0.),(-1.,0.5),(1.,0.5),(1.5,0.),(1.,-0.5)));
+#23=IFCINDEXEDPOLYCURVE(#22,(IFCARCINDEX((1,2,3)),IFCLINEINDEX((3,4)),IFCARCINDEX((4,5,6)),IFCLINEINDEX((6,1))),.F.);
+#24=IFCARBITRARYPROFILEDEFWITHVOIDS(.AREA.,$,#21,(#23));
+#25=IFCDIRECTION((0.,0.,1.));
+#26=IFCEXTRUDEDAREASOLID(#24,#7,#25,3.);
+#27=IFCSHAPEREPRESENTATION(#8,'Body','SweptSolid',(#26));
+#28=IFCREPRESENTATIONMAP(#7,#27);
+#29=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#6,1.,$);
+#30=IFCMAPPEDITEM(#28,#29);
+#31=IFCSHAPEREPRESENTATION(#8,'Body','MappedRepresentation',(#30));
+#32=IFCPRODUCTDEFINITIONSHAPE($,$,(#31));
+#33=IFCBEAM('B1',#5,'Beam',$,$,#12,#32,$,.BEAM.);
+ENDSEC;
+END-ISO-10303-21;
+"""
+    with slopifc.open_bytes(data.encode()) as f:
+        for workers in (1, 2):
+            g = f.prepare_geometry(workers=workers)
+            ids = g.entities.express_ids[g.instances.entity_indices].tolist()
+            assert sorted(ids) == [19, 33]
+            assert len(g.instance_mesh(ids.index(19)).triangles) == 2
+            beam = g.instance_mesh(ids.index(33))
+            a, b, c = beam.vertices[beam.triangles].transpose(1, 0, 2)
+            volume = abs((np.cross(a, b) * c).sum() / 6)
+            # Difference of two stadium profiles, allowing for polygonal arcs.
+            assert volume == pytest.approx(3 * (2 + 0.75 * np.pi), rel=0.02)
+
+
 def test_edit_save_and_reopen(tmp_path):
     path = tmp_path / "edited.ifc"
     with slopifc.open_for_edit(WALL) as model:

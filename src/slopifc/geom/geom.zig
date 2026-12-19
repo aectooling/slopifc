@@ -2513,6 +2513,9 @@ pub const MappedSourceSelection = struct { selection: SourceSelection, path: ide
 /// Same preferred/unique selection and tightest path precision as the walker.
 /// The qualifier adds only the restricted one-level exact identity relation.
 pub fn mappedVoidedSelection(file: *const IfcFile, product: EntityInstance, item: EntityInstance, analytical: bool) ?MappedSourceSelection {
+    // The raw-point witness cannot represent sampled segments. Keep curved
+    // voided profiles on the ordinary measured extrusion path.
+    if (mapping_mod.hasIndexedProfileArcs(file, item)) return null;
     const selection = productItemSelection(file, product, item, analytical, true) orelse return null;
     const root = file.byId(selection.root_representation_id) orelse return null;
     const items = root.listAt(3) orelse return null;

@@ -96,7 +96,8 @@ const TypeDecision = enum(u2) {
 };
 
 /// Cache the export decision once per interned type for generated schemas.
-/// `shouldExportProduct` is type-only for bundled IFC schemas, so repeating schema
+/// Sites depend on the presence of a representation and bypass caching.
+/// For other products in bundled IFC schemas, repeating schema
 /// name lookup and ancestry traversal for every instance wastes work on large
 /// topology-heavy files. Unknown schemas retain the instance-aware fallback.
 /// Types beyond the fixed cache are classified without caching.
@@ -132,7 +133,7 @@ pub const ProductFilter = struct {
 
         const inst = self.file.instanceAt(index);
         const matches = shouldExportProduct(self.file, inst.type_name, inst, self.opts);
-        if (cache_type) {
+        if (cache_type and !inst.isType("IFCSITE")) {
             self.decisions[type_id] = if (matches) .accept else .reject;
         }
         return matches;
@@ -159,6 +160,7 @@ pub fn isSpace(file: *const IfcFile, type_name: []const u8) bool {
 
 /// Whether a product instance should be walked for mesh export under `opts`.
 pub fn shouldExportProduct(file: *const IfcFile, type_name: []const u8, inst: EntityInstance, opts: ConvertGeomOptions) bool {
+    if (opts.scopes.building and std.ascii.eqlIgnoreCase(type_name, "IFCSITE")) return inst.refIdAt(6) != null;
     if (opts.scopes.building and common.isElementFor(file, type_name, inst) and
         !isFeatureSubtraction(file, type_name))
     {

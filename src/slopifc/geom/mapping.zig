@@ -577,6 +577,34 @@ fn collectCurveLoop2D(file: *const IfcFile, alloc: std.mem.Allocator, curve: Ent
     }
 }
 
+/// Require a closed chain of connected segments with at least one arc.
+fn indexedArcs(curve: EntityInstance) bool {
+    if (!curve.isType("IFCINDEXEDPOLYCURVE")) return false;
+    var first: ?usize = null;
+    var last: ?usize = null;
+    var has_arc = false;
+    for (curve.listAt(1) orelse return false) |segment| {
+        const parsed = indexedPolyCurveSegment(segment) orelse return false;
+        if (parsed.idxs.len < 2 or (parsed.kind == .arc and parsed.idxs.len != 3)) return false;
+        const start = positiveStepIndex(parsed.idxs[0]) orelse return false;
+        if (last != null and last.? != start) return false;
+        if (first == null) first = start;
+        last = positiveStepIndex(parsed.idxs[parsed.idxs.len - 1]) orelse return false;
+        has_arc = has_arc or parsed.kind == .arc;
+    }
+    return has_arc and first == last;
+}
+
+pub fn hasIndexedProfileArcs(file: *const IfcFile, solid: EntityInstance) bool {
+    const profile = file.refAt(solid, 0) orelse return false;
+    if (!profile.isType("IFCARBITRARYPROFILEDEFWITHVOIDS")) return false;
+    if (indexedArcs(file.refAt(profile, 2) orelse return false)) return true;
+    for (profile.listAt(3) orelse return false) |ref| {
+        if (indexedArcs(file.byId(ref.value.asRef() orelse continue) orelse continue)) return true;
+    }
+    return false;
+}
+
 /// Indexed polycurve -> ordered 2D points.
 fn indexedPolyCurvePoints2D(file: *const IfcFile, alloc: std.mem.Allocator, ipc: EntityInstance, out: *std.ArrayListUnmanaged(V2), issues: ?*diagnostics.Issues, quality: ?curve_quality.Resolved) Error!void {
     const cpl = file.refAt(ipc, 0) orelse return error.MalformedGeometry; // Points
