@@ -166,8 +166,14 @@ and planarity failures retain `precision_loss`/unknown. Strict rejects all of th
 Render preparation (native, WASM and GLB) uses SI metres and binary32 vertex
 fields/matrices. Measured source routes (ordinary faceted meshes, measured
 extrusions and sweeps) retain their source construction checks, while final
-source-witness routes independently enforce the selected product context's
-declared precision `P`; a shared mesh cannot borrow another occurrence's context.
+source-witness routes (such as mapped profiles with voids) independently enforce
+the selected product context's declared precision `P`; a shared mesh cannot
+borrow another occurrence's context. Where `P` is below what binary32 can store
+(Revit declares 1e-9 m), best effort and off accept the rounding of that storage
+in these routes: they replace `P` with `B`, defined below, taken over the stored
+local coordinates. Distance from the origin adds nothing to it, its 0.1 mm cap
+still refuses local coordinates too large to store accurately, and strict keeps
+`P`.
 Completed-local-mesh to SI upload rounding participates in the render budget. Placement-only Boolean
 routes instead reference the completed local f32 CSG mesh (zero upload bound
 when units are metres), not the authored Boolean surface. Legacy routes retain
@@ -243,7 +249,8 @@ displacement of one binary32 bin per local coordinate, capped at 0.1 mm. It
 depends only on the mesh's local coordinates, not on distance from the origin.
 STEP uses the same allowance to match a mesh with its analytic cylinder. Edge,
 orientation and triangle-area checks are unchanged, and strict keeps `P`.
-Profiles with voids that use the authenticated source witness also keep `P`.
+In text export, profiles with voids that use the authenticated source witness
+also keep `P`.
 STEP still writes the whole model as tessellated AP242 when any product can't be a
 B-Rep, so a model can change representation when it gains such a product.
 

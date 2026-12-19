@@ -2511,7 +2511,7 @@ fn mappedVoidedReference(mesh_alloc: std.mem.Allocator, alloc: std.mem.Allocator
 
 // Borrowed caller workspace, same scalar encoding and final proof. This is a
 // preflight only: the marker still verifies actual serialized bytes later.
-fn unrebasedSourcePreview(alloc: std.mem.Allocator, file: *const IfcFile, marker: preparation_context_mod.SourceMarker, mesh: Mesh, fields: []f32, world: mapping_mod.Mat4, unit_scale: f64, normals: bool, quality: ?curve_quality.Resolved) Error!bool {
+fn unrebasedSourcePreview(alloc: std.mem.Allocator, file: *const IfcFile, marker: preparation_context_mod.SourceMarker, mesh: Mesh, fields: []f32, world: mapping_mod.Mat4, unit_scale: f64, normals: bool, quality: ?curve_quality.Resolved, best_effort: bool) Error!bool {
     const stride: usize = if (normals) 6 else 3;
     if (mesh.nv > fields.len / stride) return false;
     mesh.validateForExport() catch return false;
@@ -2526,7 +2526,7 @@ fn unrebasedSourcePreview(alloc: std.mem.Allocator, file: *const IfcFile, marker
         matrix[4 * column + row] = @floatCast(@import("render_matrix.zig").component(world, row, column, unit_scale, .{ 0, 0, 0 }, null));
         if (!std.math.isFinite(matrix[4 * column + row])) return error.GeometryTooLarge;
     };
-    return @import("final_source_witness.zig").verify(alloc, file, marker, fields[0 .. stride * mesh.nv], mesh.tris, stride, 0, mesh.nv, &matrix, .{ 0, 0, 0 }, unit_scale, quality, null) catch |err| {
+    return @import("final_source_witness.zig").verifyReported(alloc, file, marker, fields[0 .. stride * mesh.nv], mesh.tris, stride, 0, mesh.nv, &matrix, .{ 0, 0, 0 }, unit_scale, quality, null, null, if (best_effort) world else null, !best_effort) catch |err| {
         try errors.propagateResource(err);
         return false;
     };
@@ -2545,11 +2545,11 @@ fn mappedSourceMarker(product: EntityInstance, item: EntityInstance, selected: M
     };
 }
 
-fn mappedSourcePreview(alloc: std.mem.Allocator, file: *const IfcFile, marker: preparation_context_mod.SourceMarker, mesh: Mesh, world: mapping_mod.Mat4, unit_scale: f64, normals: bool, quality: ?curve_quality.Resolved) Error!bool {
+fn mappedSourcePreview(alloc: std.mem.Allocator, file: *const IfcFile, marker: preparation_context_mod.SourceMarker, mesh: Mesh, world: mapping_mod.Mat4, unit_scale: f64, normals: bool, quality: ?curve_quality.Resolved, best_effort: bool) Error!bool {
     const stride: usize = if (normals) 6 else 3;
     const fields = try alloc.alloc(f32, @as(usize, mesh.nv) * stride);
     defer alloc.free(fields);
-    return unrebasedSourcePreview(alloc, file, marker, mesh, fields, world, unit_scale, normals, quality);
+    return unrebasedSourcePreview(alloc, file, marker, mesh, fields, world, unit_scale, normals, quality, best_effort);
 }
 
 fn productItemSearch(file: *const IfcFile, product: EntityInstance, item: EntityInstance, reported_analytical: bool, unique_leaf: bool, allow_absent: bool) ?PrecisionRepresentationSearch {
@@ -4185,7 +4185,7 @@ fn walkElementGroupedCore(
                 defer if (!adopted) candidate.deinit();
                 // The text consumer verifies this selected witness against
                 // actual f64 output; GLB keeps its unchanged f32 preview.
-                if (!opts.internal_text_output and !try mappedSourcePreview(alloc, file, marker, candidate, placement, unit_scale, opts.internal_render_include_normals orelse true, context.curve_quality)) break :reference;
+                if (!opts.internal_text_output and !try mappedSourcePreview(alloc, file, marker, candidate, placement, unit_scale, opts.internal_render_include_normals orelse true, context.curve_quality, false)) break :reference;
                 if (unrebased_unit_scale) |render_scale| {
                     const render_world = mapping_mod.Mat4.mul(placement, bi.transform);
                     adopted_preview_matches = render_scale == unit_scale and
@@ -4316,7 +4316,7 @@ fn walkElementGroupedCore(
                         return error.IncompleteGeometry;
                     };
                     // Adoption already checked this unchanged mesh with the same inputs.
-                    const accurate = adopted_preview_matches or (mappedSourcePreview(alloc, file, marker, mesh.*, mapping_mod.Mat4.mul(placement, bi.transform), unit_scale, normals, context.curve_quality) catch |err| {
+                    const accurate = adopted_preview_matches or (mappedSourcePreview(alloc, file, marker, mesh.*, mapping_mod.Mat4.mul(placement, bi.transform), unit_scale, normals, context.curve_quality, if (observer) |observed| observed.report.mode == .best_effort else false) catch |err| {
                         mesh.deinit();
                         return err;
                     });
@@ -4397,7 +4397,7 @@ fn walkElementGroupedCore(
                                 const selected = mappedVoidedSelection(file, inst, bi.item, analytical) orelse break :source_retry;
                                 if (!mappedSourceOrder(file, selected.path, body_items, body_ordinal)) break :source_retry;
                                 const marker = mappedSourceMarker(inst, bi.item, selected, analytical, groups.items.len);
-                                const proved = mappedSourcePreview(alloc, file, marker, mesh.*, world, unit_scale, opts.internal_render_include_normals orelse true, context.curve_quality) catch |resource| {
+                                const proved = mappedSourcePreview(alloc, file, marker, mesh.*, world, unit_scale, opts.internal_render_include_normals orelse true, context.curve_quality, false) catch |resource| {
                                     mesh.deinit();
                                     if (analytic_slot) |ae| mesh_alloc.free(ae.edges);
                                     return resource;
@@ -4879,6 +4879,89 @@ test "large mapped translation retains full cube through render rebasing" {
         try std.testing.expect(!group.map_transform_baked);
         try std.testing.expectEqual(@as(u32, 12), group.mesh.nt);
         try std.testing.expectApproxEqAbs(@as(f64, 1), signedVolume(group.mesh), 1e-6);
+    }
+}
+
+test "a mapped window frame survives a precision below f32 storage" {
+    // The first frame is stored 20 m from its own placement, so its rounding
+    // exceeds the bins of the rebased coordinates. The second is stored 100 km
+    // away, where rounding really moves its vertices. The third is the first one
+    // on a site far from the origin, which only fits after rebasing.
+    const source = comptime @import("../testing/step_fixture.zig").document("IFC4", &.{
+        "#1=IFCCARTESIANPOINT((0.,0.,0.));",
+        "#2=IFCAXIS2PLACEMENT3D(#1,$,$);",
+        "#3=IFCCARTESIANPOINT((3.548,-0.417,0.1));",
+        "#4=IFCAXIS2PLACEMENT3D(#3,$,$);",
+        "#5=IFCLOCALPLACEMENT($,#4);",
+        "#6=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-9,#2,$);",
+        "#7=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);",
+        "#8=IFCUNITASSIGNMENT((#7));",
+        "#9=IFCPROJECT('project',$,$,$,$,$,$,(#6),#8);",
+        "#10=IFCCARTESIANPOINTLIST2D(((-2.3985,-1.191),(2.3985,-1.191),(2.3985,1.191),(-2.3985,1.191),(-2.3985,-1.191)));",
+        "#11=IFCINDEXEDPOLYCURVE(#10,$,$);",
+        "#12=IFCCARTESIANPOINTLIST2D(((-2.3545,-1.147),(-2.3545,1.147),(2.3545,1.147),(2.3545,-1.147),(-2.3545,-1.147)));",
+        "#13=IFCINDEXEDPOLYCURVE(#12,$,$);",
+        "#14=IFCARBITRARYPROFILEDEFWITHVOIDS(.AREA.,$,#11,(#13));",
+        "#15=IFCDIRECTION((0.,0.,1.));",
+        "#16=IFCDIRECTION((0.,1.,0.));",
+        "#17=IFCDIRECTION((1.,0.,0.));",
+        "#18=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#1,1.,$);",
+        "#20=IFCCARTESIANPOINT((20.4175,0.354,1.21));",
+        "#21=IFCAXIS2PLACEMENT3D(#20,#16,#17);",
+        "#22=IFCEXTRUDEDAREASOLID(#14,#21,#15,0.044);",
+        "#23=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#22));",
+        "#24=IFCREPRESENTATIONMAP(#2,#23);",
+        "#25=IFCMAPPEDITEM(#24,#18);",
+        "#26=IFCSHAPEREPRESENTATION(#6,'Body','MappedRepresentation',(#25));",
+        "#27=IFCPRODUCTDEFINITIONSHAPE($,$,(#26));",
+        "#28=IFCWINDOW('near',$,$,$,$,#5,#27,$,$,$,$,$,$);",
+        "#30=IFCCARTESIANPOINT((100002.4175,0.354,1.21));",
+        "#31=IFCAXIS2PLACEMENT3D(#30,#16,#17);",
+        "#32=IFCEXTRUDEDAREASOLID(#14,#31,#15,0.044);",
+        "#33=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#32));",
+        "#34=IFCREPRESENTATIONMAP(#2,#33);",
+        "#35=IFCMAPPEDITEM(#34,#18);",
+        "#36=IFCSHAPEREPRESENTATION(#6,'Body','MappedRepresentation',(#35));",
+        "#37=IFCPRODUCTDEFINITIONSHAPE($,$,(#36));",
+        "#38=IFCWINDOW('far',$,$,$,$,#5,#37,$,$,$,$,$,$);",
+        "#40=IFCCARTESIANPOINT((500000.3,3000000.123,50.2));",
+        "#41=IFCAXIS2PLACEMENT3D(#40,$,$);",
+        "#42=IFCLOCALPLACEMENT($,#41);",
+        "#45=IFCMAPPEDITEM(#24,#18);",
+        "#46=IFCSHAPEREPRESENTATION(#6,'Body','MappedRepresentation',(#45));",
+        "#47=IFCPRODUCTDEFINITIONSHAPE($,$,(#46));",
+        "#48=IFCWINDOW('site',$,$,$,$,#42,#47,$,$,$,$,$,$);",
+    });
+    const a = std.testing.allocator;
+    const native = @import("../native_geometry.zig");
+    const prepared = @import("prepared_geometry.zig");
+    var file = try parser.parseBytes(a, source, "mapped-window-frame.ifc");
+    defer file.deinit();
+    for ([_]u32{ 0, prepared.prepare_flag_coordinate_to_origin }) |origin| {
+        const flags = prepared.prepare_flag_scope_building | prepared.prepare_flag_include_bounds | origin;
+        var report: diagnostics.Report = .{};
+        var result = try native.buildSelectedReported(a, &file, flags, null, &.{28}, &report);
+        defer result.render_storage.deinit(a);
+        try std.testing.expectEqual(@as(u64, 1), report.counts.products[@backingInt(diagnostics.Outcome.complete)]);
+        try std.testing.expectEqual(@as(u32, 1), result.render.instance_count);
+        try std.testing.expectEqual(@as(u32, 3 * 32), result.render_storage.geometry_index_counts[0]);
+        for ([_]f64{ 18.019, 0.354, 0.019, 22.816, 0.398, 2.401 }, result.render_storage.geometry_bounds[0..6]) |expected, actual|
+            try std.testing.expectApproxEqAbs(expected, actual, 2e-6);
+
+        var far: diagnostics.Report = .{};
+        var refused = try native.buildSelectedReported(a, &file, flags, null, &.{38}, &far);
+        defer refused.render_storage.deinit(a);
+        try std.testing.expectEqual(@as(u32, 0), refused.render.instance_count);
+        try std.testing.expectEqual(@as(u64, 1), far.counts.products[@backingInt(diagnostics.Outcome.failed)]);
+
+        var strict: diagnostics.Report = .{ .mode = .strict };
+        try std.testing.expectError(error.IncompleteGeometry, native.buildSelectedReported(a, &file, flags, null, &.{28}, &strict));
+
+        if (origin != 0) {
+            var site = try native.buildSelectedReported(a, &file, flags, null, &.{48}, null);
+            defer site.render_storage.deinit(a);
+            try std.testing.expectEqual(@as(u32, 1), site.render.instance_count);
+        }
     }
 }
 
