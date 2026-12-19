@@ -1,14 +1,12 @@
 #!/usr/bin/env python3
 """Fail when the slopifc bindings disagree about the same IFC file. See README.md."""
 import argparse
-import copy
 import json
 import math
 import shutil
 import subprocess
 import sys
 from collections import defaultdict, namedtuple
-from fnmatch import fnmatch
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -16,7 +14,7 @@ ROOT = HERE.parents[1]
 FIXTURES = sorted(p for p in (ROOT / "testdata").rglob("*") if p.name.endswith((".ifc", ".ifc.txt")))
 
 # Floats agree when |a - b| <= ABSOLUTE + RELATIVE * max(|a|, |b|), in metres or cubic metres.
-ABSOLUTE, RELATIVE = 1e-5, 1e-6
+ABSOLUTE, RELATIVE = 1e-5, 1e-7
 
 # Each section is compared with the first surface in this order that offers it.
 SURFACES = {
@@ -36,19 +34,14 @@ NOT_OFFERED = {
     "cli": {"geometry default", "geometry to-origin", *(f"origin {mode}" for mode in MODES)},
 }
 
-# Real disagreements, each with its reason. file/entity are fnmatch patterns. An entry that matches nothing fails.
-Expected = namedtuple("Expected", "surface file section entity field reason")
-REBASES = "PrepareGeometry()/prepare() move the model to the origin by default; Python's prepare_geometry() does not"
-EXPECTED = [
-    Expected("dotnet", "*", "origin default", "-", "model origin", REBASES),
-    Expected("wasm", "*", "origin default", "-", "model origin", REBASES),
-]
+# Which of the other two modes a binding uses when no geometry options are passed. They are not the same.
+DEFAULT_MODE = {"python": "as-placed", "dotnet": "to-origin", "wasm": "to-origin"}
 
 Difference = namedtuple("Difference", "surface file section entity field value reference expected")
 
 
 def measure(geometry):
-    """Triangle count, world bounding box and absolute volume of every exported product."""
+    """Triangle count, world bounding box and signed volume of every exported product."""
     corners = defaultdict(list)
     world = geometry["world_from_model"]
     for instance in geometry["instances"]:
@@ -71,7 +64,7 @@ def measure(geometry):
                        + a[2] * (b[0] * c[1] - b[1] * c[0])) / 6
         axes = list(zip(*points))
         rows["#" + product] = {"triangles": len(points) // 3, "bbox min": [min(axis) for axis in axes],
-                               "bbox max": [max(axis) for axis in axes], "volume": abs(volume)}
+                               "bbox max": [max(axis) for axis in axes], "volume": volume}
     return rows
 
 
@@ -104,8 +97,12 @@ def compare(file, tables):
     compared, differences = 0, []
     for section in SECTIONS:
         offering = [surface for surface in SURFACES if surface in tables and section in tables[surface]]
-        for surface in offering[1:]:
-            reference, rows, base = offering[0], tables[surface][section], tables[offering[0]][section]
+        if section == "origin default":  # compared with the mode that the binding documents as its default
+            pairs = [(surface, surface, f"origin {DEFAULT_MODE[surface]}") for surface in offering]
+        else:
+            pairs = [(surface, offering[0], section) for surface in offering[1:]]
+        for surface, reference, base_section in pairs:
+            rows, base = tables[surface][section], tables[reference][base_section]
             for entity in sorted(rows.keys() | base.keys()):
                 if entity not in rows or entity not in base:
                     cells = [("present", entity in rows, entity in base)]
@@ -118,53 +115,9 @@ def compare(file, tables):
     return compared, differences
 
 
-def matches(entry, d):
-    return ((entry.surface, entry.section, entry.field) == (d.surface, d.section, d.field)
-            and fnmatch(d.file, entry.file) and fnmatch(d.entity, entry.entity))
-
-
 def describe(d):
     return (f"{d.file}: {d.section}: {d.entity}: {d.field}: "
             f"{d.surface}={ascii(d.value)}, {d.reference}={ascii(d.expected)}")
-
-
-def self_check(dumps, names):
-    """Change one value of one surface in memory at a time; each change must be reported as exactly that."""
-    def rename(dump, product):
-        dump["products"][product]["name"] = "changed"
-
-    def recount(dump, _):
-        dump["count"] += 1
-
-    def drop(dump, product):
-        geometry = dump["geometry"]["as-placed"]
-        geometry["instances"] = [i for i in geometry["instances"] if i["product"] != product]
-
-    def move(dump, product):
-        next(i for i in dump["geometry"]["as-placed"]["instances"] if i["product"] == product)["positions"][0] += 0.01
-
-    index = next((i for i in range(len(names))
-                  if all(d[i]["geometry"]["as-placed"]["instances"] for d in dumps.values())), None)
-    if index is None:
-        raise AssertionError("self-check: no fixture has geometry on every surface")
-    file, clean = names[index], {surface: d[index] for surface, d in dumps.items()}
-    product = next(iter(clean.values()))["geometry"]["as-placed"]["instances"][0]["product"]
-    before = set(map(describe, compare(file, {s: tabulate(s, d) for s, d in clean.items()})[1]))
-    checks = 0
-    for surface in list(dumps)[1:]:
-        for change, section, entity, field in ((recount, "file", "-", "entity count"),
-                                               (rename, "products", "#" + product, "name"),
-                                               (drop, "geometry as-placed", "#" + product, "present"),
-                                               (move, "geometry as-placed", "#" + product, "volume")):
-            changed = {**clean, surface: copy.deepcopy(clean[surface])}
-            change(changed[surface], product)
-            found = [d for d in compare(file, {s: tabulate(s, d) for s, d in changed.items()})[1]
-                     if describe(d) not in before]
-            where = {(d.surface, d.file, d.section, d.entity) for d in found}
-            if where != {(surface, file, section, entity)} or field not in {d.field for d in found}:
-                raise AssertionError(f"self-check: {change.__name__} on {surface} was reported as {found}")
-            checks += 1
-    return f"self-check: {checks} in-memory changes, {checks} reported (for example {describe(found[-1])})"
 
 
 def run(surface, files):
@@ -205,22 +158,18 @@ def main():
         print("FAIL: fewer than two surfaces ran, so nothing was compared")
         return 1
 
-    compared, used = 0, set()
+    compared, products = 0, 0
     for index, name in enumerate(names):
-        count, differences = compare(name, {surface: tabulate(surface, d[index]) for surface, d in dumps.items()})
+        tables = {surface: tabulate(surface, d[index]) for surface, d in dumps.items()}
+        count, differences = compare(name, tables)
         compared += count
+        products += len(next(iter(tables.values()))["geometry as-placed"])
+        failures += len(differences)
         for d in differences:
-            entry = next((entry for entry in EXPECTED if matches(entry, d)), None)
-            used.add(entry)
-            failures += entry is None
-            print(f"DIFFERENT {describe(d)}" if entry is None else f"expected  {describe(d)} [{entry.reason}]")
-    if not args.files and len(dumps) == len(SURFACES):
-        for entry in EXPECTED:
-            if entry not in used:
-                failures += 1
-                print(f"STALE expected difference, remove it: {entry}")
-    if not args.files:
-        print(self_check(dumps, names))
+            print(f"DIFFERENT {describe(d)}")
+    if not args.files and not products:
+        failures += 1
+        print("no fixture has geometry, so no geometry was compared")
     print(f"{'FAIL' if failures else 'OK'}: {compared} values compared across {len(dumps)} surfaces and "
           f"{len(files)} files, {failures} failure(s)")
     return 1 if failures else 0

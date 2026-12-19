@@ -9,7 +9,7 @@ python tests/parity/run.py
 
 By default it reads every `.ifc` and `.ifc.txt` file in [`testdata/`](../../testdata).
 Pass file paths to compare other small models instead. It does not build anything,
-so rebuild first or you will test old libraries:
+so rebuild first or you will test old libraries. On Windows, use Git Bash:
 
 ```bash
 zig build -Doptimize=fast             # CLI
@@ -36,18 +36,19 @@ purpose, name it: `--skip dotnet`. The skip is printed. Names are `c`, `python`,
 | Model origin for each geometry run | yes | yes | yes | yes | no |
 
 Geometry means the exported product IDs and, for each product, the triangle count,
-bounding box and absolute volume, all in world metres. Floats agree when
-`|a - b| <= 1e-5 + 1e-6 * max(|a|, |b|)`. Everything else must be equal.
+bounding box and signed volume, all in world metres. Floats agree when
+`|a - b| <= 1e-5 + 1e-7 * max(|a|, |b|)`. Everything else must be equal.
 
 The C ABI has no defaults, because the caller always passes flags. The CLI is read
 through the files it writes: JSON for data and OBJ for geometry. It has no
 coordinate-to-origin option. Its JSON lists only sites, buildings, storeys and
 `IfcElement` types, so a model with other products, such as `IfcSpace`, reports them
-as missing from the CLI. OBJ is Y-up and in file units; the dumper converts it back.
+as missing from the CLI. A solid that belongs to no product is extra in its OBJ. OBJ is Y-up and in file units; the dumper converts it back.
 
 Not compared: other attributes, property sets, materials, normals, editing and
 validation. The fixtures with geometry are box-shaped, in metres and close to the
-origin, so curves, unit conversion and distant coordinates are not covered.
+origin, and none is rotated or mirrored, so those placements, curves, unit conversion
+and distant coordinates are not covered.
 
 ## Differences
 
@@ -57,10 +58,10 @@ Each line names the file, section, entity, field and both values:
 DIFFERENT testdata/column.ifc: products: #20: name: wasm='Column', c='Example column'
 ```
 
-One default differs and is not compared: WASM's `byType()` leaves subtypes out unless
-asked, while the Python and .NET type queries include them. The dumper asks for them.
+Two defaults differ between the bindings, and the test knows about both:
 
-A known disagreement goes in `EXPECTED` in [`run.py`](./run.py) with its reason. It
-is still printed, and an entry that no longer matches fails the run. Every run on the
-default fixtures ends with a self-check: it changes one value in memory at a time and
-fails unless the comparison reports exactly that change.
+- With no geometry options, .NET and WASM move the model to the origin and Python
+  leaves it in place. `DEFAULT_MODE` in [`run.py`](./run.py) records this, and the run
+  fails if a binding stops doing so. World coordinates must agree either way.
+- WASM's `byType()` leaves subtypes out unless asked, while the Python and .NET type
+  queries include them. The dumper asks for them.
