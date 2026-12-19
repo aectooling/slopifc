@@ -305,7 +305,7 @@ pub const Reader = struct {
         if (!std.ascii.eqlIgnoreCase(master, ".UNSPECIFIED.")) return error.Malformed;
         return param orelse cart orelse error.Malformed;
     }
-    fn trimAngle(self: *Reader, e: E, i: usize, master: []const u8, s: t.Segment) Error!f64 {
+    pub fn trimAngle(self: *Reader, e: E, i: usize, master: []const u8, s: t.Segment) Error!f64 {
         const v = try self.trimValue(e, i, master);
         if (v.asRef()) |id| {
             const p = try point(self.file, id);
@@ -324,7 +324,7 @@ pub const Reader = struct {
         if (!std.math.isFinite(result)) return error.Malformed;
         return result;
     }
-    fn trimLine(self: *Reader, e: E, i: usize, master: []const u8, p: V3, v: V3) Error!f64 {
+    pub fn trimLine(self: *Reader, e: E, i: usize, master: []const u8, p: V3, v: V3) Error!f64 {
         const trim = try self.trimValue(e, i, master);
         const n = if (trim.asRef()) |id| blk: {
             const endpoint = try point(self.file, id);

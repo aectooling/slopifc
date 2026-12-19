@@ -24,6 +24,61 @@ fn fixture(comptime extra: []const u8, comptime items: []const u8, comptime plac
     });
 }
 
+test "I-section at maximum fillet radius shares tangent points without dropping the beam" {
+    const mapping = @import("mapping.zig");
+    const source = fixture(
+        "#6=IFCISHAPEPROFILEDEF(.AREA.,$,$,40.,171.,6.,9.5,17.,$,$);\n" ++
+            "#7=IFCEXTRUDEDAREASOLID(#6,$,#1,1000.);\n" ++
+            "#8=IFCISHAPEPROFILEDEF(.AREA.,$,$,40.,39.,6.,9.5,10.,$,$);\n" ++
+            "#9=IFCEXTRUDEDAREASOLID(#8,$,#1,100.);\n" ++
+            "#10=IFCISHAPEPROFILEDEF(.AREA.,$,$,40.,39.,6.,9.5,10.,7.,$);\n" ++
+            "#11=IFCEXTRUDEDAREASOLID(#10,$,#1,100.);",
+        "#7",
+        "$",
+    );
+    var file = try parser.parseBytes(a, source, "max-radius.ifc");
+    defer file.deinit();
+    for ([_]u64{ 7, 9, 11 }, [_]usize{ 56, 58, 102 }) |id, expected| {
+        var issues: diag.Issues = .{};
+        const node = (try mapping.mapExtrudedAreaSolidWithQuality(&file, a, file.byId(id).?, &issues, null)).?;
+        const loop = node.extrude.base_loop;
+        defer a.free(loop);
+        try std.testing.expect(!issues.incomplete());
+        try std.testing.expectEqual(expected, loop.len);
+        for (loop, 0..) |p, i| try std.testing.expect(!std.meta.eql(p, loop[(i + 1) % loop.len]));
+    }
+    var report = diag.Report{ .mode = .strict };
+    var result = try native.buildReported(a, &file, flags, null, &report);
+    defer result.render_storage.deinit(a);
+    try std.testing.expectEqual(@as(u32, 1), result.render.instance_count);
+}
+
+test "sloped or oversized I-section keeps a reported approximation only in best effort" {
+    try expectApproximateISection("0.1,$,0.05");
+    try expectApproximateISection("2.1,$,$");
+}
+
+fn expectApproximateISection(comptime radii_and_slope: []const u8) !void {
+    const source = fixture(
+        "#6=IFCISHAPEPROFILEDEF(.AREA.,$,$,5.,6.,1.,1.," ++ radii_and_slope ++ ");\n#7=IFCEXTRUDEDAREASOLID(#6,$,#1,3.);",
+        "#7",
+        "$",
+    );
+    var file = try parser.parseBytes(a, source, "sloped.ifc");
+    defer file.deinit();
+    var records: [2]diag.Record = undefined;
+    var report = diag.Report{ .records = &records };
+    var result = try native.buildReported(a, &file, flags, null, &report);
+    defer result.render_storage.deinit(a);
+    try std.testing.expectEqual(@as(u32, 1), result.render.instance_count);
+    try std.testing.expectEqual(@as(u64, 1), report.counts.partial_items);
+    try std.testing.expectEqual(@as(usize, 1), report.details().len);
+    try std.testing.expectEqual(diag.Detail.unsupported_profile, records[0].detail);
+    try std.testing.expectEqual(@as(u64, 6), records[0].sub_id);
+    var strict = diag.Report{ .mode = .strict };
+    try std.testing.expectError(error.IncompleteGeometry, native.buildReported(a, &file, flags, null, &strict));
+}
+
 test "reported geometry keeps successful siblings with exact bounded reasons and strict rejects" {
     const source = fixture("#50=IFCBOOLEANRESULT(.UNION.,#3,#51);\n#51=IFCADVANCEDBREP(#999);", "#3,#50,#51,#999", "$");
     var file = try parser.parseBytes(a, source, "diagnostics.ifc");

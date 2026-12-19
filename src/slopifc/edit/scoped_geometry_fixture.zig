@@ -110,3 +110,9 @@ pub const map_rows = [_][]const u8{
     "#302=IFCMAPCONVERSION(#7,#301,334000.,6250000.,12.,0.8,0.6,0.001);",
 };
 pub const live_rows = base_rows ++ map_rows;
+
+/// Wall A's opening is inherited by the selected part.
+pub const aggregate_rows = base_rows ++ [_][]const u8{
+    "#301=IFCBUILDINGELEMENTPART('2O2Fr$t4X7Zf8NOew3FLPx',$,$,$,$,#22,#13,$,$);",
+    "#302=IFCRELAGGREGATES('2O2Fr$t4X7Zf8NOew3FLPy',$,$,$,#23,(#301));",
+};

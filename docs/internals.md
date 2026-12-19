@@ -37,20 +37,33 @@ Things that work today, and things that don't, listed by feature area.
   `analytical` (`IfcSpace`, `IfcSpatialZone` and `IfcExternalSpatialElement`,
   preferring FootPrint representations), `void` (`IfcOpeningElement` debug
   geometry). Comma-separated scopes are supported (`building,void`).
-- **IfcRelVoidsElement and booleans**: compatible full-depth openings are
-  subtracted as profile holes, including when the host profile already has
+- **IfcRelVoidsElement and booleans**. Parts inherit openings through
+  `IfcRelAggregates`, including nested assemblies. Each part uses its own
+  placement to cut the inherited openings. An inherited opening can miss
+  a part entirely. A disjoint opening declared directly on the part still
+  warrants a diagnostic. Compatible full-depth openings
+  are subtracted as profile holes, including when the host profile already has
   voids. Unsupported additional cuts on an already-voided profile retain its
   existing hole-aware mesh in best-effort and unreported preparation, marked
   incomplete with `opening_fallback`; strict preparation rejects that result.
   In best-effort and unreported render preparation, a product whose geometry
   fails a final precision check or its own work limit is excluded; strict
   preparation rejects it.
+  Closed `IfcFacetedBrep` opening bodies can cut a host in its local frame.
+  Orthogonal cutters can share a grid of face coordinates, including for
+  stepped openings. Other supported shells use bounded polyhedral subtraction.
+  Invalid shells and unsupported `IfcAdvancedBrep` openings can leave the
+  product incomplete. Check the geometry report for `opening_fallback`.
   Extruded Boolean cutters support simple planar
   convex and concave profiles. Concave cutters are partitioned into convex
   prisms and subtracted in sequence; plain half-spaces use mesh-plane clipping.
-  Polygonal half-spaces are evaluated as closed solids first. When that refuses,
-  or the host has openings to cut, the mesh is split at the plane and the swept
-  boundary is subtracted from the part inside the half-space.
+  When adjacent polygonal cuts tile the end of a rectangular extrusion,
+  preparation can build the shared end surface directly. Other polygonal
+  half-spaces use closed-solid evaluation or split the mesh at the plane
+  and subtract the swept boundary on the cut side. Composite boundaries
+  accept trimmed lines and conic arcs. On clipped I-sections, the curve
+  quality controls the sampling of web fillets. Unsupported flange slopes
+  can yield an approximate section with an `unsupported_profile` diagnostic.
   Unsupported or invalid Boolean operations report failure rather than restoring
   an uncut operand. Best-effort diagnostics retain other supported items and
   identify incomplete products. Clipped meshes can contain touching closed

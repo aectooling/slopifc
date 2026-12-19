@@ -284,6 +284,22 @@ fn print(buffer: []u8, comptime format: []const u8, args: anytype) ![]const u8 {
     return std.fmt.bufPrint(buffer, format, args);
 }
 
+test "selected part includes its aggregate parent's opening" {
+    const rows = @import("scoped_geometry_fixture.zig").aggregate_rows;
+    var owner = try Owner.open(document("IFC4", &rows));
+    defer owner.deinit();
+    var revision = try Revision.acquire(&owner);
+    defer revision.release();
+    const selected = &[_]u64{301};
+    var expected = try revision.oracle.render(selected, null);
+    defer expected.render_storage.deinit(a);
+    try t.expect(expected.render.geometry_count == 1);
+    try t.expect(expected.render_storage.geometry_index_counts[0] > 36);
+    var live = try revision.prepare(&owner, .{ .selected = selected }, null, 0);
+    defer live.result.render_storage.deinit(a);
+    try expectSameRender(&expected, &live.result);
+}
+
 test "selected and full preparation of edited revisions equal save/reopen" {
     var owner = try Owner.open(document("IFC4", &base_rows));
     defer owner.deinit();

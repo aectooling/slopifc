@@ -634,6 +634,55 @@ pub fn tessellateRevolutionWithQuality(
     return builder.finish();
 }
 
+/// A cut across every generator of an extrusion projects one complete cap
+/// onto the plane. Keep its triangles and the side quads, avoiding extra
+/// slivers where the plane crosses a long side diagonal near the end.
+pub fn clipExtrusionEnd(allocator: std.mem.Allocator, mesh: Mesh, origin: Point3, normal: Vec3) !?Mesh {
+    if (mesh.nv < 6 or mesh.nv % 2 != 0 or mesh.nt != 2 * @as(usize, mesh.nv) - 4) return null;
+    // Require the paired vertices and mirrored caps of tessellateExtrudePolicy.
+    // An earlier general clip will have changed this layout.
+    const cap_indices = 3 * @as(usize, mesh.nv - 4);
+    var i: usize = 0;
+    while (i < cap_indices) : (i += 6) {
+        for (0..3) |k| {
+            const index = mesh.tris[i + k];
+            if (index % 2 != 0 or mesh.tris[i + 5 - k] != index + 1) return null;
+        }
+    }
+    const cut_base = vec.dot(vec.sub(meshPoint(mesh, 0), origin), normal) > 0;
+    var builder = MeshBuilder{ .allocator = allocator };
+    defer builder.deinit();
+    var j: u32 = 0;
+    while (j < mesh.nv) : (j += 2) {
+        const next = (j + 2) % mesh.nv;
+        const side = mesh.tris[cap_indices + 3 * @as(usize, j) ..][0..6];
+        if (!std.mem.eql(u32, side, &.{ j, next, next + 1, j, next + 1, j + 1 }) and
+            !std.mem.eql(u32, side, &.{ j, next + 1, next, j, j + 1, next + 1 })) return null;
+        const a = meshPoint(mesh, j);
+        const b = meshPoint(mesh, j + 1);
+        const da = vec.dot(vec.sub(a, origin), normal);
+        const db = vec.dot(vec.sub(b, origin), normal);
+        if (!std.math.isFinite(da) or !std.math.isFinite(db)) return null;
+        if (cut_base) {
+            if (da < 0 or db >= 0) return null;
+        } else if (db < 0 or da >= 0) return null;
+        const p = vec.add(a, vec.scale(vec.sub(b, a), da / (da - db)));
+        _ = try builder.addVertex(if (cut_base) p else a);
+        _ = try builder.addVertex(if (cut_base) b else p);
+    }
+    i = 0;
+    while (i < mesh.tris.len) : (i += 3) {
+        const t = mesh.tris[i..][0..3];
+        const a = meshPoint(mesh, t[0]);
+        const expected = if (i < cap_indices and (t[0] % 2 == 0) == cut_base)
+            normal
+        else
+            vec.cross(vec.sub(meshPoint(mesh, t[1]), a), vec.sub(meshPoint(mesh, t[2]), a));
+        try builder.addTriangleChecked(t[0], t[1], t[2], expected);
+    }
+    return try builder.finish();
+}
+
 /// Clip mesh by plane; cap boundary so output stays closed.
 pub fn clipMeshByPlane(
     allocator: std.mem.Allocator,
