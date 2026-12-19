@@ -531,7 +531,7 @@ fn appendPolyline(file: *File, line: Entity, reverse: bool, outline: *std.ArrayL
     }
 }
 
-noinline fn boundary(a: A, file: *File, curve: Entity, clipping: bool) ![]V {
+noinline fn straightBoundary(a: A, file: *File, curve: Entity) ![]V {
     var outline: std.ArrayList([2]f64) = .empty;
     if (mapping.sameType(curve.type_name, "IFCCOMPOSITECURVE")) {
         const segments = curve.listAt(0) orelse return error.InvalidBoolean;
@@ -550,7 +550,7 @@ noinline fn boundary(a: A, file: *File, curve: Entity, clipping: bool) ![]V {
     if (ring.len < 4 or !std.meta.eql(ring[0], ring[ring.len - 1])) return error.InvalidBoolean;
     const unique = ring[0 .. ring.len - 1];
     var work: usize = @import("bridge_holes.zig").max_work;
-    if (clipping) try @import("bridge_holes.zig").validateSimple(1e-12, unique, false, &work) else _ = @call(.never_inline, geom.convex.weakConvexWinding, .{unique}) orelse return error.UnsupportedBooleanOperand;
+    try @import("bridge_holes.zig").validateSimple(1e-12, unique, false, &work);
     const pts = try @call(.never_inline, A.alloc, .{ a, V, unique.len });
     for (unique, pts) |xy, *pt| pt.* = .{ xy[0], xy[1], 0 };
     return pts;
@@ -586,7 +586,7 @@ pub noinline fn tiledRoof(allocator: A, scratch: A, file: *File, base: Entity, c
         if (!mapping.sameType(sense, ".T.") and !mapping.sameType(sense, ".F.")) return null;
         const normal = scale(axisZ(&plane), if (mapping.sameType(sense, ".T.")) 1 else -1);
         if (normal[2] >= -1e-9 or @abs(axisZ(&frame)[2]) != 1) return null;
-        const bottom = try boundary(a, file, try refAt(file, cut, 3), true);
+        const bottom = try straightBoundary(a, file, try refAt(file, cut, 3));
         const top = try a.alloc(V, bottom.len);
         for (bottom, top) |*pt, *q| {
             pt.* = frame.transformPoint(pt.*);
@@ -632,7 +632,7 @@ pub fn horizontalPocket(a: A, file: *File, item: Entity) ![]V {
     const plane = try placement3(file, surface, 0);
     const frame = try placement3(file, item, 2);
     if (axisZ(&plane)[2] != 1 or @abs(axisZ(&frame)[2]) != 1) return error.InvalidBoolean;
-    const base = try boundary(a, file, try refAt(file, item, 3), true);
+    const base = try straightBoundary(a, file, try refAt(file, item, 3));
     for (base) |*pt| {
         pt.* = frame.transformPoint(pt.*);
         pt[2] = axisOrigin(&plane)[2];
@@ -657,7 +657,7 @@ pub noinline fn subtractBounded(allocator: A, scratch: A, file: *File, item: Ent
     const axis = axisZ(&frame);
     const nz = dot(normal, axis);
     if (@abs(nz) < 1e-10) return error.UnsupportedBooleanOperand;
-    const base = try boundary(a, file, try refAt(file, item, 3), true);
+    const base = try straightBoundary(a, file, try refAt(file, item, 3));
     for (base) |*pt| {
         pt[2] = dot(normal, sub(origin, frame.transformPoint(pt.*))) / nz;
         pt.* = frame.transformPoint(pt.*);
@@ -681,7 +681,7 @@ pub noinline fn subtractBounded(allocator: A, scratch: A, file: *File, item: Ent
     return error.BooleanOperationFailed;
 }
 
-pub noinline fn halfSpace(a: A, file: *File, item: Entity, left: PolySolid, clipping: bool) !PolySolid {
+pub noinline fn halfSpace(a: A, file: *File, item: Entity, left: PolySolid, issues: ?*geom.diagnostic.Issues, quality: ?geom.quality_options.Resolved) !PolySolid {
     @branchHint(.cold);
     const surface = try refAt(file, item, 0);
     if (!mapping.sameType(surface.type_name, "IFCPLANE")) return error.UnsupportedBooleanOperand;
@@ -691,8 +691,11 @@ pub noinline fn halfSpace(a: A, file: *File, item: Entity, left: PolySolid, clip
     if (!agreement and !mapping.sameType(flag, ".F.")) return error.InvalidBoolean;
     const plane_origin = axisOrigin(&surface_frame);
     const plane_normal = scale(axisZ(&surface_frame), if (agreement) 1 else -1);
-    const bounded = mapping.sameType(item.type_name, "IFCPOLYGONALBOUNDEDHALFSPACE");
-    const frame = if (bounded) try placement3(file, item, 2) else surface_frame;
+    const boundary = if (mapping.sameType(item.type_name, "IFCPOLYGONALBOUNDEDHALFSPACE"))
+        mapping.mapHalfSpaceBoundary(file, a, item, issues, quality) catch |err| return if (err == error.MalformedGeometry) error.InvalidBoolean else err
+    else
+        null;
+    const frame = if (boundary) |b| b.frame else surface_frame;
     const center = axisOrigin(&frame);
     const axis = axisZ(&frame);
     const nz = dot(plane_normal, axis);
@@ -702,9 +705,11 @@ pub noinline fn halfSpace(a: A, file: *File, item: Entity, left: PolySolid, clip
     var extent: f64 = 0;
     for (left.verts) |p| extent = @max(extent, length(sub(p, center)));
     extent += @max(1.0, extent * 1e-6);
-    const base = if (bounded) pts: {
-        const curve = try refAt(file, item, 3);
-        break :pts try boundary(a, file, curve, clipping);
+    const base = if (boundary) |b| pts: {
+        _ = geom.mesh_ops.requireSimpleLoop(b.points) catch |err| return if (err == error.MeshTooLarge) error.UnsupportedBooleanOperand else err;
+        const pts = try @call(.never_inline, A.alloc, .{ a, V, b.points.len });
+        for (b.points, pts) |xy, *p| p.* = .{ xy[0], xy[1], 0 };
+        break :pts pts;
     } else try a.dupe(V, &.{ .{ -extent, -extent, 0 }, .{ extent, -extent, 0 }, .{ extent, extent, 0 }, .{ -extent, extent, 0 } });
 
     if (left.tris.len == 0) return empty;
@@ -806,7 +811,7 @@ const PolyTree = struct {
             tree.culprit = r.id;
             const rhs = if (geom.mapping.sameType(r.type_name, "IFCPOLYGONALBOUNDEDHALFSPACE") or geom.mapping.sameType(r.type_name, "IFCHALFSPACESOLID")) hs: {
                 if (op == .join) return error.UnsupportedBooleanOperand;
-                const cutter = halfSpace(tree.a, tree.file, r, lhs, item.isType("IFCBOOLEANCLIPPINGRESULT")) catch |err| {
+                const cutter = halfSpace(tree.a, tree.file, r, lhs, tree.issues, tree.quality) catch |err| {
                     try geom.errors_mod.propagateResource(err);
                     return if (err == error.InvalidBoolean) error.InvalidBoolean else error.UnsupportedBooleanOperand;
                 };
