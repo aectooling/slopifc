@@ -4,6 +4,8 @@ const std = @import("std");
 
 test {
     const modules = .{
+        @import("geom/render_rounding.zig"),
+        @import("geom/render_matrix.zig"),
         @import("geom/tapered_extrude.zig"),
         @import("geom/csg_primitives.zig"),
         @import("geom/poly_csg.zig"),

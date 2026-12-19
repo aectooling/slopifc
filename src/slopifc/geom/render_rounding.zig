@@ -422,6 +422,7 @@ fn rowEstimate(row: [4]f32, bounds: [6]f32, comptime need_error: bool) ?(if (nee
     var positive: f64 = @max(high, 0);
     var negative: f64 = @max(-low, 0);
     var input_loss: f64 = if (@abs(@as(f64, row[3])) < minimum_normal) @abs(@as(f64, row[3])) else 0;
+    var linear_magnitude: f64 = 0;
     var active_terms: usize = @intFromBool(row[3] != 0);
     for (0..3) |axis| {
         const coefficient: f64 = row[axis];
@@ -443,7 +444,9 @@ fn rowEstimate(row: [4]f32, bounds: [6]f32, comptime need_error: bool) ?(if (nee
         }
         low = std.math.nextAfter(f64, low + term_low, -infinity);
         high = std.math.nextAfter(f64, high + term_high, infinity);
-        magnitude = std.math.nextAfter(f64, magnitude + @max(@abs(term_low), @abs(term_high)), infinity);
+        const extent = @max(@abs(term_low), @abs(term_high));
+        if (need_error) linear_magnitude = std.math.nextAfter(f64, linear_magnitude + extent, infinity);
+        magnitude = std.math.nextAfter(f64, magnitude + extent, infinity);
         positive = std.math.nextAfter(f64, positive + @max(0, term_high), infinity);
         negative = std.math.nextAfter(f64, negative + @max(0, -term_low), infinity);
     }
@@ -464,7 +467,16 @@ fn rowEstimate(row: [4]f32, bounds: [6]f32, comptime need_error: bool) ?(if (nee
     const ku = @as(f64, @floatFromInt(active_terms)) * u;
     const gamma = std.math.nextAfter(f64, ku / (1 - ku), infinity);
     const roundoff = std.math.nextAfter(f64, std.math.nextAfter(f64, gamma * magnitude, infinity) + 8 * minimum_normal, infinity);
-    return std.math.nextAfter(f64, input_loss + roundoff, infinity);
+    // Translation is already f32. Only the linear terms incur product
+    // rounding. Any association has at most k-1 nontrivial additions
+    // (including fused ones). Bound each by half a bin at the largest
+    // possible partial sum, padded for all preceding operations. Keep
+    // the input DAZ allowance separate and cover intermediate flushes.
+    const peak = magnitude * (1 + 8 * u) + 16 * minimum_normal;
+    const additions: f64 = @floatFromInt(active_terms -| 1);
+    const add_error = additions * 0.5 * @import("render_tolerance.zig").step(peak);
+    const split = (add_error + u * linear_magnitude) * (1 + 8 * std.math.floatEps(f64)) + 16 * minimum_normal;
+    return std.math.nextAfter(f64, input_loss + @min(roundoff, split), infinity);
 }
 
 // Product hull shared by singleton row evaluation and the AABB cold path.
@@ -634,6 +646,8 @@ fn operationOracle(row: [4]f32, point: [3]f32, radius: f64) !void {
 
 test "uniform error encloses independent orders FMA DAZ and intermediate FTZ" {
     const cases = [_]struct { row: [4]f32, box: [6]f32, interior: [3]f32 }{
+        .{ .row = .{ 0.9659258, -0.25881904, 0, 844 }, .box = .{ -1, -1, 0, 1, 1, 0 }, .interior = .{ 0.37, -0.19, 0 } },
+        .{ .row = .{ 0.75, -0.25, 0.5, 1023.5 }, .box = .{ -1, -1, -1, 1, 1, 1 }, .interior = .{ 0.5, -0.5, 0.0001 } },
         .{ .row = .{ 1.25, -0.5, 0.25, 2 }, .box = .{ -4, -2, -3, 4, 5, 6 }, .interior = .{ 1.25, -0.75, 2 } },
         .{ .row = .{ 0x1p100, 0.5, 0, 0 }, .box = .{ 0x1p-130, 0, 0, 0x1p-129, 2, 0 }, .interior = .{ 0x1.8p-130, 1, 0 } },
         .{ .row = .{ 0x1p-130, 0.5, 0, 0 }, .box = .{ 0x1p100, 0, 0, 0x1p101, 2, 0 }, .interior = .{ 0x1.8p100, 1, 0 } },
@@ -650,8 +664,9 @@ test "uniform error encloses independent orders FMA DAZ and intermediate FTZ" {
         try operationOracle(case.row, case.box[3..6].*, radius);
         try operationOracle(case.row, case.interior, radius);
     }
+    try std.testing.expect(rowError(cases[0].row, cases[0].box).? < 0.0001);
     // The two endpoint additions are exact; the interior midpoint is not.
-    try std.testing.expect(rowError(cases[4].row, cases[4].box).? >= 0x1p-24);
+    try std.testing.expect(rowError(cases[6].row, cases[6].box).? >= 0x1p-24);
     // A box crossing zero must not charge its normal endpoints as DAZ loss.
     try std.testing.expect(rowError(.{ 1, 0.5, 0, 0 }, .{ -100, -100, 0, 100, 100, 0 }).? < 1e-3);
     try std.testing.expectEqual(@as(f64, 0x1p-140), rowError(.{ 0, 0, 0, 0x1p-140 }, .{ -100, -100, -100, 100, 100, 100 }).?);

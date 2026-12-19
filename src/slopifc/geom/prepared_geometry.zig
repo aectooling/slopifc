@@ -1432,7 +1432,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             return null;
         }
 
-        const Proof = enum { pending, ordered, passed };
+        const Proof = union(enum) { pending, ordered, passed, loss: Loss };
 
         fn parallelFinal(data: anytype, instances: []const TempInstance, markers: *const SourceMarkers, count: usize) ?[]Proof {
             if (instances.len < 64) return null;
@@ -1466,9 +1466,14 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                                 var detail: geom.diagnostics.Detail = .precision_loss;
                                 losses.clearRetainingCapacity();
                                 const failure = checkFinal(self.input, self.items[i], i, null, &losses, &detail) catch continue;
-                                // Replay exceptional cases in order, including loss
-                                // aggregation across different items of a product.
-                                if (failure == null and losses.count() == 0) self.results[i] = .passed;
+                                // Each proof starts with an empty loss map. Preserve the
+                                // first contribution without sharing mutable product state.
+                                if (failure == null) {
+                                    self.results[i] = if (losses.get(self.items[i].entity_index)) |entry|
+                                        .{ .loss = entry.loss }
+                                    else
+                                        .passed;
+                                }
                             }
                         }
                     }
@@ -2416,7 +2421,19 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 // Already excluded: its marker is consumed in order, but its
                 // remaining checks cannot publish anything.
                 if (excluded.contains(instance.entity_index)) continue;
-                if (proofs) |results| if (results[index] == .passed) continue;
+                if (proofs) |results| switch (results[index]) {
+                    .passed => continue,
+                    .loss => |loss| {
+                        // Open-support recovery can reclassify prior losses. Replay
+                        // when this product already has a contribution in order.
+                        const entry = try render_losses.getOrPut(abi_allocator, instance.entity_index);
+                        if (!entry.found_existing) {
+                            entry.value_ptr.* = .{ .loss = loss, .location = instance.location };
+                            continue;
+                        }
+                    },
+                    .ordered, .pending => {},
+                };
                 if (try checkFinal(&validation, instance, index, marker, &render_losses, &failure_detail)) |failure| {
                     const err = failure.reason;
                     if (!exclude_failed_products or (err != error.IncompleteGeometry and err != error.GeometryTooLarge)) return sourceFailure(report, err);
