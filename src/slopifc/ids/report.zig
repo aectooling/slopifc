@@ -1,6 +1,6 @@
 const std = @import("std");
 
-pub const Status = enum { pass, fail, indeterminate, unsupported_pattern, skipped };
+pub const Status = enum { pass, fail, indeterminate, unsupported_pattern };
 pub const Summary = struct {
     specId: []const u8,
     name: []const u8,
@@ -36,7 +36,6 @@ pub fn Report(comptime support: type) type {
             @branchHint(.cold);
             var verdict: Status = .pass;
             for (self.specs[0..self.count]) |*s| {
-                if (s.status == .skipped) continue;
                 if (stop != null) s.status = .indeterminate else if (s.status != .unsupported_pattern and (s.applicableCount < s.minOccurs or s.applicableCount > s.maxOccurs or s.failedCount != 0)) s.status = .fail;
                 if (s.status == .fail) verdict = .fail else if (s.status != .pass and verdict == .pass) verdict = .indeterminate;
             }

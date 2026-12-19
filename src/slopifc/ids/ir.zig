@@ -1,7 +1,7 @@
 //! IDS1 wire layout (all integers little endian). Header: magic, version,
 //! string pool byte length, matcher/state/facet/spec record counts. Sections
 //! follow contiguously; strings have a u32 byte count followed by UTF-8.
-//! Matchers are conjunctive runs (consecutive enum entries form one choice).
+//! Matchers are conjunctive runs. Enumerations form one choice, patterns another.
 const std = @import("std");
 const nfa = @import("nfa.zig");
 pub const Matcher = [4]u32; // op, string offset or state index, state count, more

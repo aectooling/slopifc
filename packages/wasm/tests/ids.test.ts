@@ -16,6 +16,10 @@ it.each(['IFC2X3', 'IFC4', 'IFC4X3_ADD2'])('evaluates all six facets on %s', asy
     const report = await session.runIds(xml)
     expect(report.verdict).toEqual('pass')
     expect(await session.runIds(compileIds(xml))).toEqual(report)
+    const alternate = xml
+      .replace('IFC2X3 IFC4 IFC4X3_ADD2', schema === 'IFC4' ? 'IFC2X3' : 'IFC4')
+      .replace('<xs:pattern', '<xs:pattern value="Door.*"/><xs:pattern')
+    expect((await session.runIds(alternate)).specifications[0]?.status).toBe('pass')
     for (const [actual, expected] of [['A12', 'B12'], ['Test', 'Other']] as const) {
       const result = await session.runIds(xml.replace(actual, expected))
       expect(result.failures).toMatchObject([{ facetKind: 'classification', expected, actual }])
@@ -90,6 +94,11 @@ it.each(['IFC2X3', 'IFC4', 'IFC4X3_ADD2'])('evaluates all six facets on %s', asy
   }
 })
 it('rejects DTDs before evaluation', () => expect(() => compileIds('<!DOCTYPE ids>' + xml)).toThrow())
+it('rejects decimal literals on integer properties before evaluating cardinality', () => {
+  const integer = xml.replace('IFCLENGTHMEASURE', 'IFCINTEGER').replace('<property ', '<property cardinality="prohibited" ')
+  expect(() => compileIds(integer.replace('3.2', '42.0'))).toThrow()
+  expect(() => compileIds(integer.replace('3.2', '+42'))).not.toThrow()
+})
 it('evaluates IDS through the packaged worker', () => {
   execFileSync('bun', [fileURLToPath(new URL('./fixtures/ids-worker.mjs', import.meta.url))])
 })

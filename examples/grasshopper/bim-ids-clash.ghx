@@ -3577,7 +3577,7 @@ Base Z is relative to the storey: -0.25 puts the slab under the walls.</item>
                     </chunk>
                     <chunk name="param_output" index="0">
                       <items count="6">
-                        <item name="Description" type_name="gh_string" type_code="10">True when every specification passed (or was skipped for another IFC version) and the check ran to the end.</item>
+                        <item name="Description" type_name="gh_string" type_code="10">True when every specification passed and the check ran to the end.</item>
                         <item name="InstanceGuid" type_name="gh_guid" type_code="9">718cccaa-1c76-4460-90d1-888e9b9d7908</item>
                         <item name="Name" type_name="gh_string" type_code="10">Passed</item>
                         <item name="NickName" type_name="gh_string" type_code="10">Passed</item>

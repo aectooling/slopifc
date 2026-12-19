@@ -28,7 +28,7 @@ public sealed class IdsCheckComponent : AsyncComponent<IdsOutcome>
 
     protected override void RegisterOutputParams(GH_OutputParamManager p)
     {
-        p.AddBooleanParameter("Passed", "Passed", "True when every specification passed (or was skipped for another IFC version) and the check ran to the end.", GH_ParamAccess.item);
+        p.AddBooleanParameter("Passed", "Passed", "True when every specification passed and the check ran to the end.", GH_ParamAccess.item);
         p.AddTextParameter("Specs", "Specs", "One line per specification: id, name, status and counts.", GH_ParamAccess.list);
         p.AddBooleanParameter("Spec passed", "Spec passed", "Per specification, aligned with Specs.", GH_ParamAccess.list);
         p.AddParameter(new ElementParameter(), "Failed", "Failed", "The elements that failed each specification, one branch per specification {index}. Wire to IFC Preview, Geometry or Set Property.", GH_ParamAccess.tree);

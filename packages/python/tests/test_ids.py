@@ -25,6 +25,129 @@ def test_ids(schema):
             assert model.run_ids(XML, **{name: 0})["stop"] == name
 
 
+def test_ids_version_is_metadata():
+    xml = XML.replace("IFC2X3 IFC4 IFC4X3_ADD2", "IFC2X3")
+    with slopifc.open_for_edit_bytes((DATA / "IFC4.ifc.txt").read_bytes()) as model:
+        assert model.run_ids(xml)["specifications"][0]["status"] == "pass"
+        assert model.run_ids(xml.replace("Concrete", "Timber"))["verdict"] == "fail"
+
+
+def test_ids_pattern_alternatives_are_independent_of_other_restrictions():
+    def restriction(first, second, length=7, choice="Wall 01"):
+        return XML.replace(
+            '<xs:pattern value="Wall [0-9]{2}"/>',
+            f'<xs:enumeration value="{choice}"/><xs:pattern value="{first}"/>'
+            f'<xs:length value="{length}"/><xs:pattern value="{second}"/>',
+        )
+
+    with slopifc.open_for_edit_bytes((DATA / "IFC4.ifc.txt").read_bytes()) as model:
+        for first, second, verdict in [
+            ("Wall.*", "Door [0-9]+", "pass"),
+            ("Door.*", "Wall [0-9]+", "pass"),
+            ("Door.*", "Panel [0-9]+", "fail"),
+        ]:
+            assert model.run_ids(restriction(first, second))["verdict"] == verdict
+        assert (
+            model.run_ids(restriction("Wall.*", ".*01", length=6))["verdict"] == "fail"
+        )
+        assert (
+            model.run_ids(restriction("Wall.*", ".*01", choice="Roof"))["verdict"]
+            == "fail"
+        )
+
+
+def test_ids_skips_expensive_patterns_once_their_group_is_decided():
+    pattern = '<xs:pattern value="Wall [0-9]{2}"/>'
+    with slopifc.open_for_edit_bytes((DATA / "IFC4.ifc.txt").read_bytes()) as model:
+        for first, verdict in [
+            ('<xs:enumeration value="Roof"/>', "fail"),
+            ('<xs:pattern value="Wall.*"/>', "pass"),
+            ('<xs:pattern value="Wall.*"/><xs:length value="6"/>', "fail"),
+        ]:
+            xml = XML.replace(pattern, first + pattern * 100)
+            assert model.run_ids(xml, work_budget=5000)["verdict"] == verdict
+
+
+@pytest.mark.parametrize(
+    "actual,expected,verdict",
+    [
+        ("0.999998", "1.", "pass"),
+        ("1.000002", "1.", "pass"),
+        ("1.0000021", "1.", "fail"),
+        ("-0.0000009000001", "0.0000001", "pass"),
+        ("-1000001.000001", "-1000000.", "pass"),
+        ("-1000001.0000015", "-1000000.", "fail"),
+    ],
+)
+def test_ids_real_tolerance(actual, expected, verdict):
+    source = (
+        (DATA / "IFC4.ifc.txt")
+        .read_text()
+        .replace("IFCLENGTHMEASURE(3200.)", f"IFCREAL({actual})")
+    )
+    xml = XML.replace("IFCLENGTHMEASURE", "IFCREAL").replace("3.2", expected)
+    with slopifc.open_for_edit_bytes(source.encode()) as model:
+        assert model.run_ids(xml)["verdict"] == verdict
+
+
+def test_ids_integer_values_require_integer_literals():
+    source = (
+        (DATA / "IFC4.ifc.txt")
+        .read_text()
+        .replace("IFCLENGTHMEASURE(3200.)", "IFCINTEGER(42)")
+    )
+    xml = XML.replace("IFCLENGTHMEASURE", "IFCINTEGER")
+    with slopifc.open_for_edit_bytes(source.encode()) as model:
+        assert model.run_ids(xml.replace("3.2", "42"))["verdict"] == "pass"
+    for invalid in ("42.", "42.0", "42e0", "4_2"):
+        with pytest.raises(ValueError, match="integer literal"):
+            compile_ids(xml.replace("3.2", invalid))
+    for variant in (
+        xml.replace("<property ", '<property cardinality="prohibited" '),
+        xml.replace("IFCWALL", "IFCWINDOW").replace('minOccurs="1"', 'minOccurs="0"'),
+        xml.replace(
+            "<simpleValue>3.2</simpleValue>",
+            '<xs:restriction base="xs:integer"><xs:enumeration value="42"/>'
+            '<xs:enumeration value="42.0"/></xs:restriction>',
+        ),
+    ):
+        with pytest.raises(ValueError, match="integer literal"):
+            compile_ids(variant)
+    malformed = source.replace("IFCINTEGER(42)", "IFCINTEGER(42.0)")
+    with slopifc.open_for_edit_bytes(malformed.encode()) as model:
+        assert model.run_ids(xml.replace("3.2", "42"))["verdict"] == "fail"
+
+
+def test_ids_integer_attribute_and_integer_token_in_real_measure():
+    source = (
+        (DATA / "IFC4.ifc.txt")
+        .read_text()
+        .replace("IFCLENGTHMEASURE(3200.)", "IFCLENGTHMEASURE(3200)")
+    )
+    source = source.replace(
+        "ENDSEC;\nEND-ISO",
+        "#16=IFCSTAIRFLIGHT('000000000000000000000G',$,$,$,$,$,$,$,42,$,$,$,$);\n"
+        "ENDSEC;\nEND-ISO",
+    )
+    xml = XML.split("<requirements>")[0].replace("IFCWALL", "IFCSTAIRFLIGHT") + (
+        "<requirements><attribute><name><simpleValue>NumberOfRisers</simpleValue></name>"
+        "<value><simpleValue>42</simpleValue></value></attribute></requirements>"
+        "</specification></specifications></ids>"
+    )
+    with slopifc.open_for_edit_bytes(source.encode()) as model:
+        assert model.run_ids(XML)["verdict"] == "pass"
+        assert model.run_ids(xml)["verdict"] == "pass"
+        invalid = xml.replace(">42<", ">42.0<")
+        assert model.run_ids(invalid)["verdict"] == "fail"
+        prohibited = invalid.replace(
+            "<attribute>", '<attribute cardinality="prohibited">'
+        )
+        assert model.run_ids(prohibited)["verdict"] == "fail"
+    with slopifc.open_for_edit_bytes((DATA / "IFC4.ifc.txt").read_bytes()) as empty:
+        optional = invalid.replace('minOccurs="1"', 'minOccurs="0"')
+        assert empty.run_ids(optional)["verdict"] == "fail"
+
+
 @pytest.mark.parametrize("schema", SCHEMAS)
 def test_classification_failure_reports_the_failed_field_on_shared_types(schema):
     source = (DATA / (schema + ".ifc.txt")).read_text()
@@ -60,7 +183,7 @@ def test_ifctester_matrix(schema, tmp_path):
             path = tmp_path / "wall.ids"
             path.write_text(variant)
             reference = ids.open(str(path))
-            reference.validate(oracle_model, should_filter_version=True)
+            reference.validate(oracle_model, should_filter_version=False)
             actual = model.run_ids(variant)
             assert actual["verdict"] == (
                 "pass" if reference.specifications[0].status else "fail"
@@ -89,7 +212,7 @@ def test_quantity_units_and_occurrence_override(schema, tmp_path):
             path = tmp_path / "quantity.ids"
             path.write_text(xml)
             oracle = ids.open(str(path))
-            oracle.validate(reference, should_filter_version=True)
+            oracle.validate(reference, should_filter_version=False)
             assert ("pass" if oracle.specifications[0].status else "fail") == verdict
             assert model.run_ids(xml)["verdict"] == verdict
 
