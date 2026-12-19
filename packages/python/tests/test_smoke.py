@@ -216,6 +216,42 @@ def test_implicit_instancing_preserves_source_items_and_batches(copy, workers):
     assert not g.instances.representation_item_ids.flags.writeable
 
 
+def test_adaptive_sampling_tracks_radius_in_parallel_snapshots():
+    np = pytest.importorskip("numpy")
+    data = COLUMN.read_text().replace("IFCRECTANGLEPROFILEDEF(.AREA.,$,#14,0.4,0.4)",
+                                      "IFCCIRCLEPROFILEDEF(.AREA.,$,#14,0.05)")
+    data = data[:data.rindex("ENDSEC;")] + """
+#21=IFCCIRCLEPROFILEDEF(.AREA.,$,#14,2.);
+#22=IFCEXTRUDEDAREASOLID(#21,#7,#16,3.);
+#23=IFCSHAPEREPRESENTATION(#8,'Body','SweptSolid',(#22));
+#24=IFCPRODUCTDEFINITIONSHAPE($,$,(#23));
+#25=IFCCOLUMN('C2',#5,'Large',$,$,#12,#24,$);
+ENDSEC;
+END-ISO-10303-21;
+"""
+    quality = slopifc.CurveQuality.adaptive()
+    options = slopifc.GeometryOptions(curve_quality=quality)
+    with slopifc.open_bytes(data.encode()) as f:
+        legacy = f.prepare_geometry()
+        serial = f.prepare_geometry(options)
+        parallel = f.prepare_geometry(options, workers=2, implicit_instancing=True)
+        again = f.prepare_geometry()
+    for g in (legacy, serial, parallel, again):
+        assert len(g.instances) == 2
+    for i, radius in enumerate((0.05, 2.0)):
+        mesh = parallel.instance_mesh(i)
+        np.testing.assert_array_equal(mesh.vertices, serial.instance_mesh(i).vertices)
+        np.testing.assert_array_equal(mesh.triangles, serial.instance_mesh(i).triangles)
+        np.testing.assert_array_equal(legacy.instance_mesh(i).vertices, again.instance_mesh(i).vertices)
+        points = mesh.vertices[mesh.vertices[:, 2] == 0, :2]
+        angles = np.unique(np.arctan2(points[:, 1], points[:, 0]))
+        step = np.diff(np.r_[angles, angles[0] + 2 * np.pi]).max()
+        assert step <= quality.max_angle_radians + 1e-6
+        assert radius * (1 - np.cos(step / 2)) <= quality.chord_error_metres + 1e-7
+    assert len(serial.instance_mesh(0).triangles) < len(legacy.instance_mesh(0).triangles)
+    assert len(serial.instance_mesh(1).triangles) > len(legacy.instance_mesh(1).triangles)
+
+
 def test_site_surface_and_mapped_hollow_beam():
     np = pytest.importorskip("numpy")
     data = COLUMN.read_text().replace("IFC2X3", "IFC4").split("#13=")[0]

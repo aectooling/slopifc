@@ -190,3 +190,18 @@ Set `SLOPIFC_BASELINE_PACKAGE` to a second source package directory containing
 support the worker and instancing options. This runs one and eight workers
 with instancing off and on, checking both builds against the baseline's
 serial output before timing. Parsing and fingerprinting are outside the timer.
+
+## Adaptive curve sampling
+
+```powershell
+uv run --no-project --python 3.12 --with numpy python bench/python/adaptive_geometry.py $samples 7
+```
+
+Compare legacy sampling and `CurveQuality.adaptive()` with one and eight
+workers. Each model is opened once. The benchmark includes analytical and
+void products, enables opening subtraction and leaves implicit instancing
+off. It verifies source occurrences, transforms and materials across
+sampling policies and exact mesh equality between worker counts within
+each policy. It warms each case once, rotates timed calls and reports
+medians. Triangle counts include each occurrence. Bytes count returned
+vertex and index buffers once per upload.

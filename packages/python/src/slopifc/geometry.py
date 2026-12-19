@@ -88,6 +88,11 @@ class CurveQuality:
     max_angle_radians: float = 0.1
     max_segments: int = 4096
 
+    @classmethod
+    def adaptive(cls) -> "CurveQuality":
+        """Interactive sampling with 0.5 mm chord error and a 0.35 radian angle limit."""
+        return cls(chord_error_metres=0.0005, max_angle_radians=0.35)
+
     def _native(self):
         for name in ("chord_error_metres", "max_angle_radians"):
             value = getattr(self, name)
@@ -355,6 +360,12 @@ def _configure(lib) -> None:
             ctypes.POINTER(ctypes.c_void_p),
         ]
         lib.slopifc_python_geometry_prepare.restype = ctypes.c_uint32
+    if hasattr(lib, "slopifc_python_geometry_prepare_quality"):
+        lib.slopifc_python_geometry_prepare_quality.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.POINTER(_CurveQuality), ctypes.POINTER(ctypes.c_void_p),
+        ]
+        lib.slopifc_python_geometry_prepare_quality.restype = ctypes.c_uint32
     if hasattr(lib, "slopifc_geometry_prepare_selected"):
         lib.slopifc_geometry_prepare_selected.argtypes = [
             ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint64),
@@ -430,9 +441,9 @@ def prepare_geometry(model: File, options: GeometryOptions | None = None, *, cop
     if not isinstance(implicit_instancing, bool):
         raise TypeError("implicit_instancing must be bool")
     optimized = workers > 1 or implicit_instancing
-    if optimized and (options.diagnostics != "off" or options.curve_quality is not None
+    if optimized and (options.diagnostics != "off"
                       or options.express_ids is not None or options.entity_types is not None):
-        raise ValueError("workers and implicit instancing require full snapshots with default curve sampling and diagnostics off")
+        raise ValueError("workers and implicit instancing require full snapshots with diagnostics off")
     quality = None if options.curve_quality is None else options.curve_quality._native()
     snapshot_owner = _NativeOwner(_OWNED_GEOMETRY_SNAPSHOT)
     report_owner = _NativeOwner(_OWNED_GEOMETRY_REPORT)
@@ -447,7 +458,13 @@ def prepare_geometry(model: File, options: GeometryOptions | None = None, *, cop
                 raise ValueError("IFC file is closed")
             _configure(_lib)
             selected = _selected_ids(model, options)
-            if optimized:
+            if optimized and quality is not None:
+                call = getattr(_lib, "slopifc_python_geometry_prepare_quality", None)
+                if call is None:
+                    raise RuntimeError("native library does not support parallel or instanced curve sampling")
+                status = call(model._handle, flags, int(workers), implicit_instancing,
+                              ctypes.byref(quality), ctypes.byref(handle))
+            elif optimized:
                 status = _lib.slopifc_python_geometry_prepare(
                     model._handle, flags, int(workers), implicit_instancing, ctypes.byref(handle))
             elif options.diagnostics != "off" or quality is not None:

@@ -1048,6 +1048,10 @@ pub export fn slopifc_geometry_prepare(
 
 /// Python full snapshots only. Restore options even on failed preparation.
 pub export fn slopifc_python_geometry_prepare(file: ?*IfcFile, flags: u32, workers: u32, instance: u32, out: ?*?*native_geometry.Result) u32 {
+    return slopifc_python_geometry_prepare_quality(file, flags, workers, instance, null, out);
+}
+
+pub export fn slopifc_python_geometry_prepare_quality(file: ?*IfcFile, flags: u32, workers: u32, instance: u32, quality: ?*align(1) const curve_quality_abi.Options, out: ?*?*native_geometry.Result) u32 {
     const prep = @import("geom/prepared_geometry.zig");
     if (workers == 0 or workers > 32 or instance > 1) {
         if (out) |o| o.* = null;
@@ -1060,6 +1064,12 @@ pub export fn slopifc_python_geometry_prepare(file: ?*IfcFile, flags: u32, worke
     prep.python_instancing = instance != 0;
     defer prep.python_workers = previous;
     defer prep.python_instancing = was_instanced;
+    if (quality != null) {
+        // Decode once before starting workers. Each snapshot owns its sampling
+        // policy and caches. Diagnostics are off, so no report is allocated.
+        var report: ?*geometry_report.Owned = null;
+        return slopifc_geometry_prepare_quality(file, flags, 0, 0, 0, null, 0, quality, out, &report);
+    }
     return prepareGeometry(file, flags, null, out);
 }
 

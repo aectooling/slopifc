@@ -109,7 +109,7 @@ source_items = geometry.instances.representation_item_ids
 
 Both controls are optional and independent. The defaults are one worker and
 no implicit instancing. They apply to full snapshots with diagnostics off
-and default curve sampling. Selections, custom sampling, reports and batch
+and support both legacy and adaptive curve sampling. Selections, reports and batch
 iteration use the original preparation API.
 
 With 2–32 workers, native threads tessellate products concurrently. Final precision
@@ -140,9 +140,17 @@ best-effort report), and `diagnostics="strict"` raises. This controls curve samp
 cleanup and float32 conversion. Omit quality to keep legacy sampling. See the
 [shared quality contract](../../docs/native-geometry.md#optional-curve-sampling-in-the-zig-core).
 
-For lighter interactive previews of curve-heavy models, try
-`slopifc.GeometryOptions(curve_quality=slopifc.CurveQuality(0.0005, 0.35))`.
-This uses a 0.5 mm chord error and a 0.35 radian angle limit. Opening cuts
+For lighter interactive previews of curve-heavy models, use the adaptive preset.
+
+```python
+options = slopifc.GeometryOptions(curve_quality=slopifc.CurveQuality.adaptive())
+geometry = model.prepare_geometry(options, workers=8)
+```
+
+The sampler takes fewer steps on small radii and more on broad curves when
+needed to meet the chord tolerance. You can also combine custom
+`CurveQuality` values with workers and implicit instancing.
+The preset uses a 0.5 mm chord error and a 0.35 radian angle limit. Opening cuts
 remain enabled. Check coverage and accuracy on your models before using
 preview meshes for quantities or export.
 
