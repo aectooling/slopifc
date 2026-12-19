@@ -235,18 +235,23 @@ fn canonicalLossImpl(comptime axis_aligned: bool, vertices: []const f32, stride:
     for (bounds) |q| source_magnitude = rounding.maxF64(source_magnitude, @abs(q));
     for (0..3) |row| {
         var magnitude: f64 = @abs(serialized[12 + row]);
+        var linear_magnitude: f64 = 0;
         for (0..3) |column| {
             rounded[4 * row + column] = serialized[4 * column + row];
             const extent = rounding.maxF64(@abs(bounds[column]), @abs(bounds[3 + column]));
-            magnitude += @abs(@as(f64, serialized[4 * column + row])) * extent;
+            const term = @abs(@as(f64, serialized[4 * column + row])) * extent;
+            magnitude += term;
+            if (!axis_aligned) linear_magnitude += term;
             radius += @abs(linear.m[4 * row + column] - @as(f64, serialized[4 * column + row])) * extent;
         }
         rounded[4 * row + 3] = serialized[12 + row];
-        // Signed axes have exact coefficients/products and just one rounded
-        // addition. Half the largest bin bounds that addition, including bin
-        // boundaries. General rows retain the products/three-additions bound.
-        // L1 conservatively bounds Euclidean point error in either case.
-        radius += if (axis_aligned) 0.5 * @import("render_tolerance.zig").step(magnitude) else magnitude * 0x1p-20 + 0x1p-120;
+        // roundedPoint evaluates the three products and two sums before
+        // adding translation. Eight unit roundoffs cover the linear part
+        // (at most three roundings per term), including f64 bound rounding.
+        // Only the last addition rounds at the translated magnitude.
+        const linear_error = if (axis_aligned) 0 else linear_magnitude * 0x1p-21 + 0x1p-120;
+        const peak = if (axis_aligned) magnitude else (magnitude + linear_error) * (1 + 8 * std.math.floatEps(f64));
+        radius += linear_error + 0.5 * @import("render_tolerance.zig").step(peak);
         rendered_magnitude = rounding.maxF64(rendered_magnitude, magnitude);
     }
     var cofactor_norm: f64 = 0;
@@ -714,4 +719,18 @@ pub fn conversionLoss(source: []const f32, output: []const f32, stride: usize, c
         }
     }
     return loss;
+}
+
+test "rotated instance still detects a triangle lost to distant translation" {
+    const linear: Mat4 = .{ .m = .{ 0.8, -0.6, 0, 0, 0.6, 0.8, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 } };
+    var matrix = [_]f32{ 0.8, 0.6, 0, 0, -0.6, 0.8, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+    const vertices = [_]f32{ 0, 0, 0, 0.00001, 0, 0, 0, 1, 0 };
+    const bounds = [6]f32{ 0, 0, 0, 0.00001, 1, 0 };
+    var cache: CanonicalLossBounds = .{};
+    for ([_]f32{ 0, 844, 1024, 0 }) |offset| {
+        matrix[12] = offset;
+        matrix[13] = offset;
+        const loss = try canonicalLossCached(&vertices, 3, &.{ 0, 1, 2 }, 0, linear, &matrix, bounds, 0.0001, &cache);
+        try std.testing.expectEqual(@as(u64, @intFromBool(offset != 0)), loss.total());
+    }
 }

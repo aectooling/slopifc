@@ -37,6 +37,32 @@ def test_ctypes_layouts_and_statuses_match_the_header():
     assert {k: ("entity_referenced" if v == "referrers_blocked" else v) for k, v in statuses.items()} == abi.STATUS_NAMES
 
 
+def test_named_reads_match_positional_without_building_a_name_map():
+    with slopifc.open(WALL) as model:
+        wall = model.by_id(20)
+        assert wall.Name == wall[2] == "Wall"
+        assert wall.Description is None
+        with pytest.raises(AttributeError):
+            _ = model.by_id(30).Name
+        assert wall.ObjectPlacement.id == wall[5].id
+        assert model.by_id(30).Coordinates == [1.5, 0.0, 0.5]
+        assert model.by_id(12).Items[0].id == 11
+        assert wall._names is None
+        for name in ("Name\x00extra", "name", "PredefinedType"):
+            with pytest.raises(AttributeError):
+                getattr(wall, name)
+        assert wall.Name == "Wall"
+    with pytest.raises(AttributeError):
+        _ = wall.Name
+
+
+@pytest.mark.parametrize(("step", "expected"), [(b"$", None), (b"''", ""), (b"'O''Neil'", "O'Neil")])
+def test_name_preserves_optional_and_escaped_strings(step, expected):
+    with slopifc.open_bytes(WALL.read_bytes().replace(b"'Wall'", step)) as model:
+        wall = model.by_id(20)
+        assert wall.Name == wall[2] == expected
+
+
 def test_reads_entities_from_real_files():
     with slopifc.open(WALL) as model:
         assert model.schema == "IFC4"
@@ -54,6 +80,343 @@ def test_prepares_geometry_with_the_opening_cut():
     assert geometry.entities.express_ids.tolist() == [20]
     vertices = geometry.instance_mesh(0).vertices
     np.testing.assert_allclose(sorted(vertices.max(axis=0) - vertices.min(axis=0)), [0.2, 3, 4], rtol=1e-5)
+
+
+def test_cuts_opening_in_nearly_collinear_host():
+    np = pytest.importorskip("numpy")
+    # Tiny deviations along the bottom edge disappear at f32 precision.
+    data = WALL.read_text().split("#10=")[0] + """#6=IFCDIRECTION((0.,-1.,0.));
+#7=IFCDIRECTION((0.,0.,-1.));
+#8=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,0.01,#4,$);
+#9=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);
+#10=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#15);
+#11=IFCEXTRUDEDAREASOLID(#10,#4,#1,4200.);
+#12=IFCSHAPEREPRESENTATION(#8,'Body','SweptSolid',(#11));
+#13=IFCPRODUCTDEFINITIONSHAPE($,$,(#12));
+#14=IFCCARTESIANPOINTLIST2D(((17000.,-144.99999999999),(17300.,-145.),
+(20000.,-145.),(20300.,-145.),(37000.,-145.00000000003),
+(37000.,-132.5),(0.,-132.5),(0.,-144.99999999997),(17000.,-144.99999999999)));
+#15=IFCINDEXEDPOLYCURVE(#14,$,.F.);
+#16=IFCUNITASSIGNMENT((#9));
+#17=IFCPROJECT('GP',$,'Project',$,$,$,$,(#8),#16);
+#20=IFCWALL('GW',$,'Wall',$,$,#5,#13,$);
+#30=IFCCARTESIANPOINT((1855.,-132.5,1505.));
+#31=IFCAXIS2PLACEMENT3D(#30,#6,#7);
+#40=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,1210.,910.);
+#41=IFCEXTRUDEDAREASOLID(#40,#31,#1,12.5);
+#42=IFCSHAPEREPRESENTATION(#8,'Body','SweptSolid',(#41));
+#43=IFCPRODUCTDEFINITIONSHAPE($,$,(#42));
+#50=IFCOPENINGELEMENT('GO',$,'Opening',$,$,#5,#43,$,$);
+#60=IFCRELVOIDSELEMENT('GV',$,$,$,#20,#50);
+ENDSEC;
+END-ISO-10303-21;
+"""
+    with slopifc.open_bytes(data.encode()) as model:
+        geometry = model.prepare_geometry()
+    assert geometry.entities.express_ids.tolist() == [20]
+    mesh = geometry.instance_mesh(0)
+    a, b, c = mesh.vertices.astype(float)[mesh.triangles].transpose(1, 0, 2)
+    volume = abs((np.cross(a, b) * c).sum() / 6)
+    assert volume == pytest.approx((37 * 4.2 - 1.21 * 0.91) * 0.0125, rel=1e-5)
+
+
+@pytest.mark.parametrize(("positions", "triangles", "perimeter"), [
+    ([(0, 0.5)], 32, 20),                 # single window
+    ([(0, 0)], 28, 18),                   # door
+    ([(1.5, 0.5)], 28, 16),               # right edge
+    ([(-1.5, 0.5)], 28, 16),              # left edge
+    ([(0, 1)], 28, 18),                   # top edge
+    ([(1, 0), (-1, 0)], 44, 22),          # reversed door order
+    ([(-1, 0), (1, 0.5)], 48, 24),        # door and window
+    ([(1, 0.5), (-1, 0.5)], 52, 26),      # two windows
+])
+def test_through_openings_share_one_closed_boundary(positions, triangles, perimeter):
+    np = pytest.importorskip("numpy")
+
+    def point(i):
+        x, z = positions[i]
+        return f"({x:.1f},0.,{z:.1f})"
+
+    source = WALL.read_text().replace("(1.5,0.,0.5)", point(0))
+    if len(positions) == 2:
+        source = source.replace("#60=", f"""#51=IFCCARTESIANPOINT({point(1)});
+#52=IFCAXIS2PLACEMENT3D(#51,#1,#2);
+#53=IFCLOCALPLACEMENT(#5,#52);
+#54=IFCOPENINGELEMENT('GO2',$,'Opening',$,$,#53,#43,$,$);
+#55=IFCRELVOIDSELEMENT('GV2',$,$,$,#20,#54);
+#60=""")
+    with slopifc.open_bytes(source.encode()) as model:
+        mesh = model.prepare_geometry().instance_mesh(0)
+    assert len(mesh.triangles) == triangles
+    edges = np.concatenate([mesh.triangles[:, [i, (i + 1) % 3]] for i in range(3)])
+    directed = set(map(tuple, edges))
+    assert len(directed) == len(edges)
+    assert all((v, u) in directed for u, v in directed)
+    a, b, c = mesh.vertices.astype(float)[mesh.triangles].transpose(1, 0, 2)
+    volume = (np.cross(a, b) * c).sum() / 6
+    area = np.linalg.norm(np.cross(b - a, c - a), axis=1).sum() / 2
+    face_area = 12 - 2 * len(positions)
+    assert volume == pytest.approx(face_area * 0.2)
+    assert area == pytest.approx(2 * face_area + perimeter * 0.2)
+
+
+@pytest.mark.parametrize("opposed", [False, True])
+def test_opening_with_two_sweeps(opposed):
+    np = pytest.importorskip("numpy")
+    source = WALL.read_text().replace("(1.5,0.,0.5)", "(-1.,0.,1.5)")
+    if opposed:
+        second = "#45=IFCDIRECTION((0.,0.,-1.));\n#46=IFCEXTRUDEDAREASOLID(#40,$,#45,1.);"
+    else:
+        second = """#44=IFCCARTESIANPOINT((2.,0.,0.));
+#45=IFCAXIS2PLACEMENT3D(#44,$,$);
+#46=IFCEXTRUDEDAREASOLID(#40,#45,#1,1.);"""
+    source = source.replace("#41=IFCEXTRUDEDAREASOLID(#40,$,#1,2.0);",
+                            "#41=IFCEXTRUDEDAREASOLID(#40,$,#1,1.);\n" + second)
+    source = source.replace("(#41));", "(#41,#46));")
+    with slopifc.open_bytes(source.encode()) as model:
+        mesh = model.prepare_geometry().instance_mesh(0)
+    a, b, c = mesh.vertices.astype(float)[mesh.triangles].transpose(1, 0, 2)
+    assert abs((np.cross(a, b) * c).sum() / 6) == pytest.approx(2.0)
+
+
+@pytest.mark.parametrize("rotated,mitred", [(True, False), (False, True), (True, True)])
+def test_wall_frame_preserves_mitres_and_openings(rotated, mitred):
+    np = pytest.importorskip("numpy")
+    source = (ROOT / "testdata/mitred_wall.ifc").read_text()
+    if not rotated:
+        source = source.replace("0.8,0.6", "1.,0.").replace("-0.8,-0.6", "-1.,0.")
+    if not mitred:
+        source = source.replace("1.8,", "2.,")
+    with slopifc.open_bytes(source.encode()) as model:
+        mesh = model.prepare_geometry().instance_mesh(0)
+    assert len(mesh.triangles) == 48
+    a, b, c = mesh.vertices.astype(float)[mesh.triangles].transpose(1, 0, 2)
+    length = 3.8 if mitred else 4.0
+    end = np.hypot(0.2, 0.2 if mitred else 0)
+    # Front and rear, two sloped ends, top and bottom, reveals less door sill.
+    area = 2 * (3 * length - 4) + 6 * end + 2 * length * 0.2 + (6 + 5 - 1) * 0.2
+    assert np.linalg.norm(np.cross(b - a, c - a), axis=1).sum() / 2 == pytest.approx(area)
+    assert (np.cross(a, b) * c).sum() / 6 == pytest.approx((3 * length - 4) * 0.2)
+    edges = np.concatenate([mesh.triangles[:, [i, (i + 1) % 3]] for i in range(3)])
+    directed = set(map(tuple, edges))
+    assert len(directed) == len(edges)
+    assert all((v, u) in directed for u, v in directed)
+
+
+@pytest.mark.parametrize("copy", [False, True])
+@pytest.mark.parametrize("workers", [1, 2, 4])
+def test_implicit_instancing_preserves_source_items_and_batches(copy, workers):
+    np = pytest.importorskip("numpy")
+    data = COLUMN.read_text().replace("END-ISO-10303-21;", "")
+    data = data[:data.rindex("ENDSEC;")]
+    for i in range(1, 80):
+        n = 100 * i
+        data += f"""
+#{n}=IFCCARTESIANPOINT(({i}.,0.,0.));
+#{n+1}=IFCAXIS2PLACEMENT3D(#{n},$,$);
+#{n+2}=IFCLOCALPLACEMENT($,#{n+1});
+#{n+3}=IFCEXTRUDEDAREASOLID(#15,#7,#16,{3+i%2}.);
+#{n+4}=IFCSHAPEREPRESENTATION(#8,'Body','SweptSolid',(#{n+3}));
+#{n+5}=IFCPRODUCTDEFINITIONSHAPE($,$,(#{n+4}));
+#{n+6}=IFCCOLUMN('C{i}',#5,'Column',$,$,#{n+2},#{n+5},$);
+"""
+    with slopifc.open_bytes((data + "ENDSEC;\nEND-ISO-10303-21;").encode()) as f:
+        original = f.prepare_geometry()
+        g = f.prepare_geometry(workers=workers, implicit_instancing=True, copy=copy)
+        assert len(f.prepare_geometry().geometries) == 80
+    assert len(g.instances) == 80 and len(g.geometries) == 2
+    assert sorted(g.batches.instance_counts.tolist()) == [40, 40]
+    ids = original.entities.express_ids[original.instances.entity_indices].tolist()
+    for i, key in enumerate(g.entities.express_ids[g.instances.entity_indices]):
+        j = ids.index(key)
+        np.testing.assert_array_equal(g.instance_mesh(i).vertices, original.instance_mesh(j).vertices)
+        assert g.instances.representation_item_ids[i] == original.geometries.representation_item_ids[
+            original.instances.geometry_indices[j]]
+    assert not g.instances.representation_item_ids.flags.writeable
+
+
+def test_adaptive_sampling_tracks_radius_in_parallel_snapshots():
+    np = pytest.importorskip("numpy")
+    data = COLUMN.read_text().replace("IFCRECTANGLEPROFILEDEF(.AREA.,$,#14,0.4,0.4)",
+                                      "IFCCIRCLEPROFILEDEF(.AREA.,$,#14,0.05)")
+    data = data[:data.rindex("ENDSEC;")] + """
+#21=IFCCIRCLEPROFILEDEF(.AREA.,$,#14,2.);
+#22=IFCEXTRUDEDAREASOLID(#21,#7,#16,3.);
+#23=IFCSHAPEREPRESENTATION(#8,'Body','SweptSolid',(#22));
+#24=IFCPRODUCTDEFINITIONSHAPE($,$,(#23));
+#25=IFCCOLUMN('C2',#5,'Large',$,$,#12,#24,$);
+ENDSEC;
+END-ISO-10303-21;
+"""
+    quality = slopifc.CurveQuality.adaptive()
+    options = slopifc.GeometryOptions(curve_quality=quality)
+    with slopifc.open_bytes(data.encode()) as f:
+        assert slopifc.GeometryOptions().curve_quality == quality
+        legacy_options = slopifc.GeometryOptions(curve_quality=None)
+        legacy = f.prepare_geometry(legacy_options)
+        serial = f.prepare_geometry()
+        parallel = f.prepare_geometry(workers=2, implicit_instancing=True)
+        again = f.prepare_geometry(legacy_options, workers=2)
+        explicit = f.prepare_geometry(options)
+        with f.iter_geometry() as batches:
+            batch_counts = [len(batch.instance_mesh(i).triangles)
+                            for batch in batches for i in range(len(batch.instances))]
+        assert batch_counts == [len(serial.instance_mesh(i).triangles) for i in range(2)]
+    for g in (legacy, serial, parallel, again):
+        assert len(g.instances) == 2
+    for i, radius in enumerate((0.05, 2.0)):
+        mesh = parallel.instance_mesh(i)
+        np.testing.assert_array_equal(mesh.vertices, explicit.instance_mesh(i).vertices)
+        np.testing.assert_array_equal(mesh.vertices, serial.instance_mesh(i).vertices)
+        np.testing.assert_array_equal(mesh.triangles, serial.instance_mesh(i).triangles)
+        np.testing.assert_array_equal(legacy.instance_mesh(i).vertices, again.instance_mesh(i).vertices)
+        points = mesh.vertices[mesh.vertices[:, 2] == 0, :2]
+        angles = np.unique(np.arctan2(points[:, 1], points[:, 0]))
+        step = np.diff(np.r_[angles, angles[0] + 2 * np.pi]).max()
+        assert step <= quality.max_angle_radians + 1e-6
+        assert radius * (1 - np.cos(step / 2)) <= quality.chord_error_metres + 1e-7
+    assert len(serial.instance_mesh(0).triangles) < len(legacy.instance_mesh(0).triangles)
+    assert len(serial.instance_mesh(1).triangles) > len(legacy.instance_mesh(1).triangles)
+
+
+def test_final_validation_isolates_invalid_closed_mesh():
+    pytest.importorskip("numpy")
+    # Two double-sided triangles claim to enclose a solid. Keep the valid
+    # columns when the final closed-volume check rejects the furniture.
+    data = COLUMN.read_text().replace("IFC2X3", "IFC4")
+    data = data[:data.rindex("ENDSEC;")]
+    for i in range(1, 64):
+        data += f"#{100+i}=IFCCOLUMN('C{i}',#5,'Column',$,$,#12,#19,$);\n"
+    data += """
+#30=IFCCARTESIANPOINTLIST3D(((0.298, 0.096, 0.294), (0.201, 0.09, 0.174), (0.209, 0.226, 0.024), (0.186, 0.154, 0.272), (0.093, 0.242, 0.186), (0.112, 0.195, 0.19)));
+#50=IFCINDEXEDPOLYGONALFACE((1, 2, 3));
+#51=IFCINDEXEDPOLYGONALFACE((3, 2, 1));
+#52=IFCINDEXEDPOLYGONALFACE((4, 5, 6));
+#53=IFCINDEXEDPOLYGONALFACE((6, 5, 4));
+#33=IFCPOLYGONALFACESET(#30,.T.,(#50,#51,#52,#53),$);
+#34=IFCSHAPEREPRESENTATION(#8,'Body','Tessellation',(#33));
+#39=IFCREPRESENTATIONMAP(#7,#34);
+#40=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#6,1.,$);
+#41=IFCMAPPEDITEM(#39,#40);
+#42=IFCSHAPEREPRESENTATION(#8,'Body','MappedRepresentation',(#41));
+#43=IFCCARTESIANPOINT((-2.8536,-7.0196,0.1143));
+#44=IFCAXIS2PLACEMENT3D(#43,$,$);
+#45=IFCLOCALPLACEMENT($,#44);
+#35=IFCPRODUCTDEFINITIONSHAPE($,$,(#42));
+#36=IFCFURNITURE('F1',#5,'Bad',$,$,#45,#35,$,.NOTDEFINED.);
+ENDSEC;
+END-ISO-10303-21;
+"""
+    with slopifc.open_bytes(data.encode()) as f:
+        for workers in (1, 4):
+            g = f.prepare_geometry(workers=workers)
+            assert len(g.instances) == 64
+            assert 36 not in g.entities.express_ids[g.instances.entity_indices]
+        g = f.prepare_geometry(slopifc.GeometryOptions(diagnostics="best_effort", diagnostic_capacity=10))
+        assert any(r["product_id"] == "36" and r["reason"] == "invalid_geometry"
+                   for r in g.report["records"])
+        with pytest.raises(slopifc.GeometryError) as exc:
+            f.prepare_geometry(slopifc.GeometryOptions(diagnostics="strict"))
+        assert exc.value.report["failure_product_id"] == "36"
+
+
+    # A multi-item assembly can still display the paired sheets as
+    # surfaces. Report the bad closed flag and keep strict mode strict.
+    multipart = data.replace("'Tessellation',(#33)", "'Tessellation',(#33,#17)")
+    with slopifc.open_bytes(multipart.encode()) as f:
+        g = f.prepare_geometry(slopifc.GeometryOptions(diagnostics="best_effort", diagnostic_capacity=10))
+        assert g.entities.express_ids[g.instances.entity_indices].tolist().count(36) == 2
+        assert any(r["product_id"] == "36" and r["detail"] == "invalid_attribute"
+                   for r in g.report["records"])
+        with pytest.raises(slopifc.GeometryError):
+            f.prepare_geometry(slopifc.GeometryOptions(diagnostics="strict"))
+
+
+def test_filled_rectangular_composite_and_bounded_clip():
+    np = pytest.importorskip("numpy")
+    data = COLUMN.read_text().replace("IFC2X3", "IFC4")
+    data = data[:data.rindex("ENDSEC;")] + """
+#30=IFCRECTANGLEHOLLOWPROFILEDEF(.AREA.,$,#14,0.5,0.5,0.05,$,$);
+#31=IFCCOMPOSITEPROFILEDEF(.AREA.,$,(#15,#30),$);
+#32=IFCEXTRUDEDAREASOLID(#31,#7,#16,3.);
+#33=IFCSHAPEREPRESENTATION(#8,'Body','SweptSolid',(#32));
+#34=IFCPRODUCTDEFINITIONSHAPE($,$,(#33));
+#35=IFCCOLUMN('C2',#5,'Composite',$,$,#12,#34,$);
+#40=IFCCARTESIANPOINT((0.,0.,2.));
+#41=IFCAXIS2PLACEMENT3D(#40,$,$);
+#42=IFCPLANE(#41);
+#43=IFCCARTESIANPOINT((-1.,-1.));
+#44=IFCCARTESIANPOINT((0.,-1.));
+#45=IFCCARTESIANPOINT((0.,1.));
+#46=IFCCARTESIANPOINT((-1.,1.));
+#47=IFCPOLYLINE((#43,#44,#45,#46,#43));
+#48=IFCPOLYGONALBOUNDEDHALFSPACE(#42,.F.,#7,#47);
+#49=IFCBOOLEANCLIPPINGRESULT(.DIFFERENCE.,#17,#48);
+#50=IFCSHAPEREPRESENTATION(#8,'Body','Clipping',(#49));
+#51=IFCPRODUCTDEFINITIONSHAPE($,$,(#50));
+#52=IFCCOLUMN('C3',#5,'Clipped',$,$,#12,#51,$);
+#60=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#47);
+#61=IFCCARTESIANPOINT((1.,-1.));
+#62=IFCCARTESIANPOINT((2.,-1.));
+#63=IFCCARTESIANPOINT((2.,1.));
+#64=IFCPOLYLINE((#61,#62,#63,#61));
+#65=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#64);
+#66=IFCCOMPOSITEPROFILEDEF(.AREA.,$,(#60,#65),$);
+#67=IFCEXTRUDEDAREASOLID(#66,#7,#16,3.);
+#68=IFCSHAPEREPRESENTATION(#8,'Body','SweptSolid',(#67));
+#69=IFCPRODUCTDEFINITIONSHAPE($,$,(#68));
+#70=IFCCOLUMN('C4',#5,'Disconnected',$,$,#12,#69,$);
+ENDSEC;
+END-ISO-10303-21;
+"""
+    with slopifc.open_bytes(data.encode()) as f:
+        g = f.prepare_geometry()
+        ids = g.entities.express_ids[g.instances.entity_indices].tolist()
+        for product, expected in [(35, 0.75), (52, 0.4), (70, 9.0)]:
+            mesh = g.instance_mesh(ids.index(product))
+            a, b, c = mesh.vertices[mesh.triangles].transpose(1, 0, 2)
+            assert abs((np.cross(a, b) * c).sum() / 6) == pytest.approx(expected)
+
+
+def test_site_surface_and_mapped_hollow_beam():
+    np = pytest.importorskip("numpy")
+    data = COLUMN.read_text().replace("IFC2X3", "IFC4").split("#13=")[0]
+    data += """
+#13=IFCSITE('S1',#5,'Container',$,$,#12,$,$,.ELEMENT.,$,$,$,$,$);
+#14=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(2.,0.,0.),(2.,2.,0.),(0.,2.,0.)));
+#15=IFCINDEXEDPOLYGONALFACE((1,2,3,4));
+#16=IFCPOLYGONALFACESET(#14,.F.,(#15),$);
+#17=IFCSHAPEREPRESENTATION(#8,'Body','SurfaceModel',(#16));
+#18=IFCPRODUCTDEFINITIONSHAPE($,$,(#17));
+#19=IFCSITE('S2',#5,'Terrain',$,$,#12,#18,$,.ELEMENT.,$,$,$,$,$);
+#20=IFCCARTESIANPOINTLIST2D(((-1.,-1.),(1.,-1.),(2.,0.),(1.,1.),(-1.,1.),(-2.,0.)));
+#21=IFCINDEXEDPOLYCURVE(#20,(IFCLINEINDEX((1,2)),IFCARCINDEX((2,3,4)),IFCLINEINDEX((4,5)),IFCARCINDEX((5,6,1))),.F.);
+#22=IFCCARTESIANPOINTLIST2D(((-1.,-0.5),(-1.5,0.),(-1.,0.5),(1.,0.5),(1.5,0.),(1.,-0.5)));
+#23=IFCINDEXEDPOLYCURVE(#22,(IFCARCINDEX((1,2,3)),IFCLINEINDEX((3,4)),IFCARCINDEX((4,5,6)),IFCLINEINDEX((6,1))),.F.);
+#24=IFCARBITRARYPROFILEDEFWITHVOIDS(.AREA.,$,#21,(#23));
+#25=IFCDIRECTION((0.,0.,1.));
+#26=IFCEXTRUDEDAREASOLID(#24,#7,#25,3.);
+#27=IFCSHAPEREPRESENTATION(#8,'Body','SweptSolid',(#26));
+#28=IFCREPRESENTATIONMAP(#7,#27);
+#29=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#6,1.,$);
+#30=IFCMAPPEDITEM(#28,#29);
+#31=IFCSHAPEREPRESENTATION(#8,'Body','MappedRepresentation',(#30));
+#32=IFCPRODUCTDEFINITIONSHAPE($,$,(#31));
+#33=IFCBEAM('B1',#5,'Beam',$,$,#12,#32,$,.BEAM.);
+ENDSEC;
+END-ISO-10303-21;
+"""
+    with slopifc.open_bytes(data.encode()) as f:
+        for workers in (1, 2):
+            g = f.prepare_geometry(workers=workers)
+            ids = g.entities.express_ids[g.instances.entity_indices].tolist()
+            assert sorted(ids) == [19, 33]
+            assert len(g.instance_mesh(ids.index(19)).triangles) == 2
+            beam = g.instance_mesh(ids.index(33))
+            a, b, c = beam.vertices[beam.triangles].transpose(1, 0, 2)
+            volume = abs((np.cross(a, b) * c).sum() / 6)
+            # Difference of two stadium profiles, allowing for polygonal arcs.
+            assert volume == pytest.approx(3 * (2 + 0.75 * np.pi), rel=0.02)
 
 
 def test_moves_geometry_to_the_origin_by_default():

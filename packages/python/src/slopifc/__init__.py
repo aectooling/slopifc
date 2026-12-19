@@ -147,7 +147,7 @@ class _ValueDescriptor(ctypes.Structure):
         ("child_count", _c_u64),
         ("integer", ctypes.c_int64),
         ("real", ctypes.c_double),
-        ("text_ptr", _c_void),
+        ("text_ptr", ctypes.POINTER(ctypes.c_char)),
         ("text_len", ctypes.c_size_t),
         ("ref_id", _c_u64),
         ("binary_ptr", _c_void),
@@ -250,6 +250,10 @@ def _configure() -> None:
     L.slopifc_entity_get_attr_name.restype = _c_void
     L.slopifc_python_entity_get_attr_name.argtypes = [_c_void, _c_u64, _c_u64, ctypes.POINTER(_c_void)]
     L.slopifc_python_entity_get_attr_name.restype = None
+    L.slopifc_python_query_named_value.argtypes = [
+        _c_void, _c_u64, _c_charptr, ctypes.POINTER(_ValueDescriptor),
+    ]
+    L.slopifc_python_query_named_value.restype = ctypes.c_int32
     L.slopifc_entity_query_value.argtypes = [
         _c_void,
         _c_u64,
@@ -423,10 +427,12 @@ class File:
         if not self._handle and not self._geometry_lease_tokens and not self._semantic_holder and self._owned_handle:
             _lib.slopifc_python_close_owned(ctypes.byref(self._owned_handle), _OWNED_FILE, 0)
 
-    def prepare_geometry(self, options: GeometryOptions | None = None, *, copy: bool = True) -> Geometry:
+    def prepare_geometry(self, options: GeometryOptions | None = None, *, copy: bool = True,
+                         workers: int = 1, implicit_instancing: bool = False) -> Geometry:
         """Return geometry in metres; copy=False retains read-only native arrays."""
         from .geometry import prepare_geometry
-        return prepare_geometry(self, options, copy=copy)
+        return prepare_geometry(self, options, copy=copy, workers=workers,
+                                implicit_instancing=implicit_instancing)
 
     def iter_geometry(self, options: GeometryOptions | None = None, *, batches=None, copy: bool = True):
         """Pull owned geometry batches; use as a context manager to release early."""
@@ -837,9 +843,7 @@ class Entity:
         if kind == _REAL:
             return float(descriptor.real)
         if kind in (_STRING, _ENUM):
-            return ctypes.string_at(
-                descriptor.text_ptr, descriptor.text_len
-            ).decode("utf-8")
+            return descriptor.text_ptr[:descriptor.text_len].decode() if descriptor.text_len else ""
         if kind == _REF:
             ref_id = int(descriptor.ref_id)
             if ref_id == 0:
@@ -848,9 +852,7 @@ class Entity:
         if kind == _LIST:
             return self._children_at_path(path, descriptor.child_count)
         if kind == _TYPED_WRAPPER:
-            type_name = ctypes.string_at(
-                descriptor.text_ptr, descriptor.text_len
-            ).decode("utf-8")
+            type_name = descriptor.text_ptr[:descriptor.text_len].decode() if descriptor.text_len else ""
             values = tuple(self._children_at_path(path, descriptor.child_count))
             return TypedValue(type_name=type_name, values=values)
         if kind == _BINARY:
@@ -870,13 +872,37 @@ class Entity:
     def __getitem__(self, idx: int):
         return self.get_attr(idx)
 
+    @property
+    def Name(self):
+        """Read the common IFC name without a failed Python attribute lookup."""
+        file = self._file
+        with file._lock:
+            descriptor = _ValueDescriptor()
+            index = _lib.slopifc_python_query_named_value(file._handle, self._id, b"Name", descriptor)
+            if index < 0:
+                # Python invokes __getattr__ for synthetic names and errors.
+                raise AttributeError("Name")
+            if descriptor.kind == _STRING:
+                return descriptor.text_ptr[:descriptor.text_len].decode() if descriptor.text_len else ""
+            return self._decode_value(descriptor, (index,))
+
     def __getattr__(self, name: str):
         if name.startswith("_"):
             raise AttributeError(name)
         with self._file._lock:
-            names = self._name_map()
+            # Avoid fetching the type, argument count and name table just to
+            # read one field. Keep borrowed text protected through decoding.
+            if self._names is None and name.isascii() and "\x00" not in name:
+                descriptor = _ValueDescriptor()
+                # POINTER(_ValueDescriptor) lets ctypes pass this by reference.
+                index = _lib.slopifc_python_query_named_value(
+                    self._file._handle, self._id, name.encode(), descriptor
+                )
+                if index >= 0:
+                    return self._decode_value(descriptor, (index,))
+            names = self._read_name_map()
             if name in names:
-                return self._typed_value(names[name])
+                return self._read_value_at_path((names[name],))
             raise AttributeError(
                 f"{self.type}#{self._id} has no attribute {name!r}; "
                 f"known: {sorted(names)}"

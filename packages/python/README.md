@@ -102,15 +102,53 @@ and `geometry.world_from_model` restores them for raw matrices. See the
 [runnable OBJ/MTL and PNG example](../../examples/python/README.md#geometry-example).
 Parsing has no required Python dependencies; geometry requires NumPy.
 
+### Parallel snapshots and implicit instancing
+
+```python
+geometry = model.prepare_geometry(workers=4, implicit_instancing=True)
+source_items = geometry.instances.representation_item_ids
+```
+
+Both controls are optional and independent. The defaults are one worker and
+no implicit instancing. They apply to full snapshots with diagnostics off
+and support both legacy and adaptive curve sampling. Selections, reports and batch
+iteration use the original preparation API.
+
+With 2–32 workers, native threads tessellate products concurrently. Final precision
+checks run concurrently for snapshots with at least 64 instances. Assembly,
+source witnesses, exclusions and loss reporting retain their original order. Each worker has its own
+scratch and mesh allocation limits, so peak memory can rise with worker
+count. Very small selections of eligible products may run serially.
+
+Implicit instancing first caches ordinary extrusions with identical loop
+coordinates (up to 64 points), direction and depth. The snapshot owns up to
+4,096 entries. Concurrent misses can compute the same extrusion twice.
+After validation, matching uploaded vertices (including requested normals)
+and local triangle indices share buffers across all shapes.
+Geometry rows identify the first matching item,
+and `instances.representation_item_ids` preserves the original ID for every
+occurrence. Instances are regrouped by mesh, material and flags. With
+`copy=False`, mesh buffers retain their native owner while regrouping may
+allocate new NumPy metadata arrays.
+
 Strict render preparation can accept bounded final placement quantization above the declared precision `P` (up to the 0.1 mm positional allowance when `P` is smaller); see the [render precision contract](../../docs/geometry-diagnostics.md#render-precision-contract) for route-specific source guarantees and thin-feature/shading trade-offs.
 
-For physical curve sampling, pass
-`slopifc.GeometryOptions(curve_quality=slopifc.CurveQuality(0.001))` to full or
-batch preparation. The chord error is in metres; optional `max_angle_radians`
-and `max_segments` default to 0.1 and 4096. A cap never weakens the requested
-sampling: by default the capped product is omitted (`resource_limit` in a
-best-effort report), and `diagnostics="strict"` raises. This controls curve samples, not final-mesh distance after
-cleanup and float32 conversion. Omit quality to keep legacy sampling. See the
+Python snapshots and batch iterators now use `CurveQuality.adaptive()` by
+default. The sampler limits chord error to 0.5 mm and angular steps to
+0.35 radians. Small curves can use fewer segments and broad curves may
+need more. Mesh vertices, indices and triangle counts can change.
+
+```python
+geometry = model.prepare_geometry(workers=8)
+legacy = model.prepare_geometry(slopifc.GeometryOptions(curve_quality=None))
+```
+
+For custom tolerances, pass `GeometryOptions(curve_quality=CurveQuality(0.001))`.
+The constructor takes a chord error in metres and defaults to a 0.1 radian
+angle limit and 4096 segments. Physical sampling requires unambiguous length
+units. If the segment cap prevents sampling, best effort omits the product
+and reports `resource_limit`. Strict mode raises. The tolerance applies to
+curve samples before cleanup and float32 conversion. See the
 [shared quality contract](../../docs/native-geometry.md#optional-curve-sampling-in-the-zig-core).
 
 `model.iter_geometry(batches=slopifc.GeometryBatchOptions(...))` prepares owned

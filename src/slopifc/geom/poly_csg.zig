@@ -512,6 +512,175 @@ fn placement3(file: *File, owner: Entity, index: usize) !mapping.Mat4 {
     return @call(.never_inline, mapping.strictAxisPlacementTransform, .{ file, pos.id }) orelse error.InvalidBoolean;
 }
 
+fn appendPolyline(file: *File, line: Entity, reverse: bool, outline: *std.ArrayList([2]f64), a: A) !void {
+    if (!mapping.sameType(line.type_name, "IFCPOLYLINE")) return error.UnsupportedBooleanOperand;
+    const points = line.listAt(0) orelse return error.InvalidBoolean;
+    if (points.len < 2 or points.len > max_faces / 4 + 1) return error.UnsupportedBooleanOperand;
+    for (0..points.len) |i| {
+        const j = if (reverse) points.len - i - 1 else i;
+        const id = points[j].value.asRef() orelse return error.InvalidBoolean;
+        const point = @call(.never_inline, File.cartesianPointAt, .{ file, id }) orelse return error.InvalidBoolean;
+        if (point.n != 2) return error.InvalidBoolean;
+        const xy = point.c[0..2].*;
+        if (i == 0 and outline.items.len != 0) {
+            if (!std.meta.eql(outline.items[outline.items.len - 1], xy)) return error.InvalidBoolean;
+            continue;
+        }
+        if (outline.items.len >= max_faces / 4 + 1) return error.UnsupportedBooleanOperand;
+        try outline.append(a, xy);
+    }
+}
+
+noinline fn straightBoundary(a: A, file: *File, curve: Entity) ![]V {
+    var outline: std.ArrayList([2]f64) = .empty;
+    if (mapping.sameType(curve.type_name, "IFCCOMPOSITECURVE")) {
+        const segments = curve.listAt(0) orelse return error.InvalidBoolean;
+        if (segments.len > max_faces / 4) return error.UnsupportedBooleanOperand;
+        for (segments) |arg| {
+            const segment = @call(.never_inline, File.byId, .{ file, arg.value.asRef() orelse return error.InvalidBoolean }) orelse return error.InvalidBoolean;
+            if (!mapping.sameType(segment.type_name, "IFCCOMPOSITECURVESEGMENT")) return error.InvalidBoolean;
+            const sense = try enumAt(segment, 1);
+            const reverse = mapping.sameType(sense, ".F.");
+            if (!reverse and !mapping.sameType(sense, ".T.")) return error.InvalidBoolean;
+            const line = try refAt(file, segment, 2);
+            try appendPolyline(file, line, reverse, &outline, a);
+        }
+    } else try appendPolyline(file, curve, false, &outline, a);
+    const ring = outline.items;
+    if (ring.len < 4 or !std.meta.eql(ring[0], ring[ring.len - 1])) return error.InvalidBoolean;
+    const unique = ring[0 .. ring.len - 1];
+    var work: usize = @import("bridge_holes.zig").max_work;
+    try @import("bridge_holes.zig").validateSimple(1e-12, unique, false, &work);
+    const pts = try @call(.never_inline, A.alloc, .{ a, V, unique.len });
+    for (unique, pts) |xy, *pt| pt.* = .{ xy[0], xy[1], 0 };
+    return pts;
+}
+
+// When bounded top cuts tile a rectangular wall, build the roof directly.
+// Omit interior sides and require every seam to close in the welded solid.
+pub noinline fn tiledRoof(allocator: A, scratch: A, file: *File, base: Entity, cuts: []const Entity) !?geom.MeshType {
+    if (cuts.len < 2 or !(try refAt(file, base, 0)).isType("IFCRECTANGLEPROFILEDEF")) return null;
+    var arena = std.heap.ArenaAllocator.init(scratch);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var issues: geom.diagnostic.Issues = .{};
+    const node = (try mapping.mapExtrudedAreaSolidWithQuality(file, a, base, &issues, null)) orelse return null;
+    if (node != .extrude or issues.incomplete()) return null;
+    const ex = node.extrude;
+    if (ex.dir[0] != 0 or ex.dir[1] != 0 or ex.dir[2] <= 0 or ex.base_loop.len != 4) return null;
+    const box = Box.of(ex.base_loop);
+    if (box.lo[2] != box.hi[2]) return null;
+    for (ex.base_loop) |pt| for (0..2) |k| {
+        if (pt[k] != box.lo[k] and pt[k] != box.hi[k]) return null;
+    };
+    var budget = Budget{};
+    const eps = 1e-9;
+    var b = Builder{ .a = a, .budget = &budget, .eps = eps };
+    var area: f64 = 0;
+    for (cuts) |cut| {
+        const surface = try refAt(file, cut, 0);
+        if (!surface.isType("IFCPLANE")) return null;
+        const plane = try placement3(file, surface, 0);
+        const frame = try placement3(file, cut, 2);
+        const sense = try enumAt(cut, 1);
+        if (!mapping.sameType(sense, ".T.") and !mapping.sameType(sense, ".F.")) return null;
+        const normal = scale(axisZ(&plane), if (mapping.sameType(sense, ".T.")) 1 else -1);
+        if (normal[2] >= -1e-9 or @abs(axisZ(&frame)[2]) != 1) return null;
+        const bottom = try straightBoundary(a, file, try refAt(file, cut, 3));
+        const top = try a.alloc(V, bottom.len);
+        for (bottom, top) |*pt, *q| {
+            pt.* = frame.transformPoint(pt.*);
+            pt[2] = box.lo[2];
+            for (0..2) |k| {
+                if (@abs(pt[k] - box.lo[k]) <= eps) pt[k] = box.lo[k];
+                if (@abs(pt[k] - box.hi[k]) <= eps) pt[k] = box.hi[k];
+                if (pt[k] < box.lo[k] or pt[k] > box.hi[k]) return null;
+            }
+            q.* = pt.*;
+            q[2] += dot(normal, sub(axisOrigin(&plane), pt.*)) / normal[2];
+            if (q[2] <= pt[2] or q[2] > pt[2] + ex.depth + eps) return null;
+        }
+        const cell = try loft(a, bottom, top);
+        for (cell.tris) |tri| {
+            const x = cell.verts[tri[0]];
+            const y = cell.verts[tri[1]];
+            const z = cell.verts[tri[2]];
+            const nz = cross(sub(y, x), sub(z, x))[2];
+            if (nz == 0) {
+                for (0..2) |k| {
+                    if (x[k] == y[k] and y[k] == z[k] and (x[k] == box.lo[k] or x[k] == box.hi[k])) break;
+                } else continue;
+            } else if (nz > 0) area += nz / 2;
+            try b.triangle(.{ try b.point(x), try b.point(y), try b.point(z) });
+        }
+    }
+    const expected = (box.hi[0] - box.lo[0]) * (box.hi[1] - box.lo[1]);
+    if (@abs(area - expected) > eps * expected) return null;
+    try validate(a, &budget, b.solid());
+    var mesh = (try geom.build_mesh(allocator, b.solid(), null)) orelse return null;
+    errdefer mesh.deinit();
+    if (!try castPreservesBoundary(a, b.solid(), mesh) or !(geom.volume6(mesh) > 0)) {
+        mesh.deinit();
+        return null;
+    }
+    return mesh;
+}
+
+pub fn horizontalPocket(a: A, file: *File, item: Entity) ![]V {
+    const surface = try refAt(file, item, 0);
+    if (!surface.isType("IFCPLANE") or !mapping.sameType(try enumAt(item, 1), ".F.")) return error.InvalidBoolean;
+    const plane = try placement3(file, surface, 0);
+    const frame = try placement3(file, item, 2);
+    if (axisZ(&plane)[2] != 1 or @abs(axisZ(&frame)[2]) != 1) return error.InvalidBoolean;
+    const base = try straightBoundary(a, file, try refAt(file, item, 3));
+    for (base) |*pt| {
+        pt.* = frame.transformPoint(pt.*);
+        pt[2] = axisOrigin(&plane)[2];
+    }
+    return base;
+}
+
+// For an already tessellated host, sweep the bounded base plane far
+// enough along the footprint axis to cover every vertex of the host.
+pub noinline fn subtractBounded(allocator: A, scratch: A, file: *File, item: Entity, mesh: geom.mesh.Mesh) !geom.mesh.Mesh {
+    var arena = std.heap.ArenaAllocator.init(scratch);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const surface = try refAt(file, item, 0);
+    if (!surface.isType("IFCPLANE")) return error.UnsupportedBooleanOperand;
+    const plane = try placement3(file, surface, 0);
+    const frame = try placement3(file, item, 2);
+    const flag = try enumAt(item, 1);
+    if (!mapping.sameType(flag, ".T.") and !mapping.sameType(flag, ".F.")) return error.InvalidBoolean;
+    const normal = scale(axisZ(&plane), if (mapping.sameType(flag, ".T.")) 1 else -1);
+    const origin = axisOrigin(&plane);
+    const axis = axisZ(&frame);
+    const nz = dot(normal, axis);
+    if (@abs(nz) < 1e-10) return error.UnsupportedBooleanOperand;
+    const base = try straightBoundary(a, file, try refAt(file, item, 3));
+    for (base) |*pt| {
+        pt[2] = dot(normal, sub(origin, frame.transformPoint(pt.*))) / nz;
+        pt.* = frame.transformPoint(pt.*);
+    }
+    var deepest: f64 = 0;
+    for (0..mesh.nv) |i| {
+        const p = mesh.verts[3 * i ..][0..3];
+        deepest = @max(deepest, dot(normal, sub(origin, .{ p[0], p[1], p[2] })));
+    }
+    if (deepest == 0) return mesh.clone(allocator);
+    const direction = scale(axis, if (nz > 0) -1 else 1);
+    const depth = deepest / @abs(nz) + 1;
+    // Starting at a different side avoids fragile intermediate slivers.
+    for (0..@min(base.len, 4)) |_| {
+        if (geom.mesh_ops.subtractPrism(allocator, a, mesh, base, direction, depth)) |result| return result else |err| {
+            try geom.errors_mod.propagateResource(err);
+            if (err == error.EmptyMesh) return err;
+        }
+        std.mem.rotate(V, base, 1);
+    }
+    return error.BooleanOperationFailed;
+}
+
 pub noinline fn halfSpace(a: A, file: *File, item: Entity, left: PolySolid, issues: ?*geom.diagnostic.Issues, quality: ?geom.quality_options.Resolved) !PolySolid {
     @branchHint(.cold);
     const surface = try refAt(file, item, 0);
