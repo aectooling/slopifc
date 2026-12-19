@@ -145,6 +145,55 @@ comptime {
     }
 }
 
+test "building scope selects non-element bodies per instance and reports unsupported placements" {
+    const diagnostics = @import("geom/diagnostics.zig");
+    const source = comptime @import("testing/step_fixture.zig").document("IFC4X3_ADD2", &.{
+        "#1=IFCDIRECTION((0.,0.,1.));",
+        "#2=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,2.,3.);",
+        "#3=IFCEXTRUDEDAREASOLID(#2,$,#1,4.);",
+        "#4=IFCSHAPEREPRESENTATION($,'bOdY','SweptSolid',(#3));",
+        "#5=IFCSHAPEREPRESENTATION($,'Axis','Curve3D',(#3));",
+        "#6=IFCPRODUCTDEFINITIONSHAPE($,$,(#5,#4));",
+        "#7=IFCPRODUCTDEFINITIONSHAPE($,$,(#5));",
+        "#8=IFCLINEARPLACEMENT($,$,$);",
+        "#10=IFCROADPART('empty',$,$,$,$,$,$,$,$,$,$);",
+        "#11=IFCROADPART('road',$,$,$,$,$,#6,$,$,$,$);",
+        "#12=IFCALIGNMENT('alignment',$,$,$,$,$,#6,$);",
+        "#13=IFCALIGNMENT('axis',$,$,$,$,$,#7,$);",
+        "#14=IFCREFERENT('ref',$,$,$,$,$,#6,$);",
+        "#15=IFCBUILDINGSTOREY('storey',$,$,$,$,$,#6,$,$,$);",
+        "#16=IFCSPACE('space',$,$,$,$,$,#6,$,$,$,$);",
+        "#17=IFCOPENINGELEMENT('opening',$,$,$,$,$,#6,$,$);",
+        "#18=IFCREFERENT('linear',$,$,$,$,#8,#6,$);",
+        "#19=IFCCARTESIANPOINT((0.,0.,0.));",
+        "#20=IFCSHAPEREPRESENTATION($,'Body','Point',(#19));",
+        "#21=IFCPRODUCTDEFINITIONSHAPE($,$,(#20));",
+        "#22=IFCANNOTATION('survey',$,$,$,$,$,#21,.SURVEY.);",
+        "#23=IFCANNOTATION('solid',$,$,$,$,$,#6,$);",
+        "#24=IFCSPATIALZONE('zone',$,$,$,$,$,#6,$,$);",
+        "#25=IFCEXTERNALSPATIALELEMENT('external',$,$,$,$,$,#6,$,$);",
+    });
+    const a = std.testing.allocator;
+    var file = IfcFile.init(a, "products.ifc");
+    defer file.deinit();
+    try file.loadFromBytes(source);
+    var records: [4]diagnostics.Record = undefined;
+    var report: diagnostics.Report = .{ .records = &records };
+    var result = try buildReported(a, &file, prepared.prepare_flag_scope_building, null, &report);
+    defer result.render_storage.deinit(a);
+    try std.testing.expectEqual(@as(u64, 6), report.counts.attempted_products);
+    try std.testing.expectEqual(@as(u64, 5), report.counts.exported_products);
+    try std.testing.expectEqualSlices(u64, &.{ 11, 12, 14, 15, 23 }, result.render_storage.entity_express_ids);
+    try std.testing.expectEqual(@as(usize, 1), report.stored_count);
+    try std.testing.expectEqual(@as(u64, 18), records[0].product_id);
+    try std.testing.expectEqual(diagnostics.Reason.unsupported_placement, records[0].reason);
+    var analytical = try build(a, &file, prepared.prepare_flag_scope_analytical);
+    defer analytical.render_storage.deinit(a);
+    try std.testing.expectEqualSlices(u64, &.{ 16, 24, 25 }, analytical.render_storage.entity_express_ids);
+    var strict: diagnostics.Report = .{ .mode = .strict };
+    try std.testing.expectError(error.IncompleteGeometry, buildSelectedReported(a, &file, prepared.prepare_flag_scope_building, null, &.{18}, &strict));
+}
+
 test "native geometry releases allocations on preparation failure" {
     var file = IfcFile.init(std.testing.allocator, "geometry.ifc");
     defer file.deinit();

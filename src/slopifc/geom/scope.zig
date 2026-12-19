@@ -93,10 +93,16 @@ const TypeDecision = enum(u2) {
     unknown,
     reject,
     accept,
+    inspect_representation,
+
+    fn matches(self: TypeDecision, file: *const IfcFile, inst: EntityInstance) bool {
+        return self == .accept or (self == .inspect_representation and represented(file, inst));
+    }
 };
 
 /// Cache the export decision once per interned type for generated schemas.
-/// Sites depend on the presence of a representation and bypass caching.
+/// For non-elements, cache the need to inspect each representation, never
+/// the result for the first product of that type.
 /// For other products in bundled IFC schemas, repeating schema
 /// name lookup and ancestry traversal for every instance wastes work on large
 /// topology-heavy files. Unknown schemas retain the instance-aware fallback.
@@ -127,16 +133,15 @@ pub const ProductFilter = struct {
             switch (self.decisions[type_id]) {
                 .accept => return true,
                 .reject => return false,
+                .inspect_representation => return represented(self.file, self.file.instanceAt(index)),
                 .unknown => {},
             }
         }
 
         const inst = self.file.instanceAt(index);
-        const matches = shouldExportProduct(self.file, inst.type_name, inst, self.opts);
-        if (cache_type and !inst.isType("IFCSITE")) {
-            self.decisions[type_id] = if (matches) .accept else .reject;
-        }
-        return matches;
+        const decision = classify(self.file, inst.type_name, inst, self.opts);
+        if (cache_type) self.decisions[type_id] = decision;
+        return decision.matches(self.file, inst);
     }
 };
 
@@ -153,23 +158,52 @@ pub fn isFeatureSubtraction(file: *const IfcFile, type_name: []const u8) bool {
         schemaIsA(file, type_name, "IFCFEATUREELEMENTSUBTRACTION");
 }
 
-/// True when `type_name` is an IfcSpace (analytical room product).
+/// Spatial volumes use the analytical scope and its FootPrint preference.
+pub const analytical_types = [_][]const u8{ "IFCSPACE", "IFCSPATIALZONE", "IFCEXTERNALSPATIALELEMENT" };
+
 pub fn isSpace(file: *const IfcFile, type_name: []const u8) bool {
-    return schemaIsA(file, type_name, "IFCSPACE");
+    const isA = common.schemaIsAFor(file.header.schemaName() orelse return false) orelse return false;
+    for (analytical_types) |root| if (isA(type_name, root)) return true;
+    return false;
 }
 
 /// Whether a product instance should be walked for mesh export under `opts`.
 pub fn shouldExportProduct(file: *const IfcFile, type_name: []const u8, inst: EntityInstance, opts: ConvertGeomOptions) bool {
-    if (opts.scopes.building and std.ascii.eqlIgnoreCase(type_name, "IFCSITE")) return inst.refIdAt(6) != null;
-    if (opts.scopes.building and common.isElementFor(file, type_name, inst) and
-        !isFeatureSubtraction(file, type_name))
-    {
-        return true;
+    return classify(file, type_name, inst, opts).matches(file, inst);
+}
+
+fn classify(file: *const IfcFile, type_name: []const u8, inst: EntityInstance, opts: ConvertGeomOptions) TypeDecision {
+    if (isFeatureSubtraction(file, type_name)) return if (opts.scopes.void) .accept else .reject;
+    if (isSpace(file, type_name)) return if (opts.scopes.analytical) .accept else .reject;
+    if (!opts.scopes.building) return .reject;
+    if (std.ascii.eqlIgnoreCase(type_name, "IFCSITE")) return .inspect_representation;
+    if (common.isElementFor(file, type_name, inst)) return .accept;
+    return if (schemaIsA(file, type_name, "IFCPRODUCT")) .inspect_representation else .reject;
+}
+
+/// Products admitted only on the strength of an explicit Body representation.
+pub fn requiresBody(file: *const IfcFile, inst: EntityInstance) bool {
+    return !inst.isType("IFCSITE") and classify(file, inst.type_name, inst, .{}) == .inspect_representation;
+}
+
+/// Survey markers and linework often use Body in a 3D context. They are
+/// outside mesh export, while surface annotations can be road markings.
+pub fn annotationLinework(rep_type: []const u8) bool {
+    for ([_][]const u8{ "Point", "PointCloud", "Curve", "Curve2D", "Curve3D", "GeometricCurveSet", "Annotation2D" }) |name| {
+        if (std.ascii.eqlIgnoreCase(rep_type, name)) return true;
     }
-    if (opts.scopes.analytical and isSpace(file, type_name)) {
-        return true;
-    }
-    if (opts.scopes.void and isFeatureSubtraction(file, type_name)) {
+    return false;
+}
+
+fn represented(file: *const IfcFile, inst: EntityInstance) bool {
+    // Preserve the site fallback. Other products (e.g. alignments) often
+    // have just an Axis or FootPrint, which is not a physical body.
+    if (inst.isType("IFCSITE")) return inst.refIdAt(6) != null;
+    const shape = file.refAt(inst, 6) orelse return false;
+    for (shape.listAt(2) orelse return false) |arg| {
+        const rep = file.byId(arg.value.asRef() orelse continue) orelse continue;
+        if (!std.ascii.eqlIgnoreCase(rep.stringAt(1) orelse continue, "Body")) continue;
+        if (inst.isType("IFCANNOTATION") and annotationLinework(rep.stringAt(2) orelse "")) continue;
         return true;
     }
     return false;

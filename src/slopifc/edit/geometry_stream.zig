@@ -144,14 +144,17 @@ fn faceInverse(view: roles.View, leaves: *const roles.TopologyLeaves, types: Typ
 /// rows) and the plain face bounds. Unedited base rows read the store's
 /// type column; touched and appended rows read the pin.
 pub fn scanRows(a: std.mem.Allocator, borrow: *const pin.Borrow, kinds: *const refresh.Kinds, types: Types, flags: u32, products: *std.ArrayList(u32), face_bounds: *std.ArrayList(u32)) !void {
-    const Want = enum(u8) { none, product, face_bound };
+    const Want = enum(u8) { none, product, inspect_representation, face_bound };
     const count = borrow.schema().entityCount();
     const want = try a.alloc(Want, count);
     defer a.free(want);
     for (want, 0..) |*entry, raw| {
         const t: u16 = @intCast(raw);
         const kind = kinds.of(t) orelse refresh.Kinds.Kind{};
-        entry.* = if (kind.product and kinds.rendered(t, flags) != false) .product else if (types.face_bound == t) .face_bound else .none;
+        entry.* = if (kind.product) blk: {
+            const selected = kinds.rendered(t, flags) orelse break :blk .inspect_representation;
+            break :blk if (selected) .product else .none;
+        } else if (types.face_bound == t) .face_bound else .none;
     }
     const store = borrow.snapshot.reader.file;
     var rows = borrow.rows();
@@ -164,6 +167,7 @@ pub fn scanRows(a: std.mem.Allocator, borrow: *const pin.Borrow, kinds: *const r
         switch (want[t]) {
             .none => {},
             .product => try products.append(a, slot),
+            .inspect_representation => if (kinds.matches(borrow, borrow.rowAt(slot) orelse continue, flags)) try products.append(a, slot),
             .face_bound => try face_bounds.append(a, slot),
         }
     }
@@ -173,6 +177,7 @@ pub fn scanRows(a: std.mem.Allocator, borrow: *const pin.Borrow, kinds: *const r
         switch (want[row.type_id]) {
             .none => {},
             .product => try products.append(a, row.slot),
+            .inspect_representation => if (kinds.matches(borrow, row, flags)) try products.append(a, row.slot),
             .face_bound => try face_bounds.append(a, row.slot),
         }
     }

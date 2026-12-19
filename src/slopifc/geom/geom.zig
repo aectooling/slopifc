@@ -4423,7 +4423,16 @@ fn walkElementGroupedCore(
 
     var placement_issues: diagnostics.Issues = .{};
     const placement = if (observer != null) mapping_mod.productPlacementReported(file, inst, &placement_issues) else try checkedUnreportedPlacement(file, inst);
-    if (observer) |observed| observed.record(0, placement_issues);
+    if (observer) |observed| {
+        // A linear or grid placement leaves only a partial transform.
+        // Do not draw infrastructure bodies at the origin or change the
+        // existing placement fallback for elements, sites and spaces.
+        if (placement_issues.incomplete() and scope_mod.requiresBody(file, inst)) {
+            observed.item(0, if (placement_issues.has(.unsupported_placement)) .unsupported else .failed, placement_issues);
+            return null;
+        }
+        observed.record(0, placement_issues);
+    }
     if (AffineFrame.init(placement) == null) {
         if (observer) |observed| {
             var issues: diagnostics.Issues = .{};

@@ -116,10 +116,12 @@ pub const Kinds = struct {
         inert: bool = false,
         mapped_item: bool = false,
         subtraction: bool = false,
-        /// IfcElement (the building scope) and IfcSpace (analytical).
+        /// Other products in building scope need a representation check.
         element: bool = false,
         space: bool = false,
-        _: u7 = 0,
+        site: bool = false,
+        annotation: bool = false,
+        _: u5 = 0,
     };
 
     kinds: []Kind,
@@ -166,7 +168,9 @@ pub const Kinds = struct {
                 .mapped_item = deps.isA(schema, t, &.{"IFCMAPPEDITEM"}),
                 .subtraction = deps.isA(schema, t, &.{"IFCFEATUREELEMENTSUBTRACTION"}),
                 .element = deps.isA(schema, t, &.{"IFCELEMENT"}),
-                .space = deps.isA(schema, t, &.{"IFCSPACE"}),
+                .space = deps.isA(schema, t, &cold_host.geom_scope.analytical_types),
+                .site = deps.isA(schema, t, &.{"IFCSITE"}),
+                .annotation = deps.isA(schema, t, &.{"IFCANNOTATION"}),
             };
             if (product) {
                 for (deps.product_attributes) |name| self.geometry[t] |= attrBit(schema, t, name);
@@ -202,9 +206,44 @@ pub const Kinds = struct {
     pub fn rendered(self: *const Kinds, t: u16, flags: u32) ?bool {
         const kind = self.of(t) orelse return null;
         if (!self.scoped or !kind.product) return null;
-        if (flags & prepared.prepare_flag_scope_building != 0 and kind.element and !kind.subtraction) return true;
-        if (flags & prepared.prepare_flag_scope_analytical != 0 and kind.space) return true;
-        if (flags & prepared.prepare_flag_scope_void != 0 and kind.subtraction) return true;
+        if (kind.subtraction) return flags & prepared.prepare_flag_scope_void != 0;
+        if (kind.space) return flags & prepared.prepare_flag_scope_analytical != 0;
+        if (flags & prepared.prepare_flag_scope_building == 0) return false;
+        return if (kind.element) true else null;
+    }
+
+    /// Mirror geom/scope.zig on the effective records of an edited scene.
+    /// Keep Axis-only alignments and unrepresented containers out of the
+    /// window roots as well as the patch and frame product counts.
+    pub fn matches(self: *const Kinds, borrow: *const pin.Borrow, row: pin.Row, flags: u32) bool {
+        if (self.rendered(row.type_id, flags)) |selected| return selected;
+        if (!self.scoped) return true;
+        const shape_ref = borrow.value(row, &.{6}) catch return false;
+        if (shape_ref.kind != .ref) return false;
+        const kind = self.of(row.type_id) orelse return false;
+        if (kind.site) return true;
+        const shape = borrow.byId(shape_ref.ref) orelse return false;
+        const reps = borrow.value(shape, &.{2}) catch return false;
+        if (reps.kind != .list) return false;
+        const lazy = cold_host.parser_lazy_value;
+        var members = lazy.ElementIterator.init(reps.inner);
+        while (members.next()) |raw| {
+            const value = lazy.scan(raw) orelse continue;
+            if (value.kind != .ref) continue;
+            const rep = borrow.byId(value.ref) orelse continue;
+            const name = borrow.value(rep, &.{1}) catch continue;
+            if (name.kind != .string) continue;
+            var decoded: [24]u8 = undefined;
+            const identifier = cold_host.parser_step_string.decodeStringPayloadBounded(name.payload, &decoded) catch continue;
+            if (!std.ascii.eqlIgnoreCase(identifier, "Body")) continue;
+            if (kind.annotation) {
+                const rep_type = borrow.value(rep, &.{2}) catch return true;
+                if (rep_type.kind != .string) return true;
+                const label = cold_host.parser_step_string.decodeStringPayloadBounded(rep_type.payload, &decoded) catch return true;
+                if (cold_host.geom_scope.annotationLinework(label)) continue;
+            }
+            return true;
+        }
         return false;
     }
 };
@@ -912,7 +951,7 @@ const Analysis = struct {
     /// In scope and with a representation, by the scene's flags.
     fn renderable(self: *const Analysis, borrow: *const pin.Borrow, id: u64, flags: u32) bool {
         const row = borrow.byId(id) orelse return false;
-        if (self.kinds.rendered(row.type_id, flags) == false) return false;
+        if (!self.kinds.matches(borrow, row, flags)) return false;
         const attribute = borrow.schema().attrIndex(row.type_id, "Representation") orelse return false;
         const value = edit.EditOverlay.attr(borrow.record(row), attribute) orelse return false;
         return !std.mem.eql(u8, std.mem.trim(u8, value, " \t\r\n"), "$");
@@ -1145,7 +1184,7 @@ pub const Scene = struct {
         var attempts: u32 = 0;
         while (try rows.next()) |row| {
             // Outside the scope, or no representation: nothing to upload.
-            if (self.kinds.rendered(row.type_id, self.flags) == false) continue;
+            if (!self.kinds.matches(borrow, row, self.flags)) continue;
             const representation = borrow.schema().attrIndex(row.type_id, "Representation") orelse continue;
             const value = edit.EditOverlay.attr(borrow.record(row), representation) orelse continue;
             if (std.mem.eql(u8, std.mem.trim(u8, value, " \t\r\n"), "$")) continue;
