@@ -7,6 +7,7 @@ const entity_mod = @import("../parser/entity_instance.zig");
 const EntityCursor = @import("../parser/entity_cursor.zig").EntityCursor;
 const ifc_file_mod = @import("../parser/ifc_file.zig");
 const tax = @import("taxonomy.zig");
+pub const advanced_brep = @import("advanced_brep.zig");
 const vec = @import("vec.zig");
 const bridge_holes = @import("bridge_holes.zig");
 const faceted_vertex_maps = @import("faceted_vertex_maps.zig");
@@ -1618,12 +1619,15 @@ fn strictNormalize(value: V3) ?V3 {
 
 /// Placement ref -> Mat4 (2D embedded in XY).
 fn placementRefTransform(file: *const IfcFile, ref_inst: ?EntityInstance) Mat4 {
-    const inst = ref_inst orelse return Mat4.identity();
+    return relativeAxisTransform(file, ref_inst orelse return Mat4.identity()) orelse Mat4.identity();
+}
+
+fn relativeAxisTransform(file: *const IfcFile, inst: EntityInstance) ?Mat4 {
     if (inst.isType("IFCAXIS2PLACEMENT3D")) {
-        const b = placement3Basis(file, inst) orelse return Mat4.identity();
+        const b = placement3Basis(file, inst) orelse return null;
         return Mat4.fromBasis(b);
     } else if (inst.isType("IFCAXIS2PLACEMENT2D")) {
-        const b2 = placement2Basis(file, inst) orelse return Mat4.identity();
+        const b2 = placement2Basis(file, inst) orelse return null;
         var b3 = defaultBasis3();
         b3.origin = .{ b2.origin[0], b2.origin[1], 0 };
         b3.x = .{ b2.x[0], b2.x[1], 0 };
@@ -1631,12 +1635,82 @@ fn placementRefTransform(file: *const IfcFile, ref_inst: ?EntityInstance) Mat4 {
         b3.z = .{ 0, 0, 1 };
         return Mat4.fromBasis(b3);
     }
-    return Mat4.identity();
+    return null;
 }
 
 fn localPlacementParent(file: *const IfcFile, placement: EntityInstance) ?EntityInstance {
     const parent = file.refAt(placement, 0) orelse return null;
-    return if (parent.isType("IFCLOCALPLACEMENT")) parent else null;
+    return if (parent.isType("IFCLOCALPLACEMENT") or parent.isType("IFCLINEARPLACEMENT")) parent else null;
+}
+
+/// Consecutive fasteners, piles and other parts often share one station.
+/// Cache the last relative frame and one fully validated identity ancestor
+/// chain for the immutable preparation pass. Workers never wait for another
+/// worker to finish a curve evaluation.
+pub const LinearPlacementCache = struct {
+    mutex: std.atomic.Mutex = .unlocked,
+    last: ?struct { id: u64, frame: Mat4 } = null,
+    identity_parent: ?u64 = null,
+
+    fn knownIdentity(self: *LinearPlacementCache, id: u64) bool {
+        if (!self.mutex.tryLock()) return false;
+        defer self.mutex.unlock();
+        return self.identity_parent == id;
+    }
+
+    fn rememberIdentity(self: *LinearPlacementCache, id: u64) void {
+        if (!self.mutex.tryLock()) return;
+        defer self.mutex.unlock();
+        self.identity_parent = id;
+    }
+
+    fn get(self: *LinearPlacementCache, id: u64) ?Mat4 {
+        if (!self.mutex.tryLock()) return null;
+        defer self.mutex.unlock();
+        const hit = self.last orelse return null;
+        return if (hit.id == id) hit.frame else null;
+    }
+
+    fn put(self: *LinearPlacementCache, id: u64, matrix: Mat4) void {
+        if (!self.mutex.tryLock()) return;
+        defer self.mutex.unlock();
+        self.last = .{ .id = id, .frame = matrix };
+    }
+};
+
+noinline fn linearRelative(file: *const IfcFile, placement: EntityInstance, cache: ?*LinearPlacementCache) ?Mat4 {
+    if (cache) |c| if (c.get(placement.id)) |hit| return hit;
+    const position = file.refAt(placement, 1) orelse return null;
+    if (!position.isType("IFCAXIS2PLACEMENTLINEAR")) return null;
+    const point = file.refAt(position, 0) orelse return null;
+    if (!point.isType("IFCPOINTBYDISTANCEEXPRESSION")) return null;
+    const axis = position.valueAt(1) orelse return null;
+    const reference = position.valueAt(2) orelse return null;
+    const frame = if (@import("linear_axis.zig").pointFrame(file, point)) |station| oriented: {
+        // Axis and RefDirection are relative to the moving curve frame.
+        if (axis == .omitted and reference == .omitted) break :oriented station;
+        var basis = defaultBasis3();
+        basis.z = strictPlacementDirection(file, position, 1, 3, basis.z) orelse return null;
+        const x = strictPlacementDirection(file, position, 2, 3, basis.x) orelse return null;
+        basis.y = strictNormalize(vec.cross(basis.z, x)) orelse return null;
+        basis.x = vec.cross(basis.y, basis.z);
+        break :oriented Mat4.mul(station, Mat4.fromBasis(basis));
+    } else fallback: {
+        // IFC4.3 permits an explicit CartesianPosition when the application
+        // cannot evaluate the referenced alignment.
+        const cartesian = file.refAt(placement, 2) orelse return null;
+        if (!cartesian.isType("IFCAXIS2PLACEMENT3D")) return null;
+        break :fallback strictAxisPlacementTransform(file, cartesian.id) orelse return null;
+    };
+    for (frame.m) |v| if (!std.math.isFinite(v)) return null;
+    if (!frame.isRigid()) return null;
+    if (cache) |c| c.put(placement.id, frame);
+    return frame;
+}
+
+fn relativePlacement(file: *const IfcFile, placement: EntityInstance) Mat4 {
+    if (placement.isType("IFCLINEARPLACEMENT")) return linearRelative(file, placement, null) orelse Mat4.identity();
+    return placementRefTransform(file, file.refAt(placement, 1));
 }
 
 /// Brent's cycle detector observes the same parent walk used for composition.
@@ -1661,12 +1735,12 @@ const PlacementCycleGuard = struct {
 fn composeLocalPlacement(file: *const IfcFile, start: EntityInstance) PlacementError!Mat4 {
     // Validation can retain duplicate IDs: the supplied start row need not
     // be the canonical byId row. All parent lookups resolve canonical rows.
-    const relative_start = placementRefTransform(file, file.refAt(start, 1));
+    const relative_start = relativePlacement(file, start);
     var result = Mat4.mul(relative_start, Mat4.identity());
     var current = localPlacementParent(file, start);
     var cycle: PlacementCycleGuard = .{ .checkpoint = (current orelse return result).id };
     while (current) |placement| {
-        const relative = placementRefTransform(file, file.refAt(placement, 1));
+        const relative = relativePlacement(file, placement);
         result = Mat4.mul(relative, result);
         current = localPlacementParent(file, placement);
         if (current) |parent| if (cycle.repeated(parent.id)) return error.LocalPlacementCycle;
@@ -1681,7 +1755,7 @@ fn localPlacementTransform(file: *const IfcFile, placement: EntityInstance) Mat4
 
 pub fn productPlacementTransform(file: *const IfcFile, product: EntityInstance) Mat4 {
     const op = file.refAt(product, 5) orelse return Mat4.identity();
-    if (op.isType("IFCLOCALPLACEMENT")) return localPlacementTransform(file, op);
+    if (op.isType("IFCLOCALPLACEMENT") or op.isType("IFCLINEARPLACEMENT")) return localPlacementTransform(file, op);
     return placementRefTransform(file, op);
 }
 
@@ -1707,6 +1781,10 @@ fn inspectPlacementAttribute(file: *const IfcFile, owner: EntityInstance, index:
 /// Resolve and diagnose the same placement chain in one composition pass.
 /// An omitted ObjectPlacement is identity; an invalid supplied placement is not.
 pub fn productPlacementReported(file: *const IfcFile, product: EntityInstance, issues: *diagnostics.Issues) Mat4 {
+    return productPlacementCached(file, product, issues, null) orelse Mat4.identity();
+}
+
+pub fn productPlacementCached(file: *const IfcFile, product: EntityInstance, issues: *diagnostics.Issues, cache: ?*LinearPlacementCache) ?Mat4 {
     const id = product.refIdAt(5) orelse {
         if (product.valueAt(5)) |value| if (value != .omitted) issues.addDetail(.invalid_placement, .invalid_placement, product.id);
         return Mat4.identity();
@@ -1719,23 +1797,41 @@ pub fn productPlacementReported(file: *const IfcFile, product: EntityInstance, i
     var cycle: PlacementCycleGuard = .{ .checkpoint = current.id };
     const previous_issues = issues.*;
     var result = Mat4.identity();
+    var identity_parent: ?u64 = null;
     while (true) {
-        if (!current.isType("IFCLOCALPLACEMENT")) {
+        if (current.isType("IFCLOCALPLACEMENT")) {
+            const relative = file.refAt(current, 1);
+            inspectPlacementAttribute(file, current, 1, issues);
+            const transform = if (relative) |position| relativeAxisTransform(file, position) orelse invalid: {
+                if (position.isType("IFCAXIS2PLACEMENT3D") or position.isType("IFCAXIS2PLACEMENT2D")) {
+                    issues.addDetail(.invalid_placement, .invalid_placement, position.id);
+                } else issues.addDetail(.unsupported_placement, .unsupported_type, position.id);
+                break :invalid Mat4.identity();
+            } else invalid: {
+                issues.addDetail(.invalid_placement, .invalid_placement, current.id);
+                break :invalid Mat4.identity();
+            };
+            if (identity_parent != null and !transform.isIdentity()) identity_parent = null;
+            result = Mat4.mul(transform, result);
+        } else if (current.isType("IFCLINEARPLACEMENT")) {
+            const relative = linearRelative(file, current, cache) orelse {
+                issues.addDetail(.unsupported_placement, .unsupported_type, current.id);
+                return null;
+            };
+            result = Mat4.mul(relative, result);
+            if (cache) |c| {
+                // Parts along an alignment often share several identity local
+                // ancestors. Only skip a previously validated, acyclic chain.
+                identity_parent = current.refIdAt(0);
+                if (identity_parent) |parent| if (c.knownIdentity(parent)) return result;
+            }
+        } else {
             issues.addDetail(.unsupported_placement, .unsupported_type, current.id);
             return result;
         }
-        const relative = file.refAt(current, 1);
-        inspectPlacementAttribute(file, current, 1, issues);
-        if (relative) |position| {
-            if (position.isType("IFCAXIS2PLACEMENT3D")) {
-                if (placement3Basis(file, position) == null) issues.addDetail(.invalid_placement, .invalid_placement, position.id);
-            } else if (position.isType("IFCAXIS2PLACEMENT2D")) {
-                if (placement2Basis(file, position) == null) issues.addDetail(.invalid_placement, .invalid_placement, position.id);
-            } else issues.addDetail(.unsupported_placement, .unsupported_type, position.id);
-        } else issues.addDetail(.invalid_placement, .invalid_placement, current.id);
-        result = Mat4.mul(placementRefTransform(file, relative), result);
         const parent_id = current.refIdAt(0) orelse {
             if (current.valueAt(0)) |value| if (value != .omitted) issues.addDetail(.invalid_placement, .invalid_placement, current.id);
+            if (identity_parent) |parent| if (issues.bits == 0) cache.?.rememberIdentity(parent);
             return result;
         };
         current = file.byId(parent_id) orelse {
@@ -2134,12 +2230,14 @@ fn isGeometryItem(item: EntityInstance) bool {
     return item.isType("IFCEXTRUDEDAREASOLID") or
         item.isType("IFCREVOLVEDAREASOLID") or
         item.isType("IFCFACETEDBREP") or
+        item.isType("IFCADVANCEDBREP") or
         item.isType("IFCSHELLBASEDSURFACEMODEL") or
         item.isType("IFCFACEBASEDSURFACEMODEL") or
         item.isType("IFCPOLYGONALFACESET") or
         item.isType("IFCTRIANGULATEDFACESET") or
         item.isType("IFCTESSELLATEDFACESET") or
         item.isType("IFCBOOLEANCLIPPINGRESULT") or
+        item.isType("IFCSECTIONEDSOLIDHORIZONTAL") or
         solidTail(item, "IFCBOOLEANRESULT", "IFCSWEPTDISKSOLID");
 }
 
@@ -2589,12 +2687,12 @@ fn orient2(a: V2, b: V2, c: V2) f64 {
     return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
 }
 
-fn pointInTri2(p: V2, a: V2, b: V2, c: V2) bool {
+fn pointInTri2(p: V2, a: V2, b: V2, c: V2, epsilon: f64) bool {
     const o1 = orient2(a, b, p);
     const o2 = orient2(b, c, p);
     const o3 = orient2(c, a, p);
-    const has_neg = (o1 < 0) or (o2 < 0) or (o3 < 0);
-    const has_pos = (o1 > 0) or (o2 > 0) or (o3 > 0);
+    const has_neg = (o1 < -epsilon) or (o2 < -epsilon) or (o3 < -epsilon);
+    const has_pos = (o1 > epsilon) or (o2 > epsilon) or (o3 > epsilon);
     return !(has_neg and has_pos);
 }
 
@@ -2643,6 +2741,11 @@ fn earclip2WithPolicy(alloc: std.mem.Allocator, pts2: []const V2, idx: *std.Arra
         }
     }
 
+    // On subdivided straight sides, a rotation can make collinear points
+    // appear to form an ear, or put one just outside a proposed diagonal.
+    // Prefer robust ears without moving or removing perimeter vertices.
+    // Leave budgeted cuts (including hole bridges) on their original policy.
+    var edge_slack = if (work_left == null) @abs(signed_area) * 1e-10 else 0;
     var guard: usize = 0;
     const guard_max = idx.items.len * idx.items.len + 8;
     while (idx.items.len > 3 and guard < guard_max) : (guard += 1) {
@@ -2663,7 +2766,7 @@ fn earclip2WithPolicy(alloc: std.mem.Allocator, pts2: []const V2, idx: *std.Arra
                 left.* -= 1;
             }
             // Reflex vertex → not an ear.
-            if (orient2(a, b, c) <= face_orientation_epsilon) continue;
+            if (orient2(a, b, c) <= @max(face_orientation_epsilon, edge_slack)) continue;
 
             if (work_left) |left| {
                 if (n > left.*) return error.GeometryTooLarge;
@@ -2678,7 +2781,7 @@ fn earclip2WithPolicy(alloc: std.mem.Allocator, pts2: []const V2, idx: *std.Arra
                 if (k == i_prev or k == i or k == i_next) continue;
                 const pk = pts2[idx.items[k]];
                 if (vec.distance2(pk, a) < 1e-12 or vec.distance2(pk, b) < 1e-12 or vec.distance2(pk, c) < 1e-12) continue;
-                if (pointInTri2(pk, a, b, c)) {
+                if (pointInTri2(pk, a, b, c, edge_slack)) {
                     inside = true;
                     break;
                 }
@@ -2689,13 +2792,45 @@ fn earclip2WithPolicy(alloc: std.mem.Allocator, pts2: []const V2, idx: *std.Arra
             clipped = true;
             break;
         }
-        if (!clipped) break; // degenerate / self-intersecting; stop
+        if (!clipped) {
+            if (edge_slack == 0) break;
+            // A real thin feature may have no other valid diagonal.
+            edge_slack = 0;
+        }
     }
     if (idx.items.len == 3) {
         try out_tris.append(alloc, .{ idx.items[0], idx.items[1], idx.items[2] });
         return true;
     }
     return false;
+}
+
+test "faceted cuts preserve subdivided edges without clipping sliver ears" {
+    // The first ordering starts at a corner whose diagonal nearly coincides
+    // with the opposite edge. The second starts on the subdivided edge.
+    const ring = [_]V3{
+        .{ 0, 2, 0 },      .{ 0, 0, 0 },      .{ 1, -1e-12, 0 },
+        .{ 2, -1e-12, 0 }, .{ 3, -1e-12, 0 }, .{ 4, 0, 0 },
+    };
+    for (0..ring.len) |start| {
+        var points: [ring.len]V3 = undefined;
+        for (&points, 0..) |*p, i| p.* = ring[(start + i) % ring.len];
+        var projected: [32]V2 = undefined;
+        var storage: [32][3]u32 = undefined;
+        var triangles: std.ArrayListUnmanaged([3]u32) = undefined;
+        try std.testing.expect(try earclipSmallPolygon(std.testing.allocator, &points, &projected, &storage, &triangles, null));
+        try std.testing.expectEqual(ring.len - 2, triangles.items.len);
+        var edges: [ring.len][ring.len]i8 = @splat(@splat(0));
+        for (triangles.items) |t| {
+            try std.testing.expect(orient2(projected[t[0]], projected[t[1]], projected[t[2]]) > 1);
+            for (t, 0..) |a, i| {
+                const b = t[(i + 1) % 3];
+                edges[a][b] += 1;
+                edges[b][a] -= 1;
+            }
+        }
+        for (0..ring.len) |i| try std.testing.expectEqual(1, edges[i][(i + 1) % ring.len]);
+    }
 }
 
 fn projectRings2d(
@@ -2780,7 +2915,7 @@ fn appendCertifiedPair(
 }
 
 /// Bridge holes greedily (nearest first — list order tangles multi-hole faces), then ear-clip.
-fn appendPolygonWithHoles(
+pub fn appendPolygonWithHoles(
     alloc: std.mem.Allocator,
     verts: *std.ArrayListUnmanaged(tax.Point3),
     tris: *std.ArrayListUnmanaged([3]u32),
@@ -3344,7 +3479,7 @@ fn faceBoundForward(orientation: ?[]const u8) bool {
 
 const FaceBound = struct { loop_id: u64, forward: bool, outer: bool };
 
-fn faceBoundAt(file: *const IfcFile, id: u64) ?FaceBound {
+pub fn faceBoundAt(file: *const IfcFile, id: u64) ?FaceBound {
     if (file.cursorById(id)) |cursor| {
         return .{
             .loop_id = cursor.faceBoundLoopRef() orelse return null,
@@ -4420,6 +4555,82 @@ pub fn resolveLocalPlacement(file: *const IfcFile, lp: EntityInstance) Placement
 
 const parser = @import("../parser/parser.zig");
 
+test "linear placement composes offsets, direction overrides and local parents without caching cycles" {
+    const src = step_fixture.document("IFC4X3_ADD2", &.{
+        "#1=IFCCARTESIANPOINT((0.,0.,0.));",
+        "#2=IFCCARTESIANPOINT((0.,20.,0.));",
+        "#3=IFCPOLYLINE((#1,#2));",
+        "#4=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(3.),4.,6.,2.,#3);",
+        "#5=IFCAXIS2PLACEMENTLINEAR(#4,$,$);",
+        "#6=IFCCARTESIANPOINT((100.,200.,300.));",
+        "#7=IFCAXIS2PLACEMENT3D(#6,$,$);",
+        "#8=IFCLOCALPLACEMENT($,#7);",
+        "#9=IFCLINEARPLACEMENT(#8,#5,$);",
+        "#10=IFCREFERENT('r',$,$,$,$,#9,$,$);",
+        "#11=IFCDIRECTION((0.,1.,0.));",
+        "#12=IFCAXIS2PLACEMENTLINEAR(#4,$,#11);",
+        "#13=IFCLINEARPLACEMENT(#8,#12,$);",
+        "#14=IFCCARTESIANPOINT((1.,2.,3.));",
+        "#15=IFCAXIS2PLACEMENT3D(#14,$,$);",
+        "#16=IFCLOCALPLACEMENT(#13,#15);",
+        "#17=IFCBEAM('b',$,$,$,$,#16,$,$,$);",
+        "#18=IFCLINEARPLACEMENT(#19,#5,$);",
+        "#19=IFCLOCALPLACEMENT(#18,#15);",
+        "#20=IFCBEAM('c',$,$,$,$,#19,$,$,$);",
+        "#21=IFCAXIS2PLACEMENTLINEAR(#4,#11,#11);",
+        "#22=IFCLINEARPLACEMENT(#8,#21,$);",
+        "#23=IFCBEAM('bad',$,$,$,$,#22,$,$,$);",
+        "#24=IFCELLIPSE(#15,2.,1.);",
+        "#25=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(3.),$,$,$,#24);",
+        "#26=IFCAXIS2PLACEMENTLINEAR(#25,$,$);",
+        "#27=IFCLINEARPLACEMENT(#8,#26,#15);",
+        "#28=IFCBEAM('fallback',$,$,$,$,#27,$,$,$);",
+        "#29=IFCAXIS2PLACEMENT3D(#1,$,$);",
+        "#30=IFCLOCALPLACEMENT($,#29);",
+        "#31=IFCLOCALPLACEMENT(#30,#29);",
+        "#32=IFCLINEARPLACEMENT(#31,#5,$);",
+        "#33=IFCBEAM('identity',$,$,$,$,#32,$,$,$);",
+        "#34=IFCLOCALPLACEMENT(#30,#404);",
+        "#35=IFCLINEARPLACEMENT(#34,#5,$);",
+        "#36=IFCBEAM('missing',$,$,$,$,#35,$,$,$);",
+    });
+    var file = try parser.parseBytes(std.testing.allocator, src, "linear.ifc");
+    defer file.deinit();
+    var issues: diagnostics.Issues = .{};
+    var cache: LinearPlacementCache = .{};
+    const station = productPlacementCached(&file, file.byId(10).?, &issues, &cache).?;
+    try std.testing.expectEqual(V3{ 96, 205, 306 }, station.transformPoint(.{ 0, 0, 0 }));
+    try std.testing.expectEqual(V3{ 0, 1, 0 }, station.transformVec(.{ 1, 0, 0 }));
+    const beam = file.byId(17).?;
+    const transform = productPlacementCached(&file, beam, &issues, &cache).?;
+    try std.testing.expectEqual(V3{ 95, 203, 309 }, transform.transformPoint(.{ 0, 0, 0 }));
+    try std.testing.expectEqual(V3{ -1, 0, 0 }, transform.transformVec(.{ 1, 0, 0 }));
+    try std.testing.expectEqual(transform.m, productPlacementCached(&file, beam, &issues, &cache).?.m);
+    try std.testing.expectEqual(transform.m, productPlacementTransform(&file, beam).m);
+    const fallback = productPlacementCached(&file, file.byId(28).?, &issues, &cache).?;
+    try std.testing.expectEqual(V3{ 101, 202, 303 }, fallback.transformPoint(.{ 0, 0, 0 }));
+    try std.testing.expect(!cache.knownIdentity(8));
+    const shared = file.byId(33).?;
+    const expected = productPlacementTransform(&file, shared);
+    for (0..2) |_| {
+        try std.testing.expectEqual(expected.m, productPlacementCached(&file, shared, &issues, &cache).?.m);
+        try std.testing.expect(cache.knownIdentity(31));
+    }
+    try std.testing.expect(!issues.incomplete());
+    for (0..2) |_| {
+        var malformed: diagnostics.Issues = .{};
+        _ = productPlacementCached(&file, file.byId(36).?, &malformed, &cache);
+        try std.testing.expect(malformed.has(.invalid_placement));
+        try std.testing.expect(!cache.knownIdentity(34));
+    }
+    _ = productPlacementCached(&file, file.byId(20).?, &issues, &cache);
+    try std.testing.expect(issues.has(.placement_cycle));
+    try std.testing.expectError(error.LocalPlacementCycle, resolveLocalPlacement(&file, file.byId(19).?));
+    issues = .{};
+    try std.testing.expect(productPlacementCached(&file, file.byId(23).?, &issues, &cache) == null);
+    try std.testing.expect(issues.has(.unsupported_placement));
+}
+
 test "profile arcs respect unordered Cartesian and parameter trims" {
     const a = std.testing.allocator;
     const src = step_fixture.document("IFC2X3", &.{
@@ -4734,7 +4945,7 @@ test "multi-hole face: greedy bridge order triangulates far-listed holes" {
             const p = verts.items[tri[0]];
             const q = verts.items[tri[1]];
             const r = verts.items[tri[2]];
-            try std.testing.expect(!pointInTri2(center, .{ p[0], p[1] }, .{ q[0], q[1] }, .{ r[0], r[1] }));
+            try std.testing.expect(!pointInTri2(center, .{ p[0], p[1] }, .{ q[0], q[1] }, .{ r[0], r[1] }, 0));
         }
     }
 }

@@ -1,0 +1,522 @@
+//! Read an advanced shell once in its local frame. Both faces of a shared
+//! edge reuse exactly the same samples, in opposite traversal order.
+const std = @import("std");
+const mapping = @import("mapping.zig");
+const vec = @import("vec.zig");
+const tax = @import("taxonomy.zig");
+const curve_quality = @import("curve_quality.zig");
+const IfcFile = @import("../parser/ifc_file.zig").IfcFile;
+const entity = @import("../parser/entity_instance.zig");
+const Entity = entity.EntityInstance;
+const A = std.mem.Allocator;
+const V = tax.Point3;
+const Error = mapping.Error;
+const malformed = error.MalformedGeometry;
+const max_samples = 1 << 20;
+
+const Edge = struct {
+    start: u32,
+    end: u32,
+    first: u32,
+    count: u32,
+    paired: bool = false,
+};
+
+pub const Context = struct {
+    file: *const IfcFile,
+    alloc: A,
+    quality: ?curve_quality.Resolved,
+    verts: std.ArrayListUnmanaged(V) = .empty,
+    tris: std.ArrayListUnmanaged([3]u32) = .empty,
+    vertices: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+    edges: std.AutoHashMapUnmanaged(u64, Edge) = .empty,
+
+    fn vertex(ctx: *Context, id: u64) Error!u32 {
+        const slot = try ctx.vertices.getOrPut(ctx.alloc, id);
+        if (slot.found_existing) return slot.value_ptr.*;
+        const point = ctx.file.byId(id) orelse return malformed;
+        if (!point.isType("IFCVERTEXPOINT")) return malformed;
+        const p = mapping.strictCurvePoint(ctx.file, point.valueAt(0) orelse return malformed) catch return malformed;
+        if (ctx.verts.items.len >= max_samples) return error.GeometryTooLarge;
+        slot.value_ptr.* = @intCast(ctx.verts.items.len);
+        try ctx.verts.append(ctx.alloc, p);
+        return slot.value_ptr.*;
+    }
+
+    fn edge(ctx: *Context, id: u64) Error!Edge {
+        const slot = try ctx.edges.getOrPut(ctx.alloc, id);
+        if (slot.found_existing) {
+            if (slot.value_ptr.paired) return malformed;
+            slot.value_ptr.paired = true;
+            return slot.value_ptr.*;
+        }
+        const e = ctx.file.byId(id) orelse return malformed;
+        if (!e.isType("IFCEDGECURVE")) return error.UnsupportedEntity;
+        const start = try ctx.vertex(e.refIdAt(0) orelse return malformed);
+        const end = try ctx.vertex(e.refIdAt(1) orelse return malformed);
+        const curve = ctx.file.refAt(e, 2) orelse return malformed;
+        const first = ctx.verts.items.len;
+        try ctx.sample(curve, ctx.verts.items[start], ctx.verts.items[end], try flag(e, 3), start == end);
+        if (ctx.verts.items.len > max_samples) return error.GeometryTooLarge;
+        slot.value_ptr.* = .{ .start = start, .end = end, .first = @intCast(first), .count = @intCast(ctx.verts.items.len - first) };
+        return slot.value_ptr.*;
+    }
+
+    fn sample(ctx: *Context, original: Entity, start: V, end: V, sense: bool, closed: bool) Error!void {
+        var curve = original;
+        var forward = sense;
+        if (curve.isType("IFCTRIMMEDCURVE")) {
+            const from = try trimPoint(ctx.file, curve, 1);
+            const to = try trimPoint(ctx.file, curve, 2);
+            const tol = 1e-7 * @max(1, vec.distance(start, end));
+            if (vec.distance(from, if (sense) start else end) > tol or vec.distance(to, if (sense) end else start) > tol) return malformed;
+            forward = sense == try flag(curve, 3);
+            curve = ctx.file.refAt(curve, 0) orelse return malformed;
+        }
+        if (curve.isType("IFCLINE")) {
+            // The topological vertices bound an infinite straight line.
+            const origin = mapping.strictCurvePoint(ctx.file, curve.valueAt(0) orelse return malformed) catch return malformed;
+            const tangent = ctx.file.refAt(curve, 1) orelse return malformed;
+            if (!tangent.isType("IFCVECTOR") or !(try number(tangent, 1) > 0)) return malformed;
+            const u = mapping.strictPlacementDirection(ctx.file, tangent, 0, 3, @splat(0)) orelse return malformed;
+            const delta = vec.sub(end, start);
+            const along = vec.dot(delta, u);
+            if (!std.math.isFinite(along) or along == 0 or (along > 0) != forward) return malformed;
+            const tol = 1e-7 * @max(1, vec.length(delta));
+            if (!(vec.length(vec.cross(delta, u)) <= tol and vec.length(vec.cross(vec.sub(start, origin), u)) <= tol)) return malformed;
+            return;
+        }
+        if (curve.isType("IFCBSPLINECURVEWITHKNOTS")) {
+            if (curve.id != original.id) return error.UnsupportedEntity;
+            return @import("advanced_curved.zig").sample(ctx, curve, start, end, forward);
+        }
+        if (!curve.isType("IFCCIRCLE")) return error.UnsupportedEntity;
+        const frame = try placement(ctx.file, curve);
+        const radius = try number(curve, 1);
+        if (radius <= 0) return malformed;
+        const centre = frame.transformPoint(@splat(0));
+        const axis = frame.transformVec(.{ 0, 0, if (forward) 1 else -1 });
+        const a = vec.sub(start, centre);
+        const b = vec.sub(end, centre);
+        for ([_]V{ a, b }) |p| {
+            if (@abs(vec.length(p) - radius) > radius * 1e-6 or @abs(vec.dot(axis, p)) > radius * 1e-6) return malformed;
+        }
+        const tangent = vec.cross(axis, a);
+        // The triple product of a closed edge is only mathematically zero.
+        // Roundoff about a tilted axis can turn a full turn into a tiny arc.
+        var span = if (closed) std.math.tau else std.math.atan2(vec.dot(b, tangent), vec.dot(a, b));
+        if (span <= 0) span += std.math.tau;
+        if (!std.math.isFinite(span)) return malformed;
+        const n = if (ctx.quality) |q| try q.segments(radius, span, 3) else @max(3, @as(usize, @intFromFloat(@ceil(32 * span / std.math.tau))));
+        if (n > max_samples - ctx.verts.items.len) return error.GeometryTooLarge;
+        try ctx.verts.ensureUnusedCapacity(ctx.alloc, n - 1);
+        for (1..n) |i| {
+            const angle = span * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(n));
+            ctx.verts.appendAssumeCapacity(vec.add(centre, vec.add(vec.scale(a, @cos(angle)), vec.scale(tangent, @sin(angle)))));
+        }
+    }
+
+    fn ring(ctx: *Context, bound: Entity, sizes: ?*std.ArrayListUnmanaged(usize)) Error![]u32 {
+        const b = mapping.faceBoundAt(ctx.file, bound.id) orelse return malformed;
+        const loop = ctx.file.byId(b.loop_id) orelse return malformed;
+        if (!loop.isType("IFCEDGELOOP")) return error.UnsupportedEntity;
+        const refs = loop.listAt(0) orelse return malformed;
+        if (refs.len == 0) return malformed;
+        if (refs.len > max_samples) return error.GeometryTooLarge;
+        const positive = b.forward;
+        var indices: std.ArrayListUnmanaged(u32) = .empty;
+        var previous: ?u32 = null;
+        for (0..refs.len) |k| {
+            const oe = ctx.file.byId(refs[if (positive) k else refs.len - 1 - k].value.asRef() orelse return malformed) orelse return malformed;
+            if (!oe.isType("IFCORIENTEDEDGE")) return malformed;
+            const e = try ctx.edge(oe.refIdAt(2) orelse return malformed);
+            const forward = positive == try flag(oe, 3);
+            const begin = if (forward) e.start else e.end;
+            if (previous != null and previous.? != begin) return malformed;
+            previous = if (forward) e.end else e.start;
+            if (e.count + 1 > max_samples - indices.items.len) return error.GeometryTooLarge;
+            if (sizes) |counts| try counts.append(ctx.alloc, e.count + 1);
+            try indices.ensureUnusedCapacity(ctx.alloc, e.count + 1);
+            indices.appendAssumeCapacity(begin);
+            for (0..e.count) |j| {
+                indices.appendAssumeCapacity(e.first + @as(u32, @intCast(if (forward) j else e.count - 1 - j)));
+            }
+        }
+        if (indices.items.len < 3 or previous != indices.items[0]) return malformed;
+        return indices.items;
+    }
+
+    // Some exporters split the rings of a planar face into adjacent records
+    // that share the exact surface and sense. The first record contains an
+    // inward loop mislabeled as outer. Only join this pattern if the original
+    // edge loops identify exactly one outward boundary. The bridge validator
+    // checks nesting, then checkClosed verifies the shell's directed edges.
+    fn handleAdjacentPlanes(ctx: *Context, first: Entity, rest: []const entity.Argument) Error!?usize {
+        if (rest.len == 0 or !first.isType("IFCADVANCEDFACE")) return null;
+        const surface_id = first.refIdAt(1) orelse return malformed;
+        const first_bounds = first.listAt(0) orelse return malformed;
+        if (first_bounds.len != 1) return null;
+        var loops: std.ArrayListUnmanaged([]const u32) = .empty;
+        var extra: usize = 0;
+        for (rest) |ref| {
+            const other = ctx.file.byId(ref.value.asRef() orelse return malformed) orelse return malformed;
+            if (!other.isType("IFCADVANCEDFACE") or other.refIdAt(1) != surface_id or try flag(first, 2) != try flag(other, 2)) break;
+            const bounds = other.listAt(0) orelse return malformed;
+            if (bounds.len == 0) return malformed;
+            const b = mapping.faceBoundAt(ctx.file, bounds[0].value.asRef() orelse return malformed) orelse return malformed;
+            if (b.outer or b.forward) break;
+            if (extra == 0) {
+                const surface = ctx.file.byId(surface_id) orelse return malformed;
+                if (!surface.isType("IFCPLANE")) return null;
+                const id = first_bounds[0].value.asRef() orelse return malformed;
+                const first_bound = mapping.faceBoundAt(ctx.file, id) orelse return malformed;
+                if (!first_bound.outer or !first_bound.forward) return null;
+                const indices = try ctx.ring(ctx.file.byId(id) orelse return malformed, null);
+                // A correctly wound first face can be next to an independent
+                // face on the same surface. Consume this face alone.
+                const sense = try flag(first, 2);
+                const frame = try placement(ctx.file, surface);
+                const normal = frame.transformVec(.{ 0, 0, if (sense) 1 else -1 });
+                const origin = ctx.verts.items[indices[0]];
+                var signed_area: f64 = 0;
+                for (1..indices.len - 1) |i| {
+                    const a = vec.sub(ctx.verts.items[indices[i]], origin);
+                    const b_next = vec.sub(ctx.verts.items[indices[i + 1]], origin);
+                    signed_area += vec.dot(normal, vec.cross(a, b_next));
+                }
+                if (signed_area >= 0) {
+                    try plane(ctx, surface, sense, &.{indices}, 0, false);
+                    return 0;
+                }
+                try loops.append(ctx.alloc, indices);
+            }
+            for (bounds) |bound| {
+                if (loops.items.len >= 64) return error.GeometryTooLarge;
+                const ent = ctx.file.byId(bound.value.asRef() orelse return malformed) orelse return malformed;
+                if (!ent.isType("IFCFACEBOUND") or try flag(ent, 1)) return malformed;
+                const ring_indices = try ctx.ring(ent, null);
+                std.mem.reverse(u32, ring_indices);
+                try loops.append(ctx.alloc, ring_indices);
+            }
+            extra += 1;
+        }
+        if (extra == 0) return null;
+        try plane(ctx, ctx.file.byId(surface_id).?, try flag(first, 2), loops.items, null, true);
+        return extra;
+    }
+
+    fn face(ctx: *Context, f: Entity) Error!void {
+        if (!f.isType("IFCADVANCEDFACE")) return error.UnsupportedEntity;
+        const bounds = f.listAt(0) orelse return malformed;
+        if (bounds.len == 0) return malformed;
+        if (bounds.len > max_samples) return error.GeometryTooLarge;
+        const surface = ctx.file.refAt(f, 1) orelse return malformed;
+        const sense = try flag(f, 2);
+        const planar = surface.isType("IFCPLANE");
+        const cylinder = surface.isType("IFCCYLINDRICALSURFACE");
+        const loops = try ctx.alloc.alloc([]const u32, bounds.len);
+        var outer: ?usize = null;
+        var sizes: std.ArrayListUnmanaged(usize) = .empty;
+        for (bounds, 0..) |ref, i| {
+            const bound = ctx.file.byId(ref.value.asRef() orelse return malformed) orelse return malformed;
+            if (bound.isType("IFCFACEOUTERBOUND")) {
+                if (outer != null) return malformed;
+                outer = i;
+            } else if (!bound.isType("IFCFACEBOUND")) return malformed;
+            loops[i] = try ctx.ring(bound, if (planar or cylinder) null else &sizes);
+        }
+        if (planar) return plane(ctx, surface, sense, loops, outer, false);
+        if (loops.len != 1) return error.UnsupportedEntity;
+        if (cylinder) return @import("advanced_cylinder.zig").append(ctx, surface, sense, loops);
+        return @import("advanced_curved.zig").append(ctx, surface, sense, loops, sizes.items);
+    }
+};
+
+fn flag(e: Entity, index: usize) Error!bool {
+    const value = e.enumAt(index) orelse return malformed;
+    if (std.ascii.eqlIgnoreCase(value, ".T.")) return true;
+    if (std.ascii.eqlIgnoreCase(value, ".F.")) return false;
+    return malformed;
+}
+
+fn number(e: Entity, index: usize) Error!f64 {
+    const value = (e.valueAt(index) orelse return malformed).asReal() orelse return malformed;
+    return if (std.math.isFinite(value)) value else malformed;
+}
+
+fn placement(file: *const IfcFile, e: Entity) Error!mapping.Mat4 {
+    const pos = file.refAt(e, 0) orelse return malformed;
+    if (!pos.isType("IFCAXIS2PLACEMENT3D")) return malformed;
+    return mapping.strictAxisPlacementTransform(file, pos.id) orelse malformed;
+}
+
+fn trimPoint(file: *const IfcFile, tc: Entity, index: usize) Error!V {
+    const refs = tc.listAt(index) orelse return malformed;
+    if (refs.len != 1 or refs[0].value.asRef() == null) return error.UnsupportedEntity;
+    return mapping.strictCurvePoint(file, refs[0].value) catch return malformed;
+}
+
+fn key(p: V) [3]u64 {
+    var result: [3]u64 = undefined;
+    for (&result, p) |*slot, x| slot.* = if (x == 0) 0 else @bitCast(x);
+    return result;
+}
+
+fn plane(ctx: *Context, surface: Entity, sense: bool, loops: []const []const u32, outer: ?usize, split: bool) Error!void {
+    const frame = try placement(ctx.file, surface);
+    const origin = frame.transformPoint(@splat(0));
+    const n = frame.transformVec(.{ 0, 0, if (sense) 1 else -1 });
+    const rings = try ctx.alloc.alloc([]const V, loops.len);
+    var outward: ?usize = null;
+    var largest: f64 = 0;
+    var biggest: usize = 0;
+    for (loops, 0..) |ring, i| {
+        const points = try ctx.alloc.alloc(V, ring.len);
+        for (ring, points) |id, *p| {
+            p.* = ctx.verts.items[id];
+            const d = vec.sub(p.*, origin);
+            if (!(@abs(vec.dot(d, n)) <= 1e-7 * @max(1, vec.length(d)))) return malformed;
+        }
+        rings[i] = points;
+        const signed_area = vec.dot(vec.newellNormal(points), n);
+        if (split and signed_area > 0) {
+            if (outward != null or i == 0) return malformed;
+            outward = i;
+        }
+        const area = @abs(signed_area);
+        if (!(area > 0)) return malformed;
+        if (area > largest) {
+            largest = area;
+            biggest = i;
+        }
+    }
+    if (split and outward != biggest) return malformed;
+    if (outer != null and biggest != outer.?) return malformed;
+    std.mem.swap([]const V, &rings[0], &rings[biggest]);
+    // Reuse the faceted triangulator, including its bounded hole bridging.
+    // The face surface determines the normal even for a reversed bound.
+    var pts: std.ArrayListUnmanaged(V) = .empty;
+    var tris: std.ArrayListUnmanaged([3]u32) = .empty;
+    if (rings.len == 1 and rings[0].len > 4096) return error.GeometryTooLarge;
+    try mapping.appendPolygonWithHoles(ctx.alloc, &pts, &tris, rings[0], rings[1..], null, null);
+    if (tris.items.len == 0) return malformed;
+    var remap: []const u32 = loops[0];
+    if (rings.len > 1) {
+        var table: std.AutoHashMapUnmanaged([3]u64, u32) = .empty;
+        for (loops) |ring| for (ring) |id| {
+            const entry = try table.getOrPut(ctx.alloc, key(ctx.verts.items[id]));
+            if (entry.found_existing) return malformed;
+            entry.value_ptr.* = id;
+        };
+        const indices = try ctx.alloc.alloc(u32, pts.items.len);
+        for (indices, pts.items) |*index, p| index.* = table.get(key(p)) orelse return malformed;
+        remap = indices;
+    }
+    if (remap.len != pts.items.len) return malformed;
+    try ctx.tris.ensureUnusedCapacity(ctx.alloc, tris.items.len);
+    for (tris.items) |t| {
+        const a = pts.items[t[0]];
+        const area = vec.dot(n, vec.cross(vec.sub(pts.items[t[1]], a), vec.sub(pts.items[t[2]], a)));
+        if (!std.math.isFinite(area) or area == 0) return malformed;
+        var triangle = [3]u32{ remap[t[0]], remap[t[1]], remap[t[2]] };
+        if (area < 0) std.mem.swap(u32, &triangle[1], &triangle[2]);
+        ctx.tris.appendAssumeCapacity(triangle);
+    }
+}
+
+fn checkClosed(ctx: *Context) Error!void {
+    var sides: std.AutoHashMapUnmanaged([2]u32, u2) = .empty;
+    if (ctx.tris.items.len < 4) return malformed;
+    // Every internal side occurs exactly twice. Reserve the closed shell's
+    // side count once so the scratch arena does not retain old hash tables.
+    try sides.ensureTotalCapacity(ctx.alloc, @intCast(ctx.tris.items.len * 3 / 2));
+    var volume: f64 = 0;
+    const ref = ctx.verts.items[0];
+    for (ctx.tris.items) |tri| {
+        for (tri, 0..) |a, j| {
+            const b = tri[(j + 1) % 3];
+            if (a == b) return malformed;
+            const slot = try sides.getOrPut(ctx.alloc, .{ @min(a, b), @max(a, b) });
+            if (!slot.found_existing) slot.value_ptr.* = 0;
+            const direction: u2 = if (a < b) 1 else 2;
+            if ((slot.value_ptr.* & direction) != 0) return malformed;
+            slot.value_ptr.* |= direction;
+        }
+        const a = vec.sub(ctx.verts.items[tri[0]], ref);
+        const b = vec.sub(ctx.verts.items[tri[1]], ref);
+        const c = vec.sub(ctx.verts.items[tri[2]], ref);
+        volume += vec.dot(a, vec.cross(b, c));
+    }
+    if (!std.math.isFinite(volume) or volume <= 0 or sides.count() * 2 != ctx.tris.items.len * 3) return malformed;
+}
+
+pub fn collect(file: *const IfcFile, alloc: A, item: Entity, transform: mapping.Mat4, quality: ?curve_quality.Resolved) Error!?tax.Faceted {
+    if (!item.isType("IFCADVANCEDBREP")) return null;
+    const shell = file.refAt(item, 0) orelse return malformed;
+    if (!shell.isType("IFCCLOSEDSHELL")) return malformed;
+    const faces = shell.listAt(0) orelse return malformed;
+    if (faces.len == 0) return malformed;
+    if (faces.len > max_samples) return error.GeometryTooLarge;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var ctx = Context{ .file = file, .alloc = arena.allocator(), .quality = quality };
+    // Estimate the common quadrilateral shell. Cap the initial allocation
+    // so a malformed large list cannot force proportional scratch storage.
+    const n: u32 = @intCast(@min(faces.len, 128));
+    try ctx.edges.ensureTotalCapacity(ctx.alloc, 2 * n);
+    try ctx.vertices.ensureTotalCapacity(ctx.alloc, n + 2);
+    try ctx.verts.ensureTotalCapacity(ctx.alloc, n + 2);
+    try ctx.tris.ensureTotalCapacity(ctx.alloc, 2 * n);
+    var i: usize = 0;
+    while (i < faces.len) : (i += 1) {
+        const ref = faces[i];
+        const f = file.byId(ref.value.asRef() orelse return malformed) orelse return malformed;
+        if (try ctx.handleAdjacentPlanes(f, faces[i + 1 ..])) |extra| {
+            i += extra;
+        } else try ctx.face(f);
+        if (ctx.tris.items.len > max_samples or ctx.verts.items.len > max_samples) return error.GeometryTooLarge;
+    }
+    var edges = ctx.edges.valueIterator();
+    while (edges.next()) |e| if (!e.paired) return malformed;
+    try checkClosed(&ctx);
+    const vertices = try alloc.alloc(V, ctx.verts.items.len);
+    errdefer alloc.free(vertices);
+    for (vertices, ctx.verts.items) |*out, p| {
+        out.* = transform.transformPoint(p);
+        for (out.*) |x| if (!std.math.isFinite(x)) return malformed;
+    }
+    return .{ .verts = vertices, .tris = try alloc.dupe([3]u32, ctx.tris.items), .verts_are_welded = true };
+}
+
+test "advanced shell shares its edges, transforms once and rejects an open or inverted shell" {
+    const src = @import("../testing/step_fixture.zig").document("IFC4", &.{
+        @embedFile("../testing/advanced_tetrahedron.ifc.txt"),
+        "#7100=IFCCLOSEDSHELL((#7094,#7095,#7096));",
+        "#7101=IFCADVANCEDBREP(#7100);",
+        "#7102=IFCADVANCEDFACE((#7074),#7078,.F.);",
+        "#7103=IFCCLOSEDSHELL((#7094,#7095,#7096,#7102));",
+        "#7104=IFCADVANCEDBREP(#7103);",
+    });
+    const a = std.testing.allocator;
+    var file = try @import("../parser/parser.zig").parseBytes(a, src, "advanced-tetra.ifc");
+    defer file.deinit();
+    var t = mapping.Mat4.identity();
+    t.m[3] = 3;
+    const mesh = (try collect(&file, a, file.byId(7099).?, t, null)).?;
+    defer a.free(mesh.verts);
+    defer a.free(mesh.tris);
+    try std.testing.expectEqual(4, mesh.verts.len);
+    try std.testing.expectEqual(4, mesh.tris.len);
+    var volume6: f64 = 0;
+    for (mesh.verts) |v| try std.testing.expect(v[0] == 3 or v[0] == 4);
+    for (mesh.tris) |tri| volume6 += vec.dot(mesh.verts[tri[0]], vec.cross(mesh.verts[tri[1]], mesh.verts[tri[2]]));
+    try std.testing.expectEqual(1.0, volume6);
+    for ([_]u64{ 7101, 7104 }) |id| try std.testing.expectError(malformed, collect(&file, a, file.byId(id).?, t, null));
+}
+
+test "advanced shell split plane needs one opposite enclosing boundary" {
+    const src = @import("../testing/step_fixture.zig").document("IFC4", &.{
+        "#1=IFCCARTESIANPOINT((0.,0.,0.));",
+        "#2=IFCAXIS2PLACEMENT3D(#1,$,$);",
+        "#3=IFCPLANE(#2);",
+    });
+    var file = try @import("../parser/parser.zig").parseBytes(std.testing.allocator, src, "split.ifc");
+    defer file.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx = Context{ .alloc = arena.allocator(), .file = &file, .quality = null };
+    try ctx.verts.appendSlice(ctx.alloc, &.{
+        .{ 1, 1, 0 }, .{ 1, 2, 0 }, .{ 2, 2, 0 }, .{ 2, 1, 0 },
+        .{ 0, 0, 0 }, .{ 3, 0, 0 }, .{ 3, 3, 0 }, .{ 0, 3, 0 },
+        .{ 4, 1, 0 }, .{ 4, 2, 0 }, .{ 5, 2, 0 }, .{ 5, 1, 0 },
+    });
+    const outer = &[_]u32{ 4, 5, 6, 7 };
+    const hole = &[_]u32{ 0, 1, 2, 3 };
+    const surface = file.byId(3).?;
+    try std.testing.expectError(malformed, plane(&ctx, surface, true, &.{ &.{ 3, 2, 1, 0 }, outer }, null, true));
+    try std.testing.expectError(malformed, plane(&ctx, surface, true, &.{ hole, outer, &.{ 8, 9, 10, 11 } }, null, true));
+    try std.testing.expectEqual(0, ctx.tris.items.len);
+    try plane(&ctx, surface, true, &.{ hole, outer }, null, true);
+    try std.testing.expectEqual(8, ctx.tris.items.len);
+    var area: f64 = 0;
+    for (ctx.tris.items) |tri| {
+        const p = ctx.verts.items[tri[0]];
+        area += vec.cross(vec.sub(ctx.verts.items[tri[1]], p), vec.sub(ctx.verts.items[tri[2]], p))[2] * 0.5;
+    }
+    try std.testing.expectEqual(8.0, area);
+}
+
+test "advanced shell circular trims follow the edge sense and segment budget" {
+    const src = @import("../testing/step_fixture.zig").document("IFC4", &.{
+        "#1=IFCCARTESIANPOINT((0.,0.,0.));",
+        "#2=IFCAXIS2PLACEMENT3D(#1,$,$);",
+        "#3=IFCCIRCLE(#2,1.);",
+        "#4=IFCCARTESIANPOINT((1.,0.,0.));",
+        "#5=IFCCARTESIANPOINT((0.,1.,0.));",
+        "#6=IFCTRIMMEDCURVE(#3,(#4),(#5),.T.,.CARTESIAN.);",
+    });
+    var file = try @import("../parser/parser.zig").parseBytes(std.testing.allocator, src, "arc.ifc");
+    defer file.deinit();
+    var ctx = Context{
+        .alloc = std.testing.allocator,
+        .file = &file,
+        .quality = .{ .chord_error = 1, .max_angle = std.math.pi / 8.0, .max_segments = 4 },
+    };
+    defer ctx.verts.deinit(ctx.alloc);
+    const x = V{ 1, 0, 0 };
+    const y = V{ 0, 1, 0 };
+    const arc = file.byId(6).?;
+    try ctx.sample(arc, y, x, false, false);
+    try std.testing.expectEqual(3, ctx.verts.items.len);
+    try std.testing.expect(ctx.verts.items[0][1] > ctx.verts.items[2][1]);
+    for (ctx.verts.items) |p| {
+        try std.testing.expect(p[0] > 0 and p[1] > 0);
+        try std.testing.expectApproxEqAbs(1.0, vec.length(p), 1e-12);
+    }
+    try std.testing.expectError(malformed, ctx.sample(arc, x, y, false, false));
+    try std.testing.expectError(error.GeometryTooLarge, ctx.sample(file.byId(3).?, y, x, true, false));
+}
+
+test "advanced shell full circle on a tilted axis stays a full turn" {
+    const src = @import("../testing/step_fixture.zig").document("IFC4", &.{
+        "#1=IFCCARTESIANPOINT((0.,0.,0.));",
+        "#2=IFCDIRECTION((1.,2.,3.));",
+        "#3=IFCDIRECTION((1.,1.,-1.));",
+        "#4=IFCAXIS2PLACEMENT3D(#1,#2,#3);",
+        "#5=IFCCIRCLE(#4,1.7320508075688772);",
+        "#6=IFCCARTESIANPOINT((1.,1.,-1.));",
+        "#7=IFCVERTEXPOINT(#6);",
+        "#8=IFCEDGECURVE(#7,#7,#5,.T.);",
+        "#9=IFCEDGECURVE(#7,#7,#5,.F.);",
+    });
+    var file = try @import("../parser/parser.zig").parseBytes(std.testing.allocator, src, "closed-circle.ifc");
+    defer file.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx = Context{ .alloc = arena.allocator(), .file = &file, .quality = null };
+    for ([_]u64{ 8, 9 }) |id| {
+        const edge = try ctx.edge(id);
+        try std.testing.expectEqual(31, edge.count);
+        const opposite = ctx.verts.items[edge.first + 15];
+        try std.testing.expect(vec.distance(opposite, .{ -1, -1, 1 }) < 1e-12);
+    }
+}
+
+test "advanced shell preserves a correctly wound first face on a shared plane" {
+    const src = @import("../testing/step_fixture.zig").document("IFC4", &.{
+        @embedFile("../testing/advanced_tetrahedron.ifc.txt"),
+        "#7100=IFCFACEBOUND(#7043,.F.);",
+        "#7101=IFCADVANCEDFACE((#7100),#7048,.T.);",
+        "#7102=IFCCLOSEDSHELL((#7094,#7101));",
+    });
+    var file = try @import("../parser/parser.zig").parseBytes(std.testing.allocator, src, "adjacent.ifc");
+    defer file.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx = Context{ .alloc = arena.allocator(), .file = &file, .quality = null };
+    const faces = file.byId(7102).?.listAt(0).?;
+    try std.testing.expectEqual(@as(?usize, 0), try ctx.handleAdjacentPlanes(file.byId(7094).?, faces[1..]));
+    try std.testing.expectEqual(1, ctx.tris.items.len);
+    var edges = ctx.edges.valueIterator();
+    while (edges.next()) |e| try std.testing.expect(!e.paired);
+}

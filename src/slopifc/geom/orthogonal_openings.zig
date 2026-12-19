@@ -11,6 +11,99 @@ const max_planes = 96;
 // intermediate winding representable, even for overlapping openings.
 const max_triangles = std.math.maxInt(i16);
 const eps = 1e-8;
+
+const Level = [2]f64;
+const Section = struct { ring: [4]V, sill: Level, head: Level };
+
+fn samePlane(a: f64, b: f64) bool {
+    // The host comes from f32 storage, but cutter and placement are f64.
+    const delta = @abs(a - b);
+    return delta <= 1e-12 or (delta <= eps and @as(f32, @floatCast(a)) == @as(f32, @floatCast(b)));
+}
+
+// A stepped opening can have a wider reveal entirely outside the wall.
+// Require every triangle entering the wall to lie on one of four outward
+// facing planes. The head and sill may slope across the wall thickness.
+fn throughSection(cutter: tax.Faceted, y_min: f64, y_max: f64) ?Section {
+    if (y_max - y_min <= 2 * eps) return null;
+    var sides: [2][2]?Level = @splat(@splat(null));
+    for (cutter.tris) |t| {
+        const p = cutter.verts[t[0]];
+        const q = cutter.verts[t[1]];
+        const r = cutter.verts[t[2]];
+        const low = @min(p[1], q[1], r[1]);
+        const high = @max(p[1], q[1], r[1]);
+        if (low >= y_max or high <= y_min or samePlane(low, y_max) or samePlane(high, y_min)) continue;
+        if ((low > y_min and !samePlane(low, y_min)) or (high < y_max and !samePlane(high, y_max))) return null;
+        const normal = vec.cross(vec.sub(q, p), vec.sub(r, p));
+        const axis: usize = if (@abs(normal[0]) > @abs(normal[2])) 0 else 2;
+        if (normal[axis] == 0) return null;
+        const side = &sides[axis / 2][@intFromBool(normal[axis] > 0)];
+        const slope = if (axis == 2) -normal[1] / normal[2] else 0;
+        const ends = side.* orelse Level{ p[axis] + slope * (y_min - p[1]), p[axis] + slope * (y_max - p[1]) };
+        for ([_]V{ p, q, r }) |v| {
+            const x = ends[0] + (v[1] - y_min) / (y_max - y_min) * (ends[1] - ends[0]);
+            if (!std.math.isFinite(x) or @abs(v[axis] - x) > 1e-12) return null;
+        }
+        side.* = ends;
+    }
+    const x0 = (sides[0][0] orelse return null)[0];
+    const x1 = (sides[0][1] orelse return null)[0];
+    const sill = sides[1][0] orelse return null;
+    const head = sides[1][1] orelse return null;
+    const z0 = sill[0];
+    const z1 = head[0];
+    if (x1 - x0 <= eps or z1 - z0 <= eps or head[1] - sill[1] <= eps or
+        @as(f32, @floatCast(x0)) == @as(f32, @floatCast(x1)) or
+        @as(f32, @floatCast(z0)) == @as(f32, @floatCast(z1)) or
+        @as(f32, @floatCast(sill[1])) == @as(f32, @floatCast(head[1]))) return null;
+    const y = y_min - (y_max - y_min);
+    return .{ .ring = .{ .{ x0, y, z1 }, .{ x1, y, z1 }, .{ x1, y, z0 }, .{ x0, y, z0 } }, .sill = sill, .head = head };
+}
+
+pub fn throughRectangle(cutter: tax.Faceted, y_min: f64, y_max: f64) ?[4]V {
+    const section = throughSection(cutter, y_min, y_max) orelse return null;
+    if (section.sill[0] != section.sill[1] or section.head[0] != section.head[1]) return null;
+    return section.ring;
+}
+
+// Each level has one height on either face of the wall. If their order
+// agrees on both faces, the cell decomposition is valid across the wall.
+pub fn throughGrid(a: A, host: tax.Faceted, cutters: []const tax.Faceted) !?tax.Faceted {
+    const poly = @import("poly_csg.zig");
+    if (host.tris.len != 12 or cutters.len > max_planes) return null;
+    const b = poly.Box.of(host.verts);
+    const boxes = try a.alloc(tax.Faceted, cutters.len);
+    var levels: [max_planes]Level = undefined;
+    var n: usize = 0;
+    for (cutters, boxes) |cutter, *box| {
+        const section = throughSection(cutter, b.lo[1], b.hi[1]) orelse return null;
+        for ([_]Level{ section.sill, section.head }) |h| {
+            if (@min(h[0], h[1]) <= b.lo[2] + eps or @max(h[0], h[1]) >= b.hi[2] - eps) return null;
+            for (levels[0..n]) |v| {
+                if (samePlane(h[0], v[0]) and samePlane(h[1], v[1])) break;
+                if ((h[0] > v[0]) != (h[1] > v[1]) or @abs(h[0] - v[0]) <= eps or @abs(h[1] - v[1]) <= eps) return null;
+            } else {
+                if (n == levels.len) return null;
+                levels[n] = h;
+                n += 1;
+            }
+        }
+        box.* = try poly.extrude(a, &section.ring, .{ 0, 1, 0 }, 3 * (b.hi[1] - b.lo[1]));
+    }
+    const solid = try subtract(a, host, boxes) orelse return null;
+    const points = try a.dupe(V, solid.verts);
+    for (points) |*p| {
+        if (p[1] != b.hi[1]) continue;
+        for (levels[0..n]) |h| {
+            if (@abs(p[2] - h[0]) > eps) continue;
+            p[2] = h[1];
+            break;
+        }
+    }
+    return .{ .verts = points, .tris = solid.tris, .verts_are_welded = true };
+}
+
 const Grid = struct {
     axes: [3]std.ArrayList(f64) = @splat(.empty),
     shape: Index = undefined,
@@ -240,6 +333,26 @@ pub fn subtract(a: A, host: tax.Faceted, cutters: []const tax.Faceted) !?tax.Fac
         };
     };
     return .{ .verts = verts.items, .tris = tris.items, .verts_are_welded = true };
+}
+
+test "through grid preserves sloping sills and refuses crossing levels" {
+    const poly = @import("poly_csg.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const host = try poly.extrude(a, &.{ .{ 0, 0, 0 }, .{ 5, 0, 0 }, .{ 5, 1, 0 }, .{ 0, 1, 0 } }, .{ 0, 0, 1 }, 3);
+    const left = try poly.extrude(a, &.{ .{ 1, 0, 1 }, .{ 1, 1, 1.5 }, .{ 1, 1, 2 }, .{ 1, 0, 2 } }, .{ 1, 0, 0 }, 1);
+    const right = try poly.extrude(a, &.{ .{ 3, 0, 1 }, .{ 3, 1, 1.5 }, .{ 3, 1, 2 }, .{ 3, 0, 2 } }, .{ 1, 0, 0 }, 1);
+    const result = (try throughGrid(a, host, &.{ left, right })).?;
+    var budget = poly.Budget{};
+    try poly.validate(a, &budget, result);
+    var volume6: f64 = 0;
+    const pts = result.verts;
+    for (result.tris) |t| volume6 += vec.dot(pts[t[0]], vec.cross(pts[t[1]], pts[t[2]]));
+    try std.testing.expectEqual(@as(f64, 6 * (15 - 2 * 0.75)), volume6);
+    try std.testing.expect(throughRectangle(left, 0, 1) == null);
+    const level = try poly.extrude(a, &.{ .{ 3, 0, 1.25 }, .{ 3, 1, 1.25 }, .{ 3, 1, 2 }, .{ 3, 0, 2 } }, .{ 1, 0, 0 }, 1);
+    try std.testing.expect(try throughGrid(a, host, &.{ left, level }) == null);
 }
 
 test "orthogonal openings cut all one hundred windows in a ten by ten grid" {
