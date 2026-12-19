@@ -12,7 +12,7 @@ const A = std.mem.Allocator;
 const V = tax.Point3;
 const Error = mapping.Error;
 const malformed = error.MalformedGeometry;
-const max_samples = 1 << 20;
+pub const max_samples = 1 << 20;
 
 const Edge = struct {
     start: u32,
@@ -26,6 +26,7 @@ pub const Context = struct {
     file: *const IfcFile,
     alloc: A,
     quality: ?curve_quality.Resolved,
+    corrections: ?*const @import("advanced_intersection.zig").Corrections = null,
     verts: std.ArrayListUnmanaged(V) = .empty,
     tris: std.ArrayListUnmanaged([3]u32) = .empty,
     vertices: std.AutoHashMapUnmanaged(u64, u32) = .empty,
@@ -39,7 +40,8 @@ pub const Context = struct {
         const p = mapping.strictCurvePoint(ctx.file, point.valueAt(0) orelse return malformed) catch return malformed;
         if (ctx.verts.items.len >= max_samples) return error.GeometryTooLarge;
         slot.value_ptr.* = @intCast(ctx.verts.items.len);
-        try ctx.verts.append(ctx.alloc, p);
+        const resolved = if (ctx.corrections) |map| map.get(id) orelse p else p;
+        try ctx.verts.append(ctx.alloc, resolved);
         return slot.value_ptr.*;
     }
 
@@ -52,24 +54,35 @@ pub const Context = struct {
         }
         const e = ctx.file.byId(id) orelse return malformed;
         if (!e.isType("IFCEDGECURVE")) return error.UnsupportedEntity;
-        const start = try ctx.vertex(e.refIdAt(0) orelse return malformed);
-        const end = try ctx.vertex(e.refIdAt(1) orelse return malformed);
+        const start_id = e.refIdAt(0) orelse return malformed;
+        const end_id = e.refIdAt(1) orelse return malformed;
+        const start = try ctx.vertex(start_id);
+        const end = try ctx.vertex(end_id);
         const curve = ctx.file.refAt(e, 2) orelse return malformed;
         const first = ctx.verts.items.len;
-        try ctx.sample(curve, ctx.verts.items[start], ctx.verts.items[end], try flag(e, 3), start == end);
+        const corrected = if (ctx.corrections) |map| map.contains(start_id) or map.contains(end_id) else false;
+        try ctx.sampleEdge(curve, ctx.verts.items[start], ctx.verts.items[end], try flag(e, 3), start == end, if (corrected) e else null);
         if (ctx.verts.items.len > max_samples) return error.GeometryTooLarge;
         slot.value_ptr.* = .{ .start = start, .end = end, .first = @intCast(first), .count = @intCast(ctx.verts.items.len - first) };
         return slot.value_ptr.*;
     }
 
-    fn sample(ctx: *Context, original: Entity, start: V, end: V, sense: bool, closed: bool) Error!void {
+    pub fn sample(ctx: *Context, original: Entity, start: V, end: V, sense: bool, closed: bool) Error!void {
+        return ctx.sampleEdge(original, start, end, sense, closed, null);
+    }
+
+    fn sampleEdge(ctx: *Context, original: Entity, start: V, end: V, sense: bool, closed: bool, corrected_edge: ?Entity) Error!void {
         var curve = original;
         var forward = sense;
         if (curve.isType("IFCTRIMMEDCURVE")) {
             const from = try trimPoint(ctx.file, curve, 1);
             const to = try trimPoint(ctx.file, curve, 2);
-            const tol = 1e-7 * @max(1, vec.distance(start, end));
-            if (vec.distance(from, if (sense) start else end) > tol or vec.distance(to, if (sense) end else start) > tol) return malformed;
+            // Cartesian selectors still have to match the authored vertex.
+            // The intersection repair only changes where we sample the curve.
+            const a = if (corrected_edge) |edge_ref| try sourceVertex(ctx.file, edge_ref, 0) else start;
+            const b = if (corrected_edge) |edge_ref| try sourceVertex(ctx.file, edge_ref, 1) else end;
+            const tol = 1e-7 * @max(1, vec.distance(a, b));
+            if (vec.distance(from, if (sense) a else b) > tol or vec.distance(to, if (sense) b else a) > tol) return malformed;
             forward = sense == try flag(curve, 3);
             curve = ctx.file.refAt(curve, 0) orelse return malformed;
         }
@@ -250,6 +263,11 @@ fn placement(file: *const IfcFile, e: Entity) Error!mapping.Mat4 {
     return mapping.strictAxisPlacementTransform(file, pos.id) orelse malformed;
 }
 
+fn sourceVertex(file: *const IfcFile, edge: Entity, index: usize) Error!V {
+    const vertex = file.refAt(edge, index) orelse return malformed;
+    return mapping.strictCurvePoint(file, vertex.valueAt(0) orelse return malformed) catch return malformed;
+}
+
 fn trimPoint(file: *const IfcFile, tc: Entity, index: usize) Error!V {
     const refs = tc.listAt(index) orelse return malformed;
     if (refs.len != 1 or refs[0].value.asRef() == null) return error.UnsupportedEntity;
@@ -270,10 +288,12 @@ fn plane(ctx: *Context, surface: Entity, sense: bool, loops: []const []const u32
     var outward: ?usize = null;
     var largest: f64 = 0;
     var biggest: usize = 0;
+    var max_abs: f64 = 0;
     for (loops, 0..) |ring, i| {
         const points = try ctx.alloc.alloc(V, ring.len);
         for (ring, points) |id, *p| {
             p.* = ctx.verts.items[id];
+            if (loops.len > 1) max_abs = @max(max_abs, @abs(p.*[0]), @abs(p.*[1]), @abs(p.*[2]));
             const d = vec.sub(p.*, origin);
             if (!(@abs(vec.dot(d, n)) <= 1e-7 * @max(1, vec.length(d)))) return malformed;
         }
@@ -314,17 +334,30 @@ fn plane(ctx: *Context, surface: Entity, sense: bool, loops: []const []const u32
     }
     if (remap.len != pts.items.len) return malformed;
     try ctx.tris.ensureUnusedCapacity(ctx.alloc, tris.items.len);
+    const face_start = ctx.tris.items.len;
+    // Rounding either endpoint to f32 changes each edge component by at
+    // most delta. For a unit normal the projected cross-product error is
+    // bounded by 6 * delta * span + 3 * delta^2. Allow extra rounding slack.
+    const delta = @as(f64, std.math.floatEps(f32)) * max_abs + std.math.floatMin(f32);
+    var at_risk = false;
     for (tris.items) |t| {
         const a = pts.items[t[0]];
-        const area = vec.dot(n, vec.cross(vec.sub(pts.items[t[1]], a), vec.sub(pts.items[t[2]], a)));
+        const ab = vec.sub(pts.items[t[1]], a);
+        const ac = vec.sub(pts.items[t[2]], a);
+        const area = vec.dot(n, vec.cross(ab, ac));
         if (!std.math.isFinite(area) or area == 0) return malformed;
+        if (rings.len > 1 and !at_risk) {
+            const span = @max(@abs(ab[0]), @abs(ab[1]), @abs(ab[2]), @abs(ac[0]), @abs(ac[1]), @abs(ac[2]));
+            at_risk = @abs(area) <= 16 * delta * (span + delta);
+        }
         var triangle = [3]u32{ remap[t[0]], remap[t[1]], remap[t[2]] };
         if (area < 0) std.mem.swap(u32, &triangle[1], &triangle[2]);
         ctx.tris.appendAssumeCapacity(triangle);
     }
+    if (at_risk) @import("advanced_planar.zig").repair(ctx.verts.items, ctx.tris.items[face_start..], n);
 }
 
-fn checkClosed(ctx: *Context) Error!void {
+pub fn checkClosed(ctx: *Context) Error!void {
     var sides: std.AutoHashMapUnmanaged([2]u32, u2) = .empty;
     if (ctx.tris.items.len < 4) return malformed;
     // Every internal side occurs exactly twice. Reserve the closed shell's
@@ -351,6 +384,10 @@ fn checkClosed(ctx: *Context) Error!void {
 }
 
 pub fn collect(file: *const IfcFile, alloc: A, item: Entity, transform: mapping.Mat4, quality: ?curve_quality.Resolved) Error!?tax.Faceted {
+    return collectCorrected(file, alloc, item, transform, quality, null);
+}
+
+pub fn collectCorrected(file: *const IfcFile, alloc: A, item: Entity, transform: mapping.Mat4, quality: ?curve_quality.Resolved, corrections: ?*const @import("advanced_intersection.zig").Corrections) Error!?tax.Faceted {
     if (!item.isType("IFCADVANCEDBREP")) return null;
     const shell = file.refAt(item, 0) orelse return malformed;
     if (!shell.isType("IFCCLOSEDSHELL")) return malformed;
@@ -359,7 +396,7 @@ pub fn collect(file: *const IfcFile, alloc: A, item: Entity, transform: mapping.
     if (faces.len > max_samples) return error.GeometryTooLarge;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
-    var ctx = Context{ .file = file, .alloc = arena.allocator(), .quality = quality };
+    var ctx = Context{ .file = file, .alloc = arena.allocator(), .quality = quality, .corrections = corrections };
     // Estimate the common quadrilateral shell. Cap the initial allocation
     // so a malformed large list cannot force proportional scratch storage.
     const n: u32 = @intCast(@min(faces.len, 128));
