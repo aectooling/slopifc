@@ -100,6 +100,31 @@ transforms in metres. They remain valid after the model closes. See the
 [runnable OBJ/MTL and PNG example](../../examples/python/README.md#geometry-example).
 Parsing has no required Python dependencies; geometry requires NumPy.
 
+### Parallel snapshots and implicit instancing
+
+```python
+geometry = model.prepare_geometry(workers=4, implicit_instancing=True)
+source_items = geometry.instances.representation_item_ids
+```
+
+Both controls are optional and independent. The defaults are one worker and
+no implicit instancing. They apply to full snapshots with diagnostics off
+and default curve sampling. Selections, custom sampling, reports and batch
+iteration use the original preparation API.
+
+With 2–32 workers, native threads tessellate products concurrently. Assembly
+and final precision checks stay in source order. Each worker has its own
+scratch and mesh allocation limits, so peak memory can rise with worker
+count. Very small selections of eligible products may run serially.
+
+Implicit instancing shares exact uploaded vertex data (including normals
+when requested) and local triangle indices after validation. The comparison
+does not skip tessellation. Geometry rows identify the first matching item,
+and `instances.representation_item_ids` preserves the original ID for every
+occurrence. Instances are regrouped by mesh, material and flags. With
+`copy=False`, mesh buffers retain their native owner while regrouping may
+allocate new NumPy metadata arrays.
+
 Strict render preparation can accept bounded final placement quantization above the declared precision `P` (up to the 0.1 mm positional allowance when `P` is smaller); see the [render precision contract](../../docs/geometry-diagnostics.md#render-precision-contract) for route-specific source guarantees and thin-feature/shading trade-offs.
 
 For physical curve sampling, pass

@@ -1046,6 +1046,23 @@ pub export fn slopifc_geometry_prepare(
     return prepareGeometry(file, flags, null, out);
 }
 
+/// Python full snapshots only. Restore options even on failed preparation.
+pub export fn slopifc_python_geometry_prepare(file: ?*IfcFile, flags: u32, workers: u32, instance: u32, out: ?*?*native_geometry.Result) u32 {
+    const prep = @import("geom/prepared_geometry.zig");
+    if (workers == 0 or workers > 32 or instance > 1) {
+        if (out) |o| o.* = null;
+        setLastError("invalid geometry execution options", .{});
+        return 1;
+    }
+    const previous = prep.python_workers;
+    const was_instanced = prep.python_instancing;
+    prep.python_workers = workers;
+    prep.python_instancing = instance != 0;
+    defer prep.python_workers = previous;
+    defer prep.python_instancing = was_instanced;
+    return prepareGeometry(file, flags, null, out);
+}
+
 /// Input IDs are borrowed only for this call. Zero IDs selects no products.
 pub export fn slopifc_geometry_prepare_selected(file: ?*IfcFile, flags: u32, ids: ?[*]const u64, count: u64, out: ?*?*native_geometry.Result) u32 {
     if (out) |output| output.* = null;

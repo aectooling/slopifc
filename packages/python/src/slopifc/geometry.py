@@ -8,7 +8,7 @@ import functools
 import json
 import math
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, replace
 from numbers import Integral, Real
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
@@ -185,6 +185,8 @@ class InstanceTable:
     entity_indices: np.ndarray
     matrices: np.ndarray
     flags: np.ndarray
+    # With implicit instancing a geometry can represent several source items.
+    representation_item_ids: np.ndarray | None = None
 
     def __len__(self) -> int:
         return len(self.geometry_indices)
@@ -347,6 +349,12 @@ def _configure(lib) -> None:
     lib.slopifc_geometry_prepare.argtypes = [ctypes.c_void_p, ctypes.c_uint32,
                                             ctypes.POINTER(ctypes.c_void_p)]
     lib.slopifc_geometry_prepare.restype = ctypes.c_uint32
+    if hasattr(lib, "slopifc_python_geometry_prepare"):
+        lib.slopifc_python_geometry_prepare.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        lib.slopifc_python_geometry_prepare.restype = ctypes.c_uint32
     if hasattr(lib, "slopifc_geometry_prepare_selected"):
         lib.slopifc_geometry_prepare_selected.argtypes = [
             ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint64),
@@ -401,7 +409,8 @@ def _selected_ids(model: File, options: GeometryOptions) -> set[int] | None:
     return selected
 
 
-def prepare_geometry(model: File, options: GeometryOptions | None = None, *, copy: bool = True) -> Geometry:
+def prepare_geometry(model: File, options: GeometryOptions | None = None, *, copy: bool = True,
+                     workers: int = 1, implicit_instancing: bool = False) -> Geometry:
     """Tessellate a model into owned arrays. Requires ``slopifc[numpy]``."""
     try:
         import numpy as np
@@ -416,6 +425,14 @@ def prepare_geometry(model: File, options: GeometryOptions | None = None, *, cop
     if not isinstance(copy, bool):
         raise TypeError("copy must be bool")
     flags = options._flags()
+    if isinstance(workers, bool) or not isinstance(workers, Integral) or not 1 <= workers <= 32:
+        raise ValueError("workers must be an integer from 1 to 32")
+    if not isinstance(implicit_instancing, bool):
+        raise TypeError("implicit_instancing must be bool")
+    optimized = workers > 1 or implicit_instancing
+    if optimized and (options.diagnostics != "off" or options.curve_quality is not None
+                      or options.express_ids is not None or options.entity_types is not None):
+        raise ValueError("workers and implicit instancing require full snapshots with default curve sampling and diagnostics off")
     quality = None if options.curve_quality is None else options.curve_quality._native()
     snapshot_owner = _NativeOwner(_OWNED_GEOMETRY_SNAPSHOT)
     report_owner = _NativeOwner(_OWNED_GEOMETRY_REPORT)
@@ -430,7 +447,10 @@ def prepare_geometry(model: File, options: GeometryOptions | None = None, *, cop
                 raise ValueError("IFC file is closed")
             _configure(_lib)
             selected = _selected_ids(model, options)
-            if options.diagnostics != "off" or quality is not None:
+            if optimized:
+                status = _lib.slopifc_python_geometry_prepare(
+                    model._handle, flags, int(workers), implicit_instancing, ctypes.byref(handle))
+            elif options.diagnostics != "off" or quality is not None:
                 call = getattr(_lib, "slopifc_geometry_prepare_quality" if quality is not None else "slopifc_geometry_prepare_reported", None)
                 if call is None:
                     raise RuntimeError("native library does not support the requested geometry options")
@@ -464,11 +484,12 @@ def prepare_geometry(model: File, options: GeometryOptions | None = None, *, cop
                 if options.diagnostics == "off":
                     raise RuntimeError(message)
                 raise GeometryError(message, status, report)
+        retained = None
         if not copy:
             retained = _RetainedOwner(snapshot_owner, model._lock)
             snapshot_owner = None
-            return _copy_geometry(_lib.slopifc_geometry_descriptor(handle).contents, report, owner=retained)
-        return _copy_geometry(_lib.slopifc_geometry_descriptor(handle).contents, report)
+        result = _copy_geometry(_lib.slopifc_geometry_descriptor(handle).contents, report, owner=retained)
+        return _instance_shared_ranges(result) if implicit_instancing else result
     finally:
         try:
             if snapshot_owner is not None and handle:
@@ -476,6 +497,33 @@ def prepare_geometry(model: File, options: GeometryOptions | None = None, *, cop
         finally:
             if report_handle:
                 report_owner.close()
+
+
+def _instance_shared_ranges(snapshot: Geometry) -> Geometry:
+    """Group native aliases after all per-item precision checks are complete."""
+    import numpy as np
+
+    g, inst = snapshot.geometries, snapshot.instances
+    source = g.representation_item_ids[inst.geometry_indices]
+    keys = (g.vertex_chunk_indices.astype(np.uint64) << 32) | g.vertex_offsets
+    _, first, remap = np.unique(keys, return_index=True, return_inverse=True)
+    if len(first) == len(g):
+        return replace(snapshot, instances=replace(inst, representation_item_ids=_readonly(source)))
+    geometry = remap.reshape(-1)[inst.geometry_indices].astype(np.uint32)
+    order = np.lexsort((inst.entity_indices, inst.flags, inst.material_indices, geometry))
+    instances = InstanceTable(*(_readonly(col[order]) for col in (
+        geometry, inst.material_indices, inst.entity_indices, inst.matrices, inst.flags, source)))
+    groups = (instances.geometry_indices, instances.material_indices, instances.flags)
+    changes = np.logical_or.reduce([col[1:] != col[:-1] for col in groups])
+    offsets = np.flatnonzero(np.r_[True, changes]).astype(np.uint32)
+    counts = np.diff(offsets, append=len(order)).astype(np.uint32)
+    batches = BatchTable(_readonly(groups[0][offsets]), _readonly(groups[1][offsets]),
+                         _readonly(offsets), _readonly(counts), _readonly(groups[2][offsets]))
+    masters = GeometryTable(**{
+        field.name: None if (col := getattr(g, field.name)) is None else _readonly(col[first])
+        for field in fields(g)
+    })
+    return replace(snapshot, geometries=masters, instances=instances, batches=batches)
 
 
 class _RetainedOwner:

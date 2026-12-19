@@ -171,3 +171,16 @@ extending below the floor. Three additional cases place a door and a window
 in a rotated rectangle, a trapezoidal wall with mitred ends, and a rotated
 trapezoidal wall. Output times are median microseconds over 101
 measured preparations per build, alternating order after one warmup.
+
+## Parallel snapshots
+
+```powershell
+uv run --no-project --python 3.12 --with numpy python bench/python/parallel_geometry.py $samples 5
+```
+
+Pass model numbers after the repeat count to restrict the default corpus.
+The harness checks an untimed snapshot per mode against serial output,
+then rotates the execution order for timed preparations. It compares
+placement, material, source IDs, bounds and mesh bytes per occurrence
+independently of batch order. Reported bytes count vertex and index buffers
+returned to Python, excluding metadata, scratch and unused native capacity.

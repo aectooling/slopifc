@@ -184,6 +184,38 @@ def test_wall_frame_preserves_mitres_and_openings(rotated, mitred):
     assert all((v, u) in directed for u, v in directed)
 
 
+@pytest.mark.parametrize("copy", [False, True])
+@pytest.mark.parametrize("workers", [1, 2, 4])
+def test_implicit_instancing_preserves_source_items_and_batches(copy, workers):
+    np = pytest.importorskip("numpy")
+    data = COLUMN.read_text().replace("END-ISO-10303-21;", "")
+    data = data[:data.rindex("ENDSEC;")]
+    for i in range(1, 10):
+        n = 100 * i
+        data += f"""
+#{n}=IFCCARTESIANPOINT(({i}.,0.,0.));
+#{n+1}=IFCAXIS2PLACEMENT3D(#{n},$,$);
+#{n+2}=IFCLOCALPLACEMENT($,#{n+1});
+#{n+3}=IFCEXTRUDEDAREASOLID(#15,#7,#16,{3+i%2}.);
+#{n+4}=IFCSHAPEREPRESENTATION(#8,'Body','SweptSolid',(#{n+3}));
+#{n+5}=IFCPRODUCTDEFINITIONSHAPE($,$,(#{n+4}));
+#{n+6}=IFCCOLUMN('C{i}',#5,'Column',$,$,#{n+2},#{n+5},$);
+"""
+    with slopifc.open_bytes((data + "ENDSEC;\nEND-ISO-10303-21;").encode()) as f:
+        original = f.prepare_geometry()
+        g = f.prepare_geometry(workers=workers, implicit_instancing=True, copy=copy)
+        assert len(f.prepare_geometry().geometries) == 10
+    assert len(g.instances) == 10 and len(g.geometries) == 2
+    assert sorted(g.batches.instance_counts.tolist()) == [5, 5]
+    ids = original.entities.express_ids[original.instances.entity_indices].tolist()
+    for i, key in enumerate(g.entities.express_ids[g.instances.entity_indices]):
+        j = ids.index(key)
+        np.testing.assert_array_equal(g.instance_mesh(i).vertices, original.instance_mesh(j).vertices)
+        assert g.instances.representation_item_ids[i] == original.geometries.representation_item_ids[
+            original.instances.geometry_indices[j]]
+    assert not g.instances.representation_item_ids.flags.writeable
+
+
 def test_edit_save_and_reopen(tmp_path):
     path = tmp_path / "edited.ifc"
     with slopifc.open_for_edit(WALL) as model:

@@ -427,10 +427,12 @@ class File:
         if not self._handle and not self._geometry_lease_tokens and not self._semantic_holder and self._owned_handle:
             _lib.slopifc_python_close_owned(ctypes.byref(self._owned_handle), _OWNED_FILE, 0)
 
-    def prepare_geometry(self, options: GeometryOptions | None = None, *, copy: bool = True) -> Geometry:
+    def prepare_geometry(self, options: GeometryOptions | None = None, *, copy: bool = True,
+                         workers: int = 1, implicit_instancing: bool = False) -> Geometry:
         """Return geometry in metres; copy=False retains read-only native arrays."""
         from .geometry import prepare_geometry
-        return prepare_geometry(self, options, copy=copy)
+        return prepare_geometry(self, options, copy=copy, workers=workers,
+                                implicit_instancing=implicit_instancing)
 
     def iter_geometry(self, options: GeometryOptions | None = None, *, batches=None, copy: bool = True):
         """Pull owned geometry batches; use as a context manager to release early."""

@@ -36,6 +36,7 @@ ALLOWLIST = {
     "slopifc_semantic_result_close",
     "slopifc_geometry_abi_version",
     "slopifc_geometry_prepare",
+    "slopifc_python_geometry_prepare",
     "slopifc_geometry_prepare_selected",
     "slopifc_geometry_prepare_reported",
     "slopifc_geometry_prepare_quality",
