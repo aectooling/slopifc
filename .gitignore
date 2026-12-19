@@ -25,6 +25,8 @@ packages/python/.hatch-native/
 # Managed build output and staged native NuGet assets
 packages/dotnet/**/bin/
 packages/dotnet/**/obj/
+tests/parity/dotnet/bin/
+tests/parity/dotnet/obj/
 packages/dotnet/SlopIfc/runtimes/
 packages/dotnet/**/*.nupkg
 packages/dotnet/**/*.snupkg

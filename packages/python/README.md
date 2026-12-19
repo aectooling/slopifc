@@ -95,7 +95,9 @@ if len(geometry.instances):
 ```
 
 The owned arrays include shared meshes, instances, materials, IFC IDs, and
-transforms in metres. They remain valid after the model closes. See the
+transforms in metres. They remain valid after the model closes. Instance matrices
+are relative to the model's centre; `instance_mesh()` returns world coordinates,
+and `geometry.world_from_model` restores them for raw matrices. See the
 [geometry API](../../docs/python.md#geometry) and the
 [runnable OBJ/MTL and PNG example](../../examples/python/README.md#geometry-example).
 Parsing has no required Python dependencies; geometry requires NumPy.

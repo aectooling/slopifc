@@ -419,6 +419,22 @@ END-ISO-10303-21;
             assert volume == pytest.approx(3 * (2 + 0.75 * np.pi), rel=0.02)
 
 
+def test_moves_geometry_to_the_origin_by_default():
+    np = pytest.importorskip("numpy")
+    with slopifc.open(WALL) as model:
+        placed = model.prepare_geometry(slopifc.GeometryOptions(coordinate_to_origin=False))
+        with model.iter_geometry() as batches:
+            moved = [model.prepare_geometry(), *batches]
+    centre = placed.model_bounds.mean(axis=0)
+    assert np.abs(centre).max() > 1 and not placed.model_origin.any()
+    for geometry in moved:
+        np.testing.assert_allclose(geometry.model_origin, centre, atol=1e-6)
+        np.testing.assert_allclose(geometry.model_bounds.mean(axis=0), 0, atol=1e-6)
+        np.testing.assert_allclose(geometry.world_from_model @ geometry.instances.matrices[0],
+                                   placed.instances.matrices[0], atol=1e-6)
+        np.testing.assert_allclose(geometry.instance_mesh(0).vertices, placed.instance_mesh(0).vertices, atol=1e-6)
+
+
 def test_edit_save_and_reopen(tmp_path):
     path = tmp_path / "edited.ifc"
     with slopifc.open_for_edit(WALL) as model:

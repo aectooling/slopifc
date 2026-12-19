@@ -489,6 +489,62 @@ test "PreparedGeometry scope is honored by geometry serializers" {
     try std.testing.expectEqual(@as(usize, 0), output.written().len);
 }
 
+test "text export tolerates its own f32 storage rounding below the declared precision" {
+    // 1e-9 m is finer than binary32 can store 2.3 m. The second wall is stored
+    // 100 km from its own placement, where rounding really moves its vertices.
+    const source = comptime host.step_fixture.document("IFC4", &.{
+        "#1=IFCCARTESIANPOINT((0.,0.,0.));",
+        "#2=IFCAXIS2PLACEMENT3D(#1,$,$);",
+        "#3=IFCCARTESIANPOINT((10.1,20.2,0.3));",
+        "#4=IFCAXIS2PLACEMENT3D(#3,$,$);",
+        "#5=IFCLOCALPLACEMENT($,#4);",
+        "#6=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-9,#2,$);",
+        "#7=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);",
+        "#8=IFCUNITASSIGNMENT((#7));",
+        "#9=IFCPROJECT('project',$,$,$,$,$,$,(#6),#8);",
+        "#20=IFCCARTESIANPOINTLIST3D(((0.1,0.1,0.1),(2.3,0.1,0.1),(0.1,1.7,0.1),(0.1,0.1,0.9)));",
+        "#21=IFCTRIANGULATEDFACESET(#20,$,.T.,((1,3,2),(1,2,4),(2,3,4),(1,4,3)),$);",
+        "#22=IFCSHAPEREPRESENTATION(#6,'Body','Tessellation',(#21));",
+        "#23=IFCPRODUCTDEFINITIONSHAPE($,$,(#22));",
+        "#24=IFCWALL('near',$,$,$,$,#5,#23,$,$);",
+        "#30=IFCCARTESIANPOINTLIST3D(((100000.1,0.1,0.1),(100002.3,0.1,0.1),(100000.1,1.7,0.1),(100000.1,0.1,0.9)));",
+        "#31=IFCTRIANGULATEDFACESET(#30,$,.T.,((1,3,2),(1,2,4),(2,3,4),(1,4,3)),$);",
+        "#32=IFCSHAPEREPRESENTATION(#6,'Body','Tessellation',(#31));",
+        "#33=IFCPRODUCTDEFINITIONSHAPE($,$,(#32));",
+        "#34=IFCWALL('far',$,$,$,$,#5,#33,$,$);",
+    });
+    const a = std.testing.allocator;
+    var file = try host.parser.parseBytes(a, source, "storage-rounding.ifc");
+    defer file.deinit();
+    var report: geom.diagnostics.Report = .{};
+    var prepared = try PreparedGeometry.init(&file, .{ .diagnostics = &report }, false, .collect, a);
+    defer prepared.deinit();
+    try std.testing.expectEqual(@as(u64, 1), report.counts.exported_products);
+    try std.testing.expect(prepared.productGroups(1) == null);
+    const groups = prepared.productGroups(0) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 1), groups.len);
+    var mesh = try text.expand(a, groups[0]);
+    defer mesh.deinit();
+    const authored = [_][3]f64{ .{ 10.2, 20.3, 0.4 }, .{ 12.4, 20.3, 0.4 }, .{ 10.2, 21.9, 0.4 }, .{ 10.2, 20.3, 1.2 } };
+    var volume6: f64 = 0;
+    const apex = text.point(mesh, mesh.tris[0]);
+    for (0..mesh.nt) |t| {
+        var corner: [3][3]f64 = undefined;
+        for (&corner, mesh.tris[t * 3 ..][0..3]) |*p, index| {
+            const actual = text.point(mesh, index);
+            var nearest = std.math.inf(f64);
+            for (authored) |q| nearest = @min(nearest, host.vec.length(host.vec.sub(actual, q)));
+            try std.testing.expect(nearest < 2e-7);
+            p.* = host.vec.sub(actual, apex);
+        }
+        volume6 += host.vec.dot(corner[0], host.vec.cross(corner[1], corner[2]));
+    }
+    try std.testing.expectApproxEqAbs(@as(f64, 2.2 * 1.6 * 0.8), volume6, 1e-6);
+
+    var strict: geom.diagnostics.Report = .{ .mode = .strict };
+    try std.testing.expectError(error.IncompleteGeometry, PreparedGeometry.init(&file, .{ .diagnostics = &strict, .express_ids = &.{24} }, false, .collect, a));
+}
+
 const ProductDiagnostics = struct {
     allocator: std.mem.Allocator,
     limit: usize,
@@ -672,10 +728,11 @@ fn rejectLocal(diagnostic: *ProductDiagnostics, product_id: u64, location: geom.
     return false;
 }
 
-fn validateLocal(file: *IfcFile, product: common.EntityInstance, groups: []geom.ItemMesh, measurements: *absolute.Groups, markers: *SourceMarkers, scratch: std.mem.Allocator, quality: ?geom.curve_quality.Resolved, diagnostics: *ProductDiagnostics) !bool {
+fn validateLocal(file: *IfcFile, product: common.EntityInstance, groups: []geom.ItemMesh, measurements: *absolute.Groups, markers: *SourceMarkers, scratch: std.mem.Allocator, quality: ?geom.curve_quality.Resolved, strict: bool, diagnostics: *ProductDiagnostics) !bool {
     if (groups.len != measurements.values.items.len) {
         return rejectLocal(diagnostics, product.id, .{}, .alignment);
     }
+    const metres_per_unit = host.units.resolveAssignedLength(file);
     for (groups, measurements.values.items, 0..) |group, measurement, ordinal| {
         var mesh = text.expand(scratch, group) catch |err| {
             if (err != error.UnrepresentableExportCoordinates) return err;
@@ -683,9 +740,11 @@ fn validateLocal(file: *IfcFile, product: common.EntityInstance, groups: []geom.
         };
         defer mesh.deinit();
         const item = file.byId(group.item_id) orelse return rejectLocal(diagnostics, product.id, group.diagnosticLocation(), .alignment);
-        const precision = geom.productItemPrecision(file, product, item, scope.isSpace(file, product.type_name)) orelse {
+        const declared = geom.productItemPrecision(file, product, item, scope.isSpace(file, product.type_name)) orelse {
             return rejectLocal(diagnostics, product.id, group.diagnosticLocation(), .missing_precision);
         };
+        // Strict keeps the declared precision, as it does for render sources.
+        const precision = if (strict or metres_per_unit == null) declared else @max(declared, text.storageRounding(group, metres_per_unit.?));
         var marker_found = false;
         for (markers.entries.items) |marker| if (marker.group_ordinal == ordinal) {
             marker_found = true;
@@ -718,7 +777,7 @@ fn validateLocal(file: *IfcFile, product: common.EntityInstance, groups: []geom.
 
 /// Analytic curves enrich a canonical mesh; requesting metadata must never
 /// select a different mapping/cache route for that mesh or change its outcome.
-fn enrichAnalytic(context: *PreparationContext, file: *IfcFile, scratch: std.mem.Allocator, product: common.EntityInstance, opts: common.ConvertGeomOptions, groups: []geom.ItemMesh, local: bool) !void {
+fn enrichAnalytic(context: *PreparationContext, file: *IfcFile, scratch: std.mem.Allocator, product: common.EntityInstance, opts: common.ConvertGeomOptions, groups: []geom.ItemMesh, local: bool, strict: bool) !void {
     var ignored: geom.diagnostics.Report = .{ .capture_details = false };
     var options = opts;
     options.diagnostics = &ignored;
@@ -727,6 +786,7 @@ fn enrichAnalytic(context: *PreparationContext, file: *IfcFile, scratch: std.mem
         group.mesh.deinit();
         if (group.analytic_extrude) |ae| context.allocator.free(ae.edges);
     };
+    const metres_per_unit = host.units.resolveAssignedLength(file);
     for (groups) |*group| {
         for (supplemental) |*candidate| {
             if (candidate.item_id != group.item_id or candidate.source_ordinal != group.source_ordinal) continue;
@@ -745,7 +805,9 @@ fn enrichAnalytic(context: *PreparationContext, file: *IfcFile, scratch: std.mem
             // Legacy inputs without context precision retain their existing
             // analytic contract. Bound metadata matching by the shape's f32
             // rounding, never by its possibly enormous world translation.
-            const precision = geom.productItemPrecision(file, product, file.byId(group.item_id).?, scope.isSpace(file, product.type_name)) orelse extent * std.math.floatEps(f32) * 4;
+            const declared = geom.productItemPrecision(file, product, file.byId(group.item_id).?, scope.isSpace(file, product.type_name)) orelse extent * std.math.floatEps(f32) * 4;
+            // The candidate is stored in world f32, so both sides have rounded.
+            const precision = if (!local or strict or metres_per_unit == null) declared else @max(declared, text.storageRounding(group.*, metres_per_unit.?) + text.storageRounding(candidate.*, metres_per_unit.?));
             var expanded: ?text.Mesh = if (local) try text.expand(scratch, group.*) else null;
             defer if (expanded) |*mesh| mesh.deinit();
             var compatible = true;
@@ -871,8 +933,9 @@ fn tessWorker(context: *PreparationContext, source_context: *PreparationContext,
             if (diagnostic.oom) continue;
         }
         var local_valid = false;
+        const strict = if (opts.diagnostics) |report| report.mode == .strict else false;
         if (local_groups) |owned| if (!world_first or world_groups == null) {
-            local_valid = validateLocal(file, inst, owned, &measured, &markers, a, context.curve_quality, diagnostic) catch |err| failed: {
+            local_valid = validateLocal(file, inst, owned, &measured, &markers, a, context.curve_quality, strict, diagnostic) catch |err| failed: {
                 sourceWalkFailure(diagnostic, inst, err);
                 break :failed false;
             };
@@ -928,7 +991,7 @@ fn tessWorker(context: *PreparationContext, source_context: *PreparationContext,
                 diagnostic.oom = true;
                 continue;
             });
-            if (analytic) enrichAnalytic(context, file, a, inst, opts, owned, use_local) catch |err| {
+            if (analytic) enrichAnalytic(context, file, a, inst, opts, owned, use_local, strict) catch |err| {
                 if (err == error.OutOfMemory) diagnostic.oom = true;
             };
             if (output_alloc.dupe(geom.ItemMesh, owned)) |stable| {

@@ -6,7 +6,7 @@ if len(sys.argv) == 3:
     import numpy as np
     import slopifc
     path, mode = Path(sys.argv[1]), sys.argv[2]
-    options = slopifc.GeometryOptions(subtract_openings=False)
+    options = slopifc.GeometryOptions(subtract_openings=False, coordinate_to_origin=False)
     limits = slopifc.GeometryBatchOptions(
         target_bytes=(512 if mode == 'single' else 1) * 1024 * 1024,
         output_limit_bytes=(512 if mode == 'single' else 64) * 1024 * 1024)

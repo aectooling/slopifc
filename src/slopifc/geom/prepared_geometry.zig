@@ -1244,7 +1244,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                     const index_chunk = data.indices.chunks.items[data.geometry_index_chunk_indices.items[g]];
                     const index_start = data.geometry_index_offsets.items[g];
                     clearProductLimits(data.product_scratch, data.product_mesh_limit, data.context.scratch_backing_limit);
-                    if (!(final_source.verifyReported(data.scratch, data.geom_file, obligation, vertex_chunk[vertex_start..][0 .. @as(usize, vertex_count) * data.vertex_stride], index_chunk[index_start..][0..data.geometry_index_counts.items[g]], data.vertex_stride, data.geometry_vertex_offsets.items[g], vertex_count, serialized, data.origin, data.unit_scale, data.preparation.curve_quality, data.cancellation, failure_detail, instance.matrix) catch |err| {
+                    if (!(final_source.verifyReported(data.scratch, data.geom_file, obligation, vertex_chunk[vertex_start..][0 .. @as(usize, vertex_count) * data.vertex_stride], index_chunk[index_start..][0..data.geometry_index_counts.items[g]], data.vertex_stride, data.geometry_vertex_offsets.items[g], vertex_count, serialized, data.origin, data.unit_scale, data.preparation.curve_quality, data.cancellation, failure_detail, instance.matrix, !data.exclude_failed_products) catch |err| {
                         if (data.cancellation) |token| if (token.load(.acquire) != 0) break :instance_check error.Cancelled;
                         const limited = err == error.OutOfMemory and (data.product_scratch.last_failure_was_limit or
                             if (data.context.scratch_backing_limit) |flag| flag.* else false);

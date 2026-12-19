@@ -97,6 +97,7 @@ licensed separately under [CC BY 4.0](https://creativecommons.org/licenses/by/4.
 
 ```bash
 zig build test
+python tests/parity/run.py     # bindings agree on the same files; build them first
 
 # Smoke parse bench — see bench/README.md for full recipes
 uv sync --project bench/python --locked
@@ -104,6 +105,9 @@ zig build -Doptimize=fast
 zig build python -Doptimize=fast
 uv run --project bench/python python bench/python/run.py parse --limit 3 --warmup --repeat 2
 ```
+
+The [binding parity test](./tests/parity/README.md) compares the CLI, C, Python, .NET
+and WASM results for the same files.
 
 Historical headline on an external 258-file corpus: **8.01×** vs IfcOpenShell.
 Overview: [`docs/benchmarks.md`](./docs/benchmarks.md). Source of truth:

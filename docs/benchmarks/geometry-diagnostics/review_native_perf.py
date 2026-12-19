@@ -12,10 +12,10 @@ if len(sys.argv)>1:
     from slopifc.geometry import GeometryOptions
     path=Path(sys.argv[1]); mode=sys.argv[2]
     with slopifc.open(path) as file:
-        opts=GeometryOptions(subtract_openings=False)
+        opts=GeometryOptions(subtract_openings=False, coordinate_to_origin=False)
         if mode!='full':
             all_ids=[entity.id for entity in file.by_type('IfcColumn')]
-            opts=GeometryOptions(express_ids=all_ids if mode=='all' else all_ids[:10])
+            opts=GeometryOptions(coordinate_to_origin=False, express_ids=all_ids if mode=='all' else all_ids[:10])
         warm=file.prepare_geometry(opts); del warm
         started=time.perf_counter_ns(); result=file.prepare_geometry(opts); elapsed=(time.perf_counter_ns()-started)/1e6
     digest=hashlib.sha256()
