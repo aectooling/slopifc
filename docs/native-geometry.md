@@ -62,6 +62,15 @@ are explicitly rejected instead of filling the cavity. Mesh coordinates remain
 float32, and clipping uses a 1e-6 on-plane tolerance in the geometry's current
 coordinate units.
 
+Polygonal half-spaces (`IfcPolygonalBoundedHalfSpace`) cut on a plane, with a
+convex or concave boundary of lines and circle or ellipse arcs. They use the
+closed-solid evaluation of nested CSG when it accepts the operands. Otherwise,
+for example when openings already split the host, they cut the mesh with the
+limits and paired internal faces described above. A curved base surface is an
+unsupported operand, as is a concave boundary of more than 256 points. A boundary
+that crosses itself fails the operation. Gaps in a boundary are closed by a straight line
+and reported as `invalid_geometry` / `invalid_composite_closure`.
+
 Geometry flags use the values in the header. At least one scope is required.
 Unknown bits are rejected. Geometry uses the same preparation implementation,
 per-product scratch limits and 512 MiB vertex/index capacity budget as WASM.

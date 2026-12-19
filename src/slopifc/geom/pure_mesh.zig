@@ -1393,6 +1393,53 @@ pub fn subtractPrism(
     return subtractPrismImpl(false, allocator, scratch, mesh, base_loop, direction, depth, null, .{ false, false }, null, null);
 }
 
+/// Subtract the half-space on the positive side of the plane, limited to
+/// `boundary` swept without end both ways along `axis`. The mesh is split at the
+/// plane and only the part inside the half-space loses the swept boundary, so
+/// the result is a collection of closed fragments, as with subtractPrism.
+/// `plane_normal` is a unit vector. The input mesh is never consumed.
+pub fn subtractBoundedHalfSpace(
+    allocator: std.mem.Allocator,
+    scratch: std.mem.Allocator,
+    mesh: Mesh,
+    plane_origin: Point3,
+    plane_normal: Vec3,
+    boundary: []const Point3,
+    axis: Vec3,
+) !Mesh {
+    const range = meshDistRange(mesh, plane_origin, plane_normal);
+    if (range.max <= coincidence_epsilon) return mesh.clone(allocator);
+
+    // Long enough for both ends of the swept boundary to clear the mesh.
+    const direction = vec.normalize(axis) orelse return error.InvalidExtrude;
+    const loop_normal = vec.normalize(vec.newellNormal(boundary)) orelse return error.InvalidExtrude;
+    const facing = @abs(vec.dot(loop_normal, direction));
+    if (facing <= epsilon) return error.InvalidExtrude;
+    var reach: f64 = 0;
+    for (0..mesh.nv) |i| reach = maxF64(reach, vec.length(vec.sub(meshPoint(mesh, @intCast(i)), boundary[0])));
+    reach = (reach + 1) / facing;
+    const base = try scratch.alloc(Point3, boundary.len);
+    defer scratch.free(base);
+    for (boundary, base) |p, *out| out.* = vec.sub(p, vec.scale(direction, reach));
+
+    var pieces: std.ArrayListUnmanaged(Mesh) = .empty;
+    errdefer {
+        for (pieces.items) |*piece| piece.deinit();
+        pieces.deinit(scratch);
+    }
+    try pieces.ensureTotalCapacity(scratch, 2);
+    var inside: ?Mesh = null;
+    defer if (inside) |*part| part.deinit();
+    if (range.min < -coincidence_epsilon) {
+        pieces.appendAssumeCapacity(try clipMeshByPlane(allocator, scratch, mesh, plane_origin, plane_normal));
+        inside = try clipMeshByPlane(allocator, scratch, mesh, plane_origin, vec.scale(plane_normal, -1));
+    }
+    if (subtractPrism(allocator, scratch, inside orelse mesh, base, direction, 2 * reach)) |rest|
+        pieces.appendAssumeCapacity(rest)
+    else |err| if (err != error.EmptyMesh) return err;
+    return mergePieces(allocator, scratch, &pieces);
+}
+
 /// Preserve source-proven end/base material when the actual clipping shortcut
 /// would discard it. Unprotected callers retain the ordinary clipping policy.
 pub fn subtractPrismProtectingCaps(
@@ -1426,6 +1473,30 @@ fn subtractPrismImpl(
     return subtractPreparedPrismImpl(checked, allocator, scratch, mesh, prism, direction, depth, proof, protected_caps, shared_work, pieces_out);
 }
 
+/// Reject loops that touch or cross themselves. True when weakly convex.
+pub fn requireSimpleLoop(points: []const Point2) !bool {
+    // The O(n) convex check also excludes self-intersecting stars. Preserve the
+    // existing clipping path and avoid quadratic validation for large circles.
+    if (@import("convex_loop.zig").weakConvexWinding(points) != null) return true;
+
+    // Bound the quadratic simplicity check and cubic worst-case ear clipping.
+    // Exceeding support limits must fail explicitly, never return an uncut mesh.
+    if (points.len > max_decomposed_prism_points) return error.MeshTooLarge;
+    for (points, 0..) |a, i| {
+        const b = points[(i + 1) % points.len];
+        const c = points[(i + 2) % points.len];
+        if (@abs(orient(a, b, c)) <= epsilon and
+            (b[0] - a[0]) * (c[0] - b[0]) + (b[1] - a[1]) * (c[1] - b[1]) < 0)
+            return error.InvalidPolygon;
+        for (i + 1..points.len) |j| {
+            if (j == i + 1 or (i == 0 and j == points.len - 1)) continue;
+            if (segmentsTouch(a, b, points[j], points[(j + 1) % points.len]))
+                return error.InvalidPolygon;
+        }
+    }
+    return false;
+}
+
 const PreparedPrism = struct {
     loop: []Point3,
     triangles: ?[][3]u32,
@@ -1454,27 +1525,7 @@ const PreparedPrism = struct {
             const rel = vec.sub(p, loop[0]);
             points[i] = .{ vec.dot(rel, u), vec.dot(rel, v) };
         }
-        // The O(n) convex check also excludes self-intersecting stars. Preserve the
-        // existing clipping path and avoid quadratic validation for large circles.
-        if (@import("convex_loop.zig").weakConvexWinding(points) != null)
-            return .{ .loop = loop, .triangles = null, .sweep = sweep, .bounds = sweptPrismBounds(loop, sweep) };
-
-        // Bound the quadratic simplicity check and cubic worst-case ear clipping.
-        // Exceeding support limits must fail explicitly, never return an uncut mesh.
-        if (loop.len > max_decomposed_prism_points) return error.MeshTooLarge;
-        for (points, 0..) |a, i| {
-            const b = points[(i + 1) % points.len];
-            const c = points[(i + 2) % points.len];
-            if (@abs(orient(a, b, c)) <= epsilon and
-                (b[0] - a[0]) * (c[0] - b[0]) + (b[1] - a[1]) * (c[1] - b[1]) < 0)
-                return error.InvalidPolygon;
-            for (i + 1..points.len) |j| {
-                if (j == i + 1 or (i == 0 and j == points.len - 1)) continue;
-                if (segmentsTouch(a, b, points[j], points[(j + 1) % points.len]))
-                    return error.InvalidPolygon;
-            }
-        }
-        if (isConvexLoop(loop, normal))
+        if (try requireSimpleLoop(points) or isConvexLoop(loop, normal))
             return .{ .loop = loop, .triangles = null, .sweep = sweep, .bounds = sweptPrismBounds(loop, sweep) };
 
         const triangles = try triangulateLoop(scratch, loop, normal);
