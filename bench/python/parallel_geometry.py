@@ -1,6 +1,9 @@
 """Time native full snapshots and check each source occurrence after batching."""
 
 from collections import Counter
+from contextlib import ExitStack
+import importlib.util
+import os
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -65,11 +68,25 @@ def fingerprint(g):
     )
 
 
-def run(path, repeats):
-    samples = [[] for _ in MODES]
+def builds():
+    package = os.getenv("SLOPIFC_BASELINE_PACKAGE")
+    if not package:
+        return [("current", slopifc)]
+    spec = importlib.util.spec_from_file_location("baseline", Path(package) / "__init__.py")
+    baseline = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = baseline
+    spec.loader.exec_module(baseline)
+    return [("baseline", baseline), ("current", slopifc)]
+
+
+def run(path, repeats, apis):
     rows = []
-    with slopifc.open(path) as f:
-        for i, (workers, share) in enumerate(MODES):
+    with ExitStack() as stack:
+        models = [(name, stack.enter_context(api.open(path))) for name, api in apis]
+        modes = MODES if len(models) == 1 else [(1, False), (1, True), (8, False), (8, True)]
+        cases = [(name, f, n, share) for n, share in modes for name, f in models]
+        samples = [[] for _ in cases]
+        for i, (name, f, workers, share) in enumerate(cases):
             g = f.prepare_geometry(workers=workers, implicit_instancing=share)
             if i == 0:
                 expected = fingerprint(g)
@@ -77,6 +94,7 @@ def run(path, repeats):
                 assert fingerprint(g) == expected, (path, workers, share)
             rows.append(
                 dict(
+                    build=name,
                     workers=workers,
                     share=share,
                     instances=len(g.instances),
@@ -87,9 +105,11 @@ def run(path, repeats):
             )
             del g
         for r in range(repeats):
-            for j in range(len(MODES)):
-                i = (j + r) % len(MODES)
-                workers, share = MODES[i]
+            for j in range(len(cases)):
+                i = (j + r) % len(cases)
+                if r % 2:
+                    i = len(cases) - 1 - i
+                _, f, workers, share = cases[i]
                 start = perf_counter()
                 g = f.prepare_geometry(workers=workers, implicit_instancing=share)
                 samples[i].append((perf_counter() - start) * 1000)
@@ -100,8 +120,9 @@ def run(path, repeats):
 
 
 if __name__ == "__main__":
+    apis = builds()
     for line in (ROOT / "bench/corpora/geometry-default.txt").read_text().splitlines():
         if line.startswith("samples/"):
             path = Path(sys.argv[1]) / line.split("/", 1)[1]
             if not sys.argv[3:] or path.stem.split("_")[-1] in sys.argv[3:]:
-                run(path, int(sys.argv[2]))
+                run(path, int(sys.argv[2]), apis)

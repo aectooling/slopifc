@@ -190,7 +190,7 @@ def test_implicit_instancing_preserves_source_items_and_batches(copy, workers):
     np = pytest.importorskip("numpy")
     data = COLUMN.read_text().replace("END-ISO-10303-21;", "")
     data = data[:data.rindex("ENDSEC;")]
-    for i in range(1, 10):
+    for i in range(1, 80):
         n = 100 * i
         data += f"""
 #{n}=IFCCARTESIANPOINT(({i}.,0.,0.));
@@ -204,9 +204,9 @@ def test_implicit_instancing_preserves_source_items_and_batches(copy, workers):
     with slopifc.open_bytes((data + "ENDSEC;\nEND-ISO-10303-21;").encode()) as f:
         original = f.prepare_geometry()
         g = f.prepare_geometry(workers=workers, implicit_instancing=True, copy=copy)
-        assert len(f.prepare_geometry().geometries) == 10
-    assert len(g.instances) == 10 and len(g.geometries) == 2
-    assert sorted(g.batches.instance_counts.tolist()) == [5, 5]
+        assert len(f.prepare_geometry().geometries) == 80
+    assert len(g.instances) == 80 and len(g.geometries) == 2
+    assert sorted(g.batches.instance_counts.tolist()) == [40, 40]
     ids = original.entities.express_ids[original.instances.entity_indices].tolist()
     for i, key in enumerate(g.entities.express_ids[g.instances.entity_indices]):
         j = ids.index(key)

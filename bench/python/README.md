@@ -184,3 +184,9 @@ then rotates the execution order for timed preparations. It compares
 placement, material, source IDs, bounds and mesh bytes per occurrence
 independently of batch order. Reported bytes count vertex and index buffers
 returned to Python, excluding metadata, scratch and unused native capacity.
+
+Set `SLOPIFC_BASELINE_PACKAGE` to a second source package directory containing
+`__init__.py` and its native library to interleave two builds. Both must
+support the worker and instancing options. This runs one and eight workers
+with instancing off and on, checking both builds against the baseline's
+serial output before timing. Parsing and fingerprinting are outside the timer.

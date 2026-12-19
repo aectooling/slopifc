@@ -112,14 +112,18 @@ no implicit instancing. They apply to full snapshots with diagnostics off
 and default curve sampling. Selections, custom sampling, reports and batch
 iteration use the original preparation API.
 
-With 2–32 workers, native threads tessellate products concurrently. Assembly
-and final precision checks stay in source order. Each worker has its own
+With 2–32 workers, native threads tessellate products concurrently. Final precision
+checks run concurrently for snapshots with at least 64 instances. Assembly,
+source witnesses, exclusions and loss reporting retain their original order. Each worker has its own
 scratch and mesh allocation limits, so peak memory can rise with worker
 count. Very small selections of eligible products may run serially.
 
-Implicit instancing shares exact uploaded vertex data (including normals
-when requested) and local triangle indices after validation. The comparison
-does not skip tessellation. Geometry rows identify the first matching item,
+Implicit instancing first caches ordinary extrusions with identical loop
+coordinates (up to 64 points), direction and depth. The snapshot owns up to
+4,096 entries. Concurrent misses can compute the same extrusion twice.
+After validation, matching uploaded vertices (including requested normals)
+and local triangle indices share buffers across all shapes.
+Geometry rows identify the first matching item,
 and `instances.representation_item_ids` preserves the original ID for every
 occurrence. Instances are regrouped by mesh, material and flags. With
 `copy=False`, mesh buffers retain their native owner while regrouping may

@@ -190,6 +190,37 @@ const MeshBuilder = struct {
     }
 };
 
+/// Snapshot-local, bounded, write-once slots. A hash collision is a miss.
+/// Mesh consumers can mutate their buffers, so hits return independent copies.
+pub const ExtrudeCache = struct {
+    const Entry = struct { loop: []Point3, sweep: [4]f64, mesh: Mesh };
+    const Slot = std.atomic.Value(?*Entry);
+    allocator: std.mem.Allocator,
+    slots: [4096]Slot = @splat(.init(null)),
+
+    pub fn deinit(self: *ExtrudeCache) void {
+        for (&self.slots) |*slot| if (slot.load(.monotonic)) |entry| self.free(entry);
+    }
+
+    fn free(self: *ExtrudeCache, entry: *Entry) void {
+        self.allocator.free(entry.loop);
+        entry.mesh.deinit();
+        self.allocator.destroy(entry);
+    }
+
+    fn remember(self: *ExtrudeCache, slot: *Slot, loop: []const Point3, sweep: [4]f64, mesh: Mesh) !void {
+        const a = self.allocator;
+        const entry = try a.create(Entry);
+        errdefer a.destroy(entry);
+        const points = try a.dupe(Point3, loop);
+        errdefer a.free(points);
+        entry.* = .{ .loop = points, .sweep = sweep, .mesh = try mesh.clone(a) };
+        if (slot.cmpxchgStrong(null, entry, .release, .monotonic) != null) self.free(entry);
+    }
+};
+
+pub threadlocal var extrude_cache: ?*ExtrudeCache = null;
+
 /// Tessellate a closed planar loop swept along `direction * depth`.
 ///
 /// Concave caps are ear-clipped after projection to the loop plane. All
@@ -201,6 +232,21 @@ pub fn tessellateExtrude(
     direction: Vec3,
     depth: f64,
 ) !Mesh {
+    if (extrude_cache) |cache| if (base_loop.len <= 64) {
+        const sweep = [4]f64{ direction[0], direction[1], direction[2], depth };
+        const points = std.mem.sliceAsBytes(base_loop);
+        const hash = std.hash.Wyhash.hash(std.hash.Wyhash.hash(0, std.mem.asBytes(&sweep)), points);
+        const slot = &cache.slots[hash % cache.slots.len];
+        if (slot.load(.acquire)) |entry| {
+            if (std.mem.eql(u8, points, std.mem.sliceAsBytes(entry.loop)) and
+                std.mem.eql(u8, std.mem.asBytes(&sweep), std.mem.asBytes(&entry.sweep)))
+                return entry.mesh.clone(allocator);
+        } else {
+            const mesh = try tessellateExtrudePolicy(false, allocator, scratch, base_loop, direction, depth);
+            cache.remember(slot, base_loop, sweep, mesh) catch {};
+            return mesh;
+        }
+    };
     return tessellateExtrudePolicy(false, allocator, scratch, base_loop, direction, depth);
 }
 
@@ -3640,4 +3686,24 @@ fn stableBoxCut(host: PrismBounds, cutter: PrismBounds) bool {
         }
     }
     return true;
+}
+
+test "extrusion cache reuses exact input without aliasing mutable output" {
+    const a = std.testing.allocator;
+    var cache = ExtrudeCache{ .allocator = a };
+    defer cache.deinit();
+    extrude_cache = &cache;
+    defer extrude_cache = null;
+    const loop = [_]Point3{ .{ 0, 0, 0 }, .{ 2, 0, 0 }, .{ 2, 1, 0 }, .{ 0, 1, 0 } };
+    var first = try tessellateExtrude(a, a, &loop, .{ 0, 0, 1 }, 3);
+    defer first.deinit();
+    first.verts[0] = 99;
+    var empty: [0]u8 = .{};
+    var scratch = std.heap.FixedBufferAllocator.init(&empty);
+    var hit = try tessellateExtrude(a, scratch.allocator(), &loop, .{ 0, 0, 1 }, 3);
+    defer hit.deinit();
+    try std.testing.expect(hit.verts[0] != 99);
+    var taller = try tessellateExtrude(a, a, &loop, .{ 0, 0, 1 }, 4);
+    defer taller.deinit();
+    try std.testing.expect(!std.mem.eql(f32, hit.verts, taller.verts));
 }

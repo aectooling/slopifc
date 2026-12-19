@@ -5,6 +5,7 @@ const absolute = @import("faceted_error.zig");
 const parser = @import("../parser/parser.zig");
 const LimitedAllocator = @import("../limited_allocator.zig").LimitedAllocator;
 const ReusableScratchAllocator = @import("../reusable_scratch_allocator.zig").ReusableScratchAllocator;
+const pure = @import("pure_mesh.zig");
 const geom = @import("geom.zig");
 const final_source = @import("final_source_witness.zig");
 const SourceMarkers = @import("preparation_context.zig").SourceMarkers;
@@ -406,7 +407,11 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             measurements: absolute.Groups,
             result: geom.Error!?[]geom.ItemMesh = null,
 
+            extrusions: ?*pure.ExtrudeCache,
+
             fn run(self: *Worker) void {
+                pure.extrude_cache = self.extrusions;
+                defer pure.extrude_cache = null;
                 const a = self.prep.allocator;
                 var arena = ReusableScratchAllocator.init(a, product_scratch_budget_bytes, product_scratch_chunk_bytes);
                 defer arena.deinit();
@@ -475,7 +480,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                         rows[offset] = list.items[j];
                         offset += 1;
                     }
-                    w.* = .{ .rows = rows[first..offset], .file = file, .prep = prep, .options = opts, .io = self.runtime.io(), .measurements = .{ .allocator = a } };
+                    w.* = .{ .extrusions = pure.extrude_cache, .rows = rows[first..offset], .file = file, .prep = prep, .options = opts, .io = self.runtime.io(), .measurements = .{ .allocator = a } };
                 }
                 for (slots) |*w| w.thread = std.Thread.spawn(.{}, Worker.run, .{w}) catch {
                     self.close(a);
@@ -1189,6 +1194,291 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             return buildEntities(abi_allocator, geom_file, .of(&model), flags, cancellation, caller_report, context, batch);
         }
 
+        const Loss = @import("render_matrix.zig").RenderLoss;
+        const LossMap = std.AutoHashMapUnmanaged(u32, struct { loss: Loss, location: geom.diagnostics.Location });
+        const Marker = @import("preparation_context.zig").SourceMarker;
+
+        // Keep fatal errors from try distinct from recoverable occurrence failures.
+        fn checkFinal(data: anytype, instance: TempInstance, index: usize, marker: ?Marker, render_losses: *LossMap, failure_detail: *geom.diagnostics.Detail) RenderBuildError!?RenderBuildError {
+            const checked: RenderBuildError!void = instance_check: {
+                const serialized = data.instance_matrices.items[16 * index ..][0..16];
+                const representation_item = data.geom_file.byId(data.representation_item_ids.items[instance.geometry_index]);
+                const ordinary_faceted = if (representation_item) |item|
+                    geom.ordinaryFacetedItem(item)
+                else
+                    false;
+                const measured_extrude = data.geometry_precision.items[instance.geometry_index].error_bound == .source and if (representation_item) |item| geom.measuredExtrusionItem(data.geom_file, item) else false;
+                const measured_sweep = data.geometry_precision.items[instance.geometry_index].error_bound == .source and if (representation_item) |item| item.isType("IFCSWEPTDISKSOLID") else false;
+                const measured_holed = measured_extrude and geom.hasVoidedProfile(data.geom_file, representation_item.?);
+                const ordinary_precision = if (ordinary_faceted or measured_extrude or measured_sweep) precision: {
+                    const product = data.geom_file.byId(data.model.expressIdAt(instance.entity_index)) orelse break :instance_check error.IncompleteGeometry;
+                    const item = representation_item orelse break :instance_check error.IncompleteGeometry;
+                    const analytical = data.report != null and data.opts.scopes.analytical and geom_scope.isSpace(data.geom_file, product.type_name);
+                    if (ordinary_faceted or measured_sweep) break :precision geom.ordinaryProductPrecision(data.geom_file, product, item, analytical) catch |err| switch (err) {
+                        error.InvalidContext => if (ordinary_faceted) break :instance_check error.IncompleteGeometry else null,
+                        error.IncompleteGeometry => break :instance_check error.IncompleteGeometry,
+                    };
+                    break :precision geom.ordinaryExtrusionPrecision(data.abi_allocator, data.geom_file, product, item, analytical) catch |err| switch (err) {
+                        error.InvalidContext => null,
+                        error.IncompleteGeometry => break :instance_check error.IncompleteGeometry,
+                        error.OutOfMemory => break :instance_check error.OutOfMemory,
+                        error.GeometryTooLarge => break :instance_check error.GeometryTooLarge,
+                    };
+                } else null;
+                const legacy_measured = (ordinary_faceted or measured_extrude or measured_sweep) and ordinary_precision == null;
+                const placement_stage = data.geometry_precision.items[instance.geometry_index].error_bound == .placement or
+                    data.geometry_precision.items[instance.geometry_index].error_bound == .placement_candidate;
+                if (marker != null and placement_stage) break :instance_check error.IncompleteGeometry;
+                if (marker) |obligation| {
+                    if (data.cancellation) |token| if (token.load(.acquire) != 0) break :instance_check error.Cancelled;
+                    defer data.product_scratch.reset();
+                    const g = instance.geometry_index;
+                    const vertex_chunk = data.vertex_data.chunks.items[data.geometry_vertex_chunk_indices.items[g]];
+                    const vertex_start = @as(usize, data.geometry_vertex_offsets.items[g]) * data.vertex_stride;
+                    const vertex_count = data.geometry_vertex_counts.items[g];
+                    const index_chunk = data.indices.chunks.items[data.geometry_index_chunk_indices.items[g]];
+                    const index_start = data.geometry_index_offsets.items[g];
+                    clearProductLimits(data.product_scratch, data.product_mesh_limit, data.context.scratch_backing_limit);
+                    if (!(final_source.verifyReported(data.scratch, data.geom_file, obligation, vertex_chunk[vertex_start..][0 .. @as(usize, vertex_count) * data.vertex_stride], index_chunk[index_start..][0..data.geometry_index_counts.items[g]], data.vertex_stride, data.geometry_vertex_offsets.items[g], vertex_count, serialized, data.origin, data.unit_scale, data.preparation.curve_quality, data.cancellation, failure_detail, instance.matrix) catch |err| {
+                        if (data.cancellation) |token| if (token.load(.acquire) != 0) break :instance_check error.Cancelled;
+                        const limited = err == error.OutOfMemory and (data.product_scratch.last_failure_was_limit or
+                            if (data.context.scratch_backing_limit) |flag| flag.* else false);
+                        clearProductLimits(data.product_scratch, data.product_mesh_limit, data.context.scratch_backing_limit);
+                        break :instance_check if (limited) error.GeometryTooLarge else err;
+                    })) break :instance_check error.IncompleteGeometry;
+                    if (data.cancellation) |token| if (token.load(.acquire) != 0) break :instance_check error.Cancelled;
+                }
+                var loss_checked = false;
+                var recovered = false;
+                const render_checked: RenderBuildError!void = render_check: {
+                    if (marker == null and !placement_stage and (legacy_measured or (data.coordinate_to_origin and !ordinary_faceted and !measured_extrude and !measured_sweep))) {
+                        const g = instance.geometry_index;
+                        const chunk = data.vertex_data.chunks.items[data.geometry_vertex_chunk_indices.items[g]];
+                        const offset = @as(usize, data.geometry_vertex_offsets.items[g]) * data.vertex_stride;
+                        const count = data.geometry_vertex_counts.items[g];
+                        const index_chunk = data.indices.chunks.items[data.geometry_index_chunk_indices.items[g]];
+                        const index_offset = data.geometry_index_offsets.items[g];
+                        const index_slice = index_chunk[index_offset..][0..data.geometry_index_counts.items[g]];
+                        var precision = data.geometry_precision.items[g];
+                        if (representation_item) |item| {
+                            const product = data.geom_file.byId(data.model.expressIdAt(instance.entity_index)) orelse break :instance_check error.IncompleteGeometry;
+                            const analytical = data.opts.scopes.analytical and geom_scope.isSpace(data.geom_file, product.type_name);
+                            const declared = geom.ordinaryProductPrecision(data.geom_file, product, item, analytical) catch null;
+                            if (declared) |value| precision.declared = value * data.unit_scale;
+                        }
+                        if (legacy_measured) {
+                            // Faceted admission requires declared units; ordinary
+                            // extrusion keeps its established legacy unit fallback.
+                            if (ordinary_faceted) _ = data.strict_unit_scale orelse break :instance_check error.IncompleteGeometry;
+                            if (ordinary_faceted or measured_holed or measured_sweep)
+                                precision.minimum_altitude = renderMinimumAltitude(chunk[offset..], index_slice, data.vertex_stride, data.geometry_vertex_offsets.items[g]);
+                        }
+                        checkRebasedInstanceReported(data.abi_allocator, chunk[offset..], index_slice, data.vertex_stride, data.geometry_vertex_offsets.items[g], count, precision, instance.matrix, data.unit_scale, if (data.frame_rebased) data.bounds_reference else .{ 0, 0, 0 }, if (data.frame_rebased) data.origin_offset else .{ 0, 0, 0 }, failure_detail) catch |err| break :render_check err;
+                    }
+                    if ((ordinary_faceted or measured_extrude or measured_sweep) and marker == null) {
+                        const g = instance.geometry_index;
+                        var at_declared = false;
+                        if (!legacy_measured) {
+                            if (data.geometry_precision.items[g].error_bound != .source) break :instance_check error.IncompleteGeometry;
+                            const error_bound = data.geometry_precision.items[g].error_bound.source;
+                            const declared_scale = (if (ordinary_faceted) data.assigned_unit_scale else data.strict_unit_scale) orelse break :instance_check error.IncompleteGeometry;
+                            if (declared_scale != data.unit_scale) break :instance_check error.IncompleteGeometry;
+                            const source_precision = ordinary_precision orelse break :instance_check error.IncompleteGeometry;
+                            const declared = render_rounding.multiply(.{ .low = source_precision, .high = source_precision }, .{ .low = data.unit_scale, .high = data.unit_scale }).low;
+                            const precision = @import("render_tolerance.zig").forBounds(declared, data.geometry_bounds.items[6 * @as(usize, g) ..][0..6].*, serialized);
+                            // The render bin allowance belongs only to placement.
+                            // Authenticated source-to-upload error must still fit
+                            // this occurrence's declared SI precision.
+                            if (!data.exclude_failed_products and !absolute.within(error_bound, declared)) {
+                                failure_detail.* = .render_precision;
+                                break :instance_check error.IncompleteGeometry;
+                            }
+                            const fields = data.vertex_data.chunks.items[data.geometry_vertex_chunk_indices.items[g]][@as(usize, data.geometry_vertex_offsets.items[g]) * data.vertex_stride ..];
+                            // Private uploads are finite and immutable; their rounded extrema
+                            // were retained even when public bounds were omitted.
+                            const corners = data.indices.chunks.items[data.geometry_index_chunk_indices.items[g]][data.geometry_index_offsets.items[g]..][0..data.geometry_index_counts.items[g]];
+                            // Admission and output honesty are different obligations.
+                            // Preserve the allocation-free original proof first.
+                            at_declared = absolute.finalPrepared(fields, data.vertex_stride, data.geometry_vertex_counts.items[g], error_bound, instance.matrix, serialized, data.unit_scale, data.origin, declared, data.geometry_bounds.items[6 * @as(usize, g) ..][0..6].*);
+                            if (at_declared) {
+                                loss_checked = true;
+                                const loss = try @import("render_matrix.zig").canonicalLossCached(fields, data.vertex_stride, corners, data.geometry_vertex_offsets.items[g], instance.matrix, serialized, data.geometry_bounds.items[6 * @as(usize, g) ..][0..6].*, precision, &data.geometry_precision.items[g].canonical_bounds);
+                                if (loss.large_reversed != 0) {
+                                    failure_detail.* = .render_precision;
+                                    break :render_check error.IncompleteGeometry;
+                                }
+                                if (loss.total() != 0) {
+                                    const entry = try render_losses.getOrPut(data.abi_allocator, instance.entity_index);
+                                    if (!entry.found_existing) entry.value_ptr.* = .{ .loss = .{}, .location = instance.location };
+                                    entry.value_ptr.loss.collapsed += loss.collapsed;
+                                    entry.value_ptr.loss.reversed += loss.reversed;
+                                    entry.value_ptr.loss.large_collapsed += loss.large_collapsed;
+                                    entry.value_ptr.loss.damage_reversed += loss.damage_reversed;
+                                }
+                            } else {
+                                // Only recovery relies on an all-orders support proof,
+                                // the 5 degree cone, widened B and tiny-edge allowance.
+                                if (!absolute.finalPrepared(fields, data.vertex_stride, data.geometry_vertex_counts.items[g], error_bound, instance.matrix, serialized, data.unit_scale, data.origin, precision, data.geometry_bounds.items[6 * @as(usize, g) ..][0..6].*) or
+                                    !try @import("render_matrix.zig").preservesPositiveSupport(fields, data.vertex_stride, fields, data.vertex_stride, data.geometry_vertex_counts.items[g], corners, data.geometry_vertex_offsets.items[g], instance.matrix, serialized))
+                                {
+                                    failure_detail.* = .render_precision;
+                                    break :render_check error.IncompleteGeometry;
+                                }
+                                var rounded: [12]f32 = undefined;
+                                for (0..3) |row| for (0..4) |column| {
+                                    rounded[4 * row + column] = serialized[4 * column + row];
+                                };
+                                @import("render_matrix.zig").checkDistinctPositionsWithin(data.abi_allocator, fields, corners, data.vertex_stride, data.geometry_vertex_offsets.items[g], data.geometry_vertex_counts.items[g], rounded, instance.matrix, @import("render_tolerance.zig").seam(declared)) catch |err| {
+                                    if (err == error.IncompleteGeometry) failure_detail.* = .render_precision;
+                                    break :render_check err;
+                                };
+                            }
+                        }
+                        const fields = data.vertex_data.chunks.items[data.geometry_vertex_chunk_indices.items[g]][@as(usize, data.geometry_vertex_offsets.items[g]) * data.vertex_stride ..];
+                        const item = representation_item orelse break :render_check error.IncompleteGeometry;
+                        const corners = data.indices.chunks.items[data.geometry_index_chunk_indices.items[g]][data.geometry_index_offsets.items[g]..][0..data.geometry_index_counts.items[g]];
+                        if (ordinary_faceted) {
+                            const closed = geom.closedSolidItem(data.geom_file, item);
+                            // The preceding absolute proof covers every actual point;
+                            // upload data.indices remain validated and immutable here.
+                            const supported = if (!legacy_measured and !closed)
+                                @import("render_matrix.zig").preparedOpenSupport(fields, corners, data.vertex_stride, data.geometry_vertex_offsets.items[g], data.geometry_vertex_counts.items[g], serialized)
+                            else
+                                renderedSupport(fields, corners, data.vertex_stride, data.geometry_vertex_offsets.items[g], data.geometry_vertex_counts.items[g], serialized, closed);
+                            if (!(supported catch |err| break :render_check err)) {
+                                // A closed-volume refusal always excludes. A wholly
+                                // collapsed open mesh may remain inspectable, but
+                                // failure of baseline support is engine damage,
+                                // never tolerance-only clean-up.
+                                if (!closed) {
+                                    if (render_losses.getPtr(instance.entity_index)) |entry| {
+                                        entry.loss.large_collapsed += entry.loss.collapsed + entry.loss.reversed;
+                                        entry.loss.collapsed = 0;
+                                        entry.loss.reversed = 0;
+                                        break :render_check;
+                                    }
+                                }
+                                break :render_check error.IncompleteGeometry;
+                            }
+                        }
+                        if (measured_sweep or measured_holed) {
+                            {
+                                const supported = if (legacy_measured or at_declared)
+                                    try @import("render_matrix.zig").preservesBaselineClosedSupport(fields, data.vertex_stride, fields, data.vertex_stride, data.geometry_vertex_counts.items[g], corners, data.geometry_vertex_offsets.items[g], instance.matrix, serialized)
+                                else
+                                    try @import("render_matrix.zig").preservesClosedSupport(fields, data.vertex_stride, fields, data.vertex_stride, data.geometry_vertex_counts.items[g], corners, data.geometry_vertex_offsets.items[g], instance.matrix, serialized);
+                                if (!supported) break :render_check error.IncompleteGeometry;
+                            }
+                        } else if (measured_extrude and !legacy_measured) {
+                            // Legacy occurrences already passed this full check above.
+                            var precision = data.geometry_precision.items[g];
+                            precision.declared = (ordinary_precision orelse 0) * data.unit_scale;
+                            // Try only the existing allocation-free legacy successes first.
+                            // Any inconclusive result retains the original domain/full-guard order.
+                            const legacy_fast = if (checkRebasedInstance(null, fields, corners, data.vertex_stride, data.geometry_vertex_offsets.items[g], data.geometry_vertex_counts.items[g], precision, instance.matrix, data.unit_scale, if (data.frame_rebased) data.bounds_reference else .{ 0, 0, 0 }, if (data.frame_rebased) data.origin_offset else .{ 0, 0, 0 })) |_| true else |_| false;
+                            if (!legacy_fast and !try geom.extrusionDomainBetween(data.abi_allocator, fields, data.vertex_stride, fields, data.vertex_stride, data.geometry_vertex_counts.items[g], corners, data.geometry_vertex_offsets.items[g], serialized)) {
+                                // Declared absolute precision was independently checked above.
+                                checkRebasedInstanceReported(data.abi_allocator, fields, corners, data.vertex_stride, data.geometry_vertex_offsets.items[g], data.geometry_vertex_counts.items[g], precision, instance.matrix, data.unit_scale, if (data.frame_rebased) data.bounds_reference else .{ 0, 0, 0 }, if (data.frame_rebased) data.origin_offset else .{ 0, 0, 0 }, failure_detail) catch |err| break :render_check err;
+                            }
+                        }
+                    }
+                };
+                var render_failed = false;
+                render_checked catch |err| {
+                    if (!data.exclude_failed_products or err != error.IncompleteGeometry) break :instance_check err;
+                    render_failed = true;
+                };
+                // A deferred proof is an occurrence obligation, independent
+                // of primitive classification, selected frame or fast exits
+                // from the compatibility checks above.
+                // A rebased compatibility fast path can pass on rounded
+                // uploads even when no unrebased proof was deferred. Any
+                // retained upload residual still owes the combined SI budget.
+                const upload_changed = instance.render_upload_error[0] != 0 or instance.render_upload_error[1] != 0 or instance.render_upload_error[2] != 0;
+                if (render_failed or instance.deferred_render or upload_changed) {
+                    if (instance.deferred_render or upload_changed) failure_detail.* = .render_precision;
+                    const g = instance.geometry_index;
+                    const fields = data.vertex_data.chunks.items[data.geometry_vertex_chunk_indices.items[g]][@as(usize, data.geometry_vertex_offsets.items[g]) * data.vertex_stride ..];
+                    const corners = data.indices.chunks.items[data.geometry_index_chunk_indices.items[g]][data.geometry_index_offsets.items[g]..][0..data.geometry_index_counts.items[g]];
+                    if (!acceptableRender(fields, corners, data.vertex_stride, data.geometry_vertex_offsets.items[g], data.geometry_vertex_counts.items[g], data.geometry_precision.items[g], instance.render_upload_error, instance.matrix, serialized, data.unit_scale, if (data.frame_rebased) data.bounds_reference else .{ 0, 0, 0 }, if (data.frame_rebased) data.origin_offset else .{ 0, 0, 0 }, if (representation_item) |item| (geom.closedSolidItem(data.geom_file, item) or item.isType("IFCBOOLEANRESULT") or item.isType("IFCBOOLEANCLIPPINGRESULT")) else false, data.geometry_bounds.items[6 * @as(usize, g) ..][0..6].*)) break :instance_check error.IncompleteGeometry;
+                    recovered = true;
+                }
+                const g = instance.geometry_index;
+                var additional_loss = data.geometry_precision.items[g].upload_loss;
+                if ((recovered or (placement_stage and data.exclude_failed_products)) and !loss_checked) {
+                    const fields = data.vertex_data.chunks.items[data.geometry_vertex_chunk_indices.items[g]][@as(usize, data.geometry_vertex_offsets.items[g]) * data.vertex_stride ..];
+                    const corners = data.indices.chunks.items[data.geometry_index_chunk_indices.items[g]][data.geometry_index_offsets.items[g]..][0..data.geometry_index_counts.items[g]];
+                    const loss = try @import("render_matrix.zig").canonicalLoss(fields, data.vertex_stride, corners, data.geometry_vertex_offsets.items[g], instance.matrix, serialized, data.geometry_bounds.items[6 * @as(usize, g) ..][0..6].*, @import("render_tolerance.zig").displacement_metres);
+                    if (loss.large_reversed != 0) {
+                        failure_detail.* = .render_precision;
+                        break :instance_check error.IncompleteGeometry;
+                    }
+                    inline for (.{ "collapsed", "reversed", "large_collapsed", "damage_reversed", "large_reversed" }) |field| @field(additional_loss, field) += @field(loss, field);
+                }
+                if (additional_loss.total() != 0) {
+                    const entry = try render_losses.getOrPut(data.abi_allocator, instance.entity_index);
+                    if (!entry.found_existing) entry.value_ptr.* = .{ .loss = .{}, .location = instance.location };
+                    inline for (.{ "collapsed", "reversed", "large_collapsed", "damage_reversed", "large_reversed" }) |field| @field(entry.value_ptr.loss, field) += @field(additional_loss, field);
+                }
+
+                break :instance_check;
+            };
+            checked catch |err| return err;
+            return null;
+        }
+
+        const Proof = enum { pending, ordered, passed };
+
+        fn parallelFinal(data: anytype, instances: []const TempInstance, markers: *const SourceMarkers, count: usize) ?[]Proof {
+            if (instances.len < 64) return null;
+            const proofs = data.abi_allocator.alloc(Proof, instances.len) catch return null;
+            @memset(proofs, .pending);
+            // Source witnesses require ordered consumption and product scratch.
+            for (markers.entries.items) |marker| proofs[marker.instance_index] = .ordered;
+            const Task = struct {
+                input: @TypeOf(data),
+                items: []const TempInstance,
+                results: []Proof,
+                cursor: std.atomic.Value(usize) = .init(0),
+
+                fn run(self: *@This()) void {
+                    var losses: LossMap = .empty;
+                    defer losses.deinit(self.input.abi_allocator);
+                    while (true) {
+                        const start = self.cursor.fetchAdd(16, .monotonic);
+                        if (start >= self.items.len) return;
+                        // Instances are sorted by geometry. The owner of the first
+                        // occurrence owns its entire mutable canonical-bounds cache.
+                        var i = start;
+                        while (i < @min(start + 16, self.items.len)) {
+                            const g = self.items[i].geometry_index;
+                            if (i != 0 and self.items[i - 1].geometry_index == g) {
+                                i += 1;
+                                continue;
+                            }
+                            while (i < self.items.len and self.items[i].geometry_index == g) : (i += 1) {
+                                if (self.results[i] == .ordered) continue;
+                                var detail: geom.diagnostics.Detail = .precision_loss;
+                                losses.clearRetainingCapacity();
+                                const failure = checkFinal(self.input, self.items[i], i, null, &losses, &detail) catch continue;
+                                // Replay exceptional cases in order, including loss
+                                // aggregation across different items of a product.
+                                if (failure == null and losses.count() == 0) self.results[i] = .passed;
+                            }
+                        }
+                    }
+                }
+            };
+            var task = Task{ .input = data, .items = instances, .results = proofs };
+            var threads: [31]std.Thread = undefined;
+            var started: usize = 0;
+            while (started < @min(count - 1, threads.len)) : (started += 1)
+                threads[started] = std.Thread.spawn(.{}, Task.run, .{&task}) catch break;
+            task.run();
+            for (threads[0..started]) |thread| thread.join();
+            return proofs;
+        }
+
         fn buildEntities(abi_allocator: std.mem.Allocator, geom_file: *parser.IfcFile, model: EntityIndex, flags: u32, cancellation: ?*const std.atomic.Value(u32), caller_report: ?*geom.diagnostics.Report, context: BuildContext, batch: ?*BatchControl) RenderBuildError!Result {
             if (context.auto_glb_frame and batch != null) return error.InvalidOptions;
             // Diagnostics off prepares exactly as best effort, without returning
@@ -1306,6 +1596,17 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             defer product_precision_undo.deinit(abi_allocator);
             defer product_shared_inserts.deinit(abi_allocator);
 
+            const previous_cache = pure.extrude_cache;
+            const cache = if (python_instancing) abi_allocator.create(pure.ExtrudeCache) catch null else null;
+            if (cache) |c| c.* = .{ .allocator = abi_allocator };
+            pure.extrude_cache = cache;
+            defer {
+                pure.extrude_cache = previous_cache;
+                if (cache) |c| {
+                    c.deinit();
+                    abi_allocator.destroy(c);
+                }
+            }
             const workers = if (!@import("builtin").single_threaded and python_workers > 1 and caller_report == null and batch == null and context.selection == null)
                 try Workers.start(abi_allocator, geom_file, preparation, opts, python_workers)
             else
@@ -2055,248 +2356,65 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 }
                 break;
             }
-            const Loss = @import("render_matrix.zig").RenderLoss;
-            var render_losses: std.AutoHashMapUnmanaged(u32, struct { loss: Loss, location: geom.diagnostics.Location }) = .empty;
+            var render_losses: LossMap = .empty;
             defer render_losses.deinit(abi_allocator);
+            const validation = .{
+                .abi_allocator = abi_allocator,
+                .geom_file = geom_file,
+                .model = model,
+                .opts = &opts,
+                .report = report,
+                .geometry_precision = geometry_precision,
+                .representation_item_ids = representation_item_ids,
+                .cancellation = cancellation,
+                .product_scratch = product_scratch,
+                .product_mesh_limit = &product_mesh_limit,
+                .context = &context,
+                .scratch = scratch,
+                .preparation = preparation,
+                .vertex_data = &vertex_data,
+                .indices = &indices,
+                .geometry_vertex_chunk_indices = geometry_vertex_chunk_indices,
+                .geometry_vertex_offsets = geometry_vertex_offsets,
+                .geometry_vertex_counts = geometry_vertex_counts,
+                .geometry_index_chunk_indices = geometry_index_chunk_indices,
+                .geometry_index_offsets = geometry_index_offsets,
+                .geometry_index_counts = geometry_index_counts,
+                .vertex_stride = vertex_stride,
+                .unit_scale = unit_scale,
+                .origin = origin,
+                .frame_rebased = frame_rebased,
+                .bounds_reference = bounds_reference,
+                .origin_offset = origin_offset,
+                .strict_unit_scale = strict_unit_scale,
+                .assigned_unit_scale = assigned_unit_scale,
+                .coordinate_to_origin = coordinate_to_origin,
+                .geometry_bounds = geometry_bounds,
+                .exclude_failed_products = exclude_failed_products,
+                .instance_matrices = instance_matrices,
+            };
+            const proofs = if (!@import("builtin").single_threaded and workers != null)
+                parallelFinal(&validation, temp_instances.items, &source_markers, workers.?.slots.len)
+            else
+                null;
+            defer if (proofs) |results| abi_allocator.free(results);
             for (temp_instances.items, 0..) |instance, index| {
                 var failure_detail: geom.diagnostics.Detail = if (instance.deferred_render) .render_precision else .precision_loss;
                 errdefer if (report) |observed| {
                     if (observed.failure) |reason| observed.fatalItemDetailAt(model.expressIdAt(instance.entity_index), instance.location, reason, if (reason == .invalid_geometry) failure_detail else geom.diagnostics.defaultDetail(reason), instance.walked.summary);
                 };
-                const checked: RenderBuildError!void = instance_check: {
-                    const serialized = instance_matrices.items[16 * index ..][0..16];
-                    const marker = if (source_markers.committed != 0)
-                        source_markers.consume(&marker_cursor, index, instance.geometry_index, instance.entity_index, model.expressIdAt(instance.entity_index), representation_item_ids.items[instance.geometry_index]) catch |err| return sourceFailure(report, err)
-                    else
-                        null;
-                    // Already excluded: its marker is consumed in order, but its
-                    // remaining checks cannot publish anything.
-                    if (excluded.contains(instance.entity_index)) break :instance_check;
-                    const representation_item = geom_file.byId(representation_item_ids.items[instance.geometry_index]);
-                    const ordinary_faceted = if (representation_item) |item|
-                        geom.ordinaryFacetedItem(item)
-                    else
-                        false;
-                    const measured_extrude = geometry_precision.items[instance.geometry_index].error_bound == .source and if (representation_item) |item| geom.measuredExtrusionItem(geom_file, item) else false;
-                    const measured_sweep = geometry_precision.items[instance.geometry_index].error_bound == .source and if (representation_item) |item| item.isType("IFCSWEPTDISKSOLID") else false;
-                    const measured_holed = measured_extrude and geom.hasVoidedProfile(geom_file, representation_item.?);
-                    const ordinary_precision = if (ordinary_faceted or measured_extrude or measured_sweep) precision: {
-                        const product = geom_file.byId(model.expressIdAt(instance.entity_index)) orelse break :instance_check error.IncompleteGeometry;
-                        const item = representation_item orelse break :instance_check error.IncompleteGeometry;
-                        const analytical = report != null and opts.scopes.analytical and geom_scope.isSpace(geom_file, product.type_name);
-                        if (ordinary_faceted or measured_sweep) break :precision geom.ordinaryProductPrecision(geom_file, product, item, analytical) catch |err| switch (err) {
-                            error.InvalidContext => if (ordinary_faceted) break :instance_check error.IncompleteGeometry else null,
-                            error.IncompleteGeometry => break :instance_check error.IncompleteGeometry,
-                        };
-                        break :precision geom.ordinaryExtrusionPrecision(abi_allocator, geom_file, product, item, analytical) catch |err| switch (err) {
-                            error.InvalidContext => null,
-                            error.IncompleteGeometry => break :instance_check error.IncompleteGeometry,
-                            error.OutOfMemory => break :instance_check error.OutOfMemory,
-                            error.GeometryTooLarge => break :instance_check error.GeometryTooLarge,
-                        };
-                    } else null;
-                    const legacy_measured = (ordinary_faceted or measured_extrude or measured_sweep) and ordinary_precision == null;
-                    const placement_stage = geometry_precision.items[instance.geometry_index].error_bound == .placement or
-                        geometry_precision.items[instance.geometry_index].error_bound == .placement_candidate;
-                    if (marker != null and placement_stage) break :instance_check error.IncompleteGeometry;
-                    if (marker) |obligation| {
-                        if (cancellation) |token| if (token.load(.acquire) != 0) break :instance_check error.Cancelled;
-                        defer product_scratch.reset();
-                        const g = instance.geometry_index;
-                        const vertex_chunk = vertex_data.chunks.items[geometry_vertex_chunk_indices.items[g]];
-                        const vertex_start = @as(usize, geometry_vertex_offsets.items[g]) * vertex_stride;
-                        const vertex_count = geometry_vertex_counts.items[g];
-                        const index_chunk = indices.chunks.items[geometry_index_chunk_indices.items[g]];
-                        const index_start = geometry_index_offsets.items[g];
-                        clearProductLimits(product_scratch, &product_mesh_limit, context.scratch_backing_limit);
-                        if (!(final_source.verifyReported(scratch, geom_file, obligation, vertex_chunk[vertex_start..][0 .. @as(usize, vertex_count) * vertex_stride], index_chunk[index_start..][0..geometry_index_counts.items[g]], vertex_stride, geometry_vertex_offsets.items[g], vertex_count, serialized, origin, unit_scale, preparation.curve_quality, cancellation, &failure_detail, instance.matrix) catch |err| {
-                            if (cancellation) |token| if (token.load(.acquire) != 0) break :instance_check error.Cancelled;
-                            const limited = err == error.OutOfMemory and (product_scratch.last_failure_was_limit or
-                                if (context.scratch_backing_limit) |flag| flag.* else false);
-                            clearProductLimits(product_scratch, &product_mesh_limit, context.scratch_backing_limit);
-                            break :instance_check if (limited) error.GeometryTooLarge else err;
-                        })) break :instance_check error.IncompleteGeometry;
-                        if (cancellation) |token| if (token.load(.acquire) != 0) break :instance_check error.Cancelled;
-                    }
-                    var loss_checked = false;
-                    var recovered = false;
-                    const render_checked: RenderBuildError!void = render_check: {
-                        if (marker == null and !placement_stage and (legacy_measured or (coordinate_to_origin and !ordinary_faceted and !measured_extrude and !measured_sweep))) {
-                            const g = instance.geometry_index;
-                            const chunk = vertex_data.chunks.items[geometry_vertex_chunk_indices.items[g]];
-                            const offset = @as(usize, geometry_vertex_offsets.items[g]) * vertex_stride;
-                            const count = geometry_vertex_counts.items[g];
-                            const index_chunk = indices.chunks.items[geometry_index_chunk_indices.items[g]];
-                            const index_offset = geometry_index_offsets.items[g];
-                            const index_slice = index_chunk[index_offset..][0..geometry_index_counts.items[g]];
-                            var precision = geometry_precision.items[g];
-                            if (representation_item) |item| {
-                                const product = geom_file.byId(model.expressIdAt(instance.entity_index)) orelse break :instance_check error.IncompleteGeometry;
-                                const analytical = opts.scopes.analytical and geom_scope.isSpace(geom_file, product.type_name);
-                                const declared = geom.ordinaryProductPrecision(geom_file, product, item, analytical) catch null;
-                                if (declared) |value| precision.declared = value * unit_scale;
-                            }
-                            if (legacy_measured) {
-                                // Faceted admission requires declared units; ordinary
-                                // extrusion keeps its established legacy unit fallback.
-                                if (ordinary_faceted) _ = strict_unit_scale orelse break :instance_check error.IncompleteGeometry;
-                                if (ordinary_faceted or measured_holed or measured_sweep)
-                                    precision.minimum_altitude = renderMinimumAltitude(chunk[offset..], index_slice, vertex_stride, geometry_vertex_offsets.items[g]);
-                            }
-                            checkRebasedInstanceReported(abi_allocator, chunk[offset..], index_slice, vertex_stride, geometry_vertex_offsets.items[g], count, precision, instance.matrix, unit_scale, if (frame_rebased) bounds_reference else .{ 0, 0, 0 }, if (frame_rebased) origin_offset else .{ 0, 0, 0 }, &failure_detail) catch |err| break :render_check err;
-                        }
-                        if ((ordinary_faceted or measured_extrude or measured_sweep) and marker == null) {
-                            const g = instance.geometry_index;
-                            var at_declared = false;
-                            if (!legacy_measured) {
-                                if (geometry_precision.items[g].error_bound != .source) break :instance_check error.IncompleteGeometry;
-                                const error_bound = geometry_precision.items[g].error_bound.source;
-                                const declared_scale = (if (ordinary_faceted) assigned_unit_scale else strict_unit_scale) orelse break :instance_check error.IncompleteGeometry;
-                                if (declared_scale != unit_scale) break :instance_check error.IncompleteGeometry;
-                                const source_precision = ordinary_precision orelse break :instance_check error.IncompleteGeometry;
-                                const declared = render_rounding.multiply(.{ .low = source_precision, .high = source_precision }, .{ .low = unit_scale, .high = unit_scale }).low;
-                                const precision = @import("render_tolerance.zig").forBounds(declared, geometry_bounds.items[6 * @as(usize, g) ..][0..6].*, serialized);
-                                // The render bin allowance belongs only to placement.
-                                // Authenticated source-to-upload error must still fit
-                                // this occurrence's declared SI precision.
-                                if (!exclude_failed_products and !absolute.within(error_bound, declared)) {
-                                    failure_detail = .render_precision;
-                                    break :instance_check error.IncompleteGeometry;
-                                }
-                                const fields = vertex_data.chunks.items[geometry_vertex_chunk_indices.items[g]][@as(usize, geometry_vertex_offsets.items[g]) * vertex_stride ..];
-                                // Private uploads are finite and immutable; their rounded extrema
-                                // were retained even when public bounds were omitted.
-                                const corners = indices.chunks.items[geometry_index_chunk_indices.items[g]][geometry_index_offsets.items[g]..][0..geometry_index_counts.items[g]];
-                                // Admission and output honesty are different obligations.
-                                // Preserve the allocation-free original proof first.
-                                at_declared = absolute.finalPrepared(fields, vertex_stride, geometry_vertex_counts.items[g], error_bound, instance.matrix, serialized, unit_scale, origin, declared, geometry_bounds.items[6 * @as(usize, g) ..][0..6].*);
-                                if (at_declared) {
-                                    loss_checked = true;
-                                    const loss = try @import("render_matrix.zig").canonicalLossCached(fields, vertex_stride, corners, geometry_vertex_offsets.items[g], instance.matrix, serialized, geometry_bounds.items[6 * @as(usize, g) ..][0..6].*, precision, &geometry_precision.items[g].canonical_bounds);
-                                    if (loss.large_reversed != 0) {
-                                        failure_detail = .render_precision;
-                                        break :render_check error.IncompleteGeometry;
-                                    }
-                                    if (loss.total() != 0) {
-                                        const entry = try render_losses.getOrPut(abi_allocator, instance.entity_index);
-                                        if (!entry.found_existing) entry.value_ptr.* = .{ .loss = .{}, .location = instance.location };
-                                        entry.value_ptr.loss.collapsed += loss.collapsed;
-                                        entry.value_ptr.loss.reversed += loss.reversed;
-                                        entry.value_ptr.loss.large_collapsed += loss.large_collapsed;
-                                        entry.value_ptr.loss.damage_reversed += loss.damage_reversed;
-                                    }
-                                } else {
-                                    // Only recovery relies on an all-orders support proof,
-                                    // the 5 degree cone, widened B and tiny-edge allowance.
-                                    if (!absolute.finalPrepared(fields, vertex_stride, geometry_vertex_counts.items[g], error_bound, instance.matrix, serialized, unit_scale, origin, precision, geometry_bounds.items[6 * @as(usize, g) ..][0..6].*) or
-                                        !try @import("render_matrix.zig").preservesPositiveSupport(fields, vertex_stride, fields, vertex_stride, geometry_vertex_counts.items[g], corners, geometry_vertex_offsets.items[g], instance.matrix, serialized))
-                                    {
-                                        failure_detail = .render_precision;
-                                        break :render_check error.IncompleteGeometry;
-                                    }
-                                    var rounded: [12]f32 = undefined;
-                                    for (0..3) |row| for (0..4) |column| {
-                                        rounded[4 * row + column] = serialized[4 * column + row];
-                                    };
-                                    @import("render_matrix.zig").checkDistinctPositionsWithin(abi_allocator, fields, corners, vertex_stride, geometry_vertex_offsets.items[g], geometry_vertex_counts.items[g], rounded, instance.matrix, @import("render_tolerance.zig").seam(declared)) catch |err| {
-                                        if (err == error.IncompleteGeometry) failure_detail = .render_precision;
-                                        break :render_check err;
-                                    };
-                                }
-                            }
-                            const fields = vertex_data.chunks.items[geometry_vertex_chunk_indices.items[g]][@as(usize, geometry_vertex_offsets.items[g]) * vertex_stride ..];
-                            const item = representation_item orelse break :render_check error.IncompleteGeometry;
-                            const corners = indices.chunks.items[geometry_index_chunk_indices.items[g]][geometry_index_offsets.items[g]..][0..geometry_index_counts.items[g]];
-                            if (ordinary_faceted) {
-                                const closed = geom.closedSolidItem(geom_file, item);
-                                // The preceding absolute proof covers every actual point;
-                                // upload indices remain validated and immutable here.
-                                const supported = if (!legacy_measured and !closed)
-                                    @import("render_matrix.zig").preparedOpenSupport(fields, corners, vertex_stride, geometry_vertex_offsets.items[g], geometry_vertex_counts.items[g], serialized)
-                                else
-                                    renderedSupport(fields, corners, vertex_stride, geometry_vertex_offsets.items[g], geometry_vertex_counts.items[g], serialized, closed);
-                                if (!(supported catch |err| break :render_check err)) {
-                                    // A closed-volume refusal always excludes. A wholly
-                                    // collapsed open mesh may remain inspectable, but
-                                    // failure of baseline support is engine damage,
-                                    // never tolerance-only clean-up.
-                                    if (!closed) {
-                                        if (render_losses.getPtr(instance.entity_index)) |entry| {
-                                            entry.loss.large_collapsed += entry.loss.collapsed + entry.loss.reversed;
-                                            entry.loss.collapsed = 0;
-                                            entry.loss.reversed = 0;
-                                            break :render_check;
-                                        }
-                                    }
-                                    break :render_check error.IncompleteGeometry;
-                                }
-                            }
-                            if (measured_sweep or measured_holed) {
-                                {
-                                    const supported = if (legacy_measured or at_declared)
-                                        try @import("render_matrix.zig").preservesBaselineClosedSupport(fields, vertex_stride, fields, vertex_stride, geometry_vertex_counts.items[g], corners, geometry_vertex_offsets.items[g], instance.matrix, serialized)
-                                    else
-                                        try @import("render_matrix.zig").preservesClosedSupport(fields, vertex_stride, fields, vertex_stride, geometry_vertex_counts.items[g], corners, geometry_vertex_offsets.items[g], instance.matrix, serialized);
-                                    if (!supported) break :render_check error.IncompleteGeometry;
-                                }
-                            } else if (measured_extrude and !legacy_measured) {
-                                // Legacy occurrences already passed this full check above.
-                                var precision = geometry_precision.items[g];
-                                precision.declared = (ordinary_precision orelse 0) * unit_scale;
-                                // Try only the existing allocation-free legacy successes first.
-                                // Any inconclusive result retains the original domain/full-guard order.
-                                const legacy_fast = if (checkRebasedInstance(null, fields, corners, vertex_stride, geometry_vertex_offsets.items[g], geometry_vertex_counts.items[g], precision, instance.matrix, unit_scale, if (frame_rebased) bounds_reference else .{ 0, 0, 0 }, if (frame_rebased) origin_offset else .{ 0, 0, 0 })) |_| true else |_| false;
-                                if (!legacy_fast and !try geom.extrusionDomainBetween(abi_allocator, fields, vertex_stride, fields, vertex_stride, geometry_vertex_counts.items[g], corners, geometry_vertex_offsets.items[g], serialized)) {
-                                    // Declared absolute precision was independently checked above.
-                                    checkRebasedInstanceReported(abi_allocator, fields, corners, vertex_stride, geometry_vertex_offsets.items[g], geometry_vertex_counts.items[g], precision, instance.matrix, unit_scale, if (frame_rebased) bounds_reference else .{ 0, 0, 0 }, if (frame_rebased) origin_offset else .{ 0, 0, 0 }, &failure_detail) catch |err| break :render_check err;
-                                }
-                            }
-                        }
-                    };
-                    var render_failed = false;
-                    render_checked catch |err| {
-                        if (!exclude_failed_products or err != error.IncompleteGeometry) break :instance_check err;
-                        render_failed = true;
-                    };
-                    // A deferred proof is an occurrence obligation, independent
-                    // of primitive classification, selected frame or fast exits
-                    // from the compatibility checks above.
-                    // A rebased compatibility fast path can pass on rounded
-                    // uploads even when no unrebased proof was deferred. Any
-                    // retained upload residual still owes the combined SI budget.
-                    const upload_changed = instance.render_upload_error[0] != 0 or instance.render_upload_error[1] != 0 or instance.render_upload_error[2] != 0;
-                    if (render_failed or instance.deferred_render or upload_changed) {
-                        if (instance.deferred_render or upload_changed) failure_detail = .render_precision;
-                        const g = instance.geometry_index;
-                        const fields = vertex_data.chunks.items[geometry_vertex_chunk_indices.items[g]][@as(usize, geometry_vertex_offsets.items[g]) * vertex_stride ..];
-                        const corners = indices.chunks.items[geometry_index_chunk_indices.items[g]][geometry_index_offsets.items[g]..][0..geometry_index_counts.items[g]];
-                        if (!acceptableRender(fields, corners, vertex_stride, geometry_vertex_offsets.items[g], geometry_vertex_counts.items[g], geometry_precision.items[g], instance.render_upload_error, instance.matrix, serialized, unit_scale, if (frame_rebased) bounds_reference else .{ 0, 0, 0 }, if (frame_rebased) origin_offset else .{ 0, 0, 0 }, if (representation_item) |item| (geom.closedSolidItem(geom_file, item) or item.isType("IFCBOOLEANRESULT") or item.isType("IFCBOOLEANCLIPPINGRESULT")) else false, geometry_bounds.items[6 * @as(usize, g) ..][0..6].*)) break :instance_check error.IncompleteGeometry;
-                        recovered = true;
-                    }
-                    const g = instance.geometry_index;
-                    var additional_loss = geometry_precision.items[g].upload_loss;
-                    if ((recovered or (placement_stage and exclude_failed_products)) and !loss_checked) {
-                        const fields = vertex_data.chunks.items[geometry_vertex_chunk_indices.items[g]][@as(usize, geometry_vertex_offsets.items[g]) * vertex_stride ..];
-                        const corners = indices.chunks.items[geometry_index_chunk_indices.items[g]][geometry_index_offsets.items[g]..][0..geometry_index_counts.items[g]];
-                        const loss = try @import("render_matrix.zig").canonicalLoss(fields, vertex_stride, corners, geometry_vertex_offsets.items[g], instance.matrix, serialized, geometry_bounds.items[6 * @as(usize, g) ..][0..6].*, @import("render_tolerance.zig").displacement_metres);
-                        if (loss.large_reversed != 0) {
-                            failure_detail = .render_precision;
-                            break :instance_check error.IncompleteGeometry;
-                        }
-                        inline for (.{ "collapsed", "reversed", "large_collapsed", "damage_reversed", "large_reversed" }) |field| @field(additional_loss, field) += @field(loss, field);
-                    }
-                    if (additional_loss.total() != 0) {
-                        const entry = try render_losses.getOrPut(abi_allocator, instance.entity_index);
-                        if (!entry.found_existing) entry.value_ptr.* = .{ .loss = .{}, .location = instance.location };
-                        inline for (.{ "collapsed", "reversed", "large_collapsed", "damage_reversed", "large_reversed" }) |field| @field(entry.value_ptr.loss, field) += @field(additional_loss, field);
-                    }
-
-                    break :instance_check;
-                };
-                checked catch |err| {
+                const marker = if (source_markers.committed != 0)
+                    source_markers.consume(&marker_cursor, index, instance.geometry_index, instance.entity_index, model.expressIdAt(instance.entity_index), representation_item_ids.items[instance.geometry_index]) catch |err| return sourceFailure(report, err)
+                else
+                    null;
+                // Already excluded: its marker is consumed in order, but its
+                // remaining checks cannot publish anything.
+                if (excluded.contains(instance.entity_index)) continue;
+                if (proofs) |results| if (results[index] == .passed) continue;
+                if (try checkFinal(&validation, instance, index, marker, &render_losses, &failure_detail)) |err| {
                     if (!exclude_failed_products or (err != error.IncompleteGeometry and err != error.GeometryTooLarge)) return sourceFailure(report, err);
                     try noteExclusion(abi_allocator, &excluded, instance, failureReason(err), if (err == error.IncompleteGeometry) failure_detail else geom.diagnostics.defaultDetail(failureReason(err)));
-                };
+                }
             }
             var strict_render_loss = false;
             for (temp_instances.items) |instance| {
