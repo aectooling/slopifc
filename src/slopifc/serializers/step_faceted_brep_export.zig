@@ -1726,6 +1726,44 @@ fn checkWrittenAnalyticEdges(a: std.mem.Allocator, text: []const u8) !AnalyticEd
     return counts;
 }
 
+test "faceted B-Rep STEP: a precision below f32 storage keeps the analytic cylinder" {
+    const a = std.testing.allocator;
+    const source =
+        \\ISO-10303-21;
+        \\HEADER;
+        \\FILE_DESCRIPTION((''),'2;1');
+        \\FILE_NAME('t','2026',('a'),('a'),'a','a','');
+        \\FILE_SCHEMA(('IFC4'));
+        \\ENDSEC;
+        \\DATA;
+        \\#1=IFCDIRECTION((0.,0.,1.));
+        \\#2=IFCDIRECTION((1.,0.,0.));
+        \\#3=IFCCARTESIANPOINT((0.,0.,0.));
+        \\#4=IFCAXIS2PLACEMENT3D(#3,#1,#2);
+        \\#5=IFCCARTESIANPOINT((10.1,20.2,0.3));
+        \\#6=IFCAXIS2PLACEMENT3D(#5,#1,#2);
+        \\#7=IFCLOCALPLACEMENT($,#6);
+        \\#8=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-9,#4,$);
+        \\#9=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+        \\#10=IFCUNITASSIGNMENT((#9));
+        \\#11=IFCPROJECT('project',$,$,$,$,$,$,(#8),#10);
+        \\#12=IFCCIRCLEPROFILEDEF(.AREA.,$,$,0.15);
+        \\#13=IFCEXTRUDEDAREASOLID(#12,#4,#1,3.1);
+        \\#14=IFCSHAPEREPRESENTATION(#8,'Body','SweptSolid',(#13));
+        \\#15=IFCPRODUCTDEFINITIONSHAPE($,$,(#14));
+        \\#20=IFCCOLUMN('GC',$,'Column',$,$,#7,#15,$,$);
+        \\ENDSEC;
+        \\END-ISO-10303-21;
+    ;
+    var file = try parser.parseBytes(a, source, "fine-precision-column.ifc");
+    defer file.deinit();
+    var output: std.Io.Writer.Allocating = .init(a);
+    defer output.deinit();
+    _ = try write(&file, &output.writer, common.ConvertGeomOptions.defaultOptions());
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, output.written(), "=MANIFOLD_SOLID_BREP("));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, output.written(), "=CYLINDRICAL_SURFACE("));
+}
+
 test "faceted B-Rep STEP: round column collapses to 1 cylinder + 2 disks, independent of tessellation" {
     const a = std.testing.allocator;
     const source =

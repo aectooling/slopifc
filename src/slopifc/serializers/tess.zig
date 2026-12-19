@@ -777,7 +777,7 @@ fn validateLocal(file: *IfcFile, product: common.EntityInstance, groups: []geom.
 
 /// Analytic curves enrich a canonical mesh; requesting metadata must never
 /// select a different mapping/cache route for that mesh or change its outcome.
-fn enrichAnalytic(context: *PreparationContext, file: *IfcFile, scratch: std.mem.Allocator, product: common.EntityInstance, opts: common.ConvertGeomOptions, groups: []geom.ItemMesh, local: bool) !void {
+fn enrichAnalytic(context: *PreparationContext, file: *IfcFile, scratch: std.mem.Allocator, product: common.EntityInstance, opts: common.ConvertGeomOptions, groups: []geom.ItemMesh, local: bool, strict: bool) !void {
     var ignored: geom.diagnostics.Report = .{ .capture_details = false };
     var options = opts;
     options.diagnostics = &ignored;
@@ -786,6 +786,7 @@ fn enrichAnalytic(context: *PreparationContext, file: *IfcFile, scratch: std.mem
         group.mesh.deinit();
         if (group.analytic_extrude) |ae| context.allocator.free(ae.edges);
     };
+    const metres_per_unit = host.units.resolveAssignedLength(file);
     for (groups) |*group| {
         for (supplemental) |*candidate| {
             if (candidate.item_id != group.item_id or candidate.source_ordinal != group.source_ordinal) continue;
@@ -804,7 +805,9 @@ fn enrichAnalytic(context: *PreparationContext, file: *IfcFile, scratch: std.mem
             // Legacy inputs without context precision retain their existing
             // analytic contract. Bound metadata matching by the shape's f32
             // rounding, never by its possibly enormous world translation.
-            const precision = geom.productItemPrecision(file, product, file.byId(group.item_id).?, scope.isSpace(file, product.type_name)) orelse extent * std.math.floatEps(f32) * 4;
+            const declared = geom.productItemPrecision(file, product, file.byId(group.item_id).?, scope.isSpace(file, product.type_name)) orelse extent * std.math.floatEps(f32) * 4;
+            // The candidate is stored in world f32, so both sides have rounded.
+            const precision = if (!local or strict or metres_per_unit == null) declared else @max(declared, text.storageRounding(group.*, metres_per_unit.?) + text.storageRounding(candidate.*, metres_per_unit.?));
             var expanded: ?text.Mesh = if (local) try text.expand(scratch, group.*) else null;
             defer if (expanded) |*mesh| mesh.deinit();
             var compatible = true;
@@ -930,8 +933,9 @@ fn tessWorker(context: *PreparationContext, source_context: *PreparationContext,
             if (diagnostic.oom) continue;
         }
         var local_valid = false;
+        const strict = if (opts.diagnostics) |report| report.mode == .strict else false;
         if (local_groups) |owned| if (!world_first or world_groups == null) {
-            local_valid = validateLocal(file, inst, owned, &measured, &markers, a, context.curve_quality, if (opts.diagnostics) |report| report.mode == .strict else false, diagnostic) catch |err| failed: {
+            local_valid = validateLocal(file, inst, owned, &measured, &markers, a, context.curve_quality, strict, diagnostic) catch |err| failed: {
                 sourceWalkFailure(diagnostic, inst, err);
                 break :failed false;
             };
@@ -987,7 +991,7 @@ fn tessWorker(context: *PreparationContext, source_context: *PreparationContext,
                 diagnostic.oom = true;
                 continue;
             });
-            if (analytic) enrichAnalytic(context, file, a, inst, opts, owned, use_local) catch |err| {
+            if (analytic) enrichAnalytic(context, file, a, inst, opts, owned, use_local, strict) catch |err| {
                 if (err == error.OutOfMemory) diagnostic.oom = true;
             };
             if (output_alloc.dupe(geom.ItemMesh, owned)) |stable| {
