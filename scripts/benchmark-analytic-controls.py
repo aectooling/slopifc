@@ -24,7 +24,7 @@ def run(source, name):
     model = slopifc.open_bytes(source, name=name)
     opened = time.perf_counter_ns()
     try:
-        geometry = model.prepare_geometry()
+        geometry = model.prepare_geometry(slopifc.GeometryOptions(coordinate_to_origin=False))
         prepared = time.perf_counter_ns()
     finally:
         model.close()

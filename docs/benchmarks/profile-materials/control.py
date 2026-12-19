@@ -38,13 +38,13 @@ if len(sys.argv) > 1:
     from slopifc.geometry import GeometryOptions
 
     with slopifc.open(sys.argv[1]) as model:
-        options = GeometryOptions(subtract_openings=False)
+        options = GeometryOptions(subtract_openings=False, coordinate_to_origin=False)
         selected = None
         if sys.argv[2] == "affected":
             selected = sorted({item.id for rel in model.by_type("IfcRelAssociatesMaterial")
                                if rel[5] is not None and rel[5].type.startswith("IFCMATERIALPROFILE")
                                for item in rel[4]})
-            options = GeometryOptions(subtract_openings=False, express_ids=selected)
+            options = GeometryOptions(subtract_openings=False, coordinate_to_origin=False, express_ids=selected)
         warm = model.prepare_geometry(options)
         del warm
         start = time.perf_counter_ns()

@@ -58,10 +58,10 @@ Each line names the file, section, entity, field and both values:
 DIFFERENT testdata/column.ifc: products: #20: name: wasm='Column', c='Example column'
 ```
 
-Two defaults differ between the bindings, and the test knows about both:
+With no geometry options, Python, .NET and WASM all move the model to the origin.
+`DEFAULT_MODE` in [`run.py`](./run.py) records this, and the run fails if a binding
+stops doing so.
 
-- With no geometry options, .NET and WASM move the model to the origin and Python
-  leaves it in place. `DEFAULT_MODE` in [`run.py`](./run.py) records this, and the run
-  fails if a binding stops doing so. World coordinates must agree either way.
-- WASM's `byType()` leaves subtypes out unless asked, while the Python and .NET type
-  queries include them. The dumper asks for them.
+One default differs between the bindings, and the test knows about it: WASM's
+`byType()` leaves subtypes out unless asked, while the Python and .NET type queries
+include them. The dumper asks for them.

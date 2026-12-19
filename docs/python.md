@@ -237,9 +237,7 @@ python -m pip install "slopifc[numpy]"
 import slopifc
 
 with slopifc.open("model.ifc") as model:
-    geometry = model.prepare_geometry(slopifc.GeometryOptions(
-        coordinate_to_origin=True,
-    ))
+    geometry = model.prepare_geometry()
     for express_id in geometry.entities.express_ids:
         print(model.by_id(int(express_id)).get_info())
 
@@ -285,11 +283,24 @@ Selection preserves unselected dependencies, including a selected wall's
 openings. Bounds and coordinate rebasing cover the selected geometry. Output
 keeps the existing batch order, independently of the order of supplied IDs.
 
-All positions, bounds, and translations are in **metres**. With
-`coordinate_to_origin=True`, the builder subtracts the centre of the world
-bounds from instance translations. `model_origin` records that centre and
-`world_from_model` restores it. This restores original IFC placements; it does
-not perform a map-projection or EPSG transformation.
+All positions, bounds, and translations are in **metres**. By default, as in .NET
+and WASM, the builder subtracts the centre of the world bounds from instance
+translations. `model_origin` records that centre and `world_from_model` restores
+it. This restores original IFC placements; it does not perform a map-projection
+or EPSG transformation.
+
+Code that reads `instances.matrices` or `model_bounds` directly must therefore
+apply `world_from_model` to get world coordinates; `instance_mesh()` already does:
+
+```python
+world = geometry.world_from_model @ geometry.instances.matrices[i]
+world_bounds = geometry.model_bounds + geometry.model_origin
+```
+
+Each batch from `iter_geometry()` has its own origin. Pass
+`coordinate_to_origin=False` to keep world placements, which was the default in
+earlier versions. Matrices are `float32`, so products far from the origin can
+then be omitted.
 
 | Data | Shape and meaning |
 | --- | --- |
