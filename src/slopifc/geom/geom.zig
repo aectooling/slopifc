@@ -3019,11 +3019,13 @@ fn mapBodyItemMesh(
     via_map: bool,
     preserve_map_transform: *bool,
     defer_map_translation: *bool,
-    render_output: bool,
+    allow_deferred_translation: bool,
     analytic_out: ?*?AnalyticExtrude,
     issues: ?*diagnostics.Issues,
     error_out: ?*?absolute.Bound,
 ) Error!?Mesh {
+    // STEP's local candidate still needs its full analytic transform.
+    const render_output = allow_deferred_translation and analytic_out == null;
     if (error_out) |out| out.* = null;
     // Cache bypassed when `analytic_out` is set (STEP B-Rep arc detection).
     if (analytic_out == null and mapCacheEligible(&context.openings, via_map, accum, host, subtract_voids) and qualityCacheEligible(context, placement, accum)) {
@@ -4532,7 +4534,7 @@ fn walkElementGroupedCore(
             // No ordinary/cache mesh is built first, and no pending mesh is cached.
             preserve_map_transform = true;
             break :reference mappedVoidedReference(mesh_alloc, alloc, file, bi.item, context.curve_quality);
-        } else mapBodyItemMesh(context, file, alloc, mesh_alloc, bi.item, item_transform, host, subtract_voids, item_placement, bi.via_map, &preserve_map_transform, &defer_map_translation, !want_analytic, analytic_out, if (observer != null) &item_issues else null, if ((ordinary_faceted or (!bake_product_placement and bi.item.isType("IFCEXTRUDEDAREASOLID"))) and (measurements != null or bake_product_placement)) &measured else null)) catch |err| retry: {
+        } else mapBodyItemMesh(context, file, alloc, mesh_alloc, bi.item, item_transform, host, subtract_voids, item_placement, bi.via_map, &preserve_map_transform, &defer_map_translation, !bake_product_placement or !want_analytic, analytic_out, if (observer != null) &item_issues else null, if ((ordinary_faceted or (!bake_product_placement and bi.item.isType("IFCEXTRUDEDAREASOLID"))) and (measurements != null or bake_product_placement)) &measured else null)) catch |err| retry: {
             if (mapped_source == null and err == error.IncompleteGeometry and !item_issues.incomplete() and !placement_issues.incomplete()) {
                 const retry_mesh = try retryExtrudeWithContextPrecision(
                     mesh_alloc,
