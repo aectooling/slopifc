@@ -256,17 +256,14 @@ pub noinline fn build(file: *const parser.IfcFile, a: A, item: Entity, quality: 
                 const p1 = prev.ring[k];
                 const p2 = current.ring[k];
                 const dot = (p1[0] - u[0]) * (p2[0] - v[0]) + (p1[1] - u[1]) * (p2[1] - v[1]);
-                if (!(dot > 0 and std.math.isFinite(dot))) return error.UnsupportedEntity;
+                if (dot <= 0) return error.UnsupportedEntity;
                 const turn = (p1[0] - u[0]) * (p2[1] - v[1]) - (p1[1] - u[1]) * (p2[0] - v[0]);
-                if (!std.math.isFinite(turn)) return error.MalformedGeometry;
                 if (@abs(turn) > 1e-10 * dot) {
                     edges[count] = @intCast(j);
                     count += 1;
                     // Component of the edge change normal to the mean edge.
                     const mean = P{ (p1[0] - u[0]) + (p2[0] - v[0]), (p1[1] - u[1]) + (p2[1] - v[1]) };
-                    const length = vec.length2(mean);
-                    if (!(length > 0 and std.math.isFinite(length))) return error.MalformedGeometry;
-                    warp = @max(warp, 2 * @abs(turn) / length);
+                    warp = @max(warp, 2 * @abs(turn) / vec.length2(mean));
                 }
             }
             // A centre fan on a bilinear patch limits normal error to

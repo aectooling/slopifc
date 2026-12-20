@@ -108,6 +108,7 @@ pub const Context = struct {
             const along = vec.dot(delta, u);
             if (!std.math.isFinite(along) or along == 0 or (along > 0) != forward) return malformed;
             const length = vec.length(delta);
+            const tol = 1e-7 * @max(1, length);
             if (ctx.planar_precision > 0) {
                 // Keep the topological endpoints. Both must lie on the
                 // supporting line within the selected representation budget.
@@ -116,7 +117,6 @@ pub const Context = struct {
                     vec.length(vec.cross(vec.sub(end, origin), u)) <= ctx.planar_precision)) return malformed;
                 return;
             }
-            const tol = 1e-7 * @max(1, length);
             if (!(vec.length(vec.cross(delta, u)) <= tol and vec.length(vec.cross(vec.sub(start, origin), u)) <= tol)) return malformed;
             return;
         }
@@ -429,16 +429,6 @@ fn collectImpl(file: *const IfcFile, alloc: A, item: Entity, transform: mapping.
     const faces = shell.listAt(0) orelse return malformed;
     if (faces.len == 0) return malformed;
     if (faces.len > max_samples) return error.GeometryTooLarge;
-    // Reject curved shells before allocating scratch or triangulating any
-    // faces on this occurrence-specific retry.
-    if (planar_precision > 0) {
-        for (faces) |ref| {
-            const face = file.byId(ref.value.asRef() orelse return malformed) orelse return malformed;
-            if (!face.isType("IFCADVANCEDFACE")) return malformed;
-            const support = file.refAt(face, 1) orelse return malformed;
-            if (!support.isType("IFCPLANE")) return malformed;
-        }
-    }
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     var ctx = Context{ .file = file, .alloc = arena.allocator(), .quality = quality, .corrections = corrections, .planar_precision = planar_precision };

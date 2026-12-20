@@ -133,7 +133,7 @@ const Rim = struct {
     opposite: u64,
 
     fn concentric(self: Rim, other: Rim) bool {
-        return vec.distance(self.centre, other.centre) <= @min(self.radius, other.radius) * 1e-7 and vec.length(vec.cross(self.normal, other.normal)) <= 1e-7;
+        return vec.distance(self.centre, other.centre) <= self.radius * 1e-7 and vec.length(vec.cross(self.normal, other.normal)) <= 1e-7;
     }
 
     fn correction(self: Rim, other: Rim, point: V) ?V {
@@ -143,10 +143,7 @@ const Rim = struct {
         // The partner must already lie on its own supporting circle.
         if (!(@abs(r - other.radius) < other.radius * 1e-7 and @abs(r - self.radius) > self.radius * 1e-6 and
             @min(self.radius, other.radius) * 1.5 >= @max(self.radius, other.radius))) return null;
-        // Project first so changing the radius cannot amplify axial drift.
-        const planar = vec.sub(offset, vec.scale(self.normal, vec.dot(offset, self.normal)));
-        const direction = vec.normalize(planar) orelse return null;
-        return vec.add(self.centre, vec.scale(direction, self.radius));
+        return vec.add(self.centre, vec.scale(offset, self.radius / r));
     }
 };
 
@@ -188,9 +185,8 @@ fn find(file: *const IfcFile, a: A, shell: Entity) mapping.Error!Corrections {
     try points.ensureTotalCapacity(a, corners.count());
     var corrected: Corrections = .{};
     var radial_count: usize = 0;
-    var vertices = corners.iterator();
-    while (vertices.next()) |entry| {
-        const id = entry.key_ptr;
+    var vertices = corners.keyIterator();
+    while (vertices.next()) |id| {
         const vertex = file.byId(id.*) orelse return invalid;
         if (!vertex.isType("IFCVERTEXPOINT")) return invalid;
         const point = vertex.refIdAt(0) orelse return invalid;
@@ -202,16 +198,14 @@ fn find(file: *const IfcFile, a: A, shell: Entity) mapping.Error!Corrections {
         const other = slot.value_ptr.*;
         if (other == 0) return invalid;
         slot.value_ptr.* = 0;
-        const partner = corners.get(other).?;
-        const partner_vertex = file.byId(other).?;
-        const p = partner.intersection(file, partner_vertex);
-        const q = entry.value_ptr.intersection(file, vertex);
+        const p = corners.get(other).?.intersection(file, file.byId(other).?);
+        const q = corners.get(id.*).?.intersection(file, vertex);
         if (p != null and q != null) return invalid;
         if (p) |v| try corrected.positions.put(a, other, v);
         if (q) |v| try corrected.positions.put(a, id.*, v);
         if (p == null and q == null) {
-            const a_rim = partner.rim(file, partner_vertex) orelse continue;
-            const b_rim = entry.value_ptr.rim(file, vertex) orelse continue;
+            const a_rim = corners.get(other).?.rim(file, file.byId(other).?) orelse continue;
+            const b_rim = corners.get(id.*).?.rim(file, vertex) orelse continue;
             const pt = mapping.strictCurvePoint(file, vertex.valueAt(0) orelse return invalid) catch return invalid;
             if (a_rim.correction(b_rim, pt)) |v| {
                 try corrected.positions.put(a, other, v);

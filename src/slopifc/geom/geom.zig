@@ -1885,8 +1885,6 @@ fn retryPlanarBrep(mesh_alloc: std.mem.Allocator, alloc: std.mem.Allocator, file
         mesh.deinit();
         return null;
     }
-    // The measured reference is the authored polygon, whose vertices are
-    // unchanged. Support residuals only determine retry eligibility.
     measured.* = bound;
     return mesh;
 }
@@ -5259,7 +5257,6 @@ fn walkElementGroupedCore(
         // map master. Retry only missing planar shells in their own frame,
         // preserving the original source diagnostic and strict rejection.
         if (mapped == null and precision_faceted and bi.item.isType("IFCADVANCEDBREP") and
-            (observer == null or (observer.?.report.mode == .best_effort and item_issues.has(.invalid_geometry))) and
             item_placement.isRigid() and !placement_issues.incomplete() and
             !(subtract_voids and openings_index.contains(inst.id)))
         {
