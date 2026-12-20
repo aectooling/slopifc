@@ -6,7 +6,7 @@ curves, outlines, prisms, placements, boxes and grid axes without tessellation.
 `zig build native -Doptimize=ReleaseFast` installs `slopifc_native` in the build
 prefix. `include/slopifc_native.h` is the public contract for 64-bit Windows,
 macOS, and Linux callers. `slopifc_native_abi_version()` returns 1 and the
-package version is 0.2.2. A change to an existing signature, field offset, or
+package version is 0.2.3. A change to an existing signature, field offset, or
 meaning requires an ABI version bump. Additive exports preserve version 1.
 Clients must check the version before calling any other operation.
 

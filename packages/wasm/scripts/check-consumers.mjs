@@ -24,8 +24,6 @@ const fixtureDir = join(packageDir, 'tests', 'consumer')
 const exampleNames = ['ifc-viewer', 'ifc-converter', 'ifc-bench']
 const packageName = '@aectooling/slopifc-wasm'
 
-// Keep this resolver self-contained: release.yml copies this verifier alone
-// into older release sources, including its post-publish verification job.
 const pointerLimit = 1024 // Git LFS rejects pointer files at or above this size.
 
 /** @param {string} path */

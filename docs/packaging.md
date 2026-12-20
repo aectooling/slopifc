@@ -16,7 +16,7 @@ Rhino installation. The first build sets up Python tools and Wrangler under
    Omit `--yak` when leaving the Grasshopper version unchanged.
 
    ```powershell
-   python scripts/bump-version 0.2.3 --yak 0.1.0-beta.3
+   python scripts/bump-version 0.2.4 --yak 0.1.0-beta.4
    python scripts/release status
    ```
 
@@ -67,7 +67,7 @@ Rhino installation. The first build sets up Python tools and Wrangler under
    Alternatively, sign in and [upload the verified .nupkg](https://www.nuget.org/packages/manage/upload)
    through the web form. Use one upload method per version.
 5. To test the published package in a .NET 8 project, run
-   `dotnet add package SlopIfc --version 0.2.2` with the published version.
+   `dotnet add package SlopIfc --version 0.2.3` with the published version.
    [Validation and indexing](https://learn.microsoft.com/en-us/nuget/nuget-org/publish-a-package#package-validation-and-indexing)
    usually finish within 15 minutes. Check the publisher account for a
    validation error before retrying a delayed upload.
@@ -102,27 +102,31 @@ updates the existing `slopifcdemo` Worker. Check the [version](https://slopifcde
 and [benchmark](https://slopifcdemo.aecdoc.com/bench/). The version file records
 the Git base commit and whether the checkout had local changes.
 
-## Optional GitHub Actions builds
+## Local pre-commit checks
 
-Once the workflow files are on the default branch, GitHub can build the
-same packages on hosted runners.
+Run this once in a trusted clone. Git does not enable repository hooks on clone.
 
-Run **Actions → Release artifacts → Run workflow** on the branch to check.
-A published GitHub release also runs the workflow and checks its `vX.Y.Z` tag
-against the source versions. Wait for all jobs to pass before using the
-artifacts. Each download from Actions is a ZIP. Extract it once to get the
-installable file.
+```sh
+git config --local core.hooksPath .githooks
+git hook run pre-commit
+```
 
-| Artifact | File | What the workflow checks |
-| --- | --- | --- |
-| `wheel-*` | `.whl` for each host | Python imports the installed wheel, opens and edits IFC, and builds geometry |
-| `npm` | `.tgz` | Node, TypeScript, Vite and all three example consumers use the packed WASM library |
-| `nuget` | `.nupkg` | An isolated .NET 8 app restores from the local feed and loads the native runtime |
-| `grasshopper` | `.yak` | Managed binding and Rhino checks, plugin build, runtime and example contents |
+Git runs the hook on commit. It checks the staged diff with Gitleaks and
+`git diff --check`, checks package versions and runs offline release tests.
+Staged paths select additional tests. Builds and tests use files in the
+working tree, so review unstaged edits before committing.
 
-The full run covers Windows x64, Linux x64/arm64 and macOS x64/arm64 for
-Python and NuGet. The Yak archive targets Rhino 8.21+ on Windows x64 and
-both Mac architectures. Test actual plugin loading on a licensed Rhino host.
+- Core changes run schema checks, Zig and CLI tests, and binding checks.
+- Python changes rebuild the native library and run pytest against source.
+- WASM and demo app changes run the frozen Bun install, typecheck and tests.
+- .NET and Grasshopper changes rebuild the host runtime and plugin and run
+  managed tests. Windows also runs the example checks if Rhino is installed.
+
+Use Python with pytest and NumPy. The hook prefers the release environment
+under `.work/wheel-env` when present. Install Bun, Node and the relevant SDKs
+for the packages you change. The first dependency install may use the network.
+The hook never uploads packages or deploys the demo. Run the release build
+separately to test archives and cross-compile the other platforms.
 
 ## Reproduce locally
 
@@ -207,13 +211,9 @@ running a release from a machine with registry or Cloudflare access. Local
 manifests check for file changes after verification. Anyone able to modify the
 checkout could also replace the manifests.
 
-These workflows build downloadable artifacts only. They use read-only
-repository permissions, disable persisted checkout credentials and do not
-receive registry secrets. Keep local authentication files outside the
-checkout. Treat logs and artifacts as public. The history scan uses redacted
-output. If a credential appears in history, revoke or rotate it with its
-issuer before cleaning up the file.
+Keep credentials outside the checkout. Treat logs and artifacts as public.
+Run `gitleaks git --redact=100 --log-opts="--all -m" .` to scan history.
+If a credential appears in history, revoke or rotate it with its issuer.
 
 Publishing to PyPI, npm, NuGet or Yak is a separate operation. Keep any
 future publishing credentials isolated from pull requests and build scripts.
-See [GitHub’s secure use guidance](https://docs.github.com/en/actions/reference/security/secure-use).

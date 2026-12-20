@@ -19,7 +19,7 @@ from numbers import Integral
 from types import MappingProxyType
 from typing import Iterator, List, Mapping, Optional, Union
 
-__version__ = "0.2.2"
+__version__ = "0.2.3"
 __all__ = [
     "BrepEncoding",
     "BrepItemKind",

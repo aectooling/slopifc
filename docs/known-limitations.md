@@ -48,7 +48,7 @@ their original evidence rather than tracking every subsequent change.
 
 ## Follow-up items
 
-- CI produces downloadable packages. Publishing them to the registries is a
+- Local builds produce the packages. Publishing them to the registries is a
   separate step. See the [packaging walkthrough](packaging.md).
 - Complete macOS Grasshopper host validation; Windows is the validated release
   host. See the [Grasshopper guide](../packages/dotnet/SlopIfc.Grasshopper/README.md).

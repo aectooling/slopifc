@@ -19,7 +19,7 @@ WebAssembly, and .NET bindings. Application-level BIM workflows are out of scope
 ## Usage
 
 See the [local release guide](docs/packaging.md) for Python, npm, NuGet,
-Grasshopper and the Cloudflare demo. CI builds downloadable artifacts.
+Grasshopper and the Cloudflare demo. Builds and checks run locally.
 Install the binding for your project with the corresponding command.
 
 ```bash
@@ -126,10 +126,10 @@ Limitations, performance techniques, and repository layout live in
 Open a PR. The repo is hosted at
 [aectooling/slopifc](https://github.com/aectooling/slopifc).
 
-Enable the local pre-commit hook once
-per clone with `git config core.hooksPath .githooks`; it runs the plugin checks
-only when a commit touches Grasshopper or Rhino inputs (see the
-[Grasshopper README](./packages/dotnet/SlopIfc.Grasshopper/README.md#build-test-and-package)).
+Enable the [local pre-commit checks](docs/packaging.md#local-pre-commit-checks)
+once per trusted clone with `git config --local core.hooksPath .githooks`.
+The hook checks staged changes for secrets and runs the relevant tests.
+Releases and demo deployments require separate, explicit commands.
 
 ## License
 

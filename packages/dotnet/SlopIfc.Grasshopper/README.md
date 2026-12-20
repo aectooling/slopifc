@@ -1,6 +1,6 @@
 # SlopIfc for Grasshopper
 
-`0.1.0-beta.2` brings native IFC reading, immutable editing, semantic diffing,
+`0.1.0-beta.3` brings native IFC reading, immutable editing, semantic diffing,
 Rhino/parametric BIM authoring, schema validation, IDS 1.0 checking and BVH
 clash detection to Grasshopper 1 in **Rhino 8.21+ running .NET 8**. The Windows
 x64 host is tested. Mac native assets can be packaged; the Mac Grasshopper host
@@ -785,23 +785,11 @@ dotnet run --project packages/dotnet/Tests -c Release
 dotnet run --project packages/dotnet/SlopIfc.Rhino.Tests -c Release -- --managed
 ```
 
-CI builds the plugin, runs managed checks and verifies the Yak archive. The
-optional pre-commit hook also runs host checks when Rhino is installed.
-Enable it once per clone with
-
-```sh
-git config core.hooksPath .githooks
-```
-
-When a commit stages Grasshopper, Rhino or `packages/dotnet/SlopIfc` sources,
-`examples/grasshopper`, `shared/geometry-advice.json` or
-`scripts/build-dotnet-package`, the hook builds the host native library if it is
-missing, builds the plugin, runs the managed Rhino tests and, when Rhino 8 is
-installed, runs the example check below. Set `SLOPIFC_RHINO_SYSTEM` if Rhino is
-not in `C:/Program Files/Rhino 8/System`. Skip it with `git commit --no-verify`.
-The example check generates the two comparison models from the bundled demo.
-`.githooks` also carries the standard Git LFS hooks, because `core.hooksPath`
-replaces `.git/hooks`.
+Enable [local pre-commit checks](../../../docs/packaging.md#local-pre-commit-checks)
+once per trusted clone with `git config --local core.hooksPath .githooks`.
+For affected changes the hook builds the host runtime and plugin, runs managed
+tests and checks the examples when Rhino 8 is installed on Windows.
+Set `SLOPIFC_RHINO_SYSTEM` if Rhino is outside `C:/Program Files/Rhino 8/System`.
 
 Run the host command below to exercise Rhino and Grasshopper and verify their
 exit status.
@@ -830,7 +818,7 @@ Build a local Yak package without publishing:
 
 ```sh
 python scripts/release-yak --platform win --skip-native
-dotnet run --project packages/dotnet/SlopIfc.Grasshopper.Tests -c Release -- --package out/grasshopper/yak/slopifc-0.1.0-beta.2-rh8_21-win.yak
+dotnet run --project packages/dotnet/SlopIfc.Grasshopper.Tests -c Release -- --package out/grasshopper/yak/slopifc-0.1.0-beta.3-rh8_21-win.yak
 ```
 
 The script checks manifest/project versions, runs binding/managed adapter tests,
@@ -840,5 +828,5 @@ in the archive, including the two generated comparison models. Output is under
 PATH. Use `--platform any` for Windows and macOS or `--platform mac` for
 both Mac architectures. Omit `--skip-native` to build the required assets.
 
-CI packages the plugin on Windows. The licensed host check above is needed to
+The licensed host check above is needed to
 validate loading in a Rhino host.

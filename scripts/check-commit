@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+"""Select local checks from the staged paths. Never publish or deploy."""
+
+import os
+from pathlib import Path
+import platform
+import subprocess
+import sys
+
+
+ROOT = Path(__file__).resolve().parents[1]
+WINDOWS = sys.platform == "win32"
+PYTHON = ROOT / ".work/wheel-env" / ("Scripts/python.exe" if WINDOWS else "bin/python")
+ZIG = ROOT / ".work/zig-x86_64-windows-0.17.1"
+
+
+def checks(paths):
+    files = [p for p in paths if not p.endswith(".md")]
+    def touches(*prefixes):
+        return any(p.startswith(prefixes) for p in files)
+
+    core = touches("src/slopifc/", "build.zig", "codegen/", "include/", "testdata/")
+    if core or touches("src/cli/", "scripts/check-generated-schemas"):
+        yield "native"
+    if core or touches("packages/python/", "examples/python/", "scripts/check-python",
+                       "scripts/check-wheel", "scripts/install-and-smoke", "scripts/smoke-python"):
+        yield "python"
+    if core or touches("packages/wasm/", "examples/ifc-", "shared/"):
+        yield "wasm"
+    if core or touches("packages/dotnet/", "examples/grasshopper/", "yak/", "scripts/release-yak",
+                       "scripts/build-dotnet", "scripts/make-diff-example", "shared/geometry-advice.json",
+                       "examples/ifc-viewer/src/lib/pset-templates.generated.json"):
+        yield "dotnet"
+
+
+def run(*args, cwd=ROOT, **env):
+    print("pre-commit:", *args, flush=True)
+    subprocess.run(args, cwd=cwd, check=True, env={**os.environ, **env})
+
+
+def dotnet():
+    system = {"win32": "win", "darwin": "osx", "linux": "linux"}[sys.platform]
+    arch = "arm64" if platform.machine().lower() in ("arm64", "aarch64") else "x64"
+    run(sys.executable, "scripts/build-dotnet-package", "--native-only", "--rid", f"{system}-{arch}")
+    run("dotnet", "run", "--project", "packages/dotnet/Tests", "-c", "Release")
+    run("dotnet", "build", "packages/dotnet/SlopIfc.Grasshopper", "-c", "Release")
+    run("dotnet", "run", "--project", "packages/dotnet/SlopIfc.Rhino.Tests", "-c", "Release", "--", "--managed")
+    rhino = Path(os.getenv("SLOPIFC_RHINO_SYSTEM", "C:/Program Files/Rhino 8/System"))
+    if WINDOWS and (rhino / "RhinoCommon.dll").is_file():
+        run("dotnet", "run", "--project", "packages/dotnet/SlopIfc.Grasshopper.Tests", "-c", "Release",
+            "--", "--rhino", rhino, "--check-examples", "examples/grasshopper")
+    else:
+        print("Skipping licensed Rhino host checks on this machine.")
+
+
+def main():
+    paths = subprocess.check_output(
+        ["git", "diff", "--cached", "--no-renames", "--name-only", "-z"], cwd=ROOT,
+    ).decode("utf-8", "surrogateescape").split("\0")
+    if WINDOWS and (ZIG / "zig.exe").exists():
+        os.environ["PATH"] = str(ZIG) + os.pathsep + os.environ["PATH"]
+    python = str(PYTHON) if PYTHON.is_file() else sys.executable
+    run(sys.executable, "scripts/check-release-version")
+    run(sys.executable, "tests/test_release.py")
+    for check in checks(paths):
+        if check == "native":
+            run(sys.executable, "scripts/check-generated-schemas")
+            run("zig", "build", "test", "native-test", "cli-process-test", "--summary", "all")
+        elif check == "python":
+            target = ["-Dtarget=x86_64-windows-gnu"] if WINDOWS else []
+            run("zig", "build", "python", "-Doptimize=fast", *target)
+            # pytest adds the source tree. Keep the repository's codegen package
+            # off sys.path so it cannot shadow IfcOpenShell's own codegen module.
+            run(python, "-I", "-m", "pytest", "-q", "packages/python/tests", SLOPIFC_TEST_MODE="source")
+        elif check == "wasm":
+            wasm = ROOT / "packages/wasm"
+            run("bun", "install", "--frozen-lockfile", cwd=wasm)
+            run("bun", "run", "typecheck", cwd=wasm)
+            run("bun", "run", "test", cwd=wasm, BCF_XSD_PYTHON=python, PLAN_DXF_PYTHON=python)
+        elif check == "dotnet":
+            dotnet()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, subprocess.CalledProcessError) as error:
+        sys.exit(f"pre-commit failed: {error}")

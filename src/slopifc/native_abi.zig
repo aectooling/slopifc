@@ -36,7 +36,7 @@ pub export fn slopifc_native_abi_version() u32 {
     return 1;
 }
 pub export fn slopifc_native_version() [*:0]const u8 {
-    return "0.2.2";
+    return "0.2.3";
 }
 pub export fn slopifc_native_last_error() [*:0]const u8 {
     return c.slopifc_last_error();

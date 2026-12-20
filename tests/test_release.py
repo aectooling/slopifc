@@ -10,6 +10,23 @@ import unittest
 from unittest.mock import Mock, patch
 
 
+class CommitChecks(unittest.TestCase):
+    def test_staged_paths_select_local_tests(self):
+        script = Path(__file__).resolve().parents[1] / "scripts/check-commit"
+        checks = runpy.run_path(str(script))["checks"]
+        cases = (
+            (["README.md", "packages/python/README.md"], []),
+            (["src/cli/main.zig"], ["native"]),
+            (["packages/python/pyproject.toml"], ["python"]),
+            (["examples/ifc-viewer/src/main.tsx"], ["wasm"]),
+            (["yak/manifest.yml", "examples/grasshopper/demo.ifc.txt"], ["dotnet"]),
+            (["src/slopifc/root.zig"], ["native", "python", "wasm", "dotnet"]),
+        )
+        for paths, expected in cases:
+            with self.subTest(paths=paths):
+                self.assertEqual(list(checks(paths)), expected)
+
+
 class ReleaseTests(unittest.TestCase):
     def setUp(self):
         script = Path(__file__).resolve().parents[1] / "scripts/release"

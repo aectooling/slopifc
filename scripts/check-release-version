@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import sys
 from pathlib import Path
@@ -76,8 +75,6 @@ def main() -> int:
     }
 
     tag = sys.argv[1] if len(sys.argv) == 2 else None
-    if tag is None and os.environ.get("GITHUB_REF_TYPE") == "tag":
-        tag = os.environ.get("GITHUB_REF_NAME")
     if tag:
         parsed = SEMVER.fullmatch(tag)
         if parsed is None:
@@ -92,6 +89,12 @@ def main() -> int:
         for label, version in versions.items()
         if version != expected
     ]
+
+    yak = match("yak/manifest.yml", r"^version: (\S+)$", "Yak version")
+    plugin = match("packages/dotnet/SlopIfc.Grasshopper/SlopIfc.Grasshopper.csproj",
+                   r"<Version>([^<]+)</Version>", "Grasshopper version")
+    if yak != plugin:
+        mismatches.append(f"Yak version {yak} differs from Grasshopper version {plugin}")
 
     zig_abi = match(
         "src/slopifc/wasm/types.zig",

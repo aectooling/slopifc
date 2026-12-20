@@ -1,7 +1,7 @@
 #!/bin/sh
 # Assemble the hosted demo site into examples/.site/ for one Cloudflare Worker.
 #
-# Cloudflare cannot compile slopifc.wasm, so this script (CI and local deploy)
+# Cloudflare cannot compile slopifc.wasm, so this local script
 # builds WASM first, then each Vite app with an absolute base path, then copies
 # the hub + dist trees into one directory:
 #

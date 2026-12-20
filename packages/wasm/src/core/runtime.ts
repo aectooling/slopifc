@@ -278,7 +278,7 @@ function createRuntime(
 ): SlopIfcRuntime {
   // Annotated: methods call `runtime` (open/convert/prepareSnapshot).
   const runtime: SlopIfcRuntime = {
-    version: '0.2.2',
+    version: '0.2.3',
     abiVersion: SLOPIFC_WASM_ABI_VERSION,
     async open(input, options = {}) {
       const raw = await instantiateSlopIfc(module, layout)

@@ -125,7 +125,7 @@ def main() -> int:
     if verify.returncode != 0:
         return verify.returncode
     print(f"bumped public package versions to {new_version}")
-    print("edit CHANGELOG.md, then commit and merge before creating the GitHub release")
+    print("edit CHANGELOG.md, commit, then run python scripts/release build")
     return 0
 
 

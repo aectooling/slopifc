@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.3
+
+- Restore missing frame and socket geometry, preserve thin shell faces and correct volumes for banked sweeps.
+- Support IFC4.3 stations and sectioned solids. Improve opening cuts in inherited and faceted geometry.
+- Align GlobalId and reference handling across bindings, and match IDS version, pattern, integer and tolerance rules.
+- Preserve analytic STEP cylinders and handle conversion-based length units in exports.
+
 ## 0.2.2
 
 - Improve wall opening meshes, including rotated and mitred walls, and handle polygonal clipping boundaries.

@@ -21,7 +21,7 @@ dotnet run --project packages/dotnet/Tests -c Release
 ```
 
 The script cross-compiles all five runtime assets, checks that the managed and
-native package versions agree, and packs `out/dotnet/packages/SlopIfc.0.2.2.nupkg`.
+native package versions agree, and packs `out/dotnet/packages/SlopIfc.0.2.3.nupkg`.
 It verifies the managed assembly and all five native assets inside the archive.
 `--check-consumer` copies the consumer outside the checkout, restores only from
 the local feed into a new NuGet cache, and runs it against a copied IFC fixture.
@@ -40,11 +40,8 @@ already staged assets and fails if any supported RID is missing.
 `--consumer-only` tests an existing package. `--output PATH` selects a different
 local package directory. These commands never publish a package.
 
-The [Windows build](../../.github/workflows/dotnet.yml) runs managed checks
-and packages Grasshopper for affected pull requests. Affected pushes to main
-also build the five-runtime NuGet package and test it on Windows. Manual runs
-and published releases install the same package on Linux and macOS, on x64
-and arm64. See the [packaging walkthrough](../../docs/packaging.md).
+See the [packaging walkthrough](../../docs/packaging.md) for local checks
+and the Windows release process.
 
 ## Scope
 
@@ -55,9 +52,8 @@ beta and Yak packaging.
 
 ## Release artifacts
 
-The workflow uploads the tested package as the `nuget` artifact in GitHub
-Actions. Publishing to nuget.org is a separate step. Build jobs require no
-NuGet API key or registry credentials.
+Run `python scripts/release build nuget` to build and verify the package in
+`out/release/<version>/nuget`. Only the separate publish command needs a key.
 
 ## API and ownership
 
