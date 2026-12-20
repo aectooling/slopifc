@@ -3428,8 +3428,10 @@ fn mapBodyItemMesh(
         linear.m[7] = 0;
         linear.m[11] = 0;
         var local_issues: diagnostics.Issues = .{};
+        var retry_in_frame = false;
         const local = mapBodyItemMeshUncached(mesh_alloc, openings_index, file, alloc, item, linear, null, false, placement, null, if (issues != null) &local_issues else null, context.curve_quality, error_out) catch |err| fallback: {
             try errors.propagateResource(err);
+            retry_in_frame = true;
             break :fallback null;
         };
         if (local) |mesh| {
@@ -3444,6 +3446,12 @@ fn mapBodyItemMesh(
                 return owned;
             }
             owned.deinit();
+        } else if (!retry_in_frame and item.isType("IFCADVANCEDBREP")) {
+            // Translation cannot repair rejected source topology. Precision
+            // failures throw IncompleteGeometry and still retry below.
+            if (issues) |observed| observed.merge(local_issues);
+            if (error_out) |out| out.* = null;
+            return null;
         }
     }
 
@@ -4018,10 +4026,20 @@ fn mapBodyItemMeshWithBooleans(
             try errors.propagateResource(err);
             return null;
         };
-        const faces = mapping_mod.advanced_brep.collect(file, alloc, item, accum, local_quality) catch |err| {
+        const faces = mapping_mod.advanced_brep.collect(file, alloc, item, accum, local_quality) catch |err| recover: {
             try errors.propagateResource(err);
             diagnostics.noteDetail(issues, if (err == error.UnsupportedEntity) .unsupported_item else .invalid_geometry, if (err == error.UnsupportedEntity) .unsupported_type else .invalid_attribute, item.id);
-            return null;
+            // Retain the diagnostic for inconsistent source vertices even if
+            // the supporting surfaces determine a closed display mesh. Never
+            // use reconstructed geometry as a Boolean operand or opening.
+            if (err != error.MalformedGeometry or boolean_parent != null) return null;
+            break :recover @import("advanced_wedge.zig").recover(file, alloc, item, accum, local_quality) catch |wedge_error| {
+                try errors.propagateResource(wedge_error);
+                break :recover @import("advanced_intersection.zig").recover(file, alloc, item, accum, local_quality) catch |failure| {
+                    try errors.propagateResource(failure);
+                    return null;
+                };
+            };
         } orelse return null;
         defer alloc.free(faces.verts);
         defer alloc.free(faces.tris);
@@ -5913,6 +5931,29 @@ const test_model_context =
     "#990003=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#990002,$);" ++
     "#990004=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);#990005=IFCUNITASSIGNMENT((#990004));" ++
     "#990006=IFCPROJECT('test-project',$,$,$,$,$,$,(#990003),#990005);";
+
+test "recovered advanced wedge remains partial and strict rejects it" {
+    const src = step_fixture.document("IFC4", &.{
+        test_model_context,
+        @embedFile("../testing/advanced_wedge.ifc.txt"),
+        "#232=IFCSHAPEREPRESENTATION(#990003,'Body','AdvancedBrep',(#227));",
+        "#233=IFCPRODUCTDEFINITIONSHAPE($,$,(#232));",
+        "#234=IFCBUILDINGELEMENTPROXY('wedge',$,$,$,$,$,#233,$,$);",
+    });
+    const a = std.testing.allocator;
+    var file = try parser.parseBytes(a, src, "partial-wedge.ifc");
+    defer file.deinit();
+    const product = file.byId(234).?;
+    var report = diagnostics.Report{ .mode = .best_effort };
+    var grouped = try GroupedTestGeometry.init(a, &file, product, .{ .diagnostics = &report });
+    defer grouped.deinit();
+    const mesh = try grouped.onlyMesh();
+    try mesh.validateForExport();
+    try std.testing.expect(grouped.groups[0].source_issues.has(.invalid_geometry));
+    try std.testing.expectEqual(1, report.counts.partial_items);
+    var strict = diagnostics.Report{ .mode = .strict };
+    try std.testing.expectError(error.IncompleteGeometry, GroupedTestGeometry.init(a, &file, product, .{ .diagnostics = &strict }));
+}
 
 test "opening with an auxiliary Box retains both opposed Body sweeps" {
     const a = std.testing.allocator;
