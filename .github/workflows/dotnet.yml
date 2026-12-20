@@ -1,0 +1,112 @@
+name: .NET binding
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    outputs:
+      affected: ${{ steps.paths.outputs.affected }}
+      full: ${{ steps.paths.outputs.full }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: paths
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          TAG: ${{ github.event.release.tag_name }}
+          base: ${{ github.event.pull_request.base.sha || github.event.before }}
+          head: ${{ github.sha }}
+        run: |
+          if [[ "$EVENT" == push || "$EVENT" == pull_request ]]; then
+            if git cat-file -e "$base^{commit}" 2>/dev/null; then
+              git diff --no-renames --name-only -z "$base" "$head" > "$RUNNER_TEMP/paths"
+            else
+              git ls-files -z > "$RUNNER_TEMP/paths"
+            fi
+            python3 scripts/dotnet-routing.py --route < "$RUNNER_TEMP/paths" >> "$GITHUB_OUTPUT"
+          else
+            python3 scripts/dotnet-routing.py --route-event >> "$GITHUB_OUTPUT"
+          fi
+
+  pack:
+    needs: changes
+    if: needs.changes.outputs.affected == 'true'
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '8.0.x'
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+      - run: python scripts/check-release-version
+      - name: Build the Windows runtime for PR checks
+        if: github.event_name == 'pull_request'
+        run: python scripts/build-dotnet-package --native-only --rid win-x64
+      - name: Pack all five runtimes and test a clean NuGet install
+        if: github.event_name != 'pull_request'
+        run: python scripts/build-dotnet-package --check-consumer
+      - run: python scripts/check-native-abi-symbols packages/dotnet/SlopIfc/runtimes/win-x64/native/slopifc_native.dll
+      - name: Build and verify Grasshopper with the standalone Yak CLI
+        shell: pwsh
+        run: |
+          $env:YAK_BIN = Join-Path $env:RUNNER_TEMP 'yak.exe'
+          Invoke-WebRequest https://files.mcneel.com/yak/tools/0.15.1/win-x64/yak.exe -OutFile $env:YAK_BIN
+          if ((Get-FileHash $env:YAK_BIN).Hash -ne '9A4356BB1D95E2C7FD6131818E1FB817AFF51249F4D27FC5ABA34DBE8BA7B52E') {
+            throw 'Yak CLI checksum mismatch'
+          }
+          $platform = if ($env:GITHUB_EVENT_NAME -eq 'pull_request') { 'win' } else { 'any' }
+          python scripts/release-yak --platform $platform --skip-native
+      - run: dotnet build packages/dotnet/SlopIfc.Grasshopper.Tests -c Release
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name != 'pull_request'
+        with:
+          name: nuget
+          path: out/dotnet/packages/*.nupkg
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: grasshopper
+          path: out/grasshopper/yak/*.yak
+          if-no-files-found: error
+
+  consumer:
+    needs: [changes, pack]
+    if: needs.changes.outputs.full == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '8.0.x'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nuget
+          path: out/dotnet/packages
+      - run: python scripts/build-dotnet-package --consumer-only

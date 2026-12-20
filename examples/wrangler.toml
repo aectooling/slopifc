@@ -1,0 +1,10 @@
+name = "slopifcdemo"
+compatibility_date = "2026-08-15"
+workers_dev = true
+routes = [
+  { pattern = "slopifcdemo.aecdoc.com", custom_domain = true }
+]
+
+[assets]
+directory = "./.site"
+not_found_handling = "404-page"

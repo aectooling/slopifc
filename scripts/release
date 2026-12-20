@@ -1,0 +1,321 @@
+#!/usr/bin/env python3
+"""Build or publish slopifc from a Windows release workstation. Build never uploads."""
+
+import argparse
+import base64
+from concurrent.futures import ThreadPoolExecutor
+from getpass import getpass
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import urllib.error
+import urllib.request
+import xml.etree.ElementTree as ET
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[1]
+WASM = ROOT / "packages/wasm"
+VERSION = json.loads((WASM / "package.json").read_text())["version"]
+YAK = ET.parse(ROOT / "packages/dotnet/SlopIfc.Grasshopper/SlopIfc.Grasshopper.csproj").findtext(".//Version")
+OUT = ROOT / "out/release" / VERSION
+SITE = ROOT / "examples/.site"
+PY = ROOT / ".work/wheel-env/Scripts/python.exe"
+TAGS = {
+    "win-x64": "win_amd64",
+    "linux-x64": "manylinux_2_17_x86_64",
+    "linux-arm64": "manylinux_2_17_aarch64",
+    "osx-x64": "macosx_11_0_x86_64",
+    "osx-arm64": "macosx_11_0_arm64",
+}
+FILES = {
+    "python": [OUT / "python" / f"slopifc-{VERSION}-py3-none-{tag}.whl" for tag in TAGS.values()],
+    "npm": [OUT / f"npm/aectooling-slopifc-wasm-{VERSION}.tgz"],
+    "nuget": [OUT / f"nuget/SlopIfc.{VERSION}.nupkg"],
+    "yak": [OUT / f"yak/slopifc-{YAK}-rh8_21-any.yak"],
+    "site": [],
+}
+WRANGLER = ROOT / ".work/cf/node_modules/.bin/wrangler.cmd"
+
+
+def run(*args, cwd=ROOT, **env):
+    subprocess.run(args, cwd=cwd, check=True, env={**os.environ, **env})
+
+
+def setup(selected):
+    local = ROOT / ".work/zig-x86_64-windows-0.17.1"
+    if (local / "zig.exe").exists():
+        os.environ["PATH"] = str(local) + os.pathsep + os.environ["PATH"]
+    if subprocess.check_output(["zig", "version"], text=True).strip() != "0.17.1":
+        raise SystemExit("Install Zig 0.17.1 before building.")
+    if not PY.exists():
+        run("uv", "venv", "--python", "3.12", "--seed", PY.parents[1])
+    run("uv", "pip", "install", "--python", PY, "lief==1.0.0", "twine", "pytest", "numpy",
+        "trimesh", "ifcopenshell", "ifctester", "lxml", "ezdxf")
+    if "site" in selected and not WRANGLER.exists():
+        run("npm.cmd", "install", "--prefix", ROOT / ".work/cf", "--no-fund", "--no-audit", "wrangler@4.176.0")
+
+
+def build(selected, jobs):
+    run(sys.executable, "scripts/check-generated-schemas")
+    run("zig", "build", "test", "native-test", "cli-process-test", "--summary", "all")
+    for target in selected:
+        (OUT / target).mkdir(parents=True, exist_ok=True)
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        pending = []
+        if "python" in selected:
+            for tag in TAGS.values():
+                pending.append(pool.submit(run, "uv", "build", "--wheel", "packages/python",
+                                           "--out-dir", OUT / "python", SLOPIFC_WHEEL_PLATFORM=tag))
+        if "nuget" in selected or "yak" in selected:
+            for rid in TAGS:
+                if "nuget" in selected or not rid.startswith("linux"):
+                    pending.append(pool.submit(run, sys.executable, "scripts/build-dotnet-package",
+                                               "--native-only", "--rid", rid))
+        for future in pending:
+            future.result()
+    if "nuget" in selected:
+        run(sys.executable, "scripts/build-dotnet-package", "--pack-only", "--output", OUT / "nuget")
+    if "yak" in selected:
+        run(sys.executable, "scripts/release-yak", "--platform", "any", "--skip-native", "--output", OUT / "yak")
+    if "npm" in selected:
+        run("bun", "install", "--frozen-lockfile", cwd=WASM)
+        run("bun", "run", "typecheck", cwd=WASM)
+        run("bun", "run", "test", cwd=WASM, BCF_XSD_PYTHON=str(PY), PLAN_DXF_PYTHON=str(PY))
+        run("npm.cmd", "pack", "--ignore-scripts", "--pack-destination", OUT / "npm", cwd=WASM)
+    if "site" in selected:
+        bash = Path(os.environ.get("PROGRAMFILES", "C:/Program Files")) / "Git/bin/bash.exe"
+        run(bash, "examples/scripts/build-web-apps.sh")
+
+
+def digest(target):
+    files = FILES[target]
+    if target == "site":
+        files = [ROOT / "examples/wrangler.toml", *(p for p in SITE.rglob("*") if p.is_file())]
+    return {str(p.relative_to(ROOT).as_posix()): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in sorted(files)}
+
+
+def verified(target):
+    manifest = OUT / f"{target}.json"
+    try:
+        return json.loads(manifest.read_text()) == digest(target)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return False
+
+
+def public_status(target):
+    """Read live public metadata without access to publishing credentials."""
+    if target == "yak":
+        result = subprocess.check_output(
+            [os.environ.get("YAK_BIN", "yak"), "search", "--all", "--prerelease", "slopifc"],
+            text=True, timeout=30,
+        )
+        versions = re.search(r"^slopifc \(([^)]+)\)", result, re.M | re.I)
+        return "listed" if versions and YAK in versions.group(1).split(", ") else "not listed"
+    urls = {
+        "python": f"https://pypi.org/pypi/slopifc/{VERSION}/json",
+        "npm": f"https://registry.npmjs.org/@aectooling%2Fslopifc-wasm/{VERSION}",
+        "nuget": "https://api.nuget.org/v3-flatcontainer/slopifc/index.json",
+        "site": "https://slopifcdemo.aecdoc.com/version.json",
+    }
+    request = urllib.request.Request(urls[target], headers={"User-Agent": "slopifc-release-check/1.0"})
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            data = json.load(response)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return "not listed"
+        raise
+    if target == "nuget":
+        return "listed" if VERSION.lower() in data["versions"] else "not listed"
+    if target == "site":
+        return f"live version {data.get('version', 'unknown')}"
+    files = FILES[target]
+    if target == "python":
+        hashes = {f["filename"]: f["digests"]["sha256"] for f in data["urls"]}
+        if set(hashes) != {p.name for p in files}:
+            return f"listed with a different wheel set ({len(hashes)} files)"
+        if not verified(target):
+            return "listed"
+        matches = all(hashes[p.name] == hashlib.sha256(p.read_bytes()).hexdigest() for p in files)
+    else:
+        if not verified(target):
+            return "listed"
+        integrity = base64.b64encode(hashlib.sha512(files[0].read_bytes()).digest()).decode()
+        matches = data["dist"]["integrity"] == "sha512-" + integrity
+    return "listed, hashes match" if matches else "listed, WARNING hashes differ"
+
+
+def status(selected):
+    for target in selected:
+        local = "verified" if verified(target) else "unverified"
+        try:
+            remote = public_status(target)
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+            remote = f"unknown ({type(exc).__name__})"
+        print(f"{target:7} {YAK if target == 'yak' else VERSION:15} local {local:10}  {remote}", flush=True)
+
+
+def scan(target):
+    if target == "site":
+        run("gitleaks", "dir", "--redact=100", "--no-banner", SITE)
+        return
+    with tempfile.TemporaryDirectory() as temp:
+        for path in FILES[target]:
+            dest = Path(temp) / path.stem
+            if target == "npm":
+                with tarfile.open(path) as archive:
+                    archive.extractall(dest, filter="data")
+            else:
+                with zipfile.ZipFile(path) as archive:
+                    archive.extractall(dest)
+        run("gitleaks", "dir", "--redact=100", "--no-banner", temp)
+
+
+def verify(target):
+    files = FILES[target]
+    before = digest(target)
+    scan(target)
+    if target == "python":
+        run(PY, "scripts/check-wheel-contents", OUT / "python",
+            *(arg for tag in TAGS.values() for arg in ("--expected", tag)))
+        run(PY, "scripts/check-python-abi-symbols", *files, SLOPIFC_CROSS_ABI="1")
+        run(PY, "-m", "twine", "check", "--strict", *files)
+        with tempfile.TemporaryDirectory() as temp:
+            shutil.copy2(files[0], temp)
+            run(PY, "scripts/install-and-smoke-wheel", temp)
+        run(PY, "-I", "-m", "pytest", "-q", "-o", "pythonpath=", "packages/python/tests",
+            SLOPIFC_TEST_MODE="wheel", SLOPIFC_TEST_WHEEL=str(files[0]))
+    elif target == "npm":
+        run("node", "scripts/check-pack-contents.mjs", "--tarball", files[0], cwd=WASM)
+        run("node", "scripts/check-consumers.mjs", "--tarball", files[0], cwd=WASM)
+    elif target == "nuget":
+        with tempfile.TemporaryDirectory() as temp, zipfile.ZipFile(files[0]) as package:
+            libs = [package.extract(n, temp) for n in package.namelist() if n.startswith("runtimes/")]
+            if {Path(p).parents[1].name for p in libs} != set(TAGS) or len(libs) != len(TAGS):
+                raise SystemExit("NuGet runtime matrix is incomplete")
+            run(PY, "scripts/check-native-abi-symbols", *libs, SLOPIFC_CROSS_ABI="1")
+        run(sys.executable, "scripts/build-dotnet-package", "--consumer-only", "--output", OUT / "nuget")
+    elif target == "yak":
+        run("dotnet", "run", "--project", "packages/dotnet/SlopIfc.Grasshopper.Tests",
+            "-c", "Release", "--", "--package", files[0])
+    else:
+        if json.loads((SITE / "version.json").read_text())["version"] != VERSION:
+            raise SystemExit("Rebuild the site for this release")
+        for folder in ("viewer", "converter", "bench"):
+            html = (SITE / folder / "index.html").read_text(encoding="utf-8")
+            assets = re.findall(r'(?:src|href)="(/' + folder + r'/[^"]+)"', html)
+            if not assets or not all((SITE / path[1:]).is_file() for path in assets):
+                raise SystemExit(f"Missing or misrouted assets for {folder}")
+        run(WRANGLER, "deploy", "--config", "examples/wrangler.toml", "--dry-run")
+    if before != digest(target):
+        raise SystemExit(f"{target} changed during verification")
+    (OUT / f"{target}.json").write_text(json.dumps(before, indent=2) + "\n")
+    print(f"Verified {target} for {VERSION}", flush=True)
+
+
+def nuget_push(path, key):
+    # NuGet's multipart endpoint keeps the API key out of process arguments.
+    boundary = secrets.token_hex(18)
+    body = (f'--{boundary}\r\nContent-Disposition: form-data; name="package"; filename="{path.name}"\r\n'
+            'Content-Type: application/octet-stream\r\n\r\n').encode()
+    body += path.read_bytes() + f"\r\n--{boundary}--\r\n".encode()
+    conn = http.client.HTTPSConnection("www.nuget.org", timeout=300)
+    try:
+        conn.request("PUT", "/api/v2/package", body, {
+            "Content-Type": f"multipart/form-data; boundary={boundary}", "X-NuGet-ApiKey": key,
+            "X-NuGet-Protocol-Version": "4.1.0", "User-Agent": "SlopIfcRelease/1.0",
+        })
+        response = conn.getresponse()
+        if response.status not in (201, 202):
+            message = response.read(2048).decode(errors="replace").replace(key, "[redacted]")
+            message = re.sub(r"[\w.=-]{32,}", "[redacted]", " ".join(message.split()))
+            raise SystemExit(f"NuGet rejected the upload (HTTP {response.status}) {message[:500]}")
+        print(f"NuGet accepted {path.name}. Allow time for indexing.")
+    finally:
+        conn.close()
+
+
+def publish(target, stdin, web_login=False):
+    files = FILES[target]
+    if not verified(target):
+        raise SystemExit(f"Run verify for {target}. Files are missing or changed.")
+    if target in ("nuget", "python", "npm") and not web_login:
+        if not stdin and not sys.stdin.isatty():
+            raise SystemExit("Use an interactive terminal or --token-stdin with a private pipe")
+        token = (sys.stdin.readline() if stdin else getpass(f"{target} publishing token: ")).strip()
+        if not token or not re.fullmatch(r"[a-zA-Z0-9_.=-]+", token):
+            raise SystemExit("Missing or invalid token")
+    if target == "nuget":
+        nuget_push(files[0], token)
+    elif target == "python":
+        run("uv", "publish", "--publish-url", "https://upload.pypi.org/legacy/", *files,
+            UV_PUBLISH_TOKEN=token)
+    elif target == "npm":
+        with tempfile.TemporaryDirectory() as temp:
+            config = Path(temp) / "npmrc"
+            options = ["--registry=https://registry.npmjs.org/", "--userconfig", config, "--logs-max=0"]
+            env = {}
+            if web_login:
+                config.touch()
+                run("npm.cmd", "login", "--auth-type=web", *options, cwd=temp)
+                if public_status("npm") != "not listed" or not verified("npm"):
+                    raise SystemExit("npm version already listed or archive changed during sign-in")
+            else:
+                config.write_text("//registry.npmjs.org/:_authToken=$" + "{NODE_AUTH_TOKEN}\n")
+                env["NODE_AUTH_TOKEN"] = token
+            run("npm.cmd", "publish", files[0], "--access=public", "--ignore-scripts",
+                *options, cwd=temp, **env)
+    elif target == "yak":
+        run(os.environ.get("YAK_BIN", "yak"), "push", files[0])
+    elif target == "site":
+        run(WRANGLER, "deploy", "--config", "examples/wrangler.toml")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("status", "build", "verify", "publish"))
+    parser.add_argument("targets", nargs="*", help="python npm nuget yak site (build/verify default to all)")
+    parser.add_argument("--jobs", type=int, default=3)
+    auth = parser.add_mutually_exclusive_group()
+    auth.add_argument("--token-stdin", action="store_true", help="read a single token from a private pipe")
+    auth.add_argument("--web-login", action="store_true", help="sign in to npm in the browser for this upload")
+    args = parser.parse_args()
+    if args.web_login and (args.action != "publish" or args.targets != ["npm"]):
+        parser.error("--web-login requires publish npm")
+    if set(args.targets) - FILES.keys() or len(set(args.targets)) != len(args.targets):
+        parser.error("unknown or repeated target")
+    if args.action == "publish" and len(args.targets) != 1:
+        parser.error("publish requires exactly one explicit target")
+    if os.name != "nt" or sys.version_info < (3, 12):
+        parser.error("use Windows with Python 3.12+")
+    os.chdir(ROOT)
+    run(sys.executable, "scripts/check-release-version")
+    if args.action == "publish":
+        publish(args.targets[0], args.token_stdin, args.web_login)
+        return
+    selected = args.targets or list(FILES)
+    if args.action == "status":
+        status(selected)
+        return
+    setup(selected)
+    OUT.mkdir(parents=True, exist_ok=True)
+    for target in selected:
+        (OUT / f"{target}.json").unlink(missing_ok=True)
+    if args.action == "build":
+        build(selected, args.jobs)
+    for target in selected:
+        verify(target)
+
+
+if __name__ == "__main__":
+    main()

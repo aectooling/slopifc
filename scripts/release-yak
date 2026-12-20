@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""Build and verify a local Grasshopper package. Never uploads or installs it."""
+
+import argparse
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[1]
+DOTNET = ROOT / "packages/dotnet"
+PLUGIN = DOTNET / "SlopIfc.Grasshopper"
+EXAMPLES = ROOT / "examples/grasshopper"
+MANIFEST = ROOT / "yak/manifest.yml"
+OUTPUT = ROOT / "out/grasshopper/yak"
+RIDS = {"win": ["win-x64"], "mac": ["osx-arm64", "osx-x64"]}
+
+
+def run(*command, cwd=ROOT):
+    subprocess.run(command, cwd=cwd, check=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--platform", choices=("win", "mac", "any"), required=True)
+    parser.add_argument("--skip-native", action="store_true", help="reuse staged runtimes")
+    parser.add_argument("--output", type=Path, default=OUTPUT)
+    args = parser.parse_args()
+    yak = os.environ.get("YAK_BIN") or shutil.which("yak")
+    if not yak:
+        raise SystemExit("Set YAK_BIN to the Yak executable or add it to PATH.")
+    yak = Path(yak).resolve()
+    version = ET.parse(PLUGIN / "SlopIfc.Grasshopper.csproj").findtext(".//Version")
+    manifest = MANIFEST.read_text(encoding="utf-8")
+    if not version or not re.search(rf"^version: {re.escape(version)}$", manifest, re.M):
+        raise SystemExit("Grasshopper project and Yak manifest versions must agree")
+
+    rids = RIDS["win"] + RIDS["mac"] if args.platform == "any" else RIDS[args.platform]
+    # Managed checks also open a model on the build host.
+    host = {"Windows": "win", "Darwin": "osx", "Linux": "linux"}[platform.system()]
+    arch = "arm64" if platform.machine().lower() in ("arm64", "aarch64") else "x64"
+    if not args.skip_native:
+        targets = dict.fromkeys([*rids, f"{host}-{arch}"])
+        run(sys.executable, "scripts/build-dotnet-package", "--native-only",
+            *(arg for rid in targets for arg in ("--rid", rid)))
+    run("dotnet", "run", "--project", DOTNET / "Tests", "-c", "Release")
+    run("dotnet", "run", "--project", DOTNET / "SlopIfc.Rhino.Tests", "-c", "Release", "--", "--managed")
+    run("dotnet", "build", PLUGIN, "-c", "Release")
+
+    build = PLUGIN / "bin/Release/net8.0"
+    files = {
+        "manifest.yml": MANIFEST,
+        "LICENSE": ROOT / "LICENSE",
+        "THIRD_PARTY_NOTICES.md": ROOT / "THIRD_PARTY_NOTICES.md",
+        "SlopIfc.Grasshopper.gha": build / "SlopIfc.Grasshopper.gha",
+        "SlopIfc.Rhino.dll": build / "SlopIfc.Rhino.dll",
+        "SlopIfc.dll": build / "SlopIfc.dll",
+        "misc/planar-opening.ifc": EXAMPLES / "demo.ifc.txt",
+        "misc/EXAMPLES.md": EXAMPLES / "README.md",
+    }
+    examples = sorted(EXAMPLES.glob("*.ghx"))
+    if len(examples) < 12:
+        raise SystemExit("Expected all twelve Grasshopper examples")
+    files.update({f"misc/{path.name}": path for path in examples})
+    for rid in rids:
+        lib = "slopifc_native.dll" if rid == "win-x64" else "libslopifc_native.dylib"
+        member = f"runtimes/{rid}/native/{lib}"
+        files[member] = DOTNET / "SlopIfc" / member
+
+    with tempfile.TemporaryDirectory(prefix="slopifc-yak-") as folder:
+        stage = Path(folder)
+        for name, source in files.items():
+            (stage / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, stage / name)
+        run(sys.executable, "scripts/make-diff-example", "--out", stage / "misc")
+        for name in ("misc/drop-1.ifc", "misc/drop-2.ifc"):
+            files[name] = stage / name
+        run(yak, "build", "--platform", args.platform, cwd=stage)
+        archive = stage / f"slopifc-{version}-rh8_21-{args.platform}.yak"
+        with zipfile.ZipFile(archive) as package:
+            entries = [i for i in package.infolist() if not i.is_dir()]
+            names = {i.filename for i in entries}
+            if names != files.keys() or len(entries) != len(files):
+                raise SystemExit(f"Unexpected Yak contents: {names ^ files.keys()} or duplicate files")
+            for item in entries:
+                # Yak rewrites the manifest to add the discovered plugin GUID.
+                if item.filename == "manifest.yml":
+                    packed = package.read(item).decode("utf-8-sig").splitlines()
+                    if "name: slopifc" not in packed or f"version: {version}" not in packed:
+                        raise SystemExit("Unexpected package identity in Yak manifest")
+                    continue
+                if not item.file_size or package.read(item) != files[item.filename].read_bytes():
+                    raise SystemExit(f"Empty or changed Yak entry: {item.filename}")
+        args.output.mkdir(parents=True, exist_ok=True)
+        print("Verified", shutil.copyfile(archive, args.output / archive.name))
+
+
+if __name__ == "__main__":
+    main()

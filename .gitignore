@@ -50,6 +50,17 @@ testdata/output/
 # Local overrides
 .env
 .env.*
+**/.npmrc
+**/.pypirc
+**/yak.yml
+*.pfx
+*.p12
+*.snk
+*.key
+*.pem
+*.tgz
+*.yak
+*.whl
 !.env.example
 .dev.vars
 .dev.vars.*

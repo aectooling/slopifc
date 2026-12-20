@@ -7,6 +7,7 @@ from ci_policy import full_validation
 
 PATTERNS = ('src/slopifc/*', 'include/*', 'codegen/*', 'build.zig*', 'packages/dotnet/*',
             'testdata/*', 'scripts/build-dotnet-package', 'scripts/check-native-abi-symbols',
+            'scripts/release-yak', 'scripts/make-diff-example', 'yak/*', 'examples/grasshopper/*',
             'scripts/check-release-version', 'scripts/setup-macos-x64-dotnet',
             'scripts/dotnet-routing.py', 'scripts/ci_policy.py',
             'LICENSE', 'THIRD_PARTY_NOTICES.md', '.github/workflows/dotnet.yml',

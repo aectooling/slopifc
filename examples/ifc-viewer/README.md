@@ -59,7 +59,7 @@ The generated `dist/` directory is self-contained and can be hosted by any
 static HTTP server. Opening `dist/index.html` directly with a `file://` URL is
 not supported because browsers restrict WASM loading from local files.
 
-Pushes to `main` publish this app on the shared Cloudflare Worker at
+The shared Cloudflare Worker serves this app at
 `/viewer/`. See [`examples/README.md`](../README.md) for the deploy workflow.
 
 Regenerate the bundled Mill Studio model from the viewer directory with

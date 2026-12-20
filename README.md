@@ -18,18 +18,21 @@ WebAssembly, and .NET bindings. Application-level BIM workflows are out of scope
 
 ## Usage
 
-Registry packages are built from the same release tag:
+See the [local release guide](docs/packaging.md) for Python, npm, NuGet,
+Grasshopper and the Cloudflare demo. CI builds downloadable artifacts.
+Install the binding for your project with the corresponding command.
 
 ```bash
 npm install @aectooling/slopifc-wasm
 python -m pip install slopifc
+dotnet add package SlopIfc
 ```
 
 | Surface | Doc |
 |---|---|
 | CLI (`zigcconvert`) | [`docs/cli.md`](./docs/cli.md) |
 | Python (`import slopifc`) | [`docs/python.md`](./docs/python.md) |
-| .NET 8, local NuGet package | [`packages/dotnet/README.md`](./packages/dotnet/README.md) |
+| .NET 8 ([NuGet](https://www.nuget.org/packages/SlopIfc)) | [`packages/dotnet/README.md`](./packages/dotnet/README.md) |
 | Grasshopper 1 beta (Rhino 8.21+, .NET 8) | [`packages/dotnet/SlopIfc.Grasshopper/README.md`](./packages/dotnet/SlopIfc.Grasshopper/README.md) |
 | Public native ABI | [`docs/native-abi.md`](./docs/native-abi.md) |
 | Owned semantic queries (Zig core) | [`docs/semantic-queries.md`](./docs/semantic-queries.md) |

@@ -1,6 +1,6 @@
 # Grasshopper persona workflows
 
-For SlopIfc **0.1.0-beta.1**, Rhino **8.21+ / .NET 8**. Install the prerelease
+For SlopIfc **0.1.0-beta.2**, Rhino **8.21+ / .NET 8**. Install the prerelease
 `slopifc` package with Rhino's PackageManager, then open one definition:
 
 | Definition | Task | Bundled sample result |
@@ -86,21 +86,18 @@ as IFC requires and edit targets need.
 
 Reviews what changed between two consultant drops. Open `misc/drop-1.ifc`
 and `misc/drop-2.ifc` from the Yak package; in this repository,
-`scripts/make-diff-example --out FOLDER` writes them from the LFS sample
-(they are not committed). IFC Diff compares them; drop 1's Geometry takes only
+`python scripts/make-diff-example --out FOLDER` writes them from the bundled
+demo. IFC Diff compares them. Drop 1's Geometry takes only
 the Removed elements and drop 2's takes everything, both with Coordinate to
 origin off so they share a frame; IFC Preview colors them by Change from IFC
 Diff's Elements and Status. Diff Details lists each change with its Before
 and After.
 
-Drop 2 is derived from a 3.2 MB sample by
-[`scripts/make-diff-example`](../../scripts/make-diff-example), which is
-deterministic: three walls renamed, one moved and one given a conflicting
-property set (changed); two doors deleted (removed); a wall copied under a
-new GlobalId (added); and one beam given another's GlobalId (both beams
-unpaired, the first's own GlobalId removed, and the relationships that list
-them partial). The legend counts meshes: the two doors are 21 of the 23
-removed.
+The generator adds two walls, two doors and two beams to the demo for drop 1.
+In drop 2, three walls are renamed, one moves and one gets a conflicting
+property set. Two doors are removed and one wall is copied under a new
+GlobalId. One beam takes the other's GlobalId, leaving both beams unpaired
+and the first GlobalId removed. The legend counts three removed meshes.
 
 ### analytic-overview.ghx
 

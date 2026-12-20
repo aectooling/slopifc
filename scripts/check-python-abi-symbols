@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import sys
@@ -241,6 +242,14 @@ LIBRARY_GLOBS = (
 
 
 def exported_symbols(library: Path) -> set[str]:
+    if os.environ.get("SLOPIFC_CROSS_ABI") == "1":
+        # A host's nm/objdump generally cannot read all three binary formats.
+        import lief
+        binary = lief.parse(str(library))
+        if binary is None:
+            raise ValueError(f"Cannot read {library}")
+        symbols = {f.name.removeprefix("_") for f in binary.exported_functions}
+        return {name for name in symbols if name.startswith("slopifc_")}
     attempts = (
         ["nm", "-gU", str(library)],
         ["nm", "-g", "--defined-only", str(library)],

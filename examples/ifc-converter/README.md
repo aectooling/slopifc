@@ -30,7 +30,7 @@ Open <http://localhost:5175>. The script builds the canonical WASM artifact,
 installs the pinned Bun dependencies, and starts Vite. The example resolves
 `@aectooling/slopifc-wasm` directly from `packages/wasm/src`.
 
-Pushes to `main` publish this app on the shared Cloudflare Worker at
+The shared Cloudflare Worker serves this app at
 `/converter/`. See [`examples/README.md`](../README.md) for the deploy workflow.
 
 The relevant implementation is deliberately small:

@@ -26,7 +26,7 @@ geometry, property sets, types and materials), or switch to **Author from
 scratch** to benchmark creating extruded solids or closed triangle meshes from
 zero. Nothing is uploaded; every engine runs in a Web Worker in your tab.
 
-Pushes to `main` publish this app on the shared Cloudflare Worker at
+The shared Cloudflare Worker serves this app at
 `/bench/`. See [`examples/README.md`](../README.md) for the deploy workflow.
 
 ## Modes and workloads

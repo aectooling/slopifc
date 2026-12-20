@@ -70,16 +70,25 @@ def build_native(rid: str) -> None:
 
 def pack(output: Path) -> None:
     version = package_version()
-    expected = {"lib/net8.0/SlopIfc.dll"}
+    expected = {"lib/net8.0/SlopIfc.dll", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md"}
     for rid, (_, filename) in TARGETS.items():
         member = f"runtimes/{rid}/native/{filename}"
         if not (PROJECT.parent / member).is_file():
             raise ValueError(f"missing {member}; build all supported RIDs before packing")
         expected.add(member)
     output.mkdir(parents=True, exist_ok=True)
-    run(["dotnet", "pack", str(PROJECT), "-c", "Release", "-o", str(output)])
+    command = ["dotnet", "pack", str(PROJECT), "-c", "Release", "-o", str(output)]
+    # The SDK otherwise advertises HEAD as the source of a local, uncommitted build.
+    if (ROOT / ".git").exists() and subprocess.check_output(
+        ["git", "status", "--porcelain"], cwd=ROOT
+    ):
+        command.extend(["-p:EnableSourceControlManagerQueries=false", "-p:SourceRevisionId="])
+    run(command)
     package = output / f"SlopIfc.{version}.nupkg"
     with zipfile.ZipFile(package) as archive:
+        extra = {name for name in archive.namelist() if name.startswith("runtimes/")} - expected
+        if extra:
+            raise ValueError(f"unexpected NuGet runtime files: {sorted(extra)}")
         missing = expected - set(archive.namelist())
         if missing:
             raise ValueError(f"NuGet package is missing: {', '.join(sorted(missing))}")

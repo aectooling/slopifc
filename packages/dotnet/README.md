@@ -21,7 +21,7 @@ dotnet run --project packages/dotnet/Tests -c Release
 ```
 
 The script cross-compiles all five runtime assets, checks that the managed and
-native package versions agree, and packs `out/dotnet/packages/SlopIfc.0.2.1.nupkg`.
+native package versions agree, and packs `out/dotnet/packages/SlopIfc.0.2.2.nupkg`.
 It verifies the managed assembly and all five native assets inside the archive.
 `--check-consumer` copies the consumer outside the checkout, restores only from
 the local feed into a new NuGet cache, and runs it against a copied IFC fixture.
@@ -40,16 +40,11 @@ already staged assets and fails if any supported RID is missing.
 `--consumer-only` tests an existing package. `--output PATH` selects a different
 local package directory. These commands never publish a package.
 
-The `.NET binding` workflow routes every PR by affected paths. Relevant PRs
-build the native library and run the managed tests on Linux x64 (Pure build
-runs the native ABI tests). It does not run on main pushes or on a schedule.
-Full macOS/Windows/ARM runs happen on published releases and when you start
-them with `gh workflow run dotnet.yml --ref <branch>` (and
-`gh workflow run pure-build.yml --ref <branch>`), which you should do before
-risky merges and every release. The five-host pipeline builds and
-runs managed tests on each supported host, assembles one package, then installs
-that package on all five hosts. A successful cross-compilation alone does not
-verify native loading on the target OS.
+The [Windows build](../../.github/workflows/dotnet.yml) runs managed checks
+and packages Grasshopper for affected pull requests. Affected pushes to main
+also build the five-runtime NuGet package and test it on Windows. Manual runs
+and published releases install the same package on Linux and macOS, on x64
+and arm64. See the [packaging walkthrough](../../docs/packaging.md).
 
 ## Scope
 
@@ -58,23 +53,11 @@ The binding remains independent of RhinoCommon and Grasshopper. The separate
 [`SlopIfc.Grasshopper`](SlopIfc.Grasshopper/README.md) supplies the Grasshopper
 beta and Yak packaging.
 
-## Public releases
+## Release artifacts
 
-Publishing a stable GitHub release runs the same build, package and clean-consumer
-checks on its tag, checks that the tag matches every package version, and then
-pushes that exact tested `.nupkg` to nuget.org. Manual validation runs and
-prereleases never publish. A failed publish job can be rerun without rebuilding
-the package.
-
-Before the first public release, the package owner must configure
-[NuGet trusted publishing](https://learn.microsoft.com/en-us/nuget/nuget-org/trusted-publishing)
-for repository owner `aectooling`, repository `slopifc`, workflow `dotnet.yml`,
-environment `nuget`, and package `SlopIfc`. Set the `NUGET_USER` secret in that
-GitHub environment to the owner's NuGet profile name. The workflow requests a
-short-lived credential only after every consumer check passes. It does not
-require a stored NuGet API key. Environment protection rules can control release
-approval. Public publishing is unverified until this account setup and a release
-run succeed.
+The workflow uploads the tested package as the `nuget` artifact in GitHub
+Actions. Publishing to nuget.org is a separate step. Build jobs require no
+NuGet API key or registry credentials.
 
 ## API and ownership
 

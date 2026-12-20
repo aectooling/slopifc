@@ -1,7 +1,7 @@
 """Shared event policy for routine and full CI validation."""
 
-LINUX_RUNNER = "blacksmith-4vcpu-ubuntu-2404"
-NATIVE_RUNNERS = [LINUX_RUNNER, "blacksmith-6vcpu-macos-15", "blacksmith-4vcpu-windows-2025"]
+LINUX_RUNNER = "ubuntu-24.04"
+NATIVE_RUNNERS = [LINUX_RUNNER, "macos-15", "windows-2025"]
 EVENTS = {"pull_request", "push", "workflow_dispatch", "release"}
 
 

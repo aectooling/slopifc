@@ -30,7 +30,12 @@ build_app() {
   bun install --frozen-lockfile
   # Absolute Vite base so JS/CSS/WASM URLs are /viewer/assets/… on the Worker,
   # not relative ./assets/… (local `vite preview` still uses './' when unset).
-  SLOPIFC_SITE_BASE=$base bun run build
+  # Git Bash otherwise rewrites /viewer/ to a local Windows installation path.
+  MSYS2_ENV_CONV_EXCL=SLOPIFC_SITE_BASE SLOPIFC_SITE_BASE=$base bun run build
+  if ! grep -Fq "src=\"${base}assets/" dist/index.html; then
+    echo "Expected the built script URL to start with ${base}assets/" >&2
+    exit 1
+  fi
 }
 
 cd "$REPO_ROOT"
@@ -70,9 +75,11 @@ cp -R "$REPO_ROOT/examples/ifc-viewer/dist/." "$SITE/viewer/"
 cp -R "$REPO_ROOT/examples/ifc-converter/dist/." "$SITE/converter/"
 cp -R "$REPO_ROOT/examples/ifc-bench/dist/." "$SITE/bench/"
 
-# The deploy workflow reads this from the live site so it never deploys an
-# older commit over a newer one (scripts/deploy-target).
+# Record the source checkout and distinguish local builds from clean commits.
 commit=$(git -C "$REPO_ROOT" rev-parse HEAD)
-printf '{"commit":"%s"}\n' "$commit" > "$SITE/version.json"
+dirty=false
+if [ -n "$(git -C "$REPO_ROOT" status --porcelain)" ]; then dirty=true; fi
+version=$(cd "$WASM_PKG" && node -p "require('./package.json').version")
+printf '{"commit":"%s","dirty":%s,"version":"%s"}\n' "$commit" "$dirty" "$version" > "$SITE/version.json"
 
 printf 'Assembled Cloudflare Worker assets at %s\n' "$SITE"

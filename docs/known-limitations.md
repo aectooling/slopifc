@@ -48,11 +48,8 @@ their original evidence rather than tracking every subsequent change.
 
 ## Follow-up items
 
-- Complete NuGet trusted publishing setup for stable .NET releases. Automatic
-  affected PR checks run on Linux; manual runs and core
-  releases validate all five runtimes and local NuGet consumers. See the
-  [.NET guide](../packages/dotnet/README.md) and
-  [workflow](../.github/workflows/dotnet.yml).
+- CI produces downloadable packages. Publishing them to the registries is a
+  separate step. See the [packaging walkthrough](packaging.md).
 - Complete macOS Grasshopper host validation; Windows is the validated release
   host. See the [Grasshopper guide](../packages/dotnet/SlopIfc.Grasshopper/README.md).
 - Consider broader validation coverage, geometry diagnostics, and representative

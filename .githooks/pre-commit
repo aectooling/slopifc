@@ -1,5 +1,5 @@
 #!/bin/sh
-# Local Grasshopper/Rhino checks. CI does not build the plugin, so this hook does.
+# Local Grasshopper/Rhino checks, including licensed host checks when available.
 # Enable once with: git config core.hooksPath .githooks
 # Skip one commit with: git commit --no-verify
 set -eu

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Derive the two consultant drops of the Grasshopper IFC Diff example (example 3).
 
-Drop 1 is the sample as it is. Drop 2 is the same model after a deterministic set of
-changes:
+Drop 1 extends the demo with two walls, two doors and two beams. Drop 2 applies
+the following changes.
 
 - changed: three walls renamed, one wall moved 0.5 m, and one wall given a second
   property set of the same name with a conflicting value (a property change);
@@ -19,7 +19,6 @@ The drops are not committed. scripts/release-yak writes them into the Yak packag
 misc/drop-1.ifc and misc/drop-2.ifc, and the Grasshopper example check writes them to
 a temporary folder. The output is byte-for-byte reproducible.
 
-    git lfs pull --include="samples/2025_BIMfundamentals/model_169.ifc"
     scripts/make-diff-example --out FOLDER
 """
 
@@ -31,7 +30,7 @@ import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-SAMPLE = ROOT / "samples/2025_BIMfundamentals/model_169.ifc"
+SAMPLE = ROOT / "examples/grasshopper/demo.ifc.txt"
 GUID_CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_$"
 ENTITY = re.compile(r"^#(\d+)=([A-Z0-9]+)\((.*)\);$")
 REFERENCE = re.compile(r"#(\d+)")
@@ -147,6 +146,22 @@ def moved_placement(model: Model, placement: int, dx: float, dy: float) -> int:
     return model.add("IFCLOCALPLACEMENT", ",".join([local[0], f"#{new_axis}"]))
 
 
+def extend_demo(model: Model) -> None:
+    """Give the bundled three-wall demo the extra elements needed for the diff."""
+    elements = []
+    for kind, shape, extra, y in (
+        ("IFCWALL", 13, "$", 8), ("IFCWALL", 13, "$", 12),
+        ("IFCDOOR", 43, "2.,1.,$,$,$", 2), ("IFCDOOR", 43, "2.,1.,$,$,$", 6),
+        ("IFCBEAM", 13, "$", 10), ("IFCBEAM", 13, "$", 14),
+    ):
+        name = f"{kind[3:].title()} {y}"
+        placement = moved_placement(model, 5, 0, y)
+        elements.append(model.add(kind, f"'{guid(name)}',$,'{name}',$,$,#{placement},#{shape},$,{extra}"))
+    refs = ",".join(f"#{i}" for i in elements)
+    model.add("IFCRELCONTAINEDINSPATIALSTRUCTURE", f"'{guid('demo contents')}',$,$,$,({refs}),#110")
+    model.add("IFCRELDEFINESBYPROPERTIES", f"'{guid('demo rating')}',$,$,$,(#{elements[1]}),#71")
+
+
 def derive(model: Model) -> None:
     walls = model.of_type("IFCWALL")
     doors = model.of_type("IFCDOOR")
@@ -215,7 +230,9 @@ def main() -> None:
         raise SystemExit(f"{options.sample} is a Git LFS pointer. Run: git lfs pull --include=\"{options.sample.relative_to(ROOT).as_posix()}\"")
     text = raw.decode("latin-1").replace("\r\n", "\n")
     drop1 = Model(text)
-    drop2 = Model(text)
+    if options.sample.resolve() == SAMPLE:
+        extend_demo(drop1)
+    drop2 = Model(drop1.text())
     derive(drop2)
     options.out.mkdir(parents=True, exist_ok=True)
     for name, model in (("drop-1.ifc", drop1), ("drop-2.ifc", drop2)):

@@ -11,7 +11,16 @@ from pathlib import Path
 from hatchling.builders.hooks.plugin.interface import BuildHookInterface
 
 
-def _target() -> tuple[str, str, str]:
+TARGETS = {
+    "win_amd64": ("x86_64-windows-gnu", "_slopifc_core.dll"),
+    "manylinux_2_17_x86_64": ("x86_64-linux-gnu.2.17", "_slopifc_core.so"),
+    "manylinux_2_17_aarch64": ("aarch64-linux-gnu.2.17", "_slopifc_core.so"),
+    "macosx_11_0_arm64": ("aarch64-macos.11.0", "_slopifc_core.dylib"),
+    "macosx_11_0_x86_64": ("x86_64-macos.11.0", "_slopifc_core.dylib"),
+}
+
+
+def _host_tag() -> str:
     system = platform.system()
     machine = platform.machine().lower()
     if machine in {"amd64", "x86_64"}:
@@ -22,20 +31,24 @@ def _target() -> tuple[str, str, str]:
         raise RuntimeError(f"unsupported wheel architecture: {machine}")
 
     if system == "Linux":
-        return f"{arch}-linux-gnu.2.17", f"manylinux_2_17_{arch}", "_slopifc_core.so"
+        return f"manylinux_2_17_{arch}"
     if system == "Darwin":
         mac_arch = "arm64" if arch == "aarch64" else "x86_64"
-        return f"{arch}-macos.11.0", f"macosx_11_0_{mac_arch}", "_slopifc_core.dylib"
+        return f"macosx_11_0_{mac_arch}"
     if system == "Windows" and arch == "x86_64":
-        return "x86_64-windows-gnu", "win_amd64", "_slopifc_core.dll"
+        return "win_amd64"
     raise RuntimeError(f"unsupported wheel platform: {system} {machine}")
 
 
 class CustomBuildHook(BuildHookInterface):
     def initialize(self, version: str, build_data: dict) -> None:
-        zig_target, wheel_platform, library_name = _target()
+        wheel_platform = os.environ.get("SLOPIFC_WHEEL_PLATFORM") or _host_tag()
+        if wheel_platform not in TARGETS:
+            raise RuntimeError(f"unsupported wheel platform: {wheel_platform}")
+        zig_target, library_name = TARGETS[wheel_platform]
         repo_root = Path(self.root).resolve().parents[1]
-        output = Path(self.root) / ".hatch-native"
+        output = Path(self.root) / ".hatch-native" / wheel_platform
+        self.native_output = output
         shutil.rmtree(output, ignore_errors=True)
 
         subprocess.run(
@@ -68,4 +81,4 @@ class CustomBuildHook(BuildHookInterface):
 
     def finalize(self, version: str, build_data: dict, artifact_path: str) -> None:
         if os.environ.get("SLOPIFC_KEEP_NATIVE_BUILD") != "1":
-            shutil.rmtree(Path(self.root) / ".hatch-native", ignore_errors=True)
+            shutil.rmtree(self.native_output, ignore_errors=True)

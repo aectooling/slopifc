@@ -153,6 +153,10 @@ internal static partial class HostChecks
             Set(openings, 3, GooNumbers(2, 2, 2, 2));
             var hosted = Clash(openings);
             var unhosted = Clash(openings);
+            // A correctly cut opening no longer penetrates the wall. Check a
+            // small clearance on both sides of the hosted-pair filter instead.
+            Set(hosted, 4, GooNumbers(0.02));
+            Set(unhosted, 4, GooNumbers(0.02));
             Wire(walls, 1, unhosted, 1);
             unhosted["IgnoreHosted"] = false;
             document.NewSolution(false);
@@ -174,7 +178,7 @@ internal static partial class HostChecks
             Check(pairs.Length > 0 && pairs.All(p => ReferenceEquals(p.First.Value.Session, Model(openings)) && ReferenceEquals(p.Second.Value.Session, Model(openings)) &&
                 new[] { Type(p.First), Type(p.Second) } is var t && t.Contains("IFCWALL") && (t.Contains("IFCDOOR") || t.Contains("IFCWINDOW"))) &&
                 Text(unhosted, 6).Single().Contains("Sets: 4 × all") && unhosted.RuntimeMessages(GH_RuntimeMessageLevel.Warning).Count == 0,
-                "clash: with Ignore hosted off, Create Walls' Walls are found in Place Openings' Model and clash only with their doors and windows: " + Text(unhosted, 6).Single());
+                "clash: with Ignore hosted off, the walls have clearance conflicts only with their doors and windows: " + Text(unhosted, 6).Single());
         });
     }
 

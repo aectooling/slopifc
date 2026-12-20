@@ -1,6 +1,6 @@
 {
   "name": "@aectooling/slopifc-wasm",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "private": false,
   "description": "WebAssembly bindings for slopifc: IFC parsing, metadata and render data for browsers and Node",
   "license": "MIT",
@@ -66,7 +66,7 @@
     "legal": "bun scripts/copy-legal-files.mjs",
     "docs:edit": "bun scripts/generate-edit-reference.mjs",
     "build": "bun scripts/clean-dist.mjs && bun run wasm && bun run legal && tsc -p tsconfig.build.json",
-    "prepack": "bun run legal",
+    "prepack": "bun run build",
     "typecheck": "tsc -p tsconfig.json",
     "test": "bun run build && vitest run",
     "check:pack": "bun scripts/check-pack-contents.mjs",

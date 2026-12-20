@@ -64,8 +64,7 @@ internal static partial class HostChecks
         }
         var packagedSample = Path.Combine(folder, "planar-opening.ifc");
         var fixture = File.Exists(packagedSample) ? packagedSample : Path.Combine(AppContext.BaseDirectory, "demo.ifc.txt");
-        // Example 3's drops: misc/drop-1.ifc in the Yak package; in the repository the generator writes them
-        // from the LFS sample (they are not committed).
+        // Yak includes both drops. Source checks generate them from the bundled demo.
         string? drops = null;
         string Drop(int n)
         {
@@ -251,8 +250,8 @@ internal static partial class HostChecks
             Check(Output(diff, 1).Length == 1 && Output(diff, 2).Length == 3 && Output(diff, 3).Length == 5 && Text(diff, 5).Count(s => s == "unpaired") == 3,
                 $"review: the drops give 1 added, 3 removed, 5 changed and 3 unpaired elements ({diff.Message})");
             var legend = Text(preview, 0).Zip(preview.Params.Output[2].VolatileData.AllData(true).Cast<GH_Integer>().Select(i => i.Value)).Select(p => p.First + " " + p.Second).ToArray();
-            // Mesh instances, not elements: the two removed doors are drawn from 21 meshes, the removed beam from 2.
-            Check(legend.SequenceEqual(["Added 1", "Changed 5", "Removed 23", "Unresolved 2", "Unchanged 3393"]),
+            // The demo has one mesh per door and beam, and one unchanged slab.
+            Check(legend.SequenceEqual(["Added 1", "Changed 5", "Removed 3", "Unresolved 2", "Unchanged 1"]),
                 "review: the Change legend counts each state's meshes: " + string.Join(", ", legend));
             Check(geometries.Select(g => g.Params.Output[4].VolatileData.AllData(true).OfType<GH_Transform>().Single().Value).Distinct().Count() == 1,
                 "review: both drops share one World transform, so their meshes stay aligned");
@@ -750,7 +749,7 @@ internal static partial class HostChecks
     internal static void CaptureChange(IfcPreviewComponent preview, string folder, string name)
     {
         var document = Rhino.RhinoDoc.ActiveDoc;
-        var view = document?.Views.ActiveView ?? document?.Views.GetViewList(true, false).FirstOrDefault();
+        var view = document?.Views.ActiveView ?? document?.Views.GetViewList(Rhino.Display.ViewTypeFilter.Model).FirstOrDefault();
         if (view is null) { Skipped.Add("E6 Change screenshots (no Rhino view in this host)"); return; }
         Directory.CreateDirectory(folder);
         var viewport = view.ActiveViewport;

@@ -4,7 +4,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <Version>0.2.1</Version>
+    <Version>0.2.2</Version>
     <PackageId>SlopIfc</PackageId>
     <Description>Native IFC parsing and prepared geometry for .NET.</Description>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
@@ -12,7 +12,7 @@
     <PackageReadmeFile>README.md</PackageReadmeFile>
   </PropertyGroup>
   <ItemGroup>
-    <None Include="runtimes/**/*" Pack="true" PackagePath="runtimes/%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="runtimes/*/native/slopifc_native.dll;runtimes/*/native/libslopifc_native.so;runtimes/*/native/libslopifc_native.dylib" Pack="true" PackagePath="%(Identity)" CopyToOutputDirectory="PreserveNewest" />
     <None Include="../../../LICENSE" Pack="true" PackagePath="/" />
     <None Include="../../../THIRD_PARTY_NOTICES.md" Pack="true" PackagePath="/" />
     <None Include="../README.md" Pack="true" PackagePath="/" />

@@ -1,5 +1,11 @@
 # Examples
 
+The [live demo](https://slopifcdemo.aecdoc.com/) serves the three web apps
+from one Cloudflare Worker. Run `python scripts/release build site` from the
+repository root to prepare a local build and run the deployment checks.
+See [the release guide](../docs/packaging.md#update-the-cloudflare-demo-independently)
+for the separate public deployment step.
+
 | Path | What it is |
 | --- | --- |
 | [`ifc-viewer/`](ifc-viewer/) | Browser IFC viewer (React + R3F) |

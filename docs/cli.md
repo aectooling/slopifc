@@ -4,7 +4,7 @@ Build the dependency-free CLI and library:
 
 ```bash
 zig build
-./zig-out/bin/zigcconvert version            # prints slopifc 0.2.1
+./zig-out/bin/zigcconvert version            # prints slopifc 0.2.2
 ./zig-out/bin/zigcconvert parse   testdata/rich.ifc
 ./zig-out/bin/zigcconvert schema-entities testdata/rich.ifc
 ./zig-out/bin/zigcconvert schema-check --profile ifc-instance-v1 testdata/rich.ifc

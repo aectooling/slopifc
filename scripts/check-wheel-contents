@@ -24,6 +24,18 @@ def check(path: Path) -> tuple[str, list[str]]:
     platform_tag = parsed.group("platform")
     with zipfile.ZipFile(path) as wheel:
         names = wheel.namelist()
+        source = Path(__file__).resolve().parents[1] / "packages/python/src"
+        modules = {p.relative_to(source).as_posix() for p in (source / "slopifc").rglob("*.py")}
+        for missing in sorted(modules - set(names)):
+            errors.append(f"missing Python module: {missing}")
+        for name in names:
+            if name.startswith("slopifc/") and not (
+                name.endswith(".py") or NATIVE.fullmatch(name) or name in {
+                    "slopifc/include/slopifc_geometry.h", "slopifc/include/slopifc_native.h",
+                    "slopifc/LICENSE", "slopifc/THIRD_PARTY_NOTICES.md",
+                }
+            ):
+                errors.append(f"unexpected package asset: {name}")
         native = [name for name in names if NATIVE.fullmatch(name)]
         if len(native) != 1:
             errors.append(f"expected one native library, found {native}")

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "slopifc"
-version = "0.2.1"
+version = "0.2.2"
 description = "Python ctypes binding for slopifc: IFC parsing and geometry"
 readme = "README.md"
 license = "MIT"
@@ -35,6 +35,7 @@ Issues = "https://github.com/aectooling/slopifc/issues"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/slopifc"]
+include = ["src/slopifc/**/*.py"]
 exclude = ["src/slopifc/_slopifc_core.*"]
 
 [tool.hatch.build.targets.wheel.hooks.custom]

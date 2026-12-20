@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Execute the x64 SDK/runtime under Rosetta on a Blacksmith Apple Silicon host.
+# Execute the x64 SDK/runtime under Rosetta on an Apple Silicon host.
 set -euo pipefail
 sudo /usr/sbin/softwareupdate --install-rosetta --agree-to-license
 sdk_dir="${RUNNER_TEMP:?}/dotnet-x64"

@@ -16,13 +16,10 @@ FLAGS = (
     "release", "release_wheel",
 )
 
-# Deploy examples publishes all three apps. Routine CI runs on pushes to main
-# (not PR branches), so a push runs every affected check and widens any site
-# change to all three apps so the deployed commit is checked as a whole.
+# A push widens any site change to all three example consumers.
 SITE_FLAGS = ("viewer", "converter", "bench", "deploy")
 
 RELEASE_HELPERS = {
-    ".github/workflows/deploy-examples.yml",
     ".github/workflows/release.yml",
     "scripts/bump-version",
     "scripts/check-release-version",
@@ -30,7 +27,8 @@ RELEASE_HELPERS = {
     "scripts/check-python-abi-symbols",
     "scripts/collect-wheel-artifacts",
     "scripts/install-and-smoke-wheel",
-    "scripts/publish-npm-tarball",
+    "scripts/release",
+    "tests/test_release.py",
     "scripts/setup-macos-wheel-python",
     "scripts/smoke-python-wheel.py",
     "packages/python/hatch_build.py",
@@ -205,11 +203,7 @@ def classify(paths: list[str]) -> dict[str, bool]:
             enable("bench")
         elif path.startswith("examples/scripts/"):
             enable("viewer", "converter", "bench", "deploy")
-        elif (
-            path.startswith("examples/pages/")
-            or path == "examples/wrangler.toml"
-            or path == ".github/workflows/deploy-examples.yml"
-        ):
+        elif path.startswith("examples/pages/") or path == "examples/wrangler.toml":
             enable("deploy")
 
     return selected
@@ -241,7 +235,7 @@ def self_test() -> None:
         "wheel smoke": (["scripts/install-and-smoke-wheel"], {"release", "release_wheel"}),
         "macOS wheel setup": (["scripts/setup-macos-wheel-python"], {"release"}),
         "Python test provenance": (["packages/python/tests/conftest.py"], {"python", "release"}),
-        "deployment workflow contract": ([".github/workflows/deploy-examples.yml"], {"deploy", "release"}),
+        "demo deployment config": (["examples/wrangler.toml"], {"deploy"}),
         # Checked on every routing run; a readme-only change needs no build job.
         "Python package readme": (["packages/python/README.md"], set()),
         "Python ABI check": (["scripts/check-python-abi-symbols"], {"python", "release", "release_wheel"}),
@@ -249,9 +243,9 @@ def self_test() -> None:
         "Python package metadata": (["packages/python/pyproject.toml"], {"python", "release", "release_wheel"}),
         "npm legal files": (["packages/wasm/scripts/copy-legal-files.mjs"], {"wasm", "release"}),
         "release version": (["scripts/check-release-version"], {"release"}),
-        "local npm publisher": (["scripts/publish-npm-tarball"], {"release"}),
-        "npm and wheel helpers": (
-            ["scripts/publish-npm-tarball", "scripts/check-wheel-contents"],
+        "local release": (["scripts/release"], {"release"}),
+        "release tests and wheel helpers": (
+            ["tests/test_release.py", "scripts/check-wheel-contents"],
             {"release", "release_wheel"},
         ),
         "native CLI": (["src/cli/main.zig"], {"native"}),
