@@ -3,7 +3,7 @@
 ## Local release from Windows
 
 Use PowerShell in the repository root. Install Python 3.12+, uv, Git for
-Windows, Zig 0.17.1, .NET 8 SDK, Node 22 with npm, Bun, Gitleaks and Rhino 8
+Windows, Zig 0.17.1, .NET 8 SDK, Node 22.22.2+ with npm 12.0.1, Bun, Gitleaks and Rhino 8
 with Yak on PATH. The script also recognises a local Zig installation at
 `.work/zig-x86_64-windows-0.17.1`. The Grasshopper host test uses a licensed
 Rhino installation. The first build sets up Python tools and Wrangler under
@@ -127,7 +127,7 @@ both Mac architectures. Test actual plugin loading on a licensed Rhino host.
 ## Reproduce locally
 
 From the repository root use Zig 0.17.1, Python 3.11+ in a fresh virtual
-environment, .NET 8 SDK, Node 22 with npm, Bun 1.3.14 and the
+environment, .NET 8 SDK, Node 22.23.5 with npm 12.0.1, Bun 1.3.14 and the
 [Yak CLI](https://developer.rhino3d.com/en/guides/yak/yak-cli-reference/).
 Commands below use Bash, including Git Bash on Windows.
 
