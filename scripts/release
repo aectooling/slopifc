@@ -4,7 +4,7 @@
 import argparse
 import base64
 from concurrent.futures import ThreadPoolExecutor
-from getpass import getpass
+from getpass import GetPassWarning, getpass
 import hashlib
 import http.client
 import json
@@ -19,6 +19,7 @@ import tarfile
 import tempfile
 import urllib.error
 import urllib.request
+import warnings
 import xml.etree.ElementTree as ET
 import zipfile
 
@@ -44,6 +45,10 @@ FILES = {
     "site": [],
 }
 WRANGLER = ROOT / ".work/cf/node_modules/.bin/wrangler.cmd"
+KEYS = {
+    "python": "slopifc/publish/pypi.org/slopifc",
+    "nuget": "slopifc/publish/nuget.org/SlopIfc",
+}
 
 
 def run(*args, cwd=ROOT, **env):
@@ -245,16 +250,52 @@ def nuget_push(path, key):
         conn.close()
 
 
+def credentials():
+    # Load WinCred only on explicit key operations or a verified publish.
+    import windows_credentials
+    return windows_credentials
+
+
+def publishing_token(target, stdin, *, use_saved=True):
+    if stdin:
+        token = sys.stdin.readline().strip()
+    else:
+        token = credentials().read(KEYS[target]) if use_saved and target in KEYS else None
+        if token is None:
+            if not sys.stdin.isatty():
+                raise SystemExit("No saved key. Use an interactive terminal or --token-stdin with a private pipe")
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", GetPassWarning)
+                token = getpass(f"{target} publishing token: ").strip()
+    if not re.fullmatch(r"[a-zA-Z0-9_.=-]+", token):
+        raise SystemExit("Missing or invalid token")
+    if target in KEYS and (target == "python") != token.startswith("pypi-"):
+        raise SystemExit("Check the registry. Only PyPI tokens should start with pypi-")
+    return token
+
+
+def manage_key(action, target, stdin):
+    store = credentials()
+    name = KEYS[target]
+    if action == "save-key":
+        token = publishing_token(target, stdin, use_saved=False)
+        store.save(name, token)
+        if store.read(name) != token:
+            raise SystemExit("Could not verify the saved key")
+        print(f"Saved {target} key in Windows Credential Manager.")
+    elif action == "forget-key":
+        store.forget(name)
+        print(f"Removed local {target} key.")
+    else:
+        print(f"{target}: " + ("saved" if store.read(name) else "not saved"))
+
+
 def publish(target, stdin, web_login=False):
     files = FILES[target]
     if not verified(target):
         raise SystemExit(f"Run verify for {target}. Files are missing or changed.")
     if target in ("nuget", "python", "npm") and not web_login:
-        if not stdin and not sys.stdin.isatty():
-            raise SystemExit("Use an interactive terminal or --token-stdin with a private pipe")
-        token = (sys.stdin.readline() if stdin else getpass(f"{target} publishing token: ")).strip()
-        if not token or not re.fullmatch(r"[a-zA-Z0-9_.=-]+", token):
-            raise SystemExit("Missing or invalid token")
+        token = publishing_token(target, stdin)
     if target == "nuget":
         nuget_push(files[0], token)
     elif target == "python":
@@ -282,8 +323,13 @@ def publish(target, stdin, web_login=False):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("status", "build", "verify", "publish"))
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="Use save-key or forget-key with python or nuget to manage a key in Windows "
+               "Credential Manager. Run key-status to check both without displaying the keys.",
+    )
+    parser.add_argument("action", choices=("status", "build", "verify", "publish",
+                                           "save-key", "forget-key", "key-status"))
     parser.add_argument("targets", nargs="*", help="python npm nuget yak site (build/verify default to all)")
     parser.add_argument("--jobs", type=int, default=3)
     auth = parser.add_mutually_exclusive_group()
@@ -292,12 +338,21 @@ def main():
     args = parser.parse_args()
     if args.web_login and (args.action != "publish" or args.targets != ["npm"]):
         parser.error("--web-login requires publish npm")
+    if args.token_stdin and (args.action not in ("save-key", "publish") or
+                             len(args.targets) != 1 or args.targets[0] not in (*KEYS, "npm")):
+        parser.error("--token-stdin requires one token-based save-key or publish target")
     if set(args.targets) - FILES.keys() or len(set(args.targets)) != len(args.targets):
         parser.error("unknown or repeated target")
     if args.action == "publish" and len(args.targets) != 1:
         parser.error("publish requires exactly one explicit target")
     if os.name != "nt" or sys.version_info < (3, 12):
         parser.error("use Windows with Python 3.12+")
+    if args.action in ("save-key", "forget-key", "key-status"):
+        if set(args.targets) - KEYS.keys() or (args.action != "key-status" and len(args.targets) != 1):
+            parser.error("Use python or nuget. Saving or removing a key requires exactly one target.")
+        for target in args.targets or KEYS:
+            manage_key(args.action, target, args.token_stdin)
+        return
     os.chdir(ROOT)
     run(sys.executable, "scripts/check-release-version")
     if args.action == "publish":

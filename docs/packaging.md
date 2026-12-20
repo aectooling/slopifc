@@ -49,6 +49,34 @@ Rhino installation. The first build sets up Python tools and Wrangler under
    python scripts/release status
    ```
 
+### Reuse PyPI and NuGet keys on this PC
+
+Run these commands once in a trusted checkout. Enter each key at the hidden
+prompt. Saving a key does not publish a package.
+
+```powershell
+python scripts/release save-key python
+python scripts/release save-key nuget
+python scripts/release key-status
+```
+
+Use a [PyPI token](https://pypi.org/manage/account/token/) scoped to `slopifc`
+and a [NuGet key](https://www.nuget.org/account/apikeys) restricted to new
+versions of `SlopIfc` after the first upload. Windows Credential Manager
+stores these generic credentials for [your account on this PC](https://learn.microsoft.com/en-us/windows/win32/api/wincred/ns-wincred-credentialw).
+Software running as your Windows user can read them. Review release code
+before running it. Keep keys out of Git and shell arguments.
+
+The normal `publish python` and `publish nuget` commands use the saved keys
+after checking the release files. If no key is saved, the interactive prompt
+uses the key once. A private pipe with `--token-stdin` overrides the saved
+value for one upload. npm continues to use browser sign-in.
+
+Repeat `save-key` to replace an expired key. To remove a local copy, use
+`python scripts/release forget-key python` or
+`python scripts/release forget-key nuget`. Revoke old keys separately on
+the registry's website.
+
 ### First NuGet package
 
 1. Sign in at [nuget.org](https://www.nuget.org/) with the intended publisher
