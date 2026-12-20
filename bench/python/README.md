@@ -32,6 +32,29 @@ uv run --project bench/python python bench/python/parse.py --limit 3 --repeat 2 
 
 Common flags: `--corpus`, `--limit`, `--repeat`, `--warmup`, `--results-dir`, `--out`.
 
+## Checking volume differences
+
+With the Python binding, NumPy and IfcOpenShell installed, pass a model and
+one or more product IDs to this optional diagnostic.
+
+```bash
+python bench/python/compare_volumes.py model.ifc 101 102
+python bench/python/test_compare_volumes.py
+```
+
+Each JSON line compares the same product in world metres. Both signed sums
+use the centre of the reference bounds. Open meshes and inconsistent face
+directions can make these sums depend on the origin. The separate gross
+estimate propagates consistent winding across each connected component
+without changing the input triangles. It only joins exact coordinates
+within an instance or reference item. Open edges, overused edges, collapsed
+faces and conflicting orientation constraints prevent a gross total.
+
+Gross volume adds absolute component volumes. It can double-count overlaps
+or nested shells and does not detect self-intersections. Selected-product
+tessellation can differ from a whole-file run. This check is independent
+of the timed benchmarks and the geometry export path.
+
 ## Timing
 
 - Bytes are read before the timer starts; `model.close()` runs after.

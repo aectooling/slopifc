@@ -53,7 +53,11 @@ Things that work today, and things that don't, listed by feature area.
   from being exported.
   When nearby corners share a source point, display preparation can recover
   a corner from two perpendicular lines and a circle that agree on one
-  intersection. It can also close a rounded wedge with a collapsed thin
+  intersection. Paired concentric rims can also be separated when their
+  circle supports and connecting edges agree. A planar shell with rounded
+  line and plane definitions can retain its authored vertices if support
+  distances and storage error fit the occurrence precision budget.
+  Display preparation can also close a rounded wedge with a collapsed thin
   end when the cap planes and cylindrical sides determine the profile.
   These repairs retain an invalid-geometry diagnostic. Strict preparation
   rejects them, and opening cutters and Boolean operands do not use them.

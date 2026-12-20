@@ -1865,6 +1865,32 @@ fn buildMeshFromIndexedFaceted(
     };
 }
 
+// An exporter can round the incident support planes and lines differently
+// from their shared topological vertices. Keep those vertices and require
+// both the support residual and the f32 cast to fit half the declared budget.
+fn retryPlanarBrep(mesh_alloc: std.mem.Allocator, alloc: std.mem.Allocator, file: *const IfcFile, item: EntityInstance, transform: mapping_mod.Mat4, precision: f64, measured: *?absolute.Bound) Error!?Mesh {
+    const budget = precision * 0.5;
+    const faces = (mapping_mod.advanced_brep.collectPlanar(file, alloc, item, transform, budget) catch |err| {
+        try errors.propagateResource(err);
+        return null;
+    }) orelse return null;
+    defer alloc.free(faces.verts);
+    defer alloc.free(faces.tris);
+    var bound: ?absolute.Bound = null;
+    var mesh = (buildMeshFromIndexedFaceted(mesh_alloc, faces, &bound) catch |err| {
+        try errors.propagateResource(err);
+        return null;
+    }) orelse return null;
+    if (!absolute.within(bound.?, budget) or !nondegenerateMeshTriangles(mesh) or !closedMeshHasVolume(mesh)) {
+        mesh.deinit();
+        return null;
+    }
+    // The measured reference is the authored polygon, whose vertices are
+    // unchanged. Support residuals only determine retry eligibility.
+    measured.* = bound;
+    return mesh;
+}
+
 fn facetedWeldCapacity(vertex_count: usize, triangle_count: usize) error{GeometryTooLarge}!u32 {
     Mesh.checkCounts(0, triangle_count) catch return error.GeometryTooLarge;
     const reserve = @min(vertex_count, triangle_count * 3);
@@ -5229,6 +5255,18 @@ fn walkElementGroupedCore(
             observer.?.item(bi.item.id, if (reason == .unsupported_boolean) .unsupported else .failed, item_issues);
             continue;
         };
+        // An occurrence's declared precision does not belong to a shared
+        // map master. Retry only missing planar shells in their own frame,
+        // preserving the original source diagnostic and strict rejection.
+        if (mapped == null and precision_faceted and bi.item.isType("IFCADVANCEDBREP") and
+            (observer == null or (observer.?.report.mode == .best_effort and item_issues.has(.invalid_geometry))) and
+            item_placement.isRigid() and !placement_issues.incomplete() and
+            !(subtract_voids and openings_index.contains(inst.id)))
+        {
+            mapped = try retryPlanarBrep(mesh_alloc, alloc, file, bi.item, item_transform, ordinary_precision.?, &measured);
+            preserve_map_transform = false;
+            defer_map_translation = false;
+        }
         {
             errdefer if (mapped) |*mesh| mesh.deinit();
             var opening_only: diagnostics.Issues = .{};
@@ -5931,6 +5969,35 @@ const test_model_context =
     "#990003=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#990002,$);" ++
     "#990004=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);#990005=IFCUNITASSIGNMENT((#990004));" ++
     "#990006=IFCPROJECT('test-project',$,$,$,$,$,$,(#990003),#990005);";
+
+test "advanced planar retry respects occurrence precision and keeps the authored vertex" {
+    const a = std.testing.allocator;
+    const src = step_fixture.document("IFC4", &.{
+        test_model_context,
+        @embedFile("../testing/advanced_tetrahedron.ifc.txt"),
+        "#7100=IFCSHAPEREPRESENTATION(#990003,'Body','AdvancedBrep',(#7099));",
+        "#7101=IFCPRODUCTDEFINITIONSHAPE($,$,(#7100));",
+        "#7102=IFCBUILDINGELEMENTPROXY('frame',$,$,$,$,$,#7101,$,$);",
+    });
+    // Perturb one topological point without changing the incident supports.
+    const text = try std.mem.replaceOwned(u8, a, src, "#7004=IFCCARTESIANPOINT((0.,0.,1.))", "#7004=IFCCARTESIANPOINT((0.000004,0.,1.))");
+    defer a.free(text);
+    var file = try parser.parseBytes(a, text, "planar-precision.ifc");
+    defer file.deinit();
+    const product = file.byId(7102).?;
+    var report = diagnostics.Report{ .mode = .best_effort };
+    var grouped = try GroupedTestGeometry.init(a, &file, product, .{ .diagnostics = &report });
+    defer grouped.deinit();
+    const mesh = try grouped.onlyMesh();
+    try mesh.validateForExport();
+    try std.testing.expectEqual(4, mesh.nt);
+    try std.testing.expect(std.mem.indexOfScalar(f32, mesh.verts, 0.000004) != null);
+    try std.testing.expect(grouped.groups[0].source_issues.has(.invalid_geometry));
+    var strict = diagnostics.Report{ .mode = .strict };
+    try std.testing.expectError(error.IncompleteGeometry, GroupedTestGeometry.init(a, &file, product, .{ .diagnostics = &strict }));
+    var measured: ?absolute.Bound = null;
+    try std.testing.expect(try retryPlanarBrep(a, a, &file, file.byId(7099).?, .identity(), 1e-6, &measured) == null);
+}
 
 test "recovered advanced wedge remains partial and strict rejects it" {
     const src = step_fixture.document("IFC4", &.{

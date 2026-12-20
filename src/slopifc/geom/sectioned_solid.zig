@@ -103,6 +103,7 @@ const Loft = struct {
     chord: f64,
     vertices: std.ArrayListUnmanaged(V) = .empty,
     segments: usize = 0,
+    steps_per_unit: f64 = 0,
 
     fn frame(self: *const Loft, station: f64) !Frame {
         return axis.curveFrame(self.file, self.curve, station) orelse error.UnsupportedEntity;
@@ -176,9 +177,29 @@ const Loft = struct {
             // A section that reaches through the bend's centre folds back.
             if (folded) return error.UnsupportedEntity;
         }
-        self.segments += 1;
-        if (self.segments > if (self.quality) |q| q.max_segments else @as(usize, 4096)) return error.GeometryTooLarge;
+        const limit: usize = if (self.quality) |q| q.max_segments else 4096;
+        if (self.segments == limit) return error.GeometryTooLarge;
         try self.addRing(right.ring, rf);
+        if (self.steps_per_unit == 0) {
+            self.segments += 1;
+            return;
+        }
+        const n = right.ring.len;
+        const start = self.vertices.items.len - 2 * n;
+        // Refine the entire strip together to avoid T-junctions.
+        const steps = @max(1, @ceil(self.steps_per_unit * (right.station - left.station)));
+        const available = @min(limit - self.segments, (max_vertices - self.vertices.items.len) / n + 1);
+        if (!(steps <= @as(f64, @floatFromInt(available)))) return error.GeometryTooLarge;
+        const count: usize = @intFromFloat(steps);
+        self.segments += count;
+        if (count == 1) return;
+        _ = try self.vertices.addManyAsSlice(self.a, (count - 1) * n);
+        const strip = self.vertices.items[start..];
+        @memcpy(strip[count * n ..], strip[n..][0..n]);
+        for (1..count) |i| {
+            const t = @as(f64, @floatFromInt(i)) / steps;
+            for (strip[i * n ..][0..n], strip[0..n], strip[count * n ..]) |*p, u, v| p.* = vec.add(u, vec.scale(vec.sub(v, u), t));
+        }
     }
 };
 
@@ -202,6 +223,7 @@ pub noinline fn build(file: *const parser.IfcFile, a: A, item: Entity, quality: 
     if (profiles.len < 2 or profiles.len != positions.len) return error.MalformedGeometry;
     if (profiles.len > 256) return error.GeometryTooLarge;
     var loft = Loft{ .a = a, .file = file, .curve = curve, .quality = quality, .chord = chord };
+    var fans: std.ArrayListUnmanaged(u16) = .empty;
     var pending = try breakpoints(file, a, curve);
     var prev: Section = undefined;
     var previous_frame: Frame = undefined;
@@ -225,22 +247,54 @@ pub noinline fn build(file: *const parser.IfcFile, a: A, item: Entity, quality: 
             try loft.addRing(current.ring, frame);
         } else {
             if (prev.station >= current.station) return error.MalformedGeometry;
+            var edges: [256]u8 = undefined;
+            var count: usize = 0;
+            var warp: f64 = 0;
             // Joining reordered or opposing edges can twist a loft closed.
             for (prev.ring, current.ring, 0..) |u, v, j| {
                 const k = (j + 1) % prev.ring.len;
                 const p1 = prev.ring[k];
                 const p2 = current.ring[k];
-                if ((p1[0] - u[0]) * (p2[0] - v[0]) + (p1[1] - u[1]) * (p2[1] - v[1]) <= 0) return error.UnsupportedEntity;
+                const dot = (p1[0] - u[0]) * (p2[0] - v[0]) + (p1[1] - u[1]) * (p2[1] - v[1]);
+                if (!(dot > 0 and std.math.isFinite(dot))) return error.UnsupportedEntity;
+                const turn = (p1[0] - u[0]) * (p2[1] - v[1]) - (p1[1] - u[1]) * (p2[0] - v[0]);
+                if (!std.math.isFinite(turn)) return error.MalformedGeometry;
+                if (@abs(turn) > 1e-10 * dot) {
+                    edges[count] = @intCast(j);
+                    count += 1;
+                    // Component of the edge change normal to the mean edge.
+                    const mean = P{ (p1[0] - u[0]) + (p2[0] - v[0]), (p1[1] - u[1]) + (p2[1] - v[1]) };
+                    const length = vec.length2(mean);
+                    if (!(length > 0 and std.math.isFinite(length))) return error.MalformedGeometry;
+                    warp = @max(warp, 2 * @abs(turn) / length);
+                }
             }
+            // A centre fan on a bilinear patch limits normal error to
+            // 1/16 of the mixed coefficient. Parallel profiles skip this.
+            if (count > 0 and chord == 0)
+                chord = if (quality) |q| q.chord_error orelse return error.MalformedGeometry else 0.0005 / units.resolveLength(file).scale_to_metres;
+            loft.steps_per_unit = if (count > 0) warp / (16 * chord * (current.station - prev.station)) else 0;
+            const start = loft.vertices.items.len - prev.ring.len;
             try loft.interval(prev, current, previous_frame, frame, &pending);
+            if (count > 0) {
+                const end = loft.vertices.items.len - prev.ring.len;
+                const extra = count * ((end - start) / prev.ring.len);
+                if (loft.vertices.items.len + fans.items.len + extra > max_vertices) return error.GeometryTooLarge;
+                try fans.ensureUnusedCapacity(a, extra);
+                var base = start;
+                while (base < end) : (base += prev.ring.len)
+                    for (edges[0..count]) |j| fans.appendAssumeCapacity(@intCast(base + j));
+            }
         }
         prev = current;
         previous_frame = frame;
     }
+    if (loft.vertices.items.len + fans.items.len > max_vertices) return error.GeometryTooLarge;
+    try loft.vertices.ensureUnusedCapacity(a, fans.items.len);
     const vertices = loft.vertices.items;
     const n = prev.ring.len;
     var triangles: std.ArrayListUnmanaged([3]u32) = .empty;
-    try triangles.ensureTotalCapacity(a, 2 * vertices.len - 4);
+    try triangles.ensureTotalCapacity(a, 2 * (vertices.len + fans.items.len) - 4);
     for ([_]Frame{ first_frame, previous_frame }, 0..) |basis, end| {
         const offset = if (end == 0) 0 else vertices.len - n;
         const cap = try mesh.triangulateLoop(a, vertices[offset..][0..n], basis.transformVec(.{ 1, 0, 0 }));
@@ -252,13 +306,25 @@ pub noinline fn build(file: *const parser.IfcFile, a: A, item: Entity, quality: 
             .{ base + tri[0], base + tri[1], base + tri[2] });
     }
     const width: u32 = @intCast(n);
+    var next: usize = 0;
     for (0..vertices.len - n) |i| {
         const j: u32 = @intCast(i);
         const k = if ((j + 1) % width == 0) j + 1 - width else j + 1;
-        triangles.appendAssumeCapacity(.{ j, k, k + width });
-        triangles.appendAssumeCapacity(.{ j, k + width, j + width });
+        if (next < fans.items.len and fans.items[next] == j) {
+            // Choosing either diagonal biases the signed volume of a
+            // twisted side. The bilinear centre gives their exact mean.
+            next += 1;
+            const center: u32 = @intCast(loft.vertices.items.len);
+            const d1 = vec.add(vertices[j], vertices[k + width]);
+            const d2 = vec.add(vertices[k], vertices[j + width]);
+            loft.vertices.appendAssumeCapacity(vec.scale(vec.add(d1, d2), 0.25));
+            triangles.appendSliceAssumeCapacity(&.{ .{ j, k, center }, .{ k, k + width, center }, .{ k + width, j + width, center }, .{ j + width, j, center } });
+        } else {
+            triangles.appendAssumeCapacity(.{ j, k, k + width });
+            triangles.appendAssumeCapacity(.{ j, k + width, j + width });
+        }
     }
-    return .{ .verts = vertices, .tris = triangles.items, .verts_are_welded = true };
+    return .{ .verts = loft.vertices.items, .tris = triangles.items, .verts_are_welded = true };
 }
 
 test "horizontal section sweep preserves a derived profile along a sloping polyline" {
@@ -300,6 +366,50 @@ test "horizontal section sweep preserves a derived profile along a sloping polyl
     try std.testing.expectError(error.MalformedGeometry, build(&file, a, file.byId(16).?, null));
     const clipped = try build(&file, a, file.byId(19).?, null);
     try std.testing.expectEqualSlices(V, solid.verts, clipped.verts);
+}
+
+test "changing crossfall preserves a thin section's volume and refines its warped faces" {
+    const fixture = @import("../testing/step_fixture.zig");
+    const text = fixture.document("IFC4X3_ADD2", &.{
+        "#1=IFCCARTESIANPOINT((0.,0.,0.));",
+        "#2=IFCCARTESIANPOINT((20.,0.,0.));",
+        "#3=IFCPOLYLINE((#1,#2));",
+        "#4=IFCCARTESIANPOINTLIST2D(((0.,0.),(4.,0.),(4.,0.04),(0.,0.04)),$);",
+        "#5=IFCINDEXEDPOLYCURVE(#4,(IFCLINEINDEX((1,2,3,4,1))),$);",
+        "#6=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#5);",
+        "#7=IFCCARTESIANPOINTLIST2D(((0.,0.),(4.,0.2),(4.,0.24),(0.,0.04)),$);",
+        "#8=IFCINDEXEDPOLYCURVE(#7,(IFCLINEINDEX((1,2,3,4,1))),$);",
+        "#9=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#8);",
+        "#10=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(0.),$,$,$,#3);",
+        "#11=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(20.),$,$,$,#3);",
+        "#12=IFCAXIS2PLACEMENTLINEAR(#10,$,$);",
+        "#13=IFCAXIS2PLACEMENTLINEAR(#11,$,$);",
+        "#14=IFCSECTIONEDSOLIDHORIZONTAL(#3,(#6,#9),(#12,#13));",
+    });
+    var file = try parser.parseBytes(std.testing.allocator, text, "crossfall.ifc");
+    defer file.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const quality = Quality{ .chord_error = 0.001, .max_angle = 0.1, .max_segments = 64 };
+    const item = file.byId(14).?;
+    const solid = try build(&file, arena.allocator(), item, quality);
+    try std.testing.expectEqual(2 * solid.verts.len - 4, solid.tris.len);
+    var volume: f64 = 0;
+    for (solid.tris) |t| {
+        const p = solid.verts[t[0]];
+        const q = solid.verts[t[1]];
+        const r = solid.verts[t[2]];
+        volume += vec.dot(p, vec.cross(q, r)) / 6;
+        const c = vec.scale(vec.add(vec.add(p, q), r), 1.0 / 3.0);
+        if (c[0] > 0 and c[0] < 20 and c[1] > 0 and c[1] < 4) {
+            const z = c[2] - c[0] * c[1] * 0.0025;
+            try std.testing.expect(@min(@abs(z), @abs(z - 0.04)) <= quality.chord_error.?);
+        }
+    }
+    try std.testing.expectApproxEqAbs(@as(f64, 3.2), volume, 1e-10);
+    var limited = quality;
+    limited.max_segments = 3;
+    try std.testing.expectError(error.GeometryTooLarge, build(&file, arena.allocator(), item, limited));
 }
 
 test "sectioned sweep resolves an inflection inside a single clothoid in either direction" {
