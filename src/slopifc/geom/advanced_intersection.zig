@@ -11,10 +11,13 @@ const Entity = @import("../parser/entity_instance.zig").EntityInstance;
 const V = tax.Point3;
 const A = std.mem.Allocator;
 const invalid = error.MalformedGeometry;
-pub const Corrections = std.AutoHashMapUnmanaged(u64, V);
+pub const Corrections = struct {
+    positions: std.AutoHashMapUnmanaged(u64, V) = .empty,
+    radial: bool = false,
+};
 
 const Corner = struct {
-    edges: [3]u64 = @splat(0),
+    edges: [4]u64 = @splat(0),
     excess: bool = false,
 
     fn add(self: *Corner, id: u64) void {
@@ -29,14 +32,14 @@ const Corner = struct {
     }
 
     fn intersection(self: Corner, file: *const IfcFile, vertex: Entity) ?V {
-        if (self.excess or self.edges[2] == 0) return null;
+        if (self.excess or self.edges[2] == 0 or self.edges[3] != 0) return null;
         const p = mapping.strictCurvePoint(file, vertex.valueAt(0) orelse return null) catch return null;
         var circle: ?Entity = null;
         var on_line: ?V = null;
         var projected: ?V = null;
         var generator: V = undefined;
         var shortest: f64 = std.math.inf(f64);
-        for (self.edges) |id| {
+        for (self.edges[0..3]) |id| {
             const e = file.byId(id) orelse return null;
             const other = file.refAt(e, if (e.refIdAt(0) == vertex.id) 1 else 0) orelse return null;
             const end = mapping.strictCurvePoint(file, other.valueAt(0) orelse return null) catch return null;
@@ -83,6 +86,65 @@ const Corner = struct {
             @abs(vec.length(arm) - radius) <= tol)) return null;
         return q;
     }
+
+    // Thin concentric walls can have both sets of rim vertices snapped
+    // to one radius. Each rim consists of complementary semicircles with
+    // the same centre and antipodal endpoints. Only the radius was lost.
+    fn rim(self: Corner, file: *const IfcFile, vertex: Entity) ?Rim {
+        if (self.excess or self.edges[2] == 0) return null;
+        var result: ?Rim = null;
+        var circles: usize = 0;
+        for (self.edges) |id| {
+            if (id == 0) break;
+            const e = file.byId(id) orelse return null;
+            const trim = file.refAt(e, 2) orelse return null;
+            if (!trim.isType("IFCTRIMMEDCURVE")) return null;
+            const c = file.refAt(trim, 0) orelse return null;
+            if (c.isType("IFCLINE")) continue;
+            if (!c.isType("IFCCIRCLE")) return null;
+            const r = (c.valueAt(1) orelse return null).asReal() orelse return null;
+            if (!(r > 0 and std.math.isFinite(r))) return null;
+            const axis = file.refAt(c, 0) orelse return null;
+            if (!axis.isType("IFCAXIS2PLACEMENT3D")) return null;
+            const frame = mapping.strictAxisPlacementTransform(file, axis.id) orelse return null;
+            const other = file.refAt(e, if (e.refIdAt(0) == vertex.id) 1 else 0) orelse return null;
+            const next = Rim{ .radius = r, .centre = frame.transformPoint(@splat(0)), .normal = frame.transformVec(.{ 0, 0, 1 }), .opposite = other.id };
+            if (result) |prev| {
+                if (!prev.concentric(next) or @abs(prev.radius - next.radius) > r * 1e-7 or prev.opposite != other.id) return null;
+            } else result = next;
+            circles += 1;
+        }
+        if (circles != 2) return null;
+        const ring = result.?;
+        const p = mapping.strictCurvePoint(file, vertex.valueAt(0) orelse return null) catch return null;
+        const opposite = file.byId(ring.opposite) orelse return null;
+        const q = mapping.strictCurvePoint(file, opposite.valueAt(0) orelse return null) catch return null;
+        const u = vec.normalize(vec.sub(p, ring.centre)) orelse return null;
+        const v = vec.normalize(vec.sub(q, ring.centre)) orelse return null;
+        if (!(vec.length(vec.add(u, v)) < 1e-7 and @abs(vec.dot(u, ring.normal)) < 1e-7)) return null;
+        return ring;
+    }
+};
+
+const Rim = struct {
+    radius: f64,
+    centre: V,
+    normal: V,
+    opposite: u64,
+
+    fn concentric(self: Rim, other: Rim) bool {
+        return vec.distance(self.centre, other.centre) <= self.radius * 1e-7 and vec.length(vec.cross(self.normal, other.normal)) <= 1e-7;
+    }
+
+    fn correction(self: Rim, other: Rim, point: V) ?V {
+        if (!self.concentric(other)) return null;
+        const offset = vec.sub(point, self.centre);
+        const r = vec.length(offset);
+        // The partner must already lie on its own supporting circle.
+        if (!(@abs(r - other.radius) < other.radius * 1e-7 and @abs(r - self.radius) > self.radius * 1e-6 and
+            @min(self.radius, other.radius) * 1.5 >= @max(self.radius, other.radius))) return null;
+        return vec.add(self.centre, vec.scale(offset, self.radius / r));
+    }
 };
 
 fn find(file: *const IfcFile, a: A, shell: Entity) mapping.Error!Corrections {
@@ -121,7 +183,8 @@ fn find(file: *const IfcFile, a: A, shell: Entity) mapping.Error!Corrections {
     }
     var points: std.AutoHashMapUnmanaged(u64, u64) = .empty;
     try points.ensureTotalCapacity(a, corners.count());
-    var corrected: Corrections = .empty;
+    var corrected: Corrections = .{};
+    var radial_count: usize = 0;
     var vertices = corners.keyIterator();
     while (vertices.next()) |id| {
         const vertex = file.byId(id.*) orelse return invalid;
@@ -138,10 +201,25 @@ fn find(file: *const IfcFile, a: A, shell: Entity) mapping.Error!Corrections {
         const p = corners.get(other).?.intersection(file, file.byId(other).?);
         const q = corners.get(id.*).?.intersection(file, vertex);
         if (p != null and q != null) return invalid;
-        if (p) |v| try corrected.put(a, other, v);
-        if (q) |v| try corrected.put(a, id.*, v);
+        if (p) |v| try corrected.positions.put(a, other, v);
+        if (q) |v| try corrected.positions.put(a, id.*, v);
+        if (p == null and q == null) {
+            const a_rim = corners.get(other).?.rim(file, file.byId(other).?) orelse continue;
+            const b_rim = corners.get(id.*).?.rim(file, vertex) orelse continue;
+            const pt = mapping.strictCurvePoint(file, vertex.valueAt(0) orelse return invalid) catch return invalid;
+            if (a_rim.correction(b_rim, pt)) |v| {
+                try corrected.positions.put(a, other, v);
+            } else if (b_rim.correction(a_rim, pt)) |v| {
+                try corrected.positions.put(a, id.*, v);
+            } else continue;
+            radial_count += 1;
+        }
     }
-    if (corrected.count() == 0) return invalid;
+    if (corrected.positions.count() == 0) return invalid;
+    if (radial_count != 0) {
+        if (2 * radial_count != corners.count()) return invalid;
+        corrected.radial = true;
+    }
     return corrected;
 }
 
@@ -205,10 +283,36 @@ test "shared point recovery needs two perpendicular lines and a confirming circl
     defer arena.deinit();
     try std.testing.expectError(invalid, find(&file, arena.allocator(), file.byId(39).?));
     const candidates = try find(&file, arena.allocator(), file.byId(40).?);
-    try std.testing.expectEqual(1, candidates.count());
-    try std.testing.expectEqual(V{ 1, 0, 0 }, candidates.get(10).?);
-    try std.testing.expect(candidates.get(14) == null);
-    const conflicting = Corner{ .edges = .{ 23, 24, 26 } };
+    try std.testing.expectEqual(1, candidates.positions.count());
+    try std.testing.expectEqual(V{ 1, 0, 0 }, candidates.positions.get(10).?);
+    try std.testing.expect(candidates.positions.get(14) == null);
+    const conflicting = Corner{ .edges = .{ 23, 24, 26, 0 } };
     try std.testing.expect(conflicting.intersection(&file, file.byId(10).?) == null);
     try std.testing.expectError(invalid, recover(&file, a, file.byId(41).?, .identity(), null));
+}
+
+test "concentric shells recover a missing radius only with matching arcs and an anchored partner" {
+    const src = @import("../testing/step_fixture.zig").document("IFC4", &.{
+        @embedFile("../testing/advanced_annulus.ifc.txt"),
+    });
+    const a = std.testing.allocator;
+    var file = try @import("../parser/parser.zig").parseBytes(a, src, "annulus.ifc");
+    defer file.deinit();
+    const item = file.byId(109).?;
+    try std.testing.expectError(invalid, @import("advanced_brep.zig").collect(&file, a, item, .identity(), null));
+    const solid = try recover(&file, a, item, .identity(), .{ .chord_error = 0.001, .max_angle = 0.03, .max_segments = 4096 });
+    defer a.free(solid.verts);
+    defer a.free(solid.tris);
+    var volume: f64 = 0;
+    for (solid.tris) |tri| volume += vec.dot(solid.verts[tri[0]], vec.cross(solid.verts[tri[1]], solid.verts[tri[2]])) / 6;
+    // Height 7, radius 4 and bore radius 3.
+    try std.testing.expectApproxEqAbs(@as(f64, 49 * std.math.pi), volume, 0.03);
+    try std.testing.expectEqual(2 * solid.verts.len, solid.tris.len);
+
+    const outer = Rim{ .radius = 4, .centre = @splat(0), .normal = .{ 0, 0, 1 }, .opposite = 5 };
+    var inner = outer;
+    inner.radius = 3;
+    try std.testing.expect(inner.correction(outer, .{ 3.5, 0, 0 }) == null);
+    inner.centre[0] = 0.01;
+    try std.testing.expect(inner.correction(outer, .{ 4, 0, 0 }) == null);
 }

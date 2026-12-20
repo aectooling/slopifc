@@ -26,6 +26,7 @@ pub const Context = struct {
     file: *const IfcFile,
     alloc: A,
     quality: ?curve_quality.Resolved,
+    planar_precision: f64 = 0,
     corrections: ?*const @import("advanced_intersection.zig").Corrections = null,
     verts: std.ArrayListUnmanaged(V) = .empty,
     tris: std.ArrayListUnmanaged([3]u32) = .empty,
@@ -40,7 +41,7 @@ pub const Context = struct {
         const p = mapping.strictCurvePoint(ctx.file, point.valueAt(0) orelse return malformed) catch return malformed;
         if (ctx.verts.items.len >= max_samples) return error.GeometryTooLarge;
         slot.value_ptr.* = @intCast(ctx.verts.items.len);
-        const resolved = if (ctx.corrections) |map| map.get(id) orelse p else p;
+        const resolved = if (ctx.corrections) |map| map.positions.get(id) orelse p else p;
         try ctx.verts.append(ctx.alloc, resolved);
         return slot.value_ptr.*;
     }
@@ -60,7 +61,7 @@ pub const Context = struct {
         const end = try ctx.vertex(end_id);
         const curve = ctx.file.refAt(e, 2) orelse return malformed;
         const first = ctx.verts.items.len;
-        const corrected = if (ctx.corrections) |map| map.contains(start_id) or map.contains(end_id) else false;
+        const corrected = if (ctx.corrections) |map| map.positions.contains(start_id) or map.positions.contains(end_id) else false;
         try ctx.sampleEdge(curve, ctx.verts.items[start], ctx.verts.items[end], try flag(e, 3), start == end, if (corrected) e else null);
         if (ctx.verts.items.len > max_samples) return error.GeometryTooLarge;
         slot.value_ptr.* = .{ .start = start, .end = end, .first = @intCast(first), .count = @intCast(ctx.verts.items.len - first) };
@@ -88,17 +89,38 @@ pub const Context = struct {
         }
         if (curve.isType("IFCLINE")) {
             // The topological vertices bound an infinite straight line.
-            const origin = mapping.strictCurvePoint(ctx.file, curve.valueAt(0) orelse return malformed) catch return malformed;
+            var origin = mapping.strictCurvePoint(ctx.file, curve.valueAt(0) orelse return malformed) catch return malformed;
+            // When a generator uses the exact same point as an aliased
+            // rim vertex, its origin must follow that vertex. Its direction
+            // still has to agree with the corrected endpoints.
+            if (corrected_edge) |e| {
+                if (ctx.corrections.?.radial) {
+                    const p = curve.refIdAt(0) orelse return malformed;
+                    const a = ctx.file.refAt(e, 0) orelse return malformed;
+                    const b = ctx.file.refAt(e, 1) orelse return malformed;
+                    if (p == a.refIdAt(0)) origin = start else if (p == b.refIdAt(0)) origin = end;
+                }
+            }
             const tangent = ctx.file.refAt(curve, 1) orelse return malformed;
             if (!tangent.isType("IFCVECTOR") or !(try number(tangent, 1) > 0)) return malformed;
             const u = mapping.strictPlacementDirection(ctx.file, tangent, 0, 3, @splat(0)) orelse return malformed;
             const delta = vec.sub(end, start);
             const along = vec.dot(delta, u);
             if (!std.math.isFinite(along) or along == 0 or (along > 0) != forward) return malformed;
-            const tol = 1e-7 * @max(1, vec.length(delta));
+            const length = vec.length(delta);
+            const tol = 1e-7 * @max(1, length);
+            if (ctx.planar_precision > 0) {
+                // Keep the topological endpoints. Both must lie on the
+                // supporting line within the selected representation budget.
+                if (!(ctx.planar_precision <= length * 0.01 and
+                    vec.length(vec.cross(vec.sub(start, origin), u)) <= ctx.planar_precision and
+                    vec.length(vec.cross(vec.sub(end, origin), u)) <= ctx.planar_precision)) return malformed;
+                return;
+            }
             if (!(vec.length(vec.cross(delta, u)) <= tol and vec.length(vec.cross(vec.sub(start, origin), u)) <= tol)) return malformed;
             return;
         }
+        if (ctx.planar_precision > 0) return malformed;
         if (curve.isType("IFCBSPLINECURVEWITHKNOTS")) {
             if (curve.id != original.id) return error.UnsupportedEntity;
             return @import("advanced_curved.zig").sample(ctx, curve, start, end, forward);
@@ -226,6 +248,7 @@ pub const Context = struct {
         const surface = ctx.file.refAt(f, 1) orelse return malformed;
         const sense = try flag(f, 2);
         const planar = surface.isType("IFCPLANE");
+        if (ctx.planar_precision > 0 and !planar) return malformed;
         const cylinder = surface.isType("IFCCYLINDRICALSURFACE");
         const loops = try ctx.alloc.alloc([]const u32, bounds.len);
         var outer: ?usize = null;
@@ -295,7 +318,8 @@ fn plane(ctx: *Context, surface: Entity, sense: bool, loops: []const []const u32
             p.* = ctx.verts.items[id];
             if (loops.len > 1) max_abs = @max(max_abs, @abs(p.*[0]), @abs(p.*[1]), @abs(p.*[2]));
             const d = vec.sub(p.*, origin);
-            if (!(@abs(vec.dot(d, n)) <= 1e-7 * @max(1, vec.length(d)))) return malformed;
+            const tolerance = if (ctx.planar_precision > 0) ctx.planar_precision else 1e-7 * @max(1, vec.length(d));
+            if (!(@abs(vec.dot(d, n)) <= tolerance)) return malformed;
         }
         rings[i] = points;
         const signed_area = vec.dot(vec.newellNormal(points), n);
@@ -388,6 +412,17 @@ pub fn collect(file: *const IfcFile, alloc: A, item: Entity, transform: mapping.
 }
 
 pub fn collectCorrected(file: *const IfcFile, alloc: A, item: Entity, transform: mapping.Mat4, quality: ?curve_quality.Resolved, corrections: ?*const @import("advanced_intersection.zig").Corrections) Error!?tax.Faceted {
+    return collectImpl(file, alloc, item, transform, quality, corrections, 0);
+}
+
+/// Occurrence-specific retry. The caller reserves half the precision for
+/// rounding. Never change vertices, relax trim selectors or admit curved edges.
+pub fn collectPlanar(file: *const IfcFile, alloc: A, item: Entity, transform: mapping.Mat4, precision: f64) Error!?tax.Faceted {
+    if (!(precision > 0 and std.math.isFinite(precision)) or !transform.isRigid()) return malformed;
+    return collectImpl(file, alloc, item, transform, null, null, precision);
+}
+
+fn collectImpl(file: *const IfcFile, alloc: A, item: Entity, transform: mapping.Mat4, quality: ?curve_quality.Resolved, corrections: ?*const @import("advanced_intersection.zig").Corrections, planar_precision: f64) Error!?tax.Faceted {
     if (!item.isType("IFCADVANCEDBREP")) return null;
     const shell = file.refAt(item, 0) orelse return malformed;
     if (!shell.isType("IFCCLOSEDSHELL")) return malformed;
@@ -396,7 +431,7 @@ pub fn collectCorrected(file: *const IfcFile, alloc: A, item: Entity, transform:
     if (faces.len > max_samples) return error.GeometryTooLarge;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
-    var ctx = Context{ .file = file, .alloc = arena.allocator(), .quality = quality, .corrections = corrections };
+    var ctx = Context{ .file = file, .alloc = arena.allocator(), .quality = quality, .corrections = corrections, .planar_precision = planar_precision };
     // Estimate the common quadrilateral shell. Cap the initial allocation
     // so a malformed large list cannot force proportional scratch storage.
     const n: u32 = @intCast(@min(faces.len, 128));
