@@ -368,9 +368,10 @@ test "clipping treats an identity-derived section like its parent" {
     try std.testing.expectApproxEqRel(5 * (2 - 4 * l_corner * 0.04), volumes[0], 5e-3);
 }
 
-/// Volume of every instance in the serialized buffers, in model units.
-fn preparedVolume(storage: anytype, stride: usize) f64 {
-    var volume: f64 = 0;
+/// Every triangle in the serialized buffers, placed in model units.
+fn preparedTriangles(storage: anytype, stride: usize) ![][3][3]f64 {
+    var result: std.ArrayList([3][3]f64) = .empty;
+    errdefer result.deinit(a);
     for (storage.instance_geometry_indices, 0..) |g, instance| {
         const m = storage.instance_matrices[16 * instance ..][0..16];
         const vertices = storage.vertex_chunks.spans[storage.geometry_vertex_chunk_indices[g]].ptr;
@@ -380,15 +381,30 @@ fn preparedVolume(storage: anytype, stride: usize) f64 {
         var i = storage.geometry_index_offsets[g];
         const end = i + storage.geometry_index_counts[g];
         while (i < end) : (i += 3) {
-            var p: [3][3]f64 = undefined;
-            for (&p, triangles[i..][0..3]) |*q, index| {
+            const t = try result.addOne(a);
+            for (t, triangles[i..][0..3]) |*q, index| {
                 const v = values[stride * index ..][0..3];
                 for (q, 0..) |*x, row| x.* = @as(f64, m[row]) * v[0] + @as(f64, m[4 + row]) * v[1] + @as(f64, m[8 + row]) * v[2] + m[12 + row];
             }
-            volume += vec.dot(p[0], vec.cross(p[1], p[2])) / 6;
         }
     }
+    return result.toOwnedSlice(a);
+}
+
+fn trianglesVolume(triangles: []const [3][3]f64) f64 {
+    var volume: f64 = 0;
+    for (triangles) |t| volume += vec.dot(t[0], vec.cross(t[1], t[2])) / 6;
     return volume;
+}
+
+/// Prepare one product the way every binding does. The caller frees the triangles.
+fn prepare(comptime text: []const u8, report: *diag.Report) ![][3][3]f64 {
+    var file = try parser.parseBytes(a, text, "prepared.ifc");
+    defer file.deinit();
+    var result = try native.buildSelectedReportedQuality(a, &file, scope, null, null, report, .{ .chord_error_metres = 5e-4 });
+    defer result.render_storage.deinit(a);
+    try std.testing.expectEqual(1, result.render.instance_count);
+    return preparedTriangles(result.render_storage, result.render.vertex_stride);
 }
 
 test "prepared geometry measures mapped voids that are conics or derived" {
@@ -416,12 +432,112 @@ test "prepared geometry measures mapped voids that are conics or derived" {
         try std.testing.expectEqual(case[2], geom.mappedVoidedSelection(&file, file.byId(102).?, file.byId(27).?, false) != null);
         inline for (.{ diag.Mode.best_effort, diag.Mode.strict }) |mode| {
             var report: diag.Report = .{ .mode = mode };
-            var result = try native.buildSelectedReportedQuality(a, &file, scope, null, null, &report, .{ .chord_error_metres = 5e-4 });
-            defer result.render_storage.deinit(a);
-            try std.testing.expectEqual(1, result.render.instance_count);
+            const triangles = try prepare(product("IFC4", case[0] ++ mapped, "#31"), &report);
+            defer a.free(triangles);
             try std.testing.expectEqual(1, report.counts.emitted_items);
             try std.testing.expectEqual(0, report.observed_count);
-            try std.testing.expectApproxEqRel(case[1], preparedVolume(result.render_storage, result.render.vertex_stride), 3e-3);
+            try std.testing.expectApproxEqRel(case[1], trianglesVolume(triangles), 3e-3);
         }
+    }
+}
+
+test "strict preparation rejects voided profiles that are not closed areas, mapped or not" {
+    const outer = "#20=IFCCARTESIANPOINTLIST2D(((-1.,-1.),(1.,-1.),(1.,1.),(-1.,1.),(-1.,-1.)),$);\n#23=IFCINDEXEDPOLYCURVE(#20,$,$);\n";
+    const open_outer = "#20=IFCCARTESIANPOINTLIST2D(((-1.,-1.),(1.,-1.),(1.,1.),(-1.,1.)),$);\n#23=IFCINDEXEDPOLYCURVE(#20,$,$);\n";
+    const ring = "#21=IFCCARTESIANPOINTLIST2D(((-0.5,0.2),(0.5,0.2),(0.5,0.6),(-0.5,0.6),(-0.5,0.2)),$);\n#24=IFCINDEXEDPOLYCURVE(#21,$,$);\n";
+    const three = "#21=IFCCARTESIANPOINTLIST2D(((-0.5,0.2),(0.5,0.2),(0.5,0.6)),$);\n#24=IFCINDEXEDPOLYCURVE(#21,$,$);\n";
+    const four = "#21=IFCCARTESIANPOINTLIST2D(((-0.5,0.2),(0.5,0.2),(0.5,0.6),(-0.5,0.6)),$);\n#24=IFCINDEXEDPOLYCURVE(#21,$,$);\n";
+    const polyline = "#31=IFCCARTESIANPOINT((-0.5,0.2));\n#32=IFCCARTESIANPOINT((0.5,0.2));\n#33=IFCCARTESIANPOINT((0.5,0.6));\n#24=IFCPOLYLINE((#31,#32,#33));\n";
+    const area = "#25=IFCARBITRARYPROFILEDEFWITHVOIDS(.AREA.,$,#23,(#24));\n";
+    const curve = "#25=IFCARBITRARYPROFILEDEFWITHVOIDS(.CURVE.,$,#23,(#24));\n";
+    const derived = "#26=IFCDERIVEDPROFILEDEF(.AREA.,$,#25,#13,$);\n#27=IFCEXTRUDEDAREASOLID(#26,$,#1,3.);\n";
+    const solid = "#27=IFCEXTRUDEDAREASOLID(#25,$,#1,3.);\n";
+    const map = "#28=IFCSHAPEREPRESENTATION(#8,'Body','SweptSolid',(#27));\n#29=IFCREPRESENTATIONMAP(#3,#28);\n#30=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#2,1.,$);\n#36=IFCMAPPEDITEM(#29,#30);";
+    const Case = struct { []const u8, ?diag.Detail };
+    @setEvalBranchQuota(20000);
+    inline for ([_]Case{
+        .{ outer ++ ring ++ area, null },
+        .{ outer ++ ring ++ curve, .invalid_attribute },
+        .{ outer ++ three ++ area, .invalid_composite_closure },
+        .{ outer ++ four ++ area, .invalid_composite_closure },
+        .{ outer ++ polyline ++ area, .invalid_composite_closure },
+        .{ open_outer ++ ring ++ area, .invalid_composite_closure },
+    }) |case| inline for (.{ solid, derived }) |sweep| inline for (.{ "#27", "#36" }) |item| {
+        errdefer std.debug.print("{s} of {s}{s}\n", .{ item, case[0], sweep });
+        const text = comptime product("IFC4", case[0] ++ sweep ++ map, item);
+        var records: [8]diag.Record = undefined;
+        var report: diag.Report = .{ .mode = .strict, .records = &records };
+        if (case[1]) |detail| {
+            try std.testing.expectError(error.IncompleteGeometry, prepare(text, &report));
+            try std.testing.expect(for (report.records[0..report.stored_count]) |record| {
+                if (record.reason == .invalid_geometry and record.detail == detail) break true;
+            } else false);
+        } else {
+            const triangles = try prepare(text, &report);
+            defer a.free(triangles);
+            try std.testing.expectEqual(1, report.counts.emitted_items);
+            try std.testing.expectEqual(0, report.observed_count);
+            try std.testing.expectApproxEqRel(3 * 3.6, trianglesVolume(triangles), 1e-6);
+        }
+    };
+}
+
+test "sectioned solids pair voids by position and reject paths that meet" {
+    const path = "#20=IFCCARTESIANPOINT((0.,4.,0.));\n#21=IFCPOLYLINE((#2,#20));\n#22=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(0.),$,$,$,#21);\n#23=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(4.),$,$,$,#21);\n" ++
+        "#24=IFCAXIS2PLACEMENTLINEAR(#22,$,$);\n#25=IFCAXIS2PLACEMENTLINEAR(#23,$,$);\n" ++
+        "#26=IFCCARTESIANPOINTLIST2D(((-1.,-1.),(1.,-1.),(1.,1.),(-1.,1.)),$);\n#27=IFCINDEXEDPOLYCURVE(#26,(IFCLINEINDEX((1,2,3,4,1))),$);\n";
+    const left = "#30=IFCCARTESIANPOINT((-0.5,0.));\n#31=IFCAXIS2PLACEMENT2D(#30,$);\n#32=IFCCIRCLE(#31,0.3);\n";
+    const right = "#33=IFCCARTESIANPOINT((0.5,0.));\n#34=IFCAXIS2PLACEMENT2D(#33,$);\n#35=IFCCIRCLE(#34,0.2);\n";
+    // The other section's holes are rewritten, so nothing but position links them.
+    const again = "#40=IFCCARTESIANPOINT((-0.5,0.));\n#41=IFCAXIS2PLACEMENT2D(#40,$);\n#42=IFCCIRCLE(#41,0.3);\n#43=IFCCARTESIANPOINT((0.5,0.));\n#44=IFCAXIS2PLACEMENT2D(#43,$);\n#45=IFCCIRCLE(#44,0.2);\n";
+    const first = "#50=IFCARBITRARYPROFILEDEFWITHVOIDS(.AREA.,$,#27,(#32,#35));\n";
+    const solid = "#52=IFCSECTIONEDSOLIDHORIZONTAL(#21,(#50,#51),(#24,#25));";
+    inline for (.{ "(#42,#45)", "(#45,#42)" }) |voids| {
+        const text = comptime product("IFC4X3_ADD2", path ++ left ++ right ++ again ++ first ++ "#51=IFCARBITRARYPROFILEDEFWITHVOIDS(.AREA.,$,#27," ++ voids ++ ");\n" ++ solid, "#52");
+        var report: diag.Report = .{ .mode = .strict };
+        const triangles = try prepare(text, &report);
+        defer a.free(triangles);
+        try std.testing.expectEqual(1, report.counts.emitted_items);
+        try std.testing.expectEqual(0, report.observed_count);
+        try std.testing.expectApproxEqRel(4 * (4 - pi * 0.13), trianglesVolume(triangles), 1e-3);
+        var low: [3]f64 = @splat(std.math.inf(f64));
+        var high: [3]f64 = @splat(-std.math.inf(f64));
+        for (triangles) |t| {
+            for (t) |v| for (v, &low, &high) |x, *l, *h| {
+                l.* = @min(l.*, x);
+                h.* = @max(h.*, x);
+            };
+            // The sides of a hole never leave its own radius.
+            if (t[0][1] == t[1][1] and t[1][1] == t[2][1]) continue;
+            if (@abs(t[0][0]) > 0.9 or @abs(t[0][2]) > 0.9) continue;
+            const x = @as(f64, if (t[0][0] < 0) -0.5 else 0.5);
+            const radius = std.math.hypot(t[0][0] - x, t[0][2]);
+            for (t) |v| try std.testing.expectApproxEqAbs(radius, std.math.hypot(v[0] - x, v[2]), 1e-6);
+        }
+        try std.testing.expectEqual([3]f64{ -1, 0, -1 }, low);
+        try std.testing.expectEqual([3]f64{ 1, 4, 1 }, high);
+    }
+
+    // Refused although both sections are sound.
+    const square = "IFCINDEXEDPOLYCURVE(#28,(IFCLINEINDEX((";
+    const bent = "#28=IFCCARTESIANPOINTLIST2D(((-1.,-1.),(1.,-1.),(1.,1.),(0.5,1.),(0.5,-0.5),(-0.5,-0.5),(-0.5,1.),(-1.,1.),(-0.8,0.),(-0.7,0.),(-0.7,0.1),(-0.8,0.1),(0.7,0.),(0.8,0.),(0.8,0.1),(0.7,0.1)),$);\n" ++
+        "#29=" ++ square ++ "1,2,3,4,5,6,7,8,1))),$);\n#36=" ++ square ++ "9,10,11,12,9))),$);\n#37=" ++ square ++ "13,14,15,16,13))),$);\n" ++
+        "#50=IFCARBITRARYPROFILEDEFWITHVOIDS(.AREA.,$,#29,(#36));\n#51=IFCARBITRARYPROFILEDEFWITHVOIDS(.AREA.,$,#29,(#37));\n";
+    inline for (.{
+        // A quarter turn: either hole could continue as either.
+        left ++ right ++ "#40=IFCCARTESIANPOINT((0.,-0.5));\n#41=IFCAXIS2PLACEMENT2D(#40,$);\n#42=IFCCIRCLE(#41,0.2);\n#43=IFCCARTESIANPOINT((0.,0.5));\n#44=IFCAXIS2PLACEMENT2D(#43,$);\n#45=IFCCIRCLE(#44,0.2);\n" ++
+            first ++ "#51=IFCARBITRARYPROFILEDEFWITHVOIDS(.AREA.,$,#27,(#42,#45));\n",
+        // A little less than that: one best pairing, but the holes meet halfway.
+        "#30=IFCCARTESIANPOINT((-0.25,0.));\n#31=IFCAXIS2PLACEMENT2D(#30,$);\n#32=IFCCIRCLE(#31,0.2);\n#33=IFCCARTESIANPOINT((0.25,0.));\n#34=IFCAXIS2PLACEMENT2D(#33,$);\n#35=IFCCIRCLE(#34,0.2);\n" ++
+            "#40=IFCCARTESIANPOINT((-0.05,-0.245));\n#41=IFCAXIS2PLACEMENT2D(#40,$);\n#42=IFCCIRCLE(#41,0.2);\n#43=IFCCARTESIANPOINT((0.05,0.245));\n#44=IFCAXIS2PLACEMENT2D(#43,$);\n#45=IFCCIRCLE(#44,0.2);\n" ++
+            first ++ "#51=IFCARBITRARYPROFILEDEFWITHVOIDS(.AREA.,$,#27,(#42,#45));\n",
+        // One leg of a U to the other: outside the outline on the way.
+        bent,
+    }) |profiles| {
+        errdefer std.debug.print("{s}\n", .{profiles});
+        const text = comptime product("IFC4X3_ADD2", path ++ profiles ++ solid, "#52");
+        var report: diag.Report = .{ .mode = .strict };
+        try std.testing.expectError(error.IncompleteGeometry, prepare(text, &report));
+        try std.testing.expectEqual(1, report.counts.unsupported_items);
     }
 }

@@ -106,6 +106,68 @@ fn triangulate(a: A, points: []V, rings: []const []P, normal: V) ![][3]u32 {
     return mesh.triangulateWithHoles(a, outer, voids, normal, null) catch |err| if (err == error.MeshTooLarge) error.UnsupportedEntity else err;
 }
 
+/// Whether two sections that are sound themselves touch or cross in between,
+/// where each point moves along a straight line. Rings that start apart first
+/// meet when a point lands on an edge.
+fn collides(a: A, from: []const P, to: []const P, following: []const u32) !bool {
+    const shift = P{ to[0][0] - from[0][0], to[0][1] - from[0][1] };
+    for (from, to) |p, q| {
+        if (q[0] - p[0] != shift[0] or q[1] - p[1] != shift[1]) break;
+    } else return false;
+    // Bounds of everything each edge sweeps over.
+    const swept = try a.alloc([2]P, from.len);
+    defer a.free(swept);
+    for (swept, following, 0..) |*box, k, i| for (0..2) |d| {
+        box[0][d] = @min(from[i][d], to[i][d], from[k][d], to[k][d]);
+        box[1][d] = @max(from[i][d], to[i][d], from[k][d], to[k][d]);
+    };
+    for (from, to, 0..) |p, q, i| {
+        const low = P{ @min(p[0], q[0]), @min(p[1], q[1]) };
+        const high = P{ @max(p[0], q[0]), @max(p[1], q[1]) };
+        for (swept, following, 0..) |box, k, j| {
+            if (low[0] > box[1][0] or high[0] < box[0][0] or low[1] > box[1][1] or high[1] < box[0][1]) continue;
+            if (i != j and i != k and lands(.{ p, q }, .{ from[j], to[j] }, .{ from[k], to[k] })) return true;
+        }
+    }
+    return false;
+}
+
+/// Whether moving point `p` lies on the moving edge from `u` to `v` at any time.
+fn lands(p: [2]P, u: [2]P, v: [2]P) bool {
+    const Linear = struct {
+        at: P,
+        rate: P,
+        fn between(s: [2]P, e: [2]P) @This() {
+            const start = P{ e[0][0] - s[0][0], e[0][1] - s[0][1] };
+            return .{ .at = start, .rate = .{ e[1][0] - s[1][0] - start[0], e[1][1] - s[1][1] - start[1] } };
+        }
+        fn position(self: @This(), t: f64) P {
+            return .{ self.at[0] + t * self.rate[0], self.at[1] + t * self.rate[1] };
+        }
+    };
+    const edge = Linear.between(u, v);
+    const arm = Linear.between(u, p);
+    // They are in line at the roots of cross(edge, arm), a quadratic in time.
+    const c0 = cross(edge.at, arm.at);
+    const c1 = cross(edge.at, arm.rate) + cross(edge.rate, arm.at);
+    const c2 = cross(edge.rate, arm.rate);
+    const square = c1 * c1 - 4 * c2 * c0;
+    if (square < 0) return false;
+    const half = -0.5 * (c1 + std.math.copysign(@sqrt(square), c1));
+    for ([_]f64{ half / c2, c0 / half }) |t| {
+        if (!(t >= 0 and t <= 1)) continue;
+        const e = edge.position(t);
+        const w = arm.position(t);
+        const along = e[0] * w[0] + e[1] * w[1];
+        if (along >= 0 and along <= vec.length2(e) * vec.length2(e)) return true;
+    }
+    return false;
+}
+
+fn cross(p: P, q: P) f64 {
+    return p[0] * q[1] - p[1] * q[0];
+}
+
 const Loft = struct {
     file: *const parser.IfcFile,
     a: A,
@@ -235,13 +297,12 @@ pub noinline fn build(file: *const parser.IfcFile, a: A, item: Entity, quality: 
     if (profiles.len > 256) return error.GeometryTooLarge;
     const areas = try a.alloc(Entity, profiles.len);
     for (areas, profiles) |*area, ref| area.* = file.byId(ref.value.asRef() orelse return error.MalformedGeometry) orelse return error.MalformedGeometry;
-    const sections = try mapping.loftRings(file, a, areas, quality);
+    // A finely sampled section loses this item, not the whole model.
+    const sections = try mapping.loftRings(file, a, areas, quality, max_vertices / profiles.len);
     // The next point of the same ring, for every point of a section.
     var following: std.ArrayListUnmanaged(u32) = .empty;
     for (sections[0]) |ring| {
         const base = following.items.len;
-        // A finely sampled section loses this item, not the whole model.
-        if (ring.len > max_vertices / profiles.len - base) return error.UnsupportedEntity;
         for (try following.addManyAsSlice(a, ring.len), 1..) |*next, j| next.* = @intCast(base + j % ring.len);
     }
     const n = following.items.len;
@@ -284,6 +345,7 @@ pub noinline fn build(file: *const parser.IfcFile, a: A, item: Entity, quality: 
                     warp = @max(warp, 2 * @abs(turn) / vec.length2(mean));
                 }
             }
+            if (try collides(a, prev.points, current.points, following.items)) return error.UnsupportedEntity;
             const count = edges.items.len;
             // A centre fan on a bilinear patch limits normal error to
             // 1/16 of the mixed coefficient. Parallel profiles skip this.
@@ -467,6 +529,42 @@ test "section sweep takes rolled, conic, mirrored, changing and voided profiles"
     for ([_]u64{ 33, 34, 35, 36 }) |id| try std.testing.expectEqual(2 * chords, (try build(&file, a, file.byId(id).?, quality)).verts.len);
     // A tube sampled finer than 256 points in all is still one item's work.
     try std.testing.expect((try build(&file, a, file.byId(41).?, .{ .chord_error = 1e-4, .max_angle = 0.1, .max_segments = 4096 })).verts.len > 512);
+}
+
+fn repeated(comptime text: []const u8, comptime count: usize) []const u8 {
+    comptime var result: []const u8 = text;
+    inline for (1..count) |_| result = result ++ "," ++ text;
+    return result;
+}
+
+test "a finely sampled section stops the loft before the others are sampled" {
+    const fixture = @import("../testing/step_fixture.zig");
+    const text = fixture.document("IFC4X3_ADD2", &.{
+        "#1=IFCCARTESIANPOINT((0.,0.,0.));",
+        "#2=IFCCARTESIANPOINT((0.,4.,0.));",
+        "#3=IFCPOLYLINE((#1,#2));",
+        "#4=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(0.),$,$,$,#3);",
+        "#5=IFCAXIS2PLACEMENTLINEAR(#4,$,$);",
+        "#6=IFCELLIPSEPROFILEDEF(.AREA.,$,$,2.,1.);",
+        "#7=IFCELLIPSEPROFILEDEF(.AREA.,$,$,2.,1.);",
+        "#8=IFCSECTIONEDSOLIDHORIZONTAL(#3,(" ++ repeated("#6,#6", 128) ++ "),(" ++ repeated("#5,#5", 128) ++ "));",
+        "#9=IFCSECTIONEDSOLIDHORIZONTAL(#3,(" ++ repeated("#6,#7", 128) ++ "),(" ++ repeated("#5,#5", 128) ++ "));",
+    });
+    var file = try parser.parseBytes(std.testing.allocator, text, "fine.ifc");
+    defer file.deinit();
+    const memory = try std.testing.allocator.alloc(u8, 2 << 20);
+    defer std.testing.allocator.free(memory);
+    const quality = Quality{ .chord_error = 1e-6, .max_angle = 0.1, .max_segments = 4096 };
+    for ([_]u64{ 8, 9 }) |id| {
+        var fixed = std.heap.FixedBufferAllocator.init(memory);
+        try std.testing.expectError(error.UnsupportedEntity, build(&file, fixed.allocator(), file.byId(id).?, quality));
+        // Counting 256 sections holds no more than one of them at a time.
+        fixed.reset();
+        var sections: [256]Entity = undefined;
+        for (&sections, file.byId(id).?.listAt(1).?) |*section, ref| section.* = file.byId(ref.value.asRef().?).?;
+        const coarse = Quality{ .chord_error = 2.5e-4, .max_angle = 0.1, .max_segments = 4096 };
+        try std.testing.expectEqual(256, (try mapping.loftRings(&file, fixed.allocator(), &sections, coarse, 256)).len);
+    }
 }
 
 test "changing crossfall preserves a thin section's volume and refines its warped faces" {

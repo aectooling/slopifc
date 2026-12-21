@@ -44,6 +44,9 @@ Things that work today, and things that don't, listed by feature area.
 - **Horizontal sectioned solids**. `IfcSectionedSolidHorizontal` supports
   straight lines and selected composite and gradient curves. All
   sections must have the same number of voids and matching corners and arcs.
+  Voids continue by position, not by their order in the file; sections with
+  two equally good pairings are refused, as are loops that would meet between
+  two sections.
   Explicit section axes and section offsets are outside this subset.
 - **Advanced boundary representations**. Supported closed `IfcAdvancedBrep`
   shells reuse samples on shared edges. Faces may be planar, cylindrical
@@ -88,7 +91,9 @@ Things that work today, and things that don't, listed by feature area.
   accept trimmed lines and conic arcs.
   Every sweep reads its profile through `mapping.zig`; derived profiles
   transform the loops of their parent, and voids stay open in extrusions,
-  revolutions, tapers and sectioned solids. The sections of one loft share
+  revolutions, tapers and sectioned solids. The mapper reports a profile that
+  is not an area and authored points of a voided profile that do not close,
+  whichever route draws it. The sections of one loft share
   their chord counts, so curved sections can change size.
   `profile_sections.zig` outlines I-, L- and T-sections and rounded
   rectangles, and the curve quality controls the sampling of their arcs.

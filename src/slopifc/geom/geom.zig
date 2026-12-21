@@ -71,6 +71,7 @@ test {
     _ = @import("profile_test.zig");
     _ = @import("profile_sections.zig");
     _ = @import("sectioned_solid.zig");
+    _ = @import("void_match.zig");
 }
 
 /// Build + tessellate the extrude node a product mapper returned. Null when the

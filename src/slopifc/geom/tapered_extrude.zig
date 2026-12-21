@@ -32,11 +32,10 @@ pub noinline fn build(file: *const File, arena: std.mem.Allocator, item: Entity,
     const sweep = vec.scale(dir, depth);
     if (!mapping.derivesProfile(file, start, end) and (!context.profiles.parameterized(start) or !end.isType(start.type_name)))
         return error.UnsupportedEntity;
-    const ends = try mapping.loftRings(file, arena, &.{ start, end }, quality);
+    const ends = try mapping.loftRings(file, arena, &.{ start, end }, quality, std.math.maxInt(u32) / 2);
     const a = ends[0];
     var count: usize = 0;
-    for (a) |r| count = std.math.add(usize, count, r.len) catch return error.GeometryTooLarge;
-    if (count > std.math.maxInt(u32) / 2) return error.GeometryTooLarge;
+    for (a) |r| count += r.len;
     try context.quality_options.checkPointCount(count * 2, tax.Point3);
     const verts = try arena.alloc(tax.Point3, 2 * count);
     // Each cap with h holes has n + 2h - 2 triangles, the sides have 2n.

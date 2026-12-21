@@ -27,17 +27,12 @@ pub const Plan = struct {
     alloc: std.mem.Allocator,
     counts: std.ArrayListUnmanaged(usize) = .empty,
     next: usize = 0,
-    /// A count grew after an earlier section had used it.
-    grown: bool = false,
 
     fn take(self: *Plan, needed: usize) error{OutOfMemory}!usize {
         if (self.next == self.counts.items.len) try self.counts.append(self.alloc, needed);
         const count = &self.counts.items[self.next];
         self.next += 1;
-        if (needed > count.*) {
-            count.* = needed;
-            self.grown = true;
-        }
+        count.* = @max(count.*, needed);
         return count.*;
     }
 };

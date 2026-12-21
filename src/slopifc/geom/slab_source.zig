@@ -57,9 +57,27 @@ pub fn straightClosedProfile(file: *const IfcFile, solid: Entity) bool {
 }
 
 /// Whether a witness can represent this extrusion: only authored points can be
-/// bound to their source, and only along a model axis.
+/// bound to their source, and only along a model axis. This says nothing about
+/// validity: the mapper reports a profile that is not a closed area.
 pub fn straightSweep(file: *const IfcFile, solid: Entity) bool {
-    return straightProfile(file, solid) and itemFrame(file, solid) != null and normalSweep(file, solid) != null;
+    return straightProfile(file, solid) and ringsClose(file, solid) and itemFrame(file, solid) != null and normalSweep(file, solid) != null;
+}
+
+/// The rings of a `straightProfile` end on their first point.
+fn ringsClose(file: *const IfcFile, solid: Entity) bool {
+    const profile = file.refAt(solid, 0) orelse return false;
+    if (!ringCloses(file, file.refAt(profile, 2) orelse return false)) return false;
+    if (profile.isType("IFCARBITRARYPROFILEDEFWITHVOIDS")) for (profile.listAt(3) orelse return false) |ref| {
+        if (!ringCloses(file, file.byId(ref.value.asRef() orelse return false) orelse return false)) return false;
+    };
+    return true;
+}
+
+fn ringCloses(file: *const IfcFile, curve: Entity) bool {
+    const n = curveCount(file, curve) orelse return false;
+    const first = rawPoint(file, curve, 0, null) orelse return false;
+    const last = rawPoint(file, curve, n - 1, null) orelse return false;
+    return frame.sameScalar(first[0], last[0]) and frame.sameScalar(first[1], last[1]);
 }
 
 fn itemFrame(file: *const IfcFile, solid: Entity) ?frame.Frame {
@@ -200,9 +218,7 @@ pub fn captureVoided(a: std.mem.Allocator, file: *const IfcFile, solid: Entity, 
     defer if (!committed) witness.deinit(a);
     var offset: usize = 0;
     for (curves[0..nr], 0..) |curve, ri| {
-        const first = rawPoint(file, curve, 0, null) orelse return null;
-        const closing = rawPoint(file, curve, lens[ri], null) orelse return null;
-        for (first, closing) |f, c| if (!frame.sameScalar(f, c)) return null;
+        if (!ringCloses(file, curve)) return null;
         const ring = if (ri == 0) mapped.outer_loop else mapped.inner_loops[ri - 1];
         if (ring.len != lens[ri]) return null;
         // Keep the original first/closing checks above. Only the following
