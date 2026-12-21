@@ -706,7 +706,7 @@ fn collectCurveLoop2D(file: *const IfcFile, alloc: std.mem.Allocator, curve: Ent
     } else if (curve.isType("IFCPOLYLINE")) {
         try polylinePoints2D(file, alloc, curve, out, issues, quality);
     } else if (curve.isType("IFCINDEXEDPOLYCURVE")) {
-        try indexedPolyCurvePoints2D(file, alloc, curve, out, issues, quality);
+        try indexedPolyCurvePoints2D(file, alloc, curve, out, issues, quality, open);
     } else if (isConic(curve)) {
         try conicPoints2D(file, alloc, curve, out, quality);
     } else {
@@ -718,10 +718,14 @@ fn isConic(curve: EntityInstance) bool {
     return curve.isType("IFCCIRCLE") or curve.isType("IFCELLIPSE");
 }
 
-/// Indexed polycurve -> ordered 2D points.
-fn indexedPolyCurvePoints2D(file: *const IfcFile, alloc: std.mem.Allocator, ipc: EntityInstance, out: *std.ArrayListUnmanaged(V2), issues: ?*diagnostics.Issues, quality: ?curve_quality.Resolved) Error!void {
+/// Indexed polycurve -> ordered 2D points. Sets `open` when a segment does not
+/// start where the one before it ends.
+fn indexedPolyCurvePoints2D(file: *const IfcFile, alloc: std.mem.Allocator, ipc: EntityInstance, out: *std.ArrayListUnmanaged(V2), issues: ?*diagnostics.Issues, quality: ?curve_quality.Resolved, open: ?*bool) Error!void {
     const cpl = file.refAt(ipc, 0) orelse return error.MalformedGeometry; // Points
     const coord_list = cpl.listAt(0) orelse return error.MalformedGeometry;
+    const segments = ipc.listAt(1);
+    // Without segments the curve runs through every point.
+    if (segments == null) if (quality) |q| try q.spendLines(coord_list.len);
     var pool: std.ArrayListUnmanaged(V2) = .empty;
     defer pool.deinit(alloc);
     for (coord_list) |pair| {
@@ -751,24 +755,33 @@ fn indexedPolyCurvePoints2D(file: *const IfcFile, alloc: std.mem.Allocator, ipc:
         return;
     }
 
-    if (ipc.listAt(1)) |segs| {
+    if (segments) |segs| {
+        var end: ?V2 = null;
         for (segs) |seg| {
             const seg_info = indexedPolyCurveSegment(seg) orelse {
                 diagnostics.noteDetail(issues, .dropped_profile, .unsupported_curve, ipc.id);
                 continue;
             };
-            if (seg_info.kind == .arc and seg_info.idxs.len >= 3) {
-                try appendIndexedArcSegment(alloc, pool.items, seg_info.idxs[0..3], out, issues, quality);
+            const arc = seg_info.kind == .arc and seg_info.idxs.len >= 3;
+            const idxs = if (arc) seg_info.idxs[0..3] else seg_info.idxs;
+            if (idxs.len != 0) {
+                const start = indexedPoint(pool.items, idxs[0]);
+                if (end) |p| if (start) |q| if (vec.distance2(p, q) >= 1e-7) if (open) |gap| {
+                    gap.* = true;
+                };
+                end = indexedPoint(pool.items, idxs[idxs.len - 1]);
+            }
+            if (arc) {
+                try appendIndexedArcSegment(alloc, pool.items, idxs, out, issues, quality);
             } else {
-                if (quality) |q| try q.spendLines(seg_info.idxs.len);
-                for (seg_info.idxs) |idx_arg| {
+                if (quality) |q| try q.spendLines(idxs.len);
+                for (idxs) |idx_arg| {
                     if (indexedPoint(pool.items, idx_arg)) |p| try appendPointDedup(alloc, out, p) else diagnostics.noteDetail(issues, .dropped_profile, .invalid_index, ipc.id);
                 }
             }
         }
     } else {
         // No segments -> polyline through every point in pool order.
-        if (quality) |q| try q.spendLines(pool.items.len);
         for (pool.items) |p| try out.append(alloc, p);
     }
 }
@@ -910,7 +923,7 @@ fn compositeCurveLoop2D(file: *const IfcFile, alloc: std.mem.Allocator, cc: Enti
 
         var tmp: std.ArrayListUnmanaged(V2) = .empty;
         defer tmp.deinit(alloc);
-        curveForwardPoints2D(file, alloc, curve, &tmp, issues, quality) catch |err| switch (err) {
+        curveForwardPoints2D(file, alloc, curve, &tmp, issues, quality, open) catch |err| switch (err) {
             error.OutOfMemory, error.GeometryTooLarge, error.MalformedGeometry => return err,
             else => {
                 diagnostics.noteDetail(issues, .dropped_profile, .unsupported_curve, curve.id);
@@ -934,7 +947,7 @@ fn compositeCurveLoop2D(file: *const IfcFile, alloc: std.mem.Allocator, cc: Enti
     }
 }
 
-fn curveForwardPoints2D(file: *const IfcFile, alloc: std.mem.Allocator, curve: EntityInstance, out: *std.ArrayListUnmanaged(V2), issues: ?*diagnostics.Issues, quality: ?curve_quality.Resolved) Error!void {
+fn curveForwardPoints2D(file: *const IfcFile, alloc: std.mem.Allocator, curve: EntityInstance, out: *std.ArrayListUnmanaged(V2), issues: ?*diagnostics.Issues, quality: ?curve_quality.Resolved, open: ?*bool) Error!void {
     if (curve.isType("IFCPOLYLINE")) {
         try polylinePoints2D(file, alloc, curve, out, issues, quality);
     } else if (curve.isType("IFCTRIMMEDCURVE")) {
@@ -946,7 +959,7 @@ fn curveForwardPoints2D(file: *const IfcFile, alloc: std.mem.Allocator, curve: E
             try arcForwardPoints2D(file, alloc, curve, out, issues, quality);
         } else return error.UnsupportedEntity;
     } else if (curve.isType("IFCINDEXEDPOLYCURVE")) {
-        try indexedPolyCurvePoints2D(file, alloc, curve, out, issues, quality);
+        try indexedPolyCurvePoints2D(file, alloc, curve, out, issues, quality, open);
     } else {
         return error.UnsupportedEntity;
     }

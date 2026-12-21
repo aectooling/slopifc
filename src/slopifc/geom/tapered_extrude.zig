@@ -69,6 +69,8 @@ pub noinline fn build(file: *const File, arena: std.mem.Allocator, item: Entity,
                     const d = lo + base;
                     const below = vec.sub(verts[hi], verts[lo]);
                     const above = vec.sub(verts[c], verts[d]);
+                    // An edge that turns back twists the sides closed on the way.
+                    if (vec.dot(below, above) <= 0) return error.UnsupportedEntity;
                     if (@abs(vec.cross(below, above)[2]) > 1e-10 * vec.length(below) * vec.length(above)) twisted = true;
                     if (diagonal(verts[lo], verts[c]) <= diagonal(verts[hi], verts[d])) {
                         tris.appendSliceAssumeCapacity(&.{ .{ lo, hi, c }, .{ lo, c, d } });

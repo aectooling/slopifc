@@ -623,6 +623,38 @@ test "a section with many fine voids stops at the limit before sampling them all
     }
 }
 
+test "a long indexed curve without segments is counted before its points are read" {
+    const fixture = @import("../testing/step_fixture.zig");
+    var points: std.ArrayListUnmanaged(u8) = .empty;
+    defer points.deinit(std.testing.allocator);
+    try points.appendSlice(std.testing.allocator, "#6=IFCCARTESIANPOINTLIST2D(((0.,0.)");
+    for (0..100000) |i| {
+        var buffer: [32]u8 = undefined;
+        try points.appendSlice(std.testing.allocator, try std.fmt.bufPrint(&buffer, ",({d}.,1.)", .{100000 - i}));
+    }
+    try points.appendSlice(std.testing.allocator, "),$);");
+    const lines = comptime fixture.document("IFC4X3_ADD2", &.{
+        "#1=IFCCARTESIANPOINT((0.,0.,0.));",
+        "#2=IFCCARTESIANPOINT((0.,4.,0.));",
+        "#3=IFCPOLYLINE((#1,#2));",
+        "#4=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(0.),$,$,$,#3);",
+        "#5=IFCAXIS2PLACEMENTLINEAR(#4,$,$);",
+        "#6=POINTS;",
+        "#7=IFCINDEXEDPOLYCURVE(#6,$,$);",
+        "#8=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#7);",
+        "#9=IFCSECTIONEDSOLIDHORIZONTAL(#3,(" ++ repeated("#8,#8", 128) ++ "),(" ++ repeated("#5,#5", 128) ++ "));",
+    });
+    const text = try std.mem.replaceOwned(u8, std.testing.allocator, lines, "#6=POINTS;", points.items);
+    defer std.testing.allocator.free(text);
+    var file = try parser.parseBytes(std.testing.allocator, text, "points.ifc");
+    defer file.deinit();
+    const memory = try std.testing.allocator.alloc(u8, 2 << 20);
+    defer std.testing.allocator.free(memory);
+    var fixed = std.heap.FixedBufferAllocator.init(memory);
+    const quality = Quality{ .chord_error = 1e-6, .max_angle = 0.1, .max_segments = 4096 };
+    try std.testing.expectError(error.UnsupportedEntity, build(&file, fixed.allocator(), file.byId(9).?, quality));
+}
+
 test "changing crossfall preserves a thin section's volume and refines its warped faces" {
     const fixture = @import("../testing/step_fixture.zig");
     const text = fixture.document("IFC4X3_ADD2", &.{

@@ -460,8 +460,13 @@ test "strict preparation rejects voided profiles that are not closed areas, mapp
     // Ends where it starts, but jumps from one segment to the next.
     const gap = "#21=IFCCARTESIANPOINTLIST2D(((-0.5,0.2),(0.5,0.2)),$);\n#24=IFCINDEXEDPOLYCURVE(#21,$,$);\n#53=IFCCARTESIANPOINTLIST2D(((0.5,0.6),(-0.5,0.6),(-0.5,0.2)),$);\n#54=IFCINDEXEDPOLYCURVE(#53,$,$);\n" ++
         "#51=IFCCOMPOSITECURVESEGMENT(.CONTINUOUS.,.T.,#24);\n#55=IFCCOMPOSITECURVESEGMENT(.CONTINUOUS.,.T.,#54);\n#52=IFCCOMPOSITECURVE((#51,#55),.F.);\n#25=IFCARBITRARYPROFILEDEFWITHVOIDS(.AREA.,$,#23,(#52));\n";
+    // Indexed segments that skip an edge, and the same ring without the gap.
+    const corners = "#21=IFCCARTESIANPOINTLIST2D(((-0.5,0.2),(0.5,0.2),(0.5,0.6),(-0.5,0.6)),$);\n#24=IFCINDEXEDPOLYCURVE(#21,";
+    const skipped = corners ++ "(IFCLINEINDEX((1,2)),IFCLINEINDEX((3,4,1))),$);\n";
+    const skipped_arc = corners ++ "(IFCLINEINDEX((1,2)),IFCARCINDEX((3,4,1))),$);\n";
+    const joined = corners ++ "(IFCLINEINDEX((1,2)),IFCLINEINDEX((2,3,4,1))),$);\n";
     const Case = struct { []const u8, ?diag.Detail };
-    @setEvalBranchQuota(40000);
+    @setEvalBranchQuota(80000);
     inline for ([_]Case{
         .{ outer ++ ring ++ area, null },
         .{ outer ++ ring ++ curve, .invalid_attribute },
@@ -475,6 +480,12 @@ test "strict preparation rejects voided profiles that are not closed areas, mapp
         .{ outer ++ ring ++ wrap_outer, null },
         .{ open_outer ++ ring ++ wrap_outer, .invalid_composite_closure },
         .{ outer ++ gap, .invalid_composite_closure },
+        .{ outer ++ joined ++ area, null },
+        .{ outer ++ joined ++ wrap, null },
+        .{ outer ++ skipped ++ area, .invalid_composite_closure },
+        .{ outer ++ skipped ++ wrap, .invalid_composite_closure },
+        .{ outer ++ skipped_arc ++ area, .invalid_composite_closure },
+        .{ outer ++ skipped_arc ++ wrap, .invalid_composite_closure },
     }) |case| inline for (.{ solid, derived }) |sweep| inline for (.{ "#27", "#36" }) |item| {
         errdefer std.debug.print("{s} of {s}{s}\n", .{ item, case[0], sweep });
         const text = comptime product("IFC4", case[0] ++ sweep ++ map, item);
@@ -555,7 +566,7 @@ test "sectioned solids pair voids by position and reject paths that meet" {
     }
 }
 
-test "lofts reject flat side triangles that reach a void their twisted wall clears" {
+test "lofts reject sides that meet, whether reversed or only as flat triangles" {
     const path = "#20=IFCCARTESIANPOINT((0.,4.,0.));\n#21=IFCPOLYLINE((#2,#20));\n#22=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(0.),$,$,$,#21);\n#23=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(4.),$,$,$,#21);\n" ++
         "#24=IFCAXIS2PLACEMENTLINEAR(#22,$,$);\n#25=IFCAXIS2PLACEMENTLINEAR(#23,$,$);\n";
     const rings = "(IFCLINEINDEX((1,2,3,4,1))),$);\n";
@@ -570,6 +581,7 @@ test "lofts reject flat side triangles that reach a void their twisted wall clea
                 "#36=IFCARBITRARYPROFILEDEFWITHVOIDS(.AREA.,$,#32,(#33));\n#37=IFCARBITRARYPROFILEDEFWITHVOIDS(.AREA.,$,#34,(#35));\n#40=IFCSECTIONEDSOLIDHORIZONTAL(#21,(#36,#37),(#24,#25));";
         }
     };
+    const reversed = "#37=IFCDIRECTION((-1.,0.));\n#38=IFCDIRECTION((0.,-1.));\n#39=IFCCARTESIANTRANSFORMATIONOPERATOR2D(#37,#38,#4,1.);\n#41=IFCDERIVEDPROFILEDEF(.AREA.,$,#36,#39,$);\n#40=IFCEXTRUDEDAREASOLIDTAPERED(#36,$,#1,3.,#41);";
     // The same in a taper: an end turned by twenty degrees, and a small void
     // beside the middle of a long one.
     const turned = struct {
@@ -586,6 +598,9 @@ test "lofts reject flat side triangles that reach a void their twisted wall clea
         .{ comptime turned.of("0.02", "0.1", "0.3420201433256687", "-0.3420201433256687"), true },
         // Turned the other way, the long wall bows away from the small void.
         .{ comptime turned.of("0.02", "0.1", "-0.3420201433256687", "0.3420201433256687"), false },
+        // A half turn: every side passes through the middle.
+        .{ "#36=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,2.,2.);\n" ++ reversed, true },
+        .{ "#36=IFCRECTANGLEHOLLOWPROFILEDEF(.AREA.,$,$,2.,2.,0.25,$,$);\n" ++ reversed, true },
         .{ comptime turned.of("0.3", "0.4", "0.3420201433256687", "-0.3420201433256687"), false },
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});
