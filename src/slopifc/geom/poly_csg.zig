@@ -55,6 +55,7 @@ pub fn toleranceOf(file: *const File, extent: f64) f64 {
 fn admit(a: A, budget: *Budget, solid: PolySolid, faces: planar.Faces) E!PolySolid {
     var closed = planar.close(a, budget, solid, faces) catch |err| return if (err == error.BooleanOperationFailed) error.UnsupportedBooleanOperand else err;
     closed.rounded = solid.rounded;
+    closed.noise = solid.noise;
     return closed;
 }
 
@@ -67,10 +68,17 @@ fn outward(a: A, solid: PolySolid, issues: ?*Issues, id: u64) E!PolySolid {
     return flipped(a, solid);
 }
 
+/// The transform without signs, so that nothing cancels.
+fn sizesOf(transform: Mat4) Mat4 {
+    var sizes = transform;
+    for (&sizes.m) |*x| x.* = @abs(x.*);
+    return sizes;
+}
+
 fn flipped(a: A, solid: PolySolid) E!PolySolid {
     const tris = try a.dupe(Tri, solid.tris);
     for (tris) |*t| std.mem.swap(u32, &t[0], &t[1]);
-    return .{ .verts = solid.verts, .tris = tris, .rounded = solid.rounded };
+    return .{ .verts = solid.verts, .tris = tris, .rounded = solid.rounded, .noise = solid.noise };
 }
 
 /// The volume between two outlines with corresponding points, whichever way
@@ -219,8 +227,8 @@ const Tree = struct {
     /// placed before any evaluation, so its tolerance fits the stored mesh.
     transform: Mat4,
     reflected: bool,
-    /// How far from an origin the placements lie that make up `transform`.
-    far: f64 = 0,
+    /// The sizes of all that was summed up in `transform`, however little is left.
+    sizes: Mat4,
     issues: *Issues,
     quality: Quality,
     budget: *Budget,
@@ -351,14 +359,12 @@ const Tree = struct {
     fn place(tree: *Tree, shape: PolySolid, faces: planar.Faces) E!PolySolid {
         const verts = try tree.a.alloc(V, shape.verts.len);
         for (shape.verts, verts) |p, *q| q.* = tree.transform.transformPoint(p);
-        if (!tree.transform.isIdentity()) {
-            // f64 rounds the sums of all these to 53 bits.
-            const zero = tree.transform.transformPoint(@splat(0));
-            var reach: f64 = 0;
-            for (verts) |q| reach = @max(reach, v.distance(q, zero));
-            tree.budget.noise = @max(tree.budget.noise, 0x1p-50 * (tree.far + v.length(zero) + reach));
-        }
         var placed: PolySolid = .{ .verts = verts, .tris = shape.tris, .rounded = shape.rounded };
+        // f64 rounds each sum to 53 bits.
+        if (!tree.transform.isIdentity()) for (shape.verts) |p| {
+            const size = tree.sizes.transformPoint(.{ @abs(p[0]), @abs(p[1]), @abs(p[2]) });
+            for (&placed.noise, size) |*noise, x| noise.* = @max(noise.*, 0x1p-50 * x);
+        };
         if (placed.rounded) |*frame| {
             frame.origin = tree.transform.transformPoint(frame.origin);
             for (&frame.axes) |*axis| axis.* = tree.transform.transformVec(axis.*);
@@ -487,6 +493,7 @@ pub noinline fn evaluateBooleanTree(mesh_alloc: A, openings: *const geom.opening
         .file = file,
         .openings = openings,
         .transform = transform,
+        .sizes = sizesOf(transform),
         .reflected = (geom.affine(transform) orelse return error.IncompleteGeometry).reflected,
         .issues = issues orelse &unreported,
         .quality = local_quality,
@@ -628,6 +635,7 @@ const Cutting = struct {
             .file = self.file,
             .openings = self.index,
             .transform = transform,
+            .sizes = sizesOf(transform),
             .reflected = (geom.affine(transform) orelse return null).reflected,
             .issues = observed,
             .quality = geom.transform_quality(self.quality, self.placement, transform, null) catch |err| {
@@ -672,7 +680,6 @@ const Cutting = struct {
         for (openings.items, 0..) |opening, i| {
             var observed: Issues = .{};
             const position = mapping.productPlacementReported(file, opening, &observed);
-            const far = v.length(to_host.transformPoint(@splat(0))) + v.length(position.transformPoint(@splat(0)));
             const items = try mapping.openingItems(file, a, opening, &observed);
             // An opening shared with other parts may miss this one. Only its
             // bounds need to be trustworthy then.
@@ -680,6 +687,7 @@ const Cutting = struct {
             const first = cutters.items.len;
             for (items) |item| {
                 const transform = Mat4.mul(to_host, Mat4.mul(position, item.transform));
+                const sizes = Mat4.mul(sizesOf(to_host), Mat4.mul(sizesOf(position), sizesOf(item.transform)));
                 const frame = geom.affine(transform) orelse {
                     observed.addDetail(.opening_fallback, .invalid_placement, opening.id);
                     continue;
@@ -689,7 +697,7 @@ const Cutting = struct {
                     observed.addDetail(.opening_fallback, .invalid_placement, opening.id);
                     continue;
                 };
-                var tree: Tree = .{ .a = a, .file = file, .openings = self.index, .transform = transform, .reflected = frame.reflected, .far = far, .issues = &observed, .quality = local_quality, .budget = self.budget, .nodes = &nodes };
+                var tree: Tree = .{ .a = a, .file = file, .openings = self.index, .transform = transform, .reflected = frame.reflected, .sizes = sizes, .issues = &observed, .quality = local_quality, .budget = self.budget, .nodes = &nodes };
                 const solids = solve: {
                     const value = tree.operand(item.item) catch |err| break :solve err;
                     break :solve tree.solids(value);
@@ -761,7 +769,8 @@ test "a placed operand still tells which numbers were rounded" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var shape = try extrude(a, &.{ .{ 1, 2, 3 }, .{ 5, 2, 3 }, .{ 5, 7, 3 }, .{ 1, 7, 3 } }, .{ 0, 0, 1 }, 60);
+    // Its outline has a seam, so that its faces are made anew.
+    var shape = try extrude(a, &.{ .{ 1, 2, 3 }, .{ 4, 2, 3 }, .{ 7, 2, 3 }, .{ 7, 7, 3 }, .{ 4, 7, 3 }, .{ 4, 2, 3 }, .{ 4, 7, 3 }, .{ 1, 7, 3 } }, .{ 0, 0, 1 }, 60);
     shape.rounded = .{ .origin = .{ 1, 2, 30 } };
     // Turned, stretched and moved, and once also mirrored.
     for ([_]f64{ 2, -2 }) |stretch| {
@@ -771,14 +780,18 @@ test "a placed operand still tells which numbers were rounded" {
         tree.budget = &budget;
         tree.reflected = stretch < 0;
         tree.transform = .{ .m = .{ 0.6, -0.8 * stretch, 0, 300, 0.8, 0.6 * stretch, 0, -40, 0, 0, 1, 7, 0, 0, 0, 1 } };
+        tree.sizes = sizesOf(tree.transform);
         const placed = try tree.place(shape, .outlined);
+        for (placed.noise) |x| try testing.expect(x > 0 and x < 1e-12);
         const frame = placed.rounded.?;
-        try testing.expectEqual(shape.verts.len, placed.verts.len);
-        for (shape.verts) |from| {
-            var to = frame.origin;
-            for (frame.axes, v.sub(from, shape.rounded.?.origin)) |axis, x| to = v.add(to, v.scale(axis, x));
+        try testing.expectEqual(8, placed.verts.len);
+        for (placed.verts) |p| {
             var nearest = std.math.inf(f64);
-            for (placed.verts) |p| nearest = @min(nearest, v.distance(p, to));
+            for (shape.verts) |from| {
+                var to = frame.origin;
+                for (frame.axes, v.sub(from, shape.rounded.?.origin)) |axis, x| to = v.add(to, v.scale(axis, x));
+                nearest = @min(nearest, v.distance(p, to));
+            }
             try testing.expect(nearest < 1e-12);
         }
     }

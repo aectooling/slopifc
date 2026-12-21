@@ -201,6 +201,50 @@ test "an opening still ends in a face after f64 has rounded its placement" {
     };
 }
 
+test "an opening still ends in a face of a host that f64 has rounded" {
+    // Its map moves the host back from afar, whether or not it is a boolean.
+    for ([_]bool{ false, true }) |notched| for ([_][2]f64{ .{ 10.7, 28 }, .{ 8.88, 26 } }) |ends| for (1..9) |i| {
+        const up: f64 = @as(f64, @floatFromInt(1000 + 7 * i)) / 10;
+        errdefer std.debug.print("{} {any} {d}\n", .{ notched, ends, up });
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(1e-7);
+        const top = ends[1] + up;
+        var item = try m.box(.{ -2, -2, top - 2 }, .{ 2, 2, top });
+        if (notched) item = try m.boolean(.subtract, item, try m.box(.{ 1.5, 1.5, top - 3 }, .{ 3, 3, top + 1 }));
+        const wall = try m.wall(try m.mapped(item, .{ 0, 0, -up }), &.{try m.rod(.{ 0, 0, ends[0] }, .{ 0, 0, ends[1] }, 1)});
+        try testing.expectEqual(@as(usize, if (notched) 280 else 272), (try m.prepare(wall, .strict)).triangles);
+        for (std.enums.values(Format)) |format| _ = try exported(&m, format, .strict);
+    };
+}
+
+test "what placing rounds stays with that opening and that axis" {
+    // Hosts that end just beyond a tie, or just before the next one. It is less
+    // than f64 may round at the hundred metres that one of the openings is placed
+    // off and back, sideways.
+    for ([_]f64{ 0, 100, -100 }) |away| for ([_]bool{ false, true }) |round| for ([_]bool{ false, true }) |through| {
+        errdefer std.debug.print("{d} {} {}\n", .{ away, round, through });
+        // Far from its origin the rod is stored around its middle, where the
+        // steps of f32 are twice as long.
+        const half: f64 = if (round) 0x1p-21 else 0x1p-22;
+        const top = if (through) 4 + 3 * half - 0x1p-42 else 4 + half + 0x1p-42;
+        const end = if (through) top else 4;
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(1e-7);
+        const placed = try m.add("IFCLOCALPLACEMENT($,#{d})", .{try m.placement(.{ away, 0, 0 }, .{ 0, 0, 1 }, .{ 1, 0, 0 })});
+        const x: [2]f64 = if (round) .{ -away, 1.25 } else .{ 0, 1.25 - away };
+        const rod = try m.rod(.{ x[0], 0, -20 }, .{ x[0], 0, end }, 1);
+        const window = try m.box(.{ x[1], -0.25, -1 }, .{ x[1] + 0.5, 0.25, 5 });
+        if (round) m.opening_placement = placed;
+        const wall = try m.wall(try m.box(.{ -2, -2, 0 }, .{ 2, 2, top }), &.{rod});
+        m.opening_placement = if (round) 4 else placed;
+        try m.open(wall, window);
+        try testing.expectEqual(@as(usize, if (through) 292 else 288), (try m.prepare(wall, .strict)).triangles);
+        for (std.enums.values(Format)) |format| _ = try exported(&m, format, .strict);
+    };
+}
+
 test "rounding counts from where an operand was stored, not from its host" {
     // The coordinates of the opening are far from those of the wall and lean
     // against them. Around its own middle it is as exact as near the origin.

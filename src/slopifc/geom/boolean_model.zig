@@ -159,6 +159,13 @@ pub const Model = struct {
         }, left, right });
     }
 
+    /// An item that a map moves.
+    pub fn mapped(m: *Model, item: u32, by: V) !u32 {
+        const shape = try m.add("IFCSHAPEREPRESENTATION(#{d},'Body','SolidModel',(#{d}))", .{ m.context.?, item });
+        const map = try m.add("IFCREPRESENTATIONMAP(#3,#{d})", .{shape});
+        return m.add("IFCMAPPEDITEM(#{d},#{d})", .{ map, try m.add("IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#{d},1.,$)", .{try m.point(by)}) });
+    }
+
     /// A wall over one item, with an opening element per opening item.
     pub fn wall(m: *Model, item: u32, openings: []const u32) !u32 {
         return m.wallOf(&.{item}, openings);
@@ -166,11 +173,13 @@ pub const Model = struct {
 
     pub fn wallOf(m: *Model, items: []const u32, openings: []const u32) !u32 {
         const host = try m.product("IFCWALL", m.wall_placement, items);
-        for (openings) |opening| {
-            const element = try m.product("IFCOPENINGELEMENT", m.opening_placement, &.{opening});
-            _ = try m.add("IFCRELVOIDSELEMENT('r',$,$,$,#{d},#{d})", .{ host, element });
-        }
+        for (openings) |opening| try m.open(host, opening);
         return host;
+    }
+
+    pub fn open(m: *Model, host: u32, opening: u32) !void {
+        const element = try m.product("IFCOPENINGELEMENT", m.opening_placement, &.{opening});
+        _ = try m.add("IFCRELVOIDSELEMENT('r',$,$,$,#{d},#{d})", .{ host, element });
     }
 
     fn product(m: *Model, comptime kind: []const u8, at: u32, items: []const u32) !u32 {

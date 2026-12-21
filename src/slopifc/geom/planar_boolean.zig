@@ -82,9 +82,6 @@ pub const Budget = struct {
     work: usize = max_work,
     /// The finest distance the coordinates of the operands tell apart, or zero.
     precision: f64 = 0,
-    /// How far f64 may have moved coordinates when the operands were placed. Zero
-    /// if they are as they were given.
-    noise: f64 = 0,
     /// Whether some faces came so close that storing them as f32 could join
     /// them or make them change places.
     narrow: bool = false,
@@ -222,12 +219,19 @@ const meetings = 2000;
 /// closed, outward oriented boundary. The result is built anew even where
 /// nothing is cut, belongs to `a`, and has no triangles when nothing remains.
 pub fn evaluate(a: A, budget: *Budget, left: []const Solid, right: []const Solid, op: Op) Error!Solid {
-    return (try combine(a, budget, left, right, op, .result)).?;
+    var result = (try combine(a, budget, left, right, op, .result)).?;
+    for ([_][]const Solid{ left, right }) |side| for (side) |s| {
+        for (&result.noise, s.noise) |*x, y| x.* = greater(x.*, y);
+    };
+    return result;
 }
 
 /// The solid without the union of `cutters`, or null when that changes nothing.
+/// It keeps its own noise, so that no cutter blurs what the next one meets.
 pub fn subtract(a: A, budget: *Budget, solid: Solid, cutters: []const Solid) Error!?Solid {
-    return combine(a, budget, &.{solid}, cutters, .subtract, .cut);
+    var result = try combine(a, budget, &.{solid}, cutters, .subtract, .cut) orelse return null;
+    result.noise = solid.noise;
+    return result;
 }
 
 fn combine(a: A, budget: *Budget, first: []const Solid, second: []const Solid, op: Op, purpose: Purpose) Error!?Solid {
@@ -361,6 +365,8 @@ fn focus(a: A, budget: *Budget, left: []const Solid, right: []const Solid) Error
                 const corners = [3]V{ other.verts[t[0]], other.verts[t[1]], other.verts[t[2]] };
                 if (box.apart(.of(&corners), reach)) continue;
                 const normal = vec.normalize(vec.cross(vec.sub(corners[1], corners[0]), vec.sub(corners[2], corners[0]))) orelse continue;
+                var noise: f64 = 0;
+                for (normal, s.noise, other.noise) |slope, ours, theirs| noise += @abs(slope) * (ours + theirs);
                 try budget.charge(verts.len);
                 for (verts, s.verts, drifts, fixed) |*p, from, drift, *directions| {
                     const height = vec.dot(vec.sub(from, corners[0]), normal);
@@ -368,7 +374,7 @@ fn focus(a: A, budget: *Budget, left: []const Solid, right: []const Solid) Error
                     const foot = vec.sub(from, vec.scale(normal, height));
                     const theirs: ?Drift = if (other.rounded) |f| .init(f, foot) else null;
                     const face: Interval = if (theirs) |d| d.along(normal, d.stored) else .{};
-                    if (!drift.along(normal, coordinates(frame, foot)).meets(face, budget.noise)) continue;
+                    if (!drift.along(normal, coordinates(frame, foot)).meets(face, noise)) continue;
                     var free = normal;
                     for (directions) |d| free = vec.sub(free, vec.scale(d, vec.dot(normal, d)));
                     const slope = vec.length(free);
@@ -2076,17 +2082,27 @@ test "a tie belongs to one number, to the last bit unless placing rounds" {
     defer arena.deinit();
     const a = arena.allocator();
     const bit = 0x1p-50;
+    const Noise = enum { none, host, cutter, sideways, other };
     // Hosts that end half way above an even number, and half way above an odd.
     for ([_]f64{ 4, 4 - 0x1p-22 }, [_]f64{ 4 + 0x1p-22, 4 - 0x1p-23 }, [_]bool{ true, false }) |end, tie, even| {
-        for ([_]f64{ -bit, 0, bit }) |off| for ([_]f64{ 0, 4 * bit }) |noise| {
-            const host = try testBox(a, .{ -2, -2, 0 }, .{ 2, 2, tie + off });
+        for ([_]f64{ -bit, 0, bit }) |off| for (std.enums.values(Noise)) |noise| for ([_]bool{ false, true }) |twice| {
+            var host = try testBox(a, .{ -2, -2, 0 }, .{ 2, 2, tie + off });
             // One of its edges lies on the axis, where f32 leaves no other room.
             var cutter = try testBox(a, .{ 0, 0, -20 }, .{ 1, 1, end });
             cutter.rounded = .{};
-            var budget: Budget = .{ .scratch = testing.allocator, .precision = 1e-9, .noise = noise };
-            const cut = try evaluate(a, &budget, &.{host}, &.{cutter}, .subtract);
-            const through = if (noise > 0 or off == 0) even else off < 0;
-            try testing.expectEqual(@as(usize, if (through) 32 else 28), cut.tris.len);
+            var other = try testBox(a, .{ -1.5, -1.5, -1 }, .{ -1, -1, 5 });
+            switch (noise) {
+                .none => {},
+                .host => host.noise = .{ 0, 0, 4 * bit },
+                .cutter => cutter.noise = .{ 0, 0, 4 * bit },
+                .sideways => cutter.noise = .{ 1e-9, 1e-9, 0 },
+                .other => other.noise = @splat(1e-9),
+            }
+            var budget: Budget = .{ .scratch = testing.allocator, .precision = 1e-9 };
+            // Both at once, or one after the other.
+            const cut = if (twice) (try subtract(a, &budget, (try subtract(a, &budget, host, &.{other})).?, &.{cutter})).? else try evaluate(a, &budget, &.{host}, &.{ cutter, other }, .subtract);
+            const through = if (off == 0 or noise == .host or noise == .cutter) even else off < 0;
+            try testing.expectEqual(@as(usize, if (through) 52 else 48), cut.tris.len);
             var kept: usize = 0;
             for (cut.verts) |p| kept += @intFromBool(p[2] == end);
             try testing.expectEqual(@as(usize, if (through) 0 else 4), kept);

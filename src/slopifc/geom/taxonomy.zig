@@ -31,6 +31,9 @@ pub const Faceted = struct {
     verts_are_welded: bool = false,
     /// Set when the corners have been rounded to f32.
     rounded: ?Frame = null,
+    /// How far f64 may have moved the corners along each axis when they were
+    /// placed. Zero if they are as they were given.
+    noise: Vec3 = @splat(0),
 
     /// The coordinates that were rounded count from this origin along these axes.
     pub const Frame = struct {

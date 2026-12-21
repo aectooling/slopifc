@@ -278,8 +278,8 @@ tolerance. Instead a corner of theirs moves onto a face of another solid if a
 point there is stored as the same f32. That follows from its own coordinates, so a
 rod that starts far away still ends where it should. A point half way between two
 numbers of f32 belongs to the even one. This holds to the last bit of f64, unless
-the operands were placed: ends that differ by less than placing may have rounded
-count as equal.
+one of these two operands was placed: ends that differ by less than that may have
+rounded along the same axis count as equal.
 
 Openings and booleans keep the precision obligation of faceted operands: strict
 exports compare the stored vertices with the f64 result, and refuse one that the
