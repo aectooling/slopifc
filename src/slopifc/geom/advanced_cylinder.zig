@@ -18,10 +18,8 @@ pub fn append(ctx: *Context, surface: Entity, same_sense: bool, loops: []const [
     if (!pos.isType("IFCAXIS2PLACEMENT3D")) return invalid;
     const frame = mapping.strictAxisPlacementTransform(ctx.file, pos.id) orelse return invalid;
     const radius = (surface.valueAt(1) orelse return invalid).asReal() orelse return invalid;
-    // Spline trims may approximate the analytical surface. Do not move the
-    // edge shared with a neighbouring face, or admit a grossly off-axis rim.
-    const chord = if (ctx.quality) |q| q.chord_error orelse return invalid else std.math.inf(f64);
-    try strip(ctx.alloc, &ctx.tris, ctx.verts.items, loops[0], frame, radius, @min(chord, radius * 1e-3), same_sense);
+    const tolerance = ctx.roundTolerance(loops[0], radius);
+    try strip(ctx.alloc, &ctx.tris, ctx.verts.items, loops[0], frame, radius, tolerance, same_sense);
 }
 
 fn next(i: usize, n: usize) usize {

@@ -263,6 +263,14 @@ pub fn tessellateExtrudeRenderedCaps(
     return tessellateExtrudePolicy(true, allocator, scratch, base_loop, direction, depth);
 }
 
+/// Rounding moves each stored vertex on its own, so a sweep that leaves its cap
+/// at a shallow angle can end up on the wrong side of it. Prove the solid as it
+/// is stored. `rise` is the cosine between the sweep and the cap normal.
+fn requireSolid(scratch: std.mem.Allocator, mesh: *Mesh, rise: f64) !void {
+    if (!try @import("slab_source.zig").boundsStoredPrism(scratch, mesh.verts, mesh.tris)) return error.IncompleteGeometry;
+    mesh.oblique = @abs(rise) < std.math.sqrt1_2;
+}
+
 fn tessellateExtrudePolicy(
     comptime rendered_caps: bool,
     allocator: std.mem.Allocator,
@@ -324,7 +332,10 @@ fn tessellateExtrudePolicy(
             try builder.addTriangle(base_indices[i], top_indices[i], top_indices[j]);
         }
     }
-    return builder.finish();
+    var result = try builder.finish();
+    errdefer result.deinit();
+    try requireSolid(scratch, &result, facing / depth);
+    return result;
 }
 
 /// Tessellate an extrusion whose planar profile contains one or more holes.
@@ -478,7 +489,9 @@ fn tessellateExtrudeWithHolesPolicy(
         );
         point_offset += hole.len;
     }
-    const result = try builder.finish();
+    var result = try builder.finish();
+    errdefer result.deinit();
+    if (!reference) try requireSolid(scratch, &result, facing / depth);
     if (measured) |out| out.* = first_cast;
     return result;
 }

@@ -83,6 +83,34 @@ def test_reads_entities_from_real_files():
         assert model.schema == "IFC2X3" and model.by_type("IfcColumn")
 
 
+@pytest.mark.parametrize("schema", ["IFC4X3", "IFC4X3_ADD1", "IFC4X3_RC2", "IFC4X2"])
+def test_unsupported_schema_rejects_subtype_queries_and_reads_exact_types(schema):
+    data = WALL.read_bytes().replace(b"FILE_SCHEMA(('IFC4'))", f"FILE_SCHEMA(('{schema}'))".encode())
+    with slopifc.open_bytes(data) as model:
+        assert model.schema == schema
+        for query in (model.by_type, model.fast_by_type_ids):
+            for name in ("IfcProduct", "IfcWall", "IfcNope"):
+                with pytest.raises(ValueError, match=f"unsupported IFC schema '{schema}'"):
+                    query(name)
+            assert len(query("IfcProduct", include_subtypes=False)) == 0
+        wall, = model.by_type("ifcwall", include_subtypes=False)
+        assert list(model.fast_by_type_ids("IfcWall", include_subtypes=False)) == [wall.id] == [20]
+        assert wall[2] == "Wall"
+        assert wall.is_a("IfcWall") and not wall.is_a("IfcProduct")
+    with pytest.raises(slopifc.IfcEditError):
+        slopifc.open_for_edit_bytes(data)
+
+
+def test_unsupported_schema_rejects_geometry():
+    pytest.importorskip("numpy")
+    data = WALL.read_bytes().replace(b"FILE_SCHEMA(('IFC4'))", b"FILE_SCHEMA(('IFC4X2'))")
+    with slopifc.open_bytes(data) as model:
+        with pytest.raises(ValueError, match="unsupported IFC schema 'IFC4X2'"):
+            model.prepare_geometry(slopifc.GeometryOptions(entity_types=["IfcWall"]))
+        with pytest.raises(ValueError, match="UnsupportedSchema"):
+            model.prepare_geometry()
+
+
 def test_prepares_geometry_with_the_opening_cut():
     np = pytest.importorskip("numpy")
     with slopifc.open(WALL) as model:

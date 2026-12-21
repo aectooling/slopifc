@@ -482,10 +482,10 @@ test "strict preparation rejects voided profiles that are not closed areas, mapp
         .{ outer ++ gap, .invalid_composite_closure },
         .{ outer ++ joined ++ area, null },
         .{ outer ++ joined ++ wrap, null },
-        .{ outer ++ skipped ++ area, .invalid_composite_closure },
-        .{ outer ++ skipped ++ wrap, .invalid_composite_closure },
-        .{ outer ++ skipped_arc ++ area, .invalid_composite_closure },
-        .{ outer ++ skipped_arc ++ wrap, .invalid_composite_closure },
+        .{ outer ++ skipped ++ area, .invalid_index },
+        .{ outer ++ skipped ++ wrap, .invalid_index },
+        .{ outer ++ skipped_arc ++ area, .invalid_index },
+        .{ outer ++ skipped_arc ++ wrap, .invalid_index },
     }) |case| inline for (.{ solid, derived }) |sweep| inline for (.{ "#27", "#36" }) |item| {
         errdefer std.debug.print("{s} of {s}{s}\n", .{ item, case[0], sweep });
         const text = comptime product("IFC4", case[0] ++ sweep ++ map, item);
