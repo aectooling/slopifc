@@ -16,7 +16,8 @@ pub const Model = struct {
     next: u32 = 100,
     /// The context of the shapes that follow, if the model declares any.
     context: ?u32 = null,
-    /// The placement of the openings that follow.
+    /// The placements of the walls and openings that follow.
+    wall_placement: u32 = 4,
     opening_placement: u32 = 4,
 
     const header = "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\nFILE_NAME('t','2026',('a'),('a'),'a','a','');\n" ++
@@ -164,7 +165,7 @@ pub const Model = struct {
     }
 
     pub fn wallOf(m: *Model, items: []const u32, openings: []const u32) !u32 {
-        const host = try m.product("IFCWALL", 4, items);
+        const host = try m.product("IFCWALL", m.wall_placement, items);
         for (openings) |opening| {
             const element = try m.product("IFCOPENINGELEMENT", m.opening_placement, &.{opening});
             _ = try m.add("IFCRELVOIDSELEMENT('r',$,$,$,#{d},#{d})", .{ host, element });

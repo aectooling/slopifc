@@ -142,6 +142,8 @@ test "a rod ends on a face only if it is stored as the f32 next to it" {
         .{ .hi = 4, .end = 4, .through = true },
         .{ .hi = 4 + 0.7 * step, .end = 4 + 0.7 * step, .through = true },
         .{ .hi = 4 + step, .end = 4 + step, .through = true },
+        .{ .hi = 4.0000002384188065, .end = 4 },
+        .{ .hi = 4.00000071525551, .end = 4.00000071525551, .through = true },
         .{ .hi = 16, .end = 15.99999904632568359375 },
         .{ .hi = 16 - 2 * step, .end = 16 - 4 * step },
         .{ .hi = 16, .end = 16, .through = true },
@@ -161,6 +163,41 @@ test "a rod ends on a face only if it is stored as the f32 next to it" {
         try testing.expectEqual(@as(usize, if (case.through) 272 else 268), result.triangles);
         try testing.expectApproxEqRel((16 - std.math.pi) * (case.hi - case.lo), result.volume, 1e-3);
         for (std.enums.values(Format)) |format| _ = try exported(&m, format, .strict);
+    };
+}
+
+test "rods of neighbouring lengths do not end in the same place" {
+    for ([_][2]f64{ .{ 4, 3.999999761581421 }, .{ 4, 4 }, .{ 16, 15.999999046325684 }, .{ 16, 16 } }) |ends| for ([_]bool{ false, true }) |opening| {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(1e-7);
+        const host = try m.rod(@splat(0), .{ 0, 0, ends[0] }, 2);
+        const rod = try m.rod(.{ 0, 0, -20 }, .{ 0, 0, ends[1] }, 1);
+        const wall = if (opening) try m.wall(host, &.{rod}) else try m.wall(try m.boolean(.subtract, host, rod), &.{});
+        // The end of the host stays closed unless the rod reaches it.
+        const result = try m.prepare(wall, .strict);
+        try testing.expectEqual(@as(usize, if (ends[0] == ends[1]) 512 else 508), result.triangles);
+    };
+}
+
+test "an opening still ends in a face after f64 has rounded its placement" {
+    // What f32 stores of the rods lies half way between two numbers. The opening
+    // is placed in the frame of a wall that stands or lies, here or far away.
+    const upright = .{ V{ 0, 0, 1 }, V{ 0.6, 0.8, 0 } };
+    const lying = .{ V{ 0.6, 0.8, 0 }, V{ -0.48, 0.36, 0.8 } };
+    for ([_]V{ @splat(0), .{ -1532.533, 1814.47, 1708.423 } }) |at| for ([_][2]V{ upright, lying }) |axes| for ([_][2]f64{ .{ 10.7, 28 }, .{ 8.88, 26 } }) |ends| for (1..9) |i| {
+        const up: f64 = @as(f64, @floatFromInt(7 * i)) / 10;
+        errdefer std.debug.print("{any} {any} {any} {d}\n", .{ at, axes, ends, up });
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(1e-7);
+        m.wall_placement = try m.add("IFCLOCALPLACEMENT($,#{d})", .{try m.placement(at, axes[0], axes[1])});
+        m.opening_placement = try m.add("IFCLOCALPLACEMENT(#{d},#{d})", .{ m.wall_placement, try m.placement(.{ 0.1, 0.2, up }, .{ 0, 0, 1 }, .{ 0.28, 0.96, 0 }) });
+        const host = try m.box(.{ -2, -2, ends[1] + up - 2 }, .{ 2, 2, ends[1] + up });
+        const wall = try m.wall(host, &.{try m.rod(.{ 0, 0, ends[0] }, .{ 0, 0, ends[1] }, 1)});
+        try testing.expectEqual(272, (try m.prepare(wall, .strict)).triangles);
+        // This one is cut in the frame of the wall.
+        _ = try exported(&m, .step, .strict);
     };
 }
 

@@ -219,6 +219,8 @@ const Tree = struct {
     /// placed before any evaluation, so its tolerance fits the stored mesh.
     transform: Mat4,
     reflected: bool,
+    /// How far from an origin the placements lie that make up `transform`.
+    far: f64 = 0,
     issues: *Issues,
     quality: Quality,
     budget: *Budget,
@@ -349,6 +351,13 @@ const Tree = struct {
     fn place(tree: *Tree, shape: PolySolid, faces: planar.Faces) E!PolySolid {
         const verts = try tree.a.alloc(V, shape.verts.len);
         for (shape.verts, verts) |p, *q| q.* = tree.transform.transformPoint(p);
+        if (!tree.transform.isIdentity()) {
+            // f64 rounds the sums of all these to 53 bits.
+            const zero = tree.transform.transformPoint(@splat(0));
+            var reach: f64 = 0;
+            for (verts) |q| reach = @max(reach, v.distance(q, zero));
+            tree.budget.noise = @max(tree.budget.noise, 0x1p-50 * (tree.far + v.length(zero) + reach));
+        }
         var placed: PolySolid = .{ .verts = verts, .tris = shape.tris, .rounded = shape.rounded };
         if (placed.rounded) |*frame| {
             frame.origin = tree.transform.transformPoint(frame.origin);
@@ -663,6 +672,7 @@ const Cutting = struct {
         for (openings.items, 0..) |opening, i| {
             var observed: Issues = .{};
             const position = mapping.productPlacementReported(file, opening, &observed);
+            const far = v.length(to_host.transformPoint(@splat(0))) + v.length(position.transformPoint(@splat(0)));
             const items = try mapping.openingItems(file, a, opening, &observed);
             // An opening shared with other parts may miss this one. Only its
             // bounds need to be trustworthy then.
@@ -679,7 +689,7 @@ const Cutting = struct {
                     observed.addDetail(.opening_fallback, .invalid_placement, opening.id);
                     continue;
                 };
-                var tree: Tree = .{ .a = a, .file = file, .openings = self.index, .transform = transform, .reflected = frame.reflected, .issues = &observed, .quality = local_quality, .budget = self.budget, .nodes = &nodes };
+                var tree: Tree = .{ .a = a, .file = file, .openings = self.index, .transform = transform, .reflected = frame.reflected, .far = far, .issues = &observed, .quality = local_quality, .budget = self.budget, .nodes = &nodes };
                 const solids = solve: {
                     const value = tree.operand(item.item) catch |err| break :solve err;
                     break :solve tree.solids(value);
@@ -687,9 +697,9 @@ const Cutting = struct {
                     if (err == error.OutOfMemory or self.budget.work == 0) return err;
                     // The bounds of a shell with gaps still tell where it is.
                     if (tree.source(item.item, tree.issues)) |bounds| {
-                        var far: planar.Box = .{};
-                        for (bounds.verts) |p| far.add(transform.transformPoint(p));
-                        if (!box.overlaps(far)) continue;
+                        var there: planar.Box = .{};
+                        for (bounds.verts) |p| there.add(transform.transformPoint(p));
+                        if (!box.overlaps(there)) continue;
                     } else |reason| try geom.errors_mod.propagateResource(reason);
                     reaches = true;
                     if (!observed.has(.opening_fallback)) observed.addDetail(.opening_fallback, if (err == error.BooleanDepthExceeded) .resource_limit else .unsupported_opening, item.item.id);

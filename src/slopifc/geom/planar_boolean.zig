@@ -82,6 +82,9 @@ pub const Budget = struct {
     work: usize = max_work,
     /// The finest distance the coordinates of the operands tell apart, or zero.
     precision: f64 = 0,
+    /// How far f64 may have moved coordinates when the operands were placed. Zero
+    /// if they are as they were given.
+    noise: f64 = 0,
     /// Whether some faces came so close that storing them as f32 could join
     /// them or make them change places.
     narrow: bool = false,
@@ -254,47 +257,80 @@ fn combine(a: A, budget: *Budget, first: []const Solid, second: []const Solid, o
     }
 }
 
-/// Where a corner may have been before it was rounded to f32, from where it is
-/// now: along each axis of a frame, half way to the next f32 on either side. Those
-/// are not equally far from a power of two.
-const Drift = struct {
-    axes: [3]V = @splat(@splat(0)),
-    ends: [3][2]f64 = @splat(@splat(0)),
+/// Numbers from `lo` to `hi`. These two belong to it if it is `closed`.
+const Interval = struct {
+    lo: f64 = 0,
+    hi: f64 = 0,
+    closed: bool = true,
 
-    fn init(frame: ?Solid.Frame, p: V) Drift {
-        const f = frame orelse return .{};
-        const o = vec.sub(p, f.origin);
-        const size = vec.dot(f.axes[0], vec.cross(f.axes[1], f.axes[2]));
-        var drift: Drift = .{ .axes = f.axes };
-        for (&drift.ends, 0..) |*ends, i| {
-            const x: f32 = @floatCast(vec.dot(o, vec.cross(f.axes[(i + 1) % 3], f.axes[(i + 2) % 3])) / size);
-            // What is just half way went to the even one. The rest is for the
-            // rounding of f64.
-            const half: f64 = if (@as(u32, @bitCast(x)) & 1 == 0) 0x0.80001p0 else 0x0.7ffffp0;
-            for (ends, [_]f32{ -std.math.inf(f32), std.math.inf(f32) }) |*end, side| {
-                end.* = half * (@as(f64, std.math.nextAfter(f32, x, side)) - x);
-            }
+    /// All that rounds to this finite number of f32, up to half way to those next to
+    /// it. What is just half way goes to the even one.
+    fn around(x: f32) Interval {
+        return .{ .lo = halfWay(x, -1), .hi = halfWay(x, 1), .closed = @as(u32, @bitCast(x)) & 1 == 0 };
+    }
+
+    fn halfWay(x: f32, side: f32) f64 {
+        const next: f64 = std.math.nextAfter(f32, x, side * std.math.inf(f32));
+        // Beyond the largest one, infinity stands for the next power of two.
+        return 0.5 * (x + if (std.math.isInf(next)) std.math.copysign(@as(f64, 0x1p128), next) else next);
+    }
+
+    /// Whether they share a number. Ends that differ by no more than `noise` are
+    /// taken for the same.
+    fn meets(m: Interval, n: Interval, noise: f64) bool {
+        if (m.lo + noise < n.hi and n.lo + noise < m.hi) return true;
+        return m.closed and n.closed and m.lo <= n.hi + noise and n.lo <= m.hi + noise;
+    }
+};
+
+/// Where a corner may have been before it was rounded to f32.
+const Drift = struct {
+    axes: [3]V,
+    stored: [3]f64,
+    cell: [3]Interval,
+
+    fn init(frame: Solid.Frame, p: V) Drift {
+        var drift: Drift = .{ .axes = frame.axes, .stored = undefined, .cell = undefined };
+        for (&drift.stored, &drift.cell, coordinates(frame, p)) |*stored, *cell, x| {
+            const nearest: f32 = @floatCast(x);
+            stored.* = nearest;
+            cell.* = .around(nearest);
         }
         return drift;
     }
 
-    /// From how far back to how far on, in the direction of this normal.
-    fn along(d: Drift, normal: V) [2]f64 {
-        var range: [2]f64 = @splat(0);
-        for (d.axes, d.ends) |axis, ends| {
+    /// How far on it may have been from a point, in the direction of a normal.
+    fn along(d: Drift, normal: V, from: [3]f64) Interval {
+        var sum: Interval = .{};
+        for (d.axes, d.cell, from) |axis, cell, x| {
             const slope = vec.dot(axis, normal);
-            range[0] += lesser(slope * ends[0], slope * ends[1]);
-            range[1] += greater(slope * ends[0], slope * ends[1]);
+            // An axis that placing has turned may lean by the rounding of f64.
+            if (@abs(slope) < 0x1p-40) continue;
+            const ends = [2]f64{ slope * (cell.lo - x), slope * (cell.hi - x) };
+            sum.lo += lesser(ends[0], ends[1]);
+            sum.hi += greater(ends[0], ends[1]);
+            sum.closed = sum.closed and cell.closed;
         }
-        return range;
-    }
-
-    fn length(d: Drift) f64 {
-        var sum: f64 = 0;
-        for (d.axes, d.ends) |axis, ends| sum += vec.length(axis) * greater(-ends[0], ends[1]);
         return sum;
     }
+
+    /// No less than the way to where it was, with some room for f64.
+    fn length(d: Drift) f64 {
+        var sum: f64 = 0;
+        for (d.axes, d.stored, d.cell) |axis, x, cell| sum += vec.length(axis) * greater(x - cell.lo, cell.hi - x);
+        return 0x1.01p0 * sum;
+    }
 };
+
+/// The numbers of a point that are rounded in this frame.
+fn coordinates(frame: Solid.Frame, p: V) [3]f64 {
+    const f = frame.axes;
+    const from = vec.sub(p, frame.origin);
+    const size = vec.dot(f[0], vec.cross(f[1], f[2]));
+    var result: [3]f64 = undefined;
+    for (&result, 0..) |*x, i| x.* = vec.dot(from, vec.cross(f[(i + 1) % 3], f[(i + 2) % 3])) / size;
+    return result;
+}
 
 /// Where a face of another solid passes a corner so closely that this very corner
 /// may have been on it before rounding to f32, it was meant to lie there. Corners
@@ -329,17 +365,17 @@ fn focus(a: A, budget: *Budget, left: []const Solid, right: []const Solid) Error
                 for (verts, s.verts, drifts, fixed) |*p, from, drift, *directions| {
                     const height = vec.dot(vec.sub(from, corners[0]), normal);
                     if (@abs(height) > reach) continue;
-                    const theirs: Drift = .init(other.rounded, vec.sub(from, vec.scale(normal, height)));
-                    const ours = drift.along(normal);
-                    const face = theirs.along(normal);
-                    if (height + ours[0] > face[1] or height + ours[1] < face[0]) continue;
+                    const foot = vec.sub(from, vec.scale(normal, height));
+                    const theirs: ?Drift = if (other.rounded) |f| .init(f, foot) else null;
+                    const face: Interval = if (theirs) |d| d.along(normal, d.stored) else .{};
+                    if (!drift.along(normal, coordinates(frame, foot)).meets(face, budget.noise)) continue;
                     var free = normal;
                     for (directions) |d| free = vec.sub(free, vec.scale(d, vec.dot(normal, d)));
                     const slope = vec.length(free);
                     // It is on a face that is hardly turned against this one.
                     if (slope < 1e-3) continue;
                     const to = vec.sub(p.*, vec.scale(free, vec.dot(vec.sub(p.*, corners[0]), normal) / (slope * slope)));
-                    if (vec.distance(to, from) > drift.length() + theirs.length()) continue;
+                    if (vec.distance(to, from) > drift.length() + if (theirs) |d| d.length() else 0) continue;
                     p.* = to;
                     for (directions) |*d| if (magnitude(d.*) == 0) {
                         d.* = vec.scale(free, 1 / slope);
@@ -2006,6 +2042,56 @@ test "solids just outside each other's bounds stay separate at high aspect ratio
     };
     try testing.expectEqual(16, (try evaluate(a, &budget, &.{bar}, &.{tetrahedron}, .join)).tris.len);
     try testing.expectEqual(12, (try evaluate(a, &budget, &.{bar}, &.{tetrahedron}, .subtract)).tris.len);
+}
+
+test "an interval holds exactly what f32 rounds to its number" {
+    var random: std.Random.DefaultPrng = .init(1);
+    // Zero, the subnormal ones and their end, powers of two and the largest.
+    const special = [_]u32{ 0, 1, 2, 3, 0x7ffffe, 0x7fffff, 0x800000, 0x800001, 0x3f7fffff, 0x3f800000, 0x3f800001, 0x407fffff, 0x40800000, 0x40800001, 0x417fffff, 0x41800000, 0x7f7ffffe, 0x7f7fffff };
+    for (0..1000) |i| for ([_]u32{ 0, 1 << 31 }) |sign| {
+        const bits = if (i < special.len) special[i] else random.random().uintLessThan(u32, 0x7f800000);
+        const x: f32 = @bitCast(bits | sign);
+        const all: Interval = .around(x);
+        try testing.expect(all.lo < x and x < all.hi);
+        for ([_]f64{ all.lo, x, all.hi }) |p| for ([_]f64{ -std.math.inf(f64), p, std.math.inf(f64) }) |side| {
+            const near = std.math.nextAfter(f64, p, side);
+            const inside = @as(f32, @floatCast(near)) == x;
+            try testing.expectEqual(inside, all.meets(.{ .lo = near, .hi = near }, 0));
+            // The same along an axis, in either direction.
+            const drift: Drift = .init(.{}, .{ 0, x, 0 });
+            for ([_]f64{ -1, 1 }) |way| try testing.expectEqual(inside, drift.along(.{ 0, way, 0 }, .{ 0, near, 0 }).meets(.{}, 0));
+        };
+        // Of what is half way between two numbers, only one takes it.
+        try testing.expect(all.meets(all, 0));
+        if (bits < 0x7f7fffff) {
+            const next: Interval = .around(@bitCast((bits + 1) | sign));
+            try testing.expect(all.lo == next.hi or all.hi == next.lo);
+            try testing.expect(!all.meets(next, 0) and !next.meets(all, 0));
+        }
+    };
+}
+
+test "a tie belongs to one number, to the last bit unless placing rounds" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bit = 0x1p-50;
+    // Hosts that end half way above an even number, and half way above an odd.
+    for ([_]f64{ 4, 4 - 0x1p-22 }, [_]f64{ 4 + 0x1p-22, 4 - 0x1p-23 }, [_]bool{ true, false }) |end, tie, even| {
+        for ([_]f64{ -bit, 0, bit }) |off| for ([_]f64{ 0, 4 * bit }) |noise| {
+            const host = try testBox(a, .{ -2, -2, 0 }, .{ 2, 2, tie + off });
+            // One of its edges lies on the axis, where f32 leaves no other room.
+            var cutter = try testBox(a, .{ 0, 0, -20 }, .{ 1, 1, end });
+            cutter.rounded = .{};
+            var budget: Budget = .{ .scratch = testing.allocator, .precision = 1e-9, .noise = noise };
+            const cut = try evaluate(a, &budget, &.{host}, &.{cutter}, .subtract);
+            const through = if (noise > 0 or off == 0) even else off < 0;
+            try testing.expectEqual(@as(usize, if (through) 32 else 28), cut.tris.len);
+            var kept: usize = 0;
+            for (cut.verts) |p| kept += @intFromBool(p[2] == end);
+            try testing.expectEqual(@as(usize, if (through) 0 else 4), kept);
+        };
+    }
 }
 
 test "a rounded corner moves only as far as rounding moved it there" {
