@@ -1,5 +1,5 @@
 import { ChevronDown, ChevronRight, Eye, EyeOff, Focus, Search, Trash2 } from 'lucide-react'
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react'
+import { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react'
 import { create } from 'zustand'
 import { fulfillEditFocus, requestEditFocus, takeEditFocus } from '../lib/edit-focus'
 import { elementMatches, elementName } from '../lib/element-index'
@@ -10,9 +10,9 @@ import { roomAreaFromGeometry, roomAreaFromSections, roomColorMap } from '../lib
 import { semanticColorMap } from '../lib/viewer-semantics'
 import { editStore, useEditStore } from '../stores/edit-store'
 import { lensResult, useIdsStore } from '../stores/ids-store'
-import { openInspector, PHONE_MAX } from '../stores/ui-store'
+import { openInspector, PHONE_MAX, useUiStore } from '../stores/ui-store'
 import { shownStoreyCut, useViewerStore, viewerStore } from '../stores/viewer-store'
-import type { ElementRef, ViewerModel } from '../types'
+import type { ElementRef, LoadedIfc, ViewerModel } from '../types'
 import { SMALL_ICON } from '../shell/icons'
 
 /** Row height: 28, or a 44 px touch target on a phone (spec 4.4). */
@@ -61,6 +61,48 @@ type Row =
   | { type: 'group'; key: string; depth: number; entry: ViewerModel; group: TreeGroup; open: boolean; count: number }
   | { type: 'leaf'; key: string; depth: number; entry: ViewerModel; id: number; leaf: Leaf }
   | { type: 'more'; key: string; depth: number; group: string; shown: number; total: number; next: string }
+
+/**
+ * Virtual segment table: represents 250k+ leaves in a handful of lightweight
+ * slices instead of allocating 250k Row objects on every selection change.
+ */
+type Segment =
+  | { kind: 'root'; rowStart: number; count: 1; key: string; modelId: string; index: number; tree: ModelTree; open: boolean }
+  | { kind: 'group'; rowStart: number; count: 1; key: string; depth: number; modelId: string; group: TreeGroup; open: boolean; itemCount: number }
+  | { kind: 'leaves'; rowStart: number; count: number; depth: number; modelId: string; groupKey: string; leaf: Leaf; ids: readonly number[] }
+  | { kind: 'more'; rowStart: number; count: 1; depth: number; key: string; groupKey: string; shown: number; total: number; next: string }
+
+type SegmentList = { segments: Segment[]; totalRows: number; hasLeaves: boolean }
+
+/** Module-level ModelTree cache so switching Navigator tabs or groupings is instant. */
+const cachedTreesByModel = new WeakMap<LoadedIfc, Map<TreeGrouping, { key: unknown[]; tree: ModelTree }>>()
+const cachedGroupByKey = new WeakMap<ModelTree, Map<string, TreeGroup>>()
+const cachedLeafPositions = new WeakMap<readonly number[], Map<number, number>>()
+
+function groupLookup(tree: ModelTree): Map<string, TreeGroup> {
+  let map = cachedGroupByKey.get(tree)
+  if (!map) {
+    map = new Map()
+    const visit = (group: TreeGroup) => {
+      map!.set(group.key, group)
+      for (const child of group.groups ?? []) visit(child)
+    }
+    for (const group of tree.groups) visit(group)
+    cachedGroupByKey.set(tree, map)
+  }
+  return map
+}
+
+function leafPosition(ids: readonly number[], id: number): number {
+  if (ids.length <= 64) return ids.indexOf(id)
+  let map = cachedLeafPositions.get(ids)
+  if (!map) {
+    map = new Map()
+    for (let i = 0; i < ids.length; i++) map.set(ids[i]!, i)
+    cachedLeafPositions.set(ids, map)
+  }
+  return map.get(id) ?? -1
+}
 
 /** A key that changes when any model's rooms change, and not on every selection. */
 const roomListIds = new WeakMap<object, number>()
@@ -190,35 +232,144 @@ function TreeRow({ row, top, focused, multi, active, swatch, name, figure, marke
   </div>
 }
 
-/** Flattens the expanded tree, or the matches for a query, into rows. */
-function flatten(models: readonly ViewerModel[], trees: ReadonlyMap<string, ModelTree>, state: TreeState, matches: ReadonlyMap<string, ReadonlySet<number>> | null) {
-  const rows: Row[] = []
-  models.forEach((entry, index) => {
-    const tree = trees.get(entry.id)
+/** Builds compact virtual segments for the expanded tree without materializing 250k leaf Row objects. */
+function buildSegments(
+  modelIds: readonly string[],
+  trees: ReadonlyMap<string, ModelTree>,
+  state: Pick<TreeState, 'expanded' | 'limits'>,
+  matches: ReadonlyMap<string, ReadonlySet<number>> | null,
+): SegmentList {
+  const segments: Segment[] = []
+  let rowStart = 0
+  let hasLeaves = false
+  modelIds.forEach((modelId, index) => {
+    const tree = trees.get(modelId)
     if (!tree) return
-    const rootOpen = matches !== null || !state.expanded.has(`!${entry.id}`)
-    rows.push({ type: 'root', key: entry.id, depth: 0, entry, index, tree, open: rootOpen })
+    const rootOpen = matches !== null || !state.expanded.has(`!${modelId}`)
+    segments.push({ kind: 'root', rowStart, count: 1, key: modelId, modelId, index, tree, open: rootOpen })
+    rowStart += 1
     if (!rootOpen) return
-    const found = matches?.get(entry.id)
+    const found = matches?.get(modelId)
     const visit = (group: TreeGroup, depth: number) => {
       const leaves = found ? (group.leaves ?? []).filter(id => found.has(id)) : group.leaves ?? []
-      const start = rows.length
+      const startSeg = segments.length
+      const startRow = rowStart
       const open = found !== undefined || state.expanded.has(group.key)
-      rows.push({ type: 'group', key: group.key, depth, entry, group, open, count: group.ids.length || (group.leaves?.length ?? 0) })
+      segments.push({
+        kind: 'group',
+        rowStart,
+        count: 1,
+        key: group.key,
+        depth,
+        modelId,
+        group,
+        open,
+        itemCount: group.ids.length || (group.leaves?.length ?? 0),
+      })
+      rowStart += 1
       if (!open) return
       for (const child of group.groups ?? []) visit(child, depth + 1)
       const limit = state.limits.get(group.key) ?? LEAF_PAGE
+      const shownCount = Math.min(leaves.length, limit)
       const leaf: Leaf = group.kind === 'rooms' ? 'room' : group.kind === 'grids' ? 'grid' : 'element'
-      // Keyed by group: an element in several materials has a row under each.
-      const key = (id: number) => `${group.key}#${id}`
-      for (const id of leaves.slice(0, limit)) rows.push({ type: 'leaf', key: key(id), depth: depth + 1, entry, id, leaf })
-      if (leaves.length > limit) rows.push({ type: 'more', key: `${group.key}/more`, depth: depth + 1, group: group.key, shown: limit, total: leaves.length, next: key(leaves[limit]!) })
+      if (shownCount > 0) {
+        segments.push({ kind: 'leaves', rowStart, count: shownCount, depth: depth + 1, modelId, groupKey: group.key, leaf, ids: leaves })
+        rowStart += shownCount
+        hasLeaves = true
+      }
+      if (leaves.length > limit) {
+        segments.push({
+          kind: 'more',
+          rowStart,
+          count: 1,
+          depth: depth + 1,
+          key: `${group.key}/more`,
+          groupKey: group.key,
+          shown: limit,
+          total: leaves.length,
+          next: `${group.key}#${leaves[limit]!}`,
+        })
+        rowStart += 1
+      }
       // A search drops groups with no match.
-      if (found && rows.length === start + 1) rows.pop()
+      if (found && segments.length === startSeg + 1) {
+        segments.pop()
+        rowStart = startRow
+      }
     }
     for (const group of tree.groups) visit(group, 1)
   })
-  return rows
+  return { segments, totalRows: rowStart, hasLeaves }
+}
+
+function rowAt(list: SegmentList, modelsById: ReadonlyMap<string, ViewerModel>, rowIndex: number): Row | undefined {
+  if (rowIndex < 0 || rowIndex >= list.totalRows || list.segments.length === 0) return undefined
+  let low = 0, high = list.segments.length - 1
+  while (low <= high) {
+    const mid = (low + high) >> 1
+    const seg = list.segments[mid]!
+    if (rowIndex < seg.rowStart) high = mid - 1
+    else if (rowIndex >= seg.rowStart + seg.count) low = mid + 1
+    else {
+      if (seg.kind === 'more') {
+        return { type: 'more', key: seg.key, depth: seg.depth, group: seg.groupKey, shown: seg.shown, total: seg.total, next: seg.next }
+      }
+      const entry = modelsById.get(seg.modelId)
+      if (!entry) return undefined
+      if (seg.kind === 'root') {
+        return { type: 'root', key: seg.key, depth: 0, entry, index: seg.index, tree: seg.tree, open: seg.open }
+      }
+      if (seg.kind === 'group') {
+        return { type: 'group', key: seg.key, depth: seg.depth, entry, group: seg.group, open: seg.open, count: seg.itemCount }
+      }
+      const offset = rowIndex - seg.rowStart
+      const id = seg.ids[offset]!
+      return { type: 'leaf', key: `${seg.groupKey}#${id}`, depth: seg.depth, entry, id, leaf: seg.leaf }
+    }
+  }
+  return undefined
+}
+
+function findRowIndexByKey(list: SegmentList, key: string | null): number {
+  if (!key) return -1
+  const hash = key.lastIndexOf('#')
+  const leafGroupKey = hash > 0 ? key.slice(0, hash) : null
+  const leafId = hash > 0 ? Number(key.slice(hash + 1)) : Number.NaN
+  for (let i = 0; i < list.segments.length; i++) {
+    const seg = list.segments[i]!
+    if (seg.kind === 'leaves') {
+      if (leafGroupKey !== null && seg.groupKey === leafGroupKey && Number.isFinite(leafId)) {
+        const pos = leafPosition(seg.ids, leafId)
+        if (pos >= 0 && pos < seg.count) return seg.rowStart + pos
+      }
+    } else if (seg.key === key) {
+      return seg.rowStart
+    }
+  }
+  return -1
+}
+
+function findLeafRowIndex(list: SegmentList, modelId: string, id: number): number {
+  for (let i = 0; i < list.segments.length; i++) {
+    const seg = list.segments[i]!
+    if (seg.kind !== 'leaves' || seg.modelId !== modelId) continue
+    const pos = leafPosition(seg.ids, id)
+    if (pos >= 0 && pos < seg.count) return seg.rowStart + pos
+  }
+  return -1
+}
+
+function findFirstLeafRow(list: SegmentList, modelsById: ReadonlyMap<string, ViewerModel>, excludeGrid = false): Extract<Row, { type: 'leaf' }> | undefined {
+  for (let i = 0; i < list.segments.length; i++) {
+    const seg = list.segments[i]!
+    if (seg.kind !== 'leaves' || seg.count <= 0) continue
+    if (excludeGrid && seg.leaf === 'grid') continue
+    const entry = modelsById.get(seg.modelId)
+    if (!entry) continue
+    const id = seg.ids[0]!
+    return { type: 'leaf', key: `${seg.groupKey}#${id}`, depth: seg.depth, entry, id, leaf: seg.leaf }
+  }
+  return undefined
 }
 
 /** The Model tab (spec 3.4, 6.6): Storey | Class | Material, a find field, one virtualised tree. */
@@ -230,36 +381,56 @@ export default function ModelTab() {
   const paletteSeed = useViewerStore(state => state.paletteSeed)
   const geometryMode = useViewerStore(state => state.geometryMode)
   const storeyCut = useViewerStore(shownStoreyCut)
+  const modelTabOpen = useUiStore(state => state.navTab === 'model')
   const documents = useEditStore(state => state.documents)
   const editing = useEditStore(state => !!activeModelId && (state.editingId === activeModelId || !!state.documents[activeModelId]))
   const idsResult = useIdsStore(lensResult)
   const idsModel = useIdsStore(state => state.modelId)
   const failing = lens === 'ids' && idsResult ? { modelId: idsModel, ids: idsResult.failing } : undefined
   const { grouping, query, expanded, limits } = treeStore()
-  const state = useMemo(() => ({ grouping, query, expanded, limits }), [expanded, grouping, limits, query])
+  const deferredQuery = useDeferredValue(query)
+  // Keep a selection-invariant list of model identities so clicking in 3D never
+  // rebuilds tree segments or material palettes.
+  const structuralModelsRef = useRef<readonly ViewerModel[]>([])
+  const structuralModels = structuralModelsRef.current.length === models.length
+    && models.every((entry, i) => {
+      const prev = structuralModelsRef.current[i]
+      return prev !== undefined
+        && prev.id === entry.id
+        && prev.model === entry.model
+        && prev.sceneVersion === entry.sceneVersion
+        && prev.model.unavailableIDs === entry.model.unavailableIDs
+        && prev.model.rooms === entry.model.rooms
+    })
+    ? structuralModelsRef.current
+    : models
+  structuralModelsRef.current = structuralModels
+  const modelsById = useMemo(() => new Map(models.map(entry => [entry.id, entry])), [models])
+  const modelIds = useMemo(() => structuralModels.map(entry => entry.id), [structuralModels])
   // Entity counts and room names change with each edit, without a new scene.
-  const revisions = models.map(entry => documents[entry.id]?.revision ?? 0).join()
-  const treesRef = useRef(new Map<string, { key: unknown[]; tree: ModelTree }>())
+  const revisions = structuralModels.map(entry => documents[entry.id]?.revision ?? 0).join()
   const trees = useMemo(() => {
     const next = new Map<string, ModelTree>()
-    const cache = new Map<string, { key: unknown[]; tree: ModelTree }>()
-    for (const entry of models) {
+    for (const entry of structuralModels) {
       const key = [entry.model, entry.sceneVersion, entry.model.unavailableIDs, entry.model.rooms, grouping, revisions]
-      const cached = treesRef.current.get(entry.id)
-      const tree = cached && cached.key.every((value, index) => value === key[index]) ? cached.tree : buildModelTree(entry.model, grouping, entry.id)
-      cache.set(entry.id, { key, tree })
+      let byGrouping = cachedTreesByModel.get(entry.model)
+      if (!byGrouping) cachedTreesByModel.set(entry.model, byGrouping = new Map())
+      const cached = byGrouping.get(grouping)
+      const tree = cached && cached.key.every((value, index) => value === key[index])
+        ? cached.tree
+        : buildModelTree(entry.model, grouping, entry.id)
+      byGrouping.set(grouping, { key, tree })
       next.set(entry.id, tree)
     }
-    treesRef.current = cache
     return next
-  }, [grouping, models, revisions])
-  const roomsByModel = useMemo(() => new Map(models.map(entry => [entry.id, new Map((entry.model.rooms ?? []).map(room => [room.expressID, room]))])), [models])
-  const roomAreas = useRoomAreas(models)
-  const trimmed = query.trim().toLowerCase()
+  }, [grouping, structuralModels, revisions])
+  const roomsByModel = useMemo(() => new Map(structuralModels.map(entry => [entry.id, new Map((entry.model.rooms ?? []).map(room => [room.expressID, room]))])), [structuralModels])
+  const roomAreas = useRoomAreas(structuralModels)
+  const trimmed = deferredQuery.trim().toLowerCase()
   const matches = useMemo(() => {
     if (!trimmed) return null
     const result = new Map<string, Set<number>>()
-    for (const entry of models) {
+    for (const entry of structuralModels) {
       const tree = trees.get(entry.id)
       const doc = documents[entry.id]
       const rooms = roomsByModel.get(entry.id)!
@@ -271,11 +442,15 @@ export default function ModelTab() {
       result.set(entry.id, found)
     }
     return result
-  }, [documents, models, roomsByModel, trees, trimmed])
-  const rows = useMemo(() => flatten(models, trees, state, matches), [matches, models, state, trees])
-  const classColors = useMemo(() => lens === 'class' ? new Map(models.map(entry => [entry.id, semanticColorMap(entry.model.categories.keys(), paletteSeed)])) : null, [lens, models, paletteSeed])
-  const materialColors = useMemo(() => lens === 'material' ? materialDiagramColors(models) : null, [lens, models])
-  const roomColors = useMemo(() => geometryMode === 'rooms' ? new Map(models.map(entry => [entry.id, roomColorMap(entry.model.rooms ?? [], paletteSeed)])) : null, [geometryMode, models, paletteSeed])
+  }, [documents, structuralModels, roomsByModel, trees, trimmed])
+  const segmentList = useMemo(
+    () => buildSegments(modelIds, trees, { expanded, limits }, matches),
+    [expanded, limits, matches, modelIds, trees],
+  )
+  const totalRows = segmentList.totalRows
+  const classColors = useMemo(() => lens === 'class' ? new Map(structuralModels.map(entry => [entry.id, semanticColorMap(entry.model.categories.keys(), paletteSeed)])) : null, [lens, structuralModels, paletteSeed])
+  const materialColors = useMemo(() => lens === 'material' ? materialDiagramColors(structuralModels) : null, [lens, structuralModels])
+  const roomColors = useMemo(() => geometryMode === 'rooms' ? new Map(structuralModels.map(entry => [entry.id, roomColorMap(entry.model.rooms ?? [], paletteSeed)])) : null, [geometryMode, structuralModels, paletteSeed])
 
   // Virtualised: only the rows in view, plus a margin, are in the DOM.
   const scrollRef = useRef<HTMLDivElement>(null)
@@ -308,15 +483,16 @@ export default function ModelTab() {
     scrollRef.current?.querySelector<HTMLElement>(`[data-key="${CSS.escape(focusKey)}"]`)?.focus({ preventScroll: true })
   })
   const moveFocus = (index: number) => {
-    const row = rows[Math.max(0, Math.min(rows.length - 1, index))]
+    const clamped = Math.max(0, Math.min(totalRows - 1, index))
+    const row = rowAt(segmentList, modelsById, clamped)
     if (!row) return
     focusPending.current = true
     setFocusKey(row.key)
-    scrollToIndex(rows.indexOf(row))
+    scrollToIndex(clamped)
   }
 
   // A selection made elsewhere (3D, a result, the inspector) opens its groups and scrolls to it,
-  // as does one made in Find results once the query clears.
+  // as does one made in Find results once the query clears. Skip work while Navigator is closed.
   const treeSelection = useRef<ElementRef | null>(null)
   const searching = trimmed !== ''
   const setQuery = (value: string) => {
@@ -326,38 +502,46 @@ export default function ModelTab() {
   const rangeAnchor = useRef<ElementRef | null>(null)
   useEffect(() => {
     rangeAnchor.current = rangeAnchorAfterSelection(rangeAnchor.current, primary, treeSelection.current, primary?.modelId ?? '')
-    if (!primary || primary === treeSelection.current) return
+    if (!modelTabOpen || !primary || primary === treeSelection.current) return
     const tree = trees.get(primary.modelId)
     const path = tree?.paths.get(primary.expressID)
     if (!path) return
     const current = treeStore.getState()
     const missing = path.filter(key => !current.expanded.has(key))
-    const group = tree?.groups.flatMap(item => [item, ...item.groups ?? []]).find(item => item.key === path.at(-1))
-    const position = group?.leaves?.indexOf(primary.expressID) ?? -1
-    const limit = current.limits.get(path.at(-1)!) ?? LEAF_PAGE
+    const groupKey = path.at(-1)!
+    const group = groupLookup(tree!).get(groupKey)
+    const position = group?.leaves ? leafPosition(group.leaves, primary.expressID) : -1
+    const limit = current.limits.get(groupKey) ?? LEAF_PAGE
     const rootClosed = current.expanded.has(`!${primary.modelId}`)
     if (missing.length || position >= limit || rootClosed) {
       const next = new Set(current.expanded)
       for (const key of missing) if (key !== primary.modelId) next.add(key)
       next.delete(`!${primary.modelId}`)
-      const nextLimits = position >= limit ? new Map(current.limits).set(path.at(-1)!, Math.ceil((position + 1) / LEAF_PAGE) * LEAF_PAGE) : current.limits
+      const nextLimits = position >= limit ? new Map(current.limits).set(groupKey, Math.ceil((position + 1) / LEAF_PAGE) * LEAF_PAGE) : current.limits
       treeStore.setState({ expanded: next, limits: nextLimits })
     }
-  }, [primary, trees, searching])
+  }, [modelTabOpen, primary, trees, searching])
   useEffect(() => {
-    if (!primary || primary === treeSelection.current) return
-    const index = rows.findIndex(row => row.type === 'leaf' && row.entry.id === primary.modelId && row.id === primary.expressID)
+    if (!modelTabOpen || !primary || primary === treeSelection.current) return
+    const index = findLeafRowIndex(segmentList, primary.modelId, primary.expressID)
     if (index >= 0) scrollToIndex(index)
-  }, [primary, rows, scrollToIndex])
+  }, [modelTabOpen, primary, segmentList, scrollToIndex])
   // A keyboard request to edit with nothing selected lands in the find field.
   useEffect(() => { if (editing && takeEditFocus('filter')) findRef.current?.focus() }, [editing])
 
-  const leafRows = (modelId: string) => rows.filter((row): row is Extract<Row, { type: 'leaf' }> => row.type === 'leaf' && row.leaf !== 'grid' && row.entry.id === modelId)
+  const leafIdsForModel = (modelId: string) => {
+    const ids: number[] = []
+    for (const seg of segmentList.segments) {
+      if (seg.kind !== 'leaves' || seg.leaf === 'grid' || seg.modelId !== modelId) continue
+      for (let i = 0; i < seg.count; i++) ids.push(seg.ids[i]!)
+    }
+    return ids
+  }
   const choose = (entry: ViewerModel, id: number, keyboard: boolean, additive = false, range = false, fallbackAnchor?: number) => {
     const viewer = viewerStore.getState()
     if (range) {
       const anchor = rangeAnchor.current?.modelId === entry.id ? rangeAnchor.current.expressID : fallbackAnchor ?? (primary?.modelId === entry.id ? primary.expressID : undefined)
-      const leaves = leafRows(entry.id).map(row => row.id)
+      const leaves = leafIdsForModel(entry.id)
       const start = anchor === undefined ? -1 : leaves.indexOf(anchor), end = leaves.indexOf(id)
       if (start >= 0 && end >= 0) {
         rangeAnchor.current = { modelId: entry.id, expressID: leaves[start] }
@@ -418,13 +602,13 @@ export default function ModelTab() {
   }
   const onKey = (row: Row, event: KeyboardEvent<HTMLDivElement>) => {
     if (event.target !== event.currentTarget) return
-    const index = rows.indexOf(row)
+    const index = findRowIndexByKey(segmentList, row.key)
     const expandable = row.type === 'root' || row.type === 'group'
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp' || event.key === 'Home' || event.key === 'End') {
       event.preventDefault()
-      const next = event.key === 'Home' ? 0 : event.key === 'End' ? rows.length - 1 : index + (event.key === 'ArrowDown' ? 1 : -1)
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? totalRows - 1 : index + (event.key === 'ArrowDown' ? 1 : -1)
       if (next < 0) { findRef.current?.focus(); return }
-      const target = rows[next]
+      const target = rowAt(segmentList, modelsById, next)
       if (event.shiftKey && row.type === 'leaf' && target?.type === 'leaf' && target.entry === row.entry) choose(row.entry, target.id, true, event.ctrlKey || event.metaKey, true, row.id)
       moveFocus(next)
     } else if (event.key === 'ArrowRight' && expandable) {
@@ -434,7 +618,10 @@ export default function ModelTab() {
     } else if (event.key === 'ArrowLeft') {
       event.preventDefault()
       if (expandable && row.open) { twistRow(row); return }
-      for (let parent = index - 1; parent >= 0; parent--) if (rows[parent]!.depth < row.depth) { moveFocus(parent); return }
+      for (let parent = index - 1; parent >= 0; parent--) {
+        const candidate = rowAt(segmentList, modelsById, parent)
+        if (candidate && candidate.depth < row.depth) { moveFocus(parent); return }
+      }
     } else if (event.key === 'Enter' || event.key === ' ') {
       event.preventDefault()
       onRow(row, { detail: 0, shiftKey: false, ctrlKey: event.ctrlKey, metaKey: event.metaKey } as MouseEvent)
@@ -445,17 +632,18 @@ export default function ModelTab() {
     const edit = editStore.getState()
     if (edit.editingId === row.entry.id && !edit.busy) void edit.inspect(row.entry.id, row.id).catch(() => {})
   }
-  const firstMatch = rows.find((row): row is Extract<Row, { type: 'leaf' }> => row.type === 'leaf')
+  const firstMatch = useMemo(() => trimmed ? findFirstLeafRow(segmentList, modelsById) : undefined, [modelsById, segmentList, trimmed])
   useEffect(() => {
     const edit = editStore.getState()
     if (trimmed && firstMatch && edit.editingId === firstMatch.entry.id && !edit.busy) void edit.inspect(firstMatch.entry.id, firstMatch.id).catch(() => {})
   }, [firstMatch, trimmed])
 
   const first = Math.max(0, Math.floor(view.top / rowHeight) - OVERSCAN)
-  const last = Math.min(rows.length, Math.ceil((view.top + view.height) / rowHeight) + OVERSCAN)
-  const tabStop = rows.some(row => row.key === focusKey) ? focusKey : rows[0]?.key
+  const last = Math.min(totalRows, Math.ceil((view.top + view.height) / rowHeight) + OVERSCAN)
+  const focusIndex = useMemo(() => findRowIndexByKey(segmentList, focusKey), [focusKey, segmentList])
+  const stopIndex = focusIndex >= 0 ? focusIndex : totalRows > 0 ? 0 : -1
+  const tabStop = stopIndex >= 0 ? rowAt(segmentList, modelsById, stopIndex)?.key : undefined
   // The tab stop stays in the DOM when it scrolls out of the window, so Tab and focus never land elsewhere.
-  const stopIndex = rows.findIndex(row => row.key === tabStop)
   const shown = stopIndex >= 0 && (stopIndex < first || stopIndex >= last)
     ? (stopIndex < first ? [stopIndex] : []).concat(range(first, last), stopIndex >= last ? [stopIndex] : [])
     : range(first, last)
@@ -483,24 +671,25 @@ export default function ModelTab() {
       </span>
       <label className="find"><Search {...SMALL_ICON} />
         <input ref={findRef} aria-label="Find element" placeholder="Find" value={query} onChange={event => setQuery(event.target.value)} onKeyDown={event => {
-          const leaf = rows.find((row): row is Extract<Row, { type: 'leaf' }> => row.type === 'leaf' && row.leaf !== 'grid')
+          const leaf = findFirstLeafRow(segmentList, modelsById, true)
           if (event.key === 'Enter' && leaf) { event.preventDefault(); choose(leaf.entry, leaf.id, true) }
-          if (event.key === 'ArrowDown' && rows.length) { event.preventDefault(); moveFocus(0) }
+          if (event.key === 'ArrowDown' && totalRows) { event.preventDefault(); moveFocus(0) }
           if (event.key === 'Escape' && query) { event.preventDefault(); event.stopPropagation(); setQuery('') }
         }} />
       </label>
     </div>
     <div ref={scrollRef} className="sheet-scroll tree-scroll" onScroll={event => setView({ top: event.currentTarget.scrollTop, height: event.currentTarget.clientHeight || 800 })}>
-      <div role="tree" aria-label="Model elements" aria-multiselectable="true" className="tree" style={{ height: rows.length * rowHeight }}>
+      <div role="tree" aria-label="Model elements" aria-multiselectable="true" className="tree" style={{ height: totalRows * rowHeight }}>
         {shown.map(index => {
-          const row = rows[index]!
+          const row = rowAt(segmentList, modelsById, index)
+          if (!row) return null
           const { name, figure, marker, swatch } = describe(row)
           const cut = row.type === 'group' && row.group.kind === 'storey' && storeyCut?.modelId === row.entry.id && storeyCut.expressID === row.group.level
           return <TreeRow key={row.key} row={row} top={index * rowHeight} focused={row.key === tabStop} multi={models.length > 1} active={row.type === 'root' && row.entry === active}
-            swatch={swatch} name={name} figure={figure} marker={marker} cut={cut} onRow={onRow} onDouble={onDouble} onKey={onKey} onTwist={key => twistRow(rows.find(item => item.key === key)!)} onPrefetch={prefetch} />
+            swatch={swatch} name={name} figure={figure} marker={marker} cut={cut} onRow={onRow} onDouble={onDouble} onKey={onKey} onTwist={() => twistRow(row)} onPrefetch={prefetch} />
         })}
       </div>
-      {trimmed && !rows.some(row => row.type === 'leaf') && <p className="tree-empty">No elements match “{query.trim()}”.</p>}
+      {trimmed && !segmentList.hasLeaves && <p className="tree-empty">No elements match “{query.trim()}”.</p>}
     </div>
   </>
 }

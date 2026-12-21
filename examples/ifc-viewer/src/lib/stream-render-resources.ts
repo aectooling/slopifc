@@ -19,21 +19,26 @@ import {
 } from '@aectooling/slopifc-wasm'
 import {
   createMaterial,
-  createOpaqueBatchMaterial,
+  createStaticChunkMaterial,
+  createStaticChunkSlotTexture,
   createTightGeometry,
   isOpaque,
   LARGE_SCENE_INSTANCE_THRESHOLD,
   MAX_BATCHED_VERTICES_16BIT,
   ViewerRenderResources,
   type BatchedGeometryRef,
+  type StaticGeometryRef,
   type StreamedBatchDelta,
   type ViewerBatchedGroup,
   type ViewerFallbackGroup,
   type ViewerRenderGroup,
+  type ViewerStaticChunkGroup,
 } from './batched-mesh-groups'
 
 const FALLBACK_BATCH_FLAGS = INSTANCE_FLAG_MIRRORED | INSTANCE_FLAG_NO_INSTANCING
-const SPATIAL_TILE_SIZE = 250
+const SPATIAL_TILE_SIZE = 750
+const STATIC_TILE_TARGET_VERTICES = 60_000
+const MAX_PENDING_TILE_VERTICES = 3_000_000
 
 type TypedElement<A> = A extends BigUint64Array ? bigint : number
 
@@ -178,6 +183,26 @@ type PackedInstanceItem = {
   globalMaterialIndex: number
   srcInstanceOffset: number
   spatialKey: number
+  tileX: number
+  tileY: number
+}
+
+type TileAccumulator = {
+  key: number
+  originX: number
+  originY: number
+  originZ: number
+  positions: GrowableFloat32
+  indices: GrowableTyped<Uint32Array>
+  slots: GrowableTyped<Uint16Array>
+  slotInstanceIndices: number[]
+  slotGeometryIndices: number[]
+  slotMaterialIndices: number[]
+  slotVertexStarts: number[]
+  slotVertexCounts: number[]
+  slotIndexStarts: number[]
+  slotIndexCounts: number[]
+  vertexCount: number
 }
 
 const EMPTY_U8 = new Uint8Array(0)
@@ -192,7 +217,13 @@ const IDENTITY_F64 = Float64Array.from([
 /** Dispose GPU objects from a delta that could not be attached (e.g. aborted mid-stream). */
 export function disposeStreamedDelta(delta: StreamedBatchDelta): void {
   for (const group of delta.groups) {
-    if (group.kind !== 'fallback') group.mesh.dispose()
+    if (group.kind === 'static') {
+      group.mesh.geometry.dispose()
+      group.slotTexture.dispose()
+      group.hiddenSavedIndices.clear()
+    } else if (group.kind !== 'fallback') {
+      group.mesh.dispose()
+    }
   }
   for (const material of delta.newMaterials) material.dispose()
   for (const geometry of delta.newFallbackGeometries.values()) geometry.dispose()
@@ -252,11 +283,16 @@ export class StreamedRenderBuilder {
   private readonly colorBatchedMaterials = new Set<MeshStandardMaterial>()
   private readonly materialIndexByMaterial = new Map<MeshStandardMaterial, number>()
   private readonly batchedGeometryLookup = new Map<number, BatchedGeometryRef>()
+  private readonly staticGeometryLookup = new Map<number, StaticGeometryRef>()
+
+  // 500 m spatial tile accumulators for opaque single-draw static chunks
+  private readonly pendingTiles = new Map<number, TileAccumulator>()
+  private pendingTileVertices = 0
+  private readonly scratchColor = new Color()
 
   // Material dedup maps shared across batches (remain valid even after transfer)
   private readonly transparentMaterialByIndex = new Map<number, MeshStandardMaterial>()
   private readonly fallbackMaterialByIndex = new Map<number, MeshStandardMaterial>()
-  private sharedOpaqueMaterial: MeshStandardMaterial | null = null
 
   // Reusable scratch objects for fast BatchedMesh.addGeometry() without per-geometry GC churn
   private readonly scratchGeometry = new BufferGeometry()
@@ -278,19 +314,6 @@ export class StreamedRenderBuilder {
   get instanceCount() { return this.instGeometryIndices.length }
   get triangleCount() { return this.totalTriangles }
   get streamedBatchCount() { return this.batchCount }
-
-  private ensureOpaqueMaterial(newMaterials: MeshStandardMaterial[], newColorBatched: MeshStandardMaterial[]): MeshStandardMaterial {
-    if (this.sharedOpaqueMaterial === null) {
-      this.sharedOpaqueMaterial = createOpaqueBatchMaterial()
-      newMaterials.push(this.sharedOpaqueMaterial)
-      newColorBatched.push(this.sharedOpaqueMaterial)
-      if (!this.transferredToResources) {
-        this.materials.add(this.sharedOpaqueMaterial)
-        this.colorBatchedMaterials.add(this.sharedOpaqueMaterial)
-      }
-    }
-    return this.sharedOpaqueMaterial
-  }
 
   private resolveMaterialIndex(batch: IfcRenderData, localIndex: number): number {
     const offset = localIndex * 4
@@ -444,6 +467,7 @@ export class StreamedRenderBuilder {
     const newColorBatchedMaterials: MeshStandardMaterial[] = []
     const newMaterialIndices = new Map<MeshStandardMaterial, number>()
     const newBatchedGeometryLookup = new Map<number, BatchedGeometryRef>()
+    const newStaticGeometryLookup = new Map<number, StaticGeometryRef>()
     const newFallbackGeometries = new Map<number, BufferGeometry>()
 
     if (batch.instances.count === 0) {
@@ -454,6 +478,7 @@ export class StreamedRenderBuilder {
         newColorBatchedMaterials,
         newMaterialIndices,
         newBatchedGeometryLookup,
+        newStaticGeometryLookup,
         newFallbackGeometries,
         instanceStart,
         instanceCount: 0,
@@ -548,8 +573,8 @@ export class StreamedRenderBuilder {
         this.instFlags.push(batch.instances.flags[srcInst] ?? 0)
         deltaTriangles += triCount
 
-        let cx = (batch.instances.matrices[srcMatOffset + 12] ?? 0)
-        let cy = (batch.instances.matrices[srcMatOffset + 13] ?? 0)
+        let cx = (batch.instances.matrices[srcMatOffset + 12] ?? 0) + dx
+        let cy = (batch.instances.matrices[srcMatOffset + 13] ?? 0) + dy
         if (batch.geometries.bounds !== undefined) {
           const bo = localGeomIndex * 6
           const minX = batch.geometries.bounds[bo] ?? 0
@@ -564,9 +589,9 @@ export class StreamedRenderBuilder {
           scratchMatrix.fromArray(this.instMatrices.subarray(matrixOffset, matrixOffset + 16))
           this.modelBoundsBox.union(scratchBox.applyMatrix4(scratchMatrix))
         }
-        const tileX = Math.floor(cx / SPATIAL_TILE_SIZE) + 32768
-        const tileY = Math.floor(cy / SPATIAL_TILE_SIZE) + 32768
-        const spatialKey = (tileX * 65536) + (tileY & 0xffff)
+        const tileX = Math.floor(cx / SPATIAL_TILE_SIZE)
+        const tileY = Math.floor(cy / SPATIAL_TILE_SIZE)
+        const spatialKey = ((tileX + 32768) * 65536) + ((tileY + 32768) & 0xffff)
 
         const item: PackedInstanceItem = {
           localGeometryIndex: localGeomIndex,
@@ -575,6 +600,8 @@ export class StreamedRenderBuilder {
           globalMaterialIndex: globalMatIndex,
           srcInstanceOffset: srcMatOffset,
           spatialKey,
+          tileX,
+          tileY,
         }
         if (isFallback) {
           fallbackItems.push(item)
@@ -602,18 +629,20 @@ export class StreamedRenderBuilder {
     let deltaRepackedBytes = 0
     try {
       if (opaqueItems.length > 0) {
-        // Spatially cluster items into 250 m tiles before chunking so each
-        // 65,535-vertex BatchedMesh gets a tight frustum-cullable bounding sphere.
-        opaqueItems.sort((a, b) => a.spatialKey - b.spatialKey)
-        const opaqueMaterial = this.ensureOpaqueMaterial(newMaterials, newColorBatchedMaterials)
-        deltaRepackedBytes += this.packItemsIntoBatchedMeshes(
+        // Bucket opaque items into 500 m spatial tiles and pack each tile into a
+        // single-draw StaticChunk Mesh (1 gl.drawElements instead of hundreds of
+        // emulated D3D11 multi-draw sub-draws, with tight <=500 m frustum bounds).
+        deltaRepackedBytes += this.accumulateOpaqueStaticTiles(
           batch,
           opaqueItems,
-          opaqueMaterial,
-          true,
-          batchOffset,
+          dx,
+          dy,
+          dz,
+          this.batchCount === 1,
           deltaGroups,
-          newBatchedGeometryLookup,
+          newMaterials,
+          newColorBatchedMaterials,
+          newStaticGeometryLookup,
         )
       }
       for (const [globalMatIndex, items] of transparentByMaterial) {
@@ -656,6 +685,7 @@ export class StreamedRenderBuilder {
         newColorBatchedMaterials,
         newMaterialIndices,
         newBatchedGeometryLookup,
+        newStaticGeometryLookup,
         newFallbackGeometries,
         instanceStart,
         instanceCount: 0,
@@ -674,6 +704,7 @@ export class StreamedRenderBuilder {
       for (const g of deltaGroups) this.groups.push(g)
       for (const f of deltaFallbackItems) this.fallbackItems.push(f)
       for (const [gi, ref] of newBatchedGeometryLookup) this.batchedGeometryLookup.set(gi, ref)
+      for (const [gi, ref] of newStaticGeometryLookup) this.staticGeometryLookup.set(gi, ref)
       for (const [gi, geom] of newFallbackGeometries) this.fallbackGeometries[gi] = geom
     }
 
@@ -684,12 +715,296 @@ export class StreamedRenderBuilder {
       newColorBatchedMaterials,
       newMaterialIndices,
       newBatchedGeometryLookup,
+      newStaticGeometryLookup,
       newFallbackGeometries,
       instanceStart,
       instanceCount: this.instGeometryIndices.length - instanceStart,
       triangleCount: deltaTriangles,
       repackedByteLength: deltaRepackedBytes,
       repackMs: deltaRepackMs,
+    }
+  }
+
+  private getOrCreateTile(tileKey: number, tileX: number, tileY: number): TileAccumulator {
+    let acc = this.pendingTiles.get(tileKey)
+    if (acc === undefined) {
+      acc = {
+        key: tileKey,
+        originX: tileX * SPATIAL_TILE_SIZE,
+        originY: tileY * SPATIAL_TILE_SIZE,
+        originZ: 0,
+        positions: new GrowableFloat32(4096 * 3),
+        indices: new GrowableTyped(Uint32Array, 4096 * 3),
+        slots: new GrowableTyped(Uint16Array, 4096),
+        slotInstanceIndices: [],
+        slotGeometryIndices: [],
+        slotMaterialIndices: [],
+        slotVertexStarts: [],
+        slotVertexCounts: [],
+        slotIndexStarts: [],
+        slotIndexCounts: [],
+        vertexCount: 0,
+      }
+      this.pendingTiles.set(tileKey, acc)
+    }
+    return acc
+  }
+
+  private flushTileAccumulator(
+    acc: TileAccumulator,
+    outGroups: ViewerRenderGroup[],
+    newMaterials: MeshStandardMaterial[],
+    newColorBatchedMaterials: MeshStandardMaterial[],
+    newStaticGeometryLookup: Map<number, StaticGeometryRef>,
+  ): number {
+    this.pendingTiles.delete(acc.key)
+    this.pendingTileVertices = Math.max(0, this.pendingTileVertices - acc.vertexCount)
+    if (acc.vertexCount === 0 || acc.slotInstanceIndices.length === 0) return 0
+
+    const positions = acc.positions.toTrimmed()
+    const rawIndices = acc.indices.view()
+    const useUint16 = acc.vertexCount <= MAX_BATCHED_VERTICES_16BIT
+    const indices = useUint16 ? Uint16Array.from(rawIndices) : acc.indices.toTrimmed()
+    const slots = acc.slots.toTrimmed()
+
+    const geometry = new BufferGeometry()
+    geometry.setAttribute('position', new BufferAttribute(positions, 3))
+    geometry.setAttribute('aSlot', new BufferAttribute(slots, 1, false))
+    geometry.setIndex(new BufferAttribute(indices, 1))
+    geometry.computeBoundingBox()
+    geometry.computeBoundingSphere()
+
+    const slotCount = acc.slotInstanceIndices.length
+    const { slotTexture, slotData } = createStaticChunkSlotTexture(slotCount)
+    const color = this.scratchColor
+    for (let s = 0; s < slotCount; s++) {
+      const mo = acc.slotMaterialIndices[s]! * 4
+      color.setRGB(
+        this.materialRgba.at(mo) ?? 1,
+        this.materialRgba.at(mo + 1) ?? 1,
+        this.materialRgba.at(mo + 2) ?? 1,
+        SRGBColorSpace,
+      )
+      const o = s * 4
+      slotData[o] = color.r
+      slotData[o + 1] = color.g
+      slotData[o + 2] = color.b
+      slotData[o + 3] = 1
+    }
+    slotTexture.needsUpdate = true
+
+    const material = createStaticChunkMaterial(slotTexture)
+    newMaterials.push(material)
+    newColorBatchedMaterials.push(material)
+    if (!this.transferredToResources) {
+      this.materials.add(material)
+      this.colorBatchedMaterials.add(material)
+    }
+
+    const mesh = new Mesh(geometry, material)
+    const batchOffset: readonly [number, number, number] | undefined =
+      acc.originX !== 0 || acc.originY !== 0 || acc.originZ !== 0
+        ? [acc.originX, acc.originY, acc.originZ]
+        : undefined
+    if (batchOffset !== undefined) {
+      mesh.matrix.makeTranslation(batchOffset[0], batchOffset[1], batchOffset[2])
+    }
+    mesh.matrixAutoUpdate = false
+    mesh.matrixWorldNeedsUpdate = true
+    mesh.frustumCulled = true
+
+    const visibility = new Uint8Array(slotCount)
+    visibility.fill(1)
+    const group: ViewerStaticChunkGroup = {
+      kind: 'static',
+      mesh,
+      material,
+      slotTexture,
+      slotData,
+      sourceInstanceIndices: acc.slotInstanceIndices,
+      slotVertexStarts: Uint32Array.from(acc.slotVertexStarts),
+      slotVertexCounts: Uint32Array.from(acc.slotVertexCounts),
+      slotIndexStarts: Uint32Array.from(acc.slotIndexStarts),
+      slotIndexCounts: Uint32Array.from(acc.slotIndexCounts),
+      slotAppliedOffsets: new Float32Array(slotCount),
+      hiddenSavedIndices: new Map(),
+      ...(batchOffset === undefined ? {} : { batchOffset }),
+      colorBatched: true,
+      visibility,
+      geometryCount: slotCount,
+    }
+    outGroups.push(group)
+
+    for (let s = 0; s < slotCount; s++) {
+      const gi = acc.slotGeometryIndices[s]!
+      if (!newStaticGeometryLookup.has(gi) && !this.staticGeometryLookup.has(gi)) {
+        newStaticGeometryLookup.set(gi, {
+          group,
+          slot: s,
+          instanceIndex: acc.slotInstanceIndices[s]!,
+        })
+      }
+    }
+
+    return positions.byteLength + indices.byteLength + slots.byteLength + slotData.byteLength
+  }
+
+  private accumulateOpaqueStaticTiles(
+    batch: IfcRenderData,
+    items: readonly PackedInstanceItem[],
+    dx: number,
+    dy: number,
+    dz: number,
+    flushAllImmediately: boolean,
+    outGroups: ViewerRenderGroup[],
+    newMaterials: MeshStandardMaterial[],
+    newColorBatchedMaterials: MeshStandardMaterial[],
+    newStaticGeometryLookup: Map<number, StaticGeometryRef>,
+  ): number {
+    let repackedBytes = 0
+    const stride = batch.vertexStride
+    const matrices = batch.instances.matrices
+
+    for (let idx = 0; idx < items.length; idx++) {
+      const item = items[idx]!
+      const g = item.localGeometryIndex
+      const vCount = batch.geometries.vertexCounts[g] ?? 0
+      const iCount = batch.geometries.indexCounts[g] ?? 0
+      if (vCount === 0 || iCount === 0) continue
+
+      const vChunk = batch.vertexChunks[batch.geometries.vertexChunkIndices[g] ?? 0]
+      const iChunk = batch.indexChunks[batch.geometries.indexChunkIndices[g] ?? 0]
+      if (vChunk === undefined || iChunk === undefined) continue
+
+      let acc = this.getOrCreateTile(item.spatialKey, item.tileX, item.tileY)
+      if (acc.vertexCount > 0 && (acc.vertexCount + vCount > MAX_BATCHED_VERTICES_16BIT || acc.slotInstanceIndices.length >= 65_535)) {
+        repackedBytes += this.flushTileAccumulator(
+          acc,
+          outGroups,
+          newMaterials,
+          newColorBatchedMaterials,
+          newStaticGeometryLookup,
+        )
+        acc = this.getOrCreateTile(item.spatialKey, item.tileX, item.tileY)
+      }
+
+      const vOffset = batch.geometries.vertexOffsets[g] ?? 0
+      const iOffset = batch.geometries.indexOffsets[g] ?? 0
+      const baseVertex = acc.vertexCount
+      const slotId = acc.slotInstanceIndices.length
+      const indexStart = acc.indices.length
+
+      // Bake local instance matrix + Float64 RTC shift into tile-local vertex positions.
+      const mo = item.srcInstanceOffset
+      const m0 = matrices[mo] ?? 1, m1 = matrices[mo + 1] ?? 0, m2 = matrices[mo + 2] ?? 0
+      const m4 = matrices[mo + 4] ?? 0, m5 = matrices[mo + 5] ?? 1, m6 = matrices[mo + 6] ?? 0
+      const m8 = matrices[mo + 8] ?? 0, m9 = matrices[mo + 9] ?? 0, m10 = matrices[mo + 10] ?? 1
+      const tx = (matrices[mo + 12] ?? 0) + (dx - acc.originX)
+      const ty = (matrices[mo + 13] ?? 0) + (dy - acc.originY)
+      const tz = (matrices[mo + 14] ?? 0) + (dz - acc.originZ)
+
+      for (let v = 0; v < vCount; v++) {
+        const src = (vOffset + v) * stride
+        const x = vChunk[src] ?? 0
+        const y = vChunk[src + 1] ?? 0
+        const z = vChunk[src + 2] ?? 0
+        acc.positions.push(m0 * x + m4 * y + m8 * z + tx)
+        acc.positions.push(m1 * x + m5 * y + m9 * z + ty)
+        acc.positions.push(m2 * x + m6 * y + m10 * z + tz)
+        acc.slots.push(slotId)
+      }
+      for (let i = 0; i < iCount; i++) {
+        acc.indices.push(baseVertex + ((iChunk[iOffset + i] ?? vOffset) - vOffset))
+      }
+
+      acc.slotInstanceIndices.push(item.globalInstanceIndex)
+      acc.slotGeometryIndices.push(item.globalGeometryIndex)
+      acc.slotMaterialIndices.push(item.globalMaterialIndex)
+      acc.slotVertexStarts.push(baseVertex)
+      acc.slotVertexCounts.push(vCount)
+      acc.slotIndexStarts.push(indexStart)
+      acc.slotIndexCounts.push(iCount)
+      acc.vertexCount += vCount
+      this.pendingTileVertices += vCount
+
+      if (acc.vertexCount >= STATIC_TILE_TARGET_VERTICES) {
+        repackedBytes += this.flushTileAccumulator(
+          acc,
+          outGroups,
+          newMaterials,
+          newColorBatchedMaterials,
+          newStaticGeometryLookup,
+        )
+      }
+    }
+
+    if (flushAllImmediately) {
+      for (const acc of [...this.pendingTiles.values()]) {
+        repackedBytes += this.flushTileAccumulator(
+          acc,
+          outGroups,
+          newMaterials,
+          newColorBatchedMaterials,
+          newStaticGeometryLookup,
+        )
+      }
+    } else if (this.pendingTileVertices >= MAX_PENDING_TILE_VERTICES) {
+      // Flush the fullest pending tiles so live streaming stays smooth without fragmenting tiles.
+      const sorted = [...this.pendingTiles.values()].sort((a, b) => b.vertexCount - a.vertexCount)
+      const flushCount = Math.min(8, sorted.length)
+      for (let i = 0; i < flushCount; i++) {
+        repackedBytes += this.flushTileAccumulator(
+          sorted[i]!,
+          outGroups,
+          newMaterials,
+          newColorBatchedMaterials,
+          newStaticGeometryLookup,
+        )
+      }
+    }
+
+    return repackedBytes
+  }
+
+  /** Flush all remaining buffered spatial tiles into static chunks (call at end of stream). */
+  flushPendingTiles(): StreamedBatchDelta | null {
+    if (this.disposed || this.pendingTiles.size === 0) return null
+    const started = performance.now()
+    const deltaGroups: ViewerRenderGroup[] = []
+    const newMaterials: MeshStandardMaterial[] = []
+    const newColorBatchedMaterials: MeshStandardMaterial[] = []
+    const newStaticGeometryLookup = new Map<number, StaticGeometryRef>()
+    let repackedBytes = 0
+    for (const acc of [...this.pendingTiles.values()]) {
+      repackedBytes += this.flushTileAccumulator(
+        acc,
+        deltaGroups,
+        newMaterials,
+        newColorBatchedMaterials,
+        newStaticGeometryLookup,
+      )
+    }
+    const repackMs = performance.now() - started
+    this.repackedByteLength += repackedBytes
+    this.repackMs += repackMs
+    if (!this.transferredToResources) {
+      for (const g of deltaGroups) this.groups.push(g)
+      for (const [gi, ref] of newStaticGeometryLookup) this.staticGeometryLookup.set(gi, ref)
+    }
+    return {
+      groups: deltaGroups,
+      fallbackItems: [],
+      newMaterials,
+      newColorBatchedMaterials,
+      newMaterialIndices: new Map(),
+      newBatchedGeometryLookup: new Map(),
+      newStaticGeometryLookup,
+      newFallbackGeometries: new Map(),
+      instanceStart: this.instGeometryIndices.length,
+      instanceCount: 0,
+      triangleCount: 0,
+      repackedByteLength: repackedBytes,
+      repackMs,
     }
   }
 
@@ -953,6 +1268,7 @@ export class StreamedRenderBuilder {
       colorBatchedMaterials: new Set(this.colorBatchedMaterials),
       materialIndexByMaterial: new Map(this.materialIndexByMaterial),
       batchedGeometryLookup: new Map(this.batchedGeometryLookup),
+      staticGeometryLookup: new Map(this.staticGeometryLookup),
       repackedByteLength: this.repackedByteLength,
       repackMs: this.repackMs,
     })
@@ -965,6 +1281,7 @@ export class StreamedRenderBuilder {
     this.colorBatchedMaterials.clear()
     this.materialIndexByMaterial.clear()
     this.batchedGeometryLookup.clear()
+    this.staticGeometryLookup.clear()
     this.transferredToResources = true
     return resources
   }
@@ -1039,6 +1356,7 @@ export class StreamedRenderBuilder {
   /** Standalone mode: transfer all built GPU groups into a ViewerRenderResources instance. */
   finish(renderData: IfcRenderData, rootMatrix: Matrix4): ViewerRenderResources {
     if (this.disposed) throw new Error('StreamedRenderBuilder has been disposed')
+    this.flushPendingTiles()
     const perObjectCulling = renderData.instances.count <= LARGE_SCENE_INSTANCE_THRESHOLD
     for (const group of this.groups) {
       if (group.kind === 'batched') {
@@ -1057,6 +1375,7 @@ export class StreamedRenderBuilder {
       colorBatchedMaterials: this.colorBatchedMaterials,
       materialIndexByMaterial: this.materialIndexByMaterial,
       batchedGeometryLookup: this.batchedGeometryLookup,
+      staticGeometryLookup: this.staticGeometryLookup,
       repackedByteLength: this.repackedByteLength,
       repackMs: this.repackMs,
     })
@@ -1067,9 +1386,17 @@ export class StreamedRenderBuilder {
     if (this.disposed) return
     this.disposed = true
     this.scratchGeometry.dispose()
+    this.pendingTiles.clear()
+    this.pendingTileVertices = 0
     if (!this.transferredToResources) {
       for (const group of this.groups) {
-        if (group.kind !== 'fallback') group.mesh.dispose()
+        if (group.kind === 'static') {
+          group.mesh.geometry.dispose()
+          group.slotTexture.dispose()
+          group.hiddenSavedIndices.clear()
+        } else if (group.kind !== 'fallback') {
+          group.mesh.dispose()
+        }
       }
       for (const material of this.materials) material.dispose()
       for (const geometry of this.fallbackGeometries) geometry?.dispose()
@@ -1081,5 +1408,6 @@ export class StreamedRenderBuilder {
     this.colorBatchedMaterials.clear()
     this.materialIndexByMaterial.clear()
     this.batchedGeometryLookup.clear()
+    this.staticGeometryLookup.clear()
   }
 }

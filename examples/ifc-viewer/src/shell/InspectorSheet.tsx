@@ -10,7 +10,7 @@ export default function InspectorSheet({ head }: { head?: ReactNode }) {
   const hasModels = useViewerStore(state => state.models.length > 0)
   const shown = open && hasModels
   return <section className={`sheet sheet-insp${full ? ' full' : ''}`} aria-label="Inspector" tabIndex={-1} hidden={!shown}>
-    {hasModels && <>
+    {shown && <>
       {head}
       <div className="sheet-scroll"><Inspector closable={!head} /></div>
     </>}

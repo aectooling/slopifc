@@ -19,6 +19,7 @@ import {
   Box3Helper,
   Color,
   BufferGeometry,
+  DirectionalLight,
   DoubleSide,
   EdgesGeometry,
   Euler,
@@ -50,6 +51,8 @@ import TranslucentInstances from './components/TranslucentInstances'
 import { roomColorMap } from './lib/room-data'
 import { OccludedHtml } from './components/OccludedHtml'
 import { isOpaque, type ViewerRenderMesh, type ViewerRenderResources } from './lib/batched-mesh-groups'
+import { instancesForExpressID } from './lib/model-lookup'
+import { BVH_INSTANCE_THRESHOLD, pickStaticChunksWithBvh } from './lib/raycast-bvh'
 import {
   cameraSnapAngles,
   MAX_POLAR_ANGLE,
@@ -332,6 +335,11 @@ const ModelMeshes = memo(function ModelMeshes({
     )
     invalidate()
   }, [colorMode, invalidate, materialColors, renderResources])
+  const prevShadowAppearance = useRef<{
+    ghostedIds: ReadonlySet<number>
+    forceOpaque: boolean
+    compared?: ReadonlyMap<number, IfcCompareProductStatus>
+  } | null>(null)
   useLayoutEffect(() => {
     if (renderResources.disposed) return
     renderResources.setAppearance(
@@ -342,7 +350,15 @@ const ModelMeshes = memo(function ModelMeshes({
       selectedIds,
       compared,
     )
-    renderer.shadowMap.needsUpdate = true
+    const prev = prevShadowAppearance.current
+    const shadowRelevantChanged = prev === null
+      || prev.ghostedIds !== ghostedIds
+      || prev.forceOpaque !== forceOpaque
+      || prev.compared !== compared
+    prevShadowAppearance.current = { ghostedIds, forceOpaque, compared }
+    if (renderResources.shadowsEnabled && shadowRelevantChanged) {
+      renderer.shadowMap.needsUpdate = true
+    }
     invalidate()
   }, [appearanceColors, compared, dimmedIds, forceOpaque, ghostedIds, invalidate, renderer, renderResources, selectedIds])
   useLayoutEffect(() => {
@@ -745,6 +761,7 @@ function OpeningOverlays({
 
 function WorkspacePicker({
   models,
+  pickerModels,
   geometryMode,
   showOpenings,
   verticalOffsets,
@@ -759,6 +776,7 @@ function WorkspacePicker({
   overlayInteraction,
 }: {
   models: readonly ViewerModel[]
+  pickerModels: readonly ViewerModel[]
   geometryMode: ViewerGeometryMode
   showOpenings: boolean
   verticalOffsets: ReadonlyMap<string, ReadonlyMap<number, number>>
@@ -786,13 +804,21 @@ function WorkspacePicker({
     }
     const owners = new Map<object, PickerOwner>()
     const pickers: Mesh[] = []
+    const staticBvhModels: { modelId: string; model: LoadedIfc }[] = []
     const resources: ViewerRenderResources[] = []
     const ownedGeometries: BufferGeometry[] = []
     const matrix = new Matrix4()
-    for (const entry of models) {
+    for (const entry of pickerModels) {
       if (!entry.visible || entry.sceneUnavailable || entry.model.streaming || entry.model.renderResources.disposed) continue
       resources.push(entry.model.renderResources)
+      const useStaticBvh = entry.model.instances.length >= BVH_INSTANCE_THRESHOLD
+        && entry.model.renderResources.groups.some(g => g.kind === 'static')
+        && (verticalOffsets.get(entry.id)?.size ?? 0) === 0
+      if (useStaticBvh) {
+        staticBvhModels.push({ modelId: entry.id, model: entry.model })
+      }
       for (const group of entry.model.renderResources.groups) {
+        if (useStaticBvh && group.kind === 'static') continue
         owners.set(group.mesh, { modelId: entry.id, resources: entry.model.renderResources })
         pickers.push(group.mesh)
       }
@@ -812,16 +838,16 @@ function WorkspacePicker({
         ownedGeometries.push(geometry)
       }
     }
-    return { owners, pickers, ownedGeometries, resources }
-  }, [geometryMode, models, showOpenings, verticalOffsets])
+    return { owners, pickers, staticBvhModels, ownedGeometries, resources }
+  }, [geometryMode, pickerModels, showOpenings, verticalOffsets])
 
   const hoverRaycastingEnabled = useMemo(() => (
-    models.reduce((sum, entry) => (
+    pickerModels.reduce((sum, entry) => (
       entry.visible && !entry.model.streaming ? sum + entry.model.stats.triangleCount : sum
-    ), 0) <= 500_000 && models.reduce((sum, entry) => (
+    ), 0) <= 500_000 && pickerModels.reduce((sum, entry) => (
       entry.visible && !entry.model.streaming ? sum + entry.model.instances.length : sum
     ), 0) <= 20_000
-  ), [models])
+  ), [pickerModels])
 
   useEffect(() => () => {
     for (const geometry of pickerData.ownedGeometries) geometry.dispose()
@@ -994,6 +1020,8 @@ function WorkspacePicker({
     const handleLostPointerCapture = (event: PointerEvent) => {
       if (event.pointerId === activePointer) cancelSelection()
     }
+    let lastClickPick: { x: number; y: number; time: number; hit: ElementRef | null } | null = null
+
     const pick = (event: MouseEvent) => {
       if (pickerData.resources.some(resource => resource.disposed)) return null
       const bounds = canvas.getBoundingClientRect()
@@ -1004,29 +1032,74 @@ function WorkspacePicker({
       raycaster.setFromCamera(pointer, camera)
       // A ghost or compare glass is a veil: pick the solid element behind it,
       // and the veiled element only when nothing solid lies behind.
-      let veiled: ElementRef | null = null
-      for (const hit of raycaster.intersectObjects(pickerData.pickers, false)) {
-        if (clipping && !clippingPlanes.every((plane) => plane.distanceToPoint(hit.point) >= 0)) continue
-        const owner = pickerData.owners.get(hit.object)
-        if (owner === undefined || owner.resources?.disposed) return veiled
-        let expressID = owner.expressID
-        if (expressID === undefined && owner.resources && hit.object instanceof BatchedMesh && hit.batchId != null) {
-          expressID = owner.resources.getExpressID(hit.object, hit.batchId)
+      let bestSolidDist = Infinity
+      let bestSolid: ElementRef | null = null
+      let bestSolidResources: ViewerRenderResources | undefined
+      let bestVeiledDist = Infinity
+      let bestVeiled: ElementRef | null = null
+
+      for (const { modelId, model } of pickerData.staticBvhModels) {
+        const result = pickStaticChunksWithBvh(
+          model,
+          raycaster.ray,
+          clipping,
+          clippingPlanes,
+          (verticalOffsets.get(modelId)?.size ?? 0) > 0,
+        )
+        if (!result) continue
+        if (result.veiled && result.veiled.distance < bestVeiledDist) {
+          bestVeiledDist = result.veiled.distance
+          bestVeiled = { modelId, expressID: result.veiled.expressID }
         }
-        if (expressID === undefined && owner.resources && hit.object instanceof InstancedMesh && hit.instanceId != null) {
-          expressID = owner.resources.getExpressID(hit.object, hit.instanceId)
+        if (result.solid && result.solid.distance < bestSolidDist) {
+          bestSolidDist = result.solid.distance
+          bestSolid = { modelId, expressID: result.solid.expressID }
+          bestSolidResources = model.renderResources
         }
-        if (expressID === undefined && owner.resources && hit.object instanceof Mesh) {
-          expressID = owner.resources.getExpressID(hit.object, 0)
+      }
+
+      if (pickerData.pickers.length > 0) {
+        for (const hit of raycaster.intersectObjects(pickerData.pickers, false)) {
+          if (hit.distance >= bestSolidDist) break
+          if (clipping && !clippingPlanes.every((plane) => plane.distanceToPoint(hit.point) >= 0)) continue
+          const owner = pickerData.owners.get(hit.object)
+          if (owner === undefined || owner.resources?.disposed) break
+          let expressID = owner.expressID
+          if (expressID === undefined && owner.resources && hit.object instanceof BatchedMesh && hit.batchId != null) {
+            expressID = owner.resources.getExpressID(hit.object, hit.batchId)
+          }
+          if (expressID === undefined && owner.resources && hit.object instanceof InstancedMesh && hit.instanceId != null) {
+            expressID = owner.resources.getExpressID(hit.object, hit.instanceId)
+          }
+          if (expressID === undefined && owner.resources && hit.object instanceof Mesh) {
+            const slotAttr = hit.object.geometry.getAttribute('aSlot')
+            const slotId = slotAttr && hit.face ? Math.round(slotAttr.getX(hit.face.a)) : 0
+            expressID = owner.resources.getExpressID(hit.object, slotId)
+          }
+          if (expressID === undefined) break
+          const id = { modelId: owner.modelId, expressID }
+          if (!owner.resources?.isSeeThrough(expressID, hit.object)) {
+            bestSolidDist = hit.distance
+            bestSolid = id
+            bestSolidResources = owner.resources
+            break
+          }
+          if (hit.distance < bestVeiledDist) {
+            bestVeiledDist = hit.distance
+            bestVeiled = id
+          }
         }
-        if (expressID === undefined) return veiled
-        const id = { modelId: owner.modelId, expressID }
+      }
+
+      if (bestSolid !== null) {
         // A selected solid gives way to a veil in front of it, so Ghost others
         // (where only the selection is solid) can still pick or Shift-add a ghost.
-        if (!owner.resources?.isSeeThrough(expressID, hit.object)) return veiled && owner.resources?.isSelected(expressID) ? veiled : id
-        veiled ??= id
+        if (bestVeiled !== null && bestVeiledDist < bestSolidDist && bestSolidResources?.isSelected(bestSolid.expressID)) {
+          return bestVeiled
+        }
+        return bestSolid
       }
-      return veiled
+      return bestVeiled
     }
     const handleClick = (event: MouseEvent) => {
       if (suppressClick.current) {
@@ -1052,11 +1125,26 @@ function WorkspacePicker({
         camera.position.copy(downCameraPosition)
         camera.quaternion.copy(downCameraQuaternion)
       }
-      onSelect(pick(event), event.metaKey || event.ctrlKey || event.shiftKey)
+      const now = performance.now()
+      const extend = event.metaKey || event.ctrlKey || event.shiftKey
+      // Dedupe the 2nd click of a double-click so we don't raycast & re-select 3x in 200 ms.
+      if (event.detail >= 2 && !extend && lastClickPick !== null
+        && now - lastClickPick.time <= 450
+        && Math.hypot(event.clientX - lastClickPick.x, event.clientY - lastClickPick.y) <= 4) {
+        return
+      }
+      const hit = pick(event)
+      lastClickPick = { x: event.clientX, y: event.clientY, time: now, hit }
+      onSelect(hit, extend)
     }
     const handleDoubleClick = (event: MouseEvent) => {
       if (authoringStore.getState().tool !== 'select' || overlayInteraction.current) return
-      const id = pick(event)
+      const now = performance.now()
+      const id = lastClickPick !== null
+        && now - lastClickPick.time <= 450
+        && Math.hypot(event.clientX - lastClickPick.x, event.clientY - lastClickPick.y) <= 4
+        ? lastClickPick.hit
+        : pick(event)
       if (id == null) return
       onFocus(id)
     }
@@ -1165,16 +1253,18 @@ function Model({
     const view = { hidden, isolated, geometryMode, showOpenings }
     return instances?.filter((item) => openingIsVisible(item, view)) ?? []
   }, [geometryMode, hidden, ids, isolated, instances, showOpenings])
-  const ghostedIds = useMemo(() => clashColors
-    ? new Set(visibleInstances.filter(item => !clashColors.has(item.expressID) && (isolateClash || !clashParticipants?.has(item.expressID))).map(item => item.expressID))
-    : new Set(
-    (ghost && selected.size > 0) || ids?.applicable || otherIdsModel
-      ? visibleInstances
+  const ghostedIds = useMemo(() => {
+    if (clashColors) {
+      return new Set(visibleInstances.filter(item => !clashColors.has(item.expressID) && (isolateClash || !clashParticipants?.has(item.expressID))).map(item => item.expressID))
+    }
+    if (!((ghost && selected.size > 0) || ids?.applicable || otherIdsModel)) return NO_IDS
+    return new Set(
+      visibleInstances
         .filter(item => otherIdsModel || (ids?.applicable && !ids.applicable.has(item.expressID)) ||
           (ghost && selected.size > 0 && !selected.has(item.expressID)))
-        .map((item) => item.expressID)
-      : [],
-  ), [clashColors, clashParticipants, ghost, ids, isolateClash, otherIdsModel, selected, visibleInstances])
+        .map((item) => item.expressID),
+    )
+  }, [clashColors, clashParticipants, ghost, ids, isolateClash, otherIdsModel, selected, visibleInstances])
   const categoryColors = useMemo(
     () => semanticColorMap(categories?.keys() ?? [], paletteSeed),
     [categories, paletteSeed],
@@ -1254,12 +1344,24 @@ function Model({
     return failing?.size ? visibleInstances.filter(item => failing.has(item.expressID)) : NO_INSTANCES
     // eslint-disable-next-line react-hooks/exhaustive-deps -- issue failures follow the model's coverage
   }, [ids, highlightIssues, model, coverage, visibleInstances])
-  const selectedInstances = useMemo(
-    () => outlineMode === null
-      ? []
-      : visibleInstances.filter((item) => selected.has(item.expressID)),
-    [outlineMode, visibleInstances, selected],
-  )
+  // Cap synchronous EdgesGeometry selection overlays for huge bulk selections
+  // (e.g. clicking a storey or class with thousands of buildings) — yellow fill
+  // still highlights every selected element instantaneously.
+  const selectedInstances = useMemo(() => {
+    if (outlineMode === null || !model || selected.size === 0 || selected.size > 500) return NO_INSTANCES
+    const view = { hidden, isolated, geometryMode, showOpenings: !!ids && showOpenings }
+    const out: ViewerInstance[] = []
+    for (const id of selected) {
+      if (id === hiddenTarget) continue
+      const items = instancesForExpressID(model, id)
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i]!
+        if (instanceIsVisible(item, view)) out.push(item)
+      }
+      if (out.length > 500) return NO_INSTANCES
+    }
+    return out
+  }, [geometryMode, hidden, hiddenTarget, ids, isolated, model, outlineMode, selected, showOpenings])
   // The R3F root can receive a review-store update before its parent removes
   // a replaced model. Its meshes already belong to the disposed session.
   if (!model || !renderResources || renderResources.disposed) return null
@@ -2165,12 +2267,14 @@ function CameraRig({
       camera.updateProjectionMatrix()
     }
     // Re-centering the orbit pivot is just as important as moving the camera.
-    // A distant/stale pivot makes CAD navigation appear to stop responding as
-    // the user approaches an object.
+    // Flush OrbitControls damping so the camera doesn't drift after Bounds finishes.
     const controls = controlsRef.current
     if (controls) {
+      const damping = controls.enableDamping
+      controls.enableDamping = false
       controls.target.copy(center)
       controls.update()
+      controls.enableDamping = damping
     }
     pendingFrame.current = { box: box.clone(), position: position.clone() }
     performance.clearMarks('ifc-camera-frame-ready')
@@ -2491,11 +2595,11 @@ function NavigationCube({
     }
   })
 
-  // Nothing to orient on an empty canvas (spec 6.12): the cube comes with a model or a comparison.
-  if (!scene) return null
+  // Keep GizmoHelper/GizmoViewcube mounted and toggle visibility so drei's 6
+  // internal CanvasTextures are not leaked on every model close/reopen.
   return (
     <GizmoHelper alignment="top-right" margin={margin} renderPriority={postProcessingActive ? 2 : 1}>
-      <group scale={scale}>
+      <group scale={scale} visible={scene}>
       <mesh scale={60} raycast={() => {}}>
         <boxGeometry />
         <meshBasicMaterial visible={false} />
@@ -2959,7 +3063,7 @@ function MiniMapPosePublisher({
   return null
 }
 
-function IssueSnapshotCapture({ models, controlsRef }: { models: readonly ViewerModel[]; controlsRef: RefObject<OrbitControlsImpl | null> }) {
+function IssueSnapshotCapture({ models, controlsRef }: { models: readonly FrameModel[]; controlsRef: RefObject<OrbitControlsImpl | null> }) {
   const { gl, scene, get } = useThree()
   useEffect(() => {
     // MSAA is cheap for small scenes; avoid multiplying large-model readbacks.
@@ -2971,20 +3075,13 @@ function IssueSnapshotCapture({ models, controlsRef }: { models: readonly Viewer
       snapshot: () => snapshotCapture.captureCameraSnapshot(get().camera),
     })
     const capture = snapshotCapture.capture
-    const instanceIndices = new Map<LoadedIfc, Map<number, ViewerInstance[]>>()
     const captures = new Map<LoadedIfc, NonNullable<LoadedIfc['captureIssueSnapshot']>>()
     for (const entry of models) {
       const captureVisible = (box: Box3, id: string) => {
         const state = viewerStore.getState()
         const current = state.models.find(item => item.id === entry.id)
         if (!current?.visible) return Promise.resolve(undefined)
-        let index = instanceIndices.get(entry.model)
-        if (!index) {
-          index = new Map()
-          for (const item of entry.model.instances) { const rows = index.get(item.expressID); if (rows) rows.push(item); else index.set(item.expressID, [item]) }
-          instanceIndices.set(entry.model, index)
-        }
-        const items = index.get(Number(id)) ?? []
+        const items = instancesForExpressID(entry.model, Number(id))
         const view = { ...current, geometryMode: state.geometryMode, showOpenings: state.showOpenings }
         const eligible = items.filter(item => instanceIsVisible(item, view))
         if (!eligible.length) return Promise.resolve(undefined)
@@ -3262,34 +3359,55 @@ function Viewer({
   const issueLens = lens === 'geometry'
   // Room mode owns its selection outline. The global edge pass would outline
   // every visible space and obscure which IFCSPACE is actually selected.
+  const pickerModelsRef = useRef<readonly ViewerModel[]>([])
+  const pickerModels = pickerModelsRef.current.length === models.length
+    && models.every((entry, index) => {
+      const prev = pickerModelsRef.current[index]
+      return prev !== undefined
+        && prev.id === entry.id
+        && prev.model === entry.model
+        && prev.visible === entry.visible
+        && prev.sceneVersion === entry.sceneVersion
+        && prev.sceneUnavailable === entry.sceneUnavailable
+        && prev.hidden === entry.hidden
+        && prev.isolated === entry.isolated
+    })
+    ? pickerModelsRef.current
+    : models
+  pickerModelsRef.current = pickerModels
+
   const postProcessing = comparing || (geometryMode === 'building' && displayModeUsesEffects(displayMode))
   const postProcessingActive = postProcessing && effectModelGroups.length > 0
   const anyStreaming = models.some(entry => entry.visible && entry.model.streaming)
   const anyShadows = !anyStreaming && visibleResources.some(resources => resources.shadowsEnabled)
+  const dirLightRef = useRef<DirectionalLight>(null)
+  useEffect(() => {
+    if (!anyShadows) dirLightRef.current?.shadow.dispose()
+  }, [anyShadows])
   const showGroundGrid = useMemo(() => {
     if (!sceneBounds || sceneBounds.isEmpty()) return true
     const size = sceneBounds.getSize(new Vector3())
     return Math.hypot(size.x, size.z) <= 2_000
   }, [sceneBounds])
   const groundElevation = useMemo(() => {
-    const elevations = models
+    const elevations = frameModels
       .filter((entry) => entry.visible)
       .map((entry) => entry.model.bounds.minElevation)
     return elevations.length === 0 ? 0 : Math.min(...elevations)
-  }, [models])
+  }, [frameModels])
   // Lenses and ghosts change which geometry writes depth, so they re-probe the tags too.
   const ghost = useViewerStore(s => s.ghost)
   const compareHighlight = useCompareStore(s => s.highlight)
   const labelOcclusionKey = useMemo(() => ({
     clipping,
     cropBounds,
-    models,
+    pickerModels,
     selectedGridAxes,
     selectedLevels,
     verticalOffsets,
     lens: [comparing, compareHighlight, idsResult, issueLens, focus, isolateClash, clashParticipants],
     ghost,
-  }), [clashParticipants, clipping, compareHighlight, comparing, cropBounds, focus, ghost, idsResult, isolateClash, issueLens, models, selectedGridAxes, selectedLevels, verticalOffsets])
+  }), [clashParticipants, clipping, compareHighlight, comparing, cropBounds, focus, ghost, idsResult, isolateClash, issueLens, pickerModels, selectedGridAxes, selectedLevels, verticalOffsets])
   const importing = useImportPreview(state => !!state.request)
   const clearCropFace = useCallback(() => setSelectedCropFace(null), [])
   const clearViewportDatumSelection = useCallback(() => {
@@ -3324,7 +3442,7 @@ function Viewer({
       <ClashOverlay focus={focus} live={clashLive} />
       {focus && section && <SectionBoxEdges bounds={focus.crop} />}
       <ClashMarkers crop={clipping ? cropBounds : null} />
-      <IssueSnapshotCapture models={models} controlsRef={controlsRef} />
+      <IssueSnapshotCapture models={frameModels} controlsRef={controlsRef} />
       <ByogOverlay overlayInteraction={overlayInteraction} />
       <CompareGhostOverlay planes={effectClippingPlanes} />
       <color attach="background" args={[theme.canvas]} />
@@ -3333,6 +3451,7 @@ function Viewer({
         : <PerspectiveCamera makeDefault position={[10, 8, 10]} up={[0, 1, 0]} fov={42} />}
       <hemisphereLight args={[theme.paper, theme.groundLight, 1.6]} />
       <directionalLight
+        ref={dirLightRef}
         position={[8, 16, 10]}
         intensity={2.2}
         castShadow={anyShadows}
@@ -3355,7 +3474,7 @@ function Viewer({
         cropBounds={cropBounds}
         verticalOffsets={verticalOffsets}
       />}
-      <Bounds margin={1.25}>
+      <Bounds margin={1.25} maxDuration={0.45}>
         {models.map((entry) => entry.visible && <Model
           key={entry.id}
           modelId={entry.id}
@@ -3381,6 +3500,7 @@ function Viewer({
         />)}
         {!importing && navigationMode === 'orbit' && <WorkspacePicker
           models={models}
+          pickerModels={pickerModels}
           geometryMode={geometryMode}
           showOpenings={showOpenings}
           verticalOffsets={offsetsByModel}
@@ -3462,7 +3582,7 @@ function Viewer({
         zoomSpeed={1.1}
         panSpeed={0.8}
         rotateSpeed={0.65}
-        minDistance={0.001}
+        minDistance={showGroundGrid ? 0.001 : 0.25}
         minPolarAngle={MIN_POLAR_ANGLE}
         maxPolarAngle={MAX_POLAR_ANGLE}
         onChange={lockCameraUp}

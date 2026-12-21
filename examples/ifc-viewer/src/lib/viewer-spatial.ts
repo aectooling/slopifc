@@ -1,4 +1,5 @@
 import { Box3, Plane, Quaternion, Vector3 } from 'three'
+import { hasRenderedInstance, instancesForExpressID } from './model-lookup'
 import type {
   CropBounds,
   IfcGridAxis,
@@ -125,20 +126,29 @@ export function selectionBox(
   verticalOffsets: ReadonlyMap<number, number> = new Map(),
 ): Box3 {
   const box = new Box3()
-  for (const item of model.instances) {
-    if (!selected.has(item.expressID)) continue
-    const offset = verticalOffsets.get(item.expressID) ?? 0
-    box.union(new Box3(
-      new Vector3(item.minX, item.minElevation + offset, item.minZ),
-      new Vector3(item.maxX, item.maxElevation + offset, item.maxZ),
-    ))
-  }
+  if (selected.size === 0) return box
+  const min = new Vector3()
+  const max = new Vector3()
+  const itemBox = new Box3()
+  const markerSize = new Vector3(2, 2, 2)
   for (const id of selected) {
+    const items = instancesForExpressID(model, id)
+    if (items.length > 0) {
+      const offset = verticalOffsets.get(id) ?? 0
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i]!
+        itemBox.set(
+          min.set(item.minX, item.minElevation + offset, item.minZ),
+          max.set(item.maxX, item.maxElevation + offset, item.maxZ),
+        )
+        box.union(itemBox)
+      }
+      continue
+    }
     const anchor = model.issueAnchors?.get(id)
-    if (anchor && !model.instances.some(item => item.expressID === id)) {
-      const center = new Vector3(...anchor)
-      center.y += verticalOffsets.get(id) ?? 0
-      box.union(new Box3().setFromCenterAndSize(center, new Vector3(2, 2, 2)))
+    if (anchor && !hasRenderedInstance(model, id)) {
+      min.set(anchor[0], anchor[1] + (verticalOffsets.get(id) ?? 0), anchor[2])
+      box.union(itemBox.setFromCenterAndSize(min, markerSize))
     }
   }
   return box

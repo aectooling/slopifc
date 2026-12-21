@@ -9,6 +9,7 @@ import { activePlanes } from '../lib/bcf-viewer'
 import { isIfcFile } from '../lib/file-open'
 import { isOpeningCategory } from '../lib/instance-visibility'
 import { issueMarkerInstance } from '../lib/geometry-issues'
+import { instancesForExpressID } from '../lib/model-lookup'
 import { instanceIntersectsClippingPlanes } from '../lib/material-legend'
 import {
   DEFAULT_DISPLAY_MODE,
@@ -39,7 +40,6 @@ import type {
   IfcOpenMode,
   LoadedIfc,
   ViewerGeometryMode,
-  ViewerInstance,
   ViewerLens,
   MeasureKind,
   ViewerModel,
@@ -418,12 +418,11 @@ function revealPatch(state: ViewerStore, targets: readonly ElementRef[], categor
     if (!entry.visible) { entry = { ...entry, visible: true }; changed.add('model visibility') }
     if ([...ids].some(id => entry.hidden.has(id))) { entry = { ...entry, hidden: new Set([...entry.hidden].filter(id => !ids.has(id))) }; changed.add(ids.size > 1 ? 'hidden elements' : 'hidden element') }
     if (entry.isolated && [...ids].some(id => !entry.isolated!.has(id))) { entry = { ...entry, isolated: null }; changed.add('element isolation') }
-    const items = new Map<number, ViewerInstance[]>()
-    for (const instance of model.instances) if (ids.has(instance.expressID)) (items.get(instance.expressID) ?? items.set(instance.expressID, []).get(instance.expressID)!).push(instance)
     // Exploded, a product moves with its storey (`productStoreys`), as its meshes do.
     const offsets = cropPlanes.length && state.explodeGap > 0 ? productVerticalOffsets(model, levelVerticalOffsets(model.levels, state.explodeGap)) : null
     for (const id of ids) {
-      const found = items.get(id) ?? [issueMarkerInstance(model, id, model.issueAnchors?.get(id) ?? [0, 0, 0], category)]
+      const matched = instancesForExpressID(model, id)
+      const found = matched.length > 0 ? matched : [issueMarkerInstance(model, id, model.issueAnchors?.get(id) ?? [0, 0, 0], category)]
       const kind = found[0]!.category
       if (isOpeningCategory(kind)) openings = true
       else if (kind !== 'IFCSPACE') others++

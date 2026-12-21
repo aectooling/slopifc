@@ -193,37 +193,36 @@ describe('StreamedRenderBuilder and color-batched Uint16 BatchedMesh', () => {
       expect(overlay!.getIndex()!.count).toBe(3)
       overlay!.dispose()
 
-      // Picking, visibility, diagram colors, and selection work on color-batched groups.
-      const opaqueGroup = resources.groups.find(g => g.kind === 'batched' && g.colorBatched)
+      // Picking, visibility, diagram colors, and selection work on single-draw static chunks.
+      const opaqueGroup = resources.groups.find(g => g.kind === 'static' && g.colorBatched)
       expect(opaqueGroup).toBeDefined()
       const expectedBrick = new Color().setRGB(0.8, 0.2, 0.1, SRGBColorSpace)
-      if (opaqueGroup?.kind === 'batched') {
+      if (opaqueGroup?.kind === 'static') {
         expect(opaqueGroup.mesh.geometry.index?.array).toBeInstanceOf(Uint16Array)
-        const c = new Color()
-        opaqueGroup.mesh.getColorAt(0, c)
-        expect(c.r).toBeCloseTo(expectedBrick.r)
-        expect(c.g).toBeCloseTo(expectedBrick.g)
-        expect(c.b).toBeCloseTo(expectedBrick.b)
+        expect(opaqueGroup.mesh.geometry.getAttribute('aSlot')).toBeDefined()
+        expect(opaqueGroup.slotData[0]).toBeCloseTo(expectedBrick.r)
+        expect(opaqueGroup.slotData[1]).toBeCloseTo(expectedBrick.g)
+        expect(opaqueGroup.slotData[2]).toBeCloseTo(expectedBrick.b)
 
-        // Selection marks green channel negative; clearing restores authored RGB.
+        // Incremental selection marks green channel negative; clearing restores authored RGB.
         resources.setAppearance(new Map(), new Set(), new Set(), false, new Set([10]))
-        opaqueGroup.mesh.getColorAt(0, c)
-        expect(c.g).toBe(-1)
+        expect(opaqueGroup.slotData[1]).toBe(-1)
         resources.setAppearance(new Map(), new Set(), new Set(), false, new Set())
-        opaqueGroup.mesh.getColorAt(0, c)
-        expect(c.r).toBeCloseTo(expectedBrick.r)
-        expect(c.g).toBeCloseTo(expectedBrick.g)
-        expect(c.b).toBeCloseTo(expectedBrick.b)
+        expect(opaqueGroup.slotData[0]).toBeCloseTo(expectedBrick.r)
+        expect(opaqueGroup.slotData[1]).toBeCloseTo(expectedBrick.g)
+        expect(opaqueGroup.slotData[2]).toBeCloseTo(expectedBrick.b)
       }
 
-      // Visibility toggling succeeds without throwing.
+      // Visibility toggling succeeds and masks/restores triangle indices without throwing.
       expect(resources.setVisibleExpressIDs(new Set([10, 20]), false)).toBe(1)
     } finally {
       resources.dispose()
+      expect(resources.groups).toHaveLength(0)
+      expect(resources.worldMatrices.length).toBe(0)
     }
   })
 
-  it('splits streamed batches past 65,535 vertices into Uint16 BatchedMesh chunks', () => {
+  it('splits streamed batches past 65,535 vertices into Uint16 static chunks', () => {
     const batch = makeBoxRenderData({
       origin: [0, 0, 0],
       items: [
@@ -239,8 +238,8 @@ describe('StreamedRenderBuilder and color-batched Uint16 BatchedMesh', () => {
       expect(MAX_BATCHED_VERTICES_16BIT).toBe(65_535)
       expect(resources.groups).toHaveLength(2)
       for (const group of resources.groups) {
-        expect(group.kind).toBe('batched')
-        if (group.kind === 'batched') {
+        expect(group.kind).toBe('static')
+        if (group.kind === 'static') {
           expect(group.mesh.geometry.index?.array).toBeInstanceOf(Uint16Array)
         }
       }

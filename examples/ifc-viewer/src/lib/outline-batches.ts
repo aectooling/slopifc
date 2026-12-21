@@ -5,6 +5,7 @@ import { productStoreys } from './viewer-spatial'
 type Resources = Pick<LoadedIfc['renderResources'], 'geometries' | 'worldMatrices' | 'createOverlayGeometry'>
 
 /** Feature edges (20°) of one element geometry, in its own space: computed once per geometry. */
+const MAX_CACHED_RESOURCE_EDGES = 512
 const edgeCacheByGeometry = new WeakMap<BufferGeometry, Float32Array | null>()
 const edgeCacheByResources = new WeakMap<object, Map<number, Float32Array | null>>()
 
@@ -15,7 +16,13 @@ export function geometryEdges(resources: Resources, geometryIndex: number): Floa
     if (cached !== undefined) return cached
   } else {
     const byIndex = edgeCacheByResources.get(resources)
-    if (byIndex?.has(geometryIndex)) return byIndex.get(geometryIndex) ?? null
+    if (byIndex?.has(geometryIndex)) {
+      const value = byIndex.get(geometryIndex) ?? null
+      // Refresh LRU recency.
+      byIndex.delete(geometryIndex)
+      byIndex.set(geometryIndex, value)
+      return value
+    }
   }
   // Shared geometry wrappers use drawRange into a larger index chunk, which EdgesGeometry ignores:
   // the overlay geometry isolates this element so no neighbour's edges come with it.
@@ -36,6 +43,10 @@ export function geometryEdges(resources: Resources, geometryIndex: number): Floa
       edgeCacheByResources.set(resources, byIndex)
     }
     byIndex.set(geometryIndex, edges)
+    if (byIndex.size > MAX_CACHED_RESOURCE_EDGES) {
+      const oldest = byIndex.keys().next().value
+      if (oldest !== undefined) byIndex.delete(oldest)
+    }
   }
   return edges
 }

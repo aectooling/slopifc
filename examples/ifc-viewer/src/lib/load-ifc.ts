@@ -18,6 +18,8 @@ import {
 } from '@aectooling/slopifc-wasm'
 import { coverageSummary, GEOMETRY_DIAGNOSTIC_CAPACITY, geometryCoverage } from './geometry-coverage'
 import { createViewerRenderResources, rootTransformFromRenderData, rootTransformWithOffset, type ViewerRenderResources } from './batched-mesh-groups'
+import { clearIssueIdentityCache } from './geometry-issues'
+import { clearModelLookup } from './model-lookup'
 import { disposeStreamedDelta, StreamedRenderBuilder } from './stream-render-resources'
 import { extractModelStructure } from './model-structure'
 import { SectionOutlineController } from './section-outline-controller'
@@ -375,6 +377,16 @@ async function runProgressiveStream(params: {
         }
       }
       report = iter.getReport()
+      const tail = builder.flushPendingTiles()
+      if (tail !== null) {
+        if (isAborted() || renderResources?.disposed) {
+          disposeStreamedDelta(tail)
+          throw abortError()
+        }
+        if (renderResources !== undefined) {
+          renderResources.appendStreamedBatch(tail, builder.liveRenderDataView())
+        }
+      }
     } finally {
       streamAbort.signal.removeEventListener('abort', cancelIter)
       await iter.close().catch(() => {})
@@ -880,6 +892,14 @@ async function loadMeasuredIfc(
           model.disposeScene?.()
           disposeOwned()
         }
+        // Clear CPU references so idle React alternate fibers cannot pin ~200 MB post-removal.
+        clearModelLookup(model)
+        clearIssueIdentityCache(model)
+        instances.length = 0
+        built.categories.clear()
+        liveIdentity.clear()
+        model.issueAnchors?.clear()
+        model.sceneRenderData = undefined
       },
     }
     streamedResult?.onStreamFinalized(model)

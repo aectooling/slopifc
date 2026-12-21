@@ -8,7 +8,7 @@ import ShellFields from '../components/ShellFields'
 import { useEscHint } from '../hooks/use-keys'
 import { command, commandTitle, selectionIsolated, typedDimension } from '../lib/commands'
 import { productCategory } from '../lib/byog-preview'
-import { productName } from '../lib/compare-run'
+import { firstInstanceForExpressID, levelNameForExpressID, metadataTextForExpressID } from '../lib/model-lookup'
 import { fieldsForTool } from '../lib/shell-fields'
 import { useClashStore } from '../stores/clash-store'
 import { authoringStore, chooseStorey, hasTypedValue, hud, isHosted, isPick, isWall, setRoomMode, useAuthoring, type Dimension } from '../stores/authoring-store'
@@ -187,9 +187,11 @@ function selectionSummary(models: ReturnType<typeof viewerStore.getState>['model
   if (count === 1 && primary) {
     const entry = models.find(item => item.id === primary.modelId)
     const category = entry ? productCategory(entry.model, primary.expressID) : undefined
-    const instance = entry?.model.instances.find(item => item.expressID === primary.expressID)
-    const storey = entry?.model.levels.find(level => level.expressID === instance?.levelExpressID)?.name
-    const name = productName({ ...primary, inScene: true }, models)
+    const instance = entry ? firstInstanceForExpressID(entry.model, primary.expressID) : undefined
+    const storey = entry ? levelNameForExpressID(entry.model, instance?.levelExpressID) : undefined
+    const name = entry
+      ? (entry.model.liveIdentity?.get(primary.expressID)?.Name ?? metadataTextForExpressID(entry.model, primary.expressID, 'Name') ?? '')
+      : ''
     return { count, title: ifcClassName(category ?? 'Element'), detail: [name, storey].filter(Boolean).join(' · '), id: `#${primary.expressID}` }
   }
   const classes = new Map<string, number>()

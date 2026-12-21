@@ -1,14 +1,12 @@
 import { normalizeGeometryAsset, type IfcGeometryAsset, type ImportLossReport, type PreparedGeometryAsset } from '@aectooling/slopifc-wasm'
 import { isOpeningCategory } from './instance-visibility'
+import { categoryForExpressID } from './model-lookup'
 import type { LoadedIfc } from '../types'
 import { sceneTheme as theme } from './scene-theme'
 import { BufferAttribute, BufferGeometry, Color, DoubleSide, FrontSide, Group, Mesh, MeshStandardMaterial, Vector3 } from 'three'
 
 export function productCategory(model: LoadedIfc, id: number) {
-  const rendered = model.liveIdentity?.get(id)?.['IFC class'] ?? model.instances.find(row => row.expressID === id)?.category
-  if (rendered) return rendered
-  const metadata = model.snapshot.metadata, index = metadata?.expressIDs.indexOf(BigInt(id)) ?? -1
-  return index >= 0 && metadata ? model.snapshot.typeNames.get(metadata.typeIDs[index]) : undefined
+  return categoryForExpressID(model, id)
 }
 
 export function canReplaceCategory(category: string | undefined) {

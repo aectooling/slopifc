@@ -7,6 +7,7 @@ import {
   Color,
   DataTexture,
   DoubleSide,
+  FloatType,
   Group,
   InstancedMesh,
   InstancedBufferAttribute,
@@ -21,6 +22,7 @@ import {
   NearestFilter,
   Plane,
   RedFormat,
+  RGBAFormat,
   SRGBColorSpace,
   Sphere,
   StaticDrawUsage,
@@ -55,6 +57,10 @@ export const MAX_BATCHED_VERTICES_16BIT = 65_535
 export const COLOR_BATCH_MATERIAL_THRESHOLD = 32
 export const LARGE_SCENE_INSTANCE_THRESHOLD = 10_000
 export const LARGE_SCENE_SHADOW_TRIANGLE_THRESHOLD = 2_000_000
+export const STATIC_SLOT_TEX_WIDTH = 1024
+
+const EMPTY_COLOR_MAP: ReadonlyMap<number, string> = new Map()
+const EMPTY_ID_SET: ReadonlySet<number> = new Set()
 
 const FALLBACK_BATCH_FLAGS =
   INSTANCE_FLAG_MIRRORED | INSTANCE_FLAG_NO_INSTANCING
@@ -64,6 +70,37 @@ export type ViewerRenderMesh = BatchedMesh | InstancedMesh | Mesh
 export type BatchedGeometryRef = {
   mesh: BatchedMesh
   batchedGeometryId: number
+}
+
+export type StaticGeometryRef = {
+  group: ViewerStaticChunkGroup
+  slot: number
+  instanceIndex: number
+}
+
+export type ViewerStaticChunkGroup = {
+  kind: 'static'
+  mesh: Mesh
+  material: MeshStandardMaterial
+  slotTexture: DataTexture
+  slotData: Float32Array
+  /** Slot id -> source instance index. */
+  sourceInstanceIndices: number[]
+  /** Per-slot vertex range in mesh.geometry.attributes.position. */
+  slotVertexStarts: Uint32Array
+  slotVertexCounts: Uint32Array
+  /** Per-slot index range in mesh.geometry.index. */
+  slotIndexStarts: Uint32Array
+  slotIndexCounts: Uint32Array
+  /** Per-slot currently applied vertical explode offset. */
+  slotAppliedOffsets: Float32Array
+  /** Saved original triangle indices for currently hidden/ghosted slots (0 bytes when all visible). */
+  hiddenSavedIndices: Map<number, Uint16Array | Uint32Array>
+  /** Optional RTC translation (dx, dy, dz) applied on mesh.matrix in Float64. */
+  batchOffset?: readonly [number, number, number]
+  colorBatched: true
+  visibility: Uint8Array
+  geometryCount: number
 }
 
 export type ViewerBatchedGroup = {
@@ -103,7 +140,7 @@ export type ViewerFallbackGroup = {
   appearanceMaterial?: MeshStandardMaterial
 }
 
-export type ViewerRenderGroup = ViewerBatchedGroup | ViewerInstancedGroup | ViewerFallbackGroup
+export type ViewerRenderGroup = ViewerStaticChunkGroup | ViewerBatchedGroup | ViewerInstancedGroup | ViewerFallbackGroup
 
 export type StreamedBatchDelta = {
   groups: ViewerRenderGroup[]
@@ -112,6 +149,7 @@ export type StreamedBatchDelta = {
   newColorBatchedMaterials: MeshStandardMaterial[]
   newMaterialIndices: Map<MeshStandardMaterial, number>
   newBatchedGeometryLookup: Map<number, BatchedGeometryRef>
+  newStaticGeometryLookup?: Map<number, StaticGeometryRef>
   newFallbackGeometries: Map<number, BufferGeometry>
   instanceStart: number
   instanceCount: number
@@ -131,6 +169,7 @@ export type StreamedRenderResourcesInit = {
   colorBatchedMaterials: Set<MeshStandardMaterial>
   materialIndexByMaterial: Map<MeshStandardMaterial, number>
   batchedGeometryLookup: Map<number, BatchedGeometryRef>
+  staticGeometryLookup?: Map<number, StaticGeometryRef>
   repackedByteLength: number
   repackMs: number
 }
@@ -250,6 +289,98 @@ function applyViewerAppearanceShader(material: MeshStandardMaterial | MeshToonMa
   material.customProgramCacheKey = () => 'viewer-appearance'
 }
 
+/**
+ * Single-draw static chunk shader: reads per-slot RGB & signed appearance
+ * channels from a tiny 2D RGBA32F DataTexture indexed by per-vertex `aSlot`,
+ * collapsing thousands of D3D11 emulated multi-draw calls into 1 drawElements.
+ */
+function applyStaticChunkShader(material: MeshStandardMaterial | MeshToonMaterial) {
+  material.onBeforeCompile = shader => {
+    shader.uniforms.viewerSlotTex = material.userData.viewerSlotTex
+    shader.uniforms.viewerCompare = material.userData.viewerCompare ??= { value: -1 }
+    shader.uniforms.viewerSelected = material.userData.viewerSelected ??= { value: 0 }
+    shader.uniforms.viewerCanvas = { value: canvasColor }
+    shader.uniforms.viewerYellow = { value: selectedColor }
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <color_pars_vertex>', `#include <color_pars_vertex>
+        attribute float aSlot;
+        uniform highp sampler2D viewerSlotTex;
+        uniform float viewerCompare, viewerSelected;
+        varying float vCompare, vSelected;
+        varying vec3 vStaticColor;`)
+      .replace('#include <color_vertex>', `#include <color_vertex>
+        int viewerSlotIdx = int(aSlot + 0.5);
+        int viewerSlotW = textureSize(viewerSlotTex, 0).x;
+        vec4 viewerSlot = texelFetch(viewerSlotTex, ivec2(viewerSlotIdx % viewerSlotW, viewerSlotIdx / viewerSlotW), 0);
+        vStaticColor = viewerSlot.rgb;
+        vCompare = viewerCompare;
+        vSelected = viewerSelected;
+        if (viewerSlot.g < 0.0) vSelected = 1.0;
+        if (viewerSlot.b < 0.0) {
+          vCompare = -viewerSlot.b - 1.0;
+          vStaticColor = vec3(1.0);
+        }`)
+      .replace('#include <project_vertex>', `#include <project_vertex>
+        if (viewerSlot.r < 0.0) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);`)
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <color_pars_fragment>', `#include <color_pars_fragment>
+        uniform vec3 viewerCanvas, viewerYellow;
+        varying float vCompare, vSelected;
+        varying vec3 vStaticColor;`)
+      .replace('#include <color_fragment>', `#include <color_fragment>
+        diffuseColor.rgb *= vStaticColor;`)
+      .replace('#include <opaque_fragment>', `#include <opaque_fragment>
+        if (vCompare >= 0.0) {
+          float grey = dot(gl_FragColor.rgb, vec3(0.2126, 0.7152, 0.0722));
+          if (vCompare == 0.0) grey *= ${theme.compare.darken};
+          gl_FragColor.rgb = mix(vec3(grey), viewerCanvas, vCompare);
+        }
+        if (vSelected > 0.5) gl_FragColor = vec4(viewerYellow, 1.0);`)
+  }
+  material.customProgramCacheKey = () => 'viewer-static-chunk'
+}
+
+export function createStaticChunkSlotTexture(slotCount: number): {
+  slotTexture: DataTexture
+  slotData: Float32Array
+} {
+  const width = Math.min(STATIC_SLOT_TEX_WIDTH, Math.max(1, slotCount))
+  const height = Math.max(1, Math.ceil(slotCount / width))
+  const slotData = new Float32Array(width * height * 4)
+  for (let i = 0; i < width * height; i++) {
+    const o = i * 4
+    slotData[o] = 1
+    slotData[o + 1] = 1
+    slotData[o + 2] = 1
+    slotData[o + 3] = 1
+  }
+  const slotTexture = new DataTexture(slotData, width, height, RGBAFormat, FloatType)
+  slotTexture.minFilter = NearestFilter
+  slotTexture.magFilter = NearestFilter
+  slotTexture.generateMipmaps = false
+  slotTexture.needsUpdate = true
+  slotTexture.name = 'viewer-static-slots'
+  return { slotTexture, slotData }
+}
+
+export function createStaticChunkMaterial(slotTexture: DataTexture): MeshStandardMaterial {
+  const material = new MeshStandardMaterial({
+    color: new Color(1, 1, 1),
+    opacity: 1,
+    transparent: false,
+    depthWrite: true,
+    side: DoubleSide,
+    flatShading: true,
+    roughness: 0.72,
+    metalness: 0.04,
+  })
+  material.forceSinglePass = false
+  material.userData.viewerSlotTex = { value: slotTexture }
+  applyStaticChunkShader(material)
+  material.name = 'Static Chunk Opaque'
+  return material
+}
+
 function createToonGradient(): DataTexture {
   const gradient = new DataTexture(
     new Uint8Array([45, 105, 175, 235]),
@@ -267,6 +398,7 @@ function createToonGradient(): DataTexture {
 function syncToonMaterial(material: MeshToonMaterial, source: MeshStandardMaterial) {
   material.userData.viewerCompare = source.userData.viewerCompare ??= { value: -1 }
   material.userData.viewerSelected = source.userData.viewerSelected ??= { value: 0 }
+  if (source.userData.viewerSlotTex) material.userData.viewerSlotTex = source.userData.viewerSlotTex
   material.visible = source.visible
   material.name = source.name
   material.color.copy(source.color)
@@ -288,7 +420,12 @@ function createToonMaterial(
   gradientMap: DataTexture,
 ): MeshToonMaterial {
   const material = new MeshToonMaterial({ gradientMap })
-  applyViewerAppearanceShader(material)
+  if (source.userData.viewerSlotTex) {
+    material.userData.viewerSlotTex = source.userData.viewerSlotTex
+    applyStaticChunkShader(material)
+  } else {
+    applyViewerAppearanceShader(material)
+  }
   syncToonMaterial(material, source)
   return material
 }
@@ -696,6 +833,7 @@ export class ViewerRenderResources {
   private readonly materials = new Set<MeshStandardMaterial>()
   private readonly colorBatchedMaterials = new Set<MeshStandardMaterial>()
   private readonly batchedGeometryLookup = new Map<number, BatchedGeometryRef>()
+  private readonly staticGeometryLookup = new Map<number, StaticGeometryRef>()
   private readonly shadowDepth = new MeshDepthMaterial({ depthPacking: RGBADepthPacking })
   private allowShadows: boolean
   private totalTriangles = 0
@@ -718,16 +856,23 @@ export class ViewerRenderResources {
   private materialDiagramColors: Map<string, string> | null = null
   private readonly localElevationAxis: Vector3
   private verticalOffsets = new Map<number, number>()
-  private appearanceColors = new Map<number, string>()
-  private dimmedExpressIDs = new Set<number>()
-  private ghostedExpressIDs = new Set<number>()
+  private appearanceColors: ReadonlyMap<number, string> = EMPTY_COLOR_MAP
+  private dimmedExpressIDs: ReadonlySet<number> = EMPTY_ID_SET
+  private ghostedExpressIDs: ReadonlySet<number> = EMPTY_ID_SET
   private compared?: ReadonlyMap<number, IfcCompareProductStatus>
   private forceOpaque = false
-  private selectedExpressIDs = new Set<number>()
+  private selectedExpressIDs: ReadonlySet<number> = EMPTY_ID_SET
   private hasCustomAppearance = false
   private toonShading = false
   private isDisposed = false
   private allItemsVisible = true
+  /** Lazy reverse index: expressID -> flat pairs [groupIndex, slot, ...] for O(1) incremental selection. */
+  private expressIdToSlots: Map<number, number[]> | null = null
+  /** Precomputed linear RGB per materialIndex (eliminates 757k Math.pow SRGBToLinear calls per full pass). */
+  private linearMaterialRgb: Float32Array | null = null
+  private linearMaterialCount = 0
+  /** Cached parsed hex colors (eliminates 252k Color.setStyle regex parses in class/material lenses). */
+  private readonly hexColorCache = new Map<string, Color>()
 
   get groups(): readonly ViewerRenderGroup[] { return this.mutableGroups }
   get fallbackItems(): readonly ViewerFallbackGroup[] { return this.mutableFallbackItems }
@@ -787,8 +932,13 @@ export class ViewerRenderResources {
       for (const [geomIndex, ref] of streamed.batchedGeometryLookup) {
         this.batchedGeometryLookup.set(geomIndex, ref)
       }
+      if (streamed.staticGeometryLookup !== undefined) {
+        for (const [geomIndex, ref] of streamed.staticGeometryLookup) {
+          this.staticGeometryLookup.set(geomIndex, ref)
+        }
+      }
       for (const group of streamed.groups) {
-        if (group.kind !== 'fallback') group.mesh.customDepthMaterial = this.shadowDepth
+        if (group.kind !== 'fallback' && group.kind !== 'static') group.mesh.customDepthMaterial = this.shadowDepth
         if (group.kind === 'batched') group.mesh.perObjectFrustumCulled = this.perObjectCulling
         group.mesh.castShadow = this.allowShadows && isOpaque(group.material.opacity)
         group.mesh.receiveShadow = group.mesh.castShadow
@@ -966,7 +1116,13 @@ export class ViewerRenderResources {
       }
     } catch (error) {
       for (const group of this.mutableGroups) {
-        if (group.kind !== 'fallback') group.mesh.dispose()
+        if (group.kind === 'static') {
+          group.mesh.geometry.dispose()
+          group.slotTexture.dispose()
+          group.hiddenSavedIndices.clear()
+        } else if (group.kind !== 'fallback') {
+          group.mesh.dispose()
+        }
       }
       for (const material of this.materials) material.dispose()
       this.shadowDepth.dispose()
@@ -1062,14 +1218,20 @@ export class ViewerRenderResources {
     for (const [geomIndex, ref] of delta.newBatchedGeometryLookup) {
       this.batchedGeometryLookup.set(geomIndex, ref)
     }
+    if (delta.newStaticGeometryLookup !== undefined) {
+      for (const [geomIndex, ref] of delta.newStaticGeometryLookup) {
+        this.staticGeometryLookup.set(geomIndex, ref)
+      }
+    }
     for (const [geomIndex, geometry] of delta.newFallbackGeometries) {
       this.mutableGeometries[geomIndex] = geometry
     }
+    this.expressIdToSlots = null
 
     const color = new Color()
     const instanceFallback = new Color()
     for (const group of delta.groups) {
-      if (group.kind !== 'fallback') group.mesh.customDepthMaterial = this.shadowDepth
+      if (group.kind !== 'fallback' && group.kind !== 'static') group.mesh.customDepthMaterial = this.shadowDepth
       if (group.kind === 'batched') group.mesh.perObjectFrustumCulled = this.perObjectCulling
       group.mesh.castShadow = this.allowShadows && isOpaque(group.material.opacity)
       group.mesh.receiveShadow = group.mesh.castShadow
@@ -1091,6 +1253,10 @@ export class ViewerRenderResources {
       }
       if (this.hasCustomAppearance) {
         this.applyGroupAppearance(group, color, instanceFallback)
+      } else if (group.kind === 'static' && this.materialDiagramColors != null) {
+        for (let slot = 0; slot < group.sourceInstanceIndices.length; slot++) {
+          this.writeStaticSlotColor(group, slot, this.instanceBaseColor(group.sourceInstanceIndices[slot]!, color))
+        }
       } else if (group.kind === 'batched' && group.colorBatched && this.materialDiagramColors != null) {
         for (let slot = 0; slot < group.sourceInstanceIndices.length; slot++) {
           group.mesh.setColorAt(slot, this.instanceBaseColor(group.sourceInstanceIndices[slot]!, color))
@@ -1148,12 +1314,16 @@ export class ViewerRenderResources {
     return this.isDisposed
   }
 
-  /** Copy one logical geometry out of its shared chunk or BatchedMesh for CPU-side overlays. */
+  /** Copy one logical geometry out of its shared chunk, static chunk, or BatchedMesh for CPU-side overlays. */
   createOverlayGeometry(geometryIndex: number): BufferGeometry | undefined {
     this.assertActive()
     if (geometryIndex < 0 || geometryIndex >= this.renderData.geometries.count) return undefined
     if (this.renderData.vertexChunks.length > 0 && this.renderData.indexChunks.length > 0) {
       return createTightGeometry(this.renderData, geometryIndex)
+    }
+    const staticRef = this.staticGeometryLookup.get(geometryIndex)
+    if (staticRef !== undefined) {
+      return this.createTightGeometryFromStaticChunk(staticRef, geometryIndex)
     }
     const ref = this.batchedGeometryLookup.get(geometryIndex)
     if (ref !== undefined) {
@@ -1166,6 +1336,81 @@ export class ViewerRenderResources {
     }
     const fallback = this.geometries[geometryIndex]
     return fallback ? fallback.clone() : undefined
+  }
+
+  private createTightGeometryFromStaticChunk(
+    ref: StaticGeometryRef,
+    geometryIndex: number,
+  ): BufferGeometry | undefined {
+    const { group, slot, instanceIndex } = ref
+    const posAttr = group.mesh.geometry.getAttribute('position')
+    const idxAttr = group.mesh.geometry.getIndex()
+    if (!posAttr || !idxAttr) return undefined
+    const vStart = group.slotVertexStarts[slot] ?? 0
+    const vCount = group.slotVertexCounts[slot] ?? 0
+    const iStart = group.slotIndexStarts[slot] ?? 0
+    const iCount = group.slotIndexCounts[slot] ?? 0
+    if (vCount === 0 || iCount === 0) return undefined
+
+    const srcPos = posAttr.array as Float32Array
+    const positions = new Float32Array(vCount * 3)
+    positions.set(srcPos.subarray(vStart * 3, (vStart + vCount) * 3))
+
+    const appliedOff = group.slotAppliedOffsets[slot] ?? 0
+    if (appliedOff !== 0) {
+      const ox = this.localElevationAxis.x * appliedOff
+      const oy = this.localElevationAxis.y * appliedOff
+      const oz = this.localElevationAxis.z * appliedOff
+      for (let i = 0; i < positions.length; i += 3) {
+        positions[i]! -= ox
+        positions[i + 1]! -= oy
+        positions[i + 2]! -= oz
+      }
+    }
+
+    // Invert the baked chunk-local instance transform back to geometry-local space.
+    const local = new Matrix4().fromArray(this.renderData.instances.matrices, instanceIndex * 16)
+    if (group.batchOffset !== undefined) {
+      local.elements[12] -= group.batchOffset[0]
+      local.elements[13] -= group.batchOffset[1]
+      local.elements[14] -= group.batchOffset[2]
+    }
+    const det = local.determinant()
+    if (Math.abs(det) > 1e-12) {
+      const inv = local.invert()
+      const e = inv.elements
+      for (let i = 0; i < positions.length; i += 3) {
+        const x = positions[i]!, y = positions[i + 1]!, z = positions[i + 2]!
+        positions[i] = e[0]! * x + e[4]! * y + e[8]! * z + e[12]!
+        positions[i + 1] = e[1]! * x + e[5]! * y + e[9]! * z + e[13]!
+        positions[i + 2] = e[2]! * x + e[6]! * y + e[10]! * z + e[14]!
+      }
+    }
+
+    const saved = group.hiddenSavedIndices.get(slot)
+    const srcIdx = saved ?? (idxAttr.array as Uint16Array | Uint32Array)
+    const indices = vCount <= 65_535 ? new Uint16Array(iCount) : new Uint32Array(iCount)
+    const srcBase = saved ? 0 : iStart
+    for (let i = 0; i < iCount; i++) {
+      indices[i] = (srcIdx[srcBase + i] ?? vStart) - vStart
+    }
+
+    const geometry = new BufferGeometry()
+    geometry.setAttribute('position', new BufferAttribute(positions, 3))
+    geometry.setIndex(new BufferAttribute(indices, 1))
+    const boundsOffset = geometryIndex * 6
+    const bounds = this.renderData.geometries.bounds
+    if (bounds !== undefined && boundsOffset + 5 < bounds.length) {
+      geometry.boundingBox = new Box3(
+        new Vector3(bounds[boundsOffset], bounds[boundsOffset + 1], bounds[boundsOffset + 2]),
+        new Vector3(bounds[boundsOffset + 3], bounds[boundsOffset + 4], bounds[boundsOffset + 5]),
+      )
+      geometry.boundingSphere = geometry.boundingBox.getBoundingSphere(new Sphere())
+    } else {
+      geometry.computeBoundingBox()
+      geometry.computeBoundingSphere()
+    }
+    return geometry
   }
 
   private toonMaterialFor(source: MeshStandardMaterial): MeshToonMaterial {
@@ -1262,7 +1507,15 @@ export class ViewerRenderResources {
       for (const group of this.groups) {
         group.mesh.castShadow = this.allowShadows && isOpaque(group.material.opacity)
         group.mesh.receiveShadow = group.mesh.castShadow
-        if (group.kind === 'batched') {
+        if (group.kind === 'static') {
+          for (let slot = 0; slot < group.sourceInstanceIndices.length; slot++) {
+            this.writeStaticSlotColor(
+              group,
+              slot,
+              this.instanceBaseColor(group.sourceInstanceIndices[slot]!, color),
+            )
+          }
+        } else if (group.kind === 'batched') {
           group.mesh.sortObjects = group.material.transparent
           if (group.colorBatched) {
             for (let slot = 0; slot < group.sourceInstanceIndices.length; slot++) {
@@ -1283,7 +1536,7 @@ export class ViewerRenderResources {
     const group = this.groupByMesh.get(mesh)
     if (group === undefined) return undefined
     if (group.kind === 'fallback') return group.expressID
-    const instanceIndex = group.kind === 'batched'
+    const instanceIndex = group.kind === 'batched' || group.kind === 'static'
       ? group.sourceInstanceIndices[slotId]
       : group.drawnInstanceIndices[slotId]
     if (instanceIndex === undefined) return undefined
@@ -1340,19 +1593,101 @@ export class ViewerRenderResources {
     return target
   }
 
+  private getLinearMaterialRgb(): Float32Array {
+    const count = this.renderData.materials.count
+    if (this.linearMaterialRgb !== null && this.linearMaterialCount === count) {
+      return this.linearMaterialRgb
+    }
+    const rgb = new Float32Array(count * 3)
+    const rgba = this.renderData.materials.rgba
+    const tmp = new Color()
+    for (let i = 0; i < count; i++) {
+      const o = i * 4
+      tmp.setRGB(rgba[o] ?? 1, rgba[o + 1] ?? 1, rgba[o + 2] ?? 1, SRGBColorSpace)
+      const d = i * 3
+      rgb[d] = tmp.r
+      rgb[d + 1] = tmp.g
+      rgb[d + 2] = tmp.b
+    }
+    this.linearMaterialRgb = rgb
+    this.linearMaterialCount = count
+    return rgb
+  }
+
+  private parseHexColor(hex: string): Color {
+    let cached = this.hexColorCache.get(hex)
+    if (cached === undefined) {
+      cached = new Color(hex)
+      this.hexColorCache.set(hex, cached)
+    }
+    return cached
+  }
+
   private instanceBaseColor(instanceIndex: number, target: Color): Color {
     const materialIndex = this.renderData.instances.materialIndices[instanceIndex] ?? 0
     if (this.materialDiagramColors != null && !this.compared) {
       const info = viewerMaterial(this.renderData, materialIndex)
-      return target.set(this.materialDiagramColors.get(info.key) ?? info.suggestedColor)
+      return target.copy(this.parseHexColor(this.materialDiagramColors.get(info.key) ?? info.suggestedColor))
     }
-    const offset = materialIndex * 4
-    return target.setRGB(
-      this.renderData.materials.rgba[offset] ?? 1,
-      this.renderData.materials.rgba[offset + 1] ?? 1,
-      this.renderData.materials.rgba[offset + 2] ?? 1,
-      SRGBColorSpace,
-    )
+    const rgb = this.getLinearMaterialRgb()
+    const offset = materialIndex * 3
+    return target.setRGB(rgb[offset] ?? 1, rgb[offset + 1] ?? 1, rgb[offset + 2] ?? 1)
+  }
+
+  private writeStaticSlotColor(group: ViewerStaticChunkGroup, slot: number, color: Color) {
+    const o = slot * 4
+    group.slotData[o] = color.r
+    group.slotData[o + 1] = color.g
+    group.slotData[o + 2] = color.b
+    group.slotData[o + 3] = 1
+    group.slotTexture.needsUpdate = true
+    const shouldMask = group.visibility[slot] === 0 || color.r < 0
+    this.setStaticSlotMasked(group, slot, shouldMask)
+  }
+
+  private setStaticSlotMasked(group: ViewerStaticChunkGroup, slot: number, masked: boolean) {
+    const currentlyMasked = group.hiddenSavedIndices.has(slot)
+    if (masked === currentlyMasked) return
+    const idxAttr = group.mesh.geometry.getIndex()
+    if (!idxAttr) return
+    const arr = idxAttr.array as Uint16Array | Uint32Array
+    const start = group.slotIndexStarts[slot] ?? 0
+    const count = group.slotIndexCounts[slot] ?? 0
+    if (count === 0) return
+    if (masked) {
+      group.hiddenSavedIndices.set(slot, arr.slice(start, start + count))
+      arr.fill(0, start, start + count)
+    } else {
+      const saved = group.hiddenSavedIndices.get(slot)
+      if (saved) {
+        arr.set(saved, start)
+        group.hiddenSavedIndices.delete(slot)
+      }
+    }
+    idxAttr.needsUpdate = true
+  }
+
+  private ensureExpressIdSlotIndex(): Map<number, number[]> {
+    if (this.expressIdToSlots !== null) return this.expressIdToSlots
+    const index = new Map<number, number[]>()
+    for (let g = 0; g < this.mutableGroups.length; g++) {
+      const group = this.mutableGroups[g]!
+      if (group.kind === 'fallback') {
+        const list = index.get(group.expressID)
+        if (list !== undefined) list.push(g, -1)
+        else index.set(group.expressID, [g, -1])
+      } else {
+        const instances = group.sourceInstanceIndices
+        for (let slot = 0; slot < instances.length; slot++) {
+          const id = this.expressIDForInstance(instances[slot]!)
+          const list = index.get(id)
+          if (list !== undefined) list.push(g, slot)
+          else index.set(id, [g, slot])
+        }
+      }
+    }
+    this.expressIdToSlots = index
+    return index
   }
 
   private uncoloredInstanceColor(material: MeshStandardMaterial): Color {
@@ -1384,7 +1719,7 @@ export class ViewerRenderResources {
     const expressID = this.expressIDForInstance(instanceIndex)
     const semantic = this.appearanceColors.get(expressID)
     if (semantic === undefined) target.copy(fallback)
-    else target.set(semantic)
+    else target.copy(this.parseHexColor(semantic))
     const selected = this.selectedExpressIDs.has(expressID)
     if (this.dimmedExpressIDs.has(expressID)) target.multiplyScalar(0.28)
     if (selected) target.g = -1
@@ -1422,6 +1757,15 @@ export class ViewerRenderResources {
     if (group.kind === 'fallback') {
       return this.renderData.instances.entityIndices[group.instanceIndex]
     }
+    if (group.kind === 'static') {
+      const faceVertex = intersection.face?.a
+      if (faceVertex === undefined) return undefined
+      const slotAttr = group.mesh.geometry.getAttribute('aSlot')
+      if (!slotAttr) return undefined
+      const slotId = Math.round(slotAttr.getX(faceVertex))
+      const instanceIndex = group.sourceInstanceIndices[slotId]
+      return instanceIndex === undefined ? undefined : this.renderData.instances.entityIndices[instanceIndex]
+    }
     const slotId = group.kind === 'batched'
       ? intersection.batchId
       : intersection.instanceId
@@ -1441,6 +1785,21 @@ export class ViewerRenderResources {
       group.visible = visible
       group.mesh.visible = visible
       return 1
+    }
+
+    if (group.kind === 'static') {
+      for (let sourceId = 0; sourceId < group.sourceInstanceIndices.length; sourceId++) {
+        const instanceIndex = group.sourceInstanceIndices[sourceId]!
+        const entityIndex = this.renderData.instances.entityIndices[instanceIndex] ?? 0
+        const expressID = Number(this.renderData.entities.expressIDs[entityIndex] ?? 0n)
+        const visible = visibleIds.has(expressID) ? 1 : 0
+        if (group.visibility[sourceId] === visible) continue
+        group.visibility[sourceId] = visible
+        const ghosted = (group.slotData[sourceId * 4] ?? 1) < 0
+        this.setStaticSlotMasked(group, sourceId, visible === 0 || ghosted)
+        changes++
+      }
+      return changes
     }
 
     if (group.kind === 'batched') {
@@ -1503,6 +1862,37 @@ export class ViewerRenderResources {
     if (group.kind === 'fallback') {
       group.mesh.matrix.copy(this.localMatrixForInstance(group.instanceIndex, local))
       group.mesh.matrixWorld.multiplyMatrices(this.group.matrixWorld, group.mesh.matrix)
+      return
+    }
+    if (group.kind === 'static') {
+      const posAttr = group.mesh.geometry.getAttribute('position')
+      if (!posAttr) return
+      const positions = posAttr.array as Float32Array
+      const ax = this.localElevationAxis.x
+      const ay = this.localElevationAxis.y
+      const az = this.localElevationAxis.z
+      let changed = false
+      for (let slot = 0; slot < group.sourceInstanceIndices.length; slot++) {
+        const nextOff = this.verticalOffsets.get(this.expressIDForInstance(group.sourceInstanceIndices[slot]!)) ?? 0
+        const prevOff = group.slotAppliedOffsets[slot] ?? 0
+        const delta = nextOff - prevOff
+        if (delta === 0) continue
+        group.slotAppliedOffsets[slot] = nextOff
+        const dx = ax * delta, dy = ay * delta, dz = az * delta
+        const vStart = (group.slotVertexStarts[slot] ?? 0) * 3
+        const vEnd = vStart + (group.slotVertexCounts[slot] ?? 0) * 3
+        for (let i = vStart; i < vEnd; i += 3) {
+          positions[i]! += dx
+          positions[i + 1]! += dy
+          positions[i + 2]! += dz
+        }
+        changed = true
+      }
+      if (changed) {
+        posAttr.needsUpdate = true
+        group.mesh.geometry.computeBoundingBox()
+        group.mesh.geometry.computeBoundingSphere()
+      }
       return
     }
     if (group.kind === 'batched') {
@@ -1593,6 +1983,18 @@ export class ViewerRenderResources {
       group.mesh.receiveShadow = group.mesh.castShadow
       return
     }
+    if (group.kind === 'static') {
+      for (let slot = 0; slot < group.sourceInstanceIndices.length; slot++) {
+        const instanceIndex = group.sourceInstanceIndices[slot]!
+        const fallback = this.instanceBaseColor(instanceIndex, instanceFallback)
+        this.writeStaticSlotColor(
+          group,
+          slot,
+          this.appearanceColorForInstance(instanceIndex, color, fallback, group.material, true),
+        )
+      }
+      return
+    }
     if (group.kind === 'batched') {
       group.mesh.sortObjects = group.material.transparent
       if (group.colorBatched) {
@@ -1618,13 +2020,67 @@ export class ViewerRenderResources {
     this.writeInstancedAppearance(group)
   }
 
+  private applySingleSlotAppearance(
+    group: ViewerRenderGroup,
+    slot: number,
+    color: Color,
+    instanceFallback: Color,
+  ) {
+    if (group.kind === 'fallback') {
+      this.applyGroupAppearance(group, color, instanceFallback)
+      if (this.toonShading) {
+        const source = group.appearanceMaterial ?? group.material
+        group.mesh.material = this.toonMaterialFor(source)
+      }
+      return
+    }
+    if (group.kind === 'static') {
+      const instanceIndex = group.sourceInstanceIndices[slot]
+      if (instanceIndex === undefined) return
+      const fallback = this.instanceBaseColor(instanceIndex, instanceFallback)
+      this.writeStaticSlotColor(
+        group,
+        slot,
+        this.appearanceColorForInstance(instanceIndex, color, fallback, group.material, true),
+      )
+      return
+    }
+    if (group.kind === 'batched') {
+      const instanceIndex = group.sourceInstanceIndices[slot]
+      if (instanceIndex === undefined) return
+      const fallback = group.colorBatched
+        ? this.instanceBaseColor(instanceIndex, instanceFallback)
+        : this.uncoloredInstanceColor(group.material)
+      group.mesh.setColorAt(
+        slot,
+        this.appearanceColorForInstance(instanceIndex, color, fallback, group.material, !!group.colorBatched),
+      )
+      return
+    }
+    // Instanced group: find drawn slot (only when visible) and update single color.
+    const instanceIndex = group.sourceInstanceIndices[slot]
+    if (instanceIndex === undefined) return
+    const drawnSlot = group.drawnInstanceIndices.indexOf(instanceIndex)
+    if (drawnSlot < 0) return
+    if (group.mesh.instanceColor === null) {
+      this.writeInstancedAppearance(group)
+      return
+    }
+    const fallback = this.uncoloredInstanceColor(group.material)
+    group.mesh.setColorAt(
+      drawnSlot,
+      this.appearanceColorForInstance(instanceIndex, color, fallback, group.material),
+    )
+    group.mesh.instanceColor.needsUpdate = true
+  }
+
   /** Apply per-instance semantic, visibility-focus, and selection appearance. */
   setAppearance(
     colors: ReadonlyMap<number, string>,
     dimmedExpressIDs: ReadonlySet<number>,
-    ghostedExpressIDs: ReadonlySet<number> = new Set<number>(),
+    ghostedExpressIDs: ReadonlySet<number> = EMPTY_ID_SET,
     forceOpaque = false,
-    selectedExpressIDs: ReadonlySet<number> = new Set<number>(),
+    selectedExpressIDs: ReadonlySet<number> = EMPTY_ID_SET,
     compared?: ReadonlyMap<number, IfcCompareProductStatus>,
   ) {
     this.assertActive()
@@ -1635,12 +2091,49 @@ export class ViewerRenderResources {
       || selectedExpressIDs.size > 0
     if (!hasCustomAppearance && !this.hasCustomAppearance) return
 
-    this.appearanceColors = new Map(colors)
-    this.dimmedExpressIDs = new Set(dimmedExpressIDs)
-    this.ghostedExpressIDs = new Set(ghostedExpressIDs)
+    const sameColors = colors === this.appearanceColors || (colors.size === 0 && this.appearanceColors.size === 0)
+    const sameDimmed = dimmedExpressIDs === this.dimmedExpressIDs || (dimmedExpressIDs.size === 0 && this.dimmedExpressIDs.size === 0)
+    const sameGhosted = ghostedExpressIDs === this.ghostedExpressIDs || (ghostedExpressIDs.size === 0 && this.ghostedExpressIDs.size === 0)
+    const sameCompared = compared === this.compared
+    const sameForceOpaque = forceOpaque === this.forceOpaque
+
+    // Incremental fast-path when ONLY selectedExpressIDs changed: touch only the ~1-2
+    // symmetric-difference slots instead of rewriting all 250k instances & 700+ textures.
+    if (sameColors && sameDimmed && sameGhosted && sameCompared && sameForceOpaque) {
+      const changedIds: number[] = []
+      for (const id of this.selectedExpressIDs) {
+        if (!selectedExpressIDs.has(id)) changedIds.push(id)
+      }
+      for (const id of selectedExpressIDs) {
+        if (!this.selectedExpressIDs.has(id)) changedIds.push(id)
+      }
+      this.selectedExpressIDs = selectedExpressIDs.size > 0 ? new Set(selectedExpressIDs) : EMPTY_ID_SET
+      this.hasCustomAppearance = hasCustomAppearance
+      if (changedIds.length === 0) return
+      if (changedIds.length <= 2048) {
+        const slotIndex = this.ensureExpressIdSlotIndex()
+        const color = new Color()
+        const instanceFallback = new Color()
+        for (let i = 0; i < changedIds.length; i++) {
+          const pairs = slotIndex.get(changedIds[i]!)
+          if (pairs === undefined) continue
+          for (let p = 0; p < pairs.length; p += 2) {
+            const group = this.mutableGroups[pairs[p]!]
+            if (group !== undefined) {
+              this.applySingleSlotAppearance(group, pairs[p + 1]!, color, instanceFallback)
+            }
+          }
+        }
+        return
+      }
+    }
+
+    this.appearanceColors = colors.size > 0 ? colors : EMPTY_COLOR_MAP
+    this.dimmedExpressIDs = dimmedExpressIDs.size > 0 ? dimmedExpressIDs : EMPTY_ID_SET
+    this.ghostedExpressIDs = ghostedExpressIDs.size > 0 ? ghostedExpressIDs : EMPTY_ID_SET
     this.compared = compared
     this.forceOpaque = forceOpaque
-    this.selectedExpressIDs = new Set(selectedExpressIDs)
+    this.selectedExpressIDs = selectedExpressIDs.size > 0 ? new Set(selectedExpressIDs) : EMPTY_ID_SET
     const semanticMode = colors.size > 0
     for (const [material, original] of this.baseMaterialColors) {
       if (this.colorBatchedMaterials.has(material)) {
@@ -1652,8 +2145,8 @@ export class ViewerRenderResources {
         ? undefined
         : this.materialDiagramColors.get(info.key) ?? info.suggestedColor
       material.color.copy(semanticMode
-        ? new Color('#ffffff')
-        : compared || diagramColor === undefined ? original : new Color(diagramColor))
+        ? this.parseHexColor('#ffffff')
+        : compared || diagramColor === undefined ? original : this.parseHexColor(diagramColor))
       const baseState = this.activeBaseRenderState(material)
       material.opacity = forceOpaque ? 1 : baseState.opacity
       const transparent = !forceOpaque && baseState.transparent
@@ -1699,15 +2192,44 @@ export class ViewerRenderResources {
     this.streamListeners.clear()
     this.group.clear()
     for (const group of this.mutableGroups) {
-      if (group.kind !== 'fallback') group.mesh.dispose()
+      if (group.kind === 'static') {
+        group.mesh.geometry.dispose()
+        group.slotTexture.dispose()
+        group.hiddenSavedIndices.clear()
+      } else if (group.kind !== 'fallback') {
+        group.mesh.dispose()
+      }
     }
     for (const material of this.materials) material.dispose()
     this.materials.clear()
+    this.colorBatchedMaterials.clear()
     for (const material of this.toonMaterials.values()) material.dispose()
     this.toonMaterials.clear()
     this.shadowDepth.dispose()
     this.toonGradient?.dispose()
+    this.toonGradient = null
     for (const geometry of this.mutableGeometries) geometry?.dispose()
+    // Release CPU references so an idle React alternate fiber cannot pin ~200 MB post-removal.
+    this.mutableGroups.length = 0
+    this.mutableFallbackItems.length = 0
+    this.mutableGeometries.length = 0
+    this.batchedGeometryLookup.clear()
+    this.staticGeometryLookup.clear()
+    this.baseMaterialColors.clear()
+    this.baseMaterialRenderStates.clear()
+    this.materialInfoByMaterial.clear()
+    this.expressIdToSlots = null
+    this.linearMaterialRgb = null
+    this.linearMaterialCount = 0
+    this.hexColorCache.clear()
+    this.verticalOffsets.clear()
+    this.appearanceColors = EMPTY_COLOR_MAP
+    this.dimmedExpressIDs = EMPTY_ID_SET
+    this.ghostedExpressIDs = EMPTY_ID_SET
+    this.selectedExpressIDs = EMPTY_ID_SET
+    this.visibleExpressIDs = null
+    this.worldMatricesData = new Float32Array(0)
+    this.worldMatrixCount = 0
   }
 
   private assertActive() {
