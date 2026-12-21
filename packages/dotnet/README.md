@@ -353,7 +353,7 @@ requests the same cooperative cancellation. Cancellation can wait for a costly
 individual geometry operation. Native failures make subsequent pulls fail, while
 earlier snapshots stay valid. With `Off` or `BestEffort`, failures that belong to
 one product do not fail the pull: an unsupported or malformed Boolean, a cycle or
-the 64-level Boolean nesting limit skips only that item (the product's other items
+the 65,536-node Boolean limit skips only that item (the product's other items
 are kept and it is reported as partial), and a failed final precision check, a
 per-item work or size limit or a curve segment cap excludes the whole product.
 `Strict` throws. `IfcGeometryException.Report` retains available

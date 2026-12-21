@@ -29,4 +29,15 @@ pub const Faceted = struct {
     /// triangles index it directly. This lets the mesh backend skip a second
     /// coordinate hash and pair of growable staging arrays.
     verts_are_welded: bool = false,
+    /// Set when the corners have been rounded to f32.
+    rounded: ?Frame = null,
+    /// How far f64 may have moved the corners along each axis when they were
+    /// placed. Zero if they are as they were given.
+    noise: Vec3 = @splat(0),
+
+    /// The coordinates that were rounded count from this origin along these axes.
+    pub const Frame = struct {
+        origin: Point3 = .{ 0, 0, 0 },
+        axes: [3]Vec3 = .{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } },
+    };
 };

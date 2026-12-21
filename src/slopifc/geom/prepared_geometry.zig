@@ -6,6 +6,7 @@ const parser = @import("../parser/parser.zig");
 const LimitedAllocator = @import("../limited_allocator.zig").LimitedAllocator;
 const ReusableScratchAllocator = @import("../reusable_scratch_allocator.zig").ReusableScratchAllocator;
 const pure = @import("pure_mesh.zig");
+const planar_boolean = @import("planar_boolean.zig");
 const geom = @import("geom.zig");
 const final_source = @import("final_source_witness.zig");
 const SourceMarkers = @import("preparation_context.zig").SourceMarkers;
@@ -409,10 +410,15 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             result: geom.Error!?[]geom.ItemMesh = null,
 
             extrusions: ?*pure.ExtrudeCache,
+            cancellation: ?*const std.atomic.Value(u32),
 
             fn run(self: *Worker) void {
                 pure.extrude_cache = self.extrusions;
-                defer pure.extrude_cache = null;
+                planar_boolean.cancellation = self.cancellation;
+                defer {
+                    pure.extrude_cache = null;
+                    planar_boolean.cancellation = null;
+                }
                 const a = self.prep.allocator;
                 var arena = ReusableScratchAllocator.init(a, product_scratch_budget_bytes, product_scratch_chunk_bytes);
                 defer arena.deinit();
@@ -481,7 +487,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                         rows[offset] = list.items[j];
                         offset += 1;
                     }
-                    w.* = .{ .extrusions = pure.extrude_cache, .rows = rows[first..offset], .file = file, .prep = prep, .options = opts, .io = self.runtime.io(), .measurements = .{ .allocator = a } };
+                    w.* = .{ .extrusions = pure.extrude_cache, .cancellation = planar_boolean.cancellation, .rows = rows[first..offset], .file = file, .prep = prep, .options = opts, .io = self.runtime.io(), .measurements = .{ .allocator = a } };
                 }
                 for (slots) |*w| w.thread = std.Thread.spawn(.{}, Worker.run, .{w}) catch {
                     self.close(a);
@@ -688,6 +694,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             declared: f64 = 0,
             error_bound: absolute.Measurement = .none,
             holed_extrusion: bool = false,
+            faceted: bool = false,
             oblique_extrusion: bool = false,
             // Placement-only residual from a completed local mesh through SI upload.
             // It confers no source, profile, opening or Boolean approval.
@@ -1210,11 +1217,8 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             const checked: RenderBuildError!void = instance_check: {
                 const serialized = data.instance_matrices.items[16 * index ..][0..16];
                 const representation_item = data.geom_file.byId(data.representation_item_ids.items[instance.geometry_index]);
-                const ordinary_faceted = if (representation_item) |item|
-                    geom.ordinaryFacetedItem(item)
-                else
-                    false;
-                const measured_extrude = data.geometry_precision.items[instance.geometry_index].error_bound == .source and if (representation_item) |item| geom.measuredExtrusionItem(data.geom_file, item) else false;
+                const ordinary_faceted = data.geometry_precision.items[instance.geometry_index].faceted;
+                const measured_extrude = !ordinary_faceted and data.geometry_precision.items[instance.geometry_index].error_bound == .source and if (representation_item) |item| geom.measuredExtrusionItem(data.geom_file, item) else false;
                 const measured_sweep = data.geometry_precision.items[instance.geometry_index].error_bound == .source and if (representation_item) |item| item.isType("IFCSWEPTDISKSOLID") else false;
                 const measured_holed = data.geometry_precision.items[instance.geometry_index].holed_extrusion;
                 const ordinary_precision = if (ordinary_faceted or measured_extrude or measured_sweep) precision: {
@@ -1629,7 +1633,10 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             const cache = if (python_instancing) abi_allocator.create(pure.ExtrudeCache) catch null else null;
             if (cache) |c| c.* = .{ .allocator = abi_allocator };
             pure.extrude_cache = cache;
+            const previous_cancellation = planar_boolean.cancellation;
+            planar_boolean.cancellation = cancellation;
             defer {
+                planar_boolean.cancellation = previous_cancellation;
                 pure.extrude_cache = previous_cache;
                 if (cache) |c| {
                     c.deinit();
@@ -1857,7 +1864,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                     const measured: ?absolute.Bound = if (measurement == .source) measurement.source else null;
                     const group_item = geom_file.byId(group.item_id);
                     const measured_sweep = measured != null and if (group_item) |item| item.isType("IFCSWEPTDISKSOLID") else false;
-                    const measured_extrude = measured != null and if (group_item) |item| geom.measuredExtrusionItem(geom_file, item) else false;
+                    const measured_extrude = !group.faceted and measured != null and if (group_item) |item| geom.measuredExtrusionItem(geom_file, item) else false;
                     // Recentered through-openings produce the same multi-ring
                     // topology as a voided profile. Single-ring domain checks
                     // would reject the additional cap and opening triangles.
@@ -1959,6 +1966,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                         try appendChecked(RenderPrecision, abi_allocator, &geometry_precision, .{
                             .error_bound = if (measured != null) .{ .source = .{ 0, 0, 0 } } else .none,
                             .holed_extrusion = holed_extrusion,
+                            .faceted = group.faceted,
                             .oblique_extrusion = group.mesh.oblique,
                             // Numeric property of these immutable uploaded fields, not source approval.
                             .minimum_altitude = if (nonvoided_extrude or (measured == null and coordinate_to_origin)) renderMinimumAltitude(vertex_output.items, index_output.items, vertex_stride, vertex_offset) else 0,

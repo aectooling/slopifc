@@ -19,11 +19,11 @@ their original evidence rather than tracking every subsequent change.
   bound orientation. Rejected or resource-limited hole cuts and multiple outer
   markers retain per-bound surfaces with `face_void_fallback`. Malformed loop
   data and degenerate rings report `dropped_topology`; discarded degenerate
-  holes alone do not trigger a hole-cut fallback. Clipped meshes are not
-  guaranteed to be manifold solids. Textures and separate display colors for
-  each material profile are not supported, and
-  IFC-XML is not parsed. See
-  [geometry and material limitations](internals.md#known-limitations),
+  holes alone do not trigger a hole-cut fallback. Boolean results are closed,
+  but parts of a solid can touch along an edge or at a vertex. Textures and
+  separate display colors for each material profile are not supported, and
+  IFC-XML is not parsed. See [geometry and material
+  limitations](internals.md#known-limitations),
   [geometry diagnostics](geometry-diagnostics.md), and
   [swept-disk coverage](swept-disk-geometry.md). Swept disks now support open and
   closed line/circular-arc rails with mitres and hollow sections. Contradictory

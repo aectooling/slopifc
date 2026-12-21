@@ -99,29 +99,22 @@ Things that work today, and things that don't, listed by feature area.
 - **IfcRelVoidsElement and booleans**. Parts inherit openings through
   `IfcRelAggregates`, including nested assemblies. Each part uses its own
   placement to cut the inherited openings. An inherited opening can miss
-  a part entirely. A disjoint opening declared directly on the part still
-  warrants a diagnostic. Compatible full-depth openings
+  a part entirely. An opening declared directly on a product may miss some of
+  its Body items, and warrants a diagnostic when it misses all of them.
+  Compatible full-depth openings
   are subtracted as profile holes, including when the host profile already has
-  voids. Unsupported additional cuts on an already-voided profile retain its
-  existing hole-aware mesh in best-effort and unreported preparation, marked
-  incomplete with `opening_fallback`; strict preparation rejects that result.
+  voids. All other openings of a host are cut together, as described under
+  [boolean evaluation](#boolean-evaluation). Any closed solid can be a host, a
+  cutter or a boolean operand, `IfcFacetedBrep` and supported
+  `IfcAdvancedBrep` included. The exception is an `IfcSweptDiskSolid` host:
+  its openings are not cut and are reported as `unsupported_opening`.
+  An opening that cannot be cut is reported as `opening_fallback` while the
+  others still apply; strict preparation rejects that result.
   In best-effort and unreported render preparation, a product whose geometry
   fails a final precision check or its own work limit is excluded; strict
   preparation rejects it.
-  Closed `IfcFacetedBrep` and supported `IfcAdvancedBrep` opening bodies
-  can cut a host in its local frame.
-  Orthogonal cutters can share a grid of face coordinates, including for
-  stepped openings. Other supported shells use bounded polyhedral subtraction.
-  Invalid shells and unsupported `IfcAdvancedBrep` openings can leave the
-  product incomplete. Check the geometry report for `opening_fallback`.
-  Extruded Boolean cutters support simple planar
-  convex and concave profiles. Concave cutters are partitioned into convex
-  prisms and subtracted in sequence; plain half-spaces use mesh-plane clipping.
-  When adjacent polygonal cuts tile the end of a rectangular extrusion,
-  preparation can build the shared end surface directly. Other polygonal
-  half-spaces use closed-solid evaluation or split the mesh at the plane
-  and subtract the swept boundary on the cut side. Composite boundaries
-  accept trimmed lines and conic arcs.
+  Composite boundaries of polygonal half-spaces accept trimmed lines and conic
+  arcs.
   Every sweep reads its profile through `mapping.zig`; derived profiles
   transform the loops of their parent, and voids stay open in extrusions,
   revolutions, tapers and sectioned solids. The mapper reports a profile that
@@ -134,9 +127,7 @@ Things that work today, and things that don't, listed by feature area.
   section with an `unsupported_profile` diagnostic.
   Unsupported or invalid Boolean operations report failure rather than restoring
   an uncut operand. Best-effort diagnostics retain other supported items and
-  identify incomplete products. Clipped meshes can contain touching closed
-  fragments and internal faces; they are not necessarily a welded manifold
-  boundary suitable for solid Brep conversion.
+  identify incomplete products.
 - **Geometry precision checks** on supported paths bound conversion of the
   interpreted f64 mesh and its stored placements to serialized f32 geometry
   against the selected IFC context precision. For OBJ, STEP and DXF, only
@@ -250,6 +241,71 @@ a particular target emits; an explicit WASM SIMD experiment remains separate.
   product outcomes and fallbacks, with bounded detail records. Nested losses
   are attributed to their owning leaf rather than individual faces or vertices;
   diagnostics do not prove full IFC semantic or manifold correctness.
+
+## Boolean evaluation
+
+`geom/poly_csg.zig` reads boolean trees and openings, and
+`geom/planar_boolean.zig` evaluates them on closed polyhedra in f64:
+
+1. A tree is walked with an explicit stack. Chains of unions and differences
+   collect in one list of solids to add and one to cut, however deep they nest.
+   Half-spaces become prisms that reach past the solid they trim.
+2. All solids of an evaluation enter one planar arrangement. Vertices within
+   the tolerance are welded, and faces in the same plane share that plane.
+   Intersecting faces split each other until no segment crosses another.
+3. The segments divide each plane into regions. Winding numbers on both sides
+   of a region decide whether it bounds the result.
+4. The regions that do are joined into whole faces, and each face is
+   triangulated once. Triangle counts therefore follow the shape of the
+   result, not the number of cuts.
+
+Faces merge when they are closer than the declared precision. It counts for no
+more than 6e-7 of the largest coordinate, and a model without one is read as
+declaring 0.01 mm. Nothing else widens the tolerance but the rounding of f64, and
+that only where the coordinates are large. If the segments cannot be separated
+consistently, the evaluation repeats with a finer tolerance, at most six times,
+and then fails. A result is published only if its faces close.
+
+The mesh of a result is f32, which may be coarser than the precision. Where faces
+came that close, the stored corners are checked like an operand. If a thin part or
+a narrow gap has lost its width, the item reports `precision_loss`: strict
+preparation refuses it. Best effort evaluates the stored corners once more, which
+leaves out such parts and closes such gaps, but keeps everything else. It fails if
+that gives no solid which can be stored.
+
+Some operands, such as swept disks, are only known as f32. That does not widen the
+tolerance. Instead a corner of theirs moves onto a face of another solid if a
+point there is stored as the same f32. That follows from its own coordinates, so a
+rod that starts far away still ends where it should. A point half way between two
+numbers of f32 belongs to the even one. This holds to the last bit of f64, unless
+one of these two operands was placed: ends that differ by less than that may have
+rounded along the same axis count as equal.
+
+Openings and booleans keep the precision obligation of faceted operands: strict
+exports compare the stored vertices with the f64 result, and refuse one that the
+mesh format cannot hold. That covers a faceted host whether or not an opening
+cuts it, and any item of a host that a faceted opening takes something from.
+
+Operands must be closed and enclose a volume once. A solid with gaps wider than
+the tolerance, with parts that overlap each other, or with a sheet, where two
+faces lie on each other and nothing is between them, is refused as
+`unsupported_operand` or `unsupported_opening`. A shell whose faces point inward
+is turned around and reported as `invalid_direction`, whether it is an operand, an
+opening or an item of a host with openings, cut or not. A mirrored placement is
+not such a shell.
+
+An opening that removes nothing from any item of its host reports
+`opening_no_intersection`. The bounds of both only decide this where they are
+apart, and an overlap within the tolerance removes nothing. An opening that
+crosses an extruded host along its sweep, within the declared precision, becomes
+a hole of the profile. All others are evaluated as described above.
+
+A tree may visit 65,536 nodes, and an item may use 64 MiB of scratch and 400
+million steps; a host with 1,000 separate openings stays within that. Beyond it
+the item reports `depth_limit` or `resource_limit`, and an opening always the
+latter. Cancelling a preparation
+also ends the evaluation in progress.
+[Opening performance](opening-performance.md) records timings.
 
 ## Performance evidence
 

@@ -1,0 +1,824 @@
+//! What booleans and openings owe their callers: no material is lost without a
+//! report, strict exports refuse what they cannot represent, and best effort
+//! keeps everything that can be cut.
+const std = @import("std");
+const geom = @import("geom.zig").PolyContext;
+const Model = @import("boolean_model.zig").Model;
+const Detail = geom.diagnostic.Detail;
+const Report = geom.diagnostic.Report;
+const V = geom.vec.Vec3;
+const testing = std.testing;
+
+const Format = enum { obj, step, glb };
+
+/// Exports the whole model. Returns the volume for OBJ, and zero for others.
+fn exported(m: *Model, format: Format, mode: @FieldType(Report, "mode")) !f64 {
+    var file = try m.parse();
+    defer file.deinit();
+    var report: Report = .{ .mode = mode };
+    var output: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer output.deinit();
+    const w = &output.writer;
+    switch (format) {
+        .obj => _ = try @import("../serializers/obj_serializer.zig").write(&file, w, null, null, .{ .diagnostics = &report }),
+        .step => _ = try @import("../serializers/step_tessellated_export.zig").write(&file, w, .{ .diagnostics = &report }),
+        .glb => _ = try @import("../serializers/glb_serializer.zig").write(&file, w, .{ .diagnostics = &report }),
+    }
+    if (format != .obj) return 0;
+    var points: std.ArrayList(V) = .empty;
+    defer points.deinit(testing.allocator);
+    var volume6: f64 = 0;
+    var lines = std.mem.tokenizeScalar(u8, output.written(), '\n');
+    while (lines.next()) |line| {
+        var words = std.mem.tokenizeScalar(u8, line, ' ');
+        const kind = words.next() orelse continue;
+        if (std.mem.eql(u8, kind, "v")) {
+            var p: V = undefined;
+            for (&p) |*x| x.* = try std.fmt.parseFloat(f64, words.next().?);
+            try points.append(testing.allocator, p);
+        } else if (std.mem.eql(u8, kind, "f")) {
+            var corners: [3]V = undefined;
+            for (&corners) |*p| {
+                var index = std.mem.tokenizeScalar(u8, words.next().?, '/');
+                // Measure from the model, which may be far from the origin.
+                p.* = geom.vec.sub(points.items[try std.fmt.parseInt(usize, index.next().?, 10) - 1], points.items[0]);
+            }
+            volume6 += geom.vec.dot(corners[0], geom.vec.cross(corners[1], corners[2]));
+        }
+    }
+    return volume6 / 6;
+}
+
+/// Every strict export accepts the model.
+fn expectExported(m: *Model, volume: f64, tolerance: f64) !void {
+    try testing.expectApproxEqAbs(volume, try exported(m, .obj, .strict), tolerance);
+    for ([_]Format{ .step, .glb }) |format| _ = try exported(m, format, .strict);
+}
+
+/// Every strict export refuses the model.
+fn expectRefused(m: *Model) !void {
+    for (std.enums.values(Format)) |format| try testing.expectError(error.IncompleteGeometry, exported(m, format, .strict));
+}
+
+test "material that the declared precision tells apart is never welded away" {
+    // A slab of half a metre that shares its model with a tower a thousand
+    // kilometres away.
+    var slab = try Model.init(testing.allocator);
+    defer slab.text.deinit();
+    try slab.declare(1e-5);
+    _ = try slab.wall(try slab.boolean(.join, try slab.box(.{ -150, -150, 0 }, .{ 150, 150, 0.5 }), try slab.box(.{ 1_000_000, 0, 0 }, .{ 1_000_100, 100, 100 })), &.{});
+    try expectExported(&slab, 45_000 + 1_000_000, 1);
+
+    // The same with boxes that lean, whose planes pass far from the origin. The
+    // plane below the thin one passes close to the far box, or not at all.
+    for ([_]f64{ 800_000, 800_005 }) |x| {
+        var lean = try Model.init(testing.allocator);
+        defer lean.text.deinit();
+        try lean.declare(1e-5);
+        const thin = try lean.sweep(try lean.placement(.{ 0, 0, 0 }, .{ 3, 0, 4 }, .{ 4, 0, -3 }), .{ 30, 30 }, .{ 0, 0, 1 }, 0.01);
+        const far = try lean.sweep(try lean.placement(.{ x, 0, -600_000 }, .{ 3, 0, 4 }, .{ 4, 0, -3 }), .{ 100, 100 }, .{ 0, 0, 1 }, 100);
+        _ = try lean.wall(try lean.boolean(.join, thin, far), &.{});
+        try expectExported(&lean, 30 * 30 * 0.01 + 1_000_000, 0.01);
+    }
+
+    // A thin roof over a pocket: 50 micrometres near the origin, and little more
+    // than a step of f32 at a height of one and of ten kilometres.
+    for ([_][2]f64{ .{ 0, 5e-5 }, .{ 1000, 6.5e-5 }, .{ 10_000, 1e-3 } }) |case| {
+        const base, const roof = case;
+        var cap = try Model.init(testing.allocator);
+        defer cap.text.deinit();
+        try cap.declare(1e-6);
+        const wall = try cap.wall(try cap.boolean(.subtract, try cap.box(.{ -100, -100, base }, .{ 100, 100, base + 2 }), try cap.box(.{ -50, -50, base - 1 }, .{ 50, 50, base + 2 - roof })), &.{});
+        // A pocket takes 28 triangles and a hole 32.
+        try testing.expectEqual(28, (try cap.expect(wall, 200 * 200 * 2 - 100 * 100 * (2 - roof))).triangles);
+        try expectExported(&cap, 200 * 200 * 2 - 100 * 100 * (2 - roof), 0.01 + 3e-4 * base);
+    }
+
+    // A layer of one micrometre is all that remains.
+    var layer = try Model.init(testing.allocator);
+    defer layer.text.deinit();
+    try layer.declare(1e-8);
+    _ = try layer.wall(try layer.boolean(.subtract, try layer.box(.{ -2, -2, 0 }, .{ 2, 2, 4 }), try layer.box(.{ -2.5, -2.5, -1 }, .{ 2.5, 2.5, 3.999999 })), &.{});
+    try expectExported(&layer, 16e-6, 1e-6);
+
+    // Where the model itself cannot tell the faces apart, nothing is left.
+    var coarse = try Model.init(testing.allocator);
+    defer coarse.text.deinit();
+    try coarse.declare(1e-5);
+    const gone = try coarse.wall(try coarse.boolean(.subtract, try coarse.box(.{ -2, -2, 0 }, .{ 2, 2, 4 }), try coarse.box(.{ -2.5, -2.5, -1 }, .{ 2.5, 2.5, 3.999999 })), &.{});
+    try testing.expectEqual(0, (try coarse.prepare(gone, .strict)).triangles);
+}
+
+test "an operand that is only known as f32 does not coarsen the others" {
+    // All that is left of a cube is a layer of one micrometre, or that is the
+    // roof of a pocket. The rod stands apart, or cuts one edge of the cube.
+    const thin = 1e-6;
+    for ([_]bool{ false, true }) |pocket| for ([_]?f64{ null, 20, 2 }) |rod| {
+        const half: f64 = if (pocket) 1 else 2.5;
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(1e-7);
+        var solid = try m.boolean(.subtract, try m.box(.{ -2, -2, 0 }, .{ 2, 2, 4 }), try m.box(.{ -half, -half, -1 }, .{ half, half, 4 - thin }));
+        if (rod) |x| solid = try m.boolean(.subtract, solid, try m.rod(.{ x, 2, -100 }, .{ x, 2, 100 }, 1));
+        _ = try m.wall(solid, &.{});
+        var volume: f64 = if (pocket) 48 + 4 * thin else 16 * thin;
+        if (pocket and rod == 2) volume -= std.math.pi;
+        // The rod is round, but its mesh is not.
+        try expectExported(&m, volume, if (pocket and rod == 2) 0.02 else 2 * thin);
+    };
+}
+
+test "a rod ends on a face only if it is stored as the f32 next to it" {
+    // Some hosts end one or four steps of f32 beyond the rod, some between two
+    // numbers of f32. The steps are half as long below a power of two as above
+    // it. The rods start where f32 is coarser than all that.
+    const step = 0x1p-22;
+    const Case = struct { lo: f64 = 0, hi: f64, end: f64, starts: [3]f64 = .{ -10, -20, -50 }, through: bool = false };
+    const above = .{ 24, 40, 70 };
+    for ([_]Case{
+        .{ .hi = 4, .end = 3.99999904632568359375 },
+        .{ .hi = 4, .end = 3.9999997615814208984375 },
+        .{ .hi = 4 - 0.3 * step, .end = 4 - step },
+        .{ .hi = 4, .end = 4, .through = true },
+        .{ .hi = 4 + 0.7 * step, .end = 4 + 0.7 * step, .through = true },
+        .{ .hi = 4 + step, .end = 4 + step, .through = true },
+        .{ .hi = 4.0000002384188065, .end = 4 },
+        .{ .hi = 4.00000071525551, .end = 4.00000071525551, .through = true },
+        .{ .hi = 16, .end = 15.99999904632568359375 },
+        .{ .hi = 16 - 2 * step, .end = 16 - 4 * step },
+        .{ .hi = 16, .end = 16, .through = true },
+        .{ .lo = 4 - step, .hi = 8, .end = 4, .starts = above },
+        .{ .lo = 4 - 0.7 * step, .hi = 8, .end = 4, .starts = above },
+        .{ .lo = 4, .hi = 8, .end = 4, .starts = above, .through = true },
+        .{ .lo = 16 - 4 * step, .hi = 20, .end = 16, .starts = above },
+        .{ .lo = 16, .hi = 20, .end = 16, .starts = above, .through = true },
+    }) |case| for (case.starts) |start| for ([_]bool{ false, true }) |opening| {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(1e-7);
+        const host = try m.box(.{ -2, -2, case.lo }, .{ 2, 2, case.hi });
+        const rod = try m.rod(.{ 0, 0, start }, .{ 0, 0, case.end }, 1);
+        const wall = if (opening) try m.wall(host, &.{rod}) else try m.wall(try m.boolean(.subtract, host, rod), &.{});
+        const result = try m.prepare(wall, .strict);
+        try testing.expectEqual(@as(usize, if (case.through) 272 else 268), result.triangles);
+        try testing.expectApproxEqRel((16 - std.math.pi) * (case.hi - case.lo), result.volume, 1e-3);
+        for (std.enums.values(Format)) |format| _ = try exported(&m, format, .strict);
+    };
+}
+
+test "rods of neighbouring lengths do not end in the same place" {
+    for ([_][2]f64{ .{ 4, 3.999999761581421 }, .{ 4, 4 }, .{ 16, 15.999999046325684 }, .{ 16, 16 } }) |ends| for ([_]bool{ false, true }) |opening| {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(1e-7);
+        const host = try m.rod(@splat(0), .{ 0, 0, ends[0] }, 2);
+        const rod = try m.rod(.{ 0, 0, -20 }, .{ 0, 0, ends[1] }, 1);
+        const wall = if (opening) try m.wall(host, &.{rod}) else try m.wall(try m.boolean(.subtract, host, rod), &.{});
+        // The end of the host stays closed unless the rod reaches it.
+        const result = try m.prepare(wall, .strict);
+        try testing.expectEqual(@as(usize, if (ends[0] == ends[1]) 512 else 508), result.triangles);
+    };
+}
+
+test "an opening still ends in a face after f64 has rounded its placement" {
+    // What f32 stores of the rods lies half way between two numbers. The opening
+    // is placed in the frame of a wall that stands or lies, here or far away.
+    const upright = .{ V{ 0, 0, 1 }, V{ 0.6, 0.8, 0 } };
+    const lying = .{ V{ 0.6, 0.8, 0 }, V{ -0.48, 0.36, 0.8 } };
+    for ([_]V{ @splat(0), .{ -1532.533, 1814.47, 1708.423 } }) |at| for ([_][2]V{ upright, lying }) |axes| for ([_][2]f64{ .{ 10.7, 28 }, .{ 8.88, 26 } }) |ends| for (1..9) |i| {
+        const up: f64 = @as(f64, @floatFromInt(7 * i)) / 10;
+        errdefer std.debug.print("{any} {any} {any} {d}\n", .{ at, axes, ends, up });
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(1e-7);
+        m.wall_placement = try m.add("IFCLOCALPLACEMENT($,#{d})", .{try m.placement(at, axes[0], axes[1])});
+        m.opening_placement = try m.add("IFCLOCALPLACEMENT(#{d},#{d})", .{ m.wall_placement, try m.placement(.{ 0.1, 0.2, up }, .{ 0, 0, 1 }, .{ 0.28, 0.96, 0 }) });
+        const host = try m.box(.{ -2, -2, ends[1] + up - 2 }, .{ 2, 2, ends[1] + up });
+        const wall = try m.wall(host, &.{try m.rod(.{ 0, 0, ends[0] }, .{ 0, 0, ends[1] }, 1)});
+        try testing.expectEqual(272, (try m.prepare(wall, .strict)).triangles);
+        // This one is cut in the frame of the wall.
+        _ = try exported(&m, .step, .strict);
+    };
+}
+
+test "an opening still ends in a face of a host that f64 has rounded" {
+    // Its map moves the host back from afar, whether or not it is a boolean.
+    for ([_]bool{ false, true }) |notched| for ([_][2]f64{ .{ 10.7, 28 }, .{ 8.88, 26 } }) |ends| for (1..9) |i| {
+        const up: f64 = @as(f64, @floatFromInt(1000 + 7 * i)) / 10;
+        errdefer std.debug.print("{} {any} {d}\n", .{ notched, ends, up });
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(1e-7);
+        const top = ends[1] + up;
+        var item = try m.box(.{ -2, -2, top - 2 }, .{ 2, 2, top });
+        if (notched) item = try m.boolean(.subtract, item, try m.box(.{ 1.5, 1.5, top - 3 }, .{ 3, 3, top + 1 }));
+        const wall = try m.wall(try m.mapped(item, .{ 0, 0, -up }), &.{try m.rod(.{ 0, 0, ends[0] }, .{ 0, 0, ends[1] }, 1)});
+        try testing.expectEqual(@as(usize, if (notched) 280 else 272), (try m.prepare(wall, .strict)).triangles);
+        for (std.enums.values(Format)) |format| _ = try exported(&m, format, .strict);
+    };
+}
+
+test "what placing rounds stays with that opening and that axis" {
+    // Hosts that end just beyond a tie, or just before the next one. It is less
+    // than f64 may round at the hundreds of metres that one of the openings is
+    // placed off and back, sideways, or that the rod is long.
+    const Case = struct { away: f64 = 0, round: bool = true, start: f64 = -300, up: f64 = 1, half: f64 = 0x1p-22 };
+    for ([_]Case{
+        .{ .round = false, .start = -20 },
+        .{ .round = false, .start = -20, .away = 100 },
+        .{ .round = false, .start = -20, .away = -100 },
+        // Far from its origin the rod is stored around its middle, where the
+        // steps of f32 are twice as long.
+        .{ .start = -20, .away = 100, .half = 0x1p-21 },
+        .{ .start = -20, .away = -100, .half = 0x1p-21 },
+        .{},
+        .{ .away = 2 },
+        .{ .away = -2 },
+        .{ .away = 2, .up = -1 },
+    }) |case| for ([_]bool{ false, true }) |through| {
+        errdefer std.debug.print("{any} {}\n", .{ case, through });
+        const away, const round = .{ case.away, case.round };
+        const top = if (through) 4 + 3 * case.half - 0x1p-42 else 4 + case.half + 0x1p-42;
+        const end = if (through) top else 4;
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(1e-7);
+        const placed = try m.add("IFCLOCALPLACEMENT($,#{d})", .{try m.placement(.{ away, 0, 0 }, .{ 0, 0, case.up }, .{ 1, 0, 0 })});
+        const x: [2]f64 = if (round) .{ -away, 1.25 } else .{ 0, 1.25 - away };
+        const rod = try m.rod(.{ x[0], 0, case.up * case.start }, .{ x[0], 0, case.up * end }, 1);
+        const window = try m.box(.{ x[1], -0.25, -1 }, .{ x[1] + 0.5, 0.25, 5 });
+        if (round) m.opening_placement = placed;
+        const wall = try m.wall(try m.box(.{ -2, -2, 0 }, .{ 2, 2, top }), &.{rod});
+        m.opening_placement = if (round) 4 else placed;
+        try m.open(wall, window);
+        try testing.expectEqual(@as(usize, if (through) 292 else 288), (try m.prepare(wall, .strict)).triangles);
+        for (std.enums.values(Format)) |format| _ = try exported(&m, format, .strict);
+    };
+}
+
+test "rounding counts from where an operand was stored, not from its host" {
+    // The coordinates of the opening are far from those of the wall and lean
+    // against them. Around its own middle it is as exact as near the origin.
+    const half = @sqrt(0.5);
+    for ([_]f64{ 5e-6, 0 }, [_]f64{ 1e-6, 1e-7 }) |gap, precision| {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(precision);
+        m.opening_placement = try m.add("IFCLOCALPLACEMENT($,#{d})", .{try m.placement(.{ 300, 0, 0 }, .{ half, 0, half }, .{ half, 0, -half })});
+        var ends: [2]V = undefined;
+        for (&ends, [_]f64{ -10, 4 - gap }) |*p, z| p.* = .{ -half * (300 + z), 0, half * (z - 300) };
+        const wall = try m.wall(try m.box(.{ -2, -2, 0 }, .{ 2, 2, 4 }), &.{try m.rod(ends[0], ends[1], 1)});
+        const result = try m.prepare(wall, .strict);
+        if (gap > 0) try testing.expectEqual(268, result.triangles);
+        try testing.expectApproxEqRel(64 - 4 * std.math.pi, result.volume, 1e-3);
+    }
+}
+
+test "an operand that is only known as f32 still ends on a face" {
+    // The ends of the rods lie in faces of the cube and on each other. f32 has
+    // moved them further from there than the model tells points apart.
+    const x, const y, const top = .{ 0.137, 0.211, 3.3 };
+    for (std.enums.values(enum { none, through, opening, blind, onto, longer, turned })) |how| {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(1e-9);
+        const cube = try m.box(.{ x - 2, y - 2, 0 }, .{ x + 2, y + 2, top });
+        const rod = try m.rod(.{ x, y, if (how == .blind) 1.3 else 0 }, .{ x, y, top }, 0.5);
+        const above = try m.rod(.{ x, y, top }, .{ x, y, 4.6 }, 0.5);
+        const cylinder = try m.revolution(.{ x, y, 0 }, 0.5, top, 2 * std.math.pi);
+        const wall = switch (how) {
+            .none => try m.wall(try m.boolean(.intersect, rod, cube), &.{}),
+            .through, .blind => try m.wall(try m.boolean(.subtract, cube, rod), &.{}),
+            .opening => try m.wall(cube, &.{rod}),
+            .onto => try m.wall(try m.boolean(.join, cube, above), &.{}),
+            .longer => try m.wall(try m.boolean(.join, rod, above), &.{}),
+            .turned => try m.wall(try m.boolean(.subtract, cube, cylinder), &.{}),
+        };
+        const quarter = 0.25 * std.math.pi;
+        const volume: f64 = switch (how) {
+            .none => quarter * top,
+            .through, .opening, .turned => (16 - quarter) * top,
+            .blind => 16 * top - quarter * (top - 1.3),
+            .onto => 16 * top + quarter * (4.6 - top),
+            .longer => quarter * 4.6,
+        };
+        // A rod of 64 sides has 252 triangles.
+        const result = try m.prepare(wall, .strict);
+        try testing.expectApproxEqRel(volume, result.volume, 5e-3);
+        try testing.expectEqual(@as(usize, switch (how) {
+            .none, .longer => 252,
+            .through, .opening => 272,
+            .blind, .onto => 268,
+            .turned => 68,
+        }), result.triangles);
+    }
+}
+
+test "every profile and sweep is an operand" {
+    const Shape = enum { l, t, rounded, ellipse, derived, hollow, bend, hollow_bend, rail };
+    for (std.enums.values(Shape)) |shape| {
+        errdefer std.debug.print("{t}\n", .{shape});
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(1e-6);
+        const profile = switch (shape) {
+            .l => try m.add("IFCLSHAPEPROFILEDEF(.AREA.,$,$,2.,1.6,0.3,0.1,0.05,$)", .{}),
+            .t => try m.add("IFCTSHAPEPROFILEDEF(.AREA.,$,$,2.,1.6,0.3,0.4,0.1,0.05,0.05,$,$)", .{}),
+            .ellipse => try m.add("IFCELLIPSEPROFILEDEF(.AREA.,$,$,1.,0.6)", .{}),
+            .rounded, .derived, .bend, .rail => try m.add("IFCROUNDEDRECTANGLEPROFILEDEF(.AREA.,$,$,2.,1.2,0.3)", .{}),
+            .hollow, .hollow_bend => try m.add("IFCRECTANGLEHOLLOWPROFILEDEF(.AREA.,$,$,2.,1.2,0.1,0.1,0.2)", .{}),
+        };
+        const solid = switch (shape) {
+            .l, .t, .rounded, .ellipse, .hollow => try m.add("IFCEXTRUDEDAREASOLID(#{d},#3,#1,2.)", .{profile}),
+            .derived => derived: {
+                const origin = try m.add("IFCCARTESIANPOINT((0.1,0.2))", .{});
+                const turn = try m.add("IFCCARTESIANTRANSFORMATIONOPERATOR2D($,$,#{d},0.7)", .{origin});
+                break :derived try m.add("IFCEXTRUDEDAREASOLID(#{d},#3,#1,2.)", .{try m.add("IFCDERIVEDPROFILEDEF(.AREA.,$,#{d},#{d},$)", .{ profile, turn })});
+            },
+            // Around a line along y, beside the profile.
+            .bend, .hollow_bend => bend: {
+                const axis = try m.add("IFCAXIS1PLACEMENT(#{d},#{d})", .{ try m.point(.{ 3, 0, 0 }), try m.direction(.{ 0, 1, 0 }) });
+                break :bend try m.add("IFCREVOLVEDAREASOLID(#{d},#3,#{d},{d:.15})", .{ profile, axis, 0.4 * std.math.pi });
+            },
+            .rail => try m.add("IFCFIXEDREFERENCESWEPTAREASOLID(#{d},$,#{d},$,$,#{d})", .{ profile, try m.polyline(&.{ 2, try m.point(.{ 0, 0, 2 }) }), try m.direction(.{ 1, 0, 0 }) }),
+        };
+        // The faces of this one meet those of the shape at an angle or not at all.
+        const lo, const hi = .{ V{ -0.613, -0.817, 0.25 }, V{ 2.5, 3, 1.1 } };
+        const box = try m.box(lo, hi);
+        var volumes: [6]f64 = undefined;
+        for (&volumes, [_]u32{
+            try m.wall(solid, &.{}),
+            try m.wall(try m.boolean(.subtract, box, solid), &.{}),
+            try m.wall(try m.boolean(.intersect, solid, box), &.{}),
+            try m.wall(try m.boolean(.join, box, solid), &.{}),
+            try m.wall(try m.boolean(.subtract, solid, box), &.{}),
+            try m.wall(box, &.{solid}),
+        }) |*volume, wall| {
+            const result = try m.prepare(wall, .strict);
+            try testing.expectEqual(geom.diagnostic.Outcome.complete, result.outcome);
+            volume.* = result.volume;
+        }
+        const whole, const cut, const common, const sum, const rest, const opened = volumes;
+        const size = (hi[0] - lo[0]) * (hi[1] - lo[1]) * (hi[2] - lo[2]);
+        try testing.expect(common > 0.05 and rest > 0.05);
+        try testing.expectApproxEqAbs(size - common, cut, 1e-6);
+        try testing.expectApproxEqAbs(size - common, opened, 1e-6);
+        try testing.expectApproxEqAbs(size + whole - common, sum, 1e-6);
+        try testing.expectApproxEqAbs(whole - common, rest, 1e-6);
+    }
+}
+
+test "a gap too narrow for the stored mesh is refused and closed" {
+    // Slots through a cube, the space between two cubes, and a shallow recess,
+    // whose sides f32 stores in the same place.
+    for ([_][3]f64{ .{ 1e-6, 1030, 1e-4 }, .{ 1e-5, 800_000, 0.05 } }) |case| for ([_]enum { boolean, opening, between, recess }{ .boolean, .opening, .between, .recess }) |how| {
+        const precision, const x, const gap = case;
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(precision);
+        const cube = try m.box(.{ x - 2, 0, 0 }, .{ x + 2, 4, 4 });
+        const slot = try m.box(.{ x - gap / 2, -1, -1 }, .{ x + gap / 2, 5, 5 });
+        const wall = switch (how) {
+            .boolean => try m.wall(try m.boolean(.subtract, cube, slot), &.{}),
+            .opening => try m.wall(cube, &.{slot}),
+            .between => try m.wall(try m.boolean(.join, try m.box(.{ x - 2, 0, 0 }, .{ x - gap / 2, 4, 4 }), try m.box(.{ x + gap / 2, 0, 0 }, .{ x + 2, 4, 4 })), &.{}),
+            .recess => try m.wall(cube, &.{try m.box(.{ x + 2 - gap / 40, 1, 1 }, .{ x + 3, 3, 3 })}),
+        };
+        try testing.expectError(error.IncompleteGeometry, m.prepare(wall, .strict));
+        try expectRefused(&m);
+        try testing.expectApproxEqRel(64, try exported(&m, .obj, .best_effort), 1e-5);
+    };
+}
+
+test "a part too thin for the stored mesh takes nothing else with it" {
+    // A thin slab near the origin, and a plate that f32 cannot hold: apart from
+    // it, and at the end of a post on it.
+    for ([_]bool{ false, true }) |post| {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(1e-5);
+        const height = 800_000;
+        var solid = try m.boolean(.join, try m.box(.{ -15, -15, 0 }, .{ 15, 15, 0.01 }), try m.box(.{ -2, -2, height - 0.005 }, .{ 2, 2, height + 0.005 }));
+        if (post) solid = try m.boolean(.join, solid, try m.box(.{ -1, -1, 0 }, .{ 1, 1, height }));
+        _ = try m.wall(solid, &.{});
+        try expectRefused(&m);
+        const volume: f64 = if (post) 9 + 4 * (height - 0.01) else 9;
+        try testing.expectApproxEqRel(volume, try exported(&m, .obj, .best_effort), 1e-6);
+    }
+}
+
+test "a part too thin for the stored mesh is refused and reported" {
+    // At a height of one kilometre f32 has steps of 61 micrometres.
+    const host = [2]V{ .{ -100, -100, 1000 }, .{ 100, 100, 1002 } };
+    const cases = [_]struct { [2]V, f64, usize }{
+        // The roof of a pocket, whose loss would make it a hole.
+        .{ .{ .{ -50, -50, 999 }, .{ 50, 50, 1001.99998 } }, 200 * 200 * 2 - 100 * 100 * 2, 32 },
+        // All that is left of the host.
+        .{ .{ .{ -110, -110, 999 }, .{ 110, 110, 1001.99998 } }, 0, 0 },
+    };
+    for (cases) |case| for ([_]bool{ false, true }) |opening| {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(1e-6);
+        const solid = try m.box(host[0], host[1]);
+        const cutter = try m.box(case[0][0], case[0][1]);
+        const wall = try m.wall(if (opening) solid else try m.boolean(.subtract, solid, cutter), if (opening) &.{cutter} else &.{});
+        try testing.expectError(error.IncompleteGeometry, m.prepare(wall, .strict));
+        try expectRefused(&m);
+        const result = try m.prepare(wall, .best_effort);
+        try testing.expectEqual(Detail.precision_loss, result.detail);
+        // Best effort leaves no faces that lie on each other.
+        try testing.expectApproxEqAbs(case[1], result.volume, 1);
+        try testing.expectEqual(case[2], result.triangles);
+    };
+}
+
+test "openings do not excuse a faceted host from the declared precision" {
+    // Stored in f32, a corner at 1000.00003 m is 30 micrometres off. A model
+    // that declares one micrometre does not accept that, whether an opening
+    // is absent, misses or cuts.
+    const cutters = [_]?[2]V{ null, .{ .{ 19.5, 19.5, 0 }, .{ 20.5, 20.5, 1 } }, .{ .{ 1001, 1, 0 }, .{ 1003, 3, 2 } } };
+    for (cutters) |cutter| {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(1e-6);
+        const host = try m.brep(.{ 1000.00003, 0, 0 }, .{ 1004.00003, 4, 4 });
+        const opening = if (cutter) |c| try m.box(c[0], c[1]) else null;
+        _ = try m.wall(host, if (opening) |id| &.{id} else &.{});
+        for ([_]Format{ .obj, .step }) |format| try testing.expectError(error.IncompleteGeometry, exported(&m, format, .strict));
+        const whole: f64 = if (cutter != null and cutter.?[0][0] > 1000) 64 - 8 else 64;
+        try testing.expectApproxEqAbs(whole, try exported(&m, .obj, .best_effort), 0.01);
+    }
+    // Nor does a host excuse the opening whose faces it keeps.
+    var opened = try Model.init(testing.allocator);
+    defer opened.text.deinit();
+    try opened.declare(1e-6);
+    _ = try opened.wall(try opened.box(.{ 999, -1, 1 }, .{ 1005, 5, 3 }), &.{try opened.brep(.{ 1000.00003, 0, 0 }, .{ 1004.00003, 4, 4 })});
+    try expectRefused(&opened);
+    try testing.expectApproxEqAbs(72 - 32, try exported(&opened, .obj, .best_effort), 0.01);
+    // Nor does a boolean excuse its operands.
+    var cut = try Model.init(testing.allocator);
+    defer cut.text.deinit();
+    try cut.declare(1e-6);
+    _ = try cut.wall(try cut.boolean(.subtract, try cut.brep(.{ 1000.00003, 0, 0 }, .{ 1004.00003, 4, 4 }), try cut.box(.{ 1001, 1, 0 }, .{ 1003, 3, 2 })), &.{});
+    try expectRefused(&cut);
+    // The same corners fit where f32 can store them.
+    var m = try Model.init(testing.allocator);
+    defer m.text.deinit();
+    try m.declare(1e-6);
+    _ = try m.wall(try m.brep(.{ 0, 0, 0 }, .{ 4, 4, 4 }), &.{try m.box(.{ 1, 1, 0 }, .{ 3, 3, 2 })});
+    try expectExported(&m, 64 - 8, 1e-4);
+}
+
+test "a host keeps what one opening cuts when another misses it" {
+    const recess = [2]V{ .{ 1, 1, 0.5 }, .{ 3, 3, 1.5 } };
+    const beside = [2]V{ .{ 19, 19, 0 }, .{ 21, 21, 1 } };
+    const cases = [_]struct { []const [2]V, f64, ?Detail }{
+        .{ &.{recess}, 94, null },
+        .{ &.{beside}, 96, .opening_no_intersection },
+        .{ &.{ recess, beside }, 94, .opening_no_intersection },
+        .{ &.{ beside, recess }, 94, .opening_no_intersection },
+    };
+    for (cases) |case| {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(1e-5);
+        // A plate around a hole, so its own mesh can stand in for it.
+        const profile = try m.add("IFCARBITRARYPROFILEDEFWITHVOIDS(.AREA.,$,#{d},(#{d}))", .{ try m.rectangle(.{ 0, 0 }, .{ 10, 10 }), try m.rectangle(.{ 4, 4 }, .{ 6, 6 }) });
+        const plate = try m.add("IFCEXTRUDEDAREASOLID(#{d},#3,#1,1.)", .{profile});
+        var openings: [2]u32 = undefined;
+        for (case[0], openings[0..case[0].len]) |cutter, *id| id.* = try m.box(cutter[0], cutter[1]);
+        const wall = try m.wall(plate, openings[0..case[0].len]);
+        const result = try m.prepare(wall, .best_effort);
+        try testing.expectApproxEqRel(case[1], result.volume, 1e-5);
+        try testing.expectEqual(case[2], result.detail);
+        try testing.expectApproxEqRel(case[1], try exported(&m, .obj, .best_effort), 1e-5);
+        for ([_]Format{ .step, .glb }) |format| _ = try exported(&m, format, .best_effort);
+    }
+}
+
+test "a boundary that encloses volume twice, not at all or from outside is refused" {
+    const outward = Model.box_faces;
+    var inward = outward;
+    for (&inward) |*face| std.mem.reverse(u8, face);
+    // Pairs of faces that lie on each other: alone and on a face of a box.
+    const sheet = [_][4]u8{ outward[0], inward[0], outward[1], inward[1] };
+    const attached = [_][4]u8{ outward[0], inward[0] };
+    // Across a box they are the walls of two prisms.
+    const across = [_][4]u8{ .{ 0, 1, 7, 6 }, .{ 6, 7, 1, 0 } };
+    const cases = [_]struct { []const [4]u8, ?Detail }{
+        .{ &outward, null },
+        .{ &(outward ++ outward), .unsupported_operand },
+        .{ &sheet, .unsupported_operand },
+        .{ &(outward ++ attached), .unsupported_operand },
+        .{ &(outward ++ across), null },
+        .{ &inward, .invalid_direction },
+    };
+    for (cases) |case| for ([_]bool{ false, true }) |second| {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        const solid = try m.brepOf(.{ 0, 0, 0 }, .{ 4, 4, 4 }, case[0]);
+        const box = try m.box(.{ 3, 1, 1 }, .{ 5, 3, 3 });
+        const wall = try m.wall(try m.boolean(.join, if (second) box else solid, if (second) solid else box), &.{});
+        if (case[1]) |detail| {
+            try testing.expectError(error.IncompleteGeometry, m.prepare(wall, .strict));
+            try expectRefused(&m);
+            const result = try m.prepare(wall, .best_effort);
+            try testing.expectEqual(detail, result.detail);
+            // A shell that is only inside out still tells what it encloses.
+            try testing.expectApproxEqRel(@as(f64, if (detail == .invalid_direction) 68 else 0), result.volume, 1e-5);
+        } else try expectExported(&m, 68, 1e-4);
+    };
+}
+
+test "a sheet is refused wherever it lies" {
+    // Beside a box, inside it, and standing on a face of it from either side.
+    for ([_][2]V{ .{ .{ 6, 1, 1 }, .{ 6, 3, 3 } }, .{ .{ 2, 1, 1 }, .{ 2, 3, 3 } }, .{ .{ 2, 1, 4 }, .{ 2, 3, 6 } }, .{ .{ 2, 1, 2 }, .{ 2, 3, 4 } } }) |sheet| {
+        const lo, const hi = sheet;
+        var corners: [12]V = undefined;
+        for (corners[0..8], 0..) |*p, i| p.* = .{ if (i & 1 == 0) 0 else 4, if (i & 2 == 0) 0 else 4, if (i & 4 == 0) 0 else 4 };
+        corners[8..].* = .{ lo, .{ lo[0], hi[1], lo[2] }, hi, .{ lo[0], lo[1], hi[2] } };
+        const faces = [_][]const []const u8{ &.{&.{ 8, 9, 10, 11 }}, &.{&.{ 11, 10, 9, 8 }}, &.{&Model.box_faces[0]}, &.{&Model.box_faces[1]}, &.{&Model.box_faces[2]}, &.{&Model.box_faces[3]}, &.{&Model.box_faces[4]}, &.{&Model.box_faces[5]} };
+        for ([_]bool{ false, true }) |clean| {
+            var m = try Model.init(testing.allocator);
+            defer m.text.deinit();
+            const solid = try m.shell(&corners, if (clean) faces[2..] else &faces);
+            const wall = try m.wall(try m.boolean(.subtract, solid, try m.box(.{ -1, 0, -1 }, .{ 0.5, 4, 5 })), &.{});
+            if (clean) {
+                _ = try m.expect(wall, 64 - 8);
+                continue;
+            }
+            try testing.expectEqual(Detail.unsupported_operand, (try m.prepare(wall, .best_effort)).detail);
+            try expectRefused(&m);
+        }
+    }
+}
+
+test "an operand that cannot be built is reported with its cause" {
+    var m = try Model.init(testing.allocator);
+    defer m.text.deinit();
+    const nothing = try m.revolution(.{ 2, 2, 0 }, 1, 4, 0);
+    const wall = try m.wall(try m.boolean(.subtract, try m.box(.{ 0, 0, 0 }, .{ 4, 4, 4 }), nothing), &.{});
+    const result = try m.prepare(wall, .best_effort);
+    try testing.expectEqual(Detail.invalid_dimension, result.detail);
+    try testing.expectEqual(Detail.unsupported_operand, result.second);
+    try expectRefused(&m);
+}
+
+test "a host that is inside out is cut like any other and reported" {
+    var inward = Model.box_faces;
+    for (&inward) |*face| std.mem.reverse(u8, face);
+    // Turning the opening around as well makes no difference.
+    for ([_]*const [6][4]u8{ &Model.box_faces, &inward }) |faces| {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        const wall = try m.wall(try m.brepOf(.{ 0, 0, 0 }, .{ 4, 4, 4 }, &inward), &.{try m.brepOf(.{ 1, 1, 1 }, .{ 3, 3, 3 }, faces)});
+        const result = try m.prepare(wall, .best_effort);
+        try testing.expectApproxEqRel(64 - 8, result.volume, 1e-5);
+        try testing.expectEqual(Detail.invalid_direction, result.detail);
+        try expectRefused(&m);
+    }
+}
+
+test "every item of a host that is inside out is turned around" {
+    var inward = Model.box_faces;
+    for (&inward) |*face| std.mem.reverse(u8, face);
+    // The opening cuts the other item, this one, or neither.
+    for ([_]struct { f64, f64, ?Detail }{ .{ 21, 8, null }, .{ 1, 8, null }, .{ 11, 0, .opening_no_intersection } }) |case| for ([_]bool{ false, true }) |last| {
+        const x, const cut, const other = case;
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        const turned = try m.brepOf(.{ 0, 0, 0 }, .{ 4, 4, 4 }, &inward);
+        const right = try m.brep(.{ 20, 0, 0 }, .{ 24, 4, 4 });
+        const wall = try m.wallOf(if (last) &.{ right, turned } else &.{ turned, right }, &.{try m.box(.{ x, 1, 1 }, .{ x + 2, 3, 3 })});
+        try expectRefused(&m);
+        const result = try m.prepare(wall, .best_effort);
+        try testing.expectApproxEqRel(128 - cut, result.volume, 1e-5);
+        try testing.expectEqual(Detail.invalid_direction, result.detail);
+        try testing.expectEqual(other, result.second);
+    };
+}
+
+test "only an item that a faceted opening cuts owes its precision" {
+    // The faceted opening cuts one item. The other has a gap there and a corner
+    // that f32 cannot hold as exactly, from a plain opening.
+    for ([_]bool{ false, true }) |faceted| for ([_]bool{ false, true }) |last| {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(1e-6);
+        const solid = try m.box(.{ 999, -1, 0 }, .{ 1005, 5, 4 });
+        const split = try m.boolean(.join, try m.box(.{ 994, 0, 0 }, .{ 998, 4, 4 }), try m.box(.{ 1006, 0, 0 }, .{ 1010, 4, 4 }));
+        const hole = [2]V{ .{ 1000, 1, 1 }, .{ 1004, 3, 3 } };
+        const wall = try m.wallOf(if (last) &.{ split, solid } else &.{ solid, split }, &.{
+            if (faceted) try m.brep(hole[0], hole[1]) else try m.box(hole[0], hole[1]),
+            try m.box(.{ 1007.00003, 1, 1 }, .{ 1009.00003, 3, 3 }),
+        });
+        _ = try m.expect(wall, 144 + 128 - 16 - 8);
+        try expectExported(&m, 144 + 128 - 16 - 8, 0.01);
+    };
+}
+
+test "a hole that cannot be cut into a face is still open in the solid" {
+    // The hole shares a part of the outline of its face, which is reported and
+    // leaves the hole as a face that lies on the whole one, turned over.
+    const corners = [_]V{
+        .{ 0, 0, 0 }, .{ 4, 0, 0 }, .{ 4, 4, 0 }, .{ 0, 4, 0 }, .{ 1, 0, 0 }, .{ 3, 0, 0 }, .{ 3, 2, 0 }, .{ 1, 2, 0 },
+        .{ 0, 0, 4 }, .{ 4, 0, 4 }, .{ 4, 4, 4 }, .{ 0, 4, 4 }, .{ 1, 0, 4 }, .{ 3, 0, 4 }, .{ 3, 2, 4 }, .{ 1, 2, 4 },
+    };
+    const faces = [_][]const []const u8{
+        &.{ &.{ 0, 3, 2, 1 }, &.{ 4, 5, 6, 7 } },
+        &.{ &.{ 8, 9, 10, 11 }, &.{ 12, 15, 14, 13 } },
+        &.{&.{ 0, 4, 12, 8 }},
+        &.{&.{ 5, 1, 9, 13 }},
+        &.{&.{ 1, 2, 10, 9 }},
+        &.{&.{ 2, 3, 11, 10 }},
+        &.{&.{ 3, 0, 8, 11 }},
+        &.{&.{ 4, 7, 15, 12 }},
+        &.{&.{ 7, 6, 14, 15 }},
+        &.{&.{ 6, 5, 13, 14 }},
+    };
+    var m = try Model.init(testing.allocator);
+    defer m.text.deinit();
+    const wall = try m.wall(try m.boolean(.subtract, try m.shell(&corners, &faces), try m.box(.{ -1, 3, 1 }, .{ 5, 5, 3 })), &.{});
+    const result = try m.prepare(wall, .best_effort);
+    try testing.expectApproxEqRel(64 - 16 - 8, result.volume, 1e-5);
+    try testing.expectEqual(geom.diagnostic.Reason.face_void_fallback, result.reason);
+    try expectRefused(&m);
+}
+
+test "a mirrored placement does not turn a solid inside out" {
+    for ([_][]const u8{ "1.", "-1." }) |x| {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        const solid = try m.boolean(.subtract, try m.brep(.{ 1, 1, 1 }, .{ 5, 5, 5 }), try m.box(.{ 2, 2, 0 }, .{ 3, 3, 6 }));
+        const shape = try m.add("IFCSHAPEREPRESENTATION($,'Body','CSG',(#{d}))", .{solid});
+        const map = try m.add("IFCREPRESENTATIONMAP(#3,#{d})", .{shape});
+        const axis = try m.add("IFCDIRECTION(({s},0.,0.))", .{x});
+        const operator = try m.add("IFCCARTESIANTRANSFORMATIONOPERATOR3D(#{d},#{d},#2,1.,#1)", .{ axis, try m.add("IFCDIRECTION((0.,1.,0.))", .{}) });
+        _ = try m.expect(try m.wall(try m.add("IFCMAPPEDITEM(#{d},#{d})", .{ map, operator }), &.{}), 64 - 4);
+    }
+}
+
+test "an opening misses its host only when it misses every item" {
+    const near = [2]V{ .{ 0, 0, 0 }, .{ 4, 4, 4 } };
+    const far = [2]V{ .{ 20, 0, 0 }, .{ 24, 4, 4 } };
+    for ([_]bool{ false, true }) |faceted| for ([_]struct { [2]V, f64, ?Detail }{
+        .{ .{ .{ 1, 1, 1 }, .{ 3, 3, 5 } }, 128 - 12, null },
+        .{ .{ .{ 1, 1, -1 }, .{ 3, 3, 5 } }, 128 - 16, null },
+        .{ .{ .{ 10, 1, -1 }, .{ 12, 3, 5 } }, 128, .opening_no_intersection },
+    }) |case| for ([_]bool{ false, true }) |hosts| {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        var items: [2]u32 = undefined;
+        for (&items, [_][2]V{ near, far }) |*id, at| id.* = if (hosts) try m.brep(at[0], at[1]) else try m.box(at[0], at[1]);
+        const cutter = case[0];
+        const wall = try m.wallOf(&items, &.{if (faceted) try m.brep(cutter[0], cutter[1]) else try m.box(cutter[0], cutter[1])});
+        if (case[2]) |detail| {
+            const result = try m.prepare(wall, .best_effort);
+            try testing.expectApproxEqRel(case[1], result.volume, 1e-5);
+            try testing.expectEqual(detail, result.detail);
+            try testing.expectError(error.IncompleteGeometry, m.prepare(wall, .strict));
+            try expectRefused(&m);
+        } else {
+            _ = try m.expect(wall, case[1]);
+            try expectExported(&m, case[1], 1e-3);
+        }
+    };
+}
+
+test "an opening misses its host when it meets no material" {
+    const cases = [_]struct { [2]V, f64, ?Detail }{
+        // Between the two halves of the host, on one of them and in one.
+        .{ .{ .{ 5, 1, -1 }, .{ 7, 3, 5 } }, 128, .opening_no_intersection },
+        .{ .{ .{ 4, 1, -1 }, .{ 8, 3, 5 } }, 128, .opening_no_intersection },
+        .{ .{ .{ 3, 1, -1 }, .{ 7, 3, 5 } }, 128 - 8, null },
+        // Less than the precision of a hundredth of a millimetre into one.
+        .{ .{ .{ 3.999996, 1, -1 }, .{ 7, 3, 5 } }, 128, .opening_no_intersection },
+        .{ .{ .{ 1, 1, 3.999996 }, .{ 3, 3, 5 } }, 128, .opening_no_intersection },
+    };
+    for ([_]bool{ false, true }) |hollow| for (cases) |case| {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        // Either half may also be what a void leaves of a plate.
+        const outer = try m.rectangle(.{ 0, 0 }, .{ 12, 6 });
+        const profile = try m.add("IFCARBITRARYPROFILEDEFWITHVOIDS(.AREA.,$,#{d},(#{d}))", .{ outer, try m.rectangle(.{ 4, 1 }, .{ 8, 5 }) });
+        const host = if (hollow)
+            try m.add("IFCEXTRUDEDAREASOLID(#{d},#3,#1,4.)", .{profile})
+        else
+            try m.boolean(.join, try m.box(.{ 0, 0, 0 }, .{ 4, 4, 4 }), try m.box(.{ 8, 0, 0 }, .{ 12, 4, 4 }));
+        const wall = try m.wall(host, &.{try m.box(case[0][0], case[0][1])});
+        const volume = case[1] + @as(f64, if (hollow) 12 * 6 * 4 - 4 * 4 * 4 - 128 else 0);
+        const result = try m.prepare(wall, .best_effort);
+        try testing.expectApproxEqRel(volume, result.volume, 1e-5);
+        try testing.expectEqual(case[2], result.detail);
+        if (case[2] == null) try expectExported(&m, volume, 1e-3) else try expectRefused(&m);
+    };
+}
+
+test "an opening cuts exactly where it runs" {
+    // It drifts by eight millimetres on its way through the host, whose side it
+    // is open to.
+    var tilted = try Model.init(testing.allocator);
+    defer tilted.text.deinit();
+    try tilted.declare(1e-5);
+    const drift = 0.0004;
+    const leaning = try tilted.sweep(try tilted.placement(.{ 2, 2, -1 }, .{ 0, 0, 1 }, .{ 1, 0, 0 }), .{ 2, 2 }, .{ drift, 0, 1 }, 22);
+    const wall = try tilted.wall(try tilted.box(.{ 0, 0, 0 }, .{ 4, 4, 20 }), &.{leaning});
+    try testing.expectApproxEqAbs(8 * 20 * 4 - 80 * (2 + 11 * drift), (try tilted.expect(wall, 320 - 80)).moment, 1e-3);
+
+    // It ends less than a micrometre below the surface, or by half of what a
+    // model declares that is far too coarse for its size.
+    for ([_][2]f64{ .{ 1e-8, 8e-7 }, .{ 0.01, 0.005 } }) |case| {
+        const precision, const rest = case;
+        var deep = try Model.init(testing.allocator);
+        defer deep.text.deinit();
+        try deep.declare(precision);
+        const slab = try deep.wall(try deep.box(.{ 0, 0, 0 }, .{ 4, 4, 1 }), &.{try deep.box(.{ 1, 1, -1 }, .{ 3, 3, 1 - rest })});
+        try testing.expectEqual(28, (try deep.expect(slab, 16 - 4 * (1 - rest))).triangles);
+    }
+}
+
+test "an opening with too many operations is a resource limit" {
+    var m = try Model.init(testing.allocator);
+    defer m.text.deinit();
+    // Every operation takes the one before twice.
+    var solid = try m.box(.{ 1, 1, -1 }, .{ 3, 3, 5 });
+    for (0..17) |_| solid = try m.boolean(.join, solid, solid);
+    const wall = try m.wall(try m.box(.{ 0, 0, 0 }, .{ 4, 4, 4 }), &.{solid});
+    const result = try m.prepare(wall, .best_effort);
+    try testing.expectEqual(Detail.resource_limit, result.detail);
+    try testing.expectApproxEqRel(64, result.volume, 1e-5);
+    try expectRefused(&m);
+}
+
+test "a half-space may be either operand of an intersection" {
+    for ([_]bool{ false, true }) |first| {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        const box = try m.box(.{ 0, 0, 0 }, .{ 4, 4, 4 });
+        const below = try m.halfSpace(.{ 0, 0, 2 }, .{ 0, 0, -1 });
+        const result = try m.expect(try m.wall(try m.boolean(.intersect, if (first) below else box, if (first) box else below), &.{}), 32);
+        try testing.expectEqual(12, result.triangles);
+    }
+    // Two have no bounds to cut each other to.
+    var m = try Model.init(testing.allocator);
+    defer m.text.deinit();
+    const wall = try m.wall(try m.boolean(.intersect, try m.halfSpace(.{ 0, 0, 0 }, .{ 0, 0, 1 }), try m.halfSpace(.{ 0, 0, 2 }, .{ 0, 0, -1 })), &.{});
+    try testing.expectEqual(Detail.unsupported_operand, (try m.prepare(wall, .best_effort)).detail);
+}
+
+/// Asks for cancellation once this many more allocations were made.
+const Canceller = struct {
+    left: usize,
+    token: std.atomic.Value(u32) = .init(0),
+
+    fn allocator(self: *Canceller) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn alloc(ptr: *anyopaque, len: usize, alignment: std.mem.Alignment, at: usize) ?[*]u8 {
+        const self: *Canceller = @ptrCast(@alignCast(ptr));
+        if (self.left == 0) self.token.store(1, .release) else self.left -= 1;
+        return testing.allocator.rawAlloc(len, alignment, at);
+    }
+    fn resize(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, at: usize) bool {
+        return testing.allocator.rawResize(memory, alignment, len, at);
+    }
+    fn remap(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, at: usize) ?[*]u8 {
+        return testing.allocator.rawRemap(memory, alignment, len, at);
+    }
+    fn free(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, at: usize) void {
+        testing.allocator.rawFree(memory, alignment, at);
+    }
+};
+
+test "a render cancelled during a boolean ends as cancelled" {
+    var m = try Model.init(testing.allocator);
+    defer m.text.deinit();
+    var solid = try m.brep(.{ 0, 0, 0 }, .{ 20, 4, 4 });
+    for (0..6) |i| {
+        const x: f64 = @floatFromInt(3 * i + 1);
+        solid = try m.boolean(.subtract, solid, try m.brep(.{ x, -1, 1 }, .{ x + 1, 5, 2 }));
+    }
+    _ = try m.wall(solid, &.{try m.box(.{ 1, 1, -1 }, .{ 19, 2, 5 })});
+    var file = try m.parse();
+    defer file.deinit();
+    const native = @import("../native_geometry.zig");
+    const prepared = @import("prepared_geometry.zig");
+    var after: usize = 0;
+    while (true) : (after += 1) {
+        for ([_]@FieldType(Report, "mode"){ .strict, .best_effort }) |mode| {
+            var report: Report = .{ .mode = mode };
+            var canceller: Canceller = .{ .left = after };
+            var result = native.buildSelectedReportedQuality(canceller.allocator(), &file, prepared.prepare_flag_scope_building | prepared.prepare_flag_subtract_openings, &canceller.token, null, &report, null) catch |err| {
+                try testing.expectEqual(error.Cancelled, err);
+                try testing.expectEqual(.cancelled, report.failure);
+                try testing.expectEqual(0, report.counts.reasons[@backingInt(geom.diagnostic.Reason.out_of_memory)]);
+                continue;
+            };
+            // The model is large enough to be cancelled in the middle.
+            try testing.expect(after > 50);
+            result.render_storage.deinit(canceller.allocator());
+            return;
+        }
+    }
+}

@@ -5,6 +5,7 @@ test {
     _ = @import("geom/tapered_extrude.zig");
     _ = @import("geom/csg_primitives.zig");
     _ = @import("geom/poly_csg.zig");
+    _ = @import("geom/boolean_test.zig");
     _ = @import("serializers/skip_tally.zig");
     _ = @import("edit/meshes_test.zig");
     _ = @import("edit/delete_check_test.zig");

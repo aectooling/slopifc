@@ -36,10 +36,9 @@ pub fn write(
         \\#
         \\# Geometry: IFC face sets pass through directly; ordinary extrusions
         \\# and revolutions are tessellated in pure Zig. Full-depth host
-        \\# openings are clipped as a 2D profile hole before the sweep; bounded
-        \\# openings (windows, doors) and solid-solid boolean results are
-        \\# subtracted as convex prisms via per-plane mesh clipping. Meshes are
-        \\# emitted as o / v / vn / f lines. Unsupported entities fall through
+        \\# openings are clipped as a 2D profile hole before the sweep; other
+        \\# openings and boolean results are evaluated on closed solids. Meshes
+        \\# are emitted as o / v / vn / f lines. Unsupported entities fall through
         \\# to the compact diagnostic summary at the end of the file.
         \\
     );

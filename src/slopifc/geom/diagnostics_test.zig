@@ -105,7 +105,7 @@ test "reported geometry keeps successful siblings with exact bounded reasons and
     try std.testing.expectEqual(@as(u32, 1), unreported.render.instance_count);
 }
 
-test "polyhedral boolean preserves placed host openings in baked and unbaked modes and refuses union/non-planar" {
+test "polyhedral boolean preserves placed host openings in baked and unbaked modes, cuts unions and refuses non-planar" {
     const geom_mod = @import("geom.zig");
     const prep = @import("prepared_geometry.zig");
     const void_flags = flags | prep.prepare_flag_subtract_openings;
@@ -182,7 +182,7 @@ test "polyhedral boolean preserves placed host openings in baked and unbaked mod
     // If opening was mis-shifted to x=20 (outside [8,12]), volume would be 7.75 instead of 7.25!
     try std.testing.expectApproxEqAbs(7.25, vol, 1e-3);
 
-    // .UNION. with active host opening must be refused as unsupported_operand.
+    // The opening cuts both operands of a union.
     const union_source = step.document("IFC4", &.{
         "#1=IFCDIRECTION((0.,0.,1.));",
         "#2=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,4.,0.5);",
@@ -209,10 +209,17 @@ test "polyhedral boolean preserves placed host openings in baked and unbaked mod
     });
     var ufile = try parser.parseBytes(a, union_source, "union_host.ifc");
     defer ufile.deinit();
-    var urec: [4]diag.Record = undefined;
-    var urep = diag.Report{ .mode = .strict, .records = &urec };
-    try std.testing.expectError(error.IncompleteGeometry, native.buildReported(a, &ufile, void_flags, null, &urep));
-    try std.testing.expectEqual(diag.Detail.unsupported_operand, urep.details()[0].detail);
+    var union_context = try geom_mod.PreparationContext.init(a, &ufile);
+    defer union_context.deinit();
+    var urep = diag.Report{ .mode = .strict };
+    const joined = (try geom_mod.walkElementGrouped(&union_context, &ufile, a, ufile.byId(102).?, .{ .diagnostics = &urep }, false)) orelse return error.TestUnexpectedResult;
+    defer {
+        for (joined) |*g| g.mesh.deinit();
+        a.free(joined);
+    }
+    try std.testing.expectEqual(1, joined.len);
+    // Wall 6, plus 0.375 of the block outside it, minus 1 and 0.125 of each.
+    try std.testing.expectApproxEqAbs(@as(f64, 5.25), geom_mod.meshSignedVolume6(joined[0].mesh) / 6, 1e-5);
 
     // Non-planar half-space BaseSurface in polyhedral boolean tree must report unsupported_operand, not invalid_attribute.
     const nonplanar_source = fixture(

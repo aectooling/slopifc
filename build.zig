@@ -275,9 +275,9 @@ pub fn build(b: *std.Build) void {
             wasm_mod.addImport(b.fmt("../{s}", .{name}), cold);
         }
 
-        // Share types with the ABI but compile the cold CSG primitive producers
-        // for size. poly_csg.zig is not one of them: clipping results and faceted
-        // openings run it for ordinary products, so it stays at full speed.
+        // Share types with the ABI but compile the producers of rare solids for
+        // size. Booleans and openings compute as much as ordinary geometry, so
+        // poly_csg.zig stays at full speed with it.
         for ([_][]const u8{ "tapered_extrude.zig", "csg_primitives.zig" }) |name| {
             const cold = b.createModule(.{
                 .root_source_file = b.path(b.fmt("src/slopifc/geom/{s}", .{name})),

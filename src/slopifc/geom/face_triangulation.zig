@@ -1,0 +1,390 @@
+//! Triangles for one planar face given as a set of directed boundary edges with
+//! the material on their left. Holes, separate pieces and boundaries that touch
+//! at a vertex are all fine. Every boundary vertex is used, so neighbouring
+//! faces keep meeting edge to edge, and no triangle is degenerate.
+//!
+//! Coordinates are f32 values widened to f64. Dropping one axis keeps them
+//! exact, so the orientation tests hold for the stored mesh as well.
+const std = @import("std");
+const geom = @import("geom.zig").PolyContext;
+const vec = geom.vec;
+const planar = @import("planar_boolean.zig");
+const V = vec.Vec3;
+const P = [2]f64;
+const A = std.mem.Allocator;
+const Tri = [3]u32;
+const Error = planar.Error;
+const none = std.math.maxInt(u32);
+
+fn orient(a: P, b: P, c: P) f64 {
+    return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+}
+
+const Loop = struct {
+    nodes: []u32,
+    area: f64,
+    left: u32 = 0,
+    parent: u32 = none,
+
+    fn before(points: []const P, x: Loop, y: Loop) bool {
+        return leftOf(points[x.nodes[x.left]], points[y.nodes[y.left]]);
+    }
+};
+
+fn leftOf(p: P, q: P) bool {
+    return if (p[0] != q[0]) p[0] < q[0] else p[1] < q[1];
+}
+
+/// `edges` are sorted by their undirected end points. `axes` are the two
+/// coordinates that show the face counterclockwise.
+pub fn triangulate(a: A, budget: *planar.Budget, points: []const V, axes: [2]usize, edges: []planar.Edge) Error![]const Tri {
+    // A seam walked both ways inside the face is not a boundary.
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < edges.len) {
+        const lo = @min(edges[i].from, edges[i].to);
+        const hi = @max(edges[i].from, edges[i].to);
+        var balance: i32 = 0;
+        while (i < edges.len and @min(edges[i].from, edges[i].to) == lo and @max(edges[i].from, edges[i].to) == hi) : (i += 1) {
+            balance += if (edges[i].from == lo) 1 else -1;
+        }
+        if (balance == 0) continue;
+        if (balance != 1 and balance != -1) return error.BooleanOperationFailed;
+        edges[count] = .{ .face = 0, .from = if (balance > 0) lo else hi, .to = if (balance > 0) hi else lo };
+        count += 1;
+    }
+    if (count == 0) return &.{};
+    if (count < 3) return error.BooleanOperationFailed;
+    const outline = edges[0..count];
+    std.mem.sort(planar.Edge, outline, {}, struct {
+        fn before(_: void, x: planar.Edge, y: planar.Edge) bool {
+            return if (x.from != y.from) x.from < y.from else x.to < y.to;
+        }
+    }.before);
+
+    // Work on the face's own vertices.
+    var ids: std.ArrayList(u32) = .empty;
+    var flat: std.ArrayList(P) = .empty;
+    var starts: std.ArrayList(u32) = .empty;
+    for (outline, 0..) |e, k| {
+        if (k > 0 and outline[k - 1].from == e.from) continue;
+        try ids.append(a, e.from);
+        try flat.append(a, .{ points[e.from][axes[0]], points[e.from][axes[1]] });
+        try starts.append(a, @intCast(k));
+    }
+    try starts.append(a, @intCast(count));
+    const targets = try a.alloc(u32, count);
+    for (outline, targets) |e, *t| t.* = findNode(ids.items, e.to) orelse return error.BooleanOperationFailed;
+
+    var face: Triangulator = .{ .a = a, .budget = budget, .flat = flat.items };
+    // Follow the boundary. Where it touches itself, the first edge clockwise
+    // from the way back keeps the same material on the left.
+    var loops: std.ArrayList(Loop) = .empty;
+    const used = try a.alloc(bool, count);
+    @memset(used, false);
+    for (0..ids.items.len) |node| for (starts.items[node]..starts.items[node + 1]) |first| {
+        if (used[first]) continue;
+        var nodes: std.ArrayList(u32) = .empty;
+        var from: u32 = @intCast(node);
+        var edge = first;
+        while (!used[edge]) {
+            used[edge] = true;
+            try nodes.append(a, from);
+            const to = targets[edge];
+            const candidates = targets[starts.items[to]..starts.items[to + 1]];
+            var best: usize = 0;
+            for (candidates[1..], 1..) |target, n| {
+                if (sooner(flat.items[to], flat.items[from], flat.items[target], flat.items[candidates[best]])) best = n;
+            }
+            edge = starts.items[to] + best;
+            from = to;
+        }
+        if (edge != first or nodes.items.len < 3) return error.BooleanOperationFailed;
+        var loop: Loop = .{ .nodes = nodes.items, .area = 0 };
+        const origin = flat.items[nodes.items[0]];
+        for (nodes.items, 0..) |n, k| {
+            const p = flat.items[n];
+            loop.area += orient(origin, p, flat.items[nodes.items[(k + 1) % nodes.items.len]]);
+            if (leftOf(p, flat.items[nodes.items[loop.left]])) loop.left = @intCast(k);
+        }
+        if (loop.area == 0) return error.BooleanOperationFailed;
+        try loops.append(a, loop);
+    };
+    std.mem.sort(Loop, loops.items, @as([]const P, flat.items), Loop.before);
+    for (loops.items) |*hole| {
+        if (hole.area > 0) continue;
+        const p = flat.items[hole.nodes[hole.left]];
+        for (loops.items, 0..) |outer, k| {
+            if (outer.area < 0 or (hole.parent != none and loops.items[hole.parent].area <= outer.area)) continue;
+            try budget.charge(outer.nodes.len);
+            if (contains(flat.items, outer.nodes, p)) hole.parent = @intCast(k);
+        }
+        if (hole.parent == none) return error.BooleanOperationFailed;
+    }
+    for (loops.items, 0..) |outer, k| {
+        if (outer.area < 0) continue;
+        face.ring.clearRetainingCapacity();
+        try face.ring.appendSlice(a, outer.nodes);
+        // Holes join from left to right, so each can reach the ring.
+        for (loops.items, 0..) |hole, h| if (hole.parent == k) try face.join(loops.items, h);
+        const start = face.tris.items.len;
+        try face.clip();
+        try face.improve(points, ids.items, start);
+    }
+    for (face.tris.items) |*t| for (t) |*n| {
+        n.* = ids.items[n.*];
+    };
+    return face.tris.items;
+}
+
+fn findNode(ids: []const u32, id: u32) ?u32 {
+    var lo: usize = 0;
+    var hi = ids.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (ids[mid] < id) lo = mid + 1 else hi = mid;
+    }
+    return if (lo < ids.len and ids[lo] == id) @intCast(lo) else null;
+}
+
+/// Whether the direction to `x` comes before the one to `y`, turning
+/// clockwise around `at` from `back`.
+fn sooner(at: P, back: P, x: P, y: P) bool {
+    const sx = orient(at, back, x);
+    const sy = orient(at, back, y);
+    if ((sx < 0) != (sy < 0)) return sx < 0;
+    return orient(at, x, y) < 0;
+}
+
+fn contains(flat: []const P, nodes: []const u32, p: P) bool {
+    var inside = false;
+    for (nodes, 0..) |n, i| {
+        const a = flat[n];
+        const b = flat[nodes[(i + 1) % nodes.len]];
+        if ((a[1] > p[1]) == (b[1] > p[1])) continue;
+        const lo, const hi = if (a[1] < b[1]) .{ a, b } else .{ b, a };
+        if (orient(lo, hi, p) > 0) inside = !inside;
+    }
+    return inside;
+}
+
+const Triangulator = struct {
+    a: A,
+    budget: *planar.Budget,
+    flat: []const P,
+    ring: std.ArrayList(u32) = .empty,
+    tris: std.ArrayList(Tri) = .empty,
+
+    /// Connect a hole to the ring by an edge walked both ways, to the nearest
+    /// vertex it can reach.
+    fn join(self: *Triangulator, loops: []const Loop, index: usize) Error!void {
+        const hole = loops[index];
+        const m = hole.nodes[hole.left];
+        const from = self.flat[m];
+        const ring = self.ring.items;
+        const Choice = struct {
+            distance: f64,
+            at: usize,
+            fn before(x: @This(), y: @This()) bool {
+                return if (x.distance != y.distance) x.distance < y.distance else x.at < y.at;
+            }
+        };
+        var tried: Choice = .{ .distance = -1, .at = 0 };
+        choose: while (true) {
+            var choice: Choice = .{ .distance = std.math.inf(f64), .at = ring.len };
+            try self.budget.charge(ring.len);
+            for (ring, 0..) |n, i| {
+                const d = P{ self.flat[n][0] - from[0], self.flat[n][1] - from[1] };
+                const other: Choice = .{ .distance = d[0] * d[0] + d[1] * d[1], .at = i };
+                if (tried.before(other) and other.before(choice)) choice = other;
+            }
+            if (choice.at == ring.len) return error.BooleanOperationFailed;
+            tried = choice;
+            const i = choice.at;
+            const r = ring[i];
+            // The connection must leave the ring into the material.
+            const before = self.flat[ring[(i + ring.len - 1) % ring.len]];
+            const after = self.flat[ring[(i + 1) % ring.len]];
+            const p = self.flat[r];
+            if (orient(before, p, after) > 0) {
+                if (!(orient(p, after, from) > 0 and orient(p, from, before) > 0)) continue;
+            } else if (orient(p, before, from) >= 0 and orient(p, from, after) >= 0) continue;
+            if (try self.blocked(ring, r, m)) continue;
+            for (loops[index..]) |other| {
+                if (other.parent != hole.parent) continue;
+                if (try self.blocked(other.nodes, r, m)) continue :choose;
+            }
+            const added = try self.ring.addManyAt(self.a, i + 1, hole.nodes.len + 2);
+            const tail = hole.nodes[hole.left..];
+            @memcpy(added[0..tail.len], tail);
+            @memcpy(added[tail.len..][0..hole.left], hole.nodes[0..hole.left]);
+            added[hole.nodes.len..][0..2].* = .{ m, r };
+            return;
+        }
+    }
+
+    fn blocked(self: *Triangulator, nodes: []const u32, r: u32, m: u32) Error!bool {
+        try self.budget.charge(nodes.len);
+        const p = self.flat[r];
+        const q = self.flat[m];
+        for (nodes, 0..) |n, i| {
+            const k = nodes[(i + 1) % nodes.len];
+            const c = self.flat[n];
+            const d = self.flat[k];
+            const side_c = orient(p, q, c);
+            if (n != r and n != m and side_c == 0 and between(p, q, c)) return true;
+            if (n == r or n == m or k == r or k == m) continue;
+            const side_d = orient(p, q, d);
+            if ((side_c > 0) == (side_d > 0) or side_c == 0 or side_d == 0) continue;
+            if ((orient(c, d, p) > 0) != (orient(c, d, q) > 0)) return true;
+        }
+        return false;
+    }
+
+    /// Cut off corners that contain no other vertex. None is left early only
+    /// if the boundary crosses itself.
+    fn clip(self: *Triangulator) Error!void {
+        const ring = self.ring.items;
+        const n: u32 = @intCast(ring.len);
+        const next = try self.a.alloc(u32, n);
+        const prev = try self.a.alloc(u32, n);
+        const convex = try self.a.alloc(bool, n);
+        for (0..n) |i| {
+            next[i] = @intCast((i + 1) % n);
+            prev[i] = @intCast((i + n - 1) % n);
+        }
+        for (convex, 0..) |*c, i| c.* = self.corner(prev[i], @intCast(i), next[i]) > 0;
+        // Only these can lie in an ear. Corners never stop being convex.
+        var hollow: std.ArrayList(u32) = .empty;
+        for (convex, 0..) |c, i| if (!c) try hollow.append(self.a, @intCast(i));
+        var left = n;
+        var misses: u32 = 0;
+        var i: u32 = 0;
+        while (left > 3) {
+            if (misses == left) return error.BooleanOperationFailed;
+            const p = prev[i];
+            const q = next[i];
+            if (!convex[i] or !try self.isEar(p, i, q, convex, hollow.items)) {
+                i = q;
+                misses += 1;
+                continue;
+            }
+            misses = 0;
+            left -= 1;
+            try self.tris.append(self.a, .{ ring[p], ring[i], ring[q] });
+            next[p] = q;
+            prev[q] = p;
+            for ([_]u32{ p, q }) |k| convex[k] = self.corner(prev[k], k, next[k]) > 0;
+            // Mark the removed corner, then skip one to avoid a fan.
+            convex[i] = true;
+            i = next[q];
+        }
+        const p = prev[i];
+        const q = next[i];
+        if (!(self.corner(p, i, q) > 0)) return error.BooleanOperationFailed;
+        try self.tris.append(self.a, .{ ring[p], ring[i], ring[q] });
+    }
+
+    fn corner(self: *Triangulator, p: u32, i: u32, q: u32) f64 {
+        const ring = self.ring.items;
+        return orient(self.flat[ring[p]], self.flat[ring[i]], self.flat[ring[q]]);
+    }
+
+    fn isEar(self: *Triangulator, p: u32, i: u32, q: u32, convex: []const bool, hollow: []const u32) Error!bool {
+        const ring = self.ring.items;
+        const a = self.flat[ring[p]];
+        const b = self.flat[ring[i]];
+        const c = self.flat[ring[q]];
+        try self.budget.charge(hollow.len + 1);
+        for (hollow) |k| {
+            const node = ring[k];
+            if (convex[k] or node == ring[p] or node == ring[i] or node == ring[q]) continue;
+            const w = self.flat[node];
+            if (orient(a, b, w) >= 0 and orient(b, c, w) >= 0 and orient(c, a, w) >= 0) return false;
+        }
+        return true;
+    }
+
+    /// Flip diagonals until each pair of triangles is Delaunay. The widest
+    /// triangles survive later placement and rounding best.
+    fn improve(self: *Triangulator, points: []const V, ids: []const u32, start: usize) Error!void {
+        const tris = self.tris.items[start..];
+        if (tris.len < 2) return;
+        const Side = struct {
+            lo: u32,
+            hi: u32,
+            at: u32,
+            fn before(_: void, x: @This(), y: @This()) bool {
+                if (x.lo != y.lo) return x.lo < y.lo;
+                return if (x.hi != y.hi) x.hi < y.hi else x.at < y.at;
+            }
+        };
+        // Triangle side 3t+i runs from corner i to corner i+1.
+        const sides = try self.a.alloc(Side, tris.len * 3);
+        for (tris, 0..) |t, n| for (0..3) |i| {
+            const x = t[i];
+            const y = t[(i + 1) % 3];
+            sides[3 * n + i] = .{ .lo = @min(x, y), .hi = @max(x, y), .at = @intCast(3 * n + i) };
+        };
+        std.mem.sort(Side, sides, {}, Side.before);
+        const across = try self.a.alloc(u32, sides.len);
+        @memset(across, none);
+        var i: usize = 0;
+        while (i + 1 < sides.len) : (i += 1) {
+            if (sides[i].lo != sides[i + 1].lo or sides[i].hi != sides[i + 1].hi) continue;
+            across[sides[i].at] = sides[i + 1].at;
+            across[sides[i + 1].at] = sides[i].at;
+            i += 1;
+        }
+        var open: std.ArrayList(u32) = .empty;
+        for (0..sides.len) |k| try open.append(self.a, @intCast(k));
+        var flips = tris.len * 64;
+        while (open.pop()) |at| {
+            const twin = across[at];
+            if (twin == none) continue;
+            try self.budget.charge(1);
+            const t = &tris[at / 3];
+            const s = &tris[twin / 3];
+            const j = at % 3;
+            const k = twin % 3;
+            const x = t[j];
+            const y = t[(j + 1) % 3];
+            const top = t[(j + 2) % 3];
+            const low = s[(k + 2) % 3];
+            if (!(orient(self.flat[x], self.flat[low], self.flat[top]) > 0 and orient(self.flat[low], self.flat[y], self.flat[top]) > 0)) continue;
+            const above = angle(points[ids[top]], points[ids[x]], points[ids[y]]);
+            const below = angle(points[ids[low]], points[ids[x]], points[ids[y]]);
+            // The sine of the summed angles is negative beyond 180 degrees.
+            if (!(above[1] * below[0] + above[0] * below[1] < -1e-9)) continue;
+            if (flips == 0) return;
+            flips -= 1;
+            const t_next = across[at / 3 * 3 + (j + 1) % 3];
+            const t_last = across[at / 3 * 3 + (j + 2) % 3];
+            const s_next = across[twin / 3 * 3 + (k + 1) % 3];
+            const s_last = across[twin / 3 * 3 + (k + 2) % 3];
+            t.* = .{ x, low, top };
+            s.* = .{ low, y, top };
+            const t0 = at / 3 * 3;
+            const s0 = twin / 3 * 3;
+            for ([_][2]u32{ .{ t0, s_next }, .{ t0 + 1, s0 + 2 }, .{ t0 + 2, t_last }, .{ s0, s_last }, .{ s0 + 1, t_next } }) |pair| {
+                across[pair[0]] = pair[1];
+                if (pair[1] != none) across[pair[1]] = pair[0];
+            }
+            try open.appendSlice(self.a, &.{ t0, t0 + 2, s0, s0 + 1 });
+        }
+    }
+
+    /// Cosine and sine of the angle at `p` between `x` and `y`.
+    fn angle(p: V, x: V, y: V) P {
+        const u = vec.sub(x, p);
+        const w = vec.sub(y, p);
+        const scale = vec.length(u) * vec.length(w);
+        return .{ vec.dot(u, w) / scale, vec.length(vec.cross(u, w)) / scale };
+    }
+};
+
+fn between(p: P, q: P, x: P) bool {
+    const d = P{ q[0] - p[0], q[1] - p[1] };
+    const t = (x[0] - p[0]) * d[0] + (x[1] - p[1]) * d[1];
+    return t > 0 and t < d[0] * d[0] + d[1] * d[1];
+}

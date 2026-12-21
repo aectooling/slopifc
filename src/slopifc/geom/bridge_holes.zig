@@ -78,9 +78,6 @@ fn segmentsTouch(comptime tolerance: f64, a: Point, b: Point, c: Point, d: Point
 }
 
 /// Matches the clipping-cap rule: permit only a non-collinear shared endpoint.
-pub fn segmentsConflict(points: []const Point, a: u32, b: u32, c: u32, d: u32) bool {
-    return segmentsConflictAt(epsilon, points, a, b, c, d);
-}
 fn segmentsConflictAt(comptime tolerance: f64, points: []const Point, a: u32, b: u32, c: u32, d: u32) bool {
     if (!segmentsTouch(tolerance, points[a], points[b], points[c], points[d])) return false;
     if (a == c or a == d or b == c or b == d) {

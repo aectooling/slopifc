@@ -423,7 +423,7 @@
       "check": "Regenerate the element/type Body representation with its intended items."
     },
     "opening_fallback:opening_no_intersection": {
-      "happened": "Swept bounds prove the uncut opening is disjoint from its host.",
+      "happened": "The opening removes nothing from any Body item of its host.",
       "check": "Move/resize the opening to cut its intended host and check the host relationship."
     },
     "unsupported_boolean:unspecified": {
@@ -479,8 +479,8 @@
       "check": "Simplify deeply nested solid cuts or export a boundary representation."
     },
     "boolean_depth:depth_limit": {
-      "happened": "A structural mapping/Boolean nesting guard was reached.",
-      "check": "Simplify deeply nested solid cuts or export a boundary representation."
+      "happened": "A structural mapping guard or the node limit of a Boolean tree was reached.",
+      "check": "Simplify a very large tree of solid cuts or export a boundary representation."
     },
     "boolean_failed:unspecified": {
       "happened": "The {host} could not complete a solid cut or Boolean operation.",
@@ -489,6 +489,10 @@
     "boolean_failed:boolean_operation_failed": {
       "happened": "CSG failed after supported parsing; input topology and engine failure are not distinguishable here.",
       "check": "Check for coplanar or coincident faces between the host and cutter. Adjust the cutter to pass fully through the host and export again."
+    },
+    "boolean_failed:resource_limit": {
+      "happened": "An engine work, size or scratch/output budget was reached.",
+      "check": "Simplify the solid cuts or export a boundary representation."
     },
     "dropped_topology:unspecified": {
       "happened": "Some faces or boundary loops were omitted.",
@@ -671,8 +675,8 @@
       "check": "Break cyclic placement/type/mapping/Boolean dependencies and re-export."
     },
     "invalid_geometry:invalid_direction": {
-      "happened": "Extrusion direction is missing, non-finite or unusable; fallback was used.",
-      "check": "Supply a finite, nonzero extrusion direction consistent with the profile."
+      "happened": "A direction is unusable or contradicts its neighbours, or the faces of a closed shell point inward.",
+      "check": "Repair the direction or transition, or reverse the faces of the shell."
     },
     "invalid_geometry:non_reference_member": {
       "happened": "An aggregate or reference attribute contains a non-reference value.",

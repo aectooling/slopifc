@@ -1371,10 +1371,10 @@ pub fn mapHalfSpaceSolidReported(file: *const IfcFile, inst: EntityInstance, iss
 
 /// IfcPolygonalBoundedHalfSpace limits its plane to `points`, placed by `frame`
 /// and swept without end both ways along the frame's Z axis.
-pub const HalfSpaceBoundary = struct { points: []V2, frame: Mat4 };
+pub const HalfSpaceBoundary = struct { points: []V2, frame: Mat4, open: bool };
 
 /// Never returns a boundary that lost points: it would cut the wrong material.
-/// A gap is closed by a straight line and reported. Callers check for crossings.
+/// A gap is closed by a straight line and reported as `open`. Callers check for crossings.
 pub fn mapHalfSpaceBoundary(file: *const IfcFile, alloc: std.mem.Allocator, inst: EntityInstance, issues: ?*diagnostics.Issues, quality: ?curve_quality.Resolved) Error!HalfSpaceBoundary {
     const position = file.refAt(inst, 2) orelse return error.MalformedGeometry;
     const curve = file.refAt(inst, 3) orelse return error.MalformedGeometry;
@@ -1390,7 +1390,7 @@ pub fn mapHalfSpaceBoundary(file: *const IfcFile, alloc: std.mem.Allocator, inst
     errdefer alloc.free(points);
     if (curve_issues.incomplete()) return error.MalformedGeometry;
     if (boundary.open) diagnostics.noteDetail(&curve_issues, .invalid_geometry, .invalid_composite_closure, curve.id);
-    return .{ .points = points, .frame = frame };
+    return .{ .points = points, .frame = frame, .open = boundary.open };
 }
 
 pub const ExtrudedWithVoids = struct {
@@ -4904,22 +4904,21 @@ fn mapResolvedExtrude(
     } };
 }
 
-pub fn mapProductExtrudeWithQuality(file: *const IfcFile, alloc: std.mem.Allocator, product: EntityInstance, issues: ?*diagnostics.Issues, quality: ?curve_quality.Resolved) Error!?Node {
-    const observed = issues orelse {
-        const resolved = resolveProductSolid(file, product) orelse return null;
-        return mapResolvedExtrude(file, alloc, product, resolved, quality, true);
-    };
-    const pds = file.refAt(product, 6) orelse {
-        observed.addDetail(.opening_fallback, .missing_reference, product.refIdAt(6) orelse product.id);
-        return null;
+/// Every item of an opening's Body, or of all its representations when it has
+/// no Body.
+pub fn openingItems(file: *const IfcFile, alloc: std.mem.Allocator, opening: EntityInstance, observed: *diagnostics.Issues) error{OutOfMemory}![]BodyItem {
+    const pds = file.refAt(opening, 6) orelse {
+        observed.addDetail(.opening_fallback, .missing_reference, opening.refIdAt(6) orelse opening.id);
+        return &.{};
     };
     const reps = pds.listAt(2) orelse {
         observed.addDetail(.opening_fallback, .invalid_attribute, pds.id);
-        return null;
+        return &.{};
     };
+    var items: std.ArrayList(BodyItem) = .empty;
+    errdefer items.deinit(alloc);
     var local_report: diagnostics.Report = .{};
-    var observation = diagnostics.Product{ .report = &local_report, .id = product.id };
-    var first: ?BodyItem = null;
+    var observation = diagnostics.Product{ .report = &local_report, .id = opening.id };
     var has_body = false;
     for (reps) |arg| {
         const rep = file.byId(arg.value.asRef() orelse continue) orelse continue;
@@ -4941,39 +4940,33 @@ pub fn mapProductExtrudeWithQuality(file: *const IfcFile, alloc: std.mem.Allocat
             const name = rep.stringAt(1) orelse continue;
             if (!std.ascii.eqlIgnoreCase(name, "Body")) continue;
         }
-        var walker = RepresentationWalker.init(file, rep);
-        walker.observer = &observation;
         if (!rep.isType("IFCSHAPEREPRESENTATION") or rep.listAt(3) == null or rep.listAt(3).?.len == 0) {
             observed.addDetail(.opening_fallback, .empty_representation, rep.id);
             observed.addDetail(.invalid_representation, .empty_representation, rep.id);
             continue;
         }
-        while (walker.next()) |leaf| {
-            if (first == null and leaf.item.isType("IFCEXTRUDEDAREASOLID")) first = leaf else observed.addDetail(.opening_fallback, .unsupported_opening, leaf.item.id);
-        }
+        var walker = RepresentationWalker.init(file, rep);
+        walker.observer = &observation;
+        while (walker.next()) |leaf| try items.append(alloc, leaf);
     }
     observed.merge(observation.issues);
-    const resolved = first orelse {
-        observed.addDetail(.opening_fallback, .unsupported_opening, product.id);
-        return null;
-    };
-    return mapOpeningComponent(file, alloc, product, resolved, observed, quality);
+    if (items.items.len == 0) observed.addDetail(.opening_fallback, .unsupported_opening, opening.id);
+    return items.toOwnedSlice(alloc);
 }
 
-pub fn mapOpeningComponent(file: *const IfcFile, alloc: std.mem.Allocator, product: EntityInstance, resolved: BodyItem, observed: *diagnostics.Issues, quality: ?curve_quality.Resolved) Error!?Node {
-    const placement = productPlacementReported(file, product, observed);
-    const transform = Mat4.mul(placement, resolved.transform);
+/// The sweep that is the only item of an opening, in world coordinates.
+pub fn mapOpeningExtrude(file: *const IfcFile, alloc: std.mem.Allocator, opening: EntityInstance, observed: *diagnostics.Issues, quality: ?curve_quality.Resolved) Error!?tax.Extrude {
+    const items = try openingItems(file, alloc, opening, observed);
+    defer alloc.free(items);
+    if (items.len != 1 or !items[0].item.isType("IFCEXTRUDEDAREASOLID")) return null;
+    const transform = Mat4.mul(productPlacementReported(file, opening, observed), items[0].transform);
     const local_quality = if (quality) |requested| try requested.withTransform(transform.m) else null;
-    const node = (try mapExtrudedAreaSolidWithQuality(file, alloc, resolved.item, observed, local_quality)) orelse {
-        observed.addDetail(.opening_fallback, .invalid_attribute, resolved.item.refIdAt(0) orelse resolved.item.id);
-        return null;
-    };
+    const node = (try mapExtrudedAreaSolidWithQuality(file, alloc, items[0].item, observed, local_quality)) orelse return null;
     const ex = node.extrude;
     defer alloc.free(ex.base_loop);
-    var world: std.ArrayListUnmanaged(V3) = .empty;
-    defer world.deinit(alloc);
-    for (ex.base_loop) |point| try world.append(alloc, transform.transformPoint(point));
-    return .{ .extrude = .{ .base_loop = try world.toOwnedSlice(alloc), .dir = transform.transformVec(ex.dir), .depth = transform.transformExtrusionDepth(ex.dir, ex.depth) } };
+    const world = try alloc.alloc(V3, ex.base_loop.len);
+    for (ex.base_loop, world) |point, *p| p.* = transform.transformPoint(point);
+    return .{ .base_loop = world, .dir = transform.transformVec(ex.dir), .depth = transform.transformExtrusionDepth(ex.dir, ex.depth) };
 }
 
 pub const PlacementError = error{LocalPlacementCycle};

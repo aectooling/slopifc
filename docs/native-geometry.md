@@ -36,8 +36,8 @@ allocation failure `3`, geometry size limit `4`, and other preparation failure
 `5`. `slopifc_last_error()` supplies a thread-local UTF-8 message. Consume it
 before another operation on that thread overwrites it.
 
-Unsupported boolean operators/operands, malformed booleans, cycles, and nesting
-beyond 64 boolean levels skip the affected item with diagnostics off or in best
+Unsupported boolean operators/operands, malformed booleans, cycles, and trees of
+more than 65,536 nodes skip the affected item with diagnostics off or in best
 effort, as do product-local work limits and failed final precision checks for
 their product; preparation succeeds without that geometry. Strict preparation
 rejects them. Remaining preparation failures return status `5` with the reason
@@ -48,28 +48,24 @@ A difference that removes the whole solid succeeds with empty geometry.
 Geometry exporters count that product as successfully evaluated to empty,
 separately from unresolved Body geometry; no operand is restored as fallback.
 
-Extruded `DIFFERENCE` cutters support simple planar convex and concave profiles.
-Concave profiles are triangulated into convex prisms and subtracted in sequence.
-Self-intersecting, degenerate and nonplanar profiles are rejected; general mesh
-Boolean operands, `UNION` and `INTERSECTION` remain unsupported. Decomposition
-is limited to 256 profile vertices for concave cutters, with a cumulative
-10,000,000 triangle-visit clipping budget; larger convex profiles retain their
-existing path. Exceeding a limit fails without
-publishing an approximate or uncut replacement. The existing fragment output
-can contain paired internal faces; this does not guarantee a welded manifold
-boundary for subsequent solid conversion. Clip caps with nested cavity loops
-are explicitly rejected instead of filling the cavity. Mesh coordinates remain
-float32, and clipping uses a 1e-6 on-plane tolerance in the geometry's current
-coordinate units.
+`DIFFERENCE`, `UNION` and `INTERSECTION` accept every closed solid that the
+engine can tessellate, including `IfcFacetedBrep`, and nest to any depth within
+the node limit. `IfcBooleanClippingResult` only permits `DIFFERENCE`.
+Self-intersecting and degenerate profiles, shells with gaps and solids that
+overlap themselves are rejected. Operations are evaluated on closed solids, and
+the result is one closed boundary without internal faces. Faces merge when they
+are closer than the declared precision. Mesh coordinates remain float32. A part
+of a result, or a gap in it, that is too thin for them is reported as
+`invalid_geometry` / `precision_loss`; strict preparation rejects the item, and
+best effort leaves out the part or closes the gap. An item is
+limited to 64 MiB of scratch memory and a fixed amount of work. Exceeding a
+limit fails without publishing an approximate or uncut replacement.
 
 Polygonal half-spaces (`IfcPolygonalBoundedHalfSpace`) cut on a plane, with a
-convex or concave boundary of lines and circle or ellipse arcs. They use the
-closed-solid evaluation of nested CSG when it accepts the operands. Otherwise,
-for example when openings already split the host, they cut the mesh with the
-limits and paired internal faces described above. A curved base surface is an
-unsupported operand, as is a concave boundary of more than 256 points. A boundary
-that crosses itself fails the operation. Gaps in a boundary are closed by a straight line
-and reported as `invalid_geometry` / `invalid_composite_closure`.
+convex or concave boundary of lines and circle or ellipse arcs. A curved base
+surface is an unsupported operand. A boundary that crosses itself fails the
+operation. Gaps in a boundary are closed by a straight line and reported as
+`invalid_geometry` / `invalid_composite_closure`.
 
 Geometry flags use the values in the header. At least one scope is required.
 Unknown bits are rejected. Geometry uses the same preparation implementation,

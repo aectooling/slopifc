@@ -386,7 +386,7 @@ places it, and refuses a failure as `render_precision`.
 | `invalid_geometry` | `invalid_index` | model | A swept-disk indexed rail refers outside its point list or has malformed indices. Also a boundary of a voided profile whose segments do not continue one another. | Repair the named segment indices. |
 | `invalid_geometry` | `invalid_point` | model | A swept-disk rail point is non-finite, not 3D, or cannot define the requested circle. Also a boundary of a mapped voided profile whose points or arcs are not 2D. | Repair the point/arc definition. |
 | `invalid_geometry` | `cycle` | model | A swept-disk directrix recursively references itself. | Remove the cyclic reference. |
-| `invalid_geometry` | `invalid_direction` | model | A rail/placement direction is unusable, reverses at a join, or contradicts declared tangent continuity. | Repair the direction or transition. |
+| `invalid_geometry` | `invalid_direction` | model | A rail/placement direction is unusable, reverses at a join, or contradicts declared tangent continuity, or the faces of a closed shell point inward. | Repair the direction or transition, or reverse the faces of the shell. |
 | `invalid_geometry` | `non_reference_member` | model | A composite segment member is not an entity reference. | Repair the segment list. |
 | `unsupported_item` | `unsupported_profile` | engine | The profile form is outside the implemented mapping path. | — |
 | `invalid_geometry` | `unspecified` | unknown | Reserved for callers. The core reports `source_walk` when no stage recorded a cause. | — |
@@ -446,7 +446,7 @@ places it, and refuses a failure as `render_precision`.
 | `opening_fallback` | `alternate_representation` | unknown | A non-preferred representation was used; attribution alone cannot establish fault. | — |
 | `opening_fallback` | `non_reference_member` | model | An aggregate or reference attribute contains a non-reference value. | Rebuild the owning topology/representation and re-export valid entity references. |
 | `opening_fallback` | `empty_representation` | model | A present representation has no usable item aggregate. | Regenerate the element/type Body representation with its intended items. |
-| `opening_fallback` | `opening_no_intersection` | model | Swept bounds prove the uncut opening is disjoint from its host. | Move/resize the opening to cut its intended host and check the host relationship. |
+| `opening_fallback` | `opening_no_intersection` | model | The opening removes nothing from any Body item of its host. | Move/resize the opening to cut its intended host and check the host relationship. |
 | `unsupported_boolean` | `unspecified` | engine | No more precise cause was observable at this site. | — |
 | `unsupported_boolean` | `unsupported_type` | engine | The engine does not implement the supplied entity/operator type. | — |
 | `unsupported_boolean` | `unsupported_operator` | engine | The Boolean operator is valid IFC but not implemented by this engine path. | — |
@@ -459,9 +459,10 @@ places it, and refuses a failure as `render_precision`.
 | `boolean_cycle` | `unspecified` | model | No more precise cause was observable at this site. | Inspect the referenced element and dependency chain; the engine could not localize the model defect further. |
 | `boolean_cycle` | `cycle` | model | A placement, mapped-representation or Boolean dependency repeats on its active path. | Break cyclic placement/type/mapping/Boolean dependencies and re-export. |
 | `boolean_depth` | `unspecified` | engine | No more precise cause was observable at this site. | — |
-| `boolean_depth` | `depth_limit` | engine | A structural mapping/Boolean nesting guard was reached. | — |
+| `boolean_depth` | `depth_limit` | engine | A structural mapping guard or the node limit of a Boolean tree was reached. | — |
 | `boolean_failed` | `unspecified` | unknown | No more precise cause was observable at this site. | — |
 | `boolean_failed` | `boolean_operation_failed` | unknown | CSG failed after supported parsing; input topology and engine failure are not distinguishable here. | — |
+| `boolean_failed` | `resource_limit` | engine | An engine work, size or scratch/output budget was reached. | — |
 | `dropped_topology` | `unspecified` | unknown | No more precise cause was observable at this site. | — |
 | `dropped_topology` | `too_few_points` | model | A loop/ring has too few usable points to form its geometry. | Repair the face/profile loop so it contains at least three distinct valid points. |
 | `dropped_topology` | `triangulation_failed` | engine | The bounded triangulator could not complete; the inspected configuration was planar, with simple rings and valid, disjoint contained holes. | — |

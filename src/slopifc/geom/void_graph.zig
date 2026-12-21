@@ -13,6 +13,20 @@ const IfcFile = ifc_file_mod.IfcFile;
 const Host = struct {
     direct: std.ArrayListUnmanaged(EntityInstance) = .empty,
     ancestor: ?u64 = null,
+    /// Only in the private index of a product while it is prepared.
+    progress: ?*Progress = null,
+};
+
+/// What the openings of a product did to it so far.
+pub const Progress = struct {
+    /// For each direct opening, whether it reaches an item of the product or
+    /// was reported for one. One that never does misses the whole product.
+    met: []bool = &.{},
+    /// Whether an opening changed the current item.
+    cut: bool = false,
+    /// How far storage moved the corners of the current item, if it was cut by
+    /// something that is bound to follow its source faces.
+    faceted: ?@import("faceted_error.zig").Bound = null,
 };
 pub const OpeningsIndex = std.AutoHashMapUnmanaged(u64, Host);
 
@@ -116,6 +130,10 @@ pub fn deinitOpeningsIndex(idx: *OpeningsIndex, alloc: std.mem.Allocator) void {
     var it = idx.valueIterator();
     while (it.next()) |host| host.direct.deinit(alloc);
     idx.deinit(alloc);
+}
+
+pub fn progressOf(idx: *const OpeningsIndex, host_id: u64) ?*Progress {
+    return (idx.get(host_id) orelse return null).progress;
 }
 
 pub fn hostHasOpeningsIndexed(idx: *const OpeningsIndex, host_id: u64) bool {
