@@ -1,9 +1,6 @@
 //! Regularized booleans on bounded, oriented polyhedral boundaries. All scratch
 //! belongs to the caller's per-tree arena. Mesh coordinates stay f64 between nodes.
 const std = @import("std");
-// In the browser build the size-optimized module shares the mapper's actual
-// types and callbacks through its root. Direct CLI/test builds use the same
-// context through their ordinary relative import.
 const geom = @import("geom.zig").PolyContext;
 const v = geom.vec;
 const V = v.Vec3;
@@ -28,41 +25,33 @@ pub const Budget = struct {
     }
 };
 
-// Share vector routines in size-sensitive WASM builds. On native targets
-// keep intermediate vectors in registers inside the CSG inner loops.
-const vector_call = if (@import("builtin").target.cpu.arch.isWasm()) .never_inline else .always_inline;
-
+// These run in every inner CSG loop. Inline them on all targets so the vectors
+// stay in registers instead of passing through memory on each call.
 inline fn normalAt(a: V, b: V, c: V) V {
-    return @call(vector_call, triangleNormal, .{ a, b, c });
-}
-fn triangleNormal(a: V, b: V, c: V) V {
-    return v.cross(v.sub(b, a), v.sub(c, a));
+    return cross(sub(b, a), sub(c, a));
 }
 inline fn distanceToPlane(p: V, origin: V, normal: V) f64 {
-    return @call(vector_call, signedDistance, .{ p, origin, normal });
+    return dot(sub(p, origin), normal);
 }
-fn signedDistance(p: V, origin: V, normal: V) f64 {
-    return v.dot(v.sub(p, origin), normal);
-}
-
 inline fn add(a: V, b: V) V {
-    return @call(vector_call, v.add, .{ a, b });
+    return @call(.always_inline, v.add, .{ a, b });
 }
 inline fn sub(a: V, b: V) V {
-    return @call(vector_call, v.sub, .{ a, b });
+    return @call(.always_inline, v.sub, .{ a, b });
 }
 inline fn cross(a: V, b: V) V {
-    return @call(vector_call, v.cross, .{ a, b });
+    return @call(.always_inline, v.cross, .{ a, b });
 }
 inline fn scale(a: V, b: f64) V {
-    return @call(vector_call, v.scale, .{ a, b });
+    return @call(.always_inline, v.scale, .{ a, b });
 }
 inline fn length(a: V) f64 {
-    return @call(vector_call, v.length, .{a});
+    return @call(.always_inline, v.length, .{a});
 }
 inline fn dot(a: V, b: V) f64 {
-    return @call(vector_call, v.dot, .{ a, b });
+    return @call(.always_inline, v.dot, .{ a, b });
 }
+
 pub const Box = struct {
     lo: V,
     hi: V,
@@ -78,11 +67,6 @@ pub const Box = struct {
     }
 
     inline fn overlaps(b: Box, c: Box, eps: f64) bool {
-        return @call(vector_call, overlapsExpanded, .{ b, c, eps });
-    }
-
-    fn overlapsExpanded(b: Box, c: Box, eps: f64) bool {
-        @branchHint(.cold);
         for (0..3) |i| if (b.lo[i] > c.hi[i] + eps or c.lo[i] > b.hi[i] + eps) return false;
         return true;
     }
@@ -279,9 +263,13 @@ noinline fn partition(b: *Builder, list: *std.ArrayList(Fragment), plane_p: V, n
 // Winding number classifies fragments in arbitrary oriented closed solids.
 // Also distinguish coplanar contact from interior for the regularized truth table.
 const Location = enum { outside, inside, same, opposite };
-noinline fn locate(b: *Builder, p: V, normal: V, other: []const Face) E!Location {
+noinline fn locate(b: *Builder, p: V, normal: V, other: []const Face, bounds: Box) E!Location {
     @branchHint(.cold);
     try b.budget.charge(other.len);
+    // A closed solid has winding number zero everywhere outside its bounds, so
+    // only contact needs testing there. The eps margin keeps p clear of every
+    // vertex, where the angle below skips faces.
+    const enclosed = bounds.overlaps(.{ .lo = p, .hi = p }, b.eps);
     var angle: f64 = 0;
     for (other) |*f| {
         const a = sub(f.pts[0], p);
@@ -295,6 +283,7 @@ noinline fn locate(b: *Builder, p: V, normal: V, other: []const Face) E!Location
                 if (dot(f.normal, cross(e, sub(p, x))) < -b.eps * length(e)) break;
             } else return if (cos_n > 0) .same else .opposite;
         }
+        if (!enclosed) continue;
         // Signed solid angle avoids double counting a ray on a shared diagonal.
         const al = length(a);
         const bl = length(q);
@@ -315,6 +304,11 @@ noinline fn select(b: *Builder, source: []const Face, other: []const Face, op: O
     var partition_center: V = .{ 0, 0, 0 };
     for (other) |*g| partition_center = add(partition_center, g.pts[0]);
     partition_center = scale(partition_center, 1 / @as(f64, @floatFromInt(other.len)));
+    var bounds = other[0].box;
+    for (other[1..]) |*g| for (0..3) |i| {
+        bounds.lo[i] = @min(bounds.lo[i], g.box.lo[i]);
+        bounds.hi[i] = @max(bounds.hi[i], g.box.hi[i]);
+    };
     for (source) |*f| {
         list.clearRetainingCapacity();
         try list.append(b.a, .{ .pts = &f.pts });
@@ -351,7 +345,7 @@ noinline fn select(b: *Builder, source: []const Face, other: []const Face, op: O
             var center: V = .{ 0, 0, 0 };
             for (frag.pts) |p| center = add(center, p);
             center = scale(center, 1 / @as(f64, @floatFromInt(frag.pts.len)));
-            const loc = try locate(b, center, f.normal, other);
+            const loc = try locate(b, center, f.normal, other, bounds);
             const keep = switch (loc) {
                 .outside => op == .join or (op == .subtract and !second),
                 .inside => op == .intersect or (op == .subtract and second),
@@ -411,6 +405,9 @@ noinline fn stitch(b: *Builder) E!void {
     }
 }
 
+/// Nonempty operands must be closed solids that passed `admit` or `validate`, or
+/// earlier `combine` results. `locate` relies on it: outside the bounds of a closed
+/// solid the winding number is zero, but an open shell would be misclassified.
 pub noinline fn combine(a: A, budget: *Budget, lhs: PolySolid, rhs: PolySolid, op: Op) E!PolySolid {
     @branchHint(.cold);
     if (lhs.tris.len > max_faces or rhs.tris.len > max_faces or lhs.tris.len + rhs.tris.len > 6144) return error.UnsupportedBooleanOperand;
@@ -1261,6 +1258,23 @@ fn allocationCase(backing: A) !void {
 }
 test "CSG releases tree scratch at every allocation failure" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, allocationCase, .{});
+}
+
+test "solids just outside each other's bounds stay separate at high aspect ratios" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var budget = Budget{};
+    const box = try admit(a, &budget, try extrude(a, &.{ .{ -1e4, -1e-4, -1e-4 }, .{ 1e4, -1e-4, -1e-4 }, .{ 1e4, 1e-4, -1e-4 }, .{ -1e4, 1e-4, -1e-4 } }, .{ 0, 0, 1 }, 2e-4));
+    // The 1.5e-5 gap exceeds eps but not the 2 eps of the disjoint exit in
+    // combine. Rounding in the summed solid angles used to exceed pi here.
+    const z = 1.15e-4;
+    const tetrahedron = try admit(a, &budget, .{
+        .verts = &.{ .{ 0, 10, z }, .{ -750, -5, z }, .{ 750, -5, z }, .{ 500, 10, z + 1e-3 } },
+        .tris = &.{ .{ 0, 2, 1 }, .{ 0, 1, 3 }, .{ 1, 2, 3 }, .{ 2, 0, 3 } },
+    });
+    const joined = try combine(a, &budget, box, tetrahedron, .join);
+    try std.testing.expectEqual(@as(usize, 16), joined.tris.len);
 }
 
 test "refuse open meshes, repeated directed edges, face and work limits" {
