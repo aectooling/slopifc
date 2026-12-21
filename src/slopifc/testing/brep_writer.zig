@@ -124,11 +124,11 @@ pub const Writer = struct {
     /// of its own and again in one that maps it by a quarter turn. There a
     /// binary32 step is 4 mm.
     pub const far_corner = V{ 42412.963, 36819.602, 78.003 };
-    pub fn farSlabs(w: *Writer) ![6]u64 {
+    pub fn farSlabs(w: *Writer, precision: []const u8) ![6]u64 {
         const o = far_corner;
         const origin = try w.point(@splat(0));
         const axes = try w.put("IFCAXIS2PLACEMENT3D(#{d},$,$)", .{origin});
-        const model = try w.put("IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#{d},$)", .{axes});
+        const model = try w.put("IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,{s},#{d},$)", .{ precision, axes });
         const units = try w.put("IFCUNITASSIGNMENT((#{d}))", .{try w.put("IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.)", .{})});
         _ = try w.put("IFCPROJECT('p',$,$,$,$,$,$,(#{d}),#{d})", .{ model, units });
         var rows: std.ArrayListUnmanaged(u8) = .empty;

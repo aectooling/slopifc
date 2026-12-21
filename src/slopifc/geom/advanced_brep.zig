@@ -66,6 +66,27 @@ pub const Context = struct {
     vertices: std.AutoHashMapUnmanaged(u64, u32) = .empty,
     edges: std.AutoHashMapUnmanaged(u64, Edge) = .empty,
 
+    pub fn corners(ctx: *const Context, ids: []const u32) [2]V {
+        var min: V = @splat(std.math.inf(f64));
+        var max: V = @splat(-std.math.inf(f64));
+        for (ids) |id| for (&min, &max, ctx.verts.items[id]) |*lo, *hi, x| {
+            lo.* = @min(lo.*, x);
+            hi.* = @max(hi.*, x);
+        };
+        return .{ min, max };
+    }
+
+    /// How far the boundary of a face may lie from its surface, here one of
+    /// the given radius. Exporters approximate intersection curves with
+    /// splines that run off the surface. Neighbours share those samples, so
+    /// they stay in place. Only a display repair accepts them, and none
+    /// accepts a boundary of a different surface.
+    pub fn roundTolerance(ctx: *const Context, ids: []const u32, radius: f64) f64 {
+        if (ctx.approximate) return radius * 0.02;
+        const box = ctx.corners(ids);
+        return mapping.sourceTolerance(ctx.file, &box, @min(radius, vec.distance(box[0], box[1])));
+    }
+
     fn vertex(ctx: *Context, id: u64) Error!u32 {
         const slot = try ctx.vertices.getOrPut(ctx.alloc, id);
         if (slot.found_existing) return slot.value_ptr.*;
@@ -170,18 +191,24 @@ pub const Context = struct {
         if (span <= 0) span += std.math.tau;
         if (!std.math.isFinite(span)) return malformed;
         const n = if (ctx.quality) |q| try q.segments(radius, span, 3) else @max(3, @as(usize, @intFromFloat(@ceil(32 * span / std.math.tau))));
-        if (n > max_samples - ctx.verts.items.len) return error.GeometryTooLarge;
-        try ctx.verts.ensureUnusedCapacity(ctx.alloc, n - 1);
+        try ctx.reserve(n);
         for (1..n) |i| {
             const angle = span * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(n));
             ctx.verts.appendAssumeCapacity(vec.add(centre, vec.add(vec.scale(a, @cos(angle)), vec.scale(tangent, @sin(angle)))));
         }
     }
 
+    /// Pay for n samples of an edge and make room for them.
+    fn reserve(ctx: *Context, n: usize) Error!void {
+        if (n > max_samples - ctx.verts.items.len) return error.GeometryTooLarge;
+        try ctx.work.spend(8 * n);
+        try ctx.verts.ensureUnusedCapacity(ctx.alloc, n);
+    }
+
     fn samplePolyline(ctx: *Context, curve: Entity, start: End, end: End, forward: bool) Error!void {
         const refs = curve.listAt(0) orelse return malformed;
         if (refs.len < 2) return malformed;
-        if (refs.len > max_samples - ctx.verts.items.len) return error.GeometryTooLarge;
+        try ctx.reserve(refs.len);
         const tol = 1e-7 * @max(1, vec.distance(start.at, end.at));
         for ([_]End{ start, end }, [_]bool{ forward, !forward }) |vertex_end, first| {
             const p = try mapping.curvePoint(ctx.file, refs[if (first) 0 else refs.len - 1].value);
@@ -189,7 +216,7 @@ pub const Context = struct {
         }
         for (1..refs.len - 1) |i| {
             const p = try mapping.curvePoint(ctx.file, refs[if (forward) i else refs.len - 1 - i].value);
-            try ctx.verts.append(ctx.alloc, p);
+            ctx.verts.appendAssumeCapacity(p);
         }
     }
 
@@ -220,10 +247,10 @@ pub const Context = struct {
             if (!(turning <= @as(f64, @floatFromInt(q.max_segments)))) return error.GeometryTooLarge;
             n = @max(n, @as(usize, @intFromFloat(turning)));
         }
-        if (n > max_samples - ctx.verts.items.len) return error.GeometryTooLarge;
+        try ctx.reserve(n);
         for (1..n) |i| {
             const angle = angles[0] + span * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(n));
-            try ctx.verts.append(ctx.alloc, vec.add(centre, vec.add(vec.scale(x, size[0] * @cos(angle)), vec.scale(y, size[1] * @sin(angle)))));
+            ctx.verts.appendAssumeCapacity(vec.add(centre, vec.add(vec.scale(x, size[0] * @cos(angle)), vec.scale(y, size[1] * @sin(angle)))));
         }
     }
 
@@ -246,6 +273,7 @@ pub const Context = struct {
             if (previous != null and previous.? != begin) return malformed;
             previous = if (forward) e.end else e.start;
             if (e.count + 1 > max_samples - indices.items.len) return error.GeometryTooLarge;
+            try ctx.work.spend(8 * @as(u64, e.count + 1));
             if (sizes) |counts| try counts.append(ctx.alloc, e.count + 1);
             try indices.ensureUnusedCapacity(ctx.alloc, e.count + 1);
             indices.appendAssumeCapacity(begin);

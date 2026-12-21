@@ -83,14 +83,18 @@ pub const Spline = struct {
             if (hit.distance <= tolerance) return hit;
         }
         var best = Hit{ .uv = undefined, .distance = std.math.inf(f64) };
-        const nu = 2 * (self.net.u.knots.len - self.net.u.degree);
-        const nv = 2 * (self.net.v.knots.len - self.net.v.degree);
-        try self.work.spend(@as(u64, nu + 1) * (nv + 1) * self.net.cost());
-        for (0..nu + 1) |i| for (0..nv + 1) |j| {
-            const seed = UV{ lerp(self.net.u.domain(), ratio(i, nu)), lerp(self.net.v.domain(), ratio(j, nv)) };
-            const distance = vec.distance(self.at(seed).point, p);
-            if (distance < best.distance) best = .{ .uv = seed, .distance = distance };
-        };
+        const domain = [2]UV{ self.net.u.domain(), self.net.v.domain() };
+        var rows = Samples.init(self, 0, domain[0], self.net.u.degree + 2);
+        var u: ?f64 = domain[0][0];
+        while (u) |x| : (u = rows.next() orelse if (x < domain[0][1]) domain[0][1] else null) {
+            var columns = Samples.init(self, 1, domain[1], self.net.v.degree + 2);
+            var v: ?f64 = domain[1][0];
+            while (v) |y| : (v = columns.next() orelse if (y < domain[1][1]) domain[1][1] else null) {
+                try self.work.spend(self.net.cost());
+                const distance = vec.distance(self.at(.{ x, y }).point, p);
+                if (distance < best.distance) best = .{ .uv = .{ x, y }, .distance = distance };
+            }
+        }
         return if (std.math.isFinite(best.distance)) try self.descend(p, best.uv) else best;
     }
 
@@ -145,16 +149,74 @@ pub const Spline = struct {
         return best;
     }
 
-    /// Knot lines between two parameters. Each may carry a crease, and the
-    /// surface may bend anew on either side of it.
-    fn crossings(self: Spline, a: UV, b: UV) usize {
-        var count: usize = 0;
-        for ([2]nurbs.Basis{ self.net.u, self.net.v }, 0..) |basis, k| {
-            const lo = basis.find(@min(a[k], b[k]));
-            const hi = basis.find(@max(a[k], b[k]));
-            count += hi - lo;
+    /// The knots strictly between two parameters of one axis. Each may carry a
+    /// crease, and the surface may bend anew on either side of it.
+    pub fn between(self: Spline, axis: usize, lo: f64, hi: f64) Knots {
+        const basis = if (axis == 0) self.net.u else self.net.v;
+        const range = basis.domain();
+        const period = if (self.closed[axis]) range[1] - range[0] else 0;
+        const shift = if (period > 0) period * @floor((lo - range[0]) / period) else 0;
+        return .{ .basis = basis, .period = period, .shift = shift, .index = basis.find(lo - shift) + 1, .last = lo, .end = hi };
+    }
+};
+
+/// Every distinct knot of an axis in order, over and over around a closed one.
+const Knots = struct {
+    basis: nurbs.Basis,
+    period: f64,
+    shift: f64,
+    index: usize,
+    last: f64,
+    end: f64,
+
+    pub fn next(self: *Knots) ?f64 {
+        const first = self.basis.degree;
+        const final = self.basis.knots.len - 1 - first;
+        while (true) {
+            if (self.index >= final) {
+                if (!(self.period > 0)) return null;
+                self.index = first;
+                self.shift += self.period;
+            }
+            const x = self.basis.knots[self.index] + self.shift;
+            self.index += 1;
+            if (x <= self.last) continue;
+            if (!(x < self.end)) return null;
+            self.last = x;
+            return x;
         }
-        return count;
+    }
+};
+
+/// Parameters strictly inside a range: its knots, and the points that divide
+/// each interval between them into equal parts.
+const Samples = struct {
+    knots: ?Knots,
+    parts: usize,
+    from: f64,
+    to: f64,
+    end: f64,
+    i: usize = 0,
+
+    fn init(spline: ?Spline, axis: usize, range: UV, parts: usize) Samples {
+        var self = Samples{ .knots = if (spline) |s| s.between(axis, range[0], range[1]) else null, .parts = parts, .from = range[0], .to = range[0], .end = range[1] };
+        self.advance();
+        return self;
+    }
+
+    fn advance(self: *Samples) void {
+        self.from = self.to;
+        self.to = (if (self.knots) |*knots| knots.next() else null) orelse self.end;
+        self.i = 0;
+    }
+
+    fn next(self: *Samples) ?f64 {
+        self.i += 1;
+        if (self.i < self.parts) return lerp(.{ self.from, self.to }, ratio(self.i, self.parts));
+        if (!(self.to < self.end)) return null;
+        const knot = self.to;
+        self.advance();
+        return knot;
     }
 };
 
@@ -213,20 +275,14 @@ const Surface = union(enum) {
         if (loop.len > max_boundary) return error.GeometryTooLarge;
         const out = try ctx.alloc.alloc(UV, loop.len);
         const wraps = self.period();
-        var bounds = Bounds{};
-        for (loop) |id| bounds.add(ctx.verts.items[id]);
-        const diameter = vec.distance(bounds.min, bounds.max);
-        // Exporters approximate intersection curves with splines that run off
-        // the surface. Neighbours share those samples, so they stay in place.
-        // Only a display repair accepts them, and none accepts a boundary of
-        // a different surface.
-        const tolerance = if (ctx.approximate) switch (self) {
-            .cylinder => |c| c.radius * 0.02,
-            .spline => diameter * 0.002,
-        } else mapping.sourceTolerance(ctx.file, &.{ bounds.min, bounds.max }, switch (self) {
-            .cylinder => |c| @min(c.radius, diameter),
-            .spline => diameter,
-        });
+        const tolerance = switch (self) {
+            .cylinder => |c| ctx.roundTolerance(loop, c.radius),
+            .spline => spline: {
+                const box = ctx.corners(loop);
+                const diameter = vec.distance(box[0], box[1]);
+                break :spline if (ctx.approximate) diameter * 0.002 else mapping.sourceTolerance(ctx.file, &box, diameter);
+            },
+        };
         for (loop, out, 0..) |id, *uv, i| {
             const p = ctx.verts.items[id];
             const previous: ?UV = if (i == 0) null else out[i - 1];
@@ -249,17 +305,6 @@ const Surface = union(enum) {
         const back = nearest(out[0], out[out.len - 1], wraps);
         for (back, out[0], wraps) |a, b, p| if (@abs(a - b) > p / 2) return unsupported;
         return out;
-    }
-};
-
-const Bounds = struct {
-    min: V = @splat(std.math.inf(f64)),
-    max: V = @splat(-std.math.inf(f64)),
-    fn add(self: *Bounds, p: V) void {
-        for (&self.min, &self.max, p) |*lo, *hi, x| {
-            lo.* = @min(lo.*, x);
-            hi.* = @max(hi.*, x);
-        }
     }
 };
 
@@ -405,6 +450,8 @@ pub fn append(ctx: *Context, e: Entity, same_sense: bool, loops: []const []const
 
 const Vertex = struct { uv: UV, point: V };
 const Side = [2]u32;
+/// How far a side leaves the surface, and where to split it.
+const Bow = struct { off: f64 = 0, at: f64 = 0.5 };
 
 /// A constrained Delaunay triangulation in length-scaled parameters. Sides
 /// without a twin are the face boundary.
@@ -422,8 +469,12 @@ const Face = struct {
     sides: std.AutoHashMapUnmanaged(Side, u32) = .empty,
     unflipped: std.ArrayListUnmanaged(Side) = .empty,
     unchecked: std.ArrayListUnmanaged(Side) = .empty,
-    /// Triangles whose interior is still to be compared with the surface.
+    /// Triangles whose interior is still to be compared with the surface, and
+    /// whether each triangle is among them.
     uninspected: std.ArrayListUnmanaged(u32) = .empty,
+    waiting: std.ArrayListUnmanaged(bool) = .empty,
+    /// Where the side at hand crosses knot lines.
+    cuts: std.ArrayListUnmanaged(f64) = .empty,
 
     fn vertex(self: Face, uv: UV) Vertex {
         return .{
@@ -440,6 +491,7 @@ const Face = struct {
 
     fn add(self: *Face, t: [3]u32) Error!void {
         try self.triangles.append(self.alloc, t);
+        try self.waiting.append(self.alloc, false);
         try self.link(@intCast(self.triangles.items.len - 1));
     }
 
@@ -456,7 +508,9 @@ const Face = struct {
             try self.unflipped.append(self.alloc, side);
             try self.unchecked.append(self.alloc, side);
         }
-        if (self.surface == .spline) try self.uninspected.append(self.alloc, index);
+        if (self.surface != .spline or self.waiting.items[index]) return;
+        self.waiting.items[index] = true;
+        try self.uninspected.append(self.alloc, index);
     }
 
     fn opposite(self: Face, index: u32, side: Side) u32 {
@@ -501,14 +555,6 @@ const Face = struct {
         return .{ self.origin[0] + v.uv[0] / self.scale[0], self.origin[1] + v.uv[1] / self.scale[1] };
     }
 
-    /// Sampling steps that see each knot span between two parameters.
-    fn steps(self: Face, a: UV, b: UV) usize {
-        return switch (self.surface) {
-            .cylinder => 2,
-            .spline => |s| 4 * @as(usize, @min(8, 1 + s.crossings(a, b))),
-        };
-    }
-
     fn charge(self: Face, evaluations: usize) Error!void {
         return self.work.spend(evaluations * switch (self.surface) {
             .cylinder => 32,
@@ -516,18 +562,43 @@ const Face = struct {
         });
     }
 
-    /// The largest distance between a side and the surface above it.
-    fn bow(self: Face, a: Vertex, b: Vertex) Error!f64 {
+    /// The largest distance between a side and the surface above it. Between
+    /// two knot lines the surface is a polynomial along the side, of both
+    /// degrees together. It cannot vanish at that many samples and both ends.
+    fn bow(self: *Face, a: Vertex, b: Vertex) Error!Bow {
         const line = vec.sub(b.point, a.point);
         const square = vec.dot(line, line);
-        const n = self.steps(self.parameters(a), self.parameters(b));
-        try self.charge(n);
-        var worst: f64 = 0;
-        for (1..n) |i| {
-            const d = vec.sub(self.between(a, b, ratio(i, n)).point, a.point);
-            const along = if (square > 0) std.math.clamp(vec.dot(d, line) / square, 0, 1) else 0;
-            const off = vec.length(vec.sub(d, vec.scale(line, along)));
-            if (!(off <= worst)) worst = off;
+        const p = self.parameters(a);
+        const q = self.parameters(b);
+        self.cuts.clearRetainingCapacity();
+        var parts: usize = 2;
+        switch (self.surface) {
+            .cylinder => {},
+            .spline => |s| {
+                parts = s.net.u.degree + s.net.v.degree;
+                for (0..2) |k| {
+                    var knots = s.between(k, @min(p[k], q[k]), @max(p[k], q[k]));
+                    while (knots.next()) |x| try self.cuts.append(self.alloc, (x - p[k]) / (q[k] - p[k]));
+                }
+                std.mem.sort(f64, self.cuts.items, {}, std.sort.asc(f64));
+            },
+        }
+        try self.cuts.append(self.alloc, 1);
+        var worst = Bow{};
+        var from: f64 = 0;
+        for (self.cuts.items) |to| {
+            if (!(to > from)) continue;
+            try self.charge(parts);
+            for (1..parts + 1) |i| {
+                const t = lerp(.{ from, to }, ratio(i, parts));
+                if (t == 1) break;
+                const d = vec.sub(self.between(a, b, t).point, a.point);
+                const along = if (square > 0) std.math.clamp(vec.dot(d, line) / square, 0, 1) else 0;
+                const off = vec.length(vec.sub(d, vec.scale(line, along)));
+                // Split at a knot line rather than approach it by halves.
+                if (!(off <= worst.off)) worst = .{ .off = off, .at = if (i == parts and @min(t, 1 - t) > 1e-3) t else 0.5 };
+            }
+            from = to;
         }
         return worst;
     }
@@ -541,67 +612,76 @@ const Face = struct {
         return 4 * std.math.atan2(sagitta, chord / 2) <= self.turn;
     }
 
-    fn follows(self: Face, a: Vertex, b: Vertex) Error!bool {
-        return self.flat(try self.bow(a, b), vec.distance(a.point, b.point));
+    /// Where to split a side, or null if it follows the surface.
+    fn split(self: *Face, a: Vertex, b: Vertex) Error!?f64 {
+        const worst = try self.bow(a, b);
+        return if (self.flat(worst.off, vec.distance(a.point, b.point))) null else worst.at;
     }
 
     /// Where the surface leaves the inside of a triangle furthest, or null if
     /// the triangle follows it. All three sides can lie on the surface while
-    /// it bulges between them.
-    fn bulge(self: Face, index: u32) Error!?Vertex {
+    /// it bulges between them. The samples follow every knot line across the
+    /// triangle, and lines between them.
+    fn bulge(self: *Face, index: u32) Error!?Vertex {
         const t = self.triangles.items[index];
-        const v = [3]Vertex{ self.vertices.items[t[0]], self.vertices.items[t[1]], self.vertices.items[t[2]] };
-        var lo: UV = @splat(std.math.inf(f64));
-        var hi: UV = @splat(-std.math.inf(f64));
+        const spline = self.surface.spline;
+        var v: [3]Vertex = undefined;
+        var p: [3]UV = undefined;
+        for (t, &v, &p) |id, *corner, *uv| {
+            corner.* = self.vertices.items[id];
+            uv.* = self.parameters(corner.*);
+        }
         var longest: f64 = 0;
         // The boundary keeps the chords of the neighbouring face. Beside a
         // coarse one, no interior vertex can bring the triangle any closer.
         var allowed: f64 = 0;
-        for (v, 0..) |a, i| {
-            for (&lo, &hi, self.parameters(a)) |*l, *h, x| {
-                l.* = @min(l.*, x);
-                h.* = @max(h.*, x);
-            }
-            const b = v[(i + 1) % 3];
-            longest = @max(longest, vec.distance(a.point, b.point));
-            if (!self.sides.contains(.{ t[(i + 1) % 3], t[i] })) allowed = @max(allowed, try self.bow(a, b));
+        for (0..3) |i| {
+            const j = (i + 1) % 3;
+            longest = @max(longest, vec.distance(v[i].point, v[j].point));
+            if (!self.sides.contains(.{ t[j], t[i] })) allowed = @max(allowed, (try self.bow(v[i], v[j])).off);
         }
-        const ab = vec.sub(v[1].point, v[0].point);
-        const ac = vec.sub(v[2].point, v[0].point);
-        const normal = vec.normalize(vec.cross(ab, ac));
-        const n = self.steps(lo, hi);
-        try self.charge((n - 1) * (n - 2) / 2);
+        const normal = vec.normalize(vec.cross(vec.sub(v[1].point, v[0].point), vec.sub(v[2].point, v[0].point)));
         var worst: f64 = 0;
         var found: ?Vertex = null;
-        for (1..n - 1) |i| for (1..n - i) |j| {
-            var uv: UV = undefined;
-            const weights = [3]f64{ ratio(n - i - j, n), ratio(i, n), ratio(j, n) };
-            for (&uv, 0..) |*x, k| {
-                const scaled = weights[0] * v[0].uv[k] + weights[1] * v[1].uv[k] + weights[2] * v[2].uv[k];
-                x.* = self.origin[k] + scaled / self.scale[k];
+        var rows = Samples.init(spline, 0, .{ @min(p[0][0], p[1][0], p[2][0]), @max(p[0][0], p[1][0], p[2][0]) }, spline.net.u.degree + 1);
+        while (rows.next()) |u| {
+            // The part of this line inside the triangle.
+            var range = UV{ std.math.inf(f64), -std.math.inf(f64) };
+            for (p, 0..) |a, i| {
+                const b = p[(i + 1) % 3];
+                if ((a[0] < u) == (b[0] < u)) continue;
+                const x = a[1] + (u - a[0]) / (b[0] - a[0]) * (b[1] - a[1]);
+                range = .{ @min(range[0], x), @max(range[1], x) };
             }
-            const inside = self.vertex(uv);
-            const d = vec.sub(inside.point, v[0].point);
-            // Three corners on one line, as beside a pole, have no plane.
-            const off = if (normal) |up| @abs(vec.dot(d, up)) else @min(vec.length(d), vec.distance(inside.point, v[1].point), vec.distance(inside.point, v[2].point));
-            if (off <= worst) continue;
-            worst = off;
-            found = inside;
-        };
+            if (!(range[0] < range[1])) continue;
+            var columns = Samples.init(spline, 1, range, spline.net.v.degree + 1);
+            while (columns.next()) |x| {
+                try self.charge(1);
+                const inside = self.vertex(.{ u, x });
+                const d = vec.sub(inside.point, v[0].point);
+                // Three corners on one line, as beside a pole, have no plane.
+                const off = if (normal) |up| @abs(vec.dot(d, up)) else @min(vec.length(d), vec.distance(inside.point, v[1].point), vec.distance(inside.point, v[2].point));
+                if (off <= worst) continue;
+                // The sides answer for a place that rounding puts on them.
+                if (!(proper(v[0].uv, v[1].uv, inside.uv) and proper(v[1].uv, v[2].uv, inside.uv) and proper(v[2].uv, v[0].uv, inside.uv))) continue;
+                worst = off;
+                found = inside;
+            }
+        }
         return if (worst <= allowed or self.flat(worst, longest)) null else found;
     }
 
     // The boundary stays as the neighbouring face sampled it. Next to a side
     // that is too coarse itself, splitting any shorter edge gains nothing and
     // would approach that side forever.
-    fn limited(self: Face, index: u32, side: Side) Error!bool {
+    fn limited(self: *Face, index: u32, side: Side) Error!bool {
         const v = self.vertices.items;
         const length = vec.distance2(v[side[0]].uv, v[side[1]].uv);
         const t = self.triangles.items[index];
         for (t, 0..) |a, i| {
             const b = t[(i + 1) % 3];
             if (self.sides.contains(.{ b, a }) or vec.distance2(v[a].uv, v[b].uv) < length) continue;
-            if (!try self.follows(v[a], v[b])) return true;
+            if (try self.split(v[a], v[b]) != null) return true;
         }
         return false;
     }
@@ -623,10 +703,11 @@ const Face = struct {
                 const right = self.sides.get(.{ side[1], side[0] }) orelse continue;
                 const a = self.vertices.items[side[0]];
                 const b = self.vertices.items[side[1]];
-                if (try self.follows(a, b) or try self.limited(left, side) or try self.limited(right, side)) continue;
+                const at = try self.split(a, b) orelse continue;
+                if (try self.limited(left, side) or try self.limited(right, side)) continue;
                 const c = self.opposite(left, side);
                 const d = self.opposite(right, side);
-                const m = try self.added(boundary, self.between(a, b, 0.5));
+                const m = try self.added(boundary, self.between(a, b, at));
                 _ = self.sides.remove(side);
                 _ = self.sides.remove(.{ side[1], side[0] });
                 try self.set(left, .{ side[0], m, c });
@@ -634,6 +715,7 @@ const Face = struct {
                 try self.add(.{ m, side[1], c });
                 try self.add(.{ m, side[0], d });
             } else if (self.uninspected.pop()) |index| {
+                self.waiting.items[index] = false;
                 const m = try self.added(boundary, try self.bulge(index) orelse continue);
                 const t = self.triangles.items[index];
                 try self.set(index, .{ t[0], t[1], m });
@@ -762,6 +844,56 @@ test "a bump between the samples of a coarse net is found by its knots" {
     var peak: f64 = 0;
     for (face.vertices.items) |v| peak = @max(peak, v.point[2]);
     try std.testing.expect(peak > 0.45);
+}
+
+test "uneven knots hide no bump, however narrow, from a triangle or a side" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // One raised control point of a flat degree 1 net, close to a corner, far
+    // from any even sample, and on the diagonal side of the triangle.
+    for ([_]struct { [2]f64, [2]f64 }{
+        .{ .{ 0.01, 0.02 }, .{ 0.01, 0.02 } },
+        .{ .{ 0.3001, 0.3002 }, .{ 0.4303, 0.4304 } },
+        .{ .{ 0.3701, 0.3702 }, .{ 0.6299, 0.63 } },
+    }) |case| {
+        errdefer std.debug.print("bump at {any}\n", .{case});
+        const u = [4]f64{ 0, case[0][0], case[0][1], 1 };
+        const v = [4]f64{ 0, case[1][0], case[1][1], 1 };
+        const Writer = @import("../testing/brep_writer.zig").Writer;
+        var w = Writer{ .a = a };
+        var rows: [4][]const u8 = undefined;
+        for (u, &rows, 0..) |x, *row, i| {
+            var ids: [4]u64 = undefined;
+            for (v, &ids, 0..) |y, *id, j| id.* = try w.point(.{ x, y, if (i == 1 and j == 1) 0.1 else 0 });
+            row.* = try w.refs(&ids);
+        }
+        const id = try w.put("IFCBSPLINESURFACEWITHKNOTS(1,1,({s},{s},{s},{s}),.UNSPECIFIED.,.F.,.F.,.F.,(2,1,1,2),(2,1,1,2),(0.,{e},{e},1.),(0.,{e},{e},1.),.UNSPECIFIED.)", .{ rows[0], rows[1], rows[2], rows[3], u[1], u[2], v[1], v[2] });
+        var file = try w.parse();
+        defer file.deinit();
+        var work: Work = .{};
+        var ctx = Context{ .alloc = a, .file = &file, .work = &work, .quality = .{ .chord_error = 0.001, .max_angle = 0.5, .max_segments = 4096 } };
+        // Its four sides lie on the flat border of the net.
+        try ctx.verts.appendSlice(a, &.{ .{ 0, 0, 0 }, .{ 1, 0, 0 }, .{ 1, 1, 0 }, .{ 0, 1, 0 } });
+        try append(&ctx, file.byId(id).?, true, &.{&.{ 0, 1, 2, 3 }});
+        var peak: f64 = 0;
+        for (ctx.verts.items) |p| peak = @max(peak, p[2]);
+        try std.testing.expect(peak > 0.099);
+        if (case[0][0] != 0.01) continue;
+        // The reported case: a single triangle, of which no side sees the bump.
+        ctx.verts.shrinkRetainingCapacity(4);
+        ctx.tris.clearRetainingCapacity();
+        try append(&ctx, file.byId(id).?, true, &.{&.{ 0, 1, 3 }});
+        const spline = try Spline.read(&file, a, &work, file.byId(id).?);
+        // Splitting at the knots keeps the four slopes to a few hundred.
+        try std.testing.expect(ctx.tris.items.len < 1000);
+        for (ctx.tris.items) |t| for (0..13) |i| for (0..13 - i) |j| {
+            const weights = V{ ratio(i, 12), ratio(j, 12), 1 - ratio(i + j, 12) };
+            var q: V = @splat(0);
+            for (weights, t) |weight, corner| q = vec.add(q, vec.scale(ctx.verts.items[corner], weight));
+            try std.testing.expect((try spline.locate(q, .{ q[0], q[1] }, 0.00101)).distance <= 0.00101);
+        };
+    }
 }
 
 test "a hole on a surface that wraps in both directions moves in each on its own" {

@@ -598,7 +598,7 @@ test "text exports keep slabs thinner than the binary32 grid at their distance" 
     defer arena.deinit();
     const Writer = host.brep_writer.Writer;
     var w = Writer{ .a = arena.allocator() };
-    _ = try w.farSlabs();
+    _ = try w.farSlabs("1.E-5");
     var file = try w.parse();
     defer file.deinit();
     var report: geom.diagnostics.Report = .{ .mode = .strict };

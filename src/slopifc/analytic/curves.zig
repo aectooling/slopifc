@@ -7,7 +7,7 @@ const File = @import("../parser/ifc_file.zig").IfcFile;
 const E = @import("../parser/entity_instance.zig").EntityInstance;
 const Value = @import("../parser/entity_instance.zig").ArgumentValue;
 const V3 = t.V3;
-pub const Error = error{ OutOfMemory, Malformed, Unsupported, Missing, Cycle, DepthLimit, Ambiguous };
+pub const Error = error{ OutOfMemory, Malformed, Unsupported, Missing, Cycle, DepthLimit, Ambiguous, TooLarge };
 pub const Mat = mapping.Mat4;
 pub fn number(e: E, i: usize) Error!f64 {
     const n = (e.valueAt(i) orelse return error.Malformed).asReal() orelse return error.Malformed;
@@ -159,9 +159,15 @@ pub const Reader = struct {
     /// Radians per parameter of an arc in an indexed curve, if the caller
     /// needs its domain. The schema does not define one.
     indexed_angle: ?f64 = null,
+    /// Lines and arcs that may still be read into memory.
+    pieces: usize = std.math.maxInt(usize),
     path: [32]u64 = undefined,
     pub fn read(self: *Reader, e: E) Error!t.Curve {
         return self.readAt(e, 0);
+    }
+    fn reserve(self: *Reader, count: usize) Error!void {
+        if (count > self.pieces) return error.TooLarge;
+        self.pieces -= count;
     }
     fn readAt(self: *Reader, e: E, depth: usize) Error!t.Curve {
         if (depth == self.path.len) return error.DepthLimit;
@@ -173,6 +179,7 @@ pub const Reader = struct {
         if (e.isType("IFCPOLYLINE")) {
             const refs = e.listAt(0) orelse return error.Malformed;
             if (refs.len < 2) return error.Malformed;
+            try self.reserve(refs.len - 1);
             const pts = try self.a.alloc(V3, refs.len);
             for (refs, pts) |r, *p| p.* = try point(self.file, r.value.asRef() orelse return error.Malformed);
             try out.append(self.a, .{ .type = .polyline, .points = pts });
@@ -231,6 +238,7 @@ pub const Reader = struct {
             const refs = e.listAt(0) orelse return error.Malformed;
             if (refs.len == 0) return error.Malformed;
             for (refs) |r| {
+                try self.reserve(1);
                 const segment = self.file.byId(r.value.asRef() orelse return error.Malformed) orelse return error.Missing;
                 if (!segment.isType("IFCCOMPOSITECURVESEGMENT")) return error.Unsupported;
                 var curve = try self.readAt(try ref(self.file, segment, 2), depth + 1);
@@ -244,20 +252,14 @@ pub const Reader = struct {
             const list = try ref(self.file, e, 0);
             if (!list.isType("IFCCARTESIANPOINTLIST2D") and !list.isType("IFCCARTESIANPOINTLIST3D")) return error.Malformed;
             const rows = list.listAt(0) orelse return error.Malformed;
-            const points = try self.a.alloc(V3, rows.len);
-            for (rows, points) |row, *p| {
-                const values = row.value.asList() orelse return error.Malformed;
-                const dim: usize = if (list.isType("IFCCARTESIANPOINTLIST2D")) 2 else 3;
-                if (values.len != dim) return error.Malformed;
-                p.* = .{ 0, 0, 0 };
-                for (values, 0..) |v, i| {
-                    p[i] = v.value.asReal() orelse return error.Malformed;
-                    if (!std.math.isFinite(p[i])) return error.Malformed;
-                }
-            }
-            if (points.len < 2) return error.Malformed;
+            const dim: usize = if (list.isType("IFCCARTESIANPOINTLIST2D")) 2 else 3;
+            for (rows) |row| _ = try listed(row, dim);
+            if (rows.len < 2) return error.Malformed;
             const segments = e.valueAt(1) orelse return error.Malformed;
             if (segments == .omitted) {
+                try self.reserve(rows.len - 1);
+                const points = try self.a.alloc(V3, rows.len);
+                for (rows, points) |row, *p| p.* = try listed(row, dim);
                 try out.append(self.a, .{ .type = .polyline, .points = points });
                 try spans.append(self.a, @floatFromInt(points.len - 1));
             } else for (segments.asList() orelse return error.Malformed) |v| {
@@ -267,22 +269,25 @@ pub const Reader = struct {
                 };
                 if (wrap.inner.len != 1) return error.Malformed;
                 const indices = wrap.inner[0].value.asList() orelse return error.Malformed;
+                if (indices.len < 2) return error.Malformed;
+                // The list may hold more points than this curve uses.
+                const is_arc = std.ascii.eqlIgnoreCase(wrap.name, "IFCARCINDEX");
+                if (is_arc and indices.len != 3) return error.Malformed;
+                try self.reserve(if (is_arc) 1 else indices.len - 1);
                 const pts = try self.a.alloc(V3, indices.len);
                 for (indices, pts) |index, *p| {
                     const n = switch (index.value) {
                         .integer => |n| n,
                         else => return error.Malformed,
                     };
-                    if (n < 1 or n > points.len) return error.Malformed;
-                    p.* = points[@intCast(n - 1)];
+                    if (n < 1 or n > rows.len) return error.Malformed;
+                    p.* = try listed(rows[@intCast(n - 1)], dim);
                 }
-                if (std.ascii.eqlIgnoreCase(wrap.name, "IFCARCINDEX")) {
-                    if (pts.len != 3) return error.Malformed;
+                if (is_arc) {
                     const arc = try threePointArc(pts[0], pts[1], pts[2]);
                     try out.append(self.a, arc);
                     if (self.indexed_angle) |unit| try spans.append(self.a, arc.sweep / unit);
                 } else if (std.ascii.eqlIgnoreCase(wrap.name, "IFCLINEINDEX")) {
-                    if (pts.len < 2) return error.Malformed;
                     try out.append(self.a, .{ .type = .polyline, .points = pts });
                     try spans.append(self.a, @floatFromInt(pts.len - 1));
                 } else return error.Unsupported;
@@ -346,6 +351,17 @@ pub const Reader = struct {
         return n;
     }
 };
+/// One row of a point list. The missing height of a 2D point is zero.
+fn listed(row: anytype, dim: usize) Error!V3 {
+    const values = row.value.asList() orelse return error.Malformed;
+    if (values.len != dim) return error.Malformed;
+    var p = V3{ 0, 0, 0 };
+    for (values, p[0..dim]) |v, *x| {
+        x.* = v.value.asReal() orelse return error.Malformed;
+        if (!std.math.isFinite(x.*)) return error.Malformed;
+    }
+    return p;
+}
 pub fn threePointArc(a: V3, b: V3, c: V3) Error!t.Segment {
     const u = vec.sub(b, a);
     const v = vec.sub(c, a);

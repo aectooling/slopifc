@@ -102,6 +102,7 @@ const Sampler = struct {
 
     fn emit(self: *Sampler, b: Cubic, depth: usize) Error!void {
         if (self.remaining == 0) return error.GeometryTooLarge;
+        try self.ctx.work.spend(64);
         if (self.flat(b)) {
             self.remaining -= 1;
             try self.ctx.verts.append(self.ctx.alloc, b[3]);
@@ -137,15 +138,17 @@ pub fn sample(ctx: *Context, curve: Entity, start: End, end: End, forward: bool)
 fn general(ctx: *Context, e: Entity) Error![2]V {
     const curve = try nurbs.Curve.read(ctx.file, ctx.alloc, e);
     const q = ctx.quality;
+    const limit = nurbs.Curve.Limit{
+        .turn = if (q) |v| v.max_angle else std.math.pi / 16.0,
+        .sagitta = if (q) |v| v.chord_error orelse return invalid else std.math.inf(f64),
+        .count = @as(usize, if (q) |v| @min(v.max_segments, 65536) else 4096) - 1,
+    };
     var parameters: std.ArrayListUnmanaged(f64) = .empty;
     var spans = curve.basis.spans();
     while (spans.next()) |span| {
-        if (parameters.items.len > 0 or span[0] > curve.basis.domain()[0]) try parameters.append(ctx.alloc, span[0]);
-        try curve.divide(ctx.alloc, ctx.work, &parameters, span[0], span[1], .{
-            .turn = if (q) |v| v.max_angle else std.math.pi / 16.0,
-            .sagitta = if (q) |v| v.chord_error orelse return invalid else std.math.inf(f64),
-            .count = @as(usize, if (q) |v| @min(v.max_segments, 65536) else 4096) - 1,
-        });
+        // A joint between two spans ends a segment too.
+        if (span[0] > curve.basis.domain()[0]) try nurbs.Curve.put(ctx.alloc, &parameters, span[0], limit);
+        try curve.divide(ctx.alloc, ctx.work, &parameters, span[0], span[1], limit);
     }
     for (parameters.items) |u| try ctx.verts.append(ctx.alloc, curve.at(u).point);
     const range = curve.basis.domain();
@@ -321,10 +324,7 @@ const Tube = struct {
     const Side = struct { angle: f64, azimuth: f64 };
     fn parameters(self: Tube, ctx: *Context, edge: []const u32) Error![]Side {
         const samples = try ctx.alloc.alloc(Side, edge.len);
-        const tolerance = @max(1e-7 * @max(1, self.minor), self.minor * 0.001);
-        // Splines that approximate an intersection run off the surface by up
-        // to a few percent of a small radius, as on trimmed cylinders.
-        const loosest = 20 * tolerance;
+        const tolerance = ctx.roundTolerance(edge, self.minor);
         var previous = self.axis.split(ctx.verts.items[edge[0]]).radial;
         var azimuth: f64 = 0;
         for (edge, 0..) |id, i| {
@@ -332,9 +332,10 @@ const Tube = struct {
             const x = p.radius - self.major;
             const y = p.height - self.height;
             const off = @abs(@sqrt(x * x + y * y) - self.minor);
-            if (!(off <= loosest)) return unsupported;
-            if (off > tolerance and !ctx.approximate) return invalid;
-            if (p.radius > tolerance) {
+            // This may also be a surface or a trim that has no reader here.
+            if (!(off <= @max(tolerance, 0.02 * self.minor))) return unsupported;
+            if (off > tolerance) return invalid;
+            if (p.radius > @max(1e-7 * @max(1, self.minor), self.minor * 0.001)) {
                 azimuth += self.axis.turn(previous, p.radial);
                 previous = p.radial;
             } else if (i != edge.len - 1) return unsupported;
@@ -391,6 +392,7 @@ const Tube = struct {
             if (ctx.quality) |q| nu = @max(nu, try q.segments(radius, @abs(span), 2));
             if (nu > remaining) return error.GeometryTooLarge;
             remaining -= nu;
+            try ctx.work.spend(16 * nu);
             const row = try ctx.alloc.alloc(u32, nu - 1);
             for (1..nu) |i| {
                 const angle = from + span * fraction(i, nu);
@@ -455,6 +457,9 @@ fn ruled(ctx: *Context, surface: Entity, edges: [4][]u32) Error!void {
         const diameter = vec.distance(cp[0], cp[cp.len - 1]);
         const tol = if (ctx.quality) |q| q.chord_error orelse return invalid else diameter * (1 - @cos(std.math.pi / 32.0));
         if (!(tol > 0 and std.math.isFinite(tol))) return invalid;
+        // The chords may bow that far, but the samples lie on the surface.
+        const box = ctx.corners(edge);
+        const source = mapping.sourceTolerance(ctx.file, &box, vec.distance(box[0], box[1]));
         var span: usize = 3;
         var start_u = k[3];
         for (edge[1..], 1..) |id, j| {
@@ -478,6 +483,7 @@ fn ruled(ctx: *Context, surface: Entity, edges: [4][]u32) Error!void {
                     diff[i] = vec.sub(p, target);
                 }
                 if (!withinTolerance(diff, tol, 4)) return unsupported;
+                if (hi == end_u and !(vec.length(diff[3]) <= source)) return unsupported;
                 lo = hi;
             }
             start_u = end_u;
@@ -505,6 +511,7 @@ test "advanced curved cubic samples reverse, retain interior knots and respect b
         "#6=IFCBSPLINECURVEWITHKNOTS(3,(#1,#2,#3,#4),.UNSPECIFIED.,.F.,.F.,(4,4),(1.,1.),.UNSPECIFIED.);",
         "#7=IFCCARTESIANPOINT((2.,0.,0.));",
         "#8=IFCBSPLINECURVEWITHKNOTS(3,(#1,#2,#3,#4,#7),.UNSPECIFIED.,.F.,.F.,(4,1,4),(0.,0.5,1.),.UNSPECIFIED.);",
+        "#10=IFCBSPLINECURVEWITHKNOTS(1,(#1,#2,#3,#4,#7),.UNSPECIFIED.,.F.,.F.,(2,1,1,1,2),(0.,1.,2.,3.,4.),.UNSPECIFIED.);",
         // Without clamped ends the curve starts and ends between its controls.
         "#9=IFCBSPLINECURVEWITHKNOTS(3,(#1,#2,#3,#4),.UNSPECIFIED.,.F.,.F.,(1,1,1,1,1,1,1,1),(0.,1.,2.,3.,4.,5.,6.,7.),.UNSPECIFIED.);",
     });
@@ -530,6 +537,14 @@ test "advanced curved cubic samples reverse, retain interior knots and respect b
     ctx.quality = .{ .chord_error = 0.001, .max_angle = 0.1, .max_segments = 3 };
     try std.testing.expectError(error.GeometryTooLarge, sample(&ctx, curve, .init(a), .init(b), true));
     try std.testing.expectEqual(2 * n, ctx.verts.items.len);
+    // Four straight spans of one degree are four segments.
+    const zigzag = file.byId(10).?;
+    try std.testing.expectError(error.GeometryTooLarge, sample(&ctx, zigzag, .init(a), .init(.{ 2, 0, 0 }), true));
+    try std.testing.expectEqual(2 * n, ctx.verts.items.len);
+    ctx.quality.?.max_segments = 4;
+    try sample(&ctx, zigzag, .init(a), .init(.{ 2, 0, 0 }), true);
+    try std.testing.expectEqual(2 * n + 3, ctx.verts.items.len);
+    ctx.verts.shrinkRetainingCapacity(2 * n);
     ctx.quality = null;
     const sixth = 1.0 / 6.0;
     try sample(&ctx, file.byId(9).?, .init(.{ sixth, 1 - sixth, 0 }), .init(.{ 1 - sixth, 1 - sixth, 0 }), true);

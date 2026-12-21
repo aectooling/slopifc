@@ -204,8 +204,9 @@ test "cylinder walls keep a window, in one face or split into adjacent faces" {
 
 /// Half a unit disc of height 1. One corner of the curved wall is stored at
 /// `radius`, as if merged with a vertex of a concentric cylinder. The line at
-/// the opposite corner misses its vertices by `slip`.
-pub fn mergedCorner(w: *Writer, radius: f64, slip: f64) !u64 {
+/// the opposite corner misses its vertices by `slip`. `wall` is the radius of
+/// the surface under the wall, whose edges all have a radius of 1.
+pub fn halfDisc(w: *Writer, radius: f64, slip: f64, wall: f64) !u64 {
     const base = try w.frame(@splat(0), up, ahead);
     const low = [2]V{ .{ radius, 0, 0 }, .{ -1, 0, 0 } };
     const high = [2]V{ .{ 1, 0, 1 }, .{ -1, 0, 1 } };
@@ -223,7 +224,7 @@ pub fn mergedCorner(w: *Writer, radius: f64, slip: f64) !u64 {
         try w.face(try w.plane(up, ahead, @splat(0)), false, &.{&.{ -chords[0], -arcs[0] }}),
         try w.face(try w.plane(up, ahead, up), true, &.{&.{ arcs[1], chords[1] }}),
         try w.face(try w.plane(.{ 0, 1, 0 }, ahead, @splat(0)), false, &.{&.{ chords[0], posts[0], -chords[1], -posts[1] }}),
-        try w.face(try w.put("IFCCYLINDRICALSURFACE(#{d},1.)", .{base}), true, &.{&.{ arcs[0], posts[1], -arcs[1], -posts[0] }}),
+        try w.face(try w.put("IFCCYLINDRICALSURFACE(#{d},{e})", .{ base, wall }), true, &.{&.{ arcs[0], posts[1], -arcs[1], -posts[0] }}),
     });
 }
 
@@ -237,7 +238,7 @@ test "a corner merged with a concentric radius returns to its own faces" {
         defer arena.deinit();
         const a = arena.allocator();
         var w = Writer{ .a = a };
-        const id = try mergedCorner(&w, case[0], case[1]);
+        const id = try halfDisc(&w, case[0], case[1], 1);
         var file = try w.parse();
         defer file.deinit();
         const item = file.byId(id).?;
@@ -250,17 +251,63 @@ test "a corner merged with a concentric radius returns to its own faces" {
     }
 }
 
-test "a revolved arc whose centre lies beyond the axis forms a barrel" {
+/// Neither a cylinder nor a revolved arc may pass for the surface of edges
+/// that it misses by more than the declared precision, however small a part
+/// of its radius that is.
+fn expectPrecision(w: *Writer, item: u64, accepted: bool) !void {
+    const origin = try w.point(@splat(0));
+    _ = try w.put("IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#{d},$)", .{try w.put("IFCAXIS2PLACEMENT3D(#{d},$,$)", .{origin})});
+    var file = try w.parse();
+    defer file.deinit();
+    var work: Work = .{};
+    const solid = brep.collect(&file, w.a, file.byId(item).?, .identity(), fine, &work);
+    if (accepted) {
+        try testing.expect((try solid) != null);
+        return;
+    }
+    try testing.expectError(error.MalformedGeometry, solid);
+    // It remains visible as a repair, which carries a diagnostic.
+    _ = try intersection.recover(&file, w.a, file.byId(item).?, .identity(), fine, &work);
+}
+
+test "round faces hold their edges to the declared precision" {
+    for ([_]struct { f64, bool }{ .{ 5e-6, true }, .{ 4e-4, false }, .{ 5e-4, false } }) |case| {
+        errdefer std.debug.print("surface off by {d}\n", .{case[0]});
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var w = Writer{ .a = arena.allocator() };
+        try expectPrecision(&w, try halfDisc(&w, 1, 0, 1 + case[0]), case[1]);
+        w = Writer{ .a = arena.allocator() };
+        try expectPrecision(&w, (try barrel(&w, 1.5 + case[0]))[0], case[1]);
+    }
+}
+
+test "a shell of curved edges stops without work or after a cancellation" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    var w = Writer{ .a = arena.allocator() };
-    // The arc has radius 1.5 about (-0.5, 0) in the xz plane.
-    const reach = 0.5;
+    const a = arena.allocator();
+    var w = Writer{ .a = a };
+    const id = try obliqueCylinder(&w, 0);
+    var file = try w.parse();
+    defer file.deinit();
+    const token = @import("work.zig").Cancellation.init(1);
+    for ([_]Work{ .{ .remaining = 0 }, .{ .cancellation = &token } }) |spent| {
+        var work = spent;
+        try testing.expectError(error.GeometryTooLarge, brep.collect(&file, a, file.byId(id).?, .identity(), fine, &work));
+    }
+}
+
+const reach = 0.5;
+
+/// A barrel around the z axis. The arc of its staves has a radius of 1.5 about
+/// (-0.5, 0) in the xz plane, and that of the surface under them has `minor`.
+/// Returns the solid and the height of its top.
+fn barrel(w: *Writer, minor: f64) !struct { u64, f64 } {
     const rim = -0.5 + 1.5 * @cos(@as(f64, reach));
     const top = 1.5 * @sin(@as(f64, reach));
     const side = V{ 0, -1, 0 };
     const profile = try w.put("IFCTRIMMEDCURVE(#{d},(IFCPARAMETERVALUE({e})),(IFCPARAMETERVALUE({e})),.T.,.PARAMETER.)", .{
-        try w.put("IFCCIRCLE(#{d},1.5)", .{try w.frame(.{ -0.5, 0, 0 }, side, ahead)}), -reach, reach,
+        try w.put("IFCCIRCLE(#{d},{e})", .{ try w.frame(.{ -0.5, 0, 0 }, side, ahead), minor }), -reach, reach,
     });
     const surface = try w.put("IFCSURFACEOFREVOLUTION(#{d},$,#{d})", .{
         try w.put("IFCARBITRARYOPENPROFILEDEF(.CURVE.,$,#{d})", .{profile}),
@@ -283,6 +330,14 @@ test "a revolved arc whose centre lies beyond the axis forms a barrel" {
         try w.face(surface, true, &.{&.{ rims[0][0], staves[1], -rims[1][0], -staves[0] }}),
         try w.face(surface, true, &.{&.{ rims[0][1], staves[0], -rims[1][1], -staves[1] }}),
     });
+    return .{ item, top };
+}
+
+test "a revolved arc whose centre lies beyond the axis forms a barrel" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var w = Writer{ .a = arena.allocator() };
+    const item, const top = try barrel(&w, 1.5);
     // Integrate pi x^2 dz over the arc.
     const s = @sin(@as(f64, reach));
     const volume = 1.5 * pi * (0.5 * s - 1.5 * (reach + @sin(@as(f64, 2 * reach)) / 2) + 4.5 * (s - s * s * s / 3));

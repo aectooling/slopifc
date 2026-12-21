@@ -150,13 +150,23 @@ fn vertexPoint(file: *const IfcFile, id: u64) mapping.Error!V {
     return mapping.strictCurvePoint(file, vertex.valueAt(0) orelse return invalid) catch invalid;
 }
 
-/// The closed shell with its corners restored, if any had moved, and with trims
-/// that approximate their surfaces.
+/// The closed shell with trims that approximate their surfaces. If corners seem
+/// to have moved, first restore them. Where the restored shell does not close,
+/// it was a surface that missed its edges, and the corners were right.
 pub noinline fn recover(file: *const IfcFile, alloc: A, item: Entity, transform: mapping.Mat4, quality: ?curve_quality.Resolved, work: *Work) mapping.Error!tax.Faceted {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
-    const corrected = try find(file, arena.allocator(), file.refAt(item, 0) orelse return invalid);
-    return (try @import("advanced_brep.zig").collectRepaired(file, alloc, item, transform, quality, work, &corrected)) orelse invalid;
+    const brep = @import("advanced_brep.zig");
+    const corrected = find(file, arena.allocator(), file.refAt(item, 0) orelse return invalid) catch |err| none: {
+        try @import("errors.zig").propagateResource(err);
+        break :none Corrections{};
+    };
+    if (corrected.positions.count() > 0) {
+        if (brep.collectRepaired(file, alloc, item, transform, quality, work, &corrected)) |solid| return solid orelse invalid else |err| {
+            try @import("errors.zig").propagateResource(err);
+        }
+    }
+    return (try brep.collectRepaired(file, alloc, item, transform, quality, work, &.{})) orelse invalid;
 }
 
 test "concentric shells recover a missing radius only with matching arcs and an anchored partner" {

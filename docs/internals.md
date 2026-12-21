@@ -53,13 +53,15 @@ Things that work today, and things that don't, listed by feature area.
   keep their holes. The section follows the tangent and turns with the fixed
   direction or with the normal of a plane, cylinder, linear extrusion or
   B-spline surface. A directrix must lie on that surface within the declared
-  precision, also between its samples. Polyline corners are mitred and closed
+  precision, or coordinate rounding if none is declared. The check samples
+  every directrix segment and closes in on each knot line or profile joint of
+  the surface that it crosses. Polyline corners are mitred and closed
   curves have no caps. Start and end parameters may be plain numbers,
-  `IfcParameterValue` or `IfcLengthMeasure`. The parameters 0 and 1 on an
-  `IfcPolyline` select its first segment. If every such polyline of a file,
-  several of them, has these same two plain parameters, its writer meant the
-  whole of each. They are then drawn whole with an invalid-geometry diagnostic.
-  A corner that also rolls the section is unsupported.
+  `IfcParameterValue` or `IfcLengthMeasure`. An `IfcPolyline` of n points runs
+  from 0 to n - 1, so the parameters 0 and 1 always select its first segment.
+  Some writers mean the whole polyline by them. Their files hold no sign of
+  that, so they too are drawn as they read. A corner that also rolls the
+  section is unsupported.
 - **Terrain**. `IfcTriangulatedIrregularNetwork` takes the
   `IfcTriangulatedFaceSet` path but is never a closed solid. Faces with a
   negative flag close a void or a hole and are not drawn. The flags must be
@@ -71,15 +73,19 @@ Things that work today, and things that don't, listed by feature area.
   linear extrusion of one, or drawn from a subset of surfaces of revolution.
   Cylinder and spline faces with any trims and holes are triangulated in their
   parameter plane and refined to the curve quality, along sides and inside
-  triangles. The curves that bound a face must lie on it within the declared
-  precision. Unsupported faces prevent the entire shell from being exported.
+  triangles. Both are compared with the surface at and between all knot lines
+  that they cross. The curves that bound a curved face must lie on it within
+  the declared precision, or coordinate rounding if none is declared.
+  Unsupported faces prevent the entire shell from being exported.
   Exporters merge vertices that lie within their modelling tolerance, which can
   put a corner on the wrong one of two nearby cylinders. Preparation moves such
   a corner back to the point its own faces share. It also accepts curves that
   only approximate their surface, by up to 2% of a radius. A shell whose faces
   do not close it is drawn as an open surface. All of these keep an
-  invalid-geometry diagnostic. A budget bounds the work that one item may take,
-  and a cancelled preparation stops within an item. A planar shell with rounded
+  invalid-geometry diagnostic. A budget bounds the edge samples, surface
+  evaluations and refinement of one item, and of a swept area solid. Charges to
+  it also poll for cancellation, at the first one and then regularly, so that a
+  cancelled preparation stops within an item. A planar shell with rounded
   line and plane definitions can retain its authored vertices if support
   distances and storage error fit the occurrence precision budget. Display
   preparation can also close a rounded wedge with a collapsed thin end when the

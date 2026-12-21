@@ -5,10 +5,13 @@ const std = @import("std");
 
 pub const Cancellation = std.atomic.Value(u32);
 
+const interval = 1 << 14;
+
 /// One unit is about one control point blended into an evaluation.
 pub const Work = struct {
     remaining: u64 = 1 << 29,
-    unpolled: u64 = 0,
+    /// The first charge polls, so that a cancelled preparation starts nothing.
+    unpolled: u64 = interval,
     cancellation: ?*const Cancellation = null,
 
     /// Charge for work before doing it. A cancelled preparation has no work
@@ -17,7 +20,7 @@ pub const Work = struct {
         if (units > self.remaining) return error.GeometryTooLarge;
         self.remaining -= units;
         self.unpolled += units;
-        if (self.unpolled < 1 << 14) return;
+        if (self.unpolled < interval) return;
         self.unpolled = 0;
         if (self.cancellation) |token| if (token.load(.acquire) != 0) return error.GeometryTooLarge;
     }
@@ -29,6 +32,10 @@ test "work runs out and stops soon after a cancellation" {
     try std.testing.expectError(error.GeometryTooLarge, small.spend(1));
     var token = Cancellation.init(1);
     var work = Work{ .cancellation = &token };
+    try std.testing.expectError(error.GeometryTooLarge, work.spend(1));
+    token.store(0, .release);
+    try work.spend(1);
+    token.store(1, .release);
     var spent: usize = 0;
     while (spent < 1 << 20) : (spent += 100) work.spend(100) catch break;
     try std.testing.expect(spent < 1 << 15);

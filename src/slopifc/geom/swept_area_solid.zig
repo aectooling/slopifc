@@ -19,7 +19,6 @@ const pure_mesh = @import("pure_mesh.zig");
 const Spline = @import("trimmed_surface.zig").Spline;
 const tax = @import("taxonomy.zig");
 const units = @import("../units.zig");
-const diagnostics = @import("diagnostics.zig");
 const Work = @import("work.zig").Work;
 const vec = @import("vec.zig");
 const Quality = @import("curve_quality.zig").Resolved;
@@ -150,9 +149,10 @@ const Path = struct {
             }
         } else {
             const angle = units.resolvePlaneAngle(self.file).factor() orelse return invalid;
-            var reader = curves.Reader{ .file = self.file, .a = self.a, .angle_scale = angle, .indexed_angle = angle };
+            var reader = curves.Reader{ .file = self.file, .a = self.a, .angle_scale = angle, .indexed_angle = angle, .pieces = max_stations - self.pieces.items.len };
             const curve = reader.read(e) catch |err| return switch (err) {
                 error.OutOfMemory => error.OutOfMemory,
+                error.TooLarge => error.GeometryTooLarge,
                 error.Unsupported => unsupported,
                 else => invalid,
             };
@@ -216,15 +216,20 @@ const Path = struct {
     }
 };
 
-/// The direction that the section's x axis follows, and how far the directrix
-/// point that it belongs to lies from the reference surface.
-const Direction = struct { along: V, off: f64 };
+/// The direction that the section's x axis follows, how far the directrix
+/// point that it belongs to lies from the reference surface, and where on that
+/// surface it is.
+const Direction = struct { along: V, off: f64, place: Place = .{} };
+
+/// Surface parameters, with the model length of one unit of each. A surface
+/// without edges between its parts leaves them at zero.
+const Place = struct { uv: P = .{ 0, 0 }, unit: P = .{ 0, 0 } };
 
 const Reference = union(enum) {
     fixed: V,
     plane: struct { origin: V, normal: V },
     cylinder: struct { origin: V, axis: V, radius: f64 },
-    extrusion: struct { path: Path, direction: V, frame: mapping.Mat4, inverse: mapping.Mat4 },
+    extrusion: struct { path: Path, closed: bool, direction: V, frame: mapping.Mat4, inverse: mapping.Mat4 },
     spline: Spline,
 
     fn read(file: *const File, a: A, work: *Work, item: Entity) Error!Reference {
@@ -249,8 +254,12 @@ const Reference = union(enum) {
             const depth = (surface.valueAt(3) orelse return invalid).asReal() orelse return invalid;
             if (!(depth > 0 and std.math.isFinite(depth))) return invalid;
             const frame = try placement(file, surface, 1);
+            const path = try Path.read(file, a, work, file.refAt(profile, 2) orelse return invalid);
+            const pieces = path.pieces.items;
+            const ends = [2]V{ pieces[0].at(0).point, pieces[pieces.len - 1].at(1).point };
             return .{ .extrusion = .{
-                .path = try Path.read(file, a, work, file.refAt(profile, 2) orelse return invalid),
+                .path = path,
+                .closed = vec.distance(ends[0], ends[1]) <= curves.lengthTolerance(&ends, 1),
                 .direction = mapping.strictPlacementDirection(file, surface, 2, 3, @splat(0)) orelse return invalid,
                 .frame = frame,
                 .inverse = frame.invertOrthonormal(),
@@ -259,7 +268,9 @@ const Reference = union(enum) {
         return .{ .spline = try Spline.read(file, a, work, surface) };
     }
 
-    fn at(self: Reference, point: V) Error!Direction {
+    /// The nearest point of the surface. `near` may name a place close to it,
+    /// which is taken if that is within the tolerance.
+    fn at(self: Reference, point: V, near: ?Place, tolerance: f64) Error!Direction {
         switch (self) {
             .fixed => |direction| return .{ .along = direction, .off = 0 },
             .plane => |p| return .{ .along = p.normal, .off = @abs(vec.dot(vec.sub(point, p.origin), p.normal)) },
@@ -271,32 +282,88 @@ const Reference = union(enum) {
             .extrusion => |s| {
                 // The nearest ruling, seen along the extrusion.
                 const p = s.inverse.transformPoint(point);
-                const steps = 32;
-                try s.path.work.spend(@as(u64, s.path.pieces.items.len + 5) * steps * 32);
-                var best: struct { piece: Piece, t: f64, distance: f64 } = .{ .piece = undefined, .t = 0, .distance = std.math.inf(f64) };
-                for (s.path.pieces.items) |piece| for (0..steps + 1) |k| {
-                    const t = @as(f64, @floatFromInt(k)) / steps;
-                    const distance = across(piece, t, p, s.direction);
-                    if (distance < best.distance) best = .{ .piece = piece, .t = t, .distance = distance };
-                };
-                if (!std.math.isFinite(best.distance)) return invalid;
-                var lo = @max(0, best.t - 1.0 / @as(f64, steps));
-                var hi = @min(1, best.t + 1.0 / @as(f64, steps));
-                for (0..80) |_| {
-                    const left = lo + (hi - lo) * 0.382;
-                    const right = lo + (hi - lo) * 0.618;
-                    if (across(best.piece, left, p, s.direction) < across(best.piece, right, p, s.direction)) hi = right else lo = left;
+                var best: struct { index: usize, t: f64, distance: f64 } = .{ .index = 0, .t = 0, .distance = std.math.inf(f64) };
+                for (s.path.pieces.items, 0..) |piece, index| {
+                    const steps: usize = if (piece.shape == .line) 1 else 32;
+                    try s.path.work.spend(32 * steps);
+                    for (0..steps + 1) |k| {
+                        const t = if (piece.shape == .line) foot(piece, p, s.direction) else @as(f64, @floatFromInt(k)) / 32;
+                        const distance = across(piece, t, p, s.direction);
+                        if (distance < best.distance) best = .{ .index = index, .t = t, .distance = distance };
+                    }
                 }
-                const t = (lo + hi) / 2;
-                return .{ .along = s.frame.transformVec(vec.cross(best.piece.at(t).tangent, s.direction)), .off = @min(best.distance, across(best.piece, t, p, s.direction)) };
+                if (!std.math.isFinite(best.distance)) return invalid;
+                const piece = s.path.pieces.items[best.index];
+                if (piece.shape != .line) {
+                    try s.path.work.spend(160 * 32);
+                    var lo = @max(0, best.t - 1.0 / 32.0);
+                    var hi = @min(1, best.t + 1.0 / 32.0);
+                    for (0..80) |_| {
+                        const left = lo + (hi - lo) * 0.382;
+                        const right = lo + (hi - lo) * 0.618;
+                        if (across(piece, left, p, s.direction) < across(piece, right, p, s.direction)) hi = right else lo = left;
+                    }
+                    best.t = (lo + hi) / 2;
+                    best.distance = @min(best.distance, across(piece, best.t, p, s.direction));
+                }
+                const tangent = piece.at(best.t).tangent;
+                return .{
+                    .along = s.frame.transformVec(vec.cross(tangent, s.direction)),
+                    .off = best.distance,
+                    .place = .{ .uv = .{ @as(f64, @floatFromInt(best.index)) + best.t, 0 }, .unit = .{ vec.length(tangent), 0 } },
+                };
             },
             .spline => |s| {
-                const hit = try s.locate(point, null, 0);
+                const hit = try s.locate(point, if (near) |place| place.uv else null, tolerance);
                 if (!std.math.isFinite(hit.distance)) return invalid;
                 const sample = s.at(hit.uv);
-                return .{ .along = vec.cross(sample.du, sample.dv), .off = hit.distance };
+                return .{
+                    .along = vec.cross(sample.du, sample.dv),
+                    .off = hit.distance,
+                    .place = .{ .uv = hit.uv, .unit = .{ vec.length(sample.du), vec.length(sample.dv) } },
+                };
             },
         }
+    }
+
+    /// Does an edge between two smooth parts of the surface lie between two
+    /// places, further than the tolerance from either?
+    fn divides(self: Reference, a: Place, b: Place, tolerance: f64) bool {
+        for (0..2) |k| {
+            var other = b.uv[k];
+            switch (self) {
+                .fixed, .plane, .cylinder => return false,
+                .extrusion => |s| if (s.closed) {
+                    const n: f64 = @floatFromInt(s.path.pieces.items.len);
+                    other += n * @round((a.uv[k] - other) / n);
+                },
+                .spline => |s| if (s.closed[k]) {
+                    const period = s.limits[k][1] - s.limits[k][0];
+                    other += period * @round((a.uv[k] - other) / period);
+                },
+            }
+            const rising = a.uv[k] < other;
+            const from = if (rising) a.uv[k] + tolerance / a.unit[k] else other + tolerance / b.unit[k];
+            const to = if (rising) other - tolerance / b.unit[k] else a.uv[k] - tolerance / a.unit[k];
+            if (!(from < to)) continue;
+            switch (self) {
+                .extrusion => if (@floor(from) + 1 < to) return true,
+                .spline => |s| {
+                    var knots = s.between(k, from, to);
+                    if (knots.next() != null) return true;
+                },
+                else => unreachable,
+            }
+        }
+        return false;
+    }
+
+    /// Where a straight piece passes nearest to p, seen along the direction.
+    fn foot(piece: Piece, p: V, direction: V) f64 {
+        const s = piece.at(0);
+        const run = vec.cross(s.tangent, direction);
+        const square = vec.dot(run, run);
+        return if (square > 0) std.math.clamp(vec.dot(vec.cross(vec.sub(p, s.point), direction), run) / square, 0, 1) else 0;
     }
 
     fn across(piece: Piece, t: f64, p: V, direction: V) f64 {
@@ -401,13 +468,11 @@ const Section = struct {
 };
 
 /// The caller owns the scratch arena.
-pub noinline fn build(file: *const File, a: A, item: Entity, quality: ?Quality, work: *Work, issues: ?*diagnostics.Issues) !tax.Faceted {
+pub noinline fn build(file: *const File, a: A, item: Entity, quality: ?Quality, work: *Work) !tax.Faceted {
     const directrix = file.refAt(item, 2) orelse return invalid;
     var path = try Path.read(file, a, work, directrix);
     var range = [2]f64{ 0, @floatFromInt(path.pieces.items.len) };
-    if (normalizedRails(file, item)) {
-        diagnostics.noteDetail(issues, .invalid_geometry, .invalid_attribute, item.id);
-    } else for (&range, 3..) |*bound, i| {
+    for (&range, 3..) |*bound, i| {
         const value = item.valueAt(i) orelse return invalid;
         if (value != .omitted) bound.* = try path.locate(value);
     }
@@ -451,42 +516,6 @@ pub noinline fn build(file: *const File, a: A, item: Entity, quality: ?Quality, 
     return .{ .verts = verts, .tris = tris.items, .verts_are_welded = true };
 }
 
-/// IFC counts the segments of a polyline: its parameter runs from 0 to n - 1,
-/// so 0 to 1 is the first segment. Some writers mean the whole rail by it. A
-/// single such solid is valid and stays as it reads. The writer gives itself
-/// away only if every polyline rail of the file has these same parameters,
-/// over several rails whose further points no solid would ever use.
-fn normalizedRails(file: *const File, item: Entity) bool {
-    if (!(unitRail(file, item) orelse return false)) return false;
-    var first: ?u64 = null;
-    var several = false;
-    var remaining: usize = 256;
-    for ([_][]const u8{ "IFCSURFACECURVESWEPTAREASOLID", "IFCFIXEDREFERENCESWEPTAREASOLID" }) |name| {
-        var solids = file.byType(name);
-        while (solids.next()) |solid| {
-            if (remaining == 0) return several;
-            remaining -= 1;
-            if (!(unitRail(file, solid) orelse continue)) return false;
-            const rail = solid.refIdAt(2).?;
-            if (first == null) first = rail;
-            if (first.? != rail) several = true;
-        }
-    }
-    return several;
-}
-
-/// Does the solid sweep a polyline of several segments with the plain
-/// parameters 0 and 1? Null for any other rail.
-fn unitRail(file: *const File, solid: Entity) ?bool {
-    const rail = file.refAt(solid, 2) orelse return null;
-    if (!rail.isType("IFCPOLYLINE") or (rail.listAt(0) orelse return null).len < 3) return null;
-    for (3..5, [_]f64{ 0, 1 }) |i, want| {
-        const value = solid.valueAt(i) orelse return null;
-        if (value == .typed_wrapper or value.asReal() != want) return false;
-    }
-    return true;
-}
-
 /// Extend the section along both tangents of a station to its bisector plane.
 fn outline(station: Station, section: Section, out: []V) Error!void {
     const normal = unit(vec.add(station.in.z, station.out.z)) orelse return invalid;
@@ -524,10 +553,30 @@ const Loft = struct {
         // A corner of a polygonal reference surface has no normal of its own.
         // Take it just inside each of the two pieces that meet there.
         const inside = if (piece.shape == .line) std.math.clamp(t, 1e-3, 1 - 1e-3) else t;
+        return Frame.init(piece.at(t).tangent, (try self.touch(piece, inside, null)).along);
+    }
+
+    /// The reference at a point of the directrix, which must lie on it.
+    fn touch(self: *Loft, piece: Piece, t: f64, near: ?Place) Error!Direction {
         try self.work.spend(32);
-        const direction = try self.reference.at(piece.at(inside).point);
-        if (!(direction.off <= self.tolerance)) return invalid;
-        return Frame.init(piece.at(t).tangent, direction.along);
+        const direction = try self.reference.at(piece.at(t).point, near, self.tolerance);
+        return if (direction.off <= self.tolerance) direction else invalid;
+    }
+
+    /// Check that a piece of the directrix lies on the reference surface. That
+    /// surface may leave the directrix and come back within any one of its
+    /// parts, so close in on every edge that the directrix crosses. Within a
+    /// part it is a polynomial, of a degree that 16 steps outnumber.
+    fn verify(self: *Loft, piece: Piece, lo: f64, a: Place, hi: f64, b: Place, depth: usize) Error!void {
+        if (depth >= 4) {
+            if (vec.distance(piece.at(lo).point, piece.at(hi).point) <= self.tolerance) return;
+            if (!self.reference.divides(a, b, self.tolerance)) return;
+        }
+        if (depth == 48) return invalid;
+        const mid = (lo + hi) / 2;
+        const m = (try self.touch(piece, mid, a)).place;
+        try self.verify(piece, lo, a, mid, m, depth + 1);
+        try self.verify(piece, mid, m, hi, b, depth + 1);
     }
 
     fn follow(self: *Loft, path: Path) Error!void {
@@ -548,6 +597,10 @@ const Loft = struct {
         self.roll = 2 * chord / self.reach;
         var parameters: std.ArrayListUnmanaged(f64) = .empty;
         for (pieces, 0..) |piece, i| {
+            if (self.reference != .fixed) {
+                const from = (try self.touch(piece, 0, null)).place;
+                try self.verify(piece, 0, from, 1, (try self.touch(piece, 1, from)).place, 0);
+            }
             var in = try self.frame(piece, 0);
             if (i == 0) {
                 try self.stations.append(self.a, .{ .point = start, .in = in, .out = in });
@@ -556,7 +609,10 @@ const Loft = struct {
                 if (vec.distance(joint.point, piece.at(0).point) > gap) return invalid;
                 joint.out = in;
             }
-            self.count = @min(max_stations, self.stations.items.len + segments);
+            // The spans of one spline share the segments of a single curve.
+            const continued = i > 0 and piece.shape == .spline and pieces[i - 1].shape == .spline and
+                piece.shape.spline.curve.net.ptr == pieces[i - 1].shape.spline.curve.net.ptr;
+            if (!continued) self.count = @min(max_stations, self.stations.items.len + segments);
             // First follow the directrix, then the turning of the section.
             parameters.clearRetainingCapacity();
             switch (piece.shape) {
@@ -570,6 +626,7 @@ const Loft = struct {
                     const turning = angle * (major / @min(radii[0], radii[1]));
                     if (!std.math.isFinite(turning)) return error.GeometryTooLarge;
                     const count = try mapping.qualitySampleCount(self.quality, major + self.reach, turning, 2);
+                    if (count > self.count - self.stations.items.len) return error.GeometryTooLarge;
                     for (1..count) |k| try parameters.append(self.a, @as(f64, @floatFromInt(k)) / @as(f64, @floatFromInt(count)));
                 },
                 .spline => |spline| {
@@ -604,9 +661,8 @@ const Loft = struct {
     }
 
     /// Add stations until the section turns little between two of them, as a
-    /// rail can roll it without bending, and check the surface between them. A
-    /// reference that the tangent passes through flips the section over there,
-    /// at any distance.
+    /// surface can roll it along a straight rail. A reference that the tangent
+    /// passes through flips the section over there, at any distance.
     fn twist(self: *Loft, piece: Piece, lo: f64, a: Frame, hi: f64, b: Frame, depth: usize) Error!void {
         const mid = (lo + hi) / 2;
         const m = try self.frame(piece, mid);
@@ -745,6 +801,36 @@ const test_solids = @import("../testing/step_fixture.zig").document("IFC4", &.{
     "#151=IFCSURFACECURVESWEPTAREASOLID(#30,#13," ++ quarter ++ "#92);",
     "#152=IFCSURFACECURVESWEPTAREASOLID(#30,#13,#94,$,$,#81);",
     "#153=IFCSURFACECURVESWEPTAREASOLID(#30,#13," ++ quarter ++ "#95);",
+    // A straight rail on a bilinear surface that is level at both ends and in
+    // the middle, but rises to 0.1 at x = 0.25. The same bump 1e-4 wide, and as
+    // an extruded polyline.
+    "#200=IFCCARTESIANPOINT((0.,-1.,0.));#201=IFCCARTESIANPOINT((0.,1.,0.));",
+    "#202=IFCCARTESIANPOINT((0.2,-1.,0.));#203=IFCCARTESIANPOINT((0.2,1.,0.));",
+    "#204=IFCCARTESIANPOINT((0.25,-1.,0.1));#205=IFCCARTESIANPOINT((0.25,1.,0.1));",
+    "#206=IFCCARTESIANPOINT((0.3,-1.,0.));#207=IFCCARTESIANPOINT((0.3,1.,0.));",
+    "#208=IFCCARTESIANPOINT((1.,-1.,0.));#209=IFCCARTESIANPOINT((1.,1.,0.));",
+    "#210=IFCBSPLINESURFACEWITHKNOTS(1,1,((#200,#201),(#202,#203),(#204,#205),(#206,#207),(#208,#209)),.UNSPECIFIED.,.F.,.F.,.F.,(2,1,1,1,2),(2,2),(0.,0.2,0.25,0.3,1.),(0.,1.),.UNSPECIFIED.);",
+    "#211=IFCCARTESIANPOINT((0.24995,-1.,0.));#212=IFCCARTESIANPOINT((0.24995,1.,0.));",
+    "#213=IFCCARTESIANPOINT((0.25005,-1.,0.));#214=IFCCARTESIANPOINT((0.25005,1.,0.));",
+    "#215=IFCBSPLINESURFACEWITHKNOTS(1,1,((#200,#201),(#211,#212),(#204,#205),(#213,#214),(#208,#209)),.UNSPECIFIED.,.F.,.F.,.F.,(2,1,1,1,2),(2,2),(0.,0.24995,0.25,0.25005,1.),(0.,1.),.UNSPECIFIED.);",
+    "#216=IFCPOLYLINE((#200,#202,#204,#206,#208));",
+    "#217=IFCARBITRARYOPENPROFILEDEF(.CURVE.,$,#216);",
+    "#218=IFCSURFACEOFLINEAREXTRUSION(#217,#13,#79,2.);",
+    "#219=IFCPOLYLINE((#200,#211,#204,#213,#208));",
+    "#220=IFCARBITRARYOPENPROFILEDEF(.CURVE.,$,#219);",
+    "#221=IFCSURFACEOFLINEAREXTRUSION(#220,#13,#79,2.);",
+    "#154=IFCSURFACECURVESWEPTAREASOLID(#30,#13,#89,$,$,#210);",
+    "#155=IFCSURFACECURVESWEPTAREASOLID(#30,#13,#89,$,$,#215);",
+    "#156=IFCSURFACECURVESWEPTAREASOLID(#30,#13,#89,$,$,#218);",
+    "#157=IFCSURFACECURVESWEPTAREASOLID(#30,#13,#89,$,$,#221);",
+    // Along the crest itself, where the surface parts join, the rail lies on
+    // all of them.
+    "#222=IFCPOLYLINE((#204,#205));",
+    "#135=IFCSURFACECURVESWEPTAREASOLID(#30,#13,#222,$,$,#210);",
+    "#136=IFCSURFACECURVESWEPTAREASOLID(#30,#13,#222,$,$,#218);",
+    // Four straight spans of one spline.
+    "#223=IFCBSPLINECURVEWITHKNOTS(1,(#50,#63,#64,#54,#56),.UNSPECIFIED.,.F.,.F.,(2,1,1,1,2),(0.,1.,2.,3.,4.),.UNSPECIFIED.);",
+    "#161=IFCFIXEDREFERENCESWEPTAREASOLID(#30,#13,#223,$,$,#11);",
     // An ellipse so flat that no sample count can follow it.
     "#96=IFCELLIPSE(#51,3.,1.E-30);",
     "#160=IFCFIXEDREFERENCESWEPTAREASOLID(#30,#13,#96,$,$,#11);",
@@ -763,6 +849,8 @@ test "swept areas follow every directrix, trim and reference with a closed secti
     const pi: f64 = std.math.pi;
     const span = 1 + std.math.asinh(@as(f64, 1)) / std.math.sqrt2;
     const half = @sqrt(@as(f64, 2));
+    // The section stands on the normal of either slope, (2, 0, 1) or (-2, 0, 1).
+    const crest = [2]f64{ 0.25 / @sqrt(@as(f64, 5)), 0.2 / @sqrt(@as(f64, 5)) };
     const roll = @sqrt(@as(f64, 0.0125));
     const Case = struct { u64, f64, V, V };
     for ([_]Case{
@@ -780,6 +868,8 @@ test "swept areas follow every directrix, trim and reference with a closed secti
         // The first segment alone.
         .{ 110, area * 2, .{ 0, -0.05, -0.1 }, .{ 2, 0.05, 0.1 } },
         .{ 121, area * 2, .{ 0, -0.05, -0.1 }, .{ 2, 0.05, 0.1 } },
+        .{ 135, area * 2, .{ 0.25 - crest[0], -1, 0.1 - crest[1] }, .{ 0.25 + crest[0], 1, 0.1 + crest[1] } },
+        .{ 136, area * 2, .{ 0.25 - crest[0], -1, 0.1 - crest[1] }, .{ 0.25 + crest[0], 1, 0.1 + crest[1] } },
         .{ 111, area * 2.5, .{ 1, -0.05, -0.1 }, .{ 2.05, 1.5, 0.1 } },
         .{ 112, area * 10, .{ -0.05, -0.05, -0.1 }, .{ 2.05, 3.05, 0.1 } },
         .{ 113, area * (3 + pi), .{ 0, -3, -0.1 }, .{ 2.05, 2.05, 0.1 } },
@@ -798,72 +888,34 @@ test "swept areas follow every directrix, trim and reference with a closed secti
         .{ 134, area, .{ 0, -0.15 / half, -roll }, .{ 1, 0.15 / half, roll } },
     }) |case| {
         errdefer std.debug.print("solid #{d}\n", .{case[0]});
-        var issues: diagnostics.Issues = .{};
         // A twisted section needs as many stations as its chord error is small.
         var quality = fine;
         if (case[0] == 134) quality.chord_error = 1e-4;
-        const solid = try build(&file, a, file.byId(case[0]).?, quality, &work, &issues);
-        try testing.expectEqual(0, issues.bits);
+        const solid = try build(&file, a, file.byId(case[0]).?, quality, &work);
         try closed_mesh.expect(a, solid, case[1], case[2], case[3], 3e-5);
     }
     // Two mitred runs of four sides and two caps; four runs without caps.
-    try testing.expectEqual(20, (try build(&file, a, file.byId(109).?, null, &work, null)).tris.len);
-    try testing.expectEqual(32, (try build(&file, a, file.byId(112).?, null, &work, null)).tris.len);
-    for ([_]u64{ 140, 141, 142, 143, 146, 147, 148, 150, 151, 152, 153 }) |id| for ([_]?Quality{ null, fine }) |quality| {
+    try testing.expectEqual(20, (try build(&file, a, file.byId(109).?, null, &work)).tris.len);
+    try testing.expectEqual(32, (try build(&file, a, file.byId(112).?, null, &work)).tris.len);
+    for ([_]u64{ 140, 141, 142, 143, 146, 147, 148, 150, 151, 152, 153, 154, 155, 156, 157 }) |id| for ([_]?Quality{ null, fine }) |quality| {
         errdefer std.debug.print("solid #{d}\n", .{id});
-        try testing.expectError(invalid, build(&file, a, file.byId(id).?, quality, &work, null));
+        try testing.expectError(invalid, build(&file, a, file.byId(id).?, quality, &work));
     };
     // A corner that also rolls the section, and a surface without a reader.
-    for ([_]u64{ 144, 145 }) |id| try testing.expectError(unsupported, build(&file, a, file.byId(id).?, null, &work, null));
+    for ([_]u64{ 144, 145 }) |id| try testing.expectError(unsupported, build(&file, a, file.byId(id).?, null, &work));
     // The segment limit, impossible counts and the work allowance.
     var coarse = fine;
     coarse.max_segments = 8;
-    try testing.expectError(error.GeometryTooLarge, build(&file, a, file.byId(115).?, coarse, &work, null));
-    try testing.expectError(error.GeometryTooLarge, build(&file, a, file.byId(160).?, fine, &work, null));
-    try testing.expectError(invalid, build(&file, a, file.byId(160).?, null, &work, null));
+    try testing.expectError(error.GeometryTooLarge, build(&file, a, file.byId(115).?, coarse, &work));
+    try testing.expectError(error.GeometryTooLarge, build(&file, a, file.byId(160).?, fine, &work));
+    try testing.expectError(invalid, build(&file, a, file.byId(160).?, null, &work));
+    coarse.max_segments = 3;
+    try testing.expectError(error.GeometryTooLarge, build(&file, a, file.byId(161).?, coarse, &work));
+    coarse.max_segments = 4;
+    _ = try build(&file, a, file.byId(161).?, coarse, &work);
     var little = Work{ .remaining = 1000 };
-    try testing.expectError(error.GeometryTooLarge, build(&file, a, file.byId(133).?, fine, &little, null));
+    try testing.expectError(error.GeometryTooLarge, build(&file, a, file.byId(133).?, fine, &little));
     const token = @import("work.zig").Cancellation.init(1);
     var cancelled = Work{ .cancellation = &token };
-    try testing.expectError(error.GeometryTooLarge, build(&file, a, file.byId(133).?, fine, &cancelled, null));
-}
-
-test "polyline rails count segments unless a whole file normalizes them" {
-    const records = [_][]const u8{
-        "#1=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.2,0.1);",
-        "#2=IFCCARTESIANPOINT((0.,0.,0.));",
-        "#3=IFCCARTESIANPOINT((2.,0.,0.));",
-        "#4=IFCCARTESIANPOINT((2.,3.,0.));",
-        "#5=IFCDIRECTION((0.,0.,1.));",
-        "#6=IFCPOLYLINE((#2,#3,#4));",
-        "#7=IFCPOLYLINE((#4,#3,#2));",
-        "#8=IFCPOLYLINE((#2,#3));",
-        "#10=IFCFIXEDREFERENCESWEPTAREASOLID(#1,$,#6,0.,1.,#5);",
-        "#11=IFCFIXEDREFERENCESWEPTAREASOLID(#1,$,#8,0.,1.,#5);",
-    };
-    const second = "#12=IFCFIXEDREFERENCESWEPTAREASOLID(#1,$,#7,0.,1.,#5);";
-    // Another solid on the first rail, and one that uses its second segment.
-    const same = "#13=IFCFIXEDREFERENCESWEPTAREASOLID(#1,$,#6,0.,1.,#5);";
-    const beyond = "#13=IFCFIXEDREFERENCESWEPTAREASOLID(#1,$,#6,1.,2.,#5);";
-    const typed = "#13=IFCFIXEDREFERENCESWEPTAREASOLID(#1,$,#6,IFCPARAMETERVALUE(0.),IFCPARAMETERVALUE(1.),#5);";
-    const document = @import("../testing/step_fixture.zig").document;
-    inline for (.{
-        .{ &records, 2.0 },
-        .{ &(records ++ [_][]const u8{same}), 2.0 },
-        .{ &(records ++ [_][]const u8{second}), 5.0 },
-        .{ &(records ++ [_][]const u8{ second, beyond }), 2.0 },
-        .{ &(records ++ [_][]const u8{ second, typed }), 2.0 },
-    }) |case| {
-        var file = try @import("../parser/parser.zig").parseBytes(testing.allocator, document("IFC4", case[0]), "rails.ifc");
-        defer file.deinit();
-        var arena = std.heap.ArenaAllocator.init(testing.allocator);
-        defer arena.deinit();
-        const a = arena.allocator();
-        const whole = case[1] == 5.0;
-        var work: Work = .{};
-        var issues: diagnostics.Issues = .{};
-        const solid = try build(&file, a, file.byId(10).?, null, &work, &issues);
-        try closed_mesh.expect(a, solid, 0.02 * case[1], .{ 0, -0.05, -0.1 }, if (whole) .{ 2.05, 3, 0.1 } else .{ 2, 0.05, 0.1 }, 1e-9);
-        try testing.expectEqual(whole, issues.has(.invalid_geometry));
-    }
+    try testing.expectError(error.GeometryTooLarge, build(&file, a, file.byId(133).?, fine, &cancelled));
 }

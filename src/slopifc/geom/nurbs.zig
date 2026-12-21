@@ -218,7 +218,8 @@ pub const Curve = struct {
         }
     }
 
-    fn put(alloc: A, out: *std.ArrayListUnmanaged(f64), u: f64, limit: Limit) Error!void {
+    /// Append one parameter within the count of the limit.
+    pub fn put(alloc: A, out: *std.ArrayListUnmanaged(f64), u: f64, limit: Limit) Error!void {
         if (out.items.len >= limit.count) return error.GeometryTooLarge;
         try out.append(alloc, u);
     }

@@ -4202,7 +4202,7 @@ fn mapBodyItemMeshWithBooleans(
         const built = if (sectioned)
             @import("sectioned_solid.zig").build(file, scratch, item, local_quality)
         else
-            swept_area_solid.build(file, scratch, item, local_quality, &work, issues);
+            swept_area_solid.build(file, scratch, item, local_quality, &work);
         const solid = built catch |err| {
             try errors.propagateResource(err);
             if (err == error.UnsupportedEntity) {
@@ -5277,7 +5277,7 @@ fn walkElementGroupedCore(
             // placement validation. General valid frames keep their old route.
             if (mapped_source != null and @import("source_frame.zig").product(file, inst) == null) mapped_source = null;
         }
-        const anchorable = precision_faceted and measurements != null and !bake_product_placement and !want_analytic;
+        const anchorable = ordinary_faceted and ordinary_context_valid and measurements != null and !bake_product_placement and !want_analytic;
         const openings_host = if (subtract_voids) host else null;
         var mapped: ?Mesh = (if (mapped_source) |selected| reference: {
             if (!mappedSourceOrder(file, selected.path, body_items, body_ordinal) or !item_transform.isIdentity())
@@ -5586,6 +5586,7 @@ fn walkElementGroupedCore(
                         remaining.m[7] = bi.transform.m[7];
                         remaining.m[11] = bi.transform.m[11];
                     }
+                    if (anchor) |at| remaining = translationBy(at);
                     const world = mapping_mod.Mat4.mul(placement, remaining);
                     render_check: {
                         const rendering: Error!void = if (measured_extrude)
@@ -6033,35 +6034,38 @@ test "slabs thinner than the binary32 grid at their distance are built about an 
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const Writer = @import("../testing/brep_writer.zig").Writer;
-    var w = Writer{ .a = arena.allocator() };
-    const products = try w.farSlabs();
-    var file = try w.parse();
-    defer file.deinit();
-    var context = try PreparationContext.init(a, &file);
-    defer context.deinit();
-    for ([_]?diagnostics.Mode{ null, .strict, .best_effort }) |mode| for (products, 0..) |product, i| {
-        errdefer std.debug.print("slab {d} {any}\n", .{ i, mode });
-        var report = diagnostics.Report{ .mode = mode orelse .strict };
-        var measurements = absolute.Groups{ .allocator = a };
-        defer measurements.values.deinit(a);
-        const groups = (try walkElementGroupedImpl(&context, &file, a, a, file.byId(product).?, .{ .diagnostics = if (mode == null) null else &report }, false, false, null, null, &measurements)).?;
-        defer {
-            for (groups) |*group| group.mesh.deinit();
-            a.free(groups);
-        }
-        try std.testing.expectEqual(1, groups.len);
-        if (mode != null) try std.testing.expectEqual(1, report.counts.products[@backingInt(diagnostics.Outcome.complete)]);
-        const group = groups[0];
-        try std.testing.expectApproxEqRel(@as(f64, 0.001), signedVolume(group.mesh), 1e-4);
-        const world = mapping_mod.Mat4.mul(group.placement_transform, group.map_transform);
-        var lo: [3]f64 = @splat(std.math.inf(f64));
-        for (0..group.mesh.nv) |k| for (&lo, world.transformPoint(.{ group.mesh.verts[3 * k], group.mesh.verts[3 * k + 1], group.mesh.verts[3 * k + 2] })) |*x, y| {
-            x.* = @min(x.*, y);
+    // A context need not declare its precision.
+    for ([_][]const u8{ "1.E-5", "$" }) |precision| {
+        var w = Writer{ .a = arena.allocator() };
+        const products = try w.farSlabs(precision);
+        var file = try w.parse();
+        defer file.deinit();
+        var context = try PreparationContext.init(a, &file);
+        defer context.deinit();
+        for ([_]?diagnostics.Mode{ null, .strict, .best_effort }) |mode| for (products, 0..) |product, i| {
+            errdefer std.debug.print("slab {d} {any} {s}\n", .{ i, mode, precision });
+            var report = diagnostics.Report{ .mode = mode orelse .strict };
+            var measurements = absolute.Groups{ .allocator = a };
+            defer measurements.values.deinit(a);
+            const groups = (try walkElementGroupedImpl(&context, &file, a, a, file.byId(product).?, .{ .diagnostics = if (mode == null) null else &report }, false, false, null, null, &measurements)).?;
+            defer {
+                for (groups) |*group| group.mesh.deinit();
+                a.free(groups);
+            }
+            try std.testing.expectEqual(1, groups.len);
+            if (mode != null) try std.testing.expectEqual(1, report.counts.products[@backingInt(diagnostics.Outcome.complete)]);
+            const group = groups[0];
+            try std.testing.expectApproxEqRel(@as(f64, 0.001), signedVolume(group.mesh), 1e-4);
+            const world = mapping_mod.Mat4.mul(group.placement_transform, group.map_transform);
+            var lo: [3]f64 = @splat(std.math.inf(f64));
+            for (0..group.mesh.nv) |k| for (&lo, world.transformPoint(.{ group.mesh.verts[3 * k], group.mesh.verts[3 * k + 1], group.mesh.verts[3 * k + 2] })) |*x, y| {
+                x.* = @min(x.*, y);
+            };
+            const o = Writer.far_corner;
+            const corner = if (i % 2 == 0) o else [3]f64{ -o[1] - 0.5, o[0], o[2] };
+            try std.testing.expect(vec.distance(lo, corner) < 1e-6);
         };
-        const o = Writer.far_corner;
-        const corner = if (i % 2 == 0) o else [3]f64{ -o[1] - 0.5, o[0], o[2] };
-        try std.testing.expect(vec.distance(lo, corner) < 1e-6);
-    };
+    }
 }
 
 test "a face set that collapses to one binary32 point is built about an anchor" {
@@ -6096,17 +6100,19 @@ test "swept areas are complete, open shells and every repaired brep stay partial
     const shapes = @import("advanced_brep_test.zig");
     const Writer = @import("../testing/brep_writer.zig").Writer;
     // Half a unit disc. One corner is stored on its cylinder, or 0.5 mm or
-    // 20 mm off it. An occurrence may enlarge the defect with the solid.
-    for ([_]f64{ 1, 0.9995, 0.98 }) |radius| for ([_]f64{ 1, 100 }) |scale| {
-        errdefer std.debug.print("radius {d} scale {d}\n", .{ radius, scale });
+    // 20 mm off it, or the whole cylinder is 0.4 mm too large for its edges.
+    // An occurrence may enlarge the defect with the solid.
+    for ([_][2]f64{ .{ 1, 1 }, .{ 0.9995, 1 }, .{ 0.98, 1 }, .{ 1, 1.0004 } }) |case| for ([_]f64{ 1, 100 }) |scale| {
+        const radius, const wall = case;
+        errdefer std.debug.print("radius {d} wall {d} scale {d}\n", .{ radius, wall, scale });
         var w = Writer{ .a = arena.allocator() };
-        var item = try shapes.mergedCorner(&w, radius, 0);
+        var item = try shapes.halfDisc(&w, radius, 0, wall);
         if (scale != 1) {
             const origin = try w.point(@splat(0));
             const map = try w.put("IFCREPRESENTATIONMAP(#{d},#{d})", .{ try w.put("IFCAXIS2PLACEMENT3D(#{d},$,$)", .{origin}), try w.put("IFCSHAPEREPRESENTATION($,'Body',$,(#{d}))", .{item}) });
             item = try w.put("IFCMAPPEDITEM(#{d},#{d})", .{ map, try w.put("IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#{d},{e},$)", .{ origin, scale }) });
         }
-        try expectProductOutcome(&w, item, radius == 1, std.math.pi / 2.0 * scale * scale * scale);
+        try expectProductOutcome(&w, item, radius == 1 and wall == 1, std.math.pi / 2.0 * scale * scale * scale);
     };
     var w = Writer{ .a = arena.allocator() };
     const corners = [3][3]f64{ .{ 0, 0, 0 }, .{ 1, 0, 0 }, .{ 0, 1, 0 } };
