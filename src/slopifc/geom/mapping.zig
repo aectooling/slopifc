@@ -582,12 +582,33 @@ fn iShapeLoop2D(file: *const IfcFile, alloc: std.mem.Allocator, prof: EntityInst
     return out;
 }
 
+const closure_tolerance = 1e-7;
+
+/// Authoring errors in a boundary that its reader can still trace. The reader
+/// keeps the first of each kind, in curve order, while it reads the points.
+const Boundary = struct {
+    /// Largest gap that still counts as the same point.
+    tolerance: f64 = closure_tolerance,
+    /// A gap that the reader bridges with a straight line.
+    open: bool = false,
+    /// A point that is not two-dimensional, or segments that break the schema.
+    invalid: ?ProfileDefect = null,
+
+    fn join(self: *Boundary, distance: f64) void {
+        if (!(distance <= self.tolerance)) self.open = true;
+    }
+
+    fn reject(self: *Boundary, detail: diagnostics.Detail, id: u64) void {
+        if (self.invalid == null) self.invalid = .{ .detail = detail, .id = id };
+    }
+};
+
 /// Closed curve -> loop without the repeated end point. Gaps are bridged by a
-/// straight line and, when the caller asks, reported through `open`.
-fn closedCurveLoop2D(file: *const IfcFile, alloc: std.mem.Allocator, curve: EntityInstance, issues: ?*diagnostics.Issues, quality: ?curve_quality.Resolved, open: ?*bool) Error!?[]V2 {
+/// straight line. A caller that passes `boundary` learns what was wrong.
+fn closedCurveLoop2D(file: *const IfcFile, alloc: std.mem.Allocator, curve: EntityInstance, issues: ?*diagnostics.Issues, quality: ?curve_quality.Resolved, boundary: ?*Boundary) Error!?[]V2 {
     var out: std.ArrayListUnmanaged(V2) = .empty;
     defer out.deinit(alloc);
-    collectCurveLoop2D(file, alloc, curve, &out, issues, quality, open) catch |err| switch (err) {
+    collectCurveLoop2D(file, alloc, curve, &out, issues, quality, boundary) catch |err| switch (err) {
         error.OutOfMemory, error.GeometryTooLarge, error.MalformedGeometry => return err,
         error.UnsupportedEntity => {
             diagnostics.noteDetail(issues, .unsupported_item, .unsupported_curve, curve.id);
@@ -599,57 +620,30 @@ fn closedCurveLoop2D(file: *const IfcFile, alloc: std.mem.Allocator, curve: Enti
         return null;
     }
     // Drop a trailing duplicate of the first point (closed loop).
-    if (vec.distance2(out.items[0], out.items[out.items.len - 1]) < 1e-7) {
-        _ = out.pop();
-    } else if (open) |gap| gap.* = true;
+    const gap = vec.distance2(out.items[0], out.items[out.items.len - 1]);
+    if (boundary) |b| b.join(gap);
+    if (gap < closure_tolerance) _ = out.pop();
     if (!threeDistinctProfilePoints(out.items)) diagnostics.noteDetail(issues, .invalid_geometry, .too_few_points, curve.id);
     if (out.items.len < 3) return null;
     return try out.toOwnedSlice(alloc);
 }
 
-fn collectCurveLoop2D(file: *const IfcFile, alloc: std.mem.Allocator, curve: EntityInstance, out: *std.ArrayListUnmanaged(V2), issues: ?*diagnostics.Issues, quality: ?curve_quality.Resolved, open: ?*bool) Error!void {
+fn collectCurveLoop2D(file: *const IfcFile, alloc: std.mem.Allocator, curve: EntityInstance, out: *std.ArrayListUnmanaged(V2), issues: ?*diagnostics.Issues, quality: ?curve_quality.Resolved, boundary: ?*Boundary) Error!void {
     if (curve.isType("IFCCOMPOSITECURVE")) {
-        try compositeCurveLoop2D(file, alloc, curve, out, issues, quality, open);
+        try compositeCurveLoop2D(file, alloc, curve, out, issues, quality, boundary);
     } else if (curve.isType("IFCPOLYLINE")) {
-        try polylinePoints2D(file, alloc, curve, out, issues);
+        try polylinePoints2D(file, alloc, curve, out, issues, boundary);
     } else if (curve.isType("IFCINDEXEDPOLYCURVE")) {
-        try indexedPolyCurvePoints2D(file, alloc, curve, out, issues, quality);
+        try indexedPolyCurvePoints2D(file, alloc, curve, out, issues, quality, boundary);
     } else {
         return error.UnsupportedEntity;
     }
 }
 
-/// Require a closed chain of connected segments with at least one arc.
-fn indexedArcs(curve: EntityInstance) bool {
-    if (!curve.isType("IFCINDEXEDPOLYCURVE")) return false;
-    var first: ?usize = null;
-    var last: ?usize = null;
-    var has_arc = false;
-    for (curve.listAt(1) orelse return false) |segment| {
-        const parsed = indexedPolyCurveSegment(segment) orelse return false;
-        if (parsed.idxs.len < 2 or (parsed.kind == .arc and parsed.idxs.len != 3)) return false;
-        const start = positiveStepIndex(parsed.idxs[0]) orelse return false;
-        if (last != null and last.? != start) return false;
-        if (first == null) first = start;
-        last = positiveStepIndex(parsed.idxs[parsed.idxs.len - 1]) orelse return false;
-        has_arc = has_arc or parsed.kind == .arc;
-    }
-    return has_arc and first == last;
-}
-
-pub fn hasIndexedProfileArcs(file: *const IfcFile, solid: EntityInstance) bool {
-    const profile = file.refAt(solid, 0) orelse return false;
-    if (!profile.isType("IFCARBITRARYPROFILEDEFWITHVOIDS")) return false;
-    if (indexedArcs(file.refAt(profile, 2) orelse return false)) return true;
-    for (profile.listAt(3) orelse return false) |ref| {
-        if (indexedArcs(file.byId(ref.value.asRef() orelse continue) orelse continue)) return true;
-    }
-    return false;
-}
-
 /// Indexed polycurve -> ordered 2D points.
-fn indexedPolyCurvePoints2D(file: *const IfcFile, alloc: std.mem.Allocator, ipc: EntityInstance, out: *std.ArrayListUnmanaged(V2), issues: ?*diagnostics.Issues, quality: ?curve_quality.Resolved) Error!void {
+fn indexedPolyCurvePoints2D(file: *const IfcFile, alloc: std.mem.Allocator, ipc: EntityInstance, out: *std.ArrayListUnmanaged(V2), issues: ?*diagnostics.Issues, quality: ?curve_quality.Resolved, boundary: ?*Boundary) Error!void {
     const cpl = file.refAt(ipc, 0) orelse return error.MalformedGeometry; // Points
+    if (boundary) |b| if (!cpl.isType("IFCCARTESIANPOINTLIST2D")) b.reject(.invalid_point, ipc.id);
     const coord_list = cpl.listAt(0) orelse return error.MalformedGeometry;
     var pool: std.ArrayListUnmanaged(V2) = .empty;
     defer pool.deinit(alloc);
@@ -661,6 +655,7 @@ fn indexedPolyCurvePoints2D(file: *const IfcFile, alloc: std.mem.Allocator, ipc:
                 continue;
             },
         };
+        if (boundary) |b| if (coords.len != 2) b.reject(.invalid_point, ipc.id);
         if (coords.len < 2) {
             diagnostics.noteDetail(issues, .dropped_profile, .invalid_point, ipc.id);
             continue;
@@ -681,6 +676,15 @@ fn indexedPolyCurvePoints2D(file: *const IfcFile, alloc: std.mem.Allocator, ipc:
     }
 
     if (ipc.listAt(1)) |segs| {
+        const start = out.items.len;
+        const ends = consecutiveSegments(segs);
+        // The points below merge or are sampled. A boundary is judged by the
+        // authored points at its ends.
+        defer if (boundary != null and ends != null and out.items.len > start) {
+            if (indexedPoint(pool.items, ends.?[0])) |p| out.items[start] = p;
+            if (indexedPoint(pool.items, ends.?[1])) |p| out.items[out.items.len - 1] = p;
+        };
+        if (boundary) |b| if (ends == null) b.reject(.invalid_index, ipc.id);
         for (segs) |seg| {
             const seg_info = indexedPolyCurveSegment(seg) orelse {
                 diagnostics.noteDetail(issues, .dropped_profile, .unsupported_curve, ipc.id);
@@ -695,6 +699,7 @@ fn indexedPolyCurvePoints2D(file: *const IfcFile, alloc: std.mem.Allocator, ipc:
             }
         }
     } else {
+        if (boundary) |b| if (ipc.valueAt(1)) |value| if (value != .omitted) b.reject(.invalid_index, ipc.id);
         // No segments -> polyline through every point in pool order.
         for (pool.items) |p| try out.append(alloc, p);
     }
@@ -722,6 +727,32 @@ fn indexedPolyCurveSegment(seg: entity_mod.Argument) ?IndexedPolyCurveSegment {
         },
         else => null,
     };
+}
+
+/// IfcIndexedPolyCurve.Consecutive, with the sizes its segment types state: a
+/// line has two or more indices, an arc has three, and each segment starts at
+/// the index where the one before it ended. Returns the first and last index,
+/// or null when the segments break these rules.
+fn consecutiveSegments(segs: []const entity_mod.Argument) ?[2]entity_mod.Argument {
+    if (segs.len == 0) return null;
+    var ends: [2]entity_mod.Argument = undefined;
+    for (segs, 0..) |seg, i| {
+        const wrapper = switch (seg.value) {
+            .typed_wrapper => |w| w,
+            else => return null,
+        };
+        if (wrapper.inner.len != 1) return null;
+        const idxs = wrapper.inner[0].value.asList() orelse return null;
+        if (std.ascii.eqlIgnoreCase(wrapper.name, "IFCLINEINDEX")) {
+            if (idxs.len < 2) return null;
+        } else if (!std.ascii.eqlIgnoreCase(wrapper.name, "IFCARCINDEX") or idxs.len != 3) return null;
+        for (idxs) |index| if (positiveStepIndex(index) == null) return null;
+        if (i == 0) {
+            ends[0] = idxs[0];
+        } else if (positiveStepIndex(idxs[0]).? != positiveStepIndex(ends[1]).?) return null;
+        ends[1] = idxs[idxs.len - 1];
+    }
+    return ends;
 }
 
 fn indexedPoint(pool: []const V2, idx_arg: entity_mod.Argument) ?V2 {
@@ -810,7 +841,7 @@ pub fn normalizeAnglePositive(a: f64) f64 {
 }
 
 /// Composite curve segments concatenated; SameSense reverses; junctions deduped.
-fn compositeCurveLoop2D(file: *const IfcFile, alloc: std.mem.Allocator, cc: EntityInstance, out: *std.ArrayListUnmanaged(V2), issues: ?*diagnostics.Issues, quality: ?curve_quality.Resolved, open: ?*bool) Error!void {
+fn compositeCurveLoop2D(file: *const IfcFile, alloc: std.mem.Allocator, cc: EntityInstance, out: *std.ArrayListUnmanaged(V2), issues: ?*diagnostics.Issues, quality: ?curve_quality.Resolved, boundary: ?*Boundary) Error!void {
     if (cc.args.len < 1) return error.MalformedGeometry;
     const segs = switch (cc.args[0].value) {
         .list => |l| l,
@@ -837,7 +868,7 @@ fn compositeCurveLoop2D(file: *const IfcFile, alloc: std.mem.Allocator, cc: Enti
 
         var tmp: std.ArrayListUnmanaged(V2) = .empty;
         defer tmp.deinit(alloc);
-        curveForwardPoints2D(file, alloc, curve, &tmp, issues, quality) catch |err| switch (err) {
+        curveForwardPoints2D(file, alloc, curve, &tmp, issues, quality, boundary) catch |err| switch (err) {
             error.OutOfMemory, error.GeometryTooLarge, error.MalformedGeometry => return err,
             else => {
                 diagnostics.noteDetail(issues, .dropped_profile, .unsupported_curve, curve.id);
@@ -853,30 +884,49 @@ fn compositeCurveLoop2D(file: *const IfcFile, alloc: std.mem.Allocator, cc: Enti
         for (tmp.items, 0..) |p, j| {
             // Skip a leading point that duplicates the previous segment's end.
             if (j == 0 and out.items.len > 0) {
-                if (vec.distance2(p, out.items[out.items.len - 1]) < 1e-7) continue;
-                if (open) |gap| gap.* = true;
+                const gap = vec.distance2(p, out.items[out.items.len - 1]);
+                if (boundary) |b| b.join(gap);
+                if (gap < closure_tolerance) continue;
             }
             try out.append(alloc, p);
         }
     }
 }
 
-fn curveForwardPoints2D(file: *const IfcFile, alloc: std.mem.Allocator, curve: EntityInstance, out: *std.ArrayListUnmanaged(V2), issues: ?*diagnostics.Issues, quality: ?curve_quality.Resolved) Error!void {
+fn curveForwardPoints2D(file: *const IfcFile, alloc: std.mem.Allocator, curve: EntityInstance, out: *std.ArrayListUnmanaged(V2), issues: ?*diagnostics.Issues, quality: ?curve_quality.Resolved, boundary: ?*Boundary) Error!void {
     if (curve.isType("IFCPOLYLINE")) {
-        try polylinePoints2D(file, alloc, curve, out, issues);
+        try polylinePoints2D(file, alloc, curve, out, issues, boundary);
     } else if (curve.isType("IFCTRIMMEDCURVE")) {
         const basis = file.refAt(curve, 0) orelse return error.MalformedGeometry;
         if (basis.isType("IFCLINE")) {
             const ends = try trimmedLine2D(file, alloc, curve, basis);
             try out.appendSlice(alloc, &ends);
         } else if (basis.isType("IFCCIRCLE") or basis.isType("IFCELLIPSE")) {
+            if (boundary) |b| if (!planarConic(file, curve, basis)) b.reject(.invalid_point, curve.id);
             try arcForwardPoints2D(file, alloc, curve, out, issues, quality);
         } else return error.UnsupportedEntity;
     } else if (curve.isType("IFCINDEXEDPOLYCURVE")) {
-        try indexedPolyCurvePoints2D(file, alloc, curve, out, issues, quality);
+        try indexedPolyCurvePoints2D(file, alloc, curve, out, issues, quality, boundary);
     } else {
         return error.UnsupportedEntity;
     }
+}
+
+fn planarPoint(file: *const IfcFile, id: u64) bool {
+    if (file.cartesianPointAt(id)) |point| return point.n == 2;
+    const point = file.byId(id) orelse return false;
+    return point.isType("IFCCARTESIANPOINT") and (point.listAt(0) orelse return false).len == 2;
+}
+
+/// Whether the centre and each authored trim point have two coordinates.
+/// `trimmedLine2D` makes the same demand of a line.
+fn planarConic(file: *const IfcFile, curve: EntityInstance, conic: EntityInstance) bool {
+    const position = file.refAt(conic, 0) orelse return false;
+    if (!position.isType("IFCAXIS2PLACEMENT2D") or !planarPoint(file, position.refIdAt(0) orelse return false)) return false;
+    for (1..3) |i| for (curve.listAt(i) orelse return false) |arg| {
+        if (arg.value.asRef()) |id| if (!planarPoint(file, id)) return false;
+    };
+    return true;
 }
 
 // A line parameter multiplies the full IfcVector, independent of angle units.
@@ -913,7 +963,7 @@ fn trimmedLine2D(file: *const IfcFile, alloc: std.mem.Allocator, curve: EntityIn
     return result;
 }
 
-fn polylinePoints2D(file: *const IfcFile, alloc: std.mem.Allocator, pl: EntityInstance, out: *std.ArrayListUnmanaged(V2), issues: ?*diagnostics.Issues) Error!void {
+fn polylinePoints2D(file: *const IfcFile, alloc: std.mem.Allocator, pl: EntityInstance, out: *std.ArrayListUnmanaged(V2), issues: ?*diagnostics.Issues, boundary: ?*Boundary) Error!void {
     if (pl.args.len < 1) return error.MalformedGeometry;
     const pts = switch (pl.args[0].value) {
         .list => |l| l,
@@ -931,6 +981,7 @@ fn polylinePoints2D(file: *const IfcFile, alloc: std.mem.Allocator, pl: EntityIn
             diagnostics.noteDetail(issues, .dropped_profile, .missing_reference, id);
             continue;
         };
+        if (boundary) |b| if (!planarPoint(file, id)) b.reject(.invalid_point, pl.id);
         const p = point2(file, p_inst) orelse {
             diagnostics.noteDetail(issues, .dropped_profile, .invalid_point, p_inst.id);
             continue;
@@ -1146,12 +1197,12 @@ pub fn mapHalfSpaceBoundary(file: *const IfcFile, alloc: std.mem.Allocator, inst
     const frame = strictAxisPlacementTransform(file, position.id) orelse return error.MalformedGeometry;
     var curve_issues: diagnostics.Issues = .{};
     defer if (issues) |observed| observed.merge(curve_issues);
-    var open = false;
-    const points = (try closedCurveLoop2D(file, alloc, curve, &curve_issues, quality, &open)) orelse
+    var boundary: Boundary = .{};
+    const points = (try closedCurveLoop2D(file, alloc, curve, &curve_issues, quality, &boundary)) orelse
         return if (curve_issues.has(.unsupported_item)) error.UnsupportedEntity else error.MalformedGeometry;
     errdefer alloc.free(points);
     if (curve_issues.incomplete()) return error.MalformedGeometry;
-    if (open) diagnostics.noteDetail(&curve_issues, .invalid_geometry, .invalid_composite_closure, curve.id);
+    if (boundary.open) diagnostics.noteDetail(&curve_issues, .invalid_geometry, .invalid_composite_closure, curve.id);
     return .{ .points = points, .frame = frame };
 }
 
@@ -2571,18 +2622,103 @@ pub fn noteFailedProfile(file: *const IfcFile, item: EntityInstance, transform: 
             return;
         }
     }
+    const defect = inspectProfile(file, item, transform, outer, holes);
+    observed.addDetail(.profile_void_fallback, defect.detail, defect.id);
+}
+
+pub const ProfileDefect = struct { detail: diagnostics.Detail, id: u64 };
+
+/// Classify an extrusion's rings and name the curve that is at fault.
+fn inspectProfile(file: *const IfcFile, item: EntityInstance, transform: *const Mat4, outer: []const V3, holes: []const []const V3) ProfileDefect {
     var budget: failure_classifier.Budget = .{};
     const result = failure_classifier.configuration(outer, holes, failureTolerances(&.{ .file = file, .transform = transform }), &budget);
     const profile_id = item.refIdAt(0) orelse item.id;
     var id = profile_id;
-    if (file.byId(profile_id)) |profile| if (profile.isType("IFCARBITRARYPROFILEDEFWITHVOIDS")) {
+    if (file.byId(profile_id)) |profile| if (profile.isType("IFCARBITRARYPROFILEDEFWITHVOIDS") or profile.isType("IFCARBITRARYCLOSEDPROFILEDEF")) {
         if (result.ring == 0) {
             id = profile.refIdAt(2) orelse profile_id;
         } else if (profile.listAt(3)) |inner| {
             if (result.ring <= inner.len) id = inner[result.ring - 1].value.asRef() orelse profile_id;
         }
     };
-    observed.addDetail(.profile_void_fallback, result.detail, id);
+    return .{ .detail = result.detail, .id = id };
+}
+
+/// First authored ring defect in an extrusion, or in the extrusions along a
+/// chain of Boolean results.
+fn authoredProfileDefect(file: *const IfcFile, alloc: std.mem.Allocator, root: EntityInstance, quality: ?curve_quality.Resolved) error{ OutOfMemory, GeometryTooLarge }!?ProfileDefect {
+    var item = root;
+    for (0..64) |_| {
+        if (!item.isType("IFCBOOLEANRESULT") and !item.isType("IFCBOOLEANCLIPPINGRESULT")) break;
+        if (file.refAt(item, 2)) |cutter| if (try extrusionDefect(file, alloc, cutter, quality)) |defect| return defect;
+        item = file.refAt(item, 1) orelse return null;
+    }
+    return extrusionDefect(file, alloc, item, quality);
+}
+
+fn extrusionDefect(file: *const IfcFile, alloc: std.mem.Allocator, item: EntityInstance, quality: ?curve_quality.Resolved) error{ OutOfMemory, GeometryTooLarge }!?ProfileDefect {
+    if (!item.isType("IFCEXTRUDEDAREASOLID")) return null;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var outer: []const V3 = undefined;
+    var holes: []const []const V3 = &.{};
+    const voided = mapExtrudedWithVoidsWithQuality(file, a, item, null, quality) catch |err| {
+        try @import("errors.zig").propagateResource(err);
+        return null;
+    };
+    if (voided) |rings| {
+        outer = rings.outer_loop;
+        holes = rings.inner_loops;
+    } else {
+        const node = (mapExtrudedAreaSolidWithQuality(file, a, item, null, quality) catch |err| {
+            try @import("errors.zig").propagateResource(err);
+            return null;
+        }) orelse return null;
+        if (node != .extrude) return null;
+        outer = node.extrude.base_loop;
+    }
+    const defect = inspectProfile(file, item, &Mat4.identity(), outer, holes);
+    return if (diagnostics.origin(.invalid_geometry, defect.detail) == .model) defect else null;
+}
+
+/// An authoring error in a voided extrusion that the ring reader would bridge
+/// or ignore: a profile that is not an area, a depth that is not positive, or
+/// a boundary that is open, not two-dimensional or indexed out of sequence.
+/// Points closer than `precision` count as one, up to the reader's own limit.
+/// A missing profile, depth or curve is not judged here, because the reader
+/// reports it.
+pub fn voidedExtrusionDefect(file: *const IfcFile, alloc: std.mem.Allocator, item: EntityInstance, precision: ?f64, quality: ?curve_quality.Resolved) error{ OutOfMemory, GeometryTooLarge }!?ProfileDefect {
+    const profile = file.refAt(item, 0) orelse return null;
+    if (!sameType(profile.enumAt(0) orelse "", ".AREA.")) return .{ .detail = .invalid_attribute, .id = profile.id };
+    if (!((realArg(item, 3) orelse return null) > 0)) return .{ .detail = .invalid_dimension, .id = item.id };
+    if (!profile.isType("IFCARBITRARYPROFILEDEFWITHVOIDS")) return null;
+    const holes = profile.listAt(3) orelse return null;
+    for (0..holes.len + 1) |i| {
+        const id = (if (i == 0) profile.refIdAt(2) else holes[i - 1].value.asRef()) orelse continue;
+        const curve = file.byId(id) orelse continue;
+        var boundary: Boundary = .{ .tolerance = @min(closure_tolerance, precision orelse closure_tolerance) };
+        const loop = closedCurveLoop2D(file, alloc, curve, null, quality, &boundary) catch |err| failed: {
+            try @import("errors.zig").propagateResource(err);
+            break :failed null;
+        };
+        if (loop) |points| alloc.free(points);
+        if (boundary.invalid) |defect| return defect;
+        if (boundary.open) return .{ .detail = .invalid_composite_closure, .id = id };
+    }
+    return null;
+}
+
+/// Explain an item that produced no geometry. A cause already recorded for one
+/// of its parts stays the cause. Otherwise an authored ring defect is. `sound`
+/// is what the caller's stage means for a source without either.
+pub fn noteRejectedItem(file: *const IfcFile, alloc: std.mem.Allocator, item: EntityInstance, sound: diagnostics.Detail, issues: *diagnostics.Issues, quality: ?curve_quality.Resolved) error{ OutOfMemory, GeometryTooLarge }!void {
+    for (issues.cause_details[0..issues.cause_count], issues.cause_ids[0..issues.cause_count]) |detail, id| {
+        if (detail == .unspecified or !diagnostics.catalogued(.invalid_geometry, detail)) continue;
+        return issues.addDetail(.invalid_geometry, detail, id);
+    }
+    if (try authoredProfileDefect(file, alloc, item, quality)) |defect| return issues.addDetail(.invalid_geometry, defect.detail, defect.id);
+    issues.addDetail(.invalid_geometry, sound, item.id);
 }
 
 /// Ear-clip a planar polygon (not a fan — concave picture-frame rings need it).

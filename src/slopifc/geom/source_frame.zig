@@ -280,10 +280,11 @@ fn scaleBounds(file: *const IfcFile, unit: Entity) ?I {
 }
 
 /// Require a single project with an explicit, unambiguous length assignment.
-/// The legacy resolver alone can silently default to metres.
+/// Both resolvers read an absent assignment as metres. An authenticated source
+/// may not rest on that default, so the project has to state its unit.
 pub fn explicitLengthScale(file: *const IfcFile, actual_scale: f64) ?I {
     if (!std.math.isFinite(actual_scale) or actual_scale <= 0 or
-        (units.resolveAssignedLength(file) orelse return null) != actual_scale or
+        (units.resolveLengthStrict(file) orelse return null) != actual_scale or
         units.resolveLength(file).scale_to_metres != actual_scale) return null;
     var projects = file.byType("IFCPROJECT");
     const project = projects.next() orelse return null;
