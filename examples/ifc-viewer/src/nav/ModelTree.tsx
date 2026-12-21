@@ -390,29 +390,43 @@ export default function ModelTab() {
   const { grouping, query, expanded, limits } = treeStore()
   const deferredQuery = useDeferredValue(query)
   // Keep a selection-invariant list of model identities so clicking in 3D never
-  // rebuilds tree segments or material palettes.
+  // rebuilds tree segments or material palettes, while still noticing in-place
+  // rooms/unavailableIDs/datumRevision mutations on the same LoadedIfc object.
   const structuralModelsRef = useRef<readonly ViewerModel[]>([])
+  const structuralMetaRef = useRef<readonly {
+    unavailableIDs: ViewerModel['model']['unavailableIDs']
+    rooms: ViewerModel['model']['rooms']
+    datumRevision: number | undefined
+  }[]>([])
   const structuralModels = structuralModelsRef.current.length === models.length
     && models.every((entry, i) => {
       const prev = structuralModelsRef.current[i]
+      const prevMeta = structuralMetaRef.current[i]
       return prev !== undefined
+        && prevMeta !== undefined
         && prev.id === entry.id
         && prev.model === entry.model
         && prev.sceneVersion === entry.sceneVersion
-        && prev.model.unavailableIDs === entry.model.unavailableIDs
-        && prev.model.rooms === entry.model.rooms
+        && prevMeta.unavailableIDs === entry.model.unavailableIDs
+        && prevMeta.rooms === entry.model.rooms
+        && prevMeta.datumRevision === entry.model.datumRevision
     })
     ? structuralModelsRef.current
     : models
   structuralModelsRef.current = structuralModels
+  structuralMetaRef.current = structuralModels.map(entry => ({
+    unavailableIDs: entry.model.unavailableIDs,
+    rooms: entry.model.rooms,
+    datumRevision: entry.model.datumRevision,
+  }))
   const modelsById = useMemo(() => new Map(models.map(entry => [entry.id, entry])), [models])
   const modelIds = useMemo(() => structuralModels.map(entry => entry.id), [structuralModels])
   // Entity counts and room names change with each edit, without a new scene.
-  const revisions = structuralModels.map(entry => documents[entry.id]?.revision ?? 0).join()
+  const revisions = structuralModels.map(entry => `${documents[entry.id]?.revision ?? 0}:${entry.model.datumRevision ?? 0}`).join()
   const trees = useMemo(() => {
     const next = new Map<string, ModelTree>()
     for (const entry of structuralModels) {
-      const key = [entry.model, entry.sceneVersion, entry.model.unavailableIDs, entry.model.rooms, grouping, revisions]
+      const key = [entry.model, entry.sceneVersion, entry.model.unavailableIDs, entry.model.rooms, entry.model.datumRevision, grouping, revisions]
       let byGrouping = cachedTreesByModel.get(entry.model)
       if (!byGrouping) cachedTreesByModel.set(entry.model, byGrouping = new Map())
       const cached = byGrouping.get(grouping)
@@ -671,8 +685,10 @@ export default function ModelTab() {
       </span>
       <label className="find"><Search {...SMALL_ICON} />
         <input ref={findRef} aria-label="Find element" placeholder="Find" value={query} onChange={event => setQuery(event.target.value)} onKeyDown={event => {
-          const leaf = findFirstLeafRow(segmentList, modelsById, true)
-          if (event.key === 'Enter' && leaf) { event.preventDefault(); choose(leaf.entry, leaf.id, true) }
+          if (event.key === 'Enter' && query === deferredQuery) {
+            const leaf = findFirstLeafRow(segmentList, modelsById, true)
+            if (leaf) { event.preventDefault(); choose(leaf.entry, leaf.id, true) }
+          }
           if (event.key === 'ArrowDown' && totalRows) { event.preventDefault(); moveFocus(0) }
           if (event.key === 'Escape' && query) { event.preventDefault(); event.stopPropagation(); setQuery('') }
         }} />

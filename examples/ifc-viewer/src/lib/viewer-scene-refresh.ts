@@ -21,7 +21,7 @@ const idsInScene = (scene: Pick<LoadedIfc, 'instances' | 'levels' | 'grids' | 'r
 export function createViewerSceneRefresh(model: LoadedIfc, isLive: () => boolean, notify: (removed?: ReadonlySet<number>) => void) {
   const { session } = model
   const base = model.sceneRenderData
-  if (!base) return undefined
+  if (!base || (base.instances.count > 0 && (base.vertexChunks.length === 0 || base.indexChunks.length === 0))) return undefined
   model.sceneStatus ??= { kind: 'current', revision: BigInt(model.revision ?? 0) }
   let disposed = false
   const pendingDisposals = new Set<() => void>()

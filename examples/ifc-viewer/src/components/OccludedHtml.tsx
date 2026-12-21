@@ -227,8 +227,10 @@ export function OccludedHtml({
         if (queryRefs.current.some(query => query !== null)) {
           pollAttemptsRef.current++
           if (pollAttemptsRef.current >= MAX_QUERY_POLL_ATTEMPTS) {
-            // Abandon unresolved idle queries rather than leaking WebGLQuery objects and polling forever.
+            // Abandon unresolved idle queries rather than leaking WebGLQuery objects and polling forever,
+            // and re-arm so the next interaction / invalidation retries cleanly.
             abandonQuery()
+            dirtyRef.current = true
             return
           }
           if (pollAttemptsRef.current === 1) context.flush()

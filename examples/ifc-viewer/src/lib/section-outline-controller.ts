@@ -223,10 +223,10 @@ export class SectionOutlineController {
 
   request(planes: readonly Plane[], visibleExpressIDs: ReadonlySet<number>) {
     this.assertActive()
-    if (this.renderData.vertexChunks.length === 0 || this.renderData.indexChunks.length === 0) {
+    if (this.renderData.instances.count > 0 && (this.renderData.vertexChunks.length === 0 || this.renderData.indexChunks.length === 0)) {
       // Streamed mega-models release raw CPU mesh chunks after GPU upload.
-      // Clipping planes still clip the GPU geometry; skip duplicate CPU cut loops.
-      this.emit({ status: 'ready', sections: [] })
+      // Clipping planes still clip GPU geometry; report explicitly that CPU cut outlines are unavailable.
+      this.emit({ status: 'error', message: 'Section cut outlines are unavailable for large streamed models.' })
       return
     }
     this.ensurePlacementCache()

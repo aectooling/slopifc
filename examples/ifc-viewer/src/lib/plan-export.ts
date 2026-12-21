@@ -10,6 +10,9 @@ export function planScene(entry: ViewerModel, geometryMode: ViewerGeometryMode, 
   const { snapshot, liveStructure } = model
   const data = model.sceneRenderData ?? snapshot.renderData
   if (!data) throw new Error('Plan cuts require prepared geometry.')
+  if (data.instances.count > 0 && (data.vertexChunks.length === 0 || data.indexChunks.length === 0)) {
+    throw new Error('Plan cuts are unavailable for large streamed models.')
+  }
   const view = { ...entry, geometryMode, showOpenings }
   const grids = liveStructure?.grids ?? snapshot.grids ?? []
   const visibleExpressIDs = new Set<number>()

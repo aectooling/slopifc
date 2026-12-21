@@ -14,7 +14,6 @@ import { registerReviewScene, useBcfStore } from './stores/bcf-store'
 import { PRODUCT_FIT, PRODUCT_MIN_DISTANCE, productView, raisedView, registerScopeFramer } from './lib/scope-camera'
 import { PHONE_CUBE_SCALE, viewCubeMargin, viewCubeRect } from './lib/view-cube-layout'
 import {
-  BatchedMesh,
   Box3,
   Box3Helper,
   Color,
@@ -25,7 +24,6 @@ import {
   Euler,
   Float32BufferAttribute,
   Group,
-  InstancedMesh,
   Matrix4,
   Mesh,
   MeshBasicMaterial,
@@ -1020,7 +1018,7 @@ function WorkspacePicker({
     const handleLostPointerCapture = (event: PointerEvent) => {
       if (event.pointerId === activePointer) cancelSelection()
     }
-    let lastClickPick: { x: number; y: number; time: number; hit: ElementRef | null } | null = null
+    let lastClickPick: { x: number; y: number; time: number; hit: ElementRef | null; extend: boolean } | null = null
 
     const pick = (event: MouseEvent) => {
       if (pickerData.resources.some(resource => resource.disposed)) return null
@@ -1030,12 +1028,16 @@ function WorkspacePicker({
         -((event.clientY - bounds.top) / bounds.height) * 2 + 1,
       )
       raycaster.setFromCamera(pointer, camera)
+      const camNear = 'near' in camera && typeof camera.near === 'number' ? camera.near : 0
+      const camFar = 'far' in camera && typeof camera.far === 'number' ? camera.far : Infinity
+      raycaster.near = camNear
+      raycaster.far = camFar
       // A ghost or compare glass is a veil: pick the solid element behind it,
       // and the veiled element only when nothing solid lies behind.
-      let bestSolidDist = Infinity
+      let bestSolidDist = camFar
       let bestSolid: ElementRef | null = null
       let bestSolidResources: ViewerRenderResources | undefined
-      let bestVeiledDist = Infinity
+      let bestVeiledDist = camFar
       let bestVeiled: ElementRef | null = null
 
       for (const { modelId, model } of pickerData.staticBvhModels) {
@@ -1045,6 +1047,8 @@ function WorkspacePicker({
           clipping,
           clippingPlanes,
           (verticalOffsets.get(modelId)?.size ?? 0) > 0,
+          camNear,
+          camFar,
         )
         if (!result) continue
         if (result.veiled && result.veiled.distance < bestVeiledDist) {
@@ -1060,23 +1064,13 @@ function WorkspacePicker({
 
       if (pickerData.pickers.length > 0) {
         for (const hit of raycaster.intersectObjects(pickerData.pickers, false)) {
+          if (hit.distance < camNear) continue
           if (hit.distance >= bestSolidDist) break
           if (clipping && !clippingPlanes.every((plane) => plane.distanceToPoint(hit.point) >= 0)) continue
           const owner = pickerData.owners.get(hit.object)
           if (owner === undefined || owner.resources?.disposed) break
-          let expressID = owner.expressID
-          if (expressID === undefined && owner.resources && hit.object instanceof BatchedMesh && hit.batchId != null) {
-            expressID = owner.resources.getExpressID(hit.object, hit.batchId)
-          }
-          if (expressID === undefined && owner.resources && hit.object instanceof InstancedMesh && hit.instanceId != null) {
-            expressID = owner.resources.getExpressID(hit.object, hit.instanceId)
-          }
-          if (expressID === undefined && owner.resources && hit.object instanceof Mesh) {
-            const slotAttr = hit.object.geometry.getAttribute('aSlot')
-            const slotId = slotAttr && hit.face ? Math.round(slotAttr.getX(hit.face.a)) : 0
-            expressID = owner.resources.getExpressID(hit.object, slotId)
-          }
-          if (expressID === undefined) break
+          const expressID = owner.expressID ?? owner.resources?.getExpressIDForIntersection(hit)
+          if (expressID === undefined) continue
           const id = { modelId: owner.modelId, expressID }
           if (!owner.resources?.isSeeThrough(expressID, hit.object)) {
             bestSolidDist = hit.distance
@@ -1127,14 +1121,14 @@ function WorkspacePicker({
       }
       const now = performance.now()
       const extend = event.metaKey || event.ctrlKey || event.shiftKey
-      // Dedupe the 2nd click of a double-click so we don't raycast & re-select 3x in 200 ms.
-      if (event.detail >= 2 && !extend && lastClickPick !== null
+      // Dedupe the 2nd click of a plain double-click (never skip a plain click right after a Shift/Ctrl-click).
+      if (event.detail >= 2 && !extend && lastClickPick !== null && !lastClickPick.extend
         && now - lastClickPick.time <= 450
         && Math.hypot(event.clientX - lastClickPick.x, event.clientY - lastClickPick.y) <= 4) {
         return
       }
       const hit = pick(event)
-      lastClickPick = { x: event.clientX, y: event.clientY, time: now, hit }
+      lastClickPick = { x: event.clientX, y: event.clientY, time: now, hit, extend }
       onSelect(hit, extend)
     }
     const handleDoubleClick = (event: MouseEvent) => {

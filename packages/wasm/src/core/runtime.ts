@@ -487,15 +487,16 @@ async function fillWasmFromBlob(
   if (byteLength >= BLOB_SLICE_THRESHOLD && typeof blob.slice === 'function') {
     const chunkCount = Math.ceil(byteLength / BLOB_SLICE_BYTES)
     let nextChunk = 0
+    let hasFailed = false
     let failed: unknown
     const worker = async () => {
-      while (failed === undefined) {
+      while (!hasFailed) {
         const index = nextChunk++
         if (index >= chunkCount) return
         const start = index * BLOB_SLICE_BYTES
         const expected = Math.min(BLOB_SLICE_BYTES, byteLength - start)
         const buffer = await blob.slice(start, start + expected).arrayBuffer()
-        if (failed !== undefined) return
+        if (hasFailed) return
         if (buffer.byteLength !== expected) {
           throw sizeMismatch(String(start + buffer.byteLength))
         }
@@ -504,10 +505,15 @@ async function fillWasmFromBlob(
     }
     const workers = Array.from(
       { length: Math.min(BLOB_SLICE_CONCURRENCY, chunkCount) },
-      () => worker().catch((error) => { failed ??= error }),
+      () => worker().catch((error) => {
+        if (!hasFailed) {
+          hasFailed = true
+          failed = error
+        }
+      }),
     )
     await Promise.all(workers)
-    if (failed !== undefined) throw failed
+    if (hasFailed) throw failed
     return
   }
 

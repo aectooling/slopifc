@@ -1,14 +1,13 @@
 import { ifcClassName } from '@aectooling/slopifc-wasm'
 import { Ellipsis, Plus, Search, X } from 'lucide-react'
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useShallow } from 'zustand/react/shallow'
-import { DeleteDialog } from '../components/AuthoringControls'
 import BulkEditProperties from '../components/BulkEditProperties'
 import EditProperties from '../components/EditProperties'
 import { EditNotice } from '../components/EditNotices'
 import UnappliedDrafts from '../components/UnappliedDrafts'
 import { canReplaceCategory, productCategory } from '../lib/byog-preview'
-import { requestDelete, useCanDelete, useDeleteRequest, whileSelectionHolds } from '../lib/edit-actions'
+import { requestDelete, useCanDelete, whileSelectionHolds } from '../lib/edit-actions'
 import { requestElementProperties } from '../lib/element-property-request'
 import { displayEditKey } from '../lib/edit-values'
 import { firstInstanceForExpressID, levelNameForExpressID, metadataTextForExpressID, structureForExpressID } from '../lib/model-lookup'
@@ -161,19 +160,16 @@ export default function Inspector({ closable }: { closable: boolean }) {
   const editing = !!entry && editingId === entry.id && editModel === entry.model
   const [filter, setFilter] = useState('')
   const [adding, setAdding] = useState(false)
-  const deleting = useDeleteRequest(state => state.request)
   const find = useRef<HTMLInputElement>(null)
   // A new selection drops a pending Add property set.
   useEffect(() => { setAdding(false) }, [selectionKey])
-  // The delete dialog keeps its place while the deleted selection empties.
-  const withDialog = (aside: ReactNode) => <>{aside}{deleting && <DeleteDialog id={deleting.id} products={deleting.products} onClose={() => useDeleteRequest.setState({ request: null })} />}</>
-  if (importing) return withDialog(<aside aria-label="Properties" className="inspector"><ImportGeometry /></aside>)
-  if (!entry || !primary) return withDialog(<aside aria-label="Properties" className="inspector">
+  if (importing) return <aside aria-label="Properties" className="inspector"><ImportGeometry /></aside>
+  if (!entry || !primary) return <aside aria-label="Properties" className="inspector">
     <div className="ihead"><div className="l1"><span className="lbl">Inspector</span>{closable && <span className="ibs"><Close /></span>}</div></div>
     <div className="empty-insp"><strong className="type-strong">Nothing selected</strong><p>Click an element. Drag to select several.</p></div>
-  </aside>)
+  </aside>
   const several = ids.length > 1
-  return withDialog(<aside aria-label="Properties" className={filter.trim() ? 'inspector finding' : 'inspector'}>
+  return <aside aria-label="Properties" className={filter.trim() ? 'inspector finding' : 'inspector'}>
     {several ? <SelectionHeader entry={entry} ids={ids} closable={closable} />
       : <ElementHeader entry={entry} id={primary.expressID} closable={closable} />}
     <div className="ifind"><label className="inp"><Search {...SMALL_ICON} /><input ref={find} type="search" aria-label="Find property" placeholder="Find property   /" value={filter} onChange={event => setFilter(event.target.value)}
@@ -193,7 +189,7 @@ export default function Inspector({ closable }: { closable: boolean }) {
     </FindQuery.Provider>
     <div className="ifoot"><button type="button" className="btn-s" disabled={busy || selections.length > 1 || entry.id !== activeModelId || ids.length > MAX_BULK_SELECTION}
       onClick={event => void launchEdit(entry.id, event.currentTarget, whileSelectionHolds(() => setAdding(true)))}><Plus {...ICON} size={14} />Add property set</button></div>
-  </aside>)
+  </aside>
 }
 
 function ElementHeader({ entry, id, closable }: { entry: ModelEntry; id: number; closable: boolean }) {

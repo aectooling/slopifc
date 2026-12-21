@@ -578,7 +578,16 @@ export function createEditStore(workspace: StoreApi<ViewerStore>) {
       }
       return result
     }
+    function hasRawGeometryChunks(model: LoadedIfc): boolean {
+      const data = model.sceneRenderData ?? model.snapshot?.renderData
+      if (!data || data.instances.count === 0) return true
+      return (data.vertexChunks?.length ?? 0) > 0 && (data.indexChunks?.length ?? 0) > 0
+    }
     function author(label: string, origin: EditOperation, mutate: () => Promise<BimResult | AuthoredSteps>, created?: { category: string; storeyId: number }) {
+      if (!hasRawGeometryChunks(origin.model)) {
+        set({ error: '3D geometry editing is unavailable for large streamed models.' })
+        return Promise.resolve(false)
+      }
       let ids: number[] = [], steps = 1
       return run(label, async doc => {
         const outcome = await mutate()
@@ -794,6 +803,7 @@ export function createEditStore(workspace: StoreApi<ViewerStore>) {
       async previewDelete(id, products) {
         const doc = get().documents[id]
         if (!doc || get().editingId !== id) throw new IfcStaleRevisionError('The selected model is no longer being edited.')
+        if (!hasRawGeometryChunks(doc.model)) throw new Error('Deleting elements is unavailable for large streamed models.')
         await scenes.get(doc.model)?.indexReady
         if (!live(id, doc.model) || get().editingId !== id) throw new IfcStaleRevisionError('The selected model is no longer being edited.')
         const revision = await doc.model.session.getRevision()
@@ -803,6 +813,7 @@ export function createEditStore(workspace: StoreApi<ViewerStore>) {
         await get().waitForIdle()
         const doc = get().documents[id]
         if (!doc || get().editingId !== id) throw new IfcStaleRevisionError('The model changed. Review the updated deletion plan.')
+        if (!hasRawGeometryChunks(doc.model)) throw new Error('Deleting elements is unavailable for large streamed models.')
         // Also check the owner directly in case an external session edit advanced it.
         if (await doc.model.session.getRevision() !== plan.revision) throw new IfcStaleRevisionError('The model changed. Review the updated deletion plan.')
         const products = plan.products.map(row => row.id)
@@ -825,6 +836,10 @@ export function createEditStore(workspace: StoreApi<ViewerStore>) {
       async createProduct(id, product) {
         const model = get().documents[id]?.model
         if (!model || get().editingId !== id) return false
+        if (!hasRawGeometryChunks(model)) {
+          set({ error: '3D geometry editing is unavailable for large streamed models.' })
+          return false
+        }
         const first = model.instances.length === 0
         let created: bigint | undefined
         return run('Creating product…', async doc => {
@@ -844,6 +859,7 @@ export function createEditStore(workspace: StoreApi<ViewerStore>) {
       async importGeometry(id, revision, request) {
         const document = get().documents[id]
         if (get().editingId !== id || document?.revision !== revision) throw new IfcStaleRevisionError('Reopen the preview for the current revision.')
+        if (!hasRawGeometryChunks(document.model)) throw new Error('Geometry import and replacement are unavailable for large streamed models.')
         const placing = 'storeyId' in request
         const first = document.model.instances.length === 0
         let ids: number[] = []

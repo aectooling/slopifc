@@ -29,8 +29,8 @@ type StaticPickBvh = {
   itemGroupIndex: Int32Array
   /** Parallel per-item slot index in `group.sourceInstanceIndices`. */
   itemSlotIndex: Int32Array
-  /** Parallel per-item expressID. */
-  itemExpressID: Int32Array
+  /** Parallel per-item expressID (Float64 preserves full 53-bit JS integer precision). */
+  itemExpressID: Float64Array
   /** Per-group cached inverse matrixWorld for fast ray transformation into chunk-local space. */
   groupInvMatrices: (Matrix4 | null)[]
   /** Number of groups when built (invalidates if streaming appended more groups). */
@@ -50,7 +50,7 @@ function buildStaticPickBvh(model: LoadedIfc): StaticPickBvh | null {
   if (maxInstIdx < 0) return null
   const instAabb = new Float32Array((maxInstIdx + 1) * 6)
   const instHasAabb = new Uint8Array(maxInstIdx + 1)
-  const instExpress = new Int32Array(maxInstIdx + 1)
+  const instExpress = new Float64Array(maxInstIdx + 1)
   for (let i = 0; i < instances.length; i++) {
     const item = instances[i]!
     const idx = item.instanceIndex
@@ -76,7 +76,7 @@ function buildStaticPickBvh(model: LoadedIfc): StaticPickBvh | null {
   const itemBounds = new Float32Array(count * 6)
   const itemGroupIndex = new Int32Array(count)
   const itemSlotIndex = new Int32Array(count)
-  const itemExpressID = new Int32Array(count)
+  const itemExpressID = new Float64Array(count)
   const itemOrder = new Int32Array(count)
   const groupInvMatrices: (Matrix4 | null)[] = new Array(groups.length).fill(null)
 
@@ -241,6 +241,7 @@ function intersectStaticSlotTriangles(
   slot: number,
   invMatrix: Matrix4,
   worldRay: Ray,
+  minDist: number,
   maxDist: number,
   clipping: boolean,
   clippingPlanes: readonly Plane[],
@@ -298,7 +299,7 @@ function intersectStaticSlotTriangles(
     scratchHitLocal.set(rox + rdx * tLocal, roy + rdy * tLocal, roz + rdz * tLocal)
     scratchHitWorld.copy(scratchHitLocal).applyMatrix4(mw)
     const dist = worldRay.origin.distanceTo(scratchHitWorld)
-    if (dist >= bestT) continue
+    if (dist < minDist || dist >= bestT) continue
     if (clipping && !clippingPlanes.every(plane => plane.distanceToPoint(scratchHitWorld) >= 0)) continue
 
     bestT = dist
@@ -319,6 +320,8 @@ export function pickStaticChunksWithBvh(
   clipping: boolean,
   clippingPlanes: readonly Plane[],
   hasVerticalOffsets: boolean,
+  near = 0,
+  far = Infinity,
 ): { solid: BvhPickHit | null; veiled: BvhPickHit | null } | undefined {
   if (hasVerticalOffsets || model.streaming || model.renderResources.disposed) return undefined
   const resources = model.renderResources
@@ -336,7 +339,7 @@ export function pickStaticChunksWithBvh(
 
   const { nodeBounds, nodeLeft, nodeRight, itemOrder, itemBounds, itemGroupIndex, itemSlotIndex, itemExpressID, groupInvMatrices } = bvh
   const groups = resources.groups
-  if (rayBoxDistance(ox, oy, oz, invX, invY, invZ, nodeBounds, 0, Infinity) === Infinity) {
+  if (rayBoxDistance(ox, oy, oz, invX, invY, invZ, nodeBounds, 0, far) === Infinity) {
     return { solid: null, veiled: null }
   }
 
@@ -344,9 +347,9 @@ export function pickStaticChunksWithBvh(
   let top = 0
   stack[top++] = 0
 
-  let bestSolidDist = Infinity
+  let bestSolidDist = far
   let bestSolid: BvhPickHit | null = null
-  let bestVeiledDist = Infinity
+  let bestVeiledDist = far
   let bestVeiled: BvhPickHit | null = null
   const hitPoint = new Vector3()
 
@@ -364,7 +367,7 @@ export function pickStaticChunksWithBvh(
         const group = groups[g]
         if (group?.kind !== 'static') continue
         const slot = itemSlotIndex[itemId]!
-        if (group.visibility[slot] === 0 || group.hiddenSavedIndices.has(slot)) continue
+        if (group.visibility[slot] === 0) continue
         const invMat = groupInvMatrices[g]
         if (!invMat) continue
 
@@ -378,6 +381,7 @@ export function pickStaticChunksWithBvh(
           slot,
           invMat,
           worldRay,
+          near,
           maxTestDist,
           clipping,
           clippingPlanes,

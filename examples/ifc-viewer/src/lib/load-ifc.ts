@@ -17,7 +17,7 @@ import {
   type PrepareSnapshotProgress,
 } from '@aectooling/slopifc-wasm'
 import { coverageSummary, GEOMETRY_DIAGNOSTIC_CAPACITY, geometryCoverage } from './geometry-coverage'
-import { createViewerRenderResources, rootTransformFromRenderData, rootTransformWithOffset, type ViewerRenderResources } from './batched-mesh-groups'
+import { createViewerRenderResources, rootTransformFromRenderData, rootTransformWithOffset, type StreamedBatchDelta, type ViewerRenderResources } from './batched-mesh-groups'
 import { clearIssueIdentityCache } from './geometry-issues'
 import { clearModelLookup } from './model-lookup'
 import { disposeStreamedDelta, StreamedRenderBuilder } from './stream-render-resources'
@@ -192,7 +192,6 @@ async function runProgressiveStream(params: {
   measurement: LoadPerformance
   requestedWorkspaceOffset: ViewerWorldOffset | undefined
   onProgress: ((progress: IfcLoadProgress) => void) | undefined
-  reportSnapshotProgress: (progress: PrepareSnapshotProgress) => void
   onStreamStart: ((model: LoadedIfc) => void) | undefined
   signal: AbortSignal | undefined
 }): Promise<StreamedLoadResult> {
@@ -206,7 +205,6 @@ async function runProgressiveStream(params: {
     measurement,
     requestedWorkspaceOffset,
     onProgress,
-    reportSnapshotProgress,
     onStreamStart,
     signal,
   } = params
@@ -221,12 +219,15 @@ async function runProgressiveStream(params: {
   let sectionOutlines: SectionOutlineController | undefined
   let finalSnapshot: IfcOwnedSnapshot | undefined
   let finalModel: LoadedIfc | undefined
+  const pendingVoidDeltas: StreamedBatchDelta[] = []
   let disposed = false
 
   const disposeOwned = () => {
     if (disposed) return
     disposed = true
     streamAbort.abort()
+    for (const delta of pendingVoidDeltas) disposeStreamedDelta(delta)
+    pendingVoidDeltas.length = 0
     try {
       measurement.dispose()
     } finally {
@@ -262,8 +263,12 @@ async function runProgressiveStream(params: {
 
   try {
     onProgress?.({ phase: 'preparing', progress: 0.14 })
+    // Stream visible building & analytical scopes first so openings (IFCOPENINGELEMENT)
+    // and spaces (IFCSPACE) never flash as solid volumes while progressive streaming runs.
+    const primaryScopes = VIEWER_SNAPSHOT_OPTIONS.render.scopes.filter((scope) => scope !== 'void')
+    const includeVoidPass = VIEWER_SNAPSHOT_OPTIONS.render.scopes.includes('void')
     const iter = await session.iterGeometry({
-      scopes: [...VIEWER_SNAPSHOT_OPTIONS.render.scopes],
+      scopes: primaryScopes,
       diagnostics: VIEWER_SNAPSHOT_OPTIONS.render.diagnostics,
       coordinateToOrigin: VIEWER_SNAPSHOT_OPTIONS.render.coordinateToOrigin,
       subtractOpenings: VIEWER_SNAPSHOT_OPTIONS.render.subtractOpenings,
@@ -277,7 +282,7 @@ async function runProgressiveStream(params: {
 
     try {
       // Pipeline worker next() with main-thread GPU packing so worker WASM
-      // tessellation overlaps with BatchedMesh uploads and frame paints.
+      // tessellation overlaps with chunk uploads and frame paints.
       let pendingNext = iter.next()
       while (true) {
         const step = await pendingNext
@@ -307,7 +312,7 @@ async function runProgressiveStream(params: {
           const mountedResources = renderResources
           const afterRender = () => {
             for (const { mesh } of mountedResources.groups) mesh.onAfterRender = () => {}
-            measurement.rendered()
+            measurement.rendered(false)
           }
           for (const { mesh } of mountedResources.groups) mesh.onAfterRender = afterRender
 
@@ -351,13 +356,14 @@ async function runProgressiveStream(params: {
           }
         } else if (renderResources !== undefined && delta.instanceCount > 0) {
           const liveRenderData = builder.liveRenderDataView()
-          renderResources.appendStreamedBatch(delta, liveRenderData)
+          // Update partialModel bounds BEFORE appendStreamedBatch notifies listeners (CameraRig).
           if (partialModel !== undefined && root !== undefined) {
             partialModel.sceneRenderData = liveRenderData
             partialModel.bounds = boundsFromRenderData(liveRenderData, root)
             partialModel.stats.meshCount = builder.instanceCount
             partialModel.stats.triangleCount = builder.triangleCount
           }
+          renderResources.appendStreamedBatch(delta, liveRenderData)
         }
 
         const fraction = 1 - Math.exp(-builder.streamedBatchCount / 80)
@@ -384,7 +390,14 @@ async function runProgressiveStream(params: {
           throw abortError()
         }
         if (renderResources !== undefined) {
-          renderResources.appendStreamedBatch(tail, builder.liveRenderDataView())
+          const liveRenderData = builder.liveRenderDataView()
+          if (partialModel !== undefined && root !== undefined) {
+            partialModel.sceneRenderData = liveRenderData
+            partialModel.bounds = boundsFromRenderData(liveRenderData, root)
+            partialModel.stats.meshCount = builder.instanceCount
+            partialModel.stats.triangleCount = builder.triangleCount
+          }
+          renderResources.appendStreamedBatch(tail, liveRenderData)
         }
       }
     } finally {
@@ -392,6 +405,63 @@ async function runProgressiveStream(params: {
       await iter.close().catch(() => {})
     }
     if (isAborted()) throw abortError()
+
+    // Collect optional void scope (IfcSpace / IfcOpeningElement) after building batches,
+    // holding its GPU groups until finalize so voids never flash as solids during streaming.
+    if (includeVoidPass) {
+      const voidIter = await session.iterGeometry({
+        scopes: ['void'],
+        diagnostics: VIEWER_SNAPSHOT_OPTIONS.render.diagnostics,
+        coordinateToOrigin: VIEWER_SNAPSHOT_OPTIONS.render.coordinateToOrigin,
+        subtractOpenings: VIEWER_SNAPSHOT_OPTIONS.render.subtractOpenings,
+        includeBounds: VIEWER_SNAPSHOT_OPTIONS.render.includeBounds,
+        includeNormals: VIEWER_SNAPSHOT_OPTIONS.render.includeNormals,
+        targetBytes: STREAM_BATCH_TARGET_BYTES,
+        outputLimitBytes: STREAM_BATCH_OUTPUT_LIMIT_BYTES,
+      })
+      const cancelVoid = () => { void voidIter.cancel().catch(() => {}) }
+      streamAbort.signal.addEventListener('abort', cancelVoid, { once: true })
+      try {
+        while (true) {
+          const step = await voidIter.next()
+          if (step.done) break
+          if (isAborted()) throw abortError()
+          const delta = builder.addBatch(step.value)
+          if (isAborted() || renderResources?.disposed) {
+            disposeStreamedDelta(delta)
+            throw abortError()
+          }
+          if (renderResources === undefined && delta.instanceCount > 0) {
+            const liveRenderData = builder.liveRenderDataView()
+            const authoredRoot = rootTransformFromRenderData(liveRenderData)
+            const authoredBounds = boundsFromRenderData(liveRenderData, authoredRoot)
+            workspaceOffset = requestedWorkspaceOffset ?? [
+              -(authoredBounds.minX + authoredBounds.maxX) / 2,
+              -authoredBounds.minElevation,
+              -(authoredBounds.minZ + authoredBounds.maxZ) / 2,
+            ]
+            root = rootTransformWithOffset(liveRenderData, workspaceOffset)
+            renderResources = builder.attachToNewResources(root)
+            sectionOutlines = new SectionOutlineController(liveRenderData, root)
+          } else if (delta.groups.length > 0 || delta.instanceCount > 0) {
+            pendingVoidDeltas.push(delta)
+          }
+        }
+        const voidTail = builder.flushPendingTiles()
+        if (voidTail !== null) {
+          if (isAborted() || renderResources?.disposed) {
+            disposeStreamedDelta(voidTail)
+            throw abortError()
+          }
+          if (renderResources !== undefined) pendingVoidDeltas.push(voidTail)
+        }
+        if (report === undefined) report = voidIter.getReport()
+      } finally {
+        streamAbort.signal.removeEventListener('abort', cancelVoid)
+        await voidIter.close().catch(() => {})
+      }
+      if (isAborted()) throw abortError()
+    }
 
     onProgress?.({
       phase: 'structure',
@@ -414,7 +484,16 @@ async function runProgressiveStream(params: {
       onProgress: (progress: PrepareSnapshotProgress) => {
         if (isAborted()) throw abortError()
         if (progress.phase === 'structure' || progress.phase === 'copying' || progress.phase === 'transferring') {
-          reportSnapshotProgress(progress)
+          const metadataProgress = progress.phase === 'structure' ? 0.92 : progress.phase === 'copying' ? 0.95 : 0.98
+          onProgress?.({
+            phase: progress.phase,
+            streaming: partialModel !== undefined,
+            progress: metadataProgress,
+            ...(progress.schema === undefined ? {} : { schema: progress.schema }),
+            ...(progress.entityCount === undefined ? {} : { entityCount: progress.entityCount }),
+            geometryCount: builder.geometryCount,
+            instanceCount: builder.instanceCount,
+          })
         }
       },
     })
@@ -429,6 +508,12 @@ async function runProgressiveStream(params: {
     if (finalRenderData.instances.count === 0 || renderResources === undefined || sectionOutlines === undefined || workspaceOffset === undefined || root === undefined) {
       const coverage = geometryCoverage(snapshot.report)
       throw new Error(`The IFC parsed successfully, but it contains no renderable geometry${coverage === undefined ? '' : ` (products: ${coverageSummary(coverage)})`}`)
+    }
+    if (pendingVoidDeltas.length > 0) {
+      const drained = pendingVoidDeltas.splice(0, pendingVoidDeltas.length)
+      for (const delta of drained) {
+        renderResources.appendStreamedBatch(delta, finalRenderData)
+      }
     }
     renderResources.finalizeStream(finalRenderData)
     builder.dispose()
@@ -445,8 +530,10 @@ async function runProgressiveStream(params: {
       onStreamFinalized: (finalized) => { finalModel = finalized },
     }
   } catch (reason) {
+    // Capture abort state BEFORE disposeOwned() aborts streamAbort, so real errors are never masked as AbortError.
+    const wasAborted = isAborted()
     disposeOwned()
-    throw isAborted() ? abortError() : reason
+    throw wasAborted ? abortError() : reason
   } finally {
     signal?.removeEventListener('abort', onParentAbort)
   }
@@ -679,7 +766,6 @@ async function loadMeasuredIfc(
         measurement,
         requestedWorkspaceOffset,
         onProgress,
-        reportSnapshotProgress,
         onStreamStart,
         signal,
       })
@@ -711,7 +797,6 @@ async function loadMeasuredIfc(
             measurement,
             requestedWorkspaceOffset,
             onProgress,
-            reportSnapshotProgress,
             onStreamStart,
             signal,
           })
@@ -833,9 +918,11 @@ async function loadMeasuredIfc(
     if (streamedResult === undefined) {
       const afterRender = () => {
         for (const { mesh } of resources.groups) mesh.onAfterRender = () => {}
-        measurement.rendered()
+        measurement.rendered(true)
       }
       for (const { mesh } of resources.groups) mesh.onAfterRender = afterRender
+    } else {
+      measurement.markInteractive()
     }
     let disposed = false
     // Computed once per model; the notice renders from this summary.

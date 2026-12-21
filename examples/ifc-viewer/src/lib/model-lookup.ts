@@ -20,7 +20,8 @@ type StructureIndex = {
 
 type LevelIndex = {
   source: LoadedIfc['levels']
-  nameByExpressID: Map<number, string>
+  datumRevision: number | undefined
+  byExpressID: Map<number, LoadedIfc['levels'][number]>
 }
 
 type ModelLookupCache = {
@@ -94,13 +95,15 @@ function structureIndex(model: LoadedIfc): StructureIndex {
 
 function levelIndex(model: LoadedIfc): LevelIndex {
   const cache = cacheOf(model)
-  if (cache.levels && cache.levels.source === model.levels) return cache.levels
-  const nameByExpressID = new Map<number, string>()
+  if (cache.levels && cache.levels.source === model.levels && cache.levels.datumRevision === model.datumRevision) {
+    return cache.levels
+  }
+  const byExpressID = new Map<number, LoadedIfc['levels'][number]>()
   for (let i = 0; i < model.levels.length; i++) {
     const level = model.levels[i]!
-    nameByExpressID.set(level.expressID, level.name)
+    byExpressID.set(level.expressID, level)
   }
-  cache.levels = { source: model.levels, nameByExpressID }
+  cache.levels = { source: model.levels, datumRevision: model.datumRevision, byExpressID }
   return cache.levels
 }
 
@@ -146,7 +149,7 @@ export function structureForExpressID(model: LoadedIfc, id: number): ProductStru
 
 export function levelNameForExpressID(model: LoadedIfc, levelId: number | null | undefined): string | undefined {
   if (levelId == null) return undefined
-  return levelIndex(model).nameByExpressID.get(levelId)
+  return levelIndex(model).byExpressID.get(levelId)?.name
 }
 
 export function clearModelLookup(model: LoadedIfc): void {
