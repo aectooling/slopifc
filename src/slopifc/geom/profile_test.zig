@@ -453,8 +453,15 @@ test "strict preparation rejects voided profiles that are not closed areas, mapp
     const derived = "#26=IFCDERIVEDPROFILEDEF(.AREA.,$,#25,#13,$);\n#27=IFCEXTRUDEDAREASOLID(#26,$,#1,3.);\n";
     const solid = "#27=IFCEXTRUDEDAREASOLID(#25,$,#1,3.);\n";
     const map = "#28=IFCSHAPEREPRESENTATION(#8,'Body','SweptSolid',(#27));\n#29=IFCREPRESENTATIONMAP(#3,#28);\n#30=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#2,1.,$);\n#36=IFCMAPPEDITEM(#29,#30);";
+    // The curve in the middle of a chain, and boundaries inside composite curves.
+    const chain = "#50=IFCARBITRARYPROFILEDEFWITHVOIDS(.AREA.,$,#23,(#24));\n#25=IFCDERIVEDPROFILEDEF(.CURVE.,$,#50,#13,$);\n";
+    const wrap = "#51=IFCCOMPOSITECURVESEGMENT(.CONTINUOUS.,.T.,#24);\n#52=IFCCOMPOSITECURVE((#51),.F.);\n#25=IFCARBITRARYPROFILEDEFWITHVOIDS(.AREA.,$,#23,(#52));\n";
+    const wrap_outer = "#51=IFCCOMPOSITECURVESEGMENT(.CONTINUOUS.,.T.,#23);\n#52=IFCCOMPOSITECURVE((#51),.F.);\n#25=IFCARBITRARYPROFILEDEFWITHVOIDS(.AREA.,$,#52,(#24));\n";
+    // Ends where it starts, but jumps from one segment to the next.
+    const gap = "#21=IFCCARTESIANPOINTLIST2D(((-0.5,0.2),(0.5,0.2)),$);\n#24=IFCINDEXEDPOLYCURVE(#21,$,$);\n#53=IFCCARTESIANPOINTLIST2D(((0.5,0.6),(-0.5,0.6),(-0.5,0.2)),$);\n#54=IFCINDEXEDPOLYCURVE(#53,$,$);\n" ++
+        "#51=IFCCOMPOSITECURVESEGMENT(.CONTINUOUS.,.T.,#24);\n#55=IFCCOMPOSITECURVESEGMENT(.CONTINUOUS.,.T.,#54);\n#52=IFCCOMPOSITECURVE((#51,#55),.F.);\n#25=IFCARBITRARYPROFILEDEFWITHVOIDS(.AREA.,$,#23,(#52));\n";
     const Case = struct { []const u8, ?diag.Detail };
-    @setEvalBranchQuota(20000);
+    @setEvalBranchQuota(40000);
     inline for ([_]Case{
         .{ outer ++ ring ++ area, null },
         .{ outer ++ ring ++ curve, .invalid_attribute },
@@ -462,6 +469,12 @@ test "strict preparation rejects voided profiles that are not closed areas, mapp
         .{ outer ++ four ++ area, .invalid_composite_closure },
         .{ outer ++ polyline ++ area, .invalid_composite_closure },
         .{ open_outer ++ ring ++ area, .invalid_composite_closure },
+        .{ outer ++ ring ++ chain, .invalid_attribute },
+        .{ outer ++ ring ++ wrap, null },
+        .{ outer ++ four ++ wrap, .invalid_composite_closure },
+        .{ outer ++ ring ++ wrap_outer, null },
+        .{ open_outer ++ ring ++ wrap_outer, .invalid_composite_closure },
+        .{ outer ++ gap, .invalid_composite_closure },
     }) |case| inline for (.{ solid, derived }) |sweep| inline for (.{ "#27", "#36" }) |item| {
         errdefer std.debug.print("{s} of {s}{s}\n", .{ item, case[0], sweep });
         const text = comptime product("IFC4", case[0] ++ sweep ++ map, item);
@@ -539,5 +552,53 @@ test "sectioned solids pair voids by position and reject paths that meet" {
         var report: diag.Report = .{ .mode = .strict };
         try std.testing.expectError(error.IncompleteGeometry, prepare(text, &report));
         try std.testing.expectEqual(1, report.counts.unsupported_items);
+    }
+}
+
+test "lofts reject flat side triangles that reach a void their twisted wall clears" {
+    const path = "#20=IFCCARTESIANPOINT((0.,4.,0.));\n#21=IFCPOLYLINE((#2,#20));\n#22=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(0.),$,$,$,#21);\n#23=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(4.),$,$,$,#21);\n" ++
+        "#24=IFCAXIS2PLACEMENTLINEAR(#22,$,$);\n#25=IFCAXIS2PLACEMENTLINEAR(#23,$,$);\n";
+    const rings = "(IFCLINEINDEX((1,2,3,4,1))),$);\n";
+    const holes = "(IFCLINEINDEX((5,6,7,8,5))),$);\n";
+    const outline = "((-1.,0.),(1.,0.),(1.,1.),(-1.,1.),";
+    const raised = "((-1.,0.),(1.,0.003),(1.,1.),(-1.,1.),";
+    // The outline's lowest edge turns; the void above it keeps its distance.
+    const sections = struct {
+        fn of(comptime low: []const u8, comptime high: []const u8) []const u8 {
+            return "#30=IFCCARTESIANPOINTLIST2D(" ++ outline ++ "(-0.6," ++ low ++ "),(-0.5," ++ low ++ "),(-0.5,0.5),(-0.6,0.5)),$);\n#31=IFCCARTESIANPOINTLIST2D(" ++ raised ++ "(-0.6," ++ high ++ "),(-0.5," ++ high ++ "),(-0.5,0.5),(-0.6,0.5)),$);\n" ++
+                "#32=IFCINDEXEDPOLYCURVE(#30," ++ rings ++ "#33=IFCINDEXEDPOLYCURVE(#30," ++ holes ++ "#34=IFCINDEXEDPOLYCURVE(#31," ++ rings ++ "#35=IFCINDEXEDPOLYCURVE(#31," ++ holes ++
+                "#36=IFCARBITRARYPROFILEDEFWITHVOIDS(.AREA.,$,#32,(#33));\n#37=IFCARBITRARYPROFILEDEFWITHVOIDS(.AREA.,$,#34,(#35));\n#40=IFCSECTIONEDSOLIDHORIZONTAL(#21,(#36,#37),(#24,#25));";
+        }
+    };
+    // The same in a taper: an end turned by twenty degrees, and a small void
+    // beside the middle of a long one.
+    const turned = struct {
+        fn of(comptime near: []const u8, comptime far: []const u8, comptime sine: []const u8, comptime negative: []const u8) []const u8 {
+            return "#30=IFCCARTESIANPOINTLIST2D(((-1.,-1.),(1.,-1.),(1.,1.),(-1.,1.),(-0.4,-0.5),(0.,-0.5),(0.,0.6),(-0.4,0.6),(" ++ near ++ ",0.),(" ++ far ++ ",0.),(" ++ far ++ ",0.1),(" ++ near ++ ",0.1)),$);\n" ++
+                "#32=IFCINDEXEDPOLYCURVE(#30," ++ rings ++ "#33=IFCINDEXEDPOLYCURVE(#30," ++ holes ++ "#34=IFCINDEXEDPOLYCURVE(#30,(IFCLINEINDEX((9,10,11,12,9))),$);\n" ++
+                "#36=IFCARBITRARYPROFILEDEFWITHVOIDS(.AREA.,$,#32,(#33,#34));\n#37=IFCDIRECTION((0.9396926207859084," ++ sine ++ "));\n#38=IFCDIRECTION((" ++ negative ++ ",0.9396926207859084));\n" ++
+                "#39=IFCCARTESIANTRANSFORMATIONOPERATOR2D(#37,#38,#4,1.);\n#41=IFCDERIVEDPROFILEDEF(.AREA.,$,#36,#39,$);\n#40=IFCEXTRUDEDAREASOLIDTAPERED(#36,$,#1,3.,#41);";
+        }
+    };
+    inline for (.{
+        .{ path ++ comptime sections.of("0.0001", "0.00085"), true },
+        .{ path ++ comptime sections.of("0.001", "0.00175"), false },
+        .{ comptime turned.of("0.02", "0.1", "0.3420201433256687", "-0.3420201433256687"), true },
+        // Turned the other way, the long wall bows away from the small void.
+        .{ comptime turned.of("0.02", "0.1", "-0.3420201433256687", "0.3420201433256687"), false },
+        .{ comptime turned.of("0.3", "0.4", "0.3420201433256687", "-0.3420201433256687"), false },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        const text = comptime product("IFC4X3_ADD2", case[0], "#40");
+        var report: diag.Report = .{ .mode = .strict };
+        if (case[1]) {
+            try std.testing.expectError(error.IncompleteGeometry, prepare(text, &report));
+            try std.testing.expectEqual(1, report.counts.unsupported_items + report.counts.failed_items);
+        } else {
+            const triangles = try prepare(text, &report);
+            defer a.free(triangles);
+            try std.testing.expectEqual(1, report.counts.emitted_items);
+            try std.testing.expectEqual(0, report.observed_count);
+        }
     }
 }

@@ -10,6 +10,7 @@ const vec = @import("vec.zig");
 const curves = @import("../analytic/curves.zig");
 const units = @import("../units.zig");
 const mesh = @import("pure_mesh.zig");
+const wall_check = @import("wall_check.zig");
 const Quality = @import("curve_quality.zig").Resolved;
 const A = std.mem.Allocator;
 const P = vec.Vec2;
@@ -384,6 +385,8 @@ pub noinline fn build(file: *const parser.IfcFile, a: A, item: Entity, quality: 
     }
     const width: u32 = @intCast(n);
     var next: usize = 0;
+    var strip = triangles.items.len;
+    var twisted = false;
     for (0..vertices.len - n) |i| {
         const j: u32 = @intCast(i);
         const k = j - j % width + following.items[i % n];
@@ -391,6 +394,7 @@ pub noinline fn build(file: *const parser.IfcFile, a: A, item: Entity, quality: 
             // Choosing either diagonal biases the signed volume of a
             // twisted side. The bilinear centre gives their exact mean.
             next += 1;
+            twisted = true;
             const center: u32 = @intCast(loft.vertices.items.len);
             const d1 = vec.add(vertices[j], vertices[k + width]);
             const d2 = vec.add(vertices[k], vertices[j + width]);
@@ -400,6 +404,15 @@ pub noinline fn build(file: *const parser.IfcFile, a: A, item: Entity, quality: 
             triangles.appendAssumeCapacity(.{ j, k, k + width });
             triangles.appendAssumeCapacity(.{ j, k + width, j + width });
         }
+        if (i % n != n - 1) continue;
+        // `collides` settles flat walls. Triangles stand off twisted ones, and
+        // a bend twists even the walls of an unchanging section.
+        if (twisted or !curve.isType("IFCPOLYLINE")) {
+            const along = vec.sub(vertices[i + 1], vertices[i + 1 - n]);
+            if (try wall_check.cross(a, loft.vertices.items, triangles.items[strip..], along)) return error.UnsupportedEntity;
+        }
+        strip = triangles.items.len;
+        twisted = false;
     }
     return .{ .verts = loft.vertices.items, .tris = triangles.items, .verts_are_welded = true };
 }
@@ -564,6 +577,49 @@ test "a finely sampled section stops the loft before the others are sampled" {
         for (&sections, file.byId(id).?.listAt(1).?) |*section, ref| section.* = file.byId(ref.value.asRef().?).?;
         const coarse = Quality{ .chord_error = 2.5e-4, .max_angle = 0.1, .max_segments = 4096 };
         try std.testing.expectEqual(256, (try mapping.loftRings(&file, fixed.allocator(), &sections, coarse, 256)).len);
+    }
+}
+
+test "a section with many fine voids stops at the limit before sampling them all" {
+    const fixture = @import("../testing/step_fixture.zig");
+    @setEvalBranchQuota(200000);
+    comptime var circles: []const u8 = "";
+    comptime var voids: []const u8 = "#102";
+    inline for (0..48) |i| {
+        const id = 100 + 3 * i;
+        circles = circles ++ std.fmt.comptimePrint("#{d}=IFCCARTESIANPOINT(({d}.,0.));\n#{d}=IFCAXIS2PLACEMENT2D(#{d},$);\n#{d}=IFCCIRCLE(#{d},1.);\n", .{ id, 3 * i, id + 1, id, id + 2, id + 1 });
+        if (i != 0) voids = voids ++ std.fmt.comptimePrint(",#{d}", .{id + 2});
+    }
+    const text = comptime fixture.document("IFC4X3_ADD2", &.{
+        "#1=IFCCARTESIANPOINT((0.,0.,0.));",
+        "#2=IFCCARTESIANPOINT((0.,4.,0.));",
+        "#3=IFCPOLYLINE((#1,#2));",
+        "#4=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(0.),$,$,$,#3);",
+        "#5=IFCAXIS2PLACEMENTLINEAR(#4,$,$);",
+        "#6=IFCCARTESIANPOINTLIST2D(((-2.,-2.),(143.,-2.),(143.,2.),(-2.,2.)),$);",
+        "#7=IFCINDEXEDPOLYCURVE(#6,(IFCLINEINDEX((1,2,3,4,1))),$);",
+        circles,
+        "#8=IFCARBITRARYPROFILEDEFWITHVOIDS(.AREA.,$,#7,(" ++ voids ++ "));",
+        "#9=IFCSECTIONEDSOLIDHORIZONTAL(#3,(" ++ repeated("#8,#8", 128) ++ "),(" ++ repeated("#5,#5", 128) ++ "));",
+        // One boundary that repeats an arc, far too long before it ends.
+        "#10=IFCCOMPOSITECURVESEGMENT(.CONTINUOUS.,.T.,#12);",
+        "#11=IFCCOMPOSITECURVE((" ++ repeated("#10", 200) ++ "),.F.);",
+        "#12=IFCTRIMMEDCURVE(#102,(IFCPARAMETERVALUE(0.)),(IFCPARAMETERVALUE(3.)),.T.,.PARAMETER.);",
+        "#13=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#11);",
+        "#14=IFCSECTIONEDSOLIDHORIZONTAL(#3,(" ++ repeated("#13,#13", 128) ++ "),(" ++ repeated("#5,#5", 128) ++ "));",
+        "#15=IFCSIUNIT(*,.PLANEANGLEUNIT.,$,.RADIAN.);",
+        "#16=IFCUNITASSIGNMENT((#15));",
+        "#17=IFCPROJECT('project',$,$,$,$,$,$,$,#16);",
+    });
+    var file = try parser.parseBytes(std.testing.allocator, text, "voids.ifc");
+    defer file.deinit();
+    const memory = try std.testing.allocator.alloc(u8, 2 << 20);
+    defer std.testing.allocator.free(memory);
+    const quality = Quality{ .chord_error = 1e-6, .max_angle = 0.1, .max_segments = 4096 };
+    for ([_]u64{ 9, 14 }) |id| {
+        errdefer std.debug.print("solid #{d}\n", .{id});
+        var fixed = std.heap.FixedBufferAllocator.init(memory);
+        try std.testing.expectError(error.UnsupportedEntity, build(&file, fixed.allocator(), file.byId(id).?, quality));
     }
 }
 

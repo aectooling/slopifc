@@ -44,8 +44,10 @@ pub noinline fn build(file: *const File, arena: std.mem.Allocator, item: Entity,
     try context.MeshType.checkCounts(2 * count, @intCast(total_faces));
     var tris = std.ArrayList([3]u32).initBuffer(try arena.alloc([3]u32, @intCast(total_faces)));
     const rings = try arena.alloc([]tax.Point3, a.len);
+    var twisted = false;
     for (0..2) |cap| {
         const base: u32 = @intCast(cap * count);
+        const sides = tris.items.len;
         var offset: usize = 0;
         for (ends[cap], rings, 0..) |r, *ring, k| {
             ring.* = verts[base + offset ..][0..r.len];
@@ -65,6 +67,9 @@ pub noinline fn build(file: *const File, arena: std.mem.Allocator, item: Entity,
                     if (((winding > 0) != (dir[2] > 0)) != (k != 0)) std.mem.swap(u32, &lo, &hi);
                     const c = hi + base;
                     const d = lo + base;
+                    const below = vec.sub(verts[hi], verts[lo]);
+                    const above = vec.sub(verts[c], verts[d]);
+                    if (@abs(vec.cross(below, above)[2]) > 1e-10 * vec.length(below) * vec.length(above)) twisted = true;
                     if (diagonal(verts[lo], verts[c]) <= diagonal(verts[hi], verts[d])) {
                         tris.appendSliceAssumeCapacity(&.{ .{ lo, hi, c }, .{ lo, c, d } });
                     } else tris.appendSliceAssumeCapacity(&.{ .{ lo, hi, d }, .{ hi, c, d } });
@@ -72,6 +77,8 @@ pub noinline fn build(file: *const File, arena: std.mem.Allocator, item: Entity,
             }
             offset += r.len;
         }
+        // Flat triangles stand off a twisted side and can reach a void behind it.
+        if (twisted and try context.wall_check.cross(arena, verts, tris.items[sides..], sweep)) return error.UnsupportedEntity;
         const normal: tax.Vec3 = .{ 0, 0, if ((cap == 1) == (dir[2] > 0)) @as(f64, 1) else -1 };
         try capTriangles(arena, rings, normal, base, &tris, count + 2 * (rings.len - 1) - 2);
     }

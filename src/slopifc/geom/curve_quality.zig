@@ -27,12 +27,31 @@ pub const Plan = struct {
     alloc: std.mem.Allocator,
     counts: std.ArrayListUnmanaged(usize) = .empty,
     next: usize = 0,
+    /// Chords and authored lines of one section, checked before each curve is
+    /// sampled. A section has at least as many points.
+    spent: usize = 0,
+    limit: usize,
 
-    fn take(self: *Plan, needed: usize) error{OutOfMemory}!usize {
+    pub fn restart(self: *Plan) void {
+        self.next = 0;
+        self.spent = 0;
+    }
+
+    pub fn exceeded(self: *const Plan) bool {
+        return self.spent > self.limit;
+    }
+
+    fn spend(self: *Plan, lines: usize) error{GeometryTooLarge}!void {
+        self.spent +|= lines;
+        if (self.exceeded()) return error.GeometryTooLarge;
+    }
+
+    fn take(self: *Plan, needed: usize) error{ OutOfMemory, GeometryTooLarge }!usize {
         if (self.next == self.counts.items.len) try self.counts.append(self.alloc, needed);
         const count = &self.counts.items[self.next];
         self.next += 1;
         count.* = @max(count.*, needed);
+        try self.spend(count.*);
         return count.*;
     }
 };
@@ -75,6 +94,11 @@ pub const Resolved = struct {
 
     pub fn withTransform(self: Resolved, matrix: [16]f64) Error!Resolved {
         return self.withStretch(try stretchBound(matrix));
+    }
+
+    /// Counts authored lines towards the limit of a loft's section.
+    pub fn spendLines(self: Resolved, points: usize) error{GeometryTooLarge}!void {
+        if (self.plan) |plan| try plan.spend(points -| 1);
     }
 
     pub fn segments(self: Resolved, radius: f64, span: f64, minimum: u32) Error!usize {

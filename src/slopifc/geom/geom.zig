@@ -72,6 +72,7 @@ test {
     _ = @import("profile_sections.zig");
     _ = @import("sectioned_solid.zig");
     _ = @import("void_match.zig");
+    _ = @import("wall_check.zig");
 }
 
 /// Build + tessellate the extrude node a product mapper returned. Null when the
@@ -4328,6 +4329,7 @@ pub const PolyContext = struct {
     pub const check_caps = checkOrdinaryExtrudeCoordinates;
     pub const check_holes = checkExtrudeHoleSeparation;
     pub const vec = @import("vec.zig");
+    pub const wall_check = @import("wall_check.zig");
     pub const taxonomy = taxonomy_mod;
     pub const mapping = mapping_mod;
     pub const file = @import("../parser/ifc_file.zig");

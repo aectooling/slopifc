@@ -88,7 +88,10 @@ pub noinline fn match(arena: std.mem.Allocator, from: []const P, to: []const P) 
     }
     // Another pairing is as good when voids can trade places in a circle at no
     // cost. Drop voids that have nowhere to go until only such circles remain.
-    const tolerance = 1e-6 * largest;
+    // The tolerance only covers rounding, in the positions and in the prices.
+    var reach: f64 = @sqrt(largest);
+    for (from, to) |p, q| reach = @max(reach, @abs(p[0]), @abs(p[1]), @abs(q[0]), @abs(q[1]));
+    const tolerance = 16 * std.math.floatEps(f64) * @as(f64, @floatFromInt(n)) * reach * @sqrt(largest);
     const open = visited[0..n];
     @memset(open, true);
     var left = n;
@@ -121,6 +124,11 @@ test "voids pair by least movement whatever their order, shift or scale" {
     // One whole spacing to the side, and stretched: nearest voids would mispair.
     try std.testing.expectEqualSlices(u32, &.{ 3, 1, 0, 2 }, try match(a, &row, &.{ .{ 3, 5 }, .{ 2, 5 }, .{ 4, 5 }, .{ 1, 5 } }));
     try std.testing.expectEqualSlices(u32, &.{ 3, 2, 1, 0 }, try match(a, &row, &.{ .{ 1012, 0 }, .{ 1008, 0 }, .{ 1004, 0 }, .{ 1000, 0 } }));
+    // A distant void does not make its close neighbours interchangeable.
+    const spread = [_]P{ .{ 0, 0 }, .{ 0.5, 0 }, .{ 1000, 0 } };
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2 }, try match(a, &spread, &spread));
+    try std.testing.expectEqualSlices(u32, &.{ 2, 0, 1 }, try match(a, &spread, &.{ spread[1], spread[2], spread[0] }));
+    try std.testing.expectError(error.UnsupportedEntity, match(a, &.{ .{ 0, 0 }, .{ 0.5, 0 }, .{ 1000, 0 } }, &.{ .{ 0.25, 0.25 }, .{ 0.25, -0.25 }, .{ 1000, 0 } }));
     // A quarter turn leaves two equal choices, half a step round a triangle three.
     try std.testing.expectError(error.UnsupportedEntity, match(a, &.{ .{ -1, 0 }, .{ 1, 0 } }, &.{ .{ 0, -1 }, .{ 0, 1 } }));
     const h = @sqrt(3.0) / 2.0;
