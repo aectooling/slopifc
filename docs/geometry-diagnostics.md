@@ -349,7 +349,7 @@ actually falls back, so diagnostics do not change retry or strict decisions.
 | `invalid_geometry` | `invalid_index` | model | A swept-disk indexed rail refers outside its point list or has malformed indices. | Repair the named segment indices. |
 | `invalid_geometry` | `invalid_point` | model | A swept-disk rail point is non-finite, not 3D, or cannot define the requested circle. | Repair the point/arc definition. |
 | `invalid_geometry` | `cycle` | model | A swept-disk directrix recursively references itself. | Remove the cyclic reference. |
-| `invalid_geometry` | `invalid_direction` | model | A rail/placement direction is unusable, reverses at a join, or contradicts declared tangent continuity. | Repair the direction or transition. |
+| `invalid_geometry` | `invalid_direction` | model | A rail/placement direction is unusable, reverses at a join, or contradicts declared tangent continuity, or the faces of a closed shell point inward. | Repair the direction or transition, or reverse the faces of the shell. |
 | `invalid_geometry` | `non_reference_member` | model | A composite segment member is not an entity reference. | Repair the segment list. |
 | `unsupported_item` | `unsupported_profile` | engine | The profile form is outside the implemented mapping path. | — |
 | `invalid_geometry` | `unspecified` | unknown | No more precise cause was observable at this site. | — |
@@ -409,7 +409,7 @@ actually falls back, so diagnostics do not change retry or strict decisions.
 | `opening_fallback` | `alternate_representation` | unknown | A non-preferred representation was used; attribution alone cannot establish fault. | — |
 | `opening_fallback` | `non_reference_member` | model | An aggregate or reference attribute contains a non-reference value. | Rebuild the owning topology/representation and re-export valid entity references. |
 | `opening_fallback` | `empty_representation` | model | A present representation has no usable item aggregate. | Regenerate the element/type Body representation with its intended items. |
-| `opening_fallback` | `opening_no_intersection` | model | Swept bounds prove the uncut opening is disjoint from its host. | Move/resize the opening to cut its intended host and check the host relationship. |
+| `opening_fallback` | `opening_no_intersection` | model | The opening is disjoint from every Body item of its host. | Move/resize the opening to cut its intended host and check the host relationship. |
 | `unsupported_boolean` | `unspecified` | engine | No more precise cause was observable at this site. | — |
 | `unsupported_boolean` | `unsupported_type` | engine | The engine does not implement the supplied entity/operator type. | — |
 | `unsupported_boolean` | `unsupported_operator` | engine | The Boolean operator is valid IFC but not implemented by this engine path. | — |

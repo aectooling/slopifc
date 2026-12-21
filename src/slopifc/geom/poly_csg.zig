@@ -3,9 +3,6 @@
 //! finished solid is stored. The arena takes its memory from the allocator of
 //! the mesh, because callers' scratch cannot take any back.
 const std = @import("std");
-// In the browser build the size-optimized module shares the mapper's actual
-// types and callbacks through its root. Direct CLI/test builds use the same
-// context through their ordinary relative import.
 const geom = @import("geom.zig").PolyContext;
 const planar = @import("planar_boolean.zig");
 const v = geom.vec;
@@ -18,27 +15,55 @@ const File = geom.file.IfcFile;
 const Entity = geom.entity.EntityInstance;
 const Issues = geom.diagnostic.Issues;
 const Quality = ?geom.quality_options.Resolved;
+const Bound = geom.Bound;
 
 pub const PolySolid = geom.taxonomy.Faceted;
 pub const Budget = planar.Budget;
 pub const Op = planar.Op;
 pub const evaluate = planar.evaluate;
-const E = error{ OutOfMemory, BooleanOperationFailed, UnsupportedBooleanOperand };
+const E = planar.Error || error{UnsupportedBooleanOperand};
 
 /// Any tree can be written with few entities that refer to shared operands
 /// over and over. This bounds the visits, whatever the shape of the tree.
 pub const max_nodes = 65_536;
 const memory_limit = 64 * 1024 * 1024;
 
-/// A closed operand with its faces turned outward.
-pub fn admit(a: A, budget: *Budget, solid: PolySolid) E!PolySolid {
-    for (solid.tris) |t| for (t) |id| if (id >= solid.verts.len) return error.UnsupportedBooleanOperand;
-    return planar.close(a, budget, solid) catch |err| if (err == error.OutOfMemory or budget.work == 0) err else error.UnsupportedBooleanOperand;
+/// The finest distance that any context of the model declares to matter, or a
+/// hundredth of a millimetre as most models do.
+fn precisionOf(file: *const File) f64 {
+    var finest: f64 = 0;
+    var contexts = file.byType("IFCGEOMETRICREPRESENTATIONCONTEXT");
+    for (0..64) |_| {
+        const context = contexts.next() orelse break;
+        const value = (context.valueAt(3) orelse continue).asReal() orelse continue;
+        if (std.math.isFinite(value) and value > 0 and (finest == 0 or value < finest)) finest = value;
+    }
+    return if (finest > 0) finest else 1e-5 / (geom.units.resolveAssignedLength(file) orelse 1);
 }
 
-/// The volume between two outlines with corresponding points. The caps are
-/// fans. Evaluation keeps only their outline, so a concave cap may overlap
-/// itself here.
+/// A closed operand whose faces point outward.
+fn admit(a: A, budget: *Budget, solid: PolySolid) E!PolySolid {
+    return planar.close(a, budget, solid) catch |err| if (err == error.BooleanOperationFailed) error.UnsupportedBooleanOperand else err;
+}
+
+/// Shells that enclose their volume from the wrong side are common enough to
+/// read, but they are reported.
+fn outward(a: A, solid: PolySolid, issues: ?*Issues, id: u64) E!PolySolid {
+    for (solid.tris) |t| for (t) |corner| if (corner >= solid.verts.len) return error.UnsupportedBooleanOperand;
+    if (!(planar.volume6(solid) < 0)) return solid;
+    geom.diagnostic.noteDetail(issues, .invalid_geometry, .invalid_direction, id);
+    return flipped(a, solid);
+}
+
+fn flipped(a: A, solid: PolySolid) E!PolySolid {
+    const tris = try a.dupe(Tri, solid.tris);
+    for (tris) |*t| std.mem.swap(u32, &t[0], &t[1]);
+    return .{ .verts = solid.verts, .tris = tris };
+}
+
+/// The volume between two outlines with corresponding points, whichever way
+/// they turn. The caps are fans. Evaluation keeps only their outline, so a
+/// concave cap may overlap itself here.
 fn loft(a: A, base: []const V, top: []const V) E!PolySolid {
     if (base.len < 3 or base.len > std.math.maxInt(u32) / 8) return error.UnsupportedBooleanOperand;
     const n: u32 = @intCast(base.len);
@@ -55,7 +80,8 @@ fn loft(a: A, base: []const V, top: []const V) E!PolySolid {
         tris.appendAssumeCapacity(.{ k, j, j + n });
         tris.appendAssumeCapacity(.{ k, j + n, k + n });
     }
-    return .{ .verts = verts, .tris = tris.items };
+    const solid: PolySolid = .{ .verts = verts, .tris = tris.items };
+    return if (planar.volume6(solid) < 0) flipped(a, solid) else solid;
 }
 
 pub fn extrude(a: A, base: []const V, dir: V, depth: f64) E!PolySolid {
@@ -157,7 +183,7 @@ fn halfSpace(a: A, budget: *Budget, file: *File, item: Entity, box: planar.Box, 
     if (!open) return prism;
     // The line across a reported gap may cross the rest of the boundary. Keep
     // what that encloses in either direction.
-    return evaluate(a, budget, &.{prism}, &.{try loft(a, top, base)}, .join);
+    return evaluate(a, budget, &.{prism}, &.{try flipped(a, prism)}, .join);
 }
 
 fn isHalfSpace(item: Entity) bool {
@@ -185,6 +211,8 @@ const Tree = struct {
     quality: Quality,
     budget: *Budget,
     nodes: *usize,
+    /// Whether an operand is bound to follow its source faces.
+    faceted: bool = false,
     /// The entity to blame for a failure.
     culprit: u64 = 0,
 
@@ -209,8 +237,10 @@ const Tree = struct {
                 const first = try geom.reference(tree.file, item, 1, tree.issues);
                 const second = try geom.reference(tree.file, item, 2, tree.issues);
                 for ([_]Entity{ first, second }) |child| if (!geom.legal_operand(tree.file, child)) return geom.issue(tree.issues, error.InvalidBoolean, .unexpected_type, child.id);
-                try stack.append(a, .{ .id = item.id, .op = op, .second = second });
-                item = first;
+                // The bounded operand of an intersection may be either one.
+                const swap = op == .intersect and isHalfSpace(first) and !isHalfSpace(second);
+                try stack.append(a, .{ .id = item.id, .op = op, .second = if (swap) first else second });
+                item = if (swap) second else first;
                 continue;
             }
             if (mapping.sameType(item.type_name, "IFCCSGSOLID")) {
@@ -282,17 +312,17 @@ const Tree = struct {
             try geom.errors_mod.propagateResource(err);
             return error.UnsupportedBooleanOperand;
         };
+        tree.faceted = tree.faceted or geom.ordinary_faceted(item);
         var value: Value = .{ .box = .of(solid.verts) };
-        try value.add.append(tree.a, try tree.place(solid));
+        try value.add.append(tree.a, try tree.place(try outward(tree.a, solid, tree.issues, item.id)));
         return value;
     }
 
     fn place(tree: *Tree, solid: PolySolid) E!PolySolid {
         const verts = try tree.a.alloc(V, solid.verts.len);
         for (solid.verts, verts) |p, *q| q.* = tree.transform.transformPoint(p);
-        const tris = try tree.a.dupe(Tri, solid.tris);
-        if (tree.reflected) for (tris) |*t| std.mem.swap(u32, &t[0], &t[1]);
-        return admit(tree.a, tree.budget, .{ .verts = verts, .tris = tris });
+        const placed: PolySolid = .{ .verts = verts, .tris = solid.tris };
+        return admit(tree.a, tree.budget, if (tree.reflected) try flipped(tree.a, placed) else placed);
     }
 
     fn source(tree: *Tree, item: Entity) !PolySolid {
@@ -332,14 +362,15 @@ fn fromMesh(a: A, mesh: geom.MeshType) E!PolySolid {
     return .{ .verts = verts, .tris = std.mem.bytesAsSlice(Tri, std.mem.sliceAsBytes(mesh.tris)) };
 }
 
-fn toMesh(allocator: A, solid: PolySolid) geom.GeomError!geom.MeshType {
+fn toMesh(allocator: A, solid: PolySolid, measured: ?*?Bound) geom.GeomError!geom.MeshType {
     if (solid.tris.len == 0) return geom.MeshType.empty(allocator);
-    return (try geom.build_mesh(allocator, solid, null)) orelse error.BooleanOperationFailed;
+    return (try geom.build_mesh(allocator, solid, measured)) orelse error.BooleanOperationFailed;
 }
 
 /// Evaluates a boolean item into one closed mesh, which is empty when nothing
-/// remains. `transform` places the item in the frame of the mesh.
-pub noinline fn evaluateBooleanTree(mesh_alloc: A, openings: *const geom.openings.OpeningsIndex, file: *File, item: Entity, transform: Mat4, placement: Mat4, issues: ?*Issues, quality: Quality) geom.GeomError!geom.MeshType {
+/// remains. `transform` places the item in the frame of the mesh. The result
+/// is measured when one of its operands would be.
+pub noinline fn evaluateBooleanTree(mesh_alloc: A, openings: *const geom.openings.OpeningsIndex, file: *File, item: Entity, transform: Mat4, placement: Mat4, issues: ?*Issues, quality: Quality, measured: ?*?Bound) geom.GeomError!geom.MeshType {
     @branchHint(.cold);
     var limit = geom.limit.LimitedAllocator.init(mesh_alloc, memory_limit);
     var arena = std.heap.ArenaAllocator.init(limit.allocator());
@@ -350,7 +381,7 @@ pub noinline fn evaluateBooleanTree(mesh_alloc: A, openings: *const geom.opening
         return error.IncompleteGeometry;
     };
     var unreported: Issues = .{};
-    var budget: Budget = .{ .scratch = limit.allocator() };
+    var budget: Budget = .{ .scratch = limit.allocator(), .precision = precisionOf(file) };
     var nodes: usize = max_nodes;
     var tree: Tree = .{
         .a = a,
@@ -374,21 +405,25 @@ pub noinline fn evaluateBooleanTree(mesh_alloc: A, openings: *const geom.opening
             error.BooleanDepthExceeded => .depth_limit,
             error.BooleanCycle => .cycle,
             error.InvalidBoolean => .invalid_attribute,
-            error.BooleanOperationFailed => if (budget.work == 0) .resource_limit else .boolean_operation_failed,
-            error.OutOfMemory => if (limit.last_failure_was_limit) return geom.issue(issues, error.BooleanOperationFailed, .resource_limit, tree.culprit) else return err,
-            else => return err,
+            error.BooleanOperationFailed => .boolean_operation_failed,
+            else => if (exhausted(err, &budget, &limit)) return geom.issue(issues, error.BooleanOperationFailed, .resource_limit, tree.culprit) else return err,
         };
         return geom.issue(issues, err, detail, tree.culprit);
     };
     if (issues == null and unreported.incomplete()) return error.IncompleteGeometry;
-    return toMesh(mesh_alloc, solid);
+    return toMesh(mesh_alloc, solid, if (tree.faceted) measured else null);
+}
+
+/// Whether the limits of this evaluation caused the error.
+fn exhausted(err: anyerror, budget: *const Budget, limit: *const geom.limit.LimitedAllocator) bool {
+    return err == error.GeometryTooLarge and budget.work == 0 or err == error.OutOfMemory and limit.last_failure_was_limit;
 }
 
 /// Subtracts one sweep from a closed mesh.
 pub fn subtractSweep(mesh_alloc: A, a: A, mesh: geom.MeshType, base: []const V, dir: V, depth: f64) geom.GeomError!geom.MeshType {
     var budget: Budget = .{ .scratch = mesh_alloc };
     const body = try admit(a, &budget, try fromMesh(a, mesh));
-    return toMesh(mesh_alloc, try evaluate(a, &budget, &.{body}, &.{try admit(a, &budget, try extrude(a, base, dir, depth))}, .subtract));
+    return toMesh(mesh_alloc, try evaluate(a, &budget, &.{body}, &.{try admit(a, &budget, try extrude(a, base, dir, depth))}, .subtract), null);
 }
 
 pub const Subtraction = struct {
@@ -399,29 +434,36 @@ pub const Subtraction = struct {
 
 /// Subtracts all openings of `host` from one of its finished items. The mesh
 /// is replaced only by a complete result, and any other solid may be a cutter.
-/// `report_misses` includes sweeps among the host's own openings that miss it.
-pub noinline fn subtractOpenings(mesh_alloc: A, openings: *const geom.openings.OpeningsIndex, file: *File, host: Entity, mesh: *geom.MeshType, placement: Mat4, report_misses: bool, issues: ?*Issues, quality: Quality) geom.GeomError!Subtraction {
+/// `measured` is the bound of the mesh, if known, and then of the result.
+pub noinline fn subtractOpenings(mesh_alloc: A, openings: *const geom.openings.OpeningsIndex, file: *File, host: Entity, mesh: *geom.MeshType, placement: Mat4, issues: ?*Issues, quality: Quality, measured: ?*?Bound) geom.GeomError!Subtraction {
     @branchHint(.cold);
     var limit = geom.limit.LimitedAllocator.init(mesh_alloc, memory_limit);
     var arena = std.heap.ArenaAllocator.init(limit.allocator());
     defer arena.deinit();
-    var cutting: Cutting = .{ .a = arena.allocator(), .issues = issues, .report_misses = report_misses, .budget = .{ .scratch = limit.allocator() } };
+    const progress = geom.openings.progressOf(openings, host.id);
+    var cutting: Cutting = .{ .a = arena.allocator(), .issues = issues, .met = if (progress) |p| p.met else &.{}, .budget = .{ .scratch = limit.allocator(), .precision = precisionOf(file) } };
     const solid = cutting.run(openings, file, host, mesh.*, placement, quality) catch |err| {
-        if (err != error.OutOfMemory or !limit.last_failure_was_limit) return err;
-        cutting.skip(.resource_limit, geom.openings.firstOpeningId(openings, host.id));
+        if (!exhausted(err, &cutting.budget, &limit)) return err;
+        cutting.skipAll(.resource_limit, geom.openings.firstOpeningId(openings, host.id));
         return .{ .incomplete = true };
     };
     const result = solid orelse return .{ .incomplete = cutting.incomplete };
-    const cut = try toMesh(mesh_alloc, result);
+    var stored: ?Bound = null;
+    const cut = try toMesh(mesh_alloc, result, &stored);
     mesh.deinit();
     mesh.* = cut;
+    if (progress) |p| p.cut = true;
+    if (measured) |out| if (out.*) |bound| {
+        out.* = geom.add_bounds(bound, stored orelse @splat(0));
+    };
     return .{ .cut_any = true, .incomplete = cutting.incomplete };
 }
 
 const Cutting = struct {
     a: A,
     issues: ?*Issues,
-    report_misses: bool,
+    /// Marks the direct openings that are cut or reported here.
+    met: []bool = &.{},
     budget: Budget,
     incomplete: bool = false,
 
@@ -432,17 +474,24 @@ const Cutting = struct {
         self.incomplete = true;
     }
 
+    /// Reports once that no opening can be cut.
+    fn skipAll(self: *Cutting, detail: geom.diagnostic.Detail, id: u64) void {
+        @memset(self.met, true);
+        self.skip(detail, id);
+    }
+
+    /// Null when the openings leave the mesh as it is.
     fn run(self: *Cutting, index: *const geom.openings.OpeningsIndex, file: *File, host: Entity, mesh: geom.MeshType, placement: Mat4, quality: Quality) geom.GeomError!?PolySolid {
         const a = self.a;
         var openings: std.ArrayList(Entity) = .empty;
         const direct = try geom.openings.openingsForHostIndexed(a, index, host.id, &openings);
         if (openings.items.len == 0) {
-            self.skip(.unsupported_opening, geom.openings.firstOpeningId(index, host.id));
+            self.skipAll(.unsupported_opening, geom.openings.firstOpeningId(index, host.id));
             return null;
         }
         const body = admit(a, &self.budget, try fromMesh(a, mesh)) catch |err| {
-            if (err == error.OutOfMemory) return err;
-            self.skip(.unsupported_opening, openings.items[0].id);
+            if (err != error.UnsupportedBooleanOperand) return err;
+            self.skipAll(.unsupported_opening, openings.items[0].id);
             return null;
         };
         const box = planar.Box.of(body.verts);
@@ -456,11 +505,9 @@ const Cutting = struct {
             // An opening shared with other parts may miss this one. Only its
             // bounds need to be trustworthy then.
             var reaches = false;
-            var swept = true;
             var failure: ?u64 = null;
             const first = cutters.items.len;
             for (items) |item| {
-                swept = swept and item.item.isType("IFCEXTRUDEDAREASOLID");
                 const transform = Mat4.mul(to_host, Mat4.mul(position, item.transform));
                 const frame = geom.affine(transform) orelse {
                     observed.addDetail(.opening_fallback, .invalid_placement, opening.id);
@@ -476,7 +523,7 @@ const Cutting = struct {
                     const value = tree.operand(item.item) catch |err| break :solve err;
                     break :solve tree.solids(value);
                 } catch |err| {
-                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                    if (err == error.OutOfMemory or self.budget.work == 0) return err;
                     if (failure == null) failure = item.item.id;
                     // The bounds of a shell with gaps still tell where it is.
                     const bounds = tree.source(item.item) catch |reason| {
@@ -486,20 +533,17 @@ const Cutting = struct {
                     };
                     var far: planar.Box = .{};
                     for (bounds.verts) |p| far.add(transform.transformPoint(p));
-                    if (box.overlaps(far, 0)) reaches = true;
+                    if (box.overlaps(far)) reaches = true;
                     continue;
                 };
-                for (solids) |solid| if (solid.tris.len > 0 and box.overlaps(.of(solid.verts), 0)) {
+                for (solids) |solid| if (solid.tris.len > 0 and box.overlaps(.of(solid.verts))) {
                     reaches = true;
                     try cutters.append(a, .{ .solid = solid, .opening = opening.id });
                 };
             }
             if (failure != null and reaches) observed.addDetail(.opening_fallback, .unsupported_opening, failure.?);
-            if (!reaches and observed.bits == 0) {
-                if (i < direct and (self.report_misses or !swept)) self.skip(.opening_no_intersection, opening.id);
-                continue;
-            }
-            if (!reaches and i >= direct) continue;
+            if (!reaches and (i >= direct or observed.bits == 0)) continue;
+            if (i < self.met.len) self.met[i] = true;
             if (observed.incomplete()) {
                 if (!observed.has(.opening_fallback)) observed.addDetail(.opening_fallback, .unsupported_opening, opening.id);
                 if (self.issues) |issues| issues.merge(observed);
@@ -507,180 +551,29 @@ const Cutting = struct {
             }
             if (observed.has(.invalid_placement)) cutters.items.len = first;
         }
-        if (cutters.items.len == 0) return null;
-        return try self.cutAll(body, cutters.items);
+        return self.cutAll(body, cutters.items);
     }
 
     /// All cuts at once. If that fails, halve the list until only the openings
-    /// that cannot be cut are left out.
-    fn cutAll(self: *Cutting, body: PolySolid, cutters: []const Cutter) error{OutOfMemory}!PolySolid {
+    /// that cannot be cut are left out. Null when nothing is cut.
+    fn cutAll(self: *Cutting, body: PolySolid, cutters: []const Cutter) error{OutOfMemory}!?PolySolid {
         const solids = try self.a.alloc(PolySolid, cutters.len);
         for (cutters, solids) |cutter, *solid| solid.* = cutter.solid;
-        return evaluate(self.a, &self.budget, &.{body}, solids, .subtract) catch |err| {
+        return planar.subtract(self.a, &self.budget, body, solids) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
-            if (cutters.len == 1 or self.budget.work == 0) {
-                self.skip(if (self.budget.work == 0) .resource_limit else .boolean_operation_failed, cutters[0].opening);
-                return body;
+            if (cutters.len == 1 or err == error.GeometryTooLarge) {
+                self.skip(if (err == error.GeometryTooLarge) .resource_limit else .boolean_operation_failed, cutters[0].opening);
+                return null;
             }
             const half = cutters.len / 2;
-            return self.cutAll(try self.cutAll(body, cutters[0..half]), cutters[half..]);
+            const first = try self.cutAll(body, cutters[0..half]);
+            return try self.cutAll(first orelse body, cutters[half..]) orelse first;
         };
     }
 };
 
 const testing = std.testing;
-
-/// Writes a small model whose parts are products over generated solids.
-const Model = struct {
-    text: std.Io.Writer.Allocating,
-    next: u32 = 100,
-
-    const header = "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\nFILE_NAME('t','2026',('a'),('a'),'a','a','');\n" ++
-        "FILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCDIRECTION((0.,0.,1.));\n#2=IFCCARTESIANPOINT((0.,0.,0.));\n" ++
-        "#3=IFCAXIS2PLACEMENT3D(#2,$,$);\n#4=IFCLOCALPLACEMENT($,#3);\n";
-
-    fn init(a: A) !Model {
-        var model: Model = .{ .text = .init(a) };
-        try model.text.writer.writeAll(header);
-        return model;
-    }
-
-    fn add(m: *Model, comptime format: []const u8, args: anytype) !u32 {
-        try m.text.writer.print("#{d}=", .{m.next});
-        try m.text.writer.print(format ++ ";\n", args);
-        m.next += 1;
-        return m.next - 1;
-    }
-
-    fn point(m: *Model, p: V) !u32 {
-        return m.add("IFCCARTESIANPOINT(({d:.15},{d:.15},{d:.15}))", .{ p[0], p[1], p[2] });
-    }
-
-    fn polyline(m: *Model, points: []const u32) !u32 {
-        try m.text.writer.print("#{d}=IFCPOLYLINE((", .{m.next});
-        for (points, 0..) |id, i| try m.text.writer.print("{s}#{d}", .{ if (i == 0) "" else ",", id });
-        try m.text.writer.writeAll("));\n");
-        m.next += 1;
-        return m.next - 1;
-    }
-
-    /// An extrusion along z.
-    fn box(m: *Model, lo: V, hi: V) !u32 {
-        const at = try m.add("IFCAXIS2PLACEMENT3D(#{d},$,$)", .{try m.point(.{ (lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, lo[2] })});
-        const profile = try m.add("IFCRECTANGLEPROFILEDEF(.AREA.,$,$,{d:.15},{d:.15})", .{ hi[0] - lo[0], hi[1] - lo[1] });
-        return m.add("IFCEXTRUDEDAREASOLID(#{d},#{d},#1,{d:.15})", .{ profile, at, hi[2] - lo[2] });
-    }
-
-    fn brep(m: *Model, lo: V, hi: V) !u32 {
-        var corners: [8]u32 = undefined;
-        for (&corners, 0..) |*id, i| id.* = try m.point(.{ if (i & 1 == 0) lo[0] else hi[0], if (i & 2 == 0) lo[1] else hi[1], if (i & 4 == 0) lo[2] else hi[2] });
-        var faces: [6]u32 = undefined;
-        for (&faces, [_][4]u8{ .{ 0, 2, 3, 1 }, .{ 4, 5, 7, 6 }, .{ 0, 1, 5, 4 }, .{ 2, 6, 7, 3 }, .{ 0, 4, 6, 2 }, .{ 1, 3, 7, 5 } }) |*face, q| {
-            const loop = try m.add("IFCPOLYLOOP((#{d},#{d},#{d},#{d}))", .{ corners[q[0]], corners[q[1]], corners[q[2]], corners[q[3]] });
-            face.* = try m.add("IFCFACE((#{d}))", .{try m.add("IFCFACEOUTERBOUND(#{d},.T.)", .{loop})});
-        }
-        const shell = try m.add("IFCCLOSEDSHELL((#{d},#{d},#{d},#{d},#{d},#{d}))", .{ faces[0], faces[1], faces[2], faces[3], faces[4], faces[5] });
-        return m.add("IFCFACETEDBREP(#{d})", .{shell});
-    }
-
-    fn halfSpace(m: *Model, origin: V, normal: V) !u32 {
-        return m.add("IFCHALFSPACESOLID(#{d},.F.)", .{try m.plane(origin, normal)});
-    }
-
-    fn plane(m: *Model, origin: V, normal: V) !u32 {
-        const axis = try m.add("IFCDIRECTION(({d:.15},{d:.15},{d:.15}))", .{ normal[0], normal[1], normal[2] });
-        const x = if (normal[0] != 0) v.cross(normal, .{ 0, 1, 1 }) else v.cross(normal, .{ 1, 0, 0 });
-        const side = try m.add("IFCDIRECTION(({d:.15},{d:.15},{d:.15}))", .{ x[0], x[1], x[2] });
-        const at = try m.add("IFCAXIS2PLACEMENT3D(#{d},#{d},#{d})", .{ try m.point(origin), axis, side });
-        return m.add("IFCPLANE(#{d})", .{at});
-    }
-
-    fn boolean(m: *Model, op: Op, left: u32, right: u32) !u32 {
-        return m.add("IFCBOOLEANRESULT(.{s}.,#{d},#{d})", .{ switch (op) {
-            .join => "UNION",
-            .intersect => "INTERSECTION",
-            .subtract => "DIFFERENCE",
-        }, left, right });
-    }
-
-    /// A wall over one item, with an opening element per opening item.
-    fn wall(m: *Model, item: u32, openings: []const u32) !u32 {
-        const host = try m.product("IFCWALL", item);
-        for (openings) |opening| {
-            const element = try m.product("IFCOPENINGELEMENT", opening);
-            _ = try m.add("IFCRELVOIDSELEMENT('r',$,$,$,#{d},#{d})", .{ host, element });
-        }
-        return host;
-    }
-
-    fn product(m: *Model, comptime kind: []const u8, item: u32) !u32 {
-        const shape = try m.add("IFCSHAPEREPRESENTATION($,'Body','SolidModel',(#{d}))", .{item});
-        const definition = try m.add("IFCPRODUCTDEFINITIONSHAPE($,$,(#{d}))", .{shape});
-        return m.add(kind ++ "('p',$,$,$,$,#4,#{d},$,$)", .{definition});
-    }
-
-    const Result = struct { volume: f64 = 0, triangles: usize = 0, outcome: geom.diagnostic.Outcome, reason: ?geom.diagnostic.Reason = null, detail: ?geom.diagnostic.Detail = null, sub_id: u64 = 0 };
-
-    /// Prepares one product, strictly unless `mode` says otherwise, and checks
-    /// that its mesh is closed.
-    fn prepare(m: *Model, id: u32, mode: @FieldType(geom.diagnostic.Report, "mode")) !Result {
-        const full = @import("geom.zig");
-        const a = testing.allocator;
-        const source = try std.mem.concat(a, u8, &.{ m.text.written(), "ENDSEC;\nEND-ISO-10303-21;\n" });
-        defer a.free(source);
-        var file = try geom.step_parser.parseBytes(a, source, "model.ifc");
-        defer file.deinit();
-        var context = try full.PreparationContext.init(a, &file);
-        defer context.deinit();
-        var records: [4]geom.diagnostic.Record = undefined;
-        var report: geom.diagnostic.Report = .{ .mode = mode, .records = &records };
-        const groups = (try full.walkElementGrouped(&context, &file, a, file.byId(id).?, .{ .diagnostics = &report }, false)) orelse try a.alloc(full.ItemMesh, 0);
-        defer {
-            for (groups) |*g| g.mesh.deinit();
-            a.free(groups);
-        }
-        var result: Result = .{ .outcome = undefined };
-        for (std.enums.values(geom.diagnostic.Outcome)) |outcome| {
-            if (report.counts.products[@backingInt(outcome)] == 1) result.outcome = outcome;
-        }
-        if (report.details().len > 0) {
-            const first = report.details()[0];
-            result.reason = first.reason;
-            result.detail = first.detail;
-            result.sub_id = first.sub_id;
-        }
-        for (groups) |group| {
-            try expectClosed(group.mesh);
-            result.volume += full.meshSignedVolume6(group.mesh) / 6;
-            result.triangles += group.mesh.nt;
-        }
-        return result;
-    }
-
-    fn expect(m: *Model, id: u32, volume: f64) !Result {
-        const result = try m.prepare(id, .strict);
-        try testing.expectEqual(geom.diagnostic.Outcome.complete, result.outcome);
-        try testing.expectApproxEqRel(volume, result.volume, 1e-5);
-        return result;
-    }
-};
-
-fn expectClosed(mesh: geom.MeshType) !void {
-    var edges: std.AutoHashMapUnmanaged([2][3]u32, i32) = .empty;
-    defer edges.deinit(testing.allocator);
-    for (0..mesh.nt) |t| for (0..3) |i| {
-        var ends: [2][3]u32 = undefined;
-        for (&ends, [_]usize{ i, (i + 1) % 3 }) |*end, corner| for (end, 0..) |*x, axis| {
-            x.* = @bitCast(mesh.verts[3 * mesh.tris[3 * t + corner] + axis] + 0);
-        };
-        const forward = std.mem.order(u32, &ends[0], &ends[1]) == .lt;
-        if (!forward) std.mem.swap([3]u32, &ends[0], &ends[1]);
-        const entry = try edges.getOrPutValue(testing.allocator, ends, 0);
-        entry.value_ptr.* += if (forward) 1 else -1;
-    };
-    var it = edges.valueIterator();
-    while (it.next()) |sum| try testing.expectEqual(0, sum.*);
-}
+const Model = @import("boolean_model.zig").Model;
 
 test "a faceted brep is an operand, an opening and a host" {
     var m = try Model.init(testing.allocator);
@@ -946,15 +839,13 @@ test "openings that cannot be cut leave the others in place" {
     // A face is missing, so the evaluation cannot close the result.
     cutters[1].solid.tris = cutters[1].solid.tris[2..];
     var issues: Issues = .{};
-    var cutting: Cutting = .{ .a = a, .issues = &issues, .report_misses = false, .budget = .{ .scratch = testing.allocator } };
-    var rest = try cutting.cutAll(body, &cutters);
-    try testing.expectApproxEqAbs(@as(f64, 3), solidVolume(rest), 1e-6);
+    var cutting: Cutting = .{ .a = a, .issues = &issues, .budget = .{ .scratch = testing.allocator } };
+    try testing.expectApproxEqAbs(@as(f64, 3), solidVolume((try cutting.cutAll(body, &cutters)).?), 1e-6);
     try testing.expect(issues.has(.opening_fallback) and issues.cause_ids[0] == 11);
     // Without any work left the part stays whole.
     issues = .{};
-    cutting = .{ .a = a, .issues = &issues, .report_misses = false, .budget = .{ .scratch = testing.allocator, .work = 10 } };
-    rest = try cutting.cutAll(body, cutters[0..1]);
-    try testing.expectApproxEqAbs(@as(f64, 4), solidVolume(rest), 1e-6);
+    cutting = .{ .a = a, .issues = &issues, .budget = .{ .scratch = testing.allocator, .work = 10 } };
+    try testing.expectEqual(null, try cutting.cutAll(body, cutters[0..1]));
     try testing.expectEqual(geom.diagnostic.Detail.resource_limit, issues.cause_details[0]);
 }
 
@@ -977,9 +868,9 @@ test "allocation failures in trees and openings are returned" {
     defer geom.openings.deinitOpeningsIndex(&openings, testing.allocator);
     const Case = struct {
         fn run(a: A, f: *File, index: *const geom.openings.OpeningsIndex, item: Entity, wall: Entity) !void {
-            var mesh = try evaluateBooleanTree(a, index, f, item, .identity(), .identity(), null, null);
+            var mesh = try evaluateBooleanTree(a, index, f, item, .identity(), .identity(), null, null, null);
             defer mesh.deinit();
-            const result = try subtractOpenings(a, index, f, wall, &mesh, .identity(), false, null, null);
+            const result = try subtractOpenings(a, index, f, wall, &mesh, .identity(), null, null, null);
             try testing.expect(result.cut_any and !result.incomplete);
         }
     };

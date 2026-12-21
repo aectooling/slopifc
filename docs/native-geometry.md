@@ -53,8 +53,9 @@ engine can tessellate, including `IfcFacetedBrep`, and nest to any depth within
 the node limit. `IfcBooleanClippingResult` only permits `DIFFERENCE`.
 Self-intersecting and degenerate profiles, shells with gaps and solids that
 overlap themselves are rejected. Operations are evaluated on closed solids, and
-the result is one closed boundary without internal faces. Faces closer than 6e-7
-of the largest coordinate merge. Mesh coordinates remain float32. An item is
+the result is one closed boundary without internal faces. Faces merge when they
+are closer than the declared precision or the resolution of f32 where they lie.
+Mesh coordinates remain float32. An item is
 limited to 64 MiB of scratch memory and a fixed amount of work. Exceeding a
 limit fails without publishing an approximate or uncut replacement.
 

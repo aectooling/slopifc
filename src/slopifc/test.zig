@@ -9,6 +9,7 @@ test {
         @import("geom/tapered_extrude.zig"),
         @import("geom/csg_primitives.zig"),
         @import("geom/poly_csg.zig"),
+        @import("geom/boolean_test.zig"),
         @import("validation_preflight.zig"),
         @import("c_abi.zig"),
         @import("native_geometry.zig"),

@@ -17,12 +17,12 @@ runs. Volumes agree with the exact value within 1e-6.
 
 | Openings | 0.2.3 | Now | Triangles now |
 |---:|---:|---:|---:|
-| 10 | 3 ms | 5 ms | 212 |
-| 33 | 311 ms, wall lost | 7 ms | 672 |
-| 100 | 811 ms, wall lost | 18 ms | 2,012 |
-| 200 | 787 ms, wall lost | 35 ms | 4,012 |
-| 1,000 | 814 ms, wall lost | 493 ms | 20,012 |
-| 2,000 | 771 ms, wall lost | 410 ms, uncut and reported | 12 |
+| 10 | 3 ms | 4 ms | 212 |
+| 33 | 214 ms, wall lost | 6 ms | 672 |
+| 100 | 742 ms, wall lost | 15 ms | 2,012 |
+| 200 | 759 ms, wall lost | 38 ms | 4,012 |
+| 1,000 | 805 ms, wall lost | 573 ms | 20,012 |
+| 2,000 | 751 ms, wall lost | 508 ms, uncut and reported | 12 |
 
 The last wall exceeds the 64 MiB of scratch memory for one item. It keeps its
 uncut mesh with an `opening_fallback` / `resource_limit` record, and strict
@@ -42,5 +42,5 @@ Products from the public web-ifc sample models that needed the most triangles:
 | ISSUE_129 | #7526 | 25,188 | 2,024 |
 
 Models with many small evaluations can take longer than before, because every
-operand that is not convex is checked for overlaps with itself. ISSUE_098 went
-from 0.75 s to 1.42 s. ISSUE_129 went from 1.67 s to 0.42 s.
+evaluation checks that its operands and its result are closed. ISSUE_098, with
+2,700 of them, went from 0.71 s to 1.05 s. ISSUE_129 went from 1.79 s to 0.36 s.

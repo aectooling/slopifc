@@ -475,6 +475,9 @@ fn tessellateCompatibleHostVoidsMeasured(
     const direct_count = try void_graph_mod.openingsForHostIndexed(alloc, openings_index, host.id, &openings);
     if (openings.items.len == 0) return null;
 
+    const progress = void_graph_mod.progressOf(openings_index, host.id);
+    const missed = try alloc.alloc(bool, openings.items.len);
+    defer alloc.free(missed);
     var observed: diagnostics.Issues = .{};
     var holes: std.ArrayListUnmanaged([]const taxonomy_mod.Point3) = .empty;
     defer {
@@ -482,19 +485,16 @@ fn tessellateCompatibleHostVoidsMeasured(
         holes.deinit(alloc);
     }
     try holes.appendSlice(alloc, existing_holes);
-    for (openings.items, 0..) |opening, i| {
+    for (openings.items, missed) |opening, *miss| {
         const sweep = (mapping_mod.mapOpeningExtrude(file, alloc, opening, &observed, quality) catch |err| {
             try errors.propagateResource(err);
             return null;
         }) orelse return null;
         const opening_ex = try transformExtrude(alloc, sweep, world_to_host);
         defer alloc.free(opening_ex.base_loop);
-        // An assembly opening can belong entirely to another part. The general
-        // path reports one that is declared on this part and misses it.
-        if (extrudeBoundsDisjoint(host_ex, opening_ex, tolerance)) {
-            if (i >= direct_count) continue;
-            return null;
-        }
+        // It can belong entirely to another item or part.
+        miss.* = extrudeBoundsDisjoint(host_ex, opening_ex, tolerance);
+        if (miss.*) continue;
         if (opening_ex.base_loop.len < 3) return null;
 
         const opening_axis = vec.normalize(opening_ex.dir) orelse return null;
@@ -538,6 +538,8 @@ fn tessellateCompatibleHostVoidsMeasured(
         };
     }
 
+    if (holes.items.len == existing_holes.len) return null;
+
     const mesh = (pure_mesh_mod.tessellateExtrudeWithHolesMeasured(
         mesh_alloc,
         alloc,
@@ -552,6 +554,10 @@ fn tessellateCompatibleHostVoidsMeasured(
     }) orelse return null;
     // Only the route that succeeds reports what it saw of the openings.
     if (issues) |seen| seen.merge(observed);
+    if (progress) |p| {
+        p.cut = true;
+        for (p.met, missed[0..direct_count]) |*met, miss| met.* = met.* or !miss;
+    }
     return mesh;
 }
 
@@ -626,7 +632,7 @@ fn tessellateGeneralHostVoids(
         var host_bound: ?absolute.Bound = null;
         if (!try measureExtrudeOutput(alloc, host_ex, mesh, &host_bound) or !absolute.within(host_bound.?, precision)) return error.IncompleteGeometry;
     }
-    const result = try poly.subtractOpenings(mesh_alloc, openings_index, file, host, &mesh, placement, false, issues, quality);
+    const result = try poly.subtractOpenings(mesh_alloc, openings_index, file, host, &mesh, placement, issues, quality, null);
     incomplete.* = result.incomplete;
     if (!result.cut_any) {
         mesh.deinit();
@@ -3271,11 +3277,8 @@ fn mapBodyItemMeshWithBooleans(
         var mesh = (try mapBodyItemMeshWithBooleans(mesh_alloc, openings_index, file, alloc, item, accum, h, false, placement, null, issues, quality, error_out)) orelse return null;
         errdefer mesh.deinit();
         if (mesh.nt == 0) return mesh;
-        const result = try poly.subtractOpenings(mesh_alloc, openings_index, file, h, &mesh, placement, false, issues, quality);
+        const result = try poly.subtractOpenings(mesh_alloc, openings_index, file, h, &mesh, placement, issues, quality, error_out);
         if (result.incomplete and issues == null and !accum.isIdentity()) return error.IncompleteGeometry;
-        if (result.cut_any) if (error_out) |out| {
-            out.* = null;
-        };
         return mesh;
     };
 
@@ -3300,7 +3303,7 @@ fn mapBodyItemMeshWithBooleans(
             errdefer mesh.deinit();
             if (incomplete_profile and issues == null) return error.IncompleteGeometry;
             if (pending_openings) {
-                const result = try poly.subtractOpenings(mesh_alloc, openings_index, file, host.?, &mesh, placement, true, issues, quality);
+                const result = try poly.subtractOpenings(mesh_alloc, openings_index, file, host.?, &mesh, placement, issues, quality, null);
                 if (result.incomplete and issues == null) return error.IncompleteGeometry;
                 if (result.cut_any) if (error_out) |out| {
                     out.* = null;
@@ -3590,7 +3593,7 @@ fn mapBodyItemMeshWithBooleans(
     }
 
     if (item.isType("IFCBOOLEANCLIPPINGRESULT") or item.isType("IFCBOOLEANRESULT"))
-        return try poly.evaluateBooleanTree(mesh_alloc, openings_index, file, item, accum, placement, issues, quality);
+        return try poly.evaluateBooleanTree(mesh_alloc, openings_index, file, item, accum, placement, issues, quality, error_out);
 
     return mapAdditionalSolid(mesh_alloc, openings_index, file, alloc, item, accum, host, placement, issues, quality, error_out);
 }
@@ -3620,6 +3623,10 @@ pub const PolyContext = struct {
     pub const invalid_placement = invalidSolidPlacement;
     pub const has_voids = hasVoidedProfile;
     pub const closed_faceted = closedFacetedItem;
+    pub const ordinary_faceted = ordinaryFacetedItem;
+    pub const Bound = absolute.Bound;
+    pub const add_bounds = absolute.add;
+    pub const units = @import("../units.zig");
     pub const map_item = mapBodyItemMeshWithBooleans;
     pub const reference = booleanReference;
     pub const legal_operand = legalBooleanOperand;
@@ -3641,7 +3648,7 @@ noinline fn mapAdditionalSolid(mesh_alloc: std.mem.Allocator, openings: *const v
     if (mapping_mod.sameType(item.type_name, "IFCCSGSOLID")) {
         const root = try booleanReference(file, item, 0, issues);
         if (root.isType("IFCBOOLEANRESULT") or root.isType("IFCBOOLEANCLIPPINGRESULT"))
-            return try poly.evaluateBooleanTree(mesh_alloc, openings, file, root, accum, placement, issues, quality);
+            return try poly.evaluateBooleanTree(mesh_alloc, openings, file, root, accum, placement, issues, quality, error_out);
         if (primitives.kind(root) == null) return booleanIssue(issues, error.InvalidBoolean, .unexpected_type, root.id);
         return mapAdditionalSolid(mesh_alloc, openings, file, alloc, root, accum, host, placement, issues, quality, error_out);
     }
@@ -3937,6 +3944,8 @@ fn pairedSheets(mesh: Mesh) bool {
 pub const ItemMesh = struct {
     double_sided_surface: bool = false,
     projected_openings: bool = false,
+    /// Whether it is bound to follow source faces within the declared precision.
+    faceted: bool = false,
     mesh: Mesh,
     /// An inconclusive render proof must be discharged on the final upload/matrix.
     deferred_render: bool = false,
@@ -4095,6 +4104,7 @@ fn hasInvalidMappedTransform(file: *const IfcFile, alloc: std.mem.Allocator, pro
 
 /// Opening mapping has its own representation and placement. Check those
 /// before cutting the host, so a fallback transform cannot cut the wrong area.
+/// A host gets a private view of its openings, which follows what they do.
 fn validatedOpeningIndex(
     file: *const IfcFile,
     alloc: std.mem.Allocator,
@@ -4102,6 +4112,7 @@ fn validatedOpeningIndex(
     host: EntityInstance,
     observer: ?*diagnostics.Product,
     filtered: *void_graph_mod.OpeningsIndex,
+    progress: *void_graph_mod.Progress,
 ) Error!?*const void_graph_mod.OpeningsIndex {
     const entry = index.get(host.id) orelse return index;
     var openings: std.ArrayListUnmanaged(EntityInstance) = .empty;
@@ -4128,13 +4139,12 @@ fn validatedOpeningIndex(
         openings.items[kept] = opening;
         kept += 1;
     }
-    if (kept == openings.items.len) return index;
     if (kept == 0) return filtered;
 
-    // Keep the shared index immutable. Only a part with rejected inherited
-    // openings needs a private view, including for precision retries.
+    progress.met = try alloc.alloc(bool, direct_count);
+    @memset(progress.met, false);
     const parent = if (kept > direct_count) entry.ancestor else null;
-    try filtered.put(alloc, host.id, .{ .ancestor = parent });
+    try filtered.put(alloc, host.id, .{ .ancestor = parent, .progress = progress });
     try filtered.getPtr(host.id).?.direct.appendSlice(alloc, openings.items[0..direct_count]);
     if (parent) |id| {
         try filtered.put(alloc, id, .{});
@@ -4222,8 +4232,10 @@ fn walkElementGroupedCore(
     const subtract_voids = opts.subtractHostVoids();
     var filtered: void_graph_mod.OpeningsIndex = .empty;
     defer void_graph_mod.deinitOpeningsIndex(&filtered, alloc);
+    var progress: void_graph_mod.Progress = .{};
+    defer alloc.free(progress.met);
     const openings_index = if (subtract_voids)
-        (try validatedOpeningIndex(file, alloc, &context.openings, inst, observer, &filtered)) orelse return null
+        (try validatedOpeningIndex(file, alloc, &context.openings, inst, observer, &filtered, &progress)) orelse return null
     else
         &context.openings;
 
@@ -4313,6 +4325,7 @@ fn walkElementGroupedCore(
     }
     const product_analytical = observer != null and opts.scopes.analytical and scope_mod.isSpace(file, inst.type_name);
     for (body_items, 0..) |bi, body_ordinal| {
+        progress.cut = false;
         if (observer) |observed| observed.beginSource(if (bi.first_item_id == 0) bi.item.id else bi.first_item_id, bi.representation_map_id orelse bi.item.id);
         // Retain the rail anchor in f64 until render rebasing. Quantizing the
         // section at kilometre-sized coordinates loses thin reinforcement.
@@ -4323,8 +4336,10 @@ fn walkElementGroupedCore(
                 if (observer) |observed| observed.item(bi.item.id, .failed, sweep_issues);
                 continue;
             }
-            if (subtract_voids and openings_index.contains(inst.id))
+            if (subtract_voids and openings_index.contains(inst.id)) {
+                @memset(progress.met, true);
                 sweep_issues.addDetail(.opening_fallback, .unsupported_opening, firstOpeningId(openings_index, inst.id));
+            }
             const sweep_quality = transformedQuality(context.curve_quality, placement, bi.transform, &sweep_issues) catch |err| {
                 try errors.propagateResource(err);
                 if (observer) |observed| observed.item(bi.item.id, .failed, sweep_issues);
@@ -4376,18 +4391,10 @@ fn walkElementGroupedCore(
         var defer_map_translation = false;
         var axis_voided_retry = false;
         var adopted_preview_matches = false;
-        // Openings and booleans make a new solid. The bounds that measure how
-        // closely a mesh follows its source faces do not apply to it.
-        const opened = subtract_voids and openings_index.contains(inst.id);
-        const ordinary_faceted = !opened and ordinaryFacetedItem(bi.item);
+        const boolean = bi.item.isType("IFCBOOLEANRESULT") or bi.item.isType("IFCBOOLEANCLIPPINGRESULT") or bi.item.isType("IFCCSGSOLID");
+        var ordinary_faceted = ordinaryFacetedItem(bi.item);
         var mapped_source: ?MappedSourceSelection = null;
         const analytical = product_analytical;
-        var ordinary_context_valid = true;
-        const ordinary_precision = if (ordinary_faceted) ordinaryProductPrecision(file, inst, bi.item, analytical) catch invalid: {
-            ordinary_context_valid = false;
-            break :invalid null;
-        } else null;
-        const precision_faceted = ordinary_faceted and ordinary_precision != null;
         if (markers != null and !bake_product_placement and !want_analytic and bi.via_map and
             hasVoidedProfile(file, bi.item) and !placement_issues.incomplete() and
             !(subtract_voids and openings_index.contains(inst.id)))
@@ -4403,7 +4410,7 @@ fn walkElementGroupedCore(
             // No ordinary/cache mesh is built first, and no pending mesh is cached.
             preserve_map_transform = true;
             break :reference mappedVoidedReference(mesh_alloc, alloc, file, bi.item, context.curve_quality);
-        } else mapBodyItemMesh(context, openings_index, file, alloc, mesh_alloc, bi.item, item_transform, host, subtract_voids, item_placement, bi.via_map, &preserve_map_transform, &defer_map_translation, !bake_product_placement or !want_analytic, analytic_out, if (observer != null) &item_issues else null, if ((ordinary_faceted or (!bake_product_placement and bi.item.isType("IFCEXTRUDEDAREASOLID"))) and (measurements != null or bake_product_placement)) &measured else null)) catch |err| retry: {
+        } else mapBodyItemMesh(context, openings_index, file, alloc, mesh_alloc, bi.item, item_transform, host, subtract_voids, item_placement, bi.via_map, &preserve_map_transform, &defer_map_translation, !bake_product_placement or !want_analytic, analytic_out, if (observer != null) &item_issues else null, if ((ordinary_faceted or boolean or (!bake_product_placement and bi.item.isType("IFCEXTRUDEDAREASOLID"))) and (measurements != null or bake_product_placement)) &measured else null)) catch |err| retry: {
             if (mapped_source == null and err == error.IncompleteGeometry and !item_issues.incomplete() and !placement_issues.incomplete()) {
                 const retry_mesh = try retryExtrudeWithContextPrecision(
                     mesh_alloc,
@@ -4460,6 +4467,14 @@ fn walkElementGroupedCore(
             observer.?.item(bi.item.id, if (reason == .unsupported_boolean) .unsupported else .failed, item_issues);
             continue;
         };
+        // A boolean with faceted operands owes the precision that they owe.
+        if (boolean and measured != null) ordinary_faceted = true;
+        var ordinary_context_valid = true;
+        const ordinary_precision = if (ordinary_faceted) ordinaryProductPrecision(file, inst, bi.item, analytical) catch invalid: {
+            ordinary_context_valid = false;
+            break :invalid null;
+        } else null;
+        const precision_faceted = ordinary_faceted and ordinary_precision != null;
         // An occurrence's declared precision does not belong to a shared
         // map master. Retry only missing planar shells in their own frame,
         // preserving the original source diagnostic and strict rejection.
@@ -4475,13 +4490,11 @@ fn walkElementGroupedCore(
             errdefer if (mapped) |*mesh| mesh.deinit();
             var opening_only: diagnostics.Issues = .{};
             opening_only.add(.opening_fallback);
-            // Only this leaf's unchanged profile may use its reference. A
-            // successful compatible cut never reports opening_fallback.
+            // Only this leaf's unchanged profile may use its reference.
             if (mapped != null and mapped_source == null and !axis_voided_retry and markers != null and
                 !bake_product_placement and !want_analytic and item_transform.isIdentity() and
                 hasVoidedProfile(file, bi.item) and !placement_issues.incomplete() and
-                (item_issues.bits == 0 or item_issues.bits == opening_only.bits) and
-                (!(subtract_voids and openings_index.contains(inst.id)) or item_issues.bits == opening_only.bits))
+                (item_issues.bits == 0 or item_issues.bits == opening_only.bits) and !progress.cut)
             reference: {
                 const source_frame = @import("source_frame.zig");
                 const outer = source_frame.product(file, inst) orelse break :reference;
@@ -4776,6 +4789,7 @@ fn walkElementGroupedCore(
             }
             groups.append(alloc, .{
                 .mesh = mm,
+                .faceted = ordinary_faceted,
                 .double_sided_surface = sheet,
                 .deferred_render = deferred_render,
                 .source_issues = item_issues,
@@ -4801,6 +4815,15 @@ fn walkElementGroupedCore(
         }
     }
     if (observer) |observed| observed.begin(0);
+    // An opening may miss some items, but an item that failed says nothing
+    // about it.
+    if (groups.items.len == body_items.len) for (progress.met, 0..) |met, i| if (!met) {
+        const opening = openings_index.get(inst.id).?.direct.items[i].id;
+        const observed = observer orelse return error.IncompleteGeometry;
+        var issues: diagnostics.Issues = .{};
+        issues.addDetail(.opening_fallback, .opening_no_intersection, opening);
+        observed.record(opening, issues);
+    };
     if (groups.items.len == 0) return null;
     return try groups.toOwnedSlice(alloc);
 }

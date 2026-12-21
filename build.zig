@@ -275,9 +275,10 @@ pub fn build(b: *std.Build) void {
             wasm_mod.addImport(b.fmt("../{s}", .{name}), cold);
         }
 
-        // Share types with the ABI but compile the cold CSG producers for size.
-        // All ordinary geometry and the existing clipping path retain ReleaseFast.
-        for ([_][]const u8{ "poly_csg.zig", "tapered_extrude.zig", "csg_primitives.zig" }) |name| {
+        // Share types with the ABI but compile the producers of rare solids for
+        // size. Booleans and openings compute as much as ordinary geometry, so
+        // they retain ReleaseFast with it.
+        for ([_][]const u8{ "tapered_extrude.zig", "csg_primitives.zig" }) |name| {
             const cold = b.createModule(.{
                 .root_source_file = b.path(b.fmt("src/slopifc/geom/{s}", .{name})),
                 .target = wasm_target,

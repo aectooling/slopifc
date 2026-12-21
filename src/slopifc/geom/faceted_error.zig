@@ -13,6 +13,12 @@ comptime {
         @compileError("geometry measurement must retain the optional-bound layout");
 }
 pub const Groups = struct { allocator: std.mem.Allocator, values: std.ArrayListUnmanaged(Measurement) = .empty };
+/// The bound after a second error.
+pub fn add(first: Bound, second: Bound) Bound {
+    var result: Bound = undefined;
+    for (&result, first, second) |*sum, a, b| sum.* = r.nextUp(a + b);
+    return result;
+}
 pub fn box(point: [3]f64, error_bound: Bound) [3]r.Interval {
     var result: [3]r.Interval = undefined;
     for (0..3) |axis| result[axis] = r.subtract(f.exact(point[axis]), .{ .low = -error_bound[axis], .high = error_bound[axis] });

@@ -6,6 +6,7 @@ const parser = @import("../parser/parser.zig");
 const LimitedAllocator = @import("../limited_allocator.zig").LimitedAllocator;
 const ReusableScratchAllocator = @import("../reusable_scratch_allocator.zig").ReusableScratchAllocator;
 const pure = @import("pure_mesh.zig");
+const planar_boolean = @import("planar_boolean.zig");
 const geom = @import("geom.zig");
 const final_source = @import("final_source_witness.zig");
 const SourceMarkers = @import("preparation_context.zig").SourceMarkers;
@@ -409,10 +410,15 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             result: geom.Error!?[]geom.ItemMesh = null,
 
             extrusions: ?*pure.ExtrudeCache,
+            cancellation: ?*const std.atomic.Value(u32),
 
             fn run(self: *Worker) void {
                 pure.extrude_cache = self.extrusions;
-                defer pure.extrude_cache = null;
+                planar_boolean.cancellation = self.cancellation;
+                defer {
+                    pure.extrude_cache = null;
+                    planar_boolean.cancellation = null;
+                }
                 const a = self.prep.allocator;
                 var arena = ReusableScratchAllocator.init(a, product_scratch_budget_bytes, product_scratch_chunk_bytes);
                 defer arena.deinit();
@@ -481,7 +487,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                         rows[offset] = list.items[j];
                         offset += 1;
                     }
-                    w.* = .{ .extrusions = pure.extrude_cache, .rows = rows[first..offset], .file = file, .prep = prep, .options = opts, .io = self.runtime.io(), .measurements = .{ .allocator = a } };
+                    w.* = .{ .extrusions = pure.extrude_cache, .cancellation = planar_boolean.cancellation, .rows = rows[first..offset], .file = file, .prep = prep, .options = opts, .io = self.runtime.io(), .measurements = .{ .allocator = a } };
                 }
                 for (slots) |*w| w.thread = std.Thread.spawn(.{}, Worker.run, .{w}) catch {
                     self.close(a);
@@ -688,6 +694,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             declared: f64 = 0,
             error_bound: absolute.Measurement = .none,
             holed_extrusion: bool = false,
+            faceted: bool = false,
             // Placement-only residual from a completed local mesh through SI upload.
             // It confers no source, profile, opening or Boolean approval.
             placement_upload_error: absolute.Bound = .{ 0, 0, 0 },
@@ -1209,9 +1216,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             const checked: RenderBuildError!void = instance_check: {
                 const serialized = data.instance_matrices.items[16 * index ..][0..16];
                 const representation_item = data.geom_file.byId(data.representation_item_ids.items[instance.geometry_index]);
-                // Openings make a new solid, which no longer follows its source faces.
-                const opened = data.subtract_openings and data.preparation.openings.contains(data.model.expressIdAt(instance.entity_index));
-                const ordinary_faceted = !opened and if (representation_item) |item| geom.ordinaryFacetedItem(item) else false;
+                const ordinary_faceted = data.geometry_precision.items[instance.geometry_index].faceted;
                 const measured_extrude = data.geometry_precision.items[instance.geometry_index].error_bound == .source and if (representation_item) |item| geom.measuredExtrusionItem(data.geom_file, item) else false;
                 const measured_sweep = data.geometry_precision.items[instance.geometry_index].error_bound == .source and if (representation_item) |item| item.isType("IFCSWEPTDISKSOLID") else false;
                 const measured_holed = data.geometry_precision.items[instance.geometry_index].holed_extrusion;
@@ -1610,7 +1615,10 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             const cache = if (python_instancing) abi_allocator.create(pure.ExtrudeCache) catch null else null;
             if (cache) |c| c.* = .{ .allocator = abi_allocator };
             pure.extrude_cache = cache;
+            const previous_cancellation = planar_boolean.cancellation;
+            planar_boolean.cancellation = cancellation;
             defer {
+                planar_boolean.cancellation = previous_cancellation;
                 pure.extrude_cache = previous_cache;
                 if (cache) |c| {
                     c.deinit();
@@ -1644,7 +1652,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                     if (worker) |w| w.consumed.set(w.io);
                 };
                 const groups = (if (!@import("builtin").single_threaded and worker != null)
-                    try worker.?.take(&source_markers, &measured_groups, report.?, product.id)
+                    worker.?.take(&source_markers, &measured_groups, report.?, product.id)
                 else
                     geom.walkElementGroupedForRenderMeasured(
                         preparation,
@@ -1655,13 +1663,14 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                         opts,
                         &source_markers,
                         &measured_groups,
-                    ) catch |err| {
-                        if (report != null and err == error.OutOfMemory and opts.productLimitHit() and report.?.failure != .out_of_memory) {
-                            report.?.fatal(.resource_limit);
-                            return error.GeometryTooLarge;
-                        }
-                        return err;
-                    }) orelse {
+                    )) catch |err| {
+                    if (cancellation) |token| if (token.load(.acquire) != 0) return error.Cancelled;
+                    if (report != null and err == error.OutOfMemory and opts.productLimitHit() and report.?.failure != .out_of_memory) {
+                        report.?.fatal(.resource_limit);
+                        return error.GeometryTooLarge;
+                    }
+                    return err;
+                } orelse {
                     clearProductLimits(product_scratch, &product_mesh_limit, context.scratch_backing_limit);
                     if (source_markers.committed != marker_start) return sourceFailure(report, error.IncompleteGeometry);
                     product_scratch.reset();
@@ -1935,6 +1944,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                         try appendChecked(RenderPrecision, abi_allocator, &geometry_precision, .{
                             .error_bound = if (measured != null) .{ .source = .{ 0, 0, 0 } } else .none,
                             .holed_extrusion = holed_extrusion,
+                            .faceted = group.faceted,
                             // Numeric property of these immutable uploaded fields, not source approval.
                             .minimum_altitude = if (nonvoided_extrude or (measured == null and coordinate_to_origin)) renderMinimumAltitude(vertex_output.items, index_output.items, vertex_stride, vertex_offset) else 0,
                             .magnitude = .{
@@ -2405,7 +2415,6 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 .strict_unit_scale = strict_unit_scale,
                 .assigned_unit_scale = assigned_unit_scale,
                 .coordinate_to_origin = coordinate_to_origin,
-                .subtract_openings = subtract_openings,
                 .geometry_bounds = geometry_bounds,
                 .exclude_failed_products = exclude_failed_products,
                 .instance_matrices = instance_matrices,

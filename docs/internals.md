@@ -64,13 +64,15 @@ Things that work today, and things that don't, listed by feature area.
 - **IfcRelVoidsElement and booleans**. Parts inherit openings through
   `IfcRelAggregates`, including nested assemblies. Each part uses its own
   placement to cut the inherited openings. An inherited opening can miss
-  a part entirely. A disjoint opening declared directly on the part still
-  warrants a diagnostic. Compatible full-depth openings
+  a part entirely. An opening declared directly on a product may miss some of
+  its Body items, and warrants a diagnostic when it misses all of them.
+  Compatible full-depth openings
   are subtracted as profile holes, including when the host profile already has
   voids. All other openings of a host are cut together, as described under
   [boolean evaluation](#boolean-evaluation). Any closed solid can be a host, a
   cutter or a boolean operand, `IfcFacetedBrep` and supported
-  `IfcAdvancedBrep` included.
+  `IfcAdvancedBrep` included. The exception is an `IfcSweptDiskSolid` host:
+  its openings are not cut and are reported as `unsupported_opening`.
   An opening that cannot be cut is reported as `opening_fallback` while the
   others still apply; strict preparation rejects that result.
   In best-effort and unreported render preparation, a product whose geometry
@@ -214,18 +216,30 @@ a particular target emits; an explicit WASM SIMD experiment remains separate.
    triangulated once. Triangle counts therefore follow the shape of the
    result, not the number of cuts.
 
-The tolerance is 6e-7 of the largest coordinate, about five steps of the f32
-mesh. If the segments cannot be separated consistently, the evaluation repeats
-with 8 and 64 times that tolerance and then fails. A result is published only
-if its faces close.
+Faces merge when they are closer than the larger of two distances: the declared
+precision, and one step of f32 at their own coordinate. A declared precision
+counts for no more than 6e-7 of the largest coordinate, and a model without one
+is read as declaring 0.01 mm. Material far away therefore does not coarsen the
+tolerance of anything else beyond what the model declares. If the segments
+cannot be separated consistently, the evaluation repeats with a finer tolerance,
+at most six times, and then fails. A result is published only if its faces
+close.
 
-Operands must be closed. A solid with gaps wider than the tolerance, or with
-parts that overlap each other or are inside out, is refused as
-`unsupported_operand` or `unsupported_opening`. A tree may visit 65,536
-nodes, and an item may use 64 MiB of scratch and 400 million steps; a host with
-1,000 separate openings stays within that. Beyond it the item reports
-`depth_limit` or `resource_limit`. [Opening performance](opening-performance.md)
-records timings.
+Openings and booleans keep the precision obligation of faceted operands: strict
+exports compare the stored vertices with the f64 result, and refuse a host that
+the mesh format cannot hold, whether or not an opening cuts it.
+
+Operands must be closed and enclose a volume once. A solid with gaps wider than
+the tolerance, with parts that overlap each other or lie on each other, or with
+a part too thin to keep is refused as `unsupported_operand` or
+`unsupported_opening`. A shell whose faces point inward is turned around and
+reported as `invalid_direction`. A mirrored placement is not such a shell.
+
+A tree may visit 65,536 nodes, and an item may use 64 MiB of scratch and 400
+million steps; a host with 1,000 separate openings stays within that. Beyond it
+the item reports `depth_limit` or `resource_limit`. Cancelling a preparation
+also ends the evaluation in progress.
+[Opening performance](opening-performance.md) records timings.
 
 ## Performance evidence
 
