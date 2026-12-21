@@ -405,6 +405,9 @@ noinline fn stitch(b: *Builder) E!void {
     }
 }
 
+/// Nonempty operands must be closed solids that passed `admit` or `validate`, or
+/// earlier `combine` results. `locate` relies on it: outside the bounds of a closed
+/// solid the winding number is zero, but an open shell would be misclassified.
 pub noinline fn combine(a: A, budget: *Budget, lhs: PolySolid, rhs: PolySolid, op: Op) E!PolySolid {
     @branchHint(.cold);
     if (lhs.tris.len > max_faces or rhs.tris.len > max_faces or lhs.tris.len + rhs.tris.len > 6144) return error.UnsupportedBooleanOperand;
@@ -1255,6 +1258,23 @@ fn allocationCase(backing: A) !void {
 }
 test "CSG releases tree scratch at every allocation failure" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, allocationCase, .{});
+}
+
+test "solids just outside each other's bounds stay separate at high aspect ratios" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var budget = Budget{};
+    const box = try admit(a, &budget, try extrude(a, &.{ .{ -1e4, -1e-4, -1e-4 }, .{ 1e4, -1e-4, -1e-4 }, .{ 1e4, 1e-4, -1e-4 }, .{ -1e4, 1e-4, -1e-4 } }, .{ 0, 0, 1 }, 2e-4));
+    // The 1.5e-5 gap exceeds eps but not the 2 eps of the disjoint exit in
+    // combine. Rounding in the summed solid angles used to exceed pi here.
+    const z = 1.15e-4;
+    const tetrahedron = try admit(a, &budget, .{
+        .verts = &.{ .{ 0, 10, z }, .{ -750, -5, z }, .{ 750, -5, z }, .{ 500, 10, z + 1e-3 } },
+        .tris = &.{ .{ 0, 2, 1 }, .{ 0, 1, 3 }, .{ 1, 2, 3 }, .{ 2, 0, 3 } },
+    });
+    const joined = try combine(a, &budget, box, tetrahedron, .join);
+    try std.testing.expectEqual(@as(usize, 16), joined.tris.len);
 }
 
 test "refuse open meshes, repeated directed edges, face and work limits" {
