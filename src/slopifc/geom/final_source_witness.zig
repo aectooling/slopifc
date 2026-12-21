@@ -179,7 +179,7 @@ pub fn verifyReported(
 /// participates; the original source/context/unit restrictions are retained.
 pub fn verifyText(allocator: std.mem.Allocator, file: *const parser.IfcFile, marker: Marker, mesh: @import("mesh.zig").Mesh, vertices: []const f64, quality: ?geom.curve_quality.Resolved) Error!bool {
     if (mesh.nv == 0 or mesh.nv > 512 or mesh.tris.len > 3252 or vertices.len != @as(usize, mesh.nv) * 3) return false;
-    const scale = @import("../units.zig").resolveAssignedLength(file) orelse return false;
+    const scale = @import("../units.zig").resolveLengthStrict(file) orelse return false;
     _ = frame.explicitLengthScale(file, scale) orelse return false;
     const product = file.byId(marker.product_id) orelse return false;
     const item = file.byId(marker.item_id) orelse return false;

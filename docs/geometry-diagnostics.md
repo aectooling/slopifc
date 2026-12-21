@@ -264,7 +264,7 @@ STEP matches a local mesh to its analytic candidate after placing both in f64.
 The two meshes round independently, so the per-axis match tolerance is the
 larger of `P` and the sum of their storage allowances (at most 0.2 mm for
 the sum). Edge, orientation and triangle-area checks are unchanged. Strict
-mode and files without a resolved length unit keep `P` for admission and
+mode and files with an unusable length unit keep `P` for admission and
 matching. Profiles with voids that use the authenticated source witness
 also keep `P` for admission.
 STEP still writes the whole model as tessellated AP242 when any product can't be a
@@ -340,6 +340,36 @@ excluded from `counts.origins`: an aggregate whose parts export is not a fault.
 An opening's disjoint-bounds evidence is reported only when the existing path
 actually falls back, so diagnostics do not change retry or strict decisions.
 
+An item refused as incomplete reports the cause already recorded for one of its
+parts, such as `triangulation_failed` on a face of a Boolean operand. Otherwise
+its extrusion profiles are classified, and an authored defect names the profile
+curve at fault. A sound source reports `precision_loss`.
+
+A file without a length unit is read in metres. An assigned unit that cannot be
+resolved, such as a conversion that refers to itself, stops render preparation
+of faceted items with `invalid_attribute`, because their metres are unknown.
+OBJ and STEP need no scale to write a shape. They still export it in model
+units, which their unit label then calls metres, so check the size of such files.
+
+Render preparation checks a mapped extrusion with voids before it chooses how to
+read it, so the choice cannot decide validity. The profile type must be `.AREA.`
+(`invalid_attribute`, profile ID) and the depth positive (`invalid_dimension`).
+The points and arcs of each boundary, also inside a composite curve, must be
+two-dimensional (`invalid_point`). Indexed segments must be a list of
+`IfcLineIndex` and `IfcArcIndex` values, each starting at the index where the one
+before it ended (`invalid_index`). Both name the curve that holds the error. Each boundary must close, and its composite segments must meet,
+within the declared precision or 1e-7 model units, whichever is smaller
+(`invalid_composite_closure`, boundary ID). Direct extrusions and OBJ/STEP keep
+closing such a gap with a straight line.
+
+Storing an extrusion as f32 moves each vertex on its own. Unless both caps
+remain an exact translation along an axis, the stored solid is proved before it
+is used: both caps face outwards, one plane separates them, and no two sides
+cross, within one ring or between rings. A solid that fails is built again near
+the origin and otherwise refused as `precision_loss`. When the sweep leans more
+than 45 degrees from the cap normal, rendering proves it again where the matrix
+places it, and refuses a failure as `render_precision`.
+
 | Reason | Detail | Origin | Meaning | What to check in the authoring tool (model origin) |
 | --- | --- | --- | --- | --- |
 | `absent_representation` | `unspecified` | unknown (excluded from origin counts) | No direct representation; ordinary for aggregates with exported parts. | — |
@@ -349,15 +379,15 @@ actually falls back, so diagnostics do not change retry or strict decisions.
 | `unsupported_item` | `unsupported_curve_parameter` | engine | A reparameterized composite segment has no implemented parameter mapping. | — |
 | `unsupported_item` | `depth_limit` | engine | The bounded swept-disk curve traversal reached its depth limit. | — |
 | `invalid_geometry` | `disconnected_directrix` | model | Consecutive swept-disk rail segments do not join, or an internal transition is discontinuous. | Repair the gap or transition; no bridging edge is invented. |
-| `invalid_geometry` | `invalid_composite_closure` | model | The final composite transition declares closure but the bounded rail endpoints differ. Best effort retains the explicit rail as partial. | Correct the final transition to DISCONTINUOUS for an open bar. |
+| `invalid_geometry` | `invalid_composite_closure` | model | The final composite transition declares closure but the bounded rail endpoints differ. Best effort retains the explicit rail as partial. Also a profile or half-space boundary that does not return to its first point. | Correct the final transition to DISCONTINUOUS for an open bar. Close the named boundary. |
 | `invalid_geometry` | `bend_radius` | model | A circular directrix bend radius is at or below the disk radius. | Increase the bend radius or correct the section radius. |
-| `invalid_geometry` | `invalid_index` | model | A swept-disk indexed rail refers outside its point list or has malformed indices. | Repair the named segment indices. |
-| `invalid_geometry` | `invalid_point` | model | A swept-disk rail point is non-finite, not 3D, or cannot define the requested circle. | Repair the point/arc definition. |
+| `invalid_geometry` | `invalid_index` | model | A swept-disk indexed rail refers outside its point list or has malformed indices. Also a boundary of a mapped voided profile whose segments do not continue one another. | Repair the named segment indices. |
+| `invalid_geometry` | `invalid_point` | model | A swept-disk rail point is non-finite, not 3D, or cannot define the requested circle. Also a boundary of a mapped voided profile whose points or arcs are not 2D. | Repair the point/arc definition. |
 | `invalid_geometry` | `cycle` | model | A swept-disk directrix recursively references itself. | Remove the cyclic reference. |
 | `invalid_geometry` | `invalid_direction` | model | A rail/placement direction is unusable, reverses at a join, or contradicts declared tangent continuity. | Repair the direction or transition. |
 | `invalid_geometry` | `non_reference_member` | model | A composite segment member is not an entity reference. | Repair the segment list. |
 | `unsupported_item` | `unsupported_profile` | engine | The profile form is outside the implemented mapping path. | — |
-| `invalid_geometry` | `unspecified` | unknown | No more precise cause was observable at this site. | — |
+| `invalid_geometry` | `unspecified` | unknown | Reserved for callers. The core reports `source_walk` when no stage recorded a cause. | — |
 | `invalid_geometry` | `invalid_attribute` | model | A required attribute has an invalid value, shape or declared semantics. | Check the named entity’s required attributes, units and declared geometry semantics. |
 | `invalid_geometry` | `invalid_dimension` | model | A supplied length, radius, angle or other dimension is unusable. | Check positive dimensions, radius/angle ranges and unit assignments. |
 | `invalid_geometry` | `invalid_placement` | model | A supplied placement or transform cannot form a valid finite frame. | Check the element/type placement, axes and finite transform values. |
@@ -468,6 +498,10 @@ actually falls back, so diagnostics do not change retry or strict decisions.
 | `invalid_geometry` | `self_intersecting_loop` | model | Non-adjacent loop edges cross. | Repair crossing edges in the named face/profile loop; rebuild its boundary and re-export. |
 | `invalid_geometry` | `non_planar_loop` | model | Loop vertices exceed the documented plane tolerance. | Flatten/rebuild the named loop in its intended plane; check point coordinates and units. |
 | `invalid_geometry` | `source_walk` | unknown | The source walk produced no usable geometry without a more specific observable cause. | — |
+| `invalid_geometry` | `hole_outside_boundary` | model | A hole crosses, lies outside, or encloses the outer boundary beyond declared precision. | Rebuild the named inner bound fully inside its outer boundary. |
+| `invalid_geometry` | `overlapping_holes` | model | Inner bounds cross, penetrate or share an interior beyond declared precision. | Separate or combine the named overlapping inner bounds. |
+| `invalid_geometry` | `duplicate_points` | model | Exact consecutive duplicates are the only observed loop defect. | Remove repeated consecutive points from the named loop. |
+| `invalid_geometry` | `degenerate_ring` | model | The ring has no nonzero area. | Rebuild with three distinct non-collinear points. |
 | `face_void_fallback` | `triangulation_failed` | engine | The bounded triangulator could not complete; the inspected configuration was planar, with simple rings and valid, disjoint contained holes. | — |
 | `face_void_fallback` | `multiple_outer_bounds` | model | Several surviving bounds explicitly mark themselves as outer. | Keep one IfcFaceOuterBound per face and mark inner rings as IfcFaceBound. |
 | `face_void_fallback` | `resource_limit` | engine | An engine work, size or scratch/output budget was reached. | — |
@@ -511,8 +545,8 @@ Sparse cache issue values retain four `(reason, detail, sub_id)` causes. Termina
 causes rank first, then model, unknown, engine and tolerance; stable catalog order
 breaks ties so replay/merge selects the same kept set regardless of arrival order.
 Repeated kept keys preserve their first subentity IDs. Every reason bit survives;
-a reason with no retained detail appears as `unspecified`, without inventing an
-origin count for a lost cause. Product/origin aggregation is exact for retained
+a reason with no retained detail appears as `unspecified`, or as `source_walk`
+for `invalid_geometry`, without inventing an origin count for a lost cause. Product/origin aggregation is exact for retained
 causes independently of public record capacity. `counts.occurrences.detail_overflow`
 counts item/edge reporting events whose sparse cause set lost any detail (not the
 number of lost keys). Cached replay repeats that signal for each affected item.

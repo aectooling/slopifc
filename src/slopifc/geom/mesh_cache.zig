@@ -640,6 +640,7 @@ fn packMasterIntoArena(arena_alloc: std.mem.Allocator, src: Mesh) error{OutOfMem
             .nv = src.nv,
             .nt = src.nt,
             .raw_bounds = src.raw_bounds,
+            .oblique = src.oblique,
         };
     }
     const words = try arena_alloc.alloc(u32, total_words);
@@ -657,6 +658,7 @@ fn packMasterIntoArena(arena_alloc: std.mem.Allocator, src: Mesh) error{OutOfMem
         .nv = src.nv,
         .nt = src.nt,
         .raw_bounds = src.raw_bounds,
+        .oblique = src.oblique,
     };
 }
 
@@ -739,12 +741,13 @@ fn cloneAndTransform(
     if (builtin.is_test) {
         if (measurement.enabled.load(.monotonic)) _ = measurement.bytes.fetchAdd((verts.len + norms.len + tris.len) * 4, .monotonic);
     }
-    const mesh = Mesh.fromOwned(allocator, verts, norms, tris) catch {
+    var mesh = Mesh.fromOwned(allocator, verts, norms, tris) catch {
         allocator.free(verts);
         allocator.free(norms);
         allocator.free(tris);
         return null;
     };
+    mesh.oblique = master.oblique;
     if (master.nv > mesh.nv) {
         var invalid = mesh;
         invalid.deinit();

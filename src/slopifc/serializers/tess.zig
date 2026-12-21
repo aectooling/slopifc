@@ -826,7 +826,7 @@ fn validateLocal(file: *IfcFile, product: common.EntityInstance, groups: []geom.
     if (groups.len != measurements.values.items.len) {
         return rejectLocal(diagnostics, product.id, .{}, .alignment);
     }
-    const metres_per_unit = host.units.resolveAssignedLength(file);
+    const metres_per_unit = host.units.resolveLengthStrict(file);
     for (groups, measurements.values.items, 0..) |group, measurement, ordinal| {
         var mesh = text.expand(scratch, group) catch |err| {
             if (err != error.UnrepresentableExportCoordinates) return err;
@@ -883,7 +883,7 @@ fn enrichAnalytic(context: *PreparationContext, file: *IfcFile, scratch: std.mem
         group.mesh.deinit();
         if (group.analytic_extrude) |ae| context.allocator.free(ae.edges);
     };
-    const metres_per_unit = host.units.resolveAssignedLength(file);
+    const metres_per_unit = host.units.resolveLengthStrict(file);
     for (groups) |*group| {
         for (supplemental) |*candidate| {
             if (candidate.item_id != group.item_id or candidate.source_ordinal != group.source_ordinal) continue;

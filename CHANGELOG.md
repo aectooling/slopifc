@@ -1,12 +1,5 @@
 # Changelog
 
-## Unreleased
-
-- Draw `IfcFixedReferenceSweptAreaSolid`, `IfcSurfaceCurveSweptAreaSolid` and `IfcTriangulatedIrregularNetwork`.
-- Read general B-spline faces, elliptical, polyline and spline edges, and holes in curved faces of `IfcAdvancedBrep`. Draw shells with merged corners, approximate edges or missing faces as partial.
-- Trim swept disks along indexed arcs.
-- Keep faceted items that are authored kilometres from their own origin.
-
 ## 0.2.3
 
 - Restore missing frame and socket geometry, preserve thin shell faces and correct volumes for banked sweeps.
