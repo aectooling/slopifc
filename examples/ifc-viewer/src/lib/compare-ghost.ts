@@ -106,10 +106,14 @@ export async function loadGhostSource({ from, before, after, secondModel, revisi
     && String(before.sceneStatus?.revision ?? 0) === revision
   ) {
     const { instances, renderResources } = before
+    const beforeRenderData = before.sceneRenderData ?? before.snapshot.renderData
     return {
       count: instances.length,
       id: i => instances[i]!.expressID,
-      triangles: i => (renderResources.geometries[instances[i]!.geometryIndex]?.drawRange.count ?? 0) / 3,
+      triangles: i => {
+        const geomIndex = instances[i]!.geometryIndex
+        return (renderResources.geometries[geomIndex]?.drawRange.count ?? beforeRenderData?.geometries.indexCounts[geomIndex] ?? 0) / 3
+      },
       geometry: i => renderResources.disposed ? undefined : renderResources.createOverlayGeometry(instances[i]!.geometryIndex),
       matrix: (i, out) => out.fromArray(renderResources.worldMatrices, instances[i]!.instanceIndex * 16),
     }

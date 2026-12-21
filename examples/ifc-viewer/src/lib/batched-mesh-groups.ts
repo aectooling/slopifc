@@ -44,26 +44,40 @@ export function isOpaque(opacity: number) {
 }
 
 // Repeated geometry stays zero-copy in InstancedMesh. Low-reuse geometry is
-// repacked by material into BatchedMesh to collapse thousands of draw calls.
+// repacked into BatchedMesh to collapse thousands of draw calls.
 export const INSTANCE_REUSE_THRESHOLD = 16
 export const MAX_BATCH_REPACK_BYTES = 128 * 1024 * 1024
+// Staying within 65,535 vertices per BatchedMesh lets Three.js allocate
+// Uint16Array indices instead of Uint32Array, halving index CPU/GPU memory and
+// giving each spatial chunk its own frustum-cullable bounding volume.
+export const MAX_BATCHED_VERTICES_16BIT = 65_535
+export const COLOR_BATCH_MATERIAL_THRESHOLD = 32
+export const LARGE_SCENE_INSTANCE_THRESHOLD = 10_000
+export const LARGE_SCENE_SHADOW_TRIANGLE_THRESHOLD = 2_000_000
 
 const FALLBACK_BATCH_FLAGS =
   INSTANCE_FLAG_MIRRORED | INSTANCE_FLAG_NO_INSTANCING
 
 export type ViewerRenderMesh = BatchedMesh | InstancedMesh | Mesh
 
-type ViewerBatchedGroup = {
+export type BatchedGeometryRef = {
+  mesh: BatchedMesh
+  batchedGeometryId: number
+}
+
+export type ViewerBatchedGroup = {
   kind: 'batched'
   mesh: BatchedMesh
   material: MeshStandardMaterial
   /** BatchedMesh draw id -> source instance index. */
   sourceInstanceIndices: number[]
+  /** When true, material.color stays white and per-draw colors carry authored/diagram RGB. */
+  colorBatched?: boolean
   visibility: Uint8Array
   geometryCount: number
 }
 
-type ViewerInstancedGroup = {
+export type ViewerInstancedGroup = {
   kind: 'instanced'
   mesh: InstancedMesh
   material: MeshStandardMaterial
@@ -75,7 +89,7 @@ type ViewerInstancedGroup = {
   geometryCount: 1
 }
 
-type ViewerFallbackGroup = {
+export type ViewerFallbackGroup = {
   kind: 'fallback'
   mesh: Mesh
   material: MeshStandardMaterial
@@ -87,6 +101,20 @@ type ViewerFallbackGroup = {
 }
 
 export type ViewerRenderGroup = ViewerBatchedGroup | ViewerInstancedGroup | ViewerFallbackGroup
+
+export type StreamedRenderResourcesInit = {
+  renderData: IfcRenderData
+  rootMatrix?: Matrix4
+  groups: ViewerRenderGroup[]
+  fallbackItems: ViewerFallbackGroup[]
+  geometries: BufferGeometry[]
+  materials: Set<MeshStandardMaterial>
+  colorBatchedMaterials: Set<MeshStandardMaterial>
+  materialIndexByMaterial: Map<MeshStandardMaterial, number>
+  batchedGeometryLookup: Map<number, BatchedGeometryRef>
+  repackedByteLength: number
+  repackMs: number
+}
 
 type RenderBatch = {
   flags: number
@@ -218,7 +246,24 @@ function createToonMaterial(
   return material
 }
 
-function createMaterial(renderData: IfcRenderData, materialIndex: number) {
+export function createOpaqueBatchMaterial(): MeshStandardMaterial {
+  const material = new MeshStandardMaterial({
+    color: new Color(1, 1, 1),
+    opacity: 1,
+    transparent: false,
+    depthWrite: true,
+    side: DoubleSide,
+    flatShading: true,
+    roughness: 0.72,
+    metalness: 0.04,
+  })
+  material.forceSinglePass = false
+  applyViewerAppearanceShader(material)
+  material.name = 'Batched Opaque'
+  return material
+}
+
+export function createMaterial(renderData: IfcRenderData, materialIndex: number) {
   const offset = materialIndex * 4
   const alpha = renderData.materials.rgba[offset + 3] ?? 1
   const material = new MeshStandardMaterial({
@@ -244,45 +289,75 @@ function createMaterial(renderData: IfcRenderData, materialIndex: number) {
   return material
 }
 
-function createGeometryWrappers(
+function createGeometryWrapper(
   renderData: IfcRenderData,
-): BufferGeometry[] {
-  const vertexBuffers = renderData.vertexChunks.map(
-    (chunk) => new InterleavedBuffer(chunk, renderData.vertexStride),
-  )
-  const indexBuffers = renderData.indexChunks.map(
-    (chunk) => new BufferAttribute(chunk, 1),
+  vertexBuffers: readonly InterleavedBuffer[],
+  indexBuffers: readonly BufferAttribute[],
+  geometryIndex: number,
+): BufferGeometry {
+  const geometry = new BufferGeometry()
+  const vertexChunk = renderData.geometries.vertexChunkIndices[geometryIndex] ?? 0
+  const indexChunk = renderData.geometries.indexChunkIndices[geometryIndex] ?? 0
+  const vertices = vertexBuffers[vertexChunk]
+  const index = indexBuffers[indexChunk]
+  if (vertices === undefined || index === undefined) return geometry
+  const position = new InterleavedBufferAttribute(vertices, 3, 0)
+  geometry.setAttribute('position', position)
+  if (renderData.vertexStride === 6) {
+    geometry.setAttribute('normal', new InterleavedBufferAttribute(vertices, 3, 3))
+  }
+  geometry.setIndex(index)
+  geometry.setDrawRange(
+    renderData.geometries.indexOffsets[geometryIndex] ?? 0,
+    renderData.geometries.indexCounts[geometryIndex] ?? 0,
   )
 
-  return Array.from({ length: renderData.geometries.count }, (_, geometryIndex) => {
-    const geometry = new BufferGeometry()
-    const vertexChunk = renderData.geometries.vertexChunkIndices[geometryIndex] ?? 0
-    const indexChunk = renderData.geometries.indexChunkIndices[geometryIndex] ?? 0
-    const vertices = vertexBuffers[vertexChunk]
-    const index = indexBuffers[indexChunk]
-    if (vertices === undefined || index === undefined) return geometry
-    const position = new InterleavedBufferAttribute(vertices, 3, 0)
-    geometry.setAttribute('position', position)
-    if (renderData.vertexStride === 6) {
-      geometry.setAttribute('normal', new InterleavedBufferAttribute(vertices, 3, 3))
-    }
-    geometry.setIndex(index)
-    geometry.setDrawRange(
-      renderData.geometries.indexOffsets[geometryIndex] ?? 0,
-      renderData.geometries.indexCounts[geometryIndex] ?? 0,
+  const bounds = renderData.geometries.bounds
+  if (bounds !== undefined) {
+    const offset = geometryIndex * 6
+    geometry.boundingBox = new Box3(
+      new Vector3(bounds[offset] ?? 0, bounds[offset + 1] ?? 0, bounds[offset + 2] ?? 0),
+      new Vector3(bounds[offset + 3] ?? 0, bounds[offset + 4] ?? 0, bounds[offset + 5] ?? 0),
     )
+    geometry.boundingSphere = geometry.boundingBox.getBoundingSphere(new Sphere())
+  }
+  return geometry
+}
 
-    const bounds = renderData.geometries.bounds
-    if (bounds !== undefined) {
-      const offset = geometryIndex * 6
-      geometry.boundingBox = new Box3(
-        new Vector3(bounds[offset] ?? 0, bounds[offset + 1] ?? 0, bounds[offset + 2] ?? 0),
-        new Vector3(bounds[offset + 3] ?? 0, bounds[offset + 4] ?? 0, bounds[offset + 5] ?? 0),
-      )
-      geometry.boundingSphere = geometry.boundingBox.getBoundingSphere(new Sphere())
-    }
-    return geometry
-  })
+/** Extract a standalone BufferGeometry for one geometry packed in a BatchedMesh. */
+export function createTightGeometryFromBatchedMesh(
+  mesh: BatchedMesh,
+  batchedGeometryId: number,
+  bounds?: Float32Array,
+  geometryIndex?: number,
+): BufferGeometry | undefined {
+  const range = mesh.getGeometryRangeAt(batchedGeometryId)
+  const positionAttr = mesh.geometry.getAttribute('position')
+  const indexAttr = mesh.geometry.getIndex()
+  if (range === null || positionAttr === undefined || indexAttr === null) return undefined
+  const { vertexStart, vertexCount, indexStart, indexCount } = range
+  const geometry = new BufferGeometry()
+  const positions = new Float32Array(vertexCount * 3)
+  const srcPos = positionAttr.array
+  positions.set(srcPos.subarray(vertexStart * 3, (vertexStart + vertexCount) * 3))
+  geometry.setAttribute('position', new BufferAttribute(positions, 3))
+
+  const indices = new Uint32Array(indexCount)
+  const srcIdx = indexAttr.array
+  for (let i = 0; i < indexCount; i++) {
+    indices[i] = (srcIdx[indexStart + i] ?? vertexStart) - vertexStart
+  }
+  geometry.setIndex(new BufferAttribute(indices, 1))
+
+  if (bounds !== undefined && geometryIndex !== undefined) {
+    const offset = geometryIndex * 6
+    geometry.boundingBox = new Box3(
+      new Vector3(bounds[offset] ?? 0, bounds[offset + 1] ?? 0, bounds[offset + 2] ?? 0),
+      new Vector3(bounds[offset + 3] ?? 0, bounds[offset + 4] ?? 0, bounds[offset + 5] ?? 0),
+    )
+    geometry.boundingSphere = geometry.boundingBox.getBoundingSphere(new Sphere())
+  }
+  return geometry
 }
 
 function batchRepackByteLength(renderData: IfcRenderData, batches: readonly RenderBatch[]) {
@@ -368,11 +443,12 @@ function createInstancedGroup(
   geometry: BufferGeometry,
   material: MeshStandardMaterial,
   batch: RenderBatch,
+  allowShadows = true,
 ): ViewerInstancedGroup {
   const mesh = new InstancedMesh(geometry, material, batch.instanceCount)
   mesh.matrixAutoUpdate = false
   mesh.matrixWorldNeedsUpdate = true
-  mesh.castShadow = isOpaque(material.opacity)
+  mesh.castShadow = allowShadows && isOpaque(material.opacity)
   mesh.receiveShadow = mesh.castShadow
   mesh.instanceMatrix.setUsage(StaticDrawUsage)
   // Keep the instance-color shader variant ready from the first frame. Lazily
@@ -410,7 +486,19 @@ function createBatchedGroup(
   renderData: IfcRenderData,
   material: MeshStandardMaterial,
   batches: readonly RenderBatch[],
+  options: {
+    colorBatched?: boolean
+    allowShadows?: boolean
+    perObjectFrustumCulled?: boolean
+    geometryLookup?: Map<number, BatchedGeometryRef>
+  } = {},
 ): ViewerBatchedGroup {
+  const {
+    colorBatched = false,
+    allowShadows = true,
+    perObjectFrustumCulled = true,
+    geometryLookup,
+  } = options
   const geometryIndices = [...new Set(batches.map((batch) => batch.geometryIndex))]
   const instanceCount = batches.reduce((sum, batch) => sum + batch.instanceCount, 0)
   const vertexCount = geometryIndices.reduce(
@@ -425,16 +513,18 @@ function createBatchedGroup(
   try {
     mesh.matrixAutoUpdate = false
     mesh.matrixWorldNeedsUpdate = true
-    mesh.castShadow = isOpaque(material.opacity)
+    mesh.castShadow = allowShadows && isOpaque(material.opacity)
     mesh.receiveShadow = mesh.castShadow
-    mesh.perObjectFrustumCulled = true
+    mesh.perObjectFrustumCulled = perObjectFrustumCulled
     mesh.sortObjects = !isOpaque(material.opacity)
 
     const batchedGeometryIds = new Map<number, number>()
     for (const geometryIndex of geometryIndices) {
       const geometry = createTightGeometry(renderData, geometryIndex, true)
       try {
-        batchedGeometryIds.set(geometryIndex, mesh.addGeometry(geometry))
+        const batchedGeometryId = mesh.addGeometry(geometry)
+        batchedGeometryIds.set(geometryIndex, batchedGeometryId)
+        geometryLookup?.set(geometryIndex, { mesh, batchedGeometryId })
       } finally {
         geometry.dispose()
       }
@@ -442,16 +532,24 @@ function createBatchedGroup(
 
     const sourceInstanceIndices: number[] = []
     const matrix = new Matrix4()
-    const neutral = new Color(1, 1, 1)
+    const color = new Color(1, 1, 1)
     for (const batch of batches) {
       const geometryId = batchedGeometryIds.get(batch.geometryIndex)
       if (geometryId === undefined) continue
+      if (colorBatched) {
+        const offset = batch.materialIndex * 4
+        color.setRGB(
+          renderData.materials.rgba[offset] ?? 1,
+          renderData.materials.rgba[offset + 1] ?? 1,
+          renderData.materials.rgba[offset + 2] ?? 1,
+        )
+      }
       for (let local = 0; local < batch.instanceCount; local++) {
         const instanceIndex = batch.instanceOffset + local
         const drawId = mesh.addInstance(geometryId)
         matrix.fromArray(renderData.instances.matrices, instanceIndex * 16)
         mesh.setMatrixAt(drawId, matrix)
-        mesh.setColorAt(drawId, neutral)
+        mesh.setColorAt(drawId, color)
         sourceInstanceIndices[drawId] = instanceIndex
       }
     }
@@ -464,6 +562,7 @@ function createBatchedGroup(
       mesh,
       material,
       sourceInstanceIndices,
+      ...(colorBatched ? { colorBatched: true } : {}),
       visibility,
       geometryCount: geometryIndices.length,
     }
@@ -471,6 +570,58 @@ function createBatchedGroup(
     mesh.dispose()
     throw error
   }
+}
+
+/**
+ * Partition opaque low-reuse batches across materials into Uint16-friendly
+ * color-batched BatchedMesh chunks sharing one neutral white material.
+ */
+function createColorBatchedGroups(
+  renderData: IfcRenderData,
+  material: MeshStandardMaterial,
+  batches: readonly RenderBatch[],
+  options: {
+    allowShadows: boolean
+    perObjectFrustumCulled: boolean
+    geometryLookup: Map<number, BatchedGeometryRef>
+  },
+): ViewerBatchedGroup[] {
+  const groups: ViewerBatchedGroup[] = []
+  let chunkBatches: RenderBatch[] = []
+  let chunkGeometries = new Set<number>()
+  let chunkVertices = 0
+
+  const flush = () => {
+    if (chunkBatches.length === 0) return
+    groups.push(createBatchedGroup(renderData, material, chunkBatches, {
+      colorBatched: true,
+      allowShadows: options.allowShadows,
+      perObjectFrustumCulled: options.perObjectFrustumCulled,
+      geometryLookup: options.geometryLookup,
+    }))
+    chunkBatches = []
+    chunkGeometries = new Set<number>()
+    chunkVertices = 0
+  }
+
+  for (const batch of batches) {
+    const addedVerts = chunkGeometries.has(batch.geometryIndex)
+      ? 0
+      : (renderData.geometries.vertexCounts[batch.geometryIndex] ?? 0)
+    if (chunkBatches.length > 0 && chunkVertices + addedVerts > MAX_BATCHED_VERTICES_16BIT) {
+      flush()
+    }
+    chunkBatches.push(batch)
+    if (!chunkGeometries.has(batch.geometryIndex)) {
+      chunkGeometries.add(batch.geometryIndex)
+      chunkVertices += renderData.geometries.vertexCounts[batch.geometryIndex] ?? 0
+    }
+    if (chunkVertices >= MAX_BATCHED_VERTICES_16BIT) {
+      flush()
+    }
+  }
+  flush()
+  return groups
 }
 
 /**
@@ -493,7 +644,10 @@ export class ViewerRenderResources {
   private readonly renderData: IfcRenderData
   private readonly groupByMesh = new WeakMap<Object3D, ViewerRenderGroup>()
   private readonly materials = new Set<MeshStandardMaterial>()
+  private readonly colorBatchedMaterials = new Set<MeshStandardMaterial>()
+  private readonly batchedGeometryLookup = new Map<number, BatchedGeometryRef>()
   private readonly shadowDepth = new MeshDepthMaterial({ depthPacking: RGBADepthPacking })
+  private readonly allowShadows: boolean
   private toonGradient: DataTexture | null = null
   private readonly toonMaterials = new Map<MeshStandardMaterial, MeshToonMaterial>()
   private readonly baseMaterialColors = new Map<MeshStandardMaterial, Color>()
@@ -518,7 +672,11 @@ export class ViewerRenderResources {
   private isDisposed = false
   private allItemsVisible = true
 
-  constructor(renderData: IfcRenderData, rootMatrix?: Matrix4) {
+  static fromStreamed(init: StreamedRenderResourcesInit): ViewerRenderResources {
+    return new ViewerRenderResources(init.renderData, init.rootMatrix, init)
+  }
+
+  constructor(renderData: IfcRenderData, rootMatrix?: Matrix4, streamed?: StreamedRenderResourcesInit) {
     this.renderData = renderData
     this.group = new Group()
     this.group.matrixAutoUpdate = false
@@ -528,23 +686,24 @@ export class ViewerRenderResources {
     this.group.matrix.copy(this.rootMatrix)
     this.group.matrixWorldNeedsUpdate = true
     this.worldMatrices = buildInstanceWorldMatrices(renderData, this.rootMatrix)
-    this.geometries = createGeometryWrappers(renderData)
+    this.shadowDepth.onBeforeCompile = shader => { shader.vertexShader = omitGhostVertices(shader.vertexShader) }
 
-    const groups: ViewerRenderGroup[] = []
-    const fallbackItems: ViewerFallbackGroup[] = []
-    const materialByIndex = new Map<number, MeshStandardMaterial>()
-    const lowReuseByMaterial = new Map<number, RenderBatch[]>()
-    let repackedByteLength = 0
-    let repackMs = 0
+    let totalTriangles = 0
+    for (let i = 0; i < renderData.instances.count; i++) {
+      const geomIndex = renderData.instances.geometryIndices[i] ?? 0
+      totalTriangles += Math.floor((renderData.geometries.indexCounts[geomIndex] ?? 0) / 3)
+    }
+    this.allowShadows = totalTriangles <= LARGE_SCENE_SHADOW_TRIANGLE_THRESHOLD
 
-    const materialFor = (materialIndex: number) => {
-      let material = materialByIndex.get(materialIndex)
-      if (material === undefined) {
-        material = createMaterial(renderData, materialIndex)
-        materialByIndex.set(materialIndex, material)
+    if (streamed !== undefined) {
+      this.geometries = streamed.geometries
+      for (const material of streamed.materials) {
         this.materials.add(material)
         this.baseMaterialColors.set(material, material.color.clone())
-        this.materialInfoByMaterial.set(material, viewerMaterial(renderData, materialIndex))
+        const matIndex = streamed.materialIndexByMaterial.get(material)
+        if (matIndex !== undefined) {
+          this.materialInfoByMaterial.set(material, viewerMaterial(renderData, matIndex))
+        }
         this.baseMaterialRenderStates.set(material, {
           opacity: material.opacity,
           transparent: material.transparent,
@@ -552,10 +711,81 @@ export class ViewerRenderResources {
           forceSinglePass: material.forceSinglePass,
         })
       }
+      for (const material of streamed.colorBatchedMaterials) {
+        this.colorBatchedMaterials.add(material)
+      }
+      for (const [geomIndex, ref] of streamed.batchedGeometryLookup) {
+        this.batchedGeometryLookup.set(geomIndex, ref)
+      }
+      for (const group of streamed.groups) {
+        if (group.kind !== 'fallback') group.mesh.customDepthMaterial = this.shadowDepth
+        group.mesh.castShadow = this.allowShadows && isOpaque(group.material.opacity)
+        group.mesh.receiveShadow = group.mesh.castShadow
+        this.groupByMesh.set(group.mesh, group)
+        this.group.add(group.mesh)
+      }
+      this.group.updateMatrixWorld(true)
+      this.group.matrixWorldAutoUpdate = false
+      for (const group of streamed.groups) group.mesh.matrixWorldAutoUpdate = false
+      this.groups = streamed.groups
+      this.fallbackItems = streamed.fallbackItems
+      this.repackedByteLength = streamed.repackedByteLength
+      this.repackMs = streamed.repackMs
+      return
+    }
+
+    const perObjectCulling = renderData.instances.count <= LARGE_SCENE_INSTANCE_THRESHOLD
+    const vertexBuffers = renderData.vertexChunks.map(
+      (chunk) => new InterleavedBuffer(chunk, renderData.vertexStride),
+    )
+    const indexBuffers = renderData.indexChunks.map(
+      (chunk) => new BufferAttribute(chunk, 1),
+    )
+    const geometries: BufferGeometry[] = []
+    const geometryWrapperFor = (geometryIndex: number): BufferGeometry | undefined => {
+      if (geometryIndex < 0 || geometryIndex >= renderData.geometries.count) return undefined
+      let geometry = geometries[geometryIndex]
+      if (geometry === undefined) {
+        geometry = createGeometryWrapper(renderData, vertexBuffers, indexBuffers, geometryIndex)
+        geometries[geometryIndex] = geometry
+      }
+      return geometry
+    }
+    this.geometries = geometries
+
+    const groups: ViewerRenderGroup[] = []
+    const fallbackItems: ViewerFallbackGroup[] = []
+    const materialByIndex = new Map<number, MeshStandardMaterial>()
+    const lowReuseOpaqueBatches: RenderBatch[] = []
+    const lowReuseOpaqueMaterials = new Set<number>()
+    const lowReuseByMaterial = new Map<number, RenderBatch[]>()
+    let repackedByteLength = 0
+    let repackMs = 0
+
+    const registerMaterial = (material: MeshStandardMaterial, materialIndex?: number) => {
+      this.materials.add(material)
+      this.baseMaterialColors.set(material, material.color.clone())
+      if (materialIndex !== undefined) {
+        this.materialInfoByMaterial.set(material, viewerMaterial(renderData, materialIndex))
+      }
+      this.baseMaterialRenderStates.set(material, {
+        opacity: material.opacity,
+        transparent: material.transparent,
+        depthWrite: material.depthWrite,
+        forceSinglePass: material.forceSinglePass,
+      })
+    }
+
+    const materialFor = (materialIndex: number) => {
+      let material = materialByIndex.get(materialIndex)
+      if (material === undefined) {
+        material = createMaterial(renderData, materialIndex)
+        materialByIndex.set(materialIndex, material)
+        registerMaterial(material, materialIndex)
+      }
       return material
     }
 
-    this.shadowDepth.onBeforeCompile = shader => { shader.vertexShader = omitGhostVertices(shader.vertexShader) }
     const addGroup = (group: ViewerRenderGroup) => {
       if (group.kind !== 'fallback') group.mesh.customDepthMaterial = this.shadowDepth
       groups.push(group)
@@ -572,8 +802,7 @@ export class ViewerRenderResources {
         const materialIndex = renderData.batches.materialIndices[batchIndex] ?? 0
         const instanceOffset = renderData.batches.instanceOffsets[batchIndex] ?? 0
         const instanceCount = renderData.batches.instanceCounts[batchIndex] ?? 0
-        const geometry = this.geometries[geometryIndex]
-        if (geometry === undefined || instanceCount <= 0) continue
+        if (geometryIndex < 0 || geometryIndex >= renderData.geometries.count || instanceCount <= 0) continue
         const batch: RenderBatch = {
           flags,
           geometryIndex,
@@ -581,16 +810,18 @@ export class ViewerRenderResources {
           instanceOffset,
           instanceCount,
         }
-        const material = materialFor(materialIndex)
 
         if ((flags & FALLBACK_BATCH_FLAGS) !== 0) {
+          const geometry = geometryWrapperFor(geometryIndex)
+          if (geometry === undefined) continue
+          const material = materialFor(materialIndex)
           for (let local = 0; local < instanceCount; local++) {
             const instanceIndex = instanceOffset + local
             const mesh = new Mesh(geometry, material)
             mesh.matrix.fromArray(renderData.instances.matrices, instanceIndex * 16)
             mesh.matrixAutoUpdate = false
             mesh.matrixWorldNeedsUpdate = true
-            mesh.castShadow = isOpaque(material.opacity)
+            mesh.castShadow = this.allowShadows && isOpaque(material.opacity)
             mesh.receiveShadow = mesh.castShadow
             const entityIndex = renderData.instances.entityIndices[instanceIndex] ?? 0
             const expressID = Number(renderData.entities.expressIDs[entityIndex] ?? 0n)
@@ -610,10 +841,44 @@ export class ViewerRenderResources {
         }
 
         if (instanceCount >= INSTANCE_REUSE_THRESHOLD) {
-          addGroup(createInstancedGroup(renderData, geometry, material, batch))
+          const geometry = geometryWrapperFor(geometryIndex)
+          if (geometry === undefined) continue
+          const material = materialFor(materialIndex)
+          addGroup(createInstancedGroup(renderData, geometry, material, batch, this.allowShadows))
         } else {
-          const candidates = lowReuseByMaterial.get(materialIndex)
-          if (candidates === undefined) lowReuseByMaterial.set(materialIndex, [batch])
+          const alpha = renderData.materials.rgba[materialIndex * 4 + 3] ?? 1
+          if (isOpaque(alpha)) {
+            lowReuseOpaqueBatches.push(batch)
+            lowReuseOpaqueMaterials.add(materialIndex)
+          } else {
+            const candidates = lowReuseByMaterial.get(materialIndex)
+            if (candidates === undefined) lowReuseByMaterial.set(materialIndex, [batch])
+            else candidates.push(batch)
+          }
+        }
+      }
+
+      const opaqueBytes = batchRepackByteLength(renderData, lowReuseOpaqueBatches)
+      const useColorBatching = lowReuseOpaqueBatches.length > 1
+        && (opaqueBytes > MAX_BATCH_REPACK_BYTES || lowReuseOpaqueMaterials.size > COLOR_BATCH_MATERIAL_THRESHOLD)
+
+      if (useColorBatching) {
+        const sharedOpaque = createOpaqueBatchMaterial()
+        registerMaterial(sharedOpaque)
+        this.colorBatchedMaterials.add(sharedOpaque)
+        const repackStarted = performance.now()
+        const chunked = createColorBatchedGroups(renderData, sharedOpaque, lowReuseOpaqueBatches, {
+          allowShadows: this.allowShadows,
+          perObjectFrustumCulled: perObjectCulling,
+          geometryLookup: this.batchedGeometryLookup,
+        })
+        repackMs += performance.now() - repackStarted
+        repackedByteLength += opaqueBytes
+        for (const group of chunked) addGroup(group)
+      } else {
+        for (const batch of lowReuseOpaqueBatches) {
+          const candidates = lowReuseByMaterial.get(batch.materialIndex)
+          if (candidates === undefined) lowReuseByMaterial.set(batch.materialIndex, [batch])
           else candidates.push(batch)
         }
       }
@@ -626,7 +891,11 @@ export class ViewerRenderResources {
         if (canBatch) {
           try {
             const repackStarted = performance.now()
-            addGroup(createBatchedGroup(renderData, material, batches))
+            addGroup(createBatchedGroup(renderData, material, batches, {
+              allowShadows: this.allowShadows,
+              perObjectFrustumCulled: perObjectCulling,
+              geometryLookup: this.batchedGeometryLookup,
+            }))
             repackMs += performance.now() - repackStarted
             repackedByteLength += bytes
             continue
@@ -636,9 +905,9 @@ export class ViewerRenderResources {
           }
         }
         for (const batch of batches) {
-          const geometry = this.geometries[batch.geometryIndex]
+          const geometry = geometryWrapperFor(batch.geometryIndex)
           if (geometry !== undefined) {
-            addGroup(createInstancedGroup(renderData, geometry, material, batch))
+            addGroup(createInstancedGroup(renderData, geometry, material, batch, this.allowShadows))
           }
         }
       }
@@ -649,7 +918,7 @@ export class ViewerRenderResources {
       for (const material of this.materials) material.dispose()
       this.shadowDepth.dispose()
       this.toonGradient?.dispose()
-      for (const geometry of this.geometries) geometry.dispose()
+      for (const geometry of geometries) geometry?.dispose()
       throw error
     }
 
@@ -683,11 +952,24 @@ export class ViewerRenderResources {
     return this.isDisposed
   }
 
-  /** Copy one logical geometry out of its shared chunk for CPU-side overlays. */
+  /** Copy one logical geometry out of its shared chunk or BatchedMesh for CPU-side overlays. */
   createOverlayGeometry(geometryIndex: number): BufferGeometry | undefined {
     this.assertActive()
     if (geometryIndex < 0 || geometryIndex >= this.renderData.geometries.count) return undefined
-    return createTightGeometry(this.renderData, geometryIndex)
+    if (this.renderData.vertexChunks.length > 0 && this.renderData.indexChunks.length > 0) {
+      return createTightGeometry(this.renderData, geometryIndex)
+    }
+    const ref = this.batchedGeometryLookup.get(geometryIndex)
+    if (ref !== undefined) {
+      return createTightGeometryFromBatchedMesh(
+        ref.mesh,
+        ref.batchedGeometryId,
+        this.renderData.geometries.bounds,
+        geometryIndex,
+      )
+    }
+    const fallback = this.geometries[geometryIndex]
+    return fallback ? fallback.clone() : undefined
   }
 
   private toonMaterialFor(source: MeshStandardMaterial): MeshToonMaterial {
@@ -752,6 +1034,10 @@ export class ViewerRenderResources {
     this.materialDiagramColors = colors == null ? null : new Map(colors)
     const semanticMode = this.appearanceColors.size > 0
     for (const [material, originalColor] of this.baseMaterialColors) {
+      if (this.colorBatchedMaterials.has(material)) {
+        material.color.setRGB(1, 1, 1)
+        continue
+      }
       const info = this.materialInfoByMaterial.get(material)
       const diagramColor = info === undefined || this.materialDiagramColors == null
         ? undefined
@@ -776,10 +1062,21 @@ export class ViewerRenderResources {
         this.compared,
       )
     } else {
+      const color = new Color()
       for (const group of this.groups) {
-        group.mesh.castShadow = isOpaque(group.material.opacity)
+        group.mesh.castShadow = this.allowShadows && isOpaque(group.material.opacity)
         group.mesh.receiveShadow = group.mesh.castShadow
-        if (group.kind === 'batched') group.mesh.sortObjects = group.material.transparent
+        if (group.kind === 'batched') {
+          group.mesh.sortObjects = group.material.transparent
+          if (group.colorBatched) {
+            for (let slot = 0; slot < group.sourceInstanceIndices.length; slot++) {
+              group.mesh.setColorAt(
+                slot,
+                this.instanceBaseColor(group.sourceInstanceIndices[slot]!, color),
+              )
+            }
+          }
+        }
       }
       this.refreshDisplayMaterials()
     }
@@ -805,7 +1102,10 @@ export class ViewerRenderResources {
 
   /** A standalone copy of one geometry, sized for BatchedMesh.addGeometry(). */
   tightGeometry(geometryIndex: number) {
-    return createTightGeometry(this.renderData, geometryIndex, true)
+    if (this.renderData.vertexChunks.length > 0 && this.renderData.indexChunks.length > 0) {
+      return createTightGeometry(this.renderData, geometryIndex, true)
+    }
+    return this.createOverlayGeometry(geometryIndex) ?? new BufferGeometry()
   }
 
   isSelected(expressID: number) {
@@ -835,6 +1135,20 @@ export class ViewerRenderResources {
     return target
   }
 
+  private instanceBaseColor(instanceIndex: number, target: Color): Color {
+    const materialIndex = this.renderData.instances.materialIndices[instanceIndex] ?? 0
+    if (this.materialDiagramColors != null && !this.compared) {
+      const info = viewerMaterial(this.renderData, materialIndex)
+      return target.set(this.materialDiagramColors.get(info.key) ?? info.suggestedColor)
+    }
+    const offset = materialIndex * 4
+    return target.setRGB(
+      this.renderData.materials.rgba[offset] ?? 1,
+      this.renderData.materials.rgba[offset + 1] ?? 1,
+      this.renderData.materials.rgba[offset + 2] ?? 1,
+    )
+  }
+
   private uncoloredInstanceColor(material: MeshStandardMaterial): Color {
     if (!this.appearanceColors.size) return new Color(0xffffff)
     // Semantic colors whiten the shared material. Restore its underlying IFC
@@ -848,13 +1162,19 @@ export class ViewerRenderResources {
     return !!this.compared && !this.compared.has(expressID) && !isOpaque(this.baseMaterialRenderStates.get(material)!.opacity)
   }
 
-  private compareMix(expressID: number, material: MeshStandardMaterial) {
+  private compareMix(expressID: number, materialName: string) {
     if (!this.compared) return -1
     if (this.compared.has(expressID)) return 0
-    return /frame|mullion/i.test(material.name) ? theme.compare.frameRecede : theme.compare.recede
+    return /frame|mullion/i.test(materialName) ? theme.compare.frameRecede : theme.compare.recede
   }
 
-  private appearanceColorForInstance(instanceIndex: number, target: Color, fallback: Color, material: MeshStandardMaterial): Color {
+  private appearanceColorForInstance(
+    instanceIndex: number,
+    target: Color,
+    fallback: Color,
+    material: MeshStandardMaterial,
+    colorBatched = false,
+  ): Color {
     const expressID = this.expressIDForInstance(instanceIndex)
     const semantic = this.appearanceColors.get(expressID)
     if (semantic === undefined) target.copy(fallback)
@@ -862,7 +1182,10 @@ export class ViewerRenderResources {
     const selected = this.selectedExpressIDs.has(expressID)
     if (this.dimmedExpressIDs.has(expressID)) target.multiplyScalar(0.28)
     if (selected) target.g = -1
-    const mix = this.compareMix(expressID, material)
+    const materialName = colorBatched
+      ? (this.renderData.materials.name(this.renderData.instances.materialIndices[instanceIndex] ?? 0) ?? '')
+      : material.name
+    const mix = this.compareMix(expressID, materialName)
     if (mix >= 0) target.b = -1 - mix
     if (!selected && (this.ghostedExpressIDs.has(expressID) || this.contextGlass(expressID, material))) target.r = -1
     return target
@@ -1024,6 +1347,10 @@ export class ViewerRenderResources {
     this.selectedExpressIDs = new Set(selectedExpressIDs)
     const semanticMode = colors.size > 0
     for (const [material, original] of this.baseMaterialColors) {
+      if (this.colorBatchedMaterials.has(material)) {
+        material.color.setRGB(1, 1, 1)
+        continue
+      }
       const info = this.materialInfoByMaterial.get(material)
       const diagramColor = info === undefined || this.materialDiagramColors == null
         ? undefined
@@ -1047,6 +1374,7 @@ export class ViewerRenderResources {
     }
 
     const color = new Color()
+    const instanceFallback = new Color()
     for (const group of this.groups) {
       if (group.kind === 'fallback') {
         const expressID = group.expressID
@@ -1063,7 +1391,7 @@ export class ViewerRenderResources {
             material.dispose()
             delete group.appearanceMaterial
           }
-          group.mesh.castShadow = isOpaque(group.material.opacity)
+          group.mesh.castShadow = this.allowShadows && isOpaque(group.material.opacity)
           group.mesh.receiveShadow = group.mesh.castShadow
           continue
         }
@@ -1082,7 +1410,7 @@ export class ViewerRenderResources {
         material.color.copy(semantic === undefined
           ? semanticMode ? this.uncoloredInstanceColor(group.material) : group.material.color
           : color.set(semantic))
-        const mix = this.compareMix(expressID, group.material)
+        const mix = this.compareMix(expressID, group.material.name)
         const compareUniform = material.userData.viewerCompare ??= { value: -1 }
         const selectionUniform = material.userData.viewerSelected ??= { value: 0 }
         compareUniform.value = mix
@@ -1096,18 +1424,29 @@ export class ViewerRenderResources {
         material.alphaHash = false
         material.forceSinglePass = material.transparent || (!forceOpaque && baseState.forceSinglePass)
         material.needsUpdate = true
-        group.mesh.castShadow = !ghosted && (forceOpaque || isOpaque(baseState.opacity))
+        group.mesh.castShadow = this.allowShadows && !ghosted && (forceOpaque || isOpaque(baseState.opacity))
         group.mesh.receiveShadow = group.mesh.castShadow
         continue
       }
       if (group.kind === 'batched') {
-        const fallback = this.uncoloredInstanceColor(group.material)
         group.mesh.sortObjects = group.material.transparent
-        for (let slot = 0; slot < group.sourceInstanceIndices.length; slot++) {
-          group.mesh.setColorAt(
-            slot,
-            this.appearanceColorForInstance(group.sourceInstanceIndices[slot]!, color, fallback, group.material),
-          )
+        if (group.colorBatched) {
+          for (let slot = 0; slot < group.sourceInstanceIndices.length; slot++) {
+            const instanceIndex = group.sourceInstanceIndices[slot]!
+            const fallback = this.instanceBaseColor(instanceIndex, instanceFallback)
+            group.mesh.setColorAt(
+              slot,
+              this.appearanceColorForInstance(instanceIndex, color, fallback, group.material, true),
+            )
+          }
+        } else {
+          const fallback = this.uncoloredInstanceColor(group.material)
+          for (let slot = 0; slot < group.sourceInstanceIndices.length; slot++) {
+            group.mesh.setColorAt(
+              slot,
+              this.appearanceColorForInstance(group.sourceInstanceIndices[slot]!, color, fallback, group.material),
+            )
+          }
         }
         continue
       }
@@ -1143,7 +1482,7 @@ export class ViewerRenderResources {
     this.toonMaterials.clear()
     this.shadowDepth.dispose()
     this.toonGradient?.dispose()
-    for (const geometry of this.geometries) geometry.dispose()
+    for (const geometry of this.geometries) geometry?.dispose()
   }
 
   private assertActive() {

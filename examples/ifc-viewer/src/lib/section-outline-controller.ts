@@ -223,6 +223,12 @@ export class SectionOutlineController {
 
   request(planes: readonly Plane[], visibleExpressIDs: ReadonlySet<number>) {
     this.assertActive()
+    if (this.renderData.vertexChunks.length === 0 || this.renderData.indexChunks.length === 0) {
+      // Streamed mega-models release raw CPU mesh chunks after GPU upload.
+      // Clipping planes still clip the GPU geometry; skip duplicate CPU cut loops.
+      this.emit({ status: 'ready', sections: [] })
+      return
+    }
     this.ensurePlacementCache()
     this.pending = { planeValues: flattenPlanes(planes), visibleExpressIDs }
     this.ensureWorker()

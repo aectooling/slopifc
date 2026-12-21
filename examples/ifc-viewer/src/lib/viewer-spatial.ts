@@ -29,18 +29,29 @@ function inferInstanceLevelFromDatums(
   ordered: readonly LevelDatum[],
   tolerance: number,
 ): number | null {
-  if (!Number.isFinite(instance.minElevation) || !Number.isFinite(instance.maxElevation)) {
+  if (!Number.isFinite(instance.minElevation) || !Number.isFinite(instance.maxElevation) || ordered.length === 0) {
     return null
   }
 
   const minElevation = Math.min(instance.minElevation, instance.maxElevation)
   const maxElevation = Math.max(instance.minElevation, instance.maxElevation)
   const safeTolerance = Number.isFinite(tolerance) ? Math.max(0, tolerance) : 0
+  const lowBound = minElevation - safeTolerance
+  const highBound = maxElevation + safeTolerance
+
+  // Binary search first datum with elevation >= lowBound.
+  let lo = 0
+  let hi = ordered.length
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if (ordered[mid]!.elevation < lowBound) lo = mid + 1
+    else hi = mid
+  }
 
   let crossing: LevelDatum | undefined
-  for (const level of ordered) {
-    if (level.elevation < minElevation - safeTolerance) continue
-    if (level.elevation > maxElevation + safeTolerance) break
+  for (let i = lo; i < ordered.length; i++) {
+    const level = ordered[i]!
+    if (level.elevation > highBound) break
     if (
       crossing === undefined
       || Math.abs(level.elevation - minElevation) < Math.abs(crossing.elevation - minElevation)
@@ -48,12 +59,16 @@ function inferInstanceLevelFromDatums(
   }
   if (crossing !== undefined) return crossing.expressID
 
-  let below: LevelDatum | undefined
-  for (const level of ordered) {
-    if (level.elevation > minElevation + safeTolerance) break
-    below = level
+  // Highest datum with elevation <= minElevation + safeTolerance.
+  const belowBound = minElevation + safeTolerance
+  lo = 0
+  hi = ordered.length
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if (ordered[mid]!.elevation <= belowBound) lo = mid + 1
+    else hi = mid
   }
-  return below?.expressID ?? null
+  return lo > 0 ? ordered[lo - 1]!.expressID : null
 }
 
 /**

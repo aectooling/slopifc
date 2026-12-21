@@ -5,7 +5,11 @@ import {
 } from 'three'
 import {
   createSlopIfc,
+  IfcError,
+  IfcIntegerRangeError,
   toSafeNumber,
+  type GeometryReport,
+  type IfcModelSession,
   type IfcOwnedSnapshot,
   type IfcBootstrapOptions,
   type IfcRenderData,
@@ -14,6 +18,7 @@ import {
 } from '@aectooling/slopifc-wasm'
 import { coverageSummary, GEOMETRY_DIAGNOSTIC_CAPACITY, geometryCoverage } from './geometry-coverage'
 import { createViewerRenderResources, rootTransformFromRenderData } from './batched-mesh-groups'
+import { StreamedRenderBuilder } from './stream-render-resources'
 import { extractModelStructure } from './model-structure'
 import { SectionOutlineController } from './section-outline-controller'
 import { resolveInstanceLevels } from './viewer-spatial'
@@ -83,6 +88,116 @@ export const VIEWER_SNAPSHOT_OPTIONS = {
     ],
   },
 } as const
+
+/** Files at or above this size stream geometry batches directly into GPU meshes. */
+export const STREAMING_FILE_THRESHOLD_BYTES = 200 * 1024 * 1024
+const STREAM_BATCH_TARGET_BYTES = 16 * 1024 * 1024
+const STREAM_BATCH_OUTPUT_LIMIT_BYTES = 64 * 1024 * 1024
+
+function isResourceLimitError(reason: unknown): boolean {
+  if (!(reason instanceof Error)) return false
+  const report = reason instanceof IfcError ? reason.report : undefined
+  if (report?.failure === 'resource_limit') return true
+  return reason instanceof IfcIntegerRangeError && /resource limit/i.test(reason.message)
+}
+
+function attachStreamedReport(
+  base: IfcOwnedSnapshot,
+  report: GeometryReport | undefined,
+): IfcOwnedSnapshot {
+  if (report === undefined) return base
+  return {
+    schema: base.schema,
+    entityCount: base.entityCount,
+    sourceByteLength: base.sourceByteLength,
+    typeNames: base.typeNames,
+    semanticWarnings: base.semanticWarnings,
+    report,
+    get levels() { return base.levels },
+    get grids() { return base.grids },
+    get productStructure() { return base.productStructure },
+    get elementData() { return base.elementData },
+    get renderData() { return base.renderData },
+    get metadata() { return base.metadata },
+    retainedByteLength: () => base.retainedByteLength(),
+    isDisposed: () => base.isDisposed(),
+    dispose: () => base.dispose(),
+    [Symbol.dispose]: () => base.dispose(),
+  }
+}
+
+async function prepareStreamedFromSession(
+  session: IfcModelSession,
+  onProgress: ((progress: IfcLoadProgress) => void) | undefined,
+  reportSnapshotProgress: (progress: PrepareSnapshotProgress) => void,
+  signal: AbortSignal | undefined,
+): Promise<{ snapshot: IfcOwnedSnapshot; builder: StreamedRenderBuilder }> {
+  const builder = new StreamedRenderBuilder()
+  let report: GeometryReport | undefined
+  try {
+    onProgress?.({ phase: 'preparing', progress: 0.14 })
+    const iter = await session.iterGeometry({
+      scopes: [...VIEWER_SNAPSHOT_OPTIONS.render.scopes],
+      diagnostics: VIEWER_SNAPSHOT_OPTIONS.render.diagnostics,
+      coordinateToOrigin: VIEWER_SNAPSHOT_OPTIONS.render.coordinateToOrigin,
+      subtractOpenings: VIEWER_SNAPSHOT_OPTIONS.render.subtractOpenings,
+      includeBounds: VIEWER_SNAPSHOT_OPTIONS.render.includeBounds,
+      includeNormals: VIEWER_SNAPSHOT_OPTIONS.render.includeNormals,
+      targetBytes: STREAM_BATCH_TARGET_BYTES,
+      outputLimitBytes: STREAM_BATCH_OUTPUT_LIMIT_BYTES,
+    })
+    const cancelIter = () => { void iter.cancel().catch(() => {}) }
+    signal?.addEventListener('abort', cancelIter, { once: true })
+    try {
+      for await (const batch of iter) {
+        if (signal?.aborted) throw abortError()
+        builder.addBatch(batch)
+        // Smooth asymptotic progress curve during streaming batches (0.14 -> 0.84).
+        const fraction = 1 - Math.exp(-builder.streamedBatchCount / 25)
+        onProgress?.({
+          phase: 'preparing',
+          progress: 0.14 + 0.70 * fraction,
+          geometryCount: builder.geometryCount,
+          instanceCount: builder.instanceCount,
+        })
+      }
+      report = iter.getReport()
+    } finally {
+      signal?.removeEventListener('abort', cancelIter)
+      await iter.close().catch(() => {})
+    }
+    signal?.throwIfAborted()
+
+    onProgress?.({
+      phase: 'structure',
+      progress: 0.88,
+      geometryCount: builder.geometryCount,
+      instanceCount: builder.instanceCount,
+    })
+    const metadataSnapshot = await session.prepareSnapshot({
+      includeGridAxes: VIEWER_SNAPSHOT_OPTIONS.includeGridAxes,
+      includeLevels: VIEWER_SNAPSHOT_OPTIONS.includeLevels,
+      includeProductStructure: VIEWER_SNAPSHOT_OPTIONS.includeProductStructure,
+      semanticIndex: VIEWER_SNAPSHOT_OPTIONS.semanticIndex,
+      render: false,
+      metadata: {
+        entityTypes: [...VIEWER_SNAPSHOT_OPTIONS.metadata.entityTypes],
+        includeSubtypes: VIEWER_SNAPSHOT_OPTIONS.metadata.includeSubtypes,
+        attributes: [...VIEWER_SNAPSHOT_OPTIONS.metadata.attributes],
+      },
+      onProgress: (progress: PrepareSnapshotProgress) => {
+        if (signal?.aborted) throw abortError()
+        if (progress.phase === 'structure' || progress.phase === 'copying' || progress.phase === 'transferring') {
+          reportSnapshotProgress(progress)
+        }
+      },
+    })
+    return { snapshot: attachStreamedReport(metadataSnapshot, report), builder }
+  } catch (reason) {
+    builder.dispose()
+    throw reason
+  }
+}
 
 const SNAPSHOT_PHASE_PROGRESS: Record<PrepareSnapshotPhase, number> = {
   initializing: 0.04,
@@ -272,30 +387,71 @@ async function loadMeasuredIfc(
   // buffers use the immutable receipt snapshot, so parser and verifier receive
   // identical bytes even if the caller mutates its original buffer.
   const sessionOptions = { sourceName: name, signal, maxCacheEntries: PROPERTY_CACHE_ENTRIES }
-  const opened = await ('projectName' in source ? runtime.createSession(source, sessionOptions) :
-    runtime.openSession(receipt!, sessionOptions).then(session => ({ session, source: receipt! })))
+  const openFreshSession = () => ('projectName' in source
+    ? runtime.createSession(source, sessionOptions)
+    : runtime.openSession(receipt!, sessionOptions).then(s => ({ session: s, source: receipt! })))
     .catch((reason: unknown) => { throw signal?.aborted ? abortError() : reason })
-  const { session, source: receiptSource } = opened
+
+  onProgress?.({ phase: 'opening', progress: 0.08 })
+  let opened = await openFreshSession()
+  let session = opened.session
+  const receiptSource = opened.source
   const fileSize = receiptSource.size
-  const abortSession = () => session.dispose()
+  let activeSession = session
+  const abortSession = () => activeSession.dispose()
   signal?.addEventListener('abort', abortSession, { once: true })
   let snapshot: IfcOwnedSnapshot
+  let streamedBuilder: StreamedRenderBuilder | undefined
   try {
     signal?.throwIfAborted()
-    snapshot = await session.prepareSnapshot({
-      ...VIEWER_SNAPSHOT_OPTIONS,
-      onProgress: (progress: PrepareSnapshotProgress) => {
-        if (signal?.aborted) throw abortError()
-        reportSnapshotProgress(progress)
-      },
-    })
+    if (!authored && fileSize >= STREAMING_FILE_THRESHOLD_BYTES) {
+      const streamed = await prepareStreamedFromSession(
+        session,
+        onProgress,
+        reportSnapshotProgress,
+        signal,
+      )
+      snapshot = streamed.snapshot
+      streamedBuilder = streamed.builder
+    } else {
+      try {
+        snapshot = await session.prepareSnapshot({
+          ...VIEWER_SNAPSHOT_OPTIONS,
+          onProgress: (progress: PrepareSnapshotProgress) => {
+            if (signal?.aborted) throw abortError()
+            reportSnapshotProgress(progress)
+          },
+        })
+      } catch (reason) {
+        if (!authored && !signal?.aborted && receipt !== undefined && isResourceLimitError(reason)) {
+          // A smaller-on-disk file expanded past the monolithic render budget.
+          // Reopen once and stream geometry batches instead.
+          session.dispose()
+          opened = await openFreshSession()
+          session = opened.session
+          activeSession = session
+          const streamed = await prepareStreamedFromSession(
+            session,
+            onProgress,
+            reportSnapshotProgress,
+            signal,
+          )
+          snapshot = streamed.snapshot
+          streamedBuilder = streamed.builder
+        } else {
+          throw reason
+        }
+      }
+    }
   } catch (reason) {
+    streamedBuilder?.dispose()
     session.dispose()
     throw signal?.aborted ? abortError() : reason
   } finally {
     signal?.removeEventListener('abort', abortSession)
   }
   if (signal?.aborted) {
+    streamedBuilder?.dispose()
     snapshot.dispose()
     session.dispose()
     throw abortError()
@@ -304,9 +460,10 @@ async function loadMeasuredIfc(
 
   measurement.snapshotReady(snapshot.retainedByteLength())
   void session.getMemoryStats?.().then((stats) => measurement.setWasmPages(stats.wasmPagesCurrent)).catch(() => {})
-  const renderData = snapshot.renderData
+  const renderData = streamedBuilder !== undefined ? streamedBuilder.buildRenderData() : snapshot.renderData
   if (renderData === undefined || (!authored && renderData.instances.count === 0)) {
     const coverage = geometryCoverage(snapshot.report)
+    streamedBuilder?.dispose()
     snapshot.dispose()
     session.dispose()
     throw new Error(`The IFC parsed successfully, but it contains no renderable geometry${coverage === undefined ? '' : ` (products: ${coverageSummary(coverage)})`}`)
@@ -322,9 +479,13 @@ async function loadMeasuredIfc(
         renderResources?.dispose()
       } finally {
         try {
-          snapshot.dispose()
+          streamedBuilder?.dispose()
         } finally {
-          session.dispose()
+          try {
+            snapshot.dispose()
+          } finally {
+            session.dispose()
+          }
         }
       }
     }
@@ -360,7 +521,10 @@ async function loadMeasuredIfc(
       root,
       snapshot.productStructure,
     )
-    renderResources = createViewerRenderResources(renderData, root)
+    renderResources = streamedBuilder !== undefined
+      ? streamedBuilder.finish(renderData, root)
+      : createViewerRenderResources(renderData, root)
+    streamedBuilder = undefined
     sectionOutlines = new SectionOutlineController(renderData, root)
     const { levels, grids } = extractModelStructure(snapshot.levels, snapshot.grids, workspaceOffset)
     const instances = resolveInstanceLevels(built.instances, levels)

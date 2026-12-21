@@ -29,7 +29,9 @@ function phaseDetail(loading: IfcLoadingState) {
         ? 'Finding levels and grid axes'
         : `${formatNumber(loading.entityCount)} entities indexed${loading.schema ? ` · ${loading.schema}` : ''}`
     case 'preparing':
-      return 'Tessellating products and subtracting openings'
+      return loading.instanceCount === undefined
+        ? 'Tessellating products and subtracting openings'
+        : `Streaming geometry · ${formatNumber(loading.instanceCount)} meshes`
     case 'copying':
       return 'Copying geometry and metadata out of parser memory'
     case 'transferring':

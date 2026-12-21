@@ -1,0 +1,274 @@
+import { Color, Matrix4 } from 'three'
+import { describe, expect, it } from 'vitest'
+import type { IfcRenderData } from '@aectooling/slopifc-wasm'
+import {
+  COLOR_BATCH_MATERIAL_THRESHOLD,
+  createViewerRenderResources,
+  MAX_BATCHED_VERTICES_16BIT,
+  rootTransformFromRenderData,
+} from './batched-mesh-groups'
+import { StreamedRenderBuilder } from './stream-render-resources'
+
+function makeBoxRenderData(options: {
+  origin: [number, number, number]
+  items: { expressID: bigint; tx: number; ty: number; tz: number; rgba: [number, number, number, number]; materialName?: string; vertexCount?: number }[]
+}): IfcRenderData {
+  const { origin, items } = options
+  const positions: number[] = []
+  const indices: number[] = []
+  const vertexOffsets: number[] = []
+  const vertexCounts: number[] = []
+  const vertexChunkIndices: number[] = []
+  const indexOffsets: number[] = []
+  const indexCounts: number[] = []
+  const indexChunkIndices: number[] = []
+  const representationItemIDs: bigint[] = []
+  const bounds: number[] = []
+
+  const instGeom: number[] = []
+  const instMat: number[] = []
+  const instEnt: number[] = []
+  const instMatrices: number[] = []
+  const instFlags: number[] = []
+
+  const batchGeom: number[] = []
+  const batchMat: number[] = []
+  const batchOff: number[] = []
+  const batchCnt: number[] = []
+  const batchFlags: number[] = []
+
+  const matRgba: number[] = []
+  const matNames: (string | undefined)[] = []
+  const expressIDs: bigint[] = []
+  const typeIDs: number[] = []
+
+  let vCursor = 0
+  let iCursor = 0
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i]!
+    const vc = item.vertexCount ?? 3
+    vertexOffsets.push(vCursor)
+    vertexCounts.push(vc)
+    vertexChunkIndices.push(0)
+    indexOffsets.push(iCursor)
+    indexCounts.push(3)
+    indexChunkIndices.push(0)
+    representationItemIDs.push(item.expressID + 1000n)
+    bounds.push(0, 0, 0, 1, 1, 1)
+
+    for (let v = 0; v < vc; v++) {
+      positions.push(v === 1 ? 1 : 0, v === 2 ? 1 : 0, 0)
+    }
+    indices.push(vCursor, vCursor + 1, vCursor + 2)
+    vCursor += vc
+    iCursor += 3
+
+    matRgba.push(...item.rgba)
+    matNames.push(item.materialName)
+    expressIDs.push(item.expressID)
+    typeIDs.push(1)
+
+    instGeom.push(i)
+    instMat.push(i)
+    instEnt.push(i)
+    instFlags.push(0)
+    instMatrices.push(
+      1, 0, 0, 0,
+      0, 1, 0, 0,
+      0, 0, 1, 0,
+      item.tx, item.ty, item.tz, 1,
+    )
+
+    batchGeom.push(i)
+    batchMat.push(i)
+    batchOff.push(i)
+    batchCnt.push(1)
+    batchFlags.push(0)
+  }
+
+  const encoder = new TextEncoder()
+  const nameOffsets = new Uint32Array(matNames.length + 1)
+  const encoded = matNames.map((n, idx) => {
+    const b = encoder.encode(n ?? '')
+    nameOffsets[idx + 1] = nameOffsets[idx]! + b.length
+    return b
+  })
+  const nameData = new Uint8Array(nameOffsets[nameOffsets.length - 1] ?? 0)
+  encoded.forEach((b, idx) => nameData.set(b, nameOffsets[idx]!))
+
+  return {
+    vertexStride: 3,
+    vertexChunks: [Float32Array.from(positions)],
+    indexChunks: [Uint32Array.from(indices)],
+    modelOrigin: Float64Array.from(origin),
+    worldFromModel: Float64Array.from([
+      1, 0, 0, 0,
+      0, 1, 0, 0,
+      0, 0, 1, 0,
+      origin[0], origin[1], origin[2], 1,
+    ]),
+    modelBounds: Float32Array.from([0, 0, 0, 10, 10, 10]),
+    geometries: {
+      count: items.length,
+      vertexOffsets: Uint32Array.from(vertexOffsets),
+      vertexCounts: Uint32Array.from(vertexCounts),
+      vertexChunkIndices: Uint32Array.from(vertexChunkIndices),
+      indexOffsets: Uint32Array.from(indexOffsets),
+      indexCounts: Uint32Array.from(indexCounts),
+      indexChunkIndices: Uint32Array.from(indexChunkIndices),
+      representationItemIDs: BigUint64Array.from(representationItemIDs),
+      bounds: Float32Array.from(bounds),
+    },
+    instances: {
+      count: items.length,
+      geometryIndices: Uint32Array.from(instGeom),
+      materialIndices: Uint32Array.from(instMat),
+      entityIndices: Uint32Array.from(instEnt),
+      matrices: Float32Array.from(instMatrices),
+      flags: Uint8Array.from(instFlags),
+    },
+    batches: {
+      count: items.length,
+      geometryIndices: Uint32Array.from(batchGeom),
+      materialIndices: Uint32Array.from(batchMat),
+      instanceOffsets: Uint32Array.from(batchOff),
+      instanceCounts: Uint32Array.from(batchCnt),
+      flags: Uint8Array.from(batchFlags),
+    },
+    materials: {
+      count: matNames.length,
+      rgba: Float32Array.from(matRgba),
+      nameData,
+      nameOffsets,
+      name: (i: number) => matNames[i],
+    },
+    entities: {
+      expressIDs: BigUint64Array.from(expressIDs),
+      typeIDs: Uint16Array.from(typeIDs),
+    },
+  }
+}
+
+describe('StreamedRenderBuilder and color-batched Uint16 BatchedMesh', () => {
+  it('rebases distinct batch origins, deduplicates materials, releases raw chunks, and supports overlay extraction and appearance updates', () => {
+    const batchA = makeBoxRenderData({
+      origin: [100, 200, 0],
+      items: [
+        { expressID: 10n, tx: 1, ty: 2, tz: 3, rgba: [0.8, 0.2, 0.1, 1], materialName: 'Brick' },
+        { expressID: 11n, tx: 4, ty: 5, tz: 6, rgba: [0.1, 0.4, 0.9, 0.5], materialName: 'Glass' },
+      ],
+    })
+    const batchB = makeBoxRenderData({
+      origin: [150, 250, 10],
+      items: [
+        // Same material as Brick in batchA; different origin (+50, +50, +10)
+        { expressID: 20n, tx: 2, ty: 3, tz: 4, rgba: [0.8, 0.2, 0.1, 1], materialName: 'Brick' },
+      ],
+    })
+
+    const builder = new StreamedRenderBuilder()
+    builder.addBatch(batchA)
+    builder.addBatch(batchB)
+    const renderData = builder.buildRenderData()
+    const root = rootTransformFromRenderData(renderData)
+    const resources = builder.finish(renderData, root)
+
+    try {
+      // Raw chunks released; only lightweight metadata tables remain.
+      expect(renderData.vertexChunks).toHaveLength(0)
+      expect(renderData.indexChunks).toHaveLength(0)
+      expect(renderData.materials.count).toBe(2)
+      expect(renderData.instances.count).toBe(3)
+
+      // Batch B instance matrix translation is rebased to Batch A's origin (+50, +50, +10).
+      expect(renderData.instances.matrices[2 * 16 + 12]).toBeCloseTo(52)
+      expect(renderData.instances.matrices[2 * 16 + 13]).toBeCloseTo(53)
+      expect(renderData.instances.matrices[2 * 16 + 14]).toBeCloseTo(14)
+
+      // Overlay geometry still extracts cleanly straight from BatchedMesh!
+      const overlay = resources.createOverlayGeometry(2)
+      expect(overlay).toBeDefined()
+      expect(overlay!.getAttribute('position').count).toBe(3)
+      expect(overlay!.getIndex()!.count).toBe(3)
+      overlay!.dispose()
+
+      // Picking, visibility, diagram colors, and selection work on color-batched groups.
+      const opaqueGroup = resources.groups.find(g => g.kind === 'batched' && g.colorBatched)
+      expect(opaqueGroup).toBeDefined()
+      if (opaqueGroup?.kind === 'batched') {
+        expect(opaqueGroup.mesh.geometry.index?.array).toBeInstanceOf(Uint16Array)
+        const c = new Color()
+        opaqueGroup.mesh.getColorAt(0, c)
+        expect(c.r).toBeCloseTo(0.8)
+        expect(c.g).toBeCloseTo(0.2)
+        expect(c.b).toBeCloseTo(0.1)
+
+        // Selection marks green channel negative; clearing restores authored RGB.
+        resources.setAppearance(new Map(), new Set(), new Set(), false, new Set([10]))
+        opaqueGroup.mesh.getColorAt(0, c)
+        expect(c.g).toBe(-1)
+        resources.setAppearance(new Map(), new Set(), new Set(), false, new Set())
+        opaqueGroup.mesh.getColorAt(0, c)
+        expect(c.r).toBeCloseTo(0.8)
+        expect(c.g).toBeCloseTo(0.2)
+        expect(c.b).toBeCloseTo(0.1)
+      }
+
+      // Visibility toggling succeeds without throwing.
+      expect(resources.setVisibleExpressIDs(new Set([10, 20]), false)).toBe(1)
+    } finally {
+      resources.dispose()
+    }
+  })
+
+  it('splits streamed batches past 65,535 vertices into Uint16 BatchedMesh chunks', () => {
+    const batch = makeBoxRenderData({
+      origin: [0, 0, 0],
+      items: [
+        { expressID: 1n, tx: 0, ty: 0, tz: 0, rgba: [0.5, 0.5, 0.5, 1], vertexCount: 40_000 },
+        { expressID: 2n, tx: 5, ty: 0, tz: 0, rgba: [0.6, 0.4, 0.3, 1], vertexCount: 40_000 },
+      ],
+    })
+    const builder = new StreamedRenderBuilder()
+    builder.addBatch(batch)
+    const renderData = builder.buildRenderData()
+    const resources = builder.finish(renderData, new Matrix4())
+    try {
+      expect(MAX_BATCHED_VERTICES_16BIT).toBe(65_535)
+      expect(resources.groups).toHaveLength(2)
+      for (const group of resources.groups) {
+        expect(group.kind).toBe('batched')
+        if (group.kind === 'batched') {
+          expect(group.mesh.geometry.index?.array).toBeInstanceOf(Uint16Array)
+        }
+      }
+    } finally {
+      resources.dispose()
+    }
+  })
+
+  it('collapses many opaque materials into shared color-batched BatchedMesh in monolithic ViewerRenderResources', () => {
+    const items = Array.from({ length: COLOR_BATCH_MATERIAL_THRESHOLD + 8 }, (_, idx) => ({
+      expressID: BigInt(idx + 1),
+      tx: idx * 2,
+      ty: 0,
+      tz: 0,
+      rgba: [(idx % 10) / 10, 0.5, 0.5, 1] as [number, number, number, number],
+      materialName: `Mat_${idx}`,
+    }))
+    const data = makeBoxRenderData({ origin: [0, 0, 0], items })
+    const resources = createViewerRenderResources(data)
+    try {
+      // Instead of 40 separate BatchedMeshes/InstancedMeshes, collapsed into 1 color-batched BatchedMesh.
+      expect(resources.groups).toHaveLength(1)
+      const group = resources.groups[0]!
+      expect(group.kind).toBe('batched')
+      if (group.kind === 'batched') {
+        expect(group.colorBatched).toBe(true)
+        expect(group.sourceInstanceIndices).toHaveLength(items.length)
+      }
+    } finally {
+      resources.dispose()
+    }
+  })
+})
