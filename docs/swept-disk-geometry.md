@@ -1,7 +1,7 @@
 # Swept-disk geometry
 
 `IfcSweptDiskSolid` supports three-dimensional polylines, indexed lines and
-circular arcs, and composite curves containing those forms or `IfcTrimmedCurve`
+arcs, and composite curves containing those forms or `IfcTrimmedCurve`
 on `IfcCircle`. The section is a 64-sided disk by default. Optional
 `CurveQuality` controls both section and rail sampling; rail sampling uses the
 bend's outer radius (bend radius plus disk radius); section sampling accounts
@@ -31,9 +31,13 @@ For example, a line/90-degree-arc/line/90-degree-arc/line rail has domain
 IFC2X3 still requires both endpoints. Trims by parameter and Cartesian point on
 circles are supported. `InnerRadius` must be positive and smaller than `Radius`.
 
-Explicit Start/EndParam on indexed arcs remains `unsupported_curve_parameter`:
-their angular/domain mapping is not established. Omitted indexed-arc endpoints
-work. Reparameterized composite segments have the same specific diagnostic.
+IFC does not define the parameter of an `IfcIndexedPolyCurve`. Each line edge
+counts 1 and each arc its angular span, like a trimmed circle: in the project's
+plane-angle unit, or in radians when none is assigned. Some files without that
+unit still write a line, a half circle and a line as `[0,182]`. Best effort
+draws such a rail if its end parameter is exactly the full length in degrees. It
+keeps an `invalid_attribute` diagnostic, and strict mode rejects it.
+Reparameterized composite segments remain `unsupported_curve_parameter`.
 Other directrix types (including ellipses, splines and unbounded lines) report
 `unsupported_curve` with the nested entity ID. Missing references report
 `missing_reference`; malformed coordinates, indices and ranges report
@@ -92,8 +96,8 @@ bisector, without an invented round elbow or spherical join. The handwritten
 right-angle fixture has outer/inner radii 0.25/0.125 and two five-unit legs; its
 analytic material volume is `pi * (0.25² - 0.125²) * 10`. Nonzero polygonal
 FilletRadius is explicitly unsupported. The adapter also declines elliptic
-rails and explicit indexed-arc parameter trimming, whose angular/domain mapping
-has not been established. Ordinary polyline/indexed-line and accumulated
+rails and explicit indexed-arc parameter trimming, which it does not map yet.
+Ordinary polyline/indexed-line and accumulated
 composite/trimmed-conic parameters are tested, including reversed segments and
 assigned degree/radian units.
 

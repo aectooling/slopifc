@@ -117,6 +117,10 @@ fn expectRenderRejected(source: []const u8, expected: Expected) !void {
 /// As above, and OBJ and STEP refuse the product for the same cause.
 fn expectRejected(source: []const u8, expected: Expected) !void {
     try expectRenderRejected(source, expected);
+    try expectTextRejected(source, expected);
+}
+
+fn expectTextRejected(source: []const u8, expected: Expected) !void {
     var file = try parser.parseBytes(a, source, "rejected.ifc");
     defer file.deinit();
     for ([_]diag.Mode{ .best_effort, .strict }) |mode| for ([_]conversion.Format{ .obj, .step }) |format| {
@@ -547,17 +551,23 @@ test "BRP003 non-planar bounds have one outcome with and without a unit" {
 }
 
 test "BRP003 closed shell of one distant face remains a precision loss" {
-    inline for (.{ "", metres }) |units| try expectRejected(comptime model(units, "1.E-5", "1.,0.,0.", "#40",
-        \\#20=IFCCARTESIANPOINT((1000000005507.279296875,103911.76416015625,970.7666015625));
-        \\#21=IFCCARTESIANPOINT((1000000006798.9052734375,102384.849609375,986.2806396484375));
-        \\#22=IFCCARTESIANPOINT((1000000008258.1005859375,103613.076416015625,384.4427490234375));
-        \\#23=IFCCARTESIANPOINT((1000000006966.47509765625,105139.9912109375,368.9285583496094));
-        \\#24=IFCPOLYLOOP((#20,#21,#22,#23));
-        \\#25=IFCFACEOUTERBOUND(#24,.T.);
-        \\#26=IFCFACE((#25));
-        \\#27=IFCCLOSEDSHELL((#26));
-        \\#40=IFCFACETEDBREP(#27);
-    ), .{ .detail = .precision_loss, .sub_id = 40 });
+    inline for (.{ "", metres }) |units| {
+        const source = comptime model(units, "1.E-5", "1.,0.,0.", "#40",
+            \\#20=IFCCARTESIANPOINT((1000000005507.279296875,103911.76416015625,970.7666015625));
+            \\#21=IFCCARTESIANPOINT((1000000006798.9052734375,102384.849609375,986.2806396484375));
+            \\#22=IFCCARTESIANPOINT((1000000008258.1005859375,103613.076416015625,384.4427490234375));
+            \\#23=IFCCARTESIANPOINT((1000000006966.47509765625,105139.9912109375,368.9285583496094));
+            \\#24=IFCPOLYLOOP((#20,#21,#22,#23));
+            \\#25=IFCFACEOUTERBOUND(#24,.T.);
+            \\#26=IFCFACE((#25));
+            \\#27=IFCCLOSEDSHELL((#26));
+            \\#40=IFCFACETEDBREP(#27);
+        );
+        // The mesh is accurate about its own anchor. Only placing it in the
+        // binary32 render frame, or writing it as text, loses it.
+        try expectRenderRejected(source, .{ .detail = .render_precision, .sub_id = 40 });
+        try expectTextRejected(source, .{ .detail = .precision_loss, .sub_id = 40 });
+    }
 }
 
 test "an unusable length unit stops rendering but not text in model units" {

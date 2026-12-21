@@ -530,7 +530,8 @@ test "PreparedGeometry scope is honored by geometry serializers" {
 
 test "text export tolerates its own f32 storage rounding below the declared precision" {
     // 1e-9 m is finer than binary32 can store 2.3 m. The second wall is stored
-    // 100 km from its own placement, where rounding really moves its vertices.
+    // 100 km from its own placement and keeps a local anchor. The third is
+    // 100 km wide, where rounding really moves its vertices.
     const source = comptime host.step_fixture.document("IFC4", &.{
         "#1=IFCCARTESIANPOINT((0.,0.,0.));",
         "#2=IFCAXIS2PLACEMENT3D(#1,$,$);",
@@ -551,6 +552,11 @@ test "text export tolerates its own f32 storage rounding below the declared prec
         "#32=IFCSHAPEREPRESENTATION(#6,'Body','Tessellation',(#31));",
         "#33=IFCPRODUCTDEFINITIONSHAPE($,$,(#32));",
         "#34=IFCWALL('far',$,$,$,$,#5,#33,$,$);",
+        "#40=IFCCARTESIANPOINTLIST3D(((0.1,0.1,0.1),(100002.3,0.1,0.1),(100000.1,1.7,0.1),(100000.1,0.1,0.9)));",
+        "#41=IFCTRIANGULATEDFACESET(#40,$,.T.,((1,3,2),(1,2,4),(2,3,4),(1,4,3)),$);",
+        "#42=IFCSHAPEREPRESENTATION(#6,'Body','Tessellation',(#41));",
+        "#43=IFCPRODUCTDEFINITIONSHAPE($,$,(#42));",
+        "#44=IFCWALL('wide',$,$,$,$,#5,#43,$,$);",
     });
     const a = std.testing.allocator;
     var file = try host.parser.parseBytes(a, source, "storage-rounding.ifc");
@@ -558,30 +564,79 @@ test "text export tolerates its own f32 storage rounding below the declared prec
     var report: geom.diagnostics.Report = .{};
     var prepared = try PreparedGeometry.init(&file, .{ .diagnostics = &report }, false, .collect, a);
     defer prepared.deinit();
-    try std.testing.expectEqual(@as(u64, 1), report.counts.exported_products);
-    try std.testing.expect(prepared.productGroups(1) == null);
-    const groups = prepared.productGroups(0) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(usize, 1), groups.len);
-    var mesh = try text.expand(a, groups[0]);
-    defer mesh.deinit();
-    const authored = [_][3]f64{ .{ 10.2, 20.3, 0.4 }, .{ 12.4, 20.3, 0.4 }, .{ 10.2, 21.9, 0.4 }, .{ 10.2, 20.3, 1.2 } };
-    var volume6: f64 = 0;
-    const apex = text.point(mesh, mesh.tris[0]);
-    for (0..mesh.nt) |t| {
-        var corner: [3][3]f64 = undefined;
-        for (&corner, mesh.tris[t * 3 ..][0..3]) |*p, index| {
-            const actual = text.point(mesh, index);
-            var nearest = std.math.inf(f64);
-            for (authored) |q| nearest = @min(nearest, host.vec.length(host.vec.sub(actual, q)));
-            try std.testing.expect(nearest < 2e-7);
-            p.* = host.vec.sub(actual, apex);
+    try std.testing.expectEqual(@as(u64, 2), report.counts.exported_products);
+    try std.testing.expect(prepared.productGroups(2) == null);
+    for ([_]f64{ 0, 100000 }, 0..) |offset, product| {
+        const groups = prepared.productGroups(product) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(usize, 1), groups.len);
+        var mesh = try text.expand(a, groups[0]);
+        defer mesh.deinit();
+        const authored = [_][3]f64{ .{ 10.2, 20.3, 0.4 }, .{ 12.4, 20.3, 0.4 }, .{ 10.2, 21.9, 0.4 }, .{ 10.2, 20.3, 1.2 } };
+        var volume6: f64 = 0;
+        const apex = text.point(mesh, mesh.tris[0]);
+        for (0..mesh.nt) |t| {
+            var corner: [3][3]f64 = undefined;
+            for (&corner, mesh.tris[t * 3 ..][0..3]) |*p, index| {
+                const actual = text.point(mesh, index);
+                var nearest = std.math.inf(f64);
+                for (authored) |q| nearest = @min(nearest, host.vec.length(host.vec.sub(actual, .{ q[0] + offset, q[1], q[2] })));
+                try std.testing.expect(nearest < 2e-7);
+                p.* = host.vec.sub(actual, apex);
+            }
+            volume6 += host.vec.dot(corner[0], host.vec.cross(corner[1], corner[2]));
         }
-        volume6 += host.vec.dot(corner[0], host.vec.cross(corner[1], corner[2]));
+        try std.testing.expectApproxEqAbs(@as(f64, 2.2 * 1.6 * 0.8), volume6, 1e-6);
     }
-    try std.testing.expectApproxEqAbs(@as(f64, 2.2 * 1.6 * 0.8), volume6, 1e-6);
 
     var strict: geom.diagnostics.Report = .{ .mode = .strict };
     try std.testing.expectError(error.IncompleteGeometry, PreparedGeometry.init(&file, .{ .diagnostics = &strict, .express_ids = &.{24} }, false, .collect, a));
+}
+
+test "text exports keep slabs thinner than the binary32 grid at their distance" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const Writer = host.brep_writer.Writer;
+    var w = Writer{ .a = arena.allocator() };
+    _ = try w.farSlabs("1.E-5");
+    var file = try w.parse();
+    defer file.deinit();
+    var report: geom.diagnostics.Report = .{ .mode = .strict };
+    var obj: std.Io.Writer.Allocating = .init(a);
+    defer obj.deinit();
+    const stats = try @import("obj_serializer.zig").write(&file, &obj.writer, null, null, .{ .diagnostics = &report });
+    try std.testing.expectEqual(@as(usize, 6), stats.exported);
+    // Each corner is 2 mm from its neighbour in the written text.
+    const o = Writer.far_corner;
+    var corners = [2][8]bool{ @splat(false), @splat(false) };
+    var lines = std.mem.tokenizeScalar(u8, obj.written(), '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "v ")) continue;
+        var written: [3]f64 = undefined;
+        var fields = std.mem.tokenizeScalar(u8, line[2..], ' ');
+        for (&written) |*x| x.* = try std.fmt.parseFloat(f64, fields.next().?);
+        // OBJ points y up.
+        const p = [3]f64{ written[0], -written[2], written[1] };
+        const turned = p[0] < 0;
+        const q = if (turned) [3]f64{ p[1], -p[0], p[2] } else p;
+        var corner: usize = 0;
+        for (q, o, [3]f64{ 0.002, 0.5, 1 }, 0..) |x, from, size, axis| {
+            const at = (x - from) / size;
+            try std.testing.expectApproxEqAbs(@round(at), at, 1e-3);
+            if (at > 0.5) corner |= @as(usize, 1) << @intCast(axis);
+        }
+        corners[@intFromBool(turned)][corner] = true;
+    }
+    for (corners) |seen| for (seen) |found| try std.testing.expect(found);
+
+    var step: std.Io.Writer.Allocating = .init(a);
+    defer step.deinit();
+    var again: geom.diagnostics.Report = .{ .mode = .strict };
+    const step_stats = try @import("step_tessellated_export.zig").write(&file, &step.writer, .{ .diagnostics = &again });
+    try std.testing.expectEqual(@as(usize, 6), step_stats.exported);
+    var digits: [2]usize = .{ 0, 0 };
+    for ([_][]const u8{ "42412.963", "42412.965" }, &digits) |text_, *count| count.* = std.mem.count(u8, step.written(), text_);
+    for (digits) |count| try std.testing.expect(count >= 6);
 }
 
 const ProductDiagnostics = struct {

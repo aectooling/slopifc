@@ -954,6 +954,7 @@ const PolyTree = struct {
     subtract_voids: bool,
     issues: ?*geom.diagnostic.Issues,
     quality: ?geom.quality_options.Resolved,
+    cancellation: ?*const std.atomic.Value(u32),
     budget: Budget = .{},
     culprit: u64 = 0,
 
@@ -1082,7 +1083,7 @@ const PolyTree = struct {
             if (!isRigidOrthonormal(tree.accum)) return error.UnsupportedBooleanOperand;
             host_placement = @call(.never_inline, geom.mat_mul, .{ tree.placement, tree.accum });
         }
-        const mesh = (try geom.map_item(a, tree.openings, tree.file, a, item, geom.mapping.Mat4.identity(), tree.host, cut_host, host_placement, null, null, tree.issues, tree.quality, null)) orelse return error.UnsupportedBooleanOperand;
+        const mesh = (try geom.map_item(a, tree.openings, tree.file, a, item, geom.mapping.Mat4.identity(), tree.host, cut_host, host_placement, null, null, tree.issues, tree.quality, null, tree.cancellation)) orelse return error.UnsupportedBooleanOperand;
         if (mesh.nt > max_faces or mesh.nv > 3 * max_faces) return error.UnsupportedBooleanOperand;
         const verts = try @call(.never_inline, std.mem.Allocator.alloc, .{ a, geom.taxonomy.Point3, mesh.nv });
         for (verts, 0..) |*p, i| p.* = .{ mesh.verts[3 * i], mesh.verts[3 * i + 1], mesh.verts[3 * i + 2] };
@@ -1090,7 +1091,7 @@ const PolyTree = struct {
     }
 };
 
-pub noinline fn evaluateBooleanTree(mesh_alloc: std.mem.Allocator, openings: *const geom.openings.OpeningsIndex, file: *geom.SchemaFile, alloc: std.mem.Allocator, item: geom.Instance, accum: geom.mapping.Mat4, host: ?geom.Instance, subtract_voids: bool, placement: geom.mapping.Mat4, parent: ?*const geom.frame, issues: ?*geom.diagnostic.Issues, quality: ?geom.quality_options.Resolved) geom.GeomError!?geom.MeshType {
+pub noinline fn evaluateBooleanTree(mesh_alloc: std.mem.Allocator, openings: *const geom.openings.OpeningsIndex, file: *geom.SchemaFile, alloc: std.mem.Allocator, item: geom.Instance, accum: geom.mapping.Mat4, host: ?geom.Instance, subtract_voids: bool, placement: geom.mapping.Mat4, parent: ?*const geom.frame, issues: ?*geom.diagnostic.Issues, quality: ?geom.quality_options.Resolved, cancellation: ?*const std.atomic.Value(u32)) geom.GeomError!?geom.MeshType {
     @branchHint(.cold);
     var limit = geom.limit.LimitedAllocator.init(alloc, 32 * 1024 * 1024);
     var arena = std.heap.ArenaAllocator.init(limit.allocator());
@@ -1100,7 +1101,7 @@ pub noinline fn evaluateBooleanTree(mesh_alloc: std.mem.Allocator, openings: *co
         return error.IncompleteGeometry;
     };
     var local_issues: geom.diagnostic.Issues = .{};
-    var tree = PolyTree{ .file = file, .a = arena.allocator(), .openings = openings, .placement = placement, .accum = accum, .issues = issues orelse &local_issues, .quality = local_quality, .host = host, .subtract_voids = subtract_voids };
+    var tree = PolyTree{ .file = file, .a = arena.allocator(), .openings = openings, .placement = placement, .accum = accum, .issues = issues orelse &local_issues, .quality = local_quality, .host = host, .subtract_voids = subtract_voids, .cancellation = cancellation };
     const solid = tree.operand(item, parent, true) catch |err| {
         if (err == error.OutOfMemory and limit.last_failure_was_limit) return @call(.never_inline, geom.issue, .{ issues, error.BooleanOperationFailed, .boolean_operation_failed, tree.culprit });
         const detail: geom.diagnostic.Detail = switch (err) {

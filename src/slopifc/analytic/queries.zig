@@ -65,6 +65,8 @@ fn status(err: c.Error) Status {
         error.Cycle => .cycle,
         error.DepthLimit => .depth_limit,
         error.Ambiguous => .ambiguous,
+        // These queries read a curve without a limit.
+        error.TooLarge => unreachable,
     };
 }
 const Provenance = struct { identifier: ?[]const u8 = null, type_name: ?[]const u8 = null };

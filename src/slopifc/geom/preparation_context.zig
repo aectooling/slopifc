@@ -19,6 +19,10 @@ pub const PreparationContext = struct {
     linear_placement: @import("mapping.zig").LinearPlacementCache = .{},
     /// Fixed at construction. Changing this while retaining cache entries is invalid.
     curve_quality: ?quality.Resolved = null,
+    /// Polled while one item is built. The owner of the token then reports the
+    /// cancellation: to the walk it looks like an item without a budget.
+    /// Shared map masters ignore it, as a cached failure would outlive it.
+    cancellation: ?*const std.atomic.Value(u32) = null,
 
     pub fn init(
         allocator: std.mem.Allocator,

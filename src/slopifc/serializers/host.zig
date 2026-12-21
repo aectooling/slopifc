@@ -23,5 +23,6 @@ pub const text_geometry = @import("../geom/text_geometry.zig");
 pub const color = @import("../materials/color.zig");
 pub const material_table = @import("../materials/material_table.zig");
 pub const units = @import("../units.zig");
+pub const brep_writer = @import("../testing/brep_writer.zig");
 pub const edit_real = @import("../edit/real.zig");
 pub const native_geometry = @import("../native_geometry.zig");

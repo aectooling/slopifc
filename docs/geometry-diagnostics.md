@@ -290,6 +290,11 @@ independently proved in that same frame and can still fail as a last resort.
 translation. Three/viewer roots restore it before Z-up conversion; BCF cameras,
 anchors and georeferencing use restored world metres, not a hardcoded origin.
 
+Faceted items, advanced breps and swept areas whose own coordinates lie so far
+from their origin that binary32 storage would exceed half the 1 mm budget are
+stored about a local anchor instead. The anchor stays in the f64 item transform,
+as it does for swept disks. A single item that is itself too wide still fails.
+
 See the [corpus and mesh evidence](benchmarks/render-precision/README.md).
 
 Allocation failure of the caller's allocator, whole-result byte and u32 limits
@@ -371,7 +376,7 @@ places it, and refuses a failure as `render_precision`.
 | `unsupported_item` | `unspecified` | engine | No more precise cause was observable at this site. | — |
 | `unsupported_item` | `unsupported_type` | engine | The engine does not implement the supplied entity/operator type. | — |
 | `unsupported_item` | `unsupported_curve` | engine | The curve/segment form is outside the implemented mapping path. | — |
-| `unsupported_item` | `unsupported_curve_parameter` | engine | Explicit indexed-arc trimming or a reparameterized composite segment has no implemented parameter mapping. | — |
+| `unsupported_item` | `unsupported_curve_parameter` | engine | A reparameterized composite segment has no implemented parameter mapping. | — |
 | `unsupported_item` | `depth_limit` | engine | The bounded swept-disk curve traversal reached its depth limit. | — |
 | `invalid_geometry` | `disconnected_directrix` | model | Consecutive swept-disk rail segments do not join, or an internal transition is discontinuous. | Repair the gap or transition; no bridging edge is invented. |
 | `invalid_geometry` | `invalid_composite_closure` | model | The final composite transition declares closure but the bounded rail endpoints differ. Best effort retains the explicit rail as partial. Also a profile or half-space boundary that does not return to its first point. | Correct the final transition to DISCONTINUOUS for an open bar. Close the named boundary. |
