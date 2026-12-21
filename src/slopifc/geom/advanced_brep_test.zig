@@ -4,6 +4,7 @@ const testing = std.testing;
 const brep = @import("advanced_brep.zig");
 const intersection = @import("advanced_intersection.zig");
 const Quality = @import("curve_quality.zig").Resolved;
+const Work = @import("work.zig").Work;
 const Writer = @import("../testing/brep_writer.zig").Writer;
 const closed_mesh = @import("../testing/closed_mesh.zig");
 const vec = @import("vec.zig");
@@ -20,7 +21,8 @@ fn on(radius: f64, angle: f64, z: f64) V {
 fn expectSolid(w: *Writer, item: u64, volume: f64, lo: V, hi: V, tolerance: f64) !void {
     var file = try w.parse();
     defer file.deinit();
-    const solid = (try brep.collect(&file, w.a, file.byId(item).?, .identity(), fine)).?;
+    var work: Work = .{};
+    const solid = (try brep.collect(&file, w.a, file.byId(item).?, .identity(), fine, &work)).?;
     try closed_mesh.expect(w.a, solid, volume, lo, hi, tolerance);
 }
 
@@ -73,11 +75,19 @@ test "elliptical rims follow both edge senses and close an oblique cylinder" {
     try expectSolid(&w, try obliqueCylinder(&w, 0), 2 * pi, .{ -1, -1, 0 }, .{ 1, 1, 3 }, 2e-2);
 }
 
-test "spline rims that only approximate their cylinder still close it" {
+test "spline rims that only approximate their cylinder are drawn as a repair" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    var w = Writer{ .a = arena.allocator() };
-    try expectSolid(&w, try obliqueCylinder(&w, 8), 2 * pi, .{ -1, -1, 0 }, .{ 1, 1, 3 }, 2e-2);
+    const a = arena.allocator();
+    var w = Writer{ .a = a };
+    const id = try obliqueCylinder(&w, 8);
+    var file = try w.parse();
+    defer file.deinit();
+    const item = file.byId(id).?;
+    var work: Work = .{};
+    try testing.expectError(error.MalformedGeometry, brep.collect(&file, a, item, .identity(), fine, &work));
+    const solid = try intersection.recover(&file, a, item, .identity(), fine, &work);
+    try closed_mesh.expect(a, solid, 2 * pi, .{ -1, -1, 0 }, .{ 1, 1, 3 }, 2e-2);
 }
 
 test "a lone elliptical face is drawn open and never passes as a solid" {
@@ -99,8 +109,9 @@ test "a lone elliptical face is drawn open and never passes as a solid" {
         const item = try w.brep(&.{face});
         var file = try w.parse();
         defer file.deinit();
-        try testing.expectError(error.MalformedGeometry, brep.collect(&file, a, file.byId(item).?, .identity(), fine));
-        const sheet = try brep.collectOpen(&file, a, file.byId(item).?, .identity(), fine);
+        var work: Work = .{};
+        try testing.expectError(error.MalformedGeometry, brep.collect(&file, a, file.byId(item).?, .identity(), fine, &work));
+        const sheet = try brep.collectOpen(&file, a, file.byId(item).?, .identity(), fine, &work);
         var area: f64 = 0;
         for (sheet.tris) |tri| {
             const o = sheet.verts[tri[0]];
@@ -192,8 +203,9 @@ test "cylinder walls keep a window, in one face or split into adjacent faces" {
 }
 
 /// Half a unit disc of height 1. One corner of the curved wall is stored at
-/// `radius`, as if merged with a vertex of a concentric cylinder.
-pub fn mergedCorner(w: *Writer, radius: f64) !u64 {
+/// `radius`, as if merged with a vertex of a concentric cylinder. The line at
+/// the opposite corner misses its vertices by `slip`.
+pub fn mergedCorner(w: *Writer, radius: f64, slip: f64) !u64 {
     const base = try w.frame(@splat(0), up, ahead);
     const low = [2]V{ .{ radius, 0, 0 }, .{ -1, 0, 0 } };
     const high = [2]V{ .{ 1, 0, 1 }, .{ -1, 0, 1 } };
@@ -206,7 +218,7 @@ pub fn mergedCorner(w: *Writer, radius: f64) !u64 {
         try w.edge(v[1][0], v[1][1], try w.put("IFCCIRCLE(#{d},1.)", .{try w.frame(up, up, ahead)}), true),
     };
     const chords = [2]i64{ try w.straight(v[0][1], v[0][0], low[1], .{ 1, 0, 0 }), try w.straight(v[1][1], v[1][0], high[1], high[0]) };
-    const posts = [2]i64{ try w.straight(v[0][0], v[1][0], .{ 1, 0, 0 }, high[0]), try w.straight(v[0][1], v[1][1], low[1], high[1]) };
+    const posts = [2]i64{ try w.straight(v[0][0], v[1][0], .{ 1, 0, 0 }, high[0]), try w.straight(v[0][1], v[1][1], .{ -1 - slip, 0, 0 }, .{ -1 - slip, 0, 1 }) };
     return w.brep(&.{
         try w.face(try w.plane(up, ahead, @splat(0)), false, &.{&.{ -chords[0], -arcs[0] }}),
         try w.face(try w.plane(up, ahead, up), true, &.{&.{ arcs[1], chords[1] }}),
@@ -217,21 +229,23 @@ pub fn mergedCorner(w: *Writer, radius: f64) !u64 {
 
 test "a corner merged with a concentric radius returns to its own faces" {
     // The last corner is too far away to have been merged.
-    for ([_]struct { f64, bool }{ .{ 0.98, true }, .{ 1.03, true }, .{ 0.6, false } }) |case| {
+    // Correcting one corner excuses no defect elsewhere in the shell.
+    for ([_]struct { f64, f64, bool }{
+        .{ 0.98, 0, true }, .{ 1.03, 0, true }, .{ 0.6, 0, false }, .{ 0.98, 1e-3, false },
+    }) |case| {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         var w = Writer{ .a = a };
-        const id = try mergedCorner(&w, case[0]);
+        const id = try mergedCorner(&w, case[0], case[1]);
         var file = try w.parse();
         defer file.deinit();
         const item = file.byId(id).?;
-        try testing.expectError(error.MalformedGeometry, brep.collect(&file, a, item, .identity(), fine));
-        var reach: f64 = undefined;
-        const solid = intersection.recover(&file, a, item, .identity(), fine, &reach);
-        if (case[1]) {
+        var work: Work = .{};
+        try testing.expectError(error.MalformedGeometry, brep.collect(&file, a, item, .identity(), fine, &work));
+        const solid = intersection.recover(&file, a, item, .identity(), fine, &work);
+        if (case[2]) {
             try closed_mesh.expect(a, try solid, pi / 2.0, .{ -1, 0, 0 }, .{ 1, 1, 1 }, 5e-3);
-            try testing.expectApproxEqAbs(@abs(case[0] - 1), reach, 1e-9);
         } else try testing.expectError(error.MalformedGeometry, solid);
     }
 }

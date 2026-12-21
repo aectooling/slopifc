@@ -592,6 +592,53 @@ test "text export tolerates its own f32 storage rounding below the declared prec
     try std.testing.expectError(error.IncompleteGeometry, PreparedGeometry.init(&file, .{ .diagnostics = &strict, .express_ids = &.{24} }, false, .collect, a));
 }
 
+test "text exports keep slabs thinner than the binary32 grid at their distance" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const Writer = host.brep_writer.Writer;
+    var w = Writer{ .a = arena.allocator() };
+    _ = try w.farSlabs();
+    var file = try w.parse();
+    defer file.deinit();
+    var report: geom.diagnostics.Report = .{ .mode = .strict };
+    var obj: std.Io.Writer.Allocating = .init(a);
+    defer obj.deinit();
+    const stats = try @import("obj_serializer.zig").write(&file, &obj.writer, null, null, .{ .diagnostics = &report });
+    try std.testing.expectEqual(@as(usize, 6), stats.exported);
+    // Each corner is 2 mm from its neighbour in the written text.
+    const o = Writer.far_corner;
+    var corners = [2][8]bool{ @splat(false), @splat(false) };
+    var lines = std.mem.tokenizeScalar(u8, obj.written(), '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "v ")) continue;
+        var written: [3]f64 = undefined;
+        var fields = std.mem.tokenizeScalar(u8, line[2..], ' ');
+        for (&written) |*x| x.* = try std.fmt.parseFloat(f64, fields.next().?);
+        // OBJ points y up.
+        const p = [3]f64{ written[0], -written[2], written[1] };
+        const turned = p[0] < 0;
+        const q = if (turned) [3]f64{ p[1], -p[0], p[2] } else p;
+        var corner: usize = 0;
+        for (q, o, [3]f64{ 0.002, 0.5, 1 }, 0..) |x, from, size, axis| {
+            const at = (x - from) / size;
+            try std.testing.expectApproxEqAbs(@round(at), at, 1e-3);
+            if (at > 0.5) corner |= @as(usize, 1) << @intCast(axis);
+        }
+        corners[@intFromBool(turned)][corner] = true;
+    }
+    for (corners) |seen| for (seen) |found| try std.testing.expect(found);
+
+    var step: std.Io.Writer.Allocating = .init(a);
+    defer step.deinit();
+    var again: geom.diagnostics.Report = .{ .mode = .strict };
+    const step_stats = try @import("step_tessellated_export.zig").write(&file, &step.writer, .{ .diagnostics = &again });
+    try std.testing.expectEqual(@as(usize, 6), step_stats.exported);
+    var digits: [2]usize = .{ 0, 0 };
+    for ([_][]const u8{ "42412.963", "42412.965" }, &digits) |text_, *count| count.* = std.mem.count(u8, step.written(), text_);
+    for (digits) |count| try std.testing.expect(count >= 6);
+}
+
 const ProductDiagnostics = struct {
     allocator: std.mem.Allocator,
     limit: usize,

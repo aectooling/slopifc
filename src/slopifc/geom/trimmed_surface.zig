@@ -1,13 +1,15 @@
 //! Tessellation of a curved advanced face with any boundary, including holes.
 //! The boundary vertices are shared with the neighbouring faces: they keep
 //! their positions and no vertex is ever added between two of them. The face
-//! is triangulated in the surface's parameter plane, then only its interior
-//! edges are split until the triangles follow the surface.
+//! is triangulated in the surface's parameter plane. Its interior edges are
+//! split, and its triangles get interior vertices, until they follow the
+//! surface.
 const std = @import("std");
 const mapping = @import("mapping.zig");
 const nurbs = @import("nurbs.zig");
 const pure_mesh = @import("pure_mesh.zig");
 const vec = @import("vec.zig");
+const Work = @import("work.zig").Work;
 const Context = @import("advanced_brep.zig").Context;
 const IfcFile = @import("../parser/ifc_file.zig").IfcFile;
 const Entity = @import("../parser/entity_instance.zig").EntityInstance;
@@ -18,6 +20,7 @@ const Error = mapping.Error;
 const invalid = error.MalformedGeometry;
 const unsupported = error.UnsupportedEntity;
 const max_added = 65536;
+const max_boundary = 4096;
 
 const Cylinder = struct {
     frame: mapping.Mat4,
@@ -37,10 +40,11 @@ pub const Spline = struct {
     net: nurbs.Surface,
     closed: [2]bool,
     limits: [2]UV,
+    work: *Work,
 
     const Hit = struct { uv: UV, distance: f64 };
 
-    pub fn read(file: *const IfcFile, alloc: A, e: Entity) Error!Spline {
+    pub fn read(file: *const IfcFile, alloc: A, work: *Work, e: Entity) Error!Spline {
         if (e.isType("IFCSURFACEOFLINEAREXTRUSION")) {
             const profile = file.refAt(e, 0) orelse return invalid;
             if (!profile.isType("IFCARBITRARYOPENPROFILEDEF")) return unsupported;
@@ -52,10 +56,10 @@ pub const Spline = struct {
             const net = try nurbs.Surface.extrude(alloc, try curve.transformed(alloc, frame), frame.transformVec(vec.scale(direction, depth)));
             // The extrusion direction is a line. Faces may pass its depth.
             const endless = UV{ -std.math.inf(f64), std.math.inf(f64) };
-            return .{ .net = net, .closed = .{ net.closed()[0], false }, .limits = .{ net.u.domain(), endless } };
+            return .{ .net = net, .closed = .{ (try net.closed(work))[0], false }, .limits = .{ net.u.domain(), endless }, .work = work };
         }
         const net = try nurbs.Surface.read(file, alloc, e);
-        return .{ .net = net, .closed = net.closed(), .limits = .{ net.u.domain(), net.v.domain() } };
+        return .{ .net = net, .closed = try net.closed(work), .limits = .{ net.u.domain(), net.v.domain() }, .work = work };
     }
 
     fn wrap(self: Spline, uv: UV) UV {
@@ -73,26 +77,28 @@ pub const Spline = struct {
 
     /// Nearest surface point: from the previous boundary vertex if that
     /// succeeds, otherwise from the closest of several points on every span.
-    pub fn locate(self: Spline, p: V, previous: ?UV, tolerance: f64) Hit {
+    pub fn locate(self: Spline, p: V, previous: ?UV, tolerance: f64) Error!Hit {
         if (previous) |start| {
-            const hit = self.descend(p, start);
+            const hit = try self.descend(p, start);
             if (hit.distance <= tolerance) return hit;
         }
         var best = Hit{ .uv = undefined, .distance = std.math.inf(f64) };
         const nu = 2 * (self.net.u.knots.len - self.net.u.degree);
         const nv = 2 * (self.net.v.knots.len - self.net.v.degree);
+        try self.work.spend(@as(u64, nu + 1) * (nv + 1) * self.net.cost());
         for (0..nu + 1) |i| for (0..nv + 1) |j| {
             const seed = UV{ lerp(self.net.u.domain(), ratio(i, nu)), lerp(self.net.v.domain(), ratio(j, nv)) };
             const distance = vec.distance(self.at(seed).point, p);
             if (distance < best.distance) best = .{ .uv = seed, .distance = distance };
         };
-        return if (std.math.isFinite(best.distance)) self.descend(p, best.uv) else best;
+        return if (std.math.isFinite(best.distance)) try self.descend(p, best.uv) else best;
     }
 
     // Gauss-Newton. A step that leaves an open side slides along that side.
-    fn descend(self: Spline, p: V, start: UV) Hit {
+    fn descend(self: Spline, p: V, start: UV) Error!Hit {
         var best = Hit{ .uv = start, .distance = vec.distance(self.at(start).point, p) };
         for (0..32) |_| {
+            try self.work.spend(4 * self.net.cost());
             const s = self.at(best.uv);
             const r = vec.sub(p, s.point);
             const slopes = [2]V{ s.du, s.dv };
@@ -109,13 +115,17 @@ pub const Spline = struct {
                 .{ 0, if (c > 0) g[1] / c else 0 };
             for (0..2) |i| {
                 if (self.closed[i]) continue;
-                const bounded = std.math.clamp(best.uv[i] + step[i], self.limits[i][0], self.limits[i][1]) - best.uv[i];
-                if (bounded == step[i]) continue;
+                const target = std.math.clamp(best.uv[i] + step[i], self.limits[i][0], self.limits[i][1]);
+                if (target == best.uv[i] + step[i]) continue;
                 const other = 1 - i;
                 const size = vec.dot(slopes[other], slopes[other]);
-                step[i] = bounded;
-                step[other] = if (size > 0) (g[other] - bounded * b) / size else 0;
+                step[i] = target - best.uv[i];
+                step[other] = if (size > 0) (g[other] - step[i] * b) / size else 0;
             }
+            // Sliding along one open side can end at a corner.
+            for (&step, best.uv, self.limits, self.closed) |*d, x, limit, closed| if (!closed) {
+                d.* = std.math.clamp(x + d.*, limit[0], limit[1]) - x;
+            };
             var improved = false;
             for (0..12) |_| {
                 const next = UV{ best.uv[0] + step[0], best.uv[1] + step[1] };
@@ -134,6 +144,18 @@ pub const Spline = struct {
         };
         return best;
     }
+
+    /// Knot lines between two parameters. Each may carry a crease, and the
+    /// surface may bend anew on either side of it.
+    fn crossings(self: Spline, a: UV, b: UV) usize {
+        var count: usize = 0;
+        for ([2]nurbs.Basis{ self.net.u, self.net.v }, 0..) |basis, k| {
+            const lo = basis.find(@min(a[k], b[k]));
+            const hi = basis.find(@max(a[k], b[k]));
+            count += hi - lo;
+        }
+        return count;
+    }
 };
 
 const Surface = union(enum) {
@@ -146,7 +168,7 @@ const Surface = union(enum) {
             if (!(radius > 0)) return invalid;
             return .{ .cylinder = .{ .frame = try placement(ctx.file, e, 0), .radius = radius } };
         }
-        return .{ .spline = try Spline.read(ctx.file, ctx.alloc, e) };
+        return .{ .spline = try Spline.read(ctx.file, ctx.alloc, ctx.work, e) };
     }
 
     fn at(self: Surface, uv: UV) V {
@@ -188,19 +210,23 @@ const Surface = union(enum) {
 
     /// Parameters of a closed boundary loop, continuous across any seam.
     fn unwrap(self: Surface, ctx: *Context, loop: []const u32) Error![]UV {
+        if (loop.len > max_boundary) return error.GeometryTooLarge;
         const out = try ctx.alloc.alloc(UV, loop.len);
         const wraps = self.period();
-        // Exporters approximate intersection curves with splines that run
-        // slightly off the surface. Neighbours share those samples, so they
-        // stay in place, but reject a boundary of a different surface.
-        const tolerance = switch (self) {
+        var bounds = Bounds{};
+        for (loop) |id| bounds.add(ctx.verts.items[id]);
+        const diameter = vec.distance(bounds.min, bounds.max);
+        // Exporters approximate intersection curves with splines that run off
+        // the surface. Neighbours share those samples, so they stay in place.
+        // Only a display repair accepts them, and none accepts a boundary of
+        // a different surface.
+        const tolerance = if (ctx.approximate) switch (self) {
             .cylinder => |c| c.radius * 0.02,
-            .spline => diameter: {
-                var bounds = Bounds{};
-                for (loop) |id| bounds.add(ctx.verts.items[id]);
-                break :diameter vec.distance(bounds.min, bounds.max) * 0.002;
-            },
-        };
+            .spline => diameter * 0.002,
+        } else mapping.sourceTolerance(ctx.file, &.{ bounds.min, bounds.max }, switch (self) {
+            .cylinder => |c| @min(c.radius, diameter),
+            .spline => diameter,
+        });
         for (loop, out, 0..) |id, *uv, i| {
             const p = ctx.verts.items[id];
             const previous: ?UV = if (i == 0) null else out[i - 1];
@@ -211,7 +237,7 @@ const Surface = union(enum) {
                     break :hit hit.distance;
                 },
                 .spline => |s| hit: {
-                    const hit = s.locate(p, previous, tolerance);
+                    const hit = try s.locate(p, previous, tolerance);
                     uv.* = hit.uv;
                     break :hit hit.distance;
                 },
@@ -292,23 +318,27 @@ pub fn signedArea(ctx: *Context, e: Entity, same_sense: bool, loop: []const u32)
 }
 
 pub fn append(ctx: *Context, e: Entity, same_sense: bool, loops: []const []const u32) Error!void {
+    var count: usize = 0;
+    for (loops) |loop| count += loop.len;
+    if (count > max_boundary) return error.GeometryTooLarge;
     const surface = try Surface.read(ctx, e);
     const metric = surface.metric();
     if (!(metric[0] > 0 and metric[1] > 0 and std.math.isFinite(metric[0] + metric[1]))) return invalid;
     const rings = try ctx.alloc.alloc([]UV, loops.len);
     var outer: usize = 0;
-    var count: usize = 0;
     for (loops, rings, 0..) |loop, *ring, i| {
         ring.* = try surface.unwrap(ctx, loop);
-        count += loop.len;
         if (@abs(area(ring.*)) > @abs(area(rings[outer]))) outer = i;
     }
     // Move every hole next to the outer loop on a surface that wraps around.
     const wraps = surface.period();
     for (rings, 0..) |ring, i| if (i != outer) {
-        const shift = for ([_]f64{ 0, 1, -1, 2, -2 }) |k| {
-            const by = UV{ k * wraps[0], k * wraps[1] };
-            if (contains(rings[outer], .{ ring[0][0] + by[0], ring[0][1] + by[1] })) break by;
+        const turns = [_]f64{ 0, 1, -1, 2, -2 };
+        const shift = search: for (turns) |i_u| {
+            for (turns) |i_v| {
+                const by = UV{ i_u * wraps[0], i_v * wraps[1] };
+                if (contains(rings[outer], .{ ring[0][0] + by[0], ring[0][1] + by[1] })) break :search by;
+            }
         } else return invalid;
         for (ring) |*uv| uv.* = .{ uv[0] + shift[0], uv[1] + shift[1] };
     };
@@ -323,6 +353,7 @@ pub fn append(ctx: *Context, e: Entity, same_sense: bool, loops: []const []const
     std.mem.swap([]const u32, &ids[0], &ids[outer]);
     var face = Face{
         .alloc = ctx.alloc,
+        .work = ctx.work,
         .surface = surface,
         .origin = rings[0][0],
         .scale = .{ metric[0] / extent, metric[1] / extent },
@@ -341,7 +372,6 @@ pub fn append(ctx: *Context, e: Entity, same_sense: bool, loops: []const []const
             face.vertices.appendAssumeCapacity(vertex);
         }
     }
-    if (count > 4096) return error.GeometryTooLarge;
     const up = V{ 0, 0, 1 };
     const cut = if (flat.len == 1) pure_mesh.triangulateLoop(ctx.alloc, flat[0], up) else pure_mesh.triangulateWithHoles(ctx.alloc, flat[0], flat[1..], up, null);
     const triangles = cut catch |err| switch (err) {
@@ -380,6 +410,7 @@ const Side = [2]u32;
 /// without a twin are the face boundary.
 const Face = struct {
     alloc: A,
+    work: *Work,
     surface: Surface,
     origin: UV,
     scale: UV,
@@ -391,6 +422,8 @@ const Face = struct {
     sides: std.AutoHashMapUnmanaged(Side, u32) = .empty,
     unflipped: std.ArrayListUnmanaged(Side) = .empty,
     unchecked: std.ArrayListUnmanaged(Side) = .empty,
+    /// Triangles whose interior is still to be compared with the surface.
+    uninspected: std.ArrayListUnmanaged(u32) = .empty,
 
     fn vertex(self: Face, uv: UV) Vertex {
         return .{
@@ -423,6 +456,7 @@ const Face = struct {
             try self.unflipped.append(self.alloc, side);
             try self.unchecked.append(self.alloc, side);
         }
+        if (self.surface == .spline) try self.uninspected.append(self.alloc, index);
     }
 
     fn opposite(self: Face, index: u32, side: Side) u32 {
@@ -463,61 +497,149 @@ const Face = struct {
         return sin_c * cos_d + cos_c * sin_d >= -1e-12 * size;
     }
 
-    // An arc of sagitta s over a half chord c turns by 4 atan(s / c).
-    fn follows(self: Face, a: Vertex, b: Vertex) bool {
-        const spline = self.surface == .spline;
+    fn parameters(self: Face, v: Vertex) UV {
+        return .{ self.origin[0] + v.uv[0] / self.scale[0], self.origin[1] + v.uv[1] / self.scale[1] };
+    }
+
+    /// Sampling steps that see each knot span between two parameters.
+    fn steps(self: Face, a: UV, b: UV) usize {
+        return switch (self.surface) {
+            .cylinder => 2,
+            .spline => |s| 4 * @as(usize, @min(8, 1 + s.crossings(a, b))),
+        };
+    }
+
+    fn charge(self: Face, evaluations: usize) Error!void {
+        return self.work.spend(evaluations * switch (self.surface) {
+            .cylinder => 32,
+            .spline => |s| s.net.cost(),
+        });
+    }
+
+    /// The largest distance between a side and the surface above it.
+    fn bow(self: Face, a: Vertex, b: Vertex) Error!f64 {
         const line = vec.sub(b.point, a.point);
         const square = vec.dot(line, line);
-        const stops: []const f64 = if (spline) &.{ 0.25, 0.5, 0.75 } else &.{0.5};
-        for (stops) |t| {
-            const d = vec.sub(self.between(a, b, t).point, a.point);
+        const n = self.steps(self.parameters(a), self.parameters(b));
+        try self.charge(n);
+        var worst: f64 = 0;
+        for (1..n) |i| {
+            const d = vec.sub(self.between(a, b, ratio(i, n)).point, a.point);
             const along = if (square > 0) std.math.clamp(vec.dot(d, line) / square, 0, 1) else 0;
-            const sagitta = vec.length(vec.sub(d, vec.scale(line, along)));
-            if (!(sagitta <= self.chord)) return false;
-            // A crease or an apex keeps its angle at any scale. Stop once it
-            // is too small to see.
-            if (sagitta <= self.extent * @as(f64, if (spline) 1e-5 else 1e-9)) continue;
-            if (4 * std.math.atan2(sagitta, @sqrt(square) / 2) > self.turn) return false;
+            const off = vec.length(vec.sub(d, vec.scale(line, along)));
+            if (!(off <= worst)) worst = off;
         }
-        return true;
+        return worst;
+    }
+
+    // An arc of sagitta s over a half chord c turns by 4 atan(s / c).
+    fn flat(self: Face, sagitta: f64, chord: f64) bool {
+        if (!(sagitta <= self.chord)) return false;
+        // A crease or an apex keeps its angle at any scale. Stop once it is
+        // too small to see.
+        if (sagitta <= self.extent * @as(f64, if (self.surface == .spline) 1e-5 else 1e-9)) return true;
+        return 4 * std.math.atan2(sagitta, chord / 2) <= self.turn;
+    }
+
+    fn follows(self: Face, a: Vertex, b: Vertex) Error!bool {
+        return self.flat(try self.bow(a, b), vec.distance(a.point, b.point));
+    }
+
+    /// Where the surface leaves the inside of a triangle furthest, or null if
+    /// the triangle follows it. All three sides can lie on the surface while
+    /// it bulges between them.
+    fn bulge(self: Face, index: u32) Error!?Vertex {
+        const t = self.triangles.items[index];
+        const v = [3]Vertex{ self.vertices.items[t[0]], self.vertices.items[t[1]], self.vertices.items[t[2]] };
+        var lo: UV = @splat(std.math.inf(f64));
+        var hi: UV = @splat(-std.math.inf(f64));
+        var longest: f64 = 0;
+        // The boundary keeps the chords of the neighbouring face. Beside a
+        // coarse one, no interior vertex can bring the triangle any closer.
+        var allowed: f64 = 0;
+        for (v, 0..) |a, i| {
+            for (&lo, &hi, self.parameters(a)) |*l, *h, x| {
+                l.* = @min(l.*, x);
+                h.* = @max(h.*, x);
+            }
+            const b = v[(i + 1) % 3];
+            longest = @max(longest, vec.distance(a.point, b.point));
+            if (!self.sides.contains(.{ t[(i + 1) % 3], t[i] })) allowed = @max(allowed, try self.bow(a, b));
+        }
+        const ab = vec.sub(v[1].point, v[0].point);
+        const ac = vec.sub(v[2].point, v[0].point);
+        const normal = vec.normalize(vec.cross(ab, ac));
+        const n = self.steps(lo, hi);
+        try self.charge((n - 1) * (n - 2) / 2);
+        var worst: f64 = 0;
+        var found: ?Vertex = null;
+        for (1..n - 1) |i| for (1..n - i) |j| {
+            var uv: UV = undefined;
+            const weights = [3]f64{ ratio(n - i - j, n), ratio(i, n), ratio(j, n) };
+            for (&uv, 0..) |*x, k| {
+                const scaled = weights[0] * v[0].uv[k] + weights[1] * v[1].uv[k] + weights[2] * v[2].uv[k];
+                x.* = self.origin[k] + scaled / self.scale[k];
+            }
+            const inside = self.vertex(uv);
+            const d = vec.sub(inside.point, v[0].point);
+            // Three corners on one line, as beside a pole, have no plane.
+            const off = if (normal) |up| @abs(vec.dot(d, up)) else @min(vec.length(d), vec.distance(inside.point, v[1].point), vec.distance(inside.point, v[2].point));
+            if (off <= worst) continue;
+            worst = off;
+            found = inside;
+        };
+        return if (worst <= allowed or self.flat(worst, longest)) null else found;
     }
 
     // The boundary stays as the neighbouring face sampled it. Next to a side
     // that is too coarse itself, splitting any shorter edge gains nothing and
     // would approach that side forever.
-    fn limited(self: Face, index: u32, side: Side) bool {
+    fn limited(self: Face, index: u32, side: Side) Error!bool {
         const v = self.vertices.items;
         const length = vec.distance2(v[side[0]].uv, v[side[1]].uv);
         const t = self.triangles.items[index];
         for (t, 0..) |a, i| {
             const b = t[(i + 1) % 3];
             if (self.sides.contains(.{ b, a }) or vec.distance2(v[a].uv, v[b].uv) < length) continue;
-            if (!self.follows(v[a], v[b])) return true;
+            if (!try self.follows(v[a], v[b])) return true;
         }
         return false;
     }
 
+    fn added(self: *Face, boundary: usize, v: Vertex) Error!u32 {
+        if (self.vertices.items.len - boundary >= max_added) return error.GeometryTooLarge;
+        try self.vertices.append(self.alloc, v);
+        return @intCast(self.vertices.items.len - 1);
+    }
+
     fn refine(self: *Face) Error!void {
-        try self.flip();
         const boundary = self.vertices.items.len;
-        while (self.unchecked.pop()) |side| {
-            const left = self.sides.get(side) orelse continue;
-            const right = self.sides.get(.{ side[1], side[0] }) orelse continue;
-            const a = self.vertices.items[side[0]];
-            const b = self.vertices.items[side[1]];
-            if (self.follows(a, b) or self.limited(left, side) or self.limited(right, side)) continue;
-            if (self.vertices.items.len - boundary >= max_added) return error.GeometryTooLarge;
-            const c = self.opposite(left, side);
-            const d = self.opposite(right, side);
-            const m: u32 = @intCast(self.vertices.items.len);
-            try self.vertices.append(self.alloc, self.between(a, b, 0.5));
-            _ = self.sides.remove(side);
-            _ = self.sides.remove(.{ side[1], side[0] });
-            try self.set(left, .{ side[0], m, c });
-            try self.set(right, .{ side[1], m, d });
-            try self.add(.{ m, side[1], c });
-            try self.add(.{ m, side[0], d });
+        while (true) {
             try self.flip();
+            // Sides first: once they follow the surface, few triangles need a
+            // vertex of their own.
+            if (self.unchecked.pop()) |side| {
+                const left = self.sides.get(side) orelse continue;
+                const right = self.sides.get(.{ side[1], side[0] }) orelse continue;
+                const a = self.vertices.items[side[0]];
+                const b = self.vertices.items[side[1]];
+                if (try self.follows(a, b) or try self.limited(left, side) or try self.limited(right, side)) continue;
+                const c = self.opposite(left, side);
+                const d = self.opposite(right, side);
+                const m = try self.added(boundary, self.between(a, b, 0.5));
+                _ = self.sides.remove(side);
+                _ = self.sides.remove(.{ side[1], side[0] });
+                try self.set(left, .{ side[0], m, c });
+                try self.set(right, .{ side[1], m, d });
+                try self.add(.{ m, side[1], c });
+                try self.add(.{ m, side[0], d });
+            } else if (self.uninspected.pop()) |index| {
+                const m = try self.added(boundary, try self.bulge(index) orelse continue);
+                const t = self.triangles.items[index];
+                try self.set(index, .{ t[0], t[1], m });
+                try self.add(.{ t[1], t[2], m });
+                try self.add(.{ t[2], t[0], m });
+            } else return;
         }
     }
 };
@@ -536,8 +658,9 @@ test "a doubly curved face with a hole follows its surface and keeps its boundar
     var file = try @import("../parser/parser.zig").parseBytes(a, text, "patch.ifc");
     defer file.deinit();
     const e = file.byId(10).?;
-    const spline = try Spline.read(&file, a, e);
-    var ctx = Context{ .alloc = a, .file = &file, .quality = .{ .chord_error = 0.002, .max_angle = 0.1, .max_segments = 4096 } };
+    var work: Work = .{};
+    const spline = try Spline.read(&file, a, &work, e);
+    var ctx = Context{ .alloc = a, .file = &file, .work = &work, .quality = .{ .chord_error = 0.002, .max_angle = 0.1, .max_segments = 4096 } };
     // The patch covers x and y evenly, so a loop's plan is its parameters.
     var loops: [2][]u32 = undefined;
     for (&loops, [_]UV{ .{ 0, 1 }, .{ 0.4, 0.6 } }, 0..) |*loop, range, hole| {
@@ -563,7 +686,7 @@ test "a doubly curved face with a hole follows its surface and keeps its boundar
         const p = [3]V{ ctx.verts.items[t[0]], ctx.verts.items[t[1]], ctx.verts.items[t[2]] };
         plan += vec.cross(vec.sub(p[1], p[0]), vec.sub(p[2], p[0]))[2] / 2;
         const centre = vec.scale(vec.add(p[0], vec.add(p[1], p[2])), 1.0 / 3.0);
-        try std.testing.expect(spline.locate(centre, null, 0).distance < 0.004);
+        try std.testing.expect((try spline.locate(centre, null, 0)).distance < 0.004);
         for (0..3) |i| try sides.put(a, .{ t[i], t[(i + 1) % 3] }, {});
     }
     try std.testing.expectApproxEqAbs(@as(f64, 16 - 0.64), plan, 1e-9);
@@ -571,4 +694,112 @@ test "a doubly curved face with a hole follows its surface and keeps its boundar
         const next = loop[(i + 1) % loop.len];
         try std.testing.expect(sides.contains(.{ id, next }) and !sides.contains(.{ next, id }));
     };
+}
+
+test "a face whose sides are all straight still follows the surface inside" {
+    const fixture = @import("../testing/step_fixture.zig");
+    // S(u, v) = (u, v, u v (1 - u - v)) as a biquadratic net. It vanishes on
+    // all three sides of the triangle u, v >= 0, u + v <= 1.
+    const text = fixture.document("IFC4", &.{
+        "#1=IFCCARTESIANPOINT((0.,0.,0.));#2=IFCCARTESIANPOINT((0.,0.5,0.));#3=IFCCARTESIANPOINT((0.,1.,0.));",
+        "#4=IFCCARTESIANPOINT((0.5,0.,0.));#5=IFCCARTESIANPOINT((0.5,0.5,0.25));#6=IFCCARTESIANPOINT((0.5,1.,0.));",
+        "#7=IFCCARTESIANPOINT((1.,0.,0.));#8=IFCCARTESIANPOINT((1.,0.5,0.));#9=IFCCARTESIANPOINT((1.,1.,-1.));",
+        "#10=IFCBSPLINESURFACEWITHKNOTS(2,2,((#1,#2,#3),(#4,#5,#6),(#7,#8,#9)),.UNSPECIFIED.,.F.,.F.,.F.,(3,3),(3,3),(0.,1.),(0.,1.),.UNSPECIFIED.);",
+    });
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var file = try @import("../parser/parser.zig").parseBytes(a, text, "triangle.ifc");
+    defer file.deinit();
+    var work: Work = .{};
+    var ctx = Context{ .alloc = a, .file = &file, .work = &work, .quality = .{ .chord_error = 0.001, .max_angle = 0.5, .max_segments = 4096 } };
+    try ctx.verts.appendSlice(a, &.{ .{ 0, 0, 0 }, .{ 1, 0, 0 }, .{ 0, 1, 0 } });
+    try append(&ctx, file.byId(10).?, true, &.{&.{ 0, 1, 2 }});
+    var volume: f64 = 0;
+    for (ctx.tris.items) |t| {
+        const p = [3]V{ ctx.verts.items[t[0]], ctx.verts.items[t[1]], ctx.verts.items[t[2]] };
+        const plan = vec.cross(vec.sub(p[1], p[0]), vec.sub(p[2], p[0]))[2] / 2;
+        try std.testing.expect(plan > 0);
+        volume += plan * (p[0][2] + p[1][2] + p[2][2]) / 3;
+        for ([_]V{ .{ 1, 1, 1 }, .{ 4, 1, 1 }, .{ 1, 4, 1 }, .{ 1, 1, 4 } }) |weights| {
+            var q: V = @splat(0);
+            for (weights, p) |w, corner| q = vec.add(q, vec.scale(corner, w / (weights[0] + weights[1] + weights[2])));
+            try std.testing.expect(@abs(q[2] - q[0] * q[1] * (1 - q[0] - q[1])) < 0.0015);
+        }
+    }
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0 / 120.0), volume, 5e-4);
+    // Its three sides are shared with other faces, so none may be split.
+    var boundary: usize = 0;
+    for (ctx.tris.items) |t| for (0..3) |i| {
+        if (t[i] < 3 and t[(i + 1) % 3] < 3) boundary += 1;
+    };
+    try std.testing.expectEqual(3, boundary);
+}
+
+test "a bump between the samples of a coarse net is found by its knots" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var work: Work = .{};
+    // A flat 8 by 8 sheet of 1 by 1 cells with a single raised corner.
+    var net: [81][4]f64 = undefined;
+    for (&net, 0..) |*h, i| h.* = .{ @floatFromInt(i / 9), @floatFromInt(i % 9), if (i == 9 * 3 + 6) 0.5 else 0, 1 };
+    const basis = try nurbs.Basis.init(1, &.{ 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 8 });
+    var face = Face{
+        .alloc = a,
+        .work = &work,
+        .surface = .{ .spline = .{ .net = .{ .u = basis, .v = basis, .net = &net }, .closed = @splat(false), .limits = @splat(.{ 0, 8 }), .work = &work } },
+        .origin = @splat(0),
+        .scale = @splat(0.125),
+        .extent = 8,
+        .chord = 0.01,
+        .turn = 0.2,
+    };
+    for ([_]UV{ .{ 0, 0 }, .{ 8, 0 }, .{ 8, 8 }, .{ 0, 8 } }) |uv| try face.vertices.append(a, face.vertex(uv));
+    try face.add(.{ 0, 1, 2 });
+    try face.add(.{ 0, 2, 3 });
+    try face.refine();
+    var peak: f64 = 0;
+    for (face.vertices.items) |v| peak = @max(peak, v.point[2]);
+    try std.testing.expect(peak > 0.45);
+}
+
+test "a hole on a surface that wraps in both directions moves in each on its own" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Writer = @import("../testing/brep_writer.zig").Writer;
+    var w = Writer{ .a = a };
+    // A square ring: both directions of a bilinear net close.
+    var rows: [5][]const u8 = undefined;
+    for ([_]UV{ .{ 1, 0 }, .{ 0, 1 }, .{ -1, 0 }, .{ 0, -1 }, .{ 1, 0 } }, &rows) |d, *row| {
+        var ids: [5]u64 = undefined;
+        for ([_]UV{ .{ 1, 0 }, .{ 0, 1 }, .{ -1, 0 }, .{ 0, -1 }, .{ 1, 0 } }, &ids) |s, *id| id.* = try w.point(.{ d[0] * (4 + s[0]), d[1] * (4 + s[0]), s[1] });
+        row.* = try w.refs(&ids);
+    }
+    const id = try w.put("IFCBSPLINESURFACEWITHKNOTS(1,1,({s},{s},{s},{s},{s}),.UNSPECIFIED.,.T.,.T.,.F.,(2,1,1,1,2),(2,1,1,1,2),(0.,1.,2.,3.,4.),(0.,1.,2.,3.,4.),.UNSPECIFIED.)", .{ rows[0], rows[1], rows[2], rows[3], rows[4] });
+    var file = try w.parse();
+    defer file.deinit();
+    var work: Work = .{};
+    const spline = try Spline.read(&file, a, &work, file.byId(id).?);
+    try std.testing.expectEqual([2]bool{ true, true }, spline.closed);
+    // The outer loop crosses only the U seam, or both; the hole starts on the
+    // other side of it.
+    for ([_]UV{ .{ 3.5, 1.2 }, .{ 1.2, 3.5 }, .{ 3.5, 3.5 } }) |low| {
+        var ctx = Context{ .alloc = a, .file = &file, .work = &work, .quality = null };
+        var loops: [2][]u32 = undefined;
+        for (&loops, [_]UV{ .{ 0, 1 }, .{ 0.6, 0.8 } }, 0..) |*loop, range, hole| {
+            const corners = [4]UV{ .{ range[0], range[0] }, .{ range[1], range[0] }, .{ range[1], range[1] }, .{ range[0], range[1] } };
+            loop.* = try a.alloc(u32, 4 * 20);
+            for (loop.*, 0..) |*vertex, i| {
+                const p = corners[i / 20];
+                const q = corners[(i / 20 + 1) % 4];
+                vertex.* = @intCast(ctx.verts.items.len);
+                try ctx.verts.append(a, spline.at(.{ low[0] + lerp(.{ p[0], q[0] }, ratio(i % 20, 20)), low[1] + lerp(.{ p[1], q[1] }, ratio(i % 20, 20)) }).point);
+            }
+            if (hole == 1) std.mem.reverse(u32, loop.*);
+        }
+        try append(&ctx, file.byId(id).?, true, &loops);
+        try std.testing.expect(ctx.tris.items.len > 160);
+    }
 }

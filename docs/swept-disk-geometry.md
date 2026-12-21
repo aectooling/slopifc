@@ -33,8 +33,10 @@ circles are supported. `InnerRadius` must be positive and smaller than `Radius`.
 
 IFC does not define the parameter of an `IfcIndexedPolyCurve`. Each line edge
 counts 1 and each arc its angular span, like a trimmed circle: in the project's
-plane-angle unit, or in degrees when no plane-angle unit is assigned. That
-matches files that write a line, a half circle and a line as `[0,182]`.
+plane-angle unit, or in radians when none is assigned. Some files without that
+unit still write a line, a half circle and a line as `[0,182]`. Best effort
+draws such a rail if its end parameter is exactly the full length in degrees. It
+keeps an `invalid_attribute` diagnostic, and strict mode rejects it.
 Reparameterized composite segments remain `unsupported_curve_parameter`.
 Other directrix types (including ellipses, splines and unbounded lines) report
 `unsupported_curve` with the nested entity ID. Missing references report

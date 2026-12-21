@@ -1499,6 +1499,8 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             const exclude_failed_products = report.?.mode == .best_effort;
             var result: Result = .{};
             const preparation = context.preparation;
+            preparation.cancellation = cancellation;
+            defer preparation.cancellation = null;
             var source_markers: SourceMarkers = .{};
             defer source_markers.deinit(preparation.allocator);
             var measured_groups: absolute.Groups = .{ .allocator = abi_allocator };
@@ -1644,8 +1646,8 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 defer if (!@import("builtin").single_threaded) {
                     if (worker) |w| w.consumed.set(w.io);
                 };
-                const groups = (if (!@import("builtin").single_threaded and worker != null)
-                    try worker.?.take(&source_markers, &measured_groups, report.?, product.id)
+                const walked_groups = if (!@import("builtin").single_threaded and worker != null)
+                    worker.?.take(&source_markers, &measured_groups, report.?, product.id)
                 else
                     geom.walkElementGroupedForRenderMeasured(
                         preparation,
@@ -1656,13 +1658,18 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                         opts,
                         &source_markers,
                         &measured_groups,
-                    ) catch |err| {
+                    ) catch |err| limited: {
                         if (report != null and err == error.OutOfMemory and opts.productLimitHit() and report.?.failure != .out_of_memory) {
                             report.?.fatal(.resource_limit);
-                            return error.GeometryTooLarge;
+                            break :limited error.GeometryTooLarge;
                         }
-                        return err;
-                    }) orelse {
+                        break :limited err;
+                    };
+                // A cancelled walk ends like one that ran out of its budget.
+                if (if (walked_groups) |found| found == null else |_| true) {
+                    if (cancellation) |token| if (token.load(.acquire) != 0) return sourceFailure(report, error.Cancelled);
+                }
+                const groups = (try walked_groups) orelse {
                     clearProductLimits(product_scratch, &product_mesh_limit, context.scratch_backing_limit);
                     if (source_markers.committed != marker_start) return sourceFailure(report, error.IncompleteGeometry);
                     product_scratch.reset();

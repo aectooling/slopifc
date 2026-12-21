@@ -1,8 +1,11 @@
 //! Exporters merge vertices that are closer than their modelling tolerance.
 //! A corner can then lie on the wrong one of two nearby surfaces, off the
 //! curves of its own edges. The surfaces are still exact: move each such
-//! vertex back to the nearest point that all of its faces share. The strict
-//! reader then checks every curve, trim and side of the corrected shell.
+//! vertex back to the nearest point that all of its faces share. The shell
+//! reader then checks every curve, trim and side of the corrected shell. The
+//! result is for display: the authored vertices remain wrong, and callers keep
+//! reporting them. A correction is bounded by the edges that meet in it, which
+//! holds at any scale of the occurrence.
 const std = @import("std");
 const mapping = @import("mapping.zig");
 const vec = @import("vec.zig");
@@ -10,13 +13,12 @@ const tax = @import("taxonomy.zig");
 const curve_quality = @import("curve_quality.zig");
 const IfcFile = @import("../parser/ifc_file.zig").IfcFile;
 const Entity = @import("../parser/entity_instance.zig").EntityInstance;
+const Work = @import("work.zig").Work;
 const V = tax.Point3;
 const A = std.mem.Allocator;
 const invalid = error.MalformedGeometry;
 pub const Corrections = struct {
     positions: std.AutoHashMapUnmanaged(u64, V) = .empty,
-    /// The longest correction.
-    reach: f64 = 0,
 };
 
 /// A plane, or a cylinder around the placement's z axis.
@@ -137,10 +139,9 @@ fn find(file: *const IfcFile, a: A, shell: Entity) mapping.Error!Corrections {
     while (entries.next()) |entry| {
         const p = try vertexPoint(file, entry.key_ptr.*);
         const q = entry.value_ptr.solve(p) orelse continue;
-        corrected.reach = @max(corrected.reach, vec.distance(p, q));
         try corrected.positions.put(a, entry.key_ptr.*, q);
     }
-    return if (corrected.positions.count() == 0) invalid else corrected;
+    return corrected;
 }
 
 fn vertexPoint(file: *const IfcFile, id: u64) mapping.Error!V {
@@ -149,13 +150,13 @@ fn vertexPoint(file: *const IfcFile, id: u64) mapping.Error!V {
     return mapping.strictCurvePoint(file, vertex.valueAt(0) orelse return invalid) catch invalid;
 }
 
-/// `reach` is the longest correction, in file units.
-pub noinline fn recover(file: *const IfcFile, alloc: A, item: Entity, transform: mapping.Mat4, quality: ?curve_quality.Resolved, reach: *f64) mapping.Error!tax.Faceted {
+/// The closed shell with its corners restored, if any had moved, and with trims
+/// that approximate their surfaces.
+pub noinline fn recover(file: *const IfcFile, alloc: A, item: Entity, transform: mapping.Mat4, quality: ?curve_quality.Resolved, work: *Work) mapping.Error!tax.Faceted {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const corrected = try find(file, arena.allocator(), file.refAt(item, 0) orelse return invalid);
-    reach.* = corrected.reach;
-    return (try @import("advanced_brep.zig").collectCorrected(file, alloc, item, transform, quality, &corrected)) orelse invalid;
+    return (try @import("advanced_brep.zig").collectRepaired(file, alloc, item, transform, quality, work, &corrected)) orelse invalid;
 }
 
 test "concentric shells recover a missing radius only with matching arcs and an anchored partner" {
@@ -166,15 +167,14 @@ test "concentric shells recover a missing radius only with matching arcs and an 
     var file = try @import("../parser/parser.zig").parseBytes(a, src, "annulus.ifc");
     defer file.deinit();
     const item = file.byId(109).?;
-    try std.testing.expectError(invalid, @import("advanced_brep.zig").collect(&file, a, item, .identity(), null));
-    var reach: f64 = undefined;
-    const solid = try recover(&file, a, item, .identity(), .{ .chord_error = 0.001, .max_angle = 0.03, .max_segments = 4096 }, &reach);
+    var work: Work = .{};
+    try std.testing.expectError(invalid, @import("advanced_brep.zig").collect(&file, a, item, .identity(), null, &work));
+    const solid = try recover(&file, a, item, .identity(), .{ .chord_error = 0.001, .max_angle = 0.03, .max_segments = 4096 }, &work);
     defer a.free(solid.verts);
     defer a.free(solid.tris);
     var volume: f64 = 0;
     for (solid.tris) |tri| volume += vec.dot(solid.verts[tri[0]], vec.cross(solid.verts[tri[1]], solid.verts[tri[2]])) / 6;
     // Height 7, radius 4 and bore radius 3. One rim was stored on the other.
-    try std.testing.expectApproxEqAbs(@as(f64, 1), reach, 1e-6);
     try std.testing.expectApproxEqAbs(@as(f64, 49 * std.math.pi), volume, 0.03);
     try std.testing.expectEqual(2 * solid.verts.len, solid.tris.len);
 }

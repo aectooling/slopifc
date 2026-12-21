@@ -130,7 +130,7 @@ const Reader = struct {
             span = 2 * std.math.pi - span;
             oriented = vec.scale(normal, -1);
         }
-        const angle = @import("../units.zig").indexedArcAngle(r.file) orelse return r.bad(0, .invalid_attribute);
+        const angle = @import("../units.zig").resolvePlaneAngle(r.file).factor() orelse return r.bad(0, .invalid_attribute);
         try r.append(.{ .a = a, .b = b, .domain = span / angle, .arc = .{ .center = center, .x = x, .normal = oriented, .span = span } });
     }
     fn trim(r: *Reader, e: Entity, i: usize, center: V, x: V, y: V, radius: f64, factor: f64) Error!f64 {
@@ -313,6 +313,20 @@ pub fn build(file: *const File, alloc: std.mem.Allocator, scratch: std.mem.Alloc
     };
 }
 
+/// Without a plane-angle unit an arc counts radians. Some writers count
+/// degrees all the same. Only one such trim is certain: an end past the rail in
+/// radians that is exactly its full length in degrees.
+fn wholeRailInDegrees(r: *Reader, solid: Entity, domain: f64) bool {
+    const units = @import("../units.zig");
+    if (units.resolvePlaneAngle(r.file) != .absent) return false;
+    const start = solid.args[3].value;
+    if (start != .omitted and (start.asReal() orelse 1) != 0) return false;
+    const end = solid.args[4].value.asReal() orelse return false;
+    var degrees: f64 = 0;
+    for (r.segments.items) |s| degrees += if (s.arc) |c| std.math.radiansToDegrees(c.span) else s.domain;
+    return end > domain + 1e-9 and @abs(end - degrees) <= 1e-9 * degrees;
+}
+
 const Station = struct { point: V, incoming: V, outgoing: V };
 
 fn buildImpl(r: *Reader, alloc: std.mem.Allocator, solid: Entity, transform: mapping.Mat4, quality: ?quality_mod.Resolved, localize: bool) Error!Result {
@@ -331,13 +345,16 @@ fn buildImpl(r: *Reader, alloc: std.mem.Allocator, solid: Entity, transform: map
         domain += s.domain;
     }
     var parameters = [2]f64{ 0, domain };
-    for (solid.args[3..5], 0..) |arg, i| {
+    const whole = wholeRailInDegrees(r, solid, domain);
+    // The rail is certain, but the file does not say so in its own units.
+    if (whole) diag.noteDetail(r.issues, .invalid_geometry, .invalid_attribute, solid.id);
+    if (!whole) for (solid.args[3..5], 0..) |arg, i| {
         if (arg.value == .omitted) {
             if (std.ascii.startsWithIgnoreCase(r.file.header.schemaName() orelse "", "IFC2X3")) return r.bad(solid.id, .invalid_attribute);
         } else parameters[i] = arg.value.asReal() orelse return r.bad(solid.id, .invalid_attribute);
         if (!std.math.isFinite(parameters[i]) or parameters[i] < 0 or parameters[i] > domain + 1e-9) return r.bad(solid.id, .invalid_attribute);
         parameters[i] = @min(parameters[i], domain);
-    }
+    };
     if (parameters[0] >= parameters[1]) return r.bad(solid.id, .invalid_attribute);
     var stations: std.ArrayListUnmanaged(Station) = .empty;
     defer stations.deinit(r.alloc);

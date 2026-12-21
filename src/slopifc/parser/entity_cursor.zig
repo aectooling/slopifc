@@ -175,6 +175,8 @@ pub const DenseIndexTripletIterator = struct {
     pos: usize,
     /// True when the decoder skipped, truncated or defaulted malformed input.
     discarded: bool = false,
+    /// Triples read so far, including malformed ones that were skipped.
+    seen: usize = 0,
     done: bool = false,
 
     fn initAt(text: []const u8, start: usize) ?DenseIndexTripletIterator {
@@ -193,9 +195,11 @@ pub const DenseIndexTripletIterator = struct {
                         if (p < self.text.len) {
                             const next_b = self.text[p];
                             if (next_b == ',') {
+                                self.seen += 1;
                                 self.pos = p + 1;
                                 return .{ a, b, c };
                             } else if (next_b == ')') {
+                                self.seen += 1;
                                 self.pos = p;
                                 return .{ a, b, c };
                             }
@@ -216,6 +220,7 @@ pub const DenseIndexTripletIterator = struct {
                 return null;
             }
 
+            self.seen += 1;
             var indices: [3]u32 = undefined;
             var count: usize = 0;
             var valid = true;

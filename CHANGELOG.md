@@ -3,7 +3,7 @@
 ## Unreleased
 
 - Draw `IfcFixedReferenceSweptAreaSolid`, `IfcSurfaceCurveSweptAreaSolid` and `IfcTriangulatedIrregularNetwork`.
-- Read general B-spline faces, elliptical, polyline and spline edges, and holes in curved faces of `IfcAdvancedBrep`. Repair corners that an exporter merged with a neighbour, and draw open shells as partial.
+- Read general B-spline faces, elliptical, polyline and spline edges, and holes in curved faces of `IfcAdvancedBrep`. Draw shells with merged corners, approximate edges or missing faces as partial.
 - Trim swept disks along indexed arcs.
 - Keep faceted items that are authored kilometres from their own origin.
 

@@ -6,6 +6,8 @@ const vec = @import("vec.zig");
 const tax = @import("taxonomy.zig");
 const curve_quality = @import("curve_quality.zig");
 const trimmed = @import("trimmed_surface.zig");
+const Work = @import("work.zig").Work;
+const Corrections = @import("advanced_intersection.zig").Corrections;
 const IfcFile = @import("../parser/ifc_file.zig").IfcFile;
 const entity = @import("../parser/entity_instance.zig");
 const Entity = entity.EntityInstance;
@@ -23,12 +25,42 @@ const Edge = struct {
     paired: bool = false,
 };
 
+/// One end of an edge. A correction moves the vertex, and nothing else: only a
+/// curve that ends at that vertex may still end where it was authored.
+pub const End = struct {
+    at: V,
+    authored: V,
+
+    pub fn init(p: V) End {
+        return .{ .at = p, .authored = p };
+    }
+
+    pub fn corrected(self: End) bool {
+        return !std.mem.eql(f64, &self.at, &self.authored);
+    }
+
+    pub fn fits(self: End, p: V, tolerance: f64) bool {
+        return vec.distance(p, self.at) <= tolerance or vec.distance(p, self.authored) <= tolerance;
+    }
+
+    /// The place of the vertex that lies on an infinite line, if either does.
+    fn onLine(self: End, origin: V, direction: V, tolerance: f64) ?V {
+        for ([_]V{ self.at, self.authored }) |p| {
+            if (vec.length(vec.cross(vec.sub(p, origin), direction)) <= tolerance) return p;
+        }
+        return null;
+    }
+};
+
 pub const Context = struct {
     file: *const IfcFile,
     alloc: A,
+    work: *Work,
     quality: ?curve_quality.Resolved,
     planar_precision: f64 = 0,
-    corrections: ?*const @import("advanced_intersection.zig").Corrections = null,
+    /// A display repair: accept trims that only approximate their surface.
+    approximate: bool = false,
+    corrections: ?*const Corrections = null,
     verts: std.ArrayListUnmanaged(V) = .empty,
     tris: std.ArrayListUnmanaged([3]u32) = .empty,
     vertices: std.AutoHashMapUnmanaged(u64, u32) = .empty,
@@ -62,22 +94,31 @@ pub const Context = struct {
         const end = try ctx.vertex(end_id);
         const curve = ctx.file.refAt(e, 2) orelse return malformed;
         const first = ctx.verts.items.len;
-        try ctx.sample(curve, ctx.verts.items[start], ctx.verts.items[end], try flag(e, 3), start == end);
+        try ctx.sample(curve, try ctx.endAt(start_id, start), try ctx.endAt(end_id, end), try flag(e, 3), start == end);
         if (ctx.verts.items.len > max_samples) return error.GeometryTooLarge;
         slot.value_ptr.* = .{ .start = start, .end = end, .first = @intCast(first), .count = @intCast(ctx.verts.items.len - first) };
         return slot.value_ptr.*;
     }
 
-    pub fn sample(ctx: *Context, original: Entity, start: V, end: V, sense: bool, closed: bool) Error!void {
+    fn endAt(ctx: *Context, id: u64, index: u32) Error!End {
+        var result = End.init(ctx.verts.items[index]);
+        if (ctx.corrections) |map| if (map.positions.contains(id)) {
+            const point = ctx.file.byId(id) orelse return malformed;
+            result.authored = mapping.strictCurvePoint(ctx.file, point.valueAt(0) orelse return malformed) catch return malformed;
+        };
+        return result;
+    }
+
+    pub fn sample(ctx: *Context, original: Entity, from_end: End, to_end: End, sense: bool, closed: bool) Error!void {
         var curve = original;
         var forward = sense;
-        // A curve may still end at the authored place of a corrected vertex.
-        const reach = if (ctx.corrections) |map| map.reach else 0;
+        const start = from_end.at;
+        const end = to_end.at;
         if (curve.isType("IFCTRIMMEDCURVE")) {
             const from = try trimPoint(ctx.file, curve, 1);
             const to = try trimPoint(ctx.file, curve, 2);
-            const tol = 1e-7 * @max(1, vec.distance(start, end)) + reach;
-            if (vec.distance(from, if (sense) start else end) > tol or vec.distance(to, if (sense) end else start) > tol) return malformed;
+            const tol = 1e-7 * @max(1, vec.distance(start, end));
+            if (!from_end.fits(if (sense) from else to, tol) or !to_end.fits(if (sense) to else from, tol)) return malformed;
             forward = sense == try flag(curve, 3);
             curve = ctx.file.refAt(curve, 0) orelse return malformed;
         }
@@ -100,15 +141,16 @@ pub const Context = struct {
                     vec.length(vec.cross(vec.sub(end, origin), u)) <= ctx.planar_precision)) return malformed;
                 return;
             }
-            if (!(vec.length(vec.cross(delta, u)) <= tol and vec.length(vec.cross(vec.sub(start, origin), u)) <= tol + reach)) return malformed;
+            const p = from_end.onLine(origin, u, tol) orelse return malformed;
+            if (to_end.onLine(p, u, tol) == null) return malformed;
             return;
         }
         if (ctx.planar_precision > 0) return malformed;
         if (curve.isType("IFCBSPLINECURVEWITHKNOTS") or curve.isType("IFCRATIONALBSPLINECURVEWITHKNOTS")) {
             if (curve.id != original.id) return error.UnsupportedEntity;
-            return @import("advanced_curved.zig").sample(ctx, curve, start, end, forward, reach);
+            return @import("advanced_curved.zig").sample(ctx, curve, from_end, to_end, forward);
         }
-        if (curve.isType("IFCPOLYLINE")) return ctx.samplePolyline(curve, start, end, forward, reach);
+        if (curve.isType("IFCPOLYLINE")) return ctx.samplePolyline(curve, from_end, to_end, forward);
         if (curve.isType("IFCELLIPSE")) return ctx.sampleEllipse(curve, start, end, forward, closed);
         if (!curve.isType("IFCCIRCLE")) return error.UnsupportedEntity;
         const frame = try placement(ctx.file, curve);
@@ -136,14 +178,14 @@ pub const Context = struct {
         }
     }
 
-    fn samplePolyline(ctx: *Context, curve: Entity, start: V, end: V, forward: bool, reach: f64) Error!void {
+    fn samplePolyline(ctx: *Context, curve: Entity, start: End, end: End, forward: bool) Error!void {
         const refs = curve.listAt(0) orelse return malformed;
         if (refs.len < 2) return malformed;
         if (refs.len > max_samples - ctx.verts.items.len) return error.GeometryTooLarge;
-        const tol = 1e-7 * @max(1, vec.distance(start, end)) + reach;
-        for ([_]V{ start, end }, [_]bool{ forward, !forward }) |vertex_point, first| {
+        const tol = 1e-7 * @max(1, vec.distance(start.at, end.at));
+        for ([_]End{ start, end }, [_]bool{ forward, !forward }) |vertex_end, first| {
             const p = try mapping.curvePoint(ctx.file, refs[if (first) 0 else refs.len - 1].value);
-            if (!(vec.distance(p, vertex_point) <= tol)) return malformed;
+            if (!vertex_end.fits(p, tol)) return malformed;
         }
         for (1..refs.len - 1) |i| {
             const p = try mapping.curvePoint(ctx.file, refs[if (forward) i else refs.len - 1 - i].value);
@@ -472,28 +514,39 @@ fn checkSides(ctx: *Context, open: bool) Error!void {
     if (!std.math.isFinite(volume) or volume <= 0 or sides.count() * 2 != ctx.tris.items.len * 3) return malformed;
 }
 
-pub fn collect(file: *const IfcFile, alloc: A, item: Entity, transform: mapping.Mat4, quality: ?curve_quality.Resolved) Error!?tax.Faceted {
-    return collectCorrected(file, alloc, item, transform, quality, null);
+pub fn collect(file: *const IfcFile, alloc: A, item: Entity, transform: mapping.Mat4, quality: ?curve_quality.Resolved, work: *Work) Error!?tax.Faceted {
+    return collectImpl(file, alloc, item, transform, quality, work, .{});
 }
 
-pub fn collectCorrected(file: *const IfcFile, alloc: A, item: Entity, transform: mapping.Mat4, quality: ?curve_quality.Resolved, corrections: ?*const @import("advanced_intersection.zig").Corrections) Error!?tax.Faceted {
-    return collectImpl(file, alloc, item, transform, quality, corrections, 0, false);
+/// Best effort for a closed shell whose trims only approximate its surfaces,
+/// with some vertices moved. Callers keep reporting the authored defect.
+pub fn collectRepaired(file: *const IfcFile, alloc: A, item: Entity, transform: mapping.Mat4, quality: ?curve_quality.Resolved, work: *Work, corrections: *const Corrections) Error!?tax.Faceted {
+    return collectImpl(file, alloc, item, transform, quality, work, .{ .corrections = corrections, .approximate = true });
 }
 
 /// Occurrence-specific retry. The caller reserves half the precision for
 /// rounding. Never change vertices, relax trim selectors or admit curved edges.
 pub fn collectPlanar(file: *const IfcFile, alloc: A, item: Entity, transform: mapping.Mat4, precision: f64) Error!?tax.Faceted {
     if (!(precision > 0 and std.math.isFinite(precision)) or !transform.isRigid()) return malformed;
-    return collectImpl(file, alloc, item, transform, null, null, precision, false);
+    var work: Work = .{};
+    return collectImpl(file, alloc, item, transform, null, &work, .{ .planar_precision = precision });
 }
 
 /// Best effort for a shell that leaves some edges unpaired: the faces that it
 /// does have, consistently wound. Never a solid, so callers keep reporting it.
-pub fn collectOpen(file: *const IfcFile, alloc: A, item: Entity, transform: mapping.Mat4, quality: ?curve_quality.Resolved) Error!tax.Faceted {
-    return (try collectImpl(file, alloc, item, transform, quality, null, 0, true)) orelse malformed;
+pub fn collectOpen(file: *const IfcFile, alloc: A, item: Entity, transform: mapping.Mat4, quality: ?curve_quality.Resolved, work: *Work) Error!tax.Faceted {
+    return (try collectImpl(file, alloc, item, transform, quality, work, .{ .approximate = true, .open = true })) orelse malformed;
 }
 
-fn collectImpl(file: *const IfcFile, alloc: A, item: Entity, transform: mapping.Mat4, quality: ?curve_quality.Resolved, corrections: ?*const @import("advanced_intersection.zig").Corrections, planar_precision: f64, open: bool) Error!?tax.Faceted {
+/// What a retry changes. The defaults are the exact reading.
+const Retry = struct {
+    corrections: ?*const Corrections = null,
+    planar_precision: f64 = 0,
+    approximate: bool = false,
+    open: bool = false,
+};
+
+fn collectImpl(file: *const IfcFile, alloc: A, item: Entity, transform: mapping.Mat4, quality: ?curve_quality.Resolved, work: *Work, retry: Retry) Error!?tax.Faceted {
     if (!item.isType("IFCADVANCEDBREP")) return null;
     const shell = file.refAt(item, 0) orelse return malformed;
     if (!shell.isType("IFCCLOSEDSHELL")) return malformed;
@@ -502,7 +555,7 @@ fn collectImpl(file: *const IfcFile, alloc: A, item: Entity, transform: mapping.
     if (faces.len > max_samples) return error.GeometryTooLarge;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
-    var ctx = Context{ .file = file, .alloc = arena.allocator(), .quality = quality, .corrections = corrections, .planar_precision = planar_precision };
+    var ctx = Context{ .file = file, .alloc = arena.allocator(), .work = work, .quality = quality, .corrections = retry.corrections, .planar_precision = retry.planar_precision, .approximate = retry.approximate };
     // Estimate the common quadrilateral shell. Cap the initial allocation
     // so a malformed large list cannot force proportional scratch storage.
     const n: u32 = @intCast(@min(faces.len, 128));
@@ -522,8 +575,8 @@ fn collectImpl(file: *const IfcFile, alloc: A, item: Entity, transform: mapping.
     var edges = ctx.edges.valueIterator();
     var unpaired: usize = 0;
     while (edges.next()) |e| unpaired += @intFromBool(!e.paired);
-    if ((unpaired != 0) != open) return malformed;
-    try checkSides(&ctx, open);
+    if ((unpaired != 0) != retry.open) return malformed;
+    try checkSides(&ctx, retry.open);
     const vertices = try alloc.alloc(V, ctx.verts.items.len);
     errdefer alloc.free(vertices);
     for (vertices, ctx.verts.items) |*out, p| {
@@ -547,7 +600,8 @@ test "advanced shell shares its edges, transforms once and rejects an open or in
     defer file.deinit();
     var t = mapping.Mat4.identity();
     t.m[3] = 3;
-    const mesh = (try collect(&file, a, file.byId(7099).?, t, null)).?;
+    var work: Work = .{};
+    const mesh = (try collect(&file, a, file.byId(7099).?, t, null, &work)).?;
     defer a.free(mesh.verts);
     defer a.free(mesh.tris);
     try std.testing.expectEqual(4, mesh.verts.len);
@@ -556,7 +610,7 @@ test "advanced shell shares its edges, transforms once and rejects an open or in
     for (mesh.verts) |v| try std.testing.expect(v[0] == 3 or v[0] == 4);
     for (mesh.tris) |tri| volume6 += vec.dot(mesh.verts[tri[0]], vec.cross(mesh.verts[tri[1]], mesh.verts[tri[2]]));
     try std.testing.expectEqual(1.0, volume6);
-    for ([_]u64{ 7101, 7104 }) |id| try std.testing.expectError(malformed, collect(&file, a, file.byId(id).?, t, null));
+    for ([_]u64{ 7101, 7104 }) |id| try std.testing.expectError(malformed, collect(&file, a, file.byId(id).?, t, null, &work));
 }
 
 test "advanced shell split plane needs one opposite enclosing boundary" {
@@ -569,7 +623,8 @@ test "advanced shell split plane needs one opposite enclosing boundary" {
     defer file.deinit();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var ctx = Context{ .alloc = arena.allocator(), .file = &file, .quality = null };
+    var work: Work = .{};
+    var ctx = Context{ .alloc = arena.allocator(), .work = &work, .file = &file, .quality = null };
     try ctx.verts.appendSlice(ctx.alloc, &.{
         .{ 1, 1, 0 }, .{ 1, 2, 0 }, .{ 2, 2, 0 }, .{ 2, 1, 0 },
         .{ 0, 0, 0 }, .{ 3, 0, 0 }, .{ 3, 3, 0 }, .{ 0, 3, 0 },
@@ -602,8 +657,10 @@ test "advanced shell circular trims follow the edge sense and segment budget" {
     });
     var file = try @import("../parser/parser.zig").parseBytes(std.testing.allocator, src, "arc.ifc");
     defer file.deinit();
+    var work: Work = .{};
     var ctx = Context{
         .alloc = std.testing.allocator,
+        .work = &work,
         .file = &file,
         .quality = .{ .chord_error = 1, .max_angle = std.math.pi / 8.0, .max_segments = 4 },
     };
@@ -611,15 +668,15 @@ test "advanced shell circular trims follow the edge sense and segment budget" {
     const x = V{ 1, 0, 0 };
     const y = V{ 0, 1, 0 };
     const arc = file.byId(6).?;
-    try ctx.sample(arc, y, x, false, false);
+    try ctx.sample(arc, .init(y), .init(x), false, false);
     try std.testing.expectEqual(3, ctx.verts.items.len);
     try std.testing.expect(ctx.verts.items[0][1] > ctx.verts.items[2][1]);
     for (ctx.verts.items) |p| {
         try std.testing.expect(p[0] > 0 and p[1] > 0);
         try std.testing.expectApproxEqAbs(1.0, vec.length(p), 1e-12);
     }
-    try std.testing.expectError(malformed, ctx.sample(arc, x, y, false, false));
-    try std.testing.expectError(error.GeometryTooLarge, ctx.sample(file.byId(3).?, y, x, true, false));
+    try std.testing.expectError(malformed, ctx.sample(arc, .init(x), .init(y), false, false));
+    try std.testing.expectError(error.GeometryTooLarge, ctx.sample(file.byId(3).?, .init(y), .init(x), true, false));
 }
 
 test "advanced shell full circle on a tilted axis stays a full turn" {
@@ -638,7 +695,8 @@ test "advanced shell full circle on a tilted axis stays a full turn" {
     defer file.deinit();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var ctx = Context{ .alloc = arena.allocator(), .file = &file, .quality = null };
+    var work: Work = .{};
+    var ctx = Context{ .alloc = arena.allocator(), .work = &work, .file = &file, .quality = null };
     for ([_]u64{ 8, 9 }) |id| {
         const edge = try ctx.edge(id);
         try std.testing.expectEqual(31, edge.count);
@@ -658,7 +716,8 @@ test "advanced shell preserves a correctly wound first face on a shared plane" {
     defer file.deinit();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var ctx = Context{ .alloc = arena.allocator(), .file = &file, .quality = null };
+    var work: Work = .{};
+    var ctx = Context{ .alloc = arena.allocator(), .work = &work, .file = &file, .quality = null };
     const faces = file.byId(7102).?.listAt(0).?;
     try std.testing.expectEqual(@as(?usize, 0), try ctx.handleAdjacentFaces(file.byId(7094).?, faces[1..]));
     try std.testing.expectEqual(1, ctx.tris.items.len);

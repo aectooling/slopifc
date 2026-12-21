@@ -8,6 +8,7 @@ const entity = @import("../parser/entity_instance.zig");
 const Entity = entity.EntityInstance;
 const A = std.mem.Allocator;
 const V = vec.Vec3;
+const Work = @import("work.zig").Work;
 const H = [4]f64;
 const Error = mapping.Error;
 const invalid = error.MalformedGeometry;
@@ -26,8 +27,9 @@ pub const Basis = struct {
         if (knots.len < 2 * (degree + 1)) return invalid;
         for (knots, 0..) |k, i| {
             if (!std.math.isFinite(k) or (i > 0 and k < knots[i - 1])) return invalid;
-            // A knot repeated more than degree + 1 times leaves a zero basis.
-            if (i >= degree and i + 1 < knots.len and knots[i - degree] == knots[i + 1]) return invalid;
+            // IfcConstraintsParamBSpline: an interior knot occurs at most
+            // degree times, an end knot once more. A curve may otherwise jump.
+            if (i > 0 and i + degree + 1 < knots.len and k == knots[i + degree]) return invalid;
         }
         const self = Basis{ .degree = degree, .knots = knots };
         const range = self.domain();
@@ -76,10 +78,9 @@ pub const Basis = struct {
         }
     };
 
-    /// Values and first derivatives of the degree + 1 functions that are
-    /// nonzero at u. Returns the index of the first. A parameter outside the
-    /// domain continues the end span's polynomial.
-    fn at(self: Basis, u: f64, value: *Row, slope: *Row) usize {
+    /// The nonempty span that holds u. A knot belongs to the span after it,
+    /// and the end spans extend past the domain.
+    pub fn find(self: Basis, u: f64) usize {
         const p = self.degree;
         const k = self.knots;
         var lo = p;
@@ -91,6 +92,15 @@ pub const Basis = struct {
             const mid = lo + (hi - lo) / 2;
             if (k[mid] <= u) lo = mid else hi = mid;
         }
+        return lo;
+    }
+
+    /// Values and first derivatives at u of the degree + 1 functions that are
+    /// nonzero on the span lo, whose polynomial also continues beyond it. The
+    /// first of those functions has the index lo - degree.
+    fn at(self: Basis, lo: usize, u: f64, value: *Row, slope: *Row) void {
+        const p = self.degree;
+        const k = self.knots;
         value[0] = 1;
         var lower: Row = undefined;
         for (1..p + 1) |j| {
@@ -111,7 +121,6 @@ pub const Basis = struct {
             const after = if (r == p) 0 else lower[r] / (k[lo + r + 1] - k[lo + r + 1 - p]);
             slope[r] = scale * (before - after);
         }
-        return lo - p;
     }
 };
 
@@ -170,9 +179,16 @@ pub const Curve = struct {
     }
 
     pub fn at(self: Curve, u: f64) Sample {
+        return self.on(self.basis.find(u), u);
+    }
+
+    /// Evaluate the polynomial of one span. At a knot the tangent may break,
+    /// so each of the two spans that meet there has its own.
+    pub fn on(self: Curve, span: usize, u: f64) Sample {
         var n: Row = undefined;
         var d: Row = undefined;
-        const first = self.basis.at(u, &n, &d);
+        self.basis.at(span, u, &n, &d);
+        const first = span - self.basis.degree;
         var h: H = @splat(0);
         var dh: H = @splat(0);
         for (self.net[first..][0 .. self.basis.degree + 1], 0..) |cp, i| {
@@ -184,28 +200,35 @@ pub const Curve = struct {
     }
 
     /// How far a chord may turn and bow. An offset of the curve by `offset`
-    /// has to meet the same sagitta.
-    pub const Limit = struct { turn: f64, sagitta: f64, offset: f64 = 0 };
+    /// has to meet the same sagitta. `count` limits the whole list.
+    pub const Limit = struct { turn: f64, sagitta: f64, offset: f64 = 0, count: usize };
 
     /// Append the parameters that divide one knot span within the limit. They
     /// run from `from` to `to`, which may be the lower one, and exclude both.
-    pub fn divide(self: Curve, alloc: A, out: *std.ArrayListUnmanaged(f64), from: f64, to: f64, limit: Limit) Error!void {
+    pub fn divide(self: Curve, alloc: A, work: *Work, out: *std.ArrayListUnmanaged(f64), from: f64, to: f64, limit: Limit) Error!void {
+        const span = self.basis.find((from + to) / 2);
         // A piece this short cannot hide an inflection from its middle.
         const parts = self.basis.degree;
         var lo = from;
         for (1..parts + 1) |i| {
             const hi = if (i == parts) to else from + (to - from) * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(parts));
-            try self.bisect(alloc, out, lo, hi, limit, 0);
-            if (i < parts) try out.append(alloc, hi);
+            try self.bisect(alloc, work, out, span, lo, hi, limit, 0);
+            if (i < parts) try put(alloc, out, hi, limit);
             lo = hi;
         }
     }
 
-    fn bisect(self: Curve, alloc: A, out: *std.ArrayListUnmanaged(f64), lo: f64, hi: f64, limit: Limit, depth: usize) Error!void {
+    fn put(alloc: A, out: *std.ArrayListUnmanaged(f64), u: f64, limit: Limit) Error!void {
+        if (out.items.len >= limit.count) return error.GeometryTooLarge;
+        try out.append(alloc, u);
+    }
+
+    fn bisect(self: Curve, alloc: A, work: *Work, out: *std.ArrayListUnmanaged(f64), span: usize, lo: f64, hi: f64, limit: Limit, depth: usize) Error!void {
+        try work.spend(3 * (16 + self.basis.degree));
         const mid = (lo + hi) / 2;
-        const a = self.at(lo);
-        const m = self.at(mid);
-        const b = self.at(hi);
+        const a = self.on(span, lo);
+        const m = self.on(span, mid);
+        const b = self.on(span, hi);
         const middle = vec.normalize(m.tangent) orelse return invalid;
         var turn: f64 = 0;
         for ([_]V{ a.tangent, b.tangent }) |end|
@@ -215,9 +238,9 @@ pub const Curve = struct {
         const sagitta = if (width > 0) vec.length(vec.cross(vec.sub(m.point, a.point), chord)) / width else std.math.inf(f64);
         if (turn <= limit.turn and sagitta + limit.offset * turn * turn / 8 <= limit.sagitta) return;
         if (depth == 16) return error.GeometryTooLarge;
-        try self.bisect(alloc, out, lo, mid, limit, depth + 1);
-        try out.append(alloc, mid);
-        try self.bisect(alloc, out, mid, hi, limit, depth + 1);
+        try self.bisect(alloc, work, out, span, lo, mid, limit, depth + 1);
+        try put(alloc, out, mid, limit);
+        try self.bisect(alloc, work, out, span, mid, hi, limit, depth + 1);
     }
 };
 
@@ -267,8 +290,11 @@ pub const Surface = struct {
         var du: Row = undefined;
         var nv: Row = undefined;
         var dv: Row = undefined;
-        const row = self.u.at(u, &nu, &du);
-        const column = self.v.at(v, &nv, &dv);
+        const spans = [2]usize{ self.u.find(u), self.v.find(v) };
+        self.u.at(spans[0], u, &nu, &du);
+        self.v.at(spans[1], v, &nv, &dv);
+        const row = spans[0] - self.u.degree;
+        const column = spans[1] - self.v.degree;
         const columns = self.v.knots.len - self.v.degree - 1;
         var h: H = @splat(0);
         var hu: H = @splat(0);
@@ -283,28 +309,34 @@ pub const Surface = struct {
         return .{ .point = p, .du = slopeOf(hu, p, h[3]), .dv = slopeOf(hv, p, h[3]) };
     }
 
-    /// Do opposite sides of the net coincide, so the parameter wraps around?
-    pub fn closed(self: Surface) [2]bool {
-        const columns = self.v.knots.len - self.v.degree - 1;
-        const rows = self.net.len / columns;
-        const ends = struct {
-            fn clamped(b: Basis) bool {
-                return b.knots[0] == b.knots[b.degree] and b.knots[b.knots.len - 1] == b.knots[b.knots.len - 1 - b.degree];
-            }
-        };
-        var result = [2]bool{ ends.clamped(self.u), ends.clamped(self.v) };
-        for (0..columns) |j| if (!same(self.net[j], self.net[(rows - 1) * columns + j])) {
-            result[0] = false;
-        };
-        for (0..rows) |i| if (!same(self.net[i * columns], self.net[(i + 1) * columns - 1])) {
-            result[1] = false;
-        };
-        return result;
+    /// Units of work for one evaluation.
+    pub fn cost(self: Surface) u64 {
+        return 32 + 3 * (self.u.degree + 1) * (self.v.degree + 1);
     }
 
-    fn same(a: H, b: H) bool {
-        const p = project(a);
-        return vec.distance(p, project(b)) <= 1e-9 * @max(1, vec.length(p));
+    /// Do opposite sides coincide, so that the parameter wraps around? Compare
+    /// the two side curves themselves: periodic nets need not be clamped, and
+    /// the weights of the sides may differ by a factor.
+    pub fn closed(self: Surface, work: *Work) Error![2]bool {
+        var result: [2]bool = undefined;
+        for (&result, 0..) |*wraps, axis| {
+            const across = if (axis == 0) self.u.domain() else self.v.domain();
+            const along = if (axis == 0) self.v else self.u;
+            // Two rational curves of degree p that agree in 2p + 1 points of a
+            // span agree on all of it.
+            const steps = 2 * along.degree;
+            var spans = along.spans();
+            wraps.* = sides: while (spans.next()) |span| {
+                for (0..steps + 1) |i| {
+                    try work.spend(2 * self.cost());
+                    const t = span[0] + (span[1] - span[0]) * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(steps));
+                    const p = (if (axis == 0) self.at(across[0], t) else self.at(t, across[0])).point;
+                    const q = (if (axis == 0) self.at(across[1], t) else self.at(t, across[1])).point;
+                    if (!(vec.distance(p, q) <= 1e-9 * @max(1, vec.length(p)))) break :sides false;
+                }
+            } else true;
+        }
+        return result;
     }
 };
 
@@ -343,12 +375,69 @@ test "nurbs derivatives match finite differences across interior knots" {
         const dv = vec.scale(vec.sub(surface.at(uv[0], uv[1] + h).point, surface.at(uv[0], uv[1] - h).point), 0.5 / h);
         try testing.expect(vec.distance(s.du, du) < 1e-7 and vec.distance(s.dv, dv) < 1e-7);
     }
-    try testing.expectEqual([2]bool{ false, false }, surface.closed());
+    var work: Work = .{};
+    try testing.expectEqual([2]bool{ false, false }, try surface.closed(&work));
 }
 
 test "nurbs rejects malformed knot vectors" {
     try testing.expectError(invalid, Basis.init(1, &.{ 0, 1, 0, 1 }));
     try testing.expectError(invalid, Basis.init(1, &.{ 0, 0, 0, 0 }));
     try testing.expectError(invalid, Basis.init(2, &.{ 0, 0, 0, 1, 1 }));
+    // An interior knot may break the tangent but not the curve.
+    _ = try Basis.init(2, &.{ 0, 0, 0, 1, 1, 2, 2, 2 });
+    try testing.expectError(invalid, Basis.init(2, &.{ 0, 0, 0, 1, 1, 1, 2, 2, 2 }));
+    try testing.expectError(invalid, Basis.init(1, &.{ 0, 0, 1, 1, 2, 2 }));
+    try testing.expectError(invalid, Basis.init(1, &.{ 0, 0, 0, 1, 1 }));
+    try testing.expectError(invalid, Basis.init(1, &.{ 0, 0, 1, 1, 1 }));
     try testing.expectError(error.UnsupportedEntity, Basis.init(16, &.{ 0, 1 }));
+}
+
+test "a corner at a knot belongs to the two spans that meet there" {
+    const curve = Curve{
+        .basis = try Basis.init(1, &.{ 0, 0, 1, 2, 2 }),
+        .net = &.{ .{ 0, 0, 0, 1 }, .{ 1, 0, 0, 1 }, .{ 1, 1, 0, 1 } },
+    };
+    try testing.expectEqual(V{ 1, 0, 0 }, curve.on(curve.basis.find(0.5), 1).tangent);
+    try testing.expectEqual(V{ 0, 1, 0 }, curve.at(1).tangent);
+    var work: Work = .{};
+    var parameters: std.ArrayListUnmanaged(f64) = .empty;
+    var spans = curve.basis.spans();
+    while (spans.next()) |span| try curve.divide(testing.allocator, &work, &parameters, span[0], span[1], .{ .turn = 0.1, .sagitta = 1e-3, .count = 0 });
+    try testing.expectEqual(0, parameters.items.len);
+}
+
+test "a division respects its count" {
+    const curve = Curve{ .basis = try Basis.init(2, &.{ 0, 0, 0, 1, 1, 1 }), .net = &.{ .{ 0, 0, 0, 1 }, .{ 1, 0, 0, 1 }, .{ 1, 1, 0, 1 } } };
+    var work: Work = .{};
+    var parameters: std.ArrayListUnmanaged(f64) = .empty;
+    defer parameters.deinit(testing.allocator);
+    try testing.expectError(error.GeometryTooLarge, curve.divide(testing.allocator, &work, &parameters, 0, 1, .{ .turn = 0.01, .sagitta = 1, .count = 20 }));
+    try testing.expectEqual(20, parameters.items.len);
+}
+
+test "opposite sides close an unclamped periodic net and proportional weights" {
+    var work: Work = .{};
+    // A uniform quadratic net whose first two rows repeat at its end.
+    const ring = [_][2]f64{ .{ 1, 0 }, .{ 0, 1 }, .{ -1, 0 }, .{ 0, -1 }, .{ 1, 0 }, .{ 0, 1 } };
+    var net: [12]H = undefined;
+    for (ring, 0..) |p, i| for (0..2) |j| {
+        net[2 * i + j] = .{ p[0], p[1], @floatFromInt(j), 1 };
+    };
+    const line = try Basis.init(1, &.{ 0, 0, 1, 1 });
+    const periodic = Surface{ .u = try Basis.init(2, &.{ 0, 1, 2, 3, 4, 5, 6, 7, 8 }), .v = line, .net = &net };
+    try testing.expectEqual([2]bool{ true, false }, try periodic.closed(&work));
+    net[11][2] += 0.1;
+    try testing.expectEqual([2]bool{ false, false }, try periodic.closed(&work));
+    // The last row repeats the first with three times its weights. The same
+    // points with other weights give a different curve only if it bends.
+    const clamped = try Basis.init(2, &.{ 0, 0, 0, 1, 1, 1 });
+    var sides = [9]H{
+        .{ 0, 0, 0, 1 },              .{ 1, 1, 0, 1 },              .{ 2, 0, 0, 1 },
+        .{ 0, 0, 2, 1 },              .{ 1, 1, 2, 1 },              .{ 2, 0, 2, 1 },
+        homogeneous(.{ 0, 0, 0 }, 3), homogeneous(.{ 1, 1, 0 }, 3), homogeneous(.{ 2, 0, 0 }, 3),
+    };
+    const rational = Surface{ .u = clamped, .v = clamped, .net = &sides };
+    try testing.expectEqual([2]bool{ true, false }, try rational.closed(&work));
+    sides[7] = homogeneous(.{ 1, 1, 0 }, 5);
+    try testing.expectEqual([2]bool{ false, false }, try rational.closed(&work));
 }

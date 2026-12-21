@@ -12,6 +12,7 @@ const Quality = @import("curve_quality.zig").Resolved;
 const A = std.mem.Allocator;
 const V = vec.Vec3;
 const Error = mapping.Error;
+const Work = @import("work.zig").Work;
 const invalid = error.MalformedGeometry;
 
 const Plane = struct {
@@ -76,7 +77,7 @@ fn radiusOf(e: Entity) Error!f64 {
     return radius;
 }
 
-pub noinline fn recover(file: *const File, alloc: A, item: Entity, transform: mapping.Mat4, quality: ?Quality) Error!tax.Faceted {
+pub noinline fn recover(file: *const File, alloc: A, item: Entity, transform: mapping.Mat4, quality: ?Quality, work: *Work) Error!tax.Faceted {
     const shell = file.refAt(item, 0) orelse return invalid;
     if (!shell.isType("IFCCLOSEDSHELL")) return invalid;
     const faces = shell.listAt(0) orelse return invalid;
@@ -147,14 +148,14 @@ pub noinline fn recover(file: *const File, alloc: A, item: Entity, transform: ma
     }
     if (count != paired.len or collapsed != 2 or side_count != sides.len) return invalid;
     for (&paired) |slot| if (!slot.used) return invalid;
-    return loft(file, alloc, base orelse return invalid, top orelse return invalid, &sides, transform, quality);
+    return loft(file, alloc, base orelse return invalid, top orelse return invalid, &sides, transform, quality, work);
 }
 
-fn loft(file: *const File, alloc: A, base: Cap, top: Cap, sides: *const [7]Side, transform: mapping.Mat4, quality: ?Quality) Error!tax.Faceted {
+fn loft(file: *const File, alloc: A, base: Cap, top: Cap, sides: *const [7]Side, transform: mapping.Mat4, quality: ?Quality, work: *Work) Error!tax.Faceted {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
-    var ctx = brep.Context{ .file = file, .alloc = a, .quality = quality };
+    var ctx = brep.Context{ .file = file, .alloc = a, .work = work, .quality = quality };
     const axis = vec.scale(base.plane.normal, -1);
     const cosine = vec.dot(axis, top.plane.normal);
     if (!(cosine > 0.95)) return invalid;
@@ -238,7 +239,7 @@ fn loft(file: *const File, alloc: A, base: Cap, top: Cap, sides: *const [7]Side,
         if (!(vec.dot(v, incoming) > fillet - tolerance and vec.dot(u, outgoing) < tolerance - fillet and
             vec.dot(vec.cross(u, v), base.plane.normal) > fillet * (fillet - tolerance) and
             (vec.dot(circle.normal, base.plane.normal) > 0) == e.forward)) return invalid;
-        try ctx.sample(e.curve, p, end, e.forward, false);
+        try ctx.sample(e.curve, .init(p), .init(end), e.forward, false);
     }
     if (seen != 0x7f) return invalid;
     const n: u32 = @intCast(ctx.verts.items.len);
@@ -288,8 +289,9 @@ test "rounded wedge with aliased thin-end vertices retains the sloping cap" {
     const item = file.byId(227).?;
     // The original shell has two coincident generators. Only the display
     // retry may use the intersection, never regular solid admission.
-    try std.testing.expectError(invalid, brep.collect(&file, a, item, .identity(), null));
-    const solid = try recover(&file, a, item, .identity(), .{ .chord_error = 0.0001, .max_angle = 0.1, .max_segments = 4096 });
+    var work: Work = .{};
+    try std.testing.expectError(invalid, brep.collect(&file, a, item, .identity(), null, &work));
+    const solid = try recover(&file, a, item, .identity(), .{ .chord_error = 0.0001, .max_angle = 0.1, .max_segments = 4096 }, &work);
     defer a.free(solid.verts);
     defer a.free(solid.tris);
     var volume: f64 = 0;
@@ -297,5 +299,5 @@ test "rounded wedge with aliased thin-end vertices retains the sloping cap" {
     // The mean depth is 0.65, with one unit of radius at all four corners.
     try std.testing.expectApproxEqAbs(@as(f64, (14 * 12 - 4 + std.math.pi) * 0.65), volume, 0.001);
     try std.testing.expectEqual(2 * solid.verts.len - 4, solid.tris.len);
-    for ([_]u64{ 229, 231 }) |id| try std.testing.expectError(invalid, recover(&file, a, file.byId(id).?, .identity(), null));
+    for ([_]u64{ 229, 231 }) |id| try std.testing.expectError(invalid, recover(&file, a, file.byId(id).?, .identity(), null, &work));
 }
