@@ -294,7 +294,35 @@ test "indexed segments of a mapped void boundary continue one another" {
         "IFCLINEINDEX((1,2,3,4)),IFCLINEINDEX((4)),IFCLINEINDEX((4,1))",
         "IFCARCINDEX((1,2,3,4)),IFCLINEINDEX((4,1))",
         "IFCARCINDEX((1,2)),IFCLINEINDEX((2,3,4,1))",
+        // Only the two segment types of the schema say how to read indices.
+        "IFCBOGUSINDEX((1,2,3,4,1))",
+        "IFCLINEINDEX((1,2)),IFCBOGUSINDEX((2,3,4,1))",
+        "(1,2,3,4,1)",
+        "IFCLINEINDEX((1,2,3,4,1),(1,2))",
+        "IFCLINEINDEX(1)",
     }) |segments| try expectRenderRejected(comptime voidedSlab(.{ .curve = "#24=IFCINDEXEDPOLYCURVE(#23,(" ++ segments ++ "),.F.);" }), .{ .detail = .invalid_index, .sub_id = 24 });
+}
+
+test "present indexed segments are a list" {
+    // Only `$` means a polyline through every point.
+    inline for (.{ "IFCLINEINDEX((1,2))", "*", "1", "()" }) |segments|
+        try expectRenderRejected(comptime voidedSlab(.{ .curve = "#24=IFCINDEXEDPOLYCURVE(#23," ++ segments ++ ",$);" }), .{ .detail = .invalid_index, .sub_id = 24 });
+}
+
+test "merging indexed points does not hide an open boundary" {
+    // The last point lies within 1e-10 of the one before it, and that one
+    // within the declared 1e-12 of the first. The authored gap is 9e-11.
+    const hole = "(2.,2.),(8.,2.),(8.,8.),(2.,8.),(2.,2.0000000000005),(2.,2.00000000009)";
+    inline for (.{ "IFCLINEINDEX((1,2,3,4,5,6))", "IFCLINEINDEX((1,2,3,4,5)),IFCLINEINDEX((5,6))" }) |segments| {
+        const indexed = "=IFCINDEXEDPOLYCURVE(#23,(" ++ segments ++ "),.F.);";
+        inline for (.{ "#24" ++ indexed, "#27" ++ indexed ++ "\n#26=IFCCOMPOSITECURVESEGMENT(.CONTINUOUS.,.F.,#27);\n#24=IFCCOMPOSITECURVE((#26),.F.);" }) |curve| {
+            const source = comptime voidedSlab(.{ .hole = hole, .curve = curve });
+            const precise = try std.mem.replaceOwned(u8, a, source, "'Model',3,0.01,", "'Model',3,1.E-12,");
+            defer a.free(precise);
+            try expectRenderRejected(precise, .{ .detail = .invalid_composite_closure, .sub_id = 24 });
+            try expectAccepted(source, (60000.0 - 36.0) * 100, 1e-5);
+        }
+    }
 }
 
 test "a mapped void boundary closes within the declared precision" {
@@ -727,4 +755,36 @@ test "a holed prism is proved across its rings" {
     var i: usize = 0;
     while (i < mesh.tris.len) : (i += 3) std.mem.swap(u32, &mesh.tris[i], &mesh.tris[i + 1]);
     try std.testing.expect(!try slab.boundsStoredPrism(a, mesh.verts, mesh.tris));
+}
+
+fn walkAndFree(allocator: std.mem.Allocator, file: *parser.IfcFile, analytic: bool) !void {
+    const geom = @import("geom.zig");
+    var context = try @import("preparation_context.zig").PreparationContext.init(allocator, file);
+    defer context.deinit();
+    const groups = (try geom.walkElementGrouped(&context, file, allocator, file.byId(92).?, .{}, analytic)) orelse return error.TestUnexpectedResult;
+    defer {
+        for (groups) |*group| {
+            group.mesh.deinit();
+            if (group.analytic_extrude) |extrude| allocator.free(extrude.edges);
+        }
+        allocator.free(groups);
+    }
+    try std.testing.expectEqual(1, groups.len);
+    try std.testing.expect(groups[0].mesh.oblique);
+}
+
+test "proving an oblique sweep again leaks nothing when memory runs out" {
+    inline for (.{ "IFCARBITRARYPROFILEDEFWITHVOIDS(.AREA.,$,#21,(#22))", "IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#21)" }) |profile| {
+        var file = try parser.parseBytes(a, comptime model(metres, "0.01", "1.,0.,0.", "#40", "#20=" ++ profile ++ ";\n" ++
+            \\#50=IFCCARTESIANPOINTLIST2D(((0.,0.),(4.,0.),(4.,4.),(0.,4.),(0.,0.)));
+            \\#51=IFCCARTESIANPOINTLIST2D(((1.,1.),(3.,1.),(3.,3.),(1.,3.),(1.,1.)));
+            \\#21=IFCINDEXEDPOLYCURVE(#50,$,$);
+            \\#22=IFCINDEXEDPOLYCURVE(#51,$,$);
+            \\#34=IFCDIRECTION((2.,0.,1.));
+            \\#40=IFCEXTRUDEDAREASOLID(#20,#2,#34,2.2360679775);
+        ), "oblique.ifc");
+        defer file.deinit();
+        for ([_]bool{ false, true }) |analytic|
+            try @import("../testing/allocation_failures.zig").checkAllAllocationFailures(a, walkAndFree, .{ &file, analytic });
+    }
 }

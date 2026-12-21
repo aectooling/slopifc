@@ -5422,7 +5422,14 @@ fn walkElementGroupedCore(
                 }
                 const structurally_valid = valid: {
                     mesh.validateForExport() catch break :valid false;
-                    if (mesh.oblique and !try @import("slab_source.zig").boundsStoredPrism(alloc, mesh.verts, mesh.tris)) break :valid false;
+                    if (mesh.oblique) {
+                        const sound = @import("slab_source.zig").boundsStoredPrism(alloc, mesh.verts, mesh.tris) catch |err| {
+                            mesh.deinit();
+                            if (analytic_slot) |ae| mesh_alloc.free(ae.edges);
+                            return err;
+                        };
+                        if (!sound) break :valid false;
+                    }
                     for (mesh.norms) |component| if (!std.math.isFinite(component)) break :valid false;
                     break :valid true;
                 };

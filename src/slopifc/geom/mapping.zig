@@ -676,7 +676,15 @@ fn indexedPolyCurvePoints2D(file: *const IfcFile, alloc: std.mem.Allocator, ipc:
     }
 
     if (ipc.listAt(1)) |segs| {
-        if (boundary) |b| if (!consecutiveSegments(segs)) b.reject(.invalid_index, ipc.id);
+        const start = out.items.len;
+        const ends = consecutiveSegments(segs);
+        // The points below merge or are sampled. A boundary is judged by the
+        // authored points at its ends.
+        defer if (boundary != null and ends != null and out.items.len > start) {
+            if (indexedPoint(pool.items, ends.?[0])) |p| out.items[start] = p;
+            if (indexedPoint(pool.items, ends.?[1])) |p| out.items[out.items.len - 1] = p;
+        };
+        if (boundary) |b| if (ends == null) b.reject(.invalid_index, ipc.id);
         for (segs) |seg| {
             const seg_info = indexedPolyCurveSegment(seg) orelse {
                 diagnostics.noteDetail(issues, .dropped_profile, .unsupported_curve, ipc.id);
@@ -691,6 +699,7 @@ fn indexedPolyCurvePoints2D(file: *const IfcFile, alloc: std.mem.Allocator, ipc:
             }
         }
     } else {
+        if (boundary) |b| if (ipc.valueAt(1)) |value| if (value != .omitted) b.reject(.invalid_index, ipc.id);
         // No segments -> polyline through every point in pool order.
         for (pool.items) |p| try out.append(alloc, p);
     }
@@ -722,18 +731,28 @@ fn indexedPolyCurveSegment(seg: entity_mod.Argument) ?IndexedPolyCurveSegment {
 
 /// IfcIndexedPolyCurve.Consecutive, with the sizes its segment types state: a
 /// line has two or more indices, an arc has three, and each segment starts at
-/// the index where the one before it ended.
-fn consecutiveSegments(segs: []const entity_mod.Argument) bool {
-    var end: ?usize = null;
-    for (segs) |seg| {
-        const segment = indexedPolyCurveSegment(seg) orelse return false;
-        const idxs = segment.idxs;
-        if (idxs.len < 2 or (segment.kind == .arc and idxs.len != 3)) return false;
-        const start = positiveStepIndex(idxs[0]) orelse return false;
-        if (end) |previous| if (start != previous) return false;
-        end = positiveStepIndex(idxs[idxs.len - 1]) orelse return false;
+/// the index where the one before it ended. Returns the first and last index,
+/// or null when the segments break these rules.
+fn consecutiveSegments(segs: []const entity_mod.Argument) ?[2]entity_mod.Argument {
+    if (segs.len == 0) return null;
+    var ends: [2]entity_mod.Argument = undefined;
+    for (segs, 0..) |seg, i| {
+        const wrapper = switch (seg.value) {
+            .typed_wrapper => |w| w,
+            else => return null,
+        };
+        if (wrapper.inner.len != 1) return null;
+        const idxs = wrapper.inner[0].value.asList() orelse return null;
+        if (std.ascii.eqlIgnoreCase(wrapper.name, "IFCLINEINDEX")) {
+            if (idxs.len < 2) return null;
+        } else if (!std.ascii.eqlIgnoreCase(wrapper.name, "IFCARCINDEX") or idxs.len != 3) return null;
+        for (idxs) |index| if (positiveStepIndex(index) == null) return null;
+        if (i == 0) {
+            ends[0] = idxs[0];
+        } else if (positiveStepIndex(idxs[0]).? != positiveStepIndex(ends[1]).?) return null;
+        ends[1] = idxs[idxs.len - 1];
     }
-    return end != null;
+    return ends;
 }
 
 fn indexedPoint(pool: []const V2, idx_arg: entity_mod.Argument) ?V2 {

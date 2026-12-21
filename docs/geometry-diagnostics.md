@@ -350,9 +350,9 @@ Render preparation checks a mapped extrusion with voids before it chooses how to
 read it, so the choice cannot decide validity. The profile type must be `.AREA.`
 (`invalid_attribute`, profile ID) and the depth positive (`invalid_dimension`).
 The points and arcs of each boundary, also inside a composite curve, must be
-two-dimensional (`invalid_point`), and each indexed segment must start at the
-index where the one before it ended (`invalid_index`). Both name the curve that
-holds the error. Each boundary must close, and its composite segments must meet,
+two-dimensional (`invalid_point`). Indexed segments must be a list of
+`IfcLineIndex` and `IfcArcIndex` values, each starting at the index where the one
+before it ended (`invalid_index`). Both name the curve that holds the error. Each boundary must close, and its composite segments must meet,
 within the declared precision or 1e-7 model units, whichever is smaller
 (`invalid_composite_closure`, boundary ID). Direct extrusions and OBJ/STEP keep
 closing such a gap with a straight line.
