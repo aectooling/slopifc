@@ -104,7 +104,7 @@ attributes and does not guess them from a similar release.
 | `by_guid(guid)` | returns `None` |
 | `entity.Name` and other named attributes | known only for some common types; the rest raise `AttributeError` and list positional names such as `_0` |
 | `validate()` | reports the unsupported schema in the `bind` phase |
-| `prepare_geometry()`, `iter_geometry()` | raise `ValueError` |
+| `prepare_geometry()`, `iter_geometry()` (require NumPy) | raise `ValueError` |
 | `query_semantics()`, `query_analytic()` | raise `RuntimeError` |
 | `open_for_edit()`, `open_for_edit_bytes()` | raise `IfcEditError` |
 
@@ -204,6 +204,10 @@ the owned-holder operation.
 Validation and georeferencing error text is copied into a caller-owned
 1024-byte buffer during the native call, so a reentrant Python signal handler
 cannot replace the error before the binding reads it.
+
+`slopifc_file_query_type_ids` returns the match count, or `UINT64_MAX` when a
+subtype query meets a schema without generated tables. That result writes no IDs
+and sets `slopifc_last_error()`.
 
 `slopifc_entity_query_value` accepts a path of unsigned 64-bit indices. The
 first index selects an entity attribute and each later index selects a list or

@@ -97,12 +97,18 @@ def test_unsupported_schema_rejects_subtype_queries_and_reads_exact_types(schema
         assert list(model.fast_by_type_ids("IfcWall", include_subtypes=False)) == [wall.id] == [20]
         assert wall[2] == "Wall"
         assert wall.is_a("IfcWall") and not wall.is_a("IfcProduct")
-        with pytest.raises(ValueError, match="unsupported IFC schema"):
+    with pytest.raises(slopifc.IfcEditError):
+        slopifc.open_for_edit_bytes(data)
+
+
+def test_unsupported_schema_rejects_geometry():
+    pytest.importorskip("numpy")
+    data = WALL.read_bytes().replace(b"FILE_SCHEMA(('IFC4'))", b"FILE_SCHEMA(('IFC4X2'))")
+    with slopifc.open_bytes(data) as model:
+        with pytest.raises(ValueError, match="unsupported IFC schema 'IFC4X2'"):
             model.prepare_geometry(slopifc.GeometryOptions(entity_types=["IfcWall"]))
         with pytest.raises(ValueError, match="UnsupportedSchema"):
             model.prepare_geometry()
-    with pytest.raises(slopifc.IfcEditError):
-        slopifc.open_for_edit_bytes(data)
 
 
 def test_prepares_geometry_with_the_opening_cut():

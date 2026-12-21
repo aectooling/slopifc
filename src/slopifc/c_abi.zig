@@ -471,7 +471,13 @@ pub fn typeMatches(schema: ?Schema, instance_name: []const u8, query_name: []con
 fn subtypeSchema(f: *const IfcFile) error{UnsupportedSchema}!Schema {
     const name = f.header.schemaName() orelse "";
     return Schema.forName(name) orelse {
-        setLastError("unsupported IFC schema \"{s}\": subtype queries need a supported schema; query exact types instead", .{name});
+        // The authored name is unbounded. Shorten it on a UTF-8 boundary so the
+        // message always fits the last-error buffer.
+        var end = @min(name.len, 64);
+        while (end > 0 and end < name.len and name[end] & 0xC0 == 0x80) end -= 1;
+        setLastError("unsupported IFC schema \"{s}{s}\": subtype queries need a supported schema; query exact types instead", .{
+            name[0..end], if (end < name.len) "..." else "",
+        });
         return error.UnsupportedSchema;
     };
 }
@@ -987,6 +993,20 @@ test "c_abi: subtype queries fail on a schema without tables and exact queries w
     try std.testing.expectEqual(@as(u64, 0), slopifc_file_query_type_ids(f, "IfcProduct", false, null, 0));
     try std.testing.expect(slopifc_entity_is_a(f, 2, "IfcWallStandardCase"));
     try std.testing.expect(!slopifc_entity_is_a(f, 2, "IfcWall"));
+}
+
+test "c_abi: an oversized schema name keeps the subtype query message" {
+    const repeat = @import("testing/repeat.zig").repeat;
+    // Byte 64 falls inside the first two-byte character.
+    const long = repeat("X", 63) ++ repeat("\u{e9}", 500);
+    const src = "ISO-10303-21;HEADER;FILE_SCHEMA(('" ++ long ++ "'));ENDSEC;DATA;#5=IFCWALL('w',$,$,$,$,$,$,$,$);ENDSEC;END-ISO-10303-21;";
+    const f = slopifc_open_bytes(src.ptr, src.len) orelse return error.AbiOpenFailed;
+    defer slopifc_close(f);
+    try std.testing.expectEqual(std.math.maxInt(u64), slopifc_file_query_type_ids(f, "IfcWall", true, null, 0));
+    try std.testing.expectEqualStrings(
+        "unsupported IFC schema \"" ++ repeat("X", 63) ++ "...\": subtype queries need a supported schema; query exact types instead",
+        std.mem.span(slopifc_last_error()),
+    );
 }
 
 // Native geometry owns every output buffer independently of the input file.
