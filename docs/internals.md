@@ -67,33 +67,22 @@ Things that work today, and things that don't, listed by feature area.
   a part entirely. A disjoint opening declared directly on the part still
   warrants a diagnostic. Compatible full-depth openings
   are subtracted as profile holes, including when the host profile already has
-  voids. Unsupported additional cuts on an already-voided profile retain its
-  existing hole-aware mesh in best-effort and unreported preparation, marked
-  incomplete with `opening_fallback`; strict preparation rejects that result.
+  voids. All other openings of a host are cut together, as described under
+  [boolean evaluation](#boolean-evaluation). Any closed solid can be a host, a
+  cutter or a boolean operand, `IfcFacetedBrep` and supported
+  `IfcAdvancedBrep` included.
+  An opening that cannot be cut is reported as `opening_fallback` while the
+  others still apply; strict preparation rejects that result.
   In best-effort and unreported render preparation, a product whose geometry
   fails a final precision check or its own work limit is excluded; strict
   preparation rejects it.
-  Closed `IfcFacetedBrep` and supported `IfcAdvancedBrep` opening bodies
-  can cut a host in its local frame.
-  Orthogonal cutters can share a grid of face coordinates, including for
-  stepped openings. Other supported shells use bounded polyhedral subtraction.
-  Invalid shells and unsupported `IfcAdvancedBrep` openings can leave the
-  product incomplete. Check the geometry report for `opening_fallback`.
-  Extruded Boolean cutters support simple planar
-  convex and concave profiles. Concave cutters are partitioned into convex
-  prisms and subtracted in sequence; plain half-spaces use mesh-plane clipping.
-  When adjacent polygonal cuts tile the end of a rectangular extrusion,
-  preparation can build the shared end surface directly. Other polygonal
-  half-spaces use closed-solid evaluation or split the mesh at the plane
-  and subtract the swept boundary on the cut side. Composite boundaries
-  accept trimmed lines and conic arcs. On clipped I-sections, the curve
+  Composite boundaries of polygonal half-spaces accept trimmed lines and conic
+  arcs. On clipped I-sections, the curve
   quality controls the sampling of web fillets. Unsupported flange slopes
   can yield an approximate section with an `unsupported_profile` diagnostic.
   Unsupported or invalid Boolean operations report failure rather than restoring
   an uncut operand. Best-effort diagnostics retain other supported items and
-  identify incomplete products. Clipped meshes can contain touching closed
-  fragments and internal faces; they are not necessarily a welded manifold
-  boundary suitable for solid Brep conversion.
+  identify incomplete products.
 - **Geometry precision checks** on supported paths bound conversion of the
   interpreted f64 mesh and its stored placements to serialized f32 geometry
   against the selected IFC context precision. For OBJ, STEP and DXF, only
@@ -207,6 +196,36 @@ a particular target emits; an explicit WASM SIMD experiment remains separate.
   product outcomes and fallbacks, with bounded detail records. Nested losses
   are attributed to their owning leaf rather than individual faces or vertices;
   diagnostics do not prove full IFC semantic or manifold correctness.
+
+## Boolean evaluation
+
+`geom/poly_csg.zig` reads boolean trees and openings, and
+`geom/planar_boolean.zig` evaluates them on closed polyhedra in f64:
+
+1. A tree is walked with an explicit stack. Chains of unions and differences
+   collect in one list of solids to add and one to cut, however deep they nest.
+   Half-spaces become prisms that reach past the solid they trim.
+2. All solids of an evaluation enter one planar arrangement. Vertices within
+   the tolerance are welded, and faces in the same plane share that plane.
+   Intersecting faces split each other until no segment crosses another.
+3. The segments divide each plane into regions. Winding numbers on both sides
+   of a region decide whether it bounds the result.
+4. The regions that do are joined into whole faces, and each face is
+   triangulated once. Triangle counts therefore follow the shape of the
+   result, not the number of cuts.
+
+The tolerance is 6e-7 of the largest coordinate, about five steps of the f32
+mesh. If the segments cannot be separated consistently, the evaluation repeats
+with 8 and 64 times that tolerance and then fails. A result is published only
+if its faces close.
+
+Operands must be closed. A solid with gaps wider than the tolerance, or with
+parts that overlap each other or are inside out, is refused as
+`unsupported_operand` or `unsupported_opening`. A tree may visit 65,536
+nodes, and an item may use 64 MiB of scratch and 400 million steps; a host with
+1,000 separate openings stays within that. Beyond it the item reports
+`depth_limit` or `resource_limit`. [Opening performance](opening-performance.md)
+records timings.
 
 ## Performance evidence
 

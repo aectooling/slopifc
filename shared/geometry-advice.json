@@ -474,6 +474,10 @@
       "happened": "CSG failed after supported parsing; input topology and engine failure are not distinguishable here.",
       "check": "Check for coplanar or coincident faces between the host and cutter. Adjust the cutter to pass fully through the host and export again."
     },
+    "boolean_failed:resource_limit": {
+      "happened": "An engine work, size or scratch/output budget was reached.",
+      "check": "Simplify the solid cuts or export a boundary representation."
+    },
     "dropped_topology:unspecified": {
       "happened": "Some faces or boundary loops were omitted.",
       "check": "Check for degenerate faces, missing points or loops with too few points, often from imported mesh, SketchUp or CAD families. Clean the imported geometry or rebuild it as a native extrusion."

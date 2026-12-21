@@ -422,9 +422,10 @@ actually falls back, so diagnostics do not change retry or strict decisions.
 | `boolean_cycle` | `unspecified` | model | No more precise cause was observable at this site. | Inspect the referenced element and dependency chain; the engine could not localize the model defect further. |
 | `boolean_cycle` | `cycle` | model | A placement, mapped-representation or Boolean dependency repeats on its active path. | Break cyclic placement/type/mapping/Boolean dependencies and re-export. |
 | `boolean_depth` | `unspecified` | engine | No more precise cause was observable at this site. | — |
-| `boolean_depth` | `depth_limit` | engine | A structural mapping/Boolean nesting guard was reached. | — |
+| `boolean_depth` | `depth_limit` | engine | A structural mapping guard or the node limit of a Boolean tree was reached. | — |
 | `boolean_failed` | `unspecified` | unknown | No more precise cause was observable at this site. | — |
 | `boolean_failed` | `boolean_operation_failed` | unknown | CSG failed after supported parsing; input topology and engine failure are not distinguishable here. | — |
+| `boolean_failed` | `resource_limit` | engine | An engine work, size or scratch/output budget was reached. | — |
 | `dropped_topology` | `unspecified` | unknown | No more precise cause was observable at this site. | — |
 | `dropped_topology` | `too_few_points` | model | A loop/ring has too few usable points to form its geometry. | Repair the face/profile loop so it contains at least three distinct valid points. |
 | `dropped_topology` | `triangulation_failed` | engine | The bounded triangulator could not complete; the inspected configuration was planar, with simple rings and valid, disjoint contained holes. | — |

@@ -64,7 +64,7 @@ There are no managed callbacks during geometry preparation.
 Geometry failures return `SLOPIFC_GEOMETRY_ERROR` (`8`) and preserve the specific
 reason in the last-error text. With diagnostics off (the plain prepare calls) or
 best effort, failures that belong to one product do not fail the call: an
-unsupported or malformed Boolean, a cycle or the 64-level Boolean nesting limit
+unsupported or malformed Boolean, a cycle or the 65,536-node Boolean limit
 skips that item, and a failed final precision check, a per-item work or size
 limit, or a curve segment cap excludes that product. The call then succeeds
 without it, and a best-effort report records the reason. Whole-result geometry

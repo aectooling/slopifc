@@ -475,6 +475,7 @@ fn tessellateCompatibleHostVoidsMeasured(
     const direct_count = try void_graph_mod.openingsForHostIndexed(alloc, openings_index, host.id, &openings);
     if (openings.items.len == 0) return null;
 
+    var observed: diagnostics.Issues = .{};
     var holes: std.ArrayListUnmanaged([]const taxonomy_mod.Point3) = .empty;
     defer {
         for (holes.items[@min(existing_holes.len, holes.items.len)..]) |hole| alloc.free(hole);
@@ -482,23 +483,18 @@ fn tessellateCompatibleHostVoidsMeasured(
     }
     try holes.appendSlice(alloc, existing_holes);
     for (openings.items, 0..) |opening, i| {
-        if (openingComponents(file, opening) != null or openingBrep(file, opening) != null) return null;
-        const node = mapping_mod.mapProductExtrudeWithQuality(file, alloc, opening, issues, quality) catch |err| {
+        const sweep = (mapping_mod.mapOpeningExtrude(file, alloc, opening, &observed, quality) catch |err| {
             try errors.propagateResource(err);
             return null;
-        };
-        const n = node orelse return null;
-        if (n != .extrude) return null;
-        const opening_ex = try transformExtrude(alloc, n.extrude, world_to_host);
+        }) orelse return null;
+        const opening_ex = try transformExtrude(alloc, sweep, world_to_host);
         defer alloc.free(opening_ex.base_loop);
-        // An assembly opening can belong entirely to another part. Skip it
-        // before testing sweep compatibility or adding an outlying hole.
-        // For direct relationships retain the evidence for fallback reports.
-        if (i >= direct_count) {
-            if (extrudeBoundsDisjoint(host_ex, opening_ex, tolerance)) continue;
-        } else if (issues) |observed| if (observed.opening_no_intersection_id == 0 and extrudeBoundsDisjoint(host_ex, opening_ex, tolerance)) {
-            observed.opening_no_intersection_id = opening.id;
-        };
+        // An assembly opening can belong entirely to another part. The general
+        // path reports one that is declared on this part and misses it.
+        if (extrudeBoundsDisjoint(host_ex, opening_ex, tolerance)) {
+            if (i >= direct_count) continue;
+            return null;
+        }
         if (opening_ex.base_loop.len < 3) return null;
 
         const opening_axis = vec.normalize(opening_ex.dir) orelse return null;
@@ -542,7 +538,7 @@ fn tessellateCompatibleHostVoidsMeasured(
         };
     }
 
-    return pure_mesh_mod.tessellateExtrudeWithHolesMeasured(
+    const mesh = (pure_mesh_mod.tessellateExtrudeWithHolesMeasured(
         mesh_alloc,
         alloc,
         host_ex.base_loop,
@@ -553,7 +549,10 @@ fn tessellateCompatibleHostVoidsMeasured(
     ) catch |err| fallback: {
         try errors.propagateResource(err);
         break :fallback null;
-    };
+    }) orelse return null;
+    // Only the route that succeeds reports what it saw of the openings.
+    if (issues) |seen| seen.merge(observed);
+    return mesh;
 }
 
 fn extrudeBoundsDisjoint(a: taxonomy_mod.Extrude, b: taxonomy_mod.Extrude, tolerance: f64) bool {
@@ -577,499 +576,23 @@ fn extrudeBoundsDisjoint(a: taxonomy_mod.Extrude, b: taxonomy_mod.Extrude, toler
     return false;
 }
 
-const OpeningSubtraction = struct {
-    cut_any: bool = false,
-    incomplete: bool = false,
-};
-
 const firstOpeningId = void_graph_mod.firstOpeningId;
 
-/// Probe without publishing diagnostics. Rejected layouts are mapped by the
-/// ordinary subtractor, which owns all fallback and error reporting.
-fn tryThroughBoxes(source: ?taxonomy_mod.Extrude, file: *const IfcFile, alloc: std.mem.Allocator, mesh: Mesh, openings: []const EntityInstance, world_to_host: mapping_mod.Mat4, mesh_alloc: std.mem.Allocator, quality: ?curve_quality.Resolved) error{ OutOfMemory, GeometryTooLarge }!?Mesh {
-    if (openings.len == 0 or openings.len > 16) return null;
-    var boxes = pure_mesh_mod.ThroughBoxes.init(mesh) orelse pure_mesh_mod.ThroughBoxes.oriented(source orelse return null) orelse return null;
-    var probe: diagnostics.Issues = .{};
-    for (openings) |opening| {
-        const node = (mapping_mod.mapProductExtrudeWithQuality(file, alloc, opening, &probe, quality) catch |err| {
-            try errors.propagateResource(err);
-            return null;
-        }) orelse return null;
-        if (node != .extrude) return null;
-        const ex = try transformExtrude(alloc, node.extrude, world_to_host);
-        defer alloc.free(ex.base_loop);
-        if (probe.bits != 0 or !boxes.add(ex)) return null;
-    }
-    return boxes.finish(mesh_alloc, alloc) catch |err| {
-        try errors.propagateResource(err);
-        return null;
-    };
-}
-
-// Opposed prisms sharing a base form one cutter. Removing the common
-// internal face avoids leaving slivers at the join during successive cuts.
-fn joinOpposed(alloc: std.mem.Allocator, a: taxonomy_mod.Extrude, b: taxonomy_mod.Extrude) !?taxonomy_mod.Extrude {
-    if (a.base_loop.len != 4 or b.base_loop.len != 4 or !(a.depth > 0 and b.depth > 0)) return null;
-    const dir = vec.normalize(a.dir) orelse return null;
-    if (vec.length(vec.add(dir, vec.normalize(b.dir) orelse return null)) > 1e-12) return null;
-    for (0..4) |start| {
-        for ([_]usize{ 1, 3 }) |step| {
-            for (a.base_loop, 0..) |p, i| {
-                if (!(vec.length(vec.sub(p, b.base_loop[(start + i * step) % 4])) <= 1e-8)) break;
-            } else {
-                const loop = try alloc.dupe(taxonomy_mod.Point3, a.base_loop);
-                for (loop) |*p| p.* = vec.sub(p.*, vec.scale(dir, b.depth));
-                return .{ .base_loop = loop, .dir = dir, .depth = a.depth + b.depth };
-            }
-        }
-    }
-    return null;
-}
-
-// Resolve direct Body items without counting an auxiliary Box as a cutter.
-fn openingBody(file: *const IfcFile, opening: EntityInstance) ?[]const entity_mod.Argument {
-    const pds = file.refAt(opening, 6) orelse return null;
-    const reps = pds.listAt(2) orelse return null;
-    var body: ?[]const entity_mod.Argument = null;
-    for (reps) |ref| {
-        const rep = file.byId(ref.value.asRef() orelse return null) orelse return null;
-        if (!std.ascii.eqlIgnoreCase(rep.stringAt(1) orelse continue, "Body")) continue;
-        if (body != null or !rep.isType("IFCSHAPEREPRESENTATION")) return null;
-        body = rep.listAt(3) orelse return null;
-    }
-    return body;
-}
-
-fn openingBrep(file: *const IfcFile, opening: EntityInstance) ?EntityInstance {
-    const members = openingBody(file, opening) orelse return null;
-    if (members.len != 1) return null;
-    const item = file.byId(members[0].value.asRef() orelse return null) orelse return null;
-    return if (item.isType("IFCFACETEDBREP") or item.isType("IFCADVANCEDBREP")) item else null;
-}
-
-// A single opening may have several direct sweeps, e.g. a stepped door.
-fn openingComponents(file: *const IfcFile, opening: EntityInstance) ?[]const entity_mod.Argument {
-    const members = openingBody(file, opening) orelse return null;
-    if (members.len < 2) return null;
-    for (members) |member| {
-        const item = file.byId(member.value.asRef() orelse return null) orelse return null;
-        if (!item.isType("IFCEXTRUDEDAREASOLID")) return null;
-    }
-    return members;
-}
-
-fn openingFaces(file: *const IfcFile, a: std.mem.Allocator, opening: EntityInstance, item: EntityInstance, world_to_host: mapping_mod.Mat4, quality: ?curve_quality.Resolved) !poly.PolySolid {
-    const shell = file.refAt(item, 0) orelse return error.UnsupportedBooleanOperand;
-    if (!shell.isType("IFCCLOSEDSHELL")) return error.UnsupportedBooleanOperand;
-    var observed: diagnostics.Issues = .{};
-    const placement = mapping_mod.productPlacementReported(file, opening, &observed);
-    const local = mapping_mod.Mat4.mul(world_to_host, placement);
-    const faceted = (if (item.isType("IFCADVANCEDBREP"))
-        try mapping_mod.advanced_brep.collect(file, a, item, local, quality)
-    else
-        try mapping_mod.collectFacetedReported(file, a, item, local, &observed)) orelse return error.UnsupportedBooleanOperand;
-    if (observed.bits != 0) return error.UnsupportedBooleanOperand;
-    for (faceted.verts) |p| for (p) |x| {
-        if (!std.math.isFinite(x)) return error.UnsupportedBooleanOperand;
-    };
-    return faceted;
-}
-
-const OpeningFailure = struct { detail: diagnostics.Detail, id: u64 };
-
-fn cutThroughRectangles(a: std.mem.Allocator, mesh: Mesh, bounds: poly.Box, cutters: []const poly.PolySolid, mesh_alloc: std.mem.Allocator) !?Mesh {
-    var rings: [16][4]taxonomy_mod.Point3 = undefined;
-    if (cutters.len > rings.len) return null;
-    const lo = bounds.lo[1];
-    const hi = bounds.hi[1];
-    var same_height = true;
-    for (cutters, 0..) |cutter, i| {
-        rings[i] = @import("orthogonal_openings.zig").throughRectangle(cutter, lo, hi) orelse return null;
-        if (@abs(rings[i][0][2] - rings[0][0][2]) > 1e-8 or @abs(rings[i][2][2] - rings[0][2][2]) > 1e-8) same_height = false;
-    }
-    var subtraction = try pure_mesh_mod.OpeningSubtractor.init(mesh_alloc, a, mesh);
-    defer subtraction.deinit();
-    for (rings[0..cutters.len]) |*ring| {
-        // Split on a shared head and sill first. With varying heights, cut
-        // the jamb first so a new horizontal split spans less of the wall.
-        if (!same_height) std.mem.rotate(taxonomy_mod.Point3, ring, 3);
-        try subtraction.subtract(ring, .{ 0, 1, 0 }, 3 * (hi - lo));
-        if (subtraction.fragments.items.len == 0) break;
-    }
-    if (subtraction.incomplete) return null;
-    return try subtraction.finish();
-}
-
-// Keep faceted cutters in f64 until the difference passes the closed-boundary
-// and storage checks. A malformed sibling cannot invalidate a valid opening.
-noinline fn cutBreps(file: *const IfcFile, a: std.mem.Allocator, openings: []const EntityInstance, direct_count: usize, mesh: Mesh, source: ?taxonomy_mod.Extrude, world_to_host: mapping_mod.Mat4, mesh_alloc: std.mem.Allocator, skipped: *?OpeningFailure, quality: ?curve_quality.Resolved) !Mesh {
-    var budget: poly.Budget = .{};
-    if (mesh.nt > poly.max_faces or mesh.nv > poly.max_faces * 3) return error.UnsupportedBooleanOperand;
-    const verts = try a.alloc(taxonomy_mod.Point3, mesh.nv);
-    for (verts, 0..) |*p, i| p.* = .{ mesh.verts[3 * i], mesh.verts[3 * i + 1], mesh.verts[3 * i + 2] };
-    const host = try poly.admit(a, &budget, .{ .verts = verts, .tris = std.mem.bytesAsSlice([3]u32, std.mem.sliceAsBytes(mesh.tris)) });
-    var cutters: std.ArrayList(poly.PolySolid) = .empty;
-    const bounds = poly.Box.of(host.verts);
-    var all_faceted = true;
-    var all_advanced = true;
-    for (openings, 0..) |opening, i| {
-        const item = openingBrep(file, opening) orelse {
-            all_faceted = false;
-            continue;
-        };
-        all_advanced = all_advanced and item.isType("IFCADVANCEDBREP");
-        const faces = openingFaces(file, a, opening, item, world_to_host, quality) catch |err| {
-            try errors.propagateResource(err);
-            if (skipped.* == null) skipped.* = .{ .detail = .unsupported_opening, .id = item.id };
-            continue;
-        };
-        // A shell with a missing face can still have trustworthy vertex bounds.
-        // Only test closure on parts that the inherited cutter could reach.
-        const overlaps = bounds.overlapsVolume(poly.Box.of(faces.verts));
-        if (i >= direct_count and !overlaps) continue;
-        const cutter = poly.admit(a, &budget, faces) catch |err| {
-            try errors.propagateResource(err);
-            if (skipped.* == null) skipped.* = .{ .detail = .unsupported_opening, .id = item.id };
-            continue;
-        };
-        if (!overlaps) {
-            if (skipped.* == null) skipped.* = .{ .detail = .opening_no_intersection, .id = opening.id };
-            continue;
-        }
-        try cutters.append(a, cutter);
-    }
-    if (cutters.items.len == 0) return mesh.clone(mesh_alloc);
-    // Leave a mixed wall on the polygon path. Cutting the cell lattice again
-    // with a sweep can introduce slivers along the internal diagonals.
-    if (all_faceted) if (try @import("orthogonal_openings.zig").batch(a, host, cutters.items)) |batch| fast: {
-        const grid = batch.grid;
-        if (grid.tris.len == 0) return Mesh.empty(mesh_alloc);
-        poly.validate(a, &budget, grid) catch |err| {
-            try errors.propagateResource(err);
-            break :fast;
-        };
-        return subtractBreps(a, &budget, grid, batch.remaining, mesh_alloc) catch |err| {
-            try errors.propagateResource(err);
-            break :fast;
-        };
-    };
-    if (all_advanced) if (try @import("orthogonal_openings.zig").throughGrid(a, host, cutters.items)) |grid| fast: {
-        poly.validate(a, &budget, grid) catch |err| {
-            try errors.propagateResource(err);
-            break :fast;
-        };
-        return subtractBreps(a, &budget, grid, &.{}, mesh_alloc) catch |err| {
-            try errors.propagateResource(err);
-            break :fast;
-        };
-    };
-    if (all_faceted and all_advanced) {
-        const result = cutThroughRectangles(a, mesh, bounds, cutters.items, mesh_alloc) catch |err| fallback: {
-            try errors.propagateResource(err);
-            break :fallback null;
-        };
-        if (result) |cut| return cut;
-    }
-    // Equivalent cuts can encounter different coincident diagonals. Retry
-    // once with the union of the cutters and alternate wall triangulation,
-    // sharing the same work and memory limits.
-    return subtractBreps(a, &budget, host, cutters.items, mesh_alloc) catch |err| {
-        if (err != error.BooleanOperationFailed) return err;
-        var alternate = host;
-        if (source) |ex| {
-            const base = try a.dupe(taxonomy_mod.Point3, ex.base_loop);
-            std.mem.reverse(taxonomy_mod.Point3, base);
-            alternate = try poly.admit(a, &budget, try poly.extrude(a, base, ex.dir, ex.depth));
-        } else if (cutters.items.len == 1) return err;
-        var combined = cutters.items[0];
-        for (cutters.items[1..]) |cutter| combined = try poly.combine(a, &budget, combined, cutter, .join);
-        return subtractBreps(a, &budget, alternate, &.{combined}, mesh_alloc);
-    };
-}
-
-fn subtractBreps(a: std.mem.Allocator, budget: *poly.Budget, host: poly.PolySolid, cutters: []const poly.PolySolid, mesh_alloc: std.mem.Allocator) !Mesh {
-    var solid = host;
-    for (cutters) |cutter| solid = try poly.combine(a, budget, solid, cutter, .subtract);
-    if (solid.tris.len == 0) return Mesh.empty(mesh_alloc);
-    var cut = (try buildMeshFromIndexedFaceted(mesh_alloc, solid, null)) orelse return error.BooleanOperationFailed;
-    errdefer cut.deinit();
-    if (!try poly.castPreservesBoundary(a, solid, cut) or !(meshSignedVolume6(cut) > 0)) return error.BooleanOperationFailed;
-    return cut;
-}
-
-noinline fn cutFlushOpening(a: std.mem.Allocator, mesh: Mesh, ex: taxonomy_mod.Extrude, mesh_alloc: std.mem.Allocator) !Mesh {
-    const solid = try @import("flush_opening.zig").cut(a, mesh, ex);
-    var budget: poly.Budget = .{};
-    var result = try subtractBreps(a, &budget, solid, &.{}, mesh_alloc);
-    errdefer result.deinit();
-    if (!worldMeshHasResolution(result)) return error.InvalidPolygon;
-    return result;
-}
-
-// A through-cut that crosses the end of a wall can collapse a cap during
-// sequential prism clipping. Retry the original pair of extrusions in f64,
-// keeping the boundary and cast checks used by BRep openings.
-noinline fn cutExtrudedOpening(a: std.mem.Allocator, host: taxonomy_mod.Extrude, cutter: taxonomy_mod.Extrude, mesh_alloc: std.mem.Allocator) !Mesh {
-    var budget: poly.Budget = .{};
-    const lhs = try poly.admit(a, &budget, try poly.extrude(a, host.base_loop, host.dir, host.depth));
-    const rhs = try poly.admit(a, &budget, try poly.extrude(a, cutter.base_loop, cutter.dir, cutter.depth));
-    return subtractBreps(a, &budget, lhs, &.{rhs}, mesh_alloc);
-}
-
-// When one side of a triangular opening is the roof cut itself, the
-// remaining two side planes completely define the notch below the roof.
-// Extend those edges past the roof instead of cutting a coplanar face.
-fn extendRoofTriangle(loop: []const taxonomy_mod.Point3, origin: taxonomy_mod.Point3, inward: taxonomy_mod.Vec3) ?[4]taxonomy_mod.Point3 {
-    if (loop.len != 3) return null;
-    for (loop, 0..) |p, i| {
-        const q = loop[(i + 1) % 3];
-        const r = loop[(i + 2) % 3];
-        const u = vec.sub(q, p);
-        const v = vec.sub(r, p);
-        const tol = 64 * std.math.floatEps(f64) * @max(vec.length(u), vec.length(v));
-        if (!(vec.dot(vec.sub(p, origin), inward) > tol) or
-            @abs(vec.dot(vec.sub(q, origin), inward)) > tol or
-            @abs(vec.dot(vec.sub(r, origin), inward)) > tol) continue;
-        // Use the shorter leg for clearance on both sides so that a very
-        // shallow roof does not also double the length of the cutter.
-        const clearance = @min(vec.length(u), vec.length(v));
-        const far_q = vec.add(q, vec.scale(vec.normalize(u) orelse return null, clearance));
-        const far_r = vec.add(r, vec.scale(vec.normalize(v) orelse return null, clearance));
-        return .{ far_q, vec.add(far_q, vec.sub(far_r, p)), far_r, p };
-    }
-    return null;
-}
-
-noinline fn cutRoofOpening(a: std.mem.Allocator, file: *const IfcFile, clipped: EntityInstance, mesh: Mesh, ex: taxonomy_mod.Extrude, mesh_alloc: std.mem.Allocator) !Mesh {
-    const invalid = error.InvalidPolygon;
-    if (mesh.nt > 64 or mesh.nv > 192 or ex.base_loop.len != 3) return invalid;
-    const half = file.refAt(clipped, 2) orelse return invalid;
-    if (!half.isType("IFCHALFSPACESOLID")) return invalid;
-    var observed: diagnostics.Issues = .{};
-    const plane = mapping_mod.mapHalfSpaceSolidReported(file, half, &observed) orelse return invalid;
-    if (observed.bits != 0 or vec.dot(plane.normal, ex.dir) != 0) return invalid;
-    var ring = extendRoofTriangle(ex.base_loop, plane.origin, plane.normal) orelse return invalid;
-    const dir = ex.dir;
-    const start = vec.dot(dir, ring[0]);
-    // Only extend a through-cut whose two caps cover the whole stored wall.
-    for (ex.base_loop) |p| if (vec.dot(dir, p) != start) return invalid;
-    const verts = try a.alloc(taxonomy_mod.Point3, mesh.nv);
-    for (verts, 0..) |*p, i| {
-        p.* = .{ mesh.verts[3 * i], mesh.verts[3 * i + 1], mesh.verts[3 * i + 2] };
-        const d: f32 = @floatCast(vec.dot(dir, p.*));
-        if (d < @as(f32, @floatCast(start)) or d > @as(f32, @floatCast(start + ex.depth))) return invalid;
-    }
-    for (&ring) |*p| p.* = vec.sub(p.*, vec.scale(dir, ex.depth));
-    var budget: poly.Budget = .{};
-    const lhs = try poly.admit(a, &budget, .{ .verts = verts, .tris = std.mem.bytesAsSlice([3]u32, std.mem.sliceAsBytes(mesh.tris)) });
-    const rhs = try poly.admit(a, &budget, try poly.extrude(a, &ring, dir, ex.depth * 3));
-    return subtractBreps(a, &budget, lhs, &.{rhs}, mesh_alloc);
-}
-
-test "roof notch extension requires both endpoints on the kept half-space boundary" {
-    const triangle = [_]taxonomy_mod.Point3{ .{ 0, 0, 1 }, .{ 2, 0, 3 }, .{ 2, 0, 1 } };
-    const slope = vec.normalize(.{ 1, 0, -1 }).?;
-    const ring = extendRoofTriangle(&triangle, triangle[0], slope).?;
-    try std.testing.expectEqual(triangle[2], ring[3]);
-    try std.testing.expect(extendRoofTriangle(&triangle, triangle[0], vec.scale(slope, -1)) == null);
-    try std.testing.expect(extendRoofTriangle(&triangle, .{ 0, 0, 1.00001 }, slope) == null);
-}
-
-test "closed polyhedral retry preserves an opening across the wall end" {
-    const a = std.testing.allocator;
-    var arena = std.heap.ArenaAllocator.init(a);
-    defer arena.deinit();
-    var wall = [_]taxonomy_mod.Point3{ .{ 4, 1, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 0 }, .{ 4, 0, 0 } };
-    var profile = [_]taxonomy_mod.Point3{ .{ 2, -1, 1 }, .{ 2, -1, 2 }, .{ 1, -1, 3 }, .{ -1, -1, 3 }, .{ -1, -1, 1 } };
-    var cut = try cutExtrudedOpening(arena.allocator(), .{ .base_loop = &wall, .dir = .{ 0, 0, 1 }, .depth = 4 }, .{ .base_loop = &profile, .dir = .{ 0, 1, 0 }, .depth = 3 }, a);
-    defer cut.deinit();
-    try std.testing.expectApproxEqAbs(@as(f64, 12.5), signedVolume(cut), 1e-6);
-}
-
-/// Subtract host openings from an existing mesh. The caller retains ownership
-/// of the mesh, including when a resource error interrupts the operation.
-fn subtractHostOpenings(
-    source: ?taxonomy_mod.Extrude,
-    clipped: ?EntityInstance,
-    file: *const IfcFile,
-    alloc: std.mem.Allocator,
-    host: EntityInstance,
-    mesh: *Mesh,
-    world_to_host: mapping_mod.Mat4,
-    openings_index: *const void_graph_mod.OpeningsIndex,
-    mesh_alloc: std.mem.Allocator,
-    issues: ?*diagnostics.Issues,
-    quality: ?curve_quality.Resolved,
-) error{ OutOfMemory, GeometryTooLarge, IncompleteGeometry }!OpeningSubtraction {
-    var openings: std.ArrayListUnmanaged(EntityInstance) = .empty;
-    defer openings.deinit(alloc);
-    const direct_count = try void_graph_mod.openingsForHostIndexed(alloc, openings_index, host.id, &openings);
-    var result: OpeningSubtraction = .{ .incomplete = openings.items.len == 0 and openings_index.contains(host.id) };
-    var breps_cut = false;
-    for (openings.items) |opening| {
-        if (openingBrep(file, opening) == null) continue;
-        var limit = PolyContext.limit.LimitedAllocator.init(alloc, 32 * 1024 * 1024);
-        var arena = std.heap.ArenaAllocator.init(limit.allocator());
-        defer arena.deinit();
-        var skipped: ?OpeningFailure = null;
-        const cut = cutBreps(file, arena.allocator(), openings.items, direct_count, mesh.*, source, world_to_host, mesh_alloc, &skipped, quality) catch |err| {
-            if (!limit.last_failure_was_limit) try errors.propagateResource(err);
-            break;
-        };
-        if (skipped) |failure| {
-            diagnostics.noteDetail(issues, .opening_fallback, failure.detail, failure.id);
-            result.incomplete = true;
-        }
-        mesh.deinit();
-        mesh.* = cut;
-        breps_cut = true;
-        result.cut_any = true;
-        if (cut.nt == 0) return result;
-        var count: usize = 0;
-        for (openings.items) |remaining| {
-            if (openingBrep(file, remaining) != null) continue;
-            openings.items[count] = remaining;
-            count += 1;
-        }
-        if (count == 0) return result;
-        openings.items.len = count;
-        break;
-    }
-    if (!breps_cut) if (try tryThroughBoxes(source, file, alloc, mesh.*, openings.items, world_to_host, mesh_alloc, quality)) |cut| {
-        mesh.deinit();
-        mesh.* = cut;
-        return .{ .cut_any = true };
-    };
-    var subtraction = pure_mesh_mod.OpeningSubtractor.init(mesh_alloc, alloc, mesh.*) catch |err| {
-        try errors.propagateResource(err);
-        return error.IncompleteGeometry;
-    };
-    defer subtraction.deinit();
-    // Small hosts retain the established fragmentation and serialization order.
-    // Beyond this count, avoid repeatedly cutting remote closed fragments.
-    subtraction.batch = openings.items.len > 32;
-    subtraction.rectilinear = subtraction.batch;
-    var stopped_on_limit = false;
-    var failed_opening_id: u64 = 0;
-    opening_loop: for (openings.items) |opening| {
-        const parts = openingComponents(file, opening);
-        var ignored: diagnostics.Issues = .{};
-        var joined = false;
-        for (0..if (parts) |members| members.len else @as(usize, 1)) |index| {
-            if (joined) break;
-            const node = (if (parts) |members| mapping_mod.mapOpeningComponent(file, alloc, opening, .{ .item = file.byId(members[index].value.asRef().?).?, .transform = mapping_mod.Mat4.identity() }, issues orelse &ignored, quality) else mapping_mod.mapProductExtrudeWithQuality(file, alloc, opening, issues, quality)) catch |err| {
-                try errors.propagateResource(err);
-                diagnostics.noteDetail(issues, .opening_fallback, .unsupported_opening, opening.id);
-                result.incomplete = true;
-                continue;
-            };
-            const n = node orelse {
-                diagnostics.noteDetail(issues, .opening_fallback, .unsupported_opening, opening.id);
-                result.incomplete = true;
-                continue;
-            };
-            if (n != .extrude) {
-                diagnostics.noteDetail(issues, .opening_fallback, .unsupported_opening, opening.id);
-                result.incomplete = true;
-                continue;
-            }
-            var opening_ex = try transformExtrude(alloc, n.extrude, world_to_host);
-            defer alloc.free(opening_ex.base_loop);
-            if (index == 0 and parts != null and parts.?.len == 2) probe: {
-                const other = file.byId(parts.?[1].value.asRef().?).?;
-                var observed: diagnostics.Issues = .{};
-                const second = (mapping_mod.mapOpeningComponent(file, alloc, opening, .{ .item = other, .transform = mapping_mod.Mat4.identity() }, &observed, quality) catch |err| {
-                    try errors.propagateResource(err);
-                    break :probe;
-                }) orelse break :probe;
-                const ex = try transformExtrude(alloc, second.extrude, world_to_host);
-                defer alloc.free(ex.base_loop);
-                if (observed.bits == 0) if (try joinOpposed(alloc, opening_ex, ex)) |both| {
-                    alloc.free(opening_ex.base_loop);
-                    opening_ex = both;
-                    joined = true;
-                };
-            }
-            subtraction.subtract(
-                opening_ex.base_loop,
-                opening_ex.dir,
-                opening_ex.depth,
-            ) catch |err| {
-                if (err == error.OpeningWorkLimit or err == error.MeshTooLarge) {
-                    // Only this transactional cut exceeded its work, cap or
-                    // mesh-size budget. Keep the previous cuts. Allocation
-                    // failures and limits on the final mesh still propagate.
-                    diagnostics.noteDetail(issues, .opening_fallback, .resource_limit, opening.id);
-                    result.incomplete = true;
-                    stopped_on_limit = true;
-                    break :opening_loop;
-                }
-                try errors.propagateResource(err);
-                if (err == error.InvalidPolygon and !breps_cut and openings.items.len == 1 and parts == null) {
-                    var limit = PolyContext.limit.LimitedAllocator.init(alloc, 32 * 1024 * 1024);
-                    var arena = std.heap.ArenaAllocator.init(limit.allocator());
-                    defer arena.deinit();
-                    if (cutFlushOpening(arena.allocator(), mesh.*, opening_ex, mesh_alloc)) |cut| {
-                        mesh.deinit();
-                        mesh.* = cut;
-                        return .{ .cut_any = true };
-                    } else |failure| {
-                        if (!limit.last_failure_was_limit) try errors.propagateResource(failure);
-                    }
-                    if ((source != null or clipped != null) and opening_ex.base_loop.len <= 128) {
-                        const retry = if (source) |ex|
-                            cutExtrudedOpening(arena.allocator(), ex, opening_ex, mesh_alloc)
-                        else
-                            cutRoofOpening(arena.allocator(), file, clipped.?, mesh.*, opening_ex, mesh_alloc);
-                        if (retry) |cut| {
-                            mesh.deinit();
-                            mesh.* = cut;
-                            return .{ .cut_any = true };
-                        } else |failure| {
-                            if (!limit.last_failure_was_limit) try errors.propagateResource(failure);
-                        }
-                    }
-                }
-                if (failed_opening_id == 0) failed_opening_id = opening.id;
-                // CSG failure attribution is finalized after any legacy replay.
-                // A speculative local failure may succeed in whole-solid context.
-                continue;
-            };
-            if (subtraction.incomplete and failed_opening_id == 0) failed_opening_id = opening.id;
-            result.cut_any = true;
-            if (subtraction.fragments.items.len == 0) break :opening_loop;
-        }
-    }
-    result.cut_any = breps_cut or subtraction.committed_any or stopped_on_limit;
-    if (subtraction.incomplete and failed_opening_id != 0) {
-        diagnostics.noteDetail(issues, .opening_fallback, .boolean_operation_failed, failed_opening_id);
-        result.incomplete = true;
-    }
-    const cut = subtraction.finish() catch |err| {
-        try errors.propagateResource(err);
-        return error.IncompleteGeometry;
-    };
-    mesh.deinit();
-    mesh.* = cut;
-    return result;
-}
-
-/// Per-opening mesh CSG fallback when the profile-hole path rejects an opening
-/// (e.g. bounded window/door). Unmappable openings are skipped; null if none
-/// subtracted.
+/// Cuts the finished sweep when the profile-hole path rejects an opening (e.g.
+/// bounded window/door). Unmappable openings are skipped; null if none cut it.
 fn tessellateGeneralHostVoids(
-    file: *const IfcFile,
+    file: *IfcFile,
     alloc: std.mem.Allocator,
     host: EntityInstance,
     host_ex: taxonomy_mod.Extrude,
-    world_to_host: mapping_mod.Mat4,
+    placement: mapping_mod.Mat4,
     openings_index: *const void_graph_mod.OpeningsIndex,
     mesh_alloc: std.mem.Allocator,
     issues: ?*diagnostics.Issues,
     quality: ?curve_quality.Resolved,
     incomplete: *bool,
     required_host_precision: ?f64,
-) error{ OutOfMemory, GeometryTooLarge, IncompleteGeometry }!?Mesh {
+) Error!?Mesh {
     if (!openings_index.contains(host.id)) return null;
     var mesh = pure_mesh_mod.tessellateExtrude(
         mesh_alloc,
@@ -1103,7 +626,7 @@ fn tessellateGeneralHostVoids(
         var host_bound: ?absolute.Bound = null;
         if (!try measureExtrudeOutput(alloc, host_ex, mesh, &host_bound) or !absolute.within(host_bound.?, precision)) return error.IncompleteGeometry;
     }
-    const result = try subtractHostOpenings(if (required_host_precision == null and mesh.nv == 8 and mesh.nt == 12) host_ex else null, null, file, alloc, host, &mesh, world_to_host, openings_index, mesh_alloc, issues, quality);
+    const result = try poly.subtractOpenings(mesh_alloc, openings_index, file, host, &mesh, placement, false, issues, quality);
     incomplete.* = result.incomplete;
     if (!result.cut_any) {
         mesh.deinit();
@@ -1344,7 +867,7 @@ pub fn closedSolidItem(file: *const IfcFile, item: EntityInstance) bool {
         item.isType("IFCSWEPTDISKSOLID") or item.isType("IFCSECTIONEDSOLIDHORIZONTAL") or closedFacetedItem(file, item) or mapping_mod.solidTail(item, "IFCEXTRUDEDAREASOLIDTAPERED", "IFCCSGSOLID");
 }
 
-fn meshSignedVolume6(mesh: Mesh) f64 {
+pub fn meshSignedVolume6(mesh: Mesh) f64 {
     if (mesh.nv == 0) return 0;
     const origin: taxonomy_mod.Vec3 = .{ mesh.verts[0], mesh.verts[1], mesh.verts[2] };
     var volume6: f64 = 0;
@@ -3544,7 +3067,7 @@ fn localSweep(mesh_alloc: std.mem.Allocator, scratch: std.mem.Allocator, file: *
     var arena = std.heap.ArenaAllocator.init(scratch);
     defer arena.deinit();
     const a = arena.allocator();
-    var cuts: [max_boolean_depth]EntityInstance = undefined;
+    var cuts: [64]EntityInstance = undefined;
     var count: usize = 0;
     var item = root;
     while (item.isType("IFCBOOLEANRESULT")) {
@@ -3564,7 +3087,7 @@ fn localSweep(mesh_alloc: std.mem.Allocator, scratch: std.mem.Allocator, file: *
         item = file.refAt(item, 1) orelse return null;
         std.mem.swap(EntityInstance, &cuts[0], &cuts[count - 1]);
     }
-    var loops: [max_boolean_depth + 1][]const taxonomy_mod.Point3 = undefined;
+    var loops: [65][]const taxonomy_mod.Point3 = undefined;
     var offset = mapping_mod.Mat4.identity();
     var anchor: taxonomy_mod.Point3 = undefined;
     var sweep: taxonomy_mod.Vec3 = undefined;
@@ -3651,9 +3174,9 @@ fn localSweep(mesh_alloc: std.mem.Allocator, scratch: std.mem.Allocator, file: *
         var related: std.ArrayListUnmanaged(EntityInstance) = .empty;
         _ = try void_graph_mod.openingsForHostIndexed(a, openings, h.id, &related);
         for (related.items) |opening| {
-            const node = (try mapping_mod.mapProductExtrudeWithQuality(file, a, opening, &observed, quality)) orelse return null;
-            if (node != .extrude or observed.incomplete()) return null;
-            const ex = try transformExtrude(a, node.extrude, placement.invertOrthonormal());
+            const world = (try mapping_mod.mapOpeningExtrude(file, a, opening, &observed, quality)) orelse return null;
+            if (observed.incomplete()) return null;
+            const ex = try transformExtrude(a, world, placement.invertOrthonormal());
             if (@abs(ex.dir[0]) > 1e-12 or @abs(ex.dir[1]) > 1e-12) return null;
             const ring = ex.base_loop;
             if (ring.len < 3 or ring.len > 1024) return null;
@@ -3679,7 +3202,7 @@ fn localSweep(mesh_alloc: std.mem.Allocator, scratch: std.mem.Allocator, file: *
     if (pocket) |recess| {
         var base = mesh;
         defer base.deinit();
-        const cut = try pure_mesh_mod.subtractPrism(mesh_alloc, a, base, recess.ring, .{ 0, 0, recess.direction }, height + 1);
+        const cut = try poly.subtractSweep(mesh_alloc, a, base, recess.ring, .{ 0, 0, recess.direction }, height + 1);
         return .{ .mesh = cut, .offset = offset, .bound = null };
     }
     return .{ .mesh = mesh, .offset = offset, .bound = bound.? };
@@ -3702,47 +3225,9 @@ fn mapBodyItemMeshUncached(
     quality: ?curve_quality.Resolved,
     error_out: ?*?absolute.Bound,
 ) Error!?Mesh {
-    const before = if (issues) |observed| observed.* else diagnostics.Issues{};
-    const mesh = mapBodyItemMeshWithBooleans(mesh_alloc, openings_index, file, alloc, item, accum, host, subtract_voids, placement, analytic_out, null, issues, quality, error_out) catch |err| {
-        // Opening cuts split the wall into fragments. Clipping across their
-        // seams can collapse a crossing in f32 or leave an ambiguous cap.
-        // For a chain of differences we can clip the intact wall first.
-        if (err != error.BooleanOperationFailed or !subtract_voids or host == null or
-            !accum.isIdentity() or !openings_index.contains(host.?.id) or
-            !isClippedExtrusion(file, item)) return err;
-        var retry = before;
-        var wall = (mapBodyItemMeshWithBooleans(mesh_alloc, openings_index, file, alloc, item, accum, host, false, placement, null, null, if (issues != null) &retry else null, quality, null) catch |failure| {
-            try errors.propagateResource(failure);
-            return err;
-        }) orelse return err;
-        errdefer wall.deinit();
-        if (wall.nt != 0) {
-            const cut = subtractHostOpenings(null, item, file, alloc, host.?, &wall, placement.invertOrthonormal(), openings_index, mesh_alloc, &retry, quality) catch |failure| {
-                try errors.propagateResource(failure);
-                return err;
-            };
-            if (cut.incomplete and issues == null) return err;
-        }
-        if (issues) |observed| observed.* = retry;
-        return wall;
-    };
+    const mesh = try mapBodyItemMeshWithBooleans(mesh_alloc, openings_index, file, alloc, item, accum, host, subtract_voids, placement, analytic_out, issues, quality, error_out);
     if (mesh == null) if (issues) |observed| if (observed.bits == 0) observed.addDetail(.invalid_geometry, .source_walk, item.id);
     return mesh;
-}
-
-const max_boolean_depth = 64;
-
-fn isClippedExtrusion(file: *const IfcFile, root: EntityInstance) bool {
-    var item = root;
-    for (0..max_boolean_depth) |_| {
-        if (!item.isType("IFCBOOLEANCLIPPINGRESULT") or
-            !mapping_mod.sameType(item.enumAt(0) orelse return false, ".DIFFERENCE.")) return false;
-        const cutter = file.refAt(item, 2) orelse return false;
-        if (!cutter.isType("IFCPOLYGONALBOUNDEDHALFSPACE") and !cutter.isType("IFCHALFSPACESOLID")) return false;
-        item = file.refAt(item, 1) orelse return false;
-        if (item.isType("IFCEXTRUDEDAREASOLID")) return true;
-    }
-    return false;
 }
 
 // IfcBooleanOperand SELECT roots from codegen/schemas/*.exp. Generated
@@ -3757,23 +3242,6 @@ fn legalBooleanOperand(file: *const IfcFile, item: EntityInstance) bool {
     return false;
 }
 
-const BooleanFrame = struct {
-    id: u64,
-    depth: usize,
-    parent: ?*const BooleanFrame,
-
-    // The selected representation contains the outer clipping result, not
-    // its extrusion. Never borrow a context from another use of that solid.
-    fn clippingPrecision(self: *const BooleanFrame, file: *const IfcFile, product: EntityInstance) ?f64 {
-        var root = self;
-        while (root.parent) |p| root = p;
-        const clip = file.byId(root.id) orelse return null;
-        if (!clip.isType("IFCBOOLEANCLIPPINGRESULT")) return null;
-        _ = @import("../units.zig").resolveLengthStrict(file) orelse return null;
-        return productItemPrecision(file, product, clip, false);
-    }
-};
-
 fn mapBodyItemMeshWithBooleans(
     mesh_alloc: std.mem.Allocator,
     openings_index: *const void_graph_mod.OpeningsIndex,
@@ -3785,7 +3253,6 @@ fn mapBodyItemMeshWithBooleans(
     subtract_voids: bool,
     placement: mapping_mod.Mat4,
     analytic_out: ?*?AnalyticExtrude,
-    boolean_parent: ?*const BooleanFrame,
     issues: ?*diagnostics.Issues,
     quality: ?curve_quality.Resolved,
     error_out: ?*?absolute.Bound,
@@ -3798,59 +3265,50 @@ fn mapBodyItemMeshWithBooleans(
         return error.IncompleteGeometry;
     };
     if (issues == null and invalidSolidPlacement(file, item)) return error.IncompleteGeometry;
-    // Apply inherited openings to the finished part. Cutting an operand
-    // first can leave a fragmented input unsuitable for the Boolean tree.
-    if (subtract_voids and boolean_parent == null and host != null and
-        (item.isType("IFCBOOLEANRESULT") or item.isType("IFCCSGSOLID")))
-    {
-        const h = host.?;
-        if (openings_index.get(h.id)) |entry| if (entry.ancestor != null) {
-            var mesh = (try mapBodyItemMeshWithBooleans(mesh_alloc, openings_index, file, alloc, item, accum, h, false, placement, null, null, issues, quality, null)) orelse return null;
-            errdefer mesh.deinit();
-            const result = subtractHostOpenings(null, null, file, alloc, h, &mesh, placement.invertOrthonormal(), openings_index, mesh_alloc, issues, quality) catch |err| {
-                try errors.propagateResource(err);
-                if (issues == null) return error.IncompleteGeometry;
-                diagnostics.noteDetail(issues, .opening_fallback, .boolean_operation_failed, firstOpeningId(openings_index, h.id));
-                return mesh;
-            };
-            if (result.incomplete and issues == null) return error.IncompleteGeometry;
-            return mesh;
+    // Openings cut the finished item, whatever it is made of. Only a sweep can
+    // take them up in its profile first.
+    if (subtract_voids and !item.isType("IFCEXTRUDEDAREASOLID")) if (host) |h| if (openings_index.contains(h.id)) {
+        var mesh = (try mapBodyItemMeshWithBooleans(mesh_alloc, openings_index, file, alloc, item, accum, h, false, placement, null, issues, quality, error_out)) orelse return null;
+        errdefer mesh.deinit();
+        if (mesh.nt == 0) return mesh;
+        const result = try poly.subtractOpenings(mesh_alloc, openings_index, file, h, &mesh, placement, false, issues, quality);
+        if (result.incomplete and issues == null and !accum.isIdentity()) return error.IncompleteGeometry;
+        if (result.cut_any) if (error_out) |out| {
+            out.* = null;
         };
-    }
-    if (subtract_voids and !item.isType("IFCEXTRUDEDAREASOLID") and
-        !item.isType("IFCBOOLEANRESULT") and !item.isType("IFCBOOLEANCLIPPINGRESULT"))
-    {
-        if (host) |h| if (openings_index.contains(h.id) and !mapping_mod.sameType(tn, "IFCCSGSOLID")) {
-            if (issues != null) diagnostics.noteDetail(issues, .opening_fallback, .unsupported_opening, firstOpeningId(openings_index, h.id)) else if (!accum.isIdentity()) return error.IncompleteGeometry;
-        };
-    }
+        return mesh;
+    };
 
     if (std.ascii.eqlIgnoreCase(tn, "IFCEXTRUDEDAREASOLID")) {
         const local_quality = transformedQuality(quality, placement, accum, issues) catch |err| {
             try errors.propagateResource(err);
             return null;
         };
-        var incomplete_openings = false;
+        var pending_openings = false;
         var incomplete_profile = false;
         const host_openings: ?HostOpenings = if (subtract_voids) if (host) |h| .{
             .host = h,
             .index = openings_index,
             .world_to_host = placement.invertOrthonormal(),
             .quality = quality,
-            .incomplete = &incomplete_openings,
+            .pending = &pending_openings,
         } else null else null;
         // Profiles with their own voids can also have IfcRelVoidsElement openings.
-        const void_mesh = try mapExtrudeWithVoidsMeshMeasured(mesh_alloc, file, alloc, item, accum, issues, local_quality, host_openings, &incomplete_profile, if (boolean_parent == null) error_out else null, if (boolean_parent == null and error_out != null) host else null);
-        if ((incomplete_openings or incomplete_profile) and issues == null) {
-            if (void_mesh) |mesh| {
-                var incomplete_mesh = mesh;
-                incomplete_mesh.deinit();
+        const void_mesh = try mapExtrudeWithVoidsMeshMeasured(mesh_alloc, file, alloc, item, accum, issues, local_quality, host_openings, &incomplete_profile, error_out, if (error_out != null) host else null);
+        if (void_mesh) |profile_mesh| {
+            var mesh = profile_mesh;
+            errdefer mesh.deinit();
+            if (incomplete_profile and issues == null) return error.IncompleteGeometry;
+            if (pending_openings) {
+                const result = try poly.subtractOpenings(mesh_alloc, openings_index, file, host.?, &mesh, placement, true, issues, quality);
+                if (result.incomplete and issues == null) return error.IncompleteGeometry;
+                if (result.cut_any) if (error_out) |out| {
+                    out.* = null;
+                };
             }
-            return error.IncompleteGeometry;
-        }
-        if (void_mesh) |mesh| {
             return mesh;
         }
+        if (incomplete_profile and issues == null) return error.IncompleteGeometry;
         // Disconnected closed profiles form separate solids. Reuse the ordinary
         // extrusion path so openings are applied to every intersected component.
         if (file.refAt(item, 0)) |profile| {
@@ -3874,8 +3332,8 @@ fn mapBodyItemMeshWithBooleans(
                     var component = item;
                     const args = [_]@TypeOf(part){ part, item.args[1], item.args[2], item.args[3] };
                     component.args = &args;
-                    const piece = (mapBodyItemMeshWithBooleans(mesh_alloc, openings_index, file, alloc, component, accum, host, subtract_voids, placement, null, boolean_parent, issues, quality, if (error_out != null) &bound else null) catch |failure| retry: {
-                        if (failure != error.IncompleteGeometry or host == null or !accum.isIdentity() or boolean_parent != null or error_out == null) return failure;
+                    const piece = (mapBodyItemMeshWithBooleans(mesh_alloc, openings_index, file, alloc, component, accum, host, subtract_voids, placement, null, issues, quality, if (error_out != null) &bound else null) catch |failure| retry: {
+                        if (failure != error.IncompleteGeometry or host == null or !accum.isIdentity() or error_out == null) return failure;
                         break :retry try retryExtrudeWithContextPrecision(mesh_alloc, alloc, file, host.?, component, false, accum, accum, placement, placement, subtract_voids and openings_index.contains(host.?.id), null, quality, false, &bound);
                     }) orelse return error.IncompleteGeometry;
                     if (bound) |b| {
@@ -3902,21 +3360,7 @@ fn mapBodyItemMeshWithBooleans(
         const ex = try transformExtrude(alloc, n.extrude, accum);
         defer alloc.free(ex.base_loop);
         var used_precision = false;
-        checkOrdinaryExtrudeCoordinates(alloc, file, if (boolean_parent == null and error_out != null) host else null, item, ex.base_loop, ex.dir, ex.depth, &used_precision) catch |err| {
-            if (err != error.IncompleteGeometry or !accum.isIdentity() or !placement.isRigid() or ex.base_loop.len > max_precision_profile_points) return err;
-            const parent = boolean_parent orelse return err;
-            const h = host orelse return err;
-            if (invalidSolidPlacement(file, item) or (if (issues) |observed| observed.incomplete() else false)) return err;
-            const precision = parent.clippingPrecision(file, h) orelse return err;
-            // The bound certifies only the operand. Never propagate it as a
-            // measurement of the Boolean result or store it in a map cache.
-            var operand = (try measuredExtrudeWithinPrecision(mesh_alloc, alloc, ex, precision, null)) orelse return err;
-            errdefer operand.deinit();
-            if (subtract_voids and openings_index.contains(h.id)) {
-                _ = try subtractHostOpenings(null, null, file, alloc, h, &operand, placement.invertOrthonormal(), openings_index, mesh_alloc, issues, quality);
-            }
-            return operand;
-        };
+        try checkOrdinaryExtrudeCoordinates(alloc, file, if (error_out != null) host else null, item, ex.base_loop, ex.dir, ex.depth, &used_precision);
         if (subtract_voids) {
             if (host) |h| {
                 const world_to_host = placement.invertOrthonormal();
@@ -3950,7 +3394,7 @@ fn mapBodyItemMeshWithBooleans(
                     alloc,
                     h,
                     ex,
-                    world_to_host,
+                    placement,
                     openings_index,
                     mesh_alloc,
                     issues,
@@ -3981,7 +3425,7 @@ fn mapBodyItemMeshWithBooleans(
         };
         errdefer mesh.deinit();
         if (error_out) |out| {
-            if (boolean_parent == null) _ = try measureExtrudeOutput(alloc, ex, mesh, out);
+            _ = try measureExtrudeOutput(alloc, ex, mesh, out);
         }
         if (used_precision and (if (error_out) |out| out.* == null else true)) return error.IncompleteGeometry;
         if (analytic_out) |out| if (isSimilarity(accum)) {
@@ -4056,7 +3500,7 @@ fn mapBodyItemMeshWithBooleans(
             // Retain the diagnostic for inconsistent source vertices even if
             // the supporting surfaces determine a closed display mesh. Never
             // use reconstructed geometry as a Boolean operand or opening.
-            if (err != error.MalformedGeometry or boolean_parent != null) return null;
+            if (err != error.MalformedGeometry) return null;
             break :recover @import("advanced_wedge.zig").recover(file, alloc, item, accum, local_quality) catch |wedge_error| {
                 try errors.propagateResource(wedge_error);
                 break :recover @import("advanced_intersection.zig").recover(file, alloc, item, accum, local_quality) catch |failure| {
@@ -4067,7 +3511,7 @@ fn mapBodyItemMeshWithBooleans(
         } orelse return null;
         defer alloc.free(faces.verts);
         defer alloc.free(faces.tris);
-        var mesh = (try buildMeshFromIndexedFaceted(mesh_alloc, faces, if (boolean_parent == null) error_out else null)) orelse return null;
+        var mesh = (try buildMeshFromIndexedFaceted(mesh_alloc, faces, error_out)) orelse return null;
         if (affine.reflected) reverseMeshOrientation(&mesh);
         if (!nondegenerateMeshTriangles(mesh) or !closedMeshHasVolume(mesh)) {
             mesh.deinit();
@@ -4101,13 +3545,8 @@ fn mapBodyItemMeshWithBooleans(
             return error.IncompleteGeometry;
         }
         const ff = f orelse return null;
-        var mesh = (try buildMeshFromFaceted(mesh_alloc, alloc, ff, if (boolean_parent == null) error_out else null)) orelse return null;
+        var mesh = (try buildMeshFromFaceted(mesh_alloc, alloc, ff, error_out)) orelse return null;
         if (affine.reflected) reverseMeshOrientation(&mesh);
-        if (boolean_parent != null and !accum.isIdentity() and (!nondegenerateMeshTriangles(mesh) or (closedFacetedItem(file, item) and !closedMeshHasVolume(mesh)))) {
-            mesh.deinit();
-            diagnostics.noteDetail(issues, .invalid_geometry, .precision_loss, item.id);
-            return error.IncompleteGeometry;
-        }
         return mesh;
     }
 
@@ -4131,7 +3570,7 @@ fn mapBodyItemMeshWithBooleans(
         if (!accum.isIdentity()) for (@constCast(solid.verts)) |*p| {
             p.* = accum.transformPoint(p.*);
         };
-        var mesh = (try buildMeshFromIndexedFaceted(mesh_alloc, solid, if (boolean_parent == null) error_out else null)) orelse return null;
+        var mesh = (try buildMeshFromIndexedFaceted(mesh_alloc, solid, error_out)) orelse return null;
         if (affine.reflected) reverseMeshOrientation(&mesh);
         if (!nondegenerateMeshTriangles(mesh) or !closedMeshHasVolume(mesh)) {
             mesh.deinit();
@@ -4150,167 +3589,13 @@ fn mapBodyItemMeshWithBooleans(
         return if (built) |value| value.mesh else null;
     }
 
-    if (std.ascii.eqlIgnoreCase(tn, "IFCBOOLEANCLIPPINGRESULT") or
-        std.ascii.eqlIgnoreCase(tn, "IFCBOOLEANRESULT"))
-    {
-        const operator = item.enumAt(0) orelse return booleanIssue(issues, error.InvalidBoolean, .invalid_attribute, item.id);
-        if (std.ascii.eqlIgnoreCase(operator, ".UNION.") or std.ascii.eqlIgnoreCase(operator, ".INTERSECTION."))
-            return poly.evaluateBooleanTree(mesh_alloc, openings_index, file, alloc, item, accum, host, subtract_voids, placement, boolean_parent, issues, quality);
-        if (!std.ascii.eqlIgnoreCase(operator, ".DIFFERENCE.")) return booleanIssue(issues, error.InvalidBoolean, .invalid_attribute, item.id);
-        const first_ref = try booleanReference(file, item, 1, issues);
-        const second_ref = try booleanReference(file, item, 2, issues);
-        if (!legalBooleanOperand(file, first_ref)) return booleanIssue(issues, error.InvalidBoolean, .unexpected_type, first_ref.id);
-        if (!legalBooleanOperand(file, second_ref)) return booleanIssue(issues, error.InvalidBoolean, .unexpected_type, second_ref.id);
-        var ancestor = boolean_parent;
-        while (ancestor) |frame| : (ancestor = frame.parent) {
-            if (frame.id == item.id) return booleanIssue(issues, error.BooleanCycle, .cycle, item.id);
-        }
-        const frame = BooleanFrame{ .id = item.id, .depth = if (boolean_parent) |p| p.depth + 1 else 1, .parent = boolean_parent };
-        if (frame.depth > max_boolean_depth) return booleanIssue(issues, error.BooleanDepthExceeded, .depth_limit, item.id);
-        const bounded = second_ref.isType("IFCPOLYGONALBOUNDEDHALFSPACE");
-        if (bounded) {
-            // The tree gives one closed solid but needs closed operands, which
-            // openings can split. Cut the mesh below then, or when it refuses.
-            const opened = subtract_voids and if (host) |h| openings_index.contains(h.id) else false;
-            // Adjacent end cuts on a rectangular extrusion share a seam.
-            // Building that seam directly avoids splitting both polyhedra
-            // (and often exhausting the tree budget before the same retry).
-            if (!opened and accum.isIdentity() and first_ref.isType("IFCBOOLEANCLIPPINGRESULT") and item.isType("IFCBOOLEANCLIPPINGRESULT")) {
-                if (poly.clipTiledEnd(mesh_alloc, alloc, file, item, null) catch |failure| failed: {
-                    try errors.propagateResource(failure);
-                    break :failed null;
-                }) |solid| return solid;
-            }
-            if (!opened) if (poly.evaluateBooleanTree(mesh_alloc, openings_index, file, alloc, item, accum, host, subtract_voids, placement, boolean_parent, null, quality)) |solid| return solid else |err| {
-                try errors.propagateResource(err);
-                // Retry straight, unmapped clipping chains before the general
-                // mesh path, which also handles curves, mappings and openings.
-                if (accum.isIdentity() and (err == error.BooleanOperationFailed or err == error.UnsupportedBooleanOperand)) {
-                    // A chain of differences removes the union of its cutters.
-                    // Retry with a different order when intermediate caps collapse.
-                    var cuts: [poly.max_depth]EntityInstance = undefined;
-                    var n: usize = 0;
-                    var base = item;
-                    while (base.isType("IFCBOOLEANCLIPPINGRESULT") and n < cuts.len) {
-                        if (!mapping_mod.sameType(base.enumAt(0) orelse break, ".DIFFERENCE.")) break;
-                        const cut = file.refAt(base, 2) orelse break;
-                        if (!cut.isType("IFCPOLYGONALBOUNDEDHALFSPACE")) break;
-                        cuts[n] = cut;
-                        n += 1;
-                        base = file.refAt(base, 1) orelse break;
-                    }
-                    if (base.isType("IFCEXTRUDEDAREASOLID") and n > 0) {
-                        var lhs = (try mapBodyItemMeshWithBooleans(mesh_alloc, openings_index, file, alloc, base, accum, host, subtract_voids, placement, null, &frame, issues, quality, null)) orelse return booleanIssue(issues, err, .unsupported_operand, base.id);
-                        defer lhs.deinit();
-                        for (0..@min(n, 4)) |start| {
-                            var current = lhs.clone(mesh_alloc) catch |failure| {
-                                try errors.propagateResource(failure);
-                                return error.BooleanOperationFailed;
-                            };
-                            var complete = false;
-                            defer if (!complete) current.deinit();
-                            for (0..n) |k| {
-                                const next = poly.subtractBounded(mesh_alloc, alloc, file, cuts[(n - 1 - k + start) % n], current) catch |failure| {
-                                    try errors.propagateResource(failure);
-                                    break;
-                                };
-                                current.deinit();
-                                current = next;
-                            } else {
-                                complete = true;
-                                return current;
-                            }
-                        }
-                    }
-                }
-            };
-            if (file.refAt(second_ref, 0)) |surface| if (!surface.isType("IFCPLANE")) return booleanIssue(issues, error.UnsupportedBooleanOperand, .unsupported_operand, second_ref.id);
-        } else if (!second_ref.isType("IFCHALFSPACESOLID") and (!second_ref.isType("IFCEXTRUDEDAREASOLID") or @call(.never_inline, hasVoidedProfile, .{ file, second_ref }))) {
-            // The standalone clipping reader keeps its existing operand contract.
-            // Clipping nodes inside a general boolean tree are evaluated in f64.
-            if (mapping_mod.sameType(tn, "IFCBOOLEANCLIPPINGRESULT")) return booleanIssue(issues, error.UnsupportedBooleanOperand, .unsupported_operand, second_ref.id);
-            return poly.evaluateBooleanTree(mesh_alloc, openings_index, file, alloc, item, accum, host, subtract_voids, placement, boolean_parent, issues, quality);
-        }
+    if (item.isType("IFCBOOLEANCLIPPINGRESULT") or item.isType("IFCBOOLEANRESULT"))
+        return try poly.evaluateBooleanTree(mesh_alloc, openings_index, file, item, accum, placement, issues, quality);
 
-        var first_mesh = (try mapBodyItemMeshWithBooleans(mesh_alloc, openings_index, file, alloc, first_ref, accum, host, subtract_voids, placement, null, &frame, issues, quality, null)) orelse return booleanIssue(issues, error.UnsupportedBooleanOperand, .unsupported_operand, first_ref.id);
-        defer first_mesh.deinit();
-
-        if (bounded or second_ref.isType("IFCHALFSPACESOLID")) {
-            var plane_issues: diagnostics.Issues = .{};
-            const plane = mapping_mod.mapHalfSpaceSolidReported(file, second_ref, &plane_issues);
-            if (issues) |observed| observed.merge(plane_issues) else if (plane_issues.has(.invalid_placement) or plane_issues.has(.unsupported_placement)) return error.IncompleteGeometry;
-            if (plane) |resolved_plane| {
-                const origin = accum.transformPoint(resolved_plane.origin);
-                // The mapped normal points into the complement (the side DIFFERENCE keeps),
-                // while clipMeshByPlane keeps the non-positive side of its normal: negate.
-                const mapped = affine.normal(resolved_plane.normal) orelse return booleanIssue(issues, error.InvalidBoolean, .invalid_placement, second_ref.id);
-                const normal = .{ -mapped[0], -mapped[1], -mapped[2] };
-                if (bounded) return try subtractPolygonalHalfSpace(mesh_alloc, file, alloc, first_mesh, item, second_ref, accum, placement, origin, normal, issues, quality);
-                // Two caps with 12 corners and at least two chords at four
-                // roots or tips. Skip the chain walk for ordinary box cuts.
-                if (first_mesh.nv >= 40 and first_mesh.nv % 8 == 0 and
-                    first_mesh.nt == 2 * @as(usize, first_mesh.nv) - 4 and
-                    (!subtract_voids or host == null or !openings_index.contains(host.?.id)) and
-                    isRoundedISectionSweep(file, first_ref))
-                {
-                    if (pure_mesh_mod.clipExtrusionEnd(mesh_alloc, first_mesh, origin, normal) catch |err| fallback: {
-                        try errors.propagateResource(err);
-                        break :fallback null;
-                    }) |cut| return cut;
-                }
-                if (pure_mesh_mod.clipMeshByPlane(mesh_alloc, alloc, first_mesh, origin, normal)) |clipped| {
-                    return clipped;
-                } else |err| {
-                    if (err == error.InvalidPolygon and accum.isIdentity() and first_ref.isType("IFCBOOLEANCLIPPINGRESULT") and
-                        (!subtract_voids or host == null or !openings_index.contains(host.?.id)) and !plane_issues.incomplete())
-                    {
-                        if (poly.clipTiledEnd(mesh_alloc, alloc, file, first_ref, .{ .origin = origin, .inward = mapped }) catch |failure| failed: {
-                            try errors.propagateResource(failure);
-                            break :failed null;
-                        }) |solid| return solid;
-                    }
-                    // A plane through an extrusion corner can intersect the
-                    // rounded f32 edge just short of its endpoint. Recompute
-                    // the cut in source f64 and certify its rounded boundary.
-                    if (err == error.InvalidPolygon and first_ref.isType("IFCEXTRUDEDAREASOLID")) {
-                        if (poly.evaluateBooleanTree(mesh_alloc, openings_index, file, alloc, item, accum, host, subtract_voids, placement, boolean_parent, null, quality)) |solid| return solid else |failure| try errors.propagateResource(failure);
-                    }
-                    return try booleanMeshFailure(mesh_alloc, err, issues, item.id, second_ref.id);
-                }
-            }
-            return booleanIssue(issues, error.InvalidBoolean, .invalid_attribute, second_ref.id);
-        }
-
-        if (issues == null and invalidSolidPlacement(file, second_ref)) return error.IncompleteGeometry;
-        const local_quality = transformedQuality(quality, placement, accum, issues) catch |err| {
-            try errors.propagateResource(err);
-            return booleanIssue(issues, error.InvalidBoolean, .invalid_placement, second_ref.id);
-        };
-        const node = (mapping_mod.mapExtrudedAreaSolidWithQuality(file, alloc, second_ref, issues, local_quality) catch |err| {
-            try errors.propagateResource(err);
-            return booleanIssue(issues, error.InvalidBoolean, .invalid_attribute, second_ref.id);
-        }) orelse return booleanIssue(issues, error.UnsupportedBooleanOperand, .unsupported_operand, second_ref.id);
-        if (node != .extrude) return booleanIssue(issues, error.UnsupportedBooleanOperand, .unsupported_operand, second_ref.id);
-        const op_ex = try transformExtrude(alloc, node.extrude, accum);
-        defer alloc.free(op_ex.base_loop);
-        const protected_caps: [2]bool = if (accum.isIdentity() and !(subtract_voids and if (host) |h| openings_index.contains(h.id) else false))
-            try @import("csg_source_cap.zig").protectedCaps(max_boolean_depth, alloc, file, first_ref, second_ref, local_quality)
-        else
-            .{ false, false };
-        return pure_mesh_mod.subtractPrismProtectingCaps(mesh_alloc, alloc, first_mesh, op_ex.base_loop, op_ex.dir, op_ex.depth, protected_caps) catch |err| {
-            try errors.propagateResource(err);
-            if (err != error.EmptyMesh and item.isType("IFCBOOLEANRESULT")) return poly.evaluateBooleanTree(mesh_alloc, openings_index, file, alloc, item, accum, host, subtract_voids, placement, boolean_parent, issues, quality);
-            return try booleanMeshFailure(mesh_alloc, err, issues, item.id, second_ref.id);
-        };
-    }
-
-    return mapAdditionalSolid(mesh_alloc, openings_index, file, alloc, item, accum, host, subtract_voids, placement, boolean_parent, issues, quality, error_out);
+    return mapAdditionalSolid(mesh_alloc, openings_index, file, alloc, item, accum, host, placement, issues, quality, error_out);
 }
 
 pub const PolyContext = struct {
-    pub const orthogonal_openings = @import("orthogonal_openings.zig");
-    pub const product_precision = productItemPrecision;
-    pub const length_scale = @import("../units.zig").resolveLengthStrict;
     pub const bridge_holes = @import("bridge_holes.zig");
     pub const step_fixture = @import("../testing/step_fixture.zig");
     pub const step_parser = @import("../parser/parser.zig");
@@ -4323,8 +3608,6 @@ pub const PolyContext = struct {
     pub const file = @import("../parser/ifc_file.zig");
     pub const entity = entity_mod;
     pub const mesh_ops = pure_mesh_mod;
-    pub const mesh = mesh_mod;
-    pub const frame = BooleanFrame;
     pub const GeomError = Error;
     pub const Instance = EntityInstance;
     pub const SchemaFile = IfcFile;
@@ -4343,33 +3626,24 @@ pub const PolyContext = struct {
     pub const issue = booleanIssue;
     pub const transform_quality = transformedQuality;
     pub const affine = AffineFrame.init;
-    pub const mat_mul = mapping_mod.Mat4.mul;
     pub const build_mesh = buildMeshFromIndexedFaceted;
-    pub const volume6 = meshSignedVolume6;
     pub const errors_mod = errors;
     pub const MeshType = Mesh;
     pub const tapered = @import("tapered_extrude.zig");
     pub const limit = @import("../limited_allocator.zig");
-    pub const vertex_maps = @import("faceted_vertex_maps.zig");
 };
 const poly = @import("poly_csg.zig");
 
 const primitives = @import("csg_primitives.zig");
 
-noinline fn mapAdditionalSolid(mesh_alloc: std.mem.Allocator, openings: *const void_graph_mod.OpeningsIndex, file: *IfcFile, alloc: std.mem.Allocator, item: EntityInstance, accum: mapping_mod.Mat4, host: ?EntityInstance, subtract_voids: bool, placement: mapping_mod.Mat4, parent: ?*const BooleanFrame, issues: ?*diagnostics.Issues, quality: ?curve_quality.Resolved, error_out: ?*?absolute.Bound) Error!?Mesh {
+noinline fn mapAdditionalSolid(mesh_alloc: std.mem.Allocator, openings: *const void_graph_mod.OpeningsIndex, file: *IfcFile, alloc: std.mem.Allocator, item: EntityInstance, accum: mapping_mod.Mat4, host: ?EntityInstance, placement: mapping_mod.Mat4, issues: ?*diagnostics.Issues, quality: ?curve_quality.Resolved, error_out: ?*?absolute.Bound) Error!?Mesh {
     @branchHint(.cold);
     if (mapping_mod.sameType(item.type_name, "IFCCSGSOLID")) {
-        var ancestor = parent;
-        while (ancestor) |p| : (ancestor = p.parent) {
-            if (p.id == item.id) return booleanIssue(issues, error.BooleanCycle, .cycle, item.id);
-        }
-        const frame = BooleanFrame{ .id = item.id, .depth = if (parent) |p| p.depth + 1 else 1, .parent = parent };
-        if (frame.depth > max_boolean_depth) return booleanIssue(issues, error.BooleanDepthExceeded, .depth_limit, item.id);
         const root = try booleanReference(file, item, 0, issues);
-        if (root.id == item.id) return booleanIssue(issues, error.BooleanCycle, .cycle, root.id);
-        if (!mapping_mod.sameType(root.type_name, "IFCBOOLEANRESULT") and !mapping_mod.sameType(root.type_name, "IFCBOOLEANCLIPPINGRESULT") and primitives.kind(root) == null)
-            return booleanIssue(issues, error.InvalidBoolean, .unexpected_type, root.id);
-        return mapBodyItemMeshWithBooleans(mesh_alloc, openings, file, alloc, root, accum, host, subtract_voids, placement, null, &frame, issues, quality, null);
+        if (root.isType("IFCBOOLEANRESULT") or root.isType("IFCBOOLEANCLIPPINGRESULT"))
+            return try poly.evaluateBooleanTree(mesh_alloc, openings, file, root, accum, placement, issues, quality);
+        if (primitives.kind(root) == null) return booleanIssue(issues, error.InvalidBoolean, .unexpected_type, root.id);
+        return mapAdditionalSolid(mesh_alloc, openings, file, alloc, root, accum, host, placement, issues, quality, error_out);
     }
     const tapered = mapping_mod.sameType(item.type_name, "IFCEXTRUDEDAREASOLIDTAPERED");
     const kind = primitives.kind(item);
@@ -4391,7 +3665,7 @@ noinline fn mapAdditionalSolid(mesh_alloc: std.mem.Allocator, openings: *const v
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     var used_precision = false;
-    const faces = (if (kind) |shape| primitives.build(arena.allocator(), item, shape, local_quality) else @import("tapered_extrude.zig").build(file, arena.allocator(), item, transform, frame.reflected, local_quality, if (parent == null and error_out != null) host else null, &used_precision)) catch |err| {
+    const faces = (if (kind) |shape| primitives.build(arena.allocator(), item, shape, local_quality) else @import("tapered_extrude.zig").build(file, arena.allocator(), item, transform, frame.reflected, local_quality, if (error_out != null) host else null, &used_precision)) catch |err| {
         try errors.propagateResource(err);
         switch (err) {
             error.InvalidDimension => diagnostics.noteDetail(issues, .invalid_geometry, .invalid_dimension, item.id),
@@ -4412,7 +3686,7 @@ noinline fn mapAdditionalSolid(mesh_alloc: std.mem.Allocator, openings: *const v
     return mesh;
 }
 
-test "CSG wrapper is a clipping operand and shares the boolean depth budget" {
+test "CSG wrapper is a clipping operand" {
     const a = std.testing.allocator;
     const source = @import("../testing/step_fixture.zig").document("IFC4", &.{
         "#1=IFCCARTESIANPOINT((0.,0.,0.));",        "#2=IFCAXIS2PLACEMENT3D(#1,$,$);",
@@ -4426,12 +3700,10 @@ test "CSG wrapper is a clipping operand and shares the boolean depth budget" {
     const openings: void_graph_mod.OpeningsIndex = .empty;
     const identity = mapping_mod.Mat4.identity();
     var issues = diagnostics.Issues{};
-    var clipped = (try mapBodyItemMeshWithBooleans(a, &openings, &file, a, file.byId(9).?, identity, null, false, identity, null, null, &issues, null, null)).?;
+    var clipped = (try mapBodyItemMeshWithBooleans(a, &openings, &file, a, file.byId(9).?, identity, null, false, identity, null, &issues, null, null)).?;
     defer clipped.deinit();
     try std.testing.expectApproxEqAbs(@as(f64, 72), meshSignedVolume6(clipped), 1e-5);
-    const parent = BooleanFrame{ .id = 10, .depth = max_boolean_depth, .parent = null };
-    try std.testing.expectError(error.BooleanDepthExceeded, mapBodyItemMeshWithBooleans(a, &openings, &file, a, file.byId(4).?, identity, null, false, identity, null, &parent, &issues, null, null));
-    try std.testing.expect(issues.has(.boolean_depth));
+    try std.testing.expect(!issues.incomplete());
 }
 
 noinline fn additionalPosition(file: *const IfcFile, item: EntityInstance, tapered: bool) ?mapping_mod.Mat4 {
@@ -4457,22 +3729,6 @@ fn transformedQuality(quality: ?curve_quality.Resolved, placement: mapping_mod.M
     } else null;
 }
 
-fn isRoundedISectionSweep(file: *const IfcFile, item: EntityInstance) bool {
-    var base = item;
-    var depth: usize = 0;
-    while (base.isType("IFCBOOLEANCLIPPINGRESULT")) : (depth += 1) {
-        if (depth == max_boolean_depth or !std.ascii.eqlIgnoreCase(base.enumAt(0) orelse return false, ".DIFFERENCE.")) return false;
-        const plane = file.refAt(base, 2) orelse return false;
-        if (!plane.isType("IFCHALFSPACESOLID")) return false;
-        base = file.refAt(base, 1) orelse return false;
-    }
-    if (!base.isType("IFCEXTRUDEDAREASOLID")) return false;
-    const profile = file.refAt(base, 0) orelse return false;
-    if (!profile.isType("IFCISHAPEPROFILEDEF")) return false;
-    for (7..9) |i| if (profile.valueAt(i)) |v| if ((v.asReal() orelse 0) > 0) return true;
-    return false;
-}
-
 fn booleanIssue(issues: ?*diagnostics.Issues, err: Error, detail: diagnostics.Detail, sub_id: u64) Error {
     const reason: diagnostics.Reason = switch (err) {
         error.UnsupportedBooleanOperator, error.UnsupportedBooleanOperand => .unsupported_boolean,
@@ -4495,57 +3751,13 @@ fn booleanReference(file: *const IfcFile, item: EntityInstance, index: usize, is
     };
 }
 
-fn subtractPolygonalHalfSpace(
-    mesh_alloc: std.mem.Allocator,
-    file: *const IfcFile,
-    alloc: std.mem.Allocator,
-    mesh: Mesh,
-    item: EntityInstance,
-    half_space: EntityInstance,
-    accum: mapping_mod.Mat4,
-    placement: mapping_mod.Mat4,
-    origin: taxonomy_mod.Point3,
-    normal: taxonomy_mod.Vec3,
-    issues: ?*diagnostics.Issues,
-    quality: ?curve_quality.Resolved,
-) Error!Mesh {
-    const local_quality = transformedQuality(quality, placement, accum, issues) catch |err| {
-        try errors.propagateResource(err);
-        return booleanIssue(issues, error.InvalidBoolean, .invalid_placement, half_space.id);
-    };
-    const boundary = mapping_mod.mapHalfSpaceBoundary(file, alloc, half_space, issues, local_quality) catch |err| {
-        try errors.propagateResource(err);
-        if (err == error.UnsupportedEntity) return booleanIssue(issues, error.UnsupportedBooleanOperand, .unsupported_operand, half_space.id);
-        return booleanIssue(issues, error.InvalidBoolean, .invalid_attribute, half_space.id);
-    };
-    defer alloc.free(boundary.points);
-    const frame = mapping_mod.Mat4.mul(accum, boundary.frame);
-    const loop = try alloc.alloc(taxonomy_mod.Point3, boundary.points.len);
-    defer alloc.free(loop);
-    for (boundary.points, loop) |p, *out| out.* = frame.transformPoint(.{ p[0], p[1], 0 });
-    return pure_mesh_mod.subtractBoundedHalfSpace(mesh_alloc, alloc, mesh, origin, normal, loop, frame.transformVec(.{ 0, 0, 1 })) catch |err| {
-        // Too many points or cuts lose this item, not the whole product.
-        if (err == error.MeshTooLarge) return booleanIssue(issues, error.UnsupportedBooleanOperand, .unsupported_operand, half_space.id);
-        return try booleanMeshFailure(mesh_alloc, err, issues, item.id, half_space.id);
-    };
-}
-
-fn booleanMeshFailure(allocator: std.mem.Allocator, err: anyerror, issues: ?*diagnostics.Issues, item_id: u64, operand_id: u64) Error!Mesh {
-    return switch (err) {
-        error.EmptyMesh => Mesh.empty(allocator),
-        error.OutOfMemory => error.OutOfMemory,
-        error.MeshTooLarge => error.GeometryTooLarge,
-        error.NonConvexPrism => booleanIssue(issues, error.UnsupportedBooleanOperand, .unsupported_operand, operand_id),
-        else => booleanIssue(issues, error.BooleanOperationFailed, .boolean_operation_failed, item_id),
-    };
-}
-
 const HostOpenings = struct {
     host: EntityInstance,
     index: *const void_graph_mod.OpeningsIndex,
     world_to_host: mapping_mod.Mat4,
     quality: ?curve_quality.Resolved,
-    incomplete: *bool,
+    /// Set when the profile cannot take up the openings.
+    pending: *bool,
 };
 
 pub fn hasVoidedProfile(file: *const IfcFile, item: EntityInstance) bool {
@@ -4687,13 +3899,7 @@ fn mapExtrudeWithVoidsMeshMeasured(
     };
     if (host_openings) |opening| {
         if (opening.index.contains(opening.host.id)) {
-            // General clipping returns closed fragments with internal caps.
-            // Keep the original profile and report unsupported openings explicitly.
-            if (issues) |seen| {
-                const disjoint = seen.opening_no_intersection_id;
-                seen.addDetail(.opening_fallback, if (disjoint != 0) .opening_no_intersection else .unsupported_opening, if (disjoint != 0) disjoint else firstOpeningId(opening.index, opening.host.id));
-            }
-            opening.incomplete.* = true;
+            opening.pending.* = true;
         }
     }
     if (used_precision and (if (measured) |out| out.* == null else true)) {
@@ -5170,9 +4376,10 @@ fn walkElementGroupedCore(
         var defer_map_translation = false;
         var axis_voided_retry = false;
         var adopted_preview_matches = false;
-        // Faceted opening fallback returns the unchanged host mesh; the report
-        // remains partial. Boolean operands never receive a measurement.
-        const ordinary_faceted = ordinaryFacetedItem(bi.item);
+        // Openings and booleans make a new solid. The bounds that measure how
+        // closely a mesh follows its source faces do not apply to it.
+        const opened = subtract_voids and openings_index.contains(inst.id);
+        const ordinary_faceted = !opened and ordinaryFacetedItem(bi.item);
         var mapped_source: ?MappedSourceSelection = null;
         const analytical = product_analytical;
         var ordinary_context_valid = true;
@@ -5798,7 +5005,7 @@ test "invalid inherited opening placement keeps the part and its valid cuts" {
     try std.testing.expectError(error.IncompleteGeometry, GroupedTestGeometry.init(a, &file, part, .{ .diagnostics = &strict }));
 }
 
-test "an oversized opening preserves earlier cuts and fails strict preparation" {
+test "an opening with hundreds of concave corners cuts beside a plain one" {
     const a = std.testing.allocator;
     const src = step_fixture.document("IFC4", &.{
         "#1=IFCDIRECTION((0.,0.,1.));",
@@ -5818,7 +5025,6 @@ test "an oversized opening preserves earlier cuts and fails strict preparation" 
         "#15=IFCPRODUCTDEFINITIONSHAPE($,$,(#14));",
         "#16=IFCOPENINGELEMENT('cut',$,$,$,$,#4,#15,$,$);",
         "#17=IFCRELVOIDSELEMENT('r',$,$,$,#9,#16);",
-        // A concave opening beyond the prism decomposition limit.
         "#20=IFCCARTESIANPOINTLIST2D((" ++ comptime zigzag: {
             @setEvalBranchQuota(100_000);
             var points: []const u8 = "(0.,-1.)";
@@ -5835,19 +5041,13 @@ test "an oversized opening preserves earlier cuts and fails strict preparation" 
     });
     var file = try parser.parseBytes(a, src, "large-opening.ifc");
     defer file.deinit();
-    const wall = file.byId(9).?;
-    var records: [4]diagnostics.Record = undefined;
-    var report = diagnostics.Report{ .records = &records };
-    var partial = try GroupedTestGeometry.init(a, &file, wall, .{ .diagnostics = &report });
-    defer partial.deinit();
-    try std.testing.expectApproxEqAbs(@as(f64, 440000), signedVolume(try partial.onlyMesh()), 1e-4);
-    try std.testing.expectEqual(1, report.counts.products[@backingInt(diagnostics.Outcome.partial)]);
-    try std.testing.expectEqual(1, report.details().len);
-    try std.testing.expectEqual(diagnostics.Reason.opening_fallback, report.details()[0].reason);
-    try std.testing.expectEqual(diagnostics.Detail.resource_limit, report.details()[0].detail);
-    try std.testing.expectEqual(26, report.details()[0].sub_id);
     var strict = diagnostics.Report{ .mode = .strict };
-    try std.testing.expectError(error.IncompleteGeometry, GroupedTestGeometry.init(a, &file, wall, .{ .diagnostics = &strict }));
+    var cut = try GroupedTestGeometry.init(a, &file, file.byId(9).?, .{ .diagnostics = &strict });
+    defer cut.deinit();
+    const mesh = try cut.onlyMesh();
+    try std.testing.expectApproxEqAbs(@as(f64, 480000 - 40000 - 299 * 2.5 * 30), signedVolume(mesh), 0.1);
+    try std.testing.expect(mesh.nt < 1300);
+    try std.testing.expectEqual(1, strict.counts.products[@backingInt(diagnostics.Outcome.complete)]);
 }
 
 test "IfcRelVoidsElement subtracts an opening from its host wall" {
@@ -6163,42 +5363,6 @@ test "IfcAdvancedBrep opening uses the opening placement and requires a closed s
     }
 }
 
-test "through rectangles cut a sloped wall at different sill heights" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const across: taxonomy_mod.Point3 = .{ 0, 1, 0 };
-    const wall = try poly.extrude(a, &.{ .{ 0, 0, 0 }, .{ 0, 0, 3 }, .{ 5, 0, 4 }, .{ 5, 0, 0 } }, across, 0.5);
-    const left = try poly.extrude(a, &.{ .{ 1, -1, 1 }, .{ 1, -1, 2 }, .{ 2, -1, 2 }, .{ 2, -1, 1 } }, across, 2);
-    const right = try poly.extrude(a, &.{ .{ 3, -1, 0.5 }, .{ 3, -1, 2 }, .{ 4, -1, 2 }, .{ 4, -1, 0.5 } }, across, 2);
-    const base = (try buildMeshFromIndexedFaceted(a, wall, null)).?;
-    const cut = (try cutThroughRectangles(a, base, poly.Box.of(wall.verts), &.{ left, right }, a)).?;
-    try std.testing.expectApproxEqAbs(@as(f64, 7.5), signedVolume(cut), 1e-5);
-    try std.testing.expect(@import("orthogonal_openings.zig").throughRectangle(wall, 0, 0.5) == null);
-}
-
-test "orthogonal openings preserve steps and reject colliding f32 planes" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const orthogonal = @import("orthogonal_openings.zig");
-    const host = try poly.extrude(a, &.{ .{ 0, 0, 0 }, .{ 4, 0, 0 }, .{ 4, 1, 0 }, .{ 0, 1, 0 } }, .{ 0, 0, 1 }, 3);
-    const stepped = try poly.extrude(a, &.{ .{ 1, 0, 0 }, .{ 3, 0, 0 }, .{ 3, 0.25, 0 }, .{ 2, 0.25, 0 }, .{ 2, 1, 0 }, .{ 1, 1, 0 } }, .{ 0, 0, 1 }, 2);
-    try std.testing.expect(orthogonal.throughRectangle(stepped, 0, 1) == null);
-    const narrow = orthogonal.throughRectangle(stepped, 0.25, 1).?;
-    try std.testing.expectEqual(1.0, narrow[0][0]);
-    try std.testing.expectEqual(2.0, narrow[1][0]);
-    const grid = (try orthogonal.subtract(a, host, &.{stepped})).?;
-    var budget: poly.Budget = .{};
-    try poly.validate(a, &budget, grid);
-    const mesh = (try buildMeshFromIndexedFaceted(a, grid, null)).?;
-    try std.testing.expectApproxEqAbs(@as(f64, 9.5), signedVolume(mesh), 1e-6);
-
-    const far = try poly.extrude(a, &.{ .{ 1000000, 0, 0 }, .{ 1000004, 0, 0 }, .{ 1000004, 1, 0 }, .{ 1000000, 1, 0 } }, .{ 0, 0, 1 }, 3);
-    const slit = try poly.extrude(a, &.{ .{ 1000001, 0, 0 }, .{ 1000001.01, 0, 0 }, .{ 1000001.01, 1, 0 }, .{ 1000001, 1, 0 } }, .{ 0, 0, 1 }, 2);
-    try std.testing.expect(try orthogonal.subtract(a, far, &.{slit}) == null);
-}
-
 test "IfcFacetedBrep box resolves via direct passthrough" {
     const a = std.testing.allocator;
     const src = step_fixture.document("IFC4", &.{
@@ -6265,7 +5429,7 @@ test "IfcFacetedBrep box resolves via direct passthrough" {
     try std.testing.expectApproxEqAbs(@as(f64, 1.0), maxp[2], 1e-4);
 }
 
-test "clipped near-collinear extrusion uses only the selected outer context precision" {
+test "clipping a near-collinear extrusion succeeds whatever precision its context declares" {
     const a = std.testing.allocator;
     const src = step_fixture.document("IFC2X3", &.{
         test_model_context,
@@ -6300,10 +5464,12 @@ test "clipped near-collinear extrusion uses only the selected outer context prec
     defer scratch.deinit();
     const openings: void_graph_mod.OpeningsIndex = .empty;
     const identity = mapping_mod.Mat4.identity();
-    var mesh = (try mapBodyItemMeshUncached(a, &openings, &file, scratch.allocator(), file.byId(17).?, identity, file.byId(22), true, identity, null, null, null, null)).?;
-    defer mesh.deinit();
-    try std.testing.expectApproxEqAbs(@as(f64, 8), signedVolume(mesh), 1e-5);
-    try std.testing.expectError(error.IncompleteGeometry, mapBodyItemMeshUncached(a, &openings, &file, scratch.allocator(), file.byId(17).?, identity, file.byId(33), true, identity, null, null, null, null));
+    for ([_]u64{ 22, 33 }) |wall| {
+        var mesh = (try mapBodyItemMeshUncached(a, &openings, &file, scratch.allocator(), file.byId(17).?, identity, file.byId(wall), true, identity, null, null, null, null)).?;
+        defer mesh.deinit();
+        try std.testing.expectApproxEqAbs(@as(f64, 8), signedVolume(mesh), 1e-5);
+        try std.testing.expectEqual(12, mesh.nt);
+    }
 }
 
 test "IfcBooleanClippingResult subtracts an extruded operand" {
@@ -7130,7 +6296,7 @@ pub fn ordinaryExtrusionPrecision(alloc: std.mem.Allocator, file: *const IfcFile
     return ordinaryProductPrecision(file, product, selected.item, true);
 }
 
-test "nested CSG and oblique bounded half-spaces use the polyhedral depth limit" {
+test "nested CSG and oblique bounded half-spaces" {
     const a = std.testing.allocator;
     const source = @import("../testing/step_fixture.zig").document("IFC4", &.{
         "#1=IFCCARTESIANPOINT((0.,0.,0.));",            "#2=IFCAXIS2PLACEMENT3D(#1,$,$);",
@@ -7151,24 +6317,21 @@ test "nested CSG and oblique bounded half-spaces use the polyhedral depth limit"
     const openings: void_graph_mod.OpeningsIndex = .empty;
     const id = mapping_mod.Mat4.identity();
     var issues = diagnostics.Issues{};
-    var result = (try mapBodyItemMeshWithBooleans(a, &openings, &file, a, file.byId(16).?, id, null, false, id, null, null, &issues, null, null)).?;
+    var result = (try mapBodyItemMeshWithBooleans(a, &openings, &file, a, file.byId(16).?, id, null, false, id, null, &issues, null, null)).?;
     defer result.deinit();
     // Removed depth z = 1 + y/2 averages 2 over the 2 x 2 square.
     try std.testing.expectApproxEqAbs(@as(f64, 56 * 6), meshSignedVolume6(result), 1e-5);
     // The concave boundary leaves out a triangle of area 1 at mean y = 11/6.
-    var concave = (try mapBodyItemMeshWithBooleans(a, &openings, &file, a, file.byId(20).?, id, null, false, id, null, null, &issues, null, null)).?;
+    var concave = (try mapBodyItemMeshWithBooleans(a, &openings, &file, a, file.byId(20).?, id, null, false, id, null, &issues, null, null)).?;
     defer concave.deinit();
     try std.testing.expectApproxEqAbs(@as(f64, 64 - 8 + 23.0 / 12.0), meshSignedVolume6(concave) / 6, 1e-5);
     try std.testing.expect(!issues.incomplete());
-    var scoped = (try mapBodyItemMeshWithBooleans(a, &openings, &file, a, file.byId(23).?, id, null, false, id, null, null, null, null, null)).?;
+    var scoped = (try mapBodyItemMeshWithBooleans(a, &openings, &file, a, file.byId(23).?, id, null, false, id, null, null, null, null)).?;
     defer scoped.deinit();
     try std.testing.expectApproxEqAbs(meshSignedVolume6(result), meshSignedVolume6(scoped), 1e-5);
-    var clipped = (try mapBodyItemMeshWithBooleans(a, &openings, &file, a, file.byId(22).?, id, null, false, id, null, null, null, null, null)).?;
+    var clipped = (try mapBodyItemMeshWithBooleans(a, &openings, &file, a, file.byId(22).?, id, null, false, id, null, null, null, null)).?;
     defer clipped.deinit();
     try std.testing.expectApproxEqAbs(meshSignedVolume6(result), meshSignedVolume6(clipped), 1e-5);
-    const parent = BooleanFrame{ .id = 999, .depth = poly.max_depth, .parent = null };
-    try std.testing.expectError(error.BooleanDepthExceeded, mapBodyItemMeshWithBooleans(a, &openings, &file, a, file.byId(15).?, id, null, false, id, null, &parent, &issues, null, null));
-    try std.testing.expect(issues.has(.boolean_depth));
 }
 
 test "adjacent bounded roof cuts preserve a doorway through a thin wall" {
@@ -7280,7 +6443,7 @@ test "polygonal clipping results cut solids, walls with openings and mapped wall
         "#54=IFCPOLYGONALBOUNDEDHALFSPACE(#53,.F.,#2,#34);",
         "#55=IFCBOOLEANCLIPPINGRESULT(.DIFFERENCE.,#7,#54);",
         // An open boundary, one with gaps, a missing agreement flag, and a
-        // concave boundary with more points than the cut supports.
+        // concave boundary with hundreds of points.
         "#60=IFCPOLYLINE((#30,#31,#32,#33));",
         "#61=IFCPOLYGONALBOUNDEDHALFSPACE(#26,.F.,#2,#60);",
         "#62=IFCBOOLEANCLIPPINGRESULT(.DIFFERENCE.,#7,#61);",
@@ -7322,19 +6485,13 @@ test "polygonal clipping results cut solids, walls with openings and mapped wall
             .{ 47, false, 12 - 1 - 1.5 },
             .{ 36, true, 12 - 1 - 1 },
             .{ 47, true, 12 - 1 - 1 - 1.5 },
+            .{ 75, false, 12 - 4 },
         }) |expected| {
             const item, const cut_openings, const volume = expected;
             // Openings are placed by the product, not by the mapping.
             if (cut_openings and scale != 1) continue;
             var issues = diagnostics.Issues{};
-            // Through openings now leave a single closed boundary. Verify the
-            // tree and the opened-host mesh path both retain the opening.
-            if (cut_openings) {
-                var solid = (try poly.evaluateBooleanTree(a, &openings, &file, a, file.byId(item).?, transform, wall, true, id, null, null, null)).?;
-                defer solid.deinit();
-                try std.testing.expectApproxEqRel(volume * scale, meshSignedVolume6(solid) / 6, 1e-6);
-            }
-            var mesh = (try mapBodyItemMeshWithBooleans(a, &openings, &file, a, file.byId(item).?, transform, wall, cut_openings, id, null, null, &issues, null, null)).?;
+            var mesh = (try mapBodyItemMeshWithBooleans(a, &openings, &file, a, file.byId(item).?, transform, wall, cut_openings, id, null, &issues, null, null)).?;
             defer mesh.deinit();
             try std.testing.expectApproxEqRel(volume * scale, meshSignedVolume6(mesh) / 6, 1e-6);
             try std.testing.expect(!issues.incomplete());
@@ -7343,14 +6500,14 @@ test "polygonal clipping results cut solids, walls with openings and mapped wall
     for ([_]u64{ 62, 69 }) |item| {
         // Drawn with the gaps closed, but reported.
         var issues = diagnostics.Issues{};
-        var mesh = (try mapBodyItemMeshWithBooleans(a, &openings, &file, a, file.byId(item).?, id, wall, false, id, null, null, &issues, null, null)).?;
+        var mesh = (try mapBodyItemMeshWithBooleans(a, &openings, &file, a, file.byId(item).?, id, wall, false, id, null, &issues, null, null)).?;
         defer mesh.deinit();
         try std.testing.expectApproxEqRel(@as(f64, 12 - 2), meshSignedVolume6(mesh) / 6, 1e-6);
         try std.testing.expect(issues.has(.invalid_geometry));
     }
-    for ([_]struct { u64, anyerror }{ .{ 52, error.BooleanOperationFailed }, .{ 55, error.UnsupportedBooleanOperand }, .{ 71, error.InvalidBoolean }, .{ 75, error.UnsupportedBooleanOperand } }) |case| {
+    for ([_]struct { u64, anyerror }{ .{ 52, error.InvalidBoolean }, .{ 55, error.UnsupportedBooleanOperand }, .{ 71, error.InvalidBoolean } }) |case| {
         var issues = diagnostics.Issues{};
-        try std.testing.expectError(case[1], mapBodyItemMeshWithBooleans(a, &openings, &file, a, file.byId(case[0]).?, id, wall, false, id, null, null, &issues, null, null));
+        try std.testing.expectError(case[1], mapBodyItemMeshWithBooleans(a, &openings, &file, a, file.byId(case[0]).?, id, wall, false, id, null, &issues, null, null));
     }
 }
 
@@ -7456,14 +6613,21 @@ test "tiled cuts on a horizontal beam can trim the opposite end" {
         "#19=IFCPOLYGONALBOUNDEDHALFSPACE(#9,.F.,#4,#17);",
         "#20=IFCBOOLEANCLIPPINGRESULT(.DIFFERENCE.,#6,#18);",
         "#21=IFCBOOLEANCLIPPINGRESULT(.DIFFERENCE.,#20,#19);",
+        "#22=IFCCARTESIANPOINT((0.25,0.,0.));",
+        "#23=IFCDIRECTION((1.,0.1,0.));",
+        "#24=IFCAXIS2PLACEMENT3D(#22,#23,#3);",
+        "#25=IFCPLANE(#24);",
+        "#26=IFCHALFSPACESOLID(#25,.T.);",
+        "#27=IFCBOOLEANCLIPPINGRESULT(.DIFFERENCE.,#21,#26);",
     });
     var file = try @import("../parser/parser.zig").parseBytes(a, source, "beam.ifc");
     defer file.deinit();
-    const item = file.byId(21).?;
-    var mesh = (try poly.clipTiledEnd(a, a, &file, item, .{ .origin = .{ 0.25, 0, 0 }, .inward = .{ 1, 0.1, 0 } })).?;
+    const id = mapping_mod.Mat4.identity();
+    var mesh = (try mapBodyItemMeshWithBooleans(a, &.empty, &file, a, file.byId(27).?, id, null, false, id, null, null, null, null)).?;
     defer mesh.deinit();
     try std.testing.expectApproxEqAbs(@as(f64, 15), meshSignedVolume6(mesh) / 6, 1e-6);
-    try std.testing.expect(try poly.clipTiledEnd(a, a, &file, item, .{ .origin = .{ 0, 0, 0 }, .inward = .{ 1, 0.1, 0 } }) == null);
+    // The seam between the two cuts is not an edge of the result.
+    try std.testing.expectEqual(12, mesh.nt);
 }
 
 test "polygonal clipping boundary follows trimmed lines and conic arcs" {
@@ -7525,7 +6689,7 @@ test "polygonal clipping boundary follows trimmed lines and conic arcs" {
     try std.testing.expectError(error.MalformedGeometry, mapping_mod.mapHalfSpaceBoundary(&file, a, file.byId(47).?, null, null));
     for ([_]struct { u64, f64 }{ .{ 18, 4 * std.math.pi }, .{ 29, 2 * std.math.pi }, .{ 37, 4 * std.math.pi }, .{ 42, 4 * std.math.pi } }) |case| {
         var issues = diagnostics.Issues{};
-        var mesh = (try mapBodyItemMeshWithBooleans(a, &openings, &file, a, file.byId(case[0]).?, id, null, false, id, null, null, &issues, null, null)).?;
+        var mesh = (try mapBodyItemMeshWithBooleans(a, &openings, &file, a, file.byId(case[0]).?, id, null, false, id, null, &issues, null, null)).?;
         defer mesh.deinit();
         // The removed half disc is one deep; sampled arcs lose under 1 % of it.
         try std.testing.expect(!issues.incomplete());

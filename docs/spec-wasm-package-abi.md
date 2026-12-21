@@ -501,7 +501,7 @@ before it has an address for an out-value. The scratch block is instance-local,
 | `-11` | `ERR_GEOMETRY` | `IfcGeometryError` |
 
 Render preparation rejects unsupported boolean operators/operands, malformed
-boolean input, cycles, and nesting beyond 64 boolean levels with `ERR_GEOMETRY`.
+boolean input, cycles, and trees of more than 65,536 nodes with `ERR_GEOMETRY`.
 The error message identifies the reason. Geometry conversion reports these
 reasons through `ERR_CONVERSION`. A boolean difference that removes the whole
 solid is a successful empty result; it does not restore the first operand.

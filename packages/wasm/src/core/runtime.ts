@@ -47,9 +47,8 @@ const WASM_TABLE_BASE = 1
 /**
  * Bytes reserved for the Zig shadow stack.
  *
- * The documented worst case, a 64-level `IfcBooleanResult` chain, uses about
- * 0.3 MiB of stack. 1 MiB leaves room for that plus the serializers' chunk
- * writers and deep placement or mapped-item nesting.
+ * 1 MiB leaves room for the serializers' chunk writers and deep placement or
+ * mapped-item nesting. Boolean trees are walked without recursion.
  */
 export const WASM_STACK_BYTES = 1 << 20
 

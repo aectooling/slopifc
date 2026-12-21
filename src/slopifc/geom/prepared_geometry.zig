@@ -1209,10 +1209,9 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             const checked: RenderBuildError!void = instance_check: {
                 const serialized = data.instance_matrices.items[16 * index ..][0..16];
                 const representation_item = data.geom_file.byId(data.representation_item_ids.items[instance.geometry_index]);
-                const ordinary_faceted = if (representation_item) |item|
-                    geom.ordinaryFacetedItem(item)
-                else
-                    false;
+                // Openings make a new solid, which no longer follows its source faces.
+                const opened = data.subtract_openings and data.preparation.openings.contains(data.model.expressIdAt(instance.entity_index));
+                const ordinary_faceted = !opened and if (representation_item) |item| geom.ordinaryFacetedItem(item) else false;
                 const measured_extrude = data.geometry_precision.items[instance.geometry_index].error_bound == .source and if (representation_item) |item| geom.measuredExtrusionItem(data.geom_file, item) else false;
                 const measured_sweep = data.geometry_precision.items[instance.geometry_index].error_bound == .source and if (representation_item) |item| item.isType("IFCSWEPTDISKSOLID") else false;
                 const measured_holed = data.geometry_precision.items[instance.geometry_index].holed_extrusion;
@@ -2406,6 +2405,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 .strict_unit_scale = strict_unit_scale,
                 .assigned_unit_scale = assigned_unit_scale,
                 .coordinate_to_origin = coordinate_to_origin,
+                .subtract_openings = subtract_openings,
                 .geometry_bounds = geometry_bounds,
                 .exclude_failed_products = exclude_failed_products,
                 .instance_matrices = instance_matrices,

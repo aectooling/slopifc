@@ -119,7 +119,7 @@ pub const reason_details: [reason_count][]const Detail = .{
     &.{ .unspecified, .invalid_attribute, .missing_reference, .non_reference_member, .invalid_placement, .unexpected_type }, // invalid_boolean
     &.{ .unspecified, .cycle }, // boolean_cycle
     &.{ .unspecified, .depth_limit }, // boolean_depth
-    &.{ .unspecified, .boolean_operation_failed }, // boolean_failed
+    &.{ .unspecified, .boolean_operation_failed, .resource_limit }, // boolean_failed
     &.{ .unspecified, .too_few_points, .triangulation_failed, .missing_reference, .invalid_point, .non_reference_member, .unexpected_type, .empty_bound, .invalid_index, .unsupported_type, .zero_area_triangle, .coincident_vertices, .self_intersecting_loop, .non_planar_loop, .welded_collapse, .degenerate_ring, .classification_limit, .precision_loss, .hole_outside_boundary, .overlapping_holes, .duplicate_points, .render_sliver, .render_damage }, // dropped_topology
     &.{ .unspecified, .invalid_point, .too_few_points, .unsupported_curve, .invalid_index, .invalid_dimension, .non_reference_member, .missing_reference, .coincident_vertices, .invalid_attribute }, // dropped_profile
     &.{ .unspecified, .out_of_memory }, // out_of_memory
@@ -199,7 +199,6 @@ pub const Issues = struct {
     cause_count: u8 = 0,
     overflow_bits: u32 = 0,
     context_id: u64 = 0,
-    opening_no_intersection_id: u64 = 0,
     pub fn add(self: *Issues, reason: Reason) void {
         self.addDetail(reason, defaultDetail(reason), 0);
     }
