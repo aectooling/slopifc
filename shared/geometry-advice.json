@@ -651,7 +651,7 @@
       "check": "Check the curve segments, connections and dimensions in the authoring tool, then export again."
     },
     "invalid_geometry:invalid_composite_closure": {
-      "happened": "The composite curve does not meet its declared closure.",
+      "happened": "A curve that must be closed does not return to its start.",
       "check": "Check the curve segments, connections and dimensions in the authoring tool, then export again."
     },
     "invalid_geometry:bend_radius": {

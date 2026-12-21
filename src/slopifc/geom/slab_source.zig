@@ -461,39 +461,147 @@ fn translatedCaps(sweep: *const Sweep, possible: []const [3]I) bool {
     return true;
 }
 
-fn segmentDistance(p: Point, a: Point, b: Point) f64 {
-    const edge = vec.sub(b, a);
-    const t = std.math.clamp(vec.dot(vec.sub(p, a), edge) / vec.dot(edge, edge), 0, 1);
-    return vec.length(vec.sub(p, vec.add(a, vec.scale(edge, t))));
+const Box = [3]I;
+
+fn minus(p: Box, q: Box) Box {
+    return .{ rounding.subtract(p[0], q[0]), rounding.subtract(p[1], q[1]), rounding.subtract(p[2], q[2]) };
 }
 
-/// Caps that were rounded separately can still bound a prism whose sides touch
-/// between them. A side moves by at most the largest difference between two
-/// stored sweeps, so simple caps with wider gaps than that stay disjoint.
-/// Lengths along a slanted sweep are measured in the profile plane.
-fn sidesStayApart(sweep: *const Sweep, possible: []const [3]I) bool {
-    var ring: [max_points]Point = undefined;
-    var variation: f64 = 0;
-    var first: Point = undefined;
-    for (0..sweep.n) |i| {
-        var moved: Point = undefined;
-        for (0..3) |k| {
-            ring[i][k] = possible[2 * i][k].low;
-            moved[k] = possible[2 * i + 1][k].low - ring[i][k];
-        }
-        if (i == 0) first = moved;
-        variation = @max(variation, vec.length(vec.sub(moved, first)));
+fn dot(p: Box, q: Box) I {
+    return frame.add(frame.add(rounding.multiply(p[0], q[0]), rounding.multiply(p[1], q[1])), rounding.multiply(p[2], q[2]));
+}
+
+fn cross(p: Box, q: Box) Box {
+    var out: Box = undefined;
+    for (0..3) |k| {
+        const i = (k + 1) % 3;
+        const j = (k + 2) % 3;
+        out[k] = rounding.subtract(rounding.multiply(p[i], q[j]), rounding.multiply(p[j], q[i]));
     }
-    const normal = vec.newellUnitNormal(ring[0..sweep.n]) orelse return false;
-    const height = @abs(vec.dot(normal, first));
-    // Both points vary, relative to `first`, at both ends of the comparison.
-    const gap = 4 * variation * vec.length(first) / height;
-    if (!std.math.isFinite(gap)) return false;
-    for (ring[0..sweep.n], 0..) |a, i| {
-        const j = (i + 1) % sweep.n;
-        for (ring[0..sweep.n], 0..) |p, k| {
-            if (k == i or k == j) continue;
-            if (!(segmentDistance(p, a, ring[j]) > gap)) return false;
+    return out;
+}
+
+fn low(p: Box) Point {
+    return .{ p[0].low, p[1].low, p[2].low };
+}
+
+/// Shortest vector from segment `cd` to segment `ab`, unless they cross.
+fn separation(a: Point, b: Point, c: Point, d: Point) Point {
+    var best: Point = .{ 0, 0, 0 };
+    var least = std.math.inf(f64);
+    for ([4][3]Point{ .{ a, c, d }, .{ b, c, d }, .{ c, a, b }, .{ d, a, b } }, 0..) |set, i| {
+        const edge = vec.sub(set[2], set[1]);
+        const t = std.math.clamp(vec.dot(vec.sub(set[0], set[1]), edge) / vec.dot(edge, edge), 0, 1);
+        const gap = vec.sub(set[0], vec.add(set[1], vec.scale(edge, t)));
+        if (vec.length(gap) < least) {
+            least = vec.length(gap);
+            best = if (i < 2) gap else vec.scale(gap, -1);
+        }
+    }
+    return best;
+}
+
+/// Planes parallel to `tangent` and to each sweep in the box, one per sweep.
+const Plane = struct {
+    sweep: Box,
+    tangent: Box,
+
+    /// Side of the plane through `from`, scaled by a positive length.
+    fn offset(self: Plane, point: Box, from: Box) I {
+        return dot(self.sweep, cross(self.tangent, minus(point, from)));
+    }
+};
+
+/// Prove that a single-ring prism bounds one outward solid when its vertices
+/// need not form flat or congruent caps. `points` interleaves base and top.
+///
+/// Every point of a side is a point of its base edge plus a part of a sweep
+/// between that edge's two endpoint sweeps. The box `sweep` holds all of them.
+/// - Each cap triangle faces its way, seen along every sweep in the box, and
+///   the sides are separated by planes parallel to it. So each cap is simple
+///   seen along any side, and a side can meet its cap only in their own edge.
+/// - The same planes keep the sides apart, except in a shared vertical edge.
+/// - One plane separates the caps, and the enclosed volume is positive.
+/// Ordinary arithmetic only proposes planes. Intervals decide, and a box that
+/// touches a plane is a refusal.
+fn boundsSolid(points: []const Box, indices: []const u32, vertex_offset: u32) bool {
+    const n = points.len / 2;
+    const origin = points[0];
+    var sweep = minus(points[1], origin);
+    for (1..n) |i| for (&sweep, minus(points[2 * i + 1], points[2 * i])) |*all, one| {
+        all.low = rounding.minF64(all.low, one.low);
+        all.high = rounding.maxF64(all.high, one.high);
+    };
+    for (sweep) |component| if (!frame.finite(component)) return false;
+
+    var volume = frame.exact(0);
+    var up: Point = .{ 0, 0, 0 };
+    for (0..indices.len / 3) |ti| {
+        const raw = indices[3 * ti ..][0..3];
+        const ids = [3]u32{ raw[0] - vertex_offset, raw[1] - vertex_offset, raw[2] - vertex_offset };
+        const area = cross(minus(points[ids[1]], points[ids[0]]), minus(points[ids[2]], points[ids[0]]));
+        volume = frame.add(volume, dot(minus(points[ids[0]], origin), area));
+        if (ids[0] % 2 != ids[1] % 2 or ids[1] % 2 != ids[2] % 2) continue;
+        const facing = dot(area, sweep);
+        if (!frame.finite(facing)) return false;
+        if (ids[0] % 2 == 0) {
+            if (facing.high >= 0) return false;
+        } else {
+            if (facing.low <= 0) return false;
+            up = vec.add(up, low(area));
+        }
+    }
+    if (!frame.finite(volume) or volume.low <= 0) return false;
+    var base = -std.math.inf(f64);
+    var top = std.math.inf(f64);
+    for (points, 0..) |point, id| {
+        const height = dot(.{ frame.exact(up[0]), frame.exact(up[1]), frame.exact(up[2]) }, minus(point, origin));
+        if (!frame.finite(height)) return false;
+        if (id % 2 == 0) base = rounding.maxF64(base, height.high) else top = rounding.minF64(top, height.low);
+    }
+    if (base >= top) return false;
+
+    // Plane proposals live in the view along the sweep, relative to one vertex.
+    const along = vec.normalize(low(sweep)) orelse return false;
+    var view: [max_points]Point = undefined;
+    for (view[0..n], 0..) |*out, i| {
+        const p = low(minus(points[2 * i], origin));
+        out.* = vec.sub(p, vec.scale(along, vec.dot(p, along)));
+    }
+    for (0..n) |i| {
+        const after_i = (i + 1) % n;
+        for (i + 1..n) |k| {
+            const after_k = (k + 1) % n;
+            const shared: ?usize = if (after_i == k) k else if (after_k == i) i else null;
+            const across = if (shared) |s| corner: {
+                const first = if (s == i) after_i else i;
+                const second = if (s == k) after_k else k;
+                break :corner vec.sub(vec.normalize(vec.sub(view[first], view[s])) orelse return false, vec.normalize(vec.sub(view[second], view[s])) orelse return false);
+            } else separation(view[i], view[after_i], view[k], view[after_k]);
+            const tangent = vec.cross(across, along);
+            const plane: Plane = .{ .sweep = sweep, .tangent = .{ frame.exact(tangent[0]), frame.exact(tangent[1]), frame.exact(tangent[2]) } };
+            if (shared) |s| {
+                const first = if (s == i) after_i else i;
+                const second = if (s == k) after_k else k;
+                for (0..2) |cap| {
+                    if (!(plane.offset(points[2 * first + cap], points[2 * s + cap]).low > 0)) return false;
+                    if (!(plane.offset(points[2 * second + cap], points[2 * s + cap]).high < 0)) return false;
+                }
+            } else {
+                var near = std.math.inf(f64);
+                var far = -std.math.inf(f64);
+                for ([4]usize{ 2 * i, 2 * i + 1, 2 * after_i, 2 * after_i + 1 }) |id| {
+                    const value = plane.offset(points[id], points[2 * i]);
+                    if (!frame.finite(value)) return false;
+                    near = rounding.minF64(near, value.low);
+                }
+                for ([4]usize{ 2 * k, 2 * k + 1, 2 * after_k, 2 * after_k + 1 }) |id| {
+                    const value = plane.offset(points[id], points[2 * i]);
+                    if (!frame.finite(value)) return false;
+                    far = rounding.maxF64(far, value.high);
+                }
+                if (near <= far) return false;
+            }
         }
     }
     return true;
@@ -546,7 +654,6 @@ fn verifySweepData(comptime metric: bool, a: std.mem.Allocator, witness: *const 
         high_source = rounding.minF64(high_source, second.low);
     }
     if (metric and !(low_source < high_source)) return false;
-    if (!translated and !sidesStayApart(witness, possible)) return false;
     comptime std.debug.assert(max_triangles <= std.math.maxInt(u16));
     var pending_ids: [max_triangles]u16 = undefined;
     const selected = pending_ids[0..nt];
@@ -618,12 +725,15 @@ fn verifySweepData(comptime metric: bool, a: std.mem.Allocator, witness: *const 
     }
     // Strict source faces prove their prescribed chains. Product face IDs then
     // glue each boundary to its opposite once; no second global edge sort.
-    return true;
+    if (translated) return true;
+    // The same proof on the source and on the stored vertices, with the same
+    // winding, also proves that rounding kept the solid's orientation.
+    return witness.ring_lens.len == 1 and boundsSolid(witness.boxes, indices, vertex_offset) and boundsSolid(possible, indices, vertex_offset);
 }
 
 /// Strict interpreted single-ring prism domain. No selected precision is read
-/// or cached. Every cap and side is proved in its own dominant projection, so
-/// the sweep may point anywhere.
+/// or cached. The sweep may point anywhere: `boundsSolid` relates the faces of
+/// a prism whose caps are not exact translations along an axis.
 pub fn verifySweepProductDomain(a: std.mem.Allocator, d: *const Sweep, indices: []const u32, vertex_offset: u32, possible: []const [3]I) error{ OutOfMemory, MeshTooLarge }!bool {
     if (d.ring_lens.len != 1) return false;
     return verifySweepData(false, a, d, indices, vertex_offset, possible, 0, null);

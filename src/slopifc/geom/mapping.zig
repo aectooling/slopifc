@@ -2547,7 +2547,7 @@ pub fn noteFailedProfile(file: *const IfcFile, item: EntityInstance, transform: 
     observed.addDetail(.profile_void_fallback, defect.detail, defect.id);
 }
 
-const ProfileDefect = struct { detail: diagnostics.Detail, id: u64 };
+pub const ProfileDefect = struct { detail: diagnostics.Detail, id: u64 };
 
 /// Classify an extrusion's rings and name the curve that is at fault.
 fn inspectProfile(file: *const IfcFile, item: EntityInstance, transform: *const Mat4, outer: []const V3, holes: []const []const V3) ProfileDefect {
@@ -2601,6 +2601,49 @@ fn extrusionDefect(file: *const IfcFile, alloc: std.mem.Allocator, item: EntityI
     }
     const defect = inspectProfile(file, item, &Mat4.identity(), outer, holes);
     return if (diagnostics.origin(.invalid_geometry, defect.detail) == .model) defect else null;
+}
+
+/// Whether each authored point of a straight boundary has two coordinates.
+/// Curves with other parts are left to the ring reader.
+fn planarPoints(file: *const IfcFile, curve: EntityInstance) bool {
+    const indexed = curve.isType("IFCINDEXEDPOLYCURVE");
+    if (!indexed and !curve.isType("IFCPOLYLINE")) return true;
+    const pool = if (indexed) file.refAt(curve, 0) orelse return false else curve;
+    if (indexed and !pool.isType("IFCCARTESIANPOINTLIST2D")) return false;
+    for (pool.listAt(0) orelse return false) |row| {
+        const count = if (indexed) (row.value.asList() orelse return false).len else count: {
+            const point = file.byId(row.value.asRef() orelse return false) orelse return false;
+            if (file.cartesianPointAt(point.id)) |packed_point| break :count packed_point.n;
+            break :count (point.listAt(0) orelse return false).len;
+        };
+        if (count != 2) return false;
+    }
+    return true;
+}
+
+/// An authoring error in a voided extrusion that the ring reader would bridge
+/// or ignore: a profile that is not an area, a depth that is not positive, or
+/// a boundary that is open or not two-dimensional. A missing profile, depth or
+/// curve is not judged here, because the reader reports it.
+pub fn voidedExtrusionDefect(file: *const IfcFile, alloc: std.mem.Allocator, item: EntityInstance, quality: ?curve_quality.Resolved) error{ OutOfMemory, GeometryTooLarge }!?ProfileDefect {
+    const profile = file.refAt(item, 0) orelse return null;
+    if (!sameType(profile.enumAt(0) orelse "", ".AREA.")) return .{ .detail = .invalid_attribute, .id = profile.id };
+    if (!((realArg(item, 3) orelse return null) > 0)) return .{ .detail = .invalid_dimension, .id = item.id };
+    if (!profile.isType("IFCARBITRARYPROFILEDEFWITHVOIDS")) return null;
+    const holes = profile.listAt(3) orelse return null;
+    for (0..holes.len + 1) |i| {
+        const id = (if (i == 0) profile.refIdAt(2) else holes[i - 1].value.asRef()) orelse continue;
+        const curve = file.byId(id) orelse continue;
+        if (!planarPoints(file, curve)) return .{ .detail = .invalid_point, .id = id };
+        var open = false;
+        const loop = closedCurveLoop2D(file, alloc, curve, null, quality, &open) catch |err| {
+            try @import("errors.zig").propagateResource(err);
+            continue;
+        };
+        if (loop) |points| alloc.free(points);
+        if (open) return .{ .detail = .invalid_composite_closure, .id = id };
+    }
+    return null;
 }
 
 /// Explain an item that produced no geometry. A cause already recorded for one

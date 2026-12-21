@@ -338,8 +338,20 @@ actually falls back, so diagnostics do not change retry or strict decisions.
 An item refused as incomplete reports the cause already recorded for one of its
 parts, such as `triangulation_failed` on a face of a Boolean operand. Otherwise
 its extrusion profiles are classified, and an authored defect names the profile
-curve at fault. A sound source reports `precision_loss`. An unusable assigned
-length unit reports `invalid_attribute`.
+curve at fault. A sound source reports `precision_loss`.
+
+A file without a length unit is read in metres. An assigned unit that cannot be
+resolved, such as a conversion that refers to itself, stops render preparation
+of faceted items with `invalid_attribute`, because their metres are unknown.
+OBJ and STEP need no scale to write a shape. They still export it in model
+units, which their unit label then calls metres, so check the size of such files.
+
+Render preparation checks a mapped extrusion with voids before it chooses how to
+read it, so the choice cannot decide validity. The profile type must be `.AREA.`
+(`invalid_attribute`, profile ID), the depth positive (`invalid_dimension`), each
+straight boundary two-dimensional (`invalid_point`, curve ID) and each boundary
+closed within 1e-7 model units (`invalid_composite_closure`, curve ID). Direct
+extrusions and OBJ/STEP keep closing such a gap with a straight line.
 
 | Reason | Detail | Origin | Meaning | What to check in the authoring tool (model origin) |
 | --- | --- | --- | --- | --- |
@@ -350,10 +362,10 @@ length unit reports `invalid_attribute`.
 | `unsupported_item` | `unsupported_curve_parameter` | engine | Explicit indexed-arc trimming or a reparameterized composite segment has no implemented parameter mapping. | — |
 | `unsupported_item` | `depth_limit` | engine | The bounded swept-disk curve traversal reached its depth limit. | — |
 | `invalid_geometry` | `disconnected_directrix` | model | Consecutive swept-disk rail segments do not join, or an internal transition is discontinuous. | Repair the gap or transition; no bridging edge is invented. |
-| `invalid_geometry` | `invalid_composite_closure` | model | The final composite transition declares closure but the bounded rail endpoints differ. Best effort retains the explicit rail as partial. | Correct the final transition to DISCONTINUOUS for an open bar. |
+| `invalid_geometry` | `invalid_composite_closure` | model | The final composite transition declares closure but the bounded rail endpoints differ. Best effort retains the explicit rail as partial. Also a profile or half-space boundary that does not return to its first point. | Correct the final transition to DISCONTINUOUS for an open bar. Close the named boundary. |
 | `invalid_geometry` | `bend_radius` | model | A circular directrix bend radius is at or below the disk radius. | Increase the bend radius or correct the section radius. |
 | `invalid_geometry` | `invalid_index` | model | A swept-disk indexed rail refers outside its point list or has malformed indices. | Repair the named segment indices. |
-| `invalid_geometry` | `invalid_point` | model | A swept-disk rail point is non-finite, not 3D, or cannot define the requested circle. | Repair the point/arc definition. |
+| `invalid_geometry` | `invalid_point` | model | A swept-disk rail point is non-finite, not 3D, or cannot define the requested circle. Also a boundary of a mapped voided profile whose points are not 2D. | Repair the point/arc definition. |
 | `invalid_geometry` | `cycle` | model | A swept-disk directrix recursively references itself. | Remove the cyclic reference. |
 | `invalid_geometry` | `invalid_direction` | model | A rail/placement direction is unusable, reverses at a join, or contradicts declared tangent continuity. | Repair the direction or transition. |
 | `invalid_geometry` | `non_reference_member` | model | A composite segment member is not an entity reference. | Repair the segment list. |

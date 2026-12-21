@@ -5190,6 +5190,16 @@ fn walkElementGroupedCore(
         // cancel the product placement (or vice versa).
         const item_transform = if (bake_product_placement) mapping_mod.Mat4.mul(placement, bi.transform) else bi.transform;
         const item_placement = if (bake_product_placement) mapping_mod.Mat4.identity() else placement;
+        // A map shares one source between occurrences. Check what its author
+        // stated before choosing a reader, so no reader decides validity.
+        if (!bake_product_placement and bi.via_map and bi.item.isType("IFCEXTRUDEDAREASOLID") and hasVoidedProfile(file, bi.item)) {
+            if (try mapping_mod.voidedExtrusionDefect(file, alloc, bi.item, context.curve_quality)) |defect| {
+                const observed = observer orelse return error.IncompleteGeometry;
+                item_issues.addDetail(.invalid_geometry, defect.detail, defect.id);
+                observed.item(bi.item.id, .failed, item_issues);
+                continue;
+            }
+        }
         var preserve_map_transform = !want_analytic and mapCacheEligible(
             openings_index,
             bi.via_map,
