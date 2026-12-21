@@ -40,6 +40,16 @@ Selections preserve source order. Count probes require a null buffer and zero
 capacity. Short buffers report the required count and write no partial results.
 Metadata projection validates all requested IDs before writing any row.
 
+Files that declare a schema release without generated tables (any `FILE_SCHEMA`
+other than `IFC2X3`, `IFC2X3TC1`, `IFC4`, `IFC4ADD2`, `IFC4ADD2TC1` and
+`IFC4X3_ADD2`) open for reads by Express ID, exact type and attribute index.
+`slopifc_native_query_type` with `subtypes` set to one then returns
+`SLOPIFC_PARSE_ERROR`, a zero count and a message naming the schema, because an
+exact match would omit the subtypes. With `subtypes` set to zero it works on every
+schema. `slopifc_native_is_a` matches only the concrete type name. GUID lookups
+and attribute names return NOT_FOUND. Geometry preparation returns
+`SLOPIFC_PARSE_ERROR` and an edit session does not open.
+
 `slopifc_native_type_counts` returns one 48-byte `SlopIfcTypeCount` per concrete
 type directly from the parser's existing index. Work and output storage scale
 with distinct types, not entity count. Result order is unspecified; callers can

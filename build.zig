@@ -277,7 +277,7 @@ pub fn build(b: *std.Build) void {
 
         // Share types with the ABI but compile the producers of rare solids for
         // size. Booleans and openings compute as much as ordinary geometry, so
-        // they retain ReleaseFast with it.
+        // poly_csg.zig stays at full speed with it.
         for ([_][]const u8{ "tapered_extrude.zig", "csg_primitives.zig" }) |name| {
             const cold = b.createModule(.{
                 .root_source_file = b.path(b.fmt("src/slopifc/geom/{s}", .{name})),

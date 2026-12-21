@@ -315,7 +315,7 @@ pub fn addSweptSolids(o: *edit.EditOverlay, base: edit.Base, input: Columns, ids
                 if (input.axis_origins.len == 0) return c.fail(o, error.InvalidSweptSolidColumns, .{ .row = row, .column = "axisOrigins" });
                 if (direction[2] != 0) return c.fail(o, error.InvalidRevolutionAxis, .{ .row = row, .column = "directions" });
                 if (input.axis_origins[i][2] != 0) return c.fail(o, error.InvalidRevolutionAxis, .{ .row = row, .column = "axisOrigins" });
-                // The reader revolves only the outline of a profile.
+                // Revolutions are authored from a single ring.
                 if (profile.len > 1) return c.fail(o, error.RevolvedProfileVoidsUnsupported, .{ .row = row, .column = "profileRingOffsets", .ring = first_ring + 1 });
                 // A line crosses the connected interior exactly when its
                 // distance is inside the open support interval.

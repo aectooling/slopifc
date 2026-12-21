@@ -81,6 +81,14 @@ first child. Lists and typed wrappers report child counts without recursively
 building managed graphs. Text is UTF-8. Express IDs use `ulong`; type IDs are
 schema-specific, with `uint.MaxValue` for unknown extension types.
 
+Files that declare a schema release without generated tables, such as `IFC4X3`,
+`IFC4X3_ADD1`, `IFC4X3_RC2` or `IFC4X2`, open for reads by Express ID, exact type
+and attribute index. `QueryType(name)` includes subtypes by default and throws
+`IfcException` on these files; pass `includeSubtypes: false` for an exact type.
+`IsA(name)` compares only the concrete type name and `FindByGuid` returns null.
+Geometry preparation and `IfcEditModel.Open` throw. The supported releases are
+`IFC2X3`, `IFC2X3TC1`, `IFC4`, `IFC4ADD2`, `IFC4ADD2TC1` and `IFC4X3_ADD2`.
+
 `GetTypeCounts()` reads exact counts from the parser's existing type index, so its
 work scales with distinct concrete types. It returns owned summaries sorted by
 type name, including separate unknown extension types. Optional progress reports

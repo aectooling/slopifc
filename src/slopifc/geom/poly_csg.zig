@@ -43,7 +43,7 @@ fn precisionOf(file: *const File) f64 {
         const value = (context.valueAt(3) orelse continue).asReal() orelse continue;
         if (std.math.isFinite(value) and value > 0 and (finest == 0 or value < finest)) finest = value;
     }
-    return if (finest > 0) finest else 1e-5 / (geom.units.resolveAssignedLength(file) orelse 1);
+    return if (finest > 0) finest else 1e-5 / (geom.units.resolveLengthStrict(file) orelse 1);
 }
 
 /// How far apart coordinates count as equal in a solid whose largest is `extent`.
@@ -374,7 +374,10 @@ const Tree = struct {
             var precision = false;
             return geom.tapered.build(file, a, item, position, false, tree.quality, null, &precision);
         }
-        if (item.isType("IFCADVANCEDBREP")) return (try mapping.advanced_brep.collect(file, a, item, .identity(), tree.quality)) orelse error.UnsupportedBooleanOperand;
+        if (item.isType("IFCADVANCEDBREP")) {
+            var work: geom.Work = .{ .cancellation = planar.cancellation };
+            return (try mapping.advanced_brep.collect(file, a, item, .identity(), tree.quality, &work)) orelse error.UnsupportedBooleanOperand;
+        }
         if (tree.shells and !geom.is_closed(file, item) and geom.ordinary_faceted(item)) return (try mapping.collectFacetedReported(file, a, item, .identity(), issues)) orelse error.UnsupportedBooleanOperand;
         if (!geom.is_closed(file, item) or geom.invalid_placement(file, item)) return error.UnsupportedBooleanOperand;
         if (item.isType("IFCFACETEDBREP") and !(try refAt(file, item, 0)).isType("IFCCLOSEDSHELL")) return error.UnsupportedBooleanOperand;
@@ -400,7 +403,7 @@ const Tree = struct {
         while (true) {
             var frame: Mat4 = .identity();
             for (middle, 0..) |x, i| frame.m[4 * i + 3] = -x;
-            const mesh = (try geom.map_item(a, tree.openings, file, a, item, frame, null, false, .identity(), null, issues, tree.quality, null)) orelse return error.UnsupportedBooleanOperand;
+            const mesh = (try geom.map_item(a, tree.openings, file, a, item, frame, null, false, .identity(), null, issues, tree.quality, null, planar.cancellation)) orelse return error.UnsupportedBooleanOperand;
             var shape = try fromMesh(a, mesh);
             const box = planar.Box.of(shape.verts);
             const center = v.scale(v.add(box.lo, box.hi), 0.5);

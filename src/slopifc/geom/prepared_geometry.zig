@@ -695,6 +695,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             error_bound: absolute.Measurement = .none,
             holed_extrusion: bool = false,
             faceted: bool = false,
+            oblique_extrusion: bool = false,
             // Placement-only residual from a completed local mesh through SI upload.
             // It confers no source, profile, opening or Boolean approval.
             placement_upload_error: absolute.Bound = .{ 0, 0, 0 },
@@ -1261,6 +1262,15 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 var loss_checked = false;
                 var recovered = false;
                 const render_checked: RenderBuildError!void = render_check: {
+                    if (data.geometry_precision.items[instance.geometry_index].oblique_extrusion) {
+                        const g = instance.geometry_index;
+                        const fields = data.vertex_data.chunks.items[data.geometry_vertex_chunk_indices.items[g]][@as(usize, data.geometry_vertex_offsets.items[g]) * data.vertex_stride ..];
+                        const corners = data.indices.chunks.items[data.geometry_index_chunk_indices.items[g]][data.geometry_index_offsets.items[g]..][0..data.geometry_index_counts.items[g]];
+                        if (!try @import("slab_source.zig").boundsPlacedPrism(data.abi_allocator, fields, data.vertex_stride, data.geometry_vertex_counts.items[g], corners, data.geometry_vertex_offsets.items[g], serialized)) {
+                            failure_detail.* = .render_precision;
+                            break :instance_check error.IncompleteGeometry;
+                        }
+                    }
                     if (marker == null and !placement_stage and (legacy_measured or (data.coordinate_to_origin and !ordinary_faceted and !measured_extrude and !measured_sweep))) {
                         const g = instance.geometry_index;
                         const chunk = data.vertex_data.chunks.items[data.geometry_vertex_chunk_indices.items[g]];
@@ -1277,9 +1287,12 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                             if (declared) |value| precision.declared = value * data.unit_scale;
                         }
                         if (legacy_measured) {
-                            // Faceted admission requires declared units; ordinary
+                            // Faceted admission requires usable units; ordinary
                             // extrusion keeps its established legacy unit fallback.
-                            if (ordinary_faceted) _ = data.strict_unit_scale orelse break :instance_check error.IncompleteGeometry;
+                            if (ordinary_faceted and data.strict_unit_scale == null) {
+                                failure_detail.* = .invalid_attribute;
+                                break :instance_check error.IncompleteGeometry;
+                            }
                             if (ordinary_faceted or measured_holed or measured_sweep)
                                 precision.minimum_altitude = renderMinimumAltitude(chunk[offset..], index_slice, data.vertex_stride, data.geometry_vertex_offsets.items[g]);
                         }
@@ -1291,7 +1304,10 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                         if (!legacy_measured) {
                             if (data.geometry_precision.items[g].error_bound != .source) break :instance_check error.IncompleteGeometry;
                             const error_bound = data.geometry_precision.items[g].error_bound.source;
-                            const declared_scale = (if (ordinary_faceted) data.assigned_unit_scale else data.strict_unit_scale) orelse break :instance_check error.IncompleteGeometry;
+                            const declared_scale = data.strict_unit_scale orelse {
+                                failure_detail.* = .invalid_attribute;
+                                break :instance_check error.IncompleteGeometry;
+                            };
                             if (declared_scale != data.unit_scale) break :instance_check error.IncompleteGeometry;
                             const source_precision = ordinary_precision orelse break :instance_check error.IncompleteGeometry;
                             const declared = render_rounding.multiply(.{ .low = source_precision, .high = source_precision }, .{ .low = data.unit_scale, .high = data.unit_scale }).low;
@@ -1503,6 +1519,8 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             const exclude_failed_products = report.?.mode == .best_effort;
             var result: Result = .{};
             const preparation = context.preparation;
+            preparation.cancellation = cancellation;
+            defer preparation.cancellation = null;
             var source_markers: SourceMarkers = .{};
             defer source_markers.deinit(preparation.allocator);
             var measured_groups: absolute.Groups = .{ .allocator = abi_allocator };
@@ -1651,7 +1669,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 defer if (!@import("builtin").single_threaded) {
                     if (worker) |w| w.consumed.set(w.io);
                 };
-                const groups = (if (!@import("builtin").single_threaded and worker != null)
+                const walked_groups = if (!@import("builtin").single_threaded and worker != null)
                     worker.?.take(&source_markers, &measured_groups, report.?, product.id)
                 else
                     geom.walkElementGroupedForRenderMeasured(
@@ -1663,14 +1681,18 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                         opts,
                         &source_markers,
                         &measured_groups,
-                    )) catch |err| {
-                    if (cancellation) |token| if (token.load(.acquire) != 0) return error.Cancelled;
-                    if (report != null and err == error.OutOfMemory and opts.productLimitHit() and report.?.failure != .out_of_memory) {
-                        report.?.fatal(.resource_limit);
-                        return error.GeometryTooLarge;
-                    }
-                    return err;
-                } orelse {
+                    ) catch |err| limited: {
+                        if (report != null and err == error.OutOfMemory and opts.productLimitHit() and report.?.failure != .out_of_memory) {
+                            report.?.fatal(.resource_limit);
+                            break :limited error.GeometryTooLarge;
+                        }
+                        break :limited err;
+                    };
+                // A cancelled walk ends like one that ran out of its budget.
+                if (if (walked_groups) |found| found == null else |_| true) {
+                    if (cancellation) |token| if (token.load(.acquire) != 0) return sourceFailure(report, error.Cancelled);
+                }
+                const groups = (try walked_groups) orelse {
                     clearProductLimits(product_scratch, &product_mesh_limit, context.scratch_backing_limit);
                     if (source_markers.committed != marker_start) return sourceFailure(report, error.IncompleteGeometry);
                     product_scratch.reset();
@@ -1945,6 +1967,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                             .error_bound = if (measured != null) .{ .source = .{ 0, 0, 0 } } else .none,
                             .holed_extrusion = holed_extrusion,
                             .faceted = group.faceted,
+                            .oblique_extrusion = group.mesh.oblique,
                             // Numeric property of these immutable uploaded fields, not source approval.
                             .minimum_altitude = if (nonvoided_extrude or (measured == null and coordinate_to_origin)) renderMinimumAltitude(vertex_output.items, index_output.items, vertex_stride, vertex_offset) else 0,
                             .magnitude = .{
@@ -2233,7 +2256,6 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
 
             // File-level facts; preserve optional failure at each consumer below.
             const strict_unit_scale = units.resolveLengthStrict(geom_file);
-            const assigned_unit_scale = units.resolveAssignedLength(geom_file);
             var frame_rebased = coordinate_to_origin;
             var rendered_bounds: [6]f64 = .{ std.math.inf(f64), std.math.inf(f64), std.math.inf(f64), -std.math.inf(f64), -std.math.inf(f64), -std.math.inf(f64) };
             var marker_cursor: usize = 0;
@@ -2413,7 +2435,6 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 .bounds_reference = bounds_reference,
                 .origin_offset = origin_offset,
                 .strict_unit_scale = strict_unit_scale,
-                .assigned_unit_scale = assigned_unit_scale,
                 .coordinate_to_origin = coordinate_to_origin,
                 .geometry_bounds = geometry_bounds,
                 .exclude_failed_products = exclude_failed_products,

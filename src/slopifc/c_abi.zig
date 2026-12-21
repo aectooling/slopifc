@@ -466,6 +466,22 @@ pub fn typeMatches(schema: ?Schema, instance_name: []const u8, query_name: []con
     return s.isA(instance_type, query_type);
 }
 
+/// The type hierarchy exists only in the generated tables. An exact match in
+/// its place would silently omit every subtype.
+fn subtypeSchema(f: *const IfcFile) error{UnsupportedSchema}!Schema {
+    const name = f.header.schemaName() orelse "";
+    return Schema.forName(name) orelse {
+        // The authored name is unbounded. Shorten it on a UTF-8 boundary so the
+        // message always fits the last-error buffer.
+        var end = @min(name.len, 64);
+        while (end > 0 and end < name.len and name[end] & 0xC0 == 0x80) end -= 1;
+        setLastError("unsupported IFC schema \"{s}{s}\": subtype queries need a supported schema; query exact types instead", .{
+            name[0..end], if (end < name.len) "..." else "",
+        });
+        return error.UnsupportedSchema;
+    };
+}
+
 /// Fill a single type directly from its source-ordered row index.
 fn queryTypeRows(f: *const IfcFile, rows: []const u32, out_buf: ?[*]u64, out_buf_len: usize) u64 {
     const buf = out_buf orelse return @intCast(rows.len);
@@ -478,6 +494,9 @@ fn queryTypeRows(f: *const IfcFile, rows: []const u32, out_buf: ?[*]u64, out_buf
 /// Two-phase ordered bulk query. A null or short buffer returns the required
 /// count without writing. Count indexed rows and resolve inheritance per type,
 /// never per entity. Multi-type output needs one source-order membership scan.
+///
+/// Subtype queries need generated schema tables. Without them the call returns
+/// UINT64_MAX, writes no IDs and sets the last error. Exact queries always work.
 pub export fn slopifc_file_query_type_ids(
     file: ?*IfcFile,
     type_name: [*:0]const u8,
@@ -485,15 +504,17 @@ pub export fn slopifc_file_query_type_ids(
     out_buf: ?[*]u64,
     out_buf_len: usize,
 ) u64 {
-    return queryTypeIds(file, std.mem.sliceTo(type_name, 0), include_subtypes, out_buf, out_buf_len);
+    return queryTypeIds(file, std.mem.sliceTo(type_name, 0), include_subtypes, out_buf, out_buf_len) catch
+        std.math.maxInt(u64);
 }
 
-pub fn queryTypeIds(file: ?*IfcFile, name: []const u8, include_subtypes: bool, out_buf: ?[*]u64, out_buf_len: usize) u64 {
+/// Shared by both ABIs. UnsupportedSchema leaves its message in the last error.
+pub fn queryTypeIds(file: ?*IfcFile, name: []const u8, include_subtypes: bool, out_buf: ?[*]u64, out_buf_len: usize) error{UnsupportedSchema}!u64 {
     const f = file orelse return 0;
-    const schema = if (include_subtypes) Schema.forName(f.header.schemaName() orelse "") else null;
+    const schema: ?Schema = if (include_subtypes) try subtypeSchema(f) else null;
     const query_type = if (schema) |s| s.entityIndex(name) else null;
     if (query_type == null) {
-        // Unknown schema/type names still support case-insensitive exact queries.
+        // Exact queries and extension type names match case-insensitively.
         const type_id = f.types.findId(name) orelse return 0;
         const rows = f.by_type.get(type_id) orelse return 0;
         return queryTypeRows(f, rows.items, out_buf, out_buf_len);
@@ -535,6 +556,7 @@ pub fn queryTypeIds(file: ?*IfcFile, name: []const u8, include_subtypes: bool, o
     return @intCast(required);
 }
 
+/// Without schema tables only the concrete type name matches.
 pub export fn slopifc_entity_is_a(file: ?*IfcFile, id: u64, type_name: [*:0]const u8) bool {
     const f = file orelse return false;
     const inst = lookupEntity(f, id) orelse return false;
@@ -950,6 +972,41 @@ test "c_abi: descriptor queries typed entities" {
     try std.testing.expectEqual(VALUE_STATUS.ok, slopifc_entity_query_value(f, 4, &enum_path, enum_path.len, &descriptor));
     try std.testing.expectEqual(KIND.enum_, descriptor.kind);
     try std.testing.expectEqualStrings("T", descriptor.text_ptr.?[0..descriptor.text_len]);
+}
+
+test "c_abi: subtype queries fail on a schema without tables and exact queries work" {
+    const src = "ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4X2'));ENDSEC;DATA;#5=IFCWALL('w',$,$,$,$,$,$,$,$);#2=IFCWALLSTANDARDCASE('s',$,$,$,$,$,$,$,$);ENDSEC;END-ISO-10303-21;";
+    const f = slopifc_open_bytes(src.ptr, src.len) orelse return error.AbiOpenFailed;
+    defer slopifc_close(f);
+
+    var ids = [_]u64{ 999, 999 };
+    for ([_][*:0]const u8{ "IfcProduct", "IfcWall", "IfcNope" }) |name| {
+        setLastError("", .{});
+        try std.testing.expectEqual(std.math.maxInt(u64), slopifc_file_query_type_ids(f, name, true, null, 0));
+        try std.testing.expect(std.mem.startsWith(u8, std.mem.span(slopifc_last_error()), "unsupported IFC schema \"IFC4X2\""));
+        try std.testing.expectEqual(std.math.maxInt(u64), slopifc_file_query_type_ids(f, name, true, &ids, ids.len));
+    }
+    try std.testing.expectEqualSlices(u64, &.{ 999, 999 }, &ids);
+
+    try std.testing.expectEqual(@as(u64, 1), slopifc_file_query_type_ids(f, "IfcWall", false, &ids, ids.len));
+    try std.testing.expectEqual(@as(u64, 5), ids[0]);
+    try std.testing.expectEqual(@as(u64, 0), slopifc_file_query_type_ids(f, "IfcProduct", false, null, 0));
+    try std.testing.expect(slopifc_entity_is_a(f, 2, "IfcWallStandardCase"));
+    try std.testing.expect(!slopifc_entity_is_a(f, 2, "IfcWall"));
+}
+
+test "c_abi: an oversized schema name keeps the subtype query message" {
+    const repeat = @import("testing/repeat.zig").repeat;
+    // Byte 64 falls inside the first two-byte character.
+    const long = repeat("X", 63) ++ repeat("\u{e9}", 500);
+    const src = "ISO-10303-21;HEADER;FILE_SCHEMA(('" ++ long ++ "'));ENDSEC;DATA;#5=IFCWALL('w',$,$,$,$,$,$,$,$);ENDSEC;END-ISO-10303-21;";
+    const f = slopifc_open_bytes(src.ptr, src.len) orelse return error.AbiOpenFailed;
+    defer slopifc_close(f);
+    try std.testing.expectEqual(std.math.maxInt(u64), slopifc_file_query_type_ids(f, "IfcWall", true, null, 0));
+    try std.testing.expectEqualStrings(
+        "unsupported IFC schema \"" ++ repeat("X", 63) ++ "...\": subtype queries need a supported schema; query exact types instead",
+        std.mem.span(slopifc_last_error()),
+    );
 }
 
 // Native geometry owns every output buffer independently of the input file.

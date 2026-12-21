@@ -1992,6 +1992,22 @@ test "distant material does not coarsen the tolerance" {
     }
 }
 
+test "solids just outside each other's bounds stay separate at high aspect ratios" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var budget: Budget = .{ .scratch = testing.allocator, .precision = 1e-6 };
+    const bar = try testBox(a, .{ -1e4, -1e-4, -1e-4 }, .{ 1e4, 1e-4, 1e-4 });
+    // The gap is 15 micrometres.
+    const z = 1.15e-4;
+    const tetrahedron: Solid = .{
+        .verts = &.{ .{ 0, 10, z }, .{ -750, -5, z }, .{ 750, -5, z }, .{ 500, 10, z + 1e-3 } },
+        .tris = &.{ .{ 0, 2, 1 }, .{ 0, 1, 3 }, .{ 1, 2, 3 }, .{ 2, 0, 3 } },
+    };
+    try testing.expectEqual(16, (try evaluate(a, &budget, &.{bar}, &.{tetrahedron}, .join)).tris.len);
+    try testing.expectEqual(12, (try evaluate(a, &budget, &.{bar}, &.{tetrahedron}, .subtract)).tris.len);
+}
+
 test "a rounded corner moves only as far as rounding moved it there" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();

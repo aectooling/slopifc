@@ -64,7 +64,9 @@ string.
 `File.by_type(name)` and `File.fast_by_type_ids(name)` include schema subtypes
 by default. Pass `include_subtypes=False` for exact-type lookup. Both methods
 match names without regard to case, keep source-file order, and return no
-duplicates. Unknown types return an empty result.
+duplicates. Unknown types return an empty result. On an
+[unsupported schema release](#unsupported-schema-releases), the default raises
+`ValueError`.
 
 `Entity.is_a()` returns the concrete IFC type name. `Entity.is_a(name)` checks
 the concrete type and its IFC2X3, IFC4, or IFC4X3 ADD2 ancestors.
@@ -84,6 +86,33 @@ Entity attributes map to Python values as follows:
 
 `TypedValue.values` is always a tuple. Aggregates may contain nested
 aggregates and typed wrappers.
+
+### Unsupported schema releases
+
+Generated schema support covers IFC2X3 (`IFC2X3`, `IFC2X3TC1`), IFC4
+(`IFC4`, `IFC4ADD2`, `IFC4ADD2TC1`), and IFC 4.3 ADD2 (`IFC4X3_ADD2`). Files that
+declare another release, such as `IFC4X3`, `IFC4X3_ADD1`, `IFC4X3_RC2` or
+`IFC4X2`, still open, but slopifc does not know their type hierarchy or
+attributes and does not guess them from a similar release.
+
+| Operation | Result on an unsupported schema |
+| --- | --- |
+| `by_id`, iteration, `entity[index]`, `entity.is_a()` | work |
+| `by_type()` and `fast_by_type_ids()` with `include_subtypes=False` | work |
+| `by_type(name)`, `fast_by_type_ids(name)` | raise `ValueError`, also for a type that has no subtypes |
+| `entity.is_a(name)` | compares the concrete type only, so `is_a("IfcProduct")` is `False` for a wall |
+| `by_guid(guid)` | returns `None` |
+| `entity.Name` and other named attributes | known only for some common types; the rest raise `AttributeError` and list positional names such as `_0` |
+| `validate()` | reports the unsupported schema in the `bind` phase |
+| `prepare_geometry()`, `iter_geometry()` (require NumPy) | raise `ValueError` |
+| `query_semantics()`, `query_analytic()` | raise `RuntimeError` |
+| `open_for_edit()`, `open_for_edit_bytes()` | raise `IfcEditError` |
+
+```python
+with slopifc.open("bridge.ifc") as model:  # FILE_SCHEMA(('IFC4X2'))
+    for wall in model.by_type("IfcWall", include_subtypes=False):
+        print(wall.id, wall[2])
+```
 
 ## Editing
 
@@ -175,6 +204,10 @@ the owned-holder operation.
 Validation and georeferencing error text is copied into a caller-owned
 1024-byte buffer during the native call, so a reentrant Python signal handler
 cannot replace the error before the binding reads it.
+
+`slopifc_file_query_type_ids` returns the match count, or `UINT64_MAX` when a
+subtype query meets a schema without generated tables. That result writes no IDs
+and sets `slopifc_last_error()`.
 
 `slopifc_entity_query_value` accepts a path of unsigned 64-bit indices. The
 first index selects an entity attribute and each later index selects a list or

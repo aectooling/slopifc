@@ -42,25 +42,60 @@ Things that work today, and things that don't, listed by feature area.
   on supported alignments. Repeated placements reuse the resolved transform
   during preparation. A new preparation starts with an empty cache.
 - **Horizontal sectioned solids**. `IfcSectionedSolidHorizontal` supports
-  straight lines and selected composite and gradient curves. Adjacent
-  sections must have a single ring with matching vertex counts. Rectangular,
-  arbitrary closed and derived profiles are supported. Explicit section
-  axes, section offsets and holes are outside this subset.
+  straight lines and selected composite and gradient curves. All
+  sections must have the same number of voids and matching corners and arcs.
+  Voids continue by position, not by their order in the file; sections with
+  two equally good pairings are refused, as are loops that would meet between
+  two sections. `wall_check.zig` refuses twisted sections and tapers whose flat
+  side triangles would run into another wall.
+  Explicit section axes and section offsets are outside this subset.
+- **Swept area solids**. `IfcFixedReferenceSweptAreaSolid` and
+  `IfcSurfaceCurveSweptAreaSolid` share one loft. The directrix may be a
+  polyline, indexed curve, conic, B-spline, trimmed line or conic, or a
+  composite or surface curve of these; a bare `IfcLine` has no ends. Profiles
+  keep their holes. The section follows the tangent and turns with the fixed
+  direction or with the normal of a plane, cylinder, linear extrusion or
+  B-spline surface. A directrix must lie on that surface within the declared
+  precision, or coordinate rounding if none is declared. The check samples
+  every directrix segment and closes in on each knot line or profile joint of
+  the surface that it crosses. The section also follows a roll that begins
+  and ends between two of them. Polyline corners are mitred and closed
+  curves have no caps. Start and end parameters may be plain numbers,
+  `IfcParameterValue` or `IfcLengthMeasure`. An `IfcPolyline` of n points runs
+  from 0 to n - 1, so the parameters 0 and 1 always select its first segment.
+  Some writers mean the whole polyline by them. Their files hold no sign of
+  that, so they too are drawn as they read. A corner that also rolls the
+  section is unsupported.
+- **Terrain**. `IfcTriangulatedIrregularNetwork` takes the
+  `IfcTriangulatedFaceSet` path but is never a closed solid. Faces with a
+  negative flag close a void or a hole and are not drawn. The flags must be
+  integers, one for each face.
 - **Advanced boundary representations**. Supported closed `IfcAdvancedBrep`
-  shells reuse samples on shared edges. Faces may be planar, cylindrical
-  or drawn from a subset of surfaces of revolution and ruled spline patches.
-  Inconsistent trims or unsupported faces can prevent the entire shell
-  from being exported.
-  When nearby corners share a source point, display preparation can recover
-  a corner from two perpendicular lines and a circle that agree on one
-  intersection. Paired concentric rims can also be separated when their
-  circle supports and connecting edges agree. A planar shell with rounded
+  shells reuse samples on shared edges, which may be lines, polylines, circles,
+  ellipses or B-splines. B-splines have a degree of 1 to 15 and a bounded
+  control net. Faces may be planar, cylindrical, on a B-spline surface or a
+  linear extrusion of one, or drawn from a subset of surfaces of revolution.
+  Cylinder and spline faces with any trims and holes are triangulated in their
+  parameter plane and refined to the curve quality, along sides and inside
+  triangles. Both are compared with the surface at and between all knot lines
+  that they cross. The curves that bound a curved face must lie on it within
+  the declared precision, or coordinate rounding if none is declared.
+  Unsupported faces prevent the entire shell from being exported.
+  Exporters merge vertices that lie within their modelling tolerance, which can
+  put a corner on the wrong one of two nearby cylinders. Preparation moves such
+  a corner back to the point its own faces share. It also accepts curves that
+  only approximate their surface, by up to 2% of a radius. A shell whose faces
+  do not close it is drawn as an open surface. All of these keep an
+  invalid-geometry diagnostic. A budget bounds the edge samples, surface
+  evaluations and refinement of one item, and of a swept area solid. Charges to
+  it also poll for cancellation, at the first one and then regularly, so that a
+  cancelled preparation stops within an item. A planar shell with rounded
   line and plane definitions can retain its authored vertices if support
-  distances and storage error fit the occurrence precision budget.
-  Display preparation can also close a rounded wedge with a collapsed thin
-  end when the cap planes and cylindrical sides determine the profile.
-  These repairs retain an invalid-geometry diagnostic. Strict preparation
-  rejects them, and opening cutters and Boolean operands do not use them.
+  distances and storage error fit the occurrence precision budget. Display
+  preparation can also close a rounded wedge with a collapsed thin end when the
+  cap planes and cylindrical sides determine the profile. The planar and wedge
+  repairs retain an invalid-geometry diagnostic. Strict preparation rejects
+  them, and opening cutters and Boolean operands do not use them.
 - **IfcRelVoidsElement and booleans**. Parts inherit openings through
   `IfcRelAggregates`, including nested assemblies. Each part uses its own
   placement to cut the inherited openings. An inherited opening can miss
@@ -79,9 +114,17 @@ Things that work today, and things that don't, listed by feature area.
   fails a final precision check or its own work limit is excluded; strict
   preparation rejects it.
   Composite boundaries of polygonal half-spaces accept trimmed lines and conic
-  arcs. On clipped I-sections, the curve
-  quality controls the sampling of web fillets. Unsupported flange slopes
-  can yield an approximate section with an `unsupported_profile` diagnostic.
+  arcs.
+  Every sweep reads its profile through `mapping.zig`; derived profiles
+  transform the loops of their parent, and voids stay open in extrusions,
+  revolutions, tapers and sectioned solids. The mapper reports a profile that
+  is not an area, anywhere in a chain of derived profiles, and a boundary of a
+  voided profile that does not close, whichever route draws it. The sections
+  of one loft share their chord counts, so curved sections can change size.
+  `profile_sections.zig` outlines I-, L- and T-sections and rounded
+  rectangles, and the curve quality controls the sampling of their arcs.
+  I-section flange slopes and radii that do not fit yield a sharp-cornered
+  section with an `unsupported_profile` diagnostic.
   Unsupported or invalid Boolean operations report failure rather than restoring
   an uncut operand. Best-effort diagnostics retain other supported items and
   identify incomplete products.

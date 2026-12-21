@@ -222,6 +222,60 @@ test "an operand that is only known as f32 still ends on a face" {
     }
 }
 
+test "every profile and sweep is an operand" {
+    const Shape = enum { l, t, rounded, ellipse, derived, hollow, bend, hollow_bend, rail };
+    for (std.enums.values(Shape)) |shape| {
+        errdefer std.debug.print("{t}\n", .{shape});
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(1e-6);
+        const profile = switch (shape) {
+            .l => try m.add("IFCLSHAPEPROFILEDEF(.AREA.,$,$,2.,1.6,0.3,0.1,0.05,$)", .{}),
+            .t => try m.add("IFCTSHAPEPROFILEDEF(.AREA.,$,$,2.,1.6,0.3,0.4,0.1,0.05,0.05,$,$)", .{}),
+            .ellipse => try m.add("IFCELLIPSEPROFILEDEF(.AREA.,$,$,1.,0.6)", .{}),
+            .rounded, .derived, .bend, .rail => try m.add("IFCROUNDEDRECTANGLEPROFILEDEF(.AREA.,$,$,2.,1.2,0.3)", .{}),
+            .hollow, .hollow_bend => try m.add("IFCRECTANGLEHOLLOWPROFILEDEF(.AREA.,$,$,2.,1.2,0.1,0.1,0.2)", .{}),
+        };
+        const solid = switch (shape) {
+            .l, .t, .rounded, .ellipse, .hollow => try m.add("IFCEXTRUDEDAREASOLID(#{d},#3,#1,2.)", .{profile}),
+            .derived => derived: {
+                const origin = try m.add("IFCCARTESIANPOINT((0.1,0.2))", .{});
+                const turn = try m.add("IFCCARTESIANTRANSFORMATIONOPERATOR2D($,$,#{d},0.7)", .{origin});
+                break :derived try m.add("IFCEXTRUDEDAREASOLID(#{d},#3,#1,2.)", .{try m.add("IFCDERIVEDPROFILEDEF(.AREA.,$,#{d},#{d},$)", .{ profile, turn })});
+            },
+            // Around a line along y, beside the profile.
+            .bend, .hollow_bend => bend: {
+                const axis = try m.add("IFCAXIS1PLACEMENT(#{d},#{d})", .{ try m.point(.{ 3, 0, 0 }), try m.direction(.{ 0, 1, 0 }) });
+                break :bend try m.add("IFCREVOLVEDAREASOLID(#{d},#3,#{d},{d:.15})", .{ profile, axis, 0.4 * std.math.pi });
+            },
+            .rail => try m.add("IFCFIXEDREFERENCESWEPTAREASOLID(#{d},$,#{d},$,$,#{d})", .{ profile, try m.polyline(&.{ 2, try m.point(.{ 0, 0, 2 }) }), try m.direction(.{ 1, 0, 0 }) }),
+        };
+        // The faces of this one meet those of the shape at an angle or not at all.
+        const lo, const hi = .{ V{ -0.613, -0.817, 0.25 }, V{ 2.5, 3, 1.1 } };
+        const box = try m.box(lo, hi);
+        var volumes: [6]f64 = undefined;
+        for (&volumes, [_]u32{
+            try m.wall(solid, &.{}),
+            try m.wall(try m.boolean(.subtract, box, solid), &.{}),
+            try m.wall(try m.boolean(.intersect, solid, box), &.{}),
+            try m.wall(try m.boolean(.join, box, solid), &.{}),
+            try m.wall(try m.boolean(.subtract, solid, box), &.{}),
+            try m.wall(box, &.{solid}),
+        }) |*volume, wall| {
+            const result = try m.prepare(wall, .strict);
+            try testing.expectEqual(geom.diagnostic.Outcome.complete, result.outcome);
+            volume.* = result.volume;
+        }
+        const whole, const cut, const common, const sum, const rest, const opened = volumes;
+        const size = (hi[0] - lo[0]) * (hi[1] - lo[1]) * (hi[2] - lo[2]);
+        try testing.expect(common > 0.05 and rest > 0.05);
+        try testing.expectApproxEqAbs(size - common, cut, 1e-6);
+        try testing.expectApproxEqAbs(size - common, opened, 1e-6);
+        try testing.expectApproxEqAbs(size + whole - common, sum, 1e-6);
+        try testing.expectApproxEqAbs(whole - common, rest, 1e-6);
+    }
+}
+
 test "a gap too narrow for the stored mesh is refused and closed" {
     // Slots through a cube, the space between two cubes, and a shallow recess,
     // whose sides f32 stores in the same place.

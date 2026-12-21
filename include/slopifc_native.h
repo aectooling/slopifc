@@ -1455,11 +1455,14 @@ uint32_t slopifc_native_type_counts(SlopIfcFile *file, SlopIfcTypeCount *out, ui
 uint32_t slopifc_native_entity_at(SlopIfcFile *file, uint64_t index, SlopIfcEntity *out);
 uint32_t slopifc_native_entity(SlopIfcFile *file, uint64_t id, SlopIfcEntity *out);
 uint32_t slopifc_native_by_guid(SlopIfcFile *file, const uint8_t *guid, uint64_t len, uint64_t *out);
+/* Without schema tables only the concrete type name matches. */
 uint32_t slopifc_native_is_a(SlopIfcFile *file, uint64_t id, const uint8_t *name, uint64_t len, uint32_t *out);
 uint32_t slopifc_native_attribute_name(SlopIfcFile *file, uint64_t id, uint64_t index, SlopIfcText *out);
 uint32_t slopifc_native_value(SlopIfcFile *file, uint64_t id, const uint64_t *path, uint64_t len, SlopIfcValue *out);
 /* Count probe: null output with zero capacity returns OK and required count.
-   Short buffers return BUFFER_TOO_SMALL and do not write partial results. */
+   Short buffers return BUFFER_TOO_SMALL and do not write partial results.
+   subtypes must be zero or one. One returns PARSE_ERROR with a zero count when
+   the declared schema has no generated tables; exact queries still work. */
 uint32_t slopifc_native_query_type(SlopIfcFile *file, const uint8_t *name, uint64_t len, uint32_t subtypes, uint64_t *out, uint64_t capacity, uint64_t *required);
 uint32_t slopifc_native_metadata(SlopIfcFile *file, const uint64_t *ids, uint64_t count, SlopIfcEntity *out, uint64_t capacity);
 uint32_t slopifc_native_cancellation_create(SlopIfcCancellation **out);

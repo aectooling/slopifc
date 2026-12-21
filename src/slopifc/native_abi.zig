@@ -242,7 +242,9 @@ pub export fn slopifc_native_query_type(file: ?*File, name: ?[*]const u8, len: u
     const n = slice(name, len) orelse return fail(1, "null type name");
     if (std.mem.indexOfScalar(u8, n, 0) != null) return fail(1, "type name contains NUL");
     if (subtypes > 1 or (out == null and capacity != 0)) return fail(1, "invalid query arguments");
-    r.* = c.queryTypeIds(f, n, subtypes != 0, out, @intCast(capacity));
+    r.* = c.queryTypeIds(f, n, subtypes != 0, out, @intCast(capacity)) catch |err| switch (err) {
+        error.UnsupportedSchema => return 3, // The query set the message.
+    };
     if (out != null and capacity < r.*) return fail(6, "query buffer too small");
     return success();
 }
@@ -443,6 +445,27 @@ test "native ABI statuses, borrowed descriptors, bulk metadata and owned bytes" 
     try std.testing.expectEqual(@as(u32, 2), slopifc_native_entity(file, 999, &entity));
     try std.testing.expect(std.mem.span(slopifc_native_last_error()).len > 0);
     slopifc_native_close(null);
+}
+
+test "native ABI rejects subtype queries on a schema without tables" {
+    const src = "ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4X3_RC2'));ENDSEC;DATA;#5=IFCWALL('w',$,$,$,$,$,$,$,$);ENDSEC;END-ISO-10303-21;";
+    var file: ?*File = null;
+    try std.testing.expectEqual(@as(u32, 0), slopifc_native_open_bytes(src.ptr, src.len, &file));
+    defer slopifc_native_close(file);
+    var required: u64 = 7;
+    var ids = [_]u64{999};
+    try std.testing.expectEqual(@as(u32, 3), slopifc_native_query_type(file, "IFCWALL", 7, 1, null, 0, &required));
+    try std.testing.expectEqual(@as(u64, 0), required);
+    try std.testing.expect(std.mem.startsWith(u8, std.mem.span(slopifc_native_last_error()), "unsupported IFC schema \"IFC4X3_RC2\""));
+    try std.testing.expectEqual(@as(u32, 3), slopifc_native_query_type(file, "IFCWALL", 7, 1, &ids, 1, &required));
+    try std.testing.expectEqual(@as(u64, 999), ids[0]);
+    try std.testing.expectEqual(@as(u32, 0), slopifc_native_query_type(file, "IFCWALL", 7, 0, &ids, 1, &required));
+    try std.testing.expectEqual(@as(u64, 5), ids[0]);
+    var is_a: u32 = 7;
+    try std.testing.expectEqual(@as(u32, 0), slopifc_native_is_a(file, 5, "IFCWALL", 7, &is_a));
+    try std.testing.expectEqual(@as(u32, 1), is_a);
+    try std.testing.expectEqual(@as(u32, 0), slopifc_native_is_a(file, 5, "IFCPRODUCT", 10, &is_a));
+    try std.testing.expectEqual(@as(u32, 0), is_a);
 }
 
 /// Logical output payload and requested allocation sizes still owned by result.
