@@ -254,35 +254,51 @@ fn combine(a: A, budget: *Budget, first: []const Solid, second: []const Solid, o
     }
 }
 
-/// How far rounding to f32 may have moved a corner, along each axis of a frame.
+/// Where a corner may have been before it was rounded to f32, from where it is
+/// now: along each axis of a frame, half way to the next f32 on either side. Those
+/// are not equally far from a power of two.
 const Drift = struct {
-    along: [3]V = @splat(@splat(0)),
+    axes: [3]V = @splat(@splat(0)),
+    ends: [3][2]f64 = @splat(@splat(0)),
 
     fn init(frame: ?Solid.Frame, p: V) Drift {
         const f = frame orelse return .{};
         const o = vec.sub(p, f.origin);
         const size = vec.dot(f.axes[0], vec.cross(f.axes[1], f.axes[2]));
-        var drift: Drift = .{};
-        for (&drift.along, f.axes, 0..) |*move, axis, i| {
-            const x = vec.dot(o, vec.cross(f.axes[(i + 1) % 3], f.axes[(i + 2) % 3])) / size;
-            move.* = vec.scale(axis, x * 0x1.02p-24);
+        var drift: Drift = .{ .axes = f.axes };
+        for (&drift.ends, 0..) |*ends, i| {
+            const x: f32 = @floatCast(vec.dot(o, vec.cross(f.axes[(i + 1) % 3], f.axes[(i + 2) % 3])) / size);
+            // What is just half way went to the even one. The rest is for the
+            // rounding of f64.
+            const half: f64 = if (@as(u32, @bitCast(x)) & 1 == 0) 0x0.80001p0 else 0x0.7ffffp0;
+            for (ends, [_]f32{ -std.math.inf(f32), std.math.inf(f32) }) |*end, side| {
+                end.* = half * (@as(f64, std.math.nextAfter(f32, x, side)) - x);
+            }
         }
         return drift;
     }
 
-    /// Towards a plane with this normal.
-    fn towards(d: Drift, normal: V) f64 {
-        return @abs(vec.dot(d.along[0], normal)) + @abs(vec.dot(d.along[1], normal)) + @abs(vec.dot(d.along[2], normal));
+    /// From how far back to how far on, in the direction of this normal.
+    fn along(d: Drift, normal: V) [2]f64 {
+        var range: [2]f64 = @splat(0);
+        for (d.axes, d.ends) |axis, ends| {
+            const slope = vec.dot(axis, normal);
+            range[0] += lesser(slope * ends[0], slope * ends[1]);
+            range[1] += greater(slope * ends[0], slope * ends[1]);
+        }
+        return range;
     }
 
     fn length(d: Drift) f64 {
-        return vec.length(d.along[0]) + vec.length(d.along[1]) + vec.length(d.along[2]);
+        var sum: f64 = 0;
+        for (d.axes, d.ends) |axis, ends| sum += vec.length(axis) * greater(-ends[0], ends[1]);
+        return sum;
     }
 };
 
-/// Where a face of another solid passes a corner as closely as rounding to f32 can
-/// have moved this very corner, it was meant to lie on the face. Corners that are
-/// exact stay.
+/// Where a face of another solid passes a corner so closely that this very corner
+/// may have been on it before rounding to f32, it was meant to lie there. Corners
+/// that are exact stay.
 fn focus(a: A, budget: *Budget, left: []const Solid, right: []const Solid) Error![2][]const Solid {
     const all = try std.mem.concat(a, Solid, &.{ left, right });
     // The furthest that any corner of a solid may have moved.
@@ -311,10 +327,12 @@ fn focus(a: A, budget: *Budget, left: []const Solid, right: []const Solid) Error
                 const normal = vec.normalize(vec.cross(vec.sub(corners[1], corners[0]), vec.sub(corners[2], corners[0]))) orelse continue;
                 try budget.charge(verts.len);
                 for (verts, s.verts, drifts, fixed) |*p, from, drift, *directions| {
-                    const height = @abs(vec.dot(vec.sub(from, corners[0]), normal));
-                    if (height > reach) continue;
-                    const theirs: Drift = .init(other.rounded, from);
-                    if (height > drift.towards(normal) + theirs.towards(normal)) continue;
+                    const height = vec.dot(vec.sub(from, corners[0]), normal);
+                    if (@abs(height) > reach) continue;
+                    const theirs: Drift = .init(other.rounded, vec.sub(from, vec.scale(normal, height)));
+                    const ours = drift.along(normal);
+                    const face = theirs.along(normal);
+                    if (height + ours[0] > face[1] or height + ours[1] < face[0]) continue;
                     var free = normal;
                     for (directions) |d| free = vec.sub(free, vec.scale(d, vec.dot(normal, d)));
                     const slope = vec.length(free);

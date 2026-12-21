@@ -128,19 +128,38 @@ test "an operand that is only known as f32 does not coarsen the others" {
     };
 }
 
-test "a rod that ends just below a face leaves it whole, however long it is" {
-    // Both ends of the rod are exact in f32. Its start is far enough away for
-    // f32 to be coarser there than the micrometre it leaves at the other end.
-    for ([_]f64{ 3.99999904632568359375, 4 }, [_]usize{ 268, 272 }) |end, triangles| for ([_]f64{ -10, -20, -50 }) |start| for ([_]bool{ false, true }) |opening| {
+test "a rod ends on a face only if it is stored as the f32 next to it" {
+    // Some hosts end one or four steps of f32 beyond the rod, some between two
+    // numbers of f32. The steps are half as long below a power of two as above
+    // it. The rods start where f32 is coarser than all that.
+    const step = 0x1p-22;
+    const Case = struct { lo: f64 = 0, hi: f64, end: f64, starts: [3]f64 = .{ -10, -20, -50 }, through: bool = false };
+    const above = .{ 24, 40, 70 };
+    for ([_]Case{
+        .{ .hi = 4, .end = 3.99999904632568359375 },
+        .{ .hi = 4, .end = 3.9999997615814208984375 },
+        .{ .hi = 4 - 0.3 * step, .end = 4 - step },
+        .{ .hi = 4, .end = 4, .through = true },
+        .{ .hi = 4 + 0.7 * step, .end = 4 + 0.7 * step, .through = true },
+        .{ .hi = 4 + step, .end = 4 + step, .through = true },
+        .{ .hi = 16, .end = 15.99999904632568359375 },
+        .{ .hi = 16 - 2 * step, .end = 16 - 4 * step },
+        .{ .hi = 16, .end = 16, .through = true },
+        .{ .lo = 4 - step, .hi = 8, .end = 4, .starts = above },
+        .{ .lo = 4 - 0.7 * step, .hi = 8, .end = 4, .starts = above },
+        .{ .lo = 4, .hi = 8, .end = 4, .starts = above, .through = true },
+        .{ .lo = 16 - 4 * step, .hi = 20, .end = 16, .starts = above },
+        .{ .lo = 16, .hi = 20, .end = 16, .starts = above, .through = true },
+    }) |case| for (case.starts) |start| for ([_]bool{ false, true }) |opening| {
         var m = try Model.init(testing.allocator);
         defer m.text.deinit();
         try m.declare(1e-7);
-        const cube = try m.box(.{ -2, -2, 0 }, .{ 2, 2, 4 });
-        const rod = try m.rod(.{ 0, 0, start }, .{ 0, 0, end }, 1);
-        const wall = if (opening) try m.wall(cube, &.{rod}) else try m.wall(try m.boolean(.subtract, cube, rod), &.{});
+        const host = try m.box(.{ -2, -2, case.lo }, .{ 2, 2, case.hi });
+        const rod = try m.rod(.{ 0, 0, start }, .{ 0, 0, case.end }, 1);
+        const wall = if (opening) try m.wall(host, &.{rod}) else try m.wall(try m.boolean(.subtract, host, rod), &.{});
         const result = try m.prepare(wall, .strict);
-        try testing.expectEqual(triangles, result.triangles);
-        try testing.expectApproxEqRel(64 - 4 * std.math.pi, result.volume, 1e-3);
+        try testing.expectEqual(@as(usize, if (case.through) 272 else 268), result.triangles);
+        try testing.expectApproxEqRel((16 - std.math.pi) * (case.hi - case.lo), result.volume, 1e-3);
         for (std.enums.values(Format)) |format| _ = try exported(&m, format, .strict);
     };
 }
@@ -148,17 +167,19 @@ test "a rod that ends just below a face leaves it whole, however long it is" {
 test "rounding counts from where an operand was stored, not from its host" {
     // The coordinates of the opening are far from those of the wall and lean
     // against them. Around its own middle it is as exact as near the origin.
-    var m = try Model.init(testing.allocator);
-    defer m.text.deinit();
-    try m.declare(1e-6);
     const half = @sqrt(0.5);
-    m.opening_placement = try m.add("IFCLOCALPLACEMENT($,#{d})", .{try m.placement(.{ 300, 0, 0 }, .{ half, 0, half }, .{ half, 0, -half })});
-    var ends: [2]V = undefined;
-    for (&ends, [_]f64{ -10, 4 - 1e-5 }) |*p, z| p.* = .{ -half * (300 + z), 0, half * (z - 300) };
-    const wall = try m.wall(try m.box(.{ -2, -2, 0 }, .{ 2, 2, 4 }), &.{try m.rod(ends[0], ends[1], 1)});
-    const result = try m.prepare(wall, .strict);
-    try testing.expectEqual(268, result.triangles);
-    try testing.expectApproxEqRel(64 - 4 * std.math.pi, result.volume, 1e-3);
+    for ([_]f64{ 5e-6, 0 }, [_]f64{ 1e-6, 1e-7 }) |gap, precision| {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(precision);
+        m.opening_placement = try m.add("IFCLOCALPLACEMENT($,#{d})", .{try m.placement(.{ 300, 0, 0 }, .{ half, 0, half }, .{ half, 0, -half })});
+        var ends: [2]V = undefined;
+        for (&ends, [_]f64{ -10, 4 - gap }) |*p, z| p.* = .{ -half * (300 + z), 0, half * (z - 300) };
+        const wall = try m.wall(try m.box(.{ -2, -2, 0 }, .{ 2, 2, 4 }), &.{try m.rod(ends[0], ends[1], 1)});
+        const result = try m.prepare(wall, .strict);
+        if (gap > 0) try testing.expectEqual(268, result.triangles);
+        try testing.expectApproxEqRel(64 - 4 * std.math.pi, result.volume, 1e-3);
+    }
 }
 
 test "an operand that is only known as f32 still ends on a face" {

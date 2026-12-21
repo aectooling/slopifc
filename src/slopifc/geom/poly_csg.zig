@@ -744,6 +744,33 @@ const Cutting = struct {
 const testing = std.testing;
 const Model = @import("boolean_model.zig").Model;
 
+test "a placed operand still tells which numbers were rounded" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var shape = try extrude(a, &.{ .{ 1, 2, 3 }, .{ 5, 2, 3 }, .{ 5, 7, 3 }, .{ 1, 7, 3 } }, .{ 0, 0, 1 }, 60);
+    shape.rounded = .{ .origin = .{ 1, 2, 30 } };
+    // Turned, stretched and moved, and once also mirrored.
+    for ([_]f64{ 2, -2 }) |stretch| {
+        var budget: Budget = .{ .scratch = testing.allocator, .precision = 1e-6 };
+        var tree: Tree = undefined;
+        tree.a = a;
+        tree.budget = &budget;
+        tree.reflected = stretch < 0;
+        tree.transform = .{ .m = .{ 0.6, -0.8 * stretch, 0, 300, 0.8, 0.6 * stretch, 0, -40, 0, 0, 1, 7, 0, 0, 0, 1 } };
+        const placed = try tree.place(shape, .outlined);
+        const frame = placed.rounded.?;
+        try testing.expectEqual(shape.verts.len, placed.verts.len);
+        for (shape.verts) |from| {
+            var to = frame.origin;
+            for (frame.axes, v.sub(from, shape.rounded.?.origin)) |axis, x| to = v.add(to, v.scale(axis, x));
+            var nearest = std.math.inf(f64);
+            for (placed.verts) |p| nearest = @min(nearest, v.distance(p, to));
+            try testing.expect(nearest < 1e-12);
+        }
+    }
+}
+
 test "a faceted brep is an operand, an opening and a host" {
     var m = try Model.init(testing.allocator);
     defer m.text.deinit();

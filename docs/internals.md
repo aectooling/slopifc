@@ -231,9 +231,9 @@ leaves out such parts and closes such gaps, but keeps everything else. It fails 
 that gives no solid which can be stored.
 
 Some operands, such as swept disks, are only known as f32. That does not widen the
-tolerance. Instead a corner of theirs moves onto a face of another solid that
-passes as closely as rounding can have moved this corner. That follows from its
-own coordinates, so a rod that starts far away still ends where it should.
+tolerance. Instead a corner of theirs moves onto a face of another solid if a
+point there is stored as the same f32. That follows from its own coordinates, so a
+rod that starts far away still ends where it should.
 
 Openings and booleans keep the precision obligation of faceted operands: strict
 exports compare the stored vertices with the f64 result, and refuse one that the
