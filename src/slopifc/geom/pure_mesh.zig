@@ -2212,34 +2212,87 @@ fn triangulateWithHolesPolicy(
 
 /// Swap diagonals towards a Delaunay triangulation. Ears between a curved
 /// outline and its void are otherwise needles too thin for f32 storage.
+/// Edge `3 * i + k` runs from corner k of triangle i to the next corner.
 fn relaxDiagonals(allocator: std.mem.Allocator, points: []const Point2, tris: [][3]u32) !void {
-    // Directed edge to the triangle on its left, and that triangle's apex.
-    var left: std.AutoHashMapUnmanaged([2]u32, struct { tri: usize, apex: u32 }) = .empty;
-    defer left.deinit(allocator);
-    try left.ensureTotalCapacity(allocator, std.math.cast(u32, 3 * tris.len) orelse return error.MeshTooLarge);
-    for (tris, 0..) |t, i| for (0..3) |k| left.putAssumeCapacity(.{ t[k], t[(k + 1) % 3] }, .{ .tri = i, .apex = t[(k + 2) % 3] });
-    // Each swap improves the triangulation, so passes end on their own; the
+    if (tris.len < 2) return;
+    const none = std.math.maxInt(u32);
+    const count = std.math.mul(usize, 3, tris.len) catch return error.MeshTooLarge;
+    if (count >= none) return error.MeshTooLarge;
+    // The same edge seen from the triangle on its other side.
+    const twins = try allocator.alloc(u32, count);
+    defer allocator.free(twins);
+    @memset(twins, none);
+    // Edges to look at, each at most once at a time.
+    var pending: std.ArrayListUnmanaged(u32) = try .initCapacity(allocator, count);
+    defer pending.deinit(allocator);
+    const queued = try allocator.alloc(bool, count);
+    defer allocator.free(queued);
+    @memset(queued, false);
+    {
+        const Side = struct { ends: u64, edge: u32 };
+        const sides = try allocator.alloc(Side, count);
+        defer allocator.free(sides);
+        for (sides, 0..) |*side, e| {
+            const a = tris[e / 3][e % 3];
+            const b = tris[e / 3][(e + 1) % 3];
+            side.* = .{ .ends = @as(u64, @min(a, b)) << 32 | @max(a, b), .edge = @intCast(e) };
+        }
+        std.mem.sortUnstable(Side, sides, {}, struct {
+            fn before(_: void, p: Side, q: Side) bool {
+                return p.ends < q.ends;
+            }
+        }.before);
+        var start: usize = 0;
+        while (start < count) {
+            var end = start + 1;
+            while (end < count and sides[end].ends == sides[start].ends) end += 1;
+            const same = sides[start..end];
+            start = end;
+            if (same.len != 2) continue;
+            const e = same[0].edge;
+            const f = same[1].edge;
+            // Neighbours run along their common edge in opposite directions.
+            if (tris[e / 3][e % 3] == tris[f / 3][f % 3]) continue;
+            twins[e] = f;
+            twins[f] = e;
+            pending.appendAssumeCapacity(e);
+            queued[e] = true;
+        }
+    }
+    // Each swap improves the triangulation, so the work ends on its own; the
     // bound only stops cocircular points from cycling through rounding.
-    for (0..tris.len) |_| {
-        var swapped = false;
-        for (0..tris.len) |i| for (0..3) |k| {
-            const a = tris[i][k];
-            const b = tris[i][(k + 1) % 3];
-            const c = tris[i][(k + 2) % 3];
-            const other = left.get(.{ b, a }) orelse continue;
-            const d = other.apex;
-            if (!insideCircle(points[a], points[b], points[c], points[d]) or
-                orient(points[a], points[d], points[c]) <= epsilon or orient(points[d], points[b], points[c]) <= epsilon) continue;
-            _ = left.remove(.{ a, b });
-            _ = left.remove(.{ b, a });
-            tris[i] = .{ a, d, c };
-            tris[other.tri] = .{ d, b, c };
-            for ([_]usize{ i, other.tri }) |j| for (0..3) |e|
-                left.putAssumeCapacity(.{ tris[j][e], tris[j][(e + 1) % 3] }, .{ .tri = j, .apex = tris[j][(e + 2) % 3] });
-            swapped = true;
-            break;
-        };
-        if (!swapped) return;
+    var swaps_left = tris.len *| tris.len;
+    while (pending.pop()) |e| {
+        queued[e] = false;
+        const f = twins[e];
+        if (f == none) continue;
+        const i = e / 3;
+        const j = f / 3;
+        const a = tris[i][e % 3];
+        const b = tris[i][(e + 1) % 3];
+        const c = tris[i][(e + 2) % 3];
+        const d = tris[j][(f + 2) % 3];
+        if (!insideCircle(points[a], points[b], points[c], points[d]) or
+            orient(points[a], points[d], points[c]) <= epsilon or orient(points[d], points[b], points[c]) <= epsilon) continue;
+        if (swaps_left == 0) return;
+        swaps_left -= 1;
+        const bc = twins[3 * i + (e + 1) % 3];
+        const ca = twins[3 * i + (e + 2) % 3];
+        const ad = twins[3 * j + (f + 1) % 3];
+        const db = twins[3 * j + (f + 2) % 3];
+        tris[i] = .{ a, d, c };
+        tris[j] = .{ d, b, c };
+        twins[3 * i + 1] = 3 * j + 2;
+        twins[3 * j + 2] = 3 * i + 1;
+        // The four edges around the swapped one have a new neighbour.
+        for ([_]u32{ 3 * i, 3 * i + 2, 3 * j, 3 * j + 1 }, [_]u32{ ad, ca, db, bc }) |edge, twin| {
+            twins[edge] = twin;
+            if (twin == none) continue;
+            twins[twin] = edge;
+            if (queued[edge]) continue;
+            queued[edge] = true;
+            pending.appendAssumeCapacity(edge);
+        }
     }
 }
 
@@ -2610,6 +2663,45 @@ test "caps around a void have no needles" {
         for (edges) |e| try std.testing.expect(double / vec.length(e) > 0.05);
     }
     try std.testing.expectApproxEqAbs(63.0 / 2.0 * @sin(2 * std.math.pi / 63.0) * 0.4375, area, 1e-12);
+}
+
+test "relaxed diagonals leave no edge worth swapping around many voids" {
+    const allocator = std.testing.allocator;
+    var outer: [200]Point3 = undefined;
+    for (&outer, 0..) |*p, i| {
+        const t = 2 * std.math.pi * @as(f64, @floatFromInt(i)) / outer.len;
+        p.* = .{ 10 * @cos(t), 9 * @sin(t), 0 };
+    }
+    var circles: [9][40]Point3 = undefined;
+    var holes: [9][]Point3 = undefined;
+    for (&circles, &holes, 0..) |*circle, *hole, n| {
+        for (circle, 0..) |*p, i| {
+            const t = -2 * std.math.pi * @as(f64, @floatFromInt(i)) / circle.len;
+            p.* = .{ 3.7 * (@as(f64, @floatFromInt(n % 3)) - 1) + @cos(t), 3.3 * (@as(f64, @floatFromInt(n / 3)) - 1) + 0.9 * @sin(t), 0 };
+        }
+        hole.* = circle;
+    }
+    const tris = try triangulateWithHoles(allocator, &outer, &holes, .{ 0, 0, 1 }, null);
+    defer allocator.free(tris);
+    try std.testing.expectEqual(outer.len + 9 * 40 + 2 * 9 - 2, tris.len);
+    var points: [outer.len + 9 * 40]Point2 = undefined;
+    for (points[0..outer.len], outer) |*q, p| q.* = p[0..2].*;
+    for (points[outer.len..], 0..) |*q, i| q.* = circles[i / 40][i % 40][0..2].*;
+    var area: f64 = 0;
+    var shared: usize = 0;
+    for (tris) |t| {
+        area += orient(points[t[0]], points[t[1]], points[t[2]]) / 2;
+        for (tris) |o| for (0..3) |k| for (0..3) |l| {
+            const a, const b, const c = .{ t[k], t[(k + 1) % 3], t[(k + 2) % 3] };
+            if (a != o[(l + 1) % 3] or b != o[l]) continue;
+            shared += 1;
+            const d = o[(l + 2) % 3];
+            const convex = orient(points[a], points[d], points[c]) > epsilon and orient(points[d], points[b], points[c]) > epsilon;
+            try std.testing.expect(!convex or !insideCircle(points[a], points[b], points[c], points[d]));
+        };
+    }
+    try std.testing.expectEqual(3 * tris.len - points.len, shared);
+    try std.testing.expectApproxEqAbs(90 * 100 * @sin(2 * std.math.pi / 200.0) - 9 * 0.9 * 20 * @sin(2 * std.math.pi / 40.0), area, 1e-9);
 }
 
 test "clipMeshByPlane on an off-center angled plane stays closed and shrinks volume" {
