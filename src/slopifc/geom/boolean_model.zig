@@ -16,6 +16,8 @@ pub const Model = struct {
     next: u32 = 100,
     /// The context of the shapes that follow, if the model declares any.
     context: ?u32 = null,
+    /// The placement of the openings that follow.
+    opening_placement: u32 = 4,
 
     const header = "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\nFILE_NAME('t','2026',('a'),('a'),'a','a','');\n" ++
         "FILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCDIRECTION((0.,0.,1.));\n#2=IFCCARTESIANPOINT((0.,0.,0.));\n" ++
@@ -111,6 +113,15 @@ pub const Model = struct {
         return m.add("IFCSWEPTDISKSOLID(#{d},{d:.15},$,$,$)", .{ line, radius });
     }
 
+    /// A cylinder along z, as the revolution of a rectangle that starts at the
+    /// top of its axis.
+    pub fn revolution(m: *Model, at: V, radius: f64, height: f64, angle: f64) !u32 {
+        const profile = try m.add("IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#{d})", .{try m.rectangle(.{ 0, height }, .{ radius, 0 })});
+        const position = try m.placement(at, .{ 0, -1, 0 }, .{ 1, 0, 0 });
+        const axis = try m.add("IFCAXIS1PLACEMENT(#2,#{d})", .{try m.direction(.{ 0, 1, 0 })});
+        return m.add("IFCREVOLVEDAREASOLID(#{d},#{d},#{d},{d:.15})", .{ profile, position, axis, angle });
+    }
+
     pub fn direction(m: *Model, d: V) !u32 {
         return m.add("IFCDIRECTION(({d:.15},{d:.15},{d:.15}))", .{ d[0], d[1], d[2] });
     }
@@ -153,15 +164,15 @@ pub const Model = struct {
     }
 
     pub fn wallOf(m: *Model, items: []const u32, openings: []const u32) !u32 {
-        const host = try m.product("IFCWALL", items);
+        const host = try m.product("IFCWALL", 4, items);
         for (openings) |opening| {
-            const element = try m.product("IFCOPENINGELEMENT", &.{opening});
+            const element = try m.product("IFCOPENINGELEMENT", m.opening_placement, &.{opening});
             _ = try m.add("IFCRELVOIDSELEMENT('r',$,$,$,#{d},#{d})", .{ host, element });
         }
         return host;
     }
 
-    fn product(m: *Model, comptime kind: []const u8, items: []const u32) !u32 {
+    fn product(m: *Model, comptime kind: []const u8, at: u32, items: []const u32) !u32 {
         const shape = m.next;
         try m.text.writer.print("#{d}=IFCSHAPEREPRESENTATION(", .{shape});
         if (m.context) |id| try m.text.writer.print("#{d}", .{id}) else try m.text.writer.writeAll("$");
@@ -170,7 +181,7 @@ pub const Model = struct {
         try m.text.writer.writeAll("));\n");
         m.next += 1;
         const definition = try m.add("IFCPRODUCTDEFINITIONSHAPE($,$,(#{d}))", .{shape});
-        return m.add(kind ++ "('p',$,$,$,$,#4,#{d},$,$)", .{definition});
+        return m.add(kind ++ "('p',$,$,$,$,#{d},#{d},$,$)", .{ at, definition });
     }
 
     /// `moment` is the volume times the x of its middle.

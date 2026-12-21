@@ -54,7 +54,7 @@ pub fn toleranceOf(file: *const File, extent: f64) f64 {
 /// A closed operand whose faces point outward.
 fn admit(a: A, budget: *Budget, solid: PolySolid, faces: planar.Faces) E!PolySolid {
     var closed = planar.close(a, budget, solid, faces) catch |err| return if (err == error.BooleanOperationFailed) error.UnsupportedBooleanOperand else err;
-    closed.blur = solid.blur;
+    closed.rounded = solid.rounded;
     return closed;
 }
 
@@ -70,7 +70,7 @@ fn outward(a: A, solid: PolySolid, issues: ?*Issues, id: u64) E!PolySolid {
 fn flipped(a: A, solid: PolySolid) E!PolySolid {
     const tris = try a.dupe(Tri, solid.tris);
     for (tris) |*t| std.mem.swap(u32, &t[0], &t[1]);
-    return .{ .verts = solid.verts, .tris = tris, .blur = solid.blur };
+    return .{ .verts = solid.verts, .tris = tris, .rounded = solid.rounded };
 }
 
 /// The volume between two outlines with corresponding points, whichever way
@@ -349,10 +349,11 @@ const Tree = struct {
     fn place(tree: *Tree, shape: PolySolid, faces: planar.Faces) E!PolySolid {
         const verts = try tree.a.alloc(V, shape.verts.len);
         for (shape.verts, verts) |p, *q| q.* = tree.transform.transformPoint(p);
-        var scale: f64 = 0;
-        const m = &tree.transform.m;
-        for (0..3) |i| scale = @max(scale, v.length(.{ m[i], m[4 + i], m[8 + i] }));
-        const placed: PolySolid = .{ .verts = verts, .tris = shape.tris, .blur = scale * shape.blur };
+        var placed: PolySolid = .{ .verts = verts, .tris = shape.tris, .rounded = shape.rounded };
+        if (placed.rounded) |*frame| {
+            frame.origin = tree.transform.transformPoint(frame.origin);
+            for (&frame.axes) |*axis| axis.* = tree.transform.transformVec(axis.*);
+        }
         return admit(tree.a, tree.budget, if (tree.reflected) try flipped(tree.a, placed) else placed, faces);
     }
 
@@ -389,18 +390,26 @@ const Tree = struct {
         // The others only come as f32 meshes, which are most exact around their
         // own middle. `quality` already accounts for the placement.
         var middle: V = @splat(0);
+        // A revolution is stored around this point first. Around any other it would
+        // be rounded twice. What is wrong with one is reported below.
+        const revolution = mapping.mapRevolvedAreaSolidWithQuality(file, a, item, null, tree.quality) catch |err| invalid: {
+            try geom.errors_mod.propagateResource(err);
+            break :invalid null;
+        };
+        if (revolution) |r| middle = geom.revolution_anchor(r) orelse middle;
         while (true) {
             var frame: Mat4 = .identity();
             for (middle, 0..) |x, i| frame.m[4 * i + 3] = -x;
             const mesh = (try geom.map_item(a, tree.openings, file, a, item, frame, null, false, .identity(), null, issues, tree.quality, null)) orelse return error.UnsupportedBooleanOperand;
-            const shape = try fromMesh(a, mesh);
+            var shape = try fromMesh(a, mesh);
             const box = planar.Box.of(shape.verts);
             const center = v.scale(v.add(box.lo, box.hi), 0.5);
-            if (v.length(center) > v.distance(box.lo, box.hi) and v.length(middle) == 0) {
+            if (revolution == null and v.length(center) > v.distance(box.lo, box.hi) and v.length(middle) == 0) {
                 middle = center;
                 continue;
             }
             for (@constCast(shape.verts)) |*p| p.* = v.add(p.*, middle);
+            shape.rounded = .{ .origin = middle };
             return shape;
         }
     }
@@ -426,12 +435,8 @@ const Tree = struct {
 
 fn fromMesh(a: A, mesh: geom.MeshType) E!PolySolid {
     const verts = try a.alloc(V, mesh.nv);
-    var far: f64 = 0;
-    for (verts, 0..) |*p, i| {
-        p.* = .{ mesh.verts[3 * i], mesh.verts[3 * i + 1], mesh.verts[3 * i + 2] };
-        far = @max(far, v.length(p.*));
-    }
-    return .{ .verts = verts, .tris = std.mem.bytesAsSlice(Tri, std.mem.sliceAsBytes(mesh.tris)), .blur = far * 0x1p-24 };
+    for (verts, 0..) |*p, i| p.* = .{ mesh.verts[3 * i], mesh.verts[3 * i + 1], mesh.verts[3 * i + 2] };
+    return .{ .verts = verts, .tris = std.mem.bytesAsSlice(Tri, std.mem.sliceAsBytes(mesh.tris)), .rounded = .{} };
 }
 
 /// Stores a finished solid. What f32 cannot tell apart where it lies would turn

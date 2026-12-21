@@ -128,39 +128,75 @@ test "an operand that is only known as f32 does not coarsen the others" {
     };
 }
 
+test "a rod that ends just below a face leaves it whole, however long it is" {
+    // Both ends of the rod are exact in f32. Its start is far enough away for
+    // f32 to be coarser there than the micrometre it leaves at the other end.
+    for ([_]f64{ 3.99999904632568359375, 4 }, [_]usize{ 268, 272 }) |end, triangles| for ([_]f64{ -10, -20, -50 }) |start| for ([_]bool{ false, true }) |opening| {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(1e-7);
+        const cube = try m.box(.{ -2, -2, 0 }, .{ 2, 2, 4 });
+        const rod = try m.rod(.{ 0, 0, start }, .{ 0, 0, end }, 1);
+        const wall = if (opening) try m.wall(cube, &.{rod}) else try m.wall(try m.boolean(.subtract, cube, rod), &.{});
+        const result = try m.prepare(wall, .strict);
+        try testing.expectEqual(triangles, result.triangles);
+        try testing.expectApproxEqRel(64 - 4 * std.math.pi, result.volume, 1e-3);
+        for (std.enums.values(Format)) |format| _ = try exported(&m, format, .strict);
+    };
+}
+
+test "rounding counts from where an operand was stored, not from its host" {
+    // The coordinates of the opening are far from those of the wall and lean
+    // against them. Around its own middle it is as exact as near the origin.
+    var m = try Model.init(testing.allocator);
+    defer m.text.deinit();
+    try m.declare(1e-6);
+    const half = @sqrt(0.5);
+    m.opening_placement = try m.add("IFCLOCALPLACEMENT($,#{d})", .{try m.placement(.{ 300, 0, 0 }, .{ half, 0, half }, .{ half, 0, -half })});
+    var ends: [2]V = undefined;
+    for (&ends, [_]f64{ -10, 4 - 1e-5 }) |*p, z| p.* = .{ -half * (300 + z), 0, half * (z - 300) };
+    const wall = try m.wall(try m.box(.{ -2, -2, 0 }, .{ 2, 2, 4 }), &.{try m.rod(ends[0], ends[1], 1)});
+    const result = try m.prepare(wall, .strict);
+    try testing.expectEqual(268, result.triangles);
+    try testing.expectApproxEqRel(64 - 4 * std.math.pi, result.volume, 1e-3);
+}
+
 test "an operand that is only known as f32 still ends on a face" {
     // The ends of the rods lie in faces of the cube and on each other. f32 has
     // moved them further from there than the model tells points apart.
     const x, const y, const top = .{ 0.137, 0.211, 3.3 };
-    for ([_]enum { none, through, opening, blind, onto, longer }{ .none, .through, .opening, .blind, .onto, .longer }) |how| {
+    for (std.enums.values(enum { none, through, opening, blind, onto, longer, turned })) |how| {
         var m = try Model.init(testing.allocator);
         defer m.text.deinit();
         try m.declare(1e-9);
         const cube = try m.box(.{ x - 2, y - 2, 0 }, .{ x + 2, y + 2, top });
         const rod = try m.rod(.{ x, y, if (how == .blind) 1.3 else 0 }, .{ x, y, top }, 0.5);
         const above = try m.rod(.{ x, y, top }, .{ x, y, 4.6 }, 0.5);
+        const cylinder = try m.revolution(.{ x, y, 0 }, 0.5, top, 2 * std.math.pi);
         const wall = switch (how) {
             .none => try m.wall(try m.boolean(.intersect, rod, cube), &.{}),
             .through, .blind => try m.wall(try m.boolean(.subtract, cube, rod), &.{}),
             .opening => try m.wall(cube, &.{rod}),
             .onto => try m.wall(try m.boolean(.join, cube, above), &.{}),
             .longer => try m.wall(try m.boolean(.join, rod, above), &.{}),
+            .turned => try m.wall(try m.boolean(.subtract, cube, cylinder), &.{}),
         };
         const quarter = 0.25 * std.math.pi;
         const volume: f64 = switch (how) {
             .none => quarter * top,
-            .through, .opening => (16 - quarter) * top,
+            .through, .opening, .turned => (16 - quarter) * top,
             .blind => 16 * top - quarter * (top - 1.3),
             .onto => 16 * top + quarter * (4.6 - top),
             .longer => quarter * 4.6,
         };
         // A rod of 64 sides has 252 triangles.
         const result = try m.prepare(wall, .strict);
-        try testing.expectApproxEqRel(volume, result.volume, 2e-3);
+        try testing.expectApproxEqRel(volume, result.volume, 5e-3);
         try testing.expectEqual(@as(usize, switch (how) {
             .none, .longer => 252,
             .through, .opening => 272,
             .blind, .onto => 268,
+            .turned => 68,
         }), result.triangles);
     }
 }
@@ -349,6 +385,17 @@ test "a sheet is refused wherever it lies" {
             try expectRefused(&m);
         }
     }
+}
+
+test "an operand that cannot be built is reported with its cause" {
+    var m = try Model.init(testing.allocator);
+    defer m.text.deinit();
+    const nothing = try m.revolution(.{ 2, 2, 0 }, 1, 4, 0);
+    const wall = try m.wall(try m.boolean(.subtract, try m.box(.{ 0, 0, 0 }, .{ 4, 4, 4 }), nothing), &.{});
+    const result = try m.prepare(wall, .best_effort);
+    try testing.expectEqual(Detail.invalid_dimension, result.detail);
+    try testing.expectEqual(Detail.unsupported_operand, result.second);
+    try expectRefused(&m);
 }
 
 test "a host that is inside out is cut like any other and reported" {

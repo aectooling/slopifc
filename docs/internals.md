@@ -227,11 +227,13 @@ The mesh of a result is f32, which may be coarser than the precision. Where face
 came that close, the stored corners are checked like an operand. If a thin part or
 a narrow gap has lost its width, the item reports `precision_loss`: strict
 preparation refuses it. Best effort evaluates the stored corners once more, which
-leaves out such parts and closes such gaps, but keeps everything else.
+leaves out such parts and closes such gaps, but keeps everything else. It fails if
+that gives no solid which can be stored.
 
 Some operands, such as swept disks, are only known as f32. That does not widen the
-tolerance. Instead their corners move onto faces of the other solids that pass
-within that rounding, and all others stay where they are.
+tolerance. Instead a corner of theirs moves onto a face of another solid that
+passes as closely as rounding can have moved this corner. That follows from its
+own coordinates, so a rod that starts far away still ends where it should.
 
 Openings and booleans keep the precision obligation of faceted operands: strict
 exports compare the stored vertices with the f64 result, and refuse one that the

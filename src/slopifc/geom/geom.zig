@@ -3391,9 +3391,7 @@ fn mapBodyItemMeshWithBooleans(
         // revolution in its original frame, then transform the resulting mesh.
         // Shift to the point on the axis nearest the profile before f32
         // tessellation. Axis placements may be far along the same axis line.
-        const axis = vec.normalize(r.axis_dir) orelse return null;
-        const reference = r.base_loop[0];
-        const anchor = vec.add(r.axis_pt, vec.scale(axis, vec.dot(vec.sub(reference, r.axis_pt), axis)));
+        const anchor = revolutionAnchor(r) orelse return null;
         const local_loop = try alloc.alloc(taxonomy_mod.Point3, r.base_loop.len);
         defer alloc.free(local_loop);
         for (r.base_loop, local_loop) |point, *local| local.* = vec.sub(point, anchor);
@@ -3536,6 +3534,13 @@ fn mapBodyItemMeshWithBooleans(
     return mapAdditionalSolid(mesh_alloc, openings_index, file, alloc, item, accum, host, placement, issues, quality, error_out);
 }
 
+/// The point on the axis next to the profile, around which the mesh of a
+/// revolution is stored first.
+fn revolutionAnchor(r: mapping_mod.RevolvedSolid) ?taxonomy_mod.Point3 {
+    const axis = vec.normalize(r.axis_dir) orelse return null;
+    return vec.add(r.axis_pt, vec.scale(axis, vec.dot(vec.sub(r.base_loop[0], r.axis_pt), axis)));
+}
+
 pub const PolyContext = struct {
     pub const bridge_holes = @import("bridge_holes.zig");
     pub const step_fixture = @import("../testing/step_fixture.zig");
@@ -3566,6 +3571,7 @@ pub const PolyContext = struct {
     pub const add_bounds = absolute.add;
     pub const units = @import("../units.zig");
     pub const map_item = mapBodyItemMeshWithBooleans;
+    pub const revolution_anchor = revolutionAnchor;
     pub const reference = booleanReference;
     pub const legal_operand = legalBooleanOperand;
     pub const issue = booleanIssue;

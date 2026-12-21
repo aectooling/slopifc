@@ -254,42 +254,74 @@ fn combine(a: A, budget: *Budget, first: []const Solid, second: []const Solid, o
     }
 }
 
-/// Where faces of other solids pass a corner as closely as f32 has moved it, it
-/// was meant to lie on them. Corners that are exact stay.
+/// How far rounding to f32 may have moved a corner, along each axis of a frame.
+const Drift = struct {
+    along: [3]V = @splat(@splat(0)),
+
+    fn init(frame: ?Solid.Frame, p: V) Drift {
+        const f = frame orelse return .{};
+        const o = vec.sub(p, f.origin);
+        const size = vec.dot(f.axes[0], vec.cross(f.axes[1], f.axes[2]));
+        var drift: Drift = .{};
+        for (&drift.along, f.axes, 0..) |*move, axis, i| {
+            const x = vec.dot(o, vec.cross(f.axes[(i + 1) % 3], f.axes[(i + 2) % 3])) / size;
+            move.* = vec.scale(axis, x * 0x1.02p-24);
+        }
+        return drift;
+    }
+
+    /// Towards a plane with this normal.
+    fn towards(d: Drift, normal: V) f64 {
+        return @abs(vec.dot(d.along[0], normal)) + @abs(vec.dot(d.along[1], normal)) + @abs(vec.dot(d.along[2], normal));
+    }
+
+    fn length(d: Drift) f64 {
+        return vec.length(d.along[0]) + vec.length(d.along[1]) + vec.length(d.along[2]);
+    }
+};
+
+/// Where a face of another solid passes a corner as closely as rounding to f32 can
+/// have moved this very corner, it was meant to lie on the face. Corners that are
+/// exact stay.
 fn focus(a: A, budget: *Budget, left: []const Solid, right: []const Solid) Error![2][]const Solid {
-    var blurred = false;
-    for ([_][]const Solid{ left, right }) |side| for (side) |s| {
-        blurred = blurred or s.blur > 0;
-    };
-    if (!blurred) return .{ left, right };
     const all = try std.mem.concat(a, Solid, &.{ left, right });
-    for (all, 0..) |*s, i| if (s.blur > 0) {
+    // The furthest that any corner of a solid may have moved.
+    const furthest = try a.alloc(f64, all.len);
+    @memset(furthest, 0);
+    for (all, 0..) |*s, i| if (s.rounded) |frame| {
         const verts = try a.dupe(V, s.verts);
+        const drifts = try a.alloc(Drift, verts.len);
+        for (verts, drifts) |p, *drift| {
+            drift.* = .init(frame, p);
+            furthest[i] = greater(furthest[i], drift.length());
+        }
         // Orthogonal directions in which a corner has been moved to a face, and
         // must not move again.
         const fixed = try a.alloc([3]V, verts.len);
         @memset(fixed, @splat(@splat(0)));
         const box: Box = .of(verts);
         for (all, 0..) |other, j| {
-            // Of two that are blurred, the second one moves.
-            if (i == j or (other.blur > 0 and j > i)) continue;
-            const reach = s.blur + other.blur;
+            // Of two that are rounded, the second one moves.
+            if (i == j or (other.rounded != null and j > i)) continue;
+            const reach = furthest[i] + furthest[j];
             try budget.charge(other.tris.len);
             for (other.tris) |t| {
                 const corners = [3]V{ other.verts[t[0]], other.verts[t[1]], other.verts[t[2]] };
                 if (box.apart(.of(&corners), reach)) continue;
                 const normal = vec.normalize(vec.cross(vec.sub(corners[1], corners[0]), vec.sub(corners[2], corners[0]))) orelse continue;
                 try budget.charge(verts.len);
-                for (verts, fixed, s.verts) |*p, *directions, from| {
-                    const height = vec.dot(vec.sub(p.*, corners[0]), normal);
-                    if (@abs(height) > reach) continue;
+                for (verts, s.verts, drifts, fixed) |*p, from, drift, *directions| {
+                    const height = @abs(vec.dot(vec.sub(from, corners[0]), normal));
+                    if (height > reach) continue;
+                    const theirs: Drift = .init(other.rounded, from);
+                    if (height > drift.towards(normal) + theirs.towards(normal)) continue;
                     var free = normal;
                     for (directions) |d| free = vec.sub(free, vec.scale(d, vec.dot(normal, d)));
                     const slope = vec.length(free);
                     // It is on a face that is hardly turned against this one.
                     if (slope < 1e-3) continue;
-                    const to = vec.sub(p.*, vec.scale(free, height / (slope * slope)));
-                    if (vec.distance(to, from) > 1.01 * reach) continue;
+                    const to = vec.sub(p.*, vec.scale(free, vec.dot(vec.sub(p.*, corners[0]), normal) / (slope * slope)));
+                    if (vec.distance(to, from) > drift.length() + theirs.length()) continue;
                     p.* = to;
                     for (directions) |*d| if (magnitude(d.*) == 0) {
                         d.* = vec.scale(free, 1 / slope);
@@ -387,17 +419,16 @@ pub fn storable(a: A, budget: *Budget, solid: Solid) Error!bool {
 
 /// What a solid encloses once its corners are stored as f32. Only faces that then
 /// lie on each other or change places are lost, and those that come as close to
-/// that as it takes to get a solid which can be stored.
+/// that as it takes to get a solid which can be stored. Without one it fails.
 pub fn collapsed(a: A, budget: *Budget, solid: Solid) Error!Solid {
     const stored = try narrowed(a, solid);
     var tolerance: Tolerance = .finest;
-    var best: ?Solid = null;
     for ([_]f64{ tolerance.share, 0x1p-24, 0x1p-23, 0x1p-22, 0x1p-21, 0x1p-20, 0x1p-19 }) |share| {
         tolerance.share = share;
-        best = arrange(a, budget, tolerance, &.{stored}, &.{}, .join, .result, .outlined) catch |err| if (err == error.BooleanOperationFailed) continue else return err;
-        if (try storable(a, budget, best.?)) break;
+        const rest = (arrange(a, budget, tolerance, &.{stored}, &.{}, .join, .result, .outlined) catch |err| if (err == error.BooleanOperationFailed) continue else return err).?;
+        if (try storable(a, budget, rest)) return rest;
     }
-    return best orelse error.BooleanOperationFailed;
+    return error.BooleanOperationFailed;
 }
 
 fn narrowed(a: A, solid: Solid) Error!Solid {
@@ -1943,6 +1974,29 @@ test "distant material does not coarsen the tolerance" {
     }
 }
 
+test "a rounded corner moves only as far as rounding moved it there" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Cutters that end a micrometre below the top of a cube, or at it but for
+    // rounding. One starts far below, one lies across. f32 is coarser than a
+    // micrometre at their far ends, but only along their length.
+    const far = 20;
+    const top = 3.3;
+    const cube = try testBox(a, .{ -2, -2, 0 }, .{ 2, 2, top });
+    for ([_]f64{ top - 1e-6, @as(f32, top) }, [_]bool{ true, false }) |end, roof| {
+        for ([_][2]V{ .{ .{ -1, -1, -far }, .{ 1, 1, end } }, .{ .{ -far, -1, 1 }, .{ far, 1, end } } }, [_]f64{ 2 * 2 * top, 4 * 2 * (top - 1) }, [_]f64{ 4, 8 }) |corners, taken, area| for ([_]f64{ 0, 0.7 }) |angle| {
+            var cutter = try testBox(a, corners[0], corners[1]);
+            cutter = try turned(a, cutter, 2, angle, @splat(0));
+            cutter.rounded = .{ .axes = .{ .{ @cos(angle), @sin(angle), 0 }, .{ -@sin(angle), @cos(angle), 0 }, .{ 0, 0, 1 } } };
+            var budget: Budget = .{ .scratch = testing.allocator, .precision = 1e-9 };
+            const cut = try evaluate(a, &budget, &.{try turned(a, cube, 2, angle, @splat(0))}, &.{cutter}, .subtract);
+            const left = 16 * top - taken + if (roof) area * 1e-6 else 0;
+            try expectSolid(a, cut, left, 1e-9);
+        };
+    }
+}
+
 test "a solid minus itself is empty" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -2072,6 +2126,14 @@ test "solids that graze each other keep their volume" {
             s.* = try turned(a, s.*, 0, 0, shift);
         }
         _ = try expectConsistent(a, solids[0], others);
+        // What f32 makes of it is a solid that can be stored, or an error.
+        var budget: Budget = .{ .scratch = testing.allocator, .precision = 1e-5, .narrow = true };
+        const joined = try evaluate(a, &budget, solids[0..1], others, .join);
+        const kept = collapsed(a, &budget, joined) catch |err| {
+            try testing.expectEqual(error.BooleanOperationFailed, err);
+            continue;
+        };
+        try testing.expect(try storable(a, &budget, kept));
     }
 }
 
@@ -2085,6 +2147,16 @@ test "allocation failure and an exhausted budget are reported" {
             const cutter = try testBox(a, .{ 0.5, 0, 0.5 }, .{ 1.5, 2, 1.5 });
             var budget: Budget = .{ .scratch = gpa };
             try testing.expectEqual(32, (try evaluate(a, &budget, &.{host}, &.{cutter}, .subtract)).tris.len);
+            // The same cutter rounded, and a box of which too little is left.
+            var rounded = cutter;
+            rounded.rounded = .{};
+            const box = try testBox(a, @splat(1000), @splat(1002));
+            const most = try testBox(a, @splat(999), .{ 1003, 1003, 1001.99998 });
+            budget.precision = 1e-6;
+            try testing.expect(try removes(a, &budget, box, most));
+            const rest = try evaluate(a, &budget, &.{ host, box }, &.{ rounded, most }, .subtract);
+            try testing.expect(!try storable(a, &budget, rest));
+            try testing.expectEqual(32, (try collapsed(a, &budget, rest)).tris.len);
         }
     };
     try testing.checkAllAllocationFailures(testing.allocator, Check.run, .{});
