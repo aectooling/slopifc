@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Draw `IfcLShapeProfileDef`, `IfcTShapeProfileDef`, `IfcRoundedRectangleProfileDef`, `IfcEllipseProfileDef` and `IfcDerivedProfileDef`, and arbitrary profiles bounded by a whole circle or ellipse, wherever a solid sweeps a profile (#26).
+
 ## 0.2.3
 
 - Restore missing frame and socket geometry, preserve thin shell faces and correct volumes for banked sweeps.

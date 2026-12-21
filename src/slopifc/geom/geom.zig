@@ -68,6 +68,8 @@ pub const diagnostics = @import("diagnostics.zig");
 pub const curve_quality = @import("curve_quality.zig");
 test {
     _ = @import("diagnostics_test.zig");
+    _ = @import("profile_test.zig");
+    _ = @import("profile_sections.zig");
     _ = @import("sectioned_solid.zig");
 }
 
@@ -2931,9 +2933,9 @@ pub const MappedSourceSelection = struct { selection: SourceSelection, path: ide
 /// Same preferred/unique selection and tightest path precision as the walker.
 /// The qualifier adds only the restricted one-level exact identity relation.
 pub fn mappedVoidedSelection(file: *const IfcFile, product: EntityInstance, item: EntityInstance, analytical: bool) ?MappedSourceSelection {
-    // The raw-point witness cannot represent sampled segments. Keep curved
-    // voided profiles on the ordinary measured extrusion path.
-    if (mapping_mod.hasIndexedProfileArcs(file, item)) return null;
+    // The raw-point witness only represents authored points. Keep curved and
+    // derived voided profiles on the ordinary measured extrusion path.
+    if (mapping_mod.hasComputedProfilePoints(file, item)) return null;
     const selection = productItemSelection(file, product, item, analytical, true) orelse return null;
     const root = file.byId(selection.root_representation_id) orelse return null;
     const items = root.listAt(3) orelse return null;
@@ -4246,12 +4248,12 @@ fn mapBodyItemMeshWithBooleans(
                 const mapped = affine.normal(resolved_plane.normal) orelse return booleanIssue(issues, error.InvalidBoolean, .invalid_placement, second_ref.id);
                 const normal = .{ -mapped[0], -mapped[1], -mapped[2] };
                 if (bounded) return try subtractPolygonalHalfSpace(mesh_alloc, file, alloc, first_mesh, item, second_ref, accum, placement, origin, normal, issues, quality);
-                // Two caps with 12 corners and at least two chords at four
-                // roots or tips. Skip the chain walk for ordinary box cuts.
-                if (first_mesh.nv >= 40 and first_mesh.nv % 8 == 0 and
+                // Two caps with at least 8 points: an L-section whose fillet has
+                // two chords. Skip the chain walk for ordinary box cuts.
+                if (first_mesh.nv >= 16 and
                     first_mesh.nt == 2 * @as(usize, first_mesh.nv) - 4 and
                     (!subtract_voids or host == null or !openings_index.contains(host.?.id)) and
-                    isRoundedISectionSweep(file, first_ref))
+                    isRoundedSectionSweep(file, first_ref))
                 {
                     if (pure_mesh_mod.clipExtrusionEnd(mesh_alloc, first_mesh, origin, normal) catch |err| fallback: {
                         try errors.propagateResource(err);
@@ -4457,7 +4459,7 @@ fn transformedQuality(quality: ?curve_quality.Resolved, placement: mapping_mod.M
     } else null;
 }
 
-fn isRoundedISectionSweep(file: *const IfcFile, item: EntityInstance) bool {
+fn isRoundedSectionSweep(file: *const IfcFile, item: EntityInstance) bool {
     var base = item;
     var depth: usize = 0;
     while (base.isType("IFCBOOLEANCLIPPINGRESULT")) : (depth += 1) {
@@ -4468,8 +4470,8 @@ fn isRoundedISectionSweep(file: *const IfcFile, item: EntityInstance) bool {
     }
     if (!base.isType("IFCEXTRUDEDAREASOLID")) return false;
     const profile = file.refAt(base, 0) orelse return false;
-    if (!profile.isType("IFCISHAPEPROFILEDEF")) return false;
-    for (7..9) |i| if (profile.valueAt(i)) |v| if ((v.asReal() orelse 0) > 0) return true;
+    const outline = (mapping_mod.sectionOutline(file, profile, null) catch null) orelse return false;
+    for (outline.corners()) |corner| if (corner.radius > 0) return true;
     return false;
 }
 
@@ -4549,9 +4551,7 @@ const HostOpenings = struct {
 };
 
 pub fn hasVoidedProfile(file: *const IfcFile, item: EntityInstance) bool {
-    const profile = file.refAt(item, 0) orelse return false;
-    return profile.isType("IFCARBITRARYPROFILEDEFWITHVOIDS") or
-        profile.isType("IFCRECTANGLEHOLLOWPROFILEDEF") or profile.isType("IFCCIRCLEHOLLOWPROFILEDEF");
+    return mapping_mod.profileHasVoids(file, file.refAt(item, 0) orelse return false);
 }
 
 /// Build a mesh for an IfcExtrudedAreaSolid whose swept profile contains

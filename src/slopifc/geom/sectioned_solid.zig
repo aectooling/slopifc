@@ -69,17 +69,17 @@ const Section = struct {
         for (1..4) |i| if ((expr.valueAt(i) orelse return error.MalformedGeometry) != .omitted) return error.UnsupportedEntity;
         const station = axis.length(expr, 0) orelse return error.UnsupportedEntity;
 
-        const derived = profile.isType("IFCDERIVEDPROFILEDEF");
-        const base = if (derived) file.refAt(profile, 2) orelse return error.MalformedGeometry else profile;
-        if (!base.isType("IFCARBITRARYCLOSEDPROFILEDEF") and !base.isType("IFCRECTANGLEPROFILEDEF")) return error.UnsupportedEntity;
-        const transform = if (derived) mapping.derivedProfileTransform(file, base, profile) orelse return error.UnsupportedEntity else Frame.identity();
-        const rings = try mapping.taperedProfileRings(file, a, base, quality);
-        if (rings.len != 1) return error.UnsupportedEntity;
+        // Sample the profile before its derivation: sections derived from one
+        // parent at different scales then keep matching points.
+        const source = mapping.profileSource(file, profile, null) orelse return error.UnsupportedEntity;
+        if (mapping.profileHasVoids(file, source.base)) return error.UnsupportedEntity;
+        const rings = try mapping.taperedProfileRings(file, a, source.base, quality);
         const ring = rings[0];
         if (ring.len < 3) return error.MalformedGeometry;
-        if (ring.len > 256) return error.GeometryTooLarge;
+        // A finely sampled section loses this item, not the whole model.
+        if (ring.len > 256) return error.UnsupportedEntity;
         for (ring) |*p| {
-            const point = transform.transformPoint(.{ p[0], p[1], 0 });
+            const point = source.operator.transformPoint(.{ p[0], p[1], 0 });
             if (!std.math.isFinite(point[0]) or !std.math.isFinite(point[1])) return error.MalformedGeometry;
             p.* = point[0..2].*;
         }
@@ -363,6 +363,45 @@ test "horizontal section sweep preserves a derived profile along a sloping polyl
     try std.testing.expectError(error.MalformedGeometry, build(&file, a, file.byId(16).?, null));
     const clipped = try build(&file, a, file.byId(19).?, null);
     try std.testing.expectEqualSlices(V, solid.verts, clipped.verts);
+}
+
+test "section sweep takes rolled, conic and mirrored profiles but no voids" {
+    const fixture = @import("../testing/step_fixture.zig");
+    const text = fixture.document("IFC4X3_ADD2", &.{
+        "#1=IFCCARTESIANPOINT((0.,0.,0.));",
+        "#2=IFCCARTESIANPOINT((0.,4.,0.));",
+        "#3=IFCPOLYLINE((#1,#2));",
+        "#4=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(0.),$,$,$,#3);",
+        "#5=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(4.),$,$,$,#3);",
+        "#6=IFCAXIS2PLACEMENTLINEAR(#4,$,$);",
+        "#7=IFCAXIS2PLACEMENTLINEAR(#5,$,$);",
+        "#10=IFCLSHAPEPROFILEDEF(.AREA.,$,$,2.,1.,0.2,$,$,$);",
+        "#11=IFCDIRECTION((-1.,0.));",
+        "#12=IFCDIRECTION((0.,1.));",
+        "#13=IFCCARTESIANPOINT((0.,0.));",
+        "#14=IFCCARTESIANTRANSFORMATIONOPERATOR2D(#11,#12,#13,1.);",
+        "#15=IFCDERIVEDPROFILEDEF(.AREA.,$,#10,#14,$);",
+        "#16=IFCELLIPSEPROFILEDEF(.AREA.,$,$,2.,1.);",
+        "#17=IFCCIRCLEHOLLOWPROFILEDEF(.AREA.,$,$,1.,0.1);",
+        "#20=IFCSECTIONEDSOLIDHORIZONTAL(#3,(#10,#10),(#6,#7));",
+        "#21=IFCSECTIONEDSOLIDHORIZONTAL(#3,(#15,#15),(#6,#7));",
+        "#22=IFCSECTIONEDSOLIDHORIZONTAL(#3,(#16,#16),(#6,#7));",
+        "#23=IFCSECTIONEDSOLIDHORIZONTAL(#3,(#17,#17),(#6,#7));",
+        "#24=IFCSECTIONEDSOLIDHORIZONTAL(#3,(#10,#15),(#6,#7));",
+    });
+    var file = try parser.parseBytes(std.testing.allocator, text, "profiles.ifc");
+    defer file.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const quality = Quality{ .chord_error = 1e-3, .max_angle = 0.1, .max_segments = 4096 };
+    for ([_]u64{ 20, 21, 22 }, [_]f64{ 2.24, 2.24, 8 * std.math.pi }) |id, expected| {
+        const solid = try build(&file, a, file.byId(id).?, quality);
+        var volume: f64 = 0;
+        for (solid.tris) |t| volume += vec.dot(solid.verts[t[0]], vec.cross(solid.verts[t[1]], solid.verts[t[2]])) / 6;
+        try std.testing.expectApproxEqRel(expected, volume, 2e-3);
+    }
+    for ([_]u64{ 23, 24 }) |id| try std.testing.expectError(error.UnsupportedEntity, build(&file, a, file.byId(id).?, quality));
 }
 
 test "changing crossfall preserves a thin section's volume and refines its warped faces" {

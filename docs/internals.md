@@ -86,9 +86,12 @@ Things that work today, and things that don't, listed by feature area.
   preparation can build the shared end surface directly. Other polygonal
   half-spaces use closed-solid evaluation or split the mesh at the plane
   and subtract the swept boundary on the cut side. Composite boundaries
-  accept trimmed lines and conic arcs. On clipped I-sections, the curve
-  quality controls the sampling of web fillets. Unsupported flange slopes
-  can yield an approximate section with an `unsupported_profile` diagnostic.
+  accept trimmed lines and conic arcs.
+  Every sweep reads its profile through `mapping.zig`; derived profiles
+  transform the loops of their parent. `profile_sections.zig` outlines I-, L-
+  and T-sections and rounded rectangles, and the curve quality controls the
+  sampling of their arcs. I-section flange slopes and radii that do not fit
+  yield a sharp-cornered section with an `unsupported_profile` diagnostic.
   Unsupported or invalid Boolean operations report failure rather than restoring
   an uncut operand. Best-effort diagnostics retain other supported items and
   identify incomplete products. Clipped meshes can contain touching closed

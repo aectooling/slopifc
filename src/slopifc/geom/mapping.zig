@@ -14,6 +14,7 @@ const faceted_vertex_maps = @import("faceted_vertex_maps.zig");
 const step_fixture = @import("../testing/step_fixture.zig");
 const diagnostics = @import("diagnostics.zig");
 const curve_quality = @import("curve_quality.zig");
+const sections = @import("profile_sections.zig");
 const units = @import("../units.zig");
 
 const EntityInstance = entity_mod.EntityInstance;
@@ -398,36 +399,91 @@ fn filledRectangle(file: *const IfcFile, alloc: std.mem.Allocator, profile: Enti
     return rectangleLoop2D(file, alloc, shell);
 }
 
+/// The profile an IfcDerivedProfileDef chain starts from, and the composed
+/// operator that maps it to the derived profile.
+pub const ProfileSource = struct {
+    base: EntityInstance,
+    operator: Mat4,
+
+    fn loop(self: ProfileSource, points: []V2) void {
+        for (points) |*p| p.* = self.operator.transformPoint(.{ p[0], p[1], 0 })[0..2].*;
+        // A mirroring operator turns the loop around.
+        if (planarDeterminant(self.operator) < 0) std.mem.reverse(V2, points);
+    }
+};
+
+const max_derived_profile_depth = 32;
+
+/// Any other profile is its own source. The depth limit also ends cycles.
+pub fn profileSource(file: *const IfcFile, profile: EntityInstance, issues: ?*diagnostics.Issues) ?ProfileSource {
+    var result: ProfileSource = .{ .base = profile, .operator = Mat4.identity() };
+    var depth: usize = 0;
+    while (result.base.isType("IFCDERIVEDPROFILEDEF")) : (depth += 1) {
+        const derived = result.base;
+        if (depth == max_derived_profile_depth) {
+            diagnostics.noteDetail(issues, .unsupported_item, .depth_limit, derived.id);
+            return null;
+        }
+        const operator = derivedProfileOperator(file, derived) orelse {
+            diagnostics.noteDetail(issues, .invalid_geometry, .invalid_attribute, derived.refIdAt(3) orelse derived.id);
+            return null;
+        };
+        result.operator = Mat4.mul(result.operator, operator);
+        result.base = file.refAt(derived, 2) orelse {
+            diagnostics.noteDetail(issues, .invalid_geometry, .missing_reference, derived.refIdAt(2) orelse derived.id);
+            return null;
+        };
+    }
+    return result;
+}
+
+pub fn profileHasVoids(file: *const IfcFile, profile: EntityInstance) bool {
+    // Hot callers ask this for every extrusion: rule out plain profiles by length.
+    switch (profile.type_name.len) {
+        "IFCRECTANGLEHOLLOWPROFILEDEF".len, "IFCCIRCLEHOLLOWPROFILEDEF".len, "IFCARBITRARYPROFILEDEFWITHVOIDS".len, "IFCDERIVEDPROFILEDEF".len => {},
+        else => return false,
+    }
+    const base = (profileSource(file, profile, null) orelse return false).base;
+    return base.isType("IFCARBITRARYPROFILEDEFWITHVOIDS") or
+        base.isType("IFCRECTANGLEHOLLOWPROFILEDEF") or base.isType("IFCCIRCLEHOLLOWPROFILEDEF");
+}
+
 fn profileLoop2D(file: *const IfcFile, alloc: std.mem.Allocator, prof: EntityInstance, issues: ?*diagnostics.Issues, quality: ?curve_quality.Resolved) Error!?[]V2 {
     const diagnostic_context = diagnostics.enter(issues, prof.id);
     defer diagnostics.leave(issues, diagnostic_context);
+    if (prof.isType("IFCDERIVEDPROFILEDEF")) {
+        const source = profileSource(file, prof, issues) orelse return null;
+        const loop = (try profileLoop2D(file, alloc, source.base, issues, if (quality) |q| try q.withTransform(source.operator.m) else null)) orelse return null;
+        source.loop(loop);
+        return loop;
+    }
     if (prof.isType("IFCCOMPOSITEPROFILEDEF")) {
         const loop = try filledRectangle(file, alloc, prof, issues);
         if (loop == null) diagnostics.noteDetail(issues, .unsupported_item, .unsupported_profile, prof.id);
         return loop;
     }
-    if (!prof.isType("IFCARBITRARYCLOSEDPROFILEDEF")) inspectPlacementAttribute(file, prof, 2, issues);
-    if (prof.isType("IFCRECTANGLEPROFILEDEF")) {
-        const loop = try rectangleLoop2D(file, alloc, prof);
-        if (loop == null) diagnostics.noteDetail(issues, .invalid_geometry, .invalid_dimension, prof.id);
-        return loop;
-    } else if (prof.isType("IFCARBITRARYCLOSEDPROFILEDEF")) {
+    if (prof.isType("IFCARBITRARYCLOSEDPROFILEDEF")) {
         const curve = file.refAt(prof, 2) orelse {
             diagnostics.noteDetail(issues, .invalid_geometry, .missing_reference, prof.refIdAt(2) orelse prof.id);
             return null;
         };
         return closedCurveLoop2D(file, alloc, curve, issues, quality, null);
-    } else if (prof.isType("IFCCIRCLEPROFILEDEF")) {
-        const loop = try circleLoop2D(file, alloc, prof, quality);
-        if (loop == null) diagnostics.noteDetail(issues, .invalid_geometry, .invalid_dimension, prof.id);
-        return loop;
-    } else if (prof.isType("IFCISHAPEPROFILEDEF")) {
-        const loop = try iShapeLoop2D(file, alloc, prof, quality, issues);
-        if (loop == null) diagnostics.noteDetail(issues, .invalid_geometry, .invalid_dimension, prof.id);
-        return loop;
     }
-    diagnostics.noteDetail(issues, .unsupported_item, .unsupported_profile, prof.id);
-    return null;
+    inspectPlacementAttribute(file, prof, 2, issues);
+    const loop = if (prof.isType("IFCRECTANGLEPROFILEDEF"))
+        try rectangleLoop2D(file, alloc, prof)
+    else if (prof.isType("IFCCIRCLEPROFILEDEF"))
+        try ellipseLoop2D(file, alloc, prof, realArg(prof, 3), realArg(prof, 3), quality)
+    else if (prof.isType("IFCELLIPSEPROFILEDEF"))
+        try ellipseLoop2D(file, alloc, prof, realArg(prof, 3), realArg(prof, 4), quality)
+    else if (isSection(prof))
+        try sectionLoop2D(file, alloc, prof, quality, issues)
+    else {
+        diagnostics.noteDetail(issues, .unsupported_item, .unsupported_profile, prof.id);
+        return null;
+    };
+    if (loop == null) diagnostics.noteDetail(issues, .invalid_geometry, .invalid_dimension, prof.id);
+    return loop;
 }
 
 /// Rectangle profile -> 4 corners (optional 2D Position).
@@ -514,70 +570,99 @@ fn roundedRectangleDimensionsLoop2D(
     return try out.toOwnedSlice(alloc);
 }
 
-/// Circle profile -> sampled loop.
-fn circleLoop2D(file: *const IfcFile, alloc: std.mem.Allocator, prof: EntityInstance, quality: ?curve_quality.Resolved) Error!?[]V2 {
-    const radius = realArg(prof, 3) orelse return null;
-
-    return try circleRadiusLoop2D(file, alloc, prof, radius, quality);
-}
-
-fn circleRadiusLoop2D(
+/// Ellipse about the profile origin; a circle has equal semi-axes.
+fn ellipseLoop2D(
     file: *const IfcFile,
     alloc: std.mem.Allocator,
     prof: EntityInstance,
-    radius: f64,
+    semi_x: ?f64,
+    semi_y: ?f64,
     quality: ?curve_quality.Resolved,
 ) Error!?[]V2 {
-    if (radius <= 0) return null;
+    const rx = semi_x orelse return null;
+    const ry = semi_y orelse return null;
+    if (rx <= 0 or ry <= 0) return null;
 
     const b = profileBasis2(file, prof);
-    const n = try qualitySampleCount(quality, radius, 2.0 * std.math.pi, 3);
+    const n = try qualitySampleCount(quality, @max(rx, ry), 2.0 * std.math.pi, 3);
     if (quality != null) try curve_quality.checkPointCount(n, V2);
     const out = try alloc.alloc(V2, n);
     for (0..n) |i| {
         const t = (2.0 * std.math.pi * @as(f64, @floatFromInt(i))) / @as(f64, @floatFromInt(n));
-        out[i] = mapPoint2(b, .{ radius * @cos(t), radius * @sin(t) });
+        out[i] = mapPoint2(b, .{ rx * @cos(t), ry * @sin(t) });
     }
     return out;
 }
 
-/// Sample the same I-section for ordinary, clipped and tapered extrusions.
-fn iShapeLoop2D(file: *const IfcFile, alloc: std.mem.Allocator, prof: EntityInstance, quality: ?curve_quality.Resolved, issues: ?*diagnostics.Issues) Error!?[]V2 {
-    const w = realArg(prof, 3) orelse return null;
-    const d = realArg(prof, 4) orelse return null;
-    const tw = realArg(prof, 5) orelse return null;
-    const tf = realArg(prof, 6) orelse return null;
-    if (w <= 0 or d <= 0 or tw <= 0 or tf <= 0) return null;
-    if (2.0 * tf >= d or tw >= w) return null;
+/// An omitted optional measure takes `default`; an unusable one is an error.
+fn optionalReal(inst: EntityInstance, i: usize, default: f64) ?f64 {
+    const value = inst.valueAt(i) orelse return default;
+    return if (value == .omitted) default else value.asReal();
+}
 
-    const b = profileBasis2(file, prof);
-    const hw = w / 2.0;
-    const hd = d / 2.0;
-    const hw_web = tw / 2.0;
-    const local_corners = [_]V2{
-        .{ -hw, -hd },
-        .{ hw, -hd },
-        .{ hw, -hd + tf },
-        .{ hw_web, -hd + tf },
-        .{ hw_web, hd - tf },
-        .{ hw, hd - tf },
-        .{ hw, hd },
-        .{ -hw, hd },
-        .{ -hw, hd - tf },
-        .{ -hw_web, hd - tf },
-        .{ -hw_web, -hd + tf },
-        .{ -hw, -hd + tf },
-    };
+fn isSection(prof: EntityInstance) bool {
+    return prof.isType("IFCISHAPEPROFILEDEF") or prof.isType("IFCLSHAPEPROFILEDEF") or prof.isType("IFCTSHAPEPROFILEDEF") or
+        prof.isType("IFCROUNDEDRECTANGLEPROFILEDEF");
+}
 
-    // Keep the original sharp section when a slope or oversized radius
+/// The trailing CentreOfGravity attributes of IFC2X3 describe the section and
+/// do not move it, so all schemas read the same leading attributes.
+pub fn sectionOutline(file: *const IfcFile, prof: EntityInstance, issues: ?*diagnostics.Issues) Error!?sections.Outline {
+    if (prof.isType("IFCISHAPEPROFILEDEF")) return sections.iShape(
+        realArg(prof, 3) orelse return null,
+        realArg(prof, 4) orelse return null,
+        realArg(prof, 5) orelse return null,
+        realArg(prof, 6) orelse return null,
+        realArg(prof, 7) orelse 0,
+        realArg(prof, 8) orelse 0,
+    );
+    if (prof.isType("IFCROUNDEDRECTANGLEPROFILEDEF")) return sections.roundedRectangle(
+        realArg(prof, 3) orelse return null,
+        realArg(prof, 4) orelse return null,
+        realArg(prof, 5) orelse return null,
+    );
+    const depth = realArg(prof, 3) orelse return null;
+    if (prof.isType("IFCLSHAPEPROFILEDEF")) return sections.lShape(
+        depth,
+        optionalReal(prof, 4, depth) orelse return null,
+        realArg(prof, 5) orelse return null,
+        optionalReal(prof, 6, 0) orelse return null,
+        optionalReal(prof, 7, 0) orelse return null,
+        (try slopeAngle(file, prof, 8, issues)) orelse return null,
+    );
+    if (prof.isType("IFCTSHAPEPROFILEDEF")) return (sections.TShape{
+        .depth = depth,
+        .width = realArg(prof, 4) orelse return null,
+        .web = realArg(prof, 5) orelse return null,
+        .flange = realArg(prof, 6) orelse return null,
+        .fillet = optionalReal(prof, 7, 0) orelse return null,
+        .flange_edge = optionalReal(prof, 8, 0) orelse return null,
+        .web_edge = optionalReal(prof, 9, 0) orelse return null,
+        .web_slope = (try slopeAngle(file, prof, 10, issues)) orelse return null,
+        .flange_slope = (try slopeAngle(file, prof, 11, issues)) orelse return null,
+    }).outline();
+    return null;
+}
+
+fn slopeAngle(file: *const IfcFile, prof: EntityInstance, i: usize, issues: ?*diagnostics.Issues) Error!?f64 {
+    const angle = optionalReal(prof, i, 0) orelse return null;
+    return if (angle == 0) 0 else angle * try planeAngleFactor(file, issues);
+}
+
+/// Sample the same section for ordinary, clipped and tapered extrusions.
+fn sectionLoop2D(file: *const IfcFile, alloc: std.mem.Allocator, prof: EntityInstance, quality: ?curve_quality.Resolved, issues: ?*diagnostics.Issues) Error!?[]V2 {
+    const outline = (try sectionOutline(file, prof, issues)) orelse return null;
+    const sloped_i = prof.isType("IFCISHAPEPROFILEDEF") and (realArg(prof, 9) orelse 0) != 0;
+    // Keep the sharp section when an I-section slope or an oversized radius
     // prevents tangent fillets. Reporting marks this approximation partial.
-    const out = roundedISection(alloc, prof, &local_corners, quality) catch |err| switch (err) {
+    const out = (if (sloped_i) error.UnsupportedEntity else outline.sample(alloc, quality)) catch |err| switch (err) {
         error.UnsupportedEntity => approximate: {
             diagnostics.noteDetail(issues, .unsupported_item, .unsupported_profile, prof.id);
-            break :approximate try alloc.dupe(V2, &local_corners);
+            break :approximate try outline.sharp(alloc);
         },
         else => return err,
     };
+    const b = profileBasis2(file, prof);
     for (out) |*point| point.* = mapPoint2(b, point.*);
     return out;
 }
@@ -614,9 +699,15 @@ fn collectCurveLoop2D(file: *const IfcFile, alloc: std.mem.Allocator, curve: Ent
         try polylinePoints2D(file, alloc, curve, out, issues);
     } else if (curve.isType("IFCINDEXEDPOLYCURVE")) {
         try indexedPolyCurvePoints2D(file, alloc, curve, out, issues, quality);
+    } else if (isConic(curve)) {
+        try conicPoints2D(file, alloc, curve, out, quality);
     } else {
         return error.UnsupportedEntity;
     }
+}
+
+fn isConic(curve: EntityInstance) bool {
+    return curve.isType("IFCCIRCLE") or curve.isType("IFCELLIPSE");
 }
 
 /// Require a closed chain of connected segments with at least one arc.
@@ -637,14 +728,21 @@ fn indexedArcs(curve: EntityInstance) bool {
     return has_arc and first == last;
 }
 
-pub fn hasIndexedProfileArcs(file: *const IfcFile, solid: EntityInstance) bool {
+/// Whether a voided profile has points computed here rather than authored:
+/// sampled arcs and conics, or a derived profile's transformed points.
+pub fn hasComputedProfilePoints(file: *const IfcFile, solid: EntityInstance) bool {
     const profile = file.refAt(solid, 0) orelse return false;
+    if (profile.isType("IFCDERIVEDPROFILEDEF")) return true;
     if (!profile.isType("IFCARBITRARYPROFILEDEFWITHVOIDS")) return false;
-    if (indexedArcs(file.refAt(profile, 2) orelse return false)) return true;
+    if (sampledCurve(file.refAt(profile, 2) orelse return false)) return true;
     for (profile.listAt(3) orelse return false) |ref| {
-        if (indexedArcs(file.byId(ref.value.asRef() orelse continue) orelse continue)) return true;
+        if (sampledCurve(file.byId(ref.value.asRef() orelse continue) orelse continue)) return true;
     }
     return false;
+}
+
+fn sampledCurve(curve: EntityInstance) bool {
+    return isConic(curve) or indexedArcs(curve);
 }
 
 /// Indexed polycurve -> ordered 2D points.
@@ -978,34 +1076,74 @@ fn planeAngleFactor(file: *const IfcFile, issues: ?*diagnostics.Issues) Error!f6
     };
 }
 
+/// IfcCircle or IfcEllipse in the profile plane.
+const Conic = struct {
+    basis: Basis2,
+    radius: f64,
+    /// Second semi-axis over the first; exactly 1 for a circle.
+    flattening: f64,
+
+    fn read(file: *const IfcFile, curve: EntityInstance) Error!Conic {
+        const radius = realArg(curve, 1) orelse return error.MalformedGeometry;
+        const flattening = if (curve.isType("IFCELLIPSE")) (realArg(curve, 2) orelse return error.MalformedGeometry) / radius else 1;
+        if (!std.math.isFinite(flattening) or flattening <= 0) return error.MalformedGeometry;
+        const position = file.refAt(curve, 0) orelse return error.MalformedGeometry;
+        const basis = if (position.isType("IFCAXIS2PLACEMENT3D")) flat: {
+            // Its plane must be the profile plane. The axis may point down,
+            // which reverses the direction of travel.
+            const b = placement3Basis(file, position) orelse return error.MalformedGeometry;
+            if (@abs(b.z[0]) > 1e-9 or @abs(b.z[1]) > 1e-9) return error.UnsupportedEntity;
+            break :flat Basis2{ .origin = b.origin[0..2].*, .x = b.x[0..2].*, .y = b.y[0..2].* };
+        } else placement2Basis(file, position) orelse return error.MalformedGeometry;
+        return .{ .basis = basis, .radius = radius, .flattening = flattening };
+    }
+
+    fn majorRadius(self: Conic) f64 {
+        return self.radius * @max(1, self.flattening);
+    }
+
+    fn point(self: Conic, t: f64) V2 {
+        const b = self.basis;
+        const ct = @cos(t);
+        const st = self.flattening * @sin(t);
+        return .{
+            b.origin[0] + self.radius * (ct * b.x[0] + st * b.y[0]),
+            b.origin[1] + self.radius * (ct * b.x[1] + st * b.y[1]),
+        };
+    }
+};
+
+/// Whole conic as a loop that repeats its first point, like a closed polyline.
+fn conicPoints2D(file: *const IfcFile, alloc: std.mem.Allocator, curve: EntityInstance, out: *std.ArrayListUnmanaged(V2), quality: ?curve_quality.Resolved) Error!void {
+    const conic = try Conic.read(file, curve);
+    const n = try qualitySampleCount(quality, conic.majorRadius(), 2.0 * std.math.pi, 3);
+    try checkArcPointCount(out.items.len, n);
+    const points = try out.addManyAsSlice(alloc, n + 1);
+    for (points[0..n], 0..) |*p, i| p.* = conic.point(2.0 * std.math.pi * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(n)));
+    points[n] = points[0];
+}
+
 /// Trimmed circle or ellipse arc. SenseAgreement=false takes complement; wraps through 2*pi when Trim2 < Trim1.
 fn arcForwardPoints2D(file: *const IfcFile, alloc: std.mem.Allocator, tc: EntityInstance, out: *std.ArrayListUnmanaged(V2), issues: ?*diagnostics.Issues, quality: ?curve_quality.Resolved) Error!void {
     const circle = file.refAt(tc, 0) orelse return error.MalformedGeometry;
-    const radius = realArg(circle, 1) orelse return error.MalformedGeometry;
-    // Second semi-axis of an ellipse over its first; exactly 1 for a circle.
-    const flattening = if (circle.isType("IFCELLIPSE")) (realArg(circle, 2) orelse return error.MalformedGeometry) / radius else 1;
-    if (!std.math.isFinite(flattening) or flattening <= 0) return error.MalformedGeometry;
-
-    var b: Basis2 = .{ .origin = .{ 0, 0 }, .x = .{ 1, 0 }, .y = .{ 0, 1 } };
-    if (file.refAt(circle, 0)) |pos| {
-        if (placement2Basis(file, pos)) |bb| b = bb;
-    }
+    const conic = try Conic.read(file, circle);
+    const b = conic.basis;
 
     // Trim selectors are unordered. Follow MasterRepresentation and check
     // Cartesian trims against the same conic used to sample the profile.
     const curves = @import("../analytic/curves.zig");
     var reader = curves.Reader{ .file = file, .a = alloc, .angle_scale = try planeAngleFactor(file, issues) };
     const master = tc.enumAt(4) orelse return error.MalformedGeometry;
-    const conic: @import("../analytic/types.zig").Segment = .{
+    const exact: @import("../analytic/types.zig").Segment = .{
         .type = if (circle.isType("IFCELLIPSE")) .ellipse else .circle,
         .centre = .{ b.origin[0], b.origin[1], 0 },
-        .normal = .{ 0, 0, 1 },
+        .normal = .{ 0, 0, if (b.x[0] * b.y[1] - b.x[1] * b.y[0] < 0) -1 else 1 },
         .x_axis = .{ b.x[0], b.x[1], 0 },
-        .radius = radius,
-        .radius_y = radius * flattening,
+        .radius = conic.radius,
+        .radius_y = conic.radius * conic.flattening,
     };
-    const t1 = try profileTrimAngle(&reader, tc, 1, master, conic);
-    const t2 = try profileTrimAngle(&reader, tc, 2, master, conic);
+    const t1 = try profileTrimAngle(&reader, tc, 1, master, exact);
+    const t2 = try profileTrimAngle(&reader, tc, 2, master, exact);
     if (!std.math.isFinite(t1) or !std.math.isFinite(t2) or !std.math.isFinite(t2 - t1)) {
         diagnostics.noteDetail(issues, .invalid_geometry, .invalid_attribute, tc.id);
         return error.MalformedGeometry;
@@ -1023,17 +1161,12 @@ fn arcForwardPoints2D(file: *const IfcFile, alloc: std.mem.Allocator, tc: Entity
     if (span < 1e-9) return; // degenerate; emit nothing
     const direction: f64 = if (agree) 1.0 else -1.0;
 
-    const n = try qualitySampleCount(quality, radius * @max(1, flattening), span, 2);
+    const n = try qualitySampleCount(quality, conic.majorRadius(), span, 2);
     if (quality != null) try checkArcPointCount(out.items.len, n);
     var i: usize = 0;
     while (i <= n) : (i += 1) {
         const frac = @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(n));
-        const t = t1 + direction * span * frac;
-        const ct = @cos(t);
-        const st = flattening * @sin(t);
-        const px = b.origin[0] + radius * (ct * b.x[0] + st * b.y[0]);
-        const py = b.origin[1] + radius * (ct * b.x[1] + st * b.y[1]);
-        try out.append(alloc, .{ px, py });
+        try out.append(alloc, conic.point(t1 + direction * span * frac));
     }
 }
 
@@ -1182,10 +1315,7 @@ const ProfileLoopsWithVoids2D = struct {
 
 fn profileLoopsWithVoids2D(file: *const IfcFile, alloc: std.mem.Allocator, prof: EntityInstance, issues: ?*diagnostics.Issues, quality: ?curve_quality.Resolved) Error!?ProfileLoopsWithVoids2D {
     // Simple profiles take the ordinary extrusion path without constructing void rings.
-    switch (prof.type_name.len) {
-        "IFCRECTANGLEHOLLOWPROFILEDEF".len, "IFCCIRCLEHOLLOWPROFILEDEF".len, "IFCARBITRARYPROFILEDEFWITHVOIDS".len => {},
-        else => return null,
-    }
+    if (!profileHasVoids(file, prof)) return null;
     const result = try profileLoopsWithVoidsCore(file, alloc, prof, issues, quality);
     if (result == null and (prof.isType("IFCRECTANGLEHOLLOWPROFILEDEF") or prof.isType("IFCCIRCLEHOLLOWPROFILEDEF")))
         diagnostics.noteDetail(issues, .invalid_geometry, .invalid_dimension, prof.id);
@@ -1201,6 +1331,13 @@ fn profileLoopsWithVoidsCore(
 ) Error!?ProfileLoopsWithVoids2D {
     const diagnostic_context = diagnostics.enter(issues, prof.id);
     defer diagnostics.leave(issues, diagnostic_context);
+    if (prof.isType("IFCDERIVEDPROFILEDEF")) {
+        const source = profileSource(file, prof, issues) orelse return null;
+        const loops = (try profileLoopsWithVoids2D(file, alloc, source.base, issues, if (quality) |q| try q.withTransform(source.operator.m) else null)) orelse return null;
+        source.loop(loops.outer);
+        for (loops.inner) |loop| source.loop(loop);
+        return loops;
+    }
     if (prof.isType("IFCRECTANGLEHOLLOWPROFILEDEF")) {
         const xdim = realArg(prof, 3) orelse return null;
         const ydim = realArg(prof, 4) orelse return null;
@@ -1249,9 +1386,9 @@ fn profileLoopsWithVoidsCore(
         const thickness = realArg(prof, 4) orelse return null;
         if (thickness <= 0 or thickness >= radius) return null;
 
-        const outer = (try circleRadiusLoop2D(file, alloc, prof, radius, quality)) orelse return null;
+        const outer = (try ellipseLoop2D(file, alloc, prof, radius, radius, quality)) orelse return null;
         errdefer alloc.free(outer);
-        const hole = (try circleRadiusLoop2D(file, alloc, prof, radius - thickness, quality)) orelse {
+        const hole = (try ellipseLoop2D(file, alloc, prof, radius - thickness, radius - thickness, quality)) orelse {
             alloc.free(outer);
             return null;
         };
@@ -2274,27 +2411,39 @@ noinline fn additionalSolidNamed(item: EntityInstance) bool {
         @import("csg_primitives.zig").kind(item) != null;
 }
 
-pub noinline fn derivedProfileTransform(file: *const IfcFile, start: EntityInstance, end: EntityInstance) ?Mat4 {
-    @branchHint(.cold);
-    if (!sameType(end.type_name, "IFCDERIVEDPROFILEDEF") or end.refIdAt(2) != start.id) return null;
-    const op = file.refAt(end, 3) orelse return null;
+fn derivedProfileOperator(file: *const IfcFile, derived: EntityInstance) ?Mat4 {
+    const op = file.refAt(derived, 3) orelse return null;
     const nonuniform = sameType(op.type_name, "IFCCARTESIANTRANSFORMATIONOPERATOR2DNONUNIFORM");
     if (!nonuniform and !sameType(op.type_name, "IFCCARTESIANTRANSFORMATIONOPERATOR2D")) return null;
     const transform = strictCartesianTransform(file, op, true, nonuniform) orelse return null;
+    const det = planarDeterminant(transform);
+    return if (std.math.isFinite(det) and det != 0) transform else null;
+}
+
+fn planarDeterminant(transform: Mat4) f64 {
     const m = transform.m;
-    const det = m[0] * m[5] - m[1] * m[4];
-    return if (std.math.isFinite(det) and det > 0) transform else null;
+    return m[0] * m[5] - m[1] * m[4];
+}
+
+/// Operator from a tapered solid's start profile to an end derived from it. A
+/// mirrored end would turn the sides inside out.
+pub noinline fn derivedProfileTransform(file: *const IfcFile, start: EntityInstance, end: EntityInstance) ?Mat4 {
+    @branchHint(.cold);
+    if (!sameType(end.type_name, "IFCDERIVEDPROFILEDEF") or end.refIdAt(2) != start.id) return null;
+    const transform = derivedProfileOperator(file, end) orelse return null;
+    return if (planarDeterminant(transform) > 0) transform else null;
 }
 
 /// Returned rings and intermediate samples belong to the caller's scratch arena.
 pub noinline fn taperedProfileRings(file: *const IfcFile, arena: std.mem.Allocator, profile: EntityInstance, quality: ?curve_quality.Resolved) ![][]V2 {
     @branchHint(.cold);
     var issues: diagnostics.Issues = .{};
-    if (!sameType(profile.type_name, "IFCARBITRARYCLOSEDPROFILEDEF") and !sameType(profile.type_name, "IFCARBITRARYPROFILEDEFWITHVOIDS")) {
-        if (profile.refIdAt(2)) |id| {
+    const base = (profileSource(file, profile, null) orelse return error.MalformedGeometry).base;
+    if (!sameType(base.type_name, "IFCARBITRARYCLOSEDPROFILEDEF") and !sameType(base.type_name, "IFCARBITRARYPROFILEDEFWITHVOIDS")) {
+        if (base.refIdAt(2)) |id| {
             const pos = file.byId(id) orelse return error.MalformedGeometry;
             if (!sameType(pos.type_name, "IFCAXIS2PLACEMENT2D") or strictAxisPlacementTransform(file, id) == null) return error.MalformedGeometry;
-        } else if ((profile.valueAt(2) orelse return error.MalformedGeometry) != .omitted) return error.MalformedGeometry;
+        } else if ((base.valueAt(2) orelse return error.MalformedGeometry) != .omitted) return error.MalformedGeometry;
     }
     if (try profileLoopsWithVoidsCore(file, arena, profile, &issues, quality)) |loops| {
         if (issues.bits != 0 or loops.inner.len == 0) return error.MalformedGeometry;
@@ -2303,66 +2452,11 @@ pub noinline fn taperedProfileRings(file: *const IfcFile, arena: std.mem.Allocat
         @memcpy(rings[1..], loops.inner);
         return rings;
     }
-    if (sameType(profile.type_name, "IFCRECTANGLEHOLLOWPROFILEDEF") or sameType(profile.type_name, "IFCCIRCLEHOLLOWPROFILEDEF")) return error.MalformedGeometry;
+    if (profileHasVoids(file, profile)) return error.MalformedGeometry;
     const loop = (try profileLoop2D(file, arena, profile, &issues, quality)) orelse return error.UnsupportedEntity;
     if (issues.has(.unsupported_item)) return error.UnsupportedEntity;
     if (issues.bits != 0) return error.MalformedGeometry;
     return arena.dupe([]V2, &.{loop});
-}
-
-/// Insert tangent quarter circles at web roots and inner flange tips.
-noinline fn roundedISection(alloc: std.mem.Allocator, p: EntityInstance, corners: *const [12]V2, quality: ?curve_quality.Resolved) Error![]V2 {
-    @branchHint(.cold);
-    const root = realArg(p, 7) orelse 0;
-    const tip = realArg(p, 8) orelse 0;
-    if ((realArg(p, 9) orelse 0) != 0) return error.UnsupportedEntity;
-    if (root == 0 and tip == 0) return alloc.dupe(V2, corners);
-    const flange = realArg(p, 6) orelse return error.MalformedGeometry;
-    const overhang = ((realArg(p, 3) orelse return error.MalformedGeometry) - (realArg(p, 5) orelse return error.MalformedGeometry)) / 2;
-    const clear = (realArg(p, 4) orelse return error.MalformedGeometry) / 2 - flange;
-    if (root < 0 or tip < 0 or root > clear or tip >= flange or root + tip > overhang) return error.UnsupportedEntity;
-    // At the limiting radii adjacent quarter circles share one tangent
-    // point. Count it only once, including where the other radius is zero.
-    const web_meets = root == clear;
-    const flange_meets = root + tip == overhang;
-    // Twelve chords per quarter turn keep the default sagitta below 0.22%
-    // of the radius without packing short chords along the thin web.
-    const count: usize = if (quality != null) try qualitySampleCount(quality, @max(root, tip), std.math.pi / 2.0, 2) else 12;
-    const extra = std.math.mul(usize, count, if (root != 0 and tip != 0) 8 else 4) catch return error.GeometryTooLarge;
-    const shared: usize = 2 * @as(usize, @intFromBool(web_meets)) + 4 * @as(usize, @intFromBool(flange_meets));
-    const n = std.math.add(usize, corners.len - shared, extra) catch return error.GeometryTooLarge;
-    try curve_quality.checkPointCount(n, V2);
-    const buffer = try alloc.alloc(V2, n);
-    errdefer alloc.free(buffer);
-    var result = std.ArrayList(V2).initBuffer(buffer);
-    for (corners, 0..) |corner, i| {
-        const r = switch (i) {
-            3, 4, 9, 10 => root,
-            2, 5, 8, 11 => tip,
-            else => @as(f64, 0),
-        };
-        const shared_start = switch (i) {
-            4, 10 => web_meets,
-            3, 5, 9, 11 => flange_meets,
-            else => false,
-        };
-        if (r == 0) {
-            if (!shared_start) result.appendAssumeCapacity(corner);
-            continue;
-        }
-        const prev = corners[(i + 11) % 12];
-        const next = corners[(i + 1) % 12];
-        const a = vec.normalize2(.{ prev[0] - corner[0], prev[1] - corner[1] }) orelse return error.MalformedGeometry;
-        const b = vec.normalize2(.{ next[0] - corner[0], next[1] - corner[1] }) orelse return error.MalformedGeometry;
-        for (@as(usize, @intFromBool(shared_start))..count + 1) |j| {
-            const t = (std.math.pi / 2.0) * @as(f64, @floatFromInt(j)) / @as(f64, @floatFromInt(count));
-            const u = r * (1 - @sin(t));
-            const v = if (j == count) r else r * (1 - @cos(t));
-            result.appendAssumeCapacity(.{ corner[0] + a[0] * u + b[0] * v, corner[1] + a[1] * u + b[1] * v });
-        }
-    }
-    std.debug.assert(result.items.len == n);
-    return result.items;
 }
 
 fn collectRepresentationItems(

@@ -14,12 +14,29 @@ noinline fn attribute(profile: Entity, index: usize) f64 {
     return (profile.valueAt(index) orelse return 0).asReal() orelse 0;
 }
 
-noinline fn maxRadius(profile: Entity) f64 {
+/// Largest curve radius of a profile, and the angle that curve spans.
+const Curvature = struct { radius: f64 = 0, span: f64 = std.math.pi / 2.0 };
+
+noinline fn curvature(profile: Entity) Curvature {
     @branchHint(.cold);
-    if (mapping.sameType(profile.type_name, "IFCCIRCLEPROFILEDEF") or mapping.sameType(profile.type_name, "IFCCIRCLEHOLLOWPROFILEDEF")) return attribute(profile, 3);
-    if (mapping.sameType(profile.type_name, "IFCRECTANGLEHOLLOWPROFILEDEF")) return @max(attribute(profile, 6), attribute(profile, 7));
-    if (mapping.sameType(profile.type_name, "IFCISHAPEPROFILEDEF")) return @max(attribute(profile, 7), attribute(profile, 8));
-    return 0;
+    const T = struct { name: []const u8, first: usize, last: usize, whole: bool = false };
+    for ([_]T{
+        .{ .name = "IFCCIRCLEPROFILEDEF", .first = 3, .last = 3, .whole = true },
+        .{ .name = "IFCCIRCLEHOLLOWPROFILEDEF", .first = 3, .last = 3, .whole = true },
+        .{ .name = "IFCELLIPSEPROFILEDEF", .first = 3, .last = 4, .whole = true },
+        .{ .name = "IFCROUNDEDRECTANGLEPROFILEDEF", .first = 5, .last = 5 },
+        .{ .name = "IFCRECTANGLEHOLLOWPROFILEDEF", .first = 6, .last = 7 },
+        .{ .name = "IFCISHAPEPROFILEDEF", .first = 7, .last = 8 },
+        .{ .name = "IFCLSHAPEPROFILEDEF", .first = 6, .last = 7 },
+        .{ .name = "IFCTSHAPEPROFILEDEF", .first = 7, .last = 9 },
+    }) |t| {
+        if (!mapping.sameType(profile.type_name, t.name)) continue;
+        var result: Curvature = .{};
+        if (t.whole) result.span = 2.0 * std.math.pi;
+        for (t.first..t.last + 1) |i| result.radius = @max(result.radius, attribute(profile, i));
+        return result;
+    }
+    return .{};
 }
 
 const RectRingTopology = struct {
@@ -42,39 +59,32 @@ noinline fn rectRingTopology(w: f64, h: f64, r: f64) !RectRingTopology {
     };
 }
 
-const ProfileFamily = enum { i_shape, hollow_rectangle, circle };
-const ProfileTopology = struct {
-    outer: RectRingTopology = .{ .rounded = false, .full_x = false, .full_y = false },
-    inner: RectRingTopology = .{ .rounded = false, .full_x = false, .full_y = false },
+const RectTopology = struct {
+    outer: RectRingTopology,
+    inner: RectRingTopology,
 };
 
-noinline fn profileTopology(p: Entity, family: ProfileFamily) !ProfileTopology {
+noinline fn rectTopology(p: Entity) !RectTopology {
     @branchHint(.cold);
-    var topology: ProfileTopology = .{};
     const w = attribute(p, 3);
-    if (!std.math.isFinite(w) or w <= 0) return error.InvalidDimension;
-    if (family == .circle) return topology;
     const h = attribute(p, 4);
-    if (!std.math.isFinite(h) or h <= 0) return error.InvalidDimension;
-    if (family == .hollow_rectangle) {
-        const t = attribute(p, 5);
-        if (!std.math.isFinite(t) or t <= 0 or 2 * t >= @min(w, h)) return error.InvalidDimension;
-        topology.outer = try rectRingTopology(w, h, attribute(p, 7));
-        topology.inner = try rectRingTopology(w - 2 * t, h - 2 * t, attribute(p, 6));
-    } else {
-        for ([_]*RectRingTopology{ &topology.outer, &topology.inner }, 7..) |ring, index| {
-            const r = attribute(p, index);
-            if (!std.math.isFinite(r) or r < 0 or r > @max(w, h)) return error.InvalidDimension;
-            ring.rounded = r > 0;
-        }
-    }
-    return topology;
+    const t = attribute(p, 5);
+    if (!std.math.isFinite(t) or t <= 0 or 2 * t >= @min(w, h)) return error.InvalidDimension;
+    return .{
+        .outer = try rectRingTopology(w, h, attribute(p, 7)),
+        .inner = try rectRingTopology(w - 2 * t, h - 2 * t, attribute(p, 6)),
+    };
 }
 
-noinline fn validatePairedProfile(start: Entity, end: Entity) !void {
+/// Both ends must place the same corner or arc at each sample index.
+noinline fn validatePairedProfile(file: *const File, start: Entity, end: Entity) !void {
     @branchHint(.cold);
-    const family: ProfileFamily = if (mapping.sameType(start.type_name, "IFCISHAPEPROFILEDEF")) .i_shape else if (mapping.sameType(start.type_name, "IFCRECTANGLEHOLLOWPROFILEDEF")) .hollow_rectangle else if (mapping.sameType(start.type_name, "IFCCIRCLEPROFILEDEF") or mapping.sameType(start.type_name, "IFCCIRCLEHOLLOWPROFILEDEF")) .circle else return;
-    if (!std.meta.eql(try profileTopology(start, family), try profileTopology(end, family))) return error.UnsupportedEntity;
+    if (mapping.sameType(start.type_name, "IFCRECTANGLEHOLLOWPROFILEDEF")) {
+        if (!std.meta.eql(try rectTopology(start), try rectTopology(end))) return error.UnsupportedEntity;
+    } else if (try mapping.sectionOutline(file, start, null)) |a| {
+        const b = (try mapping.sectionOutline(file, end, null)) orelse return error.InvalidDimension;
+        if (!try a.sameTopology(&b)) return error.UnsupportedEntity;
+    }
 }
 
 fn diagonal(a: vec.Vec3, b: vec.Vec3) f64 {
@@ -104,16 +114,16 @@ pub noinline fn build(file: *const File, arena: std.mem.Allocator, item: Entity,
         if (quality) |q| sampling = try q.withStretch(@max(1, try context.quality_options.stretchBound(op.m)));
     } else {
         if (!context.profiles.parameterized(start) or !end.isType(start.type_name)) return error.UnsupportedEntity;
-        try validatePairedProfile(start, end);
+        try validatePairedProfile(file, start, end);
         // The largest radius sets one angular step for both profiles, including their holes.
         if (sampling) |*q| {
-            const radius = @max(maxRadius(start), maxRadius(end));
+            const curve = curvature(start);
+            const radius = @max(curve.radius, curvature(end).radius);
             if (radius > 0) {
-                const span = if (mapping.sameType(start.type_name, "IFCCIRCLEPROFILEDEF") or mapping.sameType(start.type_name, "IFCCIRCLEHOLLOWPROFILEDEF")) 2.0 * std.math.pi else @as(f64, std.math.pi / 2.0);
-                const n = try mapping.qualitySampleCount(q.*, radius, span, if (span > std.math.pi) 3 else 2);
+                const n = try mapping.qualitySampleCount(q.*, radius, curve.span, if (curve.span > std.math.pi) 3 else 2);
                 // Chord tolerance has already been enforced at the largest radius.
                 q.chord_error = std.math.floatMax(f64);
-                q.max_angle = std.math.nextAfter(f64, span / @as(f64, @floatFromInt(n)), std.math.inf(f64));
+                q.max_angle = std.math.nextAfter(f64, curve.span / @as(f64, @floatFromInt(n)), std.math.inf(f64));
             }
         }
     }
