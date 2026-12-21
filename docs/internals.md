@@ -216,28 +216,41 @@ a particular target emits; an explicit WASM SIMD experiment remains separate.
    triangulated once. Triangle counts therefore follow the shape of the
    result, not the number of cuts.
 
-Faces merge when they are closer than the larger of two distances: the declared
-precision, and one step of f32 at their own coordinate. A declared precision
-counts for no more than 6e-7 of the largest coordinate, and a model without one
-is read as declaring 0.01 mm. Material far away therefore does not coarsen the
-tolerance of anything else beyond what the model declares. If the segments
-cannot be separated consistently, the evaluation repeats with a finer tolerance,
-at most six times, and then fails. A result is published only if its faces
-close.
+Faces merge when they are closer than the declared precision. It counts for no
+more than 6e-7 of the largest coordinate, and a model without one is read as
+declaring 0.01 mm. Nothing else widens the tolerance but the rounding of f64, and
+that only where the coordinates are large. If the segments cannot be separated
+consistently, the evaluation repeats with a finer tolerance, at most six times,
+and then fails. A result is published only if its faces close.
+
+The mesh of a result is f32, which may be coarser than the precision. Where faces
+came that close, the stored corners are checked like an operand. If a thin part
+has lost its thickness, the item reports `precision_loss`: strict preparation
+refuses it, and best effort evaluates again at the resolution of the mesh, without
+that part.
 
 Openings and booleans keep the precision obligation of faceted operands: strict
-exports compare the stored vertices with the f64 result, and refuse a host that
-the mesh format cannot hold, whether or not an opening cuts it.
+exports compare the stored vertices with the f64 result, and refuse one that the
+mesh format cannot hold. That covers a faceted host whether or not an opening
+cuts it, and any host that a faceted opening cuts.
 
 Operands must be closed and enclose a volume once. A solid with gaps wider than
-the tolerance, with parts that overlap each other or lie on each other, or with
-a part too thin to keep is refused as `unsupported_operand` or
-`unsupported_opening`. A shell whose faces point inward is turned around and
-reported as `invalid_direction`. A mirrored placement is not such a shell.
+the tolerance, with parts that overlap each other, or with a sheet, where two
+faces lie on each other and nothing is between them, is refused as
+`unsupported_operand` or `unsupported_opening`. A shell whose faces point inward
+is turned around and reported as `invalid_direction`, whether it is an operand, an
+opening or a host. A mirrored placement is not such a shell.
+
+An opening that removes nothing from any item of its host reports
+`opening_no_intersection`. The bounds of both only decide this where they are
+apart. An opening that crosses an extruded host along its sweep, within the
+declared precision, becomes a hole of the profile. All others are evaluated as
+described above.
 
 A tree may visit 65,536 nodes, and an item may use 64 MiB of scratch and 400
 million steps; a host with 1,000 separate openings stays within that. Beyond it
-the item reports `depth_limit` or `resource_limit`. Cancelling a preparation
+the item reports `depth_limit` or `resource_limit`, and an opening always the
+latter. Cancelling a preparation
 also ends the evaluation in progress.
 [Opening performance](opening-performance.md) records timings.
 

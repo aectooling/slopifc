@@ -24,6 +24,9 @@ pub const Progress = struct {
     met: []bool = &.{},
     /// Whether an opening changed the current item.
     cut: bool = false,
+    /// How far storage moved the corners of the current item, if it was cut by
+    /// something that is bound to follow its source faces.
+    faceted: ?@import("faceted_error.zig").Bound = null,
 };
 pub const OpeningsIndex = std.AutoHashMapUnmanaged(u64, Host);
 

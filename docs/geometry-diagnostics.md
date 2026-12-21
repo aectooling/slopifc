@@ -409,7 +409,7 @@ actually falls back, so diagnostics do not change retry or strict decisions.
 | `opening_fallback` | `alternate_representation` | unknown | A non-preferred representation was used; attribution alone cannot establish fault. | — |
 | `opening_fallback` | `non_reference_member` | model | An aggregate or reference attribute contains a non-reference value. | Rebuild the owning topology/representation and re-export valid entity references. |
 | `opening_fallback` | `empty_representation` | model | A present representation has no usable item aggregate. | Regenerate the element/type Body representation with its intended items. |
-| `opening_fallback` | `opening_no_intersection` | model | The opening is disjoint from every Body item of its host. | Move/resize the opening to cut its intended host and check the host relationship. |
+| `opening_fallback` | `opening_no_intersection` | model | The opening removes nothing from any Body item of its host. | Move/resize the opening to cut its intended host and check the host relationship. |
 | `unsupported_boolean` | `unspecified` | engine | No more precise cause was observable at this site. | — |
 | `unsupported_boolean` | `unsupported_type` | engine | The engine does not implement the supplied entity/operator type. | — |
 | `unsupported_boolean` | `unsupported_operator` | engine | The Boolean operator is valid IFC but not implemented by this engine path. | — |

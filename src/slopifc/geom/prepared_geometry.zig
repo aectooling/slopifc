@@ -1217,7 +1217,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 const serialized = data.instance_matrices.items[16 * index ..][0..16];
                 const representation_item = data.geom_file.byId(data.representation_item_ids.items[instance.geometry_index]);
                 const ordinary_faceted = data.geometry_precision.items[instance.geometry_index].faceted;
-                const measured_extrude = data.geometry_precision.items[instance.geometry_index].error_bound == .source and if (representation_item) |item| geom.measuredExtrusionItem(data.geom_file, item) else false;
+                const measured_extrude = !ordinary_faceted and data.geometry_precision.items[instance.geometry_index].error_bound == .source and if (representation_item) |item| geom.measuredExtrusionItem(data.geom_file, item) else false;
                 const measured_sweep = data.geometry_precision.items[instance.geometry_index].error_bound == .source and if (representation_item) |item| item.isType("IFCSWEPTDISKSOLID") else false;
                 const measured_holed = data.geometry_precision.items[instance.geometry_index].holed_extrusion;
                 const ordinary_precision = if (ordinary_faceted or measured_extrude or measured_sweep) precision: {
@@ -1842,7 +1842,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                     const measured: ?absolute.Bound = if (measurement == .source) measurement.source else null;
                     const group_item = geom_file.byId(group.item_id);
                     const measured_sweep = measured != null and if (group_item) |item| item.isType("IFCSWEPTDISKSOLID") else false;
-                    const measured_extrude = measured != null and if (group_item) |item| geom.measuredExtrusionItem(geom_file, item) else false;
+                    const measured_extrude = !group.faceted and measured != null and if (group_item) |item| geom.measuredExtrusionItem(geom_file, item) else false;
                     // Recentered through-openings produce the same multi-ring
                     // topology as a voided profile. Single-ring domain checks
                     // would reject the additional cap and opening triangles.

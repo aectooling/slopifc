@@ -407,7 +407,7 @@
       "check": "Regenerate the element/type Body representation with its intended items."
     },
     "opening_fallback:opening_no_intersection": {
-      "happened": "The opening is disjoint from every Body item of its host.",
+      "happened": "The opening removes nothing from any Body item of its host.",
       "check": "Move/resize the opening to cut its intended host and check the host relationship."
     },
     "unsupported_boolean:unspecified": {

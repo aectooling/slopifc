@@ -462,7 +462,11 @@ fn tessellateCompatibleHostVoidsMeasured(
     if (host_ex.base_loop.len < 3) return null;
     const host_axis = vec.normalize(host_ex.dir) orelse return null;
     const host_plane = vec.dot(host_ex.base_loop[0], host_axis);
-    const tolerance = @max(1e-6, @abs(host_ex.depth) * 1e-7);
+    var extent: f64 = 0;
+    for (host_ex.base_loop) |p| for (p, host_axis) |x, n| {
+        extent = @max(extent, @abs(x), @abs(x + n * host_ex.depth));
+    };
+    const tolerance = poly.toleranceOf(file, extent);
     for (host_ex.base_loop[1..]) |p| {
         if (@abs(vec.dot(p, host_axis) - host_plane) > tolerance) return null;
     }
@@ -499,7 +503,8 @@ fn tessellateCompatibleHostVoidsMeasured(
 
         const opening_axis = vec.normalize(opening_ex.dir) orelse return null;
         const alignment = vec.dot(opening_axis, host_axis);
-        if (@abs(alignment) < 1.0 - 1e-7) return null;
+        // How far the hole moves sideways on its way through the host.
+        if (vec.length(vec.cross(opening_axis, host_axis)) * @abs(host_ex.depth) > tolerance) return null;
 
         var opening_base_min = std.math.inf(f64);
         var opening_base_max = -std.math.inf(f64);
@@ -583,63 +588,6 @@ fn extrudeBoundsDisjoint(a: taxonomy_mod.Extrude, b: taxonomy_mod.Extrude, toler
 }
 
 const firstOpeningId = void_graph_mod.firstOpeningId;
-
-/// Cuts the finished sweep when the profile-hole path rejects an opening (e.g.
-/// bounded window/door). Unmappable openings are skipped; null if none cut it.
-fn tessellateGeneralHostVoids(
-    file: *IfcFile,
-    alloc: std.mem.Allocator,
-    host: EntityInstance,
-    host_ex: taxonomy_mod.Extrude,
-    placement: mapping_mod.Mat4,
-    openings_index: *const void_graph_mod.OpeningsIndex,
-    mesh_alloc: std.mem.Allocator,
-    issues: ?*diagnostics.Issues,
-    quality: ?curve_quality.Resolved,
-    incomplete: *bool,
-    required_host_precision: ?f64,
-) Error!?Mesh {
-    if (!openings_index.contains(host.id)) return null;
-    var mesh = pure_mesh_mod.tessellateExtrude(
-        mesh_alloc,
-        alloc,
-        host_ex.base_loop,
-        host_ex.dir,
-        host_ex.depth,
-    ) catch |err| {
-        try errors.propagateResource(err);
-        return null;
-    };
-    errdefer mesh.deinit();
-    // A near-collinear ear can collapse when stored as f32. A closed
-    // single-ring extrusion has 2n vertices and 4n-4 triangles. Re-select
-    // cap diagonals before cutting, preserving all source endpoints.
-    if (mesh.nv >= 6 and mesh.nt < 2 * @as(usize, mesh.nv) - 4) {
-        const replacement = pure_mesh_mod.tessellateExtrudeRenderedCaps(
-            mesh_alloc,
-            alloc,
-            host_ex.base_loop,
-            host_ex.dir,
-            host_ex.depth,
-        ) catch |err| {
-            try errors.propagateResource(err);
-            return error.IncompleteGeometry;
-        };
-        mesh.deinit();
-        mesh = replacement;
-    }
-    if (required_host_precision) |precision| {
-        var host_bound: ?absolute.Bound = null;
-        if (!try measureExtrudeOutput(alloc, host_ex, mesh, &host_bound) or !absolute.within(host_bound.?, precision)) return error.IncompleteGeometry;
-    }
-    const result = try poly.subtractOpenings(mesh_alloc, openings_index, file, host, &mesh, placement, issues, quality, null);
-    incomplete.* = result.incomplete;
-    if (!result.cut_any) {
-        mesh.deinit();
-        return null;
-    }
-    return mesh;
-}
 
 /// Tessellate a bare `IfcExtrudedAreaSolid` in solid-local frame.
 pub fn tessellateBareExtrudedSolid(
@@ -3273,11 +3221,12 @@ fn mapBodyItemMeshWithBooleans(
     if (issues == null and invalidSolidPlacement(file, item)) return error.IncompleteGeometry;
     // Openings cut the finished item, whatever it is made of. Only a sweep can
     // take them up in its profile first.
-    if (subtract_voids and !item.isType("IFCEXTRUDEDAREASOLID")) if (host) |h| if (openings_index.contains(h.id)) {
-        var mesh = (try mapBodyItemMeshWithBooleans(mesh_alloc, openings_index, file, alloc, item, accum, h, false, placement, null, issues, quality, error_out)) orelse return null;
-        errdefer mesh.deinit();
-        if (mesh.nt == 0) return mesh;
-        const result = try poly.subtractOpenings(mesh_alloc, openings_index, file, h, &mesh, placement, issues, quality, error_out);
+    const boolean = item.isType("IFCBOOLEANCLIPPINGRESULT") or item.isType("IFCBOOLEANRESULT");
+    if (subtract_voids and !boolean and !item.isType("IFCEXTRUDEDAREASOLID")) if (host) |h| if (openings_index.contains(h.id)) {
+        var mesh = try mapBodyItemMeshWithBooleans(mesh_alloc, openings_index, file, alloc, item, accum, h, false, placement, null, issues, quality, error_out);
+        errdefer if (mesh) |*m| m.deinit();
+        if (mesh == null or mesh.?.nt == 0) return mesh;
+        const result = try poly.subtractOpenings(mesh_alloc, openings_index, file, h, item, accum, &mesh, placement, issues, quality, error_out);
         if (result.incomplete and issues == null and !accum.isIdentity()) return error.IncompleteGeometry;
         return mesh;
     };
@@ -3298,12 +3247,12 @@ fn mapBodyItemMeshWithBooleans(
         } else null else null;
         // Profiles with their own voids can also have IfcRelVoidsElement openings.
         const void_mesh = try mapExtrudeWithVoidsMeshMeasured(mesh_alloc, file, alloc, item, accum, issues, local_quality, host_openings, &incomplete_profile, error_out, if (error_out != null) host else null);
-        if (void_mesh) |profile_mesh| {
-            var mesh = profile_mesh;
-            errdefer mesh.deinit();
+        if (void_mesh != null) {
+            var mesh = void_mesh;
+            errdefer mesh.?.deinit();
             if (incomplete_profile and issues == null) return error.IncompleteGeometry;
             if (pending_openings) {
-                const result = try poly.subtractOpenings(mesh_alloc, openings_index, file, host.?, &mesh, placement, issues, quality, null);
+                const result = try poly.subtractOpenings(mesh_alloc, openings_index, file, host.?, item, accum, &mesh, placement, issues, quality, null);
                 if (result.incomplete and issues == null) return error.IncompleteGeometry;
                 if (result.cut_any) if (error_out) |out| {
                     out.* = null;
@@ -3391,26 +3340,16 @@ fn mapBodyItemMeshWithBooleans(
                     error.OutOfMemory => return error.OutOfMemory,
                     error.GeometryTooLarge => return error.GeometryTooLarge,
                 }) orelse return error.IncompleteGeometry else @as(?f64, null);
-                var incomplete_general = false;
-                if (try tessellateGeneralHostVoids(
-                    file,
-                    alloc,
-                    h,
-                    ex,
-                    placement,
-                    openings_index,
-                    mesh_alloc,
-                    issues,
-                    quality,
-                    &incomplete_general,
-                    required_host_precision,
-                )) |mesh| {
-                    if (incomplete_general and issues == null and !accum.isIdentity()) {
-                        var incomplete_mesh = mesh;
-                        incomplete_mesh.deinit();
-                        return error.IncompleteGeometry;
+                if (openings_index.contains(h.id)) {
+                    var cut: ?Mesh = null;
+                    var bound: ?absolute.Bound = .{ 0, 0, 0 };
+                    const result = try poly.subtractOpenings(mesh_alloc, openings_index, file, h, item, accum, &cut, placement, issues, quality, &bound);
+                    if (cut) |*mesh| {
+                        errdefer mesh.deinit();
+                        if (required_host_precision) |precision| if (!absolute.within(bound.?, precision)) return error.IncompleteGeometry;
+                        if (result.incomplete and issues == null and !accum.isIdentity()) return error.IncompleteGeometry;
+                        return mesh.*;
                     }
-                    return mesh;
                 }
                 if (issues == null and !accum.isIdentity() and openings_index.contains(h.id)) return error.IncompleteGeometry;
             }
@@ -3592,8 +3531,7 @@ fn mapBodyItemMeshWithBooleans(
         return if (built) |value| value.mesh else null;
     }
 
-    if (item.isType("IFCBOOLEANCLIPPINGRESULT") or item.isType("IFCBOOLEANRESULT"))
-        return try poly.evaluateBooleanTree(mesh_alloc, openings_index, file, item, accum, placement, issues, quality, error_out);
+    if (boolean) return try poly.evaluateBooleanTree(mesh_alloc, openings_index, file, item, accum, if (subtract_voids) host else null, placement, issues, quality, error_out);
 
     return mapAdditionalSolid(mesh_alloc, openings_index, file, alloc, item, accum, host, placement, issues, quality, error_out);
 }
@@ -3648,7 +3586,7 @@ noinline fn mapAdditionalSolid(mesh_alloc: std.mem.Allocator, openings: *const v
     if (mapping_mod.sameType(item.type_name, "IFCCSGSOLID")) {
         const root = try booleanReference(file, item, 0, issues);
         if (root.isType("IFCBOOLEANRESULT") or root.isType("IFCBOOLEANCLIPPINGRESULT"))
-            return try poly.evaluateBooleanTree(mesh_alloc, openings, file, root, accum, placement, issues, quality, error_out);
+            return try poly.evaluateBooleanTree(mesh_alloc, openings, file, root, accum, null, placement, issues, quality, error_out);
         if (primitives.kind(root) == null) return booleanIssue(issues, error.InvalidBoolean, .unexpected_type, root.id);
         return mapAdditionalSolid(mesh_alloc, openings, file, alloc, root, accum, host, placement, issues, quality, error_out);
     }
@@ -4175,7 +4113,7 @@ fn walkElementGroupedImpl(
             // belong to this product. Only the caller's allocator is global.
             const limited = err == error.GeometryTooLarge or (err == error.OutOfMemory and opts.productLimitHit());
             const reason: diagnostics.Reason = if (limited) .resource_limit else switch (err) {
-                error.OutOfMemory => .out_of_memory,
+                error.OutOfMemory => if (poly.cancelled()) .cancelled else .out_of_memory,
                 error.UnsupportedBooleanOperator, error.UnsupportedBooleanOperand => .unsupported_boolean,
                 error.InvalidBoolean => .invalid_boolean,
                 error.BooleanCycle => .boolean_cycle,
@@ -4326,6 +4264,7 @@ fn walkElementGroupedCore(
     const product_analytical = observer != null and opts.scopes.analytical and scope_mod.isSpace(file, inst.type_name);
     for (body_items, 0..) |bi, body_ordinal| {
         progress.cut = false;
+        progress.faceted = null;
         if (observer) |observed| observed.beginSource(if (bi.first_item_id == 0) bi.item.id else bi.first_item_id, bi.representation_map_id orelse bi.item.id);
         // Retain the rail anchor in f64 until render rebasing. Quantizing the
         // section at kilometre-sized coordinates loses thin reinforcement.
@@ -4467,8 +4406,12 @@ fn walkElementGroupedCore(
             observer.?.item(bi.item.id, if (reason == .unsupported_boolean) .unsupported else .failed, item_issues);
             continue;
         };
-        // A boolean with faceted operands owes the precision that they owe.
-        if (boolean and measured != null) ordinary_faceted = true;
+        // An item with faceted operands or openings owes the precision that they
+        // owe.
+        if (measurements != null or bake_product_placement) if (progress.faceted) |bound| {
+            measured = bound;
+        };
+        if ((boolean or progress.faceted != null) and measured != null) ordinary_faceted = true;
         var ordinary_context_valid = true;
         const ordinary_precision = if (ordinary_faceted) ordinaryProductPrecision(file, inst, bi.item, analytical) catch invalid: {
             ordinary_context_valid = false;
@@ -5491,7 +5434,8 @@ test "clipping a near-collinear extrusion succeeds whatever precision its contex
         var mesh = (try mapBodyItemMeshUncached(a, &openings, &file, scratch.allocator(), file.byId(17).?, identity, file.byId(wall), true, identity, null, null, null, null)).?;
         defer mesh.deinit();
         try std.testing.expectApproxEqAbs(@as(f64, 8), signedVolume(mesh), 1e-5);
-        try std.testing.expectEqual(12, mesh.nt);
+        // The finest precision of the file keeps the corner that is hardly one.
+        try std.testing.expectEqual(16, mesh.nt);
     }
 }
 

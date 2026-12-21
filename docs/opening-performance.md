@@ -17,12 +17,12 @@ runs. Volumes agree with the exact value within 1e-6.
 
 | Openings | 0.2.3 | Now | Triangles now |
 |---:|---:|---:|---:|
-| 10 | 3 ms | 4 ms | 212 |
-| 33 | 214 ms, wall lost | 6 ms | 672 |
-| 100 | 742 ms, wall lost | 15 ms | 2,012 |
-| 200 | 759 ms, wall lost | 38 ms | 4,012 |
-| 1,000 | 805 ms, wall lost | 573 ms | 20,012 |
-| 2,000 | 751 ms, wall lost | 508 ms, uncut and reported | 12 |
+| 10 | 2 ms | 3 ms | 212 |
+| 33 | 182 ms, wall lost | 4 ms | 672 |
+| 100 | 545 ms, wall lost | 11 ms | 2,012 |
+| 200 | 571 ms, wall lost | 26 ms | 4,012 |
+| 1,000 | 590 ms, wall lost | 380 ms | 20,012 |
+| 2,000 | 549 ms, wall lost | 366 ms, uncut and reported | 12 |
 
 The last wall exceeds the 64 MiB of scratch memory for one item. It keeps its
 uncut mesh with an `opening_fallback` / `resource_limit` record, and strict
@@ -42,5 +42,12 @@ Products from the public web-ifc sample models that needed the most triangles:
 | ISSUE_129 | #7526 | 25,188 | 2,024 |
 
 Models with many small evaluations can take longer than before, because every
-evaluation checks that its operands and its result are closed. ISSUE_098, with
-2,700 of them, went from 0.71 s to 1.05 s. ISSUE_129 went from 1.79 s to 0.36 s.
+evaluation checks that its operands and its result are closed. ISSUE_098 has 2,700
+of them. The browser module was measured in Node 22 on the same machine.
+
+| Model | | 0.2.3 | Now |
+|---|---|---:|---:|
+| ISSUE_098 | native | 0.55 s | 0.83 s |
+| ISSUE_098 | browser module | 1.15 s | 1.30 s |
+| ISSUE_129 | native | 1.23 s | 0.27 s |
+| ISSUE_129 | browser module | 2.08 s | 0.41 s |

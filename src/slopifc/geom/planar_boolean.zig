@@ -12,11 +12,10 @@
 //!      of and behind a region say whether it bounds the result.
 //!   4. Join the regions that do into whole faces and triangulate those.
 //!
-//! What coincides depends on where it is. Coordinates count as equal within the
-//! precision the model declares, or within a step of the f32 mesh the result is
-//! stored in where that is coarser. So grazing and misaligned faces either merge
-//! or stay a storable distance apart, and a far corner of a model does not blur
-//! its details elsewhere. All scratch belongs to the caller's arena.
+//! Coordinates count as equal within the precision the model declares, so what
+//! it tells apart stays apart, wherever it is. The f32 mesh a result is stored in
+//! may be coarser than that. `storable` tells whether the result survives there.
+//! All scratch belongs to the caller's arena.
 const std = @import("std");
 const geom = @import("geom.zig").PolyContext;
 const vec = geom.vec;
@@ -53,23 +52,39 @@ const Purpose = enum {
     result,
     /// Build it only if the right side changes the left.
     cut,
-    /// Check a boundary, which may not enclose anything twice: as loose faces,
-    /// or as one piece whose faces join edge to edge.
-    loose,
-    joined,
+    /// Check a boundary, which may not enclose anything twice.
+    check,
+    /// Check one that is a single piece whose faces join edge to edge, unless
+    /// it never meets itself.
+    contact,
 
     fn checks(purpose: Purpose) bool {
-        return purpose == .loose or purpose == .joined;
+        return purpose == .check or purpose == .contact;
     }
+};
+
+/// What the faces of a boundary say about it.
+pub const Faces = enum {
+    /// Each has material right behind it.
+    exact,
+    /// They come from outlines. A cap may cover a part of its plane and take it
+    /// back, and a line that is walked both ways leaves two walls and nothing
+    /// between them.
+    outlined,
 };
 
 /// Shared by every evaluation of one item, so a hostile model stays bounded.
 pub const Budget = struct {
     /// Backs the memory of an evaluation, which is released when it ends.
     scratch: A,
-    work: usize = 400_000_000,
-    /// The finest distance the coordinates of the model tell apart, or zero.
+    work: usize = max_work,
+    /// The finest distance the coordinates of the operands tell apart, or zero.
     precision: f64 = 0,
+    /// Whether some faces came so close that storing them as f32 could join
+    /// them or make them change places.
+    narrow: bool = false,
+
+    pub const max_work = 400_000_000;
 
     pub fn charge(self: *Budget, count: usize) Error!void {
         if (count > self.work) {
@@ -87,49 +102,48 @@ pub const Budget = struct {
     }
 };
 
-/// How far apart coordinates still count as equal.
-const Tolerance = struct {
+/// Comparisons of finite numbers. The builtins also order NaN, which takes a
+/// function call on some targets.
+inline fn greater(a: f64, b: f64) f64 {
+    return if (a > b) a else b;
+}
+
+inline fn lesser(a: f64, b: f64) f64 {
+    return if (a < b) a else b;
+}
+
+/// The largest coordinate of a point.
+fn magnitude(p: V) f64 {
+    return greater(greater(@abs(p[0]), @abs(p[1])), @abs(p[2]));
+}
+
+/// How far apart points still count as equal.
+pub const Tolerance = struct {
     everywhere: f64,
-    /// At most one step of f32 storage, relative to the coordinate.
-    step: f64 = 0x1p-24,
 
     /// Some models declare centimetres, so the size of the model limits what
-    /// they declare. Rounding in f64 limits it from below.
-    fn init(precision: f64, extent: f64) Tolerance {
-        return .{ .everywhere = @max(@min(precision, extent * 6e-7), extent * 1e-14, 1e-12) };
+    /// they declare.
+    pub fn init(precision: f64, extent: f64) Tolerance {
+        return .{ .everywhere = greater(lesser(precision, extent * 6e-7), 1e-12) };
     }
 
-    fn at(t: Tolerance, p: V) V {
-        return .{ t.along(p[0]), t.along(p[1]), t.along(p[2]) };
-    }
-
-    fn along(t: Tolerance, x: f64) f64 {
-        return @max(t.everywhere, @abs(x) * t.step);
-    }
-
-    /// Where any of the points are. An edge or a face is stored through its
-    /// corners, so it lies nowhere more exactly than the farthest of them.
-    fn over(t: Tolerance, points: []const V) V {
-        var far: V = @splat(0);
-        for (points) |p| for (&far, p) |*x, y| {
-            x.* = @max(x.*, @abs(y));
-        };
-        return t.at(far);
+    /// Rounding in f64 grows with the coordinates, but only where they are.
+    fn at(t: Tolerance, p: V) f64 {
+        return greater(t.everywhere, magnitude(p) * 1e-14);
     }
 
     /// Whether `p` lies on the plane.
     fn on(t: Tolerance, p: V, plane: *const Plane) bool {
-        return @abs(plane.distance(p)) <= reach(plane.normal, larger(t.at(p), plane.slack));
+        return @abs(plane.distance(p)) <= t.at(p);
     }
 
     /// How far along the way from one point to another `p` lies, and how many
     /// tolerances beside it.
     fn project(t: Tolerance, p: V, from: V, to: V) [2]f64 {
-        const slack = t.over(&.{ from, to });
-        const d = inTolerances(vec.sub(to, from), slack);
-        const o = inTolerances(vec.sub(p, from), slack);
+        const d = vec.sub(to, from);
+        const o = vec.sub(p, from);
         const x = vec.dot(o, d) / vec.dot(d, d);
-        return .{ x, vec.length(vec.sub(o, vec.scale(d, x))) };
+        return .{ x, vec.length(vec.sub(o, vec.scale(d, x))) / greater(t.at(from), t.at(to)) };
     }
 
     /// Whether `p` lies between two points, no more than this share of a
@@ -139,10 +153,16 @@ const Tolerance = struct {
         return x > 0 and x < 1 and off <= share;
     }
 
-    /// The box with everything that may coincide with its contents.
-    fn grow(t: Tolerance, box: Box) Box {
-        const slack = vec.scale(t.over(&.{ box.lo, box.hi }), 2);
-        return .{ .lo = vec.sub(box.lo, slack), .hi = vec.add(box.hi, slack) };
+    /// The box with everything that may coincide with its contents, and more by
+    /// a share of the coordinates.
+    fn grow(t: Tolerance, box: Box, share: f64) Box {
+        const slack = 2 * greater(t.at(box.lo), t.at(box.hi));
+        var grown = box;
+        for (&grown.lo, &grown.hi) |*lo, *hi| {
+            lo.* -= slack + @abs(lo.*) * share;
+            hi.* += slack + @abs(hi.*) * share;
+        }
+        return grown;
     }
 };
 
@@ -158,21 +178,21 @@ pub const Box = struct {
 
     pub fn add(b: *Box, p: V) void {
         for (0..3) |i| {
-            b.lo[i] = @min(b.lo[i], p[i]);
-            b.hi[i] = @max(b.hi[i], p[i]);
+            b.lo[i] = lesser(b.lo[i], p[i]);
+            b.hi[i] = greater(b.hi[i], p[i]);
         }
     }
 
     pub fn merge(b: *Box, c: Box) void {
         for (0..3) |i| {
-            b.lo[i] = @min(b.lo[i], c.lo[i]);
-            b.hi[i] = @max(b.hi[i], c.hi[i]);
+            b.lo[i] = lesser(b.lo[i], c.lo[i]);
+            b.hi[i] = greater(b.hi[i], c.hi[i]);
         }
     }
 
     /// Whether the boxes share any volume.
     pub fn overlaps(b: Box, c: Box) bool {
-        for (0..3) |i| if (@min(b.hi[i], c.hi[i]) <= @max(b.lo[i], c.lo[i])) return false;
+        for (0..3) |i| if (lesser(b.hi[i], c.hi[i]) <= greater(b.lo[i], c.lo[i])) return false;
         return true;
     }
 };
@@ -213,7 +233,7 @@ fn combine(a: A, budget: *Budget, left: []const Solid, right: []const Solid, op:
     while (true) {
         const count = if (op == .subtract) try together(a, budget, others) else others.len;
         const body = if (rest) |*solid| solid[0..1] else left;
-        const result = try settle(a, budget, tolerance, body, others[0..count], op, purpose);
+        const result = try settle(a, budget, tolerance, body, others[0..count], op, purpose, .outlined);
         if (result) |solid| rest = solid;
         others = others[count..];
         if (others.len == 0) return rest;
@@ -222,13 +242,12 @@ fn combine(a: A, budget: *Budget, left: []const Solid, right: []const Solid, op:
 
 /// Faces that graze each other can defeat one tolerance and not another. The
 /// next one is finer, so it keeps all that the first would.
-fn settle(a: A, budget: *Budget, first: Tolerance, left: []const Solid, right: []const Solid, op: Op, purpose: Purpose) Error!?Solid {
+fn settle(a: A, budget: *Budget, first: Tolerance, left: []const Solid, right: []const Solid, op: Op, purpose: Purpose, faces: Faces) Error!?Solid {
     var tolerance = first;
     for (0..6) |_| {
-        return arrange(a, budget, tolerance, left, right, op, purpose) catch |err| {
+        return arrange(a, budget, tolerance, left, right, op, purpose, faces) catch |err| {
             if (err != error.BooleanOperationFailed) return err;
             tolerance.everywhere /= 2;
-            tolerance.step /= 2;
             continue;
         };
     }
@@ -238,16 +257,15 @@ fn settle(a: A, budget: *Budget, first: Tolerance, left: []const Solid, right: [
 /// Whether two solids can share more than a film within the tolerance.
 fn meet(tolerance: Tolerance, b: Box, c: Box) bool {
     for (0..3) |i| {
-        const lo = @max(b.lo[i], c.lo[i]);
-        if (!(@min(b.hi[i], c.hi[i]) - lo > tolerance.along(lo))) return false;
+        if (!(lesser(b.hi[i], c.hi[i]) - greater(b.lo[i], c.lo[i]) > tolerance.everywhere)) return false;
     }
     return true;
 }
 
 fn toleranceOf(budget: *const Budget, sides: []const []const Solid) Tolerance {
     var extent: f64 = 0;
-    for (sides) |side| for (side) |s| for (s.verts) |p| for (p) |x| {
-        extent = @max(extent, @abs(x));
+    for (sides) |side| for (side) |s| for (s.verts) |p| {
+        extent = greater(extent, magnitude(p));
     };
     return .init(budget.precision, extent);
 }
@@ -265,35 +283,61 @@ fn together(a: A, budget: *Budget, cutters: []const Solid) Error!usize {
     return cutters.len;
 }
 
-fn arrange(a: A, budget: *Budget, tolerance: Tolerance, left: []const Solid, right: []const Solid, op: Op, purpose: Purpose) Error!?Solid {
+fn arrange(a: A, budget: *Budget, tolerance: Tolerance, left: []const Solid, right: []const Solid, op: Op, purpose: Purpose, faces: Faces) Error!?Solid {
     var arena: std.heap.ArenaAllocator = .init(budget.scratch);
     defer arena.deinit();
-    var state: Arrangement = .{ .a = arena.allocator(), .passing = .init(budget.scratch), .budget = budget, .tolerance = tolerance, .op = op, .purpose = purpose };
+    var state: Arrangement = .{ .a = arena.allocator(), .passing = .init(budget.scratch), .budget = budget, .tolerance = tolerance, .op = op, .purpose = purpose, .layers = faces == .exact };
     defer state.passing.deinit();
     const solid = (try state.run(left, right)) orelse return null;
     return .{ .verts = try a.dupe(V, solid.verts), .tris = try a.dupe(Tri, solid.tris) };
 }
 
 /// Accepts a boundary that encloses volume once, or an error when it has gaps,
-/// crosses itself or is inside out. Faces may touch along parts of their edges.
-pub fn close(a: A, budget: *Budget, solid: Solid) Error!Solid {
+/// crosses itself, is inside out or has a part without any thickness. Faces may
+/// touch along parts of their edges.
+pub fn close(a: A, budget: *Budget, solid: Solid, faces: Faces) Error!Solid {
     for (solid.verts) |p| for (p) |x| if (!std.math.isFinite(x)) return error.BooleanOperationFailed;
     const tolerance = toleranceOf(budget, &.{&.{solid}});
     const joined = try inspect(budget, tolerance, solid);
     if (joined and try convex(budget, tolerance, solid)) return solid;
-    const closed = try settle(a, budget, tolerance, &.{solid}, &.{}, .join, if (joined) .joined else .loose) orelse return solid;
+    const closed = try settle(a, budget, tolerance, &.{solid}, &.{}, .join, if (joined) .contact else .check, faces) orelse return solid;
     return if (closed.tris.len > 0) closed else error.BooleanOperationFailed;
 }
 
+/// Whether the solid is still one when its corners are stored as f32.
+pub fn storable(a: A, budget: *Budget, solid: Solid) Error!bool {
+    if (!budget.narrow or solid.tris.len == 0) return true;
+    const verts = try a.alloc(V, solid.verts.len);
+    for (solid.verts, verts) |p, *q| for (p, q) |x, *y| {
+        y.* = @as(f32, @floatCast(x));
+    };
+    const stored: Solid = .{ .verts = verts, .tris = solid.tris };
+    const tolerance: Tolerance = .init(0, 0);
+    const checked = check: {
+        const joined = inspect(budget, tolerance, stored) catch |err| break :check err;
+        _ = arrange(a, budget, tolerance, &.{stored}, &.{}, .join, if (joined) .contact else .check, .exact) catch |err| break :check err;
+    };
+    checked catch |err| return if (err == error.BooleanOperationFailed) false else err;
+    return true;
+}
+
 /// Whether the solid is one piece whose faces join edge to edge, two at each.
-/// Every piece must survive. One that is too thin for f32 storage where it lies
-/// would vanish without a trace, which is only right when the model itself
-/// cannot tell its faces apart.
+/// One without volume inside is an error.
 fn inspect(budget: *Budget, tolerance: Tolerance, solid: Solid) Error!bool {
     var arena: std.heap.ArenaAllocator = .init(budget.scratch);
     defer arena.deinit();
     const a = arena.allocator();
     try budget.charge(8 * solid.tris.len);
+    var volume: f64 = 0;
+    // The two faces of a sheet each move by half its thickness.
+    var film: f64 = 0;
+    for (solid.tris) |t| {
+        const p = solid.verts[t[0]];
+        const n = vec.scale(vec.cross(vec.sub(solid.verts[t[1]], p), vec.sub(solid.verts[t[2]], p)), 0.5);
+        volume += vec.dot(vec.sub(p, solid.verts[0]), n) / 3;
+        film += tolerance.at(p) * vec.length(n) / 2;
+    }
+    if (!(volume > film)) return error.BooleanOperationFailed;
     var ids: std.AutoHashMapUnmanaged([3]u64, u32) = .empty;
     const same = try a.alloc(u32, solid.verts.len);
     for (solid.verts, same, 0..) |p, *id, i| {
@@ -306,38 +350,15 @@ fn inspect(budget: *Budget, tolerance: Tolerance, solid: Solid) Error!bool {
         for (0..3) |k| edges[3 * i + k] = .{ .face = @intCast(i), .from = same[t[k]], .to = same[t[(k + 1) % 3]] };
     }
     std.mem.sortUnstable(Edge, edges, {}, Edge.undirected);
-    var joined = true;
-    var start: usize = 0;
-    while (start < edges.len) {
-        var end = start + 1;
-        while (end < edges.len and !Edge.undirected({}, edges[start], edges[end])) end += 1;
-        if (end - start == 2 and edges[start].from == edges[start + 1].to and edges[start].from != edges[start].to) {
-            root[find(root, edges[start].face)] = find(root, edges[start + 1].face);
-        } else joined = false;
-        start = end;
+    var i: usize = 0;
+    while (i < edges.len) : (i += 2) {
+        const x = edges[i];
+        if (i + 1 == edges.len or x.from == x.to or x.from != edges[i + 1].to or x.to != edges[i + 1].from) return false;
+        if (i + 2 < edges.len and !Edge.undirected({}, x, edges[i + 2])) return false;
+        root[find(root, x.face)] = find(root, edges[i + 1].face);
     }
-    const Piece = struct { volume: f64 = 0, film: f64 = 0, blur: f64 = 0 };
-    const pieces = try a.alloc(Piece, root.len);
-    @memset(pieces, .{});
-    var volume: f64 = 0;
-    for (solid.tris, 0..) |t, i| {
-        const id = find(root, @intCast(i));
-        const p = solid.verts[t[0]];
-        const n = vec.scale(vec.cross(vec.sub(solid.verts[t[1]], p), vec.sub(solid.verts[t[2]], p)), 0.5);
-        volume += vec.dot(vec.sub(p, solid.verts[0]), n);
-        // Measured from the piece itself, faces that stand alone hold nothing.
-        pieces[id].volume += vec.dot(vec.sub(p, solid.verts[solid.tris[id][0]]), n) / 3;
-        // The two faces of a sheet each move by half its thickness.
-        pieces[id].film += reach(n, tolerance.at(p)) / 2;
-        pieces[id].blur += budget.precision * vec.length(n) / 2;
-    }
-    if (!(volume > 0)) return error.BooleanOperationFailed;
-    var count: usize = 0;
-    for (pieces, root, 0..) |piece, r, i| {
-        count += @intFromBool(r == i);
-        if (@abs(piece.volume) <= piece.film and @abs(piece.volume) > piece.blur) return error.BooleanOperationFailed;
-    }
-    return joined and count == 1;
+    for (0..root.len) |face| if (find(root, @intCast(face)) != find(root, 0)) return false;
+    return true;
 }
 
 fn find(root: []u32, id: u32) u32 {
@@ -356,6 +377,27 @@ pub fn volume6(s: Solid) f64 {
     return volume;
 }
 
+/// Whether a point is inside the solid. All faces at an edge decide alike on
+/// which side the ray passes, and points on a face count to one side of it.
+pub fn contains(solid: Solid, p: V) bool {
+    var inside = false;
+    for (solid.tris) |t| {
+        const a = vec.sub(solid.verts[t[0]], p);
+        const b = vec.sub(solid.verts[t[1]], p);
+        const c = vec.sub(solid.verts[t[2]], p);
+        var crossed = false;
+        for ([_][2]V{ .{ a, b }, .{ b, c }, .{ c, a } }) |edge| {
+            const lo, const hi = if (edge[0][1] < edge[1][1]) edge else .{ edge[1], edge[0] };
+            if ((lo[1] > 0) == (hi[1] > 0)) continue;
+            if (lo[1] * (hi[0] - lo[0]) < lo[0] * (hi[1] - lo[1])) crossed = !crossed;
+        }
+        if (!crossed) continue;
+        const n = vec.cross(vec.sub(b, a), vec.sub(c, a));
+        if (n[2] != 0 and vec.dot(a, n) / n[2] > 0) inside = !inside;
+    }
+    return inside;
+}
+
 /// Whether all vertices lie behind all faces.
 fn convex(budget: *Budget, tolerance: Tolerance, solid: Solid) Error!bool {
     for (solid.tris) |t| {
@@ -364,31 +406,15 @@ fn convex(budget: *Budget, tolerance: Tolerance, solid: Solid) Error!bool {
         const n = vec.normalize(vec.cross(vec.sub(solid.verts[t[1]], p), vec.sub(solid.verts[t[2]], p))) orelse continue;
         for (solid.verts) |q| {
             const height = vec.dot(vec.sub(q, p), n);
-            if (height > 0 and height > reach(n, tolerance.at(q))) return false;
+            if (height > tolerance.at(q)) return false;
         }
     }
     return true;
 }
 
-/// An offset measured in tolerances. All tests of what coincides use lengths in
-/// this space.
-fn inTolerances(offset: V, slack: V) V {
-    return .{ offset[0] / slack[0], offset[1] / slack[1], offset[2] / slack[2] };
-}
-
-/// How far the tolerance reaches along a vector.
-fn reach(n: V, slack: V) f64 {
-    return vec.length(.{ n[0] * slack[0], n[1] * slack[1], n[2] * slack[2] });
-}
-
-fn larger(a: V, b: V) V {
-    return .{ @max(a[0], b[0]), @max(a[1], b[1]), @max(a[2], b[2]) };
-}
-
 const Plane = struct {
     normal: V,
     origin: V,
-    slack: V,
     box: Box = .{},
     /// Range of `uses` while those are sorted by plane.
     first: u32 = 0,
@@ -396,6 +422,14 @@ const Plane = struct {
 
     fn distance(p: *const Plane, q: V) f64 {
         return vec.dot(vec.sub(q, p.origin), p.normal);
+    }
+
+    /// Whether `q`, at this distance, could land on the plane or behind it once
+    /// it and the corners in the plane are stored as f32.
+    fn blurs(p: *const Plane, q: V, d: f64) bool {
+        var blur: f64 = 0;
+        for (p.normal, q, p.box.lo, p.box.hi) |n, x, lo, hi| blur += @abs(n) * (@abs(x) + greater(@abs(lo), @abs(hi)));
+        return @abs(d) <= blur * 0x1p-24;
     }
 
     /// Counterclockwise around the normal, without dividing.
@@ -503,6 +537,9 @@ const Arrangement = struct {
     tolerance: Tolerance,
     op: Op,
     purpose: Purpose,
+    /// Whether to count faces that lie on each other. The left side is alone
+    /// then. The right one takes its faces against the normal of their plane.
+    layers: bool = false,
     /// Whether two faces meet other than along an edge of both.
     contact: bool = false,
     /// Whether the right side changes any face of the left.
@@ -528,7 +565,7 @@ const Arrangement = struct {
     /// Null when the only solid on the left can stay as it is.
     fn run(self: *Arrangement, left: []const Solid, right: []const Solid) Error!?Solid {
         for ([_][]const Solid{ left, right }) |side| for (side) |s| for (s.verts) |p| {
-            self.cell = @max(self.cell, 64 * @reduce(.Max, @as(@Vector(3, f64), self.tolerance.at(p))));
+            self.cell = greater(self.cell, 64 * self.tolerance.at(p));
         };
         for (left) |s| try self.admit(s, 0);
         for (right) |s| try self.admit(s, 1);
@@ -537,7 +574,7 @@ const Arrangement = struct {
         try self.intersectPlanes();
         // One piece that never meets itself has one inside, and `inspect` found
         // it to be the right one.
-        if (self.purpose == .joined and !self.contact) return null;
+        if (self.purpose == .contact and !self.contact) return null;
         try self.refine();
         if (!try self.closed()) return error.BooleanOperationFailed;
         try self.groupByPlane();
@@ -563,12 +600,12 @@ const Arrangement = struct {
         var home: [3]i64 = undefined;
         for (0..3) |i| {
             if (!(@abs(p[i]) < 1e15 * self.cell)) return error.BooleanOperationFailed;
-            lo[i] = @trunc(@floor((p[i] - slack[i]) / self.cell));
-            hi[i] = @trunc(@floor((p[i] + slack[i]) / self.cell));
+            lo[i] = @trunc(@floor((p[i] - slack) / self.cell));
+            hi[i] = @trunc(@floor((p[i] + slack) / self.cell));
             home[i] = @trunc(@floor(p[i] / self.cell));
         }
         var nearest: u32 = none;
-        var best: f64 = 1;
+        var best = slack;
         var x = lo[0];
         while (x <= hi[0]) : (x += 1) {
             var y = lo[1];
@@ -578,7 +615,7 @@ const Arrangement = struct {
                     var id = self.cells.get(.{ x, y, z }) orelse none;
                     while (id != none) : (id = self.chain.items[id]) {
                         try self.budget.charge(1);
-                        const d = vec.length(inTolerances(vec.sub(self.points.items[id], p), slack));
+                        const d = vec.distance(self.points.items[id], p);
                         if (d <= best) {
                             best = d;
                             nearest = id;
@@ -654,7 +691,7 @@ const Arrangement = struct {
                 }
             } else {
                 f.plane = @intCast(self.planes.items.len);
-                try self.planes.append(self.a, .{ .normal = r.normal, .origin = pts[f.ids[0]], .slack = self.tolerance.over(&.{ pts[f.ids[0]], pts[f.ids[1]], pts[f.ids[2]] }) });
+                try self.planes.append(self.a, .{ .normal = r.normal, .origin = pts[f.ids[0]] });
             }
         }
     }
@@ -692,11 +729,21 @@ const Arrangement = struct {
     /// Edges between coplanar triangles of a solid cancel, diagonals included.
     fn outline(self: *Arrangement) Error!void {
         try self.uses.ensureTotalCapacityPrecise(self.a, 3 * self.faces.items.len);
+        const seen = try self.a.alloc([2]bool, self.planes.items.len);
+        @memset(seen, .{ false, false });
+        const pts = self.points.items;
         for (self.parts.items) |part| {
-            var turns: [2]i32 = .{ 0, 0 };
-            turns[part.side] = 1;
             for (self.faces.items[part.first..part.last]) |f| {
                 if (f.plane == none) continue;
+                var side = part.side;
+                if (self.layers) {
+                    const n = vec.cross(vec.sub(pts[f.ids[1]], pts[f.ids[0]]), vec.sub(pts[f.ids[2]], pts[f.ids[0]]));
+                    side = @intFromBool(vec.dot(n, self.planes.items[f.plane].normal) < 0);
+                    seen[f.plane][side] = true;
+                    if (seen[f.plane][1 - side]) self.contact = true;
+                }
+                var turns: [2]i32 = .{ 0, 0 };
+                turns[side] = 1;
                 for (0..3) |i| try self.addUse(f.ids[i], f.ids[(i + 1) % 3], f.plane, turns);
             }
         }
@@ -709,6 +756,7 @@ const Arrangement = struct {
             kept += 1;
         }
         self.uses.items.len = kept;
+        self.findRanges();
         self.measurePlanes();
     }
 
@@ -716,21 +764,26 @@ const Arrangement = struct {
     fn groupByPlane(self: *Arrangement) Error!void {
         try self.sortUses(.{ .hi, .lo, .plane });
         self.mergeUses();
-        self.measurePlanes();
+        self.findRanges();
     }
 
-    /// The box around each plane's segments and, when they are in order, their
-    /// range.
-    fn measurePlanes(self: *Arrangement) void {
+    fn findRanges(self: *Arrangement) void {
         for (self.planes.items) |*p| {
             p.first = 0;
             p.last = 0;
-            p.box = .{};
         }
         for (self.uses.items, 0..) |use, i| {
             const p = &self.planes.items[use.plane];
             if (p.last == 0) p.first = @intCast(i);
             p.last = @intCast(i + 1);
+        }
+    }
+
+    /// The box around each plane's segments.
+    fn measurePlanes(self: *Arrangement) void {
+        for (self.planes.items) |*p| p.box = .{};
+        for (self.uses.items) |use| {
+            const p = &self.planes.items[use.plane];
             p.box.add(self.points.items[use.lo]);
             p.box.add(self.points.items[use.hi]);
         }
@@ -764,7 +817,7 @@ const Arrangement = struct {
         for (planes, boxes, 0..) |plane, *box, i| {
             // Faces that cancel out leave a plane without any segments.
             if (plane.first == plane.last) continue;
-            box.* = self.tolerance.grow(plane.box);
+            box.* = self.tolerance.grow(plane.box, 0x1p-23);
             try used.append(self.a, @intCast(i));
         }
         const order = used.items;
@@ -856,7 +909,7 @@ const Arrangement = struct {
 
     /// The points inside a box and others, from the axis with the fewest.
     fn candidates(self: *Arrangement, box: Box) []const Coordinate {
-        const near = self.tolerance.grow(box);
+        const near = self.tolerance.grow(box, 0);
         var range: []const Coordinate = self.sorted[0];
         for (self.sorted, near.lo, near.hi) |list, lo, hi| {
             const first = Coordinate.lowerBound(list, lo);
@@ -874,7 +927,7 @@ const Arrangement = struct {
             a: P,
             b: P,
             fn left(s: @This()) f64 {
-                return @min(s.a[0], s.b[0]);
+                return lesser(s.a[0], s.b[0]);
             }
             fn before(_: void, x: @This(), y: @This()) bool {
                 return x.left() < y.left();
@@ -892,15 +945,15 @@ const Arrangement = struct {
         };
         std.mem.sort(Segment, segments, {}, Segment.before);
         for (segments, 0..) |s, i| {
-            const right = @max(s.a[0], s.b[0]);
-            const bottom = @min(s.a[1], s.b[1]);
-            const top = @max(s.a[1], s.b[1]);
+            const right = greater(s.a[0], s.b[0]);
+            const bottom = lesser(s.a[1], s.b[1]);
+            const top = greater(s.a[1], s.b[1]);
             for (segments[i + 1 ..], 0..) |t, n| {
                 if (t.left() >= right) {
                     try self.budget.charge(n + 1);
                     break;
                 }
-                if (@max(t.a[1], t.b[1]) <= bottom or @min(t.a[1], t.b[1]) >= top) continue;
+                if (greater(t.a[1], t.b[1]) <= bottom or lesser(t.a[1], t.b[1]) >= top) continue;
                 if (s.lo == t.lo or s.lo == t.hi or s.hi == t.lo or s.hi == t.hi) continue;
                 const c = orient(s.a, s.b, t.a);
                 const d = orient(s.a, s.b, t.b);
@@ -997,10 +1050,17 @@ const Arrangement = struct {
         try self.sortUses(.{ .plane, .hi, .lo });
         const uses = self.uses.items;
         var sum: [2]i32 = .{ 0, 0 };
+        var first: usize = 0;
         for (uses, 0..) |use, i| {
             for (&sum, use.turns) |*s, n| s.* += n;
             if (i + 1 < uses.len and uses[i + 1].lo == use.lo and uses[i + 1].hi == use.hi) continue;
+            if (self.layers) {
+                // A face that turns around into its own plane is a sheet.
+                if (sum[0] != 0 and uses[first].plane == use.plane) return false;
+                sum = .{ sum[0] + sum[1], 0 };
+            }
             if (sum[0] != 0 or sum[1] != 0) return false;
+            first = i + 1;
         }
         return true;
     }
@@ -1183,10 +1243,11 @@ const Arrangement = struct {
             const entry = try found.getOrPutValue(self.a, .{ o.sum, o.count }, @intCast(i));
             const first = entry.value_ptr.*;
             if (first == i) continue;
-            for (&regions[first].cover, &r.cover) |*sum, *n| {
-                sum.* += if (o.left == outlines[first].left) n.* else -n.*;
-                n.* = 0;
-            }
+            const alike = o.left == outlines[first].left;
+            // Seen from the other side, what is along a normal is against it.
+            if (!alike and self.layers) std.mem.swap(i32, &r.cover[0], &r.cover[1]);
+            for (&regions[first].cover, r.cover) |*sum, n| sum.* += if (alike) n else -n;
+            r.cover = .{ 0, 0 };
             regions[first].known = !regions[first].covered();
             r.known = true;
         }
@@ -1262,9 +1323,16 @@ const Arrangement = struct {
         for (uses) |use| for (use.regions) |id| {
             const r = &regions[id];
             if (!r.covered()) continue;
-            if (self.purpose.checks() and !(@min(r.front[0], r.front[0] + r.cover[0]) >= 0 and @max(r.front[0], r.front[0] + r.cover[0]) <= 1)) return error.BooleanOperationFailed;
-            const front = [2]bool{ r.front[0] > 0, r.front[1] > 0 };
-            const back = [2]bool{ r.front[0] + r.cover[0] > 0, r.front[1] + r.cover[1] > 0 };
+            var winding = [2][2]i32{ r.front, .{ r.front[0] + r.cover[0], r.front[1] + r.cover[1] } };
+            if (self.layers) {
+                // Between two faces that lie on each other there is nothing. So
+                // every face takes one layer of what is on its inner side.
+                for (&winding) |*w| w.* = .{ w[0] + w[1], 0 };
+                if (winding[0][0] != -r.cover[1] or winding[1][0] != r.cover[0]) return error.BooleanOperationFailed;
+            }
+            if (self.purpose.checks()) for (winding) |w| if (w[0] < 0 or w[0] > 1) return error.BooleanOperationFailed;
+            const front = [2]bool{ winding[0][0] > 0, winding[0][1] > 0 };
+            const back = [2]bool{ winding[1][0] > 0, winding[1][1] > 0 };
             for (&r.bounds, [_]bool{ front[0], front[1], self.op.keeps(front[0], front[1]) }, [_]bool{ back[0], back[1], self.op.keeps(back[0], back[1]) }) |*bound, before, behind| {
                 bound.* = @as(i32, @intFromBool(behind)) - @intFromBool(before);
             }
@@ -1340,7 +1408,7 @@ const Arrangement = struct {
         // triangles at an edge decide alike on which side the ray passes.
         const k = plane.axis();
         const forward = plane.normal[k] > 0;
-        const slack = self.tolerance.along(point[k]);
+        const slack = self.tolerance.at(point);
         const u = (k + 1) % 3;
         const w = (k + 2) % 3;
         var result: Sample = .{};
@@ -1363,7 +1431,7 @@ const Arrangement = struct {
                 const n = vec.cross(vec.sub(pts[f.ids[1]], p), vec.sub(pts[f.ids[2]], p));
                 if (n[k] == 0) continue;
                 const height = vec.dot(vec.sub(p, point), n);
-                result.clearance = @min(result.clearance, @abs(height) / reach(n, self.tolerance.at(point)));
+                result.clearance = @min(result.clearance, @abs(height) / (vec.length(n) * slack));
                 if ((height / n[k] > 0) != forward) continue;
                 result.winding[part.side] += if ((n[k] > 0) == forward) 1 else -1;
             }
@@ -1545,7 +1613,10 @@ const Tracer = struct {
                 var end: [2]P = undefined;
                 const at = [2]V{ s.points.items[use.lo], s.points.items[use.hi] };
                 for (at, &end) |x, *e| {
-                    e.* = .{ vec.dot(vec.sub(x, planes[p].origin), dir), if (s.tolerance.on(x, other)) 0 else other.distance(x) };
+                    const height = other.distance(x);
+                    const apart = @abs(height) > s.tolerance.at(x);
+                    if (apart and !s.budget.narrow and other.blurs(x, height)) s.budget.narrow = true;
+                    e.* = .{ vec.dot(vec.sub(x, planes[p].origin), dir), if (apart) height else 0 };
                 }
                 try ends.append(s.a, end);
                 for ([_]u32{ use.lo, use.hi }, at, end) |id, x, e| {
@@ -1565,7 +1636,7 @@ const Tracer = struct {
         std.mem.sort(Event, self.events.items, {}, Event.before);
         var last = self.events.items[0];
         for (self.events.items[1..]) |*event| {
-            if (vec.length(inTolerances(vec.sub(last.at, event.at), s.tolerance.at(event.at))) <= 1) {
+            if (vec.distance(last.at, event.at) <= s.tolerance.at(event.at)) {
                 if (last.id == none) last.id = event.id;
                 continue;
             }
@@ -1619,10 +1690,8 @@ fn testVolume(s: Solid) f64 {
     return sum / 6;
 }
 
-/// Without a declared precision, the tolerance at a coordinate.
-fn testTolerance(x: f64) f64 {
-    return Tolerance.init(0, x).along(x);
-}
+/// What the models of these tests declare.
+const test_precision = 1e-6;
 
 /// Closed, without degenerate triangles, and of the given volume.
 fn expectSolid(a: A, s: Solid, volume: f64, precision: f64) !void {
@@ -1704,16 +1773,23 @@ test "an operand may touch itself but not overlap itself or turn inside out" {
             if (case.turn) std.mem.swap(u32, &t[0], &t[1]);
         }
         var budget: Budget = .{ .scratch = testing.allocator };
-        const solid = close(a, &budget, .{ .verts = verts, .tris = tris });
+        const solid = close(a, &budget, .{ .verts = verts, .tris = tris }, .exact);
         if (case.volume) |volume| try expectSolid(a, try solid, volume, 1e-9) else try testing.expectError(error.BooleanOperationFailed, solid);
         // One solid alone, from both sides.
         const turned_only: Solid = .{ .verts = case.other.verts, .tris = tris[12..] };
         for (tris[12..]) |*t| for (t) |*id| {
             id.* -= 8;
         };
-        const single = close(a, &budget, turned_only);
+        const single = close(a, &budget, turned_only, .exact);
         if (case.turn) try testing.expectError(error.BooleanOperationFailed, single) else _ = try single;
     }
+    for ([_]f64{ std.math.nan(f64), std.math.inf(f64), -std.math.inf(f64) }) |bad| for (0..3) |axis| for ([_]usize{ 5, 8 }) |corner| {
+        // No face uses the last one.
+        const verts = try std.mem.concat(a, V, &.{ outside.verts, &.{@splat(0)} });
+        verts[corner][axis] = bad;
+        var budget: Budget = .{ .scratch = testing.allocator };
+        for ([_]Faces{ .exact, .outlined }) |faces| try testing.expectError(error.BooleanOperationFailed, close(a, &budget, .{ .verts = verts, .tris = outside.tris }, faces));
+    };
 }
 
 test "faces closer than the tolerance merge and wider gaps survive" {
@@ -1727,7 +1803,7 @@ test "faces closer than the tolerance merge and wider gaps survive" {
         const result = try evaluate(a, &budget, &.{host}, &.{cutter}, .subtract);
         const depth = 200 - 2 * @max(0, sign * gap);
         // Both wall faces may move by the tolerance.
-        try expectSolid(a, result, 1000 * 200 * 3000 - 500 * depth * 1000, 2 * 1000 * 3000 * testTolerance(200));
+        try expectSolid(a, result, 1000 * 200 * 3000 - 500 * depth * 1000, 2 * 1000 * 3000 * test_precision);
     };
 }
 
@@ -1748,7 +1824,7 @@ test "distant material does not coarsen the tolerance" {
         const away = try testBox(a, @splat(far), @splat(far + 1));
         const both = try evaluate(a, &budget, &.{film}, &.{away}, .join);
         try testing.expectEqual(24, both.tris.len);
-        try expectSolid(a, both, 1.0001, 1e-6 + 6 * testTolerance(far));
+        try expectSolid(a, both, 1.0001, 1e-6 + far * 1e-9);
     }
 }
 
@@ -1777,13 +1853,13 @@ fn turned(a: A, s: Solid, k: usize, angle: f64, shift: V) !Solid {
 
 /// What the operations keep and remove must add up, whatever the overlap.
 fn expectConsistent(a: A, host: Solid, others: []const Solid) !f64 {
-    var budget: Budget = .{ .scratch = testing.allocator };
+    var budget: Budget = .{ .scratch = testing.allocator, .precision = test_precision };
     const tolerance = toleranceOf(&budget, &.{ &.{host}, others });
     const whole = testVolume(host);
     var precision: f64 = 0;
     for (0..1 + others.len) |i| {
         const s = if (i == 0) host else others[i - 1];
-        for (s.tris) |t| precision += 2 * reach(vec.cross(vec.sub(s.verts[t[1]], s.verts[t[0]]), vec.sub(s.verts[t[2]], s.verts[t[0]])), tolerance.over(&.{ s.verts[t[0]], s.verts[t[1]], s.verts[t[2]] }));
+        for (s.tris) |t| precision += 2 * tolerance.everywhere * vec.length(vec.cross(vec.sub(s.verts[t[1]], s.verts[t[0]]), vec.sub(s.verts[t[2]], s.verts[t[0]])));
     }
     const common = testVolume(try evaluate(a, &budget, &.{host}, others, .intersect));
     const added = testVolume(try evaluate(a, &budget, others, &.{}, .join));
@@ -1817,7 +1893,7 @@ test "an edge that starts next to a face and leaves it slowly" {
     for ([_]f64{ 1e-6, 1e-5, 3e-4, 2e-3, 0.02 }) |slope| for ([_]f64{ 0, 0.3, 0.6, 0.9, 1.2, 3 }) |gap| {
         for ([_]f64{ -1, 1 }) |sign| for (0..2) |axis| {
             const box = try testBox(a, .{ 0, 0, 0 }, .{ 1, 1, 2.5 });
-            const cutter = try turned(a, box, axis, sign * slope, .{ 1.3, 2 + sign * gap * testTolerance(2), 0.5 });
+            const cutter = try turned(a, box, axis, sign * slope, .{ 1.3, 2 + sign * gap * test_precision, 0.5 });
             _ = try expectConsistent(a, host, &.{cutter});
         };
     };
@@ -1877,7 +1953,7 @@ test "solids that graze each other keep their volume" {
             const from = host[r.uintLessThan(usize, host.len)];
             const to = host[r.uintLessThan(usize, host.len)];
             var shift = vec.sub(vec.add(from, vec.scale(vec.sub(to, from), r.float(f64))), s.verts[r.uintLessThan(usize, s.verts.len)]);
-            for (&shift) |*x| x.* += (r.float(f64) - 0.5) * 4 * testTolerance(4);
+            for (&shift) |*x| x.* += (r.float(f64) - 0.5) * 4 * test_precision;
             s.* = try turned(a, s.*, 0, 0, shift);
         }
         _ = try expectConsistent(a, solids[0], others);
@@ -1919,7 +1995,7 @@ test "steps around one edge cost every pair of its faces" {
         try state.regions.appendSlice(a, &.{ .{}, .{ .cover = .{ 1, 0 } } });
         for (0..count) |i| {
             const angle = std.math.tau * @as(f64, @floatFromInt(i)) / count;
-            try state.planes.append(a, .{ .normal = .{ -@sin(angle), @cos(angle), 0 }, .origin = @splat(0), .slack = @splat(0) });
+            try state.planes.append(a, .{ .normal = .{ -@sin(angle), @cos(angle), 0 }, .origin = @splat(0) });
             try state.uses.append(a, .{ .lo = 0, .hi = 1, .plane = @intCast(i), .regions = .{ 0, 1 } });
         }
         if (work < count * count) {

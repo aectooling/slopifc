@@ -64,21 +64,49 @@ pub const Model = struct {
 
     /// A faceted solid over the corners of a box.
     pub fn brepOf(m: *Model, lo: V, hi: V, quads: []const [4]u8) !u32 {
-        var corners: [8]u32 = undefined;
-        for (&corners, 0..) |*id, i| id.* = try m.point(.{ if (i & 1 == 0) lo[0] else hi[0], if (i & 2 == 0) lo[1] else hi[1], if (i & 4 == 0) lo[2] else hi[2] });
-        var faces: [16]u32 = undefined;
-        for (faces[0..quads.len], quads) |*face, q| {
-            const loop = try m.add("IFCPOLYLOOP((#{d},#{d},#{d},#{d}))", .{ corners[q[0]], corners[q[1]], corners[q[2]], corners[q[3]] });
-            face.* = try m.add("IFCFACE((#{d}))", .{try m.add("IFCFACEOUTERBOUND(#{d},.T.)", .{loop})});
+        var corners: [8]V = undefined;
+        for (&corners, 0..) |*p, i| p.* = .{ if (i & 1 == 0) lo[0] else hi[0], if (i & 2 == 0) lo[1] else hi[1], if (i & 4 == 0) lo[2] else hi[2] };
+        var faces: [16][1][]const u8 = undefined;
+        var bounds: [16][]const []const u8 = undefined;
+        for (quads, faces[0..quads.len], bounds[0..quads.len]) |*quad, *face, *bound| {
+            face.* = .{quad};
+            bound.* = face;
         }
-        return m.add("IFCFACETEDBREP(#{d})", .{try m.list("IFCCLOSEDSHELL", faces[0..quads.len])});
+        return m.shell(&corners, bounds[0..quads.len]);
+    }
+
+    /// A faceted solid. The first bound of a face is its outline, the others
+    /// are holes.
+    pub fn shell(m: *Model, corners: []const V, faces: []const []const []const u8) !u32 {
+        var points: [16]u32 = undefined;
+        for (corners, points[0..corners.len]) |p, *id| id.* = try m.point(p);
+        var ids: [16]u32 = undefined;
+        for (faces, ids[0..faces.len]) |face, *id| {
+            var bounds: [4]u32 = undefined;
+            for (face, bounds[0..face.len], 0..) |ring, *bound, i| {
+                var loop: [16]u32 = undefined;
+                for (ring, loop[0..ring.len]) |corner, *point_id| point_id.* = points[corner];
+                bound.* = try m.add("{s}(#{d},.T.)", .{ if (i == 0) "IFCFACEOUTERBOUND" else "IFCFACEBOUND", try m.list("IFCPOLYLOOP", loop[0..ring.len]) });
+            }
+            id.* = try m.list("IFCFACE", bounds[0..face.len]);
+        }
+        return m.add("IFCFACETEDBREP(#{d})", .{try m.list("IFCCLOSEDSHELL", ids[0..faces.len])});
     }
 
     /// An extrusion along z.
     pub fn box(m: *Model, lo: V, hi: V) !u32 {
         const at = try m.add("IFCAXIS2PLACEMENT3D(#{d},$,$)", .{try m.point(.{ (lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, lo[2] })});
-        const profile = try m.add("IFCRECTANGLEPROFILEDEF(.AREA.,$,$,{d:.15},{d:.15})", .{ hi[0] - lo[0], hi[1] - lo[1] });
-        return m.add("IFCEXTRUDEDAREASOLID(#{d},#{d},#1,{d:.15})", .{ profile, at, hi[2] - lo[2] });
+        return m.sweep(at, .{ hi[0] - lo[0], hi[1] - lo[1] }, .{ 0, 0, 1 }, hi[2] - lo[2]);
+    }
+
+    /// A rectangle around a placement, swept along any direction from it.
+    pub fn sweep(m: *Model, at: u32, size: [2]f64, along: V, depth: f64) !u32 {
+        const profile = try m.add("IFCRECTANGLEPROFILEDEF(.AREA.,$,$,{d:.15},{d:.15})", .{ size[0], size[1] });
+        return m.add("IFCEXTRUDEDAREASOLID(#{d},#{d},#{d},{d:.15})", .{ profile, at, try m.direction(along), depth });
+    }
+
+    pub fn direction(m: *Model, d: V) !u32 {
+        return m.add("IFCDIRECTION(({d:.15},{d:.15},{d:.15}))", .{ d[0], d[1], d[2] });
     }
 
     pub fn brep(m: *Model, lo: V, hi: V) !u32 {
@@ -98,11 +126,11 @@ pub const Model = struct {
     }
 
     pub fn plane(m: *Model, origin: V, normal: V) !u32 {
-        const axis = try m.add("IFCDIRECTION(({d:.15},{d:.15},{d:.15}))", .{ normal[0], normal[1], normal[2] });
-        const x = if (normal[0] != 0) v.cross(normal, .{ 0, 1, 1 }) else v.cross(normal, .{ 1, 0, 0 });
-        const side = try m.add("IFCDIRECTION(({d:.15},{d:.15},{d:.15}))", .{ x[0], x[1], x[2] });
-        const at = try m.add("IFCAXIS2PLACEMENT3D(#{d},#{d},#{d})", .{ try m.point(origin), axis, side });
-        return m.add("IFCPLANE(#{d})", .{at});
+        return m.add("IFCPLANE(#{d})", .{try m.placement(origin, normal, if (normal[0] != 0) v.cross(normal, .{ 0, 1, 1 }) else v.cross(normal, .{ 1, 0, 0 }))});
+    }
+
+    pub fn placement(m: *Model, origin: V, axis: V, x: V) !u32 {
+        return m.add("IFCAXIS2PLACEMENT3D(#{d},#{d},#{d})", .{ try m.point(origin), try m.direction(axis), try m.direction(x) });
     }
 
     pub fn boolean(m: *Model, op: Op, left: u32, right: u32) !u32 {
@@ -139,7 +167,8 @@ pub const Model = struct {
         return m.add(kind ++ "('p',$,$,$,$,#4,#{d},$,$)", .{definition});
     }
 
-    pub const Result = struct { volume: f64 = 0, triangles: usize = 0, outcome: geom.diagnostic.Outcome, reason: ?geom.diagnostic.Reason = null, detail: ?geom.diagnostic.Detail = null, sub_id: u64 = 0 };
+    /// `moment` is the volume times the x of its middle.
+    pub const Result = struct { volume: f64 = 0, moment: f64 = 0, triangles: usize = 0, outcome: geom.diagnostic.Outcome, reason: ?geom.diagnostic.Reason = null, detail: ?geom.diagnostic.Detail = null, sub_id: u64 = 0 };
 
     /// The finished model, which the caller frees.
     pub fn parse(m: *Model) !File {
@@ -176,6 +205,13 @@ pub const Model = struct {
         for (groups) |group| {
             try expectClosed(group.mesh);
             result.volume += full.meshSignedVolume6(group.mesh) / 6;
+            for (0..group.mesh.nt) |t| {
+                var corners: [3]V = undefined;
+                for (&corners, group.mesh.tris[3 * t ..][0..3]) |*p, i| for (p, group.mesh.verts[3 * i ..][0..3]) |*x, y| {
+                    x.* = y;
+                };
+                result.moment += v.dot(corners[0], v.cross(corners[1], corners[2])) / 6 * (corners[0][0] + corners[1][0] + corners[2][0]) / 4;
+            }
             result.triangles += group.mesh.nt;
         }
         return result;
