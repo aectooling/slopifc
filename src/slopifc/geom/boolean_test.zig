@@ -220,21 +220,32 @@ test "an opening still ends in a face of a host that f64 has rounded" {
 
 test "what placing rounds stays with that opening and that axis" {
     // Hosts that end just beyond a tie, or just before the next one. It is less
-    // than f64 may round at the hundred metres that one of the openings is placed
-    // off and back, sideways.
-    for ([_]f64{ 0, 100, -100 }) |away| for ([_]bool{ false, true }) |round| for ([_]bool{ false, true }) |through| {
-        errdefer std.debug.print("{d} {} {}\n", .{ away, round, through });
+    // than f64 may round at the hundreds of metres that one of the openings is
+    // placed off and back, sideways, or that the rod is long.
+    const Case = struct { away: f64 = 0, round: bool = true, start: f64 = -300, up: f64 = 1, half: f64 = 0x1p-22 };
+    for ([_]Case{
+        .{ .round = false, .start = -20 },
+        .{ .round = false, .start = -20, .away = 100 },
+        .{ .round = false, .start = -20, .away = -100 },
         // Far from its origin the rod is stored around its middle, where the
         // steps of f32 are twice as long.
-        const half: f64 = if (round) 0x1p-21 else 0x1p-22;
-        const top = if (through) 4 + 3 * half - 0x1p-42 else 4 + half + 0x1p-42;
+        .{ .start = -20, .away = 100, .half = 0x1p-21 },
+        .{ .start = -20, .away = -100, .half = 0x1p-21 },
+        .{},
+        .{ .away = 2 },
+        .{ .away = -2 },
+        .{ .away = 2, .up = -1 },
+    }) |case| for ([_]bool{ false, true }) |through| {
+        errdefer std.debug.print("{any} {}\n", .{ case, through });
+        const away, const round = .{ case.away, case.round };
+        const top = if (through) 4 + 3 * case.half - 0x1p-42 else 4 + case.half + 0x1p-42;
         const end = if (through) top else 4;
         var m = try Model.init(testing.allocator);
         defer m.text.deinit();
         try m.declare(1e-7);
-        const placed = try m.add("IFCLOCALPLACEMENT($,#{d})", .{try m.placement(.{ away, 0, 0 }, .{ 0, 0, 1 }, .{ 1, 0, 0 })});
+        const placed = try m.add("IFCLOCALPLACEMENT($,#{d})", .{try m.placement(.{ away, 0, 0 }, .{ 0, 0, case.up }, .{ 1, 0, 0 })});
         const x: [2]f64 = if (round) .{ -away, 1.25 } else .{ 0, 1.25 - away };
-        const rod = try m.rod(.{ x[0], 0, -20 }, .{ x[0], 0, end }, 1);
+        const rod = try m.rod(.{ x[0], 0, case.up * case.start }, .{ x[0], 0, case.up * end }, 1);
         const window = try m.box(.{ x[1], -0.25, -1 }, .{ x[1] + 0.5, 0.25, 5 });
         if (round) m.opening_placement = placed;
         const wall = try m.wall(try m.box(.{ -2, -2, 0 }, .{ 2, 2, top }), &.{rod});

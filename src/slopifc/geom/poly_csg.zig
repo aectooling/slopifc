@@ -75,6 +75,16 @@ fn sizesOf(transform: Mat4) Mat4 {
     return sizes;
 }
 
+/// Whether a row of a transform is one coordinate as it was, maybe turned
+/// around. Nothing is summed up then, so that f64 rounds nothing.
+fn takesOver(row: *const [4]f64) bool {
+    var ones: usize = 0;
+    for (row[0..3]) |x| {
+        if (@abs(x) == 1) ones += 1 else if (x != 0) return false;
+    }
+    return ones == 1 and row[3] == 0;
+}
+
 fn flipped(a: A, solid: PolySolid) E!PolySolid {
     const tris = try a.dupe(Tri, solid.tris);
     for (tris) |*t| std.mem.swap(u32, &t[0], &t[1]);
@@ -360,11 +370,12 @@ const Tree = struct {
         const verts = try tree.a.alloc(V, shape.verts.len);
         for (shape.verts, verts) |p, *q| q.* = tree.transform.transformPoint(p);
         var placed: PolySolid = .{ .verts = verts, .tris = shape.tris, .rounded = shape.rounded };
-        // f64 rounds each sum to 53 bits.
-        if (!tree.transform.isIdentity()) for (shape.verts) |p| {
-            const size = tree.sizes.transformPoint(.{ @abs(p[0]), @abs(p[1]), @abs(p[2]) });
-            for (&placed.noise, size) |*noise, x| noise.* = @max(noise.*, 0x1p-50 * x);
-        };
+        for (&placed.noise, 0..) |*noise, axis| {
+            if (takesOver(tree.transform.m[4 * axis ..][0..4])) continue;
+            // f64 rounds each sum to 53 bits.
+            const size = tree.sizes.m[4 * axis ..][0..4];
+            for (shape.verts) |p| noise.* = @max(noise.*, 0x1p-50 * (size[0] * @abs(p[0]) + size[1] * @abs(p[1]) + size[2] * @abs(p[2]) + size[3]));
+        }
         if (placed.rounded) |*frame| {
             frame.origin = tree.transform.transformPoint(frame.origin);
             for (&frame.axes) |*axis| axis.* = tree.transform.transformVec(axis.*);
@@ -793,6 +804,13 @@ test "a placed operand still tells which numbers were rounded" {
                 nearest = @min(nearest, v.distance(p, to));
             }
             try testing.expect(nearest < 1e-12);
+        }
+        // Only the axes along which something is summed up are rounded.
+        const turn = stretch / 2;
+        for ([_][4]f64{ .{ 0, turn, 0, 0 }, .{ 0, turn, 0, 2 }, .{ 0, turn, 1, 0 }, .{ 1e-16, turn, 0, 0 } }, 0..) |row, i| {
+            tree.transform.m[4..8].* = row;
+            tree.sizes = sizesOf(tree.transform);
+            try testing.expectEqual(i == 0, (try tree.place(shape, .outlined)).noise[1] == 0);
         }
     }
 }
