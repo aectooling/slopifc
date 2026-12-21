@@ -619,34 +619,6 @@ fn collectCurveLoop2D(file: *const IfcFile, alloc: std.mem.Allocator, curve: Ent
     }
 }
 
-/// Require a closed chain of connected segments with at least one arc.
-fn indexedArcs(curve: EntityInstance) bool {
-    if (!curve.isType("IFCINDEXEDPOLYCURVE")) return false;
-    var first: ?usize = null;
-    var last: ?usize = null;
-    var has_arc = false;
-    for (curve.listAt(1) orelse return false) |segment| {
-        const parsed = indexedPolyCurveSegment(segment) orelse return false;
-        if (parsed.idxs.len < 2 or (parsed.kind == .arc and parsed.idxs.len != 3)) return false;
-        const start = positiveStepIndex(parsed.idxs[0]) orelse return false;
-        if (last != null and last.? != start) return false;
-        if (first == null) first = start;
-        last = positiveStepIndex(parsed.idxs[parsed.idxs.len - 1]) orelse return false;
-        has_arc = has_arc or parsed.kind == .arc;
-    }
-    return has_arc and first == last;
-}
-
-pub fn hasIndexedProfileArcs(file: *const IfcFile, solid: EntityInstance) bool {
-    const profile = file.refAt(solid, 0) orelse return false;
-    if (!profile.isType("IFCARBITRARYPROFILEDEFWITHVOIDS")) return false;
-    if (indexedArcs(file.refAt(profile, 2) orelse return false)) return true;
-    for (profile.listAt(3) orelse return false) |ref| {
-        if (indexedArcs(file.byId(ref.value.asRef() orelse continue) orelse continue)) return true;
-    }
-    return false;
-}
-
 /// Indexed polycurve -> ordered 2D points.
 fn indexedPolyCurvePoints2D(file: *const IfcFile, alloc: std.mem.Allocator, ipc: EntityInstance, out: *std.ArrayListUnmanaged(V2), issues: ?*diagnostics.Issues, quality: ?curve_quality.Resolved) Error!void {
     const cpl = file.refAt(ipc, 0) orelse return error.MalformedGeometry; // Points
@@ -2571,18 +2543,76 @@ pub fn noteFailedProfile(file: *const IfcFile, item: EntityInstance, transform: 
             return;
         }
     }
+    const defect = inspectProfile(file, item, transform, outer, holes);
+    observed.addDetail(.profile_void_fallback, defect.detail, defect.id);
+}
+
+const ProfileDefect = struct { detail: diagnostics.Detail, id: u64 };
+
+/// Classify an extrusion's rings and name the curve that is at fault.
+fn inspectProfile(file: *const IfcFile, item: EntityInstance, transform: *const Mat4, outer: []const V3, holes: []const []const V3) ProfileDefect {
     var budget: failure_classifier.Budget = .{};
     const result = failure_classifier.configuration(outer, holes, failureTolerances(&.{ .file = file, .transform = transform }), &budget);
     const profile_id = item.refIdAt(0) orelse item.id;
     var id = profile_id;
-    if (file.byId(profile_id)) |profile| if (profile.isType("IFCARBITRARYPROFILEDEFWITHVOIDS")) {
+    if (file.byId(profile_id)) |profile| if (profile.isType("IFCARBITRARYPROFILEDEFWITHVOIDS") or profile.isType("IFCARBITRARYCLOSEDPROFILEDEF")) {
         if (result.ring == 0) {
             id = profile.refIdAt(2) orelse profile_id;
         } else if (profile.listAt(3)) |inner| {
             if (result.ring <= inner.len) id = inner[result.ring - 1].value.asRef() orelse profile_id;
         }
     };
-    observed.addDetail(.profile_void_fallback, result.detail, id);
+    return .{ .detail = result.detail, .id = id };
+}
+
+/// First authored ring defect in an extrusion, or in the extrusions along a
+/// chain of Boolean results.
+fn authoredProfileDefect(file: *const IfcFile, alloc: std.mem.Allocator, root: EntityInstance, quality: ?curve_quality.Resolved) error{ OutOfMemory, GeometryTooLarge }!?ProfileDefect {
+    var item = root;
+    for (0..64) |_| {
+        if (!item.isType("IFCBOOLEANRESULT") and !item.isType("IFCBOOLEANCLIPPINGRESULT")) break;
+        if (file.refAt(item, 2)) |cutter| if (try extrusionDefect(file, alloc, cutter, quality)) |defect| return defect;
+        item = file.refAt(item, 1) orelse return null;
+    }
+    return extrusionDefect(file, alloc, item, quality);
+}
+
+fn extrusionDefect(file: *const IfcFile, alloc: std.mem.Allocator, item: EntityInstance, quality: ?curve_quality.Resolved) error{ OutOfMemory, GeometryTooLarge }!?ProfileDefect {
+    if (!item.isType("IFCEXTRUDEDAREASOLID")) return null;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var outer: []const V3 = undefined;
+    var holes: []const []const V3 = &.{};
+    const voided = mapExtrudedWithVoidsWithQuality(file, a, item, null, quality) catch |err| {
+        try @import("errors.zig").propagateResource(err);
+        return null;
+    };
+    if (voided) |rings| {
+        outer = rings.outer_loop;
+        holes = rings.inner_loops;
+    } else {
+        const node = (mapExtrudedAreaSolidWithQuality(file, a, item, null, quality) catch |err| {
+            try @import("errors.zig").propagateResource(err);
+            return null;
+        }) orelse return null;
+        if (node != .extrude) return null;
+        outer = node.extrude.base_loop;
+    }
+    const defect = inspectProfile(file, item, &Mat4.identity(), outer, holes);
+    return if (diagnostics.origin(.invalid_geometry, defect.detail) == .model) defect else null;
+}
+
+/// Explain an item that produced no geometry. A cause already recorded for one
+/// of its parts stays the cause. Otherwise an authored ring defect is. `sound`
+/// is what the caller's stage means for a source without either.
+pub fn noteRejectedItem(file: *const IfcFile, alloc: std.mem.Allocator, item: EntityInstance, sound: diagnostics.Detail, issues: *diagnostics.Issues, quality: ?curve_quality.Resolved) error{ OutOfMemory, GeometryTooLarge }!void {
+    for (issues.cause_details[0..issues.cause_count], issues.cause_ids[0..issues.cause_count]) |detail, id| {
+        if (detail == .unspecified or !diagnostics.catalogued(.invalid_geometry, detail)) continue;
+        return issues.addDetail(.invalid_geometry, detail, id);
+    }
+    if (try authoredProfileDefect(file, alloc, item, quality)) |defect| return issues.addDetail(.invalid_geometry, defect.detail, defect.id);
+    issues.addDetail(.invalid_geometry, sound, item.id);
 }
 
 /// Ear-clip a planar polygon (not a fan — concave picture-frame rings need it).

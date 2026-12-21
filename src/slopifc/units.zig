@@ -59,14 +59,6 @@ pub fn resolveLengthStrict(file: *const IfcFile) ?f64 {
     };
 }
 
-/// A measured accuracy budget requires an assigned scale, not neutral fallback.
-pub fn resolveAssignedLength(file: *const IfcFile) ?f64 {
-    return switch (resolveStrict(file, .length)) {
-        .scale => |scale| scale,
-        else => null,
-    };
-}
-
 const StrictKind = enum { length, plane_angle };
 const StrictScale = union(enum) { absent, scale: f64, invalid };
 

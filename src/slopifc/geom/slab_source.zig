@@ -36,7 +36,8 @@ pub const Witness = struct {
 };
 
 /// Computational product domain; no raw token/source-identity authority.
-pub const AxisSweep = struct {
+/// `axis` is the sweep's dominant component. A witness always sweeps along it.
+pub const Sweep = struct {
     n: usize,
     ring_lens: []const usize,
     source: []const Point,
@@ -46,7 +47,7 @@ pub const AxisSweep = struct {
     axis: usize,
 };
 
-fn domainOf(w: *const Witness) AxisSweep {
+fn domainOf(w: *const Witness) Sweep {
     return .{ .n = w.source.len / 2, .ring_lens = w.ring_lens, .source = w.source, .boxes = w.boxes, .source_error = w.source_error, .sweep = w.sweep, .axis = w.axis };
 }
 
@@ -120,29 +121,45 @@ fn rawPoint(file: *const IfcFile, curve: Entity, index: usize, row: ?lazy.Value)
     return .{ x, y };
 }
 
-/// outer is the certified frame before the solid's own placement. mapped must
-/// be the original mapper result, including every raw ring in original order.
-/// All final source points and later possible output points use the same units.
-pub fn captureVoided(a: std.mem.Allocator, file: *const IfcFile, solid: Entity, outer: frame.Frame, mapped: *const mapping.ExtrudedWithVoids) error{OutOfMemory}!?Witness {
+const Rings = struct { curves: [max_rings]Entity, lens: [max_rings]usize, count: usize, points: usize };
+
+/// The authored boundary curves, outer first, when every one is a straight
+/// ring this source binding can read point by point.
+fn straightRings(file: *const IfcFile, solid: Entity) ?Rings {
     if (!solid.isType("IFCEXTRUDEDAREASOLID")) return null;
     const profile = file.refAt(solid, 0) orelse return null;
     const closed = profile.isType("IFCARBITRARYCLOSEDPROFILEDEF");
     if (!closed and !profile.isType("IFCARBITRARYPROFILEDEFWITHVOIDS")) return null;
-    const profile_type = profile.enumAt(0) orelse return null;
-    if (!std.ascii.eqlIgnoreCase(profile_type, ".AREA.")) return null;
+    if (!std.ascii.eqlIgnoreCase(profile.enumAt(0) orelse return null, ".AREA.")) return null;
     const holes: []const Argument = if (closed) &.{} else profile.listAt(3) orelse return null;
-    if ((!closed and holes.len == 0) or holes.len >= max_rings or mapped.inner_loops.len != holes.len) return null;
-    var curves: [max_rings]Entity = undefined;
-    curves[0] = file.refAt(profile, 2) orelse return null;
-    for (holes, 1..) |arg, i| curves[i] = file.byId(arg.value.asRef() orelse return null) orelse return null;
-    const nr = holes.len + 1;
-    var lens: [max_rings]usize = undefined;
-    var n: usize = 0;
-    for (curves[0..nr], 0..) |curve, ri| {
-        lens[ri] = (curveCount(file, curve) orelse return null) - 1;
-        if (lens[ri] > max_points - n) return null;
-        n += lens[ri];
+    if ((!closed and holes.len == 0) or holes.len >= max_rings) return null;
+    var rings: Rings = .{ .curves = undefined, .lens = undefined, .count = holes.len + 1, .points = 0 };
+    rings.curves[0] = file.refAt(profile, 2) orelse return null;
+    for (holes, 1..) |arg, i| rings.curves[i] = file.byId(arg.value.asRef() orelse return null) orelse return null;
+    for (rings.curves[0..rings.count], rings.lens[0..rings.count]) |curve, *len| {
+        len.* = (curveCount(file, curve) orelse return null) - 1;
+        if (len.* > max_points - rings.points) return null;
+        rings.points += len.*;
     }
+    return rings;
+}
+
+/// Eligibility only, like `straightClosedProfile`. Parametric and sampled
+/// profiles, or larger rings, have no authored points to bind.
+pub fn straightProfile(file: *const IfcFile, solid: Entity) bool {
+    return straightRings(file, solid) != null;
+}
+
+/// outer is the certified frame before the solid's own placement. mapped must
+/// be the original mapper result, including every raw ring in original order.
+/// All final source points and later possible output points use the same units.
+pub fn captureVoided(a: std.mem.Allocator, file: *const IfcFile, solid: Entity, outer: frame.Frame, mapped: *const mapping.ExtrudedWithVoids) error{OutOfMemory}!?Witness {
+    const rings = straightRings(file, solid) orelse return null;
+    const nr = rings.count;
+    const curves = rings.curves;
+    const lens = rings.lens;
+    const n = rings.points;
+    if (mapped.inner_loops.len != nr - 1) return null;
     const position = solid.valueAt(1) orelse return null;
     const item = if (position == .omitted) frame.Frame.identity() else frame.placement(file, file.byId(position.asRef() orelse return null) orelse return null) orelse return null;
     const full = frame.Frame.compose(outer, item) orelse return null;
@@ -212,7 +229,7 @@ pub fn captureVoided(a: std.mem.Allocator, file: *const IfcFile, solid: Entity, 
     return witness;
 }
 
-fn verifyFaceData(comptime metric: bool, comptime role: enum { full, side, paired_cap }, a: std.mem.Allocator, witness: *const AxisSweep, indices: []const u32, vertex_offset: u32, possible: []const [3]I, globals: []const u32, outer_len: usize, hole_lens: []const usize, selected: []const u16) error{ OutOfMemory, MeshTooLarge }!bool {
+fn verifyFaceData(comptime metric: bool, comptime role: enum { full, side, paired_cap }, a: std.mem.Allocator, witness: *const Sweep, indices: []const u32, vertex_offset: u32, possible: []const [3]I, globals: []const u32, outer_len: usize, hole_lens: []const usize, selected: []const u16) error{ OutOfMemory, MeshTooLarge }!bool {
     if (role == .side) {
         // Specialized fast path for the 4-vertex, 2-triangle extruded side quad:
         // avoids the 20 KiB stack frame, 2 KiB local-index memset, and generic
@@ -418,16 +435,71 @@ pub fn verifyAxisSweep(a: std.mem.Allocator, witness: *const Witness, mesh: Mesh
 /// Supplied nonproduct Witness values decline; closure alone never suffices.
 pub fn verifyAxisSweepTopology(a: std.mem.Allocator, witness: *const Witness, indices: []const u32, vertex_offset: u32, possible: []const [3]I, precision: f64) error{ OutOfMemory, MeshTooLarge }!bool {
     const domain = domainOf(witness);
-    return verifyAxisSweepData(true, a, &domain, indices, vertex_offset, possible, precision, null);
+    return verifySweepData(true, a, &domain, indices, vertex_offset, possible, precision, null);
 }
 
 /// Render-only attribution hook; source/topology rejections remain ambiguous.
 pub fn verifyAxisSweepTopologyReported(a: std.mem.Allocator, witness: *const Witness, indices: []const u32, vertex_offset: u32, possible: []const [3]I, precision: f64, detail: *@import("diagnostics.zig").Detail) error{ OutOfMemory, MeshTooLarge }!bool {
     const domain = domainOf(witness);
-    return verifyAxisSweepData(true, a, &domain, indices, vertex_offset, possible, precision, detail);
+    return verifySweepData(true, a, &domain, indices, vertex_offset, possible, precision, detail);
 }
 
-fn verifyAxisSweepData(comptime metric: bool, a: std.mem.Allocator, witness: *const AxisSweep, indices: []const u32, vertex_offset: u32, possible: []const [3]I, precision: f64, detail: ?*@import("diagnostics.zig").Detail) error{ OutOfMemory, MeshTooLarge }!bool {
+/// Whether the source and every stored vertex describe one flat cap moved
+/// exactly along `axis`. Such a prism needs only one cap proof and cannot have
+/// crossing sides once that cap is simple.
+fn translatedCaps(sweep: *const Sweep, possible: []const [3]I) bool {
+    const axis = sweep.axis;
+    for (sweep.sweep, 0..) |s, k| if (if (k == axis) s == 0 else s != 0) return false;
+    const source = [2]f64{ sweep.source[0][axis], sweep.source[1][axis] };
+    if (!std.math.isFinite(source[1] - source[0]) or (source[1] - source[0]) * sweep.sweep[axis] <= 0) return false;
+    const stored = [2]f64{ possible[0][axis].low, possible[1][axis].low };
+    if (!std.math.isFinite(stored[0]) or !std.math.isFinite(stored[1]) or (stored[1] - stored[0]) * sweep.sweep[axis] <= 0) return false;
+    for (0..sweep.n) |i| for (0..2) |cap| for (0..3) |k| {
+        if (sweep.source[2 * i + cap][k] != (if (k == axis) source[cap] else sweep.source[2 * i][k])) return false;
+        if (possible[2 * i + cap][k].low != (if (k == axis) stored[cap] else possible[2 * i][k].low)) return false;
+    };
+    return true;
+}
+
+fn segmentDistance(p: Point, a: Point, b: Point) f64 {
+    const edge = vec.sub(b, a);
+    const t = std.math.clamp(vec.dot(vec.sub(p, a), edge) / vec.dot(edge, edge), 0, 1);
+    return vec.length(vec.sub(p, vec.add(a, vec.scale(edge, t))));
+}
+
+/// Caps that were rounded separately can still bound a prism whose sides touch
+/// between them. A side moves by at most the largest difference between two
+/// stored sweeps, so simple caps with wider gaps than that stay disjoint.
+/// Lengths along a slanted sweep are measured in the profile plane.
+fn sidesStayApart(sweep: *const Sweep, possible: []const [3]I) bool {
+    var ring: [max_points]Point = undefined;
+    var variation: f64 = 0;
+    var first: Point = undefined;
+    for (0..sweep.n) |i| {
+        var moved: Point = undefined;
+        for (0..3) |k| {
+            ring[i][k] = possible[2 * i][k].low;
+            moved[k] = possible[2 * i + 1][k].low - ring[i][k];
+        }
+        if (i == 0) first = moved;
+        variation = @max(variation, vec.length(vec.sub(moved, first)));
+    }
+    const normal = vec.newellUnitNormal(ring[0..sweep.n]) orelse return false;
+    const height = @abs(vec.dot(normal, first));
+    // Both points vary, relative to `first`, at both ends of the comparison.
+    const gap = 4 * variation * vec.length(first) / height;
+    if (!std.math.isFinite(gap)) return false;
+    for (ring[0..sweep.n], 0..) |a, i| {
+        const j = (i + 1) % sweep.n;
+        for (ring[0..sweep.n], 0..) |p, k| {
+            if (k == i or k == j) continue;
+            if (!(segmentDistance(p, a, ring[j]) > gap)) return false;
+        }
+    }
+    return true;
+}
+
+fn verifySweepData(comptime metric: bool, a: std.mem.Allocator, witness: *const Sweep, indices: []const u32, vertex_offset: u32, possible: []const [3]I, precision: f64, detail: ?*@import("diagnostics.zig").Detail) error{ OutOfMemory, MeshTooLarge }!bool {
     const n = witness.n;
     if (n < 3 or n > max_points or witness.ring_lens.len < 1 or witness.ring_lens.len > max_rings or
         possible.len != 2 * n or witness.source.len != possible.len or witness.boxes.len != possible.len or
@@ -443,15 +515,11 @@ fn verifyAxisSweepData(comptime metric: bool, a: std.mem.Allocator, witness: *co
     if (sum != n or (metric and (!std.math.isFinite(precision) or precision <= 0))) return false;
     const axis = witness.axis;
     if (axis >= 3) return false;
-    for (witness.sweep, 0..) |s, k| if (!std.math.isFinite(s) or (if (k == axis) s == 0 else s != 0)) return false;
+    for (witness.sweep) |s| if (!std.math.isFinite(s)) return false;
     for (witness.source_error) |e| if (!std.math.isFinite(e) or e < 0 or (!metric and e != 0)) return false;
-    const source_base = witness.source[0][axis];
-    const source_top = witness.source[1][axis];
-    if (!std.math.isFinite(source_top - source_base) or (source_top - source_base) * witness.sweep[axis] <= 0) return false;
+    const translated = translatedCaps(witness, possible);
+    if (metric and !translated) return false;
     const error_length = rounding.displacement(.{ frame.exact(witness.source_error[0]), frame.exact(witness.source_error[1]), frame.exact(witness.source_error[2]) }, .{ 0, 0, 0 });
-    const base = possible[0][axis].low;
-    const top = possible[1][axis].low;
-    if (!std.math.isFinite(base) or !std.math.isFinite(top) or (top - base) * witness.sweep[axis] <= 0) return false;
     var low_source = -std.math.inf(f64);
     var high_source = std.math.inf(f64);
     for (0..n) |i| {
@@ -459,20 +527,17 @@ fn verifyAxisSweepData(comptime metric: bool, a: std.mem.Allocator, witness: *co
             const s = witness.source[2 * i + cap][component];
             const box = witness.boxes[2 * i + cap][component];
             if (!std.math.isFinite(s) or !frame.finite(box) or (!metric and (box.low != s or box.high != s))) return false;
-            if (s != (if (component == axis) (if (cap == 0) source_base else source_top) else witness.source[2 * i][component])) return false;
             const p = possible[2 * i + cap][component];
             if (!frame.finite(p) or p.low != p.high) return false;
-            if (component == axis) {
-                if (p.low != (if (cap == 0) base else top)) return false;
-            } else if (p.low != possible[2 * i][component].low) return false;
         };
-        if (metric) for (0..2) |cap| {
+        if (!metric) continue;
+        for (0..2) |cap| {
             const displacement = std.math.nextAfter(f64, rounding.displacement(possible[2 * i + cap], witness.source[2 * i + cap]) + error_length, std.math.inf(f64));
             if (!std.math.isFinite(displacement) or displacement > precision) {
                 if (detail) |d| d.* = .render_precision;
                 return false;
             }
-        };
+        }
         const b = witness.boxes[2 * i][axis];
         const t = witness.boxes[2 * i + 1][axis];
         const first = if (witness.sweep[axis] > 0) b else t;
@@ -480,7 +545,8 @@ fn verifyAxisSweepData(comptime metric: bool, a: std.mem.Allocator, witness: *co
         low_source = rounding.maxF64(low_source, first.high);
         high_source = rounding.minF64(high_source, second.low);
     }
-    if (!(low_source < high_source)) return false;
+    if (metric and !(low_source < high_source)) return false;
+    if (!translated and !sidesStayApart(witness, possible)) return false;
     comptime std.debug.assert(max_triangles <= std.math.maxInt(u16));
     var pending_ids: [max_triangles]u16 = undefined;
     const selected = pending_ids[0..nt];
@@ -531,7 +597,13 @@ fn verifyAxisSweepData(comptime metric: bool, a: std.mem.Allocator, witness: *co
             for (0..len) |i| ordered[offset + i] = @intCast(2 * (offset + (if (reverse) len - 1 - i else i)) + cap);
             offset += len;
         }
-        if (!try verifyFaceData(metric, if (cap == 0) .full else .paired_cap, a, witness, indices, vertex_offset, possible, ordered[0..n], witness.ring_lens[0], witness.ring_lens[1..], selected[cap * cap_count ..][0..cap_count])) return false;
+        const triangles = selected[cap * cap_count ..][0..cap_count];
+        // One proof covers both profiles of a translated prism.
+        const proved = if (cap == 1 and (metric or translated))
+            try verifyFaceData(metric, .paired_cap, a, witness, indices, vertex_offset, possible, ordered[0..n], witness.ring_lens[0], witness.ring_lens[1..], triangles)
+        else
+            try verifyFaceData(metric, .full, a, witness, indices, vertex_offset, possible, ordered[0..n], witness.ring_lens[0], witness.ring_lens[1..], triangles);
+        if (!proved) return false;
     }
     offset = 0;
     for (witness.ring_lens, 0..) |len, ri| {
@@ -550,8 +622,9 @@ fn verifyAxisSweepData(comptime metric: bool, a: std.mem.Allocator, witness: *co
 }
 
 /// Strict interpreted single-ring prism domain. No selected precision is read
-/// or cached. Exact product structure supplies the planar-domain precondition.
-pub fn verifyAxisProductDomain(a: std.mem.Allocator, d: *const AxisSweep, indices: []const u32, vertex_offset: u32, possible: []const [3]I) error{ OutOfMemory, MeshTooLarge }!bool {
+/// or cached. Every cap and side is proved in its own dominant projection, so
+/// the sweep may point anywhere.
+pub fn verifySweepProductDomain(a: std.mem.Allocator, d: *const Sweep, indices: []const u32, vertex_offset: u32, possible: []const [3]I) error{ OutOfMemory, MeshTooLarge }!bool {
     if (d.ring_lens.len != 1) return false;
-    return verifyAxisSweepData(false, a, d, indices, vertex_offset, possible, 0, null);
+    return verifySweepData(false, a, d, indices, vertex_offset, possible, 0, null);
 }

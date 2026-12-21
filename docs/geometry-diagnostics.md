@@ -264,7 +264,7 @@ STEP matches a local mesh to its analytic candidate after placing both in f64.
 The two meshes round independently, so the per-axis match tolerance is the
 larger of `P` and the sum of their storage allowances (at most 0.2 mm for
 the sum). Edge, orientation and triangle-area checks are unchanged. Strict
-mode and files without a resolved length unit keep `P` for admission and
+mode and files with an unusable length unit keep `P` for admission and
 matching. Profiles with voids that use the authenticated source witness
 also keep `P` for admission.
 STEP still writes the whole model as tessellated AP242 when any product can't be a
@@ -335,6 +335,12 @@ excluded from `counts.origins`: an aggregate whose parts export is not a fault.
 An opening's disjoint-bounds evidence is reported only when the existing path
 actually falls back, so diagnostics do not change retry or strict decisions.
 
+An item refused as incomplete reports the cause already recorded for one of its
+parts, such as `triangulation_failed` on a face of a Boolean operand. Otherwise
+its extrusion profiles are classified, and an authored defect names the profile
+curve at fault. A sound source reports `precision_loss`. An unusable assigned
+length unit reports `invalid_attribute`.
+
 | Reason | Detail | Origin | Meaning | What to check in the authoring tool (model origin) |
 | --- | --- | --- | --- | --- |
 | `absent_representation` | `unspecified` | unknown (excluded from origin counts) | No direct representation; ordinary for aggregates with exported parts. | — |
@@ -352,7 +358,7 @@ actually falls back, so diagnostics do not change retry or strict decisions.
 | `invalid_geometry` | `invalid_direction` | model | A rail/placement direction is unusable, reverses at a join, or contradicts declared tangent continuity. | Repair the direction or transition. |
 | `invalid_geometry` | `non_reference_member` | model | A composite segment member is not an entity reference. | Repair the segment list. |
 | `unsupported_item` | `unsupported_profile` | engine | The profile form is outside the implemented mapping path. | — |
-| `invalid_geometry` | `unspecified` | unknown | No more precise cause was observable at this site. | — |
+| `invalid_geometry` | `unspecified` | unknown | Reserved for callers. The core reports `source_walk` when no stage recorded a cause. | — |
 | `invalid_geometry` | `invalid_attribute` | model | A required attribute has an invalid value, shape or declared semantics. | Check the named entity’s required attributes, units and declared geometry semantics. |
 | `invalid_geometry` | `invalid_dimension` | model | A supplied length, radius, angle or other dimension is unusable. | Check positive dimensions, radius/angle ranges and unit assignments. |
 | `invalid_geometry` | `invalid_placement` | model | A supplied placement or transform cannot form a valid finite frame. | Check the element/type placement, axes and finite transform values. |
@@ -463,6 +469,10 @@ actually falls back, so diagnostics do not change retry or strict decisions.
 | `invalid_geometry` | `self_intersecting_loop` | model | Non-adjacent loop edges cross. | Repair crossing edges in the named face/profile loop; rebuild its boundary and re-export. |
 | `invalid_geometry` | `non_planar_loop` | model | Loop vertices exceed the documented plane tolerance. | Flatten/rebuild the named loop in its intended plane; check point coordinates and units. |
 | `invalid_geometry` | `source_walk` | unknown | The source walk produced no usable geometry without a more specific observable cause. | — |
+| `invalid_geometry` | `hole_outside_boundary` | model | A hole crosses, lies outside, or encloses the outer boundary beyond declared precision. | Rebuild the named inner bound fully inside its outer boundary. |
+| `invalid_geometry` | `overlapping_holes` | model | Inner bounds cross, penetrate or share an interior beyond declared precision. | Separate or combine the named overlapping inner bounds. |
+| `invalid_geometry` | `duplicate_points` | model | Exact consecutive duplicates are the only observed loop defect. | Remove repeated consecutive points from the named loop. |
+| `invalid_geometry` | `degenerate_ring` | model | The ring has no nonzero area. | Rebuild with three distinct non-collinear points. |
 | `face_void_fallback` | `triangulation_failed` | engine | The bounded triangulator could not complete; the inspected configuration was planar, with simple rings and valid, disjoint contained holes. | — |
 | `face_void_fallback` | `multiple_outer_bounds` | model | Several surviving bounds explicitly mark themselves as outer. | Keep one IfcFaceOuterBound per face and mark inner rings as IfcFaceBound. |
 | `face_void_fallback` | `resource_limit` | engine | An engine work, size or scratch/output budget was reached. | — |

@@ -130,6 +130,22 @@
       "happened": "The {host} could not complete a reliable walk of the source geometry.",
       "check": "Check profiles, dimensions and extrusion directions for zero-length edges or self-intersections. Repair the family and export again."
     },
+    "invalid_geometry:hole_outside_boundary": {
+      "happened": "An opening in this face extends past the face's edge; check the sketch or family.",
+      "check": "Move or resize the opening so its complete outline lies inside the face boundary, then export again."
+    },
+    "invalid_geometry:overlapping_holes": {
+      "happened": "Two openings in one face overlap.",
+      "check": "Separate the opening sketches or combine them into one valid opening in the family, then export again."
+    },
+    "invalid_geometry:duplicate_points": {
+      "happened": "A face or opening outline repeats a point.",
+      "check": "Remove repeated sketch points and zero-length edges from the face or opening, then export again."
+    },
+    "invalid_geometry:degenerate_ring": {
+      "happened": "A face or opening outline collapses to a line or point.",
+      "check": "Rebuild the face or opening sketch with at least three distinct points enclosing an area."
+    },
     "missing_reference:unspecified": {
       "happened": "A referenced geometry entity is missing.",
       "check": "Inspect the referenced element and dependency chain; the engine could not localize the model defect further."

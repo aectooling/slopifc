@@ -101,7 +101,7 @@ pub const detail_count = @typeInfo(Detail).@"enum".field_names.len;
 pub const reason_details: [reason_count][]const Detail = .{
     &.{.unspecified}, // absent_representation
     &.{ .unspecified, .unsupported_type, .unsupported_curve, .unsupported_profile, .depth_limit, .unsupported_curve_parameter }, // unsupported_item
-    &.{ .unspecified, .invalid_attribute, .invalid_dimension, .invalid_placement, .triangulation_failed, .precision_loss, .render_precision, .missing_reference, .too_few_points, .alignment, .source_witness, .missing_precision, .all_degenerate_triangles, .self_intersecting_loop, .non_planar_loop, .source_walk, .disconnected_directrix, .invalid_composite_closure, .bend_radius, .invalid_index, .invalid_point, .cycle, .invalid_direction, .non_reference_member }, // invalid_geometry
+    &.{ .unspecified, .invalid_attribute, .invalid_dimension, .invalid_placement, .triangulation_failed, .precision_loss, .render_precision, .missing_reference, .too_few_points, .alignment, .source_witness, .missing_precision, .all_degenerate_triangles, .self_intersecting_loop, .non_planar_loop, .source_walk, .disconnected_directrix, .invalid_composite_closure, .bend_radius, .invalid_index, .invalid_point, .cycle, .invalid_direction, .non_reference_member, .degenerate_ring, .duplicate_points, .hole_outside_boundary, .overlapping_holes }, // invalid_geometry
     &.{ .unspecified, .missing_reference }, // missing_reference
     &.{ .unspecified, .invalid_attribute, .non_reference_member, .empty_representation, .unexpected_type }, // invalid_representation
     &.{ .unspecified, .cycle }, // mapping_cycle
@@ -147,6 +147,10 @@ fn key(reason: Reason, detail: Detail) usize {
     return if (index == std.math.maxInt(u16)) key_indices[@backingInt(reason)][@backingInt(Detail.unspecified)] else index;
 }
 
+pub fn catalogued(reason: Reason, detail: Detail) bool {
+    return key_indices[@backingInt(reason)][@backingInt(detail)] != std.math.maxInt(u16);
+}
+
 /// Defaults only for intrinsically identifiable causes. Ambiguous sites supply
 /// an explicit detail, or retain unspecified when the cause is not observable.
 pub fn defaultDetail(reason: Reason) Detail {
@@ -164,6 +168,8 @@ pub fn defaultDetail(reason: Reason) Detail {
         .bare_solid_fallback => .standalone_solid,
         .boolean_failed => .boolean_operation_failed,
         .invalid_boolean, .invalid_representation => .invalid_attribute,
+        // The walk ended without geometry and no stage recorded why.
+        .invalid_geometry => .source_walk,
         else => .unspecified,
     };
 }
@@ -204,7 +210,7 @@ pub const Issues = struct {
         self.addDetail(reason, defaultDetail(reason), 0);
     }
     pub fn addDetail(self: *Issues, reason: Reason, raw_detail: Detail, sub_id: u64) void {
-        const detail = if (key_indices[@backingInt(reason)][@backingInt(raw_detail)] == std.math.maxInt(u16)) Detail.unspecified else raw_detail;
+        const detail = if (catalogued(reason, raw_detail)) raw_detail else Detail.unspecified;
         const bit = @as(u32, 1) << @intCast(@backingInt(reason));
         self.bits |= bit;
         for (self.cause_reasons[0..self.cause_count], self.cause_details[0..self.cause_count]) |r, d| if (r == reason and d == detail) return;
@@ -645,6 +651,8 @@ pub const Product = struct {
     counts: Counts = .{},
     issues: Issues = .{},
     aborted: bool = false,
+    /// Cause reported when the walk ends early with invalid geometry.
+    abort_detail: Detail = defaultDetail(.invalid_geometry),
     /// Representation item being prepared; zero outside an item.
     current_item: u64 = 0,
     current_counted: bool = false,
@@ -727,7 +735,7 @@ pub const Product = struct {
             self.current_counted = true;
         }
         var issues: Issues = .{};
-        issues.add(reason);
+        issues.addDetail(reason, if (reason == .invalid_geometry) self.abort_detail else defaultDetail(reason), 0);
         self.record(self.current_item, issues);
     }
 

@@ -1273,9 +1273,12 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                             if (declared) |value| precision.declared = value * data.unit_scale;
                         }
                         if (legacy_measured) {
-                            // Faceted admission requires declared units; ordinary
+                            // Faceted admission requires usable units; ordinary
                             // extrusion keeps its established legacy unit fallback.
-                            if (ordinary_faceted) _ = data.strict_unit_scale orelse break :instance_check error.IncompleteGeometry;
+                            if (ordinary_faceted and data.strict_unit_scale == null) {
+                                failure_detail.* = .invalid_attribute;
+                                break :instance_check error.IncompleteGeometry;
+                            }
                             if (ordinary_faceted or measured_holed or measured_sweep)
                                 precision.minimum_altitude = renderMinimumAltitude(chunk[offset..], index_slice, data.vertex_stride, data.geometry_vertex_offsets.items[g]);
                         }
@@ -1287,7 +1290,10 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                         if (!legacy_measured) {
                             if (data.geometry_precision.items[g].error_bound != .source) break :instance_check error.IncompleteGeometry;
                             const error_bound = data.geometry_precision.items[g].error_bound.source;
-                            const declared_scale = (if (ordinary_faceted) data.assigned_unit_scale else data.strict_unit_scale) orelse break :instance_check error.IncompleteGeometry;
+                            const declared_scale = data.strict_unit_scale orelse {
+                                failure_detail.* = .invalid_attribute;
+                                break :instance_check error.IncompleteGeometry;
+                            };
                             if (declared_scale != data.unit_scale) break :instance_check error.IncompleteGeometry;
                             const source_precision = ordinary_precision orelse break :instance_check error.IncompleteGeometry;
                             const declared = render_rounding.multiply(.{ .low = source_precision, .high = source_precision }, .{ .low = data.unit_scale, .high = data.unit_scale }).low;
@@ -2224,7 +2230,6 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
 
             // File-level facts; preserve optional failure at each consumer below.
             const strict_unit_scale = units.resolveLengthStrict(geom_file);
-            const assigned_unit_scale = units.resolveAssignedLength(geom_file);
             var frame_rebased = coordinate_to_origin;
             var rendered_bounds: [6]f64 = .{ std.math.inf(f64), std.math.inf(f64), std.math.inf(f64), -std.math.inf(f64), -std.math.inf(f64), -std.math.inf(f64) };
             var marker_cursor: usize = 0;
@@ -2404,7 +2409,6 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 .bounds_reference = bounds_reference,
                 .origin_offset = origin_offset,
                 .strict_unit_scale = strict_unit_scale,
-                .assigned_unit_scale = assigned_unit_scale,
                 .coordinate_to_origin = coordinate_to_origin,
                 .geometry_bounds = geometry_bounds,
                 .exclude_failed_products = exclude_failed_products,
