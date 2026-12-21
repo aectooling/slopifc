@@ -19,13 +19,50 @@ pub const Options = struct {
     }
 };
 
-pub const Error = error{ MalformedGeometry, GeometryTooLarge };
+pub const Error = error{ MalformedGeometry, GeometryTooLarge, OutOfMemory };
+
+/// Chord counts shared by the sections of one loft, in sampling order. Every
+/// section samples its n-th curve with the largest count any of them needs.
+pub const Plan = struct {
+    alloc: std.mem.Allocator,
+    counts: std.ArrayListUnmanaged(usize) = .empty,
+    next: usize = 0,
+    /// Chords and authored lines of one section, checked before each curve is
+    /// sampled. A section has at least as many points.
+    spent: usize = 0,
+    limit: usize,
+
+    pub fn restart(self: *Plan) void {
+        self.next = 0;
+        self.spent = 0;
+    }
+
+    pub fn exceeded(self: *const Plan) bool {
+        return self.spent > self.limit;
+    }
+
+    fn spend(self: *Plan, lines: usize) error{GeometryTooLarge}!void {
+        self.spent +|= lines;
+        if (self.exceeded()) return error.GeometryTooLarge;
+    }
+
+    fn take(self: *Plan, needed: usize) error{ OutOfMemory, GeometryTooLarge }!usize {
+        if (self.next == self.counts.items.len) try self.counts.append(self.alloc, needed);
+        const count = &self.counts.items[self.next];
+        self.next += 1;
+        count.* = @max(count.*, needed);
+        try self.spend(count.*);
+        return count.*;
+    }
+};
 
 /// Local model-coordinate error, adjusted conservatively for composed mappings.
 pub const Resolved = struct {
     chord_error: ?f64,
     max_angle: f64,
     max_segments: u32,
+    /// Borrowed while the sections of a loft are sampled together.
+    plan: ?*Plan = null,
 
     pub fn init(file: *const IfcFile, options: Options) error{ InvalidOptions, GeometryTooLarge }!Resolved {
         try options.validate();
@@ -59,6 +96,11 @@ pub const Resolved = struct {
         return self.withStretch(try stretchBound(matrix));
     }
 
+    /// Counts authored lines towards the limit of a loft's section.
+    pub fn spendLines(self: Resolved, points: usize) error{GeometryTooLarge}!void {
+        if (self.plan) |plan| try plan.spend(points -| 1);
+    }
+
     pub fn segments(self: Resolved, radius: f64, span: f64, minimum: u32) Error!usize {
         const tolerance = self.chord_error orelse return error.MalformedGeometry;
         if (!std.math.isFinite(radius) or radius <= 0 or !std.math.isFinite(span) or span <= 0)
@@ -71,7 +113,8 @@ pub const Resolved = struct {
         const needed = @max(@ceil(span / step), @as(f64, @floatFromInt(minimum)));
         if (!std.math.isFinite(needed) or needed > @as(f64, @floatFromInt(self.max_segments)))
             return error.GeometryTooLarge;
-        return @intFromFloat(needed);
+        const count: usize = @intFromFloat(needed);
+        return if (self.plan) |plan| plan.take(count) else count;
     }
 };
 

@@ -359,8 +359,10 @@ two-dimensional (`invalid_point`). Indexed segments must be a list of
 `IfcLineIndex` and `IfcArcIndex` values, each starting at the index where the one
 before it ended (`invalid_index`). Both name the curve that holds the error. Each boundary must close, and its composite segments must meet,
 within the declared precision or 1e-7 model units, whichever is smaller
-(`invalid_composite_closure`, boundary ID). Direct extrusions and OBJ/STEP keep
-closing such a gap with a straight line.
+(`invalid_composite_closure`, boundary ID). A derived profile must meet these
+rules in every profile that it comes from. Direct extrusions and OBJ/STEP keep
+closing a gap with a straight line. They report a gap of 1e-7 or more in a
+voided profile, as `invalid_index` where segments skip an edge.
 
 Storing an extrusion as f32 moves each vertex on its own. Unless both caps
 remain an exact translation along an axis, the stored solid is proved before it
@@ -381,7 +383,7 @@ places it, and refuses a failure as `render_precision`.
 | `invalid_geometry` | `disconnected_directrix` | model | Consecutive swept-disk rail segments do not join, or an internal transition is discontinuous. | Repair the gap or transition; no bridging edge is invented. |
 | `invalid_geometry` | `invalid_composite_closure` | model | The final composite transition declares closure but the bounded rail endpoints differ. Best effort retains the explicit rail as partial. Also a profile or half-space boundary that does not return to its first point. | Correct the final transition to DISCONTINUOUS for an open bar. Close the named boundary. |
 | `invalid_geometry` | `bend_radius` | model | A circular directrix bend radius is at or below the disk radius. | Increase the bend radius or correct the section radius. |
-| `invalid_geometry` | `invalid_index` | model | A swept-disk indexed rail refers outside its point list or has malformed indices. Also a boundary of a mapped voided profile whose segments do not continue one another. | Repair the named segment indices. |
+| `invalid_geometry` | `invalid_index` | model | A swept-disk indexed rail refers outside its point list or has malformed indices. Also a boundary of a voided profile whose segments do not continue one another. | Repair the named segment indices. |
 | `invalid_geometry` | `invalid_point` | model | A swept-disk rail point is non-finite, not 3D, or cannot define the requested circle. Also a boundary of a mapped voided profile whose points or arcs are not 2D. | Repair the point/arc definition. |
 | `invalid_geometry` | `cycle` | model | A swept-disk directrix recursively references itself. | Remove the cyclic reference. |
 | `invalid_geometry` | `invalid_direction` | model | A rail/placement direction is unusable, reverses at a join, or contradicts declared tangent continuity. | Repair the direction or transition. |

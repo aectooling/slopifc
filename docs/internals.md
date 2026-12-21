@@ -42,10 +42,13 @@ Things that work today, and things that don't, listed by feature area.
   on supported alignments. Repeated placements reuse the resolved transform
   during preparation. A new preparation starts with an empty cache.
 - **Horizontal sectioned solids**. `IfcSectionedSolidHorizontal` supports
-  straight lines and selected composite and gradient curves. Adjacent
-  sections must have a single ring with matching vertex counts. Rectangular,
-  arbitrary closed and derived profiles are supported. Explicit section
-  axes, section offsets and holes are outside this subset.
+  straight lines and selected composite and gradient curves. All
+  sections must have the same number of voids and matching corners and arcs.
+  Voids continue by position, not by their order in the file; sections with
+  two equally good pairings are refused, as are loops that would meet between
+  two sections. `wall_check.zig` refuses twisted sections and tapers whose flat
+  side triangles would run into another wall.
+  Explicit section axes and section offsets are outside this subset.
 - **Swept area solids**. `IfcFixedReferenceSweptAreaSolid` and
   `IfcSurfaceCurveSweptAreaSolid` share one loft. The directrix may be a
   polyline, indexed curve, conic, B-spline, trimmed line or conic, or a
@@ -118,9 +121,17 @@ Things that work today, and things that don't, listed by feature area.
   preparation can build the shared end surface directly. Other polygonal
   half-spaces use closed-solid evaluation or split the mesh at the plane
   and subtract the swept boundary on the cut side. Composite boundaries
-  accept trimmed lines and conic arcs. On clipped I-sections, the curve
-  quality controls the sampling of web fillets. Unsupported flange slopes
-  can yield an approximate section with an `unsupported_profile` diagnostic.
+  accept trimmed lines and conic arcs.
+  Every sweep reads its profile through `mapping.zig`; derived profiles
+  transform the loops of their parent, and voids stay open in extrusions,
+  revolutions, tapers and sectioned solids. The mapper reports a profile that
+  is not an area, anywhere in a chain of derived profiles, and a boundary of a
+  voided profile that does not close, whichever route draws it. The sections
+  of one loft share their chord counts, so curved sections can change size.
+  `profile_sections.zig` outlines I-, L- and T-sections and rounded
+  rectangles, and the curve quality controls the sampling of their arcs.
+  I-section flange slopes and radii that do not fit yield a sharp-cornered
+  section with an `unsupported_profile` diagnostic.
   Unsupported or invalid Boolean operations report failure rather than restoring
   an uncut operand. Best-effort diagnostics retain other supported items and
   identify incomplete products. Clipped meshes can contain touching closed

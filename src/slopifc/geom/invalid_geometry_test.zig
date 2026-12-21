@@ -280,6 +280,35 @@ test "an arc of a mapped void boundary lies in the profile plane" {
     try expectRenderRejected(comptime voidedSlab(.{ .curve = circular("IFCAXIS2PLACEMENT3D(#61,$,$)") }), .{ .detail = .invalid_point, .sub_id = 64 });
 }
 
+test "a whole conic can bound a mapped void in the profile plane" {
+    const centre = "#60=IFCCARTESIANPOINT((100.,100.));\n#61=IFCCARTESIANPOINT((100.,100.,8.));\n#24=IFCCIRCLE(#62,50.);\n#62=";
+    try expectAccepted(comptime voidedSlab(.{ .curve = centre ++ "IFCAXIS2PLACEMENT2D(#60,$);" }), 0.0052146e9, 1e-3);
+    try expectRenderRejected(comptime voidedSlab(.{ .curve = centre ++ "IFCAXIS2PLACEMENT2D(#61,$);" }), .{ .detail = .invalid_point, .sub_id = 24 });
+    try expectRenderRejected(comptime voidedSlab(.{ .curve = centre ++ "IFCAXIS2PLACEMENT3D(#61,$,$);" }), .{ .detail = .invalid_point, .sub_id = 24 });
+}
+
+/// The profile of `voidedSlab`, declared as `kind` and scaled by two.
+fn doubled(comptime kind: []const u8) []const u8 {
+    return "IFCDERIVEDPROFILEDEF(.AREA.,$,#70,#71,$);\n#70=IFCARBITRARYPROFILEDEFWITHVOIDS(" ++ kind ++
+        ",$,#22,(#24));\n#72=IFCCARTESIANPOINT((0.,0.));\n#71=IFCCARTESIANTRANSFORMATIONOPERATOR2D($,$,#72,2.)";
+}
+
+test "a mapped derived profile answers for the profile that it comes from" {
+    const profile = comptime doubled(".AREA.");
+    try expectAccepted(comptime voidedSlab(.{ .profile = profile }), 0.02e9, 1e-5);
+    try expectRenderRejected(comptime voidedSlab(.{ .profile = doubled(".CURVE.") }), .{ .detail = .invalid_attribute, .sub_id = 70 });
+    try expectRenderRejected(comptime voidedSlab(.{ .profile = profile, .depth = "-100." }), .{ .detail = .invalid_dimension, .sub_id = 40 });
+    try expectRenderRejected(comptime voidedSlab(.{ .profile = profile, .hole = "(50.,50.),(150.,50.),(150.,150.),(50.,150.)" }), .{ .detail = .invalid_composite_closure, .sub_id = 24 });
+    try expectRenderRejected(comptime voidedSlab(.{ .profile = profile, .hole = "(50.,50.,1.),(150.,50.),(150.,150.),(50.,150.),(50.,50.)" }), .{ .detail = .invalid_point, .sub_id = 24 });
+    try expectRenderRejected(comptime voidedSlab(.{ .profile = profile, .curve = "#24=IFCINDEXEDPOLYCURVE(#23,(IFCLINEINDEX((1,2)),IFCLINEINDEX((3,4,1))),.F.);" }), .{ .detail = .invalid_index, .sub_id = 24 });
+    // The gap of 0.00000009 mm doubles with the profile, past the precision.
+    const near = comptime voidedSlab(.{ .profile = profile, .hole = "(50.,50.),(150.,50.),(150.,150.),(50.,150.),(50.00000009,50.)" });
+    try expectAccepted(near, 0.02e9, 1e-5);
+    const precise = try std.mem.replaceOwned(u8, a, near, "'Model',3,0.01,", "'Model',3,1.E-7,");
+    defer a.free(precise);
+    try expectRenderRejected(precise, .{ .detail = .invalid_composite_closure, .sub_id = 24 });
+}
+
 test "indexed segments of a mapped void boundary continue one another" {
     inline for (.{
         "IFCLINEINDEX((1,2,3)),IFCLINEINDEX((3,4,1))",

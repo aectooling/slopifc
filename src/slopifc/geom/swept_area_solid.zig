@@ -441,10 +441,7 @@ const Section = struct {
     caps: []const [3]u32,
 
     fn read(file: *const File, a: A, profile: Entity, quality: ?Quality) !Section {
-        const derived = profile.isType("IFCDERIVEDPROFILEDEF");
-        const base = if (derived) file.refAt(profile, 2) orelse return invalid else profile;
-        const transform = if (derived) mapping.derivedProfileTransform(file, base, profile) orelse return unsupported else mapping.Mat4.identity();
-        const rings = try mapping.taperedProfileRings(file, a, base, quality);
+        const rings = try mapping.profileRings(file, a, profile, quality, null);
         var points: std.ArrayListUnmanaged(P) = .empty;
         const ends = try a.alloc(usize, rings.len);
         var reach: f64 = 0;
@@ -453,11 +450,9 @@ const Section = struct {
         if (count > max_section) return error.GeometryTooLarge;
         for (rings, ends, 0..) |ring, *end, i| {
             if (ring.len < 3) return invalid;
-            for (ring) |*p| {
-                const q = transform.transformPoint(.{ p[0], p[1], 0 });
-                if (!std.math.isFinite(q[0] + q[1])) return invalid;
-                p.* = .{ q[0], q[1] };
-                reach = @max(reach, vec.length2(p.*));
+            for (ring) |p| {
+                if (!std.math.isFinite(p[0] + p[1])) return invalid;
+                reach = @max(reach, vec.length2(p));
             }
             _ = pure_mesh.requireSimpleLoop(ring) catch |err| return failure(err);
             var area: f64 = 0;
@@ -793,6 +788,9 @@ const test_solids = @import("../testing/step_fixture.zig").document("IFC4", &.{
     "#33=IFCCARTESIANPOINT((0.03,-0.02));",
     "#34=IFCCARTESIANTRANSFORMATIONOPERATOR2D($,$,#33,$);",
     "#35=IFCDERIVEDPROFILEDEF(.AREA.,$,#30,#34,$);",
+    // A section with a computed outline, and #35 moved once more.
+    "#36=IFCLSHAPEPROFILEDEF(.AREA.,$,$,0.1,0.2,0.02,$,$,$);",
+    "#37=IFCDERIVEDPROFILEDEF(.AREA.,$,#35,#34,$);",
     // Directrices: circle, quarter circle, corner, closed rectangle.
     "#50=IFCCARTESIANPOINT((0.,0.));",
     "#51=IFCAXIS2PLACEMENT2D(#50,$);",
@@ -856,6 +854,8 @@ const test_solids = @import("../testing/step_fixture.zig").document("IFC4", &.{
     "#119=IFCFIXEDREFERENCESWEPTAREASOLID(#30,#13,#78,0.5,1.,#11);",
     "#120=IFCFIXEDREFERENCESWEPTAREASOLID(#30,#13,#59,$,$,#17);",
     "#121=IFCFIXEDREFERENCESWEPTAREASOLID(#30,#13,#55,IFCPARAMETERVALUE(0.),IFCPARAMETERVALUE(1.),#11);",
+    "#122=IFCFIXEDREFERENCESWEPTAREASOLID(#36,#13,#59,$,$,#11);",
+    "#123=IFCFIXEDREFERENCESWEPTAREASOLID(#37,#13,#59,$,$,#11);",
     // Surface normal.
     "#130=IFCSURFACECURVESWEPTAREASOLID(#30,#13," ++ quarter ++ "#80);",
     "#131=IFCSURFACECURVESWEPTAREASOLID(#30,#13," ++ quarter ++ "#81);",
@@ -981,6 +981,8 @@ test "swept areas follow every directrix, trim and reference with a closed secti
         .{ 118, area * (2 + pi), .{ 0, -0.05, -0.1 }, .{ 3.05, 2.05, 0.1 } },
         .{ 119, area * 1, .{ -0.05, 1, -0.1 }, .{ 0.05, 2, 0.1 } },
         .{ 120, area * 3, .{ 2 - 0.15 / half, -3, -0.15 / half }, .{ 2 + 0.15 / half, 0, 0.15 / half } },
+        .{ 122, 0.0056 * 3, .{ 1.95, -3, -0.1 }, .{ 2.05, 0, 0.1 } },
+        .{ 123, area * 3, .{ 1.99, -3, -0.04 }, .{ 2.09, 0, 0.16 } },
         .{ 130, area * pi, .{ 0, 0, -0.1 }, .{ 2.05, 2.05, 0.1 } },
         .{ 131, area * pi, .{ 0, 0, -0.05 }, .{ 2.1, 2.1, 0.05 } },
         .{ 132, area * pi, .{ 0, 0, -0.05 }, .{ 2.1, 2.1, 0.05 } },

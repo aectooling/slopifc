@@ -53,11 +53,36 @@ fn domainOf(w: *const Witness) Sweep {
 
 /// Eligibility only: capture still binds every original row and closure.
 pub fn straightClosedProfile(file: *const IfcFile, solid: Entity) bool {
-    if (!solid.isType("IFCEXTRUDEDAREASOLID")) return false;
     const profile = file.refAt(solid, 0) orelse return false;
-    if (!profile.isType("IFCARBITRARYCLOSEDPROFILEDEF") or
-        !std.ascii.eqlIgnoreCase(profile.enumAt(0) orelse return false, ".AREA.")) return false;
-    return curveCount(file, file.refAt(profile, 2) orelse return false) != null;
+    return profile.isType("IFCARBITRARYCLOSEDPROFILEDEF") and straightRings(file, solid) != null;
+}
+
+/// Whether a witness can represent this extrusion: only authored points can be
+/// bound to their source, and only along a model axis. This says nothing about
+/// validity, which `mapping.voidedExtrusionDefect` judges.
+pub fn straightSweep(file: *const IfcFile, solid: Entity) bool {
+    const rings = straightRings(file, solid) orelse return false;
+    for (rings.curves[0..rings.count]) |curve| if (!ringCloses(file, curve)) return false;
+    return itemFrame(file, solid) != null and normalSweep(file, solid) != null;
+}
+
+fn ringCloses(file: *const IfcFile, curve: Entity) bool {
+    const n = curveCount(file, curve) orelse return false;
+    const first = rawPoint(file, curve, 0, null) orelse return false;
+    const last = rawPoint(file, curve, n - 1, null) orelse return false;
+    return frame.sameScalar(first[0], last[0]) and frame.sameScalar(first[1], last[1]);
+}
+
+fn itemFrame(file: *const IfcFile, solid: Entity) ?frame.Frame {
+    const position = solid.valueAt(1) orelse return null;
+    if (position == .omitted) return frame.Frame.identity();
+    return frame.placement(file, file.byId(position.asRef() orelse return null) orelse return null);
+}
+
+/// Raw profile coordinates are XY; authentic products require a normal sweep.
+fn normalSweep(file: *const IfcFile, solid: Entity) ?frame.Sweep {
+    const sweep = frame.sweep(file, solid) orelse return null;
+    return if (sweep.nominal[0] == 0 and sweep.nominal[1] == 0) sweep else null;
 }
 
 /// Same mapper/storage for early and final source recapture. Empty inner loops
@@ -144,12 +169,6 @@ fn straightRings(file: *const IfcFile, solid: Entity) ?Rings {
     return rings;
 }
 
-/// Eligibility only, like `straightClosedProfile`. Parametric and sampled
-/// profiles, or larger rings, have no authored points to bind.
-pub fn straightProfile(file: *const IfcFile, solid: Entity) bool {
-    return straightRings(file, solid) != null;
-}
-
 /// outer is the certified frame before the solid's own placement. mapped must
 /// be the original mapper result, including every raw ring in original order.
 /// All final source points and later possible output points use the same units.
@@ -160,12 +179,9 @@ pub fn captureVoided(a: std.mem.Allocator, file: *const IfcFile, solid: Entity, 
     const lens = rings.lens;
     const n = rings.points;
     if (mapped.inner_loops.len != nr - 1) return null;
-    const position = solid.valueAt(1) orelse return null;
-    const item = if (position == .omitted) frame.Frame.identity() else frame.placement(file, file.byId(position.asRef() orelse return null) orelse return null) orelse return null;
+    const item = itemFrame(file, solid) orelse return null;
     const full = frame.Frame.compose(outer, item) orelse return null;
-    const sweep = frame.sweep(file, solid) orelse return null;
-    // Raw profile coordinates are XY; authentic products require a normal sweep.
-    if (sweep.nominal[0] != 0 or sweep.nominal[1] != 0) return null;
+    const sweep = normalSweep(file, solid) orelse return null;
     const expected_model_sweep = item.nominal.transformVec(sweep.nominal);
     const actual_model_sweep = vec.scale(vec.normalize(mapped.dir) orelse return null, mapped.depth);
     if (!std.mem.eql(f64, &expected_model_sweep, &actual_model_sweep)) return null;
@@ -191,9 +207,7 @@ pub fn captureVoided(a: std.mem.Allocator, file: *const IfcFile, solid: Entity, 
     defer if (!committed) witness.deinit(a);
     var offset: usize = 0;
     for (curves[0..nr], 0..) |curve, ri| {
-        const first = rawPoint(file, curve, 0, null) orelse return null;
-        const closing = rawPoint(file, curve, lens[ri], null) orelse return null;
-        for (first, closing) |f, c| if (!frame.sameScalar(f, c)) return null;
+        if (!ringCloses(file, curve)) return null;
         const ring = if (ri == 0) mapped.outer_loop else mapped.inner_loops[ri - 1];
         if (ring.len != lens[ri]) return null;
         // Keep the original first/closing checks above. Only the following

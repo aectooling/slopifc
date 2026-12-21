@@ -500,7 +500,8 @@ fn tessellateExtrudeWithHolesPolicy(
 ///
 /// Angular subdivision uses a 0.5-radian ceiling and
 /// tightens for large radii to respect its 0.1 linear deflection. Full turns
-/// close the seam; partial turns receive triangulated start/end caps.
+/// close the seam; partial turns receive triangulated start/end caps. Inner
+/// loops bound voids and may wind either way.
 pub fn tessellateRevolution(
     allocator: std.mem.Allocator,
     scratch: std.mem.Allocator,
@@ -511,13 +512,14 @@ pub fn tessellateRevolution(
     linear_deflection: f64,
     angular_deflection: f64,
 ) !Mesh {
-    return tessellateRevolutionWithQuality(allocator, scratch, base_loop, axis_point, axis_direction, angle, linear_deflection, angular_deflection, null);
+    return tessellateRevolutionWithQuality(allocator, scratch, base_loop, &.{}, axis_point, axis_direction, angle, linear_deflection, angular_deflection, null);
 }
 
 pub fn tessellateRevolutionWithQuality(
     allocator: std.mem.Allocator,
     scratch: std.mem.Allocator,
     base_loop: []const Point3,
+    inner_loops: []const []const Point3,
     axis_point: Point3,
     axis_direction: Vec3,
     angle: f64,
@@ -528,9 +530,36 @@ pub fn tessellateRevolutionWithQuality(
     if (base_loop.len < 3 or !std.math.isFinite(angle) or @abs(angle) <= epsilon)
         return error.InvalidRevolution;
     const axis = vec.normalize(axis_direction) orelse return error.InvalidRevolution;
-    const loop = try cleanLoop(scratch, base_loop);
-    defer scratch.free(loop);
-    if (loop.len < 3) return error.InvalidRevolution;
+    const outer = try cleanLoop(scratch, base_loop);
+    defer scratch.free(outer);
+    if (outer.len < 3) return error.InvalidRevolution;
+    const profile_normal = vec.normalize(vec.newellNormal(outer)) orelse return error.InvalidRevolution;
+
+    // All loops in one list. Inner ones run opposite to the outer one, so the
+    // same side winding faces out of the solid everywhere.
+    var points: std.ArrayListUnmanaged(Point3) = .empty;
+    defer points.deinit(scratch);
+    try points.appendSlice(scratch, outer);
+    const lengths = try scratch.alloc(usize, 1 + inner_loops.len);
+    defer scratch.free(lengths);
+    lengths[0] = outer.len;
+    for (inner_loops, lengths[1..]) |input, *length| {
+        const inner = try cleanLoop(scratch, input);
+        defer scratch.free(inner);
+        if (inner.len < 3) return error.InvalidRevolution;
+        if (vec.dot(vec.newellNormal(inner), profile_normal) > 0) std.mem.reverse(Point3, inner);
+        try points.appendSlice(scratch, inner);
+        length.* = inner.len;
+    }
+    const loop = points.items;
+    const following = try scratch.alloc(usize, loop.len);
+    defer scratch.free(following);
+    var loop_start: usize = 0;
+    for (lengths) |length| {
+        for (following[loop_start..][0..length], loop_start + 1..) |*next, i| next.* = i;
+        following[loop_start + length - 1] = loop_start;
+        loop_start += length;
+    }
 
     var max_radius: f64 = 0;
     var radial_basis: ?Vec3 = null;
@@ -544,7 +573,6 @@ pub fn tessellateRevolutionWithQuality(
         }
     }
     const radial_x = radial_basis orelse return error.InvalidRevolution;
-    const profile_normal = vec.normalize(vec.newellNormal(loop)) orelse return error.InvalidRevolution;
     if (!isPlanar(loop, profile_normal, 1e-6)) return error.InvalidRevolution;
 
     const abs_angle = @abs(angle);
@@ -563,20 +591,33 @@ pub fn tessellateRevolutionWithQuality(
     const point_count = std.math.mul(usize, rings, loop.len) catch return error.MeshTooLarge;
     // Two side triangles per segment/profile edge, plus at most two caps.
     const side_count = std.math.mul(usize, std.math.mul(usize, segments, loop.len) catch return error.MeshTooLarge, 2) catch return error.MeshTooLarge;
-    const cap_count = if (full_turn) 0 else std.math.mul(usize, loop.len - 2, 2) catch return error.MeshTooLarge;
+    const cap_count = if (full_turn) 0 else std.math.mul(usize, loop.len + 2 * inner_loops.len - 2, 2) catch return error.MeshTooLarge;
     try Mesh.checkCounts(point_count, std.math.add(usize, side_count, cap_count) catch return error.MeshTooLarge);
     if (point_count > std.math.maxInt(usize) / @sizeOf(u32)) return error.MeshTooLarge;
 
     // Signed area in radius/axis coordinates sets side-face winding.
-    const profile_2d = try scratch.alloc(Point2, loop.len);
+    const profile_2d = try scratch.alloc(Point2, outer.len);
     defer scratch.free(profile_2d);
-    for (loop, 0..) |p, i| {
+    for (outer, 0..) |p, i| {
         const rel = vec.sub(p, axis_point);
         profile_2d[i] = .{ vec.dot(rel, radial_x), vec.dot(rel, axis) };
     }
     const profile_area = signedArea(profile_2d);
     if (@abs(profile_area) <= epsilon) return error.InvalidRevolution;
     const reverse_sides = profile_area * angle > 0;
+
+    // Even a full turn, which has no caps, needs voids inside the profile.
+    const cap_tris: [][3]u32 = if (inner_loops.len != 0) voided: {
+        const inner = try scratch.alloc([]Point3, inner_loops.len);
+        defer scratch.free(inner);
+        var offset = outer.len;
+        for (inner, lengths[1..]) |*ring, length| {
+            ring.* = loop[offset..][0..length];
+            offset += length;
+        }
+        break :voided try triangulateWithHoles(scratch, outer, inner, profile_normal, null);
+    } else if (full_turn) &.{} else try triangulateLoop(scratch, outer, profile_normal);
+    defer scratch.free(cap_tris);
 
     var builder: MeshBuilder = .{ .allocator = allocator };
     errdefer builder.deinit();
@@ -609,7 +650,7 @@ pub fn tessellateRevolutionWithQuality(
     for (0..segments) |segment| {
         const next_ring = if (full_turn) (segment + 1) % rings else segment + 1;
         for (0..loop.len) |i| {
-            const j = (i + 1) % loop.len;
+            const j = following[i];
             const a = indices[segment * loop.len + i];
             const b = indices[segment * loop.len + j];
             const c = indices[next_ring * loop.len + j];
@@ -625,8 +666,6 @@ pub fn tessellateRevolutionWithQuality(
     }
 
     if (!full_turn) {
-        const cap_tris = try triangulateLoop(scratch, loop, profile_normal);
-        defer scratch.free(cap_tris);
         for (cap_tris) |tri| {
             const s0 = indices[tri[0]];
             const s1 = indices[tri[1]];
@@ -2178,7 +2217,109 @@ fn triangulateWithHolesPolicy(
     else
         try bridge_holes.build(epsilon, allocator, points, outer.len, hole_lens);
     defer allocator.free(ring);
-    return earClipRingPolicy(reference, allocator, points, ring, &work_left, null, diverged);
+    const tris = try earClipRingPolicy(reference, allocator, points, ring, &work_left, null, diverged);
+    errdefer allocator.free(tris);
+    if (!reference) try relaxDiagonals(allocator, points, tris);
+    return tris;
+}
+
+/// Swap diagonals towards a Delaunay triangulation. Ears between a curved
+/// outline and its void are otherwise needles too thin for f32 storage.
+/// Edge `3 * i + k` runs from corner k of triangle i to the next corner.
+fn relaxDiagonals(allocator: std.mem.Allocator, points: []const Point2, tris: [][3]u32) !void {
+    if (tris.len < 2) return;
+    const none = std.math.maxInt(u32);
+    const count = std.math.mul(usize, 3, tris.len) catch return error.MeshTooLarge;
+    if (count >= none) return error.MeshTooLarge;
+    // The same edge seen from the triangle on its other side.
+    const twins = try allocator.alloc(u32, count);
+    defer allocator.free(twins);
+    @memset(twins, none);
+    // Edges to look at, each at most once at a time.
+    var pending: std.ArrayListUnmanaged(u32) = try .initCapacity(allocator, count);
+    defer pending.deinit(allocator);
+    const queued = try allocator.alloc(bool, count);
+    defer allocator.free(queued);
+    @memset(queued, false);
+    {
+        const Side = struct { ends: u64, edge: u32 };
+        const sides = try allocator.alloc(Side, count);
+        defer allocator.free(sides);
+        for (sides, 0..) |*side, e| {
+            const a = tris[e / 3][e % 3];
+            const b = tris[e / 3][(e + 1) % 3];
+            side.* = .{ .ends = @as(u64, @min(a, b)) << 32 | @max(a, b), .edge = @intCast(e) };
+        }
+        std.mem.sortUnstable(Side, sides, {}, struct {
+            fn before(_: void, p: Side, q: Side) bool {
+                return p.ends < q.ends;
+            }
+        }.before);
+        var start: usize = 0;
+        while (start < count) {
+            var end = start + 1;
+            while (end < count and sides[end].ends == sides[start].ends) end += 1;
+            const same = sides[start..end];
+            start = end;
+            if (same.len != 2) continue;
+            const e = same[0].edge;
+            const f = same[1].edge;
+            // Neighbours run along their common edge in opposite directions.
+            if (tris[e / 3][e % 3] == tris[f / 3][f % 3]) continue;
+            twins[e] = f;
+            twins[f] = e;
+            pending.appendAssumeCapacity(e);
+            queued[e] = true;
+        }
+    }
+    // Each swap improves the triangulation, so the work ends on its own; the
+    // bound only stops cocircular points from cycling through rounding.
+    var swaps_left = tris.len *| tris.len;
+    while (pending.pop()) |e| {
+        queued[e] = false;
+        const f = twins[e];
+        if (f == none) continue;
+        const i = e / 3;
+        const j = f / 3;
+        const a = tris[i][e % 3];
+        const b = tris[i][(e + 1) % 3];
+        const c = tris[i][(e + 2) % 3];
+        const d = tris[j][(f + 2) % 3];
+        if (!insideCircle(points[a], points[b], points[c], points[d]) or
+            orient(points[a], points[d], points[c]) <= epsilon or orient(points[d], points[b], points[c]) <= epsilon) continue;
+        if (swaps_left == 0) return;
+        swaps_left -= 1;
+        const bc = twins[3 * i + (e + 1) % 3];
+        const ca = twins[3 * i + (e + 2) % 3];
+        const ad = twins[3 * j + (f + 1) % 3];
+        const db = twins[3 * j + (f + 2) % 3];
+        tris[i] = .{ a, d, c };
+        tris[j] = .{ d, b, c };
+        twins[3 * i + 1] = 3 * j + 2;
+        twins[3 * j + 2] = 3 * i + 1;
+        // The four edges around the swapped one have a new neighbour.
+        for ([_]u32{ 3 * i, 3 * i + 2, 3 * j, 3 * j + 1 }, [_]u32{ ad, ca, db, bc }) |edge, twin| {
+            twins[edge] = twin;
+            if (twin == none) continue;
+            twins[twin] = edge;
+            if (queued[edge]) continue;
+            queued[edge] = true;
+            pending.appendAssumeCapacity(edge);
+        }
+    }
+}
+
+/// Whether d lies clearly inside the circle through counter-clockwise a, b, c.
+fn insideCircle(a: Point2, b: Point2, c: Point2, d: Point2) bool {
+    var m: [3][3]f64 = undefined;
+    var size: f64 = 0;
+    for ([_]Point2{ a, b, c }, &m) |p, *row| {
+        const x = p[0] - d[0];
+        const y = p[1] - d[1];
+        row.* = .{ x, y, x * x + y * y };
+        size = @max(size, row[2]);
+    }
+    return vec.dot(m[0], vec.cross(m[1], m[2])) > 1e-9 * size * size;
 }
 
 fn triangulateRenderedLoop(allocator: std.mem.Allocator, loop: []const Point3, normal: Vec3, sweep: Vec3) ![][3]u32 {
@@ -2494,6 +2635,86 @@ test "full and partial revolutions produce finite closed meshes" {
     defer half.deinit();
     try expectClosed(half);
     try expectPositiveVolume(half);
+}
+
+test "revolutions subtract voids of either winding and refuse ones outside the profile" {
+    const allocator = std.testing.allocator;
+    const outer = [_]Point3{ .{ 1, 0, 0 }, .{ 4, 0, 0 }, .{ 4, 0, 3 }, .{ 1, 0, 3 } };
+    var hole = [_]Point3{ .{ 2, 0, 1 }, .{ 3, 0, 1 }, .{ 3, 0, 2 }, .{ 2, 0, 2 } };
+    for ([_]f64{ 2 * std.math.pi, -2 * std.math.pi, 1, -1 }) |angle| for (0..2) |_| {
+        std.mem.reverse(Point3, &hole);
+        var mesh = try tessellateRevolutionWithQuality(allocator, allocator, &outer, &.{&hole}, .{ 0, 0, 0 }, .{ 0, 0, 1 }, angle, 0.1, 0.5, null);
+        defer mesh.deinit();
+        try expectClosed(mesh);
+        // Wedges between consecutive sections: area times centroid radius.
+        const caps: u32 = if (@abs(angle) > 6) 0 else 2 * 8;
+        const segments = (mesh.nt - caps) / 16;
+        const step = @abs(angle) / @as(f64, @floatFromInt(segments));
+        try expectVolume(mesh, 8 * 2.5 * @as(f64, @floatFromInt(segments)) * @sin(step));
+    };
+    for (&hole) |*p| p[0] += 1.5;
+    for ([_]f64{ 2 * std.math.pi, 1 }) |angle|
+        try std.testing.expectError(error.InvalidPolygon, tessellateRevolutionWithQuality(allocator, allocator, &outer, &.{&hole}, .{ 0, 0, 0 }, .{ 0, 0, 1 }, angle, 0.1, 0.5, null));
+}
+
+test "caps around a void have no needles" {
+    const allocator = std.testing.allocator;
+    var rings: [2][63]Point3 = undefined;
+    for (&rings, [_]f64{ 1, 0.75 }) |*ring, radius| for (ring, 0..) |*p, i| {
+        const t = 2 * std.math.pi * @as(f64, @floatFromInt(i)) / 63;
+        p.* = .{ radius * @cos(t), radius * @sin(t), 0 };
+    };
+    const points = rings[0] ++ rings[1];
+    const tris = try triangulateWithHoles(allocator, &rings[0], &.{&rings[1]}, .{ 0, 0, 1 }, null);
+    defer allocator.free(tris);
+    try std.testing.expectEqual(126, tris.len);
+    var area: f64 = 0;
+    for (tris) |t| {
+        const edges = [_]Vec3{ vec.sub(points[t[1]], points[t[0]]), vec.sub(points[t[2]], points[t[1]]), vec.sub(points[t[0]], points[t[2]]) };
+        const double = vec.cross(edges[0], edges[1])[2];
+        area += double / 2;
+        for (edges) |e| try std.testing.expect(double / vec.length(e) > 0.05);
+    }
+    try std.testing.expectApproxEqAbs(63.0 / 2.0 * @sin(2 * std.math.pi / 63.0) * 0.4375, area, 1e-12);
+}
+
+test "relaxed diagonals leave no edge worth swapping around many voids" {
+    const allocator = std.testing.allocator;
+    var outer: [200]Point3 = undefined;
+    for (&outer, 0..) |*p, i| {
+        const t = 2 * std.math.pi * @as(f64, @floatFromInt(i)) / outer.len;
+        p.* = .{ 10 * @cos(t), 9 * @sin(t), 0 };
+    }
+    var circles: [9][40]Point3 = undefined;
+    var holes: [9][]Point3 = undefined;
+    for (&circles, &holes, 0..) |*circle, *hole, n| {
+        for (circle, 0..) |*p, i| {
+            const t = -2 * std.math.pi * @as(f64, @floatFromInt(i)) / circle.len;
+            p.* = .{ 3.7 * (@as(f64, @floatFromInt(n % 3)) - 1) + @cos(t), 3.3 * (@as(f64, @floatFromInt(n / 3)) - 1) + 0.9 * @sin(t), 0 };
+        }
+        hole.* = circle;
+    }
+    const tris = try triangulateWithHoles(allocator, &outer, &holes, .{ 0, 0, 1 }, null);
+    defer allocator.free(tris);
+    try std.testing.expectEqual(outer.len + 9 * 40 + 2 * 9 - 2, tris.len);
+    var points: [outer.len + 9 * 40]Point2 = undefined;
+    for (points[0..outer.len], outer) |*q, p| q.* = p[0..2].*;
+    for (points[outer.len..], 0..) |*q, i| q.* = circles[i / 40][i % 40][0..2].*;
+    var area: f64 = 0;
+    var shared: usize = 0;
+    for (tris) |t| {
+        area += orient(points[t[0]], points[t[1]], points[t[2]]) / 2;
+        for (tris) |o| for (0..3) |k| for (0..3) |l| {
+            const a, const b, const c = .{ t[k], t[(k + 1) % 3], t[(k + 2) % 3] };
+            if (a != o[(l + 1) % 3] or b != o[l]) continue;
+            shared += 1;
+            const d = o[(l + 2) % 3];
+            const convex = orient(points[a], points[d], points[c]) > epsilon and orient(points[d], points[b], points[c]) > epsilon;
+            try std.testing.expect(!convex or !insideCircle(points[a], points[b], points[c], points[d]));
+        };
+    }
+    try std.testing.expectEqual(3 * tris.len - points.len, shared);
+    try std.testing.expectApproxEqAbs(90 * 100 * @sin(2 * std.math.pi / 200.0) - 9 * 0.9 * 20 * @sin(2 * std.math.pi / 40.0), area, 1e-9);
 }
 
 test "clipMeshByPlane on an off-center angled plane stays closed and shrinks volume" {
