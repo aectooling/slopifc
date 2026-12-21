@@ -7,6 +7,7 @@ import {
   DepthFormat,
   DepthTexture,
   DoubleSide,
+  FloatType,
   LinearFilter,
   MeshNormalMaterial,
   NearestFilter,
@@ -15,7 +16,6 @@ import {
   OrthographicCamera,
   Plane,
   UnsignedByteType,
-  UnsignedIntType,
   Vector2,
   WebGLRenderTarget,
   type Camera,
@@ -75,21 +75,22 @@ const DisplayCompositeShader = {
 
     float edgeSignal(
       vec2 sampleUv,
-      float centerRawDepth,
+      float centerBackground,
       float centerViewDepth,
       vec3 centerNormal
     ) {
-      float sampleRawDepth = texture2D(tDepth, sampleUv).x;
-      float centerBackground = step(0.999999, centerRawDepth);
-      float sampleBackground = step(0.999999, sampleRawDepth);
+      vec4 sampleNormalTex = texture2D(tNormal, sampleUv);
+      float sampleBackground = step(sampleNormalTex.a, 0.5);
       float silhouette = abs(centerBackground - sampleBackground);
 
+      float sampleRawDepth = texture2D(tDepth, sampleUv).x;
       float sampleViewDepth = viewDepth(sampleRawDepth);
       float relativeDepth = abs(sampleViewDepth - centerViewDepth)
         / max(min(sampleViewDepth, centerViewDepth), 0.01);
-      float depthEdge = smoothstep(0.006, 0.022, relativeDepth);
+      float depthEdge = smoothstep(0.008, 0.025, relativeDepth)
+        * (1.0 - centerBackground) * (1.0 - sampleBackground);
 
-      vec3 sampleNormal = normalize(texture2D(tNormal, sampleUv).xyz * 2.0 - 1.0);
+      vec3 sampleNormal = normalize(sampleNormalTex.xyz * 2.0 - 1.0);
       float normalDelta = 1.0 - clamp(dot(centerNormal, sampleNormal), -1.0, 1.0);
       float normalEdge = smoothstep(0.08, 0.24, normalDelta)
         * (1.0 - centerBackground) * (1.0 - sampleBackground);
@@ -99,19 +100,21 @@ const DisplayCompositeShader = {
 
     void main() {
       vec4 base = texture2D(tDiffuse, vUv);
+      vec4 centerNormalTex = texture2D(tNormal, vUv);
+      float centerBackground = step(centerNormalTex.a, 0.5);
       float centerRawDepth = texture2D(tDepth, vUv).x;
       float centerViewDepth = viewDepth(centerRawDepth);
-      vec3 centerNormal = normalize(texture2D(tNormal, vUv).xyz * 2.0 - 1.0);
+      vec3 centerNormal = normalize(centerNormalTex.xyz * 2.0 - 1.0);
       vec2 texel = 1.0 / resolution;
 
-      float tl = edgeSignal(clamp(vUv + vec2(-texel.x,  texel.y), 0.0, 1.0), centerRawDepth, centerViewDepth, centerNormal);
-      float tc = edgeSignal(clamp(vUv + vec2(       0.0,  texel.y), 0.0, 1.0), centerRawDepth, centerViewDepth, centerNormal);
-      float tr = edgeSignal(clamp(vUv + vec2( texel.x,  texel.y), 0.0, 1.0), centerRawDepth, centerViewDepth, centerNormal);
-      float ml = edgeSignal(clamp(vUv + vec2(-texel.x,        0.0), 0.0, 1.0), centerRawDepth, centerViewDepth, centerNormal);
-      float mr = edgeSignal(clamp(vUv + vec2( texel.x,        0.0), 0.0, 1.0), centerRawDepth, centerViewDepth, centerNormal);
-      float bl = edgeSignal(clamp(vUv + vec2(-texel.x, -texel.y), 0.0, 1.0), centerRawDepth, centerViewDepth, centerNormal);
-      float bc = edgeSignal(clamp(vUv + vec2(       0.0, -texel.y), 0.0, 1.0), centerRawDepth, centerViewDepth, centerNormal);
-      float br = edgeSignal(clamp(vUv + vec2( texel.x, -texel.y), 0.0, 1.0), centerRawDepth, centerViewDepth, centerNormal);
+      float tl = edgeSignal(clamp(vUv + vec2(-texel.x,  texel.y), 0.0, 1.0), centerBackground, centerViewDepth, centerNormal);
+      float tc = edgeSignal(clamp(vUv + vec2(       0.0,  texel.y), 0.0, 1.0), centerBackground, centerViewDepth, centerNormal);
+      float tr = edgeSignal(clamp(vUv + vec2( texel.x,  texel.y), 0.0, 1.0), centerBackground, centerViewDepth, centerNormal);
+      float ml = edgeSignal(clamp(vUv + vec2(-texel.x,        0.0), 0.0, 1.0), centerBackground, centerViewDepth, centerNormal);
+      float mr = edgeSignal(clamp(vUv + vec2( texel.x,        0.0), 0.0, 1.0), centerBackground, centerViewDepth, centerNormal);
+      float bl = edgeSignal(clamp(vUv + vec2(-texel.x, -texel.y), 0.0, 1.0), centerBackground, centerViewDepth, centerNormal);
+      float bc = edgeSignal(clamp(vUv + vec2(       0.0, -texel.y), 0.0, 1.0), centerBackground, centerViewDepth, centerNormal);
+      float br = edgeSignal(clamp(vUv + vec2( texel.x, -texel.y), 0.0, 1.0), centerBackground, centerViewDepth, centerNormal);
 
       float gx = -tl - 2.0 * ml - bl + tr + 2.0 * mr + br;
       float gy =  tl + 2.0 * tc + tr - bl - 2.0 * bc - br;
@@ -132,7 +135,9 @@ type EffectResources = {
 }
 
 function createNormalTarget(width: number, height: number): WebGLRenderTarget {
-  const depthTexture = new DepthTexture(width, height, UnsignedIntType)
+  // 32-bit float depth (WebGL2 DEPTH_COMPONENT32F) prevents depth-quantization
+  // contour artifacts on large city-scale models.
+  const depthTexture = new DepthTexture(width, height, FloatType)
   depthTexture.format = DepthFormat
   depthTexture.name = 'viewer-effects-depth'
   const target = new WebGLRenderTarget(width, height, {
@@ -219,11 +224,18 @@ function isDrawObject(object: Object3D): boolean {
     || candidate.isSprite === true
 }
 
+function isInModelGroups(object: Object3D, roots: ReadonlySet<Object3D>): boolean {
+  for (let current: Object3D | null = object; current !== null; current = current.parent) {
+    if (roots.has(current)) return true
+  }
+  return false
+}
+
 function renderModelGBuffer(
   renderer: WebGLRenderer,
   scene: Scene,
   camera: Camera,
-  modelObjects: ReadonlySet<Object3D>,
+  modelRootGroups: ReadonlySet<Object3D>,
   resources: EffectResources,
 ) {
   const visibility: [Object3D, boolean][] = []
@@ -231,7 +243,7 @@ function renderModelGBuffer(
     if (!isDrawObject(object)) return
     visibility.push([object, object.visible])
     const material = (object as Mesh).material
-    if (!modelObjects.has(object) || (!Array.isArray(material) && material?.visible === false)) object.visible = false
+    if (!isInModelGroups(object, modelRootGroups) || (!Array.isArray(material) && material?.visible === false)) object.visible = false
   })
 
   const previousTarget = renderer.getRenderTarget()
@@ -241,7 +253,8 @@ function renderModelGBuffer(
   const previousClearAlpha = renderer.getClearAlpha()
 
   renderer.setRenderTarget(resources.normalTarget)
-  renderer.setClearColor(NORMAL_CLEAR_COLOR, 1)
+  // Alpha 0 marks background pixels reliably at any far-plane distance.
+  renderer.setClearColor(NORMAL_CLEAR_COLOR, 0)
   renderer.autoClear = false
   renderer.clear(true, true, true)
   scene.overrideMaterial = resources.normalMaterial
@@ -276,11 +289,7 @@ export default function DisplayEffects({
   const resourcesRef = useRef<EffectResources | null>(null)
   const effectStateRef = useRef({ width, height, clippingPlanes })
   effectStateRef.current = { width, height, clippingPlanes }
-  const modelObjects = useMemo(() => {
-    const objects = new Set<Object3D>()
-    for (const group of modelGroups) group.traverse((object) => objects.add(object))
-    return objects
-  }, [modelGroups])
+  const modelRootGroups = useMemo(() => new Set(modelGroups), [modelGroups])
 
   useLayoutEffect(() => {
     const current = effectStateRef.current
@@ -323,7 +332,7 @@ export default function DisplayEffects({
     const resources = resourcesRef.current
     if (resources === null) return
     resources.compositePass.uniforms.edgeOpacity.value = edgeOpacity
-    renderModelGBuffer(renderer, scene, camera, modelObjects, resources)
+    renderModelGBuffer(renderer, scene, camera, modelRootGroups, resources)
     resources.compositePass.uniforms.cameraNear.value = camera.near
     resources.compositePass.uniforms.cameraFar.value = camera.far
     resources.composer.render(delta)

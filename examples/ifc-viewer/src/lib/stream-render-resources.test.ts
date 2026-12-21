@@ -1,4 +1,4 @@
-import { Color, Matrix4 } from 'three'
+import { Box3, Color, Matrix4, PerspectiveCamera, Plane, SRGBColorSpace, Vector3 } from 'three'
 import { describe, expect, it } from 'vitest'
 import type { IfcRenderData } from '@aectooling/slopifc-wasm'
 import {
@@ -7,6 +7,7 @@ import {
   MAX_BATCHED_VERTICES_16BIT,
   rootTransformFromRenderData,
 } from './batched-mesh-groups'
+import { applyCameraClipping, cameraClippingBounds } from './camera-clipping'
 import { StreamedRenderBuilder } from './stream-render-resources'
 
 function makeBoxRenderData(options: {
@@ -195,13 +196,14 @@ describe('StreamedRenderBuilder and color-batched Uint16 BatchedMesh', () => {
       // Picking, visibility, diagram colors, and selection work on color-batched groups.
       const opaqueGroup = resources.groups.find(g => g.kind === 'batched' && g.colorBatched)
       expect(opaqueGroup).toBeDefined()
+      const expectedBrick = new Color().setRGB(0.8, 0.2, 0.1, SRGBColorSpace)
       if (opaqueGroup?.kind === 'batched') {
         expect(opaqueGroup.mesh.geometry.index?.array).toBeInstanceOf(Uint16Array)
         const c = new Color()
         opaqueGroup.mesh.getColorAt(0, c)
-        expect(c.r).toBeCloseTo(0.8)
-        expect(c.g).toBeCloseTo(0.2)
-        expect(c.b).toBeCloseTo(0.1)
+        expect(c.r).toBeCloseTo(expectedBrick.r)
+        expect(c.g).toBeCloseTo(expectedBrick.g)
+        expect(c.b).toBeCloseTo(expectedBrick.b)
 
         // Selection marks green channel negative; clearing restores authored RGB.
         resources.setAppearance(new Map(), new Set(), new Set(), false, new Set([10]))
@@ -209,9 +211,9 @@ describe('StreamedRenderBuilder and color-batched Uint16 BatchedMesh', () => {
         expect(c.g).toBe(-1)
         resources.setAppearance(new Map(), new Set(), new Set(), false, new Set())
         opaqueGroup.mesh.getColorAt(0, c)
-        expect(c.r).toBeCloseTo(0.8)
-        expect(c.g).toBeCloseTo(0.2)
-        expect(c.b).toBeCloseTo(0.1)
+        expect(c.r).toBeCloseTo(expectedBrick.r)
+        expect(c.g).toBeCloseTo(expectedBrick.g)
+        expect(c.b).toBeCloseTo(expectedBrick.b)
       }
 
       // Visibility toggling succeeds without throwing.
@@ -270,5 +272,66 @@ describe('StreamedRenderBuilder and color-batched Uint16 BatchedMesh', () => {
     } finally {
       resources.dispose()
     }
+  })
+
+  it('supports live progressive attachToNewResources, appendStreamedBatch, and finalizeStream', () => {
+    const batchA = makeBoxRenderData({
+      origin: [100, 200, 0],
+      items: [
+        { expressID: 10n, tx: 1, ty: 2, tz: 3, rgba: [0.8, 0.2, 0.1, 1], materialName: 'Brick' },
+      ],
+    })
+    const batchB = makeBoxRenderData({
+      origin: [500, 600, 10],
+      items: [
+        { expressID: 20n, tx: 2, ty: 3, tz: 4, rgba: [0.1, 0.5, 0.9, 0.5], materialName: 'Glass' },
+      ],
+    })
+
+    const builder = new StreamedRenderBuilder()
+    builder.addBatch(batchA)
+    const root = rootTransformFromRenderData(builder.liveRenderDataView())
+    const resources = builder.attachToNewResources(root)
+    let notifications = 0
+    const unsub = resources.subscribeStream(() => { notifications++ })
+    try {
+      // Enable clipping before batch 2 arrives; batch 2's new material must inherit it.
+      const plane = new Plane(new Vector3(0, -1, 0), 50)
+      resources.setClipping(true, [plane])
+      expect(resources.groups).toHaveLength(1)
+
+      const delta = builder.addBatch(batchB)
+      resources.appendStreamedBatch(delta, builder.liveRenderDataView())
+      expect(notifications).toBe(1)
+      expect(resources.groups).toHaveLength(2)
+      expect(resources.worldMatrices.length).toBe(2 * 16)
+      // Batch 2's mesh has its RTC matrixWorld updated immediately and inherits clipping.
+      const secondGroup = resources.groups[1]!
+      expect(secondGroup.material.clippingPlanes).toEqual([plane])
+      expect(secondGroup.mesh.matrixWorld.elements[12]).not.toBe(0)
+
+      const finalData = builder.buildRenderData()
+      resources.finalizeStream(finalData)
+      expect(notifications).toBe(2)
+      expect(resources.shadowsEnabled).toBe(true)
+    } finally {
+      unsub()
+      builder.dispose()
+      resources.dispose()
+    }
+  })
+
+  it('bounds perspective near/far depth ratio on city-scale scenes', () => {
+    const camera = new PerspectiveCamera(42, 16 / 9, 0.1, 1000)
+    // Camera hovering 200 m above a 15 km x 24 km city center (inside bounding box).
+    camera.position.set(0, 200, 0)
+    camera.lookAt(0, 0, -500)
+    camera.updateMatrixWorld(true)
+    const cityBounds = cameraClippingBounds(new Box3(new Vector3(-7500, 0, -12000), new Vector3(7500, 500, 12000)))
+    applyCameraClipping(camera, cityBounds)
+    expect(camera.far).toBeGreaterThan(10_000)
+    // Depth ratio must stay <= 10,000 so 24-bit/32-bit depth buffers never z-fight at street level.
+    expect(camera.far / camera.near).toBeLessThanOrEqual(10_000.01)
+    expect(camera.near).toBeGreaterThanOrEqual(1)
   })
 })

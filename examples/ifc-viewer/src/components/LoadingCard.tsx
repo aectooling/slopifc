@@ -69,6 +69,11 @@ export default function LoadingCard({
   const phase = PHASE[loading.phase]
   const progressPercent = Math.round(Math.min(Math.max(loading.progress, 0), 1) * 100)
   const elapsed = elapsedLabel(Math.max(0, now - loading.startedAt))
+  const statusLabel = loading.streaming
+    ? loading.phase === 'preparing' && loading.instanceCount !== undefined
+      ? `Streaming · ${formatNumber(loading.instanceCount)} meshes`
+      : 'Indexing metadata…'
+    : phase.label
 
   return (
     <div className={`status-block loading${centred ? ' centred' : ''}`} title={`${loading.name} · ${phaseDetail(loading)}`}>
@@ -85,7 +90,7 @@ export default function LoadingCard({
       <span className="msg" role="status">
         <LoaderCircle className="animate-spin" size={12} aria-hidden="true" />
         <span className="ell">{loading.name}</span>
-        <span className="mute">{phase.label}{queued > 0 ? ` · ${queued} queued` : ''}</span>
+        <span className="mute">{statusLabel}{queued > 0 ? ` · ${queued} queued` : ''}</span>
       </span>
       <span className="act mute" aria-label={`${phase.step}, ${elapsed}`}>{phase.step.replace('Step ', '').replace(' of ', '/')} · {elapsed}</span>
     </div>

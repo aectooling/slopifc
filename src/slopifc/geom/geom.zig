@@ -4613,7 +4613,7 @@ fn walkElementGroupedCore(
             const mesh = &mapped.?;
             errdefer mesh.deinit();
             const scale = @import("../units.zig").resolveLengthStrict(file) orelse 0;
-            if (measured) |bound| if (vec.length(bound) * scale > @import("render_tolerance.zig").displacement_metres / 2) {
+            if (measured) |bound| if (vec.length(bound) * scale > @import("render_tolerance.zig").displacement_metres / 8) {
                 const corner = taxonomy_mod.Point3{ mesh.verts[0], mesh.verts[1], mesh.verts[2] };
                 var at = if (preserve_map_transform) item_transform.transformPoint(corner) else corner;
                 if (defer_map_translation) at = vec.add(at, .{ item_transform.m[3], item_transform.m[7], item_transform.m[11] });

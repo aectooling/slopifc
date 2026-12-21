@@ -19,7 +19,7 @@ export default function ViewportPanel({ onOpenFile, onNewIfc }: { onOpenFile: ()
   } = useViewerStore(useShallow((state) => ({
     models: state.models,
     activeModelId: state.activeModelId,
-    loading: state.loading,
+    loading: state.loading !== null,
     clipping: clipShown(state),
     cropBounds: state.cropBounds,
     walking: state.tool === 'walk',

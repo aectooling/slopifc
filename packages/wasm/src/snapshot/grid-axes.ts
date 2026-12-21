@@ -390,33 +390,56 @@ export function extractProductStructureSnapshots(
     }
   } else {
     const entities = model.getEntities()
+    // Memoize container-to-storey and type-object lookups so 250k+ products
+    // sharing 1k storeys do not repeat entity/WASM walks on every subject.
+    const storeyIdByContainerIndex = new Map<number, number | null>()
+    const typeInfoByTypeIndex = new Map<number, {
+      typeEntity: string
+      predefinedType: string | null
+      typeName: string | null
+    } | null>()
+    const resolveContainerStoreyID = (containerIndex: number): number | null => {
+      const cached = storeyIdByContainerIndex.get(containerIndex)
+      if (cached !== undefined) return cached
+      const storey = containingStorey(entities.at(containerIndex), ancestorFor)
+      const id = storey === undefined ? null : toSafeNumber(storey.getExpressID(), 'level express ID')
+      storeyIdByContainerIndex.set(containerIndex, id)
+      return id
+    }
+    const resolveTypeInfo = (typeIndex: number) => {
+      const cached = typeInfoByTypeIndex.get(typeIndex)
+      if (cached !== undefined) return cached
+      const relatedType = entities.at(typeIndex)
+      const info = relatedType === undefined
+        ? null
+        : {
+            typeEntity: relatedType.getTypeName().toUpperCase(),
+            predefinedType: optionalText(relatedType, 'PredefinedType') ?? null,
+            typeName: relatedType.getString('Name')?.trim() || null,
+          }
+      typeInfoByTypeIndex.set(typeIndex, info)
+      return info
+    }
     for (const subjectIndex of semanticIndex.subjectEntityIndices) {
       const subject = entities.at(subjectIndex)
       const edges = semanticIndex.edgesForEntityIndex(subjectIndex)
       if (subject === undefined || edges === undefined) continue
+      const subjectID = subject.getExpressID()
       edges.forEachTargetOfKind('spatial-container', (containerIndex) => {
-        const storey = containingStorey(entities.at(containerIndex), ancestorFor)
-        if (storey !== undefined) {
-          levelByProduct.set(
-            subject.getExpressID(),
-            toSafeNumber(storey.getExpressID(), 'level express ID'),
-          )
+        const storeyID = resolveContainerStoreyID(containerIndex)
+        if (storeyID !== null) {
+          levelByProduct.set(subjectID, storeyID)
         }
       })
       edges.forEachTargetOfKind('type-assignment', (typeIndex) => {
-        const relatedType = entities.at(typeIndex)
-        if (relatedType === undefined) return
-        typeByProduct.set(subject.getExpressID(), {
-          typeEntity: relatedType.getTypeName().toUpperCase(),
-          predefinedType: optionalText(relatedType, 'PredefinedType') ?? null,
-          typeName: relatedType.getString('Name')?.trim() || null,
-        })
+        const info = resolveTypeInfo(typeIndex)
+        if (info !== null) typeByProduct.set(subjectID, info)
       })
-      if (!levelByProduct.has(subject.getExpressID())) {
+      if (!levelByProduct.has(subjectID)) {
         const storey = containingStorey(subject, ancestorFor)
         if (storey !== undefined) {
           levelByProduct.set(
-            subject.getExpressID(),
+            subjectID,
             toSafeNumber(storey.getExpressID(), 'level express ID'),
           )
         }

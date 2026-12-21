@@ -110,6 +110,8 @@ export type IfcGridAxis = {
 
 export type LoadedIfc = {
   name: string
+  /** True while geometry batches are still streaming into the live 3D scene. */
+  streaming?: boolean
   /** IFC4 session bootstrapped in the browser. */
   authored?: boolean
   sceneRenderData?: IfcRenderData
@@ -185,6 +187,8 @@ export type IfcLoadPhase = 'fetching' | PrepareSnapshotPhase | 'scene'
 export type IfcLoadProgress = {
   performance?: import('./lib/load-performance').LoadPerformanceReport
   phase: IfcLoadPhase
+  /** True once batch 1 is mounted in the viewport and remaining batches stream live. */
+  streaming?: boolean
   /** Approximate position of this phase in the complete viewer pipeline. */
   progress: number
   schema?: string

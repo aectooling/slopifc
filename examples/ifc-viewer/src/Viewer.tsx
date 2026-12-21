@@ -32,6 +32,7 @@ import {
   Plane,
   Quaternion,
   Raycaster,
+  Sphere,
   Spherical,
   Vector2,
   Vector3,
@@ -349,6 +350,12 @@ const ModelMeshes = memo(function ModelMeshes({
     renderResources.setToonShading(displayModeUsesToon(displayMode))
     invalidate()
   }, [displayMode, invalidate, renderResources])
+  useEffect(() => {
+    if (renderResources.disposed) return
+    return renderResources.subscribeStream(() => {
+      if (!renderResources.disposed) invalidate()
+    })
+  }, [invalidate, renderResources])
 
   return <primitive object={renderResources.group} dispose={null} />
 })
@@ -783,7 +790,7 @@ function WorkspacePicker({
     const ownedGeometries: BufferGeometry[] = []
     const matrix = new Matrix4()
     for (const entry of models) {
-      if (!entry.visible || entry.sceneUnavailable || entry.model.renderResources.disposed) continue
+      if (!entry.visible || entry.sceneUnavailable || entry.model.streaming || entry.model.renderResources.disposed) continue
       resources.push(entry.model.renderResources)
       for (const group of entry.model.renderResources.groups) {
         owners.set(group.mesh, { modelId: entry.id, resources: entry.model.renderResources })
@@ -807,6 +814,14 @@ function WorkspacePicker({
     }
     return { owners, pickers, ownedGeometries, resources }
   }, [geometryMode, models, showOpenings, verticalOffsets])
+
+  const hoverRaycastingEnabled = useMemo(() => (
+    models.reduce((sum, entry) => (
+      entry.visible && !entry.model.streaming ? sum + entry.model.stats.triangleCount : sum
+    ), 0) <= 500_000 && models.reduce((sum, entry) => (
+      entry.visible && !entry.model.streaming ? sum + entry.model.instances.length : sum
+    ), 0) <= 20_000
+  ), [models])
 
   useEffect(() => () => {
     for (const geometry of pickerData.ownedGeometries) geometry.dispose()
@@ -938,7 +953,7 @@ function WorkspacePicker({
     const clearHover = () => { cancelAnimationFrame(hoverFrame); setHovered(null) }
     const handlePointerMove = (event: PointerEvent) => {
       cancelAnimationFrame(hoverFrame)
-      if (!event.buttons && event.pointerType !== 'touch' && authoringStore.getState().tool === 'select'
+      if (hoverRaycastingEnabled && !event.buttons && event.pointerType !== 'touch' && authoringStore.getState().tool === 'select'
         && viewerStore.getState().tool !== 'measure' && !overlayInteraction.current) {
         hoverFrame = requestAnimationFrame(() => {
           const hit = pick(event)
@@ -1072,7 +1087,7 @@ function WorkspacePicker({
       window.removeEventListener('blur', cancelSelection)
       cancelSelection()
     }
-  }, [camera, clipping, clippingPlanes, controlsRef, geometryMode, onFocus, onSelect, onSelectMany, onViewportClick, overlayInteraction, pickerData, renderer, showOpenings, verticalOffsets])
+  }, [camera, clipping, clippingPlanes, controlsRef, geometryMode, hoverRaycastingEnabled, onFocus, onSelect, onSelectMany, onViewportClick, overlayInteraction, pickerData, renderer, showOpenings, verticalOffsets])
 
   const hoveredModel = hovered && models.find(entry => entry.visible && entry.id === hovered.modelId)
   const hoveredInstances = useMemo(() => hovered && hoveredModel && !hoveredModel.selected.has(hovered.expressID)
@@ -1861,7 +1876,7 @@ function GridOverlay({
 }) {
   useViewerStore(() => model?.datumRevision ?? 0)
   const activeCrop = clipping ? cropBounds : null
-  const hasInstances = !!model?.instances.length
+  const hasInstances = !!model?.instances.length || !!model?.streaming
   const bounds = model?.bounds, grids = model?.grids, levels = model?.levels
   const axes = useMemo(() => {
     if (!bounds || !grids) return []
@@ -1899,14 +1914,20 @@ function GridOverlay({
   const levelDatums = useMemo(() => {
     if (!model || !levels) return []
     const footprint = datumFootprint(model, activeCrop)
-    return levels.flatMap((level) => {
+    const all = levels.flatMap((level) => {
       const elevation = level.elevation
       if (elevation == null || level.ifcElevation == null) return []
       const y = elevation + (levelOffsets.get(level.expressID) ?? 0) + 0.02
       if (activeCrop && !cropContainsElevation(activeCrop, y)) return []
       return [{ level, elevation: level.ifcElevation, points: datumFootprintPoints(footprint, y) }]
     })
-  }, [activeCrop, levelOffsets, levels, model])
+    // Cap unselected level planes on multi-building city models (e.g. 1,201 storeys)
+    // so enabling Levels never spawns 1,200+ draw calls or a solid black border wall.
+    const MAX_UNSELECTED_LEVEL_PLANES = 32
+    if (all.length <= MAX_UNSELECTED_LEVEL_PLANES) return all
+    const step = Math.ceil(all.length / MAX_UNSELECTED_LEVEL_PLANES)
+    return all.filter((item, index) => selectedLevels.has(item.level.expressID) || index % step === 0)
+  }, [activeCrop, levelOffsets, levels, model, selectedLevels])
   const drawing = useAuthoring(s => s.tool !== 'select')
   const labelCandidates = useMemo<DatumLabelCandidate[]>(() => drawing ? [] : [
     ...(showGridAxes ? axes.flatMap((axis) => (
@@ -2025,6 +2046,9 @@ function CameraRig({
   const size = useThree(state => state.size)
   const previousSize = useRef([size.width, size.height])
   const applyingPoseRef = useRef(false)
+  const userMovedCameraRef = useRef(false)
+  const lastAutoFitSphereRef = useRef<Sphere | null>(null)
+  const lastAutoFitAtRef = useRef(0)
   const issueRevealToken = useViewerStore(state => state.issueRevealToken)
   const resizeRefitUntil = useRef(0)
   useLayoutEffect(() => {
@@ -2034,7 +2058,10 @@ function CameraRig({
     const orbit = controlsRef.current
     const onControlStart = () => {
       resizeRefitUntil.current = 0
-      if (!applyingPoseRef.current) preserveRollRef.current = false
+      if (!applyingPoseRef.current) {
+        preserveRollRef.current = false
+        userMovedCameraRef.current = true
+      }
     }
     orbit?.addEventListener('start', onControlStart)
     return () => orbit?.removeEventListener('start', onControlStart)
@@ -2166,20 +2193,71 @@ function CameraRig({
     }
   }), [bounds, camera, controlsRef, frame, invalidate])
 
+  const liveStreamBoxRef = useRef<Box3 | null>(null)
   const pose = useViewerStore(state => state.cameraPose)
   const handledFitToken = useRef(0)
   useEffect(() => {
     // Installing another default camera also replaces Bounds and OrbitControls.
     // Fit only when fitToken advances.
     if (fitToken === handledFitToken.current) return
-    const box = sceneBoundsRef.current
+    const box = liveStreamBoxRef.current ?? sceneBoundsRef.current
     if (!box || box.isEmpty()) return
     // Wait until the orbit controls drive this camera, or the fit is lost.
     const orbit = controlsRef.current
     if (!orbit || controls !== orbit || orbit.object !== camera) return
     handledFitToken.current = fitToken
+    userMovedCameraRef.current = false
+    lastAutoFitSphereRef.current = box.getBoundingSphere(new Sphere())
+    lastAutoFitAtRef.current = performance.now()
     frame(box)
   }, [camera, controls, controlsRef, fitToken, frame])
+
+  const anyStreaming = models.some(entry => entry.visible && entry.model.streaming)
+  const wasStreamingRef = useRef(false)
+  useEffect(() => {
+    const streamingModels = models.filter(entry => entry.visible && entry.model.streaming)
+    if (streamingModels.length === 0) {
+      liveStreamBoxRef.current = null
+      if (wasStreamingRef.current && !userMovedCameraRef.current && sceneBounds && !sceneBounds.isEmpty()) {
+        const nextSphere = sceneBounds.getBoundingSphere(new Sphere())
+        const prev = lastAutoFitSphereRef.current
+        if (!prev
+          || Math.abs(nextSphere.radius - prev.radius) > prev.radius * 0.05
+          || nextSphere.center.distanceTo(prev.center) > Math.max(prev.radius * 0.05, 0.5)) {
+          lastAutoFitSphereRef.current = nextSphere
+          lastAutoFitAtRef.current = performance.now()
+          frame(sceneBounds)
+        }
+      }
+      wasStreamingRef.current = false
+      return
+    }
+    wasStreamingRef.current = true
+    const unsubscribes = streamingModels.map(entry => entry.model.renderResources.subscribeStream(() => {
+      const liveBox = new Box3()
+      for (const m of models) {
+        if (!m.visible) continue
+        liveBox.union(modelBoundsBoxWithOffsets(m.model, offsetsByModel.get(m.id) ?? NO_OFFSETS))
+      }
+      if (liveBox.isEmpty()) return
+      liveStreamBoxRef.current = liveBox
+      // Always refresh camera far/near bounds as new chunks arrive, even if the user orbited.
+      clipCache.current = null
+      if (userMovedCameraRef.current) return
+      const now = performance.now()
+      if (now - lastAutoFitAtRef.current < 400) return
+      const nextSphere = liveBox.getBoundingSphere(new Sphere())
+      const prev = lastAutoFitSphereRef.current
+      if (!prev
+        || nextSphere.radius > prev.radius * 1.15
+        || nextSphere.center.distanceTo(prev.center) > Math.max(prev.radius * 0.15, 0.5)) {
+        lastAutoFitSphereRef.current = nextSphere
+        lastAutoFitAtRef.current = now
+        frame(liveBox)
+      }
+    }))
+    return () => { for (const unsub of unsubscribes) unsub() }
+  }, [frame, models, offsetsByModel, sceneBounds, anyStreaming])
 
   useEffect(() => {
     const orbit = controlsRef.current
@@ -2230,9 +2308,10 @@ function CameraRig({
   useFrame(() => {
     const authoring = authoringStore.getState()
     const plane = authoring.tool !== 'select' ? authoring.plane?.layout.bounds : undefined
-    if (!clipCache.current || clipCache.current.scene !== clippingBox || clipCache.current.plane !== plane) {
-      const box = plane ? plane.clone().union(clippingBox ?? new Box3()) : clippingBox
-      clipCache.current = { scene: clippingBox, plane, bounds: box && cameraClippingBounds(box) }
+    const effectiveClipBox = clipping ? clippingBox : (liveStreamBoxRef.current ?? clippingBox)
+    if (!clipCache.current || clipCache.current.scene !== effectiveClipBox || clipCache.current.plane !== plane) {
+      const box = plane ? plane.clone().union(effectiveClipBox ?? new Box3()) : effectiveClipBox
+      clipCache.current = { scene: effectiveClipBox, plane, bounds: box && cameraClippingBounds(box) }
     }
     if (clipCache.current.bounds) applyCameraClipping(camera, clipCache.current.bounds)
     const pending = pendingFrame.current
@@ -2811,8 +2890,11 @@ function WalkModeController({
       if (keyboardForward.current.lengthSq() < 1e-8) keyboardForward.current.set(0, 0, -1)
       else keyboardForward.current.normalize()
       keyboardRight.current.crossVectors(keyboardForward.current, camera.up).normalize()
+      const maxSpeed = sceneBounds
+        ? Math.max(MAX_ORBIT_KEY_SPEED, sceneBounds.getSize(new Vector3()).length() * 0.15)
+        : MAX_ORBIT_KEY_SPEED
       const speed = Math.min(
-        MAX_ORBIT_KEY_SPEED,
+        maxSpeed,
         Math.max(WALK_SPEED, camera.position.distanceTo(controls.target) * 0.75),
       )
       const distance = speed * Math.min(frameDelta, 0.05)
@@ -3182,6 +3264,13 @@ function Viewer({
   // every visible space and obscure which IFCSPACE is actually selected.
   const postProcessing = comparing || (geometryMode === 'building' && displayModeUsesEffects(displayMode))
   const postProcessingActive = postProcessing && effectModelGroups.length > 0
+  const anyStreaming = models.some(entry => entry.visible && entry.model.streaming)
+  const anyShadows = !anyStreaming && visibleResources.some(resources => resources.shadowsEnabled)
+  const showGroundGrid = useMemo(() => {
+    if (!sceneBounds || sceneBounds.isEmpty()) return true
+    const size = sceneBounds.getSize(new Vector3())
+    return Math.hypot(size.x, size.z) <= 2_000
+  }, [sceneBounds])
   const groundElevation = useMemo(() => {
     const elevations = models
       .filter((entry) => entry.visible)
@@ -3246,18 +3335,18 @@ function Viewer({
       <directionalLight
         position={[8, 16, 10]}
         intensity={2.2}
-        castShadow
+        castShadow={anyShadows}
         shadow-mapSize={[2048, 2048]}
         shadow-bias={-0.00015}
         shadow-normalBias={0.035}
       />
-      {outlineBudgetArmed && displayMode === 'outline' && postProcessingActive && !comparing && <OutlineFrameBudget />}
+      {outlineBudgetArmed && !anyStreaming && displayMode === 'outline' && postProcessingActive && !comparing && <OutlineFrameBudget />}
       {postProcessingActive && <DisplayEffects
         edgeOpacity={comparing ? theme.compare.edgeOpacity : theme.edgeOpacity}
         modelGroups={effectModelGroups}
         clippingPlanes={effectClippingPlanes}
       />}
-      <OnDemandShadows
+      {anyShadows && <OnDemandShadows
         workspaceKey={shadowKey}
         model={model}
         hidden={hidden}
@@ -3265,7 +3354,7 @@ function Viewer({
         clipping={clipping}
         cropBounds={cropBounds}
         verticalOffsets={verticalOffsets}
-      />
+      />}
       <Bounds margin={1.25}>
         {models.map((entry) => entry.visible && <Model
           key={entry.id}
@@ -3349,7 +3438,7 @@ function Viewer({
           preserveRollRef={preserveRollRef}
         />
       </Bounds>
-      {!comparing && !focus && !idsLens && !issueLens && <Grid
+      {showGroundGrid && !comparing && !focus && !idsLens && !issueLens && <Grid
         position={[0, groundElevation - 0.01, 0]}
         args={[30, 30]}
         cellSize={1}

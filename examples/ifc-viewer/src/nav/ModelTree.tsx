@@ -463,7 +463,7 @@ export default function ModelTab() {
   const describe = (row: Row) => {
     if (row.type === 'more') return { name: '', figure: '', marker: null, swatch: undefined }
     const entry = row.entry
-    if (row.type === 'root') return { name: entry.model.name, figure: row.tree.ids.length.toLocaleString(), marker: null, swatch: undefined }
+    if (row.type === 'root') return { name: entry.model.name, figure: entry.model.streaming ? 'Streaming…' : row.tree.ids.length.toLocaleString(), marker: null, swatch: undefined }
     if (row.type === 'group') {
       const group = row.group
       const swatch = group.kind === 'class' ? classColors?.get(entry.id)?.get(group.category!) : group.kind === 'material' ? materialColors?.get(group.material ?? '') : undefined

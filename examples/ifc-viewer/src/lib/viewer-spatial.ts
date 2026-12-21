@@ -192,7 +192,7 @@ export function modelBoundsBoxWithOffsets(
   model: LoadedIfc,
   verticalOffsets: ReadonlyMap<number, number>,
 ): Box3 {
-  if (!model.instances.length) {
+  if (!model.instances.length && !model.streaming) {
     const { centerX, centerZ, sizeX, sizeZ } = datumFootprint(model, null)
     const { bottom, top } = gridDatumRange(model.bounds, 0, model.levels, false)
     return new Box3(new Vector3(centerX-sizeX/2, bottom, centerZ-sizeZ/2),
@@ -313,7 +313,7 @@ export function cropFootprint(bounds: CropBounds): DatumFootprint {
 
 export function datumFootprint(model: LoadedIfc, crop: CropBounds | null): DatumFootprint {
   if (crop) return cropFootprint(crop)
-  const empty = !model.instances.length
+  const empty = !model.instances.length && !model.streaming
   let minX = empty ? Infinity : model.bounds.minX
   let maxX = empty ? -Infinity : model.bounds.maxX
   let minZ = empty ? Infinity : model.bounds.minZ

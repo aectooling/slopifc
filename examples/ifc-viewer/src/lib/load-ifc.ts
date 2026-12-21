@@ -17,8 +17,8 @@ import {
   type PrepareSnapshotProgress,
 } from '@aectooling/slopifc-wasm'
 import { coverageSummary, GEOMETRY_DIAGNOSTIC_CAPACITY, geometryCoverage } from './geometry-coverage'
-import { createViewerRenderResources, rootTransformFromRenderData } from './batched-mesh-groups'
-import { StreamedRenderBuilder } from './stream-render-resources'
+import { createViewerRenderResources, rootTransformFromRenderData, rootTransformWithOffset, type ViewerRenderResources } from './batched-mesh-groups'
+import { disposeStreamedDelta, StreamedRenderBuilder } from './stream-render-resources'
 import { extractModelStructure } from './model-structure'
 import { SectionOutlineController } from './section-outline-controller'
 import { resolveInstanceLevels } from './viewer-spatial'
@@ -91,8 +91,49 @@ export const VIEWER_SNAPSHOT_OPTIONS = {
 
 /** Files at or above this size stream geometry batches directly into GPU meshes. */
 export const STREAMING_FILE_THRESHOLD_BYTES = 200 * 1024 * 1024
-const STREAM_BATCH_TARGET_BYTES = 16 * 1024 * 1024
+// 4 MiB batches give fast first paint (~150-250 ms), tighter per-batch origins
+// (fewer f32 precision losses), and smooth ~50 ms progressive streaming frames.
+const STREAM_BATCH_TARGET_BYTES = 4 * 1024 * 1024
 const STREAM_BATCH_OUTPUT_LIMIT_BYTES = 64 * 1024 * 1024
+
+function yieldFrame(): Promise<void> {
+  if (typeof requestAnimationFrame === 'function') {
+    return new Promise((resolve) => {
+      let settled = false
+      const done = () => {
+        if (settled) return
+        settled = true
+        resolve()
+      }
+      requestAnimationFrame(done)
+      // Fallback ensures background tabs keep streaming instead of stalling.
+      setTimeout(done, 32)
+    })
+  }
+  return Promise.resolve()
+}
+
+function createPlaceholderSnapshot(sourceByteLength: number): IfcOwnedSnapshot {
+  let disposed = false
+  return {
+    schema: '',
+    entityCount: 0,
+    sourceByteLength,
+    typeNames: new Map(),
+    semanticWarnings: undefined,
+    report: undefined,
+    get levels() { return disposed ? undefined : [] },
+    get grids() { return disposed ? undefined : [] },
+    get productStructure() { return disposed ? undefined : [] },
+    get elementData() { return undefined },
+    get renderData() { return undefined },
+    get metadata() { return undefined },
+    retainedByteLength: () => 0,
+    isDisposed: () => disposed,
+    dispose: () => { disposed = true },
+    [Symbol.dispose]: () => { disposed = true },
+  }
+}
 
 function isResourceLimitError(reason: unknown): boolean {
   if (!(reason instanceof Error)) return false
@@ -126,14 +167,97 @@ function attachStreamedReport(
   }
 }
 
-async function prepareStreamedFromSession(
-  session: IfcModelSession,
-  onProgress: ((progress: IfcLoadProgress) => void) | undefined,
-  reportSnapshotProgress: (progress: PrepareSnapshotProgress) => void,
-  signal: AbortSignal | undefined,
-): Promise<{ snapshot: IfcOwnedSnapshot; builder: StreamedRenderBuilder }> {
+type StreamedLoadResult = {
+  snapshot: IfcOwnedSnapshot
+  renderData: IfcRenderData
+  renderResources: ViewerRenderResources
+  sectionOutlines: SectionOutlineController
+  workspaceOffset: ViewerWorldOffset
+  root: Matrix4
+  disposeOwned: () => void
+  isDisposed: () => boolean
+  markDisposed: () => void
+  onStreamFinalized: (finalized: LoadedIfc) => void
+}
+
+async function runProgressiveStream(params: {
+  name: string
+  fileSize: number
+  started: number
+  slopifcVersion: string
+  receiptSource: Blob
+  session: IfcModelSession
+  measurement: LoadPerformance
+  requestedWorkspaceOffset: ViewerWorldOffset | undefined
+  onProgress: ((progress: IfcLoadProgress) => void) | undefined
+  reportSnapshotProgress: (progress: PrepareSnapshotProgress) => void
+  onStreamStart: ((model: LoadedIfc) => void) | undefined
+  signal: AbortSignal | undefined
+}): Promise<StreamedLoadResult> {
+  const {
+    name,
+    fileSize,
+    started,
+    slopifcVersion,
+    receiptSource,
+    session,
+    measurement,
+    requestedWorkspaceOffset,
+    onProgress,
+    reportSnapshotProgress,
+    onStreamStart,
+    signal,
+  } = params
+
+  const streamAbort = new AbortController()
+  const onParentAbort = () => streamAbort.abort()
+  signal?.addEventListener('abort', onParentAbort, { once: true })
+  const isAborted = () => Boolean(signal?.aborted || streamAbort.signal.aborted)
+
   const builder = new StreamedRenderBuilder()
+  let renderResources: ViewerRenderResources | undefined
+  let sectionOutlines: SectionOutlineController | undefined
+  let finalSnapshot: IfcOwnedSnapshot | undefined
+  let finalModel: LoadedIfc | undefined
+  let disposed = false
+
+  const disposeOwned = () => {
+    if (disposed) return
+    disposed = true
+    streamAbort.abort()
+    try {
+      measurement.dispose()
+    } finally {
+      try {
+        finalModel?.disposeScene?.()
+      } finally {
+        try {
+          sectionOutlines?.dispose()
+        } finally {
+          try {
+            renderResources?.dispose()
+          } finally {
+            try {
+              builder.dispose()
+            } finally {
+              try {
+                finalSnapshot?.dispose()
+              } finally {
+                session.dispose()
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   let report: GeometryReport | undefined
+  let workspaceOffset: ViewerWorldOffset | undefined
+  let root: Matrix4 | undefined
+  let partialModel: LoadedIfc | undefined
+  let lastPaintYield = performance.now()
+
   try {
     onProgress?.({ phase: 'preparing', progress: 0.14 })
     const iter = await session.iterGeometry({
@@ -147,30 +271,120 @@ async function prepareStreamedFromSession(
       outputLimitBytes: STREAM_BATCH_OUTPUT_LIMIT_BYTES,
     })
     const cancelIter = () => { void iter.cancel().catch(() => {}) }
-    signal?.addEventListener('abort', cancelIter, { once: true })
+    streamAbort.signal.addEventListener('abort', cancelIter, { once: true })
+
     try {
-      for await (const batch of iter) {
-        if (signal?.aborted) throw abortError()
-        builder.addBatch(batch)
-        // Smooth asymptotic progress curve during streaming batches (0.14 -> 0.84).
-        const fraction = 1 - Math.exp(-builder.streamedBatchCount / 25)
+      // Pipeline worker next() with main-thread GPU packing so worker WASM
+      // tessellation overlaps with BatchedMesh uploads and frame paints.
+      let pendingNext = iter.next()
+      while (true) {
+        const step = await pendingNext
+        if (step.done) break
+        if (isAborted()) throw abortError()
+        pendingNext = iter.next()
+
+        const delta = builder.addBatch(step.value)
+        if (isAborted() || renderResources?.disposed) {
+          disposeStreamedDelta(delta)
+          throw abortError()
+        }
+
+        if (renderResources === undefined && delta.instanceCount > 0) {
+          const liveRenderData = builder.liveRenderDataView()
+          const authoredRoot = rootTransformFromRenderData(liveRenderData)
+          const authoredBounds = boundsFromRenderData(liveRenderData, authoredRoot)
+          workspaceOffset = requestedWorkspaceOffset ?? [
+            -(authoredBounds.minX + authoredBounds.maxX) / 2,
+            -authoredBounds.minElevation,
+            -(authoredBounds.minZ + authoredBounds.maxZ) / 2,
+          ]
+          root = rootTransformWithOffset(liveRenderData, workspaceOffset)
+          renderResources = builder.attachToNewResources(root)
+          sectionOutlines = new SectionOutlineController(liveRenderData, root)
+
+          const mountedResources = renderResources
+          const afterRender = () => {
+            for (const { mesh } of mountedResources.groups) mesh.onAfterRender = () => {}
+            measurement.rendered()
+          }
+          for (const { mesh } of mountedResources.groups) mesh.onAfterRender = afterRender
+
+          if (onStreamStart !== undefined) {
+            partialModel = {
+              name,
+              streaming: true,
+              authored: false,
+              sceneRenderData: liveRenderData,
+              receiptSource,
+              performance: measurement,
+              session,
+              snapshot: createPlaceholderSnapshot(fileSize),
+              instances: [],
+              renderResources,
+              sectionOutlines,
+              categories: new Map(),
+              rooms: [],
+              levels: [],
+              grids: [],
+              stats: {
+                schema: 'Streaming…',
+                entityCount: 0,
+                meshCount: builder.instanceCount,
+                triangleCount: builder.triangleCount,
+                fileSize,
+                parseMs: performance.now() - started,
+                slopifcVersion,
+                retainedCpuBytes: 0,
+              },
+              bounds: boundsFromRenderData(liveRenderData, root),
+              workspaceOffset,
+              properties: () => Promise.reject(new Error('Properties are available once loading finishes.')),
+              dispose: disposeOwned,
+            }
+            onStreamStart(partialModel)
+            // Paint batch 1 immediately before packing batch 2!
+            await yieldFrame()
+            lastPaintYield = performance.now()
+            if (isAborted()) throw abortError()
+          }
+        } else if (renderResources !== undefined && delta.instanceCount > 0) {
+          const liveRenderData = builder.liveRenderDataView()
+          renderResources.appendStreamedBatch(delta, liveRenderData)
+          if (partialModel !== undefined && root !== undefined) {
+            partialModel.sceneRenderData = liveRenderData
+            partialModel.bounds = boundsFromRenderData(liveRenderData, root)
+            partialModel.stats.meshCount = builder.instanceCount
+            partialModel.stats.triangleCount = builder.triangleCount
+          }
+        }
+
+        const fraction = 1 - Math.exp(-builder.streamedBatchCount / 80)
         onProgress?.({
           phase: 'preparing',
-          progress: 0.14 + 0.70 * fraction,
+          streaming: partialModel !== undefined,
+          progress: 0.14 + 0.72 * fraction,
           geometryCount: builder.geometryCount,
           instanceCount: builder.instanceCount,
         })
+
+        // Yield periodically so the browser paints new batches and stays responsive to orbit/zoom.
+        if (partialModel !== undefined && performance.now() - lastPaintYield >= 28) {
+          await yieldFrame()
+          lastPaintYield = performance.now()
+          if (isAborted()) throw abortError()
+        }
       }
       report = iter.getReport()
     } finally {
-      signal?.removeEventListener('abort', cancelIter)
+      streamAbort.signal.removeEventListener('abort', cancelIter)
       await iter.close().catch(() => {})
     }
-    signal?.throwIfAborted()
+    if (isAborted()) throw abortError()
 
     onProgress?.({
       phase: 'structure',
-      progress: 0.88,
+      streaming: partialModel !== undefined,
+      progress: 0.90,
       geometryCount: builder.geometryCount,
       instanceCount: builder.instanceCount,
     })
@@ -186,16 +400,43 @@ async function prepareStreamedFromSession(
         attributes: [...VIEWER_SNAPSHOT_OPTIONS.metadata.attributes],
       },
       onProgress: (progress: PrepareSnapshotProgress) => {
-        if (signal?.aborted) throw abortError()
+        if (isAborted()) throw abortError()
         if (progress.phase === 'structure' || progress.phase === 'copying' || progress.phase === 'transferring') {
           reportSnapshotProgress(progress)
         }
       },
     })
-    return { snapshot: attachStreamedReport(metadataSnapshot, report), builder }
-  } catch (reason) {
+    if (isAborted()) {
+      metadataSnapshot.dispose()
+      throw abortError()
+    }
+
+    const snapshot = attachStreamedReport(metadataSnapshot, report)
+    finalSnapshot = snapshot
+    const finalRenderData = builder.buildRenderData()
+    if (finalRenderData.instances.count === 0 || renderResources === undefined || sectionOutlines === undefined || workspaceOffset === undefined || root === undefined) {
+      const coverage = geometryCoverage(snapshot.report)
+      throw new Error(`The IFC parsed successfully, but it contains no renderable geometry${coverage === undefined ? '' : ` (products: ${coverageSummary(coverage)})`}`)
+    }
+    renderResources.finalizeStream(finalRenderData)
     builder.dispose()
-    throw reason
+    return {
+      snapshot,
+      renderData: finalRenderData,
+      renderResources,
+      sectionOutlines,
+      workspaceOffset,
+      root,
+      disposeOwned,
+      isDisposed: () => disposed,
+      markDisposed: () => { disposed = true },
+      onStreamFinalized: (finalized) => { finalModel = finalized },
+    }
+  } catch (reason) {
+    disposeOwned()
+    throw isAborted() ? abortError() : reason
+  } finally {
+    signal?.removeEventListener('abort', onParentAbort)
   }
 }
 
@@ -333,10 +574,19 @@ export async function loadIfc(
   onProgress?: (progress: IfcLoadProgress) => void,
   signal?: AbortSignal,
   requestedWorkspaceOffset?: ViewerWorldOffset,
+  onStreamStart?: (model: LoadedIfc) => void,
 ): Promise<LoadedIfc> {
   const measurement = new LoadPerformance(name)
   try {
-    return await loadMeasuredIfc(measurement, name, source, onProgress, signal, requestedWorkspaceOffset)
+    return await loadMeasuredIfc(
+      measurement,
+      name,
+      source,
+      onProgress,
+      signal,
+      requestedWorkspaceOffset,
+      onStreamStart,
+    )
   } catch (reason) {
     measurement.dispose()
     throw reason
@@ -356,6 +606,7 @@ async function loadMeasuredIfc(
   onProgress?: (progress: IfcLoadProgress) => void,
   signal?: AbortSignal,
   requestedWorkspaceOffset?: ViewerWorldOffset,
+  onStreamStart?: (model: LoadedIfc) => void,
 ): Promise<LoadedIfc> {
   const started = performance.now()
   const timings: Record<string, number> = {}
@@ -397,22 +648,30 @@ async function loadMeasuredIfc(
   let session = opened.session
   const receiptSource = opened.source
   const fileSize = receiptSource.size
+  const slopifcVersion = `slopifc ${runtime.version} (ABI ${runtime.abiVersion})`
   let activeSession = session
   const abortSession = () => activeSession.dispose()
   signal?.addEventListener('abort', abortSession, { once: true })
   let snapshot: IfcOwnedSnapshot
-  let streamedBuilder: StreamedRenderBuilder | undefined
+  let streamedResult: StreamedLoadResult | undefined
   try {
     signal?.throwIfAborted()
     if (!authored && fileSize >= STREAMING_FILE_THRESHOLD_BYTES) {
-      const streamed = await prepareStreamedFromSession(
+      streamedResult = await runProgressiveStream({
+        name,
+        fileSize,
+        started,
+        slopifcVersion,
+        receiptSource,
         session,
+        measurement,
+        requestedWorkspaceOffset,
         onProgress,
         reportSnapshotProgress,
+        onStreamStart,
         signal,
-      )
-      snapshot = streamed.snapshot
-      streamedBuilder = streamed.builder
+      })
+      snapshot = streamedResult.snapshot
     } else {
       try {
         snapshot = await session.prepareSnapshot({
@@ -430,48 +689,58 @@ async function loadMeasuredIfc(
           opened = await openFreshSession()
           session = opened.session
           activeSession = session
-          const streamed = await prepareStreamedFromSession(
+          streamedResult = await runProgressiveStream({
+            name,
+            fileSize,
+            started,
+            slopifcVersion,
+            receiptSource,
             session,
+            measurement,
+            requestedWorkspaceOffset,
             onProgress,
             reportSnapshotProgress,
+            onStreamStart,
             signal,
-          )
-          snapshot = streamed.snapshot
-          streamedBuilder = streamed.builder
+          })
+          snapshot = streamedResult.snapshot
         } else {
           throw reason
         }
       }
     }
   } catch (reason) {
-    streamedBuilder?.dispose()
-    session.dispose()
+    if (streamedResult === undefined) session.dispose()
     throw signal?.aborted ? abortError() : reason
   } finally {
     signal?.removeEventListener('abort', abortSession)
   }
   if (signal?.aborted) {
-    streamedBuilder?.dispose()
-    snapshot.dispose()
-    session.dispose()
+    if (streamedResult !== undefined) streamedResult.disposeOwned()
+    else {
+      snapshot.dispose()
+      session.dispose()
+    }
     throw abortError()
   }
   timings.prepareSnapshotMs = performance.now() - phaseStarted
 
   measurement.snapshotReady(snapshot.retainedByteLength())
   void session.getMemoryStats?.().then((stats) => measurement.setWasmPages(stats.wasmPagesCurrent)).catch(() => {})
-  const renderData = streamedBuilder !== undefined ? streamedBuilder.buildRenderData() : snapshot.renderData
+  const renderData = streamedResult !== undefined ? streamedResult.renderData : snapshot.renderData
   if (renderData === undefined || (!authored && renderData.instances.count === 0)) {
     const coverage = geometryCoverage(snapshot.report)
-    streamedBuilder?.dispose()
-    snapshot.dispose()
-    session.dispose()
+    if (streamedResult !== undefined) streamedResult.disposeOwned()
+    else {
+      snapshot.dispose()
+      session.dispose()
+    }
     throw new Error(`The IFC parsed successfully, but it contains no renderable geometry${coverage === undefined ? '' : ` (products: ${coverageSummary(coverage)})`}`)
   }
 
-  let renderResources: ReturnType<typeof createViewerRenderResources> | undefined
-  let sectionOutlines: SectionOutlineController | undefined
-  const disposeOwned = () => {
+  let renderResources: ViewerRenderResources | undefined = streamedResult?.renderResources
+  let sectionOutlines: SectionOutlineController | undefined = streamedResult?.sectionOutlines
+  const disposeOwned = streamedResult?.disposeOwned ?? (() => {
     try {
       sectionOutlines?.dispose()
     } finally {
@@ -479,17 +748,13 @@ async function loadMeasuredIfc(
         renderResources?.dispose()
       } finally {
         try {
-          streamedBuilder?.dispose()
+          snapshot.dispose()
         } finally {
-          try {
-            snapshot.dispose()
-          } finally {
-            session.dispose()
-          }
+          session.dispose()
         }
       }
     }
-  }
+  })
 
   try {
     phaseStarted = performance.now()
@@ -498,34 +763,37 @@ async function loadMeasuredIfc(
     // reference now; the retained parser already owns its independent source.
     source = new ArrayBuffer(0)
     signal?.throwIfAborted()
-    onProgress?.({
-      phase: 'scene',
-      progress: 0.98,
-      performance: { ...measurement.report },
-      schema: snapshot.schema,
-      entityCount: snapshot.entityCount,
-      geometryCount: renderData.geometries.count,
-      instanceCount: renderData.instances.count,
-    })
+    if (streamedResult === undefined) {
+      onProgress?.({
+        phase: 'scene',
+        progress: 0.98,
+        performance: { ...measurement.report },
+        schema: snapshot.schema,
+        entityCount: snapshot.entityCount,
+        geometryCount: renderData.geometries.count,
+        instanceCount: renderData.instances.count,
+      })
+    }
     const authoredRoot = rootTransformFromRenderData(renderData)
     const authoredBounds = boundsFromRenderData(renderData, authoredRoot)
-    const workspaceOffset: ViewerWorldOffset = requestedWorkspaceOffset ?? (authored ? [0, 0, 0] : [
+    const workspaceOffset: ViewerWorldOffset = streamedResult?.workspaceOffset ?? requestedWorkspaceOffset ?? (authored ? [0, 0, 0] : [
       -(authoredBounds.minX + authoredBounds.maxX) / 2,
       -authoredBounds.minElevation,
       -(authoredBounds.minZ + authoredBounds.maxZ) / 2,
     ])
-    const root = new Matrix4().makeTranslation(...workspaceOffset).multiply(authoredRoot)
+    const root = streamedResult?.root ?? rootTransformWithOffset(renderData, workspaceOffset)
     const built = buildInstances(
       renderData,
       snapshot.typeNames,
       root,
       snapshot.productStructure,
     )
-    renderResources = streamedBuilder !== undefined
-      ? streamedBuilder.finish(renderData, root)
-      : createViewerRenderResources(renderData, root)
-    streamedBuilder = undefined
-    sectionOutlines = new SectionOutlineController(renderData, root)
+    if (streamedResult === undefined) {
+      renderResources = createViewerRenderResources(renderData, root)
+      sectionOutlines = new SectionOutlineController(renderData, root)
+    }
+    const resources = renderResources!
+    const outlines = sectionOutlines!
     const { levels, grids } = extractModelStructure(snapshot.levels, snapshot.grids, workspaceOffset)
     const instances = resolveInstanceLevels(built.instances, levels)
     const rooms = extractRooms(snapshot, instances)
@@ -549,13 +817,14 @@ async function loadMeasuredIfc(
     timings.renderResourcesMs = performance.now() - phaseStarted
     timings.totalMs = performance.now() - started
 
-    measurement.sceneBuilt(renderResources)
-    const resources = renderResources
-    const afterRender = () => {
-      for (const { mesh } of resources.groups) mesh.onAfterRender = () => {}
-      measurement.rendered()
+    measurement.sceneBuilt(resources)
+    if (streamedResult === undefined) {
+      const afterRender = () => {
+        for (const { mesh } of resources.groups) mesh.onAfterRender = () => {}
+        measurement.rendered()
+      }
+      for (const { mesh } of resources.groups) mesh.onAfterRender = afterRender
     }
-    for (const { mesh } of resources.groups) mesh.onAfterRender = afterRender
     let disposed = false
     // Computed once per model; the notice renders from this summary.
     const coverage = geometryCoverage(snapshot.report)
@@ -568,6 +837,7 @@ async function loadMeasuredIfc(
         ]
     const model: LoadedIfc = {
       name,
+      streaming: false,
       authored,
       sceneRenderData: renderData,
       receiptSource,
@@ -578,8 +848,8 @@ async function loadMeasuredIfc(
       session,
       snapshot,
       instances,
-      renderResources,
-      sectionOutlines,
+      renderResources: resources,
+      sectionOutlines: outlines,
       categories: built.categories,
       rooms,
       levels,
@@ -591,7 +861,7 @@ async function loadMeasuredIfc(
         triangleCount: built.triangleCount,
         fileSize,
         parseMs: timings.totalMs,
-        slopifcVersion: `slopifc ${runtime.version} (ABI ${runtime.abiVersion})`,
+        slopifcVersion,
         retainedCpuBytes: snapshot.retainedByteLength(),
       },
       bounds: boundsFromRenderData(renderData, root),
@@ -600,14 +870,19 @@ async function loadMeasuredIfc(
       liveIdentity,
       clearPropertyCache: properties.clearCache,
       dispose: () => {
-        if (disposed) return
+        if (disposed || streamedResult?.isDisposed()) return
         disposed = true
-        measurement.dispose()
-        model.disposeScene?.()
         properties.dispose()
-        disposeOwned()
+        if (streamedResult !== undefined) {
+          streamedResult.disposeOwned()
+        } else {
+          measurement.dispose()
+          model.disposeScene?.()
+          disposeOwned()
+        }
       },
     }
+    streamedResult?.onStreamFinalized(model)
     return model
   } catch (reason) {
     try {
