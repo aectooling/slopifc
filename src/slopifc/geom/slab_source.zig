@@ -52,11 +52,40 @@ fn domainOf(w: *const Witness) AxisSweep {
 
 /// Eligibility only: capture still binds every original row and closure.
 pub fn straightClosedProfile(file: *const IfcFile, solid: Entity) bool {
+    const profile = file.refAt(solid, 0) orelse return false;
+    return profile.isType("IFCARBITRARYCLOSEDPROFILEDEF") and straightProfile(file, solid);
+}
+
+/// Whether a witness can represent this extrusion: only authored points can be
+/// bound to their source, and only along a model axis.
+pub fn straightSweep(file: *const IfcFile, solid: Entity) bool {
+    return straightProfile(file, solid) and itemFrame(file, solid) != null and normalSweep(file, solid) != null;
+}
+
+fn itemFrame(file: *const IfcFile, solid: Entity) ?frame.Frame {
+    const position = solid.valueAt(1) orelse return null;
+    if (position == .omitted) return frame.Frame.identity();
+    return frame.placement(file, file.byId(position.asRef() orelse return null) orelse return null);
+}
+
+/// Raw profile coordinates are XY; authentic products require a normal sweep.
+fn normalSweep(file: *const IfcFile, solid: Entity) ?frame.Sweep {
+    const sweep = frame.sweep(file, solid) orelse return null;
+    return if (sweep.nominal[0] == 0 and sweep.nominal[1] == 0) sweep else null;
+}
+
+/// Closed or voided, with every ring an authored list of points.
+fn straightProfile(file: *const IfcFile, solid: Entity) bool {
     if (!solid.isType("IFCEXTRUDEDAREASOLID")) return false;
     const profile = file.refAt(solid, 0) orelse return false;
-    if (!profile.isType("IFCARBITRARYCLOSEDPROFILEDEF") or
+    const voided = profile.isType("IFCARBITRARYPROFILEDEFWITHVOIDS");
+    if ((!voided and !profile.isType("IFCARBITRARYCLOSEDPROFILEDEF")) or
         !std.ascii.eqlIgnoreCase(profile.enumAt(0) orelse return false, ".AREA.")) return false;
-    return curveCount(file, file.refAt(profile, 2) orelse return false) != null;
+    if (curveCount(file, file.refAt(profile, 2) orelse return false) == null) return false;
+    if (voided) for (profile.listAt(3) orelse return false) |ref| {
+        if (curveCount(file, file.byId(ref.value.asRef() orelse return false) orelse return false) == null) return false;
+    };
+    return true;
 }
 
 /// Same mapper/storage for early and final source recapture. Empty inner loops
@@ -143,12 +172,9 @@ pub fn captureVoided(a: std.mem.Allocator, file: *const IfcFile, solid: Entity, 
         if (lens[ri] > max_points - n) return null;
         n += lens[ri];
     }
-    const position = solid.valueAt(1) orelse return null;
-    const item = if (position == .omitted) frame.Frame.identity() else frame.placement(file, file.byId(position.asRef() orelse return null) orelse return null) orelse return null;
+    const item = itemFrame(file, solid) orelse return null;
     const full = frame.Frame.compose(outer, item) orelse return null;
-    const sweep = frame.sweep(file, solid) orelse return null;
-    // Raw profile coordinates are XY; authentic products require a normal sweep.
-    if (sweep.nominal[0] != 0 or sweep.nominal[1] != 0) return null;
+    const sweep = normalSweep(file, solid) orelse return null;
     const expected_model_sweep = item.nominal.transformVec(sweep.nominal);
     const actual_model_sweep = vec.scale(vec.normalize(mapped.dir) orelse return null, mapped.depth);
     if (!std.mem.eql(f64, &expected_model_sweep, &actual_model_sweep)) return null;

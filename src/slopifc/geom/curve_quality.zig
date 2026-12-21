@@ -19,13 +19,36 @@ pub const Options = struct {
     }
 };
 
-pub const Error = error{ MalformedGeometry, GeometryTooLarge };
+pub const Error = error{ MalformedGeometry, GeometryTooLarge, OutOfMemory };
+
+/// Chord counts shared by the sections of one loft, in sampling order. Every
+/// section samples its n-th curve with the largest count any of them needs.
+pub const Plan = struct {
+    alloc: std.mem.Allocator,
+    counts: std.ArrayListUnmanaged(usize) = .empty,
+    next: usize = 0,
+    /// A count grew after an earlier section had used it.
+    grown: bool = false,
+
+    fn take(self: *Plan, needed: usize) error{OutOfMemory}!usize {
+        if (self.next == self.counts.items.len) try self.counts.append(self.alloc, needed);
+        const count = &self.counts.items[self.next];
+        self.next += 1;
+        if (needed > count.*) {
+            count.* = needed;
+            self.grown = true;
+        }
+        return count.*;
+    }
+};
 
 /// Local model-coordinate error, adjusted conservatively for composed mappings.
 pub const Resolved = struct {
     chord_error: ?f64,
     max_angle: f64,
     max_segments: u32,
+    /// Borrowed while the sections of a loft are sampled together.
+    plan: ?*Plan = null,
 
     pub fn init(file: *const IfcFile, options: Options) error{ InvalidOptions, GeometryTooLarge }!Resolved {
         try options.validate();
@@ -71,7 +94,8 @@ pub const Resolved = struct {
         const needed = @max(@ceil(span / step), @as(f64, @floatFromInt(minimum)));
         if (!std.math.isFinite(needed) or needed > @as(f64, @floatFromInt(self.max_segments)))
             return error.GeometryTooLarge;
-        return @intFromFloat(needed);
+        const count: usize = @intFromFloat(needed);
+        return if (self.plan) |plan| plan.take(count) else count;
     }
 };
 

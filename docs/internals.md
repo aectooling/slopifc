@@ -42,10 +42,9 @@ Things that work today, and things that don't, listed by feature area.
   on supported alignments. Repeated placements reuse the resolved transform
   during preparation. A new preparation starts with an empty cache.
 - **Horizontal sectioned solids**. `IfcSectionedSolidHorizontal` supports
-  straight lines and selected composite and gradient curves. Adjacent
-  sections must have a single ring with matching vertex counts. Rectangular,
-  arbitrary closed and derived profiles are supported. Explicit section
-  axes, section offsets and holes are outside this subset.
+  straight lines and selected composite and gradient curves. All
+  sections must have the same number of voids and matching corners and arcs.
+  Explicit section axes and section offsets are outside this subset.
 - **Advanced boundary representations**. Supported closed `IfcAdvancedBrep`
   shells reuse samples on shared edges. Faces may be planar, cylindrical
   or drawn from a subset of surfaces of revolution and ruled spline patches.
@@ -88,10 +87,13 @@ Things that work today, and things that don't, listed by feature area.
   and subtract the swept boundary on the cut side. Composite boundaries
   accept trimmed lines and conic arcs.
   Every sweep reads its profile through `mapping.zig`; derived profiles
-  transform the loops of their parent. `profile_sections.zig` outlines I-, L-
-  and T-sections and rounded rectangles, and the curve quality controls the
-  sampling of their arcs. I-section flange slopes and radii that do not fit
-  yield a sharp-cornered section with an `unsupported_profile` diagnostic.
+  transform the loops of their parent, and voids stay open in extrusions,
+  revolutions, tapers and sectioned solids. The sections of one loft share
+  their chord counts, so curved sections can change size.
+  `profile_sections.zig` outlines I-, L- and T-sections and rounded
+  rectangles, and the curve quality controls the sampling of their arcs.
+  I-section flange slopes and radii that do not fit yield a sharp-cornered
+  section with an `unsupported_profile` diagnostic.
   Unsupported or invalid Boolean operations report failure rather than restoring
   an uncut operand. Best-effort diagnostics retain other supported items and
   identify incomplete products. Clipped meshes can contain touching closed

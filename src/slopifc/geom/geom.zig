@@ -2548,12 +2548,12 @@ fn sourceGeometryFeature(file: *const IfcFile, alloc: std.mem.Allocator, item: E
             try errors.propagateResource(err);
             return null;
         }) orelse return null;
-        defer alloc.free(mapped.base_loop);
+        defer mapped.deinit(alloc);
         if (issues.incomplete()) return null;
-        var feature = (try sourceRingFeature(alloc, mapped.base_loop, transform)) orelse return null;
+        var feature = (try sourceLoopsFeature(alloc, mapped.base_loop, mapped.inner_loops, transform)) orelse return null;
         const axis = vec.normalize(transform.transformVec(mapped.axis_dir)) orelse return null;
         var has_radius = false;
-        for (mapped.base_loop) |point| {
+        for (0..1 + mapped.inner_loops.len) |ring| for (if (ring == 0) mapped.base_loop else mapped.inner_loops[ring - 1]) |point| {
             const radial = transform.transformVec(vec.sub(point, mapped.axis_pt));
             const radius = vec.length(vec.cross(radial, axis));
             if (!std.math.isFinite(radius)) return null;
@@ -2561,7 +2561,7 @@ fn sourceGeometryFeature(file: *const IfcFile, alloc: std.mem.Allocator, item: E
                 has_radius = true;
                 feature = @min(feature, radius * @min(@abs(mapped.angle), 1));
             }
-        }
+        };
         return if (has_radius) feature else null;
     }
     if (item.isType("IFCSWEPTDISKSOLID")) {
@@ -2933,9 +2933,9 @@ pub const MappedSourceSelection = struct { selection: SourceSelection, path: ide
 /// Same preferred/unique selection and tightest path precision as the walker.
 /// The qualifier adds only the restricted one-level exact identity relation.
 pub fn mappedVoidedSelection(file: *const IfcFile, product: EntityInstance, item: EntityInstance, analytical: bool) ?MappedSourceSelection {
-    // The raw-point witness only represents authored points. Keep curved and
-    // derived voided profiles on the ordinary measured extrusion path.
-    if (mapping_mod.hasComputedProfilePoints(file, item)) return null;
+    // The raw-point witness only represents authored points swept along an axis.
+    // Everything else stays on the ordinary measured path.
+    if (!@import("slab_source.zig").straightSweep(file, item)) return null;
     const selection = productItemSelection(file, product, item, analytical, true) orelse return null;
     const root = file.byId(selection.root_representation_id) orelse return null;
     const items = root.listAt(3) orelse return null;
@@ -4002,7 +4002,7 @@ fn mapBodyItemMeshWithBooleans(
             return null;
         };
         const r = rs orelse return null;
-        defer alloc.free(r.base_loop);
+        defer r.deinit(alloc);
         // Rotation does not commute with a general affine map. Construct the
         // revolution in its original frame, then transform the resulting mesh.
         // Shift to the point on the axis nearest the profile before f32
@@ -4010,9 +4010,15 @@ fn mapBodyItemMeshWithBooleans(
         const axis = vec.normalize(r.axis_dir) orelse return null;
         const reference = r.base_loop[0];
         const anchor = vec.add(r.axis_pt, vec.scale(axis, vec.dot(vec.sub(reference, r.axis_pt), axis)));
-        const local_loop = try alloc.alloc(taxonomy_mod.Point3, r.base_loop.len);
-        defer alloc.free(local_loop);
-        for (r.base_loop, local_loop) |point, *local| local.* = vec.sub(point, anchor);
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const local_loops = try arena.allocator().alloc([]const taxonomy_mod.Point3, 1 + r.inner_loops.len);
+        for (local_loops, 0..) |*local, ring| {
+            const loop = if (ring == 0) r.base_loop else r.inner_loops[ring - 1];
+            const points = try arena.allocator().alloc(taxonomy_mod.Point3, loop.len);
+            for (loop, points) |point, *p| p.* = vec.sub(point, anchor);
+            local.* = points;
+        }
         const mapped_origin = accum.transformPoint(anchor);
         var rebased = accum;
         rebased.m[3] = mapped_origin[0];
@@ -4028,7 +4034,8 @@ fn mapBodyItemMeshWithBooleans(
         var mesh = pure_mesh_mod.tessellateRevolutionWithQuality(
             mesh_alloc,
             alloc,
-            local_loop,
+            local_loops[0],
+            local_loops[1..],
             .{ 0, 0, 0 },
             r.axis_dir,
             r.angle,
@@ -4470,9 +4477,9 @@ fn isRoundedSectionSweep(file: *const IfcFile, item: EntityInstance) bool {
     }
     if (!base.isType("IFCEXTRUDEDAREASOLID")) return false;
     const profile = file.refAt(base, 0) orelse return false;
-    const outline = (mapping_mod.sectionOutline(file, profile, null) catch null) orelse return false;
-    for (outline.corners()) |corner| if (corner.radius > 0) return true;
-    return false;
+    const source = mapping_mod.profileSource(file, profile, null) orelse return false;
+    const outline = (mapping_mod.sectionOutline(file, source.base, null) catch null) orelse return false;
+    return outline.rounded();
 }
 
 fn booleanIssue(issues: ?*diagnostics.Issues, err: Error, detail: diagnostics.Detail, sub_id: u64) Error {

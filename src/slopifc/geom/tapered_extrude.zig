@@ -9,84 +9,6 @@ const Quality = context.quality_options.Resolved;
 const Entity = context.Instance;
 const File = context.SchemaFile;
 
-noinline fn attribute(profile: Entity, index: usize) f64 {
-    @branchHint(.cold);
-    return (profile.valueAt(index) orelse return 0).asReal() orelse 0;
-}
-
-/// Largest curve radius of a profile, and the angle that curve spans.
-const Curvature = struct { radius: f64 = 0, span: f64 = std.math.pi / 2.0 };
-
-noinline fn curvature(profile: Entity) Curvature {
-    @branchHint(.cold);
-    const T = struct { name: []const u8, first: usize, last: usize, whole: bool = false };
-    for ([_]T{
-        .{ .name = "IFCCIRCLEPROFILEDEF", .first = 3, .last = 3, .whole = true },
-        .{ .name = "IFCCIRCLEHOLLOWPROFILEDEF", .first = 3, .last = 3, .whole = true },
-        .{ .name = "IFCELLIPSEPROFILEDEF", .first = 3, .last = 4, .whole = true },
-        .{ .name = "IFCROUNDEDRECTANGLEPROFILEDEF", .first = 5, .last = 5 },
-        .{ .name = "IFCRECTANGLEHOLLOWPROFILEDEF", .first = 6, .last = 7 },
-        .{ .name = "IFCISHAPEPROFILEDEF", .first = 7, .last = 8 },
-        .{ .name = "IFCLSHAPEPROFILEDEF", .first = 6, .last = 7 },
-        .{ .name = "IFCTSHAPEPROFILEDEF", .first = 7, .last = 9 },
-    }) |t| {
-        if (!mapping.sameType(profile.type_name, t.name)) continue;
-        var result: Curvature = .{};
-        if (t.whole) result.span = 2.0 * std.math.pi;
-        for (t.first..t.last + 1) |i| result.radius = @max(result.radius, attribute(profile, i));
-        return result;
-    }
-    return .{};
-}
-
-const RectRingTopology = struct {
-    rounded: bool,
-    full_x: bool,
-    full_y: bool,
-};
-
-noinline fn rectRingTopology(w: f64, h: f64, r: f64) !RectRingTopology {
-    @branchHint(.cold);
-    if (!std.math.isFinite(w) or !std.math.isFinite(h) or !std.math.isFinite(r) or w <= 0 or h <= 0 or r < 0) return error.InvalidDimension;
-    const hx = w * 0.5;
-    const hy = h * 0.5;
-    if (r > @min(hx, hy) + 1e-12) return error.InvalidDimension;
-    if (r > 0 and r <= 1e-12) return error.UnsupportedEntity;
-    return .{
-        .rounded = r > 0,
-        .full_x = r > 0 and hx - r <= 1e-12,
-        .full_y = r > 0 and hy - r <= 1e-12,
-    };
-}
-
-const RectTopology = struct {
-    outer: RectRingTopology,
-    inner: RectRingTopology,
-};
-
-noinline fn rectTopology(p: Entity) !RectTopology {
-    @branchHint(.cold);
-    const w = attribute(p, 3);
-    const h = attribute(p, 4);
-    const t = attribute(p, 5);
-    if (!std.math.isFinite(t) or t <= 0 or 2 * t >= @min(w, h)) return error.InvalidDimension;
-    return .{
-        .outer = try rectRingTopology(w, h, attribute(p, 7)),
-        .inner = try rectRingTopology(w - 2 * t, h - 2 * t, attribute(p, 6)),
-    };
-}
-
-/// Both ends must place the same corner or arc at each sample index.
-noinline fn validatePairedProfile(file: *const File, start: Entity, end: Entity) !void {
-    @branchHint(.cold);
-    if (mapping.sameType(start.type_name, "IFCRECTANGLEHOLLOWPROFILEDEF")) {
-        if (!std.meta.eql(try rectTopology(start), try rectTopology(end))) return error.UnsupportedEntity;
-    } else if (try mapping.sectionOutline(file, start, null)) |a| {
-        const b = (try mapping.sectionOutline(file, end, null)) orelse return error.InvalidDimension;
-        if (!try a.sameTopology(&b)) return error.UnsupportedEntity;
-    }
-}
-
 fn diagonal(a: vec.Vec3, b: vec.Vec3) f64 {
     const delta = vec.sub(a, b);
     return vec.dot(delta, delta);
@@ -108,33 +30,12 @@ pub noinline fn build(file: *const File, arena: std.mem.Allocator, item: Entity,
     const dir = mapping.strictPlacementDirection(file, item, 2, 3, .{ 0, 0, 1 }) orelse return error.InvalidDirection;
     if (@abs(dir[2]) <= 1e-10) return error.InvalidDirection;
     const sweep = vec.scale(dir, depth);
-    const derived = mapping.derivedProfileTransform(file, start, end);
-    var sampling = quality;
-    if (derived) |op| {
-        if (quality) |q| sampling = try q.withStretch(@max(1, try context.quality_options.stretchBound(op.m)));
-    } else {
-        if (!context.profiles.parameterized(start) or !end.isType(start.type_name)) return error.UnsupportedEntity;
-        try validatePairedProfile(file, start, end);
-        // The largest radius sets one angular step for both profiles, including their holes.
-        if (sampling) |*q| {
-            const curve = curvature(start);
-            const radius = @max(curve.radius, curvature(end).radius);
-            if (radius > 0) {
-                const n = try mapping.qualitySampleCount(q.*, radius, curve.span, if (curve.span > std.math.pi) 3 else 2);
-                // Chord tolerance has already been enforced at the largest radius.
-                q.chord_error = std.math.floatMax(f64);
-                q.max_angle = std.math.nextAfter(f64, curve.span / @as(f64, @floatFromInt(n)), std.math.inf(f64));
-            }
-        }
-    }
-    const a = try mapping.taperedProfileRings(file, arena, start, sampling);
-    const b = if (derived == null) try mapping.taperedProfileRings(file, arena, end, sampling) else a;
-    if (a.len != b.len) return error.UnsupportedEntity;
+    if (!mapping.derivesProfile(file, start, end) and (!context.profiles.parameterized(start) or !end.isType(start.type_name)))
+        return error.UnsupportedEntity;
+    const ends = try mapping.loftRings(file, arena, &.{ start, end }, quality);
+    const a = ends[0];
     var count: usize = 0;
-    for (a, b) |r, s| {
-        if (r.len != s.len or r.len < 3) return error.UnsupportedEntity;
-        count = std.math.add(usize, count, r.len) catch return error.GeometryTooLarge;
-    }
+    for (a) |r| count = std.math.add(usize, count, r.len) catch return error.GeometryTooLarge;
     if (count > std.math.maxInt(u32) / 2) return error.GeometryTooLarge;
     try context.quality_options.checkPointCount(count * 2, tax.Point3);
     const verts = try arena.alloc(tax.Point3, 2 * count);
@@ -147,11 +48,11 @@ pub noinline fn build(file: *const File, arena: std.mem.Allocator, item: Entity,
     for (0..2) |cap| {
         const base: u32 = @intCast(cap * count);
         var offset: usize = 0;
-        for (a, b, rings, 0..) |r, s, *ring, k| {
+        for (ends[cap], rings, 0..) |r, *ring, k| {
             ring.* = verts[base + offset ..][0..r.len];
-            for (r, s, ring.*) |p, q, *v| {
-                const top = if (derived) |op| @call(.never_inline, mapping.Mat4.transformPoint, .{ op, tax.Point3{ p[0], p[1], 0 } }) else tax.Point3{ q[0], q[1], 0 };
-                v.* = if (cap == 0) .{ p[0], p[1], 0 } else vec.add(top, sweep);
+            for (r, ring.*) |p, *v| {
+                const point: tax.Point3 = .{ p[0], p[1], 0 };
+                v.* = if (cap == 0) point else vec.add(point, sweep);
             }
             const winding = vec.newellNormal(ring.*)[2];
             if (winding == 0 or !std.math.isFinite(winding)) return error.UnsupportedEntity;
@@ -281,6 +182,41 @@ test "I-section tapers share fillet samples and reject changing corner topology"
     const n = try mapping.qualitySampleCount(quality, 0.4, std.math.pi / 2.0, 2);
     try std.testing.expectEqual(2 * (12 + 4 * n), mesh.verts.len);
     try std.testing.expectError(error.UnsupportedEntity, build(&file, arena.allocator(), file.byId(6).?, mapping.Mat4.identity(), false, quality, null, &used));
+}
+
+test "sloped section tapers share chords between corners of different turn" {
+    const allocator = std.testing.allocator;
+    const source = context.step_fixture.document("IFC4", &.{
+        "#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);",                                 "#2=IFCSIUNIT(*,.PLANEANGLEUNIT.,$,.RADIAN.);",
+        "#3=IFCUNITASSIGNMENT((#1,#2));",                                          "#4=IFCPROJECT('p',$,$,$,$,$,$,$,#3);",
+        "#5=IFCDIRECTION((0.,0.,1.));",                                            "#6=IFCLSHAPEPROFILEDEF(.AREA.,$,$,2.,1.,0.2,0.25,0.1,0.);",
+        "#7=IFCLSHAPEPROFILEDEF(.AREA.,$,$,2.,1.,0.2,0.25,0.1,0.1);",              "#8=IFCTSHAPEPROFILEDEF(.AREA.,$,$,2.,3.,0.2,0.3,0.1,0.1,0.05,0.,0.);",
+        "#9=IFCTSHAPEPROFILEDEF(.AREA.,$,$,2.,3.,0.2,0.3,0.1,0.1,0.05,0.05,0.1);", "#10=IFCEXTRUDEDAREASOLIDTAPERED(#6,$,#5,1.,#7);",
+        "#11=IFCEXTRUDEDAREASOLIDTAPERED(#7,$,#5,1.,#6);",                         "#12=IFCEXTRUDEDAREASOLIDTAPERED(#8,$,#5,1.,#9);",
+    });
+    var file = try context.step_parser.parseBytes(allocator, source, "sloped.ifc");
+    defer file.deinit();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const quality = Quality{ .chord_error = 5e-4, .max_angle = 0.35, .max_segments = 4096 };
+    for ([_]u64{ 10, 11, 12 }) |id| {
+        var used = false;
+        const item = file.byId(id).?;
+        const mesh = try build(&file, a, item, mapping.Mat4.identity(), false, quality, null, &used);
+        const n = mesh.verts.len / 2;
+        // Either end alone never needs more chords than the shared count.
+        for ([_]usize{ 0, 4 }, 0..) |attribute, cap| {
+            const outline = (try mapping.sectionOutline(&file, file.refAt(item, attribute).?, null)).?;
+            const own = try outline.sample(a, quality);
+            try std.testing.expect(own.len <= n);
+            const exact = try outline.sample(a, .{ .chord_error = 1e-8, .max_angle = 0.01, .max_segments = 4096 });
+            const flat = try a.alloc(tax.Point3, exact.len);
+            for (flat, exact) |*p, q| p.* = .{ q[0], q[1], 0 };
+            try std.testing.expectApproxEqAbs(vec.newellNormal(flat)[2], vec.newellNormal(mesh.verts[cap * n ..][0..n])[2], 1e-3);
+        }
+        try std.testing.expectEqual(4 * n - 4, mesh.tris.len);
+    }
 }
 
 test "hollow rectangle taper rejects stadium orientation flip and oversized fillet returns InvalidDimension" {

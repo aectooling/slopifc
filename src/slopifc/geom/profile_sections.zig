@@ -7,7 +7,7 @@ const curve_quality = @import("curve_quality.zig");
 
 const V2 = vec.Vec2;
 const max_corners = 12;
-pub const Error = curve_quality.Error || error{ UnsupportedEntity, OutOfMemory };
+pub const Error = curve_quality.Error || error{UnsupportedEntity};
 
 pub const Corner = struct { point: V2, radius: f64 = 0 };
 
@@ -24,6 +24,11 @@ pub const Outline = struct {
 
     pub fn corners(self: *const Outline) []const Corner {
         return self.buffer[0..self.len];
+    }
+
+    pub fn rounded(self: *const Outline) bool {
+        for (self.corners()) |corner| if (corner.radius > 0) return true;
+        return false;
     }
 
     /// Where the arcs touch the edges. Radii that do not fit are unsupported.
@@ -149,7 +154,12 @@ fn slopeRatio(angle: f64) ?f64 {
     return if (@abs(angle) < std.math.pi / 4.0 and std.math.isFinite(ratio)) ratio else null;
 }
 
+/// RoundingRadius is a positive length; only a hollow rectangle may omit it.
 pub fn roundedRectangle(width: f64, height: f64, radius: f64) ?Outline {
+    return if (radius > 0) rectangle(width, height, radius) else null;
+}
+
+pub fn rectangle(width: f64, height: f64, radius: f64) ?Outline {
     if (!positive(&.{ width, height }) or !nonNegative(&.{radius}) or 2 * radius > @min(width, height)) return null;
     const x = width / 2;
     const y = height / 2;

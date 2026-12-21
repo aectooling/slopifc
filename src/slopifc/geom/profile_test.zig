@@ -6,6 +6,8 @@ const diag = @import("diagnostics.zig");
 const parser = @import("../parser/parser.zig");
 const step = @import("../testing/step_fixture.zig");
 const vec = @import("vec.zig");
+const native = @import("../native_geometry.zig");
+const scope = @import("prepared_geometry.zig").prepare_flag_scope_building;
 const a = std.testing.allocator;
 const pi = std.math.pi;
 const fine = @import("curve_quality.zig").Resolved{ .chord_error = 1e-5, .max_angle = 0.1, .max_segments = 4096 };
@@ -83,7 +85,6 @@ test "L, T, rounded rectangle and ellipse profiles are centred on their bounding
         try expectProfile(schema, "#20=IFCLSHAPEPROFILEDEF(.AREA.,$,$,2.,$,0.2,$,$,$);", .{ .area = 0.76, .min = .{ -1, -1 }, .max = .{ 1, 1 } });
         try expectProfile(schema, "#20=IFCTSHAPEPROFILEDEF(.AREA.,$,$,2.,3.,0.2,0.3,0.25,0.1,0.05,$,$);", .{ .area = t_area, .min = .{ -1.5, -1 }, .max = .{ 1.5, 1 } });
         try expectProfile(schema, "#20=IFCROUNDEDRECTANGLEPROFILEDEF(.AREA.,$,#4,2.,1.,0.25);", .{ .area = 2 - 4 * l_corner * 0.0625, .min = .{ -0.2, -0.3 }, .max = .{ 0.8, 1.7 } });
-        try expectProfile(schema, "#20=IFCROUNDEDRECTANGLEPROFILEDEF(.AREA.,$,$,2.,1.,0.);", .{ .area = 2, .min = .{ -1, -0.5 }, .max = .{ 1, 0.5 } });
         try expectProfile(schema, "#20=IFCROUNDEDRECTANGLEPROFILEDEF(.AREA.,$,$,2.,1.,0.5);", .{ .area = 1 + pi / 4.0, .min = .{ -1, -0.5 }, .max = .{ 1, 0.5 } });
         try expectProfile(schema, "#20=IFCELLIPSEPROFILEDEF(.AREA.,$,#4,2.,1.);", .{ .area = 2 * pi, .min = .{ -0.7, -1.3 }, .max = .{ 1.3, 2.7 } });
         try expectProfile(schema, "#20=IFCELLIPSEPROFILEDEF(.AREA.,$,$,1.,2.);", .{ .area = 2 * pi, .min = .{ -1, -2 }, .max = .{ 1, 2 } });
@@ -157,6 +158,7 @@ test "invalid profile parameters are reported, never drawn" {
         "#20=IFCTSHAPEPROFILEDEF(.AREA.,$,$,2.,3.,0.2,2.,$,$,$,$,$);",
         "#20=IFCROUNDEDRECTANGLEPROFILEDEF(.AREA.,$,$,2.,1.,0.6);",
         "#20=IFCROUNDEDRECTANGLEPROFILEDEF(.AREA.,$,$,2.,1.,-0.1);",
+        "#20=IFCROUNDEDRECTANGLEPROFILEDEF(.AREA.,$,$,2.,1.,0.);",
         "#20=IFCROUNDEDRECTANGLEPROFILEDEF(.AREA.,$,$,2.,1.,$);",
         "#20=IFCELLIPSEPROFILEDEF(.AREA.,$,$,2.,0.);",
     }) |profile| try expectRejected(profile, .invalid_dimension);
@@ -179,11 +181,9 @@ test "radii that do not fit keep a sharp section and say so" {
     try std.testing.expect(issues.has(.unsupported_item));
 }
 
-/// Volume of the one product, prepared without a report: an incomplete part
-/// would be an error here.
-fn productVolume(comptime schema: []const u8, comptime lines: []const u8, comptime item: []const u8) !f64 {
-    errdefer std.debug.print("item: {s} {s}\n", .{ lines, item });
-    const source = step.document(schema, &.{
+/// One product holding `item`.
+fn product(comptime schema: []const u8, comptime lines: []const u8, comptime item: []const u8) []const u8 {
+    return step.document(schema, &.{
         "#1=IFCDIRECTION((0.,0.,1.));",
         "#2=IFCCARTESIANPOINT((0.,0.,0.));",
         "#3=IFCAXIS2PLACEMENT3D(#2,$,$);",
@@ -204,25 +204,44 @@ fn productVolume(comptime schema: []const u8, comptime lines: []const u8, compti
         "#101=IFCPRODUCTDEFINITIONSHAPE($,$,(#100));",
         "#102=IFCBUILDINGELEMENTPROXY('product',$,$,$,$,#10,#101,$,$);",
     });
-    var file = try parser.parseBytes(a, source, "product.ifc");
-    defer file.deinit();
-    var context = try geom.PreparationContext.init(a, &file);
-    defer context.deinit();
-    context.curve_quality = .{ .chord_error = 5e-4, .max_angle = 0.35, .max_segments = 4096 };
-    const groups = (try geom.walkElementGrouped(&context, &file, a, file.byId(102).?, .{}, false)) orelse return error.TestUnexpectedResult;
-    defer {
-        for (groups) |*g| g.mesh.deinit();
-        a.free(groups);
+}
+
+/// Its meshes, prepared without a report: an incomplete part would be an error.
+const Groups = struct {
+    items: []geom.ItemMesh,
+
+    fn init(comptime schema: []const u8, comptime lines: []const u8, comptime item: []const u8) !Groups {
+        var file = try parser.parseBytes(a, product(schema, lines, item), "product.ifc");
+        defer file.deinit();
+        var context = try geom.PreparationContext.init(a, &file);
+        defer context.deinit();
+        context.curve_quality = .{ .chord_error = 5e-4, .max_angle = 0.35, .max_segments = 4096 };
+        return .{ .items = (try geom.walkElementGrouped(&context, &file, a, file.byId(102).?, .{}, false)) orelse return error.TestUnexpectedResult };
     }
-    var volume: f64 = 0;
-    for (groups) |g| for (0..g.mesh.nt) |i| {
-        var p: [3][3]f64 = undefined;
-        for (&p, g.mesh.tris[3 * i ..][0..3]) |*q, v| for (q, g.mesh.verts[3 * v ..][0..3]) |*x, stored| {
-            x.* = stored;
+
+    fn deinit(self: *Groups) void {
+        for (self.items) |*g| g.mesh.deinit();
+        a.free(self.items);
+    }
+
+    fn volume(self: Groups) f64 {
+        var sum: f64 = 0;
+        for (self.items) |g| for (0..g.mesh.nt) |i| {
+            var p: [3][3]f64 = undefined;
+            for (&p, g.mesh.tris[3 * i ..][0..3]) |*q, v| for (q, g.mesh.verts[3 * v ..][0..3]) |*x, stored| {
+                x.* = stored;
+            };
+            sum += vec.dot(p[0], vec.cross(p[1], p[2])) / 6;
         };
-        volume += vec.dot(p[0], vec.cross(p[1], p[2])) / 6;
-    };
-    return volume;
+        return sum;
+    }
+};
+
+fn productVolume(comptime schema: []const u8, comptime lines: []const u8, comptime item: []const u8) !f64 {
+    errdefer std.debug.print("item: {s} {s}\n", .{ lines, item });
+    var groups = try Groups.init(schema, lines, item);
+    defer groups.deinit();
+    return groups.volume();
 }
 
 test "every solid that sweeps a profile takes the new ones" {
@@ -257,4 +276,152 @@ test "a voided cutter derived from a hollow section leaves its core" {
         "#22=IFCRECTANGLEHOLLOWPROFILEDEF(.AREA.,$,$,2.,1.,0.25,$,$);\n#23=IFCDERIVEDPROFILEDEF(.AREA.,$,#22,#13,$);\n" ++
         "#24=IFCEXTRUDEDAREASOLID(#23,$,#1,1.);\n#25=IFCBOOLEANRESULT(.DIFFERENCE.,#21,#24);", "#25");
     try std.testing.expectApproxEqAbs(16 - 2 + 0.75, volume, 1e-5);
+}
+
+test "conics must lie in the profile plane on a valid placement" {
+    const origin = "#22=IFCDIRECTION((0.,0.,1.));\n#23=IFCDIRECTION((1.,0.,0.));\n";
+    const circle = "#21=IFCCIRCLE(#24,2.);\n#20=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#21);";
+    // A 3D placement in the plane, up to export noise.
+    inline for (.{ "0.", "1.E-9" }) |z| try expectProfile("IFC4", origin ++ "#25=IFCCARTESIANPOINT((0.3,0.7," ++ z ++ "));\n#24=IFCAXIS2PLACEMENT3D(#25,#22,#23);\n" ++ circle, .{ .area = 4 * pi, .min = .{ -1.7, -1.3 }, .max = .{ 2.3, 2.7 } });
+    // Parallel to the plane but above it, and tilted out of it.
+    try expectRejected(origin ++ "#25=IFCCARTESIANPOINT((0.3,0.7,0.5));\n#24=IFCAXIS2PLACEMENT3D(#25,#22,#23);\n" ++ circle, .unsupported_curve);
+    try expectRejected("#22=IFCDIRECTION((0.,0.1,1.));\n#23=IFCDIRECTION((1.,0.,0.));\n#25=IFCCARTESIANPOINT((0.3,0.7,0.));\n#24=IFCAXIS2PLACEMENT3D(#25,#22,#23);\n" ++ circle, .unsupported_curve);
+    inline for (.{
+        // Not a placement, or a missing one.
+        "#24=IFCAXIS1PLACEMENT(#2,#3);\n",
+        "#24=IFCCARTESIANPOINT((0.,0.));\n",
+        "",
+        // Unusable origin or directions.
+        "#24=IFCAXIS2PLACEMENT2D(#3,$);\n",
+        "#24=IFCAXIS2PLACEMENT2D(#99,$);\n",
+        "#24=IFCAXIS2PLACEMENT2D(#2,#2);\n",
+        "#24=IFCAXIS2PLACEMENT2D(#2,#99);\n",
+        "#25=IFCDIRECTION((0.,0.));\n#24=IFCAXIS2PLACEMENT2D(#2,#25);\n",
+        "#22=IFCDIRECTION((0.,0.,1.));\n#25=IFCCARTESIANPOINT((0.,0.,0.));\n#24=IFCAXIS2PLACEMENT3D(#25,#22,#22);\n",
+    }) |placement| try expectRejected(placement ++ circle, .invalid_attribute);
+}
+
+const revolution_axis = "#40=IFCCARTESIANPOINT((-3.,0.,0.));\n#41=IFCDIRECTION((0.,1.,0.));\n#42=IFCAXIS1PLACEMENT(#40,#41);\n";
+const hollow_circle = "#20=IFCCIRCLEHOLLOWPROFILEDEF(.AREA.,$,$,1.,0.25);\n";
+const hollow_rectangle = "#20=IFCRECTANGLEHOLLOWPROFILEDEF(.AREA.,$,$,2.,1.,0.2,0.1,0.25);\n";
+
+test "revolutions keep their voids through full and partial turns" {
+    const ring_area = pi * (1 - 0.75 * 0.75);
+    const Case = struct { []const u8, f64 };
+    inline for ([_]Case{
+        .{ hollow_circle, ring_area },
+        .{ "#19=IFCCIRCLEHOLLOWPROFILEDEF(.AREA.,$,$,1.,0.25);\n#20=IFCDERIVEDPROFILEDEF(.AREA.,$,#19,#13,$);\n", ring_area },
+        .{ hollow_rectangle, 2 - 4 * l_corner * 0.0625 - (1.6 * 0.6 - 4 * l_corner * 0.01) },
+        // Two voids of opposite winding, the same distance either side of the centre.
+        .{ "#16=IFCCARTESIANPOINTLIST2D(((-1.,-1.),(1.,-1.),(1.,1.),(-1.,1.),(-0.5,0.2),(0.5,0.2),(0.5,0.6),(-0.5,0.6),(-0.5,-0.6),(-0.5,-0.2),(0.5,-0.2),(0.5,-0.6)),$);\n" ++
+            "#17=IFCINDEXEDPOLYCURVE(#16,(IFCLINEINDEX((1,2,3,4,1))),$);\n#18=IFCINDEXEDPOLYCURVE(#16,(IFCLINEINDEX((5,6,7,8,5))),$);\n#19=IFCINDEXEDPOLYCURVE(#16,(IFCLINEINDEX((9,10,11,12,9))),$);\n" ++
+            "#20=IFCARBITRARYPROFILEDEFWITHVOIDS(.AREA.,$,#17,(#18,#19));\n", 4 - 0.8 },
+    }) |case| inline for (.{ .{ "6.283185307179586", 2 * pi }, .{ "1.5707963267948966", pi / 2.0 } }) |turn| {
+        const volume = try productVolume("IFC4X3_ADD2", case[0] ++ revolution_axis ++ "#50=IFCREVOLVEDAREASOLID(#20,$,#42," ++ turn[0] ++ ");", "#50");
+        // Pappus: the centroid travels at radius 3.
+        try std.testing.expectApproxEqRel(case[1] * 3 * turn[1], volume, 6e-3);
+    };
+}
+
+test "a revolved void outside its outline is refused" {
+    const profile = "#16=IFCCARTESIANPOINTLIST2D(((-1.,-1.),(1.,-1.),(1.,1.),(-1.,1.),(0.5,0.),(1.5,0.),(1.5,0.5),(0.5,0.5)),$);\n" ++
+        "#17=IFCINDEXEDPOLYCURVE(#16,(IFCLINEINDEX((1,2,3,4,1))),$);\n#18=IFCINDEXEDPOLYCURVE(#16,(IFCLINEINDEX((5,6,7,8,5))),$);\n#20=IFCARBITRARYPROFILEDEFWITHVOIDS(.AREA.,$,#17,(#18));\n";
+    inline for (.{ "6.283185307179586", "1.5707963267948966" }) |turn| {
+        var file = try parser.parseBytes(a, product("IFC4", profile ++ revolution_axis ++ "#50=IFCREVOLVEDAREASOLID(#20,$,#42," ++ turn ++ ");", "#50"), "outside.ifc");
+        defer file.deinit();
+        var report: diag.Report = .{};
+        var result = try native.buildReported(a, &file, scope, null, &report);
+        defer result.render_storage.deinit(a);
+        try std.testing.expectEqual(0, result.render.instance_count);
+        try std.testing.expectEqual(1, report.counts.failed_items);
+    }
+}
+
+test "tapers sample sloped sections whose corners turn by different angles" {
+    const Case = struct { []const u8, []const u8, f64, f64 };
+    const flat = 0.56 + l_corner * (0.25 * 0.25 - 2 * 0.1 * 0.1);
+    inline for ([_]Case{
+        .{ "IFCLSHAPEPROFILEDEF(.AREA.,$,$,2.,1.,0.2,0.25,0.1,0.)", "IFCLSHAPEPROFILEDEF(.AREA.,$,$,2.,1.,0.2,0.25,0.1,0.1)", flat, 0.76 },
+        .{ "IFCTSHAPEPROFILEDEF(.AREA.,$,$,2.,3.,0.2,0.3,0.1,0.1,0.05,0.,0.)", "IFCTSHAPEPROFILEDEF(.AREA.,$,$,2.,3.,0.2,0.3,0.1,0.1,0.05,0.05,0.1)", 1.2, 1.35 },
+    }) |case| {
+        const volume = try productVolume("IFC4", "#20=" ++ case[0] ++ ";\n#21=" ++ case[1] ++ ";\n#22=IFCEXTRUDEDAREASOLIDTAPERED(#20,$,#1,1.,#21);", "#22");
+        const reversed = try productVolume("IFC4", "#20=" ++ case[0] ++ ";\n#21=" ++ case[1] ++ ";\n#22=IFCEXTRUDEDAREASOLIDTAPERED(#21,$,#1,1.,#20);", "#22");
+        try std.testing.expect(volume > case[2] and volume < case[3]);
+        try std.testing.expectApproxEqRel(volume, reversed, 1e-5);
+    }
+}
+
+test "clipping treats an identity-derived section like its parent" {
+    const profiles = "#20=IFCROUNDEDRECTANGLEPROFILEDEF(.AREA.,$,$,1.,2.,0.2);\n#21=IFCCARTESIANTRANSFORMATIONOPERATOR2D($,$,#4,1.);\n#22=IFCDERIVEDPROFILEDEF(.AREA.,$,#20,#21,$);\n";
+    const plane = "#30=IFCCARTESIANPOINT((0.,0.,5.));\n#31=IFCDIRECTION((0.1,0.5,0.8));\n#32=IFCDIRECTION((1.,0.,0.13));\n#33=IFCAXIS2PLACEMENT3D(#30,#31,#32);\n#34=IFCPLANE(#33);\n#35=IFCHALFSPACESOLID(#34,.F.);\n";
+    var counts: [2][2]u32 = undefined;
+    var volumes: [2]f64 = undefined;
+    inline for (.{ "#20", "#22" }, 0..) |profile, i| {
+        var groups = try Groups.init("IFC4", profiles ++ plane ++ "#40=IFCEXTRUDEDAREASOLID(" ++ profile ++ ",$,#1,10.);\n#41=IFCBOOLEANCLIPPINGRESULT(.DIFFERENCE.,#40,#35);", "#41");
+        defer groups.deinit();
+        try std.testing.expectEqual(1, groups.items.len);
+        counts[i] = .{ groups.items[0].mesh.nv, groups.items[0].mesh.nt };
+        volumes[i] = groups.volume();
+    }
+    try std.testing.expectEqual(counts[0], counts[1]);
+    try std.testing.expectEqual(volumes[0], volumes[1]);
+    try std.testing.expectApproxEqRel(5 * (2 - 4 * l_corner * 0.04), volumes[0], 5e-3);
+}
+
+/// Volume of every instance in the serialized buffers, in model units.
+fn preparedVolume(storage: anytype, stride: usize) f64 {
+    var volume: f64 = 0;
+    for (storage.instance_geometry_indices, 0..) |g, instance| {
+        const m = storage.instance_matrices[16 * instance ..][0..16];
+        const vertices = storage.vertex_chunks.spans[storage.geometry_vertex_chunk_indices[g]].ptr;
+        const indices = storage.index_chunks.spans[storage.geometry_index_chunk_indices[g]].ptr;
+        const values: [*]const f32 = @ptrCast(@alignCast(vertices));
+        const triangles: [*]const u32 = @ptrCast(@alignCast(indices));
+        var i = storage.geometry_index_offsets[g];
+        const end = i + storage.geometry_index_counts[g];
+        while (i < end) : (i += 3) {
+            var p: [3][3]f64 = undefined;
+            for (&p, triangles[i..][0..3]) |*q, index| {
+                const v = values[stride * index ..][0..3];
+                for (q, 0..) |*x, row| x.* = @as(f64, m[row]) * v[0] + @as(f64, m[4 + row]) * v[1] + @as(f64, m[8 + row]) * v[2] + m[12 + row];
+            }
+            volume += vec.dot(p[0], vec.cross(p[1], p[2])) / 6;
+        }
+    }
+    return volume;
+}
+
+test "prepared geometry measures mapped voids that are conics or derived" {
+    const curves = "#20=IFCCARTESIANPOINTLIST2D(((-1.,-1.),(1.,-1.),(1.,1.),(-1.,1.),(-1.,-1.)),$);\n#21=IFCCARTESIANPOINTLIST2D(((-0.5,0.2),(0.5,0.2),(0.5,0.6),(-0.5,0.6),(-0.5,0.2)),$);\n";
+    const voided = "#25=IFCARBITRARYPROFILEDEFWITHVOIDS(.AREA.,$,#23,(#24));\n";
+    const authored = curves ++ "#23=IFCINDEXEDPOLYCURVE(#20,$,$);\n#24=IFCINDEXEDPOLYCURVE(#21,$,$);\n" ++ voided;
+    const circles = "#20=IFCAXIS2PLACEMENT2D(#4,$);\n#23=IFCCIRCLE(#20,1.);\n#24=IFCCIRCLE(#20,0.5);\n" ++ voided;
+    const mapped = "#28=IFCSHAPEREPRESENTATION(#8,'Body','SweptSolid',(#27));\n#29=IFCREPRESENTATIONMAP(#3,#28);\n#30=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#2,1.,$);\n#31=IFCMAPPEDITEM(#29,#30);";
+    const Case = struct { []const u8, f64, bool };
+    inline for ([_]Case{
+        // Authored points take the witnessed route; computed ones are measured.
+        .{ authored ++ "#27=IFCEXTRUDEDAREASOLID(#25,$,#1,3.);\n", 3 * 3.6, true },
+        .{ curves ++ "#23=IFCINDEXEDPOLYCURVE(#20,(IFCLINEINDEX((1,2,3,4,1))),$);\n#24=IFCINDEXEDPOLYCURVE(#21,(IFCLINEINDEX((1,2,3,4,1))),$);\n" ++ voided ++ "#27=IFCEXTRUDEDAREASOLID(#25,$,#1,3.);\n", 3 * 3.6, false },
+        .{ authored ++ "#26=IFCDERIVEDPROFILEDEF(.AREA.,$,#25,#13,$);\n#27=IFCEXTRUDEDAREASOLID(#26,$,#1,3.);\n", 3 * 3.6, false },
+        // The witness has no frame off the model axes.
+        .{ authored ++ "#40=IFCDIRECTION((0.6,0.,0.8));\n#41=IFCDIRECTION((0.8,0.,-0.6));\n#42=IFCAXIS2PLACEMENT3D(#2,#40,#41);\n#27=IFCEXTRUDEDAREASOLID(#25,#42,#1,3.);\n", 3 * 3.6, false },
+        .{ circles ++ "#27=IFCEXTRUDEDAREASOLID(#25,$,#1,3.);\n", 3 * 0.75 * pi, false },
+        .{ circles ++ "#26=IFCDERIVEDPROFILEDEF(.AREA.,$,#25,#13,$);\n#27=IFCEXTRUDEDAREASOLID(#26,$,#1,3.);\n", 3 * 0.75 * pi, false },
+        .{ hollow_circle ++ "#27=IFCEXTRUDEDAREASOLID(#20,$,#1,3.);\n", 3 * pi * 0.4375, false },
+        .{ hollow_rectangle ++ "#27=IFCEXTRUDEDAREASOLID(#20,$,#1,3.);\n", 3 * (2 - 4 * l_corner * 0.0625 - 0.96 + 4 * l_corner * 0.01), false },
+    }) |case| {
+        errdefer std.debug.print("mapped: {s}\n", .{case[0]});
+        var file = try parser.parseBytes(a, product("IFC4", case[0] ++ mapped, "#31"), "mapped.ifc");
+        defer file.deinit();
+        try std.testing.expectEqual(case[2], geom.mappedVoidedSelection(&file, file.byId(102).?, file.byId(27).?, false) != null);
+        inline for (.{ diag.Mode.best_effort, diag.Mode.strict }) |mode| {
+            var report: diag.Report = .{ .mode = mode };
+            var result = try native.buildSelectedReportedQuality(a, &file, scope, null, null, &report, .{ .chord_error_metres = 5e-4 });
+            defer result.render_storage.deinit(a);
+            try std.testing.expectEqual(1, result.render.instance_count);
+            try std.testing.expectEqual(1, report.counts.emitted_items);
+            try std.testing.expectEqual(0, report.observed_count);
+            try std.testing.expectApproxEqRel(case[1], preparedVolume(result.render_storage, result.render.vertex_stride), 3e-3);
+        }
+    }
 }
