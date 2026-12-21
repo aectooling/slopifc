@@ -660,7 +660,7 @@
     },
     "invalid_geometry:invalid_index": {
       "happened": "A coordinate/index mapping is malformed or outside the available points.",
-      "check": "Rebuild the tessellated face indices and point-list mapping."
+      "check": "Check the point indices of the named curve or face set, then export again."
     },
     "invalid_geometry:invalid_point": {
       "happened": "Point coordinates are malformed, incomplete or unusable.",

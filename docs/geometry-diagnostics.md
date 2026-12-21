@@ -348,10 +348,22 @@ units, which their unit label then calls metres, so check the size of such files
 
 Render preparation checks a mapped extrusion with voids before it chooses how to
 read it, so the choice cannot decide validity. The profile type must be `.AREA.`
-(`invalid_attribute`, profile ID), the depth positive (`invalid_dimension`), each
-straight boundary two-dimensional (`invalid_point`, curve ID) and each boundary
-closed within 1e-7 model units (`invalid_composite_closure`, curve ID). Direct
-extrusions and OBJ/STEP keep closing such a gap with a straight line.
+(`invalid_attribute`, profile ID) and the depth positive (`invalid_dimension`).
+The points and arcs of each boundary, also inside a composite curve, must be
+two-dimensional (`invalid_point`), and each indexed segment must start at the
+index where the one before it ended (`invalid_index`). Both name the curve that
+holds the error. Each boundary must close, and its composite segments must meet,
+within the declared precision or 1e-7 model units, whichever is smaller
+(`invalid_composite_closure`, boundary ID). Direct extrusions and OBJ/STEP keep
+closing such a gap with a straight line.
+
+Storing an extrusion as f32 moves each vertex on its own. Unless both caps
+remain an exact translation along an axis, the stored solid is proved before it
+is used: both caps face outwards, one plane separates them, and no two sides
+cross, within one ring or between rings. A solid that fails is built again near
+the origin and otherwise refused as `precision_loss`. When the sweep leans more
+than 45 degrees from the cap normal, rendering proves it again where the matrix
+places it, and refuses a failure as `render_precision`.
 
 | Reason | Detail | Origin | Meaning | What to check in the authoring tool (model origin) |
 | --- | --- | --- | --- | --- |
@@ -364,8 +376,8 @@ extrusions and OBJ/STEP keep closing such a gap with a straight line.
 | `invalid_geometry` | `disconnected_directrix` | model | Consecutive swept-disk rail segments do not join, or an internal transition is discontinuous. | Repair the gap or transition; no bridging edge is invented. |
 | `invalid_geometry` | `invalid_composite_closure` | model | The final composite transition declares closure but the bounded rail endpoints differ. Best effort retains the explicit rail as partial. Also a profile or half-space boundary that does not return to its first point. | Correct the final transition to DISCONTINUOUS for an open bar. Close the named boundary. |
 | `invalid_geometry` | `bend_radius` | model | A circular directrix bend radius is at or below the disk radius. | Increase the bend radius or correct the section radius. |
-| `invalid_geometry` | `invalid_index` | model | A swept-disk indexed rail refers outside its point list or has malformed indices. | Repair the named segment indices. |
-| `invalid_geometry` | `invalid_point` | model | A swept-disk rail point is non-finite, not 3D, or cannot define the requested circle. Also a boundary of a mapped voided profile whose points are not 2D. | Repair the point/arc definition. |
+| `invalid_geometry` | `invalid_index` | model | A swept-disk indexed rail refers outside its point list or has malformed indices. Also a boundary of a mapped voided profile whose segments do not continue one another. | Repair the named segment indices. |
+| `invalid_geometry` | `invalid_point` | model | A swept-disk rail point is non-finite, not 3D, or cannot define the requested circle. Also a boundary of a mapped voided profile whose points or arcs are not 2D. | Repair the point/arc definition. |
 | `invalid_geometry` | `cycle` | model | A swept-disk directrix recursively references itself. | Remove the cyclic reference. |
 | `invalid_geometry` | `invalid_direction` | model | A rail/placement direction is unusable, reverses at a join, or contradicts declared tangent continuity. | Repair the direction or transition. |
 | `invalid_geometry` | `non_reference_member` | model | A composite segment member is not an entity reference. | Repair the segment list. |
@@ -528,8 +540,8 @@ Sparse cache issue values retain four `(reason, detail, sub_id)` causes. Termina
 causes rank first, then model, unknown, engine and tolerance; stable catalog order
 breaks ties so replay/merge selects the same kept set regardless of arrival order.
 Repeated kept keys preserve their first subentity IDs. Every reason bit survives;
-a reason with no retained detail appears as `unspecified`, without inventing an
-origin count for a lost cause. Product/origin aggregation is exact for retained
+a reason with no retained detail appears as `unspecified`, or as `source_walk`
+for `invalid_geometry`, without inventing an origin count for a lost cause. Product/origin aggregation is exact for retained
 causes independently of public record capacity. `counts.occurrences.detail_overflow`
 counts item/edge reporting events whose sparse cause set lost any detail (not the
 number of lost keys). Cached replay repeats that signal for each affected item.

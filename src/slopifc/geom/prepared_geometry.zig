@@ -688,6 +688,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             declared: f64 = 0,
             error_bound: absolute.Measurement = .none,
             holed_extrusion: bool = false,
+            oblique_extrusion: bool = false,
             // Placement-only residual from a completed local mesh through SI upload.
             // It confers no source, profile, opening or Boolean approval.
             placement_upload_error: absolute.Bound = .{ 0, 0, 0 },
@@ -1257,6 +1258,15 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 var loss_checked = false;
                 var recovered = false;
                 const render_checked: RenderBuildError!void = render_check: {
+                    if (data.geometry_precision.items[instance.geometry_index].oblique_extrusion) {
+                        const g = instance.geometry_index;
+                        const fields = data.vertex_data.chunks.items[data.geometry_vertex_chunk_indices.items[g]][@as(usize, data.geometry_vertex_offsets.items[g]) * data.vertex_stride ..];
+                        const corners = data.indices.chunks.items[data.geometry_index_chunk_indices.items[g]][data.geometry_index_offsets.items[g]..][0..data.geometry_index_counts.items[g]];
+                        if (!try @import("slab_source.zig").boundsPlacedPrism(data.abi_allocator, fields, data.vertex_stride, data.geometry_vertex_counts.items[g], corners, data.geometry_vertex_offsets.items[g], serialized)) {
+                            failure_detail.* = .render_precision;
+                            break :instance_check error.IncompleteGeometry;
+                        }
+                    }
                     if (marker == null and !placement_stage and (legacy_measured or (data.coordinate_to_origin and !ordinary_faceted and !measured_extrude and !measured_sweep))) {
                         const g = instance.geometry_index;
                         const chunk = data.vertex_data.chunks.items[data.geometry_vertex_chunk_indices.items[g]];
@@ -1942,6 +1952,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                         try appendChecked(RenderPrecision, abi_allocator, &geometry_precision, .{
                             .error_bound = if (measured != null) .{ .source = .{ 0, 0, 0 } } else .none,
                             .holed_extrusion = holed_extrusion,
+                            .oblique_extrusion = group.mesh.oblique,
                             // Numeric property of these immutable uploaded fields, not source approval.
                             .minimum_altitude = if (nonvoided_extrude or (measured == null and coordinate_to_origin)) renderMinimumAltitude(vertex_output.items, index_output.items, vertex_stride, vertex_offset) else 0,
                             .magnitude = .{

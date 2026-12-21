@@ -90,7 +90,7 @@ fn tessellateExtrude(
         n.extrude.dir,
         n.extrude.depth,
     ) catch |err| fallback: {
-        try errors.propagateResource(err);
+        try errors.propagateExtrude(err);
         break :fallback null;
     };
 }
@@ -443,7 +443,7 @@ fn tessellateCompatibleHostVoids(
     mesh_alloc: std.mem.Allocator,
     issues: ?*diagnostics.Issues,
     quality: ?curve_quality.Resolved,
-) error{ OutOfMemory, GeometryTooLarge }!?Mesh {
+) error{ OutOfMemory, GeometryTooLarge, IncompleteGeometry }!?Mesh {
     return tessellateCompatibleHostVoidsMeasured(file, alloc, host, host_ex, existing_holes, world_to_host, openings_index, mesh_alloc, issues, quality, null);
 }
 
@@ -459,7 +459,7 @@ fn tessellateCompatibleHostVoidsMeasured(
     issues: ?*diagnostics.Issues,
     quality: ?curve_quality.Resolved,
     measured: ?*?absolute.Bound,
-) error{ OutOfMemory, GeometryTooLarge }!?Mesh {
+) error{ OutOfMemory, GeometryTooLarge, IncompleteGeometry }!?Mesh {
     if (host_ex.base_loop.len < 3) return null;
     const host_axis = vec.normalize(host_ex.dir) orelse return null;
     const host_plane = vec.dot(host_ex.base_loop[0], host_axis);
@@ -552,7 +552,7 @@ fn tessellateCompatibleHostVoidsMeasured(
         host_ex.depth,
         measured,
     ) catch |err| fallback: {
-        try errors.propagateResource(err);
+        try errors.propagateExtrude(err);
         break :fallback null;
     };
 }
@@ -1079,7 +1079,7 @@ fn tessellateGeneralHostVoids(
         host_ex.dir,
         host_ex.depth,
     ) catch |err| {
-        try errors.propagateResource(err);
+        try errors.propagateExtrude(err);
         return null;
     };
     errdefer mesh.deinit();
@@ -4004,7 +4004,7 @@ fn mapBodyItemMeshWithBooleans(
             ex.dir,
             ex.depth,
         ) catch |err| {
-            try errors.propagateResource(err);
+            try errors.propagateExtrude(err);
             return null;
         };
         errdefer mesh.deinit();
@@ -4697,7 +4697,7 @@ fn mapExtrudeWithVoidsMeshMeasured(
         depth,
         measured,
     ) catch |err| fallback: {
-        try errors.propagateResource(err);
+        try errors.propagateExtrude(err);
         break :fallback null;
     }) orelse fallback: {
         if (used_precision) return error.IncompleteGeometry;
@@ -4711,7 +4711,7 @@ fn mapExtrudeWithVoidsMeshMeasured(
             dir,
             depth,
         ) catch |err| {
-            try errors.propagateResource(err);
+            try errors.propagateExtrude(err);
             return null;
         });
     };
@@ -5193,7 +5193,8 @@ fn walkElementGroupedCore(
         // A map shares one source between occurrences. Check what its author
         // stated before choosing a reader, so no reader decides validity.
         if (!bake_product_placement and bi.via_map and bi.item.isType("IFCEXTRUDEDAREASOLID") and hasVoidedProfile(file, bi.item)) {
-            if (try mapping_mod.voidedExtrusionDefect(file, alloc, bi.item, context.curve_quality)) |defect| {
+            const precision = ordinaryProductPrecision(file, inst, bi.item, false) catch null;
+            if (try mapping_mod.voidedExtrusionDefect(file, alloc, bi.item, precision, context.curve_quality)) |defect| {
                 const observed = observer orelse return error.IncompleteGeometry;
                 item_issues.addDetail(.invalid_geometry, defect.detail, defect.id);
                 observed.item(bi.item.id, .failed, item_issues);
@@ -5421,6 +5422,7 @@ fn walkElementGroupedCore(
                 }
                 const structurally_valid = valid: {
                     mesh.validateForExport() catch break :valid false;
+                    if (mesh.oblique and !try @import("slab_source.zig").boundsStoredPrism(alloc, mesh.verts, mesh.tris)) break :valid false;
                     for (mesh.norms) |component| if (!std.math.isFinite(component)) break :valid false;
                     break :valid true;
                 };

@@ -506,25 +506,57 @@ const Plane = struct {
     sweep: Box,
     tangent: Box,
 
+    fn init(sweep: Box, tangent: Point) Plane {
+        return .{ .sweep = sweep, .tangent = .{ frame.exact(tangent[0]), frame.exact(tangent[1]), frame.exact(tangent[2]) } };
+    }
+
     /// Side of the plane through `from`, scaled by a positive length.
     fn offset(self: Plane, point: Box, from: Box) I {
         return dot(self.sweep, cross(self.tangent, minus(point, from)));
     }
+
+    /// Offsets of a whole side, whose vertices are its two sweeps.
+    fn extent(self: Plane, points: []const Box, p: usize, q: usize, from: Box) I {
+        var out = self.offset(points[2 * p], from);
+        for ([3]usize{ 2 * p + 1, 2 * q, 2 * q + 1 }) |id| {
+            const value = self.offset(points[id], from);
+            out.low = rounding.minF64(out.low, value.low);
+            out.high = rounding.maxF64(out.high, value.high);
+        }
+        return out;
+    }
 };
 
-/// Prove that a single-ring prism bounds one outward solid when its vertices
-/// need not form flat or congruent caps. `points` interleaves base and top.
+/// A side of the prism with its reach across two fixed families of planes.
+const Side = struct {
+    from: u32,
+    to: u32,
+    reach: [2]I,
+
+    fn before(_: void, a: Side, b: Side) bool {
+        return a.reach[0].low < b.reach[0].low;
+    }
+};
+
+const max_side_pairs = 1 << 26;
+
+/// Prove that a prism, with or without holes, bounds one outward solid when
+/// its vertices need not form flat or congruent caps. `points` interleaves
+/// base and top. The caller vouches for the producer's topology: each cap is a
+/// triangulation bounded by the rings, and each ring edge has one side.
 ///
 /// Every point of a side is a point of its base edge plus a part of a sweep
 /// between that edge's two endpoint sweeps. The box `sweep` holds all of them.
-/// - Each cap triangle faces its way, seen along every sweep in the box, and
-///   the sides are separated by planes parallel to it. So each cap is simple
-///   seen along any side, and a side can meet its cap only in their own edge.
-/// - The same planes keep the sides apart, except in a shared vertical edge.
+/// - Planes parallel to every sweep keep all sides apart, within a ring and
+///   between rings, except in a shared vertical edge. So the rings are simple
+///   and disjoint, seen along any sweep.
+/// - One ring runs around the material and every other ring around a hole. With
+///   each cap triangle facing its way, no point of a cap is covered twice. So a
+///   side can meet a cap only in their own edge.
 /// - One plane separates the caps, and the enclosed volume is positive.
 /// Ordinary arithmetic only proposes planes. Intervals decide, and a box that
 /// touches a plane is a refusal.
-fn boundsSolid(points: []const Box, indices: []const u32, vertex_offset: u32) bool {
+fn boundsSolid(a: std.mem.Allocator, points: []const Box, indices: []const u32, vertex_offset: u32) error{OutOfMemory}!bool {
     const n = points.len / 2;
     const origin = points[0];
     var sweep = minus(points[1], origin);
@@ -534,23 +566,52 @@ fn boundsSolid(points: []const Box, indices: []const u32, vertex_offset: u32) bo
     };
     for (sweep) |component| if (!frame.finite(component)) return false;
 
+    // The winding of a side gives its ring's direction around the material.
+    const none = std.math.maxInt(u32);
+    const next = try a.alloc(u32, n);
+    defer a.free(next);
+    @memset(next, none);
+    const halves = try a.alloc(Box, n);
+    defer a.free(halves);
+
     var volume = frame.exact(0);
     var up: Point = .{ 0, 0, 0 };
-    for (0..indices.len / 3) |ti| {
+    for (0..2) |pass| for (0..indices.len / 3) |ti| {
         const raw = indices[3 * ti ..][0..3];
         const ids = [3]u32{ raw[0] - vertex_offset, raw[1] - vertex_offset, raw[2] - vertex_offset };
+        const tops = ids[0] % 2 + ids[1] % 2 + ids[2] % 2;
+        // Sides standing on a base edge come first, then the other halves.
+        if (pass == @intFromBool(tops == 1)) continue;
         const area = cross(minus(points[ids[1]], points[ids[0]]), minus(points[ids[2]], points[ids[0]]));
         volume = frame.add(volume, dot(minus(points[ids[0]], origin), area));
-        if (ids[0] % 2 != ids[1] % 2 or ids[1] % 2 != ids[2] % 2) continue;
-        const facing = dot(area, sweep);
-        if (!frame.finite(facing)) return false;
-        if (ids[0] % 2 == 0) {
-            if (facing.high >= 0) return false;
-        } else {
-            if (facing.low <= 0) return false;
-            up = vec.add(up, low(area));
+        if (tops == 0 or tops == 3) {
+            const facing = dot(area, sweep);
+            if (!frame.finite(facing)) return false;
+            if (tops == 0) {
+                if (facing.high >= 0) return false;
+            } else {
+                if (facing.low <= 0) return false;
+                up = vec.add(up, low(area));
+            }
+            continue;
         }
-    }
+        // The odd corner out starts this order of the triangle.
+        const apex: usize = for (ids, 0..) |id, k| {
+            if ((id % 2 == 1) == (tops == 1)) break k;
+        } else unreachable;
+        const first = ids[(apex + 1) % 3] / 2;
+        const second = ids[(apex + 2) % 3] / 2;
+        if (tops == 1) {
+            if (next[first] != none or first == second) return false;
+            next[first] = second;
+            halves[first] = area;
+        } else {
+            // Both halves of a side face one way, so it does not fold.
+            if (next[second] != first) return false;
+            const both = Box{ frame.add(area[0], halves[second][0]), frame.add(area[1], halves[second][1]), frame.add(area[2], halves[second][2]) };
+            if (!(dot(area, both).low > 0) or !(dot(halves[second], both).low > 0)) return false;
+        }
+    };
     if (!frame.finite(volume) or volume.low <= 0) return false;
     var base = -std.math.inf(f64);
     var top = std.math.inf(f64);
@@ -561,49 +622,126 @@ fn boundsSolid(points: []const Box, indices: []const u32, vertex_offset: u32) bo
     }
     if (base >= top) return false;
 
+    // Exactly one ring may run around the material.
+    const seen = try a.alloc(bool, n);
+    defer a.free(seen);
+    @memset(seen, false);
+    var around: usize = 0;
+    for (0..n) |start| {
+        if (seen[start]) continue;
+        var areas = [2]I{ frame.exact(0), frame.exact(0) };
+        var at = start;
+        while (true) {
+            if (next[at] == none or seen[at]) return false;
+            seen[at] = true;
+            const after = next[at];
+            for (&areas, 0..) |*area, cap| {
+                const from = points[2 * start + cap];
+                area.* = frame.add(area.*, dot(sweep, cross(minus(points[2 * at + cap], from), minus(points[2 * after + cap], from))));
+            }
+            at = after;
+            if (at == start) break;
+        }
+        if (areas[0].low > 0 and areas[1].low > 0) {
+            around += 1;
+        } else if (!(areas[0].high < 0 and areas[1].high < 0)) return false;
+    }
+    if (around != 1) return false;
+
     // Plane proposals live in the view along the sweep, relative to one vertex.
     const along = vec.normalize(low(sweep)) orelse return false;
-    var view: [max_points]Point = undefined;
-    for (view[0..n], 0..) |*out, i| {
+    const view = try a.alloc(Point, n);
+    defer a.free(view);
+    for (view, 0..) |*out, i| {
         const p = low(minus(points[2 * i], origin));
         out.* = vec.sub(p, vec.scale(along, vec.dot(p, along)));
     }
-    for (0..n) |i| {
-        const after_i = (i + 1) % n;
-        for (i + 1..n) |k| {
-            const after_k = (k + 1) % n;
-            const shared: ?usize = if (after_i == k) k else if (after_k == i) i else null;
-            const across = if (shared) |s| corner: {
-                const first = if (s == i) after_i else i;
-                const second = if (s == k) after_k else k;
-                break :corner vec.sub(vec.normalize(vec.sub(view[first], view[s])) orelse return false, vec.normalize(vec.sub(view[second], view[s])) orelse return false);
-            } else separation(view[i], view[after_i], view[k], view[after_k]);
-            const tangent = vec.cross(across, along);
-            const plane: Plane = .{ .sweep = sweep, .tangent = .{ frame.exact(tangent[0]), frame.exact(tangent[1]), frame.exact(tangent[2]) } };
-            if (shared) |s| {
-                const first = if (s == i) after_i else i;
-                const second = if (s == k) after_k else k;
-                for (0..2) |cap| {
-                    if (!(plane.offset(points[2 * first + cap], points[2 * s + cap]).low > 0)) return false;
-                    if (!(plane.offset(points[2 * second + cap], points[2 * s + cap]).high < 0)) return false;
-                }
-            } else {
-                var near = std.math.inf(f64);
-                var far = -std.math.inf(f64);
-                for ([4]usize{ 2 * i, 2 * i + 1, 2 * after_i, 2 * after_i + 1 }) |id| {
-                    const value = plane.offset(points[id], points[2 * i]);
-                    if (!frame.finite(value)) return false;
-                    near = rounding.minF64(near, value.low);
-                }
-                for ([4]usize{ 2 * k, 2 * k + 1, 2 * after_k, 2 * after_k + 1 }) |id| {
-                    const value = plane.offset(points[id], points[2 * i]);
-                    if (!frame.finite(value)) return false;
-                    far = rounding.maxF64(far, value.high);
-                }
-                if (near <= far) return false;
-            }
+    // Two fixed families of planes settle nearly all pairs of a large profile.
+    const u = vec.normalize(vec.sub(view[next[0]], view[0])) orelse return false;
+    const fixed = [2]Plane{ .init(sweep, u), .init(sweep, vec.cross(along, u)) };
+    const sides = try a.alloc(Side, n);
+    defer a.free(sides);
+    for (sides, next, 0..) |*side, to, i| {
+        side.* = .{ .from = @intCast(i), .to = to, .reach = undefined };
+        for (&side.reach, fixed) |*reach, plane| {
+            reach.* = plane.extent(points, i, to, origin);
+            if (!frame.finite(reach.*)) return false;
         }
     }
+    std.sort.pdq(Side, sides, {}, Side.before);
+    var pairs: usize = 0;
+    for (sides, 0..) |one, index| for (sides[index + 1 ..]) |two| {
+        if (one.reach[0].high < two.reach[0].low) break;
+        pairs += 1;
+        if (pairs > max_side_pairs) return false;
+        const shared: ?u32 = if (one.to == two.from) one.to else if (two.to == one.from) one.from else null;
+        if (shared) |s| {
+            const first = if (s == one.from) one.to else one.from;
+            const second = if (s == two.from) two.to else two.from;
+            const across = vec.sub(vec.normalize(vec.sub(view[first], view[s])) orelse return false, vec.normalize(vec.sub(view[second], view[s])) orelse return false);
+            const plane: Plane = .init(sweep, vec.cross(across, along));
+            for (0..2) |cap| {
+                if (!(plane.offset(points[2 * first + cap], points[2 * s + cap]).low > 0)) return false;
+                if (!(plane.offset(points[2 * second + cap], points[2 * s + cap]).high < 0)) return false;
+            }
+            continue;
+        }
+        if (one.reach[1].high < two.reach[1].low or two.reach[1].high < one.reach[1].low) continue;
+        const plane: Plane = .init(sweep, vec.cross(separation(view[one.from], view[one.to], view[two.from], view[two.to]), along));
+        const near = plane.extent(points, one.from, one.to, points[2 * one.from]);
+        const far = plane.extent(points, two.from, two.to, points[2 * one.from]);
+        if (!frame.finite(near) or !frame.finite(far) or near.low <= far.high) return false;
+    };
+    return true;
+}
+
+/// `boundsSolid` for an extrusion as its producers store it: base and top
+/// interleaved, one ring after the other. The proof also covers storing the
+/// same vertices again in another length unit. A cap moved exactly along an
+/// axis cannot change sides, so this accepts it and leaves the shape of its
+/// profile to the coordinate screens that run before the producer.
+pub fn boundsStoredPrism(a: std.mem.Allocator, fields: []const f32, indices: []const u32) error{OutOfMemory}!bool {
+    if (axisTranslation(fields)) return true;
+    const points = try a.alloc(Box, fields.len / 3);
+    defer a.free(points);
+    for (points, 0..) |*point, i| for (point, fields[3 * i ..][0..3]) |*out, value| {
+        if (!std.math.isFinite(value)) return false;
+        const again = @abs(@as(f64, value)) * 0x1p-23;
+        out.* = .{ .low = value - again, .high = value + again };
+    };
+    return boundsProducedPrism(a, points, indices, 0);
+}
+
+/// `boundsSolid` for every order in which a renderer may place the vertices
+/// with one column-major matrix.
+pub fn boundsPlacedPrism(a: std.mem.Allocator, fields: []const f32, stride: usize, count: usize, indices: []const u32, vertex_offset: u32, matrix: []const f32) error{OutOfMemory}!bool {
+    const points = try a.alloc(Box, count);
+    defer a.free(points);
+    for (points, 0..) |*point, i| for (point, 0..) |*out, k| {
+        out.* = rounding.rowInterval(.{ matrix[k], matrix[4 + k], matrix[8 + k], matrix[12 + k] }, fields[i * stride ..][0..3].*) orelse return false;
+    };
+    return boundsProducedPrism(a, points, indices, vertex_offset);
+}
+
+fn boundsProducedPrism(a: std.mem.Allocator, points: []const Box, indices: []const u32, vertex_offset: u32) error{OutOfMemory}!bool {
+    if (points.len < 6 or points.len % 2 != 0 or indices.len % 3 != 0) return false;
+    for (indices) |id| if (id < vertex_offset or id - vertex_offset >= points.len) return false;
+    return boundsSolid(a, points, indices, vertex_offset);
+}
+
+fn axisTranslation(fields: []const f32) bool {
+    if (fields.len < 6) return false;
+    var axis: ?usize = null;
+    for (0..3) |k| if (fields[k] != fields[3 + k]) {
+        if (axis != null) return false;
+        axis = k;
+    };
+    const along = axis orelse return false;
+    var i: usize = 0;
+    while (i + 6 <= fields.len) : (i += 6) for (0..3) |k| {
+        if (fields[i + k] != fields[if (k == along) k else i + 3 + k]) return false;
+        if (k == along and fields[i + 3 + k] != fields[3 + k]) return false;
+    };
     return true;
 }
 
@@ -728,7 +866,7 @@ fn verifySweepData(comptime metric: bool, a: std.mem.Allocator, witness: *const 
     if (translated) return true;
     // The same proof on the source and on the stored vertices, with the same
     // winding, also proves that rounding kept the solid's orientation.
-    return witness.ring_lens.len == 1 and boundsSolid(witness.boxes, indices, vertex_offset) and boundsSolid(possible, indices, vertex_offset);
+    return try boundsSolid(a, witness.boxes, indices, vertex_offset) and try boundsSolid(a, possible, indices, vertex_offset);
 }
 
 /// Strict interpreted single-ring prism domain. No selected precision is read

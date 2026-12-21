@@ -13,6 +13,10 @@ pub const Mesh = struct {
     /// Optional exact min/max of finite `verts` (`[min_x, min_y, min_z, max_x, max_y, max_z]`),
     /// populated by `MapMeshCache` for pre-validated canonical identity masters.
     raw_bounds: ?[6]f32 = null,
+    /// An extrusion that leans more than 45 degrees from its cap normal, still
+    /// laid out as its producer made it. Its solid is proved as stored, but a
+    /// later rounding can turn it inside out, so each one owes a new proof.
+    oblique: bool = false,
 
     /// A successfully evaluated empty solid owns no allocations.
     pub fn empty(allocator: std.mem.Allocator) Mesh {
@@ -63,7 +67,9 @@ pub const Mesh = struct {
     }
 
     pub fn clone(self: Mesh, allocator: std.mem.Allocator) !Mesh {
-        return initCopy(allocator, self.verts, self.norms, self.tris);
+        var copy = try initCopy(allocator, self.verts, self.norms, self.tris);
+        copy.oblique = self.oblique;
+        return copy;
     }
 
     /// Validate the structural and numeric invariants required by exporters.

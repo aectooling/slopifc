@@ -231,6 +231,84 @@ test "malformed mapped voided profiles are refused whichever route could read th
     try expectRenderRejected(comptime voidedSlab(.{ .hole = "(50.,50.,1.),(150.,50.),(150.,150.),(50.,150.),(50.,50.)" }), .{ .detail = .invalid_point, .sub_id = 24 });
 }
 
+/// The square hole of `voidedSlab` as a polyline, alone or in a composite.
+fn polyline(comptime points: [4][]const u8, comptime in_composite: bool) []const u8 {
+    const id = if (in_composite) "27" else "24";
+    return "#60=" ++ points[0] ++ ";\n#61=" ++ points[1] ++ ";\n#62=" ++ points[2] ++ ";\n#63=" ++ points[3] ++ ";\n" ++
+        "#" ++ id ++ "=IFCPOLYLINE((#60,#61,#62,#63,#60));" ++
+        (if (in_composite) "\n#26=IFCCOMPOSITECURVESEGMENT(.CONTINUOUS.,.T.,#27);\n#24=IFCCOMPOSITECURVE((#26),.F.);" else "");
+}
+
+test "each point of a mapped void boundary is a two-dimensional point" {
+    const flat = [4][]const u8{ "IFCCARTESIANPOINT((50.,50.))", "IFCCARTESIANPOINT((150.,50.))", "IFCCARTESIANPOINT((150.,150.))", "IFCCARTESIANPOINT((50.,150.))" };
+    const lifted = [4][]const u8{ flat[0], flat[1], "IFCCARTESIANPOINT((150.,150.,8.))", flat[3] };
+    const directions = [4][]const u8{ "IFCDIRECTION((50.,50.))", "IFCDIRECTION((150.,50.))", "IFCDIRECTION((150.,150.))", "IFCDIRECTION((50.,150.))" };
+    inline for (.{ false, true }) |nested| {
+        const id = if (nested) 27 else 24;
+        try expectAccepted(comptime voidedSlab(.{ .curve = polyline(flat, nested) }), 0.005e9, 1e-5);
+        try expectRenderRejected(comptime voidedSlab(.{ .curve = polyline(lifted, nested) }), .{ .detail = .invalid_point, .sub_id = id });
+        try expectRenderRejected(comptime voidedSlab(.{ .curve = polyline(directions, nested) }), .{ .detail = .invalid_point, .sub_id = id });
+    }
+    // An indexed segment on a list of three-dimensional points.
+    try expectRenderRejected(comptime voidedSlab(.{ .curve =
+        \\#28=IFCCARTESIANPOINTLIST3D(((50.,50.,0.),(150.,50.,0.),(150.,150.,0.),(50.,150.,0.),(50.,50.,0.)));
+        \\#27=IFCINDEXEDPOLYCURVE(#28,$,$);
+        \\#26=IFCCOMPOSITECURVESEGMENT(.CONTINUOUS.,.T.,#27);
+        \\#24=IFCCOMPOSITECURVE((#26),.F.);
+    }), .{ .detail = .invalid_point, .sub_id = 27 });
+}
+
+/// Two half circles around (100, 100), centred by the placement `position`.
+fn circular(comptime position: []const u8) []const u8 {
+    return "#60=IFCCARTESIANPOINT((100.,100.));\n#61=IFCCARTESIANPOINT((100.,100.,8.));\n#62=" ++ position ++ ";\n" ++
+        \\#63=IFCCIRCLE(#62,50.);
+        \\#64=IFCTRIMMEDCURVE(#63,(IFCPARAMETERVALUE(0.)),(IFCPARAMETERVALUE(3.141592653589793)),.T.,.PARAMETER.);
+        \\#65=IFCTRIMMEDCURVE(#63,(IFCPARAMETERVALUE(3.141592653589793)),(IFCPARAMETERVALUE(6.283185307179586)),.T.,.PARAMETER.);
+        \\#66=IFCCOMPOSITECURVESEGMENT(.CONTINUOUS.,.T.,#64);
+        \\#67=IFCCOMPOSITECURVESEGMENT(.CONTINUOUS.,.T.,#65);
+        \\#24=IFCCOMPOSITECURVE((#66,#67),.F.);
+    ;
+}
+
+test "an arc of a mapped void boundary lies in the profile plane" {
+    try expectAccepted(comptime voidedSlab(.{ .curve = circular("IFCAXIS2PLACEMENT2D(#60,$)") }), 0.0052146e9, 1e-3);
+    try expectRenderRejected(comptime voidedSlab(.{ .curve = circular("IFCAXIS2PLACEMENT2D(#61,$)") }), .{ .detail = .invalid_point, .sub_id = 64 });
+    try expectRenderRejected(comptime voidedSlab(.{ .curve = circular("IFCAXIS2PLACEMENT3D(#61,$,$)") }), .{ .detail = .invalid_point, .sub_id = 64 });
+}
+
+test "indexed segments of a mapped void boundary continue one another" {
+    inline for (.{
+        "IFCLINEINDEX((1,2,3)),IFCLINEINDEX((3,4,1))",
+        "IFCLINEINDEX((1,2)),IFCLINEINDEX((2,3)),IFCLINEINDEX((3,4)),IFCLINEINDEX((4,5))",
+    }) |segments| try expectAccepted(comptime voidedSlab(.{ .curve = "#24=IFCINDEXEDPOLYCURVE(#23,(" ++ segments ++ "),.F.);" }), 0.005e9, 1e-5);
+    // The third point is the arc's middle, on the circle about (100, 100).
+    const corner = "(50.,50.),(150.,50.),(170.71067811865476,100.),(150.,150.),(50.,150.)";
+    try expectAccepted(comptime voidedSlab(.{ .hole = corner, .curve = "#24=IFCINDEXEDPOLYCURVE(#23,(IFCLINEINDEX((1,2)),IFCARCINDEX((2,3,4)),IFCLINEINDEX((4,5,1))),.F.);" }), 0.0048573e9, 1e-3);
+    inline for (.{
+        // The edge from point 2 to point 3 is missing.
+        "IFCLINEINDEX((1,2)),IFCLINEINDEX((3,4,1))",
+        // Equal coordinates do not join segments. Their indices do.
+        "IFCLINEINDEX((1,2,3,4,5)),IFCLINEINDEX((1,2))",
+        "IFCLINEINDEX((1,2)),IFCARCINDEX((3,4,1))",
+        "IFCARCINDEX((1,2,3)),IFCLINEINDEX((4,1))",
+        "IFCLINEINDEX((1,2,3,4)),IFCLINEINDEX((4)),IFCLINEINDEX((4,1))",
+        "IFCARCINDEX((1,2,3,4)),IFCLINEINDEX((4,1))",
+        "IFCARCINDEX((1,2)),IFCLINEINDEX((2,3,4,1))",
+    }) |segments| try expectRenderRejected(comptime voidedSlab(.{ .curve = "#24=IFCINDEXEDPOLYCURVE(#23,(" ++ segments ++ "),.F.);" }), .{ .detail = .invalid_index, .sub_id = 24 });
+}
+
+test "a mapped void boundary closes within the declared precision" {
+    // The gap is 0.00000009 mm, which the ring reader treats as one point.
+    const near = "(50.,50.),(150.,50.),(150.,150.),(50.,150.),(50.00000009,50.)";
+    inline for (.{ "$", composite }) |curve| {
+        const source = comptime voidedSlab(.{ .hole = near, .curve = if (curve.len == 1) "#24=IFCINDEXEDPOLYCURVE(#23,$,$);" else curve });
+        try expectAccepted(source, 0.005e9, 1e-5);
+        const precise = try std.mem.replaceOwned(u8, a, source, "'Model',3,0.01,", "'Model',3,1.E-9,");
+        defer a.free(precise);
+        try expectRenderRejected(precise, .{ .detail = .invalid_composite_closure, .sub_id = 24 });
+    }
+}
+
 test "thin pipe along a slightly tilted axis is measured (#29)" {
     try expectAccepted(comptime model(millimetres, "0.01", "1.,0.,0.", "#40",
         \\#20=IFCCIRCLEPROFILEDEF(.AREA.,$,$,9.525);
@@ -363,6 +441,52 @@ fn ringCube(comptime units: []const u8, comptime outer: []const u8, comptime inn
         "#70=IFCCLOSEDSHELL((#60,#61,#62,#63,#64,#65" ++ (if (filled) ",#66" else "") ++ "));");
 }
 
+/// A thin sheet with a square hole, tilted and swept almost within its plane.
+fn tiltedSheet(comptime profile: []const u8, comptime item: []const u8) []const u8 {
+    return model(metres, "0.01", "1.,0.,0.", item, "#20=" ++ profile ++ ";\n" ++
+        \\#50=IFCCARTESIANPOINTLIST2D(((0.,0.),(11.,0.),(11.,11.),(0.,11.),(0.,0.)));
+        \\#51=IFCCARTESIANPOINTLIST2D(((2.,2.),(8.,2.),(8.,8.),(2.,8.),(2.,2.)));
+        \\#52=IFCCARTESIANPOINTLIST2D(((0.,0.),(5.,0.),(5.,5.),(0.,5.),(0.,0.)));
+        \\#21=IFCINDEXEDPOLYCURVE(#50,$,$);
+        \\#22=IFCINDEXEDPOLYCURVE(#51,$,$);
+        \\#23=IFCINDEXEDPOLYCURVE(#52,$,$);
+        \\#30=IFCCARTESIANPOINT((0.,0.,16384.));
+        \\#31=IFCDIRECTION((-0.00109,0.,1.));
+        \\#32=IFCDIRECTION((1.,0.,0.00109));
+        \\#33=IFCAXIS2PLACEMENT3D(#30,#31,#32);
+        \\#34=IFCDIRECTION((16.,0.,0.000138125));
+        \\#40=IFCEXTRUDEDAREASOLID(#20,#33,#34,16.000009656);
+    ++ "\n" ++ mapped);
+}
+
+fn expectRenderRefused(source: []const u8) !void {
+    for ([_]diag.Mode{ .best_effort, .strict }) |mode| {
+        var file = try parser.parseBytes(a, source, "refused.ifc");
+        defer file.deinit();
+        var report = diag.Report{ .mode = mode };
+        if (native.buildReported(a, &file, flags, null, &report)) |built| {
+            var result = built;
+            defer result.render_storage.deinit(a);
+            try std.testing.expectEqual(diag.Mode.best_effort, mode);
+            try std.testing.expectEqual(@as(u32, 0), result.render.instance_count);
+        } else |err| {
+            try std.testing.expectEqual(error.IncompleteGeometry, err);
+            try std.testing.expectEqual(diag.Mode.strict, mode);
+        }
+    }
+}
+
+test "a holed near-tangent sweep is never exported inside out" {
+    inline for (.{ "#83", "#40" }) |item| {
+        const origin = flags | @import("prepared_geometry.zig").prepare_flag_coordinate_to_origin;
+        // Rendered 16 km from the origin, f32 positions cannot hold the height.
+        try expectRenderRefused(comptime tiltedSheet("IFCARBITRARYPROFILEDEFWITHVOIDS(.AREA.,$,#21,(#22))", item));
+        try expectRenderRefused(comptime tiltedSheet("IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#23)", item));
+        try expectAcceptedIn(origin, comptime tiltedSheet("IFCARBITRARYPROFILEDEFWITHVOIDS(.AREA.,$,#21,(#22))", item), 85 * 0.000138125, 1e-2);
+        try expectAcceptedIn(origin, comptime tiltedSheet("IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#23)", item), 25 * 0.000138125, 1e-2);
+    }
+}
+
 test "faceted cube without a length unit is read in metres (#29, BRP003)" {
     try expectAccepted(comptime ringCube("", "-1.", "-1.", true), 8, 1e-6);
     try expectAccepted(comptime ringCube(metres, "-1.", "-1.", true), 8, 1e-6);
@@ -477,6 +601,28 @@ test "invalid geometry never defaults to an unspecified detail" {
         issues.addDetail(.invalid_geometry, detail, 1);
         try std.testing.expect(issues.retains(.invalid_geometry, detail));
     }
+    // More causes than an item keeps. The lost one still names its stage.
+    issues = .{};
+    for ([_]diag.Detail{ .missing_reference, .invalid_point, .invalid_index, .invalid_attribute }, 1..) |detail, id| issues.addDetail(.dropped_profile, detail, id);
+    issues.addDetail(.invalid_geometry, .precision_loss, 9);
+    try std.testing.expect(!issues.retains(.invalid_geometry, .precision_loss));
+    const Bits = @TypeOf(issues.detailsMask(.invalid_geometry));
+    try std.testing.expectEqual(@as(Bits, 1) << @intCast(@backingInt(diag.Detail.source_walk)), issues.detailsMask(.invalid_geometry));
+    issues.addDetail(.face_void_fallback, .unsupported_void, 9);
+    try std.testing.expectEqual(@as(Bits, 1) << @intCast(@backingInt(diag.Detail.unspecified)), issues.detailsMask(.face_void_fallback));
+    {
+        var records: [8]diag.Record = undefined;
+        var report = diag.Report{ .records = &records };
+        var product = diag.Product{ .report = &report, .id = 5 };
+        product.item(6, .failed, issues);
+        _ = product.finishExcluded();
+        var found = false;
+        for (report.details()) |record| if (record.reason == .invalid_geometry) {
+            try std.testing.expectEqual(diag.Detail.source_walk, record.detail);
+            found = true;
+        };
+        try std.testing.expect(found);
+    }
     var records: [1]diag.Record = undefined;
     var report = diag.Report{ .records = &records };
     var product = diag.Product{ .report = &report, .id = 5 };
@@ -490,7 +636,12 @@ const exact = @import("source_frame.zig").exact;
 
 /// Prove a prism whose stored vertices are rounded to `Stored`, then moved by `offsets`.
 fn proveSweep(comptime Stored: type, points: []const [3]f64, sweep: [3]f64, offsets: []const struct { usize, [3]f64 }) !bool {
-    var mesh = try pure_mesh.tessellateExtrude(a, a, points, sweep, @sqrt(sweep[0] * sweep[0] + sweep[1] * sweep[1] + sweep[2] * sweep[2]));
+    // Only the triangles are used, so build them where any height survives.
+    var near: [8][3]f64 = undefined;
+    for (near[0..points.len], points) |*out, point| for (out, point, points[0]) |*value, coordinate, first| {
+        value.* = coordinate - first;
+    };
+    var mesh = try pure_mesh.tessellateExtrude(a, a, near[0..points.len], sweep, @sqrt(sweep[0] * sweep[0] + sweep[1] * sweep[1] + sweep[2] * sweep[2]));
     defer mesh.deinit();
     var source: [16][3]f64 = undefined;
     var stored: [16][3]f64 = undefined;
@@ -548,4 +699,32 @@ test "sweep domain refuses a prism that rounding turned inside out" {
     const raised = [3]f64{ 0, 0, 0.0006 };
     const lowered = [3]f64{ 0, 0, -0.0006 };
     try std.testing.expect(!try proveSweep(f64, &square, .{ 0, 0, 0.001 }, &.{ .{ 0, raised }, .{ 4, raised }, .{ 3, lowered }, .{ 7, lowered } }));
+}
+
+test "a holed prism is proved across its rings" {
+    const outer = [_][3]f64{ .{ 0, 0, 0 }, .{ 10, 0, 0 }, .{ 10, 10, 0 }, .{ 0, 10, 0 } };
+    const left = [_][3]f64{ .{ 1, 1, 0 }, .{ 4.99, 1, 0 }, .{ 4.99, 9, 0 }, .{ 1, 9, 0 } };
+    const right = [_][3]f64{ .{ 5.01, 1, 0 }, .{ 9.99, 1, 0 }, .{ 9.99, 9, 0 }, .{ 5.01, 9, 0 } };
+    var mesh = try pure_mesh.tessellateExtrudeWithHoles(a, a, &outer, &.{ &left, &right }, .{ 1, 2, 4 }, 5);
+    defer mesh.deinit();
+    try std.testing.expect(try slab.boundsStoredPrism(a, mesh.verts, mesh.tris));
+    // Base vertices of the two holes start at 8 and 16, two apart.
+    const moves = [_]struct { vertex: usize, by: f32, sound: bool }{
+        .{ .vertex = 11, .by = 0.003, .sound = true }, // within the web between the holes
+        .{ .vertex = 11, .by = 0.05, .sound = false }, // through the web into the other hole
+        .{ .vertex = 19, .by = 0.003, .sound = true }, // within the rim
+        .{ .vertex = 19, .by = 0.05, .sound = false }, // out through the outer side
+    };
+    for (moves) |move| for (0..2) |whole| {
+        // Move one top vertex, or its whole vertical edge.
+        const kept = mesh.verts[3 * (move.vertex - 1) ..][0..6].*;
+        defer mesh.verts[3 * (move.vertex - 1) ..][0..6].* = kept;
+        mesh.verts[3 * move.vertex] += move.by;
+        if (whole == 1) mesh.verts[3 * (move.vertex - 1)] += move.by;
+        try std.testing.expectEqual(move.sound, try slab.boundsStoredPrism(a, mesh.verts, mesh.tris));
+    };
+    // The same solid with its faces turned inwards.
+    var i: usize = 0;
+    while (i < mesh.tris.len) : (i += 3) std.mem.swap(u32, &mesh.tris[i], &mesh.tris[i + 1]);
+    try std.testing.expect(!try slab.boundsStoredPrism(a, mesh.verts, mesh.tris));
 }

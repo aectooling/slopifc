@@ -197,8 +197,8 @@ pub fn origin(reason: Reason, detail: Detail) Origin {
 pub const Issues = struct {
     bits: u32 = 0,
     // Four sparse causes, ranked independently of arrival order. Terminal and
-    // model causes evict unknown, engine, then tolerance causes. Lost reasons
-    // remain unspecified; overflow_bits also signals incomplete detail capture.
+    // model causes evict unknown, engine, then tolerance causes. Lost details
+    // read as unspecified (see detailsMask); overflow_bits also signals incomplete detail capture.
     cause_ids: [4]u64 = undefined,
     cause_reasons: [4]Reason = undefined,
     cause_details: [4]Detail = undefined,
@@ -257,7 +257,10 @@ pub const Issues = struct {
         for (self.cause_reasons[0..self.cause_count], self.cause_details[0..self.cause_count]) |r, d| if (r == reason) {
             mask |= @as(u64, 1) << @intCast(@backingInt(d));
         };
-        if (self.overflow_bits & (@as(u32, 1) << @intCast(@backingInt(reason))) != 0 and mask == 0) mask |= 1;
+        // A lost detail is unspecified, except that invalid geometry always
+        // names at least the stage: the core never leaves it unspecified.
+        const lost: Detail = if (reason == .invalid_geometry) .source_walk else .unspecified;
+        if (self.overflow_bits & (@as(u32, 1) << @intCast(@backingInt(reason))) != 0 and mask == 0) mask |= @as(u64, 1) << @intCast(@backingInt(lost));
         return mask;
     }
     pub fn merge(self: *Issues, other: Issues) void {
