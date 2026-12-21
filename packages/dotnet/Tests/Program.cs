@@ -41,6 +41,25 @@ using (var model = IfcModel.Open(path))
     Check(snapshot.EntityExpressIds.SequenceEqual(new ulong[] { 20 }) && snapshot.IndexChunks.Sum(chunk => chunk.Length) > 0, "geometry");
 }
 
+// Without schema tables, subtype queries report the schema and exact types stay readable.
+foreach (var schema in new[] { "IFC4X3", "IFC4X3_ADD1", "IFC4X3_RC2", "IFC4X2" })
+{
+    var bytes = Encoding.UTF8.GetBytes(File.ReadAllText(path).Replace("FILE_SCHEMA(('IFC4'))", $"FILE_SCHEMA(('{schema}'))"));
+    using var model = IfcModel.Open(bytes);
+    foreach (var action in new Action[]
+    {
+        () => model.QueryType("IfcProduct"),
+        () => model.QueryType("IfcWall"),
+        () => model.PrepareGeometry(new() { EntityTypes = ["IfcWall"] }),
+    })
+        try { action(); throw new Exception($"{schema} subtype query succeeded"); }
+        catch (IfcException error) { Check(error.NativeStatus == 3 && error.Message.Contains($"unsupported IFC schema \"{schema}\""), error.Message); }
+    var wall = model.QueryType("IfcWall", false).Single();
+    Check(model.Schema == schema && wall.ExpressId == 20 && wall.GetAttribute(2).Text == "Wall", "exact type on an unsupported schema");
+    Check(wall.IsA("IfcWall") && !wall.IsA("IfcProduct") && model.QueryType("IfcProduct", false).Count == 0, "exact names on an unsupported schema");
+    Throws<IfcException>(() => IfcEditModel.Open(bytes).Dispose());
+}
+
 var emptyGuidBytes = Encoding.UTF8.GetBytes(File.ReadAllText(path).Replace("'GW'", "''").Replace("'GO'", "$"));
 void CheckEmptyGuid(IIfcReader reader)
 {

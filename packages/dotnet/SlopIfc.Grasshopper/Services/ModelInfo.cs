@@ -12,7 +12,9 @@ public sealed partial class ModelSession
 
     private void ReadModelInfo(long size, CancellationToken token)
     {
-        var projects = reader.QueryType("IfcProject");
+        // Exact queries also read schema releases without generated tables. IfcProject and
+        // IfcBuildingStorey have no subtypes.
+        var projects = reader.QueryType("IfcProject", false);
         projectName = string.Join("; ", projects.Select(p => StringAttribute(p, "Name")));
         var units = new List<string>();
         foreach (var project in projects)
@@ -45,16 +47,24 @@ public sealed partial class ModelSession
             georeferencingSummary = operations.Length == 0 ? "No map conversion authored" : string.Join("\n", operations);
         }
         var productCounts = new Dictionary<string, int>(StringComparer.Ordinal);
-        foreach (var entity in reader.QueryType("IfcProduct"))
+        IReadOnlyList<IfcEntityRef> products = [];
+        string? unavailable = null;
+        try { products = reader.QueryType("IfcProduct"); }
+        // Parser status 3. Edit exceptions number their statuses separately.
+        catch (IfcException error) when (error is not IfcEditException && error.NativeStatus == 3)
+        {
+            unavailable = $"  Unavailable: {error.Message}";
+        }
+        foreach (var entity in products)
         {
             token.ThrowIfCancellationRequested();
             var name = TypeName(entity);
             productCounts[name] = productCounts.GetValueOrDefault(name) + 1;
         }
-        var counts = productCounts.OrderBy(g => g.Key, StringComparer.Ordinal)
+        var counts = unavailable is not null ? [unavailable] : productCounts.OrderBy(g => g.Key, StringComparer.Ordinal)
             .Select(g => $"  {g.Key}: {g.Value.ToString("N0", CultureInfo.InvariantCulture)}").ToArray();
         token.ThrowIfCancellationRequested();
-        var storeys = reader.QueryType("IfcBuildingStorey").Select(e => "  " + StringAttribute(e, "Name") + " #" + e.ExpressId).ToArray();
+        var storeys = reader.QueryType("IfcBuildingStorey", false).Select(e => "  " + StringAttribute(e, "Name") + " #" + e.ExpressId).ToArray();
         info = $"{(source.Virtual ? "Created in memory" : "File")}: {Path}\n{(source.DataOnly ? "Mode: Data only (no geometry)\n" : "")}Size: {size.ToString("N0", CultureInfo.InvariantCulture)} bytes\nProject: {projectName}\nSchema: {Schema}\nEntities: {EntityCount.ToString("N0", CultureInfo.InvariantCulture)}\nUnits: {unitsSummary}\nProducts by type:\n{string.Join("\n", counts)}\nStoreys:\n{string.Join("\n", storeys)}";
     }
 

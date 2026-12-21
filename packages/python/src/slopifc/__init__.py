@@ -138,6 +138,8 @@ _OWNED_ANALYTIC_CONTEXT = 10
 _OWNED_ANALYTIC_RESULT = 11
 # ABI v6 snapshots the complete native last-error buffer, including its NUL.
 _ERROR_SNAPSHOT_CAPACITY = 1024
+# Returned in place of a count by slopifc_file_query_type_ids.
+_QUERY_UNSUPPORTED_SCHEMA = 2**64 - 1
 
 
 class _ValueDescriptor(ctypes.Structure):
@@ -655,7 +657,11 @@ class File:
     def fast_by_type_ids(
         self, type_name: str, include_subtypes: bool = True
     ) -> Union[List[int], "numpy.ndarray"]:
-        """Return ordered IDs for a type, including descendants by default."""
+        """Return ordered IDs for a type, including descendants by default.
+
+        Raises ``ValueError`` when descendants are requested and the file's
+        schema has no generated tables. Exact types can always be queried.
+        """
         key = _encode_type_name(type_name)
         with self._lock:
             return self._type_ids(key, include_subtypes)
@@ -666,6 +672,11 @@ class File:
         required = int(_lib.slopifc_file_query_type_ids(
             self._handle, key, include_subtypes, None, 0
         ))
+        if required == _QUERY_UNSUPPORTED_SCHEMA:
+            raise ValueError(
+                f"unsupported IFC schema {self.schema!r}: subtypes are unknown; "
+                "pass include_subtypes=False to query an exact type"
+            )
         if required == 0:
             return [] if _NUMPY is None else _NUMPY.array([], dtype=_NUMPY.uint64)
 
