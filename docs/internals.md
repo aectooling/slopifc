@@ -55,7 +55,8 @@ Things that work today, and things that don't, listed by feature area.
   B-spline surface. A directrix must lie on that surface within the declared
   precision, or coordinate rounding if none is declared. The check samples
   every directrix segment and closes in on each knot line or profile joint of
-  the surface that it crosses. Polyline corners are mitred and closed
+  the surface that it crosses. The section also follows a roll that begins
+  and ends between two of them. Polyline corners are mitred and closed
   curves have no caps. Start and end parameters may be plain numbers,
   `IfcParameterValue` or `IfcLengthMeasure`. An `IfcPolyline` of n points runs
   from 0 to n - 1, so the parameters 0 and 1 always select its first segment.

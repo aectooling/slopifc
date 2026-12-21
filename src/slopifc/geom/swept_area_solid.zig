@@ -358,6 +358,24 @@ const Reference = union(enum) {
         return false;
     }
 
+    /// Is a place on an edge between two smooth parts, within the tolerance?
+    fn joins(self: Reference, place: Place, tolerance: f64) bool {
+        for (place.uv, place.unit, 0..) |x, size, k| {
+            if (!(size > 0)) continue;
+            const from = x - tolerance / size;
+            const to = x + tolerance / size;
+            switch (self) {
+                .fixed, .plane, .cylinder => return false,
+                .extrusion => if (@floor(from) + 1 < to) return true,
+                .spline => |s| {
+                    var knots = s.between(k, from, to);
+                    if (knots.next() != null) return true;
+                },
+            }
+        }
+        return false;
+    }
+
     /// Where a straight piece passes nearest to p, seen along the direction.
     fn foot(piece: Piece, p: V, direction: V) f64 {
         const s = piece.at(0);
@@ -548,34 +566,51 @@ const Loft = struct {
     /// Most stations up to the end of the current piece.
     count: usize = 0,
     stations: std.ArrayListUnmanaged(Station) = .empty,
+    /// Where the current piece crosses edges between parts of the surface.
+    joints: std.ArrayListUnmanaged(f64) = .empty,
+    /// Its frames in every part that it crosses, in order.
+    nodes: std.ArrayListUnmanaged(Node) = .empty,
+    /// How far from its ends a straight piece takes its frames there.
+    inset: f64 = 0,
+    /// The last place found, to start the next search from.
+    near: ?Place = null,
+
+    const Node = struct { t: f64, frame: Frame };
+    /// More steps than the degree of any part, so that no roll hides in one.
+    const steps = 16;
 
     fn frame(self: *Loft, piece: Piece, t: f64) Error!Frame {
         // A corner of a polygonal reference surface has no normal of its own.
         // Take it just inside each of the two pieces that meet there.
-        const inside = if (piece.shape == .line) std.math.clamp(t, 1e-3, 1 - 1e-3) else t;
-        return Frame.init(piece.at(t).tangent, (try self.touch(piece, inside, null)).along);
+        const inside = if (piece.shape == .line) std.math.clamp(t, self.inset, 1 - self.inset) else t;
+        return Frame.init(piece.at(t).tangent, (try self.touch(piece, inside)).along);
     }
 
     /// The reference at a point of the directrix, which must lie on it.
-    fn touch(self: *Loft, piece: Piece, t: f64, near: ?Place) Error!Direction {
+    fn touch(self: *Loft, piece: Piece, t: f64) Error!Direction {
         try self.work.spend(32);
-        const direction = try self.reference.at(piece.at(t).point, near, self.tolerance);
+        const direction = try self.reference.at(piece.at(t).point, self.near, self.tolerance);
+        self.near = direction.place;
         return if (direction.off <= self.tolerance) direction else invalid;
     }
 
     /// Check that a piece of the directrix lies on the reference surface. That
     /// surface may leave the directrix and come back within any one of its
-    /// parts, so close in on every edge that the directrix crosses. Within a
-    /// part it is a polynomial, of a degree that 16 steps outnumber.
+    /// parts, so close in on every edge that the directrix crosses, and note
+    /// the joint there.
     fn verify(self: *Loft, piece: Piece, lo: f64, a: Place, hi: f64, b: Place, depth: usize) Error!void {
-        if (depth >= 4) {
+        if (depth >= comptime std.math.log2_int(usize, steps)) {
             if (vec.distance(piece.at(lo).point, piece.at(hi).point) <= self.tolerance) return;
             if (!self.reference.divides(a, b, self.tolerance)) return;
         }
         if (depth == 48) return invalid;
         const mid = (lo + hi) / 2;
-        const m = (try self.touch(piece, mid, a)).place;
+        const m = (try self.touch(piece, mid)).place;
         try self.verify(piece, lo, a, mid, m, depth + 1);
+        if (self.reference.joins(m, self.tolerance)) {
+            if (self.joints.items.len == max_stations) return error.GeometryTooLarge;
+            try self.joints.append(self.a, mid);
+        }
         try self.verify(piece, mid, m, hi, b, depth + 1);
     }
 
@@ -597,10 +632,9 @@ const Loft = struct {
         self.roll = 2 * chord / self.reach;
         var parameters: std.ArrayListUnmanaged(f64) = .empty;
         for (pieces, 0..) |piece, i| {
-            if (self.reference != .fixed) {
-                const from = (try self.touch(piece, 0, null)).place;
-                try self.verify(piece, 0, from, 1, (try self.touch(piece, 1, from)).place, 0);
-            }
+            // Nothing turns a section on a straight run with one normal.
+            const steady = piece.shape == .line and (self.reference == .fixed or self.reference == .plane);
+            try self.survey(piece, steady);
             var in = try self.frame(piece, 0);
             if (i == 0) {
                 try self.stations.append(self.a, .{ .point = start, .in = in, .out = in });
@@ -630,22 +664,27 @@ const Loft = struct {
                     for (1..count) |k| try parameters.append(self.a, @as(f64, @floatFromInt(k)) / @as(f64, @floatFromInt(count)));
                 },
                 .spline => |spline| {
+                    // One of the stations left is for the end of the piece.
+                    const left = self.count - self.stations.items.len;
+                    if (left == 0) return error.GeometryTooLarge;
                     try spline.curve.divide(self.a, self.work, &parameters, piece.from, piece.to, .{
                         .turn = turn,
                         .sagitta = chord,
                         .offset = self.reach,
-                        .count = segments - 1,
+                        .count = left - 1,
                     });
                     for (parameters.items) |*u| u.* = (u.* - piece.from) / (piece.to - piece.from);
                 },
             }
             try parameters.append(self.a, 1);
             var from: f64 = 0;
+            var nodes = self.nodes.items;
             for (parameters.items) |to| {
                 const next = try self.frame(piece, to);
-                // Nothing turns a section on a straight run with one normal.
-                const steady = piece.shape == .line and (self.reference == .fixed or self.reference == .plane);
-                if (!steady) try self.twist(piece, from, in, to, next, 0);
+                var between: usize = 0;
+                while (between < nodes.len and nodes[between].t < to) between += 1;
+                if (!steady) try self.settle(piece, from, in, self.apart(piece, from, nodes[0..between], to), to, next);
+                nodes = nodes[between..];
                 try self.add(piece, to, next);
                 from = to;
                 in = next;
@@ -660,13 +699,64 @@ const Loft = struct {
         }
     }
 
+    /// Check a piece against the reference surface, and take the frames that
+    /// show how the surface rolls the section along it.
+    fn survey(self: *Loft, piece: Piece, steady: bool) Error!void {
+        self.near = null;
+        self.inset = 1e-3;
+        self.joints.clearRetainingCapacity();
+        self.nodes.clearRetainingCapacity();
+        if (self.reference == .fixed) return;
+        const start = (try self.touch(piece, 0)).place;
+        try self.verify(piece, 0, start, 1, (try self.touch(piece, 1)).place, 0);
+        if (steady) return;
+        const joints = self.joints.items;
+        if (joints.len > 0) self.inset *= @min(joints[0], 1 - joints[joints.len - 1]);
+        try self.joints.append(self.a, 1);
+        var from: f64 = 0;
+        for (self.joints.items) |to| {
+            for (1..steps + 1) |k| {
+                const t = from + (to - from) * @as(f64, @floatFromInt(k)) / steps;
+                if (t < 1) try self.nodes.append(self.a, .{ .t = t, .frame = try self.frame(piece, t) });
+            }
+            from = to;
+        }
+    }
+
+    /// The nodes that a station would keep apart from both ends.
+    fn apart(self: Loft, piece: Piece, lo: f64, nodes: []const Node, hi: f64) []const Node {
+        var rest = nodes;
+        while (rest.len > 0 and vec.distance(piece.at(rest[0].t).point, piece.at(lo).point) <= self.tolerance) rest = rest[1..];
+        while (rest.len > 0 and vec.distance(piece.at(rest[rest.len - 1].t).point, piece.at(hi).point) <= self.tolerance) rest = rest[0 .. rest.len - 1];
+        return rest;
+    }
+
+    /// Add stations at nodes until none turns the section much away from the
+    /// stations on either side, wherever along the piece that happens.
+    fn settle(self: *Loft, piece: Piece, lo: f64, a: Frame, nodes: []const Node, hi: f64, b: Frame) Error!void {
+        if (nodes.len == 0) return self.twist(piece, lo, a, hi, b, 0);
+        try self.work.spend(16 * @as(u64, nodes.len));
+        for (nodes) |node| {
+            if (!self.follows(a, node.frame, b)) break;
+        } else return;
+        const middle = nodes.len / 2;
+        const m = nodes[middle];
+        try self.settle(piece, lo, a, nodes[0..middle], m.t, m.frame);
+        try self.add(piece, m.t, m.frame);
+        try self.settle(piece, m.t, m.frame, nodes[middle + 1 ..], hi, b);
+    }
+
+    fn follows(self: Loft, a: Frame, m: Frame, b: Frame) bool {
+        return a.turn(m) + m.turn(b) <= self.turn and a.roll(m) + m.roll(b) <= self.roll;
+    }
+
     /// Add stations until the section turns little between two of them, as a
     /// surface can roll it along a straight rail. A reference that the tangent
     /// passes through flips the section over there, at any distance.
     fn twist(self: *Loft, piece: Piece, lo: f64, a: Frame, hi: f64, b: Frame, depth: usize) Error!void {
         const mid = (lo + hi) / 2;
         const m = try self.frame(piece, mid);
-        if (a.turn(m) + m.turn(b) <= self.turn and a.roll(m) + m.roll(b) <= self.roll) return;
+        if (self.follows(a, m, b)) return;
         if (depth == 20) return invalid;
         try self.twist(piece, lo, a, mid, m, depth + 1);
         try self.add(piece, mid, m);
@@ -823,6 +913,16 @@ const test_solids = @import("../testing/step_fixture.zig").document("IFC4", &.{
     "#155=IFCSURFACECURVESWEPTAREASOLID(#30,#13,#89,$,$,#215);",
     "#156=IFCSURFACECURVESWEPTAREASOLID(#30,#13,#89,$,$,#218);",
     "#157=IFCSURFACECURVESWEPTAREASOLID(#30,#13,#89,$,$,#221);",
+    // The same rail on surfaces that tilt by 45 degrees and back, level again
+    // at both ends and in the middle: between three knots, and as one quartic.
+    "#230=IFCCARTESIANPOINT((0.25,-1.,-1.));#231=IFCCARTESIANPOINT((0.25,1.,1.));",
+    "#232=IFCBSPLINESURFACEWITHKNOTS(1,1,((#200,#201),(#202,#203),(#230,#231),(#206,#207),(#208,#209)),.UNSPECIFIED.,.F.,.F.,.F.,(2,1,1,1,2),(2,2),(0.,0.2,0.25,0.3,1.),(0.,1.),.UNSPECIFIED.);",
+    "#233=IFCCARTESIANPOINT((0.25,-1.,-4.));#234=IFCCARTESIANPOINT((0.25,1.,4.));",
+    "#235=IFCCARTESIANPOINT((0.5,-1.,5.333333333333333));#236=IFCCARTESIANPOINT((0.5,1.,-5.333333333333333));",
+    "#237=IFCCARTESIANPOINT((0.75,-1.,-4.));#238=IFCCARTESIANPOINT((0.75,1.,4.));",
+    "#239=IFCBSPLINESURFACEWITHKNOTS(4,1,((#200,#201),(#233,#234),(#235,#236),(#237,#238),(#208,#209)),.UNSPECIFIED.,.F.,.F.,.F.,(5,5),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.);",
+    "#137=IFCSURFACECURVESWEPTAREASOLID(#30,#13,#89,$,$,#232);",
+    "#138=IFCSURFACECURVESWEPTAREASOLID(#30,#13,#89,$,$,#239);",
     // Along the crest itself, where the surface parts join, the rail lies on
     // all of them.
     "#222=IFCPOLYLINE((#204,#205));",
@@ -886,11 +986,13 @@ test "swept areas follow every directrix, trim and reference with a closed secti
         .{ 132, area * pi, .{ 0, 0, -0.05 }, .{ 2.1, 2.1, 0.05 } },
         .{ 133, area * span, .{ 0, -0.1, -0.05 }, .{ 1.1, 1, 0.05 } },
         .{ 134, area, .{ 0, -0.15 / half, -roll }, .{ 1, 0.15 / half, roll } },
+        .{ 137, area, .{ 0, -0.15 / half, -roll }, .{ 1, 0.15 / half, roll } },
+        .{ 138, area, .{ 0, -0.15 / half, -roll }, .{ 1, 0.15 / half, roll } },
     }) |case| {
         errdefer std.debug.print("solid #{d}\n", .{case[0]});
         // A twisted section needs as many stations as its chord error is small.
         var quality = fine;
-        if (case[0] == 134) quality.chord_error = 1e-4;
+        if (case[0] == 134 or case[0] == 137 or case[0] == 138) quality.chord_error = 1e-4;
         const solid = try build(&file, a, file.byId(case[0]).?, quality, &work);
         try closed_mesh.expect(a, solid, case[1], case[2], case[3], 3e-5);
     }
@@ -913,6 +1015,16 @@ test "swept areas follow every directrix, trim and reference with a closed secti
     try testing.expectError(error.GeometryTooLarge, build(&file, a, file.byId(161).?, coarse, &work));
     coarse.max_segments = 4;
     _ = try build(&file, a, file.byId(161).?, coarse, &work);
+    // Coarse sections still see a roll that is gone by the middle.
+    for ([_]u64{ 137, 138 }) |id| {
+        var widest: f64 = 0;
+        for ((try build(&file, a, file.byId(id).?, null, &work)).verts) |p| widest = @max(widest, @abs(p[1]));
+        try testing.expect(widest > 0.1);
+    }
+    // Far more spline samples than stations. None is kept past that limit.
+    const memory = try a.alloc(u8, 1 << 20);
+    var bounded = std.heap.FixedBufferAllocator.init(memory);
+    try testing.expectError(error.GeometryTooLarge, build(&file, bounded.allocator(), file.byId(115).?, .{ .chord_error = 1e-5, .max_angle = 0.00002, .max_segments = 200000 }, &work));
     var little = Work{ .remaining = 1000 };
     try testing.expectError(error.GeometryTooLarge, build(&file, a, file.byId(133).?, fine, &little));
     const token = @import("work.zig").Cancellation.init(1);

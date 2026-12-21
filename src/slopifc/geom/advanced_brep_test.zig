@@ -254,20 +254,20 @@ test "a corner merged with a concentric radius returns to its own faces" {
 /// Neither a cylinder nor a revolved arc may pass for the surface of edges
 /// that it misses by more than the declared precision, however small a part
 /// of its radius that is.
-fn expectPrecision(w: *Writer, item: u64, accepted: bool) !void {
+fn expectPrecision(w: *Writer, item: u64, quality: ?Quality, accepted: bool) !void {
     const origin = try w.point(@splat(0));
     _ = try w.put("IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#{d},$)", .{try w.put("IFCAXIS2PLACEMENT3D(#{d},$,$)", .{origin})});
     var file = try w.parse();
     defer file.deinit();
     var work: Work = .{};
-    const solid = brep.collect(&file, w.a, file.byId(item).?, .identity(), fine, &work);
+    const solid = brep.collect(&file, w.a, file.byId(item).?, .identity(), quality, &work);
     if (accepted) {
         try testing.expect((try solid) != null);
         return;
     }
     try testing.expectError(error.MalformedGeometry, solid);
     // It remains visible as a repair, which carries a diagnostic.
-    _ = try intersection.recover(&file, w.a, file.byId(item).?, .identity(), fine, &work);
+    _ = try intersection.recover(&file, w.a, file.byId(item).?, .identity(), quality, &work);
 }
 
 test "round faces hold their edges to the declared precision" {
@@ -276,9 +276,59 @@ test "round faces hold their edges to the declared precision" {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         var w = Writer{ .a = arena.allocator() };
-        try expectPrecision(&w, try halfDisc(&w, 1, 0, 1 + case[0]), case[1]);
+        try expectPrecision(&w, try halfDisc(&w, 1, 0, 1 + case[0]), fine, case[1]);
         w = Writer{ .a = arena.allocator() };
-        try expectPrecision(&w, (try barrel(&w, 1.5 + case[0]))[0], case[1]);
+        try expectPrecision(&w, (try barrel(&w, 1.5 + case[0]))[0], fine, case[1]);
+    }
+}
+
+/// A unit cube with a ruled rational top, whose first or last pair of control
+/// points lies `off` above the straight edges around it.
+fn ruledCube(w: *Writer, row: usize, off: f64) !u64 {
+    var rows: [4][]const u8 = undefined;
+    for (&rows, 0..) |*text, i| {
+        const x = @as(f64, @floatFromInt(i)) / 3;
+        const z = if (i == row) 1 + off else 1;
+        text.* = try w.refs(&.{ try w.point(.{ x, 0, z }), try w.point(.{ x, 1, z }) });
+    }
+    const top = try w.put("IFCRATIONALBSPLINESURFACEWITHKNOTS(3,1,({s},{s},{s},{s}),.RULED_SURF.,.F.,.F.,.U.,(4,4),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.,((1.,1.),(1.,1.),(1.,1.),(1.,1.)))", .{ rows[0], rows[1], rows[2], rows[3] });
+    const corners = [4]V{ .{ 0, 0, 0 }, .{ 1, 0, 0 }, .{ 1, 1, 0 }, .{ 0, 1, 0 } };
+    const sides = [4]V{ .{ 0, -1, 0 }, .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ -1, 0, 0 } };
+    var low: [4]u64 = undefined;
+    var high: [4]u64 = undefined;
+    for (corners, &low, &high) |p, *l, *h| {
+        l.* = try w.vertex(p);
+        h.* = try w.vertex(vec.add(p, up));
+    }
+    var posts: [4]i64 = undefined;
+    var feet: [4]i64 = undefined;
+    var brows: [4]i64 = undefined;
+    for (0..4) |i| {
+        const j = (i + 1) % 4;
+        posts[i] = try w.straight(low[i], high[i], corners[i], vec.add(corners[i], up));
+        feet[i] = try w.straight(low[i], low[j], corners[i], corners[j]);
+        brows[i] = try w.straight(high[i], high[j], vec.add(corners[i], up), vec.add(corners[j], up));
+    }
+    var faces: [6]u64 = undefined;
+    faces[0] = try w.face(try w.plane(up, ahead, @splat(0)), false, &.{&.{ -feet[3], -feet[2], -feet[1], -feet[0] }});
+    faces[1] = try w.face(top, true, &.{&brows});
+    for (sides, faces[2..], 0..) |normal, *face, i| {
+        const j = (i + 1) % 4;
+        face.* = try w.face(try w.plane(normal, up, corners[i]), true, &.{&.{ feet[i], posts[j], -brows[i], -posts[i] }});
+    }
+    return w.brep(&faces);
+}
+
+test "a ruled face holds both ends of its rails to the declared precision" {
+    // The curve quality alone would let either defect pass.
+    for ([_]?Quality{ null, .{ .chord_error = 1e-3, .max_angle = 0.2, .max_segments = 4096 } }) |quality| {
+        for ([_]usize{ 0, 3 }) |row| for ([_]struct { f64, bool }{ .{ 0, true }, .{ 4e-6, true }, .{ 4e-4, false } }) |case| {
+            errdefer std.debug.print("row {d} off by {d}\n", .{ row, case[0] });
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            var w = Writer{ .a = arena.allocator() };
+            try expectPrecision(&w, try ruledCube(&w, row, case[0]), quality, case[1]);
+        };
     }
 }
 

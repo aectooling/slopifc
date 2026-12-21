@@ -483,7 +483,8 @@ fn ruled(ctx: *Context, surface: Entity, edges: [4][]u32) Error!void {
                     diff[i] = vec.sub(p, target);
                 }
                 if (!withinTolerance(diff, tol, 4)) return unsupported;
-                if (hi == end_u and !(vec.length(diff[3]) <= source)) return unsupported;
+                if ((lo == start_u and !(vec.length(diff[0]) <= source)) or
+                    (hi == end_u and !(vec.length(diff[3]) <= source))) return unsupported;
                 lo = hi;
             }
             start_u = end_u;
