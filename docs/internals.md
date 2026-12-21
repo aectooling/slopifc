@@ -224,28 +224,33 @@ consistently, the evaluation repeats with a finer tolerance, at most six times,
 and then fails. A result is published only if its faces close.
 
 The mesh of a result is f32, which may be coarser than the precision. Where faces
-came that close, the stored corners are checked like an operand. If a thin part
-has lost its thickness, the item reports `precision_loss`: strict preparation
-refuses it, and best effort evaluates again at the resolution of the mesh, without
-that part.
+came that close, the stored corners are checked like an operand. If a thin part or
+a narrow gap has lost its width, the item reports `precision_loss`: strict
+preparation refuses it. Best effort evaluates the stored corners once more, which
+leaves out such parts and closes such gaps, but keeps everything else.
+
+Some operands, such as swept disks, are only known as f32. That does not widen the
+tolerance. Instead their corners move onto faces of the other solids that pass
+within that rounding, and all others stay where they are.
 
 Openings and booleans keep the precision obligation of faceted operands: strict
 exports compare the stored vertices with the f64 result, and refuse one that the
 mesh format cannot hold. That covers a faceted host whether or not an opening
-cuts it, and any host that a faceted opening cuts.
+cuts it, and any item of a host that a faceted opening takes something from.
 
 Operands must be closed and enclose a volume once. A solid with gaps wider than
 the tolerance, with parts that overlap each other, or with a sheet, where two
 faces lie on each other and nothing is between them, is refused as
 `unsupported_operand` or `unsupported_opening`. A shell whose faces point inward
 is turned around and reported as `invalid_direction`, whether it is an operand, an
-opening or a host. A mirrored placement is not such a shell.
+opening or an item of a host with openings, cut or not. A mirrored placement is
+not such a shell.
 
 An opening that removes nothing from any item of its host reports
 `opening_no_intersection`. The bounds of both only decide this where they are
-apart. An opening that crosses an extruded host along its sweep, within the
-declared precision, becomes a hole of the profile. All others are evaluated as
-described above.
+apart, and an overlap within the tolerance removes nothing. An opening that
+crosses an extruded host along its sweep, within the declared precision, becomes
+a hole of the profile. All others are evaluated as described above.
 
 A tree may visit 65,536 nodes, and an item may use 64 MiB of scratch and 400
 million steps; a host with 1,000 separate openings stays within that. Beyond it

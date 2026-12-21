@@ -55,8 +55,9 @@ Self-intersecting and degenerate profiles, shells with gaps and solids that
 overlap themselves are rejected. Operations are evaluated on closed solids, and
 the result is one closed boundary without internal faces. Faces merge when they
 are closer than the declared precision. Mesh coordinates remain float32. A part
-of a result that is too thin for them is reported as `invalid_geometry` /
-`precision_loss`; strict preparation rejects the item. An item is
+of a result, or a gap in it, that is too thin for them is reported as
+`invalid_geometry` / `precision_loss`; strict preparation rejects the item, and
+best effort leaves out the part or closes the gap. An item is
 limited to 64 MiB of scratch memory and a fixed amount of work. Exceeding a
 limit fails without publishing an approximate or uncut replacement.
 

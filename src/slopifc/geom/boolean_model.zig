@@ -105,6 +105,12 @@ pub const Model = struct {
         return m.add("IFCEXTRUDEDAREASOLID(#{d},#{d},#{d},{d:.15})", .{ profile, at, try m.direction(along), depth });
     }
 
+    /// A round rod.
+    pub fn rod(m: *Model, from: V, to: V, radius: f64) !u32 {
+        const line = try m.polyline(&.{ try m.point(from), try m.point(to) });
+        return m.add("IFCSWEPTDISKSOLID(#{d},{d:.15},$,$,$)", .{ line, radius });
+    }
+
     pub fn direction(m: *Model, d: V) !u32 {
         return m.add("IFCDIRECTION(({d:.15},{d:.15},{d:.15}))", .{ d[0], d[1], d[2] });
     }
@@ -168,7 +174,7 @@ pub const Model = struct {
     }
 
     /// `moment` is the volume times the x of its middle.
-    pub const Result = struct { volume: f64 = 0, moment: f64 = 0, triangles: usize = 0, outcome: geom.diagnostic.Outcome, reason: ?geom.diagnostic.Reason = null, detail: ?geom.diagnostic.Detail = null, sub_id: u64 = 0 };
+    pub const Result = struct { volume: f64 = 0, moment: f64 = 0, triangles: usize = 0, outcome: geom.diagnostic.Outcome, reason: ?geom.diagnostic.Reason = null, detail: ?geom.diagnostic.Detail = null, second: ?geom.diagnostic.Detail = null, sub_id: u64 = 0 };
 
     /// The finished model, which the caller frees.
     pub fn parse(m: *Model) !File {
@@ -201,6 +207,9 @@ pub const Model = struct {
             result.reason = first.reason;
             result.detail = first.detail;
             result.sub_id = first.sub_id;
+            for (report.details()[1..]) |record| if (result.second == null and record.detail != first.detail) {
+                result.second = record.detail;
+            };
         }
         for (groups) |group| {
             try expectClosed(group.mesh);

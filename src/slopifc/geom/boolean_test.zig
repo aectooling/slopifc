@@ -109,6 +109,101 @@ test "material that the declared precision tells apart is never welded away" {
     try testing.expectEqual(0, (try coarse.prepare(gone, .strict)).triangles);
 }
 
+test "an operand that is only known as f32 does not coarsen the others" {
+    // All that is left of a cube is a layer of one micrometre, or that is the
+    // roof of a pocket. The rod stands apart, or cuts one edge of the cube.
+    const thin = 1e-6;
+    for ([_]bool{ false, true }) |pocket| for ([_]?f64{ null, 20, 2 }) |rod| {
+        const half: f64 = if (pocket) 1 else 2.5;
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(1e-7);
+        var solid = try m.boolean(.subtract, try m.box(.{ -2, -2, 0 }, .{ 2, 2, 4 }), try m.box(.{ -half, -half, -1 }, .{ half, half, 4 - thin }));
+        if (rod) |x| solid = try m.boolean(.subtract, solid, try m.rod(.{ x, 2, -100 }, .{ x, 2, 100 }, 1));
+        _ = try m.wall(solid, &.{});
+        var volume: f64 = if (pocket) 48 + 4 * thin else 16 * thin;
+        if (pocket and rod == 2) volume -= std.math.pi;
+        // The rod is round, but its mesh is not.
+        try expectExported(&m, volume, if (pocket and rod == 2) 0.02 else 2 * thin);
+    };
+}
+
+test "an operand that is only known as f32 still ends on a face" {
+    // The ends of the rods lie in faces of the cube and on each other. f32 has
+    // moved them further from there than the model tells points apart.
+    const x, const y, const top = .{ 0.137, 0.211, 3.3 };
+    for ([_]enum { none, through, opening, blind, onto, longer }{ .none, .through, .opening, .blind, .onto, .longer }) |how| {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(1e-9);
+        const cube = try m.box(.{ x - 2, y - 2, 0 }, .{ x + 2, y + 2, top });
+        const rod = try m.rod(.{ x, y, if (how == .blind) 1.3 else 0 }, .{ x, y, top }, 0.5);
+        const above = try m.rod(.{ x, y, top }, .{ x, y, 4.6 }, 0.5);
+        const wall = switch (how) {
+            .none => try m.wall(try m.boolean(.intersect, rod, cube), &.{}),
+            .through, .blind => try m.wall(try m.boolean(.subtract, cube, rod), &.{}),
+            .opening => try m.wall(cube, &.{rod}),
+            .onto => try m.wall(try m.boolean(.join, cube, above), &.{}),
+            .longer => try m.wall(try m.boolean(.join, rod, above), &.{}),
+        };
+        const quarter = 0.25 * std.math.pi;
+        const volume: f64 = switch (how) {
+            .none => quarter * top,
+            .through, .opening => (16 - quarter) * top,
+            .blind => 16 * top - quarter * (top - 1.3),
+            .onto => 16 * top + quarter * (4.6 - top),
+            .longer => quarter * 4.6,
+        };
+        // A rod of 64 sides has 252 triangles.
+        const result = try m.prepare(wall, .strict);
+        try testing.expectApproxEqRel(volume, result.volume, 2e-3);
+        try testing.expectEqual(@as(usize, switch (how) {
+            .none, .longer => 252,
+            .through, .opening => 272,
+            .blind, .onto => 268,
+        }), result.triangles);
+    }
+}
+
+test "a gap too narrow for the stored mesh is refused and closed" {
+    // Slots through a cube, the space between two cubes, and a shallow recess,
+    // whose sides f32 stores in the same place.
+    for ([_][3]f64{ .{ 1e-6, 1030, 1e-4 }, .{ 1e-5, 800_000, 0.05 } }) |case| for ([_]enum { boolean, opening, between, recess }{ .boolean, .opening, .between, .recess }) |how| {
+        const precision, const x, const gap = case;
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(precision);
+        const cube = try m.box(.{ x - 2, 0, 0 }, .{ x + 2, 4, 4 });
+        const slot = try m.box(.{ x - gap / 2, -1, -1 }, .{ x + gap / 2, 5, 5 });
+        const wall = switch (how) {
+            .boolean => try m.wall(try m.boolean(.subtract, cube, slot), &.{}),
+            .opening => try m.wall(cube, &.{slot}),
+            .between => try m.wall(try m.boolean(.join, try m.box(.{ x - 2, 0, 0 }, .{ x - gap / 2, 4, 4 }), try m.box(.{ x + gap / 2, 0, 0 }, .{ x + 2, 4, 4 })), &.{}),
+            .recess => try m.wall(cube, &.{try m.box(.{ x + 2 - gap / 40, 1, 1 }, .{ x + 3, 3, 3 })}),
+        };
+        try testing.expectError(error.IncompleteGeometry, m.prepare(wall, .strict));
+        try expectRefused(&m);
+        try testing.expectApproxEqRel(64, try exported(&m, .obj, .best_effort), 1e-5);
+    };
+}
+
+test "a part too thin for the stored mesh takes nothing else with it" {
+    // A thin slab near the origin, and a plate that f32 cannot hold: apart from
+    // it, and at the end of a post on it.
+    for ([_]bool{ false, true }) |post| {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(1e-5);
+        const height = 800_000;
+        var solid = try m.boolean(.join, try m.box(.{ -15, -15, 0 }, .{ 15, 15, 0.01 }), try m.box(.{ -2, -2, height - 0.005 }, .{ 2, 2, height + 0.005 }));
+        if (post) solid = try m.boolean(.join, solid, try m.box(.{ -1, -1, 0 }, .{ 1, 1, height }));
+        _ = try m.wall(solid, &.{});
+        try expectRefused(&m);
+        const volume: f64 = if (post) 9 + 4 * (height - 0.01) else 9;
+        try testing.expectApproxEqRel(volume, try exported(&m, .obj, .best_effort), 1e-6);
+    }
+}
+
 test "a part too thin for the stored mesh is refused and reported" {
     // At a height of one kilometre f32 has steps of 61 micrometres.
     const host = [2]V{ .{ -100, -100, 1000 }, .{ 100, 100, 1002 } };
@@ -271,6 +366,44 @@ test "a host that is inside out is cut like any other and reported" {
     }
 }
 
+test "every item of a host that is inside out is turned around" {
+    var inward = Model.box_faces;
+    for (&inward) |*face| std.mem.reverse(u8, face);
+    // The opening cuts the other item, this one, or neither.
+    for ([_]struct { f64, f64, ?Detail }{ .{ 21, 8, null }, .{ 1, 8, null }, .{ 11, 0, .opening_no_intersection } }) |case| for ([_]bool{ false, true }) |last| {
+        const x, const cut, const other = case;
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        const turned = try m.brepOf(.{ 0, 0, 0 }, .{ 4, 4, 4 }, &inward);
+        const right = try m.brep(.{ 20, 0, 0 }, .{ 24, 4, 4 });
+        const wall = try m.wallOf(if (last) &.{ right, turned } else &.{ turned, right }, &.{try m.box(.{ x, 1, 1 }, .{ x + 2, 3, 3 })});
+        try expectRefused(&m);
+        const result = try m.prepare(wall, .best_effort);
+        try testing.expectApproxEqRel(128 - cut, result.volume, 1e-5);
+        try testing.expectEqual(Detail.invalid_direction, result.detail);
+        try testing.expectEqual(other, result.second);
+    };
+}
+
+test "only an item that a faceted opening cuts owes its precision" {
+    // The faceted opening cuts one item. The other has a gap there and a corner
+    // that f32 cannot hold as exactly, from a plain opening.
+    for ([_]bool{ false, true }) |faceted| for ([_]bool{ false, true }) |last| {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(1e-6);
+        const solid = try m.box(.{ 999, -1, 0 }, .{ 1005, 5, 4 });
+        const split = try m.boolean(.join, try m.box(.{ 994, 0, 0 }, .{ 998, 4, 4 }), try m.box(.{ 1006, 0, 0 }, .{ 1010, 4, 4 }));
+        const hole = [2]V{ .{ 1000, 1, 1 }, .{ 1004, 3, 3 } };
+        const wall = try m.wallOf(if (last) &.{ split, solid } else &.{ solid, split }, &.{
+            if (faceted) try m.brep(hole[0], hole[1]) else try m.box(hole[0], hole[1]),
+            try m.box(.{ 1007.00003, 1, 1 }, .{ 1009.00003, 3, 3 }),
+        });
+        _ = try m.expect(wall, 144 + 128 - 16 - 8);
+        try expectExported(&m, 144 + 128 - 16 - 8, 0.01);
+    };
+}
+
 test "a hole that cannot be cut into a face is still open in the solid" {
     // The hole shares a part of the outline of its face, which is reported and
     // leaves the hole as a face that lies on the whole one, turned over.
@@ -345,6 +478,9 @@ test "an opening misses its host when it meets no material" {
         .{ .{ .{ 5, 1, -1 }, .{ 7, 3, 5 } }, 128, .opening_no_intersection },
         .{ .{ .{ 4, 1, -1 }, .{ 8, 3, 5 } }, 128, .opening_no_intersection },
         .{ .{ .{ 3, 1, -1 }, .{ 7, 3, 5 } }, 128 - 8, null },
+        // Less than the precision of a hundredth of a millimetre into one.
+        .{ .{ .{ 3.999996, 1, -1 }, .{ 7, 3, 5 } }, 128, .opening_no_intersection },
+        .{ .{ .{ 1, 1, 3.999996 }, .{ 3, 3, 5 } }, 128, .opening_no_intersection },
     };
     for ([_]bool{ false, true }) |hollow| for (cases) |case| {
         var m = try Model.init(testing.allocator);

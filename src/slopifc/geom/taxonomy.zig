@@ -29,4 +29,6 @@ pub const Faceted = struct {
     /// triangles index it directly. This lets the mesh backend skip a second
     /// coordinate hash and pair of growable staging arrays.
     verts_are_welded: bool = false,
+    /// How far storage as f32 moved the corners, at most.
+    blur: f64 = 0,
 };

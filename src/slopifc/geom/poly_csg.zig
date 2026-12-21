@@ -53,7 +53,9 @@ pub fn toleranceOf(file: *const File, extent: f64) f64 {
 
 /// A closed operand whose faces point outward.
 fn admit(a: A, budget: *Budget, solid: PolySolid, faces: planar.Faces) E!PolySolid {
-    return planar.close(a, budget, solid, faces) catch |err| if (err == error.BooleanOperationFailed) error.UnsupportedBooleanOperand else err;
+    var closed = planar.close(a, budget, solid, faces) catch |err| return if (err == error.BooleanOperationFailed) error.UnsupportedBooleanOperand else err;
+    closed.blur = solid.blur;
+    return closed;
 }
 
 /// Shells that enclose their volume from the wrong side are common enough to
@@ -68,7 +70,7 @@ fn outward(a: A, solid: PolySolid, issues: ?*Issues, id: u64) E!PolySolid {
 fn flipped(a: A, solid: PolySolid) E!PolySolid {
     const tris = try a.dupe(Tri, solid.tris);
     for (tris) |*t| std.mem.swap(u32, &t[0], &t[1]);
-    return .{ .verts = solid.verts, .tris = tris };
+    return .{ .verts = solid.verts, .tris = tris, .blur = solid.blur };
 }
 
 /// The volume between two outlines with corresponding points, whichever way
@@ -347,7 +349,10 @@ const Tree = struct {
     fn place(tree: *Tree, shape: PolySolid, faces: planar.Faces) E!PolySolid {
         const verts = try tree.a.alloc(V, shape.verts.len);
         for (shape.verts, verts) |p, *q| q.* = tree.transform.transformPoint(p);
-        const placed: PolySolid = .{ .verts = verts, .tris = shape.tris };
+        var scale: f64 = 0;
+        const m = &tree.transform.m;
+        for (0..3) |i| scale = @max(scale, v.length(.{ m[i], m[4 + i], m[8 + i] }));
+        const placed: PolySolid = .{ .verts = verts, .tris = shape.tris, .blur = scale * shape.blur };
         return admit(tree.a, tree.budget, if (tree.reflected) try flipped(tree.a, placed) else placed, faces);
     }
 
@@ -395,7 +400,6 @@ const Tree = struct {
                 middle = center;
                 continue;
             }
-            tree.budget.precision = @max(tree.budget.precision, rounding(shape));
             for (@constCast(shape.verts)) |*p| p.* = v.add(p.*, middle);
             return shape;
         }
@@ -422,27 +426,23 @@ const Tree = struct {
 
 fn fromMesh(a: A, mesh: geom.MeshType) E!PolySolid {
     const verts = try a.alloc(V, mesh.nv);
-    for (verts, 0..) |*p, i| p.* = .{ mesh.verts[3 * i], mesh.verts[3 * i + 1], mesh.verts[3 * i + 2] };
-    return .{ .verts = verts, .tris = std.mem.bytesAsSlice(Tri, std.mem.sliceAsBytes(mesh.tris)) };
-}
-
-/// How far storage as f32 moved the corners of a mesh, at most.
-fn rounding(solid: PolySolid) f64 {
     var far: f64 = 0;
-    for (solid.verts) |p| far = @max(far, v.length(p));
-    return far * 0x1p-24;
+    for (verts, 0..) |*p, i| {
+        p.* = .{ mesh.verts[3 * i], mesh.verts[3 * i + 1], mesh.verts[3 * i + 2] };
+        far = @max(far, v.length(p.*));
+    }
+    return .{ .verts = verts, .tris = std.mem.bytesAsSlice(Tri, std.mem.sliceAsBytes(mesh.tris)), .blur = far * 0x1p-24 };
 }
 
 /// Stores a finished solid. What f32 cannot tell apart where it lies would turn
-/// a thin part into a hole, or into nothing. That is reported, and best effort
-/// goes on without such parts.
+/// a thin part into a hole, a narrow gap into faces inside the solid, or either
+/// into nothing. That is reported, and best effort goes on without them.
 fn store(mesh_alloc: A, a: A, budget: *Budget, exact: PolySolid, issues: ?*Issues, id: u64, stored: *?Bound) geom.GeomError!geom.MeshType {
     var solid = exact;
     if (!try planar.storable(a, budget, solid)) {
         geom.diagnostic.noteDetail(issues, .invalid_geometry, .precision_loss, id);
         if (issues == null) return error.IncompleteGeometry;
-        budget.precision = @max(budget.precision, 2 * rounding(solid));
-        solid = try evaluate(a, budget, &.{solid}, &.{}, .join);
+        solid = try planar.collapsed(a, budget, solid);
     }
     if (solid.tris.len == 0) return geom.MeshType.empty(mesh_alloc);
     return (try geom.build_mesh(mesh_alloc, solid, stored)) orelse error.BooleanOperationFailed;
@@ -514,9 +514,9 @@ fn exhausted(err: anyerror, budget: *const Budget, limit: *const geom.limit.Limi
 }
 
 /// Subtracts one sweep from a closed mesh.
-pub fn subtractSweep(mesh_alloc: A, a: A, mesh: geom.MeshType, base: []const V, dir: V, depth: f64) geom.GeomError!geom.MeshType {
+pub fn subtractSweep(mesh_alloc: A, a: A, file: *const File, mesh: geom.MeshType, base: []const V, dir: V, depth: f64) geom.GeomError!geom.MeshType {
     const body = try fromMesh(a, mesh);
-    var budget: Budget = .{ .scratch = mesh_alloc, .precision = rounding(body) };
+    var budget: Budget = .{ .scratch = mesh_alloc, .precision = precisionOf(file) };
     const cutter = try admit(a, &budget, try extrude(a, base, dir, depth), .outlined);
     const rest = try evaluate(a, &budget, &.{try admit(a, &budget, body, .exact)}, &.{cutter}, .subtract);
     var stored: ?Bound = null;
@@ -532,7 +532,8 @@ pub const Subtraction = struct {
 /// Subtracts all openings of `host` from one of its items, which `transform`
 /// places in the frame of the mesh. Any solid may be a cutter. A mesh the item
 /// has already stands in for it where it is no operand itself, and is replaced
-/// only by a complete result. `measured` is the bound of the mesh, if known, and
+/// only by a complete result, or by the item itself if the mesh is inside out.
+/// `measured` is the bound of the mesh, if known, and
 /// then of the result.
 pub noinline fn subtractOpenings(mesh_alloc: A, openings: *const geom.openings.OpeningsIndex, file: *File, host: Entity, item: Entity, transform: Mat4, mesh: *?geom.MeshType, placement: Mat4, issues: ?*Issues, quality: Quality, measured: ?*?Bound) geom.GeomError!Subtraction {
     @branchHint(.cold);
@@ -549,7 +550,7 @@ pub noinline fn subtractOpenings(mesh_alloc: A, openings: *const geom.openings.O
             cutting.skipAll(.unsupported_opening);
             return .{ .incomplete = true };
         };
-        const rest = (try cutting.apply(body, &limit)) orelse return .{ .incomplete = cutting.incomplete };
+        const rest = try cutting.apply(body, &limit) orelse if (observed.has(.invalid_geometry)) body else return .{ .incomplete = cutting.incomplete };
         break :solve store(mesh_alloc, a, &budget, rest, issues, item.id, &stored);
     } catch |err| {
         if (!exhausted(err, &budget, &limit)) return err;
@@ -624,7 +625,6 @@ const Cutting = struct {
             if (err == error.OutOfMemory or self.budget.work == 0) return err;
             observed.* = .{};
             const shape = try fromMesh(self.a, mesh orelse return null);
-            self.budget.precision = @max(self.budget.precision, rounding(shape));
             return admit(self.a, self.budget, try outward(self.a, shape, observed, item.id), .exact) catch |failure| if (failure == error.UnsupportedBooleanOperand) null else failure;
         };
     }
@@ -659,8 +659,6 @@ const Cutting = struct {
             // An opening shared with other parts may miss this one. Only its
             // bounds need to be trustworthy then.
             var reaches = false;
-            var failure: ?u64 = null;
-            var detail: geom.diagnostic.Detail = .unsupported_opening;
             const first = cutters.items.len;
             for (items) |item| {
                 const transform = Mat4.mul(to_host, Mat4.mul(position, item.transform));
@@ -679,34 +677,25 @@ const Cutting = struct {
                     break :solve tree.solids(value);
                 } catch |err| {
                     if (err == error.OutOfMemory or self.budget.work == 0) return err;
-                    if (err == error.BooleanDepthExceeded) detail = .resource_limit;
-                    if (failure == null) failure = item.item.id;
                     // The bounds of a shell with gaps still tell where it is.
-                    const bounds = tree.source(item.item, tree.issues) catch |reason| {
-                        try geom.errors_mod.propagateResource(reason);
-                        reaches = true;
-                        continue;
-                    };
-                    var far: planar.Box = .{};
-                    for (bounds.verts) |p| far.add(transform.transformPoint(p));
-                    if (box.overlaps(far)) reaches = true;
+                    if (tree.source(item.item, tree.issues)) |bounds| {
+                        var far: planar.Box = .{};
+                        for (bounds.verts) |p| far.add(transform.transformPoint(p));
+                        if (!box.overlaps(far)) continue;
+                    } else |reason| try geom.errors_mod.propagateResource(reason);
+                    reaches = true;
+                    if (!observed.has(.opening_fallback)) observed.addDetail(.opening_fallback, if (err == error.BooleanDepthExceeded) .resource_limit else .unsupported_opening, item.item.id);
                     continue;
                 };
-                for (solids) |cutter| if (cutter.tris.len > 0 and box.overlaps(.of(cutter.verts))) {
+                // One that takes nothing from this item asks nothing of it.
+                for (solids) |cutter| if (try planar.removes(a, self.budget, solid, cutter)) {
                     reaches = true;
                     try cutters.append(a, .{ .solid = cutter, .opening = opening.id, .faceted = tree.faceted });
                 };
             }
-            if (failure != null and reaches) observed.addDetail(.opening_fallback, detail, failure.?);
-            if (!reaches and (i >= direct or observed.bits == 0)) continue;
-            if (i < met.len and !met[i]) {
-                // It is reported when no item of the product loses anything.
-                if (failure == null and !observed.incomplete() and !try self.removes(cutters.items[first..], solid, box)) {
-                    cutters.items.len = first;
-                    continue;
-                }
-                met[i] = true;
-            }
+            // It is reported when no item of the product loses anything.
+            if (!reaches and (i >= direct or !observed.incomplete())) continue;
+            if (i < met.len) met[i] = true;
             if (observed.incomplete()) {
                 // A shell that is only inside out is cut nevertheless.
                 var turned: Issues = .{};
@@ -719,21 +708,6 @@ const Cutting = struct {
             if (observed.has(.invalid_placement)) cutters.items.len = first;
         }
         return self.cutAll(solid, cutters.items);
-    }
-
-    /// Whether the cutters take more than a film from the solid. Their boxes may
-    /// overlap without that.
-    fn removes(self: *Cutting, cutters: []const Cutter, solid: PolySolid, box: planar.Box) error{OutOfMemory}!bool {
-        // The middle of what the boxes share is mostly inside both.
-        for (cutters) |cutter| {
-            const other = planar.Box.of(cutter.solid.verts);
-            var middle: V = undefined;
-            for (&middle, 0..) |*x, i| x.* = (@max(box.lo[i], other.lo[i]) + @min(box.hi[i], other.hi[i])) / 2;
-            if (planar.contains(cutter.solid, middle) and planar.contains(solid, middle)) return true;
-        }
-        const solids = try self.solidsOf(cutters);
-        const rest = planar.subtract(self.a, self.budget, solid, solids) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else true;
-        return rest != null;
     }
 
     fn solidsOf(self: *Cutting, cutters: []const Cutter) error{OutOfMemory}![]const PolySolid {

@@ -3156,7 +3156,7 @@ fn localSweep(mesh_alloc: std.mem.Allocator, scratch: std.mem.Allocator, file: *
     if (pocket) |recess| {
         var base = mesh;
         defer base.deinit();
-        const cut = try poly.subtractSweep(mesh_alloc, a, base, recess.ring, .{ 0, 0, recess.direction }, height + 1);
+        const cut = try poly.subtractSweep(mesh_alloc, a, file, base, recess.ring, .{ 0, 0, recess.direction }, height + 1);
         return .{ .mesh = cut, .offset = offset, .bound = null };
     }
     return .{ .mesh = mesh, .offset = offset, .bound = bound.? };
