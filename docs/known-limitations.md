@@ -27,9 +27,8 @@ their original evidence rather than tracking every subsequent change.
   [geometry diagnostics](geometry-diagnostics.md), and
   [swept-disk coverage](swept-disk-geometry.md). Swept disks now support open and
   closed line/circular-arc rails with mitres and hollow sections. Contradictory
-  composite closure remains a partial-output model diagnostic. Explicit trimming
-  of indexed arcs, reparameterized segments and other conics/splines remain
-  unsupported; malformed gaps and bends at or below the disk radius fail.
+  composite closure remains a partial-output model diagnostic. Reparameterized
+  segments and other conics/splines remain unsupported; malformed gaps and bends at or below the disk radius fail.
   Native tessellation supports a subset of closed `IfcAdvancedBrep` shells.
   See [geometry export](internals.md#geometry-export) for supported faces.
   Grasshopper Brep phase B3 remains deferred.

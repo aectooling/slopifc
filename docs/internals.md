@@ -46,20 +46,37 @@ Things that work today, and things that don't, listed by feature area.
   sections must have a single ring with matching vertex counts. Rectangular,
   arbitrary closed and derived profiles are supported. Explicit section
   axes, section offsets and holes are outside this subset.
+- **Swept area solids**. `IfcFixedReferenceSweptAreaSolid` and
+  `IfcSurfaceCurveSweptAreaSolid` share one loft. The directrix may be a line,
+  polyline, indexed curve, conic, B-spline, or a trimmed, composite or surface
+  curve of these. Profiles keep their holes. The section follows the tangent
+  and turns with the fixed direction or with the normal of a plane, cylinder,
+  linear extrusion or B-spline surface. Polyline corners are mitred and closed
+  curves have no caps. Start and end parameters may be plain numbers,
+  `IfcParameterValue` or lengths along the curve. The parameters 0 and 1 on an
+  `IfcPolyline` select all of it: exporters write them that way, although the
+  schema counts the points. A corner that also rolls the section is unsupported.
+- **Terrain**. `IfcTriangulatedIrregularNetwork` takes the
+  `IfcTriangulatedFaceSet` path. Faces with a negative flag close a void or a
+  hole and are not drawn.
 - **Advanced boundary representations**. Supported closed `IfcAdvancedBrep`
-  shells reuse samples on shared edges. Faces may be planar, cylindrical
-  or drawn from a subset of surfaces of revolution and ruled spline patches.
-  Inconsistent trims or unsupported faces can prevent the entire shell
-  from being exported.
-  When nearby corners share a source point, display preparation can recover
-  a corner from two perpendicular lines and a circle that agree on one
-  intersection. Paired concentric rims can also be separated when their
-  circle supports and connecting edges agree. A planar shell with rounded
+  shells reuse samples on shared edges, which may be lines, polylines, circles,
+  ellipses or B-splines. Faces may be planar, cylindrical, on a B-spline
+  surface or a linear extrusion of one, or drawn from a subset of surfaces of
+  revolution. Cylinder and spline faces with any trims and holes are
+  triangulated in their parameter plane and refined to the curve quality.
+  Unsupported faces prevent the entire shell from being exported.
+  Exporters merge vertices that lie within their modelling tolerance, which can
+  put a corner on the wrong one of two nearby cylinders. Preparation moves such
+  a corner back to the point its own faces share. A repair of up to 1 mm leaves
+  the solid complete; a longer one keeps an invalid-geometry diagnostic. A
+  shell whose faces do not close it is drawn as an open surface with the same
+  diagnostic. A planar shell with rounded
   line and plane definitions can retain its authored vertices if support
   distances and storage error fit the occurrence precision budget.
   Display preparation can also close a rounded wedge with a collapsed thin
   end when the cap planes and cylindrical sides determine the profile.
-  These repairs retain an invalid-geometry diagnostic. Strict preparation
+  The planar and wedge repairs retain an invalid-geometry diagnostic. Strict preparation
   rejects them, and opening cutters and Boolean operands do not use them.
 - **IfcRelVoidsElement and booleans**. Parts inherit openings through
   `IfcRelAggregates`, including nested assemblies. Each part uses its own

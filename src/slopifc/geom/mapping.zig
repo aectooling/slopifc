@@ -5,9 +5,11 @@ const std = @import("std");
 
 const entity_mod = @import("../parser/entity_instance.zig");
 const EntityCursor = @import("../parser/entity_cursor.zig").EntityCursor;
+const isTriangulatedFaceSet = @import("../parser/entity_cursor.zig").isTriangulatedFaceSet;
 const ifc_file_mod = @import("../parser/ifc_file.zig");
 const tax = @import("taxonomy.zig");
 pub const advanced_brep = @import("advanced_brep.zig");
+const swept_area_solid = @import("swept_area_solid.zig");
 const vec = @import("vec.zig");
 const bridge_holes = @import("bridge_holes.zig");
 const faceted_vertex_maps = @import("faceted_vertex_maps.zig");
@@ -47,6 +49,16 @@ pub fn strictCurvePoint(file: *const IfcFile, value: entity_mod.ArgumentValue) S
     if (!point.isType("IFCCARTESIANPOINT")) return error.MalformedGeometry;
     const coordinates = file.cartesianPointAt(point.id) orelse return error.MalformedGeometry;
     if (coordinates.n != 3) return error.MalformedGeometry;
+    for (coordinates.c) |coordinate| if (!std.math.isFinite(coordinate)) return error.MalformedGeometry;
+    return coordinates.c;
+}
+
+/// A curve's point in either dimension. Profile-plane points get a zero Z.
+pub fn curvePoint(file: *const IfcFile, value: entity_mod.ArgumentValue) Error!V3 {
+    const point = curveReference(file, value) catch return error.MalformedGeometry;
+    if (!point.isType("IFCCARTESIANPOINT")) return error.MalformedGeometry;
+    const coordinates = file.cartesianPointAt(point.id) orelse return error.MalformedGeometry;
+    if (coordinates.n != 2 and coordinates.n != 3) return error.MalformedGeometry;
     for (coordinates.c) |coordinate| if (!std.math.isFinite(coordinate)) return error.MalformedGeometry;
     return coordinates.c;
 }
@@ -2234,10 +2246,11 @@ fn isGeometryItem(item: EntityInstance) bool {
         item.isType("IFCSHELLBASEDSURFACEMODEL") or
         item.isType("IFCFACEBASEDSURFACEMODEL") or
         item.isType("IFCPOLYGONALFACESET") or
-        item.isType("IFCTRIANGULATEDFACESET") or
+        isTriangulatedFaceSet(item.type_name) or
         item.isType("IFCTESSELLATEDFACESET") or
         item.isType("IFCBOOLEANCLIPPINGRESULT") or
         item.isType("IFCSECTIONEDSOLIDHORIZONTAL") or
+        swept_area_solid.supports(item) or
         solidTail(item, "IFCBOOLEANRESULT", "IFCSWEPTDISKSOLID");
 }
 
@@ -3984,10 +3997,26 @@ fn resolveDenseFaceIndex(one_based: u32, pn_index: ?[]const u32, raw_len: usize)
     return if (index < raw_len) index else null;
 }
 
+/// Flags of an IfcTriangulatedIrregularNetwork, one integer per face.
+fn terrainFlags(inst: EntityInstance, issues: ?*diagnostics.Issues) []const entity_mod.Argument {
+    if (!inst.isType("IFCTRIANGULATEDIRREGULARNETWORK")) return &.{};
+    return inst.listAt(5) orelse {
+        diagnostics.noteDetail(issues, .dropped_topology, .invalid_attribute, inst.id);
+        return &.{};
+    };
+}
+
+/// A negative flag marks a face that only closes a void or a hole of the
+/// terrain, and that applications shall not display.
+fn hiddenFace(flags: []const entity_mod.Argument, face: usize) bool {
+    return face < flags.len and flags[face].value == .integer and flags[face].value.integer < 0;
+}
+
 fn collectSourceTriangulatedFaceSet(
     file: *const IfcFile,
     alloc: std.mem.Allocator,
     cursor: EntityCursor,
+    flags: []const entity_mod.Argument,
     transform: ?Mat4,
     verts: *std.ArrayListUnmanaged(tax.Point3),
     tris: *std.ArrayListUnmanaged([3]u32),
@@ -4054,7 +4083,8 @@ fn collectSourceTriangulatedFaceSet(
     const pn_index: ?[]const u32 = if (has_pn_indices) pn_indices.items else null;
 
     var write_index = triangle_start;
-    for (tris.items[triangle_start..]) |raw_triangle| {
+    for (tris.items[triangle_start..], 0..) |raw_triangle, face| {
+        if (hiddenFace(flags, face)) continue;
         var triangle: [3]u32 = undefined;
         var valid = true;
         for (raw_triangle, 0..) |one_based, corner| {
@@ -4077,7 +4107,7 @@ fn collectSourceTriangulatedFaceSet(
     tris.items.len = write_index;
 }
 
-/// TriangulatedFaceSet -> verts + triangle indices.
+/// TriangulatedFaceSet or TriangulatedIrregularNetwork -> verts + triangle indices.
 fn collectTriangulatedFaceSet(
     file: *const IfcFile,
     alloc: std.mem.Allocator,
@@ -4090,8 +4120,9 @@ fn collectTriangulatedFaceSet(
     const diagnostic_context = diagnostics.enter(issues, inst.id);
     defer diagnostics.leave(issues, diagnostic_context);
     const transform: ?Mat4 = if (accum.isIdentity()) null else accum;
+    const flags = terrainFlags(inst, issues);
     if (file.cursorById(inst.id)) |cursor| {
-        return collectSourceTriangulatedFaceSet(file, alloc, cursor, transform, verts, tris, issues);
+        return collectSourceTriangulatedFaceSet(file, alloc, cursor, flags, transform, verts, tris, issues);
     }
 
     const cpl_ref = file.refAt(inst, 0) orelse {
@@ -4134,7 +4165,8 @@ fn collectTriangulatedFaceSet(
         diagnostics.noteDetail(issues, .dropped_topology, .invalid_index, inst.id);
         return;
     }; // LIST OF LIST[3] of ints
-    for (coord_index) |tri| {
+    for (coord_index, 0..) |tri, face| {
+        if (hiddenFace(flags, face)) continue;
         const idxs = switch (tri.value) {
             .list => |l| l,
             else => {
@@ -4378,7 +4410,7 @@ fn collectFacetedWithReplay(file: *const IfcFile, alloc: std.mem.Allocator, item
     const shell_based = item.isType("IFCFACETEDBREP") or
         item.isType("IFCSHELLBASEDSURFACEMODEL") or
         item.isType("IFCFACEBASEDSURFACEMODEL");
-    const source_indexed = shell_based or item.isType("IFCTRIANGULATEDFACESET");
+    const source_indexed = shell_based or isTriangulatedFaceSet(item.type_name);
 
     if (shell_based) {
         var replay: FacetedReplay = .{};
@@ -4405,7 +4437,7 @@ fn collectFacetedWithReplay(file: *const IfcFile, alloc: std.mem.Allocator, item
             std.debug.assert(replay.next_hole_cut == replay.hole_cuts.items.len);
             std.mem.swap(std.ArrayListUnmanaged([3]u32), &tris, &replacement);
         }
-    } else if (item.isType("IFCTRIANGULATEDFACESET")) {
+    } else if (isTriangulatedFaceSet(item.type_name)) {
         try collectTriangulatedFaceSet(file, alloc, item, accum, &verts, &tris, issues);
     } else if (item.isType("IFCPOLYGONALFACESET") or item.isType("IFCTESSELLATEDFACESET")) {
         try collectPolygonalFaceSet(file, alloc, item, accum, &verts, &tris, issues);

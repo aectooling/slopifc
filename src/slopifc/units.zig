@@ -49,6 +49,15 @@ pub fn resolvePlaneAngle(file: *const IfcFile) PlaneAngleUnit {
     };
 }
 
+/// Radians per unit of the parameter along an IfcArcIndex segment. IFC leaves
+/// the parameterization of an IfcIndexedPolyCurve open. In practice an arc
+/// advances it by its angle in the project's plane angle unit, as a trimmed
+/// circle does, and by its angle in degrees when no such unit is assigned.
+pub fn indexedArcAngle(file: *const IfcFile) ?f64 {
+    const unit = resolvePlaneAngle(file);
+    return if (unit == .absent) std.math.rad_per_deg else unit.factor();
+}
+
 /// Opt-in physical-accuracy consumers must distinguish unusable units from the
 /// legacy neutral fallback. An absent length assignment still means metres.
 pub fn resolveLengthStrict(file: *const IfcFile) ?f64 {

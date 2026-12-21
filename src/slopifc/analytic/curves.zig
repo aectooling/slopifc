@@ -156,6 +156,9 @@ pub const Reader = struct {
     file: *const File,
     a: std.mem.Allocator,
     angle_scale: ?f64,
+    /// Radians per parameter of an arc in an indexed curve, if the caller
+    /// needs its domain. The schema does not define one.
+    indexed_angle: ?f64 = null,
     path: [32]u64 = undefined,
     pub fn read(self: *Reader, e: E) Error!t.Curve {
         return self.readAt(e, 0);
@@ -237,7 +240,7 @@ pub const Reader = struct {
                 try spans.appendSlice(self.a, curve.parameter_spans);
             }
         } else if (e.isType("IFCINDEXEDPOLYCURVE")) {
-            known_domain = false;
+            known_domain = self.indexed_angle != null;
             const list = try ref(self.file, e, 0);
             if (!list.isType("IFCCARTESIANPOINTLIST2D") and !list.isType("IFCCARTESIANPOINTLIST3D")) return error.Malformed;
             const rows = list.listAt(0) orelse return error.Malformed;
@@ -256,6 +259,7 @@ pub const Reader = struct {
             const segments = e.valueAt(1) orelse return error.Malformed;
             if (segments == .omitted) {
                 try out.append(self.a, .{ .type = .polyline, .points = points });
+                try spans.append(self.a, @floatFromInt(points.len - 1));
             } else for (segments.asList() orelse return error.Malformed) |v| {
                 const wrap = switch (v.value) {
                     .typed_wrapper => |w| w,
@@ -274,10 +278,13 @@ pub const Reader = struct {
                 }
                 if (std.ascii.eqlIgnoreCase(wrap.name, "IFCARCINDEX")) {
                     if (pts.len != 3) return error.Malformed;
-                    try out.append(self.a, try threePointArc(pts[0], pts[1], pts[2]));
+                    const arc = try threePointArc(pts[0], pts[1], pts[2]);
+                    try out.append(self.a, arc);
+                    if (self.indexed_angle) |unit| try spans.append(self.a, arc.sweep / unit);
                 } else if (std.ascii.eqlIgnoreCase(wrap.name, "IFCLINEINDEX")) {
                     if (pts.len < 2) return error.Malformed;
                     try out.append(self.a, .{ .type = .polyline, .points = pts });
+                    try spans.append(self.a, @floatFromInt(pts.len - 1));
                 } else return error.Unsupported;
             }
         } else return error.Unsupported;

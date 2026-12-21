@@ -1,8 +1,9 @@
-//! Tessellation of clamped cubic edges and trimmed surfaces in an advanced shell.
+//! Tessellation of spline edges and trimmed surfaces in an advanced shell.
 //! Face boundaries always reuse the edge sampler's vertices, including seams.
 const std = @import("std");
 const mapping = @import("mapping.zig");
 const vec = @import("vec.zig");
+const nurbs = @import("nurbs.zig");
 const Context = @import("advanced_brep.zig").Context;
 const Entity = @import("../parser/entity_instance.zig").EntityInstance;
 const V = @import("taxonomy.zig").Point3;
@@ -109,14 +110,48 @@ const Sampler = struct {
     }
 };
 
-pub fn sample(ctx: *Context, curve: Entity, start: V, end: V, forward: bool) Error!void {
-    if (!curve.isType("IFCBSPLINECURVEWITHKNOTS") or try number(curve, 0) != 3) return unsupported;
+/// Append the interior samples of a spline edge. The curve may miss its two
+/// vertices by `reach`; it is then sheared onto them.
+pub fn sample(ctx: *Context, curve: Entity, start: V, end: V, forward: bool, reach: f64) Error!void {
+    const first = ctx.verts.items.len;
+    errdefer ctx.verts.shrinkRetainingCapacity(first);
+    var ends = if (curve.isType("IFCBSPLINECURVEWITHKNOTS") and try number(curve, 0) == 3) try cubic(ctx, curve) else try general(ctx, curve);
+    const added = ctx.verts.items[first..];
+    if (!forward) {
+        std.mem.reverse(V, added);
+        std.mem.swap(V, &ends[0], &ends[1]);
+    }
+    const tol = @import("../analytic/curves.zig").lengthTolerance(&.{ start, end }, vec.distance(start, end)) + reach;
+    if (!(vec.distance(ends[0], start) <= tol and vec.distance(ends[1], end) <= tol)) return invalid;
+    if (reach == 0) return;
+    for (added, 1..) |*p, i| p.* = vec.add(p.*, lerp(vec.sub(start, ends[0]), vec.sub(end, ends[1]), fraction(i, added.len + 1)));
+}
+
+/// Interior samples of a spline of any degree or weights, and its two ends.
+fn general(ctx: *Context, e: Entity) Error![2]V {
+    const curve = try nurbs.Curve.read(ctx.file, ctx.alloc, e);
+    const q = ctx.quality;
+    var parameters: std.ArrayListUnmanaged(f64) = .empty;
+    var spans = curve.basis.spans();
+    while (spans.next()) |span| {
+        if (parameters.items.len > 0 or span[0] > curve.basis.domain()[0]) try parameters.append(ctx.alloc, span[0]);
+        try curve.divide(ctx.alloc, &parameters, span[0], span[1], .{
+            .turn = if (q) |v| v.max_angle else std.math.pi / 16.0,
+            .sagitta = if (q) |v| v.chord_error orelse return invalid else std.math.inf(f64),
+        });
+        if (parameters.items.len >= if (q) |v| v.max_segments else 4096) return error.GeometryTooLarge;
+    }
+    for (parameters.items) |u| try ctx.verts.append(ctx.alloc, curve.at(u).point);
+    const range = curve.basis.domain();
+    return .{ curve.at(range[0]).point, curve.at(range[1]).point };
+}
+
+/// Interior samples of a clamped cubic, and its two ends.
+fn cubic(ctx: *Context, curve: Entity) Error![2]V {
     const refs = curve.listAt(1) orelse return invalid;
     const k = try knots(ctx, curve, refs.len, 5, 6);
     const cp = try ctx.alloc.alloc(V, refs.len);
     for (cp, refs) |*p, arg| p.* = mapping.strictCurvePoint(ctx.file, arg.value) catch return invalid;
-    const tol = @import("../analytic/curves.zig").lengthTolerance(&.{ start, end }, vec.distance(start, end));
-    if (!(vec.distance(cp[0], if (forward) start else end) <= tol and vec.distance(cp[cp.len - 1], if (forward) end else start) <= tol)) return invalid;
     const q = ctx.quality;
     var sampler = Sampler{
         .ctx = ctx,
@@ -124,14 +159,12 @@ pub fn sample(ctx: *Context, curve: Entity, start: V, end: V, forward: bool) Err
         .cos_turn = @cos(if (q) |v| v.max_angle / 2 else @as(f64, std.math.pi / 32.0)),
         .remaining = if (q) |v| @min(v.max_segments, 65536) else 4096,
     };
-    const first = ctx.verts.items.len;
-    errdefer ctx.verts.shrinkRetainingCapacity(first);
     for (3..cp.len) |i| if (k[i] < k[i + 1]) {
         try sampler.emit(bezier(cp, k, i, k[i], k[i + 1]), 0);
     };
     // The edge already owns its exact end points.
     _ = ctx.verts.pop();
-    if (!forward) std.mem.reverse(V, ctx.verts.items[first..]);
+    return .{ cp[0], cp[cp.len - 1] };
 }
 
 pub fn append(ctx: *Context, surface: Entity, same_sense: bool, loops: []const []const u32, edge_sizes: []const usize) Error!void {
@@ -261,12 +294,20 @@ fn revolve(ctx: *Context, surface: Entity, edges: []const []u32) Error!void {
     const centre = axis.split(try location(ctx, frame, 0));
     const radius = try number(basis, 1);
     if (!(radius > 0) or @abs(vec.dot(normal, axis.normal)) > 1e-7 or @abs(vec.dot(normal, centre.radial)) > tol) return unsupported;
-    const tube = Tube{ .axis = axis, .major = centre.radius, .height = centre.height, .minor = radius };
+    // The arc can bulge away from a centre beyond the axis. Its major radius
+    // is then negative on the side of the axis that the face occupies.
+    const outer = if (a.radius > b.radius) a else b;
+    var major = centre.radius;
+    const across = outer.height - centre.height;
+    const offset = [2]f64{ @abs(vec.length2(.{ outer.radius - major, across }) - radius), @abs(vec.length2(.{ outer.radius + major, across }) - radius) };
+    if (offset[1] < offset[0]) major = -major;
+    const tube = Tube{ .axis = axis, .major = major, .height = centre.height, .minor = radius };
     try tube.fill(ctx, .{ top, right, bottom, left }, sweep, end_sweep);
 }
 
 const Tube = struct {
     axis: Axis,
+    /// Signed distance from the axis to the arc centre, along the face.
     major: f64,
     height: f64,
     minor: f64,
@@ -281,7 +322,9 @@ const Tube = struct {
             const p = self.axis.split(ctx.verts.items[id]);
             const x = p.radius - self.major;
             const y = p.height - self.height;
-            if (!(@abs(@sqrt(x * x + y * y) - self.minor) <= tolerance)) return unsupported;
+            // Splines that approximate an intersection run off the surface by
+            // up to a few percent of a small radius, as on trimmed cylinders.
+            if (!(@abs(@sqrt(x * x + y * y) - self.minor) <= 20 * tolerance)) return unsupported;
             if (p.radius > tolerance) {
                 azimuth += self.axis.turn(previous, p.radial);
                 previous = p.radial;
@@ -463,20 +506,20 @@ test "advanced curved cubic samples reverse, retain interior knots and respect b
     const a = V{ 0, 0, 0 };
     const b = V{ 1, 0, 0 };
     const curve = file.byId(5).?;
-    try sample(&ctx, curve, a, b, true);
+    try sample(&ctx, curve, a, b, true, 0);
     const n = ctx.verts.items.len;
     try std.testing.expect(n > 1);
     try std.testing.expectEqual(V{ 0.5, 0.75, 0 }, ctx.verts.items[n / 2]);
-    try sample(&ctx, curve, b, a, false);
+    try sample(&ctx, curve, b, a, false, 0);
     try std.testing.expectEqual(2 * n, ctx.verts.items.len);
     for (ctx.verts.items[0..n], 0..) |p, i| try std.testing.expectEqual(p, ctx.verts.items[2 * n - 1 - i]);
-    try std.testing.expectError(invalid, sample(&ctx, curve, b, a, true));
-    try std.testing.expectError(invalid, sample(&ctx, file.byId(6).?, a, b, true));
+    try std.testing.expectError(invalid, sample(&ctx, curve, b, a, true, 0));
+    try std.testing.expectError(invalid, sample(&ctx, file.byId(6).?, a, b, true, 0));
     ctx.quality = .{ .chord_error = 0.001, .max_angle = 0.1, .max_segments = 3 };
-    try std.testing.expectError(error.GeometryTooLarge, sample(&ctx, curve, a, b, true));
+    try std.testing.expectError(error.GeometryTooLarge, sample(&ctx, curve, a, b, true, 0));
     try std.testing.expectEqual(2 * n, ctx.verts.items.len);
     ctx.quality = null;
-    try sample(&ctx, file.byId(8).?, a, .{ 2, 0, 0 }, true);
+    try sample(&ctx, file.byId(8).?, a, .{ 2, 0, 0 }, true, 0);
     for (ctx.verts.items[2 * n ..]) |p| {
         if (std.meta.eql(p, V{ 0.75, 0.75, 0 })) return;
     }

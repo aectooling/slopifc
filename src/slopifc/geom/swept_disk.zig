@@ -58,7 +58,6 @@ const Reader = struct {
     issues: ?*diag.Issues,
     segments: std.ArrayListUnmanaged(Segment) = .empty,
     ancestors: [16]u64 = undefined,
-    indexed_arcs: bool = false,
 
     fn bad(r: *Reader, id: u64, detail: diag.Detail) Error {
         diag.noteDetail(r.issues, .invalid_geometry, detail, id);
@@ -131,7 +130,8 @@ const Reader = struct {
             span = 2 * std.math.pi - span;
             oriented = vec.scale(normal, -1);
         }
-        try r.append(.{ .a = a, .b = b, .domain = 1, .arc = .{ .center = center, .x = x, .normal = oriented, .span = span } });
+        const angle = @import("../units.zig").indexedArcAngle(r.file) orelse return r.bad(0, .invalid_attribute);
+        try r.append(.{ .a = a, .b = b, .domain = span / angle, .arc = .{ .center = center, .x = x, .normal = oriented, .span = span } });
     }
     fn trim(r: *Reader, e: Entity, i: usize, center: V, x: V, y: V, radius: f64, factor: f64) Error!f64 {
         const set = e.listAt(i) orelse return r.bad(e.id, .invalid_attribute);
@@ -221,7 +221,6 @@ const Reader = struct {
                     };
                     if (std.ascii.eqlIgnoreCase(w.name, "IFCARCINDEX")) {
                         if (indices.len != 3) return r.bad(e.id, .invalid_index);
-                        r.indexed_arcs = true;
                         try r.indexedArc(try r.index(pool, indices[0]), try r.index(pool, indices[1]), try r.index(pool, indices[2]));
                     } else if (std.ascii.eqlIgnoreCase(w.name, "IFCLINEINDEX")) {
                         if (indices.len < 2) return r.bad(e.id, .invalid_index);
@@ -331,7 +330,6 @@ fn buildImpl(r: *Reader, alloc: std.mem.Allocator, solid: Entity, transform: map
         if (s.arc) |c| if (vec.length(c.x) <= radius) return r.bad(solid.id, .bend_radius);
         domain += s.domain;
     }
-    if (r.indexed_arcs and (solid.args[3].value != .omitted or solid.args[4].value != .omitted)) return r.unsupported(solid.id, .unsupported_curve_parameter);
     var parameters = [2]f64{ 0, domain };
     for (solid.args[3..5], 0..) |arg, i| {
         if (arg.value == .omitted) {

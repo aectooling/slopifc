@@ -276,6 +276,12 @@ pub const DenseIndexTripletIterator = struct {
     }
 };
 
+/// IfcTriangulatedFaceSet or its terrain subtype, which only adds Flags.
+pub fn isTriangulatedFaceSet(type_name: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(type_name, "IFCTRIANGULATEDFACESET") or
+        std.ascii.eqlIgnoreCase(type_name, "IFCTRIANGULATEDIRREGULARNETWORK");
+}
+
 /// Streams a flat positive-integer aggregate such as PnIndex.
 pub const DenseIndexIterator = struct {
     text: []const u8,
@@ -477,9 +483,9 @@ pub const EntityCursor = struct {
         return .{ .text = record_, .pos = nestedAggregateStart(record_) orelse return null };
     }
 
-    /// CoordIndex triples from IFCTRIANGULATEDFACESET without Argument nodes.
+    /// CoordIndex triples from a triangulated face set without Argument nodes.
     pub fn triangulatedFaceCoordIndices(self: EntityCursor) ?DenseIndexTripletIterator {
-        if (!std.ascii.eqlIgnoreCase(self.typeName(), "IFCTRIANGULATEDFACESET")) return null;
+        if (!isTriangulatedFaceSet(self.typeName())) return null;
         const record_ = self.record();
         return DenseIndexTripletIterator.initAt(
             record_,
