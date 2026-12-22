@@ -8,8 +8,8 @@ using SlopIfc.Grasshopper.Components;
 using SlopIfc.Grasshopper.Services;
 using SlopIfc.Grasshopper.Types;
 
-// Edit guardrails in a real Rhino host: hybrid attach (no second read of the source), Data only
-// mode (E7) and a chained Apply that Write IFC's source guard refuses to write over its source.
+// Edit guardrails in a real Rhino host: hybrid attach (no second read of the source),
+// definitions saved with the former Data only mode, and a chained Apply that Write IFC's source guard refuses to write over its source.
 internal static partial class HostChecks
 {
     private const string FireRating = "Pset_WallCommon.FireRating";
@@ -22,7 +22,7 @@ internal static partial class HostChecks
         try
         {
             CheckAttachWithoutSource(core, folder);
-            CheckDataOnly(core, folder);
+            CheckSavedMode(core, folder);
             CheckChainedSourceGuard(core, folder);
         }
         finally
@@ -55,7 +55,6 @@ internal static partial class HostChecks
             document.NewSolution(false);
             WaitFor(core, () => select.Params.Output[0].VolatileDataCount == 3 && set.Params.Output[0].VolatileDataCount == 3, document, "attach: open and select");
             var model = Model(open);
-            Check(!model.DataOnly, "attach: Open IFC defaults to Full");
 
             File.Delete(source);
             var attaches = EditBaseSlot.Attaches;
@@ -74,8 +73,6 @@ internal static partial class HostChecks
             Check(Out<ElementGoo>(diff, 3).Length == 3 && Out<ElementGoo>(diff, 1).Length == 0 && Out<ElementGoo>(diff, 2).Length == 0,
                 "attach: IFC Diff finds the three rated walls changed");
             Check(EditBaseSlot.Attaches == attaches + 1, "attach: Apply and Diff share one base attached to the open reader");
-            Check(IfcDiffComponent.LargeFullDiffBytes(model, Model(apply)) is null && !diff.RuntimeMessages(GH_RuntimeMessageLevel.Warning).Any(m => m.Contains("Data only")),
-                "attach: a small Full diff suggests no Data only mode");
 
             var record = Press((WriteIfcComponent)write, core, document, "attach: write");
             Check(record.Written && File.Exists(output), "attach: Write IFC writes the edited model without its source file: " + record.Summary);
@@ -86,76 +83,39 @@ internal static partial class HostChecks
         });
     }
 
-    /// Data only: one parsed copy, every data, edit, write and diff component works, Geometry says why it cannot.
-    private static void CheckDataOnly(RhinoCore core, string folder)
+    /// A definition saved with the former Mode "Data only" opens without a message and prepares geometry.
+    private static void CheckSavedMode(RhinoCore core, string folder)
     {
-        var source = CopyDemo(folder, "data-only-source.ifc");
-        var output = Path.Combine(folder, "data-only-out.ifc");
-        var copy = Path.Combine(folder, "data-only-copy.ifc");
+        var source = CopyDemo(folder, "mode-source.ifc");
+        var saved = Path.Combine(folder, "mode.ghx");
         WithDocument(document =>
         {
-            var open = (OpenIfcComponent)Add(document, new OpenIfcComponent());
-            open.Mode = ModelOpenMode.DataOnly;
-            var select = Add(document, new SelectElementsComponent());
-            var values = Add(document, new PropertyValueComponent());
-            var set = Add(document, new SetPropertyComponent());
-            var apply = Add(document, new ApplyEditsComponent());
-            var diff = Add(document, new IfcDiffComponent());
-            var write = Add(document, new WriteIfcComponent());
-            var writeOpened = Add(document, new WriteIfcComponent());
+            var open = Add(document, new OpenIfcComponent());
             var geometry = Add(document, new GeometryComponent());
-            var analytic = Add(document, new AnalyticComponent());
             SetText(open, 0, source);
-            SetText(select, 1, "IfcWall");
-            Wire(open, 0, select, 0);
-            Wire(select, 0, values, 0);
-            SetText(values, 1, FireRating);
-            Wire(select, 0, set, 0);
-            SetText(set, 1, FireRating);
-            Set<IGH_Goo>(set, 2, new GH_String("30min"));
-            Wire(open, 0, apply, 0);
-            Wire(set, 0, apply, 1);
-            Wire(open, 0, diff, 0);
-            Wire(apply, 0, diff, 1);
-            Wire(apply, 0, write, 0);
-            SetText(write, 1, output);
-            Wire(open, 0, writeOpened, 0);
-            SetText(writeOpened, 1, copy);
             Wire(open, 0, geometry, 0);
-            Wire(open, 0, analytic, 1);
-            var attaches = EditBaseSlot.Attaches;
-            document.NewSolution(false);
-            WaitFor(core, () => values.Params.Output[0].VolatileDataCount == 3 && apply.Params.Output[0].VolatileDataCount == 1 &&
-                diff.Params.Output[0].VolatileDataCount == 1 && Idle(document), document, "data only: solve");
-            var model = Model(open);
-            Check(model.DataOnly && open.Message.EndsWith("data only", StringComparison.Ordinal) && Text(open, 1).Single().Contains("Mode: Data only"),
-                "data only: Open IFC reports the mode");
-            Check(values.Params.Output[0].VolatileData.AllData(false).Select(v => v?.ToString()).SequenceEqual(["60min", null, "90min"]),
-                "data only: Property Value reads the ratings");
-            Check(apply.Message.StartsWith("3 applied", StringComparison.Ordinal), "data only: Apply Edits applies Set Property: " + apply.Message);
-            Check(Out<ElementGoo>(diff, 3).Length == 3, "data only: IFC Diff compares the opened model with its edits");
-            Check(EditBaseSlot.Attaches == attaches, "data only: no eager reader is attached");
-            var geometryErrors = geometry.RuntimeMessages(GH_RuntimeMessageLevel.Error);
-            Check(geometryErrors.Count == 1 && geometryErrors[0] == ModelSession.DataOnlyMessage && geometry.Params.Output[1].VolatileDataCount == 0,
-                "data only: Geometry reports Data only mode and outputs nothing");
-            var analyticErrors = analytic.RuntimeMessages(GH_RuntimeMessageLevel.Error);
-            Check(analyticErrors.Count == 1 && analyticErrors[0] == ModelSession.DataOnlyMessage && analytic.Params.Output[1].VolatileDataCount == 0,
-                "data only: IFC Analytic reports Data only mode and outputs nothing");
-            Check(document.Objects.OfType<GH_Component>().Where(c => c != geometry && c != analytic).All(c => c.RuntimeMessages(GH_RuntimeMessageLevel.Error).Count == 0),
-                "data only: every other component solves: " + Errors(document));
-
-            var record = Press((WriteIfcComponent)write, core, document, "data only: write edits");
-            Check(record.Written && File.ReadAllText(output).Split("IFCLABEL('30min')").Length - 1 == 3, "data only: Write IFC writes the edited model");
-            var opened = Press((WriteIfcComponent)writeOpened, core, document, "data only: write opened");
-            Check(opened.Written && File.ReadAllBytes(copy).AsSpan().SequenceEqual(File.ReadAllBytes(source)) &&
-                opened.Digest == model.SourceDigest, "data only: Write IFC writes the opened model byte for byte");
-
-            // The mode persists; a definition saved before E7 has no Mode and loads in Full (the examples).
-            var saved = Path.Combine(folder, "data-only.ghx");
-            Check(new GH_DocumentIO { Document = document }.SaveQuiet(saved), "data only: the definition saves");
-            using var loaded = ReadDefinition(saved);
-            Check(loaded.Objects.OfType<OpenIfcComponent>().Single().Mode == ModelOpenMode.DataOnly, "data only: Open IFC's Mode persists");
+            Check(new GH_DocumentIO { Document = document }.SaveQuiet(saved), "mode: the definition saves");
         });
+        var archive = new GH_IO.Serialization.GH_Archive();
+        Check(archive.ReadFromFile(saved), "mode: the definition reads");
+        var objects = archive.GetRootNode.FindChunk("Definition").FindChunk("DefinitionObjects");
+        for (var i = 0; i < objects.GetInt32("ObjectCount"); i++)
+            if (objects.FindChunk("Object", i) is var item && item.GetGuid("GUID") == new OpenIfcComponent().ComponentGuid)
+                ((GH_IO.Serialization.GH_Chunk)item.FindChunk("Container")).SetInt32("Mode", 1);
+        Check(archive.WriteToFile(saved, true, false), "mode: the old setting is stored");
+        using var loaded = ReadDefinition(saved);
+        loaded.Enabled = true;
+        Instances.DocumentServer.AddDocument(loaded);
+        try
+        {
+            loaded.NewSolution(false);
+            var geometry = loaded.Objects.OfType<GeometryComponent>().Single();
+            WaitFor(core, () => geometry.Params.Output[1].VolatileDataCount > 0 && Idle(loaded), loaded, "mode: solve");
+            var messages = loaded.Objects.OfType<OpenIfcComponent>().Single();
+            Check(messages.RuntimeMessages(GH_RuntimeMessageLevel.Error).Count + messages.RuntimeMessages(GH_RuntimeMessageLevel.Warning).Count == 0,
+                "mode: a definition saved in Data only opens without a message");
+        }
+        finally { Instances.DocumentServer.RemoveDocument(loaded); }
     }
 
     /// Apply → Apply (Delete Elements, Remove Property Set) → Write IFC over the source is refused,

@@ -77,7 +77,6 @@ public sealed class AnalyticComponent : AsyncComponent<AnalyticResult>, IGH_Bake
         var session = models.FirstOrDefault()?.Value ?? input?.Elements.FirstOrDefault()?.Value.Session
             ?? throw new ArgumentException("Connect Model, or Elements from one live model. An empty Elements input needs Model.");
         if (input?.Elements.Any(e => e.Value.Session != session) == true) throw new ArgumentException("Elements must belong to the supplied Model.");
-        session.RequireGeometry();
         var kind = AnalyticSelection.ParseKind(Single<GH_String>(data, 2).Value);
         var source = AnalyticSelection.ParseSource(Single<GH_String>(data, 3).Value);
         var transforms = Items<GH_Transform>(data, 4);

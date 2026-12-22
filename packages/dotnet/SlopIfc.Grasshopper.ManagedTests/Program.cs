@@ -1,3 +1,5 @@
+using System.Text.RegularExpressions;
+using System.Xml.Linq;
 using Grasshopper.Kernel.Types;
 using SlopIfc;
 using SlopIfc.Grasshopper.Services;
@@ -33,12 +35,38 @@ using (var session = ModelSession.Open(Asset("properties.ifc"), default))
 {
     var text = File.ReadAllText(Asset("properties.ifc"));
     foreach (var (from, to) in new[] { ("#10", "#913"), ("#13", "#910"), ("#11", "#912"), ("#12", "#911") })
-        text = System.Text.RegularExpressions.Regex.Replace(text, from + @"\b", to);
+        text = Regex.Replace(text, from + @"\b", to);
     var path = Asset("renumbered.ifc");
     File.WriteAllText(path, text);
     using var renumbered = ModelSession.Open(path, default);
     using var original = ModelSession.Open(Asset("properties.ifc"), default);
     Check(Text(renumbered.QuerySemantics([1])[1]) == Text(original.QuerySemantics([1])[1]), "rows follow the records, not the express ids");
+}
+
+// Saved canvases find every component they use, with its name and its inputs and outputs.
+{
+    var root = new DirectoryInfo(AppContext.BaseDirectory);
+    while (!Directory.Exists(Path.Combine(root.FullName, "examples", "grasshopper"))) root = root.Parent!;
+    var sources = new[] { "Components", "Services" }.SelectMany(folder => Directory.GetFiles(Path.Combine(root.FullName, "packages/dotnet/SlopIfc.Grasshopper", folder), "*.cs"))
+        .Select(File.ReadAllText).ToArray();
+    var all = string.Concat(sources); // Some inputs are registered by a shared helper.
+    var components = sources
+        .SelectMany(source => Regex.Split(source, @"(?=public sealed class )").Skip(1)).Where(source => source.Contains("ComponentGuid =>"))
+        .ToDictionary(source => Guid.Parse(Regex.Match(source, @"ComponentGuid => new\(""([^""]+)""").Groups[1].Value));
+    var used = 0;
+    foreach (var canvas in Directory.GetFiles(Path.Combine(root.FullName, "examples", "grasshopper"), "*.ghx"))
+        foreach (var item in XDocument.Load(canvas).Descendants("chunk").Where(chunk => (string?)chunk.Attribute("name") == "Object"))
+        {
+            static string? Item(XElement chunk, string name) => chunk.Element("items")?.Elements("item").FirstOrDefault(i => (string?)i.Attribute("name") == name)?.Value;
+            var container = item.Element("chunks")!.Elements("chunk").Single(chunk => (string?)chunk.Attribute("name") == "Container");
+            var plugin = Item(item, "Lib") == "b18f1d3e-19b4-4c19-924b-1e355df73f1c";
+            if (!components.TryGetValue(Guid.Parse(Item(item, "GUID")!), out var source)) { Check(!plugin, $"{Path.GetFileName(canvas)}: {Item(item, "Name")} has no component"); continue; }
+            Check(source.Contains($"\"{Item(item, "Name")}\""), $"{Path.GetFileName(canvas)}: {Item(item, "Name")} keeps its name");
+            foreach (var parameter in container.Descendants("chunk").Where(chunk => (string?)chunk.Attribute("name") is "param_input" or "param_output"))
+                Check(all.Contains($"\"{Item(parameter, "Name")}\""), $"{Path.GetFileName(canvas)}: {Item(item, "Name")} keeps {Item(parameter, "Name")}");
+            used++;
+        }
+    Check(used > 50, $"the examples use the plug-in's components ({used})");
 }
 
 Console.WriteLine($"Passed {checks} Grasshopper session checks (no host).");

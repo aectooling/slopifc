@@ -52,5 +52,5 @@ namespace SlopIfc.Grasshopper.Services
     public sealed record BakeMetadata(Types.ElementReference Element, string GlobalId, string Storey, ulong? StoreyId, string ObjectName, string LayerPath,
         System.Drawing.Color[] LayerColors, IReadOnlyDictionary<string, string> UserText);
     // From ModelAuthoring.cs, which needs RhinoCommon.
-    public sealed partial class ModelSession { public bool IsVirtual => source.Virtual; internal string DisplayName => Path; internal IfcModel EagerModel => source.Geometry; }
+    public sealed partial class ModelSession { public bool IsVirtual => source.Virtual; internal string DisplayName => Path; internal IfcModel EagerModel => source.Eager; }
 }

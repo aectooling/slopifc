@@ -240,7 +240,7 @@ finally
     if (File.Exists(attachOut)) File.Delete(attachOut);
 }
 
-// A base opened from held bytes hashes exactly what it parsed (Grasshopper's Data only mode).
+// A base opened from held bytes hashes exactly what it parsed.
 using (var held = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
 using (var heldBase = IfcEditBase.OpenHeld(held, out var heldDigest, out _))
     Check(heldDigest.AsSpan().SequenceEqual(sourceDigest) && heldBase.GetSourceDigest().AsSpan().SequenceEqual(sourceDigest), "held base digest");

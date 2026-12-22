@@ -4,11 +4,6 @@ namespace SlopIfc.Grasshopper.Services;
 
 public sealed record IfcTypeCount(string Type, ulong Count);
 
-/// <summary>How Open IFC reads a file (E7). Full parses it for geometry and data; Data only opens
-/// only the frozen edit base, which serves every data, edit, write and diff read with one parsed copy
-/// of the source and no geometry.</summary>
-public enum ModelOpenMode { Full = 0, DataOnly = 1 }
-
 /// <summary>The producing component owns a session. Goo duplicates share its identity.
 /// Invalidation is immediate; disposal waits off the UI thread for active native work.</summary>
 /// <remarks>Locking: every read holds a lease (<see cref="EnterLease"/>) that disposal drains before
@@ -33,18 +28,6 @@ public sealed partial class ModelSession : IDisposable
     /// <summary>An applied model whose publication changed geometry: it renders its own projection,
     /// with its own snapshot and Brep caches, instead of the opened model's.</summary>
     private IfcEditedModel? EditedGeometry => edited is { Report.GeometryChanged: true } ? edited : null;
-    /// <summary>Opened in Data only mode: no eager reader, so no geometry, analytics or georeferencing.</summary>
-    public bool DataOnly => source.DataOnly;
-    internal const string DataOnlyMessage = "This model was opened in Data only mode. Right-click Open IFC and switch Mode to Full to prepare geometry.";
-    /// <summary>Throws the Data only message for a model without geometry.</summary>
-    internal void RequireGeometry()
-    {
-        if (DataOnly) throw new InvalidOperationException(DataOnlyMessage);
-    }
-    /// <summary>The byte length of the file Open IFC read.</summary>
-    internal long SourceLength => sourceStamp.Length;
-    /// <summary>Whether two sessions read the same opened file (and share its native state).</summary>
-    internal bool SharesSource(ModelSession other) => ReferenceEquals(source, other.source);
     public string Path { get; }
     private readonly SourceStamp sourceStamp;
     private readonly object digestGate = new();
@@ -123,20 +106,15 @@ public sealed partial class ModelSession : IDisposable
         }, token);
     }
 
-    public static ModelSession Open(string path, CancellationToken token, Action<string>? report = null,
-        ModelOpenMode mode = ModelOpenMode.Full) => Open(path, token, report, null, null, mode);
+    public static ModelSession Open(string path, CancellationToken token, Action<string>? report = null) => Open(path, token, report, null);
 
     /// <param name="typed">The path as the user typed it, kept for Write IFC's check of a deleted
     /// source: `Path.GetFullPath` expands a short (8.3) name while the file exists, so the typed
     /// spelling is otherwise lost.</param>
     /// <param name="definitionFolder">The saved definition's folder, against which Write IFC
     /// resolves a relative destination.</param>
-    /// <param name="mode">Full parses an eager reader (geometry and data); Data only opens the frozen
-    /// edit base from the same held bytes and reads every element through it.</param>
-    internal static ModelSession Open(string path, CancellationToken token, Action<string>? report, string? typed, string? definitionFolder = null,
-        ModelOpenMode mode = ModelOpenMode.Full)
+    internal static ModelSession Open(string path, CancellationToken token, Action<string>? report, string? typed, string? definitionFolder = null)
     {
-        if (!Enum.IsDefined(mode)) throw new ArgumentOutOfRangeException(nameof(mode));
         token.ThrowIfCancellationRequested();
         report?.Invoke("Opening file");
         ModelSource? opened = null;
@@ -151,33 +129,10 @@ public sealed partial class ModelSession : IDisposable
             var stamp = SourceStamp.Read(source);
             var fileId = FileHandleIdentity.Of(source.SafeFileHandle);
             var finalPath = FileHandleIdentity.FinalPath(source.SafeFileHandle) is { } final ? OrdinaryPath(final) : null;
-            byte[] sha256;
-            HeldRead read;
-            if (mode == ModelOpenMode.DataOnly)
-            {
-                // One parse, into the frozen base Apply, Write IFC and IFC Diff use anyway. Its
-                // revision-zero overlay is the reader: no eager reader, no second copy of the source.
-                var editBase = IfcEditBase.OpenHeld(source, out sha256, out read, cancellationToken: token);
-                IfcEditedModel? data = null;
-                try
-                {
-                    data = editBase.Apply(IfcEditList.Empty, cancellationToken: token);
-                    opened = new(editBase, data);
-                }
-                catch
-                {
-                    data?.Dispose();
-                    editBase.Dispose();
-                    throw;
-                }
-            }
-            else
-            {
-                // The parser cannot cancel during open.
-                var model = IfcModel.OpenHeld(source, out sha256, out read);
-                try { opened = new(model); }
-                catch { model.Dispose(); throw; }
-            }
+            // The parser cannot cancel during open.
+            var model = IfcModel.OpenHeld(source, out var sha256, out var read);
+            try { opened = new(model); }
+            catch { model.Dispose(); throw; }
             opened.Read = read;
             token.ThrowIfCancellationRequested();
             CheckSourceStamp(source, stamp);
@@ -367,22 +322,14 @@ public sealed partial class ModelSession : IDisposable
     // cache serializes its own preparation, so data reads and cache hits do not wait behind geometry.
     internal T ReadGeometry<T>(Func<IIfcReader, CancellationToken, T> operation, CancellationToken token)
     {
-        RequireGeometry();
         if (EditedGeometry is { } overlay) return ReadShared((_, cancellation) => operation(overlay, cancellation), token);
-        return ReadShared((_, cancellation) => operation(source.Geometry, cancellation), token);
+        return ReadShared((_, cancellation) => operation(source.Eager, cancellation), token);
     }
 
     /// <summary>Runs <paramref name="read"/> on the eager reader that analytics and georeferencing use:
     /// an applied model's own projection when it changed geometry, else the opened model. Use it inside
     /// a session read.</summary>
-    private IfcModel GeometryModel
-    {
-        get
-        {
-            RequireGeometry();
-            return EditedGeometry?.GeometryModel ?? source.Geometry;
-        }
-    }
+    private IfcModel GeometryModel => EditedGeometry?.GeometryModel ?? source.Eager;
 
     public void Dispose()
     {
@@ -415,13 +362,8 @@ public sealed partial class ModelSession : IDisposable
     private sealed class ModelSource
     {
         private int references = 1;
-        /// <summary>The eager reader; null in Data only mode.</summary>
-        internal IfcModel? Eager { get; }
-        /// <summary>The eager reader, for geometry, analytics and georeferencing.</summary>
-        internal IfcModel Geometry => Eager ?? throw new InvalidOperationException(DataOnlyMessage);
-        internal bool DataOnly => Eager is null;
-        /// <summary>Data only mode's reader: the revision-zero overlay of the frozen base.</summary>
-        internal IfcEditedModel? DataReader { get; }
+        /// <summary>The opened model.</summary>
+        internal IfcModel Eager { get; }
         internal ModelReader Reader { get; }
         internal GeometrySnapshotCache Snapshots { get; } = new();
         internal SlopIfc.Rhino.BrepConversionCache Breps { get; } = new();
@@ -445,22 +387,14 @@ public sealed partial class ModelSession : IDisposable
             EditBase = new(eager);
         }
 
-        internal ModelSource(IfcEditBase editBase, IfcEditedModel data)
-        {
-            DataReader = data;
-            Reader = new(data);
-            EditBase = new(editBase);
-        }
-
         internal void Retain() => Interlocked.Increment(ref references);
 
         internal void Release()
         {
             if (Interlocked.Decrement(ref references) != 0) return;
-            DataReader?.Dispose();
             EditBase.Dispose();
             Breps.Dispose();
-            Eager?.Dispose();
+            Eager.Dispose();
             DestinationKey?.Dispose();
             Released.TrySetResult();
         }

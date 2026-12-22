@@ -62,14 +62,14 @@ public sealed partial class ModelSession
 
     /// <summary>Runs <paramref name="work"/> on a private live copy of this model's current content and
     /// returns the copy's saved bytes. The copy is an edit session attached to the opened bytes (no
-    /// second parse of the source), or, for an applied or Data only model, its exported content. This
+    /// second parse of the source), or, for an applied model, its exported content. This
     /// model never changes.</summary>
     internal (byte[] Bytes, T Result) Author<T>(Func<IfcEditModel, CancellationToken, T> work, CancellationToken token, Action<string>? report = null)
     {
         return WithContent((overlay, cancellation) =>
         {
             report?.Invoke("Copying model");
-            using var copy = overlay is null ? source.Geometry.BeginEditing(cancellationToken: cancellation)
+            using var copy = overlay is null ? source.Eager.BeginEditing(cancellationToken: cancellation)
                 : OverlayBytes(overlay, cancellation, bytes => IfcEditModel.Open(bytes, cancellationToken: cancellation));
             var result = work(copy, cancellation);
             cancellation.ThrowIfCancellationRequested();
@@ -80,13 +80,13 @@ public sealed partial class ModelSession
     }
 
     /// <summary>Runs <paramref name="work"/> under a lease and the session's lifetime on this model's
-    /// current content: the overlay of an applied or Data only model, else null (the opened source).</summary>
+    /// current content: the overlay of an applied model, else null (the opened source).</summary>
     private T WithContent<T>(Func<IfcEditedModel?, CancellationToken, T> work, CancellationToken token)
     {
         using var lease = EnterLease();
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, lifetime.Token);
         linked.Token.ThrowIfCancellationRequested();
-        return work(edited ?? source.DataReader, linked.Token);
+        return work(edited, linked.Token);
     }
 
     private delegate T BytesReader<T>(ReadOnlySpan<byte> bytes);
@@ -131,7 +131,7 @@ public sealed partial class ModelSession
     internal JsonElement ValidateContent(uint maxDiagnostics, CancellationToken token)
     {
         return WithContent((overlay, cancellation) =>
-            overlay is null ? source.Geometry.Validate(maxDiagnostics, cancellationToken: cancellation)
+            overlay is null ? source.Eager.Validate(maxDiagnostics, cancellationToken: cancellation)
             : !overlay.GetState().Dirty ? overlay.Validate(maxDiagnostics, cancellationToken: cancellation)
             : OverlayBytes(overlay, cancellation, bytes =>
             {

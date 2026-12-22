@@ -14,20 +14,16 @@ public sealed record EditChain(ImmutableArray<IfcEditList> Layers, ImmutableArra
 public sealed record ApplyResult(ModelSession? Model, IfcApplyReport Report, bool SeedIgnored);
 
 /// <summary>The opened file's frozen edit base, shared by every Apply, IFC Diff and Write IFC of it.
-/// A Full model attaches the base to its eager reader on first use (M5 hybrid attach): the base
+/// The base is attached to the opened model on first use (M5 hybrid attach): it
 /// indexes the bytes Open IFC already holds, so nothing is read from disk again and the source is
-/// not held twice. A Data only model opens with its base.</summary>
-internal sealed class EditBaseSlot : IDisposable
+/// not held twice.</summary>
+internal sealed class EditBaseSlot(IfcModel eager) : IDisposable
 {
     private readonly object gate = new();
-    private readonly IfcModel? eager;
     private IfcEditBase? opened;
     private bool disposed;
     /// <summary>Bases attached to an eager reader (host checks count them).</summary>
     internal static int Attaches;
-
-    internal EditBaseSlot(IfcModel eager) => this.eager = eager;
-    internal EditBaseSlot(IfcEditBase opened) => this.opened = opened;
 
     internal IfcEditBase Get(string digest, CancellationToken token)
     {
@@ -35,7 +31,7 @@ internal sealed class EditBaseSlot : IDisposable
         {
             ObjectDisposedException.ThrowIf(disposed, this);
             if (opened is not null) return opened;
-            var created = IfcEditBase.Attach(eager!, cancellationToken: token);
+            var created = IfcEditBase.Attach(eager, cancellationToken: token);
             Interlocked.Increment(ref Attaches);
             // The attached base hashes the reader's own opening bytes, which Open IFC hashed too.
             if (!Convert.ToHexString(created.GetSourceDigest()).Equals(digest, StringComparison.OrdinalIgnoreCase))

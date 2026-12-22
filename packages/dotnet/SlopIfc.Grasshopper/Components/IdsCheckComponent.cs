@@ -10,17 +10,17 @@ namespace SlopIfc.Grasshopper.Components;
 /// <summary>One IDS check: the report, the failed elements per specification and a summary.</summary>
 public sealed record IdsOutcome(IfcIdsReport Report, ElementGoo?[][] Failed, string Summary);
 
-/// <summary>IDS 1.0 checking of any model: opened (Full or Data only), created and edited. No geometry.</summary>
+/// <summary>IDS 1.0 checking of any model: opened, created and edited. No geometry.</summary>
 public sealed class IdsCheckComponent : AsyncComponent<IdsOutcome>
 {
     public IdsCheckComponent() : base("IFC IDS Check", "IFC IDS",
-        "Check a model against an IDS 1.0 document in the background: opened (Full or Data only), created and edited models alike. Needs no geometry.", ModelGroup, GH_Exposure.secondary) { }
+        "Check a model against an IDS 1.0 document in the background: opened, created and edited models alike. Needs no geometry.", ModelGroup, GH_Exposure.secondary) { }
     public override Guid ComponentGuid => new("e3a91c5d-7f24-4b0e-9d63-51c8a2f40b7e");
     public override IEnumerable<string> Keywords => ["ifc", "slopifc", "ids", "information delivery specification", "check", "qa", "requirements"];
 
     protected override void RegisterInputParams(GH_InputParamManager p)
     {
-        p.AddParameter(new ModelParameter(), "Model", "Model", "Any model: opened (Full or Data only), created or edited.", GH_ParamAccess.tree);
+        p.AddParameter(new ModelParameter(), "Model", "Model", "Any model: opened, created or edited.", GH_ParamAccess.tree);
         p.AddTextParameter("IDS", "IDS", "An .ids or .xml file path, or the IDS 1.0 XML itself (text starting with '<'). A relative path resolves beside the saved definition (save it first). An edited file is re-read on the next solve.", GH_ParamAccess.tree);
         p.AddIntegerParameter("Max failures", "Max", "The most failures to list; the total is always counted.", GH_ParamAccess.tree, 10_000);
         p[2].Optional = true;

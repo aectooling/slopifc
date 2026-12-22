@@ -129,7 +129,6 @@ public sealed class GeometryComponent : AsyncComponent<GroupedGeometryResult>, I
             ?? throw new ArgumentException("Connect Model, or Elements from one live model. An empty Elements input needs Model.");
         if (selected.Any(element => element.Value.Session != session))
             throw new ArgumentException("All Elements must belong to one model, matching Model when supplied.");
-        session.RequireGeometry();
         var ids = input is not null ? selected.Select(element => element.Value.ExpressId).Distinct().Order().ToArray() : null;
         var options = new GeometryOptions
         {

@@ -112,13 +112,11 @@ public sealed partial class ModelSession
     /// caller holds a write lease, so this runs even after the producing component replaced the
     /// model. Nothing is read from disk: an Apply result writes its overlay, and an opened model
     /// writes a session attached to the eager reader's own opening bytes, byte-identical to what
-    /// Open IFC read, whatever happened to the source file since (E5 review round 2). A Data only
-    /// model writes its base's unedited overlay, the same bytes.</summary>
+    /// Open IFC read, whatever happened to the source file since (E5 review round 2).</summary>
     internal IfcExportOutcome Export(string path, IfcExportOptions options, CancellationToken token)
     {
         if (edited is not null) return edited.Export(path, options, token);
-        if (source.DataReader is { } data) return data.Export(path, options, token);
-        using var attached = source.Geometry.BeginEditing(cancellationToken: token);
+        using var attached = source.Eager.BeginEditing(cancellationToken: token);
         return attached.ExportDelivery(path, options, token);
     }
 }

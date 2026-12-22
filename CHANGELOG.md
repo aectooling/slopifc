@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Grasshopper: property, quantity and material keys are read from one table per model. On a model of 34,000 products the first key takes 0.8 s instead of 4.6 s and every later one 0.05 s instead of 2 to 3 s, and reading all of them needs less memory. Values, units, sources and order are unchanged.
+- Grasshopper: Open IFC no longer has a **Data only** mode, and IFC Diff no longer suggests it for large files. Opening a file fully is now faster and smaller than Data only was (0.4 s and 246 MB instead of 1.4 s and 291 MB on a model of 34,000 products). Definitions saved with it open as usual, and their geometry works.
 - WebAssembly: apps that use the package build with Next.js again, with webpack and Turbopack.
 - WebAssembly: a parser worker or `slopifc.wasm` that does not load is reported with its URL and the cause, a worker
   that never starts no longer hangs the call, and the worker may live on another origin. The README has esbuild and

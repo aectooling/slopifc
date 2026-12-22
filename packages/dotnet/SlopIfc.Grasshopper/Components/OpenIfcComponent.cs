@@ -1,4 +1,3 @@
-using GH_IO.Serialization;
 using Grasshopper.Kernel;
 using Grasshopper.Kernel.Types;
 using SlopIfc.Grasshopper.Services;
@@ -11,7 +10,6 @@ public sealed class OpenIfcComponent : AsyncComponent<ModelSession>
 {
     private bool reloadWasTrue;
     private long revision;
-    private ModelOpenMode mode = ModelOpenMode.Full;
     private ModelSession? current;
     // Every model this component released or discarded whose file is not yet released: published
     // ones, and ones a newer request superseded before they were published.
@@ -22,13 +20,6 @@ public sealed class OpenIfcComponent : AsyncComponent<ModelSession>
     public OpenIfcComponent() : base("Open IFC", "Open IFC", "Open an IFC file in the background. Reload invalidates the previous model and its entities.", ModelGroup) { }
     public override Guid ComponentGuid => new("b61409c7-ecc1-4f2b-84cb-3501ed133c0d");
 
-    /// <summary>Full (the default) prepares geometry; Data only opens the edit base alone (E7): every
-    /// data, edit, write and diff component works, with one parsed copy of the file and no geometry.</summary>
-    public ModelOpenMode Mode
-    {
-        get => mode;
-        set => SetOption(ref mode, Enum.IsDefined(value) ? value : throw new ArgumentOutOfRangeException(nameof(value)), "Open IFC mode");
-    }
     protected override void RegisterInputParams(GH_InputParamManager p)
     {
         p.AddTextParameter("Path", "Path", "One absolute IFC file path. Right-click Choose IFC file; the Yak sample is misc/planar-opening.ifc.", GH_ParamAccess.tree);
@@ -64,25 +55,6 @@ public sealed class OpenIfcComponent : AsyncComponent<ModelSession>
             path.ExpireSolution(false);
             ExpireSolution(true);
         }, Params.Input[0].SourceCount == 0);
-        Menu_AppendSeparator(menu);
-        var modes = Menu_AppendItem(menu, "Mode");
-        Menu_AppendItem(modes.DropDown, "Full", (_, _) => Mode = ModelOpenMode.Full, true, mode == ModelOpenMode.Full)
-            .ToolTipText = "Read data and prepare geometry. Every component works.";
-        Menu_AppendItem(modes.DropDown, "Data only", (_, _) => Mode = ModelOpenMode.DataOnly, true, mode == ModelOpenMode.DataOnly)
-            .ToolTipText = "Read data without geometry: one parsed copy of the file, for less memory on large models. Selection, data, edits, Write IFC and IFC Diff work; Geometry and IFC Analytic do not.";
-    }
-
-    public override bool Write(GH_IWriter writer)
-    {
-        writer.SetInt32("Mode", (int)mode);
-        return base.Write(writer);
-    }
-
-    public override bool Read(GH_IReader reader)
-    {
-        // Definitions saved before E7 have no Mode and open in Full.
-        mode = ReadEnum(reader, "Mode", ModelOpenMode.Full);
-        return base.Read(reader);
     }
     protected override void Solve(IGH_DataAccess data)
     {
@@ -98,8 +70,7 @@ public sealed class OpenIfcComponent : AsyncComponent<ModelSession>
         // Write IFC resolves a relative destination against the saved definition's folder; a
         // relative source spelled the same way is recorded there too (E5 review round 4).
         var definitionFolder = OnPingDocument()?.FilePath is { Length: > 0 } saved ? System.IO.Path.GetDirectoryName(saved) : null;
-        var openMode = mode;
-        var key = (path, file.Length, file.LastWriteTimeUtc.Ticks, revision, openMode);
+        var key = (path, file.Length, file.LastWriteTimeUtc.Ticks, revision);
         Compute(key, (token, report) =>
         {
             // Reload order (section 3.9): while this request runs the component publishes no model,
@@ -114,13 +85,13 @@ public sealed class OpenIfcComponent : AsyncComponent<ModelSession>
                 report("Reloading");
                 foreach (var session in pending) session.SourceReleased.Wait(token);
             }
-            return ModelSession.Open(path, token, report, inputPath, definitionFolder, openMode);
+            return ModelSession.Open(path, token, report, inputPath, definitionFolder);
         }, session =>
         {
             current = session;
             data.SetData(0, new ModelGoo(session));
             data.SetData(1, session.Info);
-            Message = session.DataOnly ? $"{session.EntityCount:N0} entities · data only" : $"{session.EntityCount:N0} entities";
+            Message = $"{session.EntityCount:N0} entities";
         });
     }
 }

@@ -5,7 +5,7 @@ namespace SlopIfc.Grasshopper.Services;
 public sealed partial class ModelSession
 {
     /// <summary>Evaluates a compiled IDS program against this model's current content, under a lease and
-    /// the session's lifetime: an applied or Data only model through its overlay, and an opened or created model through the frozen edit base attached to the
+    /// the session's lifetime: an applied model through its overlay, and an opened or created model through the frozen edit base attached to the
     /// bytes it already holds (no second parse, no geometry).</summary>
     internal IfcIdsReport EvaluateIds(IfcIdsProgram program, IfcIdsOptions options, CancellationToken token)
     {
@@ -24,7 +24,6 @@ public sealed partial class ModelSession
     internal IfcClashReport DetectClashes(IReadOnlyCollection<ulong>? setA, IReadOnlyCollection<ulong>? setB, IfcClashOptions options,
         CancellationToken token)
     {
-        RequireGeometry();
         return ReadGeometry((reader, cancellation) => IfcClashDetector.Detect(reader, setA, setB, options, cancellation), token);
     }
 

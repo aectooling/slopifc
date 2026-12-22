@@ -81,7 +81,6 @@ public sealed class ClashCheckComponent : AsyncComponent<ClashOutcome>
         var model = Single<ModelGoo>(data, 0);
         if (!model.IsValid) throw new InvalidOperationException(model.IsValidWhyNot);
         var session = model.Value;
-        session.RequireGeometry();
         var metres = Authoring.Metres(Authoring.DocumentUnits());
         ElementGoo[]? Set(int index)
         {

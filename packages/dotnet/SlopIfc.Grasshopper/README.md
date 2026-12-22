@@ -208,12 +208,8 @@ Saved definitions contain settings and paths, never native handles.
 Reload acts on a false-to-true transition. Open IFC also checks file size and
 last-write time when it solves; there is no background file watcher.
 
-Right-click **Open IFC → Mode**: **Full** (the default, also for older saved
-definitions) prepares geometry and reads data. **Data only** parses the file
-once into the frozen edit base, with no geometry: every data, edit, write and
-diff component works on one parsed copy, while Geometry and IFC Analytic say
-the model is Data only and Model Info skips georeferencing. IFC Diff suggests
-Data only when it compares two Full models over 200 MB.
+Open IFC has one mode. Definitions saved with **Data only** open as usual and
+now also prepare geometry.
 
 #### Migrating older definitions
 

@@ -33,19 +33,15 @@ public sealed partial class ModelSession
                 units.Add((dimension.Length == 0 ? "Unit" : dimension) + ": " + FormatUnit(unit, token));
         }
         unitsSummary = unavailable is not null ? unknown : units.Count == 0 ? "No project units authored" : string.Join("; ", units.Distinct());
-        if (source.DataOnly) georeferencingSummary = "Not read in Data only mode";
-        else
+        // An applied model that changed geometry reads its own projection.
+        var geo = EditedGeometry is { } overlay ? overlay.GetGeoreferencing() : source.Eager.GetGeoreferencing();
+        // Retain operation status rather than claiming that a map transform was applied.
+        var operations = geo.GetProperty("operations").EnumerateArray().Select(operation =>
         {
-            // An applied model that changed geometry reads its own projection.
-            var geo = EditedGeometry is { } overlay ? overlay.GetGeoreferencing() : source.Geometry.GetGeoreferencing();
-            // Retain operation status rather than claiming that a map transform was applied.
-            var operations = geo.GetProperty("operations").EnumerateArray().Select(operation =>
-            {
-                var crs = operation.TryGetProperty("crs", out var context) ? TypedValues.Text(context, "name") : "";
-                return $"{(crs.Length > 0 ? crs : "Unnamed CRS")} · {TypedValues.Text(operation, "status")} · map operation #{TypedValues.Text(operation, "id")}";
-            }).ToArray();
-            georeferencingSummary = operations.Length == 0 ? "No map conversion authored" : string.Join("\n", operations);
-        }
+            var crs = operation.TryGetProperty("crs", out var context) ? TypedValues.Text(context, "name") : "";
+            return $"{(crs.Length > 0 ? crs : "Unnamed CRS")} · {TypedValues.Text(operation, "status")} · map operation #{TypedValues.Text(operation, "id")}";
+        }).ToArray();
+        georeferencingSummary = operations.Length == 0 ? "No map conversion authored" : string.Join("\n", operations);
         var productCounts = new Dictionary<string, int>(StringComparer.Ordinal);
         foreach (var entity in products)
         {
@@ -58,7 +54,7 @@ public sealed partial class ModelSession
         token.ThrowIfCancellationRequested();
         var storeys = reader.QueryType("IfcBuildingStorey", false).Select(e =>
             $"  {(unavailable is not null ? "(name unavailable)" : StringAttribute(e, "Name"))} #{e.ExpressId}").ToArray();
-        info = $"{(source.Virtual ? "Created in memory" : "File")}: {Path}\n{(source.DataOnly ? "Mode: Data only (no geometry)\n" : "")}Size: {size.ToString("N0", CultureInfo.InvariantCulture)} bytes\nProject: {projectName}\nSchema: {Schema}\nEntities: {EntityCount.ToString("N0", CultureInfo.InvariantCulture)}\nUnits: {unitsSummary}\nProducts by type:\n{string.Join("\n", counts)}\nStoreys:\n{string.Join("\n", storeys)}";
+        info = $"{(source.Virtual ? "Created in memory" : "File")}: {Path}\nSize: {size.ToString("N0", CultureInfo.InvariantCulture)} bytes\nProject: {projectName}\nSchema: {Schema}\nEntities: {EntityCount.ToString("N0", CultureInfo.InvariantCulture)}\nUnits: {unitsSummary}\nProducts by type:\n{string.Join("\n", counts)}\nStoreys:\n{string.Join("\n", storeys)}";
     }
 
     /// <summary>The units a project assigns, with their unit types (empty for a currency).</summary>
