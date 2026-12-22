@@ -181,6 +181,81 @@ def test_the_native_file_is_freed_with_its_last_user(monkeypatch):
     assert entity.id == 20
 
 
+CYCLE = """
+import gc, sys
+import slopifc
+from test_reads import ENTITY_READS, FILE_READS, OPEN, WALL
+
+reads = {name: (lambda self, read=read: read(self.model)) for name, read in FILE_READS.items()}
+reads |= {name: (lambda self, read=read: read(self.wall)) for name, read in ENTITY_READS.items()}
+if slopifc._NUMPY is not None:
+    reads |= {"next batch": lambda self: next(self.batches), "report": lambda self: self.batches.report,
+              "geometry": lambda self: self.model.prepare_geometry()}
+closed, close = [], slopifc._lib.slopifc_python_close_owned
+
+def record(holder, kind, size):
+    if holder._obj:
+        closed.append(kind)
+    close(holder, kind, size)
+
+class Viewer:
+    def __init__(self, model):
+        self.itself = self
+        self.model, self.wall = model, model.by_type("IfcWall")[0]
+        model.query_semantics([self.wall])
+        if slopifc._NUMPY is not None:
+            self.batches = model.iter_geometry()
+            next(self.batches)
+
+    def __del__(self):
+        for name, read in reads.items():
+            try:
+                print(name, "returned", read(self))
+            except Exception as error:
+                if "is closed" not in str(error):
+                    print(name, "raised", repr(error))
+        print("finalized")
+
+gc.disable()
+# Finalizers run in the order of creation, so the native files come first.
+model = OPEN[sys.argv[1]](WALL.read_bytes())
+model.get_georeferencing()  # an edited model reads geometry from a second file
+Viewer(model)
+del model
+slopifc._lib.slopifc_python_close_owned = record
+gc.collect()
+files = [kind for kind in closed if kind in (slopifc._OWNED_FILE, slopifc._OWNED_GEOMETRY_ITERATOR)]
+if slopifc._NUMPY is not None and files != [slopifc._OWNED_GEOMETRY_ITERATOR, slopifc._OWNED_FILE]:
+    print("the file was freed before the iterator that reads it:", files)
+"""
+
+
+@pytest.mark.parametrize("name", OPEN)
+def test_reads_after_a_garbage_cycle_freed_the_file(name):
+    # Python runs every __del__ of a cycle before it clears references, so one can
+    # run after the file's. In a child process, because a wrong read may crash.
+    path = os.pathsep.join([str(Path(slopifc.__file__).resolve().parents[1]), str(Path(__file__).parent)])
+    done = subprocess.run([sys.executable, "-c", CYCLE, name], capture_output=True, text=True,
+                          env={**os.environ, "PYTHONPATH": path})
+    assert (done.returncode, done.stdout, done.stderr) == (0, "finalized\n", "")
+
+
+def test_closing_an_edited_model_while_it_builds_its_projection(monkeypatch):
+    model = slopifc.open_for_edit_bytes(SOURCE)
+    build = slopifc.open_bytes
+
+    def closed_meanwhile(*args, **options):
+        projection = build(*args, **options)
+        model.close()
+        return projection
+
+    monkeypatch.setattr(slopifc, "open_bytes", closed_meanwhile)
+    model.get_georeferencing()
+    assert model._projection is None
+    with pytest.raises(RuntimeError, match="file is closed"):
+        model.get_georeferencing()
+
+
 def test_an_open_geometry_iterator_is_silent_at_interpreter_exit():
     pytest.importorskip("numpy")
     code = "import slopifc, sys; model = slopifc.open(sys.argv[1]); batches = model.iter_geometry(); next(batches); slopifc.kept = batches"
@@ -211,21 +286,24 @@ def test_entities_can_be_copied(model):
 def test_every_call_takes_the_same_ids(model, opened):
     np = pytest.importorskip("numpy")
     wall = model.by_id(1)
-    calls = {
-        "by_id": lambda value: model.by_id(value),
-        "table": lambda value: model.table([value], ["Name"]),
-        "psets": lambda value: model.psets([value]),
-        "query_semantics": lambda value: model.query_semantics([value]),
-        "query_analytic": lambda value: model.query_analytic([value]),
-        "prepare_geometry": lambda value: model.prepare_geometry(slopifc.GeometryOptions(express_ids=[value])),
+    one = {"by_id": model.by_id}
+    many = {
+        "table": lambda ids: model.table(ids, ["Name"]),
+        "psets": model.psets,
+        "query_semantics": model.query_semantics,
+        "query_analytic": model.query_analytic,
+        "prepare_geometry": lambda ids: model.prepare_geometry(slopifc.GeometryOptions(express_ids=ids)).products,
     }
     if isinstance(model, slopifc.EditableFile):
-        calls.update({
-            "project_metadata": lambda value: model.project_metadata([value]),
-            "get_owner_history": lambda value: model.get_owner_history(value),
-            "inspect_edits": lambda value: model.inspect_edits([value]),
-            "remove_product": lambda value: model.remove_product(value, dry_run=True),
-        })
+        one["get_owner_history"] = model.get_owner_history
+        one["remove_product"] = lambda value: model.remove_product(value, dry_run=True)
+        many["project_metadata"] = model.project_metadata
+        many["inspect_edits"] = lambda ids: [item["identity"] for item in model.inspect_edits(ids)]
+    for name, call in many.items():
+        # One ID needs no list, except that a string names a type for these two.
+        for value in (wall, 1, np.uint64(1), 10, *(() if name in ("table", "psets") else ("1", "10"))):
+            assert call(value) == call([value]) == call((int(getattr(value, "id", value)),)), (name, value)
+    calls = {**one, **{name: lambda value, call=call: call([value]) for name, call in many.items()}}
     with opened(SOURCE) as other:
         for name, call in calls.items():
             for value in (wall, 1, "1", np.uint64(1)):
@@ -250,24 +328,49 @@ def test_edits_refuse_entities_of_another_file():
         assert model.by_id(3).VertexGeometry == model.by_id(2)
 
 
+def test_the_same_mistake_is_the_same_error(model):
+    by_name = (model.by_type, model.fast_by_type_ids, lambda name: model.by_type(name, False), model.by_id(1).is_a)
+    selecting = (lambda ids: model.table(ids, ["Name"]), model.psets)
+    mistakes = [
+        (by_name + selecting, "IfcWall\0", ValueError, "type_name must not contain NUL"),
+        (by_name, 5, TypeError, "type_name must be a string, not 5"),
+        (by_name, b"IfcWall", TypeError, "type_name must be a string, not b'IfcWall'"),
+        ((model.by_guid,), 5, TypeError, "guid must be a string, not 5"),
+        ((model.by_guid,), None, TypeError, "guid must be a string, not None"),
+        ((model.by_guid,), GUID.encode(), TypeError, f"guid must be a string, not {GUID.encode()!r}"),
+        ((model.by_guid,), "a\0", ValueError, "guid must not contain NUL"),
+        (selecting, [1, 99, 98], KeyError, "no entity with id #99"),
+        (selecting + (model.by_id,), 0, KeyError, "no entity with id #0"),
+        (selecting + (model.by_id,), 2**64 - 1, KeyError, f"no entity with id #{2**64 - 1}"),
+    ]
+    for calls, argument, error, message in mistakes:
+        for call in calls:
+            with pytest.raises(error) as caught:
+                pytest.fail(f"{argument!r} gave {call(argument)!r}")
+            assert (caught.type, caught.value.args) == (error, (message,))
+
+
 @pytest.mark.parametrize("include_subtypes", [True, False])
 def test_unknown_type_names_raise(model, include_subtypes):
     for name in ("IfcNope", "IfcLabel", ""):
         with pytest.raises(ValueError, match="unknown IFC entity type"):
             model.by_type(name, include_subtypes)
+        with pytest.raises(ValueError, match="unknown IFC entity type"):
+            model.by_id(1).is_a(name)
     # An entity of IFC4X3, and one of IFC2X3, that IFC4 does not have.
     for name in ("IfcAlignment", "IfcElectricalElement", "ifcdoor"):
         assert model.by_type(name, include_subtypes) == []
+        assert model.by_id(1).is_a(name) is False
     for read in (lambda: model.table("IfcNope", ["Name"]), lambda: model.psets("IfcNope")):
         with pytest.raises(ValueError, match="unknown IFC entity type 'IfcNope'"):
             read()
-    assert model.by_id(1).is_a("IfcNope") is False
 
 
 def test_exact_names_of_a_schema_without_tables_are_not_known():
     with slopifc.open_bytes(SOURCE.replace(b"IFC4", b"IFC4X2")) as model:
         assert model.by_type("IfcNope", include_subtypes=False) == []
         wall = model.by_type("IfcWall", include_subtypes=False)[0]
+        assert wall.is_a("IfcWall") and wall.is_a("IfcNope") is False
         assert wall.GlobalId == GUID and wall.Name == "W\udce4nd" and wall.get_info()["Name"] == wall.Name
 
 

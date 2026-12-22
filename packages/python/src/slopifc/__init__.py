@@ -232,7 +232,9 @@ class _NativeOwner:
         self.pointer = _c_void()
         self.kind = kind
         self.size = size
-        self.borrows = borrows  # what the native object points into; freed after it
+        # Keeps the file open while this is in use. A garbage cycle may free the
+        # file first; closing a query context does not read it.
+        self.borrows = borrows
 
     def close(self):
         _lib.slopifc_python_close_owned(ctypes.byref(self.pointer), self.kind, self.size)
@@ -248,21 +250,31 @@ class _NativeOwner:
 
 
 class _FileOwner(ctypes.c_void_p):
-    """The native file. It is freed with the last reference to it.
+    """The native file. It is freed with the last reference to it, or first of all
+    when that reference is part of a garbage cycle: Python finalizes every object
+    of a cycle before it clears any reference. Views then hold a null pointer.
 
     ``File._handle`` is a view that keeps this object alive. A reader passes the
     view to native code, so a file closed on another thread stays valid until
     that call returns. Reads need no lock and ``File.close()`` never waits.
     """
 
+    # Open native geometry iterators. Their threads read the file between pulls, so
+    # they close before it.
+    iterators: Mapping = {}
+
+    def _free(self):
+        for iterator in self.iterators.values():
+            _lib.slopifc_python_close_owned(ctypes.byref(iterator), _OWNED_GEOMETRY_ITERATOR, 0)
+        _lib.slopifc_python_close_owned(ctypes.byref(self), _OWNED_FILE, 0)
+
     def __del__(self):
         try:
-            if self:
-                _lib.slopifc_python_close_owned(ctypes.byref(self), _OWNED_FILE, 0)
+            self._free()
         finally:
-            # A signal before the native call leaves the holder populated.
+            # A signal before a native call leaves its holder populated.
             if self:
-                _lib.slopifc_python_close_owned(ctypes.byref(self), _OWNED_FILE, 0)
+                self._free()
 
 
 _OMITTED = 0
@@ -326,6 +338,8 @@ def _check_query(status: int) -> None:
 
 @functools.lru_cache(maxsize=64)
 def _encode_type_name(type_name: str) -> bytes:
+    if not isinstance(type_name, str):
+        raise TypeError(f"type_name must be a string, not {type_name!r}")
     if "\0" in type_name:
         raise ValueError("type_name must not contain NUL")
     return type_name.encode("utf-8")
@@ -340,6 +354,8 @@ def _encode_value_path(path: tuple[int, ...]):
 
 def _encode_guid(guid: str) -> Optional[bytes]:
     """The bytes to look up, or None for text that no file can hold."""
+    if not isinstance(guid, str):
+        raise TypeError(f"guid must be a string, not {guid!r}")
     if "\0" in guid:
         raise ValueError("guid must not contain NUL")
     try:
@@ -381,8 +397,13 @@ def _id_array(model, values):
     return (_c_u64 * len(ids)).from_buffer(array("Q", ids))
 
 
+@functools.lru_cache(maxsize=64)
+def _is_entity_type(type_name: str) -> bool:
+    return bool(_short.slopifc_python_is_entity_type(_encode_type_name(type_name)))
+
+
 def _require_entity_type(type_name: str) -> None:
-    if not _short.slopifc_python_is_entity_type(_encode_type_name(type_name)):
+    if not _is_entity_type(type_name):
         raise ValueError(f"unknown IFC entity type {type_name!r}")
 
 
@@ -393,12 +414,13 @@ class File:
     every read of the file or of its entities raises ``RuntimeError``.
     """
 
-    __slots__ = ("_handle", "_attribute_names", "_lock", "_semantics")
+    __slots__ = ("_handle", "_attribute_names", "_lock", "_semantics", "_iterators")
 
     def __init__(self, owner: _FileOwner):
         from ._cleanup import ModelLock
         # An exact c_void_p costs half as much per call as a subclass of it.
         self._handle = _c_void.from_buffer(owner)
+        self._iterators = owner.iterators = {}
         # Serializes geometry preparation and use of the semantic context.
         self._lock = ModelLock()
         self._semantics = None
@@ -413,7 +435,7 @@ class File:
 
     def _open(self):
         handle = self._handle
-        if handle is None:
+        if not handle:  # None after close(), null once a garbage cycle freed the file
             raise RuntimeError("file is closed")
         return handle
 
@@ -575,7 +597,7 @@ class File:
             for entity_id in ids[:count]:
                 if entity_id:
                     yield Entity(self, entity_id)
-                    if self._handle is None:
+                    if not self._handle:
                         self._open()
             offset += count
 
@@ -628,9 +650,7 @@ class File:
                 "pass include_subtypes=False to query an exact type"
             )
         if required == 0:
-            # Without tables for the schema, no exact name is known to be wrong.
-            if include_subtypes or query(handle, key, True, None, 0) != _QUERY_UNSUPPORTED_SCHEMA:
-                _require_entity_type(type_name)
+            self._check_type_name(type_name)
             return [] if _NUMPY is None else _NUMPY.array([], dtype=_NUMPY.uint64)
 
         # NumPy owns the destination, so no temporary ctypes array or copy is
@@ -644,8 +664,14 @@ class File:
             raise RuntimeError("native type query returned an inconsistent count")
         return result if _NUMPY is not None else buf[:]
 
+    def _check_type_name(self, type_name: str) -> None:
+        """Raise for a name that no schema has, unless this file's schema has no tables."""
+        if not _is_entity_type(type_name) and _lib.slopifc_file_query_type_ids(
+                self._open(), _encode_type_name(type_name), True, None, 0) != _QUERY_UNSUPPORTED_SCHEMA:
+            _require_entity_type(type_name)
+
     def __repr__(self) -> str:
-        if self._handle is None:
+        if not self._handle:
             return "<slopifc.File closed>"
         return f"<slopifc.File schema={self.schema!r} instances={len(self)}>"
 
@@ -689,12 +715,16 @@ class Entity:
         return name.decode("utf-8", "surrogateescape")
 
     def is_a(self, name: Optional[str] = None):
-        """Return the concrete type, or test it against a type and its ancestors."""
+        """Return the concrete type, or test it against a type and its ancestors.
+
+        Raises ``ValueError`` for a name that no supported schema has.
+        """
         if name is None:
             return self.type
         if _short.slopifc_entity_is_a(self._file._handle, self._id, _encode_type_name(name)):
             return True
         self._file._open()
+        self._file._check_type_name(name)
         return False
 
     def _missing(self) -> Exception:

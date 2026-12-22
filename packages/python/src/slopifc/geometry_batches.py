@@ -117,6 +117,7 @@ class GeometryIterator:
         with model._lock:
             try:
                 self._file = model._open()  # retains the native file
+                model._iterators[id(self)] = self._handle
                 _configure_batches(_lib)
                 native = _native_options(model, options, workers)
                 status = _lib.slopifc_native_geometry_iterator_create(
@@ -239,6 +240,7 @@ class GeometryIterator:
                     _lib.slopifc_python_close_owned(ctypes.byref(self._handle), _OWNED_GEOMETRY_ITERATOR, 0)
             finally:
                 if not self._handle:
+                    model._iterators.pop(id(self), None)
                     self._file = None
 
     def __enter__(self):

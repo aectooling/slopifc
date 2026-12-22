@@ -76,8 +76,9 @@ works on an IFC4 file. On an [unsupported schema release](#unsupported-schema-re
 `ValueError`.
 
 `Entity.is_a()` returns the concrete IFC type name. `Entity.is_a(name)` checks
-the concrete type and its IFC2X3, IFC4, or IFC4X3 ADD2 ancestors. It is `False`
-for a name that no schema has.
+the concrete type and its IFC2X3, IFC4, or IFC4X3 ADD2 ancestors. Like `by_type()`,
+it raises `ValueError` for a name that no supported schema has, and it is `False`
+for a type that only another supported schema has.
 
 Entities are equal, and have the same hash, when they come from the same open file
 and have the same Express ID. Every call that takes an ID also takes an entity of
@@ -167,7 +168,7 @@ attributes and does not guess them from a similar release.
 | `by_id`, iteration, `entity[index]`, `entity.is_a()` | work |
 | `by_type()` and `fast_by_type_ids()` with `include_subtypes=False` | work |
 | `by_type(name)`, `fast_by_type_ids(name)` | raise `ValueError`, also for a type that has no subtypes |
-| `entity.is_a(name)` | compares the concrete type only, so `is_a("IfcProduct")` is `False` for a wall |
+| `entity.is_a(name)` | compares the concrete type only, so `is_a("IfcProduct")` is `False` for a wall, and so is any unknown name |
 | `by_guid(guid)` | returns `None` |
 | `entity.Name` and other named attributes | known only for some common types; the rest raise `AttributeError` and list positional names such as `_0` |
 | `validate()` | reports the unsupported schema in the `bind` phase |

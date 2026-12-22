@@ -27,7 +27,7 @@ from enum import IntEnum
 from numbers import Integral
 from typing import Any, Iterable, Iterator, List, Mapping, Optional, Literal, Protocol, Sequence, TypedDict, Union, runtime_checkable
 
-from . import (_lib, Entity, File, TypedValue, BinaryValue, _NUMPY, _LOGICAL, _encode_guid, _id, _id_array,
+from . import (_lib, Entity, File, TypedValue, BinaryValue, _NUMPY, _LOGICAL, _encode_guid, _encode_type_name, _id, _id_array,
                _require_entity_type)
 from . import _edit_abi as abi
 from .edit_values import encode_value, encode_attributes, Ref, _utf8
@@ -1969,13 +1969,13 @@ class EditableFile:
 
     def close(self) -> None:
         """Revoke the model, cancel its operations and drop cached projections."""
+        self._gate.close()  # first, so that _base_projection sees it when it stores one after this
         with self._lock:
             projection, self._projection = self._projection, None
             self._attribute_names.clear()
             self._is_a_cache.clear()
         if projection is not None:
             projection.close()
-        self._gate.close()
 
     def is_closed(self) -> bool:
         with self._gate.lock:
@@ -3122,7 +3122,7 @@ class EditableFile:
     def find_element_by_guid(self, guid: str) -> Optional[int]:
         """TS ``findElementByGuid``: the last GlobalId-carrying record in STEP order, or None."""
         self._open()
-        data = _encode_guid(guid) if isinstance(guid, str) else bytes(guid)
+        data = _encode_guid(guid)
         if data is None:
             return None
         keep = _Keep(self)
@@ -3141,7 +3141,7 @@ class EditableFile:
 
     def _type_ids(self, type_name: str, include_subtypes: bool) -> List[int]:
         keep = _Keep(self)
-        name = keep.bytes(type_name)
+        name = keep.bytes(_encode_type_name(type_name))
         with self._call("slopifc_native_edit_query_type", name.ptr, name.len, int(bool(include_subtypes))) as result:
             return result.integers()
 
@@ -3168,10 +3168,10 @@ class EditableFile:
             return [(row[0], row[4], row[5] or None, row[3]) for row in result.rows()]
 
     def _is_a(self, express_id: int, name: str) -> bool:
-        row = self._find_row(express_id)
-        if row[4].upper() == name.upper():
-            return True
+        _encode_type_name(name)  # refuses what is not a type name
         key = name.upper()
+        if self._find_row(express_id)[4].upper() == key:
+            return True
         state = self.get_state()
         stamp = (state.revision, state.storage_generation)
         with self._lock:
@@ -3179,7 +3179,10 @@ class EditableFile:
             if cached is None or cached[0] != stamp:
                 cached = (stamp, frozenset(self._type_ids(name, True)))
                 self._is_a_cache[key] = cached
-        return express_id in cached[1]
+        if express_id in cached[1]:
+            return True
+        _require_entity_type(name)
+        return False
 
     def _attribute_name(self, express_id: int, index: int) -> str:
         try:
@@ -3223,7 +3226,7 @@ class EditableFile:
         if not isinstance(include_type, bool):
             raise ValueError("include_type must be boolean")
         keep = _Keep(self)
-        ids, count = keep.ids(list(express_ids))
+        ids, count = keep.ids(express_ids)
         with _borrow_token(cancellation) as token, self._call(
             "slopifc_native_edit_query_semantics", ids, count, int(include_type), token,
         ) as result:
@@ -3282,6 +3285,8 @@ class EditableFile:
         projection = open_bytes(data, name="<edit projection>")
         with self._lock:
             old, self._projection, self._projection_key = self._projection, projection, key
+            if self.is_closed():  # closed meanwhile: do not retain the projection
+                self._projection = None
         if old is not None:
             old.close()
         return projection

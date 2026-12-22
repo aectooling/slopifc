@@ -181,8 +181,8 @@ def source_checks():
                             loops = []
                             for bound in bounds:
                                 coords = [point(mat, tuple(p.Coordinates)) for p in bound.Bound.Polygon]
-                                assert bound.Orientation in ('T', 'F')
-                                loops.append(coords if bound.Orientation == 'T' else coords[::-1])
+                                assert isinstance(bound.Orientation, bool)
+                                loops.append(coords if bound.Orientation else coords[::-1])
                             source_faces.append(loops)
                         returned = [[loop['segments'][0]['points'][:-1] for loop in [f['outer'], *f['inner']]] for f in record['faces']]
                         # Source face/bound order and every transformed corner survive.

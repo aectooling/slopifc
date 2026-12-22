@@ -229,15 +229,16 @@ def _create(model, name: str, kind: int, structure, *arguments):
         status = getattr(_lib, f"slopifc_{name}_create")(model._open(), *arguments, None, ctypes.byref(owner.pointer))
         if status:
             message = _last_error()
-            error = {1: ValueError, 2: KeyError, 5: MemoryError}.get(status, RuntimeError)
-            raise error(message)
+            if status == 2:
+                raise KeyError(f"no entity with id {message.rpartition(' ')[2]}")
+            raise {1: ValueError, 5: MemoryError}.get(status, RuntimeError)(message)
     else:
         from .edit import IfcEditError
         try:
             model._check(f"slopifc_native_edit_{name}", *arguments, None, ctypes.byref(owner.pointer))
         except IfcEditError as error:
             if error.code == "unknown_entity":
-                raise KeyError(f"no entity with id #{error.entity_id}") from None
+                raise KeyError(f"no entity with id #{error.entity_id or 0}") from None
             raise
     return owner, structure.from_address(owner.pointer.value)
 
