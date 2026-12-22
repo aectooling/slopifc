@@ -200,13 +200,15 @@ Standard Text parameters display that label. Get the ID from **Element Info →
 GlobalId** or explicitly cast the element to Text in code. Find Element reads
 the captured GlobalId directly, even after the originating model reloads. Use
 **Element Info → Express ID** for the file-specific Express ID. Open IFC owns the
-session.
-Duplicating a Model/Element shares it. Reloading, changing the file, removing
-Open IFC or unloading/closing the GH document invalidates old references.
+session, and all Open IFC components with the same file path and content share one.
+Duplicating a Model/Element shares it. Changing the file, removing the last
+Open IFC on it or unloading/closing the GH document invalidates old references.
 Saved definitions contain settings and paths, never native handles.
 
 Reload acts on a false-to-true transition. Open IFC also checks file size and
-last-write time when it solves; there is no background file watcher.
+last-write time when it solves; there is no background file watcher. Both checks
+run in the background while the model stays available. When the file still holds
+the same bytes the model is kept and nothing downstream recomputes.
 
 Open IFC has one mode. Definitions saved with **Data only** open as usual and
 now also prepare geometry.

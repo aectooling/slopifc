@@ -23,6 +23,7 @@ internal static partial class HostChecks
         {
             CheckAttachWithoutSource(core, folder);
             CheckSavedMode(core, folder);
+            CheckSharedSession(core, folder);
             CheckChainedSourceGuard(core, folder);
         }
         finally
@@ -116,6 +117,41 @@ internal static partial class HostChecks
                 "mode: a definition saved in Data only opens without a message");
         }
         finally { Instances.DocumentServer.RemoveDocument(loaded); }
+    }
+
+    /// Two Open IFC on one file share a model, a Reload of the same bytes keeps it and what follows from it,
+    /// and changed bytes replace it only where they were reloaded.
+    private static void CheckSharedSession(RhinoCore core, string folder)
+    {
+        var source = CopyDemo(folder, "shared-source.ifc");
+        WithDocument(document =>
+        {
+            var first = Add(document, new OpenIfcComponent());
+            var second = Add(document, new OpenIfcComponent());
+            var select = Add(document, new SelectElementsComponent());
+            SetText(first, 0, source);
+            SetText(second, 0, source);
+            Wire(first, 0, select, 0);
+            SetText(select, 1, "IfcWall");
+            document.NewSolution(false);
+            WaitFor(core, () => second.Params.Output[0].VolatileDataCount == 1 && select.Params.Output[0].VolatileDataCount == 3 && Idle(document), document, "shared: open");
+            var model = Model(first);
+            Check(ReferenceEquals(model, Model(second)), "shared: two Open IFC on one file share its model");
+
+            SetBoolean(first, 1, true);
+            document.NewSolution(false);
+            Check(select.Params.Output[0].VolatileDataCount == 3, "shared: the model stays available while the file is checked");
+            WaitFor(core, () => Idle(document), document, "shared: reload the same bytes");
+            Check(ReferenceEquals(model, Model(first)) && Out<ElementGoo>(select, 0).All(e => ReferenceEquals(e.Value.Session, model)), "shared: a Reload of the same bytes keeps the model");
+
+            var text = File.ReadAllText(source);
+            File.Move(source, source + ".old");
+            File.WriteAllText(source, text.Replace("60min", "61min"));
+            first.ExpireSolution(false);
+            document.NewSolution(false);
+            WaitFor(core, () => Idle(document) && first.Params.Output[0].VolatileDataCount == 1 && !ReferenceEquals(model, Model(first)), document, "shared: changed bytes");
+            Check(model.IsAlive && ReferenceEquals(model, Model(second)), "shared: the other component keeps its model until it solves");
+        });
     }
 
     /// Apply → Apply (Delete Elements, Remove Property Set) → Write IFC over the source is refused,

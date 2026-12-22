@@ -1,10 +1,12 @@
+using System.Collections.Concurrent;
 using System.Security.Cryptography;
 
 namespace SlopIfc.Grasshopper.Services;
 
 public sealed record IfcTypeCount(string Type, ulong Count);
 
-/// <summary>The producing component owns a session. Goo duplicates share its identity.
+/// <summary>The producing component owns a session; Open IFC components on one file share it, and the
+/// last one to dispose it closes it. Goo duplicates share its identity.
 /// Invalidation is immediate; disposal waits off the UI thread for active native work.</summary>
 /// <remarks>Locking: every read holds a lease (<see cref="EnterLease"/>) that disposal drains before
 /// it releases native state. A session never changes, so reads that touch only self-synchronized state
@@ -15,7 +17,7 @@ public sealed partial class ModelSession : IDisposable
 {
     private readonly object gate = new();
     private readonly object leaseGate = new();
-    private int leases;
+    private int leases, users = 1;
     private readonly ModelSource source;
     private readonly ModelReader reader;
     private readonly IfcEditedModel? edited;
@@ -117,18 +119,62 @@ public sealed partial class ModelSession : IDisposable
     {
         token.ThrowIfCancellationRequested();
         report?.Invoke("Opening file");
-        ModelSource? opened = null;
-        try
+        path = System.IO.Path.GetFullPath(path);
+        var file = OpenFiles.GetOrAdd(path, _ => new());
+        // A second Open IFC of this file waits for the first and then shares its session.
+        lock (file)
         {
-            path = System.IO.Path.GetFullPath(path);
+            token.ThrowIfCancellationRequested();
             // One handle, shared for reading only, so nobody writes, renames or deletes the file
             // while it is read. The parser reads that handle's bytes (a read-only mapping), the
             // source digest hashes the same bytes, and the source's identity comes from the same
             // handle: whatever a path names later, they all describe the file Open IFC holds.
             using var source = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            if (file.Session is { } shared && shared.TryShare(source, typed, definitionFolder)) return shared;
+            return file.Session = Open(source, path, token, report, typed, definitionFolder);
+        }
+    }
+
+    /// <summary>The live session of each file opened in this process.</summary>
+    private sealed class OpenFile { internal ModelSession? Session; }
+    private static readonly ConcurrentDictionary<string, OpenFile> OpenFiles = new(StringComparer.Ordinal);
+
+    /// <summary>Counts another user of this session when <paramref name="file"/> holds its very bytes.</summary>
+    private bool TryShare(FileStream file, string? typed, string? definitionFolder)
+    {
+        lock (leaseGate)
+        {
+            if (!IsAlive) return false;
+            users++;
+        }
+        var same = false;
+        try { same = HeldIn(file, typed, definitionFolder); }
+        finally { if (!same) Dispose(); }
+        return same;
+    }
+
+    /// <summary>Whether the file at <paramref name="path"/> holds this session's bytes. Hashes it.</summary>
+    internal bool HeldIn(string path, string? typed, string? definitionFolder)
+    {
+        using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        return System.IO.Path.GetFullPath(path) == Path && HeldIn(file, typed, definitionFolder);
+    }
+
+    // The same bytes may be in a new file, as after a copy or a write in place: Write IFC's source
+    // guard then protects that one.
+    private bool HeldIn(FileStream file, string? typed, string? definitionFolder)
+    {
+        if (file.Length != sourceStamp.Length || Convert.ToHexString(SHA256.HashData(file)).ToLowerInvariant() != sourceDigest) return false;
+        source.Identify(file, Path, typed, definitionFolder);
+        return true;
+    }
+
+    private static ModelSession Open(FileStream source, string path, CancellationToken token, Action<string>? report, string? typed, string? definitionFolder)
+    {
+        ModelSource? opened = null;
+        try
+        {
             var stamp = SourceStamp.Read(source);
-            var fileId = FileHandleIdentity.Of(source.SafeFileHandle);
-            var finalPath = FileHandleIdentity.FinalPath(source.SafeFileHandle) is { } final ? OrdinaryPath(final) : null;
             // The parser cannot cancel during open.
             var model = IfcModel.OpenHeld(source, out var sha256, out var read);
             try { opened = new(model); }
@@ -136,12 +182,7 @@ public sealed partial class ModelSession : IDisposable
             opened.Read = read;
             token.ThrowIfCancellationRequested();
             CheckSourceStamp(source, stamp);
-            // E5: Write IFC's source guard. The key is the location of the handle's file (its final
-            // path), kept only if that entry is the same file; the file ID and the spellings that
-            // named it are kept beside it (E5 review rounds 3 and 4).
-            opened.FileIdentity = fileId;
-            opened.DestinationKey = IdentifySource(finalPath ?? (OperatingSystem.IsWindows() ? null : path), fileId);
-            opened.OpenPaths = SourceSpellings(path, finalPath, typed, definitionFolder);
+            opened.Identify(source, path, typed, definitionFolder);
             var digest = Convert.ToHexString(sha256).ToLowerInvariant();
             return new(opened, null, path, stamp, token, report) { sourceDigest = digest };
         }
@@ -333,7 +374,12 @@ public sealed partial class ModelSession : IDisposable
 
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref closed, 1) != 0) return;
+        lock (leaseGate)
+        {
+            if (!IsAlive || --users > 0) return;
+            closed = 1;
+        }
+        if (OpenFiles.TryGetValue(Path, out var file)) Interlocked.CompareExchange(ref file.Session, null, this);
         lifetime.Cancel();
         _ = Task.Run(() =>
         {
@@ -370,9 +416,28 @@ public sealed partial class ModelSession : IDisposable
         /// <summary>The opened model's type spellings, shared by its Apply results.</summary>
         internal Dictionary<uint, string>? TypeNames { get; set; }
         internal EditBaseSlot EditBase { get; }
-        internal IfcDestinationKey? DestinationKey { get; set; }
-        internal byte[]? FileIdentity { get; set; }
-        internal string[] OpenPaths { get; set; } = [];
+        internal IfcDestinationKey? DestinationKey { get; private set; }
+        internal byte[]? FileIdentity { get; private set; }
+        internal string[] OpenPaths { get; private set; } = [];
+        // A guard may be reading an earlier key, so all of them live as long as the source.
+        private readonly List<IfcDestinationKey> keys = [];
+
+        /// <summary>E5: Write IFC's source guard. The key is the location of the handle's file (its final
+        /// path), kept only if that entry is the same file; the file ID and the spellings that
+        /// named it are kept beside it (E5 review rounds 3 and 4).</summary>
+        internal void Identify(FileStream file, string path, string? typed, string? definitionFolder)
+        {
+            var fileId = FileHandleIdentity.Of(file.SafeFileHandle);
+            var finalPath = FileHandleIdentity.FinalPath(file.SafeFileHandle) is { } final ? OrdinaryPath(final) : null;
+            var key = IdentifySource(finalPath ?? (OperatingSystem.IsWindows() ? null : path), fileId);
+            lock (keys)
+            {
+                if (key is not null) keys.Add(key);
+                (DestinationKey, FileIdentity) = (key, fileId);
+                OpenPaths = OpenPaths.Union(SourceSpellings(path, finalPath, typed, definitionFolder), StringComparer.OrdinalIgnoreCase).ToArray();
+            }
+        }
+
         /// <summary>Created in memory (New IFC and the authoring components): no file backs it, so it
         /// is the source of no destination.</summary>
         internal bool Virtual { get; init; }
@@ -395,7 +460,7 @@ public sealed partial class ModelSession : IDisposable
             EditBase.Dispose();
             Breps.Dispose();
             Eager.Dispose();
-            DestinationKey?.Dispose();
+            lock (keys) foreach (var key in keys) key.Dispose();
             Released.TrySetResult();
         }
     }

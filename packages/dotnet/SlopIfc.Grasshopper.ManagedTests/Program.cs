@@ -43,6 +43,39 @@ using (var session = ModelSession.Open(Asset("properties.ifc"), default))
     Check(Text(renumbered.QuerySemantics([1])[1]) == Text(original.QuerySemantics([1])[1]), "rows follow the records, not the express ids");
 }
 
+// Open IFC components on one file share a session, which closes with its last user.
+{
+    var path = Asset("shared.ifc");
+    var text = File.ReadAllText(Asset("properties.ifc"));
+    File.WriteAllText(path, text);
+    var opened = new ModelSession[4];
+    Parallel.For(0, opened.Length, i => opened[i] = ModelSession.Open(path, default));
+    var first = opened[0];
+    Check(opened.All(session => ReferenceEquals(session, first)), "components that open one file at once share its session");
+    foreach (var session in opened.Skip(1)) session.Dispose();
+    Check(first.IsAlive && first.QuerySemantics([2])[2].Rows.Length == 5, "the session serves its last user");
+
+    // The same bytes in a new file, as after a copy or a write in place.
+    var identity = first.SourceFileIdentity;
+    File.Move(path, path + ".old", true);
+    File.WriteAllText(path, text);
+    Check(first.HeldIn(path, null, null), "the file still holds the session's bytes");
+    Check(!OperatingSystem.IsWindows() || !identity!.SequenceEqual(first.SourceFileIdentity!), "the source guard follows the new file");
+    using (var again = ModelSession.Open(path, default)) Check(ReferenceEquals(again, first), "reopening the same bytes keeps the session");
+
+    // Other bytes of the same length get their own session, beside the one still in use.
+    File.Move(path, path + ".old2", true);
+    File.WriteAllText(path, text.Replace("EI90", "EI60"));
+    Check(!first.HeldIn(path, null, null), "changed bytes are noticed at the same length");
+    using var changed = ModelSession.Open(path, default);
+    Check(!ReferenceEquals(changed, first) && changed.ResolveValues([1], "Pset_WallCommon.FireRating")[0].Value is GH_String { Value: "EI60" } &&
+        first.ResolveValues([1], "Pset_WallCommon.FireRating")[0].Value is GH_String { Value: "EI90" }, "each session keeps its own content");
+    first.Dispose();
+    Check(!first.IsAlive && first.SourceReleased.Wait(10_000) && changed.IsAlive, "the last user closes the session");
+    using var other = ModelSession.Open(Asset("properties.ifc"), default);
+    Check(!ReferenceEquals(other, changed), "another file has its own session");
+}
+
 // Saved canvases find every component they use, with its name and its inputs and outputs.
 {
     var root = new DirectoryInfo(AppContext.BaseDirectory);

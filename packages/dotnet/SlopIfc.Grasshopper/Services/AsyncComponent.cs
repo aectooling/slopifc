@@ -32,7 +32,10 @@ public abstract class AsyncComponent<T> : IfcComponent, IAsyncWork where T : cla
 
     public bool IsWorking { get { lock (gate) return cancellation is not null && !finished; } }
 
-    public bool IsPending
+    /// <summary>The user cancelled the current request and has not retried it.</summary>
+    protected bool IsCancelled { get { lock (gate) return cancelled; } }
+
+    public virtual bool IsPending
     {
         get { lock (gate) return cancellation is not null && (!finished || (result is not null && !published)); }
     }
@@ -81,7 +84,8 @@ public abstract class AsyncComponent<T> : IfcComponent, IAsyncWork where T : cla
         Menu_AppendItem(menu, "Retry cancelled work", (_, _) => RetryCurrentWork(), canRetry);
     }
 
-    private void RefreshSolution()
+    /// <summary>Solves this component again. Call it on the GH UI thread.</summary>
+    protected void RefreshSolution()
     {
         var document = OnPingDocument();
         var revision = requestRevision;
