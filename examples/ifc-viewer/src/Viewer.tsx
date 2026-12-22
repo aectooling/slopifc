@@ -1030,14 +1030,23 @@ function WorkspacePicker({
       raycaster.setFromCamera(pointer, camera)
       const camNear = 'near' in camera && typeof camera.near === 'number' ? camera.near : 0
       const camFar = 'far' in camera && typeof camera.far === 'number' ? camera.far : Infinity
-      raycaster.near = camNear
-      raycaster.far = camFar
+      // Convert view-axis near/far planes to ray distance along off-axis perspective rays.
+      let rayNear = camNear
+      let rayFar = camFar
+      if ('isPerspectiveCamera' in camera && camera.isPerspectiveCamera) {
+        const camForward = new Vector3(0, 0, -1).applyQuaternion(camera.quaternion)
+        const cosTheta = Math.max(1e-4, raycaster.ray.direction.dot(camForward))
+        rayNear = camNear / cosTheta
+        rayFar = camFar / cosTheta
+      }
+      raycaster.near = rayNear
+      raycaster.far = rayFar
       // A ghost or compare glass is a veil: pick the solid element behind it,
       // and the veiled element only when nothing solid lies behind.
-      let bestSolidDist = camFar
+      let bestSolidDist = rayFar
       let bestSolid: ElementRef | null = null
       let bestSolidResources: ViewerRenderResources | undefined
-      let bestVeiledDist = camFar
+      let bestVeiledDist = rayFar
       let bestVeiled: ElementRef | null = null
 
       for (const { modelId, model } of pickerData.staticBvhModels) {
@@ -1047,8 +1056,8 @@ function WorkspacePicker({
           clipping,
           clippingPlanes,
           (verticalOffsets.get(modelId)?.size ?? 0) > 0,
-          camNear,
-          camFar,
+          rayNear,
+          rayFar,
         )
         if (!result) continue
         if (result.veiled && result.veiled.distance < bestVeiledDist) {
@@ -1064,7 +1073,7 @@ function WorkspacePicker({
 
       if (pickerData.pickers.length > 0) {
         for (const hit of raycaster.intersectObjects(pickerData.pickers, false)) {
-          if (hit.distance < camNear) continue
+          if (hit.distance < rayNear) continue
           if (hit.distance >= bestSolidDist) break
           if (clipping && !clippingPlanes.every((plane) => plane.distanceToPoint(hit.point) >= 0)) continue
           const owner = pickerData.owners.get(hit.object)

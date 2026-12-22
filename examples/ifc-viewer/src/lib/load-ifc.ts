@@ -169,6 +169,87 @@ function attachStreamedReport(
   }
 }
 
+function mergeGeometryReports(
+  primary: GeometryReport | undefined,
+  secondary: GeometryReport | undefined,
+): GeometryReport | undefined {
+  if (primary === undefined) return secondary
+  if (secondary === undefined || secondary.counts.attempted_products === 0) return primary
+  const mergeRecord = <K extends string>(
+    a: Readonly<Record<K, number>>,
+    b: Readonly<Record<K, number>>,
+  ): Record<K, number> => {
+    const out = { ...a } as Record<K, number>
+    for (const [key, value] of Object.entries(b) as [K, number][]) {
+      out[key] = (out[key] ?? 0) + value
+    }
+    return out
+  }
+  const mergedRecords = primary.records.length >= GEOMETRY_DIAGNOSTIC_CAPACITY
+    ? primary.records
+    : [...primary.records, ...secondary.records.slice(0, GEOMETRY_DIAGNOSTIC_CAPACITY - primary.records.length)]
+  const observed = primary.observed_count + secondary.observed_count
+  return {
+    ...primary,
+    failure: primary.failure ?? secondary.failure,
+    failure_product_id: primary.failure ? primary.failure_product_id : secondary.failure_product_id,
+    failure_item_id: primary.failure ? primary.failure_item_id : secondary.failure_item_id,
+    observed_count: observed,
+    stored_count: mergedRecords.length,
+    truncated: primary.truncated || secondary.truncated || mergedRecords.length < observed,
+    counts: {
+      attempted_products: primary.counts.attempted_products + secondary.counts.attempted_products,
+      exported_products: primary.counts.exported_products + secondary.counts.exported_products,
+      skipped_products: primary.counts.skipped_products + secondary.counts.skipped_products,
+      products: mergeRecord(primary.counts.products, secondary.counts.products),
+      reasons: mergeRecord(primary.counts.reasons, secondary.counts.reasons),
+      origins: mergeRecord(primary.counts.origins, secondary.counts.origins),
+      fallback_products: primary.counts.fallback_products + secondary.counts.fallback_products,
+      occurrences: {
+        attempted_items: primary.counts.occurrences.attempted_items + secondary.counts.occurrences.attempted_items,
+        emitted_items: primary.counts.occurrences.emitted_items + secondary.counts.occurrences.emitted_items,
+        empty_items: primary.counts.occurrences.empty_items + secondary.counts.occurrences.empty_items,
+        unsupported_items: primary.counts.occurrences.unsupported_items + secondary.counts.occurrences.unsupported_items,
+        failed_items: primary.counts.occurrences.failed_items + secondary.counts.occurrences.failed_items,
+        partial_items: primary.counts.occurrences.partial_items + secondary.counts.occurrences.partial_items,
+        fallback_events: primary.counts.occurrences.fallback_events + secondary.counts.occurrences.fallback_events,
+        ...(primary.counts.occurrences.detail_overflow !== undefined || secondary.counts.occurrences.detail_overflow !== undefined
+          ? { detail_overflow: (primary.counts.occurrences.detail_overflow ?? 0) + (secondary.counts.occurrences.detail_overflow ?? 0) }
+          : {}),
+        reasons: mergeRecord(primary.counts.occurrences.reasons, secondary.counts.occurrences.reasons),
+      },
+    },
+    records: mergedRecords,
+  }
+}
+
+function hideStreamedDeltaGroups(delta: StreamedBatchDelta): void {
+  for (const group of delta.groups) {
+    if (group.kind === 'fallback') {
+      group.visible = false
+      group.mesh.visible = false
+    } else if (group.kind === 'static') {
+      group.visibility.fill(0)
+      group.visibleCount = 0
+      group.opaqueVisibleCount = 0
+      group.ghostVisibleCount = 0
+      group.mesh.visible = false
+      for (let s = 0; s < group.sourceInstanceIndices.length; s++) {
+        group.slotAtlas.writeSlotAlpha(group.slotBase + s, 0)
+      }
+    } else if (group.kind === 'batched') {
+      group.visibility.fill(0)
+      for (let s = 0; s < group.sourceInstanceIndices.length; s++) {
+        group.mesh.setVisibleAt(s, false)
+      }
+    } else {
+      group.visibility.fill(0)
+      group.drawnInstanceIndices.length = 0
+      group.mesh.count = 0
+    }
+  }
+}
+
 type StreamedLoadResult = {
   snapshot: IfcOwnedSnapshot
   renderData: IfcRenderData
@@ -263,12 +344,12 @@ async function runProgressiveStream(params: {
 
   try {
     onProgress?.({ phase: 'preparing', progress: 0.14 })
-    // Stream visible building & analytical scopes first so openings (IFCOPENINGELEMENT)
-    // and spaces (IFCSPACE) never flash as solid volumes while progressive streaming runs.
-    const primaryScopes = VIEWER_SNAPSHOT_OPTIONS.render.scopes.filter((scope) => scope !== 'void')
-    const includeVoidPass = VIEWER_SNAPSHOT_OPTIONS.render.scopes.includes('void')
+    // Stream physical building scope first so spaces (IFCSPACE in 'analytical') and
+    // openings (IFCOPENINGELEMENT in 'void') never flash as solid boxes while streaming.
+    const primaryScopes = VIEWER_SNAPSHOT_OPTIONS.render.scopes.filter((scope) => scope === 'building')
+    const deferredScopes = VIEWER_SNAPSHOT_OPTIONS.render.scopes.filter((scope) => scope !== 'building')
     const iter = await session.iterGeometry({
-      scopes: primaryScopes,
+      scopes: primaryScopes.length > 0 ? primaryScopes : [...VIEWER_SNAPSHOT_OPTIONS.render.scopes],
       diagnostics: VIEWER_SNAPSHOT_OPTIONS.render.diagnostics,
       coordinateToOrigin: VIEWER_SNAPSHOT_OPTIONS.render.coordinateToOrigin,
       subtractOpenings: VIEWER_SNAPSHOT_OPTIONS.render.subtractOpenings,
@@ -406,11 +487,12 @@ async function runProgressiveStream(params: {
     }
     if (isAborted()) throw abortError()
 
-    // Collect optional void scope (IfcSpace / IfcOpeningElement) after building batches,
-    // holding its GPU groups until finalize so voids never flash as solids during streaming.
-    if (includeVoidPass) {
-      const voidIter = await session.iterGeometry({
-        scopes: ['void'],
+    // Collect deferred scopes ('analytical' for IfcSpace and 'void' for IfcOpeningElement)
+    // after building batches, keeping their GPU groups hidden until finalize so neither
+    // spaces nor openings ever flash as solids during streaming or on the final mount frame.
+    if (primaryScopes.length > 0 && deferredScopes.length > 0) {
+      const deferredIter = await session.iterGeometry({
+        scopes: deferredScopes,
         diagnostics: VIEWER_SNAPSHOT_OPTIONS.render.diagnostics,
         coordinateToOrigin: VIEWER_SNAPSHOT_OPTIONS.render.coordinateToOrigin,
         subtractOpenings: VIEWER_SNAPSHOT_OPTIONS.render.subtractOpenings,
@@ -419,11 +501,11 @@ async function runProgressiveStream(params: {
         targetBytes: STREAM_BATCH_TARGET_BYTES,
         outputLimitBytes: STREAM_BATCH_OUTPUT_LIMIT_BYTES,
       })
-      const cancelVoid = () => { void voidIter.cancel().catch(() => {}) }
-      streamAbort.signal.addEventListener('abort', cancelVoid, { once: true })
+      const cancelDeferred = () => { void deferredIter.cancel().catch(() => {}) }
+      streamAbort.signal.addEventListener('abort', cancelDeferred, { once: true })
       try {
         while (true) {
-          const step = await voidIter.next()
+          const step = await deferredIter.next()
           if (step.done) break
           if (isAborted()) throw abortError()
           const delta = builder.addBatch(step.value)
@@ -447,18 +529,18 @@ async function runProgressiveStream(params: {
             pendingVoidDeltas.push(delta)
           }
         }
-        const voidTail = builder.flushPendingTiles()
-        if (voidTail !== null) {
+        const deferredTail = builder.flushPendingTiles()
+        if (deferredTail !== null) {
           if (isAborted() || renderResources?.disposed) {
-            disposeStreamedDelta(voidTail)
+            disposeStreamedDelta(deferredTail)
             throw abortError()
           }
-          if (renderResources !== undefined) pendingVoidDeltas.push(voidTail)
+          if (renderResources !== undefined) pendingVoidDeltas.push(deferredTail)
         }
-        if (report === undefined) report = voidIter.getReport()
+        report = mergeGeometryReports(report, deferredIter.getReport())
       } finally {
-        streamAbort.signal.removeEventListener('abort', cancelVoid)
-        await voidIter.close().catch(() => {})
+        streamAbort.signal.removeEventListener('abort', cancelDeferred)
+        await deferredIter.close().catch(() => {})
       }
       if (isAborted()) throw abortError()
     }
@@ -512,6 +594,9 @@ async function runProgressiveStream(params: {
     if (pendingVoidDeltas.length > 0) {
       const drained = pendingVoidDeltas.splice(0, pendingVoidDeltas.length)
       for (const delta of drained) {
+        // Append deferred spaces/openings hidden so they never flash before React applies
+        // building/room visibility filters on finalize.
+        hideStreamedDeltaGroups(delta)
         renderResources.appendStreamedBatch(delta, finalRenderData)
       }
     }

@@ -12,7 +12,7 @@ import { applyCameraClipping, cameraClippingBounds } from './camera-clipping'
 import { federatedModel } from './clash-viewer'
 import { viewerMaterial } from './material-colors'
 import { levelNameForExpressID } from './model-lookup'
-import { planScene } from './plan-export'
+import { isPlanExportSupported, planScene } from './plan-export'
 import { BVH_INSTANCE_THRESHOLD, pickStaticChunksWithBvh } from './raycast-bvh'
 import { SectionOutlineController } from './section-outline-controller'
 import { StreamedRenderBuilder } from './stream-render-resources'
@@ -244,13 +244,29 @@ describe('StreamedRenderBuilder and color-batched Uint16 BatchedMesh', () => {
 
         // Ghosting creates a zero-copy ghostMesh sharing geometry, hides opaque mesh when all
         // slots are ghosted, and keeps slots pickable via raycast (Opus H3/M1/M3, Astra M1/H5).
-        resources.setAppearance(new Map(), new Set(), new Set([10, 20]), false, new Set())
+        // Static chunks also get an atlas-aware customDepthMaterial so hidden/ghosted slots cast no shadows (Opus S1/Astra N6).
+        expect(opaqueGroup.mesh.customDepthMaterial).toBeDefined()
+        const mutableGhosted = new Set([10, 20])
+        resources.setAppearance(new Map(), new Set(), mutableGhosted, false, new Set())
         expect(opaqueGroup.mesh.visible).toBe(false)
         expect(opaqueGroup.ghostMesh).toBeDefined()
         expect(opaqueGroup.ghostMesh?.visible).toBe(true)
         expect(opaqueGroup.ghostMesh?.geometry).toBe(opaqueGroup.mesh.geometry)
         expect(resources.hasStaticGhostSupport(0)).toBe(true)
-        // Restore non-ghosted.
+        // Mutating the caller's Set in place (clear or replace) must still repaint (Astra M2).
+        mutableGhosted.clear()
+        resources.setAppearance(new Map(), new Set(), mutableGhosted, false, new Set())
+        expect(opaqueGroup.mesh.visible).toBe(true)
+        expect(opaqueGroup.ghostMesh?.visible).toBe(false)
+        expect(opaqueGroup.slotAtlas.data[o]).toBeCloseTo(expectedBrick.r)
+        mutableGhosted.add(10)
+        resources.setAppearance(new Map(), new Set(), mutableGhosted, false, new Set())
+        expect(opaqueGroup.slotAtlas.data[o]).toBe(-1)
+        mutableGhosted.delete(10)
+        mutableGhosted.add(20)
+        resources.setAppearance(new Map(), new Set(), mutableGhosted, false, new Set())
+        expect(opaqueGroup.slotAtlas.data[o]).toBeCloseTo(expectedBrick.r)
+        expect(opaqueGroup.slotAtlas.data[o2]).toBe(-1)
         resources.setAppearance(new Map(), new Set(), new Set(), false, new Set())
         expect(opaqueGroup.mesh.visible).toBe(true)
         expect(opaqueGroup.ghostMesh?.visible).toBe(false)
@@ -452,7 +468,20 @@ describe('StreamedRenderBuilder and color-batched Uint16 BatchedMesh', () => {
     const resources = builder.finish(renderData, new Matrix4())
     try {
       expect(resources.groups).toHaveLength(1)
-      expect(resources.groups[0]?.kind).toBe('instanced')
+      const group = resources.groups[0]!
+      expect(group.kind).toBe('instanced')
+      if (group.kind === 'instanced') {
+        // N4: finite drawRange.count so compare-ghost triangle counting works.
+        expect(group.mesh.geometry.drawRange.count).toBe(3)
+        // N1: isolate -> vertical offset -> restore must refresh boundingSphere so restored distant instances stay pickable.
+        resources.setVisibleExpressIDs(new Set([100]), false)
+        resources.setVerticalOffsets(new Map([[100, 5]]))
+        resources.setVisibleExpressIDs(new Set(Array.from({ length: count }, (_, i) => 100 + i)), true)
+        const raycaster = new Raycaster(new Vector3((count - 1) * 2 + 0.2, 0.2, 5), new Vector3(0, 0, -1))
+        const hits = raycaster.intersectObject(group.mesh, false)
+        expect(hits.length).toBeGreaterThan(0)
+        expect(resources.getExpressIDForIntersection(hits[0]!)).toBe(100 + count - 1)
+      }
     } finally {
       resources.dispose()
     }
@@ -569,7 +598,8 @@ describe('StreamedRenderBuilder and color-batched Uint16 BatchedMesh', () => {
 
       // C1/H1: scene refresh refuses chunk-less streamed models.
       expect(createViewerSceneRefresh(model, () => true, () => {})).toBeUndefined()
-      // H2: plan export and federated clash throw clear user-facing errors.
+      // H2: plan export helper reports unsupported and planScene/federatedModel throw clear errors.
+      expect(isPlanExportSupported(model)).toBe(false)
       expect(() => planScene(entry, 'building', false, null)).toThrow(/large streamed models/i)
       expect(() => federatedModel(entry, 0, 'digest')).toThrow(/large streamed model/i)
       // M7/M4: section outline controller emits an explicit error status instead of silent ready/[].

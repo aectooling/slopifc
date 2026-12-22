@@ -75,12 +75,19 @@ function Section({ fit }: { fit: Fit }) {
   const bounds = useViewerStore(state => clipShown(state) ? state.cropBounds : null)
   const cut = useViewerStore(cutShown)
   const canFit = useViewerStore(state => state.selectedGridAxes.size + state.selectedLevels.size > 0 || state.models.some(entry => entry.visible && entry.selected.size > 0))
+  const outlinesUnavailable = useViewerStore(state => state.models.some(entry => {
+    if (!entry.visible) return false
+    const data = entry.model.sceneRenderData ?? entry.model.snapshot.renderData
+    return data !== undefined && data.instances.count > 0 && (data.vertexChunks.length === 0 || data.indexChunks.length === 0)
+  }))
   const viewer = viewerStore.getState()
   return <>
     <Name fit={fit}>Section</Name>
     <span className="c fill" title="Click a box face, then drag its arrow"><span className="ell data">{bounds
       ? <>{[bounds.sizeX, bounds.sizeZ, bounds.sizeY].map(size => size.toFixed(2)).join(' × ')} <span className="mute">m</span></>
-      : cut ? <span className="mute">Viewpoint cut</span> : <span className="mute">No cut</span>}</span></span>
+      : cut ? <span className="mute">Viewpoint cut</span> : <span className="mute">No cut</span>}
+      {outlinesUnavailable && cut && <span className="mute"> · Cut outlines unavailable on streamed model</span>}
+    </span></span>
     <button type="button" className="c" disabled={!canFit} title="Crop to the selected elements, or to the selected grids and levels" onClick={viewer.fitSection}>Fit to selection</button>
     <button type="button" className="c" onClick={viewer.resetSection}>Reset</button>
     <button type="button" className="c" disabled={!cut} onClick={viewer.clearSection}>Remove cut</button>

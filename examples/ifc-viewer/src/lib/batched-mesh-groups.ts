@@ -234,24 +234,29 @@ export class StaticSlotAtlas {
   }
 
   writeSlot(globalSlot: number, r: number, g: number, b: number, a: number) {
+    const fr = Math.fround(r)
+    const fg = Math.fround(g)
+    const fb = Math.fround(b)
+    const fa = Math.fround(a)
     const o = globalSlot * 4
     if (
-      this.data[o] === r
-      && this.data[o + 1] === g
-      && this.data[o + 2] === b
-      && this.data[o + 3] === a
+      this.data[o] === fr
+      && this.data[o + 1] === fg
+      && this.data[o + 2] === fb
+      && this.data[o + 3] === fa
     ) return
-    this.data[o] = r
-    this.data[o + 1] = g
-    this.data[o + 2] = b
-    this.data[o + 3] = a
+    this.data[o] = fr
+    this.data[o + 1] = fg
+    this.data[o + 2] = fb
+    this.data[o + 3] = fa
     this.markRowDirty(globalSlot >>> 10)
   }
 
   writeSlotAlpha(globalSlot: number, a: number) {
+    const fa = Math.fround(a)
     const o = globalSlot * 4 + 3
-    if (this.data[o] === a) return
-    this.data[o] = a
+    if (this.data[o] === fa) return
+    this.data[o] = fa
     this.markRowDirty(globalSlot >>> 10)
   }
 
@@ -579,6 +584,7 @@ function createStaticChunkGhostMaterial(atlas: StaticSlotAtlas): MeshBasicMateri
   })
   material.userData.viewerSlotTex = atlas.textureUniform
   material.userData.viewerSlotAtlas = atlas
+  material.userData.isStaticGhost = true
   material.onBeforeRender = (renderer) => { atlas.flush(renderer) }
   material.onBeforeCompile = shader => {
     shader.uniforms.viewerSlotTex = atlas.textureUniform
@@ -613,6 +619,7 @@ export function createSharedStaticChunkMaterial(atlas: StaticSlotAtlas): MeshSta
   material.forceSinglePass = false
   material.userData.viewerSlotTex = atlas.textureUniform
   material.userData.viewerSlotAtlas = atlas
+  material.userData.isStaticGhost = true
   material.onBeforeRender = (renderer) => { atlas.flush(renderer) }
   applyStaticChunkShader(material)
   material.name = 'Static Chunk Opaque'
@@ -853,6 +860,7 @@ export function createTightGeometry(renderData: IfcRenderData, geometryIndex: nu
     indices[index] = sourceIndex - vertexOffset
   }
   geometry.setIndex(new BufferAttribute(indices, 1))
+  geometry.setDrawRange(0, indexCount)
 
   const bounds = renderData.geometries.bounds
   if (bounds !== undefined) {
@@ -1079,6 +1087,7 @@ export class ViewerRenderResources {
   private readonly staticGeometryLookup = new Map<number, StaticGeometryRef>()
   private staticSlotAtlas: StaticSlotAtlas | null = null
   private staticGhostMaterial: MeshBasicMaterial | null = null
+  private staticShadowDepth: MeshDepthMaterial | null = null
   private readonly staticInstanceIndices = new Set<number>()
   private readonly shadowDepth = new MeshDepthMaterial({ depthPacking: RGBADepthPacking })
   private allowShadows: boolean
@@ -1193,15 +1202,17 @@ export class ViewerRenderResources {
         }
       }
       for (const group of streamed.groups) {
-        if (group.kind !== 'fallback' && group.kind !== 'static') group.mesh.customDepthMaterial = this.shadowDepth
-        if (group.kind === 'batched') group.mesh.perObjectFrustumCulled = this.perObjectCulling
         if (group.kind === 'static') {
           this.staticSlotAtlas ??= group.slotAtlas
+          group.mesh.customDepthMaterial = this.ensureStaticShadowDepth(group.slotAtlas)
           this.installStaticChunkRaycast(group)
           for (let s = 0; s < group.sourceInstanceIndices.length; s++) {
             this.staticInstanceIndices.add(group.sourceInstanceIndices[s]!)
           }
+        } else if (group.kind !== 'fallback') {
+          group.mesh.customDepthMaterial = this.shadowDepth
         }
+        if (group.kind === 'batched') group.mesh.perObjectFrustumCulled = this.perObjectCulling
         group.mesh.castShadow = this.allowShadows && isOpaque(group.material.opacity)
         group.mesh.receiveShadow = group.mesh.castShadow
         this.mutableGroups.push(group)
@@ -1495,15 +1506,17 @@ export class ViewerRenderResources {
     const color = new Color()
     const instanceFallback = new Color()
     for (const group of delta.groups) {
-      if (group.kind !== 'fallback' && group.kind !== 'static') group.mesh.customDepthMaterial = this.shadowDepth
-      if (group.kind === 'batched') group.mesh.perObjectFrustumCulled = this.perObjectCulling
       if (group.kind === 'static') {
         this.staticSlotAtlas ??= group.slotAtlas
+        group.mesh.customDepthMaterial = this.ensureStaticShadowDepth(group.slotAtlas)
         this.installStaticChunkRaycast(group)
         for (let s = 0; s < group.sourceInstanceIndices.length; s++) {
           this.staticInstanceIndices.add(group.sourceInstanceIndices[s]!)
         }
+      } else if (group.kind !== 'fallback') {
+        group.mesh.customDepthMaterial = this.shadowDepth
       }
+      if (group.kind === 'batched') group.mesh.perObjectFrustumCulled = this.perObjectCulling
       group.mesh.castShadow = this.allowShadows && isOpaque(group.material.opacity)
       group.mesh.receiveShadow = group.mesh.castShadow
       group.mesh.matrixAutoUpdate = false
@@ -1805,6 +1818,30 @@ export class ViewerRenderResources {
   /** Whether this instance is backed by a static chunk that renders its own zero-copy ghost veil. */
   hasStaticGhostSupport(instanceIndex: number): boolean {
     return this.staticInstanceIndices.has(instanceIndex)
+  }
+
+  private ensureStaticShadowDepth(atlas: StaticSlotAtlas): MeshDepthMaterial {
+    if (this.staticShadowDepth !== null) return this.staticShadowDepth
+    const depth = new MeshDepthMaterial({ depthPacking: RGBADepthPacking })
+    depth.userData.viewerSlotTex = atlas.textureUniform
+    depth.onBeforeRender = (renderer) => { atlas.flush(renderer) }
+    depth.onBeforeCompile = shader => {
+      shader.uniforms.viewerSlotTex = atlas.textureUniform
+      shader.vertexShader = shader.vertexShader
+        .replace('#include <common>', `#include <common>
+          attribute float aSlot;
+          uniform highp sampler2D viewerSlotTex;`)
+        .replace('#include <project_vertex>', `#include <project_vertex>
+          {
+            int viewerSlotIdx = int(aSlot + 0.5);
+            int viewerSlotW = textureSize(viewerSlotTex, 0).x;
+            vec4 viewerSlot = texelFetch(viewerSlotTex, ivec2(viewerSlotIdx % viewerSlotW, viewerSlotIdx / viewerSlotW), 0);
+            if (viewerSlot.r < 0.0 || viewerSlot.a < 0.5) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+          }`)
+    }
+    depth.customProgramCacheKey = () => 'viewer-static-shadow-depth'
+    this.staticShadowDepth = depth
+    return depth
   }
 
   private ensureStaticGhostMesh(group: ViewerStaticChunkGroup): Mesh {
@@ -2174,6 +2211,8 @@ export class ViewerRenderResources {
     }
     group.mesh.count = targetId
     group.mesh.instanceMatrix.needsUpdate = true
+    group.mesh.computeBoundingBox()
+    group.mesh.computeBoundingSphere()
     this.writeInstancedAppearance(group)
     return changes
   }
@@ -2423,13 +2462,32 @@ export class ViewerRenderResources {
       || selectedExpressIDs.size > 0
     if (!hasCustomAppearance && !this.hasCustomAppearance) return
 
-    const sameColors = (colors === this.appearanceColors && colors.size === this.appearanceColorsSize)
-      || (colors.size === 0 && this.appearanceColors.size === 0)
-    const sameDimmed = (dimmedExpressIDs === this.dimmedExpressIDs && dimmedExpressIDs.size === this.dimmedExpressIDsSize)
-      || (dimmedExpressIDs.size === 0 && this.dimmedExpressIDs.size === 0)
-    const sameGhosted = (ghostedExpressIDs === this.ghostedExpressIDs && ghostedExpressIDs.size === this.ghostedExpressIDsSize)
-      || (ghostedExpressIDs.size === 0 && this.ghostedExpressIDs.size === 0)
-    const sameCompared = compared === this.compared && (compared?.size ?? 0) === this.comparedSize
+    const sameMap = <V,>(next: ReadonlyMap<number, V> | undefined, prev: ReadonlyMap<number, V> | undefined, prevSize: number): boolean => {
+      const nextSize = next?.size ?? 0
+      if (nextSize === 0 && prevSize === 0) return true
+      if (nextSize !== prevSize || !next || !prev) return false
+      if (next === prev) return true
+      if (nextSize <= 2048) {
+        for (const [k, v] of next) if (prev.get(k) !== v) return false
+        return true
+      }
+      return false
+    }
+    const sameSet = (next: ReadonlySet<number>, prev: ReadonlySet<number>, prevSize: number): boolean => {
+      if (next.size === 0 && prevSize === 0) return true
+      if (next.size !== prevSize) return false
+      if (next === prev) return true
+      if (next.size <= 2048) {
+        for (const id of next) if (!prev.has(id)) return false
+        return true
+      }
+      return false
+    }
+
+    const sameColors = sameMap(colors, this.appearanceColors, this.appearanceColorsSize)
+    const sameDimmed = sameSet(dimmedExpressIDs, this.dimmedExpressIDs, this.dimmedExpressIDsSize)
+    const sameGhosted = sameSet(ghostedExpressIDs, this.ghostedExpressIDs, this.ghostedExpressIDsSize)
+    const sameCompared = sameMap(compared, this.compared, this.comparedSize)
     const sameForceOpaque = forceOpaque === this.forceOpaque
     const sameDiagram = this.appliedMaterialDiagramRevision === this.materialDiagramRevision
 
@@ -2488,13 +2546,15 @@ export class ViewerRenderResources {
       || forceOpaque
       || selectedExpressIDs.size > 0
 
-    this.appearanceColors = colors.size > 0 ? colors : EMPTY_COLOR_MAP
+    // Snapshot small appearance collections (<= 2048 entries) so caller in-place
+    // mutations never bypass subsequent repaints; keep large collections by ref + size.
+    this.appearanceColors = colors.size === 0 ? EMPTY_COLOR_MAP : colors.size <= 2048 ? new Map(colors) : colors
     this.appearanceColorsSize = colors.size
-    this.dimmedExpressIDs = dimmedExpressIDs.size > 0 ? dimmedExpressIDs : EMPTY_ID_SET
+    this.dimmedExpressIDs = dimmedExpressIDs.size === 0 ? EMPTY_ID_SET : dimmedExpressIDs.size <= 2048 ? new Set(dimmedExpressIDs) : dimmedExpressIDs
     this.dimmedExpressIDsSize = dimmedExpressIDs.size
-    this.ghostedExpressIDs = ghostedExpressIDs.size > 0 ? ghostedExpressIDs : EMPTY_ID_SET
+    this.ghostedExpressIDs = ghostedExpressIDs.size === 0 ? EMPTY_ID_SET : ghostedExpressIDs.size <= 2048 ? new Set(ghostedExpressIDs) : ghostedExpressIDs
     this.ghostedExpressIDsSize = ghostedExpressIDs.size
-    this.compared = compared
+    this.compared = compared === undefined ? undefined : compared.size <= 2048 ? new Map(compared) : compared
     this.comparedSize = compared?.size ?? 0
     this.forceOpaque = forceOpaque
     this.selectedExpressIDs = selectedExpressIDs.size > 0 ? new Set(selectedExpressIDs) : EMPTY_ID_SET
@@ -2574,6 +2634,8 @@ export class ViewerRenderResources {
     this.staticSlotAtlas = null
     this.staticGhostMaterial?.dispose()
     this.staticGhostMaterial = null
+    this.staticShadowDepth?.dispose()
+    this.staticShadowDepth = null
     this.staticInstanceIndices.clear()
     for (const material of this.materials) material.dispose()
     this.materials.clear()

@@ -1,4 +1,5 @@
 import { sceneTheme as theme } from '../lib/scene-theme'
+import { omitGhostVertices } from '../lib/batched-mesh-groups'
 import { useFrame, useThree } from '@react-three/fiber'
 import { useLayoutEffect, useMemo, useRef } from 'react'
 import {
@@ -6,9 +7,12 @@ import {
   Color,
   DepthFormat,
   DepthTexture,
+  DoubleSide,
   FloatType,
   LinearFilter,
+  MeshStandardMaterial,
   NearestFilter,
+  NoBlending,
   Object3D,
   OrthographicCamera,
   Plane,
@@ -16,6 +20,7 @@ import {
   Vector2,
   WebGLRenderTarget,
   type Camera,
+  type Material,
   type Mesh,
   type Scene,
   type WebGLRenderer,
@@ -118,8 +123,8 @@ const DisplayCompositeShader = {
       float gy =  tl + 2.0 * tc + tr - bl - 2.0 * bc - br;
       float edge = smoothstep(0.16, 0.72, length(vec2(gx, gy)));
       gl_FragColor = vec4(mix(base.rgb, edgeColor, edge * edgeOpacity), base.a);
-      // Forward the exact 32-bit float depth so subsequent overlays & translucent
-      // meshes depth-test directly against the single-pass model depth buffer.
+      // Forward the exact 32-bit float depth so subsequent overlays & ghost veils
+      // depth-test directly against the single-pass model depth buffer.
       gl_FragDepth = centerRawDepth;
     }
   `,
@@ -128,14 +133,36 @@ const DisplayCompositeShader = {
 type EffectResources = {
   /** Single-pass WebGL2 MRT target: textures[0] = lit linear color, textures[1] = view normal + alpha mask, depthTexture = DEPTH32F. */
   modelTarget: WebGLRenderTarget
-  /** Outlined linear color + DEPTH32F target where overlays and translucent meshes composite on top. */
+  /** Outlined linear color + DEPTH32F target where overlays and ghost veils composite on top. */
   overlayTarget: WebGLRenderTarget
   /** sRGB encoded color target fed into FXAAPass. */
   srgbTarget: WebGLRenderTarget
+  /** Unblended flat-normal + depth override used only on transparent model meshes (e.g. glazing). */
+  glassNormalMaterial: MeshStandardMaterial
   compositePass: ShaderPass
   outputPass: OutputPass
   fxaaPass: FXAAPass
   dispose: () => void
+}
+
+function createGlassNormalMaterial(): MeshStandardMaterial {
+  const material = new MeshStandardMaterial({
+    flatShading: true,
+    side: DoubleSide,
+    transparent: false,
+    depthWrite: true,
+  })
+  material.blending = NoBlending
+  material.onBeforeCompile = shader => {
+    shader.vertexShader = omitGhostVertices(shader.vertexShader)
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <color_pars_fragment>', `#include <color_pars_fragment>
+        layout(location = 1) out highp vec4 viewerNormal;`)
+      .replace('#include <opaque_fragment>', `#include <opaque_fragment>
+        viewerNormal = vec4(normalize(normal) * 0.5 + 0.5, 1.0);`)
+  }
+  material.customProgramCacheKey = () => 'viewer-glass-normal-mrt'
+  return material
 }
 
 function createModelMrtTarget(width: number, height: number): WebGLRenderTarget {
@@ -202,6 +229,7 @@ function createEffectResources(
   const modelTarget = createModelMrtTarget(width, height)
   const overlayTarget = createOverlayTarget(width, height)
   const srgbTarget = createSrgbTarget(width, height)
+  const glassNormalMaterial = createGlassNormalMaterial()
 
   const compositePass = new ShaderPass(DisplayCompositeShader)
   compositePass.uniforms.orthographic.value = camera instanceof OrthographicCamera
@@ -226,6 +254,7 @@ function createEffectResources(
     modelTarget,
     overlayTarget,
     srgbTarget,
+    glassNormalMaterial,
     compositePass,
     outputPass,
     fxaaPass,
@@ -233,6 +262,7 @@ function createEffectResources(
       compositePass.dispose()
       outputPass.dispose()
       fxaaPass.dispose()
+      glassNormalMaterial.dispose()
       modelTarget.dispose()
       overlayTarget.dispose()
       srgbTarget.dispose()
@@ -271,42 +301,62 @@ function renderSinglePassOutline(
   delta: number,
 ) {
   const opaqueModelObjects: Object3D[] = []
-  const overlayAndTransparentObjects: Object3D[] = []
+  const transparentModelObjects: Object3D[] = []
+  const overlayAndGhostObjects: Object3D[] = []
   scene.traverseVisible((object) => {
     if (!isDrawObject(object)) return
-    const material = (object as Mesh).material
-    const isHiddenMat = !Array.isArray(material) && material?.visible === false
-    if (isHiddenMat) return
-    const isTransparent = !Array.isArray(material) && material?.transparent === true
-    if (isInModelGroups(object, modelRootGroups) && !isTransparent) {
-      opaqueModelObjects.push(object)
+    const material = (object as Mesh).material as Material | Material[] | undefined
+    const singleMat = Array.isArray(material) ? undefined : material
+    if (singleMat?.visible === false) return
+    const isStaticGhost = singleMat?.userData?.isStaticGhost === true
+    const isTransparent = singleMat?.transparent === true
+    if (isInModelGroups(object, modelRootGroups) && !isStaticGhost) {
+      if (isTransparent) transparentModelObjects.push(object)
+      else opaqueModelObjects.push(object)
     } else {
-      overlayAndTransparentObjects.push(object)
+      overlayAndGhostObjects.push(object)
     }
   })
 
   const previousTarget = renderer.getRenderTarget()
+  const previousOverride = scene.overrideMaterial
   const previousAutoClear = renderer.autoClear
   const previousClearColor = renderer.getClearColor(scratchClearColor)
   const previousClearAlpha = renderer.getClearAlpha()
   const previousBackground = scene.background
   const bgColor = previousBackground instanceof Color ? previousBackground : DEFAULT_CANVAS_COLOR
+  const gl = renderer.getContext() as WebGL2RenderingContext
+  let overlaysRestoredBeforePass3 = false
 
   try {
-    // Pass 1: Render opaque models ONCE into WebGL2 MRT (lit color + view normal + DEPTH32F).
-    for (let i = 0; i < overlayAndTransparentObjects.length; i++) {
-      overlayAndTransparentObjects[i]!.visible = false
-    }
+    // Pass 1a: Render opaque models ONCE into WebGL2 MRT (lit color + view normal + DEPTH32F).
+    for (let i = 0; i < transparentModelObjects.length; i++) transparentModelObjects[i]!.visible = false
+    for (let i = 0; i < overlayAndGhostObjects.length; i++) overlayAndGhostObjects[i]!.visible = false
     renderer.setRenderTarget(resources.modelTarget)
     renderer.autoClear = false
     renderer.setClearColor(bgColor, 1)
     renderer.clear(true, true, false)
     // Clear attachment 1 (normal + background mask) to alpha 0 independently of attachment 0.
     // Null scene.background during the pass so Three.js does not overwrite attachment 1 alpha to 1.
-    const gl = renderer.getContext() as WebGL2RenderingContext
     gl.clearBufferfv(gl.COLOR, 1, NORMAL_CLEAR_RGBA)
     scene.background = null
     renderer.render(scene, camera)
+
+    // Pass 1b (only when transparent model meshes such as glazing exist): blend their tint into
+    // attachment 0 only, then write unblended flat normals + depth into attachment 1 & DEPTH32F
+    // so glazing retains crisp outlines and occludes outlines behind it without re-drawing opaques.
+    if (transparentModelObjects.length > 0) {
+      for (let i = 0; i < opaqueModelObjects.length; i++) opaqueModelObjects[i]!.visible = false
+      for (let i = 0; i < transparentModelObjects.length; i++) transparentModelObjects[i]!.visible = true
+      gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.NONE])
+      renderer.render(scene, camera)
+
+      gl.drawBuffers([gl.NONE, gl.COLOR_ATTACHMENT1])
+      scene.overrideMaterial = resources.glassNormalMaterial
+      renderer.render(scene, camera)
+      scene.overrideMaterial = previousOverride
+      gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1])
+    }
 
     // Pass 2: Composite 1px silhouette/depth/crease outlines AND forward DEPTH32F into overlayTarget.
     const projCamera = camera as Camera & { near?: number; far?: number }
@@ -315,11 +365,15 @@ function renderSinglePassOutline(
     resources.compositePass.uniforms.cameraFar.value = projCamera.far ?? 1_000
     resources.compositePass.render(renderer, resources.overlayTarget, resources.modelTarget, delta, false)
 
-    // Pass 3: Render overlays & transparent meshes (ghosts, glass, Grid, SelectedOverlays, etc.)
+    // Pass 3: Render overlays & ghost veils (Grid, SelectedOverlays, OccludedHtml probes, ghosts)
     // on top of the outlined image, depth-tested against the forwarded DEPTH32F buffer.
-    if (overlayAndTransparentObjects.length > 0) {
+    // Restore overlay visibility BEFORE Pass 3 and do not overwrite it afterward so
+    // OccludedHtml onAfterRender callbacks can hide completed probe meshes cleanly.
+    for (let i = 0; i < overlayAndGhostObjects.length; i++) overlayAndGhostObjects[i]!.visible = true
+    overlaysRestoredBeforePass3 = true
+    if (overlayAndGhostObjects.length > 0) {
       for (let i = 0; i < opaqueModelObjects.length; i++) opaqueModelObjects[i]!.visible = false
-      for (let i = 0; i < overlayAndTransparentObjects.length; i++) overlayAndTransparentObjects[i]!.visible = true
+      for (let i = 0; i < transparentModelObjects.length; i++) transparentModelObjects[i]!.visible = false
       renderer.setRenderTarget(resources.overlayTarget)
       renderer.autoClear = false
       scene.background = null
@@ -330,18 +384,23 @@ function renderSinglePassOutline(
     resources.outputPass.render(renderer, resources.srgbTarget, resources.overlayTarget, delta, false)
     resources.fxaaPass.render(renderer, resources.overlayTarget, resources.srgbTarget, delta, false)
   } finally {
+    scene.overrideMaterial = previousOverride
     scene.background = previousBackground
     renderer.autoClear = previousAutoClear
     renderer.setClearColor(previousClearColor, previousClearAlpha)
     renderer.setRenderTarget(previousTarget)
     for (let i = 0; i < opaqueModelObjects.length; i++) opaqueModelObjects[i]!.visible = true
-    for (let i = 0; i < overlayAndTransparentObjects.length; i++) overlayAndTransparentObjects[i]!.visible = true
+    for (let i = 0; i < transparentModelObjects.length; i++) transparentModelObjects[i]!.visible = true
+    if (!overlaysRestoredBeforePass3) {
+      for (let i = 0; i < overlayAndGhostObjects.length; i++) overlayAndGhostObjects[i]!.visible = true
+    }
   }
 }
 
 export default function DisplayEffects({
   modelGroups,
   edgeOpacity,
+  clippingPlanes,
 }: {
   edgeOpacity: number
   modelGroups: readonly Object3D[]
@@ -356,13 +415,15 @@ export default function DisplayEffects({
   const width = Math.max(1, Math.round(size.width * pixelRatio))
   const height = Math.max(1, Math.round(size.height * pixelRatio))
   const resourcesRef = useRef<EffectResources | null>(null)
-  const sizeRef = useRef({ width, height })
-  sizeRef.current = { width, height }
+  const effectStateRef = useRef({ width, height, clippingPlanes })
+  effectStateRef.current = { width, height, clippingPlanes }
   const modelRootGroups = useMemo(() => new Set(modelGroups), [modelGroups])
 
   useLayoutEffect(() => {
-    const current = sizeRef.current
+    const current = effectStateRef.current
     const resources = createEffectResources(camera, current.width, current.height)
+    resources.glassNormalMaterial.clippingPlanes = current.clippingPlanes
+    if (current.clippingPlanes.length > 0) resources.glassNormalMaterial.needsUpdate = true
     resourcesRef.current = resources
     invalidate()
     return () => {
@@ -382,6 +443,15 @@ export default function DisplayEffects({
     resources.fxaaPass.setSize(width, height)
     invalidate()
   }, [height, invalidate, width])
+
+  useLayoutEffect(() => {
+    const resources = resourcesRef.current
+    if (resources === null) return
+    const shapeChanged = (resources.glassNormalMaterial.clippingPlanes?.length ?? 0) !== clippingPlanes.length
+    resources.glassNormalMaterial.clippingPlanes = clippingPlanes
+    if (shapeChanged) resources.glassNormalMaterial.needsUpdate = true
+    invalidate()
+  }, [clippingPlanes, invalidate])
 
   useFrame((_, delta) => {
     const resources = resourcesRef.current

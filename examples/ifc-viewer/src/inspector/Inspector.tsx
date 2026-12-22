@@ -14,7 +14,7 @@ import { firstInstanceForExpressID, levelNameForExpressID, metadataTextForExpres
 import { ICON, SMALL_ICON } from '../shell/icons'
 import { editFieldKey, MAX_BULK_SELECTION, useEditStore } from '../stores/edit-store'
 import { openImport } from '../stores/import-preview-store'
-import { closeInspector, openInspector, useUiStore } from '../stores/ui-store'
+import { closeInspector, useUiStore } from '../stores/ui-store'
 import { useViewerStore } from '../stores/viewer-store'
 import type { LoadedIfc, PropertySection, ViewerModel as ModelEntry } from '../types'
 import ImportGeometry from './ImportGeometry'
@@ -143,7 +143,6 @@ function ViewSections({ entry, expressID }: { entry: ModelEntry; expressID: numb
  */
 export default function Inspector({ closable }: { closable: boolean }) {
   const importing = useImporting()
-  useEffect(() => { if (importing) openInspector() }, [importing])
   const { models, primary, activeModelId } = useViewerStore(useShallow(state => ({ models: state.models, primary: state.primarySelection, activeModelId: state.activeModelId })))
   const editingId = useEditStore(state => state.editingId)
   const busy = useEditStore(state => !!state.busy)

@@ -10,7 +10,7 @@ import './plan-cut.css'
 
 const sourceDirections = new WeakMap<Blob, PlanPoint>()
 
-function usePlanPreview(scene: ReturnType<typeof planScene>, blob: Blob | undefined, options: PlanOptions | null) {
+function usePlanPreview(scene: ReturnType<typeof planScene> | null, blob: Blob | undefined, options: PlanOptions | null) {
   const worker = useRef<Worker | null>(null)
   const local = useRef<ReturnType<typeof preparePlanExport> | null>(null)
   const serial = useRef(0)
@@ -18,6 +18,7 @@ function usePlanPreview(scene: ReturnType<typeof planScene>, blob: Blob | undefi
   const [preview, setPreview] = useState<{ scene: typeof scene; options: PlanOptions; url: string; result: PlanOutput } | null>(null)
   useEffect(() => {
     setFailure('')
+    if (!scene) return
     const source = { blob, wasmUrl: new URL(import.meta.env.BASE_URL + 'slopifc.wasm', window.location.href).href,
       trueNorth: blob && sourceDirections.get(blob) }
     let active: Worker | null = null
@@ -39,7 +40,7 @@ function usePlanPreview(scene: ReturnType<typeof planScene>, blob: Blob | undefi
   }, [scene, blob])
   useEffect(() => {
     setPreview(null)
-    if (!options) return
+    if (!scene || !options) return
     const id = ++serial.current
     const active = worker.current
     let cancelled = false
@@ -80,9 +81,14 @@ export default function PlanCutDialog({ entry, onClose }: { entry: ViewerModel; 
     geometryMode: s.geometryMode, showOpenings: s.showOpenings, showGridAxes: s.showGridAxes,
     crop: clipShown(s) ? s.cropBounds : null,
   })))
-  const scene = useMemo(() => planScene(entry, geometryMode, showOpenings, crop),
-    [entry, geometryMode, showOpenings, crop])
-  const levels = scene.levels.filter(level => level.elevation != null)
+  const { scene, sceneError } = useMemo(() => {
+    try {
+      return { scene: planScene(entry, geometryMode, showOpenings, crop), sceneError: null as string | null }
+    } catch (error) {
+      return { scene: null, sceneError: error instanceof Error ? error.message : String(error) }
+    }
+  }, [entry, geometryMode, showOpenings, crop])
+  const levels = (scene?.levels ?? []).filter(level => level.elevation != null)
   const [storey, setStorey] = useState(String(levels[0]?.expressID ?? 'absolute'))
   const [offset, setOffset] = useState('1.2')
   const [elevation, setElevation] = useState(String((levels[0]?.elevation ?? 0) + 1.2))
@@ -95,7 +101,7 @@ export default function PlanCutDialog({ entry, onClose }: { entry: ViewerModel; 
   const absolute = !levels.some(level => String(level.expressID) === storey)
   const value = absolute ? elevation : offset
   const options = useMemo<PlanOptions | null>(() => {
-    if (!value.trim() || !Number.isFinite(Number(value)) || !Number.isFinite(scale) || scale <= 0) return null
+    if (!scene || !value.trim() || !Number.isFinite(Number(value)) || !Number.isFinite(scale) || scale <= 0) return null
     // Below-cut context extends down to the nearest storey at/below an absolute cut.
     const lower = scene.levels.reduce<(typeof scene.levels)[number] | undefined>((best, level) =>
       level.elevation != null && level.elevation <= Number(value) && level.elevation > (best?.elevation ?? -Infinity) ? level : best, undefined)
@@ -107,6 +113,9 @@ export default function PlanCutDialog({ entry, onClose }: { entry: ViewerModel; 
   const save = (extension: 'svg' | 'dxf') => {
     if (preview) downloadBlob(`${entry.model.name.replace(/\.ifc$/i, '')}-plan.${extension}`, preview.result[extension])
   }
+  const statusMessage = sceneError
+    ?? (!options ? 'Enter a finite elevation or offset.' : failure || (preview
+      ? `${preview.result.elements} elements · ${preview.result.contours} contours · Elevation ${preview.result.elevation} m` : 'Preparing plan…'))
   return createPortal(<dialog ref={ref} aria-label="2D plan cut" aria-modal="true" className="plan-cut"
     onKeyDown={e => e.stopPropagation()} onCancel={e => { e.preventDefault(); onClose() }}>
     <header><h2>2D plan cut</h2><button onClick={onClose} aria-label="Close 2D plan cut">Close</button></header>
@@ -135,8 +144,7 @@ export default function PlanCutDialog({ entry, onClose }: { entry: ViewerModel; 
       <div className="plan-cut-sheet">{preview && <img src={preview.url} alt="Scaled 2D plan preview" />}</div>
     </div>
     <footer>
-      <p role="status">{!options ? 'Enter a finite elevation or offset.' : failure || (preview
-        ? `${preview.result.elements} elements · ${preview.result.contours} contours · Elevation ${preview.result.elevation} m` : 'Preparing plan…')}</p>
+      <p role="status">{statusMessage}</p>
       <button disabled={!preview} onClick={() => save('svg')}>Download .svg</button>
       <button disabled={!preview} onClick={() => save('dxf')}>Download .dxf</button>
     </footer>

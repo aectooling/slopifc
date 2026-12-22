@@ -1533,6 +1533,8 @@ export class StreamedRenderBuilder {
       }
     }
     this.disposed = true
+    this.scratchGeometry.deleteAttribute('position')
+    this.scratchGeometry.setIndex(null)
     this.scratchGeometry.dispose()
     const resources = ViewerRenderResources.fromStreamed({
       renderData,
@@ -1594,6 +1596,8 @@ export class StreamedRenderBuilder {
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
+    this.scratchGeometry.deleteAttribute('position')
+    this.scratchGeometry.setIndex(null)
     this.scratchGeometry.dispose()
     this.pendingTiles.clear()
     this.pendingTileVertices = 0
