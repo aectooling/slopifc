@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useState } from 'react'
-import { BatchedMesh, Color, DoubleSide, Matrix4, MeshBasicMaterial, type Plane } from 'three'
+import { BatchedMesh, Color, DoubleSide, Matrix4, MeshBasicMaterial, SRGBColorSpace, type Plane } from 'three'
 import { sceneTheme as theme } from '../lib/scene-theme'
 import type { LoadedIfc, ViewerInstance } from '../types'
 
@@ -30,8 +30,16 @@ export default function TranslucentInstances({ model, instances, offsets, planes
   // dev remount disposes one mesh and builds the next, never rendering a disposed one (#533).
   const [mesh, setMesh] = useState<BatchedMesh | null>(null)
   useLayoutEffect(() => {
+    // Static opaque chunks draw their own zero-copy ghost veil in ViewerRenderResources.
+    const activeInstances = glass
+      ? instances
+      : instances.filter((item) => !resources.hasStaticGhostSupport(item.instanceIndex))
+    if (activeInstances.length === 0) {
+      setMesh(null)
+      return
+    }
     const geometries = new Map<number, ReturnType<typeof resources.tightGeometry>>()
-    for (const item of instances) {
+    for (const item of activeInstances) {
       if (geometries.has(item.geometryIndex)) continue
       const geometry = resources.tightGeometry(item.geometryIndex)
       if (geometry.index?.count) geometries.set(item.geometryIndex, geometry)
@@ -42,14 +50,14 @@ export default function TranslucentInstances({ model, instances, offsets, planes
       vertices += geometry.getAttribute('position').count
       indices += geometry.index!.count
     }
-    const mesh = new BatchedMesh(instances.length, Math.max(1, vertices), Math.max(1, indices), material)
+    const mesh = new BatchedMesh(activeInstances.length, Math.max(1, vertices), Math.max(1, indices), material)
     const ids = new Map<number, number>()
     for (const [index, geometry] of geometries) {
       ids.set(index, mesh.addGeometry(geometry))
       geometry.dispose()
     }
     const matrix = new Matrix4(), color = new Color(), canvas = new Color(theme.canvas)
-    for (const item of instances) {
+    for (const item of activeInstances) {
       const geometryId = ids.get(item.geometryIndex)
       if (geometryId === undefined) continue
       const id = mesh.addInstance(geometryId)
@@ -59,7 +67,13 @@ export default function TranslucentInstances({ model, instances, offsets, planes
       // Ghosts take the material colour as is; glass recedes each IFC colour to grey.
       color.setScalar(1)
       if (glass && data) {
-        color.fromArray(data.materials.rgba, (data.instances.materialIndices[item.instanceIndex] ?? 0) * 4)
+        const mo = (data.instances.materialIndices[item.instanceIndex] ?? 0) * 4
+        color.setRGB(
+          data.materials.rgba[mo] ?? 1,
+          data.materials.rgba[mo + 1] ?? 1,
+          data.materials.rgba[mo + 2] ?? 1,
+          SRGBColorSpace,
+        )
         color.setScalar(0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b).lerp(canvas, theme.compare.recede)
       }
       mesh.setColorAt(id, color)

@@ -2,6 +2,7 @@ import { ifcClassName } from '@aectooling/slopifc-wasm'
 import type { EditDocument } from '../stores/edit-store'
 import type { ElementRef, IfcRoom, LoadedIfc, ViewerModel } from '../types'
 import { displayEditKey } from './edit-values'
+import { categoryForExpressID, levelNameForExpressID, metadataTextForExpressID } from './model-lookup'
 
 /**
  * Find over a model's elements, rooms and grids: the Model tree's find field
@@ -46,7 +47,7 @@ function utf8(model: LoadedIfc, name: 'Name' | 'GlobalId'): Utf8 | undefined {
 }
 
 function datumName(model: LoadedIfc, id: number) {
-  return model.levels.find(level => level.expressID === id)?.name ?? model.grids.find(grid => grid.expressID === id)?.name
+  return levelNameForExpressID(model, id) ?? model.grids.find(grid => grid.expressID === id)?.name
 }
 /** The name in the file. */
 function storedName(model: LoadedIfc, id: number, meta: number) {
@@ -151,24 +152,17 @@ export function elementName(model: LoadedIfc, doc: EditDocument | undefined, id:
   // A room reads as its name and long name, kept current by the scene.
   const room = rooms.get(id)
   if (room) return room.name || `Room #${id}`
-  // A row with its text has its metadata row too; anything else waits for the whole table.
-  let table = tableOf(model), row = table.position.get(id)
-  if (row === undefined || table.text[row] === undefined) { table = complete(model); row = table.position.get(id) }
-  const original = model.liveIdentity?.get(id)?.Name ?? storedName(model, id, row === undefined ? -1 : table.meta[row]!) ?? `Element #${id}`
+  // O(1) lookup without building the full 250k FindTable synchronously just to render visible rows.
+  const original = model.liveIdentity?.get(id)?.Name ?? metadataTextForExpressID(model, id, 'Name') ?? datumName(model, id) ?? `Element #${id}`
   const value = doc?.values[`${id}:Name`]
   return (value === undefined ? original : displayEditKey(value, original)) || `Element #${id}`
 }
 
 /** The element's IFC class as people write it: `IfcWall`. Read from the current scene, so authored products have one. */
 export function elementClass(model: LoadedIfc, id: number) {
-  const table = tableOf(model)
-  // The palette shows only rows a built table found; an unbuilt one is read directly.
-  const row = table.phase === 'rows' ? undefined : table.position.get(id)
-  // A meshless room or a grid is known without scanning the instances.
-  const category = row !== undefined ? table.category[row]
-    : roomMap(model).has(id) ? 'IFCSPACE'
+  const category = roomMap(model).has(id) ? 'IFCSPACE'
     : model.grids.some(grid => grid.expressID === id) ? 'IFCGRID'
-    : model.instances.find(item => item.expressID === id)?.category
+    : categoryForExpressID(model, id)
   return category ? ifcClassName(category) : ''
 }
 

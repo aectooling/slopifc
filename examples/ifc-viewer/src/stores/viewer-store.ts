@@ -9,6 +9,7 @@ import { activePlanes } from '../lib/bcf-viewer'
 import { isIfcFile } from '../lib/file-open'
 import { isOpeningCategory } from '../lib/instance-visibility'
 import { issueMarkerInstance } from '../lib/geometry-issues'
+import { instancesForExpressID } from '../lib/model-lookup'
 import { instanceIntersectsClippingPlanes } from '../lib/material-legend'
 import {
   DEFAULT_DISPLAY_MODE,
@@ -39,7 +40,6 @@ import type {
   IfcOpenMode,
   LoadedIfc,
   ViewerGeometryMode,
-  ViewerInstance,
   ViewerLens,
   MeasureKind,
   ViewerModel,
@@ -77,7 +77,11 @@ export type IfcLoader = (
   onProgress?: (progress: IfcLoadProgress) => void,
   signal?: AbortSignal,
   workspaceOffset?: ViewerWorldOffset,
+  onStreamStart?: (model: LoadedIfc) => void,
 ) => Promise<LoadedIfc>
+
+/** Hide level datum planes by default on city-scale models with dozens of storeys. */
+const AUTO_HIDE_LEVEL_DATUMS_THRESHOLD = 32
 
 type QueuedSource = {
   name: string
@@ -414,12 +418,11 @@ function revealPatch(state: ViewerStore, targets: readonly ElementRef[], categor
     if (!entry.visible) { entry = { ...entry, visible: true }; changed.add('model visibility') }
     if ([...ids].some(id => entry.hidden.has(id))) { entry = { ...entry, hidden: new Set([...entry.hidden].filter(id => !ids.has(id))) }; changed.add(ids.size > 1 ? 'hidden elements' : 'hidden element') }
     if (entry.isolated && [...ids].some(id => !entry.isolated!.has(id))) { entry = { ...entry, isolated: null }; changed.add('element isolation') }
-    const items = new Map<number, ViewerInstance[]>()
-    for (const instance of model.instances) if (ids.has(instance.expressID)) (items.get(instance.expressID) ?? items.set(instance.expressID, []).get(instance.expressID)!).push(instance)
     // Exploded, a product moves with its storey (`productStoreys`), as its meshes do.
     const offsets = cropPlanes.length && state.explodeGap > 0 ? productVerticalOffsets(model, levelVerticalOffsets(model.levels, state.explodeGap)) : null
     for (const id of ids) {
-      const found = items.get(id) ?? [issueMarkerInstance(model, id, model.issueAnchors?.get(id) ?? [0, 0, 0], category)]
+      const matched = instancesForExpressID(model, id)
+      const found = matched.length > 0 ? matched : [issueMarkerInstance(model, id, model.issueAnchors?.get(id) ?? [0, 0, 0], category)]
       const kind = found[0]!.category
       if (isOpeningCategory(kind)) openings = true
       else if (kind !== 'IFCSPACE') others++
@@ -531,7 +534,7 @@ export function createViewerStore(loader: IfcLoader = loadIfc) {
   let requestGeneration = 0
   let nextModelID = 1
   let loadChain = Promise.resolve()
-  let activeController: AbortController | null = null
+  let activeLoad: { controller: AbortController; modelId: string | null } | null = null
 
   return createStore<ViewerStore>()((rawSet, get, api) => {
     // Every write, from an action or from `setState` outside, keeps the Section rule and versions the cut.
@@ -540,8 +543,8 @@ export function createViewerStore(loader: IfcLoader = loadIfc) {
     api.setState = set
     const replaceWorkspace = () => {
       requestGeneration++
-      activeController?.abort()
-      activeController = null
+      activeLoad?.controller.abort()
+      activeLoad = null
       const current = get()
       for (const entry of current.models) entry.model.dispose()
       if (current.models.length === 0) current.model?.dispose()
@@ -589,7 +592,9 @@ export function createViewerStore(loader: IfcLoader = loadIfc) {
         for (const item of sources) {
           if (generation !== requestGeneration) return
           const controller = new AbortController()
-          activeController = controller
+          const loadHandle: { controller: AbortController; modelId: string | null } = { controller, modelId: null }
+          activeLoad = loadHandle
+          let streamedId: string | null = null
           const fileSize = sourceByteLength(item.source)
           const startedAt = performance.now()
           set((state) => ({
@@ -608,32 +613,85 @@ export function createViewerStore(loader: IfcLoader = loadIfc) {
               if (generation !== requestGeneration || controller.signal.aborted) return
               set({ loading: { name: item.name, fileSize, startedAt, ...progress } })
             }
+            const onStreamStart = (partial: LoadedIfc) => {
+              if (generation !== requestGeneration || controller.signal.aborted) {
+                partial.dispose()
+                return
+              }
+              const id = `model-${nextModelID++}`
+              streamedId = id
+              loadHandle.modelId = id
+              const entry = createViewerModel(id, partial)
+              set((state) => ({
+                ...modelsPatch([...state.models, entry], entry.id),
+                workspaceOffset: state.workspaceOffset ?? partial.workspaceOffset ?? [0, 0, 0],
+                fitToken: state.fitToken + 1,
+              }))
+            }
             const workspaceOffset = get().workspaceOffset
             const next = workspaceOffset == null
-              ? await loader(item.name, item.source, reportProgress, controller.signal)
-              : await loader(item.name, item.source, reportProgress, controller.signal, workspaceOffset)
+              ? await loader(item.name, item.source, reportProgress, controller.signal, undefined, onStreamStart)
+              : await loader(item.name, item.source, reportProgress, controller.signal, workspaceOffset, onStreamStart)
             if (generation !== requestGeneration || controller.signal.aborted) {
               next.dispose()
               return
             }
 
-            const entry = createViewerModel(`model-${nextModelID++}`, next)
             for (const warning of next.warnings ?? []) {
               warnings.push(`${item.name}: ${warning}`)
             }
-            set((state) => ({
-              ...modelsPatch([...state.models, entry], entry.id),
-              workspaceOffset: state.workspaceOffset ?? next.workspaceOffset ?? [0, 0, 0],
-              loading: null,
-            }))
-            committed++
+            const hideDatums = next.levels.length > AUTO_HIDE_LEVEL_DATUMS_THRESHOLD
+            if (streamedId !== null) {
+              const id = streamedId
+              const existing = get().models.find((entry) => entry.id === id)
+              if (existing === undefined) {
+                next.dispose()
+                return
+              }
+              set((state) => {
+                const models = state.models.map((entry) => entry.id === id
+                  ? { ...entry, model: next, sceneVersion: (entry.sceneVersion ?? 0) + 1 }
+                  : entry)
+                return {
+                  ...modelsPatch(models, state.activeModelId ?? id),
+                  workspaceOffset: state.workspaceOffset ?? next.workspaceOffset ?? [0, 0, 0],
+                  ...(hideDatums ? { showLevelDatums: false } : {}),
+                  loading: null,
+                }
+              })
+            } else {
+              const entry = createViewerModel(`model-${nextModelID++}`, next)
+              set((state) => ({
+                ...modelsPatch([...state.models, entry], entry.id),
+                workspaceOffset: state.workspaceOffset ?? next.workspaceOffset ?? [0, 0, 0],
+                ...(hideDatums ? { showLevelDatums: false } : {}),
+                loading: null,
+              }))
+              committed++
+            }
           } catch (reason) {
+            if (streamedId !== null) {
+              const id = streamedId
+              const stale = get().models.find((entry) => entry.id === id)
+              stale?.model.dispose()
+              set((state) => {
+                const models = state.models.filter((entry) => entry.id !== id)
+                const active = state.activeModelId === id
+                  ? models.at(-1)
+                  : models.find((entry) => entry.id === state.activeModelId)
+                return {
+                  ...modelsPatch(models, active?.id ?? null),
+                  ...(models.length === 0 ? { workspaceOffset: null } : {}),
+                  loading: null,
+                }
+              })
+            }
             if (generation === requestGeneration && !isAbortError(reason)) {
               failures.push(`${item.name}: ${describeLoadFailure(reason)}`)
               set({ loading: null })
             }
           } finally {
-            if (activeController === controller) activeController = null
+            if (activeLoad === loadHandle) activeLoad = null
           }
         }
         if (generation === requestGeneration) {
@@ -679,14 +737,14 @@ export function createViewerStore(loader: IfcLoader = loadIfc) {
         const run = async () => {
           if (generation !== requestGeneration) return undefined
           const controller = new AbortController()
-          activeController = controller
+          activeLoad = { controller, modelId: null }
           try {
             const next = await loadNewIfc(name, request, controller.signal, get().workspaceOffset ?? undefined)
             if (generation !== requestGeneration || controller.signal.aborted) { next.dispose(); return undefined }
             const entry = createViewerModel(`model-${nextModelID++}`, next)
             set(state => ({ ...modelsPatch([...state.models, entry], entry.id), workspaceOffset: state.workspaceOffset ?? next.workspaceOffset ?? [0, 0, 0] }))
             return entry.id
-          } finally { if (activeController === controller) activeController = null }
+          } finally { if (activeLoad?.controller === controller) activeLoad = null }
         }
         const task = loadChain.then(run, run)
         loadChain = task.then(() => {}, () => {})
@@ -817,6 +875,11 @@ export function createViewerStore(loader: IfcLoader = loadIfc) {
         const state = get()
         const removed = state.models.find((entry) => entry.id === modelId)
         if (removed === undefined) return
+        const abortingActive = activeLoad?.modelId === modelId
+        if (abortingActive) {
+          activeLoad?.controller.abort()
+          activeLoad = null
+        }
         removed.model.dispose()
         set((current) => {
           const models = current.models.filter((entry) => entry.id !== modelId)
@@ -825,11 +888,13 @@ export function createViewerStore(loader: IfcLoader = loadIfc) {
             : models.find((entry) => entry.id === current.activeModelId)
           if (models.length === 0) {
             return { ...modelsPatch(models, null), ...initialWorkspaceView(), workspaceOffset: null, primarySelection: null,
+              ...(abortingActive ? { loading: null } : {}),
               reviewResetToken: current.reviewResetToken + 1, viewEpoch: current.viewEpoch + 1, fitToken: current.fitToken + 1 }
           }
           return {
             ...modelsPatch(models, active?.id ?? null),
             workspaceOffset: current.workspaceOffset,
+            ...(abortingActive ? { loading: null } : {}),
             ghost: current.primarySelection?.modelId === modelId ? false : current.ghost,
             storeyCut: current.storeyCut?.modelId === modelId ? null : current.storeyCut,
             primarySelection: current.primarySelection?.modelId === modelId

@@ -1,20 +1,20 @@
 import { ifcClassName } from '@aectooling/slopifc-wasm'
 import { Ellipsis, Plus, Search, X } from 'lucide-react'
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useShallow } from 'zustand/react/shallow'
-import { DeleteDialog } from '../components/AuthoringControls'
 import BulkEditProperties from '../components/BulkEditProperties'
 import EditProperties from '../components/EditProperties'
 import { EditNotice } from '../components/EditNotices'
 import UnappliedDrafts from '../components/UnappliedDrafts'
 import { canReplaceCategory, productCategory } from '../lib/byog-preview'
-import { requestDelete, useCanDelete, useDeleteRequest, whileSelectionHolds } from '../lib/edit-actions'
+import { requestDelete, useCanDelete, whileSelectionHolds } from '../lib/edit-actions'
 import { requestElementProperties } from '../lib/element-property-request'
 import { displayEditKey } from '../lib/edit-values'
+import { firstInstanceForExpressID, levelNameForExpressID, metadataTextForExpressID, structureForExpressID } from '../lib/model-lookup'
 import { ICON, SMALL_ICON } from '../shell/icons'
 import { editFieldKey, MAX_BULK_SELECTION, useEditStore } from '../stores/edit-store'
 import { openImport } from '../stores/import-preview-store'
-import { closeInspector, openInspector, useUiStore } from '../stores/ui-store'
+import { closeInspector, useUiStore } from '../stores/ui-store'
 import { useViewerStore } from '../stores/viewer-store'
 import type { LoadedIfc, PropertySection, ViewerModel as ModelEntry } from '../types'
 import ImportGeometry from './ImportGeometry'
@@ -25,19 +25,8 @@ import './inspector.css'
 
 type PropertyResult = { modelId: string; revision: number; expressID: number } & ({ status: 'ready'; sections: readonly PropertySection[] } | { status: 'error'; message: string })
 
-// Identity read from the snapshot's metadata table, by express ID.
-const metadataRows = new WeakMap<LoadedIfc, Map<number, number>>()
 function metadataText(model: LoadedIfc, id: number, column: string) {
-  const table = model.snapshot.metadata
-  if (!table) return undefined
-  let rows = metadataRows.get(model)
-  if (!rows) {
-    rows = new Map()
-    for (let row = 0; row < table.count; row++) rows.set(Number(table.expressIDs[row]), row)
-    metadataRows.set(model, rows)
-  }
-  const values = table.column(column), row = rows.get(id)
-  return values?.kind === 'utf8' && row !== undefined ? values.get(row) ?? undefined : undefined
+  return metadataTextForExpressID(model, id, column)
 }
 
 /** Name, type and storey for the header; the name follows an unsaved rename. */
@@ -46,14 +35,14 @@ function useElementHeader(entry: ModelEntry, id: number) {
   const { model } = entry
   return useMemo(() => {
     const original = model.liveIdentity?.get(id)?.Name ?? metadataText(model, id, 'Name') ?? ''
-    const structure = (model.liveStructure?.productStructure ?? model.snapshot.productStructure)?.find(row => row.expressID === id)
+    const structure = structureForExpressID(model, id)
     // The IFC assignment first, as Location showed; else the storey inferred from geometry.
-    const level = structure?.levelExpressID ?? model.instances.find(row => row.expressID === id)?.levelExpressID
+    const level = structure?.levelExpressID ?? firstInstanceForExpressID(model, id)?.levelExpressID
     return {
       name: renamed === undefined ? original : displayEditKey(renamed, original),
       category: productCategory(model, id),
       type: structure?.typeName ?? '',
-      storey: model.levels.find(row => row.expressID === level)?.name ?? '',
+      storey: levelNameForExpressID(model, level) ?? '',
     }
   }, [model, id, renamed])
 }
@@ -154,7 +143,6 @@ function ViewSections({ entry, expressID }: { entry: ModelEntry; expressID: numb
  */
 export default function Inspector({ closable }: { closable: boolean }) {
   const importing = useImporting()
-  useEffect(() => { if (importing) openInspector() }, [importing])
   const { models, primary, activeModelId } = useViewerStore(useShallow(state => ({ models: state.models, primary: state.primarySelection, activeModelId: state.activeModelId })))
   const editingId = useEditStore(state => state.editingId)
   const busy = useEditStore(state => !!state.busy)
@@ -162,23 +150,25 @@ export default function Inspector({ closable }: { closable: boolean }) {
   const entry = models.find(item => item.id === primary?.modelId) ?? null
   const selections = models.filter(item => item.selected.size > 0)
   const ids = useMemo(() => entry ? [...entry.selected] : [], [entry])
-  const selectionKey = `${entry?.id}:${ids.slice().sort((a, b) => a - b).join(',')}`
+  // Avoid sorting & joining 250k IDs into a multi-MB string when a large group is selected.
+  const selectionKey = useMemo(() => {
+    if (!entry) return ''
+    if (ids.length <= MAX_BULK_SELECTION) return `${entry.id}:${ids.slice().sort((a, b) => a - b).join(',')}`
+    return `${entry.id}:bulk:${ids.length}:${primary?.expressID ?? ''}:${ids[0] ?? ''}:${ids[ids.length - 1] ?? ''}`
+  }, [entry, ids, primary?.expressID])
   const editing = !!entry && editingId === entry.id && editModel === entry.model
   const [filter, setFilter] = useState('')
   const [adding, setAdding] = useState(false)
-  const deleting = useDeleteRequest(state => state.request)
   const find = useRef<HTMLInputElement>(null)
   // A new selection drops a pending Add property set.
   useEffect(() => { setAdding(false) }, [selectionKey])
-  // The delete dialog keeps its place while the deleted selection empties.
-  const withDialog = (aside: ReactNode) => <>{aside}{deleting && <DeleteDialog id={deleting.id} products={deleting.products} onClose={() => useDeleteRequest.setState({ request: null })} />}</>
-  if (importing) return withDialog(<aside aria-label="Properties" className="inspector"><ImportGeometry /></aside>)
-  if (!entry || !primary) return withDialog(<aside aria-label="Properties" className="inspector">
+  if (importing) return <aside aria-label="Properties" className="inspector"><ImportGeometry /></aside>
+  if (!entry || !primary) return <aside aria-label="Properties" className="inspector">
     <div className="ihead"><div className="l1"><span className="lbl">Inspector</span>{closable && <span className="ibs"><Close /></span>}</div></div>
     <div className="empty-insp"><strong className="type-strong">Nothing selected</strong><p>Click an element. Drag to select several.</p></div>
-  </aside>)
+  </aside>
   const several = ids.length > 1
-  return withDialog(<aside aria-label="Properties" className={filter.trim() ? 'inspector finding' : 'inspector'}>
+  return <aside aria-label="Properties" className={filter.trim() ? 'inspector finding' : 'inspector'}>
     {several ? <SelectionHeader entry={entry} ids={ids} closable={closable} />
       : <ElementHeader entry={entry} id={primary.expressID} closable={closable} />}
     <div className="ifind"><label className="inp"><Search {...SMALL_ICON} /><input ref={find} type="search" aria-label="Find property" placeholder="Find property   /" value={filter} onChange={event => setFilter(event.target.value)}
@@ -198,7 +188,7 @@ export default function Inspector({ closable }: { closable: boolean }) {
     </FindQuery.Provider>
     <div className="ifoot"><button type="button" className="btn-s" disabled={busy || selections.length > 1 || entry.id !== activeModelId || ids.length > MAX_BULK_SELECTION}
       onClick={event => void launchEdit(entry.id, event.currentTarget, whileSelectionHolds(() => setAdding(true)))}><Plus {...ICON} size={14} />Add property set</button></div>
-  </aside>)
+  </aside>
 }
 
 function ElementHeader({ entry, id, closable }: { entry: ModelEntry; id: number; closable: boolean }) {

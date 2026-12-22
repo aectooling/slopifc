@@ -113,16 +113,20 @@ function useExports(models: readonly ViewerModel[]) {
 /** Identities (name, GlobalId, anchor) of the rows on screen, resolved a batch at a time. */
 function useIdentities(entries: readonly { entry: ViewerModel; elements: IssueElement[] }[]) {
   const [identities, setIdentities] = useState<ReadonlyMap<string, IssueIdentity>>(new Map())
+  const signature = entries.map(({ entry, elements }) => `${entry.id}:${elements.map(e => e.id).join(',')}`).join('|')
+  const entriesRef = useRef(entries)
+  entriesRef.current = entries
   useEffect(() => {
+    const currentEntries = entriesRef.current
     const controller = new AbortController()
-    for (const { entry, elements } of entries) {
+    for (const { entry, elements } of currentEntries) {
       if (!elements.length) continue
       void resolveIssueIdentities(entry.model, elements, controller.signal, batch => {
         if (!controller.signal.aborted) setIdentities(current => new Map([...current, ...[...batch].map(([id, identity]) => [`${entry.id}:${id}`, identity] as const)]))
       }).then(() => { if (viewerStore.getState().lens === 'geometry') viewerStore.getState().refreshIssueMarkers() }, () => undefined)
     }
     return () => controller.abort()
-  }, [entries])
+  }, [signature])
   return identities
 }
 
@@ -173,6 +177,21 @@ export default function GeometryCheck({ onBack, onEnd }: { onBack: () => void; o
   const several = sets.length > 1
   // The summary counts what the list holds under its filter.
   const total = units.reduce((sum, { group }) => sum + group.elements.length, 0)
+  const hasStoredRecords = incomplete.some(({ model }) => (model.coverage?.storedRecords ?? 0) > 0)
+  const affectedProducts = incomplete.reduce((sum, { model }) => {
+    const p = model.coverage?.products
+    return sum + (p ? p.partial + p.failed + p.unsupported : 0)
+  }, 0)
+  const countersOnlyReasons = useMemo(() => {
+    if (hasStoredRecords) return [] as [string, number][]
+    const counts = new Map<string, number>()
+    for (const { model } of incomplete) {
+      for (const [reason, count] of model.coverage?.reasons ?? []) {
+        if (count > 0) counts.set(reason, (counts.get(reason) ?? 0) + count)
+      }
+    }
+    return [...counts.entries()].sort((a, b) => b[1] - a[1])
+  }, [hasStoredRecords, incomplete])
   const coverageNotes = incomplete.flatMap(({ model }) => notes(model.name, model.coverage!, several))
   const row = (entry: ViewerModel, element: IssueElement, nested: boolean) => {
     const result = geometryResult(entry.id, element), identity = identities.get(`${entry.id}:${element.id}`)
@@ -192,7 +211,7 @@ export default function GeometryCheck({ onBack, onEnd }: { onBack: () => void; o
       <button type="button" className="back" onClick={onBack}><ChevronLeft size={16} strokeWidth={1.5} />Checks</button>
       <span className="title">Geometry coverage</span>
       <Menu label="Geometry coverage actions" className="ib" trigger={<Ellipsis size={16} strokeWidth={1.5} />} items={[
-        { label: 'Export CSV', disabled: !incomplete.length || exports.busy, run: () => void exports.run('csv') },
+        { label: 'Export CSV', disabled: !hasStoredRecords || exports.busy, run: () => void exports.run('csv') },
         'rule',
         { label: 'End this check', run: onEnd },
       ]} />
@@ -205,10 +224,11 @@ export default function GeometryCheck({ onBack, onEnd }: { onBack: () => void; o
           : <button type="button" className="btn-q" aria-label="Dismiss export status" onClick={exports.clear}>×</button>}</div>}
       <div className="check-summary">
         <span className="sw" title={`${notShown.toLocaleString()} not shown in 3D. Best effort: not a strict validation of the model.`}>
-          <span className="vw">{total.toLocaleString()} {filter === 'check' ? 'to check' : 'shown'}</span>{notShown > 0 && <span className="data">{notShown.toLocaleString()} not in 3D</span>}
+          <span className="vw">{(hasStoredRecords ? total : affectedProducts).toLocaleString()} {hasStoredRecords ? (filter === 'check' ? 'to check' : 'shown') : 'affected'}</span>{notShown > 0 && <span className="data">{notShown.toLocaleString()} not in 3D</span>}
         </span>
         <span className="grow" />
-        <button type="button" className="btn-s sm" aria-pressed={lens} title="Colour the scene by issue: the Geometry lens"
+        <button type="button" className="btn-s sm" aria-pressed={lens} disabled={!hasStoredRecords}
+          title={hasStoredRecords ? 'Colour the scene by issue: the Geometry lens' : 'Element-level highlighting is unavailable for streamed summary-only reports'}
           onClick={() => viewerStore.getState().setLens(lens ? 'authored' : 'geometry')}>Highlight</button>
       </div>
       <div className="check-filter">
@@ -240,10 +260,18 @@ export default function GeometryCheck({ onBack, onEnd }: { onBack: () => void; o
               {expanded && group.elements.length > rows.length && <li className="rr-more"><span>{rows.length} of {group.elements.length.toLocaleString()} · group by storey or class to narrow</span></li>}
             </Fragment>
           })}
-        </ul> : <p className="results-empty">No elements match this filter.</p>}
+        </ul> : !hasStoredRecords && countersOnlyReasons.length > 0 ? <div className="issue-detail">
+          <p className="mute">Large streamed models record summary counts only (per-element issue records are omitted to keep streaming fast). Export JSON for the full report.</p>
+          <dl>
+            {countersOnlyReasons.map(([reason, count]) => <Fragment key={reason}>
+              <dt className="lbl">{reasonLabel(reason)}</dt>
+              <dd className="data">{count.toLocaleString()}</dd>
+            </Fragment>)}
+          </dl>
+        </div> : <p className="results-empty">No elements match this filter.</p>}
       </div>
       <div className="sheet-foot">
-        <ExportBcf models={incomplete} onExport={options => void exports.run('bcf', options)} />
+        <ExportBcf models={hasStoredRecords ? incomplete : []} onExport={options => void exports.run('bcf', options)} />
         <button type="button" className="btn-q" onClick={() => { for (const { model } of incomplete) downloadBlob(`${model.name}-geometry-coverage.json`, coverageDownload(model.name, model.coverage!)) }}>Export JSON</button>
         <span className="grow" />
         {units.length > PAGE && <nav className="pager" aria-label="Geometry pages">

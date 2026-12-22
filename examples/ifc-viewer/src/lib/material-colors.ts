@@ -5,6 +5,7 @@ import { CATEGORICAL_COLORS, GLAZING_COLOR, MATERIAL_COLORS } from './palettes'
 export type ViewerMaterial = {
   key: string
   name: string
+  normalizedName?: string
   ifcColor: string
   ifcOpacity: number
   diagramOpacity: number
@@ -66,6 +67,7 @@ export function viewerMaterial(
   const material = {
     key,
     name,
+    normalizedName,
     ifcColor: `#${new Color(red, green, blue).getHexString()}`,
     ifcOpacity,
     diagramOpacity: glass
@@ -80,13 +82,16 @@ export function viewerMaterial(
 export function diagramColorMap(materials: Iterable<ViewerMaterial>): Map<string, string> {
   const unique = new Map<string, ViewerMaterial>()
   for (const material of materials) unique.set(material.key, material)
-  const sorted = [...unique.values()].sort((left, right) => (
-    normalize(left.name).localeCompare(normalize(right.name)) || left.key.localeCompare(right.key)
+  const entries = [...unique.values()].map(material => ({
+    material,
+    normalizedName: material.normalizedName ?? normalize(material.name),
+  }))
+  entries.sort((left, right) => (
+    left.normalizedName.localeCompare(right.normalizedName) || left.material.key.localeCompare(right.material.key)
   ))
   const colors = new Map<string, string>()
   const usedUnknownColors = new Set<string>()
-  for (const material of sorted) {
-    const normalizedName = normalize(material.name)
+  for (const { material, normalizedName } of entries) {
     const curated = curatedColor(normalizedName)
     if (curated !== undefined) {
       colors.set(material.key, curated)

@@ -1,0 +1,687 @@
+import { Box3, Color, Matrix4, PerspectiveCamera, Plane, Ray, Raycaster, SRGBColorSpace, Vector3 } from 'three'
+import { describe, expect, it } from 'vitest'
+import type { IfcRenderData } from '@aectooling/slopifc-wasm'
+import {
+  COLOR_BATCH_MATERIAL_THRESHOLD,
+  createViewerRenderResources,
+  INSTANCE_REUSE_THRESHOLD,
+  MAX_BATCHED_VERTICES_16BIT,
+  rootTransformFromRenderData,
+} from './batched-mesh-groups'
+import { applyCameraClipping, cameraClippingBounds } from './camera-clipping'
+import { federatedModel } from './clash-viewer'
+import { viewerMaterial } from './material-colors'
+import { levelNameForExpressID } from './model-lookup'
+import { isPlanExportSupported, planScene } from './plan-export'
+import { BVH_INSTANCE_THRESHOLD, pickStaticChunksWithBvh } from './raycast-bvh'
+import { SectionOutlineController } from './section-outline-controller'
+import { StreamedRenderBuilder } from './stream-render-resources'
+import { createViewerSceneRefresh } from './viewer-scene-refresh'
+import type { LoadedIfc, ViewerInstance, ViewerModel } from '../types'
+
+function makeBoxRenderData(options: {
+  origin: [number, number, number]
+  items: { expressID: bigint; tx: number; ty: number; tz: number; rgba: [number, number, number, number]; materialName?: string; vertexCount?: number }[]
+}): IfcRenderData {
+  const { origin, items } = options
+  const positions: number[] = []
+  const indices: number[] = []
+  const vertexOffsets: number[] = []
+  const vertexCounts: number[] = []
+  const vertexChunkIndices: number[] = []
+  const indexOffsets: number[] = []
+  const indexCounts: number[] = []
+  const indexChunkIndices: number[] = []
+  const representationItemIDs: bigint[] = []
+  const bounds: number[] = []
+
+  const instGeom: number[] = []
+  const instMat: number[] = []
+  const instEnt: number[] = []
+  const instMatrices: number[] = []
+  const instFlags: number[] = []
+
+  const batchGeom: number[] = []
+  const batchMat: number[] = []
+  const batchOff: number[] = []
+  const batchCnt: number[] = []
+  const batchFlags: number[] = []
+
+  const matRgba: number[] = []
+  const matNames: (string | undefined)[] = []
+  const expressIDs: bigint[] = []
+  const typeIDs: number[] = []
+
+  let vCursor = 0
+  let iCursor = 0
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i]!
+    const vc = item.vertexCount ?? 3
+    vertexOffsets.push(vCursor)
+    vertexCounts.push(vc)
+    vertexChunkIndices.push(0)
+    indexOffsets.push(iCursor)
+    indexCounts.push(3)
+    indexChunkIndices.push(0)
+    representationItemIDs.push(item.expressID + 1000n)
+    bounds.push(0, 0, 0, 1, 1, 1)
+
+    for (let v = 0; v < vc; v++) {
+      positions.push(v === 1 ? 1 : 0, v === 2 ? 1 : 0, 0)
+    }
+    indices.push(vCursor, vCursor + 1, vCursor + 2)
+    vCursor += vc
+    iCursor += 3
+
+    matRgba.push(...item.rgba)
+    matNames.push(item.materialName)
+    expressIDs.push(item.expressID)
+    typeIDs.push(1)
+
+    instGeom.push(i)
+    instMat.push(i)
+    instEnt.push(i)
+    instFlags.push(0)
+    instMatrices.push(
+      1, 0, 0, 0,
+      0, 1, 0, 0,
+      0, 0, 1, 0,
+      item.tx, item.ty, item.tz, 1,
+    )
+
+    batchGeom.push(i)
+    batchMat.push(i)
+    batchOff.push(i)
+    batchCnt.push(1)
+    batchFlags.push(0)
+  }
+
+  const encoder = new TextEncoder()
+  const nameOffsets = new Uint32Array(matNames.length + 1)
+  const encoded = matNames.map((n, idx) => {
+    const b = encoder.encode(n ?? '')
+    nameOffsets[idx + 1] = nameOffsets[idx]! + b.length
+    return b
+  })
+  const nameData = new Uint8Array(nameOffsets[nameOffsets.length - 1] ?? 0)
+  encoded.forEach((b, idx) => nameData.set(b, nameOffsets[idx]!))
+
+  return {
+    vertexStride: 3,
+    vertexChunks: [Float32Array.from(positions)],
+    indexChunks: [Uint32Array.from(indices)],
+    modelOrigin: Float64Array.from(origin),
+    worldFromModel: Float64Array.from([
+      1, 0, 0, 0,
+      0, 1, 0, 0,
+      0, 0, 1, 0,
+      origin[0], origin[1], origin[2], 1,
+    ]),
+    modelBounds: Float32Array.from([0, 0, 0, 10, 10, 10]),
+    geometries: {
+      count: items.length,
+      vertexOffsets: Uint32Array.from(vertexOffsets),
+      vertexCounts: Uint32Array.from(vertexCounts),
+      vertexChunkIndices: Uint32Array.from(vertexChunkIndices),
+      indexOffsets: Uint32Array.from(indexOffsets),
+      indexCounts: Uint32Array.from(indexCounts),
+      indexChunkIndices: Uint32Array.from(indexChunkIndices),
+      representationItemIDs: BigUint64Array.from(representationItemIDs),
+      bounds: Float32Array.from(bounds),
+    },
+    instances: {
+      count: items.length,
+      geometryIndices: Uint32Array.from(instGeom),
+      materialIndices: Uint32Array.from(instMat),
+      entityIndices: Uint32Array.from(instEnt),
+      matrices: Float32Array.from(instMatrices),
+      flags: Uint8Array.from(instFlags),
+    },
+    batches: {
+      count: items.length,
+      geometryIndices: Uint32Array.from(batchGeom),
+      materialIndices: Uint32Array.from(batchMat),
+      instanceOffsets: Uint32Array.from(batchOff),
+      instanceCounts: Uint32Array.from(batchCnt),
+      flags: Uint8Array.from(batchFlags),
+    },
+    materials: {
+      count: matNames.length,
+      rgba: Float32Array.from(matRgba),
+      nameData,
+      nameOffsets,
+      name: (i: number) => matNames[i],
+    },
+    entities: {
+      expressIDs: BigUint64Array.from(expressIDs),
+      typeIDs: Uint16Array.from(typeIDs),
+    },
+  }
+}
+
+describe('StreamedRenderBuilder and color-batched Uint16 BatchedMesh', () => {
+  it('rebases distinct batch origins, deduplicates materials, releases raw chunks, and supports overlay extraction and appearance updates', () => {
+    const batchA = makeBoxRenderData({
+      origin: [100, 200, 0],
+      items: [
+        { expressID: 10n, tx: 1, ty: 2, tz: 3, rgba: [0.8, 0.2, 0.1, 1], materialName: 'Brick' },
+        { expressID: 11n, tx: 4, ty: 5, tz: 6, rgba: [0.1, 0.4, 0.9, 0.5], materialName: 'Glass' },
+      ],
+    })
+    const batchB = makeBoxRenderData({
+      origin: [150, 250, 10],
+      items: [
+        // Same material as Brick in batchA; different origin (+50, +50, +10)
+        { expressID: 20n, tx: 2, ty: 3, tz: 4, rgba: [0.8, 0.2, 0.1, 1], materialName: 'Brick' },
+      ],
+    })
+
+    const builder = new StreamedRenderBuilder()
+    builder.addBatch(batchA)
+    builder.addBatch(batchB)
+    const renderData = builder.buildRenderData()
+    const root = rootTransformFromRenderData(renderData)
+    const resources = builder.finish(renderData, root)
+
+    try {
+      // Raw chunks released; only lightweight metadata tables remain.
+      expect(renderData.vertexChunks).toHaveLength(0)
+      expect(renderData.indexChunks).toHaveLength(0)
+      expect(renderData.materials.count).toBe(2)
+      expect(renderData.instances.count).toBe(3)
+
+      // Batch B instance matrix translation is rebased to Batch A's origin (+50, +50, +10).
+      expect(renderData.instances.matrices[2 * 16 + 12]).toBeCloseTo(52)
+      expect(renderData.instances.matrices[2 * 16 + 13]).toBeCloseTo(53)
+      expect(renderData.instances.matrices[2 * 16 + 14]).toBeCloseTo(14)
+
+      // Overlay geometry still extracts cleanly straight from BatchedMesh!
+      const overlay = resources.createOverlayGeometry(2)
+      expect(overlay).toBeDefined()
+      expect(overlay!.getAttribute('position').count).toBe(3)
+      expect(overlay!.getIndex()!.count).toBe(3)
+      overlay!.dispose()
+
+      // Picking, visibility, diagram colors, and selection work on single-draw static chunks
+      // sharing one global StaticSlotAtlas & one shared static material.
+      const opaqueGroup = resources.groups.find(g => g.kind === 'static' && g.colorBatched)
+      expect(opaqueGroup).toBeDefined()
+      const expectedBrick = new Color().setRGB(0.8, 0.2, 0.1, SRGBColorSpace)
+      if (opaqueGroup?.kind === 'static') {
+        expect(opaqueGroup.mesh.geometry.index?.array).toBeInstanceOf(Uint16Array)
+        expect(opaqueGroup.mesh.geometry.getAttribute('aSlot')).toBeDefined()
+        const o = opaqueGroup.slotBase * 4
+        expect(opaqueGroup.slotAtlas.data[o]).toBeCloseTo(expectedBrick.r)
+        expect(opaqueGroup.slotAtlas.data[o + 1]).toBeCloseTo(expectedBrick.g)
+        expect(opaqueGroup.slotAtlas.data[o + 2]).toBeCloseTo(expectedBrick.b)
+        expect(opaqueGroup.slotAtlas.data[o + 3]).toBe(1)
+
+        // Incremental selection marks green channel negative; clearing restores authored RGB.
+        resources.setAppearance(new Map(), new Set(), new Set(), false, new Set([10]))
+        expect(opaqueGroup.slotAtlas.data[o + 1]).toBe(-1)
+
+        // Changing Material lens diagram colors WHILE an element is selected must repaint
+        // unselected slots instead of hitting the selection-only fast path (Opus H1 / Astra M2).
+        const brickInfo = viewerMaterial(renderData, 0)
+        const diagramHex = '#11aa44'
+        const expectedDiagram = new Color(diagramHex)
+        resources.setMaterialDiagramColors(new Map([[brickInfo.key, diagramHex]]))
+        // Selected slot #10 keeps green=-1 but gets updated diagram R/B; slot #20 gets diagram RGB.
+        expect(opaqueGroup.slotAtlas.data[o]).toBeCloseTo(expectedDiagram.r)
+        expect(opaqueGroup.slotAtlas.data[o + 1]).toBe(-1)
+        expect(opaqueGroup.slotAtlas.data[o + 2]).toBeCloseTo(expectedDiagram.b)
+        const o2 = (opaqueGroup.slotBase + 1) * 4
+        expect(opaqueGroup.slotAtlas.data[o2]).toBeCloseTo(expectedDiagram.r)
+        expect(opaqueGroup.slotAtlas.data[o2 + 1]).toBeCloseTo(expectedDiagram.g)
+        expect(opaqueGroup.slotAtlas.data[o2 + 2]).toBeCloseTo(expectedDiagram.b)
+
+        // Restore original colors & clear selection.
+        resources.setMaterialDiagramColors(null)
+        resources.setAppearance(new Map(), new Set(), new Set(), false, new Set())
+        expect(opaqueGroup.slotAtlas.data[o]).toBeCloseTo(expectedBrick.r)
+        expect(opaqueGroup.slotAtlas.data[o + 1]).toBeCloseTo(expectedBrick.g)
+        expect(opaqueGroup.slotAtlas.data[o + 2]).toBeCloseTo(expectedBrick.b)
+
+        // Ghosting creates a zero-copy ghostMesh sharing geometry, hides opaque mesh when all
+        // slots are ghosted, and keeps slots pickable via raycast (Opus H3/M1/M3, Astra M1/H5).
+        // Static chunks also get an atlas-aware customDepthMaterial + onBeforeShadow flush (Opus S1/R3, Astra N6),
+        // and ONLY the ghost veil material (never the opaque static material) is tagged isStaticGhost (Opus R1/Astra N3).
+        expect(opaqueGroup.material.userData.isStaticGhost).toBeUndefined()
+        expect(opaqueGroup.mesh.customDepthMaterial).toBeDefined()
+        expect(typeof opaqueGroup.mesh.onBeforeShadow).toBe('function')
+        const mutableGhosted = new Set([10, 20])
+        resources.setAppearance(new Map(), new Set(), mutableGhosted, false, new Set())
+        expect(opaqueGroup.mesh.visible).toBe(false)
+        expect(opaqueGroup.ghostMesh).toBeDefined()
+        expect(opaqueGroup.ghostMesh?.visible).toBe(true)
+        expect((opaqueGroup.ghostMesh?.material as { userData?: Record<string, unknown> })?.userData?.isStaticGhost).toBe(true)
+        expect(opaqueGroup.ghostMesh?.geometry).toBe(opaqueGroup.mesh.geometry)
+        expect(resources.hasStaticGhostSupport(0)).toBe(true)
+        // Mutating the caller's Set in place (clear or replace) must still repaint (Astra M2).
+        mutableGhosted.clear()
+        resources.setAppearance(new Map(), new Set(), mutableGhosted, false, new Set())
+        expect(opaqueGroup.mesh.visible).toBe(true)
+        expect(opaqueGroup.ghostMesh?.visible).toBe(false)
+        expect(opaqueGroup.slotAtlas.data[o]).toBeCloseTo(expectedBrick.r)
+        mutableGhosted.add(10)
+        resources.setAppearance(new Map(), new Set(), mutableGhosted, false, new Set())
+        expect(opaqueGroup.slotAtlas.data[o]).toBe(-1)
+        mutableGhosted.delete(10)
+        mutableGhosted.add(20)
+        resources.setAppearance(new Map(), new Set(), mutableGhosted, false, new Set())
+        expect(opaqueGroup.slotAtlas.data[o]).toBeCloseTo(expectedBrick.r)
+        expect(opaqueGroup.slotAtlas.data[o2]).toBe(-1)
+        // Same-size mutation on a >2,048-entry Set must also trigger repaint (Astra M2).
+        const largeGhosted = new Set<number>([10])
+        for (let k = 0; k < 2048; k++) largeGhosted.add(50000 + k)
+        resources.setAppearance(new Map(), new Set(), largeGhosted, false, new Set())
+        expect(opaqueGroup.slotAtlas.data[o]).toBe(-1)
+        expect(opaqueGroup.slotAtlas.data[o2]).toBeCloseTo(expectedBrick.r)
+        largeGhosted.delete(10)
+        largeGhosted.add(20)
+        resources.setAppearance(new Map(), new Set(), largeGhosted, false, new Set())
+        expect(opaqueGroup.slotAtlas.data[o]).toBeCloseTo(expectedBrick.r)
+        expect(opaqueGroup.slotAtlas.data[o2]).toBe(-1)
+        // Entering/exiting an active empty compare Map must not be conflated with undefined (Astra M2).
+        resources.setMaterialDiagramColors(new Map([[brickInfo.key, diagramHex]]))
+        expect(opaqueGroup.slotAtlas.data[o]).toBeCloseTo(expectedDiagram.r)
+        resources.setAppearance(new Map(), new Set(), new Set(), false, new Set(), new Map())
+        expect(opaqueGroup.slotAtlas.data[o]).toBeCloseTo(expectedBrick.r)
+        resources.setAppearance(new Map(), new Set(), new Set(), false, new Set(), undefined)
+        expect(opaqueGroup.slotAtlas.data[o]).toBeCloseTo(expectedDiagram.r)
+        resources.setMaterialDiagramColors(null)
+        resources.setAppearance(new Map(), new Set(), new Set(), false, new Set())
+        expect(opaqueGroup.mesh.visible).toBe(true)
+        expect(opaqueGroup.ghostMesh?.visible).toBe(false)
+      }
+
+      // Visibility toggling updates slot alpha + mesh.visible cleanly without mutating index buffers.
+      expect(resources.setVisibleExpressIDs(new Set([10, 20]), false)).toBe(1)
+      if (opaqueGroup?.kind === 'static') {
+        expect(resources.setVisibleExpressIDs(new Set(), false)).toBe(2)
+        expect(opaqueGroup.mesh.visible).toBe(false)
+        expect(opaqueGroup.slotAtlas.data[opaqueGroup.slotBase * 4 + 3]).toBe(0)
+        expect(resources.setVisibleExpressIDs(new Set([10, 20]), false)).toBe(2)
+        expect(opaqueGroup.mesh.visible).toBe(true)
+        expect(opaqueGroup.slotAtlas.data[opaqueGroup.slotBase * 4 + 3]).toBe(1)
+      }
+    } finally {
+      resources.dispose()
+      expect(resources.groups).toHaveLength(0)
+      expect(resources.worldMatrices.length).toBe(0)
+    }
+  })
+
+  it('splits streamed batches past 65,535 vertices into Uint16 static chunks sharing one material and atlas', () => {
+    const batch = makeBoxRenderData({
+      origin: [0, 0, 0],
+      items: [
+        { expressID: 1n, tx: 0, ty: 0, tz: 0, rgba: [0.5, 0.5, 0.5, 1], vertexCount: 40_000 },
+        { expressID: 2n, tx: 5, ty: 0, tz: 0, rgba: [0.6, 0.4, 0.3, 1], vertexCount: 40_000 },
+      ],
+    })
+    const builder = new StreamedRenderBuilder()
+    builder.addBatch(batch)
+    const renderData = builder.buildRenderData()
+    const resources = builder.finish(renderData, new Matrix4())
+    try {
+      expect(MAX_BATCHED_VERTICES_16BIT).toBe(65_535)
+      expect(resources.groups).toHaveLength(2)
+      const [first, second] = resources.groups
+      expect(first?.kind).toBe('static')
+      expect(second?.kind).toBe('static')
+      if (first?.kind === 'static' && second?.kind === 'static') {
+        expect(first.mesh.geometry.index?.array).toBeInstanceOf(Uint16Array)
+        expect(second.mesh.geometry.index?.array).toBeInstanceOf(Uint16Array)
+        // Both chunks share the exact same MeshStandardMaterial and StaticSlotAtlas.
+        expect(first.material).toBe(second.material)
+        expect(first.slotAtlas).toBe(second.slotAtlas)
+        expect(first.slotBase).toBe(0)
+        expect(second.slotBase).toBe(1)
+      }
+    } finally {
+      resources.dispose()
+    }
+  })
+
+  it('collapses many opaque materials into shared color-batched BatchedMesh in monolithic ViewerRenderResources', () => {
+    const items = Array.from({ length: COLOR_BATCH_MATERIAL_THRESHOLD + 8 }, (_, idx) => ({
+      expressID: BigInt(idx + 1),
+      tx: idx * 2,
+      ty: 0,
+      tz: 0,
+      rgba: [(idx % 10) / 10, 0.5, 0.5, 1] as [number, number, number, number],
+      materialName: `Mat_${idx}`,
+    }))
+    const data = makeBoxRenderData({ origin: [0, 0, 0], items })
+    const resources = createViewerRenderResources(data)
+    try {
+      // Instead of 40 separate BatchedMeshes/InstancedMeshes, collapsed into 1 color-batched BatchedMesh.
+      expect(resources.groups).toHaveLength(1)
+      const group = resources.groups[0]!
+      expect(group.kind).toBe('batched')
+      if (group.kind === 'batched') {
+        expect(group.colorBatched).toBe(true)
+        expect(group.sourceInstanceIndices).toHaveLength(items.length)
+      }
+    } finally {
+      resources.dispose()
+    }
+  })
+
+  it('supports live progressive attachToNewResources, appendStreamedBatch, and finalizeStream', () => {
+    const batchA = makeBoxRenderData({
+      origin: [100, 200, 0],
+      items: [
+        { expressID: 10n, tx: 1, ty: 2, tz: 3, rgba: [0.8, 0.2, 0.1, 1], materialName: 'Brick' },
+      ],
+    })
+    const batchB = makeBoxRenderData({
+      origin: [500, 600, 10],
+      items: [
+        { expressID: 20n, tx: 2, ty: 3, tz: 4, rgba: [0.1, 0.5, 0.9, 0.5], materialName: 'Glass' },
+      ],
+    })
+
+    const builder = new StreamedRenderBuilder()
+    builder.addBatch(batchA)
+    const root = rootTransformFromRenderData(builder.liveRenderDataView())
+    const resources = builder.attachToNewResources(root)
+    let notifications = 0
+    const unsub = resources.subscribeStream(() => { notifications++ })
+    try {
+      // Enable clipping before batch 2 arrives; batch 2's new material must inherit it.
+      const plane = new Plane(new Vector3(0, -1, 0), 50)
+      resources.setClipping(true, [plane])
+      expect(resources.groups).toHaveLength(1)
+
+      const delta = builder.addBatch(batchB)
+      resources.appendStreamedBatch(delta, builder.liveRenderDataView())
+      expect(notifications).toBe(1)
+      expect(resources.groups).toHaveLength(2)
+      expect(resources.worldMatrices.length).toBe(2 * 16)
+      // Batch 2's mesh has its RTC matrixWorld updated immediately and inherits clipping.
+      const secondGroup = resources.groups[1]!
+      expect(secondGroup.material.clippingPlanes).toEqual([plane])
+      expect(secondGroup.mesh.matrixWorld.elements[12]).not.toBe(0)
+
+      const finalData = builder.buildRenderData()
+      resources.finalizeStream(finalData)
+      expect(notifications).toBe(2)
+      expect(resources.shadowsEnabled).toBe(true)
+    } finally {
+      unsub()
+      builder.dispose()
+      resources.dispose()
+    }
+  })
+
+  it('bounds perspective near/far depth ratio on city-scale scenes', () => {
+    const camera = new PerspectiveCamera(42, 16 / 9, 0.1, 1000)
+    // Camera hovering 200 m above a 15 km x 24 km city center (inside bounding box).
+    camera.position.set(0, 200, 0)
+    camera.lookAt(0, 0, -500)
+    camera.updateMatrixWorld(true)
+    const cityBounds = cameraClippingBounds(new Box3(new Vector3(-7500, 0, -12000), new Vector3(7500, 500, 12000)))
+    applyCameraClipping(camera, cityBounds)
+    expect(camera.far).toBeGreaterThan(10_000)
+    // Depth ratio must stay <= 10,000 so 24-bit/32-bit depth buffers never z-fight at street level.
+    expect(camera.far / camera.near).toBeLessThanOrEqual(10_000.01)
+    expect(camera.near).toBeGreaterThanOrEqual(1)
+  })
+
+  it('preserves InstancedMesh for heavily reused opaque batches in StreamedRenderBuilder (Astra H6)', () => {
+    const count = INSTANCE_REUSE_THRESHOLD
+    const matrices = new Float32Array(count * 16)
+    const entIndices = new Uint32Array(count)
+    const expressIDs = new BigUint64Array(count)
+    const typeIDs = new Uint16Array(count)
+    for (let i = 0; i < count; i++) {
+      matrices.set([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, i * 2, 0, 0, 1], i * 16)
+      entIndices[i] = i
+      expressIDs[i] = BigInt(100 + i)
+      typeIDs[i] = 1
+    }
+    const batch: IfcRenderData = {
+      vertexStride: 3,
+      vertexChunks: [Float32Array.from([0, 0, 0, 1, 0, 0, 0, 1, 0])],
+      indexChunks: [Uint32Array.from([0, 1, 2])],
+      modelOrigin: Float64Array.from([0, 0, 0]),
+      worldFromModel: Float64Array.from([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]),
+      modelBounds: Float32Array.from([0, 0, 0, 40, 2, 2]),
+      geometries: {
+        count: 1,
+        vertexOffsets: Uint32Array.from([0]),
+        vertexCounts: Uint32Array.from([3]),
+        vertexChunkIndices: Uint32Array.from([0]),
+        indexOffsets: Uint32Array.from([0]),
+        indexCounts: Uint32Array.from([3]),
+        indexChunkIndices: Uint32Array.from([0]),
+        representationItemIDs: BigUint64Array.from([500n]),
+        bounds: Float32Array.from([0, 0, 0, 1, 1, 1]),
+      },
+      instances: {
+        count,
+        geometryIndices: new Uint32Array(count),
+        materialIndices: new Uint32Array(count),
+        entityIndices: entIndices,
+        matrices,
+        flags: new Uint8Array(count),
+      },
+      batches: {
+        count: 1,
+        geometryIndices: Uint32Array.from([0]),
+        materialIndices: Uint32Array.from([0]),
+        instanceOffsets: Uint32Array.from([0]),
+        instanceCounts: Uint32Array.from([count]),
+        flags: Uint8Array.from([0]),
+      },
+      materials: {
+        count: 1,
+        rgba: Float32Array.from([0.7, 0.7, 0.7, 1]),
+        nameData: new Uint8Array(0),
+        nameOffsets: Uint32Array.from([0, 0]),
+        name: () => 'Concrete',
+      },
+      entities: { expressIDs, typeIDs },
+    }
+    const builder = new StreamedRenderBuilder()
+    builder.addBatch(batch)
+    const renderData = builder.buildRenderData()
+    const resources = builder.finish(renderData, new Matrix4())
+    try {
+      expect(resources.groups).toHaveLength(1)
+      const group = resources.groups[0]!
+      expect(group.kind).toBe('instanced')
+      if (group.kind === 'instanced') {
+        // N4: finite drawRange.count so compare-ghost triangle counting works.
+        expect(group.mesh.geometry.drawRange.count).toBe(3)
+        // N1: isolate -> vertical offset -> restore must refresh boundingSphere so restored distant instances stay pickable.
+        resources.setVisibleExpressIDs(new Set([100]), false)
+        resources.setVerticalOffsets(new Map([[100, 5]]))
+        resources.setVisibleExpressIDs(new Set(Array.from({ length: count }, (_, i) => 100 + i)), true)
+        const raycaster = new Raycaster(new Vector3((count - 1) * 2 + 0.2, 0.2, 5), new Vector3(0, 0, -1))
+        const hits = raycaster.intersectObject(group.mesh, false)
+        expect(hits.length).toBeGreaterThan(0)
+        expect(resources.getExpressIDForIntersection(hits[0]!)).toBe(100 + count - 1)
+      }
+    } finally {
+      resources.dispose()
+    }
+  })
+
+  it('buckets rotated placements using transformed AABB center and picks ghosted/large-ID slots in BVH and Three.js', () => {
+    const largeId = 3_000_000_005 // > 2^31 - 1 (would overflow Int32Array)
+    const items = Array.from({ length: BVH_INSTANCE_THRESHOLD }, (_, i) => ({
+      expressID: BigInt(i === 0 ? largeId : 1000 + i),
+      tx: i === 0 ? 10 : 500 + (i % 50) * 5,
+      ty: 0,
+      tz: 0,
+      rgba: [0.5, 0.5, 0.5, 1] as [number, number, number, number],
+      materialName: 'Concrete',
+    }))
+    const batch = makeBoxRenderData({ origin: [0, 0, 0], items })
+    // Rotate item 1 (at tx=505) by 180 deg around Z with bounds [0..1000], shifting its transformed center negative.
+    batch.geometries.bounds![1 * 6 + 3] = 1000
+    batch.instances.matrices[1 * 16 + 0] = -1
+    batch.instances.matrices[1 * 16 + 5] = -1
+
+    const builder = new StreamedRenderBuilder()
+    builder.addBatch(batch)
+    const renderData = builder.buildRenderData()
+    const resources = builder.finish(renderData, new Matrix4())
+    try {
+      // Rotated item 1's center is at x = 505 - 500 = 5 (tileX = 0), NOT x = 505 + 500 = 1005 (tileX = 1).
+      const staticGroups = resources.groups.filter((g) => g.kind === 'static')
+      expect(staticGroups.every((g) => (g.batchOffset?.[0] ?? 0) === 0)).toBe(true)
+
+      const instances: ViewerInstance[] = items.map((item, i) => ({
+        key: `${item.expressID}-${i}`,
+        expressID: Number(item.expressID),
+        entityIndex: i,
+        category: 'IFCWALL',
+        levelExpressID: null,
+        geometryIndex: i,
+        instanceIndex: i,
+        minX: item.tx,
+        maxX: item.tx + 1,
+        minElevation: item.ty,
+        maxElevation: item.ty + 1,
+        minZ: item.tz - 0.1,
+        maxZ: item.tz + 0.1,
+        opacity: 1,
+      }))
+      const fakeModel = { streaming: false, renderResources: resources, instances } as unknown as LoadedIfc
+
+      // Ray hitting item 0 (expressID > 2^31) at z=0 from z=5 (distance = 5).
+      const ray = new Ray(new Vector3(10.2, 0.2, 5), new Vector3(0, 0, -1))
+      const solidHit = pickStaticChunksWithBvh(fakeModel, ray, false, [], false, 0.1, 100)
+      expect(solidHit?.solid?.expressID).toBe(largeId)
+
+      // Camera near/far bounds reject hits outside [near, far].
+      const clippedNear = pickStaticChunksWithBvh(fakeModel, ray, false, [], false, 10, 100)
+      expect(clippedNear?.solid).toBeNull()
+      const clippedFar = pickStaticChunksWithBvh(fakeModel, ray, false, [], false, 0.1, 2)
+      expect(clippedFar?.solid).toBeNull()
+
+      // Ghosting item 0 keeps it pickable as a veiled hit in BVH AND via Three.js Raycaster + getExpressIDForIntersection.
+      resources.setAppearance(new Map(), new Set(), new Set([largeId]), false, new Set())
+      const ghostHit = pickStaticChunksWithBvh(fakeModel, ray, false, [], false, 0.1, 100)
+      expect(ghostHit?.solid).toBeNull()
+      expect(ghostHit?.veiled?.expressID).toBe(largeId)
+      expect(ghostHit?.veiled?.seeThrough).toBe(true)
+
+      const raycaster = new Raycaster(ray.origin.clone(), ray.direction.clone(), 0.1, 100)
+      const meshHits = raycaster.intersectObjects(staticGroups.map(g => g.mesh), false)
+      expect(meshHits.length).toBeGreaterThan(0)
+      expect(resources.getExpressIDForIntersection(meshHits[0]!)).toBe(largeId)
+
+      // Hiding item 0 suppresses hits from BOTH BVH and Three.js Raycaster.
+      const allExceptFirst = new Set(instances.slice(1).map(i => i.expressID))
+      resources.setVisibleExpressIDs(allExceptFirst, false)
+      expect(pickStaticChunksWithBvh(fakeModel, ray, false, [], false, 0.1, 100)?.veiled).toBeNull()
+      const hiddenMeshHits = raycaster.intersectObjects(staticGroups.map(g => g.mesh), false)
+      expect(hiddenMeshHits.some(h => resources.getExpressIDForIntersection(h) === largeId)).toBe(false)
+    } finally {
+      resources.dispose()
+    }
+  })
+
+  it('guards chunk-less streamed renderData in scene refresh, plan export, clash viewer, section outlines, and updates renamed storey lookup', () => {
+    const batch = makeBoxRenderData({
+      origin: [0, 0, 0],
+      items: [{ expressID: 10n, tx: 0, ty: 0, tz: 0, rgba: [0.5, 0.5, 0.5, 1], materialName: 'Brick' }],
+    })
+    const builder = new StreamedRenderBuilder()
+    builder.addBatch(batch)
+    const renderData = builder.buildRenderData()
+    const resources = builder.finish(renderData, new Matrix4())
+    const sections = new SectionOutlineController(renderData, new Matrix4())
+    try {
+      const level = { expressID: 42, name: 'Level 1', elevation: 0 }
+      const model = {
+        name: 'MegaCity.ifc',
+        sceneRenderData: renderData,
+        renderResources: resources,
+        sectionOutlines: sections,
+        snapshot: { renderData: undefined, levels: [], grids: [], typeNames: new Map() },
+        instances: [],
+        levels: [level],
+        grids: [],
+        datumRevision: 0,
+      } as unknown as LoadedIfc
+      const entry = {
+        id: 'm1',
+        model,
+        visible: true,
+        hidden: new Set<number>(),
+        isolated: null,
+        sceneVersion: 0,
+      } as unknown as ViewerModel
+
+      // C1/H1: scene refresh refuses chunk-less streamed models.
+      expect(createViewerSceneRefresh(model, () => true, () => {})).toBeUndefined()
+      // H2: plan export helper reports unsupported and planScene/federatedModel throw clear errors.
+      expect(isPlanExportSupported(model)).toBe(false)
+      expect(() => planScene(entry, 'building', false, null)).toThrow(/large streamed models/i)
+      expect(() => federatedModel(entry, 0, 'digest')).toThrow(/large streamed model/i)
+      // M7/M4: section outline controller emits an explicit error status instead of silent ready/[].
+      let outlineStatus: string | undefined
+      sections.subscribe((res) => { outlineStatus = res.status })
+      sections.request([new Plane(new Vector3(0, -1, 0), 1)], new Set([10]))
+      expect(outlineStatus).toBe('error')
+
+      // M6: storey rename updates levelNameForExpressID immediately.
+      expect(levelNameForExpressID(model, 42)).toBe('Level 1')
+      level.name = 'Ground Floor'
+      model.datumRevision = 1
+      expect(levelNameForExpressID(model, 42)).toBe('Ground Floor')
+    } finally {
+      sections.dispose()
+      resources.dispose()
+    }
+  })
+
+  it('restores deferred hidden groups when setVisibleExpressIDs is called with allVisible=true (Opus R2/Astra N2)', () => {
+    const primary = makeBoxRenderData({
+      origin: [0, 0, 0],
+      items: [{ expressID: 10n, tx: 0, ty: 0, tz: 0, rgba: [0.5, 0.5, 0.5, 1], materialName: 'Wall' }],
+    })
+    const deferred = makeBoxRenderData({
+      origin: [0, 0, 0],
+      items: [{ expressID: 20n, tx: 10, ty: 0, tz: 0, rgba: [0.4, 0.6, 0.8, 1], materialName: 'Zone' }],
+    })
+    const builder = new StreamedRenderBuilder()
+    builder.addBatch(primary)
+    const root = rootTransformFromRenderData(builder.liveRenderDataView())
+    const resources = builder.attachToNewResources(root)
+    try {
+      const deltas = [builder.addBatch(deferred)]
+      const tail = builder.flushPendingTiles()
+      if (tail !== null) deltas.push(tail)
+      // Simulate deferred analytical/void batch appended pre-hidden.
+      for (const delta of deltas) {
+        for (const group of delta.groups) {
+          if (group.kind === 'static') {
+            group.visibility.fill(0)
+            group.visibleCount = 0
+            group.mesh.visible = false
+            for (let s = 0; s < group.sourceInstanceIndices.length; s++) {
+              group.slotAtlas.writeSlot(group.slotBase + s, 0, 0, 0, 0)
+            }
+          }
+        }
+        resources.appendStreamedBatch(delta, builder.liveRenderDataView())
+      }
+      const deferredGroup = deltas.flatMap((d) => d.groups).find((g) => g.kind === 'static')
+      expect(deferredGroup).toBeDefined()
+      expect(deferredGroup?.mesh.visible).toBe(false)
+      // Even when every product is eligible (allVisible = true), the deferred group must unhide!
+      expect(resources.setVisibleExpressIDs(new Set([10, 20]), true)).toBeGreaterThan(0)
+      expect(deferredGroup?.mesh.visible).toBe(true)
+    } finally {
+      builder.dispose()
+      resources.dispose()
+    }
+  })
+})

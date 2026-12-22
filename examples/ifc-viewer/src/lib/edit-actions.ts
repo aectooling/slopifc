@@ -16,20 +16,44 @@ import { modalDialogOpen } from './modal'
 // action can tell the same selection from one that came back (A, then B, then
 // A again). A store update that leaves the contents alone (removing another,
 // unselected model, say) does not move it.
-const selectionRefs = (state: ViewerStore) => [state.primarySelection, ...state.models.map(entry => entry.selected)]
-function selectionContents(state: ViewerStore) {
-  const primary = state.primarySelection
-  const sets = state.models.filter(entry => entry.selected.size > 0).map(entry => `${entry.id}:${[...entry.selected].sort((a, b) => a - b).join(',')}`)
-  return [primary ? `${primary.modelId}#${primary.expressID}` : '', ...sets].join('|')
+type SelectionSnapshot = {
+  primaryModelId: string | null
+  primaryExpressID: number | null
+  entries: { id: string; selected: ReadonlySet<number> }[]
 }
+function snapshotSelection(state: ViewerStore): SelectionSnapshot {
+  const entries: { id: string; selected: ReadonlySet<number> }[] = []
+  for (const entry of state.models) {
+    if (entry.selected.size > 0) entries.push({ id: entry.id, selected: entry.selected })
+  }
+  return {
+    primaryModelId: state.primarySelection?.modelId ?? null,
+    primaryExpressID: state.primarySelection?.expressID ?? null,
+    entries,
+  }
+}
+function sameSelectionSnapshot(a: SelectionSnapshot, b: SelectionSnapshot): boolean {
+  if (a.primaryModelId !== b.primaryModelId || a.primaryExpressID !== b.primaryExpressID) return false
+  if (a.entries.length !== b.entries.length) return false
+  for (let i = 0; i < a.entries.length; i++) {
+    const left = a.entries[i]!, right = b.entries[i]!
+    if (left.id !== right.id) return false
+    if (left.selected === right.selected) continue
+    if (left.selected.size !== right.selected.size) return false
+    for (const id of left.selected) if (!right.selected.has(id)) return false
+  }
+  return true
+}
+const selectionRefs = (state: ViewerStore) => [state.primarySelection, ...state.models.map(entry => entry.selected)]
 let selectionEpoch = 0
-let lastRefs: unknown[] = selectionRefs(viewerStore.getState()), lastContents = selectionContents(viewerStore.getState())
+let lastRefs: unknown[] = selectionRefs(viewerStore.getState())
+let lastSnapshot = snapshotSelection(viewerStore.getState())
 viewerStore.subscribe(state => {
   const refs = selectionRefs(state)
   if (refs.length === lastRefs.length && refs.every((value, index) => value === lastRefs[index])) return
   lastRefs = refs
-  const contents = selectionContents(state)
-  if (contents !== lastContents) { lastContents = contents; selectionEpoch++ }
+  const next = snapshotSelection(state)
+  if (!sameSelectionSnapshot(lastSnapshot, next)) { lastSnapshot = next; selectionEpoch++ }
 })
 
 /** Wraps `then` to run only if the selection has not changed since this call. */

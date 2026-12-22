@@ -766,7 +766,7 @@ pub const IfcFile = struct {
             try self.args_offsets.ensureTotalCapacity(self.allocator, semantic_count + 1);
         }
         try self.by_type.ensureTotalCapacity(self.allocator, 256);
-        try self.args_data.ensureTotalCapacity(self.arena.allocator(), @max(semantic_count * 8, 1024));
+        try self.args_data.ensureTotalCapacity(self.arena.allocator(), @max(semantic_count * 5, 1024));
         try self.nested_args_data.ensureTotalCapacity(self.arena.allocator(), 64);
 
         var type_rows = TypeRowCache.init(self);
@@ -834,16 +834,6 @@ pub const IfcFile = struct {
                         try s.file.by_id.put(s.file.allocator, id, idx);
                     }
                     try s.type_rows.append(s.file, type_id, idx);
-
-                    const my_args = s.file.args_data.items[args_start..s.file.args_data.items.len];
-                    if (my_args.len > 0) {
-                        if (my_args[0].value == .string) {
-                            const guid = my_args[0].value.string;
-                            if (guid.len == 22 and s.type_rows.hasGlobalId(s.file, type_id)) {
-                                try s.file.by_guid.put(s.file.allocator, guid, id);
-                            }
-                        }
-                    }
                 }
             }
         };

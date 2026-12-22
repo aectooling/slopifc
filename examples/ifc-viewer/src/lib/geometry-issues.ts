@@ -52,6 +52,7 @@ export function elementOrigin(issues: readonly GeometryIssue[]): IssueOrigin {
 
 /** Only called when the notice opens. Reuses already-owned structural data. */
 export function issueElements(model: LoadedIfc, records: readonly GeometryIssue[] = model.coverage?.issues ?? []): IssueElement[] {
+  if (records.length === 0) return []
   const structure = new Map(model.snapshot?.productStructure?.map(row => [String(row.expressID), row]))
   const resolved = identityStructure(model)
   return [...issuesByElement(records)].map(([id, issues]) => {

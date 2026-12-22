@@ -3,7 +3,7 @@ import type { IdsFailure, IdsReportV1 } from '@aectooling/slopifc-wasm/ids'
 import { create } from 'zustand'
 import { elementName, roomMap } from '../lib/element-index'
 import { reasonLabel } from '../lib/geometry-coverage'
-import { groupIssues, issueElements, issueIdentity, ORIGIN_LABELS, rememberIssueAnchors, type IssueElement, type IssueGroup, type IssueGrouping } from '../lib/geometry-issues'
+import { groupIssues, hasIssueMesh, issueElements, issueIdentity, ORIGIN_LABELS, rememberIssueAnchors, type IssueElement, type IssueGroup, type IssueGrouping } from '../lib/geometry-issues'
 import { failureReason, groupFailures } from '../lib/ids-to-bcf'
 import { clashNotice } from './clash-text'
 import { editStore, type EditDocument } from '../stores/edit-store'
@@ -235,7 +235,7 @@ export function focusResult(result: ElementResult, open = false) {
   }
   // A meshless issue frames on its anchor, which its identity carries.
   const model = viewerStore.getState().models.find(entry => entry.id === result.modelId)?.model
-  if (result.source !== 'geometry' || !model || model.instances.some(item => item.expressID === result.expressID)) reveal()
+  if (result.source !== 'geometry' || !model || hasIssueMesh(model, result.expressID)) reveal()
   else void issueIdentity(model, String(result.expressID))
     .then(identity => rememberIssueAnchors(model, new Map([[identity.id, identity]])), () => undefined)
     .then(reveal)

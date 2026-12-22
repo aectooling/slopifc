@@ -14,17 +14,16 @@ import { registerReviewScene, useBcfStore } from './stores/bcf-store'
 import { PRODUCT_FIT, PRODUCT_MIN_DISTANCE, productView, raisedView, registerScopeFramer } from './lib/scope-camera'
 import { PHONE_CUBE_SCALE, viewCubeMargin, viewCubeRect } from './lib/view-cube-layout'
 import {
-  BatchedMesh,
   Box3,
   Box3Helper,
   Color,
   BufferGeometry,
+  DirectionalLight,
   DoubleSide,
   EdgesGeometry,
   Euler,
   Float32BufferAttribute,
   Group,
-  InstancedMesh,
   Matrix4,
   Mesh,
   MeshBasicMaterial,
@@ -32,6 +31,7 @@ import {
   Plane,
   Quaternion,
   Raycaster,
+  Sphere,
   Spherical,
   Vector2,
   Vector3,
@@ -49,6 +49,8 @@ import TranslucentInstances from './components/TranslucentInstances'
 import { roomColorMap } from './lib/room-data'
 import { OccludedHtml } from './components/OccludedHtml'
 import { isOpaque, type ViewerRenderMesh, type ViewerRenderResources } from './lib/batched-mesh-groups'
+import { instancesForExpressID } from './lib/model-lookup'
+import { BVH_INSTANCE_THRESHOLD, pickStaticChunksWithBvh } from './lib/raycast-bvh'
 import {
   cameraSnapAngles,
   MAX_POLAR_ANGLE,
@@ -331,6 +333,11 @@ const ModelMeshes = memo(function ModelMeshes({
     )
     invalidate()
   }, [colorMode, invalidate, materialColors, renderResources])
+  const prevShadowAppearance = useRef<{
+    ghostedIds: ReadonlySet<number>
+    forceOpaque: boolean
+    compared?: ReadonlyMap<number, IfcCompareProductStatus>
+  } | null>(null)
   useLayoutEffect(() => {
     if (renderResources.disposed) return
     renderResources.setAppearance(
@@ -341,7 +348,15 @@ const ModelMeshes = memo(function ModelMeshes({
       selectedIds,
       compared,
     )
-    renderer.shadowMap.needsUpdate = true
+    const prev = prevShadowAppearance.current
+    const shadowRelevantChanged = prev === null
+      || prev.ghostedIds !== ghostedIds
+      || prev.forceOpaque !== forceOpaque
+      || prev.compared !== compared
+    prevShadowAppearance.current = { ghostedIds, forceOpaque, compared }
+    if (renderResources.shadowsEnabled && shadowRelevantChanged) {
+      renderer.shadowMap.needsUpdate = true
+    }
     invalidate()
   }, [appearanceColors, compared, dimmedIds, forceOpaque, ghostedIds, invalidate, renderer, renderResources, selectedIds])
   useLayoutEffect(() => {
@@ -349,6 +364,12 @@ const ModelMeshes = memo(function ModelMeshes({
     renderResources.setToonShading(displayModeUsesToon(displayMode))
     invalidate()
   }, [displayMode, invalidate, renderResources])
+  useEffect(() => {
+    if (renderResources.disposed) return
+    return renderResources.subscribeStream(() => {
+      if (!renderResources.disposed) invalidate()
+    })
+  }, [invalidate, renderResources])
 
   return <primitive object={renderResources.group} dispose={null} />
 })
@@ -738,6 +759,7 @@ function OpeningOverlays({
 
 function WorkspacePicker({
   models,
+  pickerModels,
   geometryMode,
   showOpenings,
   verticalOffsets,
@@ -752,6 +774,7 @@ function WorkspacePicker({
   overlayInteraction,
 }: {
   models: readonly ViewerModel[]
+  pickerModels: readonly ViewerModel[]
   geometryMode: ViewerGeometryMode
   showOpenings: boolean
   verticalOffsets: ReadonlyMap<string, ReadonlyMap<number, number>>
@@ -779,13 +802,21 @@ function WorkspacePicker({
     }
     const owners = new Map<object, PickerOwner>()
     const pickers: Mesh[] = []
+    const staticBvhModels: { modelId: string; model: LoadedIfc }[] = []
     const resources: ViewerRenderResources[] = []
     const ownedGeometries: BufferGeometry[] = []
     const matrix = new Matrix4()
-    for (const entry of models) {
-      if (!entry.visible || entry.sceneUnavailable || entry.model.renderResources.disposed) continue
+    for (const entry of pickerModels) {
+      if (!entry.visible || entry.sceneUnavailable || entry.model.streaming || entry.model.renderResources.disposed) continue
       resources.push(entry.model.renderResources)
+      const useStaticBvh = entry.model.instances.length >= BVH_INSTANCE_THRESHOLD
+        && entry.model.renderResources.groups.some(g => g.kind === 'static')
+        && (verticalOffsets.get(entry.id)?.size ?? 0) === 0
+      if (useStaticBvh) {
+        staticBvhModels.push({ modelId: entry.id, model: entry.model })
+      }
       for (const group of entry.model.renderResources.groups) {
+        if (useStaticBvh && group.kind === 'static') continue
         owners.set(group.mesh, { modelId: entry.id, resources: entry.model.renderResources })
         pickers.push(group.mesh)
       }
@@ -805,8 +836,16 @@ function WorkspacePicker({
         ownedGeometries.push(geometry)
       }
     }
-    return { owners, pickers, ownedGeometries, resources }
-  }, [geometryMode, models, showOpenings, verticalOffsets])
+    return { owners, pickers, staticBvhModels, ownedGeometries, resources }
+  }, [geometryMode, pickerModels, showOpenings, verticalOffsets])
+
+  const hoverRaycastingEnabled = useMemo(() => (
+    pickerModels.reduce((sum, entry) => (
+      entry.visible && !entry.model.streaming ? sum + entry.model.stats.triangleCount : sum
+    ), 0) <= 500_000 && pickerModels.reduce((sum, entry) => (
+      entry.visible && !entry.model.streaming ? sum + entry.model.instances.length : sum
+    ), 0) <= 20_000
+  ), [pickerModels])
 
   useEffect(() => () => {
     for (const geometry of pickerData.ownedGeometries) geometry.dispose()
@@ -938,7 +977,7 @@ function WorkspacePicker({
     const clearHover = () => { cancelAnimationFrame(hoverFrame); setHovered(null) }
     const handlePointerMove = (event: PointerEvent) => {
       cancelAnimationFrame(hoverFrame)
-      if (!event.buttons && event.pointerType !== 'touch' && authoringStore.getState().tool === 'select'
+      if (hoverRaycastingEnabled && !event.buttons && event.pointerType !== 'touch' && authoringStore.getState().tool === 'select'
         && viewerStore.getState().tool !== 'measure' && !overlayInteraction.current) {
         hoverFrame = requestAnimationFrame(() => {
           const hit = pick(event)
@@ -979,6 +1018,8 @@ function WorkspacePicker({
     const handleLostPointerCapture = (event: PointerEvent) => {
       if (event.pointerId === activePointer) cancelSelection()
     }
+    let lastClickPick: { x: number; y: number; time: number; hit: ElementRef | null; extend: boolean } | null = null
+
     const pick = (event: MouseEvent) => {
       if (pickerData.resources.some(resource => resource.disposed)) return null
       const bounds = canvas.getBoundingClientRect()
@@ -987,31 +1028,81 @@ function WorkspacePicker({
         -((event.clientY - bounds.top) / bounds.height) * 2 + 1,
       )
       raycaster.setFromCamera(pointer, camera)
+      const camNear = 'near' in camera && typeof camera.near === 'number' ? camera.near : 0
+      const camFar = 'far' in camera && typeof camera.far === 'number' ? camera.far : Infinity
+      // Convert view-axis near/far planes to ray distance along off-axis perspective rays.
+      let rayNear = camNear
+      let rayFar = camFar
+      if ('isPerspectiveCamera' in camera && camera.isPerspectiveCamera) {
+        const camForward = new Vector3(0, 0, -1).applyQuaternion(camera.quaternion)
+        const cosTheta = Math.max(1e-4, raycaster.ray.direction.dot(camForward))
+        rayNear = camNear / cosTheta
+        rayFar = camFar / cosTheta
+      }
+      raycaster.near = rayNear
+      raycaster.far = rayFar
       // A ghost or compare glass is a veil: pick the solid element behind it,
       // and the veiled element only when nothing solid lies behind.
-      let veiled: ElementRef | null = null
-      for (const hit of raycaster.intersectObjects(pickerData.pickers, false)) {
-        if (clipping && !clippingPlanes.every((plane) => plane.distanceToPoint(hit.point) >= 0)) continue
-        const owner = pickerData.owners.get(hit.object)
-        if (owner === undefined || owner.resources?.disposed) return veiled
-        let expressID = owner.expressID
-        if (expressID === undefined && owner.resources && hit.object instanceof BatchedMesh && hit.batchId != null) {
-          expressID = owner.resources.getExpressID(hit.object, hit.batchId)
+      let bestSolidDist = rayFar
+      let bestSolid: ElementRef | null = null
+      let bestSolidResources: ViewerRenderResources | undefined
+      let bestVeiledDist = rayFar
+      let bestVeiled: ElementRef | null = null
+
+      for (const { modelId, model } of pickerData.staticBvhModels) {
+        const result = pickStaticChunksWithBvh(
+          model,
+          raycaster.ray,
+          clipping,
+          clippingPlanes,
+          (verticalOffsets.get(modelId)?.size ?? 0) > 0,
+          rayNear,
+          rayFar,
+        )
+        if (!result) continue
+        if (result.veiled && result.veiled.distance < bestVeiledDist) {
+          bestVeiledDist = result.veiled.distance
+          bestVeiled = { modelId, expressID: result.veiled.expressID }
         }
-        if (expressID === undefined && owner.resources && hit.object instanceof InstancedMesh && hit.instanceId != null) {
-          expressID = owner.resources.getExpressID(hit.object, hit.instanceId)
+        if (result.solid && result.solid.distance < bestSolidDist) {
+          bestSolidDist = result.solid.distance
+          bestSolid = { modelId, expressID: result.solid.expressID }
+          bestSolidResources = model.renderResources
         }
-        if (expressID === undefined && owner.resources && hit.object instanceof Mesh) {
-          expressID = owner.resources.getExpressID(hit.object, 0)
+      }
+
+      if (pickerData.pickers.length > 0) {
+        for (const hit of raycaster.intersectObjects(pickerData.pickers, false)) {
+          if (hit.distance < rayNear) continue
+          if (hit.distance >= bestSolidDist) break
+          if (clipping && !clippingPlanes.every((plane) => plane.distanceToPoint(hit.point) >= 0)) continue
+          const owner = pickerData.owners.get(hit.object)
+          if (owner === undefined || owner.resources?.disposed) break
+          const expressID = owner.expressID ?? owner.resources?.getExpressIDForIntersection(hit)
+          if (expressID === undefined) continue
+          const id = { modelId: owner.modelId, expressID }
+          if (!owner.resources?.isSeeThrough(expressID, hit.object)) {
+            bestSolidDist = hit.distance
+            bestSolid = id
+            bestSolidResources = owner.resources
+            break
+          }
+          if (hit.distance < bestVeiledDist) {
+            bestVeiledDist = hit.distance
+            bestVeiled = id
+          }
         }
-        if (expressID === undefined) return veiled
-        const id = { modelId: owner.modelId, expressID }
+      }
+
+      if (bestSolid !== null) {
         // A selected solid gives way to a veil in front of it, so Ghost others
         // (where only the selection is solid) can still pick or Shift-add a ghost.
-        if (!owner.resources?.isSeeThrough(expressID, hit.object)) return veiled && owner.resources?.isSelected(expressID) ? veiled : id
-        veiled ??= id
+        if (bestVeiled !== null && bestVeiledDist < bestSolidDist && bestSolidResources?.isSelected(bestSolid.expressID)) {
+          return bestVeiled
+        }
+        return bestSolid
       }
-      return veiled
+      return bestVeiled
     }
     const handleClick = (event: MouseEvent) => {
       if (suppressClick.current) {
@@ -1037,11 +1128,26 @@ function WorkspacePicker({
         camera.position.copy(downCameraPosition)
         camera.quaternion.copy(downCameraQuaternion)
       }
-      onSelect(pick(event), event.metaKey || event.ctrlKey || event.shiftKey)
+      const now = performance.now()
+      const extend = event.metaKey || event.ctrlKey || event.shiftKey
+      // Dedupe the 2nd click of a plain double-click (never skip a plain click right after a Shift/Ctrl-click).
+      if (event.detail >= 2 && !extend && lastClickPick !== null && !lastClickPick.extend
+        && now - lastClickPick.time <= 450
+        && Math.hypot(event.clientX - lastClickPick.x, event.clientY - lastClickPick.y) <= 4) {
+        return
+      }
+      const hit = pick(event)
+      lastClickPick = { x: event.clientX, y: event.clientY, time: now, hit, extend }
+      onSelect(hit, extend)
     }
     const handleDoubleClick = (event: MouseEvent) => {
       if (authoringStore.getState().tool !== 'select' || overlayInteraction.current) return
-      const id = pick(event)
+      const now = performance.now()
+      const id = lastClickPick !== null
+        && now - lastClickPick.time <= 450
+        && Math.hypot(event.clientX - lastClickPick.x, event.clientY - lastClickPick.y) <= 4
+        ? lastClickPick.hit
+        : pick(event)
       if (id == null) return
       onFocus(id)
     }
@@ -1072,7 +1178,7 @@ function WorkspacePicker({
       window.removeEventListener('blur', cancelSelection)
       cancelSelection()
     }
-  }, [camera, clipping, clippingPlanes, controlsRef, geometryMode, onFocus, onSelect, onSelectMany, onViewportClick, overlayInteraction, pickerData, renderer, showOpenings, verticalOffsets])
+  }, [camera, clipping, clippingPlanes, controlsRef, geometryMode, hoverRaycastingEnabled, onFocus, onSelect, onSelectMany, onViewportClick, overlayInteraction, pickerData, renderer, showOpenings, verticalOffsets])
 
   const hoveredModel = hovered && models.find(entry => entry.visible && entry.id === hovered.modelId)
   const hoveredInstances = useMemo(() => hovered && hoveredModel && !hoveredModel.selected.has(hovered.expressID)
@@ -1150,16 +1256,18 @@ function Model({
     const view = { hidden, isolated, geometryMode, showOpenings }
     return instances?.filter((item) => openingIsVisible(item, view)) ?? []
   }, [geometryMode, hidden, ids, isolated, instances, showOpenings])
-  const ghostedIds = useMemo(() => clashColors
-    ? new Set(visibleInstances.filter(item => !clashColors.has(item.expressID) && (isolateClash || !clashParticipants?.has(item.expressID))).map(item => item.expressID))
-    : new Set(
-    (ghost && selected.size > 0) || ids?.applicable || otherIdsModel
-      ? visibleInstances
+  const ghostedIds = useMemo(() => {
+    if (clashColors) {
+      return new Set(visibleInstances.filter(item => !clashColors.has(item.expressID) && (isolateClash || !clashParticipants?.has(item.expressID))).map(item => item.expressID))
+    }
+    if (!((ghost && selected.size > 0) || ids?.applicable || otherIdsModel)) return NO_IDS
+    return new Set(
+      visibleInstances
         .filter(item => otherIdsModel || (ids?.applicable && !ids.applicable.has(item.expressID)) ||
           (ghost && selected.size > 0 && !selected.has(item.expressID)))
-        .map((item) => item.expressID)
-      : [],
-  ), [clashColors, clashParticipants, ghost, ids, isolateClash, otherIdsModel, selected, visibleInstances])
+        .map((item) => item.expressID),
+    )
+  }, [clashColors, clashParticipants, ghost, ids, isolateClash, otherIdsModel, selected, visibleInstances])
   const categoryColors = useMemo(
     () => semanticColorMap(categories?.keys() ?? [], paletteSeed),
     [categories, paletteSeed],
@@ -1239,12 +1347,24 @@ function Model({
     return failing?.size ? visibleInstances.filter(item => failing.has(item.expressID)) : NO_INSTANCES
     // eslint-disable-next-line react-hooks/exhaustive-deps -- issue failures follow the model's coverage
   }, [ids, highlightIssues, model, coverage, visibleInstances])
-  const selectedInstances = useMemo(
-    () => outlineMode === null
-      ? []
-      : visibleInstances.filter((item) => selected.has(item.expressID)),
-    [outlineMode, visibleInstances, selected],
-  )
+  // Cap synchronous EdgesGeometry selection overlays for huge bulk selections
+  // (e.g. clicking a storey or class with thousands of buildings) — yellow fill
+  // still highlights every selected element instantaneously.
+  const selectedInstances = useMemo(() => {
+    if (outlineMode === null || !model || selected.size === 0 || selected.size > 500) return NO_INSTANCES
+    const view = { hidden, isolated, geometryMode, showOpenings: !!ids && showOpenings }
+    const out: ViewerInstance[] = []
+    for (const id of selected) {
+      if (id === hiddenTarget) continue
+      const items = instancesForExpressID(model, id)
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i]!
+        if (instanceIsVisible(item, view)) out.push(item)
+      }
+      if (out.length > 500) return NO_INSTANCES
+    }
+    return out
+  }, [geometryMode, hidden, hiddenTarget, ids, isolated, model, outlineMode, selected, showOpenings])
   // The R3F root can receive a review-store update before its parent removes
   // a replaced model. Its meshes already belong to the disposed session.
   if (!model || !renderResources || renderResources.disposed) return null
@@ -1861,7 +1981,7 @@ function GridOverlay({
 }) {
   useViewerStore(() => model?.datumRevision ?? 0)
   const activeCrop = clipping ? cropBounds : null
-  const hasInstances = !!model?.instances.length
+  const hasInstances = !!model?.instances.length || !!model?.streaming
   const bounds = model?.bounds, grids = model?.grids, levels = model?.levels
   const axes = useMemo(() => {
     if (!bounds || !grids) return []
@@ -1899,14 +2019,20 @@ function GridOverlay({
   const levelDatums = useMemo(() => {
     if (!model || !levels) return []
     const footprint = datumFootprint(model, activeCrop)
-    return levels.flatMap((level) => {
+    const all = levels.flatMap((level) => {
       const elevation = level.elevation
       if (elevation == null || level.ifcElevation == null) return []
       const y = elevation + (levelOffsets.get(level.expressID) ?? 0) + 0.02
       if (activeCrop && !cropContainsElevation(activeCrop, y)) return []
       return [{ level, elevation: level.ifcElevation, points: datumFootprintPoints(footprint, y) }]
     })
-  }, [activeCrop, levelOffsets, levels, model])
+    // Cap unselected level planes on multi-building city models (e.g. 1,201 storeys)
+    // so enabling Levels never spawns 1,200+ draw calls or a solid black border wall.
+    const MAX_UNSELECTED_LEVEL_PLANES = 32
+    if (all.length <= MAX_UNSELECTED_LEVEL_PLANES) return all
+    const step = Math.ceil(all.length / MAX_UNSELECTED_LEVEL_PLANES)
+    return all.filter((item, index) => selectedLevels.has(item.level.expressID) || index % step === 0)
+  }, [activeCrop, levelOffsets, levels, model, selectedLevels])
   const drawing = useAuthoring(s => s.tool !== 'select')
   const labelCandidates = useMemo<DatumLabelCandidate[]>(() => drawing ? [] : [
     ...(showGridAxes ? axes.flatMap((axis) => (
@@ -2025,6 +2151,9 @@ function CameraRig({
   const size = useThree(state => state.size)
   const previousSize = useRef([size.width, size.height])
   const applyingPoseRef = useRef(false)
+  const userMovedCameraRef = useRef(false)
+  const lastAutoFitSphereRef = useRef<Sphere | null>(null)
+  const lastAutoFitAtRef = useRef(0)
   const issueRevealToken = useViewerStore(state => state.issueRevealToken)
   const resizeRefitUntil = useRef(0)
   useLayoutEffect(() => {
@@ -2034,7 +2163,10 @@ function CameraRig({
     const orbit = controlsRef.current
     const onControlStart = () => {
       resizeRefitUntil.current = 0
-      if (!applyingPoseRef.current) preserveRollRef.current = false
+      if (!applyingPoseRef.current) {
+        preserveRollRef.current = false
+        userMovedCameraRef.current = true
+      }
     }
     orbit?.addEventListener('start', onControlStart)
     return () => orbit?.removeEventListener('start', onControlStart)
@@ -2138,12 +2270,14 @@ function CameraRig({
       camera.updateProjectionMatrix()
     }
     // Re-centering the orbit pivot is just as important as moving the camera.
-    // A distant/stale pivot makes CAD navigation appear to stop responding as
-    // the user approaches an object.
+    // Flush OrbitControls damping so the camera doesn't drift after Bounds finishes.
     const controls = controlsRef.current
     if (controls) {
+      const damping = controls.enableDamping
+      controls.enableDamping = false
       controls.target.copy(center)
       controls.update()
+      controls.enableDamping = damping
     }
     pendingFrame.current = { box: box.clone(), position: position.clone() }
     performance.clearMarks('ifc-camera-frame-ready')
@@ -2166,20 +2300,71 @@ function CameraRig({
     }
   }), [bounds, camera, controlsRef, frame, invalidate])
 
+  const liveStreamBoxRef = useRef<Box3 | null>(null)
   const pose = useViewerStore(state => state.cameraPose)
   const handledFitToken = useRef(0)
   useEffect(() => {
     // Installing another default camera also replaces Bounds and OrbitControls.
     // Fit only when fitToken advances.
     if (fitToken === handledFitToken.current) return
-    const box = sceneBoundsRef.current
+    const box = liveStreamBoxRef.current ?? sceneBoundsRef.current
     if (!box || box.isEmpty()) return
     // Wait until the orbit controls drive this camera, or the fit is lost.
     const orbit = controlsRef.current
     if (!orbit || controls !== orbit || orbit.object !== camera) return
     handledFitToken.current = fitToken
+    userMovedCameraRef.current = false
+    lastAutoFitSphereRef.current = box.getBoundingSphere(new Sphere())
+    lastAutoFitAtRef.current = performance.now()
     frame(box)
   }, [camera, controls, controlsRef, fitToken, frame])
+
+  const anyStreaming = models.some(entry => entry.visible && entry.model.streaming)
+  const wasStreamingRef = useRef(false)
+  useEffect(() => {
+    const streamingModels = models.filter(entry => entry.visible && entry.model.streaming)
+    if (streamingModels.length === 0) {
+      liveStreamBoxRef.current = null
+      if (wasStreamingRef.current && !userMovedCameraRef.current && sceneBounds && !sceneBounds.isEmpty()) {
+        const nextSphere = sceneBounds.getBoundingSphere(new Sphere())
+        const prev = lastAutoFitSphereRef.current
+        if (!prev
+          || Math.abs(nextSphere.radius - prev.radius) > prev.radius * 0.05
+          || nextSphere.center.distanceTo(prev.center) > Math.max(prev.radius * 0.05, 0.5)) {
+          lastAutoFitSphereRef.current = nextSphere
+          lastAutoFitAtRef.current = performance.now()
+          frame(sceneBounds)
+        }
+      }
+      wasStreamingRef.current = false
+      return
+    }
+    wasStreamingRef.current = true
+    const unsubscribes = streamingModels.map(entry => entry.model.renderResources.subscribeStream(() => {
+      const liveBox = new Box3()
+      for (const m of models) {
+        if (!m.visible) continue
+        liveBox.union(modelBoundsBoxWithOffsets(m.model, offsetsByModel.get(m.id) ?? NO_OFFSETS))
+      }
+      if (liveBox.isEmpty()) return
+      liveStreamBoxRef.current = liveBox
+      // Always refresh camera far/near bounds as new chunks arrive, even if the user orbited.
+      clipCache.current = null
+      if (userMovedCameraRef.current) return
+      const now = performance.now()
+      if (now - lastAutoFitAtRef.current < 400) return
+      const nextSphere = liveBox.getBoundingSphere(new Sphere())
+      const prev = lastAutoFitSphereRef.current
+      if (!prev
+        || nextSphere.radius > prev.radius * 1.15
+        || nextSphere.center.distanceTo(prev.center) > Math.max(prev.radius * 0.15, 0.5)) {
+        lastAutoFitSphereRef.current = nextSphere
+        lastAutoFitAtRef.current = now
+        frame(liveBox)
+      }
+    }))
+    return () => { for (const unsub of unsubscribes) unsub() }
+  }, [frame, models, offsetsByModel, sceneBounds, anyStreaming])
 
   useEffect(() => {
     const orbit = controlsRef.current
@@ -2230,9 +2415,10 @@ function CameraRig({
   useFrame(() => {
     const authoring = authoringStore.getState()
     const plane = authoring.tool !== 'select' ? authoring.plane?.layout.bounds : undefined
-    if (!clipCache.current || clipCache.current.scene !== clippingBox || clipCache.current.plane !== plane) {
-      const box = plane ? plane.clone().union(clippingBox ?? new Box3()) : clippingBox
-      clipCache.current = { scene: clippingBox, plane, bounds: box && cameraClippingBounds(box) }
+    const effectiveClipBox = clipping ? clippingBox : (liveStreamBoxRef.current ?? clippingBox)
+    if (!clipCache.current || clipCache.current.scene !== effectiveClipBox || clipCache.current.plane !== plane) {
+      const box = plane ? plane.clone().union(effectiveClipBox ?? new Box3()) : effectiveClipBox
+      clipCache.current = { scene: effectiveClipBox, plane, bounds: box && cameraClippingBounds(box) }
     }
     if (clipCache.current.bounds) applyCameraClipping(camera, clipCache.current.bounds)
     const pending = pendingFrame.current
@@ -2412,11 +2598,11 @@ function NavigationCube({
     }
   })
 
-  // Nothing to orient on an empty canvas (spec 6.12): the cube comes with a model or a comparison.
-  if (!scene) return null
+  // Keep GizmoHelper/GizmoViewcube mounted and toggle visibility so drei's 6
+  // internal CanvasTextures are not leaked on every model close/reopen.
   return (
     <GizmoHelper alignment="top-right" margin={margin} renderPriority={postProcessingActive ? 2 : 1}>
-      <group scale={scale}>
+      <group scale={scale} visible={scene}>
       <mesh scale={60} raycast={() => {}}>
         <boxGeometry />
         <meshBasicMaterial visible={false} />
@@ -2811,8 +2997,11 @@ function WalkModeController({
       if (keyboardForward.current.lengthSq() < 1e-8) keyboardForward.current.set(0, 0, -1)
       else keyboardForward.current.normalize()
       keyboardRight.current.crossVectors(keyboardForward.current, camera.up).normalize()
+      const maxSpeed = sceneBounds
+        ? Math.max(MAX_ORBIT_KEY_SPEED, sceneBounds.getSize(new Vector3()).length() * 0.15)
+        : MAX_ORBIT_KEY_SPEED
       const speed = Math.min(
-        MAX_ORBIT_KEY_SPEED,
+        maxSpeed,
         Math.max(WALK_SPEED, camera.position.distanceTo(controls.target) * 0.75),
       )
       const distance = speed * Math.min(frameDelta, 0.05)
@@ -2877,7 +3066,7 @@ function MiniMapPosePublisher({
   return null
 }
 
-function IssueSnapshotCapture({ models, controlsRef }: { models: readonly ViewerModel[]; controlsRef: RefObject<OrbitControlsImpl | null> }) {
+function IssueSnapshotCapture({ models, controlsRef }: { models: readonly FrameModel[]; controlsRef: RefObject<OrbitControlsImpl | null> }) {
   const { gl, scene, get } = useThree()
   useEffect(() => {
     // MSAA is cheap for small scenes; avoid multiplying large-model readbacks.
@@ -2889,20 +3078,13 @@ function IssueSnapshotCapture({ models, controlsRef }: { models: readonly Viewer
       snapshot: () => snapshotCapture.captureCameraSnapshot(get().camera),
     })
     const capture = snapshotCapture.capture
-    const instanceIndices = new Map<LoadedIfc, Map<number, ViewerInstance[]>>()
     const captures = new Map<LoadedIfc, NonNullable<LoadedIfc['captureIssueSnapshot']>>()
     for (const entry of models) {
       const captureVisible = (box: Box3, id: string) => {
         const state = viewerStore.getState()
         const current = state.models.find(item => item.id === entry.id)
         if (!current?.visible) return Promise.resolve(undefined)
-        let index = instanceIndices.get(entry.model)
-        if (!index) {
-          index = new Map()
-          for (const item of entry.model.instances) { const rows = index.get(item.expressID); if (rows) rows.push(item); else index.set(item.expressID, [item]) }
-          instanceIndices.set(entry.model, index)
-        }
-        const items = index.get(Number(id)) ?? []
+        const items = instancesForExpressID(entry.model, Number(id))
         const view = { ...current, geometryMode: state.geometryMode, showOpenings: state.showOpenings }
         const eligible = items.filter(item => instanceIsVisible(item, view))
         if (!eligible.length) return Promise.resolve(undefined)
@@ -3180,27 +3362,55 @@ function Viewer({
   const issueLens = lens === 'geometry'
   // Room mode owns its selection outline. The global edge pass would outline
   // every visible space and obscure which IFCSPACE is actually selected.
+  const pickerModelsRef = useRef<readonly ViewerModel[]>([])
+  const pickerModels = pickerModelsRef.current.length === models.length
+    && models.every((entry, index) => {
+      const prev = pickerModelsRef.current[index]
+      return prev !== undefined
+        && prev.id === entry.id
+        && prev.model === entry.model
+        && prev.visible === entry.visible
+        && prev.sceneVersion === entry.sceneVersion
+        && prev.sceneUnavailable === entry.sceneUnavailable
+        && prev.hidden === entry.hidden
+        && prev.isolated === entry.isolated
+    })
+    ? pickerModelsRef.current
+    : models
+  pickerModelsRef.current = pickerModels
+
   const postProcessing = comparing || (geometryMode === 'building' && displayModeUsesEffects(displayMode))
   const postProcessingActive = postProcessing && effectModelGroups.length > 0
+  const anyStreaming = models.some(entry => entry.visible && entry.model.streaming)
+  const anyShadows = !anyStreaming && visibleResources.some(resources => resources.shadowsEnabled)
+  const dirLightRef = useRef<DirectionalLight>(null)
+  useEffect(() => {
+    if (!anyShadows) dirLightRef.current?.shadow.dispose()
+  }, [anyShadows])
+  const showGroundGrid = useMemo(() => {
+    if (!sceneBounds || sceneBounds.isEmpty()) return true
+    const size = sceneBounds.getSize(new Vector3())
+    return Math.hypot(size.x, size.z) <= 2_000
+  }, [sceneBounds])
   const groundElevation = useMemo(() => {
-    const elevations = models
+    const elevations = frameModels
       .filter((entry) => entry.visible)
       .map((entry) => entry.model.bounds.minElevation)
     return elevations.length === 0 ? 0 : Math.min(...elevations)
-  }, [models])
+  }, [frameModels])
   // Lenses and ghosts change which geometry writes depth, so they re-probe the tags too.
   const ghost = useViewerStore(s => s.ghost)
   const compareHighlight = useCompareStore(s => s.highlight)
   const labelOcclusionKey = useMemo(() => ({
     clipping,
     cropBounds,
-    models,
+    pickerModels,
     selectedGridAxes,
     selectedLevels,
     verticalOffsets,
     lens: [comparing, compareHighlight, idsResult, issueLens, focus, isolateClash, clashParticipants],
     ghost,
-  }), [clashParticipants, clipping, compareHighlight, comparing, cropBounds, focus, ghost, idsResult, isolateClash, issueLens, models, selectedGridAxes, selectedLevels, verticalOffsets])
+  }), [clashParticipants, clipping, compareHighlight, comparing, cropBounds, focus, ghost, idsResult, isolateClash, issueLens, pickerModels, selectedGridAxes, selectedLevels, verticalOffsets])
   const importing = useImportPreview(state => !!state.request)
   const clearCropFace = useCallback(() => setSelectedCropFace(null), [])
   const clearViewportDatumSelection = useCallback(() => {
@@ -3235,7 +3445,7 @@ function Viewer({
       <ClashOverlay focus={focus} live={clashLive} />
       {focus && section && <SectionBoxEdges bounds={focus.crop} />}
       <ClashMarkers crop={clipping ? cropBounds : null} />
-      <IssueSnapshotCapture models={models} controlsRef={controlsRef} />
+      <IssueSnapshotCapture models={frameModels} controlsRef={controlsRef} />
       <ByogOverlay overlayInteraction={overlayInteraction} />
       <CompareGhostOverlay planes={effectClippingPlanes} />
       <color attach="background" args={[theme.canvas]} />
@@ -3244,20 +3454,21 @@ function Viewer({
         : <PerspectiveCamera makeDefault position={[10, 8, 10]} up={[0, 1, 0]} fov={42} />}
       <hemisphereLight args={[theme.paper, theme.groundLight, 1.6]} />
       <directionalLight
+        ref={dirLightRef}
         position={[8, 16, 10]}
         intensity={2.2}
-        castShadow
+        castShadow={anyShadows}
         shadow-mapSize={[2048, 2048]}
         shadow-bias={-0.00015}
         shadow-normalBias={0.035}
       />
-      {outlineBudgetArmed && displayMode === 'outline' && postProcessingActive && !comparing && <OutlineFrameBudget />}
+      {outlineBudgetArmed && !anyStreaming && displayMode === 'outline' && postProcessingActive && !comparing && <OutlineFrameBudget />}
       {postProcessingActive && <DisplayEffects
         edgeOpacity={comparing ? theme.compare.edgeOpacity : theme.edgeOpacity}
         modelGroups={effectModelGroups}
         clippingPlanes={effectClippingPlanes}
       />}
-      <OnDemandShadows
+      {anyShadows && <OnDemandShadows
         workspaceKey={shadowKey}
         model={model}
         hidden={hidden}
@@ -3265,8 +3476,8 @@ function Viewer({
         clipping={clipping}
         cropBounds={cropBounds}
         verticalOffsets={verticalOffsets}
-      />
-      <Bounds margin={1.25}>
+      />}
+      <Bounds margin={1.25} maxDuration={0.45}>
         {models.map((entry) => entry.visible && <Model
           key={entry.id}
           modelId={entry.id}
@@ -3292,6 +3503,7 @@ function Viewer({
         />)}
         {!importing && navigationMode === 'orbit' && <WorkspacePicker
           models={models}
+          pickerModels={pickerModels}
           geometryMode={geometryMode}
           showOpenings={showOpenings}
           verticalOffsets={offsetsByModel}
@@ -3349,7 +3561,7 @@ function Viewer({
           preserveRollRef={preserveRollRef}
         />
       </Bounds>
-      {!comparing && !focus && !idsLens && !issueLens && <Grid
+      {showGroundGrid && !comparing && !focus && !idsLens && !issueLens && <Grid
         position={[0, groundElevation - 0.01, 0]}
         args={[30, 30]}
         cellSize={1}
@@ -3373,7 +3585,7 @@ function Viewer({
         zoomSpeed={1.1}
         panSpeed={0.8}
         rotateSpeed={0.65}
-        minDistance={0.001}
+        minDistance={showGroundGrid ? 0.001 : 0.25}
         minPolarAngle={MIN_POLAR_ANGLE}
         maxPolarAngle={MAX_POLAR_ANGLE}
         onChange={lockCameraUp}

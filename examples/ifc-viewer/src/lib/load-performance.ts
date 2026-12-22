@@ -91,28 +91,52 @@ export class LoadPerformance {
   }
 
   /** Called by Three's onAfterRender, then waits for the next real browser frame. */
-  rendered = () => {
+  rendered = (interactive = true) => {
     if (this.stopped || this.frame !== undefined || this.report.firstFrameMs !== undefined) return
     this.frame = requestAnimationFrame(() => {
       this.frame = undefined
       if (this.stopped) return
       this.report.firstFrameMs = performance.now() - this.started
-      // All public model data and interaction handlers are ready before mesh mount.
-      this.report.interactiveMs = this.report.firstFrameMs
       this.mark('first-frame')
       this.sampleHeap()
-      this.addLongTasks(this.observer?.takeRecords() ?? [])
-      this.observer?.disconnect()
-      this.observer = undefined
-      // Bounded, serializable diagnostics, with no retained model or buffer references.
-      const previous = performance.getEntriesByName('ifc-load').slice(-15)
-      performance.clearMeasures('ifc-load')
-      for (const entry of previous) {
-        performance.measure('ifc-load', { start: entry.startTime, duration: entry.duration, detail: (entry as PerformanceMeasure).detail })
+      if (interactive) {
+        this.finishInteractive(this.report.firstFrameMs)
+      } else {
+        this.publish()
       }
-      performance.measure('ifc-load', { start: this.started, duration: this.report.firstFrameMs, detail: { ...this.report } })
-      this.publish()
     })
+  }
+
+  /** Record full interactivity (picking, properties, tree, levels) once progressive streaming completes. */
+  markInteractive = () => {
+    if (this.stopped || this.report.interactiveMs !== undefined) return
+    requestAnimationFrame(() => {
+      if (this.stopped || this.report.interactiveMs !== undefined) return
+      const elapsed = performance.now() - this.started
+      this.report.firstFrameMs ??= elapsed
+      this.finishInteractive(elapsed)
+    })
+  }
+
+  private finishInteractive(elapsedMs: number) {
+    this.report.interactiveMs = elapsedMs
+    this.mark('interactive')
+    this.sampleHeap()
+    this.addLongTasks(this.observer?.takeRecords() ?? [])
+    this.observer?.disconnect()
+    this.observer = undefined
+    // Bounded, serializable diagnostics, with no retained model or buffer references.
+    const previous = performance.getEntriesByName('ifc-load').slice(-15)
+    performance.clearMeasures('ifc-load')
+    for (const entry of previous) {
+      performance.measure('ifc-load', { start: entry.startTime, duration: entry.duration, detail: (entry as PerformanceMeasure).detail })
+    }
+    performance.measure('ifc-load', {
+      start: this.started,
+      duration: this.report.firstFrameMs ?? elapsedMs,
+      detail: { ...this.report },
+    })
+    this.publish()
   }
 
   dispose() {

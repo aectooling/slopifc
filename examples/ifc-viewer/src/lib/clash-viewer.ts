@@ -177,6 +177,9 @@ export function federatedModel(entry: ViewerModel, modelId: number, digest: stri
   if (!renderData || staleScene) {
     throw new Error('Refresh the 3D scene for ' + model.name + ' before running a federated check.')
   }
+  if ((renderData.instances?.count ?? 0) > 0 && ((renderData.vertexChunks?.length ?? 0) === 0 || (renderData.indexChunks?.length ?? 0) === 0)) {
+    throw new Error('Federated clash checks are unavailable for large streamed model ' + model.name + '.')
+  }
   const table = model.snapshot.metadata
   const guids = table?.column('GlobalId'), names = table?.column('Name')
   const rows = new Map<number, number>()

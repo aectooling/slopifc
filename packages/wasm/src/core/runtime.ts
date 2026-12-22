@@ -461,12 +461,19 @@ async function openSource(
   )
 }
 
+const BLOB_SLICE_BYTES = 16 * 1024 * 1024
+const BLOB_SLICE_CONCURRENCY = 4
+const BLOB_SLICE_THRESHOLD = 4 * 1024 * 1024
+
 /**
  * Stream a Blob into the `byteLength`-byte allocation at `ptr`.
  *
  * `byteLength` is the size sampled before allocating. Each chunk is checked
  * against it before it is written, so a Blob whose stream yields more bytes
  * than its declared size can never write past the allocation into the heap.
+ * Large Blobs use bounded concurrent `slice().arrayBuffer()` reads to avoid
+ * tens of thousands of 64 KiB stream roundtrips while capping transient JS
+ * buffers at `BLOB_SLICE_BYTES * BLOB_SLICE_CONCURRENCY` (64 MiB).
  */
 async function fillWasmFromBlob(
   memory: WebAssembly.Memory,
@@ -476,6 +483,40 @@ async function fillWasmFromBlob(
 ): Promise<void> {
   const sizeMismatch = (actual: string) =>
     new IfcParseError(`read ${actual} IFC bytes but Blob.size is ${byteLength}`)
+
+  if (byteLength >= BLOB_SLICE_THRESHOLD && typeof blob.slice === 'function') {
+    const chunkCount = Math.ceil(byteLength / BLOB_SLICE_BYTES)
+    let nextChunk = 0
+    let hasFailed = false
+    let failed: unknown
+    const worker = async () => {
+      while (!hasFailed) {
+        const index = nextChunk++
+        if (index >= chunkCount) return
+        const start = index * BLOB_SLICE_BYTES
+        const expected = Math.min(BLOB_SLICE_BYTES, byteLength - start)
+        const buffer = await blob.slice(start, start + expected).arrayBuffer()
+        if (hasFailed) return
+        if (buffer.byteLength !== expected) {
+          throw sizeMismatch(String(start + buffer.byteLength))
+        }
+        new Uint8Array(memory.buffer, ptr + start, expected).set(new Uint8Array(buffer))
+      }
+    }
+    const workers = Array.from(
+      { length: Math.min(BLOB_SLICE_CONCURRENCY, chunkCount) },
+      () => worker().catch((error) => {
+        if (!hasFailed) {
+          hasFailed = true
+          failed = error
+        }
+      }),
+    )
+    await Promise.all(workers)
+    if (hasFailed) throw failed
+    return
+  }
+
   const stream =
     typeof blob.stream === 'function' ? blob.stream() : undefined
   if (stream !== undefined && typeof stream.getReader === 'function') {

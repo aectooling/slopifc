@@ -80,7 +80,7 @@ export const drafting = () => hasDraft() || typedDimension() || !!sectionDrag.ca
 const viewer = () => viewerStore.getState()
 const hasModel = () => viewer().models.length > 0
 const anyVisible = () => viewer().models.some(entry => entry.visible)
-const sceneBusy = () => viewer().models.some(entry => entry.visible && entry.model.sceneStatus && entry.model.sceneStatus.kind !== 'current')
+const sceneBusy = () => viewer().models.some(entry => entry.visible && (entry.model.streaming || (entry.model.sceneStatus && entry.model.sceneStatus.kind !== 'current')))
 const hasSelection = () => viewer().models.some(entry => entry.selected.size > 0)
 const selectionRefs = () => viewer().models.flatMap(entry => [...entry.selected].map(expressID => ({ modelId: entry.id, expressID })))
 

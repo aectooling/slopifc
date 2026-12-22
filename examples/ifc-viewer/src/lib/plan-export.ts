@@ -5,11 +5,20 @@ import type { CropBounds, ViewerGeometryMode, ViewerModel } from '../types'
 import { viewerToIfc } from './geometry-export'
 import { instanceIsVisible, isOpeningCategory, passesInstanceVisibilityFilters } from './instance-visibility'
 
+export function isPlanExportSupported(model: ViewerModel['model']): boolean {
+  const data = model.sceneRenderData ?? model.snapshot.renderData
+  if (!data) return false
+  return !(data.instances.count > 0 && (data.vertexChunks.length === 0 || data.indexChunks.length === 0))
+}
+
 export function planScene(entry: ViewerModel, geometryMode: ViewerGeometryMode, showOpenings: boolean, crop: CropBounds | null) {
   const { model } = entry
   const { snapshot, liveStructure } = model
   const data = model.sceneRenderData ?? snapshot.renderData
   if (!data) throw new Error('Plan cuts require prepared geometry.')
+  if (data.instances.count > 0 && (data.vertexChunks.length === 0 || data.indexChunks.length === 0)) {
+    throw new Error('Plan cuts are unavailable for large streamed models.')
+  }
   const view = { ...entry, geometryMode, showOpenings }
   const grids = liveStructure?.grids ?? snapshot.grids ?? []
   const visibleExpressIDs = new Set<number>()

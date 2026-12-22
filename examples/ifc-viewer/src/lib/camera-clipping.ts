@@ -10,6 +10,11 @@ type ClippingCamera = PerspectiveCamera | OrthographicCamera
 
 const MIN_NEAR = 0.001
 const MIN_FAR = 40
+// Keep perspective far/near <= 10,000 so a 24-bit depth buffer retains
+// sub-centimetre precision even across 20+ km city models (e.g. near >= 1.5 m
+// at far = 15 km instead of dropping to 1 mm and shredding close-up facades).
+const MAX_PERSPECTIVE_DEPTH_RATIO = 10_000
+const MAX_NEAR_MARGIN = 1
 
 const scratchPosition = new Vector3()
 const scratchDirection = new Vector3()
@@ -39,8 +44,11 @@ export function applyCameraClipping(camera: ClippingCamera, bounds: CameraClippi
     bounds.halfSize.x * Math.abs(scratchDirection.x) +
     bounds.halfSize.y * Math.abs(scratchDirection.y) +
     bounds.halfSize.z * Math.abs(scratchDirection.z)
-  const near = Math.max(centerDepth - projectedRadius - bounds.margin, MIN_NEAR)
   const far = Math.max(centerDepth + projectedRadius + bounds.margin, MIN_FAR)
+  const nearMargin = Math.min(bounds.margin, MAX_NEAR_MARGIN)
+  const near = camera instanceof PerspectiveCamera
+    ? Math.max(centerDepth - projectedRadius - nearMargin, Math.max(MIN_NEAR, far / MAX_PERSPECTIVE_DEPTH_RATIO))
+    : Math.min(centerDepth - projectedRadius - bounds.margin, far - MIN_NEAR)
 
   // Exact comparison on purpose: it only skips the projection update while the
   // camera is stationary, so no epsilon is needed.

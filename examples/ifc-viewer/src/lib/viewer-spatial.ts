@@ -1,4 +1,5 @@
 import { Box3, Plane, Quaternion, Vector3 } from 'three'
+import { hasRenderedInstance, instancesForExpressID } from './model-lookup'
 import type {
   CropBounds,
   IfcGridAxis,
@@ -29,18 +30,29 @@ function inferInstanceLevelFromDatums(
   ordered: readonly LevelDatum[],
   tolerance: number,
 ): number | null {
-  if (!Number.isFinite(instance.minElevation) || !Number.isFinite(instance.maxElevation)) {
+  if (!Number.isFinite(instance.minElevation) || !Number.isFinite(instance.maxElevation) || ordered.length === 0) {
     return null
   }
 
   const minElevation = Math.min(instance.minElevation, instance.maxElevation)
   const maxElevation = Math.max(instance.minElevation, instance.maxElevation)
   const safeTolerance = Number.isFinite(tolerance) ? Math.max(0, tolerance) : 0
+  const lowBound = minElevation - safeTolerance
+  const highBound = maxElevation + safeTolerance
+
+  // Binary search first datum with elevation >= lowBound.
+  let lo = 0
+  let hi = ordered.length
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if (ordered[mid]!.elevation < lowBound) lo = mid + 1
+    else hi = mid
+  }
 
   let crossing: LevelDatum | undefined
-  for (const level of ordered) {
-    if (level.elevation < minElevation - safeTolerance) continue
-    if (level.elevation > maxElevation + safeTolerance) break
+  for (let i = lo; i < ordered.length; i++) {
+    const level = ordered[i]!
+    if (level.elevation > highBound) break
     if (
       crossing === undefined
       || Math.abs(level.elevation - minElevation) < Math.abs(crossing.elevation - minElevation)
@@ -48,12 +60,16 @@ function inferInstanceLevelFromDatums(
   }
   if (crossing !== undefined) return crossing.expressID
 
-  let below: LevelDatum | undefined
-  for (const level of ordered) {
-    if (level.elevation > minElevation + safeTolerance) break
-    below = level
+  // Highest datum with elevation <= minElevation + safeTolerance.
+  const belowBound = minElevation + safeTolerance
+  lo = 0
+  hi = ordered.length
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if (ordered[mid]!.elevation <= belowBound) lo = mid + 1
+    else hi = mid
   }
-  return below?.expressID ?? null
+  return lo > 0 ? ordered[lo - 1]!.expressID : null
 }
 
 /**
@@ -110,20 +126,29 @@ export function selectionBox(
   verticalOffsets: ReadonlyMap<number, number> = new Map(),
 ): Box3 {
   const box = new Box3()
-  for (const item of model.instances) {
-    if (!selected.has(item.expressID)) continue
-    const offset = verticalOffsets.get(item.expressID) ?? 0
-    box.union(new Box3(
-      new Vector3(item.minX, item.minElevation + offset, item.minZ),
-      new Vector3(item.maxX, item.maxElevation + offset, item.maxZ),
-    ))
-  }
+  if (selected.size === 0) return box
+  const min = new Vector3()
+  const max = new Vector3()
+  const itemBox = new Box3()
+  const markerSize = new Vector3(2, 2, 2)
   for (const id of selected) {
+    const items = instancesForExpressID(model, id)
+    if (items.length > 0) {
+      const offset = verticalOffsets.get(id) ?? 0
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i]!
+        itemBox.set(
+          min.set(item.minX, item.minElevation + offset, item.minZ),
+          max.set(item.maxX, item.maxElevation + offset, item.maxZ),
+        )
+        box.union(itemBox)
+      }
+      continue
+    }
     const anchor = model.issueAnchors?.get(id)
-    if (anchor && !model.instances.some(item => item.expressID === id)) {
-      const center = new Vector3(...anchor)
-      center.y += verticalOffsets.get(id) ?? 0
-      box.union(new Box3().setFromCenterAndSize(center, new Vector3(2, 2, 2)))
+    if (anchor && !hasRenderedInstance(model, id)) {
+      min.set(anchor[0], anchor[1] + (verticalOffsets.get(id) ?? 0), anchor[2])
+      box.union(itemBox.setFromCenterAndSize(min, markerSize))
     }
   }
   return box
@@ -177,7 +202,7 @@ export function modelBoundsBoxWithOffsets(
   model: LoadedIfc,
   verticalOffsets: ReadonlyMap<number, number>,
 ): Box3 {
-  if (!model.instances.length) {
+  if (!model.instances.length && !model.streaming) {
     const { centerX, centerZ, sizeX, sizeZ } = datumFootprint(model, null)
     const { bottom, top } = gridDatumRange(model.bounds, 0, model.levels, false)
     return new Box3(new Vector3(centerX-sizeX/2, bottom, centerZ-sizeZ/2),
@@ -298,7 +323,7 @@ export function cropFootprint(bounds: CropBounds): DatumFootprint {
 
 export function datumFootprint(model: LoadedIfc, crop: CropBounds | null): DatumFootprint {
   if (crop) return cropFootprint(crop)
-  const empty = !model.instances.length
+  const empty = !model.instances.length && !model.streaming
   let minX = empty ? Infinity : model.bounds.minX
   let maxX = empty ? -Infinity : model.bounds.maxX
   let minZ = empty ? Infinity : model.bounds.minZ

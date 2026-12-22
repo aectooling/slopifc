@@ -32,6 +32,7 @@ const DEFAULT_PROBE_SIZE: [number, number] = [24, 24]
 const MATRIX_EPSILON = 1e-9
 const PROBE_PIXEL_SIZE = 4
 const CAMERA_SETTLE_MS = 80
+const MAX_QUERY_POLL_ATTEMPTS = 30
 const PROBE_OFFSETS = [
   [0, 0],
   [-0.4, -0.4],
@@ -207,8 +208,10 @@ export function OccludedHtml({
 
   // Query availability is a CPU poll. Re-rendering the whole model just to
   // poll it keeps slow GPUs busy and lets unrelated DOM edits inherit that work.
+  const pollAttemptsRef = useRef(0)
   const schedulePoll = useCallback(() => {
     if (pollRef.current !== undefined) return
+    pollAttemptsRef.current = 0
     const poll = () => {
       pollRef.current = undefined
       const context = queryContextRef.current
@@ -221,7 +224,19 @@ export function OccludedHtml({
           queryResultRefs.current[index] = Boolean(context.getQueryParameter(query, context.QUERY_RESULT))
           context.deleteQuery(query); queryRefs.current[index] = null
         }
-        if (queryRefs.current.some(query => query !== null)) { pollRef.current = setTimeout(poll, 16); return }
+        if (queryRefs.current.some(query => query !== null)) {
+          pollAttemptsRef.current++
+          if (pollAttemptsRef.current >= MAX_QUERY_POLL_ATTEMPTS) {
+            // Abandon unresolved idle queries rather than leaking WebGLQuery objects and polling forever,
+            // and re-arm so the next interaction / invalidation retries cleanly.
+            abandonQuery()
+            dirtyRef.current = true
+            return
+          }
+          if (pollAttemptsRef.current === 1) context.flush()
+          pollRef.current = setTimeout(poll, 16)
+          return
+        }
         if (queryResultRefs.current.every(result => result !== null)) {
           const visible = labelProbeSamplesVisible(queryResultRefs.current as boolean[])
           queryResultRefs.current = PROBE_OFFSETS.map(() => null)
@@ -321,6 +336,8 @@ export function OccludedHtml({
       context?.endQuery(context.ANY_SAMPLES_PASSED_CONSERVATIVE)
       queryOpenRefs.current[index] = false
       setProbeVisible(index, false)
+      // Under frameloop="demand", flush once after the last probe so ANGLE retires the queries.
+      if (context && index === PROBE_OFFSETS.length - 1) context.flush()
       schedulePoll()
     } catch {
       querySupportedRef.current = false
