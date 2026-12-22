@@ -722,8 +722,8 @@ describe('StreamedRenderBuilder and color-batched Uint16 BatchedMesh', () => {
     }
   })
 
-  it('builds selective volumetric proxy box LOD, protects rotated thin walls & max span, syncs ghost matrix after explode, and guards thin panels & small BVH triangles', () => {
-    // Helper: emit a closed 3D solid box subdivided 2x2 per face (48 outward CCW triangles = 144 indices, fill ratio 1.0).
+  it('draws distant quantized chunks from the coarse index range, for ghosts and after Explode too', () => {
+    // Helper: emit a closed 3D solid box subdivided 8x8 per face (768 outward CCW triangles).
     const emitSubdividedBox = (
       x0: number, y0: number, z0: number,
       x1: number, y1: number, z1: number,
@@ -735,19 +735,19 @@ describe('StreamedRenderBuilder and color-batched Uint16 BatchedMesh', () => {
         vx: number, vy: number, vz: number,
       ) => {
         const base = posOut.length / 3
-        for (let j = 0; j <= 2; j++) {
-          const fv = j / 2
-          for (let i = 0; i <= 2; i++) {
-            const fu = i / 2
+        for (let j = 0; j <= 8; j++) {
+          const fv = j / 8
+          for (let i = 0; i <= 8; i++) {
+            const fu = i / 8
             posOut.push(ax + ux * fu + vx * fv, ay + uy * fu + vy * fv, az + uz * fu + vz * fv)
           }
         }
-        for (let j = 0; j < 2; j++) {
-          for (let i = 0; i < 2; i++) {
-            const a = base + j * 3 + i
+        for (let j = 0; j < 8; j++) {
+          for (let i = 0; i < 8; i++) {
+            const a = base + j * 9 + i
             const b = a + 1
-            const c = a + 4
-            const d = a + 3
+            const c = a + 10
+            const d = a + 9
             idxOut.push(a, b, c, a, c, d)
           }
         }
@@ -762,7 +762,7 @@ describe('StreamedRenderBuilder and color-batched Uint16 BatchedMesh', () => {
     }
 
     // 40 compact solid buildings (20x20x30 m) + 1 larger solid building (60x60x90 m)
-    // + 1 rotated 45-degree thin wall (30 x 0.2 x 3 m -> AABB ~21.4 x 21.4 x 3 m, fill ratio ~1.3% -> must NOT boxify!).
+    // + 1 rotated 45-degree thin wall (30 x 0.2 x 3 m).
     const compactCount = 40
     const totalCount = compactCount + 2
     const posList: number[] = []
@@ -779,7 +779,6 @@ describe('StreamedRenderBuilder and color-batched Uint16 BatchedMesh', () => {
     const expressIDs = new BigUint64Array(totalCount)
     const typeIDs = new Uint16Array(totalCount)
 
-    let rotatedWallIdxCount = 0
     for (let b = 0; b < totalCount; b++) {
       const vStart = posList.length / 3
       const iStart = idxList.length
@@ -805,7 +804,6 @@ describe('StreamedRenderBuilder and color-batched Uint16 BatchedMesh', () => {
           posList.push(rx, ry, rz)
         }
         for (let i = 0; i < rawIdx.length; i++) idxList.push(vStart + rawIdx[i]!)
-        rotatedWallIdxCount = rawIdx.length
         bx = maxX - minX; by = maxY - minY; bz = 3
       }
       vOffsets[b] = vStart
@@ -880,71 +878,47 @@ describe('StreamedRenderBuilder and color-batched Uint16 BatchedMesh', () => {
       const staticGroup = resources.groups.find((g) => g.kind === 'static')
       expect(staticGroup).toBeDefined()
       if (staticGroup?.kind === 'static') {
-        expect(staticGroup.lodMesh).toBeDefined()
-        // 41 solid volumetric buildings boxify (41 * 36 indices) while the 45-deg thin wall keeps all exact triangles (Opus #3).
-        expect(staticGroup.lodMesh?.geometry.index?.count).toBe((compactCount + 1) * 36 + rotatedWallIdxCount)
-        // Representative size uses MAX boxified span (90 m), not mean (~31 m), so mid-distance views stay full detail (Opus #3).
-        expect(staticGroup.lodRepresentativeSize).toBeCloseTo(90, 0)
-        // Verify lodMesh aSlot contains distinct slot IDs for both boxified and retained slots (Opus #6).
-        const lodSlots = staticGroup.lodMesh!.geometry.getAttribute('aSlot').array as Float32Array
-        const uniqueSlots = new Set(lodSlots)
-        expect(uniqueSlots.size).toBe(totalCount)
-        // Verify lodMesh.onBeforeShadow flushes dirty atlas rows (Opus #6).
-        let lodFlushes = 0
-        const stubRenderer = { copyTextureToTexture: () => { lodFlushes++ } } as unknown as import('three').WebGLRenderer
-        staticGroup.lodMesh!.onBeforeShadow(stubRenderer, null as never, null as never, null as never, staticGroup.lodMesh!.geometry, staticGroup.lodMesh!.customDepthMaterial!, null as never)
-        staticGroup.slotAtlas.writeSlotAlpha(staticGroup.slotBase, 0.5)
-        staticGroup.lodMesh!.onBeforeShadow(stubRenderer, null as never, null as never, null as never, staticGroup.lodMesh!.geometry, staticGroup.lodMesh!.customDepthMaterial!, null as never)
-        expect(lodFlushes).toBe(1)
-        staticGroup.slotAtlas.writeSlotAlpha(staticGroup.slotBase, 1)
+        const { mesh, lod } = staticGroup
+        expect(mesh.geometry.getAttribute('position').normalized).toBe(true)
+        const full = { start: 0, count: idxList.length }
+        expect(lod?.start).toBe(full.count)
+        expect(lod!.count).toBeLessThan(full.count)
+        // No element disappears, not even the thin wall.
+        const slots = mesh.geometry.getAttribute('aSlot').array
+        const coarse = mesh.geometry.index!.array.slice(lod!.start, lod!.start + lod!.count)
+        expect(new Set(Array.from(coarse, (vertex) => slots[vertex])).size).toBe(totalCount)
 
-        // At 7 km, 90 m building is ~15 px (> 5 px), so LOD must NOT engage yet.
+        const renderer = {
+          getRenderTarget: () => ({ height: 1080 }),
+        } as unknown as import('three').WebGLRenderer
         const camera = new PerspectiveCamera(42, 16 / 9, 1, 80_000)
-        camera.position.set(150, 70, 7_000)
-        camera.updateMatrixWorld(true)
-        expect(resources.updateChunkLod(camera, 900)).toBe(false)
-        expect(staticGroup.lodActive).toBe(false)
+        const drawnAt = (target: import('three').Mesh, distance: number) => {
+          camera.position.set(150, 70, distance)
+          camera.updateMatrixWorld(true)
+          const args = [renderer, null as never, camera, target.geometry, null as never, null as never] as const
+          target.onBeforeRender(...args)
+          const range = { ...target.geometry.drawRange }
+          target.onAfterRender(...args)
+          // Outside the draw every CPU reader sees full detail.
+          expect(target.geometry.drawRange).toEqual(full)
+          return range
+        }
+        // 3 m covers 0.7 px at about 6 km, measured in metres although the mesh matrix is scaled.
+        expect(drawnAt(mesh, 5_500)).toEqual(full)
+        expect(drawnAt(mesh, 7_000)).toEqual(lod)
 
-        // At 30 km (~3.5 px per 90 m building < 5 px), chunk switches to LOD and isMeshDisplayed remains true (Opus #7).
-        camera.position.set(150, 70, 30_000)
-        camera.updateMatrixWorld(true)
-        expect(resources.updateChunkLod(camera, 900)).toBe(true)
-        expect(staticGroup.lodActive).toBe(true)
-        expect(staticGroup.mesh.visible).toBe(false)
-        expect(staticGroup.lodMesh?.visible).toBe(true)
-        expect(resources.isMeshDisplayed(staticGroup.mesh)).toBe(true)
-
-        // Ghost veil + Explode -> Collapse -> Re-enter LOD must keep ghostMesh world bounds synced with lodMesh (Astra #2 / Opus #2).
         resources.setAppearance(new Map(), new Set(), new Set([1000]), false, new Set())
+        expect(drawnAt(staticGroup.ghostMesh!, 5_500)).toEqual(full)
+        expect(drawnAt(staticGroup.ghostMesh!, 7_000)).toEqual(lod)
+
+        // Explode swaps in Float32 positions; both levels and full-detail CPU reads survive it.
         resources.setVerticalOffsets(new Map([[1000, 5]]))
-        expect(resources.updateChunkLod(camera, 900)).toBe(false)
-        expect(staticGroup.lodActive).toBe(false)
-        resources.setVerticalOffsets(new Map())
-        expect(resources.updateChunkLod(camera, 900)).toBe(true)
-        expect(staticGroup.lodActive).toBe(true)
-        const ghostBox = new Box3().setFromBufferAttribute(staticGroup.ghostMesh!.geometry.getAttribute('position') as import('three').BufferAttribute).applyMatrix4(staticGroup.ghostMesh!.matrixWorld)
-        const lodBox = new Box3().setFromBufferAttribute(staticGroup.lodMesh!.geometry.getAttribute('position') as import('three').BufferAttribute).applyMatrix4(staticGroup.lodMesh!.matrixWorld)
-        expect(ghostBox.max.x).toBeCloseTo(lodBox.max.x, 1)
-        expect(ghostBox.max.y).toBeCloseTo(lodBox.max.y, 1)
-        expect(ghostBox.max.z).toBeCloseTo(lodBox.max.z, 1)
-        expect(ghostBox.max.x).toBeGreaterThan(50)
-
-        // Selecting an item in that chunk forces full detail even while camera stays far.
-        resources.setAppearance(new Map(), new Set(), new Set(), false, new Set([1000]))
-        expect(resources.updateChunkLod(camera, 900)).toBe(true)
-        expect(staticGroup.lodActive).toBe(false)
-        expect(staticGroup.mesh.visible).toBe(true)
-        expect(staticGroup.lodMesh?.visible).toBe(false)
-
-        // Clearing selection returns chunk to LOD; moving camera close restores full detail.
-        resources.setAppearance(new Map(), new Set(), new Set(), false, new Set())
-        expect(resources.updateChunkLod(camera, 900)).toBe(true)
-        expect(staticGroup.lodActive).toBe(true)
-        camera.position.set(150, 70, 200)
-        camera.updateMatrixWorld(true)
-        expect(resources.updateChunkLod(camera, 900)).toBe(true)
-        expect(staticGroup.lodActive).toBe(false)
-        expect(staticGroup.mesh.visible).toBe(true)
+        expect(mesh.geometry.getAttribute('position').normalized).toBe(false)
+        expect(mesh.geometry.drawRange).toEqual(full)
+        for (const target of [mesh, staticGroup.ghostMesh!]) {
+          expect(drawnAt(target, 5_500)).toEqual(full)
+          expect(drawnAt(target, 7_000)).toEqual(lod)
+        }
       }
     } finally {
       resources.dispose()
