@@ -72,13 +72,13 @@ function buildElements(elements: Box[][]) {
   })
   const p = Float32Array.from(positions), s = Float32Array.from(slots), source = Uint16Array.from(indices)
   const built = buildChunkLod(p, s, source, 0, 0, 0)
-  /** Surface per element in square metres. */
+  /** Surface per element that faces the Y axis, in square metres. */
   const surface = (list: Uint16Array) => {
     const areas = elements.map(() => 0)
     const corner = (v: number) => new Vector3().fromArray(p, v * 3)
     for (let i = 0; i < list.length; i += 3) {
       const a = corner(list[i]!)
-      areas[s[list[i]!]!]! += corner(list[i + 1]!).sub(a).cross(corner(list[i + 2]!).sub(a)).length() / 2
+      areas[s[list[i]!]!]! += Math.abs(corner(list[i + 1]!).sub(a).cross(corner(list[i + 2]!).sub(a)).y) / 2
     }
     return areas
   }
@@ -92,6 +92,9 @@ const block: Box[] = [[0, 900, 0, 120, 60, 90]]
 describe('static chunk LOD', () => {
   it.each<[string, Box[]]>([
     ['window bands', range(30).map((i) => [0, 0, 1.6 + i * 3.02, 60, 0.3, 2.2])],
+    ['window bands between large floors', range(30).flatMap((i): Box[] => [
+      [0, 0, 1.6 + i * 3.02, 60, 0.3, 2.2], [0, 1, i * 3.02, 60, 60, 0.3],
+    ])],
     ['small facade panels', range(2_400).map((i) => [(i % 40) * 1.5, 0, Math.floor(i / 40) * 1.5, 1.4, 0.1, 1.4])],
     ['a steel frame', range(60).map((i) => [(i % 20) * 10, Math.floor(i / 20) * 15, 0, 0.4, 0.4, 60])],
   ])('keeps the surface of an element made of %s', (_name, element) => {

@@ -31,9 +31,9 @@ const LOD_MAX_CELL_PIXELS = 0.7
 const MIN_CHUNK_TRIANGLES = 4_096
 /** The coarse level has to drop at least a fifth of the triangles. */
 const MAX_KEPT_SHARE = 0.8
-/** A slot that would lose more than this share of its surface keeps its own triangles. */
+/** A slot that would lose more than this share of its surface along any axis keeps its own triangles. */
 const MAX_SLOT_LOSS = 0.5
-/** Slots with less surface than this (two cells, about a pixel) may lose all of it... */
+/** Slots with less surface than this along an axis (two cells, about a pixel) may lose all of it... */
 const SMALL_SLOT_AREA = 2 * LOD_CELL_SIZE ** 2
 /** ...unless they add up to more than this share of the chunk. */
 const MAX_CHUNK_LOSS = 0.25
@@ -101,18 +101,23 @@ function clusterVertices(
   return first
 }
 
-function triangleArea(p: Float32Array, a: number, b: number, c: number): number {
+type AxisAreas = [x: number, y: number, z: number]
+
+/** Add the triangle's area as seen along each axis. */
+function addArea(sum: AxisAreas, p: Float32Array, a: number, b: number, c: number): void {
   a *= 3; b *= 3; c *= 3
   const ux = p[b]! - p[a]!, uy = p[b + 1]! - p[a + 1]!, uz = p[b + 2]! - p[a + 2]!
   const vx = p[c]! - p[a]!, vy = p[c + 1]! - p[a + 1]!, vz = p[c + 2]! - p[a + 2]!
-  const x = uy * vz - uz * vy, y = uz * vx - ux * vz, z = ux * vy - uy * vx
-  return Math.sqrt(x * x + y * y + z * z) / 2
+  sum[0] += Math.abs(uy * vz - uz * vy) / 2
+  sum[1] += Math.abs(uz * vx - ux * vz) / 2
+  sum[2] += Math.abs(ux * vy - uy * vx) / 2
 }
 
 /**
  * Write the coarse triangles to `target`: re-indexed through `first`, without
- * collapsed and repeated ones. Returns the index count and the share of the
- * chunk's surface that is gone.
+ * collapsed and repeated ones. Returns the index count and the largest share of
+ * the chunk's surface that is gone along any axis. Counting per axis keeps
+ * large floors from hiding the loss of a facade.
  */
 function collapseTriangles(
   positions: Float32Array,
@@ -121,41 +126,45 @@ function collapseTriangles(
   first: Uint16Array,
   target: Uint16Array,
 ): { count: number; loss: number } {
-  let count = 0, chunkArea = 0, chunkLost = 0
+  let count = 0
+  const chunkArea: AxisAreas = [0, 0, 0], chunkLost: AxisAreas = [0, 0, 0]
+  const area: AxisAreas = [0, 0, 0], kept: AxisAreas = [0, 0, 0]
   for (let begin = 0, end = 0; begin < source.length; begin = end) {
     const slot = slots[source[begin]!]
     while (end < source.length && slots[source[end]!] === slot) end += 3
     resetTable((end - begin) / 3)
     const slotStart = count
-    let area = 0, kept = 0
+    area.fill(0)
+    kept.fill(0)
     for (let i = begin; i < end; i += 3) {
-      const own = triangleArea(positions, source[i]!, source[i + 1]!, source[i + 2]!)
-      area += own
+      addArea(area, positions, source[i]!, source[i + 1]!, source[i + 2]!)
       const a = first[source[i]!]!, b = first[source[i + 1]!]!, c = first[source[i + 2]!]!
       if (a === b || b === c || a === c) continue
       const low = Math.min(a, b, c), high = Math.max(a, b, c), middle = a + b + c - low - high
       const before = entries
       getOrInsert((low * 65536 + middle) * 65536 + high, low, middle, high, 0)
       if (entries === before) {
-        kept += own // still covered by its twin
+        // Still covered by its twin.
+        addArea(kept, positions, source[i]!, source[i + 1]!, source[i + 2]!)
         continue
       }
-      kept += triangleArea(positions, a, b, c)
+      addArea(kept, positions, a, b, c)
       target[count] = a
       target[count + 1] = b
       target[count + 2] = c
       count += 3
     }
-    let lost = Math.max(0, area - kept)
-    if (area > SMALL_SLOT_AREA && lost > area * MAX_SLOT_LOSS) {
+    if (area.some((own, axis) => own > SMALL_SLOT_AREA && own - kept[axis]! > own * MAX_SLOT_LOSS)) {
       target.set(source.subarray(begin, end), slotStart)
       count = slotStart + end - begin
-      lost = 0
+      for (let axis = 0; axis < 3; axis++) kept[axis] = area[axis]!
     }
-    chunkArea += area
-    chunkLost += lost
+    for (let axis = 0; axis < 3; axis++) {
+      chunkArea[axis]! += area[axis]!
+      chunkLost[axis]! += Math.max(0, area[axis]! - kept[axis]!)
+    }
   }
-  return { count, loss: chunkLost / chunkArea }
+  return { count, loss: Math.max(...chunkLost.map((lost, axis) => lost / (chunkArea[axis]! || 1))) }
 }
 
 /** Append the coarse level after the chunk's own indices, if it is worth having. */
@@ -173,7 +182,7 @@ export function buildChunkLod(
   combined.set(indices)
   const first = clusterVertices(positions, slots, minX, minY, minZ)
   const { count, loss } = collapseTriangles(positions, indices, slots, first, combined.subarray(start))
-  if (count === 0 || count > start * MAX_KEPT_SHARE || loss > MAX_CHUNK_LOSS) return { indices, lod: null }
+  if (count === 0 || count > start * MAX_KEPT_SHARE || !(loss <= MAX_CHUNK_LOSS)) return { indices, lod: null }
   return { indices: combined.slice(0, start + count), lod: { start, count } }
 }
 
