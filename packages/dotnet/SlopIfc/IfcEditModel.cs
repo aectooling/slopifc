@@ -170,7 +170,7 @@ public sealed partial class IfcEditModel : IIfcReader
         }
     }
 
-    public static ulong NativeFeatures => EditNative.AbiVersion() == 1 ? EditNative.Features() : 0;
+    public static ulong NativeFeatures => EditNative.AbiVersion() == EditNative.ExpectedAbiVersion ? EditNative.Features() : 0;
 
     internal static void Require(ulong features)
     {

@@ -373,7 +373,10 @@ fn write(
     try w.print("  instances: {d}\n", .{file.instanceCount()});
 
     const strict = if (geom_opts.diagnostics) |report| report.mode == .strict else false;
-    var out_file = try Output.open(io, out_path, strict);
+    var out_file = Output.open(io, out_path, strict) catch |e| {
+        try err.print("convert: cannot write '{s}': {s}\n", .{ out_path, @errorName(e) });
+        return e;
+    };
     defer out_file.deinit(io);
     // 512KB buffer — large OBJ exports otherwise syscall-bound.
     const buf = try allocator.alloc(u8, 512 * 1024);
@@ -422,20 +425,25 @@ fn write(
         err.print("convert: {s} export failed: {s}\n", .{ @tagName(fmt), @errorName(e) }) catch {};
         return e;
     };
+    var incomplete = false;
     if (default_reporting) {
         try printGeometryCoverage(err, &default_report);
         const counts = default_report.counts;
         if (counts.failed_items != 0 or counts.products[@backingInt(slopifc.geom.diagnostics.Outcome.failed)] != 0 or
             counts.reasons[@backingInt(slopifc.geom.diagnostics.Reason.invalid_geometry)] != 0)
         {
-            try err.print("convert: {s} export failed: IncompleteGeometry\n", .{@tagName(fmt)});
-            return error.IncompleteGeometry;
+            // The rest of the model is worth having: write it, and report status 3.
+            try err.print("convert: {s} export is missing geometry: IncompleteGeometry\n", .{@tagName(fmt)});
+            incomplete = true;
         }
     }
     try out_writer.flush();
     if (mtl_writer_storage) |*writer| try writer.flush();
     const staged_mtl: ?*Io.File.Atomic = if (mtl_file) |*mtl| mtl.atomic() else null;
-    if (out_file.atomic()) |main| try publish(ctx, main, staged_mtl) else if (staged_mtl) |mtl| try mtl.replace(io);
+    (if (out_file.atomic()) |main| publish(ctx, main, staged_mtl) else if (staged_mtl) |mtl| mtl.replace(io)) catch |e| {
+        try err.print("convert: cannot replace '{s}', which another program may have open: {s}\n", .{ out_path, @errorName(e) });
+        return e;
+    };
     if (result.stats) |stats| try printExportStats(w, stats);
     switch (result.step_mode) {
         .faceted_brep => try w.print("  STEP mode: faceted B-Rep\n", .{}),
@@ -444,6 +452,7 @@ fn write(
     }
 
     try w.print("  wrote: {s}{s}\n", .{ out_path, if (fmt == .obj) " (+ .mtl sidecar)" else "" });
+    if (incomplete) return error.IncompleteGeometry;
 }
 
 fn printGeometryCoverage(writer: *Io.Writer, report: *const slopifc.geom.diagnostics.Report) !void {

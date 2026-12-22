@@ -129,14 +129,15 @@ pub fn main(init: std.process.Init) !void {
     try expectContains(io, allocator, dir, "out.json", "\"entities\"");
     try check(allocator, io, exe, wd, &.{ "convert", "fixture.ifc", "--output", "out.obj" }, 0, "wrote: out.obj", null);
     try expectContains(io, allocator, dir, "out.obj", "mtllib out.mtl");
-    try check(allocator, io, exe, wd, &.{ "convert", "incomplete.ifc", "--output", "incomplete.obj" }, 3, null, "IncompleteGeometry");
+    // One failed item does not cost the rest of the model.
+    try check(allocator, io, exe, wd, &.{ "convert", "incomplete.ifc", "--output", "incomplete.obj" }, 3, "wrote: incomplete.obj", "IncompleteGeometry");
+    try expectContains(io, allocator, dir, "incomplete.obj", "mtllib incomplete.mtl");
 
     // A conversion that fails leaves the previous output as it was.
-    try dir.writeFile(io, .{ .sub_path = "good.obj", .data = "old obj" });
-    try dir.writeFile(io, .{ .sub_path = "good.mtl", .data = "old mtl" });
-    try check(allocator, io, exe, wd, &.{ "convert", "incomplete.ifc", "--output", "good.obj" }, 3, null, "IncompleteGeometry");
-    try expectBytes(io, allocator, dir, "good.obj", "old obj");
-    try expectBytes(io, allocator, dir, "good.mtl", "old mtl");
+    try dir.writeFile(io, .{ .sub_path = "good.glb", .data = "old glb" });
+    try dir.writeFile(io, .{ .sub_path = "empty.ifc", .data = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCPERSON($,'Name',$,$,$,$,$,$);\nENDSEC;\nEND-ISO-10303-21;\n" });
+    try check(allocator, io, exe, wd, &.{ "convert", "empty.ifc", "--output", "good.glb" }, 3, null, "glb export failed");
+    try expectBytes(io, allocator, dir, "good.glb", "old glb");
     // Output appends to a file the shell opened for that, not over its start.
     try dir.writeFile(io, .{ .sub_path = "log.txt", .data = "earlier line, longer than the version text that follows it\n" });
     const append = try allocator.print("@\"{s}\" version >> log.txt\r\n", .{exe});

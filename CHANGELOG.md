@@ -24,7 +24,7 @@
 - **Breaking:** mutation results no longer report history bytes. Read them from `get_state()` (Python), `GetState()` (.NET) or `slopifc_native_edit_get_state` (C).
 - File errors name the path and the cause, such as a read-only target or a missing folder. Column errors name the column.
 - Refuse property records with missing attributes instead of reading past them.
-- A failed `zigcconvert convert` writes no output and leaves an existing file as it was. This includes status 3 for failed items; use best effort to keep partial geometry.
+- A `zigcconvert convert` that stops with an error leaves an existing output file as it was. Failed items still return status 3 and write the rest of the model.
 - `zigcconvert` output appends when the shell opened the file for appending.
 - A Python transaction that is begun and then dropped no longer locks the model.
 

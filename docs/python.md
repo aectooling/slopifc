@@ -118,7 +118,7 @@ with slopifc.open("bridge.ifc") as model:  # FILE_SCHEMA(('IFC4X2'))
 
 `slopifc.open_for_edit(path)`, `slopifc.open_for_edit_bytes(data)` and
 `slopifc.create(schema="IFC4", ...)` return an `EditableFile`: a native edit
-session over the [edit ABI v1](plans/ifc-write-edit-m5/bindings.md) in
+session over the [edit ABI v2](plans/ifc-write-edit-m5/bindings.md) in
 `include/slopifc_native.h`, which the wheel ships. Each method is atomic,
 publishes at most once and mirrors its `@slopifc/wasm` counterpart in
 snake_case (`set_attribute`, `set_property`, `add_property_set`, `undo`,

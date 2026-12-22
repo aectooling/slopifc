@@ -612,7 +612,7 @@ def test_column_errors_name_the_column():
             model.add_triangle_meshes([[0., 0., 0.]], [[0, 0, 0]], [0, 9], [0, 1], [1])
 
 
-def test_dropped_transaction_does_not_lock_the_model():
+def test_dropped_transaction_does_not_lock_the_model(tmp_path):
     with slopifc.open_for_edit(WALL) as model:
         transaction = model.transaction().begin()
         transaction.stage_attributes([(20, 2, "Lost")])
@@ -623,6 +623,14 @@ def test_dropped_transaction_does_not_lock_the_model():
         model.set_attribute(20, "Name", "Kept")
         assert model.by_id(20).Name == "Kept"
         assert model.get_revision() == 1
+        # Saving is a next call too.
+        for save in (lambda: model.release_save(model.save_buffered(expected_revision=1)),
+                     lambda: model.write_to(io.BytesIO(), expected_revision=1).release(),
+                     lambda: model.save(tmp_path / "saved.ifc")):
+            transaction = model.transaction().begin()
+            del transaction
+            gc.collect()
+            save()
 
 
 def test_author_storeys_and_spaces(tmp_path):

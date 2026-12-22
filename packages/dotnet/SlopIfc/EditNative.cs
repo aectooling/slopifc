@@ -498,9 +498,11 @@ internal static unsafe partial class EditNative
         if (HasCheckedClose) CheckCompare(CloseChecked(0, out var error), error);
     }
 
+    internal const uint ExpectedAbiVersion = 2;
+
     internal static void EnsureFeatures()
     {
-        if (AbiVersion() != 1) throw new IfcException("SlopIfc native edit ABI mismatch: managed binding requires 1.");
+        if (AbiVersion() != ExpectedAbiVersion) throw new IfcException($"SlopIfc native edit ABI mismatch: managed binding requires {ExpectedAbiVersion}.");
         const ulong required = FeatureOverlayBase | FeatureEditListV1;
         if ((Features() & required) != required)
             throw new IfcException("The loaded SlopIfc native library lacks frozen bases and edit lists.");

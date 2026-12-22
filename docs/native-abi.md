@@ -7,8 +7,10 @@ curves, outlines, prisms, placements, boxes and grid axes without tessellation.
 prefix. `include/slopifc_native.h` is the public contract for 64-bit Windows,
 macOS, and Linux callers. `slopifc_native_abi_version()` returns 1 and the
 package version is 0.2.3. A change to an existing signature, field offset, or
-meaning requires an ABI version bump. Additive exports preserve version 1.
-Clients must check the version before calling any other operation.
+meaning requires an ABI version bump. Additive exports preserve the version.
+Clients must check it before calling any other operation. The
+`slopifc_native_edit_*` functions have a version of their own:
+`slopifc_native_edit_abi_version()` returns 2. Their descriptors carry version 1.
 
 The additive `slopifc_native_georeferencing` create/get-JSON/close functions
 return an owned report with explicit per-operation statuses and matrices. They

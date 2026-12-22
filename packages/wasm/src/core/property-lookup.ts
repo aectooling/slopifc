@@ -29,7 +29,8 @@ export function createPropertyNameLookup(entities: IfcEntityStore, products: rea
   if (owners) for (const id of requested) {
     for (const relationId of owners(id, 'product')) {
       const relation = entities.get(relationId)
-      if (relation && relation.getAttributeCount() >= 6) append(direct, id, refs(relation.get('RelatingPropertyDefinition')))
+      // The index also holds IFC2X3's IfcRelOverridesProperties, which the pass below does not read.
+      if (relation?.getTypeName().toUpperCase() === 'IFCRELDEFINESBYPROPERTIES' && relation.getAttributeCount() >= 6) append(direct, id, refs(relation.get('RelatingPropertyDefinition')))
     }
     for (const type of owners(id, 'assigned-type')) append(inherited, id, typeSets(type))
   }

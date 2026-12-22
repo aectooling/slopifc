@@ -16,7 +16,9 @@ _i32 = ctypes.c_int32
 _i64 = ctypes.c_int64
 _ptr = ctypes.c_void_p
 
-ABI_VERSION = 1
+ABI_VERSION = 2
+# Every descriptor carries its own version.
+DESCRIPTOR_VERSION = 1
 VALUE_WIRE_VERSION = 1
 ABSENT = 2**64 - 1
 
@@ -526,7 +528,7 @@ class CompareView(ctypes.Structure):
 
 def init(structure):
     """Return ``structure`` with its version header filled."""
-    structure.abi_version = ABI_VERSION
+    structure.abi_version = DESCRIPTOR_VERSION
     structure.descriptor_size = ctypes.sizeof(type(structure))
     return structure
 

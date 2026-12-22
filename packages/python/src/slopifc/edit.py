@@ -1968,19 +1968,20 @@ class EditableFile:
             except IfcEditError:
                 pass  # closed, or a staged failure already ended it
 
-    def _call(self, name: str, *args) -> _Result:
+    def _acquire(self):
         if self._dropped:
             self._abort_dropped()
-        pointer = self._gate.acquire()
+        return self._gate.acquire()
+
+    def _call(self, name: str, *args) -> _Result:
+        pointer = self._acquire()
         try:
             return _call(getattr(_lib, name), pointer, *args)
         finally:
             self._gate.release()
 
     def _check(self, name: str, *args) -> None:
-        if self._dropped:
-            self._abort_dropped()
-        pointer = self._gate.acquire()
+        pointer = self._acquire()
         try:
             _check(getattr(_lib, name), pointer, *args)
         finally:
@@ -2936,7 +2937,7 @@ class EditableFile:
         options = _options(expected_revision, no_replace=no_replace, verification_timeout_ms=verification_timeout_ms)
         out, receipt, err = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
         with _borrow_token(cancellation, options):
-            pointer = self._gate.acquire()
+            pointer = self._acquire()
             try:
                 status = _lib.slopifc_native_edit_save_publish_path(
                     pointer, data, len(data), ctypes.byref(options),
@@ -2976,7 +2977,7 @@ class EditableFile:
     def _save_buffered(self, revision: int) -> BufferedSave:
         options = _options(revision)
         out, save, err = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
-        pointer = self._gate.acquire()
+        pointer = self._acquire()
         try:
             status = _lib.slopifc_native_edit_save_buffered(pointer, ctypes.byref(options), ctypes.byref(out),
                                                             ctypes.byref(save), ctypes.byref(err))
@@ -3025,7 +3026,7 @@ class EditableFile:
         save, err = ctypes.c_void_p(), ctypes.c_void_p()
         # A successful save_begin retains the token for the pull stream.
         with _borrow_token(cancellation, options):
-            pointer = self._gate.acquire()
+            pointer = self._acquire()
             try:
                 status = _lib.slopifc_native_edit_save_begin(pointer, int(chunk_size), ctypes.byref(options),
                                                              ctypes.byref(save), ctypes.byref(err))

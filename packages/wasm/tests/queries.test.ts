@@ -23,6 +23,21 @@ const source = ifc([
 ])
 const withSchema = (schema: string) => new TextEncoder().encode(new TextDecoder().decode(source).replace("'IFC4'", `'${schema}'`))
 
+it('does not edit a set that only IfcRelOverridesProperties assigns', async () => {
+  const model = await (await createSlopIfc({ wasmBinary })).open(new TextEncoder().encode(new TextDecoder().decode(ifc([
+    "#1=IFCPROJECT('0Yj$4Ad$L9QuMOSyGoOAgE',$,'Proj',$,$,$,$,$,$);",
+    "#10=IFCWALL('2Ab$4Ad$L9QuMOSyGoOAgE',$,'Wall',$,$,$,$,$);",
+    "#20=IFCPROPERTYSINGLEVALUE('Status',$,IFCLABEL('Old'),$);",
+    "#21=IFCPROPERTYSET('3Ab$4Ad$L9QuMOSyGoOAgE',$,'Pset',$,(#20));",
+    "#22=IFCRELOVERRIDESPROPERTIES('4Ab$4Ad$L9QuMOSyGoOAgE',$,$,$,(#10),#21,(#20));",
+  ])).replace("'IFC4'", "'IFC2X3'")))
+  try {
+    expect(model.findPropertyByName(10n, 'Pset', 'Status')).toBeUndefined()
+    expect(() => model.edit.setProperty(10n, 'Pset', 'Status', 'New')).toThrow(/has no set 'Pset'/)
+    expect(model.edit.getRevision()).toBe(0n)
+  } finally { model.close() }
+})
+
 /** Every access path of a selection must agree on membership and order. */
 function idsOf(selection: IfcEntitySelection) {
   const ids = Array.from(selection.expressIDs(), BigInt)

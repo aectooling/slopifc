@@ -688,7 +688,7 @@ pub fn expected(options: Options) ?u64 {
 }
 
 pub export fn slopifc_native_edit_abi_version() u32 {
-    return 1;
+    return 2;
 }
 /// Session ABI, committed reads and guarded path publication (bits 0-6).
 /// #386 (M5-2) owns bits 7-13 and #391 (M5-3) bits 14-20; M6 A1a pinned
