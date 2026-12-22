@@ -5,6 +5,7 @@ const parser = @import("parser/parser.zig");
 const File = parser.IfcFile;
 const Schema = @import("schema/metadata.zig").Schema;
 const geometry = @import("native_geometry.zig");
+const file_error = @import("file_error.zig");
 const validator = @import("validator.zig");
 comptime {
     _ = @import("native_clash.zig");
@@ -115,11 +116,12 @@ pub export fn slopifc_native_open_path(path: ?[*]const u8, len: u64, out: ?*?*Fi
     defer threaded.deinit();
     f.* = parser.parseFile(threaded.io(), a, name) catch |err| {
         a.destroy(f);
+        var message: [file_error.max_bytes]u8 = undefined;
         return fail(switch (err) {
             error.OutOfMemory => 5,
             error.FileNotFound, error.AccessDenied, error.IsDir, error.IoError, error.FileTooBig => 4,
             else => 3,
-        }, @errorName(err));
+        }, file_error.describe(&message, err, .open, name) orelse @errorName(err));
     };
     o.* = f;
     return success();

@@ -113,7 +113,7 @@ internal struct EditState
 {
     public uint Lifecycle, Dirty;
     public ulong Revision, SavedRevision, StorageGeneration, EntityCount, SlotHighWater, UndoCount, RedoCount,
-        HistoryBytes, RequestedBytes, PeakRequestedBytes, OwnerGeneration;
+        RequestedBytes, PeakRequestedBytes, OwnerGeneration;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -139,6 +139,7 @@ internal struct EditResultView
     public EditChange Change;
     public EditClearPreflight Preflight;
     public NativeSpan Bytes;
+    public ulong HistoryBytes;
 }
 
 [StructLayout(LayoutKind.Sequential)]

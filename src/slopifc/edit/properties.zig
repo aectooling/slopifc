@@ -27,7 +27,8 @@ pub fn validGlobalId(id: []const u8) bool {
     return true;
 }
 const IDs = std.ArrayList(u64);
-const Owner = struct { id: u64, type_object: bool, products: []const u64 };
+/// A holder of a property set: a type object (null) or an occurrence relationship.
+const Owner = struct { id: u64, relationship: ?*Relationship };
 const Owners = std.ArrayList(Owner);
 fn appendCompact(comptime T: type, items: *std.ArrayList(T), a: std.mem.Allocator, item: T) !void {
     if (items.items.len == items.capacity) try items.ensureTotalCapacityPrecise(a, @max(@as(usize, 1), items.capacity * 2));
@@ -137,6 +138,75 @@ const EditIdContext = struct {
 fn IdMap(comptime V: type) type {
     return std.HashMapUnmanaged(u64, V, EditIdContext, std.hash_map.default_max_load_percentage);
 }
+/// One IfcRelDefinesBy* record as parsed once per transaction.
+pub const Relationship = struct {
+    id: u64,
+    definitions: []const u64,
+    /// Written order. A product that moved to a split stays listed here and
+    /// leaves `live`, so a move costs the same however many members there are.
+    members: []const u64,
+    live: IdMap(void) = .empty,
+    changed: bool = false,
+
+    pub fn has(self: *const Relationship, product: u64) bool {
+        return self.live.contains(product);
+    }
+};
+/// The relationships a transaction has read, with their pending member moves.
+/// Thousands of elements can share one relationship: it is parsed on first use
+/// and written once by `write`, however many edits take members out of it.
+/// Until then its staged record is stale, so consecutive batches of one
+/// transaction share this, and anything else must run after `write`.
+pub const Memberships = struct {
+    arena: std.heap.ArenaAllocator,
+    relationships: IdMap(*Relationship) = .empty,
+    changed: std.ArrayList(*Relationship) = .empty,
+    /// Relationships that gained members the reference index cannot see yet.
+    extended: std.ArrayList(u64) = .empty,
+
+    pub fn init(allocator: std.mem.Allocator) Memberships {
+        return .{ .arena = .init(allocator) };
+    }
+    pub fn deinit(self: *Memberships) void {
+        self.arena.deinit();
+    }
+    pub fn get(self: *Memberships, o: *edit.EditOverlay, base: edit.Base, id: u64) !*Relationship {
+        if (self.relationships.get(id)) |known| return known;
+        const a = self.arena.allocator();
+        const text = try record(o, base, id);
+        const definitions = try references(a, edit.EditOverlay.attr(text, 5) orelse return error.InvalidPropertyGraph);
+        const members = try references(a, edit.EditOverlay.attr(text, 4) orelse return error.InvalidPropertyGraph);
+        const item = try a.create(Relationship);
+        item.* = .{ .id = id, .definitions = definitions, .members = members };
+        try item.live.ensureTotalCapacity(a, @intCast(members.len));
+        for (members) |member| item.live.putAssumeCapacity(member, {});
+        try self.relationships.put(a, id, item);
+        return item;
+    }
+    fn change(self: *Memberships, item: *Relationship) !void {
+        if (item.changed) return;
+        try self.changed.append(self.arena.allocator(), item);
+        item.changed = true;
+    }
+    /// Stage every changed relationship and forget them all.
+    pub fn write(self: *Memberships, o: *edit.EditOverlay, base: edit.Base) !void {
+        errdefer o.abort();
+        const a = self.arena.allocator();
+        for (self.changed.items) |item| {
+            if (item.live.count() == 0) {
+                try o.delete(base, try rowFor(o, base, item.id));
+                continue;
+            }
+            var values: std.ArrayList(Value) = .empty;
+            for (item.members) |member| if (item.has(member)) try values.append(a, .{ .ref = member });
+            try o.setAttribute(base, item.id, 4, .{ .list = values.items });
+        }
+        self.relationships = .empty;
+        self.changed = .empty;
+        self.extended = .empty;
+        _ = self.arena.reset(.free_all);
+    }
+};
 /// Exact membership of a target set, behind a range check and either one
 /// equality (a single target) or a two-probe 32 KiB Bloom filter, so most
 /// scanned references cost no hash-map probe. No false negatives.
@@ -398,7 +468,7 @@ pub fn referenceOwners(o: *edit.EditOverlay, base: edit.Base, id: u64, kind: u32
                 if (containsReference(edit.EditOverlay.attr(text, 4) orelse continue, id)) try result.append(a, holder);
             },
             4 => {
-                if (containsReference(edit.EditOverlay.attr(text, 4) orelse continue, id)) try result.appendSlice(a, try references(a, edit.EditOverlay.attr(text, 5).?));
+                if (containsReference(edit.EditOverlay.attr(text, 4) orelse continue, id)) try result.appendSlice(a, try references(a, edit.EditOverlay.attr(text, 5) orelse continue));
             },
             else => unreachable,
         }
@@ -613,7 +683,8 @@ pub const GuidSource = struct {
 pub const HolderProperty = struct { name: []const u8, value: Value, value_type: ?[]const u8 = null };
 
 /// One helper batch is one transaction. A batch can contain several value edits;
-/// memberships are accumulated and each relationship is serialized once at flush.
+/// memberships are accumulated and each relationship is serialized once at flush,
+/// or by the owner of `shared` when several batches share one transaction.
 pub const Batch = struct {
     o: *edit.EditOverlay,
     base: edit.Base,
@@ -632,9 +703,24 @@ pub const Batch = struct {
     minted: std.AutoHashMapUnmanaged([22]u8, u32) = .empty,
     definition_routes: std.AutoHashMapUnmanaged(u64, u64) = .empty,
     source_properties: std.AutoHashMapUnmanaged(u64, []const u64) = .empty,
-    routes: std.AutoHashMapUnmanaged(struct { product: u64, set: u64 }, u64) = .empty,
+    /// Per product: the sets later edits of this batch must write instead.
+    routes: std.AutoHashMapUnmanaged(u64, std.ArrayList(Route)) = .empty,
     product_types: std.AutoHashMapUnmanaged(u64, []const u64) = .empty,
-    memberships: std.AutoHashMapUnmanaged(u64, []const u64) = .empty,
+    own: Memberships,
+    shared: ?*Memberships = null,
+    const Route = struct { from: u64, to: u64 };
+    fn routeOf(self: *const Batch, product: u64, set: u64) ?u64 {
+        const list = self.routes.get(product) orelse return null;
+        for (list.items) |route| if (route.from == set) return route.to;
+        return null;
+    }
+    fn putRoute(self: *Batch, list: *std.ArrayList(Route), from: u64, to: u64) !void {
+        for (list.items) |*route| if (route.from == from) {
+            route.to = to;
+            return;
+        };
+        try list.append(self.a(), .{ .from = from, .to = to });
+    }
     pub fn init(o: *edit.EditOverlay, base: edit.Base, entropy: []const u8) !Batch {
         if (o.pending == null) return error.NoTransaction;
         try o.ensureReferenceIndexForHelper(base);
@@ -642,13 +728,20 @@ pub const Batch = struct {
     }
     pub fn initWithoutPreparingIndex(o: *edit.EditOverlay, base: edit.Base, entropy: []const u8) !Batch {
         if (o.pending == null) return error.NoTransaction;
-        return .{ .o = o, .base = base, .arena = .init(o.allocator), .entropy = entropy };
+        return .{ .o = o, .base = base, .arena = .init(o.allocator), .own = .init(o.allocator), .entropy = entropy };
     }
     pub fn deinit(self: *Batch) void {
+        self.own.deinit();
         self.arena.deinit();
     }
     fn a(self: *Batch) std.mem.Allocator {
         return self.arena.allocator();
+    }
+    fn memberships(self: *Batch) *Memberships {
+        return self.shared orelse &self.own;
+    }
+    fn relationshipOf(self: *Batch, id: u64) !*Relationship {
+        return self.memberships().get(self.o, self.base, id);
     }
     fn recordValueRoutes(self: *Batch, selected_ids: []const u64, target_set: u64, target_property: u64) !void {
         if (!self.collect_results) return;
@@ -746,6 +839,11 @@ pub const Batch = struct {
     fn holders(self: *Batch, target: u64) ![]const u64 {
         return self.o.referenceHolders(self.base, target, self.a());
     }
+    fn soleHolder(self: *Batch, target: u64, holder: u64) !bool {
+        if (self.o.reference_index) |*index| return index.soleHolder(self.o, self.base, target, try rowFor(self.o, self.base, holder), self.a());
+        const all = try self.holders(target);
+        return all.len == 1 and all[0] == holder;
+    }
     fn ownersFor(self: *Batch, set: u64) ![]const Owner {
         var result: Owners = .empty;
         for (try self.holders(set)) |id| {
@@ -754,55 +852,67 @@ pub const Batch = struct {
             const t = state.record.type_id;
             const typed = reference.isA(self.base, t, "IFCTYPEOBJECT");
             if (!typed and !reference.isA(self.base, t, "IFCRELDEFINESBYPROPERTIES")) continue;
-            const definitions = try references(self.a(), edit.EditOverlay.attr(self.o.bytes(self.base, state.record), 5) orelse return error.InvalidPropertyGraph);
-            if (!contains(definitions, set)) continue;
-            try result.append(self.a(), .{ .id = id, .type_object = typed, .products = if (typed) &.{} else try self.membersFor(id) });
+            const item = if (typed) null else try self.relationshipOf(id);
+            const definitions = if (item) |found| found.definitions else try references(self.a(), edit.EditOverlay.attr(self.o.bytes(self.base, state.record), 5) orelse return error.InvalidPropertyGraph);
+            if (contains(definitions, set)) try result.append(self.a(), .{ .id = id, .relationship = item });
         }
         return result.items;
     }
-    fn membersFor(self: *Batch, relationship_id: u64) ![]const u64 {
-        return self.memberships.get(relationship_id) orelse
-            try references(self.a(), edit.EditOverlay.attr(try record(self.o, self.base, relationship_id), 4) orelse return error.InvalidPropertyGraph);
+    const Taken = struct { relationship: *Relationship, products: IDs = .empty };
+    const Selection = struct {
+        /// The selected products that own the set directly.
+        direct: IdMap(void) = .empty,
+        /// The selection holds every member and no type object shares the set.
+        exclusive: bool = true,
+        taken: std.ArrayList(Taken) = .empty,
+    };
+    /// Where the selected products own a set. Walks the shorter side of each
+    /// relationship, so neither one large relationship nor many small ones
+    /// cost products times members.
+    fn select(self: *Batch, owners: []const Owner, ids: []const u64) !Selection {
+        var result: Selection = .{};
+        var wanted: IdMap(void) = .empty;
+        try wanted.ensureTotalCapacity(self.a(), @intCast(ids.len));
+        for (ids) |id| wanted.putAssumeCapacity(id, {});
+        for (owners) |owner| {
+            const item = owner.relationship orelse {
+                result.exclusive = false;
+                continue;
+            };
+            var taken: Taken = .{ .relationship = item };
+            if (item.live.count() < ids.len) {
+                var live = item.live.keyIterator();
+                while (live.next()) |id| if (wanted.contains(id.*)) try taken.products.append(self.a(), id.*);
+            } else for (ids) |id| if (item.has(id)) try taken.products.append(self.a(), id);
+            if (taken.products.items.len != item.live.count()) result.exclusive = false;
+            if (taken.products.items.len == 0) continue;
+            for (taken.products.items) |id| try result.direct.put(self.a(), id, {});
+            try result.taken.append(self.a(), taken);
+        }
+        return result;
     }
     fn hasType(self: *Batch, product: u64, type_id: u64) !bool {
         if (self.product_types.get(product)) |types| return contains(types, type_id);
         var types: IDs = .empty;
         for (try self.holders(product)) |id| {
             const row = try rowFor(self.o, self.base, id);
-            const state = self.o.stagedState(self.base, row);
-            if (!reference.isA(self.base, state.record.type_id, "IFCRELDEFINESBYTYPE")) continue;
-            const text = self.o.bytes(self.base, state.record);
-            if (!contains(try references(self.a(), edit.EditOverlay.attr(text, 4) orelse return error.InvalidPropertyGraph), product)) continue;
-            try types.appendSlice(self.a(), try references(self.a(), edit.EditOverlay.attr(text, 5) orelse return error.InvalidPropertyGraph));
+            if (!reference.isA(self.base, self.o.stagedState(self.base, row).record.type_id, "IFCRELDEFINESBYTYPE")) continue;
+            const item = try self.relationshipOf(id);
+            if (item.has(product)) try types.appendSlice(self.a(), item.definitions);
         }
         try self.product_types.put(self.a(), product, types.items);
         return contains(types.items, type_id);
     }
-    fn occurrenceSets(self: *Batch, product: u64, ignored: []const u64) ![]const u64 {
-        const rel_props_type = self.base.schema.entityIndex("IFCRELDEFINESBYPROPERTIES");
-        var relationships: IDs = .empty;
+    fn occurrenceSets(self: *Batch, product: u64) ![]const u64 {
+        const expected = self.base.schema.entityIndex("IFCRELDEFINESBYPROPERTIES") orelse return &.{};
+        var sets: IDs = .empty;
         for (try self.holders(product)) |id| {
             const row = try rowFor(self.o, self.base, id);
             const tid = self.o.stagedState(self.base, row).record.type_id;
-            if (rel_props_type) |expected| {
-                if (tid == expected or (tid != edit.unknown_type and self.base.schema.isA(tid, expected))) {
-                    try relationships.append(self.a(), id);
-                }
-            }
-        }
-        if (self.memberships.count() != 0) {
-            var it = self.memberships.iterator();
-            while (it.next()) |entry| if (contains(entry.value_ptr.*, product) and !contains(relationships.items, entry.key_ptr.*)) {
-                try relationships.append(self.a(), entry.key_ptr.*);
-            };
-        }
-        if (relationships.items.len == 0) return &.{};
-        var sets: IDs = .empty;
-        for (relationships.items) |id| {
-            if (contains(ignored, id) or !contains(try self.membersFor(id), product)) continue;
-            for (try references(self.a(), edit.EditOverlay.attr(try record(self.o, self.base, id), 5) orelse return error.InvalidPropertyGraph)) |set| {
-                if (!contains(sets.items, set)) try sets.append(self.a(), set);
-            }
+            if (tid != expected and (tid == edit.unknown_type or !self.base.schema.isA(tid, expected))) continue;
+            const item = try self.relationshipOf(id);
+            if (!item.has(product)) continue;
+            for (item.definitions) |set| if (!contains(sets.items, set)) try sets.append(self.a(), set);
         }
         return sets.items;
     }
@@ -1009,21 +1119,21 @@ pub const Batch = struct {
             }
             return self.editValueImpl(effective, creating);
         }
-        const Group = struct { set: u64, property: u64, missing: bool, products: IDs = .empty };
+        const Key = struct { set: u64, property: u64, missing: bool };
+        const Group = struct { key: Key, products: IDs = .empty };
         var groups: std.ArrayList(Group) = .empty;
+        var group_index: std.AutoHashMapUnmanaged(Key, usize) = .empty;
+        const owners = try self.ownersFor(request.set);
+        const owned = try self.select(owners, request.products);
         // Resolve the effective occurrence set before changing any records. A
         // later edit of another inherited property extends that same override.
         for (request.products) |product| {
-            var direct = false;
+            const direct = owned.direct.contains(product);
             var inherited = false;
-            for (try self.ownersFor(request.set)) |owner| {
-                if (owner.type_object) {
-                    if (try self.hasType(product, owner.id)) inherited = true;
-                } else if (contains(self.memberships.get(owner.id) orelse owner.products, product)) {
-                    direct = true;
-                }
-            }
-            const routed = self.routes.get(.{ .product = product, .set = request.set });
+            for (owners) |owner| if (owner.relationship == null and try self.hasType(product, owner.id)) {
+                inherited = true;
+            };
+            const routed = self.routeOf(product, request.set);
             if (!direct and !inherited and routed == null) return self.problem(product, error.ProductDoesNotOwnSet, null);
             if (!direct and routed == null and set_name == null) return self.problem(product, error.UnnamedInheritedPropertySet, null);
             var target = routed orelse request.set;
@@ -1041,7 +1151,7 @@ pub const Batch = struct {
                     }
                 }
             } else if (!direct) {
-                for (try self.occurrenceSets(product, &.{})) |set_id| {
+                for (try self.occurrenceSets(product)) |set_id| {
                     if (set_id == request.set) continue;
                     const text = try record(self.o, self.base, set_id);
                     const row = try rowFor(self.o, self.base, set_id);
@@ -1050,7 +1160,7 @@ pub const Batch = struct {
                     if (target != request.set) return self.problem(product, error.AmbiguousOccurrenceSet, null);
                     target = set_id;
                     missing = true;
-                    for (try references(self.a(), edit.EditOverlay.attr(text, 4).?)) |candidate| {
+                    for (try references(self.a(), edit.EditOverlay.attr(text, 4) orelse return error.InvalidPropertyGraph)) |candidate| {
                         if (sameName(try name(self.a(), try record(self.o, self.base, candidate), 0), property_name)) {
                             if (creating) return error.DuplicateProperty;
                             property = candidate;
@@ -1060,27 +1170,24 @@ pub const Batch = struct {
                     }
                 }
             }
-            var group_index: ?usize = null;
-            for (groups.items, 0..) |group, index| if (group.set == target and group.property == property and group.missing == missing) {
-                group_index = index;
-                break;
-            };
-            if (group_index == null) {
-                group_index = groups.items.len;
-                try groups.append(self.a(), .{ .set = target, .property = property, .missing = missing });
+            const slot = try group_index.getOrPut(self.a(), .{ .set = target, .property = property, .missing = missing });
+            if (!slot.found_existing) {
+                slot.value_ptr.* = groups.items.len;
+                try groups.append(self.a(), .{ .key = slot.key_ptr.* });
             }
-            try groups.items[group_index.?].products.append(self.a(), product);
+            try groups.items[slot.value_ptr.*].products.append(self.a(), product);
         }
         var result: u64 = 0;
         for (groups.items) |group| {
-            result = try self.editValueImpl(.{ .products = group.products.items, .set = group.set, .property = group.property, .value = request.value, .owner_history = request.owner_history, .value_type = request.value_type, .new_property = request.new_property }, group.missing);
+            result = try self.editValueImpl(.{ .products = group.products.items, .set = group.key.set, .property = group.key.property, .value = request.value, .owner_history = request.owner_history, .value_type = request.value_type, .new_property = request.new_property }, group.key.missing);
             for (group.products.items) |product| {
-                var it = self.routes.iterator();
-                while (it.next()) |entry| if (entry.key_ptr.product == product and entry.value_ptr.* == group.set) {
-                    entry.value_ptr.* = result;
+                const list = try self.routes.getOrPut(self.a(), product);
+                if (!list.found_existing) list.value_ptr.* = .empty;
+                for (list.value_ptr.items) |*route| if (route.to == group.key.set) {
+                    route.to = result;
                 };
-                try self.routes.put(self.a(), .{ .product = product, .set = request.set }, result);
-                try self.routes.put(self.a(), .{ .product = product, .set = group.set }, result);
+                try self.putRoute(list.value_ptr, request.set, result);
+                try self.putRoute(list.value_ptr, group.key.set, result);
             }
         }
         return result;
@@ -1126,39 +1233,23 @@ pub const Batch = struct {
         const set_text = checked.set_text;
         const property_ids = checked.property_ids;
         const owners = try self.ownersFor(request.set);
-        var exclusive = true;
+        const owned = try self.select(owners, request.products);
         var inherited = false;
-        var direct_selection = false;
-        for (owners) |owner| {
-            if (owner.type_object) {
-                exclusive = false;
-                continue;
-            }
-            const members = self.memberships.get(owner.id) orelse owner.products;
-            for (members) |product| if (!contains(request.products, product)) {
-                exclusive = false;
-            };
-        }
         for (request.products) |product| {
-            var direct = false;
-            var typed = false;
-            for (owners) |owner| {
-                if (owner.type_object) {
-                    if (try self.hasType(product, owner.id)) typed = true;
-                } else if (contains(self.memberships.get(owner.id) orelse owner.products, product)) {
-                    direct = true;
-                }
-            }
-            if (!direct and !typed and !(request.scope == .shared_definition and self.routes.contains(.{ .product = product, .set = request.set }))) return self.problem(product, error.ProductDoesNotOwnSet, null);
-            if (!direct) inherited = true else direct_selection = true;
+            if (owned.direct.contains(product)) continue;
+            const typed = for (owners) |owner| {
+                if (owner.relationship == null and try self.hasType(product, owner.id)) break true;
+            } else false;
+            if (!typed and !(request.scope == .shared_definition and self.routeOf(product, request.set) != null)) return self.problem(product, error.ProductDoesNotOwnSet, null);
+            inherited = true;
         }
         // Mixed occurrence/type ownership can share one full split set. A
         // wholly inherited selection needs only the changed property override.
-        inherited = inherited and !direct_selection;
+        inherited = inherited and owned.direct.count() == 0;
         // A set with holders outside its known owners is never written in
         // place for a product selection: that selection gets a split.
         const shared = request.scope == .shared_definition;
-        if (shared or (exclusive and !inherited)) {
+        if (shared or (owned.exclusive and !inherited)) {
             const other = try self.otherHolders(request.set, owners);
             if (shared or !other) return self.writeShared(request, missing, owners, checked, other);
         }
@@ -1178,28 +1269,26 @@ pub const Batch = struct {
             id.* = replacement;
         };
         try self.o.setAttribute(self.base, new_set, 4, try self.refsValue(ids));
-        if (!inherited) for (owners) |set_owner| {
-            if (set_owner.type_object) continue;
-            const members = self.memberships.get(set_owner.id) orelse set_owner.products;
-            var remaining: IDs = .empty;
-            var selected: IDs = .empty;
-            for (members) |product| {
-                if (contains(request.products, product)) try selected.append(self.a(), product) else try remaining.append(self.a(), product);
-            }
-            if (selected.items.len == 0) continue;
-            const definitions = try references(self.a(), edit.EditOverlay.attr(try record(self.o, self.base, set_owner.id), 5).?);
-            if (definitions.len != 1) {
+        if (!inherited) for (owned.taken.items) |taken| {
+            const item = taken.relationship;
+            if (item.definitions.len != 1) {
                 // Preserve the selected products' memberships of the other
                 // definitions in an IFC4 IfcPropertySetDefinitionSet SELECT.
                 var preserved: IDs = .empty;
-                for (definitions) |definition| if (definition != request.set) {
+                for (item.definitions) |definition| if (definition != request.set) {
                     try preserved.append(self.a(), definition);
                 };
                 if (preserved.items.len != 0) {
-                    try self.splitPropertyRelationship(set_owner.id, selected.items, preserved.items);
+                    // In member order, which the selection need not follow.
+                    var moved: IdMap(void) = .empty;
+                    for (taken.products.items) |id| try moved.put(self.a(), id, {});
+                    var selected: IDs = .empty;
+                    for (item.members) |id| if (moved.contains(id)) try selected.append(self.a(), id);
+                    try self.splitPropertyRelationship(item.id, selected.items, preserved.items);
                 }
             }
-            try self.memberships.put(self.a(), set_owner.id, try remaining.toOwnedSlice(self.a()));
+            for (taken.products.items) |id| _ = item.live.remove(id);
+            try self.memberships().change(item);
         };
         _ = try self.relationship(request.products, new_set, owner, .split_rel);
         try self.sync();
@@ -1221,16 +1310,19 @@ pub const Batch = struct {
             try self.o.setAttribute(self.base, replacement_set, 0, .{ .string = &id });
             try self.o.setAttribute(self.base, replacement_set, 1, try self.ownerValue(set_text, request.owner_history));
             for (owners) |owner| {
-                const text = try record(self.o, self.base, owner.id);
-                const definitions = try references(self.a(), edit.EditOverlay.attr(text, 5).?);
-                const replaced = try self.a().dupe(u64, definitions);
+                const definitions = if (owner.relationship) |item| item.definitions else try references(self.a(), edit.EditOverlay.attr(try record(self.o, self.base, owner.id), 5).?);
+                const replaced = try self.memberships().arena.allocator().dupe(u64, definitions);
                 for (replaced) |*definition| if (definition.* == request.set) {
                     definition.* = replacement_set;
                 };
                 const value = try self.refsValue(replaced);
-                if (owner.type_object) {
+                if (owner.relationship) |item| {
+                    item.definitions = replaced;
+                } else {
                     try self.o.setAttribute(self.base, owner.id, 5, value);
-                } else if (replaced.len == 1) {
+                    continue;
+                }
+                if (replaced.len == 1) {
                     try self.o.setAttribute(self.base, owner.id, 5, .{ .ref = replaced[0] });
                 } else {
                     try self.o.setAttribute(self.base, owner.id, 5, .{ .typed = .{ .name = "IFCPROPERTYSETDEFINITIONSET", .value = &value } });
@@ -1245,8 +1337,7 @@ pub const Batch = struct {
         // A kept record is shared by many sets: skip its holder query, which
         // would list every one of them on each write.
         const sole_owner = !missing and !kept and sole: {
-            const property_holders = try self.holders(request.property);
-            break :sole property_holders.len == 1 and property_holders[0] == request.set;
+            break :sole try self.soleHolder(request.property, request.set);
         };
         var final_property = request.property;
         if (sole_owner) {
@@ -1399,8 +1490,9 @@ pub const Batch = struct {
                 if (contains(c.ignored, id)) return;
                 const text = batch.o.bytes(batch.base, entry);
                 var sets: Definitions = .{ .text = text };
-                if (batch.memberships.get(id)) |members| {
-                    for (members) |product| try c.add(&sets, product);
+                if (batch.memberships().relationships.get(id)) |item| {
+                    var members = item.live.keyIterator();
+                    while (members.next()) |product| try c.add(&sets, product.*);
                     return;
                 }
                 if (canonicalRel(text)) |rel| {
@@ -1433,8 +1525,7 @@ pub const Batch = struct {
             // The index names each product's holders: visit those once.
             var visited: std.AutoHashMapUnmanaged(u64, void) = .empty;
             for (products_ids) |product| for (try self.holders(product)) |id| try self.visitRelationship(&visited, id, relationship_types, &collect);
-            var staged = self.memberships.keyIterator();
-            while (staged.next()) |id| try self.visitRelationship(&visited, id.*, relationship_types, &collect);
+            for (self.memberships().extended.items) |id| try self.visitRelationship(&visited, id, relationship_types, &collect);
         }
         var set_names: IdMap(?[]const u8) = .empty;
         // Multiple relationships pointing to one set are fine; two different
@@ -1561,24 +1652,23 @@ pub const Batch = struct {
         errdefer self.o.abort();
         if (additions.len != 0) try self.products(additions);
         try self.requireType(relationship_id, "IFCRELDEFINESBYPROPERTIES", error.NotPropertyRelationship);
-        const definitions = try references(self.a(), edit.EditOverlay.attr(try record(self.o, self.base, relationship_id), 5).?);
+        const definitions = try references(self.a(), edit.EditOverlay.attr(try record(self.o, self.base, relationship_id), 5) orelse return error.InvalidPropertyGraph);
         if (additions.len != 0) try self.checkOccurrenceNames(additions, definitions, &.{relationship_id}, null);
-        const old = self.memberships.get(relationship_id) orelse try references(self.a(), edit.EditOverlay.attr(try record(self.o, self.base, relationship_id), 4).?);
+        const item = try self.relationshipOf(relationship_id);
+        const arena = self.memberships().arena.allocator();
+        for (removals) |id| _ = item.live.remove(id);
         var members: IDs = .empty;
-        for (old) |id| if (!contains(removals, id) and !contains(members.items, id)) {
-            try members.append(self.a(), id);
-        };
-        for (additions) |id| if (!contains(members.items, id)) {
-            try members.append(self.a(), id);
-        };
-        try self.memberships.put(self.a(), relationship_id, try members.toOwnedSlice(self.a()));
+        var live: IdMap(void) = .empty;
+        for (item.members) |id| if (item.has(id) and !(try live.getOrPut(arena, id)).found_existing) try members.append(arena, id);
+        for (additions) |id| if (!(try live.getOrPut(arena, id)).found_existing) try members.append(arena, id);
+        item.members = members.items;
+        item.live = live;
+        try self.memberships().change(item);
+        if (additions.len != 0) try self.memberships().extended.append(arena, relationship_id);
     }
     pub fn flush(self: *Batch) !void {
         errdefer self.o.abort();
-        var entries = self.memberships.iterator();
-        while (entries.next()) |entry| {
-            if (entry.value_ptr.len == 0) try self.o.delete(self.base, try rowFor(self.o, self.base, entry.key_ptr.*)) else try self.o.setAttribute(self.base, entry.key_ptr.*, 4, try self.refsValue(entry.value_ptr.*));
-        }
+        if (self.shared == null) try self.own.write(self.o, self.base);
         try self.verifyMinted();
         try self.sync();
     }

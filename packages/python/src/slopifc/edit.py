@@ -20,6 +20,7 @@ import hashlib
 import json
 import os
 import threading
+from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field, fields
 from enum import IntEnum
@@ -34,7 +35,7 @@ __all__ = [
     "IfcReader", "EditableFile", "EditEntity", "Transaction", "CancellationToken",
     "open_for_edit", "open_for_edit_bytes", "create", "ifc_enumeration_values",
     "generate_global_id", "edit_features",
-    "EditState", "RevisionChange", "MutationResult", "NamedEditResult", "ProductRoute",
+    "EditState", "ModelState", "RevisionChange", "MutationResult", "NamedEditResult", "ProductRoute",
     "CreatedEntity", "CreatedIds", "BootstrapIds", "ClearHistoryPreflight",
     "ReferenceIndexInfo", "NamedProperty", "EditDiff", "RecordChange", "AttributeChange",
     "BufferedSave", "SaveReceipt", "PathPublication", "PathReceipt", "DeleteReferrer",
@@ -470,7 +471,7 @@ _LIFECYCLE = {0: "open", 1: "editing", 2: "closed", 3: "frozen"}
 
 @dataclass(frozen=True)
 class EditState(_Dto):
-    """Native lifecycle and counters (``getState``). ``dirty`` is the native extension."""
+    """Native lifecycle and counters after an edit. ``dirty`` is the native extension."""
 
     lifecycle: str
     dirty: bool
@@ -481,7 +482,6 @@ class EditState(_Dto):
     slot_high_water: int
     undo_count: int
     redo_count: int
-    history_bytes: int
     requested_bytes: int
     peak_requested_bytes: int
     owner_generation: int
@@ -491,8 +491,15 @@ class EditState(_Dto):
         return cls(_LIFECYCLE.get(int(state.lifecycle), str(state.lifecycle)), bool(state.dirty),
                    *(int(getattr(state, name)) for name in (
                        "revision", "saved_revision", "storage_generation", "entity_count",
-                       "slot_high_water", "undo_count", "redo_count", "history_bytes",
+                       "slot_high_water", "undo_count", "redo_count",
                        "requested_bytes", "peak_requested_bytes", "owner_generation")))
+
+
+@dataclass(frozen=True)
+class ModelState(EditState):
+    """``get_state``: the counters plus the retained history, which is too slow to count per edit."""
+
+    history_bytes: int
 
 
 @dataclass(frozen=True)
@@ -1593,10 +1600,9 @@ class Transaction:
     :class:`TransactionAbortedError` on exit instead of publishing.
 
     After a manual :meth:`begin`, end the transaction with :meth:`publish`
-    or :meth:`abort`. Dropping the object does not abort it: like the
-    TypeScript SDK, there is no finalizer, because a finalizer can run on a
-    thread that holds the model's locks. Until it ends, other mutations on
-    the model raise ``transaction_active``; closing the model releases it.
+    or :meth:`abort`. Until then other mutations on the model raise
+    ``transaction_active``. A dropped transaction is aborted by the model's
+    next call.
     """
 
     def __init__(self, model: "EditableFile", expected_revision=None, cancellation=None):
@@ -1714,6 +1720,12 @@ class Transaction:
                 raise
         self._state = "published"
         return self.result
+
+    def __del__(self):
+        # A finalizer can run on a thread that holds the model's locks, so it
+        # only leaves a note for the model's next call.
+        if getattr(self, "_state", None) == "active":
+            self._model._dropped.append(self._token)
 
     def abort(self) -> None:
         if self._state != "active":
@@ -1936,6 +1948,7 @@ class EditableFile:
     def __init__(self, pointer):
         self._gate = _Gate(pointer)
         self._lock = threading.RLock()
+        self._dropped: deque = deque()
         self._attribute_names: dict = {}
         self._is_a_cache: dict = {}
         self._projection = None
@@ -1944,7 +1957,20 @@ class EditableFile:
 
     # --------------------------------------------------- plumbing
 
+    def _abort_dropped(self) -> None:
+        while self._dropped:
+            try:
+                token = self._dropped.popleft()
+            except IndexError:  # another thread took it
+                return
+            try:
+                self._check("slopifc_native_edit_abort_transaction", token)
+            except IfcEditError:
+                pass  # closed, or a staged failure already ended it
+
     def _call(self, name: str, *args) -> _Result:
+        if self._dropped:
+            self._abort_dropped()
         pointer = self._gate.acquire()
         try:
             return _call(getattr(_lib, name), pointer, *args)
@@ -1952,6 +1978,8 @@ class EditableFile:
             self._gate.release()
 
     def _check(self, name: str, *args) -> None:
+        if self._dropped:
+            self._abort_dropped()
         pointer = self._gate.acquire()
         try:
             _check(getattr(_lib, name), pointer, *args)
@@ -2067,9 +2095,10 @@ class EditableFile:
         self._check("slopifc_native_edit_get_revision", ctypes.byref(value))
         return int(value.value)
 
-    def get_state(self) -> EditState:
+    def get_state(self) -> ModelState:
         with self._call("slopifc_native_edit_get_state") as result:
-            return EditState._from(result.view().state)
+            view = result.view()
+            return ModelState(**vars(EditState._from(view.state)), history_bytes=int(view.history_bytes))
 
     def get_change_summary(self) -> RevisionChange:
         with self._call("slopifc_native_edit_get_change_summary") as result:

@@ -19,8 +19,14 @@
 - Parsed files reserve what they need instead of up to 2.5 times as much, in every binding.
 - WebAssembly: `IfcCompareOwnerStats` no longer has `freeRegionBytes`; released stores return their memory to the heap.
 - Fix wrong validation reports when several threads validate a freshly opened model at once. Reading a file no longer writes to it.
+- Editing no longer slows down as a session grows, and setting one property on many elements takes time in proportion to their number, also when they all share one property set.
+- Creating elements one at a time uses about 5 KB each instead of 70 KB, and stays fast as the model grows.
+- **Breaking:** mutation results no longer report history bytes. Read them from `get_state()` (Python), `GetState()` (.NET) or `slopifc_native_edit_get_state` (C).
+- File errors name the path and the cause, such as a read-only target or a missing folder. Column errors name the column.
+- Refuse property records with missing attributes instead of reading past them.
 - A failed `zigcconvert convert` writes no output and leaves an existing file as it was. This includes status 3 for failed items; use best effort to keep partial geometry.
 - `zigcconvert` output appends when the shell opened the file for appending.
+- A Python transaction that is begun and then dropped no longer locks the model.
 
 ## 0.2.3
 

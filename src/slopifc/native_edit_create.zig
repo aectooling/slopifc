@@ -1122,7 +1122,11 @@ fn stageByog(model: *Owner, r: *const ByogRequest, ids: []u64, context: *Context
     const mirrored = try r.col_mirrored.get("mirrored", context);
     const wire = try r.col_wire.get("wire", context);
 
-    for (mirrored) |v| if (v > 1) return error.InvalidColumns;
+    for (mirrored, 0..) |v, row| if (v > 1) {
+        context.column = "mirrored";
+        context.request_index = row;
+        return error.InvalidColumns;
+    };
     var arena = std.heap.ArenaAllocator.init(model.budget.allocator());
     defer arena.deinit();
     try byog.stage(&.{ .o = &model.overlay, .base = model.base(), .a = arena.allocator() }, .{ .mesh = .{ .positions = positions, .indices = indices, .offsets = offsets, .closed = closed }, .materials = materials, .rgba = rgba, .flags = flags, .names = names, .name_offsets = name_offsets, .parts = parts, .groups = groups, .nodes = nodes, .frames = .{ .positions = positions_xyz, .axes = axes, .ref_directions = refs }, .scales = scales, .mirrored = @ptrCast(mirrored) }, wire, r.mode, r.flags, ids[0..r.products_count], ids[r.products_count..]);

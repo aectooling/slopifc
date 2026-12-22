@@ -13,26 +13,36 @@ function refs(value: IfcValue): bigint[] {
   if (value.kind === 'ref') return [value.expressID]
   return value.kind === 'list' || value.kind === 'typed' ? value.values.flatMap(refs) : []
 }
-/** A call-owned relationship index; one graph pass for an entire requested selection. */
-export function createPropertyNameLookup(entities: IfcEntityStore, products: readonly (number | bigint)[]) {
+/** A call-owned relationship index. Without `owners` it takes one graph pass for the entire selection;
+ * an edit passes the reference index, which it needs anyway, and reads only the selection's own relationships. */
+export function createPropertyNameLookup(entities: IfcEntityStore, products: readonly (number | bigint)[],
+  owners?: (id: bigint, kind: 'product' | 'assigned-type') => bigint[]) {
   const requested = new Set(products.map(editEntityId))
   const direct = new Map<bigint, bigint[]>(), inherited = new Map<bigint, bigint[]>()
   const append = (map: Map<bigint, bigint[]>, id: bigint, sets: bigint[]) => map.set(id, [...(map.get(id) ?? []), ...sets])
   for (const id of requested) if (!entities.get(id)) throw new IfcInvalidArgumentError(`edit: UnknownEntity; entity #${id}`)
-  for (const relation of entities.byType('IfcRelDefinesByProperties')) {
+  const types = new Map<bigint, bigint[]>()
+  const typeSets = (id: bigint) => {
+    if (!types.has(id)) { const type = entities.get(id); types.set(id, type && type.getAttributeCount() >= 6 ? refs(type.get('HasPropertySets')) : []) }
+    return types.get(id)!
+  }
+  if (owners) for (const id of requested) {
+    for (const relationId of owners(id, 'product')) {
+      const relation = entities.get(relationId)
+      if (relation && relation.getAttributeCount() >= 6) append(direct, id, refs(relation.get('RelatingPropertyDefinition')))
+    }
+    for (const type of owners(id, 'assigned-type')) append(inherited, id, typeSets(type))
+  }
+  else for (const relation of entities.byType('IfcRelDefinesByProperties')) {
     if (relation.getAttributeCount() < 6) continue
     const selected = refs(relation.get('RelatedObjects')).filter(id => requested.has(id))
     if (selected.length) { const sets = refs(relation.get('RelatingPropertyDefinition')); for (const id of selected) append(direct, id, sets) }
   }
-  const types = new Map<bigint, bigint[]>()
-  for (const relation of entities.byType('IfcRelDefinesByType')) {
+  if (!owners) for (const relation of entities.byType('IfcRelDefinesByType')) {
     if (relation.getAttributeCount() < 6) continue
     const selected = refs(relation.get('RelatedObjects')).filter(id => requested.has(id))
     if (!selected.length) continue
-    const sets = refs(relation.get('RelatingType')).flatMap(id => {
-      if (!types.has(id)) { const type = entities.get(id); types.set(id, type && type.getAttributeCount() >= 6 ? refs(type.get('HasPropertySets')) : []) }
-      return types.get(id)!
-    })
+    const sets = refs(relation.get('RelatingType')).flatMap(typeSets)
     for (const id of selected) append(inherited, id, sets)
   }
   const cached = new Map<bigint, { name: string | undefined; properties: Map<string, bigint[]> }>()

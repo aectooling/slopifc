@@ -615,6 +615,7 @@ fn stageValues(model: *Owner, edits: []const requests.ValueRequest, settings: Se
     var batch = try properties.Batch.init(&model.overlay, model.base(), entropy);
     defer batch.deinit();
     errdefer used.* = batch.entropy_used;
+    batch.shared = model.memberships;
     batch.collect_results = routes_out != null;
     var routes: ?requests.Routes = if (routes_out != null) .{ .rows = extra.routes } else null;
     var last: u64 = 0;

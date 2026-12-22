@@ -292,7 +292,7 @@ pub const Encoder = struct {
         const type_id = self.type_ids.get(kind) orelse return error.UnsupportedAuthoringType;
         const bound = std.math.cast(usize, fixed_bound + extra) orelse return error.RecordTooLarge;
         try self.poller.tick(1 + extra / 64);
-        const tail = if (self.row == 0) null else self.o.arena.chunks.items[self.o.arena.active.getLast()];
+        const tail = if (self.row == 0) null else self.o.arena.chunks.items[self.batch.chunks.getLast().index];
         const acquire = if (tail) |chunk| chunk.dedicated or bound > self.chunk_bytes or chunk.bytes.len - chunk.used < bound else true;
         const start = if (acquire) now(self.clock) else 0;
         if (self.batch.types.items.len == 0 or self.batch.types.getLast().type_id != type_id) {

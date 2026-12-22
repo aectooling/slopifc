@@ -112,13 +112,8 @@ pub const Graph = struct {
             return out.items;
         };
         if (g.o) |o| {
-            if (target != 0 and o.bulk_batches.items.len == 0 and o.hasIndexedReferenceHolders(g.base, target)) {
-                for (try o.referenceHolders(g.base, target, g.a)) |id| {
-                    const e = g.lookup(id) orelse continue;
-                    if (e.type_id < permitted.len and permitted[e.type_id]) try out.append(g.a, id);
-                }
-                return out.items;
-            }
+            if (target != 0 and o.hasIndexedReferenceHolders(g.base, target))
+                return o.reference_index.?.holdersOfTypes(o, g.base, target, permitted, g.a);
         }
         // Walk the compact base type column first. Only bodies in holder
         // families can contain an edge, even in a very large geometry model.

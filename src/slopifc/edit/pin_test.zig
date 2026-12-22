@@ -148,7 +148,7 @@ fn expectEdges(edited: *const pin.Borrow, left: pin.Row, reopened: *const pin.Bo
 /// the pin's `Rows`, `Incoming` or `Outgoing`.
 fn exactHolders(reopened: *const pin.Borrow, target: u64) ![]u64 {
     const owner = reopened.snapshot.owner_overlay.?;
-    return edit.reference.exactHolders(owner, reopened.reader().editBase(), target, a);
+    return edit.reference.exactHolders(owner, reopened.reader().editBase(), target, null, a);
 }
 
 fn roleAdmits(reopened: *const pin.Borrow, row: pin.Row, target: u64, role: pin.Role) !bool {

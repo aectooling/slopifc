@@ -46,6 +46,9 @@ const BulkGuid = struct {
 const BulkDelta = struct {
     edges: ?[]BulkEdge = null,
     guids: ?[]BulkGuid = null,
+    /// One bit per GUID hash, so a query skips most small batches without
+    /// reading their GUIDs.
+    guid_bits: u64 = 0,
 
     fn deinit(self: *BulkDelta, a: std.mem.Allocator) void {
         if (self.edges) |edges| a.free(edges);
@@ -473,6 +476,7 @@ pub const Index = struct {
             }
         }
         wasm_sort.sortUnstable(BulkGuid, guids.items, {}, BulkGuid.lessThan);
+        for (guids.items) |guid| delta.guid_bits |= guidBit(guid.id);
         delta.guids = try guids.toOwnedSlice(self.allocator);
         return delta.guids.?;
     }
@@ -492,9 +496,11 @@ pub const Index = struct {
     /// Compact immutable batch data is materialized on the first corresponding
     /// query. Ordinary overrides are tracked separately by sync().
     pub fn hasBulkGuid(self: *Index, o: *edit.EditOverlay, base: edit.Base, id: [22]u8) !bool {
+        const bit = guidBit(id);
         for (o.bulk_batches.items, 0..) |batch, i| {
             if (!batch.live or !batch.cross_range_refs) continue;
             const guids = try self.bulkGuids(o, base, batch, i);
+            if (self.bulk_deltas.items[i].guid_bits & bit == 0) continue;
             const start = std.sort.lowerBound(BulkGuid, guids, id, BulkGuid.order);
             for (guids[start..]) |guid| {
                 if (BulkGuid.order(id, guid) != .eq) break;
@@ -502,6 +508,9 @@ pub const Index = struct {
             }
         }
         return false;
+    }
+    fn guidBit(id: [22]u8) u64 {
+        return @as(u64, 1) << @intCast(guidHash(id) & 63);
     }
     fn guidHash(id: [22]u8) u64 {
         var h: u64 = 14695981039346656037;
@@ -657,20 +666,61 @@ pub const Index = struct {
         try appendBulkEdgeRows(o, base, target, a, rows, self);
     }
 
+    /// Whether the live holder rows of `target` are exactly `holder_row`.
+    /// Stops at the second distinct holder, so a record that thousands of
+    /// sets share costs the same as a private one.
+    pub fn soleHolder(self: *Index, o: *edit.EditOverlay, base: edit.Base, target: u64, holder_row: u32, a: std.mem.Allocator) !bool {
+        try self.sync(o, base);
+        var found = false;
+        var cursor = self.targets.get(target) orelse none;
+        while (cursor != none) : (cursor = self.edges.items[cursor].next) {
+            if (self.edges.items[cursor].holder != holder_row) return false;
+            found = true;
+        }
+        if (self.slot(base, target)) |s| for (self.holders[self.offsets[s]..self.offsets[s + 1]]) |row| {
+            const state = o.stagedState(base, row);
+            if (state != .record or state.record.handle != .base) continue;
+            if (row != holder_row) return false;
+            found = true;
+        };
+        // The rest needs the full query: holders in constructed batches, and
+        // base rows naming an ID the base segment does not cover.
+        if (o.bulk_batches.items.len != 0 or !self.coversTarget(base, target)) {
+            const all = try self.holdersFor(o, base, target, a);
+            defer a.free(all);
+            return all.len == 1 and all[0] == o.idAt(base, holder_row);
+        }
+        return found;
+    }
+
     /// Base lists are row-ordered. Public results preserve Discovery's numeric
     /// holder-ID order, including files whose records are not ID-ordered.
     pub fn holdersFor(self: *Index, o: *edit.EditOverlay, base: edit.Base, target: u64, a: std.mem.Allocator) ![]u64 {
+        return self.holdersOfTypes(o, base, target, null, a);
+    }
+
+    /// Holders of the permitted types only. They are filtered before sorting:
+    /// a storey can have one containment per element, none of them wanted.
+    pub fn holdersOfTypes(self: *Index, o: *edit.EditOverlay, base: edit.Base, target: u64, permitted: ?[]const bool, a: std.mem.Allocator) ![]u64 {
         // A bulk target can have dense intra-batch topology. The scan covers
         // it along with cross-range references and ordinary edits.
         if (o.bulk_batches.items.len != 0) {
             if (o.appendedRow(target)) |row| {
-                if (o.bulkAt(row) != null) return exactHolders(o, base, target, a);
+                if (o.bulkAt(row) != null) return exactHolders(o, base, target, permitted, a);
             }
         }
         try self.sync(o, base);
         var rows: std.ArrayList(u32) = .empty;
         defer rows.deinit(a);
         try self.appendHolderRows(o, base, target, a, &rows);
+        if (permitted) |types| {
+            var kept: usize = 0;
+            for (rows.items) |row| if (allows(types, o.stagedState(base, row))) {
+                rows.items[kept] = row;
+                kept += 1;
+            };
+            rows.shrinkRetainingCapacity(kept);
+        }
         wasm_sort.sortUnstable(u32, rows.items, {}, std.sort.asc(u32));
         var result: std.ArrayList(u64) = .empty;
         errdefer result.deinit(a);
@@ -720,14 +770,20 @@ pub fn appendBulkEdgeRows(o: *edit.EditOverlay, base: edit.Base, target: u64, a:
     }
 }
 
+fn allows(permitted: ?[]const bool, state: edit.State) bool {
+    if (state != .record) return false;
+    const types = permitted orelse return true;
+    return state.record.type_id < types.len and types[state.record.type_id];
+}
+
 /// Zero-retention mode also serves as the deliberately simple oracle.
-pub fn exactHolders(o: *edit.EditOverlay, base: edit.Base, target: u64, a: std.mem.Allocator) ![]u64 {
+pub fn exactHolders(o: *edit.EditOverlay, base: edit.Base, target: u64, permitted: ?[]const bool, a: std.mem.Allocator) ![]u64 {
     var result: std.ArrayList(u64) = .empty;
     errdefer result.deinit(a);
     for (0..bound(o)) |r| {
         const row: u32 = @intCast(r);
         const state = o.stagedState(base, row);
-        if (state == .record and scan.contains(o.bytes(base, state.record), target)) try result.append(a, o.idAt(base, row));
+        if (allows(permitted, state) and scan.contains(o.bytes(base, state.record), target)) try result.append(a, o.idAt(base, row));
     }
     wasm_sort.sortUnstable(u64, result.items, {}, std.sort.asc(u64));
     return result.toOwnedSlice(a);

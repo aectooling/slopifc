@@ -7,7 +7,7 @@ public enum IfcEditLifecycle : uint { Editing = 1, Closed = 2, Frozen = 3 }
 
 /// <summary>Native edit state. An applied edited model is <see cref="IfcEditLifecycle.Frozen"/> at its
 /// published revision; <see cref="Dirty"/> says its content differs from the source. Its saved revision never moves.</summary>
-public sealed record IfcEditState(IfcEditLifecycle Lifecycle, bool Dirty, ulong Revision, ulong SavedRevision,
+public record IfcEditState(IfcEditLifecycle Lifecycle, bool Dirty, ulong Revision, ulong SavedRevision,
     ulong EntityCount, ulong RequestedBytes, ulong PeakRequestedBytes)
 {
     public ulong StorageGeneration { get; init; }
@@ -15,7 +15,14 @@ public sealed record IfcEditState(IfcEditLifecycle Lifecycle, bool Dirty, ulong 
     public ulong SlotHighWater { get; init; }
     public ulong UndoCount { get; init; }
     public ulong RedoCount { get; init; }
-    public ulong HistoryBytes { get; init; }
+}
+
+/// <summary>What GetState reports: the edit state plus <see cref="HistoryBytes"/>, the bytes that undo, redo and
+/// superseded records retain. Mutation results leave it out, because counting it walks the whole history.</summary>
+public sealed record IfcModelState : IfcEditState
+{
+    internal IfcModelState(IfcEditState state, ulong historyBytes) : base(state) => HistoryBytes = historyBytes;
+    public ulong HistoryBytes { get; }
 }
 
 /// <summary>A property found by set and property name. <see cref="Inherited"/> means the product reads it from its type.</summary>
@@ -156,20 +163,25 @@ internal static unsafe class EditReads
         EditNative.Check(status, error);
         return Encoding.UTF8.GetString(owned.Bytes());
     }
-    internal static EditState NativeState(EditModelHandle handle)
+    internal static EditState NativeState(EditModelHandle handle) => StateView(handle).State;
+    private static EditResultView StateView(EditModelHandle handle)
     {
         using var lease = handle.Lease();
         var status = EditNative.GetState(handle, out var result, out var error);
         using var owned = new EditResult(result);
         EditNative.Check(status, error);
-        return owned.View().State;
+        return owned.View();
     }
-    internal static IfcEditState State(EditModelHandle handle) => CopyState(NativeState(handle));
+    internal static IfcModelState State(EditModelHandle handle)
+    {
+        var view = StateView(handle);
+        return new(CopyState(view.State), view.HistoryBytes);
+    }
     internal static IfcEditState CopyState(EditState s) => new((IfcEditLifecycle)s.Lifecycle, s.Dirty != 0, s.Revision, s.SavedRevision, s.EntityCount,
             s.RequestedBytes, s.PeakRequestedBytes)
         {
             StorageGeneration = s.StorageGeneration, OwnerGeneration = s.OwnerGeneration, SlotHighWater = s.SlotHighWater,
-            UndoCount = s.UndoCount, RedoCount = s.RedoCount, HistoryBytes = s.HistoryBytes,
+            UndoCount = s.UndoCount, RedoCount = s.RedoCount,
         };
     internal static JsonDocument Json(EditResult result) =>
         JsonDocument.Parse(Native.Copy<byte>(result.View().Bytes), new JsonDocumentOptions { MaxDepth = 256 });
@@ -239,7 +251,7 @@ public sealed partial class IfcEditedModel : IIfcReader
     {
         get { var state = GetState(); return new(state.OwnerGeneration, state.Revision); }
     }
-    public IfcEditState GetState() { using var lease = Lease(); return EditReads.State(handle); }
+    public IfcModelState GetState() { using var lease = Lease(); return EditReads.State(handle); }
     /// <summary>SHA-256 of the base's opening bytes (M5 <c>getSourceDigest</c>); applying edits never changes it.</summary>
     public byte[] GetSourceDigest() { using var lease = Lease(); return EditReads.SourceDigest(handle); }
 

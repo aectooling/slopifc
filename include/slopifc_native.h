@@ -213,7 +213,7 @@ typedef struct {
 typedef struct {
  uint32_t lifecycle, dirty;
  uint64_t revision, saved_revision, storage_generation, entity_count,
-          slot_high_water, undo_count, redo_count, history_bytes,
+          slot_high_water, undo_count, redo_count,
           requested_bytes, peak_requested_bytes, owner_generation;
 } SlopIfcEditState;
 typedef struct {
@@ -235,6 +235,7 @@ typedef struct {
  SlopIfcEditChange change;
  SlopIfcEditClearPreflight preflight;
  SlopIfcEditBytes bytes;
+ uint64_t history_bytes; /* get_state only: counting it walks the whole history */
 } SlopIfcEditResultView;
 typedef struct {
  uint32_t abi_version, descriptor_size;

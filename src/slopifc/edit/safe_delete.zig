@@ -209,8 +209,10 @@ pub fn dropPropertySet(o: *edit.EditOverlay, base: edit.Base, id: u64, scope: Pr
     var owned: Owned = .{};
     try work.resolveDependents(.{ .cascade_dependents = false }, &owned);
     if (scope == .shared_definition) {
-        try work.addChildren(&owned, o.stagedState(base, set).record, .property);
+        // Delete first: a set that references itself must not own itself.
+        const entry = o.stagedState(base, set).record;
         try work.delete(set);
+        try work.addChildren(&owned, entry, .property);
     } else {
         try work.addOwned(&owned, id, .property);
     }
@@ -976,7 +978,8 @@ const Work = struct {
         const existing = owned.positions.get(id);
         if (existing) |pos| if (owned.candidates.items[pos].kinds.contains(kind)) return;
         const row = if (existing) |pos| owned.candidates.items[pos].row else (try checks.rowForId(self.o, self.base, id)) orelse return;
-        if (!self.ownsType(self.o.stagedState(self.base, row).record.type_id, kind)) return;
+        const state = self.o.stagedState(self.base, row);
+        if (state != .record or !self.ownsType(state.record.type_id, kind)) return;
         const pos = existing orelse blk: {
             const new = owned.candidates.items.len;
             try owned.positions.put(self.a(), id, new);

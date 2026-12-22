@@ -156,7 +156,7 @@ function scalarRecovery(wrapper: string | undefined, category: string | undefine
 }
 
 /** Only adapts names/values; the existing core transaction owns all publication and rollback. */
-export function createNamedEditor(editor: Pick<IfcPropertyEditor, 'commit' | 'getRevision'>, context: () => EditValidationContext, commitProperties: (requests: readonly IfcPropertyEdit[], randomBytes: Uint8Array | undefined, options: IfcMutationOptions, routes: import('../abi/raw-api.types.js').RawEditPropertyRoute[]) => bigint): IfcNamedEditor {
+export function createNamedEditor(editor: Pick<IfcPropertyEditor, 'commit' | 'getRevision' | 'referenceOwners'>, context: () => EditValidationContext, commitProperties: (requests: readonly IfcPropertyEdit[], randomBytes: Uint8Array | undefined, options: IfcMutationOptions, routes: import('../abi/raw-api.types.js').RawEditPropertyRoute[]) => bigint): IfcNamedEditor {
   const metadata = () => {
     const { entities, schema, table } = context()
     if (!table) throw new IfcInvalidArgumentError(`Unsupported edit schema ${schema}. Open an IFC2X3, IFC4 or IFC4X3_ADD2 model.`)
@@ -224,8 +224,9 @@ export function createNamedEditor(editor: Pick<IfcPropertyEditor, 'commit' | 'ge
       if (options.scope !== undefined && !['only-this', 'shared'].includes(options.scope)) throw new IfcInvalidArgumentError('Unknown scope. Use only-this or shared.')
       const { entities, table } = metadata()
       ids.forEach((id, productIndex) => { try { requireEditTarget(context(), id, 'IFCPRODUCT') } catch (error) { editErrorContext(error, { requestIndex: productIndex, productIndex }) } })
-      const lookup = createPropertyNameLookup(entities, ids)
+      const lookup = createPropertyNameLookup(entities, ids, (id, kind) => editor.referenceOwners(id, kind))
       const requests: IfcPropertyEdit[] = []
+      const productsOf = new Map<string, bigint[]>()
       for (const [requestIndex, expressID] of ids.entries()) {
         try {
           const found = lookup(expressID, psetName, propName)
@@ -252,9 +253,12 @@ export function createNamedEditor(editor: Pick<IfcPropertyEditor, 'commit' | 'ge
             namedEditError('property_type_change', `Expected ${wrapper ?? 'an explicit valueType'}, received ${suppliedWrapper && suppliedWrapper !== wrapper ? `${suppliedWrapper} (${payload.kind} payload)` : payload.kind}.`, { ...details, expectedKind: wrapper ?? 'an explicit valueType for an untyped/empty value', receivedKind: payload.kind }, scalarRecovery(wrapper, category, value))
           }
           if (input.kind !== 'typed' && input.kind !== 'omitted') input = { kind: 'typed', name: wrapper!, value: input }
-          const existing = requests.find(r => r.propertySet === found.propertySet && r.property === (found.property ?? 0n))
-          if (existing) (existing.products as bigint[]).push(expressID)
-          else requests.push({ products: [expressID], propertySet: found.propertySet, property: found.property ?? 0n, ...(found.property === undefined ? { createName: propName } : {}), value: input,
+          const key = `${found.propertySet}/${found.property ?? 0n}`
+          const sharing = productsOf.get(key)
+          if (sharing) { sharing.push(expressID); continue }
+          const products = [expressID]
+          productsOf.set(key, products)
+          requests.push({ products, propertySet: found.propertySet, property: found.property ?? 0n, ...(found.property === undefined ? { createName: propName } : {}), value: input,
             scope: options.scope ?? 'only-this',
             ...(options.convert || expected === undefined ? (options.valueType === undefined ? {} : { valueType: options.valueType }) : {}),
             ...(options.ownerHistory === undefined ? {} : { ownerHistory: options.ownerHistory }) })

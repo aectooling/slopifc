@@ -133,7 +133,7 @@ class AttributeEdit(ctypes.Structure):
 class State(ctypes.Structure):
     _fields_ = [("lifecycle", _u32), ("dirty", _u32)] + [(name, _u64) for name in (
         "revision", "saved_revision", "storage_generation", "entity_count", "slot_high_water",
-        "undo_count", "redo_count", "history_bytes", "requested_bytes", "peak_requested_bytes",
+        "undo_count", "redo_count", "requested_bytes", "peak_requested_bytes",
         "owner_generation")]
 
 
@@ -151,7 +151,8 @@ class ClearPreflight(ctypes.Structure):
 class ResultView(ctypes.Structure):
     _fields_ = [("abi_version", _u32), ("descriptor_size", _u32), ("reserved", _u64),
                 ("kind", _u32), ("final", _u32), ("ordinal", _u64), ("state", State),
-                ("change", Change), ("preflight", ClearPreflight), ("bytes", Bytes)]
+                ("change", Change), ("preflight", ClearPreflight), ("bytes", Bytes),
+                ("history_bytes", _u64)]
 
 
 class Cursor(ctypes.Structure):

@@ -604,6 +604,22 @@ const Graph = struct {
     occurrences_of: std.AutoHashMapUnmanaged(u64, []const u64) = .empty,
     keys: std.AutoHashMapUnmanaged(u64, []const u8) = .empty,
     shared_records: std.AutoHashMapUnmanaged(u64, bool) = .empty,
+    relations: std.AutoHashMapUnmanaged(u64, Relation) = .empty,
+
+    /// An IfcRelDefinesBy* record. RelatedObjects can hold every element of the
+    /// model and is asked about once per element, so it is parsed once.
+    const Relation = struct {
+        /// Sorted.
+        members: []const u64,
+        relating: []const u64,
+
+        fn has(self: Relation, id: u64) bool {
+            return std.sort.binarySearch(u64, self.members, id, order) != null;
+        }
+        fn order(id: u64, member: u64) std.math.Order {
+            return std.math.order(id, member);
+        }
+    };
 
     fn typeOf(self: *Graph, id: u64) ?u16 {
         return named.typeOf(self.model, id);
@@ -625,8 +641,16 @@ const Graph = struct {
             else => &.{},
         };
     }
-    /// Membership without copying the list: a relationship's RelatedObjects
-    /// can hold every element of the model, and this runs per holder.
+    fn relation(self: *Graph, id: u64) !Relation {
+        const slot = try self.relations.getOrPut(self.a, id);
+        if (slot.found_existing) return slot.value_ptr.*;
+        errdefer _ = self.relations.remove(id);
+        const members = try self.a.dupe(u64, try self.refsAt(id, 4));
+        std.mem.sortUnstable(u64, members, {}, std.sort.asc(u64));
+        slot.value_ptr.* = .{ .members = members, .relating = try self.refsAt(id, 5) };
+        return slot.value_ptr.*;
+    }
+    /// Membership without copying the list.
     fn refsContain(self: *Graph, id: u64, index: usize, target: u64) bool {
         const raw = self.attr(id, index) orelse return false;
         return properties.referencesContain(raw, target) catch false;
@@ -666,8 +690,9 @@ const Graph = struct {
         } else {
             for (try self.holders(holder)) |rel| {
                 if (!self.isA(rel, "IFCRELDEFINESBYPROPERTIES")) continue;
-                if (!self.refsContain(rel, 4, holder)) continue;
-                for (try self.refsAt(rel, 5)) |set| {
+                const found = try self.relation(rel);
+                if (!found.has(holder)) continue;
+                for (found.relating) |set| {
                     if (!self.isA(set, "IFCPROPERTYSETDEFINITION")) continue;
                     for (out.items) |known| {
                         if (known.id == set) break;
@@ -696,8 +721,9 @@ const Graph = struct {
         var out: std.ArrayList(u64) = .empty;
         for (try self.holders(occurrence)) |rel| {
             if (!self.isA(rel, "IFCRELDEFINESBYTYPE")) continue;
-            if (!self.refsContain(rel, 4, occurrence)) continue;
-            for (try self.refsAt(rel, 5)) |t| if (!contains(out.items, t)) try out.append(self.a, t);
+            const found = try self.relation(rel);
+            if (!found.has(occurrence)) continue;
+            for (found.relating) |t| if (!contains(out.items, t)) try out.append(self.a, t);
         }
         std.mem.sortUnstable(u64, out.items, {}, std.sort.asc(u64));
         try self.types_of.put(self.a, occurrence, out.items);
@@ -1568,8 +1594,8 @@ const Planner = struct {
                             try self.refuseHolderCells(cells, if (gr.isA(set, "IFCELEMENTQUANTITY")) .quantity_unsupported else .not_editable, null);
                             continue;
                         }
-                        const users = try gr.usersOf(set);
-                        const all_products = for (users.occurrences) |u| {
+                        // A set already in `touched` passed this for another holder.
+                        const all_products = touched.contains(set) or for ((try gr.usersOf(set)).occurrences) |u| {
                             if (!gr.isOccurrence(u)) break false;
                         } else true;
                         if (!all_products) {
@@ -2042,9 +2068,9 @@ const Planner = struct {
         // A carried relationship per multi-definition relation of the members.
         var carries: std.ArrayList(u64) = .empty;
         for (users.rels) |rel| {
-            if ((try gr.refsAt(rel, 5)).len < 2) continue;
-            const related = try gr.refsAt(rel, 4);
-            for (occurrences.items) |id| if (Graph.contains(related, id)) {
+            const found = try gr.relation(rel);
+            if (found.relating.len < 2) continue;
+            for (occurrences.items) |id| if (found.has(id)) {
                 try carries.append(self.a, rel);
                 break;
             };
@@ -2586,11 +2612,17 @@ fn lowerLayer(model: *Owner, planner: *Planner, minter: *Minter, options: RunOpt
     const TypeSet = struct { holder: u64, set: u64 };
     var type_sets: std.AutoHashMapUnmanaged(TypeSet, u64) = .empty;
     var removals: std.ArrayList(Removal) = .empty;
+    // One set shared by thousands of elements gives one unit per element, all
+    // taking members out of the same relationship: write it once, at the end.
+    var memberships: properties.Memberships = .init(o.allocator);
+    defer memberships.deinit();
     for (planner.units.items) |*unit| {
         try checkpoint(&options);
         minter.unit = unit;
         minter.roles = .empty;
         if (unit.kind == .remove or unit.kind == .delete) {
+            // Safe delete reads the staged records. These units come last.
+            try memberships.write(o, base);
             const from = o.pending.?.changes.items.len;
             // The helpers' own path: exact ownership, splits of multi-definition relationships,
             // cascades of what only the removed records held (M2-A, #370).
@@ -2609,6 +2641,7 @@ fn lowerLayer(model: *Owner, planner: *Planner, minter: *Minter, options: RunOpt
         }
         var batch = try properties.Batch.initWithoutPreparingIndex(o, base, &.{});
         defer batch.deinit();
+        batch.shared = &memberships;
         batch.guid_source = minter.source();
         batch.keep_records = &planner.keep;
         var failure: requests.Failure = .{};
@@ -2658,6 +2691,7 @@ fn lowerLayer(model: *Owner, planner: *Planner, minter: *Minter, options: RunOpt
         try checkRoles(unit, minter);
     }
     minter.unit = null;
+    try memberships.write(o, base);
     if (removals.items.len == 0) return;
     // A removed record another record still names: the exact referrer check, now, so the
     // refusal belongs to this layer's Remove or Delete.

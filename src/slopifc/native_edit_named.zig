@@ -202,13 +202,25 @@ pub const Lookup = struct {
         // reference index replaces the full relationship pass with each
         // product's exact holders; without one, use one pass like TS.
         if (model.overlay.reference_index != null) {
+            // A relationship can hold the whole selection: read each once, not
+            // once per product, and not once per staged command either.
+            var own: properties.Memberships = .init(scratch);
+            const memberships = model.memberships orelse &own;
             var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
             for (products) |product| {
                 if ((try seen.getOrPut(scratch, product)).found_existing) continue;
                 for (try model.overlay.referenceHolders(model.base(), product, scratch)) |holder| {
                     const t = typeOf(model, holder) orelse continue;
                     if (t != by_properties and t != by_type) continue;
-                    try self.relationship(holder, t == by_properties, &requested, &types, product);
+                    const item = memberships.get(&model.overlay, model.base(), holder) catch |err| {
+                        if (err == error.OutOfMemory) return err;
+                        continue; // Too malformed to assign anything.
+                    };
+                    if (!item.has(product)) continue;
+                    if (t == by_properties) {
+                        try appendTo(&self.direct, scratch, product, item.definitions);
+                    } else for (item.definitions) |type_id|
+                        try appendTo(&self.inherited, scratch, product, try self.typeSets(type_id, &types));
                 }
             }
             return self;
@@ -222,7 +234,7 @@ pub const Lookup = struct {
                 for (0..edit.reference.bound(o)) |row| {
                     const state = o.stagedState(base, @intCast(row));
                     if (state != .record or state.record.type_id != wanted) continue;
-                    try self.relationship(o.idAt(base, @intCast(row)), wanted == by_properties, &requested, &types, null);
+                    try self.relationship(o.idAt(base, @intCast(row)), wanted == by_properties, &requested, &types);
                 }
             }
             return self;
@@ -234,24 +246,19 @@ pub const Lookup = struct {
             while (slot < bound) : (slot += 1) {
                 const t = reader.liveType(slot) orelse continue;
                 if (t != wanted) continue;
-                try self.relationship(reader.idAt(slot), wanted == by_properties, &requested, &types, null);
+                try self.relationship(reader.idAt(slot), wanted == by_properties, &requested, &types);
             }
         }
         return self;
     }
-    /// Append one relationship's sets for its requested members (or only
-    /// `only`, the product whose holders are being visited).
-    fn relationship(self: *Lookup, id: u64, by_properties: bool, requested: *const std.AutoHashMapUnmanaged(u64, void), types: *std.AutoHashMapUnmanaged(u64, []u64), only: ?u64) !void {
+    /// Append one relationship's sets for its requested members.
+    fn relationship(self: *Lookup, id: u64, by_properties: bool, requested: *const std.AutoHashMapUnmanaged(u64, void), types: *std.AutoHashMapUnmanaged(u64, []u64)) !void {
         const model = self.model;
         const scratch = self.scratch;
         if (attributeCount(model, id) < 6) return;
         const related = try refs(attributeValue(model, id, 4), scratch);
         var selected: std.ArrayList(u64) = .empty;
-        for (related) |member| {
-            if (only) |product| {
-                if (member == product) try selected.append(scratch, member);
-            } else if (requested.contains(member)) try selected.append(scratch, member);
-        }
+        for (related) |member| if (requested.contains(member)) try selected.append(scratch, member);
         if (selected.items.len == 0) return;
         if (by_properties) {
             const sets = try refs(attributeValue(model, id, 5), scratch);
@@ -259,14 +266,16 @@ pub const Lookup = struct {
             return;
         }
         var sets: std.ArrayList(u64) = .empty;
-        for (try refs(attributeValue(model, id, 5), scratch)) |type_id| {
-            const entry = try types.getOrPut(scratch, type_id);
-            if (!entry.found_existing) {
-                entry.value_ptr.* = if (rowOf(model, type_id) != null and attributeCount(model, type_id) >= 6) try refs(attributeValue(model, type_id, 5), scratch) else &.{};
-            }
-            try sets.appendSlice(scratch, entry.value_ptr.*);
-        }
+        for (try refs(attributeValue(model, id, 5), scratch)) |type_id| try sets.appendSlice(scratch, try self.typeSets(type_id, types));
         for (selected.items) |member| try appendTo(&self.inherited, scratch, member, sets.items);
+    }
+    fn typeSets(self: *Lookup, type_id: u64, types: *std.AutoHashMapUnmanaged(u64, []u64)) ![]const u64 {
+        const model = self.model;
+        const entry = try types.getOrPut(self.scratch, type_id);
+        if (!entry.found_existing) {
+            entry.value_ptr.* = if (rowOf(model, type_id) != null and attributeCount(model, type_id) >= 6) try refs(attributeValue(model, type_id, 5), self.scratch) else &.{};
+        }
+        return entry.value_ptr.*;
     }
     fn appendTo(map: *std.AutoHashMapUnmanaged(u64, std.ArrayList(u64)), scratch: std.mem.Allocator, id: u64, sets: []const u64) !void {
         const entry = try map.getOrPut(scratch, id);
@@ -715,6 +724,9 @@ fn setPropertyNamed(model: *Owner, id: u64, set_name: []const u8, property_name:
     }
     var lookup = try Lookup.init(model, ids, scratch, context);
     var edits: std.ArrayList(requests.ValueRequest) = .empty;
+    const Members = std.ArrayList(u64);
+    var members: std.ArrayList(Members) = .empty;
+    var slots: std.AutoHashMapUnmanaged(struct { u64, u64 }, u32) = .empty;
     const hint: ?[]const u8 = if (value_type) |t| try std.ascii.allocUpperString(scratch, t) else null;
     for (ids, 0..) |product, request_index| {
         errdefer {
@@ -768,17 +780,14 @@ fn setPropertyNamed(model: *Owner, id: u64, set_name: []const u8, property_name:
             boxed.* = input;
             value = .{ .typed = .{ .name = wrapper.?, .value = boxed } };
         }
-        var merged = false;
-        for (edits.items) |*existing| if (existing.set == found.set and existing.property == found.property) {
-            var list: std.ArrayList(u64) = .empty;
-            try list.appendSlice(scratch, existing.products);
-            try list.append(scratch, product);
-            existing.products = list.items;
-            merged = true;
-            break;
-        };
-        if (!merged) try edits.append(scratch, .{
-            .products = try scratch.dupe(u64, &.{product}),
+        const slot = try slots.getOrPut(scratch, .{ found.set, found.property });
+        if (!slot.found_existing) {
+            slot.value_ptr.* = @intCast(edits.items.len);
+            try members.append(scratch, .empty);
+        }
+        try members.items[slot.value_ptr.*].append(scratch, product);
+        if (!slot.found_existing) try edits.append(scratch, .{
+            .products = &.{},
             .set = found.set,
             .property = found.property,
             .create_name = if (found.property == 0) property_name else null,
@@ -789,6 +798,7 @@ fn setPropertyNamed(model: *Owner, id: u64, set_name: []const u8, property_name:
         });
         context.* = .{ .expected = context.expected, .current = context.current };
     }
+    for (edits.items, members.items) |*request, list| request.products = list.items;
     // Routes in request order; the result reports them in selection order.
     var total: usize = 0;
     for (edits.items) |e| total += e.products.len;

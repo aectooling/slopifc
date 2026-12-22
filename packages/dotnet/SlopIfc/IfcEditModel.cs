@@ -191,7 +191,7 @@ public sealed partial class IfcEditModel : IIfcReader
 
     public string Schema => reader.Schema;
     public ulong Count => reader.Count;
-    public IfcEditState GetState() => EditReads.State(handle);
+    public IfcModelState GetState() => EditReads.State(handle);
     public byte[] GetSourceDigest() => EditReads.SourceDigest(handle);
 
     public ulong GetRevision()

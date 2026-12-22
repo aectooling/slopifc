@@ -150,7 +150,8 @@ with slopifc.open_for_edit("input.ifc") as model:
   the TS `EditValue` JSON (`{"kind": "ref", "expressID": "9"}`); see
   `slopifc.edit_values`.
 - Failures raise `IfcEditError` (a `RuntimeError`) with a stable `code` and
-  the TS `IfcEditErrorDetails` fields in `details`. Subclasses include
+  the TS `IfcEditErrorDetails` fields in `details`. File errors name the path and
+  the cause, column errors the column. Subclasses include
   `StaleRevisionError`, `ReferencedEntityError` (every holder and target
   pair), `UnsupportedOperationError`, `InstalledNotAcknowledgedError` and
   `SupersededError`.
@@ -165,7 +166,10 @@ with slopifc.open_for_edit("input.ifc") as model:
   `ExternalOutcomeUnknownError` and leaves the saved baseline alone.
 - `with model.transaction() as tx:` stages `create_typed`, `create_typed_at`,
   `reserve_ids` and `stage_attributes` and publishes once on exit. A staged
-  failure aborts the transaction even if caught inside the block.
+  failure aborts the transaction even if caught inside the block. A transaction
+  begun by hand and then dropped is aborted by the model's next call.
+- Mutation results carry the edit counters in `state`. `history_bytes` is only in
+  `get_state()`, because counting it takes longer as history grows.
   `apply_commands` runs ordered property and named commands in one staged
   transaction. Builders (`add_triangle_meshes`, `add_swept_solids`,
   `add_products`, `add_mapped_items`, `add_analytic_breps`) pin C-contiguous

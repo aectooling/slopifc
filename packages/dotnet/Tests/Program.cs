@@ -19,8 +19,8 @@ Check(Marshal.SizeOf<NativeTypeCount>() == 48 && Marshal.OffsetOf<NativeTypeCoun
 Check(Marshal.SizeOf<RenderDescriptor>() == 488 && Marshal.OffsetOf<RenderDescriptor>(nameof(RenderDescriptor.VertexChunks)).ToInt32() == 424, "geometry layout");
 Check(Marshal.SizeOf<NativeBatchOptions>() == 64 && Marshal.SizeOf<NativeBatchMemory>() == 80, "batch layouts");
 Check(Marshal.SizeOf<NativeCurveQuality>() == 32 && Marshal.OffsetOf<NativeCurveQuality>(nameof(NativeCurveQuality.ChordErrorMetres)).ToInt32() == 8, "quality layout");
-Check(Marshal.SizeOf<EditOptions>() == 48 && Marshal.SizeOf<EditState>() == 96 && Marshal.SizeOf<EditChange>() == 48, "edit option/state layouts");
-Check(Marshal.SizeOf<EditResultView>() == 232 && Marshal.OffsetOf<EditResultView>(nameof(EditResultView.Bytes)).ToInt32() == 216, "edit result layout");
+Check(Marshal.SizeOf<EditOptions>() == 48 && Marshal.SizeOf<EditState>() == 88 && Marshal.SizeOf<EditChange>() == 48, "edit option/state layouts");
+Check(Marshal.SizeOf<EditResultView>() == 232 && Marshal.OffsetOf<EditResultView>(nameof(EditResultView.Bytes)).ToInt32() == 208, "edit result layout");
 Check(Marshal.SizeOf<EditReadRow>() == 56 && Marshal.SizeOf<EditCursor>() == 48 && Marshal.SizeOf<EditReadView>() == 104, "edit read layouts");
 Check(Marshal.SizeOf<EditErrorView>() == 304 && Marshal.OffsetOf<EditErrorView>(nameof(EditErrorView.TableRow)).ToInt32() == 296, "edit error layout");
 Check(Marshal.SizeOf<EditBrepColumns>() == 544 && Marshal.OffsetOf<EditBrepColumns>(nameof(EditBrepColumns.ItemKinds)).ToInt32() == 32, "Brep column layout");

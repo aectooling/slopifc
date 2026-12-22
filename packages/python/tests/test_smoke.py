@@ -1,6 +1,8 @@
 """End-to-end smoke paths through the Python binding. Core behaviour is tested in Zig."""
 import ctypes
+import gc
 import io
+import os
 from pathlib import Path
 import re
 
@@ -16,7 +18,7 @@ HEADER = (ROOT / "include/slopifc_native.h").read_text(encoding="utf-8")
 
 # sizeof() from include/slopifc_native.h on 64-bit targets.
 EDIT_SIZES = {
-    "Options": 48, "AttributeEdit": 48, "State": 96, "Change": 48, "ClearPreflight": 40, "ResultView": 232,
+    "Options": 48, "AttributeEdit": 48, "State": 88, "Change": 48, "ClearPreflight": 40, "ResultView": 232,
     "Cursor": 48, "ReadRow": 56, "ReadView": 104, "ErrorView": 304, "BrepColumns": 544, "PathIdentityView": 120,
     "PathTimings": 64, "PathOutcomeView": 216, "HelperOptions": 56, "OwnerHistory": 40, "PropertyEdit": 160,
     "SingleValue": 40, "AddPropertySet": 136, "MembershipEdit": 56, "Route": 24, "Created": 32,
@@ -539,6 +541,88 @@ def test_material_indices_are_checked_before_ctypes_narrowing():
             assert model.get_revision() == seed.content_revision
         for index in (-1, 0):
             model.place_geometry(dict(asset, materials=[index]), storey_id=storey, name="Valid")
+
+
+def test_small_batches_share_storage_and_survive_undo_and_clear():
+    corners = [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]]
+    faces = [[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]]
+
+    def add(model, i):
+        points = [[x + i, y, z] for x, y, z in corners]
+        return model.add_triangle_meshes(points, faces, [0, 4], [0, 4], [1])
+
+    with slopifc.create("IFC4") as model, slopifc.create("IFC4") as same:
+        start = model.get_state().requested_bytes
+        for i in range(200):
+            add(model, i)
+        # Each batch is a few hundred bytes; one 64 KiB chunk each was 12.8 MB.
+        assert model.get_state().requested_bytes - start < 2_000_000
+        whole = model.save_buffered().bytes
+        assert whole.count(b"IFCTRIANGULATEDFACESET(") == 200
+        for _ in range(50):
+            model.undo()
+        model.clear_history()
+        for i in range(150, 200):
+            add(model, i)
+        for i in range(200):
+            add(same, i)
+        # Undone IDs are not reused, so compare the records without their numbers.
+        rows = lambda data: [re.sub(rb"#\d+", b"#", line) for line in data.splitlines() if line.startswith(b"#")]
+        assert rows(model.save_buffered().bytes) == rows(same.save_buffered().bytes) == rows(whole)
+
+
+def test_file_errors_name_the_path_and_the_cause(tmp_path):
+    def reason(call):
+        with pytest.raises(slopifc.IfcEditError) as caught:
+            call()
+        return str(caught.value)
+
+    missing = str(tmp_path / "missing.ifc")
+    text = reason(lambda: slopifc.open_for_edit(missing))
+    assert "the file does not exist" in text and "missing.ifc" in text
+    assert "is a folder" in reason(lambda: slopifc.open_for_edit(str(tmp_path)))
+    with slopifc.open_for_edit(WALL) as model:
+        text = reason(lambda: model.save(str(tmp_path / "nowhere" / "out.ifc")))
+        assert "the folder does not exist" in text and "out.ifc" in text
+        folder = tmp_path / "folder.ifc"
+        folder.mkdir()
+        assert "is a folder" in reason(lambda: model.save(str(folder)))
+        if os.name == "nt":
+            target = tmp_path / "target.ifc"
+            target.write_text("old")
+            target.chmod(0o444)
+            assert "the file is read-only" in reason(lambda: model.save(str(target)))
+            target.chmod(0o666)
+            with open(target):
+                assert "open in a program" in reason(lambda: model.save(str(target)))
+            assert target.read_text() == "old"
+
+
+def test_column_errors_name_the_column():
+    asset = dict(positions=[0., 0., 0., 1., 0., 0., 0., 1., 0.], indices=[0, 1, 2],
+                 offsets=[0, 0], closed=[0], rgba=[[1., 0., 0., 1.]], material_flags=[0], materials=[0],
+                 names=[], name_offsets=[0, 0], parts=[0], groups=[0, 1])
+    with slopifc.create("IFC4") as model:
+        storey = model.bootstrap("P", spatial=dict(site="S", building="B", storey="L")).created_ids.bootstrap.storey
+        for column, value in (("parts", [7]), ("materials", [3]), ("groups", [0, 2]), ("closed", [2])):
+            with pytest.raises(slopifc.IfcEditError, match=f'column "{column}"') as caught:
+                model.place_geometry(dict(asset, **{column: value}), storey_id=storey, name="Wrong")
+            assert caught.value.code == "invalid_columns"
+        with pytest.raises(slopifc.IfcEditError, match='column "'):
+            model.add_triangle_meshes([[0., 0., 0.]], [[0, 0, 0]], [0, 9], [0, 1], [1])
+
+
+def test_dropped_transaction_does_not_lock_the_model():
+    with slopifc.open_for_edit(WALL) as model:
+        transaction = model.transaction().begin()
+        transaction.stage_attributes([(20, 2, "Lost")])
+        with pytest.raises(slopifc.IfcEditError, match="transaction_active"):
+            model.set_attribute(20, "Name", "Refused")
+        del transaction
+        gc.collect()
+        model.set_attribute(20, "Name", "Kept")
+        assert model.by_id(20).Name == "Kept"
+        assert model.get_revision() == 1
 
 
 def test_author_storeys_and_spaces(tmp_path):

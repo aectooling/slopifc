@@ -442,7 +442,7 @@ pub const Runner = struct {
         return if (view.integers) |ptr| ptr[0..view.count] else &.{};
     }
 
-    fn stateJson(self: *Runner, state: session.State) !Json {
+    fn stateJson(self: *Runner, state: session.State) !ObjectMap {
         var map: ObjectMap = .empty;
         try self.put(&map, "lifecycle", .{ .string = switch (state.lifecycle) {
             1 => "editing",
@@ -452,14 +452,13 @@ pub const Runner = struct {
         } });
         try self.put(&map, "dirty", .{ .bool = state.dirty != 0 });
         inline for (.{
-            .{ "revision", "revision" },                    .{ "saved_revision", "savedRevision" },
-            .{ "storage_generation", "storageGeneration" }, .{ "entity_count", "entityCount" },
-            .{ "slot_high_water", "slotHighWater" },        .{ "undo_count", "undoCount" },
-            .{ "redo_count", "redoCount" },                 .{ "history_bytes", "historyBytes" },
-            .{ "requested_bytes", "requestedBytes" },       .{ "peak_requested_bytes", "peakRequestedBytes" },
-            .{ "owner_generation", "ownerGeneration" },
+            .{ "revision", "revision" },                       .{ "saved_revision", "savedRevision" },
+            .{ "storage_generation", "storageGeneration" },    .{ "entity_count", "entityCount" },
+            .{ "slot_high_water", "slotHighWater" },           .{ "undo_count", "undoCount" },
+            .{ "redo_count", "redoCount" },                    .{ "requested_bytes", "requestedBytes" },
+            .{ "peak_requested_bytes", "peakRequestedBytes" }, .{ "owner_generation", "ownerGeneration" },
         }) |entry| try self.put(&map, entry[1], self.idString(@field(state, entry[0])));
-        return .{ .object = map };
+        return map;
     }
 
     fn changeJson(self: *Runner, change: session.Change) !Json {
@@ -480,7 +479,7 @@ pub const Runner = struct {
         const view = resultView(result);
         var map: ObjectMap = .empty;
         try self.put(&map, "contentRevision", self.idString(view.state.revision));
-        try self.put(&map, "editing", try self.stateJson(view.state));
+        try self.put(&map, "editing", .{ .object = try self.stateJson(view.state) });
         try self.put(&map, "change", try self.changeJson(view.change));
         if (helper) {
             var h: helpers.HelperView = .{};
@@ -1017,7 +1016,10 @@ pub const Runner = struct {
         if (eql(name, "get_state")) {
             try self.check(abi.slopifc_native_edit_get_state(m, &result, &err), err, result);
             defer abi.slopifc_native_edit_result_release(result.?);
-            return self.stateJson(resultView(result.?).state);
+            const view = resultView(result.?);
+            var map = try self.stateJson(view.state);
+            try self.put(&map, "historyBytes", self.idString(view.history_bytes));
+            return .{ .object = map };
         }
         if (eql(name, "get_change_summary")) {
             try self.check(abi.slopifc_native_edit_get_change_summary(m, &result, &err), err, result);

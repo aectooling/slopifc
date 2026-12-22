@@ -131,9 +131,18 @@ fn run(model: *Owner, commands: []const Command, settings: helpers.Settings, scr
     errdefer o.abort();
     model.staging = true;
     defer model.staging = false;
+    var memberships: properties.Memberships = .init(o.allocator);
+    defer memberships.deinit();
+    model.memberships = &memberships;
+    defer model.memberships = null;
     for (commands, 0..) |command, i| {
         index.* = i;
         try Cancellation.check(settings.cancellation);
+        switch (@as(Kind, @fromBackingInt(@intCast(command.kind)))) {
+            .set_property, .set_property_values => {},
+            // Reads or writes relationship records directly.
+            .add_property_set, .set_attributes => try memberships.write(o, model.base()),
+        }
         var inner: Context = .{ .expected = settings.expected, .current = o.revision };
         const staged = stage(model, command, scratch, &inner) catch |err| {
             context.* = inner;
@@ -148,6 +157,7 @@ fn run(model: *Owner, commands: []const Command, settings: helpers.Settings, scr
         }
     }
     index.* = null;
+    try memberships.write(o, model.base());
     extra.routes = try a.dupe(properties.ValueRoute, routes.items);
     extra.view.property_set_id = set_id;
     extra.finish();

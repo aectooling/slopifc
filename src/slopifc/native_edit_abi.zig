@@ -2,6 +2,7 @@
 const std = @import("std");
 const session = @import("native_edit_session.zig");
 const path = @import("native_edit_path.zig");
+const file_error = @import("file_error.zig");
 const checks = @import("edit/checks.zig");
 const overlay = @import("edit/overlay.zig");
 const reads = @import("native_edit_read.zig");
@@ -166,6 +167,7 @@ pub const absent = std.math.maxInt(u64);
 pub const Error = struct {
     view: ErrorView,
     strings: [1024]u8 = undefined,
+    message: [file_error.max_bytes]u8 = undefined,
     /// Complete delete refusal, grouped by blocked target. Owned by this error.
     referrers: ?*helpers.ReferrerList = null,
     /// Pairs in the refusal, reported even when `referrers` could not be allocated.
@@ -508,6 +510,8 @@ const base_reason_entries = .{
     .{ "DestinationExists", .destination_exists },
     .{ "DestinationInUse", .destination_in_use },
     .{ "ReplacementFailed", .replacement_failed },
+    .{ "DestinationReadOnly", .replacement_failed },
+    .{ "DestinationIsFolder", .replacement_failed },
     .{ "Superseded", .superseded },
     .{ "DestinationUnverified", .destination_unverified },
     .{ "FileNotFound", .io_error },
@@ -549,6 +553,8 @@ pub const Context = struct {
     entity: u64 = 0,
     attribute: ?u32 = null,
     guid: ?[]const u8 = null,
+    /// The path of a file call. The reason then says what is wrong with it.
+    file: ?struct { action: file_error.Action, path: []const u8 } = null,
     // Helper context. Text is copied into the owned error.
     product_index: ?usize = null,
     property_id: u64 = 0,
@@ -592,10 +598,19 @@ pub fn fail(out: ?*?*Error, err: anyerror, context: Context) Status {
         .table_row = context.table_row orelse absent,
     } };
     // Builder columns are static names; the view borrows them.
-    if (context.column.len != 0) owned.view.column = .from(context.column);
+    if (context.column.len != 0) {
+        owned.view.column = .from(context.column);
+        owned.view.reason = .from(if (context.request_index) |row|
+            std.fmt.bufPrint(&owned.message, "{s}: column \"{s}\", row {d}", .{ @errorName(err), context.column, row }) catch unreachable
+        else
+            std.fmt.bufPrint(&owned.message, "{s}: column \"{s}\"", .{ @errorName(err), context.column }) catch unreachable);
+    }
+    if (context.file) |file| if (file_error.describe(&owned.message, err, file.action, file.path)) |reason| {
+        owned.view.reason = .from(reason);
+    };
     if (err == error.UnknownEntity) if (context.guid) |guid| {
         const shown = guid[0..@min(guid.len, 64)];
-        const reason = std.fmt.bufPrint(&owned.strings, "{s}: GlobalId \"{f}\"{s}", .{
+        const reason = std.fmt.bufPrint(&owned.message, "{s}: GlobalId \"{f}\"{s}", .{
             @errorName(err), std.zig.fmtString(shown), if (shown.len == guid.len) "" else "...",
         }) catch unreachable;
         owned.view.reason = .from(reason);
@@ -763,7 +778,8 @@ fn openAbi(data: Bytes, options: ?*const Options, from_path: bool, out: ?*?*Owne
     reset(err_out);
     const target = out orelse return fail(err_out, error.InvalidArgument, .{});
     target.* = null;
-    target.* = open(data, options, from_path) catch |err| return fail(err_out, err, .{});
+    target.* = open(data, options, from_path) catch |err|
+        return fail(err_out, err, .{ .file = if (from_path) .{ .action = .open, .path = data.slice() catch "" } else null });
     return .ok;
 }
 pub export fn slopifc_native_edit_open_bytes(data: ?[*]const u8, len: u64, options: ?*const Options, out: ?*?*Owner, err_out: ?*?*Error) Status {
@@ -817,6 +833,7 @@ fn inspect(model: *Owner, query: Query) !*Result {
     const preflight: overlay.EditOverlay.ClearPreflight = if (query == .preflight) try model.overlay.nativeClearPreflight(model.budget.headroom()) else .{};
     const result = try Result.create(if (query == .state) 1 else 4, 0);
     result.view.state = model.state();
+    if (query == .state) result.view.history_bytes = model.overlay.nativeHistoryBytes();
     result.view.preflight = preflight;
     return result;
 }
@@ -1206,7 +1223,8 @@ pub export fn slopifc_native_edit_save_publish_path_ex(owner: ?*Owner, name: ?[*
     const destination = (Bytes{ .ptr = name, .len = len }).slice() catch |err| return fail(err_out, err, .{});
     model.retain();
     defer model.release();
-    const result = path.publish(model, destination, options) catch |err| return fail(err_out, err, .{ .expected = options.expected });
+    const result = path.publish(model, destination, options) catch |err|
+        return fail(err_out, err, .{ .expected = options.expected, .file = .{ .action = .save, .path = destination } });
     result_out.* = result.outcome;
     if (options.acknowledge) receipt.?.* = result.receipt else result.receipt.release();
     return pathStatus(result.outcome, result.cause, err_out, options);
@@ -1216,7 +1234,7 @@ pub export fn slopifc_native_edit_path_identity(name: ?[*]const u8, len: u64, ou
     const target = out orelse return fail(err_out, error.InvalidArgument, .{});
     target.* = null;
     const destination = (Bytes{ .ptr = name, .len = len }).slice() catch |err| return fail(err_out, err, .{});
-    target.* = path.PathIdentity.capture(destination) catch |err| return fail(err_out, err, .{});
+    target.* = path.PathIdentity.capture(destination) catch |err| return fail(err_out, err, .{ .file = .{ .action = .save, .path = destination } });
     return .ok;
 }
 pub export fn slopifc_native_edit_path_identity_view(identity: ?*const path.PathIdentity, out: ?*path.IdentityView, capacity: u32) Status {

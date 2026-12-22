@@ -321,7 +321,7 @@ pub const EditOverlay = struct {
     }
     pub fn referenceHolders(self: *EditOverlay, base: Base, target: u64, a: std.mem.Allocator) ![]u64 {
         if (self.reference_index) |*index| return index.holdersFor(self, base, target, a);
-        return reference.exactHolders(self, base, target, a);
+        return reference.exactHolders(self, base, target, null, a);
     }
     /// Whether this target's exact holder query avoids scanning the base.
     pub fn hasIndexedReferenceHolders(self: *const EditOverlay, base: Base, target: u64) bool {
@@ -894,6 +894,7 @@ pub const EditOverlay = struct {
             .ids = .{ .first = first, .count = count },
             .first_row = first_row,
             .ordinary_before = @intCast(self.appended.items.len),
+            .composing = pending.compose_builders,
             .ends = ends,
         };
         return &pending.bulk_batch.?;
@@ -962,7 +963,9 @@ pub const EditOverlay = struct {
         });
         // A later ordinary record may share the allocator, but never a bulk
         // body chunk. Clear can then reclaim an entire inactive batch.
-        self.arena.chunks.items[batch.chunks.getLast().index].dedicated = true;
+        const last_chunk = batch.chunks.getLast().index;
+        self.arena.chunks.items[last_chunk].dedicated = true;
+        if (batch.used_bytes <= storage.page_bytes) self.arena.small_bulk = last_chunk;
         const index = self.history.items.len;
         self.history.appendAssumeCapacity(.{
             .parent = self.head(),
@@ -1597,6 +1600,9 @@ pub const EditOverlay = struct {
             active_count += 1;
         }
         self.arena.active.items.len = active_count;
+        if (self.arena.small_bulk) |chunk| if (self.arena.chunks.items[chunk].free) {
+            self.arena.small_bulk = null;
+        };
         self.arena.recycleLargeChunks();
         const was_dirty = self.dirty();
         for (self.history.items) |*transaction| {

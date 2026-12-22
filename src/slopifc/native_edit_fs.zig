@@ -332,7 +332,7 @@ pub const Temporary = struct {
                 .EXIST => return error.DestinationExists,
                 .NOSYS, .OPNOTSUPP, .INVAL => return error.UnsupportedOperation,
                 .BUSY, .TXTBSY => return error.DestinationInUse,
-                else => return error.ReplacementFailed,
+                else => return refusal(dest),
             }
         }
         self.installed = true;
@@ -355,6 +355,14 @@ pub const Temporary = struct {
         try self.file.sync(io);
     }
 };
+
+/// Why the system refused to replace the destination, as far as it shows.
+fn refusal(dest: Destination) error{ DestinationIsFolder, DestinationReadOnly, ReplacementFailed } {
+    const stat = dest.parent.statFile(io, dest.leaf, .{ .follow_symlinks = false }) catch return error.ReplacementFailed;
+    if (stat.kind == .directory) return error.DestinationIsFolder;
+    // Elsewhere a read-only file can be replaced, so the flag explains nothing.
+    return if (os == .windows and windowsReadOnly(dest)) error.DestinationReadOnly else error.ReplacementFailed;
+}
 
 extern "c" fn realpath([*:0]const u8, ?[*]u8) ?[*:0]u8;
 extern "c" fn renameatx_np(c_int, [*:0]const u8, c_int, [*:0]const u8, c_uint) c_int;
@@ -398,6 +406,7 @@ fn macLeafKey(parent: std.posix.fd_t, leaf: [:0]const u8) ![]u8 {
 
 const share_all = 7;
 const win_invalid_handle: w.HANDLE = @ptrFromInt(std.math.maxInt(usize));
+extern "kernel32" fn GetFileAttributesW([*:0]const u16) callconv(.winapi) u32;
 extern "kernel32" fn GetFullPathNameW([*:0]const u16, u32, [*]u16, ?*[*]u16) callconv(.winapi) u32;
 extern "kernel32" fn CreateFileW([*:0]const u16, u32, u32, ?*anyopaque, u32, u32, ?w.HANDLE) callconv(.winapi) w.HANDLE;
 extern "kernel32" fn GetFileInformationByHandleEx(w.HANDLE, u32, *anyopaque, u32) callconv(.winapi) w.BOOL;
@@ -581,7 +590,7 @@ fn windowsInstall(file: File, dest: Destination, replace: bool) !void {
                 .SUCCESS => {},
                 .OBJECT_NAME_COLLISION => error.DestinationExists,
                 .SHARING_VIOLATION, .FILE_LOCK_CONFLICT => error.DestinationInUse,
-                .ACCESS_DENIED => if (try windowsDestinationOpen(dest)) error.DestinationInUse else error.ReplacementFailed,
+                .ACCESS_DENIED => if (try windowsDestinationOpen(dest)) error.DestinationInUse else refusal(dest),
                 .INVALID_PARAMETER, .INVALID_INFO_CLASS, .NOT_SUPPORTED, .NOT_IMPLEMENTED => error.UnsupportedOperation,
                 else => error.ReplacementFailed,
             };
@@ -594,10 +603,18 @@ fn windowsInstall(file: File, dest: Destination, replace: bool) !void {
     return switch (w.GetLastError()) {
         .ALREADY_EXISTS, .FILE_EXISTS => error.DestinationExists,
         .SHARING_VIOLATION, .LOCK_VIOLATION => error.DestinationInUse,
-        .ACCESS_DENIED => if (try windowsDestinationOpen(dest)) error.DestinationInUse else error.ReplacementFailed,
+        .ACCESS_DENIED => if (try windowsDestinationOpen(dest)) error.DestinationInUse else refusal(dest),
         .INVALID_FUNCTION, .NOT_SUPPORTED, .INVALID_PARAMETER => error.UnsupportedOperation,
         else => error.ReplacementFailed,
     };
+}
+
+/// The standard library's Windows `stat` reports no attributes.
+fn windowsReadOnly(dest: Destination) bool {
+    const wide = std.unicode.utf8ToUtf16LeAllocZ(a, dest.absolute) catch return false;
+    defer a.free(wide);
+    const attributes = GetFileAttributesW(wide.ptr);
+    return attributes != std.math.maxInt(u32) and attributes & 1 != 0;
 }
 
 fn windowsDestinationOpen(dest: Destination) !bool {

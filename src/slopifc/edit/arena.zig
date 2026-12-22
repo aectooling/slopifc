@@ -29,6 +29,9 @@ pub const Arena = struct {
     active: std.ArrayList(u32) = .empty,
     /// One page by default; workload-specific bulk reservation comes later.
     chunk_bytes: usize = page_bytes,
+    /// The chunk that small constructed batches fill one after another.
+    /// Ordinary bodies never enter it, so clear can still drop whole chunks.
+    small_bulk: ?u32 = null,
 
     /// Exact page runs, deliberately excluded from the body rewind/history list.
     /// Released index runs stay in a separate exact-size pool. Bodies cannot
@@ -65,14 +68,16 @@ pub const Arena = struct {
         return capacity;
     }
 
-    pub const Mark = struct { count: usize, used: usize };
+    pub const Mark = struct { count: usize, used: usize, small_bulk: ?u32, small_bulk_used: usize };
     pub fn mark(self: *const Arena) Mark {
-        return .{ .count = self.active.items.len, .used = if (self.active.items.len == 0) 0 else self.chunks.items[self.active.items[self.active.items.len - 1]].used };
+        return .{ .count = self.active.items.len, .small_bulk = self.small_bulk, .small_bulk_used = if (self.small_bulk) |index| self.chunks.items[index].used else 0, .used = if (self.active.items.len == 0) 0 else self.chunks.items[self.active.items[self.active.items.len - 1]].used };
     }
     pub fn rewind(self: *Arena, checkpoint: Mark) void {
         for (self.active.items[checkpoint.count..]) |index| self.chunks.items[index].free = true;
         self.active.items.len = checkpoint.count;
         if (checkpoint.count != 0) self.chunks.items[self.active.items[checkpoint.count - 1]].used = checkpoint.used;
+        self.small_bulk = checkpoint.small_bulk;
+        if (checkpoint.small_bulk) |index| self.chunks.items[index].used = checkpoint.small_bulk_used;
     }
     pub fn append(self: *Arena, bytes: []const u8) !Handle {
         const handle = try self.appendForClear(bytes, true);
@@ -81,30 +86,35 @@ pub const Arena = struct {
     }
     /// Clear keeps returned tails out of the page pool until all copies succeed.
     pub fn appendForClear(self: *Arena, bytes: []const u8, allow_tail: bool) !Handle {
-        const region = try self.reserveWrite(bytes.len, self.chunk_bytes, allow_tail);
+        const region = try self.reserveWrite(bytes.len, self.chunk_bytes, if (allow_tail) self.ordinaryTail() else null);
         @memcpy(region.bytes, bytes);
         self.advanceWrite(region.handle, bytes.len);
         return region.handle;
     }
     pub const WriteRegion = struct { handle: Handle, bytes: []u8 };
-    pub fn reserveWrite(self: *Arena, bound: usize, chunk_bytes: usize, allow_tail: bool) !WriteRegion {
-        return self.reserveWriteMode(bound, chunk_bytes, allow_tail, true);
+    /// The chunk ordinary bodies fill, or null when they need a new one.
+    pub fn ordinaryTail(self: *const Arena) ?u32 {
+        const index = self.active.getLastOrNull() orelse return null;
+        return if (self.chunks.items[index].dedicated) null else index;
+    }
+    /// Continue in chunk `tail` when the bound fits, or take another chunk.
+    pub fn reserveWrite(self: *Arena, bound: usize, chunk_bytes: usize, tail: ?u32) !WriteRegion {
+        return self.reserveWriteMode(bound, chunk_bytes, tail, true);
     }
 
-    pub fn reservePrivateWrite(self: *Arena, bound: usize, chunk_bytes: usize, allow_tail: bool) !WriteRegion {
-        return self.reserveWriteMode(bound, chunk_bytes, allow_tail, false);
+    pub fn reservePrivateWrite(self: *Arena, bound: usize, chunk_bytes: usize, tail: ?u32) !WriteRegion {
+        return self.reserveWriteMode(bound, chunk_bytes, tail, false);
     }
 
-    fn reserveWriteMode(self: *Arena, bound: usize, chunk_bytes: usize, allow_tail: bool, comptime reuse: bool) !WriteRegion {
+    fn reserveWriteMode(self: *Arena, bound: usize, chunk_bytes: usize, tail: ?u32, comptime reuse: bool) !WriteRegion {
         if (bound > std.math.maxInt(u32)) return error.RecordTooLarge;
-        if (allow_tail and bound <= chunk_bytes and self.active.items.len != 0) {
-            const index = self.active.items[self.active.items.len - 1];
+        if (tail) |index| if (bound <= chunk_bytes) {
             const chunk = &self.chunks.items[index];
-            if (!chunk.dedicated and chunk.bytes.len - chunk.used >= bound) {
+            if (chunk.bytes.len - chunk.used >= bound) {
                 const handle = Handle{ .chunk = index, .offset = @intCast(chunk.used) };
                 return .{ .handle = handle, .bytes = chunk.bytes[chunk.used..][0..bound] };
             }
-        }
+        };
         const size = std.math.add(usize, @max(bound, chunk_bytes), page_bytes - 1) catch return @import("memory.zig").unknownOutOfMemory();
         const capacity = size / page_bytes * page_bytes;
         try self.active.ensureUnusedCapacity(self.allocator, 1);

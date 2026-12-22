@@ -222,3 +222,102 @@ test "save atomic no-replace collision leaves earlier generation and bytes intac
     try eq(error.Superseded, old.cause.?);
     try box.only(&.{"target.ifc"});
 }
+
+const helpers = @import("native_edit_helpers.zig");
+const commands = @import("native_edit_commands.zig");
+const named = @import("native_edit_named.zig");
+
+fn openRecords(records: []const u8) !*session.Owner {
+    const bytes = try std.mem.concat(a, u8, &.{ "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\nFILE_NAME('','',(''),(''),'','','');\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n", records, "ENDSEC;\nEND-ISO-10303-21;\n" });
+    defer a.free(bytes);
+    var handle: ?*session.Owner = null;
+    try eq(Status.ok, native.slopifc_native_edit_open_bytes(bytes.ptr, bytes.len, null, &handle, null));
+    return handle.?;
+}
+fn setProperty(owner: *session.Owner, id: u64, set: []const u8, property: []const u8) Status {
+    var result: ?*Result = null;
+    const status = named.slopifc_native_edit_set_property(owner, id, set.ptr, set.len, property.ptr, property.len, 1, golden_name, golden_name.len, null, &result, null);
+    if (result) |handle| handle.release();
+    return status;
+}
+
+test "edits refuse records with missing attributes instead of reading past them" {
+    // The wall reads P from its type; #6 is a same-named set without HasProperties.
+    const short_set = try openRecords(
+        \\#1=IFCWALL('0000000000000000000001',$,'W',$,$,$,$,$,$);
+        \\#2=IFCPROPERTYSINGLEVALUE('P',$,IFCLABEL('a'),$);
+        \\#3=IFCPROPERTYSET('0000000000000000000003',$,'Pset_X',$,(#2));
+        \\#4=IFCWALLTYPE('0000000000000000000004',$,'T',$,$,(#3),$,$,$,.STANDARD.);
+        \\#5=IFCRELDEFINESBYTYPE('0000000000000000000005',$,$,$,(#1),#4);
+        \\#6=IFCPROPERTYSET('0000000000000000000006',$,'Pset_X',$);
+        \\#7=IFCRELDEFINESBYPROPERTIES('0000000000000000000007',$,$,$,(#1),#6);
+        \\
+    );
+    defer close(short_set);
+    try expect(setProperty(short_set, 1, "Pset_X", "P") != .ok);
+    var edit: helpers.PropertyEdit = .{ .products = &.{1}, .product_count = 1, .property_set = 3, .property = 2, .value = .from(golden_name) };
+    var result: ?*Result = null;
+    try expect(helpers.slopifc_native_edit_set_property_value(short_set, &edit, null, &result, null) != .ok);
+
+    const short_relationships = try openRecords(
+        \\#1=IFCWALL('0000000000000000000001',$,'W',$,$,$,$,$,$);
+        \\#2=IFCWALL('0000000000000000000002',$,'V',$,$,$,$,$,$);
+        \\#3=IFCRELDEFINESBYPROPERTIES('0000000000000000000003',$,$,$,(#1));
+        \\#4=IFCRELDEFINESBYTYPE('0000000000000000000004',$,$,$,(#1));
+        \\
+    );
+    defer close(short_relationships);
+    const members: helpers.MembershipEdit = .{ .relationship = 3, .add = &.{2}, .add_count = 1 };
+    try expect(helpers.slopifc_native_edit_update_relationship_members(short_relationships, @ptrCast(&members), 1, null, &result, null) != .ok);
+    // Role 4 is the assigned type: a relationship that names none gives none.
+    try eq(Status.ok, helpers.slopifc_native_edit_reference_owners(short_relationships, 1, 4, null, &result, null));
+    result.?.release();
+    result = null;
+
+    // The set names itself, so it is both the record to delete and its own child.
+    const own_child = try openRecords(
+        \\#1=IFCWALL('0000000000000000000001',$,'W',$,$,$,$,$,$);
+        \\#3=IFCPROPERTYSET('0000000000000000000003',#3,'Pset_X',$,(#3));
+        \\#7=IFCRELDEFINESBYPROPERTIES('0000000000000000000007',$,$,$,(#1),#3);
+        \\
+    );
+    defer close(own_child);
+    if (helpers.slopifc_native_edit_drop_property_set(own_child, 3, 2, null, 0, null, &result, null) == .ok) result.?.release();
+}
+
+test "a command list on one shared property set writes its relationship once" {
+    const count = 400;
+    var records: std.Io.Writer.Allocating = .init(a);
+    defer records.deinit();
+    const w = &records.writer;
+    try w.writeAll("#1=IFCPROPERTYSINGLEVALUE('P',$,IFCLABEL('v'),$);\n#2=IFCPROPERTYSET('0000000000000000000002',$,'S',$,(#1));\n#3=IFCRELDEFINESBYPROPERTIES('0000000000000000000003',$,$,$,(");
+    for (0..count) |i| try w.print("{s}#{d}", .{ if (i == 0) "" else ",", 1000 + i });
+    try w.writeAll("),#2);\n");
+    for (0..count) |i| try w.print("#{d}=IFCWALL('000000000000000000{d:0>4}',$,'w',$,$,$,$,$,$);\n", .{ 1000 + i, 1000 + i });
+    const owner = try openRecords(records.written());
+    defer close(owner);
+
+    // Every wall but the last gets its own value, so each leaves the shared set.
+    var edits: [count - 1]commands.Command = undefined;
+    for (&edits, 0..) |*command, i| command.* = .{
+        .kind = 3,
+        .express_id = 1000 + i,
+        .set_name = .from("S"),
+        .property_name = .from("P"),
+        .value = .from(golden_name),
+    };
+    var result: ?*Result = null;
+    try eq(Status.ok, commands.slopifc_native_edit_apply_commands(owner, &edits, edits.len, null, &result, null));
+    result.?.release();
+
+    var relationship_writes: usize = 0;
+    for (owner.overlay.history.items) |transaction| for (transaction.changes.items) |change| {
+        if (change.entity == 3) relationship_writes += 1;
+    };
+    try eq(@as(usize, 1), relationship_writes);
+    const row = (try @import("edit/checks.zig").rowForId(&owner.overlay, owner.base(), 3)).?;
+    const text = owner.overlay.bytes(owner.base(), owner.overlay.state(owner.base(), row).record);
+    try expect(std.mem.indexOf(u8, text, "(#1399)") != null);
+    // The wall that stayed keeps the shared value.
+    try eq(Status.ok, setProperty(owner, 1399, "S", "P"));
+}

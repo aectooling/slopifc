@@ -203,7 +203,8 @@ using var publication = model.Save("reviewed.ifc");
 `IfcEditModel` implements `IIfcReader` and supports explicit transactions,
 history, property and relationship edits, safe deletion, authoring,
 live validation, and buffered, streamed and atomic path saves.
-Dispose an uncommitted transaction to abort it. Buffered saves use
+Dispose an uncommitted transaction to abort it. `HistoryBytes` is only in
+`GetState()`, not in the state of each mutation result. Buffered saves use
 `MarkSaved` after delivery. Stream saves acknowledge after flushing. With `markSaved: false`, the caller
 owns the returned receipt and can acknowledge after flushing the destination.
 
