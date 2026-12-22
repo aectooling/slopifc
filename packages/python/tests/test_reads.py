@@ -183,7 +183,7 @@ def test_the_native_file_is_freed_with_its_last_user(monkeypatch):
 
 def test_an_open_geometry_iterator_is_silent_at_interpreter_exit():
     pytest.importorskip("numpy")
-    code = "import slopifc, sys; model = slopifc.open(sys.argv[1]); batches = model.iter_geometry(); next(batches); sys.kept = batches"
+    code = "import slopifc, sys; model = slopifc.open(sys.argv[1]); batches = model.iter_geometry(); next(batches); slopifc.kept = batches"
     source = str(Path(slopifc.__file__).resolve().parents[1])
     done = subprocess.run([sys.executable, "-c", code, str(WALL)], capture_output=True, text=True,
                           env={**os.environ, "PYTHONPATH": source})
