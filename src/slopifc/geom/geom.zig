@@ -2912,29 +2912,30 @@ fn mapBodyItemMesh(
         var resolved = false;
         // A zero-budget cache must not build a master using the bounded
         // context allocator just to evict it immediately.
-        if (context.map_meshes.budget_bytes != 0) {
+        if (context.map_meshes.budget_bytes != 0 or context.map_meshes.isDeciding()) {
+            const build_alloc = context.map_meshes.buildScratch(alloc);
             if (error_out) |out| {
                 const cached_quality = if (context.curve_quality) |q| q.withStretch(quality_cache_stretch) catch return error.GeometryTooLarge else null;
-                const cached = try context.map_meshes.getOrBuildMeasured(file, item, output_transform, mesh_alloc, alloc, buildMeasured, cached_quality, issues, out);
+                const cached = try context.map_meshes.getOrBuildMeasured(file, item, output_transform, mesh_alloc, build_alloc, buildMeasured, cached_quality, issues, out);
                 if (cached.mesh) |mesh| return mesh;
                 resolved = cached.resolved;
             } else if (context.curve_quality) |quality| {
                 const cached_quality = quality.withStretch(quality_cache_stretch) catch return error.GeometryTooLarge;
-                const cached = try context.map_meshes.getOrBuildWithQuality(file, item, output_transform, mesh_alloc, alloc, buildQuality, cached_quality, issues);
+                const cached = try context.map_meshes.getOrBuildWithQuality(file, item, output_transform, mesh_alloc, build_alloc, buildQuality, cached_quality, issues);
                 if (cached.mesh) |mesh| return mesh;
                 resolved = cached.resolved;
             } else if (issues) |observed| {
-                const cached = try context.map_meshes.getOrBuildReported(file, item, output_transform, mesh_alloc, alloc, buildReported, observed);
+                const cached = try context.map_meshes.getOrBuildReported(file, item, output_transform, mesh_alloc, build_alloc, buildReported, observed);
                 if (cached.mesh) |mesh| return mesh;
                 resolved = cached.resolved;
             } else {
-                const cached = try context.map_meshes.getOrBuildObserved(file, item, output_transform, mesh_alloc, alloc, buildIdentity);
+                const cached = try context.map_meshes.getOrBuildObserved(file, item, output_transform, mesh_alloc, build_alloc, buildIdentity);
                 if (cached.mesh) |mesh| return mesh;
                 resolved = cached.resolved;
             }
         }
         if (preserve_map_transform.* and !resolved) {
-            if (try buildCacheMaster(file, mesh_alloc, alloc, item, if (context.curve_quality) |quality| quality.withStretch(quality_cache_stretch) catch return error.GeometryTooLarge else null, issues, error_out)) |built| {
+            if (try buildCacheMaster(file, mesh_alloc, context.map_meshes.buildScratch(alloc), item, if (context.curve_quality) |quality| quality.withStretch(quality_cache_stretch) catch return error.GeometryTooLarge else null, issues, error_out)) |built| {
                 var master = built;
                 // As the cache returns it: whether it still admits meshes
                 // depends on timing, and must not show in the normals.

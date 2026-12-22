@@ -66,12 +66,56 @@ fn torusModel(radii: []const f64) !IfcFile {
     try w.writeAll(header);
     for (radii, 0..) |radius, i| {
         const n = 100 * (i + 1);
-        try w.print("#{d}=IFCCIRCLEPROFILEDEF(.AREA.,$,$,{d:.4});#{d}=IFCCARTESIANPOINT(({d:.4},0.,0.));#{d}=IFCDIRECTION((0.,1.,0.));#{d}=IFCAXIS1PLACEMENT(#{d},#{d});\n", .{ n, radius, n + 1, -3 * radius, n + 2, n + 3, n + 1, n + 2 });
-        try w.print("#{d}=IFCREVOLVEDAREASOLID(#{d},#4,#{d},6.283185307179586);#{d}=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#{d}));#{d}=IFCPRODUCTDEFINITIONSHAPE($,$,(#{d}));\n", .{ n + 4, n, n + 3, n + 5, n + 4, n + 6, n + 5 });
+        try writeTorus(w, n, radius);
+        try w.print("#{d}=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#{d}));#{d}=IFCPRODUCTDEFINITIONSHAPE($,$,(#{d}));\n", .{ n + 5, n + 4, n + 6, n + 5 });
         try w.print("#{d}=IFCWALL('{d}',$,$,$,$,$,#{d},$,$);\n", .{ n + 30, n, n + 6 });
     }
     try w.writeAll(footer);
     return load(out.written());
+}
+
+/// `heavy` has a large torus of its own and the mapped one, `light` only the
+/// mapped one. `unique` maps twelve small ones that no other product uses, and
+/// `broken` has a curve for a body.
+const Part = enum { heavy, light, small, unique, broken };
+
+/// Products that share one large mapped torus, optionally through a second map.
+fn sharedModel(parts: []const Part, nested: bool) !IfcFile {
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    const w = &out.writer;
+    try w.writeAll(header);
+    try writeTorus(w, 10, 6);
+    try w.writeAll("#20=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#14));#21=IFCREPRESENTATIONMAP(#4,#20);#22=IFCMAPPEDITEM(#21,#5);\n");
+    try w.writeAll("#23=IFCSHAPEREPRESENTATION($,'Body','MappedRepresentation',(#22));#24=IFCREPRESENTATIONMAP(#4,#23);#26=IFCCARTESIANPOINT((1.,0.,0.));#25=IFCPOLYLINE((#3,#26));\n");
+    const shared: usize = if (nested) 24 else 21;
+    for (parts, 0..) |part, i| {
+        const n = 100 * (i + 1);
+        try writeTorus(w, n, if (part == .heavy) 6 else 0.1);
+        if (part == .unique) {
+            for (0..12) |k| try w.print("#{d}=IFCREVOLVEDAREASOLID(#{d},#4,#{d},6.283185307179586);", .{ n + 40 + k, n, n + 3 });
+            try w.print("#{d}=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(", .{n + 5});
+            for (0..12) |k| try w.print("{s}#{d}", .{ if (k == 0) "" else ",", n + 40 + k });
+            // The second mapped item only raises the ratio that turns the cache on.
+            try w.print("));#{d}=IFCREPRESENTATIONMAP(#4,#{d});#{d}=IFCMAPPEDITEM(#{d},#5);#{d}=IFCMAPPEDITEM(#{d},#5);\n", .{ n + 6, n + 5, n + 10, n + 6, n + 11, n + 6 });
+        }
+        try w.print("#{d}=IFCMAPPEDITEM(#{d},#5);#{d}=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(", .{ n + 7, shared, n + 8 });
+        switch (part) {
+            .heavy => try w.print("#{d},#{d}", .{ n + 4, n + 7 }),
+            .light => try w.print("#{d}", .{n + 7}),
+            .small => try w.print("#{d}", .{n + 4}),
+            .broken => try w.writeAll("#25"),
+            .unique => try w.print("#{d}", .{n + 10}),
+        }
+        try w.print("));#{d}=IFCPRODUCTDEFINITIONSHAPE($,$,(#{d}));#{d}=IFCWALL('{d}',$,$,$,$,$,#{d},$,$);\n", .{ n + 9, n + 8, n + 30, n, n + 9 });
+    }
+    try w.writeAll(footer);
+    return load(out.written());
+}
+
+fn writeTorus(w: *std.Io.Writer, n: usize, radius: f64) !void {
+    try w.print("#{d}=IFCCIRCLEPROFILEDEF(.AREA.,$,$,{d:.4});#{d}=IFCCARTESIANPOINT(({d:.4},0.,0.));#{d}=IFCDIRECTION((0.,1.,0.));#{d}=IFCAXIS1PLACEMENT(#{d},#{d});", .{ n, radius, n + 1, -3 * radius, n + 2, n + 3, n + 1, n + 2 });
+    try w.print("#{d}=IFCREVOLVEDAREASOLID(#{d},#4,#{d},6.283185307179586);\n", .{ n + 4, n, n + 3 });
 }
 
 const Request = struct {
@@ -211,7 +255,7 @@ test "limits hold for all threads together and exclude the same products" {
     // a thread's share.
     var radii: [40]f64 = undefined;
     for (&radii, 0..) |*radius, i| radius.* = switch (i % 20) {
-        7 => 4,
+        7 => 8,
         3, 4, 12 => 0.6,
         else => 0.1,
     };
@@ -236,6 +280,71 @@ test "limits hold for all threads together and exclude the same products" {
     }
     // The fixture is pointless if the threads never got in the way.
     try testing.expect(prepared.test_reclaims != 0);
+}
+
+test "a limit does not notice what the mesh cache holds" {
+    const h: Part, const l: Part, const s: Part = .{ .heavy, .light, .small };
+    const rest: [12]Part = @splat(.small);
+    const unshared: [12]Part = @splat(.unique);
+    const heavy_first = .{ s, s, s, h } ++ rest ++ .{ l, l, h, l, l, l, h, l };
+    const mib = 1024 * 1024;
+    // At these limits the mapped mesh of a heavy product can only be built
+    // apart from its own mesh. Threads walk later products early, so without
+    // that it depends on them whether the cache has it already.
+    const Case = struct { parts: [24]Part = heavy_first, scratch: usize = 3_000_000, cache: usize = 32 * mib, chord: f64 = 0.002, nested: bool = false, emitted: u64 = 24 };
+    for ([_]Case{
+        .{ .scratch = 8_000_000, .chord = 0.001 },
+        .{ .parts = .{ l, s, s, l } ++ rest ++ .{ h, l, l, h, s, s, h, l } },
+        // The cache has no room for the mapped mesh.
+        .{ .cache = 200 * 1024 },
+        // It gives up on products that share nothing before any needs it.
+        .{ .parts = .{ s, s, s, s } ++ unshared ++ .{ l, l, h, l, l, l, h, l } },
+        .{ .nested = true },
+        // Too little to build it at all.
+        .{ .scratch = 2_000_000, .emitted = 15 },
+    }) |case| {
+        var file = try sharedModel(&case.parts, case.nested);
+        defer file.deinit();
+        const request: Request = .{ .quality = .{ .chord_error_metres = case.chord, .max_angle_radians = 0.5 } };
+        const bailouts = mesh_cache.bailouts.load(.monotonic);
+        var options: batches.Options = .{ .scratch_limit_bytes = case.scratch, .cache_limit_bytes = case.cache };
+        const serial = try pull(gpa, &file, options, request);
+        try testing.expectEqual(case.emitted, serial.products.emitted);
+        for ([_]u32{ 2, 8 }) |workers| {
+            options.workers = workers;
+            try testing.expectEqual(serial, try pull(gpa, &file, options, request));
+        }
+        try testing.expectEqual(case.parts[4] == .unique, mesh_cache.bailouts.load(.monotonic) != bailouts);
+    }
+}
+
+test "the output limit counts the same meshes at any thread count" {
+    const radii: [48]f64 = @splat(0.1);
+    var file = try torusModel(&radii);
+    defer file.deinit();
+    const request: Request = .{ .quality = .{ .chord_error_metres = 0.0005, .max_angle_radians = 0.5 } };
+    for ([_]usize{ 100_000, 120_000, 140_000, 160_000, 200_000 }) |output| {
+        var options: batches.Options = .{ .target_bytes = 1, .output_limit_bytes = output, .scratch_limit_bytes = 8 * 1024 * 1024 };
+        const serial = try pull(gpa, &file, options, request);
+        try testing.expectEqual(@as(usize, if (output == 100_000) 0 else 48), serial.batches);
+        for ([_]u32{ 2, 8 }) |workers| {
+            options.workers = workers;
+            try testing.expectEqual(serial, try pull(gpa, &file, options, request));
+        }
+    }
+}
+
+test "strict mode names the product and the reason" {
+    var parts: [24]Part = @splat(.small);
+    parts[17] = .broken;
+    var file = try sharedModel(&parts, false);
+    defer file.deinit();
+    for ([_]u32{ 1, 2, 8 }) |workers| {
+        var report: diagnostics.Report = .{ .mode = .strict };
+        try testing.expectError(error.IncompleteGeometry, native.prepare(gpa, &file, flags, .{ .report = &report, .execution = .{ .workers = workers } }));
+        try testing.expectEqual(.invalid_geometry, report.failure.?);
+        try testing.expectEqual(1830, report.failure_product_id);
+    }
 }
 
 /// Acts at the nth allocation, whichever thread makes it.

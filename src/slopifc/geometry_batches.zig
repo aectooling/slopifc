@@ -217,7 +217,7 @@ pub const Iterator = struct {
         self.scratch_limit = LimitedAllocator.init(self.checked.allocator(), options.scratch_limit_bytes);
         self.context_lock = .{ .child = self.context_limit.allocator() };
         self.scratch_lock = .{ .child = self.scratch_limit.allocator() };
-        self.stream = .{ .shared = self.scratch_lock.allocator(), .scratch = &self.scratch_limit, .context = &self.context_limit };
+        self.stream = .{ .shared = &self.scratch_lock, .scratch = &self.scratch_limit, .context = &self.context_limit };
         self.scratch = Scratch.init(self.scratch_lock.allocator(), options.scratch_limit_bytes, @min(1024 * 1024, options.scratch_limit_bytes));
         errdefer self.scratch.deinit();
         const context_alloc = self.context_lock.allocator();
@@ -273,7 +273,11 @@ pub const Iterator = struct {
                 return error.Cancelled;
             }
             // Classify only this batch's failures; earlier limits were consumed.
-            self.context_limit.limit_refused = false;
+            {
+                if (threaded) self.context_lock.lock();
+                defer if (threaded) self.context_lock.unlock();
+                self.context_limit.limit_refused = false;
+            }
             if (self.stream.walker == null) self.scratch_limit.last_failure_was_limit = false;
             self.scratch.last_failure_was_limit = false;
             const batch = self.backing.create(Batch) catch |err| return self.classify(err, false);
@@ -324,6 +328,10 @@ pub const Iterator = struct {
     }
 
     pub fn memory(self: *Iterator) Memory {
+        const cache = &self.preparation.map_meshes;
+        cache.lock();
+        const cache_bytes = cache.retained_bytes;
+        cache.unlock();
         if (threaded) {
             self.context_lock.lock();
             self.scratch_lock.lock();
@@ -338,7 +346,7 @@ pub const Iterator = struct {
             .scratch_peak_bytes = self.scratch_limit.high_water_bytes,
             .context_bytes = self.context_limit.active_bytes,
             .context_peak_bytes = self.context_limit.high_water_bytes,
-            .cache_bytes = self.preparation.map_meshes.retained_bytes,
+            .cache_bytes = cache_bytes,
             .consumer_pinned_bytes = self.ledger.bytes,
             .consumer_pinned_peak_bytes = self.ledger.peak,
             .control_bytes = @sizeOf(Iterator) + @sizeOf(Ledger),

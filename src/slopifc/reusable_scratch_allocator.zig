@@ -56,6 +56,21 @@ pub const ReusableScratchAllocator = struct {
         self.retained_bytes = 0;
     }
 
+    /// Invalidates all outstanding allocations and holds exactly one chunk, as
+    /// large as the new limit. What fits then no longer depends on what the
+    /// arena was used for before. Without memory for the chunk the arena stays
+    /// usable.
+    pub fn whole(self: *ReusableScratchAllocator, limit_bytes: usize) void {
+        self.limit_bytes = limit_bytes;
+        if (self.chunks.items.len == 1 and self.retained_bytes == limit_bytes) return self.reset();
+        self.release();
+        self.chunks.ensureTotalCapacityPrecise(self.child, 1) catch return;
+        const bytes = self.child.alloc(u8, limit_bytes) catch return;
+        self.chunks.appendAssumeCapacity(.{ .bytes = bytes });
+        self.retained_bytes = bytes.len;
+        self.high_water_bytes = @max(self.high_water_bytes, bytes.len);
+    }
+
     fn allocFromChunk(
         chunk: *Chunk,
         len: usize,

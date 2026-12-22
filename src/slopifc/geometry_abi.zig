@@ -65,7 +65,7 @@ pub fn decode(options: ?*const Options) error{InvalidOptions}!Decoded {
 }
 
 pub fn fail(err: anyerror) u32 {
-    c.setLastError("{s}", .{@errorName(err)});
+    c.setLastError("geometry preparation failed: {s}", .{@errorName(err)});
     return switch (err) {
         error.InvalidOptions => 1,
         error.UnsupportedSchema, error.Parse => 3,

@@ -363,6 +363,7 @@ END-ISO-10303-21;
         with pytest.raises(slopifc.GeometryError) as exc:
             f.prepare_geometry(slopifc.GeometryOptions(diagnostics="strict"))
         assert exc.value.report["failure_product_id"] == "36"
+        assert str(exc.value) == "geometry preparation failed: IncompleteGeometry"
 
 
     # A multi-item assembly can still display the paired sheets as

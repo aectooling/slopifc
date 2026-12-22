@@ -167,9 +167,9 @@ public sealed class IfcPreparedGeometry : IDisposable
     public GeometryDiagnosticReport? Report { get; }
     /// <summary>Check <see cref="GeometryProductCounts.LeftOut"/>: it is not zero when geometry is missing.</summary>
     public GeometryProductCounts Products { get; }
-    internal IfcPreparedGeometry(nint pointer, GeometryDiagnosticReport? report = null, GeometryOptions? options = null)
+    internal IfcPreparedGeometry(GeometryHandle handle, GeometryDiagnosticReport? report = null, GeometryOptions? options = null)
     {
-        handle = new(pointer); Report = report;
+        this.handle = handle; Report = report;
         this.options = options;
         Products = Native.ReadDescriptor<RenderDescriptor>(Native.GeometryDescriptor(handle), RenderDescriptor.Version).Products;
     }

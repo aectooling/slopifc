@@ -35,7 +35,8 @@ whole-model bounds are promised before traversal finishes.
 
 `target_bytes` is a preferred stopping point checked between whole products.
 `output_limit_bytes` is a hard cap on simultaneously allocated batch buffers,
-temporary product meshes, packing tables and source/destination overlap. It
+packing tables and source/destination overlap. The temporary meshes of a product
+are scratch, or output if scratch has no room for them. The cap
 charges requested allocation capacity, including unused chunk space, before
 allocation. Only bytes that reach the batch count towards the target, so a
 mesh from the cache and one built again cut batches at the same product. A
@@ -45,11 +46,15 @@ with `GeometryTooLarge`; no unbounded retry or partial successful batch is retur
 This can require increasing the hard limit even if a product would fit alone.
 
 Scratch memory and persistent context have separate hard caps, shared by all
-workers. A product that does not fit in a thread's share is walked again by
-`next()`, and if other threads hold the rest of the budget they are stopped and
-their memory released first. Only a product that needs more than the whole
-limit by itself is excluded, whatever the number of workers. Small limits
-therefore reduce the number of threads that can help. Scratch includes
+workers. Products are first walked with half the scratch limit. One that needs
+more is walked again by `next()` with all of it, after the other threads are
+stopped and their memory released. Only a product that does not fit then is
+excluded, whatever the number of workers. Small limits therefore reduce the
+number of threads that can help, and many products near the limit take up to
+twice as long. A mapped mesh is not part of the scratch of the product that uses
+it, which would depend on whether the cache already has it. During such a second
+walk, building one may use up to the scratch limit again, on top of the limit and
+outside `memory()`. Scratch includes
 allocator chunk metadata; context includes selection membership, opening/color
 indexes, cache tables and cached-master construction. Cache retained mesh payload
 also has its existing separate limit and is part of the context capacity. Input

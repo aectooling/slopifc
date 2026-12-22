@@ -259,9 +259,10 @@ public sealed partial class IfcModel : IIfcReader, IEntityBackend
                     throw error;
                 }
                 if (status != 0) throw new IfcGeometryException(message, status, report);
-                var result = new IfcPreparedGeometry(geometry, report, options) { Provenance = new(GeometryRevision) };
+                var owned = new GeometryHandle(geometry);
                 geometry = 0;
-                return result;
+                try { return new(owned, report, options) { Provenance = new(GeometryRevision) }; }
+                catch { owned.Dispose(); throw; }
             }
             finally
             {
