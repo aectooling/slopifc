@@ -3,6 +3,9 @@
 ## Unreleased
 
 - WebAssembly: apps that use the package build with Next.js again, with webpack and Turbopack.
+- WebAssembly: a parser worker or `slopifc.wasm` that does not load is reported with its URL and the cause, a worker
+  that never starts no longer hangs the call, and the worker may live on another origin. The README has esbuild and
+  CDN recipes.
 
 ## 0.2.3
 

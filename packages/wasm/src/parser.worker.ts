@@ -21,6 +21,7 @@ import type { GeometryReport } from './core/geometry-report.js'
 import { toRenderDataWire } from './snapshot/render-data-wire.js'
 import type { IfcModel, IfcPreparedModel } from './core/model.js'
 import { createEngine } from './core/engine.js'
+import { SLOPIFC_VERSION } from './core/version.js'
 import type { CreateSlopIfcOptions, SlopIfcEngine } from './core/runtime.types.js'
 import {
   IfcInvalidStateError,
@@ -934,4 +935,4 @@ workerGlobal.onmessage = (event) => {
   queue = queue.then(() => dispatch(message))
 }
 
-postResponse({ type: 'ready' })
+postResponse({ type: 'ready', version: SLOPIFC_VERSION })

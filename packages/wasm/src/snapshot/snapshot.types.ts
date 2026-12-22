@@ -58,7 +58,12 @@ export interface PrepareSnapshotOptions extends PrepareOptions {
    * the local in-process path (used by Node tests).
    */
   worker?: boolean
-  /** Overrides the default worker module URL. */
+  /**
+   * Where the parser worker is, when the bundler does not emit it or it is
+   * hosted elsewhere. A URL on another origin needs CORS headers and a content
+   * security policy that allows `worker-src blob:`. A relative string is
+   * resolved against this package's module, so prefer an absolute URL.
+   */
   workerUrl?: URL | string
   /**
    * Called at snapshot phase boundaries. This is not per-entity progress.

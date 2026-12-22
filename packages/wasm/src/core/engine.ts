@@ -357,11 +357,21 @@ export async function compileSlopIfcModule(
       'no fetch implementation is available for the WASM URL',
     )
   }
-  const response = await fetchImpl(wasmUrl)
+  const loadError = (cause: string, options?: ErrorOptions) => new IfcEnvironmentError(
+    `cannot load slopifc.wasm from ${url?.href ?? String(wasmUrl)}: ${cause}. Serve dist/slopifc.wasm with your app or pass wasmUrl; see "Bundlers and CDNs" in the @aectooling/slopifc-wasm README.`,
+    options,
+  )
+  let response: Response
+  try {
+    response = await fetchImpl(wasmUrl)
+  } catch (error) {
+    throw loadError(error instanceof Error ? error.message : String(error), { cause: error })
+  }
   if (!response.ok) {
-    throw new IfcEnvironmentError(
-      `failed to fetch slopifc.wasm: ${response.status} ${response.statusText}`,
-    )
+    throw loadError(`the server answered ${response.status}`)
+  }
+  if (/^text\/html/i.test(response.headers.get('content-type') ?? '')) {
+    throw loadError("the server answered with an HTML page, usually the app's fallback for a missing file")
   }
 
   // compileStreaming requires a native Response with exact MIME type

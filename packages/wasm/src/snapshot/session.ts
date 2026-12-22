@@ -24,6 +24,7 @@ import { copyStreamOptions, createAsyncEditedGeometryStream } from '../core/geom
 import { assertPatchScene, copyRefreshOptions, copySceneOptions, nativePublishConsumed } from '../core/geometry-refresh.js'
 import type { IfcGeometryBatchMemory } from '../core/geometry-batches.types.js'
 import { workerInput } from './input-transfer.js'
+import { shouldUseWorker, startParserWorker, workerCrashMessage } from './parser-worker.js'
 import {
   IfcAbiError,
   IfcClosedModelError,
@@ -683,24 +684,6 @@ async function openLocalSession(
   return session
 }
 
-function shouldUseWorker(options: OpenSessionOptions): boolean {
-  if (options.worker === false) return false
-  if (options.worker === true) return typeof Worker !== 'undefined'
-  return typeof Worker !== 'undefined' && typeof window !== 'undefined'
-}
-
-function createParserWorker(workerUrl: OpenSessionOptions['workerUrl']): Worker {
-  if (workerUrl === undefined) {
-    return new Worker(new URL('../parser.worker.js', import.meta.url), {
-      type: 'module',
-    })
-  }
-  if (workerUrl instanceof URL) {
-    return new Worker(workerUrl, { type: 'module' })
-  }
-  return new Worker(new URL(workerUrl, import.meta.url), { type: 'module' })
-}
-
 type PendingWorkerRequest = {
   readonly resolve: (message: ParserWorkerResponse) => void
   readonly reject: (error: unknown) => void
@@ -736,7 +719,7 @@ async function openWorkerSession(
           wasmUrl: workerWasmUrl(createOptions.wasmUrl)
             ?? new URL('../slopifc.wasm', import.meta.url).href,
         }
-  const worker = createParserWorker(options.workerUrl)
+  const { worker, ready: workerReady, terminate } = startParserWorker(options.workerUrl)
   let active: ReturnType<typeof createAsyncBatches> | undefined
   let editedActive = false
   let streamActive = false
@@ -793,7 +776,6 @@ async function openWorkerSession(
   // worker (a paused slice, a running engine job) stops at its next check.
   const disposeFlag = createSharedFlag()
   let ready = false
-  let readyResolve: (() => void) | undefined
   let readyReject: ((error: unknown) => void) | undefined
   let nextRequestID = 1
   let disposalRequestID: number | undefined
@@ -811,9 +793,10 @@ async function openWorkerSession(
     number | string,
     { revision: number; value: Promise<IfcElementDataSnapshot | undefined> }
   >()
+  // Settles with the worker's start, or earlier when an abort disposes the session.
   const readyPromise = new Promise<void>((resolve, reject) => {
-    readyResolve = resolve
     readyReject = reject
+    workerReady.then(() => { ready = true; resolve() }, reject)
   })
 
   // Set when the worker reports that its WASM instance trapped.
@@ -827,7 +810,7 @@ async function openWorkerSession(
     worker.removeEventListener('message', onMessage)
     worker.removeEventListener('messageerror', onMessageError)
     worker.removeEventListener('error', onError)
-    worker.terminate()
+    terminate()
   }
   const rejectPending = (error: unknown) => {
     readyReject?.(error)
@@ -836,7 +819,8 @@ async function openWorkerSession(
     pending.clear()
   }
   const crash = (message: string) => {
-    if (disposed) return
+    // Until the worker is ready, `startParserWorker` reports its failures.
+    if (disposed || !ready) return
     disposed = true
     elements.clear()
     const error = new IfcEnvironmentError(message)
@@ -846,13 +830,6 @@ async function openWorkerSession(
   }
   const onMessage = (event: MessageEvent<ParserWorkerResponse>) => {
     const message = event.data
-    if (message?.type === 'ready') {
-      ready = true
-      readyResolve?.()
-      readyResolve = undefined
-      readyReject = undefined
-      return
-    }
     if (
       disposed
       && message?.type === 'disposed'
@@ -910,7 +887,7 @@ async function openWorkerSession(
     }
   }
   const onError = (event: ErrorEvent) => {
-    crash(event.message || 'parser worker crashed')
+    crash(workerCrashMessage(event))
   }
   // Without this, a response that fails to deserialize never settles its request.
   const onMessageError = () => {

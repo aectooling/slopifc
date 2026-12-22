@@ -3,6 +3,7 @@ import { prepareSnapshot } from '../snapshot/snapshot.js'
 import { createModelSession, openModelSession } from '../snapshot/session.js'
 import { compareFiles } from './compare.js'
 import { SLOPIFC_WASM_ABI_VERSION } from '../abi/raw-api.js'
+import { SLOPIFC_VERSION } from './version.js'
 import type { CreateSlopIfcOptions, SlopIfcRuntime } from './runtime.types.js'
 
 export type {
@@ -20,7 +21,7 @@ export async function createSlopIfc(
   const engine = engineFromModule(module, options)
   const createOptions = { ...options, wasmModule: module }
   const runtime: SlopIfcRuntime = {
-    version: '0.2.3',
+    version: SLOPIFC_VERSION,
     abiVersion: SLOPIFC_WASM_ABI_VERSION,
     ...engine,
     prepareSnapshot(input, options = {}) {

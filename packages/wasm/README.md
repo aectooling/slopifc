@@ -1167,10 +1167,47 @@ disposed, and the worker drops its instance. A failed `slopifc.wasm` fetch,
 a worker that fails to start or crashes, and a worker message that cannot be
 deserialized reject with `IfcEnvironmentError`.
 
+`IfcEnvironmentError` names the file's URL and the cause: the server's status,
+an HTML fallback page, a missing import, a crash, or a worker that has not
+reported within 60 seconds. A worker from another package version is refused.
+
 The normative contract — integer widths, ownership, `prepare()` defaults, the
 model state machine, the close/detachment sequence, status codes and every
 byte-exact descriptor layout — is
 [`docs/spec-wasm-package-abi.md`](../../docs/spec-wasm-package-abi.md).
+
+## Bundlers and CDNs
+
+The package loads two files at run time: the parser worker and `slopifc.wasm`.
+Vite, webpack 5 and Next.js (webpack and Turbopack) find and emit both without
+configuration.
+
+**esbuild** emits neither. Bundle the worker as a second entry point, copy the
+WASM file, and pass both URLs:
+
+```sh
+esbuild app.js worker=node_modules/@aectooling/slopifc-wasm/dist/parser.worker.js \
+  --bundle --format=esm --outdir=public
+cp node_modules/@aectooling/slopifc-wasm/dist/slopifc.wasm public/
+```
+
+```js
+const runtime = await createSlopIfc({ wasmUrl: new URL('/slopifc.wasm', location.href) })
+const session = await runtime.openSession(file, { workerUrl: new URL('/worker.js', location.href) })
+```
+
+`prepareSnapshot` takes `workerUrl` too. Rebuild the worker when you update the
+package. Copying `parser.worker.js` alone is not enough: it imports its siblings.
+
+**CDN.** The whole package can be imported from another origin, or `workerUrl`
+and `wasmUrl` can point there. Browsers refuse a cross-origin worker script, so
+the package starts a small same-origin `blob:` module that imports it. The CDN
+must send CORS headers, and a content security policy must allow
+`worker-src blob:` and the CDN in `script-src`:
+
+```js
+import { createSlopIfc } from 'https://cdn.example/slopifc-wasm/dist/index.js'
+```
 
 ## Current usage
 

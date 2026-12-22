@@ -27,7 +27,12 @@ export interface OpenSessionOptions {
   sourceName?: string
   /** Use a dedicated parser worker when available. */
   worker?: boolean
-  /** Overrides the default parser worker module URL. */
+  /**
+   * Where the parser worker is, when the bundler does not emit it or it is
+   * hosted elsewhere. A URL on another origin needs CORS headers and a content
+   * security policy that allows `worker-src blob:`. A relative string is
+   * resolved against this package's module, so prefer an absolute URL.
+   */
   workerUrl?: URL | string
   /** Cancels worker startup and model opening. */
   signal?: AbortSignal

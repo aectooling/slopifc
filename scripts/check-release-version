@@ -38,8 +38,8 @@ def main() -> int:
             "Python runtime version",
         ),
         "WASM runtime": match(
-            "packages/wasm/src/core/runtime.ts",
-            r"^\s*version:\s*'([^']+)'",
+            "packages/wasm/src/core/version.ts",
+            r"^export const SLOPIFC_VERSION = '([^']+)'",
             "WASM runtime version",
         ),
         "Zig library": match(
