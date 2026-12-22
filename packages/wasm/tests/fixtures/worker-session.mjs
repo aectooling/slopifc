@@ -56,6 +56,7 @@ const cases = {
         const { renderData } = await session.prepareSnapshot({ render: { expressIDs: undefined } })
         const [id] = renderData.entities.expressIDs
         await session.enterEditing()
+        await refuses(() => session.setAttribute(id, 'Name', 'a', { expectedRevison: 999n }), /no option "expectedRevison"\. Did you mean "expectedRevision"\?/)
         await refuses(() => session.prepareEditedGeometry(typo), meant)
         await refuses(() => session.iterEditedGeometry(typo), meant)
         await refuses(() => session.streamEditedGeometry(typo), /streamEditedGeometry\(\) has no option "expressIds"/)
@@ -70,6 +71,39 @@ const cases = {
         await refuses(() => session.getElementData(id, { includeContexts: true }), /getElementData\(\) has no option/)
         await refuses(() => session.getElementIdentity(id, { description: true }), /getElementIdentity\(\) has no option/)
       } finally { session.dispose() }
+    }
+  },
+  async 'accepts every option prepareSnapshot documents'() {
+    const wasmBinary = await readFile(new URL('../../dist/slopifc.wasm', import.meta.url))
+    const phases = new Set()
+    const workerUrl = new URL('../../dist/parser.worker.js', import.meta.url)
+    const inSession = {
+      render: {}, metadata: { entityTypes: ['IFCWALL'] }, semanticIndex: true, includeGridAxes: true, includeLevels: true,
+      includeProductStructure: true, includeElementData: true, workerUrl, onProgress: ({ phase }) => phases.add(phase),
+    }
+    const options = { ...inSession, transferInput: false, initialMemoryPages: 512, maximumMemoryPages: 65536 }
+    const sources = [{ wasmBinary }, { wasmModule: await WebAssembly.compile(wasmBinary) }, { wasmUrl: new URL('../../dist/slopifc.wasm', import.meta.url) }]
+    for (const worker of [false, true]) for (const from of sources) {
+      const snapshot = await runtime.prepareSnapshot(source, { ...options, ...from, worker })
+      assert.ok(snapshot.renderData && snapshot.metadata && snapshot.productStructure && snapshot.elementData)
+    }
+    for (const worker of [false, true]) {
+      const session = await runtime.openSession(source, { worker })
+      try {
+        await refuses(() => session.prepareSnapshot(options), /session\.prepareSnapshot\(\) has no option/)
+        assert.ok((await session.prepareSnapshot({ ...inSession, worker })).renderData)
+      } finally { session.dispose() }
+    }
+    assert.ok(phases.has('preparing'))
+  },
+  async 'reads the runtime options once and names a broken WASM file'() {
+    const options = { wasmBinary: await readFile(new URL('../../dist/slopifc.wasm', import.meta.url)) }
+    const own = await createSlopIfc(options)
+    options.maximumMemoryPages = 1
+    ;(await own.open(source)).close()
+    for (const type of ['application/wasm', 'application/octet-stream']) {
+      const fetch = async () => new Response('not wasm', { headers: { 'content-type': type } })
+      await assert.rejects(createSlopIfc({ wasmUrl: 'https://app.example/slopifc.wasm', fetch }), environment(/cannot load slopifc\.wasm from https:\/\/app\.example\/slopifc\.wasm: /))
     }
   },
   async 'streams geometry and reads elements as an in-thread session does'() {

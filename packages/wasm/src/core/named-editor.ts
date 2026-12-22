@@ -45,6 +45,11 @@ export interface IfcNamedEditor<Result = IfcNamedEditResult> {
 }
 
 export function copyMutationOptions(options?: IfcMutationOptions): IfcMutationOptions {
+  // Ignoring a misspelling would commit without the check the caller asked for.
+  for (const key in options) {
+    if (key === 'expectedRevision' || !/^expect/i.test(key) || options[key as keyof IfcMutationOptions] === undefined) continue
+    throw new IfcInvalidArgumentError(`An edit has no option "${key}". Did you mean "expectedRevision"?`)
+  }
   const expectedRevision = options?.expectedRevision
   return expectedRevision === undefined ? {} : { expectedRevision }
 }

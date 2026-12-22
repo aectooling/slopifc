@@ -20,8 +20,11 @@ function unbundledUrl(): URL {
   return new URL(path, import.meta.url)
 }
 
+/** webpack replaces `import.meta.url` with this file's path on the build machine, which a page cannot load. */
+const isBuildPath = () => import.meta.url.startsWith('file:') && typeof location === 'object' && location.protocol !== 'file:'
+
 /** This module still sits in the package's own layout, so the default URL is exact. */
-const isUnbundled = () => /\/snapshot\/parser-worker\.js(?:[?#]|$)/.test(import.meta.url)
+const isUnbundled = () => !isBuildPath() && /\/snapshot\/parser-worker\.js(?:[?#]|$)/.test(import.meta.url)
 
 function isCrossOrigin(url: URL): boolean {
   return /^https?:$/.test(url.protocol) && typeof origin === 'string' && url.origin !== origin
@@ -65,8 +68,10 @@ export function workerCrashMessage(event: ErrorEvent): string {
  * leaves it pending: the caller has already told its own user why it stopped.
  */
 export function startParserWorker(workerUrl: URL | string | undefined): { worker: Worker; ready: Promise<void>; terminate(): void } {
-  const url = workerUrl !== undefined ? new URL(workerUrl, import.meta.url) : isUnbundled() ? unbundledUrl() : undefined
+  const url = workerUrl !== undefined ? new URL(workerUrl, isBuildPath() ? location.href : import.meta.url)
+    : isUnbundled() ? unbundledUrl() : undefined
   const from = url !== undefined ? ` from ${url.href}`
+    : isBuildPath() ? ' that the bundler emitted'
     : ` that the bundler emitted for ${import.meta.url} (a bundler that emits none leaves it at ${unbundledUrl().href})`
   // Browsers refuse a cross-origin worker script but let a same-origin module
   // worker import one, given CORS headers. So the worker is then a blob that

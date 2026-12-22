@@ -29,9 +29,9 @@ export interface OpenSessionOptions {
   worker?: boolean
   /**
    * Where the parser worker is, when the bundler does not emit it or it is
-   * hosted elsewhere. A URL on another origin needs CORS headers and a content
-   * security policy that allows `worker-src blob:`. A relative string is
-   * resolved against this package's module, so prefer an absolute URL.
+   * hosted elsewhere. A URL on another origin needs CORS headers and, under a
+   * content security policy, the sources listed in the README. A relative
+   * string is resolved against this package's module, so prefer an absolute URL.
    */
   workerUrl?: URL | string
   /** Cancels worker startup and model opening. */

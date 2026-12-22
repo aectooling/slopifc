@@ -33,10 +33,11 @@ const prepareKeys: Keys<PrepareOptions> = { render: true, metadata: true, semant
 const renderKeys: Keys<RenderOptions> = { ...output, ...selection, diagnostics: true, diagnosticCapacity: true, curveQuality: true }
 const curveKeys: Keys<CurveQualityOptions> = { chordErrorMetres: true, maxAngleRadians: true, maxSegments: true }
 const metadataKeys: Keys<MetadataProjection> = { entityTypes: true, includeSubtypes: true, attributes: true }
-const snapshotKeys: Keys<PrepareSnapshotOptions & Omit<CreateSlopIfcOptions, 'fetch'>> = {
-  ...prepareKeys, ...wasmSource, transferInput: true, includeGridAxes: true, includeLevels: true, includeProductStructure: true,
+const sessionSnapshotKeys: Keys<Omit<PrepareSnapshotOptions, 'transferInput'>> = {
+  ...prepareKeys, includeGridAxes: true, includeLevels: true, includeProductStructure: true,
   includeElementData: true, worker: true, workerUrl: true, onProgress: true,
 }
+const snapshotKeys: Keys<PrepareSnapshotOptions & Omit<CreateSlopIfcOptions, 'fetch'>> = { ...sessionSnapshotKeys, ...wasmSource, transferInput: true }
 
 const batchKeys: Keys<IfcGeometryBatchOptions> = { ...output, ...selection, ...batchLimits, curveQuality: true }
 export const editedPrepareKeys: Keys<IfcGeometryPrepareOptions> = { ...edited, ...selection, modelOrigin: true }
@@ -69,7 +70,7 @@ const compareLimitKeys: Keys<IfcCompareLimits> = { work: true, memoEntries: true
 
 /**
  * Refuse a key the call does not know. Ignoring it does something other than
- * what was asked: `expressIDs` for `expressIDs` would select the whole model.
+ * what was asked: `expressIds` for `expressIDs` would select the whole model.
  * A key set to `undefined` means the same as leaving it out.
  */
 export function checkOptionKeys(options: unknown, keys: Readonly<Record<string, true>>, where: string): void {
@@ -99,6 +100,11 @@ export function checkPrepareOptions(options: PrepareOptions, keys: Readonly<Reco
 
 export function checkSnapshotOptions(options: PrepareSnapshotOptions): void {
   checkPrepareOptions(options, snapshotKeys, 'prepareSnapshot()')
+}
+
+/** An open session already has its input and its WASM module. */
+export function checkSessionSnapshotOptions(options: Omit<PrepareSnapshotOptions, 'transferInput'>): void {
+  checkPrepareOptions(options, sessionSnapshotKeys, 'session.prepareSnapshot()')
 }
 
 export function checkConvertOptions(options: IfcConvertOptions): void {

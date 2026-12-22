@@ -10,7 +10,7 @@ import { copyMutationOptions, type IfcMutationOptions } from '../core/named-edit
 import { editEntityId } from '../abi/edit-values.js'
 import { copyAddPropertySet, copyPropertyEdits, allocatePullOwner } from '../core/property-copies.js'
 import { abortReason, copyPrepareDeleteIndexOptions, notifyObserver, type IfcDeleteIndexInfo } from '../core/delete-index.js'
-import { checkOptionKeys, checkSnapshotOptions, elementDataKeys, elementIdentityKeys, sessionKeys } from '../core/option-keys.js'
+import { checkOptionKeys, checkSessionSnapshotOptions, elementDataKeys, elementIdentityKeys, sessionKeys } from '../core/option-keys.js'
 import { toSafeNumber } from '../core/values.js'
 import { registerSessionRefresh } from './session-internal.js'
 import type { IfcAttributeEdit, IfcMutationResult } from './editing.types.js'
@@ -510,7 +510,7 @@ async function openWorkerSession(
     },
     async prepareSnapshot(options = {}) {
       assertUsable()
-      checkSnapshotOptions(options)
+      checkSessionSnapshotOptions(options)
       if (active) throw new IfcInvalidStateError('geometry iterator is active')
       if (snapshotRequested) {
         throw new IfcInvalidStateError(
@@ -522,10 +522,9 @@ async function openWorkerSession(
       const {
         worker: _worker,
         workerUrl: _workerUrl,
-        transferInput: _transferInput,
         onProgress,
         ...snapshotOptions
-      } = options as PrepareSnapshotOptions
+      } = options
       try {
         const response = await request({
           type: 'prepare',

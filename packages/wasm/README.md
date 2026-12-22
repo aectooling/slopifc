@@ -1180,7 +1180,9 @@ byte-exact descriptor layout — is
 
 The package loads two files at run time: the parser worker and `slopifc.wasm`.
 Vite, webpack 5 and Next.js (webpack and Turbopack) find and emit both without
-configuration.
+configuration when the page and its scripts share an origin. If the scripts are
+served from another one (Next.js `assetPrefix`, Vite `base`), browsers refuse the
+emitted worker: host the package's `dist` folder and pass `workerUrl`, as for a CDN.
 
 The engine is a separate chunk that loads the first time it runs on the page's
 own thread (`runtime.open`, `convert`, `worker: false`). A page whose sessions
@@ -1206,11 +1208,19 @@ package. Copying `parser.worker.js` alone is not enough: it imports its siblings
 **CDN.** The whole package can be imported from another origin, or `workerUrl`
 and `wasmUrl` can point there. Browsers refuse a cross-origin worker script, so
 the package starts a small same-origin `blob:` module that imports it. The CDN
-must send CORS headers, and a content security policy must allow
-`worker-src blob:` and the CDN in `script-src`:
+must send CORS headers:
 
 ```js
 import { createSlopIfc } from 'https://cdn.example/slopifc-wasm/dist/index.js'
+```
+
+A content security policy then needs all of these. The worker inherits the
+page's policy, and its imports are checked against `worker-src`:
+
+```
+script-src 'self' 'wasm-unsafe-eval' https://cdn.example;
+worker-src blob: https://cdn.example;
+connect-src 'self' https://cdn.example
 ```
 
 ## Current usage
@@ -1335,7 +1345,9 @@ to each variant's definition/material caches; the element cache shares its limit
 across both variants. Edited plain reads retain property-helper precedence so
 cleared inherited values remain cleared.
 
-Unknown option keys are refused, but values are not checked. Untyped JavaScript
+Opening, reading, geometry and validation calls refuse an option key they do not
+know. Editing calls refuse only a misspelt `expectedRevision`. Values are not
+checked. Untyped JavaScript
 calls to `session.getElementData` enable context only when `includeContext` is
 the boolean `true`; other values behave like omission. The standalone resolver's
 `resolve` options use truthiness instead, so callers should follow the declared

@@ -9,7 +9,7 @@ import { modelFault, modelEditingControl } from '../core/model-access.js'
 import { prepareSelectedViewGeometry } from '../core/model.js'
 import type { IfcPreparedModel } from '../core/model.types.js'
 import { type IfcMutationOptions, copyMutationOptions, checkExpectedRevision } from '../core/named-editor.js'
-import { checkSnapshotOptions, checkOptionKeys, elementIdentityKeys, elementDataKeys } from '../core/option-keys.js'
+import { checkSessionSnapshotOptions, checkOptionKeys, elementIdentityKeys, elementDataKeys } from '../core/option-keys.js'
 import { copyPropertyEdits, copyAddPropertySet } from '../core/property-copies.js'
 import { type ReadViewCall, copyReadViewCall, dispatchReadView, sessionReadViewID, copyViewSelection, acquireSessionReadView, sessionPointMethods, sessionReadViewStats } from '../core/read-view.js'
 import type { SlopIfcEngine, IfcSource } from '../core/runtime.types.js'
@@ -292,7 +292,7 @@ export async function openLocalSession(
     },
     async prepareSnapshot(options = {}) {
       assertUsable()
-      checkSnapshotOptions(options)
+      checkSessionSnapshotOptions(options)
       if (active) throw new IfcInvalidStateError('geometry iterator is active')
       if (snapshotReady || prepared !== undefined || preparing) {
         throw new IfcInvalidStateError(

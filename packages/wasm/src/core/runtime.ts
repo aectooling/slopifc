@@ -14,8 +14,10 @@ export type {
 
 /** Create a runtime by compiling the module exactly once. */
 export async function createSlopIfc(
-  options: CreateSlopIfcOptions = {},
+  callerOptions: CreateSlopIfcOptions = {},
 ): Promise<SlopIfcRuntime> {
+  // Read once: later changes to the caller's object do not reach a later open.
+  const options = { ...callerOptions }
   validateCreateOptions(options)
   const module = await compileSlopIfcModule(options)
   // Memory limits that cannot work fail here, not at the first open.

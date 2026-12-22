@@ -141,7 +141,9 @@ async function prepareSessionSnapshotWithProgress(
     includeLevels = false,
     includeProductStructure = false,
     includeElementData = false,
-    ...prepareOptions
+    render,
+    metadata: projection,
+    semanticIndex: wantsSemanticIndex,
   } = options
   const lengthScale = includeGridAxes || includeLevels
     ? resolveLengthScale(model)
@@ -150,9 +152,11 @@ async function prepareSessionSnapshotWithProgress(
     || Boolean(includeProductStructure)
     || includeElementData
   report('preparing', model)
+  // Only what prepare() knows: the caller's options also say where the WASM is.
   const prepared = await model.prepare({
-    ...prepareOptions,
-    semanticIndex: prepareOptions.semanticIndex ?? needsSemanticIndex,
+    ...(render === undefined ? {} : { render }),
+    ...(projection === undefined ? {} : { metadata: projection }),
+    semanticIndex: wantsSemanticIndex ?? needsSemanticIndex,
   })
   try {
     const semanticIndex = prepared.getSemanticIndex()

@@ -6,10 +6,12 @@
 - WebAssembly: a parser worker or `slopifc.wasm` that does not load is reported with its URL and the cause, a worker
   that never starts no longer hangs the call, and the worker may live on another origin. The README has esbuild and
   CDN recipes.
-- WebAssembly, breaking: a call refuses an option key it does not know, so a misspelt `expressIDs` no longer selects
-  the whole model. Clash sets now spell it `expressIDs` too (was `expressIds`).
+- WebAssembly, breaking: opening, reading, geometry and validation calls refuse an option key they do not know, so a
+  misspelt `expressIDs` no longer selects the whole model. Editing calls refuse a misspelt `expectedRevision`. Clash
+  sets now spell it `expressIDs` too (was `expressIds`).
 - WebAssembly, breaking: `ifcAttributeIndex` and `ifcEnumerationValues` moved to `@aectooling/slopifc-wasm/schema`.
-  Editing reads the schema from the WASM module, so the package's main entry and its worker are each 450 KB smaller.
+  Editing reads the schema from the WASM module (ABI 11), so the package's main entry and its worker are each 450 KB
+  smaller.
 - WebAssembly: a page that only uses worker sessions no longer bundles the engine: 192 KB of JavaScript instead of
   906 KB. The engine loads the first time it runs on the page's own thread.
 - WebAssembly: the package no longer ships source maps. They pointed at TypeScript files that are not in it.

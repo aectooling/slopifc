@@ -13,6 +13,8 @@ describe.concurrent('worker session', () => {
   it.each([
     'streams geometry and reads elements as an in-thread session does',
     'refuses option keys it does not know',
+    'accepts every option prepareSnapshot documents',
+    'reads the runtime options once and names a broken WASM file',
     'names a worker file that does not load',
     'rejects pending calls and the iterator when the worker crashes',
     'aborts an open that is starting or running',
@@ -63,6 +65,17 @@ describe('worker start', () => {
     expect(created[1]!.url).toMatch(/^blob:/)
     expect(await (await fetch(created[1]!.url)).text()).toBe('import "https://cdn.example/parser.worker.js"')
     cdn.terminate()
+  })
+
+  // webpack and Next.js replace import.meta.url with a path on the build machine.
+  it('does not take a build path for the address of the worker', async () => {
+    vi.stubGlobal('Worker', StubWorker)
+    vi.stubGlobal('location', new URL('https://app.example/models/1'))
+    const { ready } = startParserWorker(undefined)
+    created[0]!.worker.dispatchEvent(new Event('error'))
+    await expect(ready).rejects.toThrow('cannot load the parser worker that the bundler emitted. Serve')
+    startParserWorker('/worker.js').terminate()
+    expect(created[1]!.url).toBe('https://app.example/worker.js')
   })
 
   it('refuses a worker of another version and one that never reports', async () => {

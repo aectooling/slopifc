@@ -1,4 +1,4 @@
-# `@aectooling/slopifc-wasm` package contract and WASM ABI (version 10)
+# `@aectooling/slopifc-wasm` package contract and WASM ABI (version 11)
 
 ## Read-view geometry preparation and fixed origin (additive live ABI 3)
 
@@ -938,6 +938,9 @@ package build copies the artifact, emits JS and declarations, and verifies the
 packed tarball contains JS, declarations and the WASM binary.
 
 ### Forward lazy value stream
+
+ABI 11 moves the schema tables into the module: editing needs
+`slopifc_wasm_edit_schema`, which earlier binaries do not export.
 
 ABI 10 exposes raw editing through the private raw adapter and explicit session
 editing transitions with typed attribute commit batches and undo/redo. An

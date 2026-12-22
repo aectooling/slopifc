@@ -251,15 +251,17 @@ export async function compileSlopIfcModule(
   // `application/wasm` (no parameters, canonical case in Node/V8); static
   // servers often omit or parameterize it. Streaming the response directly
   // avoids response.clone() buffering the WASM body twice.
-  if (
-    typeof Response !== 'undefined' &&
+  const streams = typeof Response !== 'undefined' &&
     response instanceof Response &&
     response.headers.get('content-type') === 'application/wasm' &&
     typeof WebAssembly.compileStreaming === 'function'
-  ) {
-    return WebAssembly.compileStreaming(response)
+  try {
+    return streams
+      ? await WebAssembly.compileStreaming(response)
+      : await WebAssembly.compile(await response.arrayBuffer())
+  } catch (error) {
+    throw loadError(error instanceof Error ? error.message : String(error), { cause: error })
   }
-  return WebAssembly.compile(await response.arrayBuffer())
 }
 function absoluteUrl(value: string): URL | undefined {
   try {

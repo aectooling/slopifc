@@ -1,7 +1,7 @@
 /** ABI values that public tables and viewers read, apart from the adapter so that using one does not load it. */
 
 /** ABI version this package speaks. Bump on any layout or status-code change. */
-export const SLOPIFC_WASM_ABI_VERSION = 10
+export const SLOPIFC_WASM_ABI_VERSION = 11
 /** Semantic index descriptor feature flags. */
 export const SEMANTIC_FEATURE_DEFINITIONS = 0x01
 export const SEMANTIC_FEATURE_MATERIAL = 0x02
