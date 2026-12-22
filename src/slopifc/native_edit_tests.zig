@@ -321,3 +321,49 @@ test "a command list on one shared property set writes its relationship once" {
     // The wall that stayed keeps the shared value.
     try eq(Status.ok, setProperty(owner, 1399, "S", "P"));
 }
+
+test "one value and one type check read committed and edited records" {
+    const owner = try model();
+    defer close(owner);
+    for ([_][]const u8{ "Before", "New" }) |name| {
+        var value: @import("c_abi.zig").Value = .{};
+        var storage: ?*Result = null;
+        try eq(Status.ok, native.slopifc_native_edit_value(owner, wall, &.{2}, 1, &value, &storage, null));
+        // The descriptor stays readable when the record changes, because the result owns the text.
+        if (std.mem.eql(u8, name, "Before")) try editName(owner);
+        defer storage.?.release();
+        try std.testing.expectEqualStrings(name, value.value.text_ptr.?[0..value.value.text_len]);
+    }
+    var value: @import("c_abi.zig").Value = .{};
+    var storage: ?*Result = null;
+    // A list only counts its children, and a value without text has no storage.
+    try eq(Status.ok, native.slopifc_native_edit_value(owner, 2, &.{0}, 1, &value, &storage, null));
+    try expect(storage == null and value.value.child_count == 2);
+    try eq(Status.ok, native.slopifc_native_edit_value(owner, 2, &.{ 0, 1 }, 2, &value, &storage, null));
+    try expect(storage == null and value.value.real == 2);
+    try eq(Status.unknown_entity, native.slopifc_native_edit_value(owner, 99, &.{0}, 1, &value, &storage, null));
+    try eq(Status.attribute_index, native.slopifc_native_edit_value(owner, wall, &.{99}, 1, &value, &storage, null));
+    try expect(storage == null);
+
+    var yes: u32 = undefined;
+    for ([_]struct { []const u8, u32 }{ .{ "IfcWall", 1 }, .{ "IFCPRODUCT", 1 }, .{ "ifcslab", 0 }, .{ "NoSuchType", 0 } }) |case| {
+        try eq(Status.ok, native.slopifc_native_edit_is_a(owner, wall, case[0].ptr, case[0].len, &yes, null));
+        try eq(case[1], yes);
+    }
+    try eq(Status.unknown_entity, native.slopifc_native_edit_is_a(owner, 99, "IfcWall", 7, &yes, null));
+}
+
+test "metadata of many entities stops when its token is requested" {
+    const owner = try model();
+    defer close(owner);
+    var token: ?*session.Cancellation = null;
+    try eq(Status.ok, native.slopifc_native_edit_cancel_create(&token));
+    defer native.slopifc_native_edit_cancel_release(token);
+    var result: ?*Result = null;
+    try eq(Status.ok, native.slopifc_native_edit_project_metadata(owner, &.{ wall, 2 }, 2, token, &result, null));
+    result.?.release();
+    native.slopifc_native_edit_cancel_request(token);
+    result = null;
+    try eq(Status.cancelled, native.slopifc_native_edit_project_metadata(owner, &.{ wall, 2 }, 2, token, &result, null));
+    try expect(result == null);
+}

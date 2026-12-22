@@ -20,8 +20,7 @@ composition, lifetime, and supported operations.
 The additive property and column tables (`slopifc_property_table_create`,
 `slopifc_column_table_create` and their edit counterparts) return a struct of
 pointers to fixed-size rows and their counts. The table owns that memory until
-its close call and does not depend on the model. Its creation, unlike other
-operations, may overlap with other table creations on one model. See
+its close call and does not depend on the model. See
 [property and column tables](semantic-queries.md#property-and-column-tables).
 
 Every other top-level descriptor starts with ABI version, descriptor byte size and a
@@ -33,8 +32,9 @@ Enumeration text excludes its surrounding dots. Binary lengths are bytes;
 `bit_length` preserves the actual number of bits.
 
 Open-by-path reads and adopts the source buffer. Open-by-bytes copies the input,
-so callers can release it immediately. Each model is single-threaded. Separate
-models can operate concurrently. The error message is thread-local and remains
+so callers can release it immediately. A model does not change after opening, so
+any number of threads may read it at once. Close it only when no call on it is
+running. The error message is thread-local and remains
 valid until the next status-returning native operation on that thread. Success
 clears it. Errors return explicit status codes and clear handle outputs.
 

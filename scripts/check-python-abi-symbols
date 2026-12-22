@@ -135,6 +135,8 @@ ALLOWLIST = {
     "slopifc_native_edit_get_schema",
     "slopifc_native_edit_get_attribute_name",
     "slopifc_native_edit_read_value",
+    "slopifc_native_edit_value",
+    "slopifc_native_edit_is_a",
     "slopifc_native_edit_query_semantics",
     "slopifc_native_edit_query_semantics_binary",
     "slopifc_native_edit_get_source_digest",

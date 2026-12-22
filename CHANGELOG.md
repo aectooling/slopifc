@@ -48,6 +48,13 @@
 - Property and analytic queries finish on files whose nested sets share members. They used to run for hours or fill memory. A product that needs more than 131,072 property nodes or analytic items is `partial`, and what was left out has the status `depth_limit`.
 - Extra arguments of an IFC2X3 record are named by position, such as `_8`, and not after an IFC4 attribute.
 - Python: an editable model names attributes that have no schema name `_0`, as a read-only model does, and not `0`.
+- .NET: any number of threads may read one `IfcModel` at once. Reads no longer wait for geometry, validation or each other, and `Dispose` and finalizers wait for nobody.
+- .NET: the native library also loads in self-extracting single files, `dotnet fsi` and PowerShell. When it is missing, the error lists the platform and the paths that were tried. The package is trimmable and works with NativeAOT; geometry reports and BIM commands failed there.
+- .NET: `IfcEntityRef` compares by model and Express ID. All references of a model had one hash code, so a set of 8,000 took seconds.
+- .NET: `IsA` on a live edit model no longer lists every entity of the type for each call, and attribute reads on edited models no longer go through JSON.
+- .NET: `QueryAnalytic` indexes the openings of a model once and not in every call. It and `ProjectMetadata` take a cancellation token, and `QuerySemanticBatch` stops between products.
+- **Breaking, .NET:** `IIfcReader.QueryAnalytic` and `IIfcReader.ProjectMetadata` have a `CancellationToken` parameter, and a missing native library is always a `DllNotFoundException`, also on platforms that the package does not support.
+- **Breaking, C:** `slopifc_semantic_context_create`, `slopifc_analytic_query` and `slopifc_native_edit_project_metadata` take a nullable cancellation token before their outputs. Creating a semantic context builds its index, and queries on one semantic or analytic context may overlap. `slopifc_native_edit_value` and `slopifc_native_edit_is_a` are new.
 
 ## 0.2.3
 

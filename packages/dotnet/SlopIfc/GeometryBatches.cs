@@ -50,20 +50,15 @@ internal struct NativeBatchMemory
 internal sealed class GeometryIteratorHandle : SafeHandleZeroOrMinusOneIsInvalid
 {
     private readonly HandleLease parserLease;
-    private readonly object gate;
-    internal GeometryIteratorHandle(nint pointer, ModelHandle parser, object gate) : base(true)
+    internal GeometryIteratorHandle(nint pointer, ModelHandle parser) : base(true)
     {
-        this.gate = gate;
         parserLease = new(parser);
         SetHandle(pointer);
     }
     protected override bool ReleaseHandle()
     {
-        lock (gate)
-        {
-            try { Native.GeometryIteratorClose(handle); }
-            finally { parserLease.Dispose(); }
-        }
+        Native.GeometryIteratorClose(handle);
+        parserLease.Dispose();
         return true;
     }
 }
@@ -74,29 +69,32 @@ internal sealed class GeometryIteratorHandle : SafeHandleZeroOrMinusOneIsInvalid
 public sealed class IfcGeometryBatches : IDisposable, IEnumerable<GeometrySnapshot>
 {
     private readonly GeometryIteratorHandle handle;
-    private readonly object gate;
+    // Pulls and reports of one iterator take turns. Reads of the model do not wait for them.
+    private readonly object gate = new();
     private readonly CancellationToken cancellationToken;
     private readonly GeometryOptions options;
     private readonly CancellationTokenRegistration registration;
     internal GeometryProvenance Provenance { get; set; }
     private bool exhausted;
     private volatile bool disposed;
-    internal IfcGeometryBatches(GeometryIteratorHandle handle, object gate, CancellationToken cancellationToken, GeometryOptions options)
+    internal IfcGeometryBatches(GeometryIteratorHandle handle, CancellationToken cancellationToken, GeometryOptions options)
     {
         this.handle = handle;
         this.options = options;
-        this.gate = gate;
         this.cancellationToken = cancellationToken;
         registration = cancellationToken.Register(Cancel);
     }
+    /// <summary>Does not wait for a running <see cref="Next"/>, which returns its batch and then frees the iterator.</summary>
     public void Dispose()
     {
-        lock (gate)
-        {
-            disposed = true;
-            registration.Dispose();
-            handle.Dispose();
-        }
+        disposed = true;
+        registration.Dispose();
+        handle.Dispose();
+    }
+    private HandleLease Lease()
+    {
+        ObjectDisposedException.ThrowIf(disposed, this);
+        return new(handle);
     }
     /// <summary>Cooperative request, safe from another thread; a closed iterator ignores cancellation.</summary>
     public void Cancel()
@@ -105,7 +103,7 @@ public sealed class IfcGeometryBatches : IDisposable, IEnumerable<GeometrySnapsh
         try
         {
             using var lease = new HandleLease(handle);
-            Native.GeometryIteratorCancel(handle.DangerousGetHandle());
+            Native.GeometryIteratorCancel(lease.Pointer);
         }
         catch (ObjectDisposedException) { }
     }
@@ -114,62 +112,46 @@ public sealed class IfcGeometryBatches : IDisposable, IEnumerable<GeometrySnapsh
     {
         lock (gate)
         {
-            ObjectDisposedException.ThrowIf(disposed, this);
-            using var lease = new HandleLease(handle);
+            using var lease = Lease();
             if (exhausted) return null;
-            nint batch = 0;
+            var status = Native.GeometryIteratorNext(lease.Pointer, out var batch);
+            if (status != 0) throw Failure(status, lease.Pointer);
+            if (batch == 0) { exhausted = true; return null; }
             try
             {
-                var status = Native.GeometryIteratorNext(handle.DangerousGetHandle(), out batch);
-                if (status != 0) ThrowFailure(status);
-                if (batch == 0) { exhausted = true; return null; }
                 return Provenance.Stamp(IfcPreparedGeometry.CopySnapshot(Native.GeometryBatchDescriptor(batch)) with { PreparationOptions = options });
             }
             catch
             {
                 // A failed managed copy cannot be retried without silently skipping this batch.
-                if (batch != 0) Dispose();
+                Dispose();
                 throw;
             }
-            finally
-            {
-                if (batch != 0) Native.GeometryBatchClose(batch);
-            }
+            finally { Native.GeometryBatchClose(batch); }
         }
     }
-    private void ThrowFailure(uint status)
+    private Exception Failure(uint status, nint iterator)
     {
         var message = Marshal.PtrToStringUTF8(Native.LastError()) ?? "Geometry preparation failed.";
         GeometryDiagnosticReport? report = null;
-        try { report = GetReport(); }
+        try { report = ReadReport(iterator); }
         catch (Exception error) when (error is IfcException or JsonException or OutOfMemoryException)
         { message += "; report unavailable: " + error.Message; }
-        if (status == 7)
-        {
-            var error = new OperationCanceledException(message, cancellationToken);
-            error.Data["GeometryReport"] = report;
-            throw error;
-        }
-        throw new IfcGeometryException(message, status, report);
+        return IfcGeometryException.From(status, message, report, cancellationToken);
+    }
+    private static GeometryDiagnosticReport ReadReport(nint iterator)
+    {
+        Native.Check(Native.GeometryIteratorReport(iterator, out var report));
+        try { return GeometryDiagnosticReport.Read(report); }
+        finally { Native.GeometryReportClose(report); }
     }
     /// <summary>Owned cumulative coverage for pulls so far; does not advance preparation.</summary>
     public GeometryDiagnosticReport GetReport()
     {
         lock (gate)
         {
-            ObjectDisposedException.ThrowIf(disposed, this);
-            using var lease = new HandleLease(handle);
-            nint report = 0;
-            try
-            {
-                Native.Check(Native.GeometryIteratorReport(handle.DangerousGetHandle(), out report));
-                Native.Check(Native.GeometryReportJson(report, out var bytes, out var length));
-                return JsonSerializer.Deserialize<GeometryDiagnosticReport>(
-                    Native.Decode(new NativeSpan { Pointer = bytes, Length = length }),
-                    new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower })
-                    ?? throw new IfcException("Native geometry report is missing.");
-            }
-            finally { if (report != 0) Native.GeometryReportClose(report); }
+            using var lease = Lease();
+            return ReadReport(lease.Pointer);
         }
     }
     /// <summary>Totals over the products walked so far. After the last batch they cover everything
@@ -178,9 +160,8 @@ public sealed class IfcGeometryBatches : IDisposable, IEnumerable<GeometrySnapsh
     {
         lock (gate)
         {
-            ObjectDisposedException.ThrowIf(disposed, this);
-            using var lease = new HandleLease(handle);
-            Native.Check(Native.GeometryIteratorProducts(handle.DangerousGetHandle(), out var products));
+            using var lease = Lease();
+            Native.Check(Native.GeometryIteratorProducts(lease.Pointer, out var products));
             return products;
         }
     }
@@ -188,9 +169,8 @@ public sealed class IfcGeometryBatches : IDisposable, IEnumerable<GeometrySnapsh
     {
         lock (gate)
         {
-            ObjectDisposedException.ThrowIf(disposed, this);
-            using var lease = new HandleLease(handle);
-            Native.Check(Native.GeometryIteratorMemory(handle.DangerousGetHandle(), out var memory));
+            using var lease = Lease();
+            Native.Check(Native.GeometryIteratorMemory(lease.Pointer, out var memory));
             return memory.Copy();
         }
     }
@@ -204,7 +184,7 @@ public sealed class IfcGeometryBatches : IDisposable, IEnumerable<GeometrySnapsh
 internal static partial class Native
 {
     [LibraryImport(Library, EntryPoint = "slopifc_native_geometry_iterator_create")]
-    internal static partial uint GeometryIteratorCreate(ModelHandle model, in NativeGeometryOptions options,
+    internal static partial uint GeometryIteratorCreate(nint model, in NativeGeometryOptions options,
         in NativeBatchLimits limits, out nint iterator);
     [LibraryImport(Library, EntryPoint = "slopifc_native_geometry_iterator_products")]
     internal static partial uint GeometryIteratorProducts(nint iterator, out GeometryProductCounts products);

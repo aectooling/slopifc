@@ -283,15 +283,6 @@ internal struct CloseInterrupt
         catch (ThreadInterruptedException error) { interrupted ??= error; }
     }
 
-    internal void DisposeReader(IfcModel reader)
-    {
-        while (true)
-        {
-            try { reader.Dispose(); return; }
-            catch (ThreadInterruptedException error) { interrupted ??= error; }
-        }
-    }
-
     internal void Rethrow()
     {
         if (interrupted is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(interrupted);
@@ -485,18 +476,7 @@ internal static unsafe partial class EditNative
     internal const uint ListSkipRefused = 1u << 0, ListSeed = 1u << 1;
     internal const uint PathDeliveryOnly = 1u << 0, NoReplace = 1u << 1;
 
-    // Share the read binding's resolver and version check.
-    private static readonly bool HasCheckedClose;
-    static EditNative()
-    {
-        Native.EnsureLoaded();
-        HasCheckedClose = Native.HasExport("slopifc_native_edit_close_checked");
-    }
-
-    internal static void CheckCloseAllowed()
-    {
-        if (HasCheckedClose) CheckCompare(CloseChecked(0, out var error), error);
-    }
+    internal static void CheckCloseAllowed() => CheckCompare(CloseChecked(0, out var error), error);
 
     internal const uint ExpectedAbiVersion = 2;
 
@@ -603,13 +583,14 @@ internal static unsafe partial class EditNative
     [LibraryImport(Library, EntryPoint = "slopifc_native_edit_read_entities")] internal static partial uint ReadEntities(EditModelHandle model, EditCursor* cursor, uint limit, out nint result, out nint error);
     [LibraryImport(Library, EntryPoint = "slopifc_native_edit_find_entity")] internal static partial uint FindEntity(EditModelHandle model, ulong id, out nint result, out nint error);
     [LibraryImport(Library, EntryPoint = "slopifc_native_edit_find_element_by_guid")] internal static partial uint FindElementByGuid(EditModelHandle model, byte* guid, ulong length, out nint result, out nint error);
-    [LibraryImport(Library, EntryPoint = "slopifc_native_edit_project_metadata")] internal static partial uint ProjectMetadata(EditModelHandle model, ulong* ids, ulong count, out nint result, out nint error);
+    [LibraryImport(Library, EntryPoint = "slopifc_native_edit_project_metadata")] internal static partial uint ProjectMetadata(EditModelHandle model, ulong* ids, ulong count, nint cancellation, out nint result, out nint error);
     [LibraryImport(Library, EntryPoint = "slopifc_native_edit_get_type_counts")] internal static partial uint GetTypeCounts(EditModelHandle model, out nint result, out nint error);
     [LibraryImport(Library, EntryPoint = "slopifc_native_edit_query_type")] internal static partial uint QueryType(EditModelHandle model, byte* name, ulong length, uint includeSubtypes, out nint result, out nint error);
     [LibraryImport(Library, EntryPoint = "slopifc_native_edit_get_schema")] internal static partial uint GetSchema(EditModelHandle model, out nint result, out nint error);
     [LibraryImport(Library, EntryPoint = "slopifc_native_edit_get_open_diagnostics")] internal static partial uint GetOpenDiagnostics(EditModelHandle model, out nint result, out nint error);
     [LibraryImport(Library, EntryPoint = "slopifc_native_edit_get_attribute_name")] internal static partial uint GetAttributeName(EditModelHandle model, ulong id, uint index, out nint result, out nint error);
-    [LibraryImport(Library, EntryPoint = "slopifc_native_edit_read_value")] internal static partial uint ReadValue(EditModelHandle model, ulong id, uint* path, ulong count, out nint result, out nint error);
+    [LibraryImport(Library, EntryPoint = "slopifc_native_edit_value")] internal static partial uint Value(EditModelHandle model, ulong id, uint* path, ulong count, out NativeValue value, out nint result, out nint error);
+    [LibraryImport(Library, EntryPoint = "slopifc_native_edit_is_a")] internal static partial uint IsA(EditModelHandle model, ulong id, byte* name, ulong length, out uint result, out nint error);
     [LibraryImport(Library, EntryPoint = "slopifc_native_edit_query_semantics_binary")] internal static partial uint QuerySemanticsBinary(EditModelHandle model, ulong* ids, ulong count, uint includeType, nint cancellation, out nint result, out nint error);
     [LibraryImport(Library, EntryPoint = "slopifc_native_edit_get_source_digest")] internal static partial uint GetSourceDigest(EditModelHandle model, out nint result, out nint error);
 

@@ -304,12 +304,8 @@ pub fn writeAnalyticJson(allocator: std.mem.Allocator, writer: *std.Io.Writer, b
     if (kinds & ~analytic.types.all_kinds != 0) return error.InvalidOptions;
     try poll(borrow, options.cancellation);
     if (ids.len == 0) {
-        // An empty selection never touches the file; the schema is the owner's.
-        var empty = IfcFile.init(allocator, options.source_name);
-        defer empty.deinit();
-        const context: analytic.Context = .{ .file = &empty, .schema = borrow.schema() };
-        var batch = try context.query(allocator, ids, .{ .kinds = kinds });
-        defer batch.deinit();
+        // An empty selection never touches the file.
+        const batch: analytic.Batch = .{ .arena = .init(allocator), .products = &.{} };
         return batch.writeJson(writer);
     }
     var file = try projectLossless(allocator, borrow, options);

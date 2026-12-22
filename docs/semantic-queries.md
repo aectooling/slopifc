@@ -16,8 +16,8 @@ defer batch.deinit();
 Express-ID lookup. It does not materialize another `IfcFile` or copy topology
 records. Both constructors allocate nothing. The first nonempty query builds a
 sparse relationship index; subsequent calls reuse it. The context borrows an
-immutable file and lookup, which must outlive the context. Contexts are not
-concurrently mutable. Each returned batch owns its strings, values and nested
+immutable file and lookup, which must outlive the context. Once the index exists
+(`prepareIndex` builds it), queries on one context may overlap. Each returned batch owns its strings, values and nested
 records and remains usable after the context and file close.
 
 IDs are required and retain all 64 bits. Empty IDs select none without building
@@ -154,7 +154,7 @@ an empty list selects none, duplicate IDs retain their first position, and missi
 IDs produce explicit `missing` entries. `include_type`/`includeType` defaults to
 true and keeps type assignments separate with their provenance. Opening a file or
 preparing geometry does not construct this query context or its index. Each
-binding caches the index only after a nonempty query and releases it on close.
+binding builds the index with its first query and releases it on close.
 
 ```python
 with slopifc.open("model.ifc") as model:
@@ -187,13 +187,15 @@ are not counted as retained index storage.
 The additive C API is declared in [`slopifc_native.h`](../include/slopifc_native.h):
 `slopifc_semantic_context_create`, `slopifc_semantic_query`,
 `slopifc_semantic_json`, `slopifc_semantic_result_close`, and
-`slopifc_semantic_context_close`. The context borrows the immutable file; serialize
-all operations and close the context before closing that file. A result owns its
+`slopifc_semantic_context_close`. Creating the context builds the index; after that
+it does not change, so queries on one context may overlap. A nullable token cancels
+the creation with status 7. The context borrows the immutable file: close the context
+before that file. A result owns its
 JSON independently of both; the getter pointer is borrowed until result close.
 Output handles are null on failure. Status 1 is an invalid argument, 3 a source
-or schema failure, and 5 allocation failure. The Python and .NET wrappers perform
-context and file cleanup under their existing model locks. .NET additionally
-retains its parser SafeHandle until the context has been released.
+or schema failure, and 5 allocation failure. The Python wrapper performs context and
+file cleanup under its model lock. .NET keeps one context for each model, shared by
+all threads, which retains the parser SafeHandle until the last query has finished.
 
 The version-1 JSON format contains `products` and `project_units`, following the
 core structures above. IDs, reference values, binary bit lengths, and signed

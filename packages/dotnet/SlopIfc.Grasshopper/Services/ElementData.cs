@@ -39,7 +39,7 @@ public sealed partial class ModelSession
     /// products its edits affected (and non-products, which affectedProducts does not list) and
     /// reads every other product through to the opened model's cache.
     /// <para>Thread-safe on its own: <c>gate</c> guards the LRU and the product lookups and is never
-    /// held across a native read, and the readers serialize their own native calls. Concurrent misses
+    /// held across a native read, which may overlap others. Concurrent misses
     /// of one key may both read it; <see cref="Store"/> keeps the first.</para></summary>
     private sealed class PropertyCache(ModelReader reader, int capacity, PropertyCache? fallback = null, IReadOnlySet<ulong>? affected = null)
     {

@@ -92,6 +92,8 @@ pub const ValueDescriptor = extern struct {
     binary_len: usize,
     bit_length: u64,
 };
+/// SlopIfcValue. It is here because native_abi.zig would add its exports to the Python library.
+pub const Value = extern struct { abi_version: u32 = 1, descriptor_size: u32 = @sizeOf(Value), reserved: u64 = 0, value: ValueDescriptor = std.mem.zeroes(ValueDescriptor) };
 
 const VALUE_STATUS = struct {
     const ok: u8 = 0;
@@ -611,7 +613,7 @@ fn clearDescriptor(out: *ValueDescriptor) void {
     };
 }
 
-fn describeValue(value: ArgumentValue, out: *ValueDescriptor) void {
+pub fn describeValue(value: ArgumentValue, out: *ValueDescriptor) void {
     clearDescriptor(out);
     switch (value) {
         .omitted => out.kind = KIND.omitted,

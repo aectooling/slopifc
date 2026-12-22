@@ -43,6 +43,21 @@ local package directory. These commands never publish a package.
 See the [packaging walkthrough](../../docs/packaging.md) for local checks
 and the Windows release process.
 
+## Hosts
+
+The library loads from `dotnet run`, a framework-dependent or self-contained application, a
+single file (also with `IncludeNativeLibrariesForSelfExtract`), a trimmed or NativeAOT
+application, `dotnet fsi` with `#r "nuget: SlopIfc"`, PowerShell 7 with `Add-Type` on the
+assembly in the NuGet cache, and a plug-in folder such as Rhino's. It looks beside the
+assembly, in `runtimes/<rid>/native` there and in the package, then in the application's
+directory, and at last asks the runtime. When nothing is found, the
+`DllNotFoundException` lists the platform and every path that was tried. The package is
+marked trimmable and AOT compatible.
+
+`python scripts/check-dotnet-hosts` packs the staged native library to a local feed and
+loads it in each of these hosts. NativeAOT needs the C++ linker of the platform. The plug-in
+folder is part of `packages/dotnet/Tests`.
+
 ## Scope
 
 The binding remains independent of RhinoCommon and Grasshopper. The separate
@@ -136,11 +151,20 @@ Model and prepared geometry owners implement `IDisposable` through `SafeHandle`.
 Disposal is idempotent. Entity attribute access after model disposal and geometry
 access after geometry disposal throw `ObjectDisposedException`. Owned snapshots
 survive disposal. Internal handle leases protect borrowed native buffers through
-the entire managed copy. Calls on one model are serialized, while independent
-models can operate concurrently.
+the entire managed copy.
 
-Pass a `CancellationToken` to `PrepareGeometry`. Cancellation is cooperative
-between products, so one expensive product may delay it. Cancellation releases
+Any number of threads may use one `IfcModel` at once, and no call waits for another:
+an application can read attributes while geometry is prepared or a file is validated.
+The exception is the first `QuerySemanticBatch` or `QueryAnalytic`, which builds an index
+that later queries share. A query that waits for this cannot be cancelled until the index is there. `Dispose` does not wait either. Running calls finish and
+later ones throw. Calls on an edit model take turns.
+
+Two `IfcEntityRef` values are equal when they come from the same reader and have the
+same Express ID, so they work as keys of a dictionary or a set.
+
+Pass a `CancellationToken` to `PrepareGeometry`, `QuerySemanticBatch`, `QueryAnalytic`,
+`ProjectMetadata` or the tables. Opening an `IfcModel` cannot be cancelled.
+Cancellation is cooperative between products, so one expensive product may delay it. Cancellation releases
 partial native output and leaves the model usable. The synchronous call can run
 on `Task.Run` when a host needs a responsive UI. No Rhino host is required.
 
@@ -374,8 +398,8 @@ per-item work or size limit or a curve segment cap excludes the whole product.
 coverage; cancellation uses `OperationCanceledException` with an owned report in
 `Data["GeometryReport"]`. Reports and memory remain readable after a native failure
 until disposal. A failed managed copy disposes the iterator to prevent skipping a
-batch on retry. All pulls, report reads, native batch releases and disposal share
-the model's lock; cancellation does not wait for that lock.
+batch on retry. Pulls and report reads of one iterator take turns. Cancellation and
+disposal do not wait for a running pull, and other calls on the model do not either.
 
 Strict render preparation can accept bounded final placement quantization above the declared precision `P` (up to the 0.1 mm positional allowance when `P` is smaller); see the [render precision contract](../../docs/geometry-diagnostics.md#render-precision-contract) for route-specific source guarantees and thin-feature/shading trade-offs.
 

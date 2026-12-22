@@ -6,6 +6,7 @@ const file_error = @import("file_error.zig");
 const checks = @import("edit/checks.zig");
 const overlay = @import("edit/overlay.zig");
 const reads = @import("native_edit_read.zig");
+const c = @import("c_abi.zig");
 const create = @import("native_edit_create.zig");
 const helpers = @import("native_edit_helpers.zig");
 comptime {
@@ -941,11 +942,11 @@ fn byGuid(ptr: ?[*]const u8, len: u64) !reads.Query {
 pub export fn slopifc_native_edit_find_element_by_guid(owner: ?*Owner, guid: ?[*]const u8, len: u64, out: ?*?*Result, err_out: ?*?*Error) Status {
     return readAbi(owner, byGuid(guid, len), out, err_out);
 }
-fn metadata(ids: ?[*]const u64, count: u64) !reads.Query {
-    return .{ .metadata = try readSlice(u64, ids, count) };
+fn metadata(ids: ?[*]const u64, count: u64, cancellation: ?*Cancellation) !reads.Query {
+    return .{ .metadata = .{ .ids = try readSlice(u64, ids, count), .cancellation = cancellation } };
 }
-pub export fn slopifc_native_edit_project_metadata(owner: ?*Owner, ids: ?[*]const u64, count: u64, out: ?*?*Result, err_out: ?*?*Error) Status {
-    return readAbi(owner, metadata(ids, count), out, err_out);
+pub export fn slopifc_native_edit_project_metadata(owner: ?*Owner, ids: ?[*]const u64, count: u64, cancellation: ?*Cancellation, out: ?*?*Result, err_out: ?*?*Error) Status {
+    return readAbi(owner, metadata(ids, count, cancellation), out, err_out);
 }
 pub export fn slopifc_native_edit_get_type_counts(owner: ?*Owner, out: ?*?*Result, err_out: ?*?*Error) Status {
     return readAbi(owner, .type_counts, out, err_out);
@@ -974,6 +975,47 @@ fn valueAt(id: u64, path_indices: ?[*]const u32, count: u64) !reads.Query {
 }
 pub export fn slopifc_native_edit_read_value(owner: ?*Owner, id: u64, path_indices: ?[*]const u32, count: u64, out: ?*?*Result, err_out: ?*?*Error) Status {
     return readAbi(owner, valueAt(id, path_indices, count), out, err_out);
+}
+/// Retains and locks an open owner for one call. Pair with leave.
+fn enter(owner: ?*Owner) !*Owner {
+    const model = owner orelse return error.InvalidArgument;
+    model.retain();
+    model.lock();
+    errdefer leave(model);
+    try model.checkOpen();
+    return model;
+}
+fn leave(model: *Owner) void {
+    model.unlock();
+    model.release();
+}
+/// The value as the descriptor that slopifc_native_value fills. `storage`
+/// receives the owner of its text or bytes, or null when it has none.
+pub export fn slopifc_native_edit_value(owner: ?*Owner, id: u64, path_indices: ?[*]const u32, count: u64, value: ?*c.Value, storage: ?*?*Result, err_out: ?*?*Error) Status {
+    reset(err_out);
+    const output = value orelse return fail(err_out, error.InvalidArgument, .{});
+    const owned = storage orelse return fail(err_out, error.InvalidArgument, .{});
+    output.* = .{};
+    owned.* = null;
+    const indices = readSlice(u32, path_indices, count) catch |err| return fail(err_out, err, .{});
+    const model = enter(owner) catch |err| return fail(err_out, err, .{});
+    defer leave(model);
+    owned.* = reads.describeValue(model, id, indices, &output.value) catch |err| {
+        output.* = .{};
+        return fail(err_out, err, .{ .entity = id, .attribute = if (indices.len > 0) indices[0] else null });
+    };
+    return .ok;
+}
+/// Writes 1 when the entity has the named type or a subtype of it.
+pub export fn slopifc_native_edit_is_a(owner: ?*Owner, id: u64, name: ?[*]const u8, len: u64, out: ?*u32, err_out: ?*?*Error) Status {
+    reset(err_out);
+    const target = out orelse return fail(err_out, error.InvalidArgument, .{});
+    target.* = 0;
+    const type_name = readSlice(u8, name, len) catch |err| return fail(err_out, err, .{});
+    const model = enter(owner) catch |err| return fail(err_out, err, .{});
+    defer leave(model);
+    target.* = @intFromBool(reads.isA(model, id, type_name) catch |err| return fail(err_out, err, .{ .entity = id }));
+    return .ok;
 }
 fn semantics(ids: ?[*]const u64, count: u64, include_type: u32, cancellation: ?*Cancellation, binary: bool) !reads.Query {
     if (include_type > 1) return error.InvalidArgument;

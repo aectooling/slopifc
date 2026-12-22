@@ -67,7 +67,8 @@ pub const Batch = struct {
 };
 
 /// Borrows an immutable file and (for compact files) its ID lookup until deinit.
-/// init allocates nothing. The first nonempty query builds the reusable index.
+/// init allocates nothing. prepareIndex or the first nonempty query builds the
+/// reusable index; once it exists, queries only read the context and may overlap.
 /// A batch is independently owned and may outlive this context and its file.
 pub const Context = struct {
     allocator: std.mem.Allocator,
@@ -93,11 +94,19 @@ pub const Context = struct {
     /// IDs are mandatory. Empty selects none; duplicates retain their first
     /// position. Missing/non-product IDs receive explicit result entries.
     pub fn query(self: *Context, allocator: std.mem.Allocator, ids: []const u64, options: Options) Error!Batch {
+        return self.queryCancellable(allocator, ids, options, null) catch |err| switch (err) {
+            error.Cancelled => unreachable,
+            else => |e| return e,
+        };
+    }
+    /// Polls a token while the index builds and before each product.
+    pub fn queryCancellable(self: *Context, allocator: std.mem.Allocator, ids: []const u64, options: Options, token: ?RecordStore.Cancellation) (Error || error{Cancelled})!Batch {
+        if (token) |t| try t.check();
         var arena = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const a = arena.allocator();
         if (ids.len == 0) return .{ .arena = arena, .products = &.{}, .project_units = &.{} };
-        if (self.index == null) self.index = try relations.SemanticRelationIndex.initSource(self.allocator, self.schema, self.source, index_options, null);
+        _ = try self.prepareIndex(token);
         var products: std.ArrayListUnmanaged(Product) = .empty;
         var units: std.ArrayListUnmanaged(ProjectUnits) = .empty;
         var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
@@ -108,6 +117,7 @@ pub const Context = struct {
         for (ids) |id| {
             const entry = try seen.getOrPut(allocator, id);
             if (entry.found_existing) continue;
+            if (token) |t| try t.check();
             extraction.copied = 0;
             var product = try extraction.product(id, options);
             if (product.project.express_id) |project_id| {
@@ -139,17 +149,6 @@ pub const Context = struct {
             self.index = index;
         }
         return &self.index.?;
-    }
-
-    pub fn queryCancellable(self: *Context, allocator: std.mem.Allocator, ids: []const u64, options: Options, token: RecordStore.Cancellation) (Error || error{Cancelled})!Batch {
-        try token.check();
-        if (ids.len != 0 and self.index == null) {
-            var index = try relations.SemanticRelationIndex.initSourceCancellable(self.allocator, self.schema, self.source, index_options, token);
-            errdefer index.deinit();
-            try token.check();
-            self.index = index;
-        }
-        return self.query(allocator, ids, options);
     }
 };
 

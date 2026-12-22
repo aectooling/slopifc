@@ -1,4 +1,3 @@
-using System.Reflection;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 
@@ -29,12 +28,12 @@ internal sealed class GeometryHandle : SafeHandleZeroOrMinusOneIsInvalid
 internal static partial class Native
 {
     // Validate the fixed header before reading a version-dependent payload.
-    internal static T ReadDescriptor<T>(nint pointer, uint version) where T : unmanaged
+    internal static unsafe T ReadDescriptor<T>(nint pointer, uint version) where T : unmanaged
     {
         if (pointer == 0) throw new IfcException("Native descriptor is missing.");
         ValidateDescriptor((uint)Marshal.ReadInt32(pointer), (uint)Marshal.ReadInt32(pointer, 4),
-            0, (uint)Marshal.SizeOf<T>(), version);
-        return Marshal.PtrToStructure<T>(pointer);
+            0, (uint)sizeof(T), version);
+        return *(T*)pointer;
     }
     internal static unsafe ReadOnlySpan<T> ReadSpan<T>(NativeSpan span) where T : unmanaged
     {
@@ -50,47 +49,57 @@ internal static partial class Native
     }
     internal const string Library = "slopifc_native";
     private static readonly Lazy<nint> Loaded = new(LoadLibrary);
-    static Native() => NativeLibrary.SetDllImportResolver(typeof(Native).Assembly, Resolve);
-    /// <summary>Registers the resolver and loads the version-checked library.</summary>
-    internal static void EnsureLoaded() => _ = Loaded.Value;
-    internal static bool HasExport(string name) => NativeLibrary.TryGetExport(Loaded.Value, name, out _);
-    private static nint Resolve(string name, Assembly assembly, DllImportSearchPath? searchPath) => name == Library ? Loaded.Value : 0;
+
+    // A static constructor would hide a load failure in a TypeInitializationException.
+    [System.Runtime.CompilerServices.ModuleInitializer]
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Usage", "CA2255", Justification = "The resolver must be set before any native call.")]
+    internal static void SetResolver() => NativeLibrary.SetDllImportResolver(typeof(Native).Assembly,
+        static (name, _, _) => name == Library ? Loaded.Value : 0);
+
+    [System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("SingleFile", "IL3000",
+        Justification = "Location is empty in a single file. The application directory and the runtime's own search cover that.")]
     private static nint LoadLibrary()
     {
-        if (IntPtr.Size != 8) throw new PlatformNotSupportedException("SlopIfc requires a 64-bit process.");
-        string rid;
-        string filename;
-        if (OperatingSystem.IsWindows() && RuntimeInformation.ProcessArchitecture == Architecture.X64)
-        { rid = "win-x64"; filename = "slopifc_native.dll"; }
-        else if (OperatingSystem.IsMacOS() && RuntimeInformation.ProcessArchitecture is Architecture.Arm64 or Architecture.X64)
-        { rid = RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? "osx-arm64" : "osx-x64"; filename = "libslopifc_native.dylib"; }
-        else if (OperatingSystem.IsLinux() && RuntimeInformation.ProcessArchitecture is Architecture.Arm64 or Architecture.X64)
-        { rid = RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? "linux-arm64" : "linux-x64"; filename = "libslopifc_native.so"; }
-        else throw new PlatformNotSupportedException("SlopIfc supports Windows x64, macOS arm64/x64, and glibc Linux arm64/x64.");
-        var assemblyDirectory = Path.GetDirectoryName(typeof(Native).Assembly.Location);
-        var directories = new[] { assemblyDirectory, AppContext.BaseDirectory }.Where(p => !string.IsNullOrEmpty(p)).Distinct();
-        foreach (var directory in directories)
-        foreach (var path in new[] { Path.Combine(directory!, filename), Path.Combine(directory!, "runtimes", rid, "native", filename) })
-        {
-            if (!File.Exists(path)) continue;
-            var library = NativeLibrary.Load(path);
-            try
-            {
-                if (!NativeLibrary.TryGetExport(library, "slopifc_native_abi_version", out var symbol))
-                    throw new IfcException("Native library does not provide the SlopIfc public ABI.");
-                var version = Marshal.GetDelegateForFunctionPointer<VersionFunction>(symbol)();
-                ValidateVersion(version);
-                return library;
-            }
-            catch { NativeLibrary.Free(library); throw; }
-        }
-        throw new DllNotFoundException($"SlopIfc native asset {rid}/{filename} is missing from the application or assembly directory.");
+        var system = OperatingSystem.IsWindows() ? "win" : OperatingSystem.IsMacOS() ? "osx" : "linux";
+        var rid = $"{system}-{RuntimeInformation.ProcessArchitecture.ToString().ToLowerInvariant()}";
+        var file = system switch { "win" => "slopifc_native.dll", "osx" => "libslopifc_native.dylib", _ => "libslopifc_native.so" };
+        var assembly = typeof(Native).Assembly;
+        var asset = Path.Combine("runtimes", rid, "native", file);
+        var paths = new List<string>();
+        // Beside the assembly: an application, a plug-in folder, or lib/<framework> in the NuGet cache.
+        if (Path.GetDirectoryName(assembly.Location) is { Length: > 0 } directory)
+            paths.AddRange([Path.Combine(directory, file), Path.Combine(directory, asset),
+                Path.GetFullPath(Path.Combine(directory, "..", "..", asset))]);
+        paths.AddRange([Path.Combine(AppContext.BaseDirectory, file), Path.Combine(AppContext.BaseDirectory, asset)]);
+        foreach (var path in paths)
+            if (File.Exists(path)) return CheckVersion(Load(path, rid), path);
+        // The runtime also knows the directory a single file extracts to and the assets in deps.json.
+        if (NativeLibrary.TryLoad(Library, assembly, null, out var library)) return CheckVersion(library, null);
+        throw new DllNotFoundException($"The SlopIfc native library for {rid} was not found. " +
+            "The package has win-x64, osx-arm64, osx-x64, linux-x64 and linux-arm64 (glibc). Tried the runtime's own search and:" +
+            string.Concat(paths.Distinct().Select(path => Environment.NewLine + "  " + path)));
     }
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate uint VersionFunction();
-    internal static void ValidateVersion(uint version)
+    private static nint Load(string path, string rid)
     {
-        if (version != 2) throw new IfcException($"SlopIfc native ABI mismatch: managed binding requires 2, loaded {version}.");
+        try { return NativeLibrary.Load(path); }
+        catch (Exception error) when (error is BadImageFormatException or DllNotFoundException)
+        {
+            throw new DllNotFoundException($"{path} is not a SlopIfc native library for {rid}: {error.Message}", error);
+        }
+    }
+    /// <summary>A null path stands for a library that the runtime's own search found.</summary>
+    private static unsafe nint CheckVersion(nint library, string? path)
+    {
+        const uint required = 2;
+        var version = NativeLibrary.TryGetExport(library, "slopifc_native_abi_version", out var export)
+            ? ((delegate* unmanaged[Cdecl]<uint>)export)() : 0;
+        if (version == required) return library;
+        // Windows uses the base address as the handle.
+        using var process = System.Diagnostics.Process.GetCurrentProcess();
+        path ??= process.Modules.Cast<System.Diagnostics.ProcessModule>().FirstOrDefault(module => module.BaseAddress == library)?.FileName
+            ?? $"the {Library} that the runtime's own search found";
+        NativeLibrary.Free(library);
+        throw new IfcException($"SlopIfc needs native ABI {required}, but {path} has {(version == 0 ? "none" : version)}.");
     }
     internal static void Check(uint status, CancellationToken cancellationToken = default)
     {
@@ -124,7 +133,7 @@ internal static partial class Native
     [LibraryImport(Library, EntryPoint = "slopifc_geometry_close")]
     internal static partial void GeometryClose(nint geometry);
     [LibraryImport(Library, EntryPoint = "slopifc_native_geometry_prepare")]
-    internal static partial uint PrepareGeometry(ModelHandle file, in NativeGeometryOptions options, CancellationHandle token, out nint geometry, out nint report);
+    internal static partial uint PrepareGeometry(nint file, in NativeGeometryOptions options, nint token, out nint geometry, out nint report);
     [LibraryImport(Library, EntryPoint = "slopifc_native_geometry_report_json")]
     internal static partial uint GeometryReportJson(nint report, out nint bytes, out ulong length);
     [LibraryImport(Library, EntryPoint = "slopifc_native_geometry_report_close")]
@@ -135,6 +144,8 @@ internal static partial class Native
 internal readonly struct HandleLease : IDisposable
 {
     private readonly SafeHandle handle;
+    /// <summary>For native calls: marshalling the handle itself would count every call a second time.</summary>
+    internal nint Pointer => handle.DangerousGetHandle();
     internal HandleLease(SafeHandle handle)
     {
         var added = false;

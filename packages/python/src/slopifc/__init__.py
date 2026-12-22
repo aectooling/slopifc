@@ -182,11 +182,11 @@ def _configure() -> None:
         ("source_alloc", [ctypes.c_size_t, holder], None),
         ("open_owned_source", [holder, ctypes.c_size_t, holder], None),
         ("python_close_owned", [holder, ctypes.c_uint32, ctypes.c_size_t], None),
-        ("semantic_context_create", [_c_void, holder], status),
+        ("semantic_context_create", [_c_void, _c_void, holder], status),
         ("semantic_query", [_c_void, ids, _c_u64, ctypes.c_uint32, holder], status),
         ("semantic_json", [_c_void, holder, ids], status),
         ("analytic_context_create", [_c_void, holder], status),
-        ("analytic_query", [_c_void, ids, _c_u64, ctypes.c_uint32, holder], status),
+        ("analytic_query", [_c_void, ids, _c_u64, ctypes.c_uint32, _c_void, holder], status),
         ("analytic_json", [_c_void, holder, ids], status),
         ("python_file_validate_json_with_error",
          [_c_void, ctypes.c_uint32, _c_u64, ctypes.c_uint32, *error, holder], None),
@@ -493,7 +493,7 @@ class File:
             context = self._semantics
             if context is None:
                 context = _NativeOwner(_OWNED_SEMANTIC_CONTEXT, borrows=handle)
-                _check_query(_lib.slopifc_semantic_context_create(handle, ctypes.byref(context.pointer)))
+                _check_query(_lib.slopifc_semantic_context_create(handle, None, ctypes.byref(context.pointer)))
                 self._semantics = context
                 if self._handle is None:  # closed meanwhile: do not retain the file
                     self._semantics = None
@@ -550,7 +550,7 @@ class File:
         result = _NativeOwner(_OWNED_ANALYTIC_RESULT)
         try:
             _check_query(_lib.slopifc_analytic_context_create(handle, ctypes.byref(context.pointer)))
-            _check_query(_lib.slopifc_analytic_query(context.pointer, ids, len(ids), mask, ctypes.byref(result.pointer)))
+            _check_query(_lib.slopifc_analytic_query(context.pointer, ids, len(ids), mask, None, ctypes.byref(result.pointer)))
             pointer, length = _c_void(), _c_u64()
             _check_query(_lib.slopifc_analytic_json(result.pointer, ctypes.byref(pointer), ctypes.byref(length)))
             return json.loads(ctypes.string_at(pointer, length.value))

@@ -3164,7 +3164,7 @@ class EditableFile:
         """``(id, type_name, global_id_or_None, attribute_count)`` rows in input order."""
         keep = _Keep(self)
         ids, count = keep.ids(express_ids)
-        with self._call("slopifc_native_edit_project_metadata", ids, count) as result:
+        with self._call("slopifc_native_edit_project_metadata", ids, count, None) as result:
             return [(row[0], row[4], row[5] or None, row[3]) for row in result.rows()]
 
     def _is_a(self, express_id: int, name: str) -> bool:

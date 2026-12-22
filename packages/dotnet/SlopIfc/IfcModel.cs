@@ -13,8 +13,9 @@ public sealed record IfcValue(IfcValueKind Kind, ulong ChildCount, long Integer,
 public sealed record IfcTypeSummary(string Type, ulong Count, uint TypeId);
 
 /// <summary>Identity reference; metadata and attributes are fetched only when requested.
-/// Resolves through the reader that produced it (an <see cref="IfcModel"/> or an <see cref="IfcEditedModel"/>).</summary>
-public readonly struct IfcEntityRef
+/// Resolves through the reader that produced it (an <see cref="IfcModel"/> or an <see cref="IfcEditedModel"/>).
+/// Two references are equal when they come from the same reader and have the same Express ID.</summary>
+public readonly struct IfcEntityRef : IEquatable<IfcEntityRef>
 {
     private readonly IEntityBackend owner;
     public ulong ExpressId { get; }
@@ -27,6 +28,11 @@ public readonly struct IfcEntityRef
     public bool IsA(string typeName) => Owner.IsA(ExpressId, typeName);
     public string GetAttributeName(ulong index) => Owner.AttributeName(ExpressId, index);
     public IfcValue GetAttribute(params ulong[] path) => Owner.Value(ExpressId, path);
+    public bool Equals(IfcEntityRef other) => ReferenceEquals(owner, other.owner) && ExpressId == other.ExpressId;
+    public override bool Equals(object? obj) => obj is IfcEntityRef other && Equals(other);
+    public override int GetHashCode() => HashCode.Combine(owner, ExpressId);
+    public static bool operator ==(IfcEntityRef left, IfcEntityRef right) => left.Equals(right);
+    public static bool operator !=(IfcEntityRef left, IfcEntityRef right) => !left.Equals(right);
 }
 
 /// <summary>The per-entity reads behind <see cref="IfcEntityRef"/>.</summary>
@@ -57,42 +63,49 @@ public sealed class IfcMetadata
     public uint[] AttributeCounts { get; }
     private readonly byte[][] typeNames;
     private readonly byte[]?[] guids;
-    internal IfcMetadata(NativeEntity[] rows)
+    internal IfcMetadata(int count)
     {
-        ExpressIds = new ulong[rows.Length]; TypeIds = new uint[rows.Length]; AttributeCounts = new uint[rows.Length];
-        typeNames = new byte[rows.Length][]; guids = new byte[rows.Length][];
+        ExpressIds = new ulong[count]; TypeIds = new uint[count]; AttributeCounts = new uint[count];
+        typeNames = new byte[count][]; guids = new byte[count][];
+    }
+    /// <summary>Copies native rows to the columns from <paramref name="start"/> on.</summary>
+    internal void Fill(int start, ReadOnlySpan<NativeEntity> rows)
+    {
         uint previousType = uint.MaxValue;
         byte[] previousName = [];
         NativeSpan previousSource = default;
-        for (var i = 0; i < rows.Length; i++)
+        for (var r = 0; r < rows.Length; r++)
         {
-            rows[i].Validate();
-            ExpressIds[i] = rows[i].Id; TypeIds[i] = rows[i].TypeId; AttributeCounts[i] = rows[i].AttributeCount;
+            ref readonly var row = ref rows[r];
+            var i = start + r;
+            row.Validate();
+            ExpressIds[i] = row.Id; TypeIds[i] = row.TypeId; AttributeCounts[i] = row.AttributeCount;
             // Interned adjacent names share one private owned copy. Pointer and
             // length also preserve authored spelling for source-backed records.
             // Unknown IDs can denote unrelated extensions; always copy them.
-            typeNames[i] = rows[i].TypeId != uint.MaxValue && rows[i].TypeId == previousType &&
-                rows[i].TypeName.Pointer == previousSource.Pointer && rows[i].TypeName.Length == previousSource.Length
-                ? previousName : Native.Copy<byte>(rows[i].TypeName);
-            previousType = rows[i].TypeId;
+            typeNames[i] = row.TypeId != uint.MaxValue && row.TypeId == previousType &&
+                row.TypeName.Pointer == previousSource.Pointer && row.TypeName.Length == previousSource.Length
+                ? previousName : Native.Copy<byte>(row.TypeName);
+            previousType = row.TypeId;
             previousName = typeNames[i];
-            previousSource = rows[i].TypeName;
-            guids[i] = rows[i].Guid.Pointer == 0 ? null : Native.Copy<byte>(rows[i].Guid);
+            previousSource = row.TypeName;
+            guids[i] = row.Guid.Pointer == 0 ? null : Native.Copy<byte>(row.Guid);
         }
     }
     public string GetTypeName(int index) => Encoding.UTF8.GetString(typeNames[index]);
     public string? GetGlobalId(int index) => guids[index] is { } guid ? Encoding.UTF8.GetString(guid) : null;
 }
 
-/// <summary>Owns an IFC parser. Operations on one model are serialized; independent models may run concurrently.</summary>
+/// <summary>Owns an IFC parser. The file does not change after opening, so any number of threads may read one
+/// model at once. <see cref="Dispose"/> waits for nobody: calls that are running finish, later ones throw.</summary>
 public sealed partial class IfcModel : IIfcReader, IEntityBackend
 {
     private static long nextGeneration;
     public IfcGeometryRevision GeometryRevision { get; } = new((1UL << 63) | unchecked((ulong)Interlocked.Increment(ref nextGeneration)), 0);
     private readonly ModelHandle handle;
-    private readonly object gate = new();
-    private bool disposed;
-    private SemanticContextHandle? semanticContext;
+    private volatile bool disposed;
+    private readonly object contextGate = new();
+    private ContextHandle? semanticContext, analyticContext;
     private IfcModel(nint pointer) => handle = new(pointer);
     public static unsafe IfcModel Open(string path)
     {
@@ -105,197 +118,185 @@ public sealed partial class IfcModel : IIfcReader, IEntityBackend
         fixed (byte* p = bytes) { Native.Check(Native.OpenBytes(p, (ulong)bytes.Length, out var model)); return new(model); }
     }
     /// <summary>Starts an independent edit session over the exact opening bytes of this reader.</summary>
-    public IfcEditModel BeginEditing(ulong memoryCapBytes = 0, CancellationToken cancellationToken = default) =>
-        WithLease(file => IfcEditModel.Attach(file, memoryCapBytes, cancellationToken));
+    public IfcEditModel BeginEditing(ulong memoryCapBytes = 0, CancellationToken cancellationToken = default)
+    {
+        using var lease = Lease();
+        return IfcEditModel.Attach(handle, memoryCapBytes, cancellationToken);
+    }
     /// <summary>Hybrid attach of a frozen base (see <see cref="IfcEditBase.Attach"/>).</summary>
     internal uint AttachNative(ulong memoryCapBytes, CancellationToken cancellationToken, out nint model, out nint error)
     {
-        (var status, model, error) = WithLease(file =>
-            (IfcEditModel.AttachNative(file, memoryCapBytes, cancellationToken, out var attached, out var failure), attached, failure));
-        return status;
-    }
-    /// <summary>Runs <paramref name="action"/> on the open handle under a lease, outside the gate.</summary>
-    private T WithLease<T>(Func<ModelHandle, T> action)
-    {
-        HandleLease lease;
-        lock (gate)
-        {
-            CheckOpen();
-            lease = new HandleLease(handle);
-        }
-        using (lease) return action(handle);
+        using var lease = Lease();
+        return IfcEditModel.AttachNative(handle, memoryCapBytes, cancellationToken, out model, out error);
     }
     public void Dispose()
     {
-        lock (gate) { disposed = true; semanticContext?.Dispose(); semanticContext = null; handle.Dispose(); }
+        disposed = true;
+        Interlocked.Exchange(ref semanticContext, null)?.Dispose();
+        Interlocked.Exchange(ref analyticContext, null)?.Dispose();
+        handle.Dispose();
     }
-    private void CheckOpen() => ObjectDisposedException.ThrowIf(disposed, this);
-    public ulong Count { get { lock (gate) { using var lease = new HandleLease(handle); CheckOpen(); Native.Check(Native.Count(handle, out var count)); return count; } } }
-    public string Schema { get { lock (gate) { using var lease = new HandleLease(handle); CheckOpen(); Native.Check(Native.Schema(handle, out var text)); return text.Decode(); } } }
+    /// <summary>Keeps the native file open for one call, and refuses a disposed model.</summary>
+    internal HandleLease Lease()
+    {
+        ObjectDisposedException.ThrowIf(disposed, this);
+        return new(handle);
+    }
+    /// <summary>The context that all queries of one kind share. The first query makes it while others wait.</summary>
+    private HandleLease Context(ref ContextHandle? shared, Func<ContextHandle> create)
+    {
+        if (Volatile.Read(ref shared) is { } ready) return new(ready);
+        lock (contextGate)
+        {
+            if (shared is { } made) return new(made);
+            var context = create();
+            var lease = new HandleLease(context);
+            Interlocked.Exchange(ref shared, context);
+            // Dispose does not wait for this lock, so it can have run before the line above.
+            // The lease lets this call finish.
+            if (disposed) context.Dispose();
+            return lease;
+        }
+    }
+    public ulong Count
+    {
+        get { using var lease = Lease(); Native.Check(Native.Count(lease.Pointer, out var count)); return count; }
+    }
+    public string Schema
+    {
+        get { using var lease = Lease(); Native.Check(Native.Schema(lease.Pointer, out var text)); return text.Decode(); }
+    }
     /// <summary>Reads concrete type counts from the parser's type index.
-    /// Progress reports zero/total and total/total synchronously under the model lock.</summary>
+    /// Progress reports zero/total and total/total synchronously.</summary>
     public unsafe IReadOnlyList<IfcTypeSummary> GetTypeCounts(CancellationToken cancellationToken = default,
         Action<ulong, ulong>? progress = null)
     {
-        lock (gate)
-        {
-            using var lease = new HandleLease(handle);
-            CheckOpen();
-            cancellationToken.ThrowIfCancellationRequested();
-            Native.Check(Native.Count(handle, out var count));
-            progress?.Invoke(0, count);
-            CheckOpen();
-            cancellationToken.ThrowIfCancellationRequested();
-            Native.Check(Native.TypeCounts(handle, null, 0, out var required));
-            var rows = new NativeTypeCount[checked((int)required)];
-            fixed (NativeTypeCount* output = rows)
-                Native.Check(Native.TypeCounts(handle, output, required, out _));
-            var types = new IfcTypeSummary[rows.Length];
-            for (var i = 0; i < rows.Length; i++)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                types[i] = rows[i].Copy();
-            }
-            if (count != 0) progress?.Invoke(count, count);
-            CheckOpen();
-            cancellationToken.ThrowIfCancellationRequested();
-            Array.Sort(types, (left, right) => StringComparer.Ordinal.Compare(left.Type, right.Type));
-            return Array.AsReadOnly(types);
-        }
+        using var lease = Lease();
+        cancellationToken.ThrowIfCancellationRequested();
+        Native.Check(Native.Count(lease.Pointer, out var count));
+        progress?.Invoke(0, count);
+        cancellationToken.ThrowIfCancellationRequested();
+        Native.Check(Native.TypeCounts(lease.Pointer, null, 0, out var required));
+        var rows = new NativeTypeCount[checked((int)required)];
+        fixed (NativeTypeCount* output = rows)
+            Native.Check(Native.TypeCounts(lease.Pointer, output, required, out _));
+        var types = Array.ConvertAll(rows, row => row.Copy());
+        if (count != 0) progress?.Invoke(count, count);
+        cancellationToken.ThrowIfCancellationRequested();
+        Array.Sort(types, (left, right) => StringComparer.Ordinal.Compare(left.Type, right.Type));
+        return Array.AsReadOnly(types);
     }
     public IfcEntityRef EntityAt(ulong index)
     {
-        lock (gate) { using var lease = new HandleLease(handle); CheckOpen(); Native.Check(Native.EntityAt(handle, index, out var row)); row.Validate(); return new(this, row.Id); }
+        using var lease = Lease();
+        Native.Check(Native.EntityAt(lease.Pointer, index, out var row));
+        row.Validate();
+        return new(this, row.Id);
     }
     public IfcEntityRef? Find(ulong expressId)
     {
-        lock (gate)
-        {
-            using var lease = new HandleLease(handle);
-            CheckOpen(); var status = Native.Entity(handle, expressId, out var row);
-            if (status == 2) return null;
-            Native.Check(status); row.Validate(); return new IfcEntityRef(this, row.Id);
-        }
+        using var lease = Lease();
+        var status = Native.Entity(lease.Pointer, expressId, out var row);
+        if (status == 2) return null;
+        Native.Check(status);
+        row.Validate();
+        return new IfcEntityRef(this, row.Id);
     }
     public unsafe IfcEntityRef? FindByGuid(string guid)
     {
         ArgumentException.ThrowIfNullOrEmpty(guid);
         var bytes = Encoding.UTF8.GetBytes(guid);
-        lock (gate)
+        using var lease = Lease();
+        fixed (byte* p = bytes)
         {
-            using var lease = new HandleLease(handle);
-            CheckOpen(); fixed (byte* p = bytes)
-            {
-                var status = Native.ByGuid(handle, p, (ulong)bytes.Length, out var id);
-                if (status == 2) return null;
-                Native.Check(status); return new IfcEntityRef(this, id);
-            }
+            var status = Native.ByGuid(lease.Pointer, p, (ulong)bytes.Length, out var id);
+            if (status == 2) return null;
+            Native.Check(status);
+            return new IfcEntityRef(this, id);
         }
     }
-    public unsafe IReadOnlyList<IfcEntityRef> QueryType(string typeName, bool includeSubtypes = true)
+    public IReadOnlyList<IfcEntityRef> QueryType(string typeName, bool includeSubtypes = true)
     {
-        lock (gate)
-        {
-            using var lease = new HandleLease(handle);
-            CheckOpen(); return new EntityList(this, QueryTypeIds(typeName, includeSubtypes));
-        }
+        using var lease = Lease();
+        return new EntityList(this, QueryTypeIds(lease.Pointer, typeName, includeSubtypes));
     }
-    private unsafe ulong[] QueryTypeIds(string typeName, bool includeSubtypes)
+    private static unsafe ulong[] QueryTypeIds(nint file, string typeName, bool includeSubtypes)
     {
         ArgumentException.ThrowIfNullOrEmpty(typeName);
         var bytes = Encoding.UTF8.GetBytes(typeName);
         fixed (byte* name = bytes)
         {
-            Native.Check(Native.QueryType(handle, name, (ulong)bytes.Length, includeSubtypes ? 1u : 0, null, 0, out var count));
+            Native.Check(Native.QueryType(file, name, (ulong)bytes.Length, includeSubtypes ? 1u : 0, null, 0, out var count));
             var ids = new ulong[checked((int)count)];
             fixed (ulong* output = ids)
-                Native.Check(Native.QueryType(handle, name, (ulong)bytes.Length, includeSubtypes ? 1u : 0, output, count, out _));
+                Native.Check(Native.QueryType(file, name, (ulong)bytes.Length, includeSubtypes ? 1u : 0, output, count, out _));
             return ids;
         }
     }
-    public unsafe IfcMetadata ProjectMetadata(ReadOnlySpan<ulong> expressIds)
+    public unsafe IfcMetadata ProjectMetadata(ReadOnlySpan<ulong> expressIds, CancellationToken cancellationToken = default)
     {
-        lock (gate)
-        {
-            using var lease = new HandleLease(handle);
-            CheckOpen(); var rows = new NativeEntity[expressIds.Length];
-            fixed (ulong* ids = expressIds) fixed (NativeEntity* output = rows)
-                Native.Check(Native.Metadata(handle, ids, (ulong)expressIds.Length, output, (ulong)rows.Length));
-            return new(rows);
-        }
+        using var lease = Lease();
+        var metadata = new IfcMetadata(expressIds.Length);
+        // Pages keep the native rows small, and cancellation is checked between them.
+        var rows = new NativeEntity[Math.Min(expressIds.Length, 1024)];
+        fixed (ulong* ids = expressIds) fixed (NativeEntity* output = rows)
+            for (var start = 0; start < expressIds.Length; start += rows.Length)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var count = Math.Min(rows.Length, expressIds.Length - start);
+                Native.Check(Native.Metadata(lease.Pointer, ids + start, (ulong)count, output, (ulong)count));
+                metadata.Fill(start, rows.AsSpan(0, count));
+            }
+        return metadata;
     }
     public unsafe IfcPreparedGeometry PrepareGeometry(GeometryOptions? options = null, CancellationToken cancellationToken = default)
     {
-        lock (gate)
+        using var lease = Lease();
+        cancellationToken.ThrowIfCancellationRequested();
+        options = (options ?? new()).OwnedCopy();
+        var ids = SelectGeometry(lease.Pointer, options, cancellationToken)?.ToArray();
+        using var cancellation = new NativeCancellationScope(cancellationToken);
+        nint geometry = 0, nativeReport = 0;
+        try
         {
-            using var lease = new HandleLease(handle);
-            CheckOpen(); cancellationToken.ThrowIfCancellationRequested();
-            options = (options ?? new()).OwnedCopy();
-            var selected = SelectGeometry(options, cancellationToken);
-            using var scope = new NativeCancellationScope(cancellationToken);
-            nint geometry = 0, nativeReport = 0;
-            try
-            {
-                var ids = selected?.ToArray();
-                var quality = options.CurveQuality?.ToNative() ?? default;
-                uint status;
-                fixed (ulong* input = ids)
-                    status = Native.PrepareGeometry(handle, options.ToNative(input, (ulong)(ids?.Length ?? 0),
-                        selected is not null, options.CurveQuality is null ? null : &quality), scope.Handle, out geometry, out nativeReport);
-                var message = status == 0 ? "" : System.Runtime.InteropServices.Marshal.PtrToStringUTF8(Native.LastError()) ?? "Geometry preparation failed.";
-                GeometryDiagnosticReport? report = null;
-                if (nativeReport != 0)
-                {
-                    var reportStatus = Native.GeometryReportJson(nativeReport, out var bytes, out var length);
-                    if (reportStatus != 0) throw new IfcGeometryException(message + " Geometry report serialization failed.", reportStatus, null);
-                    report = System.Text.Json.JsonSerializer.Deserialize<GeometryDiagnosticReport>(
-                        Native.Decode(new NativeSpan { Pointer = bytes, Length = length }),
-                        new System.Text.Json.JsonSerializerOptions { PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.SnakeCaseLower });
-                }
-                if (status == 7)
-                {
-                    var error = new OperationCanceledException(message, cancellationToken);
-                    error.Data["GeometryReport"] = report;
-                    throw error;
-                }
-                if (status != 0) throw new IfcGeometryException(message, status, report);
-                var owned = new GeometryHandle(geometry);
-                geometry = 0;
-                try { return new(owned, report, options) { Provenance = new(GeometryRevision) }; }
-                catch { owned.Dispose(); throw; }
-            }
-            finally
-            {
-                if (geometry != 0) Native.GeometryClose(geometry);
-                if (nativeReport != 0) Native.GeometryReportClose(nativeReport);
-            }
+            var quality = options.CurveQuality?.ToNative() ?? default;
+            uint status;
+            fixed (ulong* input = ids)
+                status = Native.PrepareGeometry(lease.Pointer, options.ToNative(input, (ulong)(ids?.Length ?? 0),
+                    ids is not null, options.CurveQuality is null ? null : &quality), cancellation.Pointer, out geometry, out nativeReport);
+            var message = status == 0 ? "" : System.Runtime.InteropServices.Marshal.PtrToStringUTF8(Native.LastError()) ?? "Geometry preparation failed.";
+            var report = nativeReport == 0 ? null : GeometryDiagnosticReport.Read(nativeReport);
+            if (status != 0) throw IfcGeometryException.From(status, message, report, cancellationToken);
+            var owned = new GeometryHandle(geometry);
+            geometry = 0;
+            try { return new(owned, report, options) { Provenance = new(GeometryRevision) }; }
+            catch { owned.Dispose(); throw; }
+        }
+        finally
+        {
+            if (geometry != 0) Native.GeometryClose(geometry);
+            if (nativeReport != 0) Native.GeometryReportClose(nativeReport);
         }
     }
     /// <summary>Prepares copied geometry on demand; the returned iterator must be disposed.</summary>
     public unsafe IfcGeometryBatches PrepareGeometryBatches(GeometryOptions? options = null,
         GeometryBatchOptions? batches = null, CancellationToken cancellationToken = default)
     {
-        lock (gate)
-        {
-            using var lease = new HandleLease(handle);
-            CheckOpen(); cancellationToken.ThrowIfCancellationRequested();
-            options = (options ?? new()).OwnedCopy();
-            var selected = SelectGeometry(options, cancellationToken);
-            var ids = selected?.ToArray();
-            var limits = (batches ?? new()).ToNative();
-            var quality = options.CurveQuality?.ToNative() ?? default;
-            nint pointer;
-            fixed (ulong* input = ids)
-                Native.Check(Native.GeometryIteratorCreate(handle, options.ToNative(input, (ulong)(ids?.Length ?? 0),
-                    selected is not null, options.CurveQuality is null ? null : &quality), in limits, out pointer));
-            GeometryIteratorHandle iterator;
-            try { iterator = new(pointer, handle, gate); }
-            catch { Native.GeometryIteratorClose(pointer); throw; }
-            try { return new(iterator, gate, cancellationToken, options) { Provenance = new(GeometryRevision) }; }
-            catch { iterator.Dispose(); throw; }
-        }
+        using var lease = Lease();
+        cancellationToken.ThrowIfCancellationRequested();
+        options = (options ?? new()).OwnedCopy();
+        var ids = SelectGeometry(lease.Pointer, options, cancellationToken)?.ToArray();
+        var limits = (batches ?? new()).ToNative();
+        var quality = options.CurveQuality?.ToNative() ?? default;
+        nint pointer;
+        fixed (ulong* input = ids)
+            Native.Check(Native.GeometryIteratorCreate(lease.Pointer, options.ToNative(input, (ulong)(ids?.Length ?? 0),
+                ids is not null, options.CurveQuality is null ? null : &quality), in limits, out pointer));
+        var iterator = new GeometryIteratorHandle(pointer, handle);
+        try { return new(iterator, cancellationToken, options) { Provenance = new(GeometryRevision) }; }
+        catch { iterator.Dispose(); throw; }
     }
-    private HashSet<ulong>? SelectGeometry(GeometryOptions options, CancellationToken cancellationToken)
+    private static HashSet<ulong>? SelectGeometry(nint file, GeometryOptions options, CancellationToken cancellationToken)
     {
         if (!Enum.IsDefined(options.Diagnostics) || (options.Diagnostics == GeometryDiagnosticMode.Off && options.DiagnosticCapacity != 0))
             throw new ArgumentException("Diagnostic capacity requires a valid enabled diagnostic mode.", nameof(options));
@@ -306,7 +307,7 @@ public sealed partial class IfcModel : IIfcReader, IEntityBackend
             foreach (var type in options.EntityTypes)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                typed.UnionWith(QueryTypeIds(type, options.IncludeSubtypes));
+                typed.UnionWith(QueryTypeIds(file, type, options.IncludeSubtypes));
             }
             if (selected is null) selected = typed;
             else selected.IntersectWith(typed);
@@ -318,155 +319,124 @@ public sealed partial class IfcModel : IIfcReader, IEntityBackend
     /// Work budget counts indexed/validated records, excluding parsing, and is not a time limit.</summary>
     public JsonElement Validate(uint maxDiagnostics = 1000, ulong? workBudget = null, CancellationToken cancellationToken = default)
     {
-        lock (gate)
+        using var lease = Lease();
+        using var cancellation = new NativeCancellationScope(cancellationToken);
+        Native.Check(Native.Validate(lease.Pointer, maxDiagnostics, workBudget ?? 0, workBudget.HasValue ? 1u : 0u, cancellation.Pointer, out var report));
+        try
         {
-            using var lease = new HandleLease(handle);
-            CheckOpen();
-            using var cancellation = new NativeCancellationScope(cancellationToken);
-            Native.Check(Native.Validate(handle, maxDiagnostics, workBudget ?? 0, workBudget.HasValue ? 1u : 0u, cancellation.Handle, out var report));
-            try
-            {
-                Native.Check(Native.ValidationJson(report, out var text));
-                using var document = JsonDocument.Parse(text.Decode());
-                return document.RootElement.Clone();
-            }
-            finally { Native.ValidationClose(report); }
+            Native.Check(Native.ValidationJson(report, out var text));
+            using var document = JsonDocument.Parse(text.Decode());
+            return document.RootElement.Clone();
         }
+        finally { Native.ValidationClose(report); }
     }
     /// <summary>Owned map metadata; does not change geometry. Check operation status.
     /// Matrices are column-major doubles and output target MapUnit coordinates.</summary>
     public JsonElement GetGeoreferencing()
     {
-        lock (gate)
+        using var lease = Lease();
+        Native.Check(Native.Georeferencing(lease.Pointer, out var report));
+        try
         {
-            using var lease = new HandleLease(handle);
-            CheckOpen();
-            Native.Check(Native.Georeferencing(handle, out var report));
-            try
-            {
-                Native.Check(Native.GeoreferencingJson(report, out var text));
-                using var document = JsonDocument.Parse(text.Decode());
-                return document.RootElement.Clone();
-            }
-            finally { Native.GeoreferencingClose(report); }
+            Native.Check(Native.GeoreferencingJson(report, out var text));
+            using var document = JsonDocument.Parse(text.Decode());
+            return document.RootElement.Clone();
         }
+        finally { Native.GeoreferencingClose(report); }
     }
 
-    // Cumulative phase timings for the host benchmark, read through reflection (no public API contract).
-    private long semanticContextTicks, semanticExtractTicks;
-
-    /// <summary>Owned exact analytic candidates in world metres. Empty IDs select none.</summary>
-    public JsonElement QueryAnalytic(ReadOnlySpan<ulong> expressIds, AnalyticKinds kinds = AnalyticKinds.All)
+    /// <summary>Owned exact analytic candidates in world metres. Empty IDs select none.
+    /// The first query indexes the file's openings for the later ones. Cancellation is checked between products.</summary>
+    public JsonElement QueryAnalytic(ReadOnlySpan<ulong> expressIds, AnalyticKinds kinds = AnalyticKinds.All, CancellationToken cancellationToken = default)
     {
-        using var document = QueryAnalyticDocument(expressIds, kinds);
+        using var document = QueryAnalyticDocument(expressIds, kinds, cancellationToken);
         return document.RootElement.Clone();
     }
 
     // A2 can consume the document synchronously without cloning the JSON DOM.
-    internal unsafe JsonDocument QueryAnalyticDocument(ReadOnlySpan<ulong> expressIds, AnalyticKinds kinds)
+    internal unsafe JsonDocument QueryAnalyticDocument(ReadOnlySpan<ulong> expressIds, AnalyticKinds kinds, CancellationToken cancellationToken = default)
     {
         if ((kinds & ~AnalyticKinds.All) != 0) throw new ArgumentOutOfRangeException(nameof(kinds));
-        lock (gate)
+        using var lease = Lease();
+        cancellationToken.ThrowIfCancellationRequested();
+        using var context = Context(ref analyticContext, () =>
         {
-            using var lease = new HandleLease(handle);
-            CheckOpen();
-            Native.Check(Native.AnalyticContextCreate(handle, out var pointer));
-            AnalyticContextHandle context;
-            try { context = new(pointer, handle); }
-            catch { Native.AnalyticContextClose(pointer); throw; }
-            using (context)
-            fixed (ulong* ids = expressIds)
+            Native.Check(Native.AnalyticContextCreate(handle.DangerousGetHandle(), out var pointer));
+            return new(pointer, handle, Native.AnalyticContextClose);
+        });
+        using var cancellation = new NativeCancellationScope(cancellationToken);
+        fixed (ulong* ids = expressIds)
+        {
+            Native.Check(Native.AnalyticQuery(context.Pointer, ids, (ulong)expressIds.Length, (uint)kinds, cancellation.Pointer, out var result), cancellationToken);
+            try
             {
-                Native.Check(Native.AnalyticQuery(context, ids, (ulong)expressIds.Length, (uint)kinds, out var result));
-                try
-                {
-                    Native.Check(Native.AnalyticJson(result, out var json, out var length));
-                    return JsonDocument.Parse(new ReadOnlySpan<byte>((void*)json, checked((int)length)).ToArray(), new JsonDocumentOptions { MaxDepth = 256 });
-                }
-                finally { Native.AnalyticResultClose(result); }
+                Native.Check(Native.AnalyticJson(result, out var json, out var length));
+                return JsonDocument.Parse(new ReadOnlySpan<byte>((void*)json, checked((int)length)).ToArray(), new JsonDocumentOptions { MaxDepth = 256 });
             }
+            finally { Native.AnalyticResultClose(result); }
         }
     }
 
     /// <summary>The authored properties, quantities, materials and project units of the selected products as records, decoded from semantic binary format 1
-    /// without a JSON DOM. Cancellation is polled while the relation index builds and between products.</summary>
+    /// without a JSON DOM. The first query builds the relation index. Cancellation is checked during that and between products.</summary>
     public unsafe IfcSemanticBatch QuerySemanticBatch(ReadOnlySpan<ulong> expressIds, bool includeType = true, CancellationToken cancellationToken = default)
     {
-        lock (gate)
+        using var lease = Lease();
+        cancellationToken.ThrowIfCancellationRequested();
+        using var cancellation = new NativeCancellationScope(cancellationToken);
+        var token = cancellation.Pointer;
+        using var context = Context(ref semanticContext, () =>
         {
-            using var lease = new HandleLease(handle);
-            CheckOpen();
-            cancellationToken.ThrowIfCancellationRequested();
-            var context = SemanticContext();
-            using var contextLease = new HandleLease(context);
-            using var cancellation = cancellationToken.CanBeCanceled ? new NativeCancellationScope(cancellationToken) : null;
-            fixed (ulong* ids = expressIds)
+            Native.Check(Native.SemanticContextCreate(handle.DangerousGetHandle(), token, out var pointer), cancellationToken);
+            return new(pointer, handle, Native.SemanticContextClose);
+        });
+        fixed (ulong* ids = expressIds)
+        {
+            Native.Check(Native.SemanticQueryBinary(context.Pointer, ids, (ulong)expressIds.Length, includeType ? 1u : 0u, token, out var result), cancellationToken);
+            try
             {
-                var extractStart = System.Diagnostics.Stopwatch.GetTimestamp();
-                var token = cancellation?.Handle.DangerousGetHandle() ?? 0;
-                Native.Check(Native.SemanticQueryBinary(context, ids, (ulong)expressIds.Length, includeType ? 1u : 0u, token, out var result), cancellationToken);
-                try
-                {
-                    Native.Check(Native.SemanticBinary(result, out var pointer, out var length));
-                    semanticExtractTicks += System.Diagnostics.Stopwatch.GetTimestamp() - extractStart;
-                    return new IfcSemanticBatch(new ReadOnlySpan<byte>((void*)pointer, checked((int)length)).ToArray());
-                }
-                finally { Native.SemanticResultClose(result); }
+                Native.Check(Native.SemanticBinary(result, out var pointer, out var length));
+                return new IfcSemanticBatch(new ReadOnlySpan<byte>((void*)pointer, checked((int)length)).ToArray());
             }
+            finally { Native.SemanticResultClose(result); }
         }
     }
 
-    private SemanticContextHandle SemanticContext()
+    private static NativeEntity Entity(nint file, ulong id)
     {
-        if (semanticContext is null)
-        {
-            var contextStart = System.Diagnostics.Stopwatch.GetTimestamp();
-            Native.Check(Native.SemanticContextCreate(handle, out var context));
-            semanticContextTicks += System.Diagnostics.Stopwatch.GetTimestamp() - contextStart;
-            try { semanticContext = new(context, handle); }
-            catch { Native.SemanticContextClose(context); throw; }
-        }
-        return semanticContext;
+        Native.Check(Native.Entity(file, id, out var row));
+        row.Validate();
+        return row;
     }
-
-    private NativeEntity Entity(ulong id)
-    {
-        CheckOpen(); Native.Check(Native.Entity(handle, id, out var row)); row.Validate(); return row;
-    }
-    string IEntityBackend.EntityTypeName(ulong id) => EntityTypeName(id);
-    uint IEntityBackend.EntityTypeId(ulong id) => EntityTypeId(id);
-    uint IEntityBackend.EntityAttributeCount(ulong id) => EntityAttributeCount(id);
-    string? IEntityBackend.EntityGlobalId(ulong id) => EntityGlobalId(id);
-    bool IEntityBackend.IsA(ulong id, string typeName) => IsA(id, typeName);
-    string IEntityBackend.AttributeName(ulong id, ulong index) => AttributeName(id, index);
-    IfcValue IEntityBackend.Value(ulong id, ulong[] path) => Value(id, path);
-    internal string EntityTypeName(ulong id) { lock (gate) { using var lease = new HandleLease(handle); return Native.Decode(Entity(id).TypeName); } }
-    internal uint EntityTypeId(ulong id) { lock (gate) return Entity(id).TypeId; }
-    internal uint EntityAttributeCount(ulong id) { lock (gate) return Entity(id).AttributeCount; }
-    internal string? EntityGlobalId(ulong id) { lock (gate) { using var lease = new HandleLease(handle); var row = Entity(id); return row.Guid.Pointer == 0 ? null : Native.Decode(row.Guid); } }
+    string IEntityBackend.EntityTypeName(ulong id) { using var lease = Lease(); return Native.Decode(Entity(lease.Pointer, id).TypeName); }
+    uint IEntityBackend.EntityTypeId(ulong id) { using var lease = Lease(); return Entity(lease.Pointer, id).TypeId; }
+    uint IEntityBackend.EntityAttributeCount(ulong id) { using var lease = Lease(); return Entity(lease.Pointer, id).AttributeCount; }
+    string? IEntityBackend.EntityGlobalId(ulong id) => DescribeIdentity(id).GlobalId;
     internal (uint TypeId, uint AttributeCount, string? TypeName, string? GlobalId) DescribeIdentity(ulong id)
     {
-        lock (gate)
-        {
-            using var lease = new HandleLease(handle);
-            var row = Entity(id);
-            return (row.TypeId, row.AttributeCount, row.TypeId == uint.MaxValue ? Native.Decode(row.TypeName) : null,
-                row.Guid.Pointer == 0 ? null : Native.Decode(row.Guid));
-        }
+        using var lease = Lease();
+        var row = Entity(lease.Pointer, id);
+        return (row.TypeId, row.AttributeCount, row.TypeId == uint.MaxValue ? Native.Decode(row.TypeName) : null,
+            row.Guid.Pointer == 0 ? null : Native.Decode(row.Guid));
     }
-    internal unsafe bool IsA(ulong id, string typeName)
+    unsafe bool IEntityBackend.IsA(ulong id, string typeName)
     {
-        ArgumentException.ThrowIfNullOrEmpty(typeName); var bytes = Encoding.UTF8.GetBytes(typeName);
-        lock (gate) { using var lease = new HandleLease(handle); CheckOpen(); fixed (byte* name = bytes) { Native.Check(Native.IsA(handle, id, name, (ulong)bytes.Length, out var result)); return result != 0; } }
+        ArgumentException.ThrowIfNullOrEmpty(typeName);
+        var bytes = Encoding.UTF8.GetBytes(typeName);
+        using var lease = Lease();
+        fixed (byte* name = bytes) { Native.Check(Native.IsA(lease.Pointer, id, name, (ulong)bytes.Length, out var result)); return result != 0; }
     }
-    internal string AttributeName(ulong id, ulong index)
+    string IEntityBackend.AttributeName(ulong id, ulong index)
     {
-        lock (gate) { using var lease = new HandleLease(handle); CheckOpen(); Native.Check(Native.AttributeName(handle, id, index, out var name)); return name.Decode(); }
+        using var lease = Lease();
+        Native.Check(Native.AttributeName(lease.Pointer, id, index, out var name));
+        return name.Decode();
     }
-    internal unsafe IfcValue Value(ulong id, ulong[] path)
+    unsafe IfcValue IEntityBackend.Value(ulong id, ulong[] path)
     {
         ArgumentNullException.ThrowIfNull(path);
         if (path.Length == 0) throw new ArgumentException("An attribute index is required.", nameof(path));
-        lock (gate) { using var lease = new HandleLease(handle); CheckOpen(); fixed (ulong* p = path) { Native.Check(Native.Value(handle, id, p, (ulong)path.Length, out var value)); return value.Copy(); } }
+        using var lease = Lease();
+        fixed (ulong* p = path) { Native.Check(Native.Value(lease.Pointer, id, p, (ulong)path.Length, out var value)); return value.Copy(); }
     }
 }

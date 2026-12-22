@@ -292,9 +292,9 @@ internal unsafe struct NativeColumn
 
 internal static unsafe partial class TableNative
 {
-    [LibraryImport(Native.Library, EntryPoint = "slopifc_property_table_create")] internal static partial uint Properties(ModelHandle model, ulong* ids, ulong count, uint all, uint includeType, nint token, out nint table);
+    [LibraryImport(Native.Library, EntryPoint = "slopifc_property_table_create")] internal static partial uint Properties(nint model, ulong* ids, ulong count, uint all, uint includeType, nint token, out nint table);
     [LibraryImport(Native.Library, EntryPoint = "slopifc_property_table_close")] internal static partial void PropertiesClose(nint table);
-    [LibraryImport(Native.Library, EntryPoint = "slopifc_column_table_create")] internal static partial uint Columns(ModelHandle model, ulong* ids, ulong count, NativeColumn* columns, ulong columnCount, nint token, out nint table);
+    [LibraryImport(Native.Library, EntryPoint = "slopifc_column_table_create")] internal static partial uint Columns(nint model, ulong* ids, ulong count, NativeColumn* columns, ulong columnCount, nint token, out nint table);
     [LibraryImport(Native.Library, EntryPoint = "slopifc_column_table_close")] internal static partial void ColumnsClose(nint table);
     [LibraryImport(Native.Library, EntryPoint = "slopifc_native_edit_property_table")] internal static partial uint EditProperties(EditModelHandle model, ulong* ids, ulong count, uint all, uint includeType, nint token, out nint table, out nint error);
     [LibraryImport(Native.Library, EntryPoint = "slopifc_native_edit_column_table")] internal static partial uint EditColumns(EditModelHandle model, ulong* ids, ulong count, NativeColumn* columns, ulong columnCount, nint token, out nint table, out nint error);
@@ -345,35 +345,27 @@ public sealed partial class IfcModel
     private unsafe IfcPropertyTable ReadProperties(ulong* ids, int count, uint all, bool includeType, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        lock (gate)
-        {
-            using var lease = new HandleLease(handle);
-            CheckOpen();
-            using var cancellation = cancellationToken.CanBeCanceled ? new NativeCancellationScope(cancellationToken) : null;
-            Native.Check(TableNative.Properties(handle, ids, (ulong)count, all, includeType ? 1u : 0u,
-                cancellation?.Handle.DangerousGetHandle() ?? 0, out var table), cancellationToken);
-            return TableNative.TakeProperties(table);
-        }
+        using var lease = Lease();
+        using var cancellation = new NativeCancellationScope(cancellationToken);
+        Native.Check(TableNative.Properties(lease.Pointer, ids, (ulong)count, all, includeType ? 1u : 0u,
+            cancellation.Pointer, out var table), cancellationToken);
+        return TableNative.TakeProperties(table);
     }
     /// <summary>Attributes of many entities in one call. Throws when the file lacks an ID or no type in the
     /// schema has a named attribute.</summary>
     public unsafe IfcColumnTable ReadColumns(ReadOnlySpan<ulong> expressIds, ReadOnlySpan<IfcColumn> columns, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        lock (gate)
+        using var lease = Lease();
+        using var cancellation = new NativeCancellationScope(cancellationToken);
+        fixed (ulong* ids = expressIds)
+        fixed (NativeColumn* rows = TableNative.Pack(columns, out var names))
+        fixed (byte* text = names)
         {
-            using var lease = new HandleLease(handle);
-            CheckOpen();
-            using var cancellation = cancellationToken.CanBeCanceled ? new NativeCancellationScope(cancellationToken) : null;
-            fixed (ulong* ids = expressIds)
-            fixed (NativeColumn* rows = TableNative.Pack(columns, out var names))
-            fixed (byte* text = names)
-            {
-                TableNative.Locate(rows, columns.Length, text);
-                Native.Check(TableNative.Columns(handle, ids, (ulong)expressIds.Length, rows, (ulong)columns.Length,
-                    cancellation?.Handle.DangerousGetHandle() ?? 0, out var table), cancellationToken);
-                return TableNative.TakeColumns(table);
-            }
+            TableNative.Locate(rows, columns.Length, text);
+            Native.Check(TableNative.Columns(lease.Pointer, ids, (ulong)expressIds.Length, rows, (ulong)columns.Length,
+                cancellation.Pointer, out var table), cancellationToken);
+            return TableNative.TakeColumns(table);
         }
     }
 }

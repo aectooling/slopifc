@@ -239,7 +239,7 @@ public sealed partial class IfcEditedModel : IIfcReader
             interrupt.Enter(projectionGate);
             try { owned = projection; projection = null; }
             finally { Monitor.Exit(projectionGate); }
-            if (owned is not null) interrupt.DisposeReader(owned);
+            owned?.Dispose();
             if (releaseCore) core.Release(ref interrupt);
         }
         interrupt.Rethrow();
@@ -263,7 +263,8 @@ public sealed partial class IfcEditedModel : IIfcReader
     public IfcEntityRef? Find(ulong expressId) => reader.Find(expressId);
     public IfcEntityRef? FindByGuid(string guid) => reader.FindByGuid(guid);
     public IReadOnlyList<IfcEntityRef> QueryType(string typeName, bool includeSubtypes = true) => reader.QueryType(typeName, includeSubtypes);
-    public IfcMetadata ProjectMetadata(ReadOnlySpan<ulong> expressIds) => reader.ProjectMetadata(expressIds);
+    public IfcMetadata ProjectMetadata(ReadOnlySpan<ulong> expressIds, CancellationToken cancellationToken = default) =>
+        reader.ProjectMetadata(expressIds, cancellationToken);
     /// <summary>The authored properties, quantities, materials and project units of the selected products as records, decoded from semantic binary format 1.</summary>
     public IfcSemanticBatch QuerySemanticBatch(ReadOnlySpan<ulong> expressIds, bool includeType = true, CancellationToken cancellationToken = default) =>
         reader.QuerySemanticBatch(expressIds, includeType, cancellationToken);
@@ -336,8 +337,8 @@ public sealed partial class IfcEditedModel : IIfcReader
 
     /// <summary>Analytic geometry of this model. The first read opens an eager reader: of the base
     /// when <see cref="IfcApplyReport.GeometryChanged"/> is clear, else of this model's own bytes.</summary>
-    public JsonElement QueryAnalytic(ReadOnlySpan<ulong> expressIds, AnalyticKinds kinds = AnalyticKinds.All) =>
-        GeometryReader().QueryAnalytic(expressIds, kinds);
+    public JsonElement QueryAnalytic(ReadOnlySpan<ulong> expressIds, AnalyticKinds kinds = AnalyticKinds.All, CancellationToken cancellationToken = default) =>
+        GeometryReader(cancellationToken).QueryAnalytic(expressIds, kinds, cancellationToken);
     /// <summary>Georeferencing of this model, read as <see cref="QueryAnalytic"/> is.</summary>
     public JsonElement GetGeoreferencing() => GeometryReader().GetGeoreferencing();
     /// <summary>Geometry of this model, read as <see cref="QueryAnalytic"/> is. Express IDs are this

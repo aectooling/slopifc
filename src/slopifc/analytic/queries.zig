@@ -14,6 +14,7 @@ const units = @import("../units.zig");
 const void_graph = @import("../geom/void_graph.zig");
 const File = @import("../parser/ifc_file.zig").IfcFile;
 const E = @import("../parser/entity_instance.zig").EntityInstance;
+const Cancellation = @import("../parser/record_store.zig").RecordStore.Cancellation;
 const Schema = @import("../schema/metadata.zig").Schema;
 const Mat = c.Mat;
 test {
@@ -21,17 +22,37 @@ test {
 }
 pub const Error = error{ OutOfMemory, UnsupportedSchema, InvalidOptions };
 
+/// What every query on one file reads. It does not change after initFile, so
+/// queries may overlap.
 pub const Context = struct {
     file: *const File,
     schema: Schema,
-    /// Allocation-free; no work is added to file opening/preparation.
-    pub fn initFile(_: std.mem.Allocator, file: *const File) Error!Context {
-        return .{ .file = file, .schema = Schema.forName(file.header.schemaName() orelse "") orelse return error.UnsupportedSchema };
+    allocator: std.mem.Allocator,
+    length_scale: ?f64,
+    angle_scale: ?f64,
+    openings: void_graph.OpeningsIndex,
+    pub fn initFile(allocator: std.mem.Allocator, file: *const File) Error!Context {
+        return .{
+            .file = file,
+            .schema = Schema.forName(file.header.schemaName() orelse "") orelse return error.UnsupportedSchema,
+            .allocator = allocator,
+            .length_scale = units.resolveLengthStrict(file),
+            .angle_scale = units.resolvePlaneAngle(file).factor(),
+            .openings = try void_graph.buildOpeningsIndex(file, allocator),
+        };
     }
     pub fn deinit(self: *Context) void {
+        void_graph.deinitOpeningsIndex(&self.openings, self.allocator);
         self.* = undefined;
     }
     pub fn query(self: *const Context, allocator: std.mem.Allocator, ids: []const u64, options: Options) Error!Batch {
+        return self.queryCancellable(allocator, ids, options, null) catch |err| switch (err) {
+            error.Cancelled => unreachable,
+            else => |e| return e,
+        };
+    }
+    /// Polls a token before each product.
+    pub fn queryCancellable(self: *const Context, allocator: std.mem.Allocator, ids: []const u64, options: Options, token: ?Cancellation) (Error || error{Cancelled})!Batch {
         if (options.kinds & ~t.all_kinds != 0) return error.InvalidOptions;
         var arena = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
@@ -44,13 +65,11 @@ pub const Context = struct {
             .context = self,
             .a = a,
             .options = options,
-            .reader = .{ .file = self.file, .a = a, .angle_scale = units.resolvePlaneAngle(self.file).factor() },
-            .length_scale = units.resolveLengthStrict(self.file),
+            .reader = .{ .file = self.file, .a = a, .angle_scale = self.angle_scale },
         };
-        extract.openings = try void_graph.buildOpeningsIndex(self.file, allocator);
-        defer void_graph.deinitOpeningsIndex(&extract.openings, allocator);
         for (ids) |id| {
             if ((try seen.getOrPut(allocator, id)).found_existing) continue;
+            if (token) |cancellation| try cancellation.check();
             try products.append(a, try extract.extractProduct(id));
         }
         return .{ .arena = arena, .products = products.items };
@@ -79,9 +98,7 @@ const Extraction = struct {
     a: std.mem.Allocator,
     options: Options,
     reader: c.Reader,
-    length_scale: ?f64,
     records: std.ArrayListUnmanaged(t.Record) = .empty,
-    openings: void_graph.OpeningsIndex = .empty,
     path: [32]u64 = undefined,
     items: usize = 0,
     has_openings: bool = false,
@@ -179,9 +196,9 @@ const Extraction = struct {
         self.records = .empty;
         self.items = 0;
         self.reader.pieces = max_curve_pieces;
-        self.has_openings = self.openings.contains(id);
+        self.has_openings = self.context.openings.contains(id);
         if (self.options.kinds == 0) return result;
-        if (self.length_scale == null) {
+        if (self.context.length_scale == null) {
             inline for (std.enums.values(Kind)) |kind| if (self.options.includes(kind)) {
                 var r = self.makeRecord(kind, kind == .placement, null, .{});
                 r.status = .unsupported;
@@ -192,9 +209,9 @@ const Extraction = struct {
             var issues: @import("../geom/diagnostics.zig").Issues = .{};
             const placement = mapping.productPlacementReported(file, e, &issues);
             var scale = Mat.identity();
-            scale.m[0] = self.length_scale.?;
-            scale.m[5] = self.length_scale.?;
-            scale.m[10] = self.length_scale.?;
+            scale.m[0] = self.context.length_scale.?;
+            scale.m[5] = self.context.length_scale.?;
+            scale.m[10] = self.context.length_scale.?;
             const world = Mat.mul(scale, placement);
             if (issues.incomplete()) {
                 inline for (std.enums.values(Kind)) |kind| if (self.options.includes(kind)) {

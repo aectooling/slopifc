@@ -432,6 +432,24 @@ using (var model = IfcModel.Open("""
         Check(names[walls - 1].Text.Length == (uint)$"Wall number {walls}".Length, "cells of a table that nothing else refers to");
     }
 }
+// One model read by many threads, and edit models that read entities as the eager reader does.
+foreach (var name in new[] { "fixture.ifc", "rich.ifc", "demo.ifc", "semantic.ifc" })
+{
+    var file = Path.Combine(AppContext.BaseDirectory, name);
+    ReaderChecks.Overlap(file, rounds: 10);
+    ReaderChecks.SameEntities(file);
+    ReaderChecks.Queries(file);
+    checks += 3;
+}
+ReaderChecks.References(Path.Combine(AppContext.BaseDirectory, "demo.ifc"));
+ReaderChecks.Reports(path);
+ReaderChecks.NothingWaits(path);
+ReaderChecks.DisposeDuringReads(path);
+ReaderChecks.DisposeDuringFirstQuery();
+checks += 4;
+LoaderChecks.PlugInFolder(path);
+checks++;
+
 // Workstream 3: live geometry on created and edited models, IDS, clash detection and BIM authoring.
 static long Triangles(GeometrySnapshot s, ulong id)
 {

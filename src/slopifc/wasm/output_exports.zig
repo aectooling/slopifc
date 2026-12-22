@@ -214,6 +214,7 @@ pub export fn slopifc_wasm_query_analytic(handle: u32, ids: ?[*]align(1) const u
             writer.writer.flush() catch return fail(.internal, "host could not receive analytic data", .{});
             return ok;
         }
+        if (err == error.OutOfMemory) return outOfMemory();
         return fail(.parse, "analytic context failed: {s}", .{@errorName(err)});
     };
     defer context.deinit();

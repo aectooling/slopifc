@@ -574,7 +574,7 @@ SIGNATURES = (
     ("slopifc_native_edit_read_entities", _S, [_ptr, P(Cursor), _u32, PP, PP]),
     ("slopifc_native_edit_find_entity", _S, [_ptr, _u64, PP, PP]),
     ("slopifc_native_edit_find_element_by_guid", _S, [_ptr, _ptr, _u64, PP, PP]),
-    ("slopifc_native_edit_project_metadata", _S, [_ptr, _ptr, _u64, PP, PP]),
+    ("slopifc_native_edit_project_metadata", _S, [_ptr, _ptr, _u64, _ptr, PP, PP]),
     ("slopifc_native_edit_get_type_counts", _S, [_ptr, PP, PP]),
     ("slopifc_native_edit_query_type", _S, [_ptr, _ptr, _u64, _u32, PP, PP]),
     ("slopifc_native_edit_get_schema", _S, [_ptr, PP, PP]),

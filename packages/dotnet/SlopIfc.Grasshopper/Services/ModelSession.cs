@@ -15,7 +15,7 @@ public enum ModelOpenMode { Full = 0, DataOnly = 1 }
 /// it releases native state. <c>gate</c> serializes the session's managed caches (spatial index,
 /// captured elements, selections) and every read of a live edit session. Reads of an immutable
 /// session that touch only self-synchronized state (the property cache, the snapshot cache and the
-/// native readers, which serialize their own calls) take only the lease, so a cache hit never waits
+/// native readers, which any number of threads may use) take only the lease, so a cache hit never waits
 /// behind geometry preparation or a long semantic query on the same session.</remarks>
 public sealed partial class ModelSession : IDisposable
 {
@@ -422,8 +422,8 @@ public sealed partial class ModelSession : IDisposable
     }
 
     // Frozen overlays that left geometry alone share the base geometry; one that changed geometry
-    // renders its own projection. Live sessions prepare their own revision. The eager readers
-    // serialize their own calls and the snapshot cache its own preparation, so geometry of an
+    // renders its own projection. Live sessions prepare their own revision. Any number of threads may
+    // use an eager reader, and the snapshot cache serializes its own preparation, so geometry of an
     // immutable session holds only the lease: data reads and cache hits do not wait behind it.
     internal T ReadGeometry<T>(Func<IIfcReader, CancellationToken, T> operation, CancellationToken token)
     {

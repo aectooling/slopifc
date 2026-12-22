@@ -15,7 +15,7 @@ const Cancellation = std.atomic.Value(u32);
 const Validation = struct { json: [:0]u8 };
 const Georeferencing = struct { json: [:0]u8 };
 pub const Text = extern struct { abi_version: u32 = 1, descriptor_size: u32 = @sizeOf(Text), reserved: u64 = 0, ptr: ?[*]const u8 = null, len: u64 = 0 };
-pub const Value = extern struct { abi_version: u32 = 1, descriptor_size: u32 = @sizeOf(Value), reserved: u64 = 0, value: c.ValueDescriptor = std.mem.zeroes(c.ValueDescriptor) };
+pub const Value = c.Value;
 pub const Entity = extern struct { abi_version: u32 = 1, descriptor_size: u32 = @sizeOf(Entity), reserved: u64 = 0, id: u64 = 0, type_id: u32 = std.math.maxInt(u32), attribute_count: u32 = 0, type_name_ptr: ?[*]const u8 = null, type_name_len: u64 = 0, guid_ptr: ?[*]const u8 = null, guid_len: u64 = 0 };
 pub const TypeCount = extern struct { abi_version: u32 = 1, descriptor_size: u32 = @sizeOf(TypeCount), reserved: u64 = 0, count: u64 = 0, type_id: u32 = std.math.maxInt(u32), reserved_type: u32 = 0, name_ptr: ?[*]const u8 = null, name_len: u64 = 0 };
 fn fail(status: u32, message: []const u8) u32 {

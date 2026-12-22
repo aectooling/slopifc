@@ -108,13 +108,14 @@ is permitted to turn an unsupported result into a complete one.
 
 ## Native ownership
 
-`slopifc_analytic_context_create` borrows an immutable file; serialize operations
-and close the context before the file. `slopifc_analytic_query` accepts a kind
-bitmask (axis=1, outline=2, prism=4, placement=8, box=16, grid_axis=32; all=63).
+`slopifc_analytic_context_create` borrows an immutable file and indexes its
+openings. After that the context does not change, so queries on it may overlap: keep
+one context for many queries, and close it before the file. `slopifc_analytic_query`
+polls a nullable token before each product and accepts a kind bitmask (axis=1, outline=2, prism=4, placement=8, box=16, grid_axis=32; all=63).
 The result owns JSON independently of context/file. `slopifc_analytic_json`
 returns a borrowed span until `slopifc_analytic_result_close`. Null close is
 harmless. Output handles are cleared on failure. Status codes follow semantics:
-1 invalid arguments, 3 source/schema failure, 5 allocation failure. New exports
+1 invalid arguments, 3 source/schema failure, 5 allocation failure, 7 cancelled. New exports
 are part of the native ABI.
 
 ## Supported exact subset and limits
@@ -205,8 +206,8 @@ separate strict tolerances.
 Undecodable UTF-8 metadata fields become null with `malformed` / `invalid_utf8`
 on that record, so an invalid grid tag cannot corrupt the batch's JSON.
 
-Each query creates an allocation-free context and owns its batch arena; no
-analytic index or result cache is retained on the model. A nonempty WASM query
+Each batch owns its arena, and no result is cached. .NET keeps one context, with its
+openings index, for each model. Python and WASM create one for each query. A nonempty WASM query
 uses the existing full source projection, including topology, without preparing
 geometry. That first projection cost can scale with file size even for a small
 selection. Empty IDs do not create that projection.

@@ -358,13 +358,14 @@ SlopIfcEditStatus slopifc_native_edit_cursor_begin(SlopIfcEditModel *, SlopIfcEd
 SlopIfcEditStatus slopifc_native_edit_read_entities(SlopIfcEditModel *, const SlopIfcEditCursor *, uint32_t limit, SlopIfcEditResult **, SlopIfcEditError **);
 /* Find returns one metadata row. Project returns metadata in input order.
    Missing/deleted IDs and absent GUIDs return UNKNOWN_ENTITY. A projection
-   error identifies the missing Express ID and zero-based request index. */
+   error identifies the missing Express ID and zero-based request index.
+   A nullable token is polled while it runs. */
 SlopIfcEditStatus slopifc_native_edit_find_entity(SlopIfcEditModel *, uint64_t id, SlopIfcEditResult **, SlopIfcEditError **);
 /* The GlobalId must be 22 decoded bytes. If several live records share it,
    the last in STEP output order wins. A lookup miss includes the requested
    GlobalId in the owned error reason, escaped and truncated for long input. */
 SlopIfcEditStatus slopifc_native_edit_find_element_by_guid(SlopIfcEditModel *, const uint8_t *, uint64_t len, SlopIfcEditResult **, SlopIfcEditError **);
-SlopIfcEditStatus slopifc_native_edit_project_metadata(SlopIfcEditModel *, const uint64_t *, uint64_t count, SlopIfcEditResult **, SlopIfcEditError **);
+SlopIfcEditStatus slopifc_native_edit_project_metadata(SlopIfcEditModel *, const uint64_t *, uint64_t count, SlopIfcEditCancellation *, SlopIfcEditResult **, SlopIfcEditError **);
 /* Counts are dense by generated schema type ID. Type selection returns
    Express IDs in live slot order. Unknown types return an empty selection.
    include_subtypes must be zero or one. */
@@ -376,14 +377,20 @@ SlopIfcEditStatus slopifc_native_edit_get_open_diagnostics(SlopIfcEditModel *, S
 /* Indices outside the live record's attribute count return ATTRIBUTE_INDEX. */
 /* A valid positional attribute of an opaque extension has an empty name. */
 SlopIfcEditStatus slopifc_native_edit_get_attribute_name(SlopIfcEditModel *, uint64_t id, uint32_t index, SlopIfcEditResult **, SlopIfcEditError **);
+/* Writes 1 when the entity has the named type or a subtype of it, else 0. */
+SlopIfcEditStatus slopifc_native_edit_is_a(SlopIfcEditModel *, uint64_t id, const uint8_t *name, uint64_t len, uint32_t *out, SlopIfcEditError **);
+/* One value as the descriptor slopifc_native_value fills; children are only
+   counted. The result owns the text or bytes that the descriptor points to.
+   It is null when the value has none. */
+SlopIfcEditStatus slopifc_native_edit_value(SlopIfcEditModel *, uint64_t id, const uint32_t *path, uint64_t count, SlopIfcValue *out, SlopIfcEditResult **, SlopIfcEditError **);
 /* Value paths are zero-based indices (attribute, then children). An empty path
    reads all attributes of the entity as one list.
    Values use the tagged semantic JSON value shape. Query semantics uses the
    existing semantic JSON v1 batch shape with an explicit ID selection.
    All byte results are length-delimited. */
 SlopIfcEditStatus slopifc_native_edit_read_value(SlopIfcEditModel *, uint64_t id, const uint32_t *path, uint64_t count, SlopIfcEditResult **, SlopIfcEditError **);
-/* A nullable cancellation token is checked before the query and during lazy
-   index preparation. A cancelled build leaves the index unpublished. */
+/* A nullable cancellation token is checked during lazy index preparation and
+   before each product. A cancelled build leaves the index unpublished. */
 SlopIfcEditStatus slopifc_native_edit_query_semantics(SlopIfcEditModel *, const uint64_t *, uint64_t count, uint32_t include_type, SlopIfcEditCancellation *, SlopIfcEditResult **, SlopIfcEditError **);
 /* The same selection and cancellation as query_semantics. The result bytes are
    semantic binary format 1 (see slopifc_semantic_query_binary). */
@@ -1510,25 +1517,28 @@ uint32_t slopifc_native_georeferencing_json(const SlopIfcGeoreferencing *report,
 void slopifc_native_georeferencing_close(SlopIfcGeoreferencing *report);
 /* Owned exact analytic geometry. IDs mandatory; kind mask: axis=1, outline=2,
    prism=4, placement=8, box=16, grid_axis=32. All=63, none=0.
-   Context borrows file; result survives file/context closure. JSON getter span
-   is borrowed until result close. See docs/analytic-geometry.md. */
+   Context borrows file and does not change after creation: queries on one
+   context may overlap. A nullable token is polled between products. Result
+   survives file/context closure. JSON getter span is borrowed until result
+   close. See docs/analytic-geometry.md. */
 typedef struct SlopIfcAnalyticContext SlopIfcAnalyticContext;
 typedef struct SlopIfcAnalyticResult SlopIfcAnalyticResult;
 uint32_t slopifc_analytic_context_create(const SlopIfcFile *file, SlopIfcAnalyticContext **out);
 void slopifc_analytic_context_close(SlopIfcAnalyticContext *context);
-uint32_t slopifc_analytic_query(SlopIfcAnalyticContext *context, const uint64_t *ids, uint64_t count, uint32_t kinds, SlopIfcAnalyticResult **out);
+uint32_t slopifc_analytic_query(SlopIfcAnalyticContext *context, const uint64_t *ids, uint64_t count, uint32_t kinds, SlopIfcCancellation *token, SlopIfcAnalyticResult **out);
 uint32_t slopifc_analytic_json(const SlopIfcAnalyticResult *result, const uint8_t **out, uint64_t *len);
 void slopifc_analytic_result_close(SlopIfcAnalyticResult *result);
 
 /* Opt-in shared semantic API. A context borrows its immutable file until closed;
-   calls on one context must be serialized. The index is built only by a nonempty
-   query. IDs are mandatory: count=0 selects none, duplicates retain first order.
+   it does not change after creation, so queries on one context may overlap.
+   Creation builds the relation index and polls a nullable token meanwhile.
+   IDs are mandatory: count=0 selects none, duplicates retain first order.
    include_type is 0 or 1. Output handles are null on error. A result owns UTF-8
    JSON independently of context/file; its getter pointer lasts until result close.
    JSON IDs and integer values are decimal strings. See docs/semantic-queries.md. */
 typedef struct SlopIfcSemanticContext SlopIfcSemanticContext;
 typedef struct SlopIfcSemanticResult SlopIfcSemanticResult;
-uint32_t slopifc_semantic_context_create(const SlopIfcFile *file, SlopIfcSemanticContext **out);
+uint32_t slopifc_semantic_context_create(const SlopIfcFile *file, SlopIfcCancellation *token, SlopIfcSemanticContext **out);
 void slopifc_semantic_context_close(SlopIfcSemanticContext *context);
 uint32_t slopifc_semantic_query(SlopIfcSemanticContext *context, const uint64_t *ids, uint64_t count, uint32_t include_type, SlopIfcSemanticResult **out);
 uint32_t slopifc_semantic_json(const SlopIfcSemanticResult *result, const uint8_t **out, uint64_t *len);
@@ -1540,8 +1550,7 @@ uint32_t slopifc_semantic_json(const SlopIfcSemanticResult *result, const uint8_
    nodes (32 B), values (16 B), attributes (8 B), children (8 B), u32 string
    offsets (strings + 1) and the string bytes. Indices are u32; 0xFFFFFFFF is
    absent. src/slopifc/semantic/binary.zig is the normative layout. A nullable
-   token is polled during index preparation and between products; cancelled
-   returns SLOPIFC_CANCELLED. Get the bytes with slopifc_semantic_binary (the
+   token is polled between products; cancelled returns SLOPIFC_CANCELLED. Get the bytes with slopifc_semantic_binary (the
    JSON getter refuses a binary result and the reverse) and release the result
    with slopifc_semantic_result_close. */
 uint32_t slopifc_semantic_query_binary(SlopIfcSemanticContext *context, const uint64_t *ids, uint64_t count, uint32_t include_type, SlopIfcCancellation *token, SlopIfcSemanticResult **out);

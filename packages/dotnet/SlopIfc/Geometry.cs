@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace SlopIfc;
 
@@ -11,10 +12,27 @@ public sealed record GeometryDiagnosticRecord(string ProductId, string ItemId, s
 public sealed record GeometryDiagnosticReport(int Version, string Mode, string? Failure,
     string FailureProductId, string FailureItemId,
     ulong ObservedCount, ulong StoredCount, bool Truncated, JsonElement Counts,
-    IReadOnlyList<GeometryDiagnosticRecord> Records);
+    IReadOnlyList<GeometryDiagnosticRecord> Records)
+{
+    /// <summary>Reads a native report, which the caller closes.</summary>
+    internal static GeometryDiagnosticReport Read(nint report)
+    {
+        Native.Check(Native.GeometryReportJson(report, out var bytes, out var length));
+        return JsonSerializer.Deserialize(Native.ReadSpan<byte>(new() { Pointer = bytes, Length = length }), ReportJson.Default.GeometryDiagnosticReport)
+            ?? throw new IfcException("Native geometry report is missing.");
+    }
+}
+[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.SnakeCaseLower)]
+[JsonSerializable(typeof(GeometryDiagnosticReport))]
+internal sealed partial class ReportJson : JsonSerializerContext;
+
 public sealed class IfcGeometryException(string message, uint status, GeometryDiagnosticReport? report) : IfcException(message, status)
 {
     public GeometryDiagnosticReport? Report { get; } = report;
+    /// <summary>The exception for a failed preparation. A cancelled one carries its report in <c>Data</c>.</summary>
+    internal static Exception From(uint status, string message, GeometryDiagnosticReport? report, CancellationToken token) =>
+        status == 7 ? new OperationCanceledException(message, token) { Data = { ["GeometryReport"] = report } }
+            : new IfcGeometryException(message, status, report);
 }
 
 /// <summary>Physical curve sampling, not a certified final-mesh distance bound.
@@ -158,11 +176,11 @@ public sealed record GeometrySnapshot
 /// <summary>Native payload and retained requested allocation bytes, excluding allocator bookkeeping.</summary>
 public readonly record struct GeometryMemoryStats(ulong DataBytes, ulong AllocatedBytes);
 
-/// <summary>Owns geometry independently of the source model. Dispose to release native arrays.</summary>
+/// <summary>Owns geometry independently of the source model. Dispose to release native arrays.
+/// The geometry does not change, so any number of threads may read it.</summary>
 public sealed class IfcPreparedGeometry : IDisposable
 {
     private readonly GeometryHandle handle;
-    private readonly object gate = new();
     private readonly GeometryOptions? options;
     public GeometryDiagnosticReport? Report { get; }
     /// <summary>Check <see cref="GeometryProductCounts.LeftOut"/>: it is not zero when geometry is missing.</summary>
@@ -173,18 +191,13 @@ public sealed class IfcPreparedGeometry : IDisposable
         this.options = options;
         Products = Native.ReadDescriptor<RenderDescriptor>(Native.GeometryDescriptor(handle), RenderDescriptor.Version).Products;
     }
-    public void Dispose() { lock (gate) handle.Dispose(); }
+    public void Dispose() => handle.Dispose();
     /// <summary>For native readers (clash detection); SafeHandle marshalling keeps it alive per call.</summary>
     internal GeometryHandle Handle => handle;
     public GeometryMemoryStats GetMemoryStats()
     {
-        lock (gate)
-        {
-            using var lease = new HandleLease(handle);
-            ObjectDisposedException.ThrowIf(handle.IsClosed, this);
-            Native.Check(Native.GeometryMemory(handle, out var data, out var allocated));
-            return new(data, allocated);
-        }
+        Native.Check(Native.GeometryMemory(handle, out var data, out var allocated));
+        return new(data, allocated);
     }
     internal GeometryProvenance Provenance { get; set; }
 
@@ -192,12 +205,8 @@ public sealed class IfcPreparedGeometry : IDisposable
 
     internal GeometrySnapshot CopySnapshot(Action<long>? reserveBytes)
     {
-        lock (gate)
-        {
-            using var lease = new HandleLease(handle);
-            ObjectDisposedException.ThrowIf(handle.IsClosed, this);
-            return Provenance.Stamp(CopySnapshot(Native.GeometryDescriptor(handle), Report, reserveBytes, options));
-        }
+        using var lease = new HandleLease(handle);
+        return Provenance.Stamp(CopySnapshot(Native.GeometryDescriptor(handle), Report, reserveBytes, options));
     }
     internal static GeometrySnapshot CopySnapshot(nint pointer, GeometryDiagnosticReport? report = null,
         Action<long>? reserveBytes = null, GeometryOptions? preparationOptions = null)
