@@ -21,6 +21,7 @@ import { createViewerRenderResources, rootTransformFromRenderData, rootTransform
 import { clearIssueIdentityCache } from './geometry-issues'
 import { clearModelLookup } from './model-lookup'
 import { disposeStreamedDelta, StreamedRenderBuilder } from './stream-render-resources'
+import { onFirstRender } from './static-chunk-lod'
 import { extractModelStructure } from './model-structure'
 import { SectionOutlineController } from './section-outline-controller'
 import { resolveInstanceLevels } from './viewer-spatial'
@@ -233,9 +234,7 @@ function hideStreamedDeltaGroups(delta: StreamedBatchDelta): void {
       group.visibleCount = 0
       group.opaqueVisibleCount = 0
       group.ghostVisibleCount = 0
-      group.lodActive = false
       group.mesh.visible = false
-      if (group.lodMesh !== undefined) group.lodMesh.visible = false
       for (let s = 0; s < group.sourceInstanceIndices.length; s++) {
         group.slotAtlas.writeSlotAlpha(group.slotBase + s, 0)
       }
@@ -392,18 +391,7 @@ async function runProgressiveStream(params: {
           renderResources = builder.attachToNewResources(root)
           sectionOutlines = new SectionOutlineController(liveRenderData, root)
 
-          const mountedResources = renderResources
-          const afterRender = () => {
-            for (const group of mountedResources.groups) {
-              group.mesh.onAfterRender = () => {}
-              if (group.kind === 'static' && group.lodMesh !== undefined) group.lodMesh.onAfterRender = () => {}
-            }
-            measurement.rendered(false)
-          }
-          for (const group of mountedResources.groups) {
-            group.mesh.onAfterRender = afterRender
-            if (group.kind === 'static' && group.lodMesh !== undefined) group.lodMesh.onAfterRender = afterRender
-          }
+          onFirstRender(renderResources.groups.map(({ mesh }) => mesh), () => { measurement.rendered(false) })
 
           if (onStreamStart !== undefined) {
             partialModel = {
@@ -1009,17 +997,7 @@ async function loadMeasuredIfc(
 
     measurement.sceneBuilt(resources)
     if (streamedResult === undefined) {
-      const afterRender = () => {
-        for (const group of resources.groups) {
-          group.mesh.onAfterRender = () => {}
-          if (group.kind === 'static' && group.lodMesh !== undefined) group.lodMesh.onAfterRender = () => {}
-        }
-        measurement.rendered(true)
-      }
-      for (const group of resources.groups) {
-        group.mesh.onAfterRender = afterRender
-        if (group.kind === 'static' && group.lodMesh !== undefined) group.lodMesh.onAfterRender = afterRender
-      }
+      onFirstRender(resources.groups.map(({ mesh }) => mesh), () => { measurement.rendered(true) })
     } else {
       measurement.markInteractive()
     }

@@ -144,7 +144,7 @@ function Interaction({ model, controlsRef, overlayInteraction, clippingPlanes }:
       if (isPick(s.tool)) {
         const source = s.pickSource, join = s.tool === 'join-wall'
         if (source === null) return
-        const nearest = ray.intersectObjects(meshes, false).find(h => resources.isMeshDisplayed(h.object) && clippingPlanes.every(p => p.distanceToPoint(h.point) >= 0))
+        const nearest = ray.intersectObjects(meshes, false).find(h => h.object.visible && clippingPlanes.every(p => p.distanceToPoint(h.point) >= 0))
         const id = nearest && resources.getExpressIDForIntersection(nearest)
         const category = id ? categoryOf(model, id) : ''
         if (!id || id === source || model.unavailableIDs?.has(id) || !(join ? category.startsWith('IFCWALL') : category === 'IFCROOF' || category === 'IFCSLAB')) {
@@ -262,7 +262,7 @@ function Interaction({ model, controlsRef, overlayInteraction, clippingPlanes }:
         readout(badge + `Length ${display(length)} ${unit} · ${display(Math.atan2(end[1]-s.start[1], end[0]-s.start[0])*degrees)}°`)
         candidate.current = op => edit.createWall(input, op)
       } else {
-        const nearest = ray.intersectObjects(meshes, false).find(h => resources.isMeshDisplayed(h.object) && clippingPlanes.every(p => p.distanceToPoint(h.point) >= 0))
+        const nearest = ray.intersectObjects(meshes, false).find(h => h.object.visible && clippingPlanes.every(p => p.distanceToPoint(h.point) >= 0))
         const id = nearest && resources.getExpressIDForIntersection(nearest)
         hoverWall(id ?? null)
         const { host, hostError, hoverId, locked } = store.getState()

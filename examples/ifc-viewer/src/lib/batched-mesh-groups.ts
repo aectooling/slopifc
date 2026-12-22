@@ -21,8 +21,6 @@ import {
   MeshStandardMaterial,
   MeshToonMaterial,
   NearestFilter,
-  OrthographicCamera,
-  PerspectiveCamera,
   Plane,
   RedFormat,
   RGBAFormat,
@@ -32,7 +30,7 @@ import {
   Vector2,
   Vector3,
 } from 'three'
-import type { Camera, Intersection, Object3D, WebGLRenderer } from 'three'
+import type { Intersection, Object3D, WebGLRenderer } from 'three'
 import {
   INSTANCE_FLAG_HIDDEN,
   INSTANCE_FLAG_MIRRORED,
@@ -40,6 +38,7 @@ import {
   type IfcRenderData,
   type IfcCompareProductStatus,
 } from '@aectooling/slopifc-wasm'
+import { installChunkLod, type ChunkLod } from './static-chunk-lod'
 import { viewerMaterial, type ViewerMaterial } from './material-colors'
 
 export const OPAQUE_OPACITY_THRESHOLD = 0.999
@@ -294,15 +293,8 @@ export class StaticSlotAtlas {
 export type ViewerStaticChunkGroup = {
   kind: 'static'
   mesh: Mesh
-  /** Optional compact 12-tri/building proxy mesh sharing material & StaticSlotAtlas for distant LOD. */
-  lodMesh?: Mesh
-  /** True when distant screen-space proxy LOD is currently displayed instead of full mesh. */
-  lodActive: boolean
-  /** Representative building span (metres) used to evaluate screen-space LOD error. */
-  lodRepresentativeSize: number
-  /** Lazily cached world-space bounding sphere center/radius for O(1) per-frame LOD checks. */
-  lodWorldCenter?: Vector3
-  lodWorldRadius?: number
+  /** Coarse index range stored after the full-detail indices. */
+  lod: ChunkLod | null
   /** Optional zero-copy sibling mesh sharing geometry with mesh for ghosted static slots. */
   ghostMesh?: Mesh
   material: MeshStandardMaterial
@@ -1138,10 +1130,7 @@ export class ViewerRenderResources {
   private toonShading = false
   private isDisposed = false
   private allItemsVisible = true
-  private hasStaticLodChunks = false
   private mutableStaticMatrixRevision = 0
-  private readonly lodCameraPos = new Vector3()
-  private readonly lodSelectedGroups = new Set<ViewerStaticChunkGroup>()
   /** Lazy reverse index: expressID -> flat pairs [groupIndex, slot, ...] for O(1) incremental selection. */
   private expressIdToSlots: Map<number, number[]> | null = null
   /** Precomputed linear RGB per materialIndex (eliminates 757k Math.pow SRGBToLinear calls per full pass). */
@@ -1159,13 +1148,6 @@ export class ViewerRenderResources {
   get shadowsEnabled(): boolean { return this.allowShadows }
   /** Incremented whenever a static chunk's matrix changes (e.g. lazy Float32 promotion on Explode). */
   get staticMatrixRevision(): number { return this.mutableStaticMatrixRevision }
-
-  /** True when `object` represents currently displayed opaque geometry (including static chunks in proxy LOD). */
-  isMeshDisplayed(object: Object3D): boolean {
-    const group = this.groupByMesh.get(object)
-    if (group?.kind === 'static') return group.opaqueVisibleCount > 0
-    return object.visible
-  }
 
   subscribeStream(listener: () => void): () => void {
     this.streamListeners.add(listener)
@@ -1232,16 +1214,6 @@ export class ViewerRenderResources {
           const flushAtlas = (renderer: WebGLRenderer) => { group.slotAtlas.flush(renderer) }
           group.mesh.customDepthMaterial = shadowDepth
           group.mesh.onBeforeShadow = flushAtlas
-          if (group.lodMesh !== undefined) {
-            this.hasStaticLodChunks = true
-            group.lodMesh.customDepthMaterial = shadowDepth
-            group.lodMesh.onBeforeShadow = flushAtlas
-            group.lodMesh.castShadow = this.allowShadows && isOpaque(group.material.opacity)
-            group.lodMesh.receiveShadow = group.lodMesh.castShadow
-            group.lodMesh.raycast = () => {}
-            group.lodMesh.visible = false
-            this.group.add(group.lodMesh)
-          }
           this.installStaticChunkRaycast(group)
           for (let s = 0; s < group.sourceInstanceIndices.length; s++) {
             this.staticInstanceIndices.add(group.sourceInstanceIndices[s]!)
@@ -1261,9 +1233,6 @@ export class ViewerRenderResources {
       this.group.matrixWorldAutoUpdate = false
       for (const group of this.mutableGroups) {
         group.mesh.matrixWorldAutoUpdate = false
-        if (group.kind === 'static' && group.lodMesh !== undefined) {
-          group.lodMesh.matrixWorldAutoUpdate = false
-        }
       }
       this.mutableRepackedByteLength = streamed.repackedByteLength
       this.mutableRepackMs = streamed.repackMs
@@ -1554,19 +1523,6 @@ export class ViewerRenderResources {
         const flushAtlas = (renderer: WebGLRenderer) => { group.slotAtlas.flush(renderer) }
         group.mesh.customDepthMaterial = shadowDepth
         group.mesh.onBeforeShadow = flushAtlas
-        if (group.lodMesh !== undefined) {
-          this.hasStaticLodChunks = true
-          group.lodMesh.customDepthMaterial = shadowDepth
-          group.lodMesh.onBeforeShadow = flushAtlas
-          group.lodMesh.castShadow = this.allowShadows && isOpaque(group.material.opacity)
-          group.lodMesh.receiveShadow = group.lodMesh.castShadow
-          group.lodMesh.matrixAutoUpdate = false
-          group.lodMesh.matrixWorldAutoUpdate = false
-          group.lodMesh.matrixWorld.multiplyMatrices(this.group.matrixWorld, group.lodMesh.matrix)
-          group.lodMesh.raycast = () => {}
-          group.lodMesh.visible = false
-          this.group.add(group.lodMesh)
-        }
         this.installStaticChunkRaycast(group)
         for (let s = 0; s < group.sourceInstanceIndices.length; s++) {
           this.staticInstanceIndices.add(group.sourceInstanceIndices[s]!)
@@ -1620,9 +1576,6 @@ export class ViewerRenderResources {
           : group.material
         const displayMat = this.toonMaterialFor(source)
         group.mesh.material = displayMat
-        if (group.kind === 'static' && group.lodMesh !== undefined) {
-          group.lodMesh.material = displayMat
-        }
       }
     }
 
@@ -1645,10 +1598,6 @@ export class ViewerRenderResources {
       }
       group.mesh.castShadow = this.allowShadows && isOpaque(group.material.opacity)
       group.mesh.receiveShadow = group.mesh.castShadow
-      if (group.kind === 'static' && group.lodMesh !== undefined) {
-        group.lodMesh.castShadow = group.mesh.castShadow
-        group.lodMesh.receiveShadow = group.mesh.receiveShadow
-      }
     }
     this.notifyStreamListeners()
   }
@@ -1665,9 +1614,6 @@ export class ViewerRenderResources {
     for (const group of this.groups) {
       const { mesh } = group
       addGeometry(mesh.geometry)
-      if (group.kind === 'static' && group.lodMesh !== undefined) {
-        addGeometry(group.lodMesh.geometry)
-      }
       if (mesh instanceof InstancedMesh) {
         arrays.add(mesh.instanceMatrix.array)
         if (mesh.instanceColor) arrays.add(mesh.instanceColor.array)
@@ -1818,9 +1764,6 @@ export class ViewerRenderResources {
         ? this.toonMaterialFor(source)
         : source
       group.mesh.material = displayMat
-      if (group.kind === 'static' && group.lodMesh !== undefined) {
-        group.lodMesh.material = displayMat
-      }
     }
   }
 
@@ -1891,10 +1834,6 @@ export class ViewerRenderResources {
         group.mesh.castShadow = this.allowShadows && isOpaque(group.material.opacity)
         group.mesh.receiveShadow = group.mesh.castShadow
         if (group.kind === 'static') {
-          if (group.lodMesh !== undefined) {
-            group.lodMesh.castShadow = group.mesh.castShadow
-            group.lodMesh.receiveShadow = group.mesh.receiveShadow
-          }
           for (let slot = 0; slot < group.sourceInstanceIndices.length; slot++) {
             this.writeStaticSlotColor(
               group,
@@ -1958,125 +1897,28 @@ export class ViewerRenderResources {
         this.staticGhostMaterial.needsUpdate = true
       }
     }
-    const sourceMesh = group.lodActive && group.lodMesh !== undefined ? group.lodMesh : group.mesh
-    const ghostMesh = new Mesh(sourceMesh.geometry, this.staticGhostMaterial)
-    ghostMesh.matrix.copy(sourceMesh.matrix)
+    const ghostMesh = new Mesh(group.mesh.geometry, this.staticGhostMaterial)
+    ghostMesh.matrix.copy(group.mesh.matrix)
     ghostMesh.matrixAutoUpdate = false
     ghostMesh.matrixWorldAutoUpdate = false
-    ghostMesh.matrixWorld.copy(sourceMesh.matrixWorld)
+    ghostMesh.matrixWorld.copy(group.mesh.matrixWorld)
     ghostMesh.frustumCulled = group.mesh.frustumCulled
     ghostMesh.castShadow = false
     ghostMesh.receiveShadow = false
     ghostMesh.raycast = () => {}
+    installChunkLod(ghostMesh, group.lod)
     group.ghostMesh = ghostMesh
     this.group.add(ghostMesh)
     return ghostMesh
   }
 
   private syncStaticChunkVisibility(group: ViewerStaticChunkGroup) {
-    const showOpaque = group.opaqueVisibleCount > 0
-    const useLod = group.lodActive && group.lodMesh !== undefined
-    group.mesh.visible = showOpaque && !useLod
-    if (group.lodMesh !== undefined) {
-      group.lodMesh.visible = showOpaque && useLod
-    }
+    group.mesh.visible = group.opaqueVisibleCount > 0
     if (group.ghostVisibleCount > 0) {
-      const ghostMesh = this.ensureStaticGhostMesh(group)
-      const sourceMesh = useLod ? group.lodMesh! : group.mesh
-      if (ghostMesh.geometry !== sourceMesh.geometry) {
-        ghostMesh.geometry = sourceMesh.geometry
-        ghostMesh.matrix.copy(sourceMesh.matrix)
-        ghostMesh.matrixWorld.copy(sourceMesh.matrixWorld)
-      }
-      ghostMesh.visible = true
+      this.ensureStaticGhostMesh(group).visible = true
     } else if (group.ghostMesh !== undefined) {
       group.ghostMesh.visible = false
     }
-  }
-
-  /**
-   * Switch distant static chunks between full detail and compact 12-tri/building proxy boxes
-   * based on projected screen-space pixel size (with hysteresis to avoid popping).
-   */
-  updateChunkLod(camera: Camera, viewportHeightPx: number): boolean {
-    if (this.isDisposed || !this.hasStaticLodChunks || viewportHeightPx <= 0) return false
-
-    const isPerspective = camera instanceof PerspectiveCamera
-    const isOrtho = camera instanceof OrthographicCamera
-    if (!isPerspective && !isOrtho) return false
-
-    let perspFactor = 0
-    let orthoPxPerMeter = 0
-    if (isPerspective) {
-      const halfTan = Math.tan((camera.fov * Math.PI) / 360)
-      if (halfTan <= 1e-6) return false
-      perspFactor = viewportHeightPx / (2 * halfTan)
-      camera.getWorldPosition(this.lodCameraPos)
-    } else {
-      const span = Math.abs(camera.top - camera.bottom) / Math.max(camera.zoom, 1e-6)
-      if (span <= 1e-6) return false
-      orthoPxPerMeter = viewportHeightPx / span
-    }
-
-    // Keep chunks containing selected elements at full detail so selection overlays match crisply.
-    // For massive bulk selections (>2,048 items), disable LOD cleanly rather than risking unpinned selected chunks.
-    this.lodSelectedGroups.clear()
-    const disableAllLod = this.verticalOffsets.size > 0 || this.selectedExpressIDs.size > 2048
-    if (!disableAllLod && this.selectedExpressIDs.size > 0) {
-      const slotIndex = this.ensureExpressIdSlotIndex()
-      for (const id of this.selectedExpressIDs) {
-        const pairs = slotIndex.get(id)
-        if (pairs === undefined) continue
-        for (let p = 0; p < pairs.length; p += 2) {
-          const g = this.mutableGroups[pairs[p]!]
-          if (g?.kind === 'static') this.lodSelectedGroups.add(g)
-        }
-      }
-    }
-
-    // Conservative sub-5 px threshold: only distant city blocks simplify to 12-tri boxes
-    // while midground/foreground towers stay 100% full detail.
-    const LOD_ENTER_PX = 5
-    const LOD_EXIT_PX = 7
-    let changed = false
-
-    for (let i = 0; i < this.mutableGroups.length; i++) {
-      const group = this.mutableGroups[i]!
-      if (group.kind !== 'static' || group.lodMesh === undefined) continue
-
-      let nextLod = false
-      if (!disableAllLod && group.visibleCount > 0 && !this.lodSelectedGroups.has(group)) {
-        let pxPerMeter: number
-        if (isPerspective) {
-          if (group.lodWorldCenter === undefined || group.lodWorldRadius === undefined) {
-            const localSphere = group.mesh.geometry.boundingSphere
-            if (localSphere !== null) {
-              const worldSphere = localSphere.clone().applyMatrix4(group.mesh.matrixWorld)
-              group.lodWorldCenter = worldSphere.center
-              group.lodWorldRadius = worldSphere.radius
-            } else {
-              group.lodWorldCenter = new Vector3().setFromMatrixPosition(group.mesh.matrixWorld)
-              group.lodWorldRadius = 0
-            }
-          }
-          const dist = Math.max(0.01, this.lodCameraPos.distanceTo(group.lodWorldCenter) - group.lodWorldRadius)
-          pxPerMeter = perspFactor / dist
-        } else {
-          pxPerMeter = orthoPxPerMeter
-        }
-        const projectedPx = group.lodRepresentativeSize * pxPerMeter
-        nextLod = group.lodActive ? projectedPx < LOD_EXIT_PX : projectedPx < LOD_ENTER_PX
-      }
-
-      if (nextLod !== group.lodActive) {
-        group.lodActive = nextLod
-        this.syncStaticChunkVisibility(group)
-        changed = true
-      }
-    }
-
-    this.lodSelectedGroups.clear()
-    return changed
   }
 
   /** Lazily dequantize a Uint16 static chunk to Float32 before mutating vertex elevations for Explode. */
@@ -2111,6 +1953,7 @@ export class ViewerRenderResources {
       newGeometry.setIndex(indexAttr)
       oldGeometry.setIndex(null)
     }
+    newGeometry.setDrawRange(oldGeometry.drawRange.start, oldGeometry.drawRange.count)
     newGeometry.computeBoundingBox()
     newGeometry.computeBoundingSphere()
     group.mesh.geometry = newGeometry
@@ -2123,11 +1966,7 @@ export class ViewerRenderResources {
     group.mesh.matrixWorld.multiplyMatrices(this.group.matrixWorld, group.mesh.matrix)
     group.quantOrigin = undefined
     group.quantScale = undefined
-    group.lodActive = false
-    group.lodWorldCenter = undefined
-    group.lodWorldRadius = undefined
     this.mutableStaticMatrixRevision++
-    if (group.lodMesh !== undefined) group.lodMesh.visible = false
     if (group.ghostMesh !== undefined) {
       group.ghostMesh.geometry = newGeometry
       group.ghostMesh.matrix.copy(group.mesh.matrix)
@@ -2526,8 +2365,6 @@ export class ViewerRenderResources {
         posAttr.needsUpdate = true
         group.mesh.geometry.computeBoundingBox()
         group.mesh.geometry.computeBoundingSphere()
-        group.lodWorldCenter = undefined
-        group.lodWorldRadius = undefined
       }
       return
     }
@@ -2882,15 +2719,11 @@ export class ViewerRenderResources {
     for (const group of this.mutableGroups) {
       if (group.kind === 'static') {
         group.mesh.geometry.dispose()
-        group.lodMesh?.geometry.dispose()
-        group.lodMesh = undefined
         group.ghostMesh = undefined
       } else if (group.kind !== 'fallback') {
         group.mesh.dispose()
       }
     }
-    this.hasStaticLodChunks = false
-    this.lodSelectedGroups.clear()
     this.staticSlotAtlas?.dispose()
     this.staticSlotAtlas = null
     this.staticGhostMaterial?.dispose()
