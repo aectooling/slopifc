@@ -1,6 +1,6 @@
 //! Parser ABI for Python and versioned language-neutral geometry exports.
 //!
-//! Parser exports are private to the Python wheel; geometry exports use ABI v1.
+//! Parser exports are private to the Python wheel; see geometry_abi.zig for geometry.
 //! `slopifc_close` frees the file and all
 //! internal storage; entities and descriptor text are borrowed views that
 //! require the file handle. Returned standalone strings are malloc'd except
@@ -128,7 +128,7 @@ pub export fn slopifc_version() [*:0]const u8 {
 }
 
 pub export fn slopifc_c_abi_version() u32 {
-    return 6;
+    return 7;
 }
 
 /// Copies `data`; caller may free immediately.
@@ -237,9 +237,9 @@ pub export fn slopifc_python_close_owned(holder: ?*?*anyopaque, kind: u32, len: 
         4 => @import("geometry_batch_abi.zig").slopifc_native_geometry_iterator_close(@ptrCast(@alignCast(value))),
         5 => @import("semantic/native.zig").slopifc_semantic_result_close(@ptrCast(@alignCast(value))),
         6 => @import("geometry_batch_abi.zig").slopifc_native_geometry_batch_close(@ptrCast(@alignCast(value))),
-        7 => slopifc_geometry_report_close(@ptrCast(@alignCast(value))),
+        7 => @import("geometry_abi.zig").slopifc_native_geometry_report_close(@ptrCast(@alignCast(value))),
         8 => slopifc_free_string(@ptrCast(value)),
-        9 => slopifc_geometry_close(@ptrCast(@alignCast(value))),
+        9 => @import("geometry_abi.zig").slopifc_geometry_close(@ptrCast(@alignCast(value))),
         10 => @import("analytic/native.zig").slopifc_analytic_context_close(@ptrCast(@alignCast(value))),
         11 => @import("analytic/native.zig").slopifc_analytic_result_close(@ptrCast(@alignCast(value))),
         12 => @import("semantic/table_abi.zig").slopifc_property_table_close(@ptrCast(@alignCast(value))),
@@ -930,6 +930,7 @@ pub export fn slopifc_entity_query_numeric(
 
 comptime {
     _ = slopifc_version;
+    _ = @import("geometry_abi.zig");
     _ = @import("geometry_batch_abi.zig");
     _ = slopifc_open_bytes;
     _ = slopifc_close;
@@ -1010,202 +1011,4 @@ test "c_abi: an oversized schema name keeps the subtype query message" {
         "unsupported IFC schema \"" ++ repeat("X", 63) ++ "...\": subtype queries need a supported schema; query exact types instead",
         std.mem.span(slopifc_last_error()),
     );
-}
-
-// Native geometry owns every output buffer independently of the input file.
-const native_geometry = @import("native_geometry.zig");
-pub const geometry_report = @import("geometry_report.zig");
-pub const curve_quality_abi = @import("curve_quality_abi.zig");
-
-/// Shared adapter implementation. Outputs are cleared even for invalid input.
-/// A non-null report belongs to the caller on success AND geometry failure.
-pub fn prepareGeometryReported(file: ?*IfcFile, flags: u32, mode: u32, capacity: u64, selected: u32, ids: ?[*]const u64, count: u64, cancellation: ?*const std.atomic.Value(u32), out: ?*?*native_geometry.Result, report_out: ?*?*geometry_report.Owned) !void {
-    return prepareGeometryQuality(file, flags, mode, capacity, selected, ids, count, cancellation, null, out, report_out);
-}
-
-pub fn prepareGeometryQuality(file: ?*IfcFile, flags: u32, mode: u32, capacity: u64, selected: u32, ids: ?[*]const u64, count: u64, cancellation: ?*const std.atomic.Value(u32), quality: ?*align(1) const curve_quality_abi.Options, out: ?*?*native_geometry.Result, report_out: ?*?*geometry_report.Owned) !void {
-    if (out) |o| o.* = null;
-    if (report_out) |o| o.* = null;
-    const output = out orelse return error.InvalidOptions;
-    const report_output = report_out orelse return error.InvalidOptions;
-    const f = file orelse return error.InvalidOptions;
-    if (mode > 2 or selected > 1 or (selected == 0 and count != 0) or
-        count > std.math.maxInt(usize) / @sizeOf(u64) or (count != 0 and ids == null) or
-        capacity > std.math.maxInt(usize) / @sizeOf(geometry_report.diagnostics.Record) or
-        (mode == 0 and capacity != 0)) return error.InvalidOptions;
-    const requested = try curve_quality_abi.decode(quality);
-    const selection: ?[]const u64 = if (selected == 0) null else if (count == 0) &.{} else ids.?[0..@intCast(count)];
-    const owned = if (mode == 0) null else try geometry_report.Owned.create(abi_allocator, if (mode == 1) .best_effort else .strict, @intCast(capacity));
-    report_output.* = owned;
-    const result = abi_allocator.create(native_geometry.Result) catch |err| {
-        if (owned) |o| o.report.fatal(.out_of_memory);
-        return err;
-    };
-    errdefer abi_allocator.destroy(result);
-    result.* = try native_geometry.buildSelectedReportedQuality(abi_allocator, f, flags, cancellation, selection, if (owned) |o| &o.report else null, requested);
-    output.* = result;
-}
-
-/// Existing geometry status values, with 6 = strict incomplete geometry.
-pub export fn slopifc_geometry_prepare_reported(file: ?*IfcFile, flags: u32, mode: u32, capacity: u64, selected: u32, ids: ?[*]const u64, count: u64, out: ?*?*native_geometry.Result, report_out: ?*?*geometry_report.Owned) u32 {
-    return slopifc_geometry_prepare_quality(file, flags, mode, capacity, selected, ids, count, null, out, report_out);
-}
-
-pub export fn slopifc_geometry_prepare_quality(file: ?*IfcFile, flags: u32, mode: u32, capacity: u64, selected: u32, ids: ?[*]const u64, count: u64, quality: ?*align(1) const curve_quality_abi.Options, out: ?*?*native_geometry.Result, report_out: ?*?*geometry_report.Owned) u32 {
-    prepareGeometryQuality(file, flags, mode, capacity, selected, ids, count, null, quality, out, report_out) catch |err| {
-        setLastError("geometry preparation failed: {s}", .{@errorName(err)});
-        return switch (err) {
-            error.InvalidOptions => 1,
-            error.UnsupportedSchema => 2,
-            error.OutOfMemory => 3,
-            error.GeometryTooLarge => 4,
-            error.IncompleteGeometry => 6,
-            else => 5,
-        };
-    };
-    last_err_len = 0;
-    return 0;
-}
-
-/// Borrowed UTF-8 JSON until report_close. Does not invalidate last_error on success.
-pub export fn slopifc_geometry_report_json(report: ?*geometry_report.Owned, out: ?*?[*]const u8, len: ?*u64) u32 {
-    if (out) |o| o.* = null;
-    if (len) |o| o.* = 0;
-    if (report == null or out == null or len == null) {
-        setLastError("invalid geometry report output", .{});
-        return 1;
-    }
-    const r = report.?;
-    const o = out.?;
-    const n = len.?;
-    const bytes = r.json() catch {
-        setLastError("geometry report allocation failed", .{});
-        return 3;
-    };
-    o.* = bytes.ptr;
-    n.* = bytes.len;
-    return 0;
-}
-
-pub export fn slopifc_geometry_report_close(report: ?*geometry_report.Owned) void {
-    if (report) |r| r.destroy();
-}
-
-pub export fn slopifc_geometry_abi_version() u32 {
-    return 1;
-}
-
-/// Output is cleared on failure. Status: 0 success, 1 invalid input,
-/// 2 unsupported schema, 3 allocation failure, 4 geometry size limit,
-/// 5 other geometry failure (including unsupported or malformed booleans).
-pub export fn slopifc_geometry_prepare(
-    file: ?*IfcFile,
-    flags: u32,
-    out: ?*?*native_geometry.Result,
-) u32 {
-    return prepareGeometry(file, flags, null, out);
-}
-
-/// Python full snapshots only. Restore options even on failed preparation.
-pub export fn slopifc_python_geometry_prepare(file: ?*IfcFile, flags: u32, workers: u32, instance: u32, out: ?*?*native_geometry.Result) u32 {
-    return slopifc_python_geometry_prepare_quality(file, flags, workers, instance, null, out);
-}
-
-pub export fn slopifc_python_geometry_prepare_quality(file: ?*IfcFile, flags: u32, workers: u32, instance: u32, quality: ?*align(1) const curve_quality_abi.Options, out: ?*?*native_geometry.Result) u32 {
-    const prep = @import("geom/prepared_geometry.zig");
-    if (workers == 0 or workers > 32 or instance > 1) {
-        if (out) |o| o.* = null;
-        setLastError("invalid geometry execution options", .{});
-        return 1;
-    }
-    const previous = prep.python_workers;
-    const was_instanced = prep.python_instancing;
-    prep.python_workers = workers;
-    prep.python_instancing = instance != 0;
-    defer prep.python_workers = previous;
-    defer prep.python_instancing = was_instanced;
-    if (quality != null) {
-        // Decode once before starting workers. Each snapshot owns its sampling
-        // policy and caches. Diagnostics are off, so no report is allocated.
-        var report: ?*geometry_report.Owned = null;
-        return slopifc_geometry_prepare_quality(file, flags, 0, 0, 0, null, 0, quality, out, &report);
-    }
-    return prepareGeometry(file, flags, null, out);
-}
-
-/// Input IDs are borrowed only for this call. Zero IDs selects no products.
-pub export fn slopifc_geometry_prepare_selected(file: ?*IfcFile, flags: u32, ids: ?[*]const u64, count: u64, out: ?*?*native_geometry.Result) u32 {
-    if (out) |output| output.* = null;
-    if (count > std.math.maxInt(usize) / @sizeOf(u64) or (count != 0 and ids == null)) {
-        setLastError("invalid selected geometry IDs", .{});
-        return 1;
-    }
-    const selected: []const u64 = if (count == 0) &.{} else ids.?[0..@intCast(count)];
-    return prepareGeometry(file, flags, selected, out);
-}
-
-fn prepareGeometry(file: ?*IfcFile, flags: u32, selected: ?[]const u64, out: ?*?*native_geometry.Result) u32 {
-    const output = out orelse {
-        setLastError("geometry output handle is null", .{});
-        return 1;
-    };
-    output.* = null;
-    const f = file orelse {
-        setLastError("IFC file is closed", .{});
-        return 1;
-    };
-    const result = abi_allocator.create(native_geometry.Result) catch {
-        setLastError("geometry allocation failed", .{});
-        return 3;
-    };
-    result.* = native_geometry.buildSelected(abi_allocator, f, flags, null, selected) catch |err| {
-        abi_allocator.destroy(result);
-        setLastError("geometry preparation failed: {s}", .{@errorName(err)});
-        return switch (err) {
-            error.InvalidOptions => 1,
-            error.UnsupportedSchema => 2,
-            error.OutOfMemory => 3,
-            error.GeometryTooLarge => 4,
-            else => 5,
-        };
-    };
-    output.* = result;
-    last_err_len = 0;
-    return 0;
-}
-
-/// Borrowed until geometry_close, regardless of the source file's lifetime.
-pub export fn slopifc_geometry_descriptor(result: ?*const native_geometry.Result) ?*const native_geometry.RenderDescriptor {
-    const r = result orelse return null;
-    return &r.render;
-}
-
-/// Null is a no-op; non-null handles must be released exactly once.
-pub export fn slopifc_geometry_close(result: ?*native_geometry.Result) void {
-    const r = result orelse return;
-    r.render_storage.deinit(abi_allocator);
-    abi_allocator.destroy(r);
-}
-
-test "native geometry errors clear output and owned buffers survive file close" {
-    var result: ?*native_geometry.Result = null;
-    try std.testing.expectEqual(@as(u32, 1), slopifc_geometry_prepare(null, 0x08, &result));
-    try std.testing.expect(result == null);
-    try std.testing.expect(slopifc_geometry_descriptor(null) == null);
-    slopifc_geometry_close(null);
-    const source = @embedFile("testing/geometry.ifc.txt");
-    const file = slopifc_open_bytes(source.ptr, source.len) orelse return error.OpenFailed;
-    errdefer slopifc_close(file);
-    try std.testing.expectEqual(@as(u32, 1), slopifc_geometry_prepare(file, 0x8000, &result));
-    try std.testing.expect(result == null);
-    try std.testing.expectEqual(@as(u32, 0), slopifc_geometry_prepare(file, 0x188, &result));
-    defer slopifc_geometry_close(result);
-    slopifc_close(file);
-    const descriptor = slopifc_geometry_descriptor(result).?;
-    try std.testing.expectEqual(@as(u32, 1), descriptor.abi_version);
-    try std.testing.expectEqual(@as(u32, 488), descriptor.descriptor_size);
-    try std.testing.expectEqual(@as(u32, 2), descriptor.instance_count);
-    try std.testing.expectEqual(@as(u32, 1), descriptor.geometry_count);
-    const ids: [*]const u64 = @ptrCast(@alignCast(descriptor.entity_express_ids.ptr.?));
-    try std.testing.expectEqualSlices(u64, &.{ 100, 4294967396 }, ids[0..2]);
 }

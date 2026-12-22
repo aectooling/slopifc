@@ -113,6 +113,8 @@ pub const Model = struct {
     /// `render` vertex then index chunk spans, in this ABI's span layout.
     render_chunks: []Span = &.{},
     render_prepared: bool = false,
+    /// Kept for the descriptor this ABI does not expose yet.
+    products: geometry_report.diagnostics.Coverage = .{},
     /// Immutable project unit scale, resolved only if an anchor is requested.
     anchor_unit_scale: ?f64 = null,
     geometry_diagnostics: ?*geometry_report.Owned = null,

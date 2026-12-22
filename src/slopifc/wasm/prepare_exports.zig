@@ -313,7 +313,7 @@ fn buildRender(model: *Model, flags: u32, selected: ?[]const u64, failure: *Geom
     // Diagnostics off prepares as best effort; this summary only names a failure.
     var unreported: geometry_report.diagnostics.Report = .{};
     const report = if (model.geometry_diagnostics) |owned| &owned.report else &unreported;
-    var result = render_impl.buildSelectedReportedQuality(abi_allocator, geom_file, model, flags, null, selected, report, model.curve_quality_options) catch |err| {
+    var result = render_impl.buildSelectedReportedQuality(abi_allocator, geom_file, model, flags, null, selected, report, model.curve_quality_options, .{}) catch |err| {
         failure.* = .{ .product_id = report.failure_product_id, .item_id = report.failure_item_id };
         return switch (err) {
             error.Cancelled => unreachable,
@@ -334,7 +334,8 @@ fn buildRender(model: *Model, flags: u32, selected: ?[]const u64, failure: *Geom
         .index_chunks = Span.ofSlice(Span, chunks[vertex_chunks.len..]),
     };
     inline for (@typeInfo(@TypeOf(result.render)).@"struct".field_names) |name| {
-        if (comptime !std.mem.eql(u8, name, "abi_version") and !std.mem.eql(u8, name, "descriptor_size") and !std.mem.eql(u8, name, "vertex_chunks") and !std.mem.eql(u8, name, "index_chunks")) {
+        // The product counts stay in `model.products`; this ABI has no field for them yet.
+        if (comptime @hasField(@TypeOf(model.render), name) and !std.mem.eql(u8, name, "abi_version") and !std.mem.eql(u8, name, "descriptor_size") and !std.mem.eql(u8, name, "vertex_chunks") and !std.mem.eql(u8, name, "index_chunks")) {
             const value = @field(result.render, name);
             @field(model.render, name) = if (comptime @TypeOf(value) == NativeSpan) wasmSpan(value) else value;
         }

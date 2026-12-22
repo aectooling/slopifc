@@ -3,7 +3,9 @@
 const std = @import("std");
 const absolute = @import("faceted_error.zig");
 const parser = @import("../parser/parser.zig");
+const parser_file = @import("../parser/ifc_file.zig");
 const LimitedAllocator = @import("../limited_allocator.zig").LimitedAllocator;
+const LockedAllocator = @import("../locked_allocator.zig").LockedAllocator;
 const ReusableScratchAllocator = @import("../reusable_scratch_allocator.zig").ReusableScratchAllocator;
 const pure = @import("pure_mesh.zig");
 const planar_boolean = @import("planar_boolean.zig");
@@ -20,10 +22,17 @@ const curve_quality = @import("curve_quality.zig");
 const color_mod = @import("../materials/color.zig");
 const material_mod = @import("../materials/material_table.zig");
 const unresolved_entity_index = std.math.maxInt(u32);
+const builtin = @import("builtin");
+const threaded = !builtin.single_threaded;
+/// Automatic thread count, further limited by the CPU count.
+const auto_workers = 8;
+/// Fewer products per thread than this do not pay for starting it, so models
+/// under twice as many stay on the calling thread. Measured on 63 real files.
+const auto_products_per_thread = 32;
 // Deterministic work guard; compiled out of production evaluation paths.
-pub threadlocal var python_workers: u32 = 1;
-pub threadlocal var python_instancing: bool = false;
 pub threadlocal var test_render_evaluations: usize = 0;
+/// Times a consumer on this thread took back the memory of its threads.
+pub threadlocal var test_reclaims: usize = 0;
 pub const prepare_flag_scope_building: u32 = 0x08;
 pub const prepare_flag_scope_analytical: u32 = 0x10;
 pub const prepare_flag_subtract_openings: u32 = 0x20;
@@ -45,6 +54,16 @@ pub const RenderFrame = struct {
     reference: [3]f64 = .{ 0, 0, 0 },
     origin: [3]f64 = .{ 0, 0, 0 },
     captured: bool = false,
+};
+
+/// How to run a preparation. Neither choice changes the prepared triangles.
+pub const Execution = struct {
+    /// Threads that walk products; 1 uses the calling thread only, and 0
+    /// chooses from the CPU count and the number of products. With more than
+    /// one, the caller's allocator must be thread-safe.
+    workers: u32 = 1,
+    /// Store equal meshes once, however the model expresses them.
+    instancing: bool = false,
 };
 
 /// The prepared model's entity rows, behind one concrete interface so each
@@ -332,6 +351,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             shared_cache_evictions: usize = 0,
             render_data_bytes: usize = 0,
             render_capacity_bytes: usize = 0,
+            products: geom.diagnostics.Coverage = .{},
         };
         pub const BuildError = geom.Error || error{ Parse, InvalidOptions };
         const RenderBuildError = BuildError || error{Cancelled};
@@ -392,123 +412,405 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             }
         };
 
-        // One pending product per worker. Each worker owns its scratch and
-        // limit counters until the ordered consumer releases the product.
-        const Worker = struct {
-            io: std.Io,
-            ready: std.Io.Event = .unset,
-            consumed: std.Io.Event = .unset,
-            stop: std.atomic.Value(bool) = .init(false),
-            thread: ?std.Thread = null,
-            rows: []const usize,
+        // Walks products in row order for one consumer: `take` hands out the
+        // next product and `done` lets go of it. Threads walk ahead of the
+        // consumer in short runs of consecutive products. Each product keeps
+        // its own limits, report, markers and measurements, so its outcome does
+        // not depend on who walked it or when.
+        //
+        // Memory is the exception: threads share it. The consumer therefore
+        // walks a product again whenever its walk was refused memory, and takes
+        // back everything the threads hold if that is refused as well. Only
+        // that last walk decides, so a limit excludes the same products at any
+        // thread count. With no threads the consumer walks every product.
+        const Walker = struct {
+            const run_len = 8;
+            /// Runs per thread that may be walked or waiting at a time.
+            const window = 4;
+            /// Threads are started only if each can expect this much of a cap.
+            /// Tests use small caps, to run into them with small models.
+            const min_scratch_share = (if (builtin.is_test) 1 else 8) * 1024 * 1024;
+
+            const Walked = struct {
+                /// Unset when the product still has to be walked by the consumer.
+                usable: bool = false,
+                mesh: LimitedAllocator = undefined,
+                report: geom.diagnostics.Report = .{},
+                records: []geom.diagnostics.Record = &.{},
+                markers: SourceMarkers = .{},
+                measurements: absolute.Groups,
+                headers: std.ArrayListUnmanaged(geom.ItemMesh) = .empty,
+                result: geom.Error!?[]geom.ItemMesh = null,
+
+                fn discard(self: *Walked) void {
+                    if (self.result catch null) |groups| for (groups) |*group| group.mesh.deinit();
+                    self.result = null;
+                    self.usable = false;
+                }
+
+                /// Return everything a thread allocated for this product.
+                fn forget(self: *Walked) void {
+                    self.discard();
+                    self.headers.clearAndFree(self.measurements.allocator);
+                    self.measurements.values.clearAndFree(self.measurements.allocator);
+                }
+
+                fn refused(self: *const Walked, arena: *const ReusableScratchAllocator) bool {
+                    if (arena.child_refused or self.mesh.child_refused) return true;
+                    _ = self.result catch |err| return err == error.OutOfMemory;
+                    return false;
+                }
+            };
+
+            const Slot = struct { ready: bool = false, items: []Walked };
+
+            /// What the consumer lends to a walk on its own thread.
+            const Lent = struct {
+                arena: *ReusableScratchAllocator,
+                meshes: std.mem.Allocator,
+                /// Batches only: the limit that `meshes` counts against.
+                output: ?*const LimitedAllocator,
+                backing_limit: ?*bool,
+            };
+
+            /// Lives as long as the preparation context.
+            a: std.mem.Allocator,
+            /// Scratch, meshes and lists of the threads.
+            shared: std.mem.Allocator,
             file: *parser.IfcFile,
             prep: *geom.PreparationContext,
             options: geom.ConvertGeomOptions,
-            report: geom.diagnostics.Report = .{ .capture_details = false },
-            markers: SourceMarkers = .{},
-            measurements: absolute.Groups,
-            result: geom.Error!?[]geom.ItemMesh = null,
-
+            mode: geom.diagnostics.Mode,
             extrusions: ?*pure.ExtrudeCache,
             cancellation: ?*const std.atomic.Value(u32),
+            own: Walked,
+            current: *Walked = undefined,
 
-            fn run(self: *Worker) void {
+            runtime: std.Io.Threaded = undefined,
+            threads: []std.Thread = &.{},
+            started: usize = 0,
+            rows: []u32 = &.{},
+            slots: []Slot = &.{},
+            items: []Walked = &.{},
+            records: []geom.diagnostics.Record = &.{},
+            arena_limit: usize,
+            arena_chunk: usize,
+            /// The cap that `shared` counts against, if any.
+            cap: ?*const LimitedAllocator,
+            cursor: usize = 0,
+
+            /// Guards the fields below and every slot's `ready`.
+            mutex: std.Io.Mutex = .init,
+            room: std.Io.Condition = .init,
+            filled: std.Io.Condition = .init,
+            parked: std.Io.Condition = .init,
+            claimed: usize = 0,
+            consumed: usize = 0,
+            /// Threads that may hold scratch.
+            active: usize = 0,
+            hold: bool = false,
+            stop: bool = false,
+            /// Set with `hold` and `stop`: skip the rest of the run.
+            interrupt: std.atomic.Value(bool) = .init(false),
+
+            fn create(shared: std.mem.Allocator, file: *parser.IfcFile, opts: geom.ConvertGeomOptions, report: *const geom.diagnostics.Report, cancellation: ?*const std.atomic.Value(u32), context: BuildContext) error{OutOfMemory}!*Walker {
+                const a = context.preparation.allocator;
+                const self = try a.create(Walker);
+                errdefer a.destroy(self);
+                const per_product: usize = if (report.capture_details or report.record_observer != null) geom.diagnostics.key_count else 0;
+                self.* = .{
+                    .a = a,
+                    .shared = shared,
+                    .file = file,
+                    .prep = context.preparation,
+                    .options = opts,
+                    .mode = report.mode,
+                    .extrusions = pure.extrude_cache,
+                    .cancellation = cancellation,
+                    .own = .{ .measurements = .{ .allocator = a }, .records = try a.alloc(geom.diagnostics.Record, per_product) },
+                    .arena_limit = context.product_scratch.limit_bytes,
+                    .arena_chunk = context.product_scratch.chunk_bytes,
+                    .cap = if (context.stream) |stream| stream.scratch else null,
+                };
+                // Without memory for them, the consumer does the same work alone.
+                self.start(context, per_product) catch self.stopThreads();
+                return self;
+            }
+
+            fn start(self: *Walker, context: BuildContext, per_product: usize) !void {
+                // A live projection resolves records through a binding of the
+                // calling thread, into state that is not shared.
+                if (parser_file.currentLive() != null) return;
+                var wanted: usize = context.execution.workers;
+                if (wanted == 1) return;
+                if (wanted == 0) wanted = @min(std.Thread.getCpuCount() catch 1, auto_workers);
+                if (self.cap) |cap| wanted = @min(wanted, cap.limit_bytes / min_scratch_share);
+                if (wanted < 2) return;
+
+                const a = self.a;
+                var filter = geom_scope.ProductFilter.init(self.file, self.options);
+                var rows: std.ArrayListUnmanaged(u32) = .empty;
+                defer rows.deinit(a);
+                for (0..self.file.instanceCount()) |row| {
+                    if (context.selection) |selected| if (!selected.contains(self.file.ids.items[row])) continue;
+                    if (filter.matchesAt(row)) try rows.append(a, @intCast(row));
+                }
+                if (context.execution.workers == 0) wanted = @min(wanted, rows.items.len / auto_products_per_thread);
+                const count = @min(wanted, std.math.divCeil(usize, rows.items.len, run_len) catch unreachable);
+                if (count < 2) return;
+
+                self.rows = try rows.toOwnedSlice(a);
+                self.threads = try a.alloc(std.Thread, count);
+                self.slots = try a.alloc(Slot, count * window);
+                self.items = try a.alloc(Walked, self.slots.len * run_len);
+                for (self.items) |*item| item.* = .{ .measurements = .{ .allocator = self.shared } };
+                self.records = try a.alloc(geom.diagnostics.Record, self.items.len * per_product);
+                for (self.items, 0..) |*item, i| item.records = self.records[i * per_product ..][0..per_product];
+                for (self.slots, 0..) |*slot, i| slot.* = .{ .items = self.items[i * run_len ..][0..run_len] };
+                if (context.stream) |stream| {
+                    // Leave room for what the walks add, so that threads cannot
+                    // make a context fail that suffices without them.
+                    const free = stream.context.limit_bytes - stream.context.active_bytes;
+                    if (free < stream.context.limit_bytes / 2) return error.OutOfMemory;
+                    const cache = &self.prep.map_meshes;
+                    cache.budget_bytes = @min(cache.budget_bytes, free / 2);
+                }
+                self.runtime = .init(a, .{});
+                self.active = count;
+                for (self.threads) |*thread| {
+                    thread.* = std.Thread.spawn(.{}, run, .{self}) catch break;
+                    self.started += 1;
+                }
+                if (self.started == 0) {
+                    self.runtime.deinit();
+                    return error.OutOfMemory;
+                }
+                const io = self.runtime.io();
+                self.mutex.lockUncancelable(io);
+                defer self.mutex.unlock(io);
+                self.active -= count - self.started;
+            }
+
+            fn cancelled(self: *const Walker) bool {
+                return if (self.cancellation) |token| token.load(.acquire) != 0 else false;
+            }
+
+            fn walk(self: *Walker, item: *Walked, arena: *ReusableScratchAllocator, meshes: std.mem.Allocator, backing_limit: ?*bool, row: usize) void {
+                item.mesh = LimitedAllocator.init(meshes, product_mesh_budget_bytes);
+                item.report = .{ .mode = self.mode, .capture_details = item.records.len != 0, .records = item.records };
+                item.markers.rollback(0);
+                arena.limit_refused = false;
+                arena.child_refused = false;
+                clearProductLimits(arena, &item.mesh, backing_limit);
+                var opts = self.options;
+                opts.diagnostics = &item.report;
+                opts.internal_product_limit_flags = .{ &arena.last_failure_was_limit, &item.mesh.last_failure_was_limit, backing_limit };
+                item.result = geom.walkElementGroupedForRenderMeasured(self.prep, self.file, arena.allocator(), item.mesh.allocator(), self.file.instanceAt(row), opts, &item.markers, &item.measurements) catch |err| limited: {
+                    if (err == error.OutOfMemory and opts.productLimitHit() and item.report.failure != .out_of_memory) {
+                        item.report.fatal(.resource_limit);
+                        break :limited error.GeometryTooLarge;
+                    }
+                    break :limited err;
+                };
+            }
+
+            fn run(self: *Walker) void {
+                const io = self.runtime.io();
                 pure.extrude_cache = self.extrusions;
                 planar_boolean.cancellation = self.cancellation;
-                defer {
-                    pure.extrude_cache = null;
-                    planar_boolean.cancellation = null;
+                var arena = ReusableScratchAllocator.init(self.shared, self.arena_limit, self.arena_chunk);
+                self.mutex.lockUncancelable(io);
+                defer self.mutex.unlock(io);
+                while (true) {
+                    const finished = self.stop or self.claimed * run_len >= self.rows.len;
+                    if (finished or self.hold) {
+                        self.releaseArena(io, &arena);
+                        self.active -= 1;
+                        self.parked.signal(io);
+                        if (finished) return;
+                        while (self.hold and !self.stop) self.room.waitUncancelable(io, &self.mutex);
+                        self.active += 1;
+                    } else if (self.claimed == self.consumed or (self.claimed - self.consumed < self.slots.len and !self.crowded())) {
+                        const index = self.claimed;
+                        const slot = &self.slots[index % self.slots.len];
+                        self.claimed += 1;
+                        self.mutex.unlock(io);
+                        self.walkRun(slot, self.rows[index * run_len ..][0..@min(run_len, self.rows.len - index * run_len)], &arena);
+                        self.mutex.lockUncancelable(io);
+                        slot.ready = true;
+                        self.filled.signal(io);
+                    } else if (self.crowded() and arena.retained_bytes != 0) {
+                        self.releaseArena(io, &arena);
+                    } else self.room.waitUncancelable(io, &self.mutex);
                 }
-                const a = self.prep.allocator;
-                var arena = ReusableScratchAllocator.init(a, product_scratch_budget_bytes, product_scratch_chunk_bytes);
-                defer arena.deinit();
-                defer self.markers.deinit(a);
-                defer self.measurements.values.deinit(a);
-                var limit = LimitedAllocator.init(a, product_mesh_budget_bytes);
-                var opts = self.options;
-                opts.diagnostics = &self.report;
-                opts.internal_product_limit_flags = .{ &arena.last_failure_was_limit, &limit.last_failure_was_limit, null };
-                for (self.rows) |row| {
-                    if (self.stop.load(.acquire)) break;
-                    self.report = .{ .capture_details = false };
-                    self.markers.rollback(0);
-                    clearProductLimits(&arena, &limit, null);
-                    self.result = geom.walkElementGroupedForRenderMeasured(self.prep, self.file, arena.allocator(), limit.allocator(), self.file.instanceAt(row), opts, &self.markers, &self.measurements) catch |err| failed: {
-                        if (err == error.OutOfMemory and opts.productLimitHit() and self.report.failure != .out_of_memory) break :failed error.GeometryTooLarge;
-                        break :failed err;
+            }
+
+            fn releaseArena(self: *Walker, io: std.Io, arena: *ReusableScratchAllocator) void {
+                self.mutex.unlock(io);
+                arena.release();
+                self.mutex.lockUncancelable(io);
+            }
+
+            /// Leave the other half of a cap to the run the consumer waits for.
+            fn crowded(self: *const Walker) bool {
+                const cap = self.cap orelse return false;
+                return @atomicLoad(usize, &cap.active_bytes, .monotonic) > cap.limit_bytes / 2;
+            }
+
+            fn walkRun(self: *Walker, slot: *Slot, rows: []const u32, arena: *ReusableScratchAllocator) void {
+                for (rows, slot.items[0..rows.len]) |row, *item| {
+                    if (self.interrupt.load(.monotonic) or self.cancelled()) {
+                        item.usable = false;
+                        continue;
+                    }
+                    self.walk(item, arena, self.shared, null, row);
+                    item.usable = !item.refused(arena) and !arena.limit_refused;
+                    // The group headers live in this thread's scratch.
+                    if (item.usable) if (item.result catch null) |groups| {
+                        item.headers.clearRetainingCapacity();
+                        if (item.headers.appendSlice(self.shared, groups)) {
+                            item.result = item.headers.items;
+                        } else |_| item.usable = false;
                     };
-                    self.ready.set(self.io);
-                    self.consumed.waitUncancelable(self.io);
-                    self.consumed.reset();
-                    // On early exit the consumer may never take ownership.
-                    if (self.result catch null) |groups| for (groups) |*g| g.mesh.deinit();
+                    if (!item.usable) item.forget();
                     arena.reset();
                 }
             }
 
-            fn take(self: *Worker, markers: *SourceMarkers, measurements: *absolute.Groups, report: *geom.diagnostics.Report, id: u64) RenderBuildError!?[]geom.ItemMesh {
-                self.ready.waitUncancelable(self.io);
-                self.ready.reset();
-                const groups = try self.result;
-                const walked = (WalkCounts{ .products = @splat(0), .exported = 0 }).since(&self.report, id);
-                report.absorb(&self.report, &.{}, id, walked.outcome, walked.exported);
-                for (self.markers.entries.items) |m| try markers.append(self.prep.allocator, m);
-                std.mem.swap(absolute.Groups, measurements, &self.measurements);
-                self.result = null;
+            /// The next product's meshes, which the caller frees before `done`.
+            fn take(self: *Walker, row: usize, lent: Lent, markers: *SourceMarkers, report: *geom.diagnostics.Report, id: u64) RenderBuildError!?[]geom.ItemMesh {
+                self.current = &self.own;
+                if (self.started != 0) {
+                    if (self.hold) {
+                        lent.arena.release();
+                        self.setHold(false);
+                    }
+                    const slot = &self.slots[(self.cursor / run_len) % self.slots.len];
+                    if (self.cursor % run_len == 0) {
+                        const io = self.runtime.io();
+                        self.mutex.lockUncancelable(io);
+                        defer self.mutex.unlock(io);
+                        while (!slot.ready) self.filled.waitUncancelable(io, &self.mutex);
+                    }
+                    std.debug.assert(self.rows[self.cursor] == row);
+                    const item = &slot.items[self.cursor % run_len];
+                    // Walked here, the meshes would have counted as output.
+                    if (item.usable) if (lent.output) |output| if (item.mesh.high_water_bytes > output.limit_bytes -| output.active_bytes) item.forget();
+                    if (item.usable) self.current = item;
+                }
+                if (self.cancelled()) return error.Cancelled;
+                if (self.current == &self.own) self.walkHere(row, lent);
+
+                const item = self.current;
+                errdefer item.discard();
+                const walked = (WalkCounts{ .products = @splat(0), .exported = 0 }).since(&item.report, id);
+                report.absorb(&item.report, item.report.details(), id, walked.outcome, walked.exported);
+                const groups = try item.result;
+                for (item.markers.entries.items) |marker| try markers.append(self.a, marker);
+                item.result = null;
+                item.usable = false;
                 return groups;
+            }
+
+            fn walkHere(self: *Walker, row: usize, lent: Lent) void {
+                const reused = lent.arena.retained_bytes != 0;
+                // The flag of a cap shared with running threads is not ours.
+                self.walk(&self.own, lent.arena, lent.meshes, if (self.started == 0) lent.backing_limit else null, row);
+                if (self.cancelled()) return;
+                // Earlier products' chunks can fragment the arena.
+                if (!self.own.refused(lent.arena) and !(lent.arena.limit_refused and reused)) return;
+                self.own.discard();
+                self.reclaim();
+                lent.arena.release();
+                self.walk(&self.own, lent.arena, lent.meshes, lent.backing_limit, row);
+            }
+
+            /// Take back all memory the threads hold. They continue, after the
+            /// runs claimed so far, with the next `take`; the consumer walks
+            /// what was dropped, so no product is walked ahead twice.
+            fn reclaim(self: *Walker) void {
+                if (self.started == 0 or self.hold) return;
+                if (builtin.is_test) test_reclaims += 1;
+                self.setHold(true);
+                const io = self.runtime.io();
+                self.mutex.lockUncancelable(io);
+                while (self.active != 0) self.parked.waitUncancelable(io, &self.mutex);
+                self.mutex.unlock(io);
+                for (self.items) |*item| item.forget();
+            }
+
+            fn setHold(self: *Walker, hold: bool) void {
+                const io = self.runtime.io();
+                self.mutex.lockUncancelable(io);
+                self.hold = hold;
+                self.interrupt.store(hold, .monotonic);
+                self.mutex.unlock(io);
+                self.room.broadcast(io);
+            }
+
+            fn done(self: *Walker) void {
+                if (self.started == 0) return;
+                self.cursor += 1;
+                if (self.cursor % run_len != 0) return;
+                const io = self.runtime.io();
+                self.mutex.lockUncancelable(io);
+                self.slots[self.consumed % self.slots.len].ready = false;
+                self.consumed += 1;
+                self.mutex.unlock(io);
+                self.room.broadcast(io);
+            }
+
+            fn stopThreads(self: *Walker) void {
+                if (self.started != 0) {
+                    const io = self.runtime.io();
+                    self.mutex.lockUncancelable(io);
+                    self.stop = true;
+                    self.interrupt.store(true, .monotonic);
+                    self.mutex.unlock(io);
+                    self.room.broadcast(io);
+                    for (self.threads[0..self.started]) |thread| thread.join();
+                    self.runtime.deinit();
+                }
+                self.started = 0;
+                for (self.items) |*item| {
+                    item.forget();
+                    item.markers.deinit(self.a);
+                }
+                self.a.free(self.records);
+                self.a.free(self.items);
+                self.a.free(self.slots);
+                self.a.free(self.threads);
+                self.a.free(self.rows);
+                self.records = &.{};
+                self.items = &.{};
+                self.slots = &.{};
+                self.threads = &.{};
+                self.rows = &.{};
+            }
+
+            fn destroy(self: *Walker) void {
+                self.stopThreads();
+                self.own.forget();
+                self.own.markers.deinit(self.a);
+                self.a.free(self.own.records);
+                self.a.destroy(self);
             }
         };
 
-        const Workers = struct {
-            runtime: std.Io.Threaded,
-            slots: []Worker,
-            rows: []usize,
-            cursor: usize = 0,
+        /// State of the walk that a batch iterator keeps between its batches,
+        /// so threads can walk ahead of the batch being filled.
+        pub const Stream = struct {
+            walker: ?*Walker = null,
+            /// Thread-safe, and counted against `scratch`.
+            shared: std.mem.Allocator,
+            scratch: *const LimitedAllocator,
+            /// The cap on the preparation context's allocator.
+            context: *const LimitedAllocator,
 
-            fn start(a: std.mem.Allocator, file: *parser.IfcFile, prep: *geom.PreparationContext, opts: geom.ConvertGeomOptions, count: usize) !?*Workers {
-                var filter = geom_scope.ProductFilter.init(file, opts);
-                var list: std.ArrayListUnmanaged(usize) = .empty;
-                defer list.deinit(a);
-                for (0..file.instanceCount()) |row| if (filter.matchesAt(row)) {
-                    try list.append(a, row);
-                };
-                if (list.items.len < count) return null;
-                const self = try a.create(Workers);
-                errdefer a.destroy(self);
-                const slots = try a.alloc(Worker, count);
-                errdefer a.free(slots);
-                const rows = try a.alloc(usize, list.items.len);
-                self.* = .{ .runtime = .init(a, .{}), .slots = slots, .rows = rows };
-                var offset: usize = 0;
-                for (slots, 0..) |*w, i| {
-                    const first = offset;
-                    var j = i;
-                    while (j < list.items.len) : (j += count) {
-                        rows[offset] = list.items[j];
-                        offset += 1;
-                    }
-                    w.* = .{ .extrusions = pure.extrude_cache, .cancellation = planar_boolean.cancellation, .rows = rows[first..offset], .file = file, .prep = prep, .options = opts, .io = self.runtime.io(), .measurements = .{ .allocator = a } };
-                }
-                for (slots) |*w| w.thread = std.Thread.spawn(.{}, Worker.run, .{w}) catch {
-                    self.close(a);
-                    return null;
-                };
-                return self;
-            }
-            fn next(self: *Workers) *Worker {
-                defer self.cursor += 1;
-                return &self.slots[self.cursor % self.slots.len];
-            }
-            fn close(self: *Workers, a: std.mem.Allocator) void {
-                for (self.slots) |*w| {
-                    w.stop.store(true, .release);
-                    w.consumed.set(w.io);
-                }
-                for (self.slots) |*w| if (w.thread) |thread| thread.join();
-                self.runtime.deinit();
-                a.free(self.rows);
-                a.free(self.slots);
-                a.destroy(self);
+            /// Must run before the preparation context or the caps go away.
+            pub fn close(self: *Stream) void {
+                if (self.walker) |walker| walker.destroy();
+                self.walker = null;
             }
         };
 
@@ -600,7 +902,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
         /// Drop uploads that no retained instance references, then free chunks
         /// left empty. Each list reserves in geometry order within its last
         /// chunk, so a retained range only moves toward its chunk's start.
-        fn compactGeometry(allocator: std.mem.Allocator, instances: []TempInstance, vertex_stride: u32, vertex_data: *ChunkedRenderList(f32), indices: *ChunkedRenderList(u32), columns: GeometryColumns) error{OutOfMemory}!void {
+        fn compactGeometry(allocator: std.mem.Allocator, instances: []TempInstance, vertex_stride: u32, vertex_data: *ChunkedRenderList(f32), indices: *ChunkedRenderList(u32), columns: GeometryColumns, instancing: bool) error{OutOfMemory}!void {
             const unused = std.math.maxInt(u32);
             const geometry_count = columns.vertex_offsets.items.len;
             const remap = try allocator.alloc(u32, geometry_count);
@@ -631,7 +933,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 const value_count = @as(usize, columns.vertex_counts.items[g]) * vertex_stride;
                 // Only alias fully validated uploads. Keep each source item
                 // row so per-instance provenance survives compaction.
-                if (python_instancing) {
+                if (instancing) {
                     const bytes = std.mem.sliceAsBytes(vertex_chunk[@as(usize, old_vertex) * vertex_stride ..][0..value_count]);
                     const n = columns.index_counts.items[g];
                     const entry = try masters.getOrPut(allocator, std.hash.Wyhash.hash(n, bytes));
@@ -925,7 +1227,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
         }
 
         fn acceptableRender(vertices: []const f32, corners: []const u32, stride: usize, offset: u32, count: usize, precision: RenderPrecision, upload_error: absolute.Bound, nominal: mapping.Mat4, serialized: []const f32, scale: f64, reference: [3]f64, origin_offset: [3]f64, closed: bool, uploaded_bounds: [6]f32) bool {
-            if (@import("builtin").is_test) test_render_evaluations += 1;
+            if (builtin.is_test) test_render_evaluations += 1;
             const residual = if (precision.error_bound == .source) precision.error_bound.source else upload_error;
             return @import("render_tolerance.zig").acceptableWithBounds(vertices, corners, stride, offset, count, nominal, serialized, scale, reference, origin_offset, residual, closed, uploaded_bounds);
         }
@@ -1010,16 +1312,16 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             return total;
         }
 
-        pub fn buildSelectedReportedQuality(abi_allocator: std.mem.Allocator, geom_file: *parser.IfcFile, model: anytype, flags: u32, cancellation: ?*const std.atomic.Value(u32), express_ids: ?[]const u64, report: ?*geom.diagnostics.Report, quality: ?curve_quality.Options) RenderBuildError!Result {
-            return buildSelectedWithFrame(abi_allocator, geom_file, model, flags, cancellation, express_ids, report, quality, false);
+        pub fn buildSelectedReportedQuality(abi_allocator: std.mem.Allocator, geom_file: *parser.IfcFile, model: anytype, flags: u32, cancellation: ?*const std.atomic.Value(u32), express_ids: ?[]const u64, report: ?*geom.diagnostics.Report, quality: ?curve_quality.Options, execution: Execution) RenderBuildError!Result {
+            return buildSelectedWithFrame(abi_allocator, geom_file, model, flags, cancellation, express_ids, report, quality, execution, false);
         }
 
         /// GLB chooses its frame automatically; explicit prepare APIs do not.
-        pub fn buildSelectedForGlb(abi_allocator: std.mem.Allocator, geom_file: *parser.IfcFile, model: anytype, flags: u32, cancellation: ?*const std.atomic.Value(u32), express_ids: ?[]const u64, report: ?*geom.diagnostics.Report, quality: ?curve_quality.Options) RenderBuildError!Result {
-            return buildSelectedWithFrame(abi_allocator, geom_file, model, flags, cancellation, express_ids, report, quality, true);
+        pub fn buildSelectedForGlb(abi_allocator: std.mem.Allocator, geom_file: *parser.IfcFile, model: anytype, flags: u32, cancellation: ?*const std.atomic.Value(u32), express_ids: ?[]const u64, report: ?*geom.diagnostics.Report, quality: ?curve_quality.Options, execution: Execution) RenderBuildError!Result {
+            return buildSelectedWithFrame(abi_allocator, geom_file, model, flags, cancellation, express_ids, report, quality, execution, true);
         }
 
-        fn buildSelectedWithFrame(abi_allocator: std.mem.Allocator, geom_file: *parser.IfcFile, model: anytype, flags: u32, cancellation: ?*const std.atomic.Value(u32), express_ids: ?[]const u64, report: ?*geom.diagnostics.Report, quality: ?curve_quality.Options, auto_glb_frame: bool) RenderBuildError!Result {
+        fn buildSelectedWithFrame(abi_allocator: std.mem.Allocator, geom_file: *parser.IfcFile, model: anytype, flags: u32, cancellation: ?*const std.atomic.Value(u32), express_ids: ?[]const u64, report: ?*geom.diagnostics.Report, quality: ?curve_quality.Options, execution: Execution, auto_glb_frame: bool) RenderBuildError!Result {
             if (cancellation) |token| if (token.load(.acquire) != 0) return error.Cancelled;
             var selected: std.AutoHashMapUnmanaged(u64, void) = .empty;
             defer selected.deinit(abi_allocator);
@@ -1057,6 +1359,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 .colors = &colors,
                 .selection = if (express_ids == null) null else &selected,
                 .auto_glb_frame = auto_glb_frame,
+                .execution = execution,
             }, null);
         }
 
@@ -1146,6 +1449,9 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             scratch_backing_limit: ?*bool = null,
             /// Live scoped preparations only (M6 B1): fixed and captured frame.
             frame: ?*RenderFrame = null,
+            execution: Execution = .{},
+            /// Batches of one iterator only.
+            stream: ?*Stream = null,
         };
 
         pub const BatchControl = struct {
@@ -1249,12 +1555,12 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                     const vertex_count = data.geometry_vertex_counts.items[g];
                     const index_chunk = data.indices.chunks.items[data.geometry_index_chunk_indices.items[g]];
                     const index_start = data.geometry_index_offsets.items[g];
-                    clearProductLimits(data.product_scratch, data.product_mesh_limit, data.context.scratch_backing_limit);
+                    clearProductLimits(data.product_scratch, data.product_mesh_limit, data.backing_limit);
                     if (!(final_source.verifyReported(data.scratch, data.geom_file, obligation, vertex_chunk[vertex_start..][0 .. @as(usize, vertex_count) * data.vertex_stride], index_chunk[index_start..][0..data.geometry_index_counts.items[g]], data.vertex_stride, data.geometry_vertex_offsets.items[g], vertex_count, serialized, data.origin, data.unit_scale, data.preparation.curve_quality, data.cancellation, failure_detail, instance.matrix, !data.exclude_failed_products) catch |err| {
                         if (data.cancellation) |token| if (token.load(.acquire) != 0) break :instance_check error.Cancelled;
                         const limited = err == error.OutOfMemory and (data.product_scratch.last_failure_was_limit or
-                            if (data.context.scratch_backing_limit) |flag| flag.* else false);
-                        clearProductLimits(data.product_scratch, data.product_mesh_limit, data.context.scratch_backing_limit);
+                            if (data.backing_limit) |flag| flag.* else false);
+                        clearProductLimits(data.product_scratch, data.product_mesh_limit, data.backing_limit);
                         break :instance_check if (limited) error.GeometryTooLarge else err;
                     })) break :instance_check error.IncompleteGeometry;
                     if (data.cancellation) |token| if (token.load(.acquire) != 0) break :instance_check error.Cancelled;
@@ -1455,7 +1761,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
 
         const Proof = union(enum) { pending, ordered, passed, loss: Loss };
 
-        fn parallelFinal(data: anytype, instances: []const TempInstance, markers: *const SourceMarkers, count: usize) ?[]Proof {
+        fn parallelFinal(data: anytype, instances: []const TempInstance, markers: *const SourceMarkers, count: usize, batched: bool) ?[]Proof {
             if (instances.len < 64) return null;
             const proofs = data.abi_allocator.alloc(Proof, instances.len) catch return null;
             @memset(proofs, .pending);
@@ -1500,7 +1806,11 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                     }
                 }
             };
-            var task = Task{ .input = data, .items = instances, .results = proofs };
+            // A batch's allocator counts its bytes without synchronization.
+            var output = LockedAllocator{ .child = data.abi_allocator };
+            var input = data.*;
+            if (batched) input.abi_allocator = output.allocator();
+            var task = Task{ .input = &input, .items = instances, .results = proofs };
             var threads: [31]std.Thread = undefined;
             var started: usize = 0;
             while (started < @min(count - 1, threads.len)) : (started += 1)
@@ -1518,9 +1828,14 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             const report: ?*geom.diagnostics.Report = caller_report orelse &internal_report;
             const exclude_failed_products = report.?.mode == .best_effort;
             var result: Result = .{};
+            const products_before = geom.diagnostics.Coverage.of(&report.?.counts);
             const preparation = context.preparation;
-            preparation.cancellation = cancellation;
-            defer preparation.cancellation = null;
+            // Threads of a stream read the context between its batches as well.
+            const streaming = if (context.stream) |stream| stream.walker != null else false;
+            if (!streaming) preparation.cancellation = cancellation;
+            defer if (context.stream == null) {
+                preparation.cancellation = null;
+            };
             var source_markers: SourceMarkers = .{};
             defer source_markers.deinit(preparation.allocator);
             var measured_groups: absolute.Groups = .{ .allocator = abi_allocator };
@@ -1590,10 +1905,14 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 .internal_render_include_normals = include_normals,
                 .internal_product_limit_flags = .{ &product_scratch.last_failure_was_limit, &product_mesh_limit.last_failure_was_limit, context.scratch_backing_limit },
             };
-            try enableCacheForRepeatedProducts(geom_file, preparation, opts, context.selection, cancellation);
             const prev_borrow_masters = preparation.map_meshes.borrow_identity_masters;
-            preparation.map_meshes.borrow_identity_masters = true;
-            defer preparation.map_meshes.borrow_identity_masters = prev_borrow_masters;
+            if (!streaming) {
+                try enableCacheForRepeatedProducts(geom_file, preparation, opts, context.selection, cancellation);
+                preparation.map_meshes.borrow_identity_masters = true;
+            }
+            defer if (context.stream == null) {
+                preparation.map_meshes.borrow_identity_masters = prev_borrow_masters;
+            };
             var world_bounds = [6]f64{
                 std.math.inf(f64),
                 std.math.inf(f64),
@@ -1630,7 +1949,9 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             defer product_shared_inserts.deinit(abi_allocator);
 
             const previous_cache = pure.extrude_cache;
-            const cache = if (python_instancing) abi_allocator.create(pure.ExtrudeCache) catch null else null;
+            // WASM has no caller for it, and must not carry the code.
+            const instancing = threaded and context.execution.instancing;
+            const cache = if (instancing and batch == null) abi_allocator.create(pure.ExtrudeCache) catch null else null;
             if (cache) |c| c.* = .{ .allocator = abi_allocator };
             pure.extrude_cache = cache;
             const previous_cancellation = planar_boolean.cancellation;
@@ -1643,18 +1964,25 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                     abi_allocator.destroy(c);
                 }
             }
-            const workers = if (!@import("builtin").single_threaded and python_workers > 1 and caller_report == null and batch == null and context.selection == null)
-                try Workers.start(abi_allocator, geom_file, preparation, opts, python_workers)
-            else
-                null;
-            defer if (!@import("builtin").single_threaded) {
-                if (workers) |pool| pool.close(abi_allocator);
+            const walker = if (threaded) if (streaming) context.stream.?.walker.? else created: {
+                const made = try Walker.create(if (context.stream) |stream| stream.shared else abi_allocator, geom_file, opts, report.?, cancellation, context);
+                if (context.stream) |stream| stream.walker = made;
+                break :created made;
+            } else {};
+            defer if (threaded) {
+                if (context.stream == null) walker.destroy();
             };
+            // Running threads count against the same cap, so its flag says
+            // nothing about this thread's failures.
+            const backing_limit = if (threaded and walker.started != 0) null else context.scratch_backing_limit;
             var product_filter = geom_scope.ProductFilter.init(geom_file, opts);
             for ((if (batch) |b| b.next_row else 0)..geom_file.instanceCount()) |entity_index| {
                 if (cancellation) |token| if (token.load(.acquire) != 0) return error.Cancelled;
                 if (batch) |b| {
-                    if (temp_instances.items.len != 0 and b.output.active_bytes >= b.target_bytes) break;
+                    // The walk's measurements are scratch, and are held
+                    // elsewhere when another thread walked.
+                    const walked_bytes = measured_groups.values.capacity * @sizeOf(absolute.Measurement);
+                    if (temp_instances.items.len != 0 and b.output.active_bytes - walked_bytes >= b.target_bytes) break;
                     b.next_row = entity_index + 1;
                 }
                 if (context.selection) |selected| if (!selected.contains(geom_file.ids.items[entity_index])) continue;
@@ -1664,13 +1992,15 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 const walked_before = WalkCounts.of(report.?);
                 // A limit hit by an earlier product must not classify this
                 // product's allocation failure as product-local.
-                clearProductLimits(product_scratch, &product_mesh_limit, context.scratch_backing_limit);
-                const worker = if (!@import("builtin").single_threaded) if (workers) |pool| pool.next() else null else null;
-                defer if (!@import("builtin").single_threaded) {
-                    if (worker) |w| w.consumed.set(w.io);
-                };
-                const walked_groups = if (!@import("builtin").single_threaded and worker != null)
-                    worker.?.take(&source_markers, &measured_groups, report.?, product.id)
+                clearProductLimits(product_scratch, &product_mesh_limit, backing_limit);
+                defer if (threaded) walker.done();
+                const walked_groups = if (threaded)
+                    walker.take(entity_index, .{
+                        .arena = product_scratch,
+                        .meshes = abi_allocator,
+                        .output = if (batch) |b| b.output else null,
+                        .backing_limit = context.scratch_backing_limit,
+                    }, &source_markers, report.?, product.id)
                 else
                     geom.walkElementGroupedForRenderMeasured(
                         preparation,
@@ -1693,16 +2023,17 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                     if (cancellation) |token| if (token.load(.acquire) != 0) return sourceFailure(report, error.Cancelled);
                 }
                 const groups = (try walked_groups) orelse {
-                    clearProductLimits(product_scratch, &product_mesh_limit, context.scratch_backing_limit);
+                    clearProductLimits(product_scratch, &product_mesh_limit, backing_limit);
                     if (source_markers.committed != marker_start) return sourceFailure(report, error.IncompleteGeometry);
                     product_scratch.reset();
                     continue;
                 };
                 // A limit the walk already turned into an exclusion must not
                 // classify a later allocation failure, such as output packing.
-                clearProductLimits(product_scratch, &product_mesh_limit, context.scratch_backing_limit);
+                clearProductLimits(product_scratch, &product_mesh_limit, backing_limit);
 
                 const walked = walked_before.since(report.?, product.id);
+                const measurements = if (threaded) walker.current.measurements.values.items else measured_groups.values.items;
                 // Copy the small group headers out of product scratch, then invalidate
                 // the faceted pools before reserving the final render chunks. Retaining
                 // reusable chunks avoids repeatedly returning arena nodes through the
@@ -1736,7 +2067,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 var failing_location: geom.diagnostics.Location = .{};
                 errdefer if (report) |observed| observed.attribute(product.id, failing_location.item_id);
                 var group_marker = marker_start;
-                const uploaded: RenderBuildError!void = if (measured_groups.values.items.len != groups.len) error.IncompleteGeometry else upload: for (render_groups, 0..) |*group, group_ordinal| {
+                const uploaded: RenderBuildError!void = if (measurements.len != groups.len) error.IncompleteGeometry else upload: for (render_groups, 0..) |*group, group_ordinal| {
                     failing_location = group.diagnosticLocation();
                     const marked = group_marker < source_markers.entries.items.len and
                         source_markers.entries.items[group_marker].group_ordinal == group_ordinal;
@@ -1841,7 +2172,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                     const has_host_openings = subtract_openings and
                         preparation.openings.contains(product.id);
                     const reference_map = if (marked and retained_map and group.map_transform.isIdentity() and
-                        rigid and map_rigid and !has_host_openings and measured_groups.values.items[group_ordinal] == .none)
+                        rigid and map_rigid and !has_host_openings and measurements[group_ordinal] == .none)
                     reference: {
                         const marker = source_markers.entries.items[group_marker];
                         if (marker.kind != .mapped_axis_voided) break :reference null;
@@ -1860,7 +2191,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                     const cached_geometry = if (can_share) sharing.get(shared_key) else null;
 
                     const instance_matrix = if (localize_map or retained_map) combined else if (placement_rigid) group.placement_transform else mapping.Mat4.identity();
-                    const measurement = measured_groups.values.items[group_ordinal];
+                    const measurement = measurements[group_ordinal];
                     const measured: ?absolute.Bound = if (measurement == .source) measurement.source else null;
                     const group_item = geom_file.byId(group.item_id);
                     const measured_sweep = measured != null and if (group_item) |item| item.isType("IFCSWEPTDISKSOLID") else false;
@@ -2179,6 +2510,8 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                     try product_world_bounds.append(abi_allocator, .{ .entity_index = model.indexOfExpressId(product.id), .bounds = product_bounds });
                 }
             }
+            // A request during the last walk can have cut it short.
+            if (cancellation) |token| if (token.load(.acquire) != 0) return sourceFailure(report, error.Cancelled);
             std.sort.pdq(TempInstance, temp_instances.items, {}, struct {
                 fn lessThan(_: void, a: TempInstance, b: TempInstance) bool {
                     if (a.geometry_index != b.geometry_index)
@@ -2406,7 +2739,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             }
             var render_losses: LossMap = .empty;
             defer render_losses.deinit(abi_allocator);
-            const validation = .{
+            var validation = .{
                 .abi_allocator = abi_allocator,
                 .geom_file = geom_file,
                 .model = model,
@@ -2417,7 +2750,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 .cancellation = cancellation,
                 .product_scratch = product_scratch,
                 .product_mesh_limit = &product_mesh_limit,
-                .context = &context,
+                .backing_limit = backing_limit,
                 .scratch = scratch,
                 .preparation = preparation,
                 .vertex_data = &vertex_data,
@@ -2440,8 +2773,8 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 .exclude_failed_products = exclude_failed_products,
                 .instance_matrices = instance_matrices,
             };
-            const proofs = if (!@import("builtin").single_threaded and workers != null)
-                parallelFinal(&validation, temp_instances.items, &source_markers, workers.?.slots.len)
+            const proofs = if (threaded and walker.started > 1)
+                parallelFinal(&validation, temp_instances.items, &source_markers, walker.started, batch != null)
             else
                 null;
             defer if (proofs) |results| abi_allocator.free(results);
@@ -2470,7 +2803,19 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                     },
                     .ordered, .pending => {},
                 };
-                if (try checkFinal(&validation, instance, index, marker, &render_losses, &failure_detail)) |failure| {
+                var checked = checked: {
+                    product_scratch.child_refused = false;
+                    break :checked try checkFinal(&validation, instance, index, marker, &render_losses, &failure_detail);
+                };
+                if (threaded and checked != null and product_scratch.child_refused and walker.started != 0) {
+                    // The threads may have held what this witness needed.
+                    walker.reclaim();
+                    product_scratch.release();
+                    validation.backing_limit = context.scratch_backing_limit;
+                    failure_detail = if (instance.deferred_render) .render_precision else .precision_loss;
+                    checked = try checkFinal(&validation, instance, index, marker, &render_losses, &failure_detail);
+                }
+                if (checked) |failure| {
                     const err = failure.reason;
                     if (!exclude_failed_products or (err != error.IncompleteGeometry and err != error.GeometryTooLarge)) return sourceFailure(report, err);
                     try noteExclusion(abi_allocator, &excluded, instance, failureReason(err), if (err == error.IncompleteGeometry) failure_detail else geom.diagnostics.defaultDetail(failureReason(err)));
@@ -2525,7 +2870,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             }
             // Final-stage exclusions can leave materials only they referenced.
             if (compact_geometry) try compactMaterials(abi_allocator, temp_instances.items, &materials);
-            if (compact_geometry or python_instancing) try compactGeometry(abi_allocator, temp_instances.items, vertex_stride, &vertex_data, &indices, .{
+            if (compact_geometry or instancing) try compactGeometry(abi_allocator, temp_instances.items, vertex_stride, &vertex_data, &indices, .{
                 .vertex_chunk_indices = &geometry_vertex_chunk_indices,
                 .index_chunk_indices = &geometry_index_chunk_indices,
                 .vertex_offsets = &geometry_vertex_offsets,
@@ -2534,7 +2879,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 .index_counts = &geometry_index_counts,
                 .bounds = &geometry_bounds,
                 .item_ids = &representation_item_ids,
-            });
+            }, instancing);
             for (temp_instances.items, 0..) |instance, index| {
                 const serialized = instance_matrices.items[16 * index ..][0..16];
                 const entity_gop = render_entity_indices.getOrPut(
@@ -2704,6 +3049,12 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             result.shared_cache_evictions = preparation.map_meshes.evictions;
             result.render_data_bytes = renderStorageBytes(&storage);
             result.render_capacity_bytes = render_budget.retained_bytes;
+            result.products = geom.diagnostics.Coverage.of(&report.?.counts).since(products_before);
+            if (@hasField(RenderDescriptor, "products_with_body")) {
+                result.render.products_with_body = result.products.with_body;
+                result.render.products_emitted = result.products.emitted;
+                result.render.products_left_out = result.products.left_out;
+            }
             return result;
         }
     };

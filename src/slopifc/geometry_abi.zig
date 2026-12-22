@@ -1,0 +1,225 @@
+//! Whole-model geometry ABI, exported by both the .NET and the Python library.
+const std = @import("std");
+const c = @import("c_abi.zig");
+const geometry = @import("native_geometry.zig");
+const reports = @import("geometry_report.zig");
+const quality_abi = @import("curve_quality_abi.zig");
+const File = @import("parser/ifc_file.zig").IfcFile;
+const allocator = std.heap.c_allocator;
+const Mode = reports.diagnostics.Mode;
+
+/// More threads than this gain nothing and only cost memory.
+const max_workers = 32;
+
+/// What to prepare and how, for one snapshot or for a batch iterator.
+pub const Options = extern struct {
+    abi_version: u32 = 1,
+    descriptor_size: u32 = @sizeOf(Options),
+    flags: u32,
+    /// Threads including the calling one; zero chooses from the machine and model.
+    workers: u32 = 0,
+    /// Share identical meshes between representation items. Snapshots only.
+    instancing: u32 = 0,
+    /// 0 off, 1 best effort, 2 strict.
+    mode: u32 = 0,
+    diagnostic_capacity: u64 = 0,
+    /// Zero prepares every product, one exactly `express_ids`, even if empty.
+    selected: u32 = 0,
+    reserved: u32 = 0,
+    express_ids: ?[*]const u64 = null,
+    express_id_count: u64 = 0,
+    curve_quality: ?*align(1) const quality_abi.Options = null,
+};
+
+pub const Decoded = struct {
+    flags: u32,
+    express_ids: ?[]const u64,
+    /// Null when diagnostics are off.
+    mode: ?Mode,
+    diagnostic_capacity: usize,
+    quality: ?@import("geom/curve_quality.zig").Options,
+    execution: @import("geom/prepared_geometry.zig").Execution,
+};
+
+pub fn decode(options: ?*const Options) error{InvalidOptions}!Decoded {
+    const o = options orelse return error.InvalidOptions;
+    if (o.abi_version != 1 or o.descriptor_size != @sizeOf(Options) or o.reserved != 0 or
+        o.workers > max_workers or o.instancing > 1 or o.mode > 2 or o.selected > 1 or
+        (o.selected == 0 and o.express_id_count != 0) or
+        o.express_id_count > std.math.maxInt(usize) / @sizeOf(u64) or
+        (o.express_id_count != 0 and o.express_ids == null) or
+        o.diagnostic_capacity > std.math.maxInt(usize) / @sizeOf(reports.diagnostics.Record) or
+        (o.mode == 0 and o.diagnostic_capacity != 0)) return error.InvalidOptions;
+    return .{
+        .flags = o.flags,
+        .express_ids = if (o.selected == 0) null else if (o.express_id_count == 0) &.{} else o.express_ids.?[0..@intCast(o.express_id_count)],
+        .mode = switch (o.mode) {
+            0 => null,
+            1 => .best_effort,
+            else => .strict,
+        },
+        .diagnostic_capacity = @intCast(o.diagnostic_capacity),
+        .quality = try quality_abi.decode(o.curve_quality),
+        .execution = .{ .workers = o.workers, .instancing = o.instancing != 0 },
+    };
+}
+
+pub fn fail(err: anyerror) u32 {
+    c.setLastError("{s}", .{@errorName(err)});
+    return switch (err) {
+        error.InvalidOptions => 1,
+        error.UnsupportedSchema, error.Parse => 3,
+        error.OutOfMemory => 5,
+        error.Cancelled => 7,
+        error.IncompleteGeometry => 9,
+        else => 8,
+    };
+}
+pub fn success() u32 {
+    c.setLastError("", .{});
+    return 0;
+}
+
+pub export fn slopifc_geometry_abi_version() u32 {
+    return 2;
+}
+
+/// Outputs are cleared even for invalid input. A report that is not null
+/// belongs to the caller on success and on failure.
+pub export fn slopifc_native_geometry_prepare(file: ?*File, options: ?*const Options, cancellation: ?*const std.atomic.Value(u32), out: ?*?*geometry.Result, report_out: ?*?*reports.Owned) u32 {
+    if (out) |o| o.* = null;
+    if (report_out) |o| o.* = null;
+    prepare(file, options, cancellation, out, report_out) catch |err| return fail(err);
+    return success();
+}
+
+fn prepare(file: ?*File, options: ?*const Options, cancellation: ?*const std.atomic.Value(u32), out: ?*?*geometry.Result, report_out: ?*?*reports.Owned) !void {
+    const output = out orelse return error.InvalidOptions;
+    const source = file orelse return error.InvalidOptions;
+    const request = try decode(options);
+    var report: ?*reports.diagnostics.Report = null;
+    if (request.mode) |mode| {
+        const report_output = report_out orelse return error.InvalidOptions;
+        const owned = try reports.Owned.create(allocator, mode, request.diagnostic_capacity);
+        report_output.* = owned;
+        report = &owned.report;
+    }
+    const result = allocator.create(geometry.Result) catch |err| {
+        if (report) |r| r.fatal(.out_of_memory);
+        return err;
+    };
+    errdefer allocator.destroy(result);
+    result.* = try geometry.prepare(allocator, source, request.flags, .{
+        .express_ids = request.express_ids,
+        .report = report,
+        .quality = request.quality,
+        .cancellation = cancellation,
+        .execution = request.execution,
+    });
+    output.* = result;
+}
+
+/// Borrowed until geometry_close, regardless of the source file's lifetime.
+pub export fn slopifc_geometry_descriptor(result: ?*const geometry.Result) ?*const geometry.RenderDescriptor {
+    return if (result) |r| &r.render else null;
+}
+
+/// Null is a no-op; non-null handles must be released exactly once.
+pub export fn slopifc_geometry_close(result: ?*geometry.Result) void {
+    const r = result orelse return;
+    r.render_storage.deinit(allocator);
+    allocator.destroy(r);
+}
+
+/// Borrowed UTF-8 JSON until report_close. Does not clear last_error, which may
+/// still describe the preparation that produced the report.
+pub export fn slopifc_native_geometry_report_json(report: ?*reports.Owned, out: ?*?[*]const u8, len: ?*u64) u32 {
+    if (out) |o| o.* = null;
+    if (len) |n| n.* = 0;
+    const r = report orelse return fail(error.InvalidOptions);
+    const o = out orelse return fail(error.InvalidOptions);
+    const n = len orelse return fail(error.InvalidOptions);
+    const bytes = r.json() catch return fail(error.OutOfMemory);
+    o.* = bytes.ptr;
+    n.* = bytes.len;
+    return 0;
+}
+
+pub export fn slopifc_native_geometry_report_close(report: ?*reports.Owned) void {
+    if (report) |r| r.destroy();
+}
+
+comptime {
+    std.debug.assert(@sizeOf(usize) == 8);
+    std.debug.assert(@sizeOf(Options) == 64);
+    std.debug.assert(@offsetOf(Options, "express_ids") == 40);
+}
+
+test "errors clear both outputs and owned buffers survive file close" {
+    var result: ?*geometry.Result = null;
+    var report: ?*reports.Owned = null;
+    try std.testing.expectEqual(@as(u32, 1), slopifc_native_geometry_prepare(null, &.{ .flags = 0x08 }, null, &result, null));
+    try std.testing.expect(result == null);
+    try std.testing.expect(slopifc_geometry_descriptor(null) == null);
+    slopifc_geometry_close(null);
+    const source = @embedFile("testing/geometry.ifc.txt");
+    const file = c.slopifc_open_bytes(source.ptr, source.len) orelse return error.OpenFailed;
+    errdefer c.slopifc_close(file);
+    for ([_]Options{
+        .{ .flags = 0x8000 },
+        .{ .flags = 0x08, .abi_version = 2 },
+        .{ .flags = 0x08, .descriptor_size = 56 },
+        .{ .flags = 0x08, .reserved = 1 },
+        .{ .flags = 0x08, .workers = max_workers + 1 },
+        .{ .flags = 0x08, .instancing = 2 },
+        .{ .flags = 0x08, .mode = 3 },
+        .{ .flags = 0x08, .diagnostic_capacity = 1 },
+        .{ .flags = 0x08, .express_id_count = 1 },
+        .{ .flags = 0x08, .selected = 1, .express_id_count = 1 },
+    }) |options| {
+        try std.testing.expectEqual(@as(u32, 1), slopifc_native_geometry_prepare(file, &options, null, &result, &report));
+        try std.testing.expect(result == null and report == null);
+    }
+    // A report was asked for without anywhere to put it.
+    try std.testing.expectEqual(@as(u32, 1), slopifc_native_geometry_prepare(file, &.{ .flags = 0x08, .mode = 1 }, null, &result, null));
+
+    try std.testing.expectEqual(@as(u32, 0), slopifc_native_geometry_prepare(file, &.{ .flags = 0x188 }, null, &result, null));
+    defer slopifc_geometry_close(result);
+    c.slopifc_close(file);
+    const descriptor = slopifc_geometry_descriptor(result).?;
+    try std.testing.expectEqual(@as(u32, 2), descriptor.abi_version);
+    try std.testing.expectEqual(@as(u32, 512), descriptor.descriptor_size);
+    try std.testing.expectEqual(@as(u32, 2), descriptor.instance_count);
+    try std.testing.expectEqual(@as(u32, 1), descriptor.geometry_count);
+    try std.testing.expectEqual(@as(u64, 2), descriptor.products_with_body);
+    try std.testing.expectEqual(@as(u64, 2), descriptor.products_emitted);
+    try std.testing.expectEqual(@as(u64, 0), descriptor.products_left_out);
+    const ids: [*]const u64 = @ptrCast(@alignCast(descriptor.entity_express_ids.ptr.?));
+    try std.testing.expectEqualSlices(u64, &.{ 100, 4294967396 }, ids[0..2]);
+}
+
+test "cancellation, selection and strict failure each keep their status" {
+    const source = @embedFile("testing/curve-quality.ifc.txt");
+    const file = c.slopifc_open_bytes(source.ptr, source.len) orelse return error.OpenFailed;
+    defer c.slopifc_close(file);
+    var result: ?*geometry.Result = null;
+    var report: ?*reports.Owned = null;
+    const cancelled: std.atomic.Value(u32) = .init(1);
+    try std.testing.expectEqual(@as(u32, 7), slopifc_native_geometry_prepare(file, &.{ .flags = 8, .mode = 1 }, &cancelled, &result, &report));
+    try std.testing.expect(result == null);
+    try std.testing.expectEqual(reports.diagnostics.Reason.cancelled, report.?.report.failure.?);
+    slopifc_native_geometry_report_close(report);
+
+    try std.testing.expectEqual(@as(u32, 0), slopifc_native_geometry_prepare(file, &.{ .flags = 8, .selected = 1 }, null, &result, null));
+    try std.testing.expectEqual(@as(u32, 0), slopifc_geometry_descriptor(result).?.entity_count);
+    slopifc_geometry_close(result);
+
+    const quality: quality_abi.Options = .{ .chord_error_metres = 0.01, .max_angle_radians = 0.5, .max_segments = 3 };
+    try std.testing.expectEqual(@as(u32, 0), slopifc_native_geometry_prepare(file, &.{ .flags = 8, .curve_quality = &quality }, null, &result, null));
+    const left_out = slopifc_geometry_descriptor(result).?.*;
+    slopifc_geometry_close(result);
+    // Without a report the caller still learns that the product is missing.
+    try std.testing.expectEqual(@as(u64, 1), left_out.products_with_body);
+    try std.testing.expectEqual(@as(u64, 0), left_out.products_emitted);
+    try std.testing.expectEqual(@as(u64, 1), left_out.products_left_out);
+}

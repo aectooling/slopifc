@@ -29,6 +29,12 @@
 - A Python transaction that is begun and then dropped no longer locks the model.
 - Read all property and quantity sets, or chosen attributes of many entities, in one call: `File.psets()` and `File.table()` in Python, `ReadProperties` and `ReadColumns` in .NET, and property and column tables in the C ABI. An occurrence's value wins over its type's in `psets()` and in `Find` on the .NET table. They work on parsed and edited models.
 - Remove the JSON `QuerySemantics` from .NET. Use `ReadProperties`, or `QuerySemanticBatch` for materials and project units.
+- Prepare native geometry in parallel by default, with the same result for any number of workers. This covers whole models, selections, reports, strict mode and batches. Set `GeometryOptions.Workers` in .NET, `workers` in Python or `workers` in the C options to choose the number; 0 (`None` in Python) is automatic and 1 uses no threads.
+- Count the products with a body, those emitted and those left out in every geometry result, with diagnostics off too: `products_with_body`, `products_emitted` and `products_left_out` in C, `Products` in .NET and `products` in Python. CLI conversions print a warning when products are left out.
+- Fix normals of mapped items whose last bit depended on whether the mesh cache had room, and batch boundaries that could depend on it.
+- **Breaking, C:** one `slopifc_native_geometry_prepare` with a `SlopIfcGeometryOptions` struct replaces all other prepare functions, and one `slopifc_native_geometry_iterator_create` takes the same options with separate `SlopIfcGeometryBatchLimits`. The native and geometry ABI versions are 2, the Python library's is 7 and the render descriptor is 512 bytes. The Python library returns the same geometry statuses as the native library.
+- **Breaking, Python:** `workers` defaults to `None` (automatic) instead of 1.
+- **Breaking, .NET:** geometry failures always throw `IfcGeometryException`, a subclass of `IfcException`.
 
 ## 0.2.3
 

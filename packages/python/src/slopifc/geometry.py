@@ -69,6 +69,9 @@ class GeometryReport(TypedDict):
     records: list[GeometryDiagnosticRecord]
 
 
+_MODES = ("off", "best_effort", "strict")
+
+
 def _decode_geometry_report(data: bytes) -> GeometryReport:
     report = json.loads(data)
     if report.get("version") != 2:
@@ -146,7 +149,7 @@ class GeometryOptions:
     def _flags(self) -> int:
         if self.curve_quality is not None and not isinstance(self.curve_quality, CurveQuality):
             raise TypeError("curve_quality must be CurveQuality or None")
-        if self.diagnostics not in ("off", "best_effort", "strict"):
+        if self.diagnostics not in _MODES:
             raise ValueError("diagnostics must be off, best_effort, or strict")
         if isinstance(self.diagnostic_capacity, bool) or not isinstance(self.diagnostic_capacity, Integral):
             raise TypeError("diagnostic_capacity must be an integer")
@@ -232,6 +235,19 @@ class RenderEntityTable:
 
 
 @dataclass(frozen=True)
+class ProductCounts:
+    """Products with a body to build, and how many of them are in the result.
+
+    Counted with diagnostics off too. ``left_out`` is not zero when geometry is
+    missing: prepare again with ``diagnostics="best_effort"`` for the reasons.
+    """
+
+    with_body: int = 0
+    emitted: int = 0
+    left_out: int = 0
+
+
+@dataclass(frozen=True)
 class Mesh:
     """One mesh, with local triangle indices and optional vertex normals."""
 
@@ -262,6 +278,7 @@ class Geometry:
     world_from_model: np.ndarray
     model_bounds: np.ndarray
     report: GeometryReport | None = None
+    products: ProductCounts = ProductCounts()
 
     def mesh(self, index: int) -> Mesh:
         """Return a unique mesh with positions (N,3) and triangles (T,3)."""
@@ -329,7 +346,7 @@ class _Span(ctypes.Structure):
     _fields_ = [("ptr", ctypes.c_void_p), ("len", ctypes.c_uint64)]
 
 
-# This order is part of include/slopifc_geometry.h, native geometry ABI v1.
+# These orders are part of include/slopifc_geometry.h, native geometry ABI v2.
 class _Descriptor(ctypes.Structure):
     _fields_ = [
         ("abi_version", ctypes.c_uint32), ("descriptor_size", ctypes.c_uint32),
@@ -346,58 +363,77 @@ class _Descriptor(ctypes.Structure):
             "material_name_data", "material_name_offsets", "entity_express_ids", "entity_type_ids",
             "model_origin", "world_from_model", "model_bounds", "vertex_chunks", "index_chunks",
             "geometry_vertex_chunk_indices", "geometry_index_chunk_indices")],
+        *[(name, ctypes.c_uint64) for name in (
+            "products_with_body", "products_emitted", "products_left_out")],
     ]
+
+
+class _Options(ctypes.Structure):
+    _fields_ = [
+        *[(name, ctypes.c_uint32) for name in (
+            "abi_version", "descriptor_size", "flags", "workers", "instancing", "mode")],
+        ("diagnostic_capacity", ctypes.c_uint64),
+        ("selected", ctypes.c_uint32), ("reserved", ctypes.c_uint32),
+        ("express_ids", ctypes.POINTER(ctypes.c_uint64)), ("express_id_count", ctypes.c_uint64),
+        ("curve_quality", ctypes.POINTER(_CurveQuality)),
+    ]
+
+
+def _native_options(model: File, options: GeometryOptions, workers: int | None, instancing=False) -> _Options:
+    """Caller holds the model lock; ctypes keeps the arrays the result points at."""
+    flags = options._flags()
+    selected = _selected_ids(model, options)
+    result = _Options(1, ctypes.sizeof(_Options), flags, int(workers or 0), instancing,
+                      _MODES.index(options.diagnostics), options.diagnostic_capacity)
+    if selected is not None:
+        result.selected = 1
+        result.express_ids = (ctypes.c_uint64 * len(selected))(*selected)
+        result.express_id_count = len(selected)
+    if options.curve_quality is not None:
+        result.curve_quality = ctypes.pointer(options.curve_quality._native())
+    return result
+
+
+def _check_workers(workers) -> None:
+    if workers is not None and (isinstance(workers, bool) or not isinstance(workers, Integral)
+                                or not 1 <= workers <= 32):
+        raise ValueError("workers must be None (automatic) or an integer from 1 to 32")
+
+
+def _raise_status(status: int, message: str, report: GeometryReport | None):
+    if status == 5:
+        error = MemoryError(message)
+        error.report = report
+        raise error
+    if status in (1, 3):
+        raise ValueError(message)
+    raise GeometryError(message, status, report)
 
 
 @functools.cache
 def _configure(lib) -> None:
     lib.slopifc_geometry_abi_version.argtypes = []
     lib.slopifc_geometry_abi_version.restype = ctypes.c_uint32
-    if lib.slopifc_geometry_abi_version() != 1:
+    if lib.slopifc_geometry_abi_version() != 2:
         raise ImportError("slopifc native library has an incompatible geometry ABI version")
-    lib.slopifc_geometry_prepare.argtypes = [ctypes.c_void_p, ctypes.c_uint32,
-                                            ctypes.POINTER(ctypes.c_void_p)]
-    lib.slopifc_geometry_prepare.restype = ctypes.c_uint32
-    if hasattr(lib, "slopifc_python_geometry_prepare"):
-        lib.slopifc_python_geometry_prepare.argtypes = [
-            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
-            ctypes.POINTER(ctypes.c_void_p),
-        ]
-        lib.slopifc_python_geometry_prepare.restype = ctypes.c_uint32
-    if hasattr(lib, "slopifc_python_geometry_prepare_quality"):
-        lib.slopifc_python_geometry_prepare_quality.argtypes = [
-            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
-            ctypes.POINTER(_CurveQuality), ctypes.POINTER(ctypes.c_void_p),
-        ]
-        lib.slopifc_python_geometry_prepare_quality.restype = ctypes.c_uint32
-    if hasattr(lib, "slopifc_geometry_prepare_selected"):
-        lib.slopifc_geometry_prepare_selected.argtypes = [
-            ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint64),
-            ctypes.c_uint64, ctypes.POINTER(ctypes.c_void_p),
-        ]
-        lib.slopifc_geometry_prepare_selected.restype = ctypes.c_uint32
-    lib.slopifc_geometry_descriptor.argtypes = [ctypes.c_void_p]
-    lib.slopifc_geometry_descriptor.restype = ctypes.POINTER(_Descriptor)
-    lib.slopifc_geometry_close.argtypes = [ctypes.c_void_p]
-    lib.slopifc_geometry_close.restype = None
-    if hasattr(lib, "slopifc_geometry_prepare_reported"):
-        lib.slopifc_geometry_prepare_reported.argtypes = [
-            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint64,
-            ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint64), ctypes.c_uint64,
-            ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
-        ]
-        lib.slopifc_geometry_prepare_reported.restype = ctypes.c_uint32
-        lib.slopifc_geometry_report_json.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_uint64)]
-        lib.slopifc_geometry_report_json.restype = ctypes.c_uint32
-        lib.slopifc_geometry_report_close.argtypes = [ctypes.c_void_p]
-        lib.slopifc_geometry_report_close.restype = None
-    if hasattr(lib, "slopifc_geometry_prepare_quality"):
-        lib.slopifc_geometry_prepare_quality.argtypes = [
-            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint64,
-            ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint64), ctypes.c_uint64,
-            ctypes.POINTER(_CurveQuality), ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
-        ]
-        lib.slopifc_geometry_prepare_quality.restype = ctypes.c_uint32
+    pointer = ctypes.c_void_p
+    for name, args, result in (
+        ("native_geometry_prepare", [pointer, ctypes.POINTER(_Options), pointer,
+                                     ctypes.POINTER(pointer), ctypes.POINTER(pointer)], ctypes.c_uint32),
+        ("native_geometry_report_json", [pointer, ctypes.POINTER(pointer),
+                                         ctypes.POINTER(ctypes.c_uint64)], ctypes.c_uint32),
+        ("geometry_descriptor", [pointer], ctypes.POINTER(_Descriptor)),
+        ("geometry_close", [pointer], None),
+    ):
+        call = getattr(lib, "slopifc_" + name)
+        call.argtypes, call.restype = args, result
+
+
+def _report_dict(lib, handle) -> GeometryReport:
+    pointer, length = ctypes.c_void_p(), ctypes.c_uint64()
+    if lib.slopifc_native_geometry_report_json(handle, ctypes.byref(pointer), ctypes.byref(length)):
+        raise MemoryError("geometry report allocation failed")
+    return _decode_geometry_report(ctypes.string_at(pointer, length.value))
 
 
 def _selected_ids(model: File, options: GeometryOptions) -> set[int] | None:
@@ -425,8 +461,12 @@ def _selected_ids(model: File, options: GeometryOptions) -> set[int] | None:
 
 
 def prepare_geometry(model: File, options: GeometryOptions | None = None, *, copy: bool = True,
-                     workers: int = 1, implicit_instancing: bool = False) -> Geometry:
-    """Tessellate a model into owned arrays. Requires ``slopifc[numpy]``."""
+                     workers: int | None = None, implicit_instancing: bool = False) -> Geometry:
+    """Tessellate a model into owned arrays. Requires ``slopifc[numpy]``.
+
+    ``workers=None`` chooses the number of native threads from the machine and
+    the model. The arrays do not depend on it.
+    """
     try:
         import numpy as np
     except ImportError as exc:
@@ -439,16 +479,9 @@ def prepare_geometry(model: File, options: GeometryOptions | None = None, *, cop
         raise TypeError("options must be GeometryOptions or None")
     if not isinstance(copy, bool):
         raise TypeError("copy must be bool")
-    flags = options._flags()
-    if isinstance(workers, bool) or not isinstance(workers, Integral) or not 1 <= workers <= 32:
-        raise ValueError("workers must be an integer from 1 to 32")
+    _check_workers(workers)
     if not isinstance(implicit_instancing, bool):
         raise TypeError("implicit_instancing must be bool")
-    optimized = workers > 1 or implicit_instancing
-    if optimized and (options.diagnostics != "off"
-                      or options.express_ids is not None or options.entity_types is not None):
-        raise ValueError("workers and implicit instancing require full snapshots with diagnostics off")
-    quality = None if options.curve_quality is None else options.curve_quality._native()
     snapshot_owner = _NativeOwner(_OWNED_GEOMETRY_SNAPSHOT)
     report_owner = _NativeOwner(_OWNED_GEOMETRY_REPORT)
     handle = snapshot_owner.pointer
@@ -461,50 +494,14 @@ def prepare_geometry(model: File, options: GeometryOptions | None = None, *, cop
             if not model._handle:
                 raise ValueError("IFC file is closed")
             _configure(_lib)
-            selected = _selected_ids(model, options)
-            if optimized and quality is not None:
-                call = getattr(_lib, "slopifc_python_geometry_prepare_quality", None)
-                if call is None:
-                    raise RuntimeError("native library does not support parallel or instanced curve sampling")
-                status = call(model._handle, flags, int(workers), implicit_instancing,
-                              ctypes.byref(quality), ctypes.byref(handle))
-            elif optimized:
-                status = _lib.slopifc_python_geometry_prepare(
-                    model._handle, flags, int(workers), implicit_instancing, ctypes.byref(handle))
-            elif options.diagnostics != "off" or quality is not None:
-                call = getattr(_lib, "slopifc_geometry_prepare_quality" if quality is not None else "slopifc_geometry_prepare_reported", None)
-                if call is None:
-                    raise RuntimeError("native library does not support the requested geometry options")
-                ids = None if selected is None else (ctypes.c_uint64 * len(selected))(*selected)
-                extra = () if quality is None else (ctypes.byref(quality),)
-                status = call(model._handle, flags, ("off", "best_effort", "strict").index(options.diagnostics),
-                              options.diagnostic_capacity, int(selected is not None), ids,
-                              0 if selected is None else len(selected), *extra, ctypes.byref(handle), ctypes.byref(report_handle))
-                message = _last_error() if status else ""
-                if report_handle:
-                    pointer, length = ctypes.c_void_p(), ctypes.c_uint64()
-                    if _lib.slopifc_geometry_report_json(report_handle, ctypes.byref(pointer), ctypes.byref(length)):
-                        raise MemoryError(f"{message + '; ' if message else ''}geometry report allocation failed")
-                    report = _decode_geometry_report(ctypes.string_at(pointer, length.value))
-            elif selected is None:
-                status = _lib.slopifc_geometry_prepare(model._handle, flags, ctypes.byref(handle))
-            else:
-                call = getattr(_lib, "slopifc_geometry_prepare_selected", None)
-                if call is None:
-                    raise RuntimeError("native library does not support geometry selection")
-                ids = (ctypes.c_uint64 * len(selected))(*selected)
-                status = call(model._handle, flags, ids, len(ids), ctypes.byref(handle))
+            native = _native_options(model, options, workers, implicit_instancing)
+            status = _lib.slopifc_native_geometry_prepare(
+                model._handle, ctypes.byref(native), None, ctypes.byref(handle), ctypes.byref(report_handle))
+            message = _last_error() if status else ""
+            if report_handle:
+                report = _report_dict(_lib, report_handle)
             if status:
-                message = message if options.diagnostics != "off" else _last_error()
-                if status == 3:
-                    error = MemoryError(message)
-                    error.report = report
-                    raise error
-                if status in (1, 2):
-                    raise ValueError(message)
-                if options.diagnostics == "off":
-                    raise RuntimeError(message)
-                raise GeometryError(message, status, report)
+                _raise_status(status, message, report)
         retained = None
         if not copy:
             retained = _RetainedOwner(snapshot_owner, model._lock)
@@ -576,7 +573,7 @@ class _NativeArrayBuffer:
 def _copy_geometry(descriptor, report=None, *, owner=None) -> Geometry:
     import numpy as np
 
-    if descriptor.abi_version != 1 or descriptor.descriptor_size != ctypes.sizeof(_Descriptor):
+    if descriptor.abi_version != 2 or descriptor.descriptor_size != ctypes.sizeof(_Descriptor):
         raise RuntimeError("incompatible native geometry descriptor")
     if descriptor.vertex_stride not in (3, 6) or descriptor.reserved0:
         raise RuntimeError("invalid native geometry descriptor")
@@ -637,4 +634,5 @@ def _copy_geometry(descriptor, report=None, *, owner=None) -> Geometry:
         world_from_model=column("world_from_model", "float64", (4, 4)).T,
         model_bounds=column("model_bounds", "float32", (2, 3)),
         report=report,
+        products=ProductCounts(d.products_with_body, d.products_emitted, d.products_left_out),
     )

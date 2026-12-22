@@ -4,21 +4,21 @@ const c = @import("c_abi.zig");
 const batches = @import("geometry_batches.zig");
 const geometry = @import("native_geometry.zig");
 const reports = @import("geometry_report.zig");
+const abi = @import("geometry_abi.zig");
 const quality_abi = @import("curve_quality_abi.zig");
+const fail = abi.fail;
+const success = abi.success;
 const File = @import("parser/ifc_file.zig").IfcFile;
 const allocator = std.heap.c_allocator;
 
-pub const Options = extern struct {
-    abi_version: u32 = 1,
-    descriptor_size: u32 = @sizeOf(Options),
-    mode: u32 = 1,
-    reserved: u32 = 0,
+pub const Limits = extern struct {
+    abi_version: u32 = 2,
+    descriptor_size: u32 = @sizeOf(Limits),
     target_bytes: u64 = 8 * 1024 * 1024,
     output_limit_bytes: u64 = 64 * 1024 * 1024,
     scratch_limit_bytes: u64 = 96 * 1024 * 1024,
     context_limit_bytes: u64 = 160 * 1024 * 1024,
     cache_limit_bytes: u64 = 64 * 1024 * 1024,
-    diagnostic_capacity: u64 = 0,
 };
 pub const Memory = extern struct {
     abi_version: u32 = 1,
@@ -33,62 +33,49 @@ pub const Memory = extern struct {
     consumer_pinned_peak_bytes: u64 = 0,
     control_bytes: u64 = 0,
 };
+/// Running totals over the products walked so far, including any left out after
+/// the last batch, which no batch descriptor can carry.
+pub const Products = extern struct {
+    with_body: u64 = 0,
+    emitted: u64 = 0,
+    left_out: u64 = 0,
+};
 pub const Handle = struct {
     iterator: *batches.Iterator,
     details: []reports.diagnostics.Record,
     cancellation: std.atomic.Value(u32) = .init(0),
 };
 
-fn fail(err: anyerror) u32 {
-    c.setLastError("{s}", .{@errorName(err)});
-    return switch (err) {
-        error.InvalidOptions => 1,
-        error.UnsupportedSchema, error.Parse => 3,
-        error.OutOfMemory => 5,
-        error.Cancelled => 7,
-        error.IncompleteGeometry => 9,
-        else => 8,
-    };
-}
-fn success() u32 {
-    c.setLastError("", .{});
-    return 0;
-}
-
-pub export fn slopifc_native_geometry_iterator_create(file: ?*File, flags: u32, selected: u32, ids: ?[*]const u64, count: u64, options: ?*const Options, out: ?*?*Handle) u32 {
-    return slopifc_native_geometry_iterator_create_quality(file, flags, selected, ids, count, options, null, out);
-}
-
-pub export fn slopifc_native_geometry_iterator_create_quality(file: ?*File, flags: u32, selected: u32, ids: ?[*]const u64, count: u64, options: ?*const Options, quality: ?*align(1) const quality_abi.Options, out: ?*?*Handle) u32 {
+/// Diagnostics off means best effort: an iterator always keeps its counters.
+/// Everything the options point at is copied.
+pub export fn slopifc_native_geometry_iterator_create(file: ?*File, options: ?*const abi.Options, limits: ?*const Limits, out: ?*?*Handle) u32 {
     const output = out orelse return fail(error.InvalidOptions);
     output.* = null;
-    const source = file orelse return fail(error.InvalidOptions);
-    const opts = if (options) |p| p.* else Options{};
-    if (opts.abi_version != 1 or opts.descriptor_size != @sizeOf(Options) or opts.reserved != 0 or
-        (opts.mode != 1 and opts.mode != 2) or selected > 1 or (selected == 0 and count != 0) or
-        count > std.math.maxInt(usize) / @sizeOf(u64) or (count != 0 and ids == null) or
-        opts.diagnostic_capacity > std.math.maxInt(usize) / @sizeOf(reports.diagnostics.Record)) return fail(error.InvalidOptions);
-    const requested = quality_abi.decode(quality) catch |err| return fail(err);
-    const handle = allocator.create(Handle) catch |err| return fail(err);
-    const details = allocator.alloc(reports.diagnostics.Record, @intCast(opts.diagnostic_capacity)) catch |err| {
-        allocator.destroy(handle);
-        return fail(err);
-    };
-    handle.* = .{ .iterator = undefined, .details = details };
-    handle.iterator = batches.Iterator.createWithQuality(allocator, source, flags, if (selected == 0) null else if (count == 0) &.{} else ids.?[0..@intCast(count)], .{
-        .target_bytes = @intCast(opts.target_bytes),
-        .output_limit_bytes = @intCast(opts.output_limit_bytes),
-        .scratch_limit_bytes = @intCast(opts.scratch_limit_bytes),
-        .context_limit_bytes = @intCast(opts.context_limit_bytes),
-        .cache_limit_bytes = @intCast(opts.cache_limit_bytes),
-        .mode = if (opts.mode == 1) .best_effort else .strict,
-    }, &handle.cancellation, details, requested) catch |err| {
-        allocator.free(details);
-        allocator.destroy(handle);
-        return fail(err);
-    };
-    output.* = handle;
+    output.* = create(file, options, limits) catch |err| return fail(err);
     return success();
+}
+
+fn create(file: ?*File, options: ?*const abi.Options, limits: ?*const Limits) !*Handle {
+    const source = file orelse return error.InvalidOptions;
+    const request = try abi.decode(options);
+    const bounds = if (limits) |p| p.* else Limits{};
+    // Batches cannot share meshes: each must be complete on its own.
+    if (bounds.abi_version != 2 or bounds.descriptor_size != @sizeOf(Limits) or request.execution.instancing) return error.InvalidOptions;
+    const handle = try allocator.create(Handle);
+    errdefer allocator.destroy(handle);
+    const details = try allocator.alloc(reports.diagnostics.Record, request.diagnostic_capacity);
+    errdefer allocator.free(details);
+    handle.* = .{ .iterator = undefined, .details = details };
+    handle.iterator = try batches.Iterator.createWithQuality(allocator, source, request.flags, request.express_ids, .{
+        .target_bytes = @intCast(bounds.target_bytes),
+        .output_limit_bytes = @intCast(bounds.output_limit_bytes),
+        .scratch_limit_bytes = @intCast(bounds.scratch_limit_bytes),
+        .context_limit_bytes = @intCast(bounds.context_limit_bytes),
+        .cache_limit_bytes = @intCast(bounds.cache_limit_bytes),
+        .mode = request.mode orelse .best_effort,
+        .workers = request.execution.workers,
+    }, &handle.cancellation, details, request.quality);
+    return handle;
 }
 
 pub export fn slopifc_native_geometry_iterator_next(handle: ?*Handle, out: ?*?*batches.Batch) u32 {
@@ -117,6 +104,14 @@ pub export fn slopifc_native_geometry_iterator_memory(handle: ?*const Handle, ou
     output.control_bytes += @sizeOf(Handle) + self.details.len * @sizeOf(reports.diagnostics.Record);
     return success();
 }
+pub export fn slopifc_native_geometry_iterator_products(handle: ?*const Handle, out: ?*Products) u32 {
+    const output = out orelse return fail(error.InvalidOptions);
+    output.* = .{};
+    const self = handle orelse return fail(error.InvalidOptions);
+    const products = self.iterator.products;
+    output.* = .{ .with_body = products.with_body, .emitted = products.emitted, .left_out = products.left_out };
+    return success();
+}
 /// Owned immutable snapshot. Later pulls cannot invalidate its JSON or records.
 pub export fn slopifc_native_geometry_iterator_report(handle: ?*const Handle, out: ?*?*reports.Owned) u32 {
     const output = out orelse return fail(error.InvalidOptions);
@@ -139,8 +134,7 @@ pub export fn slopifc_native_geometry_batch_close(batch: ?*batches.Batch) void {
 }
 
 comptime {
-    std.debug.assert(@sizeOf(usize) == 8);
-    std.debug.assert(@sizeOf(Options) == 64);
+    std.debug.assert(@sizeOf(Limits) == 48);
     std.debug.assert(@sizeOf(Memory) == 80);
 }
 
@@ -148,8 +142,8 @@ test "batch ABI owns results and report snapshots independently of its borrowed 
     const source = @embedFile("testing/geometry.ifc.txt");
     const file = c.slopifc_open_bytes(source.ptr, source.len).?;
     var stream: ?*Handle = null;
-    const options = Options{ .target_bytes = 1 };
-    try std.testing.expectEqual(@as(u32, 0), slopifc_native_geometry_iterator_create(file, 8 | 64 | 128 | 256, 0, null, 0, &options, &stream));
+    const limits = Limits{ .target_bytes = 1 };
+    try std.testing.expectEqual(@as(u32, 0), slopifc_native_geometry_iterator_create(file, &.{ .flags = 8 | 64 | 128 | 256 }, &limits, &stream));
     var first: ?*batches.Batch = null;
     try std.testing.expectEqual(@as(u32, 0), slopifc_native_geometry_iterator_next(stream, &first));
     defer slopifc_native_geometry_batch_close(first);
@@ -170,7 +164,7 @@ test "batch ABI owns results and report snapshots independently of its borrowed 
     c.slopifc_close(file);
     try std.testing.expectEqual(@as(u32, 1), slopifc_native_geometry_batch_descriptor(first).?.entity_count);
     _ = try report.?.json();
-    try std.testing.expectEqual(@as(u32, 1), slopifc_native_geometry_iterator_create(null, 8, 0, null, 0, null, &stream));
+    try std.testing.expectEqual(@as(u32, 1), slopifc_native_geometry_iterator_create(null, &.{ .flags = 8 }, null, &stream));
     try std.testing.expect(stream == null);
     slopifc_native_geometry_iterator_close(null);
     slopifc_native_geometry_batch_close(null);
@@ -182,7 +176,7 @@ test "batch curve quality is copied once and segment cap failure excludes or rej
     defer c.slopifc_close(file);
     var quality: quality_abi.Options = .{ .chord_error_metres = 0.01, .max_angle_radians = 0.5 };
     var stream: ?*Handle = null;
-    try std.testing.expectEqual(@as(u32, 0), slopifc_native_geometry_iterator_create_quality(file, 8, 0, null, 0, null, &quality, &stream));
+    try std.testing.expectEqual(@as(u32, 0), slopifc_native_geometry_iterator_create(file, &.{ .flags = 8, .curve_quality = &quality }, null, &stream));
     quality.max_segments = 3;
     var batch: ?*batches.Batch = null;
     try std.testing.expectEqual(@as(u32, 0), slopifc_native_geometry_iterator_next(stream, &batch));
@@ -190,15 +184,18 @@ test "batch curve quality is copied once and segment cap failure excludes or rej
     slopifc_native_geometry_batch_close(batch);
     slopifc_native_geometry_iterator_close(stream);
     // Best effort excludes the capped product and reports the limit.
-    try std.testing.expectEqual(@as(u32, 0), slopifc_native_geometry_iterator_create_quality(file, 8, 0, null, 0, null, &quality, &stream));
+    try std.testing.expectEqual(@as(u32, 0), slopifc_native_geometry_iterator_create(file, &.{ .flags = 8, .curve_quality = &quality }, null, &stream));
     try std.testing.expectEqual(@as(u32, 0), slopifc_native_geometry_iterator_next(stream, &batch));
     try std.testing.expect(batch == null);
     try std.testing.expect(stream.?.iterator.report.failure == null);
     try std.testing.expectEqual(@as(u64, 1), stream.?.iterator.report.counts.reasons[@backingInt(reports.diagnostics.Reason.resource_limit)]);
+    // No batch carries this product, so only the running totals can.
+    var products: Products = .{};
+    try std.testing.expectEqual(@as(u32, 0), slopifc_native_geometry_iterator_products(stream, &products));
+    try std.testing.expectEqual(Products{ .with_body = 1, .left_out = 1 }, products);
     slopifc_native_geometry_iterator_close(stream);
     // Strict rejects it terminally.
-    const strict: Options = .{ .mode = 2 };
-    try std.testing.expectEqual(@as(u32, 0), slopifc_native_geometry_iterator_create_quality(file, 8, 0, null, 0, &strict, &quality, &stream));
+    try std.testing.expectEqual(@as(u32, 0), slopifc_native_geometry_iterator_create(file, &.{ .flags = 8, .mode = 2, .curve_quality = &quality }, null, &stream));
     defer slopifc_native_geometry_iterator_close(stream);
     try std.testing.expectEqual(@as(u32, 8), slopifc_native_geometry_iterator_next(stream, &batch));
     try std.testing.expect(batch == null);

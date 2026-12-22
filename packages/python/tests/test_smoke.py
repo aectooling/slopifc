@@ -9,7 +9,7 @@ import re
 import pytest
 import slopifc
 from slopifc import _edit_abi as abi
-from slopifc.geometry import _Descriptor, _Span
+from slopifc.geometry import _Descriptor, _Options, _Span
 
 ROOT = Path(__file__).resolve().parents[3]
 WALL = ROOT / "testdata/wall_with_opening.ifc"
@@ -33,7 +33,7 @@ EDIT_SIZES = {
 def test_ctypes_layouts_and_statuses_match_the_header():
     for name, size in EDIT_SIZES.items():
         assert ctypes.sizeof(getattr(abi, name)) == size, name
-    assert ctypes.sizeof(_Span) == 16 and ctypes.sizeof(_Descriptor) == 488
+    assert ctypes.sizeof(_Span) == 16 and ctypes.sizeof(_Descriptor) == 512 and ctypes.sizeof(_Options) == 64
     block = HEADER.split("enum {\n SLOPIFC_EDIT_OK = 0,")[1].split("};")[0]
     statuses = {int(v): n.lower() for n, v in re.findall(r"SLOPIFC_EDIT_([A-Z_0-9]+) = (\d+)", "SLOPIFC_EDIT_OK = 0," + block)}
     assert {k: ("entity_referenced" if v == "referrers_blocked" else v) for k, v in statuses.items()} == abi.STATUS_NAMES
@@ -352,6 +352,11 @@ END-ISO-10303-21;
             g = f.prepare_geometry(workers=workers)
             assert len(g.instances) == 64
             assert 36 not in g.entities.express_ids[g.instances.entity_indices]
+            assert g.products == slopifc.ProductCounts(with_body=65, emitted=64, left_out=1)
+        with f.iter_geometry(workers=4) as batches:
+            each = [batch.products for batch in batches]
+            assert batches.products == slopifc.ProductCounts(65, 64, 1)
+        assert sum(p.emitted for p in each) == 64
         g = f.prepare_geometry(slopifc.GeometryOptions(diagnostics="best_effort", diagnostic_capacity=10))
         assert any(r["product_id"] == "36" and r["reason"] == "invalid_geometry"
                    for r in g.report["records"])
@@ -370,6 +375,69 @@ END-ISO-10303-21;
                    for r in g.report["records"])
         with pytest.raises(slopifc.GeometryError):
             f.prepare_geometry(slopifc.GeometryOptions(diagnostics="strict"))
+
+
+def _columns(count):
+    data = COLUMN.read_text()
+    data = data[:data.rindex("ENDSEC;")]
+    for i in range(1, count):
+        n = 100 * i
+        data += f"""
+#{n}=IFCCARTESIANPOINT(({i}.,0.,0.));
+#{n+1}=IFCAXIS2PLACEMENT3D(#{n},$,$);
+#{n+2}=IFCLOCALPLACEMENT($,#{n+1});
+#{n+3}=IFCEXTRUDEDAREASOLID(#15,#7,#16,{3+i%7}.);
+#{n+4}=IFCSHAPEREPRESENTATION(#8,'Body','SweptSolid',(#{n+3}));
+#{n+5}=IFCPRODUCTDEFINITIONSHAPE($,$,(#{n+4}));
+#{n+6}=IFCCOLUMN('C{i}',#5,'Column',$,$,#{n+2},#{n+5},$);
+"""
+    return (data + "ENDSEC;\nEND-ISO-10303-21;").encode()
+
+
+@pytest.mark.parametrize("selected", [False, True])
+@pytest.mark.parametrize("diagnostics", ["off", "best_effort", "strict"])
+def test_workers_do_not_change_snapshots_reports_or_batches(selected, diagnostics):
+    np = pytest.importorskip("numpy")
+
+    def same(a, b):
+        assert a.report == b.report and a.products == b.products
+        assert len(a.vertex_chunks) == len(b.vertex_chunks) and len(a.index_chunks) == len(b.index_chunks)
+        for x, y in zip(a.vertex_chunks + a.index_chunks, b.vertex_chunks + b.index_chunks):
+            assert x.tobytes() == y.tobytes()
+        for table in ("geometries", "instances", "batches", "entities"):
+            for name, column in vars(getattr(a, table)).items():
+                np.testing.assert_array_equal(column, getattr(getattr(b, table), name))
+        np.testing.assert_array_equal(a.world_from_model, b.world_from_model)
+
+    with slopifc.open_bytes(_columns(200)) as f:
+        ids = [100 * i + 6 for i in range(1, 200, 2)] if selected else None
+        options = slopifc.GeometryOptions(express_ids=ids, diagnostics=diagnostics,
+                                          diagnostic_capacity=0 if diagnostics == "off" else 8)
+        limits = slopifc.GeometryBatchOptions(target_bytes=16 * 1024)
+        serial = f.prepare_geometry(options, workers=1)
+        assert serial.products == slopifc.ProductCounts(*(100, 100) if selected else (200, 200), 0)
+        with f.iter_geometry(options, batches=limits, workers=1) as batches:
+            pulls = list(batches)
+            totals, report = batches.products, batches.report
+        assert len(pulls) > 2 and totals == serial.products
+        for workers in (None, 2, 8):
+            same(f.prepare_geometry(options, workers=workers), serial)
+            with f.iter_geometry(options, batches=limits, workers=workers) as batches:
+                again = list(batches)
+                assert batches.products == totals and batches.report == report
+            assert len(again) == len(pulls)
+            for a, b in zip(again, pulls):
+                same(a, b)
+
+
+@pytest.mark.parametrize("workers", [0, 33, True, 2.0])
+def test_workers_are_validated(workers):
+    pytest.importorskip("numpy")
+    with slopifc.open(WALL) as model:
+        with pytest.raises(ValueError, match="workers"):
+            model.prepare_geometry(workers=workers)
+        with pytest.raises(ValueError, match="workers"):
+            model.iter_geometry(workers=workers)
 
 
 def test_filled_rectangular_composite_and_bounded_clip():

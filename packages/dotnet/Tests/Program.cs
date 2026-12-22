@@ -16,8 +16,8 @@ var path = Path.Combine(AppContext.BaseDirectory, "fixture.ifc");
 Check(Marshal.SizeOf<NativeText>() == 32 && Marshal.SizeOf<NativeEntity>() == 64 && Marshal.SizeOf<NativeValue>() == 96 &&
     Marshal.OffsetOf<NativeValue>(nameof(NativeValue.Text)).ToInt32() == 48, "parser layouts");
 Check(Marshal.SizeOf<NativeTypeCount>() == 48 && Marshal.OffsetOf<NativeTypeCount>(nameof(NativeTypeCount.Name)).ToInt32() == 32, "type count layout");
-Check(Marshal.SizeOf<RenderDescriptor>() == 488 && Marshal.OffsetOf<RenderDescriptor>(nameof(RenderDescriptor.VertexChunks)).ToInt32() == 424, "geometry layout");
-Check(Marshal.SizeOf<NativeBatchOptions>() == 64 && Marshal.SizeOf<NativeBatchMemory>() == 80, "batch layouts");
+Check(Marshal.SizeOf<RenderDescriptor>() == 512 && Marshal.OffsetOf<RenderDescriptor>(nameof(RenderDescriptor.VertexChunks)).ToInt32() == 424, "geometry layout");
+Check(Marshal.SizeOf<NativeGeometryOptions>() == 64 && Marshal.SizeOf<NativeBatchLimits>() == 48 && Marshal.SizeOf<NativeBatchMemory>() == 80, "batch layouts");
 Check(Marshal.SizeOf<NativeCurveQuality>() == 32 && Marshal.OffsetOf<NativeCurveQuality>(nameof(NativeCurveQuality.ChordErrorMetres)).ToInt32() == 8, "quality layout");
 Check(Marshal.SizeOf<EditOptions>() == 48 && Marshal.SizeOf<EditState>() == 88 && Marshal.SizeOf<EditChange>() == 48, "edit option/state layouts");
 Check(Marshal.SizeOf<EditResultView>() == 232 && Marshal.OffsetOf<EditResultView>(nameof(EditResultView.Bytes)).ToInt32() == 208, "edit result layout");
@@ -39,6 +39,47 @@ using (var model = IfcModel.Open(path))
     using var geometry = model.PrepareGeometry();
     var snapshot = geometry.CopySnapshot();
     Check(snapshot.EntityExpressIds.SequenceEqual(new ulong[] { 20 }) && snapshot.IndexChunks.Sum(chunk => chunk.Length) > 0, "geometry");
+}
+
+// Threads change neither the arrays, the batches nor the reports, and missing products are counted.
+{
+    var text = File.ReadAllText(path);
+    var rows = new StringBuilder(text[..text.LastIndexOf("ENDSEC;", StringComparison.Ordinal)]);
+    for (var i = 1; i <= 200; i++) rows.Append($"#{1000 + i}=IFCWALL('{i:D22}',$,'Copy',$,$,#5,#13,$,$);\n");
+    rows.Append("#900=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(1.,0.,0.),(0.,1.,0.)));\n#901=IFCTRIANGULATEDFACESET(#900,$,.T.,((1,2,3)),$);\n" +
+        "#902=IFCSHAPEREPRESENTATION($,'Body','Tessellation',(#901));\n#903=IFCPRODUCTDEFINITIONSHAPE($,$,(#902));\n" +
+        "#904=IFCWALL('open',$,'Not closed',$,$,#5,#903,$,$);\nENDSEC;\nEND-ISO-10303-21;\n");
+    using var model = IfcModel.Open(Encoding.UTF8.GetBytes(rows.ToString()));
+    static bool Same(GeometrySnapshot a, GeometrySnapshot b) => a.Products == b.Products &&
+        a.VertexChunks.Length == b.VertexChunks.Length && a.IndexChunks.Length == b.IndexChunks.Length &&
+        a.VertexChunks.Zip(b.VertexChunks).All(pair => MemoryMarshal.AsBytes(pair.First.AsSpan()).SequenceEqual(MemoryMarshal.AsBytes(pair.Second.AsSpan()))) &&
+        a.IndexChunks.Zip(b.IndexChunks).All(pair => pair.First.SequenceEqual(pair.Second)) &&
+        a.EntityExpressIds.SequenceEqual(b.EntityExpressIds) && a.InstanceMatrices.SequenceEqual(b.InstanceMatrices) &&
+        a.InstanceGeometryIndices.SequenceEqual(b.InstanceGeometryIndices) && a.InstanceEntityIndices.SequenceEqual(b.InstanceEntityIndices);
+    var ids = Enumerable.Range(1001, 150).Select(id => (ulong)id).Append(904ul).ToArray();
+    foreach (var options in new GeometryOptions[] { new(), new() { ExpressIds = ids }, new() { Diagnostics = GeometryDiagnosticMode.BestEffort, DiagnosticCapacity = 4 } })
+    {
+        var limits = new GeometryBatchOptions { TargetBytes = 16 * 1024 };
+        using var serial = model.PrepareGeometry(options with { Workers = 1 });
+        var expected = serial.CopySnapshot();
+        var walls = options.ExpressIds is null ? 201ul : 150ul;
+        Check(serial.Products == new GeometryProductCounts(walls + 1, walls, 1), $"product counts {serial.Products}");
+        using var pulls = model.PrepareGeometryBatches(options with { Workers = 1 }, limits);
+        var batches = pulls.ToArray();
+        Check(batches.Length > 2 && pulls.GetProductCounts() == serial.Products, "batch product counts");
+        foreach (var workers in new[] { 0u, 2u, 8u })
+        {
+            using var parallel = model.PrepareGeometry(options with { Workers = workers });
+            Check(Same(parallel.CopySnapshot(), expected), $"{workers} workers change a snapshot");
+            Check(parallel.Report?.Counts.GetRawText() == serial.Report?.Counts.GetRawText(), $"{workers} workers change a report");
+            using var again = model.PrepareGeometryBatches(options with { Workers = workers }, limits);
+            var copies = again.ToArray();
+            Check(copies.Length == batches.Length && copies.Zip(batches).All(pair => Same(pair.First, pair.Second)), $"{workers} workers change batches");
+        }
+    }
+    Throws<IfcException>(() => model.PrepareGeometry(new() { Workers = 33 }).Dispose());
+    try { model.PrepareGeometry(new() { Diagnostics = GeometryDiagnosticMode.Strict }).Dispose(); throw new Exception("strict accepted a missing product"); }
+    catch (IfcGeometryException error) { Check(error.NativeStatus == 9 && error.Report is not null, error.Message); }
 }
 
 // Without schema tables, subtype queries report the schema and exact types stay readable.

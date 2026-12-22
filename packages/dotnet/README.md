@@ -109,6 +109,19 @@ IDs/types match nothing, and repeated IDs do not duplicate output. Unselected
 openings, materials and placement parents remain available as dependencies.
 Bounds/rebasing describe selected geometry; final tables retain batch ordering.
 
+Native threads tessellate products, and the result does not depend on their
+number. `GeometryOptions.Workers` is 0 by default, which chooses it from the model
+size and the logical CPUs, at most eight; small models use no threads. Set 1 for no
+threads or up to 32. This applies to selections, reports and batches too.
+
+`IfcPreparedGeometry.Products` and `GeometrySnapshot.Products` count the selected
+products with a body to build (`WithBody`), those present in the result (`Emitted`)
+and those missing from it (`LeftOut`), with `Diagnostics` off too. Request a report
+to see why products were left out. Each batch counts its own products, and
+`IfcGeometryBatches.GetProductCounts()` returns the total.
+
+Geometry failures throw `IfcGeometryException`, which derives from `IfcException`.
+
 Set `GeometryOptions.CurveQuality = new CurveQualityOptions {
 ChordErrorMetres = 0.001 }` for optional physical curve sampling in either
 `PrepareGeometry` or `PrepareGeometryBatches`. `MaxAngleRadians` defaults to 0.1
@@ -374,7 +387,7 @@ specific model.
 
 .NET interop follows Microsoft's [native loading guidance](https://learn.microsoft.com/en-us/dotnet/standard/native-interop/native-library-loading)
 and [SafeHandle guidance](https://learn.microsoft.com/en-us/dotnet/standard/native-interop/best-practices).
-The native contract and status codes are documented in [native ABI v1](../../docs/native-abi.md).
+The native contract and status codes are documented in [native ABI](../../docs/native-abi.md).
 
 `IfcModel.GetGeoreferencing()` returns an owned `JsonElement` with per-operation
 statuses and column-major double matrices. It does not change render coordinates.

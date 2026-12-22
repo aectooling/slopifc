@@ -120,7 +120,7 @@ const GlbConversionWriter = struct {
 
     pub fn write(self: @This(), file: *parser.IfcFile, writer: *std.Io.Writer, options: geom_scope.ConvertGeomOptions) !@import("../serializers/common.zig").ExportStats {
         const glb = @import("../serializers/serializers.zig").glb;
-        var result = try render_impl.buildSelectedForGlb(abi_allocator, file, self.model, glb.prepareFlags(options), null, options.express_ids, options.diagnostics, options.curve_quality);
+        var result = try render_impl.buildSelectedForGlb(abi_allocator, file, self.model, glb.prepareFlags(options), null, options.express_ids, options.diagnostics, options.curve_quality, .{});
         defer result.render_storage.deinit(abi_allocator);
         return glb.writePrepared(file, &result.render_storage, writer, options);
     }

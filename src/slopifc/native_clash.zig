@@ -332,6 +332,7 @@ pub export fn slopifc_native_clash_report_close(report: ?*Report) void {
 
 test "native clash finds overlapping walls, honours sets and clearance" {
     const native = @import("native_abi.zig");
+    const geometry_abi = @import("geometry_abi.zig");
     const src =
         \\ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;
         \\#1=IFCDIRECTION((0.,0.,1.));#2=IFCDIRECTION((1.,0.,0.));#3=IFCCARTESIANPOINT((0.,0.,0.));
@@ -349,8 +350,8 @@ test "native clash finds overlapping walls, honours sets and clearance" {
     try std.testing.expectEqual(@as(u32, 0), native.slopifc_native_open_bytes(src.ptr, src.len, &file));
     defer native.slopifc_native_close(file);
     var prepared: ?*geometry.Result = null;
-    try std.testing.expectEqual(@as(u32, 0), native.slopifc_native_geometry_prepare(file, 0x08 | 0x20 | 0x80, null, &prepared));
-    defer c.slopifc_geometry_close(prepared);
+    try std.testing.expectEqual(@as(u32, 0), geometry_abi.slopifc_native_geometry_prepare(file, &.{ .flags = 0x08 | 0x20 | 0x80 }, null, &prepared, null));
+    defer geometry_abi.slopifc_geometry_close(prepared);
 
     var report: ?*Report = null;
     try std.testing.expectEqual(@as(u32, 0), slopifc_native_clash_detect(file, prepared, null, null, &report));

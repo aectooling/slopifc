@@ -233,65 +233,41 @@ public sealed partial class IfcModel : IIfcReader, IEntityBackend
             options = (options ?? new()).OwnedCopy();
             var selected = SelectGeometry(options, cancellationToken);
             using var scope = new NativeCancellationScope(cancellationToken);
-            var cancellation = scope.Handle;
-            if (options.Diagnostics != GeometryDiagnosticMode.Off || options.CurveQuality is not null)
+            nint geometry = 0, nativeReport = 0;
+            try
             {
-                nint reportedGeometry = 0, nativeReport = 0;
-                try
-                {
-                    var ids = selected?.ToArray();
-                    uint status;
-                    fixed (ulong* input = ids)
-                    {
-                        if (options.CurveQuality is { } requested)
-                        {
-                            var quality = requested.ToNative();
-                            status = Native.PrepareGeometryQuality(handle, options.Flags, (uint)options.Diagnostics,
-                                options.DiagnosticCapacity, selected is null ? 0u : 1u, input,
-                                (ulong)(ids?.Length ?? 0), cancellation, in quality, out reportedGeometry, out nativeReport);
-                        }
-                        else
-                            status = Native.PrepareGeometryReported(handle, options.Flags, (uint)options.Diagnostics,
-                                options.DiagnosticCapacity, selected is null ? 0u : 1u, input,
-                                (ulong)(ids?.Length ?? 0), cancellation, out reportedGeometry, out nativeReport);
-                    }
-                    var message = status == 0 ? "" : System.Runtime.InteropServices.Marshal.PtrToStringUTF8(Native.LastError()) ?? "Geometry preparation failed.";
-                    GeometryDiagnosticReport? report = null;
-                    if (nativeReport != 0)
-                    {
-                        var reportStatus = Native.GeometryReportJson(nativeReport, out var bytes, out var length);
-                        if (reportStatus != 0) throw new IfcGeometryException(message + " Geometry report serialization failed.", reportStatus, null);
-                        report = System.Text.Json.JsonSerializer.Deserialize<GeometryDiagnosticReport>(
-                            Native.Decode(new NativeSpan { Pointer = bytes, Length = length }),
-                            new System.Text.Json.JsonSerializerOptions { PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.SnakeCaseLower });
-                    }
-                    if (status == 7)
-                    {
-                        var error = new OperationCanceledException(message, cancellationToken);
-                        error.Data["GeometryReport"] = report;
-                        throw error;
-                    }
-                    if (status != 0) throw new IfcGeometryException(message, status, report);
-                    var result = new IfcPreparedGeometry(reportedGeometry, report, options) { Provenance = new(GeometryRevision) };
-                    reportedGeometry = 0;
-                    return result;
-                }
-                finally
-                {
-                    if (reportedGeometry != 0) Native.GeometryClose(reportedGeometry);
-                    if (nativeReport != 0) Native.GeometryReportClose(nativeReport);
-                }
-            }
-            nint geometry;
-            if (selected is null)
-                Native.Check(Native.PrepareGeometry(handle, options.Flags, cancellation, out geometry), cancellationToken);
-            else
-            {
-                var ids = selected.ToArray();
+                var ids = selected?.ToArray();
+                var quality = options.CurveQuality?.ToNative() ?? default;
+                uint status;
                 fixed (ulong* input = ids)
-                    Native.Check(Native.PrepareGeometrySelected(handle, options.Flags, input, (ulong)ids.Length, cancellation, out geometry), cancellationToken);
+                    status = Native.PrepareGeometry(handle, options.ToNative(input, (ulong)(ids?.Length ?? 0),
+                        selected is not null, options.CurveQuality is null ? null : &quality), scope.Handle, out geometry, out nativeReport);
+                var message = status == 0 ? "" : System.Runtime.InteropServices.Marshal.PtrToStringUTF8(Native.LastError()) ?? "Geometry preparation failed.";
+                GeometryDiagnosticReport? report = null;
+                if (nativeReport != 0)
+                {
+                    var reportStatus = Native.GeometryReportJson(nativeReport, out var bytes, out var length);
+                    if (reportStatus != 0) throw new IfcGeometryException(message + " Geometry report serialization failed.", reportStatus, null);
+                    report = System.Text.Json.JsonSerializer.Deserialize<GeometryDiagnosticReport>(
+                        Native.Decode(new NativeSpan { Pointer = bytes, Length = length }),
+                        new System.Text.Json.JsonSerializerOptions { PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.SnakeCaseLower });
+                }
+                if (status == 7)
+                {
+                    var error = new OperationCanceledException(message, cancellationToken);
+                    error.Data["GeometryReport"] = report;
+                    throw error;
+                }
+                if (status != 0) throw new IfcGeometryException(message, status, report);
+                var result = new IfcPreparedGeometry(geometry, report, options) { Provenance = new(GeometryRevision) };
+                geometry = 0;
+                return result;
             }
-            return new(geometry, options: options) { Provenance = new(GeometryRevision) };
+            finally
+            {
+                if (geometry != 0) Native.GeometryClose(geometry);
+                if (nativeReport != 0) Native.GeometryReportClose(nativeReport);
+            }
         }
     }
     /// <summary>Prepares copied geometry on demand; the returned iterator must be disposed.</summary>
@@ -305,20 +281,12 @@ public sealed partial class IfcModel : IIfcReader, IEntityBackend
             options = (options ?? new()).OwnedCopy();
             var selected = SelectGeometry(options, cancellationToken);
             var ids = selected?.ToArray();
-            var native = (batches ?? new()).ToNative(options);
+            var limits = (batches ?? new()).ToNative();
+            var quality = options.CurveQuality?.ToNative() ?? default;
             nint pointer;
             fixed (ulong* input = ids)
-            {
-                if (options.CurveQuality is { } requested)
-                {
-                    var quality = requested.ToNative();
-                    Native.Check(Native.GeometryIteratorCreateQuality(handle, options.Flags, selected is null ? 0u : 1u,
-                        input, (ulong)(ids?.Length ?? 0), in native, in quality, out pointer));
-                }
-                else
-                    Native.Check(Native.GeometryIteratorCreate(handle, options.Flags, selected is null ? 0u : 1u,
-                        input, (ulong)(ids?.Length ?? 0), in native, out pointer));
-            }
+                Native.Check(Native.GeometryIteratorCreate(handle, options.ToNative(input, (ulong)(ids?.Length ?? 0),
+                    selected is not null, options.CurveQuality is null ? null : &quality), in limits, out pointer));
             GeometryIteratorHandle iterator;
             try { iterator = new(pointer, handle, gate); }
             catch { Native.GeometryIteratorClose(pointer); throw; }

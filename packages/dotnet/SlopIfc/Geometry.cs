@@ -40,6 +40,21 @@ internal struct NativeCurveQuality
     public uint MaxSegments, Reserved;
 }
 
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct NativeGeometryOptions
+{
+    public uint AbiVersion, DescriptorSize, Flags, Workers, Instancing, Mode;
+    public ulong DiagnosticCapacity;
+    public uint Selected, Reserved;
+    public ulong* ExpressIds;
+    public ulong ExpressIdCount;
+    public NativeCurveQuality* CurveQuality;
+}
+
+/// <summary>Products with a body to build, how many are present and how many are missing.
+/// Counted with diagnostics off too; <see cref="GeometryDiagnosticMode.BestEffort"/> gives the reasons.</summary>
+public readonly record struct GeometryProductCounts(ulong WithBody, ulong Emitted, ulong LeftOut);
+
 public sealed record GeometryOptions
 {
     public bool Building { get; init; } = true;
@@ -58,6 +73,16 @@ public sealed record GeometryOptions
     public ulong DiagnosticCapacity { get; init; }
     /// <summary>Null retains legacy sampling. Fixed for the batch iterator's cache lifetime.</summary>
     public CurveQualityOptions? CurveQuality { get; init; }
+    /// <summary>Native threads including the caller's, up to 32. Zero chooses from the machine
+    /// and the model. The result does not depend on it.</summary>
+    public uint Workers { get; init; }
+    /// <summary>The pointers must stay valid for the native call.</summary>
+    internal unsafe NativeGeometryOptions ToNative(ulong* ids, ulong count, bool selected, NativeCurveQuality* quality) => new()
+    {
+        AbiVersion = 1, DescriptorSize = 64, Flags = Flags, Workers = Workers, Mode = (uint)Diagnostics,
+        DiagnosticCapacity = DiagnosticCapacity, Selected = selected ? 1u : 0u,
+        ExpressIds = ids, ExpressIdCount = count, CurveQuality = quality,
+    };
     internal GeometryOptions OwnedCopy() => this with
     {
         ExpressIds = ExpressIds is null ? null : Array.AsReadOnly(ExpressIds.ToArray()),
@@ -72,6 +97,7 @@ public sealed record GeometryOptions
 [StructLayout(LayoutKind.Sequential)]
 internal struct RenderDescriptor
 {
+    internal const uint Version = 2;
     public uint AbiVersion, DescriptorSize, FeatureFlags, VertexStride;
     public uint GeometryCount, InstanceCount, BatchCount, MaterialCount, EntityCount, Reserved;
     public NativeSpan GeometryVertexOffsets, GeometryVertexCounts, GeometryIndexOffsets, GeometryIndexCounts;
@@ -81,6 +107,7 @@ internal struct RenderDescriptor
     public NativeSpan MaterialRgba, MaterialNameData, MaterialNameOffsets, EntityExpressIds, EntityTypeIds;
     public NativeSpan ModelOrigin, WorldFromModel, ModelBounds, VertexChunks, IndexChunks;
     public NativeSpan GeometryVertexChunkIndices, GeometryIndexChunkIndices;
+    public GeometryProductCounts Products;
 }
 
 /// <summary>Owned managed copies. Coordinates are metres; matrices are column-major.</summary>
@@ -89,6 +116,8 @@ public sealed record GeometrySnapshot
     /// <summary>Preparation provenance; absent for manually assembled snapshots.</summary>
     public GeometryOptions? PreparationOptions { get; init; }
     public GeometryDiagnosticReport? Report { get; init; }
+    /// <summary>For a batch, the products since the batch before it.</summary>
+    public GeometryProductCounts Products { get; init; }
     public ulong OwnerGeneration { get; init; }
     public ulong RenderedRevision { get; init; }
     /// <summary>Owner revision at copy time, or null if unavailable.</summary>
@@ -136,10 +165,13 @@ public sealed class IfcPreparedGeometry : IDisposable
     private readonly object gate = new();
     private readonly GeometryOptions? options;
     public GeometryDiagnosticReport? Report { get; }
+    /// <summary>Check <see cref="GeometryProductCounts.LeftOut"/>: it is not zero when geometry is missing.</summary>
+    public GeometryProductCounts Products { get; }
     internal IfcPreparedGeometry(nint pointer, GeometryDiagnosticReport? report = null, GeometryOptions? options = null)
     {
         handle = new(pointer); Report = report;
         this.options = options;
+        Products = Native.ReadDescriptor<RenderDescriptor>(Native.GeometryDescriptor(handle), RenderDescriptor.Version).Products;
     }
     public void Dispose() { lock (gate) handle.Dispose(); }
     /// <summary>For native readers (clash detection); SafeHandle marshalling keeps it alive per call.</summary>
@@ -171,7 +203,7 @@ public sealed class IfcPreparedGeometry : IDisposable
         Action<long>? reserveBytes = null, GeometryOptions? preparationOptions = null)
     {
         if (pointer == 0) throw new IfcException("Native geometry descriptor is missing.");
-        var d = Native.ReadDescriptor<RenderDescriptor>(pointer);
+        var d = Native.ReadDescriptor<RenderDescriptor>(pointer, RenderDescriptor.Version);
         if (d.Reserved != 0 || (d.FeatureFlags & ~1u) != 0)
             throw new IfcException("Incompatible native geometry descriptor.");
         reserveBytes?.Invoke(SnapshotBytes(d, report, preparationOptions));
@@ -189,6 +221,7 @@ public sealed class IfcPreparedGeometry : IDisposable
         {
             PreparationOptions = preparationOptions,
             Report = report,
+            Products = d.Products,
             VertexStride = d.VertexStride,
             GeometryVertexOffsets = Native.Copy<uint>(d.GeometryVertexOffsets), GeometryVertexCounts = Native.Copy<uint>(d.GeometryVertexCounts),
             GeometryIndexOffsets = Native.Copy<uint>(d.GeometryIndexOffsets), GeometryIndexCounts = Native.Copy<uint>(d.GeometryIndexCounts),

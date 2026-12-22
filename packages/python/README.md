@@ -102,24 +102,32 @@ and `geometry.world_from_model` restores them for raw matrices. See the
 [runnable OBJ/MTL and PNG example](../../examples/python/README.md#geometry-example).
 Parsing has no required Python dependencies; geometry requires NumPy.
 
-### Parallel snapshots and implicit instancing
+### Workers and implicit instancing
 
 ```python
 geometry = model.prepare_geometry(workers=4, implicit_instancing=True)
 source_items = geometry.instances.representation_item_ids
 ```
 
-Both controls are optional and independent. The defaults are one worker and
-no implicit instancing. They apply to full snapshots with diagnostics off
-and support both legacy and adaptive curve sampling. Selections, reports and batch
-iteration use the original preparation API.
+Native threads tessellate products by default, and the result does not depend on
+their number. `workers=None` chooses it from the model size and the logical CPUs,
+at most eight; small models use no threads. Pass 1 for no threads or up to 32.
+More workers use more memory. `workers` works together with selections, reports,
+strict mode and `iter_geometry()`.
 
-With 2–32 workers, native threads tessellate products concurrently. Final precision
-checks run concurrently for snapshots with at least 64 instances. Assembly,
-source witnesses, exclusions and loss reporting retain their original order. Each worker has its own
-scratch and mesh allocation limits, so peak memory can rise with worker
-count. Very small selections of eligible products may run serially.
+### Products left out
 
+```python
+if geometry.products.left_out:
+    print(f"{geometry.products.left_out} of {geometry.products.with_body} products are missing")
+```
+
+`Geometry.products` counts the selected products with a body to build, those
+present in the result and those missing from it, with diagnostics off too. Request
+a report with `GeometryOptions(diagnostics="best_effort", diagnostic_capacity=64)`
+to see why. Each batch counts its own products and `batches.products` the total.
+
+`implicit_instancing=True` applies to full snapshots.
 Implicit instancing first caches ordinary extrusions with identical loop
 coordinates (up to 64 points), direction and depth. The snapshot owns up to
 4,096 entries. Concurrent misses can compute the same extrusion twice.

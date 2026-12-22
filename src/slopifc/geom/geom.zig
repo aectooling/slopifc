@@ -15,6 +15,7 @@ const hole_separation_limits = @import("hole_separation_limits.zig");
 const mapping_mod = @import("mapping.zig");
 const scope_mod = @import("scope.zig");
 const void_graph_mod = @import("void_graph.zig");
+const mesh_cache_mod = @import("mesh_cache.zig");
 const preparation_context_mod = @import("preparation_context.zig");
 const mesh_mod = @import("mesh.zig");
 const pure_mesh_mod = @import("pure_mesh.zig");
@@ -2933,7 +2934,13 @@ fn mapBodyItemMesh(
             }
         }
         if (preserve_map_transform.* and !resolved) {
-            if (try buildCacheMaster(file, mesh_alloc, alloc, item, if (context.curve_quality) |quality| quality.withStretch(quality_cache_stretch) catch return error.GeometryTooLarge else null, issues, error_out)) |master| return master;
+            if (try buildCacheMaster(file, mesh_alloc, alloc, item, if (context.curve_quality) |quality| quality.withStretch(quality_cache_stretch) catch return error.GeometryTooLarge else null, issues, error_out)) |built| {
+                var master = built;
+                // As the cache returns it: whether it still admits meshes
+                // depends on timing, and must not show in the normals.
+                _ = mesh_cache_mod.canonicalizeIdentityMaster(&master);
+                return master;
+            }
         }
         preserve_map_transform.* = false;
     }

@@ -43,6 +43,7 @@ __all__ = [
     "CurveQuality",
     "GeometryError",
     "Mesh",
+    "ProductCounts",
     "IfcReader",
     "EditableFile",
     "EditableView",
@@ -165,7 +166,7 @@ class _NumericShape(ctypes.Structure):
 def _configure() -> None:
     L = _lib
     L.slopifc_c_abi_version.restype = ctypes.c_uint32
-    if L.slopifc_c_abi_version() != 6:
+    if L.slopifc_c_abi_version() != 7:
         raise ImportError("slopifc native library has an incompatible C ABI version")
     L.slopifc_version.restype = _c_charptr
     L.slopifc_last_error.restype = _c_charptr
@@ -430,16 +431,19 @@ class File:
             _lib.slopifc_python_close_owned(ctypes.byref(self._owned_handle), _OWNED_FILE, 0)
 
     def prepare_geometry(self, options: GeometryOptions | None = None, *, copy: bool = True,
-                         workers: int = 1, implicit_instancing: bool = False) -> Geometry:
-        """Return geometry in metres; copy=False retains read-only native arrays."""
+                         workers: int | None = None, implicit_instancing: bool = False) -> Geometry:
+        """Return geometry in metres; copy=False retains read-only native arrays.
+
+        workers=None picks the number of threads; the result is the same for any."""
         from .geometry import prepare_geometry
         return prepare_geometry(self, options, copy=copy, workers=workers,
                                 implicit_instancing=implicit_instancing)
 
-    def iter_geometry(self, options: GeometryOptions | None = None, *, batches=None, copy: bool = True):
+    def iter_geometry(self, options: GeometryOptions | None = None, *, batches=None, copy: bool = True,
+                      workers: int | None = None):
         """Pull owned geometry batches; use as a context manager to release early."""
         from .geometry_batches import GeometryIterator
-        return GeometryIterator(self, options, batches, copy=copy)
+        return GeometryIterator(self, options, batches, copy=copy, workers=workers)
 
     def _release_geometry_lease(self, token):
         # Caller holds _lock. A retained iterator may finish after File.close().
@@ -1047,7 +1051,7 @@ def version() -> str:
     return ctypes.cast(raw, _c_charptr).value.decode("utf-8") if raw else ""
 
 
-from .geometry import CurveQuality, Geometry, GeometryOptions, GeometryError, Mesh
+from .geometry import CurveQuality, Geometry, GeometryOptions, GeometryError, Mesh, ProductCounts
 from .geometry_batches import GeometryBatchOptions, GeometryIterator
 from .edit_values import DERIVED, Enumeration, Logical, Real32, Ref
 from .edit import (

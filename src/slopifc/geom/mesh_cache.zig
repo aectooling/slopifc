@@ -673,7 +673,7 @@ fn isCanonicalIdentity(accum: mapping.Mat4) bool {
     return std.mem.eql(u8, std.mem.asBytes(&accum.m), std.mem.asBytes(&identity.m));
 }
 
-fn canonicalizeIdentityMaster(mesh: *Mesh) bool {
+pub fn canonicalizeIdentityMaster(mesh: *Mesh) bool {
     if (mesh.verts.len % 3 != 0 or mesh.norms.len != mesh.verts.len or mesh.tris.len % 3 != 0) return false;
     Mesh.checkCounts(mesh.verts.len / 3, mesh.tris.len / 3) catch return false;
     if (mesh.nv > mesh.verts.len / 3) return false;

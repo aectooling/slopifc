@@ -65,6 +65,10 @@ leave the temporary file behind. Existing geometry and material outputs must be
 writable. Other hard links keep pointing to the previous contents. An output that
 is a link or device is written directly, except in strict mode, which refuses it.
 
+With or without a report, a conversion that leaves out products prints
+`convert: warning: N of M products with a body are missing from the output` to
+stderr. M does not include products that openings cut away entirely.
+
 For OBJ, the CLI moves the old MTL to a sibling named
 `slopifc-<16 hex digits>.mtl.bak`, installs the new MTL and rolls it back if
 replacing the OBJ fails. A crash between renames can leave the MTL missing or

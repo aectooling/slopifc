@@ -142,10 +142,6 @@ internal static partial class Native
     internal static partial void CancellationRequest(CancellationHandle token);
     [LibraryImport(Library, EntryPoint = "slopifc_native_cancellation_close")]
     internal static partial void CancellationClose(nint token);
-    [LibraryImport(Library, EntryPoint = "slopifc_native_geometry_prepare")]
-    internal static partial uint PrepareGeometry(ModelHandle model, uint flags, CancellationHandle token, out nint geometry);
-    [LibraryImport(Library, EntryPoint = "slopifc_native_geometry_prepare_selected")]
-    internal static unsafe partial uint PrepareGeometrySelected(ModelHandle model, uint flags, ulong* ids, ulong count, CancellationHandle token, out nint geometry);
     [LibraryImport(Library, EntryPoint = "slopifc_native_validate")]
     internal static partial uint Validate(ModelHandle model, uint maxDiagnostics, ulong workBudget, uint hasWorkBudget, CancellationHandle token, out nint report);
     [LibraryImport(Library, EntryPoint = "slopifc_native_validation_json")]

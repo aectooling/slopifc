@@ -9,7 +9,8 @@ import threading
 from dataclasses import dataclass
 from numbers import Integral
 
-from .geometry import GeometryOptions, GeometryError, GeometryReport, _CurveQuality, _Descriptor, _configure, _copy_geometry, _selected_ids, _RetainedOwner
+from .geometry import (GeometryOptions, GeometryReport, ProductCounts, _Descriptor, _Options, _RetainedOwner,
+                       _check_workers, _configure, _copy_geometry, _native_options, _raise_status, _report_dict)
 
 
 @dataclass(frozen=True)
@@ -20,6 +21,7 @@ class GeometryBatchOptions:
     ``output_limit_bytes`` is the hard limit, including temporary packing.
     File storage, diagnostic details, report snapshots and allocator overhead
     are outside these limits. Cache storage is part of the context budget.
+    The limits hold for all workers together.
     """
 
     target_bytes: int = 8 * 1024 * 1024
@@ -28,10 +30,8 @@ class GeometryBatchOptions:
     context_limit_bytes: int = 160 * 1024 * 1024
     cache_limit_bytes: int = 64 * 1024 * 1024
 
-    def _native(self, geometry: GeometryOptions):
-        result = _Options(abi_version=1, descriptor_size=ctypes.sizeof(_Options),
-                          mode=2 if geometry.diagnostics == "strict" else 1,
-                          diagnostic_capacity=geometry.diagnostic_capacity)
+    def _native(self):
+        result = _Limits(abi_version=2, descriptor_size=ctypes.sizeof(_Limits))
         for name in self.__dataclass_fields__:
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, Integral):
@@ -42,11 +42,15 @@ class GeometryBatchOptions:
         return result
 
 
-class _Options(ctypes.Structure):
-    _fields_ = [(name, ctypes.c_uint32) for name in ("abi_version", "descriptor_size", "mode", "reserved")] + [
+class _Limits(ctypes.Structure):
+    _fields_ = [("abi_version", ctypes.c_uint32), ("descriptor_size", ctypes.c_uint32)] + [
         (name, ctypes.c_uint64) for name in (
             "target_bytes", "output_limit_bytes", "scratch_limit_bytes", "context_limit_bytes",
-            "cache_limit_bytes", "diagnostic_capacity")]
+            "cache_limit_bytes")]
+
+
+class _Products(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_uint64) for name in ("with_body", "emitted", "left_out")]
 
 
 class _Memory(ctypes.Structure):
@@ -59,17 +63,16 @@ class _Memory(ctypes.Structure):
 
 @functools.cache
 def _configure_batches(lib):
-    if not hasattr(lib, "slopifc_native_geometry_iterator_create"):
-        raise RuntimeError("native library does not support geometry batches")
     _configure(lib)
     pointer = ctypes.c_void_p
     signatures = {
-        "iterator_create": ([pointer, ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint64),
-                             ctypes.c_uint64, ctypes.POINTER(_Options), ctypes.POINTER(pointer)], ctypes.c_uint32),
+        "iterator_create": ([pointer, ctypes.POINTER(_Options), ctypes.POINTER(_Limits),
+                             ctypes.POINTER(pointer)], ctypes.c_uint32),
         "iterator_next": ([pointer, ctypes.POINTER(pointer)], ctypes.c_uint32),
         "iterator_cancel": ([pointer], None),
         "iterator_close": ([pointer], None),
         "iterator_memory": ([pointer, ctypes.POINTER(_Memory)], ctypes.c_uint32),
+        "iterator_products": ([pointer, ctypes.POINTER(_Products)], ctypes.c_uint32),
         "iterator_report": ([pointer, ctypes.POINTER(pointer)], ctypes.c_uint32),
         "batch_descriptor": ([pointer], ctypes.POINTER(_Descriptor)),
         "batch_close": ([pointer], None),
@@ -77,10 +80,6 @@ def _configure_batches(lib):
     for suffix, (args, result) in signatures.items():
         call = getattr(lib, "slopifc_native_geometry_" + suffix)
         call.argtypes, call.restype = args, result
-    if hasattr(lib, "slopifc_native_geometry_iterator_create_quality"):
-        call = lib.slopifc_native_geometry_iterator_create_quality
-        call.argtypes = signatures["iterator_create"][0][:-1] + [ctypes.POINTER(_CurveQuality), ctypes.POINTER(pointer)]
-        call.restype = ctypes.c_uint32
 
 
 class GeometryIterator:
@@ -91,15 +90,18 @@ class GeometryIterator:
     Yielded arrays remain valid after both close. Each batch has its own origin
     and indices. Default mode is best effort with counters; strict mode uses
     ``GeometryOptions(diagnostics="strict")``. Reports cover pulls so far.
+    Batches do not depend on ``workers``. Threads prepare a bounded distance
+    ahead between pulls, so close an iterator that is no longer needed.
     """
 
-    def __init__(self, model, options=None, batches=None, *, copy=True):
+    def __init__(self, model, options=None, batches=None, *, copy=True, workers=None):
         # Fail before native work if the optional dependency is missing.
         import numpy  # noqa: F401
         from . import _lib, _last_error
 
         if not isinstance(copy, bool):
             raise TypeError("copy must be bool")
+        _check_workers(workers)
         self._copy = copy
         self._handle = ctypes.c_void_p()
         self._cancel_lock = threading.Lock()
@@ -110,39 +112,21 @@ class GeometryIterator:
         batches = GeometryBatchOptions() if batches is None else batches
         if not isinstance(options, GeometryOptions) or not isinstance(batches, GeometryBatchOptions):
             raise TypeError("options/batches must be GeometryOptions/GeometryBatchOptions")
-        flags = options._flags()
-        native = batches._native(options)
-        quality = None if options.curve_quality is None else options.curve_quality._native()
+        limits = batches._native()
         with model._lock:
             try:
                 if not model._handle:
                     raise ValueError("IFC file is closed")
                 _configure_batches(_lib)
-                selected = _selected_ids(model, options)
-                ids = None if selected is None else (ctypes.c_uint64 * len(selected))(*selected)
+                native = _native_options(model, options, workers)
                 model._geometry_lease_tokens.add(self._lease_token)
-                call = getattr(_lib, "slopifc_native_geometry_iterator_create_quality" if quality is not None else "slopifc_native_geometry_iterator_create", None)
-                if call is None:
-                    raise RuntimeError("native library does not support curve sampling options")
-                extra = () if quality is None else (ctypes.byref(quality),)
-                status = call(
-                    model._handle, flags, int(selected is not None), ids,
-                    0 if selected is None else len(selected), ctypes.byref(native), *extra, ctypes.byref(self._handle))
+                status = _lib.slopifc_native_geometry_iterator_create(
+                    model._handle, ctypes.byref(native), ctypes.byref(limits), ctypes.byref(self._handle))
                 if status:
-                    self._raise(status, _last_error(), None)
+                    _raise_status(status, _last_error(), None)
             except BaseException:
                 self.close()
                 raise
-
-    @staticmethod
-    def _raise(status, message, report):
-        if status == 5:
-            error = MemoryError(message)
-            error.report = report
-            raise error
-        if status in (1, 3):
-            raise ValueError(message)
-        raise GeometryError(message, status, report)
 
     def _open(self):
         if not self._handle:
@@ -168,7 +152,7 @@ class GeometryIterator:
                         report = self.report
                     except (MemoryError, RuntimeError) as exc:
                         message += f"; report unavailable: {exc}"
-                    self._raise(status, message, report)
+                    _raise_status(status, message, report)
                 if not batch.pointer:
                     self._exhausted = True
                     raise StopIteration
@@ -198,7 +182,6 @@ class GeometryIterator:
     def report(self) -> GeometryReport:
         """Owned v2 report dict; reading it does not advance preparation."""
         from . import _lib, _last_error, _NativeOwner, _OWNED_GEOMETRY_REPORT
-        from .geometry import _decode_geometry_report
 
         with self._model._lock:
             self._open()
@@ -206,13 +189,24 @@ class GeometryIterator:
             try:
                 status = _lib.slopifc_native_geometry_iterator_report(self._handle, ctypes.byref(owned.pointer))
                 if status:
-                    self._raise(status, _last_error(), None)
-                pointer, length = ctypes.c_void_p(), ctypes.c_uint64()
-                if _lib.slopifc_geometry_report_json(owned.pointer, ctypes.byref(pointer), ctypes.byref(length)):
-                    raise MemoryError("geometry report allocation failed")
-                return _decode_geometry_report(ctypes.string_at(pointer, length.value))
+                    _raise_status(status, _last_error(), None)
+                return _report_dict(_lib, owned.pointer)
             finally:
                 owned.close()
+
+    @property
+    def products(self) -> ProductCounts:
+        """Totals over the products walked so far. After the last batch they cover
+        everything selected, including products left out after that batch."""
+        from . import _lib, _last_error
+
+        with self._model._lock:
+            self._open()
+            value = _Products()
+            status = _lib.slopifc_native_geometry_iterator_products(self._handle, ctypes.byref(value))
+            if status:
+                _raise_status(status, _last_error(), None)
+            return ProductCounts(value.with_body, value.emitted, value.left_out)
 
     @property
     def memory(self):
@@ -224,7 +218,7 @@ class GeometryIterator:
             value = _Memory()
             status = _lib.slopifc_native_geometry_iterator_memory(self._handle, ctypes.byref(value))
             if status:
-                self._raise(status, _last_error(), None)
+                _raise_status(status, _last_error(), None)
             if value.abi_version != 1 or value.descriptor_size != ctypes.sizeof(_Memory):
                 raise RuntimeError("incompatible batch memory descriptor")
             return {name: getattr(value, name) for name, _ in _Memory._fields_[2:]}

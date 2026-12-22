@@ -39,6 +39,23 @@ const incomplete_geometry =
     \\END-ISO-10303-21;
 ;
 
+// The same wall twice, the second with a placement that is not supported.
+const missing_product =
+    \\ISO-10303-21;
+    \\HEADER;FILE_DESCRIPTION((''),'2;1');
+    \\FILE_NAME('t','2026',('a'),('a'),'a','a','');FILE_SCHEMA(('IFC4'));
+    \\ENDSEC;DATA;
+    \\#1=IFCDIRECTION((0.,0.,1.));
+    \\#2=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,2.,3.);
+    \\#3=IFCEXTRUDEDAREASOLID(#2,$,#1,4.);
+    \\#4=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#3));
+    \\#5=IFCPRODUCTDEFINITIONSHAPE($,$,(#4));
+    \\#6=IFCLINEARPLACEMENT($,$,$);
+    \\#10=IFCWALL('a',$,$,$,$,$,#5,$,$);
+    \\#11=IFCWALL('b',$,$,$,$,#6,#5,$,$);
+    \\ENDSEC;END-ISO-10303-21;
+;
+
 const duplicate_id =
     \\ISO-10303-21;
     \\HEADER;FILE_DESCRIPTION((''),'2;1');
@@ -107,6 +124,7 @@ pub fn main(init: std.process.Init) !void {
     defer allocator.free(fixture);
     try dir.writeFile(io, .{ .sub_path = "fixture.ifc", .data = fixture });
     try dir.writeFile(io, .{ .sub_path = "incomplete.ifc", .data = incomplete_geometry });
+    try dir.writeFile(io, .{ .sub_path = "missing-product.ifc", .data = missing_product });
     try dir.writeFile(io, .{ .sub_path = "duplicate.ifc", .data = duplicate_id });
     try dir.writeFile(io, .{ .sub_path = "edit.ifc", .data = edit_model });
     try dir.writeFile(io, .{ .sub_path = "edit.json", .data = edit_json });
@@ -132,6 +150,11 @@ pub fn main(init: std.process.Init) !void {
     // One failed item does not cost the rest of the model.
     try check(allocator, io, exe, wd, &.{ "convert", "incomplete.ifc", "--output", "incomplete.obj" }, 3, "wrote: incomplete.obj", "IncompleteGeometry");
     try expectContains(io, allocator, dir, "incomplete.obj", "mtllib incomplete.mtl");
+    for ([_][]const u8{ "missing-product.obj", "missing-product.glb" }) |output| {
+        const warning = "warning: 1 of 2 products with a body are missing from the output";
+        try check(allocator, io, exe, wd, &.{ "convert", "missing-product.ifc", "--output", output }, 0, "wrote: ", warning);
+        try check(allocator, io, exe, wd, &.{ "convert", "missing-product.ifc", "--output", output, "--geometry-report", "report.json" }, 0, "wrote: ", warning);
+    }
 
     // A conversion that fails leaves the previous output as it was.
     try dir.writeFile(io, .{ .sub_path = "good.glb", .data = "old glb" });

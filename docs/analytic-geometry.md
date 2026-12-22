@@ -114,7 +114,7 @@ The result owns JSON independently of context/file. `slopifc_analytic_json`
 returns a borrowed span until `slopifc_analytic_result_close`. Null close is
 harmless. Output handles are cleared on failure. Status codes follow semantics:
 1 invalid arguments, 3 source/schema failure, 5 allocation failure. New exports
-are additive to native ABI v1.
+are part of the native ABI.
 
 ## Supported exact subset and limits
 

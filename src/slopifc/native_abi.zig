@@ -1,4 +1,4 @@
-//! Public language-neutral native ABI v1. Python keeps its existing exports.
+//! Public language-neutral native ABI v2. Python keeps its existing exports.
 const std = @import("std");
 const c = @import("c_abi.zig");
 const parser = @import("parser/parser.zig");
@@ -34,7 +34,7 @@ fn slice(ptr: ?[*]const u8, len: u64) ?[]const u8 {
     return (ptr orelse return null)[0 .. std.math.cast(usize, len) orelse return null];
 }
 pub export fn slopifc_native_abi_version() u32 {
-    return 1;
+    return 2;
 }
 pub export fn slopifc_native_version() [*:0]const u8 {
     return "0.2.3";
@@ -276,69 +276,6 @@ pub export fn slopifc_native_cancellation_request(token: ?*Cancellation) void {
 pub export fn slopifc_native_cancellation_close(token: ?*Cancellation) void {
     if (token) |t| a.destroy(t);
 }
-pub export fn slopifc_native_geometry_prepare(file: ?*File, flags: u32, token: ?*Cancellation, out: ?*?*geometry.Result) u32 {
-    return prepareGeometry(file, flags, token, null, out);
-}
-
-/// Additive diagnostics API. Mode 0/1/2 = off/best effort/strict. Report ownership
-/// transfers even on failure; status 9 means strict incomplete geometry.
-pub export fn slopifc_native_geometry_prepare_reported(file: ?*File, flags: u32, mode: u32, capacity: u64, selected: u32, ids: ?[*]const u64, count: u64, token: ?*Cancellation, out: ?*?*geometry.Result, report_out: ?*?*c.geometry_report.Owned) u32 {
-    return slopifc_native_geometry_prepare_quality(file, flags, mode, capacity, selected, ids, count, token, null, out, report_out);
-}
-
-pub export fn slopifc_native_geometry_prepare_quality(file: ?*File, flags: u32, mode: u32, capacity: u64, selected: u32, ids: ?[*]const u64, count: u64, token: ?*Cancellation, quality: ?*align(1) const c.curve_quality_abi.Options, out: ?*?*geometry.Result, report_out: ?*?*c.geometry_report.Owned) u32 {
-    c.prepareGeometryQuality(file, flags, mode, capacity, selected, ids, count, token, quality, out, report_out) catch |err| {
-        return fail(switch (err) {
-            error.Cancelled => 7,
-            error.OutOfMemory => 5,
-            error.InvalidOptions => 1,
-            error.UnsupportedSchema, error.Parse => 3,
-            error.IncompleteGeometry => 9,
-            else => 8,
-        }, @errorName(err));
-    };
-    return success();
-}
-
-pub export fn slopifc_native_geometry_report_json(report: ?*c.geometry_report.Owned, out: ?*?[*]const u8, len: ?*u64) u32 {
-    return switch (c.slopifc_geometry_report_json(report, out, len)) {
-        3 => 5,
-        else => |status| status,
-    };
-}
-pub export fn slopifc_native_geometry_report_close(report: ?*c.geometry_report.Owned) void {
-    c.slopifc_geometry_report_close(report);
-}
-
-/// Input IDs are borrowed only for this call. Zero IDs selects no products.
-pub export fn slopifc_native_geometry_prepare_selected(file: ?*File, flags: u32, ids: ?[*]const u64, count: u64, token: ?*Cancellation, out: ?*?*geometry.Result) u32 {
-    const o = out orelse return fail(1, "null output");
-    o.* = null;
-    if (count > std.math.maxInt(usize) / @sizeOf(u64) or (count != 0 and ids == null))
-        return fail(1, "invalid selected IDs");
-    const selected: []const u64 = if (count == 0) &.{} else ids.?[0..@intCast(count)];
-    return prepareGeometry(file, flags, token, selected, out);
-}
-
-fn prepareGeometry(file: ?*File, flags: u32, token: ?*Cancellation, selected: ?[]const u64, out: ?*?*geometry.Result) u32 {
-    const o = out orelse return fail(1, "null output");
-    o.* = null;
-    const f = file orelse return fail(1, "null file");
-    const result = a.create(geometry.Result) catch return fail(5, "allocation failed");
-    result.* = geometry.buildSelected(a, f, flags, token, selected) catch |err| {
-        a.destroy(result);
-        return fail(switch (err) {
-            error.Cancelled => 7,
-            error.OutOfMemory => 5,
-            error.InvalidOptions => 1,
-            error.UnsupportedSchema, error.Parse => 3,
-            else => 8,
-        }, @errorName(err));
-    };
-    o.* = result;
-    return success();
-}
-
 fn validationCancelled(context: *const anyopaque) bool {
     const token: *const Cancellation = @ptrCast(@alignCast(context));
     return token.load(.acquire) != 0;

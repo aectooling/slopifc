@@ -1,25 +1,26 @@
-# Native geometry ABI v1
+# Native geometry ABI v2
 
 [`include/slopifc_geometry.h`](../include/slopifc_geometry.h) declares geometry
 exports shared by `slopifc_native` and the Python wheel's `_slopifc_core` library.
 The same header is included in wheels under `slopifc/include/`. These functions use ordinary C
 pointers and fixed-width integers and have no Python or NumPy dependency.
 
-`slopifc_geometry_abi_version()` returns `1`. Check it before preparing geometry,
+`slopifc_geometry_abi_version()` returns `2`. Check it before preparing geometry,
 and check `abi_version` and `descriptor_size` on the returned descriptor. An
-incompatible layout will require a new geometry ABI version. Existing parser
-functions retain their separate Python-private ABI version 6. New native clients
-use the [public parser ABI](native-abi.md), and .NET callers use the
+incompatible layout will require a new geometry ABI version. Native clients
+open files with the [public parser ABI](native-abi.md), and .NET callers use the
 [`SlopIfc` package](../packages/dotnet/README.md).
 
-For pull-based preparation with byte budgets, use the additive
-[owned batch API](geometry-batches.md#native-and-python-adapters). Its handles
-have a separate close function; existing snapshot entrypoints are unchanged.
+For pull-based preparation with byte budgets, use the
+[owned batch API](geometry-batches.md#native-and-python-adapters). It takes the
+same options, and its handles have a separate close function.
 
 1. Obtain a file handle using `slopifc_native_open_path` or
    `slopifc_native_open_bytes` in `slopifc_native`. Python compatibility callers
    can continue using `_slopifc_core` and `slopifc_open_bytes`.
-2. Call `slopifc_geometry_prepare(file, flags, &geometry)`.
+2. Fill a `SlopIfcGeometryOptions` (version 1, size 64) and call
+   `slopifc_native_geometry_prepare(file, &options, token, &geometry, &report)`.
+   The token may be null, and so may the report with diagnostics off.
 3. Read `slopifc_geometry_descriptor(geometry)` and its borrowed spans.
 4. Release the geometry with `slopifc_geometry_close(geometry)` exactly once.
 
@@ -30,20 +31,20 @@ handles may coexist and have no global singleton. Do not close a handle during
 an active call or use a non-null handle after it has been released. Closing null
 is a no-op; obtaining the descriptor of null returns null.
 
-The output handle is cleared before preparation and stays null on failure.
-Statuses are success `0`, invalid input/options `1`, unsupported schema `2`,
-allocation failure `3`, geometry size limit `4`, and other preparation failure
-`5`. `slopifc_last_error()` supplies a thread-local UTF-8 message. Consume it
+The output handles are cleared before preparation, and the geometry stays null on
+failure. Statuses are the `SlopIfcStatus` values in both libraries: success `0`,
+invalid input/options `1`, unsupported schema `3`, allocation failure `5`,
+cancelled `7`, geometry or size limit failure `8`, and strict incomplete `9`.
+`slopifc_last_error()` supplies a thread-local UTF-8 message. Consume it
 before another operation on that thread overwrites it.
 
 Unsupported boolean operators/operands, malformed booleans, cycles, and trees of
 more than 65,536 nodes skip the affected item with diagnostics off or in best
 effort, as do product-local work limits and failed final precision checks for
 their product; preparation succeeds without that geometry. Strict preparation
-rejects them. Remaining preparation failures return status `5` with the reason
-in the error message. The public `slopifc_native_geometry_prepare` entry point
-instead returns `SLOPIFC_GEOMETRY_ERROR` (`8`) for geometry failures, including
-whole-result size limits.
+rejects them. Remaining preparation failures, including whole-result size
+limits, return `SLOPIFC_GEOMETRY_ERROR` (`8`) with the reason in the error
+message.
 A difference that removes the whole solid succeeds with empty geometry.
 Geometry exporters count that product as successfully evaluated to empty,
 separately from unresolved Body geometry; no operand is restored as fallback.
@@ -71,23 +72,44 @@ Geometry flags use the values in the header. At least one scope is required.
 Unknown bits are rejected. Geometry uses the same preparation implementation,
 per-product scratch limits and 512 MiB vertex/index capacity budget as WASM.
 The engine can omit products it cannot tessellate; success does not certify
-complete geometric coverage of an IFC file.
+complete geometric coverage of an IFC file. See [product counts](#product-counts).
 
-`slopifc_geometry_prepare_selected(file, flags, ids, count, &geometry)` is an
-additive ABI v1 entrypoint that tessellates only the requested Express IDs,
-intersected with the enabled scopes. The cancellable public native equivalent
-is `slopifc_native_geometry_prepare_selected`. Input IDs are borrowed during
+Set `selected` to one to tessellate only the Express IDs in `express_ids`,
+intersected with the enabled scopes. Input IDs are borrowed during
 the call. Zero IDs selects nothing; duplicates and input order do not change
-output, and missing IDs are ignored. Original prepare entrypoints remain
-unfiltered. Type filters can use the existing bulk type queries to obtain IDs.
+output, and missing IDs are ignored. Type filters can use the existing bulk type
+queries to obtain IDs.
 Dependencies such as openings, placements, units and material styles remain
 available even when unselected. Bounds and rebasing describe the selected
 geometry. Traversal follows file order; final tables retain their existing
 batch ordering. Selection applies to render preparation, not file conversion.
 
-The Zig core also offers opt-in [geometry coverage reports](geometry-diagnostics.md)
-with bounded details and strict or best-effort preparation. Binding report
-adapters are separate from the existing descriptor ABI.
+`mode` and `diagnostic_capacity` select a
+[geometry coverage report](geometry-diagnostics.md) with bounded details and
+strict or best-effort preparation. `instancing` set to one shares identical
+meshes between representation items.
+
+## Workers
+
+Threads tessellate products and assembly keeps file order, so the result does
+not depend on the number of workers. This holds for whole models, selections,
+reports, strict preparation and batches.
+
+`workers` counts the caller's thread and may be at most 32. Zero is automatic:
+one worker per 32 products, up to the number of logical CPUs and at most eight.
+A model with fewer than 64 products is prepared on the calling thread alone.
+Set one to use no threads. More workers use more memory: each has its own scratch
+and holds the products it has finished ahead of assembly. A thread that cannot
+start or runs out of memory leaves its products to the calling thread.
+
+## Product counts
+
+The descriptor counts products with diagnostics off too. `products_with_body` is
+the number of selected products with a body to build, `products_emitted` those
+present in the result and `products_left_out` those missing from it, for example
+because of an unsupported item or a work limit. Products without a body, or cut
+away entirely by openings, are not counted. A product that lost only some of its
+items counts as emitted; a report lists the lost items.
 
 ## Plane-angle units
 
@@ -148,18 +170,12 @@ that exceeds the segment cap or representable storage size is excluded with a
 `resource_limit` record with diagnostics off or in best-effort mode, and strict
 preparation fails with `GeometryTooLarge`.
 
-Native callers can pass a `SlopIfcCurveQuality` to
-`slopifc_native_geometry_prepare_quality` (cancellable native API),
-`slopifc_geometry_prepare_quality` (Python-library C API), or
-`slopifc_native_geometry_iterator_create_quality` (both libraries).
-The 32-byte descriptor requires version 1, size 32 and zero reserved bits;
+Native callers can point `curve_quality` in `SlopIfcGeometryOptions` at a
+`SlopIfcCurveQuality`, for full preparation and for batches. The 32-byte descriptor requires version 1, size 32 and zero reserved bits;
 its two doubles are the chord error and angle, followed by a uint32 segment cap.
 Every supplied field is explicit. A null descriptor retains legacy sampling.
-Existing preparation functions and batch-option layouts remain unchanged.
 
-The full-preparation functions preserve the selection, diagnostic mode, output
-ownership and status mapping of their `prepare_reported` counterparts. The
-quality descriptor is borrowed only during the call; iterators resolve and copy
+The quality descriptor is borrowed only during the call; iterators resolve and copy
 it once when created. Later changes to caller storage cannot change cached
 sampling. In strict mode a cap failure during a pull is a terminal resource
 error; best effort excludes the capped product and records `resource_limit`.
@@ -175,12 +191,13 @@ for legacy sampling. The .NET default and null native descriptor retain legacy s
 
 ## Descriptor layout and arrays
 
-The initial ABI supports 64-bit targets. `SlopIfcSpan` is 16 bytes, with a pointer
+The ABI supports 64-bit targets. `SlopIfcSpan` is 16 bytes, with a pointer
 at offset 0 and a uint64 **element count** at offset 8. Empty spans have a null
-pointer and zero count. The render descriptor is 488 bytes, aligned to 8 bytes.
+pointer and zero count. The render descriptor is 512 bytes, aligned to 8 bytes.
 Its first four fields are uint32 version, size, feature flags, and vertex stride.
 Six uint32 count/reserved fields follow. The first span starts at byte 40;
-subsequent spans follow in the order declared in the header. `reserved0` is zero.
+subsequent spans follow in the order declared in the header, and the three uint64
+product counts come last. `reserved0` is zero.
 Feature flag `0x01` indicates per-mesh bounds. Native tests and Python tests check
 layout; native and WASM output columns are compared on the same fixture.
 

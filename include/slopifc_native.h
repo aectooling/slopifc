@@ -1,4 +1,4 @@
-/* Native parser ABI v1. All pointers require their owner to stay open. */
+/* Native parser ABI v2. All pointers require their owner to stay open. */
 #ifndef SLOPIFC_NATIVE_H
 #define SLOPIFC_NATIVE_H
 #include "slopifc_geometry.h"
@@ -22,7 +22,6 @@ typedef struct { uint32_t abi_version, descriptor_size; uint64_t reserved;
 typedef struct { uint32_t abi_version, descriptor_size; uint64_t reserved;
  uint64_t count; uint32_t type_id, reserved_type;
  const uint8_t *name_ptr; uint64_t name_len; } SlopIfcTypeCount;
-typedef struct SlopIfcCancellation SlopIfcCancellation;
 typedef struct SlopIfcValidation SlopIfcValidation;
 typedef struct SlopIfcGeoreferencing SlopIfcGeoreferencing;
 
@@ -1469,12 +1468,9 @@ uint32_t slopifc_native_metadata(SlopIfcFile *file, const uint64_t *ids, uint64_
 uint32_t slopifc_native_cancellation_create(SlopIfcCancellation **out);
 void slopifc_native_cancellation_request(SlopIfcCancellation *token);
 void slopifc_native_cancellation_close(SlopIfcCancellation *token);
-/* Request is thread-safe; token must remain alive until prepare returns.
-   Cancellation is checked between products. Output is null on any failure. */
 /* Logical array payload and total retained requested allocation bytes, including
    unused chunk capacity and descriptor storage. Excludes allocator overhead. */
 uint32_t slopifc_native_geometry_memory(const SlopIfcGeometry *geometry, uint64_t *data_bytes, uint64_t *allocated_bytes);
-uint32_t slopifc_native_geometry_prepare(SlopIfcFile *file, uint32_t flags, SlopIfcCancellation *token, SlopIfcGeometry **out);
 /* Preflight an unplaced faceted face through the native reader's f64
  * ring acceptance and triangulation. Positions are packed f64 xyz triples
  * in model units. Ring lengths are outer first, with bound orientation applied.
@@ -1493,15 +1489,6 @@ uint32_t slopifc_native_faceted_rings_survive(const double *positions, uint64_t 
  * units. Use zero on the other axes. Bit 1 does not compare paired weld keys. */
 uint32_t slopifc_native_check_faceted_rings(const double *positions, uint64_t point_count,
     const uint32_t *ring_lengths, uint64_t ring_count, uint32_t check_display, uint32_t *flags);
-uint32_t slopifc_native_geometry_prepare_selected(SlopIfcFile *file, uint32_t flags, const uint64_t *ids, uint64_t count, SlopIfcCancellation *token, SlopIfcGeometry **out);
-/* Same ownership/options as geometry_prepare_reported, using SlopIfcStatus.
-   Cancellation/resource failures also retain any report allocated before work. */
-uint32_t slopifc_native_geometry_prepare_reported(SlopIfcFile *file, uint32_t flags, uint32_t mode, uint64_t capacity, uint32_t selected, const uint64_t *ids, uint64_t count, SlopIfcCancellation *token, SlopIfcGeometry **out, SlopIfcGeometryReport **report);
-/* Adds optional immutable curve sampling; same cancellation/report ownership. */
-uint32_t slopifc_native_geometry_prepare_quality(SlopIfcFile *file, uint32_t flags, uint32_t mode, uint64_t capacity, uint32_t selected, const uint64_t *ids, uint64_t count, SlopIfcCancellation *token, const SlopIfcCurveQuality *quality, SlopIfcGeometry **out, SlopIfcGeometryReport **report);
-uint32_t slopifc_native_geometry_report_json(SlopIfcGeometryReport *report, const uint8_t **out, uint64_t *len);
-void slopifc_native_geometry_report_close(SlopIfcGeometryReport *report);
-
 /* Opt-in partial instance validation of an already parsed file, not a strict
    STEP syntax/conformance check. OK means a report was produced, including
    invalid/indeterminate or a bind failure with null verdict. Work budget counts

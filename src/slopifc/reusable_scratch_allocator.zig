@@ -16,6 +16,9 @@ pub const ReusableScratchAllocator = struct {
     retained_bytes: usize = 0,
     high_water_bytes: usize = 0,
     last_failure_was_limit: bool = false,
+    /// Unlike the flag above, these stay set until their owner clears them.
+    limit_refused: bool = false,
+    child_refused: bool = false,
 
     pub fn init(
         child: std.mem.Allocator,
@@ -43,6 +46,14 @@ pub const ReusableScratchAllocator = struct {
     pub fn reset(self: *ReusableScratchAllocator) void {
         self.current_chunk = 0;
         for (self.chunks.items) |*chunk| chunk.end_index = 0;
+    }
+
+    /// Invalidates all outstanding allocations and returns the chunks as well.
+    pub fn release(self: *ReusableScratchAllocator) void {
+        for (self.chunks.items) |chunk| self.child.free(chunk.bytes);
+        self.chunks.clearAndFree(self.child);
+        self.current_chunk = 0;
+        self.retained_bytes = 0;
     }
 
     fn allocFromChunk(
@@ -82,12 +93,14 @@ pub const ReusableScratchAllocator = struct {
         const required = std.math.add(usize, len, alignment_slack) catch return null;
         if (required > self.limit_bytes) {
             self.last_failure_was_limit = true;
+            self.limit_refused = true;
             return null;
         }
         self.reclaimInactive(required);
         const remaining = self.limit_bytes -| self.retained_bytes;
         if (required > remaining) {
             self.last_failure_was_limit = true;
+            self.limit_refused = true;
             return null;
         }
         // Large allocations get a dedicated right-sized chunk. This prevents a
@@ -98,8 +111,14 @@ pub const ReusableScratchAllocator = struct {
         else
             self.chunk_bytes;
         const capacity = @min(preferred_capacity, remaining);
-        self.chunks.ensureUnusedCapacity(self.child, 1) catch return null;
-        const bytes = self.child.alloc(u8, capacity) catch return null;
+        self.chunks.ensureUnusedCapacity(self.child, 1) catch {
+            self.child_refused = true;
+            return null;
+        };
+        const bytes = self.child.alloc(u8, capacity) catch {
+            self.child_refused = true;
+            return null;
+        };
 
         self.retained_bytes += bytes.len;
         self.high_water_bytes = @max(self.high_water_bytes, self.retained_bytes);

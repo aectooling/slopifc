@@ -1,14 +1,14 @@
-# Native parser ABI v1
+# Native parser ABI v2
 
 The opt-in owned [analytic geometry query](analytic-geometry.md) returns exact
 curves, outlines, prisms, placements, boxes and grid axes without tessellation.
 
 `zig build native -Doptimize=ReleaseFast` installs `slopifc_native` in the build
 prefix. `include/slopifc_native.h` is the public contract for 64-bit Windows,
-macOS, and Linux callers. `slopifc_native_abi_version()` returns 1 and the
+macOS, and Linux callers. `slopifc_native_abi_version()` returns 2 and the
 package version is 0.2.3. A change to an existing signature, field offset, or
 meaning requires an ABI version bump. Additive exports preserve the version.
-Clients must check it before calling any other operation. The
+Clients must check the version before calling any other operation. The
 `slopifc_native_edit_*` functions have a version of their own:
 `slopifc_native_edit_abi_version()` returns 2. Their descriptors carry version 1.
 
@@ -70,10 +70,10 @@ A null output and zero capacity probes the required count. A short buffer
 returns `SLOPIFC_BUFFER_TOO_SMALL`, reports the full count, and writes no rows.
 Both reserved fields in each successful descriptor are zero.
 
-The existing geometry ABI v1 remains unchanged, including its descriptor size
-of 488 bytes and output in metres. See [native geometry](native-geometry.md).
+Geometry has its own version, `slopifc_geometry_abi_version()`, now 2. Output is
+in metres. See [native geometry](native-geometry.md).
 Prepared geometry owns its arrays and survives closing its source model.
-`slopifc_native_geometry_prepare` adds an optional cancellation owner. Requesting
+`slopifc_native_geometry_prepare` takes an optional cancellation owner. Requesting
 cancellation is atomic and may run on another thread. Preparation checks the
 request before setup and between products, returns CANCELLED, clears its output,
 and releases partially prepared buffers. Cancellation does not invalidate the
@@ -81,18 +81,16 @@ model. Tokens are one-shot and must remain alive until preparation returns.
 There are no managed callbacks during geometry preparation.
 
 Geometry failures return `SLOPIFC_GEOMETRY_ERROR` (`8`) and preserve the specific
-reason in the last-error text. With diagnostics off (the plain prepare calls) or
-best effort, failures that belong to one product do not fail the call: an
+reason in the last-error text. With diagnostics off or in best effort, failures that belong to one product do not fail the call: an
 unsupported or malformed Boolean, a cycle or the 65,536-node Boolean limit
 skips that item, and a failed final precision check, a per-item work or size
 limit, or a curve segment cap excludes that product. The call then succeeds
-without it, and a best-effort report records the reason. Whole-result geometry
+without it, the descriptor counts it in `products_left_out`, and a best-effort
+report records the reason. Whole-result geometry
 and size limits still return `8`. In strict mode, per-product resource limits
-return `8` and incomplete coverage returns `9`. Descriptor layouts and status
-values remain unchanged.
-
-The additive reported preparation API returns `SLOPIFC_INCOMPLETE_GEOMETRY` (9)
-for strict coverage rejection and retains a separately owned report on failure.
+return `8` and incomplete coverage returns `9`,
+`SLOPIFC_INCOMPLETE_GEOMETRY`. A report is owned separately and is kept on
+failure.
 Successful report JSON reads preserve the original error text. See
 [owned geometry reports](geometry-report-bindings.md) for ownership and options.
 

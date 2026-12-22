@@ -53,7 +53,15 @@ class Descriptor(c.Structure):  # SlopIfcRenderDescriptor
             "batch_geometry_indices", "batch_material_indices", "batch_instance_offsets", "batch_instance_counts",
             "batch_flags", "material_rgba", "material_name_data", "material_name_offsets", "entity_express_ids",
             "entity_type_ids", "model_origin", "world_from_model", "model_bounds", "vertex_chunks", "index_chunks",
-            "geometry_vertex_chunk_indices", "geometry_index_chunk_indices")]
+            "geometry_vertex_chunk_indices", "geometry_index_chunk_indices")] + [(name, c.c_uint64) for name in (
+            "products_with_body", "products_emitted", "products_left_out")]
+
+
+class GeometryOptions(c.Structure):  # SlopIfcGeometryOptions
+    _fields_ = [(name, c.c_uint32) for name in (
+        "abi_version", "descriptor_size", "flags", "workers", "instancing", "mode")] + [
+        ("diagnostic_capacity", c.c_uint64), ("selected", c.c_uint32), ("reserved", c.c_uint32),
+        ("express_ids", c.c_void_p), ("express_id_count", c.c_uint64), ("curve_quality", c.c_void_p)]
 
 
 class TableText(c.Structure):
@@ -224,10 +232,11 @@ def columns(handle):
 
 def geometry(handle, flags):
     prepared = c.c_void_p()
-    call("slopifc_native_geometry_prepare", handle, c.c_uint32(flags), None, c.byref(prepared))
+    options = GeometryOptions(1, c.sizeof(GeometryOptions), flags)
+    call("slopifc_native_geometry_prepare", handle, c.byref(options), None, c.byref(prepared), None)
     try:
         d = lib.slopifc_geometry_descriptor(prepared).contents
-        assert (d.abi_version, d.descriptor_size) == (1, c.sizeof(Descriptor))
+        assert (d.abi_version, d.descriptor_size) == (2, c.sizeof(Descriptor))
         u32 = {name: getattr(d, name).read(c.c_uint32) for name, kind in Descriptor._fields_ if kind is Span}
         vertex_chunks = [chunk.read(c.c_float) for chunk in d.vertex_chunks.read(Span)]
         index_chunks = [chunk.read(c.c_uint32) for chunk in d.index_chunks.read(Span)]

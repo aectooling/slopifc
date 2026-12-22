@@ -29,11 +29,11 @@ internal sealed class GeometryHandle : SafeHandleZeroOrMinusOneIsInvalid
 internal static partial class Native
 {
     // Validate the fixed header before reading a version-dependent payload.
-    internal static T ReadDescriptor<T>(nint pointer) where T : unmanaged
+    internal static T ReadDescriptor<T>(nint pointer, uint version) where T : unmanaged
     {
         if (pointer == 0) throw new IfcException("Native descriptor is missing.");
         ValidateDescriptor((uint)Marshal.ReadInt32(pointer), (uint)Marshal.ReadInt32(pointer, 4),
-            0, (uint)Marshal.SizeOf<T>());
+            0, (uint)Marshal.SizeOf<T>(), version);
         return Marshal.PtrToStructure<T>(pointer);
     }
     internal static unsafe ReadOnlySpan<T> ReadSpan<T>(NativeSpan span) where T : unmanaged
@@ -44,9 +44,9 @@ internal static partial class Native
     }
     internal static T[] Copy<T>(NativeSpan span) where T : unmanaged => ReadSpan<T>(span).ToArray();
     internal static string Decode(NativeSpan span) => System.Text.Encoding.UTF8.GetString(ReadSpan<byte>(span));
-    internal static void ValidateDescriptor(uint version, uint size, ulong reserved, uint expected)
+    internal static void ValidateDescriptor(uint version, uint size, ulong reserved, uint expected, uint expectedVersion = 1)
     {
-        if (version != 1 || size != expected || reserved != 0) throw new IfcException("Incompatible native descriptor.");
+        if (version != expectedVersion || size != expected || reserved != 0) throw new IfcException("Incompatible native descriptor.");
     }
     internal const string Library = "slopifc_native";
     private static readonly Lazy<nint> Loaded = new(LoadLibrary);
@@ -90,7 +90,7 @@ internal static partial class Native
     private delegate uint VersionFunction();
     internal static void ValidateVersion(uint version)
     {
-        if (version != 1) throw new IfcException($"SlopIfc native ABI mismatch: managed binding requires 1, loaded {version}.");
+        if (version != 2) throw new IfcException($"SlopIfc native ABI mismatch: managed binding requires 2, loaded {version}.");
     }
     internal static void Check(uint status, CancellationToken cancellationToken = default)
     {
@@ -123,10 +123,8 @@ internal static partial class Native
     internal static partial nint GeometryDescriptor(GeometryHandle geometry);
     [LibraryImport(Library, EntryPoint = "slopifc_geometry_close")]
     internal static partial void GeometryClose(nint geometry);
-    [LibraryImport(Library, EntryPoint = "slopifc_native_geometry_prepare_reported")]
-    internal static unsafe partial uint PrepareGeometryReported(ModelHandle file, uint flags, uint mode, ulong capacity, uint selected, ulong* ids, ulong count, CancellationHandle token, out nint geometry, out nint report);
-    [LibraryImport(Library, EntryPoint = "slopifc_native_geometry_prepare_quality")]
-    internal static unsafe partial uint PrepareGeometryQuality(ModelHandle file, uint flags, uint mode, ulong capacity, uint selected, ulong* ids, ulong count, CancellationHandle token, in NativeCurveQuality quality, out nint geometry, out nint report);
+    [LibraryImport(Library, EntryPoint = "slopifc_native_geometry_prepare")]
+    internal static partial uint PrepareGeometry(ModelHandle file, in NativeGeometryOptions options, CancellationHandle token, out nint geometry, out nint report);
     [LibraryImport(Library, EntryPoint = "slopifc_native_geometry_report_json")]
     internal static partial uint GeometryReportJson(nint report, out nint bytes, out ulong length);
     [LibraryImport(Library, EntryPoint = "slopifc_native_geometry_report_close")]

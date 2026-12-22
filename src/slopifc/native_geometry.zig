@@ -19,7 +19,7 @@ pub const Span = extern struct {
 };
 
 pub const RenderDescriptor = extern struct {
-    abi_version: u32 = 1,
+    abi_version: u32 = 2,
     descriptor_size: u32 = @sizeOf(RenderDescriptor),
     feature_flags: u32 = 0,
     vertex_stride: u32 = 6,
@@ -57,6 +57,11 @@ pub const RenderDescriptor = extern struct {
     index_chunks: Span = .{},
     geometry_vertex_chunk_indices: Span = .{},
     geometry_index_chunk_indices: Span = .{},
+    /// Selected products with a body to build, those in this result, and those
+    /// that are missing from it. Counted whether or not a report was asked for.
+    products_with_body: u64 = 0,
+    products_emitted: u64 = 0,
+    products_left_out: u64 = 0,
 };
 
 pub const implementation = prepared.Implementation(Span, RenderDescriptor);
@@ -84,6 +89,19 @@ pub const allowed_flags = prepared.prepare_flag_scope_building |
     prepared.prepare_flag_subtract_openings | prepared.prepare_flag_coordinate_to_origin |
     prepared.prepare_flag_include_bounds | prepared.prepare_flag_include_normals;
 
+/// Optional inputs of `prepare`. The defaults prepare every product, as fast
+/// as the machine allows, without a report.
+pub const Options = struct {
+    express_ids: ?[]const u64 = null,
+    /// Belongs to the caller, and stays readable if preparation fails.
+    report: ?*@import("geom/diagnostics.zig").Report = null,
+    quality: ?@import("geom/curve_quality.zig").Options = null,
+    cancellation: ?*const std.atomic.Value(u32) = null,
+    execution: prepared.Execution = .{ .workers = 0 },
+    /// Conversion only: choose the frame that keeps most products.
+    auto_glb_frame: bool = false,
+};
+
 pub fn build(allocator: std.mem.Allocator, file: *IfcFile, flags: u32) !Result {
     return buildCancellable(allocator, file, flags, null);
 }
@@ -109,24 +127,25 @@ pub fn buildSelectedReported(allocator: std.mem.Allocator, file: *IfcFile, flags
 
 /// Curve quality is immutable for this preparation and its mapped-mesh cache.
 pub fn buildSelectedReportedQuality(allocator: std.mem.Allocator, file: *IfcFile, flags: u32, cancellation: ?*const std.atomic.Value(u32), express_ids: ?[]const u64, report: ?*@import("geom/diagnostics.zig").Report, quality: ?@import("geom/curve_quality.zig").Options) !Result {
-    return buildSelectedWithFrame(allocator, file, flags, cancellation, express_ids, report, quality, false);
+    return prepare(allocator, file, flags, .{ .express_ids = express_ids, .report = report, .quality = quality, .cancellation = cancellation });
 }
 
 /// Internal conversion entry: direct prepare calls retain their requested frame.
 pub fn buildSelectedForGlb(allocator: std.mem.Allocator, file: *IfcFile, flags: u32, cancellation: ?*const std.atomic.Value(u32), express_ids: ?[]const u64, report: ?*@import("geom/diagnostics.zig").Report, quality: ?@import("geom/curve_quality.zig").Options) !Result {
-    return buildSelectedWithFrame(allocator, file, flags, cancellation, express_ids, report, quality, true);
+    return prepare(allocator, file, flags, .{ .express_ids = express_ids, .report = report, .quality = quality, .cancellation = cancellation, .auto_glb_frame = true });
 }
 
-fn buildSelectedWithFrame(allocator: std.mem.Allocator, file: *IfcFile, flags: u32, cancellation: ?*const std.atomic.Value(u32), express_ids: ?[]const u64, report: ?*@import("geom/diagnostics.zig").Report, quality: ?@import("geom/curve_quality.zig").Options, auto_glb_frame: bool) !Result {
+pub fn prepare(allocator: std.mem.Allocator, file: *IfcFile, flags: u32, options: Options) !Result {
     if (flags & ~allowed_flags != 0 or flags & (prepared.prepare_flag_scope_building |
         prepared.prepare_flag_scope_analytical | prepared.prepare_flag_scope_void) == 0)
         return error.InvalidOptions;
     const schema = Schema.forName(file.header.schemaName() orelse "") orelse return error.UnsupportedSchema;
-    return (if (auto_glb_frame)
-        implementation.buildSelectedForGlb(allocator, file, EntityLookup{ .file = file, .schema = schema }, flags, cancellation, express_ids, report, quality)
+    const lookup = EntityLookup{ .file = file, .schema = schema };
+    return (if (options.auto_glb_frame)
+        implementation.buildSelectedForGlb(allocator, file, lookup, flags, options.cancellation, options.express_ids, options.report, options.quality, options.execution)
     else
-        implementation.buildSelectedReportedQuality(allocator, file, EntityLookup{ .file = file, .schema = schema }, flags, cancellation, express_ids, report, quality)) catch |err| {
-        if (report) |r| switch (err) {
+        implementation.buildSelectedReportedQuality(allocator, file, lookup, flags, options.cancellation, options.express_ids, options.report, options.quality, options.execution)) catch |err| {
+        if (options.report) |r| switch (err) {
             error.OutOfMemory => r.fatal(.out_of_memory),
             error.GeometryTooLarge => r.fatal(.resource_limit),
             error.Cancelled => r.fatal(.cancelled),
@@ -141,7 +160,7 @@ comptime {
         std.debug.assert(@sizeOf(Span) == 16);
         std.debug.assert(@offsetOf(Span, "len") == 8);
         std.debug.assert(@offsetOf(RenderDescriptor, "geometry_vertex_offsets") == 40);
-        std.debug.assert(@sizeOf(RenderDescriptor) == 488);
+        std.debug.assert(@sizeOf(RenderDescriptor) == 512);
     }
 }
 

@@ -5,7 +5,7 @@ using Microsoft.Win32.SafeHandles;
 
 namespace SlopIfc;
 
-/// <summary>Native byte budgets. Managed copies, input file storage and report snapshots are outside these limits.</summary>
+/// <summary>Native byte budgets, held by all workers together. Managed copies, input file storage and report snapshots are outside these limits.</summary>
 public sealed record GeometryBatchOptions
 {
     public ulong TargetBytes { get; init; } = 8 * 1024 * 1024;
@@ -13,13 +13,12 @@ public sealed record GeometryBatchOptions
     public ulong ScratchLimitBytes { get; init; } = 96 * 1024 * 1024;
     public ulong ContextLimitBytes { get; init; } = 160 * 1024 * 1024;
     public ulong CacheLimitBytes { get; init; } = 64 * 1024 * 1024;
-    internal NativeBatchOptions ToNative(GeometryOptions geometry) => new()
+    internal NativeBatchLimits ToNative() => new()
     {
-        AbiVersion = 1, DescriptorSize = 64,
-        Mode = geometry.Diagnostics == GeometryDiagnosticMode.Strict ? 2u : 1u,
+        AbiVersion = 2, DescriptorSize = 48,
         TargetBytes = TargetBytes, OutputLimitBytes = OutputLimitBytes,
         ScratchLimitBytes = ScratchLimitBytes, ContextLimitBytes = ContextLimitBytes,
-        CacheLimitBytes = CacheLimitBytes, DiagnosticCapacity = geometry.DiagnosticCapacity,
+        CacheLimitBytes = CacheLimitBytes,
     };
 }
 
@@ -29,10 +28,10 @@ public readonly record struct GeometryBatchMemoryStats(ulong OutputPeakBytes, ul
     ulong ConsumerPinnedBytes, ulong ConsumerPinnedPeakBytes, ulong ControlBytes);
 
 [StructLayout(LayoutKind.Sequential)]
-internal struct NativeBatchOptions
+internal struct NativeBatchLimits
 {
-    public uint AbiVersion, DescriptorSize, Mode, Reserved;
-    public ulong TargetBytes, OutputLimitBytes, ScratchLimitBytes, ContextLimitBytes, CacheLimitBytes, DiagnosticCapacity;
+    public uint AbiVersion, DescriptorSize;
+    public ulong TargetBytes, OutputLimitBytes, ScratchLimitBytes, ContextLimitBytes, CacheLimitBytes;
 }
 [StructLayout(LayoutKind.Sequential)]
 internal struct NativeBatchMemory
@@ -70,6 +69,7 @@ internal sealed class GeometryIteratorHandle : SafeHandleZeroOrMinusOneIsInvalid
 }
 
 /// <summary>Single-pass, synchronous batch preparation. Dispose even on exhaustion or early exit.
+/// Unless Workers is one, threads prepare a bounded distance ahead between pulls.
 /// Each pull returns owned arrays with batch-local indices and origin. Retains parser storage after model disposal.</summary>
 public sealed class IfcGeometryBatches : IDisposable, IEnumerable<GeometrySnapshot>
 {
@@ -172,6 +172,18 @@ public sealed class IfcGeometryBatches : IDisposable, IEnumerable<GeometrySnapsh
             finally { if (report != 0) Native.GeometryReportClose(report); }
         }
     }
+    /// <summary>Totals over the products walked so far. After the last batch they cover everything
+    /// selected, including products left out after that batch.</summary>
+    public GeometryProductCounts GetProductCounts()
+    {
+        lock (gate)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            using var lease = new HandleLease(handle);
+            Native.Check(Native.GeometryIteratorProducts(handle.DangerousGetHandle(), out var products));
+            return products;
+        }
+    }
     public GeometryBatchMemoryStats GetMemoryStats()
     {
         lock (gate)
@@ -192,11 +204,10 @@ public sealed class IfcGeometryBatches : IDisposable, IEnumerable<GeometrySnapsh
 internal static partial class Native
 {
     [LibraryImport(Library, EntryPoint = "slopifc_native_geometry_iterator_create")]
-    internal static unsafe partial uint GeometryIteratorCreate(ModelHandle model, uint flags, uint selected,
-        ulong* ids, ulong count, in NativeBatchOptions options, out nint iterator);
-    [LibraryImport(Library, EntryPoint = "slopifc_native_geometry_iterator_create_quality")]
-    internal static unsafe partial uint GeometryIteratorCreateQuality(ModelHandle model, uint flags, uint selected,
-        ulong* ids, ulong count, in NativeBatchOptions options, in NativeCurveQuality quality, out nint iterator);
+    internal static partial uint GeometryIteratorCreate(ModelHandle model, in NativeGeometryOptions options,
+        in NativeBatchLimits limits, out nint iterator);
+    [LibraryImport(Library, EntryPoint = "slopifc_native_geometry_iterator_products")]
+    internal static partial uint GeometryIteratorProducts(nint iterator, out GeometryProductCounts products);
     [LibraryImport(Library, EntryPoint = "slopifc_native_geometry_iterator_next")]
     internal static partial uint GeometryIteratorNext(nint iterator, out nint batch);
     [LibraryImport(Library, EntryPoint = "slopifc_native_geometry_iterator_cancel")]

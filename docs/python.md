@@ -273,7 +273,7 @@ this layout:
 | `binary_len` | 64-bit `size_t` | 64 |
 | `bit_length` | `uint64_t` | 72 |
 
-The descriptor size is 80 bytes. `slopifc_c_abi_version()` returns 6. Kind
+The descriptor size is 80 bytes. `slopifc_c_abi_version()` returns 7. Kind
 values are omitted 0, derived 1, integer 2, real 3, string 4, enum 5,
 reference 6, list 7, typed wrapper 8, and binary 9.
 Status 0 means success. Error statuses are null file 1, missing entity 2, empty

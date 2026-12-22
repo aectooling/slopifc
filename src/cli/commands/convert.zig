@@ -426,6 +426,7 @@ fn write(
         return e;
     };
     var incomplete = false;
+    if (fmt.isGeometry()) try warnLeftOut(err, effective_options.diagnostics.?);
     if (default_reporting) {
         try printGeometryCoverage(err, &default_report);
         const counts = default_report.counts;
@@ -453,6 +454,14 @@ fn write(
 
     try w.print("  wrote: {s}{s}\n", .{ out_path, if (fmt == .obj) " (+ .mtl sidecar)" else "" });
     if (incomplete) return error.IncompleteGeometry;
+}
+
+/// A file with products missing looks like any other, so say so even when a
+/// report was requested.
+fn warnLeftOut(writer: *Io.Writer, report: *const slopifc.geom.diagnostics.Report) !void {
+    const products = slopifc.geom.diagnostics.Coverage.of(&report.counts);
+    if (products.left_out == 0) return;
+    try writer.print("convert: warning: {d} of {d} products with a body are missing from the output\n", .{ products.left_out, products.with_body });
 }
 
 fn printGeometryCoverage(writer: *Io.Writer, report: *const slopifc.geom.diagnostics.Report) !void {
