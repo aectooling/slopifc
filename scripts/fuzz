@@ -152,9 +152,7 @@ class Session:
         self.count["refused" if error else "edits"] += 1
         self.data = saved_bytes(self.e)
         now, state = digest(self.data), self.e.get_state()
-        if error or now != before or name in ("undo", "redo"):
-            # WASM keeps an undo step for an edit that changes nothing, the native library does not.
-            self.log.append((name, args, options, bool(error), now))
+        self.log.append((name, args, options, bool(error), now))
         if error:
             require(now == before, f"a refused {name} changed the model ({error})")
         elif name in ("undo", "redo"):

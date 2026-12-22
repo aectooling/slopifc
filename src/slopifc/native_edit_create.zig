@@ -75,7 +75,7 @@ fn publish(model: *Owner, result: *Result, old: session.Cursor, options: Options
     errdefer model.overlay.abort();
     try Cancellation.check(options.cancellation);
     try model.checkOpen();
-    const summary = try model.overlay.nativeCommit(model.base());
+    const summary = try model.overlay.commit(model.base());
     model.mutation(result, summary, old);
     return summary;
 }

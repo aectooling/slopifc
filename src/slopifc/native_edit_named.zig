@@ -565,7 +565,7 @@ fn commitStaged(model: *Owner, staged: []const Staged, products: []const u64, op
     errdefer o.abort();
     for (staged) |item| {
         try Cancellation.check(options.cancellation);
-        checks.setNative(o, model.base(), item.id, item.attribute, item.value) catch |err| {
+        checks.set(o, model.base(), item.id, item.attribute, item.value) catch |err| {
             context.request_index = item.request_index;
             context.product_index = item.product_index;
             context.entity = item.id;
@@ -580,7 +580,7 @@ fn commitStaged(model: *Owner, staged: []const Staged, products: []const u64, op
     // A staged command leaves the final checks and publication to apply_commands.
     if (model.staging) return result;
     try reserve(result, model);
-    const summary = o.nativeCommit(model.base()) catch |err| {
+    const summary = o.commit(model.base()) catch |err| {
         if (o.last_write_failure) |detail| {
             context.detail = detail;
             var i = staged.len;

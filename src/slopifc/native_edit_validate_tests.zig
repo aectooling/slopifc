@@ -54,7 +54,7 @@ fn rawEdit(owner: *Owner, context: anytype, comptime stage: fn (*Owner, @TypeOf(
     try owner.overlay.begin();
     errdefer owner.overlay.abort();
     try stage(owner, context);
-    const summary = try owner.overlay.nativeCommit(owner.base());
+    const summary = try owner.overlay.commit(owner.base());
     const result = try Result.create(2, summary.touched_ids.len);
     defer result.release();
     owner.mutation(result, summary, old);

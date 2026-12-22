@@ -470,7 +470,7 @@ pub fn publish(model: *Owner, result: *Result, old: session.Cursor, token: ?*Can
     // A staged command leaves publication to apply_commands.
     if (model.staging) return;
     try reserveTouched(result, model);
-    const summary = try model.overlay.nativeCommit(model.base());
+    const summary = try model.overlay.commit(model.base());
     model.mutation(result, summary, old);
 }
 

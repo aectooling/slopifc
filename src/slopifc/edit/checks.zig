@@ -335,12 +335,9 @@ pub fn set(o: *edit.EditOverlay, base: edit.Base, id: u64, index: u32, value: va
     return setWithValueType(o, base, id, index, value, null);
 }
 pub fn setWithValueType(o: *edit.EditOverlay, base: edit.Base, id: u64, index: u32, value: values.Value, value_type: ?[]const u8) !void {
-    return setImpl(o, base, id, index, value, value_type, false) catch |err| return if (err == error.WriteFailed) error.OutOfMemory else err;
+    return setImpl(o, base, id, index, value, value_type) catch |err| return if (err == error.WriteFailed) error.OutOfMemory else err;
 }
-pub fn setNative(o: *edit.EditOverlay, base: edit.Base, id: u64, index: u32, value: values.Value) !void {
-    return setImpl(o, base, id, index, value, null, true) catch |err| return if (err == error.WriteFailed) error.OutOfMemory else err;
-}
-fn setImpl(o: *edit.EditOverlay, base: edit.Base, id: u64, index: u32, value: values.Value, value_type: ?[]const u8, comptime skip_equal: bool) !void {
+fn setImpl(o: *edit.EditOverlay, base: edit.Base, id: u64, index: u32, value: values.Value, value_type: ?[]const u8) !void {
     if (o.pending == null) return error.NoTransaction;
     errdefer o.abort();
     const row = try rowForId(o, base, id) orelse return fail(o, id, index, .missing_entity);
@@ -419,7 +416,7 @@ fn setImpl(o: *edit.EditOverlay, base: edit.Base, id: u64, index: u32, value: va
                 !kindMatches(base.schema, base.schema.validationTable().node(base.schema.validationTypeAt(current.type_id, @intCast(index))), previous, 0))
                 return arity(o, id, index, actual, expected, true);
         }
-        if (skip_equal and std.mem.eql(u8, attr, encoded)) return;
+        if (std.mem.eql(u8, attr, encoded)) return;
         const start = @intFromPtr(attr.ptr) - @intFromPtr(old.ptr);
         const text = try std.mem.concat(o.allocator, u8, &.{ old[0..start], encoded, old[start + attr.len ..] });
         defer o.allocator.free(text);

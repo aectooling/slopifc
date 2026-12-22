@@ -2532,7 +2532,7 @@ fn lowerChain(model: *Owner, parsed: []const []Entry, wanted: *const std.StringH
     model.staging = false;
     try checkpoint(&options);
     try model.checkOpen();
-    const summary = try o.nativeCommit(model.base());
+    const summary = try o.commit(model.base());
     begun = false;
     return summary;
 }
@@ -2604,7 +2604,7 @@ fn lowerLayer(model: *Owner, planner: *Planner, minter: *Minter, options: RunOpt
         const c = planner.engine.cells.items[cn];
         if (!c.needs_write) continue;
         const e = planner.winnerEdit(cn);
-        try checks.setNative(o, base, c.holder, c.attribute, e.entry.value);
+        try checks.set(o, base, c.holder, c.attribute, e.entry.value);
     }
     const history: properties.OwnerHistory = if (planner.engine.owner_history) |id| .{ .existing = id } else .omitted;
     // Where each base set and each type's named set live after earlier units.

@@ -1043,7 +1043,7 @@ pub fn stage(model: *Owner, attr: Attribute) !void {
     if (attr.entity_id == 0) return error.InvalidEntityId;
     var decoded = try overlay.values.decode(model.budget.allocator(), try attr.value.slice());
     defer decoded.deinit();
-    try checks.setNative(&model.overlay, model.base(), attr.entity_id, attr.attribute_index, decoded.value);
+    try checks.set(&model.overlay, model.base(), attr.entity_id, attr.attribute_index, decoded.value);
 }
 
 fn commit(model: *Owner, attrs: []const Attribute, options: Options, context: *Context) !*Result {
@@ -1067,7 +1067,7 @@ fn commit(model: *Owner, attrs: []const Attribute, options: Options, context: *C
     }
     try Cancellation.check(options.cancellation);
     try model.checkOpen();
-    const summary = model.overlay.nativeCommit(model.base()) catch |err| {
+    const summary = model.overlay.commit(model.base()) catch |err| {
         if (model.overlay.last_write_failure) |detail| {
             context.detail = detail;
             var i = attrs.len;

@@ -1013,34 +1013,15 @@ pub const EditOverlay = struct {
         return (@as(u64, row) << 16) | type_id;
     }
     pub fn commit(self: *EditOverlay, base: Base) !Summary {
-        return self.commitImpl(base, null, false);
+        return self.commitWithHolderScan(base, null);
     }
     /// Internal helper path reusing a complete transaction-local holder scan.
     pub fn commitWithHolderScan(self: *EditOverlay, base: Base, scanned: ?@import("delete_check.zig").HolderScan) !Summary {
-        return self.commitImpl(base, scanned, false);
-    }
-    pub fn nativeCommit(self: *EditOverlay, base: Base) !Summary {
-        return self.commitImpl(base, null, true);
-    }
-    fn unchangedPending(self: *EditOverlay, base: Base) !bool {
-        const statement = @import("diff.zig").statement;
-        var latest = self.pending.?.latest.iterator();
-        while (latest.next()) |item| {
-            const before = self.state(base, item.key_ptr.*);
-            const after = self.pending.?.changes.items[item.value_ptr.*].next;
-            if (before != .record or after != .record) return false;
-            const old = try statement(self.bytes(base, before.record));
-            const current = try statement(self.bytes(base, after.record));
-            if (!std.mem.eql(u8, old, current)) return false;
-        }
-        return true;
-    }
-    fn commitImpl(self: *EditOverlay, base: Base, scanned: ?@import("delete_check.zig").HolderScan, comptime skip_equal: bool) !Summary {
         if (self.pending == null) return error.NoTransaction;
         errdefer self.abort();
         if (self.pending.?.bulk_batch != null) return self.commitBulk();
         try self.deferredChecks(base, scanned);
-        if (self.pending.?.header == null and (self.pending.?.changes.items.len == 0 or (skip_equal and try self.unchangedPending(base)))) {
+        if (self.pending.?.header == null and try self.unchangedPending(base)) {
             self.abort(); // Release private reservations; their IDs stay burned.
             return .{ .revision = self.revision, .touched_ids = &.{}, .relationship_records_changed = false, .geometry_affecting_changed = false };
         }
@@ -1160,6 +1141,19 @@ pub const EditOverlay = struct {
         self.cursor += 1;
         self.revision = revision;
         return self.summary(index);
+    }
+    fn unchangedPending(self: *EditOverlay, base: Base) !bool {
+        const statement = @import("diff.zig").statement;
+        var latest = self.pending.?.latest.iterator();
+        while (latest.next()) |item| {
+            const before = self.state(base, item.key_ptr.*);
+            const after = self.pending.?.changes.items[item.value_ptr.*].next;
+            if (before != .record or after != .record) return false;
+            const old = try statement(self.bytes(base, before.record));
+            const current = try statement(self.bytes(base, after.record));
+            if (!std.mem.eql(u8, old, current)) return false;
+        }
+        return true;
     }
     fn publish(self: *EditOverlay, row: u32, next: State) void {
         const was_live = if (row < self.base_rows) if (self.touched.bit_length != 0 and self.touched.isSet(row)) self.touched_map.get(row).?.live() else true else self.appendedLive(row);
