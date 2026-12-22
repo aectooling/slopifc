@@ -223,9 +223,10 @@ pub const Arena = struct {
         return total;
     }
     pub fn deinit(self: *Arena) void {
-        // Like exact source ingestion, WASM body pages live until instance disposal.
-        // Aborted chunks remain reusable throughout this model's lifetime.
-        if (!wasm) for (self.chunks.items) |chunk| self.allocator.free(chunk.bytes);
+        for (self.chunks.items) |chunk| {
+            if (chunk.bytes.len == 0) continue;
+            if (wasm) @import("memory.zig").releasePages(chunk.bytes) else self.allocator.free(chunk.bytes);
+        }
         self.chunks.deinit(self.allocator);
         self.active.deinit(self.allocator);
     }

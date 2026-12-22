@@ -1,6 +1,6 @@
 //! Immutable reverse edges keyed by base record slot, plus a committed delta
 //! of overlay rows that hold references. Index pages come from the shared
-//! edit page pool and return to it on release.
+//! page pool and return to it on release.
 const std = @import("std");
 const cold_host = @import("cold_host.zig").edit_cold_dependencies;
 const wasm_sort = cold_host.wasm_sort;

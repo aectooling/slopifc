@@ -1,8 +1,9 @@
 import { readFileSync } from 'node:fs'
 import { expect, it } from 'vitest'
 
+import { instantiateSlopIfc } from '../src/core/engine.js'
 import { createSlopIfc } from '../src/index.js'
-import { compileSlopIfcModule, planMemoryLayout, readModuleMemoryInfo } from '../src/core/runtime.js'
+import { compileSlopIfcModule, planMemoryLayout, readModuleMemoryInfo } from '../src/core/wasm-module.js'
 
 const wasmBinary = readFileSync(new URL('../dist/slopifc.wasm', import.meta.url))
 const wall = readFileSync(new URL('../../../testdata/wall_with_opening.ifc', import.meta.url))
@@ -52,6 +53,22 @@ it('uses all memory below the limit when a growth step does not fit', async () =
   for (let page = 0; page < 15; page++) expect(alloc('slopifc_wasm_alloc', 65536).status).toBe(0)
   expect(memory.buffer.byteLength).toBe((probe.initialPages + 15) * 65536)
   expect(alloc('slopifc_wasm_alloc', 65536).status).toBe(-4)
+})
+
+it('gets the pages of an edited model back when it closes', async () => {
+  const module = await compileSlopIfcModule({ wasmBinary })
+  const raw = await instantiateSlopIfc(module, planMemoryLayout(readModuleMemoryInfo(module), undefined, undefined))
+  const wallID = Number(/#(\d+)\s*=\s*IFCWALL/.exec(wall.toString('latin1'))![1])
+  let settled = 0
+  for (let cycle = 0; cycle < 60; cycle++) {
+    const { handle } = raw.open(wall)
+    raw.editBegin(handle)
+    raw.editSetTyped(handle, wallID, 2, { kind: 'string', value: 'x'.repeat(20_000) })
+    raw.editCommit(handle)
+    raw.close(handle)
+    if (cycle === 4) settled = raw.memory.buffer.byteLength
+  }
+  expect(raw.memory.buffer.byteLength).toBe(settled)
 })
 
 it('keeps the memory of a small model small', async () => {

@@ -47,5 +47,13 @@ await mkdir(dirname(destination), { recursive: true })
 const packaged = process.env.SLOPIFC_WASM_KEEP_DEBUG === '1'
   ? bytes
   : withoutDwarf(bytes)
+// A function or address the module uses but does not define becomes an import, not a link error.
+const provided = ['memory', '__indirect_function_table', '__stack_pointer', '__memory_base', '__table_base', 'slopifc_wasm_emit']
+const missing = WebAssembly.Module.imports(new WebAssembly.Module(packaged))
+  .filter(({ module, name }) => module !== 'env' || !provided.includes(name))
+if (missing.length > 0) {
+  console.error(`slopifc.wasm does not define ${missing.map(({ name }) => name).join(', ')}`)
+  process.exit(1)
+}
 await writeFile(destination, packaged)
 console.log(`copied slopifc.wasm (${packaged.length.toLocaleString()} bytes) to dist/`)

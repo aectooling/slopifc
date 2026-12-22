@@ -43,7 +43,8 @@ pub fn allocator(self: *SlabArena) std.mem.Allocator {
 
 fn allocSmall(self: *SlabArena, n: usize, alignment: Alignment) ?[*]u8 {
     var at = alignment.forward(self.cursor);
-    if (at + n > self.limit) {
+    // Not `at + n`: on wasm32 a slab can sit against the 4 GiB end.
+    if (n > self.limit -| at) {
         const slab = self.child.rawAlloc(slab_bytes, block_align, @returnAddress()) orelse return null;
         const node: *Node = @ptrCast(@alignCast(slab));
         node.* = .{ .next = self.slabs, .bytes = slab[0..slab_bytes] };
@@ -84,7 +85,7 @@ fn resize(context: *anyopaque, memory: []u8, _: Alignment, n: usize, ret: usize)
     }
     const start = @intFromPtr(memory.ptr);
     if (start + memory.len != self.cursor) return n <= memory.len;
-    if (start + n > self.limit) return false;
+    if (n > self.limit - start) return false;
     self.cursor = start + n;
     return true;
 }
@@ -153,6 +154,16 @@ test "a small request after a huge column costs one slab" {
     try testing.expectEqual(17 * slab_bytes, counted.allocated_bytes);
     a.free(column);
     try testing.expectEqual(16 * slab_bytes, counted.freed_bytes);
+}
+
+test "a request past the end of the address space is refused" {
+    const end = std.math.maxInt(usize);
+    var arena: SlabArena = .{ .child = testing.failing_allocator, .cursor = end - 127, .limit = end - 15 };
+    const a = arena.allocator();
+    const last = a.rawAlloc(16, .@"16", 0).?;
+    try testing.expect(!a.rawResize(last[0..16], .@"16", 200, 0));
+    try testing.expectEqual(null, a.rawAlloc(200, .@"16", 0));
+    try testing.expectEqual(end - 111, @intFromPtr(a.rawAlloc(96, .@"16", 0).?));
 }
 
 test "a refused block leaves the arena usable" {

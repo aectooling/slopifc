@@ -941,7 +941,8 @@ packed tarball contains JS, declarations and the WASM binary.
 ### Forward lazy value stream
 
 ABI 11 moves the schema tables into the module: editing needs
-`slopifc_wasm_edit_schema`, which earlier binaries do not export.
+`slopifc_wasm_edit_schema`, which earlier binaries do not export. Compare's
+`StatsV1` is 80 bytes.
 
 ABI 10 exposes raw editing through the private raw adapter and explicit session
 editing transitions with typed attribute commit batches and undo/redo. An
@@ -1182,7 +1183,7 @@ The build stores one u32 offset per base row plus one u32 holder row per
 resolved reference token. Every ID resolves through the model's own lookup.
 It counts and then fills in two passes. When the byte-derived edge bound does
 not fit the budget, an allocation-free measuring pass runs first. The index
-pages come from the shared edit page pool and return to it on release, cancel,
+pages come from the module's heap and return to it on release, cancel,
 or model close, where body writes and saves can reuse them.
 `retained` caps the final array bytes, `peak` the peak requested array bytes
 and `committed` the page-rounded storage; `0xffffffffffffffff` is unlimited.
