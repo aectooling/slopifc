@@ -47,6 +47,37 @@ describe('viewer store view state', () => {
     expect(isolation(store)).toEqual([[7], null])
   })
 
+  it.each([
+    ['finishes', 55], ['fails', 10], ['is cancelled', 10],
+  ])('keeps a selection that spans a loading model valid when that load %s', async (outcome, primary) => {
+    let end!: () => void
+    let started!: () => void
+    const streaming = new Promise<void>(resolve => { started = resolve })
+    const store = createViewerStore(async (name, _source, _progress, _signal, _offset, onStreamStart) => {
+      if (name === 'loaded.ifc') return fakeModel(name)
+      onStreamStart?.({ ...fakeModel(name), streaming: true })
+      return new Promise((resolve, reject) => {
+        end = () => outcome === 'finishes' ? resolve(fakeModel(name))
+          : reject(outcome === 'fails' ? new Error('Parser failed') : new DOMException('Cancelled', 'AbortError'))
+        started()
+      })
+    })
+    await store.getState().openFiles([new File([], 'loaded.ifc')], 'append')
+    const opening = store.getState().openFiles([new File([], 'large.ifc')], 'append')
+    await streaming
+    const [loaded, large] = ids(store)
+    // A double-click on an element still loading selects it; there are no bounds to frame yet.
+    const { focusToken } = store.getState()
+    store.getState().selectAndFocus({ modelId: large!, expressID: 55 })
+    expect(store.getState().focusToken).toBe(focusToken)
+    store.getState().select({ modelId: loaded!, expressID: 10 })
+    store.getState().select({ modelId: large!, expressID: 55 }, true)
+    end()
+    await opening
+    expect(store.getState().primarySelection).toEqual({ modelId: primary === 55 ? large : loaded, expressID: primary })
+    expect(store.getState().models[0]!.selected).toEqual(new Set([10]))
+  })
+
   it('resets the view when the workspace empties', async () => {
     const store = await workspace(1)
     const [first] = ids(store)

@@ -94,11 +94,13 @@ function ViewSections({ entry, expressID }: { entry: ModelEntry; expressID: numb
   const [retry, setRetry] = useState(0)
   const matches = useFind()
   useEffect(() => {
+    // The parser answers property reads only once loading ends; the loaded model then replaces this one.
+    if (model.streaming) return
     const modelId = entry.id, revision = model.revision ?? 0
     return requestElementProperties(model, expressID, value => setResult({ modelId, expressID, revision, ...value }))
   }, [model, expressID, retry, entry.id, editRevision])
   const current = result?.modelId === entry.id && result.expressID === expressID && result.revision === (model.revision ?? 0) ? result : null
-  if (!current) return <p className="istatus" role="status">Loading properties…</p>
+  if (!current) return <p className="istatus" role="status">{model.streaming ? 'Properties appear when the model has loaded.' : 'Loading properties…'}</p>
   if (current.status === 'error') return <div className="notice" role="alert"><span>Could not load properties: <span className="type-data">{current.message}</span></span>
     <button type="button" className="btn-q" onClick={() => { setResult(null); setRetry(value => value + 1) }}>Try again</button></div>
   // Class, type and storey are in the header. Identity has the rows the open
@@ -182,11 +184,11 @@ export default function Inspector({ closable }: { closable: boolean }) {
       {selections.length > 1 ? <p className="notice" role="status">Select elements from one model to edit them together.</p>
         : several ? editing ? <BulkEditProperties key={selectionKey} model={entry.model} ids={ids} adding={adding} onAdded={() => setAdding(false)} />
           : <div className="inotes"><p className="istatus">Edit the fields these {ids.length} elements share, in one undo step.</p>
-            <button type="button" className="btn-s" disabled={busy || entry.id !== activeModelId || ids.length > MAX_BULK_SELECTION} onClick={event => void launchEdit(entry.id, event.currentTarget, () => {})}>Edit common fields</button></div>
+            <button type="button" className="btn-s" disabled={busy || entry.model.streaming || entry.id !== activeModelId || ids.length > MAX_BULK_SELECTION} onClick={event => void launchEdit(entry.id, event.currentTarget, () => {})}>Edit common fields</button></div>
         : editing ? <EditProperties key={`${entry.id}:${primary.expressID}`} model={entry.model} expressID={primary.expressID} adding={adding} onAdded={() => setAdding(false)} />
           : <ViewSections key={`${entry.id}:${primary.expressID}`} entry={entry} expressID={primary.expressID} />}
     </FindQuery.Provider>
-    <div className="ifoot"><button type="button" className="btn-s" disabled={busy || selections.length > 1 || entry.id !== activeModelId || ids.length > MAX_BULK_SELECTION}
+    <div className="ifoot"><button type="button" className="btn-s" disabled={busy || entry.model.streaming || selections.length > 1 || entry.id !== activeModelId || ids.length > MAX_BULK_SELECTION}
       onClick={event => void launchEdit(entry.id, event.currentTarget, whileSelectionHolds(() => setAdding(true)))}><Plus {...ICON} size={14} />Add property set</button></div>
   </aside>
 }
@@ -196,7 +198,7 @@ function ElementHeader({ entry, id, closable }: { entry: ModelEntry; id: number;
   return <div className="ihead">
     <div className="l1"><span className="lbl">{category ? ifcClassName(category) : 'Element'}</span><span className="type-data mute">#{id}</span>
       <span className="ibs"><MoreMenu entry={entry} ids={[id]} />{closable && <Close />}</span></div>
-    <div className="l2">{name || <span className="faint">Unnamed</span>}</div>
+    <div className="l2">{name || <span className="faint">{entry.model.streaming ? 'Still loading' : 'Unnamed'}</span>}</div>
     {(type || storey) && <div className="l3">{[type, storey].filter(Boolean).join(' · ')}</div>}
   </div>
 }

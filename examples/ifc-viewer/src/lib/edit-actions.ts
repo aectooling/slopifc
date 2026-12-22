@@ -83,7 +83,7 @@ function deletion() {
   const viewer = viewerStore.getState()
   const selected = viewer.models.filter(entry => entry.selected.size > 0)
   const entry = selected.length === 1 ? selected[0] : undefined
-  if (!entry || entry.id !== viewer.activeModelId || entry.selected.size > MAX_BULK_SELECTION) return null
+  if (!entry || entry.model.streaming || entry.id !== viewer.activeModelId || entry.selected.size > MAX_BULK_SELECTION) return null
   if ([...entry.selected].some(id => entry.model.unavailableIDs?.has(id))) return null
   return { id: entry.id, model: entry.model, products: [...entry.selected] }
 }

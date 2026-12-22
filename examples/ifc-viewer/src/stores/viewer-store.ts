@@ -681,6 +681,7 @@ export function createViewerStore(loader: IfcLoader = loadIfc) {
                   : models.find((entry) => entry.id === state.activeModelId)
                 return {
                   ...modelsPatch(models, active?.id ?? null),
+                  ...(state.primarySelection?.modelId === id ? { primarySelection: firstSelection(models) } : {}),
                   ...(models.length === 0 ? { workspaceOffset: null } : {}),
                   ...(models.some(entry => entry.visible) ? {} : leaveViewTools(state)),
                   loading: null,
@@ -985,8 +986,8 @@ export function createViewerStore(loader: IfcLoader = loadIfc) {
           ...modelsPatch(models, ref.modelId),
           primarySelection: ref,
           ghost: lensGhost(state) || (state.ghost && state.primarySelection?.modelId === ref.modelId && state.primarySelection.expressID === ref.expressID),
-          ...leaveWalk(state),
-          focusToken: state.focusToken + 1,
+          // A model still loading has no element bounds to frame yet.
+          ...(active.model.streaming ? {} : { ...leaveWalk(state), focusToken: state.focusToken + 1 }),
         }
       }),
       selectAndEnterRoom: (target) => set((state) => {

@@ -1,6 +1,6 @@
-import { Matrix4, Ray, Vector3, type Plane } from 'three'
+import { BufferGeometry, DoubleSide, Matrix4, Mesh, MeshBasicMaterial, Ray, Raycaster, Sphere, Vector3, type Intersection, type Plane } from 'three'
 import type { LoadedIfc } from '../types'
-import type { ViewerRenderResources, ViewerStaticChunkGroup } from './batched-mesh-groups'
+import type { ViewerRenderGroup, ViewerRenderResources, ViewerStaticChunkGroup } from './batched-mesh-groups'
 
 /** Minimum instance count before building a flat BVH (smaller scenes raycast in <1 ms directly). */
 export const BVH_INSTANCE_THRESHOLD = 2_000
@@ -219,7 +219,7 @@ function buildStaticPickBvh(model: LoadedIfc): StaticPickBvh | null {
 function rayBoxDistance(
   ox: number, oy: number, oz: number,
   invX: number, invY: number, invZ: number,
-  bounds: Float32Array, offset: number,
+  bounds: Float32Array | Float64Array, offset: number,
   maxDist: number,
 ): number {
   const tx1 = (bounds[offset]! - ox) * invX
@@ -462,4 +462,112 @@ export function pickStaticChunksWithBvh(
   }
 
   return { solid: bestSolid, veiled: bestVeiled }
+}
+
+const slotPicker = new Mesh(new BufferGeometry(), new MeshBasicMaterial({ side: DoubleSide }))
+// Mesh.raycast must not measure the shared attributes; the box test already chose the slot.
+slotPicker.geometry.boundingSphere = new Sphere(undefined, Infinity)
+const slotMatrix = new Matrix4()
+
+/** Three's exact raycast of one drawn slot, on the live mesh's own vertices and matrices. */
+function raycastSlot(group: ViewerRenderGroup, slot: number, raycaster: Raycaster, hits: Intersection[]) {
+  const { mesh } = group
+  const { geometry } = slotPicker
+  geometry.index = mesh.geometry.index
+  geometry.attributes = mesh.geometry.attributes
+  let start = 0, count = Infinity
+  slotPicker.matrixWorld.copy(mesh.matrixWorld)
+  if (group.kind === 'static') {
+    start = group.slotIndexStarts[slot]!
+    count = group.slotIndexCounts[slot]!
+  } else if (group.kind !== 'fallback') {
+    group.mesh.getMatrixAt(slot, slotMatrix)
+    slotPicker.matrixWorld.multiply(slotMatrix)
+    if (group.kind === 'batched') ({ start, count } = group.mesh.getGeometryRangeAt(group.mesh.getGeometryIdAt(slot))!)
+  }
+  geometry.setDrawRange(start, count)
+  slotPicker.raycast(raycaster, hits)
+  geometry.index = null
+  geometry.attributes = {}
+}
+
+/**
+ * Pick one element of a model that is still streaming. Works only from what the live scene already
+ * holds and keeps nothing: every drawn instance's box against the ray, then triangles nearest first.
+ * O(drawn instances) per call, so for clicks, not hover. Same result as {@link pickStaticChunksWithBvh}.
+ */
+export function pickStreamingModel(
+  model: LoadedIfc,
+  worldRay: Ray,
+  clipping: boolean,
+  clippingPlanes: readonly Plane[],
+  hasVerticalOffsets = false,
+  near = 0,
+  far = Infinity,
+): { solid: BvhPickHit | null; veiled: BvhPickHit | null } | undefined {
+  const resources = model.renderResources
+  const renderData = model.sceneRenderData
+  const bounds = renderData?.geometries.bounds
+  if (hasVerticalOffsets || resources.disposed || !renderData || !bounds) return undefined
+  const { geometryIndices, matrices: source } = renderData.instances
+  const matrices = resources.worldMatrices
+  const rootScale = resources.rootMatrix.getMaxScaleOnAxis()
+  const { origin, direction } = worldRay
+  const invX = Math.abs(direction.x) > 1e-12 ? 1 / direction.x : 1e12
+  const invY = Math.abs(direction.y) > 1e-12 ? 1 / direction.y : 1e12
+  const invZ = Math.abs(direction.z) > 1e-12 ? 1 / direction.z : 1e12
+
+  const candidates: { distance: number; group: ViewerRenderGroup; slot: number }[] = []
+  const box = new Float64Array(6)
+  const test = (instance: number, group: ViewerRenderGroup, slot: number, quantized: number) => {
+    const m = instance * 16, b = geometryIndices[instance]! * 6
+    const cx = (bounds[b]! + bounds[b + 3]!) / 2, cy = (bounds[b + 1]! + bounds[b + 4]!) / 2, cz = (bounds[b + 2]! + bounds[b + 5]!) / 2
+    const hx = bounds[b + 3]! - cx, hy = bounds[b + 4]! - cy, hz = bounds[b + 5]! - cz
+    // Drawn vertices may lie off the source box by quantization and by Float32 rounding, before and after the root moves them.
+    const moved = Math.abs(source[m + 12]!) + Math.abs(source[m + 13]!) + Math.abs(source[m + 14]!)
+    for (let axis = 0; axis < 3; axis++) {
+      const x = matrices[m + axis]!, y = matrices[m + 4 + axis]!, z = matrices[m + 8 + axis]!, t = matrices[m + 12 + axis]!
+      const centre = x * cx + y * cy + z * cz + t
+      const half = Math.abs(x) * hx + Math.abs(y) * hy + Math.abs(z) * hz
+      const pad = quantized + 1e-5 + 5e-7 * (Math.abs(x * cx) + Math.abs(y * cy) + Math.abs(z * cz) + Math.abs(t) + half + moved)
+      box[axis] = centre - half - pad
+      box[axis + 3] = centre + half + pad
+    }
+    const distance = rayBoxDistance(origin.x, origin.y, origin.z, invX, invY, invZ, box, 0, far)
+    if (distance < far) candidates.push({ distance, group, slot })
+  }
+  for (const group of resources.groups) {
+    if (group.kind === 'fallback') {
+      if (group.visible) test(group.instanceIndex, group, 0, 0)
+    } else if (group.kind === 'instanced') {
+      group.drawnInstanceIndices.forEach((instance, slot) => test(instance, group, slot, 0))
+    } else {
+      const source = group.sourceInstanceIndices
+      const quantized = group.kind === 'static' && group.quantHalfStep ? Math.hypot(...group.quantHalfStep) * rootScale : 0
+      for (let slot = 0; slot < source.length; slot++) if (group.visibility[slot] !== 0) test(source[slot]!, group, slot, quantized)
+    }
+  }
+  candidates.sort((a, b) => a.distance - b.distance)
+
+  let solid: BvhPickHit | null = null
+  let veiled: BvhPickHit | null = null
+  const raycaster = new Raycaster(origin, direction, near, far)
+  const hits: Intersection[] = []
+  for (const { distance, group, slot } of candidates) {
+    if (solid && distance >= solid.distance) break
+    hits.length = 0
+    raycastSlot(group, slot, raycaster, hits)
+    if (!hits.length) continue
+    const expressID = resources.getExpressID(group.mesh, slot)!
+    const seeThrough = resources.isSeeThrough(expressID, group.mesh)
+    for (const hit of hits) {
+      if (clipping && !clippingPlanes.every(plane => plane.distanceToPoint(hit.point) >= 0)) continue
+      const best: BvhPickHit | null = seeThrough ? veiled : solid
+      if (best && hit.distance >= best.distance) continue
+      const next = { distance: hit.distance, point: hit.point, expressID, seeThrough }
+      if (seeThrough) veiled = next
+      else solid = next
+    }
+  }
+  return { solid, veiled }
 }

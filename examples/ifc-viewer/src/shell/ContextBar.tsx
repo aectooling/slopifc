@@ -6,7 +6,7 @@ import { useResultStore } from '../check/element-results'
 import Stepper from '../check/Stepper'
 import ShellFields from '../components/ShellFields'
 import { useEscHint } from '../hooks/use-keys'
-import { command, commandTitle, selectionIsolated, typedDimension } from '../lib/commands'
+import { command, commandTitle, selectionIsolated, selectionLoading, typedDimension } from '../lib/commands'
 import { productCategory } from '../lib/byog-preview'
 import { firstInstanceForExpressID, levelNameForExpressID, metadataTextForExpressID } from '../lib/model-lookup'
 import { topRung, WALK_SPEEDS, type WalkGait } from '../lib/walk-navigation'
@@ -129,7 +129,7 @@ function Measure({ fit }: { fit: Fit }) {
 function Section({ fit }: { fit: Fit }) {
   const bounds = useViewerStore(state => clipShown(state) ? state.cropBounds : null)
   const cut = useViewerStore(cutShown)
-  const canFit = useViewerStore(state => state.selectedGridAxes.size + state.selectedLevels.size > 0 || state.models.some(entry => entry.visible && entry.selected.size > 0))
+  const canFit = useViewerStore(state => state.selectedGridAxes.size + state.selectedLevels.size > 0 || (!selectionLoading() && state.models.some(entry => entry.visible && entry.selected.size > 0)))
   const outlinesUnavailable = useViewerStore(state => state.models.some(entry => {
     if (!entry.visible) return false
     const data = entry.model.sceneRenderData ?? entry.model.snapshot.renderData
@@ -254,7 +254,7 @@ function selectionSummary(models: ReturnType<typeof viewerStore.getState>['model
     const name = entry
       ? (entry.model.liveIdentity?.get(primary.expressID)?.Name ?? metadataTextForExpressID(entry.model, primary.expressID, 'Name') ?? '')
       : ''
-    return { count, title: ifcClassName(category ?? 'Element'), detail: [name, storey].filter(Boolean).join(' · '), id: `#${primary.expressID}` }
+    return { count, title: ifcClassName(category ?? 'Element'), detail: entry?.model.streaming ? 'Details after loading' : [name, storey].filter(Boolean).join(' · '), id: `#${primary.expressID}` }
   }
   const classes = new Map<string, number>()
   for (const entry of models) for (const id of entry.selected) {
@@ -270,7 +270,7 @@ function Selection({ fit }: { fit: Fit }) {
   const summary = selectionSummary(models, primary)
   const sceneBusy = models.some(entry => entry.visible && entry.model.sceneStatus && entry.model.sceneStatus.kind !== 'current')
   // Read on each render: the component re-renders with the models.
-  const isolated = selectionIsolated()
+  const isolated = selectionIsolated(), loading = selectionLoading()
   const viewer = viewerStore.getState()
   const hint = useEscHint()
   return <>
@@ -279,10 +279,10 @@ function Selection({ fit }: { fit: Fit }) {
       {summary.detail && <span className="ell mute">{summary.detail}</span>}
       {summary.id && <span className="data mute">{summary.id}</span>}
     </button>
-    <button type="button" className="c" disabled={sceneBusy} onClick={viewer.requestFocusSelected}>Zoom</button>
-    <button type="button" className="c" aria-pressed={isolated} title={commandTitle('view.isolate')} onClick={() => command('view.isolate').run()}>Isolate</button>
-    <button type="button" className="c" title={commandTitle('view.hide')} onClick={() => command('view.hide').run()}>Hide</button>
-    <button type="button" className="c" aria-pressed={ghost} title={commandTitle('view.ghost')} onClick={() => command('view.ghost').run()}>Ghost others</button>
+    <button type="button" className="c" disabled={sceneBusy || loading} onClick={viewer.requestFocusSelected}>Zoom</button>
+    <button type="button" className="c" disabled={loading} aria-pressed={isolated} title={commandTitle('view.isolate')} onClick={() => command('view.isolate').run()}>Isolate</button>
+    <button type="button" className="c" disabled={loading} title={commandTitle('view.hide')} onClick={() => command('view.hide').run()}>Hide</button>
+    <button type="button" className="c" disabled={loading} aria-pressed={ghost} title={commandTitle('view.ghost')} onClick={() => command('view.ghost').run()}>Ghost others</button>
     <Readout />
     <Esc fit={fit} />
   </>

@@ -1,6 +1,6 @@
 import { Box3, Color, Matrix4, PerspectiveCamera, Plane, Ray, Raycaster, SRGBColorSpace, Vector3 } from 'three'
 import { describe, expect, it } from 'vitest'
-import type { IfcRenderData } from '@aectooling/slopifc-wasm'
+import { INSTANCE_FLAG_NO_INSTANCING, type IfcRenderData } from '@aectooling/slopifc-wasm'
 import {
   COLOR_BATCH_MATERIAL_THRESHOLD,
   createViewerRenderResources,
@@ -14,7 +14,7 @@ import { viewerMaterial } from './material-colors'
 import { hitFeatureEdges, snapHitFeatureEdge, toWorldFeatureEdges } from './measurement'
 import { levelNameForExpressID } from './model-lookup'
 import { isPlanExportSupported, planScene } from './plan-export'
-import { BVH_INSTANCE_THRESHOLD, pickStaticChunksWithBvh } from './raycast-bvh'
+import { BVH_INSTANCE_THRESHOLD, pickStaticChunksWithBvh, pickStreamingModel } from './raycast-bvh'
 import { SectionOutlineController } from './section-outline-controller'
 import { StreamedRenderBuilder } from './stream-render-resources'
 import { createViewerSceneRefresh } from './viewer-scene-refresh'
@@ -432,6 +432,120 @@ describe('StreamedRenderBuilder and color-batched Uint16 BatchedMesh', () => {
       unsub()
       builder.dispose()
       resources.dispose()
+    }
+  })
+
+  it('picks and highlights any mesh kind while batches still stream, and only what is drawn', () => {
+    const row = (y: number, count: number, rgba: [number, number, number, number], first: bigint) => makeBoxRenderData({
+      origin: [100, 200, 0],
+      items: Array.from({ length: count }, (_, i) => ({ expressID: first + BigInt(i), tx: i * 1.5, ty: y, tz: i % 3, rgba, materialName: `m${y}` })),
+    })
+    const reused = row(4, INSTANCE_REUSE_THRESHOLD, [0.5, 0.5, 0.5, 1], 400n)
+    const instanced = { ...reused, batches: { ...reused.batches, count: 1 } }
+    instanced.batches.instanceCounts[0] = INSTANCE_REUSE_THRESHOLD
+    instanced.instances.geometryIndices.fill(0)
+    instanced.instances.materialIndices.fill(0)
+    const fallback = row(6, 3, [0.5, 0.5, 0.5, 1], 600n)
+    fallback.batches.flags.fill(INSTANCE_FLAG_NO_INSTANCING)
+
+    const builder = new StreamedRenderBuilder()
+    builder.addBatch(row(0, 4, [0.8, 0.2, 0.1, 1], 100n))
+    const resources = builder.attachToNewResources(rootTransformFromRenderData(builder.liveRenderDataView()))
+    const model = { streaming: true, renderResources: resources, instances: [], sceneRenderData: builder.liveRenderDataView() } as unknown as LoadedIfc
+    const append = (delta: ReturnType<StreamedRenderBuilder['addBatch']>) => {
+      model.sceneRenderData = builder.liveRenderDataView()
+      resources.appendStreamedBatch(delta, model.sceneRenderData)
+    }
+    try {
+      for (const batch of [row(2, 4, [0.1, 0.5, 0.9, 0.5], 200n), instanced, fallback]) append(builder.addBatch(batch))
+      expect(new Set(resources.groups.map(group => group.kind))).toEqual(new Set(['static', 'batched', 'instanced', 'fallback']))
+
+      // Slanted rays over the whole scene agree with Three's exact raycast of every mesh.
+      const box = new Box3().setFromObject(resources.group)
+      const direction = new Vector3(0.2, -1, 0.1).normalize()
+      const raycaster = new Raycaster()
+      const picked = new Set<number>()
+      for (let x = box.min.x - 1; x < box.max.x + 1; x += 0.21) for (let z = box.min.z - 1; z < box.max.z + 1; z += 0.21) {
+        raycaster.set(new Vector3(x, box.max.y + 5, z), direction)
+        const exact = raycaster.intersectObjects(resources.groups.map(group => group.mesh), false)[0]
+        const result = pickStreamingModel(model, raycaster.ray, false, [])
+        expect(result?.solid?.expressID).toBe(exact && resources.getExpressIDForIntersection(exact))
+        if (result?.solid) { picked.add(result.solid.expressID); expect(result.solid.distance).toBe(exact!.distance) }
+      }
+      for (const id of [100, 200, 400, 600]) expect(picked).toContain(id)
+
+      // An element waiting in a tile that is not drawn yet is not picked; it is once its tile arrives.
+      append(builder.addBatch(row(8, 1, [0.8, 0.2, 0.1, 1], 800n)))
+      const over = new Ray(new Vector3(100.2, 50, -208.2), new Vector3(0, -1, 0))
+      expect(pickStreamingModel(model, over, false, [])?.solid).toBeNull()
+      append(builder.flushPendingTiles()!)
+      expect(pickStreamingModel(model, over, false, [])?.solid?.expressID).toBe(800)
+      expect(pickStreamingModel(model, over, true, [new Plane(new Vector3(0, -1, 0), -10)])?.solid).toBeNull()
+
+      // Highlighting without the slot index writes what a full repaint writes, for elements already drawn and later ones.
+      const colors = () => resources.groups.flatMap(group => group.kind === 'static' ? [...group.slotAtlas.data]
+        : group.kind === 'instanced' ? [...group.mesh.instanceColor?.array ?? []] : [])
+      const select = (dimmed: number[], ...ids: number[]) => resources.setAppearance(new Map(), new Set(dimmed), new Set(), false, new Set(ids))
+      select([], 101)
+      select([], 101, 401, 800)
+      const incremental = colors()
+      select([102], 101, 401, 800)
+      select([], 101, 401, 800)
+      expect(incremental).toEqual(colors())
+      select([])
+      expect(colors()).not.toEqual(incremental)
+    } finally {
+      builder.dispose()
+      resources.dispose()
+    }
+  })
+
+  it.each(['static', 'batched', 'instanced', 'fallback'] as const)('picks a %s mesh by its drawn edges, not by the source geometry it was rounded from', kind => {
+    const batch = (origin: number) => {
+      const data = makeBoxRenderData({
+        origin: [origin, 0, 0],
+        items: Array.from({ length: INSTANCE_REUSE_THRESHOLD }, (_, i) => ({
+          expressID: 10n + BigInt(i), tx: 0.02 + i * 1.50007, ty: 0, tz: 0, rgba: [0.5, 0.5, 0.5, kind === 'batched' ? 0.5 : 1] as [number, number, number, number], materialName: 'm',
+        })),
+      })
+      // The box of the triangle that is drawn: flat, with no slack for a rounded vertex.
+      data.geometries.bounds!.forEach((_, i, all) => { if (i % 6 === 5) all[i] = 0 })
+      if (kind === 'instanced') {
+        data.batches.instanceCounts[0] = data.instances.count
+        data.instances.geometryIndices.fill(0)
+        data.instances.materialIndices.fill(0)
+      }
+      if (kind === 'fallback') data.batches.flags.fill(INSTANCE_FLAG_NO_INSTANCING)
+      return kind === 'instanced' ? { ...data, batches: { ...data.batches, count: 1 } } : data
+    }
+    // Near the first batch; 1000 km away, where a Float32 world matrix is centimetres off; and 10 km away but moved back by the root.
+    for (const [origin, root] of [[0, 0], [1_000_000, 0], [10_000, -10_000]] as const) {
+      const builder = new StreamedRenderBuilder()
+      builder.addBatch(makeBoxRenderData({ origin: [0, 0, 0], items: [{ expressID: 1n, tx: -50, ty: 0, tz: 0, rgba: [0.8, 0.2, 0.1, 1], materialName: 'first' }] }))
+      const resources = builder.attachToNewResources(new Matrix4().makeTranslation(root, 0, 0))
+      const model = { streaming: true, renderResources: resources, instances: [], sceneRenderData: builder.liveRenderDataView() } as unknown as LoadedIfc
+      try {
+        for (const delta of [builder.addBatch(batch(origin)), builder.flushPendingTiles()]) {
+          if (!delta) continue
+          model.sceneRenderData = builder.liveRenderDataView()
+          resources.appendStreamedBatch(delta, model.sceneRenderData)
+        }
+        expect(resources.groups.some(group => group.kind === kind)).toBe(true)
+        const raycaster = new Raycaster()
+        const seen = { hit: 0, miss: 0 }
+        for (let i = 0; i < 8; i++) for (const step of [0.05, 0.01, 1e-4, 1e-5, 1e-6, 0]) for (const side of [-1, 1]) {
+          raycaster.set(new Vector3(origin + root + 0.02 + i * 1.50007 + side * step, 0.5, -1), new Vector3(0, 0, 1))
+          const exact = raycaster.intersectObjects(resources.groups.map(group => group.mesh), false)[0]
+          const solid = pickStreamingModel(model, raycaster.ray, false, [])?.solid
+          expect(solid?.expressID).toBe(exact && resources.getExpressIDForIntersection(exact))
+          expect(solid?.distance).toBe(exact?.distance)
+          seen[exact ? 'hit' : 'miss']++
+        }
+        expect(Math.min(seen.hit, seen.miss)).toBeGreaterThan(0)
+      } finally {
+        builder.dispose()
+        resources.dispose()
+      }
     }
   })
 
