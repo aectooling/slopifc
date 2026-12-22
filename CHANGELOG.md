@@ -12,6 +12,7 @@
   Editing reads the schema from the WASM module, so the package's main entry and its worker are each 450 KB smaller.
 - WebAssembly: a page that only uses worker sessions no longer bundles the engine: 192 KB of JavaScript instead of
   906 KB. The engine loads the first time it runs on the page's own thread.
+- WebAssembly: the package no longer ships source maps. They pointed at TypeScript files that are not in it.
 
 ## 0.2.3
 
