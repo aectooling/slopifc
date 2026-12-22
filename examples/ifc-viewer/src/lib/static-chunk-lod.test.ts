@@ -53,7 +53,64 @@ function draw(mesh: Mesh, distance: number) {
   return drawn
 }
 
+type Box = [x: number, y: number, z: number, dx: number, dy: number, dz: number]
+
+/** One slot per element, each a list of boxes. */
+function buildElements(elements: Box[][]) {
+  const positions: number[] = [], slots: number[] = [], indices: number[] = []
+  elements.forEach((boxes, slot) => {
+    for (const [x, y, z, dx, dy, dz] of boxes) {
+      const base = slots.length
+      for (let i = 0; i < 8; i++) {
+        positions.push(x + (i & 1 ? dx : 0), y + (i & 2 ? dy : 0), z + (i & 4 ? dz : 0))
+        slots.push(slot)
+      }
+      for (const [a, b, c, d] of [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]]) {
+        indices.push(base + a!, base + b!, base + c!, base + a!, base + c!, base + d!)
+      }
+    }
+  })
+  const p = Float32Array.from(positions), s = Float32Array.from(slots), source = Uint16Array.from(indices)
+  const built = buildChunkLod(p, s, source, 0, 0, 0)
+  /** Surface per element in square metres. */
+  const surface = (list: Uint16Array) => {
+    const areas = elements.map(() => 0)
+    const corner = (v: number) => new Vector3().fromArray(p, v * 3)
+    for (let i = 0; i < list.length; i += 3) {
+      const a = corner(list[i]!)
+      areas[s[list[i]!]!]! += corner(list[i + 1]!).sub(a).cross(corner(list[i + 2]!).sub(a)).length() / 2
+    }
+    return areas
+  }
+  return { source, built, surface }
+}
+
+const range = (count: number) => Array.from({ length: count }, (_, i) => i)
+/** A plain building the grid keeps. */
+const block: Box[] = [[0, 900, 0, 120, 60, 90]]
+
 describe('static chunk LOD', () => {
+  it.each<[string, Box[]]>([
+    ['window bands', range(30).map((i) => [0, 0, 1.6 + i * 3.02, 60, 0.3, 2.2])],
+    ['small facade panels', range(2_400).map((i) => [(i % 40) * 1.5, 0, Math.floor(i / 40) * 1.5, 1.4, 0.1, 1.4])],
+    ['a steel frame', range(60).map((i) => [(i % 20) * 10, Math.floor(i / 20) * 15, 0, 0.4, 0.4, 60])],
+  ])('keeps the surface of an element made of %s', (_name, element) => {
+    // The tiny parts drop out, which is what makes a coarse level worth having here.
+    const tiny = range(4_000).map((i): Box[] => [[(i % 80) * 3, 300 + Math.floor(i / 80) * 3, 0, 0.5, 0.5, 0.5]])
+    const { source, built, surface } = buildElements([element, block, ...tiny])
+    expect(built.lod).not.toBeNull()
+    const full = surface(source), coarse = surface(built.indices.subarray(built.lod!.start))
+    expect(coarse[0]! / full[0]!).toBeGreaterThan(0.5)
+    expect(coarse[1]! / full[1]!).toBeGreaterThan(0.5)
+  })
+
+  it('stays at full detail when a chunk consists of elements that would all vanish', () => {
+    const { source, built } = buildElements(range(1_000).map((i): Box[] => [[(i % 40) * 1.5, 0, Math.floor(i / 40) * 1.5, 1.4, 0.1, 1.4]]))
+    expect(source.length / 3).toBeGreaterThan(4_096)
+    expect(built.lod).toBeNull()
+    expect(built.indices).toBe(source)
+  })
+
   it('appends a coarse range and leaves the full-detail indices in place', () => {
     const { slots, indices, built } = makeChunk()
     const lod = built.lod!

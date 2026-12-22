@@ -14,10 +14,12 @@ import {
  * Index-only level of detail for static chunks.
  *
  * The coarse level snaps the vertices of each slot to a grid, keeps the first
- * vertex of every cell, and drops the triangles that collapse. It is an extra
- * range at the end of the chunk's own index buffer: no new vertices, materials
- * or draws, and every slot keeps its id, so selection, ghosting and visibility
- * work on it unchanged.
+ * vertex of every cell, and drops the triangles that collapse. Slots made of
+ * strips or panels thinner than the grid would lose most of their surface that
+ * way, so those keep their own triangles. The level is an extra range at the
+ * end of the chunk's own index buffer: no new vertices, materials or draws, and
+ * every slot keeps its id, so selection, ghosting and visibility work on it
+ * unchanged.
  */
 export type ChunkLod = { start: number; count: number }
 
@@ -29,6 +31,12 @@ const LOD_MAX_CELL_PIXELS = 0.7
 const MIN_CHUNK_TRIANGLES = 4_096
 /** The coarse level has to drop at least a fifth of the triangles. */
 const MAX_KEPT_SHARE = 0.8
+/** A slot that would lose more than this share of its surface keeps its own triangles. */
+const MAX_SLOT_LOSS = 0.5
+/** Slots with less surface than this (two cells, about a pixel) may lose all of it... */
+const SMALL_SLOT_AREA = 2 * LOD_CELL_SIZE ** 2
+/** ...unless they add up to more than this share of the chunk. */
+const MAX_CHUNK_LOSS = 0.25
 
 // Open-addressing table, reused for every slot. Slots are contiguous and mostly
 // small, so sizing the used part to the slot keeps the work inside the CPU cache.
@@ -93,32 +101,61 @@ function clusterVertices(
   return first
 }
 
-/** Re-index through `first`, dropping collapsed and repeated triangles. */
+function triangleArea(p: Float32Array, a: number, b: number, c: number): number {
+  a *= 3; b *= 3; c *= 3
+  const ux = p[b]! - p[a]!, uy = p[b + 1]! - p[a + 1]!, uz = p[b + 2]! - p[a + 2]!
+  const vx = p[c]! - p[a]!, vy = p[c + 1]! - p[a + 1]!, vz = p[c + 2]! - p[a + 2]!
+  const x = uy * vz - uz * vy, y = uz * vx - ux * vz, z = ux * vy - uy * vx
+  return Math.sqrt(x * x + y * y + z * z) / 2
+}
+
+/**
+ * Write the coarse triangles to `target`: re-indexed through `first`, without
+ * collapsed and repeated ones. Returns the index count and the share of the
+ * chunk's surface that is gone.
+ */
 function collapseTriangles(
+  positions: Float32Array,
   source: Uint16Array,
   slots: Float32Array,
   first: Uint16Array,
   target: Uint16Array,
-): number {
-  let count = 0
-  for (let i = 0, end = 0; i < source.length; i += 3) {
-    if (i === end) {
-      const slot = slots[source[i]!]
-      while (end < source.length && slots[source[end]!] === slot) end += 3
-      resetTable((end - i) / 3)
+): { count: number; loss: number } {
+  let count = 0, chunkArea = 0, chunkLost = 0
+  for (let begin = 0, end = 0; begin < source.length; begin = end) {
+    const slot = slots[source[begin]!]
+    while (end < source.length && slots[source[end]!] === slot) end += 3
+    resetTable((end - begin) / 3)
+    const slotStart = count
+    let area = 0, kept = 0
+    for (let i = begin; i < end; i += 3) {
+      const own = triangleArea(positions, source[i]!, source[i + 1]!, source[i + 2]!)
+      area += own
+      const a = first[source[i]!]!, b = first[source[i + 1]!]!, c = first[source[i + 2]!]!
+      if (a === b || b === c || a === c) continue
+      const low = Math.min(a, b, c), high = Math.max(a, b, c), middle = a + b + c - low - high
+      const before = entries
+      getOrInsert((low * 65536 + middle) * 65536 + high, low, middle, high, 0)
+      if (entries === before) {
+        kept += own // still covered by its twin
+        continue
+      }
+      kept += triangleArea(positions, a, b, c)
+      target[count] = a
+      target[count + 1] = b
+      target[count + 2] = c
+      count += 3
     }
-    const a = first[source[i]!]!, b = first[source[i + 1]!]!, c = first[source[i + 2]!]!
-    if (a === b || b === c || a === c) continue
-    const low = Math.min(a, b, c), high = Math.max(a, b, c), middle = a + b + c - low - high
-    const before = entries
-    getOrInsert((low * 65536 + middle) * 65536 + high, low, middle, high, 0)
-    if (entries === before) continue
-    target[count] = a
-    target[count + 1] = b
-    target[count + 2] = c
-    count += 3
+    let lost = Math.max(0, area - kept)
+    if (area > SMALL_SLOT_AREA && lost > area * MAX_SLOT_LOSS) {
+      target.set(source.subarray(begin, end), slotStart)
+      count = slotStart + end - begin
+      lost = 0
+    }
+    chunkArea += area
+    chunkLost += lost
   }
-  return count
+  return { count, loss: chunkLost / chunkArea }
 }
 
 /** Append the coarse level after the chunk's own indices, if it is worth having. */
@@ -135,8 +172,8 @@ export function buildChunkLod(
   const combined = new Uint16Array(start * 2)
   combined.set(indices)
   const first = clusterVertices(positions, slots, minX, minY, minZ)
-  const count = collapseTriangles(indices, slots, first, combined.subarray(start))
-  if (count > start * MAX_KEPT_SHARE) return { indices, lod: null }
+  const { count, loss } = collapseTriangles(positions, indices, slots, first, combined.subarray(start))
+  if (count === 0 || count > start * MAX_KEPT_SHARE || loss > MAX_CHUNK_LOSS) return { indices, lod: null }
   return { indices: combined.slice(0, start + count), lod: { start, count } }
 }
 
@@ -183,6 +220,7 @@ export function installChunkLod(mesh: Mesh, lod: ChunkLod | null): void {
   mesh.onBeforeRender = (renderer, _scene, camera) => {
     const cellPixels = LOD_CELL_SIZE / metresPerPixel(renderer, camera, mesh, mesh.geometry.boundingBox!)
     if (cellPixels < LOD_MAX_CELL_PIXELS) mesh.geometry.setDrawRange(lod.start, lod.count)
+    else mesh.geometry.setDrawRange(0, lod.start)
   }
   mesh.onAfterRender = () => { mesh.geometry.setDrawRange(0, lod.start) }
 }

@@ -883,7 +883,7 @@ describe('StreamedRenderBuilder and color-batched Uint16 BatchedMesh', () => {
         const full = { start: 0, count: idxList.length }
         expect(lod?.start).toBe(full.count)
         expect(lod!.count).toBeLessThan(full.count)
-        // No element disappears, not even the thin wall.
+        // Every element is still there, the thin wall included.
         const slots = mesh.geometry.getAttribute('aSlot').array
         const coarse = mesh.geometry.index!.array.slice(lod!.start, lod!.start + lod!.count)
         expect(new Set(Array.from(coarse, (vertex) => slots[vertex])).size).toBe(totalCount)
