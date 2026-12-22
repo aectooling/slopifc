@@ -45,6 +45,32 @@ const SPATIAL_TILE_SIZE = 750
 const STATIC_TILE_TARGET_VERTICES = 60_000
 const MAX_PENDING_TILE_VERTICES = 3_000_000
 const MAX_PENDING_TILES = 1024
+/** Quantize static chunk positions to normalized Uint16 whenever chunk span <= 2 km (<= 3 cm worst case, <= 11 mm on 750 m tiles). */
+const MAX_QUANTIZED_CHUNK_SPAN = 2_000
+/** Pool flushed tile accumulator backing arrays to cut temporary streaming heap churn. */
+const MAX_POOLED_TILES = 16
+const MAX_POOLED_TILE_FLOATS = 262_144 * 3
+/** Build a proxy LOD mesh when selective building-box simplification cuts chunk indices by >= 50%. */
+const LOD_MIN_CHUNK_INDICES = 3_000
+const LOD_MIN_INDICES_PER_BOX_SLOT = 54
+const LOD_MIN_BOX_AXIS_METERS = 1.0
+const LOD_MAX_BOX_FOOTPRINT_METERS = 100
+const LOD_MAX_BOX_HEIGHT_METERS = 180
+/** Require actual mesh volume >= 50% of its AABB so rotated thin walls, railings, stairs, and courtyards stay exact. */
+const LOD_MIN_VOLUME_FILL_RATIO = 0.50
+const LOD_MAX_INDEX_RATIO = 0.50
+/** Never quantize a chunk if any non-planar axis-aligned slot dimension is thinner than 4 quantization steps. */
+const MIN_QUANTIZED_FEATURE_STEPS = 4
+const PLANAR_AXIS_EPSILON = 1e-4
+// 12 outward-CCW triangles (36 indices) for an 8-corner AABB box.
+const BOX_LOD_INDICES = [
+  0, 3, 2, 0, 2, 1, // -Z
+  4, 5, 6, 4, 6, 7, // +Z
+  0, 4, 7, 0, 7, 3, // -X
+  1, 2, 6, 1, 6, 5, // +X
+  0, 1, 5, 0, 5, 4, // -Y
+  3, 7, 6, 3, 6, 2, // +Y
+] as const
 
 type TypedElement<A> = A extends BigUint64Array ? bigint : number
 
@@ -70,6 +96,12 @@ class GrowableTyped<A extends TypedArrayLike<TypedElement<A>>> {
   }
 
   get length() { return this.used }
+  get capacity() { return this.buffer.length }
+
+  /** Reuse backing array without reallocating. */
+  reset() {
+    this.used = 0
+  }
 
   protected ensure(extra: number) {
     const needed = this.used + extra
@@ -259,6 +291,7 @@ export function disposeStreamedDelta(delta: StreamedBatchDelta): void {
   for (const group of delta.groups) {
     if (group.kind === 'static') {
       group.mesh.geometry.dispose()
+      group.lodMesh?.geometry.dispose()
       if (ownedNewMaterials.has(group.material) && !disposedAtlases.has(group.slotAtlas)) {
         group.slotAtlas.dispose()
         disposedAtlases.add(group.slotAtlas)
@@ -329,6 +362,7 @@ export class StreamedRenderBuilder {
 
   // 750 m spatial tile accumulators for opaque single-draw static chunks
   private readonly pendingTiles = new Map<number, TileAccumulator>()
+  private readonly tilePool: TileAccumulator[] = []
   private pendingTileVertices = 0
   private readonly scratchColor = new Color()
   private staticSlotAtlas: StaticSlotAtlas | null = null
@@ -799,23 +833,33 @@ export class StreamedRenderBuilder {
   private getOrCreateTile(tileKey: number, tileX: number, tileY: number): TileAccumulator {
     let acc = this.pendingTiles.get(tileKey)
     if (acc === undefined) {
-      acc = {
-        key: tileKey,
-        originX: tileX * SPATIAL_TILE_SIZE,
-        originY: tileY * SPATIAL_TILE_SIZE,
-        originZ: 0,
-        // Start sparse tiles small (~5 KiB) so wide geographic coordinates never balloon pending RAM.
-        positions: new GrowableFloat32(128 * 3),
-        indices: new GrowableTyped(Uint32Array, 256 * 3),
-        slots: new GrowableFloat32(128),
-        slotInstanceIndices: [],
-        slotGeometryIndices: [],
-        slotMaterialIndices: [],
-        slotVertexStarts: [],
-        slotVertexCounts: [],
-        slotIndexStarts: [],
-        slotIndexCounts: [],
-        vertexCount: 0,
+      const recycled = this.tilePool.pop()
+      if (recycled !== undefined) {
+        recycled.key = tileKey
+        recycled.originX = tileX * SPATIAL_TILE_SIZE
+        recycled.originY = tileY * SPATIAL_TILE_SIZE
+        recycled.originZ = 0
+        recycled.vertexCount = 0
+        acc = recycled
+      } else {
+        acc = {
+          key: tileKey,
+          originX: tileX * SPATIAL_TILE_SIZE,
+          originY: tileY * SPATIAL_TILE_SIZE,
+          originZ: 0,
+          // Start sparse tiles small (~5 KiB) so wide geographic coordinates never balloon pending RAM.
+          positions: new GrowableFloat32(128 * 3),
+          indices: new GrowableTyped(Uint32Array, 256 * 3),
+          slots: new GrowableFloat32(128),
+          slotInstanceIndices: [],
+          slotGeometryIndices: [],
+          slotMaterialIndices: [],
+          slotVertexStarts: [],
+          slotVertexCounts: [],
+          slotIndexStarts: [],
+          slotIndexCounts: [],
+          vertexCount: 0,
+        }
       }
       this.pendingTiles.set(tileKey, acc)
     }
@@ -853,22 +897,293 @@ export class StreamedRenderBuilder {
     const { material, atlas } = this.ensureSharedStaticMaterial(newMaterials, newColorBatchedMaterials)
     const slotCount = acc.slotInstanceIndices.length
     const slotBase = atlas.allocate(slotCount)
-
-    const positions = acc.positions.toTrimmed()
+    const vCount = acc.vertexCount
+    const rawPositions = acc.positions.view()
     const rawIndices = acc.indices.view()
-    const useUint16 = acc.vertexCount <= MAX_BATCHED_VERTICES_16BIT
-    const indices = useUint16 ? Uint16Array.from(rawIndices) : acc.indices.toTrimmed()
-    const slots = acc.slots.toTrimmed()
-    if (slotBase !== 0) {
-      for (let i = 0; i < slots.length; i++) slots[i] = slots[i]! + slotBase
+    const rawSlots = acc.slots.view()
+    const indexCount = rawIndices.length
+
+    // Single pass: compute chunk tight AABB and per-slot tight AABBs (used for thin-feature quantization guard & selective proxy LOD).
+    const candidateLod = slotCount > 0 && indexCount >= LOD_MIN_CHUNK_INDICES
+    const slotBounds = slotCount > 0 ? new Float32Array(slotCount * 6) : null
+    const slotBoxify = candidateLod ? new Uint8Array(slotCount) : null
+    let minX = Infinity, minY = Infinity, minZ = Infinity
+    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity
+    let lodVertCount = 0
+    let lodIndexCount = 0
+    let boxifiedCount = 0
+    let maxBoxifiedSpan = 0
+
+    if (slotBounds !== null) {
+      for (let s = 0; s < slotCount; s++) {
+        let sMinX = Infinity, sMinY = Infinity, sMinZ = Infinity
+        let sMaxX = -Infinity, sMaxY = -Infinity, sMaxZ = -Infinity
+        const sVertCount = acc.slotVertexCounts[s]!
+        const sIdxCount = acc.slotIndexCounts[s]!
+        const vStart = acc.slotVertexStarts[s]! * 3
+        const vEnd = vStart + sVertCount * 3
+        for (let i = vStart; i < vEnd; i += 3) {
+          const x = rawPositions[i]!
+          const y = rawPositions[i + 1]!
+          const z = rawPositions[i + 2]!
+          if (x < sMinX) sMinX = x
+          if (x > sMaxX) sMaxX = x
+          if (y < sMinY) sMinY = y
+          if (y > sMaxY) sMaxY = y
+          if (z < sMinZ) sMinZ = z
+          if (z > sMaxZ) sMaxZ = z
+        }
+        const bo = s * 6
+        slotBounds[bo] = sMinX
+        slotBounds[bo + 1] = sMinY
+        slotBounds[bo + 2] = sMinZ
+        slotBounds[bo + 3] = sMaxX
+        slotBounds[bo + 4] = sMaxY
+        slotBounds[bo + 5] = sMaxZ
+        if (sMinX < minX) minX = sMinX
+        if (sMaxX > maxX) maxX = sMaxX
+        if (sMinY < minY) minY = sMinY
+        if (sMaxY > maxY) maxY = sMaxY
+        if (sMinZ < minZ) minZ = sMinZ
+        if (sMaxZ > maxZ) maxZ = sMaxZ
+
+        if (slotBoxify !== null) {
+          const dx = sMaxX - sMinX
+          const dy = sMaxY - sMinY
+          const dz = sMaxZ - sMinZ
+          // Only boxify compact volumetric buildings (never flat roads/parks/shorelines, bridges,
+          // >180 m supertalls, or thin rotated walls / stairs / courtyards with <50% AABB volume fill).
+          // Tile-local coordinates are Z-up (dx/dy = footprint, dz = height).
+          let canBoxify = sVertCount > 8
+            && sIdxCount > LOD_MIN_INDICES_PER_BOX_SLOT
+            && dx >= LOD_MIN_BOX_AXIS_METERS && dy >= LOD_MIN_BOX_AXIS_METERS && dz >= LOD_MIN_BOX_AXIS_METERS
+            && dx <= LOD_MAX_BOX_FOOTPRINT_METERS && dy <= LOD_MAX_BOX_FOOTPRINT_METERS && dz <= LOD_MAX_BOX_HEIGHT_METERS
+          if (canBoxify) {
+            const boxVol = dx * dy * dz
+            const iStart = acc.slotIndexStarts[s]!
+            const iEnd = iStart + sIdxCount
+            let signedVol6 = 0
+            // Compute signed volume relative to (sMinX, sMinY, sMinZ) so open-bottom buildings on z=sMinZ are exact.
+            for (let i = iStart; i < iEnd; i += 3) {
+              const ia = rawIndices[i]! * 3
+              const ib = rawIndices[i + 1]! * 3
+              const ic = rawIndices[i + 2]! * 3
+              const ax = rawPositions[ia]! - sMinX, ay = rawPositions[ia + 1]! - sMinY, az = rawPositions[ia + 2]! - sMinZ
+              const bx = rawPositions[ib]! - sMinX, by = rawPositions[ib + 1]! - sMinY, bz = rawPositions[ib + 2]! - sMinZ
+              const cx = rawPositions[ic]! - sMinX, cy = rawPositions[ic + 1]! - sMinY, cz = rawPositions[ic + 2]! - sMinZ
+              signedVol6 += ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx)
+            }
+            if (Math.abs(signedVol6) < boxVol * 6 * LOD_MIN_VOLUME_FILL_RATIO) {
+              canBoxify = false
+            }
+          }
+          if (canBoxify) {
+            slotBoxify[s] = 1
+            lodVertCount += 8
+            lodIndexCount += 36
+            boxifiedCount++
+            const span = Math.max(dx, dy, dz)
+            if (span > maxBoxifiedSpan) maxBoxifiedSpan = span
+          } else {
+            lodVertCount += sVertCount
+            lodIndexCount += sIdxCount
+          }
+        }
+      }
     }
 
+    const buildLod = slotBounds !== null
+      && slotBoxify !== null
+      && boxifiedCount > 0
+      && lodVertCount <= MAX_BATCHED_VERTICES_16BIT
+      && lodIndexCount <= indexCount * LOD_MAX_INDEX_RATIO
+
+    const spanX = maxX - minX
+    const spanY = maxY - minY
+    const spanZ = maxZ - minZ
+    const maxSpan = Math.max(spanX, spanY, spanZ)
+    let useQuantized = Number.isFinite(minX + maxX + minY + maxY + minZ + maxZ)
+      && maxSpan <= MAX_QUANTIZED_CHUNK_SPAN
+    if (useQuantized && slotBounds !== null) {
+      const minThickX = (spanX / 65535) * MIN_QUANTIZED_FEATURE_STEPS
+      const minThickY = (spanY / 65535) * MIN_QUANTIZED_FEATURE_STEPS
+      const minThickZ = (spanZ / 65535) * MIN_QUANTIZED_FEATURE_STEPS
+      for (let s = 0; s < slotCount; s++) {
+        const bo = s * 6
+        const dx = slotBounds[bo + 3]! - slotBounds[bo]!
+        const dy = slotBounds[bo + 4]! - slotBounds[bo + 1]!
+        const dz = slotBounds[bo + 5]! - slotBounds[bo + 2]!
+        if (
+          (dx > PLANAR_AXIS_EPSILON && dx < minThickX)
+          || (dy > PLANAR_AXIS_EPSILON && dy < minThickY)
+          || (dz > PLANAR_AXIS_EPSILON && dz < minThickZ)
+        ) {
+          useQuantized = false
+          break
+        }
+      }
+    }
+
+    const sx = spanX > 1e-6 ? spanX : 1
+    const sy = spanY > 1e-6 ? spanY : 1
+    const sz = spanZ > 1e-6 ? spanZ : 1
+    const invX = spanX > 1e-6 ? 65535 / spanX : 0
+    const invY = spanY > 1e-6 ? 65535 / spanY : 0
+    const invZ = spanZ > 1e-6 ? 65535 / spanZ : 0
+
+    let positionBytes: number
     const geometry = new BufferGeometry()
-    geometry.setAttribute('position', new BufferAttribute(positions, 3))
+    let quantOrigin: readonly [number, number, number] | undefined
+    let quantScale: readonly [number, number, number] | undefined
+    let quantHalfStep: readonly [number, number, number] | undefined
+    if (useQuantized) {
+      const qPositions = new Uint16Array(vCount * 3)
+      for (let i = 0; i < rawPositions.length; i += 3) {
+        const qx = ((rawPositions[i]! - minX) * invX + 0.5) | 0
+        const qy = ((rawPositions[i + 1]! - minY) * invY + 0.5) | 0
+        const qz = ((rawPositions[i + 2]! - minZ) * invZ + 0.5) | 0
+        qPositions[i] = qx < 0 ? 0 : qx > 65535 ? 65535 : qx
+        qPositions[i + 1] = qy < 0 ? 0 : qy > 65535 ? 65535 : qy
+        qPositions[i + 2] = qz < 0 ? 0 : qz > 65535 ? 65535 : qz
+      }
+      geometry.setAttribute('position', new BufferAttribute(qPositions, 3, true))
+      geometry.boundingBox = new Box3(
+        new Vector3(0, 0, 0),
+        new Vector3(spanX > 1e-6 ? 1 : 0, spanY > 1e-6 ? 1 : 0, spanZ > 1e-6 ? 1 : 0),
+      )
+      geometry.boundingSphere = geometry.boundingBox.getBoundingSphere(new Sphere())
+      quantOrigin = [minX, minY, minZ]
+      quantScale = [sx, sy, sz]
+      quantHalfStep = [
+        spanX > 1e-6 ? (sx * 0.5) / 65535 : 0,
+        spanY > 1e-6 ? (sy * 0.5) / 65535 : 0,
+        spanZ > 1e-6 ? (sz * 0.5) / 65535 : 0,
+      ]
+      positionBytes = qPositions.byteLength
+    } else {
+      const fPositions = new Float32Array(rawPositions.length)
+      fPositions.set(rawPositions)
+      geometry.setAttribute('position', new BufferAttribute(fPositions, 3))
+      geometry.boundingBox = new Box3(new Vector3(minX, minY, minZ), new Vector3(maxX, maxY, maxZ))
+      geometry.boundingSphere = geometry.boundingBox.getBoundingSphere(new Sphere())
+      positionBytes = fPositions.byteLength
+    }
+
+    const useUint16 = vCount <= MAX_BATCHED_VERTICES_16BIT
+    const indices = useUint16 ? Uint16Array.from(rawIndices) : Uint32Array.from(rawIndices)
+    const slots = new Float32Array(vCount)
+    if (slotBase === 0) {
+      slots.set(rawSlots)
+    } else {
+      for (let i = 0; i < vCount; i++) slots[i] = rawSlots[i]! + slotBase
+    }
+
     geometry.setAttribute('aSlot', new BufferAttribute(slots, 1, false))
     geometry.setIndex(new BufferAttribute(indices, 1))
-    geometry.computeBoundingBox()
-    geometry.computeBoundingSphere()
+
+    // Optional selective proxy LOD geometry: compact volumetric buildings (1..100 m footprint, <=180 m height,
+    // >18 tris, >=50% volume fill) become 12-tri AABB boxes while terrain/roads/shorelines/parks/rotated walls/supertalls keep exact triangles.
+    let lodMesh: Mesh | undefined
+    let lodBytes = 0
+    // Use the MAXIMUM boxified span so no simplified building in the chunk ever exceeds the 5 px threshold.
+    const lodRepresentativeSize = buildLod && boxifiedCount > 0
+      ? Math.max(1, maxBoxifiedSpan)
+      : 0
+    if (buildLod && slotBounds !== null && slotBoxify !== null) {
+      const lodIndices = new Uint16Array(lodIndexCount)
+      const lodSlots = new Float32Array(lodVertCount)
+      const lodGeometry = new BufferGeometry()
+      const srcQPos = useQuantized ? (geometry.getAttribute('position').array as Uint16Array) : null
+      let vCursor = 0
+      let iCursor = 0
+      if (useQuantized && srcQPos !== null) {
+        const lodPos = new Uint16Array(lodVertCount * 3)
+        for (let s = 0; s < slotCount; s++) {
+          const globalSlot = slotBase + s
+          if (slotBoxify[s] === 1) {
+            const bo = s * 6
+            const qx0 = Math.max(0, Math.min(65535, ((slotBounds[bo]! - minX) * invX + 0.5) | 0))
+            const qy0 = Math.max(0, Math.min(65535, ((slotBounds[bo + 1]! - minY) * invY + 0.5) | 0))
+            const qz0 = Math.max(0, Math.min(65535, ((slotBounds[bo + 2]! - minZ) * invZ + 0.5) | 0))
+            const qx1 = Math.max(0, Math.min(65535, ((slotBounds[bo + 3]! - minX) * invX + 0.5) | 0))
+            const qy1 = Math.max(0, Math.min(65535, ((slotBounds[bo + 4]! - minY) * invY + 0.5) | 0))
+            const qz1 = Math.max(0, Math.min(65535, ((slotBounds[bo + 5]! - minZ) * invZ + 0.5) | 0))
+            const p = vCursor * 3
+            lodPos[p] = qx0; lodPos[p + 1] = qy0; lodPos[p + 2] = qz0
+            lodPos[p + 3] = qx1; lodPos[p + 4] = qy0; lodPos[p + 5] = qz0
+            lodPos[p + 6] = qx1; lodPos[p + 7] = qy1; lodPos[p + 8] = qz0
+            lodPos[p + 9] = qx0; lodPos[p + 10] = qy1; lodPos[p + 11] = qz0
+            lodPos[p + 12] = qx0; lodPos[p + 13] = qy0; lodPos[p + 14] = qz1
+            lodPos[p + 15] = qx1; lodPos[p + 16] = qy0; lodPos[p + 17] = qz1
+            lodPos[p + 18] = qx1; lodPos[p + 19] = qy1; lodPos[p + 20] = qz1
+            lodPos[p + 21] = qx0; lodPos[p + 22] = qy1; lodPos[p + 23] = qz1
+            lodSlots.fill(globalSlot, vCursor, vCursor + 8)
+            for (let k = 0; k < 36; k++) lodIndices[iCursor + k] = vCursor + BOX_LOD_INDICES[k]!
+            vCursor += 8
+            iCursor += 36
+          } else {
+            const sVStart = acc.slotVertexStarts[s]!
+            const sVCount = acc.slotVertexCounts[s]!
+            const sIStart = acc.slotIndexStarts[s]!
+            const sICount = acc.slotIndexCounts[s]!
+            lodPos.set(srcQPos.subarray(sVStart * 3, (sVStart + sVCount) * 3), vCursor * 3)
+            lodSlots.fill(globalSlot, vCursor, vCursor + sVCount)
+            const vDelta = vCursor - sVStart
+            for (let k = 0; k < sICount; k++) lodIndices[iCursor + k] = rawIndices[sIStart + k]! + vDelta
+            vCursor += sVCount
+            iCursor += sICount
+          }
+        }
+        lodGeometry.setAttribute('position', new BufferAttribute(lodPos, 3, true))
+        lodBytes += lodPos.byteLength
+      } else {
+        const lodPos = new Float32Array(lodVertCount * 3)
+        for (let s = 0; s < slotCount; s++) {
+          const globalSlot = slotBase + s
+          if (slotBoxify[s] === 1) {
+            const bo = s * 6
+            const x0 = slotBounds[bo]!, y0 = slotBounds[bo + 1]!, z0 = slotBounds[bo + 2]!
+            const x1 = slotBounds[bo + 3]!, y1 = slotBounds[bo + 4]!, z1 = slotBounds[bo + 5]!
+            const p = vCursor * 3
+            lodPos[p] = x0; lodPos[p + 1] = y0; lodPos[p + 2] = z0
+            lodPos[p + 3] = x1; lodPos[p + 4] = y0; lodPos[p + 5] = z0
+            lodPos[p + 6] = x1; lodPos[p + 7] = y1; lodPos[p + 8] = z0
+            lodPos[p + 9] = x0; lodPos[p + 10] = y1; lodPos[p + 11] = z0
+            lodPos[p + 12] = x0; lodPos[p + 13] = y0; lodPos[p + 14] = z1
+            lodPos[p + 15] = x1; lodPos[p + 16] = y0; lodPos[p + 17] = z1
+            lodPos[p + 18] = x1; lodPos[p + 19] = y1; lodPos[p + 20] = z1
+            lodPos[p + 21] = x0; lodPos[p + 22] = y1; lodPos[p + 23] = z1
+            lodSlots.fill(globalSlot, vCursor, vCursor + 8)
+            for (let k = 0; k < 36; k++) lodIndices[iCursor + k] = vCursor + BOX_LOD_INDICES[k]!
+            vCursor += 8
+            iCursor += 36
+          } else {
+            const sVStart = acc.slotVertexStarts[s]!
+            const sVCount = acc.slotVertexCounts[s]!
+            const sIStart = acc.slotIndexStarts[s]!
+            const sICount = acc.slotIndexCounts[s]!
+            lodPos.set(rawPositions.subarray(sVStart * 3, (sVStart + sVCount) * 3), vCursor * 3)
+            lodSlots.fill(globalSlot, vCursor, vCursor + sVCount)
+            const vDelta = vCursor - sVStart
+            for (let k = 0; k < sICount; k++) lodIndices[iCursor + k] = rawIndices[sIStart + k]! + vDelta
+            vCursor += sVCount
+            iCursor += sICount
+          }
+        }
+        lodGeometry.setAttribute('position', new BufferAttribute(lodPos, 3))
+        lodBytes += lodPos.byteLength
+      }
+      lodGeometry.setAttribute('aSlot', new BufferAttribute(lodSlots, 1, false))
+      lodGeometry.setIndex(new BufferAttribute(lodIndices, 1))
+      lodGeometry.boundingBox = geometry.boundingBox.clone()
+      lodGeometry.boundingSphere = geometry.boundingSphere.clone()
+      lodBytes += lodSlots.byteLength + lodIndices.byteLength
+      lodMesh = new Mesh(lodGeometry, material)
+      lodMesh.matrixAutoUpdate = false
+      lodMesh.frustumCulled = true
+      lodMesh.visible = false
+      lodMesh.raycast = () => {}
+    }
 
     const color = this.scratchColor
     for (let s = 0; s < slotCount; s++) {
@@ -887,12 +1202,42 @@ export class StreamedRenderBuilder {
       acc.originX !== 0 || acc.originY !== 0 || acc.originZ !== 0
         ? [acc.originX, acc.originY, acc.originZ]
         : undefined
-    if (batchOffset !== undefined) {
+    if (useQuantized) {
+      mesh.matrix.makeScale(sx, sy, sz)
+      mesh.matrix.setPosition(acc.originX + minX, acc.originY + minY, acc.originZ + minZ)
+    } else if (batchOffset !== undefined) {
       mesh.matrix.makeTranslation(batchOffset[0], batchOffset[1], batchOffset[2])
     }
     mesh.matrixAutoUpdate = false
     mesh.matrixWorldNeedsUpdate = true
     mesh.frustumCulled = true
+    if (lodMesh !== undefined) {
+      lodMesh.matrix.copy(mesh.matrix)
+      lodMesh.matrixWorldNeedsUpdate = true
+    }
+
+    const slotInstanceIndices = acc.slotInstanceIndices
+    const slotGeometryIndices = acc.slotGeometryIndices
+    const slotVertexStarts = Uint32Array.from(acc.slotVertexStarts)
+    const slotVertexCounts = Uint32Array.from(acc.slotVertexCounts)
+    const slotIndexStarts = Uint32Array.from(acc.slotIndexStarts)
+    const slotIndexCounts = Uint32Array.from(acc.slotIndexCounts)
+
+    // Return accumulator typed scratch buffers to the pool for reuse on subsequent tiles.
+    if (this.tilePool.length < MAX_POOLED_TILES && acc.positions.capacity <= MAX_POOLED_TILE_FLOATS) {
+      acc.positions.reset()
+      acc.indices.reset()
+      acc.slots.reset()
+      acc.slotInstanceIndices = []
+      acc.slotGeometryIndices = []
+      acc.slotMaterialIndices = []
+      acc.slotVertexStarts = []
+      acc.slotVertexCounts = []
+      acc.slotIndexStarts = []
+      acc.slotIndexCounts = []
+      acc.vertexCount = 0
+      this.tilePool.push(acc)
+    }
 
     const visibility = new Uint8Array(slotCount)
     visibility.fill(1)
@@ -900,16 +1245,22 @@ export class StreamedRenderBuilder {
     const group: ViewerStaticChunkGroup = {
       kind: 'static',
       mesh,
+      ...(lodMesh === undefined ? {} : { lodMesh }),
+      lodActive: false,
+      lodRepresentativeSize,
       material,
       slotAtlas: atlas,
       slotBase,
-      sourceInstanceIndices: acc.slotInstanceIndices,
-      slotVertexStarts: Uint32Array.from(acc.slotVertexStarts),
-      slotVertexCounts: Uint32Array.from(acc.slotVertexCounts),
-      slotIndexStarts: Uint32Array.from(acc.slotIndexStarts),
-      slotIndexCounts: Uint32Array.from(acc.slotIndexCounts),
+      sourceInstanceIndices: slotInstanceIndices,
+      slotVertexStarts,
+      slotVertexCounts,
+      slotIndexStarts,
+      slotIndexCounts,
       slotAppliedOffsets: new Float32Array(slotCount),
       ...(batchOffset === undefined ? {} : { batchOffset }),
+      ...(quantOrigin === undefined ? {} : { quantOrigin }),
+      ...(quantScale === undefined ? {} : { quantScale }),
+      ...(quantHalfStep === undefined ? {} : { quantHalfStep }),
       colorBatched: true,
       visibility,
       ghosted,
@@ -921,17 +1272,17 @@ export class StreamedRenderBuilder {
     outGroups.push(group)
 
     for (let s = 0; s < slotCount; s++) {
-      const gi = acc.slotGeometryIndices[s]!
+      const gi = slotGeometryIndices[s]!
       if (!newStaticGeometryLookup.has(gi) && !this.staticGeometryLookup.has(gi)) {
         newStaticGeometryLookup.set(gi, {
           group,
           slot: s,
-          instanceIndex: acc.slotInstanceIndices[s]!,
+          instanceIndex: slotInstanceIndices[s]!,
         })
       }
     }
 
-    return positions.byteLength + indices.byteLength + slots.byteLength + slotCount * 16
+    return positionBytes + indices.byteLength + slots.byteLength + lodBytes + slotCount * 16
   }
 
   private accumulateOpaqueStaticTiles(
@@ -1588,6 +1939,7 @@ export class StreamedRenderBuilder {
     this.batchFlags.clear()
     this.scratchIndices16 = new Uint16Array(0)
     this.scratchIndices32 = new Uint32Array(0)
+    this.tilePool.length = 0
     this.staticSlotAtlas = null
     this.sharedStaticMaterial = null
   }
@@ -1600,11 +1952,13 @@ export class StreamedRenderBuilder {
     this.scratchGeometry.setIndex(null)
     this.scratchGeometry.dispose()
     this.pendingTiles.clear()
+    this.tilePool.length = 0
     this.pendingTileVertices = 0
     if (!this.transferredToResources) {
       for (const group of this.groups) {
         if (group.kind === 'static') {
           group.mesh.geometry.dispose()
+          group.lodMesh?.geometry.dispose()
         } else if (group.kind !== 'fallback') {
           group.mesh.dispose()
         }

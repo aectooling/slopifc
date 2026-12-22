@@ -142,6 +142,9 @@ type EffectResources = {
   compositePass: ShaderPass
   outputPass: OutputPass
   fxaaPass: FXAAPass
+  opaqueModelObjects: Object3D[]
+  transparentModelObjects: Object3D[]
+  overlayAndGhostObjects: Object3D[]
   dispose: () => void
 }
 
@@ -258,6 +261,9 @@ function createEffectResources(
     compositePass,
     outputPass,
     fxaaPass,
+    opaqueModelObjects: [],
+    transparentModelObjects: [],
+    overlayAndGhostObjects: [],
     dispose: () => {
       compositePass.dispose()
       outputPass.dispose()
@@ -300,23 +306,10 @@ function renderSinglePassOutline(
   resources: EffectResources,
   delta: number,
 ) {
-  const opaqueModelObjects: Object3D[] = []
-  const transparentModelObjects: Object3D[] = []
-  const overlayAndGhostObjects: Object3D[] = []
-  scene.traverseVisible((object) => {
-    if (!isDrawObject(object)) return
-    const material = (object as Mesh).material as Material | Material[] | undefined
-    const singleMat = Array.isArray(material) ? undefined : material
-    if (singleMat?.visible === false) return
-    const isStaticGhost = singleMat?.userData?.isStaticGhost === true
-    const isTransparent = singleMat?.transparent === true
-    if (isInModelGroups(object, modelRootGroups) && !isStaticGhost) {
-      if (isTransparent) transparentModelObjects.push(object)
-      else opaqueModelObjects.push(object)
-    } else {
-      overlayAndGhostObjects.push(object)
-    }
-  })
+  const { opaqueModelObjects, transparentModelObjects, overlayAndGhostObjects } = resources
+  opaqueModelObjects.length = 0
+  transparentModelObjects.length = 0
+  overlayAndGhostObjects.length = 0
 
   const previousTarget = renderer.getRenderTarget()
   const previousOverride = scene.overrideMaterial
@@ -330,6 +323,20 @@ function renderSinglePassOutline(
   let mrtDrawBuffersModified = false
 
   try {
+    scene.traverseVisible((object) => {
+      if (!isDrawObject(object)) return
+      const material = (object as Mesh).material as Material | Material[] | undefined
+      const singleMat = Array.isArray(material) ? undefined : material
+      if (singleMat?.visible === false) return
+      const isStaticGhost = singleMat?.userData?.isStaticGhost === true
+      const isTransparent = singleMat?.transparent === true
+      if (isInModelGroups(object, modelRootGroups) && !isStaticGhost) {
+        if (isTransparent) transparentModelObjects.push(object)
+        else opaqueModelObjects.push(object)
+      } else {
+        overlayAndGhostObjects.push(object)
+      }
+    })
     // Pass 1a: Render opaque models ONCE into WebGL2 MRT (lit color + view normal + DEPTH32F).
     for (let i = 0; i < transparentModelObjects.length; i++) transparentModelObjects[i]!.visible = false
     for (let i = 0; i < overlayAndGhostObjects.length; i++) overlayAndGhostObjects[i]!.visible = false
@@ -401,6 +408,9 @@ function renderSinglePassOutline(
     if (!overlaysRestoredBeforePass3) {
       for (let i = 0; i < overlayAndGhostObjects.length; i++) overlayAndGhostObjects[i]!.visible = true
     }
+    opaqueModelObjects.length = 0
+    transparentModelObjects.length = 0
+    overlayAndGhostObjects.length = 0
   }
 }
 

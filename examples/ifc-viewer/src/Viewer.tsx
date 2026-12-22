@@ -1678,7 +1678,7 @@ function CropBoxOverlay({
     if (renderResources.some(resource => resource.disposed)) return false
     faceRaycaster.ray.copy(ray)
     return !forceCropFace && faceRaycaster.intersectObjects(pickers, false).some((hit) => (
-      hit.object.visible && cropContainsPoint(bounds, hit.point)
+      renderResources.some(resource => resource.isMeshDisplayed(hit.object)) && cropContainsPoint(bounds, hit.point)
     ))
   }
   const finishCapturedInteraction = (event: ThreeEvent<PointerEvent>) => {
@@ -2412,7 +2412,7 @@ function CameraRig({
     return () => cancelAnimationFrame(request)
   }, [camera, frame, geometryMode, invalidate, size.width, size.height])
 
-  useFrame(() => {
+  useFrame((state) => {
     const authoring = authoringStore.getState()
     const plane = authoring.tool !== 'select' ? authoring.plane?.layout.bounds : undefined
     const effectiveClipBox = clipping ? clippingBox : (liveStreamBoxRef.current ?? clippingBox)
@@ -2421,6 +2421,20 @@ function CameraRig({
       clipCache.current = { scene: effectiveClipBox, plane, bounds: box && cameraClippingBounds(box) }
     }
     if (clipCache.current.bounds) applyCameraClipping(camera, clipCache.current.bounds)
+    const viewportHeightCss = sizeRef.current.height
+    if (viewportHeightCss > 0) {
+      let anyShadowLodChanged = false
+      const activeModels = viewerStore.getState().models
+      for (let i = 0; i < activeModels.length; i++) {
+        const entry = activeModels[i]!
+        if (entry.visible && !entry.model.renderResources.disposed) {
+          if (entry.model.renderResources.updateChunkLod(camera, viewportHeightCss) && entry.model.renderResources.shadowsEnabled) {
+            anyShadowLodChanged = true
+          }
+        }
+      }
+      if (anyShadowLodChanged) state.gl.shadowMap.needsUpdate = true
+    }
     const pending = pendingFrame.current
     if (pending && camera.position.distanceToSquared(pending.position) < 0.000001) {
       const box = pending.box

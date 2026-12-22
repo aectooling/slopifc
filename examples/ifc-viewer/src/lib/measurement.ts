@@ -1,4 +1,4 @@
-import { Ray, Vector3 } from 'three'
+import { BatchedMesh, BufferGeometry, InterleavedBufferAttribute, Matrix4, Mesh, Ray, Vector3, type Intersection } from 'three'
 
 export type MeasurementEdge = {
   start: Vector3
@@ -41,18 +41,27 @@ export function extractFeatureEdges(
   index: ArrayLike<number>,
   start: number,
   count: number,
+  scale: readonly [number, number, number] = [1, 1, 1],
 ): MeasurementEdge[] {
+  const sx = Math.abs(scale[0]) > 1e-12 ? Math.abs(scale[0]) : 1
+  const sy = Math.abs(scale[1]) > 1e-12 ? Math.abs(scale[1]) : 1
+  const sz = Math.abs(scale[2]) > 1e-12 ? Math.abs(scale[2]) : 1
   const vertexIds = new Map<string, number>()
+  const localPoints: Vector3[] = []
   const points: Vector3[] = []
   const weld = (bufferIndex: number) => {
-    const x = position.getX(bufferIndex)
-    const y = position.getY(bufferIndex)
-    const z = position.getZ(bufferIndex)
+    const lx = position.getX(bufferIndex)
+    const ly = position.getY(bufferIndex)
+    const lz = position.getZ(bufferIndex)
+    const x = lx * sx
+    const y = ly * sy
+    const z = lz * sz
     const key = `${Math.round(x * WELD_PRECISION)},${Math.round(y * WELD_PRECISION)},${Math.round(z * WELD_PRECISION)}`
     let id = vertexIds.get(key)
     if (id === undefined) {
       id = points.length
       vertexIds.set(key, id)
+      localPoints.push(new Vector3(lx, ly, lz))
       points.push(new Vector3(x, y, z))
     }
     return id
@@ -132,8 +141,8 @@ export function extractFeatureEdges(
     direction.normalize()
     const endVertex = extend(edge.b, direction)
     const startVertex = extend(edge.a, direction.clone().negate())
-    const start = points[startVertex]!.clone()
-    const end = points[endVertex]!.clone()
+    const start = localPoints[startVertex]!.clone()
+    const end = localPoints[endVertex]!.clone()
     merged.push({ start, end })
   }
   return merged
@@ -185,4 +194,63 @@ export function formatDistance(metres: number): string {
   if (metres < 0.01) return `${Math.round(metres * 1000)} mm`
   if (metres < 1) return `${(metres * 1000).toFixed(0)} mm`
   return `${metres.toFixed(metres < 10 ? 2 : 1)} m`
+}
+
+// Feature edges are extracted per element geometry and reused across hovers;
+// caching position.version invalidates entries when in-place offsets (e.g. Explode) mutate vertices.
+type CachedFeatureEdges = { version: number; edges: MeasurementEdge[] }
+const featureEdgeCache = new WeakMap<BufferGeometry, Map<number, CachedFeatureEdges>>()
+
+export function hitFeatureEdges(hit: Intersection): MeasurementEdge[] | null {
+  const geometry = (hit.object as Mesh).geometry
+  const index = geometry?.getIndex()
+  const position = geometry?.getAttribute('position')
+  if (geometry == null || index == null || position == null) return null
+  let start = geometry.drawRange.start
+  let count = Math.min(geometry.drawRange.count, index.count - start)
+  if (hit.object instanceof BatchedMesh) {
+    if (hit.batchId == null) return null
+    const range = hit.object.getGeometryRangeAt(hit.object.getGeometryIdAt(hit.batchId))
+    if (range == null) return null
+    start = range.start
+    count = range.count
+  }
+  let byRange = featureEdgeCache.get(geometry)
+  if (byRange === undefined) {
+    byRange = new Map()
+    featureEdgeCache.set(geometry, byRange)
+  }
+  const version = position instanceof InterleavedBufferAttribute ? position.data.version : position.version
+  const cached = byRange.get(start)
+  if (cached !== undefined && cached.version === version) return cached.edges
+  const meshScale = new Vector3().setFromMatrixScale(hit.object.matrix)
+  const edges = extractFeatureEdges(
+    position,
+    index.array as ArrayLike<number>,
+    start,
+    count,
+    [meshScale.x, meshScale.y, meshScale.z],
+  )
+  byRange.set(start, { version, edges })
+  return edges
+}
+
+/** Transform geometry-local feature edges into world metres and snap in world space (avoids anisotropic local-scale distortion). */
+export function snapHitFeatureEdge(
+  hitPoint: Vector3,
+  worldEdges: readonly MeasurementEdge[],
+  snapDistance: number,
+): MeasurementEdge | null {
+  return worldEdges.length > 0 ? nearestFeatureEdge(hitPoint, worldEdges, snapDistance) : null
+}
+
+/** Transform geometry-local feature edges to world coordinates using `worldMatrix`. */
+export function toWorldFeatureEdges(
+  localEdges: readonly MeasurementEdge[],
+  worldMatrix: Matrix4,
+): MeasurementEdge[] {
+  return localEdges.map((edge) => ({
+    start: edge.start.clone().applyMatrix4(worldMatrix),
+    end: edge.end.clone().applyMatrix4(worldMatrix),
+  }))
 }
