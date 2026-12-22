@@ -36,10 +36,10 @@ const UP = new Vector3(0, 1, 0)
 
 function isInteractiveKeyboardTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false
-  return target.isContentEditable || target.closest('input, textarea, select, button, a') !== null
+  return target.isContentEditable || target.closest('input, textarea, select, button, a, [role="listbox"], [role="combobox"], [role="menu"]') !== null
 }
 
-type Glide = { from: Vector3; to: Vector3; yaw?: [number, number]; pitch?: [number, number]; elapsed: number; seconds: number }
+type Glide = { from: Vector3; to: Vector3; yaw?: [number, number]; pitch?: [number, number]; started: number | null; seconds: number }
 type Press = { id: number; startX: number; startY: number; x: number; y: number; moved: boolean; touch: boolean }
 
 /**
@@ -69,8 +69,6 @@ export default function WalkController({ models, clippingPlanes, exploded, scene
     glide: null as Glide | null,
     landing: null as { at: Vector3; yaw?: number } | null,
     locked: false,
-    /** The browser said no to capturing the mouse: clicks go places, drags look. */
-    lockRefused: false,
     freedAt: -Infinity,
     cursor: new Vector2(),
     press: null as Press | null,
@@ -78,6 +76,9 @@ export default function WalkController({ models, clippingPlanes, exploded, scene
     /** How long the last aim took: in a large model, aiming waits until the view rests. */
     aimCost: 0,
     turnedAt: 0,
+    aimTimer: 0,
+    /** Q was the last key to move: it lands, also while its speed runs out. */
+    descending: false,
     aimStale: true,
     flashUntil: 0,
   })
@@ -110,7 +111,7 @@ export default function WalkController({ models, clippingPlanes, exploded, scene
       const turn = options.yaw === undefined ? undefined : s.yaw + Math.atan2(Math.sin(options.yaw - s.yaw), Math.cos(options.yaw - s.yaw))
       s.velocity.set(0, 0, 0)
       s.glide = {
-        from: camera.position.clone(), to, elapsed: 0,
+        from: camera.position.clone(), to, started: null,
         yaw: turn === undefined ? undefined : [s.yaw, turn],
         pitch: options.pitch === undefined ? undefined : [s.pitch, options.pitch],
         seconds: calm ? 0 : options.seconds ?? glideSeconds(camera.position.distanceTo(to)),
@@ -159,10 +160,11 @@ export default function WalkController({ models, clippingPlanes, exploded, scene
         ?? scene.standNear(centre.x, sceneBounds.max.y + 1, centre.z, height(), 8)
     }
 
+    // Browsers refuse for a moment after Esc; that is not a no.
+    const refused = () => { if (performance.now() - s.freedAt > 1500) { walkStore.setState({ dragLook: true }); s.aimStale = true; invalidate() } }
     const lock = () => {
-      if (!window.matchMedia('(hover: hover) and (pointer: fine)').matches) { s.lockRefused = true; return }
-      // Browsers refuse for a moment after Esc; that is not a no.
-      const refused = () => { if (performance.now() - s.freedAt > 1500) { s.lockRefused = true; s.aimStale = true; invalidate() } }
+      if (!window.matchMedia('(hover: hover) and (pointer: fine)').matches) { walkStore.setState({ dragLook: true }); return }
+      // Older browsers return nothing and fire pointerlockerror instead.
       try { void gl.domElement.requestPointerLock()?.catch(refused) } catch { refused() }
     }
     const land = () => {
@@ -192,6 +194,7 @@ export default function WalkController({ models, clippingPlanes, exploded, scene
       const at = (from === 'pointer' ? destination(s.cursor, 'walk')?.floor : null) ?? landingInView()
       if (!at) return
       s.landing = { at }
+      walkStore.setState({ dragLook: false })
       viewerStore.getState().setTool('walk')
       document.querySelector<HTMLElement>('.frame-canvas')?.focus({ preventScroll: true })
       lock()
@@ -204,7 +207,7 @@ export default function WalkController({ models, clippingPlanes, exploded, scene
       s.aimStale = true
       invalidate()
     }
-    return { destination, enter, eye, feet, glideTo, go, goToElevation, landingInView, lock, setGait, turn }
+    return { destination, enter, eye, feet, glideTo, go, goToElevation, landingInView, lock, refused, setGait, turn }
   }, [camera, controlsRef, gl, invalidate])
 
   useEffect(() => {
@@ -223,7 +226,7 @@ export default function WalkController({ models, clippingPlanes, exploded, scene
     const yaw = headings[0]!.clearance >= 2 ? s.yaw : clearestWalkHeading(headings, s.yaw)
     walkStore.setState({ map: false, gait: 'walk' })
     if (walking) actions.glideTo(actions.eye(at), { yaw, pitch: 0 })
-    else { s.landing = { at, yaw }; viewerStore.getState().setTool('walk') }
+    else { s.landing = { at, yaw }; walkStore.setState({ dragLook: false }); viewerStore.getState().setTool('walk') }
     document.querySelector<HTMLElement>('.frame-canvas')?.focus({ preventScroll: true })
     actions.lock()
   }), [actions])
@@ -238,13 +241,12 @@ export default function WalkController({ models, clippingPlanes, exploded, scene
       const rotation = new Euler().setFromQuaternion(camera.quaternion, 'YXZ')
       s.yaw = rotation.y
       s.pitch = clampWalkPitch(rotation.x)
-      s.lockRefused = false
       const at = s.landing?.at ?? actions.landingInView()
       const yaw = s.landing?.yaw
       s.landing = null
       if (!at) { viewerStore.getState().setTool('select'); return }
       if (controls) controls.enabled = false
-      walkStore.setState({ gait: 'walk', coach: window.matchMedia('(pointer: coarse)').matches })
+      walkStore.setState({ gait: 'walk', map: false, boost: false, coach: window.matchMedia('(pointer: coarse)').matches })
       actions.glideTo(actions.eye(at), { pitch: 0, yaw, seconds: 0.6 })
       return
     }
@@ -273,7 +275,7 @@ export default function WalkController({ models, clippingPlanes, exploded, scene
     }
     const onLockChange = () => {
       s.locked = document.pointerLockElement === canvas
-      if (s.locked) { s.lockRefused = false; walkStore.setState({ map: false }) }
+      if (s.locked) { walkStore.setState({ dragLook: false }); walkStore.setState({ map: false }) }
       else { s.freedAt = performance.now(); s.keys.clear(); walkStore.setState({ boost: false }) }
       viewerStore.getState().setWalkPointerLocked(s.locked)
       s.aimStale = true
@@ -291,7 +293,7 @@ export default function WalkController({ models, clippingPlanes, exploded, scene
     const onPointerMove = (event: PointerEvent) => {
       if (event.pointerType !== 'touch' && !s.locked) {
         s.cursor.copy(toView(event))
-        if (s.lockRefused && live.current.walking) { s.turnedAt = performance.now(); s.aimStale = true; invalidate() }
+        if (walkStore.getState().dragLook && live.current.walking) { s.turnedAt = performance.now(); s.aimStale = true; invalidate() }
       }
       const press = s.press
       if (!press || press.id !== event.pointerId || s.locked) return
@@ -306,7 +308,7 @@ export default function WalkController({ models, clippingPlanes, exploded, scene
       s.press = null
       if (press.moved || event.type !== 'pointerup' || event.button !== 0 || !live.current.walking) return
       if (s.locked) actions.go(CENTRE)
-      else if (press.touch || s.lockRefused) actions.go(toView(event))
+      else if (press.touch || walkStore.getState().dragLook) actions.go(toView(event))
       else actions.lock()
     }
     let wheel = 0
@@ -335,7 +337,7 @@ export default function WalkController({ models, clippingPlanes, exploded, scene
       }
       if (!MOVE_KEYS.has(event.code)) return
       if (!down) { s.keys.delete(event.code); s.aimStale = true; invalidate(); return }
-      if (event.ctrlKey || event.metaKey || event.altKey || isInteractiveKeyboardTarget(event.target) || modalDialogOpen() || live.current.scene.empty) return
+      if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || isInteractiveKeyboardTarget(event.target) || modalDialogOpen() || live.current.scene.empty) return
       event.preventDefault()
       s.keys.add(event.code)
       // E lifts off; from here nothing blocks the way.
@@ -350,18 +352,21 @@ export default function WalkController({ models, clippingPlanes, exploded, scene
     canvas.addEventListener('pointercancel', onPointerUp)
     canvas.addEventListener('wheel', onWheel, { passive: false })
     document.addEventListener('pointerlockchange', onLockChange)
+    document.addEventListener('pointerlockerror', actions.refused)
     document.addEventListener('mousemove', onMouseMove)
     window.addEventListener('keydown', onKey)
     window.addEventListener('keyup', onKey)
     window.addEventListener('blur', clear)
     return () => {
       window.clearTimeout(flashing)
+      window.clearTimeout(s.aimTimer)
       canvas.removeEventListener('pointerdown', onPointerDown)
       canvas.removeEventListener('pointermove', onPointerMove)
       canvas.removeEventListener('pointerup', onPointerUp)
       canvas.removeEventListener('pointercancel', onPointerUp)
       canvas.removeEventListener('wheel', onWheel)
       document.removeEventListener('pointerlockchange', onLockChange)
+      document.removeEventListener('pointerlockerror', actions.refused)
       document.removeEventListener('mousemove', onMouseMove)
       window.removeEventListener('keydown', onKey)
       window.removeEventListener('keyup', onKey)
@@ -382,11 +387,12 @@ export default function WalkController({ models, clippingPlanes, exploded, scene
       if (wait > 0) {
         if (slow && mark) mark.visible = false
         if (slow && tip) tip.hidden = true
-        window.setTimeout(invalidate, wait)
+        window.clearTimeout(s.aimTimer)
+        s.aimTimer = window.setTimeout(invalidate, wait)
         return
       }
     }
-    const aiming = still && (s.locked || s.lockRefused) && !walkStore.getState().map
+    const aiming = still && (s.locked || walkStore.getState().dragLook) && !walkStore.getState().map
     if (still && !s.aimStale) return
     s.aimStale = !still
     s.aimedAt = now
@@ -405,7 +411,7 @@ export default function WalkController({ models, clippingPlanes, exploded, scene
       const text = flash ? `${currentSpeed(walkStore.getState())} m/s` : to && to.distance > 2.5 ? `${to.distance.toFixed(1)} m` : ''
       tip.hidden = !text
       tip.textContent = text
-      const x = s.lockRefused ? s.cursor.x : 0, y = s.lockRefused ? s.cursor.y : 0
+      const x = walkStore.getState().dragLook ? s.cursor.x : 0, y = walkStore.getState().dragLook ? s.cursor.y : 0
       tip.style.left = `${(x + 1) * 50}%`
       tip.style.top = `${(1 - y) * 50}%`
     }
@@ -438,8 +444,10 @@ export default function WalkController({ models, clippingPlanes, exploded, scene
 
     if (s.glide) {
       const glide = s.glide
-      glide.elapsed += delta
-      const t = glide.seconds > 0 ? Math.min(1, glide.elapsed / glide.seconds) : 1
+      // By the clock: a slow frame rate must not stretch it, and an idle view's first delta must not skip it.
+      const now = performance.now()
+      glide.started ??= now
+      const t = glide.seconds > 0 ? Math.min(1, (now - glide.started) / 1000 / glide.seconds) : 1
       const eased = 1 - (1 - t) ** 3
       camera.position.lerpVectors(glide.from, glide.to, eased)
       if (glide.yaw) s.yaw = glide.yaw[0] + (glide.yaw[1] - glide.yaw[0]) * eased
@@ -452,13 +460,14 @@ export default function WalkController({ models, clippingPlanes, exploded, scene
       // A short ease in and out, so high speeds start and stop without a jolt.
       s.velocity.lerp(new Vector3(want.x, want.y, want.z).multiplyScalar(speed), 1 - Math.exp(-delta / 0.07))
       if (!pressing && s.velocity.lengthSq() < 0.01) s.velocity.set(0, 0, 0)
+      if (pressing) s.descending = input.vertical < 0
       if (s.velocity.lengthSq() > 0) {
         if (store.gait === 'fly') {
           const before = actions.feet()
           camera.position.addScaledVector(s.velocity, delta)
           if (sceneBounds) camera.position.y = Math.max(sceneBounds.min.y + 0.3, camera.position.y)
           // Q sets you down on the first floor it meets.
-          if (input.vertical < 0) {
+          if (s.descending) {
             const top = before + 0.02
             const floor = scene.floorBelow(camera.position.x, top, camera.position.z, Math.max(0.05, top - actions.feet()))
             if (floor !== null) {

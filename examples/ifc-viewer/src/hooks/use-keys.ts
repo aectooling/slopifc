@@ -133,7 +133,7 @@ function plainKey(event: KeyboardEvent) {
     return
   }
   if (event.ctrlKey || event.metaKey || MOVEMENT_CODES.has(event.code)) return
-  if (textControl(event.target) || (event.target instanceof Element && event.target.closest('dialog,[role="dialog"]'))) return
+  if (textControl(event.target) || (event.target instanceof Element && event.target.closest('dialog,[role="dialog"],[role="listbox"],[role="combobox"]'))) return
   // An open popover or menu takes the keys until it closes (Esc).
   if (uiStore.getState().popover) return
   const key = eventKey(event)

@@ -4,10 +4,14 @@ import { walkActions } from '../stores/walk-store'
 import { latestMiniMapCameraPose, miniMapLevelOptions, subscribeMiniMapCameraPose, type MiniMapLevelOption } from './minimap'
 import { storeyAt } from './walk-navigation'
 
-/** The active model's storeys, lowest first. */
+let cached: { of: readonly unknown[]; list: MiniMapLevelOption[] } | null = null
+
+/** The active model's storeys, lowest first; read on every camera move, so kept until its inputs change. */
 function storeys(): MiniMapLevelOption[] {
   const { models, activeModelId, explodeGap } = viewerStore.getState()
-  return miniMapLevelOptions(models, activeModelId, explodeGap)
+  const of = [models, activeModelId, explodeGap]
+  if (!cached || cached.of.some((value, index) => value !== of[index])) cached = { of, list: miniMapLevelOptions(models, activeModelId, explodeGap) }
+  return cached.list
 }
 const current = (list: readonly MiniMapLevelOption[]) => storeyAt(list, latestMiniMapCameraPose()?.floorElevation ?? 0)
 

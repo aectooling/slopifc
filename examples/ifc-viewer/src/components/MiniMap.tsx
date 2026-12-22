@@ -307,6 +307,8 @@ export default function MiniMap(props: MiniMapProps) {
     scheduled.current = null
   }, [])
 
+  // The storey drawn is the one a click goes to, however high the camera flies above it.
+  const shownElevation = (selectedLevel ?? levelOptions.find(option => option.key === displayedLevelKey))?.elevation
   const jumpToPoint = useCallback((clientX: number, clientY: number) => {
     const marker = markerRef.current
     const current = currentView.current
@@ -321,9 +323,9 @@ export default function MiniMap(props: MiniMapProps) {
     )
     requestMiniMapJump({
       ...point,
-      floorElevation: selectedLevel?.elevation ?? pose.floorElevation,
+      floorElevation: shownElevation ?? pose.floorElevation,
     })
-  }, [selectedLevel?.elevation])
+  }, [shownElevation])
 
   const pointerPosition = useCallback((element: HTMLElement, clientX: number, clientY: number) => {
     const rect = element.getBoundingClientRect()

@@ -86,6 +86,7 @@ function Walk({ fit }: { fit: Fit }) {
   const rung = useWalk(currentRung)
   const speed = useWalk(currentSpeed)
   const boost = useWalk(state => state.boost)
+  const dragLook = useWalk(state => state.dragLook)
   const top = topRung(gait)
   const hint = useEscHint()
   const change = (delta: number) => { changeSpeed(delta); toView() }
@@ -103,7 +104,7 @@ function Walk({ fit }: { fit: Fit }) {
     </span>
     {fit < 2 && <span className="c walk-hints">{locked
       ? WALK_HINTS[gait].map(([key, action]) => <span key={key}><kbd>{key}</kbd> {action}</span>)
-      : 'Click the view to look around'}</span>}
+      : dragLook ? 'Drag to look · Click to go there' : 'Click the view to look around'}</span>}
     <StoreyMenu />
     <Esc fit={fit} />
   </>
@@ -317,7 +318,7 @@ const ContextBar = forwardRef<HTMLDivElement, { maxWidth: number }>(function Con
   const selected = useViewerStore(state => state.models.reduce((count, entry) => count + entry.selected.size, 0))
   const clashKey = useClashStore(state => state.focus?.entry.key), resultKey = useResultStore(state => state.focus?.key)
   const result = clashKey ?? resultKey
-  const walk = useWalk(state => state.gait), locked = useViewerStore(state => state.walkPointerLocked), storey = useWalkStoreys().current?.key
+  const walk = useWalk(state => `${state.gait}:${state.dragLook}`), locked = useViewerStore(state => state.walkPointerLocked), storey = useWalkStoreys().current?.key
   const [readout, setReadout] = useState(false)
   const [fit, setFit] = useState<Fit>(0)
   const own = useRef<HTMLDivElement | null>(null)

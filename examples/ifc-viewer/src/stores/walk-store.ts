@@ -14,10 +14,12 @@ type WalkState = {
   map: boolean
   /** A touch screen has no crosshair and no keys: say how to move until the first touch. */
   coach: boolean
+  /** There is no mouse capture, by touch or because the browser declined: drags look, clicks go. */
+  dragLook: boolean
 }
 
 /** How Walk moves: what its context bar shows and its controller reads. */
-export const walkStore = create<WalkState>()(() => ({ gait: 'walk', walkRung: 1, flyRung: null, sceneFlyRung: 2, boost: false, map: false, coach: false }))
+export const walkStore = create<WalkState>()(() => ({ gait: 'walk', walkRung: 1, flyRung: null, sceneFlyRung: 2, boost: false, map: false, coach: false, dragLook: false }))
 export const useWalk = walkStore
 
 export const currentRung = (state: WalkState) => state.gait === 'walk' ? state.walkRung : state.flyRung ?? state.sceneFlyRung

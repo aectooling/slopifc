@@ -61,6 +61,18 @@ describe('choosing a place to stand', () => {
     expect(at.y).toBeCloseTo(0)
     expect(at.z).toBeGreaterThan(-4.7)
   })
+  it('stays on this storey when the ceiling is looked at', () => {
+    for (const along of [new Vector3(0, 1, 0), new Vector3(0, 0.94, -0.34).normalize()]) {
+      const hit = scene.look(new Vector3(0, 1.65, 0), along, 50)!
+      expect(hit.point.y).toBeCloseTo(3.8)
+      expect(scene.standAt(hit.point, along, 10)?.y).toBeCloseTo(0)
+    }
+  })
+  it('never picks a spot on the far side of a wall', () => {
+    // A shaft too narrow to stand in, with open floor all around it.
+    const shaft = createWalkScene([model([floor, ...[-0.25, 0.25].flatMap((at): Box[] => [{ size: [0.05, 3, 0.55], at: [at, 1.5, 0] }, { size: [0.55, 3, 0.05], at: [0, 1.5, at] }])])], [], false)
+    expect(shaft.standAt(new Vector3(0, 0, 0), new Vector3(0, -1, 0), 10)).toBeNull()
+  })
   it('finds the floor of the storey asked for', () => {
     expect(scene.standNear(0, 4.5, 0, 1, 2)?.y).toBeCloseTo(4)
     expect(scene.standNear(0, 0.5, 0, 1, 2)?.y).toBeCloseTo(0)

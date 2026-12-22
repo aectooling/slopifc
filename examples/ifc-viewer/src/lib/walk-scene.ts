@@ -97,15 +97,20 @@ export function createWalkScene(models: readonly WalkModel[], planes: readonly P
     return true
   }
 
-  /** The nearest place to stand around a point whose floor lies between `top` and `depth` below it. */
-  const standNear = (x: number, top: number, z: number, depth: number, reach: number): Vector3 | null => {
+  /**
+   * The nearest place to stand around a point whose floor lies between `top` and `depth` below it;
+   * `reachable`: with no wall between the two.
+   */
+  const standNear = (x: number, top: number, z: number, depth: number, reach: number, reachable = false): Vector3 | null => {
     for (let radius = 0; radius <= reach; radius += radius < 2 ? 0.5 : 1.5) {
       const count = radius === 0 ? 1 : 12
       for (let i = 0; i < count; i++) {
         const px = x + Math.cos(i / count * Math.PI * 2) * radius
         const pz = z + Math.sin(i / count * Math.PI * 2) * radius
         const floor = floorBelow(px, top, pz, depth)
-        if (floor !== null && roomToStand(px, floor, pz)) return new Vector3(px, floor, pz)
+        if (floor === null || !roomToStand(px, floor, pz)) continue
+        if (reachable && radius > 0 && obstacle(x, floor, z, (px - x) / radius, (pz - z) / radius, radius)) continue
+        return new Vector3(px, floor, pz)
       }
     }
     return null
@@ -123,11 +128,13 @@ export function createWalkScene(models: readonly WalkModel[], planes: readonly P
     /** Where to stand for a point someone looks at: on it if it is a floor, else on the floor before it. */
     standAt(point: Vector3, along: Vector3, depth: number): Vector3 | null {
       const x = point.x - along.x * 0.02, z = point.z - along.z * 0.02
-      const floor = floorBelow(x, point.y + WALK_STEP_HEIGHT, z, WALK_STEP_HEIGHT * 2)
-      if (floor !== null && Math.abs(floor - point.y) < 0.05) return standNear(x, floor + WALK_STEP_HEIGHT, z, WALK_STEP_HEIGHT * 2, 1.5)
+      // Seen from below it is a ceiling or a wall: the floor is the one under it, never the one on top.
+      const below = along.y > 0
+      const floor = below ? null : floorBelow(x, point.y + WALK_STEP_HEIGHT, z, WALK_STEP_HEIGHT * 2)
+      if (floor !== null && Math.abs(floor - point.y) < 0.05) return standNear(x, floor + WALK_STEP_HEIGHT, z, WALK_STEP_HEIGHT * 2, 1.5, true)
       const level = Math.hypot(along.x, along.z)
-      if (level < 1e-3) return standNear(x, point.y - 0.05, z, depth, 1.5)
-      return standNear(point.x - along.x / level * 0.8, point.y + 0.05, point.z - along.z / level * 0.8, depth, 1.5)
+      if (level < 1e-3) return standNear(x, point.y - 0.05, z, depth, 1.5, true)
+      return standNear(point.x - along.x / level * 0.8, point.y + (below ? -0.05 : 0.05), point.z - along.z / level * 0.8, depth, 1.5, true)
     },
 
     standNear,
