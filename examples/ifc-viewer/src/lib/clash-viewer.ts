@@ -62,7 +62,7 @@ export function compile(spec: { filters: readonly ClashFilter[] }, entry: Pick<V
   const ids = new Set<number>()
   for (const item of entry.model.instances) if (tests.every(test => test(item))) ids.add(item.expressID)
   // A plain array keeps express ids above 2^32 exact.
-  return { modelId, expressIds: [...ids] }
+  return { modelId, expressIDs: [...ids] }
 }
 
 /** The quick check's limits; a refusal or a partial result skips the check. */
@@ -75,8 +75,8 @@ export const QUICK_CHECK_LIMITS = { workBudget: 10_000_000, maxFindings: 100, me
  */
 export function quickCheckSets(test: ClashTest, entry: Pick<ViewerModel, 'model'>, changed: ReadonlySet<number>) {
   const ids = (spec: { filters: readonly ClashFilter[] }) => {
-    const { expressIds } = compile(spec, entry)
-    return expressIds && new Set(Array.from(expressIds, Number))
+    const { expressIDs } = compile(spec, entry)
+    return expressIDs && new Set(Array.from(expressIDs, Number))
   }
   const a = ids(test.a), b = ids(test.b)
   const inT = (id: number) => !a || !b || a.has(id) || b.has(id)
@@ -90,15 +90,15 @@ export function quickCheckSets(test: ClashTest, entry: Pick<ViewerModel, 'model'
     if (boxes.some(box => item.minX <= box.maxX + m && item.maxX >= box.minX - m && item.minZ <= box.maxZ + m && item.maxZ >= box.minZ - m
       && item.minElevation <= box.maxElevation + m && item.maxElevation >= box.minElevation - m)) near.add(item.expressID)
   }
-  return { setA: [{ expressIds: scope }], setB: [{ expressIds: [...near] }] }
+  return { setA: [{ expressIDs: scope }], setB: [{ expressIDs: [...near] }] }
 }
 
 function members(set: readonly IfcClashSetEntry[]) {
   const byModel = new Map<number, Set<number> | null>()
-  for (const { modelId = 0, expressIds } of set) {
+  for (const { modelId = 0, expressIDs } of set) {
     const ids = byModel.get(modelId)
     if (ids === null) continue
-    byModel.set(modelId, expressIds ? new Set([...(ids ?? []), ...Array.from(expressIds, Number)]) : null)
+    byModel.set(modelId, expressIDs ? new Set([...(ids ?? []), ...Array.from(expressIDs, Number)]) : null)
   }
   return (e: IfcClashElement) => {
     const ids = byModel.get(e.model_id)

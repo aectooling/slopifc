@@ -2,6 +2,7 @@ import type { WasmRawApi } from '../abi/raw-api.js'
 import type { IfcClashFinding, IfcClashModel, IfcClashOptions, IfcClashReportSummaryAndRows, IfcClashSetEntry } from './clash.types.js'
 import type { IfcModel } from './model.types.js'
 import { modelReadViewAccess } from './model.js'
+import { checkClashOptions } from './option-keys.js'
 
 const encoder = new TextEncoder()
 function unsigned(n: number, max = 0xffffffff) {
@@ -28,8 +29,8 @@ function setMembers(options: ClashCallOptions, models: readonly number[]) {
     for (const entry of entries) {
       const model = entry.modelId ?? 0
       if (!models.includes(model)) throw new RangeError('clash: set entry model ' + model + ' is not in the scene')
-      if (entry.expressIds === undefined) words.push(0, 0, model, bit)
-      else for (const id of Array.from(entry.expressIds)) {
+      if (entry.expressIDs === undefined) words.push(0, 0, model, bit)
+      else for (const id of Array.from(entry.expressIDs)) {
         const n = expressId(id)
         words.push(Number(n & 0xffffffffn), Number(n >> 32n), model, bit)
       }
@@ -234,10 +235,10 @@ function scope({ setA, setB }: ClashCallOptions) {
   const entries = [...(setA ?? []), ...(setB ?? [])]
   // A session scene holds only model 0; refuse other models before preparing.
   for (const { modelId = 0 } of entries) if (modelId !== 0) throw new RangeError('clash: set entry model ' + modelId + ' is not in the scene')
-  if (!setA || !setB || entries.some(entry => entry.expressIds === undefined)) return undefined
+  if (!setA || !setB || entries.some(entry => entry.expressIDs === undefined)) return undefined
   const ids = new Set<number | bigint>()
   for (const entry of entries) {
-    for (const id of Array.from(entry.expressIds!)) {
+    for (const id of Array.from(entry.expressIDs!)) {
       const n = expressId(id)
       ids.add(n <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(n) : n)
     }
@@ -270,6 +271,7 @@ export async function withClashCancellation<T>(
   options: IfcClashOptions,
   run: (options: ClashCallOptions) => Promise<T>,
 ): Promise<T> {
+  checkClashOptions(options)
   const { signal, ...rest } = options
   signal?.throwIfAborted()
   const cancel =

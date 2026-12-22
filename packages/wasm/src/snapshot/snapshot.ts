@@ -13,6 +13,7 @@ import type {
 } from './parser-worker-protocol.js'
 import { shouldUseWorker, startParserWorker, workerCrashMessage } from './parser-worker.js'
 import { prepareSnapshotOnRuntime } from './prepare-snapshot.js'
+import { checkSnapshotOptions } from '../core/option-keys.js'
 import { workerWasmUrl } from './worker-wasm-url.js'
 import type { CreateSlopIfcOptions, IfcSource, SlopIfcEngine } from '../core/runtime.types.js'
 import type { IfcOwnedSnapshot } from './owned-snapshot.js'
@@ -226,6 +227,7 @@ export async function prepareSnapshot(
   options: WorkerSnapshotOptions = {},
   createOptions: CreateSlopIfcOptions = {},
 ): Promise<IfcOwnedSnapshot> {
+  checkSnapshotOptions(options)
   if (shouldUseWorker(options)) {
     return prepareSnapshotInWorker(input, options, createOptions)
   }

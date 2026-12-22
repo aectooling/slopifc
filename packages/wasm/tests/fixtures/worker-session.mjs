@@ -2,7 +2,7 @@
 // every failure settles the pending call.
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
-import { createSlopIfc, IfcClosedModelError, IfcEnvironmentError } from '../../dist/index.js'
+import { createSlopIfc, IfcClosedModelError, IfcEnvironmentError, IfcInvalidArgumentError } from '../../dist/index.js'
 
 const source = await readFile(new URL('../../../../examples/ifc-viewer/tests/fixtures/viewer-simple.ifc.txt', import.meta.url))
 const runtime = await createSlopIfc({ wasmBinary: await readFile(new URL('../../dist/slopifc.wasm', import.meta.url)) })
@@ -23,7 +23,55 @@ const environment = (pattern) => (error) => {
   return true
 }
 
+const refuses = async (call, message) => {
+  await assert.rejects(settles((async () => call())()), (error) => {
+    assert.ok(error instanceof IfcInvalidArgumentError, String(error?.stack ?? error))
+    assert.match(error.message, message)
+    return true
+  })
+}
+
 const cases = {
+  async 'refuses option keys it does not know'() {
+    const typo = { expressIds: [1] }, meant = /no option "expressIds"\. Did you mean "expressIDs"\?/
+    await refuses(() => createSlopIfc({ wasmURL: 'x' }), /createSlopIfc\(\) has no option "wasmURL"\. Did you mean "wasmUrl"\?/)
+    await refuses(() => runtime.openSession(source, { workers: true }), /openSession\(\) has no option "workers"\. Its options are .*workerUrl/)
+    await refuses(() => runtime.createSession(undefined, { workers: true }), /createSession\(\) has no option "workers"/)
+    await refuses(() => runtime.createModel({ schemas: 'IFC4' }), /createModel\(\) has no option "schemas"/)
+    await refuses(() => runtime.convert(source, { format: 'obj', geometry: typo }), meant)
+    await refuses(() => runtime.compare({ from: source, to: source, limits: { rows: 1 } }), /compare\(\) limits has no option "rows"/)
+    const model = await runtime.open(source)
+    try {
+      await refuses(() => model.prepare({ render: typo }), meant)
+      await refuses(() => model.iterGeometry(typo), meant)
+    } finally { model.close() }
+    for (const worker of [false, true]) {
+      await refuses(() => runtime.prepareSnapshot(source, { worker, render: typo }), meant)
+      const session = await runtime.openSession(source, { worker, sourceName: undefined })
+      try {
+        await refuses(() => session.iterGeometry(typo), meant)
+        await refuses(() => session.prepareSnapshot({ render: typo }), meant)
+        await refuses(() => session.prepareSnapshot({ render: { curveQuality: { segments: 8 } } }), /curveQuality has no option "segments"/)
+        // The refused calls have not used up the session's one snapshot.
+        const { renderData } = await session.prepareSnapshot({ render: { expressIDs: undefined } })
+        const [id] = renderData.entities.expressIDs
+        await session.enterEditing()
+        await refuses(() => session.prepareEditedGeometry(typo), meant)
+        await refuses(() => session.iterEditedGeometry(typo), meant)
+        await refuses(() => session.streamEditedGeometry(typo), /streamEditedGeometry\(\) has no option "expressIds"/)
+        await refuses(() => session.prepareViewGeometry('original', typo), meant)
+        await refuses(() => session.openGeometryRefreshScene({ sceneProduct: 1 }), /openGeometryRefreshScene\(\) has no option "sceneProduct"/)
+        const scene = await session.openGeometryRefreshScene({ coordinateToOrigin: false })
+        await refuses(() => session.refreshGeometry(scene, { maxVisit: 1 }), /refreshGeometry\(\) has no option "maxVisit"/)
+        await refuses(() => session.detectClashes(typo), /detectClashes\(\) has no option "expressIds"/)
+        await refuses(() => session.detectClashes({ setA: [typo] }), meant)
+        await refuses(() => session.validate({ keyLimit: 1 }), /validate\(\) has no option "keyLimit"/)
+        await refuses(() => session.validatePreflight({ keyLimits: 1 }), /validatePreflight\(\) has no option "keyLimits"/)
+        await refuses(() => session.getElementData(id, { includeContexts: true }), /getElementData\(\) has no option/)
+        await refuses(() => session.getElementIdentity(id, { description: true }), /getElementIdentity\(\) has no option/)
+      } finally { session.dispose() }
+    }
+  },
   async 'streams geometry and reads elements as an in-thread session does'() {
     const read = async (worker) => {
       const session = await runtime.openSession(source, { worker })

@@ -42,6 +42,7 @@
  * engine job to completion), its replies are discarded by the SDK, and once
  * the message has arrived the same contract holds.
  */
+import { checkCompareRequest } from './option-keys.js'
 import { IfcError, IfcInvalidArgumentError, IfcInvalidStateError } from '../errors.js'
 import { modelReadViewAccess } from './model.js'
 import type { IfcCompareAdmission, IfcCompareReservation } from './compare-admission.js'
@@ -213,7 +214,8 @@ function count(value: unknown, what: string, max = Number.MAX_SAFE_INTEGER): num
 }
 
 /** Validate and copy options into the wire form. Throws before any I/O. */
-export function encodeCompareOptions(options: IfcCompareOptions): CompareRunWire {
+export function encodeCompareOptions(options: IfcSessionCompareRequest | IfcFileCompareRequest): CompareRunWire {
+  checkCompareRequest(options)
   const version: unknown = options.version
   if (version !== undefined && version !== 1) throw new IfcCompareError('unsupported_version', `compare: UnsupportedVersion (${String(version)})`)
   const mode: unknown = options.mode ?? 'semantic'

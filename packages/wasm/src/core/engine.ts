@@ -8,6 +8,7 @@ import {
 } from '../errors.js'
 import { runClash, withClashCancellation } from './clash.js'
 import { createIfcModel } from './model.js'
+import { checkOptionKeys, createKeys, createModelKeys, openKeys } from './option-keys.js'
 import {
   createWasmConversionBridge,
   createWasmRawApi,
@@ -219,6 +220,7 @@ export async function instantiateSlopIfc(
 
 /** Validate options eagerly so misuse fails before any I/O. */
 export function validateCreateOptions(options: CreateSlopIfcOptions): void {
+  checkOptionKeys(options, createKeys, 'createSlopIfc()')
   const { initialMemoryPages, maximumMemoryPages } = options
   for (const [name, value] of [
     ['initialMemoryPages', initialMemoryPages],
@@ -280,6 +282,7 @@ export function engineFromModule(
   )
   const engine: SlopIfcEngine = {
     async open(input, options = {}) {
+      checkOptionKeys(options, openKeys, 'open()')
       const raw = await instantiateSlopIfc(module, layout)
       const memory = raw.memory
       const sourceName =
@@ -301,7 +304,9 @@ export function engineFromModule(
         sourceName,
       })
     },
-    async createModel({ schema = 'IFC4', timestamp = new Date().toISOString() } = {}) {
+    async createModel(options = {}) {
+      checkOptionKeys(options, createModelKeys, 'createModel()')
+      const { schema = 'IFC4', timestamp = new Date().toISOString() } = options
       const schemaID = ['IFC4', 'IFC2X3', 'IFC4X3_ADD2'].indexOf(schema)
       if (schemaID < 0) throw new IfcUnsupportedSchemaError(schema)
       if (typeof timestamp !== 'string') namedEditError('invalid_value', 'createModel timestamp must be an ISO 8601 string.', {}, 'Pass an ISO 8601 date-time string, or omit timestamp to use the current time.')

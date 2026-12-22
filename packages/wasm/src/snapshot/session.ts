@@ -12,6 +12,7 @@ import { checkExpectedRevision, copyMutationOptions, type IfcMutationOptions } f
 import { copyArray, copyEditValue, editEntityId } from '../abi/edit-values.js'
 import { allocatePullOwner, copyAddPropertySet, copyPropertyEdits } from '../core/property-editor.js'
 import { abortReason, copyPrepareDeleteIndexOptions, driveDeleteIndex, notifyObserver, yieldToEvents, type IfcDeleteIndexInfo } from '../core/delete-index.js'
+import { checkOptionKeys, checkSnapshotOptions, elementDataKeys, elementIdentityKeys, sessionKeys } from '../core/option-keys.js'
 import { toSafeNumber } from '../core/values.js'
 import { inspectEditing } from './edit-inspection.js'
 import { buildEditLedger, buildEditLedgers, editLedgerElements, prepareEditLedger } from './edit-ledger.js'
@@ -400,6 +401,7 @@ async function openLocalSession(
     },
     async prepareSnapshot(options = {}) {
       assertUsable()
+      checkSnapshotOptions(options)
       if (active) throw new IfcInvalidStateError('geometry iterator is active')
       if (snapshotReady || prepared !== undefined || preparing) {
         throw new IfcInvalidStateError(
@@ -578,6 +580,7 @@ async function openLocalSession(
     },
     async getElementIdentity(inputID, options = {}) {
       assertUsable()
+      checkOptionKeys(options, elementIdentityKeys, 'getElementIdentity()')
       const expressID = elementDataID(inputID)
       if (!snapshotReady) throw new IfcInvalidStateError('prepareSnapshot() must complete before getElementIdentity()')
       const result = cacheBarrier.then(() => { assertUsable(); return readElementIdentity(model, expressID, options.includeDescription) })
@@ -586,6 +589,7 @@ async function openLocalSession(
     },
     getElementData(inputID, options = {}) {
       assertUsable()
+      checkOptionKeys(options, elementDataKeys, 'getElementData()')
       const expressID = elementDataID(inputID)
       assertExpressID(expressID)
       if (!snapshotReady) {
@@ -1134,6 +1138,7 @@ async function openWorkerSession(
     },
     async prepareSnapshot(options = {}) {
       assertUsable()
+      checkSnapshotOptions(options)
       if (active) throw new IfcInvalidStateError('geometry iterator is active')
       if (snapshotRequested) {
         throw new IfcInvalidStateError(
@@ -1429,6 +1434,7 @@ async function openWorkerSession(
     },
     async getElementIdentity(inputID, options = {}) {
       assertUsable()
+      checkOptionKeys(options, elementIdentityKeys, 'getElementIdentity()')
       const expressID = elementDataID(inputID)
       if (!snapshotReady) throw new IfcInvalidStateError('prepareSnapshot() must complete before getElementIdentity()')
       const response = await request({ type: 'elementIdentity', requestID: nextRequestID++, expressID, ...(options.includeDescription ? { includeDescription: true } : {}) })
@@ -1437,6 +1443,7 @@ async function openWorkerSession(
     },
     getElementData(inputID, options = {}) {
       assertUsable()
+      checkOptionKeys(options, elementDataKeys, 'getElementData()')
       const expressID = elementDataID(inputID)
       assertExpressID(expressID)
       if (!snapshotReady) {
@@ -1597,6 +1604,7 @@ export async function openModelSession(
   createOptions: CreateSlopIfcOptions = {},
 ): Promise<IfcModelSession> {
   // Capture the option before asynchronous open/prepare or caller mutation.
+  checkOptionKeys(options, sessionKeys, 'openSession()')
   cacheLimit(options.maxCacheEntries)
   options = { ...options }
   if (shouldUseWorker(options)) {
@@ -1606,6 +1614,7 @@ export async function openModelSession(
 }
 
 export async function createModelSession(runtime: SlopIfcEngine, bootstrap: IfcBootstrapOptions, options: OpenSessionOptions, createOptions: CreateSlopIfcOptions): Promise<{ session: IfcModelSession; source: Blob }> {
+  checkOptionKeys(options, sessionKeys, 'createSession()')
   const request = structuredClone(bootstrap)
   options = { ...options }
   if (shouldUseWorker(options)) {

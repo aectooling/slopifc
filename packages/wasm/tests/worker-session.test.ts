@@ -12,6 +12,7 @@ const run = promisify(execFile)
 describe.concurrent('worker session', () => {
   it.each([
     'streams geometry and reads elements as an in-thread session does',
+    'refuses option keys it does not know',
     'names a worker file that does not load',
     'rejects pending calls and the iterator when the worker crashes',
     'aborts an open that is starting or running',

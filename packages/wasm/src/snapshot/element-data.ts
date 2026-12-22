@@ -1,3 +1,4 @@
+import { checkOptionKeys, elementDataKeys } from '../core/option-keys.js'
 import { profileSync } from '../diagnostics/edit-profile.js'
 import { modelHasPublishedEdits } from '../core/model.js'
 import { toExpressID, toSafeNumber } from '../core/values.js'
@@ -62,7 +63,7 @@ export type IfcElementDataSnapshot = {
 }
 
 /** Presentation enrichment is explicit; omitted/false preserves pre-M1 reads.
- * Options are not runtime-validated; unknown keys are ignored. Use boolean values
+ * Unknown keys are refused, but values are not checked: use boolean values
  * as declared. Sessions enable context only for literal true; the standalone
  * resolver's resolve options use truthiness for untyped JavaScript values. */
 export type IfcElementDataOptions = { readonly includeContext?: boolean }
@@ -810,6 +811,7 @@ export function createElementDataResolver(
 
   const resolver: IfcElementDataResolver = {
     resolve(inputID, settings = {}) {
+      checkOptionKeys(settings, elementDataKeys, 'resolve()')
       assertUsable()
       if (settings.includeContext && !includeContext) {
         contextResolver ??= createElementDataResolver(model, semanticIndex, maxCacheEntries, { includeContext: true })

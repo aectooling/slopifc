@@ -6,6 +6,8 @@
 - WebAssembly: a parser worker or `slopifc.wasm` that does not load is reported with its URL and the cause, a worker
   that never starts no longer hangs the call, and the worker may live on another origin. The README has esbuild and
   CDN recipes.
+- WebAssembly, breaking: a call refuses an option key it does not know, so a misspelt `expressIDs` no longer selects
+  the whole model. Clash sets now spell it `expressIDs` too (was `expressIds`).
 
 ## 0.2.3
 

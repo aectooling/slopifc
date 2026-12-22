@@ -825,7 +825,7 @@ preserve these fields and the error class. `stale_revision` always uses
 model.getEntities(), while sessions use session.getRevision()/findElementByGuid()/
 findPropertyByName(); stale session save tokens direct callers to saveBuffered() again. Buffered-save token state failures use `IfcInvalidStateError`. Other native state failures may use
 `IfcInvalidArgumentError` with `code: invalid_state`; branch on the code. Host
-argument failures use `IfcInvalidArgumentError`, and ABI integrity failures use
+argument failures use `IfcInvalidArgumentError`, including an option key the call does not know, and ABI integrity failures use
 `IfcAbiError`. For all other codes, branch on `code` because host/core validation
 may report different classes with the same meaning. Indexed attributes are
 **zero-based**, including `commit`'s `attribute` and error request/attribute indices. Human messages describe the failure and recovery. Use the structured target fields
@@ -1331,7 +1331,7 @@ to each variant's definition/material caches; the element cache shares its limit
 across both variants. Edited plain reads retain property-helper precedence so
 cleared inherited values remain cleared.
 
-Options are not runtime-validated. Unknown keys are ignored. Untyped JavaScript
+Unknown option keys are refused, but values are not checked. Untyped JavaScript
 calls to `session.getElementData` enable context only when `includeContext` is
 the boolean `true`; other values behave like omission. The standalone resolver's
 `resolve` options use truthiness instead, so callers should follow the declared
