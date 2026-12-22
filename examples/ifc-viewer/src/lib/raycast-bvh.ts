@@ -87,15 +87,16 @@ function buildStaticPickBvh(model: LoadedIfc): StaticPickBvh | null {
     const group = groups[g]!
     if (group.kind !== 'static') continue
     groupInvMatrices[g] = group.mesh.matrixWorld.clone().invert()
-    // Conservatively pad world item bounds by half a Uint16 quantization step transformed into world space
-    // so quantized vertices never protrude outside their BVH AABB.
+    // Conservatively pad world item bounds by the chunk's tile-local half-step quantization error
+    // transformed by the root matrix (preserved even after Float32 promotion so dequantized vertices
+    // never protrude outside their BVH AABB).
     let padX = 0, padY = 0, padZ = 0
-    if (group.quantScale !== undefined) {
-      const mw = group.mesh.matrixWorld.elements
-      const halfStep = 0.5 / 65535
-      padX = (Math.abs(mw[0]!) + Math.abs(mw[4]!) + Math.abs(mw[8]!)) * halfStep + 1e-5
-      padY = (Math.abs(mw[1]!) + Math.abs(mw[5]!) + Math.abs(mw[9]!)) * halfStep + 1e-5
-      padZ = (Math.abs(mw[2]!) + Math.abs(mw[6]!) + Math.abs(mw[10]!)) * halfStep + 1e-5
+    if (group.quantHalfStep !== undefined) {
+      const rw = resources.group.matrixWorld.elements
+      const hx = group.quantHalfStep[0], hy = group.quantHalfStep[1], hz = group.quantHalfStep[2]
+      padX = Math.abs(rw[0]!) * hx + Math.abs(rw[4]!) * hy + Math.abs(rw[8]!) * hz + 1e-5
+      padY = Math.abs(rw[1]!) * hx + Math.abs(rw[5]!) * hy + Math.abs(rw[9]!) * hz + 1e-5
+      padZ = Math.abs(rw[2]!) * hx + Math.abs(rw[6]!) * hy + Math.abs(rw[10]!) * hz + 1e-5
     }
     const src = group.sourceInstanceIndices
     for (let slot = 0; slot < src.length; slot++) {
@@ -288,9 +289,17 @@ function intersectStaticSlotTriangles(
   const rox = roxNorm * scaleX
   const roy = royNorm * scaleY
   const roz = rozNorm * scaleZ
-  const rdx = rdxNorm * scaleX
-  const rdy = rdyNorm * scaleY
-  const rdz = rdzNorm * scaleZ
+  // Renormalize physical-space direction after scaling by quantScale (Ray.applyMatrix4 normalized
+  // the non-uniformly scaled local direction, which shrinks components along wide axes when another axis is tiny).
+  let rdx = rdxNorm * scaleX
+  let rdy = rdyNorm * scaleY
+  let rdz = rdzNorm * scaleZ
+  const rdLen = Math.hypot(rdx, rdy, rdz)
+  if (rdLen <= 1e-12) return Infinity
+  const invRdLen = 1 / rdLen
+  rdx *= invRdLen
+  rdy *= invRdLen
+  rdz *= invRdLen
   const mw = group.mesh.matrixWorld
 
   let bestT = maxDist
@@ -324,7 +333,8 @@ function intersectStaticSlotTriangles(
     const tLocal = (e2x * qx + e2y * qy + e2z * qz) * invDet
     if (tLocal < 0) continue
 
-    scratchHitLocal.set(roxNorm + rdxNorm * tLocal, royNorm + rdyNorm * tLocal, rozNorm + rdzNorm * tLocal)
+    const tNorm = tLocal * invRdLen
+    scratchHitLocal.set(roxNorm + rdxNorm * tNorm, royNorm + rdyNorm * tNorm, rozNorm + rdzNorm * tNorm)
     scratchHitWorld.copy(scratchHitLocal).applyMatrix4(mw)
     const dist = worldRay.origin.distanceTo(scratchHitWorld)
     if (dist < minDist || dist >= bestT) continue

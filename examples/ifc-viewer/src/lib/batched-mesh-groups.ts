@@ -325,6 +325,8 @@ export type ViewerStaticChunkGroup = {
   /** When set, `position` is normalized Uint16 [0..1] mapped to tile-local `quantOrigin + u * quantScale`. */
   quantOrigin?: readonly [number, number, number]
   quantScale?: readonly [number, number, number]
+  /** Persistent tile-local half-step quantization error (metres), preserved even after Float32 promotion for BVH bounds padding. */
+  quantHalfStep?: readonly [number, number, number]
   colorBatched: true
   visibility: Uint8Array
   /** Per-slot ghost state (1 = ghosted, 0 = normal) for O(1) chunk mesh visibility updates. */

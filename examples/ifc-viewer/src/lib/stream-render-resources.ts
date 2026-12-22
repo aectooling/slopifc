@@ -59,7 +59,7 @@ const LOD_MAX_BOX_HEIGHT_METERS = 180
 /** Require actual mesh volume >= 50% of its AABB so rotated thin walls, railings, stairs, and courtyards stay exact. */
 const LOD_MIN_VOLUME_FILL_RATIO = 0.50
 const LOD_MAX_INDEX_RATIO = 0.50
-/** Never quantize a chunk if any non-planar slot axis is thinner than 4 quantization steps (prevents collapsing 5 mm panels). */
+/** Never quantize a chunk if any non-planar axis-aligned slot dimension is thinner than 4 quantization steps. */
 const MIN_QUANTIZED_FEATURE_STEPS = 4
 const PLANAR_AXIS_EPSILON = 1e-4
 // 12 outward-CCW triangles (36 indices) for an 8-corner AABB box.
@@ -1035,6 +1035,7 @@ export class StreamedRenderBuilder {
     const geometry = new BufferGeometry()
     let quantOrigin: readonly [number, number, number] | undefined
     let quantScale: readonly [number, number, number] | undefined
+    let quantHalfStep: readonly [number, number, number] | undefined
     if (useQuantized) {
       const qPositions = new Uint16Array(vCount * 3)
       for (let i = 0; i < rawPositions.length; i += 3) {
@@ -1053,6 +1054,11 @@ export class StreamedRenderBuilder {
       geometry.boundingSphere = geometry.boundingBox.getBoundingSphere(new Sphere())
       quantOrigin = [minX, minY, minZ]
       quantScale = [sx, sy, sz]
+      quantHalfStep = [
+        spanX > 1e-6 ? (sx * 0.5) / 65535 : 0,
+        spanY > 1e-6 ? (sy * 0.5) / 65535 : 0,
+        spanZ > 1e-6 ? (sz * 0.5) / 65535 : 0,
+      ]
       positionBytes = qPositions.byteLength
     } else {
       const fPositions = new Float32Array(rawPositions.length)
@@ -1254,6 +1260,7 @@ export class StreamedRenderBuilder {
       ...(batchOffset === undefined ? {} : { batchOffset }),
       ...(quantOrigin === undefined ? {} : { quantOrigin }),
       ...(quantScale === undefined ? {} : { quantScale }),
+      ...(quantHalfStep === undefined ? {} : { quantHalfStep }),
       colorBatched: true,
       visibility,
       ghosted,

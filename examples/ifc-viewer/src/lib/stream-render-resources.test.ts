@@ -11,7 +11,7 @@ import {
 import { applyCameraClipping, cameraClippingBounds } from './camera-clipping'
 import { federatedModel } from './clash-viewer'
 import { viewerMaterial } from './material-colors'
-import { extractFeatureEdges } from './measurement'
+import { extractFeatureEdges, hitFeatureEdges, nearestFeatureEdge } from './measurement'
 import { levelNameForExpressID } from './model-lookup'
 import { isPlanExportSupported, planScene } from './plan-export'
 import { BVH_INSTANCE_THRESHOLD, pickStaticChunksWithBvh } from './raycast-bvh'
@@ -1015,8 +1015,9 @@ describe('StreamedRenderBuilder and color-batched Uint16 BatchedMesh', () => {
       thinRes.dispose()
     }
 
-    // Part B: 50 mm triangle in a wide quantized chunk (700 m) is pickable via BVH (Astra #3 / Opus #4)
-    // and extracts all 3 measurement edges when scaled into physical metres (Astra #5 / Opus #4).
+    // Part B: 50 mm triangle in a wide ~690x670 m quantized chunk with tiny 3 µm Z extent
+    // (fails without physical-space ray renormalization & metre-space Möller-Trumbore: Astra #3 / Opus #4),
+    // post-promotion BVH bounds padding (Astra #4), scaled measurement extraction & versioned cache (Astra #5 / Opus #1/#2).
     const count = BVH_INSTANCE_THRESHOLD
     const pos = new Float32Array(count * 9)
     const idx = new Uint32Array(count * 3)
@@ -1027,9 +1028,10 @@ describe('StreamedRenderBuilder and color-batched Uint16 BatchedMesh', () => {
     const mats = new Float32Array(count * 16)
     const expIds = new BigUint64Array(count)
     for (let i = 0; i < count; i++) {
-      const sz = i === 0 ? 0.05 : 0.5 // 50 mm triangle on item 0 (> 4 * 10.7 mm = 42.8 mm -> quantized!)
-      const tx = i === 0 ? 10 : (i % 70) * 10 // spans 0..690 m
-      const ty = Math.floor(i / 70) * 10
+      const sz = i === 0 ? 0.05 : i === 1 ? 0.08 : 0.5 // 50 mm & 80 mm triangles (> 4 * 10.6 mm = 42.4 mm -> quantized!)
+      const tx = i === 0 ? 10 : i === 1 ? 49.998 : (i % 29) * 24 // spans ~0..672 m in X
+      const ty = i === 0 ? 0 : i === 1 ? 0 : Math.floor(i / 29) * 10 // spans ~0..680 m in Y
+      const tz = i === count - 1 ? 3e-6 : 0 // tiny 3 µm Z extent tests anisotropic ray renormalization (Astra #3)
       pos[i * 9 + 0] = 0; pos[i * 9 + 1] = 0; pos[i * 9 + 2] = 0
       pos[i * 9 + 3] = sz; pos[i * 9 + 4] = 0; pos[i * 9 + 5] = 0
       pos[i * 9 + 6] = 0; pos[i * 9 + 7] = sz; pos[i * 9 + 8] = 0
@@ -1038,7 +1040,7 @@ describe('StreamedRenderBuilder and color-batched Uint16 BatchedMesh', () => {
       bnds[i * 6 + 3] = sz; bnds[i * 6 + 4] = sz
       gIdx[i] = i; mIdx[i] = 0; eIdx[i] = i; expIds[i] = BigInt(5000 + i)
       mats[i * 16 + 0] = 1; mats[i * 16 + 5] = 1; mats[i * 16 + 10] = 1; mats[i * 16 + 15] = 1
-      mats[i * 16 + 12] = tx; mats[i * 16 + 13] = ty
+      mats[i * 16 + 12] = tx; mats[i * 16 + 13] = ty; mats[i * 16 + 14] = tz
     }
     const wideBatch: IfcRenderData = {
       vertexStride: 3,
@@ -1046,7 +1048,7 @@ describe('StreamedRenderBuilder and color-batched Uint16 BatchedMesh', () => {
       indexChunks: [idx],
       modelOrigin: Float64Array.from([0, 0, 0]),
       worldFromModel: Float64Array.from([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]),
-      modelBounds: Float32Array.from([0, 0, 0, 700, 300, 0]),
+      modelBounds: Float32Array.from([0, 0, 0, 680, 690, 3e-6]),
       geometries: {
         count, vertexOffsets: vOff, vertexCounts: vCnt, vertexChunkIndices: new Uint32Array(count),
         indexOffsets: iOff, indexCounts: iCnt, indexChunkIndices: new Uint32Array(count),
@@ -1070,9 +1072,9 @@ describe('StreamedRenderBuilder and color-batched Uint16 BatchedMesh', () => {
       if (staticGroup.kind === 'static') {
         expect(staticGroup.mesh.geometry.getAttribute('position').array).toBeInstanceOf(Uint16Array)
         const instances: ViewerInstance[] = Array.from({ length: count }, (_, i) => {
-          const sz = i === 0 ? 0.05 : 0.5
-          const tx = i === 0 ? 10 : (i % 70) * 10
-          const ty = Math.floor(i / 70) * 10
+          const sz = i === 0 ? 0.05 : i === 1 ? 0.08 : 0.5
+          const tx = i === 0 ? 10 : i === 1 ? 49.998 : (i % 29) * 24
+          const ty = i === 0 ? 0 : i === 1 ? 0 : Math.floor(i / 29) * 10
           return {
             key: `${5000 + i}-${i}`, expressID: 5000 + i, entityIndex: i, category: 'IFCWALL',
             levelExpressID: null, geometryIndex: i, instanceIndex: i,
@@ -1080,17 +1082,55 @@ describe('StreamedRenderBuilder and color-batched Uint16 BatchedMesh', () => {
           }
         })
         const fakeModel = { streaming: false, renderResources: wideRes, instances } as unknown as LoadedIfc
-        // 50 mm triangle at (10..10.05, 0..0.05) inside a 700 m quantized chunk must still be picked by BVH.
+        // 50 mm triangle at (10..10.05, 0..0.05) inside a 672x680 m x 3 µm quantized chunk must be picked by BVH.
         const smallRay = new Ray(new Vector3(10.012, 0.012, 5), new Vector3(0, 0, -1))
         const smallHit = pickStaticChunksWithBvh(fakeModel, smallRay, false, [], false, 0.1, 100)
         expect(smallHit?.solid?.expressID).toBe(5000)
 
-        // Measurement feature edge extraction on normalized Uint16 chunk with mesh.matrix scale finds all 3 edges of item 1 (0.5 m).
+        // Measurement feature edge extraction on normalized Uint16 80 mm triangle in ~680x680 m chunk
+        // (would produce 0 edges without metre-space scaling: Opus #2).
         const meshScale = new Vector3().setFromMatrixScale(staticGroup.mesh.matrix)
         const posAttr = staticGroup.mesh.geometry.getAttribute('position')
         const idxAttr = staticGroup.mesh.geometry.getIndex()!
         const edges = extractFeatureEdges(posAttr, idxAttr.array as ArrayLike<number>, 3, 3, [meshScale.x, meshScale.y, meshScale.z])
         expect(edges).toHaveLength(3)
+        const worldLens = edges
+          .map((e) => e.start.clone().applyMatrix4(staticGroup.mesh.matrixWorld).distanceTo(e.end.clone().applyMatrix4(staticGroup.mesh.matrixWorld)))
+          .sort((a, b) => a - b)
+        expect(worldLens[0]).toBeCloseTo(0.08, 1)
+
+        // World-space nearestFeatureEdge snap on an anisotropic 60x40x3 m wall snaps to top edge 60 mm below top (Opus #1).
+        const worldTop = { start: new Vector3(0, 3, 0), end: new Vector3(10, 3, 0) }
+        const worldSide = { start: new Vector3(0, 0, 0), end: new Vector3(0, 3, 0) }
+        const snapped = nearestFeatureEdge(new Vector3(0.1, 2.94, 0), [worldTop, worldSide], 0.12)
+        expect(snapped).toBe(worldTop)
+
+        // Post-Explode/Collapse first BVH build retains quantization padding (Astra #4) and hitFeatureEdges
+        // invalidates cached edges when position.version bumps during Explode -> Collapse (Astra #5).
+        wideRes.setVerticalOffsets(new Map([[5001, 4]]))
+        const fakeHit = { object: staticGroup.mesh } as unknown as import('three').Intersection
+        const explodedEdges = hitFeatureEdges(fakeHit)!
+        const maxExplodedY = Math.max(...explodedEdges.flatMap((e) => [e.start.y, e.end.y]))
+        expect(maxExplodedY).toBeGreaterThan(3)
+        wideRes.setVerticalOffsets(new Map())
+        const collapsedEdges = hitFeatureEdges(fakeHit)!
+        const minCollapsedStart = collapsedEdges.find((e) => Math.abs(e.start.x - 49.998) < 0.1 && Math.abs(e.start.y) < 0.1)
+        expect(minCollapsedStart).toBeDefined()
+        // First BVH pick on item 1 near its quantized left edge (49.998) succeeds even after promotion cleared quantScale.
+        const freshWideBuilder = new StreamedRenderBuilder()
+        freshWideBuilder.addBatch(wideBatch)
+        const freshWideRes = freshWideBuilder.finish(freshWideBuilder.buildRenderData(), new Matrix4())
+        try {
+          freshWideRes.setVerticalOffsets(new Map([[5001, 4]]))
+          freshWideRes.setVerticalOffsets(new Map())
+          const freshModel = { streaming: false, renderResources: freshWideRes, instances } as unknown as LoadedIfc
+          // x = 49.996 sits outside unpadded minX = 49.998 but inside the quantized triangle (~49.9948..50.075).
+          const edgeRay = new Ray(new Vector3(49.996, 0.005, 5), new Vector3(0, 0, -1))
+          const postPromoHit = pickStaticChunksWithBvh(freshModel, edgeRay, false, [], false, 0.1, 100)
+          expect(postPromoHit?.solid?.expressID).toBe(5001)
+        } finally {
+          freshWideRes.dispose()
+        }
       }
     } finally {
       wideRes.dispose()

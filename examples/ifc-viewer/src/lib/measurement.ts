@@ -1,4 +1,4 @@
-import { Ray, Vector3 } from 'three'
+import { BatchedMesh, BufferGeometry, InterleavedBufferAttribute, Mesh, Ray, Vector3, type Intersection } from 'three'
 
 export type MeasurementEdge = {
   start: Vector3
@@ -194,4 +194,43 @@ export function formatDistance(metres: number): string {
   if (metres < 0.01) return `${Math.round(metres * 1000)} mm`
   if (metres < 1) return `${(metres * 1000).toFixed(0)} mm`
   return `${metres.toFixed(metres < 10 ? 2 : 1)} m`
+}
+
+// Feature edges are extracted per element geometry and reused across hovers;
+// caching position.version invalidates entries when in-place offsets (e.g. Explode) mutate vertices.
+type CachedFeatureEdges = { version: number; edges: MeasurementEdge[] }
+const featureEdgeCache = new WeakMap<BufferGeometry, Map<number, CachedFeatureEdges>>()
+
+export function hitFeatureEdges(hit: Intersection): MeasurementEdge[] | null {
+  const geometry = (hit.object as Mesh).geometry
+  const index = geometry?.getIndex()
+  const position = geometry?.getAttribute('position')
+  if (geometry == null || index == null || position == null) return null
+  let start = geometry.drawRange.start
+  let count = Math.min(geometry.drawRange.count, index.count - start)
+  if (hit.object instanceof BatchedMesh) {
+    if (hit.batchId == null) return null
+    const range = hit.object.getGeometryRangeAt(hit.object.getGeometryIdAt(hit.batchId))
+    if (range == null) return null
+    start = range.start
+    count = range.count
+  }
+  let byRange = featureEdgeCache.get(geometry)
+  if (byRange === undefined) {
+    byRange = new Map()
+    featureEdgeCache.set(geometry, byRange)
+  }
+  const version = position instanceof InterleavedBufferAttribute ? position.data.version : position.version
+  const cached = byRange.get(start)
+  if (cached !== undefined && cached.version === version) return cached.edges
+  const meshScale = new Vector3().setFromMatrixScale(hit.object.matrix)
+  const edges = extractFeatureEdges(
+    position,
+    index.array as ArrayLike<number>,
+    start,
+    count,
+    [meshScale.x, meshScale.y, meshScale.z],
+  )
+  byRange.set(start, { version, edges })
+  return edges
 }

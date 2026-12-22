@@ -4,7 +4,6 @@ import { useThree } from '@react-three/fiber'
 import { useEffect, useMemo, useState } from 'react'
 import {
   BatchedMesh,
-  BufferGeometry,
   InstancedMesh,
   Matrix4,
   Mesh,
@@ -15,8 +14,8 @@ import {
   type Intersection,
 } from 'three'
 import {
-  extractFeatureEdges,
   formatDistance,
+  hitFeatureEdges,
   nearestFeatureEdge,
   rayFeatureEdgePoint,
   type MeasurementEdge,
@@ -81,43 +80,6 @@ function hitWorldNormal(hit: Intersection, matrix: Matrix4): Vector3 | null {
   const c = new Vector3().fromBufferAttribute(position, hit.face.c).applyMatrix4(matrix)
   const normal = b.sub(a).cross(c.sub(a))
   return normal.lengthSq() > 0 ? normal.normalize() : null
-}
-
-// Feature edges are extracted per element geometry and reused across hovers.
-const featureEdgeCache = new WeakMap<BufferGeometry, Map<number, MeasurementEdge[]>>()
-
-function hitFeatureEdges(hit: Intersection): MeasurementEdge[] | null {
-  const geometry = (hit.object as Mesh).geometry
-  const index = geometry?.getIndex()
-  const position = geometry?.getAttribute('position')
-  if (geometry == null || index == null || position == null) return null
-  let start = geometry.drawRange.start
-  let count = Math.min(geometry.drawRange.count, index.count - start)
-  if (hit.object instanceof BatchedMesh) {
-    if (hit.batchId == null) return null
-    const range = hit.object.getGeometryRangeAt(hit.object.getGeometryIdAt(hit.batchId))
-    if (range == null) return null
-    start = range.start
-    count = range.count
-  }
-  let byRange = featureEdgeCache.get(geometry)
-  if (byRange === undefined) {
-    byRange = new Map()
-    featureEdgeCache.set(geometry, byRange)
-  }
-  let edges = byRange.get(start)
-  if (edges === undefined) {
-    const meshScale = new Vector3().setFromMatrixScale(hit.object.matrix)
-    edges = extractFeatureEdges(
-      position,
-      index.array as ArrayLike<number>,
-      start,
-      count,
-      [meshScale.x, meshScale.y, meshScale.z],
-    )
-    byRange.set(start, edges)
-  }
-  return edges
 }
 
 export function MeasurementOverlay({
@@ -251,17 +213,13 @@ export function MeasurementOverlay({
           const axis: MeasurementAxis = tag === 'Z' ? 'z' : tag === 'X' ? 'x' : 'y'
           addSpan(output, tag, probeOrigin, direction, axis, tag, worldEdges, edgeTolerance)
         })
-        if (localEdges.length > 0) {
-          const localPoint = hit.point.clone().applyMatrix4(matrix.clone().invert())
-          const worldScale = Math.max(matrix.getMaxScaleOnAxis(), 1e-6)
+        if (worldEdges.length > 0) {
           const snapDistance = Math.max(0.015, camera.position.distanceTo(hit.point) * 0.006)
-          const edge = nearestFeatureEdge(localPoint, localEdges, snapDistance / worldScale)
+          const edge = nearestFeatureEdge(hit.point, worldEdges, snapDistance)
           if (edge) {
-            const start = edge.start.clone().applyMatrix4(matrix)
-            const end = edge.end.clone().applyMatrix4(matrix)
             output.push({
-              key: 'edge', start, end, axis: 'edge', tag: 'L',
-              value: formatDistance(start.distanceTo(end)),
+              key: 'edge', start: edge.start.clone(), end: edge.end.clone(), axis: 'edge', tag: 'L',
+              value: formatDistance(edge.start.distanceTo(edge.end)),
             })
           }
         }
