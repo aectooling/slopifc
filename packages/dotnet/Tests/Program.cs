@@ -240,11 +240,6 @@ finally
     if (File.Exists(attachOut)) File.Delete(attachOut);
 }
 
-// A base opened from held bytes hashes exactly what it parsed.
-using (var held = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
-using (var heldBase = IfcEditBase.OpenHeld(held, out var heldDigest, out _))
-    Check(heldDigest.AsSpan().SequenceEqual(sourceDigest) && heldBase.GetSourceDigest().AsSpan().SequenceEqual(sourceDigest), "held base digest");
-
 // The property table holds exactly the semantic batch's properties, quantities and units, read by
 // separate code: on the eager reader, a live edit model and an applied edited model, with and without
 // type data.

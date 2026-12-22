@@ -125,11 +125,7 @@ internal sealed class ElementRows
 
         units = new string[table.Units.Length];
         for (var i = 0; i < units.Length; i++)
-        {
-            ref readonly var unit = ref table.Units[i];
-            units[i] = table.GetSymbol(unit.Type) is "IfcMonetaryUnit" and var type ? type + " #" + unit.ExpressId.ToString(CultureInfo.InvariantCulture)
-                : session.FormatUnit(EntityInputs.Resolve(model, unit.ExpressId), token);
-        }
+            units[i] = session.FormatUnit(EntityInputs.Resolve(model, table.Units[i].ExpressId), token);
         projects = new(products.Count);
         projectUnits = [];
         foreach (var project in model.QueryType("IfcProject", false))

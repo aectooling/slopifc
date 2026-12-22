@@ -32,6 +32,14 @@ using (var session = ModelSession.Open(Asset("properties.ifc"), default))
     Check(session.ResolveValues([1, 4], "Pset_WallCommon.Nope").All(v => !v.Found && v.Source.StartsWith("missing; extraction: ")), "a missing key");
 }
 
+// A value in money shows its currency.
+{
+    var path = Asset("money.ifc");
+    File.WriteAllText(path, File.ReadAllText(Asset("properties.ifc")).Replace("IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.)", "IFCMONETARYUNIT('EUR')"));
+    using var session = ModelSession.Open(path, default);
+    Check(session.ResolveValues([1], "Quantities.Length").Single() is { Found: true, Unit: "EUR" }, "the currency of a monetary unit");
+}
+
 // Sets are listed in the order of their records, which express ids need not follow.
 {
     var text = File.ReadAllText(Asset("properties.ifc"));

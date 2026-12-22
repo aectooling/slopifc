@@ -108,16 +108,6 @@ public sealed partial class IfcModel
         }, out sha256, out read);
 }
 
-public sealed partial class IfcEditBase
-{
-    /// <summary>Opens and freezes the bytes of an already open file, as <see cref="IfcModel.OpenHeld"/>
-    /// reads them, without an eager reader: the base holds the only parsed copy of the source.</summary>
-    internal static unsafe IfcEditBase OpenHeld(FileStream source, out byte[] sha256, out HeldRead read,
-        IfcEditBaseOptions? options = null, CancellationToken cancellationToken = default) =>
-        HeldBytes.Open(source, (data, length) => Open((byte*)data, (ulong)length, fromPath: false, options, cancellationToken),
-            out sha256, out read);
-}
-
 /// <summary>Reads the bytes of an already open file for a parser and hashes exactly those bytes.
 /// <list type="bullet">
 /// <item>On a local fixed disk the bytes are a read-only mapping of the handle; mapped pages
