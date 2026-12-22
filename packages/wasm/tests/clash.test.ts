@@ -5,7 +5,7 @@ import { describe, it, expect } from 'vitest'
 import { createSlopIfc, type IfcClashFinding, type IfcClashModel, type IfcClashOptions, type IfcModelSession } from '../src/index.js'
 import { exportClashesToBcf } from '../src/bcf/index.js'
 
-import { modelReadViewAccess } from '../src/core/model.js'
+import { modelReadViewAccess } from '../src/core/model-access.js'
 
 const wasmBinary = readFileSync(new URL('../dist/slopifc.wasm', import.meta.url))
 const source = readFileSync(new URL('../../../testdata/wall_with_opening.ifc', import.meta.url), 'utf8')

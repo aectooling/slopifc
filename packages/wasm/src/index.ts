@@ -42,7 +42,7 @@ export type {
 export type { IfcValue } from './core/values.js'
 export type { IfcGeometryBatchOptions, IfcGeometryBatchIterator, IfcGeometryBatchMemory } from './core/geometry-batches.types.js'
 export type { IfcEditedGeometry, IfcEditedGeometryOptions, IfcGeometryPrepareOptions, IfcViewGeometryOptions, IfcEditedGeometryBatchOptions, IfcEditedGeometryIterator, IfcEditedGeometryStats, IfcGeometryAdmission } from './core/edited-geometry.types.js'
-export { geometryAdmissionCompatible } from './core/edited-geometry.js'
+export { geometryAdmissionCompatible } from './core/geometry-options.js'
 export type { IfcGeometryRefresh, IfcGeometryPatch, IfcGeometryFullRefresh, IfcGeometryFullRefreshRequired, IfcGeometryRefreshStale, IfcGeometryRefreshScene, IfcGeometryRefreshSceneOptions, IfcGeometryRefreshOptions, IfcGeometryRefreshReason, IfcGeometryRefreshCounts, IfcGeometryRefreshFrame, IfcGeometryFullStream, IfcAsyncGeometryFullStream, IfcAsyncGeometryRefresh } from './core/geometry-refresh.types.js'
 export type { IfcEditedGeometryStream, IfcAsyncEditedGeometryStream, IfcEditedGeometryStreamOptions, IfcEditedGeometryStreamStep, IfcEditedGeometryStreamSummary, IfcGeometryStreamFrame } from './core/geometry-stream.types.js'
 export type { IfcValidationOptions, IfcValidationReport, IfcValidationDiagnostic } from './core/validation.types.js'
@@ -133,7 +133,7 @@ export {
   INSTANCE_FLAG_MIRRORED,
   INSTANCE_FLAG_NO_INSTANCING,
   INSTANCE_FLAG_TRANSPARENT,
-} from './abi/raw-api.js'
+} from './abi/constants.js'
 export type { GeometryReport, GeometryDiagnosticRecord, GeometryOrigin } from './core/geometry-report.js'
 
 export type { IfcAsyncGeometryBatchIterator } from './snapshot/session.types.js'

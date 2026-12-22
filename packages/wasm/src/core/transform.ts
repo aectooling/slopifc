@@ -1,5 +1,5 @@
 import { IfcInvalidArgumentError, IfcInvalidStateError } from '../errors.js'
-import { modelReadViewAccess } from './model.js'
+import { modelReadViewAccess } from './model-access.js'
 import type { IfcSessionReadView, IfcViewStamp } from './read-view.js'
 import { checkAborted } from './validation.js'
 

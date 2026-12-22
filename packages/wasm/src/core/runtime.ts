@@ -1,10 +1,10 @@
-import { compileSlopIfcModule, engineFromModule, validateCreateOptions } from './engine.js'
+import { compileSlopIfcModule, planMemoryLayout, readModuleMemoryInfo, validateCreateOptions } from './wasm-module.js'
 import { prepareSnapshot } from '../snapshot/snapshot.js'
 import { createModelSession, openModelSession } from '../snapshot/session.js'
 import { compareFiles } from './compare.js'
-import { SLOPIFC_WASM_ABI_VERSION } from '../abi/raw-api.js'
+import { SLOPIFC_WASM_ABI_VERSION } from '../abi/constants.js'
 import { SLOPIFC_VERSION } from './version.js'
-import type { CreateSlopIfcOptions, SlopIfcRuntime } from './runtime.types.js'
+import type { CreateSlopIfcOptions, SlopIfcEngine, SlopIfcRuntime } from './runtime.types.js'
 
 export type {
   CreateSlopIfcOptions,
@@ -18,7 +18,17 @@ export async function createSlopIfc(
 ): Promise<SlopIfcRuntime> {
   validateCreateOptions(options)
   const module = await compileSlopIfcModule(options)
-  const engine = engineFromModule(module, options)
+  // Memory limits that cannot work fail here, not at the first open.
+  planMemoryLayout(readModuleMemoryInfo(module), options.initialMemoryPages, options.maximumMemoryPages)
+  // The engine is most of the package, and a page whose sessions run in a
+  // worker never needs it on this thread: load it on first use.
+  const load = async () => (await import('./engine.js')).engineFromModule(module, options)
+  const engine: SlopIfcEngine = {
+    open: async (input, options) => (await load()).open(input, options),
+    createModel: async options => (await load()).createModel(options),
+    convert: async (input, options) => (await load()).convert(input, options),
+    detectClashes: async (models, options) => (await load()).detectClashes(models, options),
+  }
   const createOptions = { ...options, wasmModule: module }
   const runtime: SlopIfcRuntime = {
     version: SLOPIFC_VERSION,

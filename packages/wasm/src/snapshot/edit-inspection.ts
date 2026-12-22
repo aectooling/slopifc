@@ -1,6 +1,6 @@
 import { profileSync, profileSample } from '../diagnostics/edit-profile.js'
-import { modelEditingControl, modelReadViewAccess } from '../core/model.js'
-import { SEMANTIC_EDGE_PROPERTY_DEFINITION, SEMANTIC_EDGE_TYPE_ASSIGNMENT } from '../abi/raw-api.js'
+import { modelEditingControl, modelReadViewAccess } from '../core/model-access.js'
+import { SEMANTIC_EDGE_PROPERTY_DEFINITION, SEMANTIC_EDGE_TYPE_ASSIGNMENT } from '../abi/constants.js'
 import type { IfcSemanticRelationIndex } from '../tables/semantic-relation-index.types.js'
 import type { IfcModel } from '../core/model.types.js'
 import type { IfcEntity } from '../core/entities.types.js'

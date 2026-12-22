@@ -1,7 +1,7 @@
 import { profileSync, profileBytes } from '../diagnostics/edit-profile.js'
 import { SealedMemory } from '../abi/memory-views.js'
 import { createSemanticRelationIndex } from './semantic-relation-index.js'
-import { SLOPIFC_WASM_ABI_VERSION } from '../abi/raw-api.js'
+import { SLOPIFC_WASM_ABI_VERSION } from '../abi/constants.js'
 import type { IfcSemanticRelationIndex } from './semantic-relation-index.types.js'
 
 /** Copy the four columns, then run the same descriptor validation as borrowed views. */

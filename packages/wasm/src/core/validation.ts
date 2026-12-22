@@ -34,7 +34,7 @@
 import { checkOptionKeys, preflightKeys, validateKeys } from './option-keys.js'
 import { IfcInvalidArgumentError, IfcInvalidStateError } from '../errors.js'
 import { checkExpectedRevision } from './named-editor.js'
-import { modelReadViewAccess } from './model.js'
+import { modelReadViewAccess } from './model-access.js'
 import { readViewError, IfcReadViewError, type IfcViewStamp, type IfcSessionReadView } from './read-view.js'
 import type { IfcValidationDiagnostic, IfcValidationReport } from './validation.types.js'
 

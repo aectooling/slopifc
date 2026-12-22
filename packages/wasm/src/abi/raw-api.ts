@@ -1,6 +1,6 @@
 import { editProfilingEnabled, profileSync } from '../diagnostics/edit-profile.js'
 import { decodeEditDiff, type IfcDiffBaseline } from '../core/edit-diff.js'
-import { brepColumns } from '../core/builders.js'
+import { brepColumns, builderAbortReason } from '../core/builders.js'
 /**
  * Private ABI adapter.
  *
@@ -62,6 +62,7 @@ import type {
   RawSemanticIndexDescriptor,
   WasmAbiExports as BaseWasmAbiExports,
 } from './raw-api.types.js'
+import { SEMANTIC_FEATURE_TYPE, SEMANTIC_FEATURE_SPATIAL, SEMANTIC_FEATURE_MATERIAL, SEMANTIC_FEATURE_DEFINITIONS, SEMANTIC_FEATURE_ALL, SEMANTIC_FEATURE_AGGREGATE, SEMANTIC_EDGE_TYPE_ASSIGNMENT, SEMANTIC_EDGE_SPATIAL_CONTAINER, SEMANTIC_EDGE_QUANTITY_DEFINITION, SEMANTIC_EDGE_MATERIAL_ASSIGNMENT, SEMANTIC_EDGE_AGGREGATE_PARENT, SLOPIFC_WASM_ABI_VERSION } from './constants.js'
 
 // Additive conversion entry point: existing exports and descriptor layouts stay intact.
 type WasmAbiExports = BaseWasmAbiExports & {
@@ -85,8 +86,6 @@ export type {
   RawValueDescriptor,
 } from './raw-api.types.js'
 
-/** ABI version this package speaks. Bump on any layout or status-code change. */
-export const SLOPIFC_WASM_ABI_VERSION = 10
 /**
  * The live geometry ABI (`slopifc_wasm_edit_live_version`) this package
  * speaks. Version 2 added the owner argument to every pin-taking export;
@@ -103,35 +102,8 @@ export const METADATA_DESCRIPTOR_SIZE = 48
 export const COLUMN_DESCRIPTOR_SIZE = 56
 export const SEMANTIC_INDEX_DESCRIPTOR_SIZE = 56
 
-/** Semantic index descriptor feature flags. */
-export const SEMANTIC_FEATURE_DEFINITIONS = 0x01
-export const SEMANTIC_FEATURE_MATERIAL = 0x02
-export const SEMANTIC_FEATURE_TYPE = 0x04
-export const SEMANTIC_FEATURE_SPATIAL = 0x08
-export const SEMANTIC_FEATURE_AGGREGATE = 0x10
-export const SEMANTIC_FEATURE_ALL =
-  SEMANTIC_FEATURE_DEFINITIONS |
-  SEMANTIC_FEATURE_MATERIAL |
-  SEMANTIC_FEATURE_TYPE |
-  SEMANTIC_FEATURE_SPATIAL |
-  SEMANTIC_FEATURE_AGGREGATE
-
-/** Semantic edge-kind discriminants. */
-export const SEMANTIC_EDGE_PROPERTY_DEFINITION = 0
-export const SEMANTIC_EDGE_QUANTITY_DEFINITION = 1
-export const SEMANTIC_EDGE_MATERIAL_ASSIGNMENT = 2
-export const SEMANTIC_EDGE_TYPE_ASSIGNMENT = 3
-export const SEMANTIC_EDGE_SPATIAL_CONTAINER = 4
-export const SEMANTIC_EDGE_AGGREGATE_PARENT = 5
-
 /** Render descriptor feature flags. */
 export const RENDER_FEATURE_BOUNDS = 0x01
-
-/** Instance and batch flag bits. */
-export const INSTANCE_FLAG_MIRRORED = 0x01
-export const INSTANCE_FLAG_TRANSPARENT = 0x02
-export const INSTANCE_FLAG_NO_INSTANCING = 0x04
-export const INSTANCE_FLAG_HIDDEN = 0x08
 
 /** Column descriptor `kind` discriminants. */
 export const COLUMN_KIND_NUMBER = 1
@@ -596,11 +568,6 @@ export const PREPARE_FLAG_INCLUDE_NORMALS = 0x100
 export const PREPARE_FLAG_SEMANTIC_INDEX = 0x200
 export const PREPARE_FLAG_SCOPE_VOID = 0x400
 export const PREPARE_FLAG_SEMANTIC_TOLERANT = 0x800
-
-/** The reason a cancelled builder batch throws. */
-export function builderAbortReason(signal: AbortSignal): unknown {
-  return signal.reason ?? Object.assign(new Error('builder batch was aborted'), { name: 'AbortError' })
-}
 
 /** Instance-local bridge used by the imported synchronous output callback. */
 export function createWasmConversionBridge(memory: WebAssembly.Memory) {

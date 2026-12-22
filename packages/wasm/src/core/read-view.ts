@@ -16,7 +16,7 @@
  */
 import { IfcInvalidArgumentError, IfcInvalidStateError, IfcError } from '../errors.js'
 import { copyBytes, copyText } from '../abi/edit-values.js'
-import { modelReadViewAccess } from './model.js'
+import { modelReadViewAccess } from './model-access.js'
 
 export const READ_VIEW_WIRE_VERSION = 1
 export const READ_VIEW_PAGE_MAGIC = 0x31505653

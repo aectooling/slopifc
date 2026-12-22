@@ -1182,12 +1182,16 @@ The package loads two files at run time: the parser worker and `slopifc.wasm`.
 Vite, webpack 5 and Next.js (webpack and Turbopack) find and emit both without
 configuration.
 
+The engine is a separate chunk that loads the first time it runs on the page's
+own thread (`runtime.open`, `convert`, `worker: false`). A page whose sessions
+and snapshots run in the worker never downloads it.
+
 **esbuild** emits neither. Bundle the worker as a second entry point, copy the
 WASM file, and pass both URLs:
 
 ```sh
 esbuild app.js worker=node_modules/@aectooling/slopifc-wasm/dist/parser.worker.js \
-  --bundle --format=esm --outdir=public
+  --bundle --splitting --format=esm --outdir=public
 cp node_modules/@aectooling/slopifc-wasm/dist/slopifc.wasm public/
 ```
 

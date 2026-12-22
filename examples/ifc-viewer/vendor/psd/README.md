@@ -29,5 +29,5 @@ python scripts/generate-pset-templates.py
 ```
 
 `--download` refreshes the unmodified source subset and records a new upstream
-commit. The generator uses `packages/wasm/src/core/edit-schema.ts`; regenerate
+commit. The generator uses `packages/wasm/src/core/schema-tables.ts`; regenerate
 that SDK table through its existing workflow when adding a schema release.

@@ -1,131 +1,14 @@
 import type { WasmRawApi } from '../abi/raw-api.js'
 import type { RawLiveStats } from '../abi/raw-api.types.js'
-import type { IfcGeometryPrepareOptions } from './edited-geometry.types.js'
 import { withCleanup } from '../cleanup.js'
-import { IfcInvalidArgumentError, IfcInvalidStateError } from '../errors.js'
-import { copyArray, copyText } from '../abi/edit-values.js'
-import type { IfcEditedGeometryOptions } from './edited-geometry.types.js'
+import { IfcInvalidStateError } from '../errors.js'
 import { createOwnedBatchRenderData } from '../tables/render-data.js'
-import { resolvePrepareOptions } from './prepare-options.js'
 import type { IfcRenderData } from '../tables/render-data.types.js'
 import type { IfcEditedGeometry, IfcEditedGeometryIterator, IfcEditedGeometryStats, IfcGeometryAdmission } from './edited-geometry.types.js'
 
 /** Live batches are read through their own registry exports. */
 export function liveBatchReader(raw: WasmRawApi): Pick<WasmRawApi, 'batchDescriptor' | 'batchChunk'> {
   return { batchDescriptor: batch => raw.liveBatchDescriptor(batch), batchChunk: (batch, kind, index) => raw.liveBatchChunk(batch, kind, index) }
-}
-
-/** Whether a scene with admission `displayed` can take products prepared under `next`. */
-export function geometryAdmissionCompatible(displayed: IfcGeometryAdmission, next: IfcGeometryAdmission): boolean {
-  return displayed.normalMode === next.normalMode && displayed.normalMode !== 'unknown' && displayed.preflightEnabled === next.preflightEnabled
-}
-
-/** Read caller options once, by index, before they cross a worker boundary. */
-export function copyEditedOptions<T extends IfcGeometryPrepareOptions>(options: T | undefined): T {
-  if (options === undefined) return {} as T
-  if (options === null || typeof options !== 'object' || Array.isArray(options)) throw new IfcInvalidArgumentError('edited geometry options must be an object')
-  // The spread reads each property once; everything after reads the copy.
-  const copy = { ...options }
-  if (copy.modelOrigin !== undefined) {
-    const origin = copy.modelOrigin
-    if (origin === null || typeof origin !== 'object' || origin.length !== 3) throw new IfcInvalidArgumentError('modelOrigin must contain three finite coordinates')
-    if (copy.coordinateToOrigin === false) throw new IfcInvalidArgumentError('modelOrigin requires coordinateToOrigin')
-    const coordinates = [origin[0]!, origin[1]!, origin[2]!]
-    if (!coordinates.every(Number.isFinite)) throw new IfcInvalidArgumentError('modelOrigin must contain three finite coordinates')
-    copy.modelOrigin = coordinates
-  }
-  if (copy.expressIDs !== undefined) {
-    if (!Array.isArray(copy.expressIDs)) throw new IfcInvalidArgumentError('expressIDs must be an array')
-    copy.expressIDs = copyArray(copy.expressIDs)
-  }
-  if (copy.entityTypes !== undefined) {
-    if (!Array.isArray(copy.entityTypes)) throw new IfcInvalidArgumentError('entityTypes must be an array')
-    copy.entityTypes = copyArray(copy.entityTypes, name => copyText(name) as string)
-  }
-  if (copy.scopes !== undefined) {
-    if (!Array.isArray(copy.scopes)) throw new IfcInvalidArgumentError('scopes must be an array')
-    copy.scopes = copyArray(copy.scopes)
-  }
-  return copy
-}
-
-/** A serialized async view over a pulled edited-geometry stream. */
-export function createAsyncEditedGeometry(
-  revision: bigint,
-  pull: () => Promise<IteratorResult<IfcRenderData>>,
-  finish: () => Promise<void>,
-  snapshot: () => { stats: IfcEditedGeometryStats | undefined; memory: import('./geometry-batches.types.js').IfcGeometryBatchMemory | undefined },
-  release: () => void,
-  assertUsable: () => void,
-): import('../snapshot/session.types.js').IfcAsyncEditedGeometryIterator {
-  let tail: Promise<unknown> = Promise.resolve()
-  let closed = false
-  let cleanup: Promise<void> | undefined
-  let observed: ReturnType<typeof snapshot> = { stats: undefined, memory: undefined }
-  const queue = <T>(operation: () => Promise<T>): Promise<T> => {
-    const result = tail.then(operation)
-    tail = result.catch(() => {})
-    return result
-  }
-  const finishOnce = () => cleanup ??= (async () => {
-    closed = true
-    try { await finish() }
-    finally {
-      try { observed = snapshot() } catch { /* keep the last snapshot */ }
-      release()
-    }
-  })()
-  const iterator: import('../snapshot/session.types.js').IfcAsyncEditedGeometryIterator = {
-    revision,
-    [Symbol.asyncIterator]() { return iterator },
-    getStats() { return observed.stats },
-    getMemoryStats() { return observed.memory },
-    next() {
-      return queue(async () => {
-        if (closed) return { done: true, value: undefined }
-        try {
-          assertUsable()
-          const result = await pull()
-          observed = snapshot()
-          if (result.done) await finishOnce()
-          return result
-        } catch (error) {
-          try { await finishOnce() } catch { /* Preserve the pull error. */ }
-          throw error
-        }
-      })
-    },
-    close() { return queue(finishOnce) },
-    async return() { await iterator.close(); return { done: true, value: undefined } },
-    async [Symbol.asyncDispose]() { await iterator.close() },
-  }
-  return iterator
-}
-
-/**
- * Every check on copied edited-geometry options that needs no model: the
- * model runs it, and a session runs it before posting options to a worker,
- * so both refuse the same options with `invalid_argument`.
- */
-export function validateEditedOptions(options: IfcEditedGeometryOptions) {
-  if ('curveQuality' in options && (options as { curveQuality?: unknown }).curveQuality !== undefined) throw new IfcInvalidArgumentError('curveQuality is not supported for edited geometry')
-  if (options.expressIDs !== undefined && !Array.isArray(options.expressIDs)) throw new IfcInvalidArgumentError('expressIDs must be an array')
-  if (options.scopes !== undefined && !Array.isArray(options.scopes)) throw new IfcInvalidArgumentError('scopes must be an array')
-  for (const key of ['subtractOpenings', 'coordinateToOrigin', 'includeBounds', 'includeNormals', 'includeSubtypes'] as const) {
-    if (options[key] !== undefined && typeof options[key] !== 'boolean') throw new IfcInvalidArgumentError(`${key} must be boolean`)
-  }
-  if (options.expectedRevision !== undefined && (typeof options.expectedRevision !== 'bigint' || options.expectedRevision < 0n)) throw new IfcInvalidArgumentError('expectedRevision must be a non-negative bigint')
-  const { expectedRevision: _expected, maxRequestBytes: _cap, ...rest } = options
-  const render: import('./prepare-options.types.js').RenderOptions = { ...rest, diagnostics: 'best_effort' }
-  const resolved = resolvePrepareOptions({ render, metadata: false })
-  return { resolved, cap: resolveRequestCap(options.maxRequestBytes) }
-}
-
-export function resolveRequestCap(value: number | bigint | undefined): bigint {
-  if (value === undefined) return 0n
-  const cap = typeof value === 'bigint' ? value : Number.isSafeInteger(value) ? BigInt(value) : -1n
-  if (cap <= 0n || cap > 0xffffffffffffffffn) throw new IfcInvalidArgumentError('maxRequestBytes must be a positive integer')
-  return cap
 }
 
 function statsOf(raw: RawLiveStats): IfcEditedGeometryStats {

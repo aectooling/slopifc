@@ -1,13 +1,15 @@
 import type { SealedMemory } from '../abi/memory-views.js'
 import {
+  readSemanticIndexDescriptor,
+} from '../abi/raw-api.js'
+import {
   SEMANTIC_EDGE_AGGREGATE_PARENT,
   SEMANTIC_EDGE_MATERIAL_ASSIGNMENT,
   SEMANTIC_EDGE_PROPERTY_DEFINITION,
   SEMANTIC_EDGE_QUANTITY_DEFINITION,
   SEMANTIC_EDGE_SPATIAL_CONTAINER,
-  SEMANTIC_EDGE_TYPE_ASSIGNMENT,
-  readSemanticIndexDescriptor,
-} from '../abi/raw-api.js'
+  SEMANTIC_EDGE_TYPE_ASSIGNMENT
+} from '../abi/constants.js'
 import type {
   IfcSemanticEdgeKind,
   IfcSemanticEdgeRange,

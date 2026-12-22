@@ -102,7 +102,7 @@ def main() -> int:
         "Zig WASM ABI version",
     )
     typescript_abi = match(
-        "packages/wasm/src/abi/raw-api.ts",
+        "packages/wasm/src/abi/constants.ts",
         r"^export const SLOPIFC_WASM_ABI_VERSION = (\d+)",
         "TypeScript WASM ABI version",
     )

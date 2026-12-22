@@ -12,7 +12,6 @@ import type {
   ParserWorkerResponse,
 } from './parser-worker-protocol.js'
 import { shouldUseWorker, startParserWorker, workerCrashMessage } from './parser-worker.js'
-import { prepareSnapshotOnRuntime } from './prepare-snapshot.js'
 import { checkSnapshotOptions } from '../core/option-keys.js'
 import { workerWasmUrl } from './worker-wasm-url.js'
 import type { CreateSlopIfcOptions, IfcSource, SlopIfcEngine } from '../core/runtime.types.js'
@@ -58,12 +57,6 @@ export {
   fromSnapshotWire,
   toSnapshotWire,
 } from './owned-snapshot.js'
-export {
-  prepareSnapshotLocal,
-  prepareSnapshotOnRuntime,
-  snapshotFromModel,
-  prepareSessionSnapshot,
-} from './prepare-snapshot.js'
 
 type WorkerSnapshotOptions = PrepareSnapshotOptions &
   Pick<
@@ -231,5 +224,5 @@ export async function prepareSnapshot(
   if (shouldUseWorker(options)) {
     return prepareSnapshotInWorker(input, options, createOptions)
   }
-  return prepareSnapshotOnRuntime(runtime, input, options)
+  return (await import('./prepare-snapshot.js')).prepareSnapshotOnRuntime(runtime, input, options)
 }

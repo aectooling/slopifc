@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest'
 
 import { createSlopIfc } from '../src/index.js'
 import { EDIT_SCHEMAS } from '../src/core/schema-tables.js'
-import { modelReadViewAccess } from '../src/core/model.js'
+import { modelReadViewAccess } from '../src/core/model-access.js'
 import { ifcAttributeIndex } from '../src/schema/index.js'
 import { inspectEditing } from '../src/snapshot/edit-inspection.js'
 

@@ -11,16 +11,16 @@ import { findNamedProperty, findNamedProperties } from './property-lookup.js'
 import { editingCall } from '../abi/editing.js'
 import { ownProductAnchors } from '../snapshot/product-anchors.js'
 import { ownSemanticIndex } from '../tables/owned-semantic-index.js'
-import type { EnterEditingOptions, IfcRevisionChange, IfcEditingState, IfcAttributeEdit, IfcMutationResult } from '../snapshot/editing.types.js'
+import type { EnterEditingOptions, IfcRevisionChange } from '../snapshot/editing.types.js'
 import { createEntityStore } from './entities.js'
 import type { CurveQualityOptions } from './prepare-options.types.js'
-import { createGeometryBatchIterator, resolveBatchLimits } from './geometry-batches.js'
+import { createGeometryBatchIterator } from './geometry-batches.js'
 import type { IfcGeometryBatchIterator, IfcGeometryBatchOptions } from './geometry-batches.types.js'
-import { copyEditedOptions, createEditedGeometryIterator, editedGeometryAdmission, lastEditedGeometryStats, prepareEditedGeometry, validateEditedOptions } from './edited-geometry.js'
+import { createEditedGeometryIterator, editedGeometryAdmission, lastEditedGeometryStats, prepareEditedGeometry, pinCurrent } from './edited-geometry.js'
+import { copyEditedOptions, resolveBatchLimits, validateEditedOptions, assertPatchScene, copyRefreshOptions, copySceneOptions, nativePublishConsumed, copyStreamFrame, copyStreamOptions, resolveWindowBytes } from './geometry-options.js'
 import type { IfcGeometryPrepareOptions, IfcViewGeometryOptions, IfcEditedGeometryBatchOptions, IfcEditedGeometryIterator, IfcEditedGeometryOptions } from './edited-geometry.types.js'
-import { assertPatchScene, copyRefreshOptions, copySceneOptions, nativePublishConsumed, openGeometryRefreshScene, refreshEditedGeometry, sceneOf } from './geometry-refresh.js'
-import { copyStreamFrame, copyStreamOptions, createEditedGeometryStream, resolveWindowBytes } from './geometry-stream.js'
-import { pinCurrent } from './edited-geometry.js'
+import { openGeometryRefreshScene, refreshEditedGeometry, sceneOf } from './geometry-refresh.js'
+import { createEditedGeometryStream } from './geometry-stream.js'
 import type { IfcEditedGeometryStream, IfcEditedGeometryStreamOptions } from './geometry-stream.types.js'
 import {
   IfcClosedModelError,
@@ -65,6 +65,7 @@ import type {
 import type { IfcRenderData } from '../tables/render-data.types.js'
 import { createSemanticRelationIndex } from '../tables/semantic-relation-index.js'
 import type { IfcSemanticRelationIndex } from '../tables/semantic-relation-index.types.js'
+import { modelFaults, readViewAccess, modelReadViewAccess, modelEditingControl, editingControls } from './model-access.js'
 
 export type {
   IfcModel,
@@ -1153,16 +1154,6 @@ export function createIfcModel(
   return model
 }
 
-const modelFaults = new WeakMap<object, () => IfcAbiError | undefined>()
-const readViewAccess = new WeakMap<object, () => { raw: WasmRawApi; handle: number; memory: WebAssembly.Memory; hasActiveBatch: () => boolean }>()
-
-/** Internal seam for `core/read-view.ts`: the open model's raw adapter and handle. */
-export function modelReadViewAccess(model: object): { raw: WasmRawApi; handle: number; memory: WebAssembly.Memory; hasActiveBatch: () => boolean } {
-  const access = readViewAccess.get(model)
-  if (access === undefined) throw new IfcInvalidStateError('unknown model')
-  return access()
-}
-
 /** Prepare directly from the read-view registry in the owning session queue. */
 export function prepareSelectedViewGeometry(model: IfcModel, selection: ViewSelection | number, options: IfcViewGeometryOptions) {
   if (model.getState() === 'sealed') throw new IfcInvalidStateError('enter editing before preparing read-view geometry')
@@ -1185,11 +1176,6 @@ export function prepareSelectedViewGeometry(model: IfcModel, selection: ViewSele
   } catch (error) {
     throw readViewError(error)
   }
-}
-
-/** The trap that closed the model, if its WASM instance trapped. */
-export function modelFault(model: object): IfcAbiError | undefined {
-  return modelFaults.get(model)?.()
 }
 
 /** Open model plus the internal entity/query surface used by stores and snapshots. */
@@ -1237,28 +1223,4 @@ function createPreparedModel(
       semanticIndex = undefined
     },
   }
-}
-
-export interface ModelEditingControl {
-  rebindSessionPrepared(): IfcPreparedModel | undefined
-  /** Host-only check: plain reads must not query the edit ABI. */
-  hasPublishedEdits(): boolean
-  summary(): IfcRevisionChange
-  canClearHistory(): import('../snapshot/editing.types.js').IfcClearHistoryPreflight
-  mutate(operation: 'commit' | 'undo' | 'redo' | 'clearHistory', edits?: readonly IfcAttributeEdit[], beforeInvalidate?: () => void): IfcMutationResult
-  enter(options?: EnterEditingOptions, beforeRelease?: () => void): IfcSemanticRelationIndex | undefined
-  refresh(change: IfcRevisionChange, beforeInvalidate?: () => void, forceSemantics?: boolean, operation?: 'propertyValues' | 'commit' | 'undo' | 'redo' | 'clearHistory'): IfcSemanticRelationIndex | undefined
-  topologyGeneration(): number
-  index(): IfcSemanticRelationIndex
-  status(): IfcEditingState
-}
-const editingControls = new WeakMap<object, ModelEditingControl>()
-export function modelHasPublishedEdits(model: object): boolean {
-  return editingControls.get(model)?.hasPublishedEdits() ?? false
-}
-/** Internal session seam: callers must drain queries and own the render snapshot. */
-export function modelEditingControl(model: object): ModelEditingControl {
-  const control = editingControls.get(model)
-  if (!control) throw new IfcInvalidStateError('unknown model')
-  return control
 }

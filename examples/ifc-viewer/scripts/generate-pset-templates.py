@@ -28,7 +28,7 @@ if '--download' in sys.argv:
     license_url = 'https://raw.githubusercontent.com/buildingSMART/IFC4.x-development/ifc4.3-main/LICENSE.md'
     (VENDOR / 'LICENSE.md').write_bytes(urllib.request.urlopen(license_url).read())
 
-schema_source = (ROOT / '../../packages/wasm/src/core/edit-schema.ts').resolve().read_text(encoding='utf-8')
+schema_source = (ROOT / '../../packages/wasm/src/core/schema-tables.ts').resolve().read_text(encoding='utf-8')
 schemas = json.loads(schema_source.split('export const EDIT_SCHEMAS: Record<string, EditSchema> = ', 1)[1].strip())
 result = {}
 for release in RELEASES:

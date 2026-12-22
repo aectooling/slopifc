@@ -1,7 +1,7 @@
 import type { WasmRawApi } from '../abi/raw-api.js'
 import type { IfcClashFinding, IfcClashModel, IfcClashOptions, IfcClashReportSummaryAndRows, IfcClashSetEntry } from './clash.types.js'
 import type { IfcModel } from './model.types.js'
-import { modelReadViewAccess } from './model.js'
+import { modelReadViewAccess } from './model-access.js'
 import { checkClashOptions } from './option-keys.js'
 
 const encoder = new TextEncoder()

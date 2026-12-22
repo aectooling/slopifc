@@ -3,8 +3,8 @@ import * as THREE from 'three'
 import {
   INSTANCE_FLAG_HIDDEN,
   INSTANCE_FLAG_MIRRORED,
-  INSTANCE_FLAG_NO_INSTANCING,
-} from '../abi/raw-api.js'
+  INSTANCE_FLAG_NO_INSTANCING
+} from '../abi/constants.js'
 import type { IfcRenderData } from '../tables/render-data.js'
 import type { CreateThreeSceneOptions } from './create-scene.types.js'
 

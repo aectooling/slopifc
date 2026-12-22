@@ -44,7 +44,7 @@
  */
 import { checkCompareRequest } from './option-keys.js'
 import { IfcError, IfcInvalidArgumentError, IfcInvalidStateError } from '../errors.js'
-import { modelReadViewAccess } from './model.js'
+import { modelReadViewAccess } from './model-access.js'
 import type { IfcCompareAdmission, IfcCompareReservation } from './compare-admission.js'
 import { acquireSelectedView, copyViewSelection, decodeReadViewInfo, IfcReadViewError, type IfcSessionReadView, type IfcViewSelector, type IfcViewStamp, type ViewSelection } from './read-view.js'
 

@@ -1,6 +1,6 @@
 import { compileIds } from './ids-xml.js'
 import type { IdsOptions, IdsReportV1 } from './ids.types.js'
-import { modelReadViewAccess } from '../core/model.js'
+import { modelReadViewAccess } from '../core/model-access.js'
 import { checkOptionKeys, idsKeys } from '../core/option-keys.js'
 import { createSharedFlag, raiseSharedFlag } from '../core/compare.js'
 
