@@ -291,6 +291,9 @@ function isInModelGroups(object: Object3D, roots: ReadonlySet<Object3D>): boolea
 }
 
 const scratchClearColor = new Color()
+const scratchOpaqueModelObjects: Object3D[] = []
+const scratchTransparentModelObjects: Object3D[] = []
+const scratchOverlayAndGhostObjects: Object3D[] = []
 
 function renderSinglePassOutline(
   renderer: WebGLRenderer,
@@ -300,9 +303,12 @@ function renderSinglePassOutline(
   resources: EffectResources,
   delta: number,
 ) {
-  const opaqueModelObjects: Object3D[] = []
-  const transparentModelObjects: Object3D[] = []
-  const overlayAndGhostObjects: Object3D[] = []
+  const opaqueModelObjects = scratchOpaqueModelObjects
+  const transparentModelObjects = scratchTransparentModelObjects
+  const overlayAndGhostObjects = scratchOverlayAndGhostObjects
+  opaqueModelObjects.length = 0
+  transparentModelObjects.length = 0
+  overlayAndGhostObjects.length = 0
   scene.traverseVisible((object) => {
     if (!isDrawObject(object)) return
     const material = (object as Mesh).material as Material | Material[] | undefined
@@ -401,6 +407,9 @@ function renderSinglePassOutline(
     if (!overlaysRestoredBeforePass3) {
       for (let i = 0; i < overlayAndGhostObjects.length; i++) overlayAndGhostObjects[i]!.visible = true
     }
+    opaqueModelObjects.length = 0
+    transparentModelObjects.length = 0
+    overlayAndGhostObjects.length = 0
   }
 }
 

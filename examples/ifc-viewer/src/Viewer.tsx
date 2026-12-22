@@ -2421,6 +2421,16 @@ function CameraRig({
       clipCache.current = { scene: effectiveClipBox, plane, bounds: box && cameraClippingBounds(box) }
     }
     if (clipCache.current.bounds) applyCameraClipping(camera, clipCache.current.bounds)
+    const viewportHeightCss = sizeRef.current.height
+    if (viewportHeightCss > 0) {
+      const activeModels = viewerStore.getState().models
+      for (let i = 0; i < activeModels.length; i++) {
+        const entry = activeModels[i]!
+        if (entry.visible && !entry.model.renderResources.disposed) {
+          entry.model.renderResources.updateChunkLod(camera, viewportHeightCss)
+        }
+      }
+    }
     const pending = pendingFrame.current
     if (pending && camera.position.distanceToSquared(pending.position) < 0.000001) {
       const box = pending.box

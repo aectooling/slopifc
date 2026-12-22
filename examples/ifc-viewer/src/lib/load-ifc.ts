@@ -233,7 +233,9 @@ function hideStreamedDeltaGroups(delta: StreamedBatchDelta): void {
       group.visibleCount = 0
       group.opaqueVisibleCount = 0
       group.ghostVisibleCount = 0
+      group.lodActive = false
       group.mesh.visible = false
+      if (group.lodMesh !== undefined) group.lodMesh.visible = false
       for (let s = 0; s < group.sourceInstanceIndices.length; s++) {
         group.slotAtlas.writeSlotAlpha(group.slotBase + s, 0)
       }

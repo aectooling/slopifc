@@ -248,7 +248,25 @@ describe('StreamedRenderBuilder and color-batched Uint16 BatchedMesh', () => {
         // and ONLY the ghost veil material (never the opaque static material) is tagged isStaticGhost (Opus R1/Astra N3).
         expect(opaqueGroup.material.userData.isStaticGhost).toBeUndefined()
         expect(opaqueGroup.mesh.customDepthMaterial).toBeDefined()
-        expect(typeof opaqueGroup.mesh.onBeforeShadow).toBe('function')
+        // Verify onBeforeShadow actually flushes dirty atlas rows (not just Object3D's no-op prototype).
+        let flushedRows = 0
+        const stubRenderer = {
+          copyTextureToTexture: () => { flushedRows++ },
+        } as unknown as import('three').WebGLRenderer
+        opaqueGroup.mesh.onBeforeShadow(stubRenderer, null as never, null as never, null as never, opaqueGroup.mesh.geometry, opaqueGroup.mesh.customDepthMaterial!, null as never)
+        opaqueGroup.slotAtlas.writeSlotAlpha(opaqueGroup.slotBase, 0.5)
+        opaqueGroup.mesh.onBeforeShadow(stubRenderer, null as never, null as never, null as never, opaqueGroup.mesh.geometry, opaqueGroup.mesh.customDepthMaterial!, null as never)
+        expect(flushedRows).toBe(1)
+        opaqueGroup.slotAtlas.writeSlotAlpha(opaqueGroup.slotBase, 1)
+        // Static chunk positions are quantized to normalized Uint16Array (-50% VRAM) and promote cleanly on Explode.
+        const posAttr = opaqueGroup.mesh.geometry.getAttribute('position')
+        expect(posAttr.array).toBeInstanceOf(Uint16Array)
+        expect(posAttr.normalized).toBe(true)
+        resources.setVerticalOffsets(new Map([[10, 5]]))
+        const promotedAttr = opaqueGroup.mesh.geometry.getAttribute('position')
+        expect(promotedAttr.array).toBeInstanceOf(Float32Array)
+        expect(promotedAttr.normalized).toBe(false)
+        resources.setVerticalOffsets(new Map())
         const mutableGhosted = new Set([10, 20])
         resources.setAppearance(new Map(), new Set(), mutableGhosted, false, new Set())
         expect(opaqueGroup.mesh.visible).toBe(false)
@@ -681,6 +699,147 @@ describe('StreamedRenderBuilder and color-batched Uint16 BatchedMesh', () => {
       expect(deferredGroup?.mesh.visible).toBe(true)
     } finally {
       builder.dispose()
+      resources.dispose()
+    }
+  })
+
+  it('builds 12-tri proxy box LOD for detailed static chunks and switches with camera distance & selection', () => {
+    // Create 40 detailed buildings (each 36 triangles -> 108 indices > 72 indices/slot threshold, 4,320 total indices >= 3,000).
+    const count = 40
+    const vertsPerBuilding = 36 * 3
+    const indicesPerBuilding = 36 * 3
+    const vertices = new Float32Array(count * vertsPerBuilding * 3)
+    const indices = new Uint32Array(count * indicesPerBuilding)
+    const vOffsets = new Uint32Array(count)
+    const vCounts = new Uint32Array(count)
+    const iOffsets = new Uint32Array(count)
+    const iCounts = new Uint32Array(count)
+    const bounds = new Float32Array(count * 6)
+    const geomIndices = new Uint32Array(count)
+    const matIndices = new Uint32Array(count)
+    const entityIndices = new Uint32Array(count)
+    const matrices = new Float32Array(count * 16)
+    const expressIDs = new BigUint64Array(count)
+    const typeIDs = new Uint16Array(count)
+
+    for (let b = 0; b < count; b++) {
+      vOffsets[b] = b * vertsPerBuilding
+      vCounts[b] = vertsPerBuilding
+      iOffsets[b] = b * indicesPerBuilding
+      iCounts[b] = indicesPerBuilding
+      bounds[b * 6 + 3] = 20
+      bounds[b * 6 + 4] = 20
+      bounds[b * 6 + 5] = 30
+      geomIndices[b] = b
+      matIndices[b] = 0
+      entityIndices[b] = b
+      expressIDs[b] = BigInt(1000 + b)
+      typeIDs[b] = 1
+      matrices[b * 16 + 0] = 1
+      matrices[b * 16 + 5] = 1
+      matrices[b * 16 + 10] = 1
+      matrices[b * 16 + 15] = 1
+      matrices[b * 16 + 12] = (b % 10) * 30
+      matrices[b * 16 + 13] = Math.floor(b / 10) * 30
+      for (let t = 0; t < 36; t++) {
+        const vb = (b * vertsPerBuilding + t * 3) * 3
+        const z = (t / 36) * 30
+        vertices[vb] = 0; vertices[vb + 1] = 0; vertices[vb + 2] = z
+        vertices[vb + 3] = 20; vertices[vb + 4] = 0; vertices[vb + 5] = z
+        vertices[vb + 6] = 20; vertices[vb + 7] = 20; vertices[vb + 8] = z
+        const ib = b * indicesPerBuilding + t * 3
+        indices[ib] = b * vertsPerBuilding + t * 3
+        indices[ib + 1] = b * vertsPerBuilding + t * 3 + 1
+        indices[ib + 2] = b * vertsPerBuilding + t * 3 + 2
+      }
+    }
+
+    const batch: IfcRenderData = {
+      vertexStride: 3,
+      vertexChunks: [vertices],
+      indexChunks: [indices],
+      modelOrigin: Float64Array.from([0, 0, 0]),
+      worldFromModel: Float64Array.from([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]),
+      modelBounds: Float32Array.from([0, 0, 0, 300, 140, 30]),
+      geometries: {
+        count,
+        vertexOffsets: vOffsets,
+        vertexCounts: vCounts,
+        vertexChunkIndices: new Uint32Array(count),
+        indexOffsets: iOffsets,
+        indexCounts: iCounts,
+        indexChunkIndices: new Uint32Array(count),
+        representationItemIDs: new BigUint64Array(count),
+        bounds,
+      },
+      instances: {
+        count,
+        geometryIndices: geomIndices,
+        materialIndices: matIndices,
+        entityIndices,
+        matrices,
+        flags: new Uint8Array(count),
+      },
+      batches: {
+        count,
+        geometryIndices: geomIndices,
+        materialIndices: matIndices,
+        instanceOffsets: Uint32Array.from(Array.from({ length: count }, (_, i) => i)),
+        instanceCounts: new Uint32Array(count).fill(1),
+        flags: new Uint8Array(count),
+      },
+      materials: {
+        count: 1,
+        rgba: Float32Array.from([0.6, 0.5, 0.4, 1]),
+        nameData: new Uint8Array(0),
+        nameOffsets: Uint32Array.from([0, 0]),
+        name: () => 'Masonry',
+      },
+      entities: { expressIDs, typeIDs },
+    }
+
+    const builder = new StreamedRenderBuilder()
+    builder.addBatch(batch)
+    const renderData = builder.buildRenderData()
+    const resources = builder.finish(renderData, new Matrix4())
+    try {
+      const staticGroup = resources.groups.find((g) => g.kind === 'static')
+      expect(staticGroup).toBeDefined()
+      if (staticGroup?.kind === 'static') {
+        expect(staticGroup.lodMesh).toBeDefined()
+        // 40 compact buildings (20x20x30 m) simplify to 12 tris (36 indices) each.
+        expect(staticGroup.lodMesh?.geometry.index?.count).toBe(count * 36)
+        expect(staticGroup.lodActive).toBe(false)
+        expect(staticGroup.mesh.visible).toBe(true)
+        expect(staticGroup.lodMesh?.visible).toBe(false)
+
+        // Far camera (~3.5 px per 30 m building < 5 px threshold) -> switches chunk to proxy box LOD.
+        const camera = new PerspectiveCamera(42, 16 / 9, 1, 50_000)
+        camera.position.set(150, 70, 10_000)
+        camera.updateMatrixWorld(true)
+        expect(resources.updateChunkLod(camera, 900)).toBe(true)
+        expect(staticGroup.lodActive).toBe(true)
+        expect(staticGroup.mesh.visible).toBe(false)
+        expect(staticGroup.lodMesh?.visible).toBe(true)
+
+        // Selecting an item in that chunk forces full detail even while camera stays far.
+        resources.setAppearance(new Map(), new Set(), new Set(), false, new Set([1000]))
+        expect(resources.updateChunkLod(camera, 900)).toBe(true)
+        expect(staticGroup.lodActive).toBe(false)
+        expect(staticGroup.mesh.visible).toBe(true)
+        expect(staticGroup.lodMesh?.visible).toBe(false)
+
+        // Clearing selection returns chunk to LOD; moving camera close restores full detail.
+        resources.setAppearance(new Map(), new Set(), new Set(), false, new Set())
+        expect(resources.updateChunkLod(camera, 900)).toBe(true)
+        expect(staticGroup.lodActive).toBe(true)
+        camera.position.set(150, 70, 200)
+        camera.updateMatrixWorld(true)
+        expect(resources.updateChunkLod(camera, 900)).toBe(true)
+        expect(staticGroup.lodActive).toBe(false)
+        expect(staticGroup.mesh.visible).toBe(true)
+      }
+    } finally {
       resources.dispose()
     }
   })

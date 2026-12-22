@@ -250,7 +250,8 @@ function intersectStaticSlotTriangles(
   const posAttr = group.mesh.geometry.getAttribute('position')
   const idxAttr = group.mesh.geometry.getIndex()
   if (!posAttr || !idxAttr) return Infinity
-  const pos = posAttr.array as Float32Array
+  const pos = posAttr.array as Float32Array | Uint16Array
+  const posScale = posAttr.normalized ? 1 / 65535 : 1
   const idx = idxAttr.array as Uint16Array | Uint32Array
   const iStart = group.slotIndexStarts[slot] ?? 0
   const iEnd = iStart + (group.slotIndexCounts[slot] ?? 0)
@@ -272,9 +273,9 @@ function intersectStaticSlotTriangles(
     const ic = idx[i + 2]! * 3
     if (ia === ib || ib === ic || ia === ic) continue
 
-    const ax = pos[ia]!, ay = pos[ia + 1]!, az = pos[ia + 2]!
-    const e1x = pos[ib]! - ax, e1y = pos[ib + 1]! - ay, e1z = pos[ib + 2]! - az
-    const e2x = pos[ic]! - ax, e2y = pos[ic + 1]! - ay, e2z = pos[ic + 2]! - az
+    const ax = pos[ia]! * posScale, ay = pos[ia + 1]! * posScale, az = pos[ia + 2]! * posScale
+    const e1x = pos[ib]! * posScale - ax, e1y = pos[ib + 1]! * posScale - ay, e1z = pos[ib + 2]! * posScale - az
+    const e2x = pos[ic]! * posScale - ax, e2y = pos[ic + 1]! * posScale - ay, e2z = pos[ic + 2]! * posScale - az
 
     const px = rdy * e2z - rdz * e2y
     const py = rdz * e2x - rdx * e2z
