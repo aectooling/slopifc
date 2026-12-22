@@ -101,6 +101,7 @@ licensed separately under [CC BY 4.0](https://creativecommons.org/licenses/by/4.
 ```bash
 zig build test
 python tests/parity/run.py     # bindings agree on the same files; build them first
+python scripts/fuzz            # damaged files and random edits; run before a release
 
 # Smoke parse bench — see bench/README.md for full recipes
 uv sync --project bench/python --locked
