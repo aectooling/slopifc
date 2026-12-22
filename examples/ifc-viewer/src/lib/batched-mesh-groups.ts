@@ -1137,6 +1137,7 @@ export class ViewerRenderResources {
   private isDisposed = false
   private allItemsVisible = true
   private hasStaticLodChunks = false
+  private mutableStaticMatrixRevision = 0
   private readonly lodCameraPos = new Vector3()
   private readonly lodSelectedGroups = new Set<ViewerStaticChunkGroup>()
   /** Lazy reverse index: expressID -> flat pairs [groupIndex, slot, ...] for O(1) incremental selection. */
@@ -1154,6 +1155,15 @@ export class ViewerRenderResources {
   get repackedByteLength(): number { return this.mutableRepackedByteLength }
   get repackMs(): number { return this.mutableRepackMs }
   get shadowsEnabled(): boolean { return this.allowShadows }
+  /** Incremented whenever a static chunk's matrix changes (e.g. lazy Float32 promotion on Explode). */
+  get staticMatrixRevision(): number { return this.mutableStaticMatrixRevision }
+
+  /** True when `object` represents currently displayed opaque geometry (including static chunks in proxy LOD). */
+  isMeshDisplayed(object: Object3D): boolean {
+    const group = this.groupByMesh.get(object)
+    if (group?.kind === 'static') return group.opaqueVisibleCount > 0
+    return object.visible
+  }
 
   subscribeStream(listener: () => void): () => void {
     this.streamListeners.add(listener)
@@ -1946,11 +1956,12 @@ export class ViewerRenderResources {
         this.staticGhostMaterial.needsUpdate = true
       }
     }
-    const ghostMesh = new Mesh(group.mesh.geometry, this.staticGhostMaterial)
-    ghostMesh.matrix.copy(group.mesh.matrix)
+    const sourceMesh = group.lodActive && group.lodMesh !== undefined ? group.lodMesh : group.mesh
+    const ghostMesh = new Mesh(sourceMesh.geometry, this.staticGhostMaterial)
+    ghostMesh.matrix.copy(sourceMesh.matrix)
     ghostMesh.matrixAutoUpdate = false
     ghostMesh.matrixWorldAutoUpdate = false
-    ghostMesh.matrixWorld.multiplyMatrices(this.group.matrixWorld, ghostMesh.matrix)
+    ghostMesh.matrixWorld.copy(sourceMesh.matrixWorld)
     ghostMesh.frustumCulled = group.mesh.frustumCulled
     ghostMesh.castShadow = false
     ghostMesh.receiveShadow = false
@@ -1969,8 +1980,12 @@ export class ViewerRenderResources {
     }
     if (group.ghostVisibleCount > 0) {
       const ghostMesh = this.ensureStaticGhostMesh(group)
-      const targetGeom = useLod ? group.lodMesh!.geometry : group.mesh.geometry
-      if (ghostMesh.geometry !== targetGeom) ghostMesh.geometry = targetGeom
+      const sourceMesh = useLod ? group.lodMesh! : group.mesh
+      if (ghostMesh.geometry !== sourceMesh.geometry) {
+        ghostMesh.geometry = sourceMesh.geometry
+        ghostMesh.matrix.copy(sourceMesh.matrix)
+        ghostMesh.matrixWorld.copy(sourceMesh.matrixWorld)
+      }
       ghostMesh.visible = true
     } else if (group.ghostMesh !== undefined) {
       group.ghostMesh.visible = false
@@ -2002,8 +2017,10 @@ export class ViewerRenderResources {
     }
 
     // Keep chunks containing selected elements at full detail so selection overlays match crisply.
+    // For massive bulk selections (>2,048 items), disable LOD cleanly rather than risking unpinned selected chunks.
     this.lodSelectedGroups.clear()
-    if (this.selectedExpressIDs.size > 0 && this.selectedExpressIDs.size <= 2048) {
+    const disableAllLod = this.verticalOffsets.size > 0 || this.selectedExpressIDs.size > 2048
+    if (!disableAllLod && this.selectedExpressIDs.size > 0) {
       const slotIndex = this.ensureExpressIdSlotIndex()
       for (const id of this.selectedExpressIDs) {
         const pairs = slotIndex.get(id)
@@ -2015,7 +2032,6 @@ export class ViewerRenderResources {
       }
     }
 
-    const disableAllLod = this.verticalOffsets.size > 0
     // Conservative sub-5 px threshold: only distant city blocks simplify to 12-tri boxes
     // while midground/foreground towers stay 100% full detail.
     const LOD_ENTER_PX = 5
@@ -2064,7 +2080,8 @@ export class ViewerRenderResources {
   /** Lazily dequantize a Uint16 static chunk to Float32 before mutating vertex elevations for Explode. */
   private promoteQuantizedStaticChunk(group: ViewerStaticChunkGroup) {
     if (group.quantOrigin === undefined || group.quantScale === undefined) return
-    const posAttr = group.mesh.geometry.getAttribute('position')
+    const oldGeometry = group.mesh.geometry
+    const posAttr = oldGeometry.getAttribute('position')
     if (!posAttr) return
     const srcU16 = posAttr.array as Uint16Array
     const f32 = new Float32Array(srcU16.length)
@@ -2077,22 +2094,40 @@ export class ViewerRenderResources {
       f32[i + 1] = oy + srcU16[i + 1]! * sy
       f32[i + 2] = oz + srcU16[i + 2]! * sz
     }
-    group.mesh.geometry.setAttribute('position', new BufferAttribute(f32, 3))
+    // Build a fresh BufferGeometry sharing existing aSlot/index buffers and dispose the old
+    // geometry (with only its Uint16 position attribute still attached) so Three.js frees the
+    // old GPU position VBO immediately and invalidates any BufferGeometry-keyed caches.
+    const slotAttr = oldGeometry.getAttribute('aSlot')
+    const indexAttr = oldGeometry.getIndex()
+    const newGeometry = new BufferGeometry()
+    newGeometry.setAttribute('position', new BufferAttribute(f32, 3))
+    if (slotAttr !== undefined) {
+      newGeometry.setAttribute('aSlot', slotAttr)
+      oldGeometry.deleteAttribute('aSlot')
+    }
+    if (indexAttr !== null) {
+      newGeometry.setIndex(indexAttr)
+      oldGeometry.setIndex(null)
+    }
+    newGeometry.computeBoundingBox()
+    newGeometry.computeBoundingSphere()
+    group.mesh.geometry = newGeometry
+    oldGeometry.dispose()
+
     group.mesh.matrix.identity()
     if (group.batchOffset !== undefined) {
       group.mesh.matrix.makeTranslation(group.batchOffset[0], group.batchOffset[1], group.batchOffset[2])
     }
     group.mesh.matrixWorld.multiplyMatrices(this.group.matrixWorld, group.mesh.matrix)
-    group.mesh.geometry.computeBoundingBox()
-    group.mesh.geometry.computeBoundingSphere()
     group.quantOrigin = undefined
     group.quantScale = undefined
     group.lodActive = false
     group.lodWorldCenter = undefined
     group.lodWorldRadius = undefined
+    this.mutableStaticMatrixRevision++
     if (group.lodMesh !== undefined) group.lodMesh.visible = false
     if (group.ghostMesh !== undefined) {
-      group.ghostMesh.geometry = group.mesh.geometry
+      group.ghostMesh.geometry = newGeometry
       group.ghostMesh.matrix.copy(group.mesh.matrix)
       group.ghostMesh.matrixWorld.copy(group.mesh.matrixWorld)
     }

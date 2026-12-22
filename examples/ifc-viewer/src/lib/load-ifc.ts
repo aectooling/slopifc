@@ -394,10 +394,16 @@ async function runProgressiveStream(params: {
 
           const mountedResources = renderResources
           const afterRender = () => {
-            for (const { mesh } of mountedResources.groups) mesh.onAfterRender = () => {}
+            for (const group of mountedResources.groups) {
+              group.mesh.onAfterRender = () => {}
+              if (group.kind === 'static' && group.lodMesh !== undefined) group.lodMesh.onAfterRender = () => {}
+            }
             measurement.rendered(false)
           }
-          for (const { mesh } of mountedResources.groups) mesh.onAfterRender = afterRender
+          for (const group of mountedResources.groups) {
+            group.mesh.onAfterRender = afterRender
+            if (group.kind === 'static' && group.lodMesh !== undefined) group.lodMesh.onAfterRender = afterRender
+          }
 
           if (onStreamStart !== undefined) {
             partialModel = {
@@ -1004,10 +1010,16 @@ async function loadMeasuredIfc(
     measurement.sceneBuilt(resources)
     if (streamedResult === undefined) {
       const afterRender = () => {
-        for (const { mesh } of resources.groups) mesh.onAfterRender = () => {}
+        for (const group of resources.groups) {
+          group.mesh.onAfterRender = () => {}
+          if (group.kind === 'static' && group.lodMesh !== undefined) group.lodMesh.onAfterRender = () => {}
+        }
         measurement.rendered(true)
       }
-      for (const { mesh } of resources.groups) mesh.onAfterRender = afterRender
+      for (const group of resources.groups) {
+        group.mesh.onAfterRender = afterRender
+        if (group.kind === 'static' && group.lodMesh !== undefined) group.lodMesh.onAfterRender = afterRender
+      }
     } else {
       measurement.markInteractive()
     }

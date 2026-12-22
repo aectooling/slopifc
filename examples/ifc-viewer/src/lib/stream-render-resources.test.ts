@@ -11,6 +11,7 @@ import {
 import { applyCameraClipping, cameraClippingBounds } from './camera-clipping'
 import { federatedModel } from './clash-viewer'
 import { viewerMaterial } from './material-colors'
+import { extractFeatureEdges } from './measurement'
 import { levelNameForExpressID } from './model-lookup'
 import { isPlanExportSupported, planScene } from './plan-export'
 import { BVH_INSTANCE_THRESHOLD, pickStaticChunksWithBvh } from './raycast-bvh'
@@ -532,7 +533,7 @@ describe('StreamedRenderBuilder and color-batched Uint16 BatchedMesh', () => {
     const largeId = 3_000_000_005 // > 2^31 - 1 (would overflow Int32Array)
     const items = Array.from({ length: BVH_INSTANCE_THRESHOLD }, (_, i) => ({
       expressID: BigInt(i === 0 ? largeId : 1000 + i),
-      tx: i === 0 ? 10 : 500 + (i % 50) * 5,
+      tx: i === 0 ? 10 : i === 2 ? 200 : 500 + (i % 50) * 5,
       ty: 0,
       tz: 0,
       rgba: [0.5, 0.5, 0.5, 1] as [number, number, number, number],
@@ -575,6 +576,24 @@ describe('StreamedRenderBuilder and color-batched Uint16 BatchedMesh', () => {
       const ray = new Ray(new Vector3(10.2, 0.2, 5), new Vector3(0, 0, -1))
       const solidHit = pickStaticChunksWithBvh(fakeModel, ray, false, [], false, 0.1, 100)
       expect(solidHit?.solid?.expressID).toBe(largeId)
+
+      // Also pick an item AWAY from the chunk's quantization origin (tx=200 inside [10..745])
+      // so removing posScale or dequantization breaks picking and overlay extraction (Astra #1/Opus #1/#6).
+      const midIndex = 2 // unique tx = 200
+      const midRay = new Ray(new Vector3(200.2, 0.2, 5), new Vector3(0, 0, -1))
+      const midHit = pickStaticChunksWithBvh(fakeModel, midRay, false, [], false, 0.1, 100)
+      expect(midHit?.solid?.expressID).toBe(1000 + midIndex)
+      const overlayGeom = resources.createOverlayGeometry(midIndex)
+      expect(overlayGeom).toBeDefined()
+      const ovPos = overlayGeom!.getAttribute('position')
+      expect(ovPos.getX(1)).toBeCloseTo(1, 1)
+      overlayGeom?.dispose()
+
+      // Pick -> Explode -> Collapse -> Pick must keep BVH picking working after lazy Float32 promotion (Astra #1 / Opus #1).
+      resources.setVerticalOffsets(new Map([[1000 + midIndex, 4]]))
+      resources.setVerticalOffsets(new Map())
+      const postExplodeHit = pickStaticChunksWithBvh(fakeModel, midRay, false, [], false, 0.1, 100)
+      expect(postExplodeHit?.solid?.expressID).toBe(1000 + midIndex)
 
       // Camera near/far bounds reject hits outside [near, far].
       const clippedNear = pickStaticChunksWithBvh(fakeModel, ray, false, [], false, 10, 100)
@@ -703,33 +722,99 @@ describe('StreamedRenderBuilder and color-batched Uint16 BatchedMesh', () => {
     }
   })
 
-  it('builds 12-tri proxy box LOD for detailed static chunks and switches with camera distance & selection', () => {
-    // Create 40 detailed buildings (each 36 triangles -> 108 indices > 72 indices/slot threshold, 4,320 total indices >= 3,000).
-    const count = 40
-    const vertsPerBuilding = 36 * 3
-    const indicesPerBuilding = 36 * 3
-    const vertices = new Float32Array(count * vertsPerBuilding * 3)
-    const indices = new Uint32Array(count * indicesPerBuilding)
-    const vOffsets = new Uint32Array(count)
-    const vCounts = new Uint32Array(count)
-    const iOffsets = new Uint32Array(count)
-    const iCounts = new Uint32Array(count)
-    const bounds = new Float32Array(count * 6)
-    const geomIndices = new Uint32Array(count)
-    const matIndices = new Uint32Array(count)
-    const entityIndices = new Uint32Array(count)
-    const matrices = new Float32Array(count * 16)
-    const expressIDs = new BigUint64Array(count)
-    const typeIDs = new Uint16Array(count)
+  it('builds selective volumetric proxy box LOD, protects rotated thin walls & max span, syncs ghost matrix after explode, and guards thin panels & small BVH triangles', () => {
+    // Helper: emit a closed 3D solid box subdivided 2x2 per face (48 outward CCW triangles = 144 indices, fill ratio 1.0).
+    const emitSubdividedBox = (
+      x0: number, y0: number, z0: number,
+      x1: number, y1: number, z1: number,
+      posOut: number[], idxOut: number[],
+    ) => {
+      const addQuadFace = (
+        ax: number, ay: number, az: number,
+        ux: number, uy: number, uz: number,
+        vx: number, vy: number, vz: number,
+      ) => {
+        const base = posOut.length / 3
+        for (let j = 0; j <= 2; j++) {
+          const fv = j / 2
+          for (let i = 0; i <= 2; i++) {
+            const fu = i / 2
+            posOut.push(ax + ux * fu + vx * fv, ay + uy * fu + vy * fv, az + uz * fu + vz * fv)
+          }
+        }
+        for (let j = 0; j < 2; j++) {
+          for (let i = 0; i < 2; i++) {
+            const a = base + j * 3 + i
+            const b = a + 1
+            const c = a + 4
+            const d = a + 3
+            idxOut.push(a, b, c, a, c, d)
+          }
+        }
+      }
+      const dx = x1 - x0, dy = y1 - y0, dz = z1 - z0
+      addQuadFace(x0, y0, z1, dx, 0, 0, 0, dy, 0) // +Z
+      addQuadFace(x0, y1, z0, dx, 0, 0, 0, -dy, 0) // -Z
+      addQuadFace(x1, y0, z0, 0, dy, 0, 0, 0, dz) // +X
+      addQuadFace(x0, y1, z0, 0, -dy, 0, 0, 0, dz) // -X
+      addQuadFace(x0, y1, z0, 0, 0, dz, dx, 0, 0) // +Y
+      addQuadFace(x0, y0, z0, dx, 0, 0, 0, 0, dz) // -Y
+    }
 
-    for (let b = 0; b < count; b++) {
-      vOffsets[b] = b * vertsPerBuilding
-      vCounts[b] = vertsPerBuilding
-      iOffsets[b] = b * indicesPerBuilding
-      iCounts[b] = indicesPerBuilding
-      bounds[b * 6 + 3] = 20
-      bounds[b * 6 + 4] = 20
-      bounds[b * 6 + 5] = 30
+    // 40 compact solid buildings (20x20x30 m) + 1 larger solid building (60x60x90 m)
+    // + 1 rotated 45-degree thin wall (30 x 0.2 x 3 m -> AABB ~21.4 x 21.4 x 3 m, fill ratio ~1.3% -> must NOT boxify!).
+    const compactCount = 40
+    const totalCount = compactCount + 2
+    const posList: number[] = []
+    const idxList: number[] = []
+    const vOffsets = new Uint32Array(totalCount)
+    const vCounts = new Uint32Array(totalCount)
+    const iOffsets = new Uint32Array(totalCount)
+    const iCounts = new Uint32Array(totalCount)
+    const bounds = new Float32Array(totalCount * 6)
+    const geomIndices = new Uint32Array(totalCount)
+    const matIndices = new Uint32Array(totalCount)
+    const entityIndices = new Uint32Array(totalCount)
+    const matrices = new Float32Array(totalCount * 16)
+    const expressIDs = new BigUint64Array(totalCount)
+    const typeIDs = new Uint16Array(totalCount)
+
+    let rotatedWallIdxCount = 0
+    for (let b = 0; b < totalCount; b++) {
+      const vStart = posList.length / 3
+      const iStart = idxList.length
+      let bx = 20, by = 20, bz = 30
+      if (b < compactCount) {
+        emitSubdividedBox(0, 0, 0, 20, 20, 30, posList, idxList)
+      } else if (b === compactCount) {
+        bx = 60; by = 60; bz = 90
+        emitSubdividedBox(0, 0, 0, 60, 60, 90, posList, idxList)
+      } else {
+        // 45-degree rotated 30 x 0.2 x 3 m wall: subdivided box rotated in local coordinates.
+        const rawPos: number[] = []
+        const rawIdx: number[] = []
+        emitSubdividedBox(0, 0, 0, 30, 0.2, 3, rawPos, rawIdx)
+        const c45 = Math.SQRT1_2
+        let maxX = -Infinity, maxY = -Infinity, minX = Infinity, minY = Infinity
+        for (let i = 0; i < rawPos.length; i += 3) {
+          const rx = rawPos[i]! * c45 - rawPos[i + 1]! * c45
+          const ry = rawPos[i]! * c45 + rawPos[i + 1]! * c45
+          const rz = rawPos[i + 2]!
+          if (rx < minX) minX = rx; if (rx > maxX) maxX = rx
+          if (ry < minY) minY = ry; if (ry > maxY) maxY = ry
+          posList.push(rx, ry, rz)
+        }
+        for (let i = 0; i < rawIdx.length; i++) idxList.push(vStart + rawIdx[i]!)
+        rotatedWallIdxCount = rawIdx.length
+        bx = maxX - minX; by = maxY - minY; bz = 3
+      }
+      vOffsets[b] = vStart
+      vCounts[b] = posList.length / 3 - vStart
+      iOffsets[b] = iStart
+      iCounts[b] = idxList.length - iStart
+      bounds[b * 6 + 3] = bx
+      bounds[b * 6 + 4] = by
+      bounds[b * 6 + 5] = bz
       geomIndices[b] = b
       matIndices[b] = 0
       entityIndices[b] = b
@@ -739,54 +824,43 @@ describe('StreamedRenderBuilder and color-batched Uint16 BatchedMesh', () => {
       matrices[b * 16 + 5] = 1
       matrices[b * 16 + 10] = 1
       matrices[b * 16 + 15] = 1
-      matrices[b * 16 + 12] = (b % 10) * 30
-      matrices[b * 16 + 13] = Math.floor(b / 10) * 30
-      for (let t = 0; t < 36; t++) {
-        const vb = (b * vertsPerBuilding + t * 3) * 3
-        const z = (t / 36) * 30
-        vertices[vb] = 0; vertices[vb + 1] = 0; vertices[vb + 2] = z
-        vertices[vb + 3] = 20; vertices[vb + 4] = 0; vertices[vb + 5] = z
-        vertices[vb + 6] = 20; vertices[vb + 7] = 20; vertices[vb + 8] = z
-        const ib = b * indicesPerBuilding + t * 3
-        indices[ib] = b * vertsPerBuilding + t * 3
-        indices[ib + 1] = b * vertsPerBuilding + t * 3 + 1
-        indices[ib + 2] = b * vertsPerBuilding + t * 3 + 2
-      }
+      matrices[b * 16 + 12] = (b % 10) * 35
+      matrices[b * 16 + 13] = Math.floor(b / 10) * 35
     }
 
     const batch: IfcRenderData = {
       vertexStride: 3,
-      vertexChunks: [vertices],
-      indexChunks: [indices],
+      vertexChunks: [Float32Array.from(posList)],
+      indexChunks: [Uint32Array.from(idxList)],
       modelOrigin: Float64Array.from([0, 0, 0]),
       worldFromModel: Float64Array.from([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]),
-      modelBounds: Float32Array.from([0, 0, 0, 300, 140, 30]),
+      modelBounds: Float32Array.from([0, 0, 0, 400, 250, 90]),
       geometries: {
-        count,
+        count: totalCount,
         vertexOffsets: vOffsets,
         vertexCounts: vCounts,
-        vertexChunkIndices: new Uint32Array(count),
+        vertexChunkIndices: new Uint32Array(totalCount),
         indexOffsets: iOffsets,
         indexCounts: iCounts,
-        indexChunkIndices: new Uint32Array(count),
-        representationItemIDs: new BigUint64Array(count),
+        indexChunkIndices: new Uint32Array(totalCount),
+        representationItemIDs: new BigUint64Array(totalCount),
         bounds,
       },
       instances: {
-        count,
+        count: totalCount,
         geometryIndices: geomIndices,
         materialIndices: matIndices,
         entityIndices,
         matrices,
-        flags: new Uint8Array(count),
+        flags: new Uint8Array(totalCount),
       },
       batches: {
-        count,
+        count: totalCount,
         geometryIndices: geomIndices,
         materialIndices: matIndices,
-        instanceOffsets: Uint32Array.from(Array.from({ length: count }, (_, i) => i)),
-        instanceCounts: new Uint32Array(count).fill(1),
-        flags: new Uint8Array(count),
+        instanceOffsets: Uint32Array.from(Array.from({ length: totalCount }, (_, i) => i)),
+        instanceCounts: new Uint32Array(totalCount).fill(1),
+        flags: new Uint8Array(totalCount),
       },
       materials: {
         count: 1,
@@ -807,20 +881,53 @@ describe('StreamedRenderBuilder and color-batched Uint16 BatchedMesh', () => {
       expect(staticGroup).toBeDefined()
       if (staticGroup?.kind === 'static') {
         expect(staticGroup.lodMesh).toBeDefined()
-        // 40 compact buildings (20x20x30 m) simplify to 12 tris (36 indices) each.
-        expect(staticGroup.lodMesh?.geometry.index?.count).toBe(count * 36)
-        expect(staticGroup.lodActive).toBe(false)
-        expect(staticGroup.mesh.visible).toBe(true)
-        expect(staticGroup.lodMesh?.visible).toBe(false)
+        // 41 solid volumetric buildings boxify (41 * 36 indices) while the 45-deg thin wall keeps all exact triangles (Opus #3).
+        expect(staticGroup.lodMesh?.geometry.index?.count).toBe((compactCount + 1) * 36 + rotatedWallIdxCount)
+        // Representative size uses MAX boxified span (90 m), not mean (~31 m), so mid-distance views stay full detail (Opus #3).
+        expect(staticGroup.lodRepresentativeSize).toBeCloseTo(90, 0)
+        // Verify lodMesh aSlot contains distinct slot IDs for both boxified and retained slots (Opus #6).
+        const lodSlots = staticGroup.lodMesh!.geometry.getAttribute('aSlot').array as Float32Array
+        const uniqueSlots = new Set(lodSlots)
+        expect(uniqueSlots.size).toBe(totalCount)
+        // Verify lodMesh.onBeforeShadow flushes dirty atlas rows (Opus #6).
+        let lodFlushes = 0
+        const stubRenderer = { copyTextureToTexture: () => { lodFlushes++ } } as unknown as import('three').WebGLRenderer
+        staticGroup.lodMesh!.onBeforeShadow(stubRenderer, null as never, null as never, null as never, staticGroup.lodMesh!.geometry, staticGroup.lodMesh!.customDepthMaterial!, null as never)
+        staticGroup.slotAtlas.writeSlotAlpha(staticGroup.slotBase, 0.5)
+        staticGroup.lodMesh!.onBeforeShadow(stubRenderer, null as never, null as never, null as never, staticGroup.lodMesh!.geometry, staticGroup.lodMesh!.customDepthMaterial!, null as never)
+        expect(lodFlushes).toBe(1)
+        staticGroup.slotAtlas.writeSlotAlpha(staticGroup.slotBase, 1)
 
-        // Far camera (~3.5 px per 30 m building < 5 px threshold) -> switches chunk to proxy box LOD.
-        const camera = new PerspectiveCamera(42, 16 / 9, 1, 50_000)
-        camera.position.set(150, 70, 10_000)
+        // At 7 km, 90 m building is ~15 px (> 5 px), so LOD must NOT engage yet.
+        const camera = new PerspectiveCamera(42, 16 / 9, 1, 80_000)
+        camera.position.set(150, 70, 7_000)
+        camera.updateMatrixWorld(true)
+        expect(resources.updateChunkLod(camera, 900)).toBe(false)
+        expect(staticGroup.lodActive).toBe(false)
+
+        // At 30 km (~3.5 px per 90 m building < 5 px), chunk switches to LOD and isMeshDisplayed remains true (Opus #7).
+        camera.position.set(150, 70, 30_000)
         camera.updateMatrixWorld(true)
         expect(resources.updateChunkLod(camera, 900)).toBe(true)
         expect(staticGroup.lodActive).toBe(true)
         expect(staticGroup.mesh.visible).toBe(false)
         expect(staticGroup.lodMesh?.visible).toBe(true)
+        expect(resources.isMeshDisplayed(staticGroup.mesh)).toBe(true)
+
+        // Ghost veil + Explode -> Collapse -> Re-enter LOD must keep ghostMesh world bounds synced with lodMesh (Astra #2 / Opus #2).
+        resources.setAppearance(new Map(), new Set(), new Set([1000]), false, new Set())
+        resources.setVerticalOffsets(new Map([[1000, 5]]))
+        expect(resources.updateChunkLod(camera, 900)).toBe(false)
+        expect(staticGroup.lodActive).toBe(false)
+        resources.setVerticalOffsets(new Map())
+        expect(resources.updateChunkLod(camera, 900)).toBe(true)
+        expect(staticGroup.lodActive).toBe(true)
+        const ghostBox = new Box3().setFromBufferAttribute(staticGroup.ghostMesh!.geometry.getAttribute('position') as import('three').BufferAttribute).applyMatrix4(staticGroup.ghostMesh!.matrixWorld)
+        const lodBox = new Box3().setFromBufferAttribute(staticGroup.lodMesh!.geometry.getAttribute('position') as import('three').BufferAttribute).applyMatrix4(staticGroup.lodMesh!.matrixWorld)
+        expect(ghostBox.max.x).toBeCloseTo(lodBox.max.x, 1)
+        expect(ghostBox.max.y).toBeCloseTo(lodBox.max.y, 1)
+        expect(ghostBox.max.z).toBeCloseTo(lodBox.max.z, 1)
+        expect(ghostBox.max.x).toBeGreaterThan(50)
 
         // Selecting an item in that chunk forces full detail even while camera stays far.
         resources.setAppearance(new Map(), new Set(), new Set(), false, new Set([1000]))
@@ -841,6 +948,152 @@ describe('StreamedRenderBuilder and color-batched Uint16 BatchedMesh', () => {
       }
     } finally {
       resources.dispose()
+    }
+  })
+
+  it('guards thin panels from quantization collapse, picks 50 mm triangles in wide chunks via BVH, and extracts scaled measurement edges', () => {
+    // Part A: A 5 mm panel inside a 700 m chunk must stay Float32 (not collapse to 0 mm in Uint16) (Opus #4).
+    const thinBatch: IfcRenderData = {
+      vertexStride: 3,
+      vertexChunks: [Float32Array.from([
+        0, 0, 0, 0.005, 0, 0, 0.005, 2, 0, // 5 mm wide panel
+        700, 0, 0, 701, 0, 0, 701, 2, 0,   // far corner spanning 700 m
+      ])],
+      indexChunks: [Uint32Array.from([0, 1, 2, 3, 4, 5])],
+      modelOrigin: Float64Array.from([0, 0, 0]),
+      worldFromModel: Float64Array.from([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]),
+      modelBounds: Float32Array.from([0, 0, 0, 701, 2, 0]),
+      geometries: {
+        count: 2,
+        vertexOffsets: Uint32Array.from([0, 3]),
+        vertexCounts: Uint32Array.from([3, 3]),
+        vertexChunkIndices: Uint32Array.from([0, 0]),
+        indexOffsets: Uint32Array.from([0, 3]),
+        indexCounts: Uint32Array.from([3, 3]),
+        indexChunkIndices: Uint32Array.from([0, 0]),
+        representationItemIDs: BigUint64Array.from([1n, 2n]),
+        bounds: Float32Array.from([0, 0, 0, 0.005, 2, 0, 700, 0, 0, 701, 2, 0]),
+      },
+      instances: {
+        count: 2,
+        geometryIndices: Uint32Array.from([0, 1]),
+        materialIndices: Uint32Array.from([0, 0]),
+        entityIndices: Uint32Array.from([0, 1]),
+        matrices: Float32Array.from([
+          1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1,
+          1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1,
+        ]),
+        flags: Uint8Array.from([0, 0]),
+      },
+      batches: {
+        count: 2,
+        geometryIndices: Uint32Array.from([0, 1]),
+        materialIndices: Uint32Array.from([0, 0]),
+        instanceOffsets: Uint32Array.from([0, 1]),
+        instanceCounts: Uint32Array.from([1, 1]),
+        flags: Uint8Array.from([0, 0]),
+      },
+      materials: {
+        count: 1,
+        rgba: Float32Array.from([0.8, 0.8, 0.8, 1]),
+        nameData: new Uint8Array(0),
+        nameOffsets: Uint32Array.from([0, 0]),
+        name: () => 'GlassFrame',
+      },
+      entities: { expressIDs: BigUint64Array.from([1n, 2n]), typeIDs: Uint16Array.from([1, 1]) },
+    }
+    const thinBuilder = new StreamedRenderBuilder()
+    thinBuilder.addBatch(thinBatch)
+    const thinRes = thinBuilder.finish(thinBuilder.buildRenderData(), new Matrix4())
+    try {
+      const g = thinRes.groups[0]!
+      expect(g.kind).toBe('static')
+      if (g.kind === 'static') {
+        expect(g.mesh.geometry.getAttribute('position').array).toBeInstanceOf(Float32Array)
+      }
+    } finally {
+      thinRes.dispose()
+    }
+
+    // Part B: 50 mm triangle in a wide quantized chunk (700 m) is pickable via BVH (Astra #3 / Opus #4)
+    // and extracts all 3 measurement edges when scaled into physical metres (Astra #5 / Opus #4).
+    const count = BVH_INSTANCE_THRESHOLD
+    const pos = new Float32Array(count * 9)
+    const idx = new Uint32Array(count * 3)
+    const vOff = new Uint32Array(count), vCnt = new Uint32Array(count)
+    const iOff = new Uint32Array(count), iCnt = new Uint32Array(count)
+    const bnds = new Float32Array(count * 6)
+    const gIdx = new Uint32Array(count), mIdx = new Uint32Array(count), eIdx = new Uint32Array(count)
+    const mats = new Float32Array(count * 16)
+    const expIds = new BigUint64Array(count)
+    for (let i = 0; i < count; i++) {
+      const sz = i === 0 ? 0.05 : 0.5 // 50 mm triangle on item 0 (> 4 * 10.7 mm = 42.8 mm -> quantized!)
+      const tx = i === 0 ? 10 : (i % 70) * 10 // spans 0..690 m
+      const ty = Math.floor(i / 70) * 10
+      pos[i * 9 + 0] = 0; pos[i * 9 + 1] = 0; pos[i * 9 + 2] = 0
+      pos[i * 9 + 3] = sz; pos[i * 9 + 4] = 0; pos[i * 9 + 5] = 0
+      pos[i * 9 + 6] = 0; pos[i * 9 + 7] = sz; pos[i * 9 + 8] = 0
+      idx[i * 3 + 0] = i * 3; idx[i * 3 + 1] = i * 3 + 1; idx[i * 3 + 2] = i * 3 + 2
+      vOff[i] = i * 3; vCnt[i] = 3; iOff[i] = i * 3; iCnt[i] = 3
+      bnds[i * 6 + 3] = sz; bnds[i * 6 + 4] = sz
+      gIdx[i] = i; mIdx[i] = 0; eIdx[i] = i; expIds[i] = BigInt(5000 + i)
+      mats[i * 16 + 0] = 1; mats[i * 16 + 5] = 1; mats[i * 16 + 10] = 1; mats[i * 16 + 15] = 1
+      mats[i * 16 + 12] = tx; mats[i * 16 + 13] = ty
+    }
+    const wideBatch: IfcRenderData = {
+      vertexStride: 3,
+      vertexChunks: [pos],
+      indexChunks: [idx],
+      modelOrigin: Float64Array.from([0, 0, 0]),
+      worldFromModel: Float64Array.from([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]),
+      modelBounds: Float32Array.from([0, 0, 0, 700, 300, 0]),
+      geometries: {
+        count, vertexOffsets: vOff, vertexCounts: vCnt, vertexChunkIndices: new Uint32Array(count),
+        indexOffsets: iOff, indexCounts: iCnt, indexChunkIndices: new Uint32Array(count),
+        representationItemIDs: new BigUint64Array(count), bounds: bnds,
+      },
+      instances: { count, geometryIndices: gIdx, materialIndices: mIdx, entityIndices: eIdx, matrices: mats, flags: new Uint8Array(count) },
+      batches: {
+        count, geometryIndices: gIdx, materialIndices: mIdx,
+        instanceOffsets: Uint32Array.from(Array.from({ length: count }, (_, i) => i)),
+        instanceCounts: new Uint32Array(count).fill(1), flags: new Uint8Array(count),
+      },
+      materials: { count: 1, rgba: Float32Array.from([0.5, 0.5, 0.5, 1]), nameData: new Uint8Array(0), nameOffsets: Uint32Array.from([0, 0]), name: () => 'Metal' },
+      entities: { expressIDs: expIds, typeIDs: new Uint16Array(count).fill(1) },
+    }
+    const wideBuilder = new StreamedRenderBuilder()
+    wideBuilder.addBatch(wideBatch)
+    const wideRes = wideBuilder.finish(wideBuilder.buildRenderData(), new Matrix4())
+    try {
+      const staticGroup = wideRes.groups.find((g) => g.kind === 'static')!
+      expect(staticGroup.kind).toBe('static')
+      if (staticGroup.kind === 'static') {
+        expect(staticGroup.mesh.geometry.getAttribute('position').array).toBeInstanceOf(Uint16Array)
+        const instances: ViewerInstance[] = Array.from({ length: count }, (_, i) => {
+          const sz = i === 0 ? 0.05 : 0.5
+          const tx = i === 0 ? 10 : (i % 70) * 10
+          const ty = Math.floor(i / 70) * 10
+          return {
+            key: `${5000 + i}-${i}`, expressID: 5000 + i, entityIndex: i, category: 'IFCWALL',
+            levelExpressID: null, geometryIndex: i, instanceIndex: i,
+            minX: tx, maxX: tx + sz, minElevation: ty, maxElevation: ty + sz, minZ: -0.01, maxZ: 0.01, opacity: 1,
+          }
+        })
+        const fakeModel = { streaming: false, renderResources: wideRes, instances } as unknown as LoadedIfc
+        // 50 mm triangle at (10..10.05, 0..0.05) inside a 700 m quantized chunk must still be picked by BVH.
+        const smallRay = new Ray(new Vector3(10.012, 0.012, 5), new Vector3(0, 0, -1))
+        const smallHit = pickStaticChunksWithBvh(fakeModel, smallRay, false, [], false, 0.1, 100)
+        expect(smallHit?.solid?.expressID).toBe(5000)
+
+        // Measurement feature edge extraction on normalized Uint16 chunk with mesh.matrix scale finds all 3 edges of item 1 (0.5 m).
+        const meshScale = new Vector3().setFromMatrixScale(staticGroup.mesh.matrix)
+        const posAttr = staticGroup.mesh.geometry.getAttribute('position')
+        const idxAttr = staticGroup.mesh.geometry.getIndex()!
+        const edges = extractFeatureEdges(posAttr, idxAttr.array as ArrayLike<number>, 3, 3, [meshScale.x, meshScale.y, meshScale.z])
+        expect(edges).toHaveLength(3)
+      }
+    } finally {
+      wideRes.dispose()
     }
   })
 })

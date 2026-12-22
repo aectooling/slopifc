@@ -41,18 +41,27 @@ export function extractFeatureEdges(
   index: ArrayLike<number>,
   start: number,
   count: number,
+  scale: readonly [number, number, number] = [1, 1, 1],
 ): MeasurementEdge[] {
+  const sx = Math.abs(scale[0]) > 1e-12 ? Math.abs(scale[0]) : 1
+  const sy = Math.abs(scale[1]) > 1e-12 ? Math.abs(scale[1]) : 1
+  const sz = Math.abs(scale[2]) > 1e-12 ? Math.abs(scale[2]) : 1
   const vertexIds = new Map<string, number>()
+  const localPoints: Vector3[] = []
   const points: Vector3[] = []
   const weld = (bufferIndex: number) => {
-    const x = position.getX(bufferIndex)
-    const y = position.getY(bufferIndex)
-    const z = position.getZ(bufferIndex)
+    const lx = position.getX(bufferIndex)
+    const ly = position.getY(bufferIndex)
+    const lz = position.getZ(bufferIndex)
+    const x = lx * sx
+    const y = ly * sy
+    const z = lz * sz
     const key = `${Math.round(x * WELD_PRECISION)},${Math.round(y * WELD_PRECISION)},${Math.round(z * WELD_PRECISION)}`
     let id = vertexIds.get(key)
     if (id === undefined) {
       id = points.length
       vertexIds.set(key, id)
+      localPoints.push(new Vector3(lx, ly, lz))
       points.push(new Vector3(x, y, z))
     }
     return id
@@ -132,8 +141,8 @@ export function extractFeatureEdges(
     direction.normalize()
     const endVertex = extend(edge.b, direction)
     const startVertex = extend(edge.a, direction.clone().negate())
-    const start = points[startVertex]!.clone()
-    const end = points[endVertex]!.clone()
+    const start = localPoints[startVertex]!.clone()
+    const end = localPoints[endVertex]!.clone()
     merged.push({ start, end })
   }
   return merged

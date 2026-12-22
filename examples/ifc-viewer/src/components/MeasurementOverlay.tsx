@@ -107,7 +107,14 @@ function hitFeatureEdges(hit: Intersection): MeasurementEdge[] | null {
   }
   let edges = byRange.get(start)
   if (edges === undefined) {
-    edges = extractFeatureEdges(position, index.array as ArrayLike<number>, start, count)
+    const meshScale = new Vector3().setFromMatrixScale(hit.object.matrix)
+    edges = extractFeatureEdges(
+      position,
+      index.array as ArrayLike<number>,
+      start,
+      count,
+      [meshScale.x, meshScale.y, meshScale.z],
+    )
     byRange.set(start, edges)
   }
   return edges

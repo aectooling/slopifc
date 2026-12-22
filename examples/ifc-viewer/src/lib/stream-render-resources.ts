@@ -56,7 +56,12 @@ const LOD_MIN_INDICES_PER_BOX_SLOT = 54
 const LOD_MIN_BOX_AXIS_METERS = 1.0
 const LOD_MAX_BOX_FOOTPRINT_METERS = 100
 const LOD_MAX_BOX_HEIGHT_METERS = 180
+/** Require actual mesh volume >= 50% of its AABB so rotated thin walls, railings, stairs, and courtyards stay exact. */
+const LOD_MIN_VOLUME_FILL_RATIO = 0.50
 const LOD_MAX_INDEX_RATIO = 0.50
+/** Never quantize a chunk if any non-planar slot axis is thinner than 4 quantization steps (prevents collapsing 5 mm panels). */
+const MIN_QUANTIZED_FEATURE_STEPS = 4
+const PLANAR_AXIS_EPSILON = 1e-4
 // 12 outward-CCW triangles (36 indices) for an 8-corner AABB box.
 const BOX_LOD_INDICES = [
   0, 3, 2, 0, 2, 1, // -Z
@@ -898,18 +903,18 @@ export class StreamedRenderBuilder {
     const rawSlots = acc.slots.view()
     const indexCount = rawIndices.length
 
-    // Single pass: compute chunk tight AABB and per-slot tight AABBs (for Uint16 quantization & selective proxy LOD).
+    // Single pass: compute chunk tight AABB and per-slot tight AABBs (used for thin-feature quantization guard & selective proxy LOD).
     const candidateLod = slotCount > 0 && indexCount >= LOD_MIN_CHUNK_INDICES
-    const slotBounds = candidateLod ? new Float32Array(slotCount * 6) : null
+    const slotBounds = slotCount > 0 ? new Float32Array(slotCount * 6) : null
     const slotBoxify = candidateLod ? new Uint8Array(slotCount) : null
     let minX = Infinity, minY = Infinity, minZ = Infinity
     let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity
     let lodVertCount = 0
     let lodIndexCount = 0
     let boxifiedCount = 0
-    let sumBoxifiedSpan = 0
+    let maxBoxifiedSpan = 0
 
-    if (slotBounds !== null && slotBoxify !== null) {
+    if (slotBounds !== null) {
       for (let s = 0; s < slotCount; s++) {
         let sMinX = Infinity, sMinY = Infinity, sMinZ = Infinity
         let sMaxX = -Infinity, sMaxY = -Infinity, sMaxZ = -Infinity
@@ -942,37 +947,48 @@ export class StreamedRenderBuilder {
         if (sMinZ < minZ) minZ = sMinZ
         if (sMaxZ > maxZ) maxZ = sMaxZ
 
-        const dx = sMaxX - sMinX
-        const dy = sMaxY - sMinY
-        const dz = sMaxZ - sMinZ
-        // Only boxify compact volumetric buildings (never flat roads/parks/shorelines, bridges, or iconic >200 m supertalls).
-        // Tile-local coordinates are Z-up (dx/dy = footprint, dz = height).
-        const canBoxify = sVertCount > 8
-          && sIdxCount > LOD_MIN_INDICES_PER_BOX_SLOT
-          && dx >= LOD_MIN_BOX_AXIS_METERS && dy >= LOD_MIN_BOX_AXIS_METERS && dz >= LOD_MIN_BOX_AXIS_METERS
-          && dx <= LOD_MAX_BOX_FOOTPRINT_METERS && dy <= LOD_MAX_BOX_FOOTPRINT_METERS && dz <= LOD_MAX_BOX_HEIGHT_METERS
-        if (canBoxify) {
-          slotBoxify[s] = 1
-          lodVertCount += 8
-          lodIndexCount += 36
-          boxifiedCount++
-          sumBoxifiedSpan += Math.max(dx, dy, dz)
-        } else {
-          lodVertCount += sVertCount
-          lodIndexCount += sIdxCount
+        if (slotBoxify !== null) {
+          const dx = sMaxX - sMinX
+          const dy = sMaxY - sMinY
+          const dz = sMaxZ - sMinZ
+          // Only boxify compact volumetric buildings (never flat roads/parks/shorelines, bridges,
+          // >180 m supertalls, or thin rotated walls / stairs / courtyards with <50% AABB volume fill).
+          // Tile-local coordinates are Z-up (dx/dy = footprint, dz = height).
+          let canBoxify = sVertCount > 8
+            && sIdxCount > LOD_MIN_INDICES_PER_BOX_SLOT
+            && dx >= LOD_MIN_BOX_AXIS_METERS && dy >= LOD_MIN_BOX_AXIS_METERS && dz >= LOD_MIN_BOX_AXIS_METERS
+            && dx <= LOD_MAX_BOX_FOOTPRINT_METERS && dy <= LOD_MAX_BOX_FOOTPRINT_METERS && dz <= LOD_MAX_BOX_HEIGHT_METERS
+          if (canBoxify) {
+            const boxVol = dx * dy * dz
+            const iStart = acc.slotIndexStarts[s]!
+            const iEnd = iStart + sIdxCount
+            let signedVol6 = 0
+            // Compute signed volume relative to (sMinX, sMinY, sMinZ) so open-bottom buildings on z=sMinZ are exact.
+            for (let i = iStart; i < iEnd; i += 3) {
+              const ia = rawIndices[i]! * 3
+              const ib = rawIndices[i + 1]! * 3
+              const ic = rawIndices[i + 2]! * 3
+              const ax = rawPositions[ia]! - sMinX, ay = rawPositions[ia + 1]! - sMinY, az = rawPositions[ia + 2]! - sMinZ
+              const bx = rawPositions[ib]! - sMinX, by = rawPositions[ib + 1]! - sMinY, bz = rawPositions[ib + 2]! - sMinZ
+              const cx = rawPositions[ic]! - sMinX, cy = rawPositions[ic + 1]! - sMinY, cz = rawPositions[ic + 2]! - sMinZ
+              signedVol6 += ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx)
+            }
+            if (Math.abs(signedVol6) < boxVol * 6 * LOD_MIN_VOLUME_FILL_RATIO) {
+              canBoxify = false
+            }
+          }
+          if (canBoxify) {
+            slotBoxify[s] = 1
+            lodVertCount += 8
+            lodIndexCount += 36
+            boxifiedCount++
+            const span = Math.max(dx, dy, dz)
+            if (span > maxBoxifiedSpan) maxBoxifiedSpan = span
+          } else {
+            lodVertCount += sVertCount
+            lodIndexCount += sIdxCount
+          }
         }
-      }
-    } else {
-      for (let i = 0; i < rawPositions.length; i += 3) {
-        const x = rawPositions[i]!
-        const y = rawPositions[i + 1]!
-        const z = rawPositions[i + 2]!
-        if (x < minX) minX = x
-        if (x > maxX) maxX = x
-        if (y < minY) minY = y
-        if (y > maxY) maxY = y
-        if (z < minZ) minZ = z
-        if (z > maxZ) maxZ = z
       }
     }
 
@@ -986,8 +1002,27 @@ export class StreamedRenderBuilder {
     const spanY = maxY - minY
     const spanZ = maxZ - minZ
     const maxSpan = Math.max(spanX, spanY, spanZ)
-    const useQuantized = Number.isFinite(minX + maxX + minY + maxY + minZ + maxZ)
+    let useQuantized = Number.isFinite(minX + maxX + minY + maxY + minZ + maxZ)
       && maxSpan <= MAX_QUANTIZED_CHUNK_SPAN
+    if (useQuantized && slotBounds !== null) {
+      const minThickX = (spanX / 65535) * MIN_QUANTIZED_FEATURE_STEPS
+      const minThickY = (spanY / 65535) * MIN_QUANTIZED_FEATURE_STEPS
+      const minThickZ = (spanZ / 65535) * MIN_QUANTIZED_FEATURE_STEPS
+      for (let s = 0; s < slotCount; s++) {
+        const bo = s * 6
+        const dx = slotBounds[bo + 3]! - slotBounds[bo]!
+        const dy = slotBounds[bo + 4]! - slotBounds[bo + 1]!
+        const dz = slotBounds[bo + 5]! - slotBounds[bo + 2]!
+        if (
+          (dx > PLANAR_AXIS_EPSILON && dx < minThickX)
+          || (dy > PLANAR_AXIS_EPSILON && dy < minThickY)
+          || (dz > PLANAR_AXIS_EPSILON && dz < minThickZ)
+        ) {
+          useQuantized = false
+          break
+        }
+      }
+    }
 
     const sx = spanX > 1e-6 ? spanX : 1
     const sy = spanY > 1e-6 ? spanY : 1
@@ -1040,12 +1075,13 @@ export class StreamedRenderBuilder {
     geometry.setAttribute('aSlot', new BufferAttribute(slots, 1, false))
     geometry.setIndex(new BufferAttribute(indices, 1))
 
-    // Optional selective proxy LOD geometry: compact buildings (1.5..80 m) become 12-tri AABB boxes
-    // while terrain/roads/shorelines/parks/landmarks (>80 m) keep their exact triangles.
+    // Optional selective proxy LOD geometry: compact volumetric buildings (1..100 m footprint, <=180 m height,
+    // >18 tris, >=50% volume fill) become 12-tri AABB boxes while terrain/roads/shorelines/parks/rotated walls/supertalls keep exact triangles.
     let lodMesh: Mesh | undefined
     let lodBytes = 0
+    // Use the MAXIMUM boxified span so no simplified building in the chunk ever exceeds the 5 px threshold.
     const lodRepresentativeSize = buildLod && boxifiedCount > 0
-      ? Math.max(1, sumBoxifiedSpan / boxifiedCount)
+      ? Math.max(1, maxBoxifiedSpan)
       : 0
     if (buildLod && slotBounds !== null && slotBoxify !== null) {
       const lodIndices = new Uint16Array(lodIndexCount)

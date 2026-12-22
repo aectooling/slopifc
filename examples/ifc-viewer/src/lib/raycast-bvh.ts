@@ -35,6 +35,8 @@ type StaticPickBvh = {
   groupInvMatrices: (Matrix4 | null)[]
   /** Number of groups when built (invalidates if streaming appended more groups). */
   groupCount: number
+  /** Static chunk matrix revision when groupInvMatrices were computed (refreshes after Explode promotion). */
+  staticMatrixRevision: number
 }
 
 const bvhCache = new WeakMap<ViewerRenderResources, StaticPickBvh>()
@@ -85,18 +87,28 @@ function buildStaticPickBvh(model: LoadedIfc): StaticPickBvh | null {
     const group = groups[g]!
     if (group.kind !== 'static') continue
     groupInvMatrices[g] = group.mesh.matrixWorld.clone().invert()
+    // Conservatively pad world item bounds by half a Uint16 quantization step transformed into world space
+    // so quantized vertices never protrude outside their BVH AABB.
+    let padX = 0, padY = 0, padZ = 0
+    if (group.quantScale !== undefined) {
+      const mw = group.mesh.matrixWorld.elements
+      const halfStep = 0.5 / 65535
+      padX = (Math.abs(mw[0]!) + Math.abs(mw[4]!) + Math.abs(mw[8]!)) * halfStep + 1e-5
+      padY = (Math.abs(mw[1]!) + Math.abs(mw[5]!) + Math.abs(mw[9]!)) * halfStep + 1e-5
+      padZ = (Math.abs(mw[2]!) + Math.abs(mw[6]!) + Math.abs(mw[10]!)) * halfStep + 1e-5
+    }
     const src = group.sourceInstanceIndices
     for (let slot = 0; slot < src.length; slot++) {
       const instIdx = src[slot]!
       if (instIdx < 0 || instIdx > maxInstIdx || instHasAabb[instIdx] === 0) continue
       const bo = instIdx * 6
       const dst = cursor * 6
-      itemBounds[dst] = instAabb[bo]!
-      itemBounds[dst + 1] = instAabb[bo + 1]!
-      itemBounds[dst + 2] = instAabb[bo + 2]!
-      itemBounds[dst + 3] = instAabb[bo + 3]!
-      itemBounds[dst + 4] = instAabb[bo + 4]!
-      itemBounds[dst + 5] = instAabb[bo + 5]!
+      itemBounds[dst] = instAabb[bo]! - padX
+      itemBounds[dst + 1] = instAabb[bo + 1]! - padY
+      itemBounds[dst + 2] = instAabb[bo + 2]! - padZ
+      itemBounds[dst + 3] = instAabb[bo + 3]! + padX
+      itemBounds[dst + 4] = instAabb[bo + 4]! + padY
+      itemBounds[dst + 5] = instAabb[bo + 5]! + padZ
       itemGroupIndex[cursor] = g
       itemSlotIndex[cursor] = slot
       itemExpressID[cursor] = instExpress[instIdx]!
@@ -197,6 +209,7 @@ function buildStaticPickBvh(model: LoadedIfc): StaticPickBvh | null {
     itemExpressID,
     groupInvMatrices,
     groupCount: groups.length,
+    staticMatrixRevision: resources.staticMatrixRevision,
   }
   bvhCache.set(resources, bvh)
   return bvh
@@ -251,19 +264,33 @@ function intersectStaticSlotTriangles(
   const idxAttr = group.mesh.geometry.getIndex()
   if (!posAttr || !idxAttr) return Infinity
   const pos = posAttr.array as Float32Array | Uint16Array
-  const posScale = posAttr.normalized ? 1 / 65535 : 1
   const idx = idxAttr.array as Uint16Array | Uint32Array
   const iStart = group.slotIndexStarts[slot] ?? 0
   const iEnd = iStart + (group.slotIndexCounts[slot] ?? 0)
   if (iEnd <= iStart) return Infinity
 
   scratchLocalRay.copy(worldRay).applyMatrix4(invMatrix)
-  const rox = scratchLocalRay.origin.x
-  const roy = scratchLocalRay.origin.y
-  const roz = scratchLocalRay.origin.z
-  const rdx = scratchLocalRay.direction.x
-  const rdy = scratchLocalRay.direction.y
-  const rdz = scratchLocalRay.direction.z
+  const roxNorm = scratchLocalRay.origin.x
+  const royNorm = scratchLocalRay.origin.y
+  const rozNorm = scratchLocalRay.origin.z
+  const rdxNorm = scratchLocalRay.direction.x
+  const rdyNorm = scratchLocalRay.direction.y
+  const rdzNorm = scratchLocalRay.direction.z
+  // When positions are normalized Uint16 [0..1], scale both the ray and vertex coordinates by
+  // quantScale into physical metres so Möller-Trumbore's EPSILON stays scale-invariant for tiny triangles.
+  const qScale = posAttr.normalized ? group.quantScale : undefined
+  const scaleX = qScale !== undefined ? qScale[0] : 1
+  const scaleY = qScale !== undefined ? qScale[1] : 1
+  const scaleZ = qScale !== undefined ? qScale[2] : 1
+  const posScaleX = posAttr.normalized ? scaleX / 65535 : 1
+  const posScaleY = posAttr.normalized ? scaleY / 65535 : 1
+  const posScaleZ = posAttr.normalized ? scaleZ / 65535 : 1
+  const rox = roxNorm * scaleX
+  const roy = royNorm * scaleY
+  const roz = rozNorm * scaleZ
+  const rdx = rdxNorm * scaleX
+  const rdy = rdyNorm * scaleY
+  const rdz = rdzNorm * scaleZ
   const mw = group.mesh.matrixWorld
 
   let bestT = maxDist
@@ -273,9 +300,9 @@ function intersectStaticSlotTriangles(
     const ic = idx[i + 2]! * 3
     if (ia === ib || ib === ic || ia === ic) continue
 
-    const ax = pos[ia]! * posScale, ay = pos[ia + 1]! * posScale, az = pos[ia + 2]! * posScale
-    const e1x = pos[ib]! * posScale - ax, e1y = pos[ib + 1]! * posScale - ay, e1z = pos[ib + 2]! * posScale - az
-    const e2x = pos[ic]! * posScale - ax, e2y = pos[ic + 1]! * posScale - ay, e2z = pos[ic + 2]! * posScale - az
+    const ax = pos[ia]! * posScaleX, ay = pos[ia + 1]! * posScaleY, az = pos[ia + 2]! * posScaleZ
+    const e1x = pos[ib]! * posScaleX - ax, e1y = pos[ib + 1]! * posScaleY - ay, e1z = pos[ib + 2]! * posScaleZ - az
+    const e2x = pos[ic]! * posScaleX - ax, e2y = pos[ic + 1]! * posScaleY - ay, e2z = pos[ic + 2]! * posScaleZ - az
 
     const px = rdy * e2z - rdz * e2y
     const py = rdz * e2x - rdx * e2z
@@ -297,7 +324,7 @@ function intersectStaticSlotTriangles(
     const tLocal = (e2x * qx + e2y * qy + e2z * qz) * invDet
     if (tLocal < 0) continue
 
-    scratchHitLocal.set(rox + rdx * tLocal, roy + rdy * tLocal, roz + rdz * tLocal)
+    scratchHitLocal.set(roxNorm + rdxNorm * tLocal, royNorm + rdyNorm * tLocal, rozNorm + rdzNorm * tLocal)
     scratchHitWorld.copy(scratchHitLocal).applyMatrix4(mw)
     const dist = worldRay.origin.distanceTo(scratchHitWorld)
     if (dist < minDist || dist >= bestT) continue
@@ -331,6 +358,13 @@ export function pickStaticChunksWithBvh(
     const built = buildStaticPickBvh(model)
     if (built === null) return undefined
     bvh = built
+  } else if (bvh.staticMatrixRevision !== resources.staticMatrixRevision) {
+    // Refresh cached inverse world matrices after lazy Float32 chunk promotion (e.g. Explode -> Collapse).
+    for (let g = 0; g < resources.groups.length; g++) {
+      const group = resources.groups[g]!
+      bvh.groupInvMatrices[g] = group.kind === 'static' ? group.mesh.matrixWorld.clone().invert() : null
+    }
+    bvh.staticMatrixRevision = resources.staticMatrixRevision
   }
 
   const ox = worldRay.origin.x, oy = worldRay.origin.y, oz = worldRay.origin.z
