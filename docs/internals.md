@@ -216,9 +216,9 @@ a particular target emits; an explicit WASM SIMD experiment remains separate.
   in Zig, native, Python, .NET and WASM. WASM batches copy numeric buffers into
   JavaScript-owned arrays; see [geometry batches](geometry-batches.md).
   Natively, threads tessellate short runs of products ahead of the calling
-  thread, which assembles them in source order. A thread only keeps a product
-  that built within its share of the limits; the calling thread walks the others
-  again with the whole budget, so timing cannot decide what is excluded.
+  thread, which assembles them in source order. Each product is walked once, with
+  limits of its own that no other thread draws on, so timing cannot decide what
+  is excluded.
 - [`serializers/tess.zig`](../src/slopifc/serializers/tess.zig) shares product
   source selection, scopes, opening/Boolean policy, proofs, per-product outcomes
   and cleanup among text exporters, using the same source walker as rendering.

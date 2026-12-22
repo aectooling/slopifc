@@ -36,7 +36,7 @@ whole-model bounds are promised before traversal finishes.
 `target_bytes` is a preferred stopping point checked between whole products.
 `output_limit_bytes` is a hard cap on simultaneously allocated batch buffers,
 packing tables and source/destination overlap. The temporary meshes of a product
-are scratch, or output if scratch has no room for them. The cap
+are not part of it. The cap
 charges requested allocation capacity, including unused chunk space, before
 allocation. Only bytes that reach the batch count towards the target, so a
 mesh from the cache and one built again cut batches at the same product. A
@@ -45,28 +45,38 @@ still permits it. A product or packing operation that cannot fit fails explicitl
 with `GeometryTooLarge`; no unbounded retry or partial successful batch is returned.
 This can require increasing the hard limit even if a product would fit alone.
 
-Scratch memory and persistent context have separate hard caps, shared by all
-workers. Products are first walked with half the scratch limit. One that needs
-more is walked again by `next()` with all of it, after the other threads are
-stopped and their memory released. Only a product that does not fit then is
-excluded, whatever the number of workers. Small limits therefore reduce the
-number of threads that can help, and many products near the limit take up to
-twice as long. A mapped mesh is not part of the scratch of the product that uses
-it, which would depend on whether the cache already has it. During such a second
-walk, building one may use up to the scratch limit again, on top of the limit and
-outside `memory()`. Scratch includes
-allocator chunk metadata; context includes selection membership, opening/color
-indexes, cache tables and cached-master construction. Cache retained mesh payload
-also has its existing separate limit and is part of the context capacity. Input
-file storage and its lazy materialization belong to the caller and are outside
-producer limits. Underlying allocator bookkeeping is not included. Fixed
-iterator/ledger/batch handles add their `@sizeOf` values to the configured bounds.
+`scratch_limit_bytes` is what the work on one product may use, on whichever
+thread. What other threads do therefore never excludes a product. A mapped mesh
+is built apart from the product that uses it, with the same limit again, because
+the cache may or may not have it already. The meshes of a product have a fixed
+limit of 128 MiB, and the mapped meshes it uses one of 512 MiB. A mapped mesh
+that a product repeats counts once, unless its transform has to be baked in.
+
+So scratch is not a cap on the total. In the worst case every worker uses twice
+the limit, plus up to 5 MiB that it keeps between products. Finished products
+that wait for `next()` come on top: threads start no new ones while the waiting
+meshes are larger than the scratch limit, except in the run of eight products
+that `next()` needs. In practice few products need much,
+and eight workers take little more than one. Set `workers` to 1 or lower the
+limit where the total must stay small. On Windows, a product that needs more
+than 4 MiB reserves the whole limit while it is worked on, but only uses the
+part it needs.
+
+The context limit is a hard cap for the iterator: selection membership and
+opening/color indexes. The mesh cache has its own limit, and its tables and
+meshes count as scratch. WebAssembly has no threads. There the scratch limit
+caps all scratch, and the cache is part of the context. Input file storage and
+its lazy materialization belong to the caller and are outside producer limits.
+Underlying allocator bookkeeping is not included. Fixed iterator/ledger/batch
+handles add their `@sizeOf` values to the configured bounds.
 
 `memory()` reports output/scratch/context high-water capacities, current cache
-payload, fixed iterator controls and consumer-pinned batch capacities. Completed
-batches are no longer producer working memory. Deliberately keeping every batch
-increases the separately reported consumer-pinned amount; destroying a batch
-releases it. There is no unreported output queue or borrowed cache lifetime.
+payload, fixed iterator controls and consumer-pinned batch capacities. Its
+scratch is the total of all workers, finished products and the mesh cache, so it
+can be larger than the scratch limit. Completed batches are no longer producer
+working memory. Deliberately keeping every batch increases the separately
+reported consumer-pinned amount; destroying a batch releases it. There is no
+unreported output queue or borrowed cache lifetime.
 
 Each batch counts the [products](native-geometry.md#product-counts) since the
 batch before it, and the iterator the products so far. Only the iterator's

@@ -80,6 +80,82 @@ const ReadyEvent = struct {
     fn deinit(_: *ReadyEvent) void {}
 };
 
+/// Memory for the masters that one thread's product uses. It counts the same
+/// whether the cache has a master, takes it or not, and apart from the product's
+/// own memory: so threads that fill the cache cannot decide what fits.
+pub const Masters = struct {
+    arena: ReusableScratchAllocator,
+    meshes: std.mem.Allocator,
+    /// Of the current product.
+    bytes: usize = 0,
+    held: *Held = undefined,
+
+    const limit_bytes = 512 * 1024 * 1024;
+
+    /// The untransformed masters of one product, by representation item. Its
+    /// groups borrow them: what a product repeats takes memory once, and counts
+    /// once, also where the cache is full.
+    pub const Held = std.AutoHashMapUnmanaged(u64, Master);
+    pub const Master = struct {
+        mesh: Mesh,
+        measured: bool,
+        error_bound: ?absolute.Bound,
+        issues: diagnostics.Issues,
+
+        pub fn borrow(self: *const Master) Mesh {
+            var mesh = self.mesh;
+            mesh.borrowed = true;
+            return mesh;
+        }
+    };
+
+    pub fn begin(self: *Masters, held: *Held) void {
+        self.bytes = 0;
+        self.arena.last_failure_was_limit = false;
+        self.held = held;
+    }
+
+    pub fn release(held: *Held) void {
+        var masters = held.valueIterator();
+        while (masters.next()) |master| master.mesh.deinit();
+        held.clearRetainingCapacity();
+    }
+
+    pub fn scratch(self: *Masters) std.mem.Allocator {
+        self.arena.restart();
+        return self.arena.allocator();
+    }
+
+    /// A copy with its transform baked in, which nothing else can use.
+    pub fn use(self: *Masters, mesh: Mesh) error{GeometryTooLarge}!Mesh {
+        self.bytes +|= meshBytes(mesh) orelse limit_bytes + 1;
+        if (self.bytes <= limit_bytes) return mesh;
+        var refused = mesh;
+        refused.deinit();
+        return error.GeometryTooLarge;
+    }
+
+    pub fn hold(self: *Masters, id: u64, master: Master) error{ GeometryTooLarge, OutOfMemory }!Mesh {
+        var again = master.mesh;
+        const entry = self.held.getOrPut(self.meshes, id) catch |err| {
+            again.deinit();
+            return err;
+        };
+        if (entry.found_existing) {
+            again.deinit();
+            if (!entry.value_ptr.measured) {
+                entry.value_ptr.measured = master.measured;
+                entry.value_ptr.error_bound = master.error_bound;
+            }
+        } else {
+            entry.value_ptr.* = master;
+            errdefer self.held.removeByPtr(entry.key_ptr);
+            _ = try self.use(master.mesh);
+        }
+        return entry.value_ptr.borrow();
+    }
+};
+
 const Entry = struct {
     ready: ReadyEvent = .{},
     mesh: ?Mesh = null,
@@ -90,11 +166,6 @@ const Entry = struct {
     identity_canonical: bool = false,
     arena_backed: bool = false,
     issues: diagnostics.Issues = .{},
-
-    /// False if the budget or a lack of memory kept the outcome out.
-    fn settled(self: *const Entry) bool {
-        return self.mesh != null or !self.produced_mesh and (self.failure == null or self.failure.? != error.OutOfMemory);
-    }
 };
 
 /// Minimum MappedItem:RepMap ratio to enable caching at export start.
@@ -167,11 +238,6 @@ pub const MapMeshCache = struct {
     /// cache and who only pass canonical identity transforms may borrow
     /// pre-canonicalized masters read-only without per-hit cloning.
     borrow_identity_masters: bool = false,
-    /// Set by a render walk that decides whether a product fits its limits,
-    /// while no other thread uses this cache: scratch for the builds, which the
-    /// product does not pay for. The cache then keeps every master, whatever its
-    /// budget and hit rate, so that earlier use of it cannot show in the outcome.
-    deciding: ?*ReusableScratchAllocator = null,
     /// Single-threaded packed storage for admitted masters only, hard-bounded
     /// by `budget_bytes`. Builder temporaries and rejected masters never touch it.
     master_arena: ?ReusableScratchAllocator = null,
@@ -392,19 +458,18 @@ pub const MapMeshCache = struct {
         curve_quality: ?quality.Resolved,
         error_out: ?*?absolute.Bound,
     ) GeometryError!?Mesh {
-        const deciding = self.isDeciding();
         // Relaxed load: stale false costs at most one extra lookup.
-        if (!deciding and self.disabled.load(.monotonic)) return null;
+        if (self.disabled.load(.monotonic)) return null;
         self.lock();
         // A caller that passed the fast check before bailout may already be
         // contending with a completing build. Let it inspect existing entries
         // even if that build just enabled the fast bypass.
-        if (!deciding and self.disabled.load(.monotonic) and !self.bailed_out) {
+        if (self.disabled.load(.monotonic) and !self.bailed_out) {
             self.unlock();
             return null;
         }
         var is_new = false;
-        const entry: *Entry = if (self.bailed_out and !deciding) self.entries.get(item.id) orelse {
+        const entry: *Entry = if (self.bailed_out) self.entries.get(item.id) orelse {
             self.unavailable += 1;
             self.unlock();
             return null;
@@ -413,14 +478,7 @@ pub const MapMeshCache = struct {
                 self.unlock();
                 return error.OutOfMemory;
             };
-            if (gop.found_existing) {
-                const found = gop.value_ptr.*;
-                if (deciding and !found.settled()) {
-                    found.* = .{};
-                    is_new = true;
-                }
-                break :blk found;
-            }
+            if (gop.found_existing) break :blk gop.value_ptr.*;
 
             // getOrPut inserted an undefined value. Remove the key if entry
             // allocation fails so no reader can dereference that value.
@@ -437,8 +495,7 @@ pub const MapMeshCache = struct {
 
         if (!is_new) {
             var sample_pending = false;
-            const waited = !entry.ready.is_set.load(.acquire);
-            if (waited) {
+            if (!entry.ready.is_set.load(.acquire)) {
                 self.waiters_pending += 1;
                 self.unlock();
                 entry.ready.wait();
@@ -468,8 +525,8 @@ pub const MapMeshCache = struct {
             if (entry.failure) |err| {
                 // A memoized allocation failure belongs to the earlier caller's
                 // allocator or per-product limit, which best effort can exclude.
-                // A later caller rebuilds directly against its own allocator.
-                if (err == error.OutOfMemory and !waited) return null;
+                // Another caller rebuilds directly against its own allocator.
+                if (err == error.OutOfMemory) return null;
                 if (resolved) |out| out.* = true;
                 if (reported) {
                     issues.?.merge(entry.issues);
@@ -552,11 +609,6 @@ pub const MapMeshCache = struct {
             self.failures += 1;
             self.finishBuildLocked(entry);
             self.unlock();
-            if (deciding and err == error.OutOfMemory) {
-                // The mesh may fit where the product's own meshes go.
-                if (resolved) |out| out.* = false;
-                return null;
-            }
             return err;
         };
         if (master) |m| {
@@ -569,7 +621,7 @@ pub const MapMeshCache = struct {
             var arena_backed = false;
             var is_canonical = false;
             self.lock();
-            const fits = deciding or retained <= self.budget_bytes -| self.retained_bytes;
+            const fits = retained <= self.budget_bytes -| self.retained_bytes;
             var sample_pending = false;
             if (fits and pack_admitted) {
                 if (self.master_arena == null) {
@@ -634,36 +686,7 @@ pub const MapMeshCache = struct {
         }
     }
 
-    pub fn isDeciding(self: *const MapMeshCache) bool {
-        return !builtin.single_threaded and self.deciding != null;
-    }
-
-    /// Where a master is built for a product that has `product` as scratch.
-    pub fn buildScratch(self: *MapMeshCache, product: std.mem.Allocator) std.mem.Allocator {
-        if (!self.isDeciding()) return product;
-        const arena = self.deciding.?;
-        arena.whole(arena.limit_bytes);
-        return arena.allocator();
-    }
-
-    /// Forget every master. The caller has no borrowed mesh left, and no other
-    /// thread uses the cache.
-    pub fn clear(self: *MapMeshCache) void {
-        self.freeEntries();
-        self.entries.clearRetainingCapacity();
-        self.retained_bytes = 0;
-        self.retained_masters = 0;
-        self.failures = 0;
-    }
-
     pub fn deinit(self: *MapMeshCache) void {
-        self.freeEntries();
-        self.entries.deinit(self.alloc);
-        if (self.master_arena) |*arena| arena.deinit();
-        self.* = undefined;
-    }
-
-    fn freeEntries(self: *MapMeshCache) void {
         var it = self.entries.iterator();
         while (it.next()) |kv| {
             const entry = kv.value_ptr.*;
@@ -674,6 +697,9 @@ pub const MapMeshCache = struct {
             entry.ready.deinit();
             self.alloc.destroy(entry);
         }
+        self.entries.deinit(self.alloc);
+        if (self.master_arena) |*arena| arena.deinit();
+        self.* = undefined;
     }
 };
 

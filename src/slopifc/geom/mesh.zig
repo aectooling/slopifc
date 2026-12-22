@@ -113,6 +113,11 @@ pub const Mesh = struct {
         return .{ min_x, min_y, min_z, max_x, max_y, max_z };
     }
 
+    /// Buffer sizes, zero when they belong to another mesh.
+    pub fn ownBytes(self: Mesh) usize {
+        return if (self.borrowed) 0 else 4 * (self.verts.len + self.norms.len + self.tris.len);
+    }
+
     pub fn deinit(self: *Mesh) void {
         if (!self.borrowed) {
             self.allocator.free(self.verts);

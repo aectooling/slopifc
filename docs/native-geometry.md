@@ -99,8 +99,9 @@ reports, strict preparation and batches.
 one worker per 32 products, up to the number of logical CPUs and at most eight.
 A model with fewer than 64 products is prepared on the calling thread alone.
 Set one to use no threads. More workers use more memory: each has its own scratch
-and holds the products it has finished ahead of assembly. A thread that cannot
-start or runs out of memory leaves its products to the calling thread.
+and holds the products it has finished ahead of assembly. If no thread can start,
+the calling thread does all the work. Running out of memory on any thread fails
+the call.
 
 ## Product counts
 

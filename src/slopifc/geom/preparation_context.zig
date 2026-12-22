@@ -93,12 +93,13 @@ pub const SourceMarker = struct {
 
 /// Build-local rare vector. The separate commitment count detects lost records.
 pub const SourceMarkers = struct {
+    allocator: std.mem.Allocator,
     entries: std.ArrayListUnmanaged(SourceMarker) = .empty,
     committed: usize = 0,
 
-    pub fn deinit(self: *SourceMarkers, allocator: std.mem.Allocator) void {
-        self.entries.deinit(allocator);
-        self.* = .{};
+    pub fn deinit(self: *SourceMarkers) void {
+        self.entries.deinit(self.allocator);
+        self.* = undefined;
     }
 
     pub fn rollback(self: *SourceMarkers, checkpoint: usize) void {
@@ -106,10 +107,10 @@ pub const SourceMarkers = struct {
         self.committed = checkpoint;
     }
 
-    pub fn append(self: *SourceMarkers, allocator: std.mem.Allocator, marker: SourceMarker) error{ OutOfMemory, GeometryTooLarge, IncompleteGeometry }!void {
+    pub fn append(self: *SourceMarkers, marker: SourceMarker) error{ OutOfMemory, GeometryTooLarge, IncompleteGeometry }!void {
         if (self.entries.items.len != self.committed) return error.IncompleteGeometry;
         if (self.committed >= std.math.maxInt(u32)) return error.GeometryTooLarge;
-        try self.entries.append(allocator, marker);
+        try self.entries.append(self.allocator, marker);
         self.committed += 1;
     }
 

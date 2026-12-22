@@ -147,6 +147,7 @@ pub const Iterator = struct {
     options: Options,
     checked: CancellableAllocator,
     context_limit: LimitedAllocator,
+    /// Threads: only counts, as each walk has the limit to itself.
     scratch_limit: LimitedAllocator,
     context_lock: LockedAllocator,
     scratch_lock: LockedAllocator,
@@ -214,11 +215,14 @@ pub const Iterator = struct {
             .report = .{ .mode = options.mode, .records = details },
         };
         self.context_limit = LimitedAllocator.init(self.checked.allocator(), options.context_limit_bytes);
-        self.scratch_limit = LimitedAllocator.init(self.checked.allocator(), options.scratch_limit_bytes);
+        self.scratch_limit = LimitedAllocator.init(self.checked.allocator(), if (threaded) std.math.maxInt(usize) else options.scratch_limit_bytes);
         self.context_lock = .{ .child = self.context_limit.allocator() };
         self.scratch_lock = .{ .child = self.scratch_limit.allocator() };
-        self.stream = .{ .shared = &self.scratch_lock, .scratch = &self.scratch_limit, .context = &self.context_limit };
-        self.scratch = Scratch.init(self.scratch_lock.allocator(), options.scratch_limit_bytes, @min(1024 * 1024, options.scratch_limit_bytes));
+        self.stream = .{ .shared = self.scratch_lock.allocator() };
+        self.scratch = if (threaded)
+            .initInTwo(self.scratch_lock.allocator(), options.scratch_limit_bytes, @min(4 * 1024 * 1024, options.scratch_limit_bytes / 16))
+        else
+            .init(self.scratch_lock.allocator(), options.scratch_limit_bytes, @min(1024 * 1024, options.scratch_limit_bytes));
         errdefer self.scratch.deinit();
         const context_alloc = self.context_lock.allocator();
         errdefer self.selected.deinit(context_alloc);
@@ -226,6 +230,9 @@ pub const Iterator = struct {
             self.selected.put(context_alloc, id, {}) catch |err| return self.classify(err, false);
         };
         self.preparation = geom.PreparationContext.initWithQuality(context_alloc, file, options.cache_limit_bytes, quality) catch |err| return self.classify(err, false);
+        // A cache that threads fill must not leave less of the context limit to
+        // a product.
+        if (threaded) self.preparation.map_meshes.alloc = self.scratch_lock.allocator();
         errdefer self.preparation.deinit();
         self.colors = color.ColorIndex.build(file, context_alloc) catch |err| return self.classify(err, false);
         return self;
@@ -240,7 +247,7 @@ pub const Iterator = struct {
         // product hit its scratch cap. Its explicit OOM must not inherit that
         // stale product flag; actual output/context caps remain resource limits.
         const scratch_limited = self.report.failure != .out_of_memory and
-            (self.scratch_limit.last_failure_was_limit or self.scratch.last_failure_was_limit);
+            (!threaded and self.scratch_limit.last_failure_was_limit or self.scratch.last_failure_was_limit);
         if (err == error.GeometryTooLarge or err == error.OutOfMemory and (output_limited or self.context_limit.limit_refused or scratch_limited)) {
             self.report.fatal(.resource_limit);
             return error.GeometryTooLarge;
@@ -278,7 +285,7 @@ pub const Iterator = struct {
                 defer if (threaded) self.context_lock.unlock();
                 self.context_limit.limit_refused = false;
             }
-            if (self.stream.walker == null) self.scratch_limit.last_failure_was_limit = false;
+            if (!threaded) self.scratch_limit.last_failure_was_limit = false;
             self.scratch.last_failure_was_limit = false;
             const batch = self.backing.create(Batch) catch |err| return self.classify(err, false);
             errdefer self.backing.destroy(batch);
@@ -298,7 +305,7 @@ pub const Iterator = struct {
                 batch.result = impl.buildWithContext(batch.output.allocator(), self.file, Lookup{ .file = self.file, .schema = self.schema }, self.flags, self.checked.token, &self.report, .{
                     .preparation = &self.preparation,
                     .product_scratch = &self.scratch,
-                    .scratch_backing_limit = &self.scratch_limit.last_failure_was_limit,
+                    .scratch_backing_limit = if (threaded) null else &self.scratch_limit.last_failure_was_limit,
                     .colors = &self.colors,
                     .selection = if (self.has_selection) &self.selected else null,
                     .execution = .{ .workers = self.options.workers },

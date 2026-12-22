@@ -138,9 +138,10 @@ typedef struct {
 } SlopIfcGeometryBatchMemory;
 typedef struct { uint64_t with_body, emitted, left_out; } SlopIfcGeometryProducts;
 /* Null limits: target8/output64/scratch96/context160/cache64 MiB. Otherwise
-   version=2, size=48 and every limit explicit, not zero-as-default. The limits
-   hold for all workers together; building a mapped mesh for a product that needs
-   over half the scratch limit may use that limit again. Options: instancing must be zero, and mode off
+   version=2, size=48 and every limit explicit, not zero-as-default. The scratch
+   limit is for one product: each worker may use it twice, once for the product
+   and once for a mapped mesh. The memory call reports the total of all workers,
+   including the mesh cache. Options: instancing must be zero, and mode off
    means best effort. Everything the options point at is copied, and stays fixed
    for the iterator's lifetime. File is BORROWED until iterator_close, including
    exhaustion. Serialize file access, next/report/memory/products/close and

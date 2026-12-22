@@ -3,6 +3,7 @@
 //! into a tessellated world-space mesh.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const fast_hash = @import("../fast_hash.zig");
 const absolute = @import("faceted_error.zig");
 
@@ -2861,6 +2862,7 @@ fn mapBodyItemMesh(
     file: *IfcFile,
     alloc: std.mem.Allocator,
     mesh_alloc: std.mem.Allocator,
+    masters: ?*mesh_cache_mod.Masters,
     item: EntityInstance,
     accum: mapping_mod.Mat4,
     host: ?EntityInstance,
@@ -2909,39 +2911,42 @@ fn mapBodyItemMesh(
                 return buildCacheMaster(f, output_alloc, scratch_alloc, it, quality, observed, out);
             }
         }.build;
-        var resolved = false;
+        const master_alloc = if (masters) |own| own.meshes else mesh_alloc;
+        const build_alloc = if (masters) |own| own.scratch() else alloc;
+        const quality = if (context.curve_quality) |q| q.withStretch(quality_cache_stretch) catch return error.GeometryTooLarge else null;
+        // Apart from what `issues` has already: a held master brings its own
+        // to every use.
+        var found: diagnostics.Issues = .{};
+        defer if (issues) |observed| observed.merge(found);
+        const observed = if (issues != null) &found else null;
         // A zero-budget cache must not build a master using the bounded
         // context allocator just to evict it immediately.
-        if (context.map_meshes.budget_bytes != 0 or context.map_meshes.isDeciding()) {
-            const build_alloc = context.map_meshes.buildScratch(alloc);
-            if (error_out) |out| {
-                const cached_quality = if (context.curve_quality) |q| q.withStretch(quality_cache_stretch) catch return error.GeometryTooLarge else null;
-                const cached = try context.map_meshes.getOrBuildMeasured(file, item, output_transform, mesh_alloc, build_alloc, buildMeasured, cached_quality, issues, out);
-                if (cached.mesh) |mesh| return mesh;
-                resolved = cached.resolved;
-            } else if (context.curve_quality) |quality| {
-                const cached_quality = quality.withStretch(quality_cache_stretch) catch return error.GeometryTooLarge;
-                const cached = try context.map_meshes.getOrBuildWithQuality(file, item, output_transform, mesh_alloc, build_alloc, buildQuality, cached_quality, issues);
-                if (cached.mesh) |mesh| return mesh;
-                resolved = cached.resolved;
-            } else if (issues) |observed| {
-                const cached = try context.map_meshes.getOrBuildReported(file, item, output_transform, mesh_alloc, build_alloc, buildReported, observed);
-                if (cached.mesh) |mesh| return mesh;
-                resolved = cached.resolved;
-            } else {
-                const cached = try context.map_meshes.getOrBuildObserved(file, item, output_transform, mesh_alloc, build_alloc, buildIdentity);
-                if (cached.mesh) |mesh| return mesh;
-                resolved = cached.resolved;
-            }
+        const cached: mesh_cache_mod.MapMeshCache.ObservedResult = if (context.map_meshes.budget_bytes == 0)
+            .{ .mesh = null, .resolved = false }
+        else if (error_out) |out|
+            try context.map_meshes.getOrBuildMeasured(file, item, output_transform, master_alloc, build_alloc, buildMeasured, quality, observed, out)
+        else if (quality) |fixed|
+            try context.map_meshes.getOrBuildWithQuality(file, item, output_transform, master_alloc, build_alloc, buildQuality, fixed, observed)
+        else if (observed) |noted|
+            try context.map_meshes.getOrBuildReported(file, item, output_transform, master_alloc, build_alloc, buildReported, noted)
+        else
+            try context.map_meshes.getOrBuildObserved(file, item, output_transform, master_alloc, build_alloc, buildIdentity);
+        var master = cached.mesh;
+        if (preserve_map_transform.* and !cached.resolved and master == null) {
+            if (masters) |own| if (own.held.getPtr(item.id)) |held| if (held.measured or error_out == null) {
+                if (error_out) |out| out.* = held.error_bound;
+                found = held.issues;
+                return held.borrow();
+            };
+            master = try buildCacheMaster(file, master_alloc, if (masters) |own| own.scratch() else alloc, item, quality, observed, error_out);
+            // As the cache returns it: whether it still admits meshes
+            // depends on timing, and must not show in the normals.
+            if (master) |*built| _ = mesh_cache_mod.canonicalizeIdentityMaster(built);
         }
-        if (preserve_map_transform.* and !resolved) {
-            if (try buildCacheMaster(file, mesh_alloc, context.map_meshes.buildScratch(alloc), item, if (context.curve_quality) |quality| quality.withStretch(quality_cache_stretch) catch return error.GeometryTooLarge else null, issues, error_out)) |built| {
-                var master = built;
-                // As the cache returns it: whether it still admits meshes
-                // depends on timing, and must not show in the normals.
-                _ = mesh_cache_mod.canonicalizeIdentityMaster(&master);
-                return master;
-            }
+        if (master) |mesh| {
+            const own = masters orelse return mesh;
+            if (!preserve_map_transform.*) return try own.use(mesh);
+            return try own.hold(item.id, .{ .mesh = mesh, .measured = error_out != null, .error_bound = if (error_out) |out| out.* else null, .issues = found });
         }
         preserve_map_transform.* = false;
     }
@@ -4248,7 +4253,7 @@ fn walkElementGroupedImpl(
     const checkpoint = if (markers) |sink| sink.committed else 0;
     errdefer if (markers) |sink| sink.rollback(checkpoint);
     if (opts.diagnostics) |report| {
-        var observer = diagnostics.Product{ .report = report, .id = inst.id, .diagnostic_allocator = context.allocator };
+        var observer = diagnostics.Product{ .report = report, .id = inst.id, .diagnostic_allocator = if (markers) |sink| sink.allocator else context.allocator };
         const groups = walkElementGroupedCore(context, file, alloc, mesh_alloc, inst, opts, want_analytic, bake_product_placement, unrebased_unit_scale, &observer, markers, measurements) catch |err| {
             // Work budgets, mesh size limits and per-product scratch limits
             // belong to this product. Only the caller's allocator is global.
@@ -4513,7 +4518,7 @@ fn walkElementGroupedCore(
         } else null;
         if (witnessed != null) preserve_map_transform = true else mapped_source = null;
         var mapped: ?Mesh = (if (witnessed) |mesh| mesh else built: {
-            const direct = mapBodyItemMesh(context, openings_index, file, alloc, mesh_alloc, bi.item, item_transform, host, subtract_voids, item_placement, bi.via_map, &preserve_map_transform, &defer_map_translation, !bake_product_placement or !want_analytic, analytic_out, if (observer != null) &item_issues else null, if ((ordinary_faceted or boolean or (!bake_product_placement and bi.item.isType("IFCEXTRUDEDAREASOLID"))) and (measurements != null or bake_product_placement)) &measured else null);
+            const direct = mapBodyItemMesh(context, openings_index, file, alloc, mesh_alloc, if (builtin.single_threaded) null else opts.internal_masters, bi.item, item_transform, host, subtract_voids, item_placement, bi.via_map, &preserve_map_transform, &defer_map_translation, !bake_product_placement or !want_analytic, analytic_out, if (observer != null) &item_issues else null, if ((ordinary_faceted or boolean or (!bake_product_placement and bi.item.isType("IFCEXTRUDEDAREASOLID"))) and (measurements != null or bake_product_placement)) &measured else null);
             // Features thinner than the binary32 grid at the authored distance
             // are gone from a direct build. Go back to the f64 source. A brep
             // reports that as an error, and null for invalid topology.
@@ -4976,9 +4981,9 @@ fn walkElementGroupedCore(
             };
             if (measurements) |out| try out.values.append(out.allocator, if (placement_owed) .placement else if (measured) |bound| .{ .source = bound } else .none);
             if (axis_voided_retry) {
-                try markers.?.append(context.allocator, directSourceMarker(file, inst, bi.item, analytical, groups.items.len - 1) orelse return error.IncompleteGeometry);
+                try markers.?.append(directSourceMarker(file, inst, bi.item, analytical, groups.items.len - 1) orelse return error.IncompleteGeometry);
             } else if (mapped_source) |selected| {
-                try markers.?.append(context.allocator, mappedSourceMarker(inst, bi.item, selected, analytical, groups.items.len - 1));
+                try markers.?.append(mappedSourceMarker(inst, bi.item, selected, analytical, groups.items.len - 1));
             }
         }
     }
@@ -7040,8 +7045,8 @@ test "adaptive curved slab recenters its full-depth opening with the host" {
     defer file.deinit();
     var context = try PreparationContext.initWithQuality(a, &file, 0, .{ .chord_error_metres = 0.0005, .max_angle_radians = 0.35 });
     defer context.deinit();
-    var markers: preparation_context_mod.SourceMarkers = .{};
-    defer markers.deinit(a);
+    var markers: preparation_context_mod.SourceMarkers = .{ .allocator = a };
+    defer markers.deinit();
     var measurements: absolute.Groups = .{ .allocator = a };
     defer measurements.values.deinit(a);
     var arena = std.heap.ArenaAllocator.init(a);

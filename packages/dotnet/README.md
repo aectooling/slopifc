@@ -378,8 +378,9 @@ is `Off`. Enable `BestEffort` or `Strict` to request bounded detail records with
 `GeometryBatchOptions` expresses native byte budgets. A whole product may exceed
 `TargetBytes` while still fitting `OutputLimitBytes`; products are never split.
 The target must be positive and no larger than the output limit. Output, scratch
-and context limits must be positive; zero does not select defaults. Cache storage
-is part of the context limit. The [shared batch contract](../../docs/geometry-batches.md)
+and context limits must be positive; zero does not select defaults. The scratch
+limit is for one product, not for all workers together.
+The [shared batch contract](../../docs/geometry-batches.md)
 describes packing overlap and allocation capacity accounting. Input storage,
 managed arrays, report snapshots and allocator bookkeeping are outside the caps.
 `GetMemoryStats()` reports native capacities, including peak consumer-pinned batch

@@ -191,7 +191,6 @@ fn pull(allocator: std.mem.Allocator, file: *IfcFile, options: batches.Options, 
         outcome.batches += 1;
     }
     const memory = iterator.memory();
-    try testing.expect(memory.scratch_peak_bytes <= options.scratch_limit_bytes);
     try testing.expect(memory.context_peak_bytes <= options.context_limit_bytes);
     try testing.expect(memory.output_peak_bytes <= options.output_limit_bytes);
     try testing.expect(sum.emitted == iterator.products.emitted);
@@ -249,10 +248,10 @@ test "batches do not depend on the threads while the mesh cache cuts off" {
     };
 }
 
-test "limits hold for all threads together and exclude the same products" {
+test "limits exclude the same products at any thread count" {
     // The largest needs more scratch or more output than there is, which
-    // excludes the product or ends the stream. The middle ones need more than
-    // a thread's share.
+    // excludes the product or ends the stream. The middle ones need most of the
+    // scratch limit, which several threads then use at once.
     var radii: [40]f64 = undefined;
     for (&radii, 0..) |*radius, i| radius.* = switch (i % 20) {
         7 => 8,
@@ -262,7 +261,6 @@ test "limits hold for all threads together and exclude the same products" {
     var file = try torusModel(&radii);
     defer file.deinit();
     const request: Request = .{ .quality = .{ .chord_error_metres = 0.0001, .max_angle_radians = 0.5 } };
-    prepared.test_reclaims = 0;
     for ([_]batches.Options{
         .{ .scratch_limit_bytes = 3 * 1024 * 1024 },
         .{ .scratch_limit_bytes = 8 * 1024 * 1024, .output_limit_bytes = 8 * 1024 * 1024, .target_bytes = 1024 * 1024 },
@@ -278,8 +276,6 @@ test "limits hold for all threads together and exclude the same products" {
             try testing.expectEqual(serial, try pull(gpa, &file, options, request));
         }
     }
-    // The fixture is pointless if the threads never got in the way.
-    try testing.expect(prepared.test_reclaims != 0);
 }
 
 test "a limit does not notice what the mesh cache holds" {
@@ -289,8 +285,8 @@ test "a limit does not notice what the mesh cache holds" {
     const heavy_first = .{ s, s, s, h } ++ rest ++ .{ l, l, h, l, l, l, h, l };
     const mib = 1024 * 1024;
     // At these limits the mapped mesh of a heavy product can only be built
-    // apart from its own mesh. Threads walk later products early, so without
-    // that it depends on them whether the cache has it already.
+    // apart from its own mesh. Otherwise it would depend on the other threads,
+    // which walk later products early, whether the cache has it already.
     const Case = struct { parts: [24]Part = heavy_first, scratch: usize = 3_000_000, cache: usize = 32 * mib, chord: f64 = 0.002, nested: bool = false, emitted: u64 = 24 };
     for ([_]Case{
         .{ .scratch = 8_000_000, .chord = 0.001 },
@@ -316,6 +312,85 @@ test "a limit does not notice what the mesh cache holds" {
         }
         try testing.expectEqual(case.parts[4] == .unique, mesh_cache.bailouts.load(.monotonic) != bailouts);
     }
+}
+
+/// The iterator's memory after it returned everything.
+fn memoryOf(file: *IfcFile, options: batches.Options, request: Request) !batches.Memory {
+    const iterator = try batches.Iterator.createWithQuality(gpa, file, flags, request.ids, options, null, &.{}, request.quality);
+    defer iterator.destroy();
+    while (try iterator.next()) |batch| batch.destroy();
+    try testing.expectEqual(0, iterator.products.left_out);
+    return iterator.memory();
+}
+
+test "a product holds a mapped mesh once, however often it uses it" {
+    const uses = 60;
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    const w = &out.writer;
+    try w.writeAll(header);
+    try writeTorus(w, 10, 1);
+    try w.writeAll("#20=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#14));#21=IFCREPRESENTATIONMAP(#4,#20);\n");
+    for (0..uses) |i| try w.print("#{d}=IFCMAPPEDITEM(#21,#5);", .{100 + i});
+    for ([_]usize{ 1, uses }) |count| {
+        const n = 1000 * count;
+        try w.print("#{d}=IFCSHAPEREPRESENTATION($,'Body','MappedRepresentation',(#100", .{n});
+        for (1..count) |i| try w.print(",#{d}", .{100 + i});
+        try w.print("));#{d}=IFCPRODUCTDEFINITIONSHAPE($,$,(#{d}));#{d}=IFCWALL('{d}',$,$,$,$,$,#{d},$,$);\n", .{ n + 1, n, n + 2, n, n + 1 });
+    }
+    try w.writeAll(footer);
+    var file = try load(out.written());
+    defer file.deinit();
+    const quality: curve_quality.Options = .{ .chord_error_metres = 0.0005, .max_angle_radians = 0.5 };
+    const expected = try pull(gpa, &file, .{}, .{ .quality = quality });
+    try testing.expectEqual(@as(u64, 2), expected.products.emitted);
+    // Without a cache every use would otherwise build its own.
+    const options: batches.Options = .{ .cache_limit_bytes = 0 };
+    try testing.expectEqual(expected, try pull(gpa, &file, options, .{ .quality = quality }));
+    const once = try memoryOf(&file, options, .{ .ids = &.{1002}, .quality = quality });
+    const often = try memoryOf(&file, options, .{ .ids = &.{1000 * uses + 2}, .quality = quality });
+    try testing.expect(once.scratch_peak_bytes > 1024 * 1024);
+    try testing.expect(often.scratch_peak_bytes < once.scratch_peak_bytes + 256 * 1024);
+}
+
+test "threads take no context memory" {
+    // A profile with a hole owes a marker for every item.
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    const w = &out.writer;
+    try w.writeAll(header);
+    try w.writeAll("#30=IFCCARTESIANPOINTLIST2D(((0.,0.),(4.,0.),(4.,4.),(0.,4.)));#31=IFCINDEXEDPOLYCURVE(#30,$,.F.);#32=IFCCARTESIANPOINTLIST2D(((1.,1.),(2.,1.),(2.,2.),(1.,2.)));");
+    try w.writeAll("#33=IFCINDEXEDPOLYCURVE(#32,$,.F.);#34=IFCARBITRARYPROFILEDEFWITHVOIDS(.AREA.,$,#31,(#33));\n");
+    for (1..101) |i| {
+        const n = 100 * i;
+        for (0..12) |k| try w.print("#{d}=IFCEXTRUDEDAREASOLID(#34,#4,#1,{d}.);", .{ n + k, k + 1 });
+        try w.print("#{d}=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#{d}", .{ n + 20, n });
+        for (1..12) |k| try w.print(",#{d}", .{n + k});
+        try w.print("));#{d}=IFCPRODUCTDEFINITIONSHAPE($,$,(#{d}));#{d}=IFCWALL('{d}',$,$,$,$,$,#{d},$,$);\n", .{ n + 21, n + 20, n + 30, n, n + 21 });
+    }
+    try w.writeAll(footer);
+    var file = try load(out.written());
+    defer file.deinit();
+    const serial = try memoryOf(&file, .{ .target_bytes = 64 * 1024 }, .{});
+    for ([_]u32{ 2, 8 }) |workers| {
+        const wide = try memoryOf(&file, .{ .target_bytes = 64 * 1024, .workers = workers }, .{});
+        try testing.expectEqual(serial.context_peak_bytes, wide.context_peak_bytes);
+    }
+}
+
+test "finished products wait within the scratch limit" {
+    const radii: [160]f64 = @splat(0.3);
+    var file = try torusModel(&radii);
+    defer file.deinit();
+    const request: Request = .{ .quality = .{ .chord_error_metres = 0.001, .max_angle_radians = 0.5 } };
+    var options: batches.Options = .{ .scratch_limit_bytes = 400_000 };
+    const serial = try memoryOf(&file, options, request);
+    options.workers = 8;
+    const wide = try memoryOf(&file, options, request);
+    // The work of eight threads, what waits, the last product of each thread
+    // and the run of eight that `next` needs.
+    const limit = options.scratch_limit_bytes;
+    try testing.expect(wide.scratch_peak_bytes < 8 * 2 * limit + limit + 16 * serial.scratch_peak_bytes);
 }
 
 test "the output limit counts the same meshes at any thread count" {

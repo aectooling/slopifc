@@ -1003,8 +1003,8 @@ fn tessWorker(context: *PreparationContext, source_context: *PreparationContext,
         const inst = file.instanceAt(idx);
         var options = opts;
         options.diagnostics = &diagnostic.report;
-        var markers: SourceMarkers = .{};
-        defer markers.deinit(output_alloc);
+        var markers: SourceMarkers = .{ .allocator = output_alloc };
+        defer markers.deinit();
         var measured: absolute.Groups = .{ .allocator = a };
         var local_groups = geom.walkElementGroupedForTextMeasured(source_context, file, a, output_alloc, inst, options, &markers, &measured) catch |err| failed: {
             sourceWalkFailure(diagnostic, inst, err);
