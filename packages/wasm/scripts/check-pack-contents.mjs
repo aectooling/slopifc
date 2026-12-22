@@ -28,6 +28,8 @@ const REQUIRED = [
   'package/dist/bcf/index.d.ts',
   'package/dist/plan/index.js',
   'package/dist/plan/index.d.ts',
+  'package/dist/schema/index.js',
+  'package/dist/schema/index.d.ts',
   'package/dist/three/index.js',
   'package/dist/three/index.d.ts',
   'package/dist/parser.worker.js',

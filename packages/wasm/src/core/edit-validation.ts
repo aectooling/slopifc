@@ -1,25 +1,14 @@
 import { encodeEditValue, editEntityId, type EditValue } from '../abi/edit-values.js'
 import { editErrorContext, IfcError, namedEditError, type IfcEditErrorDetails } from '../errors.js'
-import { EDIT_SCHEMAS } from './edit-schema.js'
+import type { EditSchema } from './edit-schema.js'
 import type { IfcEntityStore } from './entities.types.js'
 
-export type EditValidationContext = { entities: IfcEntityStore; schema: string }
-type EditSchemaTable = (typeof EDIT_SCHEMAS)[string] | undefined
+/** `table` is the open model's schema, read from the WASM module on first use; undefined for an unknown schema. */
+export type EditValidationContext = { readonly entities: IfcEntityStore; readonly schema: string; readonly table: EditSchema | undefined }
+type EditSchemaTable = EditSchema | undefined
 type AttributeSlotDescriptor = { name: string; kind: string; typeName: string }
 
-const schemaKeyCache = new Map<string, EditSchemaTable>()
 const slotDescriptorCache = new WeakMap<object, Map<string, Map<number, AttributeSlotDescriptor | undefined>>>()
-
-export function editSchema(schema: string): EditSchemaTable {
-  const cached = schemaKeyCache.get(schema)
-  if (cached !== undefined) return cached
-  const key = schema.toUpperCase().replace('IFC2X3TC1', 'IFC2X3').replace(/^IFC4ADD2(?:TC1)?$/, 'IFC4')
-  const table = EDIT_SCHEMAS[key]
-  if (table !== undefined && schemaKeyCache.size < 64) {
-    schemaKeyCache.set(schema, table)
-  }
-  return table
-}
 
 export function isSchemaSubtype(table: EditSchemaTable, actualUpper: string, expectedType: string): boolean {
   let type = actualUpper
@@ -30,7 +19,7 @@ export function isSchemaSubtype(table: EditSchemaTable, actualUpper: string, exp
   return false
 }
 
-export function requireEditableType(table: ReturnType<typeof editSchema>, actual: string, id: bigint): void {
+export function requireEditableType(table: EditSchemaTable, actual: string, id: bigint): void {
   if (table && !table.entities[actual.toUpperCase()]) namedEditError('entity_not_editable',
     `Cannot edit opaque entity ${actual} #${id}.`, { entityId: id, entityType: actual }, 'Choose an entity defined by the file schema.')
 }
@@ -41,33 +30,10 @@ export function requireEditTarget(context: EditValidationContext | undefined, va
   if (!context) return id
   const entity = context.entities.get(id)
   if (!entity) namedEditError('unknown_entity', `Cannot edit entity #${id}: entity does not exist.`, { entityId: id }, 'Look up a live element ID and retry.')
-  const actual = entity.getTypeName(), table = editSchema(context.schema)
+  const actual = entity.getTypeName(), { table } = context
   if (usage === 'target') requireEditableType(table, actual, id)
   if (isSchemaSubtype(table, actual.toUpperCase(), expectedType)) return id
   namedEditError('wrong_entity_type', `Expected ${expectedType} target, received ${actual} #${id}.`, { entityId: id, entityType: actual, expectedType }, expectedType === 'IFCOBJECTDEFINITION' ? 'Select an IfcObjectDefinition ID: an occurrence, type or context; property definitions and relationships are not attribute targets.' : expectedType === 'IFCPRODUCT' ? 'Select an IfcProduct occurrence ID. These property helpers operate on occurrences, including their inherited type property sets.' : `Look up a live ${expectedType} ID for this argument and retry.`)
-}
-
-/** Schema-declared literals; a fresh array prevents callers mutating shared metadata. */
-export function ifcEnumerationValues(typeName: string, schema = 'IFC4'): readonly string[] | undefined {
-  return editSchema(schema)?.enums[typeName.toUpperCase()]?.slice()
-}
-
-/**
- * The 0-based position of a named attribute in an entity of this IFC class, from
- * the schema (the class's own attributes, then its supertypes'); undefined when
- * the class has no such attribute or the schema does not know the class. A
- * static lookup: it reads no model.
- */
-export function ifcAttributeIndex(ifcClass: string, attribute: string, schema = 'IFC4'): number | undefined {
-  const table = editSchema(/^IFC4X3/i.test(schema) ? 'IFC4X3_ADD2' : schema)
-  for (let type = ifcClass.toUpperCase(), depth = 0; type && depth < 64; depth++) {
-    const entity = table?.entities[type]
-    if (entity === undefined) return undefined
-    const slot = entity[1][attribute]
-    if (slot !== undefined) return slot[0]
-    type = entity[0]
-  }
-  return undefined
 }
 
 function lookupAttributeDescriptor(table: EditSchemaTable, typeUpper: string, index: number): AttributeSlotDescriptor | undefined {
@@ -101,7 +67,7 @@ function lookupAttributeDescriptor(table: EditSchemaTable, typeUpper: string, in
 
 export function attributeDescriptor(context: EditValidationContext | undefined, id: number | bigint, index: number) {
   if (!context) return undefined
-  const table = editSchema(context.schema)
+  const { table } = context
   const type = context.entities.get(id)?.getTypeName().toUpperCase()
   if (!table || !type) return undefined
   return lookupAttributeDescriptor(table, type, index)
@@ -115,15 +81,15 @@ export function targetContext(context: EditValidationContext | undefined, id: nu
   } catch { return {} } // Enrichment must never hide the original invalid-ID error.
 }
 
-function domain(value: EditValue, schema: string, typeName?: string): void {
-  if (value.kind === 'typed') { domain(value.value, schema, value.name); return }
-  if (value.kind === 'list') { for (const child of value.values) domain(child, schema, typeName); return }
+function domain(value: EditValue, table: EditSchemaTable, typeName?: string): void {
+  if (value.kind === 'typed') { domain(value.value, table, value.name); return }
+  if (value.kind === 'list') { for (const child of value.values) domain(child, table, typeName); return }
   if ((value.kind === 'real32' || value.kind === 'real64') && (!Number.isFinite(value.value) || (value.kind === 'real32' && !Number.isFinite(Math.fround(value.value))))) {
     namedEditError('invalid_value', `Non-finite ${value.kind} value: ${value.value}.`, { expectedType: typeName, expectedKind: value.kind, receivedKind: value.kind }, 'Enter a finite number; NaN and Infinity are not allowed.')
   }
   if (!typeName || value.kind === 'omitted' || value.kind === 'derived') return
   if (value.kind === 'enumeration') {
-    const literals = editSchema(schema)?.enums[typeName.toUpperCase()]
+    const literals = table?.enums[typeName.toUpperCase()]
     if (literals && !literals.includes(value.value.toUpperCase())) {
       namedEditError('invalid_value', `${value.value} is not a member of ${typeName}.`, { expectedType: typeName, expectedKind: 'enumeration', receivedKind: value.kind }, `Choose one of: ${literals.join(', ')}.`)
     }
@@ -141,7 +107,7 @@ function domain(value: EditValue, schema: string, typeName?: string): void {
 /** Validate before joining values into an anonymous native request tuple. */
 export function validateEditInput(value: EditValue, context: EditValidationContext | undefined, details: IfcEditErrorDetails | (() => IfcEditErrorDetails), expected?: { kind: string; typeName: string }): Uint8Array {
   try {
-    domain(value, context?.schema ?? 'IFC4', expected?.typeName)
+    domain(value, context?.table, expected?.typeName)
     return encodeEditValue(value)
   } catch (error) {
     if (error instanceof IfcError && error.code === 'invalid_value' && expected) {
@@ -158,13 +124,13 @@ export function validateAttributeInput(value: EditValue, context: EditValidation
   // kinds look the entity up only to describe a failure, on the path below.
   const slotTyped = value.kind === 'list' || value.kind === 'enumeration' || value.kind === 'integer' || value.kind === 'real32' || value.kind === 'real64'
   if (!slotTyped) {
-    try { domain(value, context?.schema ?? 'IFC4'); return encodeEditValue(value) }
+    try { domain(value, context?.table); return encodeEditValue(value) }
     catch { /* Repeat with the slot descriptor to report the failure. */ }
   }
   let entityType: string | undefined
   let descriptor: AttributeSlotDescriptor | undefined
   if (context && typeof index === 'number') {
-    const table = editSchema(context.schema)
+    const { table } = context
     const entity = table ? context.entities.get(id) : undefined
     if (entity) {
       entityType = entity.getTypeName()

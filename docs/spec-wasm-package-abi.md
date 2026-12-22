@@ -1261,6 +1261,12 @@ differs from the last acknowledged save; `slopifc_wasm_prepare` and
 can never seal an unsaved stamp. Other projection reads accept header-only
 edits. IFC and JSON conversion include the committed header stamp.
 
+`slopifc_wasm_edit_schema(handle: u32, out: *Span) -> i32` returns the model's
+schema as JSON: `entities` (`NAME: [SUPERTYPE, {attribute: [index, category,
+type]}]`, own attributes only), `wrappers` (category of each defined type that a
+SELECT admits) and `enums` (literals). The span is empty for an unknown schema and
+is otherwise released with `slopifc_wasm_report_free`.
+
 `slopifc_wasm_edit_diff(handle: u32, baseline: u32, out: *Span) -> i32` returns
 the v1 wire for entity-only differences. A changed `FILE_NAME` uses v2, which
 adds a little-endian `u32` header-change flag after the baseline revision and

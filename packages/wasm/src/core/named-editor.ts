@@ -1,8 +1,7 @@
-import { requireEditTarget } from './edit-validation.js'
+import { requireEditTarget, type EditValidationContext } from './edit-validation.js'
 import { copyArray, copyBytes, copyEditValue, editEntityId, type EditValue } from '../abi/edit-values.js'
 import { IfcInvalidArgumentError, IfcError, editErrorContext, namedEditError } from '../errors.js'
-import { EDIT_SCHEMAS, type EditSchema, type IfcAttributeName, type IfcEntityName, type IfcSchemaRelease } from './edit-schema.js'
-import type { IfcEntityStore } from './entities.types.js'
+import type { EditSchema, IfcAttributeName, IfcEntityName, IfcSchemaRelease } from './edit-schema.js'
 import { createPropertyNameLookup } from './property-lookup.js'
 import type { IfcPropertyEditor, IfcPropertyEdit, IfcOwnerHistory } from './property-editor.js'
 
@@ -152,13 +151,11 @@ function scalarRecovery(wrapper: string | undefined, category: string | undefine
 }
 
 /** Only adapts names/values; the existing core transaction owns all publication and rollback. */
-export function createNamedEditor(editor: Pick<IfcPropertyEditor, 'commit' | 'getRevision'>, context: () => { entities: IfcEntityStore; schema: string }, commitProperties: (requests: readonly IfcPropertyEdit[], randomBytes: Uint8Array | undefined, options: IfcMutationOptions, routes: import('../abi/raw-api.types.js').RawEditPropertyRoute[]) => bigint): IfcNamedEditor {
+export function createNamedEditor(editor: Pick<IfcPropertyEditor, 'commit' | 'getRevision'>, context: () => EditValidationContext, commitProperties: (requests: readonly IfcPropertyEdit[], randomBytes: Uint8Array | undefined, options: IfcMutationOptions, routes: import('../abi/raw-api.types.js').RawEditPropertyRoute[]) => bigint): IfcNamedEditor {
   const metadata = () => {
-    const { entities, schema } = context()
-    const key = schema.toUpperCase().replace('IFC2X3TC1', 'IFC2X3').replace(/^IFC4ADD2(?:TC1)?$/, 'IFC4')
-    const table = EDIT_SCHEMAS[key]
+    const { entities, schema, table } = context()
     if (!table) throw new IfcInvalidArgumentError(`Unsupported edit schema ${schema}. Open an IFC2X3, IFC4 or IFC4X3_ADD2 model.`)
-    return { entities, table, schema: key }
+    return { entities, table, schema }
   }
   const setAttributes: IfcNamedEditor['setAttributes'] = (input, settings) => {
     const options = copyNamedAttributeOptions(settings)

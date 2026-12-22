@@ -1,7 +1,8 @@
 import { IfcReadViewError, acquireSelectedView, readViewError, type ViewSelection } from './read-view.js'
 import { withCleanup } from '../cleanup.js'
 import { dispatchTransform, transformMethods } from './transform.js'
-import { validateAttributeInput } from './edit-validation.js'
+import type { EditSchema } from './edit-schema.js'
+import { validateAttributeInput, type EditValidationContext } from './edit-validation.js'
 import { editIdentityCache, queueEditIdentityInvalidation } from './edit-identity-cache.js'
 import { editEntityId } from '../abi/edit-values.js'
 import { editProfilingEnabled, profileSync } from '../diagnostics/edit-profile.js'
@@ -300,6 +301,12 @@ export function createIfcModel(
     }
   }
   let entities: IfcEntityStore
+  let schemaTable: { value: EditSchema | undefined } | undefined
+  const editContext: EditValidationContext = {
+    get entities() { return entities },
+    schema: info.schema,
+    get table() { return (schemaTable ??= { value: requireRaw().editSchema(handle) }).value },
+  }
   const modelTransform: import('./transform.js').IfcTransformMethods = transformMethods(async call => dispatchTransform(model, call))
   const model = {
     ...modelTransform,
@@ -313,7 +320,7 @@ export function createIfcModel(
       typeIndex = base = undefined
       if (relocated) { valueOnlyEntries.clear(); wrapperGeneration++; observeMemory() }
       else refreshEditedInfo(operation)
-    }, () => ({ entities, schema: info.schema })),
+    }, () => editContext),
     getSchema() {
       assertReadable('model.getSchema()')
       return info.schema
@@ -989,7 +996,7 @@ export function createIfcModel(
           const staged = edits.map((edit, requestIndex) => {
             try {
               if (!Number.isInteger(edit.attribute) || edit.attribute < 0 || edit.attribute > 0xffffffff) throw new IfcInvalidArgumentError(typeof edit.attribute === 'string' ? 'Attribute is a name. Use setAttribute(id, name, value) instead of commit({attribute: name}).' : 'attribute must be u32. Use setAttribute(id, name, value) for named attributes.')
-              return { id: editEntityId(edit.expressID), attribute: edit.attribute, value: validateAttributeInput(edit.value, { entities, schema: info.schema }, edit.expressID, edit.attribute, requestIndex) }
+              return { id: editEntityId(edit.expressID), attribute: edit.attribute, value: validateAttributeInput(edit.value, editContext, edit.expressID, edit.attribute, requestIndex) }
             } catch (error) { return editErrorContext(error, { requestIndex }) }
           })
           activeRaw.editBegin(handle)

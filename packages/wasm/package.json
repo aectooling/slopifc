@@ -45,6 +45,10 @@
       "types": "./dist/plan/index.d.ts",
       "default": "./dist/plan/index.js"
     },
+    "./schema": {
+      "types": "./dist/schema/index.d.ts",
+      "default": "./dist/schema/index.js"
+    },
     "./three": {
       "types": "./dist/three/index.d.ts",
       "default": "./dist/three/index.js"

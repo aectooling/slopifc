@@ -1,4 +1,5 @@
-import { ifcEnumerationValues, type EditValue } from '@aectooling/slopifc-wasm'
+import type { EditValue } from '@aectooling/slopifc-wasm'
+import { ifcEnumerationValues } from '@aectooling/slopifc-wasm/schema'
 
 export function displayEditValue(value: EditValue): string {
   if (value.kind === 'typed') return displayEditValue(value.value)

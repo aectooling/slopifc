@@ -1,7 +1,6 @@
 import {byogEditor, type IfcByogEditor} from './byog-editor.js'
-import { requireEditTarget, requireEditableType, attributeDescriptor, targetContext, validateAttributeInput, validateEditInput, editSchema, isSchemaSubtype } from './edit-validation.js'
+import { requireEditTarget, requireEditableType, attributeDescriptor, targetContext, validateAttributeInput, validateEditInput, isSchemaSubtype, type EditValidationContext } from './edit-validation.js'
 import { checkExpectedRevision, copyMutationOptions, createNamedEditor, type IfcMutationOptions, type IfcNamedEditor } from './named-editor.js'
-import type { IfcEntityStore } from './entities.types.js'
 import { copyArray, copyBytes, copyEditValue, copyText, editEntityId, encodeEditValue, validateEditString, type EditValue } from '../abi/edit-values.js'
 import type { IfcAttributeEdit, IfcDeleteTarget } from '../snapshot/editing.types.js'
 import { builderAbortReason, type WasmRawApi } from '../abi/raw-api.js'
@@ -289,7 +288,7 @@ export function copyAddPropertySet(request: IfcAddPropertySet): IfcAddPropertySe
 }
 
 /** Stateless adapter: revision/history/ownership live in Zig. */
-export function createPropertyEditor(raw: () => WasmRawApi, handle: number, assertEditable: () => void, changed: (relocated?: boolean, operation?: 'propertyValues' | 'undo' | 'redo' | 'clearHistory') => void = () => {}, context?: () => { entities: IfcEntityStore; schema: string }): IfcPropertyEditor {
+export function createPropertyEditor(raw: () => WasmRawApi, handle: number, assertEditable: () => void, changed: (relocated?: boolean, operation?: 'propertyValues' | 'undo' | 'redo' | 'clearHistory') => void = () => {}, context?: () => EditValidationContext): IfcPropertyEditor {
   let publishing = false
   // Automatic delete-index preparation runs one chunk per timer tick. An
   // explicit build owns the core builder; automatic steps then do nothing.
@@ -358,7 +357,7 @@ export function createPropertyEditor(raw: () => WasmRawApi, handle: number, asse
       return
     }
     const active = raw()
-    const table = editSchema(info.schema)
+    const { table } = info
     for (let productIndex = 0; productIndex < ids.length; productIndex += 1) {
       const rawId = ids[productIndex]!
       try {
@@ -477,7 +476,7 @@ export function createPropertyEditor(raw: () => WasmRawApi, handle: number, asse
             ...targetContext(info, request.products[0]), requestIndex, productIndex: 0,
             propertyId: request.createName ? undefined : editEntityId(request.property), propertySetId: editEntityId(request.propertySet),
             propertyName: request.createName ?? singleValue?.getString('Name'), setName: propertySet?.getString('Name'),
-          }, expectedType ? { typeName: expectedType, kind: editSchema(info?.schema ?? 'IFC4')?.wrappers[expectedType.toUpperCase()] ?? expectedType } : undefined)
+          }, expectedType ? { typeName: expectedType, kind: info?.table?.wrappers[expectedType.toUpperCase()] ?? expectedType } : undefined)
           return list([products(request.products), ref(request.propertySet), request.createName === undefined ? ref(request.property) : { kind: 'string', value: request.createName }, request.value, { kind: 'integer', value: (request.scope === 'shared-definition' || request.scope === 'shared') ? 1n : 0n }, history(request.ownerHistory), request.valueType === undefined ? { kind: 'omitted' } : { kind: 'string', value: request.valueType }])
         } catch (error) {
           try { editErrorContext(error, { ...(error instanceof IfcError && error.entityId !== undefined ? {} : targetContext(context?.(), request.products[0])), requestIndex }) }
@@ -518,7 +517,7 @@ export function createPropertyEditor(raw: () => WasmRawApi, handle: number, asse
       return publish(copyMutationOptions(options), () => {
         const active = raw()
         const [removed, updated, retained, relationships] = active.editRemoveProducts(handle, targets, true)
-        const binding = context?.(), schema = editSchema(binding?.schema ?? '')
+        const binding = context?.(), schema = binding?.table
         const row = (id: bigint): IfcDeletePlanRow => {
           const entity = binding?.entities.get(id)
           const type = entity?.getTypeName() ?? 'IFC record'
@@ -812,7 +811,7 @@ export function createPropertyEditor(raw: () => WasmRawApi, handle: number, asse
         const binding = context?.()
         const entities = binding?.entities
         const entity = entities?.get(id)
-        if (binding && entity) requireEditableType(editSchema(binding.schema), entity.getTypeName(), id)
+        if (binding && entity) requireEditableType(binding.table, entity.getTypeName(), id)
         if (entity?.getTypeName().toUpperCase() !== 'IFCPROPERTYSET') throw new IfcInvalidArgumentError('Select an added occurrence property set.')
         const added = new Set(active.editDiff(handle, 'saved').records.filter(record => record.kind === 'added').map(record => record.expressID))
         const properties = entity.get(4)
@@ -846,7 +845,7 @@ export function createPropertyEditor(raw: () => WasmRawApi, handle: number, asse
           const info = context?.(), typeName = property.value.kind === 'typed' ? property.value.name : undefined
           try { validateEditString(property.name) }
           catch (error) { return editErrorContext(error, { ...targetContext(info, request.products[0]), requestIndex, propertyName: property.name, setName: request.name }) }
-          validateEditInput(property.value, info, { ...targetContext(info, request.products[0]), requestIndex, productIndex: 0, setName: request.name, propertyName: property.name }, typeName ? { typeName, kind: editSchema(info?.schema ?? 'IFC4')?.wrappers[typeName.toUpperCase()] ?? typeName } : undefined)
+          validateEditInput(property.value, info, { ...targetContext(info, request.products[0]), requestIndex, productIndex: 0, setName: request.name, propertyName: property.name }, typeName ? { typeName, kind: info?.table?.wrappers[typeName.toUpperCase()] ?? typeName } : undefined)
           return list([{ kind: 'string', value: property.name }, property.value])
         })), history(request.ownerHistory)]))
         return publish(request, () => {

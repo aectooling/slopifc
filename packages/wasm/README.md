@@ -1533,4 +1533,7 @@ outside these inexpensive scalar guards. Integers still require bigint payloads.
 `ifcEnumerationValues(typeName, schema?)` returns an owned readonly array of known
 EXPRESS enum literals (or undefined for an unknown type). The default schema is
 IFC4. Use it to populate a client-side enum picker; the SDK also enforces the
-opened file's membership at mutation time.
+opened file's membership at mutation time. `ifcAttributeIndex(ifcClass, attribute,
+schema?)` returns an attribute's zero-based position. Import both from
+`@aectooling/slopifc-wasm/schema`: they need no model or WASM module, but they
+carry about 450 KB of schema tables, which the main entry does not.

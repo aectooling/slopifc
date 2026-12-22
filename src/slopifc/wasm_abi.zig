@@ -79,6 +79,7 @@ comptime {
     _ = @import("wasm/prepare_exports.zig");
     _ = @import("wasm/metadata_projection.zig");
     _ = @import("wasm/entity_exports.zig");
+    _ = @import("wasm/schema_exports.zig");
     _ = @import("wasm/batch_exports.zig");
     _ = @import("wasm/live_exports.zig");
     _ = @import("wasm/refresh_exports.zig");

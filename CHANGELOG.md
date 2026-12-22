@@ -8,6 +8,8 @@
   CDN recipes.
 - WebAssembly, breaking: a call refuses an option key it does not know, so a misspelt `expressIDs` no longer selects
   the whole model. Clash sets now spell it `expressIDs` too (was `expressIds`).
+- WebAssembly, breaking: `ifcAttributeIndex` and `ifcEnumerationValues` moved to `@aectooling/slopifc-wasm/schema`.
+  Editing reads the schema from the WASM module, so the package's main entry and its worker are each 450 KB smaller.
 
 ## 0.2.3
 

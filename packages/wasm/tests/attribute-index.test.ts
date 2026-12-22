@@ -1,7 +1,10 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 
-import { createSlopIfc, ifcAttributeIndex } from '../src/index.js'
+import { createSlopIfc } from '../src/index.js'
+import { EDIT_SCHEMAS } from '../src/core/schema-tables.js'
+import { modelReadViewAccess } from '../src/core/model.js'
+import { ifcAttributeIndex } from '../src/schema/index.js'
 import { inspectEditing } from '../src/snapshot/edit-inspection.js'
 
 describe('ifcAttributeIndex', () => {
@@ -47,6 +50,23 @@ END-ISO`)))
     expect(tag(21)).toMatchObject({ attribute: 8, value: 'P-7' })
     expect(tag(22)).toMatchObject({ attribute: 7, value: 'W-1' })
     expect(tag(17)).toBeUndefined()
+  } finally {
+    model.close()
+  }
+})
+
+it.each(Object.keys(EDIT_SCHEMAS))('the WASM module and the ./schema entry agree on %s', async (schema) => {
+  const runtime = await createSlopIfc({ wasmBinary })
+  const model = await runtime.createModel({ schema: schema as 'IFC4' })
+  try {
+    const { raw, handle } = modelReadViewAccess(model)
+    const { entities, enums, wrappers } = raw.editSchema(handle)!
+    const generated = EDIT_SCHEMAS[schema]!
+    expect(entities).toEqual(generated.entities)
+    expect(enums).toEqual(generated.enums)
+    // The module lists the defined types a SELECT admits, so all of IfcValue.
+    expect(generated.wrappers).toMatchObject(wrappers)
+    expect(wrappers).toMatchObject({ IFCLABEL: 'string', IFCBOOLEAN: 'boolean', IFCLOGICAL: 'logical', IFCREAL: 'real', IFCINTEGER: 'integer' })
   } finally {
     model.close()
   }

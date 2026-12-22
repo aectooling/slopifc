@@ -52,6 +52,7 @@ function viewNonce(): bigint {
 }
 import { editEntityId, encodeEditAttributes, encodeEditValue, validateEditString, type EditValue } from './edit-values.js'
 export { encodeEditAttributes, encodeEditValue, type EditValue } from './edit-values.js'
+import type { EditSchema } from '../core/edit-schema.js'
 import type {
   RawColumnDescriptor,
   RawEditSummary,
@@ -2252,6 +2253,16 @@ export function createWasmRawApi(
       const handle = dataView().getUint32(scratchPtr, true)
       if (handle === 0) throw new IfcAbiError('WASM model creation succeeded with a null handle')
       return { handle, info: api.modelInfo(handle) }
+    },
+    /** The model's schema table; undefined when the file declares an unknown schema. */
+    editSchema(handle: number): EditSchema | undefined {
+      check(requiredExport('slopifc_wasm_edit_schema')(handle, scratchPtr))
+      const view = dataView(), ptr = view.getUint32(scratchPtr, true), len = view.getUint32(scratchPtr + 4, true)
+      if (len === 0) return undefined
+      let table!: EditSchema
+      withCleanup(() => { table = JSON.parse(utf8Decoder.decode(bytes(ptr, len, 'schema'))) as EditSchema },
+        () => check(requiredExport('slopifc_wasm_report_free')(ptr, len)))
+      return table
     },
     allocSource(byteLength: number) {
       if (byteLength === 0) {

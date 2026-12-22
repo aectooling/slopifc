@@ -161,7 +161,6 @@ export type { IfcEditContext, IfcPropertyScopePreview } from './snapshot/edit-co
 export { ifcClassName, ifcScalarKind } from './snapshot/schema-presentation.js'
 export type { IfcAttributeName, IfcEntityName, IfcSchemaRelease, IfcEditTarget, IfcNamedAttributeEdit, IfcNamedEditor, IfcNamedEditOptions, IfcNamedPropertyOptions, IfcNamedEditResult, IfcPropertyInput, IfcMutationOptions } from './core/named-editor.js'
 
-export { ifcAttributeIndex, ifcEnumerationValues } from './core/edit-validation.js'
 // M6 A1a read views over internal revision pins (experimental transport for M6 clients).
 export { IfcReadViewError, READ_VIEW_MAX_PAGE_BYTES, READ_VIEW_MIN_PAGE_BYTES, decodeReadViewPage } from './core/read-view.js'
 export type { IfcAcquireReadViewOptions, IfcViewAlias, IfcViewSelector, IfcRetainPointOptions, IfcRetainedPoint, IfcPointList } from './core/read-view.js'
