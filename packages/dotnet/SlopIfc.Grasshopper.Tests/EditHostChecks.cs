@@ -148,6 +148,14 @@ internal static partial class HostChecks
             WaitFor(core, () => Idle(document), document, "shared: reload the same bytes");
             Check(ReferenceEquals(model, Model(first)) && Out<ElementGoo>(select, 0).All(e => ReferenceEquals(e.Value.Session, model)), "shared: a Reload of the same bytes keeps the model");
 
+            var write = (WriteIfcComponent)Add(document, new WriteIfcComponent());
+            var copy = Path.Combine(folder, "shared-copy.ifc");
+            Wire(first, 0, write, 0);
+            SetText(write, 1, copy);
+            var record = Press(write, core, document, "shared: write");
+            Check(record.Written && File.ReadAllBytes(copy).AsSpan().SequenceEqual(File.ReadAllBytes(source)), "shared: a model without edits writes its file's bytes: " + record.Summary);
+            document.RemoveObject(write, false);
+
             var text = File.ReadAllText(source);
             File.Move(source, source + ".old");
             File.WriteAllText(source, text.Replace("60min", "61min"));
@@ -308,6 +316,10 @@ internal static partial class HostChecks
                 "chain: the second Apply replays the first and applies Delete Elements and Remove Property Set: " + second.Message);
             Check(edited.Read((reader, _) => reader.FindByGuid(Slab) is null && reader.FindByGuid(UpperWall) is not null, CancellationToken.None),
                 "chain: the slab is deleted");
+            var step = Model(first);
+            Check(step.EditCount == 3 && step.Read((reader, _) => reader.FindByGuid(Slab) is not null, CancellationToken.None) &&
+                step.ResolveValues([step.Read((reader, _) => reader.FindByGuid(UpperWall)!.Value.ExpressId, CancellationToken.None)], FireRating)[0].Value is GH_String { Value: "45min" },
+                "chain: the first Apply's model is unchanged by the second");
 
             var refused = Press((WriteIfcComponent)guarded, core, document, "chain: guarded write");
             Check(!refused.Written && refused.Message == WriteGuard.NotWrittenSource, "chain: Write IFC refuses to overwrite the source: " + refused.Message);
