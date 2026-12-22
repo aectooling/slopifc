@@ -121,7 +121,7 @@ public sealed partial class ModelSession
                         .Where(o => o.Layer == last && o.Outcome == IfcEditOutcomeKind.Refused).Select(o => o.Index).ToHashSet();
                     var kept = refusedIndices.Count == 0 ? layers
                         : layers.SetItem(last, new IfcEditList(layers[last].Edits.Where((_, i) => !refusedIndices.Contains(i))));
-                    var session = new ModelSession(source, overlay, Path, sourceStamp, cancellation, report, chain: new(kept, chainSeed))
+                    var session = new ModelSession(source, overlay, Path, sourceStamp, cancellation, report, new(kept, chainSeed))
                         { sourceDigest = digest };
                     released = true; // The new session owns the retained source reference.
                     return new(session, overlay.Report, ignored);
@@ -148,8 +148,7 @@ public sealed partial class ModelSession
     // Layers lower one at a time (section 3.3), so the native planner gives an untyped cell the
     // wrapper the state before its layer holds. Template inference reads that same state, the replay
     // origin: the base for an opened model, this model for an Apply result (exactly the replay of
-    // its chain). An overlay attached with WithEdits or WithLiveEdits is not the origin: Apply
-    // replays from the frozen base.
+    // its chain).
     private IfcEditList ResolveTemplateWrappers(IfcEditList layer, byte[] digest, CancellationToken token)
     {
         var edits = layer.Edits.ToArray();

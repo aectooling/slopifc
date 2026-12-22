@@ -12,11 +12,10 @@ public enum ModelOpenMode { Full = 0, DataOnly = 1 }
 /// <summary>The producing component owns a session. Goo duplicates share its identity.
 /// Invalidation is immediate; disposal waits off the UI thread for active native work.</summary>
 /// <remarks>Locking: every read holds a lease (<see cref="EnterLease"/>) that disposal drains before
-/// it releases native state. <c>gate</c> serializes the session's managed caches (spatial index,
-/// captured elements, selections) and every read of a live edit session. Reads of an immutable
-/// session that touch only self-synchronized state (the property cache, the snapshot cache and the
-/// native readers, which any number of threads may use) take only the lease, so a cache hit never waits
-/// behind geometry preparation or a long semantic query on the same session.</remarks>
+/// it releases native state. A session never changes, so reads that touch only self-synchronized state
+/// (the property cache, the snapshot cache and the native readers, which any number of threads may use)
+/// take only the lease. <c>gate</c> serializes the session's managed caches (spatial index, captured
+/// elements, selections).</remarks>
 public sealed partial class ModelSession : IDisposable
 {
     private readonly object gate = new();
@@ -25,15 +24,12 @@ public sealed partial class ModelSession : IDisposable
     private readonly ModelSource source;
     private readonly ModelReader reader;
     private readonly IfcEditedModel? edited;
-    private readonly IfcEditModel? live;
-    private readonly GeometrySnapshotCache? liveSnapshots;
-    private readonly SlopIfc.Rhino.BrepConversionCache? liveBreps;
-    private ulong observedRevision;
+    private readonly GeometrySnapshotCache? editedSnapshots;
+    private readonly SlopIfc.Rhino.BrepConversionCache? editedBreps;
     private readonly CancellationTokenSource lifetime = new();
     private int closed;
-    internal SlopIfc.Rhino.BrepConversionCache BrepCache => liveBreps ?? source.Breps;
-    private GeometrySnapshotCache Snapshots => liveSnapshots ?? source.Snapshots;
-    internal IfcGeometryRevision GeometryRevision => live?.GeometryRevision ?? EditedGeometry?.GeometryRevision ?? source.Geometry.GeometryRevision;
+    internal SlopIfc.Rhino.BrepConversionCache BrepCache => editedBreps ?? source.Breps;
+    private GeometrySnapshotCache Snapshots => editedSnapshots ?? source.Snapshots;
     /// <summary>An applied model whose publication changed geometry: it renders its own projection,
     /// with its own snapshot and Brep caches, instead of the opened model's.</summary>
     private IfcEditedModel? EditedGeometry => edited is { Report.GeometryChanged: true } ? edited : null;
@@ -43,7 +39,7 @@ public sealed partial class ModelSession : IDisposable
     /// <summary>Throws the Data only message for a model without geometry.</summary>
     internal void RequireGeometry()
     {
-        if (DataOnly && live is null) throw new InvalidOperationException(DataOnlyMessage);
+        if (DataOnly) throw new InvalidOperationException(DataOnlyMessage);
     }
     /// <summary>The byte length of the file Open IFC read.</summary>
     internal long SourceLength => sourceStamp.Length;
@@ -70,24 +66,20 @@ public sealed partial class ModelSession : IDisposable
     }
 
     private ModelSession(ModelSource source, IfcEditedModel? edited, string path, SourceStamp stamp,
-        CancellationToken token, Action<string>? report, IfcEditModel? live = null, EditChain? chain = null)
+        CancellationToken token, Action<string>? report, EditChain? chain = null)
     {
         this.source = source;
         this.edited = edited;
-        this.live = live;
         Chain = chain;
-        IIfcReader? overlay = live ?? (IIfcReader?)edited;
-        reader = overlay is null ? source.Reader : new(overlay, source.Eager);
-        // A live model keeps its own rows. A published Apply result reads unaffected products
-        // through to the opened model's rows; affected ones get their own (section 3.8).
-        properties = live is not null ? new(reader, EditedCacheBytes)
-            : edited is { Report.Revision: > 0 } ? new(reader, EditedCacheBytes - PropertyCache.ProductLookupBytes, source.Properties, AffectedForCache(edited.Report))
+        reader = edited is null ? source.Reader : new(edited, source.Eager);
+        // A published Apply result reads unaffected products through to the opened model's rows;
+        // affected ones get their own (section 3.8).
+        properties = edited is { Report.Revision: > 0 } ? new(reader, EditedCacheBytes - PropertyCache.ProductLookupBytes, source.Properties, AffectedForCache(edited.Report))
             : source.Properties;
-        if (live is not null) observedRevision = live.GetRevision();
-        if (live is not null || EditedGeometry is not null)
+        if (EditedGeometry is not null)
         {
-            liveSnapshots = new();
-            liveBreps = new();
+            editedSnapshots = new();
+            editedBreps = new();
         }
         Path = path;
         sourceStamp = stamp;
@@ -205,45 +197,6 @@ public sealed partial class ModelSession : IDisposable
         catch { opened?.Release(); throw; }
     }
 
-    /// <summary>Creates a session over an applied overlay of this file. On success the returned
-    /// session owns the overlay. The caller retains ownership if session creation fails.</summary>
-    public ModelSession WithEdits(IfcEditedModel overlay, CancellationToken token = default, Action<string>? report = null)
-    {
-        ArgumentNullException.ThrowIfNull(overlay);
-        return WithOverlay(overlay, overlay.GetSourceDigest(), token, report);
-    }
-
-    /// <summary>Creates a session that reads a live edit model. The session owns it on success.</summary>
-    public ModelSession WithLiveEdits(IfcEditModel overlay, CancellationToken token = default, Action<string>? report = null)
-    {
-        ArgumentNullException.ThrowIfNull(overlay);
-        return WithOverlay(overlay, overlay.GetSourceDigest(), token, report);
-    }
-
-    private ModelSession WithOverlay(IIfcReader overlay, byte[] overlayDigest, CancellationToken token, Action<string>? report)
-    {
-        var digest = GetSourceDigest(token);
-        if (!Convert.ToHexString(overlayDigest).Equals(digest, StringComparison.OrdinalIgnoreCase))
-            throw new ArgumentException("The edited model must come from this IFC source.", nameof(overlay));
-        CancellationTokenSource linked;
-        lock (gate)
-        {
-            ObjectDisposedException.ThrowIf(!IsAlive, this);
-            linked = CancellationTokenSource.CreateLinkedTokenSource(token, lifetime.Token);
-            source.Retain();
-        }
-        // The source lease protects construction while the parent can continue serving reads.
-        using (linked)
-        {
-            try
-            {
-                linked.Token.ThrowIfCancellationRequested();
-                return new ModelSession(source, overlay as IfcEditedModel, Path, sourceStamp, linked.Token, report, overlay as IfcEditModel) { sourceDigest = digest };
-            }
-            catch { source.Release(); throw; }
-        }
-    }
-
     /// <summary>The SHA-256 of the bytes Open IFC holds, computed from them at open. It is never
     /// read from disk again, so a source changed on disk never changes it (E5 review round 3).</summary>
     internal string GetSourceDigest(CancellationToken token, Action<string>? report = null) =>
@@ -339,7 +292,7 @@ public sealed partial class ModelSession : IDisposable
         typeNames.TryGetValue(metadata.TypeIds[index], out var name) ? name : metadata.GetTypeName(index);
 
     internal string TypeName(IfcEntityRef entity) =>
-        (edited is not null || live is not null) && typeNames.TryGetValue(entity.TypeId, out var name) ? name : entity.TypeName;
+        edited is not null && typeNames.TryGetValue(entity.TypeId, out var name) ? name : entity.TypeName;
 
     internal Dictionary<ulong, string> GeometryTypeNames(GeometrySnapshot snapshot, CancellationToken token) =>
         Read((native, cancellation) =>
@@ -396,11 +349,6 @@ public sealed partial class ModelSession : IDisposable
             ObjectDisposedException.ThrowIf(!IsAlive, this);
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, lifetime.Token);
             linked.Token.ThrowIfCancellationRequested();
-            if (live?.GetRevision() is { } revision && revision != observedRevision)
-            {
-                ClearDataCaches();
-                observedRevision = revision;
-            }
             var result = operation(reader, linked.Token);
             linked.Token.ThrowIfCancellationRequested();
             return result;
@@ -408,11 +356,9 @@ public sealed partial class ModelSession : IDisposable
     }
 
     /// <summary>A read that touches only self-synchronized state: the property cache and the native
-    /// readers. An immutable session runs it under the lease alone, concurrently with other reads; a
-    /// live session serializes it with <see cref="Read{T}"/> so its revision check still runs first.</summary>
+    /// readers. It runs under the lease alone, concurrently with other reads.</summary>
     internal T ReadShared<T>(Func<ModelReader, CancellationToken, T> operation, CancellationToken token)
     {
-        if (live is not null) return Read(operation, token);
         using var lease = EnterLease();
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, lifetime.Token);
         linked.Token.ThrowIfCancellationRequested();
@@ -422,25 +368,25 @@ public sealed partial class ModelSession : IDisposable
     }
 
     // Frozen overlays that left geometry alone share the base geometry; one that changed geometry
-    // renders its own projection. Live sessions prepare their own revision. Any number of threads may
-    // use an eager reader, and the snapshot cache serializes its own preparation, so geometry of an
-    // immutable session holds only the lease: data reads and cache hits do not wait behind it.
+    // renders its own projection. Any number of threads may use an eager reader, and the snapshot
+    // cache serializes its own preparation, so data reads and cache hits do not wait behind geometry.
     internal T ReadGeometry<T>(Func<IIfcReader, CancellationToken, T> operation, CancellationToken token)
     {
-        if (live is not null) return Read((_, cancellation) => operation(live, cancellation), token);
         RequireGeometry();
         if (EditedGeometry is { } overlay) return ReadShared((_, cancellation) => operation(overlay, cancellation), token);
         return ReadShared((_, cancellation) => operation(source.Geometry, cancellation), token);
     }
 
     /// <summary>Runs <paramref name="read"/> on the eager reader that analytics and georeferencing use:
-    /// the live session's projection of its committed revision, an applied model's own projection when
-    /// it changed geometry, else the opened model. Call it inside a session read.</summary>
-    private T WithGeometryModel<T>(Func<IfcModel, T> read, CancellationToken token)
+    /// an applied model's own projection when it changed geometry, else the opened model. Use it inside
+    /// a session read.</summary>
+    private IfcModel GeometryModel
     {
-        if (live is not null) return live.WithProjection(read, token);
-        RequireGeometry();
-        return read(EditedGeometry?.GeometryModel ?? source.Geometry);
+        get
+        {
+            RequireGeometry();
+            return EditedGeometry?.GeometryModel ?? source.Geometry;
+        }
     }
 
     public void Dispose()
@@ -458,8 +404,7 @@ public sealed partial class ModelSession : IDisposable
             {
                 Snapshots.Remove(this);
                 ClearDataCaches();
-                liveBreps?.Dispose();
-                live?.Dispose();
+                editedBreps?.Dispose();
                 edited?.Dispose();
                 source.Release();
             }

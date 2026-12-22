@@ -41,69 +41,33 @@ internal sealed class GeometrySnapshotCache
         try
         {
             cancellation.ThrowIfCancellationRequested();
-            var revision = reader.GeometryRevision;
-            LinkedListNode<(string Key, GeometrySnapshot Snapshot, long Bytes)>? previous = null;
             lock (snapshotGate)
             {
                 CheckTracked(owner, key, cancellation);
                 for (var node = snapshots.First; node is not null; node = node.Next)
                 {
                     if (node.Value.Key != key) continue;
-                    var cached = node.Value.Snapshot;
-                    if (cached.OwnerGeneration != revision.OwnerGeneration) continue;
-                    if (cached.RenderedRevision == revision.Revision)
-                    {
-                        snapshots.Remove(node);
-                        snapshots.AddFirst(node);
-                        return cached;
-                    }
-                    previous = node;
-                    break;
+                    snapshots.Remove(node);
+                    snapshots.AddFirst(node);
+                    return node.Value.Snapshot;
                 }
             }
 
             long bytes = 0;
-            GeometrySnapshot snapshot;
-            try
+            using var prepared = reader.PrepareGeometry(options, cancellation);
+            cancellation.ThrowIfCancellationRequested();
+            var snapshot = prepared.CopySnapshot(size =>
             {
-                using var prepared = reader.PrepareGeometry(options, cancellation);
-                cancellation.ThrowIfCancellationRequested();
-                snapshot = prepared.CopySnapshot(size =>
-                {
-                    bytes = size + 2L * key.Length;
-                    lock (snapshotGate)
-                    {
-                        // The previous render remains owned until this copy succeeds.
-                        while (snapshotBytes + bytes > SnapshotByteCapacity)
-                        {
-                            var last = snapshots.Last;
-                            if (last == previous) last = last?.Previous;
-                            if (last is null) break;
-                            EvictSnapshot(last);
-                        }
-                    }
-                });
-            }
-            catch (IfcEditException error) when (error.Code == IfcEditErrorCode.UnsupportedOperation && previous is not null)
-            {
-                cancellation.ThrowIfCancellationRequested();
-                var current = reader.GeometryRevision;
+                bytes = size + 2L * key.Length;
                 lock (snapshotGate)
-                {
-                    CheckTracked(owner, key, cancellation);
-                    if (previous.List != snapshots) throw;
-                    snapshots.Remove(previous);
-                    snapshots.AddFirst(previous);
-                    return previous.Value.Snapshot with { ContentRevision = current.Revision, IsStale = true };
-                }
-            }
+                    while (snapshotBytes + bytes > SnapshotByteCapacity && snapshots.Last is { } last) EvictSnapshot(last);
+            });
 
             cancellation.ThrowIfCancellationRequested();
             lock (snapshotGate)
             {
                 if (session.IsAlive && snapshotConsumers.GetValueOrDefault(owner) == key)
                 {
-                    if (previous?.List == snapshots) EvictSnapshot(previous);
                     while (snapshots.Count >= SnapshotCapacity) EvictSnapshot(snapshots.Last!);
                     snapshots.AddFirst((key, snapshot, bytes));
                     snapshotBytes += bytes;

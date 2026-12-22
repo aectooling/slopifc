@@ -45,8 +45,7 @@ public sealed partial class ModelSession
         if (source.DataOnly) georeferencingSummary = "Not read in Data only mode";
         else
         {
-            // An applied model that changed geometry reads its own projection; a live session's
-            // details describe the opened file.
+            // An applied model that changed geometry reads its own projection.
             var geo = EditedGeometry is { } overlay ? overlay.GetGeoreferencing() : source.Geometry.GetGeoreferencing();
             // Retain operation status rather than claiming that a map transform was applied.
             var operations = geo.GetProperty("operations").EnumerateArray().Select(operation =>

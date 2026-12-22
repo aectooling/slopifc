@@ -295,10 +295,9 @@ public sealed partial class ModelSession
     public ResolvedValue[][] ResolveKeys(ulong[] ids, string[] keys, bool includeType = true, CancellationToken token = default,
         Action<string>? report = null, IReadOnlyDictionary<ulong, ElementSemantics>? semanticData = null)
     {
-        // A qualified key or Material always reads semantics. Read them first under the lease alone
-        // on immutable sessions, so a long semantic query never holds the session's cache lock
-        // while live edit sessions keep a single-revision Read.
-        if (live is null && semanticData is null && keys.Any(key => key.Trim() is var k && (k.Contains('.') || k.Equals("Material", StringComparison.OrdinalIgnoreCase))))
+        // A qualified key or Material always reads semantics. Read them first under the lease alone, so a
+        // long semantic query never holds the session's cache lock.
+        if (semanticData is null && keys.Any(key => key.Trim() is var k && (k.Contains('.') || k.Equals("Material", StringComparison.OrdinalIgnoreCase))))
             semanticData = ReadShared((_, cancellation) => properties.Query(ids, includeType, cancellation, report), token);
         return ResolveKeysLocked(ids, keys, includeType, token, report, semanticData);
     }

@@ -199,35 +199,6 @@ public sealed partial class ModelSession
         }, token);
     }
 
-    internal (ElementGoo[] Elements, BakeMetadata[] Metadata) CaptureStaleGeometry(ulong[] ids, CancellationToken token) =>
-        Read((native, cancellation) =>
-        {
-            var elements = new ElementGoo[ids.Length];
-            var metadata = new BakeMetadata[ids.Length];
-            var visible = new List<int>();
-            for (var i = 0; i < ids.Length; i++)
-            {
-                cancellation.ThrowIfCancellationRequested();
-                if (native.Find(ids[i]) is { } entity)
-                {
-                    elements[i] = Capture(entity);
-                    visible.Add(i);
-                }
-                else
-                {
-                    // The retained snapshot was prepared from opening content.
-                    // A deleted element still needs an aligned label for its meshes.
-                    elements[i] = Capture(EntityInputs.Resolve(source.Reader, ids[i]));
-                    var reference = elements[i].Value;
-                    metadata[i] = new(reference, reference.GlobalId ?? "", "", null, reference.Name, "", [],
-                        new Dictionary<string, string>());
-                }
-            }
-            var current = BakeAttributes.Capture(visible.Select(i => elements[i].Value).ToArray(), cancellation);
-            for (var i = 0; i < visible.Count; i++) metadata[visible[i]] = current[i];
-            return (elements, metadata);
-        }, token);
-
     internal IReadOnlyDictionary<string, int> AttributeCoverage(ulong[] ids, CancellationToken token) => Read((native, cancellation) =>
     {
         var counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);

@@ -116,7 +116,6 @@ public sealed partial class ModelSession
     /// model writes its base's unedited overlay, the same bytes.</summary>
     internal IfcExportOutcome Export(string path, IfcExportOptions options, CancellationToken token)
     {
-        if (live is not null) throw new NotSupportedException("Write IFC writes opened files and Apply results, not live edit sessions.");
         if (edited is not null) return edited.Export(path, options, token);
         if (source.DataReader is { } data) return data.Export(path, options, token);
         using var attached = source.Geometry.BeginEditing(cancellationToken: token);

@@ -158,7 +158,7 @@ public sealed class GeometryComponent : AsyncComponent<GroupedGeometryResult>, I
         snapshotSession = session;
         var consumer = InstanceGuid;
         session.TrackSnapshot(consumer, geometryKey);
-        Compute((session, session.GeometryRevision, geometryKey, scale, mode, tolerance, budgetSeconds, conversionRevision), (token, report) =>
+        Compute((session, geometryKey, scale, mode, tolerance, budgetSeconds, conversionRevision), (token, report) =>
         {
             report("Preparing geometry");
             GeometrySnapshot snapshot;
@@ -221,12 +221,8 @@ public sealed class GeometryComponent : AsyncComponent<GroupedGeometryResult>, I
                 report("Reading elements");
                 // Model-only captures only products which actually produced meshes.
                 var elementIds = ids ?? result.Entities.Where(e => e.Meshes.Count > 0).Select(e => e.ExpressId).Order().ToArray();
-                var (elements, metadata) = snapshot.IsStale ? session.CaptureStaleGeometry(elementIds, token) : CurrentElements();
-                (ElementGoo[], BakeMetadata[]) CurrentElements()
-                {
-                    var current = session.Elements(elementIds, token);
-                    return (current, BakeAttributes.Capture(current.Select(e => e.Value).ToArray(), token));
-                }
+                var elements = session.Elements(elementIds, token);
+                var metadata = BakeAttributes.Capture(elements.Select(e => e.Value).ToArray(), token);
                 for (var i = 0; i < elements.Length; i++)
                 {
                     token.ThrowIfCancellationRequested();
@@ -270,9 +266,6 @@ public sealed class GeometryComponent : AsyncComponent<GroupedGeometryResult>, I
                 AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, $"Brep budget exhausted: {budgetRemaining} mesh instance(s) remain. Right-click Continue Brep conversion to resume using cached results.");
             if (result.FallbackCount > budgetRemaining)
                 AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, $"{result.FallbackCount - budgetRemaining} mesh instance(s) could not be converted to Breps. Meshes are retained; see Summary.");
-            if (result.Geometry.IsStale)
-                AddRuntimeMessage(GH_RuntimeMessageLevel.Remark,
-                    $"Showing geometry from revision {result.Geometry.RenderedRevision}. Current revision is {result.Geometry.ContentRevision}.");
             Publish(data, result, input);
         });
     }

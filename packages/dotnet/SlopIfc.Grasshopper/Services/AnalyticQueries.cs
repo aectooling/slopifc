@@ -72,7 +72,7 @@ public sealed partial class ModelSession
                     AnalyticKind.Prism => AnalyticKinds.Prism, AnalyticKind.Placement => AnalyticKinds.Placement,
                     AnalyticKind.Box => AnalyticKinds.Box, AnalyticKind.Grid => AnalyticKinds.GridAxis, _ => AnalyticKinds.All,
                 };
-                using var document = WithGeometryModel(model => model.QueryAnalyticDocument(batch, mask, cancellation), cancellation);
+                using var document = GeometryModel.QueryAnalyticDocument(batch, mask, cancellation);
                 if (document.RootElement.GetProperty("format_version").GetInt32() != 1) throw new IfcException("Unsupported analytic query format.");
                 return document.RootElement.GetProperty("products").EnumerateArray().Select(p =>
                 {

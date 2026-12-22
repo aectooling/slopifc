@@ -66,7 +66,6 @@ public sealed partial class ModelSession
     /// model never changes.</summary>
     internal (byte[] Bytes, T Result) Author<T>(Func<IfcEditModel, CancellationToken, T> work, CancellationToken token, Action<string>? report = null)
     {
-        if (live is not null) throw new NotSupportedException("Authoring takes opened, created or applied models, not live edit sessions.");
         return WithContent((overlay, cancellation) =>
         {
             report?.Invoke("Copying model");
@@ -131,7 +130,6 @@ public sealed partial class ModelSession
     /// bytes it would write, so validation covers opened, created and edited models alike.</summary>
     internal JsonElement ValidateContent(uint maxDiagnostics, CancellationToken token)
     {
-        if (live is not null) return Read((_, cancellation) => live.Validate(maxDiagnostics, cancellationToken: cancellation), token);
         return WithContent((overlay, cancellation) =>
             overlay is null ? source.Geometry.Validate(maxDiagnostics, cancellationToken: cancellation)
             : !overlay.GetState().Dirty ? overlay.Validate(maxDiagnostics, cancellationToken: cancellation)
