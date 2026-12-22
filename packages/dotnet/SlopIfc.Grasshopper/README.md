@@ -610,14 +610,13 @@ Message bars show progress while busy and result counts when complete. Right-cli
 inputs retries. Native parsing cannot stop mid-call. Geometry cancellation is
 cooperative between products. Superseded work cannot publish stale results.
 
-Semantic rows are read as native binary batches and kept within a **192 MiB
-estimated retained-memory budget** (rows, Goo, strings, keys and bookkeeping),
-with LRU eviction and no element-count cap; Attributes and Type/Storey/TypeName
-bypass semantic extraction. A session keeps up to two prepared geometry
+The first property key of a model reads all its properties, quantities and
+materials into one table, which stays with the session. Every later key, on any
+selection, reads that table. An edited model reads its own. Attributes and
+Type/Storey/TypeName do not need it. A session keeps up to two prepared geometry
 snapshots for active Geometry components within a 128 MiB target, LRU evicted;
 a larger snapshot stays alone until another is prepared or its last consumer
-leaves. Select fewer elements before querying large property sets. See
-[WP1 measurements](https://github.com/aectooling/slopifc/blob/main/docs/benchmarks/grasshopper-wp1/README.md).
+leaves.
 
 Geometry uses best-effort preparation: valid siblings remain available when
 some products/items cannot be converted. **Summary** reports omitted, partial and

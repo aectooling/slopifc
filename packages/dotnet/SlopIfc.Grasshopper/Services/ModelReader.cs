@@ -35,6 +35,35 @@ public sealed class ModelReader
         reader is IfcModel eager ? eager.DescribeIdentity(entity.ExpressId) :
         (entity.TypeId, entity.AttributeCount, null, entity.GlobalId);
 
-    internal IfcSemanticBatch QuerySemanticBatch(ReadOnlySpan<ulong> ids, bool includeType, CancellationToken token) =>
-        reader.QuerySemanticBatch(ids, includeType, token);
+    internal IfcPropertyTable ReadProperties(CancellationToken token) => reader.ReadProperties(cancellationToken: token);
+
+    /// <summary>Every pair that the relationships of <paramref name="type"/> connect, read in one call.</summary>
+    internal IEnumerable<(ulong Relationship, ulong Subject, ulong Target)> Relations(string type, string subjects, string target, CancellationToken token)
+    {
+        var relationships = reader.QueryType(type).Select(relationship => relationship.ExpressId).ToArray();
+        if (relationships.Length == 0) return [];
+        var table = reader.ReadColumns(relationships, [subjects, target], token);
+        var result = new List<(ulong, ulong, ulong)>();
+        for (var i = 0; i < relationships.Length; i++)
+        {
+            token.ThrowIfCancellationRequested();
+            var related = table.Column(1)[i];
+            if (related.Kind != IfcTableValueKind.Reference) continue;
+            foreach (ref readonly var subject in table.Items(table.Column(0)[i]))
+                if (subject.Kind == IfcTableValueKind.Reference) result.Add((relationships[i], subject.ReferenceId, related.ReferenceId));
+        }
+        return result;
+    }
+
+    /// <summary>What the lists in these attributes of each entity refer to.</summary>
+    internal IEnumerable<(ulong Owner, ulong Member)> References(ulong[] ids, string[] lists, CancellationToken token)
+    {
+        var table = reader.ReadColumns(ids, Array.ConvertAll(lists, list => (IfcColumn)list), token);
+        var result = new List<(ulong, ulong)>();
+        for (var column = 0; column < lists.Length; column++)
+            for (var i = 0; i < ids.Length; i++)
+                foreach (ref readonly var item in table.Items(table.Column(column)[i]))
+                    if (item.Kind == IfcTableValueKind.Reference) result.Add((ids[i], item.ReferenceId));
+        return result;
+    }
 }

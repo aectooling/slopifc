@@ -29,17 +29,8 @@ public sealed partial class ModelSession
         var units = new List<string>();
         foreach (var project in projects)
         {
-            token.ThrowIfCancellationRequested();
-            foreach (var assignmentId in References(project, "UnitsInContext", token))
-            {
-                var assignment = EntityInputs.Resolve(reader, assignmentId);
-                foreach (var unitId in References(assignment, "Units", token))
-                {
-                    var unit = EntityInputs.Resolve(reader, unitId);
-                    units.Add((Attribute(unit, "UnitType")?.Text.Trim('.') ?? "Unit") + ": " +
-                        FormatUnit(unit, token));
-                }
-            }
+            foreach (var (dimension, unit) in ProjectUnits(project, token))
+                units.Add((dimension.Length == 0 ? "Unit" : dimension) + ": " + FormatUnit(unit, token));
         }
         unitsSummary = unavailable is not null ? unknown : units.Count == 0 ? "No project units authored" : string.Join("; ", units.Distinct());
         if (source.DataOnly) georeferencingSummary = "Not read in Data only mode";
@@ -70,7 +61,41 @@ public sealed partial class ModelSession
         info = $"{(source.Virtual ? "Created in memory" : "File")}: {Path}\n{(source.DataOnly ? "Mode: Data only (no geometry)\n" : "")}Size: {size.ToString("N0", CultureInfo.InvariantCulture)} bytes\nProject: {projectName}\nSchema: {Schema}\nEntities: {EntityCount.ToString("N0", CultureInfo.InvariantCulture)}\nUnits: {unitsSummary}\nProducts by type:\n{string.Join("\n", counts)}\nStoreys:\n{string.Join("\n", storeys)}";
     }
 
-    private string FormatUnit(IfcEntityRef unit, CancellationToken token, int depth = 0)
+    /// <summary>The units a project assigns, with their unit types (empty for a currency).</summary>
+    internal IEnumerable<(string Dimension, IfcEntityRef Unit)> ProjectUnits(IfcEntityRef project, CancellationToken token)
+    {
+        foreach (var assignment in References(project, "UnitsInContext", token))
+            foreach (var id in References(EntityInputs.Resolve(reader, assignment), "Units", token))
+            {
+                token.ThrowIfCancellationRequested();
+                var unit = EntityInputs.Resolve(reader, id);
+                yield return (Attribute(unit, "UnitType")?.Text.Trim('.') ?? "", unit);
+            }
+    }
+
+    private static readonly string[] MaterialParts = ["Materials", "Material", "MaterialLayers", "MaterialConstituents", "MaterialProfiles",
+        "ForLayerSet", "ForProfileSet", "ForProfileEndSet"];
+    /// <summary>A row key and the name of each IfcMaterial in a material definition.</summary>
+    internal (string Key, string Name)[] MaterialNames(ulong material, CancellationToken token)
+    {
+        var names = new List<(string, string)>();
+        Walk(material, 0);
+        return names.ToArray();
+        void Walk(ulong id, int depth)
+        {
+            token.ThrowIfCancellationRequested();
+            if (depth >= 32 || reader.Find(id) is not { } entity) return;
+            if (entity.IsA("IfcMaterial"))
+            {
+                var name = StringAttribute(entity, "Name");
+                names.Add((name.Length > 0 ? name : "#" + id.ToString(CultureInfo.InvariantCulture), name));
+            }
+            foreach (var part in MaterialParts)
+                foreach (var child in References(entity, part, token)) Walk(child, depth + 1);
+        }
+    }
+
+    internal string FormatUnit(IfcEntityRef unit, CancellationToken token, int depth = 0)
     {
         token.ThrowIfCancellationRequested();
         if (depth >= 24) return "unit (depth limit)";

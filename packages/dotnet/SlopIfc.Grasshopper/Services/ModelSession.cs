@@ -13,7 +13,7 @@ public enum ModelOpenMode { Full = 0, DataOnly = 1 }
 /// Invalidation is immediate; disposal waits off the UI thread for active native work.</summary>
 /// <remarks>Locking: every read holds a lease (<see cref="EnterLease"/>) that disposal drains before
 /// it releases native state. A session never changes, so reads that touch only self-synchronized state
-/// (the property cache, the snapshot cache and the native readers, which any number of threads may use)
+/// (the snapshot cache and the native readers, which any number of threads may use)
 /// take only the lease. <c>gate</c> serializes the session's managed caches (spatial index, captured
 /// elements, selections).</remarks>
 public sealed partial class ModelSession : IDisposable
@@ -72,10 +72,6 @@ public sealed partial class ModelSession : IDisposable
         this.edited = edited;
         Chain = chain;
         reader = edited is null ? source.Reader : new(edited, source.Eager);
-        // A published Apply result reads unaffected products through to the opened model's rows;
-        // affected ones get their own (section 3.8).
-        properties = edited is { Report.Revision: > 0 } ? new(reader, EditedCacheBytes - PropertyCache.ProductLookupBytes, source.Properties, AffectedForCache(edited.Report))
-            : source.Properties;
         if (EditedGeometry is not null)
         {
             editedSnapshots = new();
@@ -355,8 +351,7 @@ public sealed partial class ModelSession : IDisposable
         }
     }
 
-    /// <summary>A read that touches only self-synchronized state: the property cache and the native
-    /// readers. It runs under the lease alone, concurrently with other reads.</summary>
+    /// <summary>A read that touches only self-synchronized state, such as the native readers. It runs under the lease alone, concurrently with other reads.</summary>
     internal T ReadShared<T>(Func<ModelReader, CancellationToken, T> operation, CancellationToken token)
     {
         using var lease = EnterLease();
@@ -403,7 +398,12 @@ public sealed partial class ModelSession : IDisposable
             lock (gate)
             {
                 Snapshots.Remove(this);
-                ClearDataCaches();
+                elementRows = null;
+                spatialIndex = null;
+                capturedElements.Clear();
+                duplicateGlobalIds = null;
+                defaultSelection = null;
+                attributeIndices.Clear();
                 editedBreps?.Dispose();
                 edited?.Dispose();
                 source.Release();
@@ -423,7 +423,6 @@ public sealed partial class ModelSession : IDisposable
         /// <summary>Data only mode's reader: the revision-zero overlay of the frozen base.</summary>
         internal IfcEditedModel? DataReader { get; }
         internal ModelReader Reader { get; }
-        internal PropertyCache Properties { get; }
         internal GeometrySnapshotCache Snapshots { get; } = new();
         internal SlopIfc.Rhino.BrepConversionCache Breps { get; } = new();
         /// <summary>The opened model's type spellings, shared by its Apply results.</summary>
@@ -443,7 +442,6 @@ public sealed partial class ModelSession : IDisposable
         {
             Eager = eager;
             Reader = new(eager);
-            Properties = new(Reader, MaxCacheBytes);
             EditBase = new(eager);
         }
 
@@ -451,7 +449,6 @@ public sealed partial class ModelSession : IDisposable
         {
             DataReader = data;
             Reader = new(data);
-            Properties = new(Reader, MaxCacheBytes);
             EditBase = new(editBase);
         }
 
@@ -460,7 +457,6 @@ public sealed partial class ModelSession : IDisposable
         internal void Release()
         {
             if (Interlocked.Decrement(ref references) != 0) return;
-            Properties.Clear();
             DataReader?.Dispose();
             EditBase.Dispose();
             Breps.Dispose();

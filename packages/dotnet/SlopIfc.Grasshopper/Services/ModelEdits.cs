@@ -66,9 +66,6 @@ public sealed partial class ModelSession
     public int EditCount => Chain?.EditCount ?? 0;
     internal IfcApplyReport? ApplyReport => Chain is null ? null : edited?.Report;
 
-    private static IReadOnlySet<ulong> AffectedForCache(IfcApplyReport report) =>
-        report.AffectedProducts.ToHashSet();
-
     /// <summary>Applies <paramref name="layer"/> downstream of this model's own layers to the frozen
     /// base of its file. The caller owns the returned model. A refusal in fail mode returns no model.</summary>
     public ApplyResult ApplyEdits(IfcEditList layer, ReadOnlySpan<byte> seed, bool skipRefused,
@@ -163,7 +160,7 @@ public sealed partial class ModelSession
         }
         if (candidates.Count == 0) return new IfcEditList(edits);
         var ids = candidates.Select(c => c.Id).Distinct().ToArray();
-        var rows = ReplayOriginRows(ids, token);
+        var rows = QuerySemantics(ids, token: token);
         foreach (var (index, edit, type, id) in candidates)
         {
             var key = edit.PropertySet + "." + edit.Property;
@@ -172,11 +169,6 @@ public sealed partial class ModelSession
         }
         return new IfcEditList(edits);
     }
-
-    private IReadOnlyDictionary<ulong, ElementSemantics> ReplayOriginRows(ulong[] ids, CancellationToken token) =>
-        Chain is not null
-            ? ReadShared((_, cancellation) => properties.Query(ids, true, cancellation, null), token)
-            : source.Properties.Query(ids, true, token, null);
 
     // Target identity reads the replay origin too (E4 review round 5): the oracle reopens the
     // previous stage's output and looks the target up there, so a row an upstream layer retired

@@ -38,7 +38,7 @@ public static partial class BakeAttributes
             var entries = group.ToArray();
             var ids = entries.Select(e => e.ExpressId).ToArray();
             var semantics = selection.HasProperties ? group.Key.QuerySemantics(ids, token: token, report: report) : null;
-            var values = group.Key.ResolveKeys(ids, keys, token: token, report: report, semanticData: semantics);
+            var values = group.Key.ResolveKeys(ids, keys, token: token, report: report);
             var buildings = tokens.Any(t => t is "Building" or "Key:Building") ? Buildings(group.Key, ids, token) : null;
             for (var i = 0; i < entries.Length; i++)
             {
