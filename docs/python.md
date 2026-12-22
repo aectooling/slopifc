@@ -151,6 +151,9 @@ with slopifc.open("bridge.ifc") as model:  # FILE_SCHEMA(('IFC4X2'))
         print(wall.id, wall[2])
 ```
 
+Text in the file that is not valid UTF-8 keeps its bytes as surrogate escapes:
+`name.encode("utf-8", "surrogateescape")` gives them back.
+
 ## Editing
 
 `slopifc.open_for_edit(path)`, `slopifc.open_for_edit_bytes(data)` and

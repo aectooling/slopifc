@@ -730,3 +730,23 @@ def test_author_storeys_and_spaces(tmp_path):
         containment, = reopened.by_type("IfcRelContainedInSpatialStructure")
         assert containment.RelatingStructure.id == upper
         assert [entity.id for entity in containment.RelatedElements] == [wall]
+
+
+def _document(rows: bytes) -> bytes:
+    return b"ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;" + rows + b"ENDSEC;END-ISO-10303-21;"
+
+
+def test_text_that_is_not_utf8_keeps_its_bytes():
+    data = _document(b"#2=IFCWALL('w',$,'\xe9',$,$,$,$,$,$);")
+    with slopifc.open_bytes(data) as model, slopifc.open_for_edit_bytes(data) as editable:
+        for wall in model.by_id(2), editable.by_id(2):
+            assert wall.Name == wall[2] == wall.get_info()["Name"] == "\udce9"
+        editable.set_attribute(2, "Name", "A")
+        assert r"\udce9" in str(editable.diff())
+
+
+def test_both_readers_give_attributes_without_a_schema_name_the_same_name():
+    data = _document(b"#1=IFCPRESENTATIONSTYLEASSIGNMENT((#2));#2=IFCCURVESTYLE($,$,$,$,$);#3=IFCUNKNOWN('a');")
+    with slopifc.open_bytes(data) as model, slopifc.open_for_edit_bytes(data) as editable:
+        for index in 1, 3:
+            assert list(model.by_id(index).get_info()) == list(editable.by_id(index).get_info())

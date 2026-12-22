@@ -341,7 +341,7 @@ def _take_string(function, *args, _allow_null=False) -> Optional[str]:
             if _allow_null:
                 return None
             raise MemoryError("native string allocation failed")
-        return ctypes.string_at(owner.pointer).decode("utf-8")
+        return ctypes.string_at(owner.pointer).decode("utf-8", "surrogateescape")
     finally:
         # Equivalent to owner.close(): this holder always owns a string.
         _lib.slopifc_python_close_owned(ctypes.byref(owner.pointer), _OWNED_STRING, 0)
@@ -351,7 +351,7 @@ def _last_error() -> str:
     raw = _lib.slopifc_last_error()
     if not raw:
         return ""
-    return ctypes.cast(raw, _c_charptr).value.decode("utf-8") or ""
+    return ctypes.cast(raw, _c_charptr).value.decode("utf-8", "replace")
 
 
 @functools.lru_cache(maxsize=64)
@@ -474,7 +474,7 @@ class File:
             error = ctypes.create_string_buffer(_ERROR_SNAPSHOT_CAPACITY)
             value = _take_string(function, self._handle, max_diagnostics, work_budget or 0, int(work_budget is not None), error, len(error), _allow_null=True)
             if value is None:
-                message = error.value.decode("utf-8")
+                message = error.value.decode("utf-8", "replace")
                 if message == "OutOfMemory":
                     raise MemoryError(message)
                 raise RuntimeError(message)
@@ -598,7 +598,7 @@ class File:
             error = ctypes.create_string_buffer(_ERROR_SNAPSHOT_CAPACITY)
             value = _take_string(function, self._handle, error, len(error), _allow_null=True)
             if value is None:
-                message = error.value.decode("utf-8")
+                message = error.value.decode("utf-8", "replace")
                 if message == "OutOfMemory":
                     raise MemoryError(message)
                 raise RuntimeError(message)
@@ -880,7 +880,7 @@ class Entity:
         if kind == _REAL:
             return float(descriptor.real)
         if kind in (_STRING, _ENUM):
-            return descriptor.text_ptr[:descriptor.text_len].decode() if descriptor.text_len else ""
+            return descriptor.text_ptr[:descriptor.text_len].decode("utf-8", "surrogateescape") if descriptor.text_len else ""
         if kind == _REF:
             ref_id = int(descriptor.ref_id)
             if ref_id == 0:
@@ -893,7 +893,7 @@ class Entity:
         if kind == _LIST:
             return self._children_at_path(path, descriptor.child_count)
         if kind == _TYPED_WRAPPER:
-            type_name = descriptor.text_ptr[:descriptor.text_len].decode() if descriptor.text_len else ""
+            type_name = descriptor.text_ptr[:descriptor.text_len].decode("utf-8", "surrogateescape") if descriptor.text_len else ""
             values = tuple(self._children_at_path(path, descriptor.child_count))
             return TypedValue(type_name=type_name, values=values)
         if kind == _BINARY:
@@ -924,7 +924,7 @@ class Entity:
                 # Python invokes __getattr__ for synthetic names and errors.
                 raise AttributeError("Name")
             if descriptor.kind == _STRING:
-                return descriptor.text_ptr[:descriptor.text_len].decode() if descriptor.text_len else ""
+                return descriptor.text_ptr[:descriptor.text_len].decode("utf-8", "surrogateescape") if descriptor.text_len else ""
             return self._decode_value(descriptor, (index,))
 
     def __getattr__(self, name: str):

@@ -752,7 +752,7 @@ def _decode_diff(data: bytes, baseline: str) -> EditDiff:
         length = take("<I")
         if length == 0xFFFFFFFF:
             return None
-        value = data[offset:offset + length].decode("utf-8")
+        value = data[offset:offset + length].decode("utf-8", "surrogateescape")
         offset += length
         return value
 
@@ -1497,7 +1497,7 @@ def _decode_json_value(model: "EditableFile", node):
         return float(value)
     if kind == "string":
         if "bytes_hex" in node:
-            return bytes.fromhex(node["bytes_hex"]).decode("utf-8")
+            return bytes.fromhex(node["bytes_hex"]).decode("utf-8", "surrogateescape")
         return node["value"]
     if kind == "enumeration":
         # The eager reader returns the literal without its STEP dots.
@@ -3086,7 +3086,7 @@ class EditableFile:
     def schema(self) -> str:
         if self._schema is None:
             with self._call("slopifc_native_edit_get_schema") as result:
-                self._schema = result.data().decode("utf-8")
+                self._schema = result.data().decode("utf-8", "surrogateescape")
         return self._schema
 
     @property
@@ -3205,7 +3205,7 @@ class EditableFile:
             for index in range(row[3]):
                 try:
                     with self._call("slopifc_native_edit_get_attribute_name", express_id, index) as result:
-                        mapping[result.data().decode("utf-8") or index] = index
+                        mapping[result.data().decode("utf-8") or f"_{index}"] = index
                 except IfcEditError as error:
                     if error.code not in ("attribute_index", "attribute_not_found"):
                         raise

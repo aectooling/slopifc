@@ -626,7 +626,7 @@ def _copy_geometry(descriptor, report=None, *, owner=None) -> Geometry:
             flags=column("batch_flags", "uint8", (d.batch_count,))),
         materials=MaterialTable(
             rgba=column("material_rgba", "float32", (d.material_count, 4)),
-            names=tuple(names[int(a):int(b)].decode("utf-8") for a, b in zip(offsets, offsets[1:]))),
+            names=tuple(names[int(a):int(b)].decode("utf-8", "surrogateescape") for a, b in zip(offsets, offsets[1:]))),
         entities=RenderEntityTable(
             express_ids=column("entity_express_ids", "uint64", (d.entity_count,)),
             type_ids=column("entity_type_ids", "uint16", (d.entity_count,))),
