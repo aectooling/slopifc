@@ -1,4 +1,4 @@
-import { BatchedMesh, BufferGeometry, InterleavedBufferAttribute, Mesh, Ray, Vector3, type Intersection } from 'three'
+import { BatchedMesh, BufferGeometry, InterleavedBufferAttribute, Matrix4, Mesh, Ray, Vector3, type Intersection } from 'three'
 
 export type MeasurementEdge = {
   start: Vector3
@@ -233,4 +233,24 @@ export function hitFeatureEdges(hit: Intersection): MeasurementEdge[] | null {
   )
   byRange.set(start, { version, edges })
   return edges
+}
+
+/** Transform geometry-local feature edges into world metres and snap in world space (avoids anisotropic local-scale distortion). */
+export function snapHitFeatureEdge(
+  hitPoint: Vector3,
+  worldEdges: readonly MeasurementEdge[],
+  snapDistance: number,
+): MeasurementEdge | null {
+  return worldEdges.length > 0 ? nearestFeatureEdge(hitPoint, worldEdges, snapDistance) : null
+}
+
+/** Transform geometry-local feature edges to world coordinates using `worldMatrix`. */
+export function toWorldFeatureEdges(
+  localEdges: readonly MeasurementEdge[],
+  worldMatrix: Matrix4,
+): MeasurementEdge[] {
+  return localEdges.map((edge) => ({
+    start: edge.start.clone().applyMatrix4(worldMatrix),
+    end: edge.end.clone().applyMatrix4(worldMatrix),
+  }))
 }

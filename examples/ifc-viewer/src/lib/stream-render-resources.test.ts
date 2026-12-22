@@ -11,7 +11,7 @@ import {
 import { applyCameraClipping, cameraClippingBounds } from './camera-clipping'
 import { federatedModel } from './clash-viewer'
 import { viewerMaterial } from './material-colors'
-import { extractFeatureEdges, hitFeatureEdges, nearestFeatureEdge } from './measurement'
+import { hitFeatureEdges, snapHitFeatureEdge, toWorldFeatureEdges } from './measurement'
 import { levelNameForExpressID } from './model-lookup'
 import { isPlanExportSupported, planScene } from './plan-export'
 import { BVH_INSTANCE_THRESHOLD, pickStaticChunksWithBvh } from './raycast-bvh'
@@ -1087,35 +1087,37 @@ describe('StreamedRenderBuilder and color-batched Uint16 BatchedMesh', () => {
         const smallHit = pickStaticChunksWithBvh(fakeModel, smallRay, false, [], false, 0.1, 100)
         expect(smallHit?.solid?.expressID).toBe(5000)
 
-        // Measurement feature edge extraction on normalized Uint16 80 mm triangle in ~680x680 m chunk
-        // (would produce 0 edges without metre-space scaling: Opus #2).
-        const meshScale = new Vector3().setFromMatrixScale(staticGroup.mesh.matrix)
-        const posAttr = staticGroup.mesh.geometry.getAttribute('position')
-        const idxAttr = staticGroup.mesh.geometry.getIndex()!
-        const edges = extractFeatureEdges(posAttr, idxAttr.array as ArrayLike<number>, 3, 3, [meshScale.x, meshScale.y, meshScale.z])
-        expect(edges).toHaveLength(3)
-        const worldLens = edges
-          .map((e) => e.start.clone().applyMatrix4(staticGroup.mesh.matrixWorld).distanceTo(e.end.clone().applyMatrix4(staticGroup.mesh.matrixWorld)))
+        // Call hitFeatureEdges BEFORE Explode promotion while mesh is still quantized Uint16 (~680x680 m)
+        // so removing scale propagation in hitFeatureEdges fails this test (Astra & Opus nit).
+        const fakeHit = { object: staticGroup.mesh } as unknown as import('three').Intersection
+        const prePromoEdges = hitFeatureEdges(fakeHit)!
+        const item1PreWorld = toWorldFeatureEdges(prePromoEdges, staticGroup.mesh.matrixWorld)
+          .filter((e) => Math.abs(e.start.x - 49.998) < 0.2 && Math.abs(e.end.x - 49.998) < 0.2 && e.start.y < 1 && e.end.y < 1)
+        expect(item1PreWorld).toHaveLength(3)
+        const worldLens = item1PreWorld
+          .map((e) => e.start.distanceTo(e.end))
           .sort((a, b) => a - b)
-        expect(worldLens[0]).toBeCloseTo(0.08, 1)
+        expect(worldLens[0]).toBeCloseTo(0.08, 2)
 
-        // World-space nearestFeatureEdge snap on an anisotropic 60x40x3 m wall snaps to top edge 60 mm below top (Opus #1).
-        const worldTop = { start: new Vector3(0, 3, 0), end: new Vector3(10, 3, 0) }
-        const worldSide = { start: new Vector3(0, 0, 0), end: new Vector3(0, 3, 0) }
-        const snapped = nearestFeatureEdge(new Vector3(0.1, 2.94, 0), [worldTop, worldSide], 0.12)
-        expect(snapped).toBe(worldTop)
+        // Exercise the production world-space face-snap path (toWorldFeatureEdges + snapHitFeatureEdge)
+        // on a normalized anisotropic 60x40x3 m wall hovering 60 mm below the top edge (Opus #1).
+        const anisoMatrix = new Matrix4().makeScale(60, 3, 40)
+        const localTop = { start: new Vector3(0, 1, 0), end: new Vector3(10 / 60, 1, 0) }
+        const localSide = { start: new Vector3(0, 0, 0), end: new Vector3(0, 1, 0) }
+        const worldAnisoEdges = toWorldFeatureEdges([localTop, localSide], anisoMatrix)
+        const snapped = snapHitFeatureEdge(new Vector3(0.1, 2.94, 0), worldAnisoEdges, 0.12)
+        expect(snapped).toBe(worldAnisoEdges[0])
 
         // Post-Explode/Collapse first BVH build retains quantization padding (Astra #4) and hitFeatureEdges
         // invalidates cached edges when position.version bumps during Explode -> Collapse (Astra #5).
         wideRes.setVerticalOffsets(new Map([[5001, 4]]))
-        const fakeHit = { object: staticGroup.mesh } as unknown as import('three').Intersection
-        const explodedEdges = hitFeatureEdges(fakeHit)!
-        const maxExplodedY = Math.max(...explodedEdges.flatMap((e) => [e.start.y, e.end.y]))
-        expect(maxExplodedY).toBeGreaterThan(3)
+        const explodedItem1 = hitFeatureEdges(fakeHit)!.filter((e) => Math.abs(e.start.x - 49.998) < 0.2 && Math.abs(e.end.x - 49.998) < 0.2)
+        expect(explodedItem1.length).toBeGreaterThanOrEqual(3)
+        expect(explodedItem1.every((e) => e.start.y > 3.5 && e.end.y > 3.5)).toBe(true)
         wideRes.setVerticalOffsets(new Map())
-        const collapsedEdges = hitFeatureEdges(fakeHit)!
-        const minCollapsedStart = collapsedEdges.find((e) => Math.abs(e.start.x - 49.998) < 0.1 && Math.abs(e.start.y) < 0.1)
-        expect(minCollapsedStart).toBeDefined()
+        const collapsedItem1 = hitFeatureEdges(fakeHit)!.filter((e) => Math.abs(e.start.x - 49.998) < 0.2 && Math.abs(e.end.x - 49.998) < 0.2)
+        expect(collapsedItem1.length).toBeGreaterThanOrEqual(3)
+        expect(collapsedItem1.every((e) => e.start.y < 0.5 && e.end.y < 0.5)).toBe(true)
         // First BVH pick on item 1 near its quantized left edge (49.998) succeeds even after promotion cleared quantScale.
         const freshWideBuilder = new StreamedRenderBuilder()
         freshWideBuilder.addBatch(wideBatch)

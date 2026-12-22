@@ -16,8 +16,9 @@ import {
 import {
   formatDistance,
   hitFeatureEdges,
-  nearestFeatureEdge,
   rayFeatureEdgePoint,
+  snapHitFeatureEdge,
+  toWorldFeatureEdges,
   type MeasurementEdge,
 } from '../lib/measurement'
 import type { ViewerModel } from '../types'
@@ -182,10 +183,7 @@ export function MeasurementOverlay({
         MEASUREMENT_FACE_OFFSET,
       )
       const localEdges = hitFeatureEdges(hit) ?? []
-      const worldEdges = localEdges.map((edge) => ({
-        start: edge.start.clone().applyMatrix4(matrix),
-        end: edge.end.clone().applyMatrix4(matrix),
-      }))
+      const worldEdges = toWorldFeatureEdges(localEdges, matrix)
       const edgeTolerance = Math.max(
         MEASUREMENT_EPSILON * 3,
         camera.position.distanceTo(hit.point) * 0.0008,
@@ -213,15 +211,13 @@ export function MeasurementOverlay({
           const axis: MeasurementAxis = tag === 'Z' ? 'z' : tag === 'X' ? 'x' : 'y'
           addSpan(output, tag, probeOrigin, direction, axis, tag, worldEdges, edgeTolerance)
         })
-        if (worldEdges.length > 0) {
-          const snapDistance = Math.max(0.015, camera.position.distanceTo(hit.point) * 0.006)
-          const edge = nearestFeatureEdge(hit.point, worldEdges, snapDistance)
-          if (edge) {
-            output.push({
-              key: 'edge', start: edge.start.clone(), end: edge.end.clone(), axis: 'edge', tag: 'L',
-              value: formatDistance(edge.start.distanceTo(edge.end)),
-            })
-          }
+        const snapDistance = Math.max(0.015, camera.position.distanceTo(hit.point) * 0.006)
+        const edge = snapHitFeatureEdge(hit.point, worldEdges, snapDistance)
+        if (edge) {
+          output.push({
+            key: 'edge', start: edge.start.clone(), end: edge.end.clone(), axis: 'edge', tag: 'L',
+            value: formatDistance(edge.start.distanceTo(edge.end)),
+          })
         }
       }
       setAnchor(mode === 'floating' ? probeOrigin : hit.point.clone())
