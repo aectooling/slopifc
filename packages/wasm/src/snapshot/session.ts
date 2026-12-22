@@ -41,7 +41,7 @@ import { modelEditingControl, modelFault } from '../core/model.js'
 import type {
   CreateSlopIfcOptions,
   IfcSource,
-  SlopIfcRuntime,
+  SlopIfcEngine,
 } from '../core/runtime.types.js'
 import type { IfcPreparedModel } from '../core/model.types.js'
 import {
@@ -139,7 +139,7 @@ function copyDeleteTarget(target: IfcDeleteTarget): IfcDeleteTarget {
 }
 
 async function openLocalSession(
-  runtime: SlopIfcRuntime,
+  runtime: SlopIfcEngine,
   source: IfcSource,
   options: OpenSessionOptions,
 ): Promise<IfcModelSession> {
@@ -1614,7 +1614,7 @@ async function openWorkerSession(
 
 /** Open a parser session locally or in a dedicated browser worker. */
 export async function openModelSession(
-  runtime: SlopIfcRuntime,
+  runtime: SlopIfcEngine,
   source: IfcSource,
   options: OpenSessionOptions = {},
   createOptions: CreateSlopIfcOptions = {},
@@ -1628,7 +1628,7 @@ export async function openModelSession(
   return openLocalSession(runtime, source, options)
 }
 
-export async function createModelSession(runtime: SlopIfcRuntime, bootstrap: IfcBootstrapOptions, options: OpenSessionOptions, createOptions: CreateSlopIfcOptions): Promise<{ session: IfcModelSession; source: Blob }> {
+export async function createModelSession(runtime: SlopIfcEngine, bootstrap: IfcBootstrapOptions, options: OpenSessionOptions, createOptions: CreateSlopIfcOptions): Promise<{ session: IfcModelSession; source: Blob }> {
   const request = structuredClone(bootstrap)
   options = { ...options }
   if (shouldUseWorker(options)) {

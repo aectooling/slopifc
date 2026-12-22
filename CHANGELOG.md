@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- WebAssembly: apps that use the package build with Next.js again, with webpack and Turbopack.
+
 ## 0.2.3
 
 - Restore missing frame and socket geometry, preserve thin shell faces and correct volumes for banked sweeps.

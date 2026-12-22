@@ -13,7 +13,7 @@ import type {
 } from './parser-worker-protocol.js'
 import { prepareSnapshotOnRuntime } from './prepare-snapshot.js'
 import { workerWasmUrl } from './worker-wasm-url.js'
-import type { CreateSlopIfcOptions, IfcSource, SlopIfcRuntime } from '../core/runtime.js'
+import type { CreateSlopIfcOptions, IfcSource, SlopIfcEngine } from '../core/runtime.types.js'
 import type { IfcOwnedSnapshot } from './owned-snapshot.js'
 import type { PrepareSnapshotOptions, SnapshotWire } from './snapshot.types.js'
 
@@ -272,7 +272,7 @@ function requestWorkerSnapshot(
  * parser. Uses a dedicated worker when available unless `worker: false`.
  */
 export async function prepareSnapshot(
-  runtime: SlopIfcRuntime,
+  runtime: SlopIfcEngine,
   input: IfcSource,
   options: WorkerSnapshotOptions = {},
   createOptions: CreateSlopIfcOptions = {},

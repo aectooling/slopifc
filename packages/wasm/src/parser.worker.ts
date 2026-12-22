@@ -20,7 +20,8 @@ import type { IfcGeometryBatchIterator, IfcGeometryBatchMemory } from './core/ge
 import type { GeometryReport } from './core/geometry-report.js'
 import { toRenderDataWire } from './snapshot/render-data-wire.js'
 import type { IfcModel, IfcPreparedModel } from './core/model.js'
-import type { CreateSlopIfcOptions, SlopIfcRuntime } from './core/runtime.js'
+import { createEngine } from './core/engine.js'
+import type { CreateSlopIfcOptions, SlopIfcEngine } from './core/runtime.types.js'
 import {
   IfcInvalidStateError,
   IfcInvalidArgumentError,
@@ -55,7 +56,7 @@ const workerGlobal = self as unknown as {
   ) => void
 }
 
-let runtime: SlopIfcRuntime | undefined
+let runtime: SlopIfcEngine | undefined
 let model: IfcModel | undefined
 let prepared: IfcPreparedModel | undefined
 let resolver: IfcElementDataResolver | undefined
@@ -271,8 +272,7 @@ async function handleSession(
       if (maximumMemoryPages !== undefined) {
         createOptions.maximumMemoryPages = maximumMemoryPages
       }
-      const { createSlopIfc } = await import('./core/runtime.js')
-      runtime = await createSlopIfc(createOptions)
+      runtime = await createEngine(createOptions)
       const source = 'bootstrap' in message ? await bootstrapSessionSource(runtime, message.bootstrap) : undefined
       model = await runtime.open('source' in message ? message.source : source!, {
         ...(sourceName === undefined ? {} : { sourceName }),

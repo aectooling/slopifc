@@ -16,10 +16,10 @@ import { modelEditingControl, type IfcModelAccess } from '../core/model.js'
 import { projectUnits } from './element-data.js'
 import { extractRoomSnapshots, extractGridSnapshots, extractLevelSnapshots, extractProductStructureSnapshots, resolveLengthScale } from './grid-axes.js'
 import type { IfcBootstrapOptions } from '../core/authoring.js'
-import type { SlopIfcRuntime } from '../core/runtime.types.js'
+import type { SlopIfcEngine } from '../core/runtime.types.js'
 
 /** Use a temporary model so the new session has a clean, reopenable IFC baseline. */
-export async function bootstrapSessionSource(runtime: SlopIfcRuntime, bootstrap: IfcBootstrapOptions): Promise<Blob> {
+export async function bootstrapSessionSource(runtime: SlopIfcEngine, bootstrap: IfcBootstrapOptions): Promise<Blob> {
   const model = await runtime.createModel()
   try {
     model.edit.bootstrap(bootstrap)
