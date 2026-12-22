@@ -13,7 +13,19 @@ const GESTURES: [string, string][] = [
   ['Orbit', 'Right drag'],
   ['Pan', 'Middle drag'],
   ['Zoom to cursor', 'Wheel'],
-  ['Move the camera in Walk', 'W A S D · Q E'],
+  ['Move the camera', 'W A S D · Q E'],
+]
+
+/** Walk's keys and gestures, while the tool is active. */
+const WALK: [string, string][] = [
+  ['Move', 'W A S D'],
+  ['Run, or boost in the air', 'Shift'],
+  ['Go to the spot under the crosshair', 'Click'],
+  ['Change speed', 'Wheel'],
+  ['Fly · come down and land', 'E · Q'],
+  ['Storey up · down', 'PageUp · PageDown'],
+  ['Large map', 'M'],
+  ['Free the cursor', 'Esc'],
 ]
 
 /** The Shortcuts dialog, generated from the command registry so it cannot drift (spec 3.9). */
@@ -26,6 +38,7 @@ function Shortcuts() {
     rows.push([item.label, keyLabel(item.key)])
   }
   groups.set('Camera', GESTURES)
+  groups.set('Walk', WALK)
   return <div className="shortcuts" aria-label="Keyboard shortcuts" role="group">
     {[...groups].map(([group, rows]) => <table key={group} className="info-table"><tbody>
       <tr><th colSpan={2} scope="colgroup">{group}</th></tr>
