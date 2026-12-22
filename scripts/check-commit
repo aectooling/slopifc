@@ -45,6 +45,7 @@ def dotnet():
     run("dotnet", "run", "--project", "packages/dotnet/Tests", "-c", "Release")
     run("dotnet", "build", "packages/dotnet/SlopIfc.Grasshopper", "-c", "Release")
     run("dotnet", "run", "--project", "packages/dotnet/SlopIfc.Rhino.Tests", "-c", "Release", "--", "--managed")
+    run("dotnet", "run", "--project", "packages/dotnet/SlopIfc.Grasshopper.ManagedTests", "-c", "Release")
     rhino = Path(os.getenv("SLOPIFC_RHINO_SYSTEM", "C:/Program Files/Rhino 8/System"))
     if WINDOWS and (rhino / "RhinoCommon.dll").is_file():
         run("dotnet", "run", "--project", "packages/dotnet/SlopIfc.Grasshopper.Tests", "-c", "Release",
