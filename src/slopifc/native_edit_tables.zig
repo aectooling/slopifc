@@ -26,8 +26,8 @@ fn create(owner: ?*Owner, request: anytype, token: ?*Cancellation, out: anytype,
     const overlay = if (committed.overlay != null) committed.overlaySource() else undefined;
     const source: reader.Source = if (committed.overlay != null) .{ .overlay = &overlay } else committed.recordSource();
     target.* = wanted.build(model.schema, source, if (token) |t| t.asPoller() else null) catch |err| {
-        const ids: ?[]const u64 = wanted.ids;
-        return abi.fail(err_out, err, .{ .entity = if (err == error.UnknownEntity) table.missingId(source, ids.?).? else 0 });
+        const culprit = wanted.culprit(model.schema, source, err);
+        return abi.fail(err_out, err, .{ .entity = culprit.entity, .attribute_name = culprit.column });
     };
     return .ok;
 }

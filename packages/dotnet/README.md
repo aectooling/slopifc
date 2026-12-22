@@ -381,25 +381,36 @@ statuses and column-major double matrices. It does not change render coordinates
 See [georeferencing and matrix composition](../../docs/georeferencing.md).
 
 `model.ReadProperties()` reads every property and quantity set of every product
-into flat rows, exposed as spans. Strings are decoded only when asked for. To find
-one property, look up its name once and compare ranges:
+into flat rows, exposed as spans. Strings are decoded only when asked for. `Find`
+looks up one property of one product:
 
 ```csharp
-using var table = model.ReadProperties();
-var fireRating = table.FindName("FireRating");
+var table = model.ReadProperties();
 foreach (ref readonly var product in table.Products)
-    foreach (ref readonly var assignment in table.AssignmentsOf(product))
-        foreach (var member in table.Members(table.Sets[(int)assignment.Set]))
-        {
-            ref readonly var property = ref table.Properties[(int)member];
-            if (property.Name == fireRating && property.Kind == IfcPropertyKind.Single)
-                Console.WriteLine($"#{product.ExpressId} {table.GetString(table.Values(property)[0].Text)}");
-        }
+{
+    if (table.Find(product, "Pset_WallCommon", "ThermalTransmittance") is not { } property) continue;
+    var value = table.Values(property)[0];
+    var text = value.Kind switch
+    {
+        IfcTableValueKind.Omitted => "no value",
+        IfcTableValueKind.Real => value.Real.ToString(CultureInfo.InvariantCulture),
+        IfcTableValueKind.Integer => value.Integer.ToString(CultureInfo.InvariantCulture),
+        _ => table.GetString(value.Text),
+    };
+    Console.WriteLine($"#{product.ExpressId} {text}");
+}
 ```
 
+An occurrence wins over its type: `Find` returns the product's own property if it
+has one, even without a value, and otherwise the property of its type. If you walk
+the rows yourself, `AssignmentsOf` gives the sets of the type first and the
+product's own sets after them, so let a later property replace an earlier one with
+the same set and property name. `IfcPropertyKind` says which values each kind has,
+and numbers are in the authored unit.
+
 `model.ReadColumns(ids, ["GlobalId", "Name", "type"])` reads attributes of many
-entities the same way, one span per column. Both work on edited models, survive
-model disposal and own native memory: dispose them, and do not use a span after
-that. `model.QuerySemanticBatch(ids)` returns properties, quantities, materials
+entities the same way, one span per column. Both work on edited models and return
+a copy that does not change with the model.
+`model.QuerySemanticBatch(ids)` returns properties, quantities, materials
 and project units as records. See the
 [shared semantic contract](../../docs/semantic-queries.md).

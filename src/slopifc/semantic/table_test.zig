@@ -204,16 +204,15 @@ const pset =
 
 fn everyKind(comptime old: bool) []const u8 {
     const set = comptime std.fmt.comptimePrint(pset, .{ if (old) "?" else ".LINEAR.", "#42 'use' $" });
-    return "#1\nby 100 type 0: IFCPROPERTYSET #10 Pset\n" ++ set ++
+    return "#1\nby 103 type 2: IFCPROPERTYSET #11 Type Pset\n Bounded bounded IFCLENGTHMEASURE:3r $ " ++ (if (old) "?" else "IFCLENGTHMEASURE:2r") ++ " $ [IFCSIUNIT LENGTHUNIT MILLI METRE]\n" ++
+        "by 100 type 0: IFCPROPERTYSET #10 Pset\n" ++ set ++
         "by 101 type 0: IFCPROPERTYSET #10 Pset\n" ++ set ++
         \\by 102 type 0: IFCELEMENTQUANTITY #12 Quantities
         \\ Length quantity 12r [IFCSIUNIT LENGTHUNIT MILLI METRE]
         \\ Layer complex_quantity 'layer' $ $ $
         \\  Length quantity 12r [IFCSIUNIT LENGTHUNIT MILLI METRE]
-        \\by 103 type 2: IFCPROPERTYSET #11 Type Pset
         \\
-    ++ " Bounded bounded IFCLENGTHMEASURE:3r $ " ++ (if (old) "?" else "IFCLENGTHMEASURE:2r") ++ " $ [IFCSIUNIT LENGTHUNIT MILLI METRE]\n" ++
-        "#3\nby 100 type 0: IFCPROPERTYSET #10 Pset\n" ++ set ++
+    ++ "#3\nby 100 type 0: IFCPROPERTYSET #10 Pset\n" ++ set ++
         "by 104 type 0: IFCDOORLININGPROPERTIES #13 Lining\n LiningDepth attribute 50r\n";
 }
 
@@ -281,6 +280,12 @@ test "malformed records are skipped, counted and leave the rest of the table" {
     defer table.deinit();
     try expectTable(
         \\#1
+        \\by 106 type 2: IFCPROPERTYSET #10 A
+        \\ Dangling unit single IFCREAL:1r
+        \\ Short single ?
+        \\ Wrong unit single IFCTEXT:'x'
+        \\ Dangling enumeration enumerated (IFCLABEL:'y') #996
+        \\ Dangling value reference #995 $ $
         \\by 100 type 0: IFCPROPERTYSET #10 A
         \\ Dangling unit single IFCREAL:1r
         \\ Short single ?
@@ -292,12 +297,6 @@ test "malformed records are skipped, counted and leave the rest of the table" {
         \\ Dangling unit single IFCREAL:1r
         \\by 103 type 0: IFCPROPERTYSET #13 D
         \\ Dangling unit single IFCREAL:1r
-        \\by 106 type 2: IFCPROPERTYSET #10 A
-        \\ Dangling unit single IFCREAL:1r
-        \\ Short single ?
-        \\ Wrong unit single IFCTEXT:'x'
-        \\ Dangling enumeration enumerated (IFCLABEL:'y') #996
-        \\ Dangling value reference #995 $ $
         \\skipped 15
         \\
     , table);
@@ -339,6 +338,37 @@ test "shared nested properties stay linear and cycles are cut" {
         try std.testing.expect(try height(table, property) <= properties.max_nesting);
     }
 }
+test "sets keep their authored order and repeats count once" {
+    const source = document("IFC4", &.{
+        "#1=IFCWALL('1',$,$,$,$,$,$,$,$);",
+        "#2=IFCWALLTYPE('type',$,$,$,$,(#13,#12,#11,#13),$,$,$,.STANDARD.);",
+        "#11=IFCPROPERTYSET('a',$,'Same',$,());",
+        "#12=IFCPROPERTYSET('b',$,'Same',$,());",
+        "#13=IFCPROPERTYSET('c',$,'Same',$,());",
+        "#14=IFCELEMENTQUANTITY('d',$,'Same',$,$,());",
+        // The later relationship comes first in the file, and lists the wall twice.
+        "#31=IFCRELDEFINESBYPROPERTIES('p',$,$,$,(#1,#1),#11);",
+        "#30=IFCRELDEFINESBYPROPERTIES('q',$,$,$,(#1,#1),IFCPROPERTYSETDEFINITIONSET((#14,#13,#12,#14)));",
+        "#32=IFCRELDEFINESBYTYPE('t',$,$,$,(#1,#1),#2);",
+    });
+    var file = try parser.parseBytes(a, source, "order.ifc");
+    defer file.deinit();
+    var table = try properties.build(a, .ifc4, .{ .file = &file }, null, .{}, null);
+    defer table.deinit();
+    try expectTable(
+        \\#1
+        \\by 32 type 2: IFCPROPERTYSET #12 Same
+        \\by 32 type 2: IFCPROPERTYSET #11 Same
+        \\by 32 type 2: IFCPROPERTYSET #13 Same
+        \\by 30 type 0: IFCPROPERTYSET #13 Same
+        \\by 30 type 0: IFCPROPERTYSET #12 Same
+        \\by 30 type 0: IFCELEMENTQUANTITY #14 Same
+        \\by 31 type 0: IFCPROPERTYSET #11 Same
+        \\skipped 0
+        \\
+    , table);
+}
+
 test "products times sets of their type are bounded" {
     const source = document("IFC4", &.{
         "#1=IFCWALL('1',$,$,$,$,$,$,$,$);",
@@ -468,6 +498,11 @@ test "an edited model gives the tables of its saved file" {
     try expectEqual(native.testing.EditStatus.ok, native.slopifc_native_edit_error_view(failure, &view, @sizeOf(@TypeOf(view))));
     native.slopifc_native_edit_error_release(failure);
     try expectEqual(@as(u64, 999), view.entity_id);
+    var no_cells: ?*table_abi.ColumnTable = null;
+    try expectEqual(native.testing.EditStatus.invalid_argument, tables.slopifc_native_edit_column_table(owner, &ids, 1, &.{.{ .name = "Nmae", .name_length = 4, .index = 0 }}, 1, null, &no_cells, &failure));
+    try expectEqual(native.testing.EditStatus.ok, native.slopifc_native_edit_error_view(failure, &view, @sizeOf(@TypeOf(view))));
+    try std.testing.expectEqualStrings("UnknownAttribute: \"Nmae\"", view.reason.ptr.?[0..view.reason.len]);
+    native.slopifc_native_edit_error_release(failure);
     var token: session.Cancellation = .{};
     token.requested.store(1, .release);
     try expectEqual(native.testing.EditStatus.cancelled, tables.slopifc_native_edit_property_table(owner, null, 0, 1, 1, &token, &table, null));

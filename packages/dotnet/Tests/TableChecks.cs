@@ -35,19 +35,20 @@ public static class TableChecks
             var where = $"product #{expected.ExpressId}";
             Assert(products[p].ExpressId == expected.ExpressId, where);
             var assignments = table.AssignmentsOf(products[p]);
-            var next = 0;
+            // The batch orders sets by record and the table by precedence, so match them by provenance.
+            var rows = new Dictionary<(ulong Type, ulong Relationship, ulong Set), uint>();
+            foreach (var row in assignments)
+                Assert(row.Product == p && rows.TryAdd((row.TypeId, row.RelationshipId, table.Sets[(int)row.Set].ExpressId), row.Set), where + ": repeated assignment");
             for (var a = 0; a < expected.AssignmentCount; a++)
             {
                 var assignment = expected.Assignment(a);
                 if (assignment.Kind == "material") continue;
-                Assert(next < assignments.Length, where + ": too few assignments");
-                var row = assignments[next++];
                 var inherited = assignment.Origin == "type";
-                Assert(row.Product == p && row.TypeId == (inherited ? assignment.OwnerId : 0) &&
-                    row.RelationshipId == (inherited ? assignment.TypeRelationshipId : assignment.RelationshipId), where + ": provenance");
-                compared += SameSet(table, table.Sets[(int)row.Set], assignment.Definition, assignment.Kind, where);
+                var key = (inherited ? assignment.OwnerId : 0, (inherited ? assignment.TypeRelationshipId : assignment.RelationshipId) ?? 0, assignment.Definition.ExpressId);
+                Assert(rows.Remove(key, out var set), where + ": provenance");
+                compared += SameSet(table, table.Sets[(int)set], assignment.Definition, assignment.Kind, where);
             }
-            Assert(next == assignments.Length, where + ": too many assignments");
+            Assert(rows.Count == 0, where + ": too many assignments");
         }
         return compared;
     }

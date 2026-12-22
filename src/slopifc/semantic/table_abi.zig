@@ -51,7 +51,18 @@ pub const PropertyTable = extern struct {
 };
 pub const ColumnTable = extern struct { data: Data, entity_count: u64, column_count: u64 };
 /// A name, or a position where `name_length` is 0.
-pub const Column = extern struct { name: ?[*]const u8, name_length: u32, index: u32 };
+pub const Column = extern struct {
+    name: ?[*]const u8,
+    name_length: u32,
+    index: u32,
+
+    fn plain(self: Column) columns.Column {
+        return .{ .name = if (self.name_length == 0) "" else self.name.?[0..self.name_length], .index = self.index };
+    }
+};
+/// The argument a failed call should name: an ID the source lacks or a column
+/// name the schema lacks.
+pub const Culprit = struct { entity: u64 = 0, column: ?[]const u8 = null };
 
 fn Owned(comptime View: type, comptime Table: type) type {
     return struct {
@@ -98,6 +109,9 @@ pub const PropertyRequest = struct {
         };
         return &owned.view;
     }
+    pub fn culprit(self: PropertyRequest, _: Schema, source: reader.Source, err: anyerror) Culprit {
+        return if (err == error.UnknownEntity) .{ .entity = missingId(source, self.ids.?) } else .{};
+    }
 };
 pub const ColumnRequest = struct {
     ids: []const u64,
@@ -111,21 +125,24 @@ pub const ColumnRequest = struct {
     pub fn build(self: ColumnRequest, schema: Schema, source: reader.Source, poll: table_values.Poll) columns.Error!*ColumnTable {
         const wanted = try a.alloc(columns.Column, self.columns.len);
         defer a.free(wanted);
-        for (self.columns, wanted) |column, *out| out.* = .{
-            .name = if (column.name_length == 0) "" else column.name.?[0..column.name_length],
-            .index = column.index,
-        };
+        for (self.columns, wanted) |column, *out| out.* = column.plain();
         const owned = try a.create(OwnedColumns);
         errdefer a.destroy(owned);
         owned.table = try columns.build(a, schema, source, self.ids, wanted, poll);
         owned.view = .{ .data = .of(&owned.table.data), .entity_count = owned.table.entity_count, .column_count = owned.table.column_count };
         return &owned.view;
     }
+    pub fn culprit(self: ColumnRequest, schema: Schema, source: reader.Source, err: anyerror) Culprit {
+        if (err == error.UnknownEntity) return .{ .entity = missingId(source, self.ids) };
+        if (err == error.UnknownAttribute) for (self.columns) |column| {
+            if (columns.unknownName(schema, &.{column.plain()})) |name| return .{ .column = name };
+        };
+        return .{};
+    }
 };
-/// The first requested ID the source lacks, to name it in the error.
-pub fn missingId(source: reader.Source, ids: []const u64) ?u64 {
+fn missingId(source: reader.Source, ids: []const u64) u64 {
     for (ids) |id| if (source.row(id) == null) return id;
-    return null;
+    unreachable; // The build failed with UnknownEntity.
 }
 
 fn slice(comptime T: type, pointer: ?[*]const T, count: u64) error{InvalidArgument}![]const T {
@@ -156,8 +173,9 @@ fn create(file: ?*const File, request: anytype, token: ?*Cancellation, out: anyt
     const source: reader.Source = .{ .file = parsed };
     output.* = wanted.build(schema, source, if (token) |t| .{ .context = t, .requested = requested } else null) catch |err| {
         const status = fail(err);
-        const ids: ?[]const u64 = wanted.ids;
-        if (err == error.UnknownEntity) c.setLastError("UnknownEntity: #{d}", .{missingId(source, ids.?).?});
+        const culprit = wanted.culprit(schema, source, err);
+        if (err == error.UnknownEntity) c.setLastError("UnknownEntity: #{d}", .{culprit.entity});
+        if (culprit.column) |name| c.setLastError("UnknownAttribute: \"{f}\"", .{std.zig.fmtString(name[0..@min(name.len, 64)])});
         return status;
     };
     c.setLastError("", .{});
@@ -219,6 +237,7 @@ test "native tables validate arguments, honor the token and outlive the file" {
     try std.testing.expectEqualStrings("UnknownEntity: #999", std.mem.span(c.slopifc_last_error()));
     try std.testing.expectEqual(@as(u32, 1), slopifc_column_table_create(&file, &id, 1, null, 1, null, &cells));
     try std.testing.expectEqual(@as(u32, 1), slopifc_column_table_create(&file, &id, 1, &wrong, 1, null, &cells));
+    try std.testing.expectEqualStrings("UnknownAttribute: \"Nmae\"", std.mem.span(c.slopifc_last_error()));
     try std.testing.expectEqual(@as(u32, 2), slopifc_column_table_create(&file, &unknown, 1, &names, 2, null, &cells));
     var token = Cancellation.init(1);
     try std.testing.expectEqual(@as(u32, 7), slopifc_property_table_create(&file, null, 0, 1, 1, &token, &table));

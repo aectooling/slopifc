@@ -27,11 +27,12 @@ SURFACES = {
 
 # "default" passes no geometry options; the other two set coordinate-to-origin off and on.
 MODES = ("default", "as-placed", "to-origin")
-SECTIONS = ["file", "types", "products", *(f"{kind} {mode}" for mode in MODES for kind in ("geometry", "origin"))]
+SECTIONS = ["file", "types", "products", "properties", "columns", *(f"{kind} {mode}" for mode in MODES for kind in ("geometry", "origin"))]
 # What a surface has no way to report. Anything else that is missing from a dump is an error.
 NOT_OFFERED = {
     "c": {"geometry default", "origin default"},  # prepare always takes explicit flags
-    "cli": {"geometry default", "geometry to-origin", *(f"origin {mode}" for mode in MODES)},
+    "wasm": {"properties", "columns"},
+    "cli": {"properties", "columns", "geometry default", "geometry to-origin", *(f"origin {mode}" for mode in MODES)},
 }
 
 # Which of the other two modes every binding uses when no geometry options are passed.
@@ -73,6 +74,9 @@ def tabulate(surface, dump):
     table = {"file": {"-": {"schema": dump["schema"], "entity count": dump["count"]}},
              "types": {name: {"count": count} for name, count in dump["types"].items()},
              "products": {"#" + entity: row for entity, row in dump["products"].items()}}
+    if "properties" in dump:
+        table["properties"] = {"#" + entity: {"digest": value} for entity, value in dump["properties"].items()}
+        table["columns"] = {name: {"digest": value} for name, value in dump["columns"].items()}
     for mode, geometry in dump["geometry"].items():
         table[f"geometry {mode}"] = measure(geometry)
         if geometry["model_origin"] is not None:

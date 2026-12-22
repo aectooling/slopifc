@@ -134,6 +134,21 @@ def _values(data: _Data, text: _Text, symbols: list[str], plain: bool) -> list:
     return out
 
 
+def _copy(value, copies: dict):
+    """``value`` with its own lists and dicts. A crafted file can reach one
+    nested property on any number of paths, so ``copies`` makes one of each."""
+    if type(value) is not dict and type(value) is not list:
+        return value
+    copy = copies.get(id(value))
+    if copy is None:
+        if type(value) is dict:
+            copy = {key: _copy(item, copies) for key, item in value.items()}
+        else:
+            copy = [_copy(item, copies) for item in value]
+        copies[id(value)] = copy
+    return copy
+
+
 def _psets(table: _PropertyTable) -> dict:
     data = table.data
     text = _Text(data)
@@ -178,41 +193,48 @@ def _psets(table: _PropertyTable) -> dict:
     words = _rows(table.set_rows, table.set_count, 32, "I")
     set_names = [text(offset, length) for offset, length in zip(words[2::8].tolist(), words[3::8].tolist())]
     set_ids = _rows(table.set_rows, table.set_count, 32, "Q")[::4].tolist()
-    sets = []
-    for id, first, size, kind in zip(set_ids, words[6::8].tolist(), words[7::8].tolist(), words[5::8].tolist()):
+    sets, nested_names = [], []
+    for express_id, first, size, kind in zip(set_ids, words[6::8].tolist(), words[7::8].tolist(), words[5::8].tolist()):
         own = {names[member]: properties[member] for member in members[first:first + size]}
         if kind == 2:  # Predefined: IfcOpenShell leaves unset attributes out.
             own = {name: value for name, value in own.items() if value is not None}
-        own["id"] = id
+        own["id"] = express_id
         sets.append(own)
+        nested_names.append([name for name, value in own.items() if type(value) in (dict, list)])
 
-    relationships = _rows(table.assignment_rows, table.assignment_count, 24, "Q")[::3].tolist()
-    type_ids = _rows(table.assignment_rows, table.assignment_count, 24, "Q")[1::3].tolist()
     assigned = _rows(table.assignment_rows, table.assignment_count, 24, "I")[5::6].tolist()
     product_ids = _rows(table.product_rows, table.product_count, 16, "Q")[::2].tolist()
     words = _rows(table.product_rows, table.product_count, 16, "I")
     result = {}
-    for id, first, size in zip(product_ids, words[2::4].tolist(), words[3::4].tolist()):
+    for express_id, first, size in zip(product_ids, words[2::4].tolist(), words[3::4].tolist()):
         psets: dict = {}
-        span = range(first, first + size)
-        # A product's own values replace the ones from its type. Between own sets
-        # of one name the later relationship wins, as in IfcOpenShell.
-        own_sets = [a for a in span if not type_ids[a]]
-        own_sets.sort(key=relationships.__getitem__)
-        for a in [a for a in span if type_ids[a]] + own_sets:
-            index = assigned[a]
+        copies: dict = {}
+        # The type's sets come first, so the product's own values replace them.
+        for index in assigned[first:first + size]:
+            own = sets[index].copy()
+            for name in nested_names[index]:
+                own[name] = _copy(own[name], copies)
             present = psets.get(set_names[index])
             if present is None:
-                psets[set_names[index]] = sets[index].copy()
+                psets[set_names[index]] = own
             else:
-                present.update(sets[index])
-        result[id] = psets
+                present.update(own)
+        result[express_id] = psets
     return result
 
 
-def _ids(ids) -> array:
+def _ids(model, type_or_ids) -> array:
+    if isinstance(type_or_ids, str):
+        type_or_ids = model.fast_by_type_ids(type_or_ids)
+    ids = []
     try:
-        return array("Q", [value.id if isinstance(value, Entity) else value for value in ids])
+        for value in type_or_ids:
+            if isinstance(value, Entity):
+                if value._file is not model:
+                    raise ValueError(f"#{value.id} is an entity of another file")
+                value = value.id
+            ids.append(value)
+        return array("Q", ids)
     except (TypeError, OverflowError):
         raise ValueError("IDs must be entities or unsigned 64-bit integers") from None
 
@@ -240,11 +262,11 @@ def _create(model, name: str, kind: int, structure, *arguments):
     return owner, structure.from_address(owner.pointer.value)
 
 
-def psets(model, ids: Iterable | None = None, *, include_type: bool = True) -> dict:
-    selected = None if ids is None else _ids(ids)
+def psets(model, type_or_ids: str | Iterable | None = None, *, include_type: bool = True) -> dict:
+    selected = None if type_or_ids is None else _ids(model, type_or_ids)
     owner, table = _create(
         model, "property_table", _OWNED_PROPERTY_TABLE, _PropertyTable,
-        selected.buffer_info()[0] if selected else None, len(selected or ()), int(ids is None), int(bool(include_type)),
+        selected.buffer_info()[0] if selected else None, len(selected or ()), int(selected is None), int(bool(include_type)),
     )
     try:
         return _psets(table)
@@ -255,7 +277,7 @@ def psets(model, ids: Iterable | None = None, *, include_type: bool = True) -> d
 def table(model, type_or_ids, columns: Sequence) -> dict:
     if isinstance(columns, (str, int)):
         raise ValueError("columns must be a list of attribute names or positions")
-    selected = _ids(model.fast_by_type_ids(type_or_ids) if isinstance(type_or_ids, str) else type_or_ids)
+    selected = _ids(model, type_or_ids)
     requested = (_Column * len(columns))()
     for out, column in zip(requested, columns):
         if isinstance(column, str) and column:

@@ -27,7 +27,7 @@
 - A `zigcconvert convert` that stops with an error leaves an existing output file as it was. Failed items still return status 3 and write the rest of the model.
 - `zigcconvert` output appends when the shell opened the file for appending.
 - A Python transaction that is begun and then dropped no longer locks the model.
-- Read all property and quantity sets, or chosen attributes of many entities, in one call: `File.psets()` and `File.table()` in Python, `ReadProperties` and `ReadColumns` in .NET, and property and column tables in the C ABI. They work on parsed and edited models.
+- Read all property and quantity sets, or chosen attributes of many entities, in one call: `File.psets()` and `File.table()` in Python, `ReadProperties` and `ReadColumns` in .NET, and property and column tables in the C ABI. An occurrence's value wins over its type's in `psets()` and in `Find` on the .NET table. They work on parsed and edited models.
 - Remove the JSON `QuerySemantics` from .NET. Use `ReadProperties`, or `QuerySemanticBatch` for materials and project units.
 
 ## 0.2.3

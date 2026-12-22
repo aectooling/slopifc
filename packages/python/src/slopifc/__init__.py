@@ -513,16 +513,17 @@ class File:
             finally:
                 result.close()
 
-    def psets(self, ids=None, *, include_type: bool = True) -> dict:
+    def psets(self, type_or_ids=None, *, include_type: bool = True) -> dict:
         """Return ``{express_id: {set name: {property name: value}}}``.
 
-        ``ids`` are Express IDs or entities; by default every IfcProduct. The
-        inner dicts follow IfcOpenShell's ``get_psets``: values of the type come
-        first and the product's own replace them, and ``"id"`` is the set's ID.
+        ``type_or_ids`` is a type name (with subtypes), Express IDs or entities;
+        by default every IfcProduct. The inner dicts follow IfcOpenShell's
+        ``get_psets``: values of the type come first and the product's own
+        replace them, and ``"id"`` is the set's ID.
         Use :meth:`query_semantics` for units, measure types and provenance.
         """
         from .tables import psets
-        return psets(self, ids, include_type=include_type)
+        return psets(self, type_or_ids, include_type=include_type)
 
     def table(self, type_or_ids, columns) -> dict:
         """Return one list per column, plus ``"id"``, for many entities.

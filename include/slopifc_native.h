@@ -1590,8 +1590,10 @@ typedef struct SlopIfcTableData {
   uint64_t skipped; /* malformed, dangling or wrongly typed items left out */
 } SlopIfcTableData;
 
-/* Assignments of a product are contiguous: its own sets, then those of its type.
-   type_id is the type object a set is inherited from, or 0. relationship_id
+/* Assignments of a product are contiguous: the sets of its type, then its own,
+   each by relationship ID and then as listed. An occurrence wins over its type:
+   where sets or properties share a name, take the last one, also when it has no
+   value. Only an unset attribute (kind 9) does not replace one. type_id is the type object a set is inherited from, or 0. relationship_id
    connects the product to the set or the type; it is 0 when the selected entity
    is a type object that lists the set. */
 typedef struct SlopIfcTableProduct { uint64_t id; uint32_t first_assignment, assignment_count; } SlopIfcTableProduct;

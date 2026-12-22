@@ -1,6 +1,5 @@
 using System.Runtime.InteropServices;
 using System.Text;
-using Microsoft.Win32.SafeHandles;
 
 namespace SlopIfc;
 
@@ -117,53 +116,105 @@ public readonly struct IfcTableUnit
     private readonly uint reserved;
 }
 
-/// <summary>A table built and owned by native code. It does not change with the model and outlives it.
-/// Spans point into the table: keep it referenced, and do not dispose it, while a span is in use.</summary>
-public abstract class IfcTable : IDisposable
+/// <summary>Flat rows that refer to each other by index, with one text pool that strings are decoded from on
+/// demand. A table is a copy: it does not change with the model and stays valid after the model is closed.</summary>
+public abstract class IfcTable
 {
     /// <summary>An absent index.</summary>
     public const uint None = uint.MaxValue;
-    private protected readonly TableHandle handle;
-    private protected IfcTable(TableHandle handle) => this.handle = handle;
+    private readonly IfcTableValue[] values;
+    private readonly IfcText[] symbols;
+    private readonly byte[] text;
 
-    private unsafe ref readonly TableData Data => ref *(TableData*)handle.Open();
-    private protected static unsafe ReadOnlySpan<T> Rows<T>(nint pointer, ulong count) where T : unmanaged => new((void*)pointer, checked((int)count));
+    private protected IfcTable(in TableData data)
+    {
+        values = Copy<IfcTableValue>(data.Values, data.ValueCount);
+        symbols = Copy<IfcText>(data.Symbols, data.SymbolCount);
+        text = Copy<byte>(data.Text, data.TextLength);
+        Skipped = data.Skipped;
+    }
+    private protected static unsafe T[] Copy<T>(nint rows, ulong count) where T : unmanaged =>
+        new ReadOnlySpan<T>((void*)rows, checked((int)count)).ToArray();
 
     /// <summary>Every value of the table.</summary>
-    public ReadOnlySpan<IfcTableValue> AllValues => Rows<IfcTableValue>(Data.Values, Data.ValueCount);
+    public ReadOnlySpan<IfcTableValue> AllValues => values;
     /// <summary>Items the file refers to but that are absent, malformed or of a wrong type, and were left out.</summary>
-    public ulong Skipped => Data.Skipped;
+    public ulong Skipped { get; }
     /// <summary>The items of a list or typed value; empty for other kinds.</summary>
     public ReadOnlySpan<IfcTableValue> Items(in IfcTableValue value) =>
         value.Kind is IfcTableValueKind.List or IfcTableValueKind.Typed ? AllValues.Slice(value.FirstItem, value.ItemCount) : default;
-    public ReadOnlySpan<byte> GetUtf8(IfcText text) => Rows<byte>(Data.Text, Data.TextLength).Slice((int)text.Offset, (int)text.Length);
+    public ReadOnlySpan<byte> GetUtf8(IfcText text) => this.text.AsSpan((int)text.Offset, (int)text.Length);
+    /// <summary>Compares without decoding the text.</summary>
+    private protected bool IsNamed(IfcText text, string name)
+    {
+        var bytes = GetUtf8(text);
+        // UTF-8 has at least one byte for each UTF-16 unit and at most three.
+        if (bytes.Length < name.Length || bytes.Length > 3 * name.Length) return false;
+        Span<byte> wanted = name.Length <= 128 ? stackalloc byte[3 * name.Length] : new byte[3 * name.Length];
+        return bytes.SequenceEqual(wanted[..Encoding.UTF8.GetBytes(name, wanted)]);
+    }
     /// <summary>A new string on every call.</summary>
     public string GetString(IfcText text) => Encoding.UTF8.GetString(GetUtf8(text));
     /// <summary>The name of an entity type or measure.</summary>
-    public string GetSymbol(uint symbol) => GetString(Rows<IfcText>(Data.Symbols, Data.SymbolCount)[checked((int)symbol)]);
-    public void Dispose() => handle.Dispose();
+    public string GetSymbol(uint symbol) => GetString(symbols[symbol]);
 }
 
 /// <summary>Every property and quantity set of the selected products as flat rows. Sets, properties and
 /// units that products share are in the table once. Values are as authored: nothing is merged or converted.</summary>
 public sealed class IfcPropertyTable : IfcTable
 {
-    internal IfcPropertyTable(TableHandle handle) : base(handle) { }
-    private unsafe ref readonly PropertyTableView View => ref *(PropertyTableView*)handle.Open();
+    private readonly IfcTableProduct[] products;
+    private readonly IfcTableAssignment[] assignments;
+    private readonly IfcTableSet[] sets;
+    private readonly uint[] members;
+    private readonly IfcTableProperty[] properties;
+    private readonly IfcTableUnit[] units;
 
-    public ReadOnlySpan<IfcTableProduct> Products => Rows<IfcTableProduct>(View.Products, View.ProductCount);
-    public ReadOnlySpan<IfcTableAssignment> Assignments => Rows<IfcTableAssignment>(View.Assignments, View.AssignmentCount);
-    public ReadOnlySpan<IfcTableSet> Sets => Rows<IfcTableSet>(View.Sets, View.SetCount);
-    public ReadOnlySpan<IfcTableProperty> Properties => Rows<IfcTableProperty>(View.Properties, View.PropertyCount);
-    public ReadOnlySpan<IfcTableUnit> Units => Rows<IfcTableUnit>(View.Units, View.UnitCount);
+    internal IfcPropertyTable(in PropertyTableView view) : base(view.Data)
+    {
+        products = Copy<IfcTableProduct>(view.Products, view.ProductCount);
+        assignments = Copy<IfcTableAssignment>(view.Assignments, view.AssignmentCount);
+        sets = Copy<IfcTableSet>(view.Sets, view.SetCount);
+        members = Copy<uint>(view.Members, view.MemberCount);
+        properties = Copy<IfcTableProperty>(view.Properties, view.PropertyCount);
+        units = Copy<IfcTableUnit>(view.Units, view.UnitCount);
+    }
 
-    /// <summary>The product's own sets, then those of its type.</summary>
+    public ReadOnlySpan<IfcTableProduct> Products => products;
+    public ReadOnlySpan<IfcTableAssignment> Assignments => assignments;
+    public ReadOnlySpan<IfcTableSet> Sets => sets;
+    public ReadOnlySpan<IfcTableProperty> Properties => properties;
+    public ReadOnlySpan<IfcTableUnit> Units => units;
+
+    /// <summary>The sets of the product's type, then its own. Where sets or properties share a name, the last one
+    /// is the product's value, so an occurrence wins over its type. <see cref="Find"/> applies this rule.</summary>
     public ReadOnlySpan<IfcTableAssignment> AssignmentsOf(in IfcTableProduct product) => Assignments.Slice((int)product.FirstAssignment, (int)product.AssignmentCount);
+    /// <summary>The property or quantity with this name in the product's sets with this name, for example
+    /// <c>Pset_WallCommon</c> and <c>FireRating</c>. The product's own property wins over that of its type, also
+    /// when it has no value. Null when there is none.</summary>
+    public IfcTableProperty? Find(in IfcTableProduct product, string set, string property)
+    {
+        var assigned = AssignmentsOf(product);
+        for (var a = assigned.Length - 1; a >= 0; a--)
+        {
+            ref readonly var candidate = ref sets[assigned[a].Set];
+            if (!IsNamed(candidate.Name, set)) continue;
+            var held = Members(candidate);
+            for (var m = held.Length - 1; m >= 0; m--)
+            {
+                ref readonly var found = ref properties[held[m]];
+                // An unset attribute of a predefined set says nothing, unlike a property without a value.
+                if (found.Kind == IfcPropertyKind.Attribute && Values(found)[0].Kind == IfcTableValueKind.Omitted) continue;
+                if (IsNamed(found.Name, property)) return found;
+            }
+        }
+        return null;
+    }
     /// <summary>Indices into <see cref="Properties"/>.</summary>
     public ReadOnlySpan<uint> Members(in IfcTableSet set) => Members(set.FirstMember, set.MemberCount);
     /// <summary>Indices into <see cref="Properties"/> of a complex property or quantity; at most 32 levels deep.</summary>
     public ReadOnlySpan<uint> Members(in IfcTableProperty property) => Members(property.FirstMember, property.MemberCount);
-    private ReadOnlySpan<uint> Members(uint first, uint count) => Rows<uint>(View.Members, View.MemberCount).Slice((int)first, (int)count);
+    private ReadOnlySpan<uint> Members(uint first, uint count) => members.AsSpan((int)first, (int)count);
     /// <summary>The values that <see cref="IfcPropertyKind"/> documents for the property's kind.</summary>
     public ReadOnlySpan<IfcTableValue> Values(in IfcTableProperty property) => AllValues.Slice((int)property.FirstValue, (int)property.ValueCount);
 
@@ -171,11 +222,8 @@ public sealed class IfcPropertyTable : IfcTable
     /// <see cref="IfcTableProperty.Name"/> instead of decoding them. Null when nothing has that name.</summary>
     public IfcText? FindName(string name)
     {
-        var wanted = Encoding.UTF8.GetBytes(name);
-        foreach (ref readonly var set in Sets)
-            if (set.Name.Length == wanted.Length && GetUtf8(set.Name).SequenceEqual(wanted)) return set.Name;
-        foreach (ref readonly var property in Properties)
-            if (property.Name.Length == wanted.Length && GetUtf8(property.Name).SequenceEqual(wanted)) return property.Name;
+        foreach (ref readonly var set in Sets) if (IsNamed(set.Name, name)) return set.Name;
+        foreach (ref readonly var property in Properties) if (IsNamed(property.Name, name)) return property.Name;
         return null;
     }
 }
@@ -194,9 +242,8 @@ public readonly record struct IfcColumn
 /// <summary>Chosen attributes of many entities, column by column.</summary>
 public sealed class IfcColumnTable : IfcTable
 {
-    internal unsafe IfcColumnTable(TableHandle handle) : base(handle)
+    internal IfcColumnTable(in ColumnTableView view) : base(view.Data)
     {
-        ref readonly var view = ref *(ColumnTableView*)handle.Open();
         (EntityCount, ColumnCount) = (checked((int)view.EntityCount), checked((int)view.ColumnCount));
     }
     public int EntityCount { get; }
@@ -243,22 +290,6 @@ internal unsafe struct NativeColumn
     public uint NameLength, Index;
 }
 
-internal sealed class TableHandle : SafeHandleZeroOrMinusOneIsInvalid
-{
-    private readonly bool columns;
-    internal TableHandle(nint pointer, bool columns) : base(true) { this.columns = columns; SetHandle(pointer); }
-    internal nint Open()
-    {
-        ObjectDisposedException.ThrowIf(IsClosed, typeof(IfcTable));
-        return handle;
-    }
-    protected override bool ReleaseHandle()
-    {
-        if (columns) TableNative.ColumnsClose(handle); else TableNative.PropertiesClose(handle);
-        return true;
-    }
-}
-
 internal static unsafe partial class TableNative
 {
     [LibraryImport(Native.Library, EntryPoint = "slopifc_property_table_create")] internal static partial uint Properties(ModelHandle model, ulong* ids, ulong count, uint all, uint includeType, nint token, out nint table);
@@ -267,6 +298,18 @@ internal static unsafe partial class TableNative
     [LibraryImport(Native.Library, EntryPoint = "slopifc_column_table_close")] internal static partial void ColumnsClose(nint table);
     [LibraryImport(Native.Library, EntryPoint = "slopifc_native_edit_property_table")] internal static partial uint EditProperties(EditModelHandle model, ulong* ids, ulong count, uint all, uint includeType, nint token, out nint table, out nint error);
     [LibraryImport(Native.Library, EntryPoint = "slopifc_native_edit_column_table")] internal static partial uint EditColumns(EditModelHandle model, ulong* ids, ulong count, NativeColumn* columns, ulong columnCount, nint token, out nint table, out nint error);
+
+    /// <summary>Copies a finished native table and frees it, so no managed object depends on native memory.</summary>
+    internal static IfcPropertyTable TakeProperties(nint table)
+    {
+        try { return new(*(PropertyTableView*)table); }
+        finally { PropertiesClose(table); }
+    }
+    internal static IfcColumnTable TakeColumns(nint table)
+    {
+        try { return new(*(ColumnTableView*)table); }
+        finally { ColumnsClose(table); }
+    }
 
     /// <summary>The columns with their names in one buffer. <see cref="Locate"/> then turns the offsets into pointers.</summary>
     internal static NativeColumn[] Pack(ReadOnlySpan<IfcColumn> columns, out byte[] names)
@@ -309,7 +352,7 @@ public sealed partial class IfcModel
             using var cancellation = cancellationToken.CanBeCanceled ? new NativeCancellationScope(cancellationToken) : null;
             Native.Check(TableNative.Properties(handle, ids, (ulong)count, all, includeType ? 1u : 0u,
                 cancellation?.Handle.DangerousGetHandle() ?? 0, out var table), cancellationToken);
-            return new(new(table, false));
+            return TableNative.TakeProperties(table);
         }
     }
     /// <summary>Attributes of many entities in one call. Throws when the file lacks an ID or no type in the
@@ -329,7 +372,7 @@ public sealed partial class IfcModel
                 TableNative.Locate(rows, columns.Length, text);
                 Native.Check(TableNative.Columns(handle, ids, (ulong)expressIds.Length, rows, (ulong)columns.Length,
                     cancellation?.Handle.DangerousGetHandle() ?? 0, out var table), cancellationToken);
-                return new(new(table, true));
+                return TableNative.TakeColumns(table);
             }
         }
     }
@@ -346,7 +389,7 @@ internal sealed partial class EditReader
             var status = TableNative.EditProperties(handle, ids, (ulong)expressIds.Length, all ? 1u : 0u, includeType ? 1u : 0u,
                 cancellation.Pointer, out var table, out var error);
             EditNative.Check(status, error, cancellationToken);
-            return new(new(table, false));
+            return TableNative.TakeProperties(table);
         }
     }
     public unsafe IfcColumnTable ReadColumns(ReadOnlySpan<ulong> expressIds, ReadOnlySpan<IfcColumn> columns, CancellationToken cancellationToken)
@@ -361,7 +404,7 @@ internal sealed partial class EditReader
             var status = TableNative.EditColumns(handle, ids, (ulong)expressIds.Length, rows, (ulong)columns.Length,
                 cancellation.Pointer, out var table, out var error);
             EditNative.Check(status, error, cancellationToken);
-            return new(new(table, true));
+            return TableNative.TakeColumns(table);
         }
     }
 }

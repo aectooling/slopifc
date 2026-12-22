@@ -96,6 +96,7 @@ entities at once, from a parsed file or an `EditableFile`, without NumPy:
 with slopifc.open("model.ifc") as f:
     psets = f.psets()                    # every IfcProduct
     psets[42]["Pset_WallCommon"]["FireRating"]
+    f.psets("IfcWall")
     f.psets([42, 43], include_type=False)
     columns = f.table("IfcWall", ["GlobalId", "Name", "Tag"])
     list(zip(columns["id"], columns["Name"]))
@@ -109,11 +110,14 @@ their attributes; complex ones have their members under `"properties"`. Booleans
 are `bool` and an unknown logical is `"UNKNOWN"`. Differences from IfcOpenShell:
 `"type"` is the upper-case name that `Entity.type` returns, references and units
 are Express IDs, reference properties are included, and only products, other
-objects and type objects have sets here, not materials or profiles. Products
-that share a set get their own dict, but lists and nested dicts in it are shared,
-so do not change those in place.
+objects and type objects have sets here, not materials or profiles.
 
-`table()` returns `"id"` and one list per column. Columns are attribute names,
+A property without a value is `None`, and it still hides the type's value. Sets
+without a name are merged under `""`. In IFC4X3 files the `Specification` of a
+property appears as `"Description"`.
+
+Both calls take a type name with its subtypes, Express IDs or entities of the same
+file. `table()` returns `"id"` and one list per column. Columns are attribute names,
 positions or `"type"`. Values are as in the table above, except that a reference
 is an Express ID, and `None` stands in for an attribute the entity does not have.
 

@@ -1,5 +1,6 @@
 """Property tables and attribute columns: File.psets() and File.table()."""
 
+import copy
 import ctypes
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -89,6 +90,8 @@ def test_psets_selection(model):
     assert list(model.psets([3, 1])) == [3, 1]
     assert model.psets([model.by_id(3)]) == {3: DOOR}
     assert model.psets(model.fast_by_type_ids("IfcDoor")) == {3: DOOR}
+    assert model.psets("IfcDoor") == {3: DOOR}
+    assert model.psets("IfcElement") == model.psets()
     # A type object has its own sets; without them a wall has only its own.
     assert model.psets([2]) == {2: {"Shared": {"Name": "inherited", "Range": WALL["Shared"]["Range"], "id": 11}}}
     assert "Range" not in model.psets([1], include_type=False)[1]["Shared"]
@@ -99,13 +102,61 @@ def test_psets_selection(model):
             model.psets(bad)
 
 
-def test_products_do_not_share_set_dicts():
-    source = MODEL.replace(b"(#1),#10)", b"(#1,#3),#10)")
+def test_entities_of_another_file_are_refused(model):
+    with slopifc.open_bytes(MODEL) as other:
+        for call in (lambda: model.psets([other.by_id(3)]), lambda: model.table([1, other.by_id(3)], ["Name"])):
+            with pytest.raises(ValueError, match="#3 is an entity of another file"):
+                call()
+
+
+def test_products_do_not_share_values():
+    source = MODEL.replace(b"(#1),#10)", b"(#1,#3),#10)").replace(b"(#21,#26));", b"(#21,#26,#25,#22));")
     with slopifc.open_bytes(source) as model:
         result = model.psets(include_type=False)
-        assert result[1]["Shared"] == result[3]["Shared"]
-        result[1]["Shared"]["Name"] = "changed"
-        assert result[3]["Shared"]["Name"] == "own"
+        first, second = result[1]["Shared"], result[3]["Shared"]
+        untouched = copy.deepcopy(second)
+        assert first == second
+        first["Name"] = "changed"
+        first["Choice"].append("c")
+        first["Group"]["properties"]["Range"]["Name"] = "changed"
+        first["Group"]["properties"]["Choice"].clear()
+        assert second == untouched
+
+
+def test_shared_nesting_does_not_multiply():
+    # Each level holds the next one ten times under ten names: 10^20 paths.
+    leaves = "".join(f"#{1000 + 20 * level + i}=IFCCOMPLEXPROPERTY('{i}',$,'u',({next_level}));\n"
+                     for level in range(20)
+                     for next_level in [",".join(f"#{1020 + 20 * level + j}" for j in range(10)) if level < 19 else "#20"]
+                     for i in range(10))
+    source = MODEL.replace(b"(#20,#21,#22,#23));", b"(#1000));").replace(b"#60=", leaves.encode() + b"#60=")
+    with slopifc.open_bytes(source) as model:
+        value = model.psets([1])[1]["Shared"]["0"]
+        for _ in range(19):
+            assert len(value["properties"]) == 10
+            value = value["properties"]["9"]
+        assert value["properties"] == {"Name": "own"}
+
+
+def test_precedence_of_equal_names():
+    source = MODEL.replace(b"#60=", b"""\
+#71=IFCPROPERTYSET('f',$,'Shared',$,(#72));
+#72=IFCPROPERTYSINGLEVALUE('Name',$,$,$);
+#73=IFCPROPERTYSET('g',$,$,$,(#21));
+#74=IFCPROPERTYSET('h',$,$,$,(#72));
+#75=IFCRELDEFINESBYPROPERTIES('r8',$,$,$,(#1,#1),IFCPROPERTYSETDEFINITIONSET((#74,#71,#73)));
+#60=""").replace(b"(#11),$,$,$,.STANDARD.", b"(#13,#10,#11),$,$,$,.STANDARD.")
+    with slopifc.open_bytes(source) as model:
+        # Between sets of a type, the one it lists last wins.
+        assert model.psets([2])[2]["Shared"]["Name"] == "inherited"
+        result = model.psets([1])[1]
+        # A property without a value is None and hides the type's value.
+        assert result["Shared"]["Name"] is None and result["Shared"]["id"] == 71
+        # Sets without a name are merged under "".
+        assert result[""] == {"Name": None, "id": 73, "Flag": True}
+    source = source.replace(b"(#13,#10,#11)", b"(#13,#11,#10)")
+    with slopifc.open_bytes(source) as model:
+        assert model.psets([2])[2]["Shared"]["Name"] == "own"
 
 
 def test_the_later_of_two_own_sets_with_one_name_wins():
@@ -132,8 +183,8 @@ def test_table_gives_columns(model):
     assert model.table([50], ["RelatedObjects", "RelatingPropertyDefinition"]) == {
         "id": [50], "RelatedObjects": [[1]], "RelatingPropertyDefinition": [10]}
     assert model.table([], ["Name"]) == {"id": [], "Name": []}
-    with pytest.raises((ValueError, slopifc.IfcEditError), match="UnknownAttribute"):
-        model.table([1], ["Nmae"])
+    with pytest.raises((ValueError, slopifc.IfcEditError), match='UnknownAttribute: "Nmae"'):
+        model.table([1], ["Name", "Nmae"])
     with pytest.raises(KeyError, match="999"):
         model.table([999], ["Name"])
     for bad in ("Name", [""], [-1], [None]):

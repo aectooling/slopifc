@@ -609,13 +609,19 @@ pub fn fail(out: ?*?*Error, err: anyerror, context: Context) Status {
     if (context.file) |file| if (file_error.describe(&owned.message, err, file.action, file.path)) |reason| {
         owned.view.reason = .from(reason);
     };
-    if (err == error.UnknownEntity) if (context.guid) |guid| {
-        const shown = guid[0..@min(guid.len, 64)];
-        const reason = std.fmt.bufPrint(&owned.message, "{s}: GlobalId \"{f}\"{s}", .{
-            @errorName(err), std.zig.fmtString(shown), if (shown.len == guid.len) "" else "...",
+    const unknown: ?struct { []const u8, []const u8 } = switch (err) {
+        error.UnknownEntity => if (context.guid) |guid| .{ "GlobalId ", guid } else null,
+        error.UnknownAttribute => if (context.attribute_name) |name| .{ "", name } else null,
+        else => null,
+    };
+    if (unknown) |found| {
+        const kind, const name = found;
+        const shown = name[0..@min(name.len, 64)];
+        const reason = std.fmt.bufPrint(&owned.message, "{s}: {s}\"{f}\"{s}", .{
+            @errorName(err), kind, std.zig.fmtString(shown), if (shown.len == name.len) "" else "...",
         }) catch unreachable;
         owned.view.reason = .from(reason);
-    };
+    }
     if (context.detail) |detail| {
         const v = &owned.view;
         v.entity_id = detail.entity;

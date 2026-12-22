@@ -96,20 +96,31 @@ assignments, sets, properties, units and values are arrays of fixed-size rows
 that refer to each other by index, with one text pool. Each set, property and
 unit is in the table once, however many products share it, so its size follows
 the file and not the number of assignments. Equal text has an equal range in the
-pool: find a name once, then compare integers. A table owns its memory, outlives
-the model and does not change when the model is edited.
+pool: find a name once, then compare integers. A table does not change when the
+model is edited and stays valid after the model is closed. In C it owns native
+memory until its close call; Python and .NET copy it and free the native table.
 
 | Binding | Property sets | Attribute columns |
 | --- | --- | --- |
-| Python | `File.psets(ids=None)` | `File.table(type_or_ids, columns)` |
+| Python | `File.psets(type_or_ids=None)` | `File.table(type_or_ids, columns)` |
 | .NET | `ReadProperties(...)` | `ReadColumns(ids, columns)` |
 | C | `slopifc_property_table_create` | `slopifc_column_table_create` |
 | C, edited model | `slopifc_native_edit_property_table` | `slopifc_native_edit_column_table` |
 
-Values, measure types, units, order and provenance are those of the batch. A set
-inherited from a type names the type object and the `IfcRelDefinesByType`. The
-tables differ from the batch in these ways:
+An occurrence wins over its type, property by property. The assignments of a
+product are in that order: first the sets of its type, then its own. Each group is
+ordered by relationship ID and then as the relationship or type lists the sets. So
+where sets or properties share a name, the last one is the product's value. This is
+the order in which IfcOpenShell's `get_psets` applies them. A property without a
+value also wins over the type's value, while an unset attribute of a predefined set
+does not. `psets()` in Python and `Find` in .NET apply the rule; the rows themselves
+are not merged.
 
+Values, measure types, units and provenance are those of the batch. A set inherited
+from a type names the type object and the `IfcRelDefinesByType`. The tables differ
+from the batch in these ways:
+
+- The batch orders assignments by the position of the sets in the file.
 - A malformed, dangling or wrongly typed item is left out and counted in
   `skipped`. It does not fail the table. Without skipped items nothing is missing.
 - An attribute that the record or its schema lacks is a `missing` value.
@@ -120,6 +131,7 @@ tables differ from the batch in these ways:
   properties of kind `attribute`.
 - The table has no descriptions of sets, quantities and single, enumerated and
   list properties, and no quantity formulas. An unnamed set has an empty name.
+- The `Specification` of an IFC4X3 property is its `Description` value.
 - An ID that the file lacks is an error, because the caller gave it.
 - Materials and project units are not in the table. A material is a tree of
   layers, profiles or constituents and has no name and value. Query a batch.

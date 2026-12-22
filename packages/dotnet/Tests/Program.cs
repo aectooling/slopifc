@@ -195,8 +195,8 @@ void SameSemantics(IIfcReader reader, ulong[] ids, string label)
     ulong[] products = [.. reader.QueryType("IfcProduct").Select(entity => entity.ExpressId)];
     foreach (var includeType in new[] { true, false })
     {
-        using var table = reader.ReadProperties(products, includeType);
-        using var all = reader.ReadProperties(includeType);
+        var table = reader.ReadProperties(products, includeType);
+        var all = reader.ReadProperties(includeType);
         TableChecks.Same(table, all);
         comparedProperties += TableChecks.SameAsBatch(table, reader.QuerySemanticBatch(products, includeType));
     }
@@ -296,7 +296,8 @@ Check(comparedProperties > 60, $"table parity covered {comparedProperties} prope
         table = eager.ReadProperties([ulong.MaxValue]);
         cells = eager.ReadColumns([ulong.MaxValue, 20], ["type", "NominalValue", 0]);
         Throws<IfcException>(() => eager.ReadProperties([999]));
-        Throws<IfcException>(() => eager.ReadColumns([20], ["Nmae"]));
+        try { eager.ReadColumns([20], ["Name", "Nmae"]); Check(false, "misspelt column"); }
+        catch (IfcException error) { Check(error.Message.Contains("\"Nmae\""), "a misspelt column is named: " + error.Message); }
         using var cancelled = new CancellationTokenSource();
         cancelled.Cancel();
         Throws<OperationCanceledException>(() => eager.ReadProperties(cancellationToken: cancelled.Token));
@@ -312,10 +313,6 @@ Check(comparedProperties > 60, $"table parity covered {comparedProperties} prope
     Check(cells.GetString(cells.Column(0)[0].Text) == "IFCWALL" && cells.Column(1)[0].Kind == IfcTableValueKind.Missing &&
         cells.GetString(cells.Column(1)[1].Text) == "It's λ" && cells.GetString(cells.Column(2)[0].Text) == "wall", "columns");
     Throws<ArgumentOutOfRangeException>(() => cells.Column(3));
-    table.Dispose();
-    cells.Dispose();
-    Throws<ObjectDisposedException>(() => _ = table.Products.Length);
-    Throws<ObjectDisposedException>(() => _ = cells.Column(0).Length);
 }
 using (var live = IfcEditModel.Open(Path.Combine(AppContext.BaseDirectory, "demo.ifc")))
 {
@@ -323,16 +320,77 @@ using (var live = IfcEditModel.Open(Path.Combine(AppContext.BaseDirectory, "demo
     using var saved = IfcModel.Open(live.SaveBuffered().Bytes);
     ulong[] ids = [.. saved.QueryType("IfcRoot").Select(entity => entity.ExpressId)];
     IfcColumn[] columns = ["type", "GlobalId", "Name", "OwnerHistory", "HasProperties"];
-    using var edited = live.ReadProperties();
-    using var reopened = saved.ReadProperties();
+    var edited = live.ReadProperties();
+    var reopened = saved.ReadProperties();
     TableChecks.Same(reopened, edited);
     Check(edited.FindName("Saved") is not null, "edited table has the new set");
-    using var editedCells = live.ReadColumns(ids, columns);
-    using var savedCells = saved.ReadColumns(ids, columns);
+    var editedCells = live.ReadColumns(ids, columns);
+    var savedCells = saved.ReadColumns(ids, columns);
     TableChecks.SameValues(savedCells, editedCells);
     Throws<IfcEditException>(() => live.ReadProperties([999_999]));
+    try { live.ReadColumns([20], ["Nmae"]); Check(false, "misspelt column in an edited model"); }
+    catch (IfcEditException error) { Check(error.Message.Contains("\"Nmae\""), "a misspelt column is named: " + error.Message); }
 }
-
+// An occurrence wins over its type, property by property, also with a property that has no value.
+using (var model = IfcModel.Open("""
+    ISO-10303-21;
+    HEADER;
+    FILE_SCHEMA(('IFC4'));
+    ENDSEC;
+    DATA;
+    #1=IFCWALL('wall',$,$,$,$,$,$,$,$);
+    #2=IFCWALLTYPE('type',$,$,$,$,(#10,#13),$,$,$,.STANDARD.);
+    #10=IFCPROPERTYSET('a',$,'Pset_WallCommon',$,(#20,#21,#22));
+    #11=IFCPROPERTYSET('b',$,'Pset_WallCommon',$,(#23,#24));
+    #12=IFCELEMENTQUANTITY('c',$,'Größe',$,$,(#25));
+    #13=IFCDOORLININGPROPERTIES('d',$,'Lining',$,50.,$,$,$,$,$,$,$,$,$,$,$,$);
+    #14=IFCDOORLININGPROPERTIES('e',$,'Lining',$,$,20.,$,$,$,$,$,$,$,$,$,$,$);
+    #20=IFCPROPERTYSINGLEVALUE('FireRating',$,IFCLABEL('EI30'),$);
+    #21=IFCPROPERTYSINGLEVALUE('IsExternal',$,IFCBOOLEAN(.T.),$);
+    #22=IFCPROPERTYSINGLEVALUE('Status',$,IFCLABEL('type'),$);
+    #23=IFCPROPERTYSINGLEVALUE('FireRating',$,IFCLABEL('EI90'),$);
+    #24=IFCPROPERTYSINGLEVALUE('Status',$,$,$);
+    #25=IFCQUANTITYLENGTH('Höhe',$,$,2.5,$);
+    #30=IFCRELDEFINESBYPROPERTIES('p',$,$,$,(#1),#11);
+    #31=IFCRELDEFINESBYPROPERTIES('q',$,$,$,(#1),#12);
+    #32=IFCRELDEFINESBYPROPERTIES('r',$,$,$,(#1),#14);
+    #33=IFCRELDEFINESBYTYPE('t',$,$,$,(#1),#2);
+    ENDSEC;
+    END-ISO-10303-21;
+    """u8))
+{
+    var table = model.ReadProperties();
+    IfcTableValue? Value(string set, string name) => table.Find(table.Products[0], set, name) is { } found ? table.Values(found)[0] : null;
+    Check(table.GetString(Value("Pset_WallCommon", "FireRating")!.Value.Text) == "EI90", "the occurrence's value wins");
+    Check(table.GetString(Value("Pset_WallCommon", "IsExternal")!.Value.Text) == "T", "the type's value is inherited");
+    Check(Value("Pset_WallCommon", "Status")!.Value.Kind == IfcTableValueKind.Omitted, "a property without a value hides the type's");
+    Check(Value("Größe", "Höhe")!.Value.Real == 2.5, "a quantity by a name outside ASCII");
+    Check(Value("Lining", "LiningDepth")!.Value.Real == 50 && Value("Lining", "LiningThickness")!.Value.Real == 20, "attributes of predefined sets");
+    Check(Value("Pset_WallCommon", "Nope") is null && Value("Nope", "FireRating") is null, "nothing to find");
+}
+// Tables own no native memory: a collection during or before their last use changes nothing. The
+// tables are large, so that memory freed too early would be unmapped or reused.
+{
+    const int walls = 50_000;
+    var text = new StringBuilder("ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n");
+    for (var id = 1; id <= walls; id++) text.Append($"#{id}=IFCWALL('{id}',$,'Wall number {id}',$,$,$,$,$,$);\n");
+    using var model = IfcModel.Open(Encoding.UTF8.GetBytes(text.Append("ENDSEC;\nEND-ISO-10303-21;\n").ToString()));
+    ulong[] ids = [.. Enumerable.Range(1, walls).Select(id => (ulong)id)];
+    static void Collect() { GC.Collect(); GC.WaitForPendingFinalizers(); }
+    for (var round = 0; round < 3; round++)
+    {
+        ulong sum = 0, rows = 0;
+        foreach (ref readonly var product in model.ReadProperties().Products)
+        {
+            if (rows++ == 10) Collect();
+            sum += product.ExpressId;
+        }
+        Check(sum == (ulong)walls * (walls + 1) / 2, "products of a table that nothing else refers to");
+        var names = model.ReadColumns(ids, ["Name"]).Column(0);
+        Collect();
+        Check(names[walls - 1].Text.Length == (uint)$"Wall number {walls}".Length, "cells of a table that nothing else refers to");
+    }
+}
 // Workstream 3: live geometry on created and edited models, IDS, clash detection and BIM authoring.
 static long Triangles(GeometrySnapshot s, ulong id)
 {

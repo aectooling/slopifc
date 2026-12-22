@@ -29,12 +29,7 @@ pub const Table = struct {
 /// Fails for an ID the file lacks and for a name no type in the schema has.
 pub fn build(allocator: std.mem.Allocator, schema: Schema, source: reader.Source, ids: []const u64, columns: []const Column, poll: Poll) Error!Table {
     if (poll) |token| try token.check();
-    for (columns) |column| {
-        if (column.name.len == 0 or isType(column)) continue;
-        for (0..schema.entityCount()) |type_id| {
-            if (schema.attrIndex(@intCast(type_id), column.name) != null) break;
-        } else return error.UnknownAttribute;
-    }
+    if (unknownName(schema, columns) != null) return error.UnknownAttribute;
     const cells = std.math.mul(usize, ids.len, columns.len) catch return error.ResourceLimit;
     // Checked before the slot table below, whose size also depends on it.
     _ = try table_values.index(cells);
@@ -90,6 +85,17 @@ pub fn build(allocator: std.mem.Allocator, schema: Schema, source: reader.Source
         }
     }
     return .{ .data = writer.finish(), .entity_count = @intCast(ids.len), .column_count = @intCast(columns.len) };
+}
+
+/// The first column name that no type in the schema has.
+pub fn unknownName(schema: Schema, columns: []const Column) ?[]const u8 {
+    for (columns) |column| {
+        if (column.name.len == 0 or isType(column)) continue;
+        for (0..schema.entityCount()) |type_id| {
+            if (schema.attrIndex(@intCast(type_id), column.name) != null) break;
+        } else return column.name;
+    }
+    return null;
 }
 
 fn isType(column: Column) bool {

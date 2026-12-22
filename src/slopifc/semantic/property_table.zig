@@ -22,7 +22,9 @@ pub const Error = table_values.Error || error{ Cancelled, UnknownEntity };
 /// A property that holds more levels than this is left out of its holders.
 pub const max_nesting = 32;
 
-/// One selected entity, in selection order.
+/// One selected entity, in selection order. The sets of its types come first and
+/// its own after them, each by relationship ID and then as authored. So where
+/// sets or properties share a name, the last one is the product's value.
 pub const Product = extern struct { id: u64, first_assignment: u32, assignment_count: u32 };
 /// `type_id` is 0 for a set on the product itself. Otherwise the set is
 /// inherited from that type object. `relationship_id` is the IfcRelDefinesBy...
@@ -133,18 +135,21 @@ const Layout = struct {
     slots: [5]?u16 = @splat(null),
 };
 
-const EdgeKind = enum(u8) { properties, quantities, type };
-/// `relation` equals `subject` for a type object's own HasPropertySets.
+/// One set or type of a subject. `relation` is the ID of the relationship, or 0
+/// for a type object's own HasPropertySets.
 const Edge = struct {
+    relation: u64,
     subject: u32,
-    kind: EdgeKind,
     target: u32,
-    relation: u32,
+    /// Where the relationship lists the target.
+    position: u32,
+    is_type: bool,
     fn less(_: void, left: Edge, right: Edge) bool {
         if (left.subject != right.subject) return left.subject < right.subject;
-        if (left.kind != right.kind) return @backingInt(left.kind) < @backingInt(right.kind);
-        if (left.target != right.target) return left.target < right.target;
-        return left.relation < right.relation;
+        if (left.is_type != right.is_type) return left.is_type;
+        if (left.relation != right.relation) return left.relation < right.relation;
+        if (left.position != right.position) return left.position < right.position;
+        return left.target < right.target; // Two records with one ID.
     }
     fn before(subject: u32, edge: Edge) std.math.Order {
         return std.math.order(subject, edge.subject);
@@ -266,23 +271,49 @@ const Builder = struct {
                 const value = self.source.attribute(row, info.target);
                 if (value != null and value.?.kind() == .omitted) continue;
                 try self.targets(value, info.role);
-                for (self.definitions.items) |definition| try self.edge(row, definition, row, info.role);
+                try self.connect(row, 0, info.role);
                 continue;
             }
             try self.targets(self.source.attribute(row, info.target), info.role);
             if (self.definitions.items.len == 0) continue;
+            const relation = self.source.id(row);
             var subjects = Members.init(self, self.source.attribute(row, info.subjects));
-            while (try subjects.next()) |subject| {
-                for (self.definitions.items) |definition| try self.edge(subject, definition, row, info.role);
-            }
+            while (try subjects.next()) |subject| try self.connect(subject, relation, info.role);
         }
         std.sort.pdq(Edge, self.edges.items, {}, Edge.less);
+        // A relationship that lists an element twice still relates it once.
+        var kept: usize = 0;
+        for (self.edges.items) |next| {
+            if (kept != 0 and std.meta.eql(self.edges.items[kept - 1], next)) continue;
+            self.edges.items[kept] = next;
+            kept += 1;
+        }
+        self.edges.shrinkRetainingCapacity(kept);
         if (self.poll) |token| try token.check();
     }
 
     /// The definitions or type a relationship points at: one reference, a list
     /// of them, or IFC4's IFCPROPERTYSETDEFINITIONSET wrapper around a list.
+    /// One that is listed twice counts at its last place, where it would win.
     fn targets(self: *Builder, value: ?reader.Value, role: Role) Error!void {
+        try self.collect(value, role);
+        const found = self.definitions.items;
+        // `rows` is unused until the sets are read, so it can mark the seen ones.
+        var i = found.len;
+        while (i > 0) {
+            i -= 1;
+            if (self.rows[found[i]] == none) self.rows[found[i]] = @intCast(i);
+        }
+        var kept: usize = 0;
+        for (found, 0..) |row, at| {
+            if (self.rows[row] != at) continue;
+            self.rows[row] = none;
+            found[kept] = row;
+            kept += 1;
+        }
+        self.definitions.shrinkRetainingCapacity(kept);
+    }
+    fn collect(self: *Builder, value: ?reader.Value, role: Role) Error!void {
         const authored = value orelse return self.skip();
         switch (authored.kind()) {
             .ref => try self.target(authored, role),
@@ -307,11 +338,18 @@ const Builder = struct {
         if (!self.is(self.typeOf(row), if (role == .defines_type) .type_object else .definition)) return self.skip();
         try self.definitions.append(self.allocator, row);
     }
-    fn edge(self: *Builder, subject: u32, target_row: u32, relation: u32, role: Role) Error!void {
-        try self.tick();
-        const kind: EdgeKind = if (role == .defines_type) .type else if (self.is(self.typeOf(target_row), .quantity_set)) .quantities else .properties;
-        if (self.edges.items.len >= self.options.max_assignments) return error.ResourceLimit;
-        try self.edges.append(self.allocator, .{ .subject = subject, .kind = kind, .target = target_row, .relation = relation });
+    fn connect(self: *Builder, subject: u32, relation: u64, role: Role) Error!void {
+        for (self.definitions.items, 0..) |definition, position| {
+            try self.tick();
+            if (self.edges.items.len >= self.options.max_assignments) return error.ResourceLimit;
+            try self.edges.append(self.allocator, .{
+                .relation = relation,
+                .subject = subject,
+                .target = definition,
+                .position = @intCast(position),
+                .is_type = role == .defines_type,
+            });
+        }
     }
 
     /// Rows a list refers to. Anything that is not a reference to an existing
@@ -350,14 +388,13 @@ const Builder = struct {
         const position = try index(self.out.products.items.len);
         const first = try index(self.out.assignments.items.len);
         for (self.edgesOf(row)) |edge_| {
-            if (edge_.kind != .type) {
-                try self.assign(position, edge_, if (edge_.relation == row) 0 else self.source.id(edge_.relation), 0);
+            if (!edge_.is_type) {
+                try self.assign(position, edge_.target, edge_.relation, 0);
                 continue;
             }
-            const relationship = self.source.id(edge_.relation);
             const type_id = self.source.id(edge_.target);
             for (self.edgesOf(edge_.target)) |inherited| {
-                if (inherited.kind != .type) try self.assign(position, inherited, relationship, type_id);
+                if (!inherited.is_type) try self.assign(position, inherited.target, edge_.relation, type_id);
             }
         }
         try self.out.products.append(self.allocator, .{
@@ -370,14 +407,14 @@ const Builder = struct {
         const first, const end = std.sort.equalRange(Edge, self.edges.items, row, Edge.before);
         return self.edges.items[first..end];
     }
-    fn assign(self: *Builder, position: u32, edge_: Edge, relationship: u64, type_id: u64) Error!void {
+    fn assign(self: *Builder, position: u32, set_row: u32, relationship: u64, type_id: u64) Error!void {
         try self.tick();
         if (self.out.assignments.items.len >= self.options.max_assignments) return error.ResourceLimit;
         try self.out.assignments.append(self.allocator, .{
             .relationship_id = relationship,
             .type_id = type_id,
             .product = position,
-            .set = try self.set(edge_.target),
+            .set = try self.set(set_row),
         });
     }
 
