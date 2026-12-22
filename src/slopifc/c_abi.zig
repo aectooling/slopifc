@@ -128,7 +128,7 @@ pub export fn slopifc_version() [*:0]const u8 {
 }
 
 pub export fn slopifc_c_abi_version() u32 {
-    return 7;
+    return 8;
 }
 
 /// Copies `data`; caller may free immediately.
@@ -416,12 +416,35 @@ pub export fn slopifc_python_file_schema(file: ?*IfcFile, out: ?*?[*:0]u8) void 
     pythonFileSchemaWithAllocator(abi_allocator, file, out);
 }
 
-fn pythonEntityTypeWithAllocator(allocator: std.mem.Allocator, file: ?*IfcFile, id: u64, out: ?*?[*:0]u8) void {
-    if (out) |holder| holder.* = entityTypeWithAllocator(allocator, file, id);
+/// Borrowed from the file. ctypes copies it before it gives up the GIL.
+pub export fn slopifc_python_entity_type(file: ?*const IfcFile, id: u64) ?[*:0]const u8 {
+    const f = file orelse return null;
+    const type_id = if (f.rowById(id)) |row| f.typeIdAt(row) else f.types.findId((f.byId(id) orelse return null).type_name) orelse return null;
+    return f.types.name(type_id).ptr;
 }
 
-pub export fn slopifc_python_entity_type(file: ?*IfcFile, id: u64, out: ?*?[*:0]u8) void {
-    pythonEntityTypeWithAllocator(abi_allocator, file, id, out);
+/// True if a supported schema release has an entity of this name.
+pub export fn slopifc_python_is_entity_type(name: [*:0]const u8) bool {
+    for (std.enums.values(Schema)) |schema| if (schema.entityIndex(std.mem.span(name)) != null) return true;
+    return false;
+}
+
+threadlocal var text_buffer: [1024]u8 = undefined;
+
+/// A string attribute by name, or by position where `name` is null, valid until
+/// the next call on this thread. Null for every other value, and for text that
+/// C strings cannot carry or that is long: read those as a descriptor.
+pub export fn slopifc_python_text(file: ?*IfcFile, id: u64, name: ?[*:0]const u8, index: u64) ?[*:0]const u8 {
+    var value: ValueDescriptor = undefined;
+    if (name) |wanted| {
+        if (slopifc_python_query_named_value(file, id, wanted, &value) < 0) return null;
+    } else if (slopifc_entity_query_value(file, id, &.{index}, 1, &value) != VALUE_STATUS.ok) return null;
+    if (value.kind != KIND.string or value.text_len >= text_buffer.len) return null;
+    const text = if (value.text_ptr) |pointer| pointer[0..value.text_len] else "";
+    if (std.mem.indexOfScalar(u8, text, 0) != null) return null;
+    @memcpy(text_buffer[0..text.len], text);
+    text_buffer[text.len] = 0;
+    return text_buffer[0..text.len :0];
 }
 
 fn pythonEntityAttrNameWithAllocator(allocator: std.mem.Allocator, file: ?*IfcFile, id: u64, idx: u64, out: ?*?[*:0]u8) void {
@@ -763,8 +786,9 @@ pub export fn slopifc_entity_query_value(
     return VALUE_STATUS.ok;
 }
 
-/// Copy a bounded range of immediate collection children. Descriptor text is
-/// borrowed until file close; callers must copy it while retaining the file.
+/// Copy a bounded range of immediate collection children, or of the entity's
+/// attributes for an empty path. Descriptor text is borrowed until file close;
+/// callers must copy it while retaining the file.
 /// Errors clear written, and never partially fill the destination.
 pub export fn slopifc_entity_query_children(
     file: ?*IfcFile,
@@ -780,9 +804,19 @@ pub export fn slopifc_entity_query_children(
     count_out.* = 0;
     const f = file orelse return VALUE_STATUS.null_file;
     const inst = lookupEntity(f, id) orelse return VALUE_STATUS.entity_not_found;
-    if (path_len == 0) return VALUE_STATUS.empty_path;
-    const indices = (path orelse return VALUE_STATUS.empty_path)[0..path_len];
     const output = out orelse return VALUE_STATUS.null_output;
+    if (path_len == 0) {
+        const total = slopifc_entity_get_attr_count(f, id);
+        if (start > total) return VALUE_STATUS.child_out_of_range;
+        const count = @min(capacity, @as(usize, @intCast(total - start)));
+        for (output[0..count], start..) |*descriptor, index| {
+            const status = slopifc_entity_query_value(f, id, &.{index}, 1, descriptor);
+            if (status != VALUE_STATUS.ok) return status;
+        }
+        count_out.* = count;
+        return VALUE_STATUS.ok;
+    }
+    const indices = (path orelse return VALUE_STATUS.empty_path)[0..path_len];
     if (inst.args.len == 0) {
         var parent: ValueDescriptor = undefined;
         if (queryTypedValue(f, inst, indices, &parent)) |status| {
@@ -992,6 +1026,41 @@ test "c_abi: surplus arguments are named by position, not after another schema" 
         defer std.testing.allocator.free(std.mem.span(name));
         try std.testing.expectEqualStrings(expected[1], std.mem.span(name));
     }
+}
+
+test "c_abi: text, type and record reads for Python" {
+    const long: [1024]u8 = @splat('x');
+    const src = "ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;#1=IFCCARTESIANPOINT((1.0,2.0));#2=IfcWall('g',$,'\xe9','" ++ &long ++ "',#1,$,$,'a\\X\\00b',.STANDARD.);#4=IFCFACEOUTERBOUND(#1,.T.);ENDSEC;END-ISO-10303-21;";
+    const f = slopifc_open_bytes(src.ptr, src.len) orelse return error.AbiOpenFailed;
+    defer slopifc_close(f);
+    const eql = std.testing.expectEqualStrings;
+    const eq = std.testing.expectEqual;
+
+    try eql("IfcWall", std.mem.span(slopifc_python_entity_type(f, 2).?));
+    try eql("IFCFACEOUTERBOUND", std.mem.span(slopifc_python_entity_type(f, 4).?));
+    try std.testing.expect(slopifc_python_entity_type(f, 9) == null and slopifc_python_entity_type(null, 2) == null);
+
+    try eql("g", std.mem.span(slopifc_python_text(f, 2, "GlobalId", 0).?));
+    try eql("\xe9", std.mem.span(slopifc_python_text(f, 2, null, 2).?));
+    // Too long, a reference, a NUL, an enumeration, no such name, position or file.
+    for ([_]u64{ 1, 3, 4, 7, 8, 9 }) |index| try std.testing.expect(slopifc_python_text(f, 2, null, index) == null);
+    try std.testing.expect(slopifc_python_text(f, 2, "Nope", 0) == null and slopifc_python_text(null, 2, "Name", 0) == null);
+
+    try std.testing.expect(slopifc_python_is_entity_type("IfcWall") and slopifc_python_is_entity_type("IFCALIGNMENT"));
+    try std.testing.expect(!slopifc_python_is_entity_type("IfcNope") and !slopifc_python_is_entity_type("IfcLabel"));
+
+    var record: [4]ValueDescriptor = undefined;
+    var written: usize = undefined;
+    try eq(VALUE_STATUS.ok, slopifc_entity_query_children(f, 2, null, 0, 6, &record, record.len, &written));
+    try eq(@as(usize, 3), written);
+    try eq(KIND.string, record[1].kind);
+    try eq(KIND.enum_, record[2].kind);
+    // Packed records have no argument list of their own.
+    try eq(VALUE_STATUS.ok, slopifc_entity_query_children(f, 4, null, 0, 0, &record, record.len, &written));
+    try eq(@as(usize, 2), written);
+    try eq(KIND.ref_, record[0].kind);
+    try eq(KIND.enum_, record[1].kind);
+    try eq(VALUE_STATUS.child_out_of_range, slopifc_entity_query_children(f, 4, null, 0, 3, &record, record.len, &written));
 }
 
 test "c_abi: subtype queries fail on a schema without tables and exact queries work" {

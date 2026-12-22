@@ -51,6 +51,8 @@ ALLOWLIST = {
     "slopifc_python_close_owned",
     "slopifc_python_file_schema",
     "slopifc_python_entity_type",
+    "slopifc_python_is_entity_type",
+    "slopifc_python_text",
     "slopifc_python_entity_get_attr_name",
     "slopifc_python_query_named_value",
     "slopifc_python_file_validate_json",

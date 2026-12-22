@@ -28,18 +28,25 @@
 - `zigcconvert` output appends when the shell opened the file for appending.
 - A Python transaction that is begun and then dropped no longer locks the model.
 - Read all property and quantity sets, or chosen attributes of many entities, in one call: `File.psets()` and `File.table()` in Python, `ReadProperties` and `ReadColumns` in .NET, and property and column tables in the C ABI. An occurrence's value wins over its type's in `psets()` and in `Find` on the .NET table. They work on parsed and edited models.
+- **Breaking (Python):** every read of a closed file or of its entities raises `RuntimeError("file is closed")`, also when the close interrupts an iteration. Reads returned `""`, `0`, `[]` or `{}`, or raised `KeyError` or `AttributeError`. Geometry calls raised `ValueError`. `File.close()` no longer waits for reads on other threads.
+- **Breaking (Python):** `.T.`, `.F.` and `.U.` are `True`, `False` and `"UNKNOWN"` in attribute reads, `get_info()` and `table()`, as they already were in `psets()`. They were `"T"`, `"F"` and `"U"`.
+- **Breaking (Python):** a type name that no supported schema has raises `ValueError` instead of finding nothing. This covers `by_type`, `fast_by_type_ids`, `table`, `psets` and the `entity_types` of geometry.
+- **Breaking (Python):** all calls check Express IDs in one way. They take entities of the file, integers and decimal strings, and refuse entities of another file, also as values of an edit. A wrong type raises `TypeError`, where some calls raised `ValueError`.
+- Python: entities of one file with the same Express ID are equal and have the same hash.
+- Python: text that is not UTF-8 no longer fails a read. It keeps its bytes as surrogate escapes, and writing it back raises a clear error.
+- Python: reading one attribute takes about half the time or less, `get_info()` less than half, and neither slows down beside a busy Python thread any more. `get_info()` on an edited model reads the record once.
+- Python: open Windows paths of more than 260 characters, stay silent at interpreter exit with an open geometry iterator, and ship type information (`py.typed`).
 - Remove the JSON `QuerySemantics` from .NET. Use `ReadProperties`, or `QuerySemanticBatch` for materials and project units.
 - Prepare native geometry in parallel by default, with the same result for any number of workers. This covers whole models, selections, reports, strict mode and batches. Set `GeometryOptions.Workers` in .NET, `workers` in Python or `workers` in the C options to choose the number; 0 (`None` in Python) is automatic and 1 uses no threads.
 - Whether a product fits the scratch limit of a batch iterator no longer depends on what the mesh cache holds, so more products fit than before. While it retries a product that needs more than half the limit, building a mapped mesh may use up to the scratch limit again.
 - Strict geometry reports always name the reason and the product that failed. Both could be missing in the native bindings and in WebAssembly. Python messages say "geometry preparation failed:" again.
 - Count the products with a body, those emitted and those left out in every geometry result, with diagnostics off too: `products_with_body`, `products_emitted` and `products_left_out` in C, `Products` in .NET and `products` in Python. CLI conversions print a warning when products are left out.
 - Fix normals of mapped items whose last bit depended on whether the mesh cache had room, and batch boundaries that could depend on it.
-- **Breaking, C:** one `slopifc_native_geometry_prepare` with a `SlopIfcGeometryOptions` struct replaces all other prepare functions, and one `slopifc_native_geometry_iterator_create` takes the same options with separate `SlopIfcGeometryBatchLimits`. The native and geometry ABI versions are 2, the Python library's is 7 and the render descriptor is 512 bytes. The Python library returns the same geometry statuses as the native library.
+- **Breaking, C:** one `slopifc_native_geometry_prepare` with a `SlopIfcGeometryOptions` struct replaces all other prepare functions, and one `slopifc_native_geometry_iterator_create` takes the same options with separate `SlopIfcGeometryBatchLimits`. The native and geometry ABI versions are 2, the Python library's is 8 and the render descriptor is 512 bytes. The Python library returns the same geometry statuses as the native library.
 - **Breaking, Python:** `workers` defaults to `None` (automatic) instead of 1.
 - **Breaking, .NET:** geometry failures always throw `IfcGeometryException`, a subclass of `IfcException`.
 - Property and analytic queries finish on files whose nested sets share members. They used to run for hours or fill memory. A product that needs more than 131,072 property nodes or analytic items is `partial`, and what was left out has the status `depth_limit`.
 - Extra arguments of an IFC2X3 record are named by position, such as `_8`, and not after an IFC4 attribute.
-- Python: text that is not UTF-8 no longer raises `UnicodeDecodeError`. Its bytes are kept as surrogate escapes.
 - Python: an editable model names attributes that have no schema name `_0`, as a read-only model does, and not `0`.
 
 ## 0.2.3

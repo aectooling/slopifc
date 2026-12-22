@@ -9,6 +9,7 @@ import threading
 from dataclasses import dataclass
 from numbers import Integral
 
+from . import _lib, _OWNED_GEOMETRY_ITERATOR
 from .geometry import (GeometryOptions, GeometryReport, ProductCounts, _Descriptor, _Options, _RetainedOwner,
                        _check_workers, _configure, _copy_geometry, _native_options, _raise_status, _report_dict)
 
@@ -97,7 +98,7 @@ class GeometryIterator:
     def __init__(self, model, options=None, batches=None, *, copy=True, workers=None):
         # Fail before native work if the optional dependency is missing.
         import numpy  # noqa: F401
-        from . import _lib, _last_error
+        from . import _last_error
 
         if not isinstance(copy, bool):
             raise TypeError("copy must be bool")
@@ -105,7 +106,7 @@ class GeometryIterator:
         self._copy = copy
         self._handle = ctypes.c_void_p()
         self._cancel_lock = threading.Lock()
-        self._lease_token = object()
+        self._file = None
         self._exhausted = False
         self._model = model
         options = GeometryOptions() if options is None else options
@@ -115,13 +116,11 @@ class GeometryIterator:
         limits = batches._native()
         with model._lock:
             try:
-                if not model._handle:
-                    raise ValueError("IFC file is closed")
+                self._file = model._open()  # retains the native file
                 _configure_batches(_lib)
                 native = _native_options(model, options, workers)
-                model._geometry_lease_tokens.add(self._lease_token)
                 status = _lib.slopifc_native_geometry_iterator_create(
-                    model._handle, ctypes.byref(native), ctypes.byref(limits), ctypes.byref(self._handle))
+                    self._file, ctypes.byref(native), ctypes.byref(limits), ctypes.byref(self._handle))
                 if status:
                     _raise_status(status, _last_error(), None)
             except BaseException:
@@ -225,8 +224,6 @@ class GeometryIterator:
 
     def cancel(self):
         """Request cancellation from any thread; checks are cooperative."""
-        from . import _lib
-
         with self._cancel_lock:
             if self._handle:
                 _lib.slopifc_native_geometry_iterator_cancel(self._handle)
@@ -239,16 +236,10 @@ class GeometryIterator:
         with model._lock, self._cancel_lock:
             try:
                 if self._handle:
-                    from . import _lib, _OWNED_GEOMETRY_ITERATOR
-
                     _lib.slopifc_python_close_owned(ctypes.byref(self._handle), _OWNED_GEOMETRY_ITERATOR, 0)
             finally:
                 if not self._handle:
-                    model._release_geometry_lease(self._lease_token)
-
-    @property
-    def _lease(self):
-        return self._lease_token in self._model._geometry_lease_tokens
+                    self._file = None
 
     def __enter__(self):
         self._open()

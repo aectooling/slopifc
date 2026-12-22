@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
 if TYPE_CHECKING:
     import numpy as np
-    from . import File
+    from . import Entity, File
 
 
 class GeometryDiagnosticRecord(TypedDict):
@@ -139,7 +139,7 @@ class GeometryOptions:
     coordinate_to_origin: bool = True
     include_bounds: bool = True
     include_normals: bool = True
-    express_ids: Sequence[int] | None = None
+    express_ids: Sequence[int | Entity] | None = None
     entity_types: Sequence[str] | None = None
     include_subtypes: bool = True
     diagnostics: Literal["off", "best_effort", "strict"] = "off"
@@ -437,15 +437,11 @@ def _report_dict(lib, handle) -> GeometryReport:
 
 
 def _selected_ids(model: File, options: GeometryOptions) -> set[int] | None:
+    from . import _id_array
+
     selected = None
     if options.express_ids is not None:
-        selected = set()
-        for value in options.express_ids:
-            if isinstance(value, bool) or not isinstance(value, Integral):
-                raise TypeError("express_ids must contain integers")
-            if not 0 <= value <= 0xffff_ffff_ffff_ffff:
-                raise ValueError("express_ids must be unsigned 64-bit integers")
-            selected.add(int(value))
+        selected = set(_id_array(model, options.express_ids))
     if options.entity_types is not None:
         if isinstance(options.entity_types, (str, bytes)):
             raise TypeError("entity_types must be a sequence of type names")
@@ -491,12 +487,11 @@ def prepare_geometry(model: File, options: GeometryOptions | None = None, *, cop
         # Guard the native call too: a pending signal can raise as ctypes returns.
         # ctypes releases the GIL: serialize preparation and close on this file.
         with model._lock:
-            if not model._handle:
-                raise ValueError("IFC file is closed")
+            file = model._open()  # keeps the native file if another thread closes it
             _configure(_lib)
             native = _native_options(model, options, workers, implicit_instancing)
             status = _lib.slopifc_native_geometry_prepare(
-                model._handle, ctypes.byref(native), None, ctypes.byref(handle), ctypes.byref(report_handle))
+                file, ctypes.byref(native), None, ctypes.byref(handle), ctypes.byref(report_handle))
             message = _last_error() if status else ""
             if report_handle:
                 report = _report_dict(_lib, report_handle)

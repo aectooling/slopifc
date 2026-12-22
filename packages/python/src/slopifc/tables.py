@@ -8,10 +8,9 @@ Results own their data and stay valid after the file is closed.
 from __future__ import annotations
 
 import ctypes
-from array import array
 from collections.abc import Iterable, Sequence
 
-from . import BinaryValue, Entity, File, TypedValue, _last_error, _lib, _NativeOwner
+from . import _LOGICAL, BinaryValue, File, TypedValue, _id_array, _last_error, _lib, _NativeOwner
 
 _u32, _u64, _pointer = ctypes.c_uint32, ctypes.c_uint64, ctypes.c_void_p
 _NONE = 2**32 - 1
@@ -95,9 +94,6 @@ class _Text:
         return [self(flat[i], flat[i + 1]) for i in range(0, len(flat), 2)]
 
 
-_LOGICAL = {"T": True, "F": False, "U": "UNKNOWN"}
-
-
 def _values(data: _Data, text: _Text, symbols: list[str], plain: bool) -> list:
     """Every value row as a Python value. ``plain`` drops measure types."""
     count = data.value_count
@@ -115,8 +111,7 @@ def _values(data: _Data, text: _Text, symbols: list[str], plain: bool) -> list:
             value = text(offsets[i], lengths[i])
         elif kind == _ENUMERATION:
             value = text(offsets[i], lengths[i])
-            if plain:
-                value = _LOGICAL.get(value, value)
+            value = _LOGICAL.get(value, value)
         elif kind == _INTEGER or kind == _REFERENCE:
             value = signed[i]
             if kind == _REFERENCE and value < 0:
@@ -223,34 +218,19 @@ def _psets(table: _PropertyTable) -> dict:
     return result
 
 
-def _ids(model, type_or_ids) -> array:
-    if isinstance(type_or_ids, str):
-        type_or_ids = model.fast_by_type_ids(type_or_ids)
-    ids = []
-    try:
-        for value in type_or_ids:
-            if isinstance(value, Entity):
-                if value._file is not model:
-                    raise ValueError(f"#{value.id} is an entity of another file")
-                value = value.id
-            ids.append(value)
-        return array("Q", ids)
-    except (TypeError, OverflowError):
-        raise ValueError("IDs must be entities or unsigned 64-bit integers") from None
+def _select(model, type_or_ids):
+    return _id_array(model, model.fast_by_type_ids(type_or_ids) if isinstance(type_or_ids, str) else type_or_ids)
 
 
 def _create(model, name: str, kind: int, structure, *arguments):
     """Run the export on a parsed or edited model; the table frees itself."""
     owner = _NativeOwner(kind)
     if isinstance(model, File):
-        with model._lock:
-            if not model._handle:
-                raise RuntimeError("file is closed")
-            status = getattr(_lib, f"slopifc_{name}_create")(model._handle, *arguments, None, ctypes.byref(owner.pointer))
-            if status:
-                message = _last_error()
-                error = {1: ValueError, 2: KeyError, 5: MemoryError}.get(status, RuntimeError)
-                raise error(message)
+        status = getattr(_lib, f"slopifc_{name}_create")(model._open(), *arguments, None, ctypes.byref(owner.pointer))
+        if status:
+            message = _last_error()
+            error = {1: ValueError, 2: KeyError, 5: MemoryError}.get(status, RuntimeError)
+            raise error(message)
     else:
         from .edit import IfcEditError
         try:
@@ -263,10 +243,10 @@ def _create(model, name: str, kind: int, structure, *arguments):
 
 
 def psets(model, type_or_ids: str | Iterable | None = None, *, include_type: bool = True) -> dict:
-    selected = None if type_or_ids is None else _ids(model, type_or_ids)
+    selected = None if type_or_ids is None else _select(model, type_or_ids)
     owner, table = _create(
         model, "property_table", _OWNED_PROPERTY_TABLE, _PropertyTable,
-        selected.buffer_info()[0] if selected else None, len(selected or ()), int(selected is None), int(bool(include_type)),
+        selected, len(selected or ()), int(selected is None), int(bool(include_type)),
     )
     try:
         return _psets(table)
@@ -277,7 +257,7 @@ def psets(model, type_or_ids: str | Iterable | None = None, *, include_type: boo
 def table(model, type_or_ids, columns: Sequence) -> dict:
     if isinstance(columns, (str, int)):
         raise ValueError("columns must be a list of attribute names or positions")
-    selected = _ids(model, type_or_ids)
+    selected = _select(model, type_or_ids)
     requested = (_Column * len(columns))()
     for out, column in zip(requested, columns):
         if isinstance(column, str) and column:
@@ -289,14 +269,14 @@ def table(model, type_or_ids, columns: Sequence) -> dict:
             raise ValueError(f"not an attribute name or position: {column!r}")
     owner, cells = _create(
         model, "column_table", _OWNED_COLUMN_TABLE, _ColumnTable,
-        selected.buffer_info()[0] if selected else None, len(selected), requested, len(columns),
+        selected, len(selected), requested, len(columns),
     )
     try:
         text = _Text(cells.data)
         values = _values(cells.data, text, text.symbols(cells.data), plain=False)
     finally:
         owner.close()
-    result = {"id": selected.tolist()}
+    result = {"id": selected[:]}
     for i, column in enumerate(columns):
         result[column] = values[i * len(selected):(i + 1) * len(selected)]
     return result

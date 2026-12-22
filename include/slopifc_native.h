@@ -376,7 +376,8 @@ SlopIfcEditStatus slopifc_native_edit_get_open_diagnostics(SlopIfcEditModel *, S
 /* Indices outside the live record's attribute count return ATTRIBUTE_INDEX. */
 /* A valid positional attribute of an opaque extension has an empty name. */
 SlopIfcEditStatus slopifc_native_edit_get_attribute_name(SlopIfcEditModel *, uint64_t id, uint32_t index, SlopIfcEditResult **, SlopIfcEditError **);
-/* Value paths are nonempty, zero-based indices (attribute, then children).
+/* Value paths are zero-based indices (attribute, then children). An empty path
+   reads all attributes of the entity as one list.
    Values use the tagged semantic JSON value shape. Query semantics uses the
    existing semantic JSON v1 batch shape with an explicit ID selection.
    All byte results are length-delimited. */

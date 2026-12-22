@@ -125,10 +125,21 @@ def _u32(n: int) -> bytes:
     return struct.pack("<I", n)
 
 
+def _utf8(text: str) -> bytes:
+    try:
+        return text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError(
+            f"text cannot be written as UTF-8: {text!r}. A value read from a file with another encoding keeps "
+            "its bytes as surrogates; decode them first, for example with "
+            "value.encode('utf-8', 'surrogateescape').decode('cp1252')"
+        ) from None
+
+
 def _blob(text: str, what: str) -> bytes:
     if not isinstance(text, str):
         raise TypeError(f"{what} must be a string")
-    data = text.encode("utf-8")
+    data = _utf8(text)
     if len(data) >= 2**32:
         raise ValueError(f"{what} is too long")
     return _u32(len(data)) + data
@@ -148,10 +159,10 @@ def _finite(value: float) -> float:
     return value
 
 
-def _encode(value: Any, out: list, depth: int) -> None:
+def _encode(value: Any, out: list, depth: int, model) -> None:
     if depth > _MAX_DEPTH:
         raise ValueError("edit value nesting is too deep")
-    from . import Entity  # local: Entity is defined in the package root
+    from . import Entity, _id  # local: defined in the package root
 
     if value is None or value is OMITTED:
         out.append(bytes((_OMITTED,)))
@@ -166,7 +177,7 @@ def _encode(value: Any, out: list, depth: int) -> None:
     elif isinstance(value, Ref):
         out.append(bytes((_REF,)) + struct.pack("<Q", value.express_id))
     elif isinstance(value, Entity):
-        out.append(bytes((_REF,)) + struct.pack("<Q", value.id))
+        out.append(bytes((_REF,)) + struct.pack("<Q", value.id if model is None else _id(model, value)))
     elif isinstance(value, Enumeration):
         out.append(bytes((_ENUM,)) + _blob(_identifier(value.value, "enumeration"), "enumeration"))
     elif isinstance(value, str):
@@ -178,7 +189,7 @@ def _encode(value: Any, out: list, depth: int) -> None:
                 raise ValueError("an edit TypedValue wraps exactly one value")
             inner = inner[0]
         out.append(bytes((_TYPED,)) + _blob(_identifier(value.type_name, "typed value name"), "typed value name"))
-        _encode(inner, out, depth + 1)
+        _encode(inner, out, depth + 1, model)
     elif isinstance(value, BinaryValue):
         bits = value.bit_length
         if isinstance(bits, bool) or not isinstance(bits, Integral) or bits < 0:
@@ -188,13 +199,13 @@ def _encode(value: Any, out: list, depth: int) -> None:
             raise ValueError("BinaryValue data length must match bit_length")
         out.append(bytes((_BINARY,)) + struct.pack("<Q", bits) + data)
     elif isinstance(value, dict):
-        _encode(value_from_json(value), out, depth)
+        _encode(value_from_json(value), out, depth, model)
     elif isinstance(value, (list, tuple)):
         if len(value) >= 2**32:
             raise ValueError("edit list is too long")
         out.append(bytes((_LIST,)) + _u32(len(value)))
         for item in value:
-            _encode(item, out, depth + 1)
+            _encode(item, out, depth + 1, model)
     else:
         kind = _numpy_kind(value)
         if kind == _REAL32:
@@ -202,7 +213,7 @@ def _encode(value: Any, out: list, depth: int) -> None:
         elif kind == _REAL64:
             out.append(bytes((_REAL64,)) + struct.pack("<d", _finite(value)))
         elif kind == _INTEGER:
-            _encode(int(value), out, depth)
+            _encode(int(value), out, depth, model)
         elif kind == _BOOLEAN:
             out.append(bytes((_BOOLEAN, int(bool(value)))))
         elif isinstance(value, Integral):
@@ -216,19 +227,19 @@ def _encode(value: Any, out: list, depth: int) -> None:
             raise TypeError(f"cannot encode {type(value).__name__} as an edit value")
 
 
-def encode_value(value: Any) -> bytes:
-    """Encode one value as value wire v1 bytes."""
+def encode_value(value: Any, model=None) -> bytes:
+    """Encode one value as value wire v1 bytes. With ``model``, refuse entities of another file."""
     out: list = []
-    _encode(value, out, 0)
+    _encode(value, out, 0, model)
     return b"".join(out)
 
 
-def encode_attributes(values) -> bytes:
+def encode_attributes(values, model=None) -> bytes:
     """Encode an entity argument tuple: a u32 count, then one value each."""
     values = list(values)
     out: list = [_u32(len(values))]
     for value in values:
-        _encode(value, out, 0)
+        _encode(value, out, 0, model)
     return b"".join(out)
 
 

@@ -97,8 +97,8 @@ def test_psets_selection(model):
     assert "Range" not in model.psets([1], include_type=False)[1]["Shared"]
     with pytest.raises(KeyError, match="999"):
         model.psets([1, 999])
-    for bad in ([-1], [2**64], ["1"], [1.5]):
-        with pytest.raises(ValueError):
+    for bad in ([-1], [2**64], ["one"], [1.5]):
+        with pytest.raises((TypeError, ValueError), match="Express ID"):
             model.psets(bad)
 
 

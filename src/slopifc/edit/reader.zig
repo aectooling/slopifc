@@ -50,6 +50,7 @@ pub const Reader = struct {
     pub const liveType = Read.liveType;
     pub const matchesType = Read.matchesType;
     pub const overlaySource = Read.overlaySource;
+    pub const recordAt = Read.recordAt;
     pub const recordSource = Read.recordSource;
     pub const rootGuid = Read.rootGuid;
     pub const rowForId = Read.semanticRowForExpressId;

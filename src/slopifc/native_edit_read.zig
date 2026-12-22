@@ -8,6 +8,9 @@ const queries = @import("semantic/queries.zig");
 const json_wire = @import("semantic/json.zig");
 const binary_wire = @import("semantic/binary.zig");
 const step_string = @import("parser/step_string.zig");
+const lazy = @import("parser/lazy_value.zig");
+const Argument = @import("parser/entity_instance.zig").Argument;
+const AttrIterator = @import("parser/record_store.zig").AttrIterator;
 
 pub const Query = union(enum) {
     entities: struct { cursor: session.Cursor, limit: u32 },
@@ -145,11 +148,22 @@ pub fn execute(owner: *session.Owner, query: Query, failed_metadata: *?MetadataR
         },
         .value => |attribute| {
             const slot = reader.find(attribute.id) orelse return error.UnknownEntity;
-            var bad_step: usize = undefined;
-            const raw = try reader.valueAt(slot, attribute.path, &bad_step);
             var scratch: std.heap.ArenaAllocator = .init(owner.budget.allocator());
             defer scratch.deinit();
-            const value = try (semantic.Value{ .raw = raw }).copy(scratch.allocator(), 0);
+            const value: queries.Value = if (attribute.path.len == 0) record: {
+                // One walk: reading each attribute by index starts over at the first.
+                var values: std.ArrayList(Argument) = .empty;
+                var it = AttrIterator.init(reader.recordAt(slot));
+                while (it.next()) |text| {
+                    const raw = lazy.scan(text) orelse return error.MissingValue;
+                    try values.append(scratch.allocator(), .{ .value = try (semantic.Value{ .raw = raw }).copy(scratch.allocator(), 0) });
+                }
+                break :record .{ .list = values.items };
+            } else single: {
+                var bad_step: usize = undefined;
+                const raw = try reader.valueAt(slot, attribute.path, &bad_step);
+                break :single try (semantic.Value{ .raw = raw }).copy(scratch.allocator(), 0);
+            };
             var output: std.Io.Writer.Allocating = .init(allocator);
             defer output.deinit();
             var json: std.json.Stringify = .{ .writer = &output.writer };

@@ -151,7 +151,7 @@ class Table:
         return self.pool[t.offset:t.offset + t.length].decode()
 
     def write(self, value, typed):
-        """`typed` keeps measure types and logicals as authored, as table() in Python does and psets() does not."""
+        """`typed` keeps measure types, as table() in Python does and psets() does not."""
         kind, inner = value.kind, None
         if kind in (0, 1, 11):  # omitted, derived, missing
             return "$"
@@ -163,8 +163,8 @@ class Table:
             inner = "'" + self.text(value.text)
         elif kind == 6:
             inner = self.text(value.text)
-            if typed or inner not in ("T", "F"):
-                inner = "'" + ("UNKNOWN" if inner == "U" and not typed else inner)
+            if inner not in ("T", "F"):
+                inner = "'" + ("UNKNOWN" if inner == "U" else inner)
         elif kind == 7:
             inner = str(value.payload)
         elif kind in (9, 10):

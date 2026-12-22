@@ -35,7 +35,7 @@ Issues = "https://github.com/aectooling/slopifc/issues"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/slopifc"]
-include = ["src/slopifc/**/*.py"]
+include = ["src/slopifc/**/*.py", "src/slopifc/py.typed"]
 exclude = ["src/slopifc/_slopifc_core.*"]
 
 [tool.hatch.build.targets.wheel.hooks.custom]

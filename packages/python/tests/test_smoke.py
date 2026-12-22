@@ -49,12 +49,12 @@ def test_named_reads_match_positional_without_building_a_name_map():
         assert wall.ObjectPlacement.id == wall[5].id
         assert model.by_id(30).Coordinates == [1.5, 0.0, 0.5]
         assert model.by_id(12).Items[0].id == 11
-        assert wall._names is None
+        assert not any("WALL" in type_name.upper() for type_name, _ in model._attribute_names)
         for name in ("Name\x00extra", "name", "PredefinedType"):
             with pytest.raises(AttributeError):
                 getattr(wall, name)
         assert wall.Name == "Wall"
-    with pytest.raises(AttributeError):
+    with pytest.raises(RuntimeError, match="file is closed"):
         _ = wall.Name
 
 

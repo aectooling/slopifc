@@ -32,7 +32,7 @@ def check(path: Path) -> tuple[str, list[str]]:
             if name.startswith("slopifc/") and not (
                 name.endswith(".py") or NATIVE.fullmatch(name) or name in {
                     "slopifc/include/slopifc_geometry.h", "slopifc/include/slopifc_native.h",
-                    "slopifc/LICENSE", "slopifc/THIRD_PARTY_NOTICES.md",
+                    "slopifc/LICENSE", "slopifc/THIRD_PARTY_NOTICES.md", "slopifc/py.typed",
                 }
             ):
                 errors.append(f"unexpected package asset: {name}")
@@ -57,6 +57,8 @@ def check(path: Path) -> tuple[str, list[str]]:
             errors.append("missing native geometry ABI header")
         if "slopifc/include/slopifc_native.h" not in names:
             errors.append("missing native edit ABI header")
+        if "slopifc/py.typed" not in names:
+            errors.append("missing py.typed marker")
         for legal in ["slopifc/LICENSE", "slopifc/THIRD_PARTY_NOTICES.md"]:
             if legal not in names:
                 errors.append(f"missing {legal}")

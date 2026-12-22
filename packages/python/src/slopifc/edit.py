@@ -22,14 +22,15 @@ import os
 import threading
 from collections import deque
 from contextlib import contextmanager
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from enum import IntEnum
 from numbers import Integral
 from typing import Any, Iterable, Iterator, List, Mapping, Optional, Literal, Protocol, Sequence, TypedDict, Union, runtime_checkable
 
-from . import _lib, Entity, File, TypedValue, BinaryValue, _NUMPY
+from . import (_lib, Entity, File, TypedValue, BinaryValue, _NUMPY, _LOGICAL, _encode_guid, _id, _id_array,
+               _require_entity_type)
 from . import _edit_abi as abi
-from .edit_values import encode_value, encode_attributes, Ref
+from .edit_values import encode_value, encode_attributes, Ref, _utf8
 
 __all__ = [
     "IfcReader", "EditableFile", "EditEntity", "Transaction", "CancellationToken",
@@ -180,10 +181,10 @@ _ERROR_TYPES = {
 }
 
 
-def _text(span) -> str:
+def _text(span, errors="replace") -> str:
     if not span.ptr or not span.len:
         return ""
-    return ctypes.string_at(span.ptr, span.len).decode("utf-8", "replace")
+    return ctypes.string_at(span.ptr, span.len).decode("utf-8", errors)
 
 
 def _last_error() -> str:
@@ -238,7 +239,7 @@ def _error(status: int, handle) -> IfcEditError:
     else:
         reason = _last_error()
     kind = _ERROR_TYPES.get(code, IfcEditError)
-    return kind(code, reason, details, status=status, reason=reason)
+    return kind(code, "file is closed" if code == "closed_model" else reason, details, status=status, reason=reason)
 
 
 def _unsupported(message: str) -> UnsupportedOperationError:
@@ -282,9 +283,8 @@ def _require(group: Optional[str] = None) -> None:
 
 # ---------------------------------------------------------------- argument helpers
 
-def _u64(value, what: str = "ID") -> int:
-    if isinstance(value, Entity):
-        return value.id
+def _u64(value, what: str) -> int:
+    """A revision, count or offset. IDs go through ``slopifc._id``."""
     if isinstance(value, str):
         # TS-shaped JSON carries u64 values as decimal strings.
         if not value.isdigit() or not value.isascii():
@@ -298,26 +298,20 @@ def _u64(value, what: str = "ID") -> int:
     return value
 
 
-def _ids(values, what: str = "ID"):
-    if isinstance(values, (int, str, Entity)) and not isinstance(values, bool):
-        values = [values]
-    items = [_u64(v, what) for v in values]
-    return (ctypes.c_uint64 * len(items))(*items), len(items)
-
-
 class _Keep:
-    """Holds input buffers alive for the duration of one native call."""
+    """Holds input buffers alive for the duration of one native call on ``model``."""
 
-    __slots__ = ("items",)
+    __slots__ = ("items", "model")
 
-    def __init__(self):
+    def __init__(self, model=None):
         self.items = []
+        self.model = model
 
     def bytes(self, data) -> abi.Bytes:
         if data is None:
             return abi.Bytes(None, 0)
         if isinstance(data, str):
-            data = data.encode("utf-8")
+            data = _utf8(data)
         data = bytes(data)
         if not data:
             return abi.Bytes(None, 0)
@@ -329,13 +323,19 @@ class _Keep:
     def point_name(self, name) -> abi.Bytes:
         try:
             return self.bytes(name)
-        except UnicodeEncodeError as exc:
+        except ValueError as exc:
             raise _invalid("point names must be well-formed Unicode") from exc
 
-    def ids(self, values, what="ID"):
-        array, count = _ids(values, what)
+    def value(self, value) -> abi.Bytes:
+        return self.bytes(encode_value(value, self.model))
+
+    def id(self, value) -> int:
+        return _id(self.model, value)
+
+    def ids(self, values):
+        array = _id_array(self.model, values)
         self.items.append(array)
-        return ctypes.cast(array, ctypes.c_void_p) if count else None, count
+        return ctypes.cast(array, ctypes.c_void_p) if len(array) else None, len(array)
 
     def keep(self, item):
         self.items.append(item)
@@ -399,13 +399,13 @@ def _random(data) -> bytes:
     return bytes(data)
 
 
-def _owner_history(structure, value) -> None:
+def _owner_history(keep: _Keep, structure, value) -> None:
     if value is None:
         return
     if isinstance(value, Mapping):
         structure.kind = 2
-        structure.user = _u64(value["user"], "ownerHistory.user")
-        structure.application = _u64(value["application"], "ownerHistory.application")
+        structure.user = keep.id(value["user"])
+        structure.application = keep.id(value["application"])
         timestamp = value["timestamp"]
         if isinstance(timestamp, str) and timestamp.lstrip("-").isdigit():
             timestamp = int(timestamp)
@@ -414,7 +414,7 @@ def _owner_history(structure, value) -> None:
         structure.timestamp = int(timestamp)
     else:
         structure.kind = 1
-        structure.id = _u64(value, "ownerHistory")
+        structure.id = keep.id(value)
 
 
 def _field(mapping: Mapping, *names, default=None):
@@ -986,7 +986,8 @@ class _Result:
         if not view.rows or not view.count:
             return []
         array = ctypes.cast(view.rows, ctypes.POINTER(abi.ReadRow))
-        return [(int(r.id), int(r.slot), int(r.type_id), int(r.attribute_count), _text(r.type_name), _text(r.guid))
+        return [(int(r.id), int(r.slot), int(r.type_id), int(r.attribute_count),
+                 _text(r.type_name, "surrogateescape"), _text(r.guid, "surrogateescape"))
                 for r in (array[i] for i in range(int(view.count)))]
 
 
@@ -1019,10 +1020,11 @@ class _Gate:
     is a counter, not a lock: it never blocks close or another call, so it can
     stay held across native filesystem work."""
 
-    __slots__ = ("pointer", "lock", "leases", "closed", "_release", "_revoke")
+    __slots__ = ("pointer", "what", "lock", "leases", "closed", "_release", "_revoke")
 
-    def __init__(self, pointer, *, release=None, revoke=True):
+    def __init__(self, pointer, what, *, release=None, revoke=True):
         self.pointer = pointer
+        self.what = what
         self.lock = threading.Lock()
         self.leases = 0
         self.closed = False
@@ -1032,7 +1034,7 @@ class _Gate:
     def acquire(self):
         with self.lock:
             if self.closed:
-                raise ClosedModelError("closed_model", "handle is closed", status=abi.CLOSED_MODEL)
+                raise ClosedModelError("closed_model", f"{self.what} is closed", status=abi.CLOSED_MODEL)
             self.leases += 1
             return self.pointer
 
@@ -1131,7 +1133,7 @@ class EditableView(_CompareHandle):
     """An immutable view pin. Close it or use it as a context manager."""
 
     def __init__(self, pointer, model, name):
-        self._gate = _Gate(pointer, release=_lib.slopifc_native_edit_view_release, revoke=False)
+        self._gate = _Gate(pointer, "view", release=_lib.slopifc_native_edit_view_release, revoke=False)
         self._model = model
         self.name = name
         info = abi.ViewInfo()
@@ -1196,7 +1198,7 @@ class Comparison(_CompareHandle):
         self.fast_path = bool(view.flags & 1)
         self.hashed_base_rows = view.hashed_base_rows
         self._models = models
-        self._gate = _Gate(result.pointer, release=_lib.slopifc_native_edit_result_release, revoke=False)
+        self._gate = _Gate(result.pointer, "comparison", release=_lib.slopifc_native_edit_result_release, revoke=False)
         result.pointer = None
 
     def page_bytes(self, page="entries", *, rows=0, cursor=None, section=None, kind=None,
@@ -1214,7 +1216,7 @@ class Comparison(_CompareHandle):
         request.product = -1 if product is None else _compare_u32(product, "product")
         if (side is None) != (id is None):
             raise _invalid("side and id must be supplied together")
-        request.id = 0 if id is None else _u64(id)
+        request.id = 0 if id is None else _id(self._models[request.side], id)
         raw = None
         if cursor is not None:
             try:
@@ -1245,9 +1247,10 @@ class Comparison(_CompareHandle):
 
     def value(self, side, id, attribute, *, offset=0, length=65536) -> bytes:
         """Read up to 64 KiB of verbatim STEP using a detail row's source."""
+        index = _compare_enum(_COMPARE_SIDES, side, "side")
         with self._gate.borrow() as pointer, _call(
-            _lib.slopifc_native_edit_compare_value, pointer, _compare_enum(_COMPARE_SIDES, side, "side"),
-            _u64(id), _compare_u32(attribute, "attribute"), _u64(offset, "offset"),
+            _lib.slopifc_native_edit_compare_value, pointer, index, _id(self._models[index], id),
+            _compare_u32(attribute, "attribute"), _u64(offset, "offset"),
             _compare_u32(length, "length"),
         ) as result:
             return result.data()
@@ -1469,9 +1472,9 @@ class IfcReader(Protocol):
     def __len__(self) -> int: ...
     def __iter__(self) -> Iterator[Entity]: ...
     def __contains__(self, item) -> bool: ...
-    def by_id(self, id: int) -> Entity: ...
+    def by_id(self, id: Union[int, Entity]) -> Entity: ...
     def by_guid(self, guid: str) -> Optional[Entity]: ...
-    def by_type(self, type_name: str, include_subtypes: bool = True) -> List[Entity]: ...
+    def by_type(self, type_name: str, include_subtypes: bool = True) -> Sequence[Entity]: ...
     def fast_by_type_ids(self, type_name: str, include_subtypes: bool = True): ...
     def query_semantics(self, express_ids, *, include_type: bool = True) -> dict: ...
     def psets(self, type_or_ids=None, *, include_type: bool = True) -> dict: ...
@@ -1502,7 +1505,8 @@ def _decode_json_value(model: "EditableFile", node):
     if kind == "enumeration":
         # The eager reader returns the literal without its STEP dots.
         value = node["value"]
-        return value[1:-1] if len(value) >= 2 and value[0] == "." and value[-1] == "." else value
+        value = value[1:-1] if len(value) >= 2 and value[0] == "." and value[-1] == "." else value
+        return _LOGICAL.get(value, value)
     if kind == "reference":
         ref = int(node["value"])
         try:
@@ -1527,68 +1531,36 @@ class EditEntity(Entity):
 
     __slots__ = ()
 
-    def _row(self):
-        try:
-            return self._file._find_row(self._id)
-        except IfcEditError as error:
-            if error.code == "unknown_entity":
-                raise KeyError(f"no entity with id #{self._id}") from None
-            raise
-
     @property
     def type(self) -> str:
-        if self._file.is_closed():
-            return ""
-        return self._row()[4]
+        return self._file._find_row(self._id)[4]
 
     @property
     def global_id(self) -> Optional[str]:
-        return self._row()[5] or None
+        return self._file._find_row(self._id)[5] or None
 
     def is_a(self, name: Optional[str] = None):
         if name is None:
             return self.type
         return self._file._is_a(self._id, name)
 
-    def _attr_count(self) -> int:
-        return self._row()[3]
+    def _shape(self):
+        row = self._file._find_row(self._id)
+        return row[4], row[3]
 
-    def _name_map(self) -> Mapping[Union[str, int], int]:
-        return self._file._attribute_name_map(self._id, self._row())
+    def _attribute_name(self, index: int) -> str:
+        return self._file._attribute_name(self._id, index)
 
-    def _read_name_map(self):
-        return self._name_map()
+    def _value(self, index: int):
+        return self._file._read_value(self._id, (index,))
 
-    def _value_at_path(self, path):
-        return self._file._read_value(self._id, path)
-
-    def _typed_value(self, idx: int):
-        return self._value_at_path((idx,))
-
-    def get_attr(self, idx: int):
-        if idx < 0 or idx >= self._attr_count():
-            raise IndexError(idx)
-        return self._typed_value(idx)
+    def _values(self, count: int) -> list:
+        return self._file._read_value(self._id, ())
 
     def __getattr__(self, name: str):
         if name.startswith("_"):
             raise AttributeError(name)
-        names = self._name_map()
-        if name in names:
-            return self._typed_value(names[name])
-        raise AttributeError(f"{self.type}#{self._id} has no attribute {name!r}; known: {sorted(n for n in names if isinstance(n, str))}")
-
-    def get_info(self, include_identifier: bool = True) -> dict:
-        info: dict = {}
-        if include_identifier:
-            info["id"] = self._id
-            info["type"] = self.type
-        for name, index in self._name_map().items():
-            info[name] = self._typed_value(index)
-        return info
-
-    def __repr__(self) -> str:
-        return f"<slopifc.EditEntity #{self._id} {self.type}>"
+        return self._named(name)
 
 
 # ---------------------------------------------------------------- transactions
@@ -1665,19 +1637,19 @@ class Transaction:
         return self.create_typed_many([(type_name, attributes)])[0]
 
     def create_typed_many(self, rows: Iterable) -> List[int]:
-        keep = _Keep()
+        keep = _Keep(self._model)
         structures = self._typed_rows(keep, rows, with_ids=False)
         ids = (ctypes.c_uint64 * max(len(structures), 1))()
         self._staged("slopifc_native_edit_create_typed", ctypes.cast(structures, ctypes.c_void_p) if len(structures) else None,
                      len(structures), ctypes.cast(ids, ctypes.c_void_p))
         return [int(ids[i]) for i in range(len(structures))]
 
-    def create_typed_at(self, express_id: int, type_name: str, attributes: Sequence = ()) -> None:
+    def create_typed_at(self, express_id: Union[int, Entity], type_name: str, attributes: Sequence = ()) -> None:
         """Fill a reserved ID, allowing forward and cyclic references."""
         self.create_typed_at_many([(express_id, type_name, attributes)])
 
     def create_typed_at_many(self, rows: Iterable) -> None:
-        keep = _Keep()
+        keep = _Keep(self._model)
         structures = self._typed_rows(keep, rows, with_ids=True)
         self._staged("slopifc_native_edit_create_typed_at",
                      ctypes.cast(structures, ctypes.c_void_p) if len(structures) else None, len(structures))
@@ -1690,18 +1662,18 @@ class Transaction:
             abi.init(slot)
             if with_ids:
                 express_id, type_name, attributes = row
-                slot.id = _u64(express_id)
+                slot.id = keep.id(express_id)
             else:
                 type_name, attributes = row
             slot.type_name = keep.bytes(type_name)
             slot.value_wire_version = abi.VALUE_WIRE_VERSION
-            slot.attributes = keep.bytes(encode_attributes(attributes))
+            slot.attributes = keep.bytes(encode_attributes(attributes, keep.model))
         keep.keep(array)
         return array
 
     def stage_attributes(self, edits: Iterable) -> None:
         """Indexed attribute writes inside the transaction, including created rows."""
-        keep = _Keep()
+        keep = _Keep(self._model)
         array = _attribute_edits(keep, edits)
         self._staged("slopifc_native_edit_stage_attributes",
                      ctypes.cast(array, ctypes.c_void_p) if len(array) else None, len(array))
@@ -1767,12 +1739,12 @@ def _attribute_edits(keep: _Keep, edits) -> ctypes.Array:
             value = edit["value"]
         else:
             express_id, attribute, value = edit
-        slot.entity_id = _u64(express_id, "expressID")
+        slot.entity_id = keep.id(express_id)
         if isinstance(attribute, bool) or not isinstance(attribute, Integral) or not 0 <= attribute < 2**32:
             raise TypeError("attribute must be a zero-based u32 index")
         slot.attribute_index = int(attribute)
         slot.value_wire_version = abi.VALUE_WIRE_VERSION
-        slot.value = keep.bytes(encode_value(value))
+        slot.value = keep.value(value)
     keep.keep(array)
     return array
 
@@ -1904,6 +1876,10 @@ def _span(keep: _Keep, data, dtype: str, width: int, name: str, required=True, *
     return abi.Span(pointer, count)
 
 
+def _id_span(keep: _Keep, data, name: str) -> abi.Span:
+    return _span(keep, data, "u8", 1, name) if _is_array(data) else abi.Span(*keep.ids(data))
+
+
 def _frames(keep: _Keep, frames, name: str, required=True) -> abi.Frames:
     if frames is None:
         if required:
@@ -1948,7 +1924,7 @@ class EditableFile:
     """
 
     def __init__(self, pointer):
-        self._gate = _Gate(pointer)
+        self._gate = _Gate(pointer, "file")
         self._lock = threading.RLock()
         self._dropped: deque = deque()
         self._attribute_names: dict = {}
@@ -2031,7 +2007,7 @@ class EditableFile:
     def acquire_view(self, at="current", *, expected=None, point=None) -> EditableView:
         """Pin an alias, a retained ViewStamp or a named point."""
         _require("compare")
-        keep = _Keep()
+        keep = _Keep(self)
         selector = _view_selector(keep, at, expected, point)
         out = ctypes.c_void_p()
         self._check("slopifc_native_edit_view_acquire", ctypes.byref(selector), ctypes.byref(out))
@@ -2040,7 +2016,7 @@ class EditableFile:
     def retain_point(self, name=None, *, expected_revision=None) -> ViewStamp:
         """Retain the current committed view, optionally by a unique name."""
         _require("compare")
-        keep = _Keep()
+        keep = _Keep(self)
         text = keep.point_name(name)
         if name is not None and not text.len:
             raise _invalid("point name must be nonempty")
@@ -2056,7 +2032,7 @@ class EditableFile:
             name, point = point, None
         if (point is None) == (name is None):
             raise _invalid("pass a stamp or a name")
-        keep = _Keep()
+        keep = _Keep(self)
         text = keep.point_name(name)
         stamp = _native_stamp(point) if point is not None else None
         self._check("slopifc_native_edit_point_release", ctypes.byref(stamp) if stamp is not None else None,
@@ -2072,7 +2048,7 @@ class EditableFile:
                 from_point=None, to_point=None, **options) -> Comparison:
         """Resolve both points under one owner lock, then compare the exact pair."""
         _require("compare")
-        keep = _Keep()
+        keep = _Keep(self)
         first = _view_selector(keep, "current" if from_point is not None and from_ == "original" else from_,
                                from_expected, from_point)
         second = _view_selector(keep, to, to_expected, to_point)
@@ -2145,7 +2121,7 @@ class EditableFile:
 
     def commit(self, edits: Iterable, *, expected_revision=None) -> MutationResult:
         """Atomically replace indexed attributes: ``(express_id, attribute, value)`` or TS-shaped dicts."""
-        keep = _Keep()
+        keep = _Keep(self)
         array = _attribute_edits(keep, edits)
         options = _options(expected_revision)
         with self._call("slopifc_native_edit_commit", ctypes.cast(array, ctypes.POINTER(abi.AttributeEdit)) if len(array) else None,
@@ -2159,19 +2135,19 @@ class EditableFile:
         if isinstance(target, Mapping):
             products = target["products"]
         elif target is not None:
-            express_id = _u64(target, "target")
+            express_id = keep.id(target)
         if products is not None:
             options.flags |= abi.PRODUCTS
-            options.products, options.product_count = keep.ids(products, "products")
+            options.products, options.product_count = keep.ids(products)
         return express_id, options
 
     def set_attribute(self, target, name: str, value, *, expected_revision=None, products=None,
                       cancellation: Optional[CancellationToken] = None) -> NamedEditResult:
         """Set a scalar attribute of an IfcObjectDefinition by name (TS ``setAttribute``)."""
         _require("named")
-        keep = _Keep()
+        keep = _Keep(self)
         express_id, options = self._named_options(keep, target, expected_revision, products)
-        name_bytes, value_bytes = keep.bytes(name), keep.bytes(encode_value(value))
+        name_bytes, value_bytes = keep.bytes(name), keep.value(value)
         with _borrow_token(cancellation, options), self._call(
             "slopifc_native_edit_set_attribute", express_id, name_bytes.ptr, name_bytes.len,
             abi.VALUE_WIRE_VERSION, value_bytes.ptr, value_bytes.len, ctypes.byref(options),
@@ -2182,7 +2158,7 @@ class EditableFile:
                        cancellation: Optional[CancellationToken] = None) -> NamedEditResult:
         """Resolve every name, then commit the whole selection once (TS ``setAttributes``)."""
         _require("named")
-        keep = _Keep()
+        keep = _Keep(self)
         array = self._named_attribute_rows(keep, edits)
         _, options = self._named_options(keep, None, expected_revision, None)
         with _borrow_token(cancellation, options), self._call(
@@ -2197,15 +2173,15 @@ class EditableFile:
         array = (abi.NamedAttributeEdit * len(edits))()
         for slot, edit in zip(array, edits):
             abi.init(slot)
-            slot.express_id = _u64(_field(edit, "express_id", "expressID"), "expressID")
+            slot.express_id = keep.id(_field(edit, "express_id", "expressID"))
             slot.name = keep.bytes(edit["name"])
             slot.value_wire_version = abi.VALUE_WIRE_VERSION
-            slot.value = keep.bytes(encode_value(edit["value"]))
+            slot.value = keep.value(edit["value"])
             _expected(slot, _field(edit, "expected_revision", "expectedRevision"))
             products = _field(edit, "products")
             if products is not None:
                 slot.flags |= abi.PRODUCTS
-                slot.products, slot.product_count = keep.ids(products, "products")
+                slot.products, slot.product_count = keep.ids(products)
         keep.keep(array)
         return array
 
@@ -2218,10 +2194,10 @@ class EditableFile:
         if isinstance(target, Mapping):
             products = target["products"]
         elif target is not None:
-            express_id = _u64(target, "target")
+            express_id = keep.id(target)
         if products is not None:
             options.flags |= abi.PRODUCTS
-            options.products, options.product_count = keep.ids(products, "products")
+            options.products, options.product_count = keep.ids(products)
         options.scope = _scope(scope)
         if create:
             options.flags |= abi.CREATE
@@ -2233,7 +2209,7 @@ class EditableFile:
         if random_bytes is not None:
             options.flags |= abi.RANDOM_BYTES
             options.random_bytes = keep.bytes(_random(random_bytes))
-        _owner_history(options.owner_history, owner_history)
+        _owner_history(keep, options.owner_history, owner_history)
         return express_id, options
 
     def set_property(self, target, pset_name: str, prop_name: str, value, *, scope: Optional[str] = None,
@@ -2248,11 +2224,11 @@ class EditableFile:
         (default, isolates the selected occurrences) or ``shared``.
         """
         _require("named")
-        keep = _Keep()
+        keep = _Keep(self)
         express_id, options = self._property_options(
             keep, target, expected_revision=expected_revision, products=products, scope=scope, create=create,
             convert=convert, value_type=value_type, owner_history=owner_history, random_bytes=random_bytes)
-        pset, prop, data = keep.bytes(pset_name), keep.bytes(prop_name), keep.bytes(encode_value(value))
+        pset, prop, data = keep.bytes(pset_name), keep.bytes(prop_name), keep.value(value)
         with _borrow_token(cancellation, options), self._call(
             "slopifc_native_edit_set_property", express_id, pset.ptr, pset.len, prop.ptr, prop.len,
             abi.VALUE_WIRE_VERSION, data.ptr, data.len, ctypes.byref(options),
@@ -2267,11 +2243,11 @@ class EditableFile:
         array = (abi.PropertyEdit * len(edits))()
         for slot, edit in zip(array, edits):
             abi.init(slot)
-            slot.products, slot.product_count = keep.ids(edit["products"], "products")
-            slot.property_set = _u64(_field(edit, "property_set", "propertySet"), "propertySet")
-            slot.property = _u64(_field(edit, "property"), "property")
+            slot.products, slot.product_count = keep.ids(edit["products"])
+            slot.property_set = keep.id(_field(edit, "property_set", "propertySet"))
+            slot.property = keep.id(_field(edit, "property"))
             slot.value_wire_version = abi.VALUE_WIRE_VERSION
-            slot.value = keep.bytes(encode_value(edit["value"]))
+            slot.value = keep.value(edit["value"])
             slot.scope = _scope(_field(edit, "scope"))
             _expected(slot, _field(edit, "expected_revision", "expectedRevision"))
             create_name = _field(edit, "create_name", "createName")
@@ -2282,7 +2258,7 @@ class EditableFile:
             if value_type is not None:
                 slot.flags |= abi.VALUE_TYPE
                 slot.value_type = keep.bytes(value_type)
-            _owner_history(slot.owner_history, _field(edit, "owner_history", "ownerHistory"))
+            _owner_history(keep, slot.owner_history, _field(edit, "owner_history", "ownerHistory"))
         keep.keep(array)
         return array
 
@@ -2290,7 +2266,7 @@ class EditableFile:
                            cancellation: Optional[CancellationToken] = None) -> MutationResult:
         """Edit one indexed property (TS ``setPropertyValue``); ``result.property_set_id`` is the set."""
         _require("helpers")
-        keep = _Keep()
+        keep = _Keep(self)
         array = self._property_rows(keep, [edit])
         options = _helper_options(keep, expected_revision, random_bytes)
         with _borrow_token(cancellation, options), self._call(
@@ -2302,7 +2278,7 @@ class EditableFile:
                             cancellation: Optional[CancellationToken] = None) -> MutationResult:
         """One transaction over indexed property edits; ``property_set_id`` is the last set."""
         _require("helpers")
-        keep = _Keep()
+        keep = _Keep(self)
         array = self._property_rows(keep, edits)
         options = _helper_options(keep, expected_revision, random_bytes)
         with _borrow_token(cancellation, options), self._call(
@@ -2314,18 +2290,18 @@ class EditableFile:
     @staticmethod
     def _add_set_request(keep: _Keep, request: Mapping):
         structure = abi.init(abi.AddPropertySet())
-        structure.products, structure.product_count = keep.ids(request["products"], "products")
+        structure.products, structure.product_count = keep.ids(request["products"])
         structure.name = keep.bytes(request["name"])
         properties = list(request["properties"])
         singles = (abi.SingleValue * len(properties))()
         for slot, item in zip(singles, properties):
             slot.name = keep.bytes(item["name"])
             slot.value_wire_version = abi.VALUE_WIRE_VERSION
-            slot.value = keep.bytes(encode_value(item["value"]))
+            slot.value = keep.value(item["value"])
         keep.keep(singles)
         structure.properties = ctypes.cast(singles, ctypes.c_void_p) if properties else None
         structure.property_count = len(properties)
-        _owner_history(structure.owner_history, _field(request, "owner_history", "ownerHistory"))
+        _owner_history(keep, structure.owner_history, _field(request, "owner_history", "ownerHistory"))
         random_bytes = _field(request, "random_bytes", "randomBytes")
         if random_bytes is not None:
             structure.flags |= abi.RANDOM_BYTES
@@ -2342,7 +2318,7 @@ class EditableFile:
         ``random_bytes`` (32 bytes) and ``expected_revision``.
         """
         _require("helpers")
-        keep = _Keep()
+        keep = _Keep(self)
         structure = self._add_set_request(keep, request)
         options = _helper_options(keep)
         with _borrow_token(cancellation, options), self._call(
@@ -2353,22 +2329,22 @@ class EditableFile:
     def remove_added_property_set(self, property_set, *, expected_revision=None) -> MutationResult:
         """Remove a set added since the saved baseline with its private records."""
         _require("helpers")
-        keep = _Keep()
+        keep = _Keep(self)
         options = _helper_options(keep, expected_revision)
-        with self._call("slopifc_native_edit_remove_added_property_set", _u64(property_set, "set"), ctypes.byref(options)) as result:
+        with self._call("slopifc_native_edit_remove_added_property_set", keep.id(property_set), ctypes.byref(options)) as result:
             return _mutation(result, helper=True)
 
     def update_relationship_members(self, requests: Iterable[Mapping], *, expected_revision=None) -> MutationResult:
         """Add/remove occurrence membership in one transaction (TS ``updateRelationshipMembers``)."""
         _require("helpers")
-        keep = _Keep()
+        keep = _Keep(self)
         requests = list(requests)
         array = (abi.MembershipEdit * len(requests))()
         for slot, request in zip(array, requests):
             abi.init(slot)
-            slot.relationship = _u64(request["relationship"], "relationship")
-            slot.add, slot.add_count = keep.ids(request.get("add", ()), "add")
-            slot.remove, slot.remove_count = keep.ids(request.get("remove", ()), "remove")
+            slot.relationship = keep.id(request["relationship"])
+            slot.add, slot.add_count = keep.ids(request.get("add", ()))
+            slot.remove, slot.remove_count = keep.ids(request.get("remove", ()))
         options = _helper_options(keep, expected_revision)
         with self._call("slopifc_native_edit_update_relationship_members", ctypes.cast(array, ctypes.c_void_p) if requests else None,
                         len(requests), ctypes.byref(options)) as result:
@@ -2390,7 +2366,7 @@ class EditableFile:
         failure raises with ``commandIndex`` and publishes nothing.
         """
         _require("commands")
-        keep = _Keep()
+        keep = _Keep(self)
         commands = list(commands)
         array = (abi.Command * len(commands))()
         for slot, command in zip(array, commands):
@@ -2423,7 +2399,7 @@ class EditableFile:
                 slot.set_name = keep.bytes(_field(command, "set", "pset"))
                 slot.property_name = keep.bytes(command["property"])
                 slot.value_wire_version = abi.VALUE_WIRE_VERSION
-                slot.value = keep.bytes(encode_value(command["value"]))
+                slot.value = keep.value(command["value"])
                 slot.property_options = keep.ref(property_options)
             else:
                 rows = self._named_attribute_rows(keep, command["edits"])
@@ -2446,7 +2422,7 @@ class EditableFile:
         if kind not in _REFERENCE_ROLES:
             raise _invalid(f"unknown reference role {kind!r}")
         with _borrow_token(cancellation) as token, self._call(
-            "slopifc_native_edit_reference_owners", _u64(express_id), _REFERENCE_ROLES.index(kind),
+            "slopifc_native_edit_reference_owners", _id(self, express_id), _REFERENCE_ROLES.index(kind),
             token,
         ) as result:
             return result.integers()
@@ -2454,7 +2430,7 @@ class EditableFile:
     def visible_property_users(self, property_set, prop, *, cancellation: Optional[CancellationToken] = None) -> List[int]:
         _require("references")
         with _borrow_token(cancellation) as token, self._call(
-            "slopifc_native_edit_visible_property_users", _u64(property_set), _u64(prop),
+            "slopifc_native_edit_visible_property_users", _id(self, property_set), _id(self, prop),
             token,
         ) as result:
             return result.integers()
@@ -2462,28 +2438,28 @@ class EditableFile:
     def visible_property_user_count(self, property_set, prop, *, cancellation: Optional[CancellationToken] = None) -> int:
         _require("references")
         with _borrow_token(cancellation) as token, self._call(
-            "slopifc_native_edit_visible_property_user_count", _u64(property_set), _u64(prop),
+            "slopifc_native_edit_visible_property_user_count", _id(self, property_set), _id(self, prop),
             token,
         ) as result:
             return result.integers()[0]
 
     def get_owner_history(self, express_id) -> Optional[int]:
         _require("references")
-        with self._call("slopifc_native_edit_get_owner_history", _u64(express_id)) as result:
+        with self._call("slopifc_native_edit_get_owner_history", _id(self, express_id)) as result:
             values = result.integers()
             return values[0] if values else None
 
     def find_property_by_name(self, express_id, set_name: str, property_name: str) -> Optional[NamedProperty]:
         """Read-only lookup including type-inherited sets; occurrence properties win."""
         _require("references")
-        keep = _Keep()
+        keep = _Keep(self)
         s, p = keep.bytes(set_name), keep.bytes(property_name)
-        with self._call("slopifc_native_edit_find_property_by_name", _u64(express_id), s.ptr, s.len, p.ptr, p.len) as result:
+        with self._call("slopifc_native_edit_find_property_by_name", keep.id(express_id), s.ptr, s.len, p.ptr, p.len) as result:
             return _named_property(result.json())
 
     def find_properties_by_name(self, express_ids, set_name: str, property_name: str) -> List[Optional[NamedProperty]]:
         _require("references")
-        keep = _Keep()
+        keep = _Keep(self)
         ids, count = keep.ids(express_ids)
         s, p = keep.bytes(set_name), keep.bytes(property_name)
         with self._call("slopifc_native_edit_find_properties_by_name", ids, count, s.ptr, s.len, p.ptr, p.len) as result:
@@ -2517,14 +2493,14 @@ class EditableFile:
         """TS ``inspectEdit`` JSON at the current revision."""
         _require("inspection")
         with _borrow_token(cancellation) as token, self._call(
-            "slopifc_native_edit_inspect_edit", _u64(express_id), token,
+            "slopifc_native_edit_inspect_edit", _id(self, express_id), token,
         ) as result:
             return result.json()
 
     def inspect_edits(self, express_ids, *, cancellation: Optional[CancellationToken] = None) -> list:
         """TS ``inspectEdits``: 1-500 IDs in input order at one revision."""
         _require("inspection")
-        keep = _Keep()
+        keep = _Keep(self)
         ids, count = keep.ids(express_ids)
         with _borrow_token(cancellation) as token, self._call(
             "slopifc_native_edit_inspect_edits", ids, count, token,
@@ -2536,7 +2512,7 @@ class EditableFile:
         """TS ``getPropertyScope``: revision, total, class counts and a 20-label page."""
         _require("inspection")
         with _borrow_token(cancellation) as token, self._call(
-            "slopifc_native_edit_get_property_scope", _u64(property_set), _u64(prop),
+            "slopifc_native_edit_get_property_scope", _id(self, property_set), _id(self, prop),
             _u64(offset, "offset"), int(bool(include_ids)), token,
         ) as result:
             return result.json()
@@ -2556,7 +2532,7 @@ class EditableFile:
                             cancellation: Optional[CancellationToken] = None) -> dict:
         """TS ``getLedgerElements``: limit 0 returns every match, others cap at 100."""
         _require("ledger")
-        keep = _Keep()
+        keep = _Keep(self)
         ids, count = keep.ids(express_ids)
         text = keep.bytes(filter)
         with _borrow_token(cancellation) as token, self._call(
@@ -2574,7 +2550,7 @@ class EditableFile:
         when a surviving row references a target.
         """
         _require("delete")
-        keep = _Keep()
+        keep = _Keep(self)
         ids, count = keep.ids(express_ids)
         options = _helper_options(keep, expected_revision)
         with self._call("slopifc_native_edit_delete", ids, count, ctypes.byref(options)) as result:
@@ -2592,9 +2568,9 @@ class EditableFile:
                  | cascade_dependents * 16 | cascade_fillings * 32)
         if flags == 0:
             raise _invalid("remove_product needs at least one action")
-        keep = _Keep()
+        keep = _Keep(self)
         options = _helper_options(keep, expected_revision, dry_run=dry_run)
-        with self._call("slopifc_native_edit_remove_product", _u64(product), flags, ctypes.byref(options)) as result:
+        with self._call("slopifc_native_edit_remove_product", keep.id(product), flags, ctypes.byref(options)) as result:
             return _mutation(result, helper=True)
 
     def drop_property_set(self, property_set, scope: str = "products", owners=(), *, random_bytes=None,
@@ -2603,19 +2579,19 @@ class EditableFile:
         _require("safe_delete")
         if scope not in _DROP_SCOPES:
             raise _invalid(f"unknown drop scope {scope!r}")
-        keep = _Keep()
-        ids, count = keep.ids(owners, "owners")
+        keep = _Keep(self)
+        ids, count = keep.ids(owners)
         options = _helper_options(keep, expected_revision, random_bytes, dry_run=dry_run)
-        with self._call("slopifc_native_edit_drop_property_set", _u64(property_set), _DROP_SCOPES[scope], ids, count,
+        with self._call("slopifc_native_edit_drop_property_set", keep.id(property_set), _DROP_SCOPES[scope], ids, count,
                         ctypes.byref(options)) as result:
             return _mutation(result, helper=True)
 
     def remove_relationship_member(self, relationship, member, *, cascade_dependents: bool = False,
                                    dry_run: bool = False, expected_revision=None) -> MutationResult:
         _require("safe_delete")
-        keep = _Keep()
+        keep = _Keep(self)
         options = _helper_options(keep, expected_revision, dry_run=dry_run)
-        with self._call("slopifc_native_edit_remove_relationship_member", _u64(relationship), _u64(member),
+        with self._call("slopifc_native_edit_remove_relationship_member", keep.id(relationship), keep.id(member),
                         int(bool(cascade_dependents)), ctypes.byref(options)) as result:
             return _mutation(result, helper=True)
 
@@ -2623,7 +2599,7 @@ class EditableFile:
                            expected_revision=None) -> MutationResult:
         """Remove zero-reference records to a fixed point; ``types`` filters (at most 64)."""
         _require("safe_delete")
-        keep = _Keep()
+        keep = _Keep(self)
         names = list(types or ())
         array = (abi.Bytes * len(names))(*(keep.bytes(name) for name in names))
         keep.keep(array)
@@ -2657,7 +2633,7 @@ class EditableFile:
         ``application_identifier``, ``application_version``, ``timestamp``).
         """
         _require("bootstrap")
-        keep = _Keep()
+        keep = _Keep(self)
         structure = abi.init(abi.Bootstrap())
         structure.project_name = keep.bytes(project_name)
         if length_prefix is not None:
@@ -2695,12 +2671,12 @@ class EditableFile:
         ``created_ids.row_ids`` are in input order. IFC2X3 requires ``owner_history``.
         """
         _require("storeys")
-        keep = _Keep()
+        keep = _Keep(self)
         rows = [abi.StoreyRow(keep.bytes(row["name"]), float(row["elevation"])) for row in storeys]
         array = (abi.StoreyRow * len(rows))(*rows)
         request = abi.init(abi.StoreyRequest())
-        request.building = _u64(building, "building")
-        request.owner_history = 0 if owner_history is None else _u64(owner_history, "owner_history")
+        request.building = keep.id(building)
+        request.owner_history = 0 if owner_history is None else keep.id(owner_history)
         request.rows = abi.Span(ctypes.cast(array, ctypes.c_void_p) if rows else None, len(rows))
         if random_bytes is not None:
             request.flags |= 1 << 4
@@ -2726,7 +2702,7 @@ class EditableFile:
     def stamp_header(self, stamp: Mapping, *, expected_revision=None) -> MutationResult:
         """Rewrite FILE_NAME time stamp, authors and originating system."""
         _require("bootstrap")
-        keep = _Keep()
+        keep = _Keep(self)
         structure = self._header_stamp(keep, stamp)
         options = _options(expected_revision)
         with self._call("slopifc_native_edit_stamp_header", ctypes.byref(structure), ctypes.byref(options)) as result:
@@ -2742,7 +2718,7 @@ class EditableFile:
         be C-contiguous with native byte order; it is pinned, not copied.
         """
         _require("meshes")
-        keep = _Keep()
+        keep = _Keep(self)
         columns = abi.init(abi.MeshColumns())
         width = 8
         if _NUMPY is not None and isinstance(positions, _NUMPY.ndarray) and positions.dtype == _NUMPY.float32:
@@ -2763,7 +2739,7 @@ class EditableFile:
                          cancellation: Optional[CancellationToken] = None) -> MutationResult:
         """Append extruded or revolved solids, one per row (TS ``addSweptSolids`` columns)."""
         _require("swept")
-        keep = _Keep()
+        keep = _Keep(self)
         c = abi.init(abi.SweptSolidColumns())
         c.profile_kinds = _span(keep, _field(columns, "profile_kinds", "profileKinds"), "u1", 1, "profileKinds")
         c.profile_parameters = _span(keep, _field(columns, "profile_parameters", "profileParameters"), "f8", 4, "profileParameters")
@@ -2802,7 +2778,7 @@ class EditableFile:
             encoding = BrepEncoding(encoding)
         except (KeyError, ValueError):
             raise _invalid("encoding must be auto, advanced or faceted") from None
-        keep = _Keep()
+        keep = _Keep(self)
         c = abi.init(abi.BrepColumns())
         c.table_version, c.encoding, c.real_width = 1, encoding, 8
         flags = {"edge_same_sense", "shell_closed", "face_same_sense", "loop_orientations", "loop_outer", "use_orientations"}
@@ -2826,20 +2802,20 @@ class EditableFile:
         pair in first appearance order.
         """
         _require("products")
-        keep = _Keep()
+        keep = _Keep(self)
         c = abi.init(abi.ProductColumns())
-        c.body_context = _u64(_field(columns, "body_context", "bodyContext"), "bodyContext")
+        c.body_context = keep.id(_field(columns, "body_context", "bodyContext"))
         owner = _field(columns, "owner_history", "ownerHistory")
         if owner is not None:
-            c.owner_history = _u64(owner, "ownerHistory")
+            c.owner_history = keep.id(owner)
         c.kinds = _span(keep, columns["kinds"], "u1", 1, "kinds")
         c.placements = _frames(keep, columns["placements"], "placements")
-        c.containers = _span(keep, columns["containers"], "u8", 1, "containers")
-        c.items = _span(keep, columns["items"], "u8", 1, "items")
+        c.containers = _id_span(keep, columns["containers"], "containers")
+        c.items = _id_span(keep, columns["items"], "items")
         c.item_offsets = _span(keep, _field(columns, "item_offsets", "itemOffsets"), "u8", 1, "itemOffsets")
         names = columns.get("names")
         if names is not None:
-            encoded = [None if n is None else n.encode("utf-8") for n in names]
+            encoded = [None if n is None else _utf8(n) for n in names]
             blob = b"".join(n or b"" for n in encoded)
             offsets, total = [0], 0
             for n in encoded:
@@ -2858,7 +2834,7 @@ class EditableFile:
         ) as result:
             return _mutation(result, created=True)
 
-    def place_geometry(self, asset: Mapping, *, storey_id: int, name: str, position=(0, 0, 0),
+    def place_geometry(self, asset: Mapping, *, storey_id: Union[int, Entity], name: str, position=(0, 0, 0),
                        axis=None, ref_direction=None, ifc_class="IfcBuildingElementProxy",
                        description=None, object_type=None, tag=None, property_sets=(),
                        owner_history=None, random_bytes=None, expected_revision=None, cancellation=None):
@@ -2867,11 +2843,11 @@ class EditableFile:
                  None if ref_direction is None else list(map(float, ref_direction))]
         sets = [[s["name"], [[p["name"], p["value"]] for p in s["properties"]]] for s in property_sets]
         entropy = os.urandom(32 + 32 * len(sets)) if random_bytes is None else _random(random_bytes)
-        row = [Ref(storey_id), frame, ifc_class, name, description, object_type, tag,
-               None if owner_history is None else Ref(owner_history), BinaryValue(entropy, len(entropy)*8), sets]
+        row = [Ref(_id(self, storey_id)), frame, ifc_class, name, description, object_type, tag,
+               None if owner_history is None else Ref(_id(self, owner_history)), BinaryValue(entropy, len(entropy)*8), sets]
         return self._byog(asset, [row], 0, 0, expected_revision, cancellation)
 
-    def replace_product_geometry(self, product_id: int, asset: Mapping, *, local_placement=None,
+    def replace_product_geometry(self, product_id: Union[int, Entity], asset: Mapping, *, local_placement=None,
                                  preserve_non_body_representations=True, allow_voided_product=False,
                                  owner_history=None, expected_revision=None, cancellation=None):
         """Replace a single occurrence body, preserving its product identity."""
@@ -2879,13 +2855,13 @@ class EditableFile:
         if local_placement is not None:
             frame = [None if local_placement.get(k) is None else list(map(float, local_placement[k]))
                      for k in ("position", "axis", "ref_direction")]
-        meta = [Ref(product_id), frame, None if owner_history is None else Ref(owner_history)]
+        meta = [Ref(_id(self, product_id)), frame, None if owner_history is None else Ref(_id(self, owner_history))]
         flags = int(bool(preserve_non_body_representations))*8 + int(bool(allow_voided_product))*16
         return self._byog(asset, meta, 1, flags, expected_revision, cancellation)
 
     def _byog(self, asset, meta, mode, flags, expected_revision, cancellation):
         _require("byog")
-        keep = _Keep()
+        keep = _Keep(self)
         c = abi.init(abi.ByogRequest())
         dtype = "f4" if _NUMPY is not None and getattr(asset["positions"], "dtype", None) == _NUMPY.float32 else "f8"
         c.mode, c.flags = mode, flags | (4 if dtype == "f4" else 0)
@@ -2897,7 +2873,7 @@ class EditableFile:
             ("positions_xyz", "f8", 3), ("axes", "f8", 3), ("refs", "f8", 3), ("scales", "f8", 3), ("mirrored", "u1", 1),
         ):
             setattr(c, name, _span(keep, asset.get(name), kind, width, name, required=False))
-        wire = keep.bytes(encode_value(meta))
+        wire = keep.value(meta)
         c.wire = abi.Span(ctypes.cast(wire.ptr, ctypes.c_void_p), wire.len)
         options = _options(expected_revision)
         with _borrow_token(cancellation, options), self._call(
@@ -2909,10 +2885,10 @@ class EditableFile:
                          cancellation: Optional[CancellationToken] = None) -> MutationResult:
         """One representation map plus one mapped item per transform (TS ``addMappedItems``)."""
         _require("mapped")
-        keep = _Keep()
+        keep = _Keep(self)
         c = abi.init(abi.MappedItemColumns())
-        c.body_context = _u64(_field(columns, "body_context", "bodyContext"), "bodyContext")
-        c.items = _span(keep, columns["items"], "u8", 1, "items")
+        c.body_context = keep.id(_field(columns, "body_context", "bodyContext"))
+        c.items = _id_span(keep, columns["items"], "items")
         c.transforms = _frames(keep, columns["transforms"], "transforms")
         c.scales = _span(keep, columns.get("scales"), "f8", 1, "scales", required=False)
         c.mirrored = _span(keep, columns.get("mirrored"), "u1", 1, "mirrored", required=False)
@@ -3078,12 +3054,22 @@ class EditableFile:
 
     # --------------------------------------------------- IfcReader
 
+    def _open(self) -> None:
+        if self._gate.closed:
+            self._gate.acquire()  # raises
+
     def _find_row(self, express_id: int):
-        with self._call("slopifc_native_edit_find_entity", express_id) as result:
-            return result.rows()[0]
+        try:
+            with self._call("slopifc_native_edit_find_entity", express_id) as result:
+                return result.rows()[0]
+        except IfcEditError as error:
+            if error.code == "unknown_entity":
+                raise KeyError(f"no entity with id #{express_id}") from None
+            raise
 
     @property
     def schema(self) -> str:
+        self._open()
         if self._schema is None:
             with self._call("slopifc_native_edit_get_schema") as result:
                 self._schema = result.data().decode("utf-8", "surrogateescape")
@@ -3115,26 +3101,19 @@ class EditableFile:
                 return
             for row in rows:
                 yield EditEntity(self, row[0])
+                self._open()
 
     def __contains__(self, item) -> bool:
-        if isinstance(item, Integral) and not isinstance(item, bool) and 0 <= item < 2**64:
-            try:
-                self._find_row(int(item))
-                return True
-            except IfcEditError as error:
-                if error.code == "unknown_entity":
-                    return False
-                raise
-        return False
-
-    def by_id(self, id: int) -> EditEntity:
-        express_id = _u64(id, "express ID")
+        self._open()
         try:
-            self._find_row(express_id)
-        except IfcEditError as error:
-            if error.code == "unknown_entity":
-                raise KeyError(f"no entity with id #{express_id}") from None
-            raise
+            self._find_row(_id(self, item))
+            return True
+        except (KeyError, TypeError, ValueError):
+            return False
+
+    def by_id(self, id: Union[int, Entity]) -> EditEntity:
+        express_id = _id(self, id)
+        self._find_row(express_id)
         return EditEntity(self, express_id)
 
     def _entity_or_none(self, express_id: int) -> Optional[EditEntity]:
@@ -3142,8 +3121,11 @@ class EditableFile:
 
     def find_element_by_guid(self, guid: str) -> Optional[int]:
         """TS ``findElementByGuid``: the last GlobalId-carrying record in STEP order, or None."""
-        data = guid.encode("utf-8") if isinstance(guid, str) else bytes(guid)
-        keep = _Keep()
+        self._open()
+        data = _encode_guid(guid) if isinstance(guid, str) else bytes(guid)
+        if data is None:
+            return None
+        keep = _Keep(self)
         span = keep.bytes(data)
         try:
             with self._call("slopifc_native_edit_find_element_by_guid", span.ptr, span.len) as result:
@@ -3154,16 +3136,20 @@ class EditableFile:
             raise
 
     def by_guid(self, guid: str) -> Optional[EditEntity]:
-        if "\0" in guid:
-            raise ValueError("guid must not contain NUL")
         found = self.find_element_by_guid(guid)
         return None if found is None else EditEntity(self, found)
 
-    def fast_by_type_ids(self, type_name: str, include_subtypes: bool = True):
-        keep = _Keep()
+    def _type_ids(self, type_name: str, include_subtypes: bool) -> List[int]:
+        keep = _Keep(self)
         name = keep.bytes(type_name)
         with self._call("slopifc_native_edit_query_type", name.ptr, name.len, int(bool(include_subtypes))) as result:
-            ids = result.integers()
+            return result.integers()
+
+    def fast_by_type_ids(self, type_name: str, include_subtypes: bool = True):
+        """Return ordered IDs for a type; ``ValueError`` for a name that no supported schema has."""
+        ids = self._type_ids(type_name, include_subtypes)
+        if not ids:
+            _require_entity_type(type_name)
         if _NUMPY is not None:
             return _NUMPY.array(ids, dtype=_NUMPY.uint64)
         return ids
@@ -3176,7 +3162,7 @@ class EditableFile:
 
     def project_metadata(self, express_ids) -> list:
         """``(id, type_name, global_id_or_None, attribute_count)`` rows in input order."""
-        keep = _Keep()
+        keep = _Keep(self)
         ids, count = keep.ids(express_ids)
         with self._call("slopifc_native_edit_project_metadata", ids, count) as result:
             return [(row[0], row[4], row[5] or None, row[3]) for row in result.rows()]
@@ -3191,31 +3177,20 @@ class EditableFile:
         with self._lock:
             cached = self._is_a_cache.get(key)
             if cached is None or cached[0] != stamp:
-                cached = (stamp, frozenset(self.fast_by_type_ids(name, True).tolist() if _NUMPY is not None
-                                           else self.fast_by_type_ids(name, True)))
+                cached = (stamp, frozenset(self._type_ids(name, True)))
                 self._is_a_cache[key] = cached
         return express_id in cached[1]
 
-    def _attribute_name_map(self, express_id: int, row) -> Mapping[Union[str, int], int]:
-        key = (row[4], row[3])
-        with self._lock:
-            names = self._attribute_names.get(key)
-        if names is None:
-            mapping = {}
-            for index in range(row[3]):
-                try:
-                    with self._call("slopifc_native_edit_get_attribute_name", express_id, index) as result:
-                        mapping[result.data().decode("utf-8") or f"_{index}"] = index
-                except IfcEditError as error:
-                    if error.code not in ("attribute_index", "attribute_not_found"):
-                        raise
-                    # Surplus arguments beyond the schema arity, named as the eager reader does.
-                    mapping[f"_{index}"] = index
-            from types import MappingProxyType
-            names = MappingProxyType(mapping)
-            with self._lock:
-                self._attribute_names[key] = names
-        return names
+    def _attribute_name(self, express_id: int, index: int) -> str:
+        try:
+            with self._call("slopifc_native_edit_get_attribute_name", express_id, index) as result:
+                name = result.data().decode("utf-8", "surrogateescape")
+        except IfcEditError as error:
+            if error.code not in ("attribute_index", "attribute_not_found"):
+                raise
+            name = ""
+        # Surplus arguments beyond the schema arity, named as the eager reader does.
+        return name or f"_{index}"
 
     def _read_value(self, express_id: int, path):
         path = tuple(path)
@@ -3227,6 +3202,8 @@ class EditableFile:
         except IfcEditError as error:
             if error.code == "unknown_entity":
                 raise KeyError(f"no entity with id #{express_id}") from None
+            if error.code in ("attribute_index", "attribute_not_found"):
+                raise IndexError(path[0]) from None
             raise
         return _decode_json_value(self, node)
 
@@ -3245,7 +3222,7 @@ class EditableFile:
         """Committed-graph semantics in the ``File.query_semantics`` JSON v1 shape."""
         if not isinstance(include_type, bool):
             raise ValueError("include_type must be boolean")
-        keep = _Keep()
+        keep = _Keep(self)
         ids, count = keep.ids(list(express_ids))
         with _borrow_token(cancellation) as token, self._call(
             "slopifc_native_edit_query_semantics", ids, count, int(include_type), token,
@@ -3310,16 +3287,24 @@ class EditableFile:
         return projection
 
     def query_analytic(self, express_ids, *, kinds=None) -> dict:
-        return self._base_projection("query_analytic").query_analytic(express_ids, kinds=kinds)
+        return self._base_projection("query_analytic").query_analytic(_id_array(self, express_ids), kinds=kinds)
 
     def get_georeferencing(self) -> dict:
         return self._base_projection("get_georeferencing").get_georeferencing()
 
+    def _geometry_options(self, options):
+        # The projection is another file, so it would refuse this model's entities.
+        if getattr(options, "express_ids", None) is None:
+            return options
+        return replace(options, express_ids=_id_array(self, options.express_ids)[:])
+
     def prepare_geometry(self, options=None, *, copy: bool = True, workers: int | None = None):
-        return self._base_projection("prepare_geometry").prepare_geometry(options, copy=copy, workers=workers)
+        return self._base_projection("prepare_geometry").prepare_geometry(
+            self._geometry_options(options), copy=copy, workers=workers)
 
     def iter_geometry(self, options=None, *, batches=None, copy: bool = True, workers: int | None = None):
-        return self._base_projection("iter_geometry").iter_geometry(options, batches=batches, copy=copy, workers=workers)
+        return self._base_projection("iter_geometry").iter_geometry(
+            self._geometry_options(options), batches=batches, copy=copy, workers=workers)
 
 
 def _is_array(value) -> bool:

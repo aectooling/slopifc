@@ -46,7 +46,7 @@ static string Write(IfcTable table, IfcTableValue value, bool typed)
         case IfcTableValueKind.String: inner = "'" + table.GetString(value.Text); break;
         case IfcTableValueKind.Enumeration:
             inner = table.GetString(value.Text);
-            if (typed || inner is not ("T" or "F")) inner = "'" + (inner == "U" && !typed ? "UNKNOWN" : inner);
+            if (inner is not ("T" or "F")) inner = "'" + (inner == "U" ? "UNKNOWN" : inner);
             break;
         case IfcTableValueKind.Reference: inner = value.ReferenceId.ToString(CultureInfo.InvariantCulture); break;
         case IfcTableValueKind.List: inner = $"({Items()})"; break;
