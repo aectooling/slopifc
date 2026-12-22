@@ -12,6 +12,7 @@ test {
         @import("geom/boolean_test.zig"),
         @import("validation_preflight.zig"),
         @import("c_abi.zig"),
+        @import("native_file.zig"),
         @import("native_geometry.zig"),
         @import("geometry_abi.zig"),
         @import("geometry_batches.zig"),

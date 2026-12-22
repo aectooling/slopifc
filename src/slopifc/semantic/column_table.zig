@@ -2,7 +2,6 @@
 const std = @import("std");
 const reader = @import("reader.zig");
 const table_values = @import("table_values.zig");
-const Argument = @import("../parser/entity_instance.zig").Argument;
 const Schema = @import("../schema/metadata.zig").Schema;
 const Poll = table_values.Poll;
 
@@ -47,12 +46,10 @@ pub fn build(allocator: std.mem.Allocator, schema: Schema, source: reader.Source
     defer writer.deinit();
     errdefer writer.data.deinit();
     _ = try writer.reserve(cells);
-    var typed: std.heap.ArenaAllocator = .init(allocator);
-    defer typed.deinit();
     for (ids, 0..) |id, entity| {
         if (entity & 1023 == 0) if (poll) |token| try token.check();
         const row = source.row(id) orelse return error.UnknownEntity;
-        const type_id = source.typeId(schema, row);
+        const type_id = source.typeId(row);
         const by_type: ?[]const u32 = if (type_id != null and type_id.? < types) found: {
             const found = slots[type_id.? * columns.len ..][0..columns.len];
             if (!known[type_id.?]) {
@@ -63,25 +60,19 @@ pub fn build(allocator: std.mem.Allocator, schema: Schema, source: reader.Source
             }
             break :found found;
         } else null;
-        // The parsed file keeps points and faces packed, without arguments.
-        _ = typed.reset(.retain_capacity);
-        const unpacked: ?[]const Argument = if (source == .file) try source.file.materializeTypedArgsAt(typed.allocator(), row) else null;
         for (columns, 0..) |column, i| {
             const cell: u32 = @intCast(i * ids.len + entity);
             if (isType(column)) {
                 const name = if (by_type != null) schema.entityName(type_id.?) else source.opaqueTypeName(row) orelse continue;
-                try writer.set(cell, .{ .eager = .{ .string = name } });
+                try writer.fill(cell, .{ .string = name });
                 continue;
             }
-            // Outside the schema only positions are known.
-            const slot = if (by_type) |found| found[i] else if (column.name.len == 0) column.index else absent;
+            // Outside the schema only positions are known, and a complex
+            // instance, which has no type name, has not even those.
+            const slot = if (by_type) |found| found[i] else if (column.name.len == 0 and !source.isComplex(row)) column.index else absent;
             const attribute = std.math.cast(u16, slot) orelse continue;
-            if (unpacked) |arguments| {
-                try writer.set(cell, if (attribute < arguments.len) .{ .eager = arguments[attribute].value } else null);
-            } else {
-                const value = source.attribute(row, attribute);
-                if (value != null or by_type != null) try writer.set(cell, value);
-            }
+            const value = source.attribute(row, attribute);
+            if (value != null or by_type != null) try writer.set(cell, value);
         }
     }
     return .{ .data = writer.finish(), .entity_count = @intCast(ids.len), .column_count = @intCast(columns.len) };

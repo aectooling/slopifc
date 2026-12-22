@@ -87,7 +87,8 @@ pub const Topology = struct {
     undeclared_by_type: u64 = 0,
     first_undeclared_by_type: [64]u8 = undefined,
     first_undeclared_len: u8 = 0,
-    allocation_failed: bool = false,
+    /// Why a lookup found nothing although the record exists.
+    failure: ?parser_file.ParseError = null,
     /// Set once a lookup sees the owner closed. Later lookups miss, so a
     /// running export ends early; its caller reports ClosedModel.
     closed: std.atomic.Value(bool) = .init(false),
@@ -145,12 +146,20 @@ pub const Topology = struct {
                 self.out_of_profile += 1;
             }
         }
-        if (unedited(self.borrow, row.slot)) return EntityCursor.init(self.store, row.slot);
+        if (unedited(self.borrow, row.slot)) {
+            parser_file.checkRecord(self.arena.child_allocator, self.store.recordAt(row.slot).?) catch |err| {
+                lock(&self.mutex);
+                defer self.mutex.unlock();
+                self.failure = err;
+                return null;
+            };
+            return EntityCursor.init(self.store, row.slot);
+        }
         lock(&self.mutex);
         defer self.mutex.unlock();
         if (self.patched.get(id)) |store| return EntityCursor.init(store, 0);
         const store = self.patch(row) catch {
-            self.allocation_failed = true;
+            self.failure = error.OutOfMemory;
             return null;
         };
         return EntityCursor.init(store, 0);
@@ -707,6 +716,7 @@ pub fn projectRowTable(a: std.mem.Allocator, file: *IfcFile, borrow: *const pin.
         if (!Topology.unedited(borrow, slot)) continue;
         const type_id = store.type_ids[slot];
         if (type_id >= setup.table.len or (topology_only and !setup.table[type_id])) continue;
+        if (setup.table[type_id]) try parser_file.checkRecord(a, store.recordAt(slot).?);
         file.record_rows[@intCast(store.express_ids.at(slot))] = setup.leading_row + slot;
     }
 }
@@ -1039,7 +1049,7 @@ pub const Projection = struct {
 
     /// Hook-mode accounting after a render; a coverage gap is an error.
     pub fn finish(self: *Projection) !void {
-        if (self.topology.allocation_failed) return error.OutOfMemory;
+        if (self.topology.failure) |err| return err;
         if (self.mode != .hook) return;
         self.stats.patched_rows = self.topology.patchedRows();
         self.stats.out_of_profile = self.topology.out_of_profile;

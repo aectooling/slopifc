@@ -30,14 +30,12 @@ fn measureBounded(file: *const File, a: std.mem.Allocator, brep: E, mat: c.Mat, 
     for (faces) |f| {
         const face = file.byId(f.value.asRef() orelse return error.Malformed) orelse return error.Missing;
         if (!face.isType("IFCFACE")) return error.Unsupported;
-        // Typed SoA access avoids materializing parser-owned topology.
-        const bound_ids = file.faceBoundRefsAt(face.id);
-        const bounds = if (bound_ids == null) face.listAt(0) orelse return error.Malformed else null;
-        const n = if (bound_ids) |ids| ids.len else bounds.?.len;
+        const bounds = try c.refList(file, a, face);
+        const n = bounds.len;
         if (n == 0) return error.Malformed;
         var outer_index: ?usize = null;
         for (0..n) |i| {
-            const id = if (bound_ids) |ids| ids[i] else bounds.?[i].value.asRef() orelse return error.Malformed;
+            const id = bounds[i];
             const bound = file.byId(id) orelse return error.Missing;
             if (bound.isType("IFCFACEOUTERBOUND")) {
                 if (outer_index != null) return error.Malformed;
@@ -52,7 +50,7 @@ fn measureBounded(file: *const File, a: std.mem.Allocator, brep: E, mat: c.Mat, 
         var face_inner: std.ArrayListUnmanaged(t.Curve) = .empty;
         for (0..n) |j_index| {
             const i = if (j_index == 0) first else if (j_index <= first) j_index - 1 else j_index;
-            const id = if (bound_ids) |ids| ids[i] else bounds.?[i].value.asRef() orelse return error.Malformed;
+            const id = bounds[i];
             const bound = file.byId(id) orelse return error.Missing;
             const typed = file.faceOuterBoundAt(id);
             const loop_id = if (typed) |v| v.loop_ref else bound.refIdAt(0) orelse return error.Malformed;
@@ -60,17 +58,13 @@ fn measureBounded(file: *const File, a: std.mem.Allocator, brep: E, mat: c.Mat, 
             if (!bound.isType("IFCFACEOUTERBOUND") and !bound.isType("IFCFACEBOUND")) return error.Malformed;
             const loop = file.byId(loop_id) orelse return error.Missing;
             if (!loop.isType("IFCPOLYLOOP")) return error.Unsupported;
-            const typed_pts = file.polyLoopAt(loop.id);
-            const refs = if (typed_pts == null) loop.listAt(0) orelse return error.Malformed else null;
-            const count = if (typed_pts) |ids| ids.len else refs.?.len;
+            const point_ids = try c.refList(file, a, loop);
+            const count = point_ids.len;
             if (count < 3) return error.Malformed;
             if (count > vertex_limit - @min(vertices, vertex_limit)) bounded = false;
             vertices = @min(vertex_limit, vertices +| count);
             const points = try a.alloc(t.V3, count);
-            for (points, 0..) |*p, j| {
-                const point_id = if (typed_pts) |ids| ids[j] else refs.?[j].value.asRef() orelse return error.Malformed;
-                p.* = mat.transformPoint(try c.point(file, point_id));
-            }
+            for (points, point_ids) |*p, id_| p.* = mat.transformPoint(try c.point(file, id_));
             if (!sense) std.mem.reverse(t.V3, points);
             if (reference == null) reference = points[0];
             var normal: t.V3 = .{ 0, 0, 0 };

@@ -157,6 +157,15 @@ describe('WASM package smoke', () => {
     await expect(runtime.open(new TextEncoder().encode('not IFC'))).rejects.toBeInstanceOf(IfcParseError)
   })
 
+  it('refuses to draw a damaged coordinate, which reads as an absent one', async () => {
+    const runtime = await createSlopIfc({ wasmBinary })
+    const text = wall.toString('latin1')
+    const damaged = text.replace(/(IFCCARTESIANPOINT\s*\(\s*\(\s*[-\d.]+)/, '$1.0.0')
+    expect(damaged).not.toBe(text)
+    const model = await runtime.open(new TextEncoder().encode(damaged))
+    try { await expect(model.prepare()).rejects.toBeInstanceOf(IfcParseError) } finally { model.close() }
+  })
+
   it('authors a second storey with a space and a wall through a session', async () => {
     const runtime = await createSlopIfc({ wasmBinary })
     const { session, source } = await runtime.createSession({ projectName: 'Rooms', spatial: { site: 'Site', building: 'Building', storey: 'Ground' } }, { worker: false })

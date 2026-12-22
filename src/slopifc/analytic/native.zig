@@ -2,11 +2,12 @@
 //! after creation, so queries may overlap on one context; result owns its JSON.
 const std = @import("std");
 const q = @import("queries.zig");
+pub const Context = q.Context;
 
 const c = @import("../c_abi.zig");
-const File = @import("../parser/ifc_file.zig").IfcFile;
+const File = @import("../native_file.zig").NativeFile;
 const a = std.heap.c_allocator;
-const Result = struct { json: [:0]u8 };
+pub const Result = struct { json: [:0]u8 };
 /// SlopIfcCancellation: nonzero once requested.
 const Cancellation = std.atomic.Value(u32);
 
@@ -15,6 +16,7 @@ fn fail(status: u32, message: []const u8) u32 {
     return status;
 }
 fn failure(err: anyerror) u32 {
+    if (err == error.UnreadableRecord) return 3; // The last error names it.
     return fail(switch (err) {
         error.OutOfMemory => 5,
         error.Cancelled => 7,
@@ -26,13 +28,13 @@ fn success() u32 {
     return 0;
 }
 
-pub export fn slopifc_analytic_context_create(file: ?*const File, out: ?*?*q.Context) u32 {
+pub export fn slopifc_analytic_context_create(file: ?*File, out: ?*?*Context) u32 {
     @branchHint(.cold);
     const output = out orelse return fail(1, "null context output");
     output.* = null;
     const source = file orelse return fail(1, "null file");
-    var value = q.Context.initFile(a, source) catch |err| return failure(err);
-    const context = a.create(q.Context) catch {
+    var value = Context.initFile(a, c.geometryOf(source) catch |err| return failure(err)) catch |err| return failure(err);
+    const context = a.create(Context) catch {
         value.deinit();
         return failure(error.OutOfMemory);
     };
@@ -40,7 +42,7 @@ pub export fn slopifc_analytic_context_create(file: ?*const File, out: ?*?*q.Con
     output.* = context;
     return success();
 }
-pub export fn slopifc_analytic_context_close(context: ?*q.Context) void {
+pub export fn slopifc_analytic_context_close(context: ?*Context) void {
     @branchHint(.cold);
     if (context) |value| {
         value.deinit();
@@ -52,7 +54,7 @@ fn requested(context: *const anyopaque) bool {
     return token.load(.acquire) != 0;
 }
 /// A nullable token is polled between products; a cancelled query returns 7.
-pub export fn slopifc_analytic_query(context: ?*const q.Context, ids: ?[*]align(1) const u64, count: u64, kinds: u32, token: ?*Cancellation, out: ?*?*Result) u32 {
+pub export fn slopifc_analytic_query(context: ?*const Context, ids: ?[*]align(1) const u64, count: u64, kinds: u32, token: ?*Cancellation, out: ?*?*Result) u32 {
     @branchHint(.cold);
     const output = out orelse return fail(1, "null result output");
     output.* = null;
@@ -94,14 +96,12 @@ pub export fn slopifc_analytic_result_close(result: ?*Result) void {
 }
 
 test "analytic native query validates spans and owns JSON beyond file closure" {
-    const parser = @import("../parser/parser.zig");
-    const source = @embedFile("../testing/analytic.ifc.txt");
-    var file = try parser.parseBytes(std.testing.allocator, source, "analytic.ifc");
+    const file = try File.openBytes(std.testing.allocator, @embedFile("../testing/analytic.ifc.txt"));
     var file_open = true;
-    defer if (file_open) file.deinit();
-    var context: ?*q.Context = null;
+    defer if (file_open) file.close();
+    var context: ?*Context = null;
     try std.testing.expectEqual(@as(u32, 1), slopifc_analytic_context_create(null, &context));
-    try std.testing.expectEqual(@as(u32, 0), slopifc_analytic_context_create(&file, &context));
+    try std.testing.expectEqual(@as(u32, 0), slopifc_analytic_context_create(file, &context));
     var context_open = true;
     defer if (context_open) slopifc_analytic_context_close(context);
     var result: ?*Result = null;
@@ -121,7 +121,7 @@ test "analytic native query validates spans and owns JSON beyond file closure" {
     defer slopifc_analytic_result_close(result);
     slopifc_analytic_context_close(context);
     context_open = false;
-    file.deinit();
+    file.close();
     file_open = false;
     var pointer: ?[*]const u8 = null;
     var length: u64 = 0;

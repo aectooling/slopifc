@@ -359,16 +359,15 @@ fn decode(allocator: std.mem.Allocator, data: []const u8) !q.Batch {
 }
 
 test "semantic binary batch round-trips to the identical JSON v1 batch" {
-    const parser = @import("../parser/parser.zig");
     const json = @import("json.zig");
     const source = @embedFile("../testing/semantic.ifc.txt");
-    var file = try parser.parseBytes(std.testing.allocator, source, "semantic.ifc");
-    defer file.deinit();
-    var context = try q.Context.initFile(std.testing.allocator, &file);
+    const file = try @import("../native_file.zig").NativeFile.openBytes(std.testing.allocator, source);
+    defer file.close();
+    var context = try q.Context.initRecords(std.testing.allocator, &file.store, file.idLookup());
     defer context.deinit();
     var ids: std.ArrayList(u64) = .empty;
     defer ids.deinit(std.testing.allocator);
-    for (0..file.instanceCount()) |row| try ids.append(std.testing.allocator, file.instanceAt(row).id);
+    for (0..file.store.count()) |row| try ids.append(std.testing.allocator, file.store.idAt(row).?);
     try ids.appendSlice(std.testing.allocator, &.{ 999_999, std.math.maxInt(u64) });
     for ([_]bool{ true, false }) |include_type| {
         var batch = try context.query(std.testing.allocator, ids.items, .{ .include_type = include_type });

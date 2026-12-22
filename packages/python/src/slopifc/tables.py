@@ -8,6 +8,7 @@ Results own their data and stay valid after the file is closed.
 from __future__ import annotations
 
 import ctypes
+import warnings
 from collections.abc import Iterable, Sequence
 
 from . import _LOGICAL, BinaryValue, File, TypedValue, _id_array, _last_error, _lib, _NativeOwner
@@ -240,7 +241,11 @@ def _create(model, name: str, kind: int, structure, *arguments):
             if error.code == "unknown_entity":
                 raise KeyError(f"no entity with id #{error.entity_id or 0}") from None
             raise
-    return owner, structure.from_address(owner.pointer.value)
+    result = structure.from_address(owner.pointer.value)
+    if skipped := result.data.skipped:
+        # Named for the caller of File.psets or File.table.
+        warnings.warn(f"left out {skipped} malformed, dangling or wrongly typed item{'s' * (skipped != 1)}", stacklevel=4)
+    return owner, result
 
 
 def psets(model, type_or_ids: str | Iterable | None = None, *, include_type: bool = True) -> dict:

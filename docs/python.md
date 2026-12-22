@@ -64,6 +64,13 @@ bytes, and path-like paths, also Windows paths of more than 260 characters.
 `slopifc.open_bytes()` parses an in-memory byte
 string.
 
+Opening indexes the records and does not parse every value. A malformed number,
+enumeration or nesting raises `RuntimeError` with the ID of the record when it is
+read, and `validate()` reports it. Damage to the file structure or to a string
+still fails at `open()`. Geometry checks every value of the file first and raises
+`ValueError` with the ID of a damaged record. `psets()` and `table()` leave damaged
+or dangling items out and issue a warning with their number.
+
 ## Type and value behavior
 
 `File.by_type(name)` and `File.fast_by_type_ids(name)` include schema subtypes
@@ -319,8 +326,9 @@ values are omitted 0, derived 1, integer 2, real 3, string 4, enum 5,
 reference 6, list 7, typed wrapper 8, and binary 9.
 Status 0 means success. Error statuses are null file 1, missing entity 2, empty
 path 3, invalid attribute 4, scalar child access 5, child out of range 6, and
-null output descriptor 7. The function clears the descriptor before returning
-an error. `slopifc_entity_query_children` writes a range of the descriptors of one
+null output descriptor 7. A value that cannot be read gives 9 for malformed
+text and 10 for exhausted memory; `slopifc_last_error()` names the record. The
+function clears the descriptor before returning an error. `slopifc_entity_query_children` writes a range of the descriptors of one
 collection, or of the entity's attributes when the path is empty.
 
 Binary descriptors borrow `binary_ptr` from the open file and pair it with a

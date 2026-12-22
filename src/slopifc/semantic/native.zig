@@ -3,12 +3,13 @@
 //! JSON or binary (format 1, see binary.zig) bytes.
 const std = @import("std");
 const q = @import("queries.zig");
+pub const Context = q.Context;
 const wire = @import("json.zig");
 const binary = @import("binary.zig");
 const c = @import("../c_abi.zig");
-const File = @import("../parser/ifc_file.zig").IfcFile;
+const File = @import("../native_file.zig").NativeFile;
 const a = std.heap.c_allocator;
-const Result = union(enum) { json: [:0]u8, binary: []u8 };
+pub const Result = union(enum) { json: [:0]u8, binary: []u8 };
 /// SlopIfcCancellation: nonzero once requested.
 const Cancellation = std.atomic.Value(u32);
 
@@ -30,13 +31,18 @@ fn success() u32 {
 
 /// Builds the relation index that every query on the context reads. A nullable
 /// token is polled meanwhile; a cancelled call returns 7 and gives no context.
-pub export fn slopifc_semantic_context_create(file: ?*const File, token: ?*Cancellation, out: ?*?*q.Context) u32 {
+pub export fn slopifc_semantic_context_create(file: ?*const File, token: ?*Cancellation, out: ?*?*Context) u32 {
     const output = out orelse return fail(1, "null context output");
     output.* = null;
     const source = file orelse return fail(1, "null file");
-    var value = q.Context.initFile(a, source) catch |err| return failure(err);
-    _ = value.prepareIndex(poller(token)) catch |err| return failure(err);
-    const context = a.create(q.Context) catch {
+    var value = Context.initRecords(a, &source.store, source.idLookup()) catch |err| return failure(err);
+    _ = value.prepareIndex(poller(token)) catch |err| {
+        const id = value.diagnostic.express_id orelse return failure(err);
+        if (err == error.OutOfMemory or err == error.Cancelled) return failure(err);
+        c.setLastError("#{d}: {s}", .{ id, @errorName(err) });
+        return 3;
+    };
+    const context = a.create(Context) catch {
         value.deinit();
         return failure(error.OutOfMemory);
     };
@@ -44,7 +50,7 @@ pub export fn slopifc_semantic_context_create(file: ?*const File, token: ?*Cance
     output.* = context;
     return success();
 }
-pub export fn slopifc_semantic_context_close(context: ?*q.Context) void {
+pub export fn slopifc_semantic_context_close(context: ?*Context) void {
     if (context) |value| {
         value.deinit();
         a.destroy(value);
@@ -66,7 +72,7 @@ fn selection(ids: ?[*]align(1) const u64, count: u64, include_type: u32) error{I
     }
     return @alignCast(pointer[0..@intCast(count)]);
 }
-pub export fn slopifc_semantic_query(context: ?*q.Context, ids: ?[*]align(1) const u64, count: u64, include_type: u32, out: ?*?*Result) u32 {
+pub export fn slopifc_semantic_query(context: ?*Context, ids: ?[*]align(1) const u64, count: u64, include_type: u32, out: ?*?*Result) u32 {
     const output = out orelse return fail(1, "null result output");
     output.* = null;
     const query = context orelse return fail(1, "null semantic context");
@@ -91,7 +97,7 @@ fn poller(token: ?*Cancellation) binary.Poll {
 /// The same selection as slopifc_semantic_query, encoded as binary format 1.
 /// A nullable token is polled between products; a cancelled query returns 7
 /// and publishes no result.
-pub export fn slopifc_semantic_query_binary(context: ?*q.Context, ids: ?[*]align(1) const u64, count: u64, include_type: u32, token: ?*Cancellation, out: ?*?*Result) u32 {
+pub export fn slopifc_semantic_query_binary(context: ?*Context, ids: ?[*]align(1) const u64, count: u64, include_type: u32, token: ?*Cancellation, out: ?*?*Result) u32 {
     const output = out orelse return fail(1, "null result output");
     output.* = null;
     const query = context orelse return fail(1, "null semantic context");
@@ -140,14 +146,12 @@ pub export fn slopifc_semantic_result_close(result: ?*Result) void {
 }
 
 test "semantic native query validates spans and owns JSON beyond file closure" {
-    const parser = @import("../parser/parser.zig");
-    const source = @embedFile("../testing/semantic.ifc.txt");
-    var file = try parser.parseBytes(std.testing.allocator, source, "semantic.ifc");
+    const file = try File.openBytes(std.testing.allocator, @embedFile("../testing/semantic.ifc.txt"));
     var file_open = true;
-    defer if (file_open) file.deinit();
-    var context: ?*q.Context = null;
+    defer if (file_open) file.close();
+    var context: ?*Context = null;
     try std.testing.expectEqual(@as(u32, 1), slopifc_semantic_context_create(null, null, &context));
-    try std.testing.expectEqual(@as(u32, 0), slopifc_semantic_context_create(&file, null, &context));
+    try std.testing.expectEqual(@as(u32, 0), slopifc_semantic_context_create(file, null, &context));
     var context_open = true;
     defer if (context_open) slopifc_semantic_context_close(context);
     var result: ?*Result = null;
@@ -162,7 +166,7 @@ test "semantic native query validates spans and owns JSON beyond file closure" {
     defer slopifc_semantic_result_close(result);
     slopifc_semantic_context_close(context);
     context_open = false;
-    file.deinit();
+    file.close();
     file_open = false;
     var pointer: ?[*]const u8 = null;
     var length: u64 = 0;
@@ -177,16 +181,14 @@ test "semantic native query validates spans and owns JSON beyond file closure" {
 }
 
 test "semantic native binary query: validation, cancellation and ownership" {
-    const parser = @import("../parser/parser.zig");
-    const source = @embedFile("../testing/semantic.ifc.txt");
-    var file = try parser.parseBytes(std.testing.allocator, source, "semantic.ifc");
+    const file = try File.openBytes(std.testing.allocator, @embedFile("../testing/semantic.ifc.txt"));
     var file_open = true;
-    defer if (file_open) file.deinit();
-    var context: ?*q.Context = null;
+    defer if (file_open) file.close();
+    var context: ?*Context = null;
     var token = Cancellation.init(1);
-    try std.testing.expectEqual(@as(u32, 7), slopifc_semantic_context_create(&file, &token, &context));
+    try std.testing.expectEqual(@as(u32, 7), slopifc_semantic_context_create(file, &token, &context));
     try std.testing.expect(context == null);
-    try std.testing.expectEqual(@as(u32, 0), slopifc_semantic_context_create(&file, null, &context));
+    try std.testing.expectEqual(@as(u32, 0), slopifc_semantic_context_create(file, null, &context));
     var context_open = true;
     defer if (context_open) slopifc_semantic_context_close(context);
     var result: ?*Result = null;
@@ -204,7 +206,7 @@ test "semantic native binary query: validation, cancellation and ownership" {
     try std.testing.expectEqual(@as(u32, 1), slopifc_semantic_json(result, &pointer, &length));
     slopifc_semantic_context_close(context);
     context_open = false;
-    file.deinit();
+    file.close();
     file_open = false;
     try std.testing.expectEqual(@as(u32, 0), slopifc_semantic_binary(result, &pointer, &length));
     const bytes = pointer.?[0..@intCast(length)];
@@ -223,9 +225,9 @@ test "a semantic query polls before each product" {
             return false;
         }
     };
-    var file = try @import("../parser/parser.zig").parseBytes(std.testing.allocator, @embedFile("../testing/semantic.ifc.txt"), "semantic.ifc");
-    defer file.deinit();
-    var context = try q.Context.initFile(std.testing.allocator, &file);
+    const file = try File.openBytes(std.testing.allocator, @embedFile("../testing/semantic.ifc.txt"));
+    defer file.close();
+    var context = try q.Context.initRecords(std.testing.allocator, &file.store, file.idLookup());
     defer context.deinit();
     _ = try context.prepareIndex(null);
     // One poll on entry and one for each distinct ID.

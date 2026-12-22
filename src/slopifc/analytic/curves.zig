@@ -31,6 +31,21 @@ pub fn point(file: *const File, id: u64) Error!V3 {
     for (p.c) |v| if (!std.math.isFinite(v)) return error.Malformed;
     return p.c;
 }
+/// The references in the only attribute of a face or a loop. A file parsed in
+/// full holds them in columns. One projected from the record index leaves them
+/// in the source, and then they are read into `a`.
+pub fn refList(file: *const File, a: std.mem.Allocator, e: E) Error![]const u64 {
+    if (file.polyLoopAt(e.id) orelse file.faceBoundRefsAt(e.id)) |ids| return ids;
+    var ids: std.ArrayListUnmanaged(u64) = .empty;
+    if (e.args.len == 0) {
+        const cursor = file.cursorById(e.id) orelse return error.Malformed;
+        var refs = cursor.refListAt(0) catch return error.Malformed;
+        while (refs.next() catch return error.Malformed) |id| try ids.append(a, id);
+    } else for (e.listAt(0) orelse return error.Malformed) |member| {
+        try ids.append(a, member.value.asRef() orelse return error.Malformed);
+    }
+    return ids.items;
+}
 pub fn direction(file: *const File, e: E) Error!V3 {
     _ = file;
     if (!e.isType("IFCDIRECTION")) return error.Malformed;
@@ -162,8 +177,34 @@ pub const Reader = struct {
     /// Lines and arcs that may still be read into memory.
     pieces: usize = std.math.maxInt(usize),
     path: [32]u64 = undefined,
+    /// The entity whose points `points` holds, or zero.
+    point_list: u64 = 0,
+    points: []const V3 = &.{},
     pub fn read(self: *Reader, e: E) Error!t.Curve {
         return self.readAt(e, 0);
+    }
+    /// The points of an IFCCARTESIANPOINTLIST2D or 3D. Curves often share one
+    /// list, so the last one is kept.
+    fn listedPoints(self: *Reader, list: E) Error![]const V3 {
+        if (self.point_list == list.id) return self.points;
+        const flat = list.isType("IFCCARTESIANPOINTLIST2D");
+        if (!flat and !list.isType("IFCCARTESIANPOINTLIST3D")) return error.Malformed;
+        var points: std.ArrayListUnmanaged(V3) = .empty;
+        if (list.args.len == 0) {
+            // Projected from the record index: the list is still in the source.
+            const cursor = self.file.cursorById(list.id) orelse return error.Malformed;
+            var rows = cursor.cartesianPointList3DCoordinates() orelse return error.Malformed;
+            while (rows.next()) |p| {
+                for (p) |v| if (!std.math.isFinite(v)) return error.Malformed;
+                try points.append(self.a, p);
+            }
+            if (rows.discarded) return error.Malformed;
+        } else for (list.listAt(0) orelse return error.Malformed) |row| {
+            try points.append(self.a, try listed(row, if (flat) 2 else 3));
+        }
+        self.point_list = list.id;
+        self.points = points.items;
+        return self.points;
     }
     fn reserve(self: *Reader, count: usize) Error!void {
         if (count > self.pieces) return error.TooLarge;
@@ -250,18 +291,13 @@ pub const Reader = struct {
         } else if (e.isType("IFCINDEXEDPOLYCURVE")) {
             known_domain = self.indexed_angle != null;
             const list = try ref(self.file, e, 0);
-            if (!list.isType("IFCCARTESIANPOINTLIST2D") and !list.isType("IFCCARTESIANPOINTLIST3D")) return error.Malformed;
-            const rows = list.listAt(0) orelse return error.Malformed;
-            const dim: usize = if (list.isType("IFCCARTESIANPOINTLIST2D")) 2 else 3;
-            for (rows) |row| _ = try listed(row, dim);
+            const rows = try self.listedPoints(list);
             if (rows.len < 2) return error.Malformed;
             const segments = e.valueAt(1) orelse return error.Malformed;
             if (segments == .omitted) {
                 try self.reserve(rows.len - 1);
-                const points = try self.a.alloc(V3, rows.len);
-                for (rows, points) |row, *p| p.* = try listed(row, dim);
-                try out.append(self.a, .{ .type = .polyline, .points = points });
-                try spans.append(self.a, @floatFromInt(points.len - 1));
+                try out.append(self.a, .{ .type = .polyline, .points = rows });
+                try spans.append(self.a, @floatFromInt(rows.len - 1));
             } else for (segments.asList() orelse return error.Malformed) |v| {
                 const wrap = switch (v.value) {
                     .typed_wrapper => |w| w,
@@ -281,7 +317,7 @@ pub const Reader = struct {
                         else => return error.Malformed,
                     };
                     if (n < 1 or n > rows.len) return error.Malformed;
-                    p.* = try listed(rows[@intCast(n - 1)], dim);
+                    p.* = rows[@intCast(n - 1)];
                 }
                 if (is_arc) {
                     const arc = try threePointArc(pts[0], pts[1], pts[2]);

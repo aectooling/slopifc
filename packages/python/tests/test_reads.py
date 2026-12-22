@@ -473,3 +473,54 @@ def test_open_takes_long_windows_paths(tmp_path):
             assert len(model) == 10
     with pytest.raises(FileNotFoundError):
         slopifc.open(folder / "none.ifc")
+
+
+def test_a_malformed_value_fails_the_read_that_needs_it():
+    source = SOURCE.replace(b"#2=IFCCARTESIANPOINT((0.,0.,0.));",
+                            b"#2=IFCCARTESIANPOINT((0.,0x,0.));\n#20=IFCWALL('a',(1,2);\n#21=IFCDIRECTION((..5));")
+    with slopifc.open_bytes(source) as model:
+        assert len(model) == 12 and model.by_id(1).Description == "plain"
+        for id, read in ((2, lambda e: e.Coordinates), (2, lambda e: e[0]), (2, lambda e: e.get_info()),
+                         (20, lambda e: e.Name), (20, lambda e: e.get_info()), (20, lambda e: e.info()),
+                         (21, lambda e: e.DirectionRatios)):
+            with pytest.raises(RuntimeError, match=f"cannot read #{id}: "):
+                read(model.by_id(id))
+        report = model.validate()
+        assert (report["phase"], report["verdict"]) == ("parse", None)
+        with pytest.raises(KeyError):
+            model.by_id(99)
+
+
+def test_geometry_names_the_damaged_record():
+    pytest.importorskip("numpy")
+    with slopifc.open_bytes(SOURCE.replace(b"#2=IFCCARTESIANPOINT((0.,0.,0.));", b"#2=IFCCARTESIANPOINT((0.,0.0.0,0.));")) as model:
+        for call in (model.prepare_geometry, lambda: list(model.iter_geometry())):
+            with pytest.raises(ValueError, match="#2: malformed"):
+                call()
+        with pytest.raises(RuntimeError, match="#2: malformed"):
+            model.query_analytic([1])
+
+
+def test_a_semantic_batch_marks_a_damaged_value_and_names_a_damaged_relationship():
+    with slopifc.open_bytes(SOURCE.replace(b"IFCBOOLEAN(.T.)", b"IFCBOOLEAN(.T)")) as model:
+        product = model.query_semantics([1])["products"][0]
+        assert product["status"] == "partial"
+        assert product["assignments"][0]["definition"]["children"][0]["node"]["status"] == "malformed"
+    with slopifc.open_bytes(SOURCE.replace(b"$,$,$,(#1),#9)", b"$,$,$,(#1 #1),#9)")) as model:
+        with pytest.raises(RuntimeError, match="#10: MalformedToken"):
+            model.query_semantics([1])
+
+
+def test_typed_values_with_no_or_several_arguments():
+    source = SOURCE.replace(b"IFCBOOLEAN(.T.)", b"IFCREAL()").replace(b"IFCLOGICAL(.U.)", b"IFCREAL(1.,2.)")
+    with slopifc.open_bytes(source) as model:
+        assert model.by_id(6).NominalValue == slopifc.TypedValue("IFCREAL", ())
+        assert model.by_id(7).NominalValue == slopifc.TypedValue("IFCREAL", (1.0, 2.0))
+
+
+def test_by_guid_tells_exhausted_memory_from_an_unknown_id(monkeypatch):
+    with slopifc.open_bytes(SOURCE) as model:
+        assert model.by_guid("0" * 22) is None
+        monkeypatch.setattr(slopifc, "_last_error", lambda: "out of memory")
+        with pytest.raises(MemoryError):
+            model.by_guid("0" * 22)

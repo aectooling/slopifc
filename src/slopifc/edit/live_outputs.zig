@@ -291,7 +291,7 @@ fn convertGeometry(allocator: std.mem.Allocator, borrow: *const pin.Borrow, form
         return err;
     };
     if (topology.closed.load(.acquire)) return error.ClosedModel;
-    if (topology.allocation_failed) return error.OutOfMemory;
+    if (topology.failure) |err| return err;
     detachSkipNames(&result, borrow.schema());
     return result;
 }

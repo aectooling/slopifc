@@ -168,9 +168,6 @@ const Builder = struct {
     /// By schema type.
     types: []TypeInfo = &.{},
     layouts: []?Layout = &.{},
-    /// A parsed file's type name IDs as schema types, so the scan over all rows
-    /// does not search each name.
-    interned: []?u16 = &.{},
     /// The set, property or unit index of a row already in the table. One row
     /// has one type, so the three cannot mix.
     rows: []u32 = &.{},
@@ -184,7 +181,6 @@ const Builder = struct {
         const allocator = self.allocator;
         allocator.free(self.types);
         allocator.free(self.layouts);
-        allocator.free(self.interned);
         allocator.free(self.rows);
         self.edges.deinit(allocator);
         self.definitions.deinit(allocator);
@@ -204,10 +200,7 @@ const Builder = struct {
     }
 
     fn typeOf(self: *const Builder, row: u32) ?u16 {
-        const type_id = switch (self.source) {
-            .file => |file| return self.interned[file.typeIdAt(row)],
-            else => self.source.typeId(self.schema, row) orelse return null,
-        };
+        const type_id = self.source.typeId(row) orelse return null;
         // Types outside the schema are numbered after it.
         return if (type_id < self.types.len) type_id else null;
     }
@@ -248,11 +241,6 @@ const Builder = struct {
             } else continue;
             info.subjects = self.schema.attrIndex(type_id, subjects).?;
             info.target = self.schema.attrIndex(type_id, relating).?;
-        }
-        if (self.source == .file) {
-            const names = &self.source.file.types;
-            self.interned = try self.allocator.alloc(?u16, names.count());
-            for (self.interned, 0..) |*type_id, i| type_id.* = self.schema.entityIndex(names.name(@intCast(i)));
         }
     }
 

@@ -13,6 +13,7 @@ const character_decoder = @import("character_decoder.zig");
 const step_binary = @import("step_binary.zig");
 const step_string = @import("step_string.zig");
 const step_tokenizer = @import("step_tokenizer.zig");
+const Header_ = @import("header.zig");
 const step_fixture = @import("../testing/step_fixture.zig");
 const schema_registry = @import("../schema/registry.zig");
 
@@ -152,7 +153,7 @@ pub const RecordStore = struct {
         owned_source: []u8,
         lookup: ?TypeLookup,
     ) !RecordStore {
-        return initWithLookup(allocator, owned_source, lookup, true, false, null);
+        return initWithLookup(allocator, owned_source, lookup, true, .plain, null);
     }
 
     pub const Cancellation = struct {
@@ -192,7 +193,15 @@ pub const RecordStore = struct {
         owned_source: []u8,
         lookup: ?TypeLookup,
     ) !RecordStore {
-        return initWithLookup(allocator, owned_source, lookup, false, false, null);
+        return initWithLookup(allocator, owned_source, lookup, false, .plain, null);
+    }
+
+    /// Native file handles. Refuses the structural damage that the eager parser
+    /// refuses: text between records, a record without its argument list or its
+    /// semicolon, a second DATA section. Types stay local until
+    /// `bindReaderTypes`. The owned source transfers even on failure.
+    pub fn initReader(allocator: std.mem.Allocator, owned_source: []u8) !RecordStore {
+        return initWithLookup(allocator, owned_source, null, true, .reader, null);
     }
 
     /// Discover extension types using the strict parameter grammar, then build
@@ -243,7 +252,7 @@ pub const RecordStore = struct {
             .entityIndex = ExtendedLookup.index,
             .entityCount = @intCast(@as(usize, lookup.entityCount) + registry.names.len),
             .entityName = OpaqueNames.resolve,
-        }, false, editable, cancellation);
+        }, false, if (editable) .editable else .plain, cancellation);
         store.type_name_ctx = registry;
         store.local_type_names = registry.names;
         return store;
@@ -255,7 +264,7 @@ pub const RecordStore = struct {
 
     fn initEditIndex(allocator: std.mem.Allocator, source: []u8, lookup: TypeLookup, owns: bool, comptime editable: bool, cancellation: ?Cancellation) !RecordStore {
         errdefer if (owns) allocator.free(source);
-        var store = initWithLookup(allocator, source, lookup, false, editable, cancellation) catch |err| reindex: {
+        var store = initWithLookup(allocator, source, lookup, false, if (editable) .editable else .plain, cancellation) catch |err| reindex: {
             if (err != error.UnknownEntityType) return err;
             break :reindex try indexOpaqueSource(allocator, source, lookup, editable, cancellation);
         };
@@ -263,25 +272,27 @@ pub const RecordStore = struct {
         return store;
     }
 
+    const Use = enum { plain, editable, reader };
+
     fn initWithLookup(
         allocator: std.mem.Allocator,
         owned_source: []u8,
         lookup: ?TypeLookup,
         owns_source_allocation: bool,
-        comptime editable: bool,
+        comptime use: Use,
         cancellation: ?Cancellation,
     ) !RecordStore {
         var owned = owned_source;
         errdefer if (owns_source_allocation) allocator.free(owned);
 
         const source = stripBomInPlace(&owned);
-        const locations = try exchangeLocations(source);
+        const locations = if (use == .reader) try readerLocations(allocator, source) else try exchangeLocations(source);
         if (locations.schema_start > std.math.maxInt(u32) or
             locations.data_start > std.math.maxInt(u32) or
             locations.schema_len > std.math.maxInt(u16)) return error.OffsetOutOfRange;
         const schema_start: u32 = @intCast(locations.schema_start);
         const schema_len: u16 = @intCast(locations.schema_len);
-        const decoded_schema_name = try step_string.decodeOwnedIfNeeded(
+        const decoded_schema_name = if (use == .reader) locations.schema_name else try step_string.decodeOwnedIfNeeded(
             allocator,
             source[locations.schema_start .. locations.schema_start + locations.schema_len],
         );
@@ -335,8 +346,8 @@ pub const RecordStore = struct {
             noinline fn scanChunk(s: *@This()) !bool {
                 var remaining: usize = 4096;
                 while (remaining > 0) : (remaining -= 1) {
-                    const record = (try nextRecord(s.source, &s.pos, &s.longest_string_span, &s.longest_binary_span)) orelse return false;
-                    if (editable) {
+                    const record = (try nextRecord(use == .reader, s.source, &s.pos, &s.longest_string_span, &s.longest_binary_span)) orelse return false;
+                    if (use == .editable) {
                         if (record.type_name.len == 0) return error.ComplexEntityNotEditable;
                         if (s.cancellation) |token| {
                             if (s.starts.items.len & 1023 == 0) try token.check();
@@ -410,7 +421,7 @@ pub const RecordStore = struct {
         while (try scan.scanChunk()) {}
         scan.type_cache.deinit(allocator);
         scan.type_cache = .empty;
-        try validateEpilogue(source, scan.pos);
+        if (use == .reader) try readerEpilogue(source[scan.pos..]) else try validateEpilogue(source, scan.pos);
         try scan.starts.append(allocator, scan.last_end);
 
         // Shrink local type_counts to the used prefix when unbound.
@@ -513,6 +524,70 @@ pub const RecordStore = struct {
         self.local_type_names = &.{};
         self.type_name_fn = lookup.entityName;
         self.type_name_ctx = lookup.context;
+    }
+
+    /// Give every local type its schema ID, or an ID after the schema's when
+    /// the schema lacks it. Spellings that differ only in case share an ID and
+    /// the first spelling, which is what this store then reports as the name.
+    /// The returned table of names is indexed by type ID, is empty for absent
+    /// types, and must outlive the store. A failure leaves the store unchanged.
+    pub fn bindReaderTypes(self: *RecordStore, lookup: ?TypeLookup, names_arena: std.mem.Allocator) ![]const [:0]const u8 {
+        const schema_count: usize = if (lookup) |l| l.entityCount else 0;
+        const map = try self.allocator.alloc(u16, self.local_type_names.len);
+        defer self.allocator.free(map);
+        var extensions: OpaqueTypes = .empty;
+        defer extensions.deinit(self.allocator);
+        var extension_names: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer extension_names.deinit(self.allocator);
+        for (self.local_type_names, map) |name, *id| {
+            if (lookup) |l| if (l.entityIndex(l.context, name)) |known| {
+                id.* = known;
+                continue;
+            };
+            const entry = try extensions.getOrPut(self.allocator, name);
+            if (!entry.found_existing) {
+                entry.value_ptr.* = std.math.cast(u16, schema_count + extension_names.items.len) orelse return error.ResourceLimit;
+                try extension_names.append(self.allocator, name);
+            }
+            id.* = entry.value_ptr.*;
+        }
+
+        const total = schema_count + extension_names.items.len;
+        const names = try names_arena.alloc([:0]const u8, total);
+        @memset(names, "");
+        const type_counts = try self.allocator.alloc(u32, total);
+        errdefer self.allocator.free(type_counts);
+        @memset(type_counts, 0);
+        var present: std.ArrayListUnmanaged(u16) = .empty;
+        defer present.deinit(self.allocator);
+        try present.ensureTotalCapacityPrecise(self.allocator, map.len);
+        for (self.present_types) |local| {
+            const id = map[local];
+            if (type_counts[id] == 0) {
+                present.appendAssumeCapacity(id);
+                names[id] = try names_arena.dupeSentinel(u8, self.local_type_names[local], 0);
+            }
+            type_counts[id] += self.type_counts[local];
+        }
+        const owned_present = try present.toOwnedSlice(self.allocator);
+        errdefer self.allocator.free(owned_present);
+        const owned_extensions = try extension_names.toOwnedSlice(self.allocator);
+
+        for (self.type_ids) |*id| id.* = map[id.*];
+        self.allocator.free(self.type_counts);
+        self.allocator.free(self.present_types);
+        self.allocator.free(self.local_type_names);
+        self.type_counts = type_counts;
+        self.present_types = owned_present;
+        self.local_type_names = owned_extensions;
+        self.type_name_fn = readerTypeName;
+        self.type_name_ctx = @ptrCast(names.ptr);
+        return names;
+    }
+
+    fn readerTypeName(context: *const anyopaque, id: u16) []const u8 {
+        const names: [*]const [:0]const u8 = @ptrCast(@alignCast(context));
+        return names[id];
     }
 
     pub fn deinit(self: *RecordStore) void {
@@ -746,7 +821,55 @@ const ExchangeLocations = struct {
     schema_start: usize,
     schema_len: usize,
     data_start: usize,
+    /// Set by `readerLocations`, which then gives no schema span.
+    schema_name: ?step_string.OwnedPayload = null,
 };
+
+/// The HEADER section as the eager parser reads it, and where DATA starts.
+/// The caller owns the header.
+pub fn readHeader(allocator: std.mem.Allocator, source: []const u8, data_start: *usize) !Header_.Header {
+    var header: Header_.Header = .init(allocator);
+    errdefer header.deinit();
+    var tk = step_tokenizer.Tokenizer.init(source);
+    const first = try tk.next();
+    if (first != .keyword or !std.ascii.eqlIgnoreCase(first.keyword, "ISO-10303-21")) return error.NotStep;
+    if (try tk.next() != .semicolon) return error.NotStep;
+    while (true) {
+        const section = switch (try tk.next()) {
+            .keyword => |name| name,
+            .eof => return error.UnexpectedEof,
+            else => return error.MalformedToken,
+        };
+        if (std.ascii.eqlIgnoreCase(section, "END-ISO-10303-21")) return error.MissingSection;
+        if (try tk.next() != .semicolon) return error.MalformedToken;
+        if (std.ascii.eqlIgnoreCase(section, "DATA")) break;
+        if (!std.ascii.eqlIgnoreCase(section, "HEADER")) return error.MalformedToken;
+        try Header_.parse(&tk, &header);
+    }
+    if (header.schemaName() == null) return error.MissingSection;
+    data_start.* = tk.position();
+    return header;
+}
+
+fn readerLocations(allocator: std.mem.Allocator, source: []const u8) !ExchangeLocations {
+    var data_start: usize = undefined;
+    var header = try readHeader(allocator, source, &data_start);
+    defer header.deinit();
+    const name = try allocator.dupe(u8, header.schemaName().?);
+    return .{ .schema_start = 0, .schema_len = 0, .data_start = data_start, .schema_name = .{ .buffer = name, .text = name } };
+}
+
+/// What follows the last record, up to the end marker. Like the eager parser,
+/// this ignores bytes after the marker, such as a signature.
+fn readerEpilogue(rest: []const u8) !void {
+    var tk = step_tokenizer.Tokenizer.init(rest);
+    for ([_][]const u8{ "ENDSEC", "END-ISO-10303-21" }) |marker| {
+        const token = try tk.next();
+        if (token == .eof) return error.UnexpectedEof;
+        if (token != .keyword or !std.ascii.eqlIgnoreCase(token.keyword, marker)) return error.MalformedToken;
+        if (try tk.next() != .semicolon) return error.MalformedToken;
+    }
+}
 
 /// Locate the schema payload and DATA body through the shared lexical front
 /// end. Marker text in comments and strings is never considered structure.
@@ -867,6 +990,7 @@ const is_ident_char: [256]bool = blk: {
 };
 
 fn nextRecord(
+    comptime strict: bool,
     source: []const u8,
     position: *usize,
     longest_string_span: *usize,
@@ -887,6 +1011,11 @@ fn nextRecord(
         if (source[scan_pos] != '#') {
             try skipTriviaAt(source, &scan_pos);
             if (scan_pos >= source.len) break;
+            if (strict and source[scan_pos] != '#') {
+                // The epilogue check names anything but the section's end.
+                position.* = scan_pos;
+                return null;
+            }
             switch (source[scan_pos]) {
                 '(' => depth += 1,
                 ')' => depth -|= 1,
@@ -950,9 +1079,15 @@ fn nextRecord(
             source[pos..pos]
         else
             return error.MalformedToken;
+        if (strict and type_name.len != 0 and !step_tokenizer.isIdentStart(type_name[0])) return error.MalformedToken;
+        if (strict and (pos >= source.len or source[pos] != '(')) {
+            try skipTriviaAt(source, &pos);
+            if (pos >= source.len) return error.UnexpectedEof;
+            if (source[pos] != '(') return error.MalformedToken;
+        }
 
         while (pos < source.len) {
-            pos = recordDelimiter(source, pos);
+            pos = recordDelimiter(strict, source, pos);
             if (pos == source.len) break;
             switch (source[pos]) {
                 '\'' => {
@@ -982,6 +1117,8 @@ fn nextRecord(
                         .type_name = type_name,
                     };
                 },
+                // A missing semicolon would hide the next record in this one.
+                '=' => if (strict) return error.MalformedToken,
                 else => {},
             }
             pos += 1;
@@ -996,7 +1133,7 @@ fn nextRecord(
 /// terminating semicolon need the strict payload scanners below. Use native
 /// SIMD where available; the word-at-a-time fallback also benefits baseline
 /// wasm builds without requiring simd128 or reading beyond the source slice.
-fn recordDelimiter(source: []const u8, start: usize) usize {
+fn recordDelimiter(comptime strict: bool, source: []const u8, start: usize) usize {
     var pos = start;
     // Strings often follow '(' or ',' immediately, where loading a whole
     // vector is more expensive than a couple of scalar comparisons.
@@ -1004,6 +1141,7 @@ fn recordDelimiter(source: []const u8, start: usize) usize {
     while (pos < prefix_end) : (pos += 1) {
         switch (source[pos]) {
             '\'', '"', '/', ';' => return pos,
+            '=' => if (strict) return pos,
             else => {},
         }
     }
@@ -1012,10 +1150,11 @@ fn recordDelimiter(source: []const u8, start: usize) usize {
             const Vector = @Vector(width, u8);
             while (source.len - pos >= width) : (pos += width) {
                 const bytes: Vector = source[pos..][0..width].*;
-                const special = (bytes == @as(Vector, @splat('\''))) |
+                var special = (bytes == @as(Vector, @splat('\''))) |
                     (bytes == @as(Vector, @splat('"'))) |
                     (bytes == @as(Vector, @splat('/'))) |
                     (bytes == @as(Vector, @splat(';')));
+                if (strict) special |= bytes == @as(Vector, @splat('='));
                 if (std.simd.firstTrue(special)) |offset| return pos + offset;
             }
         } else {
@@ -1025,6 +1164,7 @@ fn recordDelimiter(source: []const u8, start: usize) usize {
     while (pos < source.len) : (pos += 1) {
         switch (source[pos]) {
             '\'', '"', '/', ';' => return pos,
+            '=' => if (strict) return pos,
             else => {},
         }
     }
@@ -1277,7 +1417,7 @@ test "record block scans match scalar boundaries for every byte and alignment" {
             const source = buffer[0..end];
             for (0..@min(end + 1, 32)) |start| {
                 const expected = std.mem.indexOfAnyPos(u8, source, start, "'\"/;") orelse end;
-                try std.testing.expectEqual(expected, recordDelimiter(source, start));
+                try std.testing.expectEqual(expected, recordDelimiter(false, source, start));
                 try std.testing.expectEqual(expected, recordDelimiterWords(source, start));
             }
         }
@@ -1288,10 +1428,10 @@ test "record block scans match scalar boundaries for every byte and alignment" {
             buffer[offset] = delimiter;
             if (offset + 1 < buffer.len) buffer[offset + 1] = delimiter ^ 1;
             for (0..offset + 1) |start| {
-                try std.testing.expectEqual(offset, recordDelimiter(&buffer, start));
+                try std.testing.expectEqual(offset, recordDelimiter(false, &buffer, start));
                 try std.testing.expectEqual(offset, recordDelimiterWords(&buffer, start));
                 // Truncating exactly before/after a delimiter exercises tails.
-                try std.testing.expectEqual(offset, recordDelimiter(buffer[0..offset], start));
+                try std.testing.expectEqual(offset, recordDelimiter(false, buffer[0..offset], start));
                 try std.testing.expectEqual(offset, recordDelimiterWords(buffer[0..offset], start));
             }
         }

@@ -32,9 +32,24 @@ Enumeration text excludes its surrounding dots. Binary lengths are bytes;
 `bit_length` preserves the actual number of bits.
 
 Open-by-path reads and adopts the source buffer. Open-by-bytes copies the input,
-so callers can release it immediately. A model does not change after opening, so
-any number of threads may read it at once. Close it only when no call on it is
-running. The error message is thread-local and remains
+so callers can release it immediately. Opening indexes the records and checks the
+exchange structure, record boundaries, duplicate IDs and string and binary
+payloads. A malformed number, enumeration or nesting fails with
+`SLOPIFC_PARSE_ERROR` in the call that reads it, and the message names the record.
+Geometry, analytic and clash calls check every value of the file before they use
+any, so that a damaged coordinate never moves or removes something silently.
+[Tables](semantic-queries.md#property-and-column-tables) leave a malformed item
+out and count it.
+
+A model does not change for its callers after opening, so any number of threads
+may read it at once. The first GlobalId lookup and the first geometry, clash or
+analytic call build what they need, once. Other threads that need either part
+wait, also when the part being built is the other one. `slopifc_native_by_guid`
+is the only call for one entity or value that can take long for this reason. The
+first read far into a long list walks the list once, about 1 ms for 1 MB of text;
+after that its elements cost the same in every order.
+Close a model only when no call on it is running.
+The error message is thread-local and remains
 valid until the next status-returning native operation on that thread. Success
 clears it. Errors return explicit status codes and clear handle outputs.
 
@@ -43,11 +58,13 @@ keep the model alive for all access. Do not free these pointers. Attribute names
 for unknown extension entities return NOT_FOUND. Type IDs are schema entity
 indexes and only have meaning together with the schema. Unknown types use
 UINT32_MAX. Metadata reports a GUID only for a schema GlobalId attribute.
-In both eager and edit metadata, a null GUID pointer indicates an absent
+In both read and edit metadata, a null GUID pointer indicates an absent
 value. An authored empty string has a non-null pointer and zero length.
 Selections preserve source order. Count probes require a null buffer and zero
 capacity. Short buffers report the required count and write no partial results.
-Metadata projection validates all requested IDs before writing any row.
+Metadata projection validates all requested IDs before writing any row. A
+GlobalId that cannot be read is null there. A record whose attributes cannot be
+told apart fails the call, after the rows before it are written.
 
 Files that declare a schema release without generated tables (any `FILE_SCHEMA`
 other than `IFC2X3`, `IFC2X3TC1`, `IFC4`, `IFC4ADD2`, `IFC4ADD2TC1` and

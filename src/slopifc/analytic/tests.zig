@@ -101,6 +101,34 @@ test "analytic polyhedron, arbitrary centroid, mirrored sense, unsupported and c
     try std.testing.expectEqual(q.Status.cycle, batch.products[6].records[1].status);
 }
 
+test "a file projected from the record index gives the records of a parsed one" {
+    // Points, faces, loops and 3D point lists stay in the source of the projection.
+    const shapes = "#900=IFCWALL('i',$,$,$,$,$,#901,$,$);#901=IFCPRODUCTDEFINITIONSHAPE($,$,(#902));" ++
+        "#902=IFCSHAPEREPRESENTATION($,'Axis','Curve3D',(#903,#904,#906));" ++
+        "#903=IFCINDEXEDPOLYCURVE(#905,$,.F.);#904=IFCINDEXEDPOLYCURVE(#905,(IFCLINEINDEX((1,2)),IFCARCINDEX((2,3,4))),.F.);" ++
+        "#905=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(1.,0.,0.),(2.,1.,0.),(3.,0.,0.)));" ++
+        "#906=IFCINDEXEDPOLYCURVE(#907,$,.F.);#907=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(1.,0.)));";
+    const end = comptime std.mem.lastIndexOf(u8, source, "ENDSEC;").?;
+    const text = source[0..end] ++ shapes ++ source[end..];
+    var parsed = try parser.parseBytes(test_a, text, "analytic.ifc");
+    defer parsed.deinit();
+    const native = try @import("../native_file.zig").NativeFile.openBytes(test_a, text);
+    defer native.close();
+    var ids: std.ArrayListUnmanaged(u64) = .empty;
+    defer ids.deinit(test_a);
+    for (0..native.store.count()) |row| try ids.append(test_a, native.store.express_ids.at(row));
+    var json: [2][:0]u8 = undefined;
+    for ([_]*const parser.IfcFile{ &parsed, try native.geometry() }, &json) |file, *out| {
+        var context = try q.Context.initFile(test_a, file);
+        defer context.deinit();
+        var batch = try context.query(test_a, ids.items, .{});
+        defer batch.deinit();
+        out.* = try batch.json(test_a);
+    }
+    defer for (json) |out| test_a.free(out);
+    try std.testing.expectEqualStrings(json[0], json[1]);
+}
+
 test "sets and curves that share their members stop at a work limit" {
     // Forty levels of two references to the level below: 2^32 paths within the
     // depth limit. The last product starts with a full allowance.

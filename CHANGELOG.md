@@ -24,6 +24,15 @@
 - Creating elements one at a time uses about 5 KB each instead of 70 KB, and stays fast as the model grows.
 - **Breaking:** mutation results no longer report history bytes. Read them from `get_state()` (Python), `GetState()` (.NET) or `slopifc_native_edit_get_state` (C).
 - File errors name the path and the cause, such as a read-only target or a missing folder. Column errors name the column.
+- C, .NET and Python open a file several times faster and hold a third to a half of the memory: a 180 MB model opens in 0.17 s instead of 0.88 s and takes 324 MB instead of 907 MB. Opening indexes the records and leaves the values to the calls that read them. Opening and preparing geometry together takes about 0.8 s instead of 1.2 s. The first GlobalId lookup and the first geometry of a file build what they need, so each takes longer than a later one, and reading one value takes up to 0.1 µs more. Elements of a long list cost the same in every order.
+- **Breaking (C, .NET, Python):** a malformed number, enumeration or nesting no longer stops a file from opening. The call that reads the value fails and names the record: `SLOPIFC_PARSE_ERROR` in C, `IfcException` in .NET, `RuntimeError` in Python. `validate` reports it as a parse failure. Files with damaged structure, records without an end, duplicate IDs or damaged strings still do not open, and the CLI still refuses all of them. Geometry, analytic and clash calls check every value first, so one damaged record fails them.
+- WebAssembly: geometry and analytic queries refuse a file with a damaged point, face, loop or face set. They drew the point at the origin or left the face out.
+- A point with more than three coordinates uses its first three everywhere. Meshes left such a point out.
+- Python: `psets()` and `table()` warn when they leave out malformed or dangling items, and `by_guid()` raises `MemoryError` instead of returning `None` when memory runs out.
+- **Breaking (C):** `slopifc_native_type_counts` lists types in order of first use in the file. In the Python library, `slopifc_entity_query_value`, `_children` and `_numeric` return 9 for a malformed value and 10 for exhausted memory, and `slopifc_entity_get_attr_count` returns `UINT64_MAX` for a record that cannot be read.
+- An open file may be read, validated and tessellated from many threads at once in C.
+- WebAssembly: a file with complex entity instances no longer fails geometry preparation.
+- Semantic queries on edited models and in WebAssembly report a property of a type outside the schema as `unsupported` instead of `wrong_type`.
 - Refuse property records with missing attributes instead of reading past them.
 - A `zigcconvert convert` that stops with an error leaves an existing output file as it was. Failed items still return status 3 and write the rest of the model.
 - `zigcconvert` output appends when the shell opened the file for appending.

@@ -7,7 +7,7 @@ const properties = @import("property_table.zig");
 const columns = @import("column_table.zig");
 const table_values = @import("table_values.zig");
 const Schema = @import("../schema/metadata.zig").Schema;
-const File = @import("../parser/ifc_file.zig").IfcFile;
+const File = @import("../native_file.zig").NativeFile;
 const c = @import("../c_abi.zig");
 const a = std.heap.c_allocator;
 /// SlopIfcCancellation: nonzero once requested.
@@ -168,9 +168,9 @@ fn create(file: ?*const File, request: anytype, token: ?*Cancellation, out: anyt
     const output = out orelse return fail(error.InvalidArgument);
     output.* = null;
     const wanted = request catch |err| return fail(err);
-    const parsed = file orelse return fail(error.InvalidArgument);
-    const schema = Schema.forName(parsed.header.schemaName() orelse "") orelse return fail(error.UnsupportedSchema);
-    const source: reader.Source = .{ .file = parsed };
+    const opened = file orelse return fail(error.InvalidArgument);
+    const schema = opened.schema orelse return fail(error.UnsupportedSchema);
+    const source = opened.records();
     output.* = wanted.build(schema, source, if (token) |t| .{ .context = t, .requested = requested } else null) catch |err| {
         const status = fail(err);
         const culprit = wanted.culprit(schema, source, err);
@@ -218,10 +218,9 @@ test "table rows keep the layout the bindings declare" {
 }
 
 test "native tables validate arguments, honor the token and outlive the file" {
-    const parser = @import("../parser/parser.zig");
-    var file = try parser.parseBytes(std.testing.allocator, @embedFile("../testing/semantic.ifc.txt"), "semantic.ifc");
+    const file = try File.openBytes(std.testing.allocator, @embedFile("../testing/semantic.ifc.txt"));
     var open = true;
-    defer if (open) file.deinit();
+    defer if (open) file.close();
     var table: ?*PropertyTable = null;
     var cells: ?*ColumnTable = null;
     const unknown = [_]u64{999};
@@ -229,26 +228,26 @@ test "native tables validate arguments, honor the token and outlive the file" {
     const names = [_]Column{ .{ .name = "type", .name_length = 4, .index = 0 }, .{ .name = null, .name_length = 0, .index = 0 } };
     const wrong = [_]Column{.{ .name = "Nmae", .name_length = 4, .index = 0 }};
     try std.testing.expectEqual(@as(u32, 1), slopifc_property_table_create(null, null, 0, 1, 1, null, &table));
-    try std.testing.expectEqual(@as(u32, 1), slopifc_property_table_create(&file, null, 1, 0, 1, null, &table));
-    try std.testing.expectEqual(@as(u32, 1), slopifc_property_table_create(&file, &id, 1, 1, 1, null, &table));
-    try std.testing.expectEqual(@as(u32, 1), slopifc_property_table_create(&file, null, 0, 1, 2, null, &table));
-    try std.testing.expectEqual(@as(u32, 1), slopifc_property_table_create(&file, null, 0, 1, 1, null, null));
-    try std.testing.expectEqual(@as(u32, 2), slopifc_property_table_create(&file, &unknown, 1, 0, 1, null, &table));
+    try std.testing.expectEqual(@as(u32, 1), slopifc_property_table_create(file, null, 1, 0, 1, null, &table));
+    try std.testing.expectEqual(@as(u32, 1), slopifc_property_table_create(file, &id, 1, 1, 1, null, &table));
+    try std.testing.expectEqual(@as(u32, 1), slopifc_property_table_create(file, null, 0, 1, 2, null, &table));
+    try std.testing.expectEqual(@as(u32, 1), slopifc_property_table_create(file, null, 0, 1, 1, null, null));
+    try std.testing.expectEqual(@as(u32, 2), slopifc_property_table_create(file, &unknown, 1, 0, 1, null, &table));
     try std.testing.expectEqualStrings("UnknownEntity: #999", std.mem.span(c.slopifc_last_error()));
-    try std.testing.expectEqual(@as(u32, 1), slopifc_column_table_create(&file, &id, 1, null, 1, null, &cells));
-    try std.testing.expectEqual(@as(u32, 1), slopifc_column_table_create(&file, &id, 1, &wrong, 1, null, &cells));
+    try std.testing.expectEqual(@as(u32, 1), slopifc_column_table_create(file, &id, 1, null, 1, null, &cells));
+    try std.testing.expectEqual(@as(u32, 1), slopifc_column_table_create(file, &id, 1, &wrong, 1, null, &cells));
     try std.testing.expectEqualStrings("UnknownAttribute: \"Nmae\"", std.mem.span(c.slopifc_last_error()));
-    try std.testing.expectEqual(@as(u32, 2), slopifc_column_table_create(&file, &unknown, 1, &names, 2, null, &cells));
+    try std.testing.expectEqual(@as(u32, 2), slopifc_column_table_create(file, &unknown, 1, &names, 2, null, &cells));
     var token = Cancellation.init(1);
-    try std.testing.expectEqual(@as(u32, 7), slopifc_property_table_create(&file, null, 0, 1, 1, &token, &table));
-    try std.testing.expectEqual(@as(u32, 7), slopifc_column_table_create(&file, &id, 1, &names, 2, &token, &cells));
+    try std.testing.expectEqual(@as(u32, 7), slopifc_property_table_create(file, null, 0, 1, 1, &token, &table));
+    try std.testing.expectEqual(@as(u32, 7), slopifc_column_table_create(file, &id, 1, &names, 2, &token, &cells));
     try std.testing.expect(table == null and cells == null);
     token.store(0, .release);
-    try std.testing.expectEqual(@as(u32, 0), slopifc_property_table_create(&file, &id, 1, 0, 1, &token, &table));
+    try std.testing.expectEqual(@as(u32, 0), slopifc_property_table_create(file, &id, 1, 0, 1, &token, &table));
     defer slopifc_property_table_close(table);
-    try std.testing.expectEqual(@as(u32, 0), slopifc_column_table_create(&file, &id, 1, &names, 2, &token, &cells));
+    try std.testing.expectEqual(@as(u32, 0), slopifc_column_table_create(file, &id, 1, &names, 2, &token, &cells));
     defer slopifc_column_table_close(cells);
-    file.deinit();
+    file.close();
     open = false;
     const view = table.?;
     try std.testing.expectEqual(@as(u64, 1), view.product_count);

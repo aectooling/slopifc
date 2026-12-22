@@ -185,7 +185,7 @@ IfcExportOutcome written = edited.Export("out.ifc");
 ```
 
 - `IfcEditBase.Open(path | bytes)` opens and freezes the file at revision zero.
-  `IfcEditBase.Attach(IfcModel)` freezes an open eager reader's own opening
+  `IfcEditBase.Attach(IfcModel)` freezes an open reader's own opening
   bytes instead (M5 hybrid attach): it never reads the path again, does not
   copy the source a second time, and survives disposal of the `IfcModel`,
   whose native state the base keeps until the base and every edited model
@@ -208,8 +208,7 @@ IfcExportOutcome written = edited.Export("out.ifc");
   acknowledged) and `Export`. Geometry, analytics and georeferencing read the
   unedited base while `Report.GeometryChanged` is clear; entity references
   reached from those reads show base values. The first base read holds a full
-  copy of the source plus a second, eager parse for the life of the base
-  core: several hundred MB on a 562 MB model. When `Report.GeometryChanged`
+  copy of the source plus a second index for the life of the base core. When `Report.GeometryChanged`
   is set (a storey `Elevation` edit or a deleted opening, for example), the
   first geometry read parses the edited model's own bytes once and keeps that
   projection until the edited model is disposed.
@@ -226,8 +225,8 @@ IfcExportOutcome written = edited.Export("out.ifc");
 
 ## Live editing
 
-Open a record-backed session directly, or attach an already opened eager
-reader with `IfcModel.BeginEditing()`. An attachment uses the eager reader's
+Open a record-backed session directly, or attach an already opened
+reader with `IfcModel.BeginEditing()`. An attachment uses the reader's
 opening bytes and owns a lease on them until the edit store releases them.
 
 ```csharp
@@ -253,7 +252,7 @@ for `Name`, and call `SetAttribute` for `LongName`. IFC2X3 requires an existing
 OwnerHistory ID for storeys and products.
 
 Geometry, analytics and georeferencing read a projection of the committed
-revision: its saved bytes parsed by an eager reader, built on first use and
+revision: its saved bytes opened by a reader, built on first use and
 rebuilt after each commit. Edited and created content renders live; a
 model from `IfcEditModel.Create` prepares the products it authors. Owned
 geometry snapshots report their rendered revision and whether it was stale

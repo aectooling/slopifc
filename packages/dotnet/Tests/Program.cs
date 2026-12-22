@@ -281,6 +281,13 @@ using (var applied = editBase.Apply(new IfcEditList()
     cancelled.Cancel();
     Throws<OperationCanceledException>(() => applied.QuerySemanticBatch(AllIds(applied), true, cancelled.Token));
 }
+// Opening a file does not parse every value: a malformed one fails the read that needs it.
+using (var malformed = IfcModel.Open("ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;#1=IFCDIRECTION((0.,0x,0.));#2=IFCDIRECTION((0.,1.,0.));ENDSEC;END-ISO-10303-21;"u8.ToArray()))
+{
+    Check(malformed.Find(2)!.Value.GetAttribute(0, 1).Real == 1, "a malformed value does not affect other records");
+    try { _ = malformed.Find(1)!.Value.GetAttribute(0, 1); Check(false, "a malformed value throws"); }
+    catch (IfcException error) { Check(error.NativeStatus == 3 && error.Message.Contains("#1"), "a malformed value names its record"); }
+}
 // Malformed semantic binary payloads are rejected with IfcException (including cyclic references).
 {
     Throws<IfcException>(() => _ = new IfcSemanticBatch([]));

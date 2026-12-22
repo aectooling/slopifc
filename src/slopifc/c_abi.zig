@@ -13,11 +13,10 @@ comptime {
     _ = @import("native_edit_abi.zig");
 }
 
-const parser = @import("parser/parser.zig");
-const entity_mod = @import("parser/entity_instance.zig");
-const IfcFile = parser.IfcFile;
-const EntityInstance = entity_mod.EntityInstance;
-const ArgumentValue = entity_mod.ArgumentValue;
+const native_file = @import("native_file.zig");
+const reports = @import("native_reports.zig");
+const NativeFile = native_file.NativeFile;
+const IfcFile = @import("parser/ifc_file.zig").IfcFile;
 const parse_error = @import("parser/error.zig");
 const fallbackAttrName = @import("schema/attribute_names.zig").attrName;
 const Schema = @import("schema/metadata.zig").Schema;
@@ -37,6 +36,18 @@ pub fn setLastError(comptime fmt: []const u8, args: anytype) void {
         return;
     };
     last_err_len = msg.len;
+}
+
+/// What geometry, analytic queries and clash metadata read. On
+/// `UnreadableRecord` the last error already names the record.
+pub fn geometryOf(file: *NativeFile) error{ OutOfMemory, UnreadableRecord }!*IfcFile {
+    return file.geometry() catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        if (file.unreadableRecord()) |found| {
+            setLastError("#{d}: {s}", .{ found.id, parse_error.describe(found.reason) });
+        } else setParserError(err);
+        return error.UnreadableRecord;
+    };
 }
 
 fn setParserError(err: parse_error.Error) void {
@@ -78,7 +89,7 @@ const KIND: struct {
     .binary = 9,
 };
 
-/// Caller-owned result for one value path. Text points into the open file.
+/// Caller-owned result for one value path. Text belongs to the open file.
 pub const ValueDescriptor = extern struct {
     kind: u8,
     reserved: [7]u8,
@@ -104,7 +115,18 @@ const VALUE_STATUS = struct {
     const not_a_collection: u8 = 5;
     const child_out_of_range: u8 = 6;
     const null_output: u8 = 7;
+    const short_buffer: u8 = 8;
+    /// Opening a file does not parse values, so a read reports a malformed one.
+    const malformed: u8 = 9;
+    const out_of_memory: u8 = 10;
 };
+
+/// Names the entity in the last error, for the statuses `malformed` and
+/// `out_of_memory`.
+fn valueError(id: u64, err: native_file.Error) u8 {
+    setLastError("#{d}: {s}", .{ id, parse_error.describe(err) });
+    return if (err == error.OutOfMemory) VALUE_STATUS.out_of_memory else VALUE_STATUS.malformed;
+}
 
 comptime {
     _ = @import("semantic/native.zig");
@@ -134,8 +156,11 @@ pub export fn slopifc_c_abi_version() u32 {
 }
 
 /// Copies `data`; caller may free immediately.
-pub export fn slopifc_open_bytes(data: [*]const u8, len: usize) ?*IfcFile {
-    return openFromBytes("<memory>", data[0..len]);
+pub export fn slopifc_open_bytes(data: [*]const u8, len: usize) ?*NativeFile {
+    return NativeFile.openBytes(abi_allocator, data[0..len]) catch |err| {
+        setParserError(err);
+        return null;
+    };
 }
 
 /// Private binding transfer buffer. Free with source_free unless passed to
@@ -159,7 +184,7 @@ pub export fn slopifc_source_free(data: ?[*]u8, len: usize) void {
 
 /// Clear the caller's source holder when consuming it and publish the handle
 /// before returning. Pending Python signals cannot lose either allocation.
-pub export fn slopifc_open_owned_source(source: ?*?[*]u8, len: usize, out: ?*?*IfcFile) void {
+pub export fn slopifc_open_owned_source(source: ?*?[*]u8, len: usize, out: ?*?*NativeFile) void {
     if (out) |handle| handle.* = null;
     const input = source orelse {
         setLastError("null source holder", .{});
@@ -175,54 +200,14 @@ pub export fn slopifc_open_owned_source(source: ?*?[*]u8, len: usize, out: ?*?*I
         setLastError("null file output", .{});
         return;
     };
-    handle.* = openOwnedSource(abi_allocator, data[0..len]) catch |err| {
-        if (err == error.OutOfMemory) {
-            setLastError("slopifc_open: out of memory", .{});
-        } else {
-            setParserError(err);
-        }
+    handle.* = NativeFile.openOwned(abi_allocator, data[0..len]) catch |err| {
+        setParserError(err);
         return;
     };
 }
 
-fn openOwnedSource(allocator: std.mem.Allocator, data: []u8) parse_error.Error!*IfcFile {
-    const file = allocator.create(IfcFile) catch {
-        allocator.free(data);
-        return error.OutOfMemory;
-    };
-    file.* = IfcFile.init(allocator, "");
-    errdefer destroyFile(allocator, file);
-    try file.loadFromOwnedSource(data);
-    file.source_name = try file.arena.allocator().dupe(u8, "<memory>");
-    return file;
-}
-
-fn openFromBytes(source_name: []const u8, data: []const u8) ?*IfcFile {
-    return openCopiedSource(abi_allocator, source_name, data) catch null;
-}
-
-fn openCopiedSource(allocator: std.mem.Allocator, source_name: []const u8, data: []const u8) parse_error.Error!*IfcFile {
-    const file = allocator.create(IfcFile) catch {
-        setLastError("slopifc_open: out of memory", .{});
-        return error.OutOfMemory;
-    };
-    file.* = IfcFile.init(allocator, source_name);
-    errdefer destroyFile(allocator, file);
-    file.loadFromBytes(data) catch |err| {
-        setParserError(err);
-        return err;
-    };
-    // Only successful handles retain a source name, owned by the file arena.
-    file.source_name = file.arena.allocator().dupe(u8, source_name) catch {
-        setLastError("slopifc_open: out of memory", .{});
-        return error.OutOfMemory;
-    };
-    return file;
-}
-
-pub export fn slopifc_close(file: ?*IfcFile) void {
-    const f = file orelse return;
-    destroyFile(abi_allocator, f);
+pub export fn slopifc_close(file: ?*NativeFile) void {
+    if (file) |f| f.close();
 }
 
 /// Private Python ownership operation. The caller keeps the holder alive and
@@ -251,34 +236,28 @@ pub export fn slopifc_python_close_owned(holder: ?*?*anyopaque, kind: u32, len: 
     owner.* = null;
 }
 
-fn destroyFile(allocator: std.mem.Allocator, f: *IfcFile) void {
-    f.deinit();
-    allocator.destroy(f);
-}
-
 /// Thread-local; do not free.
 pub export fn slopifc_last_error() [*:0]const u8 {
     last_err_buf[last_err_len] = 0;
     return @ptrCast(&last_err_buf);
 }
 
-pub export fn slopifc_file_count(file: ?*IfcFile) u64 {
+pub export fn slopifc_file_count(file: ?*NativeFile) u64 {
     const f = file orelse return 0;
-    return @intCast(f.instanceCount());
+    return f.store.count();
 }
 
-fn fileSchemaWithAllocator(allocator: std.mem.Allocator, file: ?*IfcFile) ?[*:0]u8 {
+fn fileSchemaWithAllocator(allocator: std.mem.Allocator, file: ?*NativeFile) ?[*:0]u8 {
     const f = file orelse return cDup(allocator, "");
-    const name = f.header.schemaName() orelse "";
-    return cDup(allocator, name);
+    return cDup(allocator, f.store.schema());
 }
 
-pub export fn slopifc_file_schema(file: ?*IfcFile) ?[*:0]u8 {
+pub export fn slopifc_file_schema(file: ?*NativeFile) ?[*:0]u8 {
     return fileSchemaWithAllocator(abi_allocator, file);
 }
 
 /// Owned JSON; release with slopifc_free_string. A null result is an API/OOM error.
-pub export fn slopifc_file_validate_json(file: ?*IfcFile, max_diagnostics: u32, work_budget: u64, has_work_budget: u32) ?[*:0]u8 {
+pub export fn slopifc_file_validate_json(file: ?*NativeFile, max_diagnostics: u32, work_budget: u64, has_work_budget: u32) ?[*:0]u8 {
     const f = file orelse {
         setLastError("null file", .{});
         return null;
@@ -287,7 +266,7 @@ pub export fn slopifc_file_validate_json(file: ?*IfcFile, max_diagnostics: u32, 
         setLastError("invalid work budget flag", .{});
         return null;
     }
-    const json = @import("validator.zig").fileJson(abi_allocator, f, .{
+    const json = reports.validationJson(abi_allocator, f, .{
         .max_diagnostics = max_diagnostics,
         .work_budget = if (has_work_budget == 1) work_budget else null,
     }) catch |err| {
@@ -299,12 +278,12 @@ pub export fn slopifc_file_validate_json(file: ?*IfcFile, max_diagnostics: u32, 
 }
 
 /// Owned opt-in georeferencing JSON; release with slopifc_free_string.
-pub export fn slopifc_file_georeferencing_json(file: ?*IfcFile) ?[*:0]u8 {
+pub export fn slopifc_file_georeferencing_json(file: ?*NativeFile) ?[*:0]u8 {
     const f = file orelse {
         setLastError("null file", .{});
         return null;
     };
-    const json = @import("georeferencing.zig").fileJson(abi_allocator, f) catch |err| {
+    const json = reports.georeferencingJson(abi_allocator, f) catch |err| {
         setLastError("{s}", .{@errorName(err)});
         return null;
     };
@@ -312,39 +291,43 @@ pub export fn slopifc_file_georeferencing_json(file: ?*IfcFile) ?[*:0]u8 {
     return json.ptr;
 }
 
-pub export fn slopifc_file_by_id(file: ?*IfcFile, id: u64) u64 {
+pub export fn slopifc_file_by_id(file: ?*NativeFile, id: u64) u64 {
     const f = file orelse return 0;
-    if (f.byId(id) == null) return 0;
+    if (f.rowById(id) == null) return 0;
     return id;
 }
 
-pub export fn slopifc_file_entity_id_at(file: ?*IfcFile, idx: u64) u64 {
+pub export fn slopifc_file_entity_id_at(file: ?*NativeFile, idx: u64) u64 {
     const f = file orelse return 0;
-    const iidx = usizeFromU64(idx) orelse return 0;
-    if (iidx >= f.instanceCount()) return 0;
-    return f.ids.items[iidx];
+    const row = usizeFromU64(idx) orelse return 0;
+    return f.store.idAt(row) orelse 0;
 }
 
 /// Copy a bounded source-ordered ID range. No file storage escapes this call.
-pub export fn slopifc_file_entity_ids(file: ?*IfcFile, start: u64, out: ?[*]u64, capacity: usize) usize {
+pub export fn slopifc_file_entity_ids(file: ?*NativeFile, start: u64, out: ?[*]u64, capacity: usize) usize {
     const f = file orelse return 0;
     const output = out orelse return 0;
-    if (start >= f.instanceCount()) return 0;
+    if (start >= f.store.count()) return 0;
     const offset: usize = @intCast(start);
-    const count = @min(capacity, f.instanceCount() - offset);
-    @memcpy(output[0..count], f.ids.items[offset..][0..count]);
+    const count = @min(capacity, f.store.count() - offset);
+    switch (f.store.express_ids) {
+        inline else => |ids| for (ids[offset..][0..count], output[0..count]) |id, *slot| {
+            slot.* = id;
+        },
+    }
     return count;
 }
 
-pub export fn slopifc_file_by_guid(file: ?*IfcFile, guid: [*:0]const u8) u64 {
+/// Zero when no entity has it, and when memory ran out, which sets the last error.
+pub export fn slopifc_file_by_guid(file: ?*NativeFile, guid: [*:0]const u8) u64 {
     const f = file orelse return 0;
+    setLastError("", .{});
     const g = std.mem.sliceTo(guid, 0);
-    const inst = f.byGuid(g) orelse return 0;
-    return inst.id;
-}
-
-fn lookupEntity(f: *IfcFile, id: u64) ?EntityInstance {
-    return f.byId(id);
+    const row = f.rowByGuid(g) catch |err| {
+        setParserError(err);
+        return 0;
+    } orelse return 0;
+    return f.store.express_ids.at(row);
 }
 
 fn usizeFromU64(value: u64) ?usize {
@@ -352,53 +335,49 @@ fn usizeFromU64(value: u64) ?usize {
     return @intCast(value);
 }
 
-fn entityTypeWithAllocator(allocator: std.mem.Allocator, file: ?*IfcFile, id: u64) ?[*:0]u8 {
+fn entityTypeWithAllocator(allocator: std.mem.Allocator, file: ?*NativeFile, id: u64) ?[*:0]u8 {
     const f = file orelse return cDup(allocator, "");
-    const inst = lookupEntity(f, id) orelse return cDup(allocator, "");
-    return cDup(allocator, inst.type_name);
+    const row = f.rowById(id) orelse return cDup(allocator, "");
+    return cDup(allocator, f.typeName(row));
 }
 
-pub export fn slopifc_entity_type(file: ?*IfcFile, id: u64) ?[*:0]u8 {
+pub export fn slopifc_entity_type(file: ?*NativeFile, id: u64) ?[*:0]u8 {
     return entityTypeWithAllocator(abi_allocator, file, id);
 }
 
-pub export fn slopifc_entity_get_attr_count(file: ?*IfcFile, id: u64) u64 {
+/// UINT64_MAX for a record that cannot be read.
+pub export fn slopifc_entity_get_attr_count(file: ?*NativeFile, id: u64) u64 {
     const f = file orelse return 0;
-    const inst = lookupEntity(f, id) orelse return 0;
-    if (inst.args.len == 0) {
-        if (f.typedArgCount(inst.id)) |c| return @intCast(c);
-    }
-    return @intCast(inst.args.len);
+    const row = f.rowById(id) orelse return 0;
+    return f.attributeCount(row) catch |err| {
+        _ = valueError(id, err);
+        return std.math.maxInt(u64);
+    };
 }
 
-fn entityAttrNameWithAllocator(allocator: std.mem.Allocator, file: ?*IfcFile, id: u64, idx: u64) ?[*:0]u8 {
+fn entityAttrNameWithAllocator(allocator: std.mem.Allocator, file: ?*NativeFile, id: u64, idx: u64) ?[*:0]u8 {
     const f = file orelse return cDup(allocator, "");
-    const inst = lookupEntity(f, id) orelse return cDup(allocator, "");
-    const iidx = usizeFromU64(idx) orelse return cDup(allocator, "");
-    const arg_count = if (inst.args.len == 0)
-        (f.typedArgCount(inst.id) orelse 0)
-    else
-        inst.args.len;
-    if (iidx >= arg_count) return cDup(allocator, "");
+    const row = f.rowById(id) orelse return cDup(allocator, "");
+    const index = std.math.cast(u16, idx) orelse return cDup(allocator, "");
+    if (index >= f.attributeCount(row) catch 0) return cDup(allocator, "");
     var scratch: [24]u8 = undefined;
     // The fallback table has IFC4 names. It is for schemas without tables, not for
     // surplus arguments of a type this schema knows.
-    const name = generatedAttrName(f, inst.type_name, iidx) orelse if (generatedAttrName(f, inst.type_name, 0) == null)
-        fallbackAttrName(inst.type_name, iidx, &scratch)
+    const name = attributeName(f, row, index) orelse if (f.schemaType(row) == null)
+        fallbackAttrName(f.typeName(row), index, &scratch)
     else
-        std.fmt.bufPrint(&scratch, "_{d}", .{iidx}) catch unreachable;
+        std.fmt.bufPrint(&scratch, "_{d}", .{index}) catch unreachable;
     return cDup(allocator, name);
 }
 
-pub export fn slopifc_entity_get_attr_name(file: ?*IfcFile, id: u64, idx: u64) ?[*:0]u8 {
+pub export fn slopifc_entity_get_attr_name(file: ?*NativeFile, id: u64, idx: u64) ?[*:0]u8 {
     return entityAttrNameWithAllocator(abi_allocator, file, id, idx);
 }
 
-pub fn generatedAttrName(file: *const IfcFile, type_name: []const u8, index: usize) ?[]const u8 {
-    const schema = Schema.forName(file.header.schemaName() orelse "") orelse return null;
-    const entity_type = schema.entityIndex(type_name) orelse return null;
-    const attribute_index = std.math.cast(u16, index) orelse return null;
-    return schema.attributeNameAt(entity_type, attribute_index);
+/// Null for a type outside the schema and past its last attribute.
+pub fn attributeName(file: *const NativeFile, row: u32, index: u16) ?[]const u8 {
+    const type_id = file.schemaType(row) orelse return null;
+    return file.schema.?.attributeNameAt(type_id, index);
 }
 
 pub export fn slopifc_free_string(ptr: ?[*:0]u8) void {
@@ -410,19 +389,18 @@ pub export fn slopifc_free_string(ptr: ?[*:0]u8) void {
 // Python-only output-parameter variants of the existing string exports. The
 // caller supplies an empty holder, which is populated before native return so
 // a pending Python signal cannot lose the allocation. Null output is a no-op.
-fn pythonFileSchemaWithAllocator(allocator: std.mem.Allocator, file: ?*IfcFile, out: ?*?[*:0]u8) void {
+fn pythonFileSchemaWithAllocator(allocator: std.mem.Allocator, file: ?*NativeFile, out: ?*?[*:0]u8) void {
     if (out) |holder| holder.* = fileSchemaWithAllocator(allocator, file);
 }
 
-pub export fn slopifc_python_file_schema(file: ?*IfcFile, out: ?*?[*:0]u8) void {
+pub export fn slopifc_python_file_schema(file: ?*NativeFile, out: ?*?[*:0]u8) void {
     pythonFileSchemaWithAllocator(abi_allocator, file, out);
 }
 
 /// Borrowed from the file. ctypes copies it before it gives up the GIL.
-pub export fn slopifc_python_entity_type(file: ?*const IfcFile, id: u64) ?[*:0]const u8 {
+pub export fn slopifc_python_entity_type(file: ?*const NativeFile, id: u64) ?[*:0]const u8 {
     const f = file orelse return null;
-    const type_id = if (f.rowById(id)) |row| f.typeIdAt(row) else f.types.findId((f.byId(id) orelse return null).type_name) orelse return null;
-    return f.types.name(type_id).ptr;
+    return f.typeName(f.rowById(id) orelse return null).ptr;
 }
 
 /// True if a supported schema release has an entity of this name.
@@ -436,7 +414,7 @@ threadlocal var text_buffer: [1024]u8 = undefined;
 /// A string attribute by name, or by position where `name` is null, valid until
 /// the next call on this thread. Null for every other value, and for text that
 /// C strings cannot carry or that is long: read those as a descriptor.
-pub export fn slopifc_python_text(file: ?*IfcFile, id: u64, name: ?[*:0]const u8, index: u64) ?[*:0]const u8 {
+pub export fn slopifc_python_text(file: ?*NativeFile, id: u64, name: ?[*:0]const u8, index: u64) ?[*:0]const u8 {
     var value: ValueDescriptor = undefined;
     if (name) |wanted| {
         if (slopifc_python_query_named_value(file, id, wanted, &value) < 0) return null;
@@ -449,19 +427,19 @@ pub export fn slopifc_python_text(file: ?*IfcFile, id: u64, name: ?[*:0]const u8
     return text_buffer[0..text.len :0];
 }
 
-fn pythonEntityAttrNameWithAllocator(allocator: std.mem.Allocator, file: ?*IfcFile, id: u64, idx: u64, out: ?*?[*:0]u8) void {
+fn pythonEntityAttrNameWithAllocator(allocator: std.mem.Allocator, file: ?*NativeFile, id: u64, idx: u64, out: ?*?[*:0]u8) void {
     if (out) |holder| holder.* = entityAttrNameWithAllocator(allocator, file, id, idx);
 }
 
-pub export fn slopifc_python_entity_get_attr_name(file: ?*IfcFile, id: u64, idx: u64, out: ?*?[*:0]u8) void {
+pub export fn slopifc_python_entity_get_attr_name(file: ?*NativeFile, id: u64, idx: u64, out: ?*?[*:0]u8) void {
     pythonEntityAttrNameWithAllocator(abi_allocator, file, id, idx, out);
 }
 
-pub export fn slopifc_python_file_validate_json(file: ?*IfcFile, max_diagnostics: u32, work_budget: u64, has_work_budget: u32, out: ?*?[*:0]u8) void {
+pub export fn slopifc_python_file_validate_json(file: ?*NativeFile, max_diagnostics: u32, work_budget: u64, has_work_budget: u32, out: ?*?[*:0]u8) void {
     if (out) |holder| holder.* = slopifc_file_validate_json(file, max_diagnostics, work_budget, has_work_budget);
 }
 
-pub export fn slopifc_python_file_georeferencing_json(file: ?*IfcFile, out: ?*?[*:0]u8) void {
+pub export fn slopifc_python_file_georeferencing_json(file: ?*NativeFile, out: ?*?[*:0]u8) void {
     if (out) |holder| holder.* = slopifc_file_georeferencing_json(file);
 }
 
@@ -475,34 +453,32 @@ fn pythonErrorBuffer(error_out: ?[*]u8, error_capacity: usize, copy_error: bool)
     output[count] = 0;
 }
 
-pub export fn slopifc_python_file_validate_json_with_error(file: ?*IfcFile, max_diagnostics: u32, work_budget: u64, has_work_budget: u32, error_out: ?[*]u8, error_capacity: usize, out: ?*?[*:0]u8) void {
+pub export fn slopifc_python_file_validate_json_with_error(file: ?*NativeFile, max_diagnostics: u32, work_budget: u64, has_work_budget: u32, error_out: ?[*]u8, error_capacity: usize, out: ?*?[*:0]u8) void {
     pythonErrorBuffer(error_out, error_capacity, false);
     const holder = out orelse return;
     holder.* = slopifc_file_validate_json(file, max_diagnostics, work_budget, has_work_budget);
     if (holder.* == null) pythonErrorBuffer(error_out, error_capacity, true);
 }
 
-pub export fn slopifc_python_file_georeferencing_json_with_error(file: ?*IfcFile, error_out: ?[*]u8, error_capacity: usize, out: ?*?[*:0]u8) void {
+pub export fn slopifc_python_file_georeferencing_json_with_error(file: ?*NativeFile, error_out: ?[*]u8, error_capacity: usize, out: ?*?[*:0]u8) void {
     pythonErrorBuffer(error_out, error_capacity, false);
     const holder = out orelse return;
     holder.* = slopifc_file_georeferencing_json(file);
     if (holder.* == null) pythonErrorBuffer(error_out, error_capacity, true);
 }
 
-pub fn typeMatches(schema: ?Schema, instance_name: []const u8, query_name: []const u8, include_subtypes: bool) bool {
-    if (std.ascii.eqlIgnoreCase(instance_name, query_name)) return true;
-    if (!include_subtypes or schema == null) return false;
-    const s = schema.?;
-    const instance_type = s.entityIndex(instance_name) orelse return false;
-    const query_type = s.entityIndex(query_name) orelse return false;
-    return s.isA(instance_type, query_type);
+/// Without schema tables only the concrete type name matches.
+pub fn isA(file: *const NativeFile, row: u32, name: []const u8) bool {
+    if (std.ascii.eqlIgnoreCase(file.typeName(row), name)) return true;
+    const instance_type = file.schemaType(row) orelse return false;
+    return file.schema.?.isA(instance_type, file.schema.?.entityIndex(name) orelse return false);
 }
 
 /// The type hierarchy exists only in the generated tables. An exact match in
 /// its place would silently omit every subtype.
-fn subtypeSchema(f: *const IfcFile) error{UnsupportedSchema}!Schema {
-    const name = f.header.schemaName() orelse "";
-    return Schema.forName(name) orelse {
+fn subtypeSchema(f: *const NativeFile) error{UnsupportedSchema}!Schema {
+    return f.schema orelse {
+        const name = f.store.schema();
         // The authored name is unbounded. Shorten it on a UTF-8 boundary so the
         // message always fits the last-error buffer.
         var end = @min(name.len, 64);
@@ -515,12 +491,14 @@ fn subtypeSchema(f: *const IfcFile) error{UnsupportedSchema}!Schema {
 }
 
 /// Fill a single type directly from its source-ordered row index.
-fn queryTypeRows(f: *const IfcFile, rows: []const u32, out_buf: ?[*]u64, out_buf_len: usize) u64 {
-    const buf = out_buf orelse return @intCast(rows.len);
-    if (out_buf_len >= rows.len) {
-        for (rows, 0..) |row, i| buf[i] = f.ids.items[row];
-    }
-    return @intCast(rows.len);
+fn queryTypeRows(f: *const NativeFile, rows: []const u32, out_buf: ?[*]u64, out_buf_len: usize) u64 {
+    const buf = out_buf orelse return rows.len;
+    if (out_buf_len >= rows.len) switch (f.store.express_ids) {
+        inline else => |ids| for (rows, 0..) |row, i| {
+            buf[i] = ids[row];
+        },
+    };
+    return rows.len;
 }
 
 /// Two-phase ordered bulk query. A null or short buffer returns the required
@@ -530,7 +508,7 @@ fn queryTypeRows(f: *const IfcFile, rows: []const u32, out_buf: ?[*]u64, out_buf
 /// Subtype queries need generated schema tables. Without them the call returns
 /// UINT64_MAX, writes no IDs and sets the last error. Exact queries always work.
 pub export fn slopifc_file_query_type_ids(
-    file: ?*IfcFile,
+    file: ?*NativeFile,
     type_name: [*:0]const u8,
     include_subtypes: bool,
     out_buf: ?[*]u64,
@@ -541,15 +519,14 @@ pub export fn slopifc_file_query_type_ids(
 }
 
 /// Shared by both ABIs. UnsupportedSchema leaves its message in the last error.
-pub fn queryTypeIds(file: ?*IfcFile, name: []const u8, include_subtypes: bool, out_buf: ?[*]u64, out_buf_len: usize) error{UnsupportedSchema}!u64 {
+pub fn queryTypeIds(file: ?*NativeFile, name: []const u8, include_subtypes: bool, out_buf: ?[*]u64, out_buf_len: usize) error{UnsupportedSchema}!u64 {
     const f = file orelse return 0;
     const schema: ?Schema = if (include_subtypes) try subtypeSchema(f) else null;
     const query_type = if (schema) |s| s.entityIndex(name) else null;
     if (query_type == null) {
         // Exact queries and extension type names match case-insensitively.
-        const type_id = f.types.findId(name) orelse return 0;
-        const rows = f.by_type.get(type_id) orelse return 0;
-        return queryTypeRows(f, rows.items, out_buf, out_buf_len);
+        const type_id = f.typeByName(name) orelse return 0;
+        return queryTypeRows(f, f.rowsOfType(type_id), out_buf, out_buf_len);
     }
 
     // Type IDs are u16. Fixed storage avoids heap allocation or a new ABI error
@@ -560,13 +537,10 @@ pub fn queryTypeIds(file: ?*IfcFile, name: []const u8, include_subtypes: bool, o
     var required: usize = 0;
     var matched_types: usize = 0;
     var single_rows: []const u32 = &.{};
-    var entries = f.by_type.iterator();
-    while (entries.next()) |entry| {
-        const type_id = entry.key_ptr.*;
-        const instance_type = schema.?.entityIndex(f.types.name(type_id)) orelse continue;
-        if (!schema.?.isA(instance_type, query_type.?)) continue;
+    for (f.store.present_types) |type_id| {
+        if (type_id >= schema.?.entityCount() or !schema.?.isA(type_id, query_type.?)) continue;
         matching[type_id >> 6] |= @as(u64, 1) << @as(u6, @truncate(type_id));
-        const rows = entry.value_ptr.items;
+        const rows = f.rowsOfType(type_id);
         required += rows.len;
         matched_types += 1;
         single_rows = rows;
@@ -579,22 +553,21 @@ pub fn queryTypeIds(file: ?*IfcFile, name: []const u8, include_subtypes: bool, o
     // Sorting/merging indexes adds work to broad queries. A membership scan
     // preserves source order even when Express IDs are sparse or unordered.
     var out_index: usize = 0;
-    for (f.ids.items, f.type_ids.items) |id, type_id| {
-        if (matching[type_id >> 6] & (@as(u64, 1) << @as(u6, @truncate(type_id))) != 0) {
-            buf[out_index] = id;
-            out_index += 1;
-        }
+    switch (f.store.express_ids) {
+        inline else => |ids| for (ids, f.store.type_ids) |id, type_id| {
+            if (matching[type_id >> 6] & (@as(u64, 1) << @as(u6, @truncate(type_id))) != 0) {
+                buf[out_index] = id;
+                out_index += 1;
+            }
+        },
     }
     return @intCast(required);
 }
 
-/// Without schema tables only the concrete type name matches.
-pub export fn slopifc_entity_is_a(file: ?*IfcFile, id: u64, type_name: [*:0]const u8) bool {
+pub export fn slopifc_entity_is_a(file: ?*NativeFile, id: u64, type_name: [*:0]const u8) bool {
     const f = file orelse return false;
-    const inst = lookupEntity(f, id) orelse return false;
-    const query = std.mem.sliceTo(type_name, 0);
-    const schema = Schema.forName(f.header.schemaName() orelse "");
-    return typeMatches(schema, inst.type_name, query, true);
+    const row = f.rowById(id) orelse return false;
+    return isA(f, row, std.mem.sliceTo(type_name, 0));
 }
 
 fn clearDescriptor(out: *ValueDescriptor) void {
@@ -613,7 +586,8 @@ fn clearDescriptor(out: *ValueDescriptor) void {
     };
 }
 
-pub fn describeValue(value: ArgumentValue, out: *ValueDescriptor) void {
+/// Everything but `child_count`. Takes a value of a file or of an edited model.
+pub fn describeValue(value: anytype, out: *ValueDescriptor) void {
     clearDescriptor(out);
     switch (value) {
         .omitted => out.kind = KIND.omitted,
@@ -631,13 +605,11 @@ pub fn describeValue(value: ArgumentValue, out: *ValueDescriptor) void {
             out.text_ptr = v.ptr;
             out.text_len = v.len;
         },
-        .enum_ => |raw| {
-            var v = raw;
-            if (v.len > 0 and v[0] == '.') v = v[1..];
-            if (v.len > 0 and v[v.len - 1] == '.') v = v[0 .. v.len - 1];
+        .enum_ => |v| {
+            const name = std.mem.trim(u8, v, ".");
             out.kind = KIND.enum_;
-            out.text_ptr = v.ptr;
-            out.text_len = v.len;
+            out.text_ptr = name.ptr;
+            out.text_len = name.len;
         },
         .ref_ => |v| {
             out.kind = KIND.ref_;
@@ -649,98 +621,34 @@ pub fn describeValue(value: ArgumentValue, out: *ValueDescriptor) void {
             out.binary_len = v.data.len;
             out.bit_length = v.bit_length;
         },
-        .list => |v| {
-            out.kind = KIND.list;
-            out.child_count = v.len;
-        },
+        .list => out.kind = KIND.list,
         .typed_wrapper => |v| {
             out.kind = KIND.typed_wrapper;
-            out.child_count = v.inner.len;
             out.text_ptr = v.name.ptr;
             out.text_len = v.name.len;
         },
     }
 }
 
-fn describeRef(value: u64, out: *ValueDescriptor) void {
-    clearDescriptor(out);
-    out.kind = KIND.ref_;
-    out.ref_id = value;
-}
-
-fn describeList(count: usize, out: *ValueDescriptor) void {
-    clearDescriptor(out);
-    out.kind = KIND.list;
+/// Leaves `out` as it was on failure.
+fn describeFileValue(file: *const NativeFile, value: native_file.Value, out: *ValueDescriptor) native_file.Error!void {
+    const count = if (childList(value)) |list| try file.length(list) else |_| 0;
+    describeValue(value, out);
     out.child_count = count;
-}
-
-/// Query compact typed columns directly so descriptor lookup never materializes
-/// transient Argument nodes in the file arena.
-fn queryTypedValue(f: *const IfcFile, inst: EntityInstance, indices: []const u64, out: *ValueDescriptor) ?u8 {
-    if (std.ascii.eqlIgnoreCase(inst.type_name, "IFCCARTESIANPOINT")) {
-        const point = f.cartesianPointQueryAt(inst.id) orelse return VALUE_STATUS.invalid_attribute;
-        if (indices[0] != 0) return VALUE_STATUS.invalid_attribute;
-        if (indices.len == 1) {
-            describeList(point.point.n, out);
-            return VALUE_STATUS.ok;
-        }
-        if (indices.len != 2) return VALUE_STATUS.not_a_collection;
-        const child_index = usizeFromU64(indices[1]) orelse return VALUE_STATUS.child_out_of_range;
-        if (child_index >= point.point.n) return VALUE_STATUS.child_out_of_range;
-        describeValue(point.coordinate(child_index) orelse return VALUE_STATUS.invalid_attribute, out);
-        return VALUE_STATUS.ok;
-    }
-    if (std.ascii.eqlIgnoreCase(inst.type_name, "IFCPOLYLOOP")) {
-        const refs = f.polyLoopAt(inst.id) orelse return VALUE_STATUS.invalid_attribute;
-        if (indices[0] != 0) return VALUE_STATUS.invalid_attribute;
-        if (indices.len == 1) {
-            describeList(refs.len, out);
-            return VALUE_STATUS.ok;
-        }
-        if (indices.len != 2) return VALUE_STATUS.not_a_collection;
-        const child_index = usizeFromU64(indices[1]) orelse return VALUE_STATUS.child_out_of_range;
-        if (child_index >= refs.len) return VALUE_STATUS.child_out_of_range;
-        describeRef(refs[child_index], out);
-        return VALUE_STATUS.ok;
-    }
-    if (std.ascii.eqlIgnoreCase(inst.type_name, "IFCFACE")) {
-        const refs = f.faceBoundRefsAt(inst.id) orelse return VALUE_STATUS.invalid_attribute;
-        if (indices[0] != 0) return VALUE_STATUS.invalid_attribute;
-        if (indices.len == 1) {
-            describeList(refs.len, out);
-            return VALUE_STATUS.ok;
-        }
-        if (indices.len != 2) return VALUE_STATUS.not_a_collection;
-        const child_index = usizeFromU64(indices[1]) orelse return VALUE_STATUS.child_out_of_range;
-        if (child_index >= refs.len) return VALUE_STATUS.child_out_of_range;
-        describeRef(refs[child_index], out);
-        return VALUE_STATUS.ok;
-    }
-    if (std.ascii.eqlIgnoreCase(inst.type_name, "IFCFACEOUTERBOUND")) {
-        const bound = f.faceOuterBoundAt(inst.id) orelse return VALUE_STATUS.invalid_attribute;
-        if (indices.len != 1) return VALUE_STATUS.not_a_collection;
-        switch (indices[0]) {
-            0 => describeRef(bound.loop_ref, out),
-            1 => describeValue(.{ .enum_ = bound.orientation }, out),
-            else => return VALUE_STATUS.invalid_attribute,
-        }
-        return VALUE_STATUS.ok;
-    }
-    return null;
 }
 
 // Return the resolved index so Python can walk nested values. A miss falls
 // back to the ordinary name map for synthetic names and detailed errors.
 pub export fn slopifc_python_query_named_value(
-    file: ?*IfcFile,
+    file: ?*NativeFile,
     id: u64,
     name: [*:0]const u8,
     out: *ValueDescriptor,
 ) i32 {
     const f = file orelse return -1;
-    const inst = lookupEntity(f, id) orelse return -1;
-    const schema = Schema.forName(f.header.schemaName() orelse "") orelse return -1;
-    const entity_type = schema.entityIndex(inst.type_name) orelse return -1;
+    const row = f.rowById(id) orelse return -1;
+    const entity_type = f.schemaType(row) orelse return -1;
+    const schema = f.schema.?;
     const wanted = std.mem.span(name);
     var index: u16 = 0;
     while (schema.attributeNameAt(entity_type, index)) |candidate| : (index += 1) {
@@ -752,9 +660,43 @@ pub export fn slopifc_python_query_named_value(
     return -1;
 }
 
-/// Resolve `[attribute_index, child_index, ...]` without allocating.
+const PathError = native_file.Error || error{ EntityNotFound, EmptyPath, InvalidAttribute, NotACollection, ChildOutOfRange };
+
+fn pathStatus(id: u64, err: PathError) u8 {
+    return switch (err) {
+        error.EntityNotFound => VALUE_STATUS.entity_not_found,
+        error.EmptyPath => VALUE_STATUS.empty_path,
+        error.InvalidAttribute => VALUE_STATUS.invalid_attribute,
+        error.NotACollection => VALUE_STATUS.not_a_collection,
+        error.ChildOutOfRange => VALUE_STATUS.child_out_of_range,
+        else => |other| valueError(id, other),
+    };
+}
+
+/// Follow `[attribute_index, child_index, ...]`.
+fn valueAt(f: *NativeFile, id: u64, path: ?[*]const u64, path_len: usize) PathError!native_file.Value {
+    const row = f.rowById(id) orelse return error.EntityNotFound;
+    if (path_len == 0) return error.EmptyPath;
+    const indices = (path orelse return error.EmptyPath)[0..path_len];
+    var value = try f.attribute(row, indices[0]) orelse return error.InvalidAttribute;
+    for (indices[1..]) |index| {
+        value = try f.child(try childList(value), index) orelse return error.ChildOutOfRange;
+    }
+    return value;
+}
+
+fn childList(value: native_file.Value) error{NotACollection}!native_file.List {
+    return switch (value) {
+        .list => |list| list,
+        .typed_wrapper => |typed| typed.inner,
+        else => error.NotACollection,
+    };
+}
+
+/// Resolve `[attribute_index, child_index, ...]`. Reading the elements of a
+/// list by rising index costs one walk over the list.
 pub export fn slopifc_entity_query_value(
-    file: ?*IfcFile,
+    file: ?*NativeFile,
     id: u64,
     path: ?[*]const u64,
     path_len: usize,
@@ -763,37 +705,18 @@ pub export fn slopifc_entity_query_value(
     const descriptor = out orelse return VALUE_STATUS.null_output;
     clearDescriptor(descriptor);
     const f = file orelse return VALUE_STATUS.null_file;
-    const inst = lookupEntity(f, id) orelse return VALUE_STATUS.entity_not_found;
-    if (path_len == 0) return VALUE_STATUS.empty_path;
-    const indices = path orelse return VALUE_STATUS.empty_path;
-    const path_slice = indices[0..path_len];
-    if (inst.args.len == 0) {
-        if (queryTypedValue(f, inst, path_slice, descriptor)) |status| return status;
-    }
-    const attr_index = usizeFromU64(indices[0]) orelse return VALUE_STATUS.invalid_attribute;
-    if (attr_index >= inst.args.len) return VALUE_STATUS.invalid_attribute;
-
-    var value = inst.args[attr_index].value;
-    for (indices[1..path_len]) |raw_child_index| {
-        const child_index = usizeFromU64(raw_child_index) orelse return VALUE_STATUS.child_out_of_range;
-        const children = switch (value) {
-            .list => |v| v,
-            .typed_wrapper => |v| v.inner,
-            else => return VALUE_STATUS.not_a_collection,
-        };
-        if (child_index >= children.len) return VALUE_STATUS.child_out_of_range;
-        value = children[child_index].value;
-    }
-    describeValue(value, descriptor);
+    const value = valueAt(f, id, path, path_len) catch |err| return pathStatus(id, err);
+    describeFileValue(f, value, descriptor) catch |err| return valueError(id, err);
     return VALUE_STATUS.ok;
 }
 
 /// Copy a bounded range of immediate collection children, or of the entity's
 /// attributes for an empty path. Descriptor text is borrowed until file close;
 /// callers must copy it while retaining the file.
-/// Errors clear written, and never partially fill the destination.
+/// Errors clear written. A malformed child also leaves the descriptors before
+/// it filled.
 pub export fn slopifc_entity_query_children(
-    file: ?*IfcFile,
+    file: ?*NativeFile,
     id: u64,
     path: ?[*]const u64,
     path_len: usize,
@@ -805,77 +728,23 @@ pub export fn slopifc_entity_query_children(
     const count_out = written orelse return VALUE_STATUS.null_output;
     count_out.* = 0;
     const f = file orelse return VALUE_STATUS.null_file;
-    const inst = lookupEntity(f, id) orelse return VALUE_STATUS.entity_not_found;
     const output = out orelse return VALUE_STATUS.null_output;
-    if (path_len == 0) {
-        const total = slopifc_entity_get_attr_count(f, id);
-        if (start > total) return VALUE_STATUS.child_out_of_range;
-        const count = @min(capacity, @as(usize, @intCast(total - start)));
-        for (output[0..count], start..) |*descriptor, index| {
-            const status = slopifc_entity_query_value(f, id, &.{index}, 1, descriptor);
-            if (status != VALUE_STATUS.ok) return status;
-        }
-        count_out.* = count;
-        return VALUE_STATUS.ok;
-    }
-    const indices = (path orelse return VALUE_STATUS.empty_path)[0..path_len];
-    if (inst.args.len == 0) {
-        var parent: ValueDescriptor = undefined;
-        if (queryTypedValue(f, inst, indices, &parent)) |status| {
-            if (status != VALUE_STATUS.ok) return status;
-            if (parent.kind != KIND.list) return VALUE_STATUS.not_a_collection;
-            if (start > parent.child_count) return VALUE_STATUS.child_out_of_range;
-            const count = @min(capacity, @as(usize, @intCast(parent.child_count - start)));
-            if (std.ascii.eqlIgnoreCase(inst.type_name, "IFCCARTESIANPOINT")) {
-                const point = f.cartesianPointQueryAt(inst.id) orelse return VALUE_STATUS.invalid_attribute;
-                // A projected record has not passed the eager typed decoder.
-                // Prepare the bounded result before writing so a bad scalar
-                // never leaves a partially filled caller buffer.
-                var descriptors: [3]ValueDescriptor = undefined;
-                const offset: usize = @intCast(start);
-                for (descriptors[0..count], 0..) |*descriptor, i| {
-                    const value = point.coordinate(offset + i) orelse return VALUE_STATUS.invalid_attribute;
-                    describeValue(value, descriptor);
-                }
-                @memcpy(output[0..count], descriptors[0..count]);
-                count_out.* = count;
-                return VALUE_STATUS.ok;
-            }
-            // Compact column collections are always one attribute deep.
-            var child_path = [_]u64{ indices[0], start };
-            for (output[0..count]) |*descriptor| {
-                _ = queryTypedValue(f, inst, &child_path, descriptor);
-                child_path[1] += 1;
-            }
-            count_out.* = count;
-            return VALUE_STATUS.ok;
-        }
-    }
-    const attr_index = usizeFromU64(indices[0]) orelse return VALUE_STATUS.invalid_attribute;
-    if (attr_index >= inst.args.len) return VALUE_STATUS.invalid_attribute;
-    var value = inst.args[attr_index].value;
-    for (indices[1..]) |raw_index| {
-        const index = usizeFromU64(raw_index) orelse return VALUE_STATUS.child_out_of_range;
-        const children = switch (value) {
-            .list => |v| v,
-            .typed_wrapper => |v| v.inner,
-            else => return VALUE_STATUS.not_a_collection,
-        };
-        if (index >= children.len) return VALUE_STATUS.child_out_of_range;
-        value = children[index].value;
-    }
-    const children = switch (value) {
-        .list => |v| v,
-        .typed_wrapper => |v| v.inner,
-        else => return VALUE_STATUS.not_a_collection,
+    const list = if (path_len == 0)
+        f.attributes(f.rowById(id) orelse return VALUE_STATUS.entity_not_found) orelse return if (start == 0) VALUE_STATUS.ok else VALUE_STATUS.child_out_of_range
+    else list: {
+        const value = valueAt(f, id, path, path_len) catch |err| return pathStatus(id, err);
+        break :list childList(value) catch |err| return pathStatus(id, err);
     };
-    if (start > children.len) return VALUE_STATUS.child_out_of_range;
-    const offset: usize = @intCast(start);
-    const count = @min(capacity, children.len - offset);
-    for (children[offset..][0..count], output[0..count]) |child, *descriptor| {
-        describeValue(child.value, descriptor);
+    const count = f.length(list) catch |err| return valueError(id, err);
+    if (start > count) return VALUE_STATUS.child_out_of_range;
+    const wanted = @min(capacity, count - start);
+    var children = f.elements(list, start) catch |err| return valueError(id, err);
+    for (output[0..wanted]) |*descriptor| {
+        clearDescriptor(descriptor);
+        const child = children.next() catch |err| return valueError(id, err);
+        describeFileValue(f, child.?, descriptor) catch |err| return valueError(id, err);
     }
-    count_out.* = count;
+    count_out.* = wanted;
     return VALUE_STATUS.ok;
 }
 
@@ -891,7 +760,7 @@ pub const NumericShape = extern struct {
 /// return a zero shape for the general decoder. Probes and short buffers never
 /// write output; all storage belongs to the caller.
 pub export fn slopifc_entity_query_numeric(
-    file: ?*IfcFile,
+    file: ?*NativeFile,
     id: u64,
     path: ?[*]const u64,
     path_len: usize,
@@ -902,71 +771,62 @@ pub export fn slopifc_entity_query_numeric(
     const result = shape orelse return VALUE_STATUS.null_output;
     result.* = .{};
     const f = file orelse return VALUE_STATUS.null_file;
-    const inst = lookupEntity(f, id) orelse return VALUE_STATUS.entity_not_found;
-    if (path_len == 0) return VALUE_STATUS.empty_path;
-    const indices = (path orelse return VALUE_STATUS.empty_path)[0..path_len];
-    // Small compact topology values retain the bounded descriptor path.
-    if (inst.args.len == 0) return VALUE_STATUS.ok;
-    const attr_index = usizeFromU64(indices[0]) orelse return VALUE_STATUS.invalid_attribute;
-    if (attr_index >= inst.args.len) return VALUE_STATUS.invalid_attribute;
-    var value = inst.args[attr_index].value;
-    for (indices[1..]) |raw_index| {
-        const index = usizeFromU64(raw_index) orelse return VALUE_STATUS.child_out_of_range;
-        const children = switch (value) {
-            .list => |v| v,
-            .typed_wrapper => |v| v.inner,
-            else => return VALUE_STATUS.not_a_collection,
-        };
-        if (index >= children.len) return VALUE_STATUS.child_out_of_range;
-        value = children[index].value;
-    }
-    const children = switch (value) {
-        .list => |v| v,
-        .typed_wrapper => |v| v.inner,
-        else => return VALUE_STATUS.not_a_collection,
-    };
-    if (children.len == 0) return VALUE_STATUS.ok;
-    const nested = children[0].value == .list;
-    const first_row = if (nested) children[0].value.list else children;
-    if (first_row.len == 0) return VALUE_STATUS.ok;
-    const tag = std.meta.activeTag(first_row[0].value);
-    const kind: u8 = switch (tag) {
-        .integer => KIND.integer,
-        .real => KIND.real,
-        else => return VALUE_STATUS.ok,
-    };
-    if (nested) {
-        for (children) |child| {
-            if (child.value != .list or child.value.list.len != first_row.len) return VALUE_STATUS.ok;
-            for (child.value.list) |scalar| {
-                if (std.meta.activeTag(scalar.value) != tag) return VALUE_STATUS.ok;
-            }
-        }
-    } else {
-        for (children) |child| {
-            if (std.meta.activeTag(child.value) != tag) return VALUE_STATUS.ok;
-        }
-    }
-    const count = std.math.mul(usize, children.len, if (nested) first_row.len else 1) catch return VALUE_STATUS.ok;
-    result.* = .{ .rows = children.len, .columns = if (nested) first_row.len else 0, .kind = kind };
+    const value = valueAt(f, id, path, path_len) catch |err| return pathStatus(id, err);
+    const list = childList(value) catch |err| return pathStatus(id, err);
+    var numbers: Numbers = .{};
+    numbers.read(f, list, &.{}) catch |err| return valueError(id, err);
+    if (numbers.shape.kind == 0) return VALUE_STATUS.ok;
+    result.* = numbers.shape;
     const output = out orelse return VALUE_STATUS.ok;
-    if (capacity < count) return 8;
-    var index: usize = 0;
-    if (nested) {
-        for (children) |child| {
-            for (child.value.list) |scalar| {
-                output[index] = if (kind == KIND.integer) @bitCast(scalar.value.integer) else @bitCast(scalar.value.real);
-                index += 1;
-            }
-        }
-    } else {
-        for (children) |child| {
-            output[index] = if (kind == KIND.integer) @bitCast(child.value.integer) else @bitCast(child.value.real);
-            index += 1;
-        }
-    }
+    if (capacity < numbers.count) return VALUE_STATUS.short_buffer;
+    numbers = .{};
+    numbers.read(f, list, output[0..capacity]) catch |err| return valueError(id, err);
     return VALUE_STATUS.ok;
 }
+
+/// One pass over a numeric list or matrix. It stops with kind zero at the first
+/// value that does not fit the shape so far.
+const Numbers = struct {
+    shape: NumericShape = .{},
+    count: usize = 0,
+
+    /// Empty `output` only finds the shape.
+    fn read(self: *Numbers, f: *NativeFile, list: native_file.List, output: []u64) native_file.Error!void {
+        var rows = try f.elements(list, 0);
+        while (try rows.next()) |row| {
+            const fits = if (row == .list) matrix: {
+                const before = self.count;
+                var columns = try f.elements(row.list, 0);
+                while (try columns.next()) |number| if (!self.add(number, output)) break :matrix false;
+                const width = self.count - before;
+                if (self.shape.rows == 0) self.shape.columns = width;
+                break :matrix width != 0 and self.shape.columns == width;
+            } else self.shape.columns == 0 and self.add(row, output);
+            if (!fits) {
+                self.shape = .{};
+                return;
+            }
+            self.shape.rows += 1;
+        }
+    }
+
+    fn add(self: *Numbers, number: native_file.Value, output: []u64) bool {
+        const kind = switch (number) {
+            .integer => KIND.integer,
+            .real => KIND.real,
+            else => return false,
+        };
+        if (self.count == 0) self.shape.kind = kind;
+        if (self.shape.kind != kind) return false;
+        if (output.len != 0) output[self.count] = switch (number) {
+            .integer => |v| @bitCast(v),
+            .real => |v| @bitCast(v),
+            else => unreachable,
+        };
+        self.count += 1;
+        return true;
+    }
+};
 
 comptime {
     _ = slopifc_version;
@@ -1019,12 +879,12 @@ test "c_abi: descriptor queries typed entities" {
 }
 
 test "c_abi: surplus arguments are named by position, not after another schema" {
-    var file = try @import("parser/parser.zig").parseBytes(std.testing.allocator, @import("testing/step_fixture.zig").document("IFC2X3", &.{
+    const file = try NativeFile.openBytes(std.testing.allocator, @import("testing/step_fixture.zig").document("IFC2X3", &.{
         "#1=IFCWALL('a',$,$,$,$,$,$,$,.STANDARD.);",
-    }), "surplus.ifc");
-    defer file.deinit();
+    }));
+    defer file.close();
     inline for (.{ .{ 7, "Tag" }, .{ 8, "_8" } }) |expected| {
-        const name = entityAttrNameWithAllocator(std.testing.allocator, &file, 1, expected[0]).?;
+        const name = entityAttrNameWithAllocator(std.testing.allocator, file, 1, expected[0]).?;
         defer std.testing.allocator.free(std.mem.span(name));
         try std.testing.expectEqualStrings(expected[1], std.mem.span(name));
     }

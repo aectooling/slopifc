@@ -87,8 +87,12 @@ the affected nodes; parents/products are marked partial. The active path guard
 allows repeated valid members. A malformed relationship or unresolved endpoint
 fails index construction atomically with `MalformedToken`/`UnknownRef`; this
 includes unrelated malformed relationships because the index is shared across
-queries. An unsuccessful build is not cached. There is no apparently complete
-empty result produced by silently discarding those relationships.
+queries. The C, .NET and Python error names the relationship. An unsuccessful
+build is not cached. There is no apparently complete empty result produced by
+silently discarding those relationships.
+
+A malformed value elsewhere does not fail the batch. The attribute is null, its
+node has the status `malformed`, and the parents and the product are `partial`.
 
 ## Property and column tables
 
@@ -125,6 +129,7 @@ from the batch in these ways:
 - The batch orders assignments by the position of the sets in the file.
 - A malformed, dangling or wrongly typed item is left out and counted in
   `skipped`. It does not fail the table. Without skipped items nothing is missing.
+  Python issues a warning with the count when it is not zero.
 - An attribute that the record or its schema lacks is a `missing` value.
 - Complex properties nest at most 32 levels. A property that contains itself or
   nests deeper is left out of the properties that hold it, and counted.
@@ -235,6 +240,6 @@ and allocator effects limit attribution of that difference. It remains disclosed
 rather than treated as proof of zero overhead. The adapter adds 3.60% to the
 ReleaseFast WASM artifact (5,860,763 to 6,071,878 bytes).
 
-The eager STEP parser, compact reader and semantic value reader accept empty
-aggregates containing whitespace or comments. The eager parser regression test
+The STEP parser, compact reader and semantic value reader accept empty
+aggregates containing whitespace or comments. The parser regression test
 also checks nested aggregates and rejects missing arguments.

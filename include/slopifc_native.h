@@ -700,15 +700,14 @@ SlopIfcEditStatus slopifc_native_edit_get_element_identity(SlopIfcEditModel *, u
 SlopIfcEditStatus slopifc_native_edit_get_edit_context(SlopIfcEditModel *, uint64_t id, SlopIfcEditCancellation *, SlopIfcEditResult **, SlopIfcEditError **);
 SlopIfcEditStatus slopifc_native_edit_clear_cache(SlopIfcEditModel *, SlopIfcEditError **);
 
-/* Hybrid attach (M5 PR 5): an edit model over an open eager reader handle of
+/* Hybrid attach (M5 PR 5): an edit model over an open reader handle of
    this same library (SlopIfcFile, or the Python core's file handle). The edit
-   store indexes the reader's exact retained opening bytes in place and never
-   re-reads its path; a reader that copied and BOM-stripped its input gets one
-   owned copy with the BOM restored. The reader stays usable and keeps the
-   opening snapshot. The caller keeps the reader open until `release` runs:
-   exactly once, after the edit model's final release, and only when attach
-   returned OK. Options take memory_cap_bytes and cancellation, as for open;
-   borrowed bytes do not count against the cap, a BOM-restored copy does. */
+   store indexes the reader's exact opening bytes in place and never re-reads
+   its path. The reader stays usable and keeps the opening snapshot. The caller
+   keeps the reader open until `release` runs: exactly once, after the edit
+   model's final release, and only when attach returned OK. Options take
+   memory_cap_bytes and cancellation, as for open; the reader's bytes do not
+   count against the cap. */
 enum { SLOPIFC_EDIT_FEATURE_ATTACH = 1u << 29 };
 typedef struct {
     uint32_t abi_version, descriptor_size;
@@ -1450,18 +1449,30 @@ SlopIfcEditStatus slopifc_native_edit_canonical_edit_list(const uint8_t *data, u
 uint32_t slopifc_native_abi_version(void);
 const char *slopifc_native_version(void);
 const char *slopifc_native_last_error(void);
+/* Opening indexes the records: it checks the exchange structure, record
+   boundaries, duplicate IDs and the payload of strings and binaries. Numbers,
+   enumerations and nesting are checked by the call that reads them, which then
+   returns PARSE_ERROR and names the record in slopifc_native_last_error.
+   slopifc_native_validate reports such a value as a parse failure. Geometry,
+   analytic and clash calls check every value of the file first, so one damaged
+   record fails them all.
+   An open file may be read from many threads at once. */
 uint32_t slopifc_native_open_path(const uint8_t *path, uint64_t len, SlopIfcFile **out);
 uint32_t slopifc_native_open_bytes(const uint8_t *data, uint64_t len, SlopIfcFile **out);
 /* Null close is a no-op. Every non-null handle must be closed exactly once. */
 void slopifc_native_close(SlopIfcFile *file);
 uint32_t slopifc_native_schema(SlopIfcFile *file, SlopIfcText *out);
 uint32_t slopifc_native_count(SlopIfcFile *file, uint64_t *out);
-/* Exact concrete-type counts from the parser index; order is unspecified.
+/* Exact concrete-type counts from the index, in order of first use in the file.
    Names are borrowed until file close. Null output with zero capacity probes
    required count; short buffers return BUFFER_TOO_SMALL without writing. */
 uint32_t slopifc_native_type_counts(SlopIfcFile *file, SlopIfcTypeCount *out, uint64_t capacity, uint64_t *required);
+/* A GlobalId that cannot be read is null. On failure the output is cleared. */
 uint32_t slopifc_native_entity_at(SlopIfcFile *file, uint64_t index, SlopIfcEntity *out);
 uint32_t slopifc_native_entity(SlopIfcFile *file, uint64_t id, SlopIfcEntity *out);
+/* The first lookup in a file builds its GlobalId map: about 0.2 s for 180 MB.
+   Every other call that reads one entity or value returns at once, but the
+   first read far into a long list walks all of it: about 1 ms for 1 MB. */
 uint32_t slopifc_native_by_guid(SlopIfcFile *file, const uint8_t *guid, uint64_t len, uint64_t *out);
 /* Without schema tables only the concrete type name matches. */
 uint32_t slopifc_native_is_a(SlopIfcFile *file, uint64_t id, const uint8_t *name, uint64_t len, uint32_t *out);
@@ -1497,9 +1508,9 @@ uint32_t slopifc_native_faceted_rings_survive(const double *positions, uint64_t 
  * units. Use zero on the other axes. Bit 1 does not compare paired weld keys. */
 uint32_t slopifc_native_check_faceted_rings(const double *positions, uint64_t point_count,
     const uint32_t *ring_lengths, uint64_t ring_count, uint32_t check_display, uint32_t *flags);
-/* Opt-in partial instance validation of an already parsed file, not a strict
+/* Opt-in partial instance validation of an open file, not a strict
    STEP syntax/conformance check. OK means a report was produced, including
-   invalid/indeterminate or a bind failure with null verdict. Work budget counts
+   invalid/indeterminate, or a parse or bind failure with null verdict. Work budget counts
    indexed/validated records; has_work_budget=0 is unlimited, 1 enables it.
    Cancellation returns a partial report. Token must live until the call returns.
    The report owns its UTF-8 JSON independently of the file. Getter text is

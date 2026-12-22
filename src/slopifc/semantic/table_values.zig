@@ -118,16 +118,11 @@ pub const Writer = struct {
 
     /// The decoded value, valid until the next call; null if it is malformed.
     pub fn decode(self: *Writer, value: reader.Value) error{OutOfMemory}!?ArgumentValue {
-        switch (value) {
-            .eager => |eager| return eager,
-            .raw => {
-                _ = self.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
-                return value.copy(self.scratch.allocator(), 0) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => return null,
-                };
-            },
-        }
+        _ = self.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
+        return value.copy(self.scratch.allocator(), 0) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
     }
     /// A string or enumeration attribute; empty for anything else.
     pub fn attributeText(self: *Writer, value: ?reader.Value) Error!Text {
@@ -155,7 +150,7 @@ pub const Writer = struct {
         };
         try self.fill(slot, decoded);
     }
-    fn fill(self: *Writer, slot: u32, value: ArgumentValue) Error!void {
+    pub fn fill(self: *Writer, slot: u32, value: ArgumentValue) Error!void {
         const out: Value = switch (value) {
             .omitted => .{ .kind = .omitted },
             .derived => .{ .kind = .derived },

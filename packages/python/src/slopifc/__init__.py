@@ -191,6 +191,7 @@ def _configure() -> None:
         ("python_file_validate_json_with_error",
          [_c_void, ctypes.c_uint32, _c_u64, ctypes.c_uint32, *error, holder], None),
         ("python_file_georeferencing_json_with_error", [_c_void, *error, holder], None),
+        ("file_by_guid", [_c_void, _c_charptr], _c_u64),
         ("file_query_type_ids", [_c_void, _c_charptr, ctypes.c_bool, _c_void, ctypes.c_size_t], _c_u64),
         ("entity_query_numeric",
          [_c_void, _c_u64, ids, ctypes.c_size_t, _c_void, ctypes.c_size_t, ctypes.POINTER(_NumericShape)], _c_u8),
@@ -202,7 +203,6 @@ def _configure() -> None:
         ("file_count", [_c_void], _c_u64),
         ("python_file_schema", [_c_void, holder], None),
         ("file_by_id", [_c_void, _c_u64], _c_u64),
-        ("file_by_guid", [_c_void, _c_charptr], _c_u64),
         ("file_entity_ids", [_c_void, _c_u64, ids, ctypes.c_size_t], ctypes.c_size_t),
         ("python_is_entity_type", [_c_charptr], ctypes.c_bool),
         ("python_entity_type", [_c_void, _c_u64], _c_charptr),
@@ -629,8 +629,13 @@ class File:
     def by_guid(self, guid: str) -> Optional["Entity"]:
         handle = self._open()
         data = _encode_guid(guid)
-        found = data is not None and _short.slopifc_file_by_guid(handle, data)
-        return Entity(self, found) if found else None
+        # The first lookup in a file builds its GlobalId map, which takes a while.
+        found = data is not None and _lib.slopifc_file_by_guid(handle, data)
+        if found:
+            return Entity(self, found)
+        if data is not None and (failure := _last_error()):
+            raise MemoryError(failure)
+        return None
 
     def fast_by_type_ids(
         self, type_name: str, include_subtypes: bool = True
@@ -732,11 +737,18 @@ class Entity:
         self._file._open()
         return KeyError(f"no entity with id #{self._id}")
 
+    def _unreadable(self, status: int) -> Exception:
+        """Why native code could not read a value: opening a file does not check them all."""
+        return MemoryError() if status == 10 else RuntimeError(f"cannot read {_last_error()}")
+
     # EditEntity replaces the reads from here to __getattr__; the rest is shared.
 
     def _shape(self) -> tuple[str, int]:
         """Type name and attribute count, which decide the attribute names."""
-        return self.type, _short.slopifc_entity_get_attr_count(self._file._open(), self._id)
+        name, count = self.type, _short.slopifc_entity_get_attr_count(self._file._open(), self._id)
+        if count == 2**64 - 1:
+            raise self._unreadable(9)
+        return name, count
 
     def _attribute_name(self, index: int) -> Optional[str]:
         return _take_string(_short.slopifc_python_entity_get_attr_name, self._file._open(), self._id, index)
@@ -747,6 +759,8 @@ class Entity:
             handle, self._id, _encode_value_path((index,)), 1, descriptor)
         if status == 4:
             raise IndexError(index)
+        if status in (9, 10):
+            raise self._unreadable(status)
         if status:
             raise self._missing()
         return self._decode_value(handle, descriptor, (index,))
@@ -802,6 +816,8 @@ class Entity:
                 handle, self._id, raw_path, len(path), start,
                 descriptors, len(descriptors), ctypes.byref(written),
             )
+            if status in (9, 10):
+                raise self._unreadable(status)
             if status or written.value != min(len(descriptors), count - start):
                 raise RuntimeError(f"native child query failed with status {status} at {path!r}")
             for i in range(written.value):

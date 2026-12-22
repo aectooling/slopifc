@@ -3,8 +3,7 @@ const properties = @import("property_table.zig");
 const columns = @import("column_table.zig");
 const table_values = @import("table_values.zig");
 const reader = @import("reader.zig");
-const parser = @import("../parser/parser.zig");
-const records = @import("../parser/record_store.zig");
+const NativeFile = @import("../native_file.zig").NativeFile;
 const session = @import("../native_edit_session.zig");
 const native = @import("../native_edit_abi.zig");
 const tables = @import("../native_edit_tables.zig");
@@ -126,35 +125,6 @@ fn expectSame(expected: properties.Table, actual: properties.Table) !void {
 
 // ----------------------------------------------------------------- sources
 
-const Records = struct {
-    store: records.RecordStore,
-    schema: Schema,
-
-    fn open(self: *Records, source: []const u8, schema: Schema) !void {
-        self.schema = schema;
-        self.store = try records.RecordStore.initOwnedWithLookup(a, try a.dupe(u8, source), .{
-            .context = &self.schema,
-            .entityIndex = entityIndex,
-            .entityCount = schema.entityCount(),
-            .entityName = entityName,
-        });
-    }
-    fn view(self: *const Records) reader.Source {
-        return .{ .records = .{ .store = &self.store, .lookup = .{ .context = &self.store, .rowForExpressIdFn = rowForId } } };
-    }
-    fn entityIndex(context: *const anyopaque, name: []const u8) ?u16 {
-        return @as(*const Schema, @ptrCast(@alignCast(context))).entityIndex(name);
-    }
-    fn entityName(context: *const anyopaque, id: u16) []const u8 {
-        return @as(*const Schema, @ptrCast(@alignCast(context))).entityName(id);
-    }
-    fn rowForId(context: *const anyopaque, id: u64) ?u32 {
-        const store: *const records.RecordStore = @ptrCast(@alignCast(context));
-        for (0..store.count()) |row| if (store.idAt(row).? == id) return @intCast(row);
-        return null;
-    }
-};
-
 fn fixture(comptime release: []const u8, comptime extra: []const u8) []const u8 {
     const old = comptime std.mem.eql(u8, release, "IFC2X3");
     const tail = if (old) "" else ",$";
@@ -216,15 +186,13 @@ fn everyKind(comptime old: bool) []const u8 {
         "by 104 type 0: IFCDOORLININGPROPERTIES #13 Lining\n LiningDepth attribute 50r\n";
 }
 
-test "every property kind reads the same from a parsed file and the record index" {
+test "every property kind is read with its values and units" {
     inline for (.{ "IFC2X3", "IFC4", "IFC4X3_ADD2" }) |release| {
         const schema = Schema.forName(release).?;
         const source = fixture(release, "");
-        var table = table: {
-            var file = try parser.parseBytes(a, source, "table.ifc");
-            defer file.deinit();
-            break :table try properties.build(a, schema, .{ .file = &file }, null, .{}, null);
-        };
+        const compact = try NativeFile.openBytes(a, source);
+        defer compact.close();
+        var table = try properties.build(a, schema, compact.records(), null, .{}, null);
         defer table.deinit();
         const text = try describe(table);
         defer a.free(text);
@@ -235,21 +203,14 @@ test "every property kind reads the same from a parsed file and the record index
         try expectEqual(@as(usize, 4), table.sets.items.len);
         try expectEqual(@as(usize, 2), table.units.items.len);
 
-        var compact: Records = undefined;
-        try compact.open(source, schema);
-        defer compact.store.deinit();
-        var other = try properties.build(a, schema, compact.view(), null, .{}, null);
-        defer other.deinit();
-        try expectSame(table, other);
-
         // Selections keep their order and repeats, and may name a type object.
-        var direct = try properties.build(a, schema, compact.view(), &.{ 4, 1, 1, 2 }, .{ .include_type = false }, null);
+        var direct = try properties.build(a, schema, compact.records(), &.{ 4, 1, 1, 2 }, .{ .include_type = false }, null);
         defer direct.deinit();
         for ([_]u32{ 0, 3, 3, 1 }, [_]u64{ 4, 1, 1, 2 }, direct.products.items) |count, id, product| {
             try expectEqual(id, product.id);
             try expectEqual(count, product.assignment_count);
         }
-        try expectError(error.UnknownEntity, properties.build(a, schema, compact.view(), &.{ 1, 999 }, .{}, null));
+        try expectError(error.UnknownEntity, properties.build(a, schema, compact.records(), &.{ 1, 999 }, .{}, null));
     }
 }
 
@@ -274,9 +235,9 @@ test "malformed records are skipped, counted and leave the rest of the table" {
         "#105=IFCRELDEFINESBYTYPE('6',$,$,$,(#1),#10);", // 1: not a type
         "#106=IFCRELDEFINESBYTYPE('7',$,$,$,(#1),#2);",
     });
-    var file = try parser.parseBytes(a, source, "bad.ifc");
-    defer file.deinit();
-    var table = try properties.build(a, .ifc4, .{ .file = &file }, null, .{}, null);
+    const file = try NativeFile.openBytes(a, source);
+    defer file.close();
+    var table = try properties.build(a, .ifc4, file.records(), null, .{}, null);
     defer table.deinit();
     try expectTable(
         \\#1
@@ -300,12 +261,6 @@ test "malformed records are skipped, counted and leave the rest of the table" {
         \\skipped 15
         \\
     , table);
-    var compact: Records = undefined;
-    try compact.open(source, .ifc4);
-    defer compact.store.deinit();
-    var other = try properties.build(a, .ifc4, compact.view(), null, .{}, null);
-    defer other.deinit();
-    try expectSame(table, other);
 }
 
 test "shared nested properties stay linear and cycles are cut" {
@@ -326,9 +281,9 @@ test "shared nested properties stay linear and cycles are cut" {
     // One level more than the limit.
     for (300..301 + properties.max_nesting) |id| try out.print("#{d}=IFCCOMPLEXPROPERTY('Deep',$,'u',(#{d}));\n", .{ id, if (id == 300 + properties.max_nesting) 4 else id + 1 });
     try out.writeAll("ENDSEC;\nEND-ISO-10303-21;\n");
-    var file = try parser.parseBytes(a, source.written(), "nested.ifc");
-    defer file.deinit();
-    var table = try properties.build(a, .ifc4, .{ .file = &file }, null, .{}, null);
+    const file = try NativeFile.openBytes(a, source.written());
+    defer file.close();
+    var table = try properties.build(a, .ifc4, file.records(), null, .{}, null);
     defer table.deinit();
     try expectEqual(@as(usize, 1 + 30 + 3 + 1 + properties.max_nesting), table.properties.items.len);
     try expectEqual(@as(usize, 4 + 300 + 2 + 2 + 1 + 1 + properties.max_nesting), table.members.items.len);
@@ -351,9 +306,9 @@ test "sets keep their authored order and repeats count once" {
         "#30=IFCRELDEFINESBYPROPERTIES('q',$,$,$,(#1,#1),IFCPROPERTYSETDEFINITIONSET((#14,#13,#12,#14)));",
         "#32=IFCRELDEFINESBYTYPE('t',$,$,$,(#1,#1),#2);",
     });
-    var file = try parser.parseBytes(a, source, "order.ifc");
-    defer file.deinit();
-    var table = try properties.build(a, .ifc4, .{ .file = &file }, null, .{}, null);
+    const file = try NativeFile.openBytes(a, source);
+    defer file.close();
+    var table = try properties.build(a, .ifc4, file.records(), null, .{}, null);
     defer table.deinit();
     try expectTable(
         \\#1
@@ -381,9 +336,9 @@ test "products times sets of their type are bounded" {
         "#20=IFCRELDEFINESBYTYPE('t',$,$,$,(#1,#2,#3),#4);",
         "#21=IFCRELDEFINESBYPROPERTIES('p',$,$,$,(#1),IFCPROPERTYSETDEFINITIONSET((#11,#12,#13)));",
     });
-    var file = try parser.parseBytes(a, source, "product.ifc");
-    defer file.deinit();
-    const input: reader.Source = .{ .file = &file };
+    const file = try NativeFile.openBytes(a, source);
+    defer file.close();
+    const input: reader.Source = file.records();
     // Nine edges give twelve assignments.
     for ([_]usize{ 8, 11 }) |limit| {
         try expectError(error.ResourceLimit, properties.build(a, .ifc4, input, null, .{ .max_assignments = limit }, null));
@@ -442,20 +397,20 @@ test "an edited model gives the tables of its saved file" {
         try expectEqual(native.testing.EditStatus.ok, native.slopifc_native_edit_save_buffered(owner, null, &saved, &receipt, null));
         defer native.slopifc_native_edit_release_save(receipt);
         defer saved.?.release();
-        var file = try parser.parseBytes(a, saved.?.bytes, "saved.ifc");
-        defer file.deinit();
+        const file = try NativeFile.openBytes(a, saved.?.bytes);
+        defer file.close();
         var overlay: reader.OverlaySource = undefined;
         const edited = editedSource(owner, &overlay);
         try expectEqual(round == 1, edited == .overlay);
 
-        var expected_table = try properties.build(a, .ifc4, .{ .file = &file }, null, .{}, null);
+        var expected_table = try properties.build(a, .ifc4, file.records(), null, .{}, null);
         defer expected_table.deinit();
         var actual = try properties.build(a, .ifc4, edited, null, .{}, null);
         defer actual.deinit();
         try expectSame(expected_table, actual);
         try expectEqual(round == 1, std.mem.indexOf(u8, actual.data.text.items, "Label") != null);
 
-        var expected_cells = try columns.build(a, .ifc4, .{ .file = &file }, &ids, &names, null);
+        var expected_cells = try columns.build(a, .ifc4, file.records(), &ids, &names, null);
         defer expected_cells.deinit();
         var cells = try columns.build(a, .ifc4, edited, &ids, &names, null);
         defer cells.deinit();
@@ -517,8 +472,8 @@ test "an edited model gives the tables of its saved file" {
 
 test "tables report every allocation failure and leak nothing" {
     const source = comptime fixture("IFC4", "#50=IFCCARTESIANPOINT((1.,2.));");
-    var file = try parser.parseBytes(a, source, "allocation.ifc");
-    defer file.deinit();
+    const file = try NativeFile.openBytes(a, source);
+    defer file.close();
     const Build = struct {
         fn table(allocator: std.mem.Allocator, input: reader.Source) !void {
             var result = try properties.build(allocator, .ifc4, input, null, .{}, null);
@@ -536,7 +491,7 @@ test "tables report every allocation failure and leak nothing" {
         var at: usize = 0;
         while (true) : (at += 1) {
             var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = at, .resize_fail_index = 0 });
-            if (build(failing.allocator(), .{ .file = &file })) |_| {
+            if (build(failing.allocator(), file.records())) |_| {
                 if (!failing.has_induced_failure) break;
             } else |err| {
                 try expectEqual(error.OutOfMemory, err);
@@ -555,9 +510,9 @@ test "building stops when the token is set and overlapping builds agree" {
     try out.writeAll("ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCPROPERTYSET('s',$,'S',$,(#2));\n#2=IFCPROPERTYSINGLEVALUE('P',$,IFCREAL(1.),$);\n");
     for (0..4000) |i| try out.print("#{d}=IFCWALL('{d}',$,'Wall {d}',$,$,$,$,$,$);\n#{d}=IFCRELDEFINESBYPROPERTIES('r{d}',$,$,$,(#{d}),#1);\n", .{ 10 + i, i, i, 5000 + i, i, 10 + i });
     try out.writeAll("ENDSEC;\nEND-ISO-10303-21;\n");
-    var file = try parser.parseBytes(a, source.written(), "many.ifc");
-    defer file.deinit();
-    const input: reader.Source = .{ .file = &file };
+    const file = try NativeFile.openBytes(a, source.written());
+    defer file.close();
+    const input: reader.Source = file.records();
 
     const Countdown = struct {
         left: std.atomic.Value(u32),
@@ -595,10 +550,24 @@ test "building stops when the token is set and overlapping builds agree" {
     for (results) |slot| try expectSame(serial, slot orelse return error.OutOfMemory);
 }
 
+test "a complex instance and an unknown type have no named attributes, and only the latter positions" {
+    const file = try NativeFile.openBytes(a, comptime document("IFC4", &.{
+        "#1=(IFCNAMEDUNIT(*,.LENGTHUNIT.)IFCSIUNIT($,.METRE.));",
+        "#2=IFCEXTENSION('text');",
+        "#3=IFCDIRECTION((1.,0.));",
+    }));
+    defer file.close();
+    var table = try columns.build(a, .ifc4, file.records(), &.{ 1, 2, 3 }, &.{ .{ .index = 0 }, .{ .name = "DirectionRatios" }, .{ .name = "type" } }, null);
+    defer table.deinit();
+    try expectEqual(0, table.data.skipped);
+    for ([_]table_values.Kind{ .missing, .string, .list, .missing, .missing, .list, .string, .string, .string }, table.data.values.items[0..9]) |kind, value| {
+        try expectEqual(kind, value.kind);
+    }
+}
 test "column names no type has and too many cells are refused" {
-    var file = try parser.parseBytes(a, comptime fixture("IFC4", ""), "columns.ifc");
-    defer file.deinit();
-    const input: reader.Source = .{ .file = &file };
+    const file = try NativeFile.openBytes(a, comptime fixture("IFC4", ""));
+    defer file.close();
+    const input: reader.Source = file.records();
     try expectError(error.UnknownAttribute, columns.build(a, .ifc4, input, &.{1}, &.{.{ .name = "Nmae" }}, null));
     try expectError(error.UnknownEntity, columns.build(a, .ifc4, input, &.{999}, &.{.{ .name = "Name" }}, null));
     const ids: [1 << 16]u64 = @splat(1);

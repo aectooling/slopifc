@@ -300,6 +300,30 @@ test "selected part includes its aggregate parent's opening" {
     try expectSameRender(&expected, &live.result);
 }
 
+test "a value that cannot be read fails full and selected preparation" {
+    const body = @embedFile("../testing/unreadable-values.ifc.txt");
+    for ([_][2][]const u8{ .{ "", "" }, .{ "(5.,6.,7.)", "(5.,6.0.0,7.)" }, .{ "(2.,2.,0.)", "(2.,2.x,0.)" }, .{ "(#104,#105", "(#10x4,#105" } }, 0..) |case, i| {
+        const at = std.mem.indexOf(u8, body, case[0]).?;
+        const bytes = try std.mem.concat(a, u8, &.{ body[0..at], case[1], body[at + case[0].len ..] });
+        defer a.free(bytes);
+        var owner = try Owner.open(bytes);
+        defer owner.deinit();
+        const snapshot = try owner.model.acquire();
+        defer snapshot.releaseLocked();
+        var borrow = try pin.Borrow.begin(snapshot);
+        defer borrow.end();
+        var delta = try roles.Delta.build(a, &borrow, &owner.base);
+        defer delta.deinit(a);
+        for (modes) |mode| for ([_]scoped.Scope{ .full, .{ .selected = &.{90} }, .{ .selected_full = &.{90} } }) |scope| {
+            const outcome = scoped.prepare(Impl, a, &borrow, .{ .flags = flags, .scope = scope, .index = .{ .base = &owner.base, .delta = &delta, .borrow = &borrow }, .topology = mode });
+            if (i == 0) {
+                var result = try outcome;
+                result.result.render_storage.deinit(a);
+            } else try t.expectError(error.MalformedToken, outcome);
+        };
+    }
+}
+
 test "selected and full preparation of edited revisions equal save/reopen" {
     var owner = try Owner.open(document("IFC4", &base_rows));
     defer owner.deinit();

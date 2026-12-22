@@ -528,7 +528,8 @@ pub const EntityCursor = struct {
                 if (after_comma) return null;
                 break;
             }
-            if (n >= 3) return null;
+            // More than three: the first three are the point.
+            if (n == 3) break;
 
             const start = pos;
             pos = scalarEnd(record_, pos);

@@ -8,7 +8,7 @@ const abi = @import("geometry_abi.zig");
 const quality_abi = @import("curve_quality_abi.zig");
 const fail = abi.fail;
 const success = abi.success;
-const File = @import("parser/ifc_file.zig").IfcFile;
+const File = @import("native_file.zig").NativeFile;
 const allocator = std.heap.c_allocator;
 
 pub const Limits = extern struct {
@@ -66,7 +66,7 @@ fn create(file: ?*File, options: ?*const abi.Options, limits: ?*const Limits) !*
     const details = try allocator.alloc(reports.diagnostics.Record, request.diagnostic_capacity);
     errdefer allocator.free(details);
     handle.* = .{ .iterator = undefined, .details = details };
-    handle.iterator = try batches.Iterator.createWithQuality(allocator, source, request.flags, request.express_ids, .{
+    handle.iterator = try batches.Iterator.createWithQuality(allocator, try c.geometryOf(source), request.flags, request.express_ids, .{
         .target_bytes = @intCast(bounds.target_bytes),
         .output_limit_bytes = @intCast(bounds.output_limit_bytes),
         .scratch_limit_bytes = @intCast(bounds.scratch_limit_bytes),
@@ -201,4 +201,76 @@ test "batch curve quality is copied once and segment cap failure excludes or rej
     try std.testing.expect(batch == null);
     try std.testing.expectEqual(reports.diagnostics.Reason.resource_limit, stream.?.iterator.report.failure.?);
     try std.testing.expectEqual(@as(u32, 8), slopifc_native_geometry_iterator_next(stream, &batch));
+}
+
+/// A wall at (5,6,7) whose body is a B-rep, a triangulated or a polygonal face
+/// set, with `from` replaced by `to`.
+fn writeDamaged(w: *std.Io.Writer, from: []const u8, to: []const u8) !void {
+    const body = @embedFile("testing/unreadable-values.ifc.txt");
+    const at = std.mem.indexOf(u8, body, from) orelse return error.NothingReplaced;
+    try w.print("{s}{s}{s}", .{ body[0..at], to, body[at + from.len ..] });
+}
+
+test "a value geometry cannot read fails every kind of call and is named" {
+    const analytic = @import("analytic/native.zig");
+    const clash = @import("native_clash.zig");
+    const expectEqual = std.testing.expectEqual;
+    for ([_][3][]const u8{
+        .{ "", "", "" },
+        .{ "#1: ", "(5.,6.,7.)", "(5.,6.0.0,7.)" },
+        .{ "#102: ", "(2.,2.,0.)", "(2.,2.x,0.)" },
+        .{ "#201: ", "#201=IFCPOLYLOOP((#104", "#201=IFCPOLYLOOP((#10x4" },
+        .{ "#400: ", "#400=IFCFACE((#300", "#400=IFCFACE((#30 0" },
+        .{ "#300: ", "#200,.T.", "#200,.T" },
+        .{ "#61: ", "(1,4,3)", "(1,4 3)" },
+        .{ "#60: ", ",(0.,2.,2.)", ",(0.,2.,2.2.)" },
+        .{ "#71: ", "((5,6", "((5,6x" },
+        .{ "#1: ", "(5.,6.,7.)", "(5.,6.,99999999999999999999)" },
+        .{ "#1: ", "(5.,6.,7.))", "(5.,6.,7.)) 8" },
+        .{ "#90: ", "'wall'", "'wall' 'two'" },
+    }, 0..) |case, i| {
+        var source: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer source.deinit();
+        try writeDamaged(&source.writer, case[1], case[2]);
+        const file = c.slopifc_open_bytes(source.written().ptr, source.written().len) orelse return error.OpenFailed;
+        defer c.slopifc_close(file);
+        const status: u32 = if (i == 0) 0 else 3;
+        const Check = struct {
+            fn named(prefix: []const u8, expected: u32, actual: u32) !void {
+                try expectEqual(expected, actual);
+                if (!std.mem.startsWith(u8, std.mem.span(c.slopifc_last_error()), prefix)) return error.RecordNotNamed;
+            }
+        };
+        for ([_]u32{ 1, 8 }) |workers| for ([_]u32{ 0, 1 }) |mode| {
+            const options: abi.Options = .{ .flags = 0x188, .workers = workers, .mode = mode, .diagnostic_capacity = mode * 8 };
+            var result: ?*geometry.Result = null;
+            var report: ?*reports.Owned = null;
+            try Check.named(case[0], status, abi.slopifc_native_geometry_prepare(file, &options, null, &result, &report));
+            defer abi.slopifc_geometry_close(result);
+            defer abi.slopifc_native_geometry_report_close(report);
+            try expectEqual(mode == 1, report != null);
+            if (i == 0) {
+                const view = abi.slopifc_geometry_descriptor(result).?;
+                try expectEqual(@as(u64, 3), view.products_emitted);
+                const counts: [*]const u32 = @ptrCast(@alignCast(view.geometry_index_counts.ptr.?));
+                for (counts[0..@intCast(view.geometry_index_counts.len)]) |count| try expectEqual(36, count);
+            } else if (report) |r| try expectEqual(reports.diagnostics.Reason.invalid_geometry, r.report.failure.?);
+            var handle: ?*Handle = null;
+            try Check.named(case[0], status, slopifc_native_geometry_iterator_create(file, &options, null, &handle));
+            slopifc_native_geometry_iterator_close(handle);
+        };
+        var context: ?*analytic.Context = null;
+        try Check.named(case[0], status, analytic.slopifc_analytic_context_create(file, &context));
+        analytic.slopifc_analytic_context_close(context);
+
+        // Clash reads the names and relations of the products from the file.
+        const other = c.slopifc_open_bytes(@embedFile("testing/unreadable-values.ifc.txt"), @embedFile("testing/unreadable-values.ifc.txt").len).?;
+        defer c.slopifc_close(other);
+        var drawn: ?*geometry.Result = null;
+        try expectEqual(0, abi.slopifc_native_geometry_prepare(other, &.{ .flags = 0x188 }, null, &drawn, null));
+        defer abi.slopifc_geometry_close(drawn);
+        var clashes: ?*clash.Report = null;
+        try Check.named(case[0], status, clash.slopifc_native_clash_detect(file, drawn, null, null, &clashes));
+        clash.slopifc_native_clash_report_close(clashes);
+    }
 }

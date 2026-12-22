@@ -1,9 +1,7 @@
 const std = @import("std");
 const q = @import("queries.zig");
 const relations = @import("relation_index.zig");
-const parser = @import("../parser/parser.zig");
-const records = @import("../parser/record_store.zig");
-const Schema = @import("../schema/metadata.zig").Schema;
+const NativeFile = @import("../native_file.zig").NativeFile;
 const a = std.testing.allocator;
 const wide = std.math.maxInt(u64);
 
@@ -50,39 +48,13 @@ fn fixture(comptime release: []const u8, comptime extra: []const u8) []const u8 
     });
 }
 
-fn schemaContext(schema: Schema) *const anyopaque {
-    return @ptrFromInt(@as(usize, @backingInt(schema)) + 1);
-}
-fn fromContext(context: *const anyopaque) Schema {
-    return @fromBackingInt(@intCast(@intFromPtr(context) - 1));
-}
-fn entityIndex(context: *const anyopaque, name: []const u8) ?u16 {
-    return fromContext(context).entityIndex(name);
-}
-fn entityName(context: *const anyopaque, id: u16) []const u8 {
-    return fromContext(context).entityName(id);
-}
-fn rowForId(context: *const anyopaque, id: u64) ?u32 {
-    const store: *const records.RecordStore = @ptrCast(@alignCast(context));
-    for (0..store.count()) |row| if (store.idAt(row).? == id) return @intCast(row);
-    return null;
-}
-fn openRecords(source: []const u8, schema: Schema) !records.RecordStore {
-    return records.RecordStore.initOwnedWithLookup(a, try a.dupe(u8, source), .{
-        .context = schemaContext(schema),
-        .entityIndex = entityIndex,
-        .entityCount = schema.entityCount(),
-        .entityName = entityName,
-    });
-}
-
-test "semantic batches preserve typed data units provenance and reader parity" {
+test "semantic batches preserve typed data units and provenance" {
     inline for (.{ "IFC2X3", "IFC4", "IFC4X3_ADD2" }) |release| {
         var batch: q.Batch = undefined;
         {
-            var file = try parser.parseBytes(a, fixture(release, ""), "semantic.ifc");
-            defer file.deinit();
-            var context = try q.Context.initFile(a, &file);
+            const file = try NativeFile.openBytes(a, fixture(release, ""));
+            defer file.close();
+            var context = try q.Context.initRecords(a, &file.store, file.idLookup());
             defer context.deinit();
             try std.testing.expect(context.index == null);
             var empty = try context.query(a, &.{}, .{});
@@ -116,14 +88,6 @@ test "semantic batches preserve typed data units provenance and reader parity" {
             try std.testing.expectEqual(@as(usize, 1), batch.project_units.len);
             try std.testing.expectEqualStrings(".MILLI.", batch.project_units[0].assignment.children[0].node.attribute("Prefix").?.enum_);
 
-            var store = try openRecords(fixture(release, ""), Schema.forName(release).?);
-            defer store.deinit();
-            var compact = try q.Context.initRecords(a, &store, .{ .context = &store, .rowForExpressIdFn = rowForId });
-            defer compact.deinit();
-            var other = try compact.query(a, &.{ wide, wide, 999, 40 }, .{});
-            defer other.deinit();
-            try std.testing.expectEqualDeep(batch.products, other.products);
-            try std.testing.expectEqualDeep(batch.project_units, other.project_units);
             var direct = try context.query(a, &.{wide}, .{ .include_type = false });
             defer direct.deinit();
             try std.testing.expectEqual(@as(usize, 4), direct.products[0].assignments.len);
@@ -133,14 +97,11 @@ test "semantic batches preserve typed data units provenance and reader parity" {
                 try std.testing.expectEqual(q.Status.complete, product.status);
                 try std.testing.expectEqual(@as(usize, 0), product.assignments.len);
             }
-            var compact_standalone = try compact.query(a, &.{ 4, 5 }, .{});
-            defer compact_standalone.deinit();
-            try std.testing.expectEqualDeep(standalone.products, compact_standalone.products);
             var bad_project = try context.query(a, &.{7}, .{});
             defer bad_project.deinit();
             try std.testing.expectEqual(q.Status.malformed, bad_project.products[0].project.status);
             try std.testing.expectEqual(@as(usize, 0), bad_project.project_units.len);
-            var legacy = try relations.SemanticRelationIndex.initFile(a, &file, .{});
+            var legacy = try relations.SemanticRelationIndex.init(a, file.schema.?, &file.store, file.idLookup());
             defer legacy.deinit();
             try std.testing.expect(legacy.source_entity_indices == null);
             try std.testing.expectEqual(@as(usize, 5), legacy.edgesFor(file.rowById(wide).?).len());
@@ -163,12 +124,29 @@ test "sets that share their members stop at a work limit" {
         "#140=IFCPROPERTYSINGLEVALUE('P',$,$,$);");
     for (100..140) |id| try text.writer.print("#{d}=IFCCOMPLEXPROPERTY('G',$,'U',(#{d},#{d}));", .{ id, id + 1, id + 1 });
     try text.writer.writeAll("ENDSEC;END-ISO-10303-21;");
-    var file = try parser.parseBytes(a, text.written(), "shared.ifc");
-    defer file.deinit();
-    var context = try q.Context.initFile(a, &file);
+    const file = try NativeFile.openBytes(a, text.written());
+    defer file.close();
+    var context = try q.Context.initRecords(a, &file.store, file.idLookup());
     defer context.deinit();
     var batch = try context.query(a, &.{ 1, 2 }, .{});
     defer batch.deinit();
     try std.testing.expectEqual(q.Status.partial, batch.products[0].status);
     try std.testing.expectEqual(q.Status.complete, batch.products[1].status);
+}
+
+test "a set member of a type outside the schema is unsupported" {
+    const file = try NativeFile.openBytes(a, @import("../testing/step_fixture.zig").document("IFC4", &.{
+        "#1=IFCWALL('a',$,$,$,$,$,$,$,$);",
+        "#2=IFCPROPERTYSET('b',$,'Set',$,(#3));",
+        "#3=IFCEXTENSIONVALUE('c');",
+        "#4=IFCRELDEFINESBYPROPERTIES('d',$,$,$,(#1),#2);",
+    }));
+    defer file.close();
+    var context = try q.Context.initRecords(a, &file.store, file.idLookup());
+    defer context.deinit();
+    var batch = try context.query(a, &.{1}, .{});
+    defer batch.deinit();
+    const member = batch.products[0].assignments[0].definition.children[0].node;
+    try std.testing.expectEqual(q.Status.unsupported, member.status);
+    try std.testing.expectEqualStrings("", member.type_name);
 }

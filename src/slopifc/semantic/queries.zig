@@ -3,7 +3,6 @@ const std = @import("std");
 const relations = @import("relation_index.zig");
 const reader = @import("reader.zig");
 const Schema = @import("../schema/metadata.zig").Schema;
-const IfcFile = @import("../parser/ifc_file.zig").IfcFile;
 const RecordStore = @import("../parser/record_store.zig").RecordStore;
 pub const Value = @import("../parser/entity_instance.zig").ArgumentValue;
 pub const Error = @import("../parser/error.zig").Error;
@@ -66,7 +65,7 @@ pub const Batch = struct {
     }
 };
 
-/// Borrows an immutable file and (for compact files) its ID lookup until deinit.
+/// Borrows an immutable record index and its ID lookup until deinit.
 /// init allocates nothing. prepareIndex or the first nonempty query builds the
 /// reusable index; once it exists, queries only read the context and may overlap.
 /// A batch is independently owned and may outlive this context and its file.
@@ -75,12 +74,11 @@ pub const Context = struct {
     source: reader.Source,
     schema: Schema,
     index: ?relations.SemanticRelationIndex = null,
+    /// Names the relationship that a failed index build stopped at.
+    diagnostic: relations.BuildDiagnostic = .{},
 
     const index_options: relations.BuildOptions = .{ .provenance = true, .validate_references = true };
 
-    pub fn initFile(allocator: std.mem.Allocator, file: *const IfcFile) Error!Context {
-        return .{ .allocator = allocator, .source = .{ .file = file }, .schema = Schema.forName(file.header.schemaName() orelse "") orelse return error.UnsupportedSchema };
-    }
     pub inline fn initRecords(allocator: std.mem.Allocator, store: *const RecordStore, lookup: relations.IdLookup) Error!Context {
         const schema = Schema.forName(store.schema()) orelse return error.UnsupportedSchema;
         if (store.typeIdCapacity() != schema.entityCount() and store.schemaTypeCapacity() != schema.entityCount())
@@ -141,9 +139,9 @@ pub const Context = struct {
     pub fn prepareIndex(self: *Context, token: ?RecordStore.Cancellation) (Error || error{Cancelled})!*const relations.SemanticRelationIndex {
         if (self.index == null) {
             var index = if (token) |t|
-                try relations.SemanticRelationIndex.initSourceCancellable(self.allocator, self.schema, self.source, index_options, t)
+                try relations.SemanticRelationIndex.initSourceCancellable(self.allocator, self.schema, self.source, index_options, &self.diagnostic, t)
             else
-                try relations.SemanticRelationIndex.initSource(self.allocator, self.schema, self.source, index_options, null);
+                try relations.SemanticRelationIndex.initSource(self.allocator, self.schema, self.source, index_options, &self.diagnostic);
             errdefer index.deinit();
             if (token) |t| try t.check();
             self.index = index;
@@ -166,11 +164,11 @@ const Extraction = struct {
 
     fn isA(self: *const Extraction, row: u32, name: []const u8) bool {
         const wanted = self.context.schema.entityIndex(name) orelse return false;
-        const actual = self.context.source.typeId(self.context.schema, row) orelse return false;
+        const actual = self.context.source.typeId(row) orelse return false;
         return self.context.schema.isA(actual, wanted);
     }
     fn attribute(self: *const Extraction, row: u32, name: []const u8) ?reader.Value {
-        const actual = self.context.source.typeId(self.context.schema, row) orelse return null;
+        const actual = self.context.source.typeId(row) orelse return null;
         const index = self.context.schema.attrIndex(actual, name) orelse return null;
         return self.context.source.attribute(row, index);
     }
@@ -289,10 +287,12 @@ const Extraction = struct {
             out.status = .missing;
             return out;
         };
-        const type_id = self.context.source.typeId(self.context.schema, row) orelse {
+        // Types outside the schema are numbered after it.
+        const type_id = self.context.source.typeId(row) orelse self.context.schema.entityCount();
+        if (type_id >= self.context.schema.entityCount()) {
             out.status = .unsupported;
             return out;
-        };
+        }
         out.type_name = try self.allocator.dupe(u8, self.context.schema.entityName(type_id));
         if (!self.accepted(row, category)) {
             out.status = .wrong_type;

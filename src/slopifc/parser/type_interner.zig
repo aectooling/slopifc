@@ -5,7 +5,7 @@ const Error = @import("error.zig").Error;
 
 pub const TypeInterner = struct {
     /// First observed type-name spellings, indexed by stable id. Arena-owned.
-    names: std.ArrayListUnmanaged([:0]const u8) = .empty,
+    names: std.ArrayListUnmanaged([]const u8) = .empty,
     arena: std.heap.ArenaAllocator,
     ids: std.HashMapUnmanaged([]const u8, u16, NameContext, 80) = .empty,
     /// Direct-mapped cache of recent exact spellings in front of the
@@ -76,7 +76,7 @@ pub const TypeInterner = struct {
         // must not leave a name without an id, or consume a stable id.
         try self.ids.ensureUnusedCapacity(backing, 1);
         try self.names.ensureUnusedCapacity(backing, 1);
-        const owned = try self.arena.allocator().dupeSentinel(u8, raw, 0);
+        const owned = try self.arena.allocator().dupe(u8, raw);
         const id: u16 = @intCast(self.names.items.len);
         self.names.appendAssumeCapacity(owned);
         self.ids.putAssumeCapacityNoClobber(owned, id);
@@ -85,7 +85,7 @@ pub const TypeInterner = struct {
     }
 
     /// Resolve id to canonical string.
-    pub fn name(self: *const TypeInterner, id: u16) [:0]const u8 {
+    pub fn name(self: *const TypeInterner, id: u16) []const u8 {
         return self.names.items[id];
     }
 

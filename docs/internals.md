@@ -149,7 +149,8 @@ There are two active storage paths. Neither is a deprecated implementation.
 
 | Consumer | Storage | When values are decoded |
 | --- | --- | --- |
-| CLI, Python and public native/.NET parser | `IfcFile` | Eagerly at open; four common mesh types use typed columns. |
+| CLI and serializers | `IfcFile` | Eagerly at open; four common mesh types use typed columns. |
+| C, .NET and Python | `NativeFile` over `RecordStore` | As for WASM. Geometry, clash and analytic queries share one compact `IfcFile` projection, built on first use. |
 | WASM model/session | `RecordStore` (`LazyFile` alias) | Record boundaries and string/binary payloads are checked at open; attribute values are decoded on demand. Geometry preparation projects the semantic rows it needs into a temporary `IfcFile`. |
 
 The strict parser and supported STEP profile are documented in
@@ -175,6 +176,26 @@ Disk reads transfer their buffer to the parser. A UTF-8 BOM produces a suffix
 view while the original allocation remains available for cleanup. In-memory
 `parseBytes` copies input so the caller can release its buffer independently.
 Dense IDs use direct `u32` row tables; sparse IDs use hash indexes.
+
+### Native file handles
+
+[`NativeFile`](../src/slopifc/native_file.zig) is the handle behind the C, .NET and
+Python bindings. It owns the source and its `RecordStore`, and does not change
+after opening except for two parts that are built on first use: the GlobalId map
+and the compact projection for geometry, clash and analytic queries. The first
+caller builds each under the handle's lock and publishes it with an atomic
+pointer, so later readers take no lock. A build that fails leaves nothing behind.
+
+Text without escapes is a slice of the source. Escaped strings and binaries are
+decoded once into a table under a short lock of their own, and stay valid until
+the file closes. A read finds its element by walking the list from its start. When
+that takes more than 256 bytes, the walk goes on to the end once and keeps the
+start of about one element in every 64 bytes, for as long as the file is open. So
+long lists cost the same in every order, and short ones need no memory.
+
+Points, faces and face sets stay in the source, and their cursors report a value
+that they cannot read as absent. Both the native and the WASM projection therefore
+check the syntax of these records while they load, and refuse a damaged one.
 
 ### Indexed storage and browser sessions
 

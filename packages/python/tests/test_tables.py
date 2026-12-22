@@ -2,6 +2,7 @@
 
 import copy
 import ctypes
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -9,6 +10,9 @@ import pytest
 
 import slopifc
 from slopifc import TypedValue, tables
+
+# MODEL has one reference to a record that does not exist.
+pytestmark = pytest.mark.filterwarnings("ignore:left out 1 ")
 
 ROOT = Path(__file__).resolve().parents[3]
 HEADER = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n"
@@ -83,6 +87,19 @@ def test_psets_have_every_kind_and_the_products_values_win(model):
     # Values of the type come first, as in IfcOpenShell.
     assert list(result[1]["Shared"])[:2] == ["Name", "Range"]
     assert list(result[1]) == ["Shared", "Quantities"]
+
+
+def test_items_left_out_are_counted_in_a_warning():
+    with slopifc.open_bytes(MODEL) as model:
+        with pytest.warns(UserWarning, match="left out 1 malformed, dangling or wrongly typed item$") as caught:
+            model.psets("IfcDoor")
+        assert caught[0].filename == __file__
+    with slopifc.open_bytes(MODEL.replace(b"(1.,2.)", b"(1.,2.0.0)")) as model:
+        with pytest.warns(UserWarning, match="left out 1 "):
+            assert model.table([60, 1], ["Coordinates", "Tag"])["Coordinates"] == [None, None]
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            model.table([1], ["Name"])
 
 
 def test_psets_selection(model):

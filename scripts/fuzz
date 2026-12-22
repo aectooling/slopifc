@@ -58,6 +58,11 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def malformed(model):
+    """Whether a value cannot be read. Opening a file does not check them all."""
+    return model.validate(max_diagnostics=1)["phase"] == "parse"
+
+
 def saved_bytes(model):
     saved = model.save_buffered()
     saved.receipt.release()
@@ -95,7 +100,8 @@ def check_files(data, case, steps, say, count):
             ids = [entity.id for entity in model]
             require(len(ids) == len(model), f"{len(ids)} entities, but len() says {len(model)}")
             for i in r.sample(ids, min(len(ids), 500)):
-                model.by_id(i).get_info()
+                info = allowed([RuntimeError], model.by_id(i).get_info)
+                require(info or malformed(model), f"#{i} cannot be read, and validate() does not say so")
             products = [product.id for product in allowed([ValueError], model.by_type, "IfcProduct") or []]
             some = r.sample(products, min(len(products), 4)) + ids[:1]
             automatic = None if inspect.signature(model.prepare_geometry).parameters["workers"].default is None else 4
@@ -310,10 +316,14 @@ def check_edit(data, case, steps, say, count, kinds=None):
     """Random edits, each followed by the comparisons in Session. Returns the steps made."""
     say("open")
     readable = allowed([OSError], slopifc.open_bytes, data)
-    model = readable and allowed([slopifc.IfcEditError], slopifc.open_for_edit_bytes, data)
+    if readable is None:
+        return []
+    with readable:
+        if malformed(readable):
+            return []
+    model = allowed([slopifc.IfcEditError], slopifc.open_for_edit_bytes, data)
     if model is None:
         return []
-    readable.close()
     count["opened"] += 1
     with model:
         session = Session(model, data, case, say, count, kinds)

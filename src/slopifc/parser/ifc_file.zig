@@ -5,6 +5,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const Error = @import("error.zig").Error;
+pub const ParseError = Error;
 const Tokenizer_ = @import("step_tokenizer.zig");
 const Tokenizer = Tokenizer_.Tokenizer;
 const entity = @import("entity_instance.zig");
@@ -40,33 +41,6 @@ pub const TypedKind = enum(u8) {
 pub const CartesianPoint = struct {
     c: [3]f64,
     n: u8,
-};
-
-/// Read-only value-query view. `source` is borrowed from the file (or its
-/// RecordStore) and is present only when a source scan may be needed.
-pub const CartesianPointQuery = struct {
-    point: CartesianPoint,
-    source: ?[]const u8,
-
-    /// Coordinates retain their STEP numeric kind, without allocating or
-    /// mutating the file. All-real compact points use the f64 column directly.
-    pub fn coordinate(self: CartesianPointQuery, index: usize) ?ArgumentValue {
-        if (index >= self.point.n) return null;
-        const source = self.source orelse return .{ .real = self.point.c[index] };
-        var tk = Tokenizer.init(source);
-        if ((tk.next() catch return null) != .l_paren) return null;
-        if ((tk.next() catch return null) != .l_paren) return null;
-        for (0..index) |_| {
-            const token = tk.next() catch return null;
-            if (token != .integer and token != .real) return null;
-            if ((tk.next() catch return null) != .comma) return null;
-        }
-        return switch (tk.next() catch return null) {
-            .integer => |raw| .{ .integer = Tokenizer_.parseI64Decimal(raw) orelse return null },
-            .real => .{ .real = self.point.c[index] },
-            else => null,
-        };
-    }
 };
 
 /// IFCFACEOUTERBOUND: loop ref plus verbatim orientation enum (view into source).
@@ -313,29 +287,20 @@ pub const IfcFile = struct {
             const point = cursor.cartesianPointValue() orelse return null;
             return .{ .c = point.coordinates, .n = point.dimension };
         }
-        const slot = self.typedSlot(id, .point) orelse return null;
+        const slot = self.typedSlot(id, .point) orelse return self.longPointAt(id);
         return self.cartesian_points.items[slot.idx];
     }
 
-    /// Borrow a point for allocation-free tagged value queries. Geometry keeps
-    /// using cartesianPointAt and its unchanged f64-only representation.
-    pub fn cartesianPointQueryAt(self: *const IfcFile, id: u64) ?CartesianPointQuery {
-        if (self.cursorById(id)) |cursor| {
-            const point = cursor.cartesianPointValue() orelse return null;
-            const record = cursor.record();
-            const args_open = findArgsOpen(record) orelse return null;
-            return .{
-                .point = .{ .c = point.coordinates, .n = point.dimension },
-                .source = record[args_open..],
-            };
-        }
-        const row = self.typedSlotRow(id) orelse return null;
-        const slot = self.typed_slots.items[row];
-        if (slot.kind != .point) return null;
-        return .{
-            .point = self.cartesian_points.items[slot.idx],
-            .source = if (slot.point_has_integer) self.sources.items[row] else null,
-        };
+    /// A point with more than three coordinates has no column of its own. Like
+    /// the cursors, this reads its first three.
+    fn longPointAt(self: *const IfcFile, id: u64) ?CartesianPoint {
+        const instance = self.byId(id) orelse return null;
+        if (!instance.isType("IFCCARTESIANPOINT")) return null;
+        const values = instance.listAt(0) orelse return null;
+        if (values.len <= 3) return null;
+        var point: CartesianPoint = .{ .c = undefined, .n = 3 };
+        for (&point.c, values[0..3]) |*coordinate, argument| coordinate.* = argument.value.asReal() orelse return null;
+        return point;
     }
 
     /// IFCPOLYLOOP point refs, or null if `id` isn't a polyloop.
@@ -391,23 +356,6 @@ pub const IfcFile = struct {
         const row: usize = @intCast(self.rowById(id) orelse return null);
         if (row >= self.typed_slots.items.len) return null;
         return row;
-    }
-
-    /// Positional arg count for typed instances (for C-ABI export without materializing).
-    pub fn typedArgCount(self: *const IfcFile, id: u64) ?usize {
-        if (self.cursorById(id)) |cursor| {
-            return switch (typedKindOf(cursor.typeName())) {
-                .none => null,
-                .point, .polyloop, .face => 1,
-                .face_outer_bound => 2,
-            };
-        }
-        const row = self.typedSlotRow(id) orelse return null;
-        return switch (self.typed_slots.items[row].kind) {
-            .none => null,
-            .point, .polyloop, .face => 1,
-            .face_outer_bound => 2,
-        };
     }
 
     /// The arguments of a typed row in the generic shape, or null for any other
@@ -714,12 +662,16 @@ pub const IfcFile = struct {
         @memset(projected_types, .{});
 
         var semantic_count: usize = 0;
+        var complex_type: ?u16 = null;
         for (0..store.uniqueTypeCount()) |type_index| {
             const type_id = store.presentTypeIdAt(type_index) orelse return Error.MalformedToken;
             if (type_id >= projected_types.len) return Error.MalformedToken;
             const type_name = store.typeNameAt(type_index) orelse return Error.MalformedToken;
-            const source_backed = isSourceBackedTopology(type_name);
+            // A complex instance has no type name and no argument list to
+            // project. Its row resolves, and no reader asks for its values.
+            const source_backed = type_name.len == 0 or isSourceBackedTopology(type_name);
             projected_types[type_id].source_backed = source_backed;
+            if (type_name.len == 0) complex_type = type_id;
             if (!source_backed) {
                 semantic_count = std.math.add(
                     usize,
@@ -764,6 +716,7 @@ pub const IfcFile = struct {
             file: *IfcFile,
             store: *const RecordStore,
             projected_types: []TypeProjection,
+            complex_type: ?u16,
             dense_ids: bool,
             dense_semantic_ids: bool,
             type_rows: *TypeRowCache,
@@ -790,7 +743,11 @@ pub const IfcFile = struct {
                             try s.file.record_rows_sparse.put(s.file.allocator, id, @intCast(row));
                         }
                     }
-                    if (source_backed) continue;
+                    const record = s.store.recordAt(row) orelse return Error.MalformedToken;
+                    if (source_backed) {
+                        if (record_type_id != s.complex_type) try checkRecord(s.file.allocator, record);
+                        continue;
+                    }
 
                     // Translate each record-store type once, on its first semantic row,
                     // preserving first-seen IDs without hashing every record's name.
@@ -800,7 +757,6 @@ pub const IfcFile = struct {
                         projection.geometry_id = interned;
                         break :blk interned;
                     };
-                    const record = s.store.recordAt(row) orelse return Error.MalformedToken;
                     const args_open = findArgsOpen(record) orelse return Error.MalformedToken;
 
                     const args_start = s.file.args_data.items.len;
@@ -813,6 +769,7 @@ pub const IfcFile = struct {
                         &s.file.args_data,
                         &s.file.nested_args_data,
                     );
+                    if (try tk.next() != .semicolon) return Error.MalformedToken;
 
                     try s.file.ids.append(s.file.allocator, id);
                     try s.file.type_ids.append(s.file.allocator, type_id);
@@ -831,6 +788,7 @@ pub const IfcFile = struct {
             .file = self,
             .store = store,
             .projected_types = projected_types,
+            .complex_type = complex_type,
             .dense_ids = dense_ids,
             .dense_semantic_ids = dense_semantic_ids,
             .type_rows = &type_rows,
@@ -909,6 +867,7 @@ pub const IfcFile = struct {
             if (row.type_id >= interned.len) continue;
             if (row.source_backed) {
                 if (row.base_row) |base_row| {
+                    try checkRecord(self.allocator, store.recordAt(base_row) orelse return Error.MalformedToken);
                     if (dense_ids) {
                         self.record_rows[@intCast(row.id)] = base_row;
                     } else if (bounds.dense_rows) {
@@ -1664,6 +1623,95 @@ fn isSourceBackedTopology(type_slice: []const u8) bool {
     };
 }
 
+/// Fails when `record`, one that stays in the source, holds a value that cannot
+/// be read. Its cursors only find such a value missing, which would draw a point
+/// at the origin or leave a face out, so projections check each record once.
+pub fn checkRecord(allocator: std.mem.Allocator, record: []const u8) Error!void {
+    const args_open = IfcFile.findArgsOpen(record) orelse return Error.MalformedToken;
+    if (isPlainArguments(record[args_open..])) return;
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    var args: std.ArrayListUnmanaged(Argument) = .empty;
+    var nested: std.ArrayListUnmanaged(Argument) = .empty;
+    var tk = Tokenizer.init(record[args_open..]);
+    _ = try entity.parseArgsInto(&tk, arena.allocator(), &args, &nested);
+    if (try tk.next() != .semicolon) return Error.MalformedToken;
+}
+
+/// True for the numbers, references and enumerations that nearly all topology
+/// consists of, in their usual spelling. False says nothing: the parser decides.
+fn isPlainArguments(text: []const u8) bool {
+    var i: usize = 1;
+    var depth: usize = 1;
+    while (i < text.len) {
+        switch (text[i]) {
+            ' ', '\n', '\r' => {
+                i += 1;
+                continue;
+            },
+            '(' => {
+                depth += 1;
+                if (depth > 8) return false;
+                i += 1;
+                continue;
+            },
+            '#' => {
+                const start = i + 1;
+                i = digitsEnd(text, start);
+                if (i == start or i - start > 18) return false;
+            },
+            '-', '0'...'9' => {
+                const start = i + @intFromBool(text[i] == '-');
+                i = digitsEnd(text, start);
+                if (i == start or i - start > 18) return false;
+                if (i < text.len and text[i] == '.') {
+                    const fraction = i + 1;
+                    i = digitsEnd(text, fraction);
+                    if (i - fraction > 30) return false;
+                    if (i < text.len and text[i] == 'E') {
+                        i += 1;
+                        if (i < text.len and (text[i] == '-' or text[i] == '+')) i += 1;
+                        const exponent = i;
+                        i = digitsEnd(text, exponent);
+                        if (i == exponent or i - exponent > 2) return false;
+                    }
+                }
+            },
+            '.' => {
+                const start = i + 1;
+                i = start;
+                while (i < text.len and text[i] >= 'A' and text[i] <= 'Z') i += 1;
+                if (i == start or i >= text.len or text[i] != '.') return false;
+                i += 1;
+            },
+            '$' => i += 1,
+            else => return false,
+        }
+        while (true) : (i += 1) {
+            if (i >= text.len) return false;
+            switch (text[i]) {
+                ' ', '\n', '\r' => {},
+                ')' => {
+                    depth -= 1;
+                    if (depth == 0) return i + 1 < text.len and text[i + 1] == ';';
+                },
+                ',' => {
+                    i += 1;
+                    break;
+                },
+                else => return false,
+            }
+        }
+    }
+    return false;
+}
+
+fn digitsEnd(text: []const u8, start: usize) usize {
+    var i = start;
+    while (i < text.len and text[i] -% '0' <= 9) i += 1;
+    return i;
+}
+
 /// Successful typed decode: column kind, index, and verbatim source slice.
 const TypedDecoded = struct {
     kind: TypedKind,
@@ -1835,4 +1883,49 @@ test "record prescan matches a byte-at-a-time model on random input" {
         const data = buffer[0..len];
         try std.testing.expectEqual(referenceRecordCount(data), countRecordsAndTypes(data).total);
     }
+}
+
+test "a point with more than three coordinates is its first three, parsed or in the source" {
+    const bytes = "ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;#1=IFCCARTESIANPOINT((1.,2,3.,4.));#2=IFCCARTESIANPOINT(( 1. , 2. , 3. , 4 , 5. ));#3=IFCDIRECTION((1.,2.,3.,4.));ENDSEC;END-ISO-10303-21;";
+    var eager: IfcFile = .init(std.testing.allocator, "");
+    defer eager.deinit();
+    try eager.loadFromBytes(bytes);
+    var store = try RecordStore.initOwned(std.testing.allocator, try std.testing.allocator.dupe(u8, bytes));
+    defer store.deinit();
+    var compact: IfcFile = .init(std.testing.allocator, "");
+    defer compact.deinit();
+    try compact.loadFromRecordStore(&store);
+    for ([_]*const IfcFile{ &eager, &compact }) |file| {
+        for ([_]u64{ 1, 2 }) |id| try std.testing.expectEqual(CartesianPoint{ .c = .{ 1, 2, 3 }, .n = 3 }, file.cartesianPointAt(id).?);
+        try std.testing.expectEqual(null, file.cartesianPointAt(3));
+    }
+}
+
+test "the quick check accepts nothing that the parser refuses" {
+    const pieces = [_][]const u8{ "(", ")", ",", "1", "-", "+", ".", "2.5", "E", "e", "#", "7", "$", "*", ".T.", ".x.", " ", "\n", ";", "'a'", "/**/", "1.E400", "123456789012345678", "0" };
+    var random: std.Random.DefaultPrng = .init(7);
+    var accepted: usize = 0;
+    for (0..200_000) |_| {
+        var buffer: [256]u8 = undefined;
+        var record: std.Io.Writer = .fixed(&buffer);
+        // Mostly plausible lists, so that many are accepted.
+        try record.writeAll("(");
+        for (0..random.random().uintLessThan(usize, 5) + 1) |i| {
+            if (i != 0 and random.random().uintLessThan(u8, 12) != 0) try record.writeAll(",");
+            for (0..random.random().uintLessThan(usize, 3) + 1) |_| try record.writeAll(pieces[random.random().uintLessThan(usize, pieces.len)]);
+        }
+        try record.writeAll(");");
+        const text = record.buffered();
+        if (!isPlainArguments(text)) continue;
+        accepted += 1;
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        var args: std.ArrayListUnmanaged(Argument) = .empty;
+        var nested: std.ArrayListUnmanaged(Argument) = .empty;
+        var tk = Tokenizer.init(text);
+        errdefer std.debug.print("accepted: {s}\n", .{text});
+        _ = try entity.parseArgsInto(&tk, arena.allocator(), &args, &nested);
+        try std.testing.expectEqual(.semicolon, std.meta.activeTag(try tk.next()));
+    }
+    try std.testing.expect(accepted > 1000);
 }

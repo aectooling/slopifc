@@ -12,6 +12,7 @@ const lazy = @import("parser/lazy_value.zig");
 const Argument = @import("parser/entity_instance.zig").Argument;
 const AttrIterator = @import("parser/record_store.zig").AttrIterator;
 const c = @import("c_abi.zig");
+const ArgumentValue = @import("parser/entity_instance.zig").ArgumentValue;
 
 pub const Query = union(enum) {
     entities: struct { cursor: session.Cursor, limit: u32 },
@@ -79,7 +80,7 @@ pub fn describeValue(owner: *session.Owner, id: u64, path: []align(1) const u32,
     defer scratch.deinit();
     if (value.kind() == .list or value.kind() == .typed) {
         var children = try value.children();
-        c.describeValue(if (value.typeName()) |name| .{ .typed_wrapper = .{ .name = name, .inner = &.{} } } else .{ .list = &.{} }, out);
+        c.describeValue(@as(ArgumentValue, if (value.typeName()) |name| .{ .typed_wrapper = .{ .name = name, .inner = &.{} } } else .{ .list = &.{} }), out);
         while (try children.next()) |_| out.child_count += 1;
     } else c.describeValue(try value.copy(scratch.allocator(), 0), out);
     if (out.text_len == 0 and out.binary_len == 0) {

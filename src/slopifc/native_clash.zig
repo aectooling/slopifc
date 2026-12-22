@@ -6,7 +6,8 @@ const c = @import("c_abi.zig");
 const geometry = @import("native_geometry.zig");
 const engine = @import("clash/clash.zig");
 const Counter = @import("edit/compare/counter.zig").Counter;
-const File = @import("parser/parser.zig").IfcFile;
+const File = @import("native_file.zig").NativeFile;
+const IfcFile = @import("parser/parser.zig").IfcFile;
 const Instance = @import("parser/entity_instance.zig").EntityInstance;
 const Argument = @import("parser/entity_instance.zig").Argument;
 const Text = @import("native_abi.zig").Text;
@@ -165,8 +166,8 @@ fn refs(inst: Instance, index: usize) []const Argument {
     };
 }
 
-/// The relationship pass of `wasm/clash_exports.zig` over an eager file.
-fn metadata(f: *File, al: std.mem.Allocator, products: []t.Product, x: *engine.exclusions.Index, control: *t.Control) !void {
+/// The relationship pass of `wasm/clash_exports.zig` over the parsed entities.
+fn metadata(f: *const IfcFile, al: std.mem.Allocator, products: []t.Product, x: *engine.exclusions.Index, control: *t.Control) !void {
     const IdMap = std.AutoHashMapUnmanaged(u64, u64);
     var hosts: IdMap = .{};
     var parents: IdMap = .{};
@@ -242,7 +243,7 @@ fn metadata(f: *File, al: std.mem.Allocator, products: []t.Product, x: *engine.e
     }
 }
 
-fn detect(file: ?*File, r: *const geometry.Result, o: Options, token: ?*const Cancellation) ![:0]u8 {
+fn detect(file: ?*File, r: *const geometry.Result, o: Options, token: ?*const Cancellation) anyerror![:0]u8 {
     if (o.abi_version != 1 or o.descriptor_size != @sizeOf(Options)) return error.InvalidArgument;
     if (o.flags & 3 == 0 or o.flags & ~@as(u32, 51) != 0 or o.exclusion_flags & ~@as(u32, 31) != 0 or o.set_flags > 3) return error.InvalidArgument;
     if (!std.math.isFinite(o.clearance_m) or !std.math.isFinite(o.hard_tolerance_m) or o.clearance_m < 0 or o.hard_tolerance_m < 0) return error.InvalidArgument;
@@ -268,7 +269,7 @@ fn detect(file: ?*File, r: *const geometry.Result, o: Options, token: ?*const Ca
     var products: std.ArrayList(t.Product) = .empty;
     var excluded = engine.exclusions.Index{};
     load(&r.render, o, al, &meshes, &products, &control) catch |err| return if (err == error.OutOfMemory and counter.refused) error.MemoryLimit else err;
-    if (file) |f| metadata(f, al, products.items, &excluded, &control) catch |err| return if (err == error.OutOfMemory and counter.refused) error.MemoryLimit else err;
+    if (file) |f| metadata(try c.geometryOf(f), al, products.items, &excluded, &control) catch |err| return if (err == error.OutOfMemory and counter.refused) error.MemoryLimit else err;
     if (o.exclusion_flags & 16 != 0) {
         var write: usize = 0;
         for (products.items) |p| if (p.physical) {
@@ -299,7 +300,7 @@ pub export fn slopifc_native_clash_detect(file: ?*File, prepared: ?*const geomet
     o.* = null;
     const r = prepared orelse return fail(1, "null geometry");
     const opts = if (options) |value| value.* else Options{};
-    const json = detect(file, r, opts, token) catch |err| return fail(switch (err) {
+    const json = detect(file, r, opts, token) catch |err| return if (err == error.UnreadableRecord) 3 else fail(switch (err) {
         error.InvalidArgument, error.InvalidGeometry => 1,
         error.OutOfMemory => 5,
         error.Cancelled => 7,

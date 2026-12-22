@@ -4,7 +4,8 @@ const c = @import("c_abi.zig");
 const geometry = @import("native_geometry.zig");
 const reports = @import("geometry_report.zig");
 const quality_abi = @import("curve_quality_abi.zig");
-const File = @import("parser/ifc_file.zig").IfcFile;
+const File = @import("native_file.zig").NativeFile;
+const IfcFile = @import("parser/ifc_file.zig").IfcFile;
 const allocator = std.heap.c_allocator;
 const Mode = reports.diagnostics.Mode;
 
@@ -65,10 +66,11 @@ pub fn decode(options: ?*const Options) error{InvalidOptions}!Decoded {
 }
 
 pub fn fail(err: anyerror) u32 {
-    c.setLastError("geometry preparation failed: {s}", .{@errorName(err)});
+    if (err != error.UnreadableRecord) c.setLastError("geometry preparation failed: {s}", .{@errorName(err)});
     return switch (err) {
         error.InvalidOptions => 1,
-        error.UnsupportedSchema, error.Parse => 3,
+        // The first call that needs geometry checks every value of the file.
+        error.UnsupportedSchema, error.Parse, error.UnreadableRecord => 3,
         error.OutOfMemory => 5,
         error.Cancelled => 7,
         error.IncompleteGeometry => 9,
@@ -109,7 +111,7 @@ fn prepare(file: ?*File, options: ?*const Options, cancellation: ?*const std.ato
         return err;
     };
     errdefer allocator.destroy(result);
-    result.* = try geometry.prepare(allocator, source, request.flags, .{
+    result.* = try geometry.prepare(allocator, try parsed(source, report), request.flags, .{
         .express_ids = request.express_ids,
         .report = report,
         .quality = request.quality,
@@ -117,6 +119,15 @@ fn prepare(file: ?*File, options: ?*const Options, cancellation: ?*const std.ato
         .execution = request.execution,
     });
     output.* = result;
+}
+
+/// The entities that geometry reads. Open did not look at values, so this is
+/// where a malformed one stops the file from being drawn.
+fn parsed(file: *File, report: ?*reports.diagnostics.Report) !*IfcFile {
+    return c.geometryOf(file) catch |err| {
+        if (report) |r| r.fatal(if (err == error.OutOfMemory) .out_of_memory else .invalid_geometry);
+        return err;
+    };
 }
 
 /// Borrowed until geometry_close, regardless of the source file's lifetime.

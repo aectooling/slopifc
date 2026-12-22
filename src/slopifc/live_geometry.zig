@@ -820,7 +820,7 @@ pub const Windows = struct {
     /// Native hook accounting after a render; a coverage gap is an error.
     fn finishHook(self: *Windows) !void {
         if (!self.topology_ready) return;
-        if (self.topology.allocation_failed) return error.OutOfMemory;
+        if (self.topology.failure) |err| return err;
         self.stats.patched_rows = self.topology.patchedRows();
         self.stats.out_of_profile = self.topology.out_of_profile;
         self.stats.first_out_of_profile = self.topology.first_out_of_profile;
