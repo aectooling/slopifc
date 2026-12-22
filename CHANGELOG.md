@@ -64,6 +64,7 @@
 - **Breaking, Python:** `workers` defaults to `None` (automatic) instead of 1.
 - **Breaking, .NET:** geometry failures always throw `IfcGeometryException`, a subclass of `IfcException`.
 - Property and analytic queries finish on files whose nested sets share members. They used to run for hours or fill memory. A product that needs more than 131,072 property nodes or analytic items is `partial`, and what was left out has the status `depth_limit`.
+- One element far from the rest no longer empties the model. When the middle of the model is too far from its products for `float32` placement, the origin moves to where most of them are, and only the strays are reported.
 - Extra arguments of an IFC2X3 record are named by position, such as `_8`, and not after an IFC4 attribute.
 - Python: an editable model names attributes that have no schema name `_0`, as a read-only model does, and not `0`.
 - .NET: any number of threads may read one `IfcModel` at once. Reads no longer wait for geometry, validation or each other, and `Dispose` and finalizers wait for nobody.

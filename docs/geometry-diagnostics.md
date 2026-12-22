@@ -307,8 +307,7 @@ B-Rep, so a model can change representation when it gains such a product.
 Automatic GLB frame selection preflights both frames before retrying placement.
 The historical alternate can be retained only if it loses no occurrence that
 can render in the preferred frame. A product unusable in both frames cannot
-trigger a retry. Exclusions never recompute the selected frame. Explicit native
-and viewer frames do not retry. Partial/sliver counts can legitimately differ
+trigger a retry. Explicit native and viewer frames do not retry this way. Partial/sliver counts can legitimately differ
 between explicit frames, selected builds and whole-model builds.
 
 The shared origin is the midpoint of uploaded **primary** geometry bounds:
@@ -317,12 +316,28 @@ features) still cut hosts, remain in semantic metadata, and retain their request
 render geometry for the viewer's optional room-mode overlays and other consumers.
 They cannot displace a mixed-scope primary frame. A void-only request uses its
 own geometry bounds. Published model bounds still enclose every retained scope.
-No heuristic trims a genuinely drawn building/room outlier: the midpoint minimizes
-the maximum coordinate magnitude of the primary axis bounds. Void overlays are
+The midpoint minimizes the maximum coordinate magnitude of the primary axis
+bounds, and it stays the origin whenever it rejects no product. Void overlays are
 independently proved in that same frame and can still fail as a last resort.
 `model_origin` and `world_from_model` continue to expose the exact f64 restoration
 translation. Three/viewer roots restore it before Z-up conversion; BCF cameras,
 anchors and georeferencing use restored world metres, not a hardcoded origin.
+
+Binary32 placement starts to lose the 1 mm budget some 10 km from the origin, so
+one stray product would otherwise cost every other product its place. When the
+midpoint rejects products, preparation also tries the middle of the products in
+the fullest cube of 64, 32 and 16 km, and keeps the origin that rejects the
+fewest. The midpoint wins a tie, then the wider cube, then the lower
+coordinates; product order and threads have no part in it. Only primary products
+count, unless the request has none, so distant openings cannot move the origin
+away from the building. Products that are still too far away are reported as
+`render_precision`. Strict mode and a scene that keeps the origin of an earlier
+revision never move it. One limit remains: positions are measured from the first
+product in the file, so if that one is some 1e13 m away the rest is still lost.
+
+Every batch chooses its own origin by the same rule from its own products. A
+stray product can only affect the batch it is in, so smaller batches can keep
+products that a whole-model preparation reports.
 
 Faceted items, advanced breps and swept areas whose own coordinates lie so far
 from their origin that binary32 storage would exceed half the 1 mm budget are

@@ -17,6 +17,7 @@ test {
         @import("geometry_abi.zig"),
         @import("geometry_batches.zig"),
         @import("geometry_parallel_test.zig"),
+        @import("geometry_limits_test.zig"),
         @import("conversion.zig"),
         @import("test_edit.zig"),
         @import("limited_allocator.zig"),

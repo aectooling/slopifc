@@ -746,6 +746,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
         const ProductBounds = struct {
             entity_index: u32,
             bounds: [6]f64,
+            primary: bool,
         };
 
         const empty_bounds = [6]f64{
@@ -784,6 +785,57 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             scratch.last_failure_was_limit = false;
             mesh.last_failure_was_limit = false;
             if (backing) |flag| flag.* = false;
+        }
+
+        /// Middle of the `primary` products in the fullest cube of this width, or
+        /// null if it holds them all. Cubes overlap by half, and an equal count
+        /// goes to the lowest, so the order of products does not matter.
+        fn densestCentre(allocator: std.mem.Allocator, products: []const ProductBounds, primary: bool, bounds: [6]f64, width: f64) error{OutOfMemory}!?[3]f64 {
+            const Cube = [3]i64;
+            const of = struct {
+                fn cell(product: [6]f64, low: [6]f64, size: f64) Cube {
+                    var at: Cube = undefined;
+                    for (&at, 0..) |*value, axis| {
+                        const middle = product[axis] * 0.5 + product[axis + 3] * 0.5 - low[axis];
+                        value.* = @intFromFloat(@min(middle / size, 0x1p60));
+                    }
+                    return at;
+                }
+            };
+            var counts: std.AutoHashMapUnmanaged(Cube, usize) = .empty;
+            defer counts.deinit(allocator);
+            var fullest: Cube = undefined;
+            var most: usize = 0;
+            var total: usize = 0;
+            for (products) |product| {
+                if (product.primary != primary) continue;
+                total += 1;
+                const last = of.cell(product.bounds, bounds, width / 2);
+                for (0..8) |corner| {
+                    var cube = last;
+                    for (&cube, 0..) |*value, axis| value.* -= @intCast(corner >> @intCast(axis) & 1);
+                    const entry = try counts.getOrPutValue(allocator, cube, 0);
+                    entry.value_ptr.* += 1;
+                    if (entry.value_ptr.* < most or (entry.value_ptr.* == most and std.mem.order(i64, &cube, &fullest) != .lt)) continue;
+                    most = entry.value_ptr.*;
+                    fullest = cube;
+                }
+            }
+            if (most == total) return null;
+            var middle = empty_bounds;
+            for (products) |product| {
+                if (product.primary != primary) continue;
+                const at = of.cell(product.bounds, bounds, width / 2);
+                for (at, fullest) |value, first| {
+                    if (value != first and value != first + 1) break;
+                } else {
+                    updateBounds(&middle, product.bounds[0..3].*);
+                    updateBounds(&middle, product.bounds[3..6].*);
+                }
+            }
+            var centre: [3]f64 = undefined;
+            for (&centre, 0..) |*value, axis| value.* = middle[axis] * 0.5 + middle[axis + 3] * 0.5;
+            return centre;
         }
 
         const Exclusion = struct {
@@ -2428,7 +2480,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                     }
                     has_frame_bounds = has_frame_bounds or primary_frame;
                     has_bounds = true;
-                    try product_world_bounds.append(abi_allocator, .{ .entity_index = model.indexOfExpressId(product.id), .bounds = product_bounds });
+                    try product_world_bounds.append(abi_allocator, .{ .entity_index = model.indexOfExpressId(product.id), .bounds = product_bounds, .primary = primary_frame });
                 }
             }
             // A request during the last walk can have cut it short.
@@ -2463,7 +2515,6 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                     origin_offset[axis] = frame.origin[axis] - bounds_reference[axis] * unit_scale;
                 };
                 frame.reference = bounds_reference;
-                frame.origin = origin;
                 frame.captured = has_reference and !frame.fixed;
             }
 
@@ -2528,6 +2579,22 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             const FrameViability = struct { preferred: bool = true, alternate: bool = true };
             var alternate_products: std.AutoHashMapUnmanaged(u32, FrameViability) = .empty;
             defer alternate_products.deinit(abi_allocator);
+            // Checks take their memory where the threads do, so that a batch's
+            // output limit sees the same bytes whoever makes them.
+            const check_allocator = if (threaded) walker.shared else abi_allocator;
+            var render_losses: LossMap = .empty;
+            defer render_losses.deinit(check_allocator);
+            // Placement in binary32 loses millimetres some 10 km from the origin,
+            // so one stray product can cost all others theirs. When the midpoint
+            // rejects products, also try the densest parts of the model, and keep
+            // the origin that rejects the fewest. The midpoint wins a tie. Only
+            // primary products count where there are any, as for the midpoint.
+            const middle = .{ origin, origin_offset };
+            var centre: ?[3]f64 = null;
+            var best: ?[3]f64 = null;
+            var fewest: usize = std.math.maxInt(usize);
+            const fixed_frame = if (context.frame) |frame| frame.fixed else false;
+            var widths: []const f64 = if (coordinate_to_origin and exclude_failed_products and !fixed_frame) &.{ 65536, 32768, 16384 } else &.{};
             matrix_frame: while (true) {
                 for (temp_instances.items) |instance| {
                     var failure_detail: geom.diagnostics.Detail = .precision_loss;
@@ -2593,7 +2660,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                                 break :recovery widened and @import("render_matrix.zig").preservesClosedSupport(fields, vertex_stride, fields, vertex_stride, geometry_vertex_counts.items[g], corners, geometry_vertex_offsets.items[g], instance.matrix, serialized) catch |err| break :placement_check err;
                             };
                             if (!admitted) {
-                                const alternate_safe = if (!exclude_failed_products) true else if (!context.auto_glb_frame or !frame_rebased or geometry_precision.items[g].error_bound != .placement_candidate) false else alternate: {
+                                const alternate_safe = if (!exclude_failed_products) true else if (!context.auto_glb_frame or centre != null or !frame_rebased or geometry_precision.items[g].error_bound != .placement_candidate) false else alternate: {
                                     // A product unrenderable in both frames has no vote.
                                     if (!alternate_ready) {
                                         for (temp_instances.items) |sibling| {
@@ -2622,7 +2689,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                                     }
                                     break :alternate !alternate_veto and (alternate_gain or ((alternate_products.get(instance.entity_index) orelse FrameViability{ .preferred = false, .alternate = false }).alternate));
                                 };
-                                if (context.auto_glb_frame and frame_rebased and geometry_precision.items[g].error_bound == .placement_candidate and alternate_safe) {
+                                if (context.auto_glb_frame and centre == null and frame_rebased and geometry_precision.items[g].error_bound == .placement_candidate and alternate_safe) {
                                     if (cancellation) |token| if (token.load(.acquire) != 0) break :placement_check error.Cancelled;
                                     // Retry only final placement. Geometry and source obligations stay immutable.
                                     frame_rebased = false;
@@ -2656,84 +2723,105 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                         };
                     }
                 }
-                break;
-            }
-            // Checks take their memory where the threads do, so that a batch's
-            // output limit sees the same bytes whoever makes them.
-            const check_allocator = if (threaded) walker.shared else abi_allocator;
-            if (threaded) product_scratch.restart();
-            var render_losses: LossMap = .empty;
-            defer render_losses.deinit(check_allocator);
-            var validation = .{
-                .abi_allocator = check_allocator,
-                .geom_file = geom_file,
-                .model = model,
-                .opts = &opts,
-                .report = report,
-                .geometry_precision = geometry_precision,
-                .representation_item_ids = representation_item_ids,
-                .cancellation = cancellation,
-                .product_scratch = product_scratch,
-                .product_mesh_limit = &product_mesh_limit,
-                .backing_limit = backing_limit,
-                .scratch = scratch,
-                .preparation = preparation,
-                .vertex_data = &vertex_data,
-                .indices = &indices,
-                .geometry_vertex_chunk_indices = geometry_vertex_chunk_indices,
-                .geometry_vertex_offsets = geometry_vertex_offsets,
-                .geometry_vertex_counts = geometry_vertex_counts,
-                .geometry_index_chunk_indices = geometry_index_chunk_indices,
-                .geometry_index_offsets = geometry_index_offsets,
-                .geometry_index_counts = geometry_index_counts,
-                .vertex_stride = vertex_stride,
-                .unit_scale = unit_scale,
-                .origin = origin,
-                .frame_rebased = frame_rebased,
-                .bounds_reference = bounds_reference,
-                .origin_offset = origin_offset,
-                .strict_unit_scale = strict_unit_scale,
-                .coordinate_to_origin = coordinate_to_origin,
-                .geometry_bounds = geometry_bounds,
-                .exclude_failed_products = exclude_failed_products,
-                .instance_matrices = instance_matrices,
-            };
-            const proofs: ?[]Proof = if (threaded and walker.started > 1)
-                parallelFinal(&validation, temp_instances.items, &source_markers, walker.started)
-            else
-                null;
-            defer if (proofs) |results| check_allocator.free(results);
-            for (temp_instances.items, 0..) |instance, index| {
-                var failure_detail: geom.diagnostics.Detail = if (instance.deferred_render) .render_precision else .precision_loss;
-                errdefer if (report) |observed| {
-                    if (observed.failure) |reason| observed.fatalItemDetailAt(model.expressIdAt(instance.entity_index), instance.location, reason, if (reason == .invalid_geometry) failure_detail else geom.diagnostics.defaultDetail(reason), instance.walked.summary);
+                if (threaded) product_scratch.restart();
+                var validation = .{
+                    .abi_allocator = check_allocator,
+                    .geom_file = geom_file,
+                    .model = model,
+                    .opts = &opts,
+                    .report = report,
+                    .geometry_precision = geometry_precision,
+                    .representation_item_ids = representation_item_ids,
+                    .cancellation = cancellation,
+                    .product_scratch = product_scratch,
+                    .product_mesh_limit = &product_mesh_limit,
+                    .backing_limit = backing_limit,
+                    .scratch = scratch,
+                    .preparation = preparation,
+                    .vertex_data = &vertex_data,
+                    .indices = &indices,
+                    .geometry_vertex_chunk_indices = geometry_vertex_chunk_indices,
+                    .geometry_vertex_offsets = geometry_vertex_offsets,
+                    .geometry_vertex_counts = geometry_vertex_counts,
+                    .geometry_index_chunk_indices = geometry_index_chunk_indices,
+                    .geometry_index_offsets = geometry_index_offsets,
+                    .geometry_index_counts = geometry_index_counts,
+                    .vertex_stride = vertex_stride,
+                    .unit_scale = unit_scale,
+                    .origin = origin,
+                    .frame_rebased = frame_rebased,
+                    .bounds_reference = bounds_reference,
+                    .origin_offset = origin_offset,
+                    .strict_unit_scale = strict_unit_scale,
+                    .coordinate_to_origin = coordinate_to_origin,
+                    .geometry_bounds = geometry_bounds,
+                    .exclude_failed_products = exclude_failed_products,
+                    .instance_matrices = instance_matrices,
                 };
-                const marker = if (source_markers.committed != 0)
-                    source_markers.consume(&marker_cursor, index, instance.geometry_index, instance.entity_index, model.expressIdAt(instance.entity_index), representation_item_ids.items[instance.geometry_index]) catch |err| return sourceFailure(report, err)
+                const proofs: ?[]Proof = if (threaded and walker.started > 1)
+                    parallelFinal(&validation, temp_instances.items, &source_markers, walker.started)
                 else
                     null;
-                // Already excluded: its marker is consumed in order, but its
-                // remaining checks cannot publish anything.
-                if (excluded.contains(instance.entity_index)) continue;
-                if (proofs) |results| switch (results[index]) {
-                    .passed => continue,
-                    .loss => |loss| {
-                        // Open-support recovery can reclassify prior losses. Replay
-                        // when this product already has a contribution in order.
-                        const entry = try render_losses.getOrPut(check_allocator, instance.entity_index);
-                        if (!entry.found_existing) {
-                            entry.value_ptr.* = .{ .loss = loss, .location = instance.location };
-                            continue;
-                        }
-                    },
-                    .ordered, .pending => {},
-                };
-                if (try checkFinal(&validation, instance, index, marker, &render_losses, &failure_detail)) |failure| {
-                    const err = failure.reason;
-                    if (!exclude_failed_products or (err != error.IncompleteGeometry and err != error.GeometryTooLarge)) return sourceFailure(report, err);
-                    try noteExclusion(abi_allocator, &excluded, instance, failureReason(err), if (err == error.IncompleteGeometry) failure_detail else geom.diagnostics.defaultDetail(failureReason(err)));
+                defer if (proofs) |results| check_allocator.free(results);
+                for (temp_instances.items, 0..) |instance, index| {
+                    var failure_detail: geom.diagnostics.Detail = if (instance.deferred_render) .render_precision else .precision_loss;
+                    errdefer if (report) |observed| {
+                        if (observed.failure) |reason| observed.fatalItemDetailAt(model.expressIdAt(instance.entity_index), instance.location, reason, if (reason == .invalid_geometry) failure_detail else geom.diagnostics.defaultDetail(reason), instance.walked.summary);
+                    };
+                    const marker = if (source_markers.committed != 0)
+                        source_markers.consume(&marker_cursor, index, instance.geometry_index, instance.entity_index, model.expressIdAt(instance.entity_index), representation_item_ids.items[instance.geometry_index]) catch |err| return sourceFailure(report, err)
+                    else
+                        null;
+                    // Already excluded: its marker is consumed in order, but its
+                    // remaining checks cannot publish anything.
+                    if (excluded.contains(instance.entity_index)) continue;
+                    if (proofs) |results| switch (results[index]) {
+                        .passed => continue,
+                        .loss => |loss| {
+                            // Open-support recovery can reclassify prior losses. Replay
+                            // when this product already has a contribution in order.
+                            const entry = try render_losses.getOrPut(check_allocator, instance.entity_index);
+                            if (!entry.found_existing) {
+                                entry.value_ptr.* = .{ .loss = loss, .location = instance.location };
+                                continue;
+                            }
+                        },
+                        .ordered, .pending => {},
+                    };
+                    if (try checkFinal(&validation, instance, index, marker, &render_losses, &failure_detail)) |failure| {
+                        const err = failure.reason;
+                        if (!exclude_failed_products or (err != error.IncompleteGeometry and err != error.GeometryTooLarge)) return sourceFailure(report, err);
+                        try noteExclusion(abi_allocator, &excluded, instance, failureReason(err), if (err == error.IncompleteGeometry) failure_detail else geom.diagnostics.defaultDetail(failureReason(err)));
+                    }
                 }
+                var rejected: usize = 0;
+                if (excluded.count() != 0) for (product_world_bounds.items) |product| {
+                    rejected += @intFromBool(product.primary == has_frame_bounds and excluded.contains(product.entity_index));
+                };
+                if (rejected < fewest) {
+                    fewest = rejected;
+                    best = centre;
+                }
+                if (fewest == 0) break;
+                centre = while (widths.len != 0) {
+                    defer widths = widths[1..];
+                    const found = try densestCentre(check_allocator, product_world_bounds.items, has_frame_bounds, origin_bounds, widths[0]) orelse continue;
+                    // A narrower cube often holds the same products.
+                    if (best == null or !std.mem.eql(f64, &best.?, &found)) break found;
+                } else if (std.meta.eql(centre, best)) break else best;
+                origin, origin_offset = middle;
+                if (centre) |found| for (0..3) |axis| {
+                    const reference_metres = bounds_reference[axis] * unit_scale;
+                    origin[axis] = reference_metres + found[axis];
+                    origin_offset[axis] = origin[axis] - reference_metres;
+                };
+                frame_rebased = coordinate_to_origin;
+                excluded.clearRetainingCapacity();
+                render_losses.clearRetainingCapacity();
+                instance_matrices.clearRetainingCapacity();
+                marker_cursor = 0;
             }
+            if (context.frame) |frame| frame.origin = origin;
             var strict_render_loss = false;
             for (temp_instances.items) |instance| {
                 if (excluded.contains(instance.entity_index)) continue;

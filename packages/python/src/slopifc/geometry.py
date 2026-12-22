@@ -126,8 +126,9 @@ class GeometryOptions:
     Adaptive sampling defaults to 0.5 mm chord error and 0.35 radians.
     Set curve_quality=None for legacy fixed-angle sampling.
     Enable analytical and/or void scopes to include those products too.
-    By default the centre of the model bounds is subtracted from placements, so
-    models far from the origin keep their precision; ``world_from_model`` restores
+    By default an origin near the model is subtracted from placements, so models
+    far from zero keep their precision: the centre of the bounds, or of the
+    densest part when elements are too far apart. ``world_from_model`` restores
     that translation, in metres. ``coordinate_to_origin=False`` keeps placements
     in world coordinates.
     """
