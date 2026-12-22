@@ -180,10 +180,12 @@ class Session:
     def acknowledge(self):
         self.e.mark_saved(self.e.save_buffered())
 
-    def shown(self, ids):
-        """The property sets each element shows, or None where the model has a broken one."""
+    def shown(self, ids, keep=hash, model=None):
+        """keep() of the property sets each element shows, or None where the model has a broken one."""
+        model = self.e if model is None else model
         try:
-            return {p["express_id"]: str(p) for p in self.e.query_semantics([i for i in ids if i in self.e])["products"]}
+            # One at a time: elements that share a set of thousands of properties make a long answer.
+            return {i: keep(str(model.query_semantics([i])["products"])) for i in ids if i in model}
         except slopifc.IfcEditError:
             return None
 
@@ -233,7 +235,7 @@ class Session:
         before = self.shown(others)
         if self.step(name, *args, **options) is None:
             require(before in (None, self.shown(others)), f"{name} changed the properties of elements it was not given")
-            require(all(new in each for each in (self.shown(given) or {}).values()), f"{name} does not show on every element it was given")
+            require(all((self.shown(given, lambda text: new in text) or {}).values()), f"{name} does not show on every element it was given")
             if not self.big:
                 self.text = Text(self.data)
         if not self.kinds and (i == STEPS - 1 or not self.big and r.random() < .3):
@@ -300,7 +302,7 @@ class Session:
                 require(live == read, f"#{i} reads {live[:200]}, after saving {read[:200]}")
             walls = text.of(*WALLS)[:200]
             live = self.shown(walls)
-            require(live is None or live == {p["express_id"]: str(p) for p in again.query_semantics(walls)["products"]}, "properties differ after saving")
+            require(live is None or live == self.shown(walls, model=again), "properties differ after saving")
         for name, end in (("undo", 0), ("redo", len(self.past) - 1)):
             while self.at != end:
                 require(self.step(name) is None, f"{name} was refused")
