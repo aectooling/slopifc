@@ -75,7 +75,9 @@ Error reports describe work observed before the failure, potentially only a
 prefix of the model. Their counters do not mean an output file was produced.
 `diagnosticCapacity` defaults to zero (counters only); bounded detail records use
 decimal strings for IFC IDs. `truncated` describes missing detail records, not
-missing counters. Reports survive model closure and each conversion starts fresh.
+missing counters. A file with a damaged value, such as `nan`, converts only with
+`'best_effort'`, without the products that
+[need it](geometry-diagnostics.md#damaged-values). Reports survive model closure and each conversion starts fresh.
 Geometry options are invalid for IFC/JSON output. These opt-in calls require a
 WASM build with the additive reported-conversion and report-release exports; older artifacts produce
 a missing-export error rather than silently ignoring diagnostics.

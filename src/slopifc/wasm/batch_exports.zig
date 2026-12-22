@@ -16,6 +16,7 @@ const outOfMemory = @import("memory.zig").outOfMemory;
 const render_feature_chunk_counts = @import("types.zig").render_feature_chunk_counts;
 const requireBaseModel = @import("model.zig").requireBaseModel;
 const requireModel = @import("model.zig").requireModel;
+const unreadableRecord = @import("model.zig").unreadableRecord;
 const validSlice = @import("memory.zig").validSlice;
 const validateOutput = @import("memory.zig").validateOutput;
 const BatchEntry = struct { id: u32, batch: *batches.Batch };
@@ -50,7 +51,7 @@ pub export fn slopifc_wasm_begin_batches(handle: u32, flags: u32, ids: ?[*]align
         if (@intFromPtr(ptr) % @alignOf(u64) != 0 or !validSlice(u64, ptr, count)) return fail(.invalid_argument, "invalid selected IDs", .{});
         break :blk @alignCast(ptr[0..count]);
     } else null;
-    model.beginBatches(flags, selected, .{ .target_bytes = target_bytes }) catch |err| return batchFailure(err);
+    model.beginBatches(flags, selected, .{ .target_bytes = target_bytes }) catch |err| return if (err == error.UnreadableRecord) unreadableRecord(model.projection_file.?) else batchFailure(err);
     return ok;
 }
 
@@ -166,7 +167,7 @@ pub export fn slopifc_wasm_begin_batches_v1(handle: u32, flags: u32, ids: ?[*]al
         if (@intFromPtr(ptr) % @alignOf(u64) != 0 or !validSlice(u64, ptr, count)) return fail(.invalid_argument, "invalid selection", .{});
         break :blk @alignCast(ptr[0..count]);
     } else null;
-    model.beginBatches(flags, selected, .{ .target_bytes = o.target_bytes, .output_limit_bytes = o.output_limit_bytes, .scratch_limit_bytes = o.scratch_limit_bytes, .context_limit_bytes = o.context_limit_bytes, .cache_limit_bytes = o.cache_limit_bytes, .mode = if (o.mode == 0) .best_effort else .strict }) catch |err| return batchFailure(err);
+    model.beginBatches(flags, selected, .{ .target_bytes = o.target_bytes, .output_limit_bytes = o.output_limit_bytes, .scratch_limit_bytes = o.scratch_limit_bytes, .context_limit_bytes = o.context_limit_bytes, .cache_limit_bytes = o.cache_limit_bytes, .mode = if (o.mode == 0) .best_effort else .strict }) catch |err| return if (err == error.UnreadableRecord) unreadableRecord(model.projection_file.?) else batchFailure(err);
     return ok;
 }
 

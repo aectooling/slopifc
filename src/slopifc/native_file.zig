@@ -18,8 +18,7 @@ const parse_error = @import("parser/error.zig");
 const step_binary = @import("parser/step_binary.zig");
 const step_string = @import("parser/step_string.zig");
 const step_tokenizer = @import("parser/step_tokenizer.zig");
-const ifc_file = @import("parser/ifc_file.zig");
-const IfcFile = ifc_file.IfcFile;
+const IfcFile = @import("parser/ifc_file.zig").IfcFile;
 const Schema = @import("schema/metadata.zig").Schema;
 const relations = @import("semantic/relation_index.zig");
 const semantic = @import("semantic/reader.zig");
@@ -394,7 +393,7 @@ pub const NativeFile = struct {
 
     /// The parsed entities that geometry, analytic queries and clash metadata
     /// read. Points, faces and face sets stay in the source, but every value
-    /// has been checked: one that cannot be read fails this call.
+    /// has been checked: `damage` lists the records that cannot be read.
     pub fn geometry(self: *NativeFile) Error!*IfcFile {
         return self.once(IfcFile, &self.projection, buildProjection);
     }
@@ -416,17 +415,6 @@ pub const NativeFile = struct {
         errdefer file.deinit();
         try file.loadFromRecordStore(&self.store);
         return file;
-    }
-
-    /// The first record that keeps `geometry` from succeeding, and why.
-    pub fn unreadableRecord(self: *const NativeFile) ?struct { id: u64, reason: Error } {
-        for (0..self.store.count()) |row| {
-            if (self.typeName(@intCast(row)).len == 0) continue;
-            ifc_file.checkRecord(self.allocator, self.store.recordAt(row).?) catch |err| {
-                return .{ .id = self.store.express_ids.at(row), .reason = err };
-            };
-        }
-        return null;
     }
 
     /// The entity's GlobalId, or null when its type has none or it is no string.
@@ -801,7 +789,7 @@ test "a malformed value fails the read that meets it and no other" {
     try testing.expectEqual(null, try attributeOf(file, 4, std.math.maxInt(u64)));
 
     // What needs every value fails as a whole, each time.
-    for (0..2) |_| try testing.expect(std.meta.isError(file.geometry()));
+    for (0..2) |_| try testing.expect(std.meta.isError((try file.geometry()).usable(false)));
 }
 
 test "open still refuses what the index cannot hold" {

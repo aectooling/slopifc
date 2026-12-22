@@ -14,6 +14,7 @@ const step_binary = @import("step_binary.zig");
 const step_string = @import("step_string.zig");
 const step_tokenizer = @import("step_tokenizer.zig");
 const Header_ = @import("header.zig");
+const parse_error = @import("error.zig");
 const step_fixture = @import("../testing/step_fixture.zig");
 const schema_registry = @import("../schema/registry.zig");
 
@@ -102,6 +103,9 @@ pub const TypeLookup = struct {
     entityName: *const fn (context: *const anyopaque, type_id: u16) []const u8,
 };
 
+/// A record with a value that the parser refuses.
+pub const Unreadable = struct { row: u32, reason: parse_error.Error };
+
 pub const RecordStore = struct {
     allocator: std.mem.Allocator,
     /// Whether `owned` was allocated by `allocator` and must be returned to it.
@@ -136,6 +140,23 @@ pub const RecordStore = struct {
     longest_binary_span: usize = 0,
     /// Materialized u64 Express-ID column for ABI spans when storage is u32.
     express_ids_u64: ?[]u64 = null,
+    /// Set once, by the first projection or scan that checked every record.
+    unreadable: std.atomic.Value(?*const Found) = .init(null),
+
+    const Found = struct { items: []const Unreadable };
+
+    /// Keeps the outcome of a check of every record. The first one stays.
+    pub fn keepUnreadable(self: *const RecordStore, found: []const Unreadable) error{OutOfMemory}![]const Unreadable {
+        const slot = &@constCast(self).unreadable;
+        if (slot.load(.acquire)) |kept| return kept.items;
+        const made = try self.allocator.create(Found);
+        errdefer self.allocator.destroy(made);
+        made.* = .{ .items = try self.allocator.dupe(Unreadable, found) };
+        const kept = slot.cmpxchgStrong(null, made, .acq_rel, .acquire) orelse return made.items;
+        self.allocator.free(made.items);
+        self.allocator.destroy(made);
+        return kept.?.items;
+    }
 
     const Record = struct {
         id: u64,
@@ -595,6 +616,10 @@ pub const RecordStore = struct {
             self.allocator.destroy(OpaqueNames.fromContext(self.type_name_ctx));
         if (self.decoded_schema_name) |name| name.deinit(self.allocator);
         if (self.express_ids_u64) |ids| self.allocator.free(ids);
+        if (self.unreadable.raw) |found| {
+            self.allocator.free(found.items);
+            self.allocator.destroy(found);
+        }
         self.express_ids.deinit(self.allocator);
         self.allocator.free(self.local_type_names);
         self.allocator.free(self.present_types);

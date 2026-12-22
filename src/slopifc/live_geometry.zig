@@ -216,6 +216,7 @@ pub const Batches = struct {
             .index = if (options.index) |base| .{ .base = base, .delta = &delta, .borrow = &self.borrow } else null,
             .topology = options.topology,
             .cancellation = options.cancellation,
+            .best_effort = options.batch.mode == .best_effort,
         }, stats);
         errdefer self.projection.deinit();
         self.projection.stats.projection_bytes = self.projection_limit.active_bytes;
@@ -527,6 +528,8 @@ pub const Windows = struct {
     fn begin(self: *Windows, options: Create) !void {
         const a = self.context();
         const borrow = &self.borrow;
+        self.table.damage = try scoped.damageOf(a, borrow);
+        try self.table.usable(self.report.mode == .best_effort);
         const schema = borrow.schema();
         self.delta = try roles.Delta.build(a, borrow, self.base_index);
         self.stats.delta_bytes = self.delta.bytes();
@@ -707,6 +710,7 @@ pub const Windows = struct {
         self.current = .{ .file = IfcFile.init(a, "live-window.ifc") };
         errdefer self.closeWindow();
         const w = &self.current.?;
+        w.file.damage = self.table.damage;
         if (walk) {
             const rows = try a.alloc(u32, slots.len);
             defer a.free(rows);
@@ -721,6 +725,7 @@ pub const Windows = struct {
             w.file.record_rows_sparse = self.table.record_rows_sparse;
             w.lent = true;
         }
+        if (w.file.damage) |damage| try damage.settle(&w.file);
         self.mark(.projection);
         {
             const previous = self.bind();
@@ -754,6 +759,7 @@ pub const Windows = struct {
             w.file.record_rows = &.{};
             w.file.record_rows_sparse = .empty;
         }
+        w.file.damage = null; // The table's.
         w.file.deinit();
         if (w.walk) |*window| window.deinit();
         if (self.topology_ready) self.topology.scoped = null;
@@ -820,7 +826,7 @@ pub const Windows = struct {
     /// Native hook accounting after a render; a coverage gap is an error.
     fn finishHook(self: *Windows) !void {
         if (!self.topology_ready) return;
-        if (self.topology.failure) |err| return err;
+        if (self.topology.allocation_failed) return error.OutOfMemory;
         self.stats.patched_rows = self.topology.patchedRows();
         self.stats.out_of_profile = self.topology.out_of_profile;
         self.stats.first_out_of_profile = self.topology.first_out_of_profile;

@@ -526,6 +526,7 @@ fn convertSelected(
     var temporary = parser.IfcFile.init(abi_allocator, source_name);
     defer temporary.deinit();
     const file = model.operationProjection(!format.isGeometry(), &temporary) catch |err| return conversionFailure(err);
+    file.usable(if (report) |r| r.mode == .best_effort else false) catch return @import("model.zig").unreadableRecord(file);
     // Conversion names are call-scoped borrowed input, never cache them.
     // A header stamp never reaches here for IFC/JSON (`convertsLive`).
     const previous_name = file.source_name;

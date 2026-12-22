@@ -45,6 +45,40 @@ var report = geom.diagnostics.Report{
 const options = geom.ConvertGeomOptions{ .diagnostics = &report };
 ```
 
+## Damaged values
+
+Some exporters write numbers such as `nan`, `-1.#IND` or `1.2.3`. Such a value
+does not stop a file from opening through C, .NET, Python or WebAssembly:
+
+| Call | Effect of a damaged number, enumeration or nesting |
+| --- | --- |
+| Open, and reads of other values | None |
+| Read of the value | Fails with a parse error; C, .NET and Python name the record |
+| `validate` | Reports a parse failure; WebAssembly throws `IfcParseError` |
+| Tables, semantic queries | Leave the item out and count it, or mark it `malformed` |
+| Geometry in best effort, and batches unless strict | Leaves out the products that need the record |
+| Geometry in strict mode, preparation without diagnostics | Fails with a parse error that names the record |
+| Analytic queries, and clash queries with a source file | Fail with a parse error; C, .NET and Python name the record |
+| Clash queries in WebAssembly | Use the products that were drawn |
+
+A product needs a record when its placement or its representation refers to it,
+directly or through other records. All other products are the same as in a file
+without the affected ones. Each product left out has the reason `invalid_geometry`
+with the detail `invalid_attribute`, and `sub_id` is the damaged record; batch
+reports only count it. A damaged opening leaves its host uncut
+(`opening_fallback`). A damaged relationship that cuts a product leaves it out,
+and one that aggregates products leaves out the parts, each with all parts below
+it. If its references are damaged too, it leaves out all products. A damaged project, unit assignment, unit or
+representation context leaves out all products. Names, colours, property sets and
+owner history leave out none.
+
+In an edited model, an edit that replaces or deletes the damaged record repairs
+it. Preparation and refresh of an edited model are best effort.
+
+The command line reads every value on opening, so it refuses such a file.
+
+## Reports in Zig
+
 The caller owns the report and record storage. An empty record slice requests
 counters only. `observed_count` counts **distinct `(product_id, reason, detail)`
 keys**, `stored_count` is the number retained, and `truncated()` says that some
@@ -380,6 +414,7 @@ places it, and refuses a failure as `render_precision`.
 | `unsupported_item` | `unsupported_curve` | engine | The curve/segment form is outside the implemented mapping path. | — |
 | `unsupported_item` | `unsupported_curve_parameter` | engine | A reparameterized composite segment has no implemented parameter mapping. | — |
 | `unsupported_item` | `depth_limit` | engine | The bounded swept-disk curve traversal reached its depth limit. | — |
+| `invalid_geometry` | `invalid_attribute` | model | The product needs a record that cannot be read; `sub_id` names it. The product is left out whole. See [Damaged values](#damaged-values). | Repair the value in the named record, or export the file again. |
 | `invalid_geometry` | `disconnected_directrix` | model | Consecutive swept-disk rail segments do not join, or an internal transition is discontinuous. | Repair the gap or transition; no bridging edge is invented. |
 | `invalid_geometry` | `invalid_composite_closure` | model | The final composite transition declares closure but the bounded rail endpoints differ. Best effort retains the explicit rail as partial. Also a profile or half-space boundary that does not return to its first point. | Correct the final transition to DISCONTINUOUS for an open bar. Close the named boundary. |
 | `invalid_geometry` | `bend_radius` | model | A circular directrix bend radius is at or below the disk radius. | Increase the bend radius or correct the section radius. |
@@ -442,7 +477,7 @@ places it, and refuses a failure as `render_precision`.
 | `opening_fallback` | `boolean_operation_failed` | unknown | CSG failed after supported parsing; input topology and engine failure are not distinguishable here. | — |
 | `opening_fallback` | `invalid_placement` | model | A supplied placement or transform cannot form a valid finite frame. | Check the element/type placement, axes and finite transform values. |
 | `opening_fallback` | `missing_reference` | model | A required referenced entity is absent or unresolved. | Audit/re-export the referenced entity and its owning element; repair broken links. |
-| `opening_fallback` | `invalid_attribute` | model | A required attribute has an invalid value, shape or declared semantics. | Check the named entity’s required attributes, units and declared geometry semantics. |
+| `opening_fallback` | `invalid_attribute` | model | A required attribute has an invalid value, shape or declared semantics, or the opening needs a record that cannot be read. `sub_id` names it, and the host stays uncut. | Check the named entity’s required attributes, units and declared geometry semantics. |
 | `opening_fallback` | `alternate_representation` | unknown | A non-preferred representation was used; attribution alone cannot establish fault. | — |
 | `opening_fallback` | `non_reference_member` | model | An aggregate or reference attribute contains a non-reference value. | Rebuild the owning topology/representation and re-export valid entity references. |
 | `opening_fallback` | `empty_representation` | model | A present representation has no usable item aggregate. | Regenerate the element/type Body representation with its intended items. |

@@ -269,7 +269,7 @@ fn detect(file: ?*File, r: *const geometry.Result, o: Options, token: ?*const Ca
     var products: std.ArrayList(t.Product) = .empty;
     var excluded = engine.exclusions.Index{};
     load(&r.render, o, al, &meshes, &products, &control) catch |err| return if (err == error.OutOfMemory and counter.refused) error.MemoryLimit else err;
-    if (file) |f| metadata(try c.geometryOf(f), al, products.items, &excluded, &control) catch |err| return if (err == error.OutOfMemory and counter.refused) error.MemoryLimit else err;
+    if (file) |f| metadata(try c.geometryOf(f, false), al, products.items, &excluded, &control) catch |err| return if (err == error.OutOfMemory and counter.refused) error.MemoryLimit else err;
     if (o.exclusion_flags & 16 != 0) {
         var write: usize = 0;
         for (products.items) |p| if (p.physical) {

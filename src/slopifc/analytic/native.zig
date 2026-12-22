@@ -33,7 +33,7 @@ pub export fn slopifc_analytic_context_create(file: ?*File, out: ?*?*Context) u3
     const output = out orelse return fail(1, "null context output");
     output.* = null;
     const source = file orelse return fail(1, "null file");
-    var value = Context.initFile(a, c.geometryOf(source) catch |err| return failure(err)) catch |err| return failure(err);
+    var value = Context.initFile(a, c.geometryOf(source, false) catch |err| return failure(err)) catch |err| return failure(err);
     const context = a.create(Context) catch {
         value.deinit();
         return failure(error.OutOfMemory);

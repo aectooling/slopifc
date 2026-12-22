@@ -82,6 +82,24 @@ using (var model = IfcModel.Open(path))
     catch (IfcGeometryException error) { Check(error.NativeStatus == 9 && error.Report is not null, error.Message); }
 }
 
+// A damaged value fails its own read. Best effort draws the products that do not need it, strict and plain calls fail.
+{
+    var text = File.ReadAllText(path);
+    var end = text.LastIndexOf("ENDSEC;", StringComparison.Ordinal);
+    using var model = IfcModel.Open(Encoding.UTF8.GetBytes(text[..end] + "#900=IFCCARTESIANPOINT((nan,0.,0.));\n" +
+        "#901=IFCAXIS2PLACEMENT3D(#900,$,$);\n#902=IFCLOCALPLACEMENT($,#901);\n#904=IFCWALL('damaged',$,'Placed nowhere',$,$,#902,#13,$,$);\n" + text[end..]));
+    Check(model.Find(904)!.Value.GetAttribute(2).Text == "Placed nowhere", "read beside a damaged value");
+    Throws<IfcException>(() => model.Find(900)!.Value.GetAttribute(0, 0));
+    using (var geometry = model.PrepareGeometry(new() { Diagnostics = GeometryDiagnosticMode.BestEffort, DiagnosticCapacity = 4 }))
+    {
+        Check(geometry.CopySnapshot().EntityExpressIds.SequenceEqual(new ulong[] { 20 }) && geometry.Products.LeftOut == 1, "best effort beside a damaged value");
+        Check(geometry.Report!.Records.Single() is { ProductId: "904", SubId: "900", Reason: "invalid_geometry" }, "the damaged record in the report");
+    }
+    foreach (var mode in new[] { GeometryDiagnosticMode.Strict, GeometryDiagnosticMode.Off })
+        try { model.PrepareGeometry(new() { Diagnostics = mode }).Dispose(); throw new Exception($"{mode} accepted a damaged value"); }
+        catch (IfcException error) { Check(error.NativeStatus == 3 && error.Message.Contains("#900: "), error.Message); }
+}
+
 // Without schema tables, subtype queries report the schema and exact types stay readable.
 foreach (var schema in new[] { "IFC4X3", "IFC4X3_ADD1", "IFC4X3_RC2", "IFC4X2" })
 {

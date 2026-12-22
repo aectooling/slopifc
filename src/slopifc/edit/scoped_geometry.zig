@@ -38,6 +38,7 @@ const roles = cold_host.role_index;
 const deps = cold_host.render_dependencies;
 const parser_file = cold_host.parser_ifc_file;
 const IfcFile = parser_file.IfcFile;
+const Damage = parser_file.Damage;
 const EntityCursor = cold_host.parser_entity_cursor.EntityCursor;
 const RecordStore = cold_host.parser_record_store.RecordStore;
 const curve_quality = cold_host.geom_curve_quality;
@@ -72,6 +73,24 @@ pub fn declaredWholeType(schema: cold_host.schema_metadata.Schema, type_name: []
     return false;
 }
 
+/// The records of a revision that cannot be read. Edits write only values that
+/// can, so these are base records that no edit replaced or deleted.
+pub fn damageOf(a: std.mem.Allocator, borrow: *const pin.Borrow) !?*Damage {
+    var damage: ?*Damage = null;
+    errdefer if (damage) |made| made.destroy();
+    for (try parser_file.unreadableRecords(borrow.snapshot.reader.file)) |found| {
+        const row = borrow.rowAt(found.row) orelse continue;
+        parser_file.checkRecord(a, borrow.record(row)) catch |err| try Damage.note(&damage, a, borrow, recordOf, row.id, err);
+    }
+    return damage;
+}
+
+fn recordOf(context: *const anyopaque, id: u64) ?Damage.Record {
+    const borrow: *const pin.Borrow = @ptrCast(@alignCast(context));
+    const row = borrow.byId(id) orelse return null;
+    return .{ .type_name = borrow.schema().entityName(row.type_id), .text = borrow.record(row) };
+}
+
 /// Native hook: resolves source-backed rows the projection cannot reach
 /// through base rows, and observes out-of-profile reads.
 pub const Topology = struct {
@@ -87,8 +106,7 @@ pub const Topology = struct {
     undeclared_by_type: u64 = 0,
     first_undeclared_by_type: [64]u8 = undefined,
     first_undeclared_len: u8 = 0,
-    /// Why a lookup found nothing although the record exists.
-    failure: ?parser_file.ParseError = null,
+    allocation_failed: bool = false,
     /// Set once a lookup sees the owner closed. Later lookups miss, so a
     /// running export ends early; its caller reports ClosedModel.
     closed: std.atomic.Value(bool) = .init(false),
@@ -146,20 +164,12 @@ pub const Topology = struct {
                 self.out_of_profile += 1;
             }
         }
-        if (unedited(self.borrow, row.slot)) {
-            parser_file.checkRecord(self.arena.child_allocator, self.store.recordAt(row.slot).?) catch |err| {
-                lock(&self.mutex);
-                defer self.mutex.unlock();
-                self.failure = err;
-                return null;
-            };
-            return EntityCursor.init(self.store, row.slot);
-        }
+        if (unedited(self.borrow, row.slot)) return EntityCursor.init(self.store, row.slot);
         lock(&self.mutex);
         defer self.mutex.unlock();
         if (self.patched.get(id)) |store| return EntityCursor.init(store, 0);
         const store = self.patch(row) catch {
-            self.failure = error.OutOfMemory;
+            self.allocation_failed = true;
             return null;
         };
         return EntityCursor.init(store, 0);
@@ -716,7 +726,6 @@ pub fn projectRowTable(a: std.mem.Allocator, file: *IfcFile, borrow: *const pin.
         if (!Topology.unedited(borrow, slot)) continue;
         const type_id = store.type_ids[slot];
         if (type_id >= setup.table.len or (topology_only and !setup.table[type_id])) continue;
-        if (setup.table[type_id]) try parser_file.checkRecord(a, store.recordAt(slot).?);
         file.record_rows[@intCast(store.express_ids.at(slot))] = setup.leading_row + slot;
     }
 }
@@ -974,6 +983,8 @@ pub const Projection = struct {
         topology: TopologyMode = default_topology,
         cancellation: ?*const std.atomic.Value(u32) = null,
         omit_roles: roles.RoleMask = 0,
+        /// Leave out products that need an unreadable record, instead of failing.
+        best_effort: bool = true,
         phase: ?PhaseHook = null,
     };
 
@@ -989,6 +1000,8 @@ pub const Projection = struct {
             self.deinit();
         }
         const stats = &self.stats;
+        self.file.damage = try damageOf(allocator, borrow);
+        try self.file.usable(options.best_effort);
         switch (options.scope) {
             .full, .selected_full => try projectFull(allocator, &self.file, borrow, options.topology, &self.window),
             .selected => |ids| {
@@ -1015,6 +1028,7 @@ pub const Projection = struct {
                 self.slots = &.{};
             },
         }
+        if (self.file.damage) |damage| try damage.settle(&self.file);
         if (self.window) |*w| {
             stats.window_rows = w.rows;
             stats.window_gap_rows = w.gap_rows;
@@ -1049,7 +1063,7 @@ pub const Projection = struct {
 
     /// Hook-mode accounting after a render; a coverage gap is an error.
     pub fn finish(self: *Projection) !void {
-        if (self.topology.failure) |err| return err;
+        if (self.topology.allocation_failed) return error.OutOfMemory;
         if (self.mode != .hook) return;
         self.stats.patched_rows = self.topology.patchedRows();
         self.stats.out_of_profile = self.topology.out_of_profile;
@@ -1085,6 +1099,7 @@ pub fn prepare(comptime Impl: type, allocator: std.mem.Allocator, borrow: *const
         .topology = options.topology,
         .cancellation = options.cancellation,
         .omit_roles = options.omit_roles,
+        .best_effort = if (options.report) |report| report.mode == .best_effort else true,
         .phase = if (options.phase) |p| .{ .context = p.context, .call = p.call } else null,
     }, &stats);
     defer projection.deinit();

@@ -67,9 +67,11 @@ string.
 Opening indexes the records and does not parse every value. A malformed number,
 enumeration or nesting raises `RuntimeError` with the ID of the record when it is
 read, and `validate()` reports it. Damage to the file structure or to a string
-still fails at `open()`. Geometry checks every value of the file first and raises
-`ValueError` with the ID of a damaged record. `psets()` and `table()` leave damaged
-or dangling items out and issue a warning with their number.
+still fails at `open()`. Geometry with `diagnostics="best_effort"`, and
+`iter_geometry()` unless it is strict, leave out the products that
+[need a damaged record](geometry-diagnostics.md#damaged-values). Other geometry
+calls and `query_analytic()` raise `ValueError` with its ID. `psets()` and `table()`
+leave damaged or dangling items out and issue a warning with their number.
 
 ## Type and value behavior
 
@@ -179,8 +181,8 @@ attributes and does not guess them from a similar release.
 | `by_guid(guid)` | returns `None` |
 | `entity.Name` and other named attributes | known only for some common types; the rest raise `AttributeError` and list positional names such as `_0` |
 | `validate()` | reports the unsupported schema in the `bind` phase |
-| `prepare_geometry()`, `iter_geometry()` (require NumPy) | raise `ValueError` |
-| `query_semantics()`, `query_analytic()`, `psets()`, `table()` | raise `RuntimeError` |
+| `prepare_geometry()`, `iter_geometry()` (require NumPy), `query_analytic()` | raise `ValueError` |
+| `query_semantics()`, `psets()`, `table()` | raise `RuntimeError` |
 | `open_for_edit()`, `open_for_edit_bytes()` | raise `IfcEditError` |
 
 ```python

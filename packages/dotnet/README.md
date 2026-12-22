@@ -394,7 +394,9 @@ one product do not fail the pull: an unsupported or malformed Boolean, a cycle o
 the 65,536-node Boolean limit skips only that item (the product's other items
 are kept and it is reported as partial), and a failed final precision check, a
 per-item work or size limit or a curve segment cap excludes the whole product.
-`Strict` throws. `IfcGeometryException.Report` retains available
+A value that cannot be read, such as `nan`, excludes the products that
+[need its record](../../docs/geometry-diagnostics.md#damaged-values); for
+`PrepareGeometry` this requires `BestEffort`. `Strict` throws. `IfcGeometryException.Report` retains available
 coverage; cancellation uses `OperationCanceledException` with an owned report in
 `Data["GeometryReport"]`. Reports and memory remain readable after a native failure
 until disposal. A failed managed copy disposes the iterator to prevent skipping a

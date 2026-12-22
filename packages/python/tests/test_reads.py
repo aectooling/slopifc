@@ -493,12 +493,25 @@ def test_a_malformed_value_fails_the_read_that_needs_it():
 
 def test_geometry_names_the_damaged_record():
     pytest.importorskip("numpy")
+    strict = slopifc.GeometryOptions(diagnostics="strict")
     with slopifc.open_bytes(SOURCE.replace(b"#2=IFCCARTESIANPOINT((0.,0.,0.));", b"#2=IFCCARTESIANPOINT((0.,0.0.0,0.));")) as model:
-        for call in (model.prepare_geometry, lambda: list(model.iter_geometry())):
+        for call in (model.prepare_geometry, lambda: model.prepare_geometry(strict),
+                     lambda: list(model.iter_geometry(strict)), lambda: model.query_analytic([1])):
             with pytest.raises(ValueError, match="#2: malformed"):
                 call()
-        with pytest.raises(RuntimeError, match="#2: malformed"):
-            model.query_analytic([1])
+        assert list(model.iter_geometry()) == []
+
+
+def test_best_effort_geometry_leaves_out_what_needs_a_damaged_record():
+    pytest.importorskip("numpy")
+    source = (ROOT / "src/slopifc/testing/unreadable-values.ifc.txt").read_bytes()
+    with slopifc.open_bytes(source.replace(b"(30.,0.,0.)", b"(nan,0.,0.)")) as model:
+        geometry = model.prepare_geometry(slopifc.GeometryOptions(diagnostics="best_effort", diagnostic_capacity=4))
+        assert geometry.entities.express_ids.tolist() == [90, 91, 92, 95]
+        assert [(r["product_id"], r["reason"], r["detail"], r["sub_id"]) for r in geometry.report["records"]] == [
+            ("93", "invalid_geometry", "invalid_attribute", "20"), ("94", "invalid_geometry", "invalid_attribute", "20")]
+        with model.iter_geometry() as batches:
+            assert [int(i) for batch in batches for i in batch.entities.express_ids] == [90, 91, 92, 95]
 
 
 def test_a_semantic_batch_marks_a_damaged_value_and_names_a_damaged_relationship():

@@ -4201,8 +4201,26 @@ fn validatedOpeningIndex(
     const entry = index.get(host.id) orelse return index;
     var openings: std.ArrayListUnmanaged(EntityInstance) = .empty;
     defer openings.deinit(alloc);
-    const direct_count = try void_graph_mod.openingsForHostIndexed(alloc, index, host.id, &openings);
+    var direct_count = try void_graph_mod.openingsForHostIndexed(alloc, index, host.id, &openings);
     var kept: usize = 0;
+    if (file.damage) |damage| {
+        // One that cannot be read cuts nothing. The host stays, and says so.
+        const direct = direct_count;
+        for (openings.items, 0..) |opening, i| {
+            const unreadable = try damage.neededBy(opening);
+            if (unreadable == 0) {
+                openings.items[kept] = opening;
+                kept += 1;
+                continue;
+            }
+            if (i < direct) direct_count -= 1;
+            var issues: diagnostics.Issues = .{};
+            issues.addDetail(.opening_fallback, .invalid_attribute, unreadable);
+            if (observer) |observed| observed.record(opening.id, issues);
+        }
+        openings.shrinkRetainingCapacity(kept);
+        kept = 0;
+    }
     for (openings.items, 0..) |opening, i| {
         var issues = try mappedTransformIssues(file, alloc, opening, false);
         _ = mapping_mod.productPlacementReported(file, opening, &issues);
@@ -4254,6 +4272,17 @@ fn walkElementGroupedImpl(
     errdefer if (markers) |sink| sink.rollback(checkpoint);
     if (opts.diagnostics) |report| {
         var observer = diagnostics.Product{ .report = report, .id = inst.id, .diagnostic_allocator = if (markers) |sink| sink.allocator else context.allocator };
+        if (file.damage) |damage| {
+            const unreadable = try damage.neededBy(inst);
+            if (unreadable != 0) {
+                var issues: diagnostics.Issues = .{};
+                issues.addDetail(.invalid_geometry, .invalid_attribute, unreadable);
+                observer.record(0, issues);
+                observer.aborted = true;
+                observer.finishExcluded();
+                return if (observer.aggregation_failed) error.OutOfMemory else null;
+            }
+        }
         const groups = walkElementGroupedCore(context, file, alloc, mesh_alloc, inst, opts, want_analytic, bake_product_placement, unrebased_unit_scale, &observer, markers, measurements) catch |err| {
             // Work budgets, mesh size limits and per-product scratch limits
             // belong to this product. Only the caller's allocator is global.

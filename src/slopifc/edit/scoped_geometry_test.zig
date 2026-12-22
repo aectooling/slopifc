@@ -300,28 +300,101 @@ test "selected part includes its aggregate parent's opening" {
     try expectSameRender(&expected, &live.result);
 }
 
-test "a value that cannot be read fails full and selected preparation" {
+test "an edited revision leaves out what needs a record that is still unreadable" {
     const body = @embedFile("../testing/unreadable-values.ifc.txt");
-    for ([_][2][]const u8{ .{ "", "" }, .{ "(5.,6.,7.)", "(5.,6.0.0,7.)" }, .{ "(2.,2.,0.)", "(2.,2.x,0.)" }, .{ "(#104,#105", "(#10x4,#105" } }, 0..) |case, i| {
-        const at = std.mem.indexOf(u8, body, case[0]).?;
-        const bytes = try std.mem.concat(a, u8, &.{ body[0..at], case[1], body[at + case[0].len ..] });
+    const everything: []const u64 = &.{ 90, 91, 92, 93, 94, 95 };
+    var whole = try Owner.open(body);
+    defer whole.deinit();
+    for ([_]struct { []const u8, []const u8, []const u64, u64, []const u8 }{
+        .{ "(30.,0.,0.)", "(nan,0.,0.)", &.{ 90, 91, 92, 95 }, 20, "#20=IFCCARTESIANPOINT((30.,0.,0.));" },
+        .{ "(2.,2.,0.)", "(2.,2.x,0.)", &.{ 91, 92, 93, 94, 95 }, 102, "#102=IFCCARTESIANPOINT((2.,2.,0.));" },
+        .{ "3.25", "3.3.3", &.{ 90, 91, 92, 93, 94 }, 32, "#32=IFCEXTRUDEDAREASOLID(#36,$,#38,3.25);" },
+    }) |case| {
+        const from, const to, const readable, const damaged, const repair = case;
+        const at = std.mem.indexOf(u8, body, from).?;
+        const bytes = try std.mem.concat(a, u8, &.{ body[0..at], to, body[at + from.len ..] });
         defer a.free(bytes);
         var owner = try Owner.open(bytes);
         defer owner.deinit();
-        const snapshot = try owner.model.acquire();
-        defer snapshot.releaseLocked();
-        var borrow = try pin.Borrow.begin(snapshot);
-        defer borrow.end();
-        var delta = try roles.Delta.build(a, &borrow, &owner.base);
-        defer delta.deinit(a);
-        for (modes) |mode| for ([_]scoped.Scope{ .full, .{ .selected = &.{90} }, .{ .selected_full = &.{90} } }) |scope| {
-            const outcome = scoped.prepare(Impl, a, &borrow, .{ .flags = flags, .scope = scope, .index = .{ .base = &owner.base, .delta = &delta, .borrow = &borrow }, .topology = mode });
-            if (i == 0) {
-                var result = try outcome;
-                result.result.render_storage.deinit(a);
-            } else try t.expectError(error.MalformedToken, outcome);
-        };
+        const o = &owner.model.overlay;
+        // An edit elsewhere, then one that repairs the record.
+        for ([_][]const u64{ readable, everything }, 0..) |kept, step| {
+            try o.begin();
+            if (step == 0) {
+                try owner.model.replace(41, "#41=IFCCOLOURRGB($,0.5,0.5,0.5);");
+            } else try owner.model.replace(damaged, repair);
+            _ = try o.commit(owner.model.base());
+            for (modes) |mode| for ([_]bool{ false, true }) |selected| {
+                var expected = try prepareOwner(&whole, .{ .selected = kept }, mode, null);
+                defer expected.result.render_storage.deinit(a);
+                const scope: scoped.Scope = if (selected) .{ .selected = everything } else .full;
+                var records: [16]diagnostics.Record = undefined;
+                var report: diagnostics.Report = .{ .records = &records };
+                var actual = try prepareOwner(&owner, scope, mode, &report);
+                defer actual.result.render_storage.deinit(a);
+                try expectSameRender(&expected.result, &actual.result);
+                try t.expectEqual(@as(u64, everything.len - kept.len), actual.result.products.left_out);
+                for (report.details()) |record| try t.expectEqual(damaged, record.sub_id);
+                var strict: diagnostics.Report = .{ .mode = .strict };
+                if (step == 0) {
+                    try t.expectError(error.MalformedToken, prepareOwner(&owner, scope, mode, &strict));
+                } else {
+                    var result = try prepareOwner(&owner, scope, mode, &strict);
+                    result.result.render_storage.deinit(a);
+                }
+            };
+        }
     }
+}
+
+test "deleting an unreadable record brings back what it kept out" {
+    const body = @embedFile("../testing/unreadable-values.ifc.txt");
+    const Edit = struct { id: u64, text: []const u8 };
+    for ([_]struct { from: []const u8, to: []const u8, damaged: u64, left_out: u64, unlink: ?Edit = null }{
+        .{ .from = "(30.,0.,0.)", .to = "(nan,0.,0.)", .damaged = 20, .left_out = 2, .unlink = .{ .id = 21, .text = "#21=IFCAXIS2PLACEMENT3D(#1,$,$);" } },
+        .{ .from = "'cuts'", .to = "'cuts' 7", .damaged = 97, .left_out = 1 },
+        // Any of the six walls may be the one that is cut.
+        .{ .from = "$,#95,#96)", .to = "$,#95 1,#96)", .damaged = 97, .left_out = 6 },
+    }) |case| {
+        const at = std.mem.indexOf(u8, body, case.from).?;
+        const bytes = try std.mem.concat(a, u8, &.{ body[0..at], case.to, body[at + case.from.len ..] });
+        defer a.free(bytes);
+        var whole = try Owner.open(body);
+        defer whole.deinit();
+        var owner = try Owner.open(bytes);
+        defer owner.deinit();
+        for (modes) |mode| {
+            var before = try prepareOwner(&owner, .full, mode, null);
+            defer before.result.render_storage.deinit(a);
+            try t.expectEqual(case.left_out, before.result.products.left_out);
+        }
+        for ([_]*Owner{ &whole, &owner }) |edited| {
+            const o = &edited.model.overlay;
+            try o.begin();
+            if (case.unlink) |change| try edited.model.replace(change.id, change.text);
+            try o.delete(edited.model.base(), edited.model.rowOf(case.damaged));
+            _ = try o.commit(edited.model.base());
+        }
+        for (modes) |mode| {
+            var expected = try prepareOwner(&whole, .full, mode, null);
+            defer expected.result.render_storage.deinit(a);
+            var strict: diagnostics.Report = .{ .mode = .strict };
+            var actual = try prepareOwner(&owner, .full, mode, &strict);
+            defer actual.result.render_storage.deinit(a);
+            try expectSameRender(&expected.result, &actual.result);
+            try t.expectEqual(@as(u64, 0), actual.result.products.left_out);
+        }
+    }
+}
+
+fn prepareOwner(owner: *Owner, scope: scoped.Scope, mode: scoped.TopologyMode, report: ?*diagnostics.Report) !scoped.Prepared(Impl) {
+    const snapshot = try owner.model.acquire();
+    defer snapshot.releaseLocked();
+    var borrow = try pin.Borrow.begin(snapshot);
+    defer borrow.end();
+    var delta = try roles.Delta.build(a, &borrow, &owner.base);
+    defer delta.deinit(a);
+    return scoped.prepare(Impl, a, &borrow, .{ .flags = flags, .scope = scope, .index = .{ .base = &owner.base, .delta = &delta, .borrow = &borrow }, .topology = mode, .report = report });
 }
 
 test "selected and full preparation of edited revisions equal save/reopen" {

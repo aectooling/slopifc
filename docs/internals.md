@@ -195,7 +195,13 @@ long lists cost the same in every order, and short ones need no memory.
 
 Points, faces and face sets stay in the source, and their cursors report a value
 that they cannot read as absent. Both the native and the WASM projection therefore
-check the syntax of these records while they load, and refuse a damaged one.
+check the syntax of every record while they load and note the damaged ones. When
+there are any, best effort searches the references of each product, from its
+placement and its representation, and leaves the product out before its walk if
+the search meets one ([`damage.zig`](../src/slopifc/parser/damage.zig)). Results are
+shared between products, except for faces and loops, so shared shapes are searched
+once. The base file keeps its list of damaged records, and an edited revision
+checks only those again.
 
 ### Indexed storage and browser sessions
 

@@ -36,8 +36,9 @@ so callers can release it immediately. Opening indexes the records and checks th
 exchange structure, record boundaries, duplicate IDs and string and binary
 payloads. A malformed number, enumeration or nesting fails with
 `SLOPIFC_PARSE_ERROR` in the call that reads it, and the message names the record.
-Geometry, analytic and clash calls check every value of the file before they use
-any, so that a damaged coordinate never moves or removes something silently.
+Best-effort geometry leaves out the products that need such a record. Other
+geometry, analytic and clash calls fail with it
+([details](geometry-diagnostics.md#damaged-values)).
 [Tables](semantic-queries.md#property-and-column-tables) leave a malformed item
 out and count it.
 

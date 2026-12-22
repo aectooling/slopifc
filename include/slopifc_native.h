@@ -1453,9 +1453,9 @@ const char *slopifc_native_last_error(void);
    boundaries, duplicate IDs and the payload of strings and binaries. Numbers,
    enumerations and nesting are checked by the call that reads them, which then
    returns PARSE_ERROR and names the record in slopifc_native_last_error.
-   slopifc_native_validate reports such a value as a parse failure. Geometry,
-   analytic and clash calls check every value of the file first, so one damaged
-   record fails them all.
+   slopifc_native_validate reports such a value as a parse failure. Best-effort
+   geometry leaves out the products that need such a record and names it in the
+   report. Strict or unreported geometry, analytic and clash calls fail with it.
    An open file may be read from many threads at once. */
 uint32_t slopifc_native_open_path(const uint8_t *path, uint64_t len, SlopIfcFile **out);
 uint32_t slopifc_native_open_bytes(const uint8_t *data, uint64_t len, SlopIfcFile **out);

@@ -388,7 +388,7 @@ function formatEditMessage(error: IfcError): void {
     const reason = nativeEditPrefix.exec(native)?.[1] ?? ''
     const text = geometryReasons[reason] ?? reason.replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase()
     const recovery = geometryRecoveries[error.code]
-    error.message = `Cannot prepare edited geometry: ${text}. ${recovery === undefined ? editRecovery(error.code) : `Recovery: ${recovery}`}`
+    error.message = `Cannot prepare edited geometry: ${text}${error.entityId === undefined ? '' : ` (#${error.entityId})`}. ${recovery === undefined ? editRecovery(error.code) : `Recovery: ${recovery}`}`
     return
   }
   const builder = /; builder ([a-z_]+)/.exec(native)?.[1]

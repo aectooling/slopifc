@@ -38,16 +38,20 @@ pub fn setLastError(comptime fmt: []const u8, args: anytype) void {
     last_err_len = msg.len;
 }
 
-/// What geometry, analytic queries and clash metadata read. On
-/// `UnreadableRecord` the last error already names the record.
-pub fn geometryOf(file: *NativeFile) error{ OutOfMemory, UnreadableRecord }!*IfcFile {
-    return file.geometry() catch |err| {
+/// What geometry, analytic queries and clash metadata read. Only a best-effort
+/// caller gets a file with unreadable records. On `UnreadableRecord` the last
+/// error already names the record.
+pub fn geometryOf(file: *NativeFile, best_effort: bool) error{ OutOfMemory, UnreadableRecord }!*IfcFile {
+    const parsed = file.geometry() catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        if (file.unreadableRecord()) |found| {
-            setLastError("#{d}: {s}", .{ found.id, parse_error.describe(found.reason) });
-        } else setParserError(err);
+        setParserError(err);
         return error.UnreadableRecord;
     };
+    parsed.usable(best_effort) catch |err| {
+        setLastError("#{d}: {s}", .{ parsed.damage.?.id, parse_error.describe(err) });
+        return error.UnreadableRecord;
+    };
+    return parsed;
 }
 
 fn setParserError(err: parse_error.Error) void {

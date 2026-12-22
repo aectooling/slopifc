@@ -12,7 +12,9 @@ const entity = @import("entity_instance.zig");
 const character_decoder = @import("character_decoder.zig");
 const Header_ = @import("header.zig");
 const Header = Header_.Header;
-const RecordStore = @import("record_store.zig").RecordStore;
+const record_store_mod = @import("record_store.zig");
+const RecordStore = record_store_mod.RecordStore;
+pub const Damage = @import("damage.zig").Damage;
 const EntityCursor = @import("entity_cursor.zig").EntityCursor;
 const Schema = @import("../schema/metadata.zig").Schema;
 const exchange_structure = @import("exchange_structure.zig");
@@ -152,6 +154,9 @@ pub const IfcFile = struct {
     record_store: ?*const RecordStore = null,
     record_rows: []u32 = &.{},
     record_rows_sparse: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+    /// Set by a compact projection when a record cannot be read. Such a record
+    /// stays without arguments; `usable` says whether a call may go on.
+    damage: ?*Damage = null,
     /// Dense express-id -> instance-row lookup for ordinary parsed files.
     /// Sparse files use `by_id` instead so one large express id cannot force a
     /// huge allocation. `maxInt(u32)` marks a missing id.
@@ -193,6 +198,7 @@ pub const IfcFile = struct {
         self.allocator.free(self.id_rows);
         self.record_rows_sparse.deinit(self.allocator);
         self.allocator.free(self.record_rows);
+        if (self.damage) |damage| damage.destroy();
 
         self.ids.deinit(self.allocator);
         self.type_ids.deinit(self.allocator);
@@ -213,6 +219,11 @@ pub const IfcFile = struct {
         self.header.deinit();
 
         self.arena.deinit();
+    }
+
+    /// Only best effort can leave out what needs an unreadable record.
+    pub fn usable(self: *const IfcFile, best_effort: bool) Error!void {
+        if (!best_effort) if (self.damage) |damage| return damage.reason;
     }
 
     pub fn instanceCount(self: *const IfcFile) usize {
@@ -712,6 +723,8 @@ pub const IfcFile = struct {
         try self.nested_args_data.ensureTotalCapacity(self.arena.allocator(), 64);
 
         var type_rows = TypeRowCache.init(self);
+        var unreadable: std.ArrayListUnmanaged(record_store_mod.Unreadable) = .empty;
+        defer unreadable.deinit(self.allocator);
         const ProjectState = struct {
             file: *IfcFile,
             store: *const RecordStore,
@@ -720,6 +733,7 @@ pub const IfcFile = struct {
             dense_ids: bool,
             dense_semantic_ids: bool,
             type_rows: *TypeRowCache,
+            unreadable: *std.ArrayListUnmanaged(record_store_mod.Unreadable),
 
             // Chunk into bounded noinline activations so V8 tiers this projection
             // loop up from Liftoff to TurboFan within a single prepare().
@@ -745,7 +759,7 @@ pub const IfcFile = struct {
                     }
                     const record = s.store.recordAt(row) orelse return Error.MalformedToken;
                     if (source_backed) {
-                        if (record_type_id != s.complex_type) try checkRecord(s.file.allocator, record);
+                        if (record_type_id != s.complex_type) checkRecord(s.file.allocator, record) catch |err| try s.note(row, err);
                         continue;
                     }
 
@@ -762,14 +776,11 @@ pub const IfcFile = struct {
                     const args_start = s.file.args_data.items.len;
                     try s.file.args_offsets.append(s.file.allocator, args_start);
 
-                    var tk = Tokenizer.init(record[args_open..]);
-                    const arg_source = try entity.parseArgsInto(
-                        &tk,
-                        s.file.arena.allocator(),
-                        &s.file.args_data,
-                        &s.file.nested_args_data,
-                    );
-                    if (try tk.next() != .semicolon) return Error.MalformedToken;
+                    const arg_source = s.file.parseProjected(record[args_open..]) catch |err| unread: {
+                        try s.note(row, err);
+                        s.file.args_data.shrinkRetainingCapacity(args_start);
+                        break :unread record[args_open..];
+                    };
 
                     try s.file.ids.append(s.file.allocator, id);
                     try s.file.type_ids.append(s.file.allocator, type_id);
@@ -783,6 +794,12 @@ pub const IfcFile = struct {
                     try s.type_rows.append(s.file, type_id, idx);
                 }
             }
+
+            fn note(s: *@This(), row: usize, reason: Error) Error!void {
+                @branchHint(.cold);
+                if (reason == error.OutOfMemory) return reason;
+                try s.unreadable.append(s.file.allocator, .{ .row = @intCast(row), .reason = reason });
+            }
         };
         var project_state = ProjectState{
             .file = self,
@@ -792,6 +809,7 @@ pub const IfcFile = struct {
             .dense_ids = dense_ids,
             .dense_semantic_ids = dense_semantic_ids,
             .type_rows = &type_rows,
+            .unreadable = &unreadable,
         };
         var row: usize = 0;
         while (row < count) {
@@ -801,6 +819,24 @@ pub const IfcFile = struct {
         }
 
         try self.args_offsets.append(self.allocator, self.args_data.items.len);
+        for (try store.keepUnreadable(unreadable.items)) |found| {
+            try Damage.note(&self.damage, self.allocator, self, recordOf, store.express_ids.at(found.row), found.reason);
+        }
+        if (self.damage) |damage| try damage.settle(self);
+    }
+
+    fn recordOf(context: *const anyopaque, id: u64) ?Damage.Record {
+        const self: *const IfcFile = @ptrCast(@alignCast(context));
+        const instance = self.byId(id) orelse return null;
+        return .{ .type_name = instance.type_name, .text = instance.source };
+    }
+
+    /// The arguments and the `;` of one record that a projection parses.
+    fn parseProjected(self: *IfcFile, text: []const u8) Error![]const u8 {
+        var tk = Tokenizer.init(text);
+        const source = try entity.parseArgsInto(&tk, self.arena.allocator(), &self.args_data, &self.nested_args_data);
+        if (try tk.next() != .semicolon) return Error.MalformedToken;
+        return source;
     }
 
     /// Project semantic rows supplied in saved order by a live revision view.
@@ -867,7 +903,6 @@ pub const IfcFile = struct {
             if (row.type_id >= interned.len) continue;
             if (row.source_backed) {
                 if (row.base_row) |base_row| {
-                    try checkRecord(self.allocator, store.recordAt(base_row) orelse return Error.MalformedToken);
                     if (dense_ids) {
                         self.record_rows[@intCast(row.id)] = base_row;
                     } else if (bounds.dense_rows) {
@@ -887,8 +922,12 @@ pub const IfcFile = struct {
             const args_open = findArgsOpen(row.record) orelse return Error.MalformedToken;
             const args_start = self.args_data.items.len;
             try self.args_offsets.append(self.allocator, args_start);
-            var tk = Tokenizer.init(row.record[args_open..]);
-            const arg_source = try entity.parseArgsInto(&tk, self.arena.allocator(), &self.args_data, &self.nested_args_data);
+            const arg_source = self.parseProjected(row.record[args_open..]) catch |err| unread: {
+                const damage = self.damage orelse return err;
+                if (!damage.known.contains(row.id)) return err;
+                self.args_data.shrinkRetainingCapacity(args_start);
+                break :unread row.record[args_open..];
+            };
             try self.ids.append(self.allocator, row.id);
             try self.type_ids.append(self.allocator, type_id);
             try self.sources.append(self.allocator, arg_source);
@@ -1623,9 +1662,23 @@ fn isSourceBackedTopology(type_slice: []const u8) bool {
     };
 }
 
-/// Fails when `record`, one that stays in the source, holds a value that cannot
-/// be read. Its cursors only find such a value missing, which would draw a point
-/// at the origin or leave a face out, so projections check each record once.
+/// The records of `store` that cannot be read, from the projection that found
+/// them or else from a scan. They do not change, so the store keeps them.
+pub fn unreadableRecords(store: *const RecordStore) Error![]const record_store_mod.Unreadable {
+    if (store.unreadable.load(.acquire)) |found| return found.items;
+    var unreadable: std.ArrayListUnmanaged(record_store_mod.Unreadable) = .empty;
+    defer unreadable.deinit(store.allocator);
+    for (0..store.count()) |row| {
+        if ((store.typeAt(row) orelse continue).len == 0) continue;
+        checkRecord(store.allocator, store.recordAt(row).?) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            try unreadable.append(store.allocator, .{ .row = @intCast(row), .reason = err });
+        };
+    }
+    return store.keepUnreadable(unreadable.items);
+}
+
+/// Fails when `record` holds a value that cannot be read.
 pub fn checkRecord(allocator: std.mem.Allocator, record: []const u8) Error!void {
     const args_open = IfcFile.findArgsOpen(record) orelse return Error.MalformedToken;
     if (isPlainArguments(record[args_open..])) return;
@@ -1684,7 +1737,13 @@ fn isPlainArguments(text: []const u8) bool {
                 if (i == start or i >= text.len or text[i] != '.') return false;
                 i += 1;
             },
-            '$' => i += 1,
+            '$', '*' => i += 1,
+            '\'' => {
+                // An escape in the string needs the parser.
+                i = std.mem.indexOfAnyPos(u8, text, i + 1, "'\\") orelse return false;
+                if (text[i] != '\'') return false;
+                i += 1;
+            },
             else => return false,
         }
         while (true) : (i += 1) {
@@ -1902,7 +1961,7 @@ test "a point with more than three coordinates is its first three, parsed or in 
 }
 
 test "the quick check accepts nothing that the parser refuses" {
-    const pieces = [_][]const u8{ "(", ")", ",", "1", "-", "+", ".", "2.5", "E", "e", "#", "7", "$", "*", ".T.", ".x.", " ", "\n", ";", "'a'", "/**/", "1.E400", "123456789012345678", "0" };
+    const pieces = [_][]const u8{ "(", ")", ",", "1", "-", "+", ".", "2.5", "E", "e", "#", "7", "$", "*", ".T.", ".x.", " ", "\n", ";", "'a'", "'b;,'", "''", "\\", "/**/", "1.E400", "123456789012345678", "0" };
     var random: std.Random.DefaultPrng = .init(7);
     var accepted: usize = 0;
     for (0..200_000) |_| {

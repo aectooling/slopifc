@@ -549,7 +549,10 @@ class File:
         context = _NativeOwner(_OWNED_ANALYTIC_CONTEXT, borrows=handle)
         result = _NativeOwner(_OWNED_ANALYTIC_RESULT)
         try:
-            _check_query(_lib.slopifc_analytic_context_create(handle, ctypes.byref(context.pointer)))
+            status = _lib.slopifc_analytic_context_create(handle, ctypes.byref(context.pointer))
+            if status == 3:  # The file cannot be drawn: as from prepare_geometry.
+                raise ValueError(_last_error())
+            _check_query(status)
             _check_query(_lib.slopifc_analytic_query(context.pointer, ids, len(ids), mask, None, ctypes.byref(result.pointer)))
             pointer, length = _c_void(), _c_u64()
             _check_query(_lib.slopifc_analytic_json(result.pointer, ctypes.byref(pointer), ctypes.byref(length)))

@@ -24,6 +24,7 @@ const requireBaseModel = @import("model.zig").requireBaseModel;
 const requireModel = @import("model.zig").requireModel;
 const semanticRowForExpressId = @import("model.zig").semanticRowForExpressId;
 const semantic_features_all = @import("types.zig").semantic_features_all;
+const unreadableRecord = @import("model.zig").unreadableRecord;
 const validSlice = @import("memory.zig").validSlice;
 const validateMetadataProjection = @import("metadata_projection.zig").validateMetadataProjection;
 const validateOutput = @import("memory.zig").validateOutput;
@@ -274,7 +275,7 @@ fn prepareSelectedImpl(handle: u32, flags: u32, selected: ?[]const u64) i32 {
         buildRender(model, flags, selected, &failure) catch |err| {
             return switch (err) {
                 error.OutOfMemory => outOfMemory(),
-                error.Parse => fail(.parse, "could not parse IFC geometry input", .{}),
+                error.Parse => if (model.projection_file) |file| unreadableRecord(file) else fail(.parse, "could not parse IFC geometry input", .{}),
                 // Render byte/count limits, or a strict per-product work limit.
                 error.GeometryTooLarge => if (failure.product_id != 0)
                     fail(.range, "geometry preparation exceeded a resource limit at IFC #{d} (item #{d})", .{ failure.product_id, failure.item_id })
@@ -310,6 +311,7 @@ const GeometryFailure = struct {
 
 fn buildRender(model: *Model, flags: u32, selected: ?[]const u64, failure: *GeometryFailure) render_impl.BuildError!void {
     const geom_file = model.projection(false) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.Parse;
+    geom_file.usable(if (model.geometry_diagnostics) |owned| owned.report.mode == .best_effort else false) catch return error.Parse;
     // Diagnostics off prepares as best effort; this summary only names a failure.
     var unreported: geometry_report.diagnostics.Report = .{};
     const report = if (model.geometry_diagnostics) |owned| &owned.report else &unreported;

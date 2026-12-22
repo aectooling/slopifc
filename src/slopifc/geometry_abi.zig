@@ -69,7 +69,6 @@ pub fn fail(err: anyerror) u32 {
     if (err != error.UnreadableRecord) c.setLastError("geometry preparation failed: {s}", .{@errorName(err)});
     return switch (err) {
         error.InvalidOptions => 1,
-        // The first call that needs geometry checks every value of the file.
         error.UnsupportedSchema, error.Parse, error.UnreadableRecord => 3,
         error.OutOfMemory => 5,
         error.Cancelled => 7,
@@ -122,9 +121,9 @@ fn prepare(file: ?*File, options: ?*const Options, cancellation: ?*const std.ato
 }
 
 /// The entities that geometry reads. Open did not look at values, so this is
-/// where a malformed one stops the file from being drawn.
+/// where a malformed one stops a call that cannot report what it left out.
 fn parsed(file: *File, report: ?*reports.diagnostics.Report) !*IfcFile {
-    return c.geometryOf(file) catch |err| {
+    return c.geometryOf(file, report != null and report.?.mode == .best_effort) catch |err| {
         if (report) |r| r.fatal(if (err == error.OutOfMemory) .out_of_memory else .invalid_geometry);
         return err;
     };

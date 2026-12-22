@@ -272,7 +272,10 @@ fn convertGeometry(allocator: std.mem.Allocator, borrow: *const pin.Borrow, form
     // Hook mode: topology resolves through the binding below, so no window.
     var window: ?scoped.Window = null;
     defer if (window) |*w| w.deinit();
+    file.damage = try scoped.damageOf(allocator, borrow);
+    try file.usable(if (geom_options.diagnostics) |report| report.mode == .best_effort else false);
     try scoped.projectFull(allocator, &file, borrow, .hook, &window);
+    if (file.damage) |damage| try damage.settle(&file);
     // The compact projection classifies the base; the saved bytes decide.
     var scan = try EncodingScan.init(borrow);
     var rows = borrow.rows();
@@ -291,7 +294,7 @@ fn convertGeometry(allocator: std.mem.Allocator, borrow: *const pin.Borrow, form
         return err;
     };
     if (topology.closed.load(.acquire)) return error.ClosedModel;
-    if (topology.failure) |err| return err;
+    if (topology.allocation_failed) return error.OutOfMemory;
     detachSkipNames(&result, borrow.schema());
     return result;
 }

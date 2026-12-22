@@ -6,6 +6,7 @@ const a = t.allocator;
 const sg = @import("scoped_geometry_test.zig");
 const live = @import("../live_geometry.zig");
 const scoped = @import("scoped_geometry.zig");
+const pin = @import("pin.zig");
 const batches = @import("../geometry_batches.zig");
 const prepared = @import("../geom/prepared_geometry.zig");
 const parser = @import("../parser/parser.zig");
@@ -28,12 +29,16 @@ const Run = struct {
 };
 
 fn stream(revision: *sg.Revision, owner: *sg.Owner, options: live.Windows.Create) !Run {
+    return streamSnapshot(revision.snapshot, owner, options);
+}
+
+fn streamSnapshot(snapshot: *pin.Snapshot, owner: *sg.Owner, options: live.Windows.Create) !Run {
     var run: Run = .{};
     errdefer run.deinit();
     var create = options;
     create.index = &owner.base;
     var stats: live.StreamStats = .{};
-    const windows = try live.Windows.create(a, revision.snapshot, create, &stats);
+    const windows = try live.Windows.create(a, snapshot, create, &stats);
     defer windows.destroy();
     while (true) switch (try windows.next()) {
         .batch => |batch| {
@@ -201,6 +206,46 @@ test "building scope selects non-element bodies in edited stream windows" {
     var analytical = try stream(&revision, &owner, .{ .flags = prepared.prepare_flag_scope_analytical, .index = undefined });
     defer analytical.deinit();
     try t.expectEqual(@as(u64, 2), analytical.stats.rendered_products);
+}
+
+test "every window of a stream leaves out only what needs an unreadable record" {
+    const body = @embedFile("../testing/unreadable-values.ifc.txt");
+    const at = std.mem.indexOf(u8, body, "(30.,").?;
+    const bytes = try std.mem.concat(a, u8, &.{ body[0..at], "(nan,", body[at + "(30.,".len ..] });
+    defer a.free(bytes);
+    var whole = try sg.Owner.open(body);
+    defer whole.deinit();
+    var owner = try sg.Owner.open(bytes);
+    defer owner.deinit();
+    const snapshot = try owner.model.acquire();
+    defer snapshot.releaseLocked();
+    const kept = [_]u64{ 90, 91, 92, 95 };
+    for ([_]usize{ 1, 1 << 20 }) |window_bytes| for (sg.modes) |topology| for ([_]?live.StreamMode{ null, .walk }) |forced| {
+        if (forced != null and topology == .hook) continue;
+        var options: live.Windows.Create = .{ .flags = flags, .index = undefined, .topology = topology, .mode = forced, .window_bytes = window_bytes };
+        var run = try streamSnapshot(snapshot, &owner, options);
+        defer run.deinit();
+        var ids: std.ArrayList(u64) = .empty;
+        defer ids.deinit(a);
+        for (run.batches.items) |batch| for (batch.result.render_storage.instance_entity_indices) |entity| {
+            try ids.append(a, batch.result.render_storage.entity_express_ids[entity]);
+        };
+        std.mem.sort(u64, ids.items, {}, std.sort.asc(u64));
+        try t.expectEqualSlices(u64, &kept, ids.items);
+        // The shapes are those of the undamaged file.
+        const intact = try whole.model.acquire();
+        defer intact.releaseLocked();
+        var borrow = try pin.Borrow.begin(intact);
+        defer borrow.end();
+        var frame = run.frame;
+        var expected = try scoped.prepare(Impl, a, &borrow, .{ .flags = flags, .scope = .full, .frame = &frame });
+        defer expected.result.render_storage.deinit(a);
+        for (run.batches.items) |batch| for (batch.result.render_storage.entity_express_ids) |id| {
+            try sg.expectProductSlice(&expected.result, &batch.result, id);
+        };
+        options.batch.mode = .strict;
+        try t.expectError(error.MalformedToken, streamSnapshot(snapshot, &owner, options));
+    };
 }
 
 test "a stream equals save/reopen product by product across edits and modes" {
