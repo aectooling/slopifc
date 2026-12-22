@@ -7,8 +7,9 @@
 > example uses only that public package.
 
 `src/slopifc/wasm_abi.zig` is the dedicated browser ABI. It compiles to
-`wasm32-freestanding` and uses `std.heap.wasm_allocator`; each opened package
-model gets an independent module instance and memory.
+`wasm32-freestanding`; each opened package model gets an independent module
+instance and memory. One heap (`src/slopifc/wasm/page_heap.zig`) serves the
+whole instance.
 
 ## Memory and errors
 
@@ -21,6 +22,9 @@ and may rise.
 - `initialMemoryPages` below the floor is raised to it.
 - `maximumMemoryPages` below the floor makes `createSlopIfc()` throw
   `IfcInvalidArgumentError` naming the required minimum.
+- Memory grows in steps of 1/16 of its current size (1 to 64 MiB), or by the
+  exact need when a step does not fit under the maximum. Freed pages are reused
+  for any later size, but an instance never returns memory to the host.
 - Without `maximumMemoryPages`, memory is capped at 65,535 pages, one page short
   of 4 GiB, so an overflow always traps.
 

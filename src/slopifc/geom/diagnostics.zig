@@ -674,7 +674,7 @@ pub const Product = struct {
     } = null,
 
     fn pendingAllocator() std.mem.Allocator {
-        return if (builtin.target.cpu.arch == .wasm32) std.heap.wasm_allocator else std.heap.page_allocator;
+        return if (builtin.target.cpu.arch == .wasm32) @import("../wasm/page_heap.zig").allocator else std.heap.page_allocator;
     }
 
     fn commit(self: *Product) void {

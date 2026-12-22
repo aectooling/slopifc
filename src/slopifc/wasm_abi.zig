@@ -94,6 +94,7 @@ comptime {
 // Test helpers depend on exports; production modules never import them.
 comptime {
     if (@import("builtin").is_test) {
+        _ = @import("wasm/page_heap.zig");
         _ = @import("wasm/entity_exports_test.zig");
         _ = @import("wasm/edit_exports_test.zig");
         _ = @import("wasm/overlay_test.zig");

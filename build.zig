@@ -193,7 +193,7 @@ pub fn build(b: *std.Build) void {
     const py_release_step = b.step("python-release", "Build the Python ctypes shared library for a wheel");
     py_release_step.dependOn(&py_release_install_lib.step);
 
-    // Browser WASM ABI (wasm_allocator; PIC required by wasm-ld)
+    // Browser WASM ABI (PIC required by wasm-ld)
     const wasm_target = b.resolveTargetQuery(.{
         .cpu_arch = .wasm32,
         .os_tag = .freestanding,

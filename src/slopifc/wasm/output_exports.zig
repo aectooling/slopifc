@@ -453,7 +453,6 @@ pub export fn slopifc_wasm_convert_reported(
 }
 
 /// Release exactly the pointer and length returned by reported conversion, once.
-/// Reports use the reusable allocator, not slopifc_wasm_free's source-only pages.
 pub export fn slopifc_wasm_report_free(ptr: ?[*]u8, len: u32) i32 {
     if (ptr == null and len == 0) return ok;
     const bytes = ptr orelse return fail(.invalid_argument, "null report allocation", .{});

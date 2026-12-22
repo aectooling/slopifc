@@ -4,7 +4,7 @@ const compare = @import("compare_exports.zig");
 const pin = @import("../edit/pin.zig");
 const types = @import("types.zig");
 const mem = @import("memory.zig");
-const a = std.heap.wasm_allocator;
+const a = @import("page_heap.zig").allocator;
 var report: []u8 = &.{};
 pub export fn slopifc_wasm_edit_ids_abi_version() u32 {
     return 1;

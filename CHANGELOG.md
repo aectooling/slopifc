@@ -15,6 +15,9 @@
 - WebAssembly: a page that only uses worker sessions no longer bundles the engine: 192 KB of JavaScript instead of
   906 KB. The engine loads the first time it runs on the page's own thread.
 - WebAssembly: the package no longer ships source maps. They pointed at TypeScript files that are not in it.
+- WebAssembly: one heap serves the whole module. It reuses freed memory for any later size and grows in larger steps. On a 187 MB model, JSON export and validation need less than half the memory, and OBJ export is more than three times faster in Chromium and Node, where growing memory is slow. Firefox speed is unchanged.
+- Parsed files reserve what they need instead of up to 2.5 times as much, in every binding.
+- WebAssembly: `IfcCompareOwnerStats` no longer has `freeRegionBytes`; released stores return their memory to the heap.
 
 ## 0.2.3
 

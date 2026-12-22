@@ -259,7 +259,7 @@ fn brepStatus(err: anyerror) types.Status {
 
 /// Begin, stage, commit and fill the result. `stage` returns the map ID or 0.
 fn run(handle: u32, model: *models.Model, flags: u32, ids: []u64, out: *align(1) Result, comptime builder: Builder, context: anytype) i32 {
-    const before_grows = memory.grow_calls;
+    const before_grows = memory.growCalls();
     const before_grow_ms = memory.bulk_grow_ms;
     memory.bulk_clock = if (types.is_wasm and flags & timing_flag != 0) mesh.clock else null;
     defer memory.bulk_clock = null;
@@ -294,7 +294,7 @@ fn run(handle: u32, model: *models.Model, flags: u32, ids: []u64, out: *align(1)
         .metrics = .{
             .upper_bound = metrics.upper_bound,
             .body_bytes = metrics.body_bytes,
-            .grow_calls = memory.grow_calls - before_grows,
+            .grow_calls = memory.growCalls() - before_grows,
             .committed_bytes = @as(u64, mem.noteWasmPages()) * memory.page,
             .committed_slack = memory.committedSlack(),
             .grow_ms = memory.bulk_grow_ms - before_grow_ms,
@@ -548,7 +548,7 @@ pub export fn slopifc_wasm_edit_byog(handle: u32, request: *align(1) const ByogR
     const maps = outputIds(&ranges, r.maps, out) orelse return invalid(.byog, "maps");
     const begin = editing.slopifc_wasm_edit_begin(handle);
     if (begin != types.ok) return begin;
-    var arena = std.heap.ArenaAllocator.init(mem.edit_allocator);
+    var arena = std.heap.ArenaAllocator.init(mem.abi_allocator);
     defer arena.deinit();
     if (r.flags & 2 != 0) model.overlay.?.bulk_cancellation = mesh.hostCancellation();
     defer model.overlay.?.bulk_cancellation = null;

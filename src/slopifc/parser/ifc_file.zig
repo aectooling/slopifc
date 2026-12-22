@@ -15,6 +15,7 @@ const RecordStore = @import("record_store.zig").RecordStore;
 const EntityCursor = @import("entity_cursor.zig").EntityCursor;
 const Schema = @import("../schema/metadata.zig").Schema;
 const exchange_structure = @import("exchange_structure.zig");
+const SlabArena = @import("slab_arena.zig");
 
 const EntityInstance = entity.EntityInstance;
 const Argument = entity.Argument;
@@ -152,7 +153,7 @@ pub const IfcFile = struct {
     source_name: []const u8,
     encoding: character_decoder.Encoding = .ascii,
     /// Arena for per-instance argument storage; freed wholesale in `deinit`.
-    arena: std.heap.ArenaAllocator,
+    arena: SlabArena,
     header: Header,
     /// SoA instance columns. `args_data` is arena-backed; `args_offsets` has a sentinel.
     ids: std.ArrayListUnmanaged(u64) = .empty,
@@ -196,7 +197,7 @@ pub const IfcFile = struct {
     pub fn init(allocator: std.mem.Allocator, source_name: []const u8) IfcFile {
         return .{
             .allocator = allocator,
-            .arena = std.heap.ArenaAllocator.init(allocator),
+            .arena = SlabArena.init(allocator),
             .source = &[_]u8{},
             .source_name = source_name,
             .header = Header.init(allocator),
@@ -657,26 +658,26 @@ pub const IfcFile = struct {
             } else {
                 try @call(.always_inline, @TypeOf(self.by_id).ensureTotalCapacity, .{ &self.by_id, self.allocator, try capacity32(count) });
             }
-            try @call(.always_inline, @TypeOf(self.ids).ensureTotalCapacity, .{ &self.ids, self.allocator, count });
-            try @call(.always_inline, @TypeOf(self.type_ids).ensureTotalCapacity, .{ &self.type_ids, self.allocator, count });
-            try @call(.always_inline, @TypeOf(self.sources).ensureTotalCapacity, .{ &self.sources, self.allocator, count });
-            try @call(.always_inline, @TypeOf(self.args_offsets).ensureTotalCapacity, .{ &self.args_offsets, self.allocator, count + 1 });
+            try @call(.always_inline, @TypeOf(self.ids).ensureTotalCapacityPrecise, .{ &self.ids, self.allocator, count });
+            try @call(.always_inline, @TypeOf(self.type_ids).ensureTotalCapacityPrecise, .{ &self.type_ids, self.allocator, count });
+            try @call(.always_inline, @TypeOf(self.sources).ensureTotalCapacityPrecise, .{ &self.sources, self.allocator, count });
+            try @call(.always_inline, @TypeOf(self.args_offsets).ensureTotalCapacityPrecise, .{ &self.args_offsets, self.allocator, count + 1 });
         }
         // Same initial capacity as the eager parser: `typeCounts` iterates this map.
         try @call(.always_inline, @TypeOf(self.by_type).ensureTotalCapacity, .{ &self.by_type, self.allocator, 256 });
         const arena = self.arena.allocator();
         const typed = bounds.points + bounds.face_outer_bounds + bounds.polyloops + bounds.faces;
         // Reserve the per-row slots first so small argument slabs can share their arena block.
-        try @call(.always_inline, @TypeOf(self.typed_slots).ensureTotalCapacity, .{ &self.typed_slots, arena, count + 1 });
-        try @call(.always_inline, @TypeOf(self.args_data).ensureTotalCapacity, .{ &self.args_data, arena, @max((count -| typed) * 8, 1024) });
+        try @call(.always_inline, @TypeOf(self.typed_slots).ensureTotalCapacityPrecise, .{ &self.typed_slots, arena, count + 1 });
+        try @call(.always_inline, @TypeOf(self.args_data).ensureTotalCapacityPrecise, .{ &self.args_data, arena, @max((count -| typed) * 8, 1024) });
         try @call(.always_inline, @TypeOf(self.nested_args_data).ensureTotalCapacity, .{ &self.nested_args_data, arena, 64 });
-        try @call(.always_inline, @TypeOf(self.cartesian_points).ensureTotalCapacity, .{ &self.cartesian_points, arena, @max(bounds.points, 1024) });
-        try @call(.always_inline, @TypeOf(self.face_outer_bounds).ensureTotalCapacity, .{ &self.face_outer_bounds, arena, @max(bounds.face_outer_bounds, 1024) });
-        try @call(.always_inline, @TypeOf(self.poly_loop_off).ensureTotalCapacity, .{ &self.poly_loop_off, arena, @max(bounds.polyloops + 1, 1024) });
-        try @call(.always_inline, @TypeOf(self.face_off).ensureTotalCapacity, .{ &self.face_off, arena, @max(bounds.faces + 1, 1024) });
+        try @call(.always_inline, @TypeOf(self.cartesian_points).ensureTotalCapacityPrecise, .{ &self.cartesian_points, arena, @max(bounds.points, 1024) });
+        try @call(.always_inline, @TypeOf(self.face_outer_bounds).ensureTotalCapacityPrecise, .{ &self.face_outer_bounds, arena, @max(bounds.face_outer_bounds, 1024) });
+        try @call(.always_inline, @TypeOf(self.poly_loop_off).ensureTotalCapacityPrecise, .{ &self.poly_loop_off, arena, @max(bounds.polyloops + 1, 1024) });
+        try @call(.always_inline, @TypeOf(self.face_off).ensureTotalCapacityPrecise, .{ &self.face_off, arena, @max(bounds.faces + 1, 1024) });
         const ref_hint = @max(@max(bounds.polyloops, bounds.faces) * 8, 1024);
-        try @call(.always_inline, @TypeOf(self.poly_loop_refs).ensureTotalCapacity, .{ &self.poly_loop_refs, arena, ref_hint });
-        try @call(.always_inline, @TypeOf(self.face_refs).ensureTotalCapacity, .{ &self.face_refs, arena, ref_hint });
+        try @call(.always_inline, @TypeOf(self.poly_loop_refs).ensureTotalCapacityPrecise, .{ &self.poly_loop_refs, arena, ref_hint });
+        try @call(.always_inline, @TypeOf(self.face_refs).ensureTotalCapacityPrecise, .{ &self.face_refs, arena, ref_hint });
 
         var type_rows: TypeRowCache = .{};
         while (try rows.next()) |record| {
@@ -760,13 +761,13 @@ pub const IfcFile = struct {
             } else {
                 try self.by_id.ensureTotalCapacity(self.allocator, try capacity32(semantic_count));
             }
-            try self.ids.ensureTotalCapacity(self.allocator, semantic_count);
-            try self.type_ids.ensureTotalCapacity(self.allocator, semantic_count);
-            try self.sources.ensureTotalCapacity(self.allocator, semantic_count);
-            try self.args_offsets.ensureTotalCapacity(self.allocator, semantic_count + 1);
+            try self.ids.ensureTotalCapacityPrecise(self.allocator, semantic_count);
+            try self.type_ids.ensureTotalCapacityPrecise(self.allocator, semantic_count);
+            try self.sources.ensureTotalCapacityPrecise(self.allocator, semantic_count);
+            try self.args_offsets.ensureTotalCapacityPrecise(self.allocator, semantic_count + 1);
         }
         try self.by_type.ensureTotalCapacity(self.allocator, 256);
-        try self.args_data.ensureTotalCapacity(self.arena.allocator(), @max(semantic_count * 5, 1024));
+        try self.args_data.ensureTotalCapacityPrecise(self.arena.allocator(), @max(semantic_count * 5, 1024));
         try self.nested_args_data.ensureTotalCapacity(self.arena.allocator(), 64);
 
         var type_rows = TypeRowCache.init(self);
@@ -900,13 +901,13 @@ pub const IfcFile = struct {
         const hint = bounds.semantic_hint;
         if (hint != 0) {
             try self.by_id.ensureTotalCapacity(self.allocator, try capacity32(hint));
-            try self.ids.ensureTotalCapacity(self.allocator, hint);
-            try self.type_ids.ensureTotalCapacity(self.allocator, hint);
-            try self.sources.ensureTotalCapacity(self.allocator, hint);
-            try self.args_offsets.ensureTotalCapacity(self.allocator, hint + 1);
+            try self.ids.ensureTotalCapacityPrecise(self.allocator, hint);
+            try self.type_ids.ensureTotalCapacityPrecise(self.allocator, hint);
+            try self.sources.ensureTotalCapacityPrecise(self.allocator, hint);
+            try self.args_offsets.ensureTotalCapacityPrecise(self.allocator, hint + 1);
         }
         try self.by_type.ensureTotalCapacity(self.allocator, 256);
-        try self.args_data.ensureTotalCapacity(self.arena.allocator(), @max(hint * 8, 1024));
+        try self.args_data.ensureTotalCapacityPrecise(self.arena.allocator(), @max(hint * 8, 1024));
         try self.nested_args_data.ensureTotalCapacity(self.arena.allocator(), 64);
 
         // Intern each schema type once, on its first semantic row, as
@@ -1114,25 +1115,25 @@ pub const IfcFile = struct {
             } else {
                 try self.by_id.ensureTotalCapacity(self.allocator, try capacity32(est_count));
             }
-            try self.ids.ensureTotalCapacity(self.allocator, est_count);
-            try self.type_ids.ensureTotalCapacity(self.allocator, est_count);
-            try self.sources.ensureTotalCapacity(self.allocator, est_count);
-            try self.args_offsets.ensureTotalCapacity(self.allocator, est_count + 1);
+            try self.ids.ensureTotalCapacityPrecise(self.allocator, est_count);
+            try self.type_ids.ensureTotalCapacityPrecise(self.allocator, est_count);
+            try self.sources.ensureTotalCapacityPrecise(self.allocator, est_count);
+            try self.args_offsets.ensureTotalCapacityPrecise(self.allocator, est_count + 1);
         }
         try self.by_type.ensureTotalCapacity(self.allocator, 256);
         const non_typed_est = est_count -| counts.typedTotal();
         const args_hint = @min(non_typed_est * 8, data.len / min_argument_bytes);
-        try self.args_data.ensureTotalCapacity(self.arena.allocator(), @max(args_hint, 1024));
+        try self.args_data.ensureTotalCapacityPrecise(self.arena.allocator(), @max(args_hint, 1024));
         try self.nested_args_data.ensureTotalCapacity(self.arena.allocator(), 64);
 
-        try self.typed_slots.ensureTotalCapacity(self.arena.allocator(), est_count + 1);
-        try self.cartesian_points.ensureTotalCapacity(self.arena.allocator(), @max(counts.points, 1024));
-        try self.face_outer_bounds.ensureTotalCapacity(self.arena.allocator(), @max(counts.face_outer_bounds, 1024));
-        try self.poly_loop_off.ensureTotalCapacity(self.arena.allocator(), @max(counts.polyloops + 1, 1024));
-        try self.face_off.ensureTotalCapacity(self.arena.allocator(), @max(counts.faces + 1, 1024));
+        try self.typed_slots.ensureTotalCapacityPrecise(self.arena.allocator(), est_count + 1);
+        try self.cartesian_points.ensureTotalCapacityPrecise(self.arena.allocator(), @max(counts.points, 1024));
+        try self.face_outer_bounds.ensureTotalCapacityPrecise(self.arena.allocator(), @max(counts.face_outer_bounds, 1024));
+        try self.poly_loop_off.ensureTotalCapacityPrecise(self.arena.allocator(), @max(counts.polyloops + 1, 1024));
+        try self.face_off.ensureTotalCapacityPrecise(self.arena.allocator(), @max(counts.faces + 1, 1024));
         const ref_hint = @max(@min(@max(counts.polyloops, counts.faces) * 8, data.len / min_reference_bytes), 1024);
-        try self.poly_loop_refs.ensureTotalCapacity(self.arena.allocator(), ref_hint);
-        try self.face_refs.ensureTotalCapacity(self.arena.allocator(), ref_hint);
+        try self.poly_loop_refs.ensureTotalCapacityPrecise(self.arena.allocator(), ref_hint);
+        try self.face_refs.ensureTotalCapacityPrecise(self.arena.allocator(), ref_hint);
 
         var type_rows = TypeRowCache.init(self);
         while (true) {

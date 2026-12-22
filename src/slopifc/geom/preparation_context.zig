@@ -71,7 +71,7 @@ pub const PreparationContext = struct {
 /// built single-threaded; native exporters use libc's thread-safe allocator.
 pub fn targetAllocator() std.mem.Allocator {
     return if (builtin.target.cpu.arch.isWasm())
-        std.heap.wasm_allocator
+        @import("../wasm/page_heap.zig").allocator
     else
         std.heap.c_allocator;
 }

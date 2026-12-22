@@ -104,8 +104,7 @@ pub const TypeLookup = struct {
 pub const RecordStore = struct {
     allocator: std.mem.Allocator,
     /// Whether `owned` was allocated by `allocator` and must be returned to it.
-    /// WASM source ingestion can adopt an exact-page allocation whose lifetime
-    /// is the containing linear memory instead.
+    /// A Compare store owns its source region itself.
     owns_source_allocation: bool = true,
     /// Original allocation; may be wider than `source` when a UTF-8 BOM was stripped.
     owned: []u8,
@@ -187,8 +186,7 @@ pub const RecordStore = struct {
         return initEditIndex(allocator, source, lookup, false, true, cancellation);
     }
 
-    /// Adopt source bytes whose storage is released with the surrounding host
-    /// memory rather than through `allocator.free`.
+    /// Index source bytes that the caller releases after `deinit`.
     pub fn initAdoptedWithLookup(
         allocator: std.mem.Allocator,
         owned_source: []u8,

@@ -172,7 +172,7 @@ pub export fn slopifc_wasm_edit_create_typed(handle: u32, type_id: u32, version:
         overlay.abort();
         return mem.fail(.range, "edit entity type ID {d} is out of range", .{type_id});
     }
-    var decoded = values.decodeAttributes(mem.edit_allocator, ptr[0..len]) catch |err| {
+    var decoded = values.decodeAttributes(mem.abi_allocator, ptr[0..len]) catch |err| {
         overlay.abort();
         return failure(err);
     };
@@ -189,7 +189,7 @@ pub export fn slopifc_wasm_edit_set_typed(handle: u32, express_id: u64, attribut
     };
     const overlay = pending(model) catch |err| return failure(err);
     if (valueInput(overlay, version, ptr, len)) |s| return s;
-    var decoded = values.decodeBorrowed(mem.edit_allocator, ptr[0..len]) catch |err| {
+    var decoded = values.decodeBorrowed(mem.abi_allocator, ptr[0..len]) catch |err| {
         overlay.abort();
         return failure(err);
     };
@@ -402,7 +402,7 @@ pub export fn slopifc_wasm_edit_revision(handle: u32, out_revision: *align(1) u6
 pub export fn slopifc_wasm_edit_memory_limit(pages: u32) i32 {
     edit_memory.last_request = 0;
     if (pages == 0 or pages > 65536) return mem.fail(.invalid_argument, "invalid edit memory page limit", .{});
-    edit_memory.maximum_pages = pages;
+    edit_memory.setMaximumPages(pages);
     return ok;
 }
 pub export fn slopifc_wasm_edit_clear_history_preflight(handle: u32, out: *align(1) edit.EditOverlay.ClearPreflight) i32 {
@@ -887,7 +887,7 @@ fn helperRequest(model: *Model, operation: u32, decoded: values.Value, entropy_r
     try ensureState(model);
     try model.beginTransaction(overlay_allocator);
     errdefer model.abortTransaction();
-    var scratch: std.heap.ArenaAllocator = .init(mem.edit_allocator);
+    var scratch: std.heap.ArenaAllocator = .init(mem.abi_allocator);
     defer scratch.deinit();
     const a = scratch.allocator();
     // Adding a set needs no reference index: its checks scan the relationships.
@@ -984,7 +984,7 @@ pub export fn slopifc_wasm_edit_properties(handle: u32, operation: u32, version:
         output = rows[0..capacity];
         revision_out = @ptrFromInt(address + 8);
     }
-    var decoded = values.decode(mem.edit_allocator, ptr[0..len]) catch |err| return failure(err);
+    var decoded = values.decode(mem.abi_allocator, ptr[0..len]) catch |err| return failure(err);
     defer decoded.deinit();
     var entropy_required: usize = 0;
     var context: HelperFailure = .{};

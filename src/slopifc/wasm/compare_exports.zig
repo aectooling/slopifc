@@ -21,8 +21,8 @@
 //!   never in `Model`, `IfcFile` or `EditState`, and close needs no hook:
 //!   a job checks the model's address and open generation before each read.
 //! - The object has its own error buffer (`slopifc_wasm_edit_compare_last_error`)
-//!   and allocator state (`std.heap.wasm_allocator`, charged to the job or
-//!   store counter below).
+//!   but allocates from the instance's one heap through hidden symbols
+//!   (`page_heap.zig`), charged to the job or store counter below.
 //!
 //! Lifetimes. A job keeps a retained view handle per model endpoint (closing
 //! the model releases it with every other view) and a reference per store.
@@ -31,10 +31,8 @@
 //! of the job return `compare: ClosedModel`; bytes already copied by the host
 //! stay valid.
 //!
-//! Source regions. Store sources use exact linear-memory pages, as model
-//! sources do (`memory.allocSourceBytes`), because the WASM allocator rounds
-//! large requests to a power of two. Linear memory never shrinks, so a
-//! released region is kept and reused by the next store that fits.
+//! Source regions are ordinary heap blocks. Linear memory never shrinks, but
+//! a released region serves any later allocation of the instance.
 const std = @import("std");
 const wasm_sort = @import("../wasm_sort.zig");
 const builtin = @import("builtin");
@@ -53,8 +51,7 @@ const TypeLookup = @import("../parser/lazy_file.zig").TypeLookup;
 const Schema = @import("../schema/metadata.zig").Schema;
 const ok = types.ok;
 const is_wasm = types.is_wasm;
-/// The object's own heap on wasm32; the shared host heap in tests.
-const allocator = if (is_wasm) std.heap.wasm_allocator else mem.abi_allocator;
+const allocator = if (is_wasm) @import("page_heap.zig").allocator else mem.abi_allocator;
 
 /// True when linked as the separate object; false when a test root compiles
 /// this file with the rest of the ABI.
@@ -213,7 +210,7 @@ pub const StoreInfoV1 = extern struct {
     owner: u64 = 0,
     live_rows: u64 = 0,
     source_bytes: u64 = 0,
-    /// Exact pages reserved for the source (reused region included).
+    /// Exact pages reserved for the source.
     region_bytes: u64 = 0,
     /// Requested bytes the index retains, and its high water while opening.
     index_bytes: u64 = 0,
@@ -231,9 +228,8 @@ pub const StatsV1 = extern struct {
     size: u32 = @sizeOf(StatsV1),
     stores: u32 = 0,
     jobs: u32 = 0,
-    /// Exact pages held by store sources, and by released reusable regions.
+    /// Exact pages held by store sources.
     region_bytes: u64 = 0,
-    free_region_bytes: u64 = 0,
     index_bytes: u64 = 0,
     job_bytes: u64 = 0,
     /// Linear memory now, in 64 KiB pages.
@@ -254,7 +250,7 @@ comptime {
     std.debug.assert(@sizeOf(JobInfoV1) == 72);
     std.debug.assert(@sizeOf(StoreInfoV1) == 120);
     std.debug.assert(@offsetOf(StoreInfoV1, "digest") == 72);
-    std.debug.assert(@sizeOf(StatsV1) == 88);
+    std.debug.assert(@sizeOf(StatsV1) == 80);
 }
 
 // ---------------------------------------------------------------------------
@@ -265,12 +261,9 @@ pub const Counter = @import("../edit/compare/counter.zig").Counter;
 // ---------------------------------------------------------------------------
 // Source regions
 
-const Region = struct { ptr: [*]u8, bytes: usize };
-
 const Registry = struct {
-    free_regions: std.ArrayList(Region) = .empty,
     /// Allocated to the host and not yet adopted by a store.
-    pending: std.ArrayList(Region) = .empty,
+    pending: std.ArrayList([]u8) = .empty,
     stores: std.ArrayList(*Store) = .empty,
     jobs: std.ArrayList(*Job) = .empty,
     next_store: u32 = 1,
@@ -291,39 +284,8 @@ fn regionBytes(len: usize) usize {
     return if (is_wasm) std.mem.alignForward(usize, len, mem.wasm_page_bytes) else len;
 }
 
-fn takeRegion(len: u32) ?Region {
-    const need = regionBytes(len);
-    // Best fit among released regions.
-    var best: ?usize = null;
-    for (registry.free_regions.items, 0..) |r, i| {
-        if (r.bytes < need) continue;
-        if (best == null or r.bytes < registry.free_regions.items[best.?].bytes) best = i;
-    }
-    if (best) |i| return registry.free_regions.swapRemove(i);
-    if (!is_wasm) {
-        const bytes = allocator.alloc(u8, len) catch return null;
-        return .{ .ptr = bytes.ptr, .bytes = len };
-    }
-    const page_index = @wasmMemoryGrow(0, need / mem.wasm_page_bytes);
-    if (page_index == -1) {
-        last_request = len;
-        return null;
-    }
-    return .{ .ptr = @ptrFromInt(@as(usize, @intCast(page_index)) * mem.wasm_page_bytes), .bytes = need };
-}
-
-fn returnRegion(region: Region) void {
-    if (!is_wasm) {
-        allocator.free(region.ptr[0..region.bytes]);
-        return;
-    }
-    registry.free_regions.append(allocator, region) catch {
-        // The pages stay mapped; losing their reuse is the only cost.
-    };
-}
-
-fn takePending(ptr: [*]u8, len: u32) ?Region {
-    for (registry.pending.items, 0..) |r, i| if (r.ptr == ptr and r.bytes >= len) return registry.pending.swapRemove(i);
+fn takePending(ptr: [*]u8, len: u32) ?[]u8 {
+    for (registry.pending.items, 0..) |r, i| if (r.ptr == ptr and r.len >= len) return registry.pending.swapRemove(i);
     return null;
 }
 
@@ -332,7 +294,8 @@ fn takePending(ptr: [*]u8, len: u32) ?Region {
 
 const Store = struct {
     id: u32,
-    region: Region,
+    /// The source allocation, of which the file is the first `len` bytes.
+    region: []u8,
     len: u32,
     counter: Counter,
     file: RecordStore = undefined,
@@ -378,7 +341,7 @@ const Store = struct {
         const a = self.counter.interface();
         if (self.order) |order| a.free(order);
         self.file.deinit();
-        returnRegion(self.region);
+        allocator.free(self.region);
         for (registry.stores.items, 0..) |s, i| if (s == self) {
             _ = registry.stores.swapRemove(i);
             break;
@@ -422,7 +385,7 @@ pub export fn slopifc_wasm_edit_compare_source_alloc(len: u32, out_ptr: *align(1
     out_ptr.* = 0;
     if (len == 0) return fail(.invalid_argument, "compare: InvalidArgument (empty source)", .{});
     registry.pending.ensureUnusedCapacity(allocator, 1) catch return failure(error.OutOfMemory);
-    const region = takeRegion(len) orelse {
+    const region = allocator.alloc(u8, len) catch {
         last_request = len;
         return failure(error.OutOfMemory);
     };
@@ -435,7 +398,7 @@ pub export fn slopifc_wasm_edit_compare_source_alloc(len: u32, out_ptr: *align(1
 pub export fn slopifc_wasm_edit_compare_source_free(ptr: ?[*]u8, len: u32) i32 {
     const base = ptr orelse return fail(.invalid_argument, "compare: InvalidArgument (null source)", .{});
     const region = takePending(base, len) orelse return fail(.invalid_argument, "compare: InvalidArgument (unknown source)", .{});
-    returnRegion(region);
+    allocator.free(region);
     return ok;
 }
 
@@ -449,12 +412,12 @@ pub export fn slopifc_wasm_edit_compare_store_open(ptr: ?[*]u8, len: u32, nonce:
     const base = ptr orelse return fail(.invalid_argument, "compare: InvalidArgument (null source)", .{});
     const region = takePending(base, len) orelse return fail(.invalid_argument, "compare: InvalidArgument (unknown source)", .{});
     if (nonce == 0) {
-        returnRegion(region);
+        allocator.free(region);
         return failure(error.MissingEntropy);
     }
     const started = clockNs();
     const store = openStore(region, len, nonce, limit_bytes) catch |err| {
-        returnRegion(region);
+        allocator.free(region);
         return failure(err);
     };
     store.open_ns = clockNs() -| started;
@@ -464,7 +427,7 @@ pub export fn slopifc_wasm_edit_compare_store_open(ptr: ?[*]u8, len: u32, nonce:
     return ok;
 }
 
-fn openStore(region: Region, len: u32, nonce: u64, limit: u64) !*Store {
+fn openStore(region: []u8, len: u32, nonce: u64, limit: u64) !*Store {
     if (registry.next_store == std.math.maxInt(u32)) return error.ResourceLimit;
     try registry.stores.ensureUnusedCapacity(allocator, 1);
     const store = try allocator.create(Store);
@@ -513,7 +476,7 @@ fn storeInfo(store: *Store) StoreInfoV1 {
         .owner = store.identity,
         .live_rows = store.file.count(),
         .source_bytes = store.len,
-        .region_bytes = store.region.bytes,
+        .region_bytes = regionBytes(store.region.len),
         .index_bytes = store.counter.live,
         .index_peak_bytes = store.index_peak,
         .open_ns = store.open_ns,
@@ -930,9 +893,6 @@ fn destroyJob(job: *Job) void {
 }
 
 /// Release every job and close every store (session dispose and tests).
-/// It also drops the list of released source regions, so on wasm32 those
-/// pages are not reused afterwards; the SDK calls it only when the session's
-/// owner closes.
 pub export fn slopifc_wasm_edit_compare_reset() i32 {
     while (registry.jobs.pop()) |job| destroyJob(job);
     while (registry.stores.items.len != 0) {
@@ -940,16 +900,14 @@ pub export fn slopifc_wasm_edit_compare_reset() i32 {
         store.closed = true;
         store.maybeDestroy();
     }
-    for (registry.pending.items) |r| returnRegion(r);
+    for (registry.pending.items) |r| allocator.free(r);
     // Drop the lists themselves: the host test heap is reset between models.
     registry.pending.deinit(allocator);
     registry.stores.deinit(allocator);
     registry.jobs.deinit(allocator);
-    registry.free_regions.deinit(allocator);
     registry.pending = .empty;
     registry.stores = .empty;
     registry.jobs = .empty;
-    registry.free_regions = .empty;
     modelClosed();
     return ok;
 }
@@ -966,12 +924,11 @@ pub export fn slopifc_wasm_edit_compare_stats(out: *align(1) StatsV1) i32 {
         .refused_capacity = registry.refused_capacity,
     };
     for (registry.stores.items) |s| {
-        stats.region_bytes += s.region.bytes;
+        stats.region_bytes += regionBytes(s.region.len);
         stats.index_bytes += s.counter.live;
     }
     if (registry.model_census) |*cached| stats.index_bytes += cached.data.bytes();
-    for (registry.pending.items) |r| stats.region_bytes += r.bytes;
-    for (registry.free_regions.items) |r| stats.free_region_bytes += r.bytes;
+    for (registry.pending.items) |r| stats.region_bytes += regionBytes(r.len);
     for (registry.jobs.items) |j| stats.job_bytes += j.counter.live;
     out.* = stats;
     return ok;

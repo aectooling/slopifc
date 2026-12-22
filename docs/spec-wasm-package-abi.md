@@ -33,8 +33,9 @@ When shared free pages are fragmented, preflight follows the allocation order
 and counts only contiguous capacity for a request that cannot fit.
 Body and metadata budgets remain separate: a free body chunk cannot fund a
 metadata allocation. Bytes still owned by undo/redo are excluded, even when the
-chunk has no current live body. Unowned initial/pre-grown pages and free slots
-in the independent immutable allocator are not available to the edit allocator.
+chunk has no current live body. Whole pages freed by any part of the instance
+count; free slots inside pages of the general size classes do not, nor do initial
+pages the host added above the module's minimum.
 
 `slopifc_wasm_edit_memory_limit(maximum_pages: u32) -> i32` configures the declared
 linear-memory ceiling (1..65536); the package records it at instantiation and
@@ -95,7 +96,8 @@ out: *u32) -> i32`, with the same u64-slot sizing/alignment and paired
 `slopifc_wasm_ids_free` lifecycle as ordinary ID transfers. Only an OOM from
 this edit-input allocator aborts staging. Ordinary `slopifc_wasm_ids_alloc`
 is also used for summary/output copies; its OOM leaves pending edits intact.
-Transfers of at least one WASM page use the shared edit page pool.
+Transfers come from the instance's heap; those above half a WASM page start on a
+page boundary.
 Each edit export resets the request diagnostic at entry. Successful allocations,
 resizes and remaps do not set it; a failed allocation/growth records its request.
 When the request size is unknown (internally zero), including non-allocation
@@ -875,8 +877,7 @@ entrypoint remains unfiltered. `slopifc_wasm_type_selection_ids` fills a caller
 buffer in source order, sized by `slopifc_wasm_type_selection_count`; a short
 buffer returns `ERR_RANGE` without partial output. Temporary ID transfers use
 `slopifc_wasm_ids_alloc(count, out_ptr)` / `slopifc_wasm_ids_free(ptr, count)`
-and the reusable heap, independently of the
-source-page allocation API. Release each buffer with its original count. The
+and the instance's heap. Release each buffer with its original count. The
 package frees these buffers before publishing sealed views.
 ID allocation requires an open or editing model; freeing a transfer after sealing cannot
 grow memory or detach borrowed views. ID transfers use the current module ABI
@@ -1755,9 +1756,9 @@ The model owns the plan handle, and closing it revokes all transform handles.
 ([Compare v1](plans/ifc-write-edit-m7/compare-v1.md)) over two endpoints in
 one instance. The Compare code is linked as a **separate object**
 (`src/slopifc/compare_wasm_root.zig`, `build.zig`): it imports no file that
-declares exports, keeps its own error buffer, registries and allocator state
-(`std.heap.wasm_allocator`), and reaches the model only through exported
-functions: `slopifc_wasm_edit_view_retain`/`_release`,
+declares exports, keeps its own error buffer and registries, allocates from the
+instance's one heap (`src/slopifc/wasm/page_heap.zig`) through hidden symbols,
+and reaches the model only through exported functions: `slopifc_wasm_edit_view_retain`/`_release`,
 `slopifc_wasm_source_digest`, `slopifc_wasm_edit_compare_bridge_view`
 (`src/slopifc/wasm/compare_bridge.zig`, the pinned snapshot behind a view
 handle) and `slopifc_wasm_edit_compare_layout` (the main module's layout
@@ -1769,8 +1770,8 @@ code is unchanged instruction for instruction.
 An endpoint (`EndpointV1`, 16 bytes) is `kind` 1, a view handle of the
 instance's model (A1a), or `kind` 2, a compare store: a second IFC file
 streamed into exact linear-memory pages and opened read-only at revision
-zero, with its own owner identity. Released store regions are reused by the
-next store that fits; linear memory never shrinks.
+zero, with its own owner identity. A released store region returns to the heap,
+where any later allocation can use it; linear memory never shrinks.
 
 | Export | Contract |
 | --- | --- |

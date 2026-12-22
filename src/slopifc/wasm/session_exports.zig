@@ -22,7 +22,6 @@ const Span = @import("types.zig").Span;
 const Status = @import("types.zig").Status;
 const abi_allocator = @import("memory.zig").abi_allocator;
 const abi_version = @import("types.zig").abi_version;
-const allocSourceBytes = @import("memory.zig").allocSourceBytes;
 const allocateTextBuffer = @import("model.zig").allocateTextBuffer;
 const buildIdOrder = @import("model.zig").buildIdOrder;
 const fail = @import("memory.zig").fail;
@@ -34,7 +33,6 @@ const offsetOf = @import("memory.zig").offsetOf;
 const ok = @import("types.zig").ok;
 const outOfMemory = @import("memory.zig").outOfMemory;
 const peekSchemaName = @import("model.zig").peekSchemaName;
-const releaseUnadoptedSource = @import("memory.zig").releaseUnadoptedSource;
 const requireReadModel = @import("model.zig").requireReadModel;
 const requireRawModel = @import("model.zig").requireRawModel;
 const resolve = @import("model.zig").resolve;
@@ -83,9 +81,7 @@ pub export fn slopifc_wasm_alloc(len: u32, out_ptr: *align(1) u32) i32 {
     if (len == 0) {
         return fail(.invalid_argument, "allocation length must not be zero", .{});
     }
-    const bytes = allocSourceBytes(len) orelse {
-        return outOfMemory();
-    };
+    const bytes = abi_allocator.alloc(u8, len) catch return outOfMemory();
     out_ptr.* = offsetOf(bytes.ptr);
     return ok;
 }
@@ -101,11 +97,11 @@ export fn slopifc_wasm_free(ptr: ?[*]u8, len: u32) i32 {
     if (!validSlice(u8, base, len)) {
         return fail(.invalid_argument, "the allocation span is outside linear memory", .{});
     }
-    releaseUnadoptedSource(base[0..len]);
+    abi_allocator.free(base[0..len]);
     return ok;
 }
 
-/// Temporary u64 transfers share the edit page pool for large requests.
+/// Temporary u64 transfers.
 pub export fn slopifc_wasm_ids_alloc(count: u32, out: *align(1) u32) i32 {
     if (validateOutput(u32, out, "invalid ID allocation output")) |status| return status;
     out.* = 0;
@@ -113,7 +109,7 @@ pub export fn slopifc_wasm_ids_alloc(count: u32, out: *align(1) u32) i32 {
         return fail(.invalid_state, "ID transfers require an open or editing model", .{});
     if (count == 0 or count > std.math.maxInt(usize) / @sizeOf(u64))
         return fail(.invalid_argument, "invalid ID allocation count", .{});
-    const ids = wasm_memory.edit_allocator.alloc(u64, count) catch {
+    const ids = abi_allocator.alloc(u64, count) catch {
         @import("../edit/memory.zig").last_request = @as(usize, count) * @sizeOf(u64);
         return outOfMemory();
     };
@@ -128,7 +124,7 @@ export fn slopifc_wasm_ids_free(ptr: ?[*]align(1) u64, count: u32) i32 {
         return fail(.invalid_argument, "invalid ID allocation", .{});
     if (is_wasm and count >= wasm_memory.wasm_page_bytes / @sizeOf(u64) and @intFromPtr(ids) % wasm_memory.wasm_page_bytes != 0)
         return fail(.invalid_argument, "invalid ID allocation", .{});
-    wasm_memory.edit_allocator.free(@as([]u64, @alignCast(ids[0..count])));
+    abi_allocator.free(@as([]u64, @alignCast(ids[0..count])));
     return ok;
 }
 
@@ -152,19 +148,19 @@ pub export fn slopifc_wasm_open(ptr: ?[*]u8, len: u32, out_handle: *align(1) u32
     }
     const source = base[0..len];
     if (wasm_model.active != null) {
-        releaseUnadoptedSource(source);
+        abi_allocator.free(source);
         return fail(.invalid_state, "this instance already owns a model", .{});
     }
 
     const model = abi_allocator.create(Model) catch {
-        releaseUnadoptedSource(source);
+        abi_allocator.free(source);
         return outOfMemory();
     };
 
     // Peek the schema name without consuming the buffer, then index with
     // generated type IDs in one pass.
     const schema_name = peekSchemaName(source) orelse {
-        releaseUnadoptedSource(source);
+        abi_allocator.free(source);
         abi_allocator.destroy(model);
         return fail(.parse, "could not index the IFC source: UnknownSchema", .{});
     };
@@ -182,14 +178,7 @@ pub export fn slopifc_wasm_open(ptr: ?[*]u8, len: u32, out_handle: *align(1) u32
         .entityCount = 0,
         .entityName = noSchemaName,
     };
-    const file = (if (is_wasm)
-        LazyFile.initAdoptedWithLookup(abi_allocator, source, lookup)
-    else
-        LazyFile.initOwnedWithExtensions(abi_allocator, source, lookup)) catch |err| {
-        // The strict indexer's adopted source is still available on a schema miss.
-        if (is_wasm and err == error.UnknownEntityType) return reopenOpaqueSource(model, source, schema, lookup, out_handle);
-        return failedOpen(model, source, err);
-    };
+    const file = LazyFile.initOwnedWithExtensions(abi_allocator, source, lookup) catch |err| return failedOpen(model, err);
     return finishOpen(model, file, schema, len, out_handle);
 }
 
@@ -201,14 +190,7 @@ fn noSchemaName(_: *const anyopaque, _: u16) []const u8 {
     unreachable;
 }
 
-noinline fn reopenOpaqueSource(model: *Model, source: []u8, schema: ?Schema, lookup: TypeLookup, out_handle: *align(1) u32) i32 {
-    const file = LazyFile.indexOpaqueSource(abi_allocator, source, lookup, false, null) catch |err| return failedOpen(model, source, err);
-    return finishOpen(model, file, schema, @intCast(source.len), out_handle);
-}
-
 inline fn finishOpen(model: *Model, file: LazyFile, schema: ?Schema, len: u32, out_handle: *align(1) u32) i32 {
-    if (is_wasm) wasm_memory.pending_exact_source = null;
-
     model.* = .{ .file = file, .schema = .{ .bound = schema }, .source_byte_length = len };
     // Schema type IDs and counts live in the record store — borrow them.
     model.entity_type_ids = model.file.type_ids;
@@ -238,8 +220,8 @@ inline fn finishOpen(model: *Model, file: LazyFile, schema: ?Schema, len: u32, o
     return ok;
 }
 
-noinline fn failedOpen(model: *Model, source: []u8, err: anyerror) i32 {
-    if (is_wasm) releaseUnadoptedSource(source);
+/// The failed index has already released the source.
+noinline fn failedOpen(model: *Model, err: anyerror) i32 {
     abi_allocator.destroy(model);
     return switch (err) {
         error.OutOfMemory => outOfMemory(),

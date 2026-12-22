@@ -2092,7 +2092,7 @@ export function createWasmRawApi(
      * M7 C1b Compare (`src/slopifc/wasm/compare_exports.zig`). The Compare
      * object keeps its own error buffer, so its failures are read through
      * `slopifc_wasm_edit_compare_last_error`. Layouts: `RequestV1` 144 bytes,
-     * `PageRequestV1` 56, `StoreInfoV1` 120, `JobInfoV1` 72, `StatsV1` 88.
+     * `PageRequestV1` 56, `StoreInfoV1` 120, `JobInfoV1` 72, `StatsV1` 80.
      */
     compareSupported(): boolean { return typeof exports.slopifc_wasm_edit_compare_run === 'function' },
     compareSourceAlloc(byteLength: number): number {
