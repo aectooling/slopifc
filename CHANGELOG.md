@@ -18,6 +18,7 @@
 - WebAssembly: one heap serves the whole module. It reuses freed memory for any later size and grows in larger steps. On a 187 MB model, JSON export and validation need less than half the memory, and OBJ export is more than three times faster in Chromium and Node, where growing memory is slow. Firefox speed is unchanged.
 - Parsed files reserve what they need instead of up to 2.5 times as much, in every binding.
 - WebAssembly: `IfcCompareOwnerStats` no longer has `freeRegionBytes`; released stores return their memory to the heap.
+- Fix wrong validation reports when several threads validate a freshly opened model at once. Reading a file no longer writes to it.
 
 ## 0.2.3
 

@@ -199,7 +199,7 @@ pub fn writeFailureJson(writer: *std.Io.Writer, phase: diagnostic_mod.Diagnostic
 
 /// Validate an already parsed full file. Bind failures are reports, not verdicts.
 /// This does not repeat the strict exchange-structure checks performed by the CLI.
-pub fn writeFileJson(allocator: std.mem.Allocator, writer: *std.Io.Writer, file: *IfcFile, options: Options) !void {
+pub fn writeFileJson(allocator: std.mem.Allocator, writer: *std.Io.Writer, file: *const IfcFile, options: Options) !void {
     var source: FileSource = .{ .file = file };
     return writeSourceJson(FileSource, allocator, writer, file.header.schemaName(), &source, options);
 }
@@ -235,7 +235,7 @@ pub fn writeSourceJson(
 }
 
 /// Owned UTF-8 JSON, independent of the file. Writer failure means OOM here.
-pub fn fileJson(allocator: std.mem.Allocator, file: *IfcFile, options: Options) ![:0]u8 {
+pub fn fileJson(allocator: std.mem.Allocator, file: *const IfcFile, options: Options) ![:0]u8 {
     var output: std.Io.Writer.Allocating = .init(allocator);
     defer output.deinit();
     writeFileJson(allocator, &output.writer, file, options) catch |err| switch (err) {
@@ -712,7 +712,7 @@ fn parameterCount(payload: []const u8) u64 {
 
 pub fn validate(
     allocator: std.mem.Allocator,
-    file: *IfcFile,
+    file: *const IfcFile,
     schema: BoundSchema,
     options: Options,
 ) !ValidationReport {
@@ -727,9 +727,13 @@ pub const RecordHead = struct { id: u64, type_name: []const u8, type_id: ?u16 };
 /// The eager row source: an already parsed `IfcFile`. The ID pass builds the
 /// file's ID summary, so duplicate rows the parser preserved are reported.
 pub const FileSource = struct {
-    file: *IfcFile,
+    file: *const IfcFile,
     ids: std.AutoHashMapUnmanaged(u64, IdInfo) = .empty,
     schema_types: []?u16 = &.{},
+    /// Arguments of the current typed row, between `begin` and `end`.
+    row_args: ?std.heap.ArenaAllocator = null,
+    /// A memory limit counts the row arena, so it then keeps no spare capacity.
+    row_reset: std.heap.ArenaAllocator.ResetMode = .retain_capacity,
 
     pub const Rows = struct {
         next_row: usize = 0,
@@ -752,7 +756,9 @@ pub const FileSource = struct {
     }
     /// Resolve each interned file type once. Rows then use an array lookup
     /// instead of folding and binary-searching the same name in both passes.
-    pub fn begin(self: *FileSource, allocator: std.mem.Allocator, schema: BoundSchema, _: bool) !void {
+    pub fn begin(self: *FileSource, allocator: std.mem.Allocator, schema: BoundSchema, limited: bool) !void {
+        self.row_args = .init(allocator);
+        self.row_reset = if (limited) .free_all else .retain_capacity;
         self.schema_types = try allocator.alloc(?u16, self.file.types.count());
         for (self.schema_types, 0..) |*schema_type, local| {
             schema_type.* = schema.metadata.entityIndex(self.file.types.name(@intCast(local)));
@@ -761,6 +767,7 @@ pub const FileSource = struct {
     pub fn end(self: *FileSource, allocator: std.mem.Allocator) void {
         allocator.free(self.schema_types);
         self.ids.deinit(allocator);
+        if (self.row_args) |*arena| arena.deinit();
     }
     pub inline fn legacyEncoding(self: *const FileSource) bool {
         return self.file.encoding == .iso_8859_1;
@@ -786,10 +793,10 @@ pub const FileSource = struct {
     }
     pub inline fn args(self: *FileSource, row: usize) ![]const Argument {
         const inst = self.file.instanceAt(row);
-        if (inst.args.len == 0 and self.file.typedArgCount(inst.id) != null) {
-            return (try self.file.materializeTypedArgsFallible(inst)) orelse &.{};
-        }
-        return inst.args;
+        if (inst.args.len != 0) return inst.args;
+        const arena = &self.row_args.?;
+        _ = arena.reset(self.row_reset);
+        return (try self.file.materializeTypedArgsAt(arena.allocator(), row)) orelse inst.args;
     }
     pub inline fn endRow(_: *FileSource) void {}
     pub inline fn get(self: *const FileSource, id: u64) ?IdInfo {
@@ -1625,7 +1632,7 @@ test "SELECT closure checks named payloads and entity alternatives across releas
     }
 }
 
-fn checkJsonAllocationFailure(allocator: std.mem.Allocator, file: *IfcFile) !void {
+fn checkJsonAllocationFailure(allocator: std.mem.Allocator, file: *const IfcFile) !void {
     const json = try fileJson(allocator, file, .{});
     defer allocator.free(json);
 }
@@ -1666,4 +1673,68 @@ test "validation JSON preserves diagnostic fields, escaped text and u64 IDs" {
     try std.testing.expectEqualStrings(diagnostic.message, item.get("message").?.string);
     try std.testing.expectEqualStrings("Points[0]", item.get("attribute_path").?.string);
     try std.testing.expect(item.get("byte_offset").? == .null);
+}
+
+test "overlapping first validations of a fresh file give the serial report" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    // Point, face, bound and loop rows are the typed ones, whose arguments a
+    // validation has to build.
+    var text: std.Io.Writer.Allocating = .init(allocator);
+    defer text.deinit();
+    try text.writer.writeAll("ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCWALL('bad guid',$,$,$,$,$,$,$,$);\n");
+    for (1..4000) |i| {
+        const id = i * 10;
+        try text.writer.print("#{d}=IFCCARTESIANPOINT(({d}.,2,3.));\n#{d}=IFCPOLYLOOP((#{d},#{d},#1));\n#{d}=IFCFACEOUTERBOUND(#{d},.T.);\n#{d}=IFCFACE((#{d}));\n", .{ id, i, id + 1, id, id, id + 2, id + 1, id + 3, id + 2 });
+    }
+    try text.writer.writeAll("ENDSEC;\nEND-ISO-10303-21;\n");
+    const source = text.written();
+    const run = struct {
+        fn run(gate: *std.atomic.Value(bool), file: *const IfcFile, out: *?[:0]u8) void {
+            while (!gate.load(.acquire)) std.atomic.spinLoopHint();
+            out.* = fileJson(std.testing.allocator, file, .{}) catch null;
+        }
+    }.run;
+    const expected = blk: {
+        var file = IfcFile.init(allocator, "");
+        defer file.deinit();
+        try file.loadFromBytes(source);
+        break :blk try fileJson(allocator, &file, .{});
+    };
+    defer allocator.free(expected);
+    for (0..12) |_| {
+        var file = IfcFile.init(allocator, "");
+        defer file.deinit();
+        try file.loadFromBytes(source);
+        const arena = file.arena;
+        var gate: std.atomic.Value(bool) = .init(false);
+        var threads: [8]std.Thread = undefined;
+        var reports: [threads.len]?[:0]u8 = @splat(null);
+        defer for (reports) |report| if (report) |json| allocator.free(json);
+        var started: usize = 0;
+        {
+            defer for (threads[0..started]) |thread| thread.join();
+            defer gate.store(true, .release);
+            for (&threads, &reports) |*thread, *report| {
+                thread.* = try std.Thread.spawn(.{}, run, .{ &gate, &file, report });
+                started += 1;
+            }
+        }
+        // Timing decides whether writes collide, so also check there were none.
+        try std.testing.expectEqual(arena, file.arena);
+        for (reports) |report| try std.testing.expectEqualStrings(expected, report orelse return error.ValidationFailed);
+    }
+}
+
+test "a typed record whose ID is a preserved duplicate is checked with its own arguments" {
+    const source = cold_host.testing_step_fixture.document("IFC4", &.{
+        "#1=IFCPERSON($,'Name',$,$,$,$,$,$);",
+        "#1=IFCCARTESIANPOINT((1.,2.));",
+    });
+    var file = IfcFile.init(std.testing.allocator, "");
+    defer file.deinit();
+    try file.loadFromBytesOptions(source, false, true);
+    var report = try validate(std.testing.allocator, &file, try bind("IFC4"), .{});
+    defer report.deinit();
+    for (report.diagnostics) |diagnostic| try std.testing.expect(diagnostic.code != .attribute_count);
 }

@@ -55,13 +55,13 @@ const ElementFilter = struct {
 };
 
 /// Serialize `file` as pretty-printed legacy JSON. Streams directly.
-pub fn write(file: *IfcFile, w: *std.Io.Writer) !void {
+pub fn write(file: *const IfcFile, w: *std.Io.Writer) !void {
     return writeWithOptions(file, w, .{});
 }
 
 /// Serialize with an explicit representation. `exact_integers_v2` includes the
 /// top-level `"formatVersion": 2` marker; the default adds no new fields.
-pub fn writeWithOptions(file: *IfcFile, w: *std.Io.Writer, options: Options) !void {
+pub fn writeWithOptions(file: *const IfcFile, w: *std.Io.Writer, options: Options) !void {
     const format = options.format;
     var element_filter = ElementFilter.init(file);
     try w.writeAll("{\n");
@@ -116,7 +116,7 @@ fn writeOptHeaderString(w: *std.Io.Writer, key: []const u8, value: ?[]const u8) 
     try w.writeAll(",\n");
 }
 
-fn writeGroupFor(file: *IfcFile, w: *std.Io.Writer, name: []const u8, format: Format, element_filter: *ElementFilter) !void {
+fn writeGroupFor(file: *const IfcFile, w: *std.Io.Writer, name: []const u8, format: Format, element_filter: *ElementFilter) !void {
     try w.print("    \"{s}\": [", .{name});
     if (std.mem.eql(u8, name, "projects")) {
         try writeGroupByType(file, w, "IFCPROJECT", format);
@@ -151,7 +151,7 @@ fn writeElementGroup(file: *const IfcFile, w: *std.Io.Writer, format: Format, el
     }
 }
 
-fn writeGroupByType(file: *IfcFile, w: *std.Io.Writer, type_name: []const u8, format: Format) !void {
+fn writeGroupByType(file: *const IfcFile, w: *std.Io.Writer, type_name: []const u8, format: Format) !void {
     var first = true;
     var it = file.byType(type_name);
     while (it.next()) |inst| {
@@ -213,11 +213,13 @@ fn writeTypeCounts(file: *const IfcFile, w: *std.Io.Writer) !void {
     try w.writeAll("}");
 }
 
-fn writeEntities(file: *IfcFile, w: *std.Io.Writer, format: Format, element_filter: *ElementFilter) !void {
+fn writeEntities(file: *const IfcFile, w: *std.Io.Writer, format: Format, element_filter: *ElementFilter) !void {
     const color_mod = host.color;
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     var color_index = try color_mod.ColorIndex.build(file, arena.allocator());
+    var row_args: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer row_args.deinit();
 
     try w.writeAll("  \"entities\": [");
     for (0..file.instanceCount()) |i| {
@@ -231,10 +233,10 @@ fn writeEntities(file: *IfcFile, w: *std.Io.Writer, format: Format, element_filt
         try common.writeJsonString(w, inst.type_name);
         try w.writeAll(", \"args\": ");
         // Typed mesh types have empty `.args`; materialize before writing.
-        const args = if (inst.args.len == 0)
-            ((try file.materializeTypedArgsAt(i)) orelse inst.args)
-        else
-            inst.args;
+        const args = if (inst.args.len == 0) blk: {
+            _ = row_args.reset(.retain_capacity);
+            break :blk (try file.materializeTypedArgsAt(row_args.allocator(), i)) orelse inst.args;
+        } else inst.args;
         try writeArgList(w, args, format);
 
         // Per-entity material for IfcElement descendants only.

@@ -24,7 +24,8 @@ const TypeInterner = @import("type_interner.zig").TypeInterner;
 
 // Typed SoA columns for IFCCARTESIANPOINT, IFCFACE, IFCFACEOUTERBOUND, IFCPOLYLOOP.
 // Mesh-heavy files are dominated by these four types; they decode into typed columns
-// with empty `EntityInstance.args`. Export paths materialize transient `Argument` views.
+// with empty `EntityInstance.args`. Validation and export build transient `Argument`
+// views in memory they own, so reads never write to a parsed file.
 
 /// Which typed kind an instance row is (`none` for everything else).
 pub const TypedKind = enum(u8) {
@@ -74,13 +75,12 @@ pub const FaceOuterBound = struct {
     orientation: []const u8,
 };
 
-/// Per-instance typed slot: kind, compact column index, optional materialized args cache.
+/// Per-instance typed slot: kind and compact column index.
 const TypedSlot = struct {
     kind: TypedKind,
     idx: u32,
     // Only integer coordinates need a source rescan for value access.
     point_has_integer: bool = false,
-    materialized: ?[]const Argument = null,
 };
 
 /// The live-revision hook exists only in native builds. WASM keeps the
@@ -410,25 +410,16 @@ pub const IfcFile = struct {
         };
     }
 
-    /// Build transient `Argument` slice for typed entities (export path; arena-backed).
-    pub fn materializeTypedArgs(self: *IfcFile, inst: EntityInstance) ?[]const Argument {
-        return self.materializeTypedArgsFallible(inst) catch null;
-    }
-
-    /// Validation must distinguish allocation failure from an absent typed slot.
-    pub fn materializeTypedArgsFallible(self: *IfcFile, inst: EntityInstance) std.mem.Allocator.Error!?[]const Argument {
-        const row = self.typedSlotRow(inst.id) orelse return null;
-        return self.materializeTypedArgsAt(row);
-    }
-
-    /// Materialize an instance by row, including duplicate IDs preserved for validation.
-    pub fn materializeTypedArgsAt(self: *IfcFile, row: usize) std.mem.Allocator.Error!?[]const Argument {
+    /// The arguments of a typed row in the generic shape, or null for any other
+    /// row. Takes a row, not an ID, so duplicate IDs preserved for validation
+    /// keep their own arguments. The caller owns the memory and passes an arena
+    /// (a failure leaves partial allocations in it): a read must not write to
+    /// the file, because several threads may read one file at once.
+    pub fn materializeTypedArgsAt(self: *const IfcFile, arena: std.mem.Allocator, row: usize) std.mem.Allocator.Error!?[]const Argument {
         if (self.record_store != null or row >= self.typed_slots.items.len) return null;
-        const arena = self.arena.allocator();
-        if (self.typed_slots.items[row].materialized) |cached| return cached;
         const slot_kind = self.typed_slots.items[row].kind;
         const slot_idx = self.typed_slots.items[row].idx;
-        const result: ?[]const Argument = switch (slot_kind) {
+        return switch (slot_kind) {
             .none => null,
             .point => blk: {
                 const cp = self.cartesian_points.items[slot_idx];
@@ -460,8 +451,6 @@ pub const IfcFile = struct {
                 break :blk args;
             },
         };
-        self.typed_slots.items[row].materialized = result;
-        return result;
     }
 
     /// Dense parsed row for an Express ID, including the dense-ID fast path.
@@ -1701,7 +1690,7 @@ fn materializePointCoordinates(list: []Argument, point: CartesianPoint, source: 
 
 /// Build one top-level list-of-refs arg (the IFCPOLYLOOP / IFCFACE shape) on
 /// `arena`: a single-element slice whose sole arg is a `.list` of `.ref_`
-/// values. Used by `IfcFile.materializeTypedArgs`.
+/// values. Used by `IfcFile.materializeTypedArgsAt`.
 fn materializeRefListArg(arena: std.mem.Allocator, refs: []const u64) std.mem.Allocator.Error![]const Argument {
     const list = try arena.alloc(Argument, refs.len);
     for (refs, 0..) |r, i| list[i] = .{ .value = .{ .ref_ = r } };
@@ -1753,7 +1742,7 @@ test "IfcFile: minimal IFC4 file" {
     try std.testing.expectEqual(@as(?EntityInstance, null), it2.next());
 }
 
-test "IfcFile: materializeTypedArgs reproduces the generic arg shape" {
+test "IfcFile: materializeTypedArgsAt reproduces the generic arg shape" {
     const allocator = std.testing.allocator;
     const src =
         \\ISO-10303-21;
@@ -1766,6 +1755,7 @@ test "IfcFile: materializeTypedArgs reproduces the generic arg shape" {
         \\#1=IFCCARTESIANPOINT((1.0,2.0,3.0));
         \\#3=IFCPOLYLOOP((#1,#1,#1));
         \\#4=IFCFACEOUTERBOUND(#3,.T.);
+        \\#5=IFCCLOSEDSHELL(());
         \\ENDSEC;
         \\END-ISO-10303-21;
     ;
@@ -1773,8 +1763,9 @@ test "IfcFile: materializeTypedArgs reproduces the generic arg shape" {
     defer file.deinit();
 
     // Cartesian point -> 1 list arg of 3 reals.
-    const a1 = file.materializeTypedArgs(file.byId(1).?).?;
-    try std.testing.expect(file.typed_slots.items[file.rowById(1).?].materialized != null);
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    const a1 = (try file.materializeTypedArgsAt(arena.allocator(), file.rowById(1).?)).?;
     try std.testing.expectEqual(@as(usize, 1), a1.len);
     const l1 = switch (a1[0].value) {
         .list => |l| l,
@@ -1784,22 +1775,18 @@ test "IfcFile: materializeTypedArgs reproduces the generic arg shape" {
     try std.testing.expectEqual(@as(f64, 2.0), l1[1].value.real);
 
     // Polyloop -> 1 list arg of refs.
-    const a3 = file.materializeTypedArgs(file.byId(3).?).?;
+    const a3 = (try file.materializeTypedArgsAt(arena.allocator(), file.rowById(3).?)).?;
     try std.testing.expectEqual(@as(u32, 1), a3[0].value.list[0].value.ref_);
 
     // Face outer bound -> ref + enum (2 args).
-    const a4 = file.materializeTypedArgs(file.byId(4).?).?;
+    const a4 = (try file.materializeTypedArgsAt(arena.allocator(), file.rowById(4).?)).?;
     try std.testing.expectEqual(@as(usize, 2), a4.len);
     try std.testing.expectEqual(@as(u32, 3), a4[0].value.ref_);
     try std.testing.expectEqualStrings(".T.", a4[1].value.enum_);
 
-    // Non-typed instance -> null (nothing to materialize).
-    try std.testing.expect(file.materializeTypedArgs(.{
-        .id = 999,
-        .type_name = "",
-        .args = &.{},
-        .source = "",
-    }) == null);
+    // Ordinary and out-of-range rows -> null (nothing to materialize).
+    try std.testing.expect(try file.materializeTypedArgsAt(arena.allocator(), file.rowById(5).?) == null);
+    try std.testing.expect(try file.materializeTypedArgsAt(arena.allocator(), 999) == null);
 }
 
 /// Byte-at-a-time model of the tokenizer's string and comment rules.
