@@ -19,6 +19,8 @@
 - Parsed files reserve what they need instead of up to 2.5 times as much, in every binding.
 - WebAssembly: `IfcCompareOwnerStats` no longer has `freeRegionBytes`; released stores return their memory to the heap.
 - Fix wrong validation reports when several threads validate a freshly opened model at once. Reading a file no longer writes to it.
+- A failed `zigcconvert convert` writes no output and leaves an existing file as it was. This includes status 3 for failed items; use best effort to keep partial geometry.
+- `zigcconvert` output appends when the shell opened the file for appending.
 
 ## 0.2.3
 

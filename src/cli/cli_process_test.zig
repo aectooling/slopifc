@@ -131,6 +131,27 @@ pub fn main(init: std.process.Init) !void {
     try expectContains(io, allocator, dir, "out.obj", "mtllib out.mtl");
     try check(allocator, io, exe, wd, &.{ "convert", "incomplete.ifc", "--output", "incomplete.obj" }, 3, null, "IncompleteGeometry");
 
+    // A conversion that fails leaves the previous output as it was.
+    try dir.writeFile(io, .{ .sub_path = "good.obj", .data = "old obj" });
+    try dir.writeFile(io, .{ .sub_path = "good.mtl", .data = "old mtl" });
+    try check(allocator, io, exe, wd, &.{ "convert", "incomplete.ifc", "--output", "good.obj" }, 3, null, "IncompleteGeometry");
+    try expectBytes(io, allocator, dir, "good.obj", "old obj");
+    try expectBytes(io, allocator, dir, "good.mtl", "old mtl");
+    // Output appends to a file the shell opened for that, not over its start.
+    try dir.writeFile(io, .{ .sub_path = "log.txt", .data = "earlier line, longer than the version text that follows it\n" });
+    const append = try allocator.print("@\"{s}\" version >> log.txt\r\n", .{exe});
+    defer allocator.free(append);
+    try dir.writeFile(io, .{ .sub_path = "append.bat", .data = append });
+    const shell: []const []const u8 = if (@import("builtin").os.tag == .windows)
+        &.{ "cmd.exe", "/c", ".\\append.bat" }
+    else
+        &.{ "sh", "-c", "\"$0\" version >> log.txt", exe };
+    const appended = try std.process.run(allocator, io, .{ .argv = shell, .cwd = .{ .path = wd } });
+    try std.testing.expect(appended.term == .exited and appended.term.exited == 0);
+    allocator.free(appended.stdout);
+    allocator.free(appended.stderr);
+    try expectContains(io, allocator, dir, "log.txt", "that follows it\nslopifc");
+
     const strict = &[_][]const u8{ "--geometry-mode", "strict", "--geometry-report", "report.json" };
     try dir.writeFile(io, .{ .sub_path = "keep.obj", .data = "old obj" });
     try dir.writeFile(io, .{ .sub_path = "keep.mtl", .data = "old mtl" });

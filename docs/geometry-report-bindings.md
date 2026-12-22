@@ -182,7 +182,8 @@ path and a geometry output format. Strict
 coverage failure exits 3 and still writes the report. Allocation and report I/O
 failure exit 4. A report-write error is printed; if geometry also failed, its
 original exit status takes precedence. Report files must differ from the input, main output and OBJ
-material sidecar. On any failed conversion discard incomplete output files.
+material sidecar. A failed conversion writes no output file and leaves an existing
+one as it was. Only a link or device given as the output is written directly.
 Input/open failures can produce an empty coverage report; their original CLI
 error remains authoritative because geometry was never traversed.
 

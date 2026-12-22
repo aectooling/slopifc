@@ -74,12 +74,12 @@ fn mainFallible(io: Io, args: std.process.Args) !void {
     const allocator = if (builtin.mode.runtimeSafety()) safe_allocator.allocator() else std.heap.c_allocator;
 
     var stdout_buffer: [4096]u8 = undefined;
-    var stdout_writer = File.stdout().writer(io, &stdout_buffer);
+    var stdout_writer = File.stdout().writerStreaming(io, &stdout_buffer);
     defer stdout_writer.flush() catch {};
     const w = &stdout_writer.interface;
 
     var stderr_buffer: [1024]u8 = undefined;
-    var stderr_writer = File.stderr().writer(io, &stderr_buffer);
+    var stderr_writer = File.stderr().writerStreaming(io, &stderr_buffer);
     defer stderr_writer.flush() catch {};
     const err = &stderr_writer.interface;
 

@@ -50,15 +50,19 @@ writes nothing to stdout. It does not report a byte offset; `schema-check
 
 Geometry exports apply different success policies with and without
 `--geometry-report`. Without a report, failed items or invalid geometry return
-status 3 even when an output file has already been written. Explicit best effort
+status 3 and write no output file. Explicit best effort
 returns 0 for product-local exclusions, including OBJ/DXF/STEP coordinate
 refusals, and records them in the report. Valid siblings are preserved;
 `failure: null` means no whole-result failure, not complete product coverage.
 Strict sets `failure` and rejects incomplete coverage without replacing existing
-outputs. The diagnostic report is still written on refusal. Strict mode stages
-geometry in the destination directory, so it needs permission to create and
-rename files there. Existing geometry and material outputs must be writable
-regular files. Other hard links keep pointing to the previous contents.
+outputs. The diagnostic report is still written on refusal.
+
+Every conversion writes to a temporary file in the destination directory and
+installs it only on success, so a failed one leaves an existing output as it was.
+It needs permission to create and rename files there. Existing geometry and
+material outputs must be writable. Other hard links keep pointing to the previous
+contents. An output that is a link or device is written directly, except in strict
+mode, which refuses it.
 
 For OBJ, the CLI moves the old MTL to a sibling named
 `slopifc-<16 hex digits>.mtl.bak`, installs the new MTL and rolls it back if

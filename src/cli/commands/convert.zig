@@ -203,14 +203,14 @@ const Output = union(enum) {
 
     fn open(io: Io, path: []const u8, strict: bool) !Output {
         const dir = Io.Dir.cwd();
-        if (!strict) return .{ .direct = try dir.createFile(io, path, .{}) };
         // Replacement operates on the directory entry. Never replace a link
-        // or device that a streaming writer would have followed.
+        // or device: strict mode refuses it, and the default writes through it.
         const stat = dir.statFile(io, path, .{ .follow_symlinks = false }) catch |e| switch (e) {
             error.FileNotFound => null,
             else => return e,
         };
         if (stat) |s| {
+            if (s.kind != .file and !strict) return .{ .direct = try dir.createFile(io, path, .{}) };
             if (s.kind != .file) return error.InvalidDestinationPath;
             // Directory-level rename rights alone must not bypass a read-only output.
             const existing = try dir.openFile(io, path, .{ .mode = .write_only, .follow_symlinks = false });
@@ -227,6 +227,10 @@ const Output = union(enum) {
             .direct => |f| f,
             .staged => |*stage| stage.file,
         };
+    }
+
+    fn atomic(self: *Output) ?*Io.File.Atomic {
+        return if (self.* == .staged) &self.staged else null;
     }
 
     fn deinit(self: *Output, io: Io) void {
@@ -253,7 +257,7 @@ fn backupMaterial(dir: Io.Dir, io: Io, name: []const u8, backup: []const u8) !bo
 // Install the material library first so the published OBJ references a
 // complete sidecar. Two renames cannot be atomic as a pair. Retain the old
 // sidecar until the OBJ replacement succeeds, and restore it on failure.
-fn publishStrict(ctx: Context, main: *Io.File.Atomic, sidecar: ?*Io.File.Atomic) !void {
+fn publish(ctx: Context, main: *Io.File.Atomic, sidecar: ?*Io.File.Atomic) !void {
     const io = ctx.io;
     const mtl = sidecar orelse return main.replace(io);
     const dir = mtl.dir;
@@ -295,7 +299,7 @@ test "material backup cannot clobber an existing sibling" {
     try std.testing.expectEqualStrings("unrelated", try dir.readFile(io, "taken.bak", &buf));
 }
 
-test "failed strict OBJ replacement rolls back an existing or new material library" {
+test "failed OBJ replacement rolls back an existing or new material library" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -312,7 +316,7 @@ test "failed strict OBJ replacement rolls back an existing or new material libra
         // Simulate a directory appearing after staging.
         try dir.createDir(io, "blocked.obj", .default_dir);
         defer dir.deleteDir(io, "blocked.obj") catch unreachable;
-        if (publishStrict(ctx, &obj, &mtl)) return error.ExpectedFailure else |_| {}
+        if (publish(ctx, &obj, &mtl)) return error.ExpectedFailure else |_| {}
         try std.testing.expect(!mtl.file_exists);
         if (existing) {
             const restored = try dir.readFileAlloc(io, "out.mtl", std.testing.allocator, .unlimited);
@@ -375,7 +379,6 @@ fn write(
     const buf = try allocator.alloc(u8, 512 * 1024);
     defer allocator.free(buf);
     var out_writer = out_file.file().writer(io, buf);
-    errdefer if (!strict) out_writer.flush() catch {};
     const ow = &out_writer.interface;
 
     var mtl_path_owned: ?[]u8 = null;
@@ -383,9 +386,6 @@ fn write(
     var mtl_file: ?Output = null;
     defer if (mtl_file) |*f| f.deinit(io);
     var mtl_writer_storage: ?Io.File.Writer = null;
-    errdefer if (!strict) {
-        if (mtl_writer_storage) |*writer| writer.interface.flush() catch {};
-    };
     var mtl_buf: [4096]u8 = undefined;
     var mtl_basename: ?[]const u8 = null;
 
@@ -434,7 +434,8 @@ fn write(
     }
     try out_writer.flush();
     if (mtl_writer_storage) |*writer| try writer.flush();
-    if (strict) try publishStrict(ctx, &out_file.staged, if (mtl_file) |*mtl| &mtl.staged else null);
+    const staged_mtl: ?*Io.File.Atomic = if (mtl_file) |*mtl| mtl.atomic() else null;
+    if (out_file.atomic()) |main| try publish(ctx, main, staged_mtl) else if (staged_mtl) |mtl| try mtl.replace(io);
     if (result.stats) |stats| try printExportStats(w, stats);
     switch (result.step_mode) {
         .faceted_brep => try w.print("  STEP mode: faceted B-Rep\n", .{}),
