@@ -1,6 +1,5 @@
 using Grasshopper.Kernel;
 using Grasshopper.Kernel.Types;
-using Rhino;
 using SlopIfc.Grasshopper.Services;
 using SlopIfc.Grasshopper.Types;
 using System.Windows.Forms;
@@ -10,11 +9,9 @@ namespace SlopIfc.Grasshopper.Components;
 public sealed class OpenIfcComponent : AsyncComponent<ModelSession>
 {
     private bool reloadWasTrue;
-    // Raised when the file no longer holds the published model, which starts a new request.
-    private long revision;
+    // The file as the published model, or the failure to open one, last saw it.
     private FileStamp? seen;
-    // The look at the file in flight, and whether it must read the content (Reload).
-    private object? looking;
+    // Reload must read the content, whatever the stamp says.
     private bool reread;
     private ModelSession? current;
     // Every model this component released or discarded whose file is not yet released: published
@@ -36,8 +33,6 @@ public sealed class OpenIfcComponent : AsyncComponent<ModelSession>
         p.AddParameter(new ModelParameter(), "Model", "Model", "Live IFC model.", GH_ParamAccess.item);
         p.AddTextParameter("Info", "Info", "File, size, schema, entity count, products by type and storeys.", GH_ParamAccess.item);
     }
-    /// <summary>Includes the look at the file, after which the model may be replaced.</summary>
-    public override bool IsPending => base.IsPending || looking is not null;
     protected override void Release(ModelSession session)
     {
         current = null;
@@ -79,7 +74,7 @@ public sealed class OpenIfcComponent : AsyncComponent<ModelSession>
         // Write IFC resolves a relative destination against the saved definition's folder; a
         // relative source spelled the same way is recorded there too (E5 review round 4).
         var definitionFolder = OnPingDocument()?.FilePath is { Length: > 0 } saved ? System.IO.Path.GetDirectoryName(saved) : null;
-        Compute((inputPath, revision), (token, report) =>
+        Compute((inputPath, FileRevision), (token, report) =>
         {
             // Reload order (section 3.9): while this request runs the component publishes no model,
             // so downstream Applies drop their overlays. Open the new file only once every earlier
@@ -97,7 +92,7 @@ public sealed class OpenIfcComponent : AsyncComponent<ModelSession>
             seen = null;
             var path = System.IO.Path.GetFullPath(inputPath);
             seen = FileStamp.Of(path);
-            if (seen is null) throw new FileNotFoundException("IFC file does not exist.", path);
+            if (seen is null) throw new FileNotFoundException($"IFC file does not exist: {path}", path);
             return ModelSession.Open(path, token, report, inputPath, definitionFolder);
         }, session =>
         {
@@ -106,41 +101,20 @@ public sealed class OpenIfcComponent : AsyncComponent<ModelSession>
             data.SetData(1, session.Info);
             Message = $"{session.EntityCount:N0} entities";
         });
-        if (!base.IsPending && (reread || !IsCancelled)) Look(inputPath, definitionFolder);
+        var (model, demand) = (CurrentSession, reread);
+        Look(() => Changed(model, inputPath, definitionFolder, demand), demand, () => reread = false);
     }
 
-    private sealed record FileStamp(long Length, DateTime LastWrite)
+    /// <summary>Whether the file no longer holds the model's bytes. The same bytes keep the model, so a
+    /// Reload of an unchanged file recomputes nothing.</summary>
+    private bool Changed(ModelSession? model, string inputPath, string? definitionFolder, bool demand)
     {
-        internal static FileStamp? Of(string path) => new FileInfo(path) is { Exists: true } file ? new(file.Length, file.LastWriteTimeUtc) : null;
-    }
-
-    /// <summary>Checks off the UI thread whether the file changed since it was opened. The model stays
-    /// published meanwhile, and for good when the file still holds its bytes, so a Reload of an
-    /// unchanged file recomputes nothing.</summary>
-    private void Look(string inputPath, string? definitionFolder)
-    {
-        var look = looking = new object();
-        var (model, before, force) = (CurrentSession, seen, reread);
-        _ = Task.Run(() =>
-        {
-            var changed = force;
-            FileStamp? now = null;
-            try
-            {
-                var path = System.IO.Path.GetFullPath(inputPath);
-                now = FileStamp.Of(path);
-                changed |= now != before;
-                if (changed && now is not null && model?.HeldIn(path, inputPath, definitionFolder) == true) changed = false;
-            }
-            catch (Exception) { /* Opening it reports the problem. */ }
-            RhinoApp.InvokeOnUiThread((Action)(() =>
-            {
-                if (!ReferenceEquals(looking, look)) return;
-                looking = null;
-                reread = false;
-                if (changed) { revision++; RefreshSolution(); }
-                else seen = now;
-            }));
-        });
+        var path = System.IO.Path.GetFullPath(inputPath);
+        var now = FileStamp.Of(path);
+        if (!demand && now == seen) return false;
+        try { if (now is null || model?.HeldIn(path, inputPath, definitionFolder) != true) return true; }
+        catch (Exception) { return true; } // Opening it reports the problem.
+        seen = now;
+        return false;
     }
 }

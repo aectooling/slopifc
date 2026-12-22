@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Text.RegularExpressions;
 using System.Xml.Linq;
 using Grasshopper.Kernel.Types;
@@ -74,6 +75,31 @@ using (var session = ModelSession.Open(Asset("properties.ifc"), default))
     Check(!first.IsAlive && first.SourceReleased.Wait(10_000) && changed.IsAlive, "the last user closes the session");
     using var other = ModelSession.Open(Asset("properties.ifc"), default);
     Check(!ReferenceEquals(other, changed), "another file has its own session");
+}
+
+// Open IFC waits for the release of its previous model, so a part that fails must not stop it.
+{
+    var path = Asset("broken.ifc");
+    File.Copy(Asset("properties.ifc"), path, true);
+    var broken = ModelSession.Open(path, default);
+    var flags = BindingFlags.NonPublic | BindingFlags.Instance;
+    var source = typeof(ModelSession).GetField("source", flags)!.GetValue(broken)!;
+    var native = (IfcModel)source.GetType().GetProperty("Eager", flags)!.GetValue(source)!;
+    source.GetType().GetField("<Breps>k__BackingField", flags)!.SetValue(source, null);
+    broken.Dispose();
+    Check(broken.SourceReleased.Wait(10_000), "a release completes when one part fails");
+    var released = false;
+    try { native.QueryType("IfcWall"); } catch (ObjectDisposedException) { released = true; }
+    Check(released, "the parts after the failing one are released too");
+}
+
+// Messages name the failure and its causes; advice of the plug-in reads as written.
+{
+    static string Shown(Action action) { try { action(); } catch (Exception failure) { return Failures.Describe(failure); } return ""; }
+    Check(Shown(() => throw new InvalidOperationException("Connect a model.")) == "Connect a model.", "advice has no type");
+    Check(Shown(() => _ = new Uri("")) is var outside && outside.EndsWith("[UriFormatException]"), "a failure names its type: " + outside);
+    Check(Shown(() => throw new IOException("Not read.", new UnauthorizedAccessException("Denied."))) ==
+        "Not read. [IOException]\nCause: Denied. [UnauthorizedAccessException]", "a failure names its cause");
 }
 
 // Saved canvases find every component they use, with its name and its inputs and outputs.

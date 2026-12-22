@@ -29,7 +29,11 @@ public sealed class IfcPreviewComponent : AsyncComponent<PreviewMetadata>, IGH_B
     private readonly Dictionary<Mesh, Line[]> featureEdges = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<Mesh, Line[]> dashedEdges = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<int, DisplayMaterial> materials = [];
-    private readonly HashSet<Mesh> validated = new(ReferenceEqualityComparer.Instance);
+    // The mesh items last found valid, in order, and their bounds.
+    private (GH_Mesh Item, Mesh Mesh)[] validated = [];
+    private BoundingBox validBounds = BoundingBox.Empty;
+    /// <summary>How often meshes were validated (host checks read it).</summary>
+    internal int Validations { get; private set; }
     private sealed class CategoryCount(string label, Color color)
     {
         internal readonly string Label = label;
@@ -105,14 +109,14 @@ public sealed class IfcPreviewComponent : AsyncComponent<PreviewMetadata>, IGH_B
         showLegend = true; reader.TryGetBoolean("ShowLegend", ref showLegend);
         return base.Read(reader);
     }
-    protected override void BeforeSolveInstance() { ClearPreview(); base.BeforeSolveInstance(); }
+    protected override void BeforeSolveInstance() { ClearItems(); base.BeforeSolveInstance(); }
     protected override void Solve(IGH_DataAccess data)
     {
         if (!data.GetDataTree<ElementGoo>(0, out var elements) || !data.GetDataTree<GH_Mesh>(1, out var meshes)) return;
         var flat = GeometryAlignment.Elements(elements, meshes);
         var references = flat.Select(e => e.Value).ToArray();
         var mode = colorBy;
-        // Values/highlight/mesh mutations reuse captured model metadata, but never validation/bounds.
+        // Values, highlight and mesh changes reuse the captured model metadata.
         var key = (mode, new EntityInputKey(references));
         Compute(key, token =>
         {
@@ -216,18 +220,13 @@ public sealed class IfcPreviewComponent : AsyncComponent<PreviewMetadata>, IGH_B
                 }
                 entries = counts.Values.OrderBy(e => e.Label, StringComparer.Ordinal).Select(e => new PreviewLegendEntry(e.Label, e.Color, e.Count)).ToArray();
             }
-            // Validate each distinct mutable mesh once per solve, including non-consecutive references.
-
+            ValidateMeshes(meshes);
+            bounds = validBounds;
             var at = 0;
             foreach (var branch in meshes.Branches)
             foreach (var goo in branch)
             {
-                var mesh = goo?.Value ?? throw new ArgumentException($"Null mesh at item {at}.");
-                if (validated.Add(mesh))
-                {
-                    if (!mesh.IsValid) throw new ArgumentException($"Invalid mesh at item {at}.");
-                    bounds.Union(mesh.GetBoundingBox(true));
-                }
+                var mesh = goo.Value;
                 var element = flat[at].Value;
                 var isSelected = selected.Contains((element.Session, element.ExpressId));
                 // Ghost others ghosts every state, outlines included.
@@ -258,6 +257,27 @@ public sealed class IfcPreviewComponent : AsyncComponent<PreviewMetadata>, IGH_B
             Message = $"By {mode.ToString().ToLowerInvariant()} · {items.Count:N0}";
         }
         catch { ClearPreview(); throw; }
+    }
+
+    /// <summary>Checks and measures the meshes, which takes long on a whole model, unless the very items of
+    /// the last solve arrive again. A component that solves gives new items, even around the same meshes.</summary>
+    private void ValidateMeshes(GH_Structure<GH_Mesh> meshes)
+    {
+        var arrived = meshes.Branches.SelectMany(branch => branch).Select(goo => (Item: goo, Mesh: goo?.Value!)).ToArray();
+        if (arrived.Length == validated.Length && arrived.Zip(validated).All(pair =>
+            ReferenceEquals(pair.First.Item, pair.Second.Item) && ReferenceEquals(pair.First.Mesh, pair.Second.Mesh))) return;
+        ClearMeshes();
+        Validations++;
+        var box = BoundingBox.Empty;
+        var seen = new HashSet<Mesh>(ReferenceEqualityComparer.Instance);
+        for (var i = 0; i < arrived.Length; i++)
+        {
+            var mesh = arrived[i].Mesh ?? throw new ArgumentException($"Null mesh at item {i}.");
+            if (!seen.Add(mesh)) continue;
+            if (!mesh.IsValid) throw new ArgumentException($"Invalid mesh at item {i}.");
+            box.Union(mesh.GetBoundingBox(true));
+        }
+        (validated, validBounds) = (arrived, box);
     }
 
     private IGH_Goo?[] IdentityValues(GH_Structure<IGH_Goo>? values, GH_Structure<ElementGoo>? elements, List<ElementGoo> displayed,
@@ -414,11 +434,16 @@ public sealed class IfcPreviewComponent : AsyncComponent<PreviewMetadata>, IGH_B
         foreach (var item in items)
             BakeAttributes.Add(doc, item.Mesh, item.Metadata, attributes, ids, world ?? BakeAttributes.Placement(item.Mesh));
     }
-    private void ClearPreview()
+    private void ClearPreview() { ClearItems(); ClearMeshes(); }
+    private void ClearMeshes()
+    {
+        validated = []; validBounds = BoundingBox.Empty;
+        featureEdges.Clear(); dashedEdges.Clear();
+    }
+    private void ClearItems()
     {
         conduit.Enabled = false;
-        items.Clear(); opaqueItems.Clear(); transparentItems.Clear(); edgeItems.Clear(); validated.Clear();
-        featureEdges.Clear(); dashedEdges.Clear();
+        items.Clear(); opaqueItems.Clear(); transparentItems.Clear(); edgeItems.Clear();
         foreach (var material in materials.Values) material.Dispose();
         materials.Clear(); sessions = []; legend = []; conduit.InvalidateLayout(); bounds = BoundingBox.Empty;
     }

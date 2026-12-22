@@ -210,6 +210,10 @@ last-write time when it solves; there is no background file watcher. Both checks
 run in the background while the model stays available. When the file still holds
 the same bytes the model is kept and nothing downstream recomputes.
 
+An error shows its message, the type of the failure in brackets and each inner
+`Cause`. Advice such as a missing input has no type. No component reads a file on
+Rhino's UI thread, so a slow or absent network drive does not freeze Rhino.
+
 Open IFC has one mode. Definitions saved with **Data only** open as usual and
 now also prepare geometry.
 

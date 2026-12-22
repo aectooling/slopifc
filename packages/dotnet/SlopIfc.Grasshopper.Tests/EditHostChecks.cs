@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Security.Cryptography;
 using Grasshopper;
 using Grasshopper.Kernel;
@@ -24,6 +25,9 @@ internal static partial class HostChecks
             CheckAttachWithoutSource(core, folder);
             CheckSavedMode(core, folder);
             CheckSharedSession(core, folder);
+            CheckFailures(core, folder);
+            CheckIdsFile(core, folder);
+            CheckPreviewReuse(core, folder);
             CheckChainedSourceGuard(core, folder);
         }
         finally
@@ -151,6 +155,112 @@ internal static partial class HostChecks
             document.NewSolution(false);
             WaitFor(core, () => Idle(document) && first.Params.Output[0].VolatileDataCount == 1 && !ReferenceEquals(model, Model(first)), document, "shared: changed bytes");
             Check(model.IsAlive && ReferenceEquals(model, Model(second)), "shared: the other component keeps its model until it solves");
+        });
+    }
+
+    /// Open IFC opens the next file after a model whose release fails, and its errors name the file and the failure.
+    private static void CheckFailures(RhinoCore core, string folder)
+    {
+        var source = CopyDemo(folder, "failing-source.ifc");
+        var next = CopyDemo(folder, "failing-next.ifc");
+        var missing = Path.Combine(folder, "failing-missing.ifc");
+        WithDocument(document =>
+        {
+            var open = Add(document, new OpenIfcComponent());
+            SetText(open, 0, source);
+            document.NewSolution(false);
+            WaitFor(core, () => open.Params.Output[0].VolatileDataCount == 1 && Idle(document), document, "failures: open");
+            var model = Model(open);
+            var held = typeof(ModelSession).GetField("source", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(model)!;
+            held.GetType().GetField("<Breps>k__BackingField", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(held, null);
+            SetText(open, 0, next);
+            document.NewSolution(false);
+            WaitFor(core, () => open.Params.Output[0].VolatileDataCount == 1 && Idle(document), document, "failures: open the next file");
+            Check(!model.IsAlive && Model(open).IsAlive && NoErrors(document), "failures: a failing release does not hold up the next file");
+
+            SetText(open, 0, missing);
+            document.NewSolution(false);
+            WaitFor(core, () => !NoErrors(document) && Idle(document), document, "failures: missing file");
+            Check(open.RuntimeMessages(GH_RuntimeMessageLevel.Error).Single() == $"IFC file does not exist: {missing} [FileNotFoundException]",
+                "failures: the error names the file and the failure: " + Errors(document));
+            File.Copy(source, missing);
+            open.ExpireSolution(false);
+            document.NewSolution(false);
+            WaitFor(core, () => NoErrors(document) && open.Params.Output[0].VolatileDataCount == 1 && Idle(document), document, "failures: the file appears");
+        });
+    }
+
+    /// IFC IDS Check reads its file again when it changed, and only then.
+    private static void CheckIdsFile(RhinoCore core, string folder)
+    {
+        var source = CopyDemo(folder, "ids-source.ifc");
+        var ids = Path.Combine(folder, "requirements.ids");
+        WithDocument(document =>
+        {
+            var open = Add(document, new OpenIfcComponent());
+            var check = Add(document, new IdsCheckComponent());
+            SetText(open, 0, source);
+            Wire(open, 0, check, 0);
+            SetText(check, 1, ids);
+            document.NewSolution(false);
+            WaitFor(core, () => !NoErrors(document) && Idle(document), document, "ids: missing file");
+            Check(Errors(document).Contains(ids), "ids: the error names the missing file: " + Errors(document));
+
+            void Resolve(string operation, Func<bool> done)
+            {
+                check.ExpireSolution(false);
+                document.NewSolution(false);
+                WaitFor(core, () => Idle(document) && done(), document, operation);
+            }
+            File.WriteAllText(ids, BimExampleIds.Trim());
+            Resolve("ids: the file appears", () => check.Params.Output[1].VolatileDataCount == 2);
+            Check(NoErrors(document), "ids: the file is read once it exists: " + Errors(document));
+            var end = BimExampleIds.LastIndexOf("<specification ", StringComparison.Ordinal);
+            var tail = BimExampleIds.IndexOf("</specification>", end, StringComparison.Ordinal) + "</specification>".Length;
+            File.WriteAllText(ids, BimExampleIds.Remove(end, tail - end).Trim());
+            Resolve("ids: the file changes", () => check.Params.Output[1].VolatileDataCount == 1);
+            Check(NoErrors(document), "ids: an edited file is checked again: " + Errors(document));
+        });
+    }
+
+    /// Highlight and Values recolour the preview without checking and measuring its meshes again.
+    private static void CheckPreviewReuse(RhinoCore core, string folder)
+    {
+        var source = CopyDemo(folder, "preview-source.ifc");
+        WithDocument(document =>
+        {
+            var open = Add(document, new OpenIfcComponent());
+            var geometry = Add(document, new GeometryComponent());
+            var select = Add(document, new SelectElementsComponent());
+            var preview = (IfcPreviewComponent)Add(document, new IfcPreviewComponent());
+            SetText(open, 0, source);
+            Wire(open, 0, geometry, 0);
+            Wire(open, 0, select, 0);
+            SetText(select, 1, "IfcWall");
+            Wire(geometry, 0, preview, 0);
+            Wire(geometry, 1, preview, 1);
+            document.NewSolution(false);
+            WaitFor(core, () => preview.Params.Output[0].VolatileDataCount > 0 && Idle(document), document, "preview: solve");
+            var (box, validations) = (preview.ClippingBox, preview.Validations);
+            Check(box.IsValid && validations > 0, "preview: the meshes are measured");
+
+            preview.Params.Input[3].AddSource(select.Params.Output[0]);
+            document.NewSolution(false);
+            WaitFor(core, () => Idle(document), document, "preview: highlight");
+            SetText(select, 1, "IfcSlab");
+            document.NewSolution(false);
+            WaitFor(core, () => Idle(document), document, "preview: another highlight");
+            Check(NoErrors(document) && preview.Validations == validations && Near(preview.ClippingBox, box), "preview: a highlight keeps the measured meshes: " + Errors(document));
+
+            SetBoolean(preview, 4, true);
+            document.NewSolution(false);
+            WaitFor(core, () => Idle(document), document, "preview: ghost others");
+            Check(preview.Validations == validations, "preview: ghosting keeps the measured meshes");
+
+            SetBoolean(geometry, 3, true);
+            document.NewSolution(false);
+            WaitFor(core, () => Idle(document) && preview.Params.Output[0].VolatileDataCount > 0, document, "preview: new meshes");
+            Check(NoErrors(document) && preview.Validations > validations && preview.ClippingBox.IsValid, "preview: new meshes are measured: " + Errors(document));
         });
     }
 

@@ -32,12 +32,46 @@ public abstract class AsyncComponent<T> : IfcComponent, IAsyncWork where T : cla
 
     public bool IsWorking { get { lock (gate) return cancellation is not null && !finished; } }
 
-    /// <summary>The user cancelled the current request and has not retried it.</summary>
-    protected bool IsCancelled { get { lock (gate) return cancelled; } }
-
-    public virtual bool IsPending
+    public bool IsPending
     {
-        get { lock (gate) return cancellation is not null && (!finished || (result is not null && !published)); }
+        get { lock (gate) return looking is not null || RequestPending; }
+    }
+    private bool RequestPending => cancellation is not null && (!finished || (result is not null && !published));
+
+    // The look at a file in flight; its answer may start a new request.
+    private object? looking;
+    /// <summary>Counts the changes <see cref="Look"/> found. A request that reads a file has it in its key.</summary>
+    protected long FileRevision { get; private set; }
+
+    /// <summary>Asks <paramref name="changed"/> off the UI thread whether the finished request must run again
+    /// because its file changed. The result stays published meanwhile. A cancelled request runs again only
+    /// on <paramref name="demand"/>.</summary>
+    protected void Look(Func<bool> changed, bool demand = false, Action? looked = null)
+    {
+        var look = new object();
+        lock (gate)
+        {
+            if (RequestPending || (cancelled && !demand)) return;
+            looking = look;
+        }
+        _ = Task.Run(() =>
+        {
+            var again = false;
+            try { again = changed(); }
+            catch (Exception) { /* The request itself reported what is wrong with its file. */ }
+            RhinoApp.InvokeOnUiThread((Action)(() =>
+            {
+                lock (gate)
+                {
+                    if (!ReferenceEquals(looking, look)) return; // A later solve looks again.
+                    looking = null;
+                }
+                looked?.Invoke();
+                if (!again) return;
+                FileRevision++;
+                RefreshSolution();
+            }));
+        });
     }
 
     // A disabled component keeps no result, so it never holds an upstream model alive (for
@@ -84,8 +118,7 @@ public abstract class AsyncComponent<T> : IfcComponent, IAsyncWork where T : cla
         Menu_AppendItem(menu, "Retry cancelled work", (_, _) => RetryCurrentWork(), canRetry);
     }
 
-    /// <summary>Solves this component again. Call it on the GH UI thread.</summary>
-    protected void RefreshSolution()
+    private void RefreshSolution()
     {
         var document = OnPingDocument();
         var revision = requestRevision;
@@ -155,7 +188,7 @@ public abstract class AsyncComponent<T> : IfcComponent, IAsyncWork where T : cla
             failure = error;
             Message = cancelled ? "Cancelled" : finished ? string.Empty : progress;
         }
-        if (failure is not null) AddRuntimeMessage(GH_RuntimeMessageLevel.Error, failure.Message);
+        if (failure is not null) AddRuntimeMessage(GH_RuntimeMessageLevel.Error, Failures.Describe(failure));
         else if (value is not null)
         {
             publish(value);
@@ -258,6 +291,7 @@ public abstract class AsyncComponent<T> : IfcComponent, IAsyncWork where T : cla
     private void ResetLocked()
     {
         requestRevision++;
+        looking = null; // A new request reads the file itself.
         // The running worker disposes its own source after noticing it is stale.
         cancellation?.Cancel();
         if (finished) cancellation?.Dispose();

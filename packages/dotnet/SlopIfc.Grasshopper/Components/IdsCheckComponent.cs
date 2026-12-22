@@ -36,6 +36,9 @@ public sealed class IdsCheckComponent : AsyncComponent<IdsOutcome>
         p.AddTextParameter("Summary", "Summary", "Verdict, specification counts, failures and why a check stopped early.", GH_ParamAccess.item);
     }
 
+    // The IDS file as the last check read it.
+    private FileStamp? seen;
+
     private readonly record struct RequestKey(ModelSession Model, string Source, string Stamp, uint Max);
 
     protected override void Solve(IGH_DataAccess data)
@@ -56,31 +59,36 @@ public sealed class IdsCheckComponent : AsyncComponent<IdsOutcome>
         else
         {
             path = Resolve(text.Trim().Trim('"'));
-            var file = new FileInfo(path);
-            if (!file.Exists) throw new FileNotFoundException($"IDS file not found: {path}", path);
-            // The file's identity on disk: editing it changes the key and re-runs the check.
-            stamp = $"{file.LastWriteTimeUtc.Ticks}:{file.Length}";
+            // Editing the file raises its revision and re-runs the check.
+            stamp = FileRevision.ToString(CultureInfo.InvariantCulture);
         }
         Compute(new RequestKey(session, path ?? "inline", stamp, (uint)max), (token, report) =>
         {
             report("Reading IDS");
-            var xml = path is null ? text : File.ReadAllText(path);
+            var xml = text;
+            if (path is not null)
+            {
+                seen = FileStamp.Of(path);
+                if (seen is null) throw new FileNotFoundException($"IDS file not found: {path}", path);
+                xml = File.ReadAllText(path);
+            }
             token.ThrowIfCancellationRequested();
             report("Compiling IDS");
             var program = IfcIdsProgram.Compile(xml);
             report("Checking IDS");
             return Check(session, program, (uint)max, token);
         }, outcome => Publish(data, outcome));
+        if (path is not null) Look(() => FileStamp.Of(path) != seen);
     }
 
     private string Resolve(string path)
     {
-        if (Path.IsPathRooted(path)) return Path.GetFullPath(path);
+        if (Path.IsPathRooted(path)) return path;
         // Never resolve against the process working directory, which the user cannot see.
         var folder = OnPingDocument()?.FilePath is { Length: > 0 } saved ? Path.GetDirectoryName(saved) : null;
         if (string.IsNullOrEmpty(folder))
             throw new ArgumentException($"The IDS path '{path}' is relative: save the definition first (it resolves beside it), or give a full path.");
-        return Path.GetFullPath(Path.Combine(folder, path));
+        return ModelSession.Lexical(Path.Combine(folder, path)) ?? path;
     }
 
     internal static IdsOutcome Check(ModelSession session, IfcIdsProgram program, uint max, CancellationToken token)

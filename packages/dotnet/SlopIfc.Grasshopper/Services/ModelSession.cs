@@ -380,7 +380,7 @@ public sealed partial class ModelSession : IDisposable
             closed = 1;
         }
         if (OpenFiles.TryGetValue(Path, out var file)) Interlocked.CompareExchange(ref file.Session, null, this);
-        lifetime.Cancel();
+        Failures.RunAll(lifetime.Cancel);
         _ = Task.Run(() =>
         {
             // A Write IFC job keeps this model's native state until it reports (section 3.11).
@@ -390,16 +390,13 @@ public sealed partial class ModelSession : IDisposable
                 while (leases != 0) Monitor.Wait(leaseGate);
             lock (gate)
             {
-                Snapshots.Remove(this);
                 elementRows = null;
                 spatialIndex = null;
                 capturedElements.Clear();
                 duplicateGlobalIds = null;
                 defaultSelection = null;
                 attributeIndices.Clear();
-                editedBreps?.Dispose();
-                edited?.Dispose();
-                source.Release();
+                Failures.RunAll(() => Snapshots.Remove(this), () => editedBreps?.Dispose(), () => edited?.Dispose(), source.Release);
             }
             lock (digestGate) lifetime.Dispose();
         });
@@ -457,10 +454,7 @@ public sealed partial class ModelSession : IDisposable
         internal void Release()
         {
             if (Interlocked.Decrement(ref references) != 0) return;
-            EditBase.Dispose();
-            Breps.Dispose();
-            Eager.Dispose();
-            lock (keys) foreach (var key in keys) key.Dispose();
+            Failures.RunAll(EditBase.Dispose, () => Breps.Dispose(), Eager.Dispose, () => { lock (keys) foreach (var key in keys) key.Dispose(); });
             Released.TrySetResult();
         }
     }

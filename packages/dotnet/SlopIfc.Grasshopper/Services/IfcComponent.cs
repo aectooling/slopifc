@@ -44,7 +44,7 @@ public abstract class IfcComponent : GH_Component
         catch (Exception failure)
         {
             OnSolveError();
-            AddRuntimeMessage(GH_RuntimeMessageLevel.Error, failure.Message);
+            AddRuntimeMessage(GH_RuntimeMessageLevel.Error, Failures.Describe(failure));
         }
     }
 

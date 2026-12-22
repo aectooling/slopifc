@@ -197,62 +197,58 @@ public sealed class WriteIfcComponent : IfcComponent
             }, Error: true));
             return;
         }
+        // The worker compares the destination with every opened source, so each stays open until it has.
+        var opened = (document?.Objects.OfType<OpenIfcComponent>() ?? []).Select(o => o.CurrentSession).OfType<ModelSession>().ToList();
         IDisposable lease;
-        try { lease = model.AcquireWriteLease(); }
+        var guards = new List<IDisposable>();
+        try
+        {
+            lease = model.AcquireWriteLease();
+            try { foreach (var source in opened) guards.Add(source.AcquireWriteLease()); }
+            catch { guards.ForEach(g => g.Dispose()); lease.Dispose(); throw; }
+        }
         catch (ObjectDisposedException)
         {
             Publish(document, new(NoValidModel, "The model closed before the press. Press Write again."));
             return;
         }
-        WriteDecision decision;
-        string? digest;
-        IDestinationFacts destination;
-        IfcDestinationKey? key = null;
-        try
-        {
-            // The digest of the bytes Open IFC holds; never reread from disk (E5 review round 3).
-            digest = model.HeldSourceDigest;
-            key = IfcDestinationKey.Identify(resolved);
-            destination = WriteGuard.Facts(key);
-            var sources = (document?.Objects.OfType<OpenIfcComponent>() ?? []).Select(o => o.CurrentSession).OfType<ModelSession>()
-                .Select(OpenedSource.Of).ToList();
-            decision = WriteGuard.Decide(destination, resolved, OpenedSource.Of(model), sources, allowOverwrite);
-        }
-        catch (Exception problem) when (problem is IfcException or IOException or UnauthorizedAccessException or ObjectDisposedException)
-        {
-            key?.Dispose();
-            lease.Dispose();
-            Publish(document, new("Not written: " + Reason(problem), problem.Message, Error: true));
-            return;
-        }
-        if (decision.Refusal is { } refusal)
-        {
-            key!.Dispose();
-            lease.Dispose();
-            Publish(document, new(refusal, decision.RefusalDetail!));
-            return;
-        }
-        var notes = decision.Notes.ToList();
+        // The digest of the bytes Open IFC holds; never reread from disk (E5 review round 3).
+        var digest = model.HeldSourceDigest;
+        var written = OpenedSource.Of(model);
+        var sources = opened.Select(OpenedSource.Of).ToList();
+        var overwrite = allowOverwrite;
         var started = new Job(new CancellationTokenSource(), document);
         job = started;
         ignoredPress = false;
         record = null;
         Refresh(document);
-        var options = decision.Options!;
-        var inPlace = decision.InPlace;
         _ = Task.Run(() =>
         {
             WriteRecord outcome;
+            IfcDestinationKey? key = null;
+            var inPlace = false;
             try
             {
-                // The content key is read here, off the UI thread, under the write lease.
-                var contentKey = model.ContentKeyFor(digest);
-                // Whether the source on disk still holds these bytes, decided exactly (by digest)
-                // every time, before the write (E5 review round 3).
-                if (!inPlace && model.SourceDiffersOnDisk(started.Cancellation.Token))
-                    notes.Add("warning: the model's source file on disk differs from the one Open IFC read; this writes the model's own content");
-                var written = model.Export(resolved, options, started.Cancellation.Token);
-                outcome = Written(written, contentKey, notes);
+                WriteDecision decision;
+                try
+                {
+                    key = IfcDestinationKey.Identify(resolved);
+                    decision = WriteGuard.Decide(WriteGuard.Facts(key), resolved, written, sources, overwrite);
+                }
+                finally { guards.ForEach(g => g.Dispose()); }
+                if (decision.Refusal is { } refusal) outcome = new(refusal, decision.RefusalDetail!);
+                else
+                {
+                    inPlace = decision.InPlace;
+                    var notes = decision.Notes.ToList();
+                    // The content key is read here, off the UI thread, under the write lease.
+                    var contentKey = model.ContentKeyFor(digest);
+                    // Whether the source on disk still holds these bytes, decided exactly (by digest)
+                    // every time, before the write (E5 review round 3).
+                    if (!inPlace && model.SourceDiffersOnDisk(started.Cancellation.Token))
+                        notes.Add("warning: the model's source file on disk differs from the one Open IFC read; this writes the model's own content");
+                    outcome = Written(model.Export(resolved, decision.Options!, started.Cancellation.Token), contentKey, notes);
+                }
             }
             catch (OperationCanceledException) { outcome = new("Not written: cancelled", "The write was cancelled before installation. Nothing was written."); }
             catch (IfcEditException problem) when (problem.Code == IfcEditErrorCode.DestinationChanged)
@@ -263,10 +259,10 @@ public sealed class WriteIfcComponent : IfcComponent
             {
                 outcome = new(WriteGuard.NotWrittenSourceChanged, "The source file on disk is not the one this model was opened from (replaced, edited or deleted). It was kept. Reload Open IFC.");
             }
-            catch (Exception problem) { outcome = new("Not written: " + Reason(problem), problem.Message, Error: true); }
+            catch (Exception problem) { outcome = new("Not written: " + Reason(problem), Failures.Describe(problem), Error: true); }
             finally
             {
-                key!.Dispose();
+                key?.Dispose();
                 lease.Dispose();
             }
             RhinoApp.InvokeOnUiThread((Action)(() =>
@@ -357,7 +353,7 @@ public sealed class WriteIfcComponent : IfcComponent
         }
         if (qualified) return (path, PathProblem.None);
         var folder = document?.FilePath is { Length: > 0 } saved ? Path.GetDirectoryName(saved) : null;
-        return folder is null ? (null, PathProblem.Unsaved) : (Path.GetFullPath(Path.Combine(folder, path)), PathProblem.None);
+        return folder is null ? (null, PathProblem.Unsaved) : (ModelSession.Lexical(Path.Combine(folder, path)), PathProblem.None);
     }
 
     internal void CancelWrite() => job?.Cancellation.Cancel();
