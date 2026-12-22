@@ -101,7 +101,8 @@ means extraction finished, not IFC validity or agreement with other candidates.
 `partial` products contain incomplete records; `unsupported`, `malformed`,
 `missing`, `ambiguous`, `cycle`, and `depth_limit` explain affected records.
 One bad product does not fail a batch. Allocation failure fails atomically.
-Traversal has a 32-record active-path limit; cycles are explicit and repeated
+Traversal has a 32-record active-path limit, and a limit per product of 131,072 items and
+records and 1,048,576 curve pieces. What lies beyond is reported as `depth_limit`; cycles are explicit and repeated
 non-cyclic source items are retained. No sampling or implicit geometry fallback
 is permitted to turn an unsupported result into a complete one.
 

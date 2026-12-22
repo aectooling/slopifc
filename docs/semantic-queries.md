@@ -79,7 +79,9 @@ statuses; the first project in the file is never substituted. Missing project
 unit references mark the project malformed; malformed unit targets retain their
 own node status in `project_units`.
 
-Semantic child traversal is limited to 32 nodes per path. Cycles, missing
+Semantic child traversal is limited to 32 nodes per path and to 131,072 nodes and list
+items per product, because sets that share members repeat them once per path. The nodes
+after that have the status `depth_limit` and no attributes. Cycles, missing
 targets, wrong target types, unsupported definitions and depth limits appear on
 the affected nodes; parents/products are marked partial. The active path guard
 allows repeated valid members. A malformed relationship or unresolved endpoint

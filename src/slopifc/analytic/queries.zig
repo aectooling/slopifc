@@ -65,11 +65,15 @@ fn status(err: c.Error) Status {
         error.Cycle => .cycle,
         error.DepthLimit => .depth_limit,
         error.Ambiguous => .ambiguous,
-        // These queries read a curve without a limit.
-        error.TooLarge => unreachable,
+        error.TooLarge => .depth_limit,
     };
 }
 const Provenance = struct { identifier: ?[]const u8 = null, type_name: ?[]const u8 = null };
+/// Items visited and records written for one product. The depth limit alone does not bound it: sets and
+/// composite curves that share their members expand once per path, 2^32 times
+/// for a chain of 32 pairs.
+const max_items = 1 << 17;
+const max_curve_pieces = 1 << 20;
 const Extraction = struct {
     context: *const Context,
     a: std.mem.Allocator,
@@ -79,6 +83,7 @@ const Extraction = struct {
     records: std.ArrayListUnmanaged(t.Record) = .empty,
     openings: void_graph.OpeningsIndex = .empty,
     path: [32]u64 = undefined,
+    items: usize = 0,
     has_openings: bool = false,
 
     fn isA(self: *const Extraction, e: E, name: []const u8) bool {
@@ -122,6 +127,7 @@ const Extraction = struct {
             out.faces = null;
             out.solid = null;
         }
+        self.items += 1;
         try self.records.append(self.a, out);
     }
     fn failed(self: *Extraction, record: t.Record, err: c.Error) error{OutOfMemory}!void {
@@ -171,6 +177,8 @@ const Extraction = struct {
             return result;
         }
         self.records = .empty;
+        self.items = 0;
+        self.reader.pieces = max_curve_pieces;
         self.has_openings = self.openings.contains(id);
         if (self.options.kinds == 0) return result;
         if (self.length_scale == null) {
@@ -255,7 +263,8 @@ const Extraction = struct {
         }
     }
     fn visitItem(self: *Extraction, product: E, item: E, world: Mat, p: Provenance, depth: usize, uncut: bool) c.Error!void {
-        if (depth == self.path.len) return error.DepthLimit;
+        self.items += 1;
+        if (depth == self.path.len or self.items > max_items) return error.DepthLimit;
         for (self.path[0..depth]) |id| if (id == item.id) return error.Cycle;
         self.path[depth] = item.id;
         const file = self.context.file;

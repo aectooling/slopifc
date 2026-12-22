@@ -379,8 +379,12 @@ fn entityAttrNameWithAllocator(allocator: std.mem.Allocator, file: ?*IfcFile, id
         inst.args.len;
     if (iidx >= arg_count) return cDup(allocator, "");
     var scratch: [24]u8 = undefined;
-    const name = generatedAttrName(f, inst.type_name, iidx) orelse
-        fallbackAttrName(inst.type_name, iidx, &scratch);
+    // The fallback table has IFC4 names. It is for schemas without tables, not for
+    // surplus arguments of a type this schema knows.
+    const name = generatedAttrName(f, inst.type_name, iidx) orelse if (generatedAttrName(f, inst.type_name, 0) == null)
+        fallbackAttrName(inst.type_name, iidx, &scratch)
+    else
+        std.fmt.bufPrint(&scratch, "_{d}", .{iidx}) catch unreachable;
     return cDup(allocator, name);
 }
 
@@ -976,6 +980,18 @@ test "c_abi: descriptor queries typed entities" {
     try std.testing.expectEqual(VALUE_STATUS.ok, slopifc_entity_query_value(f, 4, &enum_path, enum_path.len, &descriptor));
     try std.testing.expectEqual(KIND.enum_, descriptor.kind);
     try std.testing.expectEqualStrings("T", descriptor.text_ptr.?[0..descriptor.text_len]);
+}
+
+test "c_abi: surplus arguments are named by position, not after another schema" {
+    var file = try @import("parser/parser.zig").parseBytes(std.testing.allocator, @import("testing/step_fixture.zig").document("IFC2X3", &.{
+        "#1=IFCWALL('a',$,$,$,$,$,$,$,.STANDARD.);",
+    }), "surplus.ifc");
+    defer file.deinit();
+    inline for (.{ .{ 7, "Tag" }, .{ 8, "_8" } }) |expected| {
+        const name = entityAttrNameWithAllocator(std.testing.allocator, &file, 1, expected[0]).?;
+        defer std.testing.allocator.free(std.mem.span(name));
+        try std.testing.expectEqualStrings(expected[1], std.mem.span(name));
+    }
 }
 
 test "c_abi: subtype queries fail on a schema without tables and exact queries work" {

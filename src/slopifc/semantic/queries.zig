@@ -108,6 +108,7 @@ pub const Context = struct {
         for (ids) |id| {
             const entry = try seen.getOrPut(allocator, id);
             if (entry.found_existing) continue;
+            extraction.copied = 0;
             var product = try extraction.product(id, options);
             if (product.project.express_id) |project_id| {
                 const row = self.source.row(project_id).?;
@@ -154,10 +155,15 @@ pub const Context = struct {
 
 const Category = enum { property_set, quantity_set, property, quantity, material, material_leaf, layer, layer_set, constituent, profile, profile_set, unit, unit_assignment, enumeration, measure, dimensions, derived_unit_element };
 const max_depth = 32;
+/// Nodes and list items copied for one product. The depth limit alone does not bound the work:
+/// sets that share their members expand once per path, 2^32 times for a chain of
+/// 32 pairs. The largest product seen in real models needs 24,000.
+const max_copied = 1 << 17;
 const Extraction = struct {
     context: *Context,
     allocator: std.mem.Allocator,
     path: [max_depth]u64 = undefined,
+    copied: usize = 0,
 
     fn isA(self: *const Extraction, row: u32, name: []const u8) bool {
         const wanted = self.context.schema.entityIndex(name) orelse return false;
@@ -270,7 +276,8 @@ const Extraction = struct {
     }
     fn node(self: *Extraction, id: u64, category: Category, depth: usize) Error!Node {
         var out = Node{ .express_id = id };
-        if (depth == max_depth) {
+        self.copied += 1;
+        if (depth == max_depth or self.copied > max_copied) {
             out.status = .depth_limit;
             return out;
         }
@@ -311,6 +318,9 @@ const Extraction = struct {
             } else blk: {
                 out.status = .malformed;
                 break :blk null;
+            };
+            if (copied) |v| if (v == .list) {
+                self.copied += v.list.len;
             };
             try fields.append(self.allocator, .{ .name = try self.allocator.dupe(u8, name), .value = copied });
             if (childCategory(category, name)) |target| {

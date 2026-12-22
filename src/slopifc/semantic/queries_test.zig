@@ -150,3 +150,25 @@ test "semantic batches preserve typed data units provenance and reader parity" {
         try std.testing.expectEqualStrings("It's λ", batch.products[0].assignments[0].definition.children[0].node.attribute("NominalValue").?.typed_wrapper.inner[0].value.string);
     }
 }
+
+test "sets that share their members stop at a work limit" {
+    // Forty levels of two references to the level below: 2^32 paths within the
+    // depth limit. The next product starts with a full allowance.
+    var text: std.Io.Writer.Allocating = .init(a);
+    defer text.deinit();
+    try text.writer.writeAll("ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;" ++
+        "#1=IFCWALL('a',$,$,$,$,$,$,$,$);#2=IFCWALL('b',$,$,$,$,$,$,$,$);" ++
+        "#3=IFCPROPERTYSET('c',$,'Deep',$,(#100));#4=IFCPROPERTYSET('d',$,'Flat',$,(#140));" ++
+        "#5=IFCRELDEFINESBYPROPERTIES('e',$,$,$,(#1),#3);#6=IFCRELDEFINESBYPROPERTIES('f',$,$,$,(#2),#4);" ++
+        "#140=IFCPROPERTYSINGLEVALUE('P',$,$,$);");
+    for (100..140) |id| try text.writer.print("#{d}=IFCCOMPLEXPROPERTY('G',$,'U',(#{d},#{d}));", .{ id, id + 1, id + 1 });
+    try text.writer.writeAll("ENDSEC;END-ISO-10303-21;");
+    var file = try parser.parseBytes(a, text.written(), "shared.ifc");
+    defer file.deinit();
+    var context = try q.Context.initFile(a, &file);
+    defer context.deinit();
+    var batch = try context.query(a, &.{ 1, 2 }, .{});
+    defer batch.deinit();
+    try std.testing.expectEqual(q.Status.partial, batch.products[0].status);
+    try std.testing.expectEqual(q.Status.complete, batch.products[1].status);
+}

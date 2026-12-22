@@ -37,6 +37,10 @@
 - **Breaking, C:** one `slopifc_native_geometry_prepare` with a `SlopIfcGeometryOptions` struct replaces all other prepare functions, and one `slopifc_native_geometry_iterator_create` takes the same options with separate `SlopIfcGeometryBatchLimits`. The native and geometry ABI versions are 2, the Python library's is 7 and the render descriptor is 512 bytes. The Python library returns the same geometry statuses as the native library.
 - **Breaking, Python:** `workers` defaults to `None` (automatic) instead of 1.
 - **Breaking, .NET:** geometry failures always throw `IfcGeometryException`, a subclass of `IfcException`.
+- Property and analytic queries finish on files whose nested sets share members. They used to run for hours or fill
+  memory. A product that needs more than 131,072 property nodes or analytic items, is `partial`, and what was
+  left out has the status `depth_limit`.
+- Extra arguments of an IFC2X3 record are named by position, such as `_8`, and not after an IFC4 attribute.
 - Python: text that is not UTF-8 no longer raises `UnicodeDecodeError`. Its bytes are kept as surrogate escapes.
 - Python: an editable model names attributes that have no schema name `_0`, as a read-only model does, and not `0`.
 
