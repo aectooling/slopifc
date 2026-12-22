@@ -140,7 +140,7 @@ pub fn build(b: *std.Build) void {
     const native_tests = b.addTest(.{
         .name = "native-abi-tests",
         .root_module = native_mod,
-        .filters = &.{ "native_abi.test.", "c_abi.test.", "native_edit_tests.test.", "native_edit_create_tests.test.", "native_edit_list_tests.test.", "native_edit_compare_tests.test.", "native_edit_ledger.test.", "native_edit_validate_tests.test.", "native_geometry.test.", "semantic.native.test.", "analytic.native.test.", "native_clash.test.", "native_edit_bim.test.", "native_edit_ids.test." },
+        .filters = &.{ "native_abi.test.", "c_abi.test.", "native_edit_tests.test.", "native_edit_create_tests.test.", "native_edit_list_tests.test.", "native_edit_compare_tests.test.", "native_edit_ledger.test.", "native_edit_validate_tests.test.", "native_geometry.test.", "semantic.native.test.", "semantic.table_abi.test.", "analytic.native.test.", "native_clash.test.", "native_edit_bim.test.", "native_edit_ids.test." },
     });
     b.step("native-test", "Test the public native ABI").dependOn(&b.addRunArtifact(native_tests).step);
 

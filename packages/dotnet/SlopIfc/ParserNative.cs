@@ -162,10 +162,6 @@ internal static partial class Native
     internal static partial uint SemanticContextCreate(ModelHandle model, out nint context);
     [LibraryImport(Library, EntryPoint = "slopifc_semantic_context_close")]
     internal static partial void SemanticContextClose(nint context);
-    [LibraryImport(Library, EntryPoint = "slopifc_semantic_query")]
-    internal static unsafe partial uint SemanticQuery(SemanticContextHandle context, ulong* ids, ulong count, uint includeType, out nint result);
-    [LibraryImport(Library, EntryPoint = "slopifc_semantic_json")]
-    internal static partial uint SemanticJson(nint result, out nint pointer, out ulong length);
     [LibraryImport(Library, EntryPoint = "slopifc_semantic_query_binary")]
     internal static unsafe partial uint SemanticQueryBinary(SemanticContextHandle context, ulong* ids, ulong count, uint includeType, nint token, out nint result);
     [LibraryImport(Library, EntryPoint = "slopifc_semantic_binary")]

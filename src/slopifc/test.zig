@@ -46,6 +46,8 @@ test {
         @import("semantic/json.zig"),
         @import("semantic/binary.zig"),
         @import("semantic/native.zig"),
+        @import("semantic/table_test.zig"),
+        @import("semantic/table_abi.zig"),
         @import("geom/faceted_vertex_maps.zig"),
         @import("geom/geom.zig"),
         @import("geom/mapping.zig"),

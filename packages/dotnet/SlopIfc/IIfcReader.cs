@@ -40,8 +40,13 @@ public interface IIfcReader : IDisposable
     IfcEntityRef? FindByGuid(string guid);
     IReadOnlyList<IfcEntityRef> QueryType(string typeName, bool includeSubtypes = true);
     IfcMetadata ProjectMetadata(ReadOnlySpan<ulong> expressIds);
-    JsonElement QuerySemantics(ReadOnlySpan<ulong> expressIds, bool includeType = true);
-    /// <summary>The same selection as <see cref="QuerySemantics"/>, decoded from semantic binary format 1.
+    /// <summary>The property and quantity sets of every IfcProduct, in file order.</summary>
+    IfcPropertyTable ReadProperties(bool includeType = true, CancellationToken cancellationToken = default);
+    /// <summary>The property and quantity sets of the given entities, in the given order.</summary>
+    IfcPropertyTable ReadProperties(ReadOnlySpan<ulong> expressIds, bool includeType = true, CancellationToken cancellationToken = default);
+    /// <summary>Attributes of many entities in one call.</summary>
+    IfcColumnTable ReadColumns(ReadOnlySpan<ulong> expressIds, ReadOnlySpan<IfcColumn> columns, CancellationToken cancellationToken = default);
+    /// <summary>The authored properties, quantities, materials and project units of the selected products as records, decoded from semantic binary format 1.
     /// Readers outside this library that do not implement it throw <see cref="NotSupportedException"/>.</summary>
     IfcSemanticBatch QuerySemanticBatch(ReadOnlySpan<ulong> expressIds, bool includeType = true, CancellationToken cancellationToken = default) =>
         throw new NotSupportedException($"{GetType().Name} does not read semantic binary batches.");

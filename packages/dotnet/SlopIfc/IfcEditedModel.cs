@@ -264,8 +264,7 @@ public sealed partial class IfcEditedModel : IIfcReader
     public IfcEntityRef? FindByGuid(string guid) => reader.FindByGuid(guid);
     public IReadOnlyList<IfcEntityRef> QueryType(string typeName, bool includeSubtypes = true) => reader.QueryType(typeName, includeSubtypes);
     public IfcMetadata ProjectMetadata(ReadOnlySpan<ulong> expressIds) => reader.ProjectMetadata(expressIds);
-    public JsonElement QuerySemantics(ReadOnlySpan<ulong> expressIds, bool includeType = true) => reader.QuerySemantics(expressIds, includeType);
-    /// <summary>The same selection as <see cref="QuerySemantics"/>, decoded from semantic binary format 1.</summary>
+    /// <summary>The authored properties, quantities, materials and project units of the selected products as records, decoded from semantic binary format 1.</summary>
     public IfcSemanticBatch QuerySemanticBatch(ReadOnlySpan<ulong> expressIds, bool includeType = true, CancellationToken cancellationToken = default) =>
         reader.QuerySemanticBatch(expressIds, includeType, cancellationToken);
     public IfcPropertyMatch? FindPropertyByName(ulong expressId, string propertySet, string property) =>

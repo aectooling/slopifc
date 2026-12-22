@@ -1,0 +1,189 @@
+"""Property tables and attribute columns: File.psets() and File.table()."""
+
+import ctypes
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pytest
+
+import slopifc
+from slopifc import TypedValue, tables
+
+ROOT = Path(__file__).resolve().parents[3]
+HEADER = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n"
+FOOTER = "ENDSEC;\nEND-ISO-10303-21;\n"
+MODEL = (HEADER + """\
+#1=IFCWALL('wall',$,'Wall \\X2\\03BB\\X0\\',$,$,$,$,$,.STANDARD.);
+#2=IFCWALLTYPE('type',$,$,$,$,(#11),$,$,$,.STANDARD.);
+#3=IFCDOOR('door',$,$,$,$,$,$,$,2.1,$,$,$,$);
+#10=IFCPROPERTYSET('a',$,'Shared',$,(#20,#21,#22,#23));
+#11=IFCPROPERTYSET('b',$,'Shared',$,(#24,#25));
+#12=IFCELEMENTQUANTITY('c',$,'Quantities',$,$,(#30,#31));
+#13=IFCDOORLININGPROPERTIES('d',$,'Lining',$,50.,$,$,$,$,$,$,$,$,$,$,$,$);
+#20=IFCPROPERTYSINGLEVALUE('Name',$,IFCLABEL('own'),$);
+#21=IFCPROPERTYSINGLEVALUE('Flag',$,IFCBOOLEAN(.T.),$);
+#22=IFCPROPERTYENUMERATEDVALUE('Choice',$,(IFCLABEL('a'),IFCLABEL('b')),$);
+#23=IFCCOMPLEXPROPERTY('Group','why','usage',(#21,#26));
+#24=IFCPROPERTYSINGLEVALUE('Name',$,IFCLABEL('inherited'),$);
+#25=IFCPROPERTYBOUNDEDVALUE('Range',$,IFCREAL(3.),IFCREAL(1.),#40,$);
+#26=IFCPROPERTYSINGLEVALUE('Unset',$,$,$);
+#27=IFCPROPERTYTABLEVALUE('Curve',$,(IFCREAL(1.)),(IFCREAL(2.)),$,#40,$,.LINEAR.);
+#28=IFCPROPERTYREFERENCEVALUE('Who',$,'use',#1);
+#29=IFCPROPERTYSET('e',$,'Other',$,(#27,#28,#999));
+#30=IFCQUANTITYLENGTH('Length',$,#40,12.,$);
+#31=IFCPHYSICALCOMPLEXQUANTITY('Layer',$,(#30),'layer',$,$);
+#40=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);
+#50=IFCRELDEFINESBYPROPERTIES('r1',$,$,$,(#1),#10);
+#51=IFCRELDEFINESBYPROPERTIES('r2',$,$,$,(#1),#12);
+#52=IFCRELDEFINESBYTYPE('r3',$,$,$,(#1),#2);
+#53=IFCRELDEFINESBYPROPERTIES('r4',$,$,$,(#3),#13);
+#54=IFCRELDEFINESBYPROPERTIES('r5',$,$,$,(#3),#29);
+#60=IFCCARTESIANPOINT((1.,2.));
+""" + FOOTER).encode()
+
+WALL = {
+    "Shared": {
+        "Name": "own",
+        "Range": {"id": 25, "type": "IFCPROPERTYBOUNDEDVALUE", "Name": "Range", "UpperBoundValue": 3.0,
+                  "LowerBoundValue": 1.0, "SetPointValue": None, "Description": None},
+        "id": 10,
+        "Flag": True,
+        "Choice": ["a", "b"],
+        "Group": {"id": 23, "type": "IFCCOMPLEXPROPERTY", "UsageName": "usage", "Description": "why",
+                  "properties": {"Flag": True, "Unset": None}},
+    },
+    "Quantities": {
+        "Length": 12.0,
+        "Layer": {"id": 31, "type": "IFCPHYSICALCOMPLEXQUANTITY", "Discrimination": "layer", "properties": {"Length": 12.0}},
+        "id": 12,
+    },
+}
+DOOR = {
+    "Lining": {"LiningDepth": 50.0, "id": 13},
+    "Other": {
+        "Curve": {"id": 27, "type": "IFCPROPERTYTABLEVALUE", "Name": "Curve", "DefiningValues": [1.0], "DefinedValues": [2.0],
+                  "Expression": None, "CurveInterpolation": "LINEAR", "Description": None, "DefiningUnit": 40, "DefinedUnit": None},
+        "Who": {"id": 28, "type": "IFCPROPERTYREFERENCEVALUE", "Name": "Who", "PropertyReference": 1, "UsageName": "use", "Description": None},
+        "id": 29,
+    },
+}
+
+
+@pytest.fixture(params=["parsed", "edited"])
+def model(request):
+    opened = slopifc.open_bytes(MODEL) if request.param == "parsed" else slopifc.open_for_edit_bytes(MODEL)
+    with opened:
+        yield opened
+
+
+def test_psets_have_every_kind_and_the_products_values_win(model):
+    result = model.psets()
+    assert result == {1: WALL, 3: DOOR}
+    # Values of the type come first, as in IfcOpenShell.
+    assert list(result[1]["Shared"])[:2] == ["Name", "Range"]
+    assert list(result[1]) == ["Shared", "Quantities"]
+
+
+def test_psets_selection(model):
+    assert model.psets([]) == {}
+    assert list(model.psets([3, 1])) == [3, 1]
+    assert model.psets([model.by_id(3)]) == {3: DOOR}
+    assert model.psets(model.fast_by_type_ids("IfcDoor")) == {3: DOOR}
+    # A type object has its own sets; without them a wall has only its own.
+    assert model.psets([2]) == {2: {"Shared": {"Name": "inherited", "Range": WALL["Shared"]["Range"], "id": 11}}}
+    assert "Range" not in model.psets([1], include_type=False)[1]["Shared"]
+    with pytest.raises(KeyError, match="999"):
+        model.psets([1, 999])
+    for bad in ([-1], [2**64], ["1"], [1.5]):
+        with pytest.raises(ValueError):
+            model.psets(bad)
+
+
+def test_products_do_not_share_set_dicts():
+    source = MODEL.replace(b"(#1),#10)", b"(#1,#3),#10)")
+    with slopifc.open_bytes(source) as model:
+        result = model.psets(include_type=False)
+        assert result[1]["Shared"] == result[3]["Shared"]
+        result[1]["Shared"]["Name"] = "changed"
+        assert result[3]["Shared"]["Name"] == "own"
+
+
+def test_the_later_of_two_own_sets_with_one_name_wins():
+    source = MODEL.replace(b"#60=", b"#70=IFCRELDEFINESBYPROPERTIES('r6',$,$,$,(#3),#11);\n"
+                                    b"#69=IFCRELDEFINESBYPROPERTIES('r7',$,$,$,(#3),#10);\n#60=")
+    with slopifc.open_bytes(source) as model:
+        shared = model.psets([3])[3]["Shared"]
+        assert (shared["id"], shared["Name"], shared["Flag"]) == (11, "inherited", True)
+
+
+def test_table_gives_columns(model):
+    result = model.table([1, 3, 20, 60], ["type", "Name", 2, "NominalValue", "Coordinates", "OverallHeight"])
+    assert result == {
+        "id": [1, 3, 20, 60],
+        "type": ["IFCWALL", "IFCDOOR", "IFCPROPERTYSINGLEVALUE", "IFCCARTESIANPOINT"],
+        "Name": ["Wall λ", None, "Name", None],
+        2: ["Wall λ", None, TypedValue("IFCLABEL", ("own",)), None],
+        "NominalValue": [None, None, TypedValue("IFCLABEL", ("own",)), None],
+        "Coordinates": [None, None, None, [1.0, 2.0]],
+        "OverallHeight": [None, 2.1, None, None],
+    }
+    assert model.table("IfcElement", ["Name"]) == {"id": [1, 3], "Name": ["Wall λ", None]}
+    # References are Express IDs.
+    assert model.table([50], ["RelatedObjects", "RelatingPropertyDefinition"]) == {
+        "id": [50], "RelatedObjects": [[1]], "RelatingPropertyDefinition": [10]}
+    assert model.table([], ["Name"]) == {"id": [], "Name": []}
+    with pytest.raises((ValueError, slopifc.IfcEditError), match="UnknownAttribute"):
+        model.table([1], ["Nmae"])
+    with pytest.raises(KeyError, match="999"):
+        model.table([999], ["Name"])
+    for bad in ("Name", [""], [-1], [None]):
+        with pytest.raises(ValueError):
+            model.table([1], bad)
+
+
+def test_edits_show_in_tables():
+    with slopifc.open_for_edit_bytes(MODEL) as model:
+        model.set_property(1, "Shared", "Name", "edited")
+        model.set_attribute(1, "Name", "renamed")
+        edited = model.psets(), model.table("IfcWall", ["Name"])
+        with slopifc.open_bytes(model.save_buffered().bytes) as saved:
+            assert (saved.psets(), saved.table("IfcWall", ["Name"])) == edited
+        assert edited[0][1]["Shared"]["Name"] == "edited"
+        assert edited[1]["Name"] == ["renamed"]
+
+
+def test_results_match_single_reads():
+    names = ("GlobalId", "Name", "ObjectPlacement", "Representation")
+    for name in ("rich.ifc", "wall_with_opening.ifc", "column.ifc"):
+        with slopifc.open(ROOT / "testdata" / name) as model:
+            result = model.table("IfcProduct", names)
+            for row, id in enumerate(result["id"]):
+                entity = model.by_id(id)
+                for column in names:
+                    value = getattr(entity, column)
+                    assert result[column][row] == (value.id if isinstance(value, slopifc.Entity) else value)
+
+
+def test_overlapping_calls_and_closed_files():
+    model = slopifc.open_bytes(MODEL)
+    with ThreadPoolExecutor(8) as pool:
+        results = list(pool.map(lambda _: (model.psets(), model.table([1, 3], ["Name"])), range(64)))
+    assert all(result == results[0] for result in results)
+    model.close()
+    assert results[0][0][1] == WALL
+    with pytest.raises(RuntimeError, match="closed"):
+        model.psets()
+    with pytest.raises(RuntimeError, match="closed"):
+        model.table([1], ["Name"])
+
+
+def test_native_row_layouts():
+    for structure, size, offsets in (
+        (tables._Data, 56, {"values": 0, "symbols": 16, "text": 32, "skipped": 48}),
+        (tables._PropertyTable, 152, {"product_rows": 56, "assignment_rows": 72, "set_rows": 88, "member_rows": 104,
+                                      "property_rows": 120, "unit_rows": 136}),
+        (tables._ColumnTable, 72, {"entity_count": 56, "column_count": 64}),
+        (tables._Column, 16, {"name": 0, "name_length": 8, "index": 12}),
+    ):
+        assert ctypes.sizeof(structure) == size
+        assert {name: getattr(structure, name).offset for name in offsets} == offsets

@@ -186,106 +186,21 @@ using (var held = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare
 using (var heldBase = IfcEditBase.OpenHeld(held, out var heldDigest, out _))
     Check(heldDigest.AsSpan().SequenceEqual(sourceDigest) && heldBase.GetSourceDigest().AsSpan().SequenceEqual(sourceDigest), "held base digest");
 
-// Semantic binary format 1 carries exactly the JSON v1 batch. Walk both, field by field, on the
-// eager reader, a live edit model and an applied edited model, with and without type data.
-string Id(ulong value) => value.ToString(System.Globalization.CultureInfo.InvariantCulture);
-string Hex(ReadOnlySpan<byte> bytes) => Convert.ToHexString(bytes).ToLowerInvariant();
-// Leaf comparisons assert without counting; each SameSemantics call counts once.
-void Assert(bool condition, string message) { if (!condition) throw new Exception(message); }
-void SameValue(System.Text.Json.JsonElement json, IfcSemanticValue value, string label)
-{
-    var kind = json.GetProperty("kind").GetString();
-    var expected = value.Kind switch
-    {
-        IfcSemanticValueKind.InvalidUtf8String => "string", IfcSemanticValueKind.Enumeration => "enumeration",
-        IfcSemanticValueKind.Reference => "reference", _ => value.Kind.ToString().ToLowerInvariant(),
-    };
-    Assert(kind == expected, $"{label}: kind {kind} vs {value.Kind}");
-    switch (value.Kind)
-    {
-        case IfcSemanticValueKind.Integer: Assert(json.GetProperty("value").GetString() == value.Integer.ToString(System.Globalization.CultureInfo.InvariantCulture), label); break;
-        case IfcSemanticValueKind.Real:
-            var real = json.GetProperty("value");
-            var parsed = real.ValueKind == System.Text.Json.JsonValueKind.String
-                ? double.Parse(real.GetString()!, System.Globalization.CultureInfo.InvariantCulture) : real.GetDouble();
-            Assert(BitConverter.DoubleToInt64Bits(parsed) == BitConverter.DoubleToInt64Bits(value.Real) || (double.IsNaN(parsed) && double.IsNaN(value.Real)), label + ": real");
-            break;
-        case IfcSemanticValueKind.String: case IfcSemanticValueKind.Enumeration: Assert(json.GetProperty("value").GetString() == value.Text, label); break;
-        case IfcSemanticValueKind.InvalidUtf8String: Assert(json.GetProperty("bytes_hex").GetString() == Hex(value.Bytes), label); break;
-        case IfcSemanticValueKind.Reference: Assert(json.GetProperty("value").GetString() == Id(value.ReferenceId), label); break;
-        case IfcSemanticValueKind.Binary:
-            Assert(json.GetProperty("bytes_hex").GetString() == Hex(value.Bytes) && json.GetProperty("bit_length").GetString() == Id(value.BitLength), label);
-            break;
-        case IfcSemanticValueKind.List: case IfcSemanticValueKind.Typed:
-            if (value.Kind == IfcSemanticValueKind.Typed) Assert(json.GetProperty("name").GetString() == value.Name, label + ": name");
-            var items = json.GetProperty("values");
-            Assert(items.GetArrayLength() == value.Count, label + ": items");
-            for (var i = 0; i < value.Count; i++) SameValue(items[i], value.Item(i), $"{label}[{i}]");
-            break;
-        default: Assert(json.EnumerateObject().Count() == 1, label); break;
-    }
-}
-void SameNode(System.Text.Json.JsonElement json, IfcSemanticNode node, string label)
-{
-    label += " #" + Id(node.ExpressId);
-    Assert(json.GetProperty("express_id").GetString() == Id(node.ExpressId) && json.GetProperty("type_name").GetString() == node.TypeName &&
-        json.GetProperty("status").GetString() == node.Status, label);
-    var attributes = json.GetProperty("attributes");
-    Assert(attributes.GetArrayLength() == node.AttributeCount, label + ": attributes");
-    for (var i = 0; i < node.AttributeCount; i++)
-    {
-        Assert(attributes[i].GetProperty("name").GetString() == node.AttributeName(i), label + ": attribute name");
-        var value = attributes[i].GetProperty("value");
-        if (node.AttributeValue(i) is { } binary) SameValue(value, binary, label + "." + node.AttributeName(i));
-        else Assert(value.ValueKind == System.Text.Json.JsonValueKind.Null, label + ": absent value");
-    }
-    var children = json.GetProperty("children");
-    Assert(children.GetArrayLength() == node.ChildCount, label + ": children");
-    for (var i = 0; i < node.ChildCount; i++)
-    {
-        Assert(children[i].GetProperty("attribute").GetString() == node.ChildAttribute(i), label + ": child attribute");
-        SameNode(children[i].GetProperty("node"), node.Child(i), label);
-    }
-}
-string? Optional(ulong? value) => value is { } id ? Id(id) : null;
-var semanticRows = 0;
+// The property table holds exactly the semantic batch's properties, quantities and units, read by
+// separate code: on the eager reader, a live edit model and an applied edited model, with and without
+// type data.
+long comparedProperties = 0;
 void SameSemantics(IIfcReader reader, ulong[] ids, string label)
 {
-    checks++;
+    ulong[] products = [.. reader.QueryType("IfcProduct").Select(entity => entity.ExpressId)];
     foreach (var includeType in new[] { true, false })
     {
-        var json = reader.QuerySemantics(ids, includeType);
-        var batch = reader.QuerySemanticBatch(ids, includeType);
-        var products = json.GetProperty("products");
-        Assert(products.GetArrayLength() == batch.ProductCount && products.GetArrayLength() > 0, label + ": products");
-        for (var p = 0; p < batch.ProductCount; p++)
-        {
-            var (expected, product) = (products[p], batch.Product(p));
-            var where = $"{label} product #{Id(product.ExpressId)}";
-            var project = expected.GetProperty("project");
-            Assert(expected.GetProperty("express_id").GetString() == Id(product.ExpressId) && expected.GetProperty("status").GetString() == product.Status &&
-                project.GetProperty("status").GetString() == product.ProjectStatus &&
-                (project.GetProperty("express_id").ValueKind == System.Text.Json.JsonValueKind.Null ? null : project.GetProperty("express_id").GetString()) == Optional(product.ProjectId), where);
-            var assignments = expected.GetProperty("assignments");
-            Assert(assignments.GetArrayLength() == product.AssignmentCount, where + ": assignments");
-            for (var a = 0; a < product.AssignmentCount; a++)
-            {
-                var (row, assignment) = (assignments[a], product.Assignment(a));
-                string? Text(string name) => row.GetProperty(name).ValueKind == System.Text.Json.JsonValueKind.Null ? null : row.GetProperty(name).GetString();
-                Assert(Text("kind") == assignment.Kind && Text("origin") == assignment.Origin && Text("owner_id") == Id(assignment.OwnerId) &&
-                    Text("relationship_id") == Optional(assignment.RelationshipId) && Text("type_relationship_id") == Optional(assignment.TypeRelationshipId), where + ": assignment");
-                SameNode(row.GetProperty("definition"), assignment.Definition, where);
-                semanticRows++;
-            }
-        }
-        var units = json.GetProperty("project_units");
-        Assert(units.GetArrayLength() == batch.ProjectUnitCount, label + ": project units");
-        for (var u = 0; u < batch.ProjectUnitCount; u++)
-        {
-            Assert(units[u].GetProperty("project_id").GetString() == Id(batch.ProjectUnits(u).ProjectId), label + ": project unit ID");
-            SameNode(units[u].GetProperty("assignment"), batch.ProjectUnits(u).Assignment, label + " units");
-        }
+        using var table = reader.ReadProperties(products, includeType);
+        using var all = reader.ReadProperties(includeType);
+        TableChecks.Same(table, all);
+        comparedProperties += TableChecks.SameAsBatch(table, reader.QuerySemanticBatch(products, includeType));
     }
+    Check(reader.QuerySemanticBatch(ids).ProductCount == ids.Distinct().Count(), label + ": every ID has a result");
 }
 ulong[] AllIds(IIfcReader reader) => [.. Enumerable.Range(0, (int)reader.Count).Select(i => reader.EntityAt((ulong)i).ExpressId), 999_999, ulong.MaxValue];
 foreach (var name in new[] { "fixture.ifc", "rich.ifc", "demo.ifc", "semantic.ifc" })
@@ -361,7 +276,62 @@ using (var applied = editBase.Apply(new IfcEditList()
     var v0 = batch.Product(0).Assignment(0).Definition.AttributeValue(0)!.Value;
     Throws<IfcException>(() => _ = v0.Count);
 }
-Check(semanticRows > 20, $"semantic parity covered {semanticRows} assignments");
+Check(comparedProperties > 60, $"table parity covered {comparedProperties} properties");
+// The rows are read in place, so their layout is the native one.
+{
+    static int At<T>(string field) => (int)System.Runtime.InteropServices.Marshal.OffsetOf<T>(field);
+    Check(System.Runtime.CompilerServices.Unsafe.SizeOf<IfcTableValue>() == 24 && At<IfcTableValue>("Text") == 8 && At<IfcTableValue>("Measure") == 16 && At<IfcTableValue>("Kind") == 20, "value layout");
+    Check(System.Runtime.CompilerServices.Unsafe.SizeOf<IfcTableProduct>() == 16 && At<IfcTableProduct>("FirstAssignment") == 8 && At<IfcTableProduct>("AssignmentCount") == 12, "product layout");
+    Check(System.Runtime.CompilerServices.Unsafe.SizeOf<IfcTableAssignment>() == 24 && At<IfcTableAssignment>("TypeId") == 8 && At<IfcTableAssignment>("Product") == 16 && At<IfcTableAssignment>("Set") == 20, "assignment layout");
+    Check(System.Runtime.CompilerServices.Unsafe.SizeOf<IfcTableSet>() == 32 && At<IfcTableSet>("Name") == 8 && At<IfcTableSet>("Type") == 16 && At<IfcTableSet>("Kind") == 20 && At<IfcTableSet>("FirstMember") == 24, "set layout");
+    Check(System.Runtime.CompilerServices.Unsafe.SizeOf<IfcTableProperty>() == 48 && At<IfcTableProperty>("Kind") == 20 && At<IfcTableProperty>("FirstValue") == 24 && At<IfcTableProperty>("FirstMember") == 32 && At<IfcTableProperty>("Unit") == 40 && At<IfcTableProperty>("DefinedUnit") == 44, "property layout");
+    Check(System.Runtime.CompilerServices.Unsafe.SizeOf<IfcTableUnit>() == 40 && At<IfcTableUnit>("UnitType") == 8 && At<IfcTableUnit>("Prefix") == 16 && At<IfcTableUnit>("Name") == 24 && At<IfcTableUnit>("Type") == 32, "unit layout");
+}
+// Tables outlive the model, name their errors and equal the tables of the saved file.
+{
+    IfcPropertyTable table;
+    IfcColumnTable cells;
+    using (var eager = IfcModel.Open(Path.Combine(AppContext.BaseDirectory, "semantic.ifc")))
+    {
+        table = eager.ReadProperties([ulong.MaxValue]);
+        cells = eager.ReadColumns([ulong.MaxValue, 20], ["type", "NominalValue", 0]);
+        Throws<IfcException>(() => eager.ReadProperties([999]));
+        Throws<IfcException>(() => eager.ReadColumns([20], ["Nmae"]));
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        Throws<OperationCanceledException>(() => eager.ReadProperties(cancellationToken: cancelled.Token));
+        Throws<OperationCanceledException>(() => eager.ReadColumns([20], ["Name"], cancelled.Token));
+        Check(eager.ReadColumns([], ["Name"]).Column(0).Length == 0, "empty columns");
+    }
+    var name = table.FindName("Name");
+    Check(name is not null && table.FindName("Nmae") is null, "names");
+    var found = table.Properties.ToArray().Single(property => property.Name == name);
+    var value = table.Values(found)[0];
+    Check(table.GetString(value.Text) == "It's λ" && table.GetSymbol(value.Measure) == "IFCLABEL", "table text after the model closed");
+    Check(table.GetString(table.Units[0].Prefix) == "MILLI" && table.Skipped == 0, "table units");
+    Check(cells.GetString(cells.Column(0)[0].Text) == "IFCWALL" && cells.Column(1)[0].Kind == IfcTableValueKind.Missing &&
+        cells.GetString(cells.Column(1)[1].Text) == "It's λ" && cells.GetString(cells.Column(2)[0].Text) == "wall", "columns");
+    Throws<ArgumentOutOfRangeException>(() => cells.Column(3));
+    table.Dispose();
+    cells.Dispose();
+    Throws<ObjectDisposedException>(() => _ = table.Products.Length);
+    Throws<ObjectDisposedException>(() => _ = cells.Column(0).Length);
+}
+using (var live = IfcEditModel.Open(Path.Combine(AppContext.BaseDirectory, "demo.ifc")))
+{
+    live.AddPropertySet(new([20, 120], "Saved", [new("Real", IfcEditValue.Typed("IFCLENGTHMEASURE", IfcEditValue.Real(0.25)))]));
+    using var saved = IfcModel.Open(live.SaveBuffered().Bytes);
+    ulong[] ids = [.. saved.QueryType("IfcRoot").Select(entity => entity.ExpressId)];
+    IfcColumn[] columns = ["type", "GlobalId", "Name", "OwnerHistory", "HasProperties"];
+    using var edited = live.ReadProperties();
+    using var reopened = saved.ReadProperties();
+    TableChecks.Same(reopened, edited);
+    Check(edited.FindName("Saved") is not null, "edited table has the new set");
+    using var editedCells = live.ReadColumns(ids, columns);
+    using var savedCells = saved.ReadColumns(ids, columns);
+    TableChecks.SameValues(savedCells, editedCells);
+    Throws<IfcEditException>(() => live.ReadProperties([999_999]));
+}
 
 // Workstream 3: live geometry on created and edited models, IDS, clash detection and BIM authoring.
 static long Triangles(GeometrySnapshot s, ulong id)

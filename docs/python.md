@@ -87,6 +87,39 @@ Entity attributes map to Python values as follows:
 `TypedValue.values` is always a tuple. Aggregates may contain nested
 aggregates and typed wrappers.
 
+### Properties and columns
+
+Reading attributes one by one is slow on a large model. Two calls read many
+entities at once, from a parsed file or an `EditableFile`, without NumPy:
+
+```python
+with slopifc.open("model.ifc") as f:
+    psets = f.psets()                    # every IfcProduct
+    psets[42]["Pset_WallCommon"]["FireRating"]
+    f.psets([42, 43], include_type=False)
+    columns = f.table("IfcWall", ["GlobalId", "Name", "Tag"])
+    list(zip(columns["id"], columns["Name"]))
+```
+
+`psets()` returns `{id: {set name: {property name: value}}}`. The inner dicts
+follow IfcOpenShell's `get_psets`: values of the type come first, the product's
+own values replace them, and `"id"` is the ID of the set. Enumerated and list
+values are lists. Bounded, table, reference and complex properties are dicts with
+their attributes; complex ones have their members under `"properties"`. Booleans
+are `bool` and an unknown logical is `"UNKNOWN"`. Differences from IfcOpenShell:
+`"type"` is the upper-case name that `Entity.type` returns, references and units
+are Express IDs, reference properties are included, and only products, other
+objects and type objects have sets here, not materials or profiles. Products
+that share a set get their own dict, but lists and nested dicts in it are shared,
+so do not change those in place.
+
+`table()` returns `"id"` and one list per column. Columns are attribute names,
+positions or `"type"`. Values are as in the table above, except that a reference
+is an Express ID, and `None` stands in for an attribute the entity does not have.
+
+`query_semantics()` returns the same properties as nested JSON with units,
+measure types, provenance and materials. Use it for small selections.
+
 ### Unsupported schema releases
 
 Generated schema support covers IFC2X3 (`IFC2X3`, `IFC2X3TC1`), IFC4
@@ -105,7 +138,7 @@ attributes and does not guess them from a similar release.
 | `entity.Name` and other named attributes | known only for some common types; the rest raise `AttributeError` and list positional names such as `_0` |
 | `validate()` | reports the unsupported schema in the `bind` phase |
 | `prepare_geometry()`, `iter_geometry()` (require NumPy) | raise `ValueError` |
-| `query_semantics()`, `query_analytic()` | raise `RuntimeError` |
+| `query_semantics()`, `query_analytic()`, `psets()`, `table()` | raise `RuntimeError` |
 | `open_for_edit()`, `open_for_edit_bytes()` | raise `IfcEditError` |
 
 ```python

@@ -106,6 +106,7 @@ const VALUE_STATUS = struct {
 
 comptime {
     _ = @import("semantic/native.zig");
+    _ = @import("semantic/table_abi.zig");
     _ = @import("analytic/native.zig");
     if (@sizeOf(usize) == 8) {
         std.debug.assert(@sizeOf(ValueDescriptor) == 80);
@@ -241,6 +242,8 @@ pub export fn slopifc_python_close_owned(holder: ?*?*anyopaque, kind: u32, len: 
         9 => slopifc_geometry_close(@ptrCast(@alignCast(value))),
         10 => @import("analytic/native.zig").slopifc_analytic_context_close(@ptrCast(@alignCast(value))),
         11 => @import("analytic/native.zig").slopifc_analytic_result_close(@ptrCast(@alignCast(value))),
+        12 => @import("semantic/table_abi.zig").slopifc_property_table_close(@ptrCast(@alignCast(value))),
+        13 => @import("semantic/table_abi.zig").slopifc_column_table_close(@ptrCast(@alignCast(value))),
         else => return,
     }
     owner.* = null;

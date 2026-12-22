@@ -384,35 +384,7 @@ public sealed partial class IfcModel : IIfcReader, IEntityBackend
     }
 
     // Cumulative phase timings for the host benchmark, read through reflection (no public API contract).
-    private long semanticContextTicks, semanticExtractTicks, semanticJsonTicks;
-
-    /// <summary>Owned authored semantic data, with decimal-string IDs and integers.
-    /// Empty IDs select none. Type assignments retain provenance; values are not merged or converted.</summary>
-    public unsafe JsonElement QuerySemantics(ReadOnlySpan<ulong> expressIds, bool includeType = true)
-    {
-        lock (gate)
-        {
-            using var lease = new HandleLease(handle);
-            CheckOpen();
-            var semantic = SemanticContext();
-            using var contextLease = new HandleLease(semantic);
-            fixed (ulong* ids = expressIds)
-            {
-                var extractStart = System.Diagnostics.Stopwatch.GetTimestamp();
-                Native.Check(Native.SemanticQuery(semantic, ids, (ulong)expressIds.Length, includeType ? 1u : 0u, out var result));
-                try
-                {
-                    Native.Check(Native.SemanticJson(result, out var pointer, out var length));
-                    semanticExtractTicks += System.Diagnostics.Stopwatch.GetTimestamp() - extractStart;
-                    var jsonStart = System.Diagnostics.Stopwatch.GetTimestamp();
-                    using var document = JsonDocument.Parse(new ReadOnlySpan<byte>((void*)pointer, checked((int)length)).ToArray(), new JsonDocumentOptions { MaxDepth = 256 });
-                    semanticJsonTicks += System.Diagnostics.Stopwatch.GetTimestamp() - jsonStart;
-                    return document.RootElement.Clone();
-                }
-                finally { Native.SemanticResultClose(result); }
-            }
-        }
-    }
+    private long semanticContextTicks, semanticExtractTicks;
 
     /// <summary>Owned exact analytic candidates in world metres. Empty IDs select none.</summary>
     public JsonElement QueryAnalytic(ReadOnlySpan<ulong> expressIds, AnalyticKinds kinds = AnalyticKinds.All)
@@ -447,7 +419,7 @@ public sealed partial class IfcModel : IIfcReader, IEntityBackend
         }
     }
 
-    /// <summary>The same selection as <see cref="QuerySemantics"/>, decoded from semantic binary format 1
+    /// <summary>The authored properties, quantities, materials and project units of the selected products as records, decoded from semantic binary format 1
     /// without a JSON DOM. Cancellation is polled while the relation index builds and between products.</summary>
     public unsafe IfcSemanticBatch QuerySemanticBatch(ReadOnlySpan<ulong> expressIds, bool includeType = true, CancellationToken cancellationToken = default)
     {

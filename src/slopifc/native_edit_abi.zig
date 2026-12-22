@@ -207,6 +207,7 @@ pub const Attribute = extern struct {
 /// refusal) that the parity test lists explicitly.
 const base_reason_entries = .{
     .{ "InvalidArgument", .invalid_argument },
+    .{ "UnknownAttribute", .invalid_argument },
     .{ "InvalidProgram", .invalid_argument },
     .{ "InvalidChunkSize", .invalid_argument },
     .{ "EmptyPath", .invalid_argument },
@@ -1306,6 +1307,7 @@ comptime {
     _ = live_validation;
     _ = @import("native_edit_ids.zig");
     _ = @import("native_edit_bim.zig");
+    _ = @import("native_edit_tables.zig");
     _ = enumerations;
 }
 

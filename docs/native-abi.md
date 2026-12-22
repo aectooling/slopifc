@@ -17,7 +17,14 @@ return an owned report with explicit per-operation statuses and matrices. They
 do not change geometry. See [georeferencing](georeferencing.md) for units,
 composition, lifetime, and supported operations.
 
-Every top-level descriptor starts with ABI version, descriptor byte size and a
+The additive property and column tables (`slopifc_property_table_create`,
+`slopifc_column_table_create` and their edit counterparts) return a struct of
+pointers to fixed-size rows and their counts. The table owns that memory until
+its close call and does not depend on the model. Its creation, unlike other
+operations, may overlap with other table creations on one model. See
+[property and column tables](semantic-queries.md#property-and-column-tables).
+
+Every other top-level descriptor starts with ABI version, descriptor byte size and a
 reserved zero field. Text is UTF-8 with an explicit byte count, without a NUL
 terminator. Value kinds are omitted 0, derived 1, integer 2, real 3, string 4,
 enumeration 5, reference 6, list 7, typed wrapper 8, and binary 9. Value paths

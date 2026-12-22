@@ -610,7 +610,6 @@ internal static unsafe partial class EditNative
     [LibraryImport(Library, EntryPoint = "slopifc_native_edit_get_open_diagnostics")] internal static partial uint GetOpenDiagnostics(EditModelHandle model, out nint result, out nint error);
     [LibraryImport(Library, EntryPoint = "slopifc_native_edit_get_attribute_name")] internal static partial uint GetAttributeName(EditModelHandle model, ulong id, uint index, out nint result, out nint error);
     [LibraryImport(Library, EntryPoint = "slopifc_native_edit_read_value")] internal static partial uint ReadValue(EditModelHandle model, ulong id, uint* path, ulong count, out nint result, out nint error);
-    [LibraryImport(Library, EntryPoint = "slopifc_native_edit_query_semantics")] internal static partial uint QuerySemantics(EditModelHandle model, ulong* ids, ulong count, uint includeType, nint cancellation, out nint result, out nint error);
     [LibraryImport(Library, EntryPoint = "slopifc_native_edit_query_semantics_binary")] internal static partial uint QuerySemanticsBinary(EditModelHandle model, ulong* ids, ulong count, uint includeType, nint cancellation, out nint result, out nint error);
     [LibraryImport(Library, EntryPoint = "slopifc_native_edit_get_source_digest")] internal static partial uint GetSourceDigest(EditModelHandle model, out nint result, out nint error);
 

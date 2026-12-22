@@ -1559,6 +1559,95 @@ uint32_t slopifc_semantic_json(const SlopIfcSemanticResult *result, const uint8_
 uint32_t slopifc_semantic_query_binary(SlopIfcSemanticContext *context, const uint64_t *ids, uint64_t count, uint32_t include_type, SlopIfcCancellation *token, SlopIfcSemanticResult **out);
 uint32_t slopifc_semantic_binary(const SlopIfcSemanticResult *result, const uint8_t **out, uint64_t *len);
 void slopifc_semantic_result_close(SlopIfcSemanticResult *result);
+
+/* Property and column tables: flat, fixed-size rows read in place. Rows refer to
+   each other by index; 0xFFFFFFFF is an absent index. A table owns all of its
+   memory and does not change with the file or model, which may close first.
+   Text is a range of `text` (UTF-8, not NUL-terminated); equal text has the equal
+   range, so names compare as integers. An absent name is empty. */
+typedef struct SlopIfcTableText { uint32_t offset, length; } SlopIfcTableText;
+typedef enum SlopIfcTableValueKind {
+  SLOPIFC_TABLE_OMITTED = 0, SLOPIFC_TABLE_DERIVED = 1, SLOPIFC_TABLE_INTEGER = 2,
+  SLOPIFC_TABLE_REAL = 3, SLOPIFC_TABLE_STRING = 4,
+  SLOPIFC_TABLE_STRING_BYTES = 5, /* not valid UTF-8 */
+  SLOPIFC_TABLE_ENUMERATION = 6, SLOPIFC_TABLE_REFERENCE = 7,
+  SLOPIFC_TABLE_BINARY = 8, SLOPIFC_TABLE_LIST = 9, SLOPIFC_TABLE_TYPED = 10,
+  SLOPIFC_TABLE_MISSING = 11 /* no such attribute, or its value is unreadable */
+} SlopIfcTableValueKind;
+/* payload: int64 or double bits, a referenced Express ID, a binary's bit length,
+   or for list and typed the first item (low 32 bits) and the item count (high 32
+   bits) in `values`. text: a string, an enumeration without dots or a binary's
+   bytes. measure: the symbol of the type written around the value, such as
+   IFCLENGTHMEASURE. Only a wrapper that does not hold exactly one plain value
+   stays a typed row. */
+typedef struct SlopIfcTableValue {
+  uint64_t payload; SlopIfcTableText text; uint32_t measure, kind;
+} SlopIfcTableValue;
+typedef struct SlopIfcTableData {
+  const SlopIfcTableValue *values; uint64_t value_count;
+  const SlopIfcTableText *symbols; uint64_t symbol_count; /* entity types and measures */
+  const uint8_t *text; uint64_t text_length;
+  uint64_t skipped; /* malformed, dangling or wrongly typed items left out */
+} SlopIfcTableData;
+
+/* Assignments of a product are contiguous: its own sets, then those of its type.
+   type_id is the type object a set is inherited from, or 0. relationship_id
+   connects the product to the set or the type; it is 0 when the selected entity
+   is a type object that lists the set. */
+typedef struct SlopIfcTableProduct { uint64_t id; uint32_t first_assignment, assignment_count; } SlopIfcTableProduct;
+typedef struct SlopIfcTableAssignment { uint64_t relationship_id, type_id; uint32_t product, set; } SlopIfcTableAssignment;
+/* kind: 0 properties, 1 quantities, 2 predefined (attributes as properties).
+   members[first_member..] are property indices. Each set, property and unit is
+   in the table once, however many products share it. */
+typedef struct SlopIfcTableSet {
+  uint64_t id; SlopIfcTableText name; uint32_t type, kind, first_member, member_count;
+} SlopIfcTableSet;
+/* kind, with its value rows in order:
+   0 single: value                     1 enumerated: values, enumeration reference
+   2 list: values                      3 bounded: upper, lower, set point, description
+   4 table: defining values, defined values, expression, interpolation, description
+   5 reference: entity, usage name, description
+   6 complex: usage name, description; has members
+   7 quantity: value                   9 attribute of a predefined set: value (id 0)
+   8 complex quantity: discrimination, quality, usage, description; has members
+   Members nest at most 32 levels and never form a cycle. unit is the authored
+   unit (a table's defining unit), or absent where the project's units apply. */
+typedef struct SlopIfcTableProperty {
+  uint64_t id; SlopIfcTableText name;
+  uint32_t type, kind, first_value, value_count, first_member, member_count, unit, defined_unit;
+} SlopIfcTableProperty;
+typedef struct SlopIfcTableUnit {
+  uint64_t id; SlopIfcTableText unit_type, prefix, name; uint32_t type, reserved;
+} SlopIfcTableUnit;
+typedef struct SlopIfcPropertyTable {
+  SlopIfcTableData data;
+  const SlopIfcTableProduct *products; uint64_t product_count;
+  const SlopIfcTableAssignment *assignments; uint64_t assignment_count;
+  const SlopIfcTableSet *sets; uint64_t set_count;
+  const uint32_t *members; uint64_t member_count;
+  const SlopIfcTableProperty *properties; uint64_t property_count;
+  const SlopIfcTableUnit *units; uint64_t unit_count;
+} SlopIfcPropertyTable;
+
+/* A name, or a position where name_length is 0. The name "type" is the entity
+   type. Entity e of column c is data.values[c * entity_count + e]. */
+typedef struct SlopIfcTableColumn { const char *name; uint32_t name_length, index; } SlopIfcTableColumn;
+typedef struct SlopIfcColumnTable { SlopIfcTableData data; uint64_t entity_count, column_count; } SlopIfcColumnTable;
+
+/* all = 1 selects every IfcProduct in file order and takes no IDs. Otherwise the
+   selection keeps the order and repeats of ids, which may name type objects. An
+   ID the file lacks returns SLOPIFC_NOT_FOUND, a name no type in the schema has
+   SLOPIFC_INVALID_ARGUMENT. Calls may overlap on one file. A nullable token is
+   polled while building; a failed or cancelled call sets *out to null. Close
+   accepts null. */
+uint32_t slopifc_property_table_create(const SlopIfcFile *file, const uint64_t *ids, uint64_t count, uint32_t all, uint32_t include_type, SlopIfcCancellation *token, SlopIfcPropertyTable **out);
+void slopifc_property_table_close(SlopIfcPropertyTable *table);
+uint32_t slopifc_column_table_create(const SlopIfcFile *file, const uint64_t *ids, uint64_t count, const SlopIfcTableColumn *columns, uint64_t column_count, SlopIfcCancellation *token, SlopIfcColumnTable **out);
+void slopifc_column_table_close(SlopIfcColumnTable *table);
+/* The same tables of an edited model's current revision, closed the same way. */
+SlopIfcEditStatus slopifc_native_edit_property_table(SlopIfcEditModel *, const uint64_t *ids, uint64_t count, uint32_t all, uint32_t include_type, SlopIfcEditCancellation *, SlopIfcPropertyTable **, SlopIfcEditError **);
+SlopIfcEditStatus slopifc_native_edit_column_table(SlopIfcEditModel *, const uint64_t *ids, uint64_t count, const SlopIfcTableColumn *columns, uint64_t column_count, SlopIfcEditCancellation *, SlopIfcColumnTable **, SlopIfcEditError **);
+
 /* BVH clash detection between the instances of one prepared geometry (the
    engine the WASM clash scene runs). Hard clashes penetrate deeper than
    hard_tolerance_m; clearance clashes are closer than clearance_m. flags: 1 hard,

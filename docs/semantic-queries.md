@@ -88,9 +88,54 @@ includes unrelated malformed relationships because the index is shared across
 queries. An unsuccessful build is not cached. There is no apparently complete
 empty result produced by silently discarding those relationships.
 
+## Property and column tables
+
+A semantic batch is a tree per product. To read the properties of a whole model,
+use a property table (`semantic/property_table.zig`), which is flat: products,
+assignments, sets, properties, units and values are arrays of fixed-size rows
+that refer to each other by index, with one text pool. Each set, property and
+unit is in the table once, however many products share it, so its size follows
+the file and not the number of assignments. Equal text has an equal range in the
+pool: find a name once, then compare integers. A table owns its memory, outlives
+the model and does not change when the model is edited.
+
+| Binding | Property sets | Attribute columns |
+| --- | --- | --- |
+| Python | `File.psets(ids=None)` | `File.table(type_or_ids, columns)` |
+| .NET | `ReadProperties(...)` | `ReadColumns(ids, columns)` |
+| C | `slopifc_property_table_create` | `slopifc_column_table_create` |
+| C, edited model | `slopifc_native_edit_property_table` | `slopifc_native_edit_column_table` |
+
+Values, measure types, units, order and provenance are those of the batch. A set
+inherited from a type names the type object and the `IfcRelDefinesByType`. The
+tables differ from the batch in these ways:
+
+- A malformed, dangling or wrongly typed item is left out and counted in
+  `skipped`. It does not fail the table. Without skipped items nothing is missing.
+- An attribute that the record or its schema lacks is a `missing` value.
+- Complex properties nest at most 32 levels. A property that contains itself or
+  nests deeper is left out of the properties that hold it, and counted.
+- More than 67,108,864 assignments of sets to products fail with a resource limit.
+- Attributes of predefined sets, such as `IfcDoorLiningProperties`, are
+  properties of kind `attribute`.
+- The table has no descriptions of sets, quantities and single, enumerated and
+  list properties, and no quantity formulas. An unnamed set has an empty name.
+- An ID that the file lacks is an error, because the caller gave it.
+- Materials and project units are not in the table. A material is a tree of
+  layers, profiles or constituents and has no name and value. Query a batch.
+
+A column table holds chosen attributes of chosen entities, by attribute name or
+position, column by column. The name `type` gives the entity type. A name that
+no type in the schema has is an error; an attribute that one entity's type lacks
+is a `missing` value.
+
+Both are built from the file in one pass, poll a cancellation token and return
+no table on failure. Calls may overlap on one parsed file.
+
 ## Binding boundary
 
-Native, Python, .NET and WASM expose the same owned bulk result. IDs are mandatory;
+Native, Python, .NET and WASM expose the same owned bulk result, .NET as
+`QuerySemanticBatch` and the others as JSON. IDs are mandatory;
 an empty list selects none, duplicate IDs retain their first position, and missing
 IDs produce explicit `missing` entries. `include_type`/`includeType` defaults to
 true and keeps type assignments separate with their provenance. Opening a file or
@@ -105,8 +150,8 @@ with slopifc.open("model.ifc") as model:
 
 ```csharp
 using var model = IfcModel.Open("model.ifc");
-JsonElement batch = model.QuerySemantics([42, ulong.MaxValue], includeType: true);
-// The cloned JsonElement owns its contents independently of model.Dispose().
+IfcSemanticBatch batch = model.QuerySemanticBatch([42, ulong.MaxValue], includeType: true);
+// The batch owns its contents independently of model.Dispose().
 ```
 
 ```typescript

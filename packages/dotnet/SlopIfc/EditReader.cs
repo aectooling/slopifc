@@ -8,7 +8,7 @@ using System.Text.Json;
 namespace SlopIfc;
 
 /// <summary>Shared committed reads over mutable edit models and frozen overlays.</summary>
-internal sealed class EditReader(EditModelHandle handle, bool immutable) : IEntityBackend
+internal sealed partial class EditReader(EditModelHandle handle, bool immutable) : IEntityBackend
 {
     private readonly object indexGate = new();
     private (ulong[] Ids, IfcTypeSummary[] Types)? entities;
@@ -157,21 +157,7 @@ internal sealed class EditReader(EditModelHandle handle, bool immutable) : IEnti
         }
     }
 
-    public unsafe JsonElement QuerySemantics(ReadOnlySpan<ulong> expressIds, bool includeType = true)
-    {
-        using var lease = Lease();
-        using var cancellation = new EditCancellation(default);
-        fixed (ulong* ids = expressIds)
-        {
-            var status = EditNative.QuerySemantics(handle, ids, (ulong)expressIds.Length, includeType ? 1u : 0u, cancellation.Pointer, out var result, out var error);
-            using var owned = new EditResult(result);
-            EditNative.Check(status, error);
-            using var document = EditReads.Json(owned);
-            return document.RootElement.Clone();
-        }
-    }
-
-    /// <summary>The same selection as <see cref="QuerySemantics"/>, decoded from semantic binary format 1.</summary>
+    /// <summary>The authored properties, quantities, materials and project units of the selected products as records, decoded from semantic binary format 1.</summary>
     public unsafe IfcSemanticBatch QuerySemanticBatch(ReadOnlySpan<ulong> expressIds, bool includeType = true, CancellationToken cancellationToken = default)
     {
         using var lease = Lease();

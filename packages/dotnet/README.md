@@ -380,7 +380,26 @@ The native contract and status codes are documented in [native ABI v1](../../doc
 statuses and column-major double matrices. It does not change render coordinates.
 See [georeferencing and matrix composition](../../docs/georeferencing.md).
 
-`model.QuerySemantics([42], includeType: true)` returns an owned `JsonElement`
-containing authored properties, quantities, materials and units with provenance.
-IDs and integers are decimal strings; the result survives model disposal.
-See the [shared semantic contract](../../docs/semantic-queries.md).
+`model.ReadProperties()` reads every property and quantity set of every product
+into flat rows, exposed as spans. Strings are decoded only when asked for. To find
+one property, look up its name once and compare ranges:
+
+```csharp
+using var table = model.ReadProperties();
+var fireRating = table.FindName("FireRating");
+foreach (ref readonly var product in table.Products)
+    foreach (ref readonly var assignment in table.AssignmentsOf(product))
+        foreach (var member in table.Members(table.Sets[(int)assignment.Set]))
+        {
+            ref readonly var property = ref table.Properties[(int)member];
+            if (property.Name == fireRating && property.Kind == IfcPropertyKind.Single)
+                Console.WriteLine($"#{product.ExpressId} {table.GetString(table.Values(property)[0].Text)}");
+        }
+```
+
+`model.ReadColumns(ids, ["GlobalId", "Name", "type"])` reads attributes of many
+entities the same way, one span per column. Both work on edited models, survive
+model disposal and own native memory: dispose them, and do not use a span after
+that. `model.QuerySemanticBatch(ids)` returns properties, quantities, materials
+and project units as records. See the
+[shared semantic contract](../../docs/semantic-queries.md).

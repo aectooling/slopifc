@@ -16,6 +16,8 @@ pub const OverlaySource = struct {
     idFn: *const fn (*const anyopaque, u32) u64,
     typeFn: *const fn (*const anyopaque, u32) ?u16,
     attrFn: *const fn (*const anyopaque, u32, u16) ?[]const u8,
+    /// Names the types outside the schema; edits cannot add one.
+    store: *const @import("../parser/record_store.zig").RecordStore,
 };
 
 pub const Source = union(enum) {
@@ -51,6 +53,14 @@ pub const Source = union(enum) {
             .overlay => |o| o.typeFn(o.context, row_index),
             .file => |f| schema.entityIndex(f.instanceAt(row_index).type_name),
             .records => |r| r.store.typeIdAt(row_index),
+        };
+    }
+    /// The type name of a record whose type is not in the schema.
+    pub fn opaqueTypeName(self: Source, row_index: u32) ?[]const u8 {
+        return switch (self) {
+            .overlay => |o| o.store.opaqueTypeName(o.typeFn(o.context, row_index) orelse return null),
+            .file => |f| f.types.name(f.typeIdAt(row_index)),
+            .records => |r| r.store.opaqueTypeName(r.store.typeIdAt(row_index) orelse return null),
         };
     }
     pub inline fn attribute(self: Source, row_index: u32, index: u16) ?Value {

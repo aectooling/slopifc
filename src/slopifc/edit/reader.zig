@@ -357,6 +357,7 @@ pub fn Implementation(comptime Model: type) type {
                 .idFn = semanticId,
                 .typeFn = semanticType,
                 .attrFn = semanticAttr,
+                .store = self.editBase().store,
             };
         }
         pub fn recordSource(self: *const Model) semantic.Source {
