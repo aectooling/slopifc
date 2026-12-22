@@ -619,7 +619,6 @@ export function createSharedStaticChunkMaterial(atlas: StaticSlotAtlas): MeshSta
   material.forceSinglePass = false
   material.userData.viewerSlotTex = atlas.textureUniform
   material.userData.viewerSlotAtlas = atlas
-  material.userData.isStaticGhost = true
   material.onBeforeRender = (renderer) => { atlas.flush(renderer) }
   applyStaticChunkShader(material)
   material.name = 'Static Chunk Opaque'
@@ -1114,13 +1113,9 @@ export class ViewerRenderResources {
   private readonly localElevationAxis: Vector3
   private verticalOffsets = new Map<number, number>()
   private appearanceColors: ReadonlyMap<number, string> = EMPTY_COLOR_MAP
-  private appearanceColorsSize = 0
   private dimmedExpressIDs: ReadonlySet<number> = EMPTY_ID_SET
-  private dimmedExpressIDsSize = 0
   private ghostedExpressIDs: ReadonlySet<number> = EMPTY_ID_SET
-  private ghostedExpressIDsSize = 0
   private compared?: ReadonlyMap<number, IfcCompareProductStatus>
-  private comparedSize = 0
   private forceOpaque = false
   private selectedExpressIDs: ReadonlySet<number> = EMPTY_ID_SET
   private hasCustomAppearance = false
@@ -1205,6 +1200,7 @@ export class ViewerRenderResources {
         if (group.kind === 'static') {
           this.staticSlotAtlas ??= group.slotAtlas
           group.mesh.customDepthMaterial = this.ensureStaticShadowDepth(group.slotAtlas)
+          group.mesh.onBeforeShadow = (renderer) => { group.slotAtlas.flush(renderer) }
           this.installStaticChunkRaycast(group)
           for (let s = 0; s < group.sourceInstanceIndices.length; s++) {
             this.staticInstanceIndices.add(group.sourceInstanceIndices[s]!)
@@ -1509,12 +1505,23 @@ export class ViewerRenderResources {
       if (group.kind === 'static') {
         this.staticSlotAtlas ??= group.slotAtlas
         group.mesh.customDepthMaterial = this.ensureStaticShadowDepth(group.slotAtlas)
+        group.mesh.onBeforeShadow = (renderer) => { group.slotAtlas.flush(renderer) }
         this.installStaticChunkRaycast(group)
         for (let s = 0; s < group.sourceInstanceIndices.length; s++) {
           this.staticInstanceIndices.add(group.sourceInstanceIndices[s]!)
         }
-      } else if (group.kind !== 'fallback') {
+        if (group.visibleCount < group.sourceInstanceIndices.length) this.allItemsVisible = false
+      } else if (group.kind === 'fallback') {
+        if (!group.visible) this.allItemsVisible = false
+      } else {
         group.mesh.customDepthMaterial = this.shadowDepth
+        if (group.kind === 'batched') {
+          for (let s = 0; s < group.visibility.length; s++) {
+            if (group.visibility[s] === 0) { this.allItemsVisible = false; break }
+          }
+        } else if (group.drawnInstanceIndices.length < group.sourceInstanceIndices.length) {
+          this.allItemsVisible = false
+        }
       }
       if (group.kind === 'batched') group.mesh.perObjectFrustumCulled = this.perObjectCulling
       group.mesh.castShadow = this.allowShadows && isOpaque(group.material.opacity)
@@ -2460,34 +2467,29 @@ export class ViewerRenderResources {
       || ghostedExpressIDs.size > 0
       || forceOpaque
       || selectedExpressIDs.size > 0
+      || compared !== undefined
     if (!hasCustomAppearance && !this.hasCustomAppearance) return
 
-    const sameMap = <V,>(next: ReadonlyMap<number, V> | undefined, prev: ReadonlyMap<number, V> | undefined, prevSize: number): boolean => {
-      const nextSize = next?.size ?? 0
-      if (nextSize === 0 && prevSize === 0) return true
-      if (nextSize !== prevSize || !next || !prev) return false
+    const sameMap = <V,>(next: ReadonlyMap<number, V> | undefined, prev: ReadonlyMap<number, V> | undefined): boolean => {
+      if (next === undefined || prev === undefined) return next === prev
+      if (next.size === 0 && prev.size === 0) return true
+      if (next.size !== prev.size) return false
       if (next === prev) return true
-      if (nextSize <= 2048) {
-        for (const [k, v] of next) if (prev.get(k) !== v) return false
-        return true
-      }
-      return false
+      for (const [k, v] of next) if (prev.get(k) !== v) return false
+      return true
     }
-    const sameSet = (next: ReadonlySet<number>, prev: ReadonlySet<number>, prevSize: number): boolean => {
-      if (next.size === 0 && prevSize === 0) return true
-      if (next.size !== prevSize) return false
+    const sameSet = (next: ReadonlySet<number>, prev: ReadonlySet<number>): boolean => {
+      if (next.size === 0 && prev.size === 0) return true
+      if (next.size !== prev.size) return false
       if (next === prev) return true
-      if (next.size <= 2048) {
-        for (const id of next) if (!prev.has(id)) return false
-        return true
-      }
-      return false
+      for (const id of next) if (!prev.has(id)) return false
+      return true
     }
 
-    const sameColors = sameMap(colors, this.appearanceColors, this.appearanceColorsSize)
-    const sameDimmed = sameSet(dimmedExpressIDs, this.dimmedExpressIDs, this.dimmedExpressIDsSize)
-    const sameGhosted = sameSet(ghostedExpressIDs, this.ghostedExpressIDs, this.ghostedExpressIDsSize)
-    const sameCompared = sameMap(compared, this.compared, this.comparedSize)
+    const sameColors = sameMap(colors, this.appearanceColors)
+    const sameDimmed = sameSet(dimmedExpressIDs, this.dimmedExpressIDs)
+    const sameGhosted = sameSet(ghostedExpressIDs, this.ghostedExpressIDs)
+    const sameCompared = sameMap(compared, this.compared)
     const sameForceOpaque = forceOpaque === this.forceOpaque
     const sameDiagram = this.appliedMaterialDiagramRevision === this.materialDiagramRevision
 
@@ -2545,17 +2547,14 @@ export class ViewerRenderResources {
       || ghostedExpressIDs.size > 0
       || forceOpaque
       || selectedExpressIDs.size > 0
+      || compared !== undefined
 
-    // Snapshot small appearance collections (<= 2048 entries) so caller in-place
-    // mutations never bypass subsequent repaints; keep large collections by ref + size.
-    this.appearanceColors = colors.size === 0 ? EMPTY_COLOR_MAP : colors.size <= 2048 ? new Map(colors) : colors
-    this.appearanceColorsSize = colors.size
-    this.dimmedExpressIDs = dimmedExpressIDs.size === 0 ? EMPTY_ID_SET : dimmedExpressIDs.size <= 2048 ? new Set(dimmedExpressIDs) : dimmedExpressIDs
-    this.dimmedExpressIDsSize = dimmedExpressIDs.size
-    this.ghostedExpressIDs = ghostedExpressIDs.size === 0 ? EMPTY_ID_SET : ghostedExpressIDs.size <= 2048 ? new Set(ghostedExpressIDs) : ghostedExpressIDs
-    this.ghostedExpressIDsSize = ghostedExpressIDs.size
-    this.compared = compared === undefined ? undefined : compared.size <= 2048 ? new Map(compared) : compared
-    this.comparedSize = compared?.size ?? 0
+    // Snapshot appearance collections into owned copies so caller in-place mutations
+    // of any size never silently bypass subsequent repaints.
+    this.appearanceColors = colors.size === 0 ? EMPTY_COLOR_MAP : new Map(colors)
+    this.dimmedExpressIDs = dimmedExpressIDs.size === 0 ? EMPTY_ID_SET : new Set(dimmedExpressIDs)
+    this.ghostedExpressIDs = ghostedExpressIDs.size === 0 ? EMPTY_ID_SET : new Set(ghostedExpressIDs)
+    this.compared = compared === undefined ? undefined : new Map(compared)
     this.forceOpaque = forceOpaque
     this.selectedExpressIDs = selectedExpressIDs.size > 0 ? new Set(selectedExpressIDs) : EMPTY_ID_SET
     this.appliedMaterialDiagramRevision = this.materialDiagramRevision
@@ -2662,13 +2661,9 @@ export class ViewerRenderResources {
     this.hexColorCache.clear()
     this.verticalOffsets.clear()
     this.appearanceColors = EMPTY_COLOR_MAP
-    this.appearanceColorsSize = 0
     this.dimmedExpressIDs = EMPTY_ID_SET
-    this.dimmedExpressIDsSize = 0
     this.ghostedExpressIDs = EMPTY_ID_SET
-    this.ghostedExpressIDsSize = 0
     this.compared = undefined
-    this.comparedSize = 0
     this.selectedExpressIDs = EMPTY_ID_SET
     this.visibleExpressIDs = null
     this.worldMatricesData = new Float32Array(0)

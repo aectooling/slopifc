@@ -244,13 +244,17 @@ describe('StreamedRenderBuilder and color-batched Uint16 BatchedMesh', () => {
 
         // Ghosting creates a zero-copy ghostMesh sharing geometry, hides opaque mesh when all
         // slots are ghosted, and keeps slots pickable via raycast (Opus H3/M1/M3, Astra M1/H5).
-        // Static chunks also get an atlas-aware customDepthMaterial so hidden/ghosted slots cast no shadows (Opus S1/Astra N6).
+        // Static chunks also get an atlas-aware customDepthMaterial + onBeforeShadow flush (Opus S1/R3, Astra N6),
+        // and ONLY the ghost veil material (never the opaque static material) is tagged isStaticGhost (Opus R1/Astra N3).
+        expect(opaqueGroup.material.userData.isStaticGhost).toBeUndefined()
         expect(opaqueGroup.mesh.customDepthMaterial).toBeDefined()
+        expect(typeof opaqueGroup.mesh.onBeforeShadow).toBe('function')
         const mutableGhosted = new Set([10, 20])
         resources.setAppearance(new Map(), new Set(), mutableGhosted, false, new Set())
         expect(opaqueGroup.mesh.visible).toBe(false)
         expect(opaqueGroup.ghostMesh).toBeDefined()
         expect(opaqueGroup.ghostMesh?.visible).toBe(true)
+        expect((opaqueGroup.ghostMesh?.material as { userData?: Record<string, unknown> })?.userData?.isStaticGhost).toBe(true)
         expect(opaqueGroup.ghostMesh?.geometry).toBe(opaqueGroup.mesh.geometry)
         expect(resources.hasStaticGhostSupport(0)).toBe(true)
         // Mutating the caller's Set in place (clear or replace) must still repaint (Astra M2).
@@ -267,6 +271,25 @@ describe('StreamedRenderBuilder and color-batched Uint16 BatchedMesh', () => {
         resources.setAppearance(new Map(), new Set(), mutableGhosted, false, new Set())
         expect(opaqueGroup.slotAtlas.data[o]).toBeCloseTo(expectedBrick.r)
         expect(opaqueGroup.slotAtlas.data[o2]).toBe(-1)
+        // Same-size mutation on a >2,048-entry Set must also trigger repaint (Astra M2).
+        const largeGhosted = new Set<number>([10])
+        for (let k = 0; k < 2048; k++) largeGhosted.add(50000 + k)
+        resources.setAppearance(new Map(), new Set(), largeGhosted, false, new Set())
+        expect(opaqueGroup.slotAtlas.data[o]).toBe(-1)
+        expect(opaqueGroup.slotAtlas.data[o2]).toBeCloseTo(expectedBrick.r)
+        largeGhosted.delete(10)
+        largeGhosted.add(20)
+        resources.setAppearance(new Map(), new Set(), largeGhosted, false, new Set())
+        expect(opaqueGroup.slotAtlas.data[o]).toBeCloseTo(expectedBrick.r)
+        expect(opaqueGroup.slotAtlas.data[o2]).toBe(-1)
+        // Entering/exiting an active empty compare Map must not be conflated with undefined (Astra M2).
+        resources.setMaterialDiagramColors(new Map([[brickInfo.key, diagramHex]]))
+        expect(opaqueGroup.slotAtlas.data[o]).toBeCloseTo(expectedDiagram.r)
+        resources.setAppearance(new Map(), new Set(), new Set(), false, new Set(), new Map())
+        expect(opaqueGroup.slotAtlas.data[o]).toBeCloseTo(expectedBrick.r)
+        resources.setAppearance(new Map(), new Set(), new Set(), false, new Set(), undefined)
+        expect(opaqueGroup.slotAtlas.data[o]).toBeCloseTo(expectedDiagram.r)
+        resources.setMaterialDiagramColors(null)
         resources.setAppearance(new Map(), new Set(), new Set(), false, new Set())
         expect(opaqueGroup.mesh.visible).toBe(true)
         expect(opaqueGroup.ghostMesh?.visible).toBe(false)
@@ -615,6 +638,49 @@ describe('StreamedRenderBuilder and color-batched Uint16 BatchedMesh', () => {
       expect(levelNameForExpressID(model, 42)).toBe('Ground Floor')
     } finally {
       sections.dispose()
+      resources.dispose()
+    }
+  })
+
+  it('restores deferred hidden groups when setVisibleExpressIDs is called with allVisible=true (Opus R2/Astra N2)', () => {
+    const primary = makeBoxRenderData({
+      origin: [0, 0, 0],
+      items: [{ expressID: 10n, tx: 0, ty: 0, tz: 0, rgba: [0.5, 0.5, 0.5, 1], materialName: 'Wall' }],
+    })
+    const deferred = makeBoxRenderData({
+      origin: [0, 0, 0],
+      items: [{ expressID: 20n, tx: 10, ty: 0, tz: 0, rgba: [0.4, 0.6, 0.8, 1], materialName: 'Zone' }],
+    })
+    const builder = new StreamedRenderBuilder()
+    builder.addBatch(primary)
+    const root = rootTransformFromRenderData(builder.liveRenderDataView())
+    const resources = builder.attachToNewResources(root)
+    try {
+      const deltas = [builder.addBatch(deferred)]
+      const tail = builder.flushPendingTiles()
+      if (tail !== null) deltas.push(tail)
+      // Simulate deferred analytical/void batch appended pre-hidden.
+      for (const delta of deltas) {
+        for (const group of delta.groups) {
+          if (group.kind === 'static') {
+            group.visibility.fill(0)
+            group.visibleCount = 0
+            group.mesh.visible = false
+            for (let s = 0; s < group.sourceInstanceIndices.length; s++) {
+              group.slotAtlas.writeSlot(group.slotBase + s, 0, 0, 0, 0)
+            }
+          }
+        }
+        resources.appendStreamedBatch(delta, builder.liveRenderDataView())
+      }
+      const deferredGroup = deltas.flatMap((d) => d.groups).find((g) => g.kind === 'static')
+      expect(deferredGroup).toBeDefined()
+      expect(deferredGroup?.mesh.visible).toBe(false)
+      // Even when every product is eligible (allVisible = true), the deferred group must unhide!
+      expect(resources.setVisibleExpressIDs(new Set([10, 20]), true)).toBeGreaterThan(0)
+      expect(deferredGroup?.mesh.visible).toBe(true)
+    } finally {
+      builder.dispose()
       resources.dispose()
     }
   })

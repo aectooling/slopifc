@@ -327,6 +327,7 @@ function renderSinglePassOutline(
   const bgColor = previousBackground instanceof Color ? previousBackground : DEFAULT_CANVAS_COLOR
   const gl = renderer.getContext() as WebGL2RenderingContext
   let overlaysRestoredBeforePass3 = false
+  let mrtDrawBuffersModified = false
 
   try {
     // Pass 1a: Render opaque models ONCE into WebGL2 MRT (lit color + view normal + DEPTH32F).
@@ -348,6 +349,7 @@ function renderSinglePassOutline(
     if (transparentModelObjects.length > 0) {
       for (let i = 0; i < opaqueModelObjects.length; i++) opaqueModelObjects[i]!.visible = false
       for (let i = 0; i < transparentModelObjects.length; i++) transparentModelObjects[i]!.visible = true
+      mrtDrawBuffersModified = true
       gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.NONE])
       renderer.render(scene, camera)
 
@@ -356,6 +358,7 @@ function renderSinglePassOutline(
       renderer.render(scene, camera)
       scene.overrideMaterial = previousOverride
       gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1])
+      mrtDrawBuffersModified = false
     }
 
     // Pass 2: Composite 1px silhouette/depth/crease outlines AND forward DEPTH32F into overlayTarget.
@@ -384,6 +387,10 @@ function renderSinglePassOutline(
     resources.outputPass.render(renderer, resources.srgbTarget, resources.overlayTarget, delta, false)
     resources.fxaaPass.render(renderer, resources.overlayTarget, resources.srgbTarget, delta, false)
   } finally {
+    if (mrtDrawBuffersModified) {
+      renderer.setRenderTarget(resources.modelTarget)
+      gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1])
+    }
     scene.overrideMaterial = previousOverride
     scene.background = previousBackground
     renderer.autoClear = previousAutoClear
