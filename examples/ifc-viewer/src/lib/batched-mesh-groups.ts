@@ -2151,6 +2151,26 @@ export class ViewerRenderResources {
     return index
   }
 
+  /** The {@link ensureExpressIdSlotIndex} entries of a few ids, without building or keeping the index. */
+  private scanSlots(ids: readonly number[]): Map<number, number[]> {
+    const { expressIDs } = this.renderData.entities
+    const { entityIndices } = this.renderData.instances
+    const byEntity = new Map(ids.map(id => [expressIDs.indexOf(BigInt(id)), id]))
+    const slots = new Map<number, number[]>(ids.map(id => [id, []]))
+    this.mutableGroups.forEach((group, g) => {
+      if (group.kind === 'fallback') {
+        slots.get(group.expressID)?.push(g, -1)
+        return
+      }
+      const instances = group.sourceInstanceIndices
+      for (let slot = 0; slot < instances.length; slot++) {
+        const id = byEntity.get(entityIndices[instances[slot]!]!)
+        if (id !== undefined) slots.get(id)!.push(g, slot)
+      }
+    })
+    return slots
+  }
+
   private uncoloredInstanceColor(material: MeshStandardMaterial): Color {
     if (!this.appearanceColors.size) return new Color(0xffffff)
     // Semantic colors whiten the shared material. Restore its underlying IFC
@@ -2602,7 +2622,8 @@ export class ViewerRenderResources {
       this.hasCustomAppearance = hasCustomAppearance
       if (changedIds.length === 0) return
       if (changedIds.length <= 2048) {
-        const slotIndex = this.ensureExpressIdSlotIndex()
+        // Every streamed batch drops the full index, so a click mid-load looks up only its own ids.
+        const slotIndex = this.streamingActive ? this.scanSlots(changedIds) : this.ensureExpressIdSlotIndex()
         const color = new Color()
         const instanceFallback = new Color()
         for (let i = 0; i < changedIds.length; i++) {

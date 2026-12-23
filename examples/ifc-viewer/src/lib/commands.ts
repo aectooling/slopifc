@@ -82,6 +82,9 @@ const hasModel = () => viewer().models.length > 0
 const anyVisible = () => viewer().models.some(entry => entry.visible)
 const sceneBusy = () => viewer().models.some(entry => entry.visible && (entry.model.streaming || (entry.model.sceneStatus && entry.model.sceneStatus.kind !== 'current')))
 const hasSelection = () => viewer().models.some(entry => entry.selected.size > 0)
+/** A selection in a model still loading highlights only: its instance table, which the view actions read, comes last. */
+export const selectionLoading = () => viewer().models.some(entry => entry.selected.size > 0 && entry.model.streaming)
+const hasLoadedSelection = () => hasSelection() && !selectionLoading()
 const selectionRefs = () => viewer().models.flatMap(entry => [...entry.selected].map(expressID => ({ modelId: entry.id, expressID })))
 
 /** The selection is exactly what is isolated: Isolate then ends the isolation. */
@@ -200,11 +203,11 @@ export const COMMANDS: readonly Command[] = [
     },
   },
   { id: 'tool.build', label: 'Build', key: 'B', hint: 'Draw walls, openings, slabs, roofs and rooms.', keywords: 'author draw wall door window slab roof room curtain', enabled: () => !!viewer().activeModelId, run: () => chooseTool('build') },
-  { id: 'view.fit', label: 'Fit selection or all', key: 'F', hint: 'Frame the selection, or the whole model.', keywords: 'zoom frame', keepsDraft: true, enabled: hasModel, run: () => hasSelection() ? viewer().requestFocusSelected() : viewer().requestFit() },
+  { id: 'view.fit', label: 'Fit selection or all', key: 'F', hint: 'Frame the selection, or the whole model.', keywords: 'zoom frame', keepsDraft: true, enabled: hasModel, run: () => hasLoadedSelection() ? viewer().requestFocusSelected() : viewer().requestFit() },
   { id: 'view.fit-all', label: 'Fit all', key: 'Shift+F', keywords: 'zoom frame', keepsDraft: true, enabled: hasModel, run: () => viewer().requestFit() },
-  { id: 'view.hide', label: 'Hide', key: 'H', enabled: hasSelection, run: () => viewer().hide(selectionRefs()) },
-  { id: 'view.isolate', label: 'Isolate', key: 'I', enabled: hasSelection, run: () => viewer().isolate(selectionIsolated() ? null : selectionRefs()) },
-  { id: 'view.ghost', label: 'Ghost others', key: 'G', keywords: 'xray transparent', enabled: hasSelection, run: () => viewer().setGhost(!viewer().ghost) },
+  { id: 'view.hide', label: 'Hide', key: 'H', enabled: hasLoadedSelection, run: () => viewer().hide(selectionRefs()) },
+  { id: 'view.isolate', label: 'Isolate', key: 'I', enabled: hasLoadedSelection, run: () => viewer().isolate(selectionIsolated() ? null : selectionRefs()) },
+  { id: 'view.ghost', label: 'Ghost others', key: 'G', keywords: 'xray transparent', enabled: hasLoadedSelection, run: () => viewer().setGhost(!viewer().ghost) },
   { id: 'view.reset', label: 'Reset view', key: 'Shift+H', keywords: 'show all unhide', enabled: hasModel, run: () => viewer().resetView() },
   { id: 'panel.model', label: 'Model tree', key: 'T', keywords: 'navigator storeys elements', keepsDraft: true, enabled: hasModel, run: () => toggleNav('model') },
   { id: 'panel.check', label: 'Checks', key: 'C', keywords: 'clash ids results', keepsDraft: true, enabled: hasModel, run: () => toggleNav('check') },

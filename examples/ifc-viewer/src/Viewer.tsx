@@ -50,7 +50,7 @@ import { roomColorMap } from './lib/room-data'
 import { OccludedHtml } from './components/OccludedHtml'
 import { isOpaque, type ViewerRenderResources } from './lib/batched-mesh-groups'
 import { instancesForExpressID } from './lib/model-lookup'
-import { BVH_INSTANCE_THRESHOLD, pickStaticChunksWithBvh } from './lib/raycast-bvh'
+import { BVH_INSTANCE_THRESHOLD, pickStaticChunksWithBvh, pickStreamingModel } from './lib/raycast-bvh'
 import {
   cameraSnapAngles,
   MAX_POLAR_ANGLE,
@@ -787,12 +787,17 @@ function WorkspacePicker({
     const owners = new Map<object, PickerOwner>()
     const pickers: Mesh[] = []
     const staticBvhModels: { modelId: string; model: LoadedIfc }[] = []
+    const streamingModels: { modelId: string; model: LoadedIfc }[] = []
     const resources: ViewerRenderResources[] = []
     const ownedGeometries: BufferGeometry[] = []
     const matrix = new Matrix4()
     for (const entry of pickerModels) {
-      if (!entry.visible || entry.sceneUnavailable || entry.model.streaming || entry.model.renderResources.disposed) continue
+      if (!entry.visible || entry.sceneUnavailable || entry.model.renderResources.disposed) continue
       resources.push(entry.model.renderResources)
+      if (entry.model.streaming) {
+        streamingModels.push({ modelId: entry.id, model: entry.model })
+        continue
+      }
       const useStaticBvh = entry.model.instances.length >= BVH_INSTANCE_THRESHOLD
         && entry.model.renderResources.groups.some(g => g.kind === 'static')
         && (verticalOffsets.get(entry.id)?.size ?? 0) === 0
@@ -820,7 +825,7 @@ function WorkspacePicker({
         ownedGeometries.push(geometry)
       }
     }
-    return { owners, pickers, staticBvhModels, ownedGeometries, resources }
+    return { owners, pickers, staticBvhModels, streamingModels, ownedGeometries, resources }
   }, [geometryMode, pickerModels, showOpenings, verticalOffsets])
 
   const hoverRaycastingEnabled = useMemo(() => (
@@ -964,7 +969,7 @@ function WorkspacePicker({
       if (hoverRaycastingEnabled && !event.buttons && event.pointerType !== 'touch' && authoringStore.getState().tool === 'select'
         && viewerStore.getState().tool !== 'measure' && !overlayInteraction.current) {
         hoverFrame = requestAnimationFrame(() => {
-          const hit = pick(event)
+          const hit = pick(event, true)
           setHovered(previous => previous?.expressID === hit?.expressID && previous?.modelId === hit?.modelId ? previous : hit)
         })
       } else setHovered(null)
@@ -1004,7 +1009,7 @@ function WorkspacePicker({
     }
     let lastClickPick: { x: number; y: number; time: number; hit: ElementRef | null; extend: boolean } | null = null
 
-    const pick = (event: MouseEvent) => {
+    const pick = (event: MouseEvent, hover = false) => {
       if (pickerData.resources.some(resource => resource.disposed)) return null
       const bounds = canvas.getBoundingClientRect()
       pointer.set(
@@ -1033,8 +1038,11 @@ function WorkspacePicker({
       let bestVeiledDist = rayFar
       let bestVeiled: ElementRef | null = null
 
-      for (const { modelId, model } of pickerData.staticBvhModels) {
-        const result = pickStaticChunksWithBvh(
+      // A model still loading is picked on click only; hover waits for the finished model.
+      const flatModels = hover ? pickerData.staticBvhModels : [...pickerData.staticBvhModels, ...pickerData.streamingModels]
+      for (const { modelId, model } of flatModels) {
+        const pickModel = model.streaming ? pickStreamingModel : pickStaticChunksWithBvh
+        const result = pickModel(
           model,
           raycaster.ray,
           clipping,
@@ -1303,7 +1311,8 @@ function Model({
     return filled
   }, [compared, selected, visibleIds])
   // A selected room keeps its colour under its outline: no yellow fill in Room mode.
-  const filledSelection = geometryMode === 'rooms' ? NO_IDS : selected
+  // A model still loading has no outlines yet, so it keeps the fill.
+  const filledSelection = geometryMode === 'rooms' && !model?.streaming ? NO_IDS : selected
   const ghosts = useMemo(() => ghostedIds.size
     ? visibleInstances.filter(item => filledIds.has(item.expressID) && ghostedIds.has(item.expressID) && !filledSelection.has(item.expressID))
     : [], [filledIds, filledSelection, ghostedIds, visibleInstances])
