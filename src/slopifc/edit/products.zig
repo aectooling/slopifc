@@ -295,7 +295,7 @@ const Layout = struct {
             if (value == .enumeration) {
                 const table = base.schema.validationTable();
                 if (slot.enumeration == null or !table.enumContains(table.node(slot.enumeration), value.enumeration)) {
-                    return c.fail(o, error.InvalidProductColumns, .{ .row = row_index, .column = "predefinedTypes", .entity_type = base.schema.entityName(layout.type_id), .detail = value.enumeration });
+                    return c.fail(o, error.InvalidProductColumns, (c.Failure{ .row = row_index, .column = "predefinedTypes", .entity_type = base.schema.entityName(layout.type_id) }).withDetail(value.enumeration));
                 }
             }
         }
@@ -407,7 +407,7 @@ fn checkAttributes(o: *edit.EditOverlay, base: edit.Base, cache: *LayoutCache, s
         }
         if (v[3] != .omitted and v[3] != .enumeration) return c.fail(o, error.InvalidProductColumns, .{ .row = row_index, .column = "predefinedTypes" });
         if (v[3] == .enumeration and std.ascii.eqlIgnoreCase(v[3].enumeration, "USERDEFINED") and v[2] == .omitted)
-            return c.fail(o, error.InvalidProductColumns, .{ .row = row_index, .column = "objectTypes", .detail = "USERDEFINED" });
+            return c.fail(o, error.InvalidProductColumns, (c.Failure{ .row = row_index, .column = "objectTypes" }).withDetail("USERDEFINED"));
         for (v[5..7], [_][]const u8{ "overallHeights", "overallWidths" }) |dim, col| {
             if (dim != .omitted and (dim != .real64 or dim.real64 <= 0)) return c.fail(o, error.InvalidProductColumns, .{ .row = row_index, .column = col });
         }

@@ -42,11 +42,23 @@ pub const Failure = struct {
     attribute_name: ?[]const u8 = null,
     expected_kind: ?[]const u8 = null,
     received_kind: ?[]const u8 = null,
+    received_buf: [64]u8 = undefined,
+    received_len: u8 = 0,
     expected_type: ?[]const u8 = null,
     requested_attribute: ?u32 = null,
     requested_attribute_name: ?[]const u8 = null,
     filter_index: ?usize = null,
     blocking_id: ?u64 = null,
+    pub fn setReceivedText(self: *Failure, text: []const u8) void {
+        const n = @min(text.len, self.received_buf.len);
+        @memcpy(self.received_buf[0..n], text[0..n]);
+        self.received_len = @intCast(n);
+        self.received_kind = null;
+    }
+    pub fn receivedKindText(self: *const Failure) ?[]const u8 {
+        if (self.received_len != 0) return self.received_buf[0..self.received_len];
+        return self.received_kind;
+    }
     pub fn format(self: Failure, w: *std.Io.Writer) std.Io.Writer.Error!void {
         if (self.filter_index) |index| try w.print("type filter index {d}", .{index}) else try w.print("entity #{d}", .{self.entity});
         if (self.attribute) |i| try w.print(" attribute {d}", .{i});
@@ -141,13 +153,12 @@ fn attribute(o: *edit.EditOverlay, base: edit.Base, id: u64, t: u16, i: u16, v: 
         detail.expected_type = base.schema.attributeTypeNameAt(t, i);
         const expected_node = base.schema.validationTable().node(base.schema.validationTypeAt(t, i));
         if (detail.expected_kind == null) detail.expected_kind = @tagName(expected_node.kind);
-        if (detail.received_kind == null) {
-            detail.received_kind = if (expected_node.kind == .enumeration and v.kind == .enum_)
-                v.text
-            else if (v.kind == .enum_)
-                "enumeration"
-            else
-                @tagName(v.kind);
+        if (detail.received_kind == null and detail.received_len == 0) {
+            if (expected_node.kind == .enumeration and v.kind == .enum_) {
+                detail.setReceivedText(v.text);
+            } else {
+                detail.received_kind = if (v.kind == .enum_) "enumeration" else @tagName(v.kind);
+            }
         }
     };
     const derived = i < 64 and (base.schema.derivedSlotMask(t) & (@as(u64, 1) << @intCast(i))) != 0;

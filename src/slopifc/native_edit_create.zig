@@ -104,12 +104,12 @@ fn entropyError(err: anyerror) bool {
 /// Builder refusal context the core builders record on this owner's
 /// overlay: row, column, entity, ring and required entropy.
 fn builderContext(model: *Owner, context: *Context) void {
-    const detail = model.overlay.last_builder_failure orelse return;
+    const detail = if (model.overlay.last_builder_failure) |*d| d else return;
     if (detail.row) |row| context.request_index = row;
     if (detail.column.len != 0) context.column = detail.column;
     if (detail.entity != 0) context.entity = detail.entity;
     if (detail.entity_type.len != 0) context.entity_type = detail.entity_type;
-    if (detail.detail.len != 0) context.received_kind = detail.detail;
+    if (detail.detail_len != 0) context.received_kind = detail.detailText();
     if (detail.required_bytes != 0) context.required_bytes = detail.required_bytes;
     if (detail.ring) |ring| context.ring = ring;
     if (detail.table_row) |row| context.table_row = row;

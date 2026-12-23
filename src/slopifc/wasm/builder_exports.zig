@@ -237,8 +237,8 @@ noinline fn failure(model: *models.Model, err: anyerror, builder: Builder) i32 {
     const entity = if (detail.entity == 0) "" else std.fmt.bufPrint(&entity_buffer, "; entity #{d}", .{detail.entity}) catch "";
     const entity_type_prefix = if (detail.entity_type.len == 0) "" else "; entity_type ";
     const entity_type_text = detail.entity_type[0..@min(detail.entity_type.len, 64)];
-    const received_prefix = if (detail.detail.len == 0) "" else "; received_kind ";
-    const received_text = detail.detail[0..@min(detail.detail.len, 64)];
+    const received_text = detail.detailText();
+    const received_prefix = if (received_text.len == 0) "" else "; received_kind ";
     var row_buffer: [32]u8 = undefined;
     const row = if (detail.row) |index| std.fmt.bufPrint(&row_buffer, "; request_index {d}", .{index}) catch "" else "";
     var entropy_buffer: [48]u8 = undefined;

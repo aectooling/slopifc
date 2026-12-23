@@ -56,7 +56,10 @@ pub fn fail(o: *edit.EditOverlay, err: anytype, failure: Failure) @TypeOf(err) {
         if (inner.column.len != 0) merged.column = inner.column;
         if (inner.entity != 0) merged.entity = inner.entity;
         if (inner.entity_type.len != 0) merged.entity_type = inner.entity_type;
-        if (inner.detail.len != 0) merged.detail = inner.detail;
+        if (inner.detail_len != 0) {
+            merged.detail_buf = inner.detail_buf;
+            merged.detail_len = inner.detail_len;
+        }
         if (inner.required_bytes != 0) merged.required_bytes = inner.required_bytes;
         if (inner.ring) |ring| merged.ring = ring;
         if (inner.table_row) |row| merged.table_row = row;
@@ -608,7 +611,7 @@ fn checkBodyContext(o: *edit.EditOverlay, base: edit.Base, id: u64) !void {
     if (dim.kind != .integer or dim.integer != 3) return error.InvalidBodyContext;
 }
 
-pub const ShapeKind = enum { SweptSolid, Tessellation, Brep, SurfaceModel, MappedRepresentation, AdvancedBrep, AdvancedSweptSolid, SectionedSpine, CSG, Clipping };
+pub const ShapeKind = enum { SweptSolid, Tessellation, Brep, SurfaceModel, MappedRepresentation, AdvancedBrep, AdvancedSweptSolid, SectionedSpine, SolidModel, CSG, Clipping };
 
 pub const ItemCheck = struct {
     seen: std.AutoHashMapUnmanaged(Item, void) = .empty,
@@ -616,8 +619,9 @@ pub const ItemCheck = struct {
     extruded_id: u16 = 0,
     revolved_id: u16 = 0,
     swept_area_id: u16 = 0,
+    surface_curve_swept_id: ?u16 = null,
     swept_disk_id: u16 = 0,
-    sectioned_solid_id: ?u16 = null,
+    sectioned_solid_horizontal_id: ?u16 = null,
     sectioned_spine_id: ?u16 = null,
     boolean_id: u16 = 0,
     clipping_id: u16 = 0,
@@ -648,8 +652,9 @@ pub const ItemCheck = struct {
         self.extruded_id = schema.entityIndex("IFCEXTRUDEDAREASOLID").?;
         self.revolved_id = schema.entityIndex("IFCREVOLVEDAREASOLID").?;
         self.swept_area_id = schema.entityIndex("IFCSWEPTAREASOLID").?;
+        self.surface_curve_swept_id = schema.entityIndex("IFCSURFACECURVESWEPTAREASOLID");
         self.swept_disk_id = schema.entityIndex("IFCSWEPTDISKSOLID").?;
-        self.sectioned_solid_id = schema.entityIndex("IFCSECTIONEDSOLID");
+        self.sectioned_solid_horizontal_id = schema.entityIndex("IFCSECTIONEDSOLIDHORIZONTAL");
         self.sectioned_spine_id = schema.entityIndex("IFCSECTIONEDSPINE");
         self.boolean_id = schema.entityIndex("IFCBOOLEANRESULT").?;
         self.clipping_id = schema.entityIndex("IFCBOOLEANCLIPPINGRESULT").?;
@@ -682,7 +687,7 @@ pub const ItemCheck = struct {
             const entry = lookup(o, base, item) orelse return fail(o, error.InvalidRepresentationItem, .{ .entity = item });
             if (entry.type_id == edit.unknown_type) return fail(o, error.InvalidRepresentationItem, .{ .entity = item });
             const t = entry.type_id;
-            const kind: ShapeKind = if (base.schema.isA(t, self.extruded_id) or base.schema.isA(t, self.revolved_id))
+            const kind: ShapeKind = if (t == self.extruded_id or t == self.revolved_id)
                 .SweptSolid
             else if (t == self.faceted_brep_id or t == self.faceted_brep_voids_id)
                 .Brep
@@ -696,9 +701,12 @@ pub const ItemCheck = struct {
                 .Tessellation
             else if (t == self.clipping_id)
                 .Clipping
-            else if (t == self.boolean_id or self.csg_solid_id == t or (self.csg_primitive_id != null and base.schema.isA(t, self.csg_primitive_id.?)))
+            else if (t == self.boolean_id or (base.schema != .ifc2x3 and (self.csg_solid_id == t or (self.csg_primitive_id != null and base.schema.isA(t, self.csg_primitive_id.?)))))
                 .CSG
-            else if (base.schema.isA(t, self.swept_disk_id) or base.schema.isA(t, self.swept_area_id) or (self.sectioned_solid_id != null and base.schema.isA(t, self.sectioned_solid_id.?)))
+            else if (base.schema == .ifc2x3 and self.csg_solid_id == t)
+                .SolidModel
+            else if ((base.schema == .ifc2x3 and (self.surface_curve_swept_id == t or base.schema.isA(t, self.swept_disk_id))) or
+                (base.schema != .ifc2x3 and (base.schema.isA(t, self.swept_disk_id) or base.schema.isA(t, self.swept_area_id) or (self.sectioned_solid_horizontal_id != null and base.schema.isA(t, self.sectioned_solid_horizontal_id.?)))))
                 .AdvancedSweptSolid
             else if (self.sectioned_spine_id == t)
                 .SectionedSpine
