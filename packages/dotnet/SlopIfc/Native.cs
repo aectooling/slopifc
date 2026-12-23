@@ -130,6 +130,8 @@ internal static partial class Native
     internal static partial nint LastError();
     [LibraryImport(Library, EntryPoint = "slopifc_geometry_descriptor")]
     internal static partial nint GeometryDescriptor(GeometryHandle geometry);
+    [LibraryImport(Library, EntryPoint = "slopifc_geometry_opening_fallbacks")]
+    internal static partial ulong GeometryOpeningFallbacks(GeometryHandle geometry);
     [LibraryImport(Library, EntryPoint = "slopifc_geometry_close")]
     internal static partial void GeometryClose(nint geometry);
     [LibraryImport(Library, EntryPoint = "slopifc_native_geometry_prepare")]

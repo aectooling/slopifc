@@ -50,6 +50,7 @@ function viewNonce(): bigint {
   const word = crypto.getRandomValues(new BigUint64Array(1))[0]!
   return word === 0n ? 1n : word
 }
+import { productAttributes } from '../core/builders.js'
 import { editEntityId, encodeEditAttributes, encodeEditValue, validateEditString, type EditValue } from './edit-values.js'
 export { encodeEditAttributes, encodeEditValue, type EditValue } from './edit-values.js'
 import type { EditSchema } from '../core/edit-schema.js'
@@ -565,6 +566,7 @@ export const PREPARE_FLAG_SUBTRACT_OPENINGS = 0x20
 export const PREPARE_FLAG_COORDINATE_TO_ORIGIN = 0x40
 export const PREPARE_FLAG_INCLUDE_BOUNDS = 0x80
 export const PREPARE_FLAG_INCLUDE_NORMALS = 0x100
+export const PREPARE_FLAG_CREASE_NORMALS = 0x1000
 export const PREPARE_FLAG_SEMANTIC_INDEX = 0x200
 export const PREPARE_FLAG_SCOPE_VOID = 0x400
 export const PREPARE_FLAG_SEMANTIC_TOLERANT = 0x800
@@ -1308,10 +1310,11 @@ export function createWasmRawApi(
     handle: number,
     name: 'slopifc_wasm_edit_byog' | 'slopifc_wasm_edit_swept_solids' | 'slopifc_wasm_edit_products' | 'slopifc_wasm_edit_mapped_items' | 'slopifc_wasm_edit_analytic_breps',
     requestBytes: number, idsAt: number, rows: number, columns: readonly BuilderColumn[],
-    header: (view: DataView, request: number) => void, measureTimings: boolean, signal?: AbortSignal, mapCount = 0,
+    header: (view: DataView, request: number) => void, measureTimings: boolean, signal?: AbortSignal, mapCount = 0, attributes?: EditValue,
   ) => {
     const start = measureTimings ? performance.now() : 0
     const call = requiredEditExport(name)
+    const extra = attributes === undefined ? undefined : encodeEditValue(attributes)
     let length = 0
     const placed = columns.map(([offset, data, count]) => {
       const at = length
@@ -1343,7 +1346,11 @@ export function createWasmRawApi(
         }
       }
       const before = measureTimings ? performance.now() : 0
-      callBuilder(() => call(handle, request, scratchPtr), signal)
+      if (extra === undefined) callBuilder(() => call(handle, request, scratchPtr), signal)
+      else withEditBytes(extra, (input, size) => {
+        const extended = requiredEditExport('slopifc_wasm_edit_products_v2')
+        callBuilder(() => extended(handle, request, input, size, scratchPtr), signal)
+      })
       const after = measureTimings ? performance.now() : 0
       const out = dataView()
       const integer = (offset: number) => Number(out.getBigUint64(scratchPtr + offset, true))
@@ -1384,6 +1391,11 @@ export function createWasmRawApi(
       return withEditBytes(encoded, (ptr, len) => {
         check(requiredEditExport('slopifc_wasm_edit_create_typed')(handle, typeID, version, ptr, len, scratchPtr))
         return dataView().getBigUint64(scratchPtr, true)
+      })
+    },
+    editCreateTypedAt(handle: number, id: bigint, typeID: number, encoded: Uint8Array): void {
+      withEditBytes(encoded, (ptr, len) => {
+        check(requiredEditExport('slopifc_wasm_edit_create_typed_at')(handle, id, typeID, 1, ptr, len))
       })
     },
     editSetTyped(handle: number, expressID: bigint | number, attribute: number, value: EditValue | Uint8Array, version = 1): void {
@@ -1448,10 +1460,10 @@ export function createWasmRawApi(
         lazyBuildFallbacks: view.getUint32(scratchPtr + 76, true) >>> 2,
       }
     },
-    editProperties(handle: number, operation: 0 | 1 | 2, input: EditValue | Uint8Array): bigint {
+    editProperties(handle: number, operation: 0 | 1 | 2 | 4, input: EditValue | Uint8Array): bigint {
       // Value edits (1) can split shared sets and delete emptied relationships, and
       // membership edits (2) delete empty relationships: both need the guard.
-      if (operation !== 0) requireGuardedDelete()
+      if (operation === 1 || operation === 2) requireGuardedDelete()
       return withEditBytes(input instanceof Uint8Array ? input : encodeEditValue(input), (ptr, len) => {
         checkEditCommit(requiredEditExport('slopifc_wasm_edit_properties')(handle, operation, 1, ptr, len, scratchPtr), handle)
         return dataView().getBigUint64(scratchPtr, true)
@@ -1672,15 +1684,17 @@ export function createWasmRawApi(
     },
     editProducts(handle: number, columns: import('../core/builders.js').OwnedProducts & { randomBytes: Uint8Array }, names: { bytes: Uint8Array; offsets: BigUint64Array; present: Uint8Array }, measureTimings = false, signal?: AbortSignal): import('../core/builders.js').IfcProductResult {
       const { kinds, placements, containers, items, itemOffsets, randomBytes } = columns
-      const { ids, ...result } = runBuilder(handle, 'slopifc_wasm_edit_products', 120, 112, kinds.length, [
+      const { ids, ...result } = runBuilder(handle, 'slopifc_wasm_edit_products', 120, 112, 2 * kinds.length, [
         [24, kinds, kinds.length], ...frameColumns(32, placements), [56, containers, containers.length], [64, items, items.length],
         [72, itemOffsets, itemOffsets.length], [80, names.bytes, names.bytes.length], [88, names.offsets, names.offsets.length],
         [96, names.present, names.present.length], [104, randomBytes, randomBytes.length],
       ], (view, request) => {
+        const flags = view.getUint32(request + 4, true)
+        view.setUint32(request + 4, flags | 64 | (columns.globalIds === undefined ? 0 : 32), true)
         view.setBigUint64(request + 8, columns.bodyContext, true)
         view.setBigUint64(request + 16, columns.ownerHistory ?? 0n, true)
-      }, measureTimings, signal)
-      return { ...result, productIDs: ids }
+      }, measureTimings, signal, 0, productAttributes(columns))
+      return { ...result, productIDs: ids.subarray(0, kinds.length), placementIDs: ids.subarray(kinds.length) }
     },
     editAnalyticBreps(handle: number, columns: import('../core/builders.js').OwnedAnalyticBreps, encoding: number, measureTimings = false, signal?: AbortSignal): import('../core/builders.js').IfcAnalyticBrepResult {
       const start = 16
@@ -1742,6 +1756,7 @@ export function createWasmRawApi(
       if (options?.guardedDelete) requireGuardedDelete()
       check(requiredEditExport('slopifc_wasm_edit_begin')(handle))
     },
+    editComposeBuilders(handle: number): void { check(requiredEditExport('slopifc_wasm_edit_compose_builders')(handle)) },
     editAbort(handle: number): void { check(requiredEditExport('slopifc_wasm_edit_abort')(handle)) },
     editReplaceRaw(handle: number, expressID: bigint | number, statement: string): void {
       expressID = editID(expressID)

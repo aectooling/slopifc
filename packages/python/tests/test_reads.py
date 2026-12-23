@@ -109,17 +109,13 @@ def test_closing_during_iteration_raises(opened, last):
 
 def test_closing_while_threads_read(opened):
     source = WALL.read_bytes()
-    with opened(source) as model:
-        wall = model.by_type("IfcWall")[0]
-        reads = {
-            "Name": lambda m, e: e.Name, "info": lambda m, e: [getattr(v, "id", v) for v in e.get_info().values()],
-            "placement": lambda m, e: e.ObjectPlacement.id,
-            "points": lambda m, e: [p[0] for p in m.by_type("IfcCartesianPoint")], "ids": lambda m, e: [x.id for x in m],
-            "table": lambda m, e: m.table("IfcRoot", ["Name", "type"]), "semantics": lambda m, e: m.query_semantics([e]),
-            "validate": lambda m, e: m.validate(),
-        }
-        expected = {name: repr(read(model, wall)) for name, read in reads.items()}
-        wall_id = wall.id
+    reads = {
+        "Name": lambda m, e: e.Name, "info": lambda m, e: [getattr(v, "id", v) for v in e.get_info().values()],
+        "placement": lambda m, e: e.ObjectPlacement.id,
+        "points": lambda m, e: [p[0] for p in m.by_type("IfcCartesianPoint")], "ids": lambda m, e: [x.id for x in m],
+        "table": lambda m, e: m.table("IfcRoot", ["Name", "type"]), "semantics": lambda m, e: m.query_semantics([e]),
+        "validate": lambda m, e: m.validate(),
+    }
     problems = []
 
     def run(name, model, entity, started):
@@ -137,8 +133,11 @@ def test_closing_while_threads_read(opened):
 
     for attempt in range(12):
         model = opened(source)
+        # A live validation report includes the owner of this specific open model.
+        wall = model.by_type("IfcWall")[0]
+        expected = {name: repr(read(model, wall)) for name, read in reads.items()}
         started = threading.Barrier(len(reads) + 1)
-        threads = [threading.Thread(target=run, args=(name, model, model.by_id(wall_id), started)) for name in reads]
+        threads = [threading.Thread(target=run, args=(name, model, model.by_id(wall.id), started)) for name in reads]
         for thread in threads:
             thread.start()
         started.wait()

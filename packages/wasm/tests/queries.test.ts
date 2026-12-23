@@ -23,7 +23,31 @@ const source = ifc([
 ])
 const withSchema = (schema: string) => new TextEncoder().encode(new TextDecoder().decode(source).replace("'IFC4'", `'${schema}'`))
 
-it('does not edit a set that only IfcRelOverridesProperties assigns', async () => {
+it('isolates writes to type property sets and shared quantities', async () => {
+  const model = await (await createSlopIfc({ wasmBinary })).open(ifc([
+    "#1=IFCPROJECT('0Yj$4Ad$L9QuMOSyGoOAgE',$,'Proj',$,$,$,$,$,$);",
+    "#2=IFCGROUP('2Ab$4Ad$L9QuMOSyGoOAgE',$,'Group',$,$);",
+    "#3=IFCWALLTYPE('3Ab$4Ad$L9QuMOSyGoOAgE',$,'Type',$,$,$,$,$,$,.STANDARD.);",
+  ]))
+  try {
+    const products = [1, 2, 3]
+    model.edit.addPropertySet({ products, name: 'Pset', properties: [{ name: 'Status', value: label('Old') }] })
+    model.edit.setProperty(3, 'Pset', 'Status', 'New')
+    const direct = model.findPropertyByName(3, 'Pset', 'Status')!
+    expect(direct.inherited).toBe(false)
+    expect(direct.propertySet).not.toBe(model.findPropertyByName(2, 'Pset', 'Status')!.propertySet)
+    model.edit.addQuantitySet({ products, name: 'Qto', properties: [
+      { name: 'Area', value: { kind: 'typed', name: 'IFCAREAMEASURE', value: { kind: 'real64', value: 120 } } },
+    ] })
+    model.edit.setProperty(1, 'Qto', 'Area', 125)
+    for (const id of products) {
+      const found = model.findPropertyByName(id, 'Qto', 'Area')!
+      expect(model.getEntities().get(found.property)?.getNumber('AreaValue')).toBe(id === 1 ? 125 : 120)
+    }
+  } finally { model.close() }
+})
+
+it('finds and edits a set that only IfcRelOverridesProperties assigns', async () => {
   const model = await (await createSlopIfc({ wasmBinary })).open(new TextEncoder().encode(new TextDecoder().decode(ifc([
     "#1=IFCPROJECT('0Yj$4Ad$L9QuMOSyGoOAgE',$,'Proj',$,$,$,$,$,$);",
     "#10=IFCWALL('2Ab$4Ad$L9QuMOSyGoOAgE',$,'Wall',$,$,$,$,$);",
@@ -32,9 +56,10 @@ it('does not edit a set that only IfcRelOverridesProperties assigns', async () =
     "#22=IFCRELOVERRIDESPROPERTIES('4Ab$4Ad$L9QuMOSyGoOAgE',$,$,$,(#10),#21,(#20));",
   ])).replace("'IFC4'", "'IFC2X3'")))
   try {
-    expect(model.findPropertyByName(10n, 'Pset', 'Status')).toBeUndefined()
-    expect(() => model.edit.setProperty(10n, 'Pset', 'Status', 'New')).toThrow(/has no set 'Pset'/)
-    expect(model.edit.getRevision()).toBe(0n)
+    expect(model.findPropertyByName(10n, 'Pset', 'Status')).toEqual({ propertySet: 21n, property: 20n, inherited: false })
+    model.edit.setProperty(10n, 'Pset', 'Status', 'New')
+    const edited = model.findPropertyByName(10n, 'Pset', 'Status')!
+    expect(model.getEntities().get(edited.property)?.get('NominalValue')).toMatchObject({ values: [{ value: 'New' }] })
   } finally { model.close() }
 })
 
@@ -306,8 +331,10 @@ describe('entity queries', () => {
       probe.inflate = true
       // Indexed rows: fewer than the declared count.
       const indexed = entities.byType('IfcColumn')
-      probe.inflate = false
+      // Membership-only selections do not request a count. Inject the
+      // truncated count on first use, then verify it survives retries.
       expect(indexed.getCount()).toBe(1)
+      probe.inflate = false
       expect(() => indexed.at(0)).toThrow(IfcInvalidArgumentError)
       expect(() => indexed.expressIDs()).toThrow(IfcInvalidArgumentError)
       expect(() => indexed.at(0)).toThrow(IfcInvalidArgumentError)
@@ -318,6 +345,8 @@ describe('entity queries', () => {
       probe.inflate = true
       const scanned = entities.byType('IfcColumn')
       const walls = entities.byType('IfcWall')
+      expect(scanned.getCount()).toBe(1)
+      expect(walls.getCount()).toBe(3)
       probe.inflate = false
       expect(() => scanned.at(0)).toThrow(IfcInvalidArgumentError)
       expect(() => scanned.at(0)).toThrow(IfcInvalidArgumentError)

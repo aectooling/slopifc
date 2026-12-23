@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { LoadedIfc } from '../types'
-import { createViewerStore, type IfcLoader } from './viewer-store'
+import { activeProjection, canWalk, createViewerStore, type IfcLoader } from './viewer-store'
 
 const fakeModel = (name: string) => ({
   name, dispose() {}, levels: [], grids: [], instances: [], categories: new Map(), rooms: [{ expressID: 5 }, { expressID: 6 }],
@@ -16,6 +16,30 @@ const ids = (store: ReturnType<typeof createViewerStore>) => store.getState().mo
 const isolation = (store: ReturnType<typeof createViewerStore>) => store.getState().models.map(entry => entry.isolated && [...entry.isolated])
 
 describe('viewer store view state', () => {
+  it('uses perspective only for the duration of Walk', async () => {
+    const store = await workspace(1)
+    store.setState({ cameraProjection: 'orthographic' })
+    store.getState().setTool('walk')
+    expect(activeProjection(store.getState())).toBe('perspective')
+    store.getState().setTool('select')
+    expect(activeProjection(store.getState())).toBe('orthographic')
+  })
+
+  it('waits for visible streamed models before allowing Walk', async () => {
+    const store = await workspace(2)
+    const [first] = ids(store)
+    store.setState(state => ({ models: state.models.map(entry => entry.id === first
+      ? { ...entry, model: { ...entry.model, streaming: true } } : entry) }))
+    expect(canWalk(store.getState())).toBe(false)
+    store.getState().setTool('walk')
+    expect(store.getState().tool).toBe('select')
+    store.getState().toggleModelVisibility(first!)
+    store.getState().setTool('walk')
+    expect(store.getState().tool).toBe('walk')
+    store.getState().toggleModelVisibility(first!)
+    expect(store.getState().tool).toBe('select')
+  })
+
   it('clears isolation everywhere when the isolated model goes', async () => {
     const store = await workspace(2)
     const [first, second] = ids(store)

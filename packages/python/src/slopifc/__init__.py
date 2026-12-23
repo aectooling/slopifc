@@ -25,6 +25,9 @@ __version__ = "0.3.0"
 __all__ = [
     "BrepEncoding",
     "BrepItemKind",
+    "IfcProfileKind",
+    "IfcSweepKind",
+    "IfcProductKind",
     "BrepSurfaceKind",
     "BrepCurveKind",
     "AnalyticBrepColumns",
@@ -67,6 +70,7 @@ __all__ = [
     "Real32",
     "DERIVED",
     "MutationResult",
+    "BimResult",
     "NamedEditResult",
     "BufferedSave",
     "SaveReceipt",
@@ -364,8 +368,8 @@ def _encode_guid(guid: str) -> Optional[bytes]:
 def _id(model, value) -> int:
     """An Express ID argument of any call on ``model``.
 
-    Takes an entity of that model, an integer, or the decimal string that JSON
-    reports use for an ID. ctypes would silently reduce other integers modulo
+    Takes an entity of that model, a Ref, an integer, or a decimal string
+    from a JSON report. ctypes would silently reduce other integers modulo
     2**64 and select a different entity.
     """
     if type(value) is not int:
@@ -373,6 +377,8 @@ def _id(model, value) -> int:
             if value._file is not model:
                 raise ValueError(f"#{value._id} is an entity of another file")
             return value._id
+        if isinstance(value, Ref):
+            value = value.express_id
         if isinstance(value, bool) or not isinstance(value, (Integral, str)):
             raise TypeError(f"not an entity or unsigned 64-bit Express ID: {value!r}")
         if isinstance(value, str) and not (value.isascii() and value.isdigit() and len(value) <= 20):
@@ -385,7 +391,7 @@ def _id(model, value) -> int:
 
 def _id_array(model, values):
     """One ID or many as a ctypes array; see ``_id``."""
-    if isinstance(values, (Entity, Integral, str)):
+    if isinstance(values, (Entity, Ref, Integral, str)):
         values = (values,)
     elif _NUMPY is not None and isinstance(values, _NUMPY.ndarray):
         values = values.tolist()
@@ -608,7 +614,7 @@ class File:
         except (TypeError, ValueError):
             return False
 
-    def by_id(self, id: Union[int, "Entity"]) -> "Entity":
+    def by_id(self, id: Union[int, "Entity", "Ref"]) -> "Entity":
         id = _id(self, id)
         if not _short.slopifc_file_by_id(self._handle, id):
             self._open()
@@ -991,6 +997,9 @@ from .edit_values import DERIVED, Enumeration, Logical, Real32, Ref
 from .edit import (
     BrepEncoding,
     BrepItemKind,
+    IfcProfileKind,
+    IfcSweepKind,
+    IfcProductKind,
     BrepSurfaceKind,
     BrepCurveKind,
     AnalyticBrepColumns,
@@ -999,7 +1008,7 @@ from .edit import (
     BrepEncodingUnavailableError,
     BufferedSave, CancellationToken, ClosedModelError, Comparison, EditableFile, EditableView, EditEntity,
     ExternalOutcomeUnknownError, IfcEditCancelledError, IfcEditError, IfcReader,
-    MutationResult, NamedEditResult, PathPublication,
+    BimResult, MutationResult, NamedEditResult, PathPublication,
     ReferencedEntityError, SaveReceipt, StaleRevisionError, Transaction, TransactionAbortedError,
     UnsupportedOperationError, ViewStamp, compare, create, edit_features, generate_global_id, ifc_enumeration_values,
     open_for_edit, open_for_edit_bytes,

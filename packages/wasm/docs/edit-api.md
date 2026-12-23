@@ -219,6 +219,8 @@ export interface IfcStorey {
 export interface IfcAddStoreysOptions extends IfcMutationOptions {
   /** Existing IfcOwnerHistory Express ID, required in IFC2X3. */
   ownerHistory?: bigint | number
+  /** One compressed IFC GlobalId per storey, mutually exclusive with randomBytes. */
+  globalIds?: readonly string[]
   /** Sixteen bytes per storey plus sixteen for their aggregate relationship. Defaults to crypto.getRandomValues. */
   randomBytes?: Uint8Array
 }
@@ -231,13 +233,13 @@ export interface IfcAddStoreysOptions extends IfcMutationOptions {
 ```ts
 export type IfcBuilderOptions = IfcTriangleMeshOptions
 
-/** One local frame per row: packed XYZ origins and optional orthogonal Z and X axes. */
+/** One local frame per row: packed XYZ origins and optional Z and X directions. */
 export interface IfcFrameColumns {
   /** Three finite numbers per row. */
   readonly positions: Float64Array
   /** Three numbers per row for the local Z axis. Supply with refDirections, or omit both for the identity orientation. */
   readonly axes?: Float64Array
-  /** Three numbers per row for the local X axis, orthogonal to axes. */
+  /** Three numbers per row projected onto the plane perpendicular to local Z to define X. */
   readonly refDirections?: Float64Array
 }
 
@@ -271,13 +273,27 @@ export interface IfcSweptSolidColumns {
   readonly profileRingOffsets?: BigUint64Array
 }
 
+/** Optional columns in row order. Use null to omit a value in a particular row. */
+export interface IfcProductAttributes {
+  /** Schema entity names such as IfcPlate. If present, override kinds on those rows. */
+  readonly typeNames?: readonly (string | null | undefined)[]
+  readonly tags?: readonly (string | null | undefined)[]
+  readonly objectTypes?: readonly (string | null | undefined)[]
+  readonly predefinedTypes?: readonly (string | null | undefined)[]
+  readonly longNames?: readonly (string | null | undefined)[]
+  readonly overallHeights?: readonly (number | null | undefined)[] | Float64Array
+  readonly overallWidths?: readonly (number | null | undefined)[] | Float64Array
+  /** Additional IfcShapeRepresentation IDs per product, after Body. */
+  readonly extraRepresentations?: readonly (readonly (number | bigint)[] | null | undefined)[]
+}
+
 /** Element occurrences with Body representations, placed relative to their container. */
-export interface IfcProductColumns {
-  /** One IfcProductKind value per row. */
-  readonly kinds: Uint8Array
+export interface IfcProductColumns extends IfcProductAttributes {
+  /** One IfcProductKind value per row. Optional when every row has a typeName. */
+  readonly kinds?: Uint8Array
   /** Product placement relative to its container's local placement. */
   readonly placements: IfcFrameColumns
-  /** One spatial element ID per row. For space rows, supply an IfcBuildingStorey ID. */
+  /** One spatial container or parent element ID per row. An element parent aggregates its parts. For space rows, supply an IfcBuildingStorey ID. */
   readonly containers: BigUint64Array
   /** The 3D Body subcontext, for example `bootstrap().bodyContext`. */
   readonly bodyContext: bigint | number
@@ -289,6 +305,9 @@ export interface IfcProductColumns {
   readonly itemOffsets: BigUint64Array
   /** An array with one name per row; null or undefined writes `$`. Other values are refused. */
   readonly names?: readonly (string | null | undefined)[]
+  /** One compressed IFC GlobalId per row. Relationships are derived deterministically.
+   * Mutually exclusive with randomBytes. */
+  readonly globalIds?: readonly string[]
   /** 16 bytes per product, then 16 per distinct (container, relationship kind) pair in first appearance order.
    * Defaults to crypto.getRandomValues. */
   readonly randomBytes?: Uint8Array
@@ -299,7 +318,9 @@ export interface IfcMappedItemColumns {
   /** The 3D Body subcontext of the source shape. */
   readonly bodyContext: bigint | number
   /** Source representation items, all of one representation type. */
-  readonly items: BigUint64Array
+  readonly items?: BigUint64Array
+  /** Reuse an existing IfcRepresentationMap instead of supplying items. */
+  readonly representationMap?: number | bigint
   /** One target frame per mapped item. */
   readonly transforms: IfcFrameColumns
   /** Positive uniform scale per row. Omit for unit scale. */
@@ -326,6 +347,8 @@ export interface IfcSweptSolidResult extends IfcBuilderResult {
 export interface IfcProductResult extends IfcBuilderResult {
   /** One product ID per row. */
   readonly productIDs: BigUint64Array
+  /** Local placements in row order. */
+  readonly placementIDs: BigUint64Array
 }
 
 export interface IfcMappedItemResult extends IfcBuilderResult {
@@ -383,17 +406,9 @@ export type IfcDeleteOptions = IfcMutationOptions & {
   onIndexProgress?: (info: IfcDeleteIndexInfo) => void
 }
 
-export interface IfcPropertyEditor extends IfcNamedEditor {
-  /** Create a project, units, contexts and an optional spatial tree in one transaction. */
-  bootstrap(options: IfcBootstrapOptions): IfcBootstrapResult
-  /** Append storeys to an existing IfcBuilding and return their Express IDs in input order. */
-  addStoreys(building: bigint | number, storeys: readonly IfcStorey[], options?: IfcAddStoreysOptions): BigUint64Array
-  /** Stage geometry, occurrence and containment in a single transaction. */
-  createPlacedProduct(product: IfcPlacedProduct, options?: IfcMutationOptions): bigint
-  /** Preview an atomic, schema-aware deletion without publishing it. */
-  previewProductDelete(ids: readonly (number | bigint)[], options?: IfcMutationOptions): IfcProductDeletePlan
-  /** Remove the selected products and safely unlink their dependencies. */
-  removeProducts(ids: readonly (number | bigint)[], options?: IfcMutationOptions): bigint
+export type IfcCreateAttributes = readonly EditValue[] | Readonly<Record<string, EditValue>>
+
+export interface IfcBulkBuilders {
   /** Append a batch of geometry representation items in one undoable transaction. */
   addTriangleMeshes(columns: IfcTriangleMeshColumns, options?: IfcTriangleMeshOptions): IfcTriangleMeshResult
   /** Append extruded or revolved parametric-profile solids, one per row, in one undoable transaction. */
@@ -403,6 +418,35 @@ export interface IfcPropertyEditor extends IfcNamedEditor {
   /** Append one representation map and one mapped item per transform in one undoable transaction. */
   addMappedItems(columns: IfcMappedItemColumns, options?: IfcBuilderOptions): IfcMappedItemResult
   addAnalyticBreps(columns: IfcAnalyticBrepColumns, options?: IfcAnalyticBrepOptions): IfcAnalyticBrepResult
+}
+
+/** Valid only inside the synchronous callback. Bulk result revisions are
+ * the transaction's base revision until the enclosing callback commits. */
+export interface IfcEditTransaction extends IfcBulkBuilders {
+  /** Reserve consecutive Express IDs for forward references. Returns the first ID. */
+  reserveIds(count: number | bigint): bigint
+  createTyped(type: string, attributes: IfcCreateAttributes): bigint
+  createTypedAt(id: number | bigint, type: string, attributes: IfcCreateAttributes): bigint
+  stageAttributes(edits: readonly IfcAttributeEdit[]): void
+}
+
+export interface IfcPropertyEditor extends IfcBulkBuilders, IfcNamedEditor, IfcBimEditor, IfcByogEditor {
+  /** Commit typed creations and attribute edits together. Returns the callback result. */
+  transaction<T>(callback: (tx: IfcEditTransaction) => T, options?: IfcMutationOptions): T
+  /** Create one entity from a STEP tuple or named attributes and return its Express ID. */
+  createTyped(type: string, attributes: IfcCreateAttributes, options?: IfcMutationOptions): bigint
+  /** Create a project, units, contexts and an optional spatial tree in one transaction. */
+  bootstrap(options: IfcBootstrapOptions): IfcBootstrapResult
+  /** Append storeys to an existing IfcBuilding and return their Express IDs in input order. */
+  addStoreys(building: bigint | number, storeys: readonly IfcStorey[], options?: IfcAddStoreysOptions): BigUint64Array
+  /** Append storeys and return both the storeys and their local placements. */
+  addStoreysWithPlacements(building: bigint | number, storeys: readonly IfcStorey[], options?: IfcAddStoreysOptions): { storeyIDs: BigUint64Array; placementIDs: BigUint64Array }
+  /** Stage geometry, occurrence and containment in a single transaction. */
+  createPlacedProduct(product: IfcPlacedProduct, options?: IfcMutationOptions): bigint
+  /** Preview an atomic, schema-aware deletion without publishing it. */
+  previewProductDelete(ids: readonly (number | bigint)[], options?: IfcMutationOptions): IfcProductDeletePlan
+  /** Remove the selected products and safely unlink their dependencies. */
+  removeProducts(ids: readonly (number | bigint)[], options?: IfcMutationOptions): bigint
   /** Update the FILE_NAME timestamp, authors and originating system in one transaction. */
   stampHeader(stamp: IfcHeaderStamp, options?: IfcMutationOptions): void
   /** Resolve an existing OwnerHistory ID or create/reuse one for the given user and application. */
@@ -442,6 +486,8 @@ export interface IfcPropertyEditor extends IfcNamedEditor {
   updateRelationshipMembers(requests: readonly IfcRelationshipMembershipEdit[], options?: IfcMutationOptions): void
   /** Each call is one transaction and one undo entry. Returns the resulting set ID. */
   addPropertySet(request: IfcAddPropertySet): bigint
+  /** Create an IfcElementQuantity. Supply typed length, area, volume, count, mass or time measures. */
+  addQuantitySet(request: IfcAddPropertySet): bigint
   /** Remove an occurrence set added since the saved baseline, including its private
    * single-value properties and added relationships. Refuses existing/shared records.
    * One atomic, undoable transaction; later unrelated edits are preserved. */
@@ -545,7 +591,7 @@ export type IfcPrepareDeleteIndexOptions = IfcDeleteIndexBudget & {
 
 ```ts
 export interface IfcModel extends Disposable, IfcTransformMethods {
-  /** Edit and author on open/editing models. Enter editing before mutating sealed models. */
+  /** Edit and author on open/editing models. Call enterEditing() before mutating sealed models. */
   readonly edit: import('./property-editor.js').IfcPropertyEditor
   getSchema(): string
   /** Number of live records; this is not an iteration bound after edits. */
@@ -557,6 +603,7 @@ export interface IfcModel extends Disposable, IfcTransformMethods {
   getSourceDigest(): string
   getMemoryStats(): RawMemoryStats
   getEntities(): IfcEntityStore
+  getOpenDiagnostics(): { readonly opaqueCount: number; readonly opaqueTypes: readonly string[] }
   /** Existing product OwnerHistory ID, available without geometry preparation. */
   getOwnerHistory(id: number | bigint): bigint | undefined
   /** One relationship pass for all requested IDs, including inherited sets, results in input order. Throws on ambiguous matches. */
@@ -568,6 +615,13 @@ export interface IfcModel extends Disposable, IfcTransformMethods {
   getState(): IfcModelState
   isPrepared(): boolean
   isClosed(): boolean
+  /**
+   * Turn a sealed model into an editing model in place, without reopening its
+   * source. Prepared views are released, as after `prepared.dispose()`, and
+   * the semantic index is rebuilt on demand when none was prepared. Anchors
+   * default to `'owned'` after render preparation and `'none'` otherwise.
+   */
+  enterEditing(options?: import('../snapshot/editing.types.js').EnterEditingOptions): void
 
   /** IFC/JSON output of an edited model reads its committed revision; geometry formats require an unedited model. */
   convert(options: IfcConvertOptions): Promise<IfcConversionResult>
@@ -586,9 +640,15 @@ export interface IfcModel extends Disposable, IfcTransformMethods {
    * call, without save/reopen (M4-B). Owned output; a refusal leaves earlier
    * results valid. Works while open, sealed or editing.
    */
-  prepareEditedGeometry(options?: import('./edited-geometry.types.js').IfcEditedGeometryOptions): import('./edited-geometry.types.js').IfcEditedGeometry
+  prepareEditedGeometry(options?: import('./edited-geometry.types.js').IfcGeometryPrepareOptions): import('./edited-geometry.types.js').IfcEditedGeometry
   /** Owned batches of the current edited revision, which stays pinned until close. */
   iterEditedGeometry(options?: import('./edited-geometry.types.js').IfcEditedGeometryBatchOptions): import('./edited-geometry.types.js').IfcEditedGeometryIterator
+  /**
+   * The current edited revision's full scene as a stream of product windows
+   * (M6), every byte it holds under `maxRequestBytes`. The revision stays
+   * pinned until the stream closes. One stream per model.
+   */
+  streamEditedGeometry(options?: import('./geometry-stream.types.js').IfcEditedGeometryStreamOptions): import('./geometry-stream.types.js').IfcEditedGeometryStream
   /** Mapped-mesh cache admission of the current revision, without preparing. */
   getGeometryAdmission(): import('./edited-geometry.types.js').IfcGeometryAdmission
   /** Native counters of the last edited-geometry operation, including a refusal. */
@@ -625,9 +685,9 @@ type Methods = {
   findElementByGuid(guid: string): bigint | undefined
   getLengthUnit(): { symbol: string; metresPerUnit: number }
   readSceneStructure(types: readonly number[], options?: IfcMutationOptions): ReturnType<typeof readSceneStructure>
-} & Pick<IfcPropertyEditor, 'getRevision' | 'setAttribute' | 'setAttributes' | 'setProperty' | 'setPropertyValue' | 'save' | 'addStoreys' | 'addSweptSolids' | 'addProducts' | 'addMappedItems' | 'addAnalyticBreps' | 'createPlacedProduct' | 'previewProductDelete' | 'removeProducts' | 'stampHeader'> & Pick<IfcModel, 'findPropertyByName' | 'findPropertiesByName'>
+} & IfcBimEditor & IfcByogEditor & Pick<IfcPropertyEditor, 'getRevision' | 'setAttribute' | 'setAttributes' | 'setProperty' | 'setPropertyValue' | 'save' | 'addStoreys' | 'addStoreysWithPlacements' | 'addSweptSolids' | 'addProducts' | 'addMappedItems' | 'addAnalyticBreps' | 'createPlacedProduct' | 'previewProductDelete' | 'removeProducts' | 'stampHeader'> & Pick<IfcModel, 'findPropertyByName' | 'findPropertiesByName'>
 
-export interface IfcSessionEditMethods extends IfcNamedEditor<Promise<IfcNamedEditResult>> {
+export interface IfcSessionEditMethods extends SessionBim, IfcNamedEditor<Promise<IfcNamedEditResult>> {
   /** Existing target OwnerHistory, usable headlessly for IFC2X3 add-set requests. */
   getOwnerHistory(id: number | bigint): Promise<bigint | undefined>
   /** Resolve a GlobalId to an owned bigint ID without geometry preparation. */
@@ -640,6 +700,7 @@ export interface IfcSessionEditMethods extends IfcNamedEditor<Promise<IfcNamedEd
   /** Owned bytes, immediately acknowledged as saved, matching model.edit.save(). */
   save(...args: Parameters<Methods['save']>): Promise<Uint8Array>
   /** Input is copied when called; matches model.edit.addStoreys(). */
+  addStoreysWithPlacements(...args: Parameters<Methods['addStoreysWithPlacements']>): Promise<ReturnType<Methods['addStoreysWithPlacements']>>
   addStoreys(...args: Parameters<Methods['addStoreys']>): Promise<ReturnType<Methods['addStoreys']>>
   /** Columns are copied when called; matches model.edit.addSweptSolids(). */
   addSweptSolids(...args: Parameters<Methods['addSweptSolids']>): Promise<ReturnType<Methods['addSweptSolids']>>
@@ -668,15 +729,26 @@ export interface IfcSessionEditMethods extends IfcNamedEditor<Promise<IfcNamedEd
 export interface IfcModelSession extends Disposable, IfcSessionEditMethods, IfcTransformMethods {
   /** Consume owned batches before preparation, with one active stream per session. */
   iterGeometry(options?: IfcGeometryBatchOptions): Promise<IfcAsyncGeometryBatchIterator>
+  /** Prepare selected products at a selector or a pinned view of this session.
+   * Enter editing first if a prepared snapshot has sealed the model.
+   * The returned render data remains valid after releasing the view.
+   */
+  prepareViewGeometry(view: import('../core/read-view.js').IfcViewSelector | import('../core/read-view.js').IfcSessionReadView, options: import('../core/edited-geometry.types.js').IfcViewGeometryOptions): Promise<import('../core/edited-geometry.types.js').IfcEditedGeometry>
   /**
    * Selected or full geometry of the current edited revision (M4-B), pinned
    * for the request, without save/reopen. A refusal (for example
    * `maxRequestBytes`) rejects and leaves earlier results valid; compare a
    * result's `revision` with the session's to tell whether it is stale.
    */
-  prepareEditedGeometry(options?: import('../core/edited-geometry.types.js').IfcEditedGeometryOptions): Promise<import('../core/edited-geometry.types.js').IfcEditedGeometry>
+  prepareEditedGeometry(options?: import('../core/edited-geometry.types.js').IfcGeometryPrepareOptions): Promise<import('../core/edited-geometry.types.js').IfcEditedGeometry>
   /** Owned batches of the current edited revision, pinned until the iterator closes. */
   iterEditedGeometry(options?: import('../core/edited-geometry.types.js').IfcEditedGeometryBatchOptions): Promise<IfcAsyncEditedGeometryIterator>
+  /**
+   * The current edited revision's full scene as a stream of product windows
+   * (M6), one request per window. One stream per session; `cancel` stops it
+   * after the window in flight, and dispose stops it with nothing posted.
+   */
+  streamEditedGeometry(options?: import('../core/geometry-stream.types.js').IfcEditedGeometryStreamOptions): Promise<import('../core/geometry-stream.types.js').IfcAsyncEditedGeometryStream>
   /** Mapped-mesh cache admission of the current revision, without preparing. */
   getGeometryAdmission(): Promise<import('../core/edited-geometry.types.js').IfcGeometryAdmission>
   /** Native counters of the last edited-geometry operation, including a refusal. */
@@ -687,11 +759,11 @@ export interface IfcModelSession extends Disposable, IfcSessionEditMethods, IfcT
    */
   openGeometryRefreshScene(options?: import('../core/geometry-refresh.types.js').IfcGeometryRefreshSceneOptions): Promise<import('../core/geometry-refresh.types.js').IfcGeometryRefreshScene>
   /** Patched geometry of the products affected since the scene's revision, or a full-refresh reason. */
-  refreshGeometry(scene: import('../core/geometry-refresh.types.js').IfcGeometryRefreshScene, options?: import('../core/geometry-refresh.types.js').IfcGeometryRefreshOptions): Promise<import('../core/geometry-refresh.types.js').IfcGeometryRefresh>
+  refreshGeometry(scene: import('../core/geometry-refresh.types.js').IfcGeometryRefreshScene, options?: import('../core/geometry-refresh.types.js').IfcGeometryRefreshOptions): Promise<import('../core/geometry-refresh.types.js').IfcAsyncGeometryRefresh>
   /** After applying a patch: the scene now shows its revision. Rejects with stale_revision once another patch moved it. */
-  publishGeometryRefresh(scene: import('../core/geometry-refresh.types.js').IfcGeometryRefreshScene, refresh: import('../core/geometry-refresh.types.js').IfcGeometryRefresh): Promise<import('../core/geometry-refresh.types.js').IfcGeometryRefreshScene>
+  publishGeometryRefresh(scene: import('../core/geometry-refresh.types.js').IfcGeometryRefreshScene, refresh: import('../core/geometry-refresh.types.js').IfcAsyncGeometryRefresh): Promise<import('../core/geometry-refresh.types.js').IfcGeometryRefreshScene>
   /** Release an unpublished refresh; the scene keeps its revision. */
-  discardGeometryRefresh(refresh: import('../core/geometry-refresh.types.js').IfcGeometryRefresh): Promise<void>
+  discardGeometryRefresh(refresh: import('../core/geometry-refresh.types.js').IfcAsyncGeometryRefresh): Promise<void>
   closeGeometryRefreshScene(scene: import('../core/geometry-refresh.types.js').IfcGeometryRefreshScene): Promise<void>
   /** Prepare and copy the initial owned snapshot while retaining the parser. */
   prepareSnapshot(options?: Omit<PrepareSnapshotOptions, 'transferInput'>): Promise<IfcOwnedSnapshot>
@@ -732,8 +804,8 @@ export interface IfcModelSession extends Disposable, IfcSessionEditMethods, IfcT
   /** Project both baselines at one revision, sharing current-side reads. */
   getEditLedgers?(): Promise<import('./edit-ledger.js').IfcEditLedgers>
   getLedgerElements(ids: readonly (number | bigint)[], options?: { filter?: string; offset?: number; limit?: number }): Promise<import('./edit-ledger.js').IfcLedgerElements>
-  /** Acknowledge successful storage; stale revision tokens are refused, and
-   * another session's token throws IfcInvalidStateError. */
+  /** Acknowledge successful storage. A new revision or history clear invalidates the token.
+   * A token from another session throws IfcInvalidStateError. */
   markSaved(token: number, options?: IfcMutationOptions): Promise<void>
   /** Free save storage without changing dirty state; true if released, false
    * if no longer active or issued by another session (it releases nothing). */
@@ -791,12 +863,27 @@ export interface IfcModelSession extends Disposable, IfcSessionEditMethods, IfcT
   getMemoryStats(): Promise<IfcModelSessionMemoryStats>
   /** SHA-256 of the session-owned source; no source copy or export to the host. */
   getSourceDigest(): Promise<string>
-  /** Pin the committed revision for bounded paged reads (M6 A1a). With
-   * `expected`, refuse with `endpoint_expired` unless it is the current stamp.
-   * The view keeps its revision while the session publishes; release it. */
-  acquireReadView(options?: { expected?: import('../core/read-view.js').IfcViewStamp; /** Pin the opened revision instead (M6 A1b). */ opened?: boolean }): Promise<import('../core/read-view.js').IfcSessionReadView>
+  /** Pin a selected revision for bounded paged reads. Defaults to current.
+   * An expected stamp must match the selected point. Release the view when done. */
+  acquireReadView(options?: import('../core/read-view.js').IfcAcquireReadViewOptions): Promise<import('../core/read-view.js').IfcSessionReadView>
+  /** Retain the current revision, optionally under a name that survives clearHistory. */
+  retainPoint(options?: import('../core/read-view.js').IfcRetainPointOptions): Promise<import('../core/read-view.js').IfcViewStamp>
+  /** Release a named point by name or an anonymous revision point by stamp. */
+  releasePoint(point: string | import('../core/read-view.js').IfcViewStamp): Promise<void>
+  /** List the original, saved and explicit points, along with capacity counters. */
+  getPoints(): Promise<import('../core/read-view.js').IfcPointList>
   /** Pin counters and charged snapshot bytes for this session's model. */
   getReadViewStats(): Promise<import('../core/read-view.js').IfcReadViewStats>
+  /**
+   * M7 C1b: compare two views of this session's owner, or a view against a
+   * file streamed into the same owner (no second parse of this model). The
+   * report holds both leases and any streamed store until `release()`.
+   */
+  runIds(input: string | Uint8Array, options?: import('../ids/ids.types.js').IdsOptions): Promise<import('../ids/ids.types.js').IdsReportV1>
+  detectClashes(options?: import('../core/clash.types.js').IfcClashOptions): Promise<import('../core/clash.types.js').IfcClashReportSummaryAndRows>
+  compare(request: import('../core/compare.js').IfcSessionCompareRequest): Promise<import('../core/compare.js').IfcCompareReport>
+  /** M7 C1b: stream a second file into this owner once and reuse it as `{ store }` across comparisons. */
+  openCompareStore(input: import('../core/compare.js').IfcCompareFileInput, options?: { signal?: AbortSignal }): Promise<import('../core/compare.js').IfcCompareStore>
   /** Validate one committed revision without saving or reopening (M6 A1b):
    * the current one, `view`'s, or the current one checked against
    * `expected`/`expectedRevision`. Budget version 2 (default) returns report
@@ -963,6 +1050,33 @@ export type IfcEditErrorCode =
   | 'invalid_columns' | 'invalid_direction' | 'invalid_placement' | 'invalid_profile' | 'invalid_sweep'
   | 'revolution_axis_clearance' | 'invalid_units' | 'invalid_body_context' | 'invalid_representation'
   | 'invalid_container' | 'invalid_mapping_scale'
+  | 'not_a_wall' | 'mesh_host' | 'clipped_solid' | 'mapped_representation'
+  | 'non_rectangular_profile' | 'non_vertical_extrusion' | 'unsupported_placement' | 'unsupported_window_frame'
+  | 'not_a_storey' | 'not_a_grid' | 'not_a_slab' | 'not_a_door' | 'not_a_space' | 'not_a_roof' | 'not_a_curtain_wall' | 'empty_grid_axes' | 'duplicate_grid_axis_tag' | 'unsupported_grid_axis' | 'unsupported_door_frame' | 'invalid_roof_pitch' | 'material_layer_set_thickness_locked'
+  | 'same_wall_join'
+  | 'cross_storey_join'
+  | 'disjoint_wall_elevation'
+  | 'parallel_or_collinear_walls'
+  | 'acute_wall_join'
+  | 'walls_do_not_meet'
+  | 'ambiguous_wall_junction'
+  | 'invalid_join_geometry'
+  | 'join_clips_opening'
+  | 'join_collapses_wall'
+  | 'not_a_gable_roof'
+  | 'wall_outside_roof_footprint'
+  | 'wall_below_roof'
+  | 'clip_erases_wall'
+  | 'opening_intersects_roof_clip'
+  | 'point_inside_wall'
+  | 'open_room_boundary'
+  | 'degenerate_room_boundary'
+  | 'room_boundary_too_complex'
+  | 'not_a_window' | 'missing_opening' | 'opening_out_of_bounds' | 'overlapping_opening'
+  | 'ambiguous_parent' | 'missing_parent' | 'missing_model_context' | 'ambiguous_model_context'
+  | 'missing_body_context' | 'ambiguous_body_context' | 'ambiguous_axis_context' | 'unresolved_length_unit'
+  | 'ambiguous_length_unit' | 'cyclic_aggregation' | 'invalid_dimensions' | 'invalid_colour'
+  | 'product_has_openings' | 'unsupported_byog_class' | 'missing_body' | 'unsupported_body' | 'ambiguous_body' | 'ambiguous_host'
   | 'invalid_topology' | 'invalid_brep_geometry' | 'brep_encoding_unavailable'
 
 /** One live entity blocking a delete. The first matching reference supplies the target and slot. */

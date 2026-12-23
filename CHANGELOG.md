@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- Typed edits check enumeration members and reference classes. Validation now counts constrained inverse relationships, including multiple spatial containers (#63, #98).
+- Walls with large grids of rectangular openings keep their cuts. Geometry coverage includes a count of products with opening fallbacks even when detailed diagnostics are disabled (#88).
+- Fine arc sampling, distant solids and swept-disk joins respect the precision of the geometry more consistently (#51, #80, #82).
+- Repeated small authoring operations use indexed GUID and property lookups. Geometry preparation distributes occurrences of a shared shape across workers and accelerates triangulation and deep translation chains (#60, #69, #90).
+- Wall joins handle face justification and remove superseded private geometry. Equal body colours share a style within an editing session, and rendering no longer repeats the base colour as a diffuse multiplier (#57–59).
+- Added transactional creation in TypeScript, BIM commands in Python, named attributes and additional BIM options in .NET, and expanded property and quantity editing (#47, #48, #66, #85, #92).
+- Rendering now supports additional profiles, sweeps, shell boundaries, alignment segments and additive projections. Indexed colours and layer styles have wider coverage. GLB exports split normals at sharp edges (#54, #72, #73, #75, #77, #91, #94).
+- Hard clashes now account for the local thickness of overlapping solids. A wall that barely enters the notch of an L-shaped slab no longer reports the full slab thickness as penetration (#55).
+- Small extrusions retain their end caps across project units, including kilometre files. This also fixes missing circular and I-shaped sections (#83).
+- Semantic comparison follows material and profile properties, item styles and presentation layers back to the products they describe. Changes to density, inertia, colour and layer names now appear in comparison results (#96).
+
 ## 0.3.0
 
 - Grasshopper: property, quantity and material keys are read from one table per model. On a model of 34,000 products the first key takes 0.8 s instead of 4.6 s and every later one 0.05 s instead of 2 to 3 s, and reading all of them needs less memory. A first request for up to 1,000 elements reads only theirs: on that model 0.2 s instead of 0.5 s, and 0.3 s instead of 0.7 s after each edit. Apply Edits then reads the elements it edits itself, 0.3 s on that model, when it has to find out the type of a value. In a valid file values, units, sources and order are unchanged. In a damaged one a record that cannot be read no longer fails the keys of every element. Some statuses differ there: a property set that cannot be read is left out instead of listed as `malformed`, missing properties come after the others of their set, and a property whose own unit is missing from the file gets the project's unit.

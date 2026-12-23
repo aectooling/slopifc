@@ -15,7 +15,7 @@ parsing.
 Four rows of separate rectangular openings with staggered positions, best of three
 runs. Volumes agree with the exact value within 1e-6.
 
-| Openings | 0.2.3 | Now | Triangles now |
+| Openings | 0.2.3 | General solver | Triangles with general solver |
 |---:|---:|---:|---:|
 | 10 | 2 ms | 3 ms | 212 |
 | 33 | 182 ms, wall lost | 4 ms | 672 |
@@ -24,9 +24,26 @@ runs. Volumes agree with the exact value within 1e-6.
 | 1,000 | 590 ms, wall lost | 380 ms | 20,012 |
 | 2,000 | 549 ms, wall lost | 366 ms, uncut and reported | 12 |
 
-The last wall exceeds the 64 MiB of scratch memory for one item. It keeps its
-uncut mesh with an `opening_fallback` / `resource_limit` record, and strict
-preparation rejects it.
+The general solver exceeds 64 MiB of scratch memory on the last wall.
+Axis-aligned box hosts with separate rectangular through openings now use
+one planar triangulation for both faces. Where rows share straight margins,
+the triangulator sorts the holes and fills the strips between them directly.
+Other layouts, including slots that reach one edge of the face, use the
+general face triangulator. Recesses, overlapping cuts and cuts too
+close to survive rounding use the general solver.
+
+In the regular grid from [#88](https://github.com/aectooling/slopifc/issues/88),
+2,000 and 4,000 openings produced 40,012 and 80,012 triangles. Both walls
+had the expected volume, 625 and 1,250 m³ respectively. Preparation took
+25 and 50 ms on Windows x64 with Zig 0.17.0 in ReleaseFast, median of five
+runs using Python's default geometry options. Arranging 4,000 openings in
+one row or one column gave the same volume and took 50 and 49 ms respectively.
+
+When a wall still exceeds the limit, it keeps its uncut mesh with an
+`opening_fallback` / `resource_limit` record, and strict preparation rejects it. With diagnostics off, Python's
+`geometry.products.opening_fallbacks` still counts the affected wall once,
+even when several cuts failed. The count also includes partially cut hosts
+and openings that did not intersect their host.
 
 ## Slabs with many holes
 

@@ -46,6 +46,7 @@ pub const prepare_flag_coordinate_to_origin: u32 = 0x40;
 pub const prepare_flag_include_bounds: u32 = 0x80;
 
 pub const prepare_flag_include_normals: u32 = 0x100;
+pub const prepare_flag_crease_normals = @import("../geom/prepared_geometry.zig").prepare_flag_crease_normals;
 
 pub const prepare_flag_semantic_index: u32 = 0x200;
 
@@ -62,6 +63,7 @@ const prepare_flags_all = prepare_flag_render |
     prepare_flag_coordinate_to_origin |
     prepare_flag_include_bounds |
     prepare_flag_include_normals |
+    prepare_flag_crease_normals |
     prepare_flag_semantic_index |
     prepare_flag_scope_void |
     prepare_flag_semantic_tolerant;
@@ -243,7 +245,8 @@ fn prepareSelectedImpl(handle: u32, flags: u32, selected: ?[]const u64) i32 {
         prepare_flag_subtract_openings |
         prepare_flag_coordinate_to_origin |
         prepare_flag_include_bounds |
-        prepare_flag_include_normals);
+        prepare_flag_include_normals |
+        prepare_flag_crease_normals);
     if (flags & prepare_flag_render == 0 and render_options != 0) {
         return fail(.invalid_argument, "render options require render preparation", .{});
     }

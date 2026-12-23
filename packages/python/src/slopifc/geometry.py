@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
 if TYPE_CHECKING:
     import numpy as np
-    from . import Entity, File
+    from . import Entity, File, Ref
 
 
 class GeometryDiagnosticRecord(TypedDict):
@@ -123,6 +123,10 @@ class _CurveQuality(ctypes.Structure):
 class GeometryOptions:
     """Building meshes in metres, with opening subtraction, normals and bounds.
 
+    Set crease_normals=True for smooth shading with sharp edges above 30
+    degrees. This splits vertices when include_normals=True. Leave it off
+    for topology operations that require shared indices across sharp edges.
+
     Adaptive sampling defaults to 0.5 mm chord error and 0.35 radians.
     Set curve_quality=None for legacy fixed-angle sampling.
     Enable analytical and/or void scopes to include those products too.
@@ -140,12 +144,13 @@ class GeometryOptions:
     coordinate_to_origin: bool = True
     include_bounds: bool = True
     include_normals: bool = True
-    express_ids: Sequence[int | Entity] | None = None
+    express_ids: Sequence[int | Entity | Ref] | None = None
     entity_types: Sequence[str] | None = None
     include_subtypes: bool = True
     diagnostics: Literal["off", "best_effort", "strict"] = "off"
     diagnostic_capacity: int = 0
     curve_quality: CurveQuality | None = CurveQuality.adaptive()
+    crease_normals: bool = False
 
     def _flags(self) -> int:
         if self.curve_quality is not None and not isinstance(self.curve_quality, CurveQuality):
@@ -164,7 +169,7 @@ class GeometryOptions:
         for name, bit in (
             ("building", 0x08), ("analytical", 0x10), ("void", 0x400),
             ("subtract_openings", 0x20), ("coordinate_to_origin", 0x40),
-            ("include_bounds", 0x80), ("include_normals", 0x100),
+            ("include_bounds", 0x80), ("include_normals", 0x100), ("crease_normals", 0x1000),
         ):
             value = getattr(self, name)
             if not isinstance(value, bool):
@@ -239,13 +244,16 @@ class RenderEntityTable:
 class ProductCounts:
     """Products with a body to build, and how many of them are in the result.
 
-    Counted with diagnostics off too. ``left_out`` is not zero when geometry is
-    missing: prepare again with ``diagnostics="best_effort"`` for the reasons.
+    Counted with diagnostics off too. ``left_out`` counts missing products.
+    ``opening_fallbacks`` counts products where one or more openings could
+    not be cut as requested. Prepare again with ``diagnostics="best_effort"``
+    for the reasons.
     """
 
     with_body: int = 0
     emitted: int = 0
     left_out: int = 0
+    opening_fallbacks: int = 0
 
 
 @dataclass(frozen=True)
@@ -423,6 +431,7 @@ def _configure(lib) -> None:
                                      ctypes.POINTER(pointer), ctypes.POINTER(pointer)], ctypes.c_uint32),
         ("native_geometry_report_json", [pointer, ctypes.POINTER(pointer),
                                          ctypes.POINTER(ctypes.c_uint64)], ctypes.c_uint32),
+        ("geometry_opening_fallbacks", [pointer], ctypes.c_uint64),
         ("geometry_descriptor", [pointer], ctypes.POINTER(_Descriptor)),
         ("geometry_close", [pointer], None),
     ):
@@ -502,7 +511,8 @@ def prepare_geometry(model: File, options: GeometryOptions | None = None, *, cop
         if not copy:
             retained = _RetainedOwner(snapshot_owner, model._lock)
             snapshot_owner = None
-        result = _copy_geometry(_lib.slopifc_geometry_descriptor(handle).contents, report, owner=retained)
+        result = _copy_geometry(_lib.slopifc_geometry_descriptor(handle).contents, report, owner=retained,
+                                opening_fallbacks=_lib.slopifc_geometry_opening_fallbacks(handle))
         return _instance_shared_ranges(result) if implicit_instancing else result
     finally:
         try:
@@ -566,7 +576,7 @@ class _NativeArrayBuffer:
                                         typestr=dtype.str, data=(pointer, True))
 
 
-def _copy_geometry(descriptor, report=None, *, owner=None) -> Geometry:
+def _copy_geometry(descriptor, report=None, *, owner=None, opening_fallbacks=0) -> Geometry:
     import numpy as np
 
     if descriptor.abi_version != 2 or descriptor.descriptor_size != ctypes.sizeof(_Descriptor):
@@ -630,5 +640,5 @@ def _copy_geometry(descriptor, report=None, *, owner=None) -> Geometry:
         world_from_model=column("world_from_model", "float64", (4, 4)).T,
         model_bounds=column("model_bounds", "float32", (2, 3)),
         report=report,
-        products=ProductCounts(d.products_with_body, d.products_emitted, d.products_left_out),
+        products=ProductCounts(d.products_with_body, d.products_emitted, d.products_left_out, opening_fallbacks),
     )

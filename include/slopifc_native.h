@@ -190,6 +190,18 @@ typedef struct {
  uint64_t expected_revision, memory_cap_bytes;
  SlopIfcEditCancellation *cancellation;
 } SlopIfcEditOptions;
+/* Meshes, sweeps, mapped items, products, storeys and analytic Breps may
+   join a transaction. Pass &options.base with descriptor_size set to the
+   extended size and flags = STAGE_BUILDER. Only the created view is valid
+   until publish. A failed build aborts the transaction. */
+#define SLOPIFC_EDIT_FEATURE_PRODUCT_ATTRIBUTES (UINT64_C(1) << 39)
+#define SLOPIFC_EDIT_FEATURE_BUILDER_IDS (UINT64_C(1) << 38)
+/* Products and storeys only. Pass 16 big-endian bytes per row in random_bytes.
+   The builder derives relationship IDs. Mutually exclusive with random bytes. */
+#define SLOPIFC_EDIT_STABLE_IDS (1u << 5)
+#define SLOPIFC_EDIT_FEATURE_STAGED_BUILDERS (UINT64_C(1) << 37)
+enum { SLOPIFC_EDIT_STAGE_BUILDER = 1u << 2 };
+typedef struct { SlopIfcEditOptions base; uint64_t token; } SlopIfcEditBuilderOptions;
 /* Each element of the contiguous edit array contains one value-wire v1 value. */
 typedef struct {
  uint32_t abi_version, descriptor_size;
@@ -447,6 +459,7 @@ enum {
    single set_property_value form reads one array element. */
 enum {
  SLOPIFC_EDIT_RANDOM_BYTES = 1u << 2,
+ SLOPIFC_EDIT_QUANTITY_SET = 1u << 7,
  SLOPIFC_EDIT_DRY_RUN = 1u << 6
 };
 typedef struct {
@@ -480,7 +493,9 @@ typedef struct {
  SlopIfcEditOwnerHistory owner_history;
 } SlopIfcPropertyEdit;
 typedef struct { SlopIfcEditBytes name; uint32_t value_wire_version, reserved; SlopIfcEditBytes value; } SlopIfcSingleValue;
-/* flags: EXPECTED_REVISION, RANDOM_BYTES (exactly 32 bytes). */
+/* flags: EXPECTED_REVISION, RANDOM_BYTES (exactly 32 bytes), QUANTITY_SET.
+   QUANTITY_SET creates IfcElementQuantity from typed length, area, volume,
+   count, mass or time measures. Updates take the unwrapped numeric value. */
 typedef struct {
  uint32_t abi_version, descriptor_size;
  uint64_t reserved;
@@ -663,6 +678,11 @@ SlopIfcEditStatus slopifc_native_edit_get_ledger_elements(SlopIfcEditModel *, co
 enum { SLOPIFC_EDIT_FEATURE_ENUMERATION_VALUES = 1u << 27 };
 SlopIfcEditStatus slopifc_native_edit_enumeration_values(uint32_t schema, const uint8_t *type_name, uint64_t len, SlopIfcEditResult **, SlopIfcEditError **);
 
+/* Same schema numbering and lifetime as enumeration_values. The JSON array
+   contains {name,derived} in STEP order, or null for an unknown entity type. */
+#define SLOPIFC_EDIT_FEATURE_TYPE_ATTRIBUTES (UINT64_C(1) << 36)
+SlopIfcEditStatus slopifc_native_edit_type_attributes(uint32_t schema, const uint8_t *type_name, uint64_t len, SlopIfcEditResult **, SlopIfcEditError **);
+
 /* Element-data resolver (M5 PR 5; TS session getElementData,
    getElementIdentity, getEditContext and clearCache). READ results (kind 7)
    hold UTF-8 JSON from one revision with IDs and revisions as decimal
@@ -842,6 +862,9 @@ typedef struct {
  uint64_t upper_bound, body_bytes;
 } SlopIfcEditCreatedView;
 /* Copies min(capacity, sizeof) bytes, as error_view; capacity >= 144. */
+/* Products and storeys return row_count placement IDs, borrowed until release.
+   Other results return NULL. Requires SLOPIFC_EDIT_FEATURE_BUILDER_IDS. */
+const uint64_t *slopifc_native_edit_result_placement_ids(const SlopIfcEditResult *);
 SlopIfcEditStatus slopifc_native_edit_result_created_view(const SlopIfcEditResult *, SlopIfcEditCreatedView *, uint32_t capacity);
 /* Bootstrap requires an empty model (INVALID_STATE otherwise). */
 SlopIfcEditStatus slopifc_native_edit_bootstrap(SlopIfcEditModel *, const SlopIfcEditBootstrap *, const SlopIfcEditOptions *, SlopIfcEditResult **, SlopIfcEditError **);
@@ -934,7 +957,12 @@ typedef struct {
  SlopIfcEditU64Span ring_offsets, profile_ring_offsets;
 } SlopIfcEditSweptSolidColumns;
 /* kinds: 0 wall, 1 beam, 2 column, 3 slab, 4 proxy, 5 furniture, 6 door,
-   7 window, 8 space. Spaces are aggregated by their storey. With
+   7 window, 8 space, 9 member, 10 plate, 11 footing, 12 railing, 13 stair,
+   14 stair flight, 15 covering, 16 wall standard case, 17 pipe segment,
+   18 duct segment, 19 cable carrier segment, 20 cable segment, 21 element
+   assembly, 22 roof, 23 ramp, 24 curtain wall, 25 building element part.
+   Spaces are aggregated by their storey. Element parents aggregate parts.
+   Kinds absent in the selected schema are refused. With
    CREATE_RANDOM_BYTES, supply 16 bytes per product then 16 per distinct
    (container, relationship kind) pair in first appearance order. Otherwise
    the library draws OS entropy. IFC2X3 requires owner_history. */
@@ -950,6 +978,15 @@ typedef struct {
  SlopIfcEditU64Span name_offsets;
  SlopIfcEditU8Span name_present, random_bytes;
 } SlopIfcEditProductColumns;
+/* base.descriptor_size covers both fields. attributes is one v1 edit value
+   list of rows [type name, Tag, ObjectType, PredefinedType (enum), LongName,
+   OverallHeight (real64), OverallWidth (real64), additional shape representations
+   (list of refs)]. Omit individual values with $. A type name overrides the
+   kind. Pass kind 8 for IfcSpace and 0 for other named products. */
+typedef struct {
+ SlopIfcEditProductColumns base;
+ SlopIfcEditU8Span attributes;
+} SlopIfcEditProductColumnsV2;
 typedef struct { SlopIfcEditBytes name; double elevation; } SlopIfcEditStoreyRow;
 /* Elevations are building-local Z in project units. With CREATE_RANDOM_BYTES,
    supply 16 bytes per storey followed by 16 for its building's relationship.
@@ -1008,6 +1045,7 @@ typedef struct {
 enum { SLOPIFC_EDIT_FEATURE_ANALYTIC_BREPS = 1u << 30 };
 SlopIfcEditStatus slopifc_native_edit_triangle_meshes(SlopIfcEditModel *, const SlopIfcEditMeshColumns *, const SlopIfcEditOptions *, SlopIfcEditResult **, SlopIfcEditError **);
 SlopIfcEditStatus slopifc_native_edit_swept_solids(SlopIfcEditModel *, const SlopIfcEditSweptSolidColumns *, const SlopIfcEditOptions *, SlopIfcEditResult **, SlopIfcEditError **);
+SlopIfcEditStatus slopifc_native_edit_products_v2(SlopIfcEditModel *, const SlopIfcEditProductColumnsV2 *, const SlopIfcEditOptions *, SlopIfcEditResult **, SlopIfcEditError **);
 SlopIfcEditStatus slopifc_native_edit_products(SlopIfcEditModel *, const SlopIfcEditProductColumns *, const SlopIfcEditOptions *, SlopIfcEditResult **, SlopIfcEditError **);
 SlopIfcEditStatus slopifc_native_edit_storeys(SlopIfcEditModel *, const SlopIfcEditStoreyRequest *, const SlopIfcEditOptions *, SlopIfcEditResult **, SlopIfcEditError **);
 /* Borrowed prepared asset columns in Z-up metres. Positions count scalars

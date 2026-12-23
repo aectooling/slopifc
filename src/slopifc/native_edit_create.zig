@@ -39,7 +39,13 @@ pub const feature_swept_solids: u64 = 1 << 18;
 pub const feature_products: u64 = 1 << 19;
 pub const feature_mapped_items: u64 = 1 << 20;
 pub const feature_storeys: u64 = 1 << 33;
-pub const features = feature_create | feature_bootstrap | feature_transactions | feature_meshes | feature_analytic_breps |
+pub const feature_staged_builders: u64 = 1 << 37;
+const staged_builder_flag: u32 = 1 << 2;
+const BuilderOptions = extern struct { options: Options, token: u64 };
+pub const feature_builder_ids: u64 = 1 << 38;
+const stable_ids_flag: u32 = 1 << 5;
+pub const feature_product_attributes: u64 = 1 << 39;
+pub const features = feature_product_attributes | feature_builder_ids | feature_staged_builders | feature_create | feature_bootstrap | feature_transactions | feature_meshes | feature_analytic_breps |
     feature_swept_solids | feature_products | feature_mapped_items | feature_storeys | feature_bim | abi.feature_byog;
 pub const feature_bim: u64 = 1 << 34;
 
@@ -665,7 +671,8 @@ pub const BrepColumns = extern struct {
     use_orientations: Span(u8) = .{},
 };
 
-const Builder = enum { meshes, swept_solids, products, mapped_items, breps, storeys, byog };
+pub const ProductColumnsV2 = extern struct { base: ProductColumns, attributes: Span(u8) };
+const Builder = enum { meshes, swept_solids, products, products_v2, mapped_items, breps, storeys, byog };
 
 fn Request(comptime builder: Builder) type {
     return switch (builder) {
@@ -673,6 +680,7 @@ fn Request(comptime builder: Builder) type {
         .meshes => MeshColumns,
         .swept_solids => SweptSolidColumns,
         .products => ProductColumns,
+        .products_v2 => ProductColumnsV2,
         .mapped_items => MappedItemColumns,
         .breps => BrepColumns,
         .storeys => StoreyRequest,
@@ -687,6 +695,7 @@ fn rowCount(comptime builder: Builder, request: *const Request(builder)) u64 {
         .meshes => request.closed.count,
         .swept_solids => request.sweep_kinds.count,
         .products => request.kinds.count,
+        .products_v2 => request.base.kinds.count,
         .mapped_items => request.transforms.positions.count,
         .breps => request.item_kinds.count,
         .storeys => request.rows.count,
@@ -770,37 +779,22 @@ fn stageSwept(model: *Owner, request: *const SweptSolidColumns, ids: []u64, cont
     return .{ .upper_bound = metrics.upper_bound, .body_bytes = metrics.body_bytes };
 }
 
-/// Sixteen bytes per product and one block per distinct relationship.
-fn productEntropy(allocator: std.mem.Allocator, containers: []const u64, kinds: []const products.Kind) !usize {
-    var seen: std.AutoHashMapUnmanaged(products.GroupKey, void) = .empty;
-    defer seen.deinit(allocator);
-    try seen.ensureTotalCapacity(allocator, @intCast(containers.len));
-    for (containers, kinds) |id, kind| seen.putAssumeCapacity(.{ .container = id, .aggregates = kind == .space }, {});
-    return (containers.len + seen.count()) * 16;
-}
-
-fn stageProducts(model: *Owner, request: *const ProductColumns, ids: []u64, context: *Context) !Staged {
-    const allocator = model.budget.allocator();
-    if (request.flags & ~product_random_bytes != 0 or request.reserved_flags != 0) return error.InvalidArgument;
+fn stageProducts(model: *Owner, request: *const ProductColumns, attributes: ?[]const u8, ids: []u64, placements: []u64, context: *Context) !Staged {
+    if (request.flags != stable_ids_flag and request.flags & ~product_random_bytes != 0 or request.reserved_flags != 0) return error.InvalidArgument;
     const containers = try request.containers.get("containers", context);
     const kinds = try bytesAs(products.Kind, request.kinds, "kinds", context);
     if (containers.len != kinds.len) {
         context.column = "containers";
         return error.InvalidProductColumns;
     }
-    const required = try productEntropy(allocator, containers, kinds);
-    const explicit = request.flags & product_random_bytes != 0;
-    context.required_bytes = required;
-    var generated: []u8 = &.{};
-    defer allocator.free(generated);
-    const random = if (explicit) try request.random_bytes.get("randomBytes", context) else random: {
-        if (request.random_bytes.count != 0) return error.InvalidArgument;
-        generated = try allocator.alloc(u8, required);
-        try osEntropy(generated);
-        break :random generated;
-    };
+    const stable = request.flags == stable_ids_flag;
+    const explicit = stable or request.flags & product_random_bytes != 0;
+    if (!explicit and request.random_bytes.count != 0) return error.InvalidArgument;
     var metrics: construct.Metrics = .{};
     try products.addProducts(&model.overlay, model.base(), .{
+        .attributes = attributes,
+        .stable_ids = stable,
+        .placement_ids = placements,
         .kinds = kinds,
         .placements = try request.placements.get("placements", context),
         .containers = containers,
@@ -811,28 +805,30 @@ fn stageProducts(model: *Owner, request: *const ProductColumns, ids: []u64, cont
         .names = try request.names.get("names", context),
         .name_offsets = try request.name_offsets.get("nameOffsets", context),
         .name_present = try bytesAs(bool, request.name_present, "namePresent", context),
-        .random_bytes = random,
+        .random_bytes = if (explicit) try request.random_bytes.get("randomBytes", context) else &.{},
+        .fill_random = if (explicit) null else osEntropy,
     }, ids, &metrics, null);
     context.required_bytes = null;
     return .{ .upper_bound = metrics.upper_bound, .body_bytes = metrics.body_bytes };
 }
 
-fn stageStoreys(model: *Owner, request: *const StoreyRequest, ids: []u64, context: *Context) !Staged {
-    if (request.flags & ~random_bytes_flag != 0 or request.reserved_flags != 0) return error.InvalidArgument;
+fn stageStoreys(model: *Owner, request: *const StoreyRequest, ids: []u64, placements: []u64, context: *Context) !Staged {
+    if (request.flags != stable_ids_flag and request.flags & ~random_bytes_flag != 0 or request.reserved_flags != 0) return error.InvalidArgument;
     var scratch = std.heap.ArenaAllocator.init(model.budget.allocator());
     defer scratch.deinit();
     const allocator = scratch.allocator();
     const input = try request.rows.get("rows", context);
     const rows = try allocator.alloc(authoring.Storey, input.len);
     for (input, rows) |row, *parsed| parsed.* = .{ .name = try row.name.slice(), .elevation = row.elevation };
-    const required = authoring.storeyRandomBytes(rows.len);
+    const stable = request.flags == stable_ids_flag;
+    const required = if (stable) rows.len * 16 else authoring.storeyRandomBytes(rows.len);
     context.required_bytes = required;
-    const explicit = request.flags & storey_random_bytes != 0;
+    const explicit = stable or request.flags & storey_random_bytes != 0;
     if (!explicit and request.random_bytes.len != 0) return error.InvalidArgument;
     const buffer: []u8 = if (explicit) &.{} else try allocator.alloc(u8, required);
     const random = try entropy(buffer, explicit, request.random_bytes);
     var metrics: construct.Metrics = .{};
-    try authoring.addStoreys(&model.overlay, model.base(), request.building, rows, request.owner_history, random, ids, &metrics);
+    try authoring.addStoreysWithOptions(&model.overlay, model.base(), request.building, rows, request.owner_history, random, ids, &metrics, .{ .placement_ids = placements, .stable_ids = stable });
     return .{ .upper_bound = metrics.upper_bound, .body_bytes = metrics.body_bytes };
 }
 
@@ -863,26 +859,39 @@ fn stageBreps(model: *Owner, request: *const BrepColumns, ids: []u64, context: *
     return .{ .upper_bound = metrics.upper_bound, .body_bytes = metrics.body_bytes };
 }
 
-fn build(comptime builder: Builder, model: *Owner, request: *const Request(builder), options: Options, context: *Context) !*Result {
-    try checkHeader(Request(builder), request);
-    try admit(model, options);
+fn build(comptime builder: Builder, model: *Owner, request: *const Request(builder), options: Options, token: ?u64, context: *Context) !*Result {
+    if (token) |id| try staged(model, id) else try admit(model, options);
+    errdefer if (token != null) {
+        abortActive(model);
+        model.overlay.arena.releaseFreeBulkChunks();
+    };
+    if (builder == .products_v2) {
+        try checkHeader(ProductColumns, &request.base);
+        if (request.base.descriptor_size < @sizeOf(ProductColumnsV2)) return error.InvalidArgument;
+    } else try checkHeader(Request(builder), request);
+    try Cancellation.check(options.cancellation);
     const rows = rowCount(builder, request);
     if (rows > std.math.maxInt(u32)) return error.ResourceLimit;
     // The result owns its row IDs and may outlive the model, so they come
     // from the global allocator but count against the cap during the call.
-    try model.budget.charge(rows * @sizeOf(u64));
-    defer model.budget.discharge(rows * @sizeOf(u64));
+    const placed = builder == .products or builder == .products_v2 or builder == .storeys;
+    const output_bytes = rows * @sizeOf(u64) * @as(u64, if (placed) 2 else 1);
+    try model.budget.charge(output_bytes);
+    defer model.budget.discharge(output_bytes);
     const result = try Result.create(2, 0);
     errdefer result.release();
     result.created_ids = try a.alloc(u64, @intCast(rows));
+    if (placed) result.placement_ids = try a.alloc(u64, @intCast(rows));
     const old = model.cursor();
-    try model.overlay.begin();
+    if (token != null) model.overlay.composeBuilders() else try model.overlay.begin();
     // A refused or aborted batch publishes nothing. Its large chunks can
     // only serve another batch, so return them to the owner budget now:
     // both the cap headroom and the cheap output-limit bound drop back.
     errdefer {
-        model.overlay.abort();
-        if (builder != .breps) model.overlay.arena.releaseFreeBulkChunks();
+        if (token == null) {
+            model.overlay.abort();
+            if (builder != .breps) model.overlay.arena.releaseFreeBulkChunks();
+        }
     }
     var poll: BuilderPoll = .{ .model = model, .token = options.cancellation };
     model.overlay.bulk_cancellation = poll.cancellation();
@@ -891,10 +900,11 @@ fn build(comptime builder: Builder, model: *Owner, request: *const Request(build
         .byog => stageByog(model, request, result.created_ids, context),
         .meshes => stageMeshes(model, request, result.created_ids, context),
         .swept_solids => stageSwept(model, request, result.created_ids, context),
-        .products => stageProducts(model, request, result.created_ids, context),
+        .products => stageProducts(model, request, null, result.created_ids, result.placement_ids, context),
+        .products_v2 => stageProducts(model, &request.base, try request.attributes.get("attributes", context), result.created_ids, result.placement_ids, context),
         .mapped_items => stageMapped(model, request, result.created_ids, context),
         .breps => stageBreps(model, request, result.created_ids, context),
-        .storeys => stageStoreys(model, request, result.created_ids, context),
+        .storeys => stageStoreys(model, request, result.created_ids, result.placement_ids, context),
     }) catch |err| {
         builderContext(model, context);
         // A concurrent close revokes admission before it waits for the lock.
@@ -904,8 +914,10 @@ fn build(comptime builder: Builder, model: *Owner, request: *const Request(build
     // before publishing, so allocation failure can still abort the transaction.
     if (builder == .byog) result.ids = try a.alloc(u64, model.overlay.pending.?.ids.items.len);
     try checkOutputLength(model, done.body_bytes);
-    const summary = try publish(model, result, old, options);
-    const range = summary.created_range orelse edit.bulk.IdRange{ .first = 0, .count = 0 };
+    const range = if (token != null) blk: {
+        try Cancellation.check(options.cancellation);
+        break :blk try model.overlay.finishStagedBuilder(model.base());
+    } else (try publish(model, result, old, options)).created_range orelse edit.bulk.IdRange{ .first = 0, .count = 0 };
     result.created = .{
         .first_id = range.first,
         .record_count = range.count,
@@ -957,13 +969,20 @@ fn buildAbi(comptime builder: Builder, owner: ?*Owner, request: ?*const Request(
     const target = out orelse return abi.fail(err_out, error.InvalidArgument, .{});
     target.* = null;
     const req = request orelse return abi.fail(err_out, error.InvalidArgument, .{});
-    const options = abi.readOptions(input, abi.expected_flag, false) catch |err| return abi.fail(err_out, err, .{});
+    const allowed = if (builder == .byog) abi.expected_flag else abi.expected_flag | staged_builder_flag;
+    const options = abi.readOptions(input, allowed, false) catch |err| return abi.fail(err_out, err, .{});
+    const token: ?u64 = if (options.flags & staged_builder_flag == 0) null else blk: {
+        if (options.descriptor_size < @sizeOf(BuilderOptions) or abi.expected(options) != null)
+            return abi.fail(err_out, error.InvalidArgument, .{});
+        const extended: *const BuilderOptions = @ptrCast(input.?);
+        break :blk extended.token;
+    };
     const model = retain(owner, err_out) orelse return .invalid_argument;
     defer model.release();
     model.lock();
     defer model.unlock();
     var context: Context = .{ .expected = abi.expected(options), .current = model.overlay.revision };
-    target.* = build(builder, model, req, options, &context) catch |err| {
+    target.* = build(builder, model, req, options, token, &context) catch |err| {
         if (!entropyError(err)) context.required_bytes = null;
         return abi.fail(err_out, err, context);
     };
@@ -978,6 +997,10 @@ pub export fn slopifc_native_edit_triangle_meshes(owner: ?*Owner, request: ?*con
 pub export fn slopifc_native_edit_swept_solids(owner: ?*Owner, request: ?*const SweptSolidColumns, input: ?*const Options, out: ?*?*Result, err_out: ?*?*Error) Status {
     return buildAbi(.swept_solids, owner, request, input, out, err_out);
 }
+pub export fn slopifc_native_edit_products_v2(owner: ?*Owner, request: ?*const ProductColumnsV2, input: ?*const Options, out: ?*?*Result, err_out: ?*?*Error) Status {
+    return buildAbi(.products_v2, owner, request, input, out, err_out);
+}
+
 pub export fn slopifc_native_edit_products(owner: ?*Owner, request: ?*const ProductColumns, input: ?*const Options, out: ?*?*Result, err_out: ?*?*Error) Status {
     return buildAbi(.products, owner, request, input, out, err_out);
 }
@@ -990,6 +1013,11 @@ pub export fn slopifc_native_edit_mapped_items(owner: ?*Owner, request: ?*const 
 
 pub export fn slopifc_native_edit_analytic_breps(owner: ?*Owner, request: ?*const BrepColumns, input: ?*const Options, out: ?*?*Result, err_out: ?*?*Error) Status {
     return buildAbi(.breps, owner, request, input, out, err_out);
+}
+
+pub export fn slopifc_native_edit_result_placement_ids(handle: ?*const Result) ?[*]const u64 {
+    const result = handle orelse return null;
+    return if (result.placement_ids.len == 0) null else result.placement_ids.ptr;
 }
 
 pub export fn slopifc_native_edit_result_created_view(handle: ?*const Result, out: ?*session.CreatedView, capacity: u32) Status {

@@ -98,6 +98,8 @@ const SideState = struct {
     borrow: *const pin.Borrow,
     table: *const ev.TypeTable,
     roots: []identity.Root = &.{},
+    attachment_slots: std.ArrayList(u32) = .empty,
+    attachments: ev.Attachments = .{},
     evidence: ev.Evidence = undefined,
     evidence_ready: bool = false,
     units: units_mod.Units = .{},
@@ -109,6 +111,8 @@ const SideState = struct {
 
     fn deinit(self: *SideState, a: std.mem.Allocator) void {
         a.free(self.roots);
+        self.attachment_slots.deinit(a);
+        self.attachments.deinit(a);
         if (self.placements_ready) self.placements.deinit();
         if (self.evidence_ready) self.evidence.deinit();
         self.units.deinit(a);
@@ -326,8 +330,20 @@ fn traverse(backing: std.mem.Allocator, from: Endpoint, to: Endpoint, request: R
         retry_full.* = indexed and (err == error.OutOfMemory or err == error.HeadDeclined);
         return err;
     };
+    // A head response deliberately has no coverage until paging completes.
+    if (result.status != .head) {
+        const gaps = run.sides[0].evidence.attachments.invalid.unionWith(run.sides[1].evidence.attachments.invalid).intersectWith(run.categories);
+        var omitted = gaps.iterator();
+        while (omitted.next()) |category| {
+            const coverage = &result.coverage[@backingInt(category)];
+            coverage.state = .partial;
+            if (coverage.reason.len == 0) coverage.reason = "inverse_attachments";
+        }
+    }
     if (audit) |census| {
         // The audit and the census use the same base roots and member routes.
+        census.attachments = run.sides[0].attachments;
+        run.sides[0].attachments = .{};
         census.roots = run.sides[0].roots;
         run.sides[0].roots = &.{};
         census.routing = run.sides[0].routing;
@@ -461,6 +477,19 @@ fn setupDelta(run: *Run, from: Endpoint, scratch: std.mem.Allocator, delta: *del
     return true;
 }
 
+fn prepareAttachments(run: *Run) !void {
+    for (&run.sides, 0..) |*side, i| {
+        side.evidence.attachments = if (run.delta) |delta|
+            &delta.census.attachments
+        else if (run.audit_base and i == 1)
+            &run.sides[0].attachments
+        else blk: {
+            try side.attachments.build(&side.evidence, side.attachment_slots.items);
+            break :blk &side.attachments;
+        };
+    }
+}
+
 fn execute(run: *Run) !void {
     const a = run.a;
     const result = run.result;
@@ -472,7 +501,7 @@ fn execute(run: *Run) !void {
         else if (run.delta) |delta|
             try a.dupe(identity.Root, delta.roots[i])
         else
-            try identity.scanRoots(a, s.borrow, s.table, &run.work, limits.roots);
+            try identity.scanRoots(a, s.borrow, s.table, &run.work, limits.roots, if (run.request.mode == .semantic) &s.attachment_slots else null);
         result.counts.roots[i] = implicit_pairs + s.roots.len;
     }
     result.execution.phase_ns.roots = run.lap();
@@ -485,7 +514,11 @@ fn execute(run: *Run) !void {
     // marks every requested category partial.
     var stopped = false;
     if (run.request.mode == .semantic) {
-        identity.pairRoles(a, &run.join, run.sides[0].roots, run.sides[1].roots, &run.sides[0].evidence, &run.sides[1].evidence) catch |err| switch (err) {
+        prepareAttachments(run) catch |err| switch (err) {
+            error.WorkLimit => stopped = true,
+            else => return err,
+        };
+        if (!stopped) identity.pairRoles(a, &run.join, run.sides[0].roots, run.sides[1].roots, &run.sides[0].evidence, &run.sides[1].evidence) catch |err| switch (err) {
             error.WorkLimit => stopped = true,
             else => return err,
         };
@@ -1236,12 +1269,32 @@ fn attributes(run: *Run, l: pin.Row, r: pin.Row, key: []const u8, method: types.
         // tolerance is equal, and an exhausted allowance is unresolved.
         // Property definitions stay exact, as the property category is.
         const lraw = le.borrow.attribute(l, index) orelse "";
+        var source: result_mod.ValueSource = .{ .from = l.id, .to = r.id, .attribute = index };
+        var before = lraw;
+        var after = re.borrow.attribute(r, index) orelse "";
+        var path: []const descent.Step = &.{};
         const exact = run.sides[0].table.flagsOf(l.type_id).pset_definition;
         if (!incomplete and !exact and run.descent_ready and run.length_ok and run.angle_ok and std.mem.indexOfScalar(u8, lraw, '#') != null) {
             const outcome = try run.descent.attribute(l, r, index);
             switch (outcome.verdict) {
                 .equal, .within => continue,
-                .changed => {},
+                .changed => {
+                    // A nested attribute is a verifiable witness. Read its full
+                    // text so previews and valueChunk share the same source.
+                    if (outcome.path.len > 1) {
+                        path = outcome.path;
+                        // A typed value or aggregate ends in member steps.
+                        // The enclosing attribute owns its full STEP text.
+                        var end = path.len;
+                        while (end > 0 and path[end - 1].member != descent.none) end -= 1;
+                        if (end > 1) {
+                            const leaf = path[end - 1];
+                            source = .{ .from = leaf.from, .to = leaf.to, .attribute = leaf.attribute };
+                            before = le.borrow.attribute(le.borrow.byId(leaf.from).?, leaf.attribute) orelse "";
+                            after = re.borrow.attribute(re.borrow.byId(leaf.to).?, leaf.attribute) orelse "";
+                        }
+                    }
+                },
                 .unresolved => {
                     if (outcome.reason == .tolerance_unresolved) result.execution.unverified_scopes += 1;
                     const e = try result.add(.{
@@ -1270,13 +1323,14 @@ fn attributes(run: *Run, l: pin.Row, r: pin.Row, key: []const u8, method: types.
             .from = fl,
             .to = tl,
             .attribute = .{ .index = index, .name = name },
-            .before = try result.value(le.borrow.attribute(l, index) orelse "", "", run.request.control),
-            .after = try result.value(re.borrow.attribute(r, index) orelse "", "", run.request.control),
+            .path = path,
+            .before = try result.value(before, "", run.request.control),
+            .after = try result.value(after, "", run.request.control),
             .reason = if (incomplete) reason else null,
             .detail = if (incomplete) incompleteDetail(mergedFlags(pair)) else "",
             .subkey = index,
             .products = if (product) |p| try result.arena().dupe(u32, &.{p}) else &.{},
-            .source = .{ .from = l.id, .to = r.id, .attribute = index },
+            .source = source,
         };
         const e = try result.add(entry);
         if (incomplete) {

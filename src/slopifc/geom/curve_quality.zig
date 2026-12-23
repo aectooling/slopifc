@@ -56,6 +56,25 @@ pub const Plan = struct {
     }
 };
 
+/// Generated curve interiors in a single extrusion loop, in vertex order.
+/// Authored corners and segment endpoints are excluded.
+pub const Samples = struct {
+    const Span = struct { start: usize, end: usize };
+    ranges: std.ArrayList(Span) = .empty,
+    conic: bool = false,
+    tolerance: f64,
+
+    pub fn contains(self: Samples, index: usize) bool {
+        if (self.conic) return true;
+        const order = struct {
+            fn compare(key: usize, span: Span) std.math.Order {
+                return if (key < span.start) .lt else if (key >= span.end) .gt else .eq;
+            }
+        }.compare;
+        return std.sort.binarySearch(Span, self.ranges.items, index, order) != null;
+    }
+};
+
 /// Local model-coordinate error, adjusted conservatively for composed mappings.
 pub const Resolved = struct {
     chord_error: ?f64,
@@ -63,6 +82,7 @@ pub const Resolved = struct {
     max_segments: u32,
     /// Borrowed while the sections of a loft are sampled together.
     plan: ?*Plan = null,
+    samples: ?*Samples = null,
 
     pub fn init(file: *const IfcFile, options: Options) error{ InvalidOptions, GeometryTooLarge }!Resolved {
         try options.validate();

@@ -297,6 +297,7 @@ pub const Result = struct {
     /// Builder and bootstrap outputs, with `created_ids` owning the row IDs.
     created: ?CreatedView = null,
     created_ids: []u64 = &.{},
+    placement_ids: []u64 = &.{},
     helper: ?*@import("native_edit_helpers.zig").Extra = null,
     edit_list: ?*@import("native_edit_list.zig").Report = null,
     comparison: ?*compare.Job = null,
@@ -320,6 +321,7 @@ pub const Result = struct {
         a.free(self.bytes);
         a.free(self.compare_content);
         a.free(self.created_ids);
+        a.free(self.placement_ids);
         if (self.read) |*owned| owned.arena.deinit();
         if (self.helper) |extra| extra.destroy();
         if (self.edit_list) |report| report.destroy();

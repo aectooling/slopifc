@@ -667,12 +667,45 @@ pub const Descent = struct {
                 outcome.merge(step);
             }
         }
+        if (outcome.verdict != .changed) outcome.merge(try self.attachments(l, r));
         // An exhausted allowance or the depth reached is a property of this
         // run, not of the pair.
         if (memoise and (outcome.verdict == .changed or self.volatile_events == events)) {
             self.remember(key, outcome) catch {};
         }
         return outcome;
+    }
+
+    /// Equal payloads pair in canonical order. A mismatching pair is
+    /// compared without following its anchor back into the active node.
+    fn attachments(self: *Descent, l: pin.Row, r: pin.Row) anyerror!Outcome {
+        const left = self.left.attachments.of(l.slot);
+        const right = self.right.attachments.of(r.slot);
+        var i: usize = 0;
+        var j: usize = 0;
+        var a: ?pin.Row = null;
+        var b: ?pin.Row = null;
+        while (i < left.len or j < right.len) {
+            try self.left.work.checkNow(self.left.borrow);
+            if (!self.charge(1)) return self.exhausted();
+            const order: std.math.Order = if (i == left.len) .gt else if (j == right.len) .lt else std.mem.order(u8, &left[i].payload.bytes, &right[j].payload.bytes);
+            if (order == .lt and a == null) a = self.left.borrow.rowAt(left[i].holder);
+            if (order == .gt and b == null) b = self.right.borrow.rowAt(right[j].holder);
+            if (a != null and b != null) break;
+            if (order != .gt) i += 1;
+            if (order != .lt) j += 1;
+        }
+        if (a == null and b == null) return .{};
+        if (a != null and b != null and a.?.type_id == b.?.type_id) {
+            const info = self.left.table.of(a.?.type_id);
+            var index: u16 = 0;
+            while (index < info.attribute_count) : (index += 1) {
+                if (index == info.attachment_target) continue;
+                const step = try self.attribute(a.?, b.?, index);
+                if (step.verdict == .changed or step.verdict == .unresolved) return step;
+            }
+        }
+        return self.changed(if (a) |row| self.left.borrow.record(row) else "$", if (b) |row| self.right.borrow.record(row) else "$");
     }
 
     fn remember(self: *Descent, key: u64, outcome: Outcome) !void {

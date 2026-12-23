@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json;
 
@@ -28,6 +29,13 @@ public readonly struct IfcEntityRef : IEquatable<IfcEntityRef>
     public bool IsA(string typeName) => Owner.IsA(ExpressId, typeName);
     public string GetAttributeName(ulong index) => Owner.AttributeName(ExpressId, index);
     public IfcValue GetAttribute(params ulong[] path) => Owner.Value(ExpressId, path);
+    /// <summary>Read an attribute by its EXPRESS name, including inherited attributes.</summary>
+    public IfcValue GetAttribute(string name)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(name);
+        return GetAttribute(Owner.AttributeIndices.Resolve(this, name));
+    }
+
     public bool Equals(IfcEntityRef other) => ReferenceEquals(owner, other.owner) && ExpressId == other.ExpressId;
     public override bool Equals(object? obj) => obj is IfcEntityRef other && Equals(other);
     public override int GetHashCode() => HashCode.Combine(owner, ExpressId);
@@ -35,9 +43,31 @@ public readonly struct IfcEntityRef : IEquatable<IfcEntityRef>
     public static bool operator !=(IfcEntityRef left, IfcEntityRef right) => !left.Equals(right);
 }
 
+// Type IDs are model-local. Cache only schema names returned by the backend, and
+// stop at the requested slot so short or malformed rows cannot poison the cache.
+internal sealed class AttributeIndices
+{
+    private readonly ConcurrentDictionary<uint, ConcurrentDictionary<string, uint>> byType = new();
+
+    internal uint Resolve(IfcEntityRef entity, string name)
+    {
+        var indices = byType.GetOrAdd(entity.TypeId, static _ => new(StringComparer.OrdinalIgnoreCase));
+        if (indices.TryGetValue(name, out uint index)) return index;
+        var count = entity.AttributeCount;
+        for (uint i = 0; i < count; i++)
+        {
+            var key = entity.GetAttributeName(i);
+            indices.TryAdd(key, i);
+            if (string.Equals(key, name, StringComparison.OrdinalIgnoreCase)) return i;
+        }
+        throw new ArgumentException($"{entity.TypeName} has no attribute named '{name}'.", nameof(name));
+    }
+}
+
 /// <summary>The per-entity reads behind <see cref="IfcEntityRef"/>.</summary>
 internal interface IEntityBackend
 {
+    AttributeIndices AttributeIndices { get; }
     string EntityTypeName(ulong id);
     uint EntityTypeId(ulong id);
     uint EntityAttributeCount(ulong id);
@@ -409,6 +439,7 @@ public sealed partial class IfcModel : IIfcReader, IEntityBackend
         return row;
     }
     string IEntityBackend.EntityTypeName(ulong id) { using var lease = Lease(); return Native.Decode(Entity(lease.Pointer, id).TypeName); }
+    AttributeIndices IEntityBackend.AttributeIndices { get; } = new();
     uint IEntityBackend.EntityTypeId(ulong id) { using var lease = Lease(); return Entity(lease.Pointer, id).TypeId; }
     uint IEntityBackend.EntityAttributeCount(ulong id) { using var lease = Lease(); return Entity(lease.Pointer, id).AttributeCount; }
     string? IEntityBackend.EntityGlobalId(ulong id) => DescribeIdentity(id).GlobalId;

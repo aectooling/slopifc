@@ -28,9 +28,10 @@ pub const Cancellation = struct {
 /// adds, in this order, one unit per header field before the ID pass, and,
 /// inside the rule pass, one per value token (every attribute slot and every
 /// nested value visited) and one per rule member visit (each member an
-/// aggregate UNIQUE rule hashes or records, and each entity UNIQUE rule
-/// evaluated). Every source charges the same units in the same order and
-/// stops before the next unit once the budget is spent.
+/// aggregate UNIQUE rule hashes or records, each entity UNIQUE rule, each
+/// inverse minimum seeded, each FOR member visited and each bound checked).
+/// Every source charges the same units in the same order and stops before
+/// the next unit once the budget is spent.
 pub const BudgetVersion = enum(u8) { v1 = 1, v2 = 2 };
 
 /// The report row classes of the v2 contract. Only findings decide
@@ -80,7 +81,7 @@ pub const Options = struct {
     cancellation: ?Cancellation = null,
     budget_version: BudgetVersion = .v1,
     /// Working-memory limit in requested bytes: row scratch, the ID summary,
-    /// the UNIQUE index and key copies, aggregate scratch, finding messages
+    /// the UNIQUE index, key copies and inverse counts, aggregate scratch, finding messages
     /// while they are keyed, and preflight keys. Reaching it stops the run
     /// (`memory_limit_exceeded`, a run-control stop), as a work budget does;
     /// it is not an error.
@@ -103,11 +104,10 @@ const preflight = cold_host.validation_preflight;
 /// Rule families of the bundled schemas that `ifc-instance-v1` does not run,
 /// reported as omissions with their section counts.
 pub const Omission = struct { rule: []const u8, sections: u32 };
-pub fn omissions(entry: *const registry.Entry) [5]Omission {
+pub fn omissions(entry: *const registry.Entry) [4]Omission {
     const inventory = entry.inventory;
     return .{
         .{ .rule = "where", .sections = inventory.where_sections },
-        .{ .rule = "inverse", .sections = inventory.inverse_sections },
         .{ .rule = "derive", .sections = inventory.derive_sections },
         .{ .rule = "global", .sections = inventory.global_rules },
         .{ .rule = "function", .sections = inventory.functions },
@@ -999,9 +999,14 @@ fn runPasses(
     state.legacy_source_encoding = source.legacyEncoding();
 
     state.pass = .rule_pass;
+    // Rule masks have at most 64 bits. A separate map per rule avoids
+    // padding a full-width Express ID with a second word for the ordinal.
+    var inverse: [64]InverseMap = @splat(.empty);
+    defer for (&inverse) |*entries| entries.deinit(allocator);
+    var source_row: u32 = 0;
     var rule_rows = source.rows();
     defer state.row = null;
-    while (try rule_rows.next()) |row| {
+    while (try rule_rows.next()) |row| : (source_row += 1) {
         state.row = null;
         if (!state.consumeWork()) break;
         defer source.endRow();
@@ -1061,6 +1066,73 @@ fn runPasses(
             try checkValue(state, source, inst.id, name, arg.value, schema.metadata.validationTypeAt(type_id, index), 0);
         }
         try checkEntityUnique(state, unique_index, source, inst.id, type_id, args);
+        if (state.stop_code != null) break;
+        try countInverse(state, &inverse, source, source_row, inst.id, type_id, args);
+    }
+    // Never infer missing links from a prefix of the model.
+    state.row = null;
+    if (state.stop_code != null) return;
+    const rules = schema.metadata.validationTable().inverse_rules;
+    // Schema order, then first observation order within each rule.
+    for (rules, 0..) |rule, ordinal| {
+        const entries = &inverse[ordinal];
+        for (entries.keys(), entries.values()) |target, value| {
+            if (!state.step()) return;
+            if (value.count >= rule.lower and (rule.upper == null or value.count <= rule.upper.?)) continue;
+            state.markInvalid();
+            try state.addRule(.attribute_type, target, rule.name, "inverse_bounds", "inverse {s} has {d} referring instances outside its declared bounds", .{ rule.name, value.count });
+        }
+    }
+}
+
+// Both sources have at most u32 rows. Track the referring row rather than
+// its ID to deduplicate repeated members in a SET without narrowing any IDs.
+const InverseMap = std.AutoArrayHashMapUnmanaged(u64, struct { last_row: u32 = 0, count: u32 = 0 });
+
+fn countInverse(state: *State, index: []InverseMap, ids: anytype, source_row: u32, owner: u64, type_id: u16, args: []const Argument) !void {
+    const table = state.schema.metadata.validationTable();
+    if (table.inverse_rules.len == 0) return;
+    var required = table.inverse_required[type_id];
+    while (required != 0) : (required &= required - 1) {
+        if (!state.step()) return;
+        _ = try index[@ctz(required)].getOrPutValue(state.allocator, owner, .{});
+    }
+    var mask = table.inverse_sources[type_id];
+    while (mask != 0) {
+        // Several inverse declarations can use the same forward slot, e.g.
+        // RelatedElements. Resolve each member once for all possible owners.
+        const slot = table.inverse_rules[@ctz(mask)].slot;
+        var group: u64 = 0;
+        var remaining = mask;
+        while (remaining != 0) : (remaining &= remaining - 1) {
+            const ordinal = @ctz(remaining);
+            if (table.inverse_rules[ordinal].slot == slot) group |= @as(u64, 1) << @intCast(ordinal);
+        }
+        mask &= ~group;
+        if (slot >= args.len) continue;
+        const field = args[slot];
+        const members = if (field.value == .list) field.value.list else @as([]const Argument, &.{field});
+        for (members) |member| {
+            // Keep v2 accounting at one unit per rule-member pair.
+            if (state.options.budget_version == .v2) {
+                if (!state.consumeUnits(@popCount(group))) return;
+            } else if (!state.pollCancellation()) return;
+            if (member.value != .ref_) continue;
+            const target = member.value.ref_;
+            const info = ids.get(target) orelse continue;
+            if (info.count != 1) continue;
+            const actual = info.type_id orelse continue;
+            var candidates = group;
+            while (candidates != 0) : (candidates &= candidates - 1) {
+                const ordinal = @ctz(candidates);
+                if (!state.schema.metadata.isA(actual, table.inverse_rules[ordinal].owner)) continue;
+                const entry = try index[ordinal].getOrPutValue(state.allocator, target, .{});
+                const value = entry.value_ptr;
+                if (value.count != 0 and value.last_row == source_row) continue;
+                value.last_row = source_row;
+                value.count += 1;
+            }
+        }
     }
 }
 
@@ -1518,6 +1590,76 @@ fn expectDiagnostic(report: ValidationReport, code: diagnostic_mod.DiagnosticCod
             std.mem.eql(u8, diagnostic.attribute_path orelse "", path)) return;
     }
     return error.TestExpectedDiagnostic;
+}
+
+test "inverse source slots resolve once per member and charge every applicable rule" {
+    const schema = try bind("IFC4");
+    const source_type = schema.metadata.entityIndex("IFCRELCONTAINEDINSPATIALSTRUCTURE").?;
+    const table = schema.metadata.validationTable();
+    const rules = table.inverse_sources[source_type];
+    const target = std.math.maxInt(u64);
+    const Probe = struct {
+        calls: usize = 0,
+        element: u16,
+        fn get(self: *@This(), id: u64) ?IdInfo {
+            self.calls += 1;
+            return if (id == target) .{ .count = 1, .type_id = self.element } else null;
+        }
+    };
+    var probe = Probe{ .element = schema.metadata.entityIndex("IFCWALL").? };
+    const allocator = std.testing.allocator;
+    var state = State{ .allocator = allocator, .report_allocator = allocator, .options = .{ .budget_version = .v2 }, .schema = schema, .work_remaining = null };
+    var index: [64]InverseMap = @splat(.empty);
+    defer for (&index) |*map| map.deinit(allocator);
+    const ref = Argument{ .value = .{ .ref_ = target } };
+    var args: [5]Argument = @splat(.{ .value = .omitted });
+    args[4].value = .{ .list = &.{ ref, ref } };
+    try countInverse(&state, &index, &probe, 0, 1, source_type, &args);
+    try std.testing.expectEqual(2, probe.calls);
+    try std.testing.expect(@popCount(rules) > 1);
+    try std.testing.expectEqual(2 * @as(u64, @popCount(rules)), state.consumed);
+    var entries: usize = 0;
+    for (&index) |*map| if (map.get(target)) |v| {
+        try std.testing.expectEqual(1, v.count);
+        entries += 1;
+    };
+    try std.testing.expectEqual(1, entries);
+}
+
+test "inverse bounds count distinct referrers, including inherited slots and absent links" {
+    inline for (.{ "IFC2X3", "IFC4", "IFC4X3_ADD2" }) |release| {
+        const source = cold_host.testing_step_fixture.document(release, &.{
+            "#1=IFCLOCALPLACEMENT($,#10);",
+            "#2=IFCLOCALPLACEMENT($,#10);",
+            "#3=IFCBUILDINGELEMENTPROXY('0123456789012345678901',$,$,$,$,#1,$,$,$);",
+            "#4=IFCBUILDINGELEMENTPROXY('0123456789012345678902',$,$,$,$,#1,$,$,$);",
+            "#5=IFCGROUP('0123456789012345678903',$,$,$,$);",
+            "#6=IFCRELASSIGNSTOGROUP('0123456789012345678904',$,$,$,(#3),$,#5);",
+            "#7=IFCRELASSIGNSTOGROUP('0123456789012345678905',$,$,$,(#4),$,#5);",
+            "#8=IFCRELCONTAINEDINSPATIALSTRUCTURE('0123456789012345678906',$,$,$,(#3,#4,#4),#12);",
+            "#9=IFCRELCONTAINEDINSPATIALSTRUCTURE('0123456789012345678907',$,$,$,(#3),#12);",
+            "#10=IFCAXIS2PLACEMENT3D(#11,$,$);",
+            "#11=IFCCARTESIANPOINT((0.,0.,0.));",
+            "#12=IFCBUILDINGSTOREY('0123456789012345678908',$,$,$,$,$,$,$,.ELEMENT.,0.);",
+        });
+        var file = IfcFile.init(std.testing.allocator, "");
+        defer file.deinit();
+        try file.loadFromBytes(source);
+        var report = try validate(std.testing.allocator, &file, try bind(release), .{ .budget_version = .v2 });
+        defer report.deinit();
+        try expectDiagnostic(report, .attribute_type, 3, "ContainedInStructure");
+        const legacy = std.mem.eql(u8, release, "IFC2X3");
+        if (legacy) {
+            try expectDiagnostic(report, .attribute_type, 1, "PlacesObject");
+            try expectDiagnostic(report, .attribute_type, 2, "PlacesObject");
+            try expectDiagnostic(report, .attribute_type, 5, "IsGroupedBy");
+        }
+        var inverse_count: usize = 0;
+        for (report.diagnostics) |d| {
+            if (std.mem.startsWith(u8, d.message, "inverse ")) inverse_count += 1;
+        }
+        try std.testing.expectEqual(@as(usize, if (legacy) 4 else 1), inverse_count);
+    }
 }
 
 test "entity UNIQUE checks inherited populations and string tuples independently" {

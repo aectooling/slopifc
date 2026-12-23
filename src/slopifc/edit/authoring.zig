@@ -36,11 +36,21 @@ pub fn storeyRandomBytes(count: usize) usize {
 
 /// Stage storeys in input order, with placements relative to the building.
 pub fn addStoreys(o: *edit.EditOverlay, base: edit.Base, building: u64, storeys: []const Storey, owner_history: u64, random_bytes: []const u8, ids: []u64, metrics: *BulkMetrics) !void {
+    return addStoreysWithOptions(o, base, building, storeys, owner_history, random_bytes, ids, metrics, .{});
+}
+
+pub const StoreyOptions = struct {
+    placement_ids: ?[]u64 = null,
+    stable_ids: bool = false,
+};
+
+pub fn addStoreysWithOptions(o: *edit.EditOverlay, base: edit.Base, building: u64, storeys: []const Storey, owner_history: u64, random_bytes: []const u8, ids: []u64, metrics: *BulkMetrics, options: StoreyOptions) !void {
     if (o.pending == null) return error.NoTransaction;
     errdefer o.abort();
     metrics.* = .{};
     if (!base.schemaBound()) return error.AuthoringRequiresSchema;
     if (storeys.len == 0 or storeys.len > std.math.maxInt(u32) / 8 or ids.len != storeys.len) return error.InvalidColumns;
+    if (options.placement_ids) |placements| if (placements.len != storeys.len) return error.InvalidColumns;
     const parent = products.containerPlacement(o, base, building, "IFCBUILDING") catch |err|
         return construct.fail(o, err, .{ .column = "building", .entity = building });
     try products.checkOwnerHistory(o, base, owner_history);
@@ -56,7 +66,11 @@ pub fn addStoreys(o: *edit.EditOverlay, base: edit.Base, building: u64, storeys:
         if (!std.math.isFinite(storey.elevation)) return construct.fail(o, error.NonFiniteReal, .{ .row = row, .column = "elevation" });
         extra += @as(u64, storey.name.len) * 12;
     }
-    try products.checkGuids(o, base, random_bytes, storeys.len, storeys.len + 1);
+    const derived = if (options.stable_ids) try products.stableEntropy(o.allocator, random_bytes, storeys.len, 1) else null;
+    defer if (derived) |bytes| o.allocator.free(bytes);
+    if (derived) |bytes| products.relationshipId(bytes, storeys.len, 0, .aggregates);
+    const entropy = derived orelse random_bytes;
+    try products.checkGuids(o, base, entropy, storeys.len, storeys.len + 1);
 
     defer construct.endGrowth();
     var out = try plan.encode(@as(u64, storeys.len) * 4 + 1, extra, metrics, null);
@@ -65,6 +79,7 @@ pub fn addStoreys(o: *edit.EditOverlay, base: edit.Base, building: u64, storeys:
         const axis = out.id();
         try out.placement(point, 0, 0);
         const local_id = out.id();
+        if (options.placement_ids) |placements| placements[i] = local_id;
         var local = try out.begin(.IFCLOCALPLACEMENT, 0);
         local.ref(parent);
         local.put(",");
@@ -73,7 +88,7 @@ pub fn addStoreys(o: *edit.EditOverlay, base: edit.Base, building: u64, storeys:
 
         id.* = out.id();
         var item = try out.begin(.IFCBUILDINGSTOREY, @as(u64, storey.name.len) * 12);
-        products.rootPrefix(&item, products.guid(random_bytes, i), owner_history);
+        products.rootPrefix(&item, products.guid(entropy, i), owner_history);
         item.text(storey.name);
         item.put(",$,$,");
         item.ref(local_id);
@@ -82,7 +97,7 @@ pub fn addStoreys(o: *edit.EditOverlay, base: edit.Base, building: u64, storeys:
         out.finish(&item);
     }
     var rel = try out.begin(.IFCRELAGGREGATES, @as(u64, ids.len) * construct.ref_bound);
-    products.rootPrefix(&rel, products.guid(random_bytes, storeys.len), owner_history);
+    products.rootPrefix(&rel, products.guid(entropy, storeys.len), owner_history);
     rel.put("$,$,");
     rel.ref(building);
     rel.put(",(");

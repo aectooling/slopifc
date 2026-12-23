@@ -47,35 +47,47 @@ fn curveReference(file: *const IfcFile, value: entity_mod.ArgumentValue) Straigh
 }
 
 pub fn strictCurvePoint(file: *const IfcFile, value: entity_mod.ArgumentValue) StraightCurveError!V3 {
-    const point = try curveReference(file, value);
-    if (!point.isType("IFCCARTESIANPOINT")) return error.MalformedGeometry;
-    const coordinates = file.cartesianPointAt(point.id) orelse return error.MalformedGeometry;
+    const coordinates = try curveCoordinates(file, value);
     if (coordinates.n != 3) return error.MalformedGeometry;
-    for (coordinates.c) |coordinate| if (!std.math.isFinite(coordinate)) return error.MalformedGeometry;
     return coordinates.c;
 }
 
 /// A curve's point in either dimension. Profile-plane points get a zero Z.
 pub fn curvePoint(file: *const IfcFile, value: entity_mod.ArgumentValue) Error!V3 {
-    const point = curveReference(file, value) catch return error.MalformedGeometry;
+    return (curveCoordinates(file, value) catch return error.MalformedGeometry).c;
+}
+
+/// Retain the dimension when checking a curve's other points or direction.
+pub fn curveCoordinates(file: *const IfcFile, value: entity_mod.ArgumentValue) StraightCurveError!ifc_file_mod.CartesianPoint {
+    const point = try curveReference(file, value);
     if (!point.isType("IFCCARTESIANPOINT")) return error.MalformedGeometry;
     const coordinates = file.cartesianPointAt(point.id) orelse return error.MalformedGeometry;
     if (coordinates.n != 2 and coordinates.n != 3) return error.MalformedGeometry;
     for (coordinates.c) |coordinate| if (!std.math.isFinite(coordinate)) return error.MalformedGeometry;
-    return coordinates.c;
+    return coordinates;
 }
 
 /// How far source geometry may lie from the surface that it is declared to lie
-/// on: the smallest precision that the file's contexts declare, or coordinate
+/// on: the smallest precision that the file's 3D contexts declare, or coordinate
 /// rounding if that is coarser. A precision too coarse for the feature itself
 /// is no evidence, so it cannot exceed a thousandth of it.
 pub fn sourceTolerance(file: *const IfcFile, points: []const V3, feature: f64) f64 {
+    return sourceToleranceWithPrecision(sourcePrecision(file), points, feature);
+}
+
+fn sourcePrecision(file: *const IfcFile) f64 {
     var declared = std.math.inf(f64);
     var contexts = file.byType("IFCGEOMETRICREPRESENTATIONCONTEXT");
     while (contexts.next()) |context| {
+        // A plan can declare a much tighter tolerance than the 3D model.
+        if (((context.valueAt(2) orelse continue).asReal() orelse continue) != 3) continue;
         const value = (context.valueAt(3) orelse continue).asReal() orelse continue;
         if (value > 0) declared = @min(declared, value);
     }
+    return declared;
+}
+
+fn sourceToleranceWithPrecision(declared: f64, points: []const V3, feature: f64) f64 {
     const rounding = @import("../analytic/curves.zig").lengthTolerance(points, feature);
     return if (std.math.isFinite(declared)) @min(@max(declared, rounding), @max(1e-3 * feature, rounding)) else rounding;
 }
@@ -404,7 +416,64 @@ fn threeDistinctProfilePoints(points: []const V2) bool {
     return false;
 }
 
-/// Profile -> closed 2D loop in profile-local frame.
+/// Classify two rectangular components in a common local frame. Keep
+/// disjoint solids separate, and remove the shared edge of a touching pair.
+pub const RectanglePair = union(enum) {
+    separate,
+    joined: struct { points: [8]V2, len: usize },
+};
+
+pub fn rectanglePair(file: *const IfcFile, profile: EntityInstance) ?RectanglePair {
+    const parts = profile.listAt(2) orelse return null;
+    if (parts.len != 2) return null;
+    var lo: [2]V2 = undefined;
+    var hi: [2]V2 = undefined;
+    var frame: Basis2 = undefined;
+    for (parts, 0..) |part, i| {
+        const component = file.byId(part.value.asRef() orelse return null) orelse return null;
+        if (!component.isType("IFCRECTANGLEPROFILEDEF")) return null;
+        const basis = profileBasis2(file, component);
+        if (i == 0) frame = basis;
+        if (!std.meta.eql(frame.x, basis.x) or !std.meta.eql(frame.y, basis.y)) return null;
+        const dx = basis.origin[0] - frame.origin[0];
+        const dy = basis.origin[1] - frame.origin[1];
+        for ([_]V2{ frame.x, frame.y }, 0..) |axis, k| {
+            const size = realArg(component, 3 + k) orelse return null;
+            if (!(size > 0)) return null;
+            const center = dx * axis[0] + dy * axis[1];
+            lo[i][k] = center - size / 2;
+            hi[i][k] = center + size / 2;
+        }
+    }
+    for (0..2) |axis| {
+        const span = @min(hi[0][axis], hi[1][axis]) - @max(lo[0][axis], lo[1][axis]);
+        const tolerance = 1e-12 * @min(hi[0][axis] - lo[0][axis], hi[1][axis] - lo[1][axis]);
+        if (span < -tolerance) return .separate;
+        if (span > tolerance) continue;
+        const k = 1 - axis;
+        if (@min(hi[0][k], hi[1][k]) <= @max(lo[0][k], lo[1][k])) return .separate;
+        const a: usize = @intFromBool(lo[1][axis] < lo[0][axis]);
+        const b = 1 - a;
+        const joint = hi[a][axis];
+        var result: RectanglePair = .{ .joined = .{ .points = undefined, .len = 0 } };
+        const outline = &result.joined;
+        for ([_]V2{
+            .{ lo[a][k], lo[a][axis] }, .{ hi[a][k], lo[a][axis] },
+            .{ hi[a][k], joint },       .{ hi[b][k], joint },
+            .{ hi[b][k], hi[b][axis] }, .{ lo[b][k], hi[b][axis] },
+            .{ lo[b][k], joint },       .{ lo[a][k], joint },
+        }, 0..) |p, i| {
+            if ((i == 2 or i == 3) and hi[a][k] == hi[b][k]) continue;
+            if ((i == 6 or i == 7) and lo[a][k] == lo[b][k]) continue;
+            outline.points[outline.len] = mapPoint2(frame, if (axis == 1) p else .{ p[1], p[0] });
+            outline.len += 1;
+        }
+        if (axis == 0) std.mem.reverse(V2, outline.points[0..outline.len]);
+        return result;
+    }
+    return null;
+}
+
 // A rectangular core filling the entire hollow profile has exactly the
 // shell's outer boundary. Do not fuse unrelated or offset components.
 fn filledRectangle(file: *const IfcFile, alloc: std.mem.Allocator, profile: EntityInstance, issues: ?*diagnostics.Issues) Error!?[]V2 {
@@ -446,7 +515,7 @@ const max_derived_profile_depth = 32;
 pub fn profileSource(file: *const IfcFile, profile: EntityInstance, issues: ?*diagnostics.Issues) ?ProfileSource {
     var result: ProfileSource = .{ .base = profile, .operator = Mat4.identity() };
     var depth: usize = 0;
-    while (result.base.isType("IFCDERIVEDPROFILEDEF")) : (depth += 1) {
+    while (isDerivedProfile(result.base)) : (depth += 1) {
         const derived = result.base;
         inspectProfileType(derived, issues);
         if (depth == max_derived_profile_depth) {
@@ -469,7 +538,7 @@ pub fn profileSource(file: *const IfcFile, profile: EntityInstance, issues: ?*di
 pub fn profileHasVoids(file: *const IfcFile, profile: EntityInstance) bool {
     // Hot callers ask this for every extrusion: rule out plain profiles by length.
     switch (profile.type_name.len) {
-        "IFCRECTANGLEHOLLOWPROFILEDEF".len, "IFCCIRCLEHOLLOWPROFILEDEF".len, "IFCARBITRARYPROFILEDEFWITHVOIDS".len, "IFCDERIVEDPROFILEDEF".len => {},
+        "IFCRECTANGLEHOLLOWPROFILEDEF".len, "IFCCIRCLEHOLLOWPROFILEDEF".len, "IFCARBITRARYPROFILEDEFWITHVOIDS".len, "IFCDERIVEDPROFILEDEF".len, "IFCMIRROREDPROFILEDEF".len => {},
         else => return false,
     }
     const base = (profileSource(file, profile, null) orelse return false).base;
@@ -485,14 +554,29 @@ fn inspectProfileType(prof: EntityInstance, issues: ?*diagnostics.Issues) void {
 fn profileLoop2D(file: *const IfcFile, alloc: std.mem.Allocator, prof: EntityInstance, issues: ?*diagnostics.Issues, quality: ?curve_quality.Resolved) Error!?[]V2 {
     const diagnostic_context = diagnostics.enter(issues, prof.id);
     defer diagnostics.leave(issues, diagnostic_context);
-    if (prof.isType("IFCDERIVEDPROFILEDEF")) {
+    if (isDerivedProfile(prof)) {
         const source = profileSource(file, prof, issues) orelse return null;
         const loop = (try profileLoop2D(file, alloc, source.base, issues, if (quality) |q| try q.withTransform(source.operator.m) else null)) orelse return null;
         source.loop(loop);
         return loop;
     }
     inspectProfileType(prof, issues);
+    if (prof.isType("IFCCENTERLINEPROFILEDEF")) {
+        const curve = file.refAt(prof, 2) orelse return null;
+        const thickness = realArg(prof, 3) orelse return null;
+        var path: std.ArrayListUnmanaged(V2) = .empty;
+        defer path.deinit(alloc);
+        if (isConic(curve)) return error.UnsupportedEntity;
+        try collectCurveLoop2D(file, alloc, curve, &path, issues, quality, null);
+        return sections.centreLine(alloc, path.items, thickness);
+    }
     if (prof.isType("IFCCOMPOSITEPROFILEDEF")) {
+        if (rectanglePair(file, prof)) |pair| {
+            if (pair == .joined) {
+                for (prof.listAt(2).?) |part| inspectPlacementAttribute(file, file.byId(part.value.asRef().?).?, 2, issues);
+                return try alloc.dupe(V2, pair.joined.points[0..pair.joined.len]);
+            }
+        }
         const loop = try filledRectangle(file, alloc, prof, issues);
         if (loop == null) diagnostics.noteDetail(issues, .unsupported_item, .unsupported_profile, prof.id);
         return loop;
@@ -504,7 +588,6 @@ fn profileLoop2D(file: *const IfcFile, alloc: std.mem.Allocator, prof: EntityIns
         };
         return closedCurveLoop2D(file, alloc, curve, issues, quality, null);
     }
-    inspectPlacementAttribute(file, prof, 2, issues);
     const loop = if (prof.isType("IFCRECTANGLEPROFILEDEF"))
         try rectangleLoop2D(file, alloc, prof)
     else if (prof.isType("IFCCIRCLEPROFILEDEF"))
@@ -517,6 +600,7 @@ fn profileLoop2D(file: *const IfcFile, alloc: std.mem.Allocator, prof: EntityIns
         diagnostics.noteDetail(issues, .unsupported_item, .unsupported_profile, prof.id);
         return null;
     };
+    inspectPlacementAttribute(file, prof, 2, issues);
     if (loop == null) diagnostics.noteDetail(issues, .invalid_geometry, .invalid_dimension, prof.id);
     return loop;
 }
@@ -636,27 +720,80 @@ fn optionalReal(inst: EntityInstance, i: usize, default: f64) ?f64 {
 }
 
 fn isSection(prof: EntityInstance) bool {
-    return prof.isType("IFCISHAPEPROFILEDEF") or prof.isType("IFCLSHAPEPROFILEDEF") or prof.isType("IFCTSHAPEPROFILEDEF") or
+    return prof.isType("IFCTRAPEZIUMPROFILEDEF") or prof.isType("IFCASYMMETRICISHAPEPROFILEDEF") or
+        prof.isType("IFCCRANERAILASHAPEPROFILEDEF") or prof.isType("IFCCRANERAILFSHAPEPROFILEDEF") or
+        prof.isType("IFCISHAPEPROFILEDEF") or prof.isType("IFCLSHAPEPROFILEDEF") or prof.isType("IFCTSHAPEPROFILEDEF") or
+        prof.isType("IFCUSHAPEPROFILEDEF") or prof.isType("IFCZSHAPEPROFILEDEF") or prof.isType("IFCCSHAPEPROFILEDEF") or
         prof.isType("IFCROUNDEDRECTANGLEPROFILEDEF");
 }
 
 /// The trailing CentreOfGravity attributes of IFC2X3 describe the section and
 /// do not move it, so all schemas read the same leading attributes.
 pub fn sectionOutline(file: *const IfcFile, prof: EntityInstance, issues: ?*diagnostics.Issues) Error!?sections.Outline {
-    if (prof.isType("IFCISHAPEPROFILEDEF")) return sections.iShape(
+    const asymmetric = prof.isType("IFCASYMMETRICISHAPEPROFILEDEF");
+    if (asymmetric or prof.isType("IFCISHAPEPROFILEDEF")) {
+        // IFC2X3 has no edge radii or slopes. In its asymmetric profile
+        // slot 11 is CentreOfGravityInY, not BottomFlangeEdgeRadius.
+        const legacy = std.ascii.startsWithIgnoreCase(file.header.schemaName() orelse "", "IFC2X3");
+        const bottom = sections.Flange{
+            .width = realArg(prof, 3) orelse return null,
+            .thickness = realArg(prof, 6) orelse return null,
+            .fillet = optionalReal(prof, 7, 0) orelse return null,
+            .edge = if (legacy) 0 else optionalReal(prof, if (asymmetric) 11 else 8, 0) orelse return null,
+            .slope = if (legacy) 0 else (try slopeAngle(file, prof, if (asymmetric) 12 else 9, issues)) orelse return null,
+        };
+        const top = if (asymmetric) sections.Flange{
+            .width = realArg(prof, 8) orelse return null,
+            .thickness = optionalReal(prof, 9, bottom.thickness) orelse return null,
+            .fillet = optionalReal(prof, 10, 0) orelse return null,
+            .edge = if (legacy) 0 else optionalReal(prof, 13, 0) orelse return null,
+            .slope = if (legacy) 0 else (try slopeAngle(file, prof, 14, issues)) orelse return null,
+        } else bottom;
+        return sections.iShape(realArg(prof, 4) orelse return null, realArg(prof, 5) orelse return null, bottom, top);
+    }
+    if (prof.isType("IFCTRAPEZIUMPROFILEDEF")) return sections.trapezium(
         realArg(prof, 3) orelse return null,
         realArg(prof, 4) orelse return null,
         realArg(prof, 5) orelse return null,
         realArg(prof, 6) orelse return null,
-        realArg(prof, 7) orelse 0,
-        realArg(prof, 8) orelse 0,
     );
+    const rail_a = prof.isType("IFCCRANERAILASHAPEPROFILEDEF");
+    if (rail_a or prof.isType("IFCCRANERAILFSHAPEPROFILEDEF")) {
+        if ((optionalReal(prof, 5, 0) orelse return null) != 0) return error.UnsupportedEntity;
+        return (sections.CraneRail{
+            .height = realArg(prof, 3) orelse return null,
+            .head = realArg(prof, if (rail_a) 6 else 4) orelse return null,
+            .head_depth = realArg(prof, if (rail_a) 7 else 6) orelse return null,
+            .head_edge = realArg(prof, if (rail_a) 8 else 7) orelse return null,
+            .web = realArg(prof, if (rail_a) 9 else 8) orelse return null,
+            .base = realArg(prof, 4) orelse return null,
+            .base_edge = realArg(prof, if (rail_a) 11 else 9) orelse return null,
+            .base_depth = realArg(prof, if (rail_a) 12 else 10) orelse return null,
+            .shoulder = if (rail_a) .{ realArg(prof, 10) orelse return null, realArg(prof, 13) orelse return null } else null,
+        }).outline();
+    }
     if (prof.isType("IFCROUNDEDRECTANGLEPROFILEDEF")) return sections.roundedRectangle(
         realArg(prof, 3) orelse return null,
         realArg(prof, 4) orelse return null,
         realArg(prof, 5) orelse return null,
     );
     const depth = realArg(prof, 3) orelse return null;
+    if (prof.isType("IFCUSHAPEPROFILEDEF") or prof.isType("IFCZSHAPEPROFILEDEF")) return (sections.Channel{
+        .depth = depth,
+        .width = realArg(prof, 4) orelse return null,
+        .web = realArg(prof, 5) orelse return null,
+        .flange = realArg(prof, 6) orelse return null,
+        .fillet = optionalReal(prof, 7, 0) orelse return null,
+        .edge = optionalReal(prof, 8, 0) orelse return null,
+        .kind = if (prof.isType("IFCZSHAPEPROFILEDEF")) .z else .{ .u = (try slopeAngle(file, prof, 9, issues)) orelse return null },
+    }).outline();
+    if (prof.isType("IFCCSHAPEPROFILEDEF")) return sections.cShape(
+        depth,
+        realArg(prof, 4) orelse return null,
+        realArg(prof, 5) orelse return null,
+        realArg(prof, 6) orelse return null,
+        optionalReal(prof, 7, 0) orelse return null,
+    );
     if (prof.isType("IFCLSHAPEPROFILEDEF")) return sections.lShape(
         depth,
         optionalReal(prof, 4, depth) orelse return null,
@@ -687,10 +824,8 @@ fn slopeAngle(file: *const IfcFile, prof: EntityInstance, i: usize, issues: ?*di
 /// Sample the same section for ordinary, clipped and tapered extrusions.
 fn sectionLoop2D(file: *const IfcFile, alloc: std.mem.Allocator, prof: EntityInstance, quality: ?curve_quality.Resolved, issues: ?*diagnostics.Issues) Error!?[]V2 {
     const outline = (try sectionOutline(file, prof, issues)) orelse return null;
-    const sloped_i = prof.isType("IFCISHAPEPROFILEDEF") and (realArg(prof, 9) orelse 0) != 0;
-    // Keep the sharp section when an I-section slope or an oversized radius
-    // prevents tangent fillets. Reporting marks this approximation partial.
-    const out = (if (sloped_i) error.UnsupportedEntity else outline.sample(alloc, quality)) catch |err| switch (err) {
+    // Oversized radii keep a reported sharp approximation in best effort.
+    const out = outline.sample(alloc, quality) catch |err| switch (err) {
         error.UnsupportedEntity => approximate: {
             diagnostics.noteDetail(issues, .unsupported_item, .unsupported_profile, prof.id);
             break :approximate try outline.sharp(alloc);
@@ -963,24 +1098,31 @@ fn appendIndexedArcSegment(
 
     const n = try qualitySampleCount(quality, r, @abs(span_ccw), 2);
     if (quality != null) try checkArcPointCount(out.items.len, n);
-    var i: usize = 0;
-    while (i <= n) : (i += 1) {
+    // Adjacent segments share the authored vertices exactly.
+    try appendPointDedup(alloc, out, p0);
+    const start = out.items.len;
+    for (1..n) |i| {
         const t = @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(n));
         const a = a0 + span_ccw * t;
         try appendPointDedup(alloc, out, .{ center[0] + r * @cos(a), center[1] + r * @sin(a) });
     }
+    try appendPointDedup(alloc, out, p1);
+    if (quality) |q| if (q.samples) |samples| if (out.items.len == start + n)
+        try samples.ranges.append(alloc, .{ .start = start, .end = start + n - 1 });
 }
 
 fn circleCenter2(a: V2, b: V2, c: V2) ?V2 {
-    const d = 2.0 * (a[0] * (b[1] - c[1]) + b[0] * (c[1] - a[1]) + c[0] * (a[1] - b[1]));
-    if (@abs(d) < 1e-12) return null;
-    const a2 = a[0] * a[0] + a[1] * a[1];
-    const b2 = b[0] * b[0] + b[1] * b[1];
-    const c2 = c[0] * c[0] + c[1] * c[1];
-    return .{
-        (a2 * (b[1] - c[1]) + b2 * (c[1] - a[1]) + c2 * (a[1] - b[1])) / d,
-        (a2 * (c[0] - b[0]) + b2 * (a[0] - c[0]) + c2 * (b[0] - a[0])) / d,
-    };
+    // Solve for the centre relative to a. Squaring project coordinates
+    // loses the digits that describe the radius of a small fillet.
+    const x = b[0] - a[0];
+    const y = b[1] - a[1];
+    const u = c[0] - a[0];
+    const v = c[1] - a[1];
+    const d = 2.0 * (x * v - y * u);
+    const b2 = x * x + y * y;
+    const c2 = u * u + v * v;
+    if (@abs(d) <= std.math.floatEps(f64) * @max(b2, c2)) return null;
+    return .{ a[0] + (b2 * v - c2 * y) / d, a[1] + (c2 * x - b2 * u) / d };
 }
 
 pub fn normalizeAnglePositive(a: f64) f64 {
@@ -997,49 +1139,56 @@ fn compositeCurveLoop2D(file: *const IfcFile, alloc: std.mem.Allocator, cc: Enti
         else => return error.MalformedGeometry,
     };
 
+    const precision = sourcePrecision(file);
     for (segs) |seg_arg| {
         const seg_id = switch (seg_arg.value) {
             .ref_ => |id| id,
             else => {
                 diagnostics.noteDetail(issues, .dropped_profile, .non_reference_member, cc.id);
-                continue;
+                return error.MalformedGeometry;
             },
         };
         const seg = file.byId(seg_id) orelse {
             diagnostics.noteDetail(issues, .dropped_profile, .missing_reference, seg_id);
-            continue;
+            return error.MalformedGeometry;
         };
         const same_sense = try requiredProfileSense(seg, 1); // arg[1] SameSense
         const curve = file.refAt(seg, 2) orelse {
             diagnostics.noteDetail(issues, .dropped_profile, .missing_reference, seg.id);
-            continue;
+            return error.MalformedGeometry;
         }; // arg[2] ParentCurve
 
         var tmp: std.ArrayListUnmanaged(V2) = .empty;
         defer tmp.deinit(alloc);
-        curveForwardPoints2D(file, alloc, curve, &tmp, issues, quality, boundary) catch |err| switch (err) {
-            error.OutOfMemory, error.GeometryTooLarge, error.MalformedGeometry => return err,
-            else => {
-                diagnostics.noteDetail(issues, .dropped_profile, .unsupported_curve, curve.id);
-                continue;
-            },
-        };
+        // A missing segment would otherwise become a chord when the next
+        // segment is appended or the profile closes.
+        try curveForwardPoints2D(file, alloc, curve, &tmp, issues, quality, boundary);
         if (tmp.items.len == 0) {
             diagnostics.noteDetail(issues, .dropped_profile, .too_few_points, curve.id);
-            continue;
+            return error.MalformedGeometry;
         }
         if (!same_sense) std.mem.reverse(V2, tmp.items);
 
-        for (tmp.items, 0..) |p, j| {
-            // Skip a leading point that duplicates the previous segment's end.
-            if (j == 0 and out.items.len > 0) {
-                const gap = vec.distance2(p, out.items[out.items.len - 1]);
-                if (boundary) |b| b.join(gap);
-                if (gap < closure_tolerance) continue;
-            }
-            try out.append(alloc, p);
+        if (out.items.len != 0) {
+            const last = out.items[out.items.len - 1];
+            const gap = vec.distance2(tmp.items[0], last);
+            if (boundary) |b| b.join(gap);
+            if (gap < closure_tolerance or gap <= segmentTolerance(precision, tmp.items)) tmp.items[0] = last;
         }
+        for (tmp.items) |p| try appendPointDedup(alloc, out, p);
     }
+    if (out.items.len > 1) {
+        const last = &out.items[out.items.len - 1];
+        const gap = vec.distance2(out.items[0], last.*);
+        if (boundary) |b| b.join(gap);
+        if (gap <= segmentTolerance(precision, out.items)) last.* = out.items[0];
+    }
+}
+
+fn segmentTolerance(precision: f64, points: []const V2) f64 {
+    var extent: f64 = 0;
+    for (points) |p| extent = @max(extent, vec.distance2(points[0], p));
+    return sourceToleranceWithPrecision(precision, &.{.{ points[0][0], points[0][1], 0 }}, extent);
 }
 
 fn curveForwardPoints2D(file: *const IfcFile, alloc: std.mem.Allocator, curve: EntityInstance, out: *std.ArrayListUnmanaged(V2), issues: ?*diagnostics.Issues, quality: ?curve_quality.Resolved, boundary: ?*Boundary) Error!void {
@@ -1319,7 +1468,15 @@ pub fn mapExtrudedAreaSolidWithQuality(file: *const IfcFile, alloc: std.mem.Allo
         diagnostics.noteDetail(issues, .invalid_geometry, .missing_reference, solid.refIdAt(0) orelse solid.id);
         return null;
     }; // arg[0] SweptArea
-    const maybe_loop = try profileLoop2D(file, alloc, prof, issues, quality);
+    var sampling = quality;
+    if (sampling) |*q| if (q.samples) |samples| {
+        // Only these decoders preserve the sampler's vertex indices.
+        samples.conic = prof.isType("IFCCIRCLEPROFILEDEF") or prof.isType("IFCELLIPSEPROFILEDEF");
+        const curve = if (prof.isType("IFCARBITRARYCLOSEDPROFILEDEF")) file.refAt(prof, 2) else null;
+        if (curve) |c| samples.conic = isConic(c);
+        if (curve == null or !curve.?.isType("IFCINDEXEDPOLYCURVE")) q.samples = null;
+    };
+    const maybe_loop = try profileLoop2D(file, alloc, prof, issues, sampling);
     const loop2d = maybe_loop orelse return null;
     defer alloc.free(loop2d);
     if (loop2d.len < 3) return null;
@@ -1335,22 +1492,12 @@ pub fn mapExtrudedAreaSolidWithQuality(file: *const IfcFile, alloc: std.mem.Allo
     const dir = extrusionDirection(file, solid, issues);
     const dir_world = mapVec3(basis, dir);
 
-    var world: std.ArrayListUnmanaged(V3) = .empty;
-    defer world.deinit(alloc);
-    for (loop2d) |p| try world.append(alloc, map2to3(basis, p));
-    // Drop a trailing duplicate of the first point so the loop is clean.
-    if (world.items.len > 1) {
-        if (vec.length(vec.sub(world.items[0], world.items[world.items.len - 1])) < 1e-7) {
-            _ = world.pop();
-        }
-    }
-    if (world.items.len < 3) {
-        diagnostics.noteDetail(issues, .invalid_geometry, .too_few_points, prof.id);
-        return null;
-    }
-
+    // Profile readers already return open arrays for closed rings. A short
+    // final edge is part of the profile, especially in kilometre projects.
+    const world = try alloc.alloc(V3, loop2d.len);
+    for (loop2d, world) |p, *dest| dest.* = map2to3(basis, p);
     return Node{ .extrude = .{
-        .base_loop = try world.toOwnedSlice(alloc),
+        .base_loop = world,
         .dir = dir_world,
         .depth = depth,
     } };
@@ -1454,7 +1601,7 @@ fn profileLoopsWithVoidsCore(
 ) Error!?ProfileLoopsWithVoids2D {
     const diagnostic_context = diagnostics.enter(issues, prof.id);
     defer diagnostics.leave(issues, diagnostic_context);
-    if (prof.isType("IFCDERIVEDPROFILEDEF")) {
+    if (isDerivedProfile(prof)) {
         const source = profileSource(file, prof, issues) orelse return null;
         const loops = (try profileLoopsWithVoids2D(file, alloc, source.base, issues, if (quality) |q| try q.withTransform(source.operator.m) else null, order)) orelse return null;
         source.loop(loops.outer);
@@ -1905,6 +2052,79 @@ fn localPlacementParent(file: *const IfcFile, placement: EntityInstance) ?Entity
     return if (parent.isType("IFCLOCALPLACEMENT") or parent.isType("IFCLINEARPLACEMENT")) parent else null;
 }
 
+/// Collapsing a parent chain changes the order of matrix products. Cache
+/// translations only when every partial sum in either order is exact. The
+/// sum of absolute displacements bounds every partial sum, and the finest
+/// binary grid among the inputs is a grid common to all of them.
+const ExactTranslation = struct {
+    offset: V3 = @splat(0),
+    magnitude: f64 = 0,
+    limit: f64 = std.math.inf(f64),
+
+    fn append(self: *ExactTranslation, transform: Mat4) bool {
+        var axes = transform;
+        for ([_]usize{ 3, 7, 11 }, 0..) |at, k| {
+            const value = axes.m[at];
+            if (value == 0) continue;
+            axes.m[at] = 0;
+            const bits: u64 = @bitCast(@abs(value));
+            const exponent: i32 = @intCast(bits >> 52);
+            if (exponent == 0 or exponent == 2047) return false;
+            // 2^52 grid steps, leaving a bit of headroom for the bound.
+            const mantissa = (bits & 0xfffffffffffff) | (1 << 52);
+            self.limit = @min(self.limit, std.math.scalbn(@as(f64, 1), exponent - 1023 + @ctz(mantissa)));
+            self.magnitude += @abs(value);
+            self.offset[k] += value;
+        }
+        return axes.isIdentity() and self.magnitude <= self.limit and std.math.isFinite(self.magnitude);
+    }
+
+    fn join(self: ExactTranslation, parent: ExactTranslation) ?ExactTranslation {
+        const magnitude = self.magnitude + parent.magnitude;
+        const limit = @min(self.limit, parent.limit);
+        if (magnitude > limit or !std.math.isFinite(magnitude)) return null;
+        return .{ .offset = vec.add(self.offset, parent.offset), .magnitude = magnitude, .limit = limit };
+    }
+};
+
+// Axis IDs may differ even when the generated placements are identical.
+// Compare all bits (including signed zeros) before reusing a rounded product.
+fn sameTransform(a: *const Mat4, b: *const Mat4) bool {
+    return std.mem.eql(u8, std.mem.asBytes(&a.m), std.mem.asBytes(&b.m));
+}
+
+const PlacementPrefix = struct {
+    exact: ?ExactTranslation = null,
+    repeated: ?Mat4 = null,
+
+    fn append(self: *PlacementPrefix, transform: Mat4) void {
+        if (self.exact) |*sum| {
+            if (!sum.append(transform)) self.exact = null;
+        }
+        if (self.repeated) |*first| {
+            if (!sameTransform(first, &transform)) self.repeated = null;
+        }
+    }
+
+    // Only revisit the validated prefix of deep chains. The composed
+    // matrix cannot tell us whether individual factors rounded or cancelled.
+    noinline fn inspect(file: *const IfcFile, id: u64, depth: usize) PlacementPrefix {
+        var next = id;
+        var prefix: PlacementPrefix = .{ .exact = .{} };
+        for (0..depth) |index| {
+            const placement = file.byId(next) orelse return .{};
+            if (!placement.isType("IFCLOCALPLACEMENT")) return .{};
+            const axis = file.refAt(placement, 1) orelse return .{};
+            const transform = relativeAxisTransform(file, axis) orelse return .{};
+            if (index == 0) prefix.repeated = transform;
+            prefix.append(transform);
+            if (prefix.exact == null and prefix.repeated == null) break;
+            next = placement.refIdAt(0) orelse return .{};
+        }
+        return prefix;
+    }
+};
+
 /// Consecutive fasteners, piles and other parts often share one station.
 /// Cache the last relative frame and one fully validated identity ancestor
 /// chain for the immutable preparation pass. Workers never wait for another
@@ -1913,6 +2133,66 @@ pub const LinearPlacementCache = struct {
     mutex: std.atomic.Mutex = .unlocked,
     last: ?struct { id: u64, frame: Mat4 } = null,
     identity_parent: ?u64 = null,
+    // A bounded working set accommodates interleaved placement chains from
+    // several workers. Eviction and lock contention only cost another walk.
+    chains: [16]?Entry = @splat(null),
+    hints: [16]std.atomic.Value(usize) = @splat(.init(0)),
+
+    const Chain = union(enum) {
+        translation: ExactTranslation,
+        repeated: struct { axis: Mat4, world: Mat4 },
+    };
+    const Entry = struct { id: u64, chain: Chain };
+    // IFC generators often allocate IDs at a fixed stride. Mix the high
+    // bits into the index so the same stride does not evict every entry.
+    fn slot(id: u64) usize {
+        return @intCast((id *% 0x9e3779b97f4a7c15) >> 60);
+    }
+
+    fn chain(self: *LinearPlacementCache, id: u64) ?Chain {
+        // A stale hint can only lose a hit. Check the actual ID under
+        // the lock, and avoid touching the mutex on ordinary misses.
+        if (self.hints[slot(id)].load(.monotonic) != @as(usize, @truncate(id))) return null;
+        if (!self.mutex.tryLock()) return null;
+        defer self.mutex.unlock();
+        const entry = self.chains[slot(id)] orelse return null;
+        return if (entry.id == id) entry.chain else null;
+    }
+
+    fn rememberChain(self: *LinearPlacementCache, id: u64, value: Chain) void {
+        if (!self.mutex.tryLock()) return;
+        defer self.mutex.unlock();
+        self.chains[slot(id)] = .{ .id = id, .chain = value };
+        self.hints[slot(id)].store(@truncate(id), .monotonic);
+    }
+
+    fn joinTranslation(self: *LinearPlacementCache, id: u64, sum: ExactTranslation, tail: ExactTranslation) ?Mat4 {
+        const combined = sum.join(tail) orelse return null;
+        self.rememberChain(id, .{ .translation = combined });
+        var world = Mat4.identity();
+        for ([_]usize{ 3, 7, 11 }, combined.offset) |at, value| world.m[at] = value;
+        return world;
+    }
+
+    fn extend(self: *LinearPlacementCache, placement: EntityInstance, transform: Mat4) ?Mat4 {
+        const parent = self.chain(placement.refIdAt(0) orelse return null) orelse return null;
+        switch (parent) {
+            .translation => |tail| {
+                var first: ExactTranslation = .{};
+                if (!first.append(transform)) return null;
+                return self.joinTranslation(placement.id, first, tail);
+            },
+            .repeated => |run| {
+                // Every factor is the same matrix A. Extending the chain
+                // is exactly one more A * result, even when A rotates or
+                // successive additions have rounded.
+                if (!sameTransform(&transform, &run.axis)) return null;
+                const world = Mat4.mul(transform, run.world);
+                self.rememberChain(placement.id, .{ .repeated = .{ .axis = run.axis, .world = world } });
+                return world;
+            },
+        }
+    }
 
     fn knownIdentity(self: *LinearPlacementCache, id: u64) bool {
         if (!self.mutex.tryLock()) return false;
@@ -2060,7 +2340,12 @@ pub fn productPlacementCached(file: *const IfcFile, product: EntityInstance, iss
     const previous_issues = issues.*;
     var result = Mat4.identity();
     var identity_parent: ?u64 = null;
-    while (true) {
+    var prefix: PlacementPrefix = .{};
+    var depth: usize = 0;
+    while (true) : (depth += 1) {
+        if (depth == 8 and cache != null and issues.bits == 0) {
+            prefix = PlacementPrefix.inspect(file, id, depth);
+        }
         if (current.isType("IFCLOCALPLACEMENT")) {
             const relative = file.refAt(current, 1);
             inspectPlacementAttribute(file, current, 1, issues);
@@ -2074,8 +2359,15 @@ pub fn productPlacementCached(file: *const IfcFile, product: EntityInstance, iss
                 break :invalid Mat4.identity();
             };
             if (identity_parent != null and !transform.isIdentity()) identity_parent = null;
+            if (depth >= 8) {
+                if (issues.bits == 0) prefix.append(transform) else prefix = .{};
+            }
+            if (depth == 0 and cache != null and issues.bits == 0) {
+                if (cache.?.extend(current, transform)) |world| return world;
+            }
             result = Mat4.mul(transform, result);
         } else if (current.isType("IFCLINEARPLACEMENT")) {
+            prefix = .{};
             const relative = linearRelative(file, current, cache) orelse {
                 issues.addDetail(.unsupported_placement, .unsupported_type, current.id);
                 return null;
@@ -2093,9 +2385,24 @@ pub fn productPlacementCached(file: *const IfcFile, product: EntityInstance, iss
         }
         const parent_id = current.refIdAt(0) orelse {
             if (current.valueAt(0)) |value| if (value != .omitted) issues.addDetail(.invalid_placement, .invalid_placement, current.id);
+            if (depth >= 8 and cache != null and issues.bits == 0) {
+                if (prefix.exact) |sum| {
+                    cache.?.rememberChain(id, .{ .translation = sum });
+                } else if (prefix.repeated) |axis| {
+                    cache.?.rememberChain(id, .{ .repeated = .{ .axis = axis, .world = result } });
+                }
+            }
             if (identity_parent) |parent| if (issues.bits == 0) cache.?.rememberIdentity(parent);
             return result;
         };
+        if (prefix.exact) |sum| {
+            if (cache.?.chain(parent_id)) |parent| {
+                if (parent == .translation) {
+                    if (cache.?.joinTranslation(id, sum, parent.translation)) |world| return world;
+                }
+                prefix.exact = null;
+            }
+        }
         current = file.byId(parent_id) orelse {
             issues.addDetail(.missing_reference, .missing_reference, parent_id);
             issues.addDetail(.invalid_placement, .invalid_placement, parent_id);
@@ -2278,6 +2585,7 @@ const ResolvedSolid = struct {
 };
 
 /// Maximum number of nested IfcMappedItems followed by representation walks.
+const ColorIndex = @import("../materials/color.zig").ColorIndex;
 const max_representation_depth: usize = 16;
 
 /// One non-mapped representation item, with its accumulated mapping context.
@@ -2287,6 +2595,7 @@ pub const BodyItem = struct {
     /// Reached via IFCMAPPEDITEM (cache eligibility).
     via_map: bool = false,
     first_item_id: u64 = 0,
+    mapped_style_id: ?u64 = null,
     /// Outermost IfcRepresentationMap, retained as a grouping hint.
     representation_map_id: ?u64 = null,
 };
@@ -2301,11 +2610,13 @@ const RepresentationFrame = struct {
     incoming_map_id: ?u64,
     outermost_map_id: ?u64,
     first_item_id: ?u64 = null,
+    mapped_style_id: ?u64 = null,
 };
 
 /// Depth-first shape-representation iterator. It is deliberately allocation-free:
 /// IFC source order is preserved by an explicit, bounded stack.
 const RepresentationWalker = struct {
+    colors: ?*const ColorIndex = null,
     file: *const IfcFile,
     frames: [max_representation_depth + 1]RepresentationFrame = undefined,
     frame_count: usize = 0,
@@ -2376,6 +2687,7 @@ const RepresentationWalker = struct {
                     .via_map = frame.map_depth > 0,
                     .representation_map_id = frame.outermost_map_id,
                     .first_item_id = frame.first_item_id orelse item.id,
+                    .mapped_style_id = frame.mapped_style_id,
                 };
             }
 
@@ -2429,6 +2741,11 @@ const RepresentationWalker = struct {
                 .incoming_map_id = rmap.id,
                 .outermost_map_id = frame.outermost_map_id orelse rmap.id,
                 .first_item_id = frame.first_item_id orelse item.id,
+                // An outer occurrence can override a style inside a shared map.
+                .mapped_style_id = frame.mapped_style_id orelse if (self.colors) |colors|
+                    (if (colors.colorForItem(self.file, item.id) != null) item.id else null)
+                else
+                    null,
             };
             self.frame_count += 1;
         }
@@ -2487,19 +2804,32 @@ pub fn resolveProductSolid(file: *const IfcFile, product: EntityInstance) ?Resol
     return resolveProductSolidMatching(file, product, "Body", true);
 }
 
+pub fn isFacetedBrep(item: EntityInstance) bool {
+    return item.isType("IFCFACETEDBREP") or item.isType("IFCFACETEDBREPWITHVOIDS");
+}
+
+pub fn isAdvancedBrep(item: EntityInstance) bool {
+    return item.isType("IFCADVANCEDBREP") or item.isType("IFCADVANCEDBREPWITHVOIDS");
+}
+
+pub fn isSweptDisk(item: EntityInstance) bool {
+    return item.isType("IFCSWEPTDISKSOLID") or item.isType("IFCSWEPTDISKSOLIDPOLYGONAL");
+}
+
 /// Mappable body item (includes IFCBOOLEANRESULT alongside IFCBOOLEANCLIPPINGRESULT).
 fn isGeometryItem(item: EntityInstance) bool {
     return item.isType("IFCEXTRUDEDAREASOLID") or
         item.isType("IFCREVOLVEDAREASOLID") or
-        item.isType("IFCFACETEDBREP") or
-        item.isType("IFCADVANCEDBREP") or
+        isFacetedBrep(item) or isAdvancedBrep(item) or
+        item.isType("IFCSWEPTDISKSOLIDPOLYGONAL") or
         item.isType("IFCSHELLBASEDSURFACEMODEL") or
         item.isType("IFCFACEBASEDSURFACEMODEL") or
         item.isType("IFCPOLYGONALFACESET") or
         isTriangulatedFaceSet(item.type_name) or
         item.isType("IFCTESSELLATEDFACESET") or
         item.isType("IFCBOOLEANCLIPPINGRESULT") or
-        item.isType("IFCSECTIONEDSOLIDHORIZONTAL") or
+        @import("sectioned_solid.zig").supports(item) or
+        @import("swept_surface.zig").supports(item) or
         swept_area_solid.supports(item) or
         solidTail(item, "IFCBOOLEANRESULT", "IFCSWEPTDISKSOLID");
 }
@@ -2537,7 +2867,17 @@ noinline fn additionalSolidNamed(item: EntityInstance) bool {
         @import("csg_primitives.zig").kind(item) != null;
 }
 
+fn isDerivedProfile(profile: EntityInstance) bool {
+    return profile.isType("IFCDERIVEDPROFILEDEF") or profile.isType("IFCMIRROREDPROFILEDEF");
+}
+
 fn derivedProfileOperator(file: *const IfcFile, derived: EntityInstance) ?Mat4 {
+    if (derived.isType("IFCMIRROREDPROFILEDEF")) {
+        if ((derived.valueAt(3) orelse return null) != .derived) return null;
+        var mirror = Mat4.identity();
+        mirror.m[0] = -1;
+        return mirror;
+    }
     const op = file.refAt(derived, 3) orelse return null;
     const nonuniform = sameType(op.type_name, "IFCCARTESIANTRANSFORMATIONOPERATOR2DNONUNIFORM");
     if (!nonuniform and !sameType(op.type_name, "IFCCARTESIANTRANSFORMATIONOPERATOR2D")) return null;
@@ -2650,7 +2990,7 @@ pub fn profileRings(file: *const IfcFile, arena: std.mem.Allocator, profile: Ent
     @branchHint(.cold);
     var issues: diagnostics.Issues = .{};
     const base = (profileSource(file, profile, null) orelse return error.MalformedGeometry).base;
-    if (!sameType(base.type_name, "IFCARBITRARYCLOSEDPROFILEDEF") and !sameType(base.type_name, "IFCARBITRARYPROFILEDEFWITHVOIDS")) {
+    if (@import("../analytic/profiles.zig").parameterized(base)) {
         if (base.refIdAt(2)) |id| {
             const pos = file.byId(id) orelse return error.MalformedGeometry;
             if (!sameType(pos.type_name, "IFCAXIS2PLACEMENT2D") or strictAxisPlacementTransform(file, id) == null) return error.MalformedGeometry;
@@ -2661,6 +3001,7 @@ pub fn profileRings(file: *const IfcFile, arena: std.mem.Allocator, profile: Ent
         if (err == error.GeometryTooLarge) if (quality) |q| if (q.plan) |plan| if (plan.exceeded()) return error.UnsupportedEntity;
         return err;
     };
+    if (issues.retains(.unsupported_item, .unsupported_profile)) return error.UnsupportedProfile;
     if (issues.has(.unsupported_item)) return error.UnsupportedEntity;
     const complete = loops orelse return error.MalformedGeometry;
     if (issues.bits != 0 or (complete.inner.len == 0 and profileHasVoids(file, profile))) return error.MalformedGeometry;
@@ -2676,6 +3017,7 @@ fn collectRepresentationItems(
     identifier: ?[]const u8,
     alloc: std.mem.Allocator,
     out: *std.ArrayListUnmanaged(BodyItem),
+    colors: ?*const ColorIndex,
 ) !void {
     for (reps) |rep_arg| {
         const rep = switch (rep_arg.value) {
@@ -2687,6 +3029,7 @@ fn collectRepresentationItems(
             if (!std.ascii.eqlIgnoreCase(got, wanted)) continue;
         }
         var walker = RepresentationWalker.init(file, rep);
+        walker.colors = colors;
         while (walker.next()) |walked| {
             if (isGeometryItem(walked.item)) try out.append(alloc, walked);
         }
@@ -2694,12 +3037,16 @@ fn collectRepresentationItems(
 }
 
 pub fn resolveProductBodyItems(file: *const IfcFile, alloc: std.mem.Allocator, product: EntityInstance) !?[]BodyItem {
+    return resolveStyledBodyItems(file, alloc, product, null);
+}
+
+pub fn resolveStyledBodyItems(file: *const IfcFile, alloc: std.mem.Allocator, product: EntityInstance, colors: ?*const ColorIndex) !?[]BodyItem {
     var out: std.ArrayListUnmanaged(BodyItem) = .empty;
     defer out.deinit(alloc);
     const pds = file.refAt(product, 6) orelse return null;
     const reps = pds.listAt(2) orelse return null;
-    try collectRepresentationItems(file, reps, "Body", alloc, &out);
-    if (out.items.len == 0) try collectRepresentationItems(file, reps, null, alloc, &out);
+    try collectRepresentationItems(file, reps, "Body", alloc, &out, colors);
+    if (out.items.len == 0) try collectRepresentationItems(file, reps, null, alloc, &out, colors);
 
     if (out.items.len == 0) return null;
     return try out.toOwnedSlice(alloc);
@@ -2707,7 +3054,7 @@ pub fn resolveProductBodyItems(file: *const IfcFile, alloc: std.mem.Allocator, p
 
 /// Observe every selected representation leaf before the supported-type filter.
 /// Fall back only after recording the Body's coverage, without visiting it twice.
-pub fn resolveProductItemsReported(file: *const IfcFile, alloc: std.mem.Allocator, product: EntityInstance, observer: *diagnostics.Product, analytical: bool) !?[]BodyItem {
+pub fn resolveProductItemsReported(file: *const IfcFile, alloc: std.mem.Allocator, product: EntityInstance, observer: *diagnostics.Product, analytical: bool, colors: ?*const ColorIndex) !?[]BodyItem {
     var out: std.ArrayListUnmanaged(BodyItem) = .empty;
     defer out.deinit(alloc);
     const representation_id = product.refIdAt(6) orelse {
@@ -2766,6 +3113,7 @@ pub fn resolveProductItemsReported(file: *const IfcFile, alloc: std.mem.Allocato
             if ((pass == 0) != matches) continue;
             var walker = RepresentationWalker.init(file, rep);
             walker.observer = observer;
+            walker.colors = colors;
             if (!rep.isType("IFCSHAPEREPRESENTATION")) {
                 walker.rejected(rep.id, .invalid_representation);
                 continue;
@@ -3453,6 +3801,8 @@ const FacetedVertexMaps = struct {
     const Representative = struct { id: u64, vertex: u32 };
     const sparse_token = @as(u32, 1) << 31;
 
+    edge_scratch: std.heap.ArenaAllocator.State = .init,
+    edge_work: @import("work.zig").Work = .{},
     by_point_id: faceted_vertex_maps.PointIdTable = .{},
     by_position: faceted_vertex_maps.PositionTable = .{},
     split_positions: std.AutoHashMapUnmanaged([6]u32, u32) = .empty,
@@ -3498,6 +3848,7 @@ const FacetedVertexMaps = struct {
     }
 
     fn deinit(self: *FacetedVertexMaps, alloc: std.mem.Allocator) void {
+        self.edge_scratch.promote(alloc).deinit();
         self.by_point_id.deinit(alloc);
         self.by_position.deinit(alloc);
         self.split_positions.deinit(alloc);
@@ -3831,6 +4182,27 @@ fn collectPolyLoopRefs(
     }
 }
 
+fn edgeLoopRefs(file: *const IfcFile, alloc: std.mem.Allocator, maps: *FacetedVertexMaps, loop_id: u64, issues: ?*diagnostics.Issues) Error!?[]const u64 {
+    const loop = file.byId(loop_id) orelse return null;
+    if (!loop.isType("IFCEDGELOOP")) {
+        diagnostics.noteDetail(issues, .dropped_topology, .unexpected_type, loop_id);
+        return null;
+    }
+    var scratch = maps.edge_scratch.promote(alloc);
+    defer {
+        _ = scratch.reset(.retain_capacity);
+        maps.edge_scratch = scratch.state;
+    }
+    return advanced_brep.linearLoopPoints(file, alloc, loop, scratch.allocator(), &maps.edge_work) catch |err| {
+        switch (err) {
+            error.OutOfMemory, error.GeometryTooLarge => return err,
+            error.UnsupportedEntity => diagnostics.noteDetail(issues, .unsupported_item, .unsupported_curve, loop_id),
+            error.MalformedGeometry => diagnostics.noteDetail(issues, .dropped_topology, .invalid_attribute, loop_id),
+        }
+        return null;
+    };
+}
+
 fn collectPolyLoop(
     file: *const IfcFile,
     alloc: std.mem.Allocator,
@@ -3846,8 +4218,10 @@ fn collectPolyLoop(
     defer diagnostics.leave(issues, diagnostic_context);
     if (file.cursorById(loop_id)) |cursor| {
         if (!std.ascii.eqlIgnoreCase(cursor.typeName(), "IFCPOLYLOOP")) {
-            diagnostics.noteDetail(issues, .dropped_topology, .unexpected_type, loop_id);
-            return;
+            const ids = try edgeLoopRefs(file, alloc, maps, loop_id, issues) orelse return;
+            defer alloc.free(ids);
+            var refs: SliceRefIterator = .{ .refs = ids };
+            return collectPolyLoopRefs(file, loop_id, alloc, accum, maps, verts, tris, &refs, forward, issues);
         }
         var refs = cursor.denseRefList() orelse {
             diagnostics.noteDetail(issues, .dropped_topology, .empty_bound, loop_id);
@@ -3867,8 +4241,10 @@ fn collectPolyLoop(
         return;
     };
     if (!std.ascii.eqlIgnoreCase(loop.type_name, "IFCPOLYLOOP")) {
-        diagnostics.noteDetail(issues, .dropped_topology, .unexpected_type, loop_id);
-        return;
+        const ids = try edgeLoopRefs(file, alloc, maps, loop_id, issues) orelse return;
+        defer alloc.free(ids);
+        var refs: SliceRefIterator = .{ .refs = ids };
+        return collectPolyLoopRefs(file, loop_id, alloc, accum, maps, verts, tris, &refs, forward, issues);
     }
     const args = loop.listAt(0) orelse {
         diagnostics.noteDetail(issues, .dropped_topology, .empty_bound, loop_id);
@@ -3957,8 +4333,10 @@ fn collectFaceRing(file: *const IfcFile, alloc: std.mem.Allocator, loop_id: u64,
     defer diagnostics.leave(issues, previous);
     if (file.cursorById(loop_id)) |cursor| {
         if (!std.ascii.eqlIgnoreCase(cursor.typeName(), "IFCPOLYLOOP")) {
-            diagnostics.noteDetail(issues, .dropped_topology, .unexpected_type, loop_id);
-            return;
+            const ids = try edgeLoopRefs(file, alloc, maps, loop_id, issues) orelse return;
+            defer alloc.free(ids);
+            var refs: SliceRefIterator = .{ .refs = ids };
+            return collectFaceRingRefs(file, alloc, accum, maps, verts, points, &refs, issues);
         }
         var refs = cursor.denseRefList() orelse {
             diagnostics.noteDetail(issues, .dropped_topology, .empty_bound, loop_id);
@@ -3976,8 +4354,10 @@ fn collectFaceRing(file: *const IfcFile, alloc: std.mem.Allocator, loop_id: u64,
         return;
     };
     if (!std.ascii.eqlIgnoreCase(loop.type_name, "IFCPOLYLOOP")) {
-        diagnostics.noteDetail(issues, .dropped_topology, .unexpected_type, loop_id);
-        return;
+        const ids = try edgeLoopRefs(file, alloc, maps, loop_id, issues) orelse return;
+        defer alloc.free(ids);
+        var refs: SliceRefIterator = .{ .refs = ids };
+        return collectFaceRingRefs(file, alloc, accum, maps, verts, points, &refs, issues);
     }
     const args = loop.listAt(0) orelse {
         diagnostics.noteDetail(issues, .dropped_topology, .empty_bound, loop_id);
@@ -3994,8 +4374,6 @@ fn facetedPositionKey(point: V3) [3]u32 {
         @bitCast(@as(f32, @floatCast(point[2]))),
     };
 }
-
-const faceted_ring_area_squared_min = 1e-20;
 
 inline fn facetedRingAreaVector(points: []const V3) V3 {
     if (points.len < 3) return .{ 0, 0, 0 };
@@ -4032,7 +4410,16 @@ fn f32Position(point: V3) V3 {
     return .{ @as(f32, @bitCast(key[0])), @as(f32, @bitCast(key[1])), @as(f32, @bitCast(key[2])) };
 }
 
-/// Check an unplaced, oriented face using the reader's f64 ring-area cutoff, projection,
+test "small faceted rings retain their holes in kilometre units" {
+    const face = try checkFacetedFace(std.testing.allocator, &.{
+        .{ 0, 0, 0 },       .{ 1e-5, 0, 0 },    .{ 1e-5, 1e-5, 0 }, .{ 0, 1e-5, 0 },
+        .{ 3e-6, 3e-6, 0 }, .{ 3e-6, 7e-6, 0 }, .{ 7e-6, 7e-6, 0 }, .{ 7e-6, 3e-6, 0 },
+    }, &.{ 4, 4 }, true);
+    try std.testing.expect(face.rings_survive);
+    try std.testing.expect(!face.rounded_collapse);
+}
+
+/// Check an unplaced, oriented face using the reader's f64 ring-area check, projection,
 /// bridge, and triangulation. A per-bound fallback cannot preserve a hole. The optional
 /// display check rounds the same mapped points separately and never affects acceptance.
 pub fn checkFacetedFace(alloc: std.mem.Allocator, points: []const V3, lengths: []const u32, check_display: bool) error{ OutOfMemory, InvalidArgument }!FacetedFaceCheck {
@@ -4064,15 +4451,15 @@ pub fn checkFacetedFace(alloc: std.mem.Allocator, points: []const V3, lengths: [
         if (len > mapped.len - offset) return result;
         const ring = mapped[offset..][0..len];
         const area_squared = if (multiple_bounds) facetedRingAreaSquared(ring) else 0;
-        const below_cutoff = multiple_bounds and area_squared <= faceted_ring_area_squared_min;
+        const degenerate = multiple_bounds and (area_squared == 0 or !std.math.isFinite(area_squared));
         // Keep checking the later rings for display collapse even if this face
         // cannot reach f64 triangulation.
-        if (len < 3 or below_cutoff) f64_rejected = true;
+        if (len < 3 or degenerate) f64_rejected = true;
         if (check_display and !result.rounded_collapse) {
             const rounded_ring = rounded[offset..][0..len];
             const rounded_area = facetedRingAreaSquared(rounded_ring);
             if ((!std.math.isFinite(rounded_area) or
-                (multiple_bounds and !below_cutoff and rounded_area <= faceted_ring_area_squared_min) or
+                (multiple_bounds and !degenerate and rounded_area == 0) or
                 !exact_faceted_area.hasRoundedArea(rounded_ring)) and exact_faceted_area.hasArea(ring))
             {
                 result.rounded_collapse = true;
@@ -4161,7 +4548,7 @@ fn collectFaceRings(file: *const IfcFile, alloc: std.mem.Allocator, ids: []const
         const points = scratch.points.items[start..];
         if (!bound.forward) std.mem.reverse(V3, points);
         const magnitude = facetedRingAreaSquared(points);
-        if (points.len < 3 or magnitude <= faceted_ring_area_squared_min) {
+        if (points.len < 3 or magnitude == 0 or !std.math.isFinite(magnitude)) {
             diagnostics.noteDetail(issues, .dropped_topology, if (points.len < 3) .too_few_points else if (magnitude == 0) .degenerate_ring else .precision_loss, bound.loop_id);
             continue;
         }
@@ -4776,9 +5163,20 @@ fn collectPolygonalFaceSet(
 }
 
 fn collectFacetedShells(file: *const IfcFile, alloc: std.mem.Allocator, item: EntityInstance, accum: Mat4, maps: *FacetedVertexMaps, verts: *std.ArrayListUnmanaged(V3), tris: *std.ArrayListUnmanaged([3]u32), issues: ?*diagnostics.Issues) Error!void {
-    if (item.isType("IFCFACETEDBREP")) {
+    if (isFacetedBrep(item)) {
         const shell = file.refAt(item, 0) orelse return;
-        return collectShell(file, alloc, shell, accum, maps, verts, tris, issues);
+        try collectShell(file, alloc, shell, accum, maps, verts, tris, issues);
+        if (item.isType("IFCFACETEDBREPWITHVOIDS")) {
+            const voids = item.listAt(1) orelse return error.MalformedGeometry;
+            if (voids.len == 0 or !shell.isType("IFCCLOSEDSHELL")) return error.MalformedGeometry;
+            for (voids) |entry| {
+                const inner = file.byId(entry.value.asRef() orelse return error.MalformedGeometry) orelse return error.MalformedGeometry;
+                if (!inner.isType("IFCCLOSEDSHELL")) return error.MalformedGeometry;
+                // The faces of a void already point into the cavity.
+                try collectShell(file, alloc, inner, accum, maps, verts, tris, issues);
+            }
+        }
+        return;
     }
     const face_based = item.isType("IFCFACEBASEDSURFACEMODEL");
     const shells = item.listAt(0) orelse return;
@@ -4809,16 +5207,16 @@ fn collectFacetedShells(file: *const IfcFile, alloc: std.mem.Allocator, item: En
 
 /// Faceted body item -> taxonomy.Faceted.
 pub fn collectFacetedReported(file: *const IfcFile, alloc: std.mem.Allocator, item: EntityInstance, accum: Mat4, issues: ?*diagnostics.Issues) Error!?tax.Faceted {
-    return collectFacetedWithReplay(file, alloc, item, accum, issues, false);
+    return collectFacetedWithReplay(file, alloc, item, accum, issues, false, null);
 }
 
-fn collectFacetedWithReplay(file: *const IfcFile, alloc: std.mem.Allocator, item: EntityInstance, accum: Mat4, issues: ?*diagnostics.Issues, comptime full_replay: bool) Error!?tax.Faceted {
+pub fn collectFacetedWithReplay(file: *const IfcFile, alloc: std.mem.Allocator, item: EntityInstance, accum: Mat4, issues: ?*diagnostics.Issues, comptime full_replay: bool, cancellation: ?*const @import("work.zig").Cancellation) Error!?tax.Faceted {
     var verts: std.ArrayListUnmanaged(tax.Point3) = .empty;
     defer verts.deinit(alloc);
     var tris: std.ArrayListUnmanaged([3]u32) = .empty;
     defer tris.deinit(alloc);
 
-    const shell_based = item.isType("IFCFACETEDBREP") or
+    const shell_based = isFacetedBrep(item) or
         item.isType("IFCSHELLBASEDSURFACEMODEL") or
         item.isType("IFCFACEBASEDSURFACEMODEL");
     const source_indexed = shell_based or isTriangulatedFaceSet(item.type_name);
@@ -4827,6 +5225,7 @@ fn collectFacetedWithReplay(file: *const IfcFile, alloc: std.mem.Allocator, item
         var replay: FacetedReplay = .{};
         defer replay.deinit(alloc);
         var vertex_maps: FacetedVertexMaps = .{ .replay = if (full_replay) null else &replay };
+        vertex_maps.edge_work.cancellation = cancellation;
         defer vertex_maps.deinit(alloc);
         var bounds: FacetedBounds = .{};
         // Reuse the topology traversal without allocating a point list or emitting
@@ -4990,6 +5389,98 @@ pub fn resolveLocalPlacement(file: *const IfcFile, lp: EntityInstance) Placement
 }
 
 const parser = @import("../parser/parser.zig");
+
+test "placement cache composes exact translations and never reorders rounded sums" {
+    const src = step_fixture.document("IFC4", &.{
+        "#1=IFCCARTESIANPOINT((0.125,0.,0.));",
+        "#2=IFCAXIS2PLACEMENT3D(#1,$,$);",
+        "#3=IFCLOCALPLACEMENT($,#2);",
+        "#4=IFCLOCALPLACEMENT(#3,#2);",
+        "#5=IFCLOCALPLACEMENT(#4,#2);",
+        "#6=IFCBEAM('a',$,$,$,$,#4,$,$,$);",
+        "#7=IFCBEAM('b',$,$,$,$,#5,$,$,$);",
+        "#8=IFCCARTESIANPOINT((0.1,0.,0.));",
+        "#9=IFCAXIS2PLACEMENT3D(#8,$,$);",
+        "#10=IFCLOCALPLACEMENT(#5,#9);",
+        "#11=IFCBEAM('c',$,$,$,$,#10,$,$,$);",
+        "#12=IFCLOCALPLACEMENT(#5,#2);",
+        "#13=IFCLOCALPLACEMENT(#12,#2);",
+        "#14=IFCLOCALPLACEMENT(#13,#2);",
+        "#15=IFCLOCALPLACEMENT(#14,#2);",
+        "#16=IFCLOCALPLACEMENT(#15,#2);",
+        "#17=IFCLOCALPLACEMENT(#16,#2);",
+        "#18=IFCLOCALPLACEMENT(#17,#2);",
+        "#19=IFCLOCALPLACEMENT(#18,#2);",
+        "#20=IFCBEAM('deep',$,$,$,$,#19,$,$,$);",
+        "#21=IFCLOCALPLACEMENT(#19,#2);",
+        "#22=IFCBEAM('hit',$,$,$,$,#21,$,$,$);",
+        "#23=IFCLOCALPLACEMENT(#19,#9);",
+        "#24=IFCBEAM('rounded',$,$,$,$,#23,$,$,$);",
+    });
+    var file = try parser.parseBytes(std.testing.allocator, src, "local.ifc");
+    defer file.deinit();
+    var cache: LinearPlacementCache = .{};
+    var issues: diagnostics.Issues = .{};
+    for ([_]u64{ 6, 7, 11, 20, 22, 24 }) |id| {
+        const beam = file.byId(id).?;
+        const expected = productPlacementCached(&file, beam, &issues, null).?;
+        const cached = productPlacementCached(&file, beam, &issues, &cache).?;
+        try std.testing.expectEqual(expected.m, cached.m);
+        if (id == 11) for (cache.chains) |entry| try std.testing.expect(entry == null);
+        if (id == 20) try std.testing.expectEqual(@as(f64, 1.375), cache.chain(19).?.translation.offset[0]);
+    }
+    try std.testing.expectEqual(@as(f64, 1.5), cache.chain(21).?.translation.offset[0]);
+    try std.testing.expectEqual(0, issues.bits);
+}
+
+test "placement cache preserves decimal and rotating repeated chains and rejects a different axis" {
+    inline for (.{ "$,$", "#33,#30" }) |axes| {
+        const src = step_fixture.document("IFC4", &.{
+            "#1=IFCCARTESIANPOINT((0.1,0.,0.));",
+            "#40=IFCAXIS2PLACEMENT3D(#1," ++ axes ++ ");",
+            "#41=IFCAXIS2PLACEMENT3D(#1," ++ axes ++ ");",
+            "#42=IFCAXIS2PLACEMENT3D(#1," ++ axes ++ ");",
+            "#43=IFCAXIS2PLACEMENT3D(#1," ++ axes ++ ");",
+            "#44=IFCAXIS2PLACEMENT3D(#1," ++ axes ++ ");",
+            "#45=IFCAXIS2PLACEMENT3D(#1," ++ axes ++ ");",
+            "#46=IFCAXIS2PLACEMENT3D(#1," ++ axes ++ ");",
+            "#47=IFCAXIS2PLACEMENT3D(#1," ++ axes ++ ");",
+            "#48=IFCAXIS2PLACEMENT3D(#1," ++ axes ++ ");",
+            "#49=IFCAXIS2PLACEMENT3D(#1," ++ axes ++ ");",
+            "#3=IFCLOCALPLACEMENT($,#40);",
+            "#4=IFCLOCALPLACEMENT(#3,#41);",
+            "#5=IFCLOCALPLACEMENT(#4,#42);",
+            "#6=IFCLOCALPLACEMENT(#5,#43);",
+            "#7=IFCLOCALPLACEMENT(#6,#44);",
+            "#8=IFCLOCALPLACEMENT(#7,#45);",
+            "#9=IFCLOCALPLACEMENT(#8,#46);",
+            "#10=IFCLOCALPLACEMENT(#9,#47);",
+            "#11=IFCLOCALPLACEMENT(#10,#48);",
+            "#12=IFCLOCALPLACEMENT(#11,#49);",
+            "#13=IFCLOCALPLACEMENT(#12,#31);",
+            "#20=IFCBEAM('root',$,$,$,$,#11,$,$,$);",
+            "#21=IFCBEAM('repeat',$,$,$,$,#12,$,$,$);",
+            "#22=IFCBEAM('mixed',$,$,$,$,#13,$,$,$);",
+            "#30=IFCDIRECTION((1.,2.,0.));",
+            "#31=IFCAXIS2PLACEMENT3D(#32,$,$);",
+            "#32=IFCCARTESIANPOINT((3.,0.,0.));",
+            "#33=IFCDIRECTION((0.,0.,1.));",
+        });
+        var file = try parser.parseBytes(std.testing.allocator, src, "repeated.ifc");
+        defer file.deinit();
+        var cache: LinearPlacementCache = .{};
+        var issues: diagnostics.Issues = .{};
+        for (20..23) |id| {
+            const beam = file.byId(id).?;
+            const expected = productPlacementCached(&file, beam, &issues, null).?;
+            const cached = productPlacementCached(&file, beam, &issues, &cache).?;
+            try std.testing.expectEqual(expected.m, cached.m);
+            if (id != 22) try std.testing.expect(cache.chain(id - 9).? == .repeated);
+        }
+        try std.testing.expect(cache.chain(13) == null);
+        try std.testing.expectEqual(0, issues.bits);
+    }
+}
 
 test "linear placement composes offsets, direction overrides and local parents without caching cycles" {
     const src = step_fixture.document("IFC4X3_ADD2", &.{
@@ -5242,6 +5733,17 @@ test "representation walker: direct and nested mapped solids and facets compose 
     ;
     var file = try parser.parseBytes(a, src, "mapped-traversal.ifc");
     defer file.deinit();
+
+    var colors: ColorIndex = .{};
+    defer colors.deinit(a);
+    for ([_]u64{ 11, 21, 24 }) |id| try colors.by_item.put(a, id, .{ .r = 1, .g = 0, .b = 0 });
+    for ([_]?u64{ 24, 21, null }) |expected| {
+        const styled = (try resolveStyledBodyItems(&file, a, file.byId(27).?, &colors)).?;
+        defer a.free(styled);
+        try std.testing.expectEqual(expected, styled[0].mapped_style_id);
+        try std.testing.expectEqual(@as(u64, 11), styled[0].item.id);
+        if (expected) |id| _ = colors.by_item.remove(id);
+    }
 
     const direct_solid = resolveProductSolid(&file, file.byId(17).?).?;
     try std.testing.expectEqual(@as(u32, 11), direct_solid.solid.id);

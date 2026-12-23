@@ -200,6 +200,21 @@ fn pull(allocator: std.mem.Allocator, file: *IfcFile, options: batches.Options, 
     return outcome;
 }
 
+test "a shared geometry spanning many validation chunks matches serial output" {
+    var parts: [97]Part = @splat(.light);
+    // A second geometry and a failed product exercise cache changes and
+    // ordered diagnostic replay across an uneven last chunk.
+    parts[14] = .small;
+    parts[67] = .broken;
+    var file = try sharedModel(&parts, false);
+    defer file.deinit();
+    const request = Request{ .instancing = true, .mode = .best_effort };
+    const serial = try snapshot(gpa, &file, 1, request);
+    try testing.expectEqual(96, serial.products.emitted);
+    for ([_]u32{ 2, 4, 8 }) |workers|
+        try testing.expectEqual(serial, try snapshot(gpa, &file, workers, request));
+}
+
 test "snapshots do not depend on the threads while the mesh cache cuts off" {
     var file = try mappedModel(48);
     defer file.deinit();

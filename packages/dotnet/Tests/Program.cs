@@ -25,12 +25,25 @@ Check(Marshal.SizeOf<EditPathOutcomeView>() == 144 && Marshal.SizeOf<EditPathIde
 Check(Marshal.SizeOf<EditResultView>() == 232 && Marshal.OffsetOf<EditResultView>(nameof(EditResultView.Bytes)).ToInt32() == 208, "edit result layout");
 Check(Marshal.SizeOf<EditReadRow>() == 56 && Marshal.SizeOf<EditCursor>() == 48 && Marshal.SizeOf<EditReadView>() == 104, "edit read layouts");
 Check(Marshal.SizeOf<EditErrorView>() == 304 && Marshal.OffsetOf<EditErrorView>(nameof(EditErrorView.TableRow)).ToInt32() == 296, "edit error layout");
+Check(Marshal.SizeOf<EditProductColumns>() == 216 && Marshal.SizeOf<EditProductColumnsV2>() == 232 &&
+    Marshal.OffsetOf<EditProductColumnsV2>(nameof(EditProductColumnsV2.Attributes)).ToInt32() == 216, "product column layouts");
 Check(Marshal.SizeOf<EditBrepColumns>() == 544 && Marshal.OffsetOf<EditBrepColumns>(nameof(EditBrepColumns.ItemKinds)).ToInt32() == 32, "Brep column layout");
 Check(Marshal.SizeOf<NativeClashOptions>() == 88 && Marshal.OffsetOf<NativeClashOptions>(nameof(NativeClashOptions.MaxFindings)).ToInt32() == 48 &&
     Marshal.OffsetOf<NativeClashOptions>(nameof(NativeClashOptions.SetA)).ToInt32() == 56, "clash option layout");
 Check(Marshal.SizeOf<EditByogRequest>() == 320 && Marshal.OffsetOf<EditByogRequest>(nameof(EditByogRequest.Wire)).ToInt32() == 304, "BYOG request layout");
 Check(Marshal.SizeOf<EditListOptions>() == 48 && Marshal.SizeOf<EditListView>() == 128 &&
     Marshal.OffsetOf<EditListView>(nameof(EditListView.Report)).ToInt32() == 112, "edit list layouts");
+
+// A non-intersecting opening leaves the host uncut even with diagnostics disabled.
+using (var uncut = IfcModel.Open(Encoding.UTF8.GetBytes(File.ReadAllText(path).Replace("1.5,0.,0.5", "10.,0.,0.5"))))
+{
+    using var geometry = uncut.PrepareGeometry();
+    var counts = new GeometryProductCounts(1, 1, 0) { OpeningFallbacks = 1 };
+    Check(geometry.Report == null && geometry.Products == counts && geometry.CopySnapshot().Products == counts,
+        "opening fallbacks in prepared geometry");
+    using var batches = uncut.PrepareGeometryBatches();
+    Check(batches.Single().Products == counts && batches.GetProductCounts() == counts, "opening fallbacks in batches");
+}
 
 using (var model = IfcModel.Open(path))
 {
@@ -39,8 +52,38 @@ using (var model = IfcModel.Open(path))
     Check(walls.Count == 1 && walls[0].ExpressId == 20 && walls[0].GetAttribute(2).Text == "Wall", "wall attributes");
     Check(model.ProjectMetadata([20, 50]).GetTypeName(1) == "IFCOPENINGELEMENT", "metadata projection");
     using var geometry = model.PrepareGeometry();
+    using var shaded = model.PrepareGeometry(new() { SubtractOpenings = false, CreaseNormals = true });
+    Check(shaded.CopySnapshot().GeometryVertexCounts.Single() == 24, "box with sharp corners");
     var snapshot = geometry.CopySnapshot();
     Check(snapshot.EntityExpressIds.SequenceEqual(new ulong[] { 20 }) && snapshot.IndexChunks.Sum(chunk => chunk.Length) > 0, "geometry");
+}
+
+// A full revolution of a 200 mm square section around an axis 5 m away.
+// Four sides contribute 24 indices per chord, independent of the length unit.
+{
+    int? expected = null;
+    foreach (var (prefix, scale) in new[] { (".MILLI.", 1000), (".CENTI.", 100), ("$", 1) })
+    {
+        var ring = FormattableString.Invariant($"""
+            ISO-10303-21;HEADER;FILE_DESCRIPTION((''),'2;1');FILE_NAME('','2026-01-01T00:00:00',(''),(''),'','','');FILE_SCHEMA(('IFC4'));ENDSEC;DATA;
+            #1=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,(#2),#3);
+            #2=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,{scale * 1e-5:F9},#4,$);
+            #3=IFCUNITASSIGNMENT((#5));#4=IFCAXIS2PLACEMENT3D(#6,$,$);#5=IFCSIUNIT(*,.LENGTHUNIT.,{prefix},.METRE.);
+            #6=IFCCARTESIANPOINT((0.,0.,0.));#7=IFCLOCALPLACEMENT($,#4);#8=IFCDIRECTION((0.,1.,0.));
+            #9=IFCCARTESIANPOINT((0.,0.));#10=IFCAXIS2PLACEMENT2D(#9,$);
+            #11=IFCRECTANGLEPROFILEDEF(.AREA.,$,#10,{scale * 0.2:F1},{scale * 0.2:F1});
+            #12=IFCCARTESIANPOINT(({scale * 5:F1},0.,0.));#16=IFCAXIS1PLACEMENT(#12,#8);
+            #17=IFCREVOLVEDAREASOLID(#11,$,#16,6.283185307179586);#13=IFCSHAPEREPRESENTATION(#2,'Body','SweptSolid',(#17));
+            #14=IFCPRODUCTDEFINITIONSHAPE($,$,(#13));#15=IFCMEMBER('0000000000000000000002',$,'m',$,$,#7,#14,$,$);
+            ENDSEC;END-ISO-10303-21;
+            """);
+        using var model = IfcModel.Open(Encoding.UTF8.GetBytes(ring));
+        using var geometry = model.PrepareGeometry();
+        int chords = geometry.CopySnapshot().IndexChunks.Sum(chunk => chunk.Length) / 24;
+        expected ??= chords;
+        Check(chords == expected && chords > 0 && 5.1 * (1 - Math.Cos(Math.PI / chords)) <= 0.0005,
+            $"adaptive revolution sampling for {prefix}: {chords} chords");
+    }
 }
 
 // Threads change neither the arrays, the batches nor the reports, and missing products are counted.
@@ -541,6 +584,9 @@ using (var live = IfcEditModel.Create(IfcEditSchema.Ifc4,
         $"overlapping boxes clash with coordinates: {hard.RawJson}");
     Check(live.DetectClashes([c]).Clashes.Count == 0, "a separated element has no clash");
     Check(live.DetectClashes([a], [b]).Clashes.Count == 1 && live.DetectClashes([a], [c]).Clashes.Count == 0, "set A x set B filtering");
+    Check(live.DetectClashes([a, b], [b, c]).Clashes.Count == 1, "overlapping clash selections");
+    Check(live.DetectClashes([a], [b], new() { Geometry = new() { ExpressIds = [a] } }).Clashes.Count == 0,
+        "explicit geometry selection overrides automatic clash union");
     var near = live.DetectClashes([b], [c], new IfcClashOptions { Clearance = 4 });
     Check(near.Clashes.Count == 1 && near.Clashes[0].Kind == IfcClashKind.Clearance && Math.Abs(near.Clashes[0].Distance - 3.5) < 1e-3,
         $"clearance clash: {near.RawJson}");
@@ -593,16 +639,127 @@ using (var idsBase = IfcEditBase.Open(idsModelPath))
 using (var idsEdited = idsBase.Apply(IfcEditList.Empty))
     Check(idsBase.EvaluateIds(idsXml).Passed && idsEdited.EvaluateIds(idsXml).Passed, "IDS on a base and an edited model");
 
+using (var bim = IfcEditModel.Create(IfcEditSchema.Ifc4,
+    new IfcBootstrapOptions("BIM") { Spatial = new("Site", "Building", "Ground") }, out var ids))
+{
+    var wall = bim.CreateStraightWall(ids.Storey, (0, 0), (5, 0), 0.3, 4, "A").Id("wall_id");
+    var door = bim.PlaceHostedDoor(wall, 1, 0.9, 2.1, "D");
+    Check(door.Id("wall_id") == wall && door.Id("door_id") == door.Id("window_id") &&
+        bim.Find(door.Id("door_id"))?.TypeName == "IFCDOOR", "hosted door result");
+    var roof = bim.CreateGableRoof(ids.Storey, (0, 2), (5, 2), 5, 2.5, 0.2, 0.6, "R");
+    Check(roof.Id("roof_id") == roof.Id("wall_id") &&
+        roof.Id("slab1_id") != roof.Id("slab2_id") && bim.Find(roof.Id("slab1_id"))?.TypeName == "IFCSLAB" &&
+        bim.Find(roof.Id("slab2_id"))?.TypeName == "IFCSLAB", "gable roof result");
+    Check(bim.ClipWallToRoof(wall, roof.Id("roof_id")).Id() == wall, "clip wall to roof");
+    var omissions = bim.Validate().GetProperty("omissions").EnumerateArray().Select(o => o.GetProperty("rule").GetString()).ToArray();
+    Check(omissions.Contains("where") && !omissions.Contains("inverse"), "live validation discloses unchecked rules");
+    Check(!bim.Validate(workBudget: 1).TryGetProperty("budget_version", out _), "explicit budget retains v1 accounting");
+}
+
+CheckMixedTransactions();
+void CheckMixedTransactions()
+{
+    // Plain values, named creation and mixed transaction builders share a single revision.
+    using (var live = IfcEditModel.Create(IfcEditSchema.Ifc4,
+        new IfcBootstrapOptions("Mixed") { Spatial = new("Site", "Building", "Ground") }, out var seed))
+    {
+        var before = live.GetRevision();
+        ulong direction, material, wall;
+        using (var tx = live.BeginTransaction())
+        {
+            direction = tx.CreateTyped("IfcDirection", [new[] { 0.0, 0.0, 1.0 }]);
+            material = tx.CreateTyped("IfcMaterial", ["Oak", null, null]);
+            tx.CreateNamed("IfcSIUnit", new Dictionary<string, IfcEditValue?>
+            {
+                ["Name"] = IfcEditValue.Enumeration("METRE"),
+                ["UnitType"] = IfcEditValue.Enumeration("LENGTHUNIT"),
+            });
+            var swept = tx.AddSweptSolids(new()
+            {
+                ProfileKinds = [IfcProfileKind.Rectangle], ProfileParameters = [1, 2, 0, 0],
+                SweepKinds = [IfcSweepKind.Extrusion], Placements = new([0, 0, 0]),
+                Directions = [0, 0, 1], DepthsOrAngles = [3],
+            });
+            var products = tx.AddProducts(new()
+            {
+                GlobalIds = ["3_JAbC0123456789abcde$"],
+                Kinds = [IfcProductKind.Wall], BodyContext = seed.BodyContext, Containers = [seed.Storey],
+                Placements = new([0, 0, 0]), Items = [swept.RowIds.Single()], ItemOffsets = [0, 1],
+            });
+            wall = products.RowIds.Single();
+            tx.Publish();
+            Check(live.Find(wall)!.Value.GlobalId == "3_JAbC0123456789abcde$" &&
+                products.PlacementIds.Single() == live.Find(wall)!.Value.GetAttribute("ObjectPlacement").ReferenceId, "stable product IDs");
+        }
+        Check(live.GetRevision() == before + 1 && live.Find(material)!.Value.GetAttribute("Name").Text == "Oak" &&
+              live.Find(direction)!.Value.GetAttribute("DirectionRatios").ChildCount == 3 &&
+              live.Find(wall)!.Value.GetAttribute("objectplacement").ReferenceId > 0, "mixed staged builders");
+        Throws<ArgumentException>(() => live.Find(wall)!.Value.GetAttribute("WrongName"));
+        live.Undo();
+        Check(live.Find(wall) == null && live.Find(material) == null, "mixed builder undo");
+    }
+}
+
+CheckProductColumns();
+void CheckProductColumns()
+{
+    // Extended product columns preserve IFC types, optional attributes and representation maps.
+    using (var live = IfcEditModel.Create(IfcEditSchema.Ifc4,
+        new IfcBootstrapOptions("Columns") { Spatial = new("Site", "Building", "Ground") }, out var seed))
+    {
+        var solid = live.AddSweptSolids(new()
+        {
+            ProfileKinds = [IfcProfileKind.Rectangle], ProfileParameters = [1, 2, 0, 0],
+            SweepKinds = [IfcSweepKind.Extrusion], Placements = new([0, 0, 0]),
+            Directions = [0, 0, 1], DepthsOrAngles = [3],
+        }).CreatedIds!.RowIds.Single();
+        var map = live.AddMappedItems(new()
+        {
+            BodyContext = seed.BodyContext, Items = [solid], Transforms = new([0, 0, 0]),
+        }).CreatedIds!;
+        var instance = live.AddMappedItems(new()
+        {
+            BodyContext = seed.BodyContext, RepresentationMap = map.MapId, Transforms = new([0, 0, 0]),
+        }).CreatedIds!;
+        Check(instance.MapId == map.MapId, "reused representation map");
+        var before = live.GetRevision();
+        using (var tx = live.BeginTransaction())
+        {
+            var staged = tx.CreateTyped("IfcMaterial", ["Steel", null, null]);
+            Throws<ArgumentException>(() => tx.AddProducts(new() { TypeNames = ["IfcPile"], Tags = ["A", "B"] }));
+            Check(live.GetRevision() == before && live.Find(staged) == null, "invalid columns roll back staged edits");
+        }
+        var products = live.AddProducts(new()
+        {
+            TypeNames = ["IfcPile", "IfcDoor"], Tags = ["M1", "D1"], ObjectTypes = ["Bearing pile", null],
+            PredefinedTypes = ["BORED", "DOOR"], OverallHeights = [null, 2.1], OverallWidths = [null, 0.9],
+            BodyContext = seed.BodyContext, Containers = [seed.Storey, seed.Storey],
+            Placements = new([0, 0, 0, 2, 0, 0]), Items = [map.RowIds.Single(), instance.RowIds.Single()],
+            ItemOffsets = [0, 1, 2],
+        }).CreatedIds!;
+        var pile = live.Find(products.RowIds[0])!.Value;
+        var door = live.Find(products.RowIds[1])!.Value;
+        Check(pile.TypeName == "IFCPILE" && pile.GetAttribute("Tag").Text == "M1" &&
+            pile.GetAttribute("ObjectType").Text == "Bearing pile" && pile.GetAttribute("PredefinedType").Text == "BORED",
+            "generic product class and attributes");
+        Check(door.TypeName == "IFCDOOR" && door.GetAttribute("OverallHeight").Real == 2.1 &&
+            door.GetAttribute("OverallWidth").Real == 0.9, "bulk door dimensions");
+    }
+}
+
 // BIM authoring: wall, hosted window and slab on a new IFC4 model, then live geometry, clash and BYOG.
 using (var bim = IfcEditModel.Create(IfcEditSchema.Ifc4,
     new IfcBootstrapOptions("BIM") { Spatial = new("Site", "Building", "Ground") }, out var bimIds))
 {
-    var created = bim.CreateStraightWall(bimIds.Storey, (0, 0), (5, 0), 0.2, 3, "Wall");
+    var created = bim.CreateStraightWall(bimIds.Storey, (0, 0), (5, 0), 0.2, 3, "Wall", bodyRgba: [1, 0, 0, 1]);
     var wall = created.Id("wall_id");
     Check(created.Mutation!.Revision == bim.GetRevision() && created.Mutation.Change.GeometryChanged, "BIM command is one revision");
-    var hosted = bim.PlaceHostedWindow(wall, 1, 0.9, 1.2, 1.2, "W1");
+    var hosted = bim.PlaceHostedWindow(wall, 1, 0.9, 1.2, 1.2, "W1", frameRgba: [0, 0, 1, 1], glassRgba: [0.3, 0.6, 1, 0.5]);
     var window = hosted.Id("window_id");
-    var slab = bim.CreateSlab(bimIds.Storey, [(0, 0), (5, 0), (5, 4), (0, 4)], 0.2, "Floor", baseZ: -0.2).Id();
+    var slab = bim.CreateSlab(bimIds.Storey, [(0, 0), (5, 0), (5, 4), (0, 4)], 0.2, "Floor", baseZ: -0.2,
+        bodyRgba: [0, 1, 0, 1], predefinedType: IfcSlabType.Landing).Id();
+    Check(bim.Find(slab)!.Value.GetAttribute("PredefinedType").Text == "LANDING", "slab type");
+    Throws<ArgumentException>(() => bim.CreateStraightWall(bimIds.Storey, (0, 0), (5, 0), 0.2, 3, "Bad", bodyRgba: [0, 2, 0, 1]));
     var recognized = bim.RecognizeWall(wall);
     Check(Math.Abs(recognized.GetProperty("length").GetDouble() - 5) < 1e-9 &&
         recognized.GetProperty("opening_ids").EnumerateArray().Single().GetUInt64() == hosted.Id("opening_id"), $"recognized wall: {recognized}");
@@ -637,7 +794,16 @@ using (var bim = IfcEditModel.Create(IfcEditSchema.Ifc4,
     bim.ReplaceProductGeometry(proxy, new IfcGeometryAsset(cubePositions, cubeTriangles));
     using (var geometry = bim.PrepareGeometry())
         Check(Triangles(geometry.CopySnapshot(), proxy) == 12, "BYOG replacement renders");
-    var report = bim.DetectClashes();
+    try
+    {
+        bim.DetectClashes(options: new() { WorkBudget = 1 });
+        throw new Exception("Work budget should have failed.");
+    }
+    catch (IfcException failure)
+    {
+        Check(failure.Message.Contains("WorkBudget") && failure.Message.Contains("work_budget=1"), "clash budget diagnostic");
+    }
+    var report = bim.DetectClashes(options: new() { Geometry = new() { Workers = 1 } });
     Check(report.Clashes.All(x => x.Kind == IfcClashKind.Hard), $"authored model clash report: {report.RawJson}");
 }
 

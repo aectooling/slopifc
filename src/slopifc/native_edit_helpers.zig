@@ -338,7 +338,7 @@ pub fn requireTarget(model: *Owner, id: u64, expected_type: []const u8, context:
 
 fn checkProducts(model: *Owner, products: []const u64, context: *Context) !void {
     for (products, 0..) |id, index| {
-        requireTarget(model, id, "IFCPRODUCT", context) catch |err| {
+        requireTarget(model, id, "IFCOBJECTDEFINITION", context) catch |err| {
             if (context.product_index == null) context.product_index = index;
             return err;
         };
@@ -533,6 +533,10 @@ fn decodeEdit(edit_in: PropertyEdit) !Decoded {
 fn validateEdit(model: *Owner, request: requests.ValueRequest, scratch: std.mem.Allocator, context: *Context) !void {
     try checkProducts(model, request.products, context);
     if (request.set == 0) return error.InvalidEntityId;
+    if (named.typeOf(model, request.set) == model.schema.entityIndex("IFCELEMENTQUANTITY")) {
+        try requireTarget(model, request.property, "IFCPHYSICALSIMPLEQUANTITY", context);
+        return;
+    }
     try requireTarget(model, request.set, "IFCPROPERTYSET", context);
     if (request.create_name == null) {
         if (request.property == 0) return error.InvalidEntityId;
@@ -708,6 +712,7 @@ pub const SingleValue = extern struct {
     value: Bytes,
 };
 
+const flag_quantity_set: u32 = 1 << 7;
 pub const AddPropertySet = extern struct {
     abi_version: u32 = 1,
     descriptor_size: u32 = @sizeOf(AddPropertySet),
@@ -761,7 +766,7 @@ fn addSet(model: *Owner, request: AddPropertySet, props: []const properties.Prop
     defer batch.deinit();
     var failure: requests.Failure = .{};
     const history = try ownerHistory(request.owner_history);
-    const set = requests.addSet(&batch, products, name, props, history, &failure) catch |err| {
+    const set = requests.addSet(&batch, if (request.flags & flag_quantity_set != 0) .quantity else .property, products, name, props, history, &failure) catch |err| {
         propertyContext(model, err, failure, context);
         if (failure.request_index) |index| {
             // Native #0 denotes a property that was never published.
@@ -804,7 +809,7 @@ pub export fn slopifc_native_edit_add_property_set(owner: ?*Owner, request: ?*co
 pub fn addPropertySetLocked(model: *Owner, request: *const AddPropertySet, settings: Settings, scratch: std.mem.Allocator, context: *Context) !*Result {
     const r = request.*;
     if (r.abi_version != 1 or r.descriptor_size < @sizeOf(AddPropertySet) or r.reserved != 0 or r.reserved_flags != 0 or
-        r.flags & ~(flag_expected | flag_random_bytes) != 0) return error.InvalidArgument;
+        r.flags & ~(flag_expected | flag_random_bytes | flag_quantity_set) != 0) return error.InvalidArgument;
     const inputs = try abi.readSlice(SingleValue, r.properties, r.property_count);
     const props = try scratch.alloc(properties.Property, inputs.len);
     const decoded = try scratch.alloc(values.Decoded, inputs.len);

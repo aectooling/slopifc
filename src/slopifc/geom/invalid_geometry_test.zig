@@ -409,6 +409,51 @@ test "vertical extrusion whose frame carries direction noise is measured (#29)" 
     ), 0.36, 1e-4);
 }
 
+test "solid position stays in f64 even when a distant mesh would still close (#80)" {
+    const common =
+        \\#20=IFCCARTESIANPOINT((0.,0.));
+        \\#21=IFCAXIS2PLACEMENT2D(#20,$);
+        \\#22=IFCRECTANGLEPROFILEDEF(.AREA.,$,#21,0.8,0.8);
+        \\#23=IFCRECTANGLEPROFILEDEF(.AREA.,$,#21,0.4,0.4);
+        \\#30=IFCCARTESIANPOINT((412345.678,412345.678,0.));
+        \\#31=IFCAXIS2PLACEMENT3D(#30,$,$);
+        \\#32=IFCDIRECTION((0.6,0.,0.8));
+        \\#33=IFCDIRECTION((0.,1.,0.));
+        \\#34=IFCAXIS2PLACEMENT3D(#30,#32,#33);
+        \\
+    ;
+    const origin = flags | @import("prepared_geometry.zig").prepare_flag_coordinate_to_origin;
+    inline for (.{
+        .{ "#40=IFCEXTRUDEDAREASOLID(#22,#31,#4,3.);", 1.92 },
+        .{ "#40=IFCEXTRUDEDAREASOLID(#22,#34,#4,3.);", 1.92 },
+        .{ "#40=IFCEXTRUDEDAREASOLIDTAPERED(#22,#31,#4,3.,#23);", 1.12 },
+        .{ "#41=IFCBLOCK(#31,0.8,0.8,3.);\n#40=IFCCSGSOLID(#41);", 1.92 },
+    }) |case| {
+        try expectAcceptedIn(origin, comptime model(metres, "1.E-5", "1.,0.,0.", "#40", common ++ case[0]), case[1], 1e-5);
+    }
+}
+
+test "distant solid frames preserve mapped placements and profile voids (#80)" {
+    const profile =
+        \\#30=IFCCARTESIANPOINT((412345.678,412345.678,0.));
+        \\#31=IFCAXIS2PLACEMENT3D(#30,$,$);
+        \\#32=IFCRECTANGLEHOLLOWPROFILEDEF(.AREA.,$,$,2.,1.,0.1,$,$);
+        \\#40=IFCEXTRUDEDAREASOLID(#32,#31,#4,3.);
+        \\
+    ;
+    const origin = flags | @import("prepared_geometry.zig").prepare_flag_coordinate_to_origin;
+    try expectAcceptedIn(origin, comptime model(metres, "1.E-5", "1.,0.,0.", "#40", profile), 1.68, 1e-5);
+    try expectAcceptedIn(origin, comptime model(metres, "1.E-5", "1.,0.,0.", "#83", profile ++ mapped), 1.68, 1e-5);
+    try expectAcceptedIn(origin, comptime model(metres, "1.E-5", "1.,0.,0.", "#83", profile ++
+        \\#80=IFCSHAPEREPRESENTATION(#3,'Body','SweptSolid',(#40));
+        \\#81=IFCREPRESENTATIONMAP(#2,#80);
+        \\#84=IFCDIRECTION((0.,1.,0.));
+        \\#85=IFCDIRECTION((-1.,0.,0.));
+        \\#82=IFCCARTESIANTRANSFORMATIONOPERATOR3D(#84,#85,#1,2.,$);
+        \\#83=IFCMAPPEDITEM(#81,#82);
+    ), 13.44, 1e-5);
+}
+
 test "voided lettering far from the origin is recentred before storage (#29)" {
     try expectAccepted(comptime model(millimetres, "0.01", "0.999285616624981,-0.0377922797199605,0.", "#40",
         \\#50=IFCCARTESIANPOINTLIST2D(((-202.202214,-164.675096),(-75.752821,-164.675096),(-45.815083,-163.180878),(-19.527507,-158.698222),(22.267924,-141.151825),(67.478712,-86.623516),(87.415859,12.069628),(56.44284,128.362533),(8.734572,170.307386),(-45.505566,183.798046),(-81.558928,185.057459),(-202.202214,185.057459),(-202.717289,20.),(-202.202214,-164.675096)));

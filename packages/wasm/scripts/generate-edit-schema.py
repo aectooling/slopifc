@@ -10,12 +10,14 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 from codegen.express_parser import parse_file
 from codegen.mapping import resolve
+from codegen.validation import ValidationTypes
 
 schemas = {}
 names = {}
 release_names = {}
 for key in ('IFC2X3', 'IFC4', 'IFC4X3_ADD2'):
     schema = parse_file(str(ROOT / 'codegen/schemas' / (key + '.exp')))
+    validation = ValidationTypes(schema)
     entities = {}
     editable = {}
     for name in schema.all_entity_names():
@@ -30,6 +32,8 @@ for key in ('IFC2X3', 'IFC4', 'IFC4X3_ADD2'):
                 names.setdefault(name, set()).add(attr.name)
                 editable.setdefault(name, set()).add(attr.name)
         entities[name.upper()] = [schema.entities[name].supertype.upper() if schema.entities[name].supertype else '', attrs]
+        if mask := validation.derived_mask(name):
+            entities[name.upper()].append([i for i in range(mask.bit_length()) if mask & (1 << i)])
     wrappers = {name.upper(): resolve(schema, name).category for name in schema.types}
     release_names[key] = editable
     enums = {name.upper(): schema.types[resolved.ref_name].enum_values for name in schema.types if (resolved := resolve(schema, name)).category == 'enum' and resolved.ref_name in schema.types}
@@ -51,7 +55,7 @@ CORE.joinpath('edit-schema.ts').write_text(
     'export type IfcSchemaRelease = keyof IfcSchemaEntityAttributeNames\n'
     '/** Editable scalar names only. Specify a release to exclude names absent from that schema. */\n'
     'export type IfcAttributeName<T extends IfcEntityName = IfcEntityName, R extends IfcSchemaRelease = IfcSchemaRelease> = R extends IfcSchemaRelease ? T extends keyof IfcSchemaEntityAttributeNames[R] ? IfcSchemaEntityAttributeNames[R][T] : never : never\n'
-    'export interface EditSchema { entities: Record<string, readonly [string, Record<string, readonly [number, string, string]>]>; wrappers: Record<string, string>; enums: Record<string, readonly string[]> }\n',
+    'export interface EditSchema { entities: Record<string, readonly [string, Record<string, readonly [number, string, string]>, (readonly number[])?]>; wrappers: Record<string, string>; enums: Record<string, readonly string[]> }\n',
     encoding='utf-8', newline='\n',
 )
 # Apart from the types, so that only the ./schema entry bundles it.

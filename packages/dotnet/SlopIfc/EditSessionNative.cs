@@ -253,6 +253,13 @@ internal struct EditProductColumns
 
 
 [StructLayout(LayoutKind.Sequential)]
+internal struct EditProductColumnsV2
+{
+    public EditProductColumns Base;
+    public NativeSpan Attributes;
+}
+
+[StructLayout(LayoutKind.Sequential)]
 internal struct EditBrepColumns
 {
     public EditHeader Header;
@@ -391,6 +398,10 @@ internal static unsafe partial class EditNative
     [LibraryImport(Library, EntryPoint = "slopifc_native_edit_get_ledger_elements")]
     internal static partial uint GetLedgerElements(EditModelHandle model, ulong* ids, ulong count, byte* filter, ulong filterLength, ulong offset, ulong limit, nint cancellation, out nint result, out nint error);
 
+    [LibraryImport(Library, EntryPoint = "slopifc_native_edit_result_placement_ids")]
+    internal static partial nint PlacementIds(nint result);
+    [LibraryImport(Library, EntryPoint = "slopifc_native_edit_type_attributes")]
+    internal static partial uint TypeAttributes(uint schema, byte* name, ulong length, out nint result, out nint error);
     [LibraryImport(Library, EntryPoint = "slopifc_native_edit_enumeration_values")]
     internal static partial uint EnumerationValues(uint schema, byte* name, ulong length, out nint result, out nint error);
 
@@ -463,6 +474,8 @@ internal static unsafe partial class EditNative
     [LibraryImport(Library, EntryPoint = "slopifc_native_edit_swept_solids")]
     internal static partial uint SweptSolids(EditModelHandle model, EditSweepColumns* columns, EditOptions* options, out nint result, out nint error);
 
+    [LibraryImport(Library, EntryPoint = "slopifc_native_edit_products_v2")]
+    internal static partial uint ProductsV2(EditModelHandle model, EditProductColumnsV2* columns, EditOptions* options, out nint result, out nint error);
     [LibraryImport(Library, EntryPoint = "slopifc_native_edit_products")]
     internal static partial uint Products(EditModelHandle model, EditProductColumns* columns, EditOptions* options, out nint result, out nint error);
 

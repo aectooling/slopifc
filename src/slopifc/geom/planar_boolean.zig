@@ -234,7 +234,278 @@ pub fn subtract(a: A, budget: *Budget, solid: Solid, cutters: []const Solid) Err
     return result;
 }
 
+/// Operands have already passed close(). Eight corners alone do not
+/// establish a box: every triangle must lie on a bounding plane too.
+fn exactBox(s: Solid) ?Box {
+    if (s.rounded != null or s.verts.len != 8 or s.tris.len != 12) return null;
+    const b = Box.of(s.verts);
+    var seen: u8 = 0;
+    for (s.verts) |p| {
+        var corner: u3 = 0;
+        for (0..3) |axis| {
+            if (p[axis] == b.hi[axis]) {
+                corner |= @as(u3, 1) << @intCast(axis);
+            } else if (p[axis] != b.lo[axis]) return null;
+        }
+        seen |= @as(u8, 1) << corner;
+    }
+    if (seen != 0xff) return null;
+    for (s.tris) |tri| {
+        const p = s.verts[tri[0]];
+        for (0..3) |axis| {
+            if (p[axis] == s.verts[tri[1]][axis] and p[axis] == s.verts[tri[2]][axis]) break;
+        } else return null;
+    }
+    return b;
+}
+
+/// A strip must survive both the model tolerance and storage rounding.
+fn separated(lo: f64, hi: f64, slack: f64) bool {
+    const first: f32 = @floatCast(lo);
+    const last: f32 = @floatCast(hi);
+    // Mirror Plane.blurs for parallel coordinate planes. Leave narrow cases
+    // to the arrangement, which sets Budget.narrow and triggers storable().
+    const blur = (@abs(lo) + @abs(hi)) * 0x1p-24;
+    return hi - lo > greater(slack, blur) and std.math.isFinite(first) and std.math.isFinite(last) and first < last;
+}
+
+/// Indices of the lower left corners of the first and last holes in a
+/// horizontal strip. All strips share straight left and right margins.
+const HoleRow = struct {
+    first: u32,
+    last: u32,
+
+    fn before(axes: [2]usize, b: Box, c: Box) bool {
+        const x, const y = axes;
+        return if (b.lo[y] == c.lo[y]) b.lo[x] < c.lo[x] else b.lo[y] < c.lo[y];
+    }
+
+    fn collect(a: A, budget: *Budget, holes: []Box, axes: [2]usize, slack: f64) Error!?[]const HoleRow {
+        const x, const y = axes;
+        try budget.chargePairs(holes.len, 1 + @as(usize, std.math.log2_int(usize, holes.len)));
+        std.mem.sort(Box, holes, axes, before);
+        var rows: std.ArrayList(HoleRow) = .empty;
+        var i: usize = 0;
+        while (i < holes.len) {
+            const first = i;
+            if (holes[i].lo[x] != holes[0].lo[x]) return null;
+            if (i != 0 and !separated(holes[i - 1].hi[y], holes[i].lo[y], slack)) return null;
+            i += 1;
+            while (i < holes.len and holes[i].lo[y] == holes[first].lo[y]) : (i += 1) {
+                if (holes[i].hi[y] != holes[first].hi[y] or !separated(holes[i - 1].hi[x], holes[i].lo[x], slack)) return null;
+            }
+            if (rows.items.len > 0 and holes[i - 1].hi[x] != holes[rows.items[0].last / 4 - 1].hi[x]) return null;
+            try rows.append(a, .{ .first = @intCast(4 * (first + 1)), .last = @intCast(4 * i) });
+        }
+        return rows.items;
+    }
+
+    /// Split the bands between rows along a diagonal. Fan each horizontal
+    /// chain to the far corner of the other row, preserving every boundary
+    /// edge. The two vertical margins are fans from the host corners.
+    fn fill(a: A, budget: *Budget, rows: []const HoleRow, count: usize) Error![]const Tri {
+        try budget.chargePairs(count, 12);
+        var tris: std.ArrayList(Tri) = try .initCapacity(a, 6 * count + 2);
+        tris.appendAssumeCapacity(.{ 0, 1, rows[0].last + 1 });
+        for (rows, 0..) |row, i| {
+            const below = if (i == 0) 0 else rows[i - 1].first + 3;
+            const above = if (i + 1 == rows.len) 2 else rows[i + 1].last + 1;
+            var k = row.first;
+            while (k <= row.last) : (k += 4) {
+                tris.appendAssumeCapacity(.{ below, k + 1, k });
+                tris.appendAssumeCapacity(.{ k + 3, k + 2, above });
+                if (k == row.last) break;
+                // Continue both chains and fill the gap to the next hole.
+                tris.appendAssumeCapacity(.{ below, k + 4, k + 1 });
+                tris.appendAssumeCapacity(.{ k + 2, k + 7, above });
+                tris.appendAssumeCapacity(.{ k + 1, k + 4, k + 7 });
+                tris.appendAssumeCapacity(.{ k + 1, k + 7, k + 2 });
+            }
+            tris.appendAssumeCapacity(.{ 0, row.first, row.first + 3 });
+            tris.appendAssumeCapacity(.{ 1, row.last + 2, row.last + 1 });
+            if (i != 0) {
+                tris.appendAssumeCapacity(.{ 0, below, row.first });
+                tris.appendAssumeCapacity(.{ 1, row.last + 1, rows[i - 1].last + 2 });
+            }
+        }
+        const last = rows[rows.len - 1];
+        tris.appendAssumeCapacity(.{ last.first + 3, 2, 3 });
+        tris.appendAssumeCapacity(.{ 0, last.first + 3, 3 });
+        tris.appendAssumeCapacity(.{ 1, 2, last.last + 2 });
+        return tris.items;
+    }
+};
+
+/// Sum of projected widths divided by their span estimates the number of
+/// active intervals. Choose the sparser sweep even for a single row or column.
+fn sweepAxes(boxes: []const Box, x: usize, y: usize) [2]usize {
+    var extent: Box = .{};
+    var widths: V = @splat(0);
+    for (boxes) |box| {
+        extent.merge(box);
+        widths = vec.add(widths, vec.sub(box.hi, box.lo));
+    }
+    const span = vec.sub(extent.hi, extent.lo);
+    return if (widths[x] * span[y] <= widths[y] * span[x]) .{ x, y } else .{ y, x };
+}
+
+test "the sparse axis follows a transposed row of long slots" {
+    const boxes = [_]Box{
+        .{ .lo = .{ 0, 0, 0 }, .hi = .{ 100, 1, 2 } },
+        .{ .lo = .{ 0, 2, 0 }, .hi = .{ 100, 3, 2 } },
+    };
+    try std.testing.expectEqual([2]usize{ 1, 0 }, sweepAxes(&boxes, 0, 1));
+    try std.testing.expectEqual([2]usize{ 1, 0 }, sweepAxes(&boxes, 1, 0));
+}
+
+/// Separated rectangular through cuts share a single planar arrangement on
+/// the two opposite faces. Build it once, then connect corresponding edges.
+/// A recess, touching holes, or an edge that can collapse at storage precision
+/// goes through the general solver with all its snapping and repair rules.
+fn perforatedBox(a: A, budget: *Budget, solid: Solid, cutters: []const Solid) Error!?Solid {
+    const host = exactBox(solid) orelse return null;
+    const first = exactBox(cutters[0]) orelse return null;
+    const axis = for (0..3) |k| {
+        if (first.lo[k] <= host.lo[k] and first.hi[k] >= host.hi[k]) break k;
+    } else return null;
+    const x = (axis + 1) % 3;
+    const y = (axis + 2) % 3;
+    const tolerance = toleranceOf(budget, &.{&.{solid}});
+    var noise = magnitude(solid.noise);
+    for (cutters) |cutter| noise = greater(noise, magnitude(cutter.noise));
+    const slack = 4 * greater(noise, greater(tolerance.at(host.lo), tolerance.at(host.hi)));
+    if (!separated(host.lo[axis], host.hi[axis], slack)) return null;
+    var arena = std.heap.ArenaAllocator.init(budget.scratch);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    const boxes = try tmp.alloc(Box, cutters.len + 1);
+    boxes[0] = host;
+    var slots: u32 = 0;
+    for (cutters, boxes[1..]) |s, *b| {
+        try budget.charge(20);
+        b.* = exactBox(s) orelse return null;
+        if (b.lo[axis] > host.lo[axis] or b.hi[axis] < host.hi[axis]) return null;
+        // A slot can open onto one side of the host. Clamp that end
+        // exactly to the outline. Corners and cuts across multiple sides
+        // need the general arrangement.
+        var sides: u32 = 0;
+        for ([_]usize{ x, y }) |k| {
+            if (b.lo[k] <= host.lo[k]) {
+                b.lo[k] = host.lo[k];
+                sides += 1;
+            } else if (!separated(host.lo[k], b.lo[k], slack)) return null;
+            if (b.hi[k] >= host.hi[k]) {
+                b.hi[k] = host.hi[k];
+                sides += 1;
+            } else if (!separated(b.hi[k], host.hi[k], slack)) return null;
+            if (!separated(b.lo[k], b.hi[k], slack)) return null;
+        }
+        if (sides > 1) return null;
+        slots += sides;
+    }
+    const rows = if (slots == 0) try HoleRow.collect(tmp, budget, boxes[1..], .{ x, y }, slack) else null;
+    if (rows == null) {
+        const along, const across = sweepAxes(boxes[1..], x, y);
+        std.mem.sort(Box, boxes[1..], along, struct {
+            fn before(k: usize, b: Box, c: Box) bool {
+                return b.lo[k] < c.lo[k];
+            }
+        }.before);
+        for (boxes[1..], 1..) |b, i| {
+            for (boxes[i + 1 ..]) |other| {
+                try budget.charge(1);
+                if (separated(b.hi[along], other.lo[along], slack)) break;
+                if (!separated(b.hi[across], other.lo[across], slack) and !separated(other.hi[across], b.lo[across], slack)) return null;
+            }
+        }
+    }
+    const n: u32 = @intCast(4 * boxes.len);
+    const points = try tmp.alloc(V, n);
+    const stored = try tmp.alloc(V, n);
+    const edges = try tmp.alloc(Edge, n);
+    // Each slot removes one hole edge, replacing it with one extra
+    // host edge. Walk the gaps in the direction of each host side.
+    const Gap = struct {
+        side: u32,
+        position: f64,
+        start: u32,
+        end: u32,
+        fn before(_: void, l: @This(), r: @This()) bool {
+            return if (l.side == r.side) l.position < r.position else l.side < r.side;
+        }
+    };
+    var gaps: std.ArrayList(Gap) = try .initCapacity(tmp, slots);
+    var written: usize = 0;
+    for (boxes, 0..) |b, i| {
+        const offset: u32 = @intCast(i * 4);
+        for (0..4) |j| {
+            const k = offset + @as(u32, @intCast(j));
+            const next = offset + (k + 1) % 4;
+            var p = host.lo;
+            p[x] = if (j == 1 or j == 2) b.hi[x] else b.lo[x];
+            p[y] = if (j >= 2) b.hi[y] else b.lo[y];
+            points[k] = p;
+            for (&stored[k], p) |*value, coordinate| value.* = @as(f32, @floatCast(coordinate));
+            if (i == 0) continue;
+            const on_side = switch (j) {
+                0 => b.lo[y] == host.lo[y],
+                1 => b.hi[x] == host.hi[x],
+                2 => b.hi[y] == host.hi[y],
+                else => b.lo[x] == host.lo[x],
+            };
+            if (on_side) {
+                const coordinate = p[if (j % 2 == 0) x else y];
+                gaps.appendAssumeCapacity(.{ .side = @intCast(j), .position = if (j < 2) coordinate else -coordinate, .start = k, .end = next });
+            } else {
+                edges[written] = .{ .face = 0, .from = next, .to = k };
+                written += 1;
+            }
+        }
+    }
+    std.mem.sort(Gap, gaps.items, {}, Gap.before);
+    var cursor: usize = 0;
+    for (0..4) |j| {
+        var start: u32 = @intCast(j);
+        while (cursor < gaps.items.len and gaps.items[cursor].side == j) : (cursor += 1) {
+            const gap = gaps.items[cursor];
+            edges[written] = .{ .face = 0, .from = start, .to = gap.start };
+            written += 1;
+            start = gap.end;
+        }
+        edges[written] = .{ .face = 0, .from = start, .to = @intCast((j + 1) % 4) };
+        written += 1;
+    }
+    std.debug.assert(written == n);
+    const cap = if (rows) |r| try HoleRow.fill(tmp, budget, r, cutters.len) else blk: {
+        std.mem.sort(Edge, edges, {}, Edge.undirected);
+        break :blk triangulate(tmp, budget, stored, .{ x, y }, edges) catch |err| return if (err == error.BooleanOperationFailed) null else err;
+    };
+    if (cap.len != 6 * cutters.len + 2 - 2 * slots) return null;
+    for (cap) |tri| for ([_][]const V{ points, stored }) |positions| {
+        const p = positions[tri[0]];
+        const normal = vec.cross(vec.sub(positions[tri[1]], p), vec.sub(positions[tri[2]], p));
+        if (!(normal[axis] > 0)) return null;
+    };
+    const verts = try a.alloc(V, 2 * n);
+    @memcpy(verts[0..n], points);
+    @memcpy(verts[n..], points);
+    for (verts[n..]) |*p| p[axis] = host.hi[axis];
+    const tris = try a.alloc(Tri, 2 * (cap.len + n));
+    for (cap, 0..) |t, i| {
+        tris[2 * i] = .{ t[2], t[1], t[0] };
+        tris[2 * i + 1] = .{ t[0] + n, t[1] + n, t[2] + n };
+    }
+    for (edges, cap.len..) |e, i| {
+        tris[2 * i] = .{ e.from, e.to, e.to + n };
+        tris[2 * i + 1] = .{ e.from, e.to + n, e.from + n };
+    }
+    return .{ .verts = verts, .tris = tris, .noise = solid.noise };
+}
+
 fn combine(a: A, budget: *Budget, first: []const Solid, second: []const Solid, op: Op, purpose: Purpose) Error!?Solid {
+    if (op == .subtract and first.len == 1 and second.len > 1) {
+        if (try perforatedBox(a, budget, first[0], second)) |result| return result;
+    }
     const left, const right = try focus(a, budget, first, second);
     // The result reaches no further than the left side, except in a union.
     const tolerance = toleranceOf(budget, &.{ left, if (op == .join) right else &.{} });
@@ -1898,6 +2169,43 @@ fn testVolume(s: Solid) f64 {
 
 /// What the models of these tests declare.
 const test_precision = 1e-6;
+
+test "perforation defers gaps obscured by placement noise or storage rounding" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var budget: Budget = .{ .scratch = testing.allocator, .precision = test_precision };
+    const host = try testBox(a, .{ 0, 0, 0 }, .{ 10, 10, 1 });
+    const left = try testBox(a, .{ 1, 1, -1 }, .{ 5, 9, 2 });
+    var right = try testBox(a, .{ 5.001, 1, -1 }, .{ 9, 9, 2 });
+    try testing.expect(try perforatedBox(a, &budget, host, &.{ left, right }) != null);
+    right.noise = .{ 0.001, 0, 0 };
+    try testing.expect(try perforatedBox(a, &budget, host, &.{ left, right }) == null);
+    // Adjacent f32 values can still lie within the plane blur radius.
+    try testing.expect(!separated(5, 5 + 0x1p-21, 0));
+}
+
+test "long rows of rectangular slots retain closure in either orientation" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cutters = try a.alloc(Solid, 512);
+    for (0..2) |axis| {
+        var budget: Budget = .{ .scratch = testing.allocator, .precision = test_precision };
+        var end: V = .{ 2, 2, 1 };
+        end[axis] = 1025;
+        const host = try testBox(a, .{ 0, 0, 0 }, end);
+        for (cutters, 0..) |*cutter, i| {
+            var lo: V = .{ -1, -1, -1 };
+            var hi: V = .{ 1, 1, 2 };
+            lo[axis] = @floatFromInt(i * 2 + 1);
+            hi[axis] = lo[axis] + 1;
+            cutter.* = try testBox(a, lo, hi);
+        }
+        const result = (try perforatedBox(a, &budget, host, cutters)) orelse return error.TestUnexpectedResult;
+        try expectSolid(a, result, 1538, test_precision);
+    }
+}
 
 /// Closed, without degenerate triangles, and of the given volume.
 fn expectSolid(a: A, s: Solid, volume: f64, precision: f64) !void {

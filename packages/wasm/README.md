@@ -55,6 +55,72 @@ use `addPropertySet` to create a whole set. IFC2X3 additions and isolation requi
 OwnerHistory: reuse the source product/set's history or supply `ownerHistory`.
 See also the [disposal-safe example](examples/by-name.ts).
 
+### Create an entity by type
+
+On a synchronous model, `createTyped` takes attributes in the active schema's
+STEP order. For example, IFC4 defines Name, Description and Category for a
+material. Each call publishes one undoable revision and returns a bigint ID.
+
+```ts
+const material = model.edit.createTyped('IfcMaterial', [
+  { kind: 'string', value: 'Oak' },
+  { kind: 'omitted' },
+  { kind: 'omitted' },
+])
+```
+
+Use `{ kind: 'ref', expressID: material }` in a subsequent tuple. To combine
+related changes in one undo step, use a synchronous transaction. Named input
+uses the active schema's exact attribute names, including inherited attributes.
+Named input fills schema-derived slots with `*` and other missing attributes
+with `$`. For example, `IfcSIUnit` derives its inherited `Dimensions` attribute.
+Positional arrays still require an explicit `{ kind: 'derived' }` in that slot.
+
+```ts
+const metre = model.edit.createTyped('IfcSIUnit', {
+  UnitType: { kind: 'enumeration', value: 'LENGTHUNIT' },
+  Name: { kind: 'enumeration', value: 'METRE' },
+})
+```
+
+```ts
+const axis = model.edit.transaction(tx => {
+  const point = tx.reserveIds(1)
+  const placement = tx.createTyped('IfcAxis2Placement3D', {
+    Location: { kind: 'ref', expressID: point },
+  })
+  tx.createTypedAt(point, 'IfcCartesianPoint', {
+    Coordinates: { kind: 'list', values: [0, 0, 0].map(value => ({ kind: 'real64', value })) },
+  })
+  tx.stageAttributes([{ expressID: material, attribute: 0, value: { kind: 'string', value: 'Ash' } }])
+  return placement
+})
+```
+
+The same callback can call `tx.addSweptSolids`, `tx.addProducts`,
+`tx.addMappedItems`, `tx.addAnalyticBreps` and `tx.addTriangleMeshes`.
+Use returned IDs in later calls in that transaction. Builder results carry the
+base revision because publication occurs once, when the callback returns.
+Standalone builders retain compact batch storage. Inside a transaction, the
+editor indexes each new record so later calls can read or modify it before
+commit. Use separate calls for large imports when you don't need atomic
+rollback across builders. In a local Windows/Bun benchmark with 40,000
+extrusions and 40,000 products (280,025 entities), separate calls took
+112 ms and peaked at 450 MiB of process memory. One transaction took
+882 ms and peaked at 820 MiB. These are medians of three fresh processes
+per case, including the runtime in peak memory.
+
+For stable product and storey IDs, pass one compressed IFC GlobalId per row
+in `addProducts` columns or the `addStoreys` options as `globalIds`. Omit
+`randomBytes` when using this option. The core derives relationship IDs
+deterministically. `addProducts` returns parallel `productIDs` and `placementIDs`
+arrays. Use `addStoreysWithPlacements` for `storeyIDs` and `placementIDs`,
+or keep using `addStoreys` for just the storey IDs.
+
+The transaction returns the callback's result after committing. Use the
+transaction handle only inside its callback. A thrown exception, a rejected
+staging call or a callback returning a promise aborts all staged changes.
+
 ### Compare revisions in a session
 
 Use `session.compare({ from: 'saved', to: 'current' })` to compare the last
@@ -181,13 +247,20 @@ Sessions expose the same three methods; they copy the columns when called.
   `IfcSweepKind` for the kind columns.
 - `edit.addMappedItems(columns)` returns `representationMap` and
   `mappedItemIDs`: one representation map of the source `items` with an
-  identity origin, and one mapped item per `transforms` row.
+  identity origin, and one mapped item per `transforms` row. To reuse a map,
+  supply its `representationMap` ID in place of `items`.
 - `edit.addProducts(columns)` returns `productIDs`, one placed occurrence per
   row with a Body representation of its `items`. Use `IfcProductKind.space`
   with a storey ID and a polyline extrusion to create a room. The builder
   aggregates spaces under their storey and contains ordinary products with
-  `IfcRelContainedInSpatialStructure`. Pass `names` for `Name` and use
-  `edit.setAttribute(spaceID, 'LongName', 'Meeting room')` for `LongName`.
+  `IfcRelContainedInSpatialStructure`. An element in `containers` aggregates its
+  parts. Each opening has its own `IfcRelVoidsElement` linking it to the host
+  element in `containers`. Use `typeNames` to select a schema class by name, for example
+  `typeNames: ['IfcDoor']`. Optional row columns include `names`, `tags`,
+  `objectTypes`, `predefinedTypes`, `longNames`, `overallHeights` and
+  `overallWidths`. Pass `null` for an omitted row value. Use
+  `extraRepresentations` to attach additional shape representation IDs
+  per product, such as the Axis representation of a wall.
 
 ```ts
 const { bodyContext, spatial } = model.edit.bootstrap({ projectName: 'Studio', spatial: { site: 'Site', building: 'Studio', storey: 'Ground' } })
@@ -218,8 +291,9 @@ const { productIDs } = model.edit.addProducts({
 Columns are typed arrays: kinds and flags are `Uint8Array`, IDs and offsets
 `BigUint64Array`, and numbers `Float64Array`. Vectors pack three numbers per
 row and profile parameters four. A frame column group has `positions` and
-optional `axes` (local Z) and `refDirections` (local X), which must be
-orthogonal and are supplied together. Typed arrays from other realms and
+optional `axes` (local Z) and `refDirections`, supplied together. The builders
+project each reference direction onto the plane perpendicular to Z to define
+local X. Zero and nearly parallel directions are rejected. Typed arrays from other realms and
 subclasses are read through their internal slots.
 
 - **Profiles.** Rectangle parameters are width and height; a circle's is its
@@ -302,8 +376,8 @@ which saves and validates its output.
 Each recipe below runs after the shared setup above, against a fresh copy of
 `model_0_arc.ifc`. These exact code blocks are executable doc tests. Use your own
 GUIDs and property names for other files. Every mutation call is one atomic
-transaction and one undo step; failures publish nothing. There is no multi-call
-transaction: use `setAttributes` or `setPropertyValues` to batch different values,
+transaction and one undo step. Failures publish nothing. In a session,
+use `setAttributes` or `setPropertyValues` to batch different values,
 or `setProperty({ products }, ...)` for one named value on many products.
 
 #### Look up by GUID in a session
@@ -882,7 +956,7 @@ including `property_type_change` errors. `IfcOutOfMemoryError` also exposes `req
 | `invalid_entity_id` | Use a positive safe integer or a u64 bigint. |
 | `invalid_columns` | Builder column type, length, alignment or enum value does not fit the batch; see `column` and `requestIndex`. |
 | `invalid_direction` | Builder direction or axis vector is zero. |
-| `invalid_placement` | Builder frame axes are not orthogonal. |
+| `invalid_placement` | Builder frame axes are parallel or nearly parallel. |
 | `invalid_profile` | Profile parameters are non-positive, unused lanes are nonzero, or the I-shape web or flanges do not fit. A polyline ring is degenerate or self-intersecting, a void touches, crosses or lies outside the outline or another void, a coordinate is outside the binary32 range, or the profile has too many points; see `ringIndex`. |
 | `invalid_sweep` | Extrusion direction lies in the profile plane or depth is not positive; revolution axis leaves the plane, angle is outside 0.001 rad to one full turn, or the revolved profile has voids. |
 | `revolution_axis_clearance` | Revolution axis crosses, touches or comes within the required clearance of the profile. |

@@ -15,6 +15,7 @@ pub const Context = struct {
     id: []const u8,
     /// Null for a malformed subcontext parent; no recursive parent guessing.
     root_context_id: ?[]const u8,
+    true_north: ?[2]f64 = null,
 };
 pub const ProjectedCRS = struct {
     name: ?[]const u8 = null,
@@ -91,7 +92,11 @@ pub fn read(allocator: std.mem.Allocator, file: *const IfcFile) std.mem.Allocato
         var it = file.byType(kind);
         while (it.next()) |context| {
             const root = rootContext(file, context);
-            try contexts.append(a, .{ .id = try idString(a, context.id), .root_context_id = if (root) |r| try idString(a, r.id) else null });
+            try contexts.append(a, .{
+                .id = try idString(a, context.id),
+                .root_context_id = if (root) |r| try idString(a, r.id) else null,
+                .true_north = if (root) |r| trueNorth(file, r) else null,
+            });
         }
     }
     // Count source operations once, including unsupported operations. Selecting
@@ -151,6 +156,16 @@ fn rootContext(file: *const IfcFile, context: Entity) ?Entity {
     if (!context.isType("IFCGEOMETRICREPRESENTATIONSUBCONTEXT")) return null;
     const parent = file.refAt(context, 6) orelse return null;
     return if (parent.isType("IFCGEOMETRICREPRESENTATIONCONTEXT")) parent else null;
+}
+
+fn trueNorth(file: *const IfcFile, context: Entity) ?[2]f64 {
+    const north = file.refAt(context, 5) orelse return null;
+    if (!north.isType("IFCDIRECTION")) return null;
+    const ratios = north.listAt(0) orelse return null;
+    if (ratios.len != 2) return null;
+    const x = ratios[0].value.asReal() orelse return null;
+    const y = ratios[1].value.asReal() orelse return null;
+    return if (std.math.isFinite(x) and std.math.isFinite(y)) .{ x, y } else null;
 }
 
 fn inspectOperation(a: std.mem.Allocator, file: *const IfcFile, entity: Entity, release: ?registry.Release) !Operation {
@@ -217,13 +232,7 @@ fn inspectOperation(a: std.mem.Allocator, file: *const IfcFile, entity: Entity, 
     const placement = file.byId(wcs_id) orelse return rejected(result, .invalid, "invalid_world_coordinate_system");
     if (!placement.isType(if (dimension == 3) "IFCAXIS2PLACEMENT3D" else "IFCAXIS2PLACEMENT2D")) return rejected(result, .invalid, "invalid_world_coordinate_system");
     const wcs = mapping.strictAxisPlacementTransform(file, wcs_id) orelse return rejected(result, .invalid, "invalid_world_coordinate_system");
-    if (file.refAt(context, 5)) |north| if (north.isType("IFCDIRECTION")) {
-        if (north.listAt(0)) |values| if (values.len == 2) {
-            const x = values[0].value.asReal();
-            const y = values[1].value.asReal();
-            if (x != null and y != null and std.math.isFinite(x.?) and std.math.isFinite(y.?)) result.true_north = .{ x.?, y.? };
-        };
-    };
+    result.true_north = trueNorth(file, context);
     if (rigid) {
         if (typedNumber(entity, 2, "IFCPLANEANGLEMEASURE") != null and typedNumber(entity, 3, "IFCPLANEANGLEMEASURE") != null)
             return rejected(result, .unsupported, "rigid_angular_coordinates");
@@ -340,6 +349,23 @@ fn expectPoint(expected: [3]f64, actual: [3]f64) !void {
     for (expected, actual) |e, v| try std.testing.expectApproxEqAbs(e, v, 1e-9);
 }
 
+test "contexts report true north without a coordinate operation" {
+    const source = step_fixture.document("IFC2X3", &.{
+        "#1=IFCDIRECTION((-0.28,0.96));",
+        "#2=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,0.00001,#4,#1);",
+        "#3=IFCGEOMETRICREPRESENTATIONSUBCONTEXT('Body','Model',*,*,*,*,#2,$,.MODEL_VIEW.,$);",
+        "#4=IFCAXIS2PLACEMENT3D(#5,$,$);",
+        "#5=IFCCARTESIANPOINT((0.,0.,0.));",
+    });
+    var file = try parser.parseBytes(std.testing.allocator, source, "north.ifc");
+    defer file.deinit();
+    var report = try read(std.testing.allocator, &file);
+    defer report.deinit();
+    try std.testing.expectEqual(0, report.data.operations.len);
+    try std.testing.expectEqual(2, report.data.contexts.len);
+    for (report.data.contexts) |context| try std.testing.expectEqual([2]f64{ -0.28, 0.96 }, context.true_north.?);
+}
+
 test "georeferencing: WCS inverse, rotation, unit composition and owned u64 metadata" {
     var file = try parser.parseBytes(std.testing.allocator, fixture.source, "map.ifc");
     var report = try read(std.testing.allocator, &file);
@@ -353,6 +379,8 @@ test "georeferencing: WCS inverse, rotation, unit composition and owned u64 meta
     try std.testing.expectEqual(@as(f64, 1), op.target_metres_per_unit.?);
     try expectPoint(.{ 500.6, 600.8, 11 }, transformed(op.map_from_model_units.?, .{ 1000, 3000, 4000 }));
     try expectPoint(.{ 500.6, 600.8, 11 }, transformed(op.map_from_model_metres.?, .{ 1, 3, 4 }));
+    try std.testing.expectEqual(op.true_north.?, report.data.contexts[0].true_north.?);
+    try std.testing.expect(report.data.contexts[1].true_north == null);
     try std.testing.expectEqualStrings("10", report.data.contexts[3].root_context_id.?);
     try std.testing.expectEqual(@as(?[]const u8, null), report.data.contexts[4].root_context_id);
 }

@@ -1,10 +1,10 @@
 import {byogEditor, type IfcByogEditor} from './byog-editor.js'
 import { requireEditTarget, requireEditableType, attributeDescriptor, targetContext, validateAttributeInput, validateEditInput, isSchemaSubtype, type EditValidationContext } from './edit-validation.js'
 import { checkExpectedRevision, copyMutationOptions, createNamedEditor, type IfcMutationOptions, type IfcNamedEditor } from './named-editor.js'
-import { copyArray, copyBytes, copyEditValue, editEntityId, encodeEditValue, validateEditString, type EditValue } from '../abi/edit-values.js'
+import { copyArray, copyBytes, copyEditValue, editEntityId, encodeEditAttributes, encodeEditValue, validateEditString, type EditValue } from '../abi/edit-values.js'
 import type { IfcAttributeEdit, IfcDeleteTarget } from '../snapshot/editing.types.js'
 import { type WasmRawApi } from '../abi/raw-api.js'
-import { builderAbortReason, copyMappedItemColumns, copyProductColumns, copySweptSolidColumns, encodeProductNames, productEntropyBytes, type IfcBuilderOptions, type IfcMappedItemColumns, type IfcMappedItemResult, type IfcProductColumns, type IfcProductResult, type IfcSweptSolidColumns, type IfcSweptSolidResult, brepEncoding, copyAnalyticBrepColumns, type IfcAnalyticBrepColumns, type IfcAnalyticBrepOptions, type IfcAnalyticBrepResult } from './builders.js'
+import { builderAbortReason, copyMappedItemColumns, copyProductColumns, copySweptSolidColumns, encodeProductNames, globalIdBytes, productEntropyBytes, type IfcBuilderOptions, type IfcMappedItemColumns, type IfcMappedItemResult, type IfcProductColumns, type IfcProductResult, type IfcSweptSolidColumns, type IfcSweptSolidResult, brepEncoding, copyAnalyticBrepColumns, type IfcAnalyticBrepColumns, type IfcAnalyticBrepOptions, type IfcAnalyticBrepResult } from './builders.js'
 import { attributeBatchFailure, editErrorContext, IfcAbiError, IfcClosedModelError, IfcEnvironmentError, IfcError, IfcInvalidArgumentError, IfcInvalidStateError, IfcOutOfMemoryError, IfcStaleRevisionError, namedEditError, type IfcEditErrorDetails } from '../errors.js'
 import { abortReason, copyPrepareDeleteIndexOptions, DELETE_INDEX_CHUNK_ROWS, isPromiseLike, notifyObserver, type IfcDeleteIndexBudget, type IfcDeleteIndexInfo, type IfcPrepareDeleteIndexOptions } from './delete-index.js'
 import { copyPlacedProduct, encodeBootstrap, encodeHeaderStamp, encodePlacedProduct, encodeStoreys, type IfcAddStoreysOptions, type IfcBootstrapOptions, type IfcBootstrapResult, type IfcDeletePlanRow, type IfcHeaderStamp, type IfcPlacedProduct, type IfcProductDeletePlan, type IfcStorey } from './authoring.js'
@@ -47,17 +47,9 @@ export type IfcDeleteOptions = IfcMutationOptions & {
 }
 import { bimEditor, type IfcBimEditor } from './bim-authoring.js'
 import { PULL_ID_SPAN, drawSaveOwner, copyPropertyEdits, copyAddPropertySet } from './property-copies.js'
-export interface IfcPropertyEditor extends IfcNamedEditor, IfcBimEditor, IfcByogEditor {
-  /** Create a project, units, contexts and an optional spatial tree in one transaction. */
-  bootstrap(options: IfcBootstrapOptions): IfcBootstrapResult
-  /** Append storeys to an existing IfcBuilding and return their Express IDs in input order. */
-  addStoreys(building: bigint | number, storeys: readonly IfcStorey[], options?: IfcAddStoreysOptions): BigUint64Array
-  /** Stage geometry, occurrence and containment in a single transaction. */
-  createPlacedProduct(product: IfcPlacedProduct, options?: IfcMutationOptions): bigint
-  /** Preview an atomic, schema-aware deletion without publishing it. */
-  previewProductDelete(ids: readonly (number | bigint)[], options?: IfcMutationOptions): IfcProductDeletePlan
-  /** Remove the selected products and safely unlink their dependencies. */
-  removeProducts(ids: readonly (number | bigint)[], options?: IfcMutationOptions): bigint
+export type IfcCreateAttributes = readonly EditValue[] | Readonly<Record<string, EditValue>>
+
+export interface IfcBulkBuilders {
   /** Append a batch of geometry representation items in one undoable transaction. */
   addTriangleMeshes(columns: IfcTriangleMeshColumns, options?: IfcTriangleMeshOptions): IfcTriangleMeshResult
   /** Append extruded or revolved parametric-profile solids, one per row, in one undoable transaction. */
@@ -67,6 +59,35 @@ export interface IfcPropertyEditor extends IfcNamedEditor, IfcBimEditor, IfcByog
   /** Append one representation map and one mapped item per transform in one undoable transaction. */
   addMappedItems(columns: IfcMappedItemColumns, options?: IfcBuilderOptions): IfcMappedItemResult
   addAnalyticBreps(columns: IfcAnalyticBrepColumns, options?: IfcAnalyticBrepOptions): IfcAnalyticBrepResult
+}
+
+/** Valid only inside the synchronous callback. Bulk result revisions are
+ * the transaction's base revision until the enclosing callback commits. */
+export interface IfcEditTransaction extends IfcBulkBuilders {
+  /** Reserve consecutive Express IDs for forward references. Returns the first ID. */
+  reserveIds(count: number | bigint): bigint
+  createTyped(type: string, attributes: IfcCreateAttributes): bigint
+  createTypedAt(id: number | bigint, type: string, attributes: IfcCreateAttributes): bigint
+  stageAttributes(edits: readonly IfcAttributeEdit[]): void
+}
+
+export interface IfcPropertyEditor extends IfcBulkBuilders, IfcNamedEditor, IfcBimEditor, IfcByogEditor {
+  /** Commit typed creations and attribute edits together. Returns the callback result. */
+  transaction<T>(callback: (tx: IfcEditTransaction) => T, options?: IfcMutationOptions): T
+  /** Create one entity from a STEP tuple or named attributes and return its Express ID. */
+  createTyped(type: string, attributes: IfcCreateAttributes, options?: IfcMutationOptions): bigint
+  /** Create a project, units, contexts and an optional spatial tree in one transaction. */
+  bootstrap(options: IfcBootstrapOptions): IfcBootstrapResult
+  /** Append storeys to an existing IfcBuilding and return their Express IDs in input order. */
+  addStoreys(building: bigint | number, storeys: readonly IfcStorey[], options?: IfcAddStoreysOptions): BigUint64Array
+  /** Append storeys and return both the storeys and their local placements. */
+  addStoreysWithPlacements(building: bigint | number, storeys: readonly IfcStorey[], options?: IfcAddStoreysOptions): { storeyIDs: BigUint64Array; placementIDs: BigUint64Array }
+  /** Stage geometry, occurrence and containment in a single transaction. */
+  createPlacedProduct(product: IfcPlacedProduct, options?: IfcMutationOptions): bigint
+  /** Preview an atomic, schema-aware deletion without publishing it. */
+  previewProductDelete(ids: readonly (number | bigint)[], options?: IfcMutationOptions): IfcProductDeletePlan
+  /** Remove the selected products and safely unlink their dependencies. */
+  removeProducts(ids: readonly (number | bigint)[], options?: IfcMutationOptions): bigint
   /** Update the FILE_NAME timestamp, authors and originating system in one transaction. */
   stampHeader(stamp: IfcHeaderStamp, options?: IfcMutationOptions): void
   /** Resolve an existing OwnerHistory ID or create/reuse one for the given user and application. */
@@ -106,6 +127,8 @@ export interface IfcPropertyEditor extends IfcNamedEditor, IfcBimEditor, IfcByog
   updateRelationshipMembers(requests: readonly IfcRelationshipMembershipEdit[], options?: IfcMutationOptions): void
   /** Each call is one transaction and one undo entry. Returns the resulting set ID. */
   addPropertySet(request: IfcAddPropertySet): bigint
+  /** Create an IfcElementQuantity. Supply typed length, area, volume, count, mass or time measures. */
+  addQuantitySet(request: IfcAddPropertySet): bigint
   /** Remove an occurrence set added since the saved baseline, including its private
    * single-value properties and added relationships. Refuses existing/shared records.
    * One atomic, undoable transaction; later unrelated edits are preserved. */
@@ -225,6 +248,46 @@ function history(owner: IfcOwnerHistory | undefined): EditValue {
     return list([ref(owner.user), ref(owner.application), { kind: 'integer', value: owner.timestamp }])
   } catch (error) { return editErrorContext(error, { attributeName: 'OwnerHistory' }) }
 }
+type TupleLayout = { slots: Map<string, number>; length: number; derived: readonly number[] }
+const tupleLayouts = new WeakMap<NonNullable<EditValidationContext['table']>, Map<string, TupleLayout>>()
+
+/** The schema stores only the attributes declared on each class, with inherited slot offsets. */
+function tupleLayout(type: string, table: EditValidationContext['table']): TupleLayout {
+  if (!table) throw new IfcInvalidArgumentError(`unknown IFC entity type ${type}`)
+  let layouts = tupleLayouts.get(table)
+  if (!layouts) tupleLayouts.set(table, layouts = new Map())
+  const existing = layouts.get(type)
+  if (existing) return existing
+  const slots = new Map<string, number>()
+  let length = 0
+  for (let name = type; name; ) {
+    const entry = table.entities[name]
+    if (!entry) throw new IfcInvalidArgumentError(`unknown IFC entity type ${type}`)
+    for (const [key, [slot]] of Object.entries(entry[1])) {
+      slots.set(key, slot)
+      length = Math.max(length, slot + 1)
+    }
+    name = entry[0]
+  }
+  const layout = { slots, length, derived: table.entities[type]?.[2] ?? [] }
+  layouts.set(type, layout)
+  return layout
+}
+
+function createTuple(type: string, attributes: IfcCreateAttributes, context?: () => EditValidationContext): Uint8Array {
+  if (Array.isArray(attributes)) return encodeEditAttributes(copyArray(attributes, value => copyEditValue(value)))
+  if (!attributes || typeof attributes !== 'object') throw new IfcInvalidArgumentError('expected an attribute array or object')
+  const { slots, length, derived } = tupleLayout(type, context?.().table)
+  const tuple = new Array<EditValue>(length).fill({ kind: 'omitted' })
+  for (const slot of derived) tuple[slot] = { kind: 'derived' }
+  for (const [key, value] of Object.entries(attributes)) {
+    const slot = slots.get(key)
+    if (slot === undefined) throw new IfcInvalidArgumentError(`unknown attribute ${type}.${key}`)
+    tuple[slot] = copyEditValue(value)
+  }
+  return encodeEditAttributes(tuple)
+}
+
 /** Stateless adapter: revision/history/ownership live in Zig. */
 export function createPropertyEditor(raw: () => WasmRawApi, handle: number, assertEditable: () => void, changed: (relocated?: boolean, operation?: 'propertyValues' | 'undo' | 'redo' | 'clearHistory') => void = () => {}, context?: () => EditValidationContext): IfcPropertyEditor {
   let publishing = false
@@ -284,6 +347,149 @@ export function createPropertyEditor(raw: () => WasmRawApi, handle: number, asse
     try { check(options); return operation() }
     finally { publishing = false }
   }
+  function storeyBatch(building: bigint | number, storeys: readonly IfcStorey[], options: IfcAddStoreysOptions | undefined, placements: boolean) {
+    assertIdle()
+    const settings = copyMutationOptions(options)
+    const count = storeys.length
+    if (count === 0) throw new IfcInvalidArgumentError('Supply at least one storey.')
+    const ids = options?.globalIds
+    const pool = ids === undefined ? randomPool(16 * (count + 1), options?.randomBytes)
+      : randomPool(16 * count, globalIdBytes(ids, count, options?.randomBytes))
+    const encoded = encodeStoreys(building, storeys, options?.ownerHistory, pool, ids !== undefined, placements)
+    return publish(settings, () => {
+      const result = raw().editStoreys(handle, encoded, placements ? count * 2 : count)
+      changed()
+      return result
+    })
+  }
+
+  function bulkBuilders(stage?: <T>(operation: () => T) => T): IfcBulkBuilders {
+    function prepare<T>(options: IfcMutationOptions | undefined, copy: () => () => T): T {
+      if (stage) return stage(() => {
+        const settings = copyMutationOptions(options)
+        const operation = copy()
+        check(settings)
+        raw().editComposeBuilders(handle)
+        return operation()
+      })
+      assertIdle()
+      const settings = copyMutationOptions(options)
+      const operation = copy()
+      return publish(settings, () => {
+        const result = operation()
+        changed()
+        return result
+      })
+    }
+    return {
+      addTriangleMeshes(columns, options) {
+        return prepare(options, () => {
+          const measureTimings = options?.measureTimings
+          const signal = builderSignal(options)
+          return () => raw().editTriangleMeshes(handle, columns, measureTimings, signal)
+        })
+      },
+      addSweptSolids(columns, options) {
+        return prepare(options, () => {
+          const measureTimings = options?.measureTimings === true
+          const copy = copySweptSolidColumns(columns)
+          const signal = builderSignal(options)
+          return () => raw().editSweptSolids(handle, copy, measureTimings, signal)
+        })
+      },
+      addProducts(columns, options) {
+        return prepare(options, () => {
+          const measureTimings = options?.measureTimings === true
+          const copy = copyProductColumns(columns)
+          const needed = copy.globalIds === undefined ? productEntropyBytes(copy) : 16 * copy.kinds.length
+          const randomBytes = copy.globalIds !== undefined ? globalIdBytes(copy.globalIds, copy.kinds.length, copy.randomBytes)
+            : copy.randomBytes === undefined ? randomPool(needed).bytes
+            : copy.randomBytes.subarray(0, needed)
+          const names = encodeProductNames(copy.names)
+          const signal = builderSignal(options)
+          return () => raw().editProducts(handle, { ...copy, randomBytes }, names, measureTimings, signal)
+        })
+      },
+      addAnalyticBreps(columns, options) {
+        return prepare(options, () => {
+          const encoding = brepEncoding(options?.encoding)
+          const measureTimings = options?.measureTimings === true
+          const copy = copyAnalyticBrepColumns(columns)
+          const signal = builderSignal(options)
+          return () => raw().editAnalyticBreps(handle, copy, encoding, measureTimings, signal)
+        })
+      },
+      addMappedItems(columns, options) {
+        return prepare(options, () => {
+          const measureTimings = options?.measureTimings === true
+          const copy = copyMappedItemColumns(columns)
+          const signal = builderSignal(options)
+          return () => raw().editMappedItems(handle, copy, measureTimings, signal)
+        })
+      },
+    }
+  }
+
+  function transaction<T>(callback: (tx: IfcEditTransaction) => T, options?: IfcMutationOptions): T {
+    return publish(copyMutationOptions(options), () => {
+      const active = raw()
+      const before = active.editRevision(handle)
+      let open = true
+      let staging = false
+      // Native failures can abort the overlay. A caught staging exception
+      // must never let the callback publish a prefix of the requested edits.
+      function stage<R>(action: () => R): R {
+        if (!open || staging) throw new IfcInvalidStateError('transaction is closed or already staging')
+        staging = true
+        try { return action() }
+        catch (error) { open = false; throw error }
+        finally { staging = false }
+      }
+      function create(type: string, attributes: IfcCreateAttributes, id?: bigint): bigint {
+        if (typeof type !== 'string' || !/^ifc[a-z0-9_]+$/i.test(type)) throw new IfcInvalidArgumentError('expected an IFC entity type name')
+        const name = type.toUpperCase()
+        const encoded = createTuple(name, attributes, context)
+        const typeID = raw().typeIDForName(handle, name)
+        if (typeID == null) throw new IfcInvalidArgumentError(`unknown IFC entity type ${type}`)
+        if (id === undefined) return active.editCreateTyped(handle, typeID, encoded)
+        active.editCreateTypedAt(handle, id, typeID, encoded)
+        return id
+      }
+      const tx: IfcEditTransaction = {
+        ...bulkBuilders(stage),
+        reserveIds: count => stage(() => active.editReserveIDs(handle, editEntityId(count))),
+        createTyped: (type, attributes) => stage(() => create(type, attributes)),
+        createTypedAt: (id, type, attributes) => stage(() => create(type, attributes, editEntityId(id))),
+        stageAttributes: input => stage(() => {
+          if (!Array.isArray(input)) throw new IfcInvalidArgumentError('expected an array of indexed edits')
+          const edits = copyArray(input, edit => ({
+            expressID: editEntityId(edit.expressID), attribute: edit.attribute, value: copyEditValue(edit.value),
+          }))
+          for (const [index, edit] of edits.entries()) {
+            const encoded = validateAttributeInput(edit.value, context?.(), edit.expressID, edit.attribute, index)
+            raw().editSetTyped(handle, edit.expressID, edit.attribute, encoded)
+          }
+        }),
+      }
+      active.editBegin(handle)
+      let result: T
+      let revision: bigint
+      try {
+        result = callback(tx)
+        if (isPromiseLike(result)) {
+          Promise.resolve(result).catch(() => {})
+          throw new IfcInvalidArgumentError('transaction callback must be synchronous')
+        }
+        if (!open) throw new IfcInvalidStateError('transaction staging failed')
+        revision = raw().editCommit(handle)
+      } catch (error) {
+        try { active.editAbort(handle) } catch { /* The core may already have aborted. */ }
+        throw error
+      } finally { open = false }
+      if (revision !== before) changed()
+      return result
+    })
+  }
   const productTypeValidity = new Map<number, boolean>()
   const checkProducts = (ids: readonly (number | bigint)[], requestIndex?: number) => {
     const info = context?.()
@@ -302,17 +508,17 @@ export function createPropertyEditor(raw: () => WasmRawApi, handle: number, asse
         const id = editEntityId(rawId)
         const row = active.entityIndexForExpressID(handle, id)
         if (row === undefined) {
-          requireEditTarget(info, rawId, 'IFCPRODUCT')
+          requireEditTarget(info, rawId, 'IFCOBJECTDEFINITION')
           continue
         }
         const typeID = active.entityTypeID(handle, row)
         let valid = productTypeValidity.get(typeID)
         if (valid === undefined) {
           const actualUpper = active.typeName(handle, typeID).toUpperCase()
-          valid = (!table || Boolean(table.entities[actualUpper])) && isSchemaSubtype(table, actualUpper, 'IFCPRODUCT')
+          valid = (!table || Boolean(table.entities[actualUpper])) && isSchemaSubtype(table, actualUpper, 'IFCOBJECTDEFINITION')
           productTypeValidity.set(typeID, valid)
         }
-        if (!valid) requireEditTarget(info, rawId, 'IFCPRODUCT')
+        if (!valid) requireEditTarget(info, rawId, 'IFCOBJECTDEFINITION')
       } catch (error) {
         editErrorContext(error, { requestIndex, productIndex })
       }
@@ -400,8 +606,9 @@ export function createPropertyEditor(raw: () => WasmRawApi, handle: number, asse
           checkProducts(request.products, requestIndex)
           if (request.scope !== undefined && !['only-this', 'shared', 'products', 'shared-definition'].includes(request.scope)) throw new IfcInvalidArgumentError('invalid property edit scope')
           const info = context?.()
-          requireEditTarget(info, request.propertySet, 'IFCPROPERTYSET')
-          if (request.createName === undefined) requireEditTarget(info, request.property, 'IFCPROPERTYSINGLEVALUE')
+          const quantity = info?.entities.get(request.propertySet)?.getTypeName().toUpperCase() === 'IFCELEMENTQUANTITY'
+          if (!quantity) requireEditTarget(info, request.propertySet, 'IFCPROPERTYSET')
+          if (request.createName === undefined) requireEditTarget(info, request.property, quantity ? 'IFCPHYSICALSIMPLEQUANTITY' : 'IFCPROPERTYSINGLEVALUE')
           const propertyEntity = request.createName ? undefined : info?.entities.get(request.property)
           const singleValue = propertyEntity?.getTypeName().toUpperCase() === 'IFCPROPERTYSINGLEVALUE' ? propertyEntity : undefined
           const setEntity = info?.entities.get(request.propertySet)
@@ -435,6 +642,53 @@ export function createPropertyEditor(raw: () => WasmRawApi, handle: number, asse
         if (randomBytes !== undefined || needed === undefined) return propertyFailure(error, requests)
         pool = entropy(Math.max(needed, pool.bytes.length * 2))
       }
+    }
+  }
+  const addDefinition = (input: IfcAddPropertySet, quantity: boolean) => {
+    assertIdle()
+    const request = copyAddPropertySet(input)
+    assertEditable(); check(request)
+    try {
+      const encoded = encodeEditValue(list([entropy(32, request.randomBytes), products(request.products), { kind: 'string', value: request.name }, list(request.properties.map((property, requestIndex) => {
+        const info = context?.(), typeName = property.value.kind === 'typed' ? property.value.name : undefined
+        try { validateEditString(property.name) }
+        catch (error) { return editErrorContext(error, { ...targetContext(info, request.products[0]), requestIndex, propertyName: property.name, setName: request.name }) }
+        validateEditInput(property.value, info, { ...targetContext(info, request.products[0]), requestIndex, productIndex: 0, setName: request.name, propertyName: property.name }, typeName ? { typeName, kind: info?.table?.wrappers[typeName.toUpperCase()] ?? typeName } : undefined)
+        return list([{ kind: 'string', value: property.name }, property.value])
+      })), history(request.ownerHistory)]))
+      return publish(request, () => {
+        const result = raw().editProperties(handle, quantity ? 4 : 0, encoded)
+        changed()
+        return result
+      })
+    } catch (error) {
+      // Native validates the products. Only a validation failure pays for
+      // per-product lookups that name productIndex; never mask a trap, OOM,
+      // or closed-model error with a secondary lookup failure.
+      if (
+        !(error instanceof IfcAbiError) &&
+        !(error instanceof IfcClosedModelError) &&
+        !(error instanceof IfcOutOfMemoryError)
+      ) {
+        try {
+          checkProducts(request.products)
+        } catch (productError) {
+          if (
+            !(productError instanceof IfcAbiError) &&
+            !(productError instanceof IfcClosedModelError)
+          ) {
+            return editErrorContext(productError, { setName: request.name })
+          }
+        }
+      }
+      const info = context?.()
+      const property = error instanceof IfcError && error.requestIndex !== undefined ? request.properties[error.requestIndex] : undefined
+      if (error instanceof IfcError && property && error.entityId === 0n) {
+        // Native #0 denotes a property that was never published; identify its product.
+        delete error.entityId; delete error.entityType; delete error.propertyId
+      }
+      return editErrorContext(error, { ...targetContext(info, request.products[0]), setName: request.name,
+        propertyName: property?.name, expectedType: property?.value.kind === 'typed' ? property.value.name : undefined })
     }
   }
   const editor: Omit<IfcPropertyEditor, keyof IfcNamedEditor> = {
@@ -479,6 +733,10 @@ export function createPropertyEditor(raw: () => WasmRawApi, handle: number, asse
         return raw().editRevision(handle)
       })
     },
+    transaction,
+    createTyped(type, attributes, options) {
+      return transaction(tx => tx.createTyped(type, attributes), options)
+    },
     createPlacedProduct(input, options) {
       const product = copyPlacedProduct(input)
       return publish(copyMutationOptions(options), () => {
@@ -508,82 +766,13 @@ export function createPropertyEditor(raw: () => WasmRawApi, handle: number, asse
       })
     },
     addStoreys(building, storeys, options) {
-      assertIdle()
-      const settings = copyMutationOptions(options)
-      if (storeys.length === 0) throw new IfcInvalidArgumentError('Supply at least one storey.')
-      const count = storeys.length
-      const encoded = encodeStoreys(building, storeys, options?.ownerHistory, randomPool(16 * (count + 1), options?.randomBytes))
-      return publish(settings, () => {
-        const ids = raw().editStoreys(handle, encoded, count)
-        changed()
-        return ids
-      })
+      return storeyBatch(building, storeys, options, false)
     },
-    addTriangleMeshes(columns, options) {
-      assertIdle()
-      const settings = copyMutationOptions(options)
-      const measureTimings = options?.measureTimings
-      const signal = builderSignal(options)
-      return publish(settings, () => {
-        const result = raw().editTriangleMeshes(handle, columns, measureTimings, signal)
-        changed()
-        return result
-      })
+    addStoreysWithPlacements(building, storeys, options) {
+      const ids = storeyBatch(building, storeys, options, true)
+      return { storeyIDs: ids.subarray(0, ids.length / 2), placementIDs: ids.subarray(ids.length / 2) }
     },
-    addSweptSolids(columns, options) {
-      assertIdle()
-      const settings = copyMutationOptions(options)
-      const measureTimings = options?.measureTimings === true
-      const copy = copySweptSolidColumns(columns)
-      const signal = builderSignal(options)
-      return publish(settings, () => {
-        const result = raw().editSweptSolids(handle, copy, measureTimings, signal)
-        changed()
-        return result
-      })
-    },
-    addProducts(columns, options) {
-      assertIdle()
-      const settings = copyMutationOptions(options)
-      const measureTimings = options?.measureTimings === true
-      const copy = copyProductColumns(columns)
-      const needed = productEntropyBytes(copy)
-      // The core ignores extra whole blocks, so upload only what the batch uses.
-      const randomBytes = copy.randomBytes === undefined ? randomPool(needed).bytes
-        : copy.randomBytes.length > needed ? copy.randomBytes.subarray(0, needed) : copy.randomBytes
-      const names = encodeProductNames(copy.names)
-      const signal = builderSignal(options)
-      return publish(settings, () => {
-        const result = raw().editProducts(handle, { ...copy, randomBytes }, names, measureTimings, signal)
-        changed()
-        return result
-      })
-    },
-    addAnalyticBreps(columns, options) {
-      assertIdle()
-      const settings = copyMutationOptions(options)
-      const encoding = brepEncoding(options?.encoding)
-      const measureTimings = options?.measureTimings === true
-      const copy = copyAnalyticBrepColumns(columns)
-      const signal = builderSignal(options)
-      return publish(settings, () => {
-        const result = raw().editAnalyticBreps(handle, copy, encoding, measureTimings, signal)
-        changed()
-        return result
-      })
-    },
-    addMappedItems(columns, options) {
-      assertIdle()
-      const settings = copyMutationOptions(options)
-      const measureTimings = options?.measureTimings === true
-      const copy = copyMappedItemColumns(columns)
-      const signal = builderSignal(options)
-      return publish(settings, () => {
-        const result = raw().editMappedItems(handle, copy, measureTimings, signal)
-        changed()
-        return result
-      })
-    },
+    ...bulkBuilders(),
     stampHeader(stamp, options) {
       assertIdle()
       const settings = copyMutationOptions(options)
@@ -772,53 +961,8 @@ export function createPropertyEditor(raw: () => WasmRawApi, handle: number, asse
         changed(); return revision
       })
     },
-    addPropertySet(input) {
-      assertIdle()
-      const request = copyAddPropertySet(input)
-      assertEditable(); check(request)
-      try {
-        const encoded = encodeEditValue(list([entropy(32, request.randomBytes), products(request.products), { kind: 'string', value: request.name }, list(request.properties.map((property, requestIndex) => {
-          const info = context?.(), typeName = property.value.kind === 'typed' ? property.value.name : undefined
-          try { validateEditString(property.name) }
-          catch (error) { return editErrorContext(error, { ...targetContext(info, request.products[0]), requestIndex, propertyName: property.name, setName: request.name }) }
-          validateEditInput(property.value, info, { ...targetContext(info, request.products[0]), requestIndex, productIndex: 0, setName: request.name, propertyName: property.name }, typeName ? { typeName, kind: info?.table?.wrappers[typeName.toUpperCase()] ?? typeName } : undefined)
-          return list([{ kind: 'string', value: property.name }, property.value])
-        })), history(request.ownerHistory)]))
-        return publish(request, () => {
-          const result = raw().editProperties(handle, 0, encoded)
-          changed()
-          return result
-        })
-      } catch (error) {
-        // Native validates the products. Only a validation failure pays for
-        // per-product lookups that name productIndex; never mask a trap, OOM,
-        // or closed-model error with a secondary lookup failure.
-        if (
-          !(error instanceof IfcAbiError) &&
-          !(error instanceof IfcClosedModelError) &&
-          !(error instanceof IfcOutOfMemoryError)
-        ) {
-          try {
-            checkProducts(request.products)
-          } catch (productError) {
-            if (
-              !(productError instanceof IfcAbiError) &&
-              !(productError instanceof IfcClosedModelError)
-            ) {
-              return editErrorContext(productError, { setName: request.name })
-            }
-          }
-        }
-        const info = context?.()
-        const property = error instanceof IfcError && error.requestIndex !== undefined ? request.properties[error.requestIndex] : undefined
-        if (error instanceof IfcError && property && error.entityId === 0n) {
-          // Native #0 denotes a property that was never published; identify its product.
-          delete error.entityId; delete error.entityType; delete error.propertyId
-        }
-        return editErrorContext(error, { ...targetContext(info, request.products[0]), setName: request.name,
-          propertyName: property?.name, expectedType: property?.value.kind === 'typed' ? property.value.name : undefined })
-      }
-    },
+    addPropertySet(input) { return addDefinition(input, false) },
+    addQuantitySet(input) { return addDefinition(input, true) },
     setPropertyValue(request, randomBytes, options) { return setValues([request], randomBytes, options) },
     setPropertyValues: setValues,
     undo(options) { assertIdle(); return publish(copyMutationOptions(options), () => { const revision = raw().editUndo(handle); changed(false, 'undo'); return revision }) },

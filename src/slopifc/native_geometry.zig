@@ -87,7 +87,7 @@ const EntityLookup = struct {
 pub const allowed_flags = prepared.prepare_flag_scope_building |
     prepared.prepare_flag_scope_analytical | prepared.prepare_flag_scope_void |
     prepared.prepare_flag_subtract_openings | prepared.prepare_flag_coordinate_to_origin |
-    prepared.prepare_flag_include_bounds | prepared.prepare_flag_include_normals;
+    prepared.prepare_flag_include_bounds | prepared.prepare_flag_include_normals | prepared.prepare_flag_crease_normals;
 
 /// Optional inputs of `prepare`. The defaults prepare every product, as fast
 /// as the machine allows, without a report.

@@ -655,8 +655,11 @@ Instance and batch flag bits:
 | `0x02` | `TRANSPARENT` | material requires a transparent pass |
 | `0x04` | `NO_INSTANCING` | must be drawn as an ordinary `Mesh` |
 | `0x08` | `HIDDEN` | not renderable by default |
+| `0x10` | `FACE_CONTINUATION` | another colour partition of the preceding geometry, with the same ordered entity IDs and placement matrices |
 
 Batch flags are the flags shared by every instance in the batch.
+Keep colour partitions adjacent when copying render tables. Clash detection
+joins each continuation to its preceding partition to test the entire shell.
 
 ### 8.2 Metadata descriptor (48 bytes)
 

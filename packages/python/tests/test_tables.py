@@ -81,6 +81,29 @@ def model(request):
         yield opened
 
 
+def test_ifc2x3_property_assignment_and_schema_fields():
+    source = (HEADER.replace("IFC4", "IFC2X3") + """\
+#1=IFCWALL('wall',$,'Wall',$,$,$,$,$);
+#2=IFCPROPERTYSINGLEVALUE('Status',$,IFCLABEL('Old'),$);
+#3=IFCPROPERTYBOUNDEDVALUE('Range','bounds',IFCREAL(3.),IFCREAL(1.),$);
+#4=IFCPROPERTYTABLEVALUE('Curve','table',(IFCREAL(1.)),(IFCREAL(2.)),$,$,$);
+#5=IFCPROPERTYSET('set',$,'Pset',$,(#2,#3,#4));
+#6=IFCRELOVERRIDESPROPERTIES('rel',$,$,$,(#1),#5,(#2));
+""" + FOOTER).encode()
+    for opener in (slopifc.open_bytes, slopifc.open_for_edit_bytes):
+        with opener(source) as model:
+            props = model.psets([1])[1]["Pset"]
+            assert props["Range"]["Description"] == "bounds"
+            assert props["Curve"]["Description"] == "table"
+            assert "SetPointValue" not in props["Range"]
+            assert "CurveInterpolation" not in props["Curve"]
+    with slopifc.open_for_edit_bytes(source) as model:
+        found = model.find_property_by_name(1, "Pset", "Status")
+        assert (found.property_set, found.property, found.inherited) == (5, 2, False)
+        model.set_property(1, "Pset", "Status", "New")
+        assert model.psets([1])[1]["Pset"]["Status"] == "New"
+
+
 def test_psets_have_every_kind_and_the_products_values_win(model):
     result = model.psets()
     assert result == {1: WALL, 3: DOOR}

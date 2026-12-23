@@ -63,7 +63,8 @@ it('gets the pages of an edited model back when it closes', async () => {
   for (let cycle = 0; cycle < 60; cycle++) {
     const { handle } = raw.open(wall)
     raw.editBegin(handle)
-    raw.editSetTyped(handle, wallID, 2, { kind: 'string', value: 'x'.repeat(20_000) })
+    // Description is IfcText. Name is an IfcLabel limited to 255 characters.
+    raw.editSetTyped(handle, wallID, 3, { kind: 'string', value: 'x'.repeat(20_000) })
     raw.editCommit(handle)
     raw.close(handle)
     if (cycle === 4) settled = raw.memory.buffer.byteLength

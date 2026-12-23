@@ -1,5 +1,5 @@
 //! Additive v1 builder ABI for swept solids, products and mapped items.
-//! Columns are borrowed only for the call. Each call is one committed batch.
+//! Columns are borrowed only for the call. By default each call commits one batch.
 const std = @import("std");
 const construct = @import("../edit/construct.zig");
 const breps = @import("../edit/breps.zig");
@@ -17,6 +17,9 @@ const Vec3 = construct.Vec3;
 const timing_flag: u32 = 1;
 /// Poll the host for cancellation between chunks.
 const cancel_flag: u32 = 2;
+const stable_ids_flag: u32 = 32;
+/// The output span holds product IDs followed by local placement IDs.
+const placement_ids_flag: u32 = 64;
 
 /// Three spans of `[3]f64` rows. Both axis spans may be empty.
 const Frames = extern struct {
@@ -265,7 +268,7 @@ fn run(handle: u32, model: *models.Model, flags: u32, ids: []u64, out: *align(1)
     defer memory.bulk_clock = null;
     const now = memory.bulk_clock;
     const bookkeeping = if (now) |read| read() else 0;
-    const status = editing.slopifc_wasm_edit_begin(handle);
+    const status = editing.beginBuilder(handle, model);
     if (status != types.ok) {
         if (builder == .analytic_breps) @memset(ids, 0);
         return status;
@@ -281,7 +284,7 @@ fn run(handle: u32, model: *models.Model, flags: u32, ids: []u64, out: *align(1)
         return failure(model, err, builder);
     };
     const commit = if (now) |read| read() else 0;
-    const summary = model.commitTransaction() catch |err| {
+    const summary = editing.finishBuilder(model) catch |err| {
         if (builder == .analytic_breps) @memset(ids, 0);
         return editing.failure(err);
     };
@@ -316,9 +319,14 @@ fn editable(handle: u32, request: anytype, comptime builder: Builder) union(enum
         .status => |status| return .{ .status = status },
         .model => |m| m,
     };
-    mesh.requireEditable(model) catch |err| return .{ .status = editing.failure(err) };
+    (if (builder == .byog) mesh.requireEditable(model) else mesh.requireBuilder(model)) catch |err| return .{ .status = editing.failure(err) };
     if (request.version != 1) return .{ .status = mem.fail(.abi_version, "{s} input version {d}; supported 1", .{ @tagName(builder), request.version }) };
-    if (request.flags & ~(if (builder == .byog) @as(u32, 31) else timing_flag | cancel_flag) != 0) return .{ .status = invalid(builder, "flags") };
+    const allowed = switch (builder) {
+        .byog => @as(u32, 31),
+        .products => timing_flag | cancel_flag | stable_ids_flag | placement_ids_flag,
+        else => timing_flag | cancel_flag,
+    };
+    if (request.flags & ~allowed != 0) return .{ .status = invalid(builder, "flags") };
     return .{ .model = model };
 }
 
@@ -372,13 +380,23 @@ pub export fn slopifc_wasm_edit_swept_solids(handle: u32, request: *align(1) con
 }
 
 pub export fn slopifc_wasm_edit_products(handle: u32, request: *align(1) const ProductRequest, out: *align(1) Result) i32 {
+    return productBatch(handle, request, null, out);
+}
+
+pub export fn slopifc_wasm_edit_products_v2(handle: u32, request: *align(1) const ProductRequest, ptr: u32, len: u32, out: *align(1) Result) i32 {
+    return productBatch(handle, request, .{ .ptr = ptr, .len = len }, out);
+}
+
+fn productBatch(handle: u32, request: *align(1) const ProductRequest, attributes: ?Span, out: *align(1) Result) i32 {
     if (mem.misaligned(ProductRequest, request) or mem.misaligned(Result, out)) return invalid(.products, "request");
     const r = request.*;
     const model = switch (editable(handle, r, .products)) {
         .status => |status| return status,
         .model => |m| m,
     };
-    const columns: products.Columns = .{
+    var columns: products.Columns = .{
+        .attributes = if (attributes) |span| required(u8, span) catch return invalid(.products, "attributes") else null,
+        .stable_ids = r.flags & stable_ids_flag != 0,
         .kinds = bytesAs(products.Kind, r.kinds) catch return invalid(.products, "kinds"),
         .placements = frames(r.placements) catch return invalid(.products, "placements"),
         .containers = required(u64, r.containers) catch return invalid(.products, "containers"),
@@ -397,8 +415,14 @@ pub export fn slopifc_wasm_edit_products(handle: u32, request: *align(1) const P
         .{ r.names, 1 }, .{ r.name_offsets, 8 }, .{ r.name_present, 1 }, .{ r.random_bytes, 1 },
     }) |column| ranges.add(column[0], column[1]);
     ranges.frames(r.placements);
+    if (attributes) |span| ranges.add(span, 1);
     const ids = outputIds(&ranges, r.ids, out) orelse return invalid(.products, "ids");
-    return run(handle, model, r.flags, ids, out, .products, struct {
+    const count = columns.kinds.len;
+    if (r.flags & placement_ids_flag != 0) {
+        if (ids.len % 2 != 0 or ids.len / 2 != count) return invalid(.products, "ids");
+        columns.placement_ids = ids[count..];
+    } else if (ids.len != count) return invalid(.products, "ids");
+    return run(handle, model, r.flags, ids[0..count], out, .products, struct {
         columns: products.Columns,
         fn stage(self: @This(), o: anytype, base: anytype, out_ids: []u64, metrics: *construct.Metrics, clock: construct.Clock) !u64 {
             try products.addProducts(o, base, self.columns, out_ids, metrics, clock);

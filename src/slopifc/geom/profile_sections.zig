@@ -6,7 +6,7 @@ const vec = @import("vec.zig");
 const curve_quality = @import("curve_quality.zig");
 
 const V2 = vec.Vec2;
-const max_corners = 12;
+const max_corners = 14;
 pub const Error = curve_quality.Error || error{UnsupportedEntity};
 
 pub const Corner = struct { point: V2, radius: f64 = 0 };
@@ -171,24 +171,187 @@ pub fn rectangle(width: f64, height: f64, radius: f64) ?Outline {
     });
 }
 
-pub fn iShape(width: f64, depth: f64, web: f64, flange: f64, root: f64, tip: f64) ?Outline {
-    if (!positive(&.{ width, depth, web, flange }) or 2 * flange >= depth or web >= width) return null;
-    const x = width / 2;
-    const y = depth / 2;
-    const w = web / 2;
-    return .init(12, .{
+pub fn trapezium(bottom: f64, top: f64, height: f64, offset: f64) ?Outline {
+    if (!positive(&.{ bottom, top, height }) or !std.math.isFinite(offset)) return null;
+    const x = bottom / 2;
+    const y = height / 2;
+    return .init(4, .{
         .{ .point = .{ -x, -y } },
         .{ .point = .{ x, -y } },
-        .{ .point = .{ x, -y + flange }, .radius = tip },
-        .{ .point = .{ w, -y + flange }, .radius = root },
-        .{ .point = .{ w, y - flange }, .radius = root },
-        .{ .point = .{ x, y - flange }, .radius = tip },
-        .{ .point = .{ x, y } },
-        .{ .point = .{ -x, y } },
-        .{ .point = .{ -x, y - flange }, .radius = tip },
-        .{ .point = .{ -w, y - flange }, .radius = root },
-        .{ .point = .{ -w, -y + flange }, .radius = root },
-        .{ .point = .{ -x, -y + flange }, .radius = tip },
+        .{ .point = .{ offset + top - x, y } },
+        .{ .point = .{ offset - x, y } },
+    });
+}
+
+pub const Flange = struct {
+    width: f64,
+    thickness: f64,
+    fillet: f64,
+    edge: f64,
+    slope: f64,
+
+    // Use the same quarter-width thickness convention as T sections.
+    fn side(f: Flange, web: f64, depth: f64) ?[4]Corner {
+        if (!positive(&.{ f.width, f.thickness }) or !nonNegative(&.{ f.fillet, f.edge }) or web >= f.width) return null;
+        const k = slopeRatio(f.slope) orelse return null;
+        const x = f.width / 2;
+        const y = -depth / 2;
+        const tip = f.thickness - k * x / 2;
+        const root = tip + k * (x - web / 2);
+        if (!(tip > 0 and root > 0 and tip < depth)) return null;
+        return .{
+            .{ .point = .{ -x, y } },
+            .{ .point = .{ x, y } },
+            .{ .point = .{ x, y + tip }, .radius = f.edge },
+            .{ .point = .{ web / 2, y + root }, .radius = f.fillet },
+        };
+    }
+};
+
+pub fn iShape(depth: f64, web: f64, bottom: Flange, top: Flange) ?Outline {
+    if (!positive(&.{ depth, web }) or bottom.thickness + top.thickness >= depth) return null;
+    const b = bottom.side(web, depth) orelse return null;
+    const t = top.side(web, depth) orelse return null;
+    if (b[3].point[1] >= -t[3].point[1]) return null;
+    return .init(12, .{
+        b[0],                  b[1],                  b[2],                 b[3],
+        reflect(t[3], 1, -1),  reflect(t[2], 1, -1),  reflect(t[1], 1, -1), reflect(t[0], 1, -1),
+        reflect(t[2], -1, -1), reflect(t[3], -1, -1), reflect(b[3], -1, 1), reflect(b[2], -1, 1),
+    });
+}
+
+fn reflect(c: Corner, x: f64, y: f64) Corner {
+    return .{ .point = .{ x * c.point[0], y * c.point[1] }, .radius = c.radius };
+}
+
+/// Both DIN 536 rails are symmetric about the web. Type A has an
+/// additional shoulder on each side of the foot.
+pub const CraneRail = struct {
+    height: f64,
+    head: f64,
+    head_depth: f64,
+    head_edge: f64,
+    web: f64,
+    base: f64,
+    base_depth: f64,
+    base_edge: f64,
+    shoulder: ?V2 = null,
+
+    pub fn outline(r: CraneRail) ?Outline {
+        if (!positive(&.{ r.height, r.head, r.head_edge, r.web, r.base, r.base_edge }) or
+            !(r.web < @min(r.head, r.base) and r.head_edge < r.head_depth and r.base_edge < r.base_depth and r.base_depth + r.head_depth < r.height)) return null;
+        const h = r.height / 2;
+        var o = Outline{ .len = 0 };
+        o.buffer[0] = .{ .point = .{ r.base / 2, -h } };
+        o.buffer[1] = .{ .point = .{ r.base / 2, r.base_edge - h } };
+        var i: usize = 2;
+        if (r.shoulder) |p| {
+            if (!(p[0] > r.web and p[0] < r.base and p[1] > r.base_edge and p[1] < r.base_depth)) return null;
+            o.buffer[2] = .{ .point = .{ p[0] / 2, p[1] - h } };
+            i += 1;
+        }
+        o.buffer[i] = .{ .point = .{ r.web / 2, r.base_depth - h } };
+        o.buffer[i + 1] = .{ .point = .{ r.web / 2, h - r.head_depth } };
+        o.buffer[i + 2] = .{ .point = .{ r.head / 2, h - r.head_edge } };
+        o.buffer[i + 3] = .{ .point = .{ r.head / 2, h } };
+        o.len = 2 * (i + 4);
+        for (0..i + 4) |j| o.buffer[o.len - j - 1] = reflect(o.buffer[j], -1, 1);
+        return o;
+    }
+};
+
+pub fn centreLine(alloc: std.mem.Allocator, points: []const V2, thickness: f64) error{OutOfMemory}!?[]V2 {
+    if (points.len < 2 or !positive(&.{thickness})) return null;
+    const loop = try alloc.alloc(V2, points.len * 2);
+    var keep = false;
+    defer if (!keep) alloc.free(loop);
+    var prev = direction(points[0], points[1]) orelse return null;
+    for (points, 0..) |p, i| {
+        const next = if (i + 1 < points.len) direction(p, points[i + 1]) orelse return null else prev;
+        // Intersection of the two offset lines at the join.
+        const denom = 1 + prev[0] * next[0] + prev[1] * next[1];
+        if (denom <= 1e-12) return null;
+        const scale = thickness / (2 * denom);
+        const dx = (prev[1] + next[1]) * scale;
+        const dy = -(prev[0] + next[0]) * scale;
+        loop[i] = .{ p[0] + dx, p[1] + dy };
+        loop[loop.len - 1 - i] = .{ p[0] - dx, p[1] - dy };
+        prev = next;
+    }
+    keep = true;
+    return loop;
+}
+
+/// U and Z share flange dimensions and tangent radii. FlangeWidth includes
+/// the web. In a Z the top flange extends left and the bottom extends right.
+pub const Channel = struct {
+    depth: f64,
+    width: f64,
+    web: f64,
+    flange: f64,
+    fillet: f64,
+    edge: f64,
+    kind: union(enum) { u: f64, z },
+
+    pub fn outline(c: Channel) ?Outline {
+        if (!positive(&.{ c.depth, c.width, c.web, c.flange }) or !nonNegative(&.{ c.fillet, c.edge }) or
+            2 * c.flange >= c.depth or c.web >= c.width) return null;
+        const y = c.depth / 2;
+        const x = c.width / 2;
+        if (c.kind == .z) {
+            const w = c.web / 2;
+            const tip = c.width - w;
+            const inner = y - c.flange;
+            return .init(8, .{
+                .{ .point = .{ -w, -y } },
+                .{ .point = .{ tip, -y } },
+                .{ .point = .{ tip, -inner }, .radius = c.edge },
+                .{ .point = .{ w, -inner }, .radius = c.fillet },
+                .{ .point = .{ w, y } },
+                .{ .point = .{ -tip, y } },
+                .{ .point = .{ -tip, inner }, .radius = c.edge },
+                .{ .point = .{ -w, inner }, .radius = c.fillet },
+            });
+        }
+        // The IFC U-section measures thickness at the centre of the width.
+        const k = slopeRatio(c.kind.u) orelse return null;
+        const root = y - c.flange - (x - c.web) * k;
+        const tip = y - c.flange + x * k;
+        if (!(root > 0 and root < y and tip > 0 and tip < y)) return null;
+        return .init(8, .{
+            .{ .point = .{ -x, -y } },
+            .{ .point = .{ x, -y } },
+            .{ .point = .{ x, -tip }, .radius = c.edge },
+            .{ .point = .{ -x + c.web, -root }, .radius = c.fillet },
+            .{ .point = .{ -x + c.web, root }, .radius = c.fillet },
+            .{ .point = .{ x, tip }, .radius = c.edge },
+            .{ .point = .{ x, y } },
+            .{ .point = .{ -x, y } },
+        });
+    }
+};
+
+/// A bent C sheet has concentric inner and outer corners. Omitted radii
+/// describe the sharp polygon used by nominal steel profiles.
+pub fn cShape(depth: f64, width: f64, wall: f64, girth: f64, radius: f64) ?Outline {
+    if (!positive(&.{ depth, width, wall, girth }) or !nonNegative(&.{radius}) or
+        2 * wall >= width or girth <= wall or 2 * girth >= depth) return null;
+    const x = width / 2;
+    const y = depth / 2;
+    const outer = if (radius > 0) radius + wall else 0;
+    return .init(12, .{
+        .{ .point = .{ -x, -y }, .radius = outer },
+        .{ .point = .{ x, -y }, .radius = outer },
+        .{ .point = .{ x, -y + girth } },
+        .{ .point = .{ x - wall, -y + girth } },
+        .{ .point = .{ x - wall, -y + wall }, .radius = radius },
+        .{ .point = .{ -x + wall, -y + wall }, .radius = radius },
+        .{ .point = .{ -x + wall, y - wall }, .radius = radius },
+        .{ .point = .{ x - wall, y - wall }, .radius = radius },
+        .{ .point = .{ x - wall, y - girth } },
+        .{ .point = .{ x, y - girth } },
+        .{ .point = .{ x, y }, .radius = outer },
+        .{ .point = .{ -x, y }, .radius = outer },
     });
 }
 

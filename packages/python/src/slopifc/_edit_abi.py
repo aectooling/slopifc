@@ -90,11 +90,18 @@ FEATURE_ENUMERATION_VALUES = 1 << 27
 FEATURE_ANALYTIC_BREPS = 1 << 30
 FEATURE_BYOG = 1 << 35
 FEATURE_STOREYS = 1 << 33
+FEATURE_BIM = 1 << 34
+FEATURE_TYPE_ATTRIBUTES = 1 << 36
+FEATURE_BUILDER_IDS = 1 << 38
+FEATURE_PRODUCT_ATTRIBUTES = 1 << 39
+FEATURE_STAGED_BUILDERS = 1 << 37
+STAGE_BUILDER = 1 << 2
 
 EXPECTED_REVISION = 1 << 0
 NO_REPLACE = 1 << 1
 CREATE = 1 << 1
 RANDOM_BYTES = 1 << 2
+QUANTITY_SET = 1 << 7
 PRODUCTS = 1 << 3
 CONVERT = 1 << 4
 VALUE_TYPE = 1 << 5
@@ -121,6 +128,10 @@ class Options(ctypes.Structure):
     _fields_ = [("abi_version", _u32), ("descriptor_size", _u32), ("reserved", _u64),
                 ("flags", _u32), ("reserved_flags", _u32),
                 ("expected_revision", _u64), ("memory_cap_bytes", _u64), ("cancellation", _ptr)]
+
+
+class BuilderOptions(Options):
+    _fields_ = [("token", _u64)]
 
 
 class AttributeEdit(ctypes.Structure):
@@ -417,6 +428,10 @@ class ProductColumns(ctypes.Structure):
                 ("name_offsets", Span), ("name_present", Span), ("random_bytes", Span)]
 
 
+class ProductColumnsV2(ctypes.Structure):
+    _fields_ = [("base", ProductColumns), ("attributes", Span)]
+
+
 class MappedItemColumns(ctypes.Structure):
     _fields_ = [("abi_version", _u32), ("descriptor_size", _u32), ("reserved", _u64),
                 ("body_context", _u64), ("items", Span), ("transforms", Frames),
@@ -689,8 +704,12 @@ def configure(lib):
             return 0
         features = int(lib.slopifc_native_edit_features())
         for feature, signatures in ((FEATURE_COMPARE_V1, COMPARE_SIGNATURES),
+                                    (FEATURE_TYPE_ATTRIBUTES, (("slopifc_native_edit_type_attributes", _S, [_u32, _ptr, _u64, PP, PP]),)),
+                                    (FEATURE_BIM, (("slopifc_native_edit_bim_execute", _S, [_ptr, _ptr, _u64, P(Options), PP, PP]),)),
                                     (FEATURE_ANALYTIC_BREPS, BREP_SIGNATURES),
                                     (FEATURE_BYOG, (("slopifc_native_edit_byog", _S, [_ptr, P(ByogRequest), P(Options), PP, PP]),)),
+                                    (FEATURE_BUILDER_IDS, (("slopifc_native_edit_result_placement_ids", P(_u64), [_ptr]),)),
+                                    (FEATURE_PRODUCT_ATTRIBUTES, (("slopifc_native_edit_products_v2", _S, [_ptr, P(ProductColumnsV2), P(Options), PP, PP]),)),
                                     (FEATURE_STOREYS, STOREY_SIGNATURES)):
             if features & feature:
                 if all(hasattr(lib, name) for name, _, _ in signatures):

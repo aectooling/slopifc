@@ -33,6 +33,39 @@ pub fn committedLength(allocator: std.mem.Allocator, base: edit.Base, overlay: ?
     return layout.length;
 }
 
+/// Bound the whole transaction once, after all batches have been staged.
+/// In the common case the original file, all retained arena bodies, and
+/// up to two separator bytes per slot fit without scanning a single row.
+pub fn checkComposedLength(base: edit.Base, o: *edit.EditOverlay, limit: u32) !void {
+    const pending = &o.pending.?;
+    const slots = @as(u64, o.slotHighWater()) + pending.created.items.len;
+    const upper = @as(u64, base.store.owned.len) + o.arena.usedBytes() + 2 * slots + 2;
+    if (upper <= limit) return;
+
+    // Near the limit, compare the last staged version of each changed row
+    // to its committed version. Repeated writes must not count twice.
+    var total: i64 = @intCast(try committedLength(o.allocator, base, o));
+    const newline: i64 = if (o.dominant_newline == 2) 2 else 1;
+    if (pending.header) |header| {
+        total += header.body.len;
+        total -= if (o.header) |old| old.body.len else @as(i64, @intCast(header.end - header.start));
+    }
+    var adds_rows = false;
+    var latest = pending.latest.keyIterator();
+    while (latest.next()) |row| {
+        const before = o.state(base, row.*);
+        const after = o.stagedState(base, row.*);
+        const separator = if (row.* < o.base_rows) 0 else newline;
+        const absent: i64 = if (row.* < o.base_rows) 1 else 0;
+        total -= if (before == .record) @as(i64, @intCast(try statementEnd(o.bytes(base, before.record)))) + separator else absent;
+        total += if (after == .record) @as(i64, @intCast(try statementEnd(o.bytes(base, after.record)))) + separator else absent;
+        adds_rows = adds_rows or (row.* >= o.base_rows and before != .record and after == .record);
+    }
+    // The first appended row may also need a leading newline.
+    if (adds_rows) total += newline;
+    if (total > limit) return error.OutputTooLarge;
+}
+
 /// A save acknowledgement borrows the model. Store the bytes successfully before
 /// calling markSaved; closing the model invalidates all outstanding tokens.
 pub const SaveToken = struct {

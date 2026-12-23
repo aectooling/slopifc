@@ -56,6 +56,7 @@ const Reader = struct {
     file: *const File,
     alloc: std.mem.Allocator,
     issues: ?*diag.Issues,
+    join_tolerance: f64 = undefined, // Set from the section radius before decoding the rail.
     segments: std.ArrayListUnmanaged(Segment) = .empty,
     ancestors: [16]u64 = undefined,
 
@@ -256,7 +257,7 @@ const Reader = struct {
                     const code = previous.enumAt(0).?;
                     if (!std.ascii.eqlIgnoreCase(code, ".CONTINUOUS.") and vec.dot(r.segments.items[start - 1].tangent(1), r.segments.items[start].tangent(0)) < 1 - 1e-8) return r.bad(previous_id, .invalid_direction);
                 }
-                if (i + 1 == segments.len and !open and vec.distance(r.segments.items[begin].a, r.segments.items[r.segments.items.len - 1].b) > 1e-7) {
+                if (i + 1 == segments.len and !open and vec.distance(r.segments.items[begin].a, r.segments.items[r.segments.items.len - 1].b) > r.join_tolerance) {
                     // Existing best-effort contract: retain explicit bounded
                     // geometry, report the contradictory declaration as partial.
                     diag.noteDetail(r.issues, .invalid_geometry, .invalid_composite_closure, seg.id);
@@ -330,17 +331,25 @@ fn wholeRailInDegrees(r: *Reader, solid: Entity, domain: f64) bool {
 const Station = struct { point: V, incoming: V, outgoing: V };
 
 fn buildImpl(r: *Reader, alloc: std.mem.Allocator, solid: Entity, transform: mapping.Mat4, quality: ?quality_mod.Resolved, localize: bool) Error!Result {
-    if (solid.args.len != 5) return r.bad(solid.id, .invalid_attribute);
+    const polygonal = solid.isType("IFCSWEPTDISKSOLIDPOLYGONAL");
+    if (solid.args.len != @as(usize, if (polygonal) 6 else 5)) return r.bad(solid.id, .invalid_attribute);
+    if (polygonal and solid.args[5].value != .omitted) {
+        const fillet = solid.args[5].value.asReal() orelse return r.bad(solid.id, .invalid_dimension);
+        if (!std.math.isFinite(fillet) or fillet < 0) return r.bad(solid.id, .invalid_dimension);
+        if (fillet > 0) return r.unsupported(solid.id, .unsupported_curve);
+    }
     const radius = solid.args[1].value.asReal() orelse return r.bad(solid.id, .invalid_dimension);
     const inner: ?f64 = if (solid.args[2].value == .omitted) null else solid.args[2].value.asReal() orelse return r.bad(solid.id, .invalid_dimension);
     if (!std.math.isFinite(radius) or radius <= 0) return r.bad(solid.id, .invalid_dimension);
     if (inner) |v| if (!std.math.isFinite(v) or v <= 0 or v >= radius) return r.bad(solid.id, .invalid_dimension);
+    // Apply the same tolerance to internal joins and end-to-start closure.
+    r.join_tolerance = mapping.sourceTolerance(r.file, &.{}, radius);
     try r.curve(try r.ref(solid, 0), 0);
     const segments = r.segments.items;
     if (segments.len == 0) return r.bad(solid.id, .too_few_points);
     var domain: f64 = 0;
     for (segments, 0..) |s, i| {
-        if (i > 0 and vec.distance(segments[i - 1].b, s.a) > 1e-7) return r.bad(solid.id, .disconnected_directrix);
+        if (i > 0 and vec.distance(segments[i - 1].b, s.a) > r.join_tolerance) return r.bad(solid.id, .disconnected_directrix);
         if (s.arc) |c| if (vec.length(c.x) <= radius) return r.bad(solid.id, .bend_radius);
         domain += s.domain;
     }
@@ -377,7 +386,7 @@ fn buildImpl(r: *Reader, alloc: std.mem.Allocator, solid: Entity, transform: map
         }
         cursor += s.domain;
     }
-    const closed = stations.items.len > 2 and vec.distance(stations.items[0].point, stations.items[stations.items.len - 1].point) <= 1e-7;
+    const closed = stations.items.len > 2 and vec.distance(stations.items[0].point, stations.items[stations.items.len - 1].point) <= r.join_tolerance;
     if (closed) {
         stations.items[0].incoming = stations.items[stations.items.len - 1].incoming;
         _ = stations.pop();
@@ -559,5 +568,70 @@ fn checkIntersections(r: *Reader, stations: []const Station, closed: bool, id: u
             }
             if (@min(@min(pointSegmentDistance(a, c, d), pointSegmentDistance(b, c, d)), @min(pointSegmentDistance(c, a, b), pointSegmentDistance(d, a, b))) <= tolerance) return r.bad(id, .self_intersecting_loop);
         }
+    }
+}
+
+test "polygonal disk mitres a corner only without a fillet" {
+    const src = @import("../testing/step_fixture.zig").document("IFC4", &.{
+        "#1=IFCCARTESIANPOINT((0.,0.,0.));#2=IFCCARTESIANPOINT((1.,0.,0.));#3=IFCCARTESIANPOINT((1.,1.,0.));",
+        "#4=IFCPOLYLINE((#1,#2,#3));#5=IFCSWEPTDISKSOLIDPOLYGONAL(#4,0.1,$,$,$,$);",
+        "#6=IFCSWEPTDISKSOLIDPOLYGONAL(#4,0.1,$,$,$,0.2);",
+    });
+    var file = try @import("../parser/parser.zig").parseBytes(std.testing.allocator, src, "polygonal-disk.ifc");
+    defer file.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var issues: diag.Issues = .{};
+    const a = arena.allocator();
+    try std.testing.expect(try build(&file, a, a, file.byId(5).?, .identity(), null, false, &issues) != null);
+    try std.testing.expect(try build(&file, a, a, file.byId(6).?, .identity(), null, false, &issues) == null);
+    try std.testing.expect(issues.has(.unsupported_item));
+}
+
+test "swept disk distinguishes an open rail from a closed one across project units" {
+    const Model = @import("boolean_model.zig").Model;
+    const a = std.testing.allocator;
+    for ([_]f64{ 1000, 1, 0.001 }) |scale| {
+        var model = try Model.init(a);
+        defer model.text.deinit();
+        _ = try model.add("IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,{d:.15},#3,$)", .{scale * 1e-9});
+        const prefix: []const u8 = if (scale > 1) ".MILLI." else if (scale < 1) ".KILO." else "$";
+        const length = try model.add("IFCSIUNIT(*,.LENGTHUNIT.,{s},.METRE.)", .{prefix});
+        const units = try model.add("IFCUNITASSIGNMENT((#{d}))", .{length});
+        _ = try model.add("IFCPROJECT('project',$,$,$,$,$,$,(#100),#{d})", .{units});
+        for ([_]f64{ 5e-10, 5e-5 }) |gap| {
+            const rail = try model.polyline(&.{ 2, try model.point(.{ scale, 0, 0 }), try model.point(.{ scale, scale, 0 }), try model.point(.{ 0, scale, 0 }), try model.point(.{ 0, gap * scale, 0 }) });
+            const id = try model.add("IFCSWEPTDISKSOLID(#{d},{d:.15},$,$,$)", .{ rail, scale * 1e-5 });
+            var file = try model.parse();
+            defer file.deinit();
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            const scratch = arena.allocator();
+            const result = (try build(&file, scratch, scratch, file.byId(id).?, .identity(), null, true, null)) orelse return error.TestUnexpectedResult;
+            // Two end caps add two (sides - 2) triangle fans in place of a strip.
+            try std.testing.expectEqual(if (gap < 1e-9) 2 * result.mesh.nv else 2 * result.mesh.nv - 4, result.mesh.nt);
+        }
+    }
+}
+
+test "a composite disk rail accepts only gaps within source precision" {
+    inline for (.{ "13.000005", "13.001" }, 0..) |z, i| {
+        const src = @import("../testing/step_fixture.zig").document("IFC4", &.{
+            "#1=IFCCARTESIANPOINT((1.,2.,3.));#2=IFCCARTESIANPOINT((1.,2.,13.));",
+            "#3=IFCAXIS2PLACEMENT3D(#1,$,$);#4=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#3,$);",
+            "#5=IFCCARTESIANPOINT((0.,0.));#6=IFCAXIS2PLACEMENT2D(#5,$);#7=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Plan',2,1.E-9,#6,$);",
+            "#10=IFCCOMPOSITECURVE((#11,#12),.F.);#11=IFCCOMPOSITECURVESEGMENT(.CONTINUOUS.,.T.,#13);",
+            "#12=IFCCOMPOSITECURVESEGMENT(.DISCONTINUOUS.,.T.,#14);#13=IFCPOLYLINE((#1,#2));",
+            "#14=IFCPOLYLINE((#15,#16));#15=IFCCARTESIANPOINT((1.,2.," ++ z ++ "));#16=IFCCARTESIANPOINT((1.,2.,23.));",
+            "#17=IFCSWEPTDISKSOLID(#10,2.,$,$,$);",
+        });
+        var file = try @import("../parser/parser.zig").parseBytes(std.testing.allocator, src, "rail-gap.ifc");
+        defer file.deinit();
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var issues: diag.Issues = .{};
+        const result = try build(&file, arena.allocator(), arena.allocator(), file.byId(17).?, .identity(), null, false, &issues);
+        try std.testing.expectEqual(i == 0, result != null);
+        if (i != 0) try std.testing.expectEqual(.disconnected_directrix, issues.cause_details[0]);
     }
 }

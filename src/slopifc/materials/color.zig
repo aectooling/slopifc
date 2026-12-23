@@ -15,22 +15,81 @@ pub const Color = struct {
     name: []const u8 = "default",
 };
 
+/// Each continuation geometry follows its preceding colour partition in
+/// geometry order, with identical occurrence transforms and entity IDs.
+pub const face_continuation: u8 = 0x10;
+
+/// Borrowed face-to-palette mapping. Only complete, valid maps participate.
+pub const FaceColors = struct {
+    palette: []const Argument,
+    indices: []const Argument,
+    opacity: f32,
+
+    pub fn at(self: FaceColors, face: usize) Color {
+        const row = self.palette[@intCast(self.indices[face].value.integer - 1)].value.list;
+        return .{
+            .r = @floatCast(row[0].value.asReal().?),
+            .g = @floatCast(row[1].value.asReal().?),
+            .b = @floatCast(row[2].value.asReal().?),
+            .a = self.opacity,
+        };
+    }
+
+    fn read(file: *const IfcFile, map: EntityInstance) ?FaceColors {
+        const item = file.refAt(map, 0) orelse return null;
+        const face_column: usize = if (item.isType("IFCTRIANGULATEDFACESET")) 3 else if (item.isType("IFCPOLYGONALFACESET")) 2 else return null;
+        const indices = map.listAt(3) orelse return null;
+        if (indices.len == 0) return null;
+        // Source-backed topology has no materialized aggregate. The prepared
+        // mesh stage validates its face count before applying a partition.
+        if (item.listAt(face_column)) |faces| {
+            if (indices.len != faces.len) return null;
+        } else if (file.cursorById(item.id) == null) return null;
+        const rgb = file.refAt(map, 2) orelse return null;
+        if (!rgb.isType("IFCCOLOURRGBLIST")) return null;
+        const palette = rgb.listAt(0) orelse return null;
+        const alpha = switch (map.args[1].value) {
+            .omitted => 1,
+            else => map.args[1].value.asReal() orelse return null,
+        };
+        if (!(alpha >= 0 and alpha <= 1)) return null;
+        for (indices) |arg| {
+            if (arg.value != .integer or arg.value.integer < 1 or arg.value.integer > palette.len) return null;
+            const row = palette[@intCast(arg.value.integer - 1)].value.asList() orelse return null;
+            if (row.len != 3) return null;
+            for (row) |component| {
+                const v = component.value.asReal() orelse return null;
+                if (!(v >= 0 and v <= 1)) return null;
+            }
+        }
+        return .{ .palette = palette, .indices = indices, .opacity = @floatCast(alpha) };
+    }
+
+    fn uniform(self: FaceColors) ?Color {
+        for (self.indices[1..]) |arg| if (arg.value.integer != self.indices[0].value.integer) return null;
+        return self.at(0);
+    }
+};
+
 /// Inverted lookup for bulk export. `SLOPIFC_NO_COLOR_INDEX=1` disables indexing.
 pub const ColorIndex = struct {
-    by_product: std.AutoHashMapUnmanaged(u64, Color) = .empty,
+    /// A material without a display colour still overrides the type material.
+    by_product: std.AutoHashMapUnmanaged(u64, ?Color) = .empty,
     by_item: std.AutoHashMapUnmanaged(u64, Color) = .empty,
+    by_face: std.AutoHashMapUnmanaged(u64, FaceColors) = .empty,
     /// When false, `colorFor`/`colorForItem` fall back to linear scans.
     use_index: bool = true,
 
     pub fn deinit(self: *ColorIndex, a: std.mem.Allocator) void {
         self.by_product.deinit(a);
         self.by_item.deinit(a);
+        self.by_face.deinit(a);
     }
 
     pub fn build(file: *const IfcFile, a: std.mem.Allocator) !ColorIndex {
         if (!builtin.target.cpu.arch.isWasm()) {
             if (std.c.getenv("SLOPIFC_NO_COLOR_INDEX")) |s| {
-                if (s[0] != 0 and s[0] != '0') return .{ .use_index = false };
+                if (s[0] != 0 and s[0] != '0') return buildLinear(file, a);
             }
         }
 
@@ -41,24 +100,37 @@ pub const ColorIndex = struct {
         defer by_material.deinit(a);
         try indexMaterialColors(file, a, &by_material);
 
-        var rel_it = file.byType("IFCRELASSOCIATESMATERIAL");
-        while (rel_it.next()) |rel| {
-            const mat_ref = relatingMaterialRef(rel) orelse continue;
-            const mat_inst = file.byId(mat_ref) orelse continue;
-            const mat = collapseToMaterial(file, mat_inst) orelse continue;
-            const color = by_material.get(mat.id) orelse continue;
-            if (rel.args.len < 5) continue;
-            const items = switch (rel.args[4].value) {
-                .list => |l| l,
-                else => continue,
-            };
-            for (items) |arg| {
-                const pid = switch (arg.value) {
-                    .ref_ => |r| r,
+        if (by_material.count() != 0) {
+            var rel_it = file.byType("IFCRELASSOCIATESMATERIAL");
+            while (rel_it.next()) |rel| {
+                const mat_ref = relatingMaterialRef(rel) orelse continue;
+                const mat_inst = file.byId(mat_ref) orelse continue;
+                const color = if (collapseToMaterial(file, mat_inst)) |mat| by_material.get(mat.id) else null;
+                if (rel.args.len < 5) continue;
+                const items = switch (rel.args[4].value) {
+                    .list => |l| l,
                     else => continue,
                 };
-                const gop = try self.by_product.getOrPut(a, pid);
-                if (!gop.found_existing) gop.value_ptr.* = color;
+                for (items) |arg| {
+                    const pid = switch (arg.value) {
+                        .ref_ => |r| r,
+                        else => continue,
+                    };
+                    const gop = try self.by_product.getOrPut(a, pid);
+                    if (!gop.found_existing or gop.value_ptr.* == null) gop.value_ptr.* = color;
+                }
+            }
+
+            // Resolve occurrences only after indexing all explicit associations.
+            var types = file.byType("IFCRELDEFINESBYTYPE");
+            while (types.next()) |rel| {
+                const type_id = rel.refIdAt(5) orelse continue;
+                const color = (self.by_product.get(type_id) orelse continue) orelse continue;
+                for (rel.listAt(4) orelse continue) |arg| {
+                    const id = arg.value.asRef() orelse continue;
+                    const slot = try self.by_product.getOrPut(a, id);
+                    if (!slot.found_existing) slot.value_ptr.* = color;
+                }
             }
         }
 
@@ -75,12 +147,79 @@ pub const ColorIndex = struct {
             }
         }
 
+        var maps = file.byType("IFCINDEXEDCOLOURMAP");
+        while (maps.next()) |map| {
+            const id = map.refIdAt(0) orelse continue;
+            if (self.by_item.contains(id) or self.by_face.contains(id)) continue;
+            const faces = FaceColors.read(file, map) orelse continue;
+            if (faces.uniform()) |c| {
+                try self.by_item.put(a, id, c);
+            } else try self.by_face.put(a, id, faces);
+        }
+        try self.indexLayers(file, a);
         return self;
+    }
+
+    // A mixed palette is geometry input, not a scalar lookup. Retain it
+    // even when the diagnostic linear-scan mode disables colour caches.
+    fn buildLinear(file: *const IfcFile, a: std.mem.Allocator) !ColorIndex {
+        var self: ColorIndex = .{ .use_index = false };
+        errdefer self.deinit(a);
+        var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        defer seen.deinit(a);
+        var maps = file.byType("IFCINDEXEDCOLOURMAP");
+        while (maps.next()) |map| {
+            const id = map.refIdAt(0) orelse continue;
+            if (seen.contains(id)) continue;
+            const faces = FaceColors.read(file, map) orelse continue;
+            try seen.put(a, id, {});
+            if (faces.uniform() == null and styledItemScan(file, id) == null)
+                try self.by_face.put(a, id, faces);
+        }
+        return self;
+    }
+
+    fn indexLayers(self: *ColorIndex, file: *const IfcFile, a: std.mem.Allocator) !void {
+        // Collect only items of styled representations. Applying inheritance
+        // after direct assignments makes precedence independent of STEP order.
+        var owner: std.AutoHashMapUnmanaged(u64, u64) = .empty;
+        defer owner.deinit(a);
+        var layers = file.byType("IFCPRESENTATIONLAYERWITHSTYLE");
+        while (layers.next()) |layer| {
+            const c = findStyle(file, layer.listAt(7) orelse continue) orelse continue;
+            for (layer.listAt(2) orelse continue) |arg| {
+                const id = arg.value.asRef() orelse continue;
+                if (self.by_item.contains(id) or self.by_face.contains(id)) continue;
+                try self.by_item.put(a, id, c);
+                const target = file.byId(id) orelse continue;
+                if (!target.isType("IFCSHAPEREPRESENTATION")) continue;
+                for (target.listAt(3) orelse continue) |member| {
+                    try owner.put(a, member.value.asRef() orelse continue, id);
+                }
+            }
+        }
+        if (owner.count() == 0) return;
+        // Item lookups lack representation context. Avoid leaking a layer
+        // to another use of the same item, including an unstyled sibling.
+        var representations = file.byType("IFCSHAPEREPRESENTATION");
+        while (representations.next()) |repr| {
+            for (repr.listAt(3) orelse continue) |member| {
+                const id = member.value.asRef() orelse continue;
+                if ((owner.get(id) orelse continue) != repr.id) _ = owner.remove(id);
+            }
+        }
+        var it = owner.iterator();
+        while (it.next()) |entry| {
+            const id = entry.key_ptr.*;
+            if (self.by_item.contains(id) or self.by_face.contains(id)) continue;
+            const c = self.by_item.get(entry.value_ptr.*).?;
+            try self.by_item.put(a, id, c);
+        }
     }
 
     pub fn colorFor(self: *const ColorIndex, file: *const IfcFile, product_id: u64) ?Color {
         if (!self.use_index) return colorForScan(file, product_id);
-        return self.by_product.get(product_id);
+        return self.by_product.get(product_id) orelse null;
     }
 
     pub fn colorForItem(self: *const ColorIndex, file: *const IfcFile, item_id: u64) ?Color {
@@ -98,21 +237,34 @@ pub fn colorForItem(file: *const IfcFile, item_id: u64) ?Color {
 }
 
 fn colorForScan(file: *const IfcFile, product_id: u64) ?Color {
+    return associatedColor(file, product_id, true);
+}
+
+fn associatedColor(file: *const IfcFile, product_id: u64, inherit: bool) ?Color {
+    var assigned = false;
     var rel_it = file.byType("IFCRELASSOCIATESMATERIAL");
     while (rel_it.next()) |rel| {
         if (!relTargetsProduct(rel, product_id)) continue;
         const mat_ref = relatingMaterialRef(rel) orelse continue;
         const mat_inst = file.byId(mat_ref) orelse continue;
+        assigned = true;
         if (collapseToMaterial(file, mat_inst)) |mat| {
             if (materialColor(file, mat)) |c| return c;
         }
     }
 
-    // No product-level material association.
+    if (!assigned and inherit) {
+        var types = file.byType("IFCRELDEFINESBYTYPE");
+        while (types.next()) |rel| {
+            if (!relTargetsProduct(rel, product_id)) continue;
+            const type_id = rel.refIdAt(5) orelse continue;
+            if (associatedColor(file, type_id, false)) |color| return color;
+        }
+    }
     return null;
 }
 
-fn colorForItemScan(file: *const IfcFile, item_id: u64) ?Color {
+fn styledItemScan(file: *const IfcFile, item_id: u64) ?Color {
     var it = file.byType("IFCSTYLEDITEM");
     while (it.next()) |si| {
         if (si.args.len < 1) continue;
@@ -122,6 +274,34 @@ fn colorForItemScan(file: *const IfcFile, item_id: u64) ?Color {
         };
         if (target != item_id) continue;
         if (findStyleOnStyledItem(file, si)) |c| return c;
+    }
+    return null;
+}
+
+fn colorForItemScan(file: *const IfcFile, item_id: u64) ?Color {
+    if (styledItemScan(file, item_id)) |c| return c;
+    var maps = file.byType("IFCINDEXEDCOLOURMAP");
+    while (maps.next()) |map| {
+        if (map.refIdAt(0) != item_id) continue;
+        if (FaceColors.read(file, map)) |faces| return faces.uniform();
+    }
+    if (file.byType("IFCPRESENTATIONLAYERWITHSTYLE").count() == 0) return null;
+    if (layerScan(file, item_id)) |c| return c;
+    var owner: ?u64 = null;
+    var representations = file.byType("IFCSHAPEREPRESENTATION");
+    while (representations.next()) |repr| {
+        if (!listContainsRef(repr.listAt(3) orelse continue, item_id)) continue;
+        if (owner != null) return null;
+        owner = repr.id;
+    }
+    return layerScan(file, owner orelse return null);
+}
+
+fn layerScan(file: *const IfcFile, item_id: u64) ?Color {
+    var layers = file.byType("IFCPRESENTATIONLAYERWITHSTYLE");
+    while (layers.next()) |layer| {
+        if (!listContainsRef(layer.listAt(2) orelse continue, item_id)) continue;
+        if (findStyle(file, layer.listAt(7) orelse continue)) |c| return c;
     }
     return null;
 }
@@ -329,11 +509,10 @@ fn findStyleOnRepresentation(file: *const IfcFile, repr: EntityInstance) ?Color 
 }
 
 fn findStyleOnStyledItem(file: *const IfcFile, item: EntityInstance) ?Color {
-    if (item.args.len < 2) return null;
-    const styles = switch (item.args[1].value) {
-        .list => |l| l,
-        else => return null,
-    };
+    return findStyle(file, item.listAt(1) orelse return null);
+}
+
+fn findStyle(file: *const IfcFile, styles: []const Argument) ?Color {
     for (styles) |sa_arg| {
         const r = switch (sa_arg.value) {
             .ref_ => |x| x,
@@ -546,6 +725,13 @@ test "color: material associations and item styles match scans in IFC4 and IFC4X
             "#96=IFCBEAM('GUID96',$,'Cyclic usage',$,$,$,$,$,.BEAM.);",
             "#97=IFCBEAM('GUID97',$,'Wrong usage target',$,$,$,$,$,.BEAM.);",
             "#98=IFCBEAM('GUID98',$,'Invalid profiles',$,$,$,$,$,.BEAM.);",
+            "#110=IFCBEAMTYPE('GUID110',$,$,$,$,$,$,$,$,.BEAM.);",
+            "#111=IFCBEAM('GUID111',$,$,$,$,$,$,$,.BEAM.);",
+            "#112=IFCBEAM('GUID112',$,$,$,$,$,$,$,.BEAM.);",
+            "#113=IFCRELDEFINESBYTYPE('GUID113',$,$,$,(#111,#112),#110);",
+            "#114=IFCRELASSOCIATESMATERIAL('GUID114',$,$,$,(#110),#30);",
+            "#115=IFCMATERIAL('Unstyled',$,$);",
+            "#116=IFCRELASSOCIATESMATERIAL('GUID116',$,$,$,(#112),#115);",
             "#100=IFCRELASSOCIATESMATERIAL('GUID100',$,$,$,(#90),#70);",
             "#101=IFCRELASSOCIATESMATERIAL('GUID101',$,$,$,(#91),#71);",
             "#102=IFCRELASSOCIATESMATERIAL('GUID102',$,$,$,(#92),#72);",
@@ -564,11 +750,11 @@ test "color: material associations and item styles match scans in IFC4 and IFC4X
         try std.testing.expect(index.use_index);
 
         const expected = Color{ .r = 1.0, .g = 0.0, .b = 0.0, .a = 0.75, .name = "Red paint" };
-        for ([_]u64{ 20, 21, 22, 23, 24, 26, 27, 90, 91, 92, 93, 94, 95 }) |product_id| {
+        for ([_]u64{ 20, 21, 22, 23, 24, 26, 27, 90, 91, 92, 93, 94, 95, 111 }) |product_id| {
             try std.testing.expectEqualDeep(expected, index.colorFor(&file, product_id).?);
             try std.testing.expectEqualDeep(expected, colorFor(&file, product_id).?);
         }
-        for ([_]u64{ 25, 28, 29, 96, 97, 98 }) |product_id| {
+        for ([_]u64{ 25, 28, 29, 96, 97, 98, 112 }) |product_id| {
             try std.testing.expect(index.colorFor(&file, product_id) == null);
             try std.testing.expect(colorFor(&file, product_id) == null);
         }
@@ -576,5 +762,48 @@ test "color: material associations and item styles match scans in IFC4 and IFC4X
         const item = index.colorForItem(&file, 50).?;
         try std.testing.expectEqualDeep(item, colorForItem(&file, 50).?);
         try std.testing.expectEqualDeep(Color{ .r = 1.0, .g = 0.0, .b = 0.0, .a = 0.75, .name = "red" }, item);
+    }
+}
+
+test "color: representation layers respect shared items, direct layers and face palettes in both modes" {
+    const a = std.testing.allocator;
+    const src = @import("../testing/step_fixture.zig").document("IFC4", &.{
+        "#1=IFCCOLOURRGB($,1.,0.,0.);",
+        "#2=IFCSURFACESTYLESHADING(#1,$);",
+        "#3=IFCSURFACESTYLE('red',.BOTH.,(#2));",
+        "#4=IFCCOLOURRGB($,0.,1.,0.);",
+        "#5=IFCSURFACESTYLESHADING(#4,$);",
+        "#6=IFCSURFACESTYLE('green',.BOTH.,(#5));",
+        "#10=IFCEXTRUDEDAREASOLID($,$,$,$);",
+        "#11=IFCEXTRUDEDAREASOLID($,$,$,$);",
+        "#12=IFCMAPPEDITEM($,$);",
+        "#13=IFCTRIANGULATEDFACESET($,$,.F.,((1,2,3),(1,3,4)),$);",
+        "#14=IFCTRIANGULATEDFACESET($,$,.F.,((1,2,3),(1,3,4)),$);",
+        "#15=IFCTRIANGULATEDFACESET($,$,.F.,((1,2,3),(1,3,4)),$);",
+        "#20=IFCSHAPEREPRESENTATION($,'Body',$,(#10,#11,#12,#13,#14,#15));",
+        "#21=IFCSHAPEREPRESENTATION($,'Body',$,(#11));",
+        "#22=IFCPRESENTATIONLAYERWITHSTYLE('Representation',$,(#20),$,.T.,.F.,.F.,(#3));",
+        "#23=IFCPRESENTATIONLAYERWITHSTYLE('Items',$,(#10,#13),$,.T.,.F.,.F.,(#6));",
+        "#24=IFCCOLOURRGBLIST(((0.,0.,1.),(1.,1.,0.)));",
+        "#25=IFCINDEXEDCOLOURMAP(#13,$,#24,(1,2));",
+        "#26=IFCINDEXEDCOLOURMAP(#14,$,#24,(1,1));",
+        "#27=IFCINDEXEDCOLOURMAP(#15,$,#24,(1,2));",
+        "#28=IFCSTYLEDITEM(#15,(#6),$);",
+    });
+    var file = try parser.parseBytes(a, src, "layers.ifc");
+    defer file.deinit();
+    var indexed = try ColorIndex.build(&file, a);
+    defer indexed.deinit(a);
+    var linear = try ColorIndex.buildLinear(&file, a);
+    defer linear.deinit(a);
+    for ([_]*const ColorIndex{ &indexed, &linear }) |idx| {
+        try std.testing.expectEqual(1, idx.colorForItem(&file, 10).?.g);
+        try std.testing.expect(idx.colorForItem(&file, 11) == null);
+        try std.testing.expectEqual(1, idx.colorForItem(&file, 12).?.r);
+        try std.testing.expect(idx.colorForItem(&file, 13) == null);
+        try std.testing.expectEqual(1, idx.by_face.count());
+        try std.testing.expectEqual(1, idx.by_face.get(13).?.at(0).b);
+        try std.testing.expectEqual(1, idx.colorForItem(&file, 14).?.b);
+        try std.testing.expectEqual(1, idx.colorForItem(&file, 15).?.g);
     }
 }

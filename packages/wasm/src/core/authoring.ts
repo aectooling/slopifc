@@ -66,6 +66,8 @@ export interface IfcStorey {
 export interface IfcAddStoreysOptions extends IfcMutationOptions {
   /** Existing IfcOwnerHistory Express ID, required in IFC2X3. */
   ownerHistory?: bigint | number
+  /** One compressed IFC GlobalId per storey, mutually exclusive with randomBytes. */
+  globalIds?: readonly string[]
   /** Sixteen bytes per storey plus sixteen for their aggregate relationship. Defaults to crypto.getRandomValues. */
   randomBytes?: Uint8Array
 }
@@ -163,7 +165,7 @@ export function encodeBootstrap(options: IfcBootstrapOptions, random: EditValue)
   ])
 }
 
-export function encodeStoreys(building: bigint | number, storeys: readonly IfcStorey[], owner: bigint | number | undefined, random: EditValue): EditValue {
+export function encodeStoreys(building: bigint | number, storeys: readonly IfcStorey[], owner: bigint | number | undefined, random: EditValue, stable = false, placements = false): EditValue {
   return list([
     { kind: 'ref', expressID: editEntityId(building) },
     owner === undefined ? omitted : { kind: 'ref', expressID: editEntityId(owner) },
@@ -174,5 +176,7 @@ export function encodeStoreys(building: bigint | number, storeys: readonly IfcSt
       return list([text(name), { kind: 'real64', value: elevation }])
     })),
     random,
+    { kind: 'boolean', value: stable },
+    { kind: 'boolean', value: placements },
   ])
 }

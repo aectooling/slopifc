@@ -140,7 +140,7 @@ export type { IfcAsyncGeometryBatchIterator } from './snapshot/session.types.js'
 
 export type * from './core/analytic.types.js'
 
-export type { EditValue, IfcDeleteOptions, IfcReferenceIndexInfo, IfcPropertyEditor, IfcRelationshipMembershipEdit, IfcPropertyScope, IfcOwnerHistory, IfcSingleValueProperty, IfcAddPropertySet, IfcPropertyEdit, IfcPullSave, IfcPullSaveState } from './core/property-editor.js'
+export type { EditValue, IfcBulkBuilders, IfcEditTransaction, IfcCreateAttributes, IfcDeleteOptions, IfcReferenceIndexInfo, IfcPropertyEditor, IfcRelationshipMembershipEdit, IfcPropertyScope, IfcOwnerHistory, IfcSingleValueProperty, IfcAddPropertySet, IfcPropertyEdit, IfcPullSave, IfcPullSaveState } from './core/property-editor.js'
 export type { IfcDeleteIndexBudget, IfcDeleteIndexInfo, IfcDeleteIndexPhase, IfcPrepareDeleteIndexOptions } from './core/delete-index.js'
 export type { IfcAuthoringSchema, IfcCreateModelOptions, IfcBootstrapOptions, IfcBootstrapOwner, IfcBootstrapResult, IfcLengthPrefix, IfcHeaderStamp, IfcStorey, IfcAddStoreysOptions } from './core/authoring.js'
 export type { IfcPlacedProduct, IfcProductGeometry, IfcProductDeletePlan, IfcDeletePlanRow } from './core/authoring.js'
@@ -149,7 +149,7 @@ export * from './core/coordinates.js'
 export type { IfcCreatedIdRange, IfcTriangleMeshColumns, IfcTriangleMeshMetrics, IfcTriangleMeshOptions, IfcTriangleMeshResult } from './core/triangle-meshes.js'
 export { IfcProfileKind, IfcSweepKind, IfcProductKind, IfcBrepItemKind, IfcBrepSurfaceKind, IfcBrepCurveKind, IfcBrepEncoding } from './core/builders.js'
 export type { IfcAnalyticBrepColumns, IfcAnalyticBrepOptions, IfcAnalyticBrepResult } from './core/builders.js'
-export type { IfcBuilderMetrics, IfcBuilderOptions, IfcBuilderResult, IfcFrameColumns, IfcMappedItemColumns, IfcMappedItemResult, IfcProductColumns, IfcProductResult, IfcSweptSolidColumns, IfcSweptSolidResult } from './core/builders.js'
+export type { IfcBuilderMetrics, IfcBuilderOptions, IfcBuilderResult, IfcFrameColumns, IfcMappedItemColumns, IfcMappedItemResult, IfcProductAttributes, IfcProductColumns, IfcProductResult, IfcSweptSolidColumns, IfcSweptSolidResult } from './core/builders.js'
 export type { EnterEditingOptions, IfcRevisionChange, IfcEditingState, IfcAttributeEdit, IfcDeleteTarget, IfcMutationResult, IfcClearHistoryPreflight } from './snapshot/editing.types.js'
 
 export type { IfcEditableProperty, IfcEditInspection } from './snapshot/edit-inspection.js'

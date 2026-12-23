@@ -49,16 +49,20 @@ pub fn pointFrame(file: *const IfcFile, expr: Entity) ?Mat4 {
 pub fn curveFrame(file: *const IfcFile, curve: Entity, station: f64) ?Mat4 {
     if (!std.math.isFinite(station) or station < 0) return null;
     if (curve.isType("IFCPOLYLINE")) return polyline(file, curve, station);
-    const gradient = curve.isType("IFCGRADIENTCURVE");
-    const base = if (gradient) file.refAt(curve, 2) orelse return null else curve;
+    const rolled = curve.isType("IFCSEGMENTEDREFERENCECURVE");
+    const grade = if (rolled) file.refAt(curve, 2) orelse return null else curve;
+    const gradient = grade.isType("IFCGRADIENTCURVE");
+    if (rolled and !gradient) return null;
+    const base = if (gradient) file.refAt(grade, 2) orelse return null else grade;
     if (!base.isType("IFCCOMPOSITECURVE")) return null;
     const h = horizontal(file, base, station) orelse return null;
-    const v = if (gradient) vertical(file, curve, station) orelse return null else Grade{};
+    const v = if (gradient) vertical(file, grade, station) orelse return null else Grade{};
     const x: V3 = .{ h.dir[0] * v.dir[0], h.dir[1] * v.dir[0], v.dir[1] };
     const y: V3 = .{ -h.dir[1], h.dir[0], 0 };
     const p: V3 = .{ h.xy[0], h.xy[1], v.height };
     for (p ++ x) |c| if (!std.math.isFinite(c)) return null;
-    return Mat4.fromBasis(.{ .origin = p, .x = x, .y = y, .z = vec.cross(x, y) });
+    const frame = Mat4.fromBasis(.{ .origin = p, .x = x, .y = y, .z = vec.cross(x, y) });
+    return if (rolled) cantFrame(file, curve, station, frame) else frame;
 }
 
 fn endSlack(station: f64) f64 {
@@ -182,7 +186,9 @@ fn spiralTurn(u: f64, start: f64, a: f64, sense: f64) f64 {
 
 const Grade = struct { height: f64 = 0, dir: V2 = .{ 1, 0 } };
 
-fn vertical(file: *const IfcFile, curve: Entity, station: f64) ?Grade {
+const StationSegment = struct { segment: Entity, frame: Mat4 };
+
+fn atStation(file: *const IfcFile, curve: Entity, station: f64, comptime dimension: usize) ?StationSegment {
     const refs = curve.listAt(0) orelse return null;
     if (refs.len > max_segments) return null;
     // Vertical placements use absolute horizontal distance and elevation.
@@ -192,15 +198,73 @@ fn vertical(file: *const IfcFile, curve: Entity, station: f64) ?Grade {
     for (refs) |ref| {
         const s = file.byId(ref.value.asRef() orelse return null) orelse return null;
         if (!s.isType("IFCCURVESEGMENT")) return null;
-        const m = placement(file, s) orelse return null;
+        const axis = file.refAt(s, 1) orelse return null;
+        if (!axis.isType(if (dimension == 3) "IFCAXIS2PLACEMENT3D" else "IFCAXIS2PLACEMENT2D")) return null;
+        const m = mapping.strictAxisPlacementTransform(file, axis.id) orelse return null;
         if (m.m[3] > station) break;
         if (active != null and m.m[3] < frame.m[3]) return null;
         active = s;
         frame = m;
     }
-    const s = active orelse return null;
-    _ = length(s, 2) orelse return null;
+    return .{ .segment = active orelse return null, .frame = frame };
+}
+
+// For constant cant the segment location stores station and the mean rail
+// lift. Its axis is the rolled up-vector in the underlying grade frame.
+fn cantFrame(file: *const IfcFile, curve: Entity, station: f64, base: Mat4) ?Mat4 {
+    const part = atStation(file, curve, station, 3) orelse return null;
+    const m = part.frame.m;
+    const parent = parentCurve(file, part.segment) orelse return null;
+    if (!parent.isType("IFCLINE") or length(part.segment, 2) == null) return null;
+    const span = length(part.segment, 3) orelse return null;
+    if (station - m[3] > @abs(span) + endSlack(station)) return null;
+    if (@abs(m[0] - 1) > 1e-12 or m[11] != 0) return null;
+    var rotation = part.frame;
+    rotation.m[3] = 0;
+    rotation.m[7] = 0;
+    rotation.m[11] = m[7];
+    return Mat4.mul(base, rotation);
+}
+
+// A road grade uses linear X and quadratic Y, with the segment frame
+// specifying its initial tangent. SegmentLength is arc length, not run.
+fn parabolicGrade(file: *const IfcFile, parent: Entity, frame: Mat4, start: f64, span: f64, station: f64) ?Grade {
+    if (start != 0 or span < 0 or (parent.valueAt(3) orelse return null) != .omitted) return null;
+    const axis = file.refAt(parent, 0) orelse return null;
+    if (!axis.isType("IFCAXIS2PLACEMENT2D")) return null;
+    // This evaluator handles only the canonical local polynomial. The
+    // segment placement supplies its origin and forward tangent in station space.
+    const parent_frame = mapping.strictAxisPlacementTransform(file, axis.id) orelse return null;
+    if (!parent_frame.isIdentity() or !(frame.m[0] > 0)) return null;
+    const x = parent.listAt(1) orelse return null;
+    const y = parent.listAt(2) orelse return null;
+    if (x.len != 2 or y.len != 3) return null;
+    if ((x[0].value.asReal() orelse return null) != 0 or (y[0].value.asReal() orelse return null) != 0) return null;
+    const scale = x[1].value.asReal() orelse return null;
+    if (!(scale > 0)) return null;
+    const slope = (y[1].value.asReal() orelse return null) / scale;
+    const rate = 2 * (y[2].value.asReal() orelse return null) / (scale * scale);
+    if (!std.math.isFinite(rate) or @abs(frame.m[4] - slope * frame.m[0]) > 1e-9) return null;
+    const run = station - frame.m[3];
+    const end = slope + rate * run;
+    const norm = @sqrt(1 + end * end);
+    const initial = @sqrt(1 + slope * slope);
+    const distance = if (@abs(end - slope) < 1e-7)
+        0.5 * run * (initial + norm)
+    else
+        (end * norm - slope * initial + std.math.asinh(end) - std.math.asinh(slope)) / (2 * rate);
+    if (!std.math.isFinite(distance) or distance > span + endSlack(station)) return null;
+    return .{ .height = frame.m[7] + run * (slope + end) * 0.5, .dir = .{ 1 / norm, end / norm } };
+}
+
+fn vertical(file: *const IfcFile, curve: Entity, station: f64) ?Grade {
+    const part = atStation(file, curve, station, 2) orelse return null;
+    const s = part.segment;
+    const frame = part.frame;
+    const start = length(s, 2) orelse return null;
     const span = length(s, 3) orelse return null;
+    const source = file.refAt(s, 4) orelse return null;
+    if (source.isType("IFCPOLYNOMIALCURVE")) return parabolicGrade(file, source, frame, start, span, station);
     const parent = parentCurve(file, s) orelse return null;
     const dx = station - frame.m[3];
     const c = frame.m[0];
@@ -290,4 +354,31 @@ test "linear axis uses 3D distance on a two-point directrix including an extende
     const frame = curveFrame(&file, file.byId(3).?, 6).?;
     try expectVec(.{ 3.6, 0, 4.8 }, frame.transformPoint(.{ 0, 0, 0 }));
     try std.testing.expect(curveFrame(&file, file.byId(4).?, 0) == null);
+}
+
+test "parabolic grade requires a canonical parent and forward station tangent" {
+    const src = step_fixture.document("IFC4X3_ADD2", &.{
+        "#1=IFCCARTESIANPOINT((0.,0.));",
+        "#2=IFCAXIS2PLACEMENT2D(#1,$);",
+        "#3=IFCCARTESIANPOINT((10.,5.));",
+        "#4=IFCAXIS2PLACEMENT2D(#3,$);",
+        "#5=IFCDIRECTION((0.,1.));",
+        "#6=IFCAXIS2PLACEMENT2D(#1,#5);",
+        "#7=IFCDIRECTION((-1.,0.));",
+        "#8=IFCAXIS2PLACEMENT2D(#3,#7);",
+        "#9=IFCPOLYNOMIALCURVE(#2,(0.,1.),(0.,0.,0.25),$);",
+        "#10=IFCPOLYNOMIALCURVE(#4,(0.,1.),(0.,0.,0.25),$);",
+        "#11=IFCPOLYNOMIALCURVE(#6,(0.,1.),(0.,0.,0.25),$);",
+        "#12=IFCPOLYNOMIALCURVE(#2,(1.,1.),(0.,0.,0.25),$);",
+        "#13=IFCPOLYNOMIALCURVE(#2,(0.,1.),(1.,0.,0.25),$);",
+    });
+    var file = try parser.parseBytes(std.testing.allocator, src, "grade.ifc");
+    defer file.deinit();
+    const forward = mapping.strictAxisPlacementTransform(&file, 4).?;
+    const reverse = mapping.strictAxisPlacementTransform(&file, 8).?;
+    const grade = parabolicGrade(&file, file.byId(9).?, forward, 0, 5, 12).?;
+    try std.testing.expectApproxEqAbs(@as(f64, 6), grade.height, 1e-12);
+    try std.testing.expect(parabolicGrade(&file, file.byId(9).?, reverse, 0, 5, 12) == null);
+    for ([_]u64{ 10, 11, 12, 13 }) |id|
+        try std.testing.expect(parabolicGrade(&file, file.byId(id).?, forward, 0, 5, 12) == null);
 }

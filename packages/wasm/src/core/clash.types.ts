@@ -38,7 +38,9 @@ export interface IfcClashOptions {
   setA?: readonly IfcClashSetEntry[]
   setB?: readonly IfcClashSetEntry[]
   exclusionFlags?: number
+  /** Maximum work units per run. Defaults to 50,000,000. */
   workBudget?: number
+  /** Budget for clash detection and live geometry preparation. Defaults to 128 MiB. */
   memoryLimitBytes?: number
   maxFindings?: number
   strictComplete?: boolean

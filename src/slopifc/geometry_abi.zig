@@ -66,7 +66,11 @@ pub fn decode(options: ?*const Options) error{InvalidOptions}!Decoded {
 }
 
 pub fn fail(err: anyerror) u32 {
-    if (err != error.UnreadableRecord) c.setLastError("geometry preparation failed: {s}", .{@errorName(err)});
+    switch (err) {
+        error.UnreadableRecord => {},
+        error.GeometryTooLarge => c.setLastError("geometry preparation failed: GeometryTooLarge. Check coordinate range and the 512 MiB render data limit. Adjust GeometryOptions.CurveQuality, select fewer products or use geometry batches.", .{}),
+        else => c.setLastError("geometry preparation failed: {s}", .{@errorName(err)}),
+    }
     return switch (err) {
         error.InvalidOptions => 1,
         error.UnsupportedSchema, error.Parse, error.UnreadableRecord => 3,
@@ -127,6 +131,10 @@ fn parsed(file: *File, report: ?*reports.diagnostics.Report) !*IfcFile {
         if (report) |r| r.fatal(if (err == error.OutOfMemory) .out_of_memory else .invalid_geometry);
         return err;
     };
+}
+
+pub export fn slopifc_geometry_opening_fallbacks(result: ?*const geometry.Result) u64 {
+    return if (result) |r| r.products.opening_fallbacks else 0;
 }
 
 /// Borrowed until geometry_close, regardless of the source file's lifetime.

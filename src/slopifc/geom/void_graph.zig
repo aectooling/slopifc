@@ -1,4 +1,4 @@
-//! IfcRelVoidsElement host-to-opening lookup for geometry subtraction.
+//! Product relationships for additive and subtractive geometry features.
 
 const std = @import("std");
 
@@ -7,6 +7,36 @@ const ifc_file_mod = @import("../parser/ifc_file.zig");
 
 const EntityInstance = entity_mod.EntityInstance;
 const IfcFile = ifc_file_mod.IfcFile;
+
+/// Projections belong to their host, but unlike openings they are never
+/// inherited by its decomposed parts or disabled by the opening options.
+pub const Projections = struct {
+    hosts: std.AutoHashMapUnmanaged(u64, std.ArrayList(EntityInstance)) = .empty,
+    features: std.AutoHashMapUnmanaged(u64, void) = .empty,
+
+    pub fn init(file: *const IfcFile, a: std.mem.Allocator) !Projections {
+        var result: Projections = .{};
+        errdefer result.deinit(a);
+        var relations = file.byType("IFCRELPROJECTSELEMENT");
+        while (relations.next()) |rel| {
+            const host = file.refAt(rel, 4) orelse continue;
+            const feature = file.refAt(rel, 5) orelse continue;
+            if (!feature.isType("IFCPROJECTIONELEMENT") or host.isType("IFCPROJECTIONELEMENT")) continue;
+            if ((try result.features.getOrPut(a, feature.id)).found_existing) continue;
+            const slot = try result.hosts.getOrPut(a, host.id);
+            if (!slot.found_existing) slot.value_ptr.* = .empty;
+            try slot.value_ptr.append(a, feature);
+        }
+        return result;
+    }
+
+    pub fn deinit(self: *Projections, a: std.mem.Allocator) void {
+        var it = self.hosts.valueIterator();
+        while (it.next()) |list| list.deinit(a);
+        self.hosts.deinit(a);
+        self.features.deinit(a);
+    }
+};
 
 /// Only hosts with openings are indexed. Share ancestor lists, so a large
 /// assembly does not duplicate every opening for every part.

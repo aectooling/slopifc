@@ -42,6 +42,7 @@ pub const prepare_flag_coordinate_to_origin: u32 = 0x40;
 pub const prepare_flag_include_bounds: u32 = 0x80;
 pub const prepare_flag_include_normals: u32 = 0x100;
 pub const prepare_flag_scope_void: u32 = 0x400;
+pub const prepare_flag_crease_normals: u32 = 0x1000;
 
 /// Scene frame of a rebased preparation (M6 B1 product refresh). The frame
 /// is the bounds reference, in source length units, and the rebase origin, in
@@ -207,7 +208,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                     const capacity = @max(default_elements, count);
                     const byte_capacity = std.math.mul(usize, capacity, @sizeOf(T)) catch
                         return error.GeometryTooLarge;
-                    if (!self.budget.reserve(byte_capacity)) return if (self.budget.report != null) error.GeometryTooLarge else error.OutOfMemory;
+                    if (!self.budget.reserve(byte_capacity)) return error.GeometryTooLarge;
                     const chunk = abi_allocator.alloc(T, capacity) catch {
                         self.budget.release(byte_capacity);
                         return error.OutOfMemory;
@@ -378,6 +379,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
         }
 
         const TempInstance = struct {
+            mapped_style: bool = false,
             double_sided_surface: bool = false,
             geometry_index: u32,
             material_index: u32,
@@ -390,6 +392,16 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             // Occurrence-specific completed-mesh -> shared SI upload residual.
             // Shared geometry must never supply another occurrence's bound.
             render_upload_error: absolute.Bound = .{ 0, 0, 0 },
+
+            fn lessThan(_: void, a: TempInstance, b: TempInstance) bool {
+                if (a.geometry_index != b.geometry_index) return a.geometry_index < b.geometry_index;
+                // FaceGroup must see a single palette run even when mapped
+                // overrides interleave by material, flags or entity.
+                if (a.mapped_style != b.mapped_style) return !a.mapped_style;
+                if (a.material_index != b.material_index) return a.material_index < b.material_index;
+                if (a.flags != b.flags) return a.flags < b.flags;
+                return a.entity_index < b.entity_index;
+            }
         };
 
         /// A product's walk outcome, kept so a later exclusion can recount it.
@@ -883,6 +895,247 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             item_ids: *std.ArrayListUnmanaged(u64),
         };
 
+        // Creases belong to shading, not the source topology. Run only after
+        // the final geometry proofs and alias compacted masters just once.
+        fn shadeCreases(allocator: std.mem.Allocator, scratch: *ReusableScratchAllocator, vertices: *ChunkedRenderList(f32), indices: *ChunkedRenderList(u32), columns: GeometryColumns, instancing: bool, cancellation: ?*const std.atomic.Value(u32)) RenderBuildError!void {
+            var output = ChunkedRenderList(f32).init(allocator, vertices.budget);
+            errdefer output.deinit();
+            output.chunk_bytes = vertices.chunk_bytes;
+            const max_indices = try allocator.alloc(u32, vertices.chunks.items.len);
+            defer allocator.free(max_indices);
+            @memset(max_indices, 0);
+            for (columns.vertex_chunk_indices.items, columns.index_counts.items) |chunk, n|
+                max_indices[chunk] = @max(max_indices[chunk], n);
+            var current: ?u32 = null;
+            var source: []const f32 = &.{};
+            var shading: @import("crease_normals.zig").Scratch = undefined;
+            defer scratch.reset();
+            var masters: std.AutoHashMapUnmanaged([2]u32, usize) = .empty;
+            defer masters.deinit(allocator);
+            for (columns.vertex_offsets.items, 0..) |base, g| {
+                if (cancellation) |token| if (token.load(.monotonic) != 0) return error.Cancelled;
+                const chunk = columns.vertex_chunk_indices.items[g];
+                if (instancing) {
+                    const entry = try masters.getOrPut(allocator, .{ chunk, base });
+                    if (entry.found_existing) {
+                        inline for (.{ "vertex_chunk_indices", "vertex_offsets", "vertex_counts" }) |name| {
+                            @field(columns, name).items[g] = @field(columns, name).items[entry.value_ptr.*];
+                        }
+                        continue;
+                    }
+                    entry.value_ptr.* = g;
+                }
+                if (current != chunk) {
+                    // Compaction leaves unique ranges in ascending chunk order.
+                    // Transfer one chunk to bounded scratch and release its
+                    // output capacity before reserving any shaded vertices.
+                    std.debug.assert(current == null or current.? < chunk);
+                    current = chunk;
+                    scratch.restart();
+                    const original = vertices.chunks.items[chunk];
+                    // Original normals are discarded. Only stage xyz, so even a
+                    // million disjoint triangles fit in the 96 MiB arena.
+                    const positions = try scratch.allocator().alloc(f32, vertices.used.items[chunk] / 2);
+                    for (0..positions.len / 3) |i| {
+                        if (i % 1024 == 0) if (cancellation) |token| if (token.load(.monotonic) != 0) return error.Cancelled;
+                        @memcpy(positions[3 * i ..][0..3], original[6 * i ..][0..3]);
+                    }
+                    source = positions;
+                    vertices.budget.release(original.len * @sizeOf(f32));
+                    allocator.free(original);
+                    vertices.chunks.items[chunk] = &.{};
+                    shading = try .init(scratch.allocator(), max_indices[chunk], cancellation);
+                }
+                const fields = source[3 * @as(usize, base) ..][0 .. 3 * @as(usize, columns.vertex_counts.items[g])];
+                const tris = indices.chunks.items[columns.index_chunk_indices.items[g]][columns.index_offsets.items[g]..][0..columns.index_counts.items[g]];
+                const slot = try output.reserve(try shading.prepare(fields, base, tris));
+                const offset = slot.offset / 6;
+                try shading.write(fields, base, tris, slot.items, offset);
+                columns.vertex_chunk_indices.items[g] = slot.chunk_index;
+                columns.vertex_offsets.items[g] = offset;
+                columns.vertex_counts.items[g] = @intCast(slot.items.len / 6);
+            }
+            vertices.deinit();
+            vertices.* = output;
+        }
+
+        const FaceGroup = struct {
+            end: usize,
+            palette: ?color_mod.FaceColors = null,
+
+            fn read(instances: []const TempInstance, start: usize, columns: GeometryColumns, materials: *material_mod.MaterialTable, cancellation: ?*const std.atomic.Value(u32)) RenderBuildError!FaceGroup {
+                if (cancellation) |token| if (token.load(.acquire) != 0) return error.Cancelled;
+                const first = instances[start];
+                const g = first.geometry_index;
+                var end = start + 1;
+                while (end < instances.len and instances[end].geometry_index == g and instances[end].mapped_style == first.mapped_style) : (end += 1) {
+                    if (end % 1024 == 0) if (cancellation) |token| if (token.load(.acquire) != 0) return error.Cancelled;
+                }
+                // Cuts and dropped faces invalidate the original face ordering.
+                if (!first.mapped_style) {
+                    if (materials.colors.by_face.get(columns.item_ids.items[g])) |palette| {
+                        if (palette.indices.len == columns.index_counts.items[g] / 3) return .{ .end = end, .palette = palette };
+                    }
+                }
+                return .{ .end = end };
+            }
+        };
+
+        /// Wide temporary rows and their matrices coexist with replacement
+        /// geometry until final instance serialization. Keep that charge scoped
+        /// separately from the retained vertex/index capacity.
+        const FaceRows = struct {
+            budget: *RenderByteBudget,
+            bytes: usize = 0,
+
+            fn reserve(self: *FaceRows, rows: usize) RenderBuildError!void {
+                std.debug.assert(self.bytes == 0);
+                const bytes = rows *| (@sizeOf(TempInstance) + 16 * @sizeOf(f32));
+                if (!self.budget.reserve(bytes)) return error.GeometryTooLarge;
+                self.bytes = bytes;
+            }
+
+            fn release(self: *FaceRows) void {
+                self.budget.release(self.bytes);
+                self.bytes = 0;
+            }
+        };
+
+        /// Partition only after the whole solid passes the precision checks.
+        /// A material subset alone is generally an open surface. Reuse each
+        /// partition for every occurrence of its original geometry.
+        fn splitFaceColors(a: std.mem.Allocator, expansion: *FaceRows, instances: *std.ArrayList(TempInstance), matrices: *std.ArrayList(f32), stride: u32, vertices: *ChunkedRenderList(f32), indices: *ChunkedRenderList(u32), columns: GeometryColumns, materials: *material_mod.MaterialTable, cancellation: ?*const std.atomic.Value(u32)) RenderBuildError!bool {
+            if (materials.colors.by_face.count() == 0) return false;
+            // Preflight the cross product before allocating any output. Count
+            // only palette entries actually referenced by the source faces.
+            var local: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+            defer local.deinit(a);
+            var start: usize = 0;
+            var rows: usize = 0;
+            var changed = false;
+            while (start < instances.items.len) {
+                const group = try FaceGroup.read(instances.items, start, columns, materials, cancellation);
+                var partitions: usize = 1;
+                if (group.palette) |palette| {
+                    changed = true;
+                    local.clearAndFree(a);
+                    for (palette.indices, 0..) |arg, i| {
+                        if (i % 1024 == 0) if (cancellation) |token| if (token.load(.acquire) != 0) return error.Cancelled;
+                        try local.put(a, @intCast(arg.value.integer), 0);
+                    }
+                    partitions = local.count();
+                }
+                // Saturate into the budget check, including on wasm32.
+                rows +|= (group.end - start) *| partitions;
+                start = group.end;
+            }
+            if (!changed) return false;
+            try expansion.reserve(rows);
+            var output: std.ArrayList(TempInstance) = .empty;
+            defer output.deinit(a);
+            var transforms: std.ArrayList(f32) = .empty;
+            defer transforms.deinit(a);
+            try output.ensureTotalCapacityPrecise(a, rows);
+            try transforms.ensureTotalCapacityPrecise(a, rows * 16);
+            var faces: std.ArrayList(u32) = .empty;
+            defer faces.deinit(a);
+            // A colour map may contain a distinct RGBA per face. Avoid
+            // scanning every earlier material for every palette entry.
+            var slots: std.AutoHashMapUnmanaged([4]u32, u32) = .empty;
+            defer slots.deinit(a);
+            for (materials.entries(), 0..) |m, index| {
+                if (std.mem.eql(u8, m.name, "default"))
+                    try slots.put(a, @bitCast([4]f32{ m.r, m.g, m.b, m.a }), @intCast(index));
+            }
+            start = 0;
+            while (start < instances.items.len) {
+                const g = instances.items[start].geometry_index;
+                const item_id = columns.item_ids.items[g];
+                const group = try FaceGroup.read(instances.items, start, columns, materials, cancellation);
+                const end = group.end;
+                defer start = end;
+                const palette = group.palette orelse {
+                    output.appendSliceAssumeCapacity(instances.items[start..end]);
+                    transforms.appendSliceAssumeCapacity(matrices.items[start * 16 .. end * 16]);
+                    continue;
+                };
+                const source_vertices = vertices.chunks.items[columns.vertex_chunk_indices.items[g]];
+                const source_indices = indices.chunks.items[columns.index_chunk_indices.items[g]][columns.index_offsets.items[g]..][0..columns.index_counts.items[g]];
+                faces.clearRetainingCapacity();
+                try faces.resize(a, palette.indices.len);
+                for (faces.items, 0..) |*face, i| face.* = @intCast(i);
+                @import("../wasm_sort.zig").sortUnstable(u32, faces.items, palette, struct {
+                    fn less(p: color_mod.FaceColors, l: u32, r: u32) bool {
+                        const li = p.indices[l].value.integer;
+                        const ri = p.indices[r].value.integer;
+                        return if (li == ri) l < r else li < ri;
+                    }
+                }.less);
+                var lo: usize = 0;
+                while (lo < faces.items.len) {
+                    if (cancellation) |token| if (token.load(.acquire) != 0) return error.Cancelled;
+                    const face = faces.items[lo];
+                    const color = palette.at(face);
+                    var hi = lo + 1;
+                    while (hi < faces.items.len and palette.indices[faces.items[hi]].value.integer == palette.indices[face].value.integer) hi += 1;
+                    defer lo = hi;
+                    const corners = try indices.reserve((hi - lo) * 3);
+                    if (local.capacity() / 32 > hi - lo) local.clearAndFree(a) else local.clearRetainingCapacity();
+                    for (faces.items[lo..hi], 0..) |f, i| {
+                        if (i % 1024 == 0) if (cancellation) |token| if (token.load(.acquire) != 0) return error.Cancelled;
+                        for (source_indices[3 * f ..][0..3], 0..) |v, j| {
+                            const entry = try local.getOrPut(a, v);
+                            if (!entry.found_existing) entry.value_ptr.* = local.count() - 1;
+                            corners.items[3 * i + j] = entry.value_ptr.*;
+                        }
+                    }
+                    const values = try vertices.reserve(std.math.mul(usize, local.count(), stride) catch return error.GeometryTooLarge);
+                    const base = values.offset / stride;
+                    for (corners.items) |*v| v.* += base;
+                    var bounds: [6]f32 = .{ std.math.inf(f32), std.math.inf(f32), std.math.inf(f32), -std.math.inf(f32), -std.math.inf(f32), -std.math.inf(f32) };
+                    var it = local.iterator();
+                    var copied: usize = 0;
+                    while (it.next()) |entry| : (copied += 1) {
+                        if (copied % 1024 == 0) if (cancellation) |token| if (token.load(.acquire) != 0) return error.Cancelled;
+                        const old = source_vertices[entry.key_ptr.* * stride ..][0..stride];
+                        @memcpy(values.items[entry.value_ptr.* * stride ..][0..stride], old);
+                        for (0..3) |axis| {
+                            bounds[axis] = @min(bounds[axis], old[axis]);
+                            bounds[axis + 3] = @max(bounds[axis + 3], old[axis]);
+                        }
+                    }
+                    const part = columns.item_ids.items.len;
+                    try appendChecked(u64, a, columns.item_ids, item_id);
+                    try columns.vertex_chunk_indices.append(a, values.chunk_index);
+                    try columns.vertex_offsets.append(a, base);
+                    try columns.vertex_counts.append(a, local.count());
+                    try columns.index_chunk_indices.append(a, corners.chunk_index);
+                    try columns.index_offsets.append(a, corners.offset);
+                    try columns.index_counts.append(a, @intCast(corners.items.len));
+                    try columns.bounds.appendSlice(a, &bounds);
+                    const slot = try slots.getOrPut(a, @bitCast([4]f32{ color.r, color.g, color.b, color.a }));
+                    if (!slot.found_existing) {
+                        slot.value_ptr.* = @intCast(materials.list.items.len);
+                        try appendChecked(material_mod.MaterialEntry, a, &materials.list, .{ .r = color.r, .g = color.g, .b = color.b, .a = color.a, .name = color.name });
+                    }
+                    for (instances.items[start..end], start..) |instance, i| {
+                        if (i % 1024 == 0) if (cancellation) |token| if (token.load(.acquire) != 0) return error.Cancelled;
+                        var copy = instance;
+                        copy.geometry_index = @intCast(part);
+                        copy.material_index = slot.value_ptr.*;
+                        copy.flags = (copy.flags & ~@as(u8, 2)) | (if (color.a < 1) @as(u8, 2) else 0);
+                        if (lo != 0) copy.flags |= color_mod.face_continuation;
+                        output.appendAssumeCapacity(copy);
+                        transforms.appendSliceAssumeCapacity(matrices.items[i * 16 ..][0..16]);
+                    }
+                }
+            }
+            std.debug.assert(output.items.len == rows);
+            std.mem.swap(std.ArrayList(TempInstance), instances, &output);
+            std.mem.swap(std.ArrayList(f32), matrices, &transforms);
+            return true;
+        }
+
         /// Drop uploads that no retained instance references, then free chunks
         /// left empty. Each list reserves in geometry order within its last
         /// chunk, so a retained range only moves toward its chunk's start.
@@ -986,7 +1239,6 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             // It confers no source, profile, opening or Boolean approval.
             placement_upload_error: absolute.Bound = .{ 0, 0, 0 },
             upload_loss: @import("render_matrix.zig").RenderLoss = .{},
-            canonical_bounds: @import("render_matrix.zig").CanonicalLossBounds = .{},
             minimum_altitude: f64,
             magnitude: [3]f64,
         };
@@ -1499,13 +1751,27 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
         // best-effort exclusion or strict reporting, even after worker replay.
         const OccurrenceFailure = struct { reason: RenderBuildError };
 
-        fn checkFinal(data: anytype, instance: TempInstance, index: usize, marker: ?Marker, render_losses: *LossMap, failure_detail: *geom.diagnostics.Detail) RenderBuildError!?OccurrenceFailure {
+        // Instances are sorted by geometry. Each worker only needs the bounds
+        // of its current geometry, even when several workers validate the same
+        // mesh. Keep the lazy cache out of the shared precision metadata.
+        const FinalBounds = struct {
+            const Bounds = @import("render_matrix.zig").CanonicalLossBounds;
+            geometry: ?u32 = null,
+            bounds: Bounds = .{},
+
+            fn forGeometry(self: *FinalBounds, g: u32) *Bounds {
+                if (self.geometry != g) self.* = .{ .geometry = g };
+                return &self.bounds;
+            }
+        };
+
+        fn checkFinal(data: anytype, cache: *FinalBounds, instance: TempInstance, index: usize, marker: ?Marker, render_losses: *LossMap, failure_detail: *geom.diagnostics.Detail) RenderBuildError!?OccurrenceFailure {
             const checked: RenderBuildError!void = instance_check: {
                 const serialized = data.instance_matrices.items[16 * index ..][0..16];
                 const representation_item = data.geom_file.byId(data.representation_item_ids.items[instance.geometry_index]);
                 const ordinary_faceted = data.geometry_precision.items[instance.geometry_index].faceted;
                 const measured_extrude = !ordinary_faceted and data.geometry_precision.items[instance.geometry_index].error_bound == .source and if (representation_item) |item| geom.measuredExtrusionItem(data.geom_file, item) else false;
-                const measured_sweep = data.geometry_precision.items[instance.geometry_index].error_bound == .source and if (representation_item) |item| item.isType("IFCSWEPTDISKSOLID") else false;
+                const measured_sweep = data.geometry_precision.items[instance.geometry_index].error_bound == .source and if (representation_item) |item| mapping.isSweptDisk(item) else false;
                 const measured_holed = data.geometry_precision.items[instance.geometry_index].holed_extrusion;
                 const ordinary_precision = if (ordinary_faceted or measured_extrude or measured_sweep) precision: {
                     const product = data.geom_file.byId(data.model.expressIdAt(instance.entity_index)) orelse break :instance_check error.IncompleteGeometry;
@@ -1615,7 +1881,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                             at_declared = absolute.finalPrepared(fields, data.vertex_stride, data.geometry_vertex_counts.items[g], error_bound, instance.matrix, serialized, data.unit_scale, data.origin, declared, data.geometry_bounds.items[6 * @as(usize, g) ..][0..6].*);
                             if (at_declared) {
                                 loss_checked = true;
-                                const loss = try @import("render_matrix.zig").canonicalLossCached(fields, data.vertex_stride, corners, data.geometry_vertex_offsets.items[g], instance.matrix, serialized, data.geometry_bounds.items[6 * @as(usize, g) ..][0..6].*, precision, &data.geometry_precision.items[g].canonical_bounds);
+                                const loss = try @import("render_matrix.zig").canonicalLossCached(fields, data.vertex_stride, corners, data.geometry_vertex_offsets.items[g], instance.matrix, serialized, data.geometry_bounds.items[6 * @as(usize, g) ..][0..6].*, precision, cache.forGeometry(g));
                                 if (loss.large_reversed != 0) {
                                     failure_detail.* = .render_precision;
                                     break :render_check error.IncompleteGeometry;
@@ -1761,31 +2027,23 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                     var precisions: geom.item_precision.Scope = .{ .allocator = self.input.abi_allocator, .file = self.input.geom_file };
                     precisions.enter();
                     defer precisions.leave();
+                    var cache: FinalBounds = .{};
+                    const chunk = 16;
                     while (true) {
-                        const start = self.cursor.fetchAdd(16, .monotonic);
+                        const start = self.cursor.fetchAdd(chunk, .monotonic);
                         if (start >= self.items.len) return;
-                        // Instances are sorted by geometry. The owner of the first
-                        // occurrence owns its entire mutable canonical-bounds cache.
-                        var i = start;
-                        while (i < @min(start + 16, self.items.len)) {
-                            const g = self.items[i].geometry_index;
-                            if (i != 0 and self.items[i - 1].geometry_index == g) {
-                                i += 1;
-                                continue;
-                            }
-                            while (i < self.items.len and self.items[i].geometry_index == g) : (i += 1) {
-                                if (self.results[i] == .ordered) continue;
-                                var detail: geom.diagnostics.Detail = .precision_loss;
-                                losses.clearRetainingCapacity();
-                                const failure = checkFinal(self.input, self.items[i], i, null, &losses, &detail) catch continue;
-                                // Each proof starts with an empty loss map. Preserve the
-                                // first contribution without sharing mutable product state.
-                                if (failure == null) {
-                                    self.results[i] = if (losses.get(self.items[i].entity_index)) |entry|
-                                        .{ .loss = entry.loss }
-                                    else
-                                        .passed;
-                                }
+                        for (start..@min(start + chunk, self.items.len)) |i| {
+                            if (self.results[i] == .ordered) continue;
+                            var detail: geom.diagnostics.Detail = .precision_loss;
+                            losses.clearRetainingCapacity();
+                            const failure = checkFinal(self.input, &cache, self.items[i], i, null, &losses, &detail) catch continue;
+                            // Each proof starts with an empty loss map. Preserve the
+                            // first contribution without sharing mutable product state.
+                            if (failure == null) {
+                                self.results[i] = if (losses.get(self.items[i].entity_index)) |entry|
+                                    .{ .loss = entry.loss }
+                                else
+                                    .passed;
                             }
                         }
                     }
@@ -1875,6 +2133,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             const subtract_openings = flags & prepare_flag_subtract_openings != 0;
             const unit_scale = units.resolveLength(geom_file).scale_to_metres;
             const opts: geom_scope.ConvertGeomOptions = .{
+                .internal_colors = colors,
                 .scopes = .{
                     .building = flags & prepare_flag_scope_building != 0,
                     .analytical = flags & prepare_flag_scope_analytical != 0,
@@ -1919,6 +2178,16 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             // Retained per product so final-stage exclusions also leave model bounds.
             var product_world_bounds: std.ArrayListUnmanaged(ProductBounds) = .empty;
             defer product_world_bounds.deinit(abi_allocator);
+            const geometry_columns: GeometryColumns = .{
+                .vertex_chunk_indices = &geometry_vertex_chunk_indices,
+                .index_chunk_indices = &geometry_index_chunk_indices,
+                .vertex_offsets = &geometry_vertex_offsets,
+                .vertex_counts = &geometry_vertex_counts,
+                .index_offsets = &geometry_index_offsets,
+                .index_counts = &geometry_index_counts,
+                .bounds = &geometry_bounds,
+                .item_ids = &representation_item_ids,
+            };
             // Final-stage exclusions can leave uploads no published instance uses.
             var compact_geometry = false;
 
@@ -2179,7 +2448,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                     const measurement = measurements[group_ordinal];
                     const measured: ?absolute.Bound = if (measurement == .source) measurement.source else null;
                     const group_item = geom_file.byId(group.item_id);
-                    const measured_sweep = measured != null and if (group_item) |item| item.isType("IFCSWEPTDISKSOLID") else false;
+                    const measured_sweep = measured != null and if (group_item) |item| mapping.isSweptDisk(item) else false;
                     const measured_extrude = !group.faceted and measured != null and if (group_item) |item| geom.measuredExtrusionItem(geom_file, item) else false;
                     // Recentered through-openings produce the same multi-ring
                     // topology as a voided profile. Single-ring domain checks
@@ -2416,7 +2685,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                         abi_allocator,
                         geom_file,
                         product,
-                        group.item_id,
+                        group.mapped_style_id orelse group.item_id,
                     ) catch return error.OutOfMemory;
                     if (material_index_usize > std.math.maxInt(u32))
                         return error.GeometryTooLarge;
@@ -2437,6 +2706,8 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                         group_marker += 1;
                     }
                     try appendChecked(TempInstance, abi_allocator, &temp_instances, .{
+                        // Preserve ordinary batch ordering when no palette can be overridden.
+                        .mapped_style = group.mapped_style_id != null and materials.colors.by_face.contains(group.item_id),
                         .geometry_index = geometry_index,
                         .material_index = @intCast(material_index_usize),
                         .entity_index = instance_entity_index,
@@ -2497,16 +2768,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             }
             // A request during the last walk can have cut it short.
             if (cancellation) |token| if (token.load(.acquire) != 0) return sourceFailure(report, error.Cancelled);
-            std.sort.pdq(TempInstance, temp_instances.items, {}, struct {
-                fn lessThan(_: void, a: TempInstance, b: TempInstance) bool {
-                    if (a.geometry_index != b.geometry_index)
-                        return a.geometry_index < b.geometry_index;
-                    if (a.material_index != b.material_index)
-                        return a.material_index < b.material_index;
-                    if (a.flags != b.flags) return a.flags < b.flags;
-                    return a.entity_index < b.entity_index;
-                }
-            }.lessThan);
+            std.sort.pdq(TempInstance, temp_instances.items, {}, TempInstance.lessThan);
             source_markers.order(temp_instances.items) catch |err| return sourceFailure(report, err);
 
             var origin: [3]f64 = .{ 0, 0, 0 };
@@ -2572,7 +2834,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 return error.OutOfMemory;
 
             // File-level facts; preserve optional failure at each consumer below.
-            const strict_unit_scale = units.resolveLengthStrict(geom_file);
+            const strict_unit_scale = preparation.strict_unit_scale;
             var frame_rebased = coordinate_to_origin;
             var rendered_bounds: [6]f64 = .{ std.math.inf(f64), std.math.inf(f64), std.math.inf(f64), -std.math.inf(f64), -std.math.inf(f64), -std.math.inf(f64) };
             var marker_cursor: usize = 0;
@@ -2775,6 +3037,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 else
                     null;
                 defer if (proofs) |results| check_allocator.free(results);
+                var final_bounds: FinalBounds = .{};
                 for (temp_instances.items, 0..) |instance, index| {
                     var failure_detail: geom.diagnostics.Detail = if (instance.deferred_render) .render_precision else .precision_loss;
                     errdefer if (report) |observed| {
@@ -2800,7 +3063,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                         },
                         .ordered, .pending => {},
                     };
-                    if (try checkFinal(&validation, instance, index, marker, &render_losses, &failure_detail)) |failure| {
+                    if (try checkFinal(&validation, &final_bounds, instance, index, marker, &render_losses, &failure_detail)) |failure| {
                         const err = failure.reason;
                         if (!exclude_failed_products or (err != error.IncompleteGeometry and err != error.GeometryTooLarge)) return sourceFailure(report, err);
                         try noteExclusion(abi_allocator, &excluded, instance, failureReason(err), if (err == error.IncompleteGeometry) failure_detail else geom.diagnostics.defaultDetail(failureReason(err)));
@@ -2881,18 +3144,22 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 }
                 compact_geometry = true;
             }
+            var expansion = FaceRows{ .budget = &render_budget };
+            defer expansion.release();
+            if (try splitFaceColors(abi_allocator, &expansion, &temp_instances, &instance_matrices, vertex_stride, &vertex_data, &indices, geometry_columns, &materials, cancellation)) compact_geometry = true;
             // Final-stage exclusions can leave materials only they referenced.
             if (compact_geometry) try compactMaterials(abi_allocator, temp_instances.items, &materials);
-            if (compact_geometry or instancing) try compactGeometry(abi_allocator, temp_instances.items, vertex_stride, &vertex_data, &indices, .{
-                .vertex_chunk_indices = &geometry_vertex_chunk_indices,
-                .index_chunk_indices = &geometry_index_chunk_indices,
-                .vertex_offsets = &geometry_vertex_offsets,
-                .vertex_counts = &geometry_vertex_counts,
-                .index_offsets = &geometry_index_offsets,
-                .index_counts = &geometry_index_counts,
-                .bounds = &geometry_bounds,
-                .item_ids = &representation_item_ids,
-            }, instancing);
+            if (compact_geometry or instancing) try compactGeometry(abi_allocator, temp_instances.items, vertex_stride, &vertex_data, &indices, geometry_columns, instancing);
+            if (include_normals and flags & prepare_flag_crease_normals != 0) {
+                shadeCreases(abi_allocator, product_scratch, &vertex_data, &indices, geometry_columns, instancing, cancellation) catch |err| {
+                    const limited = product_scratch.last_failure_was_limit or (if (backing_limit) |flag| flag.* else false);
+                    if (err == error.GeometryTooLarge or (err == error.OutOfMemory and limited)) {
+                        if (report) |observed| observed.fatal(.resource_limit);
+                        return error.GeometryTooLarge;
+                    }
+                    return err;
+                };
+            }
             for (temp_instances.items, 0..) |instance, index| {
                 const serialized = instance_matrices.items[16 * index ..][0..16];
                 const entity_gop = render_entity_indices.getOrPut(
@@ -2947,6 +3214,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             // f64 TempInstance array before material tables and descriptors allocate.
             temp_instances.deinit(abi_allocator);
             temp_instances = .empty;
+            expansion.release();
 
             var material_rgba: std.ArrayListUnmanaged(f32) = .empty;
             errdefer material_rgba.deinit(abi_allocator);
@@ -3127,4 +3395,97 @@ test "rebased precision rejects separate vertices that round together" {
     };
     // Each triangle retains its shape, but two distinct faces coincide.
     try std.testing.expectError(error.IncompleteGeometry, render.checkRebasedInstance(std.testing.allocator, &vertices, &indices, 3, 0, 9, precision, mapping.Mat4.identity(), 1, .{ 0, 0, 0 }, .{ 0, 0, -1000 }));
+}
+
+test "crease shading replaces a shared upload within a one-chunk output budget" {
+    const render = Implementation(struct {}, struct {});
+    const a = std.testing.allocator;
+    // Exactly one 6-vertex chunk and six indices. A second vertex chunk
+    // cannot coexist with the first.
+    var budget = render.RenderByteBudget{ .limit_bytes = 144 + 24 };
+    var scratch = ReusableScratchAllocator.init(a, 4096, 512);
+    defer scratch.deinit();
+    var vertices = render.ChunkedRenderList(f32).init(a, &budget);
+    defer vertices.deinit();
+    vertices.chunk_bytes = 144;
+    var indices = render.ChunkedRenderList(u32).init(a, &budget);
+    defer indices.deinit();
+    indices.chunk_bytes = 24;
+    const fields = (try vertices.reserve(24)).items;
+    @memset(fields, 0);
+    fields[6] = 1;
+    fields[13] = 1;
+    fields[20] = 1;
+    @memcpy((try indices.reserve(6)).items, &[_]u32{ 0, 1, 2, 1, 0, 3 });
+    var zero = [_]u32{ 0, 0 };
+    var counts = [_]u32{ 4, 4 };
+    var lengths = [_]u32{ 6, 6 };
+    var offsets = std.ArrayList(u32).initBuffer(&zero);
+    offsets.items.len = 2;
+    var sizes = std.ArrayList(u32).initBuffer(&counts);
+    sizes.items.len = 2;
+    var ns = std.ArrayList(u32).initBuffer(&lengths);
+    ns.items.len = 2;
+    const columns = render.GeometryColumns{
+        .vertex_chunk_indices = &offsets,
+        .vertex_offsets = &offsets,
+        .vertex_counts = &sizes,
+        .index_chunk_indices = &offsets,
+        .index_offsets = &offsets,
+        .index_counts = &ns,
+        .bounds = undefined,
+        .item_ids = undefined,
+    };
+    var cancel = std.atomic.Value(u32).init(1);
+    try std.testing.expectError(error.Cancelled, render.shadeCreases(a, &scratch, &vertices, &indices, columns, true, &cancel));
+    cancel.store(0, .monotonic);
+    try render.shadeCreases(a, &scratch, &vertices, &indices, columns, true, &cancel);
+    try std.testing.expectEqual([_]u32{ 6, 6 }, counts);
+    try std.testing.expectEqual(1, vertices.chunks.items.len);
+    try std.testing.expectEqual(budget.limit_bytes, budget.high_water_bytes);
+    try std.testing.expect(scratch.high_water_bytes <= scratch.limit_bytes);
+}
+
+test "face palette expansion charges occurrences and transforms before allocation" {
+    const render = Implementation(struct {}, struct {});
+    var budget = render.RenderByteBudget{ .limit_bytes = render.render_data_budget_bytes };
+    var expansion = render.FaceRows{ .budget = &budget };
+    try std.testing.expectError(error.GeometryTooLarge, expansion.reserve(10000 * 10000));
+    try std.testing.expectError(error.GeometryTooLarge, expansion.reserve(std.math.maxInt(usize)));
+    try std.testing.expectEqual(0, budget.retained_bytes);
+    budget.limit_bytes = 6 * (@sizeOf(render.TempInstance) + 64) + 128;
+    try std.testing.expect(budget.reserve(128));
+    {
+        defer expansion.release();
+        try expansion.reserve(6);
+        try std.testing.expect(!budget.reserve(1));
+    }
+    // The explicit release at serialization and deferred error cleanup are
+    // both safe and leave the original upload charge intact.
+    expansion.release();
+    try std.testing.expectEqual(128, budget.retained_bytes);
+}
+
+test "interleaved mapped overrides leave one face palette run per geometry" {
+    const Instance = Implementation(struct {}, struct {}).TempInstance;
+    var instances: [16]Instance = undefined;
+    for (&instances, 0..) |*instance, i| {
+        instance.* = .{
+            .geometry_index = @intCast(i / 8),
+            .mapped_style = i % 2 != 0,
+            .material_index = @intCast(i % 4),
+            .flags = @intCast(1 - (i / 4) % 2),
+            .entity_index = @intCast(i),
+            .matrix = mapping.Mat4.identity(),
+            .walked = undefined,
+            .location = undefined,
+        };
+    }
+    std.sort.pdq(Instance, &instances, {}, Instance.lessThan);
+    for (instances, 0..) |instance, i| {
+        try std.testing.expectEqual(i / 8, instance.geometry_index);
+        try std.testing.expectEqual(i % 8 >= 4, instance.mapped_style);
+        try std.testing.expectEqual(i % 4 / 2 * 2 + i % 8 / 4, instance.material_index);
+        try std.testing.expectEqual(i % 2, instance.flags);
+    }
 }

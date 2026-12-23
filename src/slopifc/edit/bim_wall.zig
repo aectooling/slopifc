@@ -38,6 +38,57 @@ const shared = common.shared;
 const assignShape = common.assignShape;
 const inverse = common.inverse;
 const changePlacement = common.changePlacement;
+
+// Capture the old endpoints before shape() updates a private representation
+// in place. Match by identifier, never by the order of the representations.
+const ShapeEndpoints = struct {
+    body: u64 = 0,
+    axis: u64 = 0,
+    solid: u64 = 0,
+    line: u64 = 0,
+
+    fn read(g: *const Graph, product_id: u64) !ShapeEndpoints {
+        var out: ShapeEndpoints = .{};
+        for (try g.refs(try g.link(product_id, 6), 2)) |rep| {
+            const items = try g.refs(rep, 3);
+            if (items.len != 1) return error.UnsupportedBody;
+            if (g.eq(rep, 1, .string, "Body")) {
+                out.body = rep;
+                out.solid = items[0];
+            } else if (g.eq(rep, 1, .string, "Axis")) {
+                out.axis = rep;
+                out.line = items[0];
+            } else return error.UnsupportedBody;
+        }
+        return out;
+    }
+};
+
+const Replacements = struct {
+    start: usize,
+    pairs: std.ArrayList(deps.safe_delete.Replacement) = .empty,
+
+    fn begin(g: *const Graph) Replacements {
+        return .{ .start = g.o.?.pending.?.changes.items.len };
+    }
+
+    fn assign(self: *Replacements, g: *const Graph, product_id: u64, before: ShapeEndpoints, definition_id: u64) !void {
+        try assignShape(g, product_id, definition_id);
+        const after = try ShapeEndpoints.read(g, product_id);
+        inline for (.{ "body", "axis", "solid", "line" }) |field| {
+            const old = @field(before, field);
+            const new = @field(after, field);
+            if (old != 0 and old != new) {
+                if (new == 0) return error.UnsupportedBody;
+                try self.pairs.append(g.a, .{ .old = old, .new = new });
+            }
+        }
+    }
+
+    fn finish(self: Replacements, g: *const Graph) !void {
+        try deps.safe_delete.reclaimReplacedGeometry(g.o.?, g.base, self.start, self.pairs.items);
+    }
+};
 pub const WallInput = struct {
     storey_id: u64,
     start: XY,
@@ -95,6 +146,8 @@ fn clippedItem(g: *const Graph, base: u64, detail: WallEnds, offset: Vec3) !u64 
 }
 
 noinline fn replaceClips(g: *const Graph, id: u64, w: Wall, ends: WallEnds) !void {
+    var changes = Replacements.begin(g);
+    const before = try ShapeEndpoints.read(g, id);
     const private = if (w.shared_representation) 0 else id;
     var top = try clippedItem(g, w.solid_id, ends, w.body_start);
     const styles = try wallStyles(g, w);
@@ -120,7 +173,8 @@ noinline fn replaceClips(g: *const Graph, id: u64, w: Wall, ends: WallEnds) !voi
             out.* = try shape(g, 0, try g.link(r, 0), "Axis", (try g.attr(r, 2)).payload, values);
         }
     }
-    try assignShape(g, id, try definition(g, private, reps));
+    try changes.assign(g, id, before, try definition(g, private, reps));
+    try changes.finish(g);
 }
 
 fn product(g: *const Graph, name: []const u8, id: [22]u8, owner: u64, label: []const u8, at: u64, rep: u64, h: f64, w: f64) !u64 {
@@ -369,9 +423,12 @@ pub fn updateWall(g: *const Graph, i: WallUpdate) !Ids {
         ends.skew = .{ 0, 0 };
         try removeConnections(g, i.wall_id);
     }
-    return reshapeWall(g, i, w, ends, 0, false);
+    var changes = Replacements.begin(g);
+    const result = try reshapeWall(g, &changes, i, w, ends, 0, false);
+    try changes.finish(g);
+    return result;
 }
-noinline fn reshapeWall(g: *const Graph, i: WallUpdate, w: Wall, detail: WallEnds, start_shift: f64, force: bool) !Ids {
+noinline fn reshapeWall(g: *const Graph, changes: *Replacements, i: WallUpdate, w: Wall, detail: WallEnds, start_shift: f64, force: bool) !Ids {
     var ends = detail;
     const context = try ctx.resolve(g, w.storey_id);
     const t = i.thickness orelse w.thickness;
@@ -416,11 +473,15 @@ noinline fn reshapeWall(g: *const Graph, i: WallUpdate, w: Wall, detail: WallEnd
             // own origin and the fill's relative X, Y and Z coordinates.
             center[1] = w.body_start[1] - placement.origin[1];
             const private = if (try shared(g, id, 6, &.{})) 0 else id;
-            try assignShape(g, id, try openingShape(g, private, &context, b, t, center));
+            const before = try ShapeEndpoints.read(g, id);
+            try changes.assign(g, id, before, try openingShape(g, private, &context, b, t, center));
         }
         if (moving or t != w.thickness) try moveOpening(g, id, at, .{ base[0] + b.offset + b.w / 2 - center[0], base[1] - w.body_start[1] + placement.origin[1], base[2] + b.sill - center[2] });
     }
-    if (changed_shape) try assignShape(g, i.wall_id, try wallShape(g, if (w.shared_representation) 0 else i.wall_id, &context, f.length, t, h, ends, try wallStyles(g, w)));
+    if (changed_shape) {
+        const before = try ShapeEndpoints.read(g, i.wall_id);
+        try changes.assign(g, i.wall_id, before, try wallShape(g, if (w.shared_representation) 0 else i.wall_id, &context, f.length, t, h, ends, try wallStyles(g, w)));
+    }
     return .{ .wall_id = i.wall_id };
 }
 /// Representation.Items is a SET. Identify the perimeter by dimensions and
@@ -572,7 +633,9 @@ pub noinline fn unjoinWall(g: *const Graph, id: u64) !common.SingleId {
     try removeConnections(g, id);
     var ends = w.ends;
     ends.skew = .{ 0, 0 };
-    if (!std.meta.eql(ends.skew, w.ends.skew)) _ = try reshapeWall(g, .{ .wall_id = id }, w, ends, 0, true);
+    var changes = Replacements.begin(g);
+    if (!std.meta.eql(ends.skew, w.ends.skew)) _ = try reshapeWall(g, &changes, .{ .wall_id = id }, w, ends, 0, true);
+    try changes.finish(g);
     return .{ .id = id };
 }
 
@@ -584,8 +647,15 @@ const End = enum {
     fn away(e: End) f64 {
         return if (e == .ATEND) -1 else 1;
     }
-    fn at(s: f64, length: f64) End {
-        return if (s <= 1e-8) .ATSTART else if (s >= length - 1e-8) .ATEND else .ATPATH;
+    fn at(s: f64, length: f64, reach: f64) !End {
+        if (s <= 1e-8) return .ATSTART;
+        if (s >= length - 1e-8) return .ATEND;
+        // A face-justified endpoint may lie inside the crossing wall's
+        // footprint. Project its half-width onto this wall's axis.
+        const start = s <= reach + 1e-8;
+        const end = length - s <= reach + 1e-8;
+        if (start and end) return error.AmbiguousWallJunction;
+        return if (start) .ATSTART else if (end) .ATEND else .ATPATH;
     }
 };
 fn existingEnd(g: *const Graph, r: u64, id: u64) !End {
@@ -593,7 +663,7 @@ fn existingEnd(g: *const Graph, r: u64, id: u64) !End {
     inline for (.{ End.ATSTART, End.ATEND, End.ATPATH }) |e| if (g.eq(r, slot, .enum_, @tagName(e))) return e;
     return error.InvalidJoinGeometry;
 }
-noinline fn trimEnd(g: *const Graph, id: u64, w: Wall, end: End, s: f64, skew: f64, scale: f64) !void {
+noinline fn trimEnd(g: *const Graph, changes: *Replacements, id: u64, w: Wall, end: End, s: f64, skew: f64, scale: f64) !void {
     if (end == .ATPATH) return;
     var ends = w.ends;
     const start = end == .ATSTART;
@@ -604,7 +674,7 @@ noinline fn trimEnd(g: *const Graph, id: u64, w: Wall, end: End, s: f64, skew: f
     const pts = footprint(len, w.thickness, ends.skew);
     if (len - @abs(ends.skew[1] - ends.skew[0]) < common.rings.separation(&pts, scale)) return error.JoinCollapsesWall;
     common.rings.validate(g.a, &.{&pts}, scale) catch |err| return if (err == error.OutOfMemory) err else error.JoinCollapsesWall;
-    _ = try reshapeWall(g, .{ .wall_id = id, .start = if (start) p else null, .end = if (start) null else p }, w, ends, if (start) s else 0, true);
+    _ = try reshapeWall(g, changes, .{ .wall_id = id, .start = if (start) p else null, .end = if (start) null else p }, w, ends, if (start) s else 0, true);
 }
 pub noinline fn joinWalls(g: *const Graph, i: WallJoinInput) !Ids {
     errdefer g.o.?.abort();
@@ -627,12 +697,12 @@ pub noinline fn joinWalls(g: *const Graph, i: WallJoinInput) !Ids {
     var ends: [2]End = undefined;
     var rel: u64 = 0;
     for (walls, ids, stations, 0..) |w, id, s, k| {
-        ends[k] = End.at(s, w.length);
         for (try g.related(id, connection)) |r| if (try g.link(r, 5) == ids[1 - k] or try g.link(r, 6) == ids[1 - k]) {
             if (rel != 0 and rel != r) return error.AmbiguousWallJunction;
             rel = r;
             ends[k] = try existingEnd(g, r, id);
         };
+        if (rel == 0) ends[k] = try End.at(s, w.length, walls[1 - k].thickness / (2 * sine));
         if (rel == 0 and (s < -extension or s > w.length + extension)) return error.WallsDoNotMeet;
         for (try g.related(id, connection)) |r| {
             if (r == rel) continue;
@@ -672,7 +742,9 @@ pub noinline fn joinWalls(g: *const Graph, i: WallJoinInput) !Ids {
     }
     const context = try ctx.resolveWithOwner(g, a.storey_id, i.owner_history);
     if (rel == 0) try products.checkGuids(g.o.?, g.base, i.random_bytes, 1, 1);
-    for (walls, ids, ends, stations, skews) |w, id, e, s, sk| try trimEnd(g, id, w, e, s, sk, context.metres_per_unit);
+    var changes = Replacements.begin(g);
+    for (walls, ids, ends, stations, skews) |w, id, e, s, sk| try trimEnd(g, &changes, id, w, e, s, sk, context.metres_per_unit);
+    try changes.finish(g);
     if (rel == 0) {
         const guid = gid(i.random_bytes, 0);
         rel = try g.create(connection, &.{ str(&guid), ref(context.owner_history), .omitted, .omitted, .omitted, ref(ids[0]), ref(ids[1]), list(&.{}), list(&.{}), .{ .enumeration = @tagName(ends[1]) }, .{ .enumeration = @tagName(ends[0]) } });

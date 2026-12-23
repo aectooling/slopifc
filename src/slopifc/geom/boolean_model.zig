@@ -182,7 +182,7 @@ pub const Model = struct {
         _ = try m.add("IFCRELVOIDSELEMENT('r',$,$,$,#{d},#{d})", .{ host, element });
     }
 
-    fn product(m: *Model, comptime kind: []const u8, at: u32, items: []const u32) !u32 {
+    pub fn product(m: *Model, comptime kind: []const u8, at: u32, items: []const u32) !u32 {
         const shape = m.next;
         try m.text.writer.print("#{d}=IFCSHAPEREPRESENTATION(", .{shape});
         if (m.context) |id| try m.text.writer.print("#{d}", .{id}) else try m.text.writer.writeAll("$");

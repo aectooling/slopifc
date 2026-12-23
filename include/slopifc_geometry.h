@@ -77,7 +77,9 @@ enum SlopIfcGeometryFlags {
     SLOPIFC_COORDINATE_TO_ORIGIN = 0x40,
     SLOPIFC_INCLUDE_BOUNDS = 0x80,
     SLOPIFC_INCLUDE_NORMALS = 0x100,
-    SLOPIFC_SCOPE_VOID = 0x400
+    SLOPIFC_SCOPE_VOID = 0x400,
+    /* With normals, split render vertices at creases over 30 degrees. */
+    SLOPIFC_CREASE_NORMALS = 0x1000
 };
 uint32_t slopifc_geometry_abi_version(void);
 typedef struct SlopIfcGeometryReport SlopIfcGeometryReport;
@@ -120,6 +122,8 @@ uint32_t slopifc_native_geometry_prepare(SlopIfcFile *file, const SlopIfcGeometr
 uint32_t slopifc_native_geometry_report_json(SlopIfcGeometryReport *report, const uint8_t **out, uint64_t *len);
 void slopifc_native_geometry_report_close(SlopIfcGeometryReport *report);
 const SlopIfcRenderDescriptor *slopifc_geometry_descriptor(const SlopIfcGeometry *geometry);
+/* Products with one or more opening fallbacks, even with diagnostics off. */
+uint64_t slopifc_geometry_opening_fallbacks(const SlopIfcGeometry *handle);
 void slopifc_geometry_close(SlopIfcGeometry *geometry);
 
 /* Batches use the same options and statuses. */
@@ -161,10 +165,14 @@ uint32_t slopifc_native_geometry_iterator_memory(const SlopIfcGeometryIterator *
    products since the batch before it; only these totals include any left out
    after the last batch. */
 uint32_t slopifc_native_geometry_iterator_products(const SlopIfcGeometryIterator *iterator, SlopIfcGeometryProducts *out);
+/* Products with one or more opening fallbacks, even with diagnostics off. */
+uint64_t slopifc_native_geometry_iterator_opening_fallbacks(const SlopIfcGeometryIterator *handle);
 /* Owned report snapshot; close with geometry_report_close. Snapshot allocation
    and serialization are outside iterator memory limits. Report survives close. */
 uint32_t slopifc_native_geometry_iterator_report(const SlopIfcGeometryIterator *iterator, SlopIfcGeometryReport **out);
 const SlopIfcRenderDescriptor *slopifc_native_geometry_batch_descriptor(const SlopIfcGeometryBatch *batch);
+/* Products with one or more opening fallbacks, even with diagnostics off. */
+uint64_t slopifc_native_geometry_batch_opening_fallbacks(const SlopIfcGeometryBatch *handle);
 void slopifc_native_geometry_batch_close(SlopIfcGeometryBatch *batch);
 #if defined(__cplusplus)
 static_assert(sizeof(SlopIfcGeometryOptions)==64 && sizeof(SlopIfcGeometryBatchLimits)==48 && sizeof(SlopIfcGeometryBatchMemory)==80, "batch ABI sizes");

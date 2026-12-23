@@ -135,6 +135,22 @@ test "a second storey, extruded space and contained wall round-trip in IFC2X3" {
     try o.setAttribute(base, ids[0], 7, .{ .string = "Meeting room" });
     _ = try o.commit(base);
 
+    // The upper storey has an aggregation in its own batch and two
+    // relationships in the product batch. Override one while it is staged.
+    const expected = try edit.reference.exactHolders(&o, base, upper[0], null, t.allocator);
+    defer t.allocator.free(expected);
+    try t.expectEqual(3, expected.len);
+    const index = &o.reference_index.?;
+    const initial = try index.holdersFor(&o, base, upper[0], t.allocator);
+    defer t.allocator.free(initial);
+    try t.expectEqualSlices(u64, expected, initial);
+    try o.begin();
+    try o.setAttribute(base, expected[2], 2, .{ .string = "Named containment" });
+    const staged = try index.holdersFor(&o, base, upper[0], t.allocator);
+    defer t.allocator.free(staged);
+    try t.expectEqualSlices(u64, expected, staged);
+    o.abort();
+
     const saved = try writer.buffered(t.allocator, base, &o);
     defer t.allocator.free(saved.bytes);
     var file = try parser.parseBytes(t.allocator, saved.bytes, "rooms.ifc");
@@ -237,6 +253,242 @@ test "editable wall and hosted window publish once per command in each schema" {
         try expectPull(base, &o, after.bytes);
     }
 }
+test "face-justified wall joins reclaim private paths while preserving shared resources" {
+    const bim = @import("bim_wall.zig");
+    const context = @import("authoring_context.zig");
+    for ([_]@FieldType(bim.WallJoinInput, "mode"){ .auto, .l_miter, .l_butt }) |mode| {
+        var store = try authoring.emptyStore(t.allocator, .ifc4);
+        defer store.deinit();
+        const base = edit.Base{ .store = &store, .schema = .ifc4 };
+        var o = edit.EditOverlay.init(t.allocator, 0);
+        defer o.deinit();
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const g: context.Graph = .{ .o = &o, .base = base, .a = arena.allocator() };
+        try o.begin();
+        const boot = try authoring.bootstrap(&o, base, .{ .project_name = "Corner", .spatial = spatial }, &seededBytes());
+        _ = try o.commit(base);
+        var random: [80]u8 = undefined;
+        for (&random, 0..) |*b, i| b.* = @intCast(i);
+        var wall = bim.WallInput{ .storey_id = boot.storey, .start = .{ 0, 0 }, .end = .{ 5, 0 }, .base_z = 0, .thickness = 0.3, .height = 2.5, .justification = .left, .body_rgba = .{ 0.7, 0.3, 0.2, 1 }, .name = "Wall", .random_bytes = random[0..32] };
+        try o.begin();
+        const a = (try bim.createStraightWall(&g, wall)).wall_id;
+        _ = try o.commit(base);
+        wall.start = wall.end;
+        wall.end = .{ 5, 4 };
+        wall.random_bytes = random[32..64];
+        try o.begin();
+        const b = (try bim.createStraightWall(&g, wall)).wall_id;
+        _ = try o.commit(base);
+        const old = (try bim.recognizeWall(&g, b)).solid_id;
+        const profile = try g.link(old, 0);
+        const axis = try g.link(try g.link(b, 5), 1);
+        const direction = try g.link(old, 2);
+        try o.begin();
+        if (mode != .l_miter) _ = try g.create("IFCVECTOR", &.{ context.ref(direction), context.real(1) });
+        _ = try o.commit(base);
+        const before = try writer.buffered(t.allocator, base, &o);
+        defer t.allocator.free(before.bytes);
+        if (mode == .l_butt) o.releaseReferenceIndex();
+        const scans = o.referenceInfo().fallback_scans;
+        try o.begin();
+        // A holder added in this same transaction must also protect the direction.
+        if (mode == .l_miter) _ = try g.create("IFCVECTOR", &.{ context.ref(direction), context.real(1) });
+        _ = try bim.joinWalls(&g, .{ .wall_a_id = a, .wall_b_id = b, .mode = mode, .random_bytes = random[64..] });
+        _ = try o.commit(base);
+        if (mode != .l_butt) {
+            try t.expect(o.reference_index != null);
+            try t.expectEqual(scans, o.referenceInfo().fallback_scans);
+        }
+        try t.expect(!g.is(old, "IFCEXTRUDEDAREASOLID"));
+        try t.expect(!g.is(profile, "IFCRECTANGLEPROFILEDEF"));
+        try t.expect(!g.is(axis, "IFCAXIS2PLACEMENT3D"));
+        try t.expect(g.is(direction, "IFCDIRECTION"));
+        try t.expectEqual(2, (try g.related(0, "IFCSTYLEDITEM")).len);
+        try t.expectEqual(2, (try g.related(0, "IFCEXTRUDEDAREASOLID")).len);
+        const after = try writer.buffered(t.allocator, base, &o);
+        defer t.allocator.free(after.bytes);
+        _ = try o.undo();
+        try expectPull(base, &o, before.bytes);
+        _ = try o.redo();
+        try expectPull(base, &o, after.bytes);
+    }
+}
+
+test "composed builders check the cumulative save length before publication" {
+    var store = try authoring.emptyStore(t.allocator, .ifc4);
+    defer store.deinit();
+    const base: edit.Base = .{ .store = &store, .schema = .ifc4 };
+    var o = edit.EditOverlay.init(t.allocator, 0);
+    defer o.deinit();
+    const columns: authoring.SweptSolidColumns = .{
+        .profile_kinds = &.{.rectangle},
+        .profile_parameters = &.{.{ 4, 0.2, 0, 0 }},
+        .placements = .{ .positions = &.{.{ 0, 0, 0 }} },
+        .kinds = &.{.extrusion},
+        .directions = &.{.{ 0, 0, 1 }},
+        .depths_or_angles = &.{3},
+    };
+    try o.begin();
+    o.composeBuilders();
+    var ids: [1]u64 = undefined;
+    var metrics: authoring.BulkMetrics = .{};
+    try authoring.addSweptSolids(&o, base, columns, &ids, &metrics, null);
+    const first = try o.finishStagedBuilder(base);
+    const limit: u32 = @intCast(store.owned.len + metrics.body_bytes + 2 * first.count + 2);
+    o.pending.?.test_output_limit = limit;
+    try o.checkStaged(base);
+    try authoring.addSweptSolids(&o, base, columns, &ids, &metrics, null);
+    _ = try o.finishStagedBuilder(base);
+    try t.expectError(error.OutputTooLarge, o.commit(base));
+    try t.expect(o.pending == null);
+    try t.expectEqual(0, o.live_count);
+    try t.expectEqual(0, o.revision);
+}
+
+test "compound builder GUID checks follow creation, rewrite, deletion and abort in both modes" {
+    const c = @import("construct.zig");
+    const products = @import("products.zig");
+    var store = try authoring.emptyStore(t.allocator, .ifc4);
+    defer store.deinit();
+    const base: edit.Base = .{ .store = &store, .schema = .ifc4 };
+    const first: [16]u8 = @splat(1);
+    const second: [16]u8 = @splat(2);
+    for ([_]bool{ false, true }) |scan| {
+        var o = edit.EditOverlay.init(t.allocator, 0);
+        defer o.deinit();
+        if (scan) o.releaseReferenceIndex();
+        try o.begin();
+        o.composeBuilders();
+        const id = try o.reserveIds(base, 1);
+        var buf: [128]u8 = undefined;
+        const wall = "#{d}=IFCWALL('{s}',$,$,$,$,$,$,$,$);";
+        const row = try o.create(base, try std.fmt.bufPrint(&buf, wall, .{ id, products.guid(&first, 0) }));
+        var fresh = try c.Plan.init(&o, base);
+        defer fresh.deinit();
+        try t.expect(fresh.reuse_published);
+        try t.expectError(error.DuplicateGlobalId, products.checkGuids(&o, base, &first, 1, 1));
+        try o.replace(base, row, try std.fmt.bufPrint(&buf, wall, .{ id, products.guid(&second, 0) }));
+        var rewritten = try c.Plan.init(&o, base);
+        defer rewritten.deinit();
+        try t.expect(!rewritten.reuse_published);
+        try products.checkGuids(&o, base, &first, 1, 1);
+        try t.expectError(error.DuplicateGlobalId, products.checkGuids(&o, base, &second, 1, 1));
+        try o.delete(base, row);
+        try products.checkGuids(&o, base, &second, 1, 1);
+        const next = try o.reserveIds(base, 1);
+        _ = try o.create(base, try std.fmt.bufPrint(&buf, wall, .{ next, products.guid(&first, 0) }));
+        try t.expectError(error.DuplicateGlobalId, products.checkGuids(&o, base, &first, 1, 1));
+        try t.expectEqual(!scan, o.reference_index != null);
+        o.abort();
+        try o.begin();
+        try products.checkGuids(&o, base, &first, 1, 1);
+        o.abort();
+    }
+}
+
+test "wall replacement keeps shared and private layer memberships and named styles" {
+    const bim = @import("bim_wall.zig");
+    const ctx = @import("authoring_context.zig");
+    var store = try authoring.emptyStore(t.allocator, .ifc4);
+    defer store.deinit();
+    const base = edit.Base{ .store = &store, .schema = .ifc4 };
+    var o = edit.EditOverlay.init(t.allocator, 0);
+    defer o.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const g: ctx.Graph = .{ .o = &o, .base = base, .a = arena.allocator() };
+    try o.begin();
+    const boot = try authoring.bootstrap(&o, base, .{ .project_name = "Layers", .spatial = spatial }, &seededBytes());
+    _ = try o.commit(base);
+    var random: [64]u8 = undefined;
+    for (&random, 0..) |*b, i| b.* = @intCast(i);
+    var walls: [2]u64 = undefined;
+    for (&walls, 0..) |*id, i| {
+        try o.begin();
+        id.* = (try bim.createStraightWall(&g, .{ .storey_id = boot.storey, .start = .{ 0, 0 }, .end = .{ 5, 0 }, .base_z = 0, .thickness = 0.3, .height = 3, .body_rgba = .{ 0.7, 0.3, 0.2, 1 }, .name = "Wall", .random_bytes = random[i * 32 ..][0..32] })).wall_id;
+        _ = try o.commit(base);
+    }
+    try o.begin();
+    const pds = try g.link(walls[0], 6);
+    try g.set(walls[1], 6, ctx.ref(pds));
+    const solid = (try bim.recognizeWall(&g, walls[0])).solid_id;
+    const axis = (try g.refs((try g.refs(pds, 2))[0], 3))[0];
+    const style = (try g.related(solid, "IFCSTYLEDITEM"))[0];
+    try g.set(style, 2, ctx.str("Paint"));
+    _ = try g.create("IFCSTYLEDITEM", &.{ ctx.ref(axis), ctx.list(&.{ctx.ref((try g.refs(style, 1))[0])}), ctx.str("Line") });
+    const layer = try g.create("IFCPRESENTATIONLAYERASSIGNMENT", &.{ ctx.str("LayerA"), .omitted, ctx.list(&.{ ctx.ref(solid), ctx.ref(axis) }), .omitted });
+    _ = try o.commit(base);
+    for (walls, 0..) |wall, index| {
+        try o.begin();
+        _ = try bim.updateWall(&g, .{ .wall_id = wall, .height = 4 });
+        _ = try o.commit(base);
+        const assigned = try g.refs(layer, 2);
+        try t.expectEqual(4, assigned.len);
+        try t.expectEqual(index == 0, std.mem.indexOfScalar(u64, assigned, solid) != null);
+        try t.expectEqual(index == 0, std.mem.indexOfScalar(u64, assigned, axis) != null);
+        for (walls) |id| {
+            for (try g.refs(try g.link(id, 6), 2)) |rep| {
+                const item = (try g.refs(rep, 3))[0];
+                try t.expect(std.mem.indexOfScalar(u64, assigned, item) != null);
+                const styles = try g.related(item, "IFCSTYLEDITEM");
+                try t.expectEqual(1, styles.len);
+                try t.expect(g.eq(styles[0], 2, .string, if (g.is(item, "IFCPOLYLINE")) "Line" else "Paint"));
+            }
+        }
+    }
+}
+
+test "roof clip replacements reclaim staged and committed wrappers but retain the styled sweep" {
+    const bim = @import("bim_wall.zig");
+    const shell = @import("bim_shell.zig");
+    const context = @import("authoring_context.zig");
+    var store = try authoring.emptyStore(t.allocator, .ifc4);
+    defer store.deinit();
+    const base = edit.Base{ .store = &store, .schema = .ifc4 };
+    var o = edit.EditOverlay.init(t.allocator, 0);
+    defer o.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const g: context.Graph = .{ .o = &o, .base = base, .a = arena.allocator() };
+    try o.begin();
+    const boot = try authoring.bootstrap(&o, base, .{ .project_name = "Roof", .spatial = spatial }, &seededBytes());
+    _ = try o.commit(base);
+    var random: [64]u8 = undefined;
+    for (&random, 0..) |*b, i| b.* = @intCast(i);
+    try o.begin();
+    const wall = (try bim.createStraightWall(&g, .{ .storey_id = boot.storey, .start = .{ 0, 0 }, .end = .{ 5, 0 }, .base_z = 0, .thickness = 0.3, .height = 4, .body_rgba = .{ 0.7, 0.3, 0.2, 1 }, .name = "Wall", .random_bytes = random[0..32] })).wall_id;
+    _ = try o.commit(base);
+    try o.begin();
+    const roof = (try shell.createRoof(&g, .{ .storey_id = boot.storey, .outline = &.{ .{ -1, -1 }, .{ 6, -1 }, .{ 6, 1 }, .{ -1, 1 } }, .eave_z = 3, .thickness = 0.2, .name = "Roof", .random_bytes = random[32..] })).id;
+    _ = try o.commit(base);
+    const sweep = (try bim.recognizeWall(&g, wall)).solid_id;
+    const original = o.live_count;
+    const clip = bim.WallRoofClipInput{ .wall_id = wall, .roof_id = roof };
+    try o.begin();
+    _ = try bim.clipWallToRoof(&g, clip);
+    _ = try o.commit(base);
+    const clipped = o.live_count;
+    try o.begin();
+    _ = try bim.clipWallToRoof(&g, clip);
+    _ = try bim.clipWallToRoof(&g, clip);
+    _ = try o.commit(base);
+    try t.expectEqual(clipped, o.live_count);
+    try t.expectEqual(1, (try g.related(0, "IFCBOOLEANCLIPPINGRESULT")).len);
+    const before = try writer.buffered(t.allocator, base, &o);
+    defer t.allocator.free(before.bytes);
+    try o.begin();
+    _ = try bim.unclipWall(&g, wall);
+    _ = try o.commit(base);
+    try t.expectEqual(original, o.live_count);
+    try t.expectEqual(sweep, (try bim.recognizeWall(&g, wall)).solid_id);
+    try t.expectEqual(1, (try g.related(0, "IFCSTYLEDITEM")).len);
+    _ = try o.undo();
+    try expectPull(base, &o, before.bytes);
+    _ = try o.redo();
+    try t.expectEqual(original, o.live_count);
+}
+
 test "compound builders ignore a rewritten intern dependency and abort staged GUID duplicates" {
     const c = @import("construct.zig");
     const products = @import("products.zig");
@@ -312,4 +564,241 @@ test "moving a storey forks the bootstrap axis and carries only its own children
     _ = try o.undo();
     try t.expectEqual(axis, try g.link(at, 1));
     try t.expectEqual(@as(f64, 0), try ctx.number(try g.attr(boot.storey, 9)));
+}
+
+test "bulk GUID lookup follows overrides, history and empty typed holder queries" {
+    const products = @import("products.zig");
+    var store = try authoring.emptyStore(t.allocator, .ifc4);
+    defer store.deinit();
+    const base: edit.Base = .{ .store = &store, .schema = .ifc4 };
+    var o = edit.EditOverlay.init(t.allocator, 0);
+    defer o.deinit();
+    try o.begin();
+    const boot = try authoring.bootstrap(&o, base, .{ .project_name = "Index", .spatial = spatial }, &seededBytes());
+    _ = try o.commit(base);
+    var metrics: authoring.BulkMetrics = .{};
+    var ids: [1]u64 = undefined;
+    var entropy: [32]u8 = undefined;
+    for (&entropy, 0..) |*byte, i| byte.* = @intCast(i);
+    const key = products.guid(&entropy, 0);
+    const input: []const authoring.Storey = &.{.{ .name = "Upper", .elevation = 3.5 }};
+    try o.begin();
+    try authoring.addStoreys(&o, base, boot.building, input, 0, &entropy, &ids, &metrics);
+    _ = try o.commit(base);
+    const index = &o.reference_index.?;
+    try t.expect(try index.hasBulkGuid(&o, base, key));
+    const scanned = index.info.scanned_bodies;
+    const types = edit.reference.holderTypes(base, &.{ "IFCRELDEFINESBYPROPERTIES", "IFCRELDEFINESBYTYPE" });
+    const holders = try index.holdersOfTypes(&o, base, ids[0], types, t.allocator);
+    defer t.allocator.free(holders);
+    try t.expectEqual(0, holders.len);
+    try t.expectEqual(scanned, index.info.scanned_bodies);
+
+    _ = try o.undo();
+    try t.expect(!try index.hasBulkGuid(&o, base, key));
+    _ = try o.redo();
+    try t.expect(try index.hasBulkGuid(&o, base, key));
+    try o.begin();
+    try o.setAttribute(base, ids[0], 0, .{ .string = "0AAAAAAAAAAAAAAAAAAAAA" });
+    _ = try o.commit(base);
+    try t.expect(!try index.hasBulkGuid(&o, base, key));
+    entropy[31] += 1;
+    try o.begin();
+    try authoring.addStoreys(&o, base, boot.building, input, 0, &entropy, &ids, &metrics);
+    _ = try o.commit(base);
+    try t.expect(try index.hasBulkGuid(&o, base, key));
+    _ = try o.undo();
+    try t.expect(!try index.hasBulkGuid(&o, base, key));
+    _ = try o.undo();
+    try t.expect(try index.hasBulkGuid(&o, base, key));
+}
+
+test "bulk products resolve named classes and reject invalid attributes across schemas" {
+    const Value = edit.values.Value;
+    for ([_]Schema{ .ifc2x3, .ifc4, .ifc4x3_add2 }) |schema| {
+        var store = try authoring.emptyStore(t.allocator, schema);
+        defer store.deinit();
+        const base: edit.Base = .{ .store = &store, .schema = schema };
+        var o = edit.EditOverlay.init(t.allocator, 0);
+        defer o.deinit();
+        try o.begin();
+        const boot = try authoring.bootstrap(&o, base, .{ .project_name = "Named", .spatial = spatial, .owner = owner }, &seededBytes());
+        _ = try o.commit(base);
+        var metrics: authoring.BulkMetrics = .{};
+        var solids: [1]u64 = undefined;
+        try o.begin();
+        try authoring.addSweptSolids(&o, base, .{
+            .profile_kinds = &.{.rectangle},
+            .profile_parameters = &.{.{ 4, 0.2, 0, 0 }},
+            .placements = .{ .positions = &.{.{ 0, 0, 0 }} },
+            .kinds = &.{.extrusion},
+            .directions = &.{.{ 0, 0, 1 }},
+            .depths_or_angles = &.{3},
+        }, &solids, &metrics, null);
+        _ = try o.commit(base);
+        var row = [_]Value{ .{ .string = if (schema == .ifc2x3) "IfcWallStandardCase" else "IfcPipeSegment" }, .{ .string = "A'1" }, .{ .string = "Type" }, .omitted, .omitted, .omitted, .omitted, .omitted };
+        const rows: Value = .{ .list = &.{.{ .list = &row }} };
+        var ids: [1]u64 = undefined;
+        var placements: [1]u64 = undefined;
+        var columns: authoring.ProductColumns = .{
+            .kinds = &.{.wall},
+            .placements = .{ .positions = &.{.{ 0, 0, 0 }} },
+            .containers = &.{boot.storey},
+            .body_context = boot.body_context,
+            .owner_history = boot.owner_history,
+            .items = &solids,
+            .item_offsets = &.{ 0, 1 },
+            .stable_ids = true,
+            .random_bytes = &@as([16]u8, @splat(77)),
+            .placement_ids = &placements,
+        };
+        for ([_]Value{ .{ .enumeration = "INVALID" }, .{ .real64 = 0 } }) |invalid| {
+            row[3] = invalid;
+            const encoded = try edit.values.encode(t.allocator, rows);
+            defer t.allocator.free(encoded);
+            columns.attributes = encoded;
+            try o.begin();
+            try t.expectError(error.InvalidProductColumns, authoring.addProducts(&o, base, columns, &ids, &metrics, null));
+            try t.expect(o.pending == null);
+        }
+        if (schema == .ifc4x3_add2) {
+            const original = row[0];
+            row[0] = .{ .string = "IfcSurfaceFeature" };
+            row[3] = .omitted;
+            const unsupported = try edit.values.encode(t.allocator, rows);
+            defer t.allocator.free(unsupported);
+            columns.attributes = unsupported;
+            try o.begin();
+            try t.expectError(error.UnsupportedAuthoringType, authoring.addProducts(&o, base, columns, &ids, &metrics, null));
+            row[0] = original;
+        }
+        row[2] = .omitted;
+        row[3] = .{ .enumeration = "userdefined" };
+        const missing_type = try edit.values.encode(t.allocator, rows);
+        defer t.allocator.free(missing_type);
+        columns.attributes = missing_type;
+        try o.begin();
+        try t.expectError(error.InvalidProductColumns, authoring.addProducts(&o, base, columns, &ids, &metrics, null));
+        row[2] = .{ .string = "Type" };
+        row[3] = if (schema == .ifc2x3) .omitted else .{ .enumeration = "rigidsegment" };
+        const encoded = try edit.values.encode(t.allocator, rows);
+        defer t.allocator.free(encoded);
+        columns.attributes = encoded;
+        try o.begin();
+        try authoring.addProducts(&o, base, columns, &ids, &metrics, null);
+        _ = try o.commit(base);
+        const saved = try writer.buffered(t.allocator, base, &o);
+        defer t.allocator.free(saved.bytes);
+        var file = try parser.parseBytes(t.allocator, saved.bytes, "named.ifc");
+        defer file.deinit();
+        const product = file.byId(ids[0]).?;
+        try t.expect(std.ascii.eqlIgnoreCase(row[0].string, product.type_name));
+        try t.expectEqual(placements[0], product.refIdAt(5).?);
+        try t.expectEqualStrings("Type", product.stringAt(4).?);
+        var report = try validator.validate(t.allocator, &file, try validator.bind(store.schema()), .{});
+        defer report.deinit();
+        try t.expect(report.verdict != .invalid);
+    }
+}
+
+test "extra representations require a unique unowned shape and projection parts need a host relation" {
+    const Value = edit.values.Value;
+    var store = try authoring.emptyStore(t.allocator, .ifc4);
+    defer store.deinit();
+    const base: edit.Base = .{ .store = &store, .schema = .ifc4 };
+    var o = edit.EditOverlay.init(t.allocator, 0);
+    defer o.deinit();
+    try o.begin();
+    const boot = try authoring.bootstrap(&o, base, .{ .project_name = "Shape ownership", .spatial = spatial }, &seededBytes());
+    _ = try o.commit(base);
+    var metrics: authoring.BulkMetrics = .{};
+    var solids: [1]u64 = undefined;
+    try o.begin();
+    try authoring.addSweptSolids(&o, base, .{
+        .profile_kinds = &.{.rectangle},
+        .profile_parameters = &.{.{ 1, 1, 0, 0 }},
+        .placements = .{ .positions = &.{.{ 0, 0, 0 }} },
+        .kinds = &.{.extrusion},
+        .directions = &.{.{ 0, 0, 1 }},
+        .depths_or_angles = &.{1},
+    }, &solids, &metrics, null);
+    _ = try o.commit(base);
+    try o.begin();
+    const shape = try o.createTyped(base, "IFCSHAPEREPRESENTATION", &.{ .{ .ref = boot.body_context }, .{ .string = "Body" }, .{ .string = "SweptSolid" }, .{ .list = &.{.{ .ref = solids[0] }} } });
+    _ = try o.commit(base);
+    const refs: Value = .{ .list = &.{.{ .ref = shape }} };
+    const row: Value = .{ .list = &.{ .omitted, .omitted, .omitted, .omitted, .omitted, .omitted, .omitted, refs } };
+    const entropy = seededBytes();
+    var ids: [2]u64 = undefined;
+    var columns: authoring.ProductColumns = .{
+        .kinds = &.{ .wall, .wall },
+        .placements = .{ .positions = &.{ .{ 0, 0, 0 }, .{ 1, 0, 0 } } },
+        .containers = &.{ boot.storey, boot.storey },
+        .body_context = boot.body_context,
+        .items = &.{ solids[0], solids[0] },
+        .item_offsets = &.{ 0, 1, 2 },
+        .stable_ids = true,
+        .random_bytes = entropy[1..33],
+    };
+    // A native entropy source sees two product blocks plus one shared
+    // containment block. A failed source must leave no partial creations.
+    const named: Value = .{ .list = &.{ .{ .string = "IfcBeam" }, .omitted, .omitted, .omitted, .omitted, .omitted, .omitted, .omitted } };
+    const pair = try edit.values.encode(t.allocator, .{ .list = &.{ named, named } });
+    defer t.allocator.free(pair);
+    var generated = columns;
+    generated.attributes = pair;
+    generated.stable_ids = false;
+    generated.random_bytes = &.{};
+    generated.fill_random = struct {
+        fn fill(bytes: []u8) error{MissingEntropy}!void {
+            std.debug.assert(bytes.len == 48);
+            return error.MissingEntropy;
+        }
+    }.fill;
+    try o.begin();
+    try t.expectError(error.MissingEntropy, authoring.addProducts(&o, base, generated, &ids, &metrics, null));
+    try t.expectEqual(@as(u64, 48), o.last_builder_failure.?.required_bytes);
+    try t.expect(o.pending == null);
+    const duplicate = try edit.values.encode(t.allocator, .{ .list = &.{ row, row } });
+    defer t.allocator.free(duplicate);
+    columns.attributes = duplicate;
+    try o.begin();
+    try t.expectError(error.InvalidProductColumns, authoring.addProducts(&o, base, columns, &ids, &metrics, null));
+    const projection = try edit.values.encode(t.allocator, .{ .list = &.{ row, .{ .list = &.{ .{ .string = "IfcProjectionElement" }, .omitted, .omitted, .omitted, .omitted, .omitted, .omitted, .omitted } } } });
+    defer t.allocator.free(projection);
+    columns.attributes = projection;
+    try o.begin();
+    try t.expectError(error.UnsupportedAuthoringType, authoring.addProducts(&o, base, columns, &ids, &metrics, null));
+    const single = try edit.values.encode(t.allocator, .{ .list = &.{row} });
+    defer t.allocator.free(single);
+    columns.attributes = single;
+    columns.kinds = columns.kinds[0..1];
+    columns.containers = columns.containers[0..1];
+    columns.placements.positions = columns.placements.positions[0..1];
+    columns.items = columns.items[0..1];
+    columns.item_offsets = columns.item_offsets[0..2];
+    columns.random_bytes = entropy[1..17];
+    try o.begin();
+    o.composeBuilders();
+    _ = try o.createTyped(base, "IFCPRODUCTDEFINITIONSHAPE", &.{ .omitted, .omitted, refs });
+    try t.expectError(error.InvalidProductColumns, authoring.addProducts(&o, base, columns, ids[0..1], &metrics, null));
+    try t.expect(o.pending == null);
+    try o.begin();
+    try authoring.addProducts(&o, base, columns, ids[0..1], &metrics, null);
+    _ = try o.commit(base);
+    columns.random_bytes = entropy[17..33];
+    try o.begin();
+    try t.expectError(error.InvalidProductColumns, authoring.addProducts(&o, base, columns, ids[1..2], &metrics, null));
+
+    const opening = try edit.values.encode(t.allocator, .{ .list = &.{.{ .list = &.{ .{ .string = "IfcOpeningElement" }, .omitted, .omitted, .omitted, .omitted, .omitted, .omitted, .omitted } }} });
+    defer t.allocator.free(opening);
+    columns.attributes = opening;
+    columns.containers = ids[0..1];
+    try o.begin();
+    try authoring.addProducts(&o, base, columns, ids[1..2], &metrics, null);
+    _ = try o.commit(base);
+    columns.containers = ids[1..2];
+    columns.random_bytes = entropy[33..49];
+    try o.begin();
+    try t.expectError(error.InvalidContainer, authoring.addProducts(&o, base, columns, ids[0..1], &metrics, null));
 }

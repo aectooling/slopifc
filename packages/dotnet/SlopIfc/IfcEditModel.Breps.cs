@@ -120,14 +120,19 @@ public sealed class IfcAnalyticBrepTables
 public sealed partial class IfcEditModel
 {
     /// <summary>Appends one analytic representation item per input item in one transaction.</summary>
-    public unsafe IfcMutationResult AddAnalyticBreps(IfcAnalyticBrepColumns columns,
+    public IfcMutationResult AddAnalyticBreps(IfcAnalyticBrepColumns columns,
         IfcBrepEncoding encoding = IfcBrepEncoding.Auto, ulong? expectedRevision = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        AddAnalyticBrepsCore(columns, encoding, expectedRevision, cancellationToken, null);
+
+    internal unsafe IfcMutationResult AddAnalyticBrepsCore(IfcAnalyticBrepColumns columns,
+        IfcBrepEncoding encoding, ulong? expectedRevision,
+        CancellationToken cancellationToken, ulong? transaction)
     {
         Require(1UL << 30);
         using var lease = Lease();
         using var cancellation = new EditCancellation(cancellationToken);
-        var options = Options(cancellation, expectedRevision);
+        var options = BuilderOptions(cancellation, expectedRevision, transaction);
         fixed (byte* itemKinds = columns.ItemKinds, itemEncodings = columns.ItemEncodings, surfaceKinds = columns.SurfaceKinds)
         fixed (byte* curveKinds = columns.CurveKinds, edgeSameSense = columns.EdgeSameSense, shellClosed = columns.ShellClosed)
         fixed (byte* faceSameSense = columns.FaceSameSense, loopOrientations = columns.LoopOrientations, loopOuter = columns.LoopOuter)
@@ -177,7 +182,7 @@ public sealed partial class IfcEditModel
                 UseEdges = Span(useEdges, columns.UseEdges.Length),
                 UseOrientations = Span(useOrientations, columns.UseOrientations.Length),
             };
-            var status = EditNative.AnalyticBreps(handle, &native, &options, out var result, out var error);
+            var status = EditNative.AnalyticBreps(handle, &native, &options.Base, out var result, out var error);
             try { return Mutation(status, result, error, cancellationToken, created: true); }
             catch (IfcEditException refusal) when (refusal.Code == IfcEditErrorCode.BrepEncodingUnavailable)
             {

@@ -188,6 +188,14 @@ ASCII source with STEP escapes and valid UTF-8 source with a BOM have establishe
 decoded character counts. Validation does not guess a legacy code page or alter
 opening behavior.
 
+Inverse bounds use the active schema's FOR attribute and include subtypes.
+A scalar inverse requires one referring instance. SET bounds count distinct
+referring instances, including when several members of one forward list
+refer to the same target. An out-of-bounds count yields `attribute_type`
+with rule `inverse_bounds` and the inverse attribute name on the target.
+The validator only checks counts after visiting all records, so a stopped
+scan cannot create a false missing-link finding.
+
 Entity UNIQUE rules currently support one or two declared string/reference
 attributes. The generator resolves inherited slots and emits applicable-rule masks
 for each entity type; a parent's rule spans its entire population, including

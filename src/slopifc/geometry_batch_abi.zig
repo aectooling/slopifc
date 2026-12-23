@@ -104,6 +104,9 @@ pub export fn slopifc_native_geometry_iterator_memory(handle: ?*const Handle, ou
     output.control_bytes += @sizeOf(Handle) + self.details.len * @sizeOf(reports.diagnostics.Record);
     return success();
 }
+pub export fn slopifc_native_geometry_iterator_opening_fallbacks(handle: ?*const Handle) u64 {
+    return if (handle) |self| self.iterator.products.opening_fallbacks else 0;
+}
 pub export fn slopifc_native_geometry_iterator_products(handle: ?*const Handle, out: ?*Products) u32 {
     const output = out orelse return fail(error.InvalidOptions);
     output.* = .{};
@@ -125,6 +128,9 @@ pub export fn slopifc_native_geometry_iterator_report(handle: ?*const Handle, ou
     owned.report.records = records;
     output.* = owned;
     return success();
+}
+pub export fn slopifc_native_geometry_batch_opening_fallbacks(batch: ?*const batches.Batch) u64 {
+    return if (batch) |self| self.result.products.opening_fallbacks else 0;
 }
 pub export fn slopifc_native_geometry_batch_descriptor(batch: ?*const batches.Batch) ?*const geometry.RenderDescriptor {
     return if (batch) |self| &self.result.render else null;

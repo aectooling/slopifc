@@ -26,7 +26,7 @@ const AttrIterator = cold_host.parser_record_store.AttrIterator;
 const RecordStore = cold_host.parser_record_store.RecordStore;
 const Schema = cold_host.schema_metadata.Schema;
 
-pub const RoleMask = u32;
+pub const RoleMask = u64;
 
 /// Hash maps of the live geometry path use their own context type, so they
 /// never share a generic instantiation (and its inlining) with the unedited
@@ -106,7 +106,7 @@ pub const Binding = struct {
     skip: []u64 = &.{},
     flags: []TypeFlags = &.{},
 
-    pub const TypeFlags = packed struct(u8) { global: bool = false, leaf: bool = false, coordinates_only: bool = false, _: u5 = 0 };
+    pub const TypeFlags = packed struct(u8) { global: bool = false, leaf: bool = false, coordinates_only: bool = false, inverse_only: bool = false, _: u4 = 0 };
 
     pub fn init(a: std.mem.Allocator, schema: Schema) !Binding {
         var self: Binding = .{ .schema = schema };
@@ -130,6 +130,9 @@ pub const Binding = struct {
                 self.holds[t] |= @as(RoleMask, 1) << @intCast(i);
                 if (role.pruning == .membership and entry.attribute < 64) self.skip[t] |= @as(u64, 1) << @intCast(entry.attribute);
             }
+            // A product type contributes its inverse material associations only.
+            // Geometry comes from the occurrence's own representation path.
+            self.flags[t].inverse_only = deps.typeFlags(schema, t).type_object;
             self.flags[t].global = deps.isA(schema, t, &deps.global_families);
             self.flags[t].leaf = deps.isA(schema, t, &deps.leaf_families);
             // Its only reference is Coordinates; the index lists are numeric.
@@ -511,7 +514,7 @@ pub const Incremental = struct {
             var attributes = AttrIterator.init(record);
             var index: u32 = 0;
             while (attributes.next()) |raw| : (index += 1) {
-                if (flags.coordinates_only and index != 0) break;
+                if ((flags.inverse_only and options.roles == renderMask()) or (flags.coordinates_only and index != 0)) break;
                 if (index < 64 and skip & (@as(u64, 1) << @intCast(index)) != 0) continue;
                 var scanner = ref_scan.Scanner.initFragment(raw);
                 while (scanner.next()) |target| {
@@ -576,7 +579,7 @@ pub fn closure(a: std.mem.Allocator, view: View, roots: []const u64, options: Cl
         var attributes = AttrIterator.init(record);
         var index: u32 = 0;
         while (attributes.next()) |raw| : (index += 1) {
-            if (flags.coordinates_only and index != 0) break;
+            if ((flags.inverse_only and options.roles == renderMask()) or (flags.coordinates_only and index != 0)) break;
             if (index < 64 and skip & (@as(u64, 1) << @intCast(index)) != 0) continue;
             var scanner = ref_scan.Scanner.initFragment(raw);
             while (scanner.next()) |target| {

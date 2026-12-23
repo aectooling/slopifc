@@ -223,7 +223,7 @@ export function createNamedEditor(editor: Pick<IfcPropertyEditor, 'commit' | 'ge
       const ids = selection(target, options)
       if (options.scope !== undefined && !['only-this', 'shared'].includes(options.scope)) throw new IfcInvalidArgumentError('Unknown scope. Use only-this or shared.')
       const { entities, table } = metadata()
-      ids.forEach((id, productIndex) => { try { requireEditTarget(context(), id, 'IFCPRODUCT') } catch (error) { editErrorContext(error, { requestIndex: productIndex, productIndex }) } })
+      ids.forEach((id, productIndex) => { try { requireEditTarget(context(), id) } catch (error) { editErrorContext(error, { requestIndex: productIndex, productIndex }) } })
       const lookup = createPropertyNameLookup(entities, ids, (id, kind) => editor.referenceOwners(id, kind))
       const requests: IfcPropertyEdit[] = []
       const productsOf = new Map<string, bigint[]>()
@@ -234,7 +234,10 @@ export function createNamedEditor(editor: Pick<IfcPropertyEditor, 'commit' | 'ge
           if (found.propertySet === undefined) namedEditError('property_not_found', `${entityType} #${expressID} has no set '${psetName}'.`, { entityId: expressID, entityType, setName: psetName, propertyName: propName }, 'Add the named set with addPropertySet, or choose an existing set.')
           if (found.property === undefined && !options.create) namedEditError('property_not_found', `Set #${found.propertySet} (${psetName}) exists but has no property '${propName}'.`, { entityId: expressID, entityType, propertySetId: found.propertySet, setName: psetName, propertyName: propName }, 'Pass create: true with an explicit valueType to add this property to the existing set.')
           if (found.property === undefined && !options.valueType) namedEditError('invalid_argument', 'Creating a property requires valueType.', { entityId: expressID, entityType }, 'Supply valueType, for example IFCLABEL for a string.')
-          const nominal = found.property === undefined ? { kind: 'omitted' as const } : entities.get(found.property)!.get('NominalValue')
+          const quantity = entities.get(found.propertySet)?.getTypeName().toUpperCase() === 'IFCELEMENTQUANTITY'
+          if (quantity && (options.convert || options.valueType || found.property === undefined))
+            throw new IfcInvalidArgumentError('Changing the measure type or adding a quantity requires a new quantity definition.')
+          const nominal = quantity || found.property === undefined ? { kind: 'omitted' as const } : entities.get(found.property)!.get('NominalValue')
           const expected = nominal.kind === 'typed' ? nominal.typeName.toUpperCase() : undefined
           const details = { entityId: expressID, entityType, propertyId: found.property, propertySetId: found.propertySet, setName: psetName, propertyName: propName }
           if (options.convert && !options.valueType) namedEditError('invalid_argument', 'convert requires valueType.', details, 'Supply the target wrapper explicitly for the intentional conversion.')
@@ -249,10 +252,10 @@ export function createNamedEditor(editor: Pick<IfcPropertyEditor, 'commit' | 'ge
           const payload = input.kind === 'typed' ? input.value : input
           const category = wrapper === undefined ? undefined : table.wrappers[wrapper]
           // No inference from lexical payload: the schema determines the wrapper category.
-          if (input.kind !== 'omitted' && (!wrapper || !category || !matches(category, payload) || payload.kind === 'derived' || (suppliedWrapper !== undefined && suppliedWrapper !== wrapper))) {
+          if (!quantity && input.kind !== 'omitted' && (!wrapper || !category || !matches(category, payload) || payload.kind === 'derived' || (suppliedWrapper !== undefined && suppliedWrapper !== wrapper))) {
             namedEditError('property_type_change', `Expected ${wrapper ?? 'an explicit valueType'}, received ${suppliedWrapper && suppliedWrapper !== wrapper ? `${suppliedWrapper} (${payload.kind} payload)` : payload.kind}.`, { ...details, expectedKind: wrapper ?? 'an explicit valueType for an untyped/empty value', receivedKind: payload.kind }, scalarRecovery(wrapper, category, value))
           }
-          if (input.kind !== 'typed' && input.kind !== 'omitted') input = { kind: 'typed', name: wrapper!, value: input }
+          if (!quantity && input.kind !== 'typed' && input.kind !== 'omitted') input = { kind: 'typed', name: wrapper!, value: input }
           const key = `${found.propertySet}/${found.property ?? 0n}`
           const sharing = productsOf.get(key)
           if (sharing) { sharing.push(expressID); continue }

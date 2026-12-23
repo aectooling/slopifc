@@ -250,16 +250,44 @@ fn fraction(index: usize, total: usize) f64 {
     return @as(f64, @floatFromInt(index)) / @as(f64, @floatFromInt(total));
 }
 
+const GeneratorLine = struct { origin: V, direction: V };
+
+// Face edges bound the sweep. We only need the supporting line here.
+// Keep accepting exported 3D lines, but require consistent dimensions.
+fn generatorLine(ctx: *Context, curve: Entity) Error!GeneratorLine {
+    if (curve.isType("IFCPOLYLINE")) {
+        const points = curve.listAt(0) orelse return invalid;
+        if (points.len != 2) return unsupported;
+        const a = mapping.curveCoordinates(ctx.file, points[0].value) catch return invalid;
+        const b = mapping.curveCoordinates(ctx.file, points[1].value) catch return invalid;
+        if (a.n != b.n) return invalid;
+        return .{ .origin = a.c, .direction = vec.normalize(vec.sub(b.c, a.c)) orelse return invalid };
+    }
+    const coords = mapping.curveCoordinates(ctx.file, curve.valueAt(0) orelse return invalid) catch return invalid;
+    const vector = ctx.file.refAt(curve, 1) orelse return invalid;
+    if (!vector.isType("IFCVECTOR") or vector.refIdAt(0) == null or !(try number(vector, 1) > 0)) return invalid;
+    const dir = mapping.strictPlacementDirection(ctx.file, vector, 0, coords.n, @splat(0)) orelse return invalid;
+    return .{ .origin = coords.c, .direction = dir };
+}
+
 fn revolve(ctx: *Context, surface: Entity, edges: []const []u32) Error!void {
-    if ((surface.valueAt(1) orelse return invalid) != .omitted) return unsupported;
+    // Position carries both the generator and its axis into the shell.
+    // Compare heights and radii in their respective frames.
+    const position: mapping.Mat4 = if ((surface.valueAt(1) orelse return invalid) == .omitted) .identity() else blk: {
+        const frame = ctx.file.refAt(surface, 1) orelse return invalid;
+        if (!frame.isType("IFCAXIS2PLACEMENT3D")) return invalid;
+        break :blk mapping.strictAxisPlacementTransform(ctx.file, frame.id) orelse return invalid;
+    };
     const placement = ctx.file.refAt(surface, 2) orelse return invalid;
     if (!placement.isType("IFCAXIS1PLACEMENT")) return invalid;
-    const axis = Axis{ .origin = try location(ctx, placement, 0), .normal = mapping.strictPlacementDirection(ctx.file, placement, 1, 3, .{ 0, 0, 1 }) orelse return invalid };
+    const local = Axis{ .origin = try location(ctx, placement, 0), .normal = mapping.strictPlacementDirection(ctx.file, placement, 1, 3, .{ 0, 0, 1 }) orelse return invalid };
+    const axis = Axis{ .origin = position.transformPoint(local.origin), .normal = position.transformVec(local.normal) };
     const profile = ctx.file.refAt(surface, 0) orelse return invalid;
     if (!profile.isType("IFCARBITRARYOPENPROFILEDEF")) return unsupported;
-    const trim = ctx.file.refAt(profile, 2) orelse return invalid;
-    if (!trim.isType("IFCTRIMMEDCURVE")) return unsupported;
-    const basis = ctx.file.refAt(trim, 0) orelse return invalid;
+    const curve = ctx.file.refAt(profile, 2) orelse return invalid;
+    const basis = if (curve.isType("IFCTRIMMEDCURVE"))
+        ctx.file.refAt(curve, 0) orelse return invalid
+    else if (curve.isType("IFCPOLYLINE")) curve else return unsupported;
 
     // The other two edges follow the generator, possibly at a varying
     // longitude where a pipe elbow meets another cylindrical surface.
@@ -279,16 +307,15 @@ fn revolve(ctx: *Context, surface: Entity, edges: []const []u32) Error!void {
     const b = axis.split(ctx.verts.items[bottom[0]]);
     const tol = 1e-7 * @max(1, a.radius, b.radius);
     if (bottom.len == 1 and b.radius > tol) return unsupported;
-    if (basis.isType("IFCLINE")) {
+    if (basis.isType("IFCLINE") or basis.isType("IFCPOLYLINE")) {
         if (left.len != 2 or right.len != 2 or @abs(sweep - end_sweep) > 1e-6) return unsupported;
-        const p = axis.split(try location(ctx, basis, 0));
-        const vector = ctx.file.refAt(basis, 1) orelse return invalid;
-        if (!vector.isType("IFCVECTOR") or !(try number(vector, 1) > 0)) return invalid;
-        const dir = mapping.strictPlacementDirection(ctx.file, vector, 0, 3, .{ 0, 0, 0 }) orelse return invalid;
+        const line = try generatorLine(ctx, basis);
+        const p = local.split(line.origin);
+        const dir = line.direction;
         const radial = vec.normalize(p.radial) orelse return unsupported;
-        const dz = vec.dot(dir, axis.normal);
+        const dz = vec.dot(dir, local.normal);
         const dr = vec.dot(dir, radial);
-        if (@abs(vec.dot(dir, vec.cross(radial, axis.normal))) > 1e-7) return unsupported;
+        if (@abs(vec.dot(dir, vec.cross(radial, local.normal))) > 1e-7) return unsupported;
         for ([_]V{ ctx.verts.items[top[0]], ctx.verts.items[bottom[0]] }) |point| {
             const v = axis.split(point);
             if (@abs((v.height - p.height) * dr - (v.radius - p.radius) * dz) > tol) return unsupported;
@@ -298,11 +325,11 @@ fn revolve(ctx: *Context, surface: Entity, edges: []const []u32) Error!void {
     }
     if (!basis.isType("IFCCIRCLE")) return unsupported;
     const frame = ctx.file.refAt(basis, 0) orelse return invalid;
-    if (!frame.isType("IFCAXIS2PLACEMENT3D")) return unsupported;
-    const normal = mapping.strictPlacementDirection(ctx.file, frame, 1, 3, .{ 0, 0, 1 }) orelse return invalid;
-    const centre = axis.split(try location(ctx, frame, 0));
+    const circle = mapping.strictAxisPlacementTransform(ctx.file, frame.id) orelse return invalid;
+    const normal = circle.transformVec(.{ 0, 0, 1 });
+    const centre = local.split(circle.transformPoint(@splat(0)));
     const radius = try number(basis, 1);
-    if (!(radius > 0) or @abs(vec.dot(normal, axis.normal)) > 1e-7 or @abs(vec.dot(normal, centre.radial)) > tol) return unsupported;
+    if (!(radius > 0) or @abs(vec.dot(normal, local.normal)) > 1e-7 or @abs(vec.dot(normal, centre.radial)) > tol) return unsupported;
     // The arc can bulge away from a centre beyond the axis. Its major radius
     // is then negative on the side of the axis that the face occupies.
     const outer = if (a.radius > b.radius) a else b;
@@ -562,12 +589,15 @@ test "advanced curved revolution preserves a single pole and the directed bounda
         "#1=IFCCARTESIANPOINT((0.,0.,0.));",
         "#2=IFCDIRECTION((0.,1.,0.));",
         "#3=IFCDIRECTION((1.,0.,0.));",
-        "#4=IFCAXIS2PLACEMENT3D(#1,#2,#3);",
+        "#4=IFCAXIS2PLACEMENT2D(#10,$);",
         "#5=IFCCIRCLE(#4,1.);",
-        "#6=IFCTRIMMEDCURVE(#5,(IFCPARAMETERVALUE(0.)),(IFCPARAMETERVALUE(1.5707963267948966)),.F.,.PARAMETER.);",
+        "#6=IFCTRIMMEDCURVE(#5,(IFCPARAMETERVALUE(0.)),(IFCPARAMETERVALUE(1.5707963267948966)),.T.,.PARAMETER.);",
         "#7=IFCARBITRARYOPENPROFILEDEF(.CURVE.,$,#6);",
-        "#8=IFCAXIS1PLACEMENT(#1,$);",
-        "#9=IFCSURFACEOFREVOLUTION(#7,$,#8);",
+        "#8=IFCAXIS1PLACEMENT(#1,#2);",
+        "#9=IFCSURFACEOFREVOLUTION(#7,#11,#8);",
+        "#10=IFCCARTESIANPOINT((0.,0.));",
+        "#11=IFCAXIS2PLACEMENT3D(#1,#12,#3);",
+        "#12=IFCDIRECTION((0.,-1.,0.));",
     });
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

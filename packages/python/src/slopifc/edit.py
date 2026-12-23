@@ -15,6 +15,7 @@ flight; results already returned stay valid.
 
 from __future__ import annotations
 
+import base64
 import ctypes
 import hashlib
 import json
@@ -24,19 +25,20 @@ from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field, fields, replace
 from enum import IntEnum
-from numbers import Integral
+from functools import lru_cache, wraps
+from numbers import Integral, Real
 from typing import Any, Iterable, Iterator, List, Mapping, Optional, Literal, Protocol, Sequence, TypedDict, Union, runtime_checkable
 
 from . import (_lib, Entity, File, TypedValue, BinaryValue, _NUMPY, _LOGICAL, _encode_guid, _encode_type_name, _id, _id_array,
                _require_entity_type)
 from . import _edit_abi as abi
-from .edit_values import encode_value, encode_attributes, Ref, _utf8
+from .edit_values import encode_value, encode_attributes, DERIVED, Enumeration, Ref, _utf8
 
 __all__ = [
     "IfcReader", "EditableFile", "EditEntity", "Transaction", "CancellationToken",
     "open_for_edit", "open_for_edit_bytes", "create", "ifc_enumeration_values",
     "generate_global_id", "edit_features",
-    "EditState", "ModelState", "RevisionChange", "MutationResult", "NamedEditResult", "ProductRoute",
+    "EditState", "ModelState", "RevisionChange", "MutationResult", "BimResult", "NamedEditResult", "ProductRoute",
     "CreatedEntity", "CreatedIds", "BootstrapIds", "ClearHistoryPreflight",
     "ReferenceIndexInfo", "NamedProperty", "EditDiff", "RecordChange", "AttributeChange",
     "BufferedSave", "SaveReceipt", "PathPublication", "DeleteReferrer",
@@ -47,6 +49,7 @@ __all__ = [
     "EditableView", "ViewStamp", "Comparison", "compare",
     "BrepEncoding",
     "BrepItemKind",
+    "IfcProfileKind", "IfcSweepKind", "IfcProductKind",
     "BrepSurfaceKind",
     "BrepCurveKind",
     "AnalyticBrepColumns",
@@ -80,7 +83,20 @@ class IfcEditError(RuntimeError):
         self.status = status
         self.reason = reason
         self.details = dict(details or {})
-        super().__init__(f"{code}: {message or reason or code}")
+        text = message or reason or code
+        if self.details.get("entityType"):
+            context = self.details["entityType"]
+            if self.details.get("attributeName"):
+                context += "." + self.details["attributeName"]
+            if "requestIndex" in self.details:
+                context = f"row {self.details['requestIndex']}, {context}"
+            elif self.details.get("entityId"):
+                context = f"#{self.details['entityId']} {context}"
+            expected = self.details.get("expectedType") or self.details.get("expectedKind")
+            if "schemaArity" in self.details:
+                expected = f"{self.details['schemaArity']} attributes"
+            text = f"{context}: {text}" + (f", expected {expected}" if expected else "")
+        super().__init__(f"{code}: {text}")
 
     def __getattr__(self, name: str):
         if name.startswith("_") or name in ("code", "status", "reason", "details"):
@@ -239,6 +255,11 @@ def edit_features() -> int:
 
 
 _ROW_FEATURE = {
+    "bim": abi.FEATURE_BIM,
+    "type attributes": abi.FEATURE_TYPE_ATTRIBUTES,
+    "staged builders": abi.FEATURE_STAGED_BUILDERS,
+    "builder IDs": abi.FEATURE_BUILDER_IDS,
+    "product attributes": abi.FEATURE_PRODUCT_ATTRIBUTES,
     "helpers": abi.FEATURE_PROPERTY_HELPERS, "references": abi.FEATURE_REFERENCE_QUERIES,
     "named": abi.FEATURE_NAMED_EDITS, "inspection": abi.FEATURE_INSPECTION,
     "delete": abi.FEATURE_GUARDED_DELETE, "safe_delete": abi.FEATURE_SAFE_DELETE,
@@ -554,7 +575,7 @@ class BootstrapIds(_Dto):
 class CreatedIds(_Dto):
     """Rows created by a builder: the contiguous batch, one ID per input row."""
 
-    _json_names = {"first_id": "firstID", "row_ids": "rowIDs", "map_id": "representationMap"}
+    _json_names = {"first_id": "firstID", "row_ids": "rowIDs", "placement_ids": "placementIDs", "map_id": "representationMap"}
     _json_numbers = frozenset({"record_count", "upper_bound_bytes", "body_bytes"})
 
     first_id: int
@@ -564,6 +585,7 @@ class CreatedIds(_Dto):
     bootstrap: Optional[BootstrapIds] = None
     upper_bound_bytes: int = 0
     body_bytes: int = 0
+    placement_ids: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -594,6 +616,14 @@ class MutationResult(_Dto):
     @property
     def revision(self) -> int:
         return self.content_revision
+
+
+@dataclass(frozen=True)
+class BimResult:
+    """Owned native BIM output and the revision published by the command."""
+
+    output: dict
+    mutation: MutationResult
 
 
 @dataclass(frozen=True)
@@ -1254,6 +1284,26 @@ def compare(from_view: EditableView, to_view: EditableView, *, version=1, mode="
             return Comparison(result, (from_view._model, to_view._model))
 
 
+def _created_ids(result: _Result) -> CreatedIds:
+    created_view = result.created()
+    rows = ()
+    if created_view.row_ids and created_view.row_count:
+        array = ctypes.cast(created_view.row_ids, ctypes.POINTER(ctypes.c_uint64))
+        rows = tuple(int(array[i]) for i in range(int(created_view.row_count)))
+    placements = ()
+    if rows and edit_features() & abi.FEATURE_BUILDER_IDS:
+        ids = _lib.slopifc_native_edit_result_placement_ids(result.pointer)
+        if ids:
+            placements = tuple(ids[:len(rows)])
+    boot = created_view.bootstrap
+    bootstrap = None
+    if boot.project:
+        bootstrap = BootstrapIds(*(int(getattr(boot, name)) or None for name in abi.BOOTSTRAP_IDS))
+    return CreatedIds(int(created_view.first_id), int(created_view.record_count), rows,
+                                      int(created_view.map_id) or None, bootstrap,
+                                      int(created_view.upper_bound), int(created_view.body_bytes), placements)
+
+
 def _mutation(result: _Result, *, helper: bool = False, created: bool = False) -> MutationResult:
     view = result.view()
     state = EditState._from(view.state)
@@ -1281,18 +1331,7 @@ def _mutation(result: _Result, *, helper: bool = False, created: bool = False) -
             extra["created"] = tuple(CreatedEntity(int(r.id), bytes(r.global_id).decode("ascii"))
                                      for r in (rows[i] for i in range(int(helper_view.created_count))))
     if created:
-        created_view = result.created()
-        rows = ()
-        if created_view.row_ids and created_view.row_count:
-            array = ctypes.cast(created_view.row_ids, ctypes.POINTER(ctypes.c_uint64))
-            rows = tuple(int(array[i]) for i in range(int(created_view.row_count)))
-        boot = created_view.bootstrap
-        bootstrap = None
-        if boot.project:
-            bootstrap = BootstrapIds(*(int(getattr(boot, name)) or None for name in abi.BOOTSTRAP_IDS))
-        extra["created_ids"] = CreatedIds(int(created_view.first_id), int(created_view.record_count), rows,
-                                          int(created_view.map_id) or None, bootstrap,
-                                          int(created_view.upper_bound), int(created_view.body_bytes))
+        extra["created_ids"] = _created_ids(result)
     return MutationResult(state.revision, state, change, **extra)
 
 
@@ -1370,7 +1409,7 @@ class IfcReader(Protocol):
     def __len__(self) -> int: ...
     def __iter__(self) -> Iterator[Entity]: ...
     def __contains__(self, item) -> bool: ...
-    def by_id(self, id: Union[int, Entity]) -> Entity: ...
+    def by_id(self, id: Union[int, Entity, Ref]) -> Entity: ...
     def by_guid(self, guid: str) -> Optional[Entity]: ...
     def by_type(self, type_name: str, include_subtypes: bool = True) -> Sequence[Entity]: ...
     def fast_by_type_ids(self, type_name: str, include_subtypes: bool = True): ...
@@ -1463,7 +1502,255 @@ class EditEntity(Entity):
 
 # ---------------------------------------------------------------- transactions
 
-class Transaction:
+@lru_cache(maxsize=512)
+def _entity_layout(schema_id: int, type_name: str):
+    """Cache schema metadata only, never model or entity references."""
+    _require("type attributes")
+    keep = _Keep()
+    name = keep.bytes(type_name)
+    with _call(_lib.slopifc_native_edit_type_attributes, schema_id, name.ptr, name.len) as result:
+        layout = result.json()
+    if layout is None:
+        raise _invalid(f"unknown entity type {type_name!r}")
+    return ({field["name"]: index for index, field in enumerate(layout)},
+            tuple(DERIVED if field["derived"] else None for field in layout))
+
+
+def _named_tuple(model, type_name, attributes, named):
+    if attributes is not None:
+        raise _invalid("pass either positional or named attributes, not both")
+    indices, defaults = _entity_layout(_schema_number(model.schema), type_name.upper())
+    values = list(defaults)
+    for name, value in named.items():
+        if name not in indices:
+            raise _invalid(f"{type_name} has no attribute {name!r}")
+        values[indices[name]] = value
+    return values
+
+
+_IFC_DIGITS = {c: i for i, c in enumerate("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_$")}
+
+
+def _global_id_bytes(ids, count, random_bytes):
+    _require("builder IDs")
+    if random_bytes is not None:
+        raise ValueError("global_ids and random_bytes are mutually exclusive")
+    if len(ids) != count:
+        raise ValueError("global_ids requires one IFC GlobalId per row")
+    result = bytearray()
+    for i, guid in enumerate(ids):
+        if not isinstance(guid, str) or len(guid) != 22 or guid[0] not in "0123":
+            raise ValueError(f"invalid IFC GlobalId at row {i}")
+        value = 0
+        for char in guid:
+            if char not in _IFC_DIGITS:
+                raise ValueError(f"invalid IFC GlobalId at row {i}")
+            value = (value << 6) | _IFC_DIGITS[char]
+        result.extend(value.to_bytes(16, "big"))
+    return bytes(result)
+
+
+def _staging_operation(method):
+    """Include Python argument conversion in the native all-or-nothing contract."""
+    @wraps(method)
+    def checked(self, *args, **kwargs):
+        try:
+            return method(self, *args, **kwargs)
+        except BaseException as error:
+            # A native staging failure may already have ended the transaction.
+            # A mismatched token never owns the transaction it tried to change.
+            if isinstance(self, Transaction) and self.active and not (
+                isinstance(error, IfcEditError) and error.reason == "TransactionMismatch"
+            ):
+                self._failure = error
+                self.abort()
+            raise
+    return checked
+
+
+class _Builders:
+    """The same column encoders serve independent calls and staged transactions."""
+
+    @_staging_operation
+    def add_storeys(self, building, storeys: Sequence[Mapping], *, owner_history=None, random_bytes=None, global_ids=None,
+                    expected_revision=None, cancellation: Optional[CancellationToken] = None) -> MutationResult | CreatedIds:
+        """Add named storeys to a building using building-local elevations in project units.
+
+        Each mapping contains ``name`` and ``elevation``. The result's
+        ``created_ids.row_ids`` are in input order. IFC2X3 requires ``owner_history``.
+        """
+        _require("storeys")
+        keep = _Keep(self._builder_model)
+        rows = [abi.StoreyRow(keep.bytes(row["name"]), float(row["elevation"])) for row in storeys]
+        array = (abi.StoreyRow * len(rows))(*rows)
+        request = abi.init(abi.StoreyRequest())
+        request.building = keep.id(building)
+        request.owner_history = 0 if owner_history is None else keep.id(owner_history)
+        request.rows = abi.Span(ctypes.cast(array, ctypes.c_void_p) if rows else None, len(rows))
+        if global_ids is not None:
+            request.flags |= 1 << 5
+            request.random_bytes = keep.bytes(_global_id_bytes(global_ids, len(rows), random_bytes))
+        elif random_bytes is not None:
+            request.flags |= 1 << 4
+            request.random_bytes = keep.bytes(_random(random_bytes))
+        return self._build("slopifc_native_edit_storeys", request, expected_revision, cancellation)
+
+    @_staging_operation
+    def add_triangle_meshes(self, positions, indices, vertex_offsets, triangle_offsets, closed, *,
+                            expected_revision=None, cancellation: Optional[CancellationToken] = None) -> MutationResult | CreatedIds:
+        """Append one triangulated item per mesh in one transaction.
+
+        ``positions`` is float32 or float64 ``(n, 3)``; ``indices`` uint32
+        ``(m, 3)`` mesh-local; ``vertex_offsets``/``triangle_offsets`` uint64
+        ``mesh_count + 1``; ``closed`` one bool/u8 per mesh. NumPy input must
+        be C-contiguous with native byte order; it is pinned, not copied.
+        """
+        _require("meshes")
+        keep = _Keep(self._builder_model)
+        columns = abi.init(abi.MeshColumns())
+        width = 8
+        if _NUMPY is not None and isinstance(positions, _NUMPY.ndarray) and positions.dtype == _NUMPY.float32:
+            width = 4
+        pointer, count = _column(keep, positions, "f4" if width == 4 else "f8", 3, "positions")
+        columns.position_width, columns.positions, columns.vertex_count = width, pointer, count
+        columns.indices = _span(keep, indices, "u4", 3, "indices")
+        columns.vertex_offsets = _span(keep, vertex_offsets, "u8", 1, "vertex_offsets")
+        columns.triangle_offsets = _span(keep, triangle_offsets, "u8", 1, "triangle_offsets")
+        columns.closed = _span(keep, [int(bool(c)) for c in closed] if not _is_array(closed) else closed, "u1", 1, "closed")
+        return self._build("slopifc_native_edit_triangle_meshes", columns, expected_revision, cancellation)
+
+    @_staging_operation
+    def add_swept_solids(self, columns: Mapping, *, expected_revision=None,
+                         cancellation: Optional[CancellationToken] = None) -> MutationResult | CreatedIds:
+        """Append extruded or revolved solids, one per row (TS ``addSweptSolids`` columns)."""
+        _require("swept")
+        keep = _Keep(self._builder_model)
+        c = abi.init(abi.SweptSolidColumns())
+        c.profile_kinds = _span(keep, _field(columns, "profile_kinds", "profileKinds"), "u1", 1, "profileKinds")
+        c.profile_parameters = _span(keep, _field(columns, "profile_parameters", "profileParameters"), "f8", 4, "profileParameters")
+        c.placements = _frames(keep, columns["placements"], "placements")
+        c.sweep_kinds = _span(keep, _field(columns, "kinds", "sweep_kinds"), "u1", 1, "kinds")
+        c.directions = _span(keep, columns["directions"], "f8", 3, "directions")
+        c.axis_origins = _span(keep, _field(columns, "axis_origins", "axisOrigins"), "f8", 3, "axisOrigins", required=False)
+        c.depths_or_angles = _span(keep, _field(columns, "depths_or_angles", "depthsOrAngles"), "f8", 1, "depthsOrAngles")
+        c.ring_points = _span(keep, _field(columns, "ring_points", "ringPoints"), "f8", 2, "ringPoints", required=False)
+        c.ring_offsets = _span(keep, _field(columns, "ring_offsets", "ringOffsets"), "u8", 1, "ringOffsets", required=False)
+        c.profile_ring_offsets = _span(keep, _field(columns, "profile_ring_offsets", "profileRingOffsets"), "u8", 1,
+                                       "profileRingOffsets", required=False)
+        return self._build("slopifc_native_edit_swept_solids", c, expected_revision, cancellation)
+
+    @_staging_operation
+    def add_analytic_breps(self, columns: AnalyticBrepColumns | Mapping[str, Any], *,
+                           encoding: BrepEncoding | Literal["auto", "advanced", "faceted"] = "auto",
+                           expected_revision: Optional[int] = None,
+                           cancellation: Optional[CancellationToken] = None) -> MutationResult | CreatedIds:
+        """Append one analytic Brep or shell model per item in a single transaction.
+
+        Accepts snake_case and TS camelCase columns. NumPy columns must use
+        native byte order and be C-contiguous. Coordinates are in model units.
+        Boolean values are accepted for flag columns.
+        """
+        _require("breps")
+        try:
+            if isinstance(encoding, str):
+                encoding = {"auto": BrepEncoding.AUTO, "advanced": BrepEncoding.ADVANCED,
+                            "faceted": BrepEncoding.FACETED}[encoding]
+            if isinstance(encoding, bool) or not isinstance(encoding, Integral):
+                raise ValueError
+            encoding = BrepEncoding(encoding)
+        except (KeyError, ValueError):
+            raise _invalid("encoding must be auto, advanced or faceted") from None
+        keep = _Keep(self._builder_model)
+        c = abi.init(abi.BrepColumns())
+        c.table_version, c.encoding, c.real_width = 1, encoding, 8
+        flags = {"edge_same_sense", "shell_closed", "face_same_sense", "loop_orientations", "loop_outer", "use_orientations"}
+        for name, dtype, width, required in abi.BREP_COLUMNS:
+            key = _camel(name)
+            value = _field(columns, name, key)
+            setattr(c, name, _span(keep, value, dtype, width, key, required=required, allow_bool=name in flags))
+        return self._build("slopifc_native_edit_analytic_breps", c, expected_revision, cancellation)
+
+    @_staging_operation
+    def add_products(self, columns: Mapping, *, expected_revision=None,
+                     cancellation: Optional[CancellationToken] = None) -> MutationResult | CreatedIds:
+        """Append placed products with Body representations (TS ``addProducts`` columns).
+
+        Supply ``kinds``, ``type_names`` or both. A non-None type name overrides
+        the kind for that row. The optional ``tags``, ``object_types``,
+        ``predefined_types``, ``long_names``, ``overall_heights``, ``overall_widths``
+        and ``extra_representations`` have one entry per row. Use None to omit.
+        A parent element in ``containers`` aggregates its parts. ``random_bytes`` holds 16
+        bytes per product, then 16 per distinct (container, relationship kind)
+        pair in first appearance order. Each opening needs its own void relationship.
+        """
+        _require("products")
+        keep = _Keep(self._builder_model)
+        c = abi.init(abi.ProductColumns())
+        c.body_context = keep.id(_field(columns, "body_context", "bodyContext"))
+        owner = _field(columns, "owner_history", "ownerHistory")
+        if owner is not None:
+            c.owner_history = keep.id(owner)
+        product_fields = {key: _field(columns, key, _camel(key)) for key in _PRODUCT_FIELDS}
+        kinds = columns.get("kinds")
+        type_names = product_fields["type_names"]
+        if type_names is not None:
+            if isinstance(type_names, (str, bytes)):
+                raise _invalid("type_names must contain IFC entity names")
+            product_fields["type_names"] = tuple(type_names)
+            kinds = _resolve_product_kinds(keep, kinds, product_fields["type_names"])
+        c.kinds = _span(keep, kinds, "u1", 1, "kinds")
+        c.placements = _frames(keep, columns["placements"], "placements")
+        c.containers = _id_span(keep, columns["containers"], "containers")
+        c.items = _id_span(keep, columns["items"], "items")
+        c.item_offsets = _span(keep, _field(columns, "item_offsets", "itemOffsets"), "u8", 1, "itemOffsets")
+        names = columns.get("names")
+        if names is not None:
+            encoded = [None if n is None else _utf8(n) for n in names]
+            blob = b"".join(n or b"" for n in encoded)
+            offsets, total = [0], 0
+            for n in encoded:
+                total += len(n or b"")
+                offsets.append(total)
+            c.names = _span(keep, blob, "u1", 1, "names", required=False)
+            c.name_offsets = _span(keep, offsets, "u8", 1, "name_offsets")
+            c.name_present = _span(keep, [int(n is not None) for n in encoded], "u1", 1, "name_present")
+        random_bytes = _field(columns, "random_bytes", "randomBytes")
+        global_ids = _field(columns, "global_ids", "globalIds")
+        if global_ids is not None:
+            c.flags |= 1 << 5
+            c.random_bytes = _span(keep, _global_id_bytes(global_ids, c.kinds.count, random_bytes), "u1", 1, "global_ids")
+        elif random_bytes is not None:
+            c.flags |= 1 << 4
+            c.random_bytes = _span(keep, _random(random_bytes), "u1", 1, "randomBytes")
+        if any(values is not None for values in product_fields.values()):
+            _require("product attributes")
+            payload = _product_attributes(keep, product_fields, c.kinds.count)
+            c.descriptor_size = ctypes.sizeof(abi.ProductColumnsV2)
+            request = abi.ProductColumnsV2(c, abi.Span(payload.ptr, payload.len))
+            return self._build("slopifc_native_edit_products_v2", request, expected_revision, cancellation)
+        return self._build("slopifc_native_edit_products", c, expected_revision, cancellation)
+
+    @_staging_operation
+    def add_mapped_items(self, columns: Mapping, *, expected_revision=None,
+                         cancellation: Optional[CancellationToken] = None) -> MutationResult | CreatedIds:
+        """One representation map plus one mapped item per transform (TS ``addMappedItems``)."""
+        _require("mapped")
+        keep = _Keep(self._builder_model)
+        c = abi.init(abi.MappedItemColumns())
+        c.body_context = keep.id(_field(columns, "body_context", "bodyContext"))
+        existing = _field(columns, "representation_map", "representationMap")
+        if existing is not None:
+            _require("product attributes")
+            if columns.get("items") is not None:
+                raise _invalid("supply either items or representation_map")
+        c.items = _id_span(keep, [existing] if existing is not None else columns["items"], "items")
+        c.transforms = _frames(keep, columns["transforms"], "transforms")
+        c.scales = _span(keep, columns.get("scales"), "f8", 1, "scales", required=False)
+        c.mirrored = _span(keep, columns.get("mirrored"), "u1", 1, "mirrored", required=False)
+        return self._build("slopifc_native_edit_mapped_items", c, expected_revision, cancellation)
+
+
+class Transaction(_Builders):
     """An explicit staged transaction (native ``begin_transaction``).
 
     Use as a context manager: a successful exit publishes once, an exception
@@ -1524,16 +1811,45 @@ class Transaction:
                 self._failure = error
             raise
 
+    @property
+    def _builder_model(self):
+        return self._model
+
+    def _build(self, name, request, expected_revision, cancellation) -> CreatedIds:
+        """Return provisional IDs. Only publish makes them visible to readers."""
+        if not self.active:
+            raise TransactionAbortedError("invalid_state", f"transaction is {self._state}", status=6)
+        if expected_revision is not None:
+            raise _invalid("set expected_revision on the transaction")
+        _require("staged builders")
+        options = abi.init(abi.BuilderOptions())
+        options.flags = abi.STAGE_BUILDER
+        options.token = self._token
+        with _borrow_token(cancellation if cancellation is not None else self._cancellation, options):
+            try:
+                with self._model._call(name, ctypes.byref(request), ctypes.byref(options)) as result:
+                    return _created_ids(result)
+            except IfcEditError as error:
+                if error.reason != "TransactionMismatch":
+                    self._state = "aborted"
+                    self._failure = error
+                raise
+
+    @_staging_operation
     def reserve_ids(self, count: int) -> int:
         """Reserve ``count`` IDs above every ID in the model; returns the first."""
         first = ctypes.c_uint64()
         self._staged("slopifc_native_edit_reserve_ids", _u64(count, "count"), ctypes.byref(first))
         return int(first.value)
 
-    def create_typed(self, type_name: str, attributes: Sequence = ()) -> int:
-        """Create one entity; returns its new Express ID."""
-        return self.create_typed_many([(type_name, attributes)])[0]
+    @_staging_operation
+    def create_typed(self, type_name: str, attributes: Optional[Sequence] = None, **named) -> int:
+        """Create one entity from a positional tuple or EXPRESS keyword arguments."""
+        if named:
+            attributes = _named_tuple(self._model, type_name, attributes, named)
+        return self.create_typed_many([(type_name, () if attributes is None else attributes)])[0]
 
+    @_staging_operation
     def create_typed_many(self, rows: Iterable) -> List[int]:
         keep = _Keep(self._model)
         structures = self._typed_rows(keep, rows, with_ids=False)
@@ -1542,10 +1858,15 @@ class Transaction:
                      len(structures), ctypes.cast(ids, ctypes.c_void_p))
         return [int(ids[i]) for i in range(len(structures))]
 
-    def create_typed_at(self, express_id: Union[int, Entity], type_name: str, attributes: Sequence = ()) -> None:
+    @_staging_operation
+    def create_typed_at(self, express_id: Union[int, Entity, Ref], type_name: str,
+                        attributes: Optional[Sequence] = None, **named) -> None:
         """Fill a reserved ID, allowing forward and cyclic references."""
-        self.create_typed_at_many([(express_id, type_name, attributes)])
+        if named:
+            attributes = _named_tuple(self._model, type_name, attributes, named)
+        self.create_typed_at_many([(express_id, type_name, () if attributes is None else attributes)])
 
+    @_staging_operation
     def create_typed_at_many(self, rows: Iterable) -> None:
         keep = _Keep(self._model)
         structures = self._typed_rows(keep, rows, with_ids=True)
@@ -1569,6 +1890,7 @@ class Transaction:
         keep.keep(array)
         return array
 
+    @_staging_operation
     def stage_attributes(self, edits: Iterable) -> None:
         """Indexed attribute writes inside the transaction, including created rows."""
         keep = _Keep(self._model)
@@ -1653,6 +1975,47 @@ class BrepEncoding(IntEnum):
     AUTO = 0
     ADVANCED = 1
     FACETED = 2
+
+
+class IfcProfileKind(IntEnum):
+    RECTANGLE = 0
+    CIRCLE = 1
+    I_SHAPE = 2
+    POLYLINE = 3
+
+
+class IfcSweepKind(IntEnum):
+    EXTRUSION = 0
+    REVOLUTION = 1
+
+
+class IfcProductKind(IntEnum):
+    WALL = 0
+    BEAM = 1
+    COLUMN = 2
+    SLAB = 3
+    BUILDING_ELEMENT_PROXY = 4
+    FURNITURE = 5
+    DOOR = 6
+    WINDOW = 7
+    SPACE = 8
+    MEMBER = 9
+    PLATE = 10
+    FOOTING = 11
+    RAILING = 12
+    STAIR = 13
+    STAIR_FLIGHT = 14
+    COVERING = 15
+    WALL_STANDARD_CASE = 16
+    PIPE_SEGMENT = 17
+    DUCT_SEGMENT = 18
+    CABLE_CARRIER_SEGMENT = 19
+    CABLE_SEGMENT = 20
+    ELEMENT_ASSEMBLY = 21
+    ROOF = 22
+    RAMP = 23
+    CURTAIN_WALL = 24
+    BUILDING_ELEMENT_PART = 25
 
 
 class BrepItemKind(IntEnum):
@@ -1778,6 +2141,59 @@ def _id_span(keep: _Keep, data, name: str) -> abi.Span:
     return _span(keep, data, "u8", 1, name) if _is_array(data) else abi.Span(*keep.ids(data))
 
 
+# Positional fields in the product builder's value-wire tuple.
+_PRODUCT_FIELDS = ("type_names", "tags", "object_types", "predefined_types", "long_names",
+                   "overall_heights", "overall_widths", "extra_representations")
+
+
+def _resolve_product_kinds(keep, kinds, type_names):
+    # Preserve the caller's column, including any pinned NumPy array.
+    if kinds is None:
+        resolved = bytearray(len(type_names))
+    else:
+        pointer, count = _column(keep, kinds, "u1", 1, "kinds")
+        if count != len(type_names):
+            raise _invalid("type_names must contain one value per product")
+        resolved = bytearray(ctypes.string_at(pointer, count)) if count else bytearray()
+    for row, name in enumerate(type_names):
+        if name is None:
+            if kinds is None:
+                raise _invalid(f"missing product kind or type name at row {row}")
+        elif isinstance(name, str):
+            # Native entropy grouping distinguishes spaces from other products.
+            resolved[row] = IfcProductKind.SPACE if name.upper() == "IFCSPACE" else IfcProductKind.WALL
+        else:
+            raise _invalid(f"type_names[{row}] must be an IFC entity name or None")
+    return resolved
+
+
+def _product_attributes(keep, columns, count):
+    for key, values in columns.items():
+        if values is not None and (isinstance(values, (str, bytes)) or len(values) != count):
+            raise _invalid(f"{key} must contain one value per product")
+
+    def field(key, row):
+        values = columns[key]
+        value = values[row] if values is not None else None
+        if value is None:
+            return None
+        if key == "extra_representations":
+            return [Ref(keep.id(item)) for item in value]
+        if key in ("overall_heights", "overall_widths"):
+            if isinstance(value, bool) or not isinstance(value, Real):
+                raise _invalid(f"{key}[{row}] must be a real number")
+            return float(value)
+        if key == "predefined_types":
+            if not isinstance(value, (Enumeration, str)):
+                raise _invalid(f"{key}[{row}] must be an enumeration or string")
+            return Enumeration(value) if isinstance(value, str) else value
+        if not isinstance(value, str):
+            raise _invalid(f"{key}[{row}] must be a string")
+        return value
+
+    return keep.value([tuple(field(key, row) for key in _PRODUCT_FIELDS) for row in range(count)])
+
+
 def _frames(keep: _Keep, frames, name: str, required=True) -> abi.Frames:
     if frames is None:
         if required:
@@ -1811,7 +2227,7 @@ _COMMAND_KINDS = {"set_property_values": 1, "setPropertyValues": 1, "add_propert
                   "set_attributes": 4, "setAttributes": 4}
 
 
-class EditableFile:
+class EditableFile(_Builders):
     """A native edit session over a schema-bound record store.
 
     Implements :class:`IfcReader`. Reads observe committed rows at the current
@@ -2215,9 +2631,22 @@ class EditableFile:
         ``name`` and ``value``), and optional ``owner_history``,
         ``random_bytes`` (32 bytes) and ``expected_revision``.
         """
+        return self._add_definition(request, cancellation, quantity=False)
+
+    def add_quantity_set(self, request: Mapping, *, cancellation: Optional[CancellationToken] = None) -> MutationResult:
+        """Add an IfcElementQuantity using the same fields as add_property_set.
+
+        Each property value must be a TypedValue containing a length, area,
+        volume, count, mass or time measure. Use plain numbers for updates.
+        """
+        return self._add_definition(request, cancellation, quantity=True)
+
+    def _add_definition(self, request, cancellation, *, quantity):
         _require("helpers")
         keep = _Keep(self)
         structure = self._add_set_request(keep, request)
+        if quantity:
+            structure.flags |= abi.QUANTITY_SET
         options = _helper_options(keep)
         with _borrow_token(cancellation, options), self._call(
             "slopifc_native_edit_add_property_set", ctypes.byref(structure), ctypes.byref(options),
@@ -2251,6 +2680,46 @@ class EditableFile:
     def generate_global_id(self, random_bytes=None) -> str:
         """Encode 128 random bits (16 bytes, or OS entropy) as an IFC GlobalId."""
         return generate_global_id(random_bytes)
+
+    def _bim(self, verb, name, inputs, expected_revision, cancellation):
+        _require("bim")
+        if not isinstance(name, str):
+            raise TypeError("BIM command or query name must be a string")
+
+        def encode(value):
+            if isinstance(value, (Entity, Ref)):
+                return _id(self, value)
+            raise TypeError(f"unsupported BIM input type: {type(value).__name__}")
+
+        request = json.dumps({verb: name, "input": inputs}, default=encode, allow_nan=False,
+                             ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        options = _options(expected_revision)
+        with _borrow_token(cancellation, options), self._call(
+            "slopifc_native_edit_bim_execute", request, len(request), ctypes.byref(options),
+        ) as result:
+            output = result.json()
+            return BimResult(output, _mutation(result)) if verb == "command" else output
+
+    def execute_bim_command(self, name: str, inputs: Mapping, *, expected_revision=None,
+                            cancellation: Optional[CancellationToken] = None) -> BimResult:
+        """Run a native BIM v1 command in one undoable revision.
+
+        Supply snake_case input fields, e.g. ``create_straight_wall`` takes
+        ``storey_id``, ``start``, ``end``, ``base_z``, ``thickness``, ``height`` and
+        ``name``. Omit ``random_bytes`` for OS entropy or supply deterministic bytes.
+        """
+        if not isinstance(inputs, Mapping):
+            raise TypeError("BIM command inputs must be a mapping")
+        data = dict(inputs)
+        entropy = data.get("random_bytes")
+        if isinstance(entropy, (bytes, bytearray, memoryview)):
+            data["random_bytes"] = base64.b64encode(entropy).decode("ascii")
+        return self._bim("command", name, data, expected_revision, cancellation)
+
+    def execute_bim_query(self, name: str, inputs, *, expected_revision=None,
+                          cancellation: Optional[CancellationToken] = None):
+        """Return a native BIM v1 query result without publishing a revision."""
+        return self._bim("query", name, inputs, expected_revision, cancellation)
 
     def apply_commands(self, commands: Iterable[Mapping], *, expected_revision=None,
                        cancellation: Optional[CancellationToken] = None) -> MutationResult:
@@ -2513,10 +2982,11 @@ class EditableFile:
         _require("transactions")
         return Transaction(self, expected_revision, cancellation)
 
-    def create_typed(self, type_name: str, attributes: Sequence = (), *, expected_revision=None) -> MutationResult:
+    def create_typed(self, type_name: str, attributes: Optional[Sequence] = None, *, expected_revision=None,
+                     **named) -> MutationResult:
         """Create one entity in its own transaction; ``created_ids.row_ids[0]`` is its ID."""
         with self.transaction(expected_revision=expected_revision) as tx:
-            new_id = tx.create_typed(type_name, attributes)
+            new_id = tx.create_typed(type_name, attributes, **named)
         result = tx.result
         return MutationResult(result.content_revision, result.editing, result.change,
                               created_ids=CreatedIds(new_id, 1, (new_id,)))
@@ -2561,30 +3031,6 @@ class EditableFile:
         ) as result:
             return _mutation(result, created=True)
 
-    def add_storeys(self, building, storeys: Sequence[Mapping], *, owner_history=None, random_bytes=None,
-                    expected_revision=None, cancellation: Optional[CancellationToken] = None) -> MutationResult:
-        """Add named storeys to a building using building-local elevations in project units.
-
-        Each mapping contains ``name`` and ``elevation``. The result's
-        ``created_ids.row_ids`` are in input order. IFC2X3 requires ``owner_history``.
-        """
-        _require("storeys")
-        keep = _Keep(self)
-        rows = [abi.StoreyRow(keep.bytes(row["name"]), float(row["elevation"])) for row in storeys]
-        array = (abi.StoreyRow * len(rows))(*rows)
-        request = abi.init(abi.StoreyRequest())
-        request.building = keep.id(building)
-        request.owner_history = 0 if owner_history is None else keep.id(owner_history)
-        request.rows = abi.Span(ctypes.cast(array, ctypes.c_void_p) if rows else None, len(rows))
-        if random_bytes is not None:
-            request.flags |= 1 << 4
-            request.random_bytes = keep.bytes(_random(random_bytes))
-        options = _options(expected_revision)
-        with _borrow_token(cancellation, options), self._call(
-            "slopifc_native_edit_storeys", ctypes.byref(request), ctypes.byref(options),
-        ) as result:
-            return _mutation(result, created=True)
-
     @staticmethod
     def _header_stamp(keep: _Keep, stamp: Mapping) -> abi.HeaderStamp:
         structure = abi.init(abi.HeaderStamp())
@@ -2597,6 +3043,15 @@ class EditableFile:
         structure.originating_system = keep.bytes(_field(stamp, "originating_system", "originatingSystem", default=""))
         return structure
 
+    @property
+    def _builder_model(self):
+        return self
+
+    def _build(self, name, request, expected_revision, cancellation) -> MutationResult:
+        options = _options(expected_revision)
+        with _borrow_token(cancellation, options), self._call(name, ctypes.byref(request), ctypes.byref(options)) as result:
+            return _mutation(result, created=True)
+
     def stamp_header(self, stamp: Mapping, *, expected_revision=None) -> MutationResult:
         """Rewrite FILE_NAME time stamp, authors and originating system."""
         _require("bootstrap")
@@ -2606,133 +3061,7 @@ class EditableFile:
         with self._call("slopifc_native_edit_stamp_header", ctypes.byref(structure), ctypes.byref(options)) as result:
             return _mutation(result)
 
-    def add_triangle_meshes(self, positions, indices, vertex_offsets, triangle_offsets, closed, *,
-                            expected_revision=None, cancellation: Optional[CancellationToken] = None) -> MutationResult:
-        """Append one triangulated item per mesh in one transaction.
-
-        ``positions`` is float32 or float64 ``(n, 3)``; ``indices`` uint32
-        ``(m, 3)`` mesh-local; ``vertex_offsets``/``triangle_offsets`` uint64
-        ``mesh_count + 1``; ``closed`` one bool/u8 per mesh. NumPy input must
-        be C-contiguous with native byte order; it is pinned, not copied.
-        """
-        _require("meshes")
-        keep = _Keep(self)
-        columns = abi.init(abi.MeshColumns())
-        width = 8
-        if _NUMPY is not None and isinstance(positions, _NUMPY.ndarray) and positions.dtype == _NUMPY.float32:
-            width = 4
-        pointer, count = _column(keep, positions, "f4" if width == 4 else "f8", 3, "positions")
-        columns.position_width, columns.positions, columns.vertex_count = width, pointer, count
-        columns.indices = _span(keep, indices, "u4", 3, "indices")
-        columns.vertex_offsets = _span(keep, vertex_offsets, "u8", 1, "vertex_offsets")
-        columns.triangle_offsets = _span(keep, triangle_offsets, "u8", 1, "triangle_offsets")
-        columns.closed = _span(keep, [int(bool(c)) for c in closed] if not _is_array(closed) else closed, "u1", 1, "closed")
-        options = _options(expected_revision)
-        with _borrow_token(cancellation, options), self._call(
-            "slopifc_native_edit_triangle_meshes", ctypes.byref(columns), ctypes.byref(options),
-        ) as result:
-            return _mutation(result, created=True)
-
-    def add_swept_solids(self, columns: Mapping, *, expected_revision=None,
-                         cancellation: Optional[CancellationToken] = None) -> MutationResult:
-        """Append extruded or revolved solids, one per row (TS ``addSweptSolids`` columns)."""
-        _require("swept")
-        keep = _Keep(self)
-        c = abi.init(abi.SweptSolidColumns())
-        c.profile_kinds = _span(keep, _field(columns, "profile_kinds", "profileKinds"), "u1", 1, "profileKinds")
-        c.profile_parameters = _span(keep, _field(columns, "profile_parameters", "profileParameters"), "f8", 4, "profileParameters")
-        c.placements = _frames(keep, columns["placements"], "placements")
-        c.sweep_kinds = _span(keep, _field(columns, "kinds", "sweep_kinds"), "u1", 1, "kinds")
-        c.directions = _span(keep, columns["directions"], "f8", 3, "directions")
-        c.axis_origins = _span(keep, _field(columns, "axis_origins", "axisOrigins"), "f8", 3, "axisOrigins", required=False)
-        c.depths_or_angles = _span(keep, _field(columns, "depths_or_angles", "depthsOrAngles"), "f8", 1, "depthsOrAngles")
-        c.ring_points = _span(keep, _field(columns, "ring_points", "ringPoints"), "f8", 2, "ringPoints", required=False)
-        c.ring_offsets = _span(keep, _field(columns, "ring_offsets", "ringOffsets"), "u8", 1, "ringOffsets", required=False)
-        c.profile_ring_offsets = _span(keep, _field(columns, "profile_ring_offsets", "profileRingOffsets"), "u8", 1,
-                                       "profileRingOffsets", required=False)
-        options = _options(expected_revision)
-        with _borrow_token(cancellation, options), self._call(
-            "slopifc_native_edit_swept_solids", ctypes.byref(c), ctypes.byref(options),
-        ) as result:
-            return _mutation(result, created=True)
-
-    def add_analytic_breps(self, columns: AnalyticBrepColumns | Mapping[str, Any], *,
-                           encoding: BrepEncoding | Literal["auto", "advanced", "faceted"] = "auto",
-                           expected_revision: Optional[int] = None,
-                           cancellation: Optional[CancellationToken] = None) -> MutationResult:
-        """Append one analytic Brep or shell model per item in a single transaction.
-
-        Accepts snake_case and TS camelCase columns. NumPy columns must use
-        native byte order and be C-contiguous. Coordinates are in model units.
-        Boolean values are accepted for flag columns.
-        """
-        _require("breps")
-        try:
-            if isinstance(encoding, str):
-                encoding = {"auto": BrepEncoding.AUTO, "advanced": BrepEncoding.ADVANCED,
-                            "faceted": BrepEncoding.FACETED}[encoding]
-            if isinstance(encoding, bool) or not isinstance(encoding, Integral):
-                raise ValueError
-            encoding = BrepEncoding(encoding)
-        except (KeyError, ValueError):
-            raise _invalid("encoding must be auto, advanced or faceted") from None
-        keep = _Keep(self)
-        c = abi.init(abi.BrepColumns())
-        c.table_version, c.encoding, c.real_width = 1, encoding, 8
-        flags = {"edge_same_sense", "shell_closed", "face_same_sense", "loop_orientations", "loop_outer", "use_orientations"}
-        for name, dtype, width, required in abi.BREP_COLUMNS:
-            key = _camel(name)
-            value = _field(columns, name, key)
-            setattr(c, name, _span(keep, value, dtype, width, key, required=required, allow_bool=name in flags))
-        options = _options(expected_revision)
-        with _borrow_token(cancellation, options), self._call(
-            "slopifc_native_edit_analytic_breps", ctypes.byref(c), ctypes.byref(options),
-        ) as result:
-            return _mutation(result, created=True)
-
-    def add_products(self, columns: Mapping, *, expected_revision=None,
-                     cancellation: Optional[CancellationToken] = None) -> MutationResult:
-        """Append placed products with Body representations (TS ``addProducts`` columns).
-
-        Kind 8 creates an IfcSpace aggregated by its storey. ``names`` sets
-        Name and ``set_attribute`` can set LongName. ``random_bytes`` holds 16
-        bytes per product, then 16 per distinct (container, relationship kind)
-        pair in first appearance order.
-        """
-        _require("products")
-        keep = _Keep(self)
-        c = abi.init(abi.ProductColumns())
-        c.body_context = keep.id(_field(columns, "body_context", "bodyContext"))
-        owner = _field(columns, "owner_history", "ownerHistory")
-        if owner is not None:
-            c.owner_history = keep.id(owner)
-        c.kinds = _span(keep, columns["kinds"], "u1", 1, "kinds")
-        c.placements = _frames(keep, columns["placements"], "placements")
-        c.containers = _id_span(keep, columns["containers"], "containers")
-        c.items = _id_span(keep, columns["items"], "items")
-        c.item_offsets = _span(keep, _field(columns, "item_offsets", "itemOffsets"), "u8", 1, "itemOffsets")
-        names = columns.get("names")
-        if names is not None:
-            encoded = [None if n is None else _utf8(n) for n in names]
-            blob = b"".join(n or b"" for n in encoded)
-            offsets, total = [0], 0
-            for n in encoded:
-                total += len(n or b"")
-                offsets.append(total)
-            c.names = _span(keep, blob, "u1", 1, "names", required=False)
-            c.name_offsets = _span(keep, offsets, "u8", 1, "name_offsets")
-            c.name_present = _span(keep, [int(n is not None) for n in encoded], "u1", 1, "name_present")
-        random_bytes = _field(columns, "random_bytes", "randomBytes")
-        if random_bytes is not None:
-            c.flags |= 1 << 4
-            c.random_bytes = _span(keep, _random(random_bytes), "u1", 1, "randomBytes")
-        options = _options(expected_revision)
-        with _borrow_token(cancellation, options), self._call(
-            "slopifc_native_edit_products", ctypes.byref(c), ctypes.byref(options),
-        ) as result:
-            return _mutation(result, created=True)
-
-    def place_geometry(self, asset: Mapping, *, storey_id: Union[int, Entity], name: str, position=(0, 0, 0),
+    def place_geometry(self, asset: Mapping, *, storey_id: Union[int, Entity, Ref], name: str, position=(0, 0, 0),
                        axis=None, ref_direction=None, ifc_class="IfcBuildingElementProxy",
                        description=None, object_type=None, tag=None, property_sets=(),
                        owner_history=None, random_bytes=None, expected_revision=None, cancellation=None):
@@ -2745,7 +3074,7 @@ class EditableFile:
                None if owner_history is None else Ref(_id(self, owner_history)), BinaryValue(entropy, len(entropy)*8), sets]
         return self._byog(asset, [row], 0, 0, expected_revision, cancellation)
 
-    def replace_product_geometry(self, product_id: Union[int, Entity], asset: Mapping, *, local_placement=None,
+    def replace_product_geometry(self, product_id: Union[int, Entity, Ref], asset: Mapping, *, local_placement=None,
                                  preserve_non_body_representations=True, allow_voided_product=False,
                                  owner_history=None, expected_revision=None, cancellation=None):
         """Replace a single occurrence body, preserving its product identity."""
@@ -2776,23 +3105,6 @@ class EditableFile:
         options = _options(expected_revision)
         with _borrow_token(cancellation, options), self._call(
             "slopifc_native_edit_byog", ctypes.byref(c), ctypes.byref(options),
-        ) as result:
-            return _mutation(result, created=True)
-
-    def add_mapped_items(self, columns: Mapping, *, expected_revision=None,
-                         cancellation: Optional[CancellationToken] = None) -> MutationResult:
-        """One representation map plus one mapped item per transform (TS ``addMappedItems``)."""
-        _require("mapped")
-        keep = _Keep(self)
-        c = abi.init(abi.MappedItemColumns())
-        c.body_context = keep.id(_field(columns, "body_context", "bodyContext"))
-        c.items = _id_span(keep, columns["items"], "items")
-        c.transforms = _frames(keep, columns["transforms"], "transforms")
-        c.scales = _span(keep, columns.get("scales"), "f8", 1, "scales", required=False)
-        c.mirrored = _span(keep, columns.get("mirrored"), "u1", 1, "mirrored", required=False)
-        options = _options(expected_revision)
-        with _borrow_token(cancellation, options), self._call(
-            "slopifc_native_edit_mapped_items", ctypes.byref(c), ctypes.byref(options),
         ) as result:
             return _mutation(result, created=True)
 
@@ -3003,7 +3315,7 @@ class EditableFile:
         except (KeyError, TypeError, ValueError):
             return False
 
-    def by_id(self, id: Union[int, Entity]) -> EditEntity:
+    def by_id(self, id: Union[int, Entity, Ref]) -> EditEntity:
         express_id = _id(self, id)
         self._find_row(express_id)
         return EditEntity(self, express_id)
@@ -3125,12 +3437,21 @@ class EditableFile:
             return result.json()
 
     def validate(self, *, max_diagnostics: int = 1000, work_budget: Optional[int] = None,
-                 cancellation: Optional[CancellationToken] = None) -> dict:
-        """Live ifc-instance-v1 validation of the current revision (report format 1)."""
+                 budget_version: Optional[int] = None, cancellation: Optional[CancellationToken] = None) -> dict:
+        """Validate the current revision against ifc-instance-v1.
+
+        The default format 2 report lists unchecked rule families in omissions.
+        An explicit work_budget retains format 1 and its row-based accounting
+        unless budget_version=2 also charges for header fields, tokens and rule visits.
+        """
         _require("validation")
         request = abi.init(abi.ValidateRequest())
         request.profile = 1
-        request.budget_version = 1
+        if budget_version is None:
+            budget_version = 2 if work_budget is None else 1
+        if _u64(budget_version, "budget_version") not in (1, 2):
+            raise ValueError("budget_version must be 1 or 2")
+        request.budget_version = int(budget_version)
         request.max_diagnostics = _u64(max_diagnostics, "max_diagnostics")
         if work_budget is not None:
             request.flags |= 1

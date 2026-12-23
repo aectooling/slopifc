@@ -15,7 +15,9 @@ const quality = @import("curve_quality.zig");
 pub const PreparationContext = struct {
     allocator: std.mem.Allocator,
     openings: void_graph.OpeningsIndex,
+    projections: void_graph.Projections = .{},
     map_meshes: mesh_cache_mod.MapMeshCache,
+    strict_unit_scale: ?f64 = null,
     linear_placement: @import("mapping.zig").LinearPlacementCache = .{},
     /// Fixed at construction. Changing this while retaining cache entries is invalid.
     curve_quality: ?quality.Resolved = null,
@@ -46,11 +48,14 @@ pub const PreparationContext = struct {
         options: ?quality.Options,
     ) !PreparationContext {
         const resolved: ?quality.Resolved = if (options) |requested| try quality.Resolved.init(file, requested) else null;
-        const openings = try void_graph.buildOpeningsIndex(file, allocator);
+        var openings = try void_graph.buildOpeningsIndex(file, allocator);
+        errdefer void_graph.deinitOpeningsIndex(&openings, allocator);
         return .{
             .allocator = allocator,
             .openings = openings,
+            .projections = try void_graph.Projections.init(file, allocator),
             .curve_quality = resolved,
+            .strict_unit_scale = @import("../units.zig").resolveLengthStrict(file),
             .map_meshes = mesh_cache_mod.MapMeshCache.initForFileWithBudget(
                 allocator,
                 file,
@@ -62,6 +67,7 @@ pub const PreparationContext = struct {
     pub fn deinit(self: *PreparationContext) void {
         self.map_meshes.deinit();
         void_graph.deinitOpeningsIndex(&self.openings, self.allocator);
+        self.projections.deinit(self.allocator);
         self.* = undefined;
     }
 };

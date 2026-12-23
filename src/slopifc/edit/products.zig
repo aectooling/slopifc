@@ -5,9 +5,11 @@ const edit = c.edit;
 const properties = @import("properties.zig");
 const validateName = @import("authoring.zig").validateName;
 
-pub const Kind = enum(u8) { wall, beam, column, slab, building_element_proxy, furniture, door, window, space };
+pub const Kind = enum(u8) { wall, beam, column, slab, building_element_proxy, furniture, door, window, space, member, plate, footing, railing, stair, stair_flight, covering, wall_standard_case, pipe_segment, duct_segment, cable_carrier_segment, cable_segment, element_assembly, roof, ramp, curtain_wall, building_element_part };
 pub const Columns = struct {
     kinds: []const Kind,
+    /// v1 edit value list of fixed-width rows, see Attributes.
+    attributes: ?[]const u8 = null,
     placements: c.FrameColumns,
     containers: []const u64,
     body_context: u64,
@@ -23,11 +25,36 @@ pub const Columns = struct {
     /// (container, relationship kind) pair, in order of first appearance.
     /// Extra full blocks are ignored.
     random_bytes: []const u8,
+    /// Native callers can defer OS entropy until the relationship groups
+    /// are known. Supplied entropy and WASM use the same grouping below.
+    fill_random: ?*const fn ([]u8) error{MissingEntropy}!void = null,
+    /// Exactly one big-endian 128-bit GlobalId per product. Relationships
+    /// receive a deterministic ID derived from the first member of each group.
+    stable_ids: bool = false,
+    placement_ids: ?[]u64 = null,
 };
 
-const Row = struct { relative_to: u64, kind: c.ShapeKind, next: u32 = no_member };
-const Group = struct { placement: u64, first: u32, last: u32, count: u32 };
-pub const GroupKey = struct { container: u64, aggregates: bool };
+const Row = struct { layout: *const Layout, relative_to: u64, kind: c.ShapeKind, next: u32 = no_member };
+pub const Relation = enum {
+    aggregates,
+    contained,
+    voids,
+
+    fn record(self: Relation) c.RecordKind {
+        return switch (self) {
+            .aggregates => .IFCRELAGGREGATES,
+            .contained => .IFCRELCONTAINEDINSPATIALSTRUCTURE,
+            .voids => .IFCRELVOIDSELEMENT,
+        };
+    }
+};
+const Group = struct { relation: Relation, placement: u64, first: u32, last: u32, count: u32 };
+const GroupKey = struct {
+    container: u64,
+    aggregates: bool,
+    /// IfcRelVoidsElement has one related feature, never a list.
+    void_row: u32 = no_member,
+};
 const no_member = std.math.maxInt(u32);
 
 pub fn containerPlacement(o: *edit.EditOverlay, base: edit.Base, id: u64, required_type: ?[]const u8) !u64 {
@@ -45,6 +72,29 @@ pub fn containerPlacement(o: *edit.EditOverlay, base: edit.Base, id: u64, requir
 
 pub fn guid(random_bytes: []const u8, index: usize) [22]u8 {
     return properties.globalId(random_bytes[index * 16 ..][0..16].*);
+}
+
+/// Keep the old entropy contract separate. A stable batch includes only
+/// occurrence IDs. Derive each relationship from its first occurrence with a
+/// distinct domain, independent of internal record counts and Express IDs.
+pub fn stableEntropy(a: std.mem.Allocator, bits: []const u8, rows: usize, groups: usize) ![]u8 {
+    if (bits.len % 16 != 0 or bits.len / 16 != rows) return error.InvalidEntropyColumns;
+    const buffer = try a.alloc(u8, try std.math.mul(usize, rows + groups, 16));
+    @memcpy(buffer[0..bits.len], bits);
+    return buffer;
+}
+
+pub fn relationshipId(bytes: []u8, index: usize, member: usize, relation: Relation) void {
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hash.update(switch (relation) {
+        .aggregates => "slopifc/IfcRelAggregates/v1",
+        .contained => "slopifc/IfcRelContainedInSpatialStructure/v1",
+        .voids => "slopifc/IfcRelVoidsElement/v1",
+    });
+    hash.update(bytes[member * 16 ..][0..16]);
+    var digest: [32]u8 = undefined;
+    hash.final(&digest);
+    @memcpy(bytes[index * 16 ..][0..16], digest[0..16]);
 }
 
 /// Refuse a GlobalId already used by a live entity. Name the product row
@@ -69,14 +119,10 @@ pub fn checkGuids(o: *edit.EditOverlay, base: edit.Base, random_bytes: []const u
     for (0..count) |i| if (seen.getOrPutAssumeCapacity(guid(random_bytes, i)).found_existing)
         return c.fail(o, error.DuplicateGlobalId, .{ .row = @intCast(i), .column = "randomBytes" });
 
-    if (o.pending) |pending| for (pending.created.items) |created| {
-        const state = o.stagedState(base, created.row);
-        if (state != .record or !base.schema.isA(state.record.type_id, base.schema.entityIndex("IFCROOT").?)) continue;
-        const key = edit.reference.guidFromText(o.bytes(base, state.record)) orelse continue;
-        if (seen.contains(key)) return duplicate(o, random_bytes, rows, key);
-    };
+    // The reference index tracks every staged root, including composed
+    // builders. Only the scan fallback needs to visit pending creations.
     try o.ensureReferenceIndexForHelper(base);
-    var end = o.slotHighWater();
+    var end = edit.reference.bound(o);
     if (o.reference_index) |*index| {
         try index.sync(o, base);
         var fresh = seen.keyIterator();
@@ -119,6 +165,246 @@ pub fn checkOwnerHistory(o: *edit.EditOverlay, base: edit.Base, id: u64) !void {
     } else if (base.schema == .ifc2x3) return c.fail(o, error.OwnerHistoryRequired, detail);
 }
 
+fn recordKind(kind: Kind, legacy: bool) c.RecordKind {
+    return switch (kind) {
+        .wall => .IFCWALL,
+        .beam => .IFCBEAM,
+        .column => .IFCCOLUMN,
+        .slab => .IFCSLAB,
+        .building_element_proxy => .IFCBUILDINGELEMENTPROXY,
+        .furniture => if (legacy) .IFCFURNISHINGELEMENT else .IFCFURNITURE,
+        .door => .IFCDOOR,
+        .window => .IFCWINDOW,
+        .space => .IFCSPACE,
+        .member => .IFCMEMBER,
+        .plate => .IFCPLATE,
+        .footing => .IFCFOOTING,
+        .railing => .IFCRAILING,
+        .stair => .IFCSTAIR,
+        .stair_flight => .IFCSTAIRFLIGHT,
+        .covering => .IFCCOVERING,
+        .wall_standard_case => .IFCWALLSTANDARDCASE,
+        .pipe_segment => .IFCPIPESEGMENT,
+        .duct_segment => .IFCDUCTSEGMENT,
+        .cable_carrier_segment => .IFCCABLECARRIERSEGMENT,
+        .cable_segment => .IFCCABLESEGMENT,
+        .element_assembly => .IFCELEMENTASSEMBLY,
+        .roof => .IFCROOF,
+        .ramp => .IFCRAMP,
+        .curtain_wall => .IFCCURTAINWALL,
+        .building_element_part => .IFCBUILDINGELEMENTPART,
+    };
+}
+
+const Value = edit.values.Value;
+const Attributes = struct {
+    type_name: Value = .omitted,
+    tag: Value = .omitted,
+    object_type: Value = .omitted,
+    predefined: Value = .omitted,
+    long_name: Value = .omitted,
+    height: Value = .omitted,
+    width: Value = .omitted,
+    shapes: []const Value = &.{},
+
+    fn extra(self: Attributes) u64 {
+        var bytes: u64 = if (self.height != .omitted or self.width != .omitted) 64 else 0;
+        for ([_]Value{ self.tag, self.object_type, self.long_name, self.predefined }) |v| switch (v) {
+            .string => |value| bytes += @as(u64, value.len) * 12,
+            .enumeration => |value| bytes += value.len,
+            else => {},
+        };
+        return bytes;
+    }
+};
+
+/// Resolve the schema's attribute order and missing-value defaults just once
+/// per distinct product class. Values and enum literals still vary by row.
+const Layout = struct {
+    type_id: u16,
+    slots: []const Slot,
+    space: bool,
+    voids: bool,
+
+    const Field = enum { none, tag, predefined, long_name, height, width };
+    const Slot = struct {
+        field: Field,
+        fallback: ?[]const u8,
+        enumeration: ?u16,
+
+        fn value(slot: Slot, attrs: *const Attributes) Value {
+            return switch (slot.field) {
+                .none => .omitted,
+                inline else => |field| @field(attrs, @tagName(field)),
+            };
+        }
+    };
+
+    fn init(a: std.mem.Allocator, base: edit.Base, name: []const u8) !*const Layout {
+        const schema = base.schema;
+        const t = schema.entityIndex(name) orelse return error.UnsupportedAuthoringType;
+        const space = t == schema.entityIndex("IFCSPACE").?;
+        const voids = schema.isA(t, schema.entityIndex("IFCFEATUREELEMENTSUBTRACTION").?);
+        if (schema.isAbstract(t) or (!space and !schema.isA(t, schema.entityIndex("IFCELEMENT").?)))
+            return error.UnsupportedAuthoringType;
+        // Other features need IfcRelProjectsElement or IfcRelAdheresToElement.
+        if (!voids and schema.isA(t, schema.entityIndex("IFCFEATUREELEMENT").?)) return error.UnsupportedAuthoringType;
+        const slots = try a.alloc(Slot, schema.totalAttributeCount(t) - 7);
+        const table = schema.validationTable();
+        const derived = schema.derivedSlotMask(t);
+        for (slots, 7..) |*slot, offset| {
+            const index: u16 = @intCast(offset);
+            if (index < 64 and derived & (@as(u64, 1) << @intCast(index)) != 0) {
+                slot.* = .{ .field = .none, .fallback = "*", .enumeration = null };
+                continue;
+            }
+            const key = schema.attributeNameAt(t, index) orelse return error.UnsupportedAuthoringType;
+            const eq = std.ascii.eqlIgnoreCase;
+            const field: Field = if (eq(key, "Tag")) .tag else if (eq(key, "PredefinedType") or eq(key, "ShapeType")) .predefined else if (eq(key, "LongName")) .long_name else if (eq(key, "OverallHeight")) .height else if (eq(key, "OverallWidth")) .width else .none;
+            const type_id = schema.validationTypeAt(t, index);
+            const node = table.node(type_id);
+            const fallback: ?[]const u8 = if (space and eq(key, "CompositionType")) ".ELEMENT." else if (eq(key, "InteriorOrExteriorSpace")) ".INTERNAL." else if (schema.attributeOptionalAt(t, index)) "$" else if (node.kind == .enumeration and table.enumContains(node, "NOTDEFINED")) ".NOTDEFINED." else null;
+            slot.* = .{ .field = field, .fallback = fallback, .enumeration = if (node.kind == .enumeration) type_id else null };
+        }
+        const layout = try a.create(Layout);
+        layout.* = .{ .type_id = t, .slots = slots, .space = space, .voids = voids };
+        return layout;
+    }
+
+    fn validate(layout: *const Layout, base: edit.Base, attrs: *const Attributes) !void {
+        var remaining: usize = 0;
+        for ([_]Value{ attrs.tag, attrs.predefined, attrs.long_name, attrs.height, attrs.width }) |v| remaining += @intFromBool(v != .omitted);
+        for (layout.slots) |slot| {
+            const value = slot.value(attrs);
+            if (value == .omitted) {
+                if (slot.fallback == null) return error.UnsupportedAuthoringType;
+                continue;
+            }
+            remaining -= 1;
+            if (value == .enumeration) {
+                const table = base.schema.validationTable();
+                if (slot.enumeration == null or !table.enumContains(table.node(slot.enumeration), value.enumeration)) return error.InvalidProductColumns;
+            }
+        }
+        if (remaining != 0) return error.InvalidProductColumns;
+    }
+
+    fn write(layout: *const Layout, attrs: *const Attributes, item: *c.Record) void {
+        for (layout.slots) |slot| {
+            item.put(",");
+            const value = slot.value(attrs);
+            if (value == .omitted) item.put(slot.fallback.?) else writeAttribute(item, value);
+        }
+    }
+};
+
+const LayoutCache = struct {
+    arena: std.heap.ArenaAllocator,
+    names: std.StringHashMapUnmanaged(*const Layout) = .empty,
+    kinds: std.EnumArray(Kind, ?*const Layout) = .initFill(null),
+
+    fn resolve(self: *LayoutCache, base: edit.Base, kind: Kind, type_name: Value) !*const Layout {
+        const a = self.arena.allocator();
+        if (type_name == .string) {
+            const entry = try self.names.getOrPut(a, type_name.string);
+            if (!entry.found_existing) entry.value_ptr.* = try Layout.init(a, base, type_name.string);
+            return entry.value_ptr.*;
+        }
+        if (self.kinds.get(kind)) |cached| return cached;
+        const layout = try Layout.init(a, base, @tagName(recordKind(kind, base.schema == .ifc2x3)));
+        self.kinds.set(kind, layout);
+        return layout;
+    }
+};
+
+fn writeAttribute(item: *c.Record, value: Value) void {
+    switch (value) {
+        .omitted => item.put("$"),
+        .string => |str| item.text(str),
+        .real64 => |v| item.number(v),
+        .enumeration => |str| {
+            item.put(".");
+            for (str) |char| item.put(&.{std.ascii.toUpper(char)});
+            item.put(".");
+        },
+        else => unreachable,
+    }
+}
+
+fn attributesAt(rows: []const Value, i: usize) Attributes {
+    if (rows.len == 0) return .{};
+    const v = rows[i].list;
+    return .{ .type_name = v[0], .tag = v[1], .object_type = v[2], .predefined = v[3], .long_name = v[4], .height = v[5], .width = v[6], .shapes = if (v[7] == .list) v[7].list else &.{} };
+}
+
+const ShapeOwners = std.AutoHashMapUnmanaged(u64, u32);
+
+/// IfcShapeModel.WR11 allows exactly one owner. Check the entire batch
+/// before emitting definitions, including references in the current transaction.
+fn checkShapeOwners(o: *edit.EditOverlay, base: edit.Base, shapes: *const ShapeOwners, poller: *c.Poller) !void {
+    if (shapes.count() == 0) return;
+    const schema = base.schema;
+    const product = schema.entityIndex("IFCPRODUCTREPRESENTATION").?;
+    const aspect = schema.entityIndex("IFCSHAPEASPECT").?;
+    const map = schema.entityIndex("IFCREPRESENTATIONMAP").?;
+    try o.ensureReferenceIndexForHelper(base);
+    // In scan mode, walk the model only once even for thousands of axes.
+    if (o.reference_index == null and shapes.count() > 1) {
+        for (0..edit.reference.bound(o)) |r| {
+            try poller.tick(1);
+            const state = o.stagedState(base, @intCast(r));
+            if (state != .record) continue;
+            const t = state.record.type_id;
+            if (t != aspect and t != map and !schema.isA(t, product)) continue;
+            var refs = @import("ref_scan.zig").Scanner.init(o.bytes(base, state.record));
+            while (refs.next()) |id| if (shapes.get(id)) |row| return c.fail(o, error.InvalidProductColumns, .{ .row = row, .column = "extraRepresentations", .entity = id });
+        }
+        return;
+    }
+    var it = shapes.iterator();
+    while (it.next()) |shape| {
+        try poller.tick(1);
+        const holders = try o.referenceHolders(base, shape.key_ptr.*, o.allocator);
+        defer o.allocator.free(holders);
+        for (holders) |holder| {
+            const entry = c.lookup(o, base, holder) orelse continue;
+            const t = entry.type_id;
+            if (t == aspect or t == map or schema.isA(t, product)) return c.fail(o, error.InvalidProductColumns, .{ .row = shape.value_ptr.*, .column = "extraRepresentations", .entity = shape.key_ptr.* });
+        }
+    }
+}
+
+fn checkAttributes(o: *edit.EditOverlay, base: edit.Base, cache: *LayoutCache, shapes: *ShapeOwners, rows: []const Value, i: usize, kind: Kind) !*const Layout {
+    const schema = base.schema;
+    if (rows.len != 0) {
+        if (rows[i] != .list or rows[i].list.len != 8) return error.InvalidProductColumns;
+        const v = rows[i].list;
+        for ([_]usize{ 0, 1, 2, 4 }) |k| {
+            if (v[k] == .omitted) continue;
+            if (v[k] != .string) return error.InvalidProductColumns;
+            try validateName(schema, v[k].string);
+        }
+        if (v[3] != .omitted and v[3] != .enumeration) return error.InvalidProductColumns;
+        if (v[3] == .enumeration and std.ascii.eqlIgnoreCase(v[3].enumeration, "USERDEFINED") and v[2] == .omitted)
+            return error.InvalidProductColumns;
+        for (v[5..7]) |dim| if (dim != .omitted and (dim != .real64 or dim.real64 <= 0)) return error.InvalidProductColumns;
+        if (v[7] != .list and v[7] != .omitted) return error.InvalidProductColumns;
+    }
+    const attrs = attributesAt(rows, i);
+    const layout = try cache.resolve(base, kind, attrs.type_name);
+    if ((kind == .space) != layout.space) return error.UnsupportedAuthoringType;
+    for (attrs.shapes) |shape| {
+        if (shape != .ref) return error.InvalidProductColumns;
+        const entry = c.lookup(o, base, shape.ref) orelse return error.InvalidProductColumns;
+        if (entry.type_id != schema.entityIndex("IFCSHAPEREPRESENTATION").?) return error.InvalidProductColumns;
+        const slot = try shapes.getOrPut(o.allocator, shape.ref);
+        if (slot.found_existing) return error.InvalidProductColumns;
+        slot.value_ptr.* = @intCast(i);
+    }
+    try layout.validate(base, &attrs);
+    return layout;
+}
+
 /// Stage one occurrence per row, grouping relationships by container and kind.
 pub fn addProducts(o: *edit.EditOverlay, base: edit.Base, input: Columns, ids: []u64, metrics: *c.Metrics, clock: c.Clock) !void {
     if (o.pending == null) return error.NoTransaction;
@@ -128,7 +414,7 @@ pub fn addProducts(o: *edit.EditOverlay, base: edit.Base, input: Columns, ids: [
     const count = input.kinds.len;
     if (!base.schemaBound()) return error.AuthoringRequiresSchema;
     if (count == 0 or count > std.math.maxInt(u32) / 4) return c.fail(o, error.InvalidProductColumns, .{ .column = "kinds" });
-    if (ids.len != count) return c.fail(o, error.InvalidProductColumns, .{ .column = "ids" });
+    if (ids.len != count or (input.placement_ids != null and input.placement_ids.?.len != count)) return c.fail(o, error.InvalidProductColumns, .{ .column = "ids" });
     if (input.containers.len != count) return c.fail(o, error.InvalidProductColumns, .{ .column = "containers" });
     if (input.items.len > std.math.maxInt(u32)) return c.fail(o, error.InvalidProductColumns, .{ .column = "items" });
     if (!c.offsets(input.item_offsets, count, input.items.len)) return c.fail(o, error.InvalidProductColumns, .{ .column = "itemOffsets" });
@@ -140,6 +426,22 @@ pub fn addProducts(o: *edit.EditOverlay, base: edit.Base, input: Columns, ids: [
     try c.bodyContext(o, base, input.body_context);
     try checkOwnerHistory(o, base, input.owner_history);
 
+    var decoded = if (input.attributes) |bytes| try edit.values.decode(o.allocator, bytes) else null;
+    defer if (decoded) |*tree| tree.deinit();
+    const attributes: []const Value = if (decoded) |tree| blk: {
+        if (tree.value != .list or tree.value.list.len != count) return error.InvalidProductColumns;
+        break :blk tree.value.list;
+    } else &.{};
+    // Cache the schema lookup and constant suffix per kind on the common
+    // path without attribute overrides. The first record owns the suffix
+    // bytes in the batch arena, whose chunks stay stable through encoding.
+    var cache: LayoutCache = .{ .arena = std.heap.ArenaAllocator.init(o.allocator) };
+    defer cache.arena.deinit();
+    var suffix_cache = std.EnumArray(Kind, ?[]const u8).initFill(null);
+    const subtraction = base.schema.entityIndex("IFCFEATUREELEMENTSUBTRACTION").?;
+    var shape_owners: ShapeOwners = .empty;
+    defer shape_owners.deinit(o.allocator);
+    var attribute_bytes: u64 = 0;
     const rows = try o.allocator.alloc(Row, count);
     defer o.allocator.free(rows);
     var groups: std.AutoArrayHashMapUnmanaged(GroupKey, Group) = .empty;
@@ -150,19 +452,34 @@ pub fn addProducts(o: *edit.EditOverlay, base: edit.Base, input: Columns, ids: [
     for (rows, input.containers, 0..) |*row, container, i| {
         const index: u32 = @intCast(i);
         try poller.tick(1 + input.item_offsets[i + 1] - input.item_offsets[i]);
+        const kind = input.kinds[i];
+        const cached = if (attributes.len == 0) cache.kinds.get(kind) else null;
+        const layout = cached orelse checkAttributes(o, base, &cache, &shape_owners, attributes, i, kind) catch |err| return c.fail(o, err, .{ .row = index, .column = if (attributes.len == 0) "kinds" else "attributes" });
+        const voids = layout.voids;
+        const attrs = attributesAt(attributes, i);
+        attribute_bytes += attrs.extra() + @as(u64, attrs.shapes.len) * c.ref_bound;
         const aggregates = input.kinds[i] == .space;
-        const group = try groups.getOrPut(o.allocator, .{ .container = container, .aggregates = aggregates });
-        if (!group.found_existing) group.value_ptr.* = .{
-            .placement = containerPlacement(o, base, container, if (aggregates) "IFCBUILDINGSTOREY" else null) catch |err| return c.fail(o, err, .{ .row = index, .column = "containers", .entity = container }),
-            .first = index,
-            .last = index,
-            .count = 0,
+        const group = try groups.getOrPut(o.allocator, .{ .container = container, .aggregates = aggregates, .void_row = if (voids) index else no_member });
+        if (!group.found_existing) {
+            // Element parents (e.g. stairs and assemblies) decompose into
+            // parts. Only spatial parents use spatial containment.
+            const parent = c.lookup(o, base, container);
+            const part = !aggregates and parent != null and parent.?.type_id != edit.unknown_type and base.schema.isA(parent.?.type_id, base.schema.entityIndex("IFCELEMENT").?);
+            if (voids and (!part or base.schema.isA(parent.?.type_id, subtraction))) return c.fail(o, error.InvalidContainer, .{ .row = index, .column = "containers", .entity = container });
+            group.value_ptr.* = .{
+                .relation = if (voids) .voids else if (aggregates or part) .aggregates else .contained,
+                .placement = containerPlacement(o, base, container, if (aggregates) "IFCBUILDINGSTOREY" else if (part) "IFCELEMENT" else null) catch |err| return c.fail(o, err, .{ .row = index, .column = "containers", .entity = container }),
+                .first = index,
+                .last = index,
+                .count = 0,
+            };
         } else {
             rows[group.value_ptr.last].next = index;
             group.value_ptr.last = index;
         }
         group.value_ptr.count += 1;
         row.* = .{
+            .layout = layout,
             .relative_to = group.value_ptr.placement,
             .kind = item_check.shapeKind(o, base, c.slice(u64, input.items, input.item_offsets, i)) catch |err| return c.fail(o, err, .{ .row = index, .column = "items" }),
         };
@@ -171,14 +488,30 @@ pub fn addProducts(o: *edit.EditOverlay, base: edit.Base, input: Columns, ids: [
         } else if (input.name_offsets.len != 0 and input.name_offsets[i] != input.name_offsets[i + 1])
             return c.fail(o, error.InvalidProductNameColumns, .{ .row = index, .column = "names" });
     }
-    try checkGuids(o, base, input.random_bytes, count, count + groups.count());
+    try checkShapeOwners(o, base, &shape_owners, &poller);
+    const derived = if (input.stable_ids) try stableEntropy(o.allocator, input.random_bytes, count, groups.count()) else null;
+    defer if (derived) |bytes| o.allocator.free(bytes);
+    if (derived) |bytes| {
+        for (groups.values(), 0..) |group, i| relationshipId(bytes, count + i, group.first, group.relation);
+    }
+    const generated = if (input.fill_random) |fill| blk: {
+        if (input.random_bytes.len != 0 or input.stable_ids) return error.InvalidEntropyColumns;
+        const required = try std.math.mul(usize, count + groups.count(), 16);
+        const bytes = try o.allocator.alloc(u8, required);
+        errdefer o.allocator.free(bytes);
+        fill(bytes) catch |err| return c.fail(o, err, .{ .column = "randomBytes", .required_bytes = required });
+        break :blk bytes;
+    } else null;
+    defer if (generated) |bytes| o.allocator.free(bytes);
+    const entropy = generated orelse derived orelse input.random_bytes;
+    try checkGuids(o, base, entropy, count, count + groups.count());
     metrics.checks_ms = c.now(clock) - checks;
 
     var plan = try c.Plan.init(o, base);
     defer plan.deinit();
 
     defer c.endGrowth();
-    const extra = @as(u64, input.names.len) * 12 + (@as(u64, input.items.len) + count) * c.ref_bound;
+    const extra = attribute_bytes + @as(u64, input.names.len) * 12 + (@as(u64, input.items.len) + count) * c.ref_bound;
     const frames = input.placements;
     const has_axes = frames.axes.len != 0;
     var out = try plan.encode(@as(u64, count) * (if (has_axes) @as(u64, 8) else 6) + groups.count(), extra, metrics, clock);
@@ -187,11 +520,12 @@ pub fn addProducts(o: *edit.EditOverlay, base: edit.Base, input: Columns, ids: [
     const first_axis = out.id();
     for (frames.axes) |axis| _ = try out.direction(try c.unit(axis));
     const first_ref = out.id();
-    for (frames.ref_directions) |ref_dir| _ = try out.direction(try c.unit(ref_dir));
+    for (frames.axes, frames.ref_directions) |z, x| _ = try out.direction(try c.placementX(z, x));
     const first_placement = out.id();
     for (0..count) |i| try out.placement(first_point + i, if (has_axes) first_axis + i else 0, if (has_axes) first_ref + i else 0);
     const first_local = out.id();
     for (rows, 0..) |row, i| {
+        if (input.placement_ids) |placements| placements[i] = out.id();
         var local = try out.begin(.IFCLOCALPLACEMENT, 0);
         local.ref(row.relative_to);
         local.put(",");
@@ -202,52 +536,55 @@ pub fn addProducts(o: *edit.EditOverlay, base: edit.Base, input: Columns, ids: [
     for (rows, 0..) |row, i| _ = try out.shape(input.body_context, row.kind, c.slice(u64, input.items, input.item_offsets, i));
     const first_definition = out.id();
     for (0..count) |i| {
-        var definition = try out.begin(.IFCPRODUCTDEFINITIONSHAPE, 0);
+        const shapes = attributesAt(attributes, i).shapes;
+        var definition = try out.begin(.IFCPRODUCTDEFINITIONSHAPE, @as(u64, shapes.len) * c.ref_bound);
         definition.put("$,$,(");
         definition.ref(first_shape + i);
+        for (shapes) |shape| {
+            definition.put(",");
+            definition.ref(shape.ref);
+        }
         definition.put(")");
         out.finish(&definition);
     }
     const first_product = out.id();
-    const legacy = base.schema == .ifc2x3;
-    for (input.kinds, ids, 0..) |kind, *id, i| {
+    for (ids, 0..) |*id, i| {
         const name = nameAt(input, i);
         id.* = out.id();
-        var item = try out.begin(switch (kind) {
-            .wall => .IFCWALL,
-            .beam => .IFCBEAM,
-            .column => .IFCCOLUMN,
-            .slab => .IFCSLAB,
-            .building_element_proxy => .IFCBUILDINGELEMENTPROXY,
-            .furniture => if (legacy) .IFCFURNISHINGELEMENT else .IFCFURNITURE,
-            .door => .IFCDOOR,
-            .window => .IFCWINDOW,
-            .space => .IFCSPACE,
-        }, if (name) |value| @as(u64, value.len) * 12 else 0);
-        rootPrefix(&item, guid(input.random_bytes, i), input.owner_history);
+        const type_id = rows[i].layout.type_id;
+        const attrs = attributesAt(attributes, i);
+        const name_bytes = if (name) |value| @as(u64, value.len) * 12 else 0;
+        var item = try out.beginType(type_id, base.schema.entityName(type_id), name_bytes + attrs.extra());
+        rootPrefix(&item, guid(entropy, i), input.owner_history);
         if (name) |value| item.text(value) else item.put("$");
-        item.put(",$,$,");
+        item.put(",$,");
+        writeAttribute(&item, attrs.object_type);
+        item.put(",");
         item.ref(first_local + i);
         item.put(",");
         item.ref(first_definition + i);
-        if (kind == .space) {
-            item.put(if (legacy) ",$,.ELEMENT.,.INTERNAL.,$" else ",$,.ELEMENT.,$,$");
+        const kind = input.kinds[i];
+        if (suffix_cache.get(kind)) |tail| {
+            item.put(tail);
         } else {
-            item.put(",$"); // Tag.
-            if (kind == .door or kind == .window) {
-                item.put(",$,$"); // Overall height and width.
-                if (!legacy) item.put(",$,$,$");
-            } else if (!legacy or kind == .slab or kind == .building_element_proxy) item.put(",$");
+            const start = item.pos;
+            rows[i].layout.write(&attrs, &item);
+            if (attributes.len == 0) suffix_cache.set(kind, item.buf[start..item.pos]);
         }
         out.finish(&item);
     }
     for (groups.keys(), groups.values(), 0..) |key, group, i| {
-        var rel = try out.begin(if (key.aggregates) .IFCRELAGGREGATES else .IFCRELCONTAINEDINSPATIALSTRUCTURE, @as(u64, group.count) * c.ref_bound);
-        rootPrefix(&rel, guid(input.random_bytes, count + i), input.owner_history);
+        var rel = try out.begin(group.relation.record(), @as(u64, group.count) * c.ref_bound);
+        rootPrefix(&rel, guid(entropy, count + i), input.owner_history);
         rel.put("$,$,");
-        if (key.aggregates) {
+        if (group.relation != .contained) {
             rel.ref(key.container);
             rel.put(",");
+        }
+        if (group.relation == .voids) {
+            rel.ref(first_product + key.void_row);
+            out.finish(&rel);
+            continue;
         }
         rel.put("(");
         var index = group.first;
@@ -258,7 +595,7 @@ pub fn addProducts(o: *edit.EditOverlay, base: edit.Base, input: Columns, ids: [
             rel.put(",");
         }
         rel.put(")");
-        if (!key.aggregates) {
+        if (group.relation == .contained) {
             rel.put(",");
             rel.ref(key.container);
         }

@@ -87,6 +87,7 @@ export function dispatchSessionEdit(model: IfcModel, call: SessionEditCall): Ses
     case 'findPropertiesByName': return model.findPropertiesByName(...call.args)
     case 'findPropertyByName': return model.findPropertyByName(...call.args)
     case 'save': return model.edit.save(...call.args)
+    case 'addStoreysWithPlacements': return model.edit.addStoreysWithPlacements(...call.args)
     case 'addStoreys': return model.edit.addStoreys(...call.args)
     case 'addSweptSolids': return model.edit.addSweptSolids(...call.args)
     case 'addProducts': return model.edit.addProducts(...call.args)

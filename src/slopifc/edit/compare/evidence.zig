@@ -133,7 +133,9 @@ pub const TypeFlags = packed struct(u32) {
     project: bool = false,
     unit_assignment: bool = false,
     representation_context: bool = false,
-    _: u11 = 0,
+    inverse_properties: bool = false,
+    inverse_presentation: bool = false,
+    _: u9 = 0,
 };
 
 pub const TypeInfo = struct {
@@ -148,6 +150,7 @@ pub const TypeInfo = struct {
     owner_history: u16 = none16,
     placement: u16 = none16,
     representation: u16 = none16,
+    attachment_target: u16 = none16,
 };
 
 pub const none16: u16 = std.math.maxInt(u16);
@@ -238,6 +241,10 @@ pub const TypeTable = struct {
         };
         const Family = struct { name: []const u8, field: []const u8 };
         const families = [_]Family{
+            .{ .name = "IFCMATERIALPROPERTIES", .field = "inverse_properties" },
+            .{ .name = "IFCPROFILEPROPERTIES", .field = "inverse_properties" },
+            .{ .name = "IFCSTYLEDITEM", .field = "inverse_presentation" },
+            .{ .name = "IFCPRESENTATIONLAYERASSIGNMENT", .field = "inverse_presentation" },
             .{ .name = "IFCROOT", .field = "root" },
             .{ .name = "IFCPRODUCT", .field = "product" },
             .{ .name = "IFCTYPEOBJECT", .field = "type_object" },
@@ -290,6 +297,11 @@ pub const TypeTable = struct {
                 if (s.attributeTypeNameAt(t, i)) |declared| {
                     if (std.mem.indexOf(u8, declared, "LengthMeasure") != null) info.length |= bit;
                 }
+            }
+            if (info.flags.inverse_properties) {
+                info.attachment_target = s.attrIndex(t, "Material") orelse s.attrIndex(t, "ProfileDefinition") orelse none16;
+            } else if (info.flags.inverse_presentation) {
+                info.attachment_target = s.attrIndex(t, "Item") orelse s.attrIndex(t, "AssignedItems") orelse none16;
             }
             if (info.flags.root) {
                 if (s.attrIndex(t, "OwnerHistory")) |i| info.owner_history = i;
@@ -770,7 +782,10 @@ const ScopeVisited = struct {
     }
 };
 
+pub const Attachments = @import("attachments.zig").Attachments;
+
 pub const Evidence = struct {
+    attachments: *const Attachments = &.{},
     borrow: *const pin.Borrow,
     table: *const TypeTable,
     allocator: std.mem.Allocator,
@@ -1083,6 +1098,26 @@ pub const Evidence = struct {
         return .{ .bytes = try h.digest(), .flags = acc.flags };
     }
 
+    /// Encode an inverse attachment with its anchor removed. The caller
+    /// indexes the resulting payload under each actual target separately.
+    pub fn attachmentDigest(self: *Evidence, row: pin.Row, anchor: u16) !Digest {
+        return self.settle(attachmentDigestAt, .{ self, row, anchor });
+    }
+
+    fn attachmentDigestAt(self: *Evidence, row: pin.Row, anchor: u16) anyerror!Digest {
+        var h = Encoder.init(self);
+        defer h.deinit();
+        var acc: Acc = .{};
+        const info = self.table.of(row.type_id);
+        try h.nodeHeader(self.table.typeName(row.type_id), self.borrow.attributeCount(row));
+        var attributes = self.borrow.attributes(row);
+        var index: u32 = 0;
+        while (attributes.next()) |raw| : (index += 1) {
+            if (index != anchor) try self.encodeAttribute(&h, raw, info, index, 0, &acc);
+        }
+        return .{ .bytes = try h.digest(), .flags = acc.flags };
+    }
+
     fn attributeDigestAt(self: *Evidence, row: pin.Row, index: u16) anyerror!Digest {
         var encoder = Encoder.init(self);
         defer encoder.deinit();
@@ -1372,7 +1407,7 @@ pub const Evidence = struct {
         const mark = self.tokens.items.len;
         defer self.tokens.items.len = mark;
         var prepared: ?Tape = null;
-        if (!f.topological and try self.encodeLeaf(h, row, depth + 1, &prepared)) return;
+        if (!f.topological and !self.attachments.contains(row.slot) and try self.encodeLeaf(h, row, depth + 1, &prepared)) return;
         const child = try self.hashNode(row, depth + 1, prepared);
         if (acc.clean_height) |height| {
             acc.clean_height = if (child.clean_height) |child_height| @max(height, child_height + 1) else null;
@@ -1581,6 +1616,7 @@ pub const Evidence = struct {
                 try self.encodeRecord(h, row, depth, &acc, tape, record);
             }
         }
+        try self.encodeAttachments(h, row.slot, &acc);
         self.noteHashed(row.slot);
         self.stats.nodes_hashed += 1;
         const digest: Digest = .{ .bytes = try h.digest(), .flags = acc.flags };
@@ -1744,6 +1780,15 @@ pub const Evidence = struct {
                 };
                 try self.labelledValue(h, value, hasAttribute(info.unordered, index), depth, labels, acc);
             }
+        }
+        try self.encodeAttachments(h, row.slot, acc);
+    }
+
+    fn encodeAttachments(self: *Evidence, h: *Encoder, slot: u32, acc: *Acc) !void {
+        for (self.attachments.of(slot)) |edge| {
+            try self.work.charge(1, self.borrow);
+            try h.taggedBytes('J', &edge.payload.bytes);
+            acc.flags.merge(edge.payload.flags);
         }
     }
 

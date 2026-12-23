@@ -21,7 +21,11 @@ pub fn write(
 ) !common.ExportStats {
     const schema = file.header.schemaName() orelse "(unknown)";
 
-    var prepared = try tess.PreparedGeometry.init(file, geom_opts, false, .stream, geom.targetAllocator());
+    var color_index = try color_mod.ColorIndex.build(file, geom.targetAllocator());
+    defer color_index.deinit(geom.targetAllocator());
+    var options = geom_opts;
+    options.internal_colors = &color_index;
+    var prepared = try tess.PreparedGeometry.init(file, options, false, .stream, geom.targetAllocator());
     defer prepared.deinit();
     const a = prepared.allocator();
     const element_count = prepared.exportable.len;
@@ -47,8 +51,6 @@ pub fn write(
         try w.print("\nmtllib {s}\n", .{mtl_basename.?});
     }
 
-    var color_index = try color_mod.ColorIndex.build(file, a);
-    defer color_index.deinit(a);
     var mat_table: MaterialTable = .{ .colors = &color_index };
     defer mat_table.deinit(a);
     var material_names: MaterialNames = .{};
@@ -85,7 +87,7 @@ pub fn write(
                 (std.fmt.bufPrint(&name_buf, "{s}_{d}_{d}", .{ inst.type_name, inst.id, g.item_id }) catch inst.type_name)
             else
                 (std.fmt.bufPrint(&name_buf, "{s}_{d}", .{ inst.type_name, inst.id }) catch inst.type_name);
-            const mat_idx = try mat_table.internItem(a, file, inst, g.item_id);
+            const mat_idx = try mat_table.internItem(a, file, inst, g.mapped_style_id orelse g.item_id);
             const material_name = if (w_mtl != null) try material_names.nameFor(a, mat_idx, mat_table.get(mat_idx).name) else "";
             if (prepared.isLocal(ordinal)) {
                 var expanded = try tess.expandedMesh(prepared.preparation.allocator, g.*);

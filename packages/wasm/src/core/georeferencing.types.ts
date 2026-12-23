@@ -3,7 +3,11 @@ export interface IfcGeoreferencing {
   readonly schema: string | null
   readonly schema_supported: boolean
   readonly matrix_layout: 'column_major'
-  readonly contexts: readonly { readonly id: string; readonly root_context_id: string | null }[]
+  readonly contexts: readonly {
+    readonly id: string
+    readonly root_context_id: string | null
+    readonly true_north: readonly [number, number] | null
+  }[]
   readonly operations: readonly IfcMapOperation[]
 }
 

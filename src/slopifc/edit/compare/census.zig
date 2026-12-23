@@ -40,6 +40,9 @@ pub const Census = struct {
     /// Includes cases where a capped audit could not identify every root.
     uncertified: @import("types.zig").Categories = .empty,
 
+    /// An edit reaching an attachment forces a full scan (see covered()).
+    attachments: ev.Attachments = .{},
+
     /// Finish the census using the root table and routing owned by the audit.
     pub fn index(census: *Census, a: std.mem.Allocator, base: *const pin.Borrow, table: *const ev.TypeTable, control: Control) !void {
         census.by_slot = try a.alloc(SlotRank, census.roots.len);
@@ -66,6 +69,7 @@ pub const Census = struct {
     }
 
     pub fn deinit(self: *Census, a: std.mem.Allocator) void {
+        self.attachments.deinit(a);
         a.free(self.roots);
         a.free(self.by_slot);
         a.free(self.irregular);
@@ -78,7 +82,7 @@ pub const Census = struct {
     }
 
     pub fn bytes(self: *const Census) usize {
-        return self.roots.len * @sizeOf(identity.Root) +
+        return self.attachments.bytes() + self.roots.len * @sizeOf(identity.Root) +
             self.by_slot.len * @sizeOf(SlotRank) + (self.irregular.len + self.products.len + self.dangling.len + self.unresolved.len) * @sizeOf(u32) +
             @as(usize, @intCast(self.routing.bytes())) + self.holders.len * @sizeOf(Holder);
     }

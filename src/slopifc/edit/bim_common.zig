@@ -46,16 +46,52 @@ pub fn box(g: *const Graph, center: Vec3, width: f64, depth: f64, height: f64) !
 }
 pub fn style(g: *const Graph, rgba: Color) !V {
     @branchHint(.cold);
-    return renderStyle(g, rgba, .omitted, true, true);
+    const overlay = g.o.?;
+    const cache = &overlay.body_styles;
+    var key: [4]u64 = undefined;
+    for (rgba, &key) |component, *bits| bits.* = if (component == 0) 0 else @bitCast(component);
+    if (cache.get(key)) |id| {
+        if (matchesStyle(g, id, rgba) catch false) return ref(id);
+        _ = cache.remove(key);
+    }
+    const created = try namedStyle(g, rgba, .omitted, true);
+    if (cache.count() < deps.max_intern_entries)
+        cache.put(overlay.allocator, key, created.ref) catch {};
+    return created;
 }
+
+fn singleStyleRef(g: *const Graph, id: u64, index: usize) !u64 {
+    var refs = try (try g.attr(id, index)).refs();
+    const target = try refs.next() orelse return error.InvalidReference;
+    if (try refs.next() != null) return error.InvalidReference;
+    return target;
+}
+
+// A command can be aborted or undone, and any of the records can be
+// edited independently. Never let a cached ID override live STEP values.
+fn matchesStyle(g: *const Graph, id: u64, rgba: Color) !bool {
+    const surface = if (g.base.schema == .ifc2x3) blk: {
+        if (!g.is(id, "IFCPRESENTATIONSTYLEASSIGNMENT")) return false;
+        break :blk try singleStyleRef(g, id, 0);
+    } else id;
+    if (!g.is(surface, "IFCSURFACESTYLE") or (try g.attr(surface, 0)).kind != .omitted or
+        !g.eq(surface, 1, .enum_, "BOTH")) return false;
+    const rendering = try singleStyleRef(g, surface, 2);
+    if (!g.is(rendering, "IFCSURFACESTYLERENDERING") or
+        try ctx.number(try g.attr(rendering, 1)) != 1 - rgba[3] or
+        !g.eq(rendering, 8, .enum_, "NOTDEFINED")) return false;
+    for (2..8) |i| if ((try g.attr(rendering, i)).kind != .omitted) return false;
+    const rgb = try g.link(rendering, 0);
+    if (!g.is(rgb, "IFCCOLOURRGB") or (try g.attr(rgb, 0)).kind != .omitted) return false;
+    for (0..3) |i| if (try ctx.number(try g.attr(rgb, i + 1)) != rgba[i]) return false;
+    return true;
+}
+
 pub fn namedStyle(g: *const Graph, rgba: Color, name: V, both: bool) !V {
-    return renderStyle(g, rgba, name, both, false);
-}
-fn renderStyle(g: *const Graph, rgba: Color, name: V, both: bool, explicit_diffuse: bool) !V {
     try c.finite(&rgba);
     for (rgba) |v| if (v < 0 or v > 1) return error.InvalidColour;
     const rgb = ref(try g.create("IFCCOLOURRGB", &.{ .omitted, real(rgba[0]), real(rgba[1]), real(rgba[2]) }));
-    const rendering = try g.create("IFCSURFACESTYLERENDERING", &.{ rgb, real(1 - rgba[3]), if (explicit_diffuse) rgb else .omitted, .omitted, .omitted, .omitted, .omitted, .omitted, .{ .enumeration = "NOTDEFINED" } });
+    const rendering = try g.create("IFCSURFACESTYLERENDERING", &.{ rgb, real(1 - rgba[3]), .omitted, .omitted, .omitted, .omitted, .omitted, .omitted, .{ .enumeration = "NOTDEFINED" } });
     const surface = ref(try g.create("IFCSURFACESTYLE", &.{ name, .{ .enumeration = if (both) "BOTH" else "POSITIVE" }, list(&.{ref(rendering)}) }));
     return if (g.base.schema == .ifc2x3) ref(try g.create("IFCPRESENTATIONSTYLEASSIGNMENT", &.{list(&.{surface})})) else surface;
 }

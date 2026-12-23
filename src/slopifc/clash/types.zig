@@ -70,6 +70,12 @@ pub const Transform = struct {
         return out;
     }
 };
+pub const default_work_budget: u64 = 50_000_000;
+
+pub fn workBudget(requested: u64) u64 {
+    return if (requested == 0) default_work_budget else requested;
+}
+
 pub const Request = extern struct {
     version: u32 = 2,
     size: u32 = @sizeOf(Request),
@@ -80,7 +86,7 @@ pub const Request = extern struct {
     members_len: u32 = 0,
     hard_tolerance_m: f64 = 0.001,
     clearance_m: f64 = 0,
-    work_budget: u64 = 50_000_000,
+    work_budget: u64 = default_work_budget,
     memory_limit_bytes: u64 = 128 << 20,
     cancel_at_work: u64 = 0,
     max_findings: u32 = 10_000,
@@ -98,7 +104,7 @@ pub const Control = struct {
         if (c.work % 1024 == 0 and c.poll != null and c.poll.?()) return error.Cancelled;
         c.work += 1;
         if (c.req.cancel_at_work != 0 and c.work >= c.req.cancel_at_work) return error.Cancelled;
-        if (c.work > (if (c.req.work_budget == 0) @as(u64, 50_000_000) else c.req.work_budget)) return error.WorkBudget;
+        if (c.work > workBudget(c.req.work_budget)) return error.WorkBudget;
     }
 };
 pub const Mesh = struct {

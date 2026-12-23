@@ -27,32 +27,39 @@ pub const BulkEdge = struct {
         return std.math.order(target, edge.target);
     }
 };
-const BulkGuid = struct {
-    id: [22]u8,
-    row: u32,
+/// Immutable constructed rows stay separate from overrides tracked by sync().
+/// Add each batch once. A GUID can be reused after its original row is
+/// overridden, so keep links between originals with the same key.
+const BulkIndex = struct {
+    next: usize = 0,
+    types: Map(u16, void) = .empty,
+    guids: Map([22]u8, u32) = .empty,
+    previous: Map(u32, u32) = .empty,
 
-    fn lessThan(_: void, a: BulkGuid, b: BulkGuid) bool {
-        return switch (order(a.id, b)) {
-            .lt => true,
-            .gt => false,
-            .eq => a.row < b.row,
-        };
+    fn clear(self: *BulkIndex, a: std.mem.Allocator) void {
+        self.types.deinit(a);
+        self.guids.deinit(a);
+        self.previous.deinit(a);
+        self.* = .{};
     }
 
-    fn order(id: [22]u8, guid: BulkGuid) std.math.Order {
-        return std.mem.order(u8, &id, &guid.id);
+    fn bytes(self: *const BulkIndex) usize {
+        const size = @import("map.zig").bytes;
+        return size(u16, void, &self.types) + size([22]u8, u32, &self.guids) + size(u32, u32, &self.previous);
+    }
+
+    fn matches(self: *const BulkIndex, permitted: []const bool) bool {
+        var types = self.types.keyIterator();
+        while (types.next()) |id| if (id.* < permitted.len and permitted[id.*]) return true;
+        return false;
     }
 };
+
 const BulkDelta = struct {
     edges: ?[]BulkEdge = null,
-    guids: ?[]BulkGuid = null,
-    /// One bit per GUID hash, so a query skips most small batches without
-    /// reading their GUIDs.
-    guid_bits: u64 = 0,
 
     fn deinit(self: *BulkDelta, a: std.mem.Allocator) void {
         if (self.edges) |edges| a.free(edges);
-        if (self.guids) |guids| a.free(guids);
         self.* = .{};
     }
 };
@@ -77,6 +84,23 @@ pub fn bound(o: *const edit.EditOverlay) u32 {
 pub fn isA(base: edit.Base, t: u16, root: []const u8) bool {
     return t != edit.unknown_type and if (base.schema.entityIndex(root)) |r| base.schema.isA(t, r) else false;
 }
+/// Immutable subtype-inclusive masks shared by holder queries across a batch.
+pub fn holderTypes(base: edit.Base, comptime roots: []const []const u8) []const bool {
+    return switch (base.schema) {
+        inline else => |schema| &comptime holderMask(schema, roots),
+    };
+}
+
+fn holderMask(comptime schema: @import("../schema/metadata.zig").Schema, comptime roots: []const []const u8) [schema.entityCount()]bool {
+    @setEvalBranchQuota(500_000);
+    var flags: [schema.entityCount()]bool = @splat(false);
+    for (roots) |name| {
+        const root = schema.entityIndex(name).?;
+        for (&flags, 0..) |*flag, t| flag.* = flag.* or schema.isA(@intCast(t), root);
+    }
+    return flags;
+}
+
 pub fn globalId(base: edit.Base, entry: edit.Entry, text: []const u8) ?[22]u8 {
     if (!isA(base, entry.type_id, "IFCROOT")) return null;
     return guidFromText(text);
@@ -150,6 +174,7 @@ pub const Index = struct {
     /// How many `guid_rows` entries hold each GlobalId, so a duplicate check is one lookup
     /// instead of a walk of every staged GlobalId.
     guid_counts: Map([22]u8, u32) = .empty,
+    bulk_index: BulkIndex = .{},
     bulk_deltas: std.ArrayList(BulkDelta) = .empty,
     free_head: u32 = none,
     free_count: u32 = 0,
@@ -430,10 +455,12 @@ pub const Index = struct {
         self.guid_rows.deinit(self.allocator);
         self.guid_counts.deinit(self.allocator);
         for (self.bulk_deltas.items) |*delta| delta.deinit(self.allocator);
+        self.bulk_index.clear(self.allocator);
         self.bulk_deltas.deinit(self.allocator);
     }
 
     pub fn discardBulk(self: *Index, i: usize) void {
+        if (i < self.bulk_index.next) self.bulk_index.clear(self.allocator);
         if (i < self.bulk_deltas.items.len) self.bulk_deltas.items[i].deinit(self.allocator);
     }
 
@@ -451,66 +478,45 @@ pub const Index = struct {
         return delta.edges.?;
     }
 
-    fn bulkGuids(self: *Index, o: *edit.EditOverlay, base: edit.Base, batch: edit.bulk.Batch, i: usize) ![]const BulkGuid {
-        const delta = try self.bulkDelta(i);
-        if (delta.guids) |guids| return guids;
-        const root_id = base.schema.entityIndex("IFCROOT") orelse {
-            delta.guids = &.{};
-            return &.{};
-        };
-        var guids: std.ArrayList(BulkGuid) = .empty;
-        errdefer guids.deinit(self.allocator);
-        var last_non_root: u16 = edit.unknown_type;
-        for (batch.types.items, 0..) |run, j| {
-            if (run.type_id == edit.unknown_type or run.type_id == last_non_root) continue;
-            if (!base.schema.isA(run.type_id, root_id)) {
-                last_non_root = run.type_id;
-                continue;
-            }
-            const end = if (j + 1 < batch.types.items.len) batch.types.items[j + 1].first else batch.ids.count;
-            for (run.first..end) |offset| {
-                const record = batch.record(@intCast(offset));
-                self.info.scanned_bodies += 1;
-                const id = guidFromText(o.arena.body(record.handle, record.len)) orelse continue;
-                try guids.append(self.allocator, .{ .id = id, .row = batch.first_row + @as(u32, @intCast(offset)) });
+    fn syncBulk(self: *Index, o: *edit.EditOverlay, base: edit.Base) !void {
+        const index = &self.bulk_index;
+        if (index.next == o.bulk_batches.items.len) return;
+        const a = self.allocator;
+        // A partially indexed batch cannot be replayed over its own links.
+        errdefer index.clear(a);
+        const root = base.schema.entityIndex("IFCROOT") orelse edit.unknown_type;
+        while (index.next < o.bulk_batches.items.len) : (index.next += 1) {
+            const batch = o.bulk_batches.items[index.next];
+            if (!batch.live) continue;
+            for (batch.types.items, 0..) |run, j| {
+                try index.types.put(a, run.type_id, {});
+                if (!batch.cross_range_refs or run.type_id == edit.unknown_type or root == edit.unknown_type or !base.schema.isA(run.type_id, root)) continue;
+                const end = if (j + 1 < batch.types.items.len) batch.types.items[j + 1].first else batch.ids.count;
+                for (run.first..end) |offset| {
+                    const record = batch.record(@intCast(offset));
+                    self.info.scanned_bodies += 1;
+                    const id = guidFromText(o.arena.body(record.handle, record.len)) orelse continue;
+                    const row = batch.first_row + @as(u32, @intCast(offset));
+                    const head = try index.guids.getOrPut(a, id);
+                    if (head.found_existing) try index.previous.put(a, row, head.value_ptr.*);
+                    head.value_ptr.* = row;
+                }
             }
         }
-        wasm_sort.sortUnstable(BulkGuid, guids.items, {}, BulkGuid.lessThan);
-        for (guids.items) |guid| delta.guid_bits |= guidBit(guid.id);
-        delta.guids = try guids.toOwnedSlice(self.allocator);
-        return delta.guids.?;
     }
 
-    /// True when at least one live cross-range bulk batch contains any IFCROOT
-    /// GlobalIds. Lets bulk product creation skip per-GUID bulk probes after
-    /// geometry-only batches (e.g. swept solids or triangle meshes).
     pub fn hasAnyBulkGuids(self: *Index, o: *edit.EditOverlay, base: edit.Base) !bool {
-        for (o.bulk_batches.items, 0..) |batch, i| {
-            if (!batch.live or !batch.cross_range_refs) continue;
-            const guids = try self.bulkGuids(o, base, batch, i);
-            if (guids.len != 0) return true;
-        }
-        return false;
+        try self.syncBulk(o, base);
+        return self.bulk_index.guids.count() != 0;
     }
 
-    /// Compact immutable batch data is materialized on the first corresponding
-    /// query. Ordinary overrides are tracked separately by sync().
     pub fn hasBulkGuid(self: *Index, o: *edit.EditOverlay, base: edit.Base, id: [22]u8) !bool {
-        const bit = guidBit(id);
-        for (o.bulk_batches.items, 0..) |batch, i| {
-            if (!batch.live or !batch.cross_range_refs) continue;
-            const guids = try self.bulkGuids(o, base, batch, i);
-            if (self.bulk_deltas.items[i].guid_bits & bit == 0) continue;
-            const start = std.sort.lowerBound(BulkGuid, guids, id, BulkGuid.order);
-            for (guids[start..]) |guid| {
-                if (BulkGuid.order(id, guid) != .eq) break;
-                if (o.isBulkOriginal(guid.row, o.stagedState(base, guid.row))) return true;
-            }
+        try self.syncBulk(o, base);
+        var current = self.bulk_index.guids.get(id);
+        while (current) |row| : (current = self.bulk_index.previous.get(row)) {
+            if (o.isBulkOriginal(row, o.stagedState(base, row))) return true;
         }
         return false;
-    }
-    fn guidBit(id: [22]u8) u64 {
-        return @as(u64, 1) << @intCast(guidHash(id) & 63);
     }
     fn guidHash(id: [22]u8) u64 {
         var h: u64 = 14695981039346656037;
@@ -619,10 +625,9 @@ pub const Index = struct {
             @import("map.zig").bytes(u32, u32, &self.rows) +
             @import("map.zig").bytes(u32, [22]u8, &self.guid_rows) +
             @import("map.zig").bytes([22]u8, u32, &self.guid_counts) + dirty_bytes;
-        result.delta_bytes += self.bulk_deltas.capacity * @sizeOf(BulkDelta);
+        result.delta_bytes += self.bulk_index.bytes() + self.bulk_deltas.capacity * @sizeOf(BulkDelta);
         for (self.bulk_deltas.items) |delta| {
             if (delta.edges) |edges| result.delta_bytes += edges.len * @sizeOf(BulkEdge);
-            if (delta.guids) |guids| result.delta_bytes += guids.len * @sizeOf(BulkGuid);
         }
         return result;
     }
@@ -640,6 +645,11 @@ pub const Index = struct {
     /// After sync, append exact live holder slots. Repeated tokens can emit a
     /// slot more than once. Callers choose how to deduplicate and order them.
     pub fn appendHolderRows(self: *Index, o: *edit.EditOverlay, base: edit.Base, target: u64, a: std.mem.Allocator, rows: *std.ArrayList(u32)) !void {
+        try self.appendIndexedRows(o, base, target, a, rows);
+        try appendBulkEdgeRows(o, base, target, a, rows, self);
+    }
+
+    fn appendIndexedRows(self: *Index, o: *edit.EditOverlay, base: edit.Base, target: u64, a: std.mem.Allocator, rows: *std.ArrayList(u32)) !void {
         if (self.slot(base, target)) |s| {
             for (self.holders[self.offsets[s]..self.offsets[s + 1]]) |row| {
                 const state = o.stagedState(base, row);
@@ -661,9 +671,6 @@ pub const Index = struct {
             try rows.append(a, e.holder);
             cursor = e.next;
         }
-        // Constructed batches that reference other ranges keep those edges
-        // in per-batch data rather than the sparse delta.
-        try appendBulkEdgeRows(o, base, target, a, rows, self);
     }
 
     /// Whether the live holder rows of `target` are exactly `holder_row`.
@@ -702,17 +709,33 @@ pub const Index = struct {
     /// Holders of the permitted types only. They are filtered before sorting:
     /// a storey can have one containment per element, none of them wanted.
     pub fn holdersOfTypes(self: *Index, o: *edit.EditOverlay, base: edit.Base, target: u64, permitted: ?[]const bool, a: std.mem.Allocator) ![]u64 {
-        // A bulk target can have dense intra-batch topology. The scan covers
-        // it along with cross-range references and ordinary edits.
-        if (o.bulk_batches.items.len != 0) {
-            if (o.appendedRow(target)) |row| {
-                if (o.bulkAt(row) != null) return exactHolders(o, base, target, permitted, a);
-            }
-        }
+        // If the requested holder families never occur in the builders,
+        // only original base rows and live overrides can contribute.
+        const include_bulk = if (permitted) |types| include: {
+            try self.syncBulk(o, base);
+            break :include self.bulk_index.matches(types);
+        } else o.bulk_batches.items.len != 0;
         try self.sync(o, base);
         var rows: std.ArrayList(u32) = .empty;
         defer rows.deinit(a);
-        try self.appendHolderRows(o, base, target, a, &rows);
+        try self.appendIndexedRows(o, base, target, a, &rows);
+        if (include_bulk) {
+            // Cross-range edges omit local topology. Only the target's own
+            // batch can contain an unindexed original reference. Overrides
+            // and staged changes already came from appendIndexedRows.
+            for (o.bulk_batches.items) |batch| {
+                if (!batch.live or target < batch.ids.first or target - batch.ids.first >= batch.ids.count) continue;
+                for (0..batch.ids.count) |offset| {
+                    const row = batch.first_row + @as(u32, @intCast(offset));
+                    const state = o.stagedState(base, row);
+                    if (!allows(permitted, state) or !o.isBulkOriginal(row, state)) continue;
+                    self.info.scanned_bodies += 1;
+                    if (scan.contains(o.bytes(base, state.record), target)) try rows.append(a, row);
+                }
+                break;
+            }
+            try appendBulkEdgeRows(o, base, target, a, &rows, self);
+        }
         if (permitted) |types| {
             var kept: usize = 0;
             for (rows.items) |row| if (allows(types, o.stagedState(base, row))) {
@@ -761,6 +784,7 @@ pub fn scanBulkEdges(a: std.mem.Allocator, o: *edit.EditOverlay, batch: edit.bul
 pub fn appendBulkEdgeRows(o: *edit.EditOverlay, base: edit.Base, target: u64, a: std.mem.Allocator, rows: *std.ArrayList(u32), source: anytype) !void {
     for (o.bulk_batches.items, 0..) |batch, i| {
         if (!batch.live or !batch.cross_range_refs) continue;
+        if (target >= batch.ids.first and target - batch.ids.first < batch.ids.count) continue;
         const edges = try source.bulkEdges(o, batch, i);
         const start = std.sort.lowerBound(BulkEdge, edges, target, BulkEdge.order);
         for (edges[start..]) |edge| {

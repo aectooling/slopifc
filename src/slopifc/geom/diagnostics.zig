@@ -380,21 +380,34 @@ pub const Coverage = struct {
     emitted: u64 = 0,
     /// Products with a body and nothing in the result.
     left_out: u64 = 0,
+    /// Products with at least one opening fallback, including partial cuts.
+    opening_fallbacks: u64 = 0,
 
     pub fn of(counts: *const Counts) Coverage {
         // An empty product has no representation, or was cut away entirely.
         const with_body = counts.attempted_products - counts.products[@backingInt(Outcome.empty)];
-        return .{ .with_body = with_body, .emitted = counts.exported_products, .left_out = with_body - counts.exported_products };
+        return .{
+            .with_body = with_body,
+            .emitted = counts.exported_products,
+            .left_out = with_body - counts.exported_products,
+            .opening_fallbacks = counts.reasons[@backingInt(Reason.opening_fallback)],
+        };
     }
 
     pub fn add(self: *Coverage, other: Coverage) void {
         self.with_body += other.with_body;
         self.emitted += other.emitted;
         self.left_out += other.left_out;
+        self.opening_fallbacks += other.opening_fallbacks;
     }
 
     pub fn since(self: Coverage, before: Coverage) Coverage {
-        return .{ .with_body = self.with_body - before.with_body, .emitted = self.emitted - before.emitted, .left_out = self.left_out - before.left_out };
+        return .{
+            .with_body = self.with_body - before.with_body,
+            .emitted = self.emitted - before.emitted,
+            .left_out = self.left_out - before.left_out,
+            .opening_fallbacks = self.opening_fallbacks - before.opening_fallbacks,
+        };
     }
 };
 

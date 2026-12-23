@@ -88,7 +88,7 @@ public sealed class CreateRoofComponent : BimComponent
                     var gable = run.Copy.CreateGableRoof(storey, run.Plan(slot.Curve.PointAtStart, toLocal), run.Plan(slot.Curve.PointAtEnd, toLocal),
                         run.Length(slot.Span), run.Length(slot.EaveZ), run.Length(slot.Thickness), slot.Pitch, slot.Name,
                         run.Entropy("create_gable_roof", key), cancellationToken: run.Token);
-                    guids[i] = run.GlobalId(gable.Id("wall_id"));
+                    guids[i] = run.GlobalId(gable.Id("roof_id"));
                     status[i] = "gable";
                 }
                 else

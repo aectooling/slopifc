@@ -17,6 +17,8 @@ export interface RenderOptions {
   includeBounds?: boolean
   /** Include per-vertex normals. Disable for derivative-based flat shading. */
   includeNormals?: boolean
+  /** Split vertices at creases over 30 degrees when normals are included. Defaults to false. */
+  creaseNormals?: boolean
   /** Omit to select all IDs; an empty list selects no products. */
   expressIDs?: readonly (bigint | number)[]
   /** Union these types, then intersect with expressIDs and scopes. */

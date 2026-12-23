@@ -1,0 +1,208 @@
+import { readFileSync } from 'node:fs'
+import { expect, it } from 'vitest'
+import { createSlopIfc, IfcProductKind, IfcProfileKind, IfcSweepKind, type IfcEditTransaction } from '../src/index.js'
+import { encodeEditAttributes, encodeEditValue } from '../src/abi/edit-values.js'
+
+it('preserves byte lengths and little-endian fields across UTF-8 and numeric buffer growth', () => {
+  const text = '日'.repeat(40) + '🌍'
+  const bytes = encodeEditAttributes([
+    { kind: 'string', value: text },
+    { kind: 'integer', value: -2n },
+    { kind: 'binary', bitLength: 3n, bytes: Uint8Array.of(0xa0) },
+  ])
+  expect(bytes).toEqual(Uint8Array.of(
+    3, 0, 0, 0, 7, 124, 0, 0, 0, ...new TextEncoder().encode(text),
+    2, 254, 255, 255, 255, 255, 255, 255, 255,
+    8, 3, 0, 0, 0, 0, 0, 0, 0, 160,
+  ))
+  const list = encodeEditValue({ kind: 'list', values: Array(10000).fill({ kind: 'real64', value: 1 }) })
+  expect(list.length).toBe(90005)
+  expect(list.slice(-9)).toEqual(Uint8Array.of(4, 0, 0, 0, 0, 0, 0, 240, 63))
+})
+
+it('creates a typed entity atomically and leaves the editor usable after a refused tuple', async () => {
+  const wasmBinary = readFileSync(new URL('../dist/slopifc.wasm', import.meta.url))
+  const runtime = await createSlopIfc({ wasmBinary })
+  const model = await runtime.open(readFileSync(new URL('../../../src/slopifc/testing/bootstrap-ifc4.ifc.txt', import.meta.url)))
+  try {
+    expect(() => model.edit.createTyped('IfcMaterial', [])).toThrow()
+    expect(() => model.edit.createTyped('IfcMissing', [])).toThrow()
+    expect(model.edit.getRevision()).toBe(0n)
+    const id = model.edit.createTyped('IfcMaterial', [
+      { kind: 'string', value: 'Oak' }, { kind: 'omitted' }, { kind: 'omitted' },
+    ], { expectedRevision: 0 })
+    expect(model.edit.getRevision()).toBe(1n)
+    expect(model.getEntities().get(id)?.getString('Name')).toBe('Oak')
+    expect(() => model.edit.createTyped('IfcMaterial', [], { expectedRevision: 0 })).toThrow(/revision/i)
+    model.edit.undo()
+    expect(model.getEntities().get(id)).toBeFalsy()
+  } finally {
+    model.close()
+  }
+})
+
+it('stages forward references and indexed changes in one undoable revision', async () => {
+  const wasmBinary = readFileSync(new URL('../dist/slopifc.wasm', import.meta.url))
+  const runtime = await createSlopIfc({ wasmBinary })
+  const model = await runtime.open(readFileSync(new URL('../../../src/slopifc/testing/bootstrap-ifc4.ifc.txt', import.meta.url)))
+  try {
+    const name = () => model.getEntities().get(17)?.getString('Name')
+    let escaped!: IfcEditTransaction
+    const axis = model.edit.transaction(tx => {
+      escaped = tx
+      const point = tx.reserveIds(1)
+      const id = tx.createTyped('IfcAxis2Placement3D', { Location: { kind: 'ref', expressID: point } })
+      tx.createTypedAt(point, 'IfcCartesianPoint', {
+        Coordinates: { kind: 'list', values: [1, 2, 3].map(value => ({ kind: 'real64', value })) },
+      })
+      tx.stageAttributes([{ expressID: 17, attribute: 2, value: { kind: 'string', value: 'Updated' } }])
+      return id
+    }, { expectedRevision: 0 })
+    expect(model.edit.getRevision()).toBe(1n)
+    expect(model.getEntities().get(axis)?.getRef('Location')?.getTypeName().toUpperCase()).toBe('IFCCARTESIANPOINT')
+    expect(name()).toBe('Updated')
+    expect(() => escaped.reserveIds(1)).toThrow(/closed/)
+    model.edit.undo()
+    expect(model.getEntities().get(axis)).toBeFalsy()
+    expect(name()).toBe('Ground')
+  } finally {
+    model.close()
+  }
+})
+
+it('fills derived slots in named creation without replacing explicit input', async () => {
+  const runtime = await createSlopIfc({ wasmBinary: readFileSync(new URL('../dist/slopifc.wasm', import.meta.url)) })
+  for (const schema of ['IFC2X3', 'IFC4', 'IFC4X3_ADD2'] as const) {
+    const model = await runtime.createModel({ schema })
+    try {
+      const metre = {
+        UnitType: { kind: 'enumeration', value: 'LENGTHUNIT' },
+        Name: { kind: 'enumeration', value: 'METRE' },
+      } as const
+      const id = model.edit.createTyped('IfcSIUnit', metre)
+      expect(new TextDecoder().decode(model.edit.save())).toContain(`#${id}=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);`)
+      expect(() => model.edit.createTyped('IfcSIUnit', { ...metre, Dimensions: { kind: 'omitted' } })).toThrow(/Dimensions.*derived/)
+    } finally {
+      model.close()
+    }
+  }
+})
+
+it('aborts the entire transaction on failed staging, exceptions and asynchronous callbacks', async () => {
+  const runtime = await createSlopIfc({ wasmBinary: readFileSync(new URL('../dist/slopifc.wasm', import.meta.url)) })
+  const model = await runtime.createModel()
+  const oak = { Name: { kind: 'string', value: 'Oak' } } as const
+  try {
+    expect(() => model.edit.transaction(tx => {
+      tx.createTyped('IfcMaterial', oak)
+      throw new Error('cancelled')
+    })).toThrow('cancelled')
+    expect(() => model.edit.transaction(tx => {
+      tx.createTyped('IfcMaterial', oak)
+      expect(() => tx.createTyped('IfcMaterial', { BadName: oak.Name })).toThrow('BadName')
+    })).toThrow(/staging failed/)
+    expect(() => model.edit.transaction(async tx => {
+      tx.createTyped('IfcMaterial', oak)
+      await Promise.resolve()
+      tx.reserveIds(1)
+    })).toThrow(/synchronous/)
+    expect(() => model.edit.transaction(() => model.edit.createTyped('IfcMaterial', oak))).toThrow(/in progress/)
+    expect(model.edit.getRevision()).toBe(0n)
+    expect(model.getEntityCount()).toBe(0)
+    expect(model.edit.createTyped('IfcMaterial', oak)).toBeGreaterThan(0n)
+  } finally {
+    model.close()
+  }
+})
+
+it('shares staged geometry between bulk builders and typed writes with atomic rollback', async () => {
+  const runtime = await createSlopIfc({ wasmBinary: readFileSync(new URL('../dist/slopifc.wasm', import.meta.url)) })
+  const model = await runtime.createModel()
+  try {
+    const { bodyContext, spatial } = model.edit.bootstrap({ projectName: 'P', spatial: { site: 'S', building: 'B', storey: 'G' } })
+    const storeyGuid = '0123456789ABCDEFGHIJKL'
+    const wallGuid = '3ZP0icylv9m7gHuBcnOLpr'
+    const storeys = [{ name: 'Second', elevation: 3000 }]
+    const { storeyIDs, placementIDs } = model.edit.addStoreysWithPlacements(spatial!.building, storeys, { globalIds: [storeyGuid] })
+    const storey = model.getEntities().get(storeyIDs[0]!)!
+    expect(storey.getString('GlobalId')).toBe(storeyGuid)
+    expect(storey.getRef('ObjectPlacement')?.getExpressID()).toBe(placementIDs[0])
+    const base = model.edit.getRevision()
+    expect(() => model.edit.addStoreys(spatial!.building, storeys, { globalIds: ['bad'] })).toThrow(/GlobalId/)
+    const placements = { positions: Float64Array.of(0, 0, 0) }
+    const build = (tx: IfcEditTransaction) => {
+      const { solidIDs } = tx.addSweptSolids({
+        profileKinds: Uint8Array.of(IfcProfileKind.rectangle),
+        profileParameters: Float64Array.of(4, 0.2, 0, 0), placements,
+        kinds: Uint8Array.of(IfcSweepKind.extrusion), directions: Float64Array.of(0, 0, 1),
+        depthsOrAngles: Float64Array.of(3),
+      })
+      const { productIDs, placementIDs } = tx.addProducts({
+        kinds: Uint8Array.of(IfcProductKind.wall), placements, bodyContext,
+        containers: BigUint64Array.of(storeyIDs[0]!), items: solidIDs, globalIds: [wallGuid],
+        itemOffsets: BigUint64Array.of(0n, 1n),
+      })
+      tx.stageAttributes([{ expressID: productIDs[0]!, attribute: 2, value: { kind: 'string', value: 'North' } }])
+      return { id: productIDs[0]!, placement: placementIDs[0]! }
+    }
+    expect(() => model.edit.transaction(tx => { build(tx); throw new Error('cancel') })).toThrow('cancel')
+    expect(model.edit.getRevision()).toBe(base)
+    const { id, placement } = model.edit.transaction(build)
+    expect(model.edit.getRevision()).toBe(base + 1n)
+    const wall = model.getEntities().get(id)!
+    expect(wall.getString('Name')).toBe('North')
+    expect(wall.getString('GlobalId')).toBe(wallGuid)
+    expect(wall.getRef('ObjectPlacement')?.getExpressID()).toBe(placement)
+    model.edit.undo()
+    expect(model.getEntities().get(id)).toBeFalsy()
+  } finally {
+    model.close()
+  }
+})
+
+it('authors named product classes and row attributes while reusing an existing representation map', async () => {
+  const runtime = await createSlopIfc({ wasmBinary: readFileSync(new URL('../dist/slopifc.wasm', import.meta.url)) })
+  const model = await runtime.createModel()
+  try {
+    const { bodyContext, spatial } = model.edit.bootstrap({ projectName: 'P', spatial: { site: 'S', building: 'B', storey: 'G' } })
+    const placements = { positions: Float64Array.of(0, 0, 0) }
+    const { solidIDs } = model.edit.addSweptSolids({
+      profileKinds: Uint8Array.of(IfcProfileKind.rectangle),
+      profileParameters: Float64Array.of(1, 0.2, 0, 0), placements,
+      kinds: Uint8Array.of(IfcSweepKind.extrusion), directions: Float64Array.of(0, 0, 1),
+      depthsOrAngles: Float64Array.of(2),
+    })
+    const first = model.edit.addMappedItems({ bodyContext, items: solidIDs, transforms: placements })
+    const second = model.edit.addMappedItems({ bodyContext, representationMap: first.representationMap, transforms: placements })
+    expect(second.representationMap).toBe(first.representationMap)
+    const columns = {
+      typeNames: ['IfcDoor'], tags: ['D01'], objectTypes: ['Shop door'], predefinedTypes: ['DOOR'],
+      overallHeights: Float64Array.of(2), overallWidths: [1], placements, bodyContext,
+      containers: BigUint64Array.of(spatial!.storey), items: second.mappedItemIDs,
+      itemOffsets: BigUint64Array.of(0n, 1n),
+    }
+    const { productIDs } = model.edit.addProducts(columns)
+    const door = model.getEntities().get(productIDs[0]!)!
+    expect(door.getTypeName().toUpperCase()).toBe('IFCDOOR')
+    expect(door.getString('Tag')).toBe('D01')
+    expect(door.getString('ObjectType')).toBe('Shop door')
+    expect(door.getNumber('OverallWidth')).toBe(1)
+    expect(door.getNumber('OverallHeight')).toBe(2)
+    const openings = model.edit.addProducts({
+      typeNames: ['IfcOpeningElement', 'IfcOpeningElement'], bodyContext,
+      containers: BigUint64Array.of(productIDs[0]!, productIDs[0]!),
+      placements: { positions: Float64Array.of(0, 0, 0, 1, 0, 0) },
+      items: BigUint64Array.of(first.mappedItemIDs[0]!, second.mappedItemIDs[0]!),
+      itemOffsets: BigUint64Array.of(0n, 1n, 2n),
+    })
+    const voids = [...model.getEntities().byType('IfcRelVoidsElement')]
+    expect(voids.map(rel => rel.getRef('RelatedOpeningElement')?.getExpressID())).toEqual([...openings.productIDs])
+    const revision = model.edit.getRevision()
+    expect(() => model.edit.addProducts({ ...columns, tags: [] })).toThrow()
+    expect(() => model.edit.addProducts({ ...columns, typeNames: ['IfcMaterial'] })).toThrow()
+    expect(() => model.edit.addProducts({ ...columns, extraRepresentations: [[first.representationMap]] })).toThrow()
+    expect(model.edit.getRevision()).toBe(revision)
+  } finally {
+    model.close()
+  }
+})
