@@ -68,9 +68,10 @@ public sealed class IdsCheckComponent : AsyncComponent<IdsOutcome>
             var xml = text;
             if (path is not null)
             {
-                seen = FileStamp.Of(path);
-                if (seen is null) throw new FileNotFoundException($"IDS file not found: {path}", path);
-                xml = File.ReadAllText(path);
+                var file = Path.GetFullPath(path);
+                seen = FileStamp.Of(file);
+                if (seen is null) throw new FileNotFoundException($"IDS file not found: {file}", file);
+                xml = File.ReadAllText(file);
             }
             token.ThrowIfCancellationRequested();
             report("Compiling IDS");
@@ -81,14 +82,14 @@ public sealed class IdsCheckComponent : AsyncComponent<IdsOutcome>
         if (path is not null) Look(() => FileStamp.Of(path) != seen);
     }
 
-    private string Resolve(string path)
+    internal string Resolve(string path)
     {
         if (Path.IsPathRooted(path)) return path;
         // Never resolve against the process working directory, which the user cannot see.
         var folder = OnPingDocument()?.FilePath is { Length: > 0 } saved ? Path.GetDirectoryName(saved) : null;
         if (string.IsNullOrEmpty(folder))
             throw new ArgumentException($"The IDS path '{path}' is relative: save the definition first (it resolves beside it), or give a full path.");
-        return ModelSession.Lexical(Path.Combine(folder, path)) ?? path;
+        return Path.Combine(folder, path);
     }
 
     internal static IdsOutcome Check(ModelSession session, IfcIdsProgram program, uint max, CancellationToken token)

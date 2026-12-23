@@ -53,7 +53,7 @@ internal sealed class DestinationFacts(IfcDestinationKey key) : IDestinationFact
 internal sealed record OpenedSource(IDestinationFacts? Key, byte[]? FileId, IReadOnlyList<string> Paths, string? Digest, bool Virtual = false)
 {
     internal static OpenedSource Of(ModelSession session) => new(session.SourceKey is { } key ? WriteGuard.Facts(key) : null,
-        session.SourceFileIdentity, session.SourcePaths, session.HeldSourceDigest, session.IsVirtual);
+        session.SourceFileIdentity, session.SourcePaths, session.SourceDigest, session.IsVirtual);
 }
 
 /// <summary>The press's decision for one destination (section 4, Destinations that are source files).</summary>

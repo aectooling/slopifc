@@ -35,7 +35,9 @@ public sealed class ModelReader
         reader is IfcModel eager ? eager.DescribeIdentity(entity.ExpressId) :
         (entity.TypeId, entity.AttributeCount, null, entity.GlobalId);
 
-    internal IfcPropertyTable ReadProperties(CancellationToken token) => reader.ReadProperties(cancellationToken: token);
+    /// <summary>The property table of every product, or of the products among <paramref name="ids"/>.</summary>
+    internal IfcPropertyTable ReadProperties(ulong[]? ids, CancellationToken token) => ids is null ? reader.ReadProperties(cancellationToken: token)
+        : reader.ReadProperties(ids.Distinct().Where(id => reader.Find(id)?.IsA("IfcProduct") == true).ToArray(), cancellationToken: token);
 
     /// <summary>Every pair that the relationships of <paramref name="type"/> connect, read in one call.</summary>
     internal IEnumerable<(ulong Relationship, ulong Subject, ulong Target)> Relations(string type, string subjects, string target, CancellationToken token)

@@ -27,6 +27,9 @@ internal static partial class HostChecks
             CheckSharedSession(core, folder);
             CheckFailures(core, folder);
             CheckIdsFile(core, folder);
+            CheckRelativePaths();
+            CheckReloads(core, folder);
+            CheckLateLook(core);
             CheckPreviewReuse(core, folder);
             CheckPreviewJoins(core, folder);
             CheckChainedSourceGuard(core, folder);
@@ -230,6 +233,117 @@ internal static partial class HostChecks
             Resolve("ids: the file changes", () => check.Params.Output[1].VolatileDataCount == 1);
             Check(NoErrors(document), "ids: an edited file is checked again: " + Errors(document));
         });
+    }
+
+    /// Write IFC and IFC IDS Check resolve a relative path beside a definition on a network share.
+    private static void CheckRelativePaths() => WithDocument(document =>
+    {
+        const string share = @"\\server\share\";
+        var ids = (IdsCheckComponent)Add(document, new IdsCheckComponent());
+        foreach (var folder in new[] { share, share + @"project\" })
+        {
+            document.FilePath = folder + "definition.ghx";
+            Check(Path.GetFullPath(WriteIfcComponent.Resolve("out.ifc", document).Path!) == folder + "out.ifc", $"paths: Write IFC beside {document.FilePath}");
+            Check(Path.GetFullPath(ids.Resolve(@"..\check.ids")) == share + "check.ids", $"paths: IDS Check beside {document.FilePath}");
+        }
+        document.FilePath = null;
+    });
+
+    /// Cancel holds when Reload was pressed before it, and a file that another program is writing is not
+    /// opened again and again.
+    private static void CheckReloads(RhinoCore core, string folder)
+    {
+        void Pump(GH_Document document, int milliseconds)
+        {
+            var timer = System.Diagnostics.Stopwatch.StartNew();
+            WaitFor(core, () => timer.ElapsedMilliseconds > milliseconds, document, "reloads: pump");
+        }
+        var source = CopyDemo(folder, "reloads.ifc");
+        using (ModelSession.Open(source, default)) { }
+        // The entry that an open of this file holds: taking it keeps the next open from finishing.
+        var opening = ((System.Collections.IDictionary)typeof(ModelSession).GetField("OpenFiles", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!)[source]!;
+        foreach (var atLoad in new[] { true, false })
+            WithDocument(document =>
+            {
+                var open = (OpenIfcComponent)Add(document, new OpenIfcComponent());
+                SetText(open, 0, source);
+                SetBoolean(open, 1, atLoad);
+                lock (opening)
+                {
+                    document.NewSolution(false);
+                    if (!atLoad)
+                    {
+                        SetBoolean(open, 1, true);
+                        document.NewSolution(false);
+                    }
+                    Check(open.IsWorking, "reloads: the file is being opened");
+                    open.CancelCurrentWork();
+                }
+                Pump(document, 300);
+                Check(open.Message == "Cancelled" && open.Params.Output[0].VolatileDataCount == 0 && !open.IsWorking,
+                    $"reloads: Cancel holds with Reload {(atLoad ? "true at load" : "pressed while opening")}: {open.Message}");
+            });
+
+        var growing = Path.Combine(folder, "growing.ifc");
+        WithDocument(document =>
+        {
+            var open = Add(document, new OpenIfcComponent());
+            SetText(open, 0, growing);
+            using (var writer = new FileStream(growing, FileMode.Create, FileAccess.Write, FileShare.Read))
+            {
+                var solutions = 0;
+                document.SolutionEnd += (_, _) => { solutions++; writer.WriteByte(32); writer.Flush(true); };
+                document.NewSolution(false);
+                WaitFor(core, () => !NoErrors(document), document, "reloads: a file that is being written");
+                Pump(document, 300);
+                Check(solutions <= 3 && !NoErrors(document), $"reloads: a file that is being written is opened once ({solutions} solutions)");
+            }
+            File.Copy(source, growing, true);
+            open.ExpireSolution(false);
+            document.NewSolution(false);
+            WaitFor(core, () => NoErrors(document) && open.Params.Output[0].VolatileDataCount == 1 && Idle(document), document, "reloads: the finished file");
+        });
+    }
+
+    /// A look at a file that answers after a new request started changes nothing.
+    private static void CheckLateLook(RhinoCore core) => WithDocument(document =>
+    {
+        using var answer = new ManualResetEventSlim();
+        var component = new SlowLook(answer);
+        Add(document, component);
+        void Solve(string file)
+        {
+            component.File = file;
+            component.ExpireSolution(false);
+            document.NewSolution(false);
+        }
+        Solve("first");
+        WaitFor(core, () => component.Shown == "first" && Idle(document), document, "late look: first file");
+        Solve("first");
+        Check(component.IsPending, "late look: the file is being looked at");
+        Solve("second");
+        WaitFor(core, () => component.Shown == "second" && Idle(document), document, "late look: second file");
+        answer.Set();
+        var timer = System.Diagnostics.Stopwatch.StartNew();
+        WaitFor(core, () => timer.ElapsedMilliseconds > 200, document, "late look: answer");
+        Check(component.FilesRead.SequenceEqual(["first", "second"]), "late look: files read: " + string.Join(", ", component.FilesRead));
+    });
+
+    private sealed class SlowLook(ManualResetEventSlim answer) : AsyncComponent<string>("Slow look", "Slow", "Test component.", "Test")
+    {
+        private bool looked;
+        internal string File = "", Shown = "";
+        internal readonly System.Collections.Concurrent.ConcurrentQueue<string> FilesRead = [];
+        public override Guid ComponentGuid => new("5a7f0d52-6b1e-4c39-9d0c-3f2f0f6b8a11");
+        protected override void RegisterInputParams(GH_InputParamManager p) => p.AddTextParameter("Text", "Text", "Text", GH_ParamAccess.tree, "");
+        protected override void RegisterOutputParams(GH_OutputParamManager p) => p.AddTextParameter("Text", "Text", "Text", GH_ParamAccess.item);
+        protected override void Solve(IGH_DataAccess data)
+        {
+            var file = File;
+            Compute((file, FileRevision), _ => { FilesRead.Enqueue(file); return file; }, shown => Shown = shown);
+            // Only the first look finds a change, and only when told to.
+            Look(() => { if (looked) return false; looked = true; answer.Wait(); return true; });
+        }
     }
 
     /// Highlight and Values recolour the preview without checking and measuring its meshes again.

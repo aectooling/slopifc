@@ -47,7 +47,7 @@ public sealed class ModelInfoComponent : AsyncComponent<string>
         Compute(session, token =>
         {
             if (!ready) session.EnsureDetails(token);
-            return session.GetSourceDigest(token);
+            return session.SourceDigest;
         }, digest =>
         {
             ObjectDisposedException.ThrowIf(!session.IsAlive, session);

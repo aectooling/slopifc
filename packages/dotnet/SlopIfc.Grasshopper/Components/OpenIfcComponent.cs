@@ -101,6 +101,7 @@ public sealed class OpenIfcComponent : AsyncComponent<ModelSession>
             data.SetData(1, session.Info);
             Message = $"{session.EntityCount:N0} entities";
         });
+        if (IsWorking) reread = false; // The running request reads the content.
         var (model, demand) = (CurrentSession, reread);
         Look(() => Changed(model, inputPath, definitionFolder, demand), demand, () => reread = false);
     }

@@ -111,7 +111,7 @@ public sealed partial class ModelSession
         if (attributeIndices.TryGetValue(key, out var cached)) return cached;
         ulong? found = null;
         for (ulong i = 0; i < count; i++)
-            if (entity.GetAttributeName(i).Equals(name, StringComparison.OrdinalIgnoreCase)) { found = i; break; }
+            if (AttributeName(entity, i).Equals(name, StringComparison.OrdinalIgnoreCase)) { found = i; break; }
         // Include the authored count so short records cannot poison schema positions.
         if (name.Length <= 256)
         {
@@ -119,6 +119,12 @@ public sealed partial class ModelSession
             attributeIndices[key] = found;
         }
         return found;
+    }
+    /// <summary>Empty for an attribute beyond those of the schema.</summary>
+    private static string AttributeName(IfcEntityRef entity, ulong index)
+    {
+        try { return entity.GetAttributeName(index); }
+        catch (IfcException) { return ""; }
     }
     internal IfcValue? Attribute(IfcEntityRef entity, string name) => AttributeIndex(entity, name) is { } i ? entity.GetAttribute(i) : null;
     internal IEnumerable<ulong> References(IfcEntityRef entity, string name, CancellationToken token)
@@ -205,7 +211,7 @@ public sealed partial class ModelSession
             if (type == uint.MaxValue) continue;
             var count = entity.AttributeCount;
             if (!names.TryGetValue((type, count), out var attributes))
-                names[(type, count)] = attributes = Enumerable.Range(0, checked((int)count)).Select(i => entity.GetAttributeName((ulong)i)).ToArray();
+                names[(type, count)] = attributes = Enumerable.Range(0, checked((int)count)).Select(i => AttributeName(entity, (ulong)i)).ToArray();
             for (var i = 0; i < attributes.Length; i++)
                 if (attributes[i].Length != 0 && entity.GetAttribute((ulong)i).Kind is not (IfcValueKind.Omitted or IfcValueKind.Derived))
                     counts[attributes[i]] = counts.GetValueOrDefault(attributes[i]) + 1;

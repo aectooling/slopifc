@@ -9,25 +9,33 @@ public sealed partial class ModelSession
 {
     private readonly object rowsGate = new();
     private ElementRows? elementRows;
+    private bool readFew;
 
-    /// <summary>The rows of this model, read once. Do not call it inside <see cref="Read{T}"/>: it takes the
-    /// session's cache lock for a moment after the long native read.</summary>
-    private ElementRows Rows(CancellationToken token, Action<string>? report = null)
+    /// <summary>The rows of this model, read once. When the first request is for few elements, it reads only theirs
+    /// and keeps nothing: that takes less than half the time, and an edited model often gets no other request.
+    /// A read for an edit is no sign of more to come: with <paramref name="once"/> it does not count as a request.
+    /// Do not call it inside <see cref="Read{T}"/>: it takes the session's cache lock for a moment after the long
+    /// native read.</summary>
+    private ElementRows Rows(ulong[] ids, CancellationToken token, Action<string>? report = null, bool once = false)
     {
         lock (rowsGate)
         {
             if (elementRows is { } known) return known;
             report?.Invoke("Reading properties");
-            var table = ReadShared((model, cancellation) => model.ReadProperties(cancellation), token);
-            return elementRows = Read((model, cancellation) => new ElementRows(table, model, this, cancellation), token);
+            var few = ids.Length <= 1000 && (once || !readFew);
+            var table = ReadShared((model, cancellation) => model.ReadProperties(few ? ids : null, cancellation), token);
+            var rows = Read((model, cancellation) => new ElementRows(table, model, this, cancellation), token);
+            if (!few) elementRows = rows;
+            else if (!once) readFew = true;
+            return rows;
         }
     }
 
     /// <summary>Caller-owned rows and Goo of each element.</summary>
     public IReadOnlyDictionary<ulong, ElementSemantics> QuerySemantics(ulong[] ids, bool includeType = true, CancellationToken token = default,
-        Action<string>? report = null)
+        Action<string>? report = null, bool once = false)
     {
-        var rows = Rows(token, report);
+        var rows = Rows(ids, token, report, once);
         var result = new Dictionary<ulong, ElementSemantics>(ids.Length);
         foreach (var id in ids)
         {
@@ -39,7 +47,7 @@ public sealed partial class ModelSession
 
     internal IReadOnlyDictionary<string, int> PropertyCoverage(ulong[] ids, bool includeType, CancellationToken token)
     {
-        var rows = Rows(token);
+        var rows = Rows(ids, token);
         var counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         foreach (var id in ids)
         {
@@ -57,6 +65,7 @@ public sealed partial class ModelSession
         Action<string>? report = null)
     {
         var result = new ResolvedValue[keys.Length][];
+        ElementRows? rows = null;
         for (var k = 0; k < keys.Length; k++)
         {
             var key = keys[k].Trim();
@@ -65,12 +74,11 @@ public sealed partial class ModelSession
             var values = property.IsQualified || property.IsMaterial ? new ResolvedValue?[ids.Length] : ResolveAttributes(ids, key, token);
             if (values.Contains(null))
             {
-                var rows = Rows(token, report);
-                var holders = rows.Holders(property);
+                rows ??= Rows(ids, token, report);
                 for (var i = 0; i < ids.Length; i++)
                 {
                     token.ThrowIfCancellationRequested();
-                    values[i] ??= ResolveProperty(rows.Read(ids[i], includeType, property, holders), property);
+                    values[i] ??= ResolveProperty(rows.Read(ids[i], includeType, property), property);
                 }
             }
             result[k] = values!;

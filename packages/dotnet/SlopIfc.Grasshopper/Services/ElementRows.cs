@@ -18,18 +18,12 @@ internal readonly record struct PropertyKey(string Text)
 
     internal bool InSet(string set) => IsMaterial ? set == Material
         : !IsQualified || Text.Length > set.Length && Text[set.Length] == '.' && Text.StartsWith(set, StringComparison.OrdinalIgnoreCase);
-    /// <summary>Whether a property of this name in a set that <see cref="InSet"/> accepts is meant, or holds the one that is.</summary>
-    internal bool Leads(string set, string property)
-    {
-        var rest = Text.AsSpan(IsQualified ? set.Length + 1 : 0);
-        return rest.StartsWith(property, StringComparison.OrdinalIgnoreCase) && (rest.Length == property.Length || rest[property.Length] == '.');
-    }
     /// <summary>Whether <paramref name="key"/> is the one meant in a set that <see cref="InSet"/> accepts.</summary>
     internal bool Matches(string set, string key) => IsMaterial ||
         Text.AsSpan(IsQualified ? set.Length + 1 : 0).Equals(key, StringComparison.OrdinalIgnoreCase);
 }
 
-/// <summary>The property, quantity and material rows of every product of one model, made on request from one
+/// <summary>The property, quantity and material rows of the products in one property table, made on request from that
 /// property table. Occurrence rows come first, then those of each type; both list properties, quantities and
 /// materials, each in the order of their records. Immutable, and independent of the native model.</summary>
 internal sealed class ElementRows
@@ -44,7 +38,7 @@ internal sealed class ElementRows
     private readonly string[] setNames, propertyNames, units;
     private readonly bool[] partialSets;
     private readonly Dictionary<ulong, List<Link>> types, materials;
-    private readonly Dictionary<ulong, (string Key, string Name)[]> materialNames;
+    private readonly Dictionary<ulong, (string Key, string? Name)[]> materialNames;
     private readonly Dictionary<ulong, (string Status, ulong? Id)> projects;
     private readonly Dictionary<ulong, Dictionary<string, List<string>>> projectUnits;
     // References of a damaged set or complex property that the table leaves out.
@@ -125,7 +119,11 @@ internal sealed class ElementRows
 
         units = new string[table.Units.Length];
         for (var i = 0; i < units.Length; i++)
-            units[i] = session.FormatUnit(EntityInputs.Resolve(model, table.Units[i].ExpressId), token);
+        {
+            var unit = EntityInputs.Resolve(model, table.Units[i].ExpressId);
+            try { units[i] = session.FormatUnit(unit, token); }
+            catch (IfcException) { units[i] = unit.TypeName + " #" + unit.ExpressId; } // Only its own rows lack the unit.
+        }
         projects = new(products.Count);
         projectUnits = [];
         foreach (var project in model.QueryType("IfcProject", false))
@@ -203,22 +201,8 @@ internal sealed class ElementRows
         _ => [],
     };
 
-    /// <summary>For each set, whether it can hold <paramref name="key"/>. Give it to <see cref="Read"/>.</summary>
-    internal bool[] Holders(PropertyKey key)
-    {
-        var holders = new bool[setNames.Length];
-        for (var i = 0; i < holders.Length; i++)
-        {
-            if (!key.InSet(setNames[i])) continue;
-            ref readonly var set = ref table.Sets[i];
-            holders[i] = set.Kind == IfcTableSetKind.Predefined || lost.ContainsKey(set.ExpressId);
-            foreach (var member in table.Members(set)) holders[i] |= key.Leads(setNames[i], propertyNames[member]);
-        }
-        return holders;
-    }
-
-    /// <summary>The rows of one element, or only those of the key <paramref name="wanted"/> and its <paramref name="holders"/>.</summary>
-    internal ElementSemantics Read(ulong id, bool includeType, PropertyKey? wanted = null, bool[]? holders = null)
+    /// <summary>The rows of one element, or only those of the key <paramref name="wanted"/>.</summary>
+    internal ElementSemantics Read(ulong id, bool includeType, PropertyKey? wanted = null)
     {
         if (!products.TryGetValue(id, out var index)) return new([], "wrong_type; project: missing");
         ref readonly var product = ref table.Products[index];
@@ -242,7 +226,7 @@ internal sealed class ElementRows
             {
                 var set = (int)assigned[0].Set;
                 partial |= partialSets[set];
-                if (holders?[set] == false) continue;
+                if (wanted?.InSet(setNames[set]) == false) continue;
                 var relationship = type.Target == 0 ? assigned[0].RelationshipId : 0;
                 if (table.Sets[set].Kind == IfcTableSetKind.Predefined) Predefined(set, () => Source(relationship));
                 else
@@ -251,11 +235,14 @@ internal sealed class ElementRows
                     Missing(table.Sets[set].ExpressId, setNames[set], "", () => Source(relationship));
                 }
             }
-            if (wanted?.InSet(PropertyKey.Material) == false || !materials.TryGetValue(owner, out var links)) return;
+            if (!materials.TryGetValue(owner, out var links)) return;
             foreach (var link in links)
                 foreach (var (key, name) in materialNames[link.Target])
-                    if (wanted?.Matches(PropertyKey.Material, key) != false)
-                        rows.Add(new(PropertyKey.Material, key, new GH_String(name), "", Source(link.Relationship)));
+                {
+                    partial |= name is null;
+                    if (wanted?.InSet(PropertyKey.Material) != false && wanted?.Matches(PropertyKey.Material, key) != false)
+                        rows.Add(new(PropertyKey.Material, key, name is null ? null : new GH_String(name), "", Source(link.Relationship) + (name is null ? "; extraction: malformed" : "")));
+                }
         }
 
         void Property(int at, string set, string parent, Func<string> source)

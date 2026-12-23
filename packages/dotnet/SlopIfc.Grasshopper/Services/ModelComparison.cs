@@ -285,7 +285,6 @@ public sealed partial class ModelSession
             ObjectDisposedException.ThrowIf(!IsAlive, this);
             if (edited is not null) return edited.View;
         }
-        var digest = GetSourceDigest(token);
-        return source.EditBase.Get(digest, token).View;
+        return source.EditBase.Get(SourceDigest, token).View;
     }
 }

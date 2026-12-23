@@ -82,9 +82,8 @@ public sealed partial class ModelSession
             try
             {
                 var cancellation = linked.Token;
-                var digest = GetSourceDigest(cancellation, report);
                 report?.Invoke("Opening edit base");
-                var editBase = source.EditBase.Get(digest, cancellation);
+                var editBase = source.EditBase.Get(SourceDigest, cancellation);
                 var resolved = ResolveTemplateWrappers(layer, editBase.GetSourceDigest(), cancellation);
                 var layers = (Chain?.Layers ?? []).Add(resolved);
                 // A chain mints with its most upstream seed (section 3.4).
@@ -115,7 +114,7 @@ public sealed partial class ModelSession
                     var kept = refusedIndices.Count == 0 ? layers
                         : layers.SetItem(last, new IfcEditList(layers[last].Edits.Where((_, i) => !refusedIndices.Contains(i))));
                     var session = new ModelSession(source, overlay, Path, sourceStamp, cancellation, report, new(kept, chainSeed))
-                        { sourceDigest = digest };
+                        { SourceDigest = SourceDigest };
                     released = true; // The new session owns the retained source reference.
                     return new(session, overlay.Report, ignored);
                 }
@@ -156,7 +155,7 @@ public sealed partial class ModelSession
         }
         if (candidates.Count == 0) return new IfcEditList(edits);
         var ids = candidates.Select(c => c.Id).Distinct().ToArray();
-        var rows = QuerySemantics(ids, token: token);
+        var rows = QuerySemantics(ids, token: token, once: true);
         foreach (var (index, edit, type, id) in candidates)
         {
             var key = edit.PropertySet + "." + edit.Property;

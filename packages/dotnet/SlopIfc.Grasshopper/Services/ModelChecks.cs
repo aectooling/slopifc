@@ -13,7 +13,7 @@ public sealed partial class ModelSession
         return WithContent((overlay, cancellation) =>
         {
             var report = overlay is not null ? overlay.EvaluateIds(program, options, cancellation)
-                : source.EditBase.Get(GetSourceDigest(cancellation), cancellation).EvaluateIds(program, options, cancellation);
+                : source.EditBase.Get(SourceDigest, cancellation).EvaluateIds(program, options, cancellation);
             cancellation.ThrowIfCancellationRequested();
             return report;
         }, token);

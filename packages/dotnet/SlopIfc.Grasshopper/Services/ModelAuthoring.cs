@@ -55,7 +55,7 @@ public sealed partial class ModelSession
         try
         {
             return new ModelSession(opened, null, virtualLabel, new SourceStamp(ifcBytes.LongLength, default, default), token, report)
-                { sourceDigest = digest };
+                { SourceDigest = digest };
         }
         catch { opened.Release(); throw; }
     }

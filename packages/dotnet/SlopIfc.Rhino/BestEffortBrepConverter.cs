@@ -18,8 +18,6 @@ public sealed record BrepConversionOptions
 public sealed record BestEffortBrepResult(Brep? Brep, string Status)
 {
     public bool VerifiedWithFinerWitness { get; init; }
-    public ulong RenderedRevision { get; init; }
-    public bool IsStale { get; init; }
 }
 
 /// <summary>Operation-scoped source reconstruction. Use with the same model/options as the snapshot.
@@ -33,7 +31,6 @@ public sealed partial class BestEffortBrepConverter : IDisposable
     private readonly Dictionary<uint,string> witnesses = [];
     public int CacheHits { get; private set; }
     private readonly GeometrySnapshot snapshot;
-    private readonly IfcGeometryRevision rendered;
     private readonly GeometryOptions? preparation;
     private readonly BrepConversionOptions options;
     private readonly CancellationToken token;
@@ -65,7 +62,6 @@ public sealed partial class BestEffortBrepConverter : IDisposable
         this.read = read ?? (work => work(default));
         this.cache = cache;
         this.snapshot = snapshot;
-        rendered = new(snapshot.OwnerGeneration, snapshot.RenderedRevision);
         // Selection and recentering change instance membership/translation.
         // The local witness and linear frame already identify that geometry.
         preparation = snapshot.PreparationOptions is { } prepared
@@ -80,17 +76,6 @@ public sealed partial class BestEffortBrepConverter : IDisposable
         reader = new(model, Check, Profile); // Captures identity only; no native reads.
         WithLease(() => Initialize(model));
     }
-    private bool IsStale()
-    {
-        if (snapshot.IsStale) return true;
-        if (rendered.OwnerGeneration == 0) return false;
-        try { return reader.Model.GeometryRevision != rendered; }
-        catch (ObjectDisposedException) { return true; }
-    }
-
-    private BestEffortBrepResult StaleMesh() =>
-        new(null, "mesh (stale source revision)") { RenderedRevision = rendered.Revision, IsStale = true };
-
     private void Initialize(IIfcReader model)
     {
         cache?.Bind(model);
@@ -136,7 +121,7 @@ public sealed partial class BestEffortBrepConverter : IDisposable
         BestEffortBrepResult? result = null;
         try
         {
-            WithLease(() => result = IsStale() ? StaleMesh() : ConvertCore(expressId, meshIndex, mesh));
+            WithLease(() => result = ConvertCore(expressId, meshIndex, mesh));
             return result!;
         }
         // Read can reject a result after the operation returns (session closure).
@@ -181,7 +166,7 @@ public sealed partial class BestEffortBrepConverter : IDisposable
                 var frame = RhinoGeometryConverter.FromColumnMajor(snapshot.InstanceMatrices.AsSpan(instanceIndex * 16, 16).ToArray().Select(v => (double)v).ToArray());
                 frame.M03 = frame.M13 = frame.M23 = 0;
                 key = new(expressId, snapshot.GeometryRepresentationItemIds[geometry], witness, frame,
-                    options.MetresToUnits, options.Tolerance, options.SubtractOpenings, options.BooleanBudgetPerElement, FinerWitnessPolicy, rendered, preparation);
+                    options.MetresToUnits, options.Tolerance, options.SubtractOpenings, options.BooleanBudgetPerElement, FinerWitnessPolicy, preparation);
                 if (cache.TryGet(key, centre, out var hit)) { CacheHits++; return hit; }
             }
         }
@@ -195,11 +180,6 @@ public sealed partial class BestEffortBrepConverter : IDisposable
         }
         try
         {
-            if (IsStale())
-            {
-                result.Brep?.Dispose();
-                return StaleMesh();
-            }
             if (key is not null)
             { using var timing = Profile.Measure("cache-write"); cache!.Store(key, centre, result); }
             return result;

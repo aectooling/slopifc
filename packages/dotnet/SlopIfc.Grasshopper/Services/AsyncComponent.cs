@@ -40,18 +40,21 @@ public abstract class AsyncComponent<T> : IfcComponent, IAsyncWork where T : cla
 
     // The look at a file in flight; its answer may start a new request.
     private object? looking;
+    // This solve is the first to show the request's result or failure.
+    private bool delivers;
     /// <summary>Counts the changes <see cref="Look"/> found. A request that reads a file has it in its key.</summary>
     protected long FileRevision { get; private set; }
 
     /// <summary>Asks <paramref name="changed"/> off the UI thread whether the finished request must run again
-    /// because its file changed. The result stays published meanwhile. A cancelled request runs again only
-    /// on <paramref name="demand"/>.</summary>
+    /// because its file changed. The result stays published meanwhile. Only on <paramref name="demand"/> does a
+    /// cancelled request run again, or the solve that first shows a result or failure look: otherwise a file
+    /// that another program is writing would be read again and again.</summary>
     protected void Look(Func<bool> changed, bool demand = false, Action? looked = null)
     {
         var look = new object();
         lock (gate)
         {
-            if (RequestPending || (cancelled && !demand)) return;
+            if (RequestPending || ((cancelled || delivers) && !demand)) return;
             looking = look;
         }
         _ = Task.Run(() =>
@@ -186,6 +189,8 @@ public abstract class AsyncComponent<T> : IfcComponent, IAsyncWork where T : cla
             }
             value = result;
             failure = error;
+            delivers = finished && !published;
+            if (failure is not null) published = true;
             Message = cancelled ? "Cancelled" : finished ? string.Empty : progress;
         }
         if (failure is not null) AddRuntimeMessage(GH_RuntimeMessageLevel.Error, Failures.Describe(failure));

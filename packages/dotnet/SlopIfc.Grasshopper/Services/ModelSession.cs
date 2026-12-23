@@ -32,9 +32,9 @@ public sealed partial class ModelSession : IDisposable
     private IfcEditedModel? EditedGeometry => edited is { Report.GeometryChanged: true } ? edited : null;
     public string Path { get; }
     private readonly SourceStamp sourceStamp;
-    private readonly object digestGate = new();
-    private string? sourceDigest;
-    public string SourceDigest => GetSourceDigest(CancellationToken.None);
+    /// <summary>The SHA-256 of the bytes Open IFC holds, computed from them at open. It is never read
+    /// from disk again, so a source changed on disk never changes it.</summary>
+    public required string SourceDigest { get; init; }
     public string Schema { get; }
     public ulong EntityCount { get; }
     public IReadOnlyList<IfcTypeCount> AvailableTypes { get { EnsureDetails(); return availableTypes; } }
@@ -164,7 +164,7 @@ public sealed partial class ModelSession : IDisposable
     // guard then protects that one.
     private bool HeldIn(FileStream file, string? typed, string? definitionFolder)
     {
-        if (file.Length != sourceStamp.Length || Convert.ToHexString(SHA256.HashData(file)).ToLowerInvariant() != sourceDigest) return false;
+        if (file.Length != sourceStamp.Length || Convert.ToHexString(SHA256.HashData(file)).ToLowerInvariant() != SourceDigest) return false;
         source.Identify(file, Path, typed, definitionFolder);
         return true;
     }
@@ -184,15 +184,10 @@ public sealed partial class ModelSession : IDisposable
             CheckSourceStamp(source, stamp);
             opened.Identify(source, path, typed, definitionFolder);
             var digest = Convert.ToHexString(sha256).ToLowerInvariant();
-            return new(opened, null, path, stamp, token, report) { sourceDigest = digest };
+            return new(opened, null, path, stamp, token, report) { SourceDigest = digest };
         }
         catch { opened?.Release(); throw; }
     }
-
-    /// <summary>The SHA-256 of the bytes Open IFC holds, computed from them at open. It is never
-    /// read from disk again, so a source changed on disk never changes it (E5 review round 3).</summary>
-    internal string GetSourceDigest(CancellationToken token, Action<string>? report = null) =>
-        sourceDigest ?? throw new InvalidOperationException("The source digest is computed when the model opens.");
 
     /// <summary>The source's destination key. Every path form Open IFC accepts identifies: an
     /// extended-length path is identified by its ordinary spelling (#379 refuses the prefix), and
@@ -231,8 +226,7 @@ public sealed partial class ModelSession : IDisposable
 
     /// <summary>The spellings Write IFC compares a destination that does not exist against (E5
     /// review rounds 3 and 4). `Path.GetFullPath` expands a short (8.3) name while the file
-    /// exists, and a deleted file's alias cannot be expanded, so each spelling is kept lexically,
-    /// with `.` and `..` folded and nothing expanded:
+    /// exists, and a deleted file's alias cannot be expanded, so each spelling is kept as typed:
     /// <list type="bullet">
     /// <item>the full and final paths, and the full path's short spelling;</item>
     /// <item>a fully qualified typed path, as typed;</item>
@@ -243,35 +237,18 @@ public sealed partial class ModelSession : IDisposable
     internal static string[] SourceSpellings(string path, string? finalPath, string? typed, string? definitionFolder)
     {
         var spellings = new List<string?> { path, finalPath, FileHandleIdentity.ShortPath(path) };
-        if (typed is not null && System.IO.Path.IsPathFullyQualified(typed)) spellings.Add(Lexical(typed));
+        if (typed is not null && System.IO.Path.IsPathFullyQualified(typed)) spellings.Add(typed);
         else if (typed is not null && !System.IO.Path.IsPathRooted(typed))
             foreach (var folder in new[] { Environment.CurrentDirectory, definitionFolder })
             {
                 if (folder is null || !System.IO.Path.IsPathFullyQualified(folder)) continue;
-                var joined = Lexical(System.IO.Path.Join(folder, typed));
-                if (joined is null) continue;
+                var joined = System.IO.Path.Join(folder, typed);
                 bool names;
                 try { names = string.Equals(System.IO.Path.GetFullPath(joined), path, StringComparison.OrdinalIgnoreCase); }
                 catch (Exception problem) when (problem is ArgumentException or NotSupportedException or PathTooLongException) { names = false; }
                 if (names) spellings.Add(joined);
             }
         return spellings.OfType<string>().Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-    }
-
-    /// <summary>A fully qualified path with `.` and `..` folded and repeated separators merged,
-    /// without consulting the file system (no short-name expansion).</summary>
-    internal static string? Lexical(string path)
-    {
-        if (!System.IO.Path.IsPathFullyQualified(path)) return null;
-        var root = System.IO.Path.GetPathRoot(path)!;
-        var parts = new List<string>();
-        foreach (var segment in path[root.Length..].Split('\\', '/'))
-        {
-            if (segment.Length == 0 || segment == ".") continue;
-            if (segment == "..") { if (parts.Count > 0) parts.RemoveAt(parts.Count - 1); continue; }
-            parts.Add(segment);
-        }
-        return root.Replace('/', System.IO.Path.DirectorySeparatorChar) + string.Join(System.IO.Path.DirectorySeparatorChar, parts);
     }
 
     private static void CheckSourceStamp(FileStream source, SourceStamp expected)
@@ -398,7 +375,7 @@ public sealed partial class ModelSession : IDisposable
                 attributeIndices.Clear();
                 Failures.RunAll(() => Snapshots.Remove(this), () => editedBreps?.Dispose(), () => edited?.Dispose(), source.Release);
             }
-            lock (digestGate) lifetime.Dispose();
+            lifetime.Dispose();
         });
     }
 

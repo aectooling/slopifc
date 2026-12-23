@@ -71,23 +71,30 @@ public sealed partial class ModelSession
 
     private static readonly string[] MaterialParts = ["Materials", "Material", "MaterialLayers", "MaterialConstituents", "MaterialProfiles",
         "ForLayerSet", "ForProfileSet", "ForProfileEndSet"];
-    /// <summary>A row key and the name of each IfcMaterial in a material definition.</summary>
-    internal (string Key, string Name)[] MaterialNames(ulong material, CancellationToken token)
+    /// <summary>A row key and the name of each IfcMaterial in a material definition; no name for a record that cannot be read.</summary>
+    internal (string Key, string? Name)[] MaterialNames(ulong material, CancellationToken token)
     {
-        var names = new List<(string, string)>();
+        var names = new List<(string, string?)>();
         Walk(material, 0);
         return names.ToArray();
         void Walk(ulong id, int depth)
         {
             token.ThrowIfCancellationRequested();
-            if (depth >= 32 || reader.Find(id) is not { } entity) return;
-            if (entity.IsA("IfcMaterial"))
+            if (depth >= 32) return;
+            var key = "#" + id.ToString(CultureInfo.InvariantCulture);
+            ulong[] parts;
+            try
             {
-                var name = StringAttribute(entity, "Name");
-                names.Add((name.Length > 0 ? name : "#" + id.ToString(CultureInfo.InvariantCulture), name));
+                if (reader.Find(id) is not { } entity) return;
+                if (entity.IsA("IfcMaterial"))
+                {
+                    var name = StringAttribute(entity, "Name");
+                    names.Add((name.Length > 0 ? name : key, name));
+                }
+                parts = MaterialParts.SelectMany(part => References(entity, part, token)).ToArray();
             }
-            foreach (var part in MaterialParts)
-                foreach (var child in References(entity, part, token)) Walk(child, depth + 1);
+            catch (IfcException) { names.Add((key, null)); return; }
+            foreach (var part in parts) Walk(part, depth + 1);
         }
     }
 

@@ -213,7 +213,7 @@ public sealed class WriteIfcComponent : IfcComponent
             return;
         }
         // The digest of the bytes Open IFC holds; never reread from disk (E5 review round 3).
-        var digest = model.HeldSourceDigest;
+        var digest = model.SourceDigest;
         var written = OpenedSource.Of(model);
         var sources = opened.Select(OpenedSource.Of).ToList();
         var overwrite = allowOverwrite;
@@ -353,7 +353,7 @@ public sealed class WriteIfcComponent : IfcComponent
         }
         if (qualified) return (path, PathProblem.None);
         var folder = document?.FilePath is { Length: > 0 } saved ? Path.GetDirectoryName(saved) : null;
-        return folder is null ? (null, PathProblem.Unsaved) : (ModelSession.Lexical(Path.Combine(folder, path)), PathProblem.None);
+        return folder is null ? (null, PathProblem.Unsaved) : (Path.Combine(folder, path), PathProblem.None);
     }
 
     internal void CancelWrite() => job?.Cancellation.Cancel();

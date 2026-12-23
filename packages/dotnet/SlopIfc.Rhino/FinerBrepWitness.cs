@@ -55,21 +55,8 @@ public sealed partial class BestEffortBrepConverter
                 results[i] = ConvertOne(input.ExpressId, input.MeshIndex, input.Mesh);
                 sliceCompleted?.Invoke(); // Outside the model lease, as for ordinary conversion.
             }
-            if (pending.Count > 0 && !IsStale()) RetryWitnesses(results);
-            var stale = IsStale();
-            for (var i = 0; i < results.Length; i++)
-            {
-                if (stale)
-                {
-                    results[i].Brep?.Dispose();
-                    results[i] = StaleMesh();
-                }
-                else
-                {
-                    results[i] = results[i] with { RenderedRevision = rendered.Revision };
-                    if (results[i].VerifiedWithFinerWitness) FinerWitnessCount++;
-                }
-            }
+            if (pending.Count > 0) RetryWitnesses(results);
+            FinerWitnessCount += results.Count(result => result.VerifiedWithFinerWitness);
             return results;
         }
         catch
@@ -176,7 +163,7 @@ public sealed partial class BestEffortBrepConverter
                         result ??= Fallback(item.Mesh, reason);
                     }
                     catch (NotSupportedException e) { result = Fallback(item.Mesh, e.Message); }
-                    if (item.Key is not null && !IsStale())
+                    if (item.Key is not null)
                     { using var timing = Profile.Measure("cache-write"); cache!.Store(item.Key, item.Centre, result!); }
                 });
                 results[item.Index] = result!;
