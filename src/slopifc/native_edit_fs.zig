@@ -349,7 +349,8 @@ pub const Temporary = struct {
             }
         else
             null;
-        if (current) |stat| if (stat.kind != .file) return error.DestinationChanged;
+        if (current) |stat| if (stat.kind != .file)
+            return if (stat.kind == .directory) error.DestinationIsFolder else error.DestinationChanged;
         const permissions = if (current) |stat| File.Permissions.fromMode(stat.permissions.toMode() & 0o777) else self.default_permissions.?;
         try self.file.setPermissions(io, permissions);
         try self.file.sync(io);
