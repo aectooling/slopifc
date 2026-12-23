@@ -1,6 +1,6 @@
 # SlopIfc for Grasshopper
 
-`0.1.0-beta.3` brings native IFC reading, immutable editing, semantic diffing,
+`0.1.0-beta.4` brings native IFC reading, immutable editing, semantic diffing,
 Rhino/parametric BIM authoring, schema validation, IDS 1.0 checking and BVH
 clash detection to Grasshopper 1 in **Rhino 8.21+ running .NET 8**. The Windows
 x64 host is tested. Mac native assets can be packaged; the Mac Grasshopper host
@@ -824,7 +824,7 @@ Build a local Yak package without publishing:
 
 ```sh
 python scripts/release-yak --platform win --skip-native
-dotnet run --project packages/dotnet/SlopIfc.Grasshopper.Tests -c Release -- --package out/grasshopper/yak/slopifc-0.1.0-beta.3-rh8_21-win.yak
+dotnet run --project packages/dotnet/SlopIfc.Grasshopper.Tests -c Release -- --package out/grasshopper/yak/slopifc-0.1.0-beta.4-rh8_21-win.yak
 ```
 
 The script checks manifest/project versions, runs binding/managed adapter tests,
