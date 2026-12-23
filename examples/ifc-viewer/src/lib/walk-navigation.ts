@@ -1,11 +1,37 @@
 export const WALK_EYE_HEIGHT = 1.65
-export const WALK_SPEED = 2.4
-export const WALK_VERTICAL_SPEED = 2.4
 export const WALK_STEP_HEIGHT = 0.35
 export const WALK_GROUND_SNAP = 0.45
 export const WALK_WALL_CLEARANCE = 0.2
 export const WALK_MOUSE_SENSITIVITY = 0.002
+/** A drag moves the view about as far as the finger or the cursor travels. */
+export const WALK_DRAG_SENSITIVITY = 0.0035
 export const WALK_MAX_PITCH = Math.PI / 2 - 0.02
+
+/** On foot, or in the air: flying passes through walls and follows the view up and down. */
+export type WalkGait = 'walk' | 'fly'
+
+/** The speeds the wheel steps through, in metres per second. */
+export const WALK_SPEEDS = [1.5, 3, 6, 12, 24, 48, 96] as const
+/** The fastest rung on foot; above it only flying makes sense. */
+const TOP_WALK_RUNG = 3
+/** Shift, while held. */
+export const WALK_BOOST = 3
+
+export const topRung = (gait: WalkGait) => gait === 'walk' ? TOP_WALK_RUNG : WALK_SPEEDS.length - 1
+export const clampRung = (gait: WalkGait, rung: number) => Math.max(0, Math.min(topRung(gait), rung))
+
+/** The flying speed a scene starts with: the rung that crosses it in about twelve seconds, never slower than a run. */
+export function flyRungFor(sceneDiagonal: number): number {
+  const speed = sceneDiagonal / 12
+  let rung = 2
+  while (rung < WALK_SPEEDS.length - 1 && WALK_SPEEDS[rung + 1]! <= speed * 1.25) rung++
+  return rung
+}
+
+/** How long a move to a chosen spot takes: long enough to follow, short enough not to wait for. */
+export function glideSeconds(distance: number): number {
+  return Math.min(0.65, 0.22 + distance * 0.006)
+}
 
 export type WalkInput = {
   forward: number
@@ -45,6 +71,16 @@ export function walkDirection(yaw: number, input: WalkInput): WalkDirection {
   }
 }
 
+/** Flight follows the view: forward climbs when looking up. E and Q lift at half speed, so a tap stays small. */
+export function flyDirection(yaw: number, pitch: number, input: WalkInput): { x: number; y: number; z: number } {
+  const level = Math.cos(pitch)
+  return {
+    x: -Math.sin(yaw) * level * input.forward + Math.cos(yaw) * input.right,
+    y: Math.sin(pitch) * input.forward + input.vertical * 0.5,
+    z: -Math.cos(yaw) * level * input.forward - Math.sin(yaw) * input.right,
+  }
+}
+
 export function clampWalkPitch(pitch: number): number {
   return Math.max(-WALK_MAX_PITCH, Math.min(WALK_MAX_PITCH, pitch))
 }
@@ -70,46 +106,27 @@ export function blocksWalkMovement(category: string | undefined): boolean {
   return category?.startsWith('IFCDOOR') !== true
 }
 
-/** Chooses the vertical hit nearest the camera's current foot elevation. */
-export function closestLandingElevation(
-  elevations: readonly number[],
-  footElevation: number,
-): number | null {
-  let closest: number | null = null
-  let closestDistance = Infinity
-  for (const elevation of elevations) {
-    if (!Number.isFinite(elevation)) continue
-    const distance = Math.abs(elevation - footElevation)
-    if (distance < closestDistance || (distance === closestDistance && elevation > (closest ?? -Infinity))) {
-      closest = elevation
-      closestDistance = distance
-    }
-  }
-  return closest
+/** The part of a step that runs along a wall, given two points on it; null when the wall is met head on. */
+export function slideAlong(
+  step: WalkDirection,
+  first: WalkDirection,
+  second: WalkDirection,
+): WalkDirection | null {
+  const x = second.x - first.x
+  const z = second.z - first.z
+  const length = Math.hypot(x, z)
+  if (length < 1e-6) return null
+  const along = (step.x * x + step.z * z) / length
+  if (Math.abs(along) < Math.hypot(step.x, step.z) * 0.15) return null
+  return { x: x / length * along, z: z / length * along }
 }
 
-/** Returns the highest floor that the walker can reach without stepping upward too far. */
-export function reachableFloorElevation(
-  elevations: readonly number[],
-  footElevation: number,
-  stepHeight = WALK_STEP_HEIGHT,
-): number | null {
-  let floor: number | null = null
-  const ceiling = footElevation + stepHeight
-  for (const elevation of elevations) {
-    if (!Number.isFinite(elevation) || elevation > ceiling) continue
-    if (floor === null || elevation > floor) floor = elevation
+/** The storey a walker stands on: the highest one not above their feet, with room for a floor finish. */
+export function storeyAt<Storey extends { elevation: number }>(storeys: readonly Storey[], footElevation: number): Storey | null {
+  let found: Storey | null = null
+  for (const storey of storeys) {
+    if (storey.elevation > footElevation + 0.5) continue
+    if (!found || storey.elevation >= found.elevation) found = storey
   }
-  return floor
-}
-
-/** Finds a floor within the walker's upward step and downward snap limits. */
-export function supportedFloorElevation(
-  elevations: readonly number[],
-  footElevation: number,
-  stepHeight = WALK_STEP_HEIGHT,
-  groundSnap = WALK_GROUND_SNAP,
-): number | null {
-  const floor = reachableFloorElevation(elevations, footElevation, stepHeight)
-  return floor !== null && footElevation - floor <= groundSnap ? floor : null
+  return found ?? storeys[0] ?? null
 }

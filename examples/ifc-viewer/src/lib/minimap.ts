@@ -48,6 +48,9 @@ export function subscribeMiniMapCameraPose(listener: MiniMapPoseListener): () =>
   return () => miniMapPoseListeners.delete(listener)
 }
 
+/** The last published pose: where the camera is now. */
+export const latestMiniMapCameraPose = () => latestMiniMapPose
+
 export function requestMiniMapJump(request: MiniMapJumpRequest): void {
   for (const listener of miniMapJumpListeners) listener(request)
 }
@@ -113,7 +116,10 @@ export type MiniMapPoint = { x: number; y: number }
 export type MiniMapLevelOption = {
   key: string
   label: string
+  /** The height in the scene, for the camera. */
   elevation: number
+  /** The height the file gives, for people. */
+  ifcElevation: number | null
 }
 
 type EffectiveMiniMapLevel = IfcLevel & {
@@ -149,6 +155,7 @@ export function miniMapLevelOptions(
     key: `${active.id}:${level.expressID}`,
     label: level.name,
     elevation: level.effectiveElevation,
+    ifcElevation: level.ifcElevation,
   }))
 }
 

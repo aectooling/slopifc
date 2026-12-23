@@ -128,9 +128,16 @@ between visits.
   Dragging a box selects several: left to right contains, right to left crosses.
 - WASD moves horizontally and Q/E down/up in orbit mode, keeping the
   camera-to-target relationship
-- **Walk** (Space): the mouse looks around, WASD moves, Q/E moves down/up, and
-  geometry raycasts block walls and unsupported floor edges while allowing
-  passage through IFC doors. Esc releases the pointer; Space leaves Walk.
+- **Walk** (Space): starts on the floor the cursor points at. The mouse looks
+  around, WASD moves, Shift runs, and a click goes to the spot under the
+  crosshair. The wheel changes the speed, which the context bar shows in m/s.
+  Walls and floor edges stop you; IFC doors do not, and stairs climb.
+  On a phone, drag to look and tap to go.
+- **Fly** (E in Walk, or Walk | Fly in the context bar): passes through walls and
+  follows the view up and down, at a speed that suits the size of the model.
+  Q comes down and lands.
+- PageUp and PageDown, or the storey menu, change storey in Walk. M opens a
+  large map; click it to go there. Esc releases the pointer; Space leaves Walk.
 - an interactive ViewCube with animated face, edge, and corner camera snaps
 - an optional floor minimap (View ▾ › Minimap) built from retained instance
   bounds, with a separate camera marker layer that avoids a second Three.js
@@ -261,12 +268,13 @@ means Ctrl or Cmd.
 | File | Ctrl+S Export IFC… |
 | Help | ? Shortcuts · Esc one step back |
 | Camera | right drag orbit · middle drag pan · wheel zoom to cursor · W A S D, Q E move |
+| Walk | W A S D move · Shift run · click go there · wheel speed · E fly · Q land · PageUp, PageDown storey · M large map |
 
 Esc takes one step back per press, innermost first: close a popover or the
 palette, revert a typed dimension, cancel a half-drawn element or a Section
 drag, release Walk's pointer, leave the active tool, clear a focused result,
 then clear the selection. The context bar shows the next step. In Walk the
-letter keys move the camera; while an element is half drawn, only camera, panel
+letter keys move the camera, and M opens the large map; while an element is half drawn, only camera, panel
 and display commands run.
 
 ## Geometry coverage

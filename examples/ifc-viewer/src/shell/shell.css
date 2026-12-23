@@ -167,6 +167,36 @@
 .settings-pop .fields input { width: 96px; height: 24px; }
 .build-menu { left: -1px; bottom: 100%; }
 
+/* Walk: the speed ladder, the keys, and the storey menu (fixed, so the bar's overflow does not clip it). */
+.ctx > .speed { gap: 0; padding: 0; }
+.ctx .speed button { display: flex; align-items: center; justify-content: center; width: 28px; height: 30px; font: var(--type-body); cursor: default; }
+.ctx .speed button:hover:not(:disabled) { background: var(--color-wash); }
+.ctx .speed button:disabled { color: var(--color-faint); }
+.ctx .ladder { display: flex; align-items: flex-end; gap: 2px; height: 14px; }
+.ctx .ladder i { width: 3px; background: var(--color-rule); }
+.ctx .ladder i.on { background: var(--color-ink); }
+.ctx .speed output { width: 62px; margin-left: 8px; padding: 2px 0; text-align: center; }
+.ctx .speed output.boost { background: var(--color-ink); color: var(--color-paper); }
+.ctx > .walk-hints { gap: 12px; color: var(--color-mute); }
+.ctx .walk-hints kbd { color: var(--color-ink); font: var(--type-data); }
+.ctx > .storey { padding: 0; }
+.ctx .storey > button { display: flex; align-items: center; gap: 6px; max-width: 180px; height: 30px; padding: 0 12px; font: var(--type-strong); cursor: default; }
+.ctx .storey > button:hover, .ctx .storey > button[aria-expanded="true"] { background: var(--color-wash); }
+.ctx .storey-menu { position: fixed; align-self: flex-start; transform: translate(-1px, -100%); max-height: 60vh; overflow-y: auto; }
+/* Beside the crosshair: how far, or how fast. */
+.walk-tip { position: absolute; z-index: 3; margin: 12px 0 0 14px; padding: 1px 5px; background: var(--color-paper); border: 1px solid var(--color-ink); font: var(--type-data); font-variant-numeric: tabular-nums; pointer-events: none; white-space: nowrap; }
+.walk-coach { position: absolute; z-index: 20; top: 30%; left: 50%; margin: 0; padding: 8px 12px; transform: translateX(-50%); background: var(--color-paper); border: 1px solid var(--color-ink); font: var(--type-strong); pointer-events: none; white-space: nowrap; }
+
+/* ---------- tool hints ---------- */
+.tool-hint { z-index: 60; width: 248px; padding: 10px 12px; background: var(--color-paper); border: 1px solid var(--color-ink); font: var(--type-body); pointer-events: none; }
+.tool-hint .head { display: flex; align-items: center; justify-content: space-between; font: var(--type-strong); }
+.tool-hint kbd { padding: 0 5px; border: 1px solid var(--color-line); font: var(--type-data); }
+.tool-hint p { margin: 2px 0 0; color: var(--color-mute); }
+.tool-hint dl { display: grid; grid-template-columns: 1fr 1fr; gap: 3px 12px; margin: 8px 0 0; padding-top: 8px; border-top: 1px solid var(--color-rule); }
+.tool-hint dl > div { display: flex; align-items: baseline; gap: 8px; white-space: nowrap; }
+.tool-hint dt { font: var(--type-data); }
+.tool-hint dd { margin: 0; color: var(--color-mute); }
+
 /* ---------- view strip ---------- */
 .view-strip { display: flex; flex: none; height: var(--h-strip); background: var(--color-paper); border-top: 1px solid var(--color-ink); border-right: 1px solid var(--color-ink); }
 .view-strip { position: relative; }
@@ -211,6 +241,7 @@
 .menu-item:disabled:hover { background: none; }
 .menu-item[aria-checked="true"] { background: var(--color-ink); color: var(--color-paper); }
 .menu-item .k { margin-left: auto; color: var(--color-mute); font: var(--type-data); }
+.menu-item[aria-checked="true"] .k { color: inherit; }
 .menu hr { margin: 4px 0; border: 0; border-top: 1px solid var(--color-rule); }
 .vpop { left: -1px; bottom: 100%; width: 280px; }
 .vpop .g { padding: 10px 12px 12px; border-top: 1px solid var(--color-rule); }
@@ -280,6 +311,7 @@
 
 /* ---------- minimap ---------- */
 .frame [aria-label="Floor minimap"] { top: auto; bottom: 44px; left: auto; right: var(--minimap-right, 12px); z-index: 20; }
+.frame .minimap-large[aria-label] { top: calc(50% - 24px); right: auto; bottom: auto; left: 50%; width: min(calc(100vw - 32px), calc(100dvh - 180px), 760px); transform: translate(-50%, -50%); z-index: 25; }
 
 /* ---------- phone (spec 4.4, S15) ----------
    One top bar, one bottom toolbar, one bottom sheet; every target 44 px.
@@ -316,7 +348,15 @@
 .frame.phone .ctx > .sel-cell { flex: 0 1 auto; min-width: 200px; }
 .frame.phone .ctx > .sel-cell .data { display: none; }
 .frame.phone .ctx > .sel-cell .ell { min-width: 64px; }
-.frame.phone .ctx > .c.esc { display: none; }
+.frame.phone .ctx > :is(.c.esc, .walk-hints), .frame.phone .ctx .ladder { display: none; }
+.frame.phone .ctx > .speed { flex: 1 0 auto; justify-content: center; padding: 0; }
+.frame.phone .ctx .speed button { width: 44px; height: 44px; }
+.frame.phone .ctx .speed output { margin: 0; }
+.frame.phone .ctx > .storey { flex: 0 1 auto; min-width: 64px; padding: 0; }
+.frame.phone .ctx .storey > button { min-width: 0; max-width: 130px; height: 44px; padding: 0 10px; }
+.frame.phone .ctx .speed output { width: 58px; }
+.frame.phone .ctx:has(.storey-menu) { z-index: 41; }
+.frame.phone .ctx .storey-menu { right: 0; transform: translate(0, -100%); }
 .frame.phone .ctx > .more .ib { width: 44px; height: 44px; }
 .frame.phone .ctx > .c.ib { justify-content: center; min-width: 44px; }
 /* Tool settings (⋯): each field and toggle is its own 44 px row, so one tap cannot land on the next.
@@ -365,7 +405,7 @@
 .frame.phone .vpop { position: fixed; left: 0; right: 0; bottom: calc(48px + var(--safe-bottom)); width: auto; max-height: calc(100% - 100px); overflow-y: auto; border-left: 0; border-right: 0; }
 .frame.phone .vpop .opt { min-height: var(--h-touch); }
 .frame.phone .vpop .num, .frame.phone .vpop .num input { height: var(--h-touch); }
-.frame.phone [aria-label="Floor minimap"] { bottom: calc(100px + var(--safe-bottom)); right: calc(12px + var(--safe-right)); }
+.frame.phone [aria-label="Floor minimap"]:not(.minimap-large) { bottom: calc(100px + var(--safe-bottom)); right: calc(12px + var(--safe-right)); }
 /* The palette's rows are touch targets. */
 .frame.phone .pal .pr { height: var(--h-touch); }
 .frame.phone .tree .row { height: var(--h-touch); }

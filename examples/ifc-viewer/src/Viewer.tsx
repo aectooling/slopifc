@@ -21,7 +21,6 @@ import {
   DirectionalLight,
   DoubleSide,
   EdgesGeometry,
-  Euler,
   Float32BufferAttribute,
   Group,
   Matrix4,
@@ -45,10 +44,11 @@ import { LineMaterial } from 'three/examples/jsm/lines/LineMaterial.js'
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js'
 import { MeasurementOverlay } from './components/MeasurementOverlay'
 import DisplayEffects from './components/DisplayEffects'
+import WalkController from './components/WalkController'
 import TranslucentInstances from './components/TranslucentInstances'
 import { roomColorMap } from './lib/room-data'
 import { OccludedHtml } from './components/OccludedHtml'
-import { isOpaque, type ViewerRenderMesh, type ViewerRenderResources } from './lib/batched-mesh-groups'
+import { isOpaque, type ViewerRenderResources } from './lib/batched-mesh-groups'
 import { instancesForExpressID } from './lib/model-lookup'
 import { BVH_INSTANCE_THRESHOLD, pickStaticChunksWithBvh } from './lib/raycast-bvh'
 import {
@@ -106,27 +106,13 @@ import {
   windowSelectionMode,
   type ScreenPoint,
 } from './lib/window-selection'
-import { publishMiniMapCameraPose, subscribeMiniMapJump } from './lib/minimap'
-import {
-  blocksWalkMovement,
-  clearestWalkHeading,
-  clampWalkPitch,
-  closestLandingElevation,
-  supportedFloorElevation,
-  WALK_EYE_HEIGHT,
-  WALK_MOUSE_SENSITIVITY,
-  WALK_SPEED,
-  WALK_VERTICAL_SPEED,
-  WALK_WALL_CLEARANCE,
-  walkDirection,
-  walkInput,
-} from './lib/walk-navigation'
+import { publishMiniMapCameraPose } from './lib/minimap'
+import { WALK_EYE_HEIGHT } from './lib/walk-navigation'
 import { clipDrag, clipShown, useViewerStore, viewerStore } from './stores/viewer-store'
 import { makeRoomToFrame, uiStore, useUiStore } from './stores/ui-store'
 import { safeFrame, shellLayout, uncovered } from './lib/safe-frame'
 import type { CropBounds, ElementRef, LoadedIfc, ViewerGeometryMode, ViewerInstance, ViewerLens, ViewerModel, ViewerNavigationMode } from './types'
-import { modalDialogOpen } from './lib/modal'
-import { sectionDrag, walkLock } from './lib/commands'
+import { sectionDrag } from './lib/commands'
 import { buildGhostOverlay, loadGhostSource, outlinedBeforeModel } from './lib/compare-ghost'
 import { viewerRuntime } from './lib/load-ifc'
 import { compareStore, useCompareStore } from './stores/compare-store'
@@ -157,8 +143,6 @@ const NO_OFFSET = [0, 0, 0] as const
 const CAMERA_SNAP_SECONDS = 0.32
 const NO_MOUSE_ACTION = -1 as MOUSE
 const DATUM_LABEL_RANK_INTERVAL_SECONDS = 0.2
-const NAVIGATION_KEY_CODES = new Set(['KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyQ', 'KeyE'])
-const MAX_ORBIT_KEY_SPEED = 40
 
 type FrameModel = Pick<ViewerModel, 'id' | 'model' | 'visible' | 'sceneVersion' | 'sceneUnavailable'>
 
@@ -2645,402 +2629,6 @@ function ViewportMouseBindings({ controlsRef }: { controlsRef: RefObject<OrbitCo
   return null
 }
 
-function isInteractiveKeyboardTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false
-  return target.isContentEditable || target.closest('input, textarea, select, button, a') !== null
-}
-
-function WalkModeController({
-  models,
-  clipping,
-  clippingPlanes,
-  sceneBounds,
-  controlsRef,
-}: {
-  models: readonly FrameModel[]
-  clipping: boolean
-  clippingPlanes: Plane[]
-  sceneBounds: Box3 | null
-  controlsRef: RefObject<OrbitControlsImpl | null>
-}) {
-  const navigationMode: ViewerNavigationMode = useViewerStore((state) => state.tool === 'walk' ? 'walk' : 'orbit')
-  const setWalkMode = useCallback((enabled: boolean) => viewerStore.getState().setTool(enabled ? 'walk' : 'select'), [])
-  const setWalkPointerLocked = useViewerStore((state) => state.setWalkPointerLocked)
-  const { camera, gl: renderer, invalidate } = useThree()
-  const modeRef = useRef(navigationMode)
-  modeRef.current = navigationMode
-  const keys = useRef(new Set<string>())
-  const pointerLocked = useRef(false)
-  const grounded = useRef(true)
-  const yaw = useRef(0)
-  const pitch = useRef(0)
-  const previousMode = useRef(navigationMode)
-  const raycaster = useMemo(() => new Raycaster(), [])
-  const scratchDirection = useRef(new Vector3())
-  const scratchTarget = useRef(new Vector3())
-  const keyboardForward = useRef(new Vector3())
-  const keyboardRight = useRef(new Vector3())
-  const keyboardTranslation = useRef(new Vector3())
-  const collisionData = useMemo(() => {
-    const pickers: ViewerRenderMesh[] = []
-    const owners = new WeakMap<object, {
-      resources: ViewerRenderResources
-      doorEntityIndices: ReadonlySet<number>
-    }>()
-    for (const entry of models) {
-      if (!entry.visible) continue
-      const resources = entry.model.renderResources
-      const doorEntityIndices = new Set<number>()
-      for (const item of entry.model.instances) {
-        if (!blocksWalkMovement(item.category)) doorEntityIndices.add(item.entityIndex)
-      }
-      for (const group of resources.groups) {
-        pickers.push(group.mesh)
-        owners.set(group.mesh, { resources, doorEntityIndices })
-      }
-    }
-    return { pickers, owners }
-  }, [models])
-  const { pickers } = collisionData
-  const canWalkRef = useRef(false)
-  canWalkRef.current = pickers.length > 0 && sceneBounds !== null
-
-  const hitIsInsideCrop = useCallback((point: Vector3) => (
-    !clipping || clippingPlanes.every((plane) => plane.distanceToPoint(point) >= 0)
-  ), [clipping, clippingPlanes])
-
-  const floorElevationsAt = useCallback((x: number, z: number) => {
-    if (pickers.length === 0 || sceneBounds === null) return []
-    const margin = Math.max(2, WALK_EYE_HEIGHT)
-    raycaster.set(
-      scratchTarget.current.set(x, sceneBounds.max.y + margin, z),
-      scratchDirection.current.set(0, -1, 0),
-    )
-    raycaster.near = 0
-    raycaster.far = Math.max(1, sceneBounds.max.y - sceneBounds.min.y + margin * 2)
-    const elevations: number[] = []
-    for (const hit of raycaster.intersectObjects(pickers, false)) {
-      if (hitIsInsideCrop(hit.point)) elevations.push(hit.point.y)
-    }
-    return elevations
-  }, [hitIsInsideCrop, pickers, raycaster, sceneBounds])
-
-  const findInitialLanding = useCallback(() => {
-    if (sceneBounds === null) return null
-    const footElevation = camera.position.y - WALK_EYE_HEIGHT
-    const center = sceneBounds.getCenter(new Vector3())
-    const controlsTarget = controlsRef.current?.target
-    const bases = [
-      { x: camera.position.x, z: camera.position.z },
-      ...(controlsTarget === undefined ? [] : [{ x: controlsTarget.x, z: controlsTarget.z }]),
-      { x: center.x, z: center.z },
-    ]
-    const rings = [
-      [[0, 0]],
-      [[0.75, 0], [-0.75, 0], [0, 0.75], [0, -0.75]],
-      [[1.5, 0], [-1.5, 0], [0, 1.5], [0, -1.5], [1.06, 1.06], [1.06, -1.06], [-1.06, 1.06], [-1.06, -1.06]],
-    ] as const
-    for (const base of bases) {
-      for (const ring of rings) {
-        let landing: { x: number; y: number; z: number; distance: number } | null = null
-        for (const [offsetX, offsetZ] of ring) {
-          const x = base.x + offsetX
-          const z = base.z + offsetZ
-          const y = closestLandingElevation(floorElevationsAt(x, z), footElevation)
-          if (y === null) continue
-          const distance = Math.hypot(x - camera.position.x, y - footElevation, z - camera.position.z)
-          if (landing === null || distance < landing.distance) landing = { x, y, z, distance }
-        }
-        if (landing !== null) return landing
-      }
-    }
-    return null
-  }, [camera, controlsRef, floorElevationsAt, sceneBounds])
-
-  const headingClearancesAt = useCallback((x: number, floor: number, z: number) => {
-    if (sceneBounds === null) return []
-    const maxClearance = Math.max(
-      4,
-      Math.hypot(
-        sceneBounds.max.x - sceneBounds.min.x,
-        sceneBounds.max.z - sceneBounds.min.z,
-      ),
-    )
-    return Array.from({ length: 16 }, (_, index) => {
-      const heading = yaw.current + index * Math.PI / 8
-      const origin = scratchTarget.current.set(x, floor + WALK_EYE_HEIGHT * 0.56, z)
-      const direction = scratchDirection.current.set(-Math.sin(heading), 0, -Math.cos(heading))
-      raycaster.set(
-        origin,
-        direction,
-      )
-      raycaster.near = 0.05
-      raycaster.far = maxClearance
-      let clearance = maxClearance
-      if (clipping) {
-        for (const plane of clippingPlanes) {
-          const denominator = plane.normal.dot(direction)
-          if (denominator >= -1e-6) continue
-          clearance = Math.min(clearance, Math.max(0, plane.distanceToPoint(origin) / -denominator))
-        }
-      }
-      for (const hit of raycaster.intersectObjects(pickers, false)) {
-        if (hit.distance >= clearance) break
-        if (!hitIsInsideCrop(hit.point)) continue
-        const owner = collisionData.owners.get(hit.object)
-        const entityIndex = owner?.resources.entityIndexForIntersection(hit)
-        if (owner !== undefined && entityIndex !== undefined && owner.doorEntityIndices.has(entityIndex)) continue
-        clearance = hit.distance
-        break
-      }
-      return { heading, clearance }
-    })
-  }, [clipping, clippingPlanes, collisionData, hitIsInsideCrop, pickers, raycaster, sceneBounds])
-
-  useEffect(() => subscribeMiniMapJump((request) => {
-    if (!canWalkRef.current) return
-    const rings = [
-      [[0, 0]],
-      [[0.5, 0], [-0.5, 0], [0, 0.5], [0, -0.5]],
-      [[1, 0], [-1, 0], [0, 1], [0, -1], [0.7, 0.7], [0.7, -0.7], [-0.7, 0.7], [-0.7, -0.7]],
-    ] as const
-    for (const ring of rings) {
-      for (const [offsetX, offsetZ] of ring) {
-        const x = request.x + offsetX
-        const z = request.z + offsetZ
-        const floor = closestLandingElevation(floorElevationsAt(x, z), request.floorElevation)
-        if (floor === null || Math.abs(floor - request.floorElevation) > 1) continue
-        const clearances = headingClearancesAt(x, floor, z)
-        if (!clearances.some((sample) => sample.clearance >= WALK_WALL_CLEARANCE * 2)) continue
-        const heading = clearestWalkHeading(clearances, yaw.current)
-        camera.position.set(x, floor + WALK_EYE_HEIGHT, z)
-        camera.rotation.set(0, heading, 0, 'YXZ')
-        yaw.current = heading
-        pitch.current = 0
-        grounded.current = true
-        camera.updateMatrixWorld()
-        camera.getWorldDirection(scratchDirection.current)
-        publishMiniMapCameraPose({
-          x,
-          z,
-          directionX: scratchDirection.current.x,
-          directionZ: scratchDirection.current.z,
-          floorElevation: floor,
-        })
-        modeRef.current = 'walk'
-        setWalkMode(true)
-        try {
-          const pointerLock = renderer.domElement.requestPointerLock()
-          if (pointerLock !== undefined) void pointerLock.catch(() => {})
-        } catch {
-          // The walk overlay prompts for a viewport click if pointer lock is unavailable.
-        }
-        invalidate()
-        return
-      }
-    }
-  }), [camera, floorElevationsAt, headingClearancesAt, invalidate, renderer, setWalkMode])
-
-  const wallBlocks = useCallback((x: number, z: number) => {
-    const distance = Math.hypot(x, z)
-    if (distance === 0) return false
-    const footElevation = camera.position.y - WALK_EYE_HEIGHT
-    raycaster.set(
-      scratchTarget.current.set(camera.position.x, footElevation + WALK_EYE_HEIGHT * 0.56, camera.position.z),
-      scratchDirection.current.set(x / distance, 0, z / distance),
-    )
-    raycaster.near = 0
-    raycaster.far = distance + WALK_WALL_CLEARANCE
-    return raycaster.intersectObjects(pickers, false).some((hit) => {
-      if (!hitIsInsideCrop(hit.point)) return false
-      const owner = collisionData.owners.get(hit.object)
-      if (owner === undefined) return true
-      const entityIndex = owner.resources.entityIndexForIntersection(hit)
-      return entityIndex === undefined || !owner.doorEntityIndices.has(entityIndex)
-    })
-  }, [camera, collisionData, hitIsInsideCrop, pickers, raycaster])
-
-  const moveHorizontally = useCallback((x: number, z: number) => {
-    if (wallBlocks(x, z)) return
-    const nextX = camera.position.x + x
-    const nextZ = camera.position.z + z
-    if (grounded.current) {
-      const footElevation = camera.position.y - WALK_EYE_HEIGHT
-      const floor = supportedFloorElevation(
-        floorElevationsAt(nextX, nextZ),
-        footElevation,
-      )
-      if (floor === null) return
-      camera.position.y = floor + WALK_EYE_HEIGHT
-    }
-    camera.position.x = nextX
-    camera.position.z = nextZ
-  }, [camera, floorElevationsAt, wallBlocks])
-
-  const settleToFloor = useCallback(() => {
-    const floor = supportedFloorElevation(
-      floorElevationsAt(camera.position.x, camera.position.z),
-      camera.position.y - WALK_EYE_HEIGHT,
-    )
-    if (floor === null) return false
-    camera.position.y = floor + WALK_EYE_HEIGHT
-    grounded.current = true
-    return true
-  }, [camera, floorElevationsAt])
-
-  useEffect(() => {
-    const canvas = renderer.domElement
-    const requestPointerLock = () => {
-      try {
-        const request = canvas.requestPointerLock()
-        if (request !== undefined) void request.catch(() => {})
-      } catch {
-        // The paused overlay keeps walk mode usable when a browser blocks pointer lock.
-      }
-    }
-    const updatePointerLock = () => {
-      const locked = document.pointerLockElement === canvas
-      pointerLocked.current = locked
-      setWalkPointerLocked(locked)
-      if (!locked) keys.current.clear()
-      invalidate()
-    }
-    const capturePointer = () => {
-      if (modeRef.current !== 'walk' || document.pointerLockElement === canvas) return
-      requestPointerLock()
-    }
-    const handleMouseMove = (event: MouseEvent) => {
-      if (modeRef.current !== 'walk' || !pointerLocked.current) return
-      yaw.current -= event.movementX * WALK_MOUSE_SENSITIVITY
-      pitch.current = clampWalkPitch(pitch.current - event.movementY * WALK_MOUSE_SENSITIVITY)
-      camera.rotation.set(pitch.current, yaw.current, 0, 'YXZ')
-      invalidate()
-    }
-    // Space enters Walk through the key dispatcher (use-keys), which asks here for pointer lock.
-    walkLock.request = requestPointerLock
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (isInteractiveKeyboardTarget(event.target) || modalDialogOpen()) return
-      if (!NAVIGATION_KEY_CODES.has(event.code) || !canWalkRef.current) return
-      event.preventDefault()
-      keys.current.add(event.code)
-      invalidate()
-    }
-    const handleKeyUp = (event: KeyboardEvent) => {
-      if (!NAVIGATION_KEY_CODES.has(event.code)) return
-      keys.current.delete(event.code)
-      invalidate()
-    }
-    const clearKeys = () => keys.current.clear()
-
-    canvas.addEventListener('click', capturePointer)
-    document.addEventListener('pointerlockchange', updatePointerLock)
-    document.addEventListener('mousemove', handleMouseMove)
-    window.addEventListener('keydown', handleKeyDown)
-    window.addEventListener('keyup', handleKeyUp)
-    window.addEventListener('blur', clearKeys)
-    updatePointerLock()
-    return () => {
-      if (walkLock.request === requestPointerLock) walkLock.request = null
-      canvas.removeEventListener('click', capturePointer)
-      document.removeEventListener('pointerlockchange', updatePointerLock)
-      document.removeEventListener('mousemove', handleMouseMove)
-      window.removeEventListener('keydown', handleKeyDown)
-      window.removeEventListener('keyup', handleKeyUp)
-      window.removeEventListener('blur', clearKeys)
-    }
-  }, [camera, invalidate, renderer, setWalkMode, setWalkPointerLocked])
-
-  useEffect(() => {
-    const entering = navigationMode === 'walk' && previousMode.current !== 'walk'
-    const leaving = navigationMode === 'orbit' && previousMode.current !== 'orbit'
-    previousMode.current = navigationMode
-    const controls = controlsRef.current
-    if (entering) {
-      if (controls) controls.enabled = false
-      const rotation = new Euler().setFromQuaternion(camera.quaternion, 'YXZ')
-      yaw.current = rotation.y
-      pitch.current = clampWalkPitch(rotation.x)
-      camera.rotation.set(pitch.current, yaw.current, 0, 'YXZ')
-      const landing = findInitialLanding()
-      if (landing === null) {
-        setWalkMode(false)
-        return
-      }
-      camera.position.set(landing.x, landing.y + WALK_EYE_HEIGHT, landing.z)
-      grounded.current = true
-      invalidate()
-      return
-    }
-    if (!leaving) return
-    keys.current.clear()
-    grounded.current = true
-    if (document.pointerLockElement === renderer.domElement) document.exitPointerLock()
-    if (controls) {
-      camera.getWorldDirection(scratchDirection.current)
-      controls.target.copy(camera.position).addScaledVector(scratchDirection.current, 5)
-      controls.enabled = true
-      controls.update()
-    }
-    invalidate()
-  }, [camera, controlsRef, findInitialLanding, invalidate, navigationMode, renderer, setWalkMode])
-
-  useFrame((_, frameDelta) => {
-    const input = walkInput(keys.current)
-    const movingHorizontally = input.forward !== 0 || input.right !== 0
-    const movingVertically = input.vertical !== 0
-    const moving = movingHorizontally || movingVertically
-    if (navigationMode === 'orbit') {
-      const controls = controlsRef.current
-      if (!controls || !moving) return
-      camera.getWorldDirection(keyboardForward.current)
-      keyboardForward.current.y = 0
-      if (keyboardForward.current.lengthSq() < 1e-8) keyboardForward.current.set(0, 0, -1)
-      else keyboardForward.current.normalize()
-      keyboardRight.current.crossVectors(keyboardForward.current, camera.up).normalize()
-      const maxSpeed = sceneBounds
-        ? Math.max(MAX_ORBIT_KEY_SPEED, sceneBounds.getSize(new Vector3()).length() * 0.15)
-        : MAX_ORBIT_KEY_SPEED
-      const speed = Math.min(
-        maxSpeed,
-        Math.max(WALK_SPEED, camera.position.distanceTo(controls.target) * 0.75),
-      )
-      const distance = speed * Math.min(frameDelta, 0.05)
-      keyboardTranslation.current.set(0, input.vertical * distance, 0)
-        .addScaledVector(keyboardForward.current, input.forward * distance)
-        .addScaledVector(keyboardRight.current, input.right * distance)
-      camera.position.add(keyboardTranslation.current)
-      controls.target.add(keyboardTranslation.current)
-      controls.update()
-      invalidate()
-      return
-    }
-    if (!pointerLocked.current || sceneBounds === null) return
-    if (!moving) {
-      if (!grounded.current && settleToFloor()) camera.updateMatrixWorld()
-      return
-    }
-    const direction = walkDirection(yaw.current, input)
-    const delta = Math.min(frameDelta, 0.05)
-    if (movingHorizontally) {
-      const distance = WALK_SPEED * delta
-      moveHorizontally(direction.x * distance, direction.z * distance)
-    }
-    if (movingVertically) {
-      camera.position.y = Math.max(
-        sceneBounds.min.y + WALK_EYE_HEIGHT,
-        camera.position.y + input.vertical * WALK_VERTICAL_SPEED * delta,
-      )
-      grounded.current = false
-    } else if (!grounded.current) {
-      settleToFloor()
-    }
-    camera.updateMatrixWorld()
-    invalidate()
-  })
-
-  return null
-}
-
 function MiniMapPosePublisher({
   navigationMode,
   controlsRef,
@@ -3590,10 +3178,10 @@ function Viewer({
         maxPolarAngle={MAX_POLAR_ANGLE}
         onChange={lockCameraUp}
       />
-      <WalkModeController
+      <WalkController
         models={frameModels}
-        clipping={clipping && clippingPlanes.length > 0}
-        clippingPlanes={clippingPlanes}
+        clippingPlanes={clipping ? clippingPlanes : NO_PLANES}
+        exploded={explodeGap > 0}
         sceneBounds={sceneBounds}
         controlsRef={controlsRef}
       />

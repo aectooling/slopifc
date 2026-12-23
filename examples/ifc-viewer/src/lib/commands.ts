@@ -7,6 +7,7 @@ import { compareStore } from '../stores/compare-store'
 import { editStore } from '../stores/edit-store'
 import { closePopover, openDialog, openInspector, openNav, openPalette, toggleInspector, toggleNav, uiStore } from '../stores/ui-store'
 import { viewerStore } from '../stores/viewer-store'
+import { walkActions, walkStore } from '../stores/walk-store'
 import type { ViewerTool } from '../types'
 import { canDelete, enqueueHistory, openExport, requestDelete } from './edit-actions'
 import { fulfillEditFocus, requestEditFocus } from './edit-focus'
@@ -30,6 +31,8 @@ export type Command = {
   capture?: true
   /** Extra words the palette matches. */
   keywords?: string
+  /** One line on what a toolbar tool is for, in its hint. */
+  hint?: string
   /** Left out of the palette: it is the palette, or makes no sense from it. */
   palette?: false
   /** Offered in the palette only while this holds (the key still works without it). */
@@ -50,9 +53,6 @@ export function chooseTool(tool: ViewerTool) {
   if (next === 'build') enterBuild()
   else viewer.setTool(next)
 }
-
-/** Walk asks for pointer lock when it starts from a key; the walk controller fills this in. */
-export const walkLock: { request: (() => void) | null } = { request: null }
 
 /** A Section box drag in progress: Esc puts the box back where the drag started. Setting it tells the Esc hint. */
 const dragListeners = new Set<() => void>()
@@ -188,19 +188,19 @@ function step(delta: 1 | -1) {
 export const COMMANDS: readonly Command[] = [
   { id: 'palette.open', label: 'Command palette', key: 'Mod+K', capture: true, palette: false, enabled: () => true, run: openPalette },
   { id: 'find.list', label: 'Find in list', key: '/', palette: false, keepsDraft: true, enabled: hasModel, run: findInFrontList },
-  { id: 'tool.select', label: 'Select', key: 'V', enabled: hasModel, run: () => chooseTool('select') },
-  { id: 'tool.measure', label: 'Measure', key: 'M', keywords: 'distance dimension', enabled: () => anyVisible() && !sceneBusy(), run: () => chooseTool('measure') },
-  { id: 'tool.section', label: 'Section', key: 'X', keywords: 'cut clip box', enabled: () => !!viewer().model, run: () => chooseTool('section') },
+  { id: 'tool.select', label: 'Select', key: 'V', hint: 'Click an element, or drag a window over several.', enabled: hasModel, run: () => chooseTool('select') },
+  { id: 'tool.measure', label: 'Measure', key: 'M', hint: 'Clear spans and edge lengths under the cursor.', keywords: 'distance dimension', enabled: () => anyVisible() && !sceneBusy(), run: () => chooseTool('measure') },
+  { id: 'tool.section', label: 'Section', key: 'X', hint: 'Cut the model with a box. Drag its faces.', keywords: 'cut clip box', enabled: () => !!viewer().model, run: () => chooseTool('section') },
   {
-    id: 'tool.walk', label: 'Walk', key: 'Space', enabled: anyVisible,
+    id: 'tool.walk', label: 'Walk', key: 'Space', hint: 'Walk or fly through the model. Space starts where you point.', keywords: 'fly navigate first person tour', enabled: anyVisible,
     run: event => {
-      const entering = viewer().tool !== 'walk'
-      chooseTool('walk')
-      if (entering && event && viewer().tool === 'walk') walkLock.request?.()
+      if (viewer().tool === 'walk') chooseTool('walk')
+      // The key starts where the cursor points; the button, where the view looks.
+      else walkActions.enter?.(event ? 'pointer' : 'view')
     },
   },
-  { id: 'tool.build', label: 'Build', key: 'B', keywords: 'author draw wall door window slab roof room curtain', enabled: () => !!viewer().activeModelId, run: () => chooseTool('build') },
-  { id: 'view.fit', label: 'Fit selection or all', key: 'F', keywords: 'zoom frame', keepsDraft: true, enabled: hasModel, run: () => hasSelection() ? viewer().requestFocusSelected() : viewer().requestFit() },
+  { id: 'tool.build', label: 'Build', key: 'B', hint: 'Draw walls, openings, slabs, roofs and rooms.', keywords: 'author draw wall door window slab roof room curtain', enabled: () => !!viewer().activeModelId, run: () => chooseTool('build') },
+  { id: 'view.fit', label: 'Fit selection or all', key: 'F', hint: 'Frame the selection, or the whole model.', keywords: 'zoom frame', keepsDraft: true, enabled: hasModel, run: () => hasSelection() ? viewer().requestFocusSelected() : viewer().requestFit() },
   { id: 'view.fit-all', label: 'Fit all', key: 'Shift+F', keywords: 'zoom frame', keepsDraft: true, enabled: hasModel, run: () => viewer().requestFit() },
   { id: 'view.hide', label: 'Hide', key: 'H', enabled: hasSelection, run: () => viewer().hide(selectionRefs()) },
   { id: 'view.isolate', label: 'Isolate', key: 'I', enabled: hasSelection, run: () => viewer().isolate(selectionIsolated() ? null : selectionRefs()) },
@@ -290,7 +290,8 @@ export function escStep(): EscStep | null {
   if (v.tool === 'build' && hasTypedValue(authoring)) return { hint: 'Esc revert', run: revertTypedValue }
   if (hasDraft(authoring)) return { hint: 'Esc cancel', run: cancelDraft }
   if (sectionDrag.cancel) return { hint: 'Esc cancel', run: sectionDrag.cancel }
-  if (v.tool === 'walk' && v.walkPointerLocked) return { hint: 'Esc release · Space exit', run: () => document.exitPointerLock() }
+  if (v.tool === 'walk' && walkStore.getState().map) return { hint: 'Esc close map', run: () => walkStore.setState({ map: false }) }
+  if (v.tool === 'walk' && v.walkPointerLocked) return { hint: 'Esc free cursor', run: () => document.exitPointerLock() }
   if (v.tool !== 'select') return { hint: `Esc exit ${TOOL_LABEL[v.tool]}`, run: () => v.setTool('select') }
   const clash = useClashStore.getState()
   const compare = compareStore.getState()

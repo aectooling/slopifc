@@ -9,11 +9,15 @@ import { useEscHint } from '../hooks/use-keys'
 import { command, commandTitle, selectionIsolated, typedDimension } from '../lib/commands'
 import { productCategory } from '../lib/byog-preview'
 import { firstInstanceForExpressID, levelNameForExpressID, metadataTextForExpressID } from '../lib/model-lookup'
+import { topRung, WALK_SPEEDS, type WalkGait } from '../lib/walk-navigation'
+import { useWalkStoreys } from '../lib/walk-storeys'
+import { formatElevation } from '../lib/model-tree'
 import { fieldsForTool } from '../lib/shell-fields'
 import { useClashStore } from '../stores/clash-store'
 import { authoringStore, chooseStorey, hasTypedValue, hud, isHosted, isPick, isWall, setRoomMode, useAuthoring, type Dimension } from '../stores/authoring-store'
 import { openInspector, togglePopover, useUiStore } from '../stores/ui-store'
 import { clipShown, cutShown, useViewerStore, viewerStore } from '../stores/viewer-store'
+import { changeSpeed, currentRung, currentSpeed, useWalk, walkActions } from '../stores/walk-store'
 import { buildElementName } from './build-elements'
 import { SMALL_ICON } from './icons'
 import { useContextKind, type ContextKind } from './shell-actions'
@@ -44,13 +48,64 @@ function Readout() {
   return <output ref={hud} className="c data readout" aria-live="off" />
 }
 
+const WALK_HINTS: Record<WalkGait, readonly (readonly [string, string])[]> = {
+  walk: [['Shift', 'run'], ['Click', 'go there'], ['E', 'fly']],
+  fly: [['Shift', 'boost'], ['Click', 'go near'], ['Q', 'land']],
+}
+/** A bar button must not keep the keyboard: W, A, S and D belong to the view. */
+const toView = () => document.querySelector<HTMLElement>('.frame-canvas')?.focus({ preventScroll: true })
+
+/** The storey underfoot, and the menu to go to another. */
+function StoreyMenu() {
+  const { list, current } = useWalkStoreys()
+  const open = useUiStore(state => state.popover === 'menu:storey')
+  const menu = useRef<HTMLDivElement>(null)
+  useEffect(() => { if (open) menu.current?.querySelector<HTMLElement>('[aria-checked="true"], button')?.focus() }, [open])
+  if (list.length < 2) return null
+  const keys = (event: KeyboardEvent) => {
+    const step = event.key === 'ArrowDown' ? 1 : event.key === 'ArrowUp' ? -1 : 0
+    if (!step) return
+    event.preventDefault()
+    const items = [...menu.current?.querySelectorAll<HTMLElement>('button') ?? []]
+    items[(items.indexOf(document.activeElement as HTMLElement) + step + items.length) % items.length]?.focus()
+  }
+  return <span className="c storey">
+    <button type="button" aria-label="Storey" aria-haspopup="menu" aria-expanded={open} data-popover-trigger="menu:storey" title="Storey  PageUp, PageDown" onClick={() => togglePopover('menu:storey')}>
+      <span className="ell">{current?.label || 'Storey'}</span><ChevronDown {...SMALL_ICON} /></button>
+    {open && <div ref={menu} role="menu" aria-label="Storeys" className="pop menu storey-menu" onKeyDown={keys}>
+      {[...list].reverse().map(storey => <button key={storey.key} type="button" role="menuitemradio" aria-checked={storey === current} tabIndex={-1} className="menu-item"
+        onClick={() => { togglePopover('menu:storey'); walkActions.goToElevation?.(storey.elevation); toView() }}>{storey.label || 'Unnamed'}<span className="k">{formatElevation(storey.ifcElevation)}</span></button>)}
+    </div>}
+  </span>
+}
+
+/** Walk (spec 3.6): on foot or flying, how fast, what the keys do, and the storey. The toolbar names the tool. */
 function Walk({ fit }: { fit: Fit }) {
   const locked = useViewerStore(state => state.walkPointerLocked)
+  const gait = useWalk(state => state.gait)
+  const rung = useWalk(currentRung)
+  const speed = useWalk(currentSpeed)
+  const boost = useWalk(state => state.boost)
+  const dragLook = useWalk(state => state.dragLook)
+  const top = topRung(gait)
+  const hint = useEscHint()
+  const change = (delta: number) => { changeSpeed(delta); toView() }
+  const move = (next: WalkGait) => { walkActions.setGait?.(next); toView() }
   return <>
-    <Name fit={fit}>Walk</Name>
-    <span className="c fill" role="status" aria-live="polite"><span className="ell">{locked
-      ? <><span className="data">W A S D</span> <span className="mute">move</span> <span className="data">Q E</span> <span className="mute">down, up · mouse look</span></>
-      : 'Walk paused · Click the model to look'}</span></span>
+    <span className="c" title={fit > 0 && hint ? hint : undefined}><span className="seg" role="group" aria-label="Movement">
+      <button type="button" aria-pressed={gait === 'walk'} title="On foot: walls and edges stop you" onClick={() => move('walk')}>Walk</button>
+      <button type="button" aria-pressed={gait === 'fly'} title="Through the air and through walls  E" onClick={() => move('fly')}>Fly</button>
+    </span></span>
+    <span className="c speed" role="group" aria-label="Speed" title="Speed  wheel">
+      <button type="button" aria-label="Slower" disabled={rung === 0} onClick={() => change(-1)}>−</button>
+      <span className="ladder" aria-hidden="true">{WALK_SPEEDS.slice(0, top + 1).map((value, i) => <i key={value} className={i <= rung ? 'on' : ''} style={{ height: 4 + i * 10 / top }} />)}</span>
+      <output className={boost ? 'data boost' : 'data'}>{speed} m/s</output>
+      <button type="button" aria-label="Faster" disabled={rung === top} onClick={() => change(1)}>+</button>
+    </span>
+    {fit < 2 && <span className="c walk-hints">{locked
+      ? WALK_HINTS[gait].map(([key, action]) => <span key={key}><kbd>{key}</kbd> {action}</span>)
+      : dragLook ? 'Drag to look · Click to go there' : 'Click the view to look around'}</span>}
+    <StoreyMenu />
     <Esc fit={fit} />
   </>
 }
@@ -263,11 +318,12 @@ const ContextBar = forwardRef<HTMLDivElement, { maxWidth: number }>(function Con
   const selected = useViewerStore(state => state.models.reduce((count, entry) => count + entry.selected.size, 0))
   const clashKey = useClashStore(state => state.focus?.entry.key), resultKey = useResultStore(state => state.focus?.key)
   const result = clashKey ?? resultKey
+  const walk = useWalk(state => `${state.gait}:${state.dragLook}`), locked = useViewerStore(state => state.walkPointerLocked), storey = useWalkStoreys().current?.key
   const [readout, setReadout] = useState(false)
   const [fit, setFit] = useState<Fit>(0)
   const own = useRef<HTMLDivElement | null>(null)
   // Start from the full bar whenever the room or the content changes, then step down while it overflows.
-  const key = `${maxWidth}:${kind}:${content}:${selected}:${readout}:${result}`
+  const key = `${maxWidth}:${kind}:${content}:${selected}:${readout}:${result}${kind === 'walk' ? `:${walk}:${locked}:${storey}` : ''}`
   useLayoutEffect(() => { setFit(0) }, [key])
   useLayoutEffect(() => {
     const bar = own.current

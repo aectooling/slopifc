@@ -3,6 +3,7 @@ import { COMMANDS, canRun, command, drafting, escStep, eventKey, historyCancelsD
 import { getFieldDrafts } from '../lib/edit-draft-state'
 import { fulfillEditFocus, requestEditFocus } from '../lib/edit-focus'
 import { modalDialogOpen } from '../lib/modal'
+import { stepStorey } from '../lib/walk-storeys'
 import { authoringStore } from '../stores/authoring-store'
 import { useClashStore } from '../stores/clash-store'
 import { compareStore } from '../stores/compare-store'
@@ -10,6 +11,7 @@ import { editStore } from '../stores/edit-store'
 import { useImportPreview } from '../stores/import-preview-store'
 import { closePopover, openInspector, openNav, uiStore } from '../stores/ui-store'
 import { viewerStore } from '../stores/viewer-store'
+import { walkActions, walkStore } from '../stores/walk-store'
 
 /** The physical keys that move the camera in Walk; whatever they type, they are never shortcuts (R6). */
 const MOVEMENT_CODES = new Set(['KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyQ', 'KeyE'])
@@ -89,6 +91,18 @@ function editKey(event: KeyboardEvent) {
   }
 }
 
+/** Walk's own keys; every other letter is left to the camera (spec 3.6). */
+function walkKey(key: string, event: KeyboardEvent) {
+  if (key === 'PageUp' || key === 'PageDown') stepStorey(key === 'PageUp' ? 1 : -1)
+  else if (key === 'M') {
+    if (event.repeat) return
+    // The map needs the cursor; closing it hands the mouse back to the view.
+    if (walkStore.getState().map) { walkStore.setState({ map: false }); walkActions.lock?.() }
+    else { walkStore.setState({ map: true }); if (document.pointerLockElement) document.exitPointerLock() }
+  } else return
+  event.preventDefault()
+}
+
 function run(id: string, event?: KeyboardEvent) {
   runCommand(command(id), event)
 }
@@ -119,7 +133,7 @@ function plainKey(event: KeyboardEvent) {
     return
   }
   if (event.ctrlKey || event.metaKey || MOVEMENT_CODES.has(event.code)) return
-  if (textControl(event.target) || (event.target instanceof Element && event.target.closest('dialog,[role="dialog"]'))) return
+  if (textControl(event.target) || (event.target instanceof Element && event.target.closest('dialog,[role="dialog"],[role="listbox"],[role="combobox"]'))) return
   // An open popover or menu takes the keys until it closes (Esc).
   if (uiStore.getState().popover) return
   const key = eventKey(event)
@@ -132,8 +146,7 @@ function plainKey(event: KeyboardEvent) {
     run('tool.walk', event)
     return
   }
-  // In Walk the letters are the camera's (spec 3.6).
-  if (walking) return
+  if (walking) { walkKey(key, event); return }
   // Delete acts on the selection from the canvas, the page or the model tree (spec 3.4).
   if (key === 'Delete' && !canvasTarget(event.target) && !(event.target instanceof Element && event.target.closest('[role="tree"]'))) return
   const found = COMMANDS.find(item => item.key === key && !item.capture)
@@ -161,7 +174,7 @@ export function useKeys() {
   }, [])
 }
 
-const stores = [uiStore, viewerStore, authoringStore, useClashStore, compareStore] as const
+const stores = [uiStore, viewerStore, walkStore, authoringStore, useClashStore, compareStore] as const
 function subscribe(listener: () => void) {
   const stops = [...stores.map(store => store.subscribe(listener)), sectionDrag.subscribe(listener)]
   return () => stops.forEach(stop => stop())

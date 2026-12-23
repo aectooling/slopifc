@@ -5,6 +5,7 @@ import { materialDiagramColors } from '../lib/material-legend'
 import { compareStore, useCompareStore } from '../stores/compare-store'
 import { useUiStore } from '../stores/ui-store'
 import { clipShown, useViewerStore } from '../stores/viewer-store'
+import { useWalk, walkTip } from '../stores/walk-store'
 import MiniMap from './MiniMap'
 
 const NO_MATERIAL_COLORS: ReadonlyMap<string, string> = new Map()
@@ -12,6 +13,7 @@ const NO_MATERIAL_COLORS: ReadonlyMap<string, string> = new Map()
 /** The full-bleed canvas host, with the scene's own overlays and the empty state. */
 export default function ViewportPanel({ onOpenFile, onNewIfc }: { onOpenFile: () => void; onNewIfc: () => void }) {
   const showMinimap = useUiStore(state => state.showMinimap)
+  const largeMap = useWalk(state => state.map), coach = useWalk(state => state.coach)
   const comparing = useCompareStore(state => state.active)
   const {
     models, activeModelId, loading, clipping, cropBounds,
@@ -39,11 +41,15 @@ export default function ViewportPanel({ onOpenFile, onNewIfc }: { onOpenFile: ()
     <main aria-label="Model viewport" className="frame-canvas" tabIndex={-1} data-camera-projection={cameraProjection} data-display-mode={displayMode} data-lens={lens}>
       <Viewer materialColors={materialColors} />
       {walking && walkPointerLocked && <div className="pointer-events-none absolute top-1/2 left-1/2 z-3 size-1.5 -translate-x-1/2 -translate-y-1/2 border border-paper bg-ink" aria-hidden="true" />}
+      {walking && <div ref={walkTip} className="walk-tip" hidden aria-hidden="true" />}
+      {walking && coach && <p className="walk-coach" role="status">Drag to look · Tap to go there</p>}
       {hasVisibleModel && (showMinimap || walking) && <MiniMap
         models={models}
         activeModelId={activeModelId}
         explodeGap={explodeGap}
         cropBounds={clipping ? cropBounds : null}
+        walking={walking}
+        large={walking && largeMap}
       />}
       {models.length === 0 && !loading && !comparing && <div className="empty-state">
         <span className="type-label text-mute">slopifc</span>

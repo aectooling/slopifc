@@ -682,6 +682,7 @@ export function createViewerStore(loader: IfcLoader = loadIfc) {
                 return {
                   ...modelsPatch(models, active?.id ?? null),
                   ...(models.length === 0 ? { workspaceOffset: null } : {}),
+                  ...(models.some(entry => entry.visible) ? {} : leaveViewTools(state)),
                   loading: null,
                 }
               })
@@ -888,7 +889,7 @@ export function createViewerStore(loader: IfcLoader = loadIfc) {
             : models.find((entry) => entry.id === current.activeModelId)
           if (models.length === 0) {
             return { ...modelsPatch(models, null), ...initialWorkspaceView(), workspaceOffset: null, primarySelection: null,
-              ...(abortingActive ? { loading: null } : {}),
+              ...(abortingActive ? { loading: null } : {}), ...leaveViewTools(current),
               reviewResetToken: current.reviewResetToken + 1, viewEpoch: current.viewEpoch + 1, fitToken: current.fitToken + 1 }
           }
           return {
@@ -1096,7 +1097,8 @@ export function createViewerStore(loader: IfcLoader = loadIfc) {
       toggleGridAxes: () => set((state) => ({ showGridAxes: !state.showGridAxes })),
       toggleLevelDatums: () => set((state) => ({ showLevelDatums: !state.showLevelDatums })),
       setExplodeGap: (gap) => set((state) => (
-        Number.isFinite(gap) ? { explodeGap: Math.max(0, Math.min(MAX_EXPLODE_GAP, gap)) } : state
+        // The floors move apart from under a walker, so Walk ends.
+        Number.isFinite(gap) ? { ...leaveWalk(state), explodeGap: Math.max(0, Math.min(MAX_EXPLODE_GAP, gap)) } : state
       )),
       refreshIssueMarkers: () => set(state => ({ issueMarkerToken: state.issueMarkerToken + 1 })),
       setGhost: enabled => set(state => ({ ghost: enabled && (!!state.primarySelection || state.lens === 'clash') })),

@@ -1,6 +1,7 @@
 import { sceneTheme as theme } from '../lib/scene-theme'
-import { Check, ChevronDown, ChevronUp, Maximize2 } from 'lucide-react'
+import { Check, ChevronDown, ChevronUp, Expand, Maximize2, X } from 'lucide-react'
 import * as Select from '@radix-ui/react-select'
+import { walkStore } from '../stores/walk-store'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { CropBounds, ViewerModel } from '../types'
 import {
@@ -30,7 +31,17 @@ type MiniMapProps = {
   activeModelId: string | null
   explodeGap: number
   cropBounds: CropBounds | null
+  /** In Walk a click goes to that spot; elsewhere a double-click starts Walk there. */
+  walking: boolean
+  /** The large map: the whole model, over the view. */
+  large: boolean
 }
+
+/** The large map's canvas; the small one is MINIMAP_PIXELS. */
+const LARGE_PIXELS = 1024
+const WHOLE: MiniMapBounds = { minX: -Infinity, maxX: Infinity, minZ: -Infinity, maxZ: Infinity }
+/** A press that moves less than this is a click, not a zoom. */
+const CLICK_SLOP = 4
 
 type MiniMapDrag = {
   pointerId: number
@@ -99,17 +110,18 @@ function drawItems(
 
 function drawBackground(canvas: HTMLCanvasElement, view: MiniMapView): MiniMapTransform {
   const context = canvas.getContext('2d')!
-  const transform = miniMapTransform(view.bounds)
-  context.clearRect(0, 0, MINIMAP_PIXELS, MINIMAP_PIXELS)
+  const pixels = canvas.width
+  const transform = miniMapTransform(view.bounds, pixels, pixels)
+  context.clearRect(0, 0, pixels, pixels)
   context.fillStyle = theme.paper
-  context.fillRect(0, 0, MINIMAP_PIXELS, MINIMAP_PIXELS)
+  context.fillRect(0, 0, pixels, pixels)
   context.strokeStyle = theme.line
   context.lineWidth = theme.stroke
   context.strokeRect(
     MINIMAP_PADDING,
     MINIMAP_PADDING,
-    MINIMAP_PIXELS - MINIMAP_PADDING * 2,
-    MINIMAP_PIXELS - MINIMAP_PADDING * 2,
+    pixels - MINIMAP_PADDING * 2,
+    pixels - MINIMAP_PADDING * 2,
   )
   drawItems(context, view.items, transform, true)
   drawItems(context, view.items, transform, false)
@@ -129,7 +141,8 @@ function drawMarker(
   showCamera: boolean,
 ) {
   const context = canvas.getContext('2d')!
-  context.clearRect(0, 0, MINIMAP_PIXELS, MINIMAP_PIXELS)
+  const pixels = canvas.width
+  context.clearRect(0, 0, pixels, pixels)
   const cropPoints = miniMapCropPoints(cropBounds)
   if (cropPoints.length > 0) {
     context.beginPath()
@@ -147,8 +160,8 @@ function drawMarker(
   }
   if (!showCamera) return
   const projected = projectMiniMapPoint(transform, pose.x, pose.z)
-  const x = Math.max(8, Math.min(MINIMAP_PIXELS - 8, projected.x))
-  const y = Math.max(8, Math.min(MINIMAP_PIXELS - 8, projected.y))
+  const x = Math.max(8, Math.min(pixels - 8, projected.x))
+  const y = Math.max(8, Math.min(pixels - 8, projected.y))
   const directionLength = Math.hypot(pose.directionX, pose.directionZ)
   const directionX = directionLength < 1e-6 ? 0 : pose.directionX / directionLength
   const directionY = directionLength < 1e-6 ? -1 : -pose.directionZ / directionLength
@@ -178,7 +191,10 @@ function drawMarker(
 }
 
 export default function MiniMap(props: MiniMapProps) {
-  const [collapsed, setCollapsed] = useState(false)
+  const { large, walking } = props
+  const [folded, setCollapsed] = useState(false)
+  const collapsed = folded && !large
+  const pixels = large ? LARGE_PIXELS : MINIMAP_PIXELS
   const [selectedLevelKey, setSelectedLevelKey] = useState<string | null>(null)
   const [displayedLevelKey, setDisplayedLevelKey] = useState<string | null>(null)
   const [floorLabel, setFloorLabel] = useState('Floor')
@@ -212,7 +228,7 @@ export default function MiniMap(props: MiniMapProps) {
       floorElevation: selectedElevationRef.current ?? pose.floorElevation,
       focusX: pose.x,
       focusZ: pose.z,
-      extent: manualBoundsRef.current,
+      extent: manualBoundsRef.current ?? (propsRef.current.large ? WHOLE : null),
     })
     if (next == null) return
     const transform = drawBackground(background, next)
@@ -267,7 +283,13 @@ export default function MiniMap(props: MiniMapProps) {
   useEffect(() => {
     dirty.current = true
     scheduleRebuild()
-  }, [manualBounds, props.activeModelId, props.explodeGap, props.models, scheduleRebuild, selectedLevelKey])
+  }, [large, manualBounds, props.activeModelId, props.explodeGap, props.models, scheduleRebuild, selectedLevelKey])
+
+  // Each size starts from its own extent.
+  useEffect(() => setManualBounds(null), [large])
+
+  // However the large map closes, the keys go back to the view.
+  useEffect(() => large ? () => document.querySelector<HTMLElement>('.frame-canvas')?.focus({ preventScroll: true }) : undefined, [large])
 
   useEffect(() => {
     const current = currentView.current
@@ -288,6 +310,8 @@ export default function MiniMap(props: MiniMapProps) {
     scheduled.current = null
   }, [])
 
+  // The storey drawn is the one a click goes to, however high the camera flies above it.
+  const shownElevation = (selectedLevel ?? levelOptions.find(option => option.key === displayedLevelKey))?.elevation
   const jumpToPoint = useCallback((clientX: number, clientY: number) => {
     const marker = markerRef.current
     const current = currentView.current
@@ -297,14 +321,14 @@ export default function MiniMap(props: MiniMapProps) {
     if (rect.width === 0 || rect.height === 0) return
     const point = unprojectMiniMapPoint(
       current.transform,
-      (clientX - rect.left) * (MINIMAP_PIXELS / rect.width),
-      (clientY - rect.top) * (MINIMAP_PIXELS / rect.height),
+      (clientX - rect.left) * (marker.width / rect.width),
+      (clientY - rect.top) * (marker.height / rect.height),
     )
     requestMiniMapJump({
       ...point,
-      floorElevation: selectedLevel?.elevation ?? pose.floorElevation,
+      floorElevation: shownElevation ?? pose.floorElevation,
     })
-  }, [selectedLevel?.elevation])
+  }, [shownElevation])
 
   const pointerPosition = useCallback((element: HTMLElement, clientX: number, clientY: number) => {
     const rect = element.getBoundingClientRect()
@@ -322,8 +346,8 @@ export default function MiniMap(props: MiniMapProps) {
     }
     const rect = element.getBoundingClientRect()
     const end = pointerPosition(element, clientX, clientY)
-    const scaleX = MINIMAP_PIXELS / rect.width
-    const scaleY = MINIMAP_PIXELS / rect.height
+    const scaleX = pixels / rect.width
+    const scaleY = pixels / rect.height
     const bounds = miniMapZoomBounds(
       current.transform,
       { x: drag.startX * scaleX, y: drag.startY * scaleY },
@@ -331,16 +355,17 @@ export default function MiniMap(props: MiniMapProps) {
     )
     setDrag(null)
     if (bounds != null) setManualBounds(bounds)
-  }, [drag, pointerPosition])
+  }, [drag, pixels, pointerPosition])
 
   return (
     <aside
-      className={`pointer-events-none absolute top-[13px] left-[13px] z-4 border border-ink bg-paper phone:top-2 phone:left-2 ${collapsed ? 'w-[58px] phone:w-[62px]' : 'w-[156px]'}`}
+      className={`${large ? 'minimap-large ' : ''}pointer-events-none absolute top-[13px] left-[13px] z-4 border border-ink bg-paper phone:top-2 phone:left-2 ${large ? '' : collapsed ? 'w-[58px] phone:w-[62px]' : 'w-[156px]'}`}
       aria-label="Floor minimap"
     >
       <div className={`pointer-events-auto flex h-6 phone:h-11 items-center justify-between px-2 type-data text-ink ${collapsed ? '' : 'border-b border-ink'}`}>
-        <strong className="type-label phone:hidden">Map</strong>
-        <div className="flex min-w-0 items-center gap-1">
+        {(large || collapsed || !walking) && <strong className="type-label phone:hidden">Map</strong>}
+        {large && <span className="mr-auto ml-3 type-data text-mute phone:ml-0">Pick where to go</span>}
+        <div className={`flex min-w-0 items-center gap-1 ${walking && !large && !collapsed ? 'flex-1 [&>:nth-child(2)]:ml-auto' : ''}`}>
           {levelOptions.length > 0
             ? <Select.Root
                 value={selectedLevel?.key ?? displayedLevelKey ?? ''}
@@ -377,9 +402,16 @@ export default function MiniMap(props: MiniMapProps) {
             title="Reset minimap extent"
             onClick={() => setManualBounds(null)}
           ><Maximize2 size={11} /></button>}
-          <button
+          {walking && !collapsed && <button
             type="button"
             className="pointer-events-auto grid size-4 phone:size-11 shrink-0 cursor-pointer place-items-center border-0 bg-transparent p-0 text-ink hover:bg-wash hover:text-ink"
+            aria-label={large ? 'Close large map' : 'Large map'}
+            title={large ? 'Close  M' : 'Large map  M'}
+            onClick={() => walkStore.setState({ map: !large })}
+          >{large ? <X size={12} /> : <Expand size={11} />}</button>}
+          {!large && <button
+            type="button"
+            className={`pointer-events-auto grid size-4 phone:size-11 shrink-0 cursor-pointer place-items-center border-0 bg-transparent p-0 text-ink hover:bg-wash hover:text-ink ${walking && !collapsed ? 'phone:hidden' : ''}`}
             aria-controls="floor-minimap-content"
             aria-expanded={!collapsed}
             aria-label={collapsed ? 'Expand minimap' : 'Collapse minimap'}
@@ -387,7 +419,7 @@ export default function MiniMap(props: MiniMapProps) {
             onClick={() => setCollapsed((value) => !value)}
           >
             {collapsed ? <ChevronDown size={12} /> : <ChevronUp size={12} />}
-          </button>
+          </button>}
         </div>
       </div>
       <div
@@ -395,8 +427,8 @@ export default function MiniMap(props: MiniMapProps) {
         className={collapsed ? 'hidden' : 'pointer-events-auto relative aspect-square w-full touch-none cursor-crosshair bg-canvas'}
         role="button"
         tabIndex={0}
-        aria-label="Floor minimap. Drag down and right to zoom. Double-click a location to enter walk mode there."
-        title="Drag down and right to zoom. Double-click to walk from a location."
+        aria-label={`Floor minimap. Drag down and right to zoom. ${walking ? 'Click' : 'Double-click'} a location to walk there.`}
+        title={large ? undefined : `${walking ? 'Click to go there' : 'Double-click to walk there'}. Drag down and right to zoom.`}
         onPointerDown={(event) => {
           if (event.button !== 0) return
           const point = pointerPosition(event.currentTarget, event.clientX, event.clientY)
@@ -417,10 +449,16 @@ export default function MiniMap(props: MiniMapProps) {
         onPointerUp={(event) => {
           if (drag == null || drag.pointerId !== event.pointerId) return
           event.currentTarget.releasePointerCapture(event.pointerId)
+          const end = pointerPosition(event.currentTarget, event.clientX, event.clientY)
+          if (walking && Math.hypot(end.x - drag.startX, end.y - drag.startY) < CLICK_SLOP) {
+            setDrag(null)
+            jumpToPoint(event.clientX, event.clientY)
+            return
+          }
           finishZoom(event.currentTarget, event.clientX, event.clientY)
         }}
         onPointerCancel={() => setDrag(null)}
-        onDoubleClick={(event) => jumpToPoint(event.clientX, event.clientY)}
+        onDoubleClick={(event) => { if (!walking) jumpToPoint(event.clientX, event.clientY) }}
         onKeyDown={(event) => {
           if (event.key !== 'Enter' && event.key !== ' ') return
           event.preventDefault()
@@ -428,8 +466,8 @@ export default function MiniMap(props: MiniMapProps) {
           jumpToPoint(rect.left + rect.width / 2, rect.top + rect.height / 2)
         }}
       >
-        <canvas ref={backgroundRef} width={MINIMAP_PIXELS} height={MINIMAP_PIXELS} className="absolute inset-0 size-full" />
-        <canvas ref={markerRef} width={MINIMAP_PIXELS} height={MINIMAP_PIXELS} className="absolute inset-0 size-full" />
+        <canvas ref={backgroundRef} width={pixels} height={pixels} className="absolute inset-0 size-full" />
+        <canvas ref={markerRef} width={pixels} height={pixels} className="absolute inset-0 size-full" />
         {drag != null && <span
           className="pointer-events-none absolute border border-ink bg-ink/10"
           style={{
