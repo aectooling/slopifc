@@ -9,6 +9,8 @@ const std = @import("std");
 const geom = @import("geom.zig").PolyContext;
 const vec = geom.vec;
 const planar = @import("planar_boolean.zig");
+const bridge_holes = @import("bridge_holes.zig");
+const convex_loop = @import("convex_loop.zig");
 const V = vec.Vec3;
 const P = [2]f64;
 const A = std.mem.Allocator;
@@ -33,6 +35,70 @@ const Loop = struct {
 
 fn leftOf(p: P, q: P) bool {
     return if (p[0] != q[0]) p[0] < q[0] else p[1] < q[1];
+}
+
+/// Bounds the memory for one face, which grows with its corners. A limit in
+/// bytes would let WebAssembly give up earlier, where an arena takes more.
+const max_face_corners = 100_000;
+
+/// Triangles for the corners of `outer` and then of each hole, for faces with
+/// more holes than the bridge search in `bridge_holes.zig` can afford. They
+/// wind with `normal`, for corners that are stored relative to `origin`.
+pub fn triangulateRings(allocator: A, outer: []const V, holes: []const []const V, origin: V, normal: V) error{ OutOfMemory, InvalidPolygon, MeshTooLarge }![]Tri {
+    var corners = outer.len;
+    for (holes) |hole| corners +|= hole.len;
+    if (corners > max_face_corners) return error.MeshTooLarge;
+    // The scratch memory of a product gives nothing back before the product ends.
+    var arena = std.heap.ArenaAllocator.init(@import("preparation_context.zig").targetAllocator());
+    defer arena.deinit();
+    const tris = cutRings(arena.allocator(), outer, holes, origin, normal) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.GeometryTooLarge, error.MeshTooLarge => error.MeshTooLarge,
+        error.BooleanOperationFailed, error.InvalidPolygon => error.InvalidPolygon,
+    };
+    return allocator.dupe(Tri, tris);
+}
+
+/// No triangle is degenerate or turned over and together they are bounded by
+/// the rings, so the holes lie inside the outer ring and apart from each other.
+/// Only a ring that crosses itself does not show in them.
+fn cutRings(a: A, outer: []const V, holes: []const []const V, origin: V, normal: V) (Error || error{ InvalidPolygon, MeshTooLarge })![]const Tri {
+    var drop: usize = 0;
+    for (1..3) |k| if (@abs(normal[k]) > @abs(normal[drop])) {
+        drop = k;
+    };
+    const next = (drop + 1) % 3;
+    const last = (drop + 2) % 3;
+    const axes: [2]usize = if (normal[drop] > 0) .{ next, last } else .{ last, next };
+
+    var points: std.ArrayList(V) = .empty;
+    var edges: std.ArrayList(planar.Edge) = .empty;
+    var budget: planar.Budget = .{ .scratch = a };
+    for (0..holes.len + 1) |r| {
+        const corners = if (r == 0) outer else holes[r - 1];
+        const first: u32 = @intCast(points.items.len);
+        const ring = try a.alloc(P, corners.len);
+        for (corners, ring) |p, *flat| {
+            var stored: V = undefined;
+            for (&stored, p, origin) |*value, coordinate, start| value.* = @as(f32, @floatCast(coordinate - start));
+            try points.append(a, stored);
+            flat.* = .{ stored[axes[0]], stored[axes[1]] };
+        }
+        const convex = convex_loop.weakConvexWinding(ring) != null;
+        if (!convex) try budget.chargePairs(ring.len, ring.len);
+        var work = bridge_holes.max_work;
+        try bridge_holes.validateSimple(0, ring, convex, &work);
+        var area: f64 = 0;
+        for (ring, 0..) |p, i| area += orient(ring[0], p, ring[(i + 1) % ring.len]);
+        const forward = (area > 0) == (r == 0);
+        for (0..ring.len) |i| {
+            const from = first + @as(u32, @intCast(i));
+            const to = first + @as(u32, @intCast((i + 1) % ring.len));
+            try edges.append(a, .{ .face = 0, .from = if (forward) from else to, .to = if (forward) to else from });
+        }
+    }
+    std.mem.sort(planar.Edge, edges.items, {}, planar.Edge.undirected);
+    return triangulate(a, &budget, points.items, axes, edges.items);
 }
 
 /// `edges` are sorted by their undirected end points. `axes` are the two
@@ -255,8 +321,9 @@ const Triangulator = struct {
         }
         for (convex, 0..) |*c, i| c.* = self.corner(prev[i], @intCast(i), next[i]) > 0;
         // Only these can lie in an ear. Corners never stop being convex.
-        var hollow: std.ArrayList(u32) = .empty;
-        for (convex, 0..) |c, i| if (!c) try hollow.append(self.a, @intCast(i));
+        var hollow: std.ArrayList(Hollow) = .empty;
+        for (convex, 0..) |c, i| if (!c) try hollow.append(self.a, .{ .x = self.flat[ring[i]][0], .at = @intCast(i) });
+        std.mem.sort(Hollow, hollow.items, {}, Hollow.before);
         var left = n;
         var misses: u32 = 0;
         var i: u32 = 0;
@@ -290,13 +357,30 @@ const Triangulator = struct {
         return orient(self.flat[ring[p]], self.flat[ring[i]], self.flat[ring[q]]);
     }
 
-    fn isEar(self: *Triangulator, p: u32, i: u32, q: u32, convex: []const bool, hollow: []const u32) Error!bool {
+    /// A corner that is not convex, in the order of its first coordinate.
+    const Hollow = struct {
+        x: f64,
+        at: u32,
+
+        fn before(_: void, a: Hollow, b: Hollow) bool {
+            return a.x < b.x;
+        }
+
+        fn against(x: f64, item: Hollow) std.math.Order {
+            return std.math.order(x, item.x);
+        }
+    };
+
+    fn isEar(self: *Triangulator, p: u32, i: u32, q: u32, convex: []const bool, hollow: []const Hollow) Error!bool {
         const ring = self.ring.items;
         const a = self.flat[ring[p]];
         const b = self.flat[ring[i]];
         const c = self.flat[ring[q]];
-        try self.budget.charge(hollow.len + 1);
-        for (hollow) |k| {
+        const first = std.sort.lowerBound(Hollow, hollow, @min(a[0], b[0], c[0]), Hollow.against);
+        const count = std.sort.upperBound(Hollow, hollow[first..], @max(a[0], b[0], c[0]), Hollow.against);
+        try self.budget.charge(count + 1);
+        for (hollow[first..][0..count]) |item| {
+            const k = item.at;
             const node = ring[k];
             if (convex[k] or node == ring[p] or node == ring[i] or node == ring[q]) continue;
             const w = self.flat[node];

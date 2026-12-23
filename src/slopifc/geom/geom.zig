@@ -12,7 +12,6 @@ const entity_mod = @import("../parser/entity_instance.zig");
 const taxonomy_mod = @import("taxonomy.zig");
 const vec = @import("vec.zig");
 const render_rounding = @import("render_rounding.zig");
-const hole_separation_limits = @import("hole_separation_limits.zig");
 const mapping_mod = @import("mapping.zig");
 const scope_mod = @import("scope.zig");
 const void_graph_mod = @import("void_graph.zig");
@@ -376,13 +375,17 @@ fn checkExtrudeCoordinatesWithPrecision(alloc: std.mem.Allocator, points: []cons
     if (!try sourceRingResolvesRounding(alloc, points, sweep, normal, tolerance, precision, used_precision)) return error.IncompleteGeometry;
 }
 
-pub fn checkExtrudeHoleSeparation(alloc: std.mem.Allocator, outer: []const taxonomy_mod.Point3, holes: []const []const taxonomy_mod.Point3, dir: taxonomy_mod.Vec3, depth: f64) error{ OutOfMemory, IncompleteGeometry }!void {
+/// Edges are paired along one axis only, so a slab with 1,000 round holes
+/// compares some 5,000,000 pairs, nearly all of them far apart.
+const max_hole_edge_pairs = 1 << 26;
+
+pub fn checkExtrudeHoleSeparation(alloc: std.mem.Allocator, outer: []const taxonomy_mod.Point3, holes: []const []const taxonomy_mod.Point3, dir: taxonomy_mod.Vec3, depth: f64) error{ OutOfMemory, GeometryTooLarge, IncompleteGeometry }!void {
     if (holes.len == 0) return;
     const unit = vec.normalize(dir) orelse return;
     const sweep = vec.scale(unit, depth);
     var count = outer.len;
-    for (holes) |hole| count = std.math.add(usize, count, hole.len) catch return error.IncompleteGeometry;
-    if (count > 100_000) return error.IncompleteGeometry;
+    for (holes) |hole| count = std.math.add(usize, count, hole.len) catch return error.GeometryTooLarge;
+    if (count > 100_000) return error.GeometryTooLarge;
     var max_error: f64 = 0;
     var reference: ?taxonomy_mod.Point3 = null;
     var low: [3]f64 = @splat(std.math.inf(f64));
@@ -426,7 +429,8 @@ pub fn checkExtrudeHoleSeparation(alloc: std.mem.Allocator, outer: []const taxon
         for (segments[i + 1 ..]) |other| {
             if (other.low - segment.high > tolerance) break;
             comparisons += 1;
-            if (comparisons > hole_separation_limits.max_comparisons) return error.IncompleteGeometry;
+            if (comparisons > max_hole_edge_pairs) return error.GeometryTooLarge;
+            if (comparisons % 4096 == 0) if (@import("planar_boolean.zig").cancellation) |token| if (token.load(.monotonic) != 0) return error.OutOfMemory;
             if (segment.ring == other.ring) continue;
             const ring_a = if (segment.ring == 0) outer else holes[segment.ring - 1];
             const ring_b = if (other.ring == 0) outer else holes[other.ring - 1];

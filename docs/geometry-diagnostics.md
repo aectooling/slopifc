@@ -203,10 +203,12 @@ work budget or mesh size limit for one of its items, its per-product scratch or
 mesh byte limit, a curve segment cap, or a coordinate or matrix of that product
 that cannot be represented in the final f32 render data. The product is excluded
 and counted as failed, with a `resource_limit` record naming the product and the
-item being prepared. Final precision or placement proofs that fail exclude the
-product with `invalid_geometry`. The reviewed render-frame displacement and
-distinct-point rejections use `render_precision`/engine; ambiguous source, text
-and planarity failures retain `precision_loss`/unknown. Strict rejects all of these.
+item being prepared. For profiles and faces with thousands of holes see [slabs
+with many holes](opening-performance.md#slabs-with-many-holes). Final precision
+or placement proofs that fail exclude the product with `invalid_geometry`. The
+reviewed render-frame displacement and distinct-point rejections use
+`render_precision`/engine; ambiguous source, text and planarity failures retain
+`precision_loss`/unknown. Strict rejects all of these.
 
 ### Render precision contract
 
