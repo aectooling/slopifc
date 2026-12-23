@@ -7,6 +7,7 @@
 - Grasshopper: Open IFC components on the same file share one model, so a second one costs a check of the file (0.2 s on a 187 MB file) and no memory. Reload, or a file saved again with the same bytes, keeps the model and nothing downstream recomputes. The model stays available while the file is checked.
 - Grasshopper: Open IFC no longer stays at "Reloading" for ever when a part of the previous model fails to close. Errors name the type of the failure and its cause. IFC IDS Check and Write IFC no longer look at files on Rhino's UI thread, and IFC Preview no longer checks and measures its meshes again when only the highlight or the values change.
 - Grasshopper: a property or quantity in money shows its currency, such as `EUR`, instead of `IfcMonetaryUnit #61`.
+- Grasshopper: IFC Preview joins opaque elements of one color for drawing. On a model with 44,000 meshes a frame takes under 1 ms of Rhino's UI thread instead of 500 ms, and 4 ms with a highlight. Each change of colors takes 0.1 s longer, and the joined meshes need 290 MB there. Highlighted, ghosted and other transparent elements are still drawn one by one, so that they look the same.
 - WebAssembly: apps that use the package build with Next.js again, with webpack and Turbopack.
 - WebAssembly: a parser worker or `slopifc.wasm` that does not load is reported with its URL and the cause, a worker
   that never starts no longer hangs the call, and the worker may live on another origin. The README has esbuild and

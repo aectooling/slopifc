@@ -17,13 +17,17 @@ public sealed record PreviewCategory(object Key, string Label);
 public sealed record PreviewMetadata(BakeMetadata[] Bake, PreviewCategory?[] Categories,
     Dictionary<(ModelSession Session, ulong Id), int> Indices, ModelSession[] Sessions);
 
-/// <summary>Owns display materials and the legend conduit, never upstream geometry.</summary>
+/// <summary>Owns display materials, the meshes it joins for drawing and the legend conduit, never upstream geometry.</summary>
 public sealed class IfcPreviewComponent : AsyncComponent<PreviewMetadata>, IGH_BakeAwareObject
 {
     private readonly record struct Item(Mesh Mesh, DisplayMaterial Material, bool Selected, BakeMetadata Metadata, PreviewSwatch Style = PreviewSwatch.Fill);
     private readonly List<Item> items = [];
-    private readonly List<Item> opaqueItems = [];
-    private readonly List<Item> transparentItems = [];
+    /// <summary>How an item is drawn. Opaque items that look the same are drawn as one mesh.</summary>
+    private readonly record struct Appearance(DisplayMaterial Material, bool Selected, bool Shaded, bool Transparent, bool Normals);
+    private readonly List<(Appearance Look, Mesh Mesh)> drawn = [];
+    // The joined meshes and what each was made of, kept while the same mesh items arrive.
+    private List<(List<Mesh> Parts, Mesh Mesh)> joined = [];
+    private const int JoinedVertices = 250_000;
     // Color by → Change: removed, unresolved and unpaired elements draw their feature edges only.
     private readonly List<Item> edgeItems = [];
     private readonly Dictionary<Mesh, Line[]> featureEdges = new(ReferenceEqualityComparer.Instance);
@@ -34,6 +38,11 @@ public sealed class IfcPreviewComponent : AsyncComponent<PreviewMetadata>, IGH_B
     private BoundingBox validBounds = BoundingBox.Empty;
     /// <summary>How often meshes were validated (host checks read it).</summary>
     internal int Validations { get; private set; }
+    /// <summary>The meshes drawn in every frame, and those among them that this component joined (host checks read them).</summary>
+    internal IReadOnlyList<Mesh> DrawnMeshes => drawn.ConvertAll(part => part.Mesh);
+    internal IReadOnlyList<Mesh> JoinedMeshes => joined.ConvertAll(part => part.Mesh);
+    /// <summary>Gets each new mesh before others are joined into it, so that a host check can make a join fail.</summary>
+    internal Action<Mesh>? Joining { get; set; }
     private sealed class CategoryCount(string label, Color color)
     {
         internal readonly string Label = label;
@@ -222,6 +231,7 @@ public sealed class IfcPreviewComponent : AsyncComponent<PreviewMetadata>, IGH_B
             }
             ValidateMeshes(meshes);
             bounds = validBounds;
+            var parts = new List<(Appearance, Mesh)>(flat.Count);
             var at = 0;
             foreach (var branch in meshes.Branches)
             foreach (var goo in branch)
@@ -235,17 +245,17 @@ public sealed class IfcPreviewComponent : AsyncComponent<PreviewMetadata>, IGH_B
                 var color = ghosted ? PreviewColors.Ghost : colors[at];
                 var item = new Item(mesh, Material(color), isSelected, metadata.Bake[indices[(element.Session, element.ExpressId)]], style);
                 items.Add(item);
-                // Partition once per solve, including a transparent Missing color in any mode.
                 if (style is PreviewSwatch.Outline or PreviewSwatch.Dashed or PreviewSwatch.EdgedFill && !isSelected)
                 {
                     edgeItems.Add(item);
                     if (!featureEdges.ContainsKey(mesh)) featureEdges.Add(mesh, FeatureEdges(mesh));
                     if (style == PreviewSwatch.Dashed && !dashedEdges.ContainsKey(mesh)) dashedEdges.Add(mesh, Dashes(featureEdges[mesh], mesh));
                 }
-                if (style is not (PreviewSwatch.Outline or PreviewSwatch.Dashed) || isSelected)
-                    (color.A == 255 || isSelected ? opaqueItems : transparentItems).Add(item);
+                parts.Add((new(item.Material, isSelected, Shaded: style is not (PreviewSwatch.Outline or PreviewSwatch.Dashed) || isSelected,
+                    Transparent: color.A != 255 && !isSelected, Normals: mesh.Normals.Count > 0), mesh));
                 at++;
             }
+            JoinMeshes(parts);
             sessions = metadata.Sessions;
             if (!Live) throw new ObjectDisposedException("IFC model");
             legend = entries;
@@ -278,6 +288,64 @@ public sealed class IfcPreviewComponent : AsyncComponent<PreviewMetadata>, IGH_B
             box.Union(mesh.GetBoundingBox(true));
         }
         (validated, validBounds) = (arrived, box);
+    }
+
+    /// <summary>Joins the opaque meshes that look the same, because Rhino needs about 12 µs to draw a mesh of any size.
+    /// Joined transparent meshes would blend differently, so those are drawn one by one. The highlight is transparent
+    /// too: what is drawn before it shows through and what is drawn after it does not, so no join spans it.
+    /// Without memory for the joined meshes, every item is drawn on its own.</summary>
+    private void JoinMeshes(List<(Appearance Look, Mesh Mesh)> parts)
+    {
+        var groups = new List<(Appearance Look, List<Mesh> Parts)>();
+        var open = new Dictionary<Appearance, (List<Mesh> Parts, int Vertices)>();
+        foreach (var (look, mesh) in parts)
+        {
+            if (look.Selected || look.Transparent)
+            {
+                groups.Add((look, [mesh]));
+                if (look.Selected) open.Clear();
+                continue;
+            }
+            var vertices = mesh.Vertices.Count;
+            if (!open.TryGetValue(look, out var group) || group.Vertices + vertices > JoinedVertices)
+            {
+                group = ([], 0);
+                groups.Add((look, group.Parts));
+            }
+            group.Parts.Add(mesh);
+            open[look] = (group.Parts, group.Vertices + vertices);
+        }
+        var earlier = joined.ToLookup(join => join.Parts[0], ReferenceEqualityComparer.Instance);
+        var unused = joined.Select(join => join.Mesh).ToHashSet<Mesh>(ReferenceEqualityComparer.Instance);
+        joined = [];
+        try
+        {
+            // Opaque meshes first.
+            foreach (var (look, members) in groups.OrderBy(group => group.Look.Transparent))
+            {
+                if (members.Count == 1) { drawn.Add((look, members[0])); continue; }
+                var mesh = earlier[members[0]].FirstOrDefault(join => unused.Contains(join.Mesh) && join.Parts.SequenceEqual(members, ReferenceEqualityComparer.Instance)).Mesh;
+                var isNew = mesh is null;
+                mesh ??= new Mesh();
+                unused.Remove(mesh);
+                joined.Add((members, mesh));
+                if (isNew)
+                {
+                    Joining?.Invoke(mesh);
+                    mesh.Append(members);
+                }
+                if (mesh.Vertices.Count != members.Sum(member => member.Vertices.Count)) throw new OutOfMemoryException();
+                drawn.Add((look, mesh));
+            }
+        }
+        catch (Exception failure)
+        {
+            System.Diagnostics.Trace.TraceWarning("IFC Preview draws its meshes one by one: " + Failures.Describe(failure));
+            ClearJoined();
+            drawn.Clear();
+            drawn.AddRange(parts.OrderBy(part => part.Look.Transparent));
+        }
+        finally { foreach (var mesh in unused) mesh.Dispose(); }
     }
 
     private IGH_Goo?[] IdentityValues(GH_Structure<IGH_Goo>? values, GH_Structure<ElementGoo>? elements, List<ElementGoo> displayed,
@@ -368,10 +436,8 @@ public sealed class IfcPreviewComponent : AsyncComponent<PreviewMetadata>, IGH_B
     }
     private void DrawMeshes(DisplayPipeline display, DisplayMaterial? selected)
     {
-        foreach (var item in opaqueItems)
-            display.DrawMeshShaded(item.Mesh, selected is not null && (item.Selected || Attributes.Selected) ? selected : item.Material);
-        foreach (var item in transparentItems)
-            display.DrawMeshShaded(item.Mesh, selected is not null && Attributes.Selected ? selected : item.Material);
+        foreach (var (look, mesh) in drawn)
+            if (look.Shaded) display.DrawMeshShaded(mesh, selected is not null && (look.Selected || Attributes.Selected) ? selected : look.Material);
     }
     public override void DrawViewportWires(IGH_PreviewArgs args)
     {
@@ -380,8 +446,8 @@ public sealed class IfcPreviewComponent : AsyncComponent<PreviewMetadata>, IGH_B
         args.Display.PushDepthTesting(false);
         try
         {
-            foreach (var item in items)
-                if (item.Selected || Attributes.Selected) args.Display.DrawMeshWires(item.Mesh, args.WireColour_Selected, args.DefaultCurveThickness);
+            foreach (var (look, mesh) in drawn)
+                if (look.Selected || Attributes.Selected) args.Display.DrawMeshWires(mesh, args.WireColour_Selected, args.DefaultCurveThickness);
         }
         finally { args.Display.PopDepthTesting(); }
     }
@@ -439,11 +505,17 @@ public sealed class IfcPreviewComponent : AsyncComponent<PreviewMetadata>, IGH_B
     {
         validated = []; validBounds = BoundingBox.Empty;
         featureEdges.Clear(); dashedEdges.Clear();
+        ClearJoined();
+    }
+    private void ClearJoined()
+    {
+        foreach (var (_, mesh) in joined) mesh.Dispose();
+        joined.Clear();
     }
     private void ClearItems()
     {
         conduit.Enabled = false;
-        items.Clear(); opaqueItems.Clear(); transparentItems.Clear(); edgeItems.Clear();
+        items.Clear(); drawn.Clear(); edgeItems.Clear();
         foreach (var material in materials.Values) material.Dispose();
         materials.Clear(); sessions = []; legend = []; conduit.InvalidateLayout(); bounds = BoundingBox.Empty;
     }

@@ -28,6 +28,7 @@ internal static partial class HostChecks
             CheckFailures(core, folder);
             CheckIdsFile(core, folder);
             CheckPreviewReuse(core, folder);
+            CheckPreviewJoins(core, folder);
             CheckChainedSourceGuard(core, folder);
         }
         finally
@@ -269,6 +270,66 @@ internal static partial class HostChecks
             document.NewSolution(false);
             WaitFor(core, () => Idle(document) && preview.Params.Output[0].VolatileDataCount > 0, document, "preview: new meshes");
             Check(NoErrors(document) && preview.Validations > validations && preview.ClippingBox.IsValid, "preview: new meshes are measured: " + Errors(document));
+        });
+    }
+
+    /// IFC Preview draws one mesh per color, keeps it while its parts stay, and releases it with the preview.
+    private static void CheckPreviewJoins(RhinoCore core, string folder)
+    {
+        var source = CopyDemo(folder, "joins-source.ifc");
+        WithDocument(document =>
+        {
+            var open = Add(document, new OpenIfcComponent());
+            var geometry = Add(document, new GeometryComponent());
+            var select = Add(document, new SelectElementsComponent());
+            var preview = (IfcPreviewComponent)Add(document, new IfcPreviewComponent());
+            SetText(open, 0, source);
+            Wire(open, 0, geometry, 0);
+            Wire(open, 0, select, 0);
+            SetText(select, 1, "IfcSlab");
+            Wire(geometry, 0, preview, 0);
+            Wire(geometry, 1, preview, 1);
+            Rhino.Geometry.Mesh[] Joined(string step, Action change)
+            {
+                change();
+                document.NewSolution(false);
+                WaitFor(core, () => Idle(document) && preview.Params.Output[0].VolatileDataCount > 0, document, "joins: " + step);
+                Check(NoErrors(document), "joins: " + step + " solves: " + Errors(document));
+                return [.. preview.JoinedMeshes];
+            }
+            int Vertices(IEnumerable<Rhino.Geometry.Mesh> meshes) => meshes.Sum(mesh => mesh.Vertices.Count);
+
+            var byType = Joined("solve", () => { });
+            var items = geometry.Params.Output[1].VolatileData.AllData(true).Cast<GH_Mesh>().Select(goo => goo.Value).ToArray();
+            var colors = preview.Params.Output[1].VolatileDataCount;
+            Check(preview.DrawnMeshes.Count == colors && colors < items.Length && byType.Length > 0 && Vertices(preview.DrawnMeshes) == Vertices(items),
+                $"joins: {items.Length} meshes are drawn as one mesh for each of {colors} colors ({preview.DrawnMeshes.Count})");
+            Check(Joined("same inputs", () => preview.ExpireSolution(false)).SequenceEqual(byType), "joins: the same inputs keep the joined meshes");
+            Check(Joined("another missing color", () => Set(preview, 5, new GH_Colour(System.Drawing.Color.Blue))).SequenceEqual(byType), "joins: colors alone join nothing again");
+
+            Joined("highlight", () => preview.Params.Input[3].AddSource(select.Params.Output[0]));
+            var slabs = geometry.Params.Output[0].VolatileData.AllData(true).Cast<ElementGoo>().Zip(items)
+                .Where(pair => pair.First.Value.ConcreteType.Equals("IfcSlab", StringComparison.OrdinalIgnoreCase)).Select(pair => pair.Second).ToArray();
+            Check(slabs.Length > 0 && slabs.All(preview.DrawnMeshes.Contains) && Vertices(preview.DrawnMeshes) == Vertices(items), "joins: highlighted meshes are drawn on their own");
+            var ghosted = Joined("ghost others", () => SetBoolean(preview, 4, true));
+            Check(ghosted.Length == 0 && preview.DrawnMeshes.Count == items.Length, "joins: ghosted meshes blend one by one");
+            SetBoolean(preview, 4, false);
+            preview.Params.Input[3].RemoveAllSources();
+            byType = Joined("no highlight", () => { });
+
+            var byStorey = Joined("color by storey", () => preview.ColorBy = PreviewColorBy.Storey);
+            Check(!byStorey.Intersect(byType).Any() && Vertices(preview.DrawnMeshes) == Vertices(items) && byType.All(mesh => mesh.Disposed),
+                "joins: other groups of colors are joined again and the old meshes are released");
+
+            Rhino.Geometry.Mesh? started = null;
+            preview.Joining = mesh => { started = mesh; throw new OutOfMemoryException(); };
+            var none = Joined("no memory", () => preview.ColorBy = PreviewColorBy.Type);
+            Check(none.Length == 0 && preview.DrawnMeshes.Count == items.Length && started is { Disposed: true } && byStorey.All(mesh => mesh.Disposed),
+                "joins: without memory every mesh is drawn on its own and the started join is released");
+            preview.Joining = null;
+            var last = Joined("memory again", () => preview.ExpireSolution(false));
+            document.RemoveObject(preview, false);
+            Check(last.Length > 0 && last.All(mesh => mesh.Disposed) && items.All(mesh => !mesh.Disposed && mesh.IsValid), "joins: removing the preview releases its meshes and leaves Geometry's");
         });
     }
 

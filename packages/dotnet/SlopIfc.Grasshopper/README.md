@@ -286,6 +286,11 @@ Null/nonfinite values are Missing (red by default). Storey colors use storey
 identity; colliding names get ` #id`. Preview's full output legend can be larger
 than its bounded viewport legend. **Show viewport legend** toggles that drawing.
 
+Preview joins opaque elements of one color into one mesh for drawing, which keeps
+the viewport of a large model fluid. Transparent colors, **Ghost others** and
+highlighted elements are drawn one by one: ghosting tens of thousands of meshes
+makes each frame slow. Geometry's meshes stay as they are.
+
 ### Editing: edits are data
 
 Set Attribute, Set Property, Remove Property Set and Delete Elements build
