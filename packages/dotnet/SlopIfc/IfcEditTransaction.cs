@@ -3,7 +3,7 @@ using System.Text;
 
 namespace SlopIfc;
 
-public sealed record IfcTypedEntity(string TypeName, IReadOnlyList<IfcEditValue> Attributes, ulong ExpressId = 0);
+public sealed record IfcTypedEntity(string TypeName, IReadOnlyList<IfcEditValue?> Attributes, ulong ExpressId = 0);
 public sealed record IfcSpatialNames(string Site, string Building, string Storey);
 public sealed record IfcBootstrapOwner(string Person, string Organization, string Application,
     string ApplicationIdentifier, string ApplicationVersion, long Timestamp);
@@ -19,7 +19,7 @@ public sealed record IfcBootstrapOptions(string ProjectName)
 }
 
 /// <summary>A staged batch. Disposal aborts an unpublished transaction.</summary>
-public sealed class IfcEditTransaction : IDisposable
+public sealed partial class IfcEditTransaction : IDisposable
 {
     private readonly object gate = new();
     private readonly IfcEditModel model;
@@ -53,8 +53,22 @@ public sealed class IfcEditTransaction : IDisposable
         }
     }
 
-    public ulong CreateTyped(string typeName, params IfcEditValue[] attributes) =>
+    public ulong CreateTyped(string typeName, params IfcEditValue?[] attributes) =>
         CreateTyped([new IfcTypedEntity(typeName, attributes)])[0];
+
+    /// <summary>Create from EXPRESS attribute names. Unspecified slots are omitted or derived by schema.</summary>
+    public ulong CreateNamed(string typeName, IReadOnlyDictionary<string, IfcEditValue?> attributes)
+    {
+        lock (gate)
+        {
+            try
+            {
+                using var lease = Lease();
+                return CreateTyped(typeName, model.NamedTuple(typeName, attributes));
+            }
+            catch { Dispose(); throw; }
+        }
+    }
 
     public ulong[] CreateTyped(ReadOnlySpan<IfcTypedEntity> entities) => Create(entities, false);
     public void CreateTypedAt(ReadOnlySpan<IfcTypedEntity> entities) => Create(entities, true);
@@ -188,7 +202,7 @@ public sealed partial class IfcEditModel
         return new(this, expectedRevision, cancellationToken);
     }
 
-    public IfcMutationResult CreateTyped(string typeName, IReadOnlyList<IfcEditValue> attributes,
+    public IfcMutationResult CreateTyped(string typeName, IReadOnlyList<IfcEditValue?> attributes,
         ulong? expectedRevision = null, CancellationToken cancellationToken = default)
     {
         using var transaction = BeginTransaction(expectedRevision, cancellationToken);

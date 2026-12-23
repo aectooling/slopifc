@@ -225,6 +225,36 @@ class ValidationTypes:
             raise ValueError("entity UNIQUE rules exceed u32 masks")
         return rules
 
+    def render_inverse_rules(self, names):
+        # Resolve FOR against the declaring schema, including inherited slots.
+        # SET [0:?] imposes no cardinality constraint. A scalar is mandatory.
+        rules = []
+        for owner in names:
+            for attr in self.schema.entity(owner).inverse:
+                if attr.aggregate not in (None, "SET") or not attr.inverse_for:
+                    raise ValueError(f"unsupported INVERSE declaration {owner}.{attr.name}")
+                lower, upper = (attr.bound_lower, attr.bound_upper) if attr.aggregate else (1, 1)
+                if lower == 0 and upper is None:
+                    continue
+                source = attr.base_type.upper()
+                slots = [i for i, field in self.schema.attributes_with_offset(source)
+                         if field.name.upper() == attr.inverse_for.upper()]
+                if len(slots) != 1 or lower is None:
+                    raise ValueError(f"unresolved INVERSE declaration {owner}.{attr.name}")
+                rules.append((owner, source, slots[0], lower, upper, attr.name))
+        if len(rules) > 64:
+            raise ValueError("bounded INVERSE declarations exceed u64 masks")
+        lines = ["const validation_inverse_rules = [_]validation_types.InverseRule{"]
+        for owner, _, slot, lower, upper, name in rules:
+            lines.append(f'    .{{ .owner = {self.entities[owner]}, .slot = {slot}, .lower = {lower}, '
+                         f'.upper = {upper if upper is not None else "null"}, .name = "{name}" }},')
+        lines.append("};")
+        for field, side in (("sources", 1), ("required", 0)):
+            masks = [sum(1 << i for i, rule in enumerate(rules)
+                         if (side or rule[3]) and self.schema.is_a(name, rule[side])) for name in names]
+            lines.append(f"const validation_inverse_{field} = [_]u64{{ " + ", ".join(map(str, masks)) + " };")
+        return lines
+
     def render(self, attribute_ids):
         unique_rules = self.entity_unique_rules()
         lines = ["// Validation-only metadata. Parser and projection tables are unchanged.",
@@ -262,7 +292,11 @@ class ValidationTypes:
         names = sorted(self.entities, key=self.entities.get)
         masks = [sum(1 << i for i, rule in enumerate(unique_rules) if self.schema.is_a(name, names[rule[0]])) for name in names]
         lines += ['    "";', "const validation_unique_masks = [_]u32{ " + ", ".join(map(str, masks)) + " };",
+                  *self.render_inverse_rules(names),
                   "pub const validation_table: validation_types.Table = .{",
+                  "    .inverse_rules = &validation_inverse_rules,",
+                  "    .inverse_sources = &validation_inverse_sources,",
+                  "    .inverse_required = &validation_inverse_required,",
                   "    .nodes = &validation_nodes,", "    .enum_members = &validation_enum_members,", "    .enum_strings = validation_enum_strings,",
                   "    .select_alternatives = &validation_select_alternatives,", "    .select_names = validation_select_names,", "    .select_members = &validation_select_members,",
                   "    .unique_rules = &validation_unique_rules,", "    .unique_names = validation_unique_names,", "    .unique_masks = &validation_unique_masks,", "};",

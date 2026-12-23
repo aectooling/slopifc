@@ -1,5 +1,6 @@
 //! Shared BIM dependencies use the owning model and overlay types in every build.
 pub const bim_dependencies = @This();
+pub const max_intern_entries = @import("authoring_intern.zig").max_entries;
 pub const placement = @import("compare/placement.zig");
 pub const units = @import("../units.zig");
 pub const ref_scan = @import("ref_scan.zig");

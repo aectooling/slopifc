@@ -159,6 +159,7 @@ export interface WasmAbiExports {
   slopifc_wasm_edit_mesh_input_alloc?: (handle: number, count: number, out: number) => number
   slopifc_wasm_edit_mesh_input_free?: (ptr: number, count: number) => number
   slopifc_wasm_edit_swept_solids?: (handle: number, request: number, out: number) => number
+  slopifc_wasm_edit_products_v2?: (handle: number, request: number, ptr: number, len: number, out: number) => number
   slopifc_wasm_edit_products?: (handle: number, request: number, out: number) => number
   slopifc_wasm_edit_mapped_items?: (handle: number, request: number, out: number) => number
   slopifc_wasm_edit_byog?: (handle: number, request: number, out: number) => number
@@ -166,8 +167,10 @@ export interface WasmAbiExports {
   slopifc_wasm_edit_summary_range?: (handle: number, first: number, count: number) => number
   slopifc_wasm_edit_stamp_header?: (handle: number, version: number, ptr: number, len: number) => number
   slopifc_wasm_edit_ensure_owner_history?: (handle: number, version: number, ptr: number, len: number, out: number) => number
+  slopifc_wasm_edit_create_typed_at?: (handle: number, id: bigint, typeID: number, version: number, ptr: number, len: number) => number
   slopifc_wasm_edit_create_typed?: (handle: number, typeID: number, version: number, ptr: number, len: number, out: number) => number
   slopifc_wasm_edit_set_typed?: (handle: number, id: bigint, attribute: number, version: number, ptr: number, len: number) => number
+  slopifc_wasm_edit_compose_builders?: (handle: number) => number
   slopifc_wasm_edit_begin?: (handle: number) => number
   slopifc_wasm_edit_abort?: (handle: number) => number
   slopifc_wasm_edit_replace_raw?: (handle: number, id: bigint, ptr: number, len: number) => number

@@ -136,18 +136,25 @@ fn stage(model: *models.Model, a: std.mem.Allocator, input: values.Value, compti
             return authoring.bootstrap(overlay, base, try options(a, args), entropy.binary.data);
         },
         .storeys => {
-            const args = try fields(input, 4);
+            if (input != .list or input.list.len < 4 or input.list.len > 6) return error.MalformedValue;
+            const args = input.list;
             if (args[2] != .list) return error.MalformedValue;
+            for (args[4..]) |flag| if (flag != .boolean) return error.MalformedValue;
+            const stable = args.len >= 5 and args[4].boolean;
+            const placements = args.len == 6 and args[5].boolean;
             const rows = try a.alloc(authoring.Storey, args[2].list.len);
             for (args[2].list, rows) |value, *row| {
                 const pair = try fields(value, 2);
                 if (pair[1] != .real64) return error.MalformedValue;
                 row.* = .{ .name = try string(pair[0]), .elevation = pair[1].real64 };
             }
-            const ids = try a.alloc(u64, rows.len);
+            const ids = try a.alloc(u64, if (placements) try std.math.mul(usize, rows.len, 2) else rows.len);
             const owner_history = if (args[1] == .omitted) 0 else try ref(args[1]);
             var metrics: authoring.BulkMetrics = .{};
-            try authoring.addStoreys(overlay, base, try ref(args[0]), rows, owner_history, try binary(args[3]), ids, &metrics);
+            try authoring.addStoreysWithOptions(overlay, base, try ref(args[0]), rows, owner_history, try binary(args[3]), ids[0..rows.len], &metrics, .{
+                .stable_ids = stable,
+                .placement_ids = if (placements) ids[rows.len..] else null,
+            });
             return ids;
         },
         .stamp => try header.stage(overlay, base, try stamp(a, input)),

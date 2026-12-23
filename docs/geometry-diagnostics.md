@@ -268,6 +268,26 @@ canonical expression, allowing tiny uncertainty within 1 mm. Distinct points on
 different triangles need not remain bitwise distinct; actual loss is assessed
 per facet and closed solid.
 
+For example, on a tilted 3 mm plate one end vertex can round to a different
+binary32 grid line than the vertex directly above it. At 4.2 km the spacing is
+about 0.49 mm. This can turn an end facet by more than five degrees even when
+all eight corners move less than 1 mm and the plate retains its thickness.
+At 8.3 km the same two vertices may round to the same grid line again. Distance
+alone therefore cannot predict a `render_precision` exclusion.
+
+When an extrusion, tapered extrusion, revolution or CSG
+primitive has a Position whose binary32 spacing exceeds 1 mm, preparation
+keeps the translation in f64 and builds the mesh in that local frame. A
+Boolean uses its first operand's frame for both operands. Mapped occurrences
+compose the map with the local shift before storage. Profile voids and openings
+use the same frame as the outer ring. Final render positions must still meet
+the displacement and facet checks above.
+
+When sampling an extruded conic or indexed arc, the change in height of an
+interior sample over the chord between its neighbours may be bounded by the
+sampling tolerance. Rounding must preserve the turn. Authored corners and
+arc endpoints keep their usual checks.
+
 The 1 mm limit covers the eleven controlled millimetre/metre member scenarios
 through 5 km extent without using context Precision as a visibility setting.
 It is a spatial resolution contract, not a relative-thickness or arbitrary-zoom

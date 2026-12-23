@@ -6,7 +6,8 @@ const edit = c.edit;
 pub const Columns = struct {
     body_context: u64,
     /// Source shape items in a common representation type. The source
-    /// coordinate system has an identity mapping origin.
+    /// coordinate system has an identity mapping origin. A single existing
+    /// IfcRepresentationMap reuses its own origin and Body representation.
     items: []const u64,
     transforms: c.FrameColumns,
     /// Positive uniform scales. Empty means unit scale for every row.
@@ -45,13 +46,23 @@ pub fn addMappedItems(o: *edit.EditOverlay, base: edit.Base, input: Columns, ids
     try c.bodyContext(o, base, input.body_context);
     var item_check: c.ItemCheck = .{};
     defer item_check.deinit(o.allocator);
-    const kind = item_check.shapeKind(o, base, input.items) catch |err| return c.fail(o, err, .{ .column = "items" });
+    const existing: ?u64 = if (input.items.len == 1) reuse: {
+        const entry = c.lookup(o, base, input.items[0]) orelse break :reuse null;
+        if (entry.type_id != base.schema.entityIndex("IFCREPRESENTATIONMAP").?) break :reuse null;
+        const mapped = c.attribute(o, base, entry, 1) orelse return error.InvalidMappedItemColumns;
+        const source = c.lookup(o, base, mapped.ref) orelse return error.InvalidMappedItemColumns;
+        if (source.type_id != base.schema.entityIndex("IFCSHAPEREPRESENTATION").?) return error.InvalidMappedItemColumns;
+        const context = c.attribute(o, base, source, 0) orelse return error.InvalidMappedItemColumns;
+        if (context.ref != input.body_context) return error.InvalidBodyContext;
+        break :reuse input.items[0];
+    } else null;
+    const kind = if (existing != null) null else item_check.shapeKind(o, base, input.items) catch |err| return c.fail(o, err, .{ .column = "items" });
     metrics.checks_ms = c.now(clock) - checks;
 
     const interning = c.now(clock);
     var plan = try c.Plan.init(o, base);
     defer plan.deinit();
-    const origin = try plan.axis3(try plan.point(.{ 0, 0, 0 }), 0, 0);
+    const origin = if (existing != null) 0 else try plan.axis3(try plan.point(.{ 0, 0, 0 }), 0, 0);
     const frames = input.transforms;
     const has_axes = frames.axes.len != 0;
     // Rotation around a common axis only needs one Z direction. Keep varying
@@ -65,22 +76,25 @@ pub fn addMappedItems(o: *edit.EditOverlay, base: edit.Base, input: Columns, ids
 
     defer c.endGrowth();
     const per_row: u64 = if (!has_axes) 3 else if (common_z != 0) 5 else 6;
-    var out = try plan.encode(2 + @as(u64, count) * per_row, @as(u64, input.items.len) * c.ref_bound, metrics, clock);
-    const shape = try out.shape(input.body_context, kind, input.items);
-    const map = out.id();
-    var representation = try out.begin(.IFCREPRESENTATIONMAP, 0);
-    representation.ref(origin);
-    representation.put(",");
-    representation.ref(shape);
-    out.finish(&representation);
+    var out = try plan.encode((if (existing == null) @as(u64, 2) else 0) + @as(u64, count) * per_row, @as(u64, input.items.len) * c.ref_bound, metrics, clock);
+    const map = existing orelse create: {
+        const shape = try out.shape(input.body_context, kind.?, input.items);
+        const id = out.id();
+        var representation = try out.begin(.IFCREPRESENTATIONMAP, 0);
+        representation.ref(origin);
+        representation.put(",");
+        representation.ref(shape);
+        out.finish(&representation);
+        break :create id;
+    };
 
     const first_point = out.id();
     for (frames.positions) |position| _ = try out.point(position);
     const first_x = out.id();
-    for (frames.ref_directions) |x| _ = try out.direction(try c.unit(x));
+    for (frames.axes, frames.ref_directions) |z, x| _ = try out.direction(try c.placementX(z, x));
     const first_y = out.id();
     for (frames.axes, frames.ref_directions, 0..) |z, x, i| {
-        const y = try c.unit(c.cross(try c.unit(z), try c.unit(x)));
+        const y = try c.placementY(try c.unit(z), x);
         const mirror = input.mirrored.len != 0 and input.mirrored[i];
         _ = try out.direction(if (mirror) .{ -y[0], -y[1], -y[2] } else y);
     }

@@ -119,6 +119,8 @@ fn load(r: *const geometry.RenderDescriptor, o: Options, al: std.mem.Allocator, 
     const gi = try column(u32, r.instance_geometry_indices, ni);
     const ei = try column(u32, r.instance_entity_indices, ni);
     const matrices = try column(f32, r.instance_matrices, try std.math.mul(usize, ni, 16));
+    const flags = try column(u8, r.instance_flags, ni);
+    try engine.joinFacePartitions(al, meshes.items, gi, flags, ei, matrices, control);
     const express = try column(u64, r.entity_express_ids, ne);
     const origin_column = try column(f64, r.model_origin, 3);
     const origin: t.V = origin_column[0..3].*;
@@ -300,13 +302,19 @@ pub export fn slopifc_native_clash_detect(file: ?*File, prepared: ?*const geomet
     o.* = null;
     const r = prepared orelse return fail(1, "null geometry");
     const opts = if (options) |value| value.* else Options{};
-    const json = detect(file, r, opts, token) catch |err| return if (err == error.UnreadableRecord) 3 else fail(switch (err) {
-        error.InvalidArgument, error.InvalidGeometry => 1,
-        error.OutOfMemory => 5,
-        error.Cancelled => 7,
-        error.WorkBudget, error.FindingsLimit, error.MemoryLimit => 10,
-        else => 8,
-    }, @errorName(err));
+    const json = detect(file, r, opts, token) catch |err| {
+        switch (err) {
+            error.UnreadableRecord => return 3,
+            error.InvalidArgument, error.InvalidGeometry => return fail(1, @errorName(err)),
+            error.OutOfMemory => return fail(5, @errorName(err)),
+            error.Cancelled => return fail(7, @errorName(err)),
+            error.WorkBudget => c.setLastError("WorkBudget exceeded: increase WorkBudget (work_budget={d})", .{t.workBudget(opts.work_budget)}),
+            error.FindingsLimit => c.setLastError("FindingsLimit exceeded: increase MaxClashes (max_findings, {d})", .{opts.max_findings}),
+            error.MemoryLimit => c.setLastError("MemoryLimit exceeded: increase MemoryLimitBytes (memory_limit_bytes, {d} bytes)", .{opts.memory_limit_bytes}),
+            else => return fail(8, @errorName(err)),
+        }
+        return 10;
+    };
     const report = a.create(Report) catch {
         a.free(json);
         return fail(5, "allocation failed");

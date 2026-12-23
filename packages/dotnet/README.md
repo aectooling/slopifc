@@ -137,9 +137,10 @@ to see why products were left out. Each batch counts its own products, and
 
 Geometry failures throw `IfcGeometryException`, which derives from `IfcException`.
 
-Set `GeometryOptions.CurveQuality = new CurveQualityOptions {
-ChordErrorMetres = 0.001 }` for optional physical curve sampling in either
-`PrepareGeometry` or `PrepareGeometryBatches`. `MaxAngleRadians` defaults to 0.1
+Both `PrepareGeometry` and `PrepareGeometryBatches` default to
+`CurveQualityOptions.Adaptive` (0.5 mm chord error, 0.35 radians).
+To override it, set `GeometryOptions.CurveQuality = new CurveQualityOptions {
+ChordErrorMetres = 0.001 }`. For custom settings, `MaxAngleRadians` defaults to 0.1
 and `MaxSegments` to 4096. A cap never weakens sampling: with `Off` or
 `BestEffort` the capped product is excluded (`resource_limit` in the report),
 and `Strict` throws. Batch failure ownership retains its existing contract.
@@ -251,9 +252,9 @@ owns the returned receipt and can acknowledge after flushing the destination.
 
 `AddStoreys(buildingId, [new("Upper", 3.5)])` returns the added storey IDs in
 `CreatedIds.RowIds`. Elevations are building-local Z offsets in project units.
-Use kind `8` in `AddProducts` to aggregate an `IfcSpace` under its storey.
+Use `IfcProductKind.Space` in `AddProducts` to aggregate an `IfcSpace` under its storey.
 Use `AddSweptSolids` with a polyline profile for the room geometry, set `Names`
-for `Name`, and call `SetAttribute` for `LongName`. IFC2X3 requires an existing
+for `Name`, and set `LongNames` for `LongName`. IFC2X3 requires an existing
 OwnerHistory ID for storeys and products.
 
 Geometry, analytics and georeferencing read a projection of the committed
@@ -268,6 +269,47 @@ schema-defined entities in the same file. Editing an extension record returns
 `EntityNotEditable`. A live extension reference can block deletion of its
 target and appears in the referrer list.
 
+`IfcEditModel.Validate()` includes the version 2 `omissions` list of unchecked
+rules. Validation checks inverse relationship bounds. Supplying a `workBudget` retains
+version 1 accounting and report fields for existing callers.
+
+## Typed creation and bulk transactions
+
+`CreateTyped` accepts plain strings, integers, doubles, booleans and arrays. A null
+tuple entry omits the attribute. Use `IfcEditValue.Reference` for an Express ID
+and `IfcEditValue.Enumeration` for an enumeration. `CreateNamed` resolves inherited
+and derived slots against the current schema.
+
+```csharp
+using var tx = model.BeginTransaction();
+var direction = tx.CreateTyped("IfcDirection", [new[] { 0.0, 0.0, 1.0 }]);
+var material = tx.CreateNamed("IfcMaterial", new Dictionary<string, IfcEditValue?> { ["Name"] = "Oak" });
+tx.Publish();
+var name = model.Find(material)!.Value.GetAttribute("Name").Text;
+```
+
+The transaction also accepts `AddStoreys`, `AddSweptSolids`, `AddMappedItems`,
+`AddTriangleMeshes`, `AddAnalyticBreps` and `AddProducts`. They return provisional
+`IfcCreatedIds` directly. Use `RowIds` in the next call and publish once. Unpublished
+IDs may be invalid after an abort. The bulk byte columns accept constants from
+`IfcProfileKind`, `IfcSweepKind` and `IfcProductKind`. For products and storeys,
+supply one compressed IFC GlobalId per row in `GlobalIds` or the storey
+`globalIds` argument, omitting `RandomBytes`. `PlacementIds` follows row order.
+
+For concrete IfcElement classes or IfcSpace, specify `IfcProductColumns.TypeNames`
+such as `["IfcPile", "IfcDoor"]`. Optional columns `Tags`, `ObjectTypes`,
+`PredefinedTypes`, `LongNames`, `OverallHeights`, `OverallWidths` and
+`ExtraRepresentations` use one entry per product, with null for omitted values.
+Use `IfcMappedItemColumns.RepresentationMap` to reuse an existing map in place
+of `Items`. A parent element in `Containers` groups new parts into an assembly.
+For openings, supply the host element in that column to create the void relationship.
+Each extra representation must be an unassigned IfcShapeRepresentation ID.
+
+Prepared geometry, copied snapshots, batches and cumulative iterator counts expose
+`Products.OpeningFallbacks` (or `GetProductCounts().OpeningFallbacks` on the
+iterator). Check this count alongside `LeftOut`. A host can appear in the mesh
+even when some opening cuts failed.
+
 ## BIM authoring, IDS and clash checks
 
 `ExecuteBimCommand` runs one BIM v1 command or query as JSON, e.g.
@@ -276,15 +318,24 @@ Fields are the native snake_case names. Unknown fields are refused, and a
 missing `random_bytes` is drawn from the OS. Typed helpers cover common steps:
 `CreateStraightWall`, `PlaceHostedWindow`, `PlaceHostedDoor`, `CreateSlab`,
 `CreateRoof`, `CreateGableRoof`, `CreateSpace`, `CreateStorey`, `JoinWalls`,
-`RecognizeWall` and `DetectRoomBoundary`. Each command is one undoable
-revision and honours `expectedRevision`. `PlaceGeometry` and
+`ClipWallToRoof`, `RecognizeWall` and `DetectRoomBoundary`. Each command is one undoable
+revision and honours `expectedRevision`. Use `Id("door_id")` for a hosted door
+and `Id("roof_id")`, `Id("slab1_id")` and `Id("slab2_id")` for a gable roof.
+`Output` retains the native JSON and `Id` still accepts the original keys.
+Walls, slabs, roofs and spaces accept `bodyRgba`. Openings accept `frameRgba`
+and either `glassRgba` or `panelRgba`. Each colour contains four components in
+0..1, with alpha 1 for opaque. Slabs accept `predefinedType: IfcSlabType.Landing`
+and default to `IfcSlabType.Floor`.
+`PlaceGeometry` and
 `ReplaceProductGeometry` place or swap a single Z-up metre triangle mesh.
 
 ```csharp
 var wall = model.CreateStraightWall(storey, (0, 0), (5, 0), 0.2, 3, "Wall").Id("wall_id");
 model.PlaceHostedWindow(wall, 1, 0.9, 1.2, 1.2, "W1");
 IfcIdsReport ids = model.EvaluateIds(File.ReadAllText("rules.ids"));
-IfcClashReport clashes = model.DetectClashes(setA: [wall]);
+IfcClashReport clashes = model.DetectClashes(setA: [wall], options: new() {
+    Geometry = new() { CurveQuality = new() { ChordErrorMetres = 0.0005, MaxAngleRadians = 0.35 } }
+});
 ```
 
 `EvaluateIds` compiles IDS 1.0 XML in managed code (or takes a reusable
@@ -292,7 +343,10 @@ IfcClashReport clashes = model.DetectClashes(setA: [wall]);
 `IfcEditedModel`. Each specification lists its failed entity IDs and reasons.
 `DetectClashes` (or `IfcClashDetector.Detect` for any `IIfcReader` or an
 existing `IfcPreparedGeometry`) finds hard clashes and, when `Clearance` is set,
-near misses. Optional sets A and B narrow the pairs. Each clash reports both
+near misses. Optional sets A and B narrow the pairs. When both are supplied,
+automatic geometry preparation selects their union unless you provide your own
+`Geometry.ExpressIds`. With only one set, the other side includes all eligible
+products. Each clash reports both
 elements, its depth or gap, a contact point and its bounds in metres. Edited
 and live models are checked at their committed revision.
 

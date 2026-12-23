@@ -15,6 +15,7 @@ pub const resource_roots = [_][]const u8{
     "IFCSHAPEASPECT",
     "IFCGRIDAXIS",
     "IFCRELVOIDSELEMENT",
+    "IFCRELPROJECTSELEMENT",
     "IFCRELFILLSELEMENT",
     "IFCNAMEDUNIT",
     "IFCDERIVEDUNIT",
@@ -24,6 +25,9 @@ pub const resource_roots = [_][]const u8{
     "IFCDIMENSIONALEXPONENTS",
     "IFCMONETARYUNIT",
     "IFCPRESENTATIONITEM",
+    "IFCPRESENTATIONLAYERASSIGNMENT",
+    "IFCINDEXEDCOLOURMAP",
+    "IFCCOLOURRGBLIST",
     "IFCCOLOURSPECIFICATION",
     "IFCSURFACESTYLESHADING",
     "IFCPRESENTATIONSTYLE",
@@ -122,7 +126,7 @@ fn flagTable(comptime schema: Schema) [schema.entityCount()]TypeFlags {
 // geometry reader consumes; the render closure skips them.
 
 /// Bumped whenever an entry, profile or consumption changes.
-pub const role_coverage_version: u32 = 2;
+pub const role_coverage_version: u32 = 3;
 
 pub const Direction = enum(u8) { forward, inverse };
 pub const Pruning = enum(u8) { none, endpoint, membership };
@@ -180,15 +184,19 @@ pub const roles = [_]Role{
     .{ .key = "representation.context_of_items", .family = "IFCREPRESENTATION", .attribute = "ContextOfItems", .direction = .forward, .consumption = .consumed, .profiles = render_forward },
     .{ .key = "representation.items", .family = "IFCREPRESENTATION", .attribute = "Items", .direction = .forward, .consumption = .consumed, .profiles = render_forward },
     // Display.
+    .{ .key = "indexed_colour_map.mapped_to", .family = "IFCINDEXEDCOLOURMAP", .attribute = "MappedTo", .direction = .inverse, .pruning = .endpoint, .consumption = .consumed, .profiles = render_display },
+    .{ .key = "styled_layer.assigned_items", .family = "IFCPRESENTATIONLAYERWITHSTYLE", .attribute = "AssignedItems", .direction = .inverse, .pruning = .membership, .consumption = .consumed, .profiles = render_display },
     .{ .key = "styled_item.item", .family = "IFCSTYLEDITEM", .attribute = "Item", .direction = .inverse, .pruning = .endpoint, .consumption = .consumed, .profiles = render_display },
     .{ .key = "rel_associates_material.related_objects", .family = "IFCRELASSOCIATESMATERIAL", .attribute = "RelatedObjects", .direction = .inverse, .pruning = .membership, .consumption = .consumed, .profiles = render_display },
     .{ .key = "material_definition_representation.represented_material", .family = "IFCMATERIALDEFINITIONREPRESENTATION", .attribute = "RepresentedMaterial", .direction = .inverse, .pruning = .endpoint, .consumption = .consumed, .profiles = render_display },
     // Openings and fills.
+    .{ .key = "rel_projects_element.relating_element", .family = "IFCRELPROJECTSELEMENT", .attribute = "RelatingElement", .direction = .inverse, .pruning = .endpoint, .consumption = .consumed, .profiles = render_forward },
+    .{ .key = "rel_projects_element.related_feature_element", .family = "IFCRELPROJECTSELEMENT", .attribute = "RelatedFeatureElement", .direction = .inverse, .pruning = .endpoint, .consumption = .consumed, .profiles = render_forward },
     .{ .key = "rel_voids_element.relating_building_element", .family = "IFCRELVOIDSELEMENT", .attribute = "RelatingBuildingElement", .direction = .inverse, .pruning = .endpoint, .consumption = .consumed, .profiles = render_openings },
     .{ .key = "rel_fills_element.relating_opening_element", .family = "IFCRELFILLSELEMENT", .attribute = "RelatingOpeningElement", .direction = .inverse, .pruning = .endpoint, .consumption = .conservative, .profiles = graph_only },
     .{ .key = "rel_fills_element.related_building_element", .family = "IFCRELFILLSELEMENT", .attribute = "RelatedBuildingElement", .direction = .inverse, .pruning = .endpoint, .consumption = .conservative, .profiles = graph_only },
     // Type.
-    .{ .key = "rel_defines_by_type.related_objects", .family = "IFCRELDEFINESBYTYPE", .attribute = "RelatedObjects", .direction = .inverse, .pruning = .membership, .consumption = .conservative, .profiles = graph_only },
+    .{ .key = "rel_defines_by_type.related_objects", .family = "IFCRELDEFINESBYTYPE", .attribute = "RelatedObjects", .direction = .inverse, .pruning = .membership, .consumption = .consumed, .profiles = render_display },
     .{ .key = "type_product.representation_maps", .family = "IFCTYPEPRODUCT", .attribute = "RepresentationMaps", .direction = .forward, .consumption = .conservative, .profiles = graph_only },
     // Hierarchy and shape aspects.
     .{ .key = "rel_aggregates.relating_object", .family = "IFCRELAGGREGATES", .attribute = "RelatingObject", .direction = .inverse, .pruning = .endpoint, .consumption = .conservative, .profiles = graph_only },

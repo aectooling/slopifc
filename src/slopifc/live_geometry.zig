@@ -730,7 +730,9 @@ pub const Windows = struct {
         {
             const previous = self.bind();
             defer self.unbind(previous);
+            self.preparation.strict_unit_scale = @import("units.zig").resolveLengthStrict(&w.file);
             self.preparation.openings = try void_graph.buildOpeningsIndex(&w.file, a);
+            self.preparation.projections = try void_graph.Projections.init(&w.file, a);
             if (self.quality) |wanted| if (self.preparation.curve_quality == null) {
                 self.preparation.curve_quality = try geom.curve_quality.Resolved.init(&w.file, wanted);
             };
@@ -753,6 +755,8 @@ pub const Windows = struct {
         const w = &self.current.?;
         void_graph.deinitOpeningsIndex(&self.preparation.openings, a);
         self.preparation.openings = .empty;
+        self.preparation.projections.deinit(a);
+        self.preparation.projections = .{};
         if (w.colors) |*c| c.deinit(a);
         w.selection.deinit(a);
         if (w.lent) {

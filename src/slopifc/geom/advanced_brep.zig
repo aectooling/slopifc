@@ -257,11 +257,14 @@ pub const Context = struct {
     fn ring(ctx: *Context, bound: Entity, sizes: ?*std.ArrayListUnmanaged(usize)) Error![]u32 {
         const b = mapping.faceBoundAt(ctx.file, bound.id) orelse return malformed;
         const loop = ctx.file.byId(b.loop_id) orelse return malformed;
+        return ctx.edgeLoop(loop, b.forward, sizes);
+    }
+
+    fn edgeLoop(ctx: *Context, loop: Entity, positive: bool, sizes: ?*std.ArrayListUnmanaged(usize)) Error![]u32 {
         if (!loop.isType("IFCEDGELOOP")) return error.UnsupportedEntity;
         const refs = loop.listAt(0) orelse return malformed;
         if (refs.len == 0) return malformed;
         if (refs.len > max_samples) return error.GeometryTooLarge;
-        const positive = b.forward;
         var indices: std.ArrayListUnmanaged(u32) = .empty;
         var previous: ?u32 = null;
         for (0..refs.len) |k| {
@@ -381,6 +384,23 @@ pub const Context = struct {
     }
 };
 
+/// Preserve the original Cartesian point IDs for the indexed faceted
+/// reader. A curve with interior samples cannot be shortened to a chord.
+pub fn linearLoopPoints(file: *const IfcFile, alloc: A, loop: Entity, scratch: A, work: *Work) Error![]const u64 {
+    var ctx: Context = .{ .alloc = scratch, .file = file, .quality = null, .work = work };
+    const ring = try ctx.edgeLoop(loop, true, null);
+    if (ctx.vertices.count() != ctx.verts.items.len) return error.UnsupportedEntity;
+    const ids = try ctx.alloc.alloc(u64, ctx.verts.items.len);
+    var vertices = ctx.vertices.iterator();
+    while (vertices.next()) |vertex| {
+        const origin = file.byId(vertex.key_ptr.*) orelse return malformed;
+        ids[vertex.value_ptr.*] = origin.refIdAt(0) orelse return malformed;
+    }
+    const result = try alloc.alloc(u64, ring.len);
+    for (result, ring) |*id, index| id.* = ids[index];
+    return result;
+}
+
 fn flag(e: Entity, index: usize) Error!bool {
     const value = e.enumAt(index) orelse return malformed;
     if (std.ascii.eqlIgnoreCase(value, ".T.")) return true;
@@ -444,11 +464,14 @@ fn plane(ctx: *Context, surface: Entity, sense: bool, loops: []const []const u32
     var max_abs: f64 = 0;
     for (loops, 0..) |ring, i| {
         const points = try ctx.alloc.alloc(V, ring.len);
+        // Boundary samples are shared with adjacent faces. Keep them in
+        // place when the supporting plane agrees to source precision.
+        const box = ctx.corners(ring);
+        const tolerance = if (ctx.planar_precision > 0) ctx.planar_precision else mapping.sourceTolerance(ctx.file, &box, vec.distance(box[0], box[1]));
         for (ring, points) |id, *p| {
             p.* = ctx.verts.items[id];
             if (loops.len > 1) max_abs = @max(max_abs, @abs(p.*[0]), @abs(p.*[1]), @abs(p.*[2]));
             const d = vec.sub(p.*, origin);
-            const tolerance = if (ctx.planar_precision > 0) ctx.planar_precision else 1e-7 * @max(1, vec.length(d));
             if (!(@abs(vec.dot(d, n)) <= tolerance)) return malformed;
         }
         rings[i] = points;
@@ -574,8 +597,22 @@ const Retry = struct {
     open: bool = false,
 };
 
+fn collectFaces(ctx: *Context, faces: []const entity.Argument) Error!void {
+    if (faces.len > max_samples) return error.GeometryTooLarge;
+    const file = ctx.file;
+    var i: usize = 0;
+    while (i < faces.len) : (i += 1) {
+        const ref = faces[i];
+        const f = file.byId(ref.value.asRef() orelse return malformed) orelse return malformed;
+        if (try ctx.handleAdjacentFaces(f, faces[i + 1 ..])) |extra| {
+            i += extra;
+        } else try ctx.face(f);
+        if (ctx.tris.items.len > max_samples or ctx.verts.items.len > max_samples) return error.GeometryTooLarge;
+    }
+}
+
 fn collectImpl(file: *const IfcFile, alloc: A, item: Entity, transform: mapping.Mat4, quality: ?curve_quality.Resolved, work: *Work, retry: Retry) Error!?tax.Faceted {
-    if (!item.isType("IFCADVANCEDBREP")) return null;
+    if (!mapping.isAdvancedBrep(item)) return null;
     const shell = file.refAt(item, 0) orelse return malformed;
     if (!shell.isType("IFCCLOSEDSHELL")) return malformed;
     const faces = shell.listAt(0) orelse return malformed;
@@ -591,14 +628,17 @@ fn collectImpl(file: *const IfcFile, alloc: A, item: Entity, transform: mapping.
     try ctx.vertices.ensureTotalCapacity(ctx.alloc, n + 2);
     try ctx.verts.ensureTotalCapacity(ctx.alloc, n + 2);
     try ctx.tris.ensureTotalCapacity(ctx.alloc, 2 * n);
-    var i: usize = 0;
-    while (i < faces.len) : (i += 1) {
-        const ref = faces[i];
-        const f = file.byId(ref.value.asRef() orelse return malformed) orelse return malformed;
-        if (try ctx.handleAdjacentFaces(f, faces[i + 1 ..])) |extra| {
-            i += extra;
-        } else try ctx.face(f);
-        if (ctx.tris.items.len > max_samples or ctx.verts.items.len > max_samples) return error.GeometryTooLarge;
+    try collectFaces(&ctx, faces);
+    if (item.isType("IFCADVANCEDBREPWITHVOIDS")) {
+        const voids = item.listAt(1) orelse return malformed;
+        if (voids.len == 0) return malformed;
+        for (voids) |entry| {
+            const inner = file.byId(entry.value.asRef() orelse return malformed) orelse return malformed;
+            if (!inner.isType("IFCCLOSEDSHELL")) return malformed;
+            const inner_faces = inner.listAt(0) orelse return malformed;
+            if (inner_faces.len == 0) return malformed;
+            try collectFaces(&ctx, inner_faces);
+        }
     }
     var edges = ctx.edges.valueIterator();
     var unpaired: usize = 0;
@@ -612,6 +652,23 @@ fn collectImpl(file: *const IfcFile, alloc: A, item: Entity, transform: mapping.
         for (out.*) |x| if (!std.math.isFinite(x)) return malformed;
     }
     return .{ .verts = vertices, .tris = try alloc.dupe([3]u32, ctx.tris.items), .verts_are_welded = true };
+}
+
+test "shell surface shares linear edge-loop decoding with the advanced reader" {
+    const src = @import("../testing/step_fixture.zig").document("IFC4", &.{
+        @embedFile("../testing/advanced_tetrahedron.ifc.txt"),
+        "#7100=IFCFACESURFACE((#7054),#7058,.T.);",
+        "#7101=IFCOPENSHELL((#7100));",
+        "#7102=IFCSHELLBASEDSURFACEMODEL((#7101));",
+    });
+    const a = std.testing.allocator;
+    var file = try @import("../parser/parser.zig").parseBytes(a, src, "edge-face.ifc");
+    defer file.deinit();
+    const mesh = (try mapping.collectFaceted(&file, a, file.byId(7102).?, .identity())).?;
+    defer a.free(mesh.verts);
+    defer a.free(mesh.tris);
+    try std.testing.expectEqual(3, mesh.verts.len);
+    try std.testing.expectEqual(1, mesh.tris.len);
 }
 
 test "advanced shell shares its edges, transforms once and rejects an open or inverted shell" {
@@ -751,4 +808,25 @@ test "advanced shell preserves a correctly wound first face on a shared plane" {
     try std.testing.expectEqual(1, ctx.tris.items.len);
     var edges = ctx.edges.valueIterator();
     while (edges.next()) |e| try std.testing.expect(!e.paired);
+}
+
+test "planar face accepts shared edge samples only within source precision" {
+    const src = @import("../testing/step_fixture.zig").document("IFC4", &.{
+        "#1=IFCCARTESIANPOINT((0.,0.,0.));",
+        "#2=IFCAXIS2PLACEMENT3D(#1,$,$);",
+        "#3=IFCPLANE(#2);",
+        "#4=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#2,$);",
+    });
+    var file = try @import("../parser/parser.zig").parseBytes(std.testing.allocator, src, "plane.ifc");
+    defer file.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var work: Work = .{};
+    var ctx = Context{ .alloc = arena.allocator(), .work = &work, .file = &file, .quality = null };
+    try ctx.verts.appendSlice(ctx.alloc, &.{ .{ 0, 0, 5e-6 }, .{ 1, 0, 5e-6 }, .{ 0, 1, 5e-6 } });
+    const loops: []const []const u32 = &.{&.{ 0, 1, 2 }};
+    try plane(&ctx, file.byId(3).?, true, loops, 0, false);
+    try std.testing.expectEqual(1, ctx.tris.items.len);
+    ctx.verts.items[0][2] = 2e-5;
+    try std.testing.expectError(malformed, plane(&ctx, file.byId(3).?, true, loops, 0, false));
 }

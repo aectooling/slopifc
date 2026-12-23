@@ -112,7 +112,7 @@ pub const Kinds = struct {
         relevant: bool = false,
         /// IfcContext/IfcProject: only the context attributes are geometry.
         context: bool = false,
-        /// A relationship holding no consumed render role: never in a closure.
+        /// No forward references are traversed by the render closure.
         inert: bool = false,
         mapped_item: bool = false,
         subtraction: bool = false,
@@ -164,7 +164,7 @@ pub const Kinds = struct {
                 .global = global,
                 .context = context,
                 .relevant = product or context or global or deps.isA(schema, t, &deps.resource_roots),
-                .inert = if (relationship) |r| schema.isA(t, r) and self.roles[t] == 0 else false,
+                .inert = deps.typeFlags(schema, t).type_object or (if (relationship) |r| schema.isA(t, r) and self.roles[t] == 0 else false),
                 .mapped_item = deps.isA(schema, t, &.{"IFCMAPPEDITEM"}),
                 .subtraction = deps.isA(schema, t, &.{"IFCFEATUREELEMENTSUBTRACTION"}),
                 .element = deps.isA(schema, t, &.{"IFCELEMENT"}),

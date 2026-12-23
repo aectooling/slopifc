@@ -72,6 +72,11 @@ pub fn requireEditable(model: *const models.Model) !void {
     }
 }
 
+pub fn requireBuilder(model: *const models.Model) !void {
+    if (!editing.composing(model)) return requireEditable(model);
+    if (model.batch_iterator != null) return error.InvalidState;
+}
+
 pub export fn slopifc_wasm_edit_mesh_input_alloc(handle: u32, count: u32, out: *align(1) u32) i32 {
     memory.last_request = 0;
     if (mem.misaligned(u32, out)) return invalidColumns();
@@ -79,7 +84,7 @@ pub export fn slopifc_wasm_edit_mesh_input_alloc(handle: u32, count: u32, out: *
         .status => |status| return status,
         .model => |m| m,
     };
-    requireEditable(model) catch |err| return editing.failure(err);
+    requireBuilder(model) catch |err| return editing.failure(err);
     if (count == 0 or count > std.math.maxInt(usize) / @sizeOf(u64)) return invalidColumns();
     const buffer = transfer.alloc(u64, count) catch |err| return editing.failure(err);
     out.* = mem.offsetOf(buffer.ptr);
@@ -99,7 +104,7 @@ pub export fn slopifc_wasm_edit_triangle_meshes(handle: u32, request: *align(1) 
         .status => |status| return status,
         .model => |m| m,
     };
-    requireEditable(model) catch |err| return editing.failure(err);
+    requireBuilder(model) catch |err| return editing.failure(err);
     const columns = request.*;
     if (columns.version != 1) return mem.fail(.abi_version, "mesh input version {d}", .{columns.version});
     const width = columns.width & ~(timing_flag | cancel_flag);
@@ -137,7 +142,7 @@ pub export fn slopifc_wasm_edit_triangle_meshes(handle: u32, request: *align(1) 
     defer memory.bulk_clock = null;
     const now = memory.bulk_clock;
     const bookkeeping = if (now) |read| read() else 0;
-    const status = editing.slopifc_wasm_edit_begin(handle);
+    const status = editing.beginBuilder(handle, model);
     if (status != types.ok) return status;
     const setup_ms = if (now) |read| read() - bookkeeping else 0;
     var metrics: meshes.Metrics = .{};
@@ -152,7 +157,7 @@ pub export fn slopifc_wasm_edit_triangle_meshes(handle: u32, request: *align(1) 
     staged catch |err| return editing.failure(err);
     metrics.bookkeeping_ms += setup_ms;
     const commit = if (now) |read| read() else 0;
-    const summary = model.commitTransaction() catch |err| return editing.failure(err);
+    const summary = editing.finishBuilder(model) catch |err| return editing.failure(err);
     metrics.commit_ms = if (now) |read| read() - commit else 0;
     metrics.grow_calls = memory.growCalls() - before_grows;
     metrics.grow_ms = memory.bulk_grow_ms - before_grow_ms;

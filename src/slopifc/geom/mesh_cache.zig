@@ -27,7 +27,12 @@ const BuildFn = *const fn (
 const ReportedBuildFn = *const fn (*const IfcFile, std.mem.Allocator, std.mem.Allocator, EntityInstance, *diagnostics.Issues) GeometryError!?Mesh;
 const QualityBuildFn = *const fn (*const IfcFile, std.mem.Allocator, std.mem.Allocator, EntityInstance, quality.Resolved, ?*diagnostics.Issues) GeometryError!?Mesh;
 
-pub const MeasuredBuildFn = *const fn (*const IfcFile, std.mem.Allocator, std.mem.Allocator, EntityInstance, ?quality.Resolved, ?*diagnostics.Issues, *?absolute.Bound) GeometryError!?Mesh;
+pub const MeasuredBuilder = struct {
+    // For a given source item there is only one such origin, independent
+    // of the occurrence. Other consumers may require unshifted coordinates.
+    origin: ?[3]f64,
+    build: *const fn (*const IfcFile, std.mem.Allocator, std.mem.Allocator, EntityInstance, ?quality.Resolved, ?*diagnostics.Issues, *?absolute.Bound, ?[3]f64) GeometryError!?Mesh,
+};
 
 fn invokeBuild(
     comptime reported: bool,
@@ -40,8 +45,8 @@ fn invokeBuild(
     issues: ?*diagnostics.Issues,
     error_out: *?absolute.Bound,
 ) GeometryError!?Mesh {
-    return if (@TypeOf(build_fn) == MeasuredBuildFn)
-        build_fn(file, output_alloc, scratch_alloc, item, curve_quality, issues, error_out)
+    return if (@TypeOf(build_fn) == MeasuredBuilder)
+        build_fn.build(file, output_alloc, scratch_alloc, item, curve_quality, issues, error_out, build_fn.origin)
     else if (@TypeOf(build_fn) == QualityBuildFn)
         build_fn(file, output_alloc, scratch_alloc, item, curve_quality.?, issues)
     else if (reported)
@@ -95,7 +100,8 @@ pub const Masters = struct {
     /// The untransformed masters of one product, by representation item. Its
     /// groups borrow them: what a product repeats takes memory once, and counts
     /// once, also where the cache is full.
-    pub const Held = std.AutoHashMapUnmanaged(u64, Master);
+    pub const Key = struct { id: u64, anchored: bool };
+    pub const Held = std.AutoHashMapUnmanaged(Key, Master);
     pub const Master = struct {
         mesh: Mesh,
         measured: bool,
@@ -135,7 +141,7 @@ pub const Masters = struct {
         return error.GeometryTooLarge;
     }
 
-    pub fn hold(self: *Masters, id: u64, master: Master) error{ GeometryTooLarge, OutOfMemory }!Mesh {
+    pub fn hold(self: *Masters, id: Key, master: Master) error{ GeometryTooLarge, OutOfMemory }!Mesh {
         var again = master.mesh;
         const entry = self.held.getOrPut(self.meshes, id) catch |err| {
             again.deinit();
@@ -157,6 +163,7 @@ pub const Masters = struct {
 };
 
 const Entry = struct {
+    anchored: bool,
     ready: ReadyEvent = .{},
     mesh: ?Mesh = null,
     error_bound: ?absolute.Bound = null,
@@ -437,7 +444,7 @@ pub const MapMeshCache = struct {
         return .{ .mesh = mesh, .resolved = resolved };
     }
 
-    pub fn getOrBuildMeasured(self: *MapMeshCache, file: *const IfcFile, item: EntityInstance, accum: mapping.Mat4, result_alloc: std.mem.Allocator, scratch_alloc: std.mem.Allocator, build_fn: MeasuredBuildFn, curve_quality: ?quality.Resolved, issues: ?*diagnostics.Issues, out: *?absolute.Bound) GeometryError!ObservedResult {
+    pub fn getOrBuildMeasured(self: *MapMeshCache, file: *const IfcFile, item: EntityInstance, accum: mapping.Mat4, result_alloc: std.mem.Allocator, scratch_alloc: std.mem.Allocator, build_fn: MeasuredBuilder, curve_quality: ?quality.Resolved, issues: ?*diagnostics.Issues, out: *?absolute.Bound) GeometryError!ObservedResult {
         out.* = null;
         var resolved = false;
         const mesh = if (issues) |observed| try self.getOrBuildImpl(file, item, accum, result_alloc, scratch_alloc, true, build_fn, observed, &resolved, curve_quality, out) else try self.getOrBuildImpl(file, item, accum, result_alloc, scratch_alloc, false, build_fn, null, &resolved, curve_quality, out);
@@ -468,6 +475,7 @@ pub const MapMeshCache = struct {
             self.unlock();
             return null;
         }
+        const anchored = @TypeOf(build_fn) == MeasuredBuilder and build_fn.origin != null;
         var is_new = false;
         const entry: *Entry = if (self.bailed_out) self.entries.get(item.id) orelse {
             self.unavailable += 1;
@@ -487,13 +495,18 @@ pub const MapMeshCache = struct {
                 self.unlock();
                 return error.OutOfMemory;
             };
-            created.* = .{};
+            created.* = .{ .anchored = anchored };
             gop.value_ptr.* = created;
             is_new = true;
             break :blk created;
         };
 
         if (!is_new) {
+            if (entry.anchored != anchored) {
+                self.unavailable += 1;
+                self.unlock();
+                return null;
+            }
             var sample_pending = false;
             if (!entry.ready.is_set.load(.acquire)) {
                 self.waiters_pending += 1;

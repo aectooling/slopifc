@@ -47,6 +47,8 @@ pub const ConvertGeomOptions = struct {
     /// allocation failure with either flag set is that product's resource
     /// limit, not exhaustion of the caller's allocator.
     internal_product_limit_flags: [4]?*const bool = @splat(null),
+    /// Borrowed while walking mapped items, so occurrence styles stay out of mesh caches.
+    internal_colors: ?*const @import("../materials/color.zig").ColorIndex = null,
     /// Internal to threaded render preparation: memory for mapped masters.
     internal_masters: ?*@import("mesh_cache.zig").Masters = null,
 

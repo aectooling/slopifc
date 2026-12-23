@@ -87,5 +87,16 @@ pub fn newellNormal(loop: []const Vec3) Vec3 {
 }
 
 pub fn newellUnitNormal(loop: []const Vec3) ?Vec3 {
-    return normalize(newellNormal(loop));
+    return areaUnitNormal(newellNormal(loop));
+}
+
+/// Cross products have dimensions of area. A direction-vector cutoff would
+/// discard the same well-conditioned triangle when expressed in larger units.
+/// The caller checks ring topology and winding independently.
+pub fn areaUnitNormal(normal: Vec3) ?Vec3 {
+    const squared = lengthSquared(normal);
+    if (squared > 0 and std.math.isFinite(squared)) return scale(normal, 1 / @sqrt(squared));
+    const largest = @max(@abs(normal[0]), @abs(normal[1]), @abs(normal[2]));
+    if (largest == 0 or !std.math.isFinite(largest)) return null;
+    return normalize(.{ normal[0] / largest, normal[1] / largest, normal[2] / largest });
 }

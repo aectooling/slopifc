@@ -108,7 +108,7 @@ import {
 } from './lib/window-selection'
 import { publishMiniMapCameraPose } from './lib/minimap'
 import { WALK_EYE_HEIGHT } from './lib/walk-navigation'
-import { clipDrag, clipShown, useViewerStore, viewerStore } from './stores/viewer-store'
+import { activeProjection, clipDrag, clipShown, useViewerStore, viewerStore } from './stores/viewer-store'
 import { makeRoomToFrame, uiStore, useUiStore } from './stores/ui-store'
 import { safeFrame, shellLayout, uncovered } from './lib/safe-frame'
 import type { CropBounds, ElementRef, LoadedIfc, ViewerGeometryMode, ViewerInstance, ViewerLens, ViewerModel, ViewerNavigationMode } from './types'
@@ -2295,6 +2295,14 @@ function CameraRig({
 
   const liveStreamBoxRef = useRef<Box3 | null>(null)
   const pose = useViewerStore(state => state.cameraPose)
+  // Switching cameras recreates OrbitControls. Keep the orthographic framing
+  // until the replacement camera and its controls are ready on exit.
+  const beforeWalk = useRef<{ pose: ReturnType<typeof cameraPose>; distance: number; fitToken: number; focusToken: number } | null>(null)
+  useLayoutEffect(() => {
+    if (walking && camera instanceof ThreeOrthographicCamera && controlsRef.current) {
+      beforeWalk.current = { pose: cameraPose(camera), distance: camera.position.distanceTo(controlsRef.current.target), fitToken, focusToken }
+    }
+  }, [walking, camera, controlsRef, fitToken, focusToken])
   const handledFitToken = useRef(0)
   useEffect(() => {
     // Installing another default camera also replaces Bounds and OrbitControls.
@@ -2361,27 +2369,31 @@ function CameraRig({
 
   useEffect(() => {
     const orbit = controlsRef.current
-    if (!pose || !orbit || controls !== orbit || orbit.object !== camera ||
-      (pose.kind === 'perspective') !== (camera instanceof ThreePerspectiveCamera)) return
+    if (walking || !orbit || controls !== orbit || orbit.object !== camera) return
+    const saved = beforeWalk.current
+    if (saved && (pose || saved.fitToken !== fitToken || saved.focusToken !== focusToken)) beforeWalk.current = null
+    const requested = pose ?? beforeWalk.current?.pose
+    if (!requested || (requested.kind === 'perspective') !== (camera instanceof ThreePerspectiveCamera)) return
+    beforeWalk.current = null
     pendingFrame.current = null
     applyingPoseRef.current = true
     try {
       orbit.dispatchEvent({ type: 'start', target: orbit })
-      const distance = viewerStore.getState().reviewOrbitDistance ?? Math.max(0.1, camera.position.distanceTo(orbit.target))
+      const distance = (!pose ? saved?.distance : viewerStore.getState().reviewOrbitDistance) ?? Math.max(0.1, camera.position.distanceTo(orbit.target))
       // Flush any residual orbit damping before installing the absolute pose.
       const damping = orbit.enableDamping
       orbit.enableDamping = false
       orbit.update()
       orbit.enableDamping = damping
-      orbit.target.copy(restoreCamera(camera, pose, distance))
+      orbit.target.copy(restoreCamera(camera, requested, distance))
       preserveRollRef.current = Math.abs(camera.up.y - 1) > 1e-5
       orbit.update()
-      viewerStore.getState().clearCameraPose()
+      if (pose) viewerStore.getState().clearCameraPose()
     } finally {
       applyingPoseRef.current = false
     }
     invalidate()
-  }, [camera, controls, controlsRef, invalidate, pose, preserveRollRef])
+  }, [camera, controls, controlsRef, invalidate, pose, preserveRollRef, walking, fitToken, focusToken])
 
   const selectedBoxRef = useRef(selectedBox)
   selectedBoxRef.current = selectedBox
@@ -3018,7 +3030,7 @@ function Viewer({
   useEffect(() => {
     if (!clipping || tool !== 'section') clearCropFace()
   }, [clearCropFace, clipping, models, tool])
-  const projection = useViewerStore(state => state.cameraProjection)
+  const projection = useViewerStore(activeProjection)
   const preserveRollRef = useRef(false)
   const lockCameraUp = useCallback(() => {
     const controls = controlsRef.current

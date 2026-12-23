@@ -319,9 +319,7 @@ const Geometry = struct {
         if (self.data.len != widths[kind]) return check.fail(error.InvalidColumns, reals, row);
         const z = c.unit(self.data[3..6].*) catch |err| return check.fail(err, reals, row);
         if (!is_surface and kind == 0) return;
-        const x = c.unit(self.data[6..9].*) catch |err| return check.fail(err, reals, row);
-        if (@abs(z[0] * x[0] + z[1] * x[1] + z[2] * x[2]) > 1e-10)
-            return check.fail(error.InvalidPlacementAxes, reals, row);
+        _ = c.placementY(z, self.data[6..9].*) catch |err| return check.fail(err, reals, row);
         for (self.data[9..]) |radius| if (radius <= 0) return check.fail(error.InvalidBrepGeometry, reals, row);
         if (is_surface and kind == 3 and self.data[10] >= self.data[9]) return check.fail(error.InvalidBrepGeometry, reals, row);
     }
@@ -791,7 +789,7 @@ const Emitter = struct {
             }
             return;
         }
-        try self.xyz("IFCDIRECTION", if (self.batch != null) try c.unit(data[6..9].*) else undefined);
+        try self.xyz("IFCDIRECTION", if (self.batch != null) try c.placementX(data[3..6].*, data[6..9].*) else undefined);
         if (try self.begin("IFCAXIS2PLACEMENT3D", 3 * reference_bytes + 2)) |record| {
             var out = record;
             out.ref(first);

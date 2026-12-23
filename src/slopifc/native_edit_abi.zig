@@ -703,7 +703,7 @@ pub export fn slopifc_native_edit_features() u64 {
     // GH E2 frozen base, overlays and edit lists (22-23), M5 PR 2b edit ledger
     // (24), M6 A1b live validation (25), M7 C3a Compare (26), M5 PR 2c enumeration values (27) and
     // M5 PR 5 element data (28) and eager attach (29), and M6 A3 transforms (31).
-    return session_features | helpers.features | @import("native_edit_commands.zig").feature_staged_commands | create.features | views.feature_bit | @import("native_edit_list.zig").features | ledger.feature_edit_ledger | live_validation.feature_bit | compare.feature_bit | compare.head_feature_bit | enumerations.feature_bit | element_data.feature_element_data | attach.feature_attach | transforms.feature_bit;
+    return session_features | helpers.features | @import("native_edit_commands.zig").feature_staged_commands | create.features | views.feature_bit | @import("native_edit_list.zig").features | ledger.feature_edit_ledger | live_validation.feature_bit | compare.feature_bit | compare.head_feature_bit | enumerations.feature_bit | enumerations.type_attributes_bit | element_data.feature_element_data | attach.feature_attach | transforms.feature_bit;
 }
 pub export fn slopifc_native_edit_value_wire_version() u32 {
     return 1;

@@ -22,6 +22,7 @@ export const DEFAULT_RENDER_OPTIONS = {
   coordinateToOrigin: true,
   includeBounds: true,
   includeNormals: true,
+  creaseNormals: false,
   includeSubtypes: true,
   diagnostics: 'off' as const,
   diagnosticCapacity: 0,
@@ -30,6 +31,9 @@ export const DEFAULT_RENDER_OPTIONS = {
 const VALID_SCOPES: readonly IfcRenderScope[] = ['building', 'analytical', 'void']
 
 function resolveRenderOptions(options: RenderOptions) {
+  if (options.creaseNormals !== undefined && typeof options.creaseNormals !== 'boolean') {
+    throw new IfcInvalidArgumentError('render.creaseNormals must be boolean')
+  }
   let curveQuality
   if (options.curveQuality !== undefined) {
     if (options.curveQuality === null || typeof options.curveQuality !== 'object') {
@@ -71,6 +75,7 @@ function resolveRenderOptions(options: RenderOptions) {
     includeBounds: options.includeBounds ?? DEFAULT_RENDER_OPTIONS.includeBounds,
     includeNormals:
       options.includeNormals ?? DEFAULT_RENDER_OPTIONS.includeNormals,
+    creaseNormals: options.creaseNormals ?? DEFAULT_RENDER_OPTIONS.creaseNormals,
     ...resolveGeometrySelection(options),
   }
 }

@@ -240,6 +240,13 @@ const emptyActiveView = (): ActiveViewState => ({
   selectedLevels: new Set<number>(),
 })
 
+// Keep the orbit projection as a preference. Walking always uses a perspective lens.
+export const activeProjection = (state: ViewerStore) => state.tool === 'walk' ? 'perspective' : state.cameraProjection
+
+// Door classifications and final bounds are available only after streaming ends.
+export const canWalk = (state: ViewerStore) => state.models.some(entry => entry.visible)
+  && !state.models.some(entry => entry.visible && entry.model.streaming)
+
 const SELECT_TOOL = { tool: 'select' as ViewerTool, walkPointerLocked: false }
 /** Camera moves (fit, focus, a viewpoint) leave Walk. */
 const leaveWalk = (state: { tool: ViewerTool }) => state.tool === 'walk' ? SELECT_TOOL : {}
@@ -624,6 +631,7 @@ export function createViewerStore(loader: IfcLoader = loadIfc) {
               const entry = createViewerModel(id, partial)
               set((state) => ({
                 ...modelsPatch([...state.models, entry], entry.id),
+                ...leaveWalk(state),
                 workspaceOffset: state.workspaceOffset ?? partial.workspaceOffset ?? [0, 0, 0],
                 fitToken: state.fitToken + 1,
               }))
@@ -868,7 +876,7 @@ export function createViewerStore(loader: IfcLoader = loadIfc) {
         return {
           ...modelsPatch(models, active?.id ?? null),
           fitToken: state.fitToken + 1,
-          ...(hasVisibleModel ? {} : leaveViewTools(state)),
+          ...(!hasVisibleModel ? leaveViewTools(state) : changed?.visible && changed.model.streaming ? leaveWalk(state) : {}),
         }
       }),
       setDiscardGuard: guard => { discardGuard = guard },
@@ -1123,7 +1131,8 @@ export function createViewerStore(loader: IfcLoader = loadIfc) {
       setTool: (tool) => set((state) => {
         if (tool === state.tool) return state
         const visible = state.models.some((entry) => entry.visible)
-        if ((tool === 'walk' || tool === 'measure') && !visible) return state
+        if (tool === 'walk' && !canWalk(state)) return state
+        if (tool === 'measure' && !visible) return state
         if ((tool === 'section' || tool === 'build') && !state.model) return state
         // Over a cut a scope preview hides, Section starts with nothing drawn: its bar offers no
         // cut to remove, and Fit or Reset make a new one, which draws.

@@ -106,7 +106,10 @@ map point = map_from_model_metres × world_from_model × instance_matrix × vert
 
 Do not apply `world_from_model` again to points that are already absolute. The
 context WCS is removed by the returned map matrix; do not apply it separately.
-`TrueNorth` is informational and is never another rotation after map conversion.
+`contexts[].true_north` gives the root context's two direction ratios even
+without a coordinate operation, including in IFC2X3. Missing or malformed
+directions return `null`. True north is informational and is never another
+rotation after map conversion.
 Render vertices may already have f32 precision limits; f64 metadata cannot
 restore precision lost during geometry preparation. Axis conversion performed
 by a downstream viewer must also be undone before applying this IFC-coordinate

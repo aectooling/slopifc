@@ -150,6 +150,9 @@ fn expectRejected(comptime profile: []const u8, detail: diag.Detail) !void {
 
 test "invalid profile parameters are reported, never drawn" {
     inline for (.{
+        "#20=IFCUSHAPEPROFILEDEF(.AREA.,$,$,2.,1.,0.2,0.2,$,$,40.);",
+        "#20=IFCZSHAPEPROFILEDEF(.AREA.,$,$,2.,1.,1.,0.2,$,$);",
+        "#20=IFCCSHAPEPROFILEDEF(.AREA.,$,$,2.,1.,0.1,1.,$);",
         "#20=IFCLSHAPEPROFILEDEF(.AREA.,$,$,2.,1.,1.,$,$,$);",
         "#20=IFCLSHAPEPROFILEDEF(.AREA.,$,$,2.,1.,0.2,-0.1,$,$);",
         "#20=IFCLSHAPEPROFILEDEF(.AREA.,$,$,2.,'wide',0.2,$,$,$);",
@@ -615,5 +618,210 @@ test "lofts reject sides that meet, whether reversed or only as flat triangles" 
             try std.testing.expectEqual(1, report.counts.emitted_items);
             try std.testing.expectEqual(0, report.observed_count);
         }
+    }
+}
+
+test "an unsupported composite segment cannot turn into a straight edge" {
+    try expectRejected(
+        \\#20=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#21);
+        \\#21=IFCCOMPOSITECURVE((#22,#23),.F.);
+        \\#22=IFCCOMPOSITECURVESEGMENT(.CONTINUOUS.,.T.,#24);
+        \\#23=IFCCOMPOSITECURVESEGMENT(.CONTINUOUS.,.T.,#25);
+        \\#24=IFCBSPLINECURVEWITHKNOTS(2,(#26,#27,#28),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),.UNSPECIFIED.);
+        \\#25=IFCPOLYLINE((#28,#29,#30,#26));
+        \\#26=IFCCARTESIANPOINT((0.3,-0.1));
+        \\#27=IFCCARTESIANPOINT((0.,0.6));
+        \\#28=IFCCARTESIANPOINT((-0.3,-0.1));
+        \\#29=IFCCARTESIANPOINT((-0.3,-0.2));
+        \\#30=IFCCARTESIANPOINT((0.3,-0.2));
+        \\
+    , .unsupported_curve);
+}
+
+test "composite joins merge repeated vertices and respect declared precision" {
+    inline for (.{ .{ "3.000001", 4 }, .{ "3.001", 5 } }) |case| {
+        const profile = "#20=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#21);\n" ++
+            "#21=IFCCOMPOSITECURVE((#22,#23),.F.);\n" ++
+            "#22=IFCCOMPOSITECURVESEGMENT(.CONTINUOUS.,.T.,#24);\n" ++
+            "#23=IFCCOMPOSITECURVESEGMENT(.CONTINUOUS.,.T.,#25);\n" ++
+            "#24=IFCPOLYLINE((#26,#26,#27,#28));\n#25=IFCPOLYLINE((#29,#30,#26));\n" ++
+            "#26=IFCCARTESIANPOINT((0.,0.));\n#27=IFCCARTESIANPOINT((3.,0.));\n" ++
+            "#28=IFCCARTESIANPOINT((" ++ case[0] ++ ",3.));\n#29=IFCCARTESIANPOINT((3.,3.));\n" ++
+            "#30=IFCCARTESIANPOINT((0.,3.));\n#31=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#32,$);\n" ++
+            "#32=IFCAXIS2PLACEMENT3D(#33,$,$);\n#33=IFCCARTESIANPOINT((0.,0.,0.));";
+        var file = try parser.parseBytes(a, document("IFC4", profile), "join.ifc");
+        defer file.deinit();
+        const loop = (try mapping.mapExtrudedAreaSolidWithQuality(&file, a, file.byId(100).?, null, fine)).?.extrude.base_loop;
+        defer a.free(loop);
+        try std.testing.expectEqual(case[1], loop.len);
+    }
+}
+
+test "indexed arcs retain exact authored endpoints in project coordinates" {
+    const profile =
+        \\#20=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#21);
+        \\#21=IFCINDEXEDPOLYCURVE(#22,(IFCLINEINDEX((1,2,3)),IFCARCINDEX((3,4,5)),IFCLINEINDEX((5,6,1))),$);
+        \\#22=IFCCARTESIANPOINTLIST2D(((13436.424,84743.374),(13586.424,84743.374),(13586.424,84843.374),(13571.779339,84878.729339),(13536.424,84893.374),(13436.424,84893.374)));
+        \\
+    ;
+    var file = try parser.parseBytes(a, document("IFC4", profile), "arc.ifc");
+    defer file.deinit();
+    const loop = (try mapping.mapExtrudedAreaSolidWithQuality(&file, a, file.byId(100).?, null, null)).?.extrude.base_loop;
+    defer a.free(loop);
+    try std.testing.expectEqual(@as([3]f64, .{ 13586.424, 84843.374, 0 }), loop[2]);
+    try std.testing.expectEqual(@as([3]f64, .{ 13536.424, 84893.374, 0 }), loop[loop.len - 2]);
+    for (loop[1..], loop[0 .. loop.len - 1]) |p, q| try std.testing.expect(vec.distance(p, q) > 0.1);
+}
+
+test "channel sections use nominal flange widths, including the web" {
+    const Case = struct { []const u8, f64 };
+    inline for ([_]Case{
+        .{ "IFCUSHAPEPROFILEDEF(.AREA.,$,$,0.12,0.055,0.005,0.005,$,$,$)", 0.0011 },
+        .{ "IFCZSHAPEPROFILEDEF(.AREA.,$,$,0.12,0.055,0.005,0.005,$,$)", 0.0011 },
+        .{ "IFCCSHAPEPROFILEDEF(.AREA.,$,$,0.12,0.055,0.005,0.02,$)", 0.00125 },
+    }) |case| {
+        const volume = try productVolume("IFC4X3_ADD2", "#20=" ++ case[0] ++ ";\n#21=IFCEXTRUDEDAREASOLID(#20,$,#1,1.);", "#21");
+        try std.testing.expectApproxEqRel(case[1], volume, 1e-5);
+    }
+    try expectProfile("IFC2X3", "#20=IFCUSHAPEPROFILEDEF(.AREA.,$,#4,2.,1.,0.2,0.2,0.15,0.05,$,0.4);", .{ .area = 0.72 + 2 * l_corner * (0.15 * 0.15 - 0.05 * 0.05), .min = .{ -0.7, 0.2 }, .max = .{ 1.3, 1.2 } });
+    try expectProfile("IFC4", "#20=IFCZSHAPEPROFILEDEF(.AREA.,$,$,2.,1.,0.2,0.2,$,$);", .{ .area = 0.72, .min = .{ -0.9, -1 }, .max = .{ 0.9, 1 } });
+    try expectProfile("IFC4", "#20=IFCCSHAPEPROFILEDEF(.AREA.,$,$,2.,1.,0.1,0.4,0.1);", .{ .area = 0.44 - 4 * l_corner * (0.2 * 0.2 - 0.1 * 0.1), .min = .{ -0.5, -1 }, .max = .{ 0.5, 1 } });
+}
+
+test "mirrored profile reflects the positioned parent and preserves its void" {
+    try expectProfile("IFC4", "#21=IFCRECTANGLEHOLLOWPROFILEDEF(.AREA.,$,#4,2.,1.,0.1,$,$);\n#20=IFCMIRROREDPROFILEDEF(.AREA.,$,#21,*,$);", .{ .area = 0.56, .min = .{ -0.8, -0.3 }, .max = .{ 0.2, 1.7 }, .holes = 1 });
+}
+
+test "unsupported profiles do not imply an invalid placement, solid type or precision loss" {
+    const profiles =
+        \\#20=IFCCARTESIANPOINT((1.,0.));
+        \\#21=IFCPOLYLINE((#4,#20));
+        \\#22=IFCARBITRARYOPENPROFILEDEF(.AREA.,$,#21);
+        \\#23=IFCOPENCROSSPROFILEDEF(.AREA.,$,.T.,(1.),(0.),$,$);
+        \\#24=IFCCARTESIANPOINT((1.,0.,0.));
+        \\#25=IFCPOLYLINE((#2,#24));
+        \\#26=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(0.),$,$,$,#25);
+        \\#27=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(1.),$,$,$,#25);
+        \\#28=IFCAXIS2PLACEMENTLINEAR(#26,$,$);
+        \\#29=IFCAXIS2PLACEMENTLINEAR(#27,$,$);
+    ;
+    inline for (.{
+        "#30=IFCEXTRUDEDAREASOLID(#22,$,#1,1.);",
+        "#30=IFCEXTRUDEDAREASOLIDTAPERED(#23,$,#1,1.,#23);",
+        "#30=IFCSECTIONEDSOLIDHORIZONTAL(#25,(#23,#23),(#28,#29));",
+    }) |solid| {
+        var file = try parser.parseBytes(a, product("IFC4X3_ADD2", profiles ++ "\n" ++ solid, "#30"), "unsupported.ifc");
+        defer file.deinit();
+        var records: [4]diag.Record = undefined;
+        var report = diag.Report{ .records = &records };
+        var result = try native.buildReported(a, &file, scope, null, &report);
+        defer result.render_storage.deinit(a);
+        try std.testing.expectEqual(0, result.render.instance_count);
+        try std.testing.expectEqual(1, report.details().len);
+        try std.testing.expectEqual(diag.Detail.unsupported_profile, records[0].detail);
+    }
+}
+
+test "large arcs retain their fine samples at storage precision (#82)" {
+    inline for (.{
+        .{ "#20=IFCCARTESIANPOINTLIST2D(((0.,0.),(400.,0.),(282.842712474619,282.842712474619),(0.,400.)));\n#21=IFCINDEXEDPOLYCURVE(#20,(IFCLINEINDEX((1,2)),IFCARCINDEX((2,3,4)),IFCLINEINDEX((4,1))),$);\n#22=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#21);", 0.25 },
+        .{ "#22=IFCCIRCLEPROFILEDEF(.AREA.,$,$,400.);", 1.0 },
+    }) |case| {
+        var file = try parser.parseBytes(a, product("IFC4", case[0] ++ "\n#23=IFCEXTRUDEDAREASOLID(#22,$,#1,0.2);", "#23"), "arc.ifc");
+        defer file.deinit();
+        for ([_]f64{ 0.0005, 0.0001 }) |chord| {
+            var report: diag.Report = .{ .mode = .strict };
+            var result = try native.buildSelectedReportedQuality(a, &file, scope, null, null, &report, .{ .chord_error_metres = chord, .max_segments = 8192 });
+            defer result.render_storage.deinit(a);
+            try std.testing.expectEqual(1, result.render.instance_count);
+            const triangles = try preparedTriangles(result.render_storage, result.render.vertex_stride);
+            defer a.free(triangles);
+            try std.testing.expectApproxEqRel(case[1] * pi * 400 * 400 * 0.2, trianglesVolume(triangles), 2 * chord / 400);
+        }
+    }
+}
+
+test "trapezium, tapered flanges and crane rails preserve cross-sectional area" {
+    inline for (.{
+        .{ "IFC4X3_ADD2", "IFCTRAPEZIUMPROFILEDEF(.AREA.,$,$,0.6,0.3,0.4,0.15)", 0.18 },
+        .{ "IFC2X3", "IFCASYMMETRICISHAPEPROFILEDEF(.AREA.,$,$,0.5,0.6,0.05,0.06,$,0.3,0.05,$,0.03)", 0.0695 },
+        .{ "IFC4X3_ADD2", "IFCASYMMETRICISHAPEPROFILEDEF(.AREA.,$,$,0.5,0.6,0.05,0.06,$,0.3,0.05,$,$,$,$,$)", 0.0695 },
+        .{ "IFC4X3_ADD2", "IFCISHAPEPROFILEDEF(.AREA.,$,$,0.4,0.6,0.05,0.06,$,$,0.14)", 0.072 - 0.00875 * @tan(@as(f64, 0.14)) },
+        .{ "IFC2X3", "IFCCRANERAILASHAPEPROFILEDEF(.AREA.,$,$,0.25,0.2,$,0.12,0.07,0.05,0.05,0.08,0.03,0.08,0.05,$)", 0.02345 },
+        .{ "IFC2X3", "IFCCRANERAILFSHAPEPROFILEDEF(.AREA.,$,$,0.2,0.12,$,0.07,0.05,0.05,0.03,0.05,$)", 0.017 },
+    }) |case| {
+        const volume = try productVolume(case[0], "#20=" ++ case[1] ++ ";\n#21=IFCEXTRUDEDAREASOLID(#20,$,#1,1.);", "#21");
+        try std.testing.expectApproxEqRel(@as(f64, case[2]), volume, 1e-5);
+    }
+}
+
+test "swept sections preserve spine, revolution and directrix volumes (#73)" {
+    const shapes =
+        \\#20=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.4,0.6);
+        \\#21=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.2,0.3);
+        \\#22=IFCCARTESIANPOINT((0.,0.,1.));
+        \\#23=IFCPOLYLINE((#2,#22));
+        \\#24=IFCCOMPOSITECURVESEGMENT(.DISCONTINUOUS.,.T.,#23);
+        \\#25=IFCCOMPOSITECURVE((#24),.F.);
+        \\#26=IFCAXIS2PLACEMENT3D(#22,$,$);
+        \\#27=IFCCARTESIANPOINT((-0.5,0.,0.));
+        \\#28=IFCDIRECTION((0.,1.,0.));
+        \\#29=IFCAXIS1PLACEMENT(#27,#28);
+        \\#30=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.2,0.4);
+        \\#31=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.2,0.2);
+        \\#32=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.1,0.2);
+        \\#33=IFCCIRCLE(#3,0.5);
+        \\#34=IFCTRIMMEDCURVE(#33,(IFCPARAMETERVALUE(0.)),(IFCPARAMETERVALUE(1.5707963267948966)),.T.,.PARAMETER.);
+        \\#35=IFCCOMPOSITECURVESEGMENT(.DISCONTINUOUS.,.T.,#34);
+        \\#36=IFCCOMPOSITECURVE((#35),.F.);
+        \\#37=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(0.),$,$,$,#36);
+        \\#38=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(0.785398163),$,$,$,#36);
+        \\#39=IFCAXIS2PLACEMENTLINEAR(#37,$,$);
+        \\#40=IFCAXIS2PLACEMENTLINEAR(#38,$,$);
+        \\#41=IFCCARTESIANPOINT((1.,0.,0.));
+        \\#42=IFCPOLYLINE((#2,#41));
+        \\#43=IFCCOMPOSITECURVESEGMENT(.DISCONTINUOUS.,.T.,#42);
+        \\#44=IFCCOMPOSITECURVE((#43),.F.);
+        \\#45=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(0.),$,$,$,#44);
+        \\#46=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(1.),$,$,$,#44);
+        \\#47=IFCAXIS2PLACEMENTLINEAR(#45,$,$);
+        \\#48=IFCAXIS2PLACEMENTLINEAR(#46,$,$);
+        \\
+    ;
+    inline for (.{
+        .{ "#50=IFCSECTIONEDSOLIDHORIZONTAL(#44,(#32,#32),(#47,#48));", 0.02 },
+        .{ "#50=IFCSECTIONEDSPINE(#25,(#20,#20),(#3,#26));", 0.24 },
+        .{ "#50=IFCREVOLVEDAREASOLIDTAPERED(#30,$,#29,1.5707963267948966,#30);", 0.02 * pi },
+        .{ "#50=IFCSECTIONEDSPINE(#25,(#20,#21),(#3,#26));", 0.14 },
+        .{ "#50=IFCREVOLVEDAREASOLIDTAPERED(#30,$,#29,1.5707963267948966,#31);", 0.015 * pi },
+        .{ "#50=IFCDIRECTRIXDERIVEDREFERENCESWEPTAREASOLID(#32,$,#34,$,$,#1);", 0.005 * pi },
+        .{ "#50=IFCSECTIONEDSOLIDHORIZONTAL(#36,(#32,#32),(#39,#40));", 0.005 * pi },
+    }) |case| {
+        errdefer std.debug.print("sweep: {s}\n", .{case[0]});
+        var report = diag.Report{ .mode = .strict };
+        const triangles = try prepare(product("IFC4X3_ADD2", shapes ++ case[0], "#50"), &report);
+        defer a.free(triangles);
+        try std.testing.expectApproxEqRel(case[1], trianglesVolume(triangles), 3e-3);
+    }
+}
+
+test "mitred centre lines and composite extrusions retain their areas" {
+    const strip =
+        \\#20=IFCCARTESIANPOINT((0.3,0.));
+        \\#21=IFCCARTESIANPOINT((0.3,0.4));
+        \\#22=IFCPOLYLINE((#4,#20,#21));
+        \\#23=IFCCENTERLINEPROFILEDEF(.AREA.,$,#22,0.05);
+        \\#24=IFCEXTRUDEDAREASOLID(#23,$,#1,1.);
+    ;
+    try std.testing.expectApproxEqRel(@as(f64, 0.035), try productVolume("IFC4", strip, "#24"), 1e-5);
+    inline for (.{ "(0.,0.25)", "(0.5,0.)" }) |position| {
+        const rows = "#20=IFCCARTESIANPOINT(" ++ position ++ ");\n" ++
+            \\#21=IFCAXIS2PLACEMENT2D(#20,$);
+            \\#22=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.1,0.4);
+            \\#23=IFCRECTANGLEPROFILEDEF(.AREA.,$,#21,0.4,0.1);
+            \\#24=IFCCOMPOSITEPROFILEDEF(.AREA.,$,(#22,#23),$);
+            \\#25=IFCEXTRUDEDAREASOLID(#24,$,#1,1.);
+        ;
+        try std.testing.expectApproxEqRel(@as(f64, 0.08), try productVolume("IFC4", rows, "#25"), 1e-5);
     }
 }

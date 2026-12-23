@@ -13,6 +13,17 @@ async function open(page: Page) {
   await ui.cameraReady(page)
 }
 
+test('Walk temporarily switches an orthographic view to perspective', async ({ page }) => {
+  await open(page)
+  await ui.setCameraProjection(page, 'orthographic')
+  await expect(ui.cameraProjection(page)).toHaveAttribute('data-camera-projection', 'orthographic')
+  await ui.cameraReady(page)
+  await walkTool(page).click()
+  await expect(ui.cameraProjection(page)).toHaveAttribute('data-camera-projection', 'perspective')
+  await page.keyboard.press('Space')
+  await expect(ui.cameraProjection(page)).toHaveAttribute('data-camera-projection', 'orthographic')
+})
+
 test('Space walks where the cursor points; wheel, Shift, E, Q and the storey keys do what the bar says', async ({ page }) => {
   const errors: string[] = []
   page.on('pageerror', error => errors.push(error.message))

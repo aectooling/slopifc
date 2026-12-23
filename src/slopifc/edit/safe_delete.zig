@@ -77,6 +77,58 @@ pub const Result = struct {
     }
 };
 
+pub const Replacement = struct { old: u64, new: u64 };
+
+/// Reclaim the old child paths of in-place BIM replacements. Run once after
+/// staging both sides of a joint so sharing is decided on the final graph.
+/// Other resources (including unrelated orphans) are outside this cascade.
+pub fn reclaimReplacedGeometry(o: *edit.EditOverlay, base: edit.Base, changes_start: usize, replacements: []const Replacement) !void {
+    var work = try Work.begin(o, base, false, true);
+    defer work.deinit();
+    var owned: Owned = .{ .replacements = replacements };
+    // Shared definitions can branch without modifying the original shape.
+    // Its external holder keeps the source alive alongside its successor.
+    for (replacements) |pair| try work.addOwned(&owned, pair.old, .representation);
+    // A prior command may already have replaced the same shape in this
+    // transaction. Reclaim its staged predecessor, not the committed row.
+    for (o.pending.?.changes.items[changes_start..]) |change| {
+        if (change.previous != .record or change.next != .record) continue;
+        const entry = change.previous.record;
+        if (work.isA(entry.type_id, "IFCSHAPEREPRESENTATION")) {
+            try work.addAttribute(&owned, entry, "Items", .representation);
+        } else if (work.isA(entry.type_id, "IFCLOCALPLACEMENT")) {
+            try work.addAttribute(&owned, entry, "RelativePlacement", .placement);
+        }
+    }
+    if (owned.candidates.items.len == 0) return;
+    try o.ensureReferenceIndexForHelper(base);
+    // These paths start below the product definition shape and never
+    // traverse MappingSource. Shape aspects are therefore outside the
+    // replacement. Only tessellated faces can own inverse MappedTo links.
+    var cursor: usize = 0;
+    try work.expandOwned(&owned, &cursor);
+    const face_set = base.schema.entityIndex("IFCTESSELLATEDFACESET");
+    if (face_set) |face_type| {
+        const count = owned.candidates.items.len;
+        for (0..count) |i| {
+            const candidate = owned.candidates.items[i];
+            if (!base.schema.isA(o.stagedState(base, candidate.row).record.type_id, face_type)) continue;
+            if (!o.hasIndexedReferenceHolders(base, candidate.id)) return work.cascade(&owned);
+            const holders = try o.referenceHolders(base, candidate.id, o.allocator);
+            defer o.allocator.free(holders);
+            for (holders) |id| {
+                const entry = o.stagedState(base, try props.rowFor(o, base, id)).record;
+                if (!work.isA(entry.type_id, "IFCINDEXEDCOLOURMAP") and !work.isA(entry.type_id, "IFCTEXTURECOORDINATE")) continue;
+                if (!work.referencesAttribute(entry, "MappedTo", candidate.id)) continue;
+                try work.addOwned(&owned, id, .representation);
+                try work.addAttachment(&owned, candidate.id, id);
+            }
+        }
+        try work.expandOwned(&owned, &cursor);
+    }
+    try work.deleteUnretained(&owned);
+}
+
 pub fn removeProduct(o: *edit.EditOverlay, base: edit.Base, id: u64, options: ProductOptions, allocator: std.mem.Allocator) !Result {
     return removeProducts(o, base, &.{id}, options, allocator);
 }
@@ -421,6 +473,7 @@ const Owned = struct {
     blocking_via: Map(BlockerKey, u64) = .empty,
     attachments: Map(u64, Ids) = .empty,
     annotations: Map(u32, Annotation) = .empty,
+    replacements: ?[]const Replacement = null,
 
     const Annotation = enum { style, layer };
     const BlockerKey = struct { target: u64, holder: u64 };
@@ -1186,7 +1239,43 @@ const Work = struct {
         }
     }
 
+    // Body construction may already have applied the surface style. Preserve
+    // the original name too, and copy styles on axes and opening items that
+    // do not receive a generated style. Never overwrite a conflicting style.
+    fn copyItemStyle(self: *Work, entry: edit.Entry, target: u64) !void {
+        const raw = self.o.bytes(self.base, entry);
+        const styles = try self.refList(attribute(raw, 1) orelse return error.UnsupportedBody);
+        const name = attribute(raw, 2) orelse return error.UnsupportedBody;
+        const label: Value = switch (name.kind) {
+            .omitted => .omitted,
+            .string => .{ .string = lazy.decodeString(name.payload, try self.a().alloc(u8, name.payload.len)) },
+            else => return error.UnsupportedBody,
+        };
+        for (try self.o.referenceHolders(self.base, target, self.a())) |holder| {
+            const row = try props.rowFor(self.o, self.base, holder);
+            const other = self.o.stagedState(self.base, row).record;
+            if (!self.isA(other.type_id, "IFCSTYLEDITEM") or !self.referencesAttribute(other, "Item", target)) continue;
+            const text = self.o.bytes(self.base, other);
+            const existing = try self.refList(attribute(text, 1) orelse return error.UnsupportedBody);
+            if (!std.mem.eql(u64, styles, existing)) return error.UnsupportedBody;
+            const current = attribute(text, 2) orelse return error.UnsupportedBody;
+            if (name.kind == .omitted or std.mem.eql(u8, name.text, current.text)) return;
+            if (current.kind != .omitted or self.o.state(self.base, row) == .record) return error.UnsupportedBody;
+            return self.set(row, 2, label);
+        }
+        _ = try self.o.createTyped(self.base, "IFCSTYLEDITEM", &.{ .{ .ref = target }, try self.refValue(styles), label });
+    }
+
     fn detachAnnotations(self: *Work, owned: *Owned) !void {
+        if (owned.annotations.count() == 0) return;
+        // Both walls of a join can branch from one item. Index successors
+        // once so even a model-wide layer needs only one membership pass.
+        var successors: Map(u64, Ids) = .empty;
+        for (owned.replacements orelse &.{}) |pair| {
+            const targets = try successors.getOrPut(self.a(), pair.old);
+            if (!targets.found_existing) targets.value_ptr.* = .empty;
+            try targets.value_ptr.append(self.a(), pair.new);
+        }
         var items = owned.annotations.iterator();
         while (items.next()) |item| {
             const row = item.key_ptr.*;
@@ -1198,10 +1287,32 @@ const Work = struct {
             const col = self.base.schema.attrIndex(entry.type_id, name).?;
             const value = attribute(self.o.bytes(self.base, entry), col).?;
             if (item.value_ptr.* == .style) {
-                if (value.kind == .ref and willDelete(owned, value.ref)) try self.delete(row);
+                if (value.kind != .ref) return error.UnsupportedBody;
+                if (successors.get(value.ref)) |targets| {
+                    for (targets.items) |target| try self.copyItemStyle(entry, target);
+                } else if (owned.replacements != null and willDelete(owned, value.ref)) {
+                    const label = attribute(self.o.bytes(self.base, entry), 2) orelse return error.UnsupportedBody;
+                    if (label.kind != .omitted) return error.UnsupportedBody;
+                }
+                if (willDelete(owned, value.ref)) try self.delete(row);
                 continue;
             }
             const ids = try self.refList(value);
+            if (owned.replacements != null) {
+                var assigned: Ids = .empty;
+                var seen: IdSet = .empty;
+                for (ids) |id| {
+                    const survives = !willDelete(owned, id);
+                    if (survives and !(try seen.getOrPut(self.a(), id)).found_existing) try assigned.append(self.a(), id);
+                    if (successors.get(id)) |targets| {
+                        for (targets.items) |target| {
+                            if (!(try seen.getOrPut(self.a(), target)).found_existing) try assigned.append(self.a(), target);
+                        }
+                    } else if (!survives) return error.UnsupportedBody;
+                }
+                if (!std.mem.eql(u64, ids, assigned.items)) try self.set(row, col, try self.refValue(assigned.items));
+                continue;
+            }
             var kept: usize = 0;
             for (ids) |id| {
                 if (willDelete(owned, id)) continue;
@@ -1224,9 +1335,13 @@ const Work = struct {
             try self.addAttachment(owned, mapping.target, mapping.id);
         }
         try self.expandOwned(owned, &cursor);
+        try self.deleteUnretained(owned);
+    }
+
+    fn deleteUnretained(self: *Work, owned: *Owned) !void {
         var retained: Ids = .empty;
         try self.gatherOutsideHolders(owned, &retained);
-        cursor = 0;
+        var cursor: usize = 0;
         try self.propagateRetained(owned, &retained, &cursor);
         try self.retainMemberOwners(owned, &retained, &cursor);
         var missing: std.ArrayList(checks.RequiredInverse) = .empty;

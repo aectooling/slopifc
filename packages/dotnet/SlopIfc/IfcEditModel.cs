@@ -19,7 +19,11 @@ public sealed record IfcCreatedEntity(ulong Id, string GlobalId);
 public sealed record IfcBootstrapIds(ulong Project, ulong Units, ulong ModelContext, ulong BodyContext, ulong AxisContext,
     ulong Site, ulong Building, ulong Storey, ulong OwnerHistory);
 public sealed record IfcCreatedIds(ulong FirstId, ulong RecordCount, ulong MapId, IReadOnlyList<ulong> RowIds,
-    IfcBootstrapIds Bootstrap, ulong UpperBound, ulong BodyBytes);
+    IfcBootstrapIds Bootstrap, ulong UpperBound, ulong BodyBytes)
+{
+    /// <summary>Local placements in row order for products and storeys. Empty for other builders.</summary>
+    public IReadOnlyList<ulong> PlacementIds { get; init; } = [];
+}
 public sealed record IfcMutationResult(IfcEditState State, IfcRevisionChange Change)
 {
     public ulong Revision => Change.Revision;
@@ -302,11 +306,15 @@ public sealed partial class IfcEditModel : IIfcReader
             EditCreatedView details;
             EditNative.CheckView(EditNative.ResultCreatedView(result, &details, (uint)sizeof(EditCreatedView)));
             var ids = details.Bootstrap;
+            var placements = (NativeFeatures & (1UL << 38)) != 0 ? EditNative.PlacementIds(result) : 0;
             mutation = mutation with
             {
                 CreatedIds = new(details.FirstId, details.RecordCount, details.MapId, Native.Copy<ulong>(details.RowIds),
                     new(ids.Project, ids.Units, ids.ModelContext, ids.BodyContext, ids.AxisContext, ids.Site,
-                        ids.Building, ids.Storey, ids.OwnerHistory), details.UpperBound, details.BodyBytes),
+                        ids.Building, ids.Storey, ids.OwnerHistory), details.UpperBound, details.BodyBytes)
+                {
+                    PlacementIds = placements == 0 ? [] : Native.Copy<ulong>(new NativeSpan { Pointer = placements, Length = details.RowIds.Length }),
+                },
             };
         }
         return mutation;

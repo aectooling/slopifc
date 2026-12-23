@@ -19,7 +19,11 @@ pub const values = @import("value.zig");
 const checks = @import("checks.zig");
 pub const unknown_type = std.math.maxInt(u16);
 pub const CheckMode = enum { ordinary, attributes, constructed_valid };
-pub const CheckSpec = struct { mode: CheckMode, first_attribute_change: usize = 0 };
+pub const CheckSpec = struct {
+    mode: CheckMode,
+    typed_create: bool = false,
+    first_attribute_change: usize = 0,
+};
 pub const Base = struct {
     store: *const RecordStore,
     schema: Schema,
@@ -119,6 +123,7 @@ const Pending = struct {
     bulk_batch: ?bulk.Batch = null,
     private_reservation: ?struct { next: u64, first: ?u64, exhausted: bool, arena: storage.Arena.PrivateMark } = null,
     compose_builders: bool = false,
+    test_output_limit: if (@import("builtin").is_test) u32 else void = if (@import("builtin").is_test) std.math.maxInt(u32) else {},
     /// Longest escaped string token written by a bulk builder in this transaction.
     bulk_text_bytes: usize = 0,
 
@@ -149,6 +154,8 @@ pub const EditOverlay = struct {
     bulk_batches: std.ArrayList(bulk.Batch) = .empty,
     bulk_rows: u32 = 0,
     authoring_interns: intern.Cache = .empty,
+    /// A hint only. BIM commands verify the live graph before sharing a style.
+    body_styles: std.AutoHashMapUnmanaged([4]u64, u64) = .empty,
     bulk_overrides: @import("map.zig").Map(u32, State) = .empty,
     id_ranges: std.ArrayList(SlotRange) = .empty,
     per_type_appended: @import("map.zig").Map(u16, std.ArrayList(u32)) = .empty,
@@ -320,8 +327,11 @@ pub const EditOverlay = struct {
         self.reference_dirty_rows.clearRetainingCapacity();
     }
     pub fn referenceHolders(self: *EditOverlay, base: Base, target: u64, a: std.mem.Allocator) ![]u64 {
-        if (self.reference_index) |*index| return index.holdersFor(self, base, target, a);
-        return reference.exactHolders(self, base, target, null, a);
+        return self.referenceHoldersOfTypes(base, target, null, a);
+    }
+    pub fn referenceHoldersOfTypes(self: *EditOverlay, base: Base, target: u64, permitted: ?[]const bool, a: std.mem.Allocator) ![]u64 {
+        if (self.reference_index) |*index| return index.holdersOfTypes(self, base, target, permitted, a);
+        return reference.exactHolders(self, base, target, permitted, a);
     }
     /// Whether this target's exact holder query avoids scanning the base.
     pub fn hasIndexedReferenceHolders(self: *const EditOverlay, base: Base, target: u64) bool {
@@ -353,6 +363,7 @@ pub const EditOverlay = struct {
         for (self.bulk_batches.items) |*batch| batch.release(self.allocator);
         self.bulk_batches.deinit(self.allocator);
         self.authoring_interns.deinit(self.allocator);
+        self.body_styles.deinit(self.allocator);
         self.bulk_overrides.deinit(self.allocator);
         self.id_ranges.deinit(self.allocator);
         self.touched_map.deinit(self.allocator);
@@ -823,6 +834,12 @@ pub const EditOverlay = struct {
         return resource;
     }
     fn deferredChecks(self: *EditOverlay, base: Base, scanned: ?@import("delete_check.zig").HolderScan) !void {
+        // Composed builders no longer have a single bulk_batch. Verify the
+        // final staged graph, including typed edits, before publication.
+        if (self.pending.?.compose_builders) {
+            const limit = if (@import("builtin").is_test) self.pending.?.test_output_limit else std.math.maxInt(u32);
+            try @import("writer.zig").checkComposedLength(base, self, limit);
+        }
         @import("delete_check.zig").check(self, base, scanned) catch |err| {
             if (err != error.EntityReferenced) self.clearDeleteRefusal();
             return err;
@@ -874,7 +891,10 @@ pub const EditOverlay = struct {
     /// aborted batch can reuse the reservation without reviving exposed IDs.
     pub fn beginPrivateBulk(self: *EditOverlay, base: Base, count: u32) !*bulk.Batch {
         const pending = if (self.pending) |*p| p else return error.NoTransaction;
-        if (pending.ranges.items.len != 0 or pending.compose_builders) return error.BulkTransaction;
+        // A composed batch can expose IDs to the transaction callback.
+        // Keep them reserved even on abort, like other user-visible IDs.
+        if (pending.compose_builders) return self.beginBulk(base, count);
+        if (pending.ranges.items.len != 0) return error.BulkTransaction;
         pending.private_reservation = .{ .next = self.next_id, .first = self.first_new_id, .exhausted = self.ids_exhausted, .arena = self.arena.privateMark() };
         return self.beginBulk(base, count);
     }
@@ -902,6 +922,15 @@ pub const EditOverlay = struct {
 
     pub fn composeBuilders(self: *EditOverlay) void {
         self.pending.?.compose_builders = true;
+    }
+
+    /// Return the batch range while leaving the enclosing transaction open.
+    pub fn finishStagedBuilder(self: *EditOverlay, base: Base) !bulk.IdRange {
+        const pending = if (self.pending) |*p| p else return error.NoTransaction;
+        if (!pending.compose_builders) return error.BulkTransaction;
+        const range = (pending.bulk_batch orelse return error.NoTransaction).ids;
+        try self.stageConstructedBatch(base);
+        return range;
     }
 
     /// Make a small constructed batch visible to the next builder in the same
@@ -985,12 +1014,13 @@ pub const EditOverlay = struct {
     }
     fn setBulkLive(self: *EditOverlay, index: usize, live: bool) void {
         const batch = &self.bulk_batches.items[index];
+        // An undone batch can be reactivated after the index was rebuilt.
+        if (self.reference_index) |*ref_index| ref_index.discardBulk(index);
         batch.live = live;
         if (live) {
             self.live_count += batch.ids.count;
             self.live_changes += batch.ids.count;
         } else {
-            if (self.reference_index) |*ref_index| ref_index.discardBulk(index);
             if (self.delete_cache) |*cache| cache.discardBulk(index);
             for (batch.intern_keys, 0..) |key, offset|
                 self.evictIntern(key, batch.first_row + @as(u32, @intCast(offset)));

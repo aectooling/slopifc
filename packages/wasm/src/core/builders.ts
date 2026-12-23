@@ -1,5 +1,5 @@
-import { editEntityId, validateEditString } from '../abi/edit-values.js'
-import { editErrorContext, namedEditError } from '../errors.js'
+import { copyArray, editEntityId, validateEditString, type EditValue } from '../abi/edit-values.js'
+import { editErrorContext, namedEditError, IfcInvalidArgumentError } from '../errors.js'
 import type { IfcCreatedIdRange, IfcTriangleMeshMetrics, IfcTriangleMeshOptions } from './triangle-meshes.js'
 
 /** Profile kinds for `IfcSweptSolidColumns.profileKinds`. `polyline` takes its outline and
@@ -10,6 +10,7 @@ export const IfcSweepKind = { extrusion: 0, revolution: 1 } as const
 /** Product kinds for `IfcProductColumns.kinds`. IFC2X3 writes furniture as IfcFurnishingElement. */
 export const IfcProductKind = {
   wall: 0, beam: 1, column: 2, slab: 3, buildingElementProxy: 4, furniture: 5, door: 6, window: 7, space: 8,
+  member: 9, plate: 10, footing: 11, railing: 12, stair: 13, stairFlight: 14, covering: 15, wallStandardCase: 16, pipeSegment: 17, ductSegment: 18, cableCarrierSegment: 19, cableSegment: 20, elementAssembly: 21, roof: 22, ramp: 23, curtainWall: 24, buildingElementPart: 25,
 } as const
 
 export type IfcBuilderOptions = IfcTriangleMeshOptions
@@ -109,13 +110,13 @@ export const brepColumns = [
 
 export type OwnedAnalyticBreps = Required<IfcAnalyticBrepColumns>
 
-/** One local frame per row: packed XYZ origins and optional orthogonal Z and X axes. */
+/** One local frame per row: packed XYZ origins and optional Z and X directions. */
 export interface IfcFrameColumns {
   /** Three finite numbers per row. */
   readonly positions: Float64Array
   /** Three numbers per row for the local Z axis. Supply with refDirections, or omit both for the identity orientation. */
   readonly axes?: Float64Array
-  /** Three numbers per row for the local X axis, orthogonal to axes. */
+  /** Three numbers per row projected onto the plane perpendicular to local Z to define X. */
   readonly refDirections?: Float64Array
 }
 
@@ -149,13 +150,27 @@ export interface IfcSweptSolidColumns {
   readonly profileRingOffsets?: BigUint64Array
 }
 
+/** Optional columns in row order. Use null to omit a value in a particular row. */
+export interface IfcProductAttributes {
+  /** Schema entity names such as IfcPlate. If present, override kinds on those rows. */
+  readonly typeNames?: readonly (string | null | undefined)[]
+  readonly tags?: readonly (string | null | undefined)[]
+  readonly objectTypes?: readonly (string | null | undefined)[]
+  readonly predefinedTypes?: readonly (string | null | undefined)[]
+  readonly longNames?: readonly (string | null | undefined)[]
+  readonly overallHeights?: readonly (number | null | undefined)[] | Float64Array
+  readonly overallWidths?: readonly (number | null | undefined)[] | Float64Array
+  /** Additional IfcShapeRepresentation IDs per product, after Body. */
+  readonly extraRepresentations?: readonly (readonly (number | bigint)[] | null | undefined)[]
+}
+
 /** Element occurrences with Body representations, placed relative to their container. */
-export interface IfcProductColumns {
-  /** One IfcProductKind value per row. */
-  readonly kinds: Uint8Array
+export interface IfcProductColumns extends IfcProductAttributes {
+  /** One IfcProductKind value per row. Optional when every row has a typeName. */
+  readonly kinds?: Uint8Array
   /** Product placement relative to its container's local placement. */
   readonly placements: IfcFrameColumns
-  /** One spatial element ID per row. For space rows, supply an IfcBuildingStorey ID. */
+  /** One spatial container or parent element ID per row. An element parent aggregates its parts. For space rows, supply an IfcBuildingStorey ID. */
   readonly containers: BigUint64Array
   /** The 3D Body subcontext, for example `bootstrap().bodyContext`. */
   readonly bodyContext: bigint | number
@@ -167,6 +182,9 @@ export interface IfcProductColumns {
   readonly itemOffsets: BigUint64Array
   /** An array with one name per row; null or undefined writes `$`. Other values are refused. */
   readonly names?: readonly (string | null | undefined)[]
+  /** One compressed IFC GlobalId per row. Relationships are derived deterministically.
+   * Mutually exclusive with randomBytes. */
+  readonly globalIds?: readonly string[]
   /** 16 bytes per product, then 16 per distinct (container, relationship kind) pair in first appearance order.
    * Defaults to crypto.getRandomValues. */
   readonly randomBytes?: Uint8Array
@@ -177,7 +195,9 @@ export interface IfcMappedItemColumns {
   /** The 3D Body subcontext of the source shape. */
   readonly bodyContext: bigint | number
   /** Source representation items, all of one representation type. */
-  readonly items: BigUint64Array
+  readonly items?: BigUint64Array
+  /** Reuse an existing IfcRepresentationMap instead of supplying items. */
+  readonly representationMap?: number | bigint
   /** One target frame per mapped item. */
   readonly transforms: IfcFrameColumns
   /** Positive uniform scale per row. Omit for unit scale. */
@@ -202,6 +222,8 @@ export interface IfcSweptSolidResult extends IfcBuilderResult {
 export interface IfcProductResult extends IfcBuilderResult {
   /** One product ID per row. */
   readonly productIDs: BigUint64Array
+  /** Local placements in row order. */
+  readonly placementIDs: BigUint64Array
 }
 export interface IfcMappedItemResult extends IfcBuilderResult {
   /** The shared IfcRepresentationMap. */
@@ -217,9 +239,9 @@ export interface OwnedSweptSolids {
   directions: Float64Array; axisOrigins: Float64Array; depthsOrAngles: Float64Array
   ringPoints: Float64Array; ringOffsets: BigUint64Array; profileRingOffsets: BigUint64Array
 }
-export interface OwnedProducts {
+export interface OwnedProducts extends IfcProductAttributes {
   kinds: Uint8Array; placements: OwnedFrames; containers: BigUint64Array; bodyContext: bigint; ownerHistory?: bigint
-  items: BigUint64Array; itemOffsets: BigUint64Array; names?: (string | undefined)[]; randomBytes?: Uint8Array
+  items: BigUint64Array; itemOffsets: BigUint64Array; names?: (string | undefined)[]; randomBytes?: Uint8Array; globalIds?: readonly string[]
 }
 export interface OwnedMappedItems {
   bodyContext: bigint; items: BigUint64Array; transforms: OwnedFrames; scales: Float64Array; mirrored: Uint8Array
@@ -399,19 +421,112 @@ function profileRings(builder: string, copy: OwnedSweptSolids, rows: number): vo
   }
 }
 
+function copyGlobalIds(ids: readonly string[]): string[] {
+  if (!Array.isArray(ids)) throw new IfcInvalidArgumentError('globalIds must be an array')
+  const result = new Array<string>(ids.length)
+  for (let i = 0; i < result.length; i++) result[i] = ids[i]!
+  return result
+}
+
+/** Reverse the IFC 128-bit encoding into the same big-endian blocks consumed
+ * by the core. The first of 22 base-64 digits carries only two bits. */
+export function globalIdBytes(ids: readonly string[], count: number, entropy?: Uint8Array): Uint8Array {
+  if (entropy !== undefined) throw new IfcInvalidArgumentError('supply either globalIds or randomBytes')
+  if (!Array.isArray(ids) || ids.length !== count) throw new IfcInvalidArgumentError('supply one GlobalId per row')
+  const alphabet = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_$'
+  const bytes = new Uint8Array(count * 16)
+  let out = 0
+  for (let row = 0; row < count; row++) {
+    const id = ids[row]!
+    if (typeof id !== 'string' || !/^[0-3][0-9A-Za-z_$]{21}$/.test(id)) {
+      throw new IfcInvalidArgumentError(`invalid compressed IFC GlobalId at row ${row}`)
+    }
+    let buffer = alphabet.indexOf(id[0]!), bits = 2
+    for (let i = 1; i < 22; i++) {
+      buffer = (buffer << 6) | alphabet.indexOf(id[i]!)
+      bits += 6
+      if (bits >= 8) {
+        bits -= 8
+        bytes[out++] = buffer >>> bits
+      }
+    }
+  }
+  return bytes
+}
+
+function copyAttributes(input: IfcProductAttributes, rows: number): IfcProductAttributes {
+  const copy: { -readonly [K in keyof IfcProductAttributes]: IfcProductAttributes[K] } = {}
+  for (const key of ['typeNames', 'tags', 'objectTypes', 'predefinedTypes', 'longNames'] as const) {
+    const values = input[key]
+    if (values === undefined) continue
+    rowsMatch('products', key, values.length, rows)
+    copy[key] = copyNames('products', values)
+  }
+  for (const key of ['overallHeights', 'overallWidths'] as const) {
+    const values = input[key]
+    if (values === undefined) continue
+    rowsMatch('products', key, values.length, rows)
+    copy[key] = copyArray<number | null | undefined, number | undefined>(values, value => {
+      if (value == null) return undefined
+      if (!Number.isFinite(value) || value <= 0) throw new IfcInvalidArgumentError(`${key} must contain positive finite dimensions`)
+      return value
+    })
+  }
+  const extra = input.extraRepresentations
+  if (extra !== undefined) {
+    rowsMatch('products', 'extraRepresentations', extra.length, rows)
+    copy.extraRepresentations = copyArray(extra, ids => ids == null ? undefined : copyArray(ids, editEntityId))
+  }
+  return copy
+}
+
+/** Extended product rows use the compact edit-value wire format. Keep the
+ * common fixed-kind path free of per-row allocations. */
+export function productAttributes(input: OwnedProducts): EditValue | undefined {
+  const { typeNames, tags, objectTypes, predefinedTypes, longNames, overallHeights, overallWidths, extraRepresentations } = input
+  if (!(typeNames || tags || objectTypes || predefinedTypes || longNames || overallHeights || overallWidths || extraRepresentations)) return
+  const omitted: EditValue = { kind: 'omitted' }
+  const text = (value?: string | null, kind: 'string' | 'enumeration' = 'string'): EditValue => value == null ? omitted : { kind, value }
+  const real = (value?: number | null): EditValue => value == null ? omitted : { kind: 'real64', value }
+  return { kind: 'list', values: Array.from({ length: input.kinds.length }, (_, i): EditValue => {
+    const extra = extraRepresentations?.[i]
+    return { kind: 'list', values: [
+      text(typeNames?.[i]?.toUpperCase()), text(tags?.[i]), text(objectTypes?.[i]),
+      text(predefinedTypes?.[i]?.toUpperCase(), 'enumeration'), text(longNames?.[i]),
+      real(overallHeights?.[i]), real(overallWidths?.[i]),
+      extra?.length ? { kind: 'list', values: extra.map(expressID => ({ kind: 'ref', expressID })) } : omitted,
+    ] }
+  }) }
+}
+
 export function copyProductColumns(input: IfcProductColumns | OwnedProducts): OwnedProducts {
   if (owned.has(input)) return input as OwnedProducts
   const builder = 'products'
-  const { kinds, placements, containers, bodyContext, ownerHistory, items, itemOffsets, names, randomBytes } = object(builder, input) as IfcProductColumns
+  const { kinds, placements, containers, bodyContext, ownerHistory, items, itemOffsets, names, randomBytes, globalIds } = object(builder, input) as IfcProductColumns
   const copiedNames = names === undefined ? undefined : copyNames(builder, names)
+  const containerIDs = column(builder, 'containers', containers, 'BigUint64Array')
+  const attributes = copyAttributes(input, containerIDs.length)
+  const productKinds = kinds === undefined ? new Uint8Array(containerIDs.length) : column(builder, 'kinds', kinds, 'Uint8Array')
+  if (attributes.typeNames || kinds === undefined) {
+    for (let row = 0; row < productKinds.length; row++) {
+      const type = attributes.typeNames?.[row]
+      if (type == null) {
+        if (kinds === undefined) throw new IfcInvalidArgumentError(`missing product kind or type name at row ${row}`)
+      } else {
+        productKinds[row] = type.toUpperCase() === 'IFCSPACE' ? IfcProductKind.space : IfcProductKind.wall
+      }
+    }
+  }
   const copy = {
-    kinds: column(builder, 'kinds', kinds, 'Uint8Array'),
+    ...attributes,
+    kinds: productKinds,
     placements: frames(builder, 'placements', placements),
-    containers: column(builder, 'containers', containers, 'BigUint64Array'),
+    containers: containerIDs,
     bodyContext: entity(bodyContext, 'bodyContext'),
     ...(ownerHistory === undefined ? {} : { ownerHistory: entity(ownerHistory, 'ownerHistory') }),
     items: column(builder, 'items', items, 'BigUint64Array'),
     itemOffsets: column(builder, 'itemOffsets', itemOffsets, 'BigUint64Array'),
+    ...(globalIds === undefined ? {} : { globalIds: copyGlobalIds(globalIds) }),
     ...(copiedNames === undefined ? {} : { names: copiedNames }),
     ...(randomBytes === undefined ? {} : { randomBytes: column(builder, 'randomBytes', randomBytes, 'Uint8Array') }),
   }
@@ -432,10 +547,11 @@ export function copyProductColumns(input: IfcProductColumns | OwnedProducts): Ow
 export function copyMappedItemColumns(input: IfcMappedItemColumns | OwnedMappedItems): OwnedMappedItems {
   if (owned.has(input)) return input as OwnedMappedItems
   const builder = 'mapped items'
-  const { bodyContext, items, transforms, scales, mirrored } = object(builder, input) as IfcMappedItemColumns
+  const { bodyContext, items, representationMap, transforms, scales, mirrored } = object(builder, input) as IfcMappedItemColumns
+  if (representationMap !== undefined && items !== undefined) throw new IfcInvalidArgumentError('supply either representationMap or items')
   const copy = {
     bodyContext: entity(bodyContext, 'bodyContext'),
-    items: column(builder, 'items', items, 'BigUint64Array'),
+    items: representationMap === undefined ? column(builder, 'items', items, 'BigUint64Array') : BigUint64Array.of(editEntityId(representationMap)),
     transforms: frames(builder, 'transforms', transforms),
     scales: column(builder, 'scales', scales, 'Float64Array', 1, true),
     mirrored: column(builder, 'mirrored', mirrored, 'Uint8Array', 1, true),
@@ -452,12 +568,20 @@ export function copyMappedItemColumns(input: IfcMappedItemColumns | OwnedMappedI
 
 const sharedNameEncoder = new TextEncoder()
 
-/** 16 bytes per product plus 16 per distinct spatial relationship. */
+const voidingTypes = new Set(['IFCOPENINGELEMENT', 'IFCOPENINGSTANDARDCASE', 'IFCVOIDINGFEATURE', 'IFCEARTHWORKSCUT'])
+
+/** 16 bytes per product plus 16 per relationship. Each void has its own relationship. */
 export function productEntropyBytes(columns: OwnedProducts): number {
   const contained = new Set<bigint>()
   const aggregated = new Set<bigint>()
-  columns.containers.forEach((id, i) => (columns.kinds[i] === IfcProductKind.space ? aggregated : contained).add(id))
-  return 16 * (columns.kinds.length + contained.size + aggregated.size)
+  let voids = 0
+  columns.containers.forEach((id, i) => {
+    const type = columns.typeNames?.[i]
+    if (type && voidingTypes.has(type.toUpperCase())) voids++
+    else if (columns.kinds[i] === IfcProductKind.space) aggregated.add(id)
+    else contained.add(id)
+  })
+  return 16 * (columns.kinds.length + contained.size + aggregated.size + voids)
 }
 
 /** UTF-8 bytes, rows + 1 offsets and, when any name is absent, presence flags. */

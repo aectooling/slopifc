@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from numbers import Integral, Real
 from typing import Any
 
-from . import TypedValue, BinaryValue
+from . import BinaryValue, Entity, TypedValue, _id
 
 __all__ = [
     "Ref", "Enumeration", "Logical", "Real32", "DERIVED", "OMITTED",
@@ -146,8 +146,7 @@ def _blob(text: str, what: str) -> bytes:
 
 
 def _identifier(name: str, what: str) -> str:
-    if not isinstance(name, str) or not name or not name[0].isascii() or not name[0].isalpha() or not all(
-            c.isascii() and (c.isalnum() or c == "_") for c in name):
+    if not isinstance(name, str) or not name.isascii() or not name.isidentifier() or not name[0].isalpha():
         raise ValueError(f"{what} must be an EXPRESS identifier, got {name!r}")
     return name
 
@@ -162,9 +161,10 @@ def _finite(value: float) -> float:
 def _encode(value: Any, out: list, depth: int, model) -> None:
     if depth > _MAX_DEPTH:
         raise ValueError("edit value nesting is too deep")
-    from . import Entity, _id  # local: defined in the package root
 
-    if value is None or value is OMITTED:
+    if type(value) is float:
+        out.append(struct.pack("<Bd", _REAL64, _finite(value)))
+    elif value is None or value is OMITTED:
         out.append(bytes((_OMITTED,)))
     elif value is DERIVED:
         out.append(bytes((_DERIVED,)))
@@ -317,8 +317,6 @@ def value_from_json(obj: Any) -> Any:
 
 def value_to_json(value: Any) -> dict:
     """Encode a Python edit value as a TS ``EditValue`` JSON object."""
-    from . import Entity
-
     if value is None or value is OMITTED:
         return {"kind": "omitted"}
     if value is DERIVED:

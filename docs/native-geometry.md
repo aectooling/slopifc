@@ -11,6 +11,14 @@ incompatible layout will require a new geometry ABI version. Native clients
 open files with the [public parser ABI](native-abi.md), and .NET callers use the
 [`SlopIfc` package](../packages/dotnet/README.md).
 
+With normals enabled, add `SLOPIFC_CREASE_NORMALS` (Python `crease_normals`,
+.NET `CreaseNormals`, TypeScript `creaseNormals`) to split vertices where
+adjacent faces meet at more than 30 degrees. Smooth fans use corner-angle
+weighting. GLB exports use this shading automatically. Interactive preparation
+keeps the original shared indices by default for topology operations. A box
+uses 24 vertices instead of 8 with this option, adding 384 bytes to the
+interleaved vertex payload. The triangle positions and winding are unchanged.
+
 For pull-based preparation with byte budgets, use the
 [owned batch API](geometry-batches.md#native-and-python-adapters). It takes the
 same options, and its handles have a separate close function.
@@ -61,6 +69,9 @@ of a result, or a gap in it, that is too thin for them is reported as
 best effort leaves out the part or closes the gap. An item is
 limited to 64 MiB of scratch memory and a fixed amount of work. Exceeding a
 limit fails without publishing an approximate or uncut replacement.
+
+Boxed half-spaces (`IfcBoxedHalfSpace`) can clip a solid when the enclosure
+contains the solid's bounding box. Partial enclosures are unsupported.
 
 Polygonal half-spaces (`IfcPolygonalBoundedHalfSpace`) cut on a plane, with a
 convex or concave boundary of lines and circle or ellipse arcs. A curved base
@@ -186,9 +197,11 @@ cancellation and batch memory budgets keep their existing contracts.
 Python uses `GeometryOptions(curve_quality=CurveQuality(0.001))`; .NET uses
 `new GeometryOptions { CurveQuality = new CurveQualityOptions {
 ChordErrorMetres = 0.001 } }`. These work for both full and batch preparation.
-Python defaults to `CurveQuality.adaptive()` for full and batch preparation
+Python and .NET default to adaptive sampling for full and batch preparation
 (0.5 mm chord error, 0.35 radians). Pass `GeometryOptions(curve_quality=None)`
-for legacy sampling. The .NET default and null native descriptor retain legacy sampling.
+or `new GeometryOptions { CurveQuality = null }` for legacy sampling. A null
+native descriptor also selects legacy sampling, which uses a deflection of
+0.1 file units for revolved solids.
 
 ## Descriptor layout and arrays
 

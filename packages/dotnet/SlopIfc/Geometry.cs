@@ -40,6 +40,9 @@ public sealed class IfcGeometryException(string message, uint status, GeometryDi
 /// weakens the requested sampling.</summary>
 public sealed record CurveQualityOptions
 {
+    /// <summary>Interactive sampling with a 0.5 mm chord error and a 0.35 radian angle limit.</summary>
+    public static CurveQualityOptions Adaptive { get; } = new() { ChordErrorMetres = 0.0005, MaxAngleRadians = 0.35 };
+
     public required double ChordErrorMetres { get; init; }
     public double MaxAngleRadians { get; init; } = 0.1;
     public uint MaxSegments { get; init; } = 4096;
@@ -71,7 +74,20 @@ internal unsafe struct NativeGeometryOptions
 
 /// <summary>Products with a body to build, how many are present and how many are missing.
 /// Counted with diagnostics off too; <see cref="GeometryDiagnosticMode.BestEffort"/> gives the reasons.</summary>
-public readonly record struct GeometryProductCounts(ulong WithBody, ulong Emitted, ulong LeftOut);
+public readonly record struct GeometryProductCounts(ulong WithBody, ulong Emitted, ulong LeftOut)
+{
+    /// <summary>Hosts with at least one failed opening cut, including partially cut hosts.</summary>
+    public ulong OpeningFallbacks { get; init; }
+}
+
+// The v2 descriptor keeps its three original counts. Additional counters
+// come from accessors on the corresponding native owner.
+[StructLayout(LayoutKind.Sequential)]
+internal readonly record struct NativeProductCounts(ulong WithBody, ulong Emitted, ulong LeftOut)
+{
+    internal GeometryProductCounts Copy(ulong fallbacks) =>
+        new(WithBody, Emitted, LeftOut) { OpeningFallbacks = fallbacks };
+}
 
 public sealed record GeometryOptions
 {
@@ -82,6 +98,8 @@ public sealed record GeometryOptions
     public bool CoordinateToOrigin { get; init; } = true;
     public bool IncludeBounds { get; init; } = true;
     public bool IncludeNormals { get; init; } = true;
+    /// <summary>Split vertices at creases over 30 degrees when normals are included. Off by default.</summary>
+    public bool CreaseNormals { get; init; }
     /// <summary>Null leaves IDs unrestricted; an empty list selects no products.</summary>
     public IReadOnlyList<ulong>? ExpressIds { get; init; }
     /// <summary>Types are unioned, then intersected with ExpressIds and scopes.</summary>
@@ -89,8 +107,9 @@ public sealed record GeometryOptions
     public bool IncludeSubtypes { get; init; } = true;
     public GeometryDiagnosticMode Diagnostics { get; init; }
     public ulong DiagnosticCapacity { get; init; }
-    /// <summary>Null retains legacy sampling. Fixed for the batch iterator's cache lifetime.</summary>
-    public CurveQualityOptions? CurveQuality { get; init; }
+    /// <summary>Defaults to adaptive sampling. Explicit null selects legacy sampling in file units.
+    /// Fixed for the batch iterator's cache lifetime.</summary>
+    public CurveQualityOptions? CurveQuality { get; init; } = CurveQualityOptions.Adaptive;
     /// <summary>Native threads including the caller's, up to 32. Zero chooses from the machine
     /// and the model. The result does not depend on it.</summary>
     public uint Workers { get; init; }
@@ -109,7 +128,8 @@ public sealed record GeometryOptions
     internal uint Flags => (Building ? 0x08u : 0) | (Analytical ? 0x10u : 0) |
         (Voids ? 0x400u : 0) | (SubtractOpenings ? 0x20u : 0) |
         (CoordinateToOrigin ? 0x40u : 0) | (IncludeBounds ? 0x80u : 0) |
-        (IncludeNormals ? 0x100u : 0);
+        (IncludeNormals ? 0x100u : 0) |
+        (IncludeNormals && CreaseNormals ? 0x1000u : 0);
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -125,7 +145,7 @@ internal struct RenderDescriptor
     public NativeSpan MaterialRgba, MaterialNameData, MaterialNameOffsets, EntityExpressIds, EntityTypeIds;
     public NativeSpan ModelOrigin, WorldFromModel, ModelBounds, VertexChunks, IndexChunks;
     public NativeSpan GeometryVertexChunkIndices, GeometryIndexChunkIndices;
-    public GeometryProductCounts Products;
+    public NativeProductCounts Products;
 }
 
 /// <summary>Owned managed copies. Coordinates are metres; matrices are column-major.</summary>
@@ -189,7 +209,8 @@ public sealed class IfcPreparedGeometry : IDisposable
     {
         this.handle = handle; Report = report;
         this.options = options;
-        Products = Native.ReadDescriptor<RenderDescriptor>(Native.GeometryDescriptor(handle), RenderDescriptor.Version).Products;
+        Products = Native.ReadDescriptor<RenderDescriptor>(Native.GeometryDescriptor(handle), RenderDescriptor.Version).Products
+            .Copy(Native.GeometryOpeningFallbacks(handle));
     }
     public void Dispose() => handle.Dispose();
     /// <summary>For native readers (clash detection); SafeHandle marshalling keeps it alive per call.</summary>
@@ -206,9 +227,9 @@ public sealed class IfcPreparedGeometry : IDisposable
     internal GeometrySnapshot CopySnapshot(Action<long>? reserveBytes)
     {
         using var lease = new HandleLease(handle);
-        return Provenance.Stamp(CopySnapshot(Native.GeometryDescriptor(handle), Report, reserveBytes, options));
+        return Provenance.Stamp(CopySnapshot(Native.GeometryDescriptor(handle), Products.OpeningFallbacks, Report, reserveBytes, options));
     }
-    internal static GeometrySnapshot CopySnapshot(nint pointer, GeometryDiagnosticReport? report = null,
+    internal static GeometrySnapshot CopySnapshot(nint pointer, ulong openingFallbacks, GeometryDiagnosticReport? report = null,
         Action<long>? reserveBytes = null, GeometryOptions? preparationOptions = null)
     {
         if (pointer == 0) throw new IfcException("Native geometry descriptor is missing.");
@@ -230,7 +251,7 @@ public sealed class IfcPreparedGeometry : IDisposable
         {
             PreparationOptions = preparationOptions,
             Report = report,
-            Products = d.Products,
+            Products = d.Products.Copy(openingFallbacks),
             VertexStride = d.VertexStride,
             GeometryVertexOffsets = Native.Copy<uint>(d.GeometryVertexOffsets), GeometryVertexCounts = Native.Copy<uint>(d.GeometryVertexCounts),
             GeometryIndexOffsets = Native.Copy<uint>(d.GeometryIndexOffsets), GeometryIndexCounts = Native.Copy<uint>(d.GeometryIndexCounts),

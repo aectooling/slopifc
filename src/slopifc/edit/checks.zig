@@ -77,6 +77,20 @@ pub fn rowForId(o: *edit.EditOverlay, base: edit.Base, id: u64) !?u32 {
     const row = base.baseRowForId(id) orelse return null;
     return if (o.stagedState(base, row).live()) row else null;
 }
+/// Widths are in characters, not STEP bytes. Typed writes use canonical
+/// escapes. All current bounded IFC strings fit in 255 Unicode scalars.
+fn stringFits(node: metadata.validation_types.Node, payload: []const u8) bool {
+    const vt = metadata.validation_types;
+    if (node.flags & vt.width == 0) return true;
+    const limit: usize = @intCast(node.upper);
+    const fixed = node.flags & vt.fixed != 0;
+    if (!fixed and payload.len <= limit) return true;
+    var buffer: [255 * 4]u8 = undefined;
+    const utf8 = cold_host.parser_step_string.decodeStringPayloadBounded(payload, &buffer) catch return false;
+    const count = std.unicode.utf8CountCodepoints(utf8) catch return false;
+    return if (fixed) count == limit else count <= limit;
+}
+
 pub fn kindMatches(schema: metadata.Schema, node: metadata.validation_types.Node, value: lazy.Value, depth: usize) bool {
     if (depth > values.max_depth) return false;
     if (value.kind == .derived or value.kind == .omitted) return false;
@@ -84,13 +98,22 @@ pub fn kindMatches(schema: metadata.Schema, node: metadata.validation_types.Node
         .unsupported => true,
         .integer => value.kind == .integer,
         .number => value.kind == .integer or value.kind == .real,
-        .string => value.kind == .string,
+        .string => value.kind == .string and stringFits(node, value.payload),
         .binary => value.kind == .binary,
         .boolean => value.kind == .enum_ and (std.ascii.eqlIgnoreCase(value.payload, "T") or std.ascii.eqlIgnoreCase(value.payload, "F")),
         .logical => value.kind == .enum_ and (std.ascii.eqlIgnoreCase(value.payload, "T") or std.ascii.eqlIgnoreCase(value.payload, "F") or std.ascii.eqlIgnoreCase(value.payload, "U")),
-        .enumeration => value.kind == .enum_,
+        .enumeration => value.kind == .enum_ and schema.validationTable().enumContains(node, value.payload),
         .entity => value.kind == .ref,
-        .select => value.kind == .ref or value.kind == .typed,
+        .select => blk: {
+            if (value.kind == .ref) break :blk true; // Resolved on publish.
+            if (value.kind != .typed) break :blk false;
+            const table = schema.validationTable();
+            const member = table.node(table.selectMember(node, value.payload) orelse break :blk false);
+            if (member.kind == .entity) break :blk false;
+            var children = lazy.ElementIterator.init(value.inner);
+            const child = lazy.scan(children.next() orelse break :blk false) orelse break :blk false;
+            break :blk children.next() == null and kindMatches(schema, member, child, depth + 1);
+        },
         .list, .set, .bag, .array => blk: {
             if (value.kind != .list) break :blk false;
             var it = lazy.ElementIterator.init(value.inner);
@@ -115,6 +138,7 @@ fn attribute(o: *edit.EditOverlay, base: edit.Base, id: u64, t: u16, i: u16, v: 
     errdefer if (o.last_write_failure) |*detail| {
         detail.entity_type = base.schema.entityName(t);
         detail.attribute_name = base.schema.attributeNameAt(t, i);
+        detail.expected_type = base.schema.attributeTypeNameAt(t, i);
         if (detail.expected_kind == null) detail.expected_kind = @tagName(base.schema.validationTable().node(base.schema.validationTypeAt(t, i)).kind);
         if (detail.received_kind == null) detail.received_kind = @tagName(v.kind);
     };
@@ -130,20 +154,6 @@ fn attribute(o: *edit.EditOverlay, base: edit.Base, id: u64, t: u16, i: u16, v: 
     }
     const node = base.schema.validationTable().node(base.schema.validationTypeAt(t, i));
     if (!kindMatches(base.schema, node, v, 0)) return fail(o, id, i, .value_kind);
-    if (i == 2 and t == entityTypeOf(base.schema, "IFCPROPERTYSINGLEVALUE") and v.kind == .typed) {
-        const table = base.schema.validationTable();
-        const member = table.selectMember(node, v.payload) orelse return fail(o, id, i, .value_kind);
-        var children = lazy.ElementIterator.init(v.inner);
-        const raw = children.next() orelse return fail(o, id, i, .value_kind);
-        if (children.next() != null) return fail(o, id, i, .value_kind);
-        const child = lazy.scan(raw) orelse return fail(o, id, i, .value_kind);
-        if (!kindMatches(base.schema, table.node(member), child, 0)) {
-            const err = fail(o, id, i, .value_kind);
-            o.last_write_failure.?.expected_kind = @tagName(table.node(member).kind);
-            o.last_write_failure.?.received_kind = @tagName(child.kind);
-            return err;
-        }
-    }
 }
 pub fn record(o: *edit.EditOverlay, base: edit.Base, id: u64, type_id: ?u16, text: []const u8) !void {
     const t = type_id orelse {
@@ -153,7 +163,11 @@ pub fn record(o: *edit.EditOverlay, base: edit.Base, id: u64, type_id: ?u16, tex
     if (base.schema.isAbstract(t)) return fail(o, id, null, .abstract_type);
     const actual = edit.EditOverlay.attrCount(text);
     const expected = base.schema.totalAttributeCount(t);
-    if (actual != expected) return arity(o, id, null, actual, expected, false);
+    if (actual != expected) {
+        const err = arity(o, id, null, actual, expected, false);
+        o.last_write_failure.?.entity_type = base.schema.entityName(t);
+        return err;
+    }
     var it = AttrIterator.init(text);
     var i: u16 = 0;
     while (it.next()) |raw| : (i += 1) try attribute(o, base, id, t, i, lazy.scan(raw) orelse return fail(o, id, i, .invalid_value));
@@ -223,6 +237,25 @@ noinline fn sameParameter(a: []const u8, b: []const u8) bool {
     }
 }
 
+/// A forward reference can only be checked against the final staged graph.
+/// Aggregates constrain every referenced element to the same declared type.
+fn acceptsReference(schema: metadata.Schema, id: ?u16, actual: u16) bool {
+    const table = schema.validationTable();
+    const node = table.node(id);
+    switch (node.kind) {
+        .entity => return schema.isA(actual, node.target),
+        .select => {
+            for (table.selectMembers(node)) |member| {
+                const alternative = table.node(table.select_alternatives[member].type_id);
+                if (alternative.kind == .entity and schema.isA(actual, alternative.target)) return true;
+            }
+            return false;
+        },
+        .list, .set, .array, .bag => return acceptsReference(schema, node.target, actual),
+        else => return true,
+    }
+}
+
 pub fn deferred(o: *edit.EditOverlay, base: edit.Base) !void {
     const p = &o.pending.?;
     var checked = p.checked.iterator();
@@ -248,7 +281,28 @@ pub fn deferred(o: *edit.EditOverlay, base: edit.Base) !void {
                     // the immutable store's std.fmt.parseInt(u64) instance.
                     const target = step.parseU64Decimal(digits) orelse return error.ValueOutOfRange;
                     if (try rowForId(o, base, target)) |target_row| {
-                        if (!inherits_opaque and base.store.opaqueTypeName(o.stagedState(base, target_row).record.type_id) != null and
+                        const actual = o.stagedState(base, target_row).record.type_id;
+                        const opaque_name = base.store.opaqueTypeName(actual);
+                        // In attributes mode the changed-column filter above
+                        // leaves unrelated legacy reference defects untouched.
+                        const typed = item.value_ptr.typed_create or item.value_ptr.mode == .attributes;
+                        if (typed and base.schemaBound() and opaque_name == null and actual != edit.unknown_type and
+                            !acceptsReference(base.schema, base.schema.validationTypeAt(current.record.type_id, @intCast(i)), actual))
+                        {
+                            const t = current.record.type_id;
+                            o.last_write_failure = .{
+                                .entity = o.idAt(base, row),
+                                .attribute = i,
+                                .referenced_id = target,
+                                .reason = .wrong_entity_type,
+                                .entity_type = base.schema.entityName(t),
+                                .attribute_name = base.schema.attributeNameAt(t, @intCast(i)),
+                                .expected_type = base.schema.attributeTypeNameAt(t, @intCast(i)),
+                                .received_kind = base.schema.entityName(actual),
+                            };
+                            return error.WriteCheckFailed;
+                        }
+                        if (!inherits_opaque and opaque_name != null and
                             i < base.schema.totalAttributeCount(current.record.type_id) and
                             constrainsReference(base.schema.validationTable(), base.schema.validationTypeAt(current.record.type_id, @intCast(i))))
                         {
@@ -328,7 +382,7 @@ pub fn createAt(o: *edit.EditOverlay, base: edit.Base, id: u64, name: []const u8
     defer o.allocator.free(text);
     try record(o, base, id, base.entityType(name), text);
     const row = try o.create(base, text);
-    try o.pending.?.checked.put(o.allocator, row, .{ .mode = .ordinary });
+    o.pending.?.checked.getPtr(row).?.typed_create = true;
     return row;
 }
 pub fn set(o: *edit.EditOverlay, base: edit.Base, id: u64, index: u32, value: values.Value) !void {

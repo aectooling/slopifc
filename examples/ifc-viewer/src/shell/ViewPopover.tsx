@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { changeProjection } from '../stores/bcf-store'
 import { uiStore, useUiStore } from '../stores/ui-store'
-import { useViewerStore, viewerStore } from '../stores/viewer-store'
+import { activeProjection, useViewerStore, viewerStore } from '../stores/viewer-store'
 
 const EXPLODE_MAX = 8
 
@@ -19,7 +19,7 @@ export default function ViewPopover() {
   const showOpenings = useViewerStore(state => state.showOpenings)
   const showGridAxes = useViewerStore(state => state.showGridAxes)
   const showLevelDatums = useViewerStore(state => state.showLevelDatums)
-  const projection = useViewerStore(state => state.cameraProjection)
+  const projection = useViewerStore(activeProjection)
   const gap = useViewerStore(state => state.explodeGap)
   const models = useViewerStore(state => state.models)
   const model = useViewerStore(state => state.model)

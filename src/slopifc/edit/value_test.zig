@@ -100,6 +100,43 @@ test "value codec all tags nested typed lists and every binary padding" {
         try property(.{ .binary = .{ .data = bytes[0 .. (bits + 7) / 8], .bit_length = bits } });
     }
 }
+test "STEP strings group adjacent escapes of the same width" {
+    const v: Value = .{ .string = "隅柱い一😀😀野'檜" };
+    const text = try codec.stepAlloc(a, v);
+    defer a.free(text);
+    try std.testing.expectEqualStrings(
+        \\'\X2\968567F130444E00\X0\\X4\0001F6000001F600\X0\\X2\91CE\X0\''\X2\6A9C\X0\'
+    , text);
+    try property(v);
+}
+
+test "STEP REAL integers use canonical spelling without losing exact digits" {
+    const validation = @import("../schema/validation_types.zig");
+    const table: validation.Table = .{
+        .nodes = &.{.{ .kind = .number, .flags = validation.real_number }},
+        .enum_members = &.{},
+        .enum_strings = "",
+        .select_alternatives = &.{.{ .name_offset = 0, .type_id = 0 }},
+        .select_names = "IFCLENGTHMEASURE\x00",
+        .select_members = &.{0},
+    };
+    const coords = try codec.stepAllocWithType(a, .{ .list = &.{
+        .{ .integer = 1000 },             .{ .real64 = 1000 },                  .{ .integer = 0 },
+        .{ .integer = 9007199254740993 }, .{ .integer = std.math.minInt(i64) },
+    } }, table, .{ .kind = .list, .target = 0 });
+    defer a.free(coords);
+    try std.testing.expectEqualStrings("(1.E3,1.E3,0.,9007199254740993.,-9223372036854775808.)", coords);
+    const measure = try codec.stepAllocWithType(a, .{ .typed = .{
+        .name = "IfcLengthMeasure",
+        .value = &.{ .integer = -1000 },
+    } }, table, .{ .kind = .select, .lower = 0, .upper = 1 });
+    defer a.free(measure);
+    try std.testing.expectEqualStrings("IFCLENGTHMEASURE(-1.E3)", measure);
+    const number = try codec.stepAllocWithType(a, .{ .integer = 1000 }, table, .{ .kind = .number });
+    defer a.free(number);
+    try std.testing.expectEqualStrings("1000", number);
+}
+
 test "value strings all controls DEL C1 astral apostrophes and backslashes" {
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(a);

@@ -42,6 +42,7 @@ import {
   PREPARE_FLAG_COORDINATE_TO_ORIGIN,
   PREPARE_FLAG_INCLUDE_BOUNDS,
   PREPARE_FLAG_INCLUDE_NORMALS,
+  PREPARE_FLAG_CREASE_NORMALS,
   PREPARE_FLAG_METADATA,
   PREPARE_FLAG_RENDER,
   PREPARE_FLAG_SCOPE_ANALYTICAL,
@@ -105,6 +106,7 @@ function prepareFlags(resolved: ReturnType<typeof resolvePrepareOptions>) {
     if (render.coordinateToOrigin) flags |= PREPARE_FLAG_COORDINATE_TO_ORIGIN
     if (render.includeBounds) flags |= PREPARE_FLAG_INCLUDE_BOUNDS
     if (render.includeNormals) flags |= PREPARE_FLAG_INCLUDE_NORMALS
+    if (render.includeNormals && render.creaseNormals) flags |= PREPARE_FLAG_CREASE_NORMALS
   }
   const metadata = resolved.metadata
   if (metadata !== undefined) {
@@ -492,7 +494,7 @@ export function createIfcModel(
       if (options === null || typeof options !== 'object' || Array.isArray(options)) throw new IfcInvalidArgumentError('geometry batch options must be an object')
       if (options.expressIDs !== undefined && !Array.isArray(options.expressIDs)) throw new IfcInvalidArgumentError('expressIDs must be an array')
       if (options.scopes !== undefined && !Array.isArray(options.scopes)) throw new IfcInvalidArgumentError('scopes must be an array')
-      for (const key of ['subtractOpenings', 'coordinateToOrigin', 'includeBounds', 'includeNormals', 'includeSubtypes'] as const) {
+      for (const key of ['subtractOpenings', 'coordinateToOrigin', 'includeBounds', 'includeNormals', 'creaseNormals', 'includeSubtypes'] as const) {
         if (options[key] !== undefined && typeof options[key] !== 'boolean') throw new IfcInvalidArgumentError(`${key} must be boolean`)
       }
       const diagnostics = options.diagnostics ?? 'best_effort'

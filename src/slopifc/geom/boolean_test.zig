@@ -11,6 +11,38 @@ const testing = std.testing;
 
 const Format = enum { obj, step, glb };
 
+test "projected tenon with a missing sibling makes the host incomplete" {
+    var m = try Model.init(testing.allocator);
+    defer m.text.deinit();
+    try m.declare(1e-5);
+    const post = try m.box(.{ 0, 0, 0 }, .{ 1, 1, 1 });
+    const host = try m.wall(post, &.{});
+    const tenon = try m.box(.{ 0, 0, 1 }, .{ 0.5, 0.5, 2 });
+    const feature = try m.product("IFCPROJECTIONELEMENT", 4, &.{ tenon, 999 });
+    _ = try m.add("IFCRELPROJECTSELEMENT('r',$,$,$,#{d},#{d})", .{ host, feature });
+    try testing.expectError(error.IncompleteGeometry, m.prepare(host, .strict));
+    const result = try m.prepare(host, .best_effort);
+    try testing.expectEqual(geom.diagnostic.Outcome.partial, result.outcome);
+    try testing.expectEqual(geom.diagnostic.Reason.missing_reference, result.reason.?);
+    try testing.expectApproxEqRel(@as(f64, 1.25), result.volume, 1e-5);
+}
+
+test "projected tenon is united with the host before the through cut" {
+    var m = try Model.init(testing.allocator);
+    defer m.text.deinit();
+    try m.declare(1e-5);
+    const post = try m.box(.{ -0.05, -0.05, 0 }, .{ 0.05, 0.05, 1 });
+    const hole = try m.box(.{ -0.01, -0.01, 0.9 }, .{ 0.01, 0.01, 1.1 });
+    const host = try m.wall(post, &.{hole});
+    const at = try m.placement(.{ 0, 0, 1 }, .{ 0, 0, 1 }, .{ 1, 0, 0 });
+    const local = try m.add("IFCLOCALPLACEMENT(#4,#{d})", .{at});
+    const tenon = try m.box(.{ -0.025, -0.025, 0 }, .{ 0.025, 0.025, 0.1 });
+    const feature = try m.product("IFCPROJECTIONELEMENT", local, &.{tenon});
+    _ = try m.add("IFCRELPROJECTSELEMENT('r',$,$,$,#{d},#{d})", .{ host, feature });
+    _ = try m.expect(host, 0.01017);
+    try expectExported(&m, 0.01017, 1e-7);
+}
+
 /// Exports the whole model. Returns the volume for OBJ, and zero for others.
 fn exported(m: *Model, format: Format, mode: @FieldType(Report, "mode")) !f64 {
     var file = try m.parse();
@@ -368,7 +400,7 @@ test "every profile and sweep is an operand" {
     }
 }
 
-test "a gap too narrow for the stored mesh is refused and closed" {
+test "a gap too narrow for world f32 survives only in a local storage frame" {
     // Slots through a cube, the space between two cubes, and a shallow recess,
     // whose sides f32 stores in the same place.
     for ([_][3]f64{ .{ 1e-6, 1030, 1e-4 }, .{ 1e-5, 800_000, 0.05 } }) |case| for ([_]enum { boolean, opening, between, recess }{ .boolean, .opening, .between, .recess }) |how| {
@@ -384,9 +416,18 @@ test "a gap too narrow for the stored mesh is refused and closed" {
             .between => try m.wall(try m.boolean(.join, try m.box(.{ x - 2, 0, 0 }, .{ x - gap / 2, 4, 4 }), try m.box(.{ x + gap / 2, 0, 0 }, .{ x + 2, 4, 4 })), &.{}),
             .recess => try m.wall(cube, &.{try m.box(.{ x + 2 - gap / 40, 1, 1 }, .{ x + 3, 3, 3 })}),
         };
+        // The unrebased walk cannot keep either gap. At 800 km the spacing
+        // exceeds the render budget, so the exporters retain the position
+        // separately and the stored mesh can represent the cut (#80).
         try testing.expectError(error.IncompleteGeometry, m.prepare(wall, .strict));
-        try expectRefused(&m);
-        try testing.expectApproxEqRel(64, try exported(&m, .obj, .best_effort), 1e-5);
+        if (x == 800_000) {
+            const removed = if (how == .recess) 2 * 2 * (gap / 40) else 4 * 4 * gap;
+            try expectExported(&m, 64 - removed, 1e-5);
+            try testing.expectApproxEqAbs(64 - removed, try exported(&m, .obj, .best_effort), 1e-5);
+        } else {
+            try expectRefused(&m);
+            try testing.expectApproxEqRel(64, try exported(&m, .obj, .best_effort), 1e-5);
+        }
     };
 }
 

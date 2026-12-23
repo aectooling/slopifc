@@ -40,8 +40,7 @@ pub const FrameColumns = struct {
         for (self.axes, self.ref_directions, 0..) |axis, ref_dir, i| {
             const row: u32 = @intCast(i);
             const z = unit(axis) catch |err| return fail(o, err, .{ .row = row, .column = column ++ ".axes" });
-            const x = unit(ref_dir) catch |err| return fail(o, err, .{ .row = row, .column = column ++ ".refDirections" });
-            if (@abs(z[0] * x[0] + z[1] * x[1] + z[2] * x[2]) > 1e-10) return fail(o, error.InvalidPlacementAxes, .{ .row = row, .column = column ++ ".refDirections" });
+            _ = placementY(z, ref_dir) catch |err| return fail(o, err, .{ .row = row, .column = column ++ ".refDirections" });
         }
     }
 };
@@ -83,6 +82,42 @@ pub fn cross(a: Vec3, b: Vec3) Vec3 {
     return .{ a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0] };
 }
 
+/// Given a unit Z, the cross product length is the sine of the angle.
+/// Reject near-parallel axes before normalizing an unstable direction.
+pub fn placementY(z: Vec3, ref_dir: Vec3) !Vec3 {
+    const y = cross(z, try unit(ref_dir));
+    if (y[0] * y[0] + y[1] * y[1] + y[2] * y[2] <= 1e-20) return error.InvalidPlacementAxes;
+    return unit(y);
+}
+
+/// IfcFirstProjAxis: project RefDirection onto the plane normal to Axis.
+/// The double cross avoids cancellation from subtracting nearly equal vectors.
+pub fn placementX(axis: Vec3, ref_dir: Vec3) !Vec3 {
+    const z = try unit(axis);
+    return unit(cross(try placementY(z, ref_dir), z));
+}
+
+test "placement projects rounded and skew references and rejects degenerate frames" {
+    const x = try placementX(.{ -0.039968, 0, 0.999201 }, .{ 0.9992, 0, 0.039968 });
+    try std.testing.expectApproxEqAbs(@as(f64, 0), -0.039968 * x[0] + 0.999201 * x[2], 1e-15);
+    try std.testing.expectEqual(Vec3{ 0, 1, 0 }, try placementX(.{ 0, 0, 2 }, .{ 0, 3, 4 }));
+    try std.testing.expectError(error.InvalidPlacementAxes, placementX(.{ 0, 0, 2 }, .{ 1e-12, 0, -1 }));
+    try std.testing.expectError(error.InvalidDirection, placementX(.{ 0, 0, 1 }, .{ 0, 0, 0 }));
+}
+
+test "frame validation accepts rounded directions and identifies the parallel row" {
+    var o = edit.EditOverlay.init(std.testing.allocator, 0);
+    defer o.deinit();
+    const frames: FrameColumns = .{
+        .positions = &.{ .{ 0, 0, 0 }, .{ 1, 0, 0 } },
+        .axes = &.{ .{ -0.039968, 0, 0.999201 }, .{ 0, 0, 1 } },
+        .ref_directions = &.{ .{ 0.9992, 0, 0.039968 }, .{ 0, 0, 4 } },
+    };
+    try std.testing.expectError(error.InvalidPlacementAxes, frames.validate(&o, 2, "placements"));
+    try std.testing.expectEqual(@as(u32, 1), o.last_builder_failure.?.row.?);
+    try std.testing.expectEqualStrings("placements.refDirections", o.last_builder_failure.?.column);
+}
+
 pub const Plan = struct {
     o: *edit.EditOverlay,
     base: edit.Base,
@@ -104,9 +139,10 @@ pub const Plan = struct {
         try poller.check();
         // Intern keys can depend transitively on points, curves and placements.
         // A small compound with rewrites builds a fresh prefix from its inputs.
-        const reuse = for (o.pending.?.changes.items) |change| {
-            if (change.operation != .create) break false;
-        } else true;
+        // Each creation has exactly one change and one created row. Any
+        // extra change is a rewrite or deletion, including edits to new rows.
+        const pending = &o.pending.?;
+        const reuse = pending.changes.items.len == pending.created.items.len;
         return .{ .o = o, .base = base, .first = try o.nextAvailableId(base), .poller = poller, .reuse_published = reuse };
     }
 
@@ -186,7 +222,7 @@ pub const Plan = struct {
         const location = try self.point(frames.positions[i]);
         if (frames.axes.len == 0) return self.axis3(location, 0, 0);
         const axis = try self.direction(try unit(frames.axes[i]));
-        const ref_dir = try self.direction(try unit(frames.ref_directions[i]));
+        const ref_dir = try self.direction(try placementX(frames.axes[i], frames.ref_directions[i]));
         return self.axis3(location, axis, ref_dir);
     }
 
@@ -222,7 +258,7 @@ pub const Plan = struct {
     }
 };
 
-const RecordKind = enum {
+pub const RecordKind = enum {
     IFCCARTESIANPOINT,
     IFCDIRECTION,
     IFCAXIS1PLACEMENT,
@@ -249,8 +285,26 @@ const RecordKind = enum {
     IFCDOOR,
     IFCWINDOW,
     IFCSPACE,
+    IFCMEMBER,
+    IFCPLATE,
+    IFCFOOTING,
+    IFCRAILING,
+    IFCSTAIR,
+    IFCSTAIRFLIGHT,
+    IFCCOVERING,
+    IFCWALLSTANDARDCASE,
+    IFCPIPESEGMENT,
+    IFCDUCTSEGMENT,
+    IFCCABLECARRIERSEGMENT,
+    IFCCABLESEGMENT,
+    IFCELEMENTASSEMBLY,
+    IFCROOF,
+    IFCRAMP,
+    IFCCURTAINWALL,
+    IFCBUILDINGELEMENTPART,
     IFCBUILDINGSTOREY,
     IFCRELAGGREGATES,
+    IFCRELVOIDSELEMENT,
     IFCRELCONTAINEDINSPATIALSTRUCTURE,
     IFCREPRESENTATIONMAP,
     IFCCARTESIANTRANSFORMATIONOPERATOR3D,
@@ -290,6 +344,10 @@ pub const Encoder = struct {
 
     pub fn begin(self: *Encoder, kind: RecordKind, extra: u64) !Record {
         const type_id = self.type_ids.get(kind) orelse return error.UnsupportedAuthoringType;
+        return self.beginType(type_id, @tagName(kind), extra);
+    }
+
+    pub fn beginType(self: *Encoder, type_id: u16, type_name: []const u8, extra: u64) !Record {
         const bound = std.math.cast(usize, fixed_bound + extra) orelse return error.RecordTooLarge;
         try self.poller.tick(1 + extra / 64);
         const tail = if (self.row == 0) null else self.o.arena.chunks.items[self.batch.chunks.getLast().index];
@@ -309,7 +367,7 @@ pub const Encoder = struct {
         };
         item.ref(self.id());
         item.put("=");
-        item.put(@tagName(kind));
+        item.put(type_name);
         item.put("(");
         return item;
     }
@@ -527,13 +585,16 @@ fn checkBodyContext(o: *edit.EditOverlay, base: edit.Base, id: u64) !void {
     if (dim.kind != .integer or dim.integer != 3) return error.InvalidBodyContext;
 }
 
-pub const ShapeKind = enum { SweptSolid, Tessellation, Brep, SurfaceModel, MappedRepresentation, AdvancedBrep };
+pub const ShapeKind = enum { SweptSolid, Tessellation, Brep, SurfaceModel, MappedRepresentation, AdvancedBrep, AdvancedSweptSolid, CSG, Clipping };
 
 pub const ItemCheck = struct {
     seen: std.AutoHashMapUnmanaged(Item, void) = .empty,
     cached_schema: ?@import("../schema/metadata.zig").Schema = null,
     extruded_id: u16 = 0,
     revolved_id: u16 = 0,
+    swept_disk_id: u16 = 0,
+    boolean_id: u16 = 0,
+    clipping_id: u16 = 0,
     faceted_brep_id: u16 = 0,
     faceted_brep_voids_id: u16 = 0,
     face_surface_id: u16 = 0,
@@ -557,6 +618,9 @@ pub const ItemCheck = struct {
         self.cached_schema = schema;
         self.extruded_id = schema.entityIndex("IFCEXTRUDEDAREASOLID").?;
         self.revolved_id = schema.entityIndex("IFCREVOLVEDAREASOLID").?;
+        self.swept_disk_id = schema.entityIndex("IFCSWEPTDISKSOLID").?;
+        self.boolean_id = schema.entityIndex("IFCBOOLEANRESULT").?;
+        self.clipping_id = schema.entityIndex("IFCBOOLEANCLIPPINGRESULT").?;
         self.faceted_brep_id = schema.entityIndex("IFCFACETEDBREP").?;
         self.faceted_brep_voids_id = schema.entityIndex("IFCFACETEDBREPWITHVOIDS").?;
         self.face_surface_id = schema.entityIndex("IFCFACEBASEDSURFACEMODEL").?;
@@ -595,6 +659,12 @@ pub const ItemCheck = struct {
                 .MappedRepresentation
             else if (self.triangulated_id == t)
                 .Tessellation
+            else if (t == self.clipping_id)
+                .Clipping
+            else if (t == self.boolean_id)
+                .CSG
+            else if (base.schema.isA(t, self.swept_disk_id))
+                .AdvancedSweptSolid
             else
                 return fail(o, error.InvalidRepresentationItem, .{ .entity = item });
             if (result) |previous| if (kind != previous) return fail(o, error.MixedRepresentationTypes, .{ .entity = item });

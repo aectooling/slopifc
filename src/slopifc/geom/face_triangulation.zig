@@ -27,6 +27,7 @@ const Loop = struct {
     area: f64,
     left: u32 = 0,
     parent: u32 = none,
+    bounds: Span = .{},
 
     fn before(points: []const P, x: Loop, y: Loop) bool {
         return leftOf(points[x.nodes[x.left]], points[y.nodes[y.left]]);
@@ -170,6 +171,7 @@ pub fn triangulate(a: A, budget: *planar.Budget, points: []const V, axes: [2]usi
         const origin = flat.items[nodes.items[0]];
         for (nodes.items, 0..) |n, k| {
             const p = flat.items[n];
+            loop.bounds.include(p);
             loop.area += orient(origin, p, flat.items[nodes.items[(k + 1) % nodes.items.len]]);
             if (leftOf(p, flat.items[nodes.items[loop.left]])) loop.left = @intCast(k);
         }
@@ -191,6 +193,7 @@ pub fn triangulate(a: A, budget: *planar.Budget, points: []const V, axes: [2]usi
         if (outer.area < 0) continue;
         face.ring.clearRetainingCapacity();
         try face.ring.appendSlice(a, outer.nodes);
+        face.spans.clearRetainingCapacity();
         // Holes join from left to right, so each can reach the ring.
         for (loops.items, 0..) |hole, h| if (hole.parent == k) try face.join(loops.items, h);
         const start = face.tris.items.len;
@@ -234,12 +237,57 @@ fn contains(flat: []const P, nodes: []const u32, p: P) bool {
     return inside;
 }
 
+/// Consecutive ring edges, including their end points. A splice changes
+/// only the span containing the selected vertex. Lengths rather than
+/// absolute indices leave subsequent spans valid when the ring grows.
+const Span = struct {
+    len: usize = 0,
+    low: P = @splat(std.math.inf(f64)),
+    high: P = @splat(-std.math.inf(f64)),
+
+    fn include(self: *Span, p: P) void {
+        for (0..2) |k| {
+            self.low[k] = @min(self.low[k], p[k]);
+            self.high[k] = @max(self.high[k], p[k]);
+        }
+    }
+
+    fn near(self: Span, p: P, distance: f64) bool {
+        const dx = @max(0, self.low[0] - p[0], p[0] - self.high[0]);
+        const dy = @max(0, self.low[1] - p[1], p[1] - self.high[1]);
+        return dx * dx + dy * dy <= distance;
+    }
+
+    fn overlaps(self: Span, p: P, q: P) bool {
+        for (0..2) |k| {
+            if (self.high[k] < @min(p[k], q[k]) or self.low[k] > @max(p[k], q[k])) return false;
+        }
+        return true;
+    }
+};
+
 const Triangulator = struct {
     a: A,
     budget: *planar.Budget,
     flat: []const P,
     ring: std.ArrayList(u32) = .empty,
+    spans: std.ArrayList(Span) = .empty,
     tris: std.ArrayList(Tri) = .empty,
+
+    fn indexSplice(self: *Triangulator, at: usize, start: usize, len: usize) Error!void {
+        const ring = self.ring.items;
+        const block = 32;
+        const count = (len + block - 1) / block;
+        try self.budget.charge(len + self.spans.items.len - at);
+        if (count > 1) _ = try self.spans.addManyAt(self.a, at, count - 1);
+        for (self.spans.items[at..][0..count], 0..) |*span, j| {
+            const first = start + j * block;
+            const end = @min(first + block, start + len);
+            span.* = .{ .len = end - first };
+            for (ring[first..end]) |id| span.include(self.flat[id]);
+            span.include(self.flat[ring[end % ring.len]]);
+        }
+    }
 
     /// Connect a hole to the ring by an edge walked both ways, to the nearest
     /// vertex it can reach.
@@ -248,6 +296,10 @@ const Triangulator = struct {
         const m = hole.nodes[hole.left];
         const from = self.flat[m];
         const ring = self.ring.items;
+        if (self.spans.items.len == 0) {
+            try self.spans.append(self.a, .{});
+            try self.indexSplice(0, 0, ring.len);
+        }
         const Choice = struct {
             distance: f64,
             at: usize,
@@ -258,11 +310,23 @@ const Triangulator = struct {
         var tried: Choice = .{ .distance = -1, .at = 0 };
         choose: while (true) {
             var choice: Choice = .{ .distance = std.math.inf(f64), .at = ring.len };
-            try self.budget.charge(ring.len);
-            for (ring, 0..) |n, i| {
-                const d = P{ self.flat[n][0] - from[0], self.flat[n][1] - from[1] };
-                const other: Choice = .{ .distance = d[0] * d[0] + d[1] * d[1], .at = i };
-                if (tried.before(other) and other.before(choice)) choice = other;
+            try self.budget.charge(self.spans.items.len);
+            var offset: usize = 0;
+            var selected: usize = 0;
+            var start: usize = 0;
+            for (self.spans.items, 0..) |span, j| {
+                defer offset += span.len;
+                if (!span.near(from, choice.distance)) continue;
+                try self.budget.charge(span.len);
+                for (ring[offset..][0..span.len], offset..) |n, i| {
+                    const d = P{ self.flat[n][0] - from[0], self.flat[n][1] - from[1] };
+                    const other: Choice = .{ .distance = d[0] * d[0] + d[1] * d[1], .at = i };
+                    if (tried.before(other) and other.before(choice)) {
+                        choice = other;
+                        selected = j;
+                        start = offset;
+                    }
+                }
             }
             if (choice.at == ring.len) return error.BooleanOperationFailed;
             tried = choice;
@@ -275,25 +339,35 @@ const Triangulator = struct {
             if (orient(before, p, after) > 0) {
                 if (!(orient(p, after, from) > 0 and orient(p, from, before) > 0)) continue;
             } else if (orient(p, before, from) >= 0 and orient(p, from, after) >= 0) continue;
-            if (try self.blocked(ring, r, m)) continue;
-            for (loops[index..]) |other| {
-                if (other.parent != hole.parent) continue;
-                if (try self.blocked(other.nodes, r, m)) continue :choose;
+            try self.budget.charge(self.spans.items.len);
+            offset = 0;
+            for (self.spans.items) |span| {
+                defer offset += span.len;
+                if (span.overlaps(from, p) and try self.blocked(ring, offset, span.len, r, m)) continue :choose;
             }
+            for (loops[index..]) |other| {
+                try self.budget.charge(1);
+                // The loops are sorted by their leftmost point.
+                if (other.bounds.low[0] > @max(from[0], p[0])) break;
+                if (other.parent != hole.parent or !other.bounds.overlaps(from, p)) continue;
+                if (try self.blocked(other.nodes, 0, other.nodes.len, r, m)) continue :choose;
+            }
+            try self.budget.charge(ring.len - i);
             const added = try self.ring.addManyAt(self.a, i + 1, hole.nodes.len + 2);
             const tail = hole.nodes[hole.left..];
             @memcpy(added[0..tail.len], tail);
             @memcpy(added[tail.len..][0..hole.left], hole.nodes[0..hole.left]);
             added[hole.nodes.len..][0..2].* = .{ m, r };
+            try self.indexSplice(selected, start, self.spans.items[selected].len + added.len);
             return;
         }
     }
 
-    fn blocked(self: *Triangulator, nodes: []const u32, r: u32, m: u32) Error!bool {
-        try self.budget.charge(nodes.len);
+    fn blocked(self: *Triangulator, nodes: []const u32, start: usize, len: usize, r: u32, m: u32) Error!bool {
+        try self.budget.charge(len);
         const p = self.flat[r];
         const q = self.flat[m];
-        for (nodes, 0..) |n, i| {
+        for (nodes[start..][0..len], start..) |n, i| {
             const k = nodes[(i + 1) % nodes.len];
             const c = self.flat[n];
             const d = self.flat[k];
@@ -321,9 +395,19 @@ const Triangulator = struct {
         }
         for (convex, 0..) |*c, i| c.* = self.corner(prev[i], @intCast(i), next[i]) > 0;
         // Only these can lie in an ear. Corners never stop being convex.
-        var hollow: std.ArrayList(Hollow) = .empty;
-        for (convex, 0..) |c, i| if (!c) try hollow.append(self.a, .{ .x = self.flat[ring[i]][0], .at = @intCast(i) });
-        std.mem.sort(Hollow, hollow.items, {}, Hollow.before);
+        // A long row of slots can share either coordinate. Index both so an
+        // ear tests only the smaller of the two candidate sets.
+        const count = std.mem.countScalar(bool, convex, false);
+        var hollow: [2][]Hollow = undefined;
+        for (&hollow, 0..) |*index, axis| {
+            index.* = try self.a.alloc(Hollow, count);
+            var j: usize = 0;
+            for (convex, 0..) |c, i| if (!c) {
+                index.*[j] = .{ .coordinate = self.flat[ring[i]][axis], .at = @intCast(i) };
+                j += 1;
+            };
+            std.mem.sort(Hollow, index.*, {}, Hollow.before);
+        }
         var left = n;
         var misses: u32 = 0;
         var i: u32 = 0;
@@ -331,7 +415,7 @@ const Triangulator = struct {
             if (misses == left) return error.BooleanOperationFailed;
             const p = prev[i];
             const q = next[i];
-            if (!convex[i] or !try self.isEar(p, i, q, convex, hollow.items)) {
+            if (!convex[i] or !try self.isEar(p, i, q, convex, hollow)) {
                 i = q;
                 misses += 1;
                 continue;
@@ -357,29 +441,34 @@ const Triangulator = struct {
         return orient(self.flat[ring[p]], self.flat[ring[i]], self.flat[ring[q]]);
     }
 
-    /// A corner that is not convex, in the order of its first coordinate.
+    /// A corner that is not convex, ordered by one coordinate.
     const Hollow = struct {
-        x: f64,
+        coordinate: f64,
         at: u32,
 
         fn before(_: void, a: Hollow, b: Hollow) bool {
-            return a.x < b.x;
+            return a.coordinate < b.coordinate;
         }
 
         fn against(x: f64, item: Hollow) std.math.Order {
-            return std.math.order(x, item.x);
+            return std.math.order(x, item.coordinate);
         }
     };
 
-    fn isEar(self: *Triangulator, p: u32, i: u32, q: u32, convex: []const bool, hollow: []const Hollow) Error!bool {
+    fn isEar(self: *Triangulator, p: u32, i: u32, q: u32, convex: []const bool, hollow: [2][]Hollow) Error!bool {
         const ring = self.ring.items;
         const a = self.flat[ring[p]];
         const b = self.flat[ring[i]];
         const c = self.flat[ring[q]];
-        const first = std.sort.lowerBound(Hollow, hollow, @min(a[0], b[0], c[0]), Hollow.against);
-        const count = std.sort.upperBound(Hollow, hollow[first..], @max(a[0], b[0], c[0]), Hollow.against);
-        try self.budget.charge(count + 1);
-        for (hollow[first..][0..count]) |item| {
+        var candidates = hollow[0];
+        for (hollow, 0..) |index, axis| {
+            const first = std.sort.lowerBound(Hollow, index, @min(a[axis], b[axis], c[axis]), Hollow.against);
+            const count = std.sort.upperBound(Hollow, index[first..], @max(a[axis], b[axis], c[axis]), Hollow.against);
+            if (count < candidates.len) candidates = index[first..][0..count];
+            if (candidates.len == 0) break;
+        }
+        try self.budget.charge(candidates.len + 1);
+        for (candidates) |item| {
             const k = item.at;
             const node = ring[k];
             if (convex[k] or node == ring[p] or node == ring[i] or node == ring[q]) continue;

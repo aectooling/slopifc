@@ -97,8 +97,8 @@ pub fn editValue(batch: *properties.Batch, request: ValueRequest, routes: ?*Rout
 
 /// Stage a new occurrence set. A per-property failure reports its index and
 /// an unpublished property ID of zero.
-pub fn addSet(batch: *properties.Batch, products: []const u64, name: []const u8, props: []const properties.Property, history: properties.OwnerHistory, failure: *Failure) !u64 {
-    return batch.addSet(products, name, props, history) catch |err| {
+pub fn addSet(batch: *properties.Batch, kind: properties.SetKind, products: []const u64, name: []const u8, props: []const properties.Property, history: properties.OwnerHistory, failure: *Failure) !u64 {
+    return batch.addDefinition(kind, products, name, props, history) catch |err| {
         failure.request_index = batch.property_request_index;
         if (batch.property_request_index) |index| {
             failure.property = 0;

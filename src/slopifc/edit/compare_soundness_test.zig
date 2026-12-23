@@ -53,6 +53,151 @@ fn expectParity(base: *pin.Snapshot, head: *pin.Snapshot, request: compare.Reque
     return fast;
 }
 
+// All four attachments point into the first product's graph. The other
+// products provide negative controls for accidental model-wide attribution.
+const column_attachments =
+    \\#80=IFCPROPERTYSINGLEVALUE('MassDensity',$,IFCMASSDENSITYMEASURE(7850.),$);
+    \\#81=IFCMATERIALPROPERTIES('Pset_MaterialCommon',$,(#80),#70);
+    \\#82=IFCPROPERTYSINGLEVALUE('MomentOfInertiaY',$,IFCMOMENTOFINERTIAMEASURE(4.9E-6),$);
+    \\#83=IFCPROFILEPROPERTIES('Pset_ProfileMechanical',$,(#82),#117);
+    \\#84=IFCCOLOURRGB($,1.,0.,0.);
+    \\#85=IFCSURFACESTYLESHADING(#84,$);
+    \\#86=IFCSURFACESTYLE('Paint',.BOTH.,(#85));
+    \\#87=IFCSTYLEDITEM(#116,(#86),$);
+    \\#88=IFCPRESENTATIONLAYERASSIGNMENT('S-COLS',$,(#115),$);
+    \\
+;
+
+test "compare: inverse attachments reach only the owning column in live and reopened models" {
+    const source = try ct.Fixture.source(a, .{ .wall1_type = "IFCCOLUMN", .material = "S355", .extra_records = column_attachments });
+    defer a.free(source);
+    // Renumber just the attachments (#80–#88), including their internal links.
+    const renumbered = try std.mem.replaceOwned(u8, a, column_attachments, "#8", "#9");
+    defer a.free(renumbered);
+    const equivalent = try ct.Fixture.source(a, .{ .wall1_type = "IFCCOLUMN", .material = "S355", .extra_records = renumbered });
+    defer a.free(equivalent);
+    const unchanged = try ct.compareSources(source, equivalent, .{});
+    defer unchanged.destroy();
+    try t.expectEqual(compare.result.Status.complete, unchanged.status);
+    try t.expectEqual(0, unchanged.entryCount());
+    try t.expectEqual(0, unchanged.products.items.len);
+
+    for ([_][]const u8{
+        "#80=IFCPROPERTYSINGLEVALUE('MassDensity',$,IFCMASSDENSITYMEASURE(2500.),$);",
+        "#82=IFCPROPERTYSINGLEVALUE('MomentOfInertiaY',$,IFCMOMENTOFINERTIAMEASURE(1.),$);",
+        "#84=IFCCOLOURRGB($,0.5,0.,0.);",
+        "#88=IFCPRESENTATIONLAYERASSIGNMENT('A-COLS',$,(#115),$);",
+    }) |statement| {
+        errdefer std.debug.print("Failed inverse comparison for {s}\n", .{statement});
+        const model = try ct.openModel(source, 1);
+        defer model.deinit();
+        const base = try model.acquire();
+        defer base.releaseLocked();
+        try edit(model, &.{statement});
+        const head = try model.acquire();
+        defer head.releaseLocked();
+        const live = try expectParity(base, head, .{});
+        defer live.destroy();
+        const saved = try model.save();
+        defer a.free(saved);
+        const reopened = try ct.compareSources(source, saved, .{});
+        defer reopened.destroy();
+        for ([_]*compare.Result{ live, reopened }) |result| {
+            try t.expectEqual(compare.result.Status.complete, result.status);
+            try t.expect(result.entryCount() > 0);
+            try t.expectEqual(1, result.products.items.len);
+            const product = result.products.items[0];
+            try t.expectEqual(110, product.from.?.id);
+            try t.expectEqual(110, product.to.?.id);
+            if (std.mem.startsWith(u8, statement, "#80=")) {
+                const entry = result.entryAt(0);
+                try t.expectEqual(80, entry.source.?.from);
+                try t.expectEqual(2, entry.source.?.attribute);
+                try t.expectEqualStrings("IFCMASSDENSITYMEASURE(7850.)", entry.before.?.step);
+                try t.expectEqualStrings("IFCMASSDENSITYMEASURE(2500.)", entry.after.?.step);
+            }
+        }
+    }
+}
+
+test "compare: inverse attachments on a shared layer follow each assigned representation independently" {
+    const plain = try ct.Fixture.source(a, .{});
+    defer a.free(plain);
+    const shared = try insertRows(a, plain, "#88=IFCPRESENTATIONLAYERASSIGNMENT('Walls',$,(#115,#125),$);\n");
+    defer a.free(shared);
+    const renamed = try replaceOnce(a, shared, "'Walls'", "'Exterior'");
+    defer a.free(renamed);
+    const single = try replaceOnce(a, shared, "(#115,#125)", "(#115)");
+    defer a.free(single);
+    for ([_]struct { other: []const u8, owners: []const u64 }{
+        .{ .other = plain, .owners = &.{ 110, 120 } },
+        .{ .other = renamed, .owners = &.{ 110, 120 } },
+        .{ .other = single, .owners = &.{120} },
+    }) |case| {
+        // Both directions exercise assignment addition and removal. Neither
+        // wall 3 nor an unchanged member should inherit the other wall's edit.
+        for ([_]bool{ false, true }) |reverse| {
+            const result = if (reverse) try ct.compareSources(case.other, shared, .{}) else try ct.compareSources(shared, case.other, .{});
+            defer result.destroy();
+            try t.expectEqual(compare.result.Status.complete, result.status);
+            try t.expect(result.entryCount() > 0);
+            try t.expectEqual(case.owners.len, result.products.items.len);
+            for (case.owners, result.products.items) |id, product| {
+                try t.expectEqual(id, product.from.?.id);
+                try t.expectEqual(id, product.to.?.id);
+            }
+        }
+    }
+}
+
+test "compare: inverse attachments respect mode and work limits" {
+    const source = try ct.Fixture.source(a, .{ .material = "S355", .extra_records = column_attachments });
+    defer a.free(source);
+    const changed = try replaceOnce(a, source, "7850.", "2500.");
+    defer a.free(changed);
+    const guid = try ct.compareSources(source, changed, .{ .mode = .guid_only });
+    defer guid.destroy();
+    try t.expectEqual(compare.result.Status.complete, guid.status);
+    try t.expectEqual(0, guid.entryCount());
+    for (guid.coverage) |coverage| try t.expectEqual(compare.types.CoverageState.not_requested, coverage.state);
+
+    // Exhaust the allowance during attachment indexing.
+    const limited = try ct.compareSources(source, changed, .{ .limits = .{ .work = 1 } });
+    defer limited.destroy();
+    try t.expectEqual(compare.result.Status.partial, limited.status);
+    for (limited.coverage) |coverage| {
+        if (coverage.state == .not_requested) continue;
+        try t.expectEqual(compare.types.CoverageState.partial, coverage.state);
+        try t.expectEqualStrings("work_limit", coverage.reason);
+    }
+}
+
+test "compare: inverse attachments in the census survive unrelated edits and track retargeting" {
+    const source = try ct.Fixture.source(a, .{ .material = "S355", .extra_records = column_attachments });
+    defer a.free(source);
+    const model = try ct.openModel(source, 1);
+    defer model.deinit();
+    const base = try model.acquire();
+    defer base.releaseLocked();
+    try edit(model, &.{"#130=IFCWALL('0Cmp000000000000000130',#2,'Renamed',$,$,#131,#132,$,$);"});
+    const renamed = try model.acquire();
+    defer renamed.releaseLocked();
+    const unrelated = try expectParity(base, renamed, .{});
+    defer unrelated.destroy();
+    try t.expect(unrelated.execution.fast_path);
+    try t.expectEqual(1, unrelated.products.items.len);
+    try t.expectEqual(130, unrelated.products.items[0].to.?.id);
+
+    try edit(model, &.{"#88=IFCPRESENTATIONLAYERASSIGNMENT('S-COLS',$,(#125),$);"});
+    const moved = try model.acquire();
+    defer moved.releaseLocked();
+    const retargeted = try expectParity(renamed, moved, .{});
+    defer retargeted.destroy();
+    try t.expectEqual(2, retargeted.products.items.len);
+    try t.expectEqual(110, retargeted.products.items[0].to.?.id);
+    try t.expectEqual(120, retargeted.products.items[1].to.?.id);
+}
+
 /// Rows the parity controls add to the golden fixture: equal-content
 /// materials and enumerations, an enumerated property and a second body item.
 const extra_rows =

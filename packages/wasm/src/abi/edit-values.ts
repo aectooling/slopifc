@@ -102,41 +102,84 @@ export function validateEditString(value: string): void {
   }
 }
 
+const utf8 = new TextEncoder()
+const maxLength = 0xffffffff
+
+// One buffer per encoding keeps nested calls independent, even when a caller
+// supplies getters. Reserve before accessing the view, since growth replaces it.
 class Encoder {
-  private chunks: Uint8Array[] = []
+  private bytes = new Uint8Array(128)
+  private view = new DataView(this.bytes.buffer)
   private length = 0
-  add(bytes: Uint8Array) {
-    if (this.length + bytes.length > 0xffffffff) throw new IfcInvalidArgumentError('edit value exceeds wasm32 byte length')
-    this.chunks.push(bytes); this.length += bytes.length
+
+  private ensure(count: number) {
+    const required = this.length + count
+    if (required > maxLength) throw new IfcInvalidArgumentError('edit value exceeds wasm32 byte length')
+    if (required <= this.bytes.length) return
+    const next = new Uint8Array(Math.max(required, Math.min(maxLength, this.bytes.length * 2)))
+    next.set(this.bytes.subarray(0, this.length))
+    this.bytes = next
+    this.view = new DataView(next.buffer)
   }
-  byte(value: number) { this.add(Uint8Array.of(value)) }
+
+  byte(value: number) {
+    this.ensure(1)
+    this.bytes[this.length++] = value
+  }
+
   word(value: number) {
-    if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) throw new IfcInvalidArgumentError('edit count/length must be u32')
-    const bytes = new Uint8Array(4); new DataView(bytes.buffer).setUint32(0, value, true); this.add(bytes)
+    if (!Number.isInteger(value) || value < 0 || value > maxLength) throw new IfcInvalidArgumentError('edit count/length must be u32')
+    this.ensure(4)
+    this.view.setUint32(this.length, value, true)
+    this.length += 4
   }
-  blob(value: string) { validateEditString(value); const bytes = new TextEncoder().encode(value); this.word(bytes.length); this.add(bytes) }
+
+  private blob(value: string) {
+    validateEditString(value)
+    // Prefix the UTF-8 byte count, which may differ from the UTF-16 length.
+    this.ensure(4 + value.length)
+    const start = this.length + 4
+    const { read, written } = utf8.encodeInto(value, this.bytes.subarray(start))
+    if (read === value.length) {
+      this.view.setUint32(this.length, written, true)
+      this.length = start + written
+      return
+    }
+    this.length = start + written
+    const tail = utf8.encode(value.slice(read))
+    this.ensure(tail.length)
+    this.view.setUint32(start - 4, written + tail.length, true)
+    this.bytes.set(tail, start + written)
+    this.length = start + written + tail.length
+  }
+
+  private integer(v: bigint, signed = false) {
+    if (typeof v !== 'bigint') {
+      const error = new IfcInvalidArgumentError('integer values must be bigint')
+      Object.assign(error, { code: 'invalid_value', expectedKind: 'bigint', receivedKind: typeof v })
+      throw error
+    }
+    if (v < (signed ? -(1n << 63n) : 0n) || v > (signed ? (1n << 63n) - 1n : (1n << 64n) - 1n)) throw new IfcInvalidArgumentError('edit integer is outside its 64-bit range')
+    this.ensure(8)
+    if (signed) this.view.setBigInt64(this.length, v, true)
+    else this.view.setBigUint64(this.length, v, true)
+    this.length += 8
+  }
+
   value(value: EditValue, depth = 0): void {
     if (depth > 64 || (depth === 64 && (value.kind === 'list' || value.kind === 'typed'))) throw new IfcInvalidArgumentError('edit value nesting exceeds 64')
-    const integer = (v: bigint, signed = false) => {
-      if (typeof v !== 'bigint') {
-        const error = new IfcInvalidArgumentError('integer values must be bigint')
-        Object.assign(error, { code: 'invalid_value', expectedKind: 'bigint', receivedKind: typeof v })
-        throw error
-      }
-      if (v < (signed ? -(1n << 63n) : 0n) || v > (signed ? (1n << 63n) - 1n : (1n << 64n) - 1n)) throw new IfcInvalidArgumentError('edit integer is outside its 64-bit range')
-      const bytes = new Uint8Array(8), view = new DataView(bytes.buffer)
-      if (signed) view.setBigInt64(0, v, true); else view.setBigUint64(0, v, true)
-      this.add(bytes)
-    }
     switch (value.kind) {
       case 'omitted': this.byte(0); break
       case 'derived': this.byte(1); break
-      case 'integer': this.byte(2); integer(value.value, true); break
+      case 'integer': this.byte(2); this.integer(value.value, true); break
       case 'real32': case 'real64': {
         this.byte(value.kind === 'real32' ? 3 : 4)
-        const bytes = new Uint8Array(value.kind === 'real32' ? 4 : 8), view = new DataView(bytes.buffer)
-        if (value.kind === 'real32') view.setFloat32(0, value.value, true); else view.setFloat64(0, value.value, true)
-        this.add(bytes); break
+        const size = value.kind === 'real32' ? 4 : 8
+        this.ensure(size)
+        if (size === 4) this.view.setFloat32(this.length, value.value, true)
+        else this.view.setFloat64(this.length, value.value, true)
+        this.length += size
+        break
       }
       case 'boolean': this.byte(5); this.byte(value.value ? 1 : 0); break
       case 'logical': this.byte(6); this.byte(value.value === 'unknown' ? 2 : value.value ? 1 : 0); break
@@ -150,20 +193,21 @@ class Encoder {
         if (unused !== 0 && (value.bytes[value.bytes.length - 1]! & ((1 << unused) - 1)) !== 0) {
           throw new IfcInvalidArgumentError('edit binary unused trailing bits must be zero')
         }
-        this.byte(8); integer(bits); this.add(value.bytes); break
+        this.byte(8); this.integer(bits)
+        this.ensure(value.bytes.length)
+        this.bytes.set(value.bytes, this.length)
+        this.length += value.bytes.length
+        break
       }
       case 'enumeration': this.byte(9); this.blob(value.value); break
-      case 'ref': this.byte(10); integer(editEntityId(value.expressID)); break
+      case 'ref': this.byte(10); this.integer(editEntityId(value.expressID)); break
       case 'typed': this.byte(11); this.blob(value.name); this.value(value.value, depth + 1); break
       case 'list': this.byte(12); this.word(value.values.length); for (const child of value.values) this.value(child, depth + 1); break
       default: throw new IfcInvalidArgumentError(`unknown edit value kind '${String((value as { kind: unknown }).kind)}'`)
     }
   }
   finish() {
-    const bytes = new Uint8Array(this.length)
-    let offset = 0
-    for (const chunk of this.chunks) { bytes.set(chunk, offset); offset += chunk.length }
-    return bytes
+    return this.bytes.subarray(0, this.length)
   }
 }
 export function encodeEditValue(value: EditValue): Uint8Array {

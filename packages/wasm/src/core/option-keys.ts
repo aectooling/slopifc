@@ -19,7 +19,7 @@ import type { IfcLiveValidationOptions, IfcPreflightOptions } from './validation
 type Keys<T> = { readonly [K in keyof Required<T>]: true }
 
 const selection = { expressIDs: true, entityTypes: true, includeSubtypes: true } as const
-const output = { scopes: true, subtractOpenings: true, coordinateToOrigin: true, includeBounds: true, includeNormals: true } as const
+const output = { scopes: true, subtractOpenings: true, coordinateToOrigin: true, includeBounds: true, includeNormals: true, creaseNormals: true } as const
 const batchLimits = { diagnostics: true, targetBytes: true, outputLimitBytes: true, scratchLimitBytes: true, contextLimitBytes: true, cacheLimitBytes: true } as const
 const edited = { ...output, expectedRevision: true, maxRequestBytes: true } as const
 const wasmSource = { wasmUrl: true, wasmBinary: true, wasmModule: true, initialMemoryPages: true, maximumMemoryPages: true } as const

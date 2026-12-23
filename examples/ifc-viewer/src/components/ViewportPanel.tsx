@@ -4,7 +4,7 @@ import Viewer from '../Viewer'
 import { materialDiagramColors } from '../lib/material-legend'
 import { compareStore, useCompareStore } from '../stores/compare-store'
 import { useUiStore } from '../stores/ui-store'
-import { clipShown, useViewerStore } from '../stores/viewer-store'
+import { activeProjection, clipShown, useViewerStore } from '../stores/viewer-store'
 import { useWalk, walkTip } from '../stores/walk-store'
 import MiniMap from './MiniMap'
 
@@ -29,7 +29,7 @@ export default function ViewportPanel({ onOpenFile, onNewIfc }: { onOpenFile: ()
     explodeGap: state.explodeGap,
     lens: state.lens,
     displayMode: state.displayMode,
-    cameraProjection: state.cameraProjection,
+    cameraProjection: activeProjection(state),
     openSample: state.openSample,
   })))
   const hasVisibleModel = models.some((entry) => entry.visible)

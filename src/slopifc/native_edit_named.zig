@@ -197,6 +197,10 @@ pub const Lookup = struct {
         const by_properties = schema.entityIndex("IFCRELDEFINESBYPROPERTIES").?;
         const by_type = schema.entityIndex("IFCRELDEFINESBYTYPE").?;
         var types: std.AutoHashMapUnmanaged(u64, []u64) = .empty;
+        for (products) |id| {
+            if (schema.isA(typeOf(model, id).?, schema.entityIndex("IFCTYPEOBJECT").?))
+                try appendTo(&self.direct, scratch, id, try self.typeSets(id, &types));
+        }
         // The result does not depend on relationship order: a name either
         // matches one set, or the lookup refuses as ambiguous. A prepared
         // reference index replaces the full relationship pass with each
@@ -206,18 +210,20 @@ pub const Lookup = struct {
             // once per product, and not once per staged command either.
             var own: properties.Memberships = .init(scratch);
             const memberships = model.memberships orelse &own;
+            const reference_types = edit.reference.holderTypes(model.base(), &.{ "IFCRELDEFINESBYPROPERTIES", "IFCRELDEFINESBYTYPE" });
             var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
             for (products) |product| {
                 if ((try seen.getOrPut(scratch, product)).found_existing) continue;
-                for (try model.overlay.referenceHolders(model.base(), product, scratch)) |holder| {
+                for (try model.overlay.referenceHoldersOfTypes(model.base(), product, reference_types, scratch)) |holder| {
                     const t = typeOf(model, holder) orelse continue;
-                    if (t != by_properties and t != by_type) continue;
+                    const direct = schema.isA(t, by_properties);
+                    if (!direct and t != by_type) continue;
                     const item = memberships.get(&model.overlay, model.base(), holder) catch |err| {
                         if (err == error.OutOfMemory) return err;
                         continue; // Too malformed to assign anything.
                     };
                     if (!item.has(product)) continue;
-                    if (t == by_properties) {
+                    if (direct) {
                         try appendTo(&self.direct, scratch, product, item.definitions);
                     } else for (item.definitions) |type_id|
                         try appendTo(&self.inherited, scratch, product, try self.typeSets(type_id, &types));
@@ -230,24 +236,24 @@ pub const Lookup = struct {
             // relationships created by earlier commands of the transaction.
             const o = &model.overlay;
             const base = model.base();
-            for ([_]u16{ by_properties, by_type }) |wanted| {
-                for (0..edit.reference.bound(o)) |row| {
-                    const state = o.stagedState(base, @intCast(row));
-                    if (state != .record or state.record.type_id != wanted) continue;
-                    try self.relationship(o.idAt(base, @intCast(row)), wanted == by_properties, &requested, &types);
-                }
+            for (0..edit.reference.bound(o)) |row| {
+                const state = o.stagedState(base, @intCast(row));
+                if (state != .record) continue;
+                const t = state.record.type_id;
+                const direct = schema.isA(t, by_properties);
+                if (!direct and t != by_type) continue;
+                try self.relationship(o.idAt(base, @intCast(row)), direct, &requested, &types);
             }
             return self;
         }
         const reader = model.committedReader();
         const bound = model.overlay.slotHighWater();
-        for ([_]u16{ by_properties, by_type }) |wanted| {
-            var slot: u32 = 0;
-            while (slot < bound) : (slot += 1) {
-                const t = reader.liveType(slot) orelse continue;
-                if (t != wanted) continue;
-                try self.relationship(reader.idAt(slot), wanted == by_properties, &requested, &types);
-            }
+        var slot: u32 = 0;
+        while (slot < bound) : (slot += 1) {
+            const t = reader.liveType(slot) orelse continue;
+            const direct = schema.isA(t, by_properties);
+            if (!direct and t != by_type) continue;
+            try self.relationship(reader.idAt(slot), direct, &requested, &types);
         }
         return self;
     }
@@ -287,9 +293,11 @@ pub const Lookup = struct {
         if (!entry.found_existing) {
             entry.value_ptr.* = null;
             const model = self.model;
-            if (typeOf(model, id) == model.schema.entityIndex("IFCPROPERTYSET") and attributeCount(model, id) >= 5) {
+            const quantity = typeOf(model, id) == model.schema.entityIndex("IFCELEMENTQUANTITY");
+            const index_members: usize = if (quantity) 5 else 4;
+            if ((quantity or typeOf(model, id) == model.schema.entityIndex("IFCPROPERTYSET")) and attributeCount(model, id) > index_members) {
                 var def: Definition = .{ .name = text(model, id, namedIndex(model, id, "Name").?, self.scratch), .properties = .empty };
-                for (try refs(attributeValue(model, id, 4), self.scratch)) |property| {
+                for (try refs(attributeValue(model, id, index_members), self.scratch)) |property| {
                     if (rowOf(model, property) == null or attributeCount(model, property) == 0) continue;
                     const index = namedIndex(model, property, "Name") orelse continue;
                     const name = text(model, property, index, self.scratch) orelse continue;
@@ -716,7 +724,7 @@ fn setPropertyNamed(model: *Owner, id: u64, set_name: []const u8, property_name:
     const convert = options.flags & flag_convert != 0;
     const value_type: ?[]const u8 = if (options.flags & flag_value_type != 0) try options.value_type.slice() else null;
     for (ids, 0..) |product, index| {
-        helpers.requireTarget(model, product, "IFCPRODUCT", context) catch |err| {
+        helpers.requireTarget(model, product, "IFCOBJECTDEFINITION", context) catch |err| {
             context.request_index = index;
             context.product_index = index;
             return err;
@@ -752,6 +760,8 @@ fn setPropertyNamed(model: *Owner, id: u64, set_name: []const u8, property_name:
             context.entity = product;
             return error.InvalidArgument;
         }
+        const quantity = typeOf(model, found.set) == model.schema.entityIndex("IFCELEMENTQUANTITY");
+        if (quantity and (convert or hint != null or found.property == 0)) return error.InvalidPropertyRequest;
         const expected_wrapper = if (found.property != 0) nominalType(model, found.property, scratch) else null;
         context.entity = product;
         context.property_id = found.property;
@@ -767,7 +777,7 @@ fn setPropertyNamed(model: *Owner, id: u64, set_name: []const u8, property_name:
         const supplied: ?[]const u8 = if (input == .typed) try std.ascii.allocUpperString(scratch, input.typed.name) else null;
         const payload = if (input == .typed) input.typed.value.* else input;
         const category = if (wrapper) |w| wrapperCategory(model.schema, w) else null;
-        if (input != .omitted and (wrapper == null or category == null or !matches(category.?, payload) or payload == .derived or
+        if (!quantity and input != .omitted and (wrapper == null or category == null or !matches(category.?, payload) or payload == .derived or
             (supplied != null and !std.mem.eql(u8, supplied.?, wrapper.?))))
         {
             context.expected_kind = if (wrapper) |w| w else "an explicit valueType for an untyped/empty value";
@@ -775,7 +785,7 @@ fn setPropertyNamed(model: *Owner, id: u64, set_name: []const u8, property_name:
             return error.PropertyTypeChange;
         }
         var value = input;
-        if (input != .typed and input != .omitted) {
+        if (!quantity and input != .typed and input != .omitted) {
             const boxed = try scratch.create(values.Value);
             boxed.* = input;
             value = .{ .typed = .{ .name = wrapper.?, .value = boxed } };

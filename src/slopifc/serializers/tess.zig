@@ -100,10 +100,12 @@ pub const PreparedGeometry = struct {
         var source_context: PreparationContext = .{
             .allocator = output_alloc,
             .openings = preparation.openings,
+            .projections = preparation.projections,
             .curve_quality = preparation.curve_quality,
+            .strict_unit_scale = preparation.strict_unit_scale,
             .map_meshes = host.mesh_cache.MapMeshCache.initForFileWithBudget(output_alloc, file, std.math.maxInt(usize)),
         };
-        // The opening index is borrowed; only this independent, shared source
+        // Both feature indexes are borrowed; only this independent, shared source
         // cache is owned here. Returned meshes own their cloned buffers.
         defer source_context.map_meshes.deinit();
         tessellateParallel(

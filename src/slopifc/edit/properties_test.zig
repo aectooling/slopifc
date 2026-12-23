@@ -175,6 +175,42 @@ fn guidBits(value: u128, seed: u64) [32]u8 {
     return bits;
 }
 
+test "IFC2X3 limits each property or quantity definition to one type owner" {
+    const rows = @as([]const []const u8, body) ++ &[_][]const u8{"#52=IFCWALLTYPE('0000000000000000000052',#5,'Other type',$,$,$,$,$,$,.NOTDEFINED.);"};
+    const length: edit.values.Value = .{ .real64 = 1.5 };
+    for (&schemas) |*schema| for ([_]p.SetKind{ .property, .quantity }) |kind| {
+        var store = try open(schema, if (schema.* == .ifc2x3) fixture.document("IFC2X3", rows) else fixture.document("IFC4", rows));
+        defer store.deinit();
+        const base: edit.Base = .{ .store = &store, .schema = schema.* };
+        var o = edit.EditOverlay.init(a, @intCast(store.count()));
+        defer o.deinit();
+        const properties: []const p.Property = &.{.{ .name = "Length", .value = .{ .typed = .{ .name = "IFCLENGTHMEASURE", .value = &length } } }};
+        if (schema.* == .ifc2x3) {
+            try o.begin();
+            var batch = try p.Batch.init(&o, base, &entropy(1));
+            defer batch.deinit();
+            try t.expectError(error.InvalidPropertyRequest, batch.addDefinition(kind, &.{ 50, 52 }, "New", properties, .{ .existing = 5 }));
+            try t.expectEqual(52, o.last_write_failure.?.entity);
+            try t.expect(o.pending == null);
+            try t.expectEqual(0, o.revision);
+            try t.expectEqualStrings("(#32)", edit.EditOverlay.attr(try p.record(&o, base, 50), 5).?);
+        }
+        // An occurrence can share with a type. IFC4 allows both types too.
+        try o.begin();
+        var batch = try p.Batch.init(&o, base, &entropy(2));
+        defer batch.deinit();
+        const products: []const u64 = if (schema.* == .ifc2x3) &.{ 10, 50 } else &.{ 10, 50, 52 };
+        const set = try batch.addDefinition(kind, products, "New", properties, .{ .existing = 5 });
+        try batch.flush();
+        _ = try o.commit(base);
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const owners = try p.referenceOwners(&o, base, set, 1, arena.allocator());
+        try t.expectEqual(products.len, owners.len);
+        try t.expectEqualSlices(u64, products[1..], owners[0 .. products.len - 1]);
+    };
+}
+
 test "add set rejects only same-named occurrence sets, with or without the reference index" {
     for (&schemas) |*schema| for ([_]bool{ false, true }) |indexed| {
         var s = try initial(schema);

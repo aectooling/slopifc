@@ -2683,7 +2683,7 @@ fn lowerLayer(model: *Owner, planner: *Planner, minter: *Minter, options: RunOpt
             .creation => {
                 const props = try planner.a.alloc(properties.Property, unit.writes.len);
                 for (unit.writes, props) |w, *p| p.* = .{ .name = w.name, .value = w.value };
-                _ = try requests.addSet(&batch, unit.members, unit.pset, props, history, &failure);
+                _ = try requests.addSet(&batch, .property, unit.members, unit.pset, props, history, &failure);
             },
             .remove, .delete => unreachable, // Lowered above.
         }

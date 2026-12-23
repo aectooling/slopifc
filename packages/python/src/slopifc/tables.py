@@ -145,7 +145,8 @@ def _copy(value, copies: dict):
     return copy
 
 
-def _psets(table: _PropertyTable) -> dict:
+def _psets(table: _PropertyTable, schema: str) -> dict:
+    ifc2x3 = schema.upper() in ("IFC2X3", "IFC2X3TC1")
     data = table.data
     text = _Text(data)
     symbols = text.symbols(data)
@@ -172,6 +173,12 @@ def _psets(table: _PropertyTable) -> dict:
             row = properties[i] = {"id": ids[i], "type": symbols[types[i]]}
             first, names_of_values = first_values[i], _FIELDS[kind]
             fields = dict(zip(names_of_values, values[first:first + len(names_of_values)]))
+            # Native value slots are fixed across schemas, including placeholders for IFC4 additions.
+            if ifc2x3:
+                if kind == _BOUNDED:
+                    del fields["SetPointValue"]
+                elif kind == _TABLE:
+                    del fields["CurveInterpolation"]
             if kind == _COMPLEX or kind == _COMPLEX_QUANTITY:
                 row.update((name, value) for name, value in fields.items() if value is not None)
             else:
@@ -255,7 +262,7 @@ def psets(model, type_or_ids: str | Iterable | None = None, *, include_type: boo
         selected, len(selected or ()), int(selected is None), int(bool(include_type)),
     )
     try:
-        return _psets(table)
+        return _psets(table, model.schema)
     finally:
         owner.close()
 

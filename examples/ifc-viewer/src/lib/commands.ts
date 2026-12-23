@@ -6,7 +6,7 @@ import { useClashStore } from '../stores/clash-store'
 import { compareStore } from '../stores/compare-store'
 import { editStore } from '../stores/edit-store'
 import { closePopover, openDialog, openInspector, openNav, openPalette, toggleInspector, toggleNav, uiStore } from '../stores/ui-store'
-import { viewerStore } from '../stores/viewer-store'
+import { activeProjection, canWalk, viewerStore } from '../stores/viewer-store'
 import { walkActions, walkStore } from '../stores/walk-store'
 import type { ViewerTool } from '../types'
 import { canDelete, enqueueHistory, openExport, requestDelete } from './edit-actions'
@@ -157,8 +157,8 @@ const VIEW_OPTIONS: Command[] = [
   { id: 'view.show.grids', label: 'Show grids', view: true, keepsDraft: true, enabled: hasGrids, checked: () => viewer().showGridAxes, run: () => viewer().toggleGridAxes() },
   { id: 'view.show.levels', label: 'Show levels', keywords: 'storeys datums', view: true, keepsDraft: true, enabled: hasLevels, checked: () => viewer().showLevelDatums, run: () => viewer().toggleLevelDatums() },
   { id: 'view.show.minimap', label: 'Show minimap', view: true, keepsDraft: true, enabled: hasModel, checked: () => uiStore.getState().showMinimap, run: () => uiStore.setState(state => ({ showMinimap: !state.showMinimap })) },
-  { id: 'view.camera.perspective', label: 'Camera: Perspective', view: true, keepsDraft: true, enabled: hasModel, checked: () => viewer().cameraProjection === 'perspective', run: () => changeProjection(false) },
-  { id: 'view.camera.orthographic', label: 'Camera: Orthographic', view: true, keepsDraft: true, enabled: hasModel, checked: () => viewer().cameraProjection === 'orthographic', run: () => changeProjection(true) },
+  { id: 'view.camera.perspective', label: 'Camera: Perspective', view: true, keepsDraft: true, enabled: hasModel, checked: () => activeProjection(viewer()) === 'perspective', run: () => changeProjection(false) },
+  { id: 'view.camera.orthographic', label: 'Camera: Orthographic', view: true, keepsDraft: true, enabled: hasModel, checked: () => activeProjection(viewer()) === 'orthographic', run: () => changeProjection(true) },
 ]
 
 /** Undo or Redo. A half-drawn element or a typed value is the step back: it is cancelled, and history waits for the next press. */
@@ -195,7 +195,7 @@ export const COMMANDS: readonly Command[] = [
   { id: 'tool.measure', label: 'Measure', key: 'M', hint: 'Clear spans and edge lengths under the cursor.', keywords: 'distance dimension', enabled: () => anyVisible() && !sceneBusy(), run: () => chooseTool('measure') },
   { id: 'tool.section', label: 'Section', key: 'X', hint: 'Cut the model with a box. Drag its faces.', keywords: 'cut clip box', enabled: () => !!viewer().model, run: () => chooseTool('section') },
   {
-    id: 'tool.walk', label: 'Walk', key: 'Space', hint: 'Walk or fly through the model. Space starts where you point.', keywords: 'fly navigate first person tour', enabled: anyVisible,
+    id: 'tool.walk', label: 'Walk', key: 'Space', hint: 'Walk or fly through the model. Space starts where you point.', keywords: 'fly navigate first person tour', enabled: () => canWalk(viewer()),
     run: event => {
       if (viewer().tool === 'walk') chooseTool('walk')
       // The key starts where the cursor points; the button, where the view looks.

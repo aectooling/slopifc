@@ -119,7 +119,8 @@ public sealed class IfcGeometryBatches : IDisposable, IEnumerable<GeometrySnapsh
             if (batch == 0) { exhausted = true; return null; }
             try
             {
-                return Provenance.Stamp(IfcPreparedGeometry.CopySnapshot(Native.GeometryBatchDescriptor(batch)) with { PreparationOptions = options });
+                return Provenance.Stamp(IfcPreparedGeometry.CopySnapshot(Native.GeometryBatchDescriptor(batch),
+                    Native.GeometryBatchOpeningFallbacks(batch), preparationOptions: options));
             }
             catch
             {
@@ -162,7 +163,7 @@ public sealed class IfcGeometryBatches : IDisposable, IEnumerable<GeometrySnapsh
         {
             using var lease = Lease();
             Native.Check(Native.GeometryIteratorProducts(lease.Pointer, out var products));
-            return products;
+            return products.Copy(Native.GeometryIteratorOpeningFallbacks(lease.Pointer));
         }
     }
     public GeometryBatchMemoryStats GetMemoryStats()
@@ -187,7 +188,11 @@ internal static partial class Native
     internal static partial uint GeometryIteratorCreate(nint model, in NativeGeometryOptions options,
         in NativeBatchLimits limits, out nint iterator);
     [LibraryImport(Library, EntryPoint = "slopifc_native_geometry_iterator_products")]
-    internal static partial uint GeometryIteratorProducts(nint iterator, out GeometryProductCounts products);
+    internal static partial uint GeometryIteratorProducts(nint iterator, out NativeProductCounts products);
+    [LibraryImport(Library, EntryPoint = "slopifc_native_geometry_iterator_opening_fallbacks")]
+    internal static partial ulong GeometryIteratorOpeningFallbacks(nint iterator);
+    [LibraryImport(Library, EntryPoint = "slopifc_native_geometry_batch_opening_fallbacks")]
+    internal static partial ulong GeometryBatchOpeningFallbacks(nint batch);
     [LibraryImport(Library, EntryPoint = "slopifc_native_geometry_iterator_next")]
     internal static partial uint GeometryIteratorNext(nint iterator, out nint batch);
     [LibraryImport(Library, EntryPoint = "slopifc_native_geometry_iterator_cancel")]

@@ -34,6 +34,9 @@ public sealed record IfcClashOptions
     public ulong? WorkBudget { get; init; }
     /// <summary>Peak engine memory; null is unlimited.</summary>
     public ulong? MemoryLimitBytes { get; init; }
+    /// <summary>Settings for automatic geometry preparation. With both clash sets specified, ExpressIds
+    /// defaults to their union. Already prepared snapshots are unchanged.</summary>
+    public GeometryOptions? Geometry { get; init; }
 
     internal NativeClashOptions ToNative()
     {
@@ -167,7 +170,11 @@ public sealed partial class IfcModel
     public IfcClashReport DetectClashes(IReadOnlyCollection<ulong>? setA = null, IReadOnlyCollection<ulong>? setB = null,
         IfcClashOptions? options = null, CancellationToken cancellationToken = default)
     {
-        using var geometry = PrepareGeometry(null, cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        var settings = options?.Geometry ?? new GeometryOptions();
+        if (setA is not null && setB is not null && settings.ExpressIds is null)
+            settings = settings with { ExpressIds = setA.Union(setB).ToArray() };
+        using var geometry = PrepareGeometry(settings, cancellationToken);
         return IfcClashDetector.Detect(geometry, this, setA, setB, options, cancellationToken);
     }
 }

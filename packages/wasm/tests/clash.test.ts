@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { describe, it, expect } from 'vitest'
-import { createSlopIfc, type IfcClashFinding, type IfcClashModel, type IfcClashOptions, type IfcModelSession } from '../src/index.js'
+import { createSlopIfc, IfcProductKind, IfcProfileKind, IfcSweepKind, type IfcClashFinding, type IfcClashModel, type IfcClashOptions, type IfcModelSession } from '../src/index.js'
 import { exportClashesToBcf } from '../src/bcf/index.js'
 
 import { modelReadViewAccess } from '../src/core/model-access.js'
@@ -46,6 +46,84 @@ async function expectWallSets(session: IfcModelSession) {
   await expect(session.detectClashes(sets([0]))).rejects.toThrow(RangeError)
 }
 describe('clash coordination', () => {
+  it('keeps a six-colour shell closed for sealed and uploaded containment tests', async () => {
+    const runtime = await createSlopIfc({ wasmBinary })
+    const faces = '((1,3,2),(1,4,3),(5,6,7),(5,7,8),(1,2,6),(1,6,5),(2,3,7),(2,7,6),(3,4,8),(3,8,7),(4,1,5),(4,5,8))'
+    const cubes = `ISO-10303-21;
+HEADER;FILE_DESCRIPTION((''),'2;1');FILE_NAME('cubes.ifc','2026-01-01',(''),(''),'','','');
+FILE_SCHEMA(('IFC4'));ENDSEC;DATA;
+#1=IFCCARTESIANPOINT((0.,0.,0.));
+#2=IFCAXIS2PLACEMENT3D(#1,$,$);
+#3=IFCLOCALPLACEMENT($,#2);
+#4=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(3.,0.,0.),(3.,3.,0.),(0.,3.,0.),(0.,0.,3.),(3.,0.,3.),(3.,3.,3.),(0.,3.,3.)));
+#5=IFCTRIANGULATEDFACESET(#4,$,.T.,${faces},$);
+#6=IFCSHAPEREPRESENTATION($,'Body','Tessellation',(#5));
+#7=IFCPRODUCTDEFINITIONSHAPE($,$,(#6));
+#8=IFCPLATE('0000000000000000000000',$,'Outer',$,$,#3,#7,$,$);
+#9=IFCCOLOURRGBLIST(((1.,0.,0.),(0.,0.,1.),(0.,1.,0.),(1.,1.,0.),(1.,0.,1.),(0.,1.,1.)));
+#10=IFCINDEXEDCOLOURMAP(#5,$,#9,(1,1,2,2,3,3,4,4,5,5,6,6));
+#14=IFCCARTESIANPOINTLIST3D(((1.,1.,1.),(2.,1.,1.),(2.,2.,1.),(1.,2.,1.),(1.,1.,2.),(2.,1.,2.),(2.,2.,2.),(1.,2.,2.)));
+#15=IFCTRIANGULATEDFACESET(#14,$,.T.,${faces},$);
+#16=IFCSHAPEREPRESENTATION($,'Body','Tessellation',(#15));
+#17=IFCPRODUCTDEFINITIONSHAPE($,$,(#16));
+#18=IFCPLATE('0000000000000000000001',$,'Inner',$,$,#3,#17,$,$);
+ENDSEC;END-ISO-10303-21;`
+    const session = await runtime.openSession(new TextEncoder().encode(cubes), { worker: false })
+    try {
+      const { renderData } = await session.prepareSnapshot()
+      expect(renderData!.instances.count).toBe(7)
+      expect((await session.detectClashes()).rows).toMatchObject([{ containment: true }])
+      const uploaded = await runtime.detectClashes([{ modelId: 0, renderData: renderData! }])
+      expect(uploaded.rows).toMatchObject([{ containment: true }])
+    } finally {
+      session.dispose()
+    }
+  })
+
+  it('measures the overlap at the inside face of an L-shaped slab', async () => {
+    const runtime = await createSlopIfc({ wasmBinary })
+    // The long leg reaches y=8, but the wall only spans the short leg at y=6.6.
+    // Their bounding boxes overlap by 150 mm even when the faces barely meet.
+    for (const overlap of [0, 0.000001, 0.001, 0.01]) {
+      const model = await runtime.createModel()
+      try {
+        const { bodyContext, spatial } = model.edit.bootstrap({
+          projectName: 'P', spatial: { site: 'S', building: 'B', storey: 'G' },
+        })
+        const { solidIDs } = model.edit.addSweptSolids({
+          profileKinds: Uint8Array.of(IfcProfileKind.polyline, IfcProfileKind.rectangle),
+          profileParameters: Float64Array.of(0, 0, 0, 0, 3, 0.215, 0, 0),
+          placements: { positions: Float64Array.of(0, 0, 0, 2, 0, -0.5) },
+          kinds: new Uint8Array(2).fill(IfcSweepKind.extrusion),
+          directions: Float64Array.of(0, 0, 1, 0, 0, 1),
+          depthsOrAngles: Float64Array.of(0.15, 1),
+          ringPoints: Float64Array.of(0, 0, 6, 0, 6, 8, 4, 8, 4, 6.6, 0, 6.6),
+          ringOffsets: BigUint64Array.of(0n, 6n),
+          profileRingOffsets: BigUint64Array.of(0n, 1n, 1n),
+        })
+        model.edit.addProducts({
+          kinds: Uint8Array.of(IfcProductKind.slab, IfcProductKind.wall),
+          placements: { positions: Float64Array.of(0, 0, 0, 0, 6.7075 - overlap, 0) },
+          containers: new BigUint64Array(2).fill(spatial!.storey),
+          bodyContext, items: solidIDs, itemOffsets: BigUint64Array.of(0n, 1n, 2n),
+        })
+        const session = await runtime.openSession(model.edit.save(), { worker: false })
+        try {
+          await session.prepareSnapshot()
+          for (const hardToleranceM of [0.002, 0.05]) {
+            const { rows } = await session.detectClashes({ mode: 'hard', hardToleranceM })
+            expect(rows, 'overlap ' + overlap).toHaveLength(overlap > hardToleranceM ? 1 : 0)
+            if (rows.length) expect(rows[0]!.penetration_depth_m).toBeCloseTo(overlap, 5)
+          }
+        } finally {
+          session.dispose()
+        }
+      } finally {
+        model.close()
+      }
+    }
+  })
+
   it('refuses exclusion endpoints that would wrap or lose precision', async () => {
     const runtime = await createSlopIfc({ wasmBinary })
     const { renderData } = await runtime.prepareSnapshot(new TextEncoder().encode(wall), { worker: false })
@@ -71,13 +149,15 @@ describe('clash coordination', () => {
         a: { express_id: 20, name: 'Wall' },
         b: { express_id: 21, name: 'Second wall' },
       })
-      await expect(session.detectClashes({ workBudget: 2 })).rejects.toThrow(/WorkBudget/)
+      await expect(session.detectClashes({ workBudget: 2 })).rejects.toThrow(/WorkBudget.*workBudget.*2/)
       await expect(session.detectClashes({ cancelAtWork: 5 })).rejects.toThrow(/Cancelled/)
-      await expect(session.detectClashes({ memoryLimitBytes: 32 })).rejects.toThrow(/OutOfMemory/)
+      await expect(session.detectClashes({ memoryLimitBytes: 32 })).rejects.toThrow(/OutOfMemory.*memoryLimitBytes.*32/)
       expect((await session.detectClashes({ maxFindings: 0 })).summary.partial).toBe(true)
+      await expect(session.detectClashes({ maxFindings: 0, strictComplete: true })).rejects.toThrow(/FindingsLimit.*maxFindings.*0/)
       await session.getElementData(20)
       await session.enterEditing()
       await session.setAttribute(20, 'Name', 'Renamed wall')
+      await expect(session.detectClashes({ memoryLimitBytes: 32 })).rejects.toThrow(/memoryLimitBytes.*32/)
       const live = await session.detectClashes()
       expect(live.rows[0]?.a.name).toBe('Renamed wall')
       expect(live.rows[0]?.clash_id).toBe(report.rows[0]?.clash_id)

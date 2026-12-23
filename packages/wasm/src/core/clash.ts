@@ -4,6 +4,10 @@ import type { IfcModel } from './model.types.js'
 import { modelReadViewAccess } from './model-access.js'
 import { checkClashOptions } from './option-keys.js'
 
+import { IfcError } from '../errors.js'
+
+const defaultMemoryLimit = 128 * 1024 * 1024
+const defaultWorkBudget = 50_000_000
 const encoder = new TextEncoder()
 function unsigned(n: number, max = 0xffffffff) {
   if (!Number.isSafeInteger(n) || n < 0 || n > max) throw new RangeError('clash: invalid unsigned integer')
@@ -81,6 +85,7 @@ function upload(raw: WasmRawApi, scene: number, model: IfcClashModel, call: Call
   column(r + 104, inst.geometryIndices)
   column(r + 120, inst.entityIndices)
   column(r + 128, inst.matrices)
+  column(r + 136, inst.flags)
   column(r + 208, data.entities.expressIDs)
   column(r + 224, data.modelOrigin)
   column(40, encoder.encode(model.digest ?? ''))
@@ -152,16 +157,22 @@ export function runClash(
     if (typeof exp !== 'function') throw new Error('clash: missing ' + name)
     return exp(...args) as number
   }
+  const workBudget = unsigned(options.workBudget ?? defaultWorkBudget, Number.MAX_SAFE_INTEGER)
+  const maxFindings = unsigned(options.maxFindings ?? 10_000)
   const call: Call = (name, ...args) => {
     const status = invoke(name, ...args)
     if (status !== 0) {
       invoke('last_error', s)
-      throw new Error(bytes())
+      const message = bytes()
+      if (message === 'clash: WorkBudget') throw new Error(`${message}. Raise workBudget (currently ${workBudget}) or select fewer elements.`)
+      if (message === 'clash: FindingsLimit') throw new Error(`${message}. Raise maxFindings (currently ${maxFindings}) or select fewer elements.`)
+      if (message === 'clash: OutOfMemory') throw new Error(`${message}. Check memoryLimitBytes (currently ${memory}) and available WASM memory, or select fewer elements.`)
+      throw new Error(message)
     }
     return status
   }
   if (invoke('abi_version') !== 2) throw new Error('clash: unsupported ABI')
-  const memory = unsigned(options.memoryLimitBytes ?? 128 * 1024 * 1024, Number.MAX_SAFE_INTEGER)
+  const memory = unsigned(options.memoryLimitBytes ?? defaultMemoryLimit, Number.MAX_SAFE_INTEGER)
   call('scene_create', BigInt(memory), s)
   const scene = read()
   try {
@@ -198,9 +209,9 @@ export function runClash(
     words.forEach((n, i) => v.setUint32(req + 4 * i, unsigned(n), true))
     v.setFloat64(req + 24, options.hardToleranceM ?? 0.001, true)
     v.setFloat64(req + 32, options.clearanceM ?? 0, true)
-    for (const [i, n] of [options.workBudget ?? 50_000_000, memory, options.cancelAtWork ?? 0].entries())
+    for (const [i, n] of [workBudget, memory, options.cancelAtWork ?? 0].entries())
       v.setBigUint64(req + 40 + i * 8, BigInt(unsigned(n, Number.MAX_SAFE_INTEGER)), true)
-    v.setUint32(req + 64, unsigned(options.maxFindings ?? 10_000), true)
+    v.setUint32(req + 64, maxFindings, true)
     v.setUint32(req + 68, 4, true)
     raw.clashPolling(
       () => Boolean(poll?.() || (options.cancel && Atomics.load(options.cancel, 0))),
@@ -249,10 +260,16 @@ function scope({ setA, setB }: ClashCallOptions) {
 export function sessionClash(model: IfcModel, options: ClashCallOptions) {
   const { raw, handle } = modelReadViewAccess(model)
   if (model.getState() === 'sealed') return runClash(raw, [], options, handle)
-  const renderData = model.prepareEditedGeometry({
-    maxRequestBytes: options.memoryLimitBytes ?? 128 * 1024 * 1024,
-    ...(scope(options) ?? {}),
-  }).renderData
+  const limit = options.memoryLimitBytes ?? defaultMemoryLimit
+  let renderData
+  try {
+    renderData = model.prepareEditedGeometry({ maxRequestBytes: limit, ...(scope(options) ?? {}) }).renderData
+  } catch (error) {
+    if (error instanceof IfcError && error.code === 'resource_limit') {
+      error.message = `Clash geometry exceeded its preparation budget. Raise memoryLimitBytes (currently ${limit}) or restrict both setA and setB.`
+    }
+    throw error
+  }
   const view = raw.viewAcquire(handle)
   try {
     return runClash(

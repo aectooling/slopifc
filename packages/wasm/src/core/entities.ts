@@ -81,7 +81,10 @@ function createEntitySelection(
   // JS-owned type index. Unedited models take rows from that index on first
   // row access; edited models (and modules without borrowed base rows) scan
   // in WASM.
-  const count = typeID === undefined ? 0 : model.typeSelectionCount(typeID, includeSubtypes)
+  // Membership tests only need a type check. Counting an edited selection
+  // can visit every appended row, so defer it until the size is needed.
+  let size: number | undefined
+  const getCount = () => size ??= typeID === undefined ? 0 : model.typeSelectionCount(typeID, includeSubtypes)
 
   // Present base types this selection matches: `null` until first row access,
   // `undefined` once resolved to the WASM scan.
@@ -102,7 +105,7 @@ function createEntitySelection(
     if (types === undefined) return undefined
     const found = model.baseRows(types)
     if (found === undefined) return undefined
-    if (found.length !== count) selectionEnded()
+    if (found.length !== getCount()) selectionEnded()
     if (!retain) return found
     // One type borrows a bucket of the index; several are already fresh.
     return rows = types.length === 1 ? found.slice() : found
@@ -110,6 +113,7 @@ function createEntitySelection(
 
   /** WASM-scanned rows in order, failing if the scan ends before `count`. */
   function* scanRows(operation: string): Generator<number> {
+    const count = getCount()
     let from = 0
     for (let i = 0; i < count; i++) {
       check(operation)
@@ -123,7 +127,7 @@ function createEntitySelection(
   return {
     getCount() {
       check('entity selection getCount()')
-      return count
+      return getCount()
     },
     has(expressID) {
       check('entity selection has()')
@@ -138,6 +142,7 @@ function createEntitySelection(
     },
     at(index) {
       check('entity selection at()')
+      const count = getCount()
       if (!Number.isSafeInteger(index) || index < 0 || index >= count) {
         throw new IfcInvalidArgumentError(
           `selection index ${index} is outside 0..${count - 1}`,
@@ -159,7 +164,7 @@ function createEntitySelection(
     expressIDs() {
       check('entity selection expressIDs()')
       const indexed = indexedRows(false)
-      if (indexed === undefined) return collectExpressIDs(model, count, scanRows('entity selection expressIDs()'))
+      if (indexed === undefined) return collectExpressIDs(model, getCount(), scanRows('entity selection expressIDs()'))
       return model.baseExpressIDs(indexed) ?? collectExpressIDs(model, indexed.length, indexed)
     },
     *[Symbol.iterator]() {

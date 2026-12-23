@@ -15,14 +15,20 @@ their original evidence rather than tracking every subsequent change.
   only a subset of Part 21. See [parser and validation contract](parser-contract.md).
 - **Geometry and materials have bounded coverage.** Some openings and Boolean
   operations are unsupported or can produce incomplete results in best-effort
-  mode. Shell faces cut valid inner bounds with welded vertices and consistent
+  mode. Source tolerance checks on 3D geometry use the tightest declared
+  precision across 3D contexts, so a second model context can still make
+  a join fail. Shell faces cut valid inner bounds with welded vertices and consistent
   bound orientation. Rejected or resource-limited hole cuts and multiple outer
   markers retain per-bound surfaces with `face_void_fallback`. Malformed loop
   data and degenerate rings report `dropped_topology`; discarded degenerate
   holes alone do not trigger a hole-cut fallback. Boolean results are closed,
   but parts of a solid can touch along an edge or at a vertex. Textures and
   separate display colors for each material profile are not supported, and
-  IFC-XML is not parsed. See [geometry and material
+  IFC-XML is not parsed. Prepared geometry supports item-level layer styles
+  and indexed colours, including opacity. Splitting one item into several
+  colours requires one output triangle per source face in source order.
+  A polygon that tessellates into multiple triangles or a modified face set
+  can therefore fall back to a single material. See [geometry and material
   limitations](internals.md#known-limitations),
   [geometry diagnostics](geometry-diagnostics.md), and
   [swept-disk coverage](swept-disk-geometry.md). Swept disks now support open and

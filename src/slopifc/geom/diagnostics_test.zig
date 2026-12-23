@@ -53,8 +53,7 @@ test "I-section at maximum fillet radius shares tangent points without dropping 
     try std.testing.expectEqual(@as(u32, 1), result.render.instance_count);
 }
 
-test "sloped or oversized I-section keeps a reported approximation only in best effort" {
-    try expectApproximateISection("0.1,$,0.05");
+test "oversized I-section keeps a reported approximation only in best effort" {
     try expectApproximateISection("2.1,$,$");
 }
 
@@ -80,7 +79,7 @@ fn expectApproximateISection(comptime radii_and_slope: []const u8) !void {
 }
 
 test "reported geometry keeps successful siblings with exact bounded reasons and strict rejects" {
-    const source = fixture("#50=IFCBOOLEANRESULT(.UNION.,#3,#51);\n#51=IFCADVANCEDBREPWITHVOIDS(#999,(#998));", "#3,#50,#51,#999", "$");
+    const source = fixture("#50=IFCBOOLEANRESULT(.INTERSECTION.,#3,#52);\n#51=IFCCYLINDRICALSURFACE(#5,1.);\n#52=IFCHALFSPACESOLID(#51,.F.);", "#3,#50,#51,#999", "$");
     var file = try parser.parseBytes(a, source, "diagnostics.ifc");
     defer file.deinit();
     var records: [2]diag.Record = undefined;

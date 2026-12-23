@@ -80,7 +80,7 @@ fn inspect(points: []const V3, tolerance: Tolerances, budget: *Budget, plane_out
             strength = s;
         }
     }
-    const unit = vec.normalize(normal) orelse return .degenerate_ring;
+    const unit = vec.areaUnitNormal(normal) orelse return .degenerate_ring;
     const numeric = 32 * std.math.floatEps(f64) * @max(magnitude, extent);
     var residual: f64 = 0;
     for (ring) |p| residual = @max(residual, @abs(vec.dot(vec.sub(p, ring[0]), unit)));

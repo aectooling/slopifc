@@ -10,9 +10,27 @@ namespace SlopIfc;
 /// (snake_case, as the request). <see cref="Mutation"/> is null for queries.</summary>
 public sealed record IfcBimResult(JsonElement Output, IfcMutationResult? Mutation)
 {
-    /// <summary>An ID field of a command result, such as <c>wall_id</c>, <c>opening_id</c> or <c>id</c>.</summary>
-    public ulong Id(string field = "id") => Output.GetProperty(field).GetUInt64();
+    internal string? Command { get; init; }
+
+    /// <summary>Read a command-specific ID such as <c>door_id</c>, <c>roof_id</c> or <c>slab1_id</c>.
+    /// The original native field names also work.</summary>
+    public ulong Id(string field = "id")
+    {
+        // The v1 wire format reuses hosted-window fields for doors and gable roofs.
+        var key = (Command, field) switch
+        {
+            ("place_hosted_door", "door_id") => "window_id",
+            ("create_gable_roof", "roof_id") => "wall_id",
+            ("create_gable_roof", "slab1_id") => "opening_id",
+            ("create_gable_roof", "slab2_id") => "window_id",
+            _ => field,
+        };
+        return Output.GetProperty(key).GetUInt64();
+    }
 }
+
+/// <summary>Slab uses supported by the shared BIM builder.</summary>
+public enum IfcSlabType { Floor, Roof, Landing, BaseSlab, NotDefined }
 
 /// <summary>A plan point in project metres.</summary>
 public readonly record struct IfcPlanPoint(double X, double Y)
@@ -64,9 +82,10 @@ public sealed partial class IfcEditModel
         ArgumentNullException.ThrowIfNull(requestJson);
         Require(1UL << 34);
         var bytes = Encoding.UTF8.GetBytes(requestJson);
-        bool isCommand;
+        string? command;
         using (var request = JsonDocument.Parse(bytes))
-            isCommand = request.RootElement.ValueKind == JsonValueKind.Object && request.RootElement.TryGetProperty("command", out _);
+            command = request.RootElement.ValueKind == JsonValueKind.Object && request.RootElement.TryGetProperty("command", out var verb)
+                && verb.ValueKind == JsonValueKind.String ? verb.GetString() : null;
         using var lease = Lease();
         using var cancellation = new EditCancellation(cancellationToken);
         var options = Options(cancellation, expectedRevision);
@@ -78,8 +97,8 @@ public sealed partial class IfcEditModel
         EditNative.Check(status, error, cancellationToken);
         var view = owned.View();
         using var document = EditReads.Json(owned);
-        var mutation = isCommand ? new IfcMutationResult(EditReads.CopyState(view.State), CopyChange(view.Change)) : null;
-        return new(document.RootElement.Clone(), mutation);
+        var mutation = command is not null ? new IfcMutationResult(EditReads.CopyState(view.State), CopyChange(view.Change)) : null;
+        return new(document.RootElement.Clone(), mutation) { Command = command };
     }
 
     private IfcBimResult Bim(string verb, string name, object input, ulong? expectedRevision, CancellationToken token) =>
@@ -92,8 +111,59 @@ public sealed partial class IfcEditModel
         return Bim("command", name, input, expectedRevision, token);
     }
 
+    private static double[]? Rgba(double[]? value, string parameter)
+    {
+        if (value == null) return null;
+        if (value.Length != 4 || value.Any(c => !double.IsFinite(c) || c < 0 || c > 1))
+            throw new ArgumentException("RGBA needs four finite components in 0..1.", parameter);
+        return value;
+    }
+
     private static double[][] Ring(IReadOnlyList<IfcPlanPoint> outline) =>
         outline.Count >= 3 ? outline.Select(p => p.Wire()).ToArray() : throw new ArgumentException("An outline needs three points.", nameof(outline));
+
+    // Keep pre-colour CLR signatures callable by already compiled clients.
+    [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+    public IfcBimResult CreateStraightWall(ulong storeyId, IfcPlanPoint start, IfcPlanPoint end, double thickness, double height,
+        string name, double baseZ, string justification, byte[]? randomBytes, ulong? expectedRevision,
+        CancellationToken cancellationToken) =>
+        CreateStraightWall(storeyId, start, end, thickness, height, name, baseZ, justification, randomBytes, expectedRevision, cancellationToken, bodyRgba: null);
+
+    [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+    public IfcBimResult PlaceHostedWindow(ulong wallId, double offsetAlongWall, double sillHeight, double width, double height,
+        string name, double frameWidth, double frameDepth, byte[]? randomBytes, ulong? expectedRevision,
+        CancellationToken cancellationToken) =>
+        PlaceHostedWindow(wallId, offsetAlongWall, sillHeight, width, height, name, frameWidth, frameDepth, randomBytes, expectedRevision, cancellationToken, frameRgba: null);
+
+    [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+    public IfcBimResult PlaceHostedDoor(ulong wallId, double offsetAlongWall, double width, double height, string name,
+        double sillHeight, double frameWidth, double frameDepth, byte[]? randomBytes, ulong? expectedRevision,
+        CancellationToken cancellationToken) =>
+        PlaceHostedDoor(wallId, offsetAlongWall, width, height, name, sillHeight, frameWidth, frameDepth, randomBytes, expectedRevision, cancellationToken, frameRgba: null);
+
+    [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+    public IfcBimResult CreateSlab(ulong storeyId, IReadOnlyList<IfcPlanPoint> outline, double thickness, string name,
+        double baseZ, IReadOnlyList<IReadOnlyList<IfcPlanPoint>>? voids, byte[]? randomBytes, ulong? expectedRevision,
+        CancellationToken cancellationToken) =>
+        CreateSlab(storeyId, outline, thickness, name, baseZ, voids, randomBytes, expectedRevision, cancellationToken, bodyRgba: null);
+
+    [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+    public IfcBimResult CreateRoof(ulong storeyId, IReadOnlyList<IfcPlanPoint> outline, double eaveZ, double thickness,
+        string name, double pitchRadians, IfcPlanPoint? slopeDirection, byte[]? randomBytes, ulong? expectedRevision,
+        CancellationToken cancellationToken) =>
+        CreateRoof(storeyId, outline, eaveZ, thickness, name, pitchRadians, slopeDirection, randomBytes, expectedRevision, cancellationToken, bodyRgba: null);
+
+    [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+    public IfcBimResult CreateGableRoof(ulong storeyId, IfcPlanPoint ridgeStart, IfcPlanPoint ridgeEnd, double span,
+        double eaveZ, double thickness, double pitchRadians, string name, byte[]? randomBytes, ulong? expectedRevision,
+        CancellationToken cancellationToken) =>
+        CreateGableRoof(storeyId, ridgeStart, ridgeEnd, span, eaveZ, thickness, pitchRadians, name, randomBytes, expectedRevision, cancellationToken, bodyRgba: null);
+
+    [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+    public IfcBimResult CreateSpace(ulong storeyId, IReadOnlyList<IfcPlanPoint> outline, double height, string name,
+        string? longName, double baseZ, byte[]? randomBytes, ulong? expectedRevision,
+        CancellationToken cancellationToken) =>
+        CreateSpace(storeyId, outline, height, name, longName, baseZ, randomBytes, expectedRevision, cancellationToken, bodyRgba: null);
 
     // Every command below takes optional randomBytes: the same bytes mint the same GlobalIds; null draws them from the OS.
 
@@ -101,31 +171,35 @@ public sealed partial class IfcEditModel
     /// The result has <c>wall_id</c>. <paramref name="justification"/> is <c>center</c>, <c>left</c> or <c>right</c>.</summary>
     public IfcBimResult CreateStraightWall(ulong storeyId, IfcPlanPoint start, IfcPlanPoint end, double thickness, double height,
         string name, double baseZ = 0, string justification = "center", byte[]? randomBytes = null, ulong? expectedRevision = null,
-        CancellationToken cancellationToken = default) =>
+        CancellationToken cancellationToken = default, double[]? bodyRgba = null) =>
         Command("create_straight_wall", new()
         {
             ["storey_id"] = storeyId, ["start"] = start.Wire(), ["end"] = end.Wire(), ["base_z"] = baseZ,
             ["thickness"] = thickness, ["height"] = height, ["justification"] = justification, ["name"] = name,
+            ["body_rgba"] = Rgba(bodyRgba, nameof(bodyRgba)),
         }, randomBytes, expectedRevision, cancellationToken);
 
     /// <summary>A window filling a new opening in <paramref name="wallId"/>, <paramref name="offsetAlongWall"/> metres
     /// from the wall start. The result has <c>wall_id</c>, <c>opening_id</c> and <c>window_id</c>.</summary>
     public IfcBimResult PlaceHostedWindow(ulong wallId, double offsetAlongWall, double sillHeight, double width, double height,
         string name, double frameWidth = 0.05, double frameDepth = 0.08, byte[]? randomBytes = null, ulong? expectedRevision = null,
-        CancellationToken cancellationToken = default) =>
-        Command("place_hosted_window", Hosted(wallId, offsetAlongWall, sillHeight, width, height, name, frameWidth, frameDepth),
+        CancellationToken cancellationToken = default, double[]? frameRgba = null, double[]? glassRgba = null) =>
+        Command("place_hosted_window", Hosted(wallId, offsetAlongWall, sillHeight, width, height, name, frameWidth, frameDepth,
+            frameRgba, "glass_rgba", glassRgba),
             randomBytes, expectedRevision, cancellationToken);
 
-    /// <summary>A door filling a new opening in <paramref name="wallId"/>. The result's <c>window_id</c> is the door.</summary>
+    /// <summary>A door filling a new opening in <paramref name="wallId"/>. The result has <c>door_id</c>.</summary>
     public IfcBimResult PlaceHostedDoor(ulong wallId, double offsetAlongWall, double width, double height, string name,
         double sillHeight = 0, double frameWidth = 0.05, double frameDepth = 0.08, byte[]? randomBytes = null, ulong? expectedRevision = null,
-        CancellationToken cancellationToken = default) =>
-        Command("place_hosted_door", Hosted(wallId, offsetAlongWall, sillHeight, width, height, name, frameWidth, frameDepth),
+        CancellationToken cancellationToken = default, double[]? frameRgba = null, double[]? panelRgba = null) =>
+        Command("place_hosted_door", Hosted(wallId, offsetAlongWall, sillHeight, width, height, name, frameWidth, frameDepth,
+            frameRgba, "panel_rgba", panelRgba),
             randomBytes, expectedRevision, cancellationToken);
 
     private static Dictionary<string, object?> Hosted(ulong wallId, double offset, double sill, double width, double height,
-        string name, double frameWidth, double frameDepth) => new()
+        string name, double frameWidth, double frameDepth, double[]? frameRgba, string fillKey, double[]? fillRgba) => new()
     {
+        ["frame_rgba"] = Rgba(frameRgba, nameof(frameRgba)), [fillKey] = Rgba(fillRgba, fillKey),
         ["wall_id"] = wallId, ["offset_along_wall"] = offset, ["sill_height"] = sill, ["width"] = width,
         ["height"] = height, ["frame_width"] = frameWidth, ["frame_depth"] = frameDepth, ["name"] = name,
     };
@@ -133,42 +207,53 @@ public sealed partial class IfcEditModel
     /// <summary>An IfcSlab extruded <paramref name="thickness"/> up from <paramref name="baseZ"/>. The result has <c>id</c>.</summary>
     public IfcBimResult CreateSlab(ulong storeyId, IReadOnlyList<IfcPlanPoint> outline, double thickness, string name,
         double baseZ = 0, IReadOnlyList<IReadOnlyList<IfcPlanPoint>>? voids = null, byte[]? randomBytes = null, ulong? expectedRevision = null,
-        CancellationToken cancellationToken = default) =>
+        CancellationToken cancellationToken = default, double[]? bodyRgba = null, IfcSlabType predefinedType = IfcSlabType.Floor) =>
         Command("create_slab", new()
         {
             ["storey_id"] = storeyId, ["outline"] = Ring(outline), ["voids"] = (voids ?? []).Select(Ring).ToArray(),
             ["base_z"] = baseZ, ["thickness"] = thickness, ["name"] = name,
+            ["predefined_type"] = predefinedType.ToString().ToUpperInvariant(),
+            ["body_rgba"] = Rgba(bodyRgba, nameof(bodyRgba)),
         }, randomBytes, expectedRevision, cancellationToken);
 
     /// <summary>A flat or mono-pitched IfcRoof. The result has <c>id</c>.</summary>
     public IfcBimResult CreateRoof(ulong storeyId, IReadOnlyList<IfcPlanPoint> outline, double eaveZ, double thickness,
         string name, double pitchRadians = 0, IfcPlanPoint? slopeDirection = null, byte[]? randomBytes = null, ulong? expectedRevision = null,
-        CancellationToken cancellationToken = default) =>
+        CancellationToken cancellationToken = default, double[]? bodyRgba = null) =>
         Command("create_roof", new()
         {
             ["storey_id"] = storeyId, ["outline"] = Ring(outline), ["eave_z"] = eaveZ, ["thickness"] = thickness,
             ["pitch_radians"] = pitchRadians, ["slope_direction"] = (slopeDirection ?? new(1, 0)).Wire(), ["name"] = name,
+            ["body_rgba"] = Rgba(bodyRgba, nameof(bodyRgba)),
         }, randomBytes, expectedRevision, cancellationToken);
 
-    /// <summary>A two-slab gable IfcRoof along a ridge. The result's <c>wall_id</c> is the roof and its
-    /// <c>opening_id</c> and <c>window_id</c> are the two slabs.</summary>
+    /// <summary>A two-slab gable IfcRoof along a ridge. The result has <c>roof_id</c>,
+    /// <c>slab1_id</c> and <c>slab2_id</c>.</summary>
     public IfcBimResult CreateGableRoof(ulong storeyId, IfcPlanPoint ridgeStart, IfcPlanPoint ridgeEnd, double span,
         double eaveZ, double thickness, double pitchRadians, string name, byte[]? randomBytes = null, ulong? expectedRevision = null,
-        CancellationToken cancellationToken = default) =>
+        CancellationToken cancellationToken = default, double[]? bodyRgba = null) =>
         Command("create_gable_roof", new()
         {
             ["storey_id"] = storeyId, ["ridge_start"] = ridgeStart.Wire(), ["ridge_end"] = ridgeEnd.Wire(), ["span"] = span,
             ["eave_z"] = eaveZ, ["thickness"] = thickness, ["pitch_radians"] = pitchRadians, ["name"] = name,
+            ["body_rgba"] = Rgba(bodyRgba, nameof(bodyRgba)),
         }, randomBytes, expectedRevision, cancellationToken);
+
+    /// <summary>Clip the top of a wall to the underside of a roof.</summary>
+    public IfcBimResult ClipWallToRoof(ulong wallId, ulong roofId, ulong? expectedRevision = null,
+        CancellationToken cancellationToken = default) =>
+        Command("clip_wall_to_roof", new() { ["wall_id"] = wallId, ["roof_id"] = roofId },
+            null, expectedRevision, cancellationToken);
 
     /// <summary>An IfcSpace (room) aggregated by its storey. The result has <c>id</c>.</summary>
     public IfcBimResult CreateSpace(ulong storeyId, IReadOnlyList<IfcPlanPoint> outline, double height, string name,
         string? longName = null, double baseZ = 0, byte[]? randomBytes = null, ulong? expectedRevision = null,
-        CancellationToken cancellationToken = default) =>
+        CancellationToken cancellationToken = default, double[]? bodyRgba = null) =>
         Command("create_space", new()
         {
             ["storey_id"] = storeyId, ["outline"] = Ring(outline), ["base_z"] = baseZ, ["height"] = height,
             ["name"] = name, ["long_name"] = longName,
+            ["body_rgba"] = Rgba(bodyRgba, nameof(bodyRgba)),
         }, randomBytes, expectedRevision, cancellationToken);
 
     /// <summary>An IfcBuildingStorey in <paramref name="buildingId"/>. The result has <c>id</c>.</summary>

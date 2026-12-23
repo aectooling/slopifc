@@ -284,6 +284,32 @@ fn print(buffer: []u8, comptime format: []const u8, args: anytype) ![]const u8 {
     return std.fmt.bufPrint(buffer, format, args);
 }
 
+test "shared map keeps occurrence styles and type materials in selected renders" {
+    var owner = try Owner.open(document("IFC4", &base_rows));
+    defer owner.deinit();
+    const model = owner.model;
+    try model.overlay.begin();
+    try model.replace(44, "#44=IFCSTYLEDITEM(#82,(#42),$);");
+    try model.replace(57, "#57=IFCRELASSOCIATESMATERIAL('1O2Fr$t4X7Zf8NOew3FLOJ',$,$,$,(#93,#99),#50);");
+    _ = try model.overlay.commit(model.base());
+
+    var revision = try Revision.acquire(&owner);
+    defer revision.release();
+    const selected = &[_]u64{ 93, 97 };
+    var expected = try revision.oracle.render(selected, null);
+    defer expected.render_storage.deinit(a);
+    var live = try revision.prepare(&owner, .{ .selected = selected }, null, 0);
+    defer live.result.render_storage.deinit(a);
+    try expectSameRender(&expected, &live.result);
+    for (selected, [_][]const u8{ "Green", "Concrete" }) |product, name| {
+        var instances: std.ArrayList(InstanceView) = .empty;
+        defer instances.deinit(a);
+        try instancesOf(&live.result, product, &instances);
+        try t.expectEqual(@as(usize, 1), instances.items.len);
+        try t.expectEqualStrings(name, materialName(&live.result, instances.items[0].material));
+    }
+}
+
 test "selected part includes its aggregate parent's opening" {
     const rows = @import("scoped_geometry_fixture.zig").aggregate_rows;
     var owner = try Owner.open(document("IFC4", &rows));

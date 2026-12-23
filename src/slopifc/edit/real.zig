@@ -2,6 +2,18 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
+/// Canonical REAL spelling for an exact EXPRESS integer, even beyond 2^53.
+pub fn encodeInteger(value: i64, out: *[21]u8) []const u8 {
+    var mantissa = @abs(value);
+    var exponent: i32 = 0;
+    while (mantissa != 0 and mantissa % 10 == 0) {
+        mantissa /= 10;
+        exponent += 1;
+    }
+    const len = formatCanonicalFromDecimal(value < 0, mantissa, exponent, out);
+    return out[0..len];
+}
+
 pub fn encode(comptime T: type, value: T, out: *[400]u8) ![]const u8 {
     const len = try encodeInto(T, value, out);
     return out[0..len];

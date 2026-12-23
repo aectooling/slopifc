@@ -102,7 +102,7 @@ public sealed class PlaceOpeningsComponent : BimComponent
                 var result = slot.Door
                     ? run.Copy.PlaceHostedDoor(wall.ExpressId, offset, width, height, slot.Name, sill, frameWidth, frameDepth, entropy, cancellationToken: run.Token)
                     : run.Copy.PlaceHostedWindow(wall.ExpressId, offset, sill, width, height, slot.Name, frameWidth, frameDepth, entropy, cancellationToken: run.Token);
-                fills[i] = run.GlobalId(result.Id("window_id"));
+                fills[i] = run.GlobalId(result.Id(slot.Door ? "door_id" : "window_id"));
                 openings[i] = run.GlobalId(result.Id("opening_id"));
                 status[i] = what;
             }

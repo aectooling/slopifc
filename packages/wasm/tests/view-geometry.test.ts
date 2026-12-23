@@ -10,6 +10,15 @@ import {
 const wall = readFileSync(new URL('../../../testdata/wall_with_opening.ifc', import.meta.url))
 const wasmBinary = readFileSync(new URL('../dist/slopifc.wasm', import.meta.url))
 
+it('splits sharp corners only when crease normals are requested', async () => {
+  const runtime = await createSlopIfc({ wasmBinary })
+  const bytes = readFileSync(new URL('../../../src/slopifc/testing/geometry.ifc.txt', import.meta.url))
+  for (const [includeNormals, creaseNormals, vertices] of [[true, false, 8], [true, true, 24], [false, true, 8]] as const) {
+    const { renderData } = await runtime.prepareSnapshot(bytes, { worker: false, render: { includeNormals, creaseNormals } })
+    expect(Array.from(renderData!.geometries.vertexCounts)).toEqual([vertices])
+  }
+})
+
 describe('session.prepareViewGeometry & modelOrigin', () => {
   it('prepares historical revision geometry after deletion with fixed modelOrigin and translates read-view errors', async () => {
     const runtime = await createSlopIfc({ wasmBinary })

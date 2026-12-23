@@ -441,31 +441,24 @@ pub fn referenceOwners(o: *edit.EditOverlay, base: edit.Base, id: u64, kind: u32
     try o.ensureReferenceIndexForHelper(base);
     var result: IDs = .empty;
     if (id == 0) return result.items;
-    for (try o.referenceHolders(base, id, a)) |holder| {
-        const row = try rowFor(o, base, holder);
-        const entry = o.state(base, row).record;
+    const permitted = switch (kind) {
+        0 => reference.holderTypes(base, &.{"IFCPROPERTYSET"}),
+        1 => reference.holderTypes(base, &.{ "IFCTYPEOBJECT", "IFCRELDEFINESBYPROPERTIES" }),
+        2, 4 => reference.holderTypes(base, &.{"IFCRELDEFINESBYTYPE"}),
+        3 => reference.holderTypes(base, &.{"IFCRELDEFINESBYPROPERTIES"}),
+        else => return error.InvalidPropertyRequest,
+    };
+    for (try o.referenceHoldersOfTypes(base, id, permitted, a)) |holder| {
         const text = try record(o, base, holder);
-        const root: []const u8 = switch (kind) {
-            0 => "IFCPROPERTYSET",
-            1 => "IFCROOT",
-            2, 4 => "IFCRELDEFINESBYTYPE",
-            3 => "IFCRELDEFINESBYPROPERTIES",
-            else => return error.InvalidPropertyRequest,
-        };
-        if (!reference.isA(base, entry.type_id, root)) continue;
         switch (kind) {
-            0 => {
+            0, 3 => {
                 if (containsReference(edit.EditOverlay.attr(text, 4) orelse continue, id)) try result.append(a, holder);
             },
             1 => {
-                const attr: usize = if (reference.isA(base, entry.type_id, "IFCTYPEOBJECT")) 5 else if (reference.isA(base, entry.type_id, "IFCRELDEFINESBYPROPERTIES")) 5 else continue;
-                if (containsReference(edit.EditOverlay.attr(text, attr) orelse continue, id)) try result.append(a, holder);
+                if (containsReference(edit.EditOverlay.attr(text, 5) orelse continue, id)) try result.append(a, holder);
             },
             2 => {
                 if (containsReference(edit.EditOverlay.attr(text, 5) orelse continue, id)) try result.appendSlice(a, try references(a, edit.EditOverlay.attr(text, 4).?));
-            },
-            3 => {
-                if (containsReference(edit.EditOverlay.attr(text, 4) orelse continue, id)) try result.append(a, holder);
             },
             4 => {
                 if (containsReference(edit.EditOverlay.attr(text, 4) orelse continue, id)) try result.appendSlice(a, try references(a, edit.EditOverlay.attr(text, 5) orelse continue));
@@ -651,6 +644,25 @@ fn visibleProductsUncached(o: *edit.EditOverlay, base: edit.Base, names: *const 
     return result.items;
 }
 
+/// The six scalar IfcPhysicalSimpleQuantity subclasses shared by IFC2X3 and IFC4.
+const quantity_types = [_]struct { entity: []const u8, measure: []const u8 }{
+    .{ .entity = "IFCQUANTITYLENGTH", .measure = "IFCLENGTHMEASURE" },
+    .{ .entity = "IFCQUANTITYAREA", .measure = "IFCAREAMEASURE" },
+    .{ .entity = "IFCQUANTITYVOLUME", .measure = "IFCVOLUMEMEASURE" },
+    .{ .entity = "IFCQUANTITYCOUNT", .measure = "IFCCOUNTMEASURE" },
+    .{ .entity = "IFCQUANTITYWEIGHT", .measure = "IFCMASSMEASURE" },
+    .{ .entity = "IFCQUANTITYTIME", .measure = "IFCTIMEMEASURE" },
+};
+
+pub const SetKind = enum {
+    property,
+    quantity,
+
+    fn memberIndex(self: SetKind) u32 {
+        return if (self == .quantity) 5 else 4;
+    }
+};
+
 pub const Property = struct { name: []const u8, value: Value };
 pub const OwnerHistory = union(enum) {
     /// IFC4+ may omit it. IFC2X3 must supply a reference or request create/reuse.
@@ -793,7 +805,7 @@ pub const Batch = struct {
             entry.value_ptr.* = std.math.maxInt(u32);
         }
         var counts = self.minted.valueIterator();
-        const is_root = try self.typeFlags("IFCROOT");
+        const is_root = reference.holderTypes(self.base, &.{"IFCROOT"});
         // A batch can mint then delete an intermediate relationship. Only IDs
         // assigned to final live new roots are collision candidates at flush.
         if (self.o.pending) |pending| for (pending.created.items) |created| {
@@ -844,14 +856,16 @@ pub const Batch = struct {
         const all = try self.holders(target);
         return all.len == 1 and all[0] == holder;
     }
+    fn holdersOf(self: *Batch, target: u64, comptime roots: []const []const u8) ![]const u64 {
+        return self.o.referenceHoldersOfTypes(self.base, target, reference.holderTypes(self.base, roots), self.a());
+    }
     fn ownersFor(self: *Batch, set: u64) ![]const Owner {
         var result: Owners = .empty;
-        for (try self.holders(set)) |id| {
+        for (try self.holdersOf(set, &.{ "IFCTYPEOBJECT", "IFCRELDEFINESBYPROPERTIES" })) |id| {
             const row = try rowFor(self.o, self.base, id);
             const state = self.o.stagedState(self.base, row);
             const t = state.record.type_id;
             const typed = reference.isA(self.base, t, "IFCTYPEOBJECT");
-            if (!typed and !reference.isA(self.base, t, "IFCRELDEFINESBYPROPERTIES")) continue;
             const item = if (typed) null else try self.relationshipOf(id);
             const definitions = if (item) |found| found.definitions else try references(self.a(), edit.EditOverlay.attr(self.o.bytes(self.base, state.record), 5) orelse return error.InvalidPropertyGraph);
             if (contains(definitions, set)) try result.append(self.a(), .{ .id = id, .relationship = item });
@@ -876,7 +890,7 @@ pub const Batch = struct {
         for (ids) |id| wanted.putAssumeCapacity(id, {});
         for (owners) |owner| {
             const item = owner.relationship orelse {
-                result.exclusive = false;
+                if (wanted.contains(owner.id)) try result.direct.put(self.a(), owner.id, {}) else result.exclusive = false;
                 continue;
             };
             var taken: Taken = .{ .relationship = item };
@@ -894,9 +908,7 @@ pub const Batch = struct {
     fn hasType(self: *Batch, product: u64, type_id: u64) !bool {
         if (self.product_types.get(product)) |types| return contains(types, type_id);
         var types: IDs = .empty;
-        for (try self.holders(product)) |id| {
-            const row = try rowFor(self.o, self.base, id);
-            if (!reference.isA(self.base, self.o.stagedState(self.base, row).record.type_id, "IFCRELDEFINESBYTYPE")) continue;
+        for (try self.holdersOf(product, &.{"IFCRELDEFINESBYTYPE"})) |id| {
             const item = try self.relationshipOf(id);
             if (item.has(product)) try types.appendSlice(self.a(), item.definitions);
         }
@@ -904,12 +916,8 @@ pub const Batch = struct {
         return contains(types.items, type_id);
     }
     fn occurrenceSets(self: *Batch, product: u64) ![]const u64 {
-        const expected = self.base.schema.entityIndex("IFCRELDEFINESBYPROPERTIES") orelse return &.{};
         var sets: IDs = .empty;
-        for (try self.holders(product)) |id| {
-            const row = try rowFor(self.o, self.base, id);
-            const tid = self.o.stagedState(self.base, row).record.type_id;
-            if (tid != expected and (tid == edit.unknown_type or !self.base.schema.isA(tid, expected))) continue;
+        for (try self.holdersOf(product, &.{"IFCRELDEFINESBYPROPERTIES"})) |id| {
             const item = try self.relationshipOf(id);
             if (!item.has(product)) continue;
             for (item.definitions) |set| if (!contains(sets.items, set)) try sets.append(self.a(), set);
@@ -945,7 +953,7 @@ pub const Batch = struct {
     }
     fn products(self: *Batch, ids: []const u64) !void {
         if (ids.len == 0) return error.EmptyProducts;
-        const product_type = self.base.schema.entityIndex("IFCPRODUCT").?;
+        const product_type = self.base.schema.entityIndex("IFCOBJECTDEFINITION").?;
         var seen: IdMap(void) = .empty;
         if (ids.len > 16) try seen.ensureTotalCapacity(self.a(), @intCast(ids.len));
         // Type checks depend only on the type: selections are mostly one class.
@@ -961,7 +969,7 @@ pub const Batch = struct {
             if (actual == last_type) continue;
             checks.requireEditableType(self.base, actual) catch |failure| return self.problem(id, failure, null);
             if (actual == edit.unknown_type or !self.base.schema.isA(actual, product_type))
-                return self.problem(id, error.NotProduct, "IFCPRODUCT");
+                return self.problem(id, error.NotProduct, "IFCOBJECTDEFINITION");
             last_type = actual;
         }
     }
@@ -997,7 +1005,7 @@ pub const Batch = struct {
                     try c.rows.append(c.batch.a(), row);
                 }
             } = .{ .batch = self, .rows = &rows };
-            try self.eachRowOfTypes(try self.typeFlags("IFCOWNERHISTORY"), &collect);
+            try self.eachRowOfTypes(reference.holderTypes(self.base, &.{"IFCOWNERHISTORY"}), &collect);
             wasm_sort.sortUnstable(u32, rows.items, {}, std.sort.asc(u32));
         }
         return rows.items;
@@ -1033,7 +1041,57 @@ pub const Batch = struct {
         const id = try self.guid(role, 0);
         return self.o.createTyped(self.base, "IFCRELDEFINESBYPROPERTIES", &.{ .{ .string = &id }, owner, .omitted, .omitted, try self.refsValue(ids), .{ .ref = set } });
     }
+    fn isType(self: *Batch, id: u64) !bool {
+        const row = try rowFor(self.o, self.base, id);
+        return reference.isA(self.base, self.o.stagedState(self.base, row).record.type_id, "IFCTYPEOBJECT");
+    }
+
+    /// Type owners hold the definition directly. Only occurrences and
+    /// contexts participate in IfcRelDefinesByProperties.
+    fn assign(self: *Batch, ids: []const u64, previous: ?u64, set: u64, owner: Value, role: GuidRole) !void {
+        var occurrences: ?IDs = null;
+        for (ids, 0..) |id, i| {
+            if (!try self.isType(id)) {
+                if (occurrences) |*related| try related.append(self.a(), id);
+                continue;
+            }
+            if (occurrences == null) {
+                occurrences = try IDs.initCapacity(self.a(), ids.len);
+                try occurrences.?.appendSlice(self.a(), ids[0..i]);
+            } else if (self.base.schema == .ifc2x3) {
+                // IfcPropertySetDefinition.DefinesType is SET [0:1] in
+                // IFC2X3. This operation produces exactly one definition.
+                return self.problem(id, error.InvalidPropertyRequest, null);
+            }
+            const text = try record(self.o, self.base, id);
+            const listed = try references(self.a(), edit.EditOverlay.attr(text, 5) orelse return error.InvalidPropertyGraph);
+            var next: IDs = .empty;
+            for (listed) |old| try next.append(self.a(), if (previous == old) set else old);
+            if (previous == null) try next.append(self.a(), set);
+            try self.o.setAttribute(self.base, id, 5, try self.refsValue(next.items));
+        }
+        const related = if (occurrences) |list| list.items else ids;
+        if (related.len != 0) _ = try self.relationship(related, set, owner, role);
+    }
+
+    fn createQuantity(self: *Batch, property: Property) !u64 {
+        if (property.value != .typed) return error.InvalidPropertyRequest;
+        const typed = property.value.typed;
+        for (quantity_types) |kind| {
+            if (!std.ascii.eqlIgnoreCase(kind.measure, typed.name)) continue;
+            const type_id = self.base.schema.entityIndex(kind.entity) orelse return error.InvalidPropertyRequest;
+            const attrs = [_]Value{ .{ .string = property.name }, .omitted, .omitted, typed.value.*, .omitted };
+            const count: usize = if (self.base.schema.attrIndex(type_id, "Formula") != null) 5 else 4;
+            return self.o.createTyped(self.base, kind.entity, attrs[0..count]);
+        }
+        return error.InvalidPropertyRequest;
+    }
+
     pub fn addSet(self: *Batch, ids: []const u64, set_name: []const u8, properties: []const Property, requested_history: OwnerHistory) !u64 {
+        errdefer self.o.abort();
+        return self.addDefinition(.property, ids, set_name, properties, requested_history);
+    }
+    pub fn addDefinition(self: *Batch, kind: SetKind, ids: []const u64, set_name: []const u8, properties: []const Property, requested_history: OwnerHistory) !u64 {
         errdefer self.o.abort();
         try self.products(ids);
         try self.sync();
@@ -1044,13 +1102,21 @@ pub const Batch = struct {
         for (properties, 0..) |property, i| {
             self.property_request_index = i;
             for (properties[0..i]) |previous| if (std.mem.eql(u8, previous.name, property.name)) return self.problem(ids[0], error.DuplicateProperty, null);
+            if (kind == .quantity) {
+                properties_ids[i] = try self.createQuantity(property);
+                continue;
+            }
             try singleValue(self.o, self.base, 0, property.value);
             properties_ids[i] = try self.o.createTyped(self.base, "IFCPROPERTYSINGLEVALUE", &.{ .{ .string = property.name }, .omitted, property.value, .omitted });
         }
         self.property_request_index = null;
         const guid_value = try self.guid(.pset, 0);
-        const set = try self.o.createTyped(self.base, "IFCPROPERTYSET", &.{ .{ .string = &guid_value }, owner, .{ .string = set_name }, .omitted, try self.refsValue(properties_ids) });
-        _ = try self.relationship(ids, set, owner, .rel_defines);
+        const members = try self.refsValue(properties_ids);
+        const set = switch (kind) {
+            .property => try self.o.createTyped(self.base, "IFCPROPERTYSET", &.{ .{ .string = &guid_value }, owner, .{ .string = set_name }, .omitted, members }),
+            .quantity => try self.o.createTyped(self.base, "IFCELEMENTQUANTITY", &.{ .{ .string = &guid_value }, owner, .{ .string = set_name }, .omitted, .omitted, members }),
+        };
+        try self.assign(ids, null, set, owner, .rel_defines);
         try self.sync();
         return set;
     }
@@ -1079,16 +1145,31 @@ pub const Batch = struct {
             return err;
         };
     }
+    fn setKind(self: *Batch, id: u64) !SetKind {
+        const row = try rowFor(self.o, self.base, id);
+        const t = self.o.stagedState(self.base, row).record.type_id;
+        if (t == self.base.schema.entityIndex("IFCELEMENTQUANTITY")) return .quantity;
+        if (t == self.base.schema.entityIndex("IFCPROPERTYSET")) return .property;
+        return self.problem(id, error.NotPropertySet, "IFCPROPERTYSET");
+    }
+
+    fn writeValue(self: *Batch, kind: SetKind, id: u64, request: Edit) !void {
+        if (kind == .quantity) return self.o.setAttribute(self.base, id, 3, request.value);
+        return self.o.setPropertyValue(self.base, id, request.value, request.value_type);
+    }
+
     pub fn editValue(self: *Batch, input: Edit) !u64 {
         var request = input;
         errdefer self.o.abort();
         try self.products(request.products);
         try self.sync();
-        try self.requireType(request.set, "IFCPROPERTYSET", error.NotPropertySet);
+        const kind = try self.setKind(request.set);
+        const member_index = kind.memberIndex();
+        if (kind == .quantity and (request.create_name != null or request.value_type != null)) return error.InvalidPropertyRequest;
         const original = try record(self.o, self.base, request.set);
         const creating = request.create_name != null;
         if (request.create_name) |property_name| {
-            for (try references(self.a(), edit.EditOverlay.attr(original, 4) orelse return error.NotPropertySet)) |candidate| {
+            for (try references(self.a(), edit.EditOverlay.attr(original, member_index) orelse return error.NotPropertySet)) |candidate| {
                 if (sameName(try name(self.a(), try record(self.o, self.base, candidate), 0), property_name)) return error.DuplicateProperty;
             }
             try singleValue(self.o, self.base, 0, request.value);
@@ -1098,8 +1179,8 @@ pub const Batch = struct {
         // Resolve existence before testing membership: an absent property is
         // different from an existing property belonging to another definition.
         const property_text = try record(self.o, self.base, request.property);
-        try self.requireType(request.property, "IFCPROPERTYSINGLEVALUE", error.NotSingleValue);
-        const members = try references(self.a(), edit.EditOverlay.attr(original, 4) orelse return error.NotPropertySet);
+        try self.requireType(request.property, if (kind == .quantity) "IFCPHYSICALSIMPLEQUANTITY" else "IFCPROPERTYSINGLEVALUE", error.NotSingleValue);
+        const members = try references(self.a(), edit.EditOverlay.attr(original, member_index) orelse return error.NotPropertySet);
         const source = try self.source_properties.getOrPut(self.a(), request.set);
         if (!source.found_existing) source.value_ptr.* = members;
         if (!creating and !contains(members, request.property) and !contains(source.value_ptr.*, request.property)) return error.PropertyNotInSet;
@@ -1108,7 +1189,7 @@ pub const Batch = struct {
         if (request.scope == .shared_definition) {
             var effective = request;
             effective.set = self.definition_routes.get(request.set) orelse request.set;
-            const effective_members = if (effective.set == request.set) members else try references(self.a(), edit.EditOverlay.attr(try record(self.o, self.base, effective.set), 4).?);
+            const effective_members = if (effective.set == request.set) members else try references(self.a(), edit.EditOverlay.attr(try record(self.o, self.base, effective.set), member_index).?);
             if (!creating and !contains(effective_members, request.property)) {
                 for (effective_members) |candidate| {
                     if (sameName(try name(self.a(), try record(self.o, self.base, candidate), 0), property_name)) {
@@ -1142,7 +1223,7 @@ pub const Batch = struct {
             if (routed != null or (!creating and !contains(members, request.property))) {
                 const target_text = try record(self.o, self.base, target);
                 missing = true;
-                for (try references(self.a(), edit.EditOverlay.attr(target_text, 4).?)) |candidate| {
+                for (try references(self.a(), edit.EditOverlay.attr(target_text, member_index).?)) |candidate| {
                     if (sameName(try name(self.a(), try record(self.o, self.base, candidate), 0), property_name)) {
                         if (creating) return error.DuplicateProperty;
                         property = candidate;
@@ -1155,12 +1236,12 @@ pub const Batch = struct {
                     if (set_id == request.set) continue;
                     const text = try record(self.o, self.base, set_id);
                     const row = try rowFor(self.o, self.base, set_id);
-                    if (self.o.stagedState(self.base, row).record.type_id != self.base.schema.entityIndex("IFCPROPERTYSET").?) continue;
+                    if (self.o.stagedState(self.base, row).record.type_id != self.base.schema.entityIndex(if (kind == .quantity) "IFCELEMENTQUANTITY" else "IFCPROPERTYSET").?) continue;
                     if (!sameName(try name(self.a(), text, 2), set_name)) continue;
                     if (target != request.set) return self.problem(product, error.AmbiguousOccurrenceSet, null);
                     target = set_id;
                     missing = true;
-                    for (try references(self.a(), edit.EditOverlay.attr(text, 4) orelse return error.InvalidPropertyGraph)) |candidate| {
+                    for (try references(self.a(), edit.EditOverlay.attr(text, member_index) orelse return error.InvalidPropertyGraph)) |candidate| {
                         if (sameName(try name(self.a(), try record(self.o, self.base, candidate), 0), property_name)) {
                             if (creating) return error.DuplicateProperty;
                             property = candidate;
@@ -1192,15 +1273,16 @@ pub const Batch = struct {
         }
         return result;
     }
-    const Checked = struct { set_text: []const u8, property_ids: []const u64 };
+    const Checked = struct { kind: SetKind, set_text: []const u8, property_ids: []const u64 };
     /// Value, set and property checks shared by the product and type paths.
     fn checkValueRequest(self: *Batch, request: Edit, missing: bool) !Checked {
-        try singleValue(self.o, self.base, request.property, request.value);
         try self.sync();
-        const set_row = try rowFor(self.o, self.base, request.set);
-        if (self.o.stagedState(self.base, set_row).record.type_id != self.base.schema.entityIndex("IFCPROPERTYSET").?) return self.problem(request.set, error.NotPropertySet, "IFCPROPERTYSET");
-        const property_row = try rowFor(self.o, self.base, request.property);
-        if (self.o.stagedState(self.base, property_row).record.type_id != self.base.schema.entityIndex("IFCPROPERTYSINGLEVALUE").?) return self.problem(request.property, error.NotSingleValue, "IFCPROPERTYSINGLEVALUE");
+        const kind = try self.setKind(request.set);
+        try self.requireType(request.property, if (kind == .quantity) "IFCPHYSICALSIMPLEQUANTITY" else "IFCPROPERTYSINGLEVALUE", error.NotSingleValue);
+        if (kind == .property) try singleValue(self.o, self.base, request.property, request.value) else switch (request.value) {
+            .real32, .real64, .integer => {},
+            else => return error.InvalidPropertyRequest,
+        }
         if (request.value == .typed) {
             const previous = cold_host.parser_lazy_value.scan(edit.EditOverlay.attr(try record(self.o, self.base, request.property), 2) orelse return error.InvalidPropertyGraph) orelse return error.InvalidPropertyGraph;
             if (request.value_type) |explicit| {
@@ -1214,9 +1296,9 @@ pub const Batch = struct {
             }
         }
         const set_text = try record(self.o, self.base, request.set);
-        const property_ids = try references(self.a(), edit.EditOverlay.attr(set_text, 4) orelse return error.InvalidPropertyGraph);
+        const property_ids = try references(self.a(), edit.EditOverlay.attr(set_text, kind.memberIndex()) orelse return error.InvalidPropertyGraph);
         if (!missing and !contains(property_ids, request.property)) return error.PropertyNotInSet;
-        return .{ .set_text = set_text, .property_ids = property_ids };
+        return .{ .kind = kind, .set_text = set_text, .property_ids = property_ids };
     }
     fn otherHolders(self: *Batch, set: u64, owners: []const Owner) !bool {
         for (try self.holders(set)) |holder| {
@@ -1254,7 +1336,7 @@ pub const Batch = struct {
             if (shared or !other) return self.writeShared(request, missing, owners, checked, other);
         }
         const replacement = if (missing and request.new_property) request.property else try self.clone(request.property);
-        try self.o.setPropertyValue(self.base, replacement, request.value, request.value_type);
+        try self.writeValue(checked.kind, replacement, request);
         const owner = try self.ownerValue(set_text, request.owner_history);
         const new_set = try self.clone(request.set);
         const new_guid = try self.guid(.split_pset, 0);
@@ -1268,7 +1350,7 @@ pub const Batch = struct {
         if (!inherited) for (ids) |*id| if (id.* == request.property) {
             id.* = replacement;
         };
-        try self.o.setAttribute(self.base, new_set, 4, try self.refsValue(ids));
+        try self.o.setAttribute(self.base, new_set, checked.kind.memberIndex(), try self.refsValue(ids));
         if (!inherited) for (owned.taken.items) |taken| {
             const item = taken.relationship;
             if (item.definitions.len != 1) {
@@ -1290,7 +1372,7 @@ pub const Batch = struct {
             for (taken.products.items) |id| _ = item.live.remove(id);
             try self.memberships().change(item);
         };
-        _ = try self.relationship(request.products, new_set, owner, .split_rel);
+        try self.assign(request.products, request.set, new_set, owner, .split_rel);
         try self.sync();
         try self.recordValueRoutes(request.products, new_set, replacement);
         return new_set;
@@ -1341,10 +1423,10 @@ pub const Batch = struct {
         };
         var final_property = request.property;
         if (sole_owner) {
-            try self.o.setPropertyValue(self.base, request.property, request.value, request.value_type);
+            try self.writeValue(checked.kind, request.property, request);
         } else {
             const replacement = if (missing and request.new_property) request.property else try self.clone(request.property);
-            try self.o.setPropertyValue(self.base, replacement, request.value, request.value_type);
+            try self.writeValue(checked.kind, replacement, request);
             final_property = replacement;
             const ids = try self.a().alloc(u64, property_ids.len + @intFromBool(missing));
             @memcpy(ids[0..property_ids.len], property_ids);
@@ -1352,7 +1434,7 @@ pub const Batch = struct {
             for (ids) |*id| if (id.* == request.property) {
                 id.* = replacement;
             };
-            try self.o.setAttribute(self.base, request.set, 4, try self.refsValue(ids));
+            try self.o.setAttribute(self.base, request.set, checked.kind.memberIndex(), try self.refsValue(ids));
         }
         try self.sync();
         try self.recordValueRoutes(request.products, request.set, final_property);
@@ -1518,14 +1600,22 @@ pub const Batch = struct {
                 for (try sets.get(c.batch.a())) |set| if (!contains(c.existing[index].items, set)) try c.existing[index].append(c.batch.a(), set);
             }
         } = .{ .batch = self, .targets = &targets, .existing = existing, .ignored = ignored_relationships };
-        const relationship_types = try self.typeFlags("IFCRELDEFINESBYPROPERTIES");
+        const relationship_types = reference.holderTypes(self.base, &.{"IFCRELDEFINESBYPROPERTIES"});
         if (self.o.reference_index == null) {
             try self.eachRowOfTypes(relationship_types, &collect);
         } else {
             // The index names each product's holders: visit those once.
             var visited: std.AutoHashMapUnmanaged(u64, void) = .empty;
-            for (products_ids) |product| for (try self.holders(product)) |id| try self.visitRelationship(&visited, id, relationship_types, &collect);
+            for (products_ids) |product| {
+                const candidates = try self.o.reference_index.?.holdersOfTypes(self.o, self.base, product, relationship_types, self.a());
+                for (candidates) |id| try self.visitRelationship(&visited, id, relationship_types, &collect);
+            }
             for (self.memberships().extended.items) |id| try self.visitRelationship(&visited, id, relationship_types, &collect);
+        }
+        for (products_ids) |id| {
+            if (!try self.isType(id)) continue;
+            const raw = edit.EditOverlay.attr(try record(self.o, self.base, id), 5) orelse return error.InvalidPropertyGraph;
+            try existing[targets.map.get(id).?].appendSlice(self.a(), try references(self.a(), raw));
         }
         var set_names: IdMap(?[]const u8) = .empty;
         // Multiple relationships pointing to one set are fine; two different
@@ -1580,7 +1670,7 @@ pub const Batch = struct {
         if (cache.get(set_id)) |cached| return cached;
         const value: ?[]const u8 = if (rowFor(self.o, self.base, set_id)) |row| blk: {
             const state = self.o.stagedState(self.base, row);
-            break :blk if (state == .record and state.record.type_id == pset_type)
+            break :blk if (state == .record and (state.record.type_id == pset_type or state.record.type_id == self.base.schema.entityIndex("IFCELEMENTQUANTITY")))
                 try plainName(self.a(), self.o.bytes(self.base, state.record), 2)
             else
                 null;
@@ -1589,12 +1679,6 @@ pub const Batch = struct {
         return value;
     }
     /// Per-type flags for `root` and its subtypes in the opened schema.
-    fn typeFlags(self: *Batch, root: []const u8) ![]const bool {
-        const flags = try self.a().alloc(bool, self.base.schema.entityCount());
-        const r = self.base.schema.entityIndex(root).?;
-        for (flags, 0..) |*flag, t| flag.* = self.base.schema.isA(@intCast(t), r);
-        return flags;
-    }
     /// Calls `visitor.visit(row, entry)` once for each staged live record whose
     /// type is flagged, without the reference index. Unchanged base rows are
     /// filtered by their parsed type; changed, appended and bulk rows are read
@@ -1651,6 +1735,7 @@ pub const Batch = struct {
     pub fn updateMembership(self: *Batch, relationship_id: u64, additions: []const u64, removals: []const u64) !void {
         errdefer self.o.abort();
         if (additions.len != 0) try self.products(additions);
+        for (additions) |id| if (try self.isType(id)) return self.problem(id, error.NotProduct, "IFCOBJECT");
         try self.requireType(relationship_id, "IFCRELDEFINESBYPROPERTIES", error.NotPropertyRelationship);
         const definitions = try references(self.a(), edit.EditOverlay.attr(try record(self.o, self.base, relationship_id), 5) orelse return error.InvalidPropertyGraph);
         if (additions.len != 0) try self.checkOccurrenceNames(additions, definitions, &.{relationship_id}, null);

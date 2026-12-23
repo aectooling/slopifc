@@ -281,6 +281,16 @@ it('uses reference-line justification, invalidates GUID lookups and reports entr
       expect(model.edit.recognizeWall(wallId).startLocal).toEqual([0, side === 'left' ? 100 : -100])
     }
     expect(model.getEntities().byType('IfcStyledItem').getCount()).toBe(2)
+    expect(entities.byType('IfcSurfaceStyle').getCount()).toBe(1)
+    const [rendering] = entities.byType('IfcSurfaceStyleRendering')
+    expect(rendering!.getRef('DiffuseColour')).toBeFalsy()
+    const rgb = rendering!.getRef('SurfaceColour')!
+    model.edit.commit([{ expressID: rgb.getExpressID(), attribute: 1, value: { kind: 'real64', value: 0.9 } }])
+    model.edit.createWall({
+      storeyId: 17, start: [0, 2000], end: [4000, 2000], baseZ: 0,
+      thickness: 200, height: 3000, name: 'Third', bodyRgba: [0.1, 0.2, 0.3, 0.4],
+    })
+    expect(entities.byType('IfcSurfaceStyle').getCount()).toBe(2)
   } finally {
     model.close()
   }

@@ -162,6 +162,16 @@ fn valueInput(overlay: *edit.EditOverlay, version: u32, ptr: [*]const u8, len: u
 pub export fn slopifc_wasm_edit_create_typed(handle: u32, type_id: u32, version: u32, ptr: [*]const u8, len: u32, out_id: *align(1) u64) i32 {
     edit_memory.last_request = 0;
     if (mem.validateOutput(u64, out_id, "invalid created ID output")) |s| return s;
+    return createTyped(handle, type_id, version, ptr, len, out_id, 0);
+}
+
+/// Complete a forward declaration in a range returned by edit_reserve_ids.
+pub export fn slopifc_wasm_edit_create_typed_at(handle: u32, id: u64, type_id: u32, version: u32, ptr: [*]const u8, len: u32) i32 {
+    edit_memory.last_request = 0;
+    return createTyped(handle, type_id, version, ptr, len, null, id);
+}
+
+fn createTyped(handle: u32, type_id: u32, version: u32, ptr: [*]const u8, len: u32, out_id: ?*align(1) u64, id: u64) i32 {
     const model = switch (models.requireModel(handle, &.{ .open, .editing })) {
         .status => |s| return s,
         .model => |m| m,
@@ -177,7 +187,12 @@ pub export fn slopifc_wasm_edit_create_typed(handle: u32, type_id: u32, version:
         return failure(err);
     };
     defer decoded.deinit();
-    out_id.* = overlay.createTyped(model.editBase(), model.schema.entityName(@intCast(type_id)), decoded.attributes) catch |err| return typedFailure(model, err);
+    const name = model.schema.entityName(@intCast(type_id));
+    if (out_id) |out| {
+        out.* = overlay.createTyped(model.editBase(), name, decoded.attributes) catch |err| return typedFailure(model, err);
+    } else {
+        _ = overlay.createTypedAt(model.editBase(), id, name, decoded.attributes) catch |err| return typedFailure(model, err);
+    }
     return ok;
 }
 /// One compact v1 value, with the entity argument tuple excluded from depth.
@@ -208,6 +223,39 @@ pub export fn slopifc_wasm_edit_begin(handle: u32) i32 {
     model.beginTransaction(overlay_allocator) catch |err| return failure(err);
     return ok;
 }
+/// Opt in explicitly so v1 callers retain the TransactionActive refusal.
+pub export fn slopifc_wasm_edit_compose_builders(handle: u32) i32 {
+    const model = switch (models.requireModel(handle, &.{ .open, .editing })) {
+        .status => |s| return s,
+        .model => |m| m,
+    };
+    const overlay = pending(model) catch |err| return failure(err);
+    overlay.composeBuilders();
+    return ok;
+}
+
+pub fn composing(model: *const Model) bool {
+    const overlay = model.overlay orelse return false;
+    const tx = overlay.pending orelse return false;
+    return tx.compose_builders;
+}
+
+pub fn beginBuilder(handle: u32, model: *Model) i32 {
+    return if (composing(model)) ok else slopifc_wasm_edit_begin(handle);
+}
+
+pub fn finishBuilder(model: *Model) !edit.Summary {
+    if (!composing(model)) return model.commitTransaction();
+    const overlay = model.overlay.?;
+    return .{
+        .revision = overlay.revision,
+        .created_range = try overlay.finishStagedBuilder(model.editBase()),
+        .touched_ids = &.{},
+        .relationship_records_changed = false,
+        .geometry_affecting_changed = false,
+    };
+}
+
 /// Edit input transfers abort staging on allocation failure. General ID output
 /// copies (including change summaries) use ids_alloc and leave staging intact.
 pub export fn slopifc_wasm_edit_input_alloc(count: u32, out: *align(1) u32) i32 {
@@ -891,7 +939,7 @@ fn helperRequest(model: *Model, operation: u32, decoded: values.Value, entropy_r
     defer scratch.deinit();
     const a = scratch.allocator();
     // Adding a set needs no reference index: its checks scan the relationships.
-    var batch = if (operation == 0)
+    var batch = if (operation == 0 or operation == 4)
         try properties.Batch.initWithoutPreparingIndex(model.overlay.?, model.editBase(), input[0].binary.data)
     else
         try properties.Batch.init(model.overlay.?, model.editBase(), input[0].binary.data);
@@ -901,7 +949,7 @@ fn helperRequest(model: *Model, operation: u32, decoded: values.Value, entropy_r
     errdefer entropy_required.* = batch.entropy_used + 16;
     var result: u64 = 0;
     switch (operation) {
-        0 => {
+        0, 4 => {
             if (input.len != 5 or input[2] != .string) return error.InvalidPropertyRequest;
             const props_input = try list(input[3]);
             const props = try a.alloc(properties.Property, props_input.len);
@@ -911,7 +959,7 @@ fn helperRequest(model: *Model, operation: u32, decoded: values.Value, entropy_r
                 property.* = .{ .name = pair[0].string, .value = pair[1] };
             }
             const history = try ownerHistory(input[4]);
-            result = try requests.addSet(&batch, try productIds(a, input[1]), input[2].string, props, history, context);
+            result = try requests.addSet(&batch, if (operation == 4) .quantity else .property, try productIds(a, input[1]), input[2].string, props, history, context);
         },
         1, 3 => {
             if (input.len != 2) return error.InvalidPropertyRequest;

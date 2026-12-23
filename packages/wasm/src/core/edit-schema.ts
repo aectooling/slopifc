@@ -3030,4 +3030,4 @@ export interface IfcSchemaEntityAttributeNames {
 export type IfcSchemaRelease = keyof IfcSchemaEntityAttributeNames
 /** Editable scalar names only. Specify a release to exclude names absent from that schema. */
 export type IfcAttributeName<T extends IfcEntityName = IfcEntityName, R extends IfcSchemaRelease = IfcSchemaRelease> = R extends IfcSchemaRelease ? T extends keyof IfcSchemaEntityAttributeNames[R] ? IfcSchemaEntityAttributeNames[R][T] : never : never
-export interface EditSchema { entities: Record<string, readonly [string, Record<string, readonly [number, string, string]>]>; wrappers: Record<string, string>; enums: Record<string, readonly string[]> }
+export interface EditSchema { entities: Record<string, readonly [string, Record<string, readonly [number, string, string]>, (readonly number[])?]>; wrappers: Record<string, string>; enums: Record<string, readonly string[]> }

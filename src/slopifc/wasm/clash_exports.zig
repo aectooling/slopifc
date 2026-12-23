@@ -246,6 +246,10 @@ fn load(s: *Scene, src: Source, sets: ?*const Sets, meshes: *std.ArrayList(t.Mes
     const gi = try col(u32, r.instance_geometry_indices, b, ni);
     const ei = try col(u32, r.instance_entity_indices, b, ni);
     const matrices = try col(f32, r.instance_matrices, b, try std.math.mul(usize, ni, 16));
+    if (r.instance_flags.len != 0) {
+        const flags = try col(u8, r.instance_flags, b, ni);
+        try engine.joinFacePartitions(a, meshes.items[base..], gi, flags, ei, matrices, c);
+    }
     const ids = try col(u64, r.entity_express_ids, b, ne);
     const org = try col(f64, r.model_origin, b, 3);
     const origin: t.V = org[0..3].*;

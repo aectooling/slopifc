@@ -39,7 +39,7 @@ fn failure(err: anyerror) Error {
 }
 
 pub fn supports(item: Entity) bool {
-    return item.isType("IFCFIXEDREFERENCESWEPTAREASOLID") or item.isType("IFCSURFACECURVESWEPTAREASOLID");
+    return item.isType("IFCFIXEDREFERENCESWEPTAREASOLID") or item.isType("IFCSURFACECURVESWEPTAREASOLID") or item.isType("IFCDIRECTRIXDERIVEDREFERENCESWEPTAREASOLID");
 }
 
 const Sample = struct { point: V, tangent: V };
@@ -493,7 +493,13 @@ pub noinline fn build(file: *const File, a: A, item: Entity, quality: ?Quality, 
 
     const section = try Section.read(file, a, file.refAt(item, 0) orelse return invalid, quality);
     const position = try placement(file, item, 1);
-    var loft = Loft{ .file = file, .a = a, .work = work, .reference = try Reference.read(file, a, work, item), .quality = quality, .reach = section.reach };
+    // On a planar directrix the derived reference is the normal of the
+    // containing plane. Reuse the surface sweep's checks along the path.
+    const reference: Reference = if (item.isType("IFCDIRECTRIXDERIVEDREFERENCESWEPTAREASOLID"))
+        .{ .plane = .{ .origin = path.pieces.items[0].at(0).point, .normal = mapping.strictPlacementDirection(file, item, 5, 3, @splat(0)) orelse return invalid } }
+    else
+        try Reference.read(file, a, work, item);
+    var loft = Loft{ .file = file, .a = a, .work = work, .reference = reference, .quality = quality, .reach = section.reach };
     try loft.follow(path);
 
     const stations = loft.stations.items;

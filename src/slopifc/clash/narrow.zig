@@ -394,10 +394,20 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a: Shape, b: Shape, c: *t.Cont
                 const p = m + scale(d, eps * 8);
                 if (!(try ray(a, p, tilt, c)).inside or !(try ray(b, p, tilt, c)).inside) continue;
                 const exit = @min((try ray(a, p, d, c)).exit, (try ray(b, p, d, c)).exit);
-                if (std.math.isFinite(exit)) {
-                    hit.depth = @max(hit.depth, @min(extent, exit + eps * 8));
-                    hit.box = hit.box.join(Box.point(seg[0])).join(Box.point(seg[1]));
-                }
+                if (!std.math.isFinite(exit)) continue;
+                hit.box = hit.box.join(Box.point(seg[0])).join(Box.point(seg[1]));
+                // A chord can run lengthwise down a very thin overlap, e.g.
+                // along the edge of a notch. Its length and the two boxes
+                // only bound the diameter of the ball at its midpoint.
+                // Both surfaces constrain the actual radius of that ball.
+                const length = exit + eps * 8;
+                const bound = @min(extent, length);
+                if (bound <= hit.depth) continue;
+                const center = m + scale(d, length * 0.5);
+                const diameter = @min(bound, 2 * try surfaceDistance(a, center, c));
+                if (diameter <= hit.depth) continue;
+                const depth = @min(diameter, 2 * try surfaceDistance(b, center, c));
+                if (depth > eps) hit.depth = @max(hit.depth, depth);
             }
         }
     }

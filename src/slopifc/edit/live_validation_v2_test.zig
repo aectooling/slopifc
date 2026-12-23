@@ -231,3 +231,79 @@ test "preflight equals the eager oracle and the delta of two complete reports, a
         }
     }
 }
+
+test "validation inverse counts survive edits and stop before checking an incomplete population" {
+    const source = @import("../testing/step_fixture.zig").document("IFC4", &.{
+        "#1=IFCINDEXEDPOLYGONALFACE((1,2,3));",
+        "#2=IFCINDEXEDPOLYGONALFACE((1,3,4));",
+        "#3=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(1.,0.,0.),(1.,1.,0.),(0.,1.,0.)));",
+        "#4=IFCPOLYGONALFACESET(#3,.F.,(#1,#2),$);",
+    });
+    const model = try Model.open(a, source, 98);
+    defer model.deinit();
+    const before = try model.acquire();
+    defer before.releaseLocked();
+    try model.overlay.begin();
+    try model.replace(4, "#4=IFCPOLYGONALFACESET(#3,.F.,(#1),$);");
+    _ = try model.overlay.commit(model.base());
+    const after = try model.acquire();
+    defer after.releaseLocked();
+    try expectPreflightParity(before, after, options(.{}), preflight.default_key_limit);
+    try expectDeltaMatchesReports(before, after);
+
+    var borrow = try pin.Borrow.begin(after);
+    defer borrow.end();
+    const schema = try live.bind(&borrow);
+    var full = try live.validate(a, &borrow, schema, options(.{}));
+    defer full.deinit();
+    try t.expectEqual(1, full.report.counts.error_findings);
+    try t.expectEqual(2, full.report.diagnostics[0].instance_id.?);
+    const reopened = try Reopened.of(after);
+    defer reopened.deinit();
+    // Interrupt the last FOR membership visit and each final bound check.
+    for (0..4) |short| {
+        var request = options(.{ .work_budget = full.report.consumed_work - short, .input = stampInput(after) });
+        var expected = try validator.validate(a, &reopened.file, schema, request);
+        defer expected.deinit();
+        var actual = try live.validate(a, &borrow, schema, request);
+        defer actual.deinit();
+        try t.expectEqual(expected.stop, actual.report.stop);
+        try t.expectEqual(expected.consumed_work, actual.report.consumed_work);
+        try t.expectEqual(expected.counts, actual.report.counts);
+        try t.expectEqual(@as(u64, @intFromBool(short == 0)), actual.report.counts.error_findings);
+        if (short > 0) try t.expectEqual(validator.StopReason.work_budget_exhausted, actual.report.stop.?.reason);
+        request.max_diagnostics = 0;
+        var capped = try live.validate(a, &borrow, schema, request);
+        defer capped.deinit();
+        try t.expectEqual(actual.report.counts, capped.report.counts);
+    }
+}
+
+test "validation inverse index growth is subject to the run memory limit" {
+    // Every face has a mandatory ToFaceSet, so each row seeds a counter.
+    // The peak is reached growing the index, after several complete rows.
+    const source = comptime blk: {
+        @setEvalBranchQuota(200000);
+        var rows: [128][]const u8 = undefined;
+        for (&rows, 1..) |*row, i| row.* = std.fmt.comptimePrint("#{d}=IFCINDEXEDPOLYGONALFACE((1,2,3));", .{i});
+        break :blk @import("../testing/step_fixture.zig").document("IFC4", &rows);
+    };
+    const model = try Model.open(a, source, 98);
+    defer model.deinit();
+    const snapshot = try model.acquire();
+    defer snapshot.releaseLocked();
+    var borrow = try pin.Borrow.begin(snapshot);
+    defer borrow.end();
+    const schema = try live.bind(&borrow);
+    var full = try live.validate(a, &borrow, schema, options(.{ .memory_limit = std.math.maxInt(usize) }));
+    defer full.deinit();
+    try t.expectEqual(128, full.report.counts.error_findings);
+    for ([_]usize{ 0, 1000 }) |cap| {
+        var limited = try live.validate(a, &borrow, schema, options(.{ .memory_limit = full.report.memory_peak - 1, .max_diagnostics = cap }));
+        defer limited.deinit();
+        try t.expectEqual(validator.StopReason.memory_limit_exceeded, limited.report.stop.?.reason);
+        try t.expectEqual(validator.Pass.rule_pass, limited.report.stop.?.pass);
+        try t.expectEqual(0, limited.report.counts.error_findings);
+        try t.expect(limited.report.consumed_work < full.report.consumed_work);
+    }
+}

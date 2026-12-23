@@ -15,7 +15,7 @@ pub fn write(file: *common.IfcFile, writer: *std.Io.Writer, options: common.Conv
 
 /// The WASM adapter uses its existing builder specialization and owned storage.
 pub fn prepareFlags(options: common.ConvertGeomOptions) u32 {
-    var flags: u32 = prepared.prepare_flag_include_normals | prepared.prepare_flag_include_bounds |
+    var flags: u32 = prepared.prepare_flag_include_normals | prepared.prepare_flag_crease_normals | prepared.prepare_flag_include_bounds |
         prepared.prepare_flag_coordinate_to_origin;
     if (options.scopes.building) flags |= prepared.prepare_flag_scope_building;
     if (options.scopes.analytical) flags |= prepared.prepare_flag_scope_analytical;
@@ -236,6 +236,9 @@ test "GLB preserves instances, identity, metre units, transparency and coordinat
     const rgba = material.get("pbrMetallicRoughness").?.object.get("baseColorFactor").?.array.items;
     try std.testing.expectApproxEqAbs(@as(f64, 0.75), jsonNumber(rgba[3]), 0.00001);
     const accessor = root.get("accessors").?.array.items[0].object;
+    // Six sharp faces with four independent corners, shared by both nodes.
+    try std.testing.expectEqual(24, accessor.get("count").?.integer);
+    try std.testing.expectEqual(24, root.get("accessors").?.array.items[1].object.get("count").?.integer);
     const minimum = accessor.get("min").?.array.items;
     const maximum = accessor.get("max").?.array.items;
     try std.testing.expectApproxEqAbs(@as(f64, 0.4), jsonNumber(maximum[0]) - jsonNumber(minimum[0]), 0.00001);

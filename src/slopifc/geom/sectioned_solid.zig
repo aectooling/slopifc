@@ -16,20 +16,24 @@ const A = std.mem.Allocator;
 const P = vec.Vec2;
 const V = vec.Vec3;
 const Frame = mapping.Mat4;
+const Work = @import("work.zig").Work;
 const max_vertices = 65536;
 
 // A symmetric S-bend can put both endpoints and the midpoint on the
 // same chord. Split at segment joins and at internal curvature reversals.
 fn breakpoints(file: *const parser.IfcFile, a: A, curve: Entity) ![]const f64 {
     if (curve.isType("IFCPOLYLINE")) return &.{};
-    const graded = curve.isType("IFCGRADIENTCURVE");
-    const plan = if (graded) file.refAt(curve, 2) orelse return error.MalformedGeometry else curve;
+    const rolled = curve.isType("IFCSEGMENTEDREFERENCECURVE");
+    const grade = if (rolled) file.refAt(curve, 2) orelse return error.MalformedGeometry else curve;
+    const graded = grade.isType("IFCGRADIENTCURVE");
+    const plan = if (graded) file.refAt(grade, 2) orelse return error.MalformedGeometry else grade;
     if (!plan.isType("IFCCOMPOSITECURVE")) return error.UnsupportedEntity;
     const horizontal = plan.listAt(0) orelse return error.MalformedGeometry;
-    const vertical = if (graded) curve.listAt(0) orelse return error.MalformedGeometry else &.{};
-    if (horizontal.len > 4096 or vertical.len > 4096) return error.UnsupportedEntity;
+    const vertical = if (graded) grade.listAt(0) orelse return error.MalformedGeometry else &.{};
+    const cant = if (rolled) curve.listAt(0) orelse return error.MalformedGeometry else &.{};
+    if (horizontal.len > 4096 or vertical.len > 4096 or cant.len > 4096) return error.UnsupportedEntity;
     var boundaries: std.ArrayListUnmanaged(f64) = .empty;
-    try boundaries.ensureTotalCapacity(a, 2 * horizontal.len + vertical.len);
+    try boundaries.ensureTotalCapacity(a, 2 * horizontal.len + vertical.len + cant.len);
     var station: f64 = 0;
     for (horizontal, 0..) |ref, i| {
         const segment = file.byId(ref.value.asRef() orelse return error.MalformedGeometry) orelse return error.MalformedGeometry;
@@ -46,31 +50,33 @@ fn breakpoints(file: *const parser.IfcFile, a: A, curve: Entity) ![]const f64 {
         }
         station += @abs(span);
     }
-    for (vertical, 0..) |ref, i| {
+    inline for (.{ vertical, cant }) |segments| for (segments, 0..) |ref, i| {
         if (i == 0) continue;
         const segment = file.byId(ref.value.asRef() orelse return error.MalformedGeometry) orelse return error.MalformedGeometry;
         if (!segment.isType("IFCCURVESEGMENT")) return error.UnsupportedEntity;
         const placement = mapping.strictAxisPlacementTransform(file, segment.refIdAt(1) orelse return error.MalformedGeometry) orelse return error.MalformedGeometry;
         boundaries.appendAssumeCapacity(placement.m[3]);
-    }
+    };
     std.mem.sort(f64, boundaries.items, {}, std.sort.asc(f64));
     return boundaries.items;
 }
 
 /// All rings of one section, one after the other in `points`.
-const Section = struct {
+pub const Section = struct {
     station: f64,
     points: []P,
 
-    fn init(file: *const parser.IfcFile, a: A, curve: Entity, position: Entity, rings: []const []P) !Section {
+    pub fn distance(file: *const parser.IfcFile, curve: Entity, position: Entity) !f64 {
         if (!position.isType("IFCAXIS2PLACEMENTLINEAR")) return error.MalformedGeometry;
         // Explicit section axes and offsets need a different interpolation.
         for (1..3) |i| if ((position.valueAt(i) orelse return error.MalformedGeometry) != .omitted) return error.UnsupportedEntity;
         const expr = file.refAt(position, 0) orelse return error.MalformedGeometry;
         if (!expr.isType("IFCPOINTBYDISTANCEEXPRESSION") or expr.refIdAt(4) != curve.id) return error.UnsupportedEntity;
         for (1..4) |i| if ((expr.valueAt(i) orelse return error.MalformedGeometry) != .omitted) return error.UnsupportedEntity;
-        const station = axis.length(expr, 0) orelse return error.UnsupportedEntity;
+        return axis.length(expr, 0) orelse error.UnsupportedEntity;
+    }
 
+    fn init(a: A, station: f64, rings: []const []P) !Section {
         for (rings, 0..) |ring, k| {
             for (ring) |p| if (!std.math.isFinite(p[0]) or !std.math.isFinite(p[1])) return error.MalformedGeometry;
             _ = mesh.requireSimpleLoop(ring) catch |err| return if (err == error.MeshTooLarge) error.UnsupportedEntity else err;
@@ -110,7 +116,7 @@ fn triangulate(a: A, points: []V, rings: []const []P, normal: V) ![][3]u32 {
 /// Whether two sections that are sound themselves touch or cross in between,
 /// where each point moves along a straight line. Rings that start apart first
 /// meet when a point lands on an edge.
-fn collides(a: A, from: []const P, to: []const P, following: []const u32) !bool {
+fn collides(a: A, from: []const P, to: []const P, following: []const u32, work: *Work) !bool {
     const shift = P{ to[0][0] - from[0][0], to[0][1] - from[0][1] };
     for (from, to) |p, q| {
         if (q[0] - p[0] != shift[0] or q[1] - p[1] != shift[1]) break;
@@ -123,6 +129,7 @@ fn collides(a: A, from: []const P, to: []const P, following: []const u32) !bool 
         box[1][d] = @max(from[i][d], to[i][d], from[k][d], to[k][d]);
     };
     for (from, to, 0..) |p, q, i| {
+        try work.spend(swept.len);
         const low = P{ @min(p[0], q[0]), @min(p[1], q[1]) };
         const high = P{ @max(p[0], q[0]), @max(p[1], q[1]) };
         for (swept, following, 0..) |box, k, j| {
@@ -169,10 +176,58 @@ fn cross(p: P, q: P) f64 {
     return p[0] * q[1] - p[1] * q[0];
 }
 
+pub fn supports(item: Entity) bool {
+    return item.isType("IFCSECTIONEDSOLIDHORIZONTAL") or item.isType("IFCSECTIONEDSPINE") or item.isType("IFCREVOLVEDAREASOLIDTAPERED");
+}
+
+/// All section frames use X along the path, Y and Z in the profile.
+pub const Path = union(enum) {
+    alignment: Entity,
+    straight: Frame,
+    circular: struct { center: V, radial: V, normal: V, radius: f64 },
+    revolution: struct { placement: Frame, center: V, radial: V, axis: V },
+
+    fn frame(self: Path, file: *const parser.IfcFile, station: f64) !Frame {
+        switch (self) {
+            .alignment => |curve| return axis.curveFrame(file, curve, station) orelse error.UnsupportedEntity,
+            .straight => |start| {
+                var result = start;
+                const p = start.transformPoint(.{ station, 0, 0 });
+                for (p, 0..) |v, i| result.m[i * 4 + 3] = v;
+                return result;
+            },
+            .circular => |arc| {
+                const radial = turn(arc.radial, arc.normal, station / arc.radius);
+                const tangent = vec.cross(arc.normal, radial);
+                const y = vec.normalize(.{ -tangent[1], tangent[0], 0 }) orelse return error.UnsupportedEntity;
+                return Frame.fromBasis(.{ .origin = vec.add(arc.center, vec.scale(radial, arc.radius)), .x = tangent, .y = y, .z = vec.cross(tangent, y) });
+            },
+            .revolution => |rev| {
+                const radial = turn(rev.radial, rev.axis, station);
+                return Frame.mul(rev.placement, Frame.fromBasis(.{ .origin = rev.center, .x = vec.cross(rev.axis, radial), .y = radial, .z = vec.scale(rev.axis, -1) }));
+            },
+        }
+    }
+
+    pub fn turn(radial: V, normal: V, angle: f64) V {
+        return vec.add(vec.scale(radial, @cos(angle)), vec.scale(vec.cross(normal, radial), @sin(angle)));
+    }
+
+    fn curved(self: Path) bool {
+        return switch (self) {
+            .alignment => |curve| !curve.isType("IFCPOLYLINE"),
+            .straight => false,
+            else => true,
+        };
+    }
+};
+
 const Loft = struct {
+    work: *Work,
+    frame_cost: usize = 1,
     file: *const parser.IfcFile,
     a: A,
-    curve: Entity,
+    path: Path,
     quality: ?Quality,
     chord: f64,
     vertices: std.ArrayListUnmanaged(V) = .empty,
@@ -180,7 +235,8 @@ const Loft = struct {
     steps_per_unit: f64 = 0,
 
     fn frame(self: *const Loft, station: f64) !Frame {
-        return axis.curveFrame(self.file, self.curve, station) orelse error.UnsupportedEntity;
+        try self.work.spend(self.frame_cost);
+        return self.path.frame(self.file, station);
     }
 
     fn addSection(self: *Loft, points: []const P, basis: Frame) !void {
@@ -211,9 +267,10 @@ const Loft = struct {
     }
 
     fn span(self: *Loft, left: Section, right: Section, lf: Frame, rf: Frame, depth: usize) !void {
+        try self.work.spend(left.points.len);
         // Compare the midpoint of every longitudinal edge to its chord.
         // Subdivide varying sections together so all faces share their seams.
-        if (!self.curve.isType("IFCPOLYLINE")) {
+        if (self.path.curved()) {
             const mid = (left.station + right.station) * 0.5;
             const mf = try self.frame(mid);
             const angle = if (self.quality) |q| q.max_angle else 0.1;
@@ -278,28 +335,105 @@ const Loft = struct {
 };
 
 /// The caller owns the scratch arena and transforms the finished solid once.
-pub noinline fn build(file: *const parser.IfcFile, a: A, item: Entity, quality: ?Quality) !tax.Faceted {
+pub noinline fn build(file: *const parser.IfcFile, a: A, item: Entity, quality: ?Quality, work: *Work) !tax.Faceted {
+    try work.spend(1);
+    if (item.isType("IFCREVOLVEDAREASOLIDTAPERED")) return revolve(file, a, item, quality, work);
     const curve = file.refAt(item, 0) orelse return error.MalformedGeometry;
-    var limit: f64 = std.math.inf(f64);
-    var chord: f64 = 0;
-    if (curve.isType("IFCPOLYLINE")) {
-        const points = curve.listAt(0) orelse return error.MalformedGeometry;
-        if (points.len != 2) return error.UnsupportedEntity;
-        const p = try curves.point(file, points[0].value.asRef() orelse return error.MalformedGeometry);
-        const q = try curves.point(file, points[1].value.asRef() orelse return error.MalformedGeometry);
-        limit = vec.distance(p, q);
-    } else {
-        if (!curve.isType("IFCGRADIENTCURVE") and !curve.isType("IFCCOMPOSITECURVE")) return error.UnsupportedEntity;
-        chord = if (quality) |q| q.chord_error orelse return error.MalformedGeometry else 0.0005 / units.resolveLength(file).scale_to_metres;
-    }
     const profiles = item.listAt(1) orelse return error.MalformedGeometry;
     const positions = item.listAt(2) orelse return error.MalformedGeometry;
     if (profiles.len < 2 or profiles.len != positions.len) return error.MalformedGeometry;
     if (profiles.len > 256) return error.GeometryTooLarge;
     const areas = try a.alloc(Entity, profiles.len);
     for (areas, profiles) |*area, ref| area.* = file.byId(ref.value.asRef() orelse return error.MalformedGeometry) orelse return error.MalformedGeometry;
+    const stations = try a.alloc(f64, positions.len);
+    var path: Path = .{ .alignment = curve };
+    var limit: f64 = std.math.inf(f64);
+    const spine = item.isType("IFCSECTIONEDSPINE");
+    const first = if (curve.isType("IFCCOMPOSITECURVE")) blk: {
+        const refs = curve.listAt(0) orelse return error.MalformedGeometry;
+        if (refs.len == 0) return error.MalformedGeometry;
+        break :blk file.byId(refs[0].value.asRef() orelse return error.MalformedGeometry) orelse return error.MalformedGeometry;
+    } else curve;
+    if (spine or curve.isType("IFCTRIMMEDCURVE") or first.isType("IFCCOMPOSITECURVESEGMENT")) {
+        var reader = curves.Reader{ .a = a, .file = file, .angle_scale = units.resolvePlaneAngle(file).factor(), .pieces = 4096 };
+        const rail = try reader.read(curve);
+        if (rail.segments.len != 1) return error.UnsupportedEntity;
+        const segment = rail.segments[0];
+        if (segment.type == .line or segment.type == .polyline) {
+            if (segment.type == .polyline and segment.points.len != 2) return error.UnsupportedEntity;
+            const p = curves.at(segment, false);
+            const q = curves.at(segment, true);
+            const x = vec.normalize(vec.sub(q, p)) orelse return error.MalformedGeometry;
+            limit = vec.distance(p, q);
+            const y = if (spine) (mapping.strictAxisPlacementTransform(file, positions[0].value.asRef() orelse return error.MalformedGeometry) orelse return error.MalformedGeometry).transformVec(.{ 1, 0, 0 }) else vec.normalize(.{ -x[1], x[0], 0 }) orelse return error.UnsupportedEntity;
+            path = .{ .straight = Frame.fromBasis(.{ .origin = p, .x = x, .y = y, .z = vec.cross(x, y) }) };
+        } else if (!spine and (segment.type == .arc or segment.type == .circle)) {
+            const normal = segment.normal.?;
+            const radius = segment.radius.?;
+            path = .{ .circular = .{ .center = segment.centre.?, .radial = Path.turn(segment.x_axis.?, normal, segment.start), .normal = if (segment.sweep < 0) vec.scale(normal, -1) else normal, .radius = radius } };
+            limit = @abs(segment.sweep) * radius;
+        } else return error.UnsupportedEntity;
+    } else if (curve.isType("IFCPOLYLINE")) {
+        const points = curve.listAt(0) orelse return error.MalformedGeometry;
+        if (points.len != 2) return error.UnsupportedEntity;
+        const p = try curves.point(file, points[0].value.asRef() orelse return error.MalformedGeometry);
+        const q = try curves.point(file, points[1].value.asRef() orelse return error.MalformedGeometry);
+        limit = vec.distance(p, q);
+    } else if (!curve.isType("IFCGRADIENTCURVE") and !curve.isType("IFCCOMPOSITECURVE") and !curve.isType("IFCSEGMENTEDREFERENCECURVE")) return error.UnsupportedEntity;
+    for (positions, stations) |pos, *station| {
+        const placement = file.byId(pos.value.asRef() orelse return error.MalformedGeometry) orelse return error.MalformedGeometry;
+        if (!spine) {
+            station.* = try Section.distance(file, curve, placement);
+            continue;
+        }
+        if (!placement.isType("IFCAXIS2PLACEMENT3D")) return error.MalformedGeometry;
+        const local = mapping.strictAxisPlacementTransform(file, placement.id) orelse return error.MalformedGeometry;
+        const point = local.transformPoint(@splat(0));
+        const origin = path.straight.transformPoint(@splat(0));
+        station.* = vec.dot(vec.sub(point, origin), path.straight.transformVec(.{ 1, 0, 0 }));
+        const frame = try path.frame(file, station.*);
+        if (station.* < 0 or station.* > limit or vec.distance(point, frame.transformPoint(@splat(0))) > mapping.sourceTolerance(file, &.{ origin, point }, limit)) return error.MalformedGeometry;
+        // Changing explicit orientation requires a twist interpolation.
+        if (vec.distance(local.transformVec(.{ 1, 0, 0 }), frame.transformVec(.{ 0, 1, 0 })) > 1e-10 or
+            vec.distance(local.transformVec(.{ 0, 0, 1 }), frame.transformVec(.{ 1, 0, 0 })) > 1e-10) return error.UnsupportedEntity;
+    }
+    return buildLoft(file, a, path, areas, stations, limit, quality, work);
+}
+
+fn revolve(file: *const parser.IfcFile, a: A, item: Entity, quality: ?Quality, work: *Work) !tax.Faceted {
+    const start = file.refAt(item, 0) orelse return error.MalformedGeometry;
+    const end = file.refAt(item, 4) orelse return error.MalformedGeometry;
+    const placement = try curves.position(file, item, 1);
+    const line = file.refAt(item, 2) orelse return error.MalformedGeometry;
+    if (!line.isType("IFCAXIS1PLACEMENT")) return error.MalformedGeometry;
+    const center = try curves.point(file, line.refIdAt(0) orelse return error.MalformedGeometry);
+    const direction = mapping.strictPlacementDirection(file, line, 1, 3, @splat(0)) orelse return error.MalformedGeometry;
+    if (center[2] != 0 or direction[2] != 0) return error.UnsupportedEntity;
+    const angle = try curves.number(item, 3) * (units.resolvePlaneAngle(file).factor() orelse return error.MalformedGeometry);
+    if (!(angle > 0 and angle < std.math.tau)) return error.UnsupportedEntity;
+    const path = Path{ .revolution = .{ .placement = placement, .axis = direction, .center = center, .radial = .{ direction[1], -direction[0], 0 } } };
+    return buildLoft(file, a, path, &.{ start, end }, &.{ 0, angle }, angle, quality, work);
+}
+
+fn buildLoft(file: *const parser.IfcFile, a: A, original: Path, areas: []const Entity, stations: []const f64, limit: f64, quality: ?Quality, work: *Work) !tax.Faceted {
+    var path = original;
+    var chord = if (path.curved()) if (quality) |q| q.chord_error orelse return error.MalformedGeometry else 0.0005 / units.resolveLength(file).scale_to_metres else @as(f64, 0);
     // A finely sampled section loses this item, not the whole model.
-    const sections = try mapping.loftRings(file, a, areas, quality, max_vertices / profiles.len);
+    const sections = try mapping.loftRings(file, a, areas, quality, max_vertices / areas.len);
+    if (path == .revolution) {
+        const rev = &path.revolution;
+        const p = sections[0][0][0];
+        if (vec.dot(vec.sub(.{ p[0], p[1], 0 }, rev.center), rev.radial) < 0) rev.radial = vec.scale(rev.radial, -1);
+        // The loft's transverse coordinates are radius and negative axial
+        // distance. Reject profiles crossing the rotation axis.
+        // loftRings shares storage for repeated endpoint profiles.
+        const distinct = if (areas[0].id == areas[1].id) sections[0..1] else sections;
+        for (distinct) |rings| for (rings) |ring| for (ring) |*v| {
+            const delta = vec.sub(.{ v[0], v[1], 0 }, rev.center);
+            v.* = .{ vec.dot(delta, rev.radial), -vec.dot(delta, rev.axis) };
+            if (v.*[0] <= 0) return error.UnsupportedEntity;
+        };
+    }
     // The next point of the same ring, for every point of a section.
     var following: std.ArrayListUnmanaged(u32) = .empty;
     for (sections[0]) |ring| {
@@ -307,19 +441,20 @@ pub noinline fn build(file: *const parser.IfcFile, a: A, item: Entity, quality: 
         for (try following.addManyAsSlice(a, ring.len), 1..) |*next, j| next.* = @intCast(base + j % ring.len);
     }
     const n = following.items.len;
-    var loft = Loft{ .a = a, .file = file, .curve = curve, .quality = quality, .chord = chord };
+    var loft = Loft{ .work = work, .a = a, .file = file, .path = path, .quality = quality, .chord = chord };
     var fans: std.ArrayListUnmanaged(u16) = .empty;
-    var pending = try breakpoints(file, a, curve);
+    var pending: []const f64 = if (path == .alignment) try breakpoints(file, a, path.alignment) else &.{};
+    // Alignment lookup scans segment lists on each frame evaluation.
+    loft.frame_cost += pending.len;
     var prev: Section = undefined;
     var previous_frame: Frame = undefined;
     var first_frame: Frame = undefined;
-    for (sections, positions, 0..) |rings, pos, i| {
-        const placement = file.byId(pos.value.asRef() orelse return error.MalformedGeometry) orelse return error.MalformedGeometry;
-        var current = try Section.init(file, a, curve, placement, rings);
+    for (sections, stations, 0..) |rings, station, i| {
+        var current = try Section.init(a, station, rings);
         // Some exporters place the last section beyond the bounded line.
         // End the solid at the directrix endpoint, interpolating the profile.
         if (current.station > limit) {
-            if (i == 0 or i + 1 != profiles.len or prev.station >= limit) return error.MalformedGeometry;
+            if (i == 0 or i + 1 != areas.len or prev.station >= limit) return error.MalformedGeometry;
             const t = (limit - prev.station) / (current.station - prev.station);
             for (prev.points, current.points) |u, *v| v.* = .{ u[0] + t * (v[0] - u[0]), u[1] + t * (v[1] - u[1]) };
             current.station = limit;
@@ -346,7 +481,7 @@ pub noinline fn build(file: *const parser.IfcFile, a: A, item: Entity, quality: 
                     warp = @max(warp, 2 * @abs(turn) / vec.length2(mean));
                 }
             }
-            if (try collides(a, prev.points, current.points, following.items)) return error.UnsupportedEntity;
+            if (try collides(a, prev.points, current.points, following.items, work)) return error.UnsupportedEntity;
             const count = edges.items.len;
             // A centre fan on a bilinear patch limits normal error to
             // 1/16 of the mixed coefficient. Parallel profiles skip this.
@@ -407,14 +542,20 @@ pub noinline fn build(file: *const parser.IfcFile, a: A, item: Entity, quality: 
         if (i % n != n - 1) continue;
         // `collides` settles flat walls. Triangles stand off twisted ones, and
         // a bend twists even the walls of an unchanging section.
-        if (twisted or !curve.isType("IFCPOLYLINE")) {
+        if (twisted or path.curved()) {
             const along = vec.sub(vertices[i + 1], vertices[i + 1 - n]);
+            try work.spend(triangles.items.len - strip);
             if (try wall_check.cross(a, loft.vertices.items, triangles.items[strip..], along)) return error.UnsupportedEntity;
         }
         strip = triangles.items.len;
         twisted = false;
     }
     return .{ .verts = loft.vertices.items, .tris = triangles.items, .verts_are_welded = true };
+}
+
+fn buildTest(file: *const parser.IfcFile, a: A, item: Entity, quality: ?Quality) !tax.Faceted {
+    var work = Work{};
+    return build(file, a, item, quality, &work);
 }
 
 test "horizontal section sweep preserves a derived profile along a sloping polyline" {
@@ -445,16 +586,16 @@ test "horizontal section sweep preserves a derived profile along a sloping polyl
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const solid = try build(&file, a, file.byId(14).?, null);
+    const solid = try buildTest(&file, a, file.byId(14).?, null);
     try std.testing.expectEqual(8, solid.verts.len);
     try std.testing.expectEqual(12, solid.tris.len);
     var volume: f64 = 0;
     for (solid.tris) |t| volume += vec.dot(solid.verts[t[0]], vec.cross(solid.verts[t[1]], solid.verts[t[2]])) / 6;
     try std.testing.expectApproxEqAbs(@as(f64, 10), volume, 1e-10);
     for (solid.verts) |p| try std.testing.expect(p[0] == -2 or p[0] == 0);
-    try std.testing.expectError(error.MalformedGeometry, build(&file, a, file.byId(15).?, null));
-    try std.testing.expectError(error.MalformedGeometry, build(&file, a, file.byId(16).?, null));
-    const clipped = try build(&file, a, file.byId(19).?, null);
+    try std.testing.expectError(error.MalformedGeometry, buildTest(&file, a, file.byId(15).?, null));
+    try std.testing.expectError(error.MalformedGeometry, buildTest(&file, a, file.byId(16).?, null));
+    const clipped = try buildTest(&file, a, file.byId(19).?, null);
     try std.testing.expectEqualSlices(V, solid.verts, clipped.verts);
 }
 
@@ -530,18 +671,18 @@ test "section sweep takes rolled, conic, mirrored, changing and voided profiles"
     }) |case| {
         const id, const expected = case;
         errdefer std.debug.print("solid #{d}", .{id});
-        const solid = try build(&file, a, file.byId(id).?, quality);
+        const solid = try buildTest(&file, a, file.byId(id).?, quality);
         var volume: f64 = 0;
         for (solid.tris) |t| volume += vec.dot(solid.verts[t[0]], vec.cross(solid.verts[t[1]], solid.verts[t[2]])) / 6;
         try std.testing.expectApproxEqRel(expected, volume, 2e-3);
     }
-    for ([_]u64{ 24, 54, 55, 56 }) |id| try std.testing.expectError(error.UnsupportedEntity, build(&file, a, file.byId(id).?, quality));
-    try std.testing.expectError(error.InvalidPolygon, build(&file, a, file.byId(57).?, quality));
+    for ([_]u64{ 24, 54, 55, 56 }) |id| try std.testing.expectError(error.UnsupportedEntity, buildTest(&file, a, file.byId(id).?, quality));
+    try std.testing.expectError(error.InvalidPolygon, buildTest(&file, a, file.byId(57).?, quality));
     // The operator's stretch counts: ten times the size needs the big ellipse's chords.
     const chords = try quality.segments(2, 2 * pi, 3);
-    for ([_]u64{ 33, 34, 35, 36 }) |id| try std.testing.expectEqual(2 * chords, (try build(&file, a, file.byId(id).?, quality)).verts.len);
+    for ([_]u64{ 33, 34, 35, 36 }) |id| try std.testing.expectEqual(2 * chords, (try buildTest(&file, a, file.byId(id).?, quality)).verts.len);
     // A tube sampled finer than 256 points in all is still one item's work.
-    try std.testing.expect((try build(&file, a, file.byId(41).?, .{ .chord_error = 1e-4, .max_angle = 0.1, .max_segments = 4096 })).verts.len > 512);
+    try std.testing.expect((try buildTest(&file, a, file.byId(41).?, .{ .chord_error = 1e-4, .max_angle = 0.1, .max_segments = 4096 })).verts.len > 512);
 }
 
 fn repeated(comptime text: []const u8, comptime count: usize) []const u8 {
@@ -570,7 +711,7 @@ test "a finely sampled section stops the loft before the others are sampled" {
     const quality = Quality{ .chord_error = 1e-6, .max_angle = 0.1, .max_segments = 4096 };
     for ([_]u64{ 8, 9 }) |id| {
         var fixed = std.heap.FixedBufferAllocator.init(memory);
-        try std.testing.expectError(error.UnsupportedEntity, build(&file, fixed.allocator(), file.byId(id).?, quality));
+        try std.testing.expectError(error.UnsupportedEntity, buildTest(&file, fixed.allocator(), file.byId(id).?, quality));
         // Counting 256 sections holds no more than one of them at a time.
         fixed.reset();
         var sections: [256]Entity = undefined;
@@ -619,7 +760,7 @@ test "a section with many fine voids stops at the limit before sampling them all
     for ([_]u64{ 9, 14 }) |id| {
         errdefer std.debug.print("solid #{d}\n", .{id});
         var fixed = std.heap.FixedBufferAllocator.init(memory);
-        try std.testing.expectError(error.UnsupportedEntity, build(&file, fixed.allocator(), file.byId(id).?, quality));
+        try std.testing.expectError(error.UnsupportedEntity, buildTest(&file, fixed.allocator(), file.byId(id).?, quality));
     }
 }
 
@@ -652,7 +793,7 @@ test "a long indexed curve without segments is counted before its points are rea
     defer std.testing.allocator.free(memory);
     var fixed = std.heap.FixedBufferAllocator.init(memory);
     const quality = Quality{ .chord_error = 1e-6, .max_angle = 0.1, .max_segments = 4096 };
-    try std.testing.expectError(error.UnsupportedEntity, build(&file, fixed.allocator(), file.byId(9).?, quality));
+    try std.testing.expectError(error.UnsupportedEntity, buildTest(&file, fixed.allocator(), file.byId(9).?, quality));
 }
 
 test "changing crossfall preserves a thin section's volume and refines its warped faces" {
@@ -679,7 +820,7 @@ test "changing crossfall preserves a thin section's volume and refines its warpe
     defer arena.deinit();
     const quality = Quality{ .chord_error = 0.001, .max_angle = 0.1, .max_segments = 64 };
     const item = file.byId(14).?;
-    const solid = try build(&file, arena.allocator(), item, quality);
+    const solid = try buildTest(&file, arena.allocator(), item, quality);
     try std.testing.expectEqual(2 * solid.verts.len - 4, solid.tris.len);
     var volume: f64 = 0;
     for (solid.tris) |t| {
@@ -696,7 +837,7 @@ test "changing crossfall preserves a thin section's volume and refines its warpe
     try std.testing.expectApproxEqAbs(@as(f64, 3.2), volume, 1e-10);
     var limited = quality;
     limited.max_segments = 3;
-    try std.testing.expectError(error.GeometryTooLarge, build(&file, arena.allocator(), item, limited));
+    try std.testing.expectError(error.GeometryTooLarge, buildTest(&file, arena.allocator(), item, limited));
 }
 
 test "sectioned sweep resolves an inflection inside a single clothoid in either direction" {
@@ -724,7 +865,7 @@ test "sectioned sweep resolves an inflection inside a single clothoid in either 
     for ([_]u64{ 5, 7 }) |id| {
         try std.testing.expectEqualSlices(f64, &.{50}, try breakpoints(&file, a, file.byId(id).?));
     }
-    const solid = try build(&file, a, file.byId(13).?, null);
+    const solid = try buildTest(&file, a, file.byId(13).?, null);
     try std.testing.expect(solid.verts.len > 12);
     var volume: f64 = 0;
     for (solid.tris) |t| volume += vec.dot(solid.verts[t[0]], vec.cross(solid.verts[t[1]], solid.verts[t[2]])) / 6;
@@ -759,7 +900,7 @@ test "horizontal section sweep samples a graded arc around a station discontinui
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const solid = try build(&file, a, file.byId(19).?, null);
+    const solid = try buildTest(&file, a, file.byId(19).?, null);
     try std.testing.expectEqual(2 * solid.verts.len - 4, solid.tris.len);
     var volume: f64 = 0;
     for (solid.tris) |t| volume += vec.dot(solid.verts[t[0]], vec.cross(solid.verts[t[1]], solid.verts[t[2]])) / 6;
@@ -769,5 +910,51 @@ test "horizontal section sweep samples a graded arc around a station discontinui
         try std.testing.expectApproxEqAbs(@as(f64, 0.5), @abs(p[2] - 0.035), 1e-10);
     }
     const limited = Quality{ .chord_error = 0.0005, .max_angle = 0.1, .max_segments = 3 };
-    try std.testing.expectError(error.GeometryTooLarge, build(&file, a, file.byId(19).?, limited));
+    try std.testing.expectError(error.GeometryTooLarge, buildTest(&file, a, file.byId(19).?, limited));
+}
+
+test "horizontal section follows a parabolic grade and constant cant in the station frame" {
+    const text = @import("../testing/step_fixture.zig").document("IFC4X3_ADD2", &.{
+        "#1=IFCCARTESIANPOINT((0.,0.));",
+        "#2=IFCAXIS2PLACEMENT2D(#1,$);",
+        "#3=IFCDIRECTION((1.,0.));",
+        "#4=IFCVECTOR(#3,1.);",
+        "#5=IFCLINE(#1,#4);",
+        "#6=IFCCURVESEGMENT(.CONTINUOUS.,#2,IFCLENGTHMEASURE(0.),IFCLENGTHMEASURE(100.),#5);",
+        "#7=IFCCOMPOSITECURVE((#6),.F.);",
+        "#8=IFCPOLYNOMIALCURVE(#2,(0.,1.),(0.,0.02,-0.0004),$);",
+        "#9=IFCDIRECTION((1.,0.02));",
+        "#10=IFCAXIS2PLACEMENT2D(#1,#9);",
+        "#11=IFCCURVESEGMENT(.CONTINUOUS.,#10,IFCLENGTHMEASURE(0.),IFCLENGTHMEASURE(50.0033331333619),#8);",
+        "#12=IFCGRADIENTCURVE((#11),.F.,#7,$);",
+        "#13=IFCCARTESIANPOINT((0.,0.075,0.));",
+        "#14=IFCDIRECTION((0.,0.6,0.8));",
+        "#15=IFCDIRECTION((1.,0.,0.));",
+        "#16=IFCAXIS2PLACEMENT3D(#13,#14,#15);",
+        "#17=IFCCURVESEGMENT(.CONTINUOUS.,#16,IFCLENGTHMEASURE(0.),IFCLENGTHMEASURE(50.),#5);",
+        "#18=IFCSEGMENTEDREFERENCECURVE((#17),.F.,#12,$);",
+        "#19=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(0.),$,$,$,#18);",
+        "#20=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(50.),$,$,$,#18);",
+        "#21=IFCAXIS2PLACEMENTLINEAR(#19,$,$);",
+        "#22=IFCAXIS2PLACEMENTLINEAR(#20,$,$);",
+        "#23=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,1.,0.2);",
+        "#24=IFCSECTIONEDSOLIDHORIZONTAL(#18,(#23,#23),(#21,#22));",
+        "#25=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(25.),$,$,$,#18);",
+    });
+    var file = try parser.parseBytes(std.testing.allocator, text, "cant.ifc");
+    defer file.deinit();
+    const crest = axis.pointFrame(&file, file.byId(25).?).?;
+    try std.testing.expectApproxEqAbs(@as(f64, 0.325), crest.m[11], 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.6), crest.m[6], 1e-12);
+    try std.testing.expect(axis.curveFrame(&file, file.byId(12).?, 50.1) == null);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var token = @import("work.zig").Cancellation.init(1);
+    var work = Work{ .cancellation = &token };
+    try std.testing.expectError(error.GeometryTooLarge, build(&file, arena.allocator(), file.byId(24).?, null, &work));
+    const solid = try buildTest(&file, arena.allocator(), file.byId(24).?, null);
+    try std.testing.expectEqual(2 * solid.verts.len - 4, solid.tris.len);
+    var top: f64 = 0;
+    for (solid.verts) |p| top = @max(top, p[2]);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.325 + 0.5 * 0.6 + 0.1 * 0.8), top, 1e-10);
 }

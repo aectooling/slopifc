@@ -79,6 +79,70 @@ with slopifc.open_for_edit("source.ifc") as model:
 `EditableFile` runs the native edit ABI v3 that the wheel ships with its header
 (`slopifc/include/slopifc_native.h`). See [editing](../../docs/python.md#editing).
 
+### Named creation
+
+Pass EXPRESS attribute names as keywords to `create_typed` or
+`create_typed_at`. The current schema supplies the attribute order,
+omitted optional values and derived slots. Positional tuples are also
+supported. Use one form per call.
+
+```python
+with slopifc.create("IFC4") as model:
+    with model.transaction() as tx:
+        steel = tx.create_typed("IfcMaterial", Name="Steel")
+        unit = tx.create_typed("IfcSIUnit", UnitType=slopifc.Enumeration("LENGTHUNIT"),
+                               Name=slopifc.Enumeration("METRE"))
+```
+
+For bulk builders, `IfcProfileKind`, `IfcSweepKind` and `IfcProductKind`
+provide integer constants such as `slopifc.IfcProductKind.SLAB` for byte columns.
+
+### BIM commands
+
+Run one native BIM v1 command per undoable revision. The result contains the
+command's snake_case output fields and a `mutation` with revision and change
+details. A query returns its decoded output without changing the model.
+
+```python
+with slopifc.create("IFC4") as model:
+    seed = model.bootstrap("House", spatial=dict(site="Site", building="House", storey="Ground"))
+    wall = model.execute_bim_command("create_straight_wall", {
+        "storey_id": seed.created_ids.bootstrap.storey,
+        "start": [0, 0], "end": [5, 0], "base_z": 0,
+        "thickness": 0.2, "height": 3, "name": "South wall",
+    })
+    window = model.execute_bim_command("place_hosted_window", {
+        "wall_id": wall.output["wall_id"], "offset_along_wall": 1,
+        "sill_height": 0.9, "width": 1.2, "height": 1.2,
+        "frame_width": 0.05, "frame_depth": 0.08, "name": "Window",
+    }, expected_revision=wall.mutation.revision)
+    info = model.execute_bim_query("recognize_wall", wall.output["wall_id"])
+    assert info["opening_ids"] == [window.output["opening_id"]]
+```
+
+The same interface accepts `create_slab`, `create_roof`, `create_space`,
+`create_grid`, `place_hosted_door`, `join_walls` and the other native commands.
+Use metres for lengths. Omit `random_bytes` for OS entropy.
+
+The bulk builders can participate in the same `with model.transaction() as tx`
+as typed creation. For example, pass `tx.add_swept_solids(columns).row_ids` to
+`tx.add_products` and publish once on context exit. Staged calls return provisional
+`CreatedIds` directly. Set `expected_revision` on the transaction.
+
+For batch product creation, supply `type_names` (such as `["IfcMember", "IfcDoor"]`)
+to select schema classes by name. With both columns, a `None` entry in
+`type_names` uses the corresponding `kinds` value. Other names override it.
+Optional columns are
+`tags`, `object_types`, `predefined_types`, `long_names`, `overall_heights`,
+`overall_widths` and `extra_representations`. Each has one value per row.
+Use `None` for an omitted value, for example `overall_heights=[None, 2.1]`.
+Each extra representation entry is a list of shape representation IDs.
+Use a parent element ID in `containers` to aggregate parts. For
+`IfcOpeningElement`, supply the host element there instead. Each opening
+creates its own `IfcRelVoidsElement` relationship. To reuse an
+existing representation map in `add_mapped_items`, pass `representation_map`
+in place of `items`.
+
 ## Geometry
 
 Install `slopifc[numpy]` to enable geometry preparation:
@@ -120,6 +184,8 @@ strict mode and `iter_geometry()`.
 ```python
 if geometry.products.left_out:
     print(f"{geometry.products.left_out} of {geometry.products.with_body} products are missing")
+if geometry.products.opening_fallbacks:
+    print(f"{geometry.products.opening_fallbacks} products may have uncut openings")
 ```
 
 `Geometry.products` counts the selected products with a body to build, those

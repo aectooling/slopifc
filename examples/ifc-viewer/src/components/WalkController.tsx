@@ -20,7 +20,7 @@ import {
   type WalkGait,
 } from '../lib/walk-navigation'
 import { createWalkScene } from '../lib/walk-scene'
-import { useViewerStore, viewerStore } from '../stores/viewer-store'
+import { canWalk, useViewerStore, viewerStore } from '../stores/viewer-store'
 import { changeSpeed, currentSpeed, walkActions, walkStore, walkTip } from '../stores/walk-store'
 import type { ViewerModel } from '../types'
 
@@ -190,7 +190,7 @@ export default function WalkController({ models, clippingPlanes, exploded, scene
       glideTo(at ? eye(at) : new Vector3(x, elevation + WALK_EYE_HEIGHT, z))
     }
     const enter = (from: 'pointer' | 'view') => {
-      if (live.current.scene.empty) return
+      if (!canWalk(viewerStore.getState()) || live.current.scene.empty) return
       const at = (from === 'pointer' ? destination(s.cursor, 'walk')?.floor : null) ?? landingInView()
       if (!at) return
       s.landing = { at }
@@ -220,6 +220,7 @@ export default function WalkController({ models, clippingPlanes, exploded, scene
   useEffect(() => subscribeMiniMapJump(request => {
     const s = state.current
     const { scene, walking } = live.current
+    if (!canWalk(viewerStore.getState())) return
     const at = scene.standNear(request.x, request.floorElevation + 1, request.z, 2, 2)
     if (!at) return
     const headings = scene.headings(at, s.yaw, 8)

@@ -50,15 +50,20 @@ comptime {
 
 /// Collect every live root of one side. Invalid keys keep their first 22
 /// bytes (space padded) for ordering; `valid` tells them apart.
-pub fn scanRoots(a: std.mem.Allocator, borrow: *const pin.Borrow, table: *const ev.TypeTable, work: *ev.Work, cap: u64) ![]Root {
+pub fn scanRoots(a: std.mem.Allocator, borrow: *const pin.Borrow, table: *const ev.TypeTable, work: *ev.Work, cap: u64, attachments: ?*std.ArrayList(u32)) ![]Root {
     var roots: std.ArrayList(Root) = .empty;
     errdefer roots.deinit(a);
-    const root_type = table.ids.root orelse return roots.toOwnedSlice(a);
-    var rows = borrow.rowsOfType(root_type, true);
+    // Discover inverse-only attachments during the existing live slot scan.
+    var rows = borrow.rows();
     const control = work.control orelse Control{};
     var visited: usize = 0;
     while (try control.nextRow(&rows)) |row| : (visited += 1) {
-        try control.check(.traversal, visited);
+        try control.rows(.traversal, visited);
+        const flags = table.flagsOf(row.type_id);
+        if (attachments) |list| if (flags.inverse_properties or flags.inverse_presentation) {
+            try list.append(a, row.slot);
+        };
+        if (!flags.root) continue;
         if (cap != 0 and roots.items.len >= cap) return error.CapacityExceeded;
         try roots.append(a, describe(borrow, row));
     }

@@ -42,7 +42,13 @@ Things that work today, and things that don't, listed by feature area.
   on supported alignments. Repeated placements reuse the resolved transform
   during preparation. A new preparation starts with an empty cache.
 - **Horizontal sectioned solids**. `IfcSectionedSolidHorizontal` supports
-  straight lines and selected composite and gradient curves. All
+  straight lines and selected composite and gradient curves. Parabolic grades
+  support linear X and quadratic Y from parameter zero, with an identity
+  polynomial placement and zero constant coefficients. The segment placement
+  supplies the origin and must point along the forward initial tangent.
+  Linear placements and
+  horizontal sections also support constant cant on straight cant segments
+  of a segmented reference curve over a gradient curve. All
   sections must have the same number of voids and matching corners and arcs.
   Voids continue by position, not by their order in the file; sections with
   two equally good pairings are refused, as are loops that would meet between
@@ -66,6 +72,16 @@ Things that work today, and things that don't, listed by feature area.
   Some writers mean the whole polyline by them. Their files hold no sign of
   that, so they too are drawn as they read. A corner that also rolls the
   section is unsupported.
+  `IfcSweptDiskSolidPolygonal` follows the same path with its fillet radius
+  omitted or zero. Positive fillet radii remain unsupported.
+  The derived-reference sweep accepts a planar path with its plane normal
+  as reference. Horizontal sections also follow single trimmed circles or
+  single-segment composites of circular arcs and straight lines.
+  Sectioned spines support a straight rail with matching, untwisted frames.
+  Tapered revolutions interpolate compatible profiles on the same side of
+  the axis for partial turns. These use the sectioned-solid loft checks.
+  Support for a surface in a solid does not imply that the same surface can
+  be drawn as a standalone representation item.
 - **Terrain**. `IfcTriangulatedIrregularNetwork` takes the
   `IfcTriangulatedFaceSet` path but is never a closed solid. Faces with a
   negative flag close a void or a hole and are not drawn. The flags must be
@@ -75,6 +91,14 @@ Things that work today, and things that don't, listed by feature area.
   ellipses or B-splines. B-splines have a degree of 1 to 15 and a bounded
   control net. Faces may be planar, cylindrical, on a B-spline surface or a
   linear extrusion of one, or drawn from a subset of surfaces of revolution.
+  A revolved face can use an open profile with a trimmed line, a two-point
+  polyline or a trimmed circle. The optional surface placement moves both
+  the profile and the axis. The mapper still accepts 3D trimmed curves from
+  exporters that write the profile in space.
+  `IfcAdvancedBrepWithVoids` and `IfcFacetedBrepWithVoids` include the
+  inward-facing shells of the voids. Shell-based surface models accept
+  polygon loops and linear edge loops. Curved edge loops in these models
+  remain unsupported.
   Cylinder and spline faces with any trims and holes are triangulated in their
   parameter plane and refined to the curve quality, along sides and inside
   triangles. Both are compared with the surface at and between all knot lines
@@ -114,17 +138,27 @@ Things that work today, and things that don't, listed by feature area.
   fails a final precision check or its own work limit is excluded; strict
   preparation rejects it.
   Composite boundaries of polygonal half-spaces accept trimmed lines and conic
-  arcs.
+  arcs. An `IfcBoxedHalfSpace` clips by its plane within the host bounds.
+  A linked `IfcProjectionElement` contributes to the host's solid. Geometry
+  preparation unions the host and its projections before cutting the host's
+  openings. The result uses the host's identity and first body item's style.
   Every sweep reads its profile through `mapping.zig`; derived profiles
   transform the loops of their parent, and voids stay open in extrusions,
   revolutions, tapers and sectioned solids. The mapper reports a profile that
   is not an area, anywhere in a chain of derived profiles, and a boundary of a
   voided profile that does not close, whichever route draws it. The sections
   of one loft share their chord counts, so curved sections can change size.
-  `profile_sections.zig` outlines I-, L- and T-sections and rounded
-  rectangles, and the curve quality controls the sampling of their arcs.
-  I-section flange slopes and radii that do not fit yield a sharp-cornered
-  section with an `unsupported_profile` diagnostic.
+  `profile_sections.zig` outlines I, L, T, U, C and Z sections and rounded
+  rectangles. Curve quality controls the sampling of their arcs.
+  `IfcMirroredProfileDef` reflects the positioned parent across the local
+  y axis, including its voids.
+  Symmetric and asymmetric I sections use the T-section convention for
+  sloped flanges, measuring thickness a quarter-width from the edge.
+  Radii that do not fit yield a sharp-cornered section with an
+  `unsupported_profile` diagnostic. Trapezia, sharp IFC2X3 A and F crane
+  rails and open centre lines with mitred joins are supported. Composite
+  extrusions accept a pair of parallel rectangles with a gap or shared
+  edge. Overlapping rectangles are unsupported.
   Unsupported or invalid Boolean operations report failure rather than restoring
   an uncut operand. Best-effort diagnostics retain other supported items and
   identify incomplete products.

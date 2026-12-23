@@ -173,7 +173,19 @@ fn halfSpace(a: A, budget: *Budget, file: *File, item: Entity, box: planar.Box, 
     var frame = surface_frame;
     var points: ?[]const [2]f64 = null;
     var open = false;
-    if (item.isType("IFCPOLYGONALBOUNDEDHALFSPACE")) {
+    if (item.isType("IFCBOXEDHALFSPACE")) {
+        // The unbounded prism is equivalent only when the enclosure contains
+        // the entire operand. A partial enclosure adds clipping planes.
+        const enclosure = try refAt(file, item, 2);
+        if (!enclosure.isType("IFCBOUNDINGBOX") or enclosure.args.len != 4) return error.InvalidBoolean;
+        const corner = mapping.strictCurvePoint(file, enclosure.args[0].value) catch return error.InvalidBoolean;
+        for (corner, 0..) |lo, i| {
+            const size = enclosure.args[i + 1].value.asReal() orelse return error.InvalidBoolean;
+            const hi = lo + size;
+            if (!std.math.isFinite(hi) or hi <= lo) return error.InvalidBoolean;
+            if (lo > box.lo[i] or hi < box.hi[i]) return error.UnsupportedBooleanOperand;
+        }
+    } else if (item.isType("IFCPOLYGONALBOUNDEDHALFSPACE")) {
         const boundary = mapping.mapHalfSpaceBoundary(file, a, item, issues, quality) catch |err| return if (err == error.MalformedGeometry) error.InvalidBoolean else err;
         open = boundary.open;
         if (!open) {
@@ -217,7 +229,7 @@ fn halfSpace(a: A, budget: *Budget, file: *File, item: Entity, box: planar.Box, 
 }
 
 fn isHalfSpace(item: Entity) bool {
-    return item.isType("IFCHALFSPACESOLID") or item.isType("IFCPOLYGONALBOUNDEDHALFSPACE");
+    return item.isType("IFCHALFSPACESOLID") or item.isType("IFCBOXEDHALFSPACE") or item.isType("IFCPOLYGONALBOUNDEDHALFSPACE");
 }
 
 /// The union of `add` without the union of `cut`. Chains of operations gather
@@ -400,13 +412,13 @@ const Tree = struct {
             var precision = false;
             return geom.tapered.build(file, a, item, position, false, tree.quality, null, &precision);
         }
-        if (item.isType("IFCADVANCEDBREP")) {
+        if (mapping.isAdvancedBrep(item)) {
             var work: geom.Work = .{ .cancellation = planar.cancellation };
             return (try mapping.advanced_brep.collect(file, a, item, .identity(), tree.quality, &work)) orelse error.UnsupportedBooleanOperand;
         }
         if (tree.shells and !geom.is_closed(file, item) and geom.ordinary_faceted(item)) return (try mapping.collectFacetedReported(file, a, item, .identity(), issues)) orelse error.UnsupportedBooleanOperand;
         if (!geom.is_closed(file, item) or geom.invalid_placement(file, item)) return error.UnsupportedBooleanOperand;
-        if (item.isType("IFCFACETEDBREP") and !(try refAt(file, item, 0)).isType("IFCCLOSEDSHELL")) return error.UnsupportedBooleanOperand;
+        if (mapping.isFacetedBrep(item) and !(try refAt(file, item, 0)).isType("IFCCLOSEDSHELL")) return error.UnsupportedBooleanOperand;
         if (item.isType("IFCEXTRUDEDAREASOLID")) {
             if (geom.has_voids(file, item)) {
                 if (try tree.hollow(item)) |shape| return shape;
@@ -487,7 +499,15 @@ fn store(mesh_alloc: A, a: A, budget: *Budget, exact: PolySolid, issues: ?*Issue
 /// the frame of the mesh. The result is measured when one of its operands would
 /// be.
 pub noinline fn evaluateBooleanTree(mesh_alloc: A, openings: *const geom.openings.OpeningsIndex, file: *File, item: Entity, transform: Mat4, host: ?Entity, placement: Mat4, issues: ?*Issues, quality: Quality, measured: ?*?Bound) geom.GeomError!geom.MeshType {
+    return evaluateBodies(mesh_alloc, openings, file, &.{.{ .item = item, .transform = transform }}, host, placement, issues, quality, measured);
+}
+
+/// Combine every additive operand in a single frame before cutting openings.
+/// All operands share the same work, memory and depth limits.
+pub noinline fn evaluateBodies(mesh_alloc: A, openings: *const geom.openings.OpeningsIndex, file: *File, bodies: []const mapping.BodyItem, host: ?Entity, placement: Mat4, issues: ?*Issues, quality: Quality, measured: ?*?Bound) geom.GeomError!geom.MeshType {
     @branchHint(.cold);
+    const item = bodies[0].item;
+    const transform = bodies[0].transform;
     var limit = geom.limit.LimitedAllocator.init(mesh_alloc, memory_limit);
     var arena = std.heap.ArenaAllocator.init(limit.allocator());
     defer arena.deinit();
@@ -515,6 +535,24 @@ pub noinline fn evaluateBooleanTree(mesh_alloc: A, openings: *const geom.opening
     var bound: ?Bound = null;
     var mesh = solve: {
         var solid = tree.whole(item) catch |err| break :solve err;
+        if (bodies.len > 1) {
+            const operands = a.alloc(PolySolid, bodies.len) catch |err| break :solve err;
+            operands[0] = solid;
+            for (bodies[1..], operands[1..]) |body, *operand| {
+                tree.transform = body.transform;
+                tree.sizes = sizesOf(body.transform);
+                tree.reflected = (geom.affine(body.transform) orelse {
+                    tree.culprit = body.item.id;
+                    break :solve error.InvalidBoolean;
+                }).reflected;
+                tree.quality = geom.transform_quality(quality, placement, body.transform, issues) catch |err| {
+                    try geom.errors_mod.propagateResource(err);
+                    return error.IncompleteGeometry;
+                };
+                operand.* = tree.whole(body.item) catch |err| break :solve err;
+            }
+            solid = evaluate(a, &budget, operands, &.{}, .subtract) catch |err| break :solve err;
+        }
         faceted = tree.faceted;
         if (host) |h| if (solid.tris.len > 0) {
             var cutting: Cutting = .init(a, &budget, openings, file, h, placement, issues, quality);
@@ -775,6 +813,74 @@ const Cutting = struct {
 
 const testing = std.testing;
 const Model = @import("boolean_model.zig").Model;
+
+test "boxed half spaces require a valid enclosure covering the operand" {
+    var model = try Model.init(testing.allocator);
+    defer model.text.deinit();
+    const cube = try model.box(.{ 0, 0, 0 }, .{ 1, 1, 1 });
+    const level = try model.plane(.{ 0, 0, 0.6 }, .{ 0, 0, 1 });
+    const enclosure = try model.add("IFCBOUNDINGBOX(#{d},3.,3.,3.)", .{try model.point(.{ -1, -1, -1 })});
+    const half = try model.add("IFCBOXEDHALFSPACE(#{d},.F.,#{d})", .{ level, enclosure });
+    _ = try model.expect(try model.wall(try model.boolean(.subtract, cube, half), &.{}), 0.6);
+    const corner = try model.point(.{ 0, 0, 0 });
+    for ([_]u64{
+        try model.add("IFCBOUNDINGBOX(#{d},0.5,1.,1.)", .{corner}),
+        try model.add("IFCBOUNDINGBOX(#{d},1.,1.,0.)", .{corner}),
+        corner,
+    }) |invalid| {
+        const bounded = try model.add("IFCBOXEDHALFSPACE(#{d},.F.,#{d})", .{ level, invalid });
+        const wall = try model.wall(try model.boolean(.subtract, cube, bounded), &.{});
+        try testing.expectError(error.IncompleteGeometry, model.prepare(wall, .strict));
+    }
+}
+
+test "inward faceted shells remove volume" {
+    var model = try Model.init(testing.allocator);
+    defer model.text.deinit();
+    const outer = try model.brep(.{ 0, 0, 0 }, .{ 1, 1, 1 });
+    var inward = Model.box_faces;
+    for (&inward) |*face| std.mem.reverse(u8, face);
+    const inner = try model.brepOf(.{ 0.25, 0.25, 0.25 }, .{ 0.75, 0.75, 0.75 }, &inward);
+    // Model.brepOf writes the closed shell directly before its B-rep.
+    const hollow = try model.add("IFCFACETEDBREPWITHVOIDS(#{d},(#{d}))", .{ outer - 1, inner - 1 });
+    _ = try model.expect(try model.wall(hollow, &.{}), 0.875);
+}
+
+test "separate slots can open on all four edges alongside closed holes" {
+    var model = try Model.init(testing.allocator);
+    defer model.text.deinit();
+    var item = try model.box(.{ 0, 0, 0 }, .{ 10, 10, 1 });
+    // Deliberately visit one side out of order.
+    for ([_][2]V{
+        .{ .{ 6, -1, -1 }, .{ 7, 1, 2 } },
+        .{ .{ 2, -1, -1 }, .{ 3, 1, 2 } },
+        .{ .{ -1, 5, -1 }, .{ 1, 6, 2 } },
+        .{ .{ 4, 9, -1 }, .{ 5, 11, 2 } },
+        .{ .{ 9, 2, -1 }, .{ 11, 3, 2 } },
+        .{ .{ 4, 4, -1 }, .{ 5, 5, 2 } },
+    }) |cut| item = try model.boolean(.subtract, item, try model.box(cut[0], cut[1]));
+    const result = try model.expect(try model.wall(item, &.{}), 94);
+    try testing.expectEqual(12 + 16 * 5 + 20, result.triangles);
+}
+
+test "perforated walls retain all through openings within the item budget" {
+    for ([_][2]usize{ .{ 50, 40 }, .{ 100, 40 }, .{ 4000, 1 }, .{ 1, 4000 } }) |grid| {
+        const columns, const rows = grid;
+        var model = try Model.init(testing.allocator);
+        defer model.text.deinit();
+        const width = 1.5 * @as(f64, @floatFromInt(columns));
+        const height = 1.5 * @as(f64, @floatFromInt(rows));
+        const wall = try model.wall(try model.box(.{ 0, 0, 0 }, .{ width, 0.25, height }), &.{});
+        for (0..rows) |row| for (0..columns) |col| {
+            const x = 1.5 * @as(f64, @floatFromInt(col)) + 0.25;
+            const z = 1.5 * @as(f64, @floatFromInt(row)) + 0.25;
+            try model.open(wall, try model.box(.{ x, -0.125, z }, .{ x + 1, 0.375, z + 1 }));
+        };
+        const count = columns * rows;
+        const result = try model.expect(wall, 0.3125 * @as(f64, @floatFromInt(count)));
+        try testing.expectEqual(12 + 20 * count, result.triangles);
+    }
+}
 
 test "a placed operand still tells which numbers were rounded" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);

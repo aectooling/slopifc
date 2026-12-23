@@ -347,6 +347,45 @@ test "a shell of curved edges stops without work or after a cancellation" {
     }
 }
 
+test "a plane profile revolves about local Y with and without a surface position" {
+    for ([_]bool{ false, true }) |placed| for ([_]bool{ false, true }) |polyline| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var w = Writer{ .a = arena.allocator() };
+        const start = try w.put("IFCCARTESIANPOINT((0.4,0.))", .{});
+        const curve = if (polyline)
+            try w.put("IFCPOLYLINE((#{d},#{d}))", .{ start, try w.put("IFCCARTESIANPOINT((0.2,0.6))", .{}) })
+        else blk: {
+            const dir = try w.put("IFCDIRECTION((-0.2,0.6))", .{});
+            const line = try w.put("IFCLINE(#{d},#{d})", .{ start, try w.put("IFCVECTOR(#{d},1.)", .{dir}) });
+            break :blk try w.put("IFCTRIMMEDCURVE(#{d},(IFCPARAMETERVALUE(0.)),(IFCPARAMETERVALUE({e})),.T.,.PARAMETER.)", .{ line, @sqrt(@as(f64, 0.4)) });
+        };
+        const profile = try w.put("IFCARBITRARYOPENPROFILEDEF(.CURVE.,$,#{d})", .{curve});
+        const axis = try w.put("IFCAXIS1PLACEMENT(#{d},#{d})", .{ try w.point(@splat(0)), try w.put("IFCDIRECTION((0.,1.,0.))", .{}) });
+        const origin: V = if (placed) .{ 1, 2, 3 } else @splat(0);
+        const normal: V = if (placed) up else .{ 0, 1, 0 };
+        const surface = if (placed)
+            try w.put("IFCSURFACEOFREVOLUTION(#{d},#{d},#{d})", .{ profile, try w.frame(origin, .{ 0, -1, 0 }, ahead), axis })
+        else
+            try w.put("IFCSURFACEOFREVOLUTION(#{d},$,#{d})", .{ profile, axis });
+        const end = vec.add(origin, vec.scale(normal, 0.6));
+        const p = vec.add(origin, vec.scale(ahead, 0.4));
+        const q = vec.add(end, vec.scale(ahead, 0.2));
+        const a = try w.vertex(p);
+        const b = try w.vertex(q);
+        const low = try w.edge(a, a, try w.put("IFCCIRCLE(#{d},0.4)", .{try w.frame(origin, normal, ahead)}), true);
+        const high = try w.edge(b, b, try w.put("IFCCIRCLE(#{d},0.2)", .{try w.frame(end, normal, ahead)}), true);
+        const seam = try w.straight(a, b, p, q);
+        const item = try w.brep(&.{
+            try w.face(surface, true, &.{&.{ low, seam, -high, -seam }}),
+            try w.face(try w.plane(normal, ahead, origin), false, &.{&.{-low}}),
+            try w.face(try w.plane(normal, ahead, end), true, &.{&.{high}}),
+        });
+        const extent: V = if (placed) .{ 0.4, 0.4, 0 } else .{ 0.4, 0, 0.4 };
+        try expectSolid(&w, item, pi * 0.056, vec.sub(origin, extent), vec.add(end, extent), 1e-3);
+    };
+}
+
 const reach = 0.5;
 
 /// A barrel around the z axis. The arc of its staves has a radius of 1.5 about

@@ -37,6 +37,14 @@ pub const UniqueRule = extern struct {
     supported: bool,
 };
 
+pub const InverseRule = struct {
+    owner: u16,
+    slot: u16,
+    lower: u16,
+    upper: ?u16,
+    name: []const u8,
+};
+
 pub const Coverage = struct {
     named_types: u32,
     type_nodes: u32,
@@ -72,6 +80,10 @@ pub const Table = struct {
     select_alternatives: []const Alternative,
     select_names: []const u8,
     select_members: []const u16,
+    inverse_rules: []const InverseRule = &.{},
+    /// Per concrete entity, the FOR slots to inspect and nonzero minima to seed.
+    inverse_sources: []const u64 = &.{},
+    inverse_required: []const u64 = &.{},
     unique_rules: []const UniqueRule = &.{},
     unique_names: []const u8 = "",
     unique_masks: []const u32 = &.{},

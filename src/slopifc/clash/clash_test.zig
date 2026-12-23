@@ -23,6 +23,50 @@ test "shared face, overlapping boxes, and hard tolerance" {
     try std.testing.expectEqual(1, rows.len);
     try std.testing.expectApproxEqAbs(@as(f64, 0.1), rows[0].penetration_depth_m, 1e-6);
 }
+test "concave plate measures overlap at its notch, including rotated pairs" {
+    // The short leg ends at y=6.5. The long leg (x >= 4) inflates the
+    // bounds to y=8, but cannot contribute any overlap with this wall.
+    const plate = t.Mesh{
+        .stride = 3,
+        .bounds = .{ .lo = @splat(0), .hi = .{ 6, 8, 1 } },
+        .vertices = &.{
+            0, 0, 0, 6, 0, 0, 6, 8, 0, 4, 8, 0, 4, 6.5, 0, 0, 6.5, 0,
+            0, 0, 1, 6, 0, 1, 6, 8, 1, 4, 8, 1, 4, 6.5, 1, 0, 6.5, 1,
+        },
+        .indices = &.{
+            0, 4, 1,  0, 5,  4,  1, 3, 2,  1, 4,  3,
+            6, 7, 10, 6, 10, 11, 7, 8, 9,  7, 9,  10,
+            0, 1, 7,  0, 7,  6,  1, 2, 8,  1, 8,  7,
+            2, 3, 9,  2, 9,  8,  3, 4, 10, 3, 10, 9,
+            4, 5, 11, 4, 11, 10, 5, 0, 6,  5, 6,  11,
+        },
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_]f64{ 0, std.math.pi / 4.0 }) |angle| {
+        const x: t.V = .{ @cos(angle), @sin(angle), 0 };
+        const y: t.V = .{ -@sin(angle), @cos(angle), 0 };
+        var slab = product(1, 0);
+        slab.matrix.cols = .{ x, y, .{ 0, 0, 0.15 } };
+        var wall = product(2, 0);
+        wall.geometry = 1;
+        wall.matrix.cols = .{ t.scale(x, 3), t.scale(y, 0.215), .{ 0, 0, 1 } };
+        for ([_]f64{ -0.001, 0, 1e-6, 0.001, 0.003, 0.06 }) |depth| {
+            wall.matrix.offset = t.scale(x, 0.5) + t.scale(y, 6.5 - depth) - @as(t.V, .{ 0, 0, 0.5 });
+            for ([_]f64{ 0, 0.002, 0.05 }) |threshold| {
+                var control = t.Control{ .req = .{ .hard_tolerance_m = threshold } };
+                const result = try engine.run(arena.allocator(), std.testing.allocator, .{
+                    .products = &.{ slab, wall },
+                    .meshes = &.{ plate, mesh },
+                    .excluded = .{},
+                }, &control);
+                try std.testing.expectEqual(@as(usize, @intFromBool(depth > 0 and depth >= threshold)), result.rows.len);
+                if (result.rows.len != 0) try std.testing.expectApproxEqAbs(depth, result.rows[0].penetration_depth_m, 1e-9);
+            }
+        }
+    }
+}
+
 test "tilted intersecting box, containment and exact clearance witnesses" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -128,4 +172,26 @@ test "set A and set B select pairs with fixed bits" {
     // A product with no set bits takes no part.
     try std.testing.expectEqualSlices([2]u64, &.{.{ 1, 2 }}, try pairs(a, .{ 1, 2, 0 }));
     try std.testing.expectEqualSlices([2]u64, &.{.{ 1, 3 }}, try pairs(a, .{ 2, 0, 1 }));
+}
+
+test "six independently coloured faces retain containment of an inner cube" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var parts: [7]t.Mesh = @splat(mesh);
+    for (parts[0..6], 0..) |*part, i| {
+        part.indices = indices[i * 6 ..][0..6];
+        part.bounds = t.Box.triangle(part.triangle(0)).join(t.Box.triangle(part.triangle(1)));
+    }
+    var control = t.Control{ .req = .{} };
+    const next = @import("../materials/color.zig").face_continuation;
+    try engine.joinFacePartitions(a, &parts, &.{ 0, 1, 2, 3, 4, 5, 6 }, &.{ 0, next, next, next, next, next, 0 }, &.{ 0, 0, 0, 0, 0, 0, 1 }, &@as([16 * 7]f32, @splat(0)), &control);
+    for (parts[1..6]) |part| try std.testing.expectEqual(0, part.indices.len);
+    var b = product(2, 0);
+    b.geometry = 6;
+    b.matrix.cols = .{ .{ 0.2, 0, 0 }, .{ 0, 0.2, 0 }, .{ 0, 0, 0.2 } };
+    b.matrix.offset = @splat(0.25);
+    const result = try engine.run(a, std.testing.allocator, .{ .meshes = &parts, .products = &.{ product(1, 0), b }, .excluded = .{} }, &control);
+    try std.testing.expectEqual(1, result.rows.len);
+    try std.testing.expect(result.rows[0].containment);
 }

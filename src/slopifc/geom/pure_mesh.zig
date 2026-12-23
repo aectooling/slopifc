@@ -50,11 +50,13 @@ const MeshBuilder = struct {
         const pb = self.vertex(b);
         const pc = self.vertex(c);
         const n = vec.cross(vec.sub(pb, pa), vec.sub(pc, pa));
-        if (vec.dot(n, n) <= epsilon * epsilon) return;
+        // Vertices are f32 promoted to f64. Only an actual collapse in
+        // storage makes a triangle degenerate, regardless of the file unit.
+        if (vec.dot(n, n) == 0) return;
         try self.tris.appendSlice(self.allocator, &.{ a, b, c });
     }
 
-    // Hole-aware sweeps must remain closed and outward-wound after the f32
+    // Sweeps must remain closed and outward-wound after the f32
     // conversion. A discarded or flipped triangle cannot be published as a
     // successful mesh: the caller must report an incomplete profile instead.
     fn addTriangleChecked(self: *MeshBuilder, a: u32, b: u32, c: u32, expected_normal: Vec3) !void {
@@ -65,7 +67,7 @@ const MeshBuilder = struct {
         const normal = vec.cross(vec.sub(pb, pa), vec.sub(pc, pa));
         const normal_squared = vec.dot(normal, normal);
         const alignment = vec.dot(normal, expected_normal);
-        if (!std.math.isFinite(normal_squared) or normal_squared <= epsilon * epsilon or
+        if (!std.math.isFinite(normal_squared) or normal_squared == 0 or
             !std.math.isFinite(alignment) or alignment <= 0) return error.InvalidPolygon;
         try self.tris.appendSlice(self.allocator, &.{ a, b, c });
     }
@@ -125,14 +127,7 @@ const MeshBuilder = struct {
             const pb = self.vertex(ib);
             const pc = self.vertex(ic);
             const cross = vec.cross(vec.sub(pb, pa), vec.sub(pc, pa));
-            const unit = vec.normalize(cross) orelse tiny: {
-                const scale = maxF64(@abs(cross[0]), maxF64(@abs(cross[1]), @abs(cross[2])));
-                if (!std.math.isFinite(scale) or scale == 0) continue;
-                const scaled = vec.scale(cross, 1 / scale);
-                const length = vec.length(scaled);
-                if (!std.math.isFinite(length) or length == 0) continue;
-                break :tiny vec.scale(scaled, 1 / length);
-            };
+            const unit = vec.areaUnitNormal(cross) orelse continue;
             for ([_]u32{ ia, ib, ic }) |index| {
                 const i: usize = @as(usize, index) * 3;
                 normals[i] += @floatCast(unit[0]);
@@ -255,7 +250,7 @@ fn tessellateExtrudePolicy(
     defer scratch.free(loop);
     if (loop.len < 3) return error.InvalidExtrude;
 
-    const loop_normal = vec.normalize(vec.newellNormal(loop)) orelse return error.InvalidExtrude;
+    const loop_normal = vec.newellUnitNormal(loop) orelse return error.InvalidExtrude;
     if (!isPlanar(loop, loop_normal, 1e-6)) return error.InvalidExtrude;
     const facing = vec.dot(loop_normal, sweep);
     if (@abs(facing) <= epsilon) return error.InvalidExtrude;
@@ -275,35 +270,24 @@ fn tessellateExtrudePolicy(
         top_indices[i] = try builder.addVertex(vec.add(p, sweep));
     }
 
-    const loop_points_toward_top = facing > 0;
-    if (rendered_caps) {
-        try appendCheckedHoledCaps(&builder, base_indices, top_indices, cap_tris, loop_normal, loop_points_toward_top);
-    } else {
-        for (cap_tris) |tri| {
-            if (loop_points_toward_top) {
-                try builder.addTriangle(base_indices[tri[2]], base_indices[tri[1]], base_indices[tri[0]]);
-                try builder.addTriangle(top_indices[tri[0]], top_indices[tri[1]], top_indices[tri[2]]);
-            } else {
-                try builder.addTriangle(base_indices[tri[0]], base_indices[tri[1]], base_indices[tri[2]]);
-                try builder.addTriangle(top_indices[tri[2]], top_indices[tri[1]], top_indices[tri[0]]);
-            }
-        }
-    }
-
-    for (0..loop.len) |i| {
-        const j = (i + 1) % loop.len;
-        if (loop_points_toward_top) {
-            try builder.addTriangle(base_indices[i], base_indices[j], top_indices[j]);
-            try builder.addTriangle(base_indices[i], top_indices[j], top_indices[i]);
-        } else {
-            try builder.addTriangle(base_indices[i], top_indices[j], base_indices[j]);
-            try builder.addTriangle(base_indices[i], top_indices[i], top_indices[j]);
-        }
-    }
+    // Simple and holed extrusions have the same closed-shell contract.
+    // Report a collapsed stored face rather than emitting an open solid.
+    appendCheckedCaps(&builder, base_indices, top_indices, cap_tris, loop_normal, facing > 0) catch |err|
+        return if (err == error.InvalidPolygon) error.IncompleteGeometry else err;
+    appendExtrusionSides(&builder, base_indices, top_indices, 0, loop, sweep, false) catch |err|
+        return if (err == error.InvalidPolygon) error.IncompleteGeometry else err;
     var result = try builder.finish();
     errdefer result.deinit();
     try requireSolid(scratch, &result, facing / depth);
     return result;
+}
+
+test "a cap that collapses at storage precision cannot leave an open extrusion" {
+    const a = std.testing.allocator;
+    const loop = [_]Point3{
+        .{ 1e8, 0, 0 }, .{ 1e8 + 1, 0, 0 }, .{ 1e8 + 1, 1, 0 }, .{ 1e8, 1, 0 },
+    };
+    try std.testing.expectError(error.IncompleteGeometry, tessellateExtrude(a, a, &loop, .{ 0, 0, 1 }, 1));
 }
 
 /// Tessellate an extrusion whose planar profile contains one or more holes.
@@ -377,7 +361,7 @@ fn tessellateExtrudeWithHolesPolicy(
     const outer = try cleanLoop(scratch, outer_loop);
     defer scratch.free(outer);
     if (outer.len < 3) return error.InvalidExtrude;
-    const outer_normal = vec.normalize(vec.newellNormal(outer)) orelse return error.InvalidExtrude;
+    const outer_normal = vec.newellUnitNormal(outer) orelse return error.InvalidExtrude;
     if (!isPlanar(outer, outer_normal, 1e-6)) return error.InvalidExtrude;
     const facing = vec.dot(outer_normal, sweep);
     if (@abs(facing) <= epsilon) return error.InvalidExtrude;
@@ -426,7 +410,7 @@ fn tessellateExtrudeWithHolesPolicy(
     }
 
     const outer_points_toward_top = facing > 0;
-    appendCheckedHoledCaps(&builder, base_indices, top_indices, cap_tris, outer_normal, outer_points_toward_top) catch |err| switch (err) {
+    appendCheckedCaps(&builder, base_indices, top_indices, cap_tris, outer_normal, outer_points_toward_top) catch |err| switch (err) {
         error.InvalidPolygon => {
             // A reference must keep its incidence/accumulation sequence. A
             // collapsed reference declines instead of selecting another field.
@@ -438,7 +422,7 @@ fn tessellateExtrudeWithHolesPolicy(
             builder.tris.clearRetainingCapacity();
             const rounded_tris = try triangulateWithHoles(scratch, outer, holes, outer_normal, sweep);
             defer scratch.free(rounded_tris);
-            try appendCheckedHoledCaps(&builder, base_indices, top_indices, rounded_tris, outer_normal, outer_points_toward_top);
+            try appendCheckedCaps(&builder, base_indices, top_indices, rounded_tris, outer_normal, outer_points_toward_top);
         },
         else => return err,
     };
@@ -501,7 +485,7 @@ pub fn tessellateRevolutionWithQuality(
     const outer = try cleanLoop(scratch, base_loop);
     defer scratch.free(outer);
     if (outer.len < 3) return error.InvalidRevolution;
-    const profile_normal = vec.normalize(vec.newellNormal(outer)) orelse return error.InvalidRevolution;
+    const profile_normal = vec.newellUnitNormal(outer) orelse return error.InvalidRevolution;
 
     // All loops in one list. Inner ones run opposite to the outer one, so the
     // same side winding faces out of the solid everywhere.
@@ -755,7 +739,7 @@ fn revolutionStep(radius: f64, linear_deflection: f64, angular_deflection: f64) 
     return std.math.clamp(step, 1e-3, std.math.pi);
 }
 
-fn appendCheckedHoledCaps(
+fn appendCheckedCaps(
     builder: *MeshBuilder,
     base_indices: []const u32,
     top_indices: []const u32,
@@ -785,7 +769,7 @@ fn appendExtrusionSides(
     sweep: Vec3,
     is_hole: bool,
 ) !void {
-    const loop_normal = vec.normalize(vec.newellNormal(loop)) orelse return error.InvalidExtrude;
+    const loop_normal = vec.newellUnitNormal(loop) orelse return error.InvalidExtrude;
     var forward = vec.dot(loop_normal, sweep) > 0;
     if (is_hole) forward = !forward;
     for (0..loop.len) |i| {
@@ -819,6 +803,17 @@ fn cleanLoop(allocator: std.mem.Allocator, input: []const Point3) ![]Point3 {
     return out.toOwnedSlice(allocator);
 }
 
+/// Keep projected predicates independent of the project unit for small
+/// profiles. Use a common binary scale for all rings so no coordinates are
+/// rounded by the rescaling. Indices still address the original vertices.
+fn conditionProjection(points: []Point2) void {
+    var extent: f64 = 0;
+    for (points) |p| extent = @max(extent, @abs(p[0]), @abs(p[1]));
+    if (!(extent > 0 and extent < 1)) return;
+    const factor = std.math.scalbn(@as(f64, 1), -std.math.ilogb(extent));
+    for (points) |*p| p.* = .{ p[0] * factor, p[1] * factor };
+}
+
 pub fn triangulateLoop(
     allocator: std.mem.Allocator,
     loop: []const Point3,
@@ -835,6 +830,7 @@ pub fn triangulateLoop(
         points[i] = .{ vec.dot(rel, u), vec.dot(rel, v) };
     }
 
+    conditionProjection(points);
     if (convexFanWinding(points)) |clockwise| {
         const tris = try allocator.alloc([3]u32, points.len - 2);
         // Use a deterministic anchor and final triangle. The tested profiles
@@ -944,6 +940,7 @@ fn triangulateWithHolesPolicy(
             point_offset += 1;
         }
     }
+    conditionProjection(points);
     const hole_lens = try allocator.alloc(usize, holes.len);
     defer allocator.free(hole_lens);
     for (holes, 0..) |hole, i| hole_lens[i] = hole.len;
@@ -982,6 +979,7 @@ fn triangulateWithHolesPolicy(
                 const rel = vec.sub(p, origin);
                 points[i] = .{ vec.dot(rel, u), vec.dot(rel, v) };
             }
+            conditionProjection(points);
             var surface_offset: usize = 0;
             for (winding, 0..) |original, i| {
                 const len = if (i == 0) outer.len else hole_lens[i - 1];
@@ -1127,12 +1125,14 @@ fn triangulateRenderedLoop(allocator: std.mem.Allocator, loop: []const Point3, n
             base[i][axis] = @as(f32, @floatCast(p[axis]));
             top[i][axis] = @as(f32, @floatCast(p[axis] + sweep[axis]));
         }
-        points[i] = .{ base[i][(drop + 1) % 3], base[i][(drop + 2) % 3] };
+        const rel = vec.sub(base[i], base[0]);
+        points[i] = .{ rel[(drop + 1) % 3], rel[(drop + 2) % 3] };
         // earClipRing emits positive projected winding. Keep it aligned with
         // the original profile normal, including clockwise source profiles.
         if (normal[drop] < 0) points[i][0] = -points[i][0];
         ring[i] = @intCast(i);
     }
+    conditionProjection(points);
     var work: usize = bridge_holes.max_work;
     const rounded: RoundedCaps = .{ .base = base, .top = top, .normal = normal };
     return earClipRingBudgeted(allocator, points, ring, &work, &rounded);
@@ -1150,12 +1150,131 @@ const RoundedCaps = struct {
             const n = vec.cross(vec.sub(points[b], points[a]), vec.sub(points[c], points[a]));
             const squared = vec.dot(n, n);
             const alignment = vec.dot(n, self.normal);
-            if (!std.math.isFinite(squared) or squared <= epsilon * epsilon or
+            if (!std.math.isFinite(squared) or squared == 0 or
                 !std.math.isFinite(alignment) or alignment <= 0) return false;
         }
         return true;
     }
 };
+
+/// A bounding tree in perimeter order. Removing a corner changes only
+/// its two links and the live counts on the path to its leaf. The bounds
+/// remain conservative. Search uses the same half-plane tests as the
+/// scalar path, including the tolerance for thin ears.
+const EarIndex = struct {
+    const Budget = @import("planar_boolean.zig").Budget;
+    const block = 8;
+    const Link = struct { prev: usize, next: usize };
+    const Bounds = struct {
+        lo: Point2 = @splat(std.math.inf(f64)),
+        hi: Point2 = @splat(-std.math.inf(f64)),
+        count: usize = 0,
+
+        fn outside(self: Bounds, a: Point2, b: Point2) bool {
+            const furthest = Point2{
+                if (b[1] > a[1]) self.lo[0] else self.hi[0],
+                if (b[0] > a[0]) self.hi[1] else self.lo[1],
+            };
+            return orient(a, b, furthest) < -epsilon;
+        }
+    };
+    nodes: []Bounds,
+    links: []Link,
+    ring: []const u32,
+    points: []const Point2,
+
+    budget: *Budget,
+
+    fn charge(self: *const EarIndex, count: usize) error{ MeshTooLarge, OutOfMemory }!void {
+        self.budget.charge(count) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.MeshTooLarge;
+    }
+
+    fn contains(self: *const EarIndex, node: usize, a: Point2, b: Point2, c: Point2) error{ MeshTooLarge, OutOfMemory }!bool {
+        try self.charge(1);
+        const bounds = self.nodes[node];
+        if (bounds.count == 0 or bounds.outside(a, b) or bounds.outside(b, c) or bounds.outside(c, a)) return false;
+        const leaves = self.nodes.len / 2;
+        if (node < leaves) return try self.contains(2 * node, a, b, c) or try self.contains(2 * node + 1, a, b, c);
+        try self.charge(block);
+        const first = (node - leaves) * block;
+        for (first..@min(first + block, self.ring.len)) |i| {
+            if (self.links[i].next == i) continue;
+            const p = self.points[self.ring[i]];
+            if (blocksEar(p, a, b, c)) return true;
+        }
+        return false;
+    }
+
+    fn clip(allocator: std.mem.Allocator, points: []const Point2, ring: []const u32) ![][3]u32 {
+        var budget: Budget = .{ .scratch = allocator };
+        return clipWithBudget(allocator, points, ring, &budget);
+    }
+
+    fn clipWithBudget(allocator: std.mem.Allocator, points: []const Point2, ring: []const u32, budget: *Budget) ![][3]u32 {
+        const leaves = std.math.ceilPowerOfTwo(usize, (ring.len + block - 1) / block) catch return error.MeshTooLarge;
+        const levels = std.math.log2_int(usize, leaves) + 1;
+        const nodes = try allocator.alloc(Bounds, 2 * leaves);
+        defer allocator.free(nodes);
+        @memset(nodes, .{});
+        const links = try allocator.alloc(Link, ring.len);
+        defer allocator.free(links);
+        const tree: EarIndex = .{ .nodes = nodes, .links = links, .points = points, .ring = ring, .budget = budget };
+        for (ring, 0..) |v, i| {
+            try tree.charge(levels);
+            links[i] = .{ .prev = if (i == 0) ring.len - 1 else i - 1, .next = (i + 1) % ring.len };
+            var node = leaves + i / block;
+            while (node != 0) : (node /= 2) {
+                nodes[node].count += 1;
+                for (0..2) |axis| {
+                    nodes[node].lo[axis] = @min(nodes[node].lo[axis], points[v][axis]);
+                    nodes[node].hi[axis] = @max(nodes[node].hi[axis], points[v][axis]);
+                }
+            }
+        }
+        const triangles = try allocator.alloc([3]u32, ring.len - 2);
+        errdefer allocator.free(triangles);
+        var first: usize = 0;
+        var start: usize = 0;
+        for (triangles[0 .. triangles.len - 1]) |*triangle| {
+            var i = start;
+            var blocked = ring.len;
+            while (true) {
+                const p = links[i].prev;
+                const q = links[i].next;
+                const a = points[ring[p]];
+                const b = points[ring[i]];
+                const c = points[ring[q]];
+                try tree.charge(1);
+                const convex = orient(a, b, c) > epsilon;
+                if (convex and !try tree.contains(1, a, b, c)) {
+                    try tree.charge(levels);
+                    triangle.* = .{ ring[p], ring[i], ring[q] };
+                    links[p].next = q;
+                    links[q].prev = p;
+                    links[i].next = i;
+                    var node = leaves + i / block;
+                    while (node != 0) : (node /= 2) nodes[node].count -= 1;
+                    if (i == first) first = q;
+                    // Only the two adjacent turns changed. Earlier reflex
+                    // corners stay ineligible, but any earlier convex corner
+                    // could have lost its blocker. Preserve perimeter order.
+                    start = @min(p, q, blocked);
+                    break;
+                }
+                if (convex) blocked = @min(blocked, i);
+                i = q;
+                if (i == first) return error.InvalidPolygon;
+            }
+        }
+        triangles[triangles.len - 1] = .{ ring[first], ring[links[first].next], ring[links[first].prev] };
+        return triangles;
+    }
+};
+
+fn blocksEar(candidate: Point2, a: Point2, b: Point2, c: Point2) bool {
+    if (distanceSquared2(candidate, a) <= epsilon or distanceSquared2(candidate, b) <= epsilon or distanceSquared2(candidate, c) <= epsilon) return false;
+    return pointInTriangle(candidate, a, b, c);
+}
 
 fn earClipRing(
     allocator: std.mem.Allocator,
@@ -1189,6 +1308,9 @@ fn earClipRingPolicy(
     try ring.appendSlice(allocator, source_ring);
     if (ringArea(points, ring.items) < 0) std.mem.reverse(u32, ring.items);
 
+    if (work_left == null and rounded == null and ring.items.len >= 256)
+        return EarIndex.clip(allocator, points, ring.items);
+
     var tris: std.ArrayListUnmanaged([3]u32) = .empty;
     errdefer tris.deinit(allocator);
     // Each pass removes one vertex or returns InvalidPolygon, so the shrinking
@@ -1221,11 +1343,7 @@ fn earClipRingPolicy(
             var contains = false;
             for (ring.items) |candidate| {
                 if (candidate == prev or candidate == curr or candidate == next) continue;
-                if (distanceSquared2(points[candidate], points[prev]) <= epsilon or
-                    distanceSquared2(points[candidate], points[curr]) <= epsilon or
-                    distanceSquared2(points[candidate], points[next]) <= epsilon)
-                    continue;
-                if (pointInTriangle(points[candidate], points[prev], points[curr], points[next])) {
+                if (blocksEar(points[candidate], points[prev], points[curr], points[next])) {
                     contains = true;
                     break;
                 }
@@ -1311,6 +1429,83 @@ fn pointOnSegment(p: Point2, a: Point2, b: Point2) bool {
 
 fn isFinitePoint(p: Point3) bool {
     return std.math.isFinite(p[0]) and std.math.isFinite(p[1]) and std.math.isFinite(p[2]);
+}
+
+test "indexed ears match scalar clipping in both directions including partial leaf blocks" {
+    const allocator = std.testing.allocator;
+    var points: [514]Point2 = undefined;
+    var ring: [points.len]u32 = undefined;
+    for (&points, &ring, 0..) |*point, *index, i| {
+        const angle = 2 * std.math.pi * @as(f64, @floatFromInt(i)) / points.len;
+        const radius: f64 = if (i % 2 == 0) 100 else 99.95;
+        point.* = .{ radius * @cos(angle), radius * @sin(angle) };
+        index.* = @intCast(i);
+    }
+    for (0..2) |_| {
+        var budget = bridge_holes.max_work;
+        const scalar = try earClipRingBudgeted(allocator, &points, &ring, &budget, null);
+        defer allocator.free(scalar);
+        const indexed = try earClipRing(allocator, &points, &ring);
+        defer allocator.free(indexed);
+        try std.testing.expectEqualSlices([3]u32, scalar, indexed);
+        std.mem.reverse(u32, &ring);
+    }
+}
+
+test "indexed ears skip a leading reflex chain and respect the work limit" {
+    const allocator = std.testing.allocator;
+    const n = 4096;
+    const points = try allocator.alloc(Point2, n + 3);
+    defer allocator.free(points);
+    const ring = try allocator.alloc(u32, points.len);
+    defer allocator.free(ring);
+    // The lower boundary bends inward. Start just past the left corner
+    // so the entire leading arc is reflex while the right end is peeled.
+    for (0..n) |i| {
+        const x: f64 = @floatFromInt(i + 1);
+        points[i] = .{ x, -x * x };
+    }
+    points[n] = .{ n, 1 };
+    points[n + 1] = .{ 0, 1 };
+    points[n + 2] = .{ 0, 0 };
+    for (ring, 0..) |*index, i| index.* = @intCast(i);
+    var budget: EarIndex.Budget = .{ .scratch = allocator, .work = n * 512 };
+    const tris = try EarIndex.clipWithBudget(allocator, points, ring, &budget);
+    defer allocator.free(tris);
+    try std.testing.expectEqual(n + 1, tris.len);
+    for (tris[0..n], 0..) |tri, i| {
+        const corner = n - 1 - i;
+        const prev = if (corner == 0) n + 2 else corner - 1;
+        try std.testing.expectEqual([3]u32{ ring[prev], ring[corner], ring[n] }, tri);
+    }
+    try std.testing.expectEqual([3]u32{ n, n + 1, n + 2 }, tris[n]);
+    budget.work = 1;
+    try std.testing.expectError(error.MeshTooLarge, EarIndex.clipWithBudget(allocator, points, ring, &budget));
+}
+
+test "many holes preserve boundary winding and face area after repeated bridge splices" {
+    const allocator = std.testing.allocator;
+    const outer = [_]Point3{ .{ 0, 0, 0 }, .{ 20, 0, 0 }, .{ 20, 20, 0 }, .{ 0, 20, 0 } };
+    var corners: [100][4]Point3 = undefined;
+    var holes: [100][]const Point3 = undefined;
+    for (&corners, &holes, 0..) |*ring, *hole, i| {
+        const x: f64 = @floatFromInt((i % 10) * 2 + 1);
+        const y: f64 = @floatFromInt((i / 10) * 2 + 1);
+        ring.* = .{ .{ x, y, 0 }, .{ x + 0.5, y, 0 }, .{ x + 0.5, y + 0.5, 0 }, .{ x, y + 0.5, 0 } };
+        hole.* = ring;
+    }
+    const triangles = try triangulateRings(allocator, &outer, &holes, .{ 0, 0, 0 }, .{ 0, 0, 1 });
+    defer allocator.free(triangles);
+    try std.testing.expectEqual(602, triangles.len);
+    var area: f64 = 0;
+    for (triangles) |tri| {
+        var v: [3]Point3 = undefined;
+        for (tri, &v) |id, *point| point.* = if (id < 4) outer[id] else corners[(id - 4) / 4][id % 4];
+        const normal = vec.cross(vec.sub(v[1], v[0]), vec.sub(v[2], v[0]));
+        try std.testing.expect(normal[2] > 0);
+        area += normal[2] / 2;
+    }
+    try std.testing.expectEqual(@as(f64, 375), area);
 }
 
 test "extrusion tessellates convex and concave caps with outward winding" {

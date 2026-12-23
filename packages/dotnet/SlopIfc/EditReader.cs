@@ -345,6 +345,7 @@ internal sealed partial class EditReader(EditModelHandle handle, bool immutable)
             Array.AsReadOnly(root.GetProperty("opaqueTypes").EnumerateArray().Select(type => type.GetString()!).ToArray()));
     }
 
+    AttributeIndices IEntityBackend.AttributeIndices { get; } = new();
     uint IEntityBackend.EntityTypeId(ulong id) => Row(id, true)!.Value.TypeId;
     uint IEntityBackend.EntityAttributeCount(ulong id) => Row(id, true)!.Value.AttributeCount;
     string? IEntityBackend.EntityGlobalId(ulong id) => Row(id, true)!.Value.Guid;

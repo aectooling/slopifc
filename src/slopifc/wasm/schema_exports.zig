@@ -31,7 +31,20 @@ fn write(schema: Schema, w: *std.Io.Writer) !void {
             const kind = if (schema.attributeAggregateAt(id, index) != .none) .list else table.node(schema.validationTypeAt(id, index)).kind;
             try w.print("{s}\"{s}\":[{d},\"{s}\",\"{s}\"]", .{ if (n == start) "" else ",", schema.attributeNameAt(id, index) orelse "", index, category(kind), schema.attributeTypeNameAt(id, index) orelse "" });
         }
-        try w.writeAll("}]");
+        try w.writeByte('}');
+        // The mask includes inherited redeclarations. Send indices so JS
+        // does not have to represent a u64 bitset as a number.
+        var derived = schema.derivedSlotMask(id);
+        if (derived != 0) {
+            try w.writeAll(",[");
+            while (derived != 0) {
+                try w.print("{d}", .{@ctz(derived)});
+                derived &= derived - 1;
+                if (derived != 0) try w.writeByte(',');
+            }
+            try w.writeByte(']');
+        }
+        try w.writeByte(']');
     }
     // Every defined type some SELECT admits, which includes all of IfcValue.
     try w.writeAll("},\"wrappers\":{");

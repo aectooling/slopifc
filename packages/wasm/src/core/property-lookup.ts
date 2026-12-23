@@ -26,15 +26,17 @@ export function createPropertyNameLookup(entities: IfcEntityStore, products: rea
     if (!types.has(id)) { const type = entities.get(id); types.set(id, type && type.getAttributeCount() >= 6 ? refs(type.get('HasPropertySets')) : []) }
     return types.get(id)!
   }
+  const typeObjects = entities.byType('IfcTypeObject', { includeSubtypes: true })
+  for (const id of requested) if (typeObjects.has(id)) append(direct, id, typeSets(id))
   if (owners) for (const id of requested) {
     for (const relationId of owners(id, 'product')) {
       const relation = entities.get(relationId)
-      // The index also holds IFC2X3's IfcRelOverridesProperties, which the pass below does not read.
-      if (relation?.getTypeName().toUpperCase() === 'IFCRELDEFINESBYPROPERTIES' && relation.getAttributeCount() >= 6) append(direct, id, refs(relation.get('RelatingPropertyDefinition')))
+      // Product owners are already filtered by schema, including relationship subtypes.
+      if (relation && relation.getAttributeCount() >= 6) append(direct, id, refs(relation.get('RelatingPropertyDefinition')))
     }
     for (const type of owners(id, 'assigned-type')) append(inherited, id, typeSets(type))
   }
-  else for (const relation of entities.byType('IfcRelDefinesByProperties')) {
+  else for (const relation of entities.byType('IfcRelDefinesByProperties', { includeSubtypes: true })) {
     if (relation.getAttributeCount() < 6) continue
     const selected = refs(relation.get('RelatedObjects')).filter(id => requested.has(id))
     if (selected.length) { const sets = refs(relation.get('RelatingPropertyDefinition')); for (const id of selected) append(direct, id, sets) }
@@ -50,9 +52,11 @@ export function createPropertyNameLookup(entities: IfcEntityStore, products: rea
   function definition(id: bigint) {
     if (!cached.has(id)) {
       const set = entities.get(id)
-      if (set?.getTypeName().toUpperCase() !== 'IFCPROPERTYSET' || set.getAttributeCount() < 5) return undefined
+      if (!set) return undefined
+      const quantity = set.getTypeName().toUpperCase() === 'IFCELEMENTQUANTITY'
+      if ((!quantity && set.getTypeName().toUpperCase() !== 'IFCPROPERTYSET') || set.getAttributeCount() < (quantity ? 6 : 5)) return undefined
       const properties = new Map<string, bigint[]>()
-      for (const propertyId of refs(set.get('HasProperties'))) {
+      for (const propertyId of refs(set.get(quantity ? 'Quantities' : 'HasProperties'))) {
         const property = entities.get(propertyId), name = property && property.getAttributeCount() > 0 ? property.getString('Name') : undefined
         if (name !== undefined) properties.set(name, [...(properties.get(name) ?? []), propertyId])
       }

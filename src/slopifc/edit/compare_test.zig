@@ -36,6 +36,7 @@ pub const Fixture = struct {
         contained_walls: []const u32 = &.{ 1, 2, 3 },
         /// Wall 1's material (an anonymous membership target), or none.
         material: ?[]const u8 = null,
+        extra_records: []const u8 = "",
     };
 
     pub fn source(allocator: std.mem.Allocator, o: Options) ![]u8 {
@@ -83,6 +84,7 @@ pub const Fixture = struct {
         try w.print("#{d}=IFCPROPERTYSINGLEVALUE('FireRating',$,IFCLABEL('{s}'),$);\n#{d}=IFCPROPERTYSINGLEVALUE('Width',$,IFCLENGTHMEASURE({s}),{s});\n", .{ 61 + s, o.fire_rating, 62 + s, o.implicit_length, o.property_unit });
         try w.print("#{d}=IFCRELDEFINESBYPROPERTIES('{s}',#{d},$,$,(#{d},#{d}),#{d});\n", .{ 63 + s, guid(&g, 63), 2 + s, 110 + s, 120 + s, 60 + s });
         if (o.material) |m| try w.print("#{d}=IFCMATERIAL('{s}',$,$);\n#{d}=IFCRELASSOCIATESMATERIAL('{s}',#{d},$,$,(#{d}),#{d});\n", .{ 70 + s, m, 72 + s, guid(&g, 72), 2 + s, 110 + s, 70 + s });
+        try w.writeAll(o.extra_records);
         try w.writeAll("ENDSEC;\nEND-ISO-10303-21;\n");
         return out.toOwnedSlice();
     }
@@ -247,4 +249,23 @@ test "compare: native golden v1" {
     try t.expectEqual(result.counts.added, reverse.counts.removed);
     try t.expectEqual(result.counts.removed, reverse.counts.added);
     try t.expectEqual(result.products.items.len, reverse.products.items.len);
+}
+
+test "compare: a changed reference reports the nested attribute and its source" {
+    const action = "#90=IFCSTRUCTURALPOINTACTION('0Cmp000000000000000090',$,'Crane',$,$,$,$,#91,.GLOBAL_COORDS.,.F.);\n";
+    const before = try fixture(.{ .extra_records = action ++ "#91=IFCSTRUCTURALLOADSINGLEFORCE('F',0.,0.,-10.,$,$,$);\n" });
+    defer a.free(before);
+    const after = try fixture(.{ .extra_records = action ++ "#91=IFCSTRUCTURALLOADSINGLEFORCE('F',0.,0.,-25.,$,$,$);\n" });
+    defer a.free(after);
+    const result = try compareSources(before, after, .{});
+    defer result.destroy();
+    try t.expectEqual(1, result.entries.items.len);
+    const entry = result.entries.items[0];
+    try t.expectEqualStrings("AppliedLoad", entry.attribute.?.name);
+    try t.expectEqual(2, entry.path.len);
+    try t.expectEqual(3, entry.path[1].attribute);
+    try t.expectEqual(91, entry.source.?.from);
+    try t.expectEqual(3, entry.source.?.attribute);
+    try t.expectEqualStrings("-10.", entry.before.?.step);
+    try t.expectEqualStrings("-25.", entry.after.?.step);
 }

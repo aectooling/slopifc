@@ -58,8 +58,20 @@ public class IfcEditException : IfcException
     public IfcEditErrorCode Code { get; }
     public string Reason { get; }
     public IfcEditErrorDetails? Details { get; }
+    private static string Describe(IfcEditErrorCode code, string reason, IfcEditErrorDetails? details)
+    {
+        if (details?.EntityType is not { } entity)
+            return reason.Length == 0 ? code.ToString() : $"{code}: {reason}";
+        var row = details.RequestIndex is { } index ? $"row {index}, " :
+            details.EntityId != 0 ? $"#{details.EntityId} " : "";
+        var attribute = details.AttributeName is { } name ? $".{name}" : "";
+        var expected = details.SchemaArity is { } arity ? $"{arity} attributes" : details.ExpectedType ?? details.ExpectedKind;
+        var suffix = expected is null ? "" : $", expected {expected}";
+        return $"{code}: {row}{entity}{attribute}: {reason}{suffix}";
+    }
+
     public IfcEditException(IfcEditErrorCode code, string reason, IfcEditErrorDetails? details = null)
-        : base(reason.Length == 0 ? code.ToString() : $"{code}: {reason}", (uint)code)
+        : base(Describe(code, reason, details), (uint)code)
     {
         Code = code; Reason = reason; Details = details;
     }
@@ -71,7 +83,7 @@ public class IfcEditException : IfcException
     }
 
     protected IfcEditException(IfcEditErrorCode code, string reason, IfcEditErrorDetails? details, Exception innerException)
-        : base(reason.Length == 0 ? code.ToString() : $"{code}: {reason}", (uint)code, innerException)
+        : base(Describe(code, reason, details), (uint)code, innerException)
     {
         Code = code; Reason = reason; Details = details;
     }

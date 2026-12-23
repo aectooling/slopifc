@@ -241,7 +241,7 @@ export function validateEditedOptions(options: IfcEditedGeometryOptions) {
   if ('curveQuality' in options && (options as { curveQuality?: unknown }).curveQuality !== undefined) throw new IfcInvalidArgumentError('curveQuality is not supported for edited geometry')
   if (options.expressIDs !== undefined && !Array.isArray(options.expressIDs)) throw new IfcInvalidArgumentError('expressIDs must be an array')
   if (options.scopes !== undefined && !Array.isArray(options.scopes)) throw new IfcInvalidArgumentError('scopes must be an array')
-  for (const key of ['subtractOpenings', 'coordinateToOrigin', 'includeBounds', 'includeNormals', 'includeSubtypes'] as const) {
+  for (const key of ['subtractOpenings', 'coordinateToOrigin', 'includeBounds', 'includeNormals', 'creaseNormals', 'includeSubtypes'] as const) {
     if (options[key] !== undefined && typeof options[key] !== 'boolean') throw new IfcInvalidArgumentError(`${key} must be boolean`)
   }
   if (options.expectedRevision !== undefined && (typeof options.expectedRevision !== 'bigint' || options.expectedRevision < 0n)) throw new IfcInvalidArgumentError('expectedRevision must be a non-negative bigint')

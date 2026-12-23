@@ -87,8 +87,13 @@ fn step(value: Value, w: *std.Io.Writer, encoding: ?Encoding) anyerror!void {
         .omitted => try w.writeByte('$'),
         .derived => try w.writeByte('*'),
         .integer => |v| {
+            if (encoding) |context| {
+                if (context.expected.kind == .number and context.expected.flags & validation.real_number != 0) {
+                    var buf: [21]u8 = undefined;
+                    return w.writeAll(real.encodeInteger(v, &buf));
+                }
+            }
             try w.print("{d}", .{v});
-            if (encoding) |context| if (context.expected.kind == .number and context.expected.flags & validation.real_number != 0) try w.writeByte('.');
         },
         .real32 => |v| {
             var buf: [400]u8 = undefined;
@@ -123,15 +128,26 @@ fn step(value: Value, w: *std.Io.Writer, encoding: ?Encoding) anyerror!void {
             if (plain) {
                 try w.writeAll(v);
             } else {
+                const Run = enum { plain_ascii, x2, x4 };
+                var run: Run = .plain_ascii;
                 var it = (try std.unicode.Utf8View.init(v)).iterator();
                 while (it.nextCodepoint()) |cp| {
-                    if (cp >= 32 and cp <= 126) {
-                        try w.writeByte(@intCast(cp));
-                        if (cp == '\'' or cp == '\\') try w.writeByte(@intCast(cp));
-                    } else if (cp <= 0xffff) {
-                        try w.print("\\X2\\{X:0>4}\\X0\\", .{@as(u16, @intCast(cp))});
-                    } else try w.print("\\X4\\{X:0>8}\\X0\\", .{@as(u32, cp)});
+                    const next: Run = if (cp >= 32 and cp <= 126) .plain_ascii else if (cp <= 0xffff) .x2 else .x4;
+                    if (next != run) {
+                        if (run != .plain_ascii) try w.writeAll("\\X0\\");
+                        if (next != .plain_ascii) try w.writeAll(if (next == .x2) "\\X2\\" else "\\X4\\");
+                        run = next;
+                    }
+                    switch (run) {
+                        .plain_ascii => {
+                            try w.writeByte(@intCast(cp));
+                            if (cp == '\'' or cp == '\\') try w.writeByte(@intCast(cp));
+                        },
+                        .x2 => try w.print("{X:0>4}", .{@as(u16, @intCast(cp))}),
+                        .x4 => try w.print("{X:0>8}", .{@as(u32, cp)}),
+                    }
                 }
+                if (run != .plain_ascii) try w.writeAll("\\X0\\");
             }
             try w.writeByte('\'');
         },

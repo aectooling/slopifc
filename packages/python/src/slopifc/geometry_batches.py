@@ -73,6 +73,8 @@ def _configure_batches(lib):
         "iterator_cancel": ([pointer], None),
         "iterator_close": ([pointer], None),
         "iterator_memory": ([pointer, ctypes.POINTER(_Memory)], ctypes.c_uint32),
+        "iterator_opening_fallbacks": ([pointer], ctypes.c_uint64),
+        "batch_opening_fallbacks": ([pointer], ctypes.c_uint64),
         "iterator_products": ([pointer, ctypes.POINTER(_Products)], ctypes.c_uint32),
         "iterator_report": ([pointer, ctypes.POINTER(pointer)], ctypes.c_uint32),
         "batch_descriptor": ([pointer], ctypes.POINTER(_Descriptor)),
@@ -156,12 +158,13 @@ class GeometryIterator:
                 if not batch.pointer:
                     self._exhausted = True
                     raise StopIteration
+                fallbacks = _lib.slopifc_native_geometry_batch_opening_fallbacks(batch.pointer)
                 descriptor = _lib.slopifc_native_geometry_batch_descriptor(batch.pointer).contents
                 if not self._copy:
                     retained = _RetainedOwner(batch, self._model._lock)
                     batch = None
-                    return _copy_geometry(descriptor, owner=retained)
-                return _copy_geometry(descriptor)
+                    return _copy_geometry(descriptor, owner=retained, opening_fallbacks=fallbacks)
+                return _copy_geometry(descriptor, opening_fallbacks=fallbacks)
             except BaseException:
                 # A failed copy or signal must not silently skip a product on
                 # retry. Native failures already make the core terminal.
@@ -206,7 +209,8 @@ class GeometryIterator:
             status = _lib.slopifc_native_geometry_iterator_products(self._handle, ctypes.byref(value))
             if status:
                 _raise_status(status, _last_error(), None)
-            return ProductCounts(value.with_body, value.emitted, value.left_out)
+            return ProductCounts(value.with_body, value.emitted, value.left_out,
+                                 _lib.slopifc_native_geometry_iterator_opening_fallbacks(self._handle))
 
     @property
     def memory(self):
