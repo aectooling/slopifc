@@ -1712,8 +1712,8 @@ class _Builders:
                 total += len(n or b"")
                 offsets.append(total)
             c.names = _span(keep, blob, "u1", 1, "names", required=False)
-            c.name_offsets = _span(keep, offsets, "u8", 1, "name_offsets")
-            c.name_present = _span(keep, [int(n is not None) for n in encoded], "u1", 1, "name_present")
+            c.name_offsets = _span(keep, _NUMPY.array(offsets, dtype=_NUMPY.uint64) if _NUMPY is not None else offsets, "u8", 1, "name_offsets")
+            c.name_present = _span(keep, bytes(n is not None for n in encoded), "u1", 1, "name_present")
         random_bytes = _field(columns, "random_bytes", "randomBytes")
         global_ids = _field(columns, "global_ids", "globalIds")
         if global_ids is not None:
@@ -1876,18 +1876,43 @@ class Transaction(_Builders):
     @staticmethod
     def _typed_rows(keep: _Keep, rows, with_ids: bool):
         rows = list(rows)
-        array = (abi.TypedCreate * len(rows))()
+        n = len(rows)
+        array = (abi.TypedCreate * n)()
+        if not n:
+            keep.keep(array)
+            return array
+        struct_size = ctypes.sizeof(abi.TypedCreate)
+        wire_version = abi.VALUE_WIRE_VERSION
+        model = keep.model
+        type_cache: dict = {}
+        blobs: list = []
+        lengths: list = []
         for slot, row in zip(array, rows):
-            abi.init(slot)
+            slot.abi_version = 1
+            slot.descriptor_size = struct_size
             if with_ids:
                 express_id, type_name, attributes = row
                 slot.id = keep.id(express_id)
             else:
                 type_name, attributes = row
-            slot.type_name = keep.bytes(type_name)
-            slot.value_wire_version = abi.VALUE_WIRE_VERSION
-            slot.attributes = keep.bytes(encode_attributes(attributes, keep.model))
-        keep.keep(array)
+            cached = type_cache.get(type_name)
+            if cached is None:
+                cached = keep.bytes(type_name)
+                if isinstance(type_name, (str, bytes)):
+                    type_cache[type_name] = cached
+            slot.type_name = cached
+            slot.value_wire_version = wire_version
+            encoded = encode_attributes(attributes, model)
+            blobs.append(encoded)
+            lengths.append(len(encoded))
+        packed = b"".join(blobs)
+        base_ptr = ctypes.c_char_p(packed)
+        base_addr = ctypes.cast(base_ptr, ctypes.c_void_p).value or 0
+        offset = 0
+        for slot, length in zip(array, lengths):
+            slot.attributes = abi.Bytes(ctypes.c_void_p(base_addr + offset) if length else None, length)
+            offset += length
+        keep.keep((array, packed, base_ptr))
         return array
 
     @_staging_operation
@@ -1982,6 +2007,8 @@ class IfcProfileKind(IntEnum):
     CIRCLE = 1
     I_SHAPE = 2
     POLYLINE = 3
+    CIRCLE_HOLLOW = 4
+    RECTANGLE_HOLLOW = 5
 
 
 class IfcSweepKind(IntEnum):
@@ -2086,6 +2113,36 @@ def _column(keep: _Keep, data, dtype: str, width: int, name: str, *, required=Tr
             raise _invalid(f"{name} is required")
         return None, 0
     codes = {"i4": ctypes.c_int32, "f8": ctypes.c_double, "f4": ctypes.c_float, "u4": ctypes.c_uint32, "u8": ctypes.c_uint64, "u1": ctypes.c_uint8}
+    if dtype == "u1" and isinstance(data, (bytes, bytearray)):
+        n = len(data)
+        if n % width:
+            raise _invalid(f"{name} must hold a multiple of {width} values")
+        if not n:
+            return None, 0
+        if isinstance(data, bytes):
+            ptr = ctypes.c_char_p(data)
+            keep.keep((data, ptr))
+            return ctypes.cast(ptr, ctypes.c_void_p), n // width
+        buf = (ctypes.c_uint8 * n).from_buffer(data)
+        keep.keep((data, buf))
+        return ctypes.cast(buf, ctypes.c_void_p), n // width
+    if dtype == "u1" and isinstance(data, memoryview) and data.format == "B" and data.c_contiguous:
+        if width > 1 and (data.ndim != 2 or data.shape[1] != width) and not (data.ndim == 1 and data.nbytes % width == 0):
+            raise _invalid(f"{name} must have shape (n, {width})")
+        n = data.nbytes
+        if not n:
+            return None, 0
+        if _NUMPY is not None:
+            data = _NUMPY.asarray(data)
+        elif not data.readonly and data.ndim == 1:
+            buf = (ctypes.c_uint8 * n).from_buffer(data)
+            keep.keep((data, buf))
+            return ctypes.cast(buf, ctypes.c_void_p), n // width
+        else:
+            raw = data.tobytes()
+            ptr = ctypes.c_char_p(raw)
+            keep.keep((raw, ptr))
+            return ctypes.cast(ptr, ctypes.c_void_p), n // width
     if _NUMPY is not None and isinstance(data, _NUMPY.ndarray):
         if allow_bool and data.dtype.kind == "b" and dtype == "u1":
             data = data.view(_NUMPY.uint8)

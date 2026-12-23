@@ -4,7 +4,7 @@ import type { IfcModel } from './model.types.js'
 import { modelReadViewAccess } from './model-access.js'
 import { checkClashOptions } from './option-keys.js'
 
-import { IfcError } from '../errors.js'
+import { IfcError, IfcInvalidArgumentError } from '../errors.js'
 
 const defaultMemoryLimit = 128 * 1024 * 1024
 const defaultWorkBudget = 50_000_000
@@ -166,6 +166,7 @@ export function runClash(
       const message = bytes()
       if (message === 'clash: WorkBudget') throw new Error(`${message}. Raise workBudget (currently ${workBudget}) or select fewer elements.`)
       if (message === 'clash: FindingsLimit') throw new Error(`${message}. Raise maxFindings (currently ${maxFindings}) or select fewer elements.`)
+      if (message === 'clash: MemoryLimit') throw new Error(`${message}. Raise memoryLimitBytes (currently ${memory}) or select fewer elements.`)
       if (message === 'clash: OutOfMemory') throw new Error(`${message}. Check memoryLimitBytes (currently ${memory}) and available WASM memory, or select fewer elements.`)
       throw new Error(message)
     }
@@ -198,11 +199,27 @@ export function runClash(
       (poll || options.cancel ? 8 : 0) |
       (options.strictComplete ? 16 : 0) |
       (options.checkContainment !== false ? 32 : 0)
+    const hasNamedExclusions =
+      options.ignoreHosted !== undefined ||
+      options.ignorePathConnected !== undefined ||
+      options.ignoreSameAssembly !== undefined ||
+      options.ignoreConnected !== undefined ||
+      options.ignoreNonPhysical !== undefined
+    if (options.exclusionFlags !== undefined && hasNamedExclusions) {
+      throw new IfcInvalidArgumentError('Cannot combine exclusionFlags with ignoreHosted, ignorePathConnected, ignoreSameAssembly, ignoreConnected, or ignoreNonPhysical.')
+    }
+    const exclusionFlags =
+      options.exclusionFlags ??
+      ((options.ignoreHosted !== false ? 1 : 0) |
+        (options.ignorePathConnected !== false ? 2 : 0) |
+        (options.ignoreSameAssembly !== false ? 4 : 0) |
+        (options.ignoreConnected === true ? 8 : 0) |
+        (options.ignoreNonPhysical !== false ? 16 : 0))
     const words = [
       2,
       96,
       flags,
-      options.exclusionFlags ?? 0x17,
+      exclusionFlags,
       membersPtr,
       (members?.length ?? 0) / 4,
     ]

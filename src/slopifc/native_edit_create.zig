@@ -108,6 +108,8 @@ fn builderContext(model: *Owner, context: *Context) void {
     if (detail.row) |row| context.request_index = row;
     if (detail.column.len != 0) context.column = detail.column;
     if (detail.entity != 0) context.entity = detail.entity;
+    if (detail.entity_type.len != 0) context.entity_type = detail.entity_type;
+    if (detail.detail.len != 0) context.received_kind = detail.detail;
     if (detail.required_bytes != 0) context.required_bytes = detail.required_bytes;
     if (detail.ring) |ring| context.ring = ring;
     if (detail.table_row) |row| context.table_row = row;
@@ -406,7 +408,10 @@ pub const TypedCreate = extern struct {
 
 fn createRows(model: *Owner, rows: []const TypedCreate, ids: []u64, at: bool, context: *Context) !void {
     const allocator = model.budget.allocator();
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
     for (rows, ids, 0..) |row, *id, i| {
+        _ = scratch.reset(.retain_capacity);
         context.request_index = i;
         context.entity = row.id;
         // Array elements: the stride is the C struct size.
@@ -417,13 +422,12 @@ fn createRows(model: *Owner, rows: []const TypedCreate, ids: []u64, at: bool, co
         var upper: [96]u8 = undefined;
         if (name.len == 0 or name.len > upper.len) return error.UnknownType;
         const type_name = std.ascii.upperString(&upper, name);
-        var decoded = try values.decodeAttributes(allocator, try row.attributes.slice());
-        defer decoded.deinit();
+        const attributes = try values.decodeAttributesInto(scratch.allocator(), try row.attributes.slice());
         const o = &model.overlay;
         id.* = if (at) filled: {
-            _ = try o.createTypedAt(model.base(), row.id, type_name, decoded.attributes);
+            _ = try o.createTypedAt(model.base(), row.id, type_name, attributes);
             break :filled row.id;
-        } else try o.createTyped(model.base(), type_name, decoded.attributes);
+        } else try o.createTyped(model.base(), type_name, attributes);
         context.entity = id.*;
     }
 }

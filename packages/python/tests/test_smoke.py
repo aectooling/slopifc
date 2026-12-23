@@ -1022,3 +1022,107 @@ def test_both_readers_give_attributes_without_a_schema_name_the_same_name():
     with slopifc.open_bytes(data) as model, slopifc.open_for_edit_bytes(data) as editable:
         for index in 1, 3:
             assert list(model.by_id(index).get_info()) == list(editable.by_id(index).get_info())
+
+
+def test_thin_sloped_parts_far_from_middle_and_sectioned_solid_near_joint(tmp_path):
+    Ref, Enumeration = slopifc.Ref, slopifc.Enumeration
+    # #52: 2000 x 100 x 3 mm sloped slabs at +/- 4.2 km stay drawn.
+    up, along = (0.01, -0.025, 1.0), (math.cos(1.3), math.sin(1.3), 0.02)
+    model = slopifc.create("IFC4X3_ADD2")
+    body = Ref(model.bootstrap("far").created_ids.bootstrap.body_context)
+    with model.transaction() as tx:
+        new = lambda kind, *a: Ref(tx.create_typed(kind, a))
+        direction = lambda *c: new("IfcDirection", [float(x) for x in c])
+        solid = new("IfcExtrudedAreaSolid", new("IfcRectangleProfileDef", Enumeration("AREA"), None, None, 2.0, 0.1), None, direction(0, 0, 1), 0.003)
+        shape = new("IfcProductDefinitionShape", None, None, [new("IfcShapeRepresentation", body, "Body", "SweptSolid", [solid])])
+        for i, at in enumerate((-4200.0, 4200.0)):
+            frame = new("IfcAxis2Placement3D", new("IfcCartesianPoint", [at, at, 0.0]), direction(*up), direction(*along))
+            new("IfcSurfaceFeature", slopifc.generate_global_id(bytes([i] * 16)), None, None, None, None, new("IfcLocalPlacement", None, frame), shape, None, None)
+    far_path = tmp_path / "far.ifc"
+    model.save(far_path)
+    model.close()
+    with slopifc.open(far_path) as f:
+        g = f.prepare_geometry(slopifc.GeometryOptions(diagnostics="best_effort", diagnostic_capacity=9))
+        assert len(g.entities.express_ids) == 2
+
+    # #109: sectioned solid starting 1e-6 m before an alignment segment joint.
+    model = slopifc.create("IFC4X3_ADD2")
+    body = Ref(model.bootstrap("joint").created_ids.bootstrap.body_context)
+    with model.transaction() as tx:
+        new = lambda kind, *x: Ref(tx.create_typed(kind, x))
+        m = lambda x: slopifc.TypedValue("IFCLENGTHMEASURE", (float(x),))
+        point = lambda *c: new("IfcCartesianPoint", [float(x) for x in c])
+        line = new("IfcLine", point(0, 0), new("IfcVector", new("IfcDirection", [1.0, 0.0]), 1.0))
+        segment = lambda x, length, code="CONTINUOUS": new("IfcCurveSegment", Enumeration(code), new("IfcAxis2Placement2D", point(x, 0), new("IfcDirection", [1.0, 0.0])), m(0), m(length), line)
+        parts = lambda: [segment(0, 50), segment(50, 50), segment(100, 0, "DISCONTINUOUS")]
+        curve = new("IfcGradientCurve", parts(), False, new("IfcCompositeCurve", parts(), False), None)
+        outline = new("IfcRectangleProfileDef", Enumeration("AREA"), None, None, 1.0, 0.2)
+        at = lambda s: new("IfcAxis2PlacementLinear", new("IfcPointByDistanceExpression", m(s), None, None, None, curve), None, None)
+        solid = new("IfcSectionedSolidHorizontal", curve, [outline, outline], [at(50.0 - 1e-6), at(90.0)])
+        new("IfcCourse", slopifc.generate_global_id(bytes(16)), None, None, None, None, None, new("IfcProductDefinitionShape", None, None, [
+            new("IfcShapeRepresentation", body, "Body", "AdvancedSweptSolid", [solid])]), None, None)
+    joint_path = tmp_path / "joint.ifc"
+    model.save(joint_path)
+    model.close()
+    with slopifc.open(joint_path) as f:
+        g = f.prepare_geometry(slopifc.GeometryOptions(diagnostics="best_effort", diagnostic_capacity=9))
+        assert len(g.entities.express_ids) == 1
+
+
+def test_bulk_builder_gaps_bspline_profile_and_strict_limit_detail(tmp_path):
+    Ref, Enumeration = slopifc.Ref, slopifc.Enumeration
+    # #62: hollow profiles, empty assembly, space-in-space, IfcSurfaceFeature, and #111 bytes fast path.
+    model = slopifc.create("IFC4X3_ADD2", timestamp="2026-01-01T00:00:00Z")
+    ids = model.bootstrap("Bulk", spatial={"site": "S", "building": "B", "storey": "L"}).created_ids.bootstrap
+    with model.transaction() as tx:
+        solids = tx.add_swept_solids({
+            "profile_kinds": bytes([slopifc.IfcProfileKind.CIRCLE_HOLLOW, slopifc.IfcProfileKind.RECTANGLE_HOLLOW]),
+            "profile_parameters": [[0.2, 0.02, 0, 0], [0.4, 0.3, 0.02, 0]],
+            "placements": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+            "kinds": bytes([0, 0]),
+            "directions": [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+            "depths_or_angles": [2.0, 2.0],
+        }).row_ids
+        tx.add_products({"type_names": ["IfcElementAssembly"], "names": ["Asm"], "placements": [[0.0, 0.0, 0.0]],
+                         "containers": [ids.storey], "body_context": ids.body_context, "items": [], "item_offsets": [0, 0],
+                         "random_bytes": bytes(range(32))})
+        s1 = tx.add_products({"kinds": bytearray([8]), "placements": [[0.0, 0.0, 0.0]], "containers": [ids.storey],
+                              "body_context": ids.body_context, "items": [solids[0]], "item_offsets": [0, 1]}).row_ids[0]
+        tx.add_products({"kinds": bytes([8]), "placements": [[0.0, 0.0, 0.0]], "containers": [s1],
+                         "body_context": ids.body_context, "items": [solids[1]], "item_offsets": [0, 1]})
+        tx.add_products({"type_names": ["IfcSurfaceFeature"], "placements": [[0.0, 0.0, 0.0]], "containers": [ids.storey],
+                         "body_context": ids.body_context, "items": [solids[0]], "item_offsets": [0, 1]})
+        # #73: B-spline profile outline
+        new = lambda kind, *a: Ref(tx.create_typed(kind, a))
+        pt = lambda x, y: new("IfcCartesianPoint", [float(x), float(y)])
+        bs = new("IfcBSplineCurveWithKnots", 2, [pt(0, 0), pt(1, 0), pt(1, 1), pt(0, 1), pt(0, 0)],
+                 Enumeration("UNSPECIFIED"), True, False, [3, 1, 1, 3], [0.0, 0.33, 0.66, 1.0], Enumeration("UNSPECIFIED"))
+        prof = new("IfcArbitraryClosedProfileDef", Enumeration("AREA"), None, bs)
+        bs_solid = new("IfcExtrudedAreaSolid", prof, None, new("IfcDirection", [0.0, 0.0, 1.0]), 1.0)
+        tx.add_products({"type_names": ["IfcPlate"], "placements": [[2.0, 0.0, 0.0]], "containers": [ids.storey],
+                         "body_context": ids.body_context, "items": [bs_solid.express_id], "item_offsets": [0, 1]})
+    bulk_path = tmp_path / "bulk.ifc"
+    model.save(bulk_path)
+    model.close()
+    with slopifc.open(bulk_path) as f:
+        g = f.prepare_geometry(slopifc.GeometryOptions(diagnostics="best_effort", diagnostic_capacity=9))
+        assert g.products.left_out == 0
+        assert g.products.emitted == 2  # IfcSurfaceFeature + B-spline IfcPlate (spaces are non-building scope)
+
+    # #56: strict mode names the swept-disk intersection-pair limit.
+    model = slopifc.create("IFC4")
+    boot = model.bootstrap("Limit", spatial={"site": "S", "building": "B", "storey": "G"}).created_ids.bootstrap
+    with model.transaction() as tx:
+        new = lambda what, *a: Ref(tx.create_typed(what, a))
+        axes = new("IfcAxis2Placement3D", new("IfcCartesianPoint", [0.0, 0.0, 0.0]), None, None)
+        points = [[math.cos(i * math.pi / 18), math.sin(i * math.pi / 18), i / 360] for i in range(2830)]
+        disk = new("IfcSweptDiskSolid", new("IfcIndexedPolyCurve", new("IfcCartesianPointList3D", points), None, None), 0.02, None, None, None)
+        shape = new("IfcProductDefinitionShape", None, None, [new("IfcShapeRepresentation", Ref(boot.body_context), "Body", "SolidModel", [disk])])
+        prod = new("IfcBuildingElementProxy", slopifc.generate_global_id(), None, None, None, None, new("IfcLocalPlacement", None, axes), shape, None, None)
+        new("IfcRelContainedInSpatialStructure", slopifc.generate_global_id(), None, None, None, [prod], Ref(boot.storey))
+    lim_path = tmp_path / "lim.ifc"
+    model.save(lim_path)
+    model.close()
+    with slopifc.open(lim_path) as f:
+        with pytest.raises(slopifc.GeometryError, match=r"swept-disk intersection-pair limit"):
+            f.prepare_geometry(slopifc.GeometryOptions(diagnostics="strict"))

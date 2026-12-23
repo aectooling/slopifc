@@ -77,6 +77,9 @@ public enum IfcClashKind { Hard, Clearance }
 /// <see cref="IfcClashOptions.MaxClashes"/> cut the list short.</summary>
 public sealed record IfcClashReport(IReadOnlyList<IfcClash> Clashes, bool Partial, ulong Work, string RawJson)
 {
+    /// <summary>Broad-phase overlapping candidate pairs skipped by the active <c>Ignore*</c> rules (not confirmed clashes).</summary>
+    public ulong ExcludedPairs { get; init; }
+
     internal static IfcClashReport Parse(string json)
     {
         using var document = JsonDocument.Parse(json);
@@ -91,7 +94,11 @@ public sealed record IfcClashReport(IReadOnlyList<IfcClash> Clashes, bool Partia
                 Point(f.GetProperty("contact_point")), Point(bounds[0]), Point(bounds[1]),
                 f.GetProperty("containment").GetBoolean(), Point(f.GetProperty("witness_a")), Point(f.GetProperty("witness_b")));
         }).ToArray();
-        return new(clashes, root.GetProperty("partial").GetBoolean(), root.GetProperty("work").GetUInt64(), json);
+        var excludedPairs = root.TryGetProperty("excluded_pairs", out var excluded) ? excluded.GetUInt64() : 0UL;
+        return new(clashes, root.GetProperty("partial").GetBoolean(), root.GetProperty("work").GetUInt64(), json)
+        {
+            ExcludedPairs = excludedPairs,
+        };
     }
 
     private static double[] Point(JsonElement e) => e.EnumerateArray().Select(v => v.GetDouble()).ToArray();

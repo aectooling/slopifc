@@ -441,6 +441,7 @@ pub const Report = struct {
     /// zero when unknown. Kept even when detail storage is exhausted.
     failure_product_id: u64 = 0,
     failure_item_id: u64 = 0,
+    failure_detail: Detail = .unspecified,
     /// Last committed walk, also copied by render instances for final validation.
     /// Internal off-mode accounting needs outcomes, never detailed aggregation.
     capture_details: bool = true,
@@ -483,15 +484,24 @@ pub const Report = struct {
         issues.addDetail(reason, detail, 0);
         self.recordAt(product_id, location, issues, prior);
         self.fatal(reason);
-        self.attribute(product_id, location.item_id);
+        self.attributeDetail(product_id, location.item_id, detail);
     }
     /// Keep the first known product/item for a terminal error.
     pub fn attribute(self: *Report, product_id: u64, item_id: u64) void {
+        self.attributeDetail(product_id, item_id, .unspecified);
+    }
+    pub fn attributeDetail(self: *Report, product_id: u64, item_id: u64, detail: Detail) void {
         self.lock();
         defer self.mutex.unlock();
-        if (self.failure_product_id != 0) return;
+        if (self.failure_product_id != 0) {
+            if (self.failure_product_id == product_id and self.failure_detail == .unspecified and detail != .unspecified) {
+                self.failure_detail = detail;
+            }
+            return;
+        }
         self.failure_product_id = product_id;
         self.failure_item_id = item_id;
+        self.failure_detail = detail;
     }
     /// Best effort excludes every instance of a product whose geometry failed
     /// final render validation, or a per-product limit, after its walk was
@@ -643,6 +653,7 @@ pub const Report = struct {
             self.failure = reason;
             self.failure_product_id = source.failure_product_id;
             self.failure_item_id = source.failure_item_id;
+            self.failure_detail = source.failure_detail;
         }
         self.mutex.unlock();
         self.observeProduct(id, outcome, exported);
@@ -779,12 +790,14 @@ pub const Product = struct {
             self.counts.failed_items += 1;
             self.current_counted = true;
         }
-        var issues: Issues = .{};
-        issues.addDetail(reason, switch (reason) {
+        const detail: Detail = switch (reason) {
             .invalid_geometry => self.abort_detail,
             .resource_limit => self.limit_detail,
             else => defaultDetail(reason),
-        }, 0);
+        };
+        if (self.report.mode == .strict) self.report.attributeDetail(self.id, self.current_item, detail);
+        var issues: Issues = .{};
+        issues.addDetail(reason, detail, 0);
         self.record(self.current_item, issues);
     }
 

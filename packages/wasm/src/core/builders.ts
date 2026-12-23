@@ -4,7 +4,7 @@ import type { IfcCreatedIdRange, IfcTriangleMeshMetrics, IfcTriangleMeshOptions 
 
 /** Profile kinds for `IfcSweptSolidColumns.profileKinds`. `polyline` takes its outline and
  * voids from the ring columns. */
-export const IfcProfileKind = { rectangle: 0, circle: 1, iShape: 2, polyline: 3 } as const
+export const IfcProfileKind = { rectangle: 0, circle: 1, iShape: 2, polyline: 3, circleHollow: 4, rectangleHollow: 5 } as const
 /** Sweep kinds for `IfcSweptSolidColumns.kinds`. */
 export const IfcSweepKind = { extrusion: 0, revolution: 1 } as const
 /** Product kinds for `IfcProductColumns.kinds`. IFC2X3 writes furniture as IfcFurnishingElement. */

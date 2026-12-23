@@ -2881,7 +2881,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             var best: ?[3]f64 = null;
             var fewest: usize = std.math.maxInt(usize);
             const fixed_frame = if (context.frame) |frame| frame.fixed else false;
-            var widths: []const f64 = if (coordinate_to_origin and exclude_failed_products and !fixed_frame) &.{ 65536, 32768, 16384 } else &.{};
+            var widths: []const f64 = if (coordinate_to_origin and exclude_failed_products and !fixed_frame) &.{ 65536, 32768, 16384, 8192, 4096 } else &.{};
             matrix_frame: while (true) {
                 for (temp_instances.items) |instance| {
                     var failure_detail: geom.diagnostics.Detail = .precision_loss;

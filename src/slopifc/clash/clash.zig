@@ -6,9 +6,9 @@ const narrow = @import("narrow.zig");
 const Tree = @import("bvh.zig").Tree;
 const Box = types.Box;
 pub const Scene = struct { meshes: []const types.Mesh, products: []const types.Product, excluded: exclusions.Index };
-pub const Result = struct { rows: []report.Finding, partial: bool, work: u64 };
+pub const Result = struct { rows: []report.Finding, partial: bool, work: u64, excluded_pairs: u64 = 0 };
 const ElementKey = struct { ma: u32, mb: u32, a: u64, b: u64 };
-noinline fn shape(s: Scene, p: types.Product, origin: types.V, trees: []?Tree, arena: std.mem.Allocator, c: *types.Control) !narrow.Shape {
+noinline fn shape(s: Scene, p: types.Product, origin: types.V, trees: []?Tree, comps: []?narrow.Components, arena: std.mem.Allocator, c: *types.Control) !narrow.Shape {
     const mesh = s.meshes[p.geometry];
     const n = mesh.indices.len / 3;
     if (n >= 16 and trees[p.geometry] == null) {
@@ -21,7 +21,7 @@ noinline fn shape(s: Scene, p: types.Product, origin: types.V, trees: []?Tree, a
     }
     var matrix = p.matrix;
     matrix.offset += p.origin - origin;
-    return .{ .mesh = mesh, .m = matrix, .tree = trees[p.geometry], .flipped = matrix.determinant() < 0 };
+    return .{ .mesh = mesh, .m = matrix, .tree = trees[p.geometry], .flipped = matrix.determinant() < 0, .comps_slot = &comps[p.geometry], .cache_alloc = arena };
 }
 // Allocators are job-owned. Scratch dies on return. The result and its UUIDs
 // live in the caller's result arena.
@@ -33,6 +33,8 @@ pub noinline fn run(result: std.mem.Allocator, scratch: std.mem.Allocator, s: Sc
     var seen: std.AutoHashMapUnmanaged(ElementKey, usize) = .{};
     const trees = try alloc.alloc(?Tree, s.meshes.len);
     @memset(trees, null);
+    const comps = try alloc.alloc(?narrow.Components, s.meshes.len);
+    @memset(comps, null);
     const boxes = try alloc.alloc(Box, s.products.len);
     var origin: types.V = @splat(types.inf);
     for (s.products) |p| origin = @min(origin, p.origin);
@@ -58,6 +60,7 @@ pub noinline fn run(result: std.mem.Allocator, scratch: std.mem.Allocator, s: Sc
         masks[i] = mask;
     }
     var partial = false;
+    var excluded_pairs: u64 = 0;
     outer: for (s.products, 0..) |prod, i| {
         const desired = ((prod.set & 1) << 1) | ((prod.set & 2) >> 1);
         if (cross_set and desired == 0) continue;
@@ -79,13 +82,17 @@ pub noinline fn run(result: std.mem.Allocator, scratch: std.mem.Allocator, s: Sc
             for (tree.ids[node.first..][0..node.count]) |j| {
                 if (i >= j or boxes[i].distance(boxes[j]) > limit) continue;
                 const other = s.products[j];
-                if (s.excluded.excludes(prod, other, c.req.exclusion_flags)) continue;
                 if (cross_set and desired & other.set == 0) continue;
+                if (prod.model == other.model and prod.id == other.id) continue;
+                if (s.excluded.excludes(prod, other, c.req.exclusion_flags)) {
+                    excluded_pairs += 1;
+                    continue;
+                }
                 const swap = prod.model > other.model or (prod.model == other.model and prod.id > other.id);
                 const a = if (swap) other else prod;
                 const b = if (swap) prod else other;
-                const sa = try shape(s, a, origin, trees, alloc, c);
-                const sb = try shape(s, b, origin, trees, alloc, c);
+                const sa = try shape(s, a, origin, trees, comps, alloc, c);
+                const sb = try shape(s, b, origin, trees, comps, alloc, c);
                 const h = try narrow.inspect(scratch, sa, sb, c);
                 const hard = h.depth > 0 and h.depth >= c.req.hard_tolerance_m;
                 const kind: report.Kind = if (hard and c.req.flags & 1 != 0) .hard else if (!hard and h.closest.sq < limit) .clearance else continue;
@@ -111,7 +118,7 @@ pub noinline fn run(result: std.mem.Allocator, scratch: std.mem.Allocator, s: Sc
     }
     if (c.poll) |poll| if (poll()) return error.Cancelled;
     std.sort.heap(report.Finding, rows.items, {}, report.Finding.less);
-    return .{ .rows = rows.items, .partial = partial, .work = c.work };
+    return .{ .rows = rows.items, .partial = partial, .work = c.work, .excluded_pairs = excluded_pairs };
 }
 
 /// The renderer emits adjacent geometry rows per colour, with matching

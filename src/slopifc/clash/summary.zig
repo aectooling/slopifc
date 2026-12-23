@@ -21,7 +21,7 @@ pub const ModelDigest = struct {
         return a.model_id < b.model_id;
     }
 };
-pub const Summary = struct { version: u32 = 1, hard: u32, clearance: u32, partial: bool, peak_bytes: u64, ingest_ns: u64 = 0, detect_ns: u64 = 0, model_digests: []const ModelDigest = &.{}, by_storey: []Storey, by_discipline: []Discipline, by_element: []Element };
+pub const Summary = struct { version: u32 = 1, hard: u32, clearance: u32, excluded_pairs: u64 = 0, partial: bool, peak_bytes: u64, ingest_ns: u64 = 0, detect_ns: u64 = 0, model_digests: []const ModelDigest = &.{}, by_storey: []Storey, by_discipline: []Discipline, by_element: []Element };
 const Mode = enum { storey, element };
 const Order = struct {
     rows: []const r.Finding,

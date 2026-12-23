@@ -287,6 +287,36 @@ const Reader = struct {
             var s = Segment{ .a = vec.add(basis.origin, x), .b = undefined, .domain = span / factor, .arc = .{ .center = basis.origin, .x = x, .normal = vec.scale(basis.z, if (sense_value) @as(f64, 1) else -1), .span = span } };
             s.b = s.point(1);
             try r.append(s);
+        } else if (e.isType("IFCBSPLINECURVEWITHKNOTS") or e.isType("IFCRATIONALBSPLINECURVEWITHKNOTS")) {
+            const Curve = @import("nurbs.zig").Curve;
+            if (e.enumAt(4)) |v| if (std.ascii.eqlIgnoreCase(v, ".T.")) return r.bad(e.id, .self_intersecting_loop);
+            var arena = std.heap.ArenaAllocator.init(r.alloc);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const spline = try Curve.read(r.file, a, e);
+            for (e.listAt(1).?) |cp| _ = try r.point(cp.value);
+            var work: @import("work.zig").Work = .{};
+            var params: std.ArrayListUnmanaged(f64) = .empty;
+            const length_scale = @import("../units.zig").resolveLength(r.file).scale_to_metres;
+            const sagitta = if (std.math.isFinite(length_scale) and length_scale > 0) 0.0005 / length_scale else 0.0005;
+            var spans = spline.basis.spans();
+            while (spans.next()) |span| {
+                const used = r.segments.items.len;
+                if (used >= 4096) return error.GeometryTooLarge;
+                params.clearRetainingCapacity();
+                try spline.divide(a, &work, &params, span[0], span[1], .{ .turn = std.math.pi / 32.0, .sagitta = sagitta, .count = 4096 - used });
+                const span_idx = spline.basis.find(span[0]);
+                var prev = spline.on(span_idx, span[0]).point;
+                for (0..params.items.len + 1) |i| {
+                    const u = if (i < params.items.len) params.items[i] else span[1];
+                    const next = spline.on(span_idx, u).point;
+                    const d = vec.distance(prev, next);
+                    if (d > 0) {
+                        try r.append(.{ .a = prev, .b = next, .domain = d });
+                        prev = next;
+                    }
+                }
+            }
         } else {
             const Schema = @import("../schema/metadata.zig").Schema;
             if (Schema.forName(r.file.header.schemaName() orelse "")) |schema| {

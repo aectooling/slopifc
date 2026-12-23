@@ -714,7 +714,7 @@ test "bulk products resolve named classes and reject invalid attributes across s
         }
         if (schema == .ifc4x3_add2) {
             const original = row[0];
-            row[0] = .{ .string = "IfcSurfaceFeature" };
+            row[0] = .{ .string = "IfcProjectionElement" };
             row[3] = .omitted;
             const unsupported = try edit.values.encode(t.allocator, rows);
             defer t.allocator.free(unsupported);

@@ -280,10 +280,21 @@ fn prepareSelectedImpl(handle: u32, flags: u32, selected: ?[]const u64) i32 {
                 error.OutOfMemory => outOfMemory(),
                 error.Parse => if (model.projection_file) |file| unreadableRecord(file) else fail(.parse, "could not parse IFC geometry input", .{}),
                 // Render byte/count limits, or a strict per-product work limit.
-                error.GeometryTooLarge => if (failure.product_id != 0)
-                    fail(.range, "geometry preparation exceeded a resource limit at IFC #{d} (item #{d})", .{ failure.product_id, failure.item_id })
-                else
-                    fail(.range, "geometry preparation exceeded a resource limit", .{}),
+                error.GeometryTooLarge => blk: {
+                    const desc: ?[]const u8 = switch (failure.detail) {
+                        .product_scratch_limit => "96 MiB per-product scratch limit",
+                        .product_mesh_limit => "128 MiB per-product mesh limit",
+                        .sweep_intersection_limit => "swept-disk intersection-pair limit (about 2,828 segments)",
+                        else => null,
+                    };
+                    if (failure.product_id != 0) {
+                        break :blk if (desc) |d|
+                            fail(.range, "geometry preparation exceeded {s} at IFC #{d} (item #{d})", .{ d, failure.product_id, failure.item_id })
+                        else
+                            fail(.range, "geometry preparation exceeded a per-product resource limit at IFC #{d} (item #{d}); adjust curveQuality or select fewer products", .{ failure.product_id, failure.item_id });
+                    }
+                    break :blk fail(.range, "geometry preparation exceeded the 512 MiB render data limit; adjust curveQuality, select fewer products or use iterGeometry", .{});
+                },
                 else => if (failure.product_id != 0)
                     fail(.geometry, "geometry preparation failed: {s} at IFC #{d} (item #{d})", .{ @errorName(err), failure.product_id, failure.item_id })
                 else
@@ -310,6 +321,7 @@ fn prepareSelectedImpl(handle: u32, flags: u32, selected: ?[]const u64) i32 {
 const GeometryFailure = struct {
     product_id: u64 = 0,
     item_id: u64 = 0,
+    detail: geometry_report.diagnostics.Detail = .unspecified,
 };
 
 fn buildRender(model: *Model, flags: u32, selected: ?[]const u64, failure: *GeometryFailure) render_impl.BuildError!void {
@@ -319,7 +331,7 @@ fn buildRender(model: *Model, flags: u32, selected: ?[]const u64, failure: *Geom
     var unreported: geometry_report.diagnostics.Report = .{};
     const report = if (model.geometry_diagnostics) |owned| &owned.report else &unreported;
     var result = render_impl.buildSelectedReportedQuality(abi_allocator, geom_file, model, flags, null, selected, report, model.curve_quality_options, .{}) catch |err| {
-        failure.* = .{ .product_id = report.failure_product_id, .item_id = report.failure_item_id };
+        failure.* = .{ .product_id = report.failure_product_id, .item_id = report.failure_item_id, .detail = report.failure_detail };
         return switch (err) {
             error.Cancelled => unreachable,
             else => |e| e,

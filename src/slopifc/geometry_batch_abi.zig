@@ -82,7 +82,7 @@ pub export fn slopifc_native_geometry_iterator_next(handle: ?*Handle, out: ?*?*b
     const output = out orelse return fail(error.InvalidOptions);
     output.* = null;
     const self = handle orelse return fail(error.InvalidOptions);
-    output.* = self.iterator.next() catch |err| return fail(err);
+    output.* = self.iterator.next() catch |err| return abi.failBatch(err, &self.iterator.report);
     return success();
 }
 pub export fn slopifc_native_geometry_iterator_cancel(handle: ?*Handle) void {

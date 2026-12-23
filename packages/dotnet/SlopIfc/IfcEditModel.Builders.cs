@@ -5,7 +5,7 @@ namespace SlopIfc;
 /// <summary>Byte codes for IfcSweptSolidColumns.ProfileKinds.</summary>
 public static class IfcProfileKind
 {
-    public const byte Rectangle = 0, Circle = 1, IShape = 2, Polyline = 3;
+    public const byte Rectangle = 0, Circle = 1, IShape = 2, Polyline = 3, CircleHollow = 4, RectangleHollow = 5;
 }
 
 /// <summary>Byte codes for IfcSweptSolidColumns.SweepKinds.</summary>

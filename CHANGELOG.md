@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Python bulk builders pass `bytes`, `bytearray` and byte `memoryview` columns directly without element-by-element checks, and `create_typed_many` packs attributes and reuses a scratch decode arena (#111, #112).
+- Clash containment checks weld connected components once per mesh instead of casting a ray for every triangle corner, and expose named `ignore*` switches plus `excluded_pairs` in TypeScript and .NET (#106, #108).
+- Thin sloped parts far from the model middle and `IfcSectionedSolidHorizontal` solids starting just before an alignment joint are no longer dropped due to float32 quantization (#52, #109).
+- Strict and batch geometry errors name the per-product limit reached (`product_scratch_limit`, `product_mesh_limit`, `sweep_intersection_limit`), and TypeScript transaction and bulk-builder errors report offending enum values, expected/received reference types, abstract types, arity counts and columns (#56, #107).
+- Bulk builders accept empty-representation assemblies, `IfcSurfaceFeature`, nested spaces, hollow circular/rectangular swept profiles, `IfcPolygonalFaceSet`, CSG primitives and sectioned solids; 2D B-spline profiles and composite B-spline rails are now drawn (#62, #73, #90).
 - Rounded piers and outlines with very short edges now retain their extrusion when endpoint rounding stays within model precision (#79, #101).
 - Geometry preparation avoids repeated precision checks on distant swept disks and uses less memory for large excavation cuts (#100, #102).
 - Large spline faces can retry with coarser display sampling and report the reduced quality. Product diagnostics distinguish scratch, mesh and swept-disk intersection limits (#103, #56).

@@ -903,6 +903,48 @@ fn closedCurveLoop2D(file: *const IfcFile, alloc: std.mem.Allocator, curve: Enti
     return try out.toOwnedSlice(alloc);
 }
 
+fn bsplinePoints2D(file: *const IfcFile, alloc: std.mem.Allocator, curve: EntityInstance, out: *std.ArrayListUnmanaged(V2), quality: ?curve_quality.Resolved, boundary: ?*Boundary) Error!void {
+    const Curve = @import("nurbs.zig").Curve;
+    if (boundary) |b| {
+        if (curve.listAt(1)) |cps| for (cps) |cp| {
+            const ref_id = cp.value.asRef() orelse {
+                b.reject(.invalid_point, curve.id);
+                break;
+            };
+            if (!planarPoint(file, ref_id)) {
+                b.reject(.invalid_point, curve.id);
+                break;
+            }
+        };
+    }
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const spline = try Curve.read(file, scratch, curve);
+    var work: @import("work.zig").Work = .{};
+    var params: std.ArrayListUnmanaged(f64) = .empty;
+    const length_scale = units.resolveLength(file).scale_to_metres;
+    const default_sagitta = if (std.math.isFinite(length_scale) and length_scale > 0) 0.0005 / length_scale else 0.0005;
+    const cap: usize = if (quality) |q| @min(q.max_segments, 4096) else 4096;
+    const turn: f64 = if (quality) |q| q.max_angle else 0.1;
+    const sagitta: f64 = if (quality) |q| q.chord_error orelse default_sagitta else default_sagitta;
+    var spans = spline.basis.spans();
+    var emitted: usize = 0;
+    while (spans.next()) |span| {
+        if (emitted >= cap) return error.GeometryTooLarge;
+        params.clearRetainingCapacity();
+        try spline.divide(scratch, &work, &params, span[0], span[1], .{ .turn = turn, .sagitta = sagitta, .count = cap - emitted });
+        const index = spline.basis.find(span[0]);
+        const start_i: usize = if (emitted == 0) 0 else 1;
+        for (start_i..params.items.len + 2) |i| {
+            const u = if (i == 0) span[0] else if (i > params.items.len) span[1] else params.items[i - 1];
+            const pt = spline.on(index, u).point;
+            try out.append(alloc, .{ pt[0], pt[1] });
+            emitted += 1;
+        }
+    }
+}
+
 fn collectCurveLoop2D(file: *const IfcFile, alloc: std.mem.Allocator, curve: EntityInstance, out: *std.ArrayListUnmanaged(V2), issues: ?*diagnostics.Issues, quality: ?curve_quality.Resolved, boundary: ?*Boundary) Error!void {
     if (curve.isType("IFCCOMPOSITECURVE")) {
         try compositeCurveLoop2D(file, alloc, curve, out, issues, quality, boundary);
@@ -913,6 +955,8 @@ fn collectCurveLoop2D(file: *const IfcFile, alloc: std.mem.Allocator, curve: Ent
     } else if (isConic(curve)) {
         if (boundary) |b| if (!planarPlacement(file, curve)) b.reject(.invalid_point, curve.id);
         try conicPoints2D(file, alloc, curve, out, quality);
+    } else if (curve.isType("IFCBSPLINECURVEWITHKNOTS") or curve.isType("IFCRATIONALBSPLINECURVEWITHKNOTS")) {
+        try bsplinePoints2D(file, alloc, curve, out, quality, boundary);
     } else {
         return error.UnsupportedEntity;
     }
@@ -1215,6 +1259,8 @@ fn curveForwardPoints2D(file: *const IfcFile, alloc: std.mem.Allocator, curve: E
         } else return error.UnsupportedEntity;
     } else if (curve.isType("IFCINDEXEDPOLYCURVE")) {
         try indexedPolyCurvePoints2D(file, alloc, curve, out, issues, quality, boundary);
+    } else if (curve.isType("IFCBSPLINECURVEWITHKNOTS") or curve.isType("IFCRATIONALBSPLINECURVEWITHKNOTS")) {
+        try bsplinePoints2D(file, alloc, curve, out, quality, boundary);
     } else {
         return error.UnsupportedEntity;
     }
@@ -2177,8 +2223,8 @@ pub const LinearPlacementCache = struct {
     identity_parent: ?u64 = null,
     // A bounded working set accommodates interleaved placement chains from
     // several workers. Eviction and lock contention only cost another walk.
-    chains: [16]?Entry = @splat(null),
-    hints: [16]std.atomic.Value(usize) = @splat(.init(0)),
+    chains: [128]?Entry = @splat(null),
+    hints: [128]std.atomic.Value(usize) = @splat(.init(0)),
 
     const Chain = union(enum) {
         translation: ExactTranslation,
@@ -2188,7 +2234,7 @@ pub const LinearPlacementCache = struct {
     // IFC generators often allocate IDs at a fixed stride. Mix the high
     // bits into the index so the same stride does not evict every entry.
     fn slot(id: u64) usize {
-        return @intCast((id *% 0x9e3779b97f4a7c15) >> 60);
+        return @intCast((id *% 0x9e3779b97f4a7c15) >> 57);
     }
 
     fn chain(self: *LinearPlacementCache, id: u64) ?Chain {

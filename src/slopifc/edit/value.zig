@@ -260,19 +260,23 @@ pub const DecodedAttributes = struct {
         self.arena.deinit();
     }
 };
-pub fn decodeAttributes(a: std.mem.Allocator, input: []const u8) !DecodedAttributes {
-    var arena = std.heap.ArenaAllocator.init(a);
-    errdefer arena.deinit();
-    const owned = try arena.allocator().dupe(u8, input);
-    var reader: Reader = .{ .input = owned, .a = arena.allocator() };
+pub fn decodeAttributesInto(a: std.mem.Allocator, input: []const u8) ![]const Value {
+    var reader: Reader = .{ .input = input, .a = a };
     const count = try reader.number(u32);
-    if (count > owned.len - reader.pos) return error.MalformedValue;
-    const attributes = try arena.allocator().alloc(Value, count);
+    if (count > input.len - reader.pos) return error.MalformedValue;
+    const attributes = try a.alloc(Value, count);
     for (attributes) |*attribute| {
         attribute.* = try reader.value(0);
         try validate(attribute.*, 0);
     }
-    if (reader.pos != owned.len) return error.MalformedValue;
+    if (reader.pos != input.len) return error.MalformedValue;
+    return attributes;
+}
+pub fn decodeAttributes(a: std.mem.Allocator, input: []const u8) !DecodedAttributes {
+    var arena = std.heap.ArenaAllocator.init(a);
+    errdefer arena.deinit();
+    const owned = try arena.allocator().dupe(u8, input);
+    const attributes = try decodeAttributesInto(arena.allocator(), owned);
     return .{ .arena = arena, .attributes = attributes };
 }
 const Reader = struct {

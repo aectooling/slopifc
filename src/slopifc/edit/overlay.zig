@@ -69,7 +69,7 @@ pub const Operation = enum { create, replace, delete };
 /// camel-case names, such as `placements.axes`; entity is 0 when no ID applies.
 /// `ring` indexes the swept-solid ring offsets column (the batch-wide ring
 /// index, not the ring's position within its row).
-pub const BuilderFailure = struct { row: ?u32 = null, column: []const u8 = "", entity: u64 = 0, required_bytes: u64 = 0, ring: ?u32 = null, table_row: ?u32 = null };
+pub const BuilderFailure = struct { row: ?u32 = null, column: []const u8 = "", entity: u64 = 0, entity_type: []const u8 = "", detail: []const u8 = "", required_bytes: u64 = 0, ring: ?u32 = null, table_row: ?u32 = null };
 pub const Change = struct { entity: u64, row: u32, previous: State, next: State, operation: Operation, revision: u64 = 0 };
 pub const Summary = struct {
     revision: u64,

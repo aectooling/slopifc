@@ -235,6 +235,10 @@ noinline fn failure(model: *models.Model, err: anyerror, builder: Builder) i32 {
     const detail: construct.Failure = if (model.overlay) |overlay| overlay.last_builder_failure orelse .{} else .{};
     var entity_buffer: [32]u8 = undefined;
     const entity = if (detail.entity == 0) "" else std.fmt.bufPrint(&entity_buffer, "; entity #{d}", .{detail.entity}) catch "";
+    const entity_type_prefix = if (detail.entity_type.len == 0) "" else "; entity_type ";
+    const entity_type_text = detail.entity_type[0..@min(detail.entity_type.len, 64)];
+    const received_prefix = if (detail.detail.len == 0) "" else "; received_kind ";
+    const received_text = detail.detail[0..@min(detail.detail.len, 64)];
     var row_buffer: [32]u8 = undefined;
     const row = if (detail.row) |index| std.fmt.bufPrint(&row_buffer, "; request_index {d}", .{index}) catch "" else "";
     var entropy_buffer: [48]u8 = undefined;
@@ -246,8 +250,8 @@ noinline fn failure(model: *models.Model, err: anyerror, builder: Builder) i32 {
         if (detail.table_row) |index| std.fmt.bufPrint(&table_buffer, "; table_row {d}", .{index}) catch "" else ""
     else
         "";
-    return mem.fail(if (builder == .analytic_breps) brepStatus(err) else editing.failureStatus(err), "edit: {s}; builder {s}{s}{s}{s}{s}{s}{s}{s}", .{
-        @errorName(err), @tagName(builder), row, if (detail.column.len == 0) "" else "; column ", detail.column, ring, entity, entropy, table_row,
+    return mem.fail(if (builder == .analytic_breps) brepStatus(err) else editing.failureStatus(err), "edit: {s}; builder {s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
+        @errorName(err), @tagName(builder), row, if (detail.column.len == 0) "" else "; column ", detail.column, ring, entity, entity_type_prefix, entity_type_text, received_prefix, received_text, entropy, table_row,
     });
 }
 

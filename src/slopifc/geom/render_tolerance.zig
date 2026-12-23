@@ -172,7 +172,10 @@ fn acceptableImpl(vertices: []const f32, indices: []const u32, stride: usize, of
         if (!std.math.isFinite(orientation)) return false;
         const longest = r.maxF64(vec.length(e0), r.maxF64(vec.length(e1), vec.length(e2)));
         if (orientation > 0) {
-            if (vec.length(expected) > 2 * displacement_metres * longest) {
+            // A triangle whose altitude is smaller than (2 * displacement) / tan(5 deg)
+            // can legitimately tilt more than 5 deg under legal <= displacement_metres
+            // binary32 corner quantization without losing thickness or flipping.
+            if (vec.length(expected) * 0.087488663525924 > 2 * displacement_metres * longest) {
                 const sideways = vec.length(vec.cross(expected, emitted));
                 if (!std.math.isFinite(sideways) or sideways > 0.087488663525924 * orientation) return false;
             }

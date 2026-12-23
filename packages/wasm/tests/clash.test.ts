@@ -452,4 +452,50 @@ ENDSEC;END-ISO-10303-21;`
       expect(again.bytes).toEqual(exported.bytes)
     }
   })
+  it('exposes named ignore* switches, reports excluded_pairs and keeps bent-cable containment fast', async () => {
+    const runtime = await createSlopIfc({ wasmBinary })
+    const asmSource = wall.replace('#21=IFCWALL', "#77=IFCRELAGGREGATES('A',$,$,$,#20,(#21));\n#21=IFCWALL")
+    const session = await runtime.openSession(new TextEncoder().encode(asmSource), { worker: false })
+    try {
+      await session.prepareSnapshot()
+      const def = await session.detectClashes({ mode: 'hard' })
+      expect(def.rows).toHaveLength(0)
+      expect(def.summary.excluded_pairs).toBe(1)
+      const intra = await session.detectClashes({ mode: 'hard', ignoreSameAssembly: false })
+      expect(intra.rows).toHaveLength(1)
+      expect(intra.summary.excluded_pairs).toBe(0)
+      await expect(session.detectClashes({ exclusionFlags: 23, ignoreSameAssembly: false })).rejects.toThrow(/Cannot combine exclusionFlags/)
+    } finally {
+      session.dispose()
+    }
+
+    // #108: parallel bent cables do not blow the work budget with checkContainment enabled.
+    const model = await runtime.createModel({ schema: 'IFC4', timestamp: '2026-01-01T00:00:00' })
+    const ids = model.edit.bootstrap({ projectName: 'P', spatial: { site: 'S', building: 'B', storey: 'G' } })
+    const text = (value: string) => ({ kind: 'string' as const, value })
+    const real = (value: number) => ({ kind: 'real64' as const, value })
+    const list = (values: any[]) => ({ kind: 'list' as const, values })
+    const ref = (expressID: bigint) => ({ kind: 'ref' as const, expressID })
+    model.edit.transaction(tx => {
+      const cables = Array.from({ length: 50 }, (_, i) => {
+        const y = 0.014 * i
+        const pts = [[0, y, 0], [20 - y, y, 0], [20 - y, 20, 0]]
+        const line = tx.createTyped('IfcPolyline', { Points: list(pts.map(p => ref(tx.createTyped('IfcCartesianPoint', { Coordinates: list(p.map(real)) })))) })
+        const disk = tx.createTyped('IfcSweptDiskSolid', { Directrix: ref(line), Radius: real(0.005) })
+        const body = tx.createTyped('IfcShapeRepresentation', { ContextOfItems: ref(ids.bodyContext), RepresentationIdentifier: text('Body'), RepresentationType: text('AdvancedSweptSolid'), Items: list([ref(disk)]) })
+        const shape = tx.createTyped('IfcProductDefinitionShape', { Representations: list([ref(body)]) })
+        return ref(tx.createTyped('IfcCableSegment', { GlobalId: text(model.edit.generateGlobalId()), Name: text(`Cable ${i}`), Representation: ref(shape) }))
+      })
+      tx.createTyped('IfcRelContainedInSpatialStructure', { GlobalId: text(model.edit.generateGlobalId()), RelatedElements: list(cables), RelatingStructure: ref(ids.spatial!.storey) })
+    })
+    const cableSession = await runtime.openSession(model.edit.save(), { worker: false })
+    model.close()
+    try {
+      await cableSession.prepareSnapshot({ render: { curveQuality: { chordErrorMetres: 0.0002, maxAngleRadians: 0.21, maxSegments: 64 } } })
+      const res = await cableSession.detectClashes({ mode: 'hard', checkContainment: true, workBudget: 2_000_000 })
+      expect(res.rows).toHaveLength(0)
+    } finally {
+      cableSession.dispose()
+    }
+  })
 })

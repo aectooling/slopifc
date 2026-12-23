@@ -245,12 +245,24 @@ const Loft = struct {
         for (vertices, points) |*point, p| point.* = basis.transformPoint(.{ 0, p[0], p[1] });
     }
 
+    fn ringCoordScale(points: []const P, basis: Frame) f64 {
+        var scale: f64 = @max(@abs(basis.m[3]), @max(@abs(basis.m[7]), @abs(basis.m[11])));
+        for (points) |p| {
+            const v = basis.transformPoint(.{ 0, p[0], p[1] });
+            scale = @max(scale, @max(@abs(v[0]), @max(@abs(v[1]), @abs(v[2]))));
+        }
+        return scale;
+    }
+
     fn interval(self: *Loft, left: Section, right: Section, lf: Frame, rf: Frame, pending: *[]const f64) !void {
         var last = left;
         var frame0 = lf;
+        const right_scale = ringCoordScale(right.points, rf);
         while (pending.len != 0) {
             const station = pending.*[0];
-            const slack = 1e-11 * @max(1, station);
+            const coord_scale = @max(ringCoordScale(last.points, frame0), right_scale);
+            const f32_gap = 4 * @import("render_tolerance.zig").step(coord_scale);
+            const slack = @max(1e-11 * @max(1, @abs(station)), f32_gap);
             if (station >= right.station - slack) break;
             pending.* = pending.*[1..];
             if (station <= last.station + slack) continue;
