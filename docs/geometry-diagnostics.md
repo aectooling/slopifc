@@ -63,14 +63,15 @@ does not stop a file from opening through C, .NET, Python or WebAssembly:
 
 A product needs a record when its placement or its representation refers to it,
 directly or through other records. All other products are the same as in a file
-without the affected ones. Each product left out has the reason `invalid_geometry`
-with the detail `invalid_attribute`, and `sub_id` is the damaged record; batch
-reports only count it. A damaged opening leaves its host uncut
-(`opening_fallback`). A damaged relationship that cuts a product leaves it out,
-and one that aggregates products leaves out the parts, each with all parts below
-it. If its references are damaged too, it leaves out all products. A damaged project, unit assignment, unit or
-representation context leaves out all products. Names, colours, property sets and
-owner history leave out none.
+without the affected ones. Each product left out has the reason
+`invalid_geometry` with the detail `invalid_attribute`, and `sub_id` is the
+damaged record, or one of them if the product needs several; batch reports only
+count it. A damaged opening leaves its host uncut (`opening_fallback`). A
+damaged relationship that cuts a product leaves it out, and one that aggregates
+products leaves out the parts, each with all parts below it. If its references
+are damaged too, it leaves out all products. A damaged project, unit
+assignment, unit or representation context leaves out all products. Names,
+colours, property sets and owner history leave out none.
 
 In an edited model, an edit that replaces or deletes the damaged record repairs
 it. Preparation and refresh of an edited model are best effort.

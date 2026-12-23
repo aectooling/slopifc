@@ -385,6 +385,32 @@ test "another spelling and a link name the same destination" {
     try box.holds("Target.ifc", outcome.view.sha256);
 }
 
+test "a name with a wildcard is no other file" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var box = try Harness.init();
+    defer box.deinit();
+    try box.sandbox.dir.writeFile(io, .{ .sub_path = "out1.ifc", .data = "old" });
+    const owner = try model();
+    defer close(owner);
+    for ([_][]const u8{ "out?.ifc", "out*.ifc", "out>.ifc", "out<.ifc", "out1\"ifc" }) |leaf| {
+        const name = try box.name(leaf);
+        defer a.free(name);
+        errdefer std.debug.print("with {s}\n", .{leaf});
+        if (publication.publish(owner, name, .{})) |outcome| {
+            outcome.release();
+            return error.Saved;
+        } else |_| {}
+        if (publication.PathIdentity.capture(name)) |identity| {
+            identity.release();
+            return error.Found;
+        } else |_| {}
+        try box.sandbox.dir.access(io, "out1.ifc", .{});
+        const kept = try box.sandbox.dir.readFileAlloc(io, "out1.ifc", a, .unlimited);
+        defer a.free(kept);
+        try std.testing.expectEqualStrings("old", kept);
+    }
+}
+
 test "a save without memory leaves the old file and an unsaved model, or finishes" {
     var box = try Harness.init();
     defer box.deinit();

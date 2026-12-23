@@ -400,6 +400,26 @@ test "parts are left out when an opening of a whole above them is unknown" {
     }
 }
 
+test "a product is not left out for what only another one reaches through it" {
+    // The placement of #90 is the wall #91, whose owner history cannot be read.
+    var source: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer source.deinit();
+    try writeDamaged(&source.writer, "#90=IFCWALL('0123456789012345678900',$,'wall',$,$,#3,", "#98=IFCOWNERHISTORY(nan);\n#90=IFCWALL('0123456789012345678900',$,'wall',$,$,#91,");
+    const owner = std.mem.indexOf(u8, source.written(), "#91=IFCWALL('0123456789012345678901',$").?;
+    const bytes = try std.mem.replaceOwned(u8, std.testing.allocator, source.written()[owner..], "678901',$", "678901',#98");
+    defer std.testing.allocator.free(bytes);
+    const text = try std.mem.concat(std.testing.allocator, u8, &.{ source.written()[0..owner], bytes });
+    defer std.testing.allocator.free(text);
+    const file = c.slopifc_open_bytes(text.ptr, text.len) orelse return error.OpenFailed;
+    defer c.slopifc_close(file);
+    for ([_]u32{ 1, 8 }) |workers| {
+        const actual = Prepared.of(file, .{ .flags = 0x1a8, .workers = workers, .mode = 1, .diagnostic_capacity = 32 });
+        defer actual.close();
+        try std.testing.expectEqual(0, actual.status);
+        try expectNamed(&actual.report.?.report, 98, &.{90}, false);
+    }
+}
+
 fn expectFailure(prefix: []const u8, expected: u32, actual: u32) !void {
     try std.testing.expectEqual(expected, actual);
     if (!std.mem.startsWith(u8, std.mem.span(c.slopifc_last_error()), prefix)) return error.RecordNotNamed;

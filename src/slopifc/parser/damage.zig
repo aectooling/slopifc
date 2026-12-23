@@ -33,6 +33,8 @@ pub const Damage = struct {
     /// or to 0 when it needs none. An unreadable record maps to itself. Faces and
     /// loops that need none are not kept: they are most of a file, rarely shared.
     known: std.AutoHashMapUnmanaged(u64, u64) = .empty,
+    /// Products whose openings are unknown, with the relationship at fault.
+    uncertain: std.AutoHashMapUnmanaged(u64, u64) = .empty,
     /// An unreadable record that every product needs, such as the length unit.
     everything: u64 = 0,
     mutex: std.atomic.Mutex = .unlocked,
@@ -51,6 +53,7 @@ pub const Damage = struct {
 
     pub fn destroy(self: *Damage) void {
         self.known.deinit(self.allocator);
+        self.uncertain.deinit(self.allocator);
         self.allocator.destroy(self);
     }
 
@@ -58,9 +61,6 @@ pub const Damage = struct {
     /// projection is loaded, before its first `neededBy`. The windows of a stream
     /// share one `Damage`, so this may run again after searches.
     pub fn settle(self: *Damage, file: *const IfcFile) !void {
-        // Products whose openings are unknown, with the relationship at fault.
-        var uncertain: std.AutoHashMapUnmanaged(u64, u64) = .empty;
-        defer uncertain.deinit(self.allocator);
         var entries = self.known.iterator();
         while (entries.next()) |entry| {
             const id = entry.key_ptr.*;
@@ -76,28 +76,23 @@ pub const Damage = struct {
                     self.everything = id;
                     break;
                 };
-                try uncertain.put(self.allocator, product, id);
+                try self.uncertain.put(self.allocator, product, id);
             }
         }
         // A part inherits the openings of every whole above it.
-        var grew = uncertain.count() != 0;
+        var grew = self.uncertain.count() != 0;
         while (grew) {
             grew = false;
             var aggregates = file.byType("IFCRELAGGREGATES");
             while (aggregates.next()) |aggregate| {
-                const id = uncertain.get(aggregate.refIdAt(4) orelse continue) orelse continue;
+                const id = self.uncertain.get(aggregate.refIdAt(4) orelse continue) orelse continue;
                 for (aggregate.listAt(5) orelse continue) |part| {
-                    const entry = try uncertain.getOrPut(self.allocator, part.value.asRef() orelse continue);
+                    const entry = try self.uncertain.getOrPut(self.allocator, part.value.asRef() orelse continue);
                     if (entry.found_existing) continue;
                     entry.value_ptr.* = id;
                     grew = true;
                 }
             }
-        }
-        var products = uncertain.iterator();
-        while (products.next()) |product| {
-            const entry = try self.known.getOrPut(self.allocator, product.key_ptr.*);
-            if (!entry.found_existing or entry.value_ptr.* == 0) entry.value_ptr.* = product.value_ptr.*;
         }
         var assignments = file.byType("IFCUNITASSIGNMENT");
         while (assignments.next()) |assignment| {
@@ -117,11 +112,14 @@ pub const Damage = struct {
     pub fn neededBy(self: *Damage, product: EntityInstance) error{OutOfMemory}!u64 {
         while (!self.mutex.tryLock()) if (!@import("builtin").single_threaded) std.Thread.yield() catch {};
         defer self.mutex.unlock();
-        const own = self.known.get(product.id) orelse 0;
+        // What else `known` has about a product is for a placement that refers to
+        // it by mistake, and depends on which of the two is asked for first.
+        const unreadable = self.known.get(product.id) == product.id;
         // Without a shape there is nothing to leave out.
-        if (own != product.id and product.refIdAt(6) == null) return 0;
+        if (!unreadable and product.refIdAt(6) == null) return 0;
         if (self.everything != 0) return self.everything;
-        if (own != 0) return own;
+        if (unreadable) return product.id;
+        if (self.uncertain.get(product.id)) |relationship| return relationship;
         for ([_]usize{ 5, 6 }) |index| {
             const found = try self.search(product.refIdAt(index) orelse continue);
             if (found != 0) return found;
