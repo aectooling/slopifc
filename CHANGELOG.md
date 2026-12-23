@@ -10,7 +10,7 @@
 - Grasshopper: a property or quantity in money shows its currency, such as `EUR`, instead of `IfcMonetaryUnit #61`.
 - Grasshopper: IFC Preview joins the elements that look the same for drawing. On a model with 44,000 meshes a frame takes under 1 ms of Rhino's UI thread instead of 500 ms, also with a highlight, and with **Ghost others**, where it took 800 ms. Rhino needs a gigabyte less for that model.
 - Grasshopper: IFC Preview shows the edges of highlighted elements and no longer every triangle, and a selected Preview no longer covers the model with green lines.
-- Grasshopper and `SlopIfc.Rhino`: flat walls and slabs are shaded flat, also when baked. Meshes have separate corners where faces meet at 30° or more, so they have more vertices. They are as closed as before, and Breps are the same.
+- Grasshopper and `SlopIfc.Rhino`: flat walls and slabs are shaded flat, also when baked. Meshes have separate corners where faces meet at 30° or more, so they have half as many vertices again, or up to twice as many, and the first Preview of a large model takes up to 0.5 s longer. They are as closed as before, and Breps are the same.
 - WebAssembly: apps that use the package build with Next.js again, with webpack and Turbopack.
 - WebAssembly: a parser worker or `slopifc.wasm` that does not load is reported with its URL and the cause, a worker
   that never starts no longer hangs the call, and the worker may live on another origin. The README has esbuild and
