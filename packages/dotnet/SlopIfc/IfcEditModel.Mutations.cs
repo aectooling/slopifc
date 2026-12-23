@@ -60,7 +60,7 @@ public sealed record IfcMembershipEdit(ulong RelationshipId, ulong[] Add, ulong[
 public sealed partial class IfcEditModel
 {
     private const uint Expected = 1, CreateProperty = 2, Random = 4, Products = 8, ConvertProperty = 16,
-        ValueType = 32, DryRun = 64;
+        ValueType = 32, DryRun = 64, QuantitySet = 128;
 
     private static EditHelperOptions HelperOptions(EditInputs inputs, EditCancellation cancellation, ulong? revision,
         byte[]? random = null, bool dryRun = false) => new()
@@ -225,7 +225,14 @@ public sealed partial class IfcEditModel
         }
     }
 
-    public unsafe IfcMutationResult AddPropertySet(IfcPropertySetEdit edit, CancellationToken cancellationToken = default)
+    public IfcMutationResult AddPropertySet(IfcPropertySetEdit edit, CancellationToken cancellationToken = default) =>
+        AddDefinition(edit, quantity: false, cancellationToken);
+
+    /// <summary>Create an IfcElementQuantity from typed length, area, volume, count, mass or time measures.</summary>
+    public IfcMutationResult AddQuantitySet(IfcPropertySetEdit edit, CancellationToken cancellationToken = default) =>
+        AddDefinition(edit, quantity: true, cancellationToken);
+
+    private unsafe IfcMutationResult AddDefinition(IfcPropertySetEdit edit, bool quantity, CancellationToken cancellationToken)
     {
         Require(1UL << 7);
         using var lease = Lease();
@@ -241,7 +248,8 @@ public sealed partial class IfcEditModel
         {
             Header = EditHeader.For<EditAddSet>(), Products = inputs.Pin(edit.Products), Name = inputs.Text(edit.Name),
             Properties = inputs.Pin(properties), OwnerHistory = edit.OwnerHistory?.Value ?? default,
-            Flags = (edit.ExpectedRevision.HasValue ? Expected : 0) | (edit.RandomBytes is null ? 0 : Random),
+            Flags = (edit.ExpectedRevision.HasValue ? Expected : 0) | (edit.RandomBytes is null ? 0 : Random) |
+                (quantity ? QuantitySet : 0),
             ExpectedRevision = edit.ExpectedRevision.GetValueOrDefault(), Random = inputs.Pin(edit.RandomBytes),
         };
         var options = HelperOptions(inputs, cancellation, null);

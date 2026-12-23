@@ -958,3 +958,68 @@ test "horizontal section follows a parabolic grade and constant cant in the stat
     for (solid.verts) |p| top = @max(top, p[2]);
     try std.testing.expectApproxEqAbs(@as(f64, 0.325 + 0.5 * 0.6 + 0.1 * 0.8), top, 1e-10);
 }
+
+test "linear cant interpolates lift and rail height difference across a clothoid" {
+    const text = @import("../testing/step_fixture.zig").document("IFC4X3_ADD2", &.{
+        "#1=IFCCARTESIANPOINT((0.,0.));",
+        "#2=IFCAXIS2PLACEMENT2D(#1,$);",
+        "#3=IFCDIRECTION((1.,0.));",
+        "#4=IFCVECTOR(#3,1.);",
+        "#5=IFCLINE(#1,#4);",
+        "#6=IFCCURVESEGMENT(.CONTINUOUS.,#2,IFCLENGTHMEASURE(0.),IFCLENGTHMEASURE(20.),#5);",
+        "#7=IFCCOMPOSITECURVE((#6),.F.);",
+        "#8=IFCGRADIENTCURVE((#6),.F.,#7,$);",
+        "#9=IFCCLOTHOID(#2,100.);",
+        "#10=IFCCARTESIANPOINT((0.,0.,0.));",
+        "#11=IFCDIRECTION((1.,0.01,0.));",
+        "#12=IFCDIRECTION((0.,0.,1.));",
+        "#13=IFCAXIS2PLACEMENT3D(#10,#12,#11);",
+        "#14=IFCCURVESEGMENT(.CONTINUOUS.,#13,IFCLENGTHMEASURE(0.),IFCLENGTHMEASURE(10.),#9);",
+        "#15=IFCCARTESIANPOINT((10.,0.1,0.));",
+        "#16=IFCDIRECTION((0.,0.2,0.9797958971132712));",
+        "#17=IFCDIRECTION((1.,0.,0.));",
+        "#18=IFCAXIS2PLACEMENT3D(#15,#16,#17);",
+        "#19=IFCCURVESEGMENT(.DISCONTINUOUS.,#18,IFCLENGTHMEASURE(0.),IFCLENGTHMEASURE(10.),#5);",
+        "#20=IFCSEGMENTEDREFERENCECURVE((#14,#19),.F.,#8,$);",
+        "#21=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(0.),$,$,$,#20);",
+        "#22=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(20.),$,$,$,#20);",
+        "#23=IFCAXIS2PLACEMENTLINEAR(#21,$,$);",
+        "#24=IFCAXIS2PLACEMENTLINEAR(#22,$,$);",
+        "#25=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,1.,0.2);",
+        "#26=IFCSECTIONEDSOLIDHORIZONTAL(#20,(#25,#25),(#23,#24));",
+        "#27=IFCSEGMENTEDREFERENCECURVE((#14),.F.,#8,$);",
+        "#28=IFCCLOTHOID(#2,-100.);",
+        "#29=IFCCURVESEGMENT(.CONTINUOUS.,#13,IFCLENGTHMEASURE(0.),IFCLENGTHMEASURE(10.),#28);",
+        "#30=IFCSEGMENTEDREFERENCECURVE((#29,#19),.F.,#8,$);",
+        "#31=IFCDIRECTION((1.,100.,0.));",
+        "#32=IFCAXIS2PLACEMENT3D(#10,#12,#31);",
+        "#33=IFCCURVESEGMENT(.CONTINUOUS.,#32,IFCLENGTHMEASURE(0.),IFCLENGTHMEASURE(10.),#9);",
+        "#34=IFCSEGMENTEDREFERENCECURVE((#33,#19),.F.,#8,$);",
+        "#35=IFCDIRECTION((0.,1.));",
+        "#36=IFCAXIS2PLACEMENT2D(#1,#35);",
+        "#37=IFCCLOTHOID(#36,100.);",
+        "#38=IFCCURVESEGMENT(.CONTINUOUS.,#13,IFCLENGTHMEASURE(0.),IFCLENGTHMEASURE(10.),#37);",
+        "#39=IFCSEGMENTEDREFERENCECURVE((#38,#19),.F.,#8,$);",
+        "#40=IFCCURVESEGMENT(.DISCONTINUOUS.,#13,IFCLENGTHMEASURE(0.),IFCLENGTHMEASURE(10.),#9);",
+        "#41=IFCSEGMENTEDREFERENCECURVE((#40,#19),.F.,#8,$);",
+        "#42=IFCAXIS2PLACEMENT3D(#10,#16,#11);",
+        "#43=IFCCURVESEGMENT(.CONTINUOUS.,#42,IFCLENGTHMEASURE(0.),IFCLENGTHMEASURE(10.),#9);",
+        "#44=IFCSEGMENTEDREFERENCECURVE((#43,#19),.F.,#8,$);",
+    });
+    var file = try parser.parseBytes(std.testing.allocator, text, "linear-cant.ifc");
+    defer file.deinit();
+    const mid = axis.curveFrame(&file, file.byId(20).?, 5).?;
+    try std.testing.expectApproxEqAbs(@as(f64, 0.05), mid.m[11], 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.1), mid.m[6], 1e-12);
+    try std.testing.expect(mid.isRigid());
+    for ([_]u64{ 27, 30, 34, 39, 41 }) |id| {
+        try std.testing.expect(axis.curveFrame(&file, file.byId(id).?, 5) == null);
+    }
+    const rolled = axis.curveFrame(&file, file.byId(44).?, 5).?;
+    try std.testing.expectApproxEqAbs(@as(f64, 0.2), rolled.m[6], 1e-12);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const solid = try buildTest(&file, arena.allocator(), file.byId(26).?, null);
+    try std.testing.expect(solid.verts.len > 12);
+    try std.testing.expectEqual(2 * solid.verts.len - 4, solid.tris.len);
+}

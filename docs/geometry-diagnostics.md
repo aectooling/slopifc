@@ -563,6 +563,9 @@ places it, and refuses a failure as `render_precision`.
 | `out_of_memory` | `out_of_memory` | engine | The caller allocator could not provide memory. | — |
 | `resource_limit` | `unspecified` | engine | No more precise cause was observable at this site. | — |
 | `resource_limit` | `resource_limit` | engine | An engine work, size or scratch/output budget was reached. | — |
+| `resource_limit` | `product_scratch_limit` | engine | The product exceeded its temporary geometry memory limit. | — |
+| `resource_limit` | `product_mesh_limit` | engine | The product exceeded its mesh memory limit. | — |
+| `resource_limit` | `sweep_intersection_limit` | engine | The swept disk exceeded 2,828 sampled segments for intersection checks. | — |
 | `cancelled` | `unspecified` | engine | No more precise cause was observable at this site. | — |
 | `cancelled` | `cancelled` | engine | The caller requested cancellation. | — |
 

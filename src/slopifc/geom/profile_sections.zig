@@ -236,9 +236,10 @@ pub const CraneRail = struct {
     base_depth: f64,
     base_edge: f64,
     shoulder: ?V2 = null,
+    radius: f64 = 0,
 
     pub fn outline(r: CraneRail) ?Outline {
-        if (!positive(&.{ r.height, r.head, r.head_edge, r.web, r.base, r.base_edge }) or
+        if (!nonNegative(&.{r.radius}) or !positive(&.{ r.height, r.head, r.head_edge, r.web, r.base, r.base_edge }) or
             !(r.web < @min(r.head, r.base) and r.head_edge < r.head_depth and r.base_edge < r.base_depth and r.base_depth + r.head_depth < r.height)) return null;
         const h = r.height / 2;
         var o = Outline{ .len = 0 };
@@ -253,7 +254,7 @@ pub const CraneRail = struct {
         o.buffer[i] = .{ .point = .{ r.web / 2, r.base_depth - h } };
         o.buffer[i + 1] = .{ .point = .{ r.web / 2, h - r.head_depth } };
         o.buffer[i + 2] = .{ .point = .{ r.head / 2, h - r.head_edge } };
-        o.buffer[i + 3] = .{ .point = .{ r.head / 2, h } };
+        o.buffer[i + 3] = .{ .point = .{ r.head / 2, h }, .radius = r.radius };
         o.len = 2 * (i + 4);
         for (0..i + 4) |j| o.buffer[o.len - j - 1] = reflect(o.buffer[j], -1, 1);
         return o;

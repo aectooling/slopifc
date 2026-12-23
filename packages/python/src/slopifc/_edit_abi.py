@@ -381,6 +381,19 @@ class Span(ctypes.Structure):
     _fields_ = [("ptr", _ptr), ("count", _u64)]
 
 
+class HeaderFields(ctypes.Structure):
+    _fields_ = [("flags", _u64), ("description", Span), ("organizations", Span),
+                ("preprocessor_version", Bytes)]
+
+
+class ExtendedStamp(HeaderStamp):
+    _fields_ = [("fields", HeaderFields)]
+
+
+class ExtendedBootstrap(Bootstrap):
+    _fields_ = [("fields", HeaderFields)]
+
+
 class ByogRequest(ctypes.Structure):
     _fields_ = [("abi_version", _u32), ("descriptor_size", _u32), ("reserved", _u64),
                 ("mode", _u32), ("flags", _u32), ("products_count", _u32), ("maps_count", _u32)] + [

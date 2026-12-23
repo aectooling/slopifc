@@ -196,7 +196,8 @@ typedef struct {
    until publish. A failed build aborts the transaction. */
 #define SLOPIFC_EDIT_FEATURE_PRODUCT_ATTRIBUTES (UINT64_C(1) << 39)
 #define SLOPIFC_EDIT_FEATURE_BUILDER_IDS (UINT64_C(1) << 38)
-/* Products and storeys only. Pass 16 big-endian bytes per row in random_bytes.
+/* Products, storeys and bootstrap. Pass 16 big-endian bytes per row in random_bytes.
+   For bootstrap supply project then, if spatial, site, building and storey.
    The builder derives relationship IDs. Mutually exclusive with random bytes. */
 #define SLOPIFC_EDIT_STABLE_IDS (1u << 5)
 #define SLOPIFC_EDIT_FEATURE_STAGED_BUILDERS (UINT64_C(1) << 37)
@@ -845,6 +846,20 @@ typedef struct {
  SlopIfcEditHeaderStamp header_stamp;
  SlopIfcEditBytes random_bytes;
 } SlopIfcEditBootstrap;
+/* To edit optional header fields, pass &request.prefix with descriptor_size
+   set to sizeof(request). Set the stamp's abi_version to 2 (including the
+   embedded stamp in bootstrap). Set flags 1 for description, 2 for organizations,
+   4 for preprocessor_version. Omitted fields retain their original values. */
+typedef struct {
+ uint64_t flags;
+ const SlopIfcEditBytes *description;
+ uint64_t description_count;
+ const SlopIfcEditBytes *organizations;
+ uint64_t organization_count;
+ SlopIfcEditBytes preprocessor_version;
+} SlopIfcEditHeaderFields;
+typedef struct { SlopIfcEditHeaderStamp prefix; SlopIfcEditHeaderFields fields; } SlopIfcEditHeaderStampExtended;
+typedef struct { SlopIfcEditBootstrap prefix; SlopIfcEditHeaderFields fields; } SlopIfcEditBootstrapExtended;
 /* Zero when not created. */
 typedef struct {
  uint64_t project, units, model_context, body_context, axis_context,

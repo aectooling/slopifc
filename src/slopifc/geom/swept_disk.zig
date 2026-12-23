@@ -344,7 +344,68 @@ fn buildImpl(r: *Reader, alloc: std.mem.Allocator, solid: Entity, transform: map
     if (inner) |v| if (!std.math.isFinite(v) or v <= 0 or v >= radius) return r.bad(solid.id, .invalid_dimension);
     // Apply the same tolerance to internal joins and end-to-start closure.
     r.join_tolerance = mapping.sourceTolerance(r.file, &.{}, radius);
-    try r.curve(try r.ref(solid, 0), 0);
+    const rail = try r.ref(solid, 0);
+    var stations: std.ArrayListUnmanaged(Station) = .empty;
+    defer stations.deinit(r.alloc);
+    if (!polygonal and (rail.isType("IFCBSPLINECURVEWITHKNOTS") or rail.isType("IFCRATIONALBSPLINECURVEWITHKNOTS"))) {
+        try splineStations(r, solid, rail, radius, quality, &stations);
+    } else {
+        try r.curve(rail, 0);
+        try segmentStations(r, solid, radius, quality, &stations);
+    }
+    return sweep(r, alloc, solid, transform, quality, localize, radius, inner, &stations);
+}
+
+/// Trim in native knot coordinates. Sample each span independently so the
+/// two tangents at a repeated knot can form a real mitre.
+fn splineStations(r: *Reader, solid: Entity, rail: Entity, radius: f64, quality: ?quality_mod.Resolved, stations: *std.ArrayListUnmanaged(Station)) Error!void {
+    const Curve = @import("nurbs.zig").Curve;
+    if (rail.enumAt(4)) |v| if (std.ascii.eqlIgnoreCase(v, ".T.")) return r.bad(rail.id, .self_intersecting_loop);
+    var arena = std.heap.ArenaAllocator.init(r.alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const curve = try Curve.read(r.file, a, rail);
+    for (rail.listAt(1).?) |cp| _ = try r.point(cp.value);
+    const domain = curve.basis.domain();
+    var range = domain;
+    for (solid.args[3..5], &range) |arg, *u| {
+        if (arg.value == .omitted) {
+            if (std.ascii.startsWithIgnoreCase(r.file.header.schemaName() orelse "", "IFC2X3")) return r.bad(solid.id, .invalid_attribute);
+        } else u.* = arg.value.asReal() orelse return r.bad(solid.id, .invalid_attribute);
+        if (!std.math.isFinite(u.*) or u.* < domain[0] or u.* > domain[1]) return r.bad(solid.id, .invalid_attribute);
+    }
+    if (range[0] >= range[1]) return r.bad(solid.id, .invalid_attribute);
+    var work: @import("work.zig").Work = .{};
+    var params: std.ArrayListUnmanaged(f64) = .empty;
+    const cap = if (quality) |q| @min(q.max_segments, 4096) else 4096;
+    var spans = curve.basis.spans();
+    while (spans.next()) |span| {
+        const lo = @max(span[0], range[0]);
+        const hi = @min(span[1], range[1]);
+        if (lo >= hi) continue;
+        const used = stations.items.len -| 1;
+        if (used >= cap) return error.GeometryTooLarge;
+        const limit = Curve.Limit{
+            .turn = if (quality) |q| q.max_angle else std.math.pi / 32.0,
+            .sagitta = if (quality) |q| q.chord_error orelse radius / 100 else radius / 100,
+            .offset = radius,
+            .count = cap - used - 1,
+        };
+        params.clearRetainingCapacity();
+        try curve.divide(a, &work, &params, lo, hi, limit);
+        const index = curve.basis.find(lo);
+        for (0..params.items.len + 2) |i| {
+            const u = if (i == 0) lo else if (i > params.items.len) hi else params.items[i - 1];
+            const sample = curve.on(index, u);
+            const tangent = unit(sample.tangent) orelse return r.bad(rail.id, .invalid_direction);
+            if (i == 0 and stations.items.len != 0) {
+                stations.items[stations.items.len - 1].outgoing = tangent;
+            } else try stations.append(r.alloc, .{ .point = sample.point, .incoming = tangent, .outgoing = tangent });
+        }
+    }
+}
+
+fn segmentStations(r: *Reader, solid: Entity, radius: f64, quality: ?quality_mod.Resolved, stations: *std.ArrayListUnmanaged(Station)) Error!void {
     const segments = r.segments.items;
     if (segments.len == 0) return r.bad(solid.id, .too_few_points);
     var domain: f64 = 0;
@@ -365,8 +426,6 @@ fn buildImpl(r: *Reader, alloc: std.mem.Allocator, solid: Entity, transform: map
         parameters[i] = @min(parameters[i], domain);
     };
     if (parameters[0] >= parameters[1]) return r.bad(solid.id, .invalid_attribute);
-    var stations: std.ArrayListUnmanaged(Station) = .empty;
-    defer stations.deinit(r.alloc);
     var cursor: f64 = 0;
     for (segments) |s| {
         const start = @max(parameters[0], cursor);
@@ -386,6 +445,9 @@ fn buildImpl(r: *Reader, alloc: std.mem.Allocator, solid: Entity, transform: map
         }
         cursor += s.domain;
     }
+}
+
+fn sweep(r: *Reader, alloc: std.mem.Allocator, solid: Entity, transform: mapping.Mat4, quality: ?quality_mod.Resolved, localize: bool, radius: f64, inner: ?f64, stations: *std.ArrayListUnmanaged(Station)) Error!Result {
     const closed = stations.items.len > 2 and vec.distance(stations.items[0].point, stations.items[stations.items.len - 1].point) <= r.join_tolerance;
     if (closed) {
         stations.items[0].incoming = stations.items[stations.items.len - 1].incoming;
@@ -537,7 +599,10 @@ fn pointSegmentDistance(p: V, a: V, b: V) f64 {
 
 fn checkIntersections(r: *Reader, stations: []const Station, closed: bool, id: u64) Error!void {
     const n = if (closed) stations.len else stations.len - 1;
-    if (n * n > 8_000_000) return error.GeometryTooLarge;
+    if (n * n > 8_000_000) {
+        diag.noteDetail(r.issues, .resource_limit, .sweep_intersection_limit, id);
+        return error.GeometryTooLarge;
+    }
     for (0..n) |i| {
         if (i + 2 >= n) continue;
         const a = stations[i].point;
@@ -569,6 +634,38 @@ fn checkIntersections(r: *Reader, stations: []const Station, closed: bool, id: u
             if (@min(@min(pointSegmentDistance(a, c, d), pointSegmentDistance(b, c, d)), @min(pointSegmentDistance(c, a, b), pointSegmentDistance(d, a, b))) <= tolerance) return r.bad(id, .self_intersecting_loop);
         }
     }
+}
+
+test "swept disk samples the draped tendon and trims in its native knot domain" {
+    const src = @import("../testing/step_fixture.zig").document("IFC4X3_ADD2", &.{
+        "#1=IFCCARTESIANPOINT((0.,0.,0.5));#2=IFCCARTESIANPOINT((13.,0.,-0.5));#3=IFCCARTESIANPOINT((26.,0.,0.5));",
+        "#4=IFCBSPLINECURVEWITHKNOTS(2,(#1,#2,#3),.PARABOLIC_ARC.,.F.,.F.,(3,3),(5.,7.),.UNSPECIFIED.);",
+        "#5=IFCSWEPTDISKSOLID(#4,0.041,$,$,$);#6=IFCSWEPTDISKSOLID(#4,0.041,$,6.,7.);#7=IFCSWEPTDISKSOLID(#4,0.041,$,0.,1.);",
+    });
+    const a = std.testing.allocator;
+    var file = try parser.parseBytes(a, src, "tendon.ifc");
+    defer file.deinit();
+    var issues: diag.Issues = .{};
+    const quality = quality_mod.Resolved{ .chord_error = 0.0005, .max_angle = 0.35, .max_segments = 4096 };
+    for ([_]u64{ 5, 6 }, [_]f64{ 0.13744, 0.06872 }) |id, expected| {
+        var result = (try build(&file, a, a, file.byId(id).?, .identity(), quality, true, &issues)).?;
+        defer result.mesh.deinit();
+        try std.testing.expect(!issues.incomplete());
+        if (id == 6) try std.testing.expectEqual(V{ 13, 0, 0 }, result.anchor);
+        var volume: f64 = 0;
+        for (0..result.mesh.nt) |i| {
+            var points: [3]V = undefined;
+            for (&points, result.mesh.tris[3 * i ..][0..3]) |*p, j| {
+                for (0..3) |k| p[k] = result.mesh.verts[3 * j + k];
+            }
+            volume += vec.dot(points[0], vec.cross(points[1], points[2])) / 6;
+        }
+        try std.testing.expectApproxEqRel(expected, volume, 0.02);
+    }
+    var bounded = quality;
+    bounded.max_segments = 3;
+    try std.testing.expectError(error.GeometryTooLarge, build(&file, a, a, file.byId(5).?, .identity(), bounded, true, &issues));
+    try std.testing.expect(try build(&file, a, a, file.byId(7).?, .identity(), quality, true, &issues) == null);
 }
 
 test "polygonal disk mitres a corner only without a fillet" {

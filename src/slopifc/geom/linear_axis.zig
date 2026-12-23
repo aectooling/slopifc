@@ -186,7 +186,7 @@ fn spiralTurn(u: f64, start: f64, a: f64, sense: f64) f64 {
 
 const Grade = struct { height: f64 = 0, dir: V2 = .{ 1, 0 } };
 
-const StationSegment = struct { segment: Entity, frame: Mat4 };
+const StationSegment = struct { segment: Entity, frame: Mat4, next_frame: ?Mat4 };
 
 fn atStation(file: *const IfcFile, curve: Entity, station: f64, comptime dimension: usize) ?StationSegment {
     const refs = curve.listAt(0) orelse return null;
@@ -195,29 +195,69 @@ fn atStation(file: *const IfcFile, curve: Entity, station: f64, comptime dimensi
     // Select in station space, not by summing sloped segment lengths.
     var active: ?Entity = null;
     var frame: Mat4 = undefined;
+    var next_frame: ?Mat4 = null;
     for (refs) |ref| {
         const s = file.byId(ref.value.asRef() orelse return null) orelse return null;
         if (!s.isType("IFCCURVESEGMENT")) return null;
         const axis = file.refAt(s, 1) orelse return null;
         if (!axis.isType(if (dimension == 3) "IFCAXIS2PLACEMENT3D" else "IFCAXIS2PLACEMENT2D")) return null;
         const m = mapping.strictAxisPlacementTransform(file, axis.id) orelse return null;
-        if (m.m[3] > station) break;
+        if (m.m[3] > station) {
+            next_frame = m;
+            break;
+        }
         if (active != null and m.m[3] < frame.m[3]) return null;
         active = s;
         frame = m;
     }
-    return .{ .segment = active orelse return null, .frame = frame };
+    return .{ .segment = active orelse return null, .frame = frame, .next_frame = next_frame };
 }
 
-// For constant cant the segment location stores station and the mean rail
-// lift. Its axis is the rolled up-vector in the underlying grade frame.
+// Cant placements store station and mean rail lift. The up vector's
+// lateral component is the signed rail height difference divided by gauge.
 fn cantFrame(file: *const IfcFile, curve: Entity, station: f64, base: Mat4) ?Mat4 {
     const part = atStation(file, curve, station, 3) orelse return null;
     const m = part.frame.m;
     const parent = parentCurve(file, part.segment) orelse return null;
-    if (!parent.isType("IFCLINE") or length(part.segment, 2) == null) return null;
+    const start = length(part.segment, 2) orelse return null;
     const span = length(part.segment, 3) orelse return null;
     if (station - m[3] > @abs(span) + endSlack(station)) return null;
+    if (parent.isType("IFCCLOTHOID")) {
+        // For linear cant the signed clothoid constant A encodes the
+        // change in mean lift L³/(A|A|). It cannot determine which rail
+        // rises. Require the adjacent station frame to supply that datum.
+        if (start != 0 or span <= 0) return null;
+        // The following placement is an endpoint constraint only for a
+        // continuous join. Do not bridge a declared jump in rail height.
+        const transition = part.segment.enumAt(0) orelse return null;
+        if (std.ascii.eqlIgnoreCase(transition, ".DISCONTINUOUS.")) return null;
+        const position = file.refAt(parent, 0) orelse return null;
+        const local = mapping.strictAxisPlacementTransform(file, position.id) orelse return null;
+        if (!local.isIdentity()) return null;
+        const end = (part.next_frame orelse return null).m;
+        if (@abs(end[3] - m[3] - span) > endSlack(end[3])) return null;
+        inline for (.{ m, end }) |f| {
+            if (f[11] != 0 or @abs(f[2]) > 1e-12 or f[10] <= 0 or f[0] <= 0) return null;
+        }
+        const a = curves.number(parent, 1) catch return null;
+        if (a == 0) return null;
+        const slope = (span / a) * (span / @abs(a));
+        if (!std.math.isFinite(slope) or @abs((end[7] - m[7]) / span - slope) > 1e-10) return null;
+        // Axis2Placement3D projects (1, slope, 0) onto the plane
+        // perpendicular to (0, sin roll, cos roll), then normalizes it.
+        if (@abs(m[4] - m[0] * slope * m[10] * m[10]) > 1e-9) return null;
+        const t = (station - m[3]) / span;
+        const sine = m[6] + t * (end[6] - m[6]);
+        if (!(@abs(sine) < 1)) return null;
+        const cosine = @sqrt(1 - sine * sine);
+        return Mat4.mul(base, Mat4.fromBasis(.{
+            .origin = .{ 0, 0, m[7] + t * (end[7] - m[7]) },
+            .x = .{ 1, 0, 0 },
+            .y = .{ 0, cosine, -sine },
+            .z = .{ 0, sine, cosine },
+        }));
+    }
+    if (!parent.isType("IFCLINE")) return null;
     if (@abs(m[0] - 1) > 1e-12 or m[11] != 0) return null;
     var rotation = part.frame;
     rotation.m[3] = 0;

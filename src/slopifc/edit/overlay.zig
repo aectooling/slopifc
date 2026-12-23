@@ -155,7 +155,7 @@ pub const EditOverlay = struct {
     bulk_rows: u32 = 0,
     authoring_interns: intern.Cache = .empty,
     /// A hint only. BIM commands verify the live graph before sharing a style.
-    body_styles: std.AutoHashMapUnmanaged([4]u64, u64) = .empty,
+    body_styles: std.AutoHashMapUnmanaged([5]u64, u64) = .empty,
     bulk_overrides: @import("map.zig").Map(u32, State) = .empty,
     id_ranges: std.ArrayList(SlotRange) = .empty,
     per_type_appended: @import("map.zig").Map(u16, std.ArrayList(u32)) = .empty,

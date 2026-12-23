@@ -160,7 +160,7 @@ pub const bootstrap_owner: u32 = 1 << 1;
 pub const bootstrap_header_stamp: u32 = 1 << 2;
 pub const bootstrap_length_prefix: u32 = 1 << 3;
 pub const bootstrap_random_bytes: u32 = random_bytes_flag;
-const bootstrap_flags = bootstrap_spatial | bootstrap_owner | bootstrap_header_stamp | bootstrap_length_prefix | bootstrap_random_bytes;
+const bootstrap_flags = bootstrap_spatial | bootstrap_owner | bootstrap_header_stamp | bootstrap_length_prefix | bootstrap_random_bytes | stable_ids_flag;
 
 pub const Bootstrap = extern struct {
     abi_version: u32 = 1,
@@ -185,23 +185,59 @@ pub const Bootstrap = extern struct {
     random_bytes: Bytes = .{},
 };
 
-fn stamp(allocator: std.mem.Allocator, input: *const HeaderStamp) !header.Stamp {
-    try checkHeader(HeaderStamp, input);
-    if (input.author_count > 4096) return error.InvalidHeaderStamp;
-    const count: usize = @intCast(input.author_count);
-    const authors = try allocator.alloc([]const u8, count);
-    if (count != 0) {
-        const source = input.authors orelse return error.InvalidArgument;
-        for (authors, source[0..count]) |*author, bytes| author.* = try bytes.slice();
+// Both entry points accept the same optional tail after their original
+// descriptor. The embedded HeaderStamp in Bootstrap never moves.
+const HeaderFields = extern struct {
+    flags: u64,
+    description: Span(Bytes),
+    organizations: Span(Bytes),
+    preprocessor_version: Bytes,
+
+    fn read(request: anytype) ?*const HeaderFields {
+        const Extended = extern struct { prefix: @TypeOf(request.*), fields: HeaderFields };
+        if (request.descriptor_size < @sizeOf(Extended)) return null;
+        const extended: *const Extended = @ptrCast(request);
+        return &extended.fields;
     }
-    return .{ .timestamp = try input.timestamp.slice(), .authors = authors, .originating_system = try input.originating_system.slice() };
+};
+
+fn headerList(allocator: std.mem.Allocator, column: Span(Bytes)) ![]const []const u8 {
+    if (column.count == 0 or column.count > 4096) return error.InvalidHeaderStamp;
+    var context: Context = .{};
+    const source = try column.get("header", &context);
+    const items = try allocator.alloc([]const u8, source.len);
+    for (items, source) |*item, bytes| item.* = try bytes.slice();
+    return items;
+}
+
+fn stamp(allocator: std.mem.Allocator, input: *const HeaderStamp, fields: ?*const HeaderFields) !header.Stamp {
+    // A v1 reader must reject an extended request instead of silently
+    // accepting the larger descriptor and dropping the new fields.
+    if (input.abi_version == 2) {
+        if (fields == null or input.reserved != 0 or input.descriptor_size < @sizeOf(HeaderStamp)) return error.InvalidArgument;
+    } else try checkHeader(HeaderStamp, input);
+    var result = header.Stamp{
+        .timestamp = try input.timestamp.slice(),
+        .authors = try headerList(allocator, .{ .ptr = input.authors, .count = input.author_count }),
+        .originating_system = try input.originating_system.slice(),
+    };
+    if (input.abi_version == 2) {
+        const extra = fields.?;
+        if (extra.flags & ~@as(u64, 7) != 0) return error.InvalidHeaderStamp;
+        if (extra.flags & 1 != 0) result.description = try headerList(allocator, extra.description);
+        if (extra.flags & 2 != 0) result.organizations = try headerList(allocator, extra.organizations);
+        if (extra.flags & 4 != 0) result.preprocessor_version = try extra.preprocessor_version.slice();
+    }
+    return result;
 }
 
 fn bootstrapOptions(allocator: std.mem.Allocator, request: *const Bootstrap) !authoring.Options {
     try checkHeader(Bootstrap, request);
     if (request.flags & ~bootstrap_flags != 0 or request.reserved_flags != 0) return error.InvalidArgument;
     const flags = request.flags;
+    if (flags & stable_ids_flag != 0 and flags & bootstrap_random_bytes != 0) return error.InvalidArgument;
     return .{
+        .stable_ids = flags & stable_ids_flag != 0,
         .project_name = try request.project_name.slice(),
         .length_prefix = if (flags & bootstrap_length_prefix != 0) try request.length_prefix.slice() else null,
         .spatial = if (flags & bootstrap_spatial != 0) .{
@@ -217,7 +253,7 @@ fn bootstrapOptions(allocator: std.mem.Allocator, request: *const Bootstrap) !au
             .application_version = try request.application_version.slice(),
             .timestamp = request.owner_timestamp,
         } else null,
-        .header_stamp = if (flags & bootstrap_header_stamp != 0) try stamp(allocator, &request.header_stamp) else null,
+        .header_stamp = if (flags & bootstrap_header_stamp != 0) try stamp(allocator, &request.header_stamp, HeaderFields.read(request)) else null,
     };
 }
 
@@ -229,7 +265,7 @@ fn bootstrap(model: *Owner, request: *const Bootstrap, options: Options, context
     const required = authoring.requiredRandomBytes(parsed.spatial != null);
     context.required_bytes = required;
     var buffer: [7 * 16]u8 = undefined;
-    const random = try entropy(buffer[0..required], request.flags & bootstrap_random_bytes != 0, request.random_bytes);
+    const random = try entropy(buffer[0..required], parsed.stable_ids or request.flags & bootstrap_random_bytes != 0, request.random_bytes);
     const old = model.cursor();
     try model.overlay.begin();
     const ids = try authoring.bootstrap(&model.overlay, model.base(), parsed, random);
@@ -267,7 +303,7 @@ fn stampHeader(model: *Owner, request: *const HeaderStamp, options: Options) !*R
     try admit(model, options);
     var scratch = std.heap.ArenaAllocator.init(model.budget.allocator());
     defer scratch.deinit();
-    const parsed = try stamp(scratch.allocator(), request);
+    const parsed = try stamp(scratch.allocator(), request, HeaderFields.read(request));
     const result = try Result.create(2, 0);
     errdefer result.release();
     const old = model.cursor();
@@ -1030,6 +1066,7 @@ comptime {
     // Layouts mirrored in include/slopifc_native.h.
     std.debug.assert(@sizeOf(Span(u8)) == 16);
     std.debug.assert(@sizeOf(Frames) == 48);
+    std.debug.assert(@sizeOf(HeaderFields) == 56);
     std.debug.assert(@sizeOf(HeaderStamp) == 64);
     std.debug.assert(@sizeOf(Bootstrap) == 272);
     std.debug.assert(@sizeOf(TypedCreate) == 64);

@@ -173,6 +173,8 @@ pub const Owner = struct {
 };
 pub const Options = struct {
     project_name: []const u8,
+    /// Only project, site, building and storey IDs are supplied. Derive aggregate IDs from their children.
+    stable_ids: bool = false,
     length_prefix: ?[]const u8 = null,
     spatial: ?Spatial = null,
     owner: ?Owner = null,
@@ -273,14 +275,21 @@ pub fn bootstrap(o: *edit.EditOverlay, base: edit.Base, options: Options, random
         try validateNames(base.schema, &.{ owner.person, owner.organization, owner.application, owner.application_identifier, owner.application_version }, error.InvalidOwnerHistory);
     }
     const required = requiredRandomBytes(options.spatial != null);
-    if (random_bytes.len < required) return error.InsufficientEntropy;
-    if (random_bytes.len != required) return error.InvalidBootstrap;
+    const derived = if (options.stable_ids and options.spatial != null)
+        try products.stableEntropy(o.allocator, random_bytes, 4, 3)
+    else
+        null;
+    defer if (derived) |bytes| o.allocator.free(bytes);
+    if (derived) |bytes| for (1..4) |child| products.relationshipId(bytes, child + 3, child, .aggregates);
+    const entropy_bytes = derived orelse random_bytes;
+    if (entropy_bytes.len < required) return error.InsufficientEntropy;
+    if (entropy_bytes.len != required) return error.InvalidBootstrap;
     const prefix = if (options.length_prefix) |name| enumeration(name) else omitted;
     const metres_per_unit = if (options.length_prefix) |name| try lengthUnitMetres(base.schema, name) else 1;
 
     var ids: [7][22]u8 = undefined;
     for (0..required / 16) |i| {
-        ids[i] = globalId(random_bytes[i * 16 ..][0..16].*);
+        ids[i] = globalId(entropy_bytes[i * 16 ..][0..16].*);
         for (ids[0..i]) |existing| {
             if (std.mem.eql(u8, &existing, &ids[i])) return error.DuplicateGlobalId;
         }

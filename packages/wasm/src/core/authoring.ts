@@ -11,12 +11,15 @@ export interface IfcCreateModelOptions {
   timestamp?: string
 }
 
-/** STEP FILE_NAME fields to update explicitly. */
+/** STEP FILE_DESCRIPTION and FILE_NAME fields to update explicitly. */
 export interface IfcHeaderStamp {
   /** Extended ISO 8601 calendar date and time with seconds and an optional time zone. */
   timestamp: string
   authors: readonly string[]
   originatingSystem: string
+  description?: readonly string[]
+  organizations?: readonly string[]
+  preprocessorVersion?: string
 }
 
 export type IfcLengthPrefix =
@@ -42,6 +45,8 @@ export interface IfcBootstrapOptions extends IfcMutationOptions {
   /** Required in IFC2X3. When supplied, creates owner records for every rooted entity. */
   owner?: IfcBootstrapOwner
   headerStamp?: IfcHeaderStamp
+  /** Project ID followed by site, building and storey IDs when spatial is set. Omit randomBytes. */
+  globalIds?: readonly string[]
   /** Exactly 16 bytes for a project, or 112 with a spatial tree. Defaults to crypto.getRandomValues. */
   randomBytes?: Uint8Array
 }
@@ -147,10 +152,20 @@ const list = (values: readonly EditValue[]): EditValue => ({ kind: 'list', value
 const omitted: EditValue = { kind: 'omitted' }
 
 export function encodeHeaderStamp(stamp: IfcHeaderStamp): EditValue {
-  return list([text(stamp.timestamp), list(stamp.authors.map(text)), text(stamp.originatingSystem)])
+  for (const key of Object.keys(stamp)) {
+    if (!['timestamp', 'authors', 'originatingSystem', 'description', 'organizations', 'preprocessorVersion'].includes(key))
+      throw new IfcInvalidArgumentError(`Unknown header stamp field: ${key}`)
+  }
+  const fields = [text(stamp.timestamp), list(stamp.authors.map(text)), text(stamp.originatingSystem)]
+  if (stamp.description !== undefined || stamp.organizations !== undefined || stamp.preprocessorVersion !== undefined) {
+    fields.push(stamp.description === undefined ? omitted : list(stamp.description.map(text)),
+      stamp.organizations === undefined ? omitted : list(stamp.organizations.map(text)),
+      stamp.preprocessorVersion === undefined ? omitted : text(stamp.preprocessorVersion))
+  }
+  return list(fields)
 }
 
-export function encodeBootstrap(options: IfcBootstrapOptions, random: EditValue): EditValue {
+export function encodeBootstrap(options: IfcBootstrapOptions, random: EditValue, stable = false): EditValue {
   const { spatial, owner, headerStamp, lengthPrefix } = options
   return list([
     text(options.projectName),
@@ -162,6 +177,7 @@ export function encodeBootstrap(options: IfcBootstrapOptions, random: EditValue)
     ]),
     headerStamp === undefined ? omitted : encodeHeaderStamp(headerStamp),
     random,
+    ...(stable ? [{ kind: 'boolean' as const, value: true }] : []),
   ])
 }
 

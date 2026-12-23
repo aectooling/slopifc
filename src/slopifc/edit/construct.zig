@@ -94,7 +94,21 @@ pub fn placementY(z: Vec3, ref_dir: Vec3) !Vec3 {
 /// The double cross avoids cancellation from subtracting nearly equal vectors.
 pub fn placementX(axis: Vec3, ref_dir: Vec3) !Vec3 {
     const z = try unit(axis);
-    return unit(cross(try placementY(z, ref_dir), z));
+    var x = try unit(cross(try placementY(z, ref_dir), z));
+    // The double cross can introduce -0 even for exact cardinal directions.
+    // Intern and serialize the projected vector with a single spelling of zero.
+    for (&x) |*component| {
+        if (component.* == 0) component.* = 0;
+    }
+    return x;
+}
+
+test "placement projection does not introduce negative zero into STEP directions" {
+    const x = try placementX(.{ 0, 0, 1 }, .{ 0, 1, 0 });
+    var buf: [400]u8 = undefined;
+    for (x, [_][]const u8{ "0.", "1.", "0." }) |component, expected| {
+        try std.testing.expectEqualStrings(expected, try real.encode(f64, component, &buf));
+    }
 }
 
 test "placement projects rounded and skew references and rejects degenerate frames" {

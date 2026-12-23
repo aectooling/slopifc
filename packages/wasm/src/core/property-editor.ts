@@ -50,6 +50,10 @@ import { PULL_ID_SPAN, drawSaveOwner, copyPropertyEdits, copyAddPropertySet } fr
 export type IfcCreateAttributes = readonly EditValue[] | Readonly<Record<string, EditValue>>
 
 export interface IfcBulkBuilders {
+  /** Append storeys to an existing IfcBuilding and return their Express IDs in input order. */
+  addStoreys(building: bigint | number, storeys: readonly IfcStorey[], options?: IfcAddStoreysOptions): BigUint64Array
+  /** Append storeys and return both the storeys and their local placements. */
+  addStoreysWithPlacements(building: bigint | number, storeys: readonly IfcStorey[], options?: IfcAddStoreysOptions): { storeyIDs: BigUint64Array; placementIDs: BigUint64Array }
   /** Append a batch of geometry representation items in one undoable transaction. */
   addTriangleMeshes(columns: IfcTriangleMeshColumns, options?: IfcTriangleMeshOptions): IfcTriangleMeshResult
   /** Append extruded or revolved parametric-profile solids, one per row, in one undoable transaction. */
@@ -78,17 +82,13 @@ export interface IfcPropertyEditor extends IfcBulkBuilders, IfcNamedEditor, IfcB
   createTyped(type: string, attributes: IfcCreateAttributes, options?: IfcMutationOptions): bigint
   /** Create a project, units, contexts and an optional spatial tree in one transaction. */
   bootstrap(options: IfcBootstrapOptions): IfcBootstrapResult
-  /** Append storeys to an existing IfcBuilding and return their Express IDs in input order. */
-  addStoreys(building: bigint | number, storeys: readonly IfcStorey[], options?: IfcAddStoreysOptions): BigUint64Array
-  /** Append storeys and return both the storeys and their local placements. */
-  addStoreysWithPlacements(building: bigint | number, storeys: readonly IfcStorey[], options?: IfcAddStoreysOptions): { storeyIDs: BigUint64Array; placementIDs: BigUint64Array }
   /** Stage geometry, occurrence and containment in a single transaction. */
   createPlacedProduct(product: IfcPlacedProduct, options?: IfcMutationOptions): bigint
   /** Preview an atomic, schema-aware deletion without publishing it. */
   previewProductDelete(ids: readonly (number | bigint)[], options?: IfcMutationOptions): IfcProductDeletePlan
   /** Remove the selected products and safely unlink their dependencies. */
   removeProducts(ids: readonly (number | bigint)[], options?: IfcMutationOptions): bigint
-  /** Update the FILE_NAME timestamp, authors and originating system in one transaction. */
+  /** Update FILE_NAME and optional FILE_DESCRIPTION fields in one transaction. */
   stampHeader(stamp: IfcHeaderStamp, options?: IfcMutationOptions): void
   /** Resolve an existing OwnerHistory ID or create/reuse one for the given user and application. */
   ensureOwnerHistory(request: IfcOwnerHistory, options?: IfcMutationOptions): bigint
@@ -347,22 +347,6 @@ export function createPropertyEditor(raw: () => WasmRawApi, handle: number, asse
     try { check(options); return operation() }
     finally { publishing = false }
   }
-  function storeyBatch(building: bigint | number, storeys: readonly IfcStorey[], options: IfcAddStoreysOptions | undefined, placements: boolean) {
-    assertIdle()
-    const settings = copyMutationOptions(options)
-    const count = storeys.length
-    if (count === 0) throw new IfcInvalidArgumentError('Supply at least one storey.')
-    const ids = options?.globalIds
-    const pool = ids === undefined ? randomPool(16 * (count + 1), options?.randomBytes)
-      : randomPool(16 * count, globalIdBytes(ids, count, options?.randomBytes))
-    const encoded = encodeStoreys(building, storeys, options?.ownerHistory, pool, ids !== undefined, placements)
-    return publish(settings, () => {
-      const result = raw().editStoreys(handle, encoded, placements ? count * 2 : count)
-      changed()
-      return result
-    })
-  }
-
   function bulkBuilders(stage?: <T>(operation: () => T) => T): IfcBulkBuilders {
     function prepare<T>(options: IfcMutationOptions | undefined, copy: () => () => T): T {
       if (stage) return stage(() => {
@@ -381,7 +365,25 @@ export function createPropertyEditor(raw: () => WasmRawApi, handle: number, asse
         return result
       })
     }
+    function storeyBatch(building: bigint | number, storeys: readonly IfcStorey[], options: IfcAddStoreysOptions | undefined, placements: boolean) {
+      return prepare(options, () => {
+        const count = storeys.length
+        if (count === 0) throw new IfcInvalidArgumentError('Supply at least one storey.')
+        const ids = options?.globalIds
+        const pool = ids === undefined ? randomPool(16 * (count + 1), options?.randomBytes)
+          : randomPool(16 * count, globalIdBytes(ids, count, options?.randomBytes))
+        const encoded = encodeStoreys(building, storeys, options?.ownerHistory, pool, ids !== undefined, placements)
+        return () => raw().editStoreys(handle, encoded, placements ? count * 2 : count)
+      })
+    }
     return {
+      addStoreys(building, storeys, options) {
+        return storeyBatch(building, storeys, options, false)
+      },
+      addStoreysWithPlacements(building, storeys, options) {
+        const ids = storeyBatch(building, storeys, options, true)
+        return { storeyIDs: ids.subarray(0, ids.length / 2), placementIDs: ids.subarray(ids.length / 2) }
+      },
       addTriangleMeshes(columns, options) {
         return prepare(options, () => {
           const measureTimings = options?.measureTimings
@@ -757,20 +759,16 @@ export function createPropertyEditor(raw: () => WasmRawApi, handle: number, asse
     bootstrap(options) {
       assertIdle()
       const settings = copyMutationOptions(options)
-      const random = randomPool(options.spatial === undefined ? 16 : 112, options.randomBytes)
-      const encoded = encodeBootstrap(options, random)
+      const ids = options.globalIds
+      const count = options.spatial === undefined ? 1 : 4
+      const random = ids === undefined ? randomPool(options.spatial === undefined ? 16 : 112, options.randomBytes)
+        : randomPool(count * 16, globalIdBytes(ids, count, options.randomBytes))
+      const encoded = encodeBootstrap(options, random, ids !== undefined)
       return publish(settings, () => {
         const result = raw().editBootstrap(handle, encoded)
         changed()
         return result
       })
-    },
-    addStoreys(building, storeys, options) {
-      return storeyBatch(building, storeys, options, false)
-    },
-    addStoreysWithPlacements(building, storeys, options) {
-      const ids = storeyBatch(building, storeys, options, true)
-      return { storeyIDs: ids.subarray(0, ids.length / 2), placementIDs: ids.subarray(ids.length / 2) }
     },
     ...bulkBuilders(),
     stampHeader(stamp, options) {

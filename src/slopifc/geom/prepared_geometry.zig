@@ -1765,6 +1765,13 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             }
         };
 
+        fn acceptableOccurrence(data: anytype, instance: TempInstance, serialized: []const f32, closed: bool) bool {
+            const g = instance.geometry_index;
+            const fields = data.vertex_data.chunks.items[data.geometry_vertex_chunk_indices.items[g]][@as(usize, data.geometry_vertex_offsets.items[g]) * data.vertex_stride ..];
+            const corners = data.indices.chunks.items[data.geometry_index_chunk_indices.items[g]][data.geometry_index_offsets.items[g]..][0..data.geometry_index_counts.items[g]];
+            return acceptableRender(fields, corners, data.vertex_stride, data.geometry_vertex_offsets.items[g], data.geometry_vertex_counts.items[g], data.geometry_precision.items[g], instance.render_upload_error, instance.matrix, serialized, data.unit_scale, if (data.frame_rebased) data.bounds_reference else .{ 0, 0, 0 }, if (data.frame_rebased) data.origin_offset else .{ 0, 0, 0 }, closed, data.geometry_bounds.items[6 * @as(usize, g) ..][0..6].*);
+        }
+
         fn checkFinal(data: anytype, cache: *FinalBounds, instance: TempInstance, index: usize, marker: ?Marker, render_losses: *LossMap, failure_detail: *geom.diagnostics.Detail) RenderBuildError!?OccurrenceFailure {
             const checked: RenderBuildError!void = instance_check: {
                 const serialized = data.instance_matrices.items[16 * index ..][0..16];
@@ -1895,6 +1902,14 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                                     entry.value_ptr.loss.damage_reversed += loss.damage_reversed;
                                 }
                             } else {
+                                // For thin sweeps, the widened compatibility proof can
+                                // require interval evaluation at every triangle. Try
+                                // the independent final SI proof first. Retain the
+                                // compatibility path on a miss and in strict mode.
+                                if (measured_sweep and data.exclude_failed_products and acceptableOccurrence(data, instance, serialized, true)) {
+                                    recovered = true;
+                                    break :render_check;
+                                }
                                 // Only recovery relies on an all-orders support proof,
                                 // the 5 degree cone, widened B and tiny-edge allowance.
                                 if (!absolute.finalPrepared(fields, data.vertex_stride, data.geometry_vertex_counts.items[g], error_bound, instance.matrix, serialized, data.unit_scale, data.origin, precision, data.geometry_bounds.items[6 * @as(usize, g) ..][0..6].*) or
@@ -1974,12 +1989,10 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 // uploads even when no unrebased proof was deferred. Any
                 // retained upload residual still owes the combined SI budget.
                 const upload_changed = instance.render_upload_error[0] != 0 or instance.render_upload_error[1] != 0 or instance.render_upload_error[2] != 0;
-                if (render_failed or instance.deferred_render or upload_changed) {
+                if (!recovered and (render_failed or instance.deferred_render or upload_changed)) {
                     if (instance.deferred_render or upload_changed) failure_detail.* = .render_precision;
-                    const g = instance.geometry_index;
-                    const fields = data.vertex_data.chunks.items[data.geometry_vertex_chunk_indices.items[g]][@as(usize, data.geometry_vertex_offsets.items[g]) * data.vertex_stride ..];
-                    const corners = data.indices.chunks.items[data.geometry_index_chunk_indices.items[g]][data.geometry_index_offsets.items[g]..][0..data.geometry_index_counts.items[g]];
-                    if (!acceptableRender(fields, corners, data.vertex_stride, data.geometry_vertex_offsets.items[g], data.geometry_vertex_counts.items[g], data.geometry_precision.items[g], instance.render_upload_error, instance.matrix, serialized, data.unit_scale, if (data.frame_rebased) data.bounds_reference else .{ 0, 0, 0 }, if (data.frame_rebased) data.origin_offset else .{ 0, 0, 0 }, if (representation_item) |item| !instance.double_sided_surface and (geom.closedSolidItem(data.geom_file, item) or item.isType("IFCBOOLEANRESULT") or item.isType("IFCBOOLEANCLIPPINGRESULT")) else false, data.geometry_bounds.items[6 * @as(usize, g) ..][0..6].*)) break :instance_check error.IncompleteGeometry;
+                    const closed = if (representation_item) |item| !instance.double_sided_surface and (geom.closedSolidItem(data.geom_file, item) or item.isType("IFCBOOLEANRESULT") or item.isType("IFCBOOLEANCLIPPINGRESULT")) else false;
+                    if (!acceptableOccurrence(data, instance, serialized, closed)) break :instance_check error.IncompleteGeometry;
                     recovered = true;
                 }
                 const g = instance.geometry_index;

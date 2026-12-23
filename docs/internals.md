@@ -47,8 +47,11 @@ Things that work today, and things that don't, listed by feature area.
   polynomial placement and zero constant coefficients. The segment placement
   supplies the origin and must point along the forward initial tangent.
   Linear placements and
-  horizontal sections also support constant cant on straight cant segments
-  of a segmented reference curve over a gradient curve. All
+  horizontal sections support constant cant and linear cant transitions
+  on a segmented reference curve over a gradient curve. A transition needs
+  a clothoid with identity placement starting at parameter zero, a continuous
+  join and a following station frame. The starting slope and change in mean
+  lift must agree with the signed clothoid constant. All
   sections must have the same number of voids and matching corners and arcs.
   Voids continue by position, not by their order in the file; sections with
   two equally good pairings are refused, as are loops that would meet between
@@ -104,6 +107,14 @@ Things that work today, and things that don't, listed by feature area.
   triangles. Both are compared with the surface at and between all knot lines
   that they cross. The curves that bound a curved face must lie on it within
   the declared precision, or coordinate rounding if none is declared.
+  A trimmed face may add 65,536 interior vertices. Display preparation
+  caps B-spline refinement at 49,152 to leave scratch space for the output
+  mesh. At that limit it retries once with four times the chord error,
+  keeping the boundary and angle limit unchanged. A successful retry reports
+  a partial item with `resource_limit` and the surface ID. Strict mode rejects
+  this approximation. Boolean operands do not retry. Both passes share the
+  item's budget of 536,870,912 work units, charged for operations such as
+  blending control points.
   Unsupported faces prevent the entire shell from being exported.
   Exporters merge vertices that lie within their modelling tolerance, which can
   put a corner on the wrong one of two nearby cylinders. Preparation moves such
@@ -155,8 +166,9 @@ Things that work today, and things that don't, listed by feature area.
   Symmetric and asymmetric I sections use the T-section convention for
   sloped flanges, measuring thickness a quarter-width from the edge.
   Radii that do not fit yield a sharp-cornered section with an
-  `unsupported_profile` diagnostic. Trapezia, sharp IFC2X3 A and F crane
-  rails and open centre lines with mitred joins are supported. Composite
+  `unsupported_profile` diagnostic. Trapezia, IFC2X3 A and F crane rails
+  with optional head radii, circular centre-line arcs and open centre
+  lines with mitred joins are supported. Composite
   extrusions accept a pair of parallel rectangles with a gap or shared
   edge. Overlapping rectangles are unsupported.
   Unsupported or invalid Boolean operations report failure rather than restoring

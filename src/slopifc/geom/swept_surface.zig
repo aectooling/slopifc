@@ -1,5 +1,5 @@
-//! Finite open sweeps. Each station contributes a polyline, with no closing
-//! edge or cap. A full revolution joins its last station back to the first.
+//! Swept surfaces have no caps. A closed generator and a full revolution
+//! independently wrap the two directions of the strip.
 const std = @import("std");
 const File = @import("../parser/ifc_file.zig").IfcFile;
 const Entity = @import("../parser/entity_instance.zig").EntityInstance;
@@ -55,17 +55,87 @@ fn profile(file: *const File, a: A, item: Entity) ![]V {
     return points;
 }
 
-fn strip(a: A, verts: []V, width: usize, periodic: bool) !Faceted {
+const Generator = struct {
+    points: []const V,
+    closed: bool = false,
+    segments: []const @import("../analytic/types.zig").Segment = &.{},
+
+    /// A short excursion through the axis can occur between two samples.
+    /// Check both signed-radius extrema of every circular generator.
+    fn checkArcs(self: Generator, origin: V, dir: V) !void {
+        for (self.segments) |s| {
+            if (s.type != .arc and s.type != .circle) continue;
+            if (origin[2] != 0 or dir[2] != 0) return unsupported;
+            const radial = V{ dir[1], -dir[0], 0 };
+            const offset = vec.dot(vec.sub(s.centre.?, origin), radial);
+            const first = vec.dot(vec.sub(curves.at(s, false), origin), radial);
+            const last = vec.dot(vec.sub(curves.at(s, true), origin), radial);
+            var low = @min(first, last);
+            var high = @max(first, last);
+            const x = s.x_axis.?;
+            const maximum = std.math.atan2(vec.dot(vec.cross(s.normal.?, x), radial), vec.dot(x, radial));
+            const sense: f64 = if (s.sweep > 0) 1 else -1;
+            if (mapping.normalizeAnglePositive(sense * (maximum - s.start)) <= @abs(s.sweep)) high = offset + s.radius.?;
+            if (mapping.normalizeAnglePositive(sense * (maximum + std.math.pi - s.start)) <= @abs(s.sweep)) low = offset - s.radius.?;
+            if (low <= 0 and high >= 0) return unsupported;
+        }
+    }
+};
+
+fn generator(file: *const File, a: A, shape: Entity, quality: ?Quality) !Generator {
+    if (!shape.isType("IFCARBITRARYOPENPROFILEDEF")) return .{ .points = try profile(file, a, shape) };
+    const source = file.refAt(shape, 2) orelse return invalid;
+    if (source.isType("IFCPOLYLINE")) return .{ .points = try profile(file, a, shape) };
+    const cap = max_vertices / 2;
+    var reader = curves.Reader{ .file = file, .a = a, .angle_scale = units.resolvePlaneAngle(file).factor(), .pieces = cap };
+    const curve = reader.read(source) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.TooLarge => error.GeometryTooLarge,
+        error.Unsupported => unsupported,
+        else => invalid,
+    };
+    var points: std.ArrayList(V) = .empty;
+    const tolerance = curves.closureTolerance(curve.segments);
+    for (curve.segments) |s| {
+        const start = curves.at(s, false);
+        if (points.items.len == 0) {
+            try points.append(a, start);
+        } else if (vec.distance(points.items[points.items.len - 1], start) > tolerance) return invalid;
+        switch (s.type) {
+            .line => try points.append(a, s.b.?),
+            .polyline => try points.appendSlice(a, s.points[1..]),
+            .arc, .circle => {
+                const n = try mapping.qualitySampleCount(quality, s.radius.?, @abs(s.sweep), if (@abs(s.sweep) > std.math.pi) 4 else 2);
+                if (n > cap - points.items.len) return error.GeometryTooLarge;
+                for (1..n + 1) |i| {
+                    var partial = s;
+                    partial.sweep *= @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(n));
+                    try points.append(a, curves.at(partial, true));
+                }
+            },
+            else => return unsupported,
+        }
+        if (points.items.len > cap) return error.GeometryTooLarge;
+    }
+    for (points.items) |p| if (p[2] != 0) return unsupported;
+    if (curve.closed) _ = points.pop();
+    if (points.items.len < (if (curve.closed) @as(usize, 3) else 2)) return invalid;
+    return .{ .points = points.items, .closed = curve.closed, .segments = curve.segments };
+}
+
+fn strip(a: A, verts: []V, width: usize, periodic: bool, closed: bool) !Faceted {
     const rows = verts.len / width;
     const spans = if (periodic) rows else rows - 1;
-    const tris = try a.alloc([3]u32, 2 * spans * (width - 1));
+    const edges = if (closed) width else width - 1;
+    const tris = try a.alloc([3]u32, 2 * spans * edges);
     var n: usize = 0;
     for (0..spans) |i| {
-        for (0..width - 1) |j| {
-            const p: u32 = @intCast(i * width + j);
-            const q: u32 = @intCast(((i + 1) % rows) * width + j);
-            tris[n] = .{ p, p + 1, q };
-            tris[n + 1] = .{ q, p + 1, q + 1 };
+        for (0..edges) |j| {
+            const next = (j + 1) % width;
+            const p = i * width;
+            const q = ((i + 1) % rows) * width;
+            tris[n] = .{ @intCast(p + j), @intCast(p + next), @intCast(q + j) };
+            tris[n + 1] = .{ @intCast(q + j), @intCast(p + next), @intCast(q + next) };
             n += 2;
         }
     }
@@ -96,12 +166,13 @@ fn sectioned(file: *const File, a: A, item: Entity) !Faceted {
         if (points.len != initial.len) return unsupported;
         for (points, 0..) |p, j| verts[i * points.len + j] = frame.transformPoint(.{ 0, p[0], p[1] });
     }
-    return strip(a, verts, initial.len, false);
+    return strip(a, verts, initial.len, false, false);
 }
 
 pub fn build(file: *const File, a: A, item: Entity, quality: ?Quality) !Faceted {
     if (item.isType("IFCSECTIONEDSURFACE")) return sectioned(file, a, item);
-    const points = try profile(file, a, file.refAt(item, 0) orelse return invalid);
+    const path = try generator(file, a, file.refAt(item, 0) orelse return invalid, quality);
+    const points = path.points;
     const frame = if ((item.valueAt(1) orelse return invalid) == .omitted) mapping.Mat4.identity() else mapping.strictAxisPlacementTransform(file, item.refIdAt(1) orelse return invalid) orelse return invalid;
     if (item.isType("IFCSURFACEOFLINEAREXTRUSION")) {
         const direction = mapping.strictPlacementDirection(file, item, 2, 3, @splat(0)) orelse return invalid;
@@ -113,16 +184,19 @@ pub fn build(file: *const File, a: A, item: Entity, quality: ?Quality) !Faceted 
             verts[i] = frame.transformPoint(p);
             verts[i + points.len] = frame.transformPoint(vec.add(p, offset));
         }
-        return strip(a, verts, points.len, false);
+        return strip(a, verts, points.len, false, path.closed);
     }
     const placement = file.refAt(item, 2) orelse return invalid;
     if (!placement.isType("IFCAXIS1PLACEMENT")) return invalid;
     const origin = try curves.point(file, placement.refIdAt(0) orelse return invalid);
     const dir = mapping.strictPlacementDirection(file, placement, 1, 3, .{ 0, 0, 1 }) orelse return invalid;
+    try path.checkArcs(origin, dir);
     var radius: f64 = 0;
     var previous: ?V = null;
     const centers = try a.alloc(V, points.len);
-    for (points, centers) |p, *center| {
+    for (0..points.len + @as(usize, @intFromBool(path.closed))) |i| {
+        const p = points[i % points.len];
+        const center = &centers[i % points.len];
         center.* = vec.add(origin, vec.scale(dir, vec.dot(vec.sub(p, origin), dir)));
         const radial = vec.sub(p, center.*);
         const r = vec.length(radial);
@@ -145,7 +219,7 @@ pub fn build(file: *const File, a: A, item: Entity, quality: ?Quality) !Faceted 
             verts[i * points.len + j] = frame.transformPoint(vec.add(center, radial));
         }
     }
-    return strip(a, verts, points.len, true);
+    return strip(a, verts, points.len, true, path.closed);
 }
 
 test "Surface3D linear, circular and road strips have no caps" {
@@ -175,14 +249,26 @@ test "Surface3D linear, circular and road strips have no caps" {
         "#21=IFCPOLYLINE((#19,#20));",
         "#22=IFCARBITRARYOPENPROFILEDEF(.CURVE.,$,#21);",
         "#23=IFCSURFACEOFREVOLUTION(#22,$,#9);",
+        "#24=IFCCARTESIANPOINT((2.,0.));#25=IFCAXIS2PLACEMENT2D(#24,$);#26=IFCCIRCLE(#25,0.5);",
+        "#27=IFCARBITRARYOPENPROFILEDEF(.CURVE.,$,#26);#28=IFCSURFACEOFLINEAREXTRUSION(#27,$,#15,1.);",
+        "#29=IFCSURFACEOFREVOLUTION(#27,$,#9);",
+        "#30=IFCTRIMMEDCURVE(#26,(IFCPARAMETERVALUE(0.)),(IFCPARAMETERVALUE(1.5707963267948966)),.T.,.PARAMETER.);",
+        "#31=IFCARBITRARYOPENPROFILEDEF(.CURVE.,$,#30);#32=IFCSURFACEOFLINEAREXTRUSION(#31,$,#15,1.);",
+        "#33=IFCCOMPOSITECURVESEGMENT(.DISCONTINUOUS.,.F.,#30);#34=IFCCOMPOSITECURVE((#33),.F.);",
+        "#35=IFCARBITRARYOPENPROFILEDEF(.CURVE.,$,#34);#36=IFCSURFACEOFREVOLUTION(#35,$,#9);",
+        "#37=IFCCARTESIANPOINT((0.9999,0.));#38=IFCAXIS2PLACEMENT2D(#37,$);#39=IFCCIRCLE(#38,1.);",
+        "#40=IFCARBITRARYOPENPROFILEDEF(.CURVE.,$,#39);#41=IFCSURFACEOFREVOLUTION(#40,$,#9);",
     });
     var file = try parser.parseBytes(std.testing.allocator, text, "surfaces.ifc");
     defer file.deinit();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     try std.testing.expectError(unsupported, build(&file, arena.allocator(), file.byId(23).?, null));
-    for ([_]f64{ 0.5, std.math.pi * 0.7 * 0.5, 0.4 / @cos(0.1) + 0.3 / @cos(0.2) }, 16..) |expected, id| {
+    try std.testing.expectError(unsupported, build(&file, arena.allocator(), file.byId(41).?, null));
+    const pi: f64 = std.math.pi;
+    for ([_]f64{ 0.5, pi * 0.7 * 0.5, 0.4 / @cos(0.1) + 0.3 / @cos(0.2), pi, 4 * pi * pi, pi / 4, pi * (pi + 0.5) }, [_]u64{ 16, 17, 18, 28, 29, 32, 36 }) |expected, id| {
         const surface = try build(&file, arena.allocator(), file.byId(id).?, null);
+        if (id == 29) try std.testing.expectEqual(2 * surface.verts.len, surface.tris.len);
         var area: f64 = 0;
         for (surface.tris) |t| {
             const p = surface.verts[t[0]];

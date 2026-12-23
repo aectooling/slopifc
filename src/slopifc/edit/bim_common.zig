@@ -45,16 +45,32 @@ pub fn box(g: *const Graph, center: Vec3, width: f64, depth: f64, height: f64) !
     return g.create("IFCEXTRUDEDAREASOLID", &.{ ref(profile), ref(try axis3(g, .{ 0, 0, center[2] }, null)), ref(try direction(g, .{ 0, 0, 1 })), real(height) });
 }
 pub fn style(g: *const Graph, rgba: Color) !V {
+    return cachedStyle(g, rgba, null);
+}
+
+pub fn bodyStyles(g: *const Graph, rgba: ?Color, name: ?[]const u8) ![]const V {
+    if (name) |label| {
+        if (rgba == null) return error.InvalidColour;
+        if (std.mem.trim(u8, label, " \t\r\n").len == 0) return error.MalformedValue;
+    }
+    const color = rgba orelse return &.{};
+    return g.a.dupe(V, &.{try cachedStyle(g, color, name)});
+}
+
+fn cachedStyle(g: *const Graph, rgba: Color, name: ?[]const u8) !V {
     @branchHint(.cold);
     const overlay = g.o.?;
     const cache = &overlay.body_styles;
-    var key: [4]u64 = undefined;
-    for (rgba, &key) |component, *bits| bits.* = if (component == 0) 0 else @bitCast(component);
+    var key: [5]u64 = undefined;
+    for (rgba, key[0..4]) |component, *bits| bits.* = if (component == 0) 0 else @bitCast(component);
+    // Do not keep a pointer into the command buffer. Verify the actual name
+    // on every hit, just like the color, so collisions cannot merge styles.
+    key[4] = if (name) |label| std.hash.Wyhash.hash(0, label) else 0;
     if (cache.get(key)) |id| {
-        if (matchesStyle(g, id, rgba) catch false) return ref(id);
+        if (matchesStyle(g, id, rgba, name) catch false) return ref(id);
         _ = cache.remove(key);
     }
-    const created = try namedStyle(g, rgba, .omitted, true);
+    const created = try namedStyle(g, rgba, if (name) |label| str(label) else .omitted, true);
     if (cache.count() < deps.max_intern_entries)
         cache.put(overlay.allocator, key, created.ref) catch {};
     return created;
@@ -69,13 +85,16 @@ fn singleStyleRef(g: *const Graph, id: u64, index: usize) !u64 {
 
 // A command can be aborted or undone, and any of the records can be
 // edited independently. Never let a cached ID override live STEP values.
-fn matchesStyle(g: *const Graph, id: u64, rgba: Color) !bool {
+fn matchesStyle(g: *const Graph, id: u64, rgba: Color, name: ?[]const u8) !bool {
     const surface = if (g.base.schema == .ifc2x3) blk: {
         if (!g.is(id, "IFCPRESENTATIONSTYLEASSIGNMENT")) return false;
         break :blk try singleStyleRef(g, id, 0);
     } else id;
-    if (!g.is(surface, "IFCSURFACESTYLE") or (try g.attr(surface, 0)).kind != .omitted or
-        !g.eq(surface, 1, .enum_, "BOTH")) return false;
+    if (!g.is(surface, "IFCSURFACESTYLE") or !g.eq(surface, 1, .enum_, "BOTH")) return false;
+    const current = try readLabel(g, surface, 0);
+    if (name) |label| {
+        if (!std.mem.eql(u8, current orelse return false, label)) return false;
+    } else if (current != null) return false;
     const rendering = try singleStyleRef(g, surface, 2);
     if (!g.is(rendering, "IFCSURFACESTYLERENDERING") or
         try ctx.number(try g.attr(rendering, 1)) != 1 - rgba[3] or

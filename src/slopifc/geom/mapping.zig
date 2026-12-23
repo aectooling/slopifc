@@ -564,10 +564,20 @@ fn profileLoop2D(file: *const IfcFile, alloc: std.mem.Allocator, prof: EntityIns
     if (prof.isType("IFCCENTERLINEPROFILEDEF")) {
         const curve = file.refAt(prof, 2) orelse return null;
         const thickness = realArg(prof, 3) orelse return null;
+        if (curve.isType("IFCTRIMMEDCURVE")) {
+            const basis = file.refAt(curve, 0) orelse return error.MalformedGeometry;
+            if (basis.isType("IFCCIRCLE")) {
+                const arc = (try readProfileArc(file, alloc, curve, issues)) orelse return null;
+                return arc.strip(alloc, thickness, quality);
+            }
+        }
         var path: std.ArrayListUnmanaged(V2) = .empty;
         defer path.deinit(alloc);
         if (isConic(curve)) return error.UnsupportedEntity;
-        try collectCurveLoop2D(file, alloc, curve, &path, issues, quality, null);
+        if (curve.isType("IFCCOMPOSITECURVE"))
+            try compositeCurveLoop2D(file, alloc, curve, &path, issues, quality, null)
+        else
+            try curveForwardPoints2D(file, alloc, curve, &path, issues, quality, null);
         return sections.centreLine(alloc, path.items, thickness);
     }
     if (prof.isType("IFCCOMPOSITEPROFILEDEF")) {
@@ -759,8 +769,8 @@ pub fn sectionOutline(file: *const IfcFile, prof: EntityInstance, issues: ?*diag
     );
     const rail_a = prof.isType("IFCCRANERAILASHAPEPROFILEDEF");
     if (rail_a or prof.isType("IFCCRANERAILFSHAPEPROFILEDEF")) {
-        if ((optionalReal(prof, 5, 0) orelse return null) != 0) return error.UnsupportedEntity;
         return (sections.CraneRail{
+            .radius = optionalReal(prof, 5, 0) orelse return null,
             .height = realArg(prof, 3) orelse return null,
             .head = realArg(prof, if (rail_a) 6 else 4) orelse return null,
             .head_depth = realArg(prof, if (rail_a) 7 else 6) orelse return null,
@@ -1377,8 +1387,38 @@ fn conicPoints2D(file: *const IfcFile, alloc: std.mem.Allocator, curve: EntityIn
     points[n] = points[0];
 }
 
+const ProfileArc = struct {
+    conic: Conic,
+    start: f64,
+    sweep: f64,
+
+    fn angle(self: ProfileArc, i: usize, n: usize) f64 {
+        return self.start + self.sweep * (@as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(n)));
+    }
+
+    /// Offset the circle before sampling so both end caps stay radial.
+    fn strip(self: ProfileArc, alloc: std.mem.Allocator, thickness: f64, quality: ?curve_quality.Resolved) Error!?[]V2 {
+        const half = thickness / 2;
+        if (!(half > 0 and half < self.conic.radius) or @abs(self.sweep) >= 2 * std.math.pi) return null;
+        var outer = self.conic;
+        var inner = self.conic;
+        outer.radius += half;
+        inner.radius -= half;
+        const n = try qualitySampleCount(quality, outer.radius, @abs(self.sweep), 2);
+        try checkArcPointCount(0, n);
+        try curve_quality.checkPointCount(2 * (n + 1), V2);
+        const loop = try alloc.alloc(V2, 2 * (n + 1));
+        for (0..n + 1) |i| {
+            const t = self.angle(i, n);
+            loop[i] = outer.point(t);
+            loop[loop.len - 1 - i] = inner.point(t);
+        }
+        return loop;
+    }
+};
+
 /// Trimmed circle or ellipse arc. SenseAgreement=false takes complement; wraps through 2*pi when Trim2 < Trim1.
-fn arcForwardPoints2D(file: *const IfcFile, alloc: std.mem.Allocator, tc: EntityInstance, out: *std.ArrayListUnmanaged(V2), issues: ?*diagnostics.Issues, quality: ?curve_quality.Resolved) Error!void {
+fn readProfileArc(file: *const IfcFile, alloc: std.mem.Allocator, tc: EntityInstance, issues: ?*diagnostics.Issues) Error!?ProfileArc {
     const circle = file.refAt(tc, 0) orelse return error.MalformedGeometry;
     const conic = try Conic.read(file, circle);
     const b = conic.basis;
@@ -1409,18 +1449,20 @@ fn arcForwardPoints2D(file: *const IfcFile, alloc: std.mem.Allocator, tc: Entity
     if (fwd_span < 1e-9) {
         // Trim1 == Trim2 modulo the period. A nonzero angular difference
         // means a full circle; apply this tolerance in radians too.
-        if (@abs(t2 - t1) > 1e-9) fwd_span = two_pi else return;
+        if (@abs(t2 - t1) > 1e-9) fwd_span = two_pi else return null;
     }
     const span = if (agree) fwd_span else two_pi - fwd_span;
-    if (span < 1e-9) return; // degenerate; emit nothing
-    const direction: f64 = if (agree) 1.0 else -1.0;
+    if (span < 1e-9) return null;
+    return .{ .conic = conic, .start = t1, .sweep = if (agree) span else -span };
+}
 
-    const n = try qualitySampleCount(quality, conic.majorRadius(), span, 2);
+fn arcForwardPoints2D(file: *const IfcFile, alloc: std.mem.Allocator, tc: EntityInstance, out: *std.ArrayListUnmanaged(V2), issues: ?*diagnostics.Issues, quality: ?curve_quality.Resolved) Error!void {
+    const arc = (try readProfileArc(file, alloc, tc, issues)) orelse return;
+    const n = try qualitySampleCount(quality, arc.conic.majorRadius(), @abs(arc.sweep), 2);
     if (quality != null) try checkArcPointCount(out.items.len, n);
     var i: usize = 0;
     while (i <= n) : (i += 1) {
-        const frac = @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(n));
-        try out.append(alloc, conic.point(t1 + direction * span * frac));
+        try out.append(alloc, arc.conic.point(arc.angle(i, n)));
     }
 }
 

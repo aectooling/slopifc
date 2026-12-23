@@ -53,6 +53,7 @@ pub const End = struct {
 };
 
 pub const Context = struct {
+    reduced_surface: ?*?u64 = null,
     file: *const IfcFile,
     alloc: A,
     work: *Work,
@@ -569,6 +570,12 @@ pub fn collect(file: *const IfcFile, alloc: A, item: Entity, transform: mapping.
     return collectImpl(file, alloc, item, transform, quality, work, .{});
 }
 
+/// Only display meshes can trade chord error for a complete face. Boolean
+/// operands, opening cutters and repair paths retain their requested quality.
+pub fn collectForDisplay(file: *const IfcFile, alloc: A, item: Entity, transform: mapping.Mat4, quality: ?curve_quality.Resolved, work: *Work, reduced_surface: *?u64) Error!?tax.Faceted {
+    return collectImpl(file, alloc, item, transform, quality, work, .{ .reduced_surface = reduced_surface });
+}
+
 /// Best effort for a closed shell whose trims only approximate its surfaces,
 /// with some vertices moved. Callers keep reporting the authored defect.
 pub fn collectRepaired(file: *const IfcFile, alloc: A, item: Entity, transform: mapping.Mat4, quality: ?curve_quality.Resolved, work: *Work, corrections: *const Corrections) Error!?tax.Faceted {
@@ -591,6 +598,7 @@ pub fn collectOpen(file: *const IfcFile, alloc: A, item: Entity, transform: mapp
 
 /// What a retry changes. The defaults are the exact reading.
 const Retry = struct {
+    reduced_surface: ?*?u64 = null,
     corrections: ?*const Corrections = null,
     planar_precision: f64 = 0,
     approximate: bool = false,
@@ -620,7 +628,7 @@ fn collectImpl(file: *const IfcFile, alloc: A, item: Entity, transform: mapping.
     if (faces.len > max_samples) return error.GeometryTooLarge;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
-    var ctx = Context{ .file = file, .alloc = arena.allocator(), .work = work, .quality = quality, .corrections = retry.corrections, .planar_precision = retry.planar_precision, .approximate = retry.approximate };
+    var ctx = Context{ .file = file, .alloc = arena.allocator(), .work = work, .quality = quality, .corrections = retry.corrections, .planar_precision = retry.planar_precision, .approximate = retry.approximate, .reduced_surface = retry.reduced_surface };
     // Estimate the common quadrilateral shell. Cap the initial allocation
     // so a malformed large list cannot force proportional scratch storage.
     const n: u32 = @intCast(@min(faces.len, 128));

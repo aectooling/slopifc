@@ -99,6 +99,10 @@ provide integer constants such as `slopifc.IfcProductKind.SLAB` for byte columns
 
 ### BIM commands
 
+For wall, slab, space, roof and gable roof creation, pass `body_style_name`
+with `body_rgba` to name the surface style. The editor reuses matching
+names and colours across commands in the same session.
+
 Run one native BIM v1 command per undoable revision. The result contains the
 command's snake_case output fields and a `mutation` with revision and change
 details. A query returns its decoded output without changing the model.

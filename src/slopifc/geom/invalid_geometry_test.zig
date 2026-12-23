@@ -41,6 +41,38 @@ fn model(comptime units: []const u8, comptime precision: []const u8, comptime ax
     });
 }
 
+test "rotated 12 mm hoop can use the final displacement proof without widening strict admission (#100)" {
+    const prep = @import("prepared_geometry.zig");
+    const source = step.document("IFC4", &.{
+        metres,
+        "#1=IFCCARTESIANPOINT((0.,0.,0.));#2=IFCAXIS2PLACEMENT3D(#1,$,$);",
+        "#3=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#2,$);",
+        "#4=IFCDIRECTION((0.8660254037844387,0.49999999999999994,0.));",
+        "#5=IFCCARTESIANPOINT((500.,0.,0.));#6=IFCAXIS2PLACEMENT3D(#5,#8,#4);#7=IFCLOCALPLACEMENT($,#6);",
+        "#8=IFCDIRECTION((0.,0.,1.));",
+        "#20=IFCCARTESIANPOINTLIST3D(((0.4,0.,0.),(0.,0.4,0.),(-0.4,0.,0.),(0.,-0.4,0.),(0.4,0.,0.)));",
+        "#21=IFCINDEXEDPOLYCURVE(#20,(IFCARCINDEX((1,2,3)),IFCARCINDEX((3,4,5))),.F.);",
+        "#40=IFCSWEPTDISKSOLID(#21,0.006,$,$,$);",
+        mapped,
+        "#90=IFCSHAPEREPRESENTATION(#3,'Body','MappedRepresentation',(#83));",
+        "#91=IFCPRODUCTDEFINITIONSHAPE($,$,(#90));",
+        "#92=IFCBUILDINGELEMENTPROXY('proxy',$,'hoop',$,$,#7,#91,$,$);",
+    });
+    var file = try parser.parseBytes(a, source, "hoop.ifc");
+    defer file.deinit();
+    prep.test_render_evaluations = 0;
+    var report = diag.Report{};
+    var result = try native.buildReported(a, &file, flags, null, &report);
+    defer result.render_storage.deinit(a);
+    try std.testing.expectEqual(1, result.render.instance_count);
+    try std.testing.expectEqual(0, report.observed_count);
+    try std.testing.expectEqual(1, prep.test_render_evaluations);
+    prep.test_render_evaluations = 0;
+    var strict = diag.Report{ .mode = .strict };
+    try std.testing.expectError(error.IncompleteGeometry, native.buildReported(a, &file, flags, null, &strict));
+    try std.testing.expectEqual(0, prep.test_render_evaluations);
+}
+
 fn objVolume(text: []const u8) !f64 {
     var points: std.ArrayListUnmanaged([3]f64) = .empty;
     defer points.deinit(a);

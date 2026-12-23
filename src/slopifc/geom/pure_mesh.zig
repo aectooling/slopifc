@@ -205,15 +205,25 @@ pub fn tessellateExtrude(
                 std.mem.eql(u8, std.mem.asBytes(&sweep), std.mem.asBytes(&entry.sweep)))
                 return entry.mesh.clone(allocator);
         } else {
-            const mesh = try tessellateExtrudePolicy(false, allocator, scratch, base_loop, direction, depth);
+            const mesh = try tessellateSimple(allocator, scratch, base_loop, direction, depth);
             cache.remember(slot, base_loop, sweep, mesh) catch {};
             return mesh;
         }
     };
-    return tessellateExtrudePolicy(false, allocator, scratch, base_loop, direction, depth);
+    return tessellateSimple(allocator, scratch, base_loop, direction, depth);
 }
 
-/// Alternate cap diagonals for the measured context-precision retry only.
+fn tessellateSimple(allocator: std.mem.Allocator, scratch: std.mem.Allocator, base_loop: []const Point3, direction: Vec3, depth: f64) !Mesh {
+    return tessellateExtrudePolicy(false, allocator, scratch, base_loop, direction, depth) catch |err| switch (err) {
+        error.IncompleteGeometry => tessellateExtrudePolicy(true, allocator, scratch, base_loop, direction, depth) catch |retry| switch (retry) {
+            error.InvalidPolygon, error.InvalidExtrude => error.IncompleteGeometry,
+            else => retry,
+        },
+        else => err,
+    };
+}
+
+/// Alternate cap diagonals for the measured context-precision retry.
 /// Positions remain the original endpoints cast to f32. The caller must prove
 /// the complete source/output product domain and its absolute error budget.
 pub fn tessellateExtrudeRenderedCaps(
@@ -232,6 +242,27 @@ pub fn tessellateExtrudeRenderedCaps(
 fn requireSolid(scratch: std.mem.Allocator, mesh: *Mesh, rise: f64) !void {
     if (!try @import("slab_source.zig").boundsStoredPrism(scratch, mesh.verts, mesh.tris)) return error.IncompleteGeometry;
     mesh.oblique = @abs(rise) < std.math.sqrt1_2;
+}
+
+fn sameStoredEdge(a: Point3, b: Point3, sweep: Vec3) bool {
+    for (0..3) |k| {
+        if (@as(f32, @floatCast(a[k])) != @as(f32, @floatCast(b[k])) or
+            @as(f32, @floatCast(a[k] + sweep[k])) != @as(f32, @floatCast(b[k] + sweep[k]))) return false;
+    }
+    return true;
+}
+
+/// A zero-length stored edge can be removed from both caps together. Keep
+/// original f64 endpoints for the plane, orientation and side checks.
+pub fn compactStoredLoop(points: []Point3, sweep: Vec3) []Point3 {
+    var n: usize = 0;
+    for (points) |p| {
+        if (n != 0 and sameStoredEdge(points[n - 1], p, sweep)) continue;
+        points[n] = p;
+        n += 1;
+    }
+    if (n > 1 and sameStoredEdge(points[0], points[n - 1], sweep)) n -= 1;
+    return points[0..n];
 }
 
 fn tessellateExtrudePolicy(
@@ -288,6 +319,28 @@ test "a cap that collapses at storage precision cannot leave an open extrusion" 
         .{ 1e8, 0, 0 }, .{ 1e8 + 1, 0, 0 }, .{ 1e8 + 1, 1, 0 }, .{ 1e8, 1, 0 },
     };
     try std.testing.expectError(error.IncompleteGeometry, tessellateExtrude(a, a, &loop, .{ 0, 0, 1 }, 1));
+}
+
+test "stored cap retry removes only consecutive vertices coincident on both caps" {
+    const a = std.testing.allocator;
+    const loop = [_]Point3{ .{ -5, -5, 0 }, .{ 5, -5, 0 }, .{ 5, 5 - 1e-7, 0 }, .{ 5 - 1e-7, 5, 0 }, .{ -5, 5, 0 } };
+    try std.testing.expectError(error.IncompleteGeometry, tessellateExtrude(a, a, &loop, .{ 0, 0, 1 }, 3));
+    try std.testing.expect(!sameStoredEdge(loop[2], loop[3], .{ -5, 0, 3 }));
+}
+
+test "stored cap retry triangulates a fine star without losing boundary vertices" {
+    const a = std.testing.allocator;
+    const loop = try a.alloc(Point3, 15000);
+    defer a.free(loop);
+    for (loop, 0..) |*p, i| {
+        const angle = 2 * std.math.pi * @as(f64, @floatFromInt(i)) / 15000;
+        const radius: f64 = if (i % 2 == 0) 100 else 99.95;
+        p.* = .{ @round(radius * @cos(angle) * 1e6) / 1e6, @round(radius * @sin(angle) * 1e6) / 1e6, 0 };
+    }
+    var mesh = try tessellateExtrude(a, a, loop, .{ 0, 0, 1 }, 3);
+    defer mesh.deinit();
+    try std.testing.expectEqual(30000, mesh.nv);
+    try std.testing.expectEqual(59996, mesh.nt);
 }
 
 /// Tessellate an extrusion whose planar profile contains one or more holes.
@@ -1133,6 +1186,9 @@ fn triangulateRenderedLoop(allocator: std.mem.Allocator, loop: []const Point3, n
         ring[i] = @intCast(i);
     }
     conditionProjection(points);
+    // Large rings need the indexed search on retry too. The checked cap
+    // writer verifies the resulting triangles on both stored planes.
+    if (loop.len >= 256) return EarIndex.clip(allocator, points, ring);
     var work: usize = bridge_holes.max_work;
     const rounded: RoundedCaps = .{ .base = base, .top = top, .normal = normal };
     return earClipRingBudgeted(allocator, points, ring, &work, &rounded);

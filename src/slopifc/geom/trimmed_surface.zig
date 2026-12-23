@@ -427,9 +427,11 @@ pub fn append(ctx: *Context, e: Entity, same_sense: bool, loops: []const []const
     for (triangles) |t| {
         const v = face.vertices.items;
         if (!(orient(v[t[0]].uv, v[t[1]].uv, v[t[2]].uv) > 0)) return invalid;
-        try face.add(t);
     }
-    try face.refine();
+    if (try face.tessellate(triangles, max_added, ctx.reduced_surface != null)) {
+        const reduced = ctx.reduced_surface.?;
+        if (reduced.* == null) reduced.* = e.id;
+    }
 
     const table = try ctx.alloc.alloc(u32, face.vertices.items.len);
     var filled: usize = 0;
@@ -456,6 +458,10 @@ const Bow = struct { off: f64 = 0, at: f64 = 0.5 };
 /// A constrained Delaunay triangulation in length-scaled parameters. Sides
 /// without a twin are the face boundary.
 const Face = struct {
+    // A flip or split can relink an unchanged side many times. Whether it
+    // meets the chord tolerance depends only on its immutable endpoints.
+    const Link = packed struct(u32) { triangle: u31, flat: bool };
+
     alloc: A,
     work: *Work,
     surface: Surface,
@@ -466,7 +472,7 @@ const Face = struct {
     turn: f64,
     vertices: std.ArrayListUnmanaged(Vertex) = .empty,
     triangles: std.ArrayListUnmanaged([3]u32) = .empty,
-    sides: std.AutoHashMapUnmanaged(Side, u32) = .empty,
+    sides: std.AutoHashMapUnmanaged(Side, Link) = .empty,
     unflipped: std.ArrayListUnmanaged(Side) = .empty,
     unchecked: std.ArrayListUnmanaged(Side) = .empty,
     /// Triangles whose interior is still to be compared with the surface, and
@@ -504,9 +510,11 @@ const Face = struct {
         const t = self.triangles.items[index];
         for (t, 0..) |a, i| {
             const side = Side{ a, t[(i + 1) % 3] };
-            try self.sides.put(self.alloc, side, index);
+            const entry = try self.sides.getOrPut(self.alloc, side);
+            const checked = entry.found_existing and entry.value_ptr.flat;
+            entry.value_ptr.* = .{ .triangle = @intCast(index), .flat = checked };
             try self.unflipped.append(self.alloc, side);
-            try self.unchecked.append(self.alloc, side);
+            if (!checked) try self.unchecked.append(self.alloc, side);
         }
         if (self.surface != .spline or self.waiting.items[index]) return;
         self.waiting.items[index] = true;
@@ -520,8 +528,8 @@ const Face = struct {
 
     fn flip(self: *Face) Error!void {
         while (self.unflipped.pop()) |side| {
-            const left = self.sides.get(side) orelse continue;
-            const right = self.sides.get(.{ side[1], side[0] }) orelse continue;
+            const left = (self.sides.get(side) orelse continue).triangle;
+            const right = (self.sides.get(.{ side[1], side[0] }) orelse continue).triangle;
             const c = self.opposite(left, side);
             const d = self.opposite(right, side);
             const v = self.vertices.items;
@@ -686,28 +694,61 @@ const Face = struct {
         return false;
     }
 
-    fn added(self: *Face, boundary: usize, v: Vertex) Error!u32 {
-        if (self.vertices.items.len - boundary >= max_added) return error.GeometryTooLarge;
+    /// Retry only a full vertex table. Work exhaustion, cancellation and
+    /// allocation errors propagate immediately. Keep the same charged Work,
+    /// boundary samples and backing storage for both passes.
+    fn tessellate(self: *Face, seed: []const [3]u32, limit: usize, display: bool) Error!bool {
+        const boundary = self.vertices.items.len;
+        for (seed) |t| try self.add(t);
+        // Reserve room for the output mesh before another growth of
+        // the triangulation's scratch buffers consumes the item arena.
+        const retry = display and self.surface == .spline and std.math.isFinite(self.chord * 4);
+        const capacity = if (retry) @min(limit, 48 * 1024) else limit;
+        if (try self.refine(capacity)) return false;
+        if (!retry) return error.GeometryTooLarge;
+        self.vertices.shrinkRetainingCapacity(boundary);
+        self.triangles.clearRetainingCapacity();
+        self.sides.clearRetainingCapacity();
+        self.unflipped.clearRetainingCapacity();
+        self.unchecked.clearRetainingCapacity();
+        self.uninspected.clearRetainingCapacity();
+        self.waiting.clearRetainingCapacity();
+        self.cuts.clearRetainingCapacity();
+        self.chord *= 4;
+        for (seed) |t| try self.add(t);
+        if (!try self.refine(capacity)) return error.GeometryTooLarge;
+        return true;
+    }
+
+    fn added(self: *Face, v: Vertex) Error!u32 {
         try self.vertices.append(self.alloc, v);
         return @intCast(self.vertices.items.len - 1);
     }
 
-    fn refine(self: *Face) Error!void {
+    fn refine(self: *Face, limit: usize) Error!bool {
         const boundary = self.vertices.items.len;
         while (true) {
             try self.flip();
             // Sides first: once they follow the surface, few triangles need a
             // vertex of their own.
             if (self.unchecked.pop()) |side| {
-                const left = self.sides.get(side) orelse continue;
-                const right = self.sides.get(.{ side[1], side[0] }) orelse continue;
+                const edge = self.sides.getPtr(side) orelse continue;
+                if (edge.flat) continue;
+                const twin = self.sides.getPtr(.{ side[1], side[0] }) orelse continue;
+                const left = edge.triangle;
+                const right = twin.triangle;
                 const a = self.vertices.items[side[0]];
                 const b = self.vertices.items[side[1]];
-                const at = try self.split(a, b) orelse continue;
+                const at = try self.split(a, b) orelse {
+                    edge.flat = true;
+                    twin.flat = true;
+                    continue;
+                };
                 if (try self.limited(left, side) or try self.limited(right, side)) continue;
                 const c = self.opposite(left, side);
                 const d = self.opposite(right, side);
-                const m = try self.added(boundary, self.between(a, b, at));
+                if (self.vertices.items.len - boundary >= limit) return false;
+                const m = try self.added(self.between(a, b, at));
                 _ = self.sides.remove(side);
                 _ = self.sides.remove(.{ side[1], side[0] });
                 try self.set(left, .{ side[0], m, c });
@@ -716,12 +757,14 @@ const Face = struct {
                 try self.add(.{ m, side[0], d });
             } else if (self.uninspected.pop()) |index| {
                 self.waiting.items[index] = false;
-                const m = try self.added(boundary, try self.bulge(index) orelse continue);
+                const inside = try self.bulge(index) orelse continue;
+                if (self.vertices.items.len - boundary >= limit) return false;
+                const m = try self.added(inside);
                 const t = self.triangles.items[index];
                 try self.set(index, .{ t[0], t[1], m });
                 try self.add(.{ t[1], t[2], m });
                 try self.add(.{ t[2], t[0], m });
-            } else return;
+            } else return true;
         }
     }
 };
@@ -818,6 +861,38 @@ test "a face whose sides are all straight still follows the surface inside" {
     try std.testing.expectEqual(3, boundary);
 }
 
+test "a spline face retries its interior once at the vertex limit only for display" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var net: [9][4]f64 = undefined;
+    for (&net, 0..) |*p, i| p.* = .{ @floatFromInt(i / 3), @floatFromInt(i % 3), if (i == 4) 1 else 0, 1 };
+    const basis = try nurbs.Basis.init(2, &.{ 0, 0, 0, 1, 1, 1 });
+    const seed = &[_][3]u32{ .{ 0, 1, 2 }, .{ 0, 2, 3 } };
+    for ([_]bool{ false, true }) |display| {
+        var work: Work = .{};
+        var face = Face{
+            .alloc = a,
+            .work = &work,
+            .surface = .{ .spline = .{ .net = .{ .u = basis, .v = basis, .net = &net }, .closed = @splat(false), .limits = @splat(.{ 0, 1 }), .work = &work } },
+            .origin = @splat(0),
+            .scale = @splat(1),
+            .extent = 2,
+            .chord = 0.01,
+            .turn = 1.5,
+        };
+        for ([_]UV{ .{ 0, 0 }, .{ 1, 0 }, .{ 1, 1 }, .{ 0, 1 } }) |uv| try face.vertices.append(a, face.vertex(uv));
+        if (!display) {
+            try std.testing.expectError(error.GeometryTooLarge, face.tessellate(seed, 20, false));
+        } else {
+            try std.testing.expect(try face.tessellate(seed, 20, true));
+            try std.testing.expectEqual(0.04, face.chord);
+            try std.testing.expect(face.vertices.items.len > 4 and face.vertices.items.len <= 24);
+            try std.testing.expectEqual(2 * face.vertices.items.len - 6, face.triangles.items.len);
+        }
+    }
+}
+
 test "a bump between the samples of a coarse net is found by its knots" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -840,7 +915,7 @@ test "a bump between the samples of a coarse net is found by its knots" {
     for ([_]UV{ .{ 0, 0 }, .{ 8, 0 }, .{ 8, 8 }, .{ 0, 8 } }) |uv| try face.vertices.append(a, face.vertex(uv));
     try face.add(.{ 0, 1, 2 });
     try face.add(.{ 0, 2, 3 });
-    try face.refine();
+    try std.testing.expect(try face.refine(max_added));
     var peak: f64 = 0;
     for (face.vertices.items) |v| peak = @max(peak, v.point[2]);
     try std.testing.expect(peak > 0.45);
