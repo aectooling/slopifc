@@ -1,0 +1,610 @@
+#!/usr/bin/env python3
+"""Look for crashes, hangs, wrong edits and silent differences in a local build.
+
+    python scripts/fuzz                               # under two minutes, 4 processes
+    python scripts/fuzz --minutes 20 --seed 7 big.ifc
+    python scripts/fuzz --repeat edit case.ifc --seed 7/edit/12 --steps 3,9
+
+Run it by hand before a release. docs/internals.md says when. Needs NumPy.
+"""
+import argparse
+import collections
+import ctypes
+import hashlib
+import importlib.util
+import inspect
+import json
+import os
+from pathlib import Path
+import random
+import re
+import subprocess
+import sys
+import threading
+import time
+
+from fuzz_inputs import ALPHABET, ROOT, Text, bits, guid, make
+
+OUT = ROOT / ".build/fuzz"
+CLI = ROOT / "zig-out/bin" / ("zigcconvert.exe" if os.name == "nt" else "zigcconvert")
+WASM = ROOT / "packages/wasm/dist/index.js"
+SHARES = {"files": .35, "edit": .4, "wasm": .25}  # of the time
+STEPS, BATCH = 25, 24  # edits in a session, files in one WASM process
+BIG = 5_000_000  # bytes; compared in full less often
+
+# ---------------------------------------------------------------- checks, inside a child process
+
+
+class Finding(Exception):
+    pass
+
+
+def require(condition, message):
+    if not condition:
+        raise Finding(message)
+
+
+def allowed(documented, call, *args):
+    """The call's result, or None after an error type that its documentation names."""
+    try:
+        return call(*args)
+    except (MemoryError, *documented) as error:
+        # ctypes turns an access violation on Windows into an OSError.
+        require(not str(error).startswith("exception:"), str(error))
+        return None
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def malformed(model):
+    """Whether a value cannot be read. Opening a file does not check them all."""
+    return model.validate(max_diagnostics=1)["phase"] == "parse"
+
+
+def saved_bytes(model):
+    saved = model.save_buffered()
+    saved.receipt.release()
+    return saved.bytes
+
+
+def shape(geometry):
+    """Triangles per product, after checking that the arrays point inside each other."""
+    import numpy as np
+    g, inst = geometry.geometries, geometry.instances
+    arrays = (*geometry.vertex_chunks, inst.matrices, geometry.model_origin)
+    require(all(np.isfinite(a).all() for a in arrays), "geometry is not finite")
+    require(not len(inst) or inst.geometry_indices.max() < len(g) and inst.entity_indices.max() < len(geometry.entities),
+            "an instance points outside its table")
+    for i in range(len(g)):
+        first, start, size = int(g.vertex_offsets[i]), int(g.index_offsets[i]), int(g.index_counts[i])
+        index, end = geometry.index_chunks[g.index_chunk_indices[i]][start:start + size], first + int(g.vertex_counts[i])
+        require(len(index) == size and end <= len(geometry.vertex_chunks[g.vertex_chunk_indices[i]])
+                and (not size or first <= index.min() and index.max() < end), "a triangle points outside its mesh")
+    result = collections.Counter()
+    for product, mesh in zip(geometry.entities.express_ids[inst.entity_indices].tolist(), inst.geometry_indices.tolist()):
+        result[product] += int(g.index_counts[mesh]) // 3
+    return dict(result)
+
+
+def check_files(data, case, steps, say, count):
+    """Every way to read a file ends with an answer or a documented error."""
+    r = random.Random(case)
+    say("open")
+    model = allowed([OSError], slopifc.open_bytes, data)
+    if model is not None:
+        count["opened"] += 1
+        with model:
+            say("read")
+            ids = [entity.id for entity in model]
+            require(len(ids) == len(model), f"{len(ids)} entities, but len() says {len(model)}")
+            for i in r.sample(ids, min(len(ids), 500)):
+                info = allowed([RuntimeError], model.by_id(i).get_info)
+                require(info or malformed(model), f"#{i} cannot be read, and validate() does not say so")
+            products = [product.id for product in allowed([ValueError], model.by_type, "IfcProduct") or []]
+            some = r.sample(products, min(len(products), 4)) + ids[:1]
+            automatic = None if inspect.signature(model.prepare_geometry).parameters["workers"].default is None else 4
+            meshes = []
+            for stage, call in (
+                    *[("properties", lambda i=i: model.query_semantics([i])) for i in some], *[("analytic", lambda i=i: model.query_analytic([i])) for i in some],
+                    ("validation", lambda: model.validate(max_diagnostics=50)), ("georeferencing", model.get_georeferencing),
+                    ("geometry", lambda: meshes.append(shape(model.prepare_geometry(workers=1)))),
+                    ("parallel geometry", lambda: meshes.append(shape(model.prepare_geometry(workers=automatic)))),
+                    ("geometry batches", lambda: [shape(batch) for batch in model.iter_geometry()])):
+                say(stage)
+                allowed([RuntimeError, ValueError], call)
+            # Neither run may fail alone, so there are no meshes or two equal ones.
+            require(meshes[:1] == meshes[1:], f"geometry depends on the workers: {str(meshes)[:400]}")
+        if CLI.exists() and r.random() < .1:
+            source = OUT / f"export-{os.getpid()}.ifc"
+            target = source.with_suffix(r.choice((".glb", ".obj", ".stp", ".json")))
+            say(f"export {target.suffix}")
+            source.write_bytes(data)
+            done = subprocess.run([CLI, "convert", source, "--output", target], capture_output=True, timeout=25 + len(data) / 300_000)
+            count["exports"] += 1
+            require(0 <= done.returncode < 128 and b"panic" not in done.stderr, f"exit code {done.returncode:#x} {done.stderr[-300:]}")
+    say("save unedited")
+    model = allowed([slopifc.IfcEditError], slopifc.open_for_edit_bytes, data)
+    if model is not None:
+        with model:
+            require(allowed([slopifc.IfcEditError], saved_bytes, model) in (None, data), "saving an unedited model changed it")
+
+
+TYPES = re.compile(r"IFC(?!REL)\w*(TYPE|STYLE|TYPEOBJECT|TYPEPRODUCT)$")
+WALLS = ["IFC" + kind for kind in "WALL WALLSTANDARDCASE SLAB DOOR WINDOW COLUMN BEAM MEMBER PLATE BUILDINGELEMENTPROXY".split()]
+PROPERTIES, OVERRIDES, TYPED = "IFCRELDEFINESBYPROPERTIES", "IFCRELOVERRIDESPROPERTIES", "IFCRELDEFINESBYTYPE"
+
+
+class Session:
+    """One edited model, and what must be true of it after every step."""
+
+    def __init__(self, model, data, case, say, count, kinds=None):
+        self.e, self.case, self.say, self.count, self.kinds = model, case, say, count, kinds
+        self.log = []  # every step, for WASM to repeat
+        self.big, self.text, self.data = len(data) > BIG, Text(data), saved_bytes(model)
+        self.missing = self.text.missing
+        self.guids = set()  # every GlobalId seen, also of records deleted since
+        self.past, self.at = [digest(self.data)], 0  # one digest per undo step
+
+    def step(self, name, /, *args, **options):
+        """Make one edit and hold it to the rules. Returns the error of a refused one."""
+        self.say(name)
+        error, before = None, self.past[self.at]
+        try:
+            (getattr(self, name, None) or getattr(self.e, name))(*args, **options)
+        except slopifc.IfcEditError as refusal:
+            error = refusal
+        self.count["refused" if error else "edits"] += 1
+        self.data = saved_bytes(self.e)
+        now, state = digest(self.data), self.e.get_state()
+        self.log.append((name, args, options, bool(error), now))
+        if error:
+            require(now == before, f"a refused {name} changed the model ({error})")
+        elif name in ("undo", "redo"):
+            self.at += 1 if name == "redo" else -1
+            require(now == self.past[self.at], f"{name} did not restore the model")
+        elif state.undo_count > self.at:
+            self.past[self.at + 1:] = [now]
+            self.at += 1
+        else:
+            require(now == before, f"{name} changed the model without an undo step")
+            if name == "clear_history":
+                self.past, self.at = [now], 0
+        found, expected = (state.undo_count, state.redo_count), (self.at, len(self.past) - 1 - self.at)
+        require(found == expected, f"after {name}, {found} undo and redo steps, expected {expected}")
+        return error
+
+    def abort(self, edits):
+        with self.e.transaction() as tx:
+            tx.stage_attributes(edits)
+            tx.create_typed("IFCPROPERTYSINGLEVALUE", ["T", None, slopifc.TypedValue("IFCLABEL", "t"), None])
+            tx.abort()
+
+    def acknowledge(self):
+        self.e.mark_saved(self.e.save_buffered())
+
+    def shown(self, ids, keep=hash, model=None):
+        """keep() of the property sets each element shows, or None where the model has a broken one."""
+        model = self.e if model is None else model
+        try:
+            # One at a time: elements that share a set of thousands of properties make a long answer.
+            return {i: keep(str(model.query_semantics([i])["products"])) for i in ids if i in model}
+        except slopifc.IfcEditError:
+            return None
+
+    def run(self, i):
+        """Step i: one random edit of something the model has."""
+        r, text, new = random.Random(f"{self.case}/{i}"), self.text, f"new {i}"
+        some = lambda ids: r.sample(sorted(set(ids)), min(len(set(ids)), r.choice((1, 1, 2, 5, 40))))
+        walls, relation = text.of(*WALLS) or [1], r.choice(text.of(PROPERTIES) or [1])
+        members, pset = text.refs(relation, 4) or [1], r.choice(text.refs(relation, 5) or [1])
+        prop, rows = r.choice(text.refs(pset, 4) or [1]), r.choice((1, 2, 30))
+        names = [r.choice((name, name, name, "Other")) for name in (text.argument(pset, 2)[1:-1], text.argument(prop, 0)[1:-1])]
+        owner = {"owner_history": text.of("IFCOWNERHISTORY")[0]} if text.of("IFCOWNERHISTORY") and r.random() < .9 else {}
+        kind, label = {"value_type": "IFCLABEL"}, slopifc.TypedValue("IFCLABEL", new)
+        named = lambda: {**owner, "products": some(members), "random_bytes": r.randbytes(1024),
+                         **r.choice(({}, {"convert": True, **kind}, {"create": True, **kind}, {"scope": "shared"}))}
+        value = lambda: {**owner, **kind, "products": some(members), "property_set": pset, "property": prop, "value": label,
+                         "scope": r.choice(("products",) * 3 + ("shared_definition",))}
+        added = lambda: {**owner, "products": some(walls), "name": r.choice((names[0], f"Set{i}")),
+                         "properties": [{"name": "A", "value": label}], "random_bytes": r.randbytes(32)}
+        attributes = lambda: [{"express_id": wall, "name": "Name", "value": new} for wall in some(walls)]
+        command = lambda: r.choice((
+            lambda: {"op": "set_property", "target": None, "set": names[0], "property": names[1], "value": new, "options": named()},
+            lambda: {"op": "set_property_values", "edits": [value()], "random_bytes": r.randbytes(1024)},
+            lambda: {"op": "add_property_set", "request": added()}, lambda: {"op": "set_attributes", "edits": attributes()}))()
+        edits = {
+            "set_property": (6, lambda: [None, *names, new, named()]),
+            "set_property_values": (5, lambda: [[value() for _ in range(r.choice((1, 1, 3)))], {"random_bytes": r.randbytes(1024)}]),
+            "apply_commands": (6, lambda: [[command() for _ in range(r.choice((1, 2, 6)))], {}]),
+            "add_property_set": (3, lambda: [added(), {}]),
+            "add_products": (4, lambda: [self.products(rows, r.randbytes(16 * (rows + 1)), owner), {}]),
+            "update_relationship_members": (4, lambda: [[{"relationship": relation, "add": some(walls), "remove": some(members)}], {}]),
+            "drop_property_set": (2, lambda: [pset, r.choice(("products", "types", "shared_definition")), some(members),
+                                              {"random_bytes": r.randbytes(512)}]),
+            "commit": (4, lambda: [[(wall, 0, r.choice((*sorted(self.guids), "abcABC%016d" % r.randrange(60), guid(r.randrange(90), r))))
+                                    for wall in some(walls)[:3]], {}]),
+            "remove_product": (2, lambda: [r.choice(walls), {}]), "delete": (2, lambda: [[r.choice(list(text.rows) or [1])], {}]),
+            "abort": (1, lambda: [[(r.choice(walls), 2, new)], {}]), "undo": (5, lambda: [{}]), "redo": (4, lambda: [{}]),
+            "clear_history": (1, lambda: [{}]), "acknowledge": (1, lambda: [{}]),
+            "prepare_reference_index": (1, lambda: [{}]), "release_reference_index": (.5, lambda: [{}])}
+        kinds = self.kinds or list(edits)
+        name = r.choices(kinds, [edits[kind][0] for kind in kinds])[0]
+        *args, options = edits[name][1]()
+        # Setting a property of some elements shows on them, and changes nothing on any other.
+        requests = {"set_property": [options], "set_property_values": args[0] if args else []}.get(name, [])
+        given, shared = {p for request in requests for p in request["products"]}, any("shared" in request.get("scope", "") for request in requests)
+        others = [wall for wall in walls if wall not in given][:40] if requests and not shared else []
+        before = self.shown(others)
+        if self.step(name, *args, **options) is None:
+            require(before in (None, self.shown(others)), f"{name} changed the properties of elements it was not given")
+            require(all((self.shown(given, lambda text: new in text) or {}).values()), f"{name} does not show on every element it was given")
+            if not self.big:
+                self.text = Text(self.data)
+        if not self.kinds and (i == STEPS - 1 or not self.big and r.random() < .3):
+            self.look_up(r)
+
+    def products(self, rows, entropy, owner):
+        storey, solid, context = ((self.text.of(*kinds) or [1])[0] for kinds in (
+            ["IFCBUILDINGSTOREY"], ["IFCEXTRUDEDAREASOLID", "IFCFACETEDBREP"], ["IFCGEOMETRICREPRESENTATIONSUBCONTEXT"]))
+        return {**owner, "kinds": [0] * rows, "containers": [storey] * rows, "placements": {"positions": [0.] * 3 * rows},
+                "body_context": context, "item_offsets": list(range(rows + 1)), "items": [solid] * rows, "random_bytes": entropy}
+
+    def look_up(self, r):
+        """Compare the indexed lookups of the edit core with a scan of the saved text."""
+        text, owners = Text(self.data), collections.defaultdict(list)
+        self.text = text
+        with slopifc.open_bytes(self.data) as plain:
+            for entity in plain.by_type("IfcRoot"):
+                owners[str(entity.get_attr(0))].append(entity.id)
+        self.guids.update(g for g in owners if len(g) == 22 and set(g) <= set(ALPHABET))
+        for g in r.sample(sorted(self.guids), min(4, len(self.guids))):
+            found = self.e.find_element_by_guid(g)
+            require(found == (owners[g] or [None])[-1], f"GlobalId {g} is found on {found}, a scan finds {owners[g]}")
+        for i in r.sample(list(text.rows), min(3, len(text.rows))):
+            holders = text.holders(i)
+            using = lambda index, *kinds: {h for h in holders if i in text.refs(h, index) and (
+                text.rows[h][0] in kinds if kinds else TYPES.match(text.rows[h][0]))}
+            for role, expected in {
+                    "property": using(4, "IFCPROPERTYSET"), "set": using(5) | using(5, PROPERTIES, OVERRIDES),
+                    "product": using(4, PROPERTIES, OVERRIDES), "type": {x for h in using(5, TYPED) for x in text.refs(h, 4)},
+                    "assigned-type": {x for h in using(4, TYPED) for x in text.refs(h, 5)}}.items():
+                found = set(self.e.reference_owners(i, role))
+                require(found == expected, f"reference_owners(#{i}, {role!r}) gives {sorted(found)}, a scan {sorted(expected)}")
+            refusal = self.step("delete", [i])
+            if refusal is None:
+                require(holders <= {i}, f"deleted #{i}, which {sorted(holders)} still name")
+                self.step("undo")
+            elif isinstance(refusal, slopifc.ReferencedEntityError):
+                found = {x.entity_id for x in refusal.referrers}
+                require(found == holders - {i}, f"deleting #{i} is refused for {sorted(found)}, a scan finds {sorted(holders - {i})}")
+        # A new GlobalId is refused exactly when a live element has it.
+        known = sorted(g for g in self.guids if g[0] in "0123")
+        owner = {"owner_history": text.of("IFCOWNERHISTORY")[0]} if text.of("IFCOWNERHISTORY") else {}
+        for g in r.sample(known, min(3, len(known))):
+            entropy = b"".join(r.sample([bits(g), r.randbytes(16)], 2))
+            name, request = r.choice((("add_products", self.products(1, entropy, owner)), ("add_property_set", {
+                **owner, "products": (text.of(*WALLS) or [1])[:1], "name": "New", "properties": [{"name": "A", "value": 1}], "random_bytes": entropy})))
+            refusal = self.step(name, request)
+            if refusal is None or refusal.code == "duplicate_global_id":
+                require((refusal is None) == (not owners[g]), f"{name} {'refused' if refusal else 'accepted'} GlobalId {g}, which {owners[g]} have")
+                self.count["GlobalIds tried"] += 1
+            if refusal is None:
+                self.step("undo")
+
+    def finish(self):
+        """The saved file is the live model, and undo and redo walk every step again."""
+        self.say("compare the saved file")
+        text = self.text = Text(self.data)
+        require(text.missing <= self.missing, f"references to missing records {sorted(text.missing - self.missing)[:5]}")
+        with slopifc.open_bytes(self.data) as saved, slopifc.open_for_edit_bytes(self.data) as again:
+            ids = [entity.id for entity in saved]
+            require(sorted(ids) == sorted(entity.id for entity in self.e), "the saved file has other entities")
+            for i in random.Random(self.case).sample(ids, min(len(ids), 300)):
+                live, read = (str(model.by_id(i).get_info()).replace("EditEntity", "Entity") for model in (self.e, saved))
+                require(live == read, f"#{i} reads {live[:200]}, after saving {read[:200]}")
+            walls = text.of(*WALLS)[:200]
+            live = self.shown(walls)
+            require(live is None or live == self.shown(walls, model=again), "properties differ after saving")
+        for name, end in (("undo", 0), ("redo", len(self.past) - 1)):
+            while self.at != end:
+                require(self.step(name) is None, f"{name} was refused")
+
+
+def check_edit(data, case, steps, say, count, kinds=None):
+    """Random edits, each followed by the comparisons in Session. Returns the steps made."""
+    say("open")
+    readable = allowed([OSError], slopifc.open_bytes, data)
+    if readable is None:
+        return []
+    with readable:
+        if malformed(readable):
+            return []
+    model = allowed([slopifc.IfcEditError], slopifc.open_for_edit_bytes, data)
+    if model is None:
+        return []
+    count["opened"] += 1
+    with model:
+        session = Session(model, data, case, say, count, kinds)
+        for i in steps:
+            session.run(i)
+        session.finish()
+    return session.log
+
+
+NODE = """
+import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import { createSlopIfc } from 'PACKAGE'
+const runtime = await createSlopIfc()
+const decode = v => v?.hex !== undefined ? new Uint8Array(Buffer.from(v.hex, 'hex')) : v?.int64 !== undefined ? BigInt(v.int64) : Array.isArray(v) ? v.map(decode)
+  : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, decode(x)])) : v
+console.log(JSON.stringify(await Promise.all(JSON.parse(readFileSync(0, 'utf8')).map(async ([path, calls]) => {
+  const model = await runtime.open(readFileSync(path))
+  const answers = calls.map(([method, args]) => {
+    let refused = false
+    try { model.edit[method](...args.map(decode)) } catch (error) {
+      if (!error.constructor.name.startsWith('Ifc')) throw error
+      refused = true
+    }
+    return [refused, createHash('sha256').update(model.edit.save()).digest('hex')]
+  })
+  model.close()
+  return answers
+}))))
+"""
+CURVE = re.compile(rb"CIRC|ELLIPSE|ARC|SPLINE|REVOLVED|DISK|CYLIND|SPHER|TORO|CONE|CONIC|ROUND")
+SHARED = ["set_property", "set_property_values", "add_property_set", "update_relationship_members", "commit", "delete", "undo", "redo"]
+
+
+def in_wasm(name, args, options):
+    """An edit made in Python as [method, arguments] of the WASM editor."""
+    camel = lambda text: re.sub("_([a-z])", lambda m: m[1].upper(), text)
+
+    def value(v):
+        if isinstance(v, slopifc.TypedValue):
+            return {"kind": "typed", "name": v.type_name, "value": {"kind": "string", "value": v.values}}
+        if isinstance(v, dict):
+            return {camel(k): value(x) for k, x in v.items()}
+        if isinstance(v, (list, tuple)):
+            return [value(x) for x in v]
+        if type(v) is int and v > 2**53:
+            return {"int64": str(v)}
+        return {"hex": v.hex()} if isinstance(v, bytes) else v.replace("shared_d", "shared-d") if isinstance(v, str) else v
+    if name == "commit":
+        args = [[{"expressID": i, "attribute": at, "value": {"kind": "string", "value": text}} for i, at, text in args[0]]]
+    elif name == "set_property":
+        options = dict(options)
+        args = [{"products": options.pop("products")}, *args[1:], options]
+    elif options:
+        args = [*args, *options.values()]
+    return ["deleteEntities" if name == "delete" else camel(name), value(args)]
+
+
+def check_wasm(cases, steps, say, count):
+    """The same files and edits through Python and WASM. cases: [(data, case, number)]."""
+    spec = importlib.util.spec_from_file_location("parity", ROOT / "tests/parity/run.py")
+    parity = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(parity)
+    items = []
+    for data, case, n in cases:
+        try:
+            log = check_edit(data, case, steps, say, collections.Counter(), SHARED)
+            with slopifc.open_bytes(data) as model:
+                # tests/parity needs the names. The bindings sample curves differently unless told how.
+                if CURVE.search(data) or not all(hasattr(product, "Name") for product in model.by_type("IfcProduct")):
+                    continue
+        except (Finding, OSError):
+            continue  # for the other checks to report
+        items.append((n, OUT / f"wasm-{os.getpid()}-{len(items)}.ifc", log))
+        items[-1][1].write_bytes(data)
+
+    def compare(items):
+        say("compare Python and WASM")
+        paths, calls = [path for _, path, _ in items], [[str(path), [in_wasm(*step[:3]) for step in log]] for _, path, log in items]
+        try:
+            dumps = parity.run("python", paths), parity.run("wasm", paths)
+            done = subprocess.run(["node", "--input-type=module", "-e", NODE.replace("PACKAGE", WASM.as_uri())],
+                                  capture_output=True, text=True, encoding="utf-8", input=json.dumps(calls))
+            require(done.returncode == 0, done.stderr[-1500:])
+        except (RuntimeError, Finding) as error:
+            if len(items) == 1:
+                return say(finding=f"Python or WASM fails: {error}", n=items[0][0])
+            half = len(items) // 2  # one file ends the whole batch: find it
+            return compare(items[:half]), compare(items[half:])
+        for (n, _, log), (_, made), python, wasm, there in zip(items, calls, *dumps, json.loads(done.stdout)):
+            _, differences = parity.compare("model", {"python": parity.tabulate("python", python), "wasm": parity.tabulate("wasm", wasm)})
+            count.update({"compared": 1, "edits": len(log)})
+            for difference in differences[:1]:
+                say(finding=parity.describe(difference), n=n)
+            for call, (*_, refused, here), (refused_there, bytes_there) in zip(made, log, there):
+                if (refused, here) != (refused_there, bytes_there):
+                    outcome = lambda refused: "refused" if refused else "made"
+                    say(finding=f"{call[0]} differs: {outcome(refused)} in Python, {outcome(refused_there)} in WASM: {json.dumps(call)[:300]}", n=n)
+                    break
+    if items:
+        compare(items)
+    for _, path, _ in items:
+        path.unlink()
+
+
+# ---------------------------------------------------------------- processes
+
+
+def child(job):
+    """Run cases until the time is up. Every line on stdout is one JSON message."""
+    global slopifc
+    if os.name == "nt":
+        ctypes.windll.kernel32.SetErrorMode(3)  # no dialog when a case crashes
+    sys.path.insert(0, job["package"])
+    import slopifc
+    check, n, stage, since, count = job["check"], job["first"], "", time.time(), collections.Counter()
+    size, cases = 1, []
+
+    def say(text="", **message):
+        nonlocal stage, since
+        stage, since = text or stage, time.time()
+        sys.stdout.write(json.dumps(message or {"stage": text}) + "\n")
+        sys.stdout.flush()
+
+    def guard():
+        while True:
+            time.sleep(.05)
+            largest = max((len(data) for data, *_ in cases), default=0)
+            seconds, room = 30 + largest / 300_000, (1500 << 20) + largest * 60
+            why = f"no answer after {seconds:.0f} s" if time.time() - since > seconds else \
+                f"more than {room >> 20} MB in use" if memory() > room else ""
+            if why:
+                say(stopped=f"{stage}: {why}")
+                os._exit(1)
+    threading.Thread(target=guard, daemon=True).start()
+    while n < len(job["models"]) or time.time() < job["until"]:
+        size = BATCH if check == "wasm" and "case" not in job else 1
+        cases = []
+        for k in range(n, n + size * job["stride"], job["stride"]):
+            name = job.get("case") or f"{job['seed']}/{check}/{k}"
+            cases.append((make(check, name, k, job["models"]), name, k))
+        say(n=n)
+        count["cases"] += size
+        try:
+            if check == "wasm":
+                check_wasm(cases, job["steps"], say, count)
+            else:
+                (check_files if check == "files" else check_edit)(*cases[0][:2], job["steps"], say, count)
+        except Exception as error:
+            say(finding=f"{stage}: {'' if isinstance(error, Finding) else type(error).__name__ + ' '}{error}", n=n)
+        n += size * job["stride"]
+        if "case" in job:
+            break
+    say(count=count)
+
+
+def memory():
+    """Bytes this process holds, or 0 where the system has no cheap way to ask."""
+    if os.name == "nt":
+        counters = (ctypes.c_size_t * 9)(72)
+        ctypes.windll.kernel32.K32GetProcessMemoryInfo(ctypes.c_void_p(-1), counters, 72)
+        return counters[7]  # committed
+    statm = Path("/proc/self/statm")
+    return int(statm.read_text().split()[1]) * 4096 if statm.exists() else 0
+
+
+def watch(job):
+    """Run a job, in a new process after each crash. Returns its findings and counts."""
+    findings, count = [], collections.Counter()
+    while True:
+        log, now = OUT / f"stderr-{threading.get_ident()}.txt", {"n": job["first"], "stage": "start"}
+        with log.open("wb") as errors:
+            process = subprocess.Popen([sys.executable, __file__, "--child", json.dumps(job)], stdout=subprocess.PIPE, stderr=errors)
+        for line in process.stdout:
+            message = json.loads(line)
+            if "finding" in message:
+                findings.append((message["n"], message["finding"]))
+            elif "count" in message:
+                count.update(message["count"])
+            else:
+                now.update(message)
+        process.wait()
+        trace = log.read_text("utf-8", "replace")
+        log.unlink()
+        if process.returncode:
+            what = re.findall(r"panic: .*|\w*Error: .*", trace)[:1] + re.findall(r" in (\w+) \(", trace)[:3]
+            findings.append((now["n"], now.get("stopped") or f"{now['stage']}: crashed with exit code {process.returncode & 0xffffffff:#x} {' '.join(what)}"))
+        if not process.returncode or "case" in job:
+            return findings, count
+        job = {**job, "first": now["n"] + job["stride"] * (BATCH if job["check"] == "wasm" else 1)}
+
+
+def signature(message):
+    return re.sub(r"GlobalId \S+|#?-?\d+", "N", message)[:50]
+
+
+def shrink(data, steps, message, job):
+    """Fewer edits, then fewer records, as long as the same thing goes wrong and time allows."""
+    trial = OUT / f"trial-{job['case'].replace('/', '-')}.ifc"
+
+    def fails(records, steps):
+        trial.write_bytes(b"\n".join(records))
+        return any(signature(found) == signature(message) for _, found in watch({**job, "steps": steps, "models": [str(trial)]})[0])
+
+    def smaller(items, test, until):
+        size = len(items) // 2
+        while size:
+            at = 0
+            while at < len(items):
+                if time.time() > until:
+                    return items
+                fewer = items[:at] + items[at + size:]
+                if test(fewer):
+                    items = fewer
+                else:
+                    at += size
+            size //= 2
+        return items
+    records = re.split(rb"(?<=;)\r?\n", data)
+    if job["check"] != "files":
+        steps = smaller(steps, lambda fewer: fails(records, fewer), time.time() + 10)
+    if len(data) < BIG:
+        records = smaller(records, lambda fewer: fails(fewer, steps), time.time() + 15)
+    trial.unlink(missing_ok=True)
+    return b"\n".join(records), steps
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("models", nargs="*", help="more IFC files; files and edit use each of them once")
+    parser.add_argument("--minutes", type=float, default=1.5)
+    parser.add_argument("--seed", default=str(random.randrange(10**6)))
+    parser.add_argument("--jobs", type=int, default=4, help="processes (default 4)")
+    parser.add_argument("--only", action="append", choices=SHARES, help="leave the other checks out; repeatable")
+    parser.add_argument("--package", default=str(ROOT / "packages/python/src"), help="folder with another build of the Python package")
+    parser.add_argument("--repeat", choices=SHARES, help="run one check on one file; --seed names the case")
+    parser.add_argument("--steps", default=",".join(map(str, range(STEPS))), help="with --repeat: which edits to make")
+    parser.add_argument("--child", help=argparse.SUPPRESS)
+    options = parser.parse_args()
+    if options.child:
+        return child(json.loads(options.child))
+    OUT.mkdir(parents=True, exist_ok=True)
+    models = [str(Path(model).resolve()) for model in options.models]
+    job = {"seed": options.seed, "first": 0, "stride": 1, "until": 0, "models": models, "package": options.package,
+           "steps": [int(step) for step in options.steps.split(",") if step]}
+    if options.repeat:
+        findings, _ = watch({**job, "check": options.repeat, "case": options.seed})
+        print(*[message for _, message in findings] or ["no failure"], sep="\n")
+        return bool(findings)
+
+    print(f"seed {options.seed}", flush=True)
+    chosen, failed = options.only or list(SHARES), False
+    for check in chosen:
+        if check == "wasm" and not WASM.exists():
+            print("wasm: SKIPPED, packages/wasm/dist is not built (tests/parity/README.md has the commands)")
+            continue
+        if check == "files" and not CLI.exists():
+            print("files: no exports, zigcconvert is not built (zig build)")
+        # A WASM lane has a Python and a Node process.
+        began, results, lanes = time.time(), [], max(1, options.jobs // (2 if check == "wasm" else 1))
+        job.update(check=check, stride=lanes, models=[] if check == "wasm" else models,
+                   until=began + options.minutes * 60 * SHARES[check] / sum(SHARES[each] for each in chosen))
+        threads = [threading.Thread(target=lambda lane=lane: results.append(watch({**job, "first": lane}))) for lane in range(lanes)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        count, groups = sum((counted for _, counted in results), collections.Counter()), collections.defaultdict(list)
+        for n, message in sorted(finding for findings, _ in results for finding in findings):
+            groups[signature(message)].append((n, message))
+        print(f"{check}: {', '.join(f'{v:,} {k}' for k, v in count.items())}, {sum(map(len, groups.values()))} failures, {time.time() - began:.0f} s", flush=True)
+        for (n, message), *more in groups.values():
+            failed, case = True, f"{options.seed}/{check}/{n}"
+            print(f"  FAIL {message}" + (f" (and {len(more)} more like it)" if more else ""), flush=True)
+            data, steps = shrink(make(check, case, n, job["models"]), job["steps"], message, {**job, "case": case, "first": 0, "stride": 1})
+            path = OUT / f"{case.replace('/', '-')}.ifc"
+            path.write_bytes(data)
+            print(f"    {len(data):,} bytes, repeat with: python scripts/fuzz --repeat {check} {path.relative_to(ROOT).as_posix()} --seed {case}"
+                  + (f" --steps {','.join(map(str, steps))}" if check != "files" else ""), flush=True)
+    return failed
+
+
+if __name__ == "__main__":
+    sys.exit(main())

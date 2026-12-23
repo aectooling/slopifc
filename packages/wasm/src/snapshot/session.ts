@@ -1,31 +1,26 @@
-import { sessionClash, withClashCancellation } from '../core/clash.js'
-import { dispatchTransform, transformMethods, type TransformCall } from '../core/transform.js'
-import { readEditContext, readPropertyScope } from './edit-context.js'
-import { bootstrapSessionSource, sessionEditTransferables, sessionEditMethods, dispatchSessionEdit, isSessionEditRead } from './session-edit.js'
+import { withClashCancellation } from '../core/clash.js'
+import { transformMethods, type TransformCall } from '../core/transform.js'
+import { sessionEditTransferables, sessionEditMethods, isSessionEditRead } from './session-edit.js'
 import type { IfcBootstrapOptions } from '../core/authoring.js'
-import { prepareSelectedViewGeometry } from '../core/model.js'
-import { acquireSessionReadView, copyViewSelection, copyReadViewCall, dispatchReadView, readViewError, sessionPointMethods, sessionReadViewStats, sessionReadViewID, type ReadViewCall } from '../core/read-view.js'
-import { compareInSession, copyCompareCall, createSharedFlag, dispatchCompare, openSessionCompareStore, raiseSharedFlag, releaseCompareOwner, type CompareCall } from '../core/compare.js'
-import { runIds, dispatchIds } from '../ids/ids-runner.js'
-import { checkAborted, copyValidateCall, dispatchValidate, sessionPreflight, sessionValidate, type ValidateInvoke } from '../core/validation.js'
-import { checkExpectedRevision, copyMutationOptions, type IfcMutationOptions } from '../core/named-editor.js'
-import { copyArray, copyEditValue, editEntityId } from '../abi/edit-values.js'
-import { allocatePullOwner, copyAddPropertySet, copyPropertyEdits } from '../core/property-editor.js'
-import { abortReason, copyPrepareDeleteIndexOptions, driveDeleteIndex, notifyObserver, yieldToEvents, type IfcDeleteIndexInfo } from '../core/delete-index.js'
+import { acquireSessionReadView, copyViewSelection, copyReadViewCall, readViewError, sessionPointMethods, sessionReadViewStats, sessionReadViewID, type ReadViewCall } from '../core/read-view.js'
+import { compareInSession, copyCompareCall, createSharedFlag, openSessionCompareStore, raiseSharedFlag, type CompareCall } from '../core/compare.js'
+import { runIds } from '../ids/ids-runner.js'
+import { copyValidateCall, sessionPreflight, sessionValidate, type ValidateInvoke } from '../core/validation.js'
+import { copyMutationOptions, type IfcMutationOptions } from '../core/named-editor.js'
+import { editEntityId } from '../abi/edit-values.js'
+import { copyAddPropertySet, copyPropertyEdits, allocatePullOwner } from '../core/property-copies.js'
+import { abortReason, copyPrepareDeleteIndexOptions, notifyObserver, type IfcDeleteIndexInfo } from '../core/delete-index.js'
+import { checkOptionKeys, checkSessionSnapshotOptions, elementDataKeys, elementIdentityKeys, sessionKeys } from '../core/option-keys.js'
 import { toSafeNumber } from '../core/values.js'
-import { inspectEditing } from './edit-inspection.js'
-import { buildEditLedger, buildEditLedgers, editLedgerElements, prepareEditLedger } from './edit-ledger.js'
 import { registerSessionRefresh } from './session-internal.js'
-import type { IfcAttributeEdit, IfcDeleteTarget, IfcMutationResult } from './editing.types.js'
+import type { IfcAttributeEdit, IfcMutationResult } from './editing.types.js'
 import { createAsyncBatches, type BatchSnapshot } from './session-batches.js'
 import { fromRenderDataWire } from './render-data-wire.js'
-import { copyEditedOptions, createAsyncEditedGeometry } from '../core/edited-geometry.js'
-import { copyStreamOptions, createAsyncEditedGeometryStream } from '../core/geometry-stream.js'
-import { assertPatchScene, copyRefreshOptions, copySceneOptions, nativePublishConsumed } from '../core/geometry-refresh.js'
+import { copyEditedOptions, createAsyncEditedGeometry, createAsyncEditedGeometryStream, copyStreamOptions, assertPatchScene, copyRefreshOptions, copySceneOptions } from '../core/geometry-options.js'
 import type { IfcGeometryBatchMemory } from '../core/geometry-batches.types.js'
 import { workerInput } from './input-transfer.js'
+import { shouldUseWorker, startParserWorker, workerCrashMessage } from './parser-worker.js'
 import {
-  IfcAbiError,
   IfcClosedModelError,
   IfcEnvironmentError,
   IfcError,
@@ -33,36 +28,26 @@ import {
   IfcInvalidStateError,
   IfcParseError,
   isWasmInstanceFault,
-  markWasmInstanceFault,
   restoreWorkerError,
   sessionEditError,
 } from '../errors.js'
-import { modelEditingControl, modelFault } from '../core/model.js'
 import type {
   CreateSlopIfcOptions,
   IfcSource,
-  SlopIfcRuntime,
+  SlopIfcEngine,
 } from '../core/runtime.types.js'
-import type { IfcPreparedModel } from '../core/model.types.js'
 import {
-  cacheLimit,
-  createElementDataResolver,
-  readElementIdentity,
-  putCached,
-  type IfcElementDataResolver,
-  type IfcElementDataResolverCacheMetrics,
   type IfcElementDataSnapshot,
 } from './element-data.js'
+import { cacheLimit, putCached, sessionFaultError, copyAttributeEdits, copyDeleteTarget, elementDataID, DEFAULT_SAVE_CHUNK, assertExpressID, sessionMetrics, EMPTY_RESOLVER_METRICS } from './session-common.js'
 import { fromSnapshotWire } from './owned-snapshot.js'
 import type {
   ParserWorkerResponse,
   ParserWorkerSessionRequest,
 } from './parser-worker-protocol.js'
-import { prepareSessionSnapshot } from './prepare-snapshot.js'
 import { workerWasmUrl } from './worker-wasm-url.js'
 import type {
   IfcModelSession,
-  IfcModelSessionCacheMetrics,
   OpenSessionOptions,
 } from './session.types.js'
 import type { PrepareSnapshotOptions } from './snapshot.types.js'
@@ -74,632 +59,6 @@ export type {
   IfcModelSessionCacheMetrics,
   OpenSessionOptions,
 } from './session.types.js'
-
-/** Pull-save chunk size when the caller gives none (M5 bounded delivery). */
-const DEFAULT_SAVE_CHUNK = 1 << 20
-
-const EMPTY_RESOLVER_METRICS: IfcElementDataResolverCacheMetrics = {
-  definitionEntries: 0,
-  definitionHits: 0,
-  definitionMisses: 0,
-  materialEntries: 0,
-  materialHits: 0,
-  materialMisses: 0,
-  projectUnitsResolved: false,
-}
-
-function assertExpressID(expressID: number): void {
-  if (!Number.isSafeInteger(expressID) || expressID < 0) {
-    throw new IfcInvalidArgumentError(
-      'element Express ID must be a non-negative safe integer',
-    )
-  }
-}
-function elementDataID(input: number | bigint): number {
-  const id = editEntityId(input)
-  try { return toSafeNumber(id, 'element Express ID') }
-  catch (error) {
-    if (error instanceof IfcError) {
-      error.code = 'invalid_entity_id'
-      error.expectedKind = 'positive ID within the snapshot safe-integer range'
-      error.receivedKind = typeof input
-    }
-    throw error
-  }
-}
-
-/** Every call after a trap reports it instead of a generic disposal error. */
-function sessionFaultError(fault: Error) {
-  return markWasmInstanceFault(new IfcAbiError(
-    `the model session was disposed because its WASM instance trapped (${fault.message})`,
-    { cause: fault },
-  ))
-}
-
-function sessionMetrics(
-  elementCache: ReadonlyMap<number | string, unknown>,
-  elementHits: number,
-  elementMisses: number,
-  resolverMetrics: IfcElementDataResolverCacheMetrics,
-): IfcModelSessionCacheMetrics {
-  return {
-    elementEntries: elementCache.size,
-    elementHits,
-    elementMisses,
-    ...resolverMetrics,
-  }
-}
-
-function copyAttributeEdits(edits: readonly IfcAttributeEdit[]): IfcAttributeEdit[] {
-  return copyArray(edits, ({ expressID, attribute, value }) => ({ expressID, attribute, value: copyEditValue(value) }))
-}
-
-function copyDeleteTarget(target: IfcDeleteTarget): IfcDeleteTarget {
-  return Array.isArray(target) ? copyArray(target) : target
-}
-
-async function openLocalSession(
-  runtime: SlopIfcRuntime,
-  source: IfcSource,
-  options: OpenSessionOptions,
-): Promise<IfcModelSession> {
-  const limit = cacheLimit(options.maxCacheEntries)
-  const onDeleteIndexProgress = options.onDeleteIndexProgress
-  options.signal?.throwIfAborted()
-  const model = await runtime.open(source, {
-    ...(options.sourceName === undefined ? {} : { sourceName: options.sourceName }),
-  })
-  if (options.signal?.aborted) {
-    model.close()
-    options.signal.throwIfAborted()
-  }
-  let prepared: IfcPreparedModel | undefined
-  let preparing = false
-  let snapshotReady = false
-  let preparationDone = Promise.resolve()
-  let finishPreparation: (() => void) | undefined
-  let resolver: IfcElementDataResolver | undefined
-  let active: ReturnType<typeof createAsyncBatches> | undefined
-  let editedActive = false
-  let streamActive = false
-  /** This session's full-stream refreshes, published, discarded or not: ownership. */
-  const ownRefreshes = new WeakSet<object>()
-  /**
-   * This session's full-stream refreshes still holding a patch, to the
-   * model's. An entry leaves on publish, discard or cancel, so a patch is
-   * released once.
-   */
-  const fullRefreshes = new WeakMap<object, import('../core/geometry-refresh.types.js').IfcGeometryRefresh>()
-  /** Full refreshes cancelled through their stream: discarded, never published. */
-  const cancelledRefreshes = new WeakSet<object>()
-  /**
-   * A model stream behind the session's serialization. Cancel drops the
-   * result of a pull in flight and closes the stream; `onCancel` discards a
-   * full refresh's patch for good, even after the stream ended.
-   */
-  const localStream = (native: import('../core/geometry-stream.types.js').IfcEditedGeometryStream, release: () => void, onCancel?: () => Promise<void>) => createAsyncEditedGeometryStream(
-    native.revision,
-    async () => serialized(() => native.pull()),
-    async () => serialized(() => native.close()),
-    onCancel ?? (async () => {}),
-    () => native.getSummary(),
-    release,
-    assertUsable,
-    onCancel !== undefined,
-  )
-  /** Refuse a full refresh this session did not make, before touching anything. */
-  const assertOwnRefresh = (refresh: { kind: string }) => {
-    if (refresh.kind === 'full_stream' && !ownRefreshes.has(refresh)) throw new IfcInvalidStateError('this full refresh stream belongs to another session')
-  }
-  let disposed = false
-  let elementHits = 0
-  let elementMisses = 0
-  let cacheBarrier = Promise.resolve()
-  const elements = new Map<
-    number | string,
-    Promise<IfcElementDataSnapshot | undefined>
-  >()
-
-  // A trap closes the model from inside the failing call. Observe that here so
-  // the session reports itself disposed and keeps reporting the trap.
-  const syncFault = () => {
-    const fault = modelFault(model)
-    if (fault !== undefined && !disposed) session.dispose()
-    return fault
-  }
-  const assertUsable = () => {
-    const fault = syncFault()
-    if (fault !== undefined) throw sessionFaultError(fault)
-    if (disposed) throw new IfcClosedModelError('the model session is disposed')
-  }
-  const mutate = async (operation: 'commit' | 'undo' | 'redo' | 'clearHistory', edits: readonly IfcAttributeEdit[] = [], options: IfcMutationOptions = {}): Promise<IfcMutationResult> => {
-    const settings = copyMutationOptions(options)
-    const batch = copyAttributeEdits(edits)
-    assertUsable()
-    elements.clear()
-    const result = cacheBarrier.then(() => {
-      assertUsable()
-      try {
-        checkExpectedRevision(model.edit.getRevision(), settings)
-        return modelEditingControl(model).mutate(operation, batch, () => { resolver?.dispose(); resolver = undefined })
-      } catch (error) {
-        if (model.isClosed()) session.dispose()
-        throw error
-      }
-    })
-    cacheBarrier = result.then(() => {}, () => {})
-    return result.catch(error => { throw sessionEditError(error) })
-  }
-  const serialized = async <T>(operation: () => T): Promise<T> => {
-    assertUsable()
-    const result = cacheBarrier.then(() => { assertUsable(); return operation() })
-    cacheBarrier = result.then(() => {}, () => {})
-    return result.catch(error => { throw sessionEditError(error) })
-  }
-  const propertyMutation = async (operation: () => unknown): Promise<IfcMutationResult> => {
-    elements.clear()
-    return serialized(() => {
-      if (!['open', 'editing'].includes(model.getState())) throw new IfcInvalidStateError('enter editing first')
-      try { operation() }
-      catch (error) { if (model.isClosed()) session.dispose(); throw error }
-      finally { resolver?.dispose(); resolver = undefined }
-      const control = modelEditingControl(model)
-      return { contentRevision: model.edit.getRevision(), editing: control.status(), change: control.summary() }
-    })
-  }
-  // M6 A1a: view calls share the session queue, so a pin snapshots committed
-  // state between queued requests. Copy caller payloads before queueing.
-  // M7 C1b: one invoke per session, so stores and views resolve to it.
-  const localCompare = async (call: CompareCall) => {
-    const copied = copyCompareCall(call)
-    return await (await serialized(() => dispatchCompare(model, copied)))
-  }
-  const localReadView = (call: ReadViewCall) => {
-    const copied = copyReadViewCall(call)
-    return serialized(() => dispatchReadView(model, copied))
-  }
-  // M6 A1b: validation shares the queue too; an abort while queued refuses
-  // the call when it reaches the front.
-  const localValidate: ValidateInvoke = (call, signal) => {
-    const copied = copyValidateCall(call)
-    return serialized(() => { checkAborted(signal); return dispatchValidate(model, copied) })
-  }
-  const session: IfcModelSession = {
-    ...transformMethods(call => serialized(() => dispatchTransform(model, call)), view => sessionReadViewID(view, localReadView)),
-    ...sessionEditMethods(call => serialized(() => {
-      try { return dispatchSessionEdit(model, call) }
-      catch (error) { if (model.isClosed()) session.dispose(); throw error }
-      finally { if (!isSessionEditRead(call.method)) { elements.clear(); resolver?.dispose(); resolver = undefined } }
-    })),
-    async prepareViewGeometry(view, options) {
-      assertUsable()
-      const selection = view !== null && typeof view === 'object' && 'release' in view ? sessionReadViewID(view, localReadView) : copyViewSelection(view)
-      const copied = copyEditedOptions(options)
-      return serialized(() => prepareSelectedViewGeometry(model, selection, copied))
-    },
-    async prepareEditedGeometry(options) {
-      assertUsable()
-      const copied = copyEditedOptions(options)
-      return serialized(() => model.prepareEditedGeometry(copied))
-    },
-    async iterEditedGeometry(options) {
-      assertUsable()
-      if (editedActive) throw new IfcInvalidStateError('an edited geometry iterator is already active')
-      const copied = copyEditedOptions(options)
-      const native = await serialized(() => model.iterEditedGeometry(copied))
-      editedActive = true
-      return createAsyncEditedGeometry(
-        native.revision,
-        async () => serialized(() => native.next()),
-        async () => serialized(() => native.close()),
-        () => ({ stats: native.getStats(), memory: native.getMemoryStats() }),
-        () => { editedActive = false },
-        assertUsable,
-      )
-    },
-    async streamEditedGeometry(options) {
-      assertUsable()
-      if (streamActive) throw new IfcInvalidStateError('an edited geometry stream is already active')
-      const copied = copyStreamOptions(options)
-      const native = await serialized(() => model.streamEditedGeometry(copied))
-      streamActive = true
-      return localStream(native, () => { streamActive = false })
-    },
-    async getGeometryAdmission() {
-      assertUsable()
-      return serialized(() => model.getGeometryAdmission())
-    },
-    async getEditedGeometryStats() {
-      assertUsable()
-      return serialized(() => model.getEditedGeometryStats())
-    },
-    async openGeometryRefreshScene(options) {
-      assertUsable()
-      const copied = copySceneOptions(options)
-      return serialized(() => model.openGeometryRefreshScene(copied))
-    },
-    async refreshGeometry(scene, options) {
-      assertUsable()
-      const copied = copyRefreshOptions(options)
-      const refresh = await serialized(() => model.refreshGeometry(scene, copied))
-      if (refresh.kind !== 'full_stream') return refresh
-      let wrapped: import('../core/geometry-refresh.types.js').IfcAsyncGeometryFullStream
-      const stream = localStream(refresh.stream, () => {}, async () => {
-        // Only a patch not yet published or discarded is cancelled.
-        if (!fullRefreshes.has(wrapped)) return
-        fullRefreshes.delete(wrapped)
-        cancelledRefreshes.add(wrapped)
-        await serialized(() => model.discardGeometryRefresh(refresh))
-      })
-      wrapped = Object.freeze({ ...refresh, stream })
-      ownRefreshes.add(wrapped)
-      fullRefreshes.set(wrapped, refresh)
-      return wrapped
-    },
-    async publishGeometryRefresh(scene, refresh) {
-      assertUsable()
-      assertOwnRefresh(refresh)
-      if (refresh.kind === 'full_stream' && cancelledRefreshes.has(refresh)) throw new IfcInvalidStateError('this full refresh was cancelled; refresh again')
-      const native = refresh.kind === 'full_stream' ? fullRefreshes.get(refresh) : refresh
-      if (native === undefined) throw new IfcInvalidStateError('this full refresh was published, discarded or cancelled')
-      try {
-        return await serialized(() => {
-          // Checked again right before native publication: a cancel,
-          // discard or publish recorded while this one waited wins, as in
-          // the worker.
-          if (refresh.kind === 'full_stream') {
-            if (cancelledRefreshes.has(refresh)) throw new IfcInvalidStateError('this full refresh was cancelled; refresh again')
-            if (!fullRefreshes.has(refresh)) throw new IfcInvalidStateError('this full refresh was published, discarded or cancelled')
-          }
-          try { return model.publishGeometryRefresh(scene, native) }
-          finally {
-            // Released in this same serialized step, once native consumed the
-            // patch; a refusal that keeps it keeps the refresh usable.
-            if (refresh.kind === 'full_stream' && nativePublishConsumed.has(native)) fullRefreshes.delete(refresh)
-          }
-        })
-      } finally {
-        if (refresh.kind === 'full_stream' && nativePublishConsumed.has(native)) await refresh.stream.close()
-      }
-    },
-    async discardGeometryRefresh(refresh) {
-      assertOwnRefresh(refresh)
-      const native = refresh.kind === 'full_stream' ? fullRefreshes.get(refresh) : refresh
-      // Already published, discarded or cancelled: nothing to release.
-      if (native === undefined) return
-      if (refresh.kind === 'full_stream') fullRefreshes.delete(refresh)
-      await serialized(() => model.discardGeometryRefresh(native))
-      if (refresh.kind === 'full_stream') await refresh.stream.close()
-    },
-    async closeGeometryRefreshScene(scene) {
-      return serialized(() => model.closeGeometryRefreshScene(scene))
-    },
-    async iterGeometry(options) {
-      assertUsable()
-      if (active || preparing || prepared) {
-        throw new IfcInvalidStateError('session is busy or prepared')
-      }
-      const native = model.iterGeometry(options)
-      active = createAsyncBatches(
-        async () => native.next(),
-        async () => native.close(),
-        async () => native.cancel(),
-        () => ({ report: native.getReport(), memory: native.getMemoryStats() }),
-        () => { active = undefined },
-        assertUsable,
-      )
-      const iterator = active
-      try {
-        iterator.refresh()
-        return iterator
-      } catch (error) {
-        await iterator.close().catch(() => {})
-        throw error
-      }
-    },
-    async prepareSnapshot(options = {}) {
-      assertUsable()
-      if (active) throw new IfcInvalidStateError('geometry iterator is active')
-      if (snapshotReady || prepared !== undefined || preparing) {
-        throw new IfcInvalidStateError(
-          'session.prepareSnapshot() may only be called once',
-        )
-      }
-      preparing = true
-      preparationDone = new Promise(resolve => { finishPreparation = resolve })
-      const {
-        worker: _worker,
-        workerUrl: _workerUrl,
-        ...snapshotOptions
-      } = options
-      try {
-        const result = await prepareSessionSnapshot(model, {
-          ...snapshotOptions,
-          semanticIndex: snapshotOptions.semanticIndex === 'tolerant'
-            ? 'tolerant'
-            : true,
-        })
-        prepared = result.prepared
-        const semanticIndex = prepared.getSemanticIndex()
-        if (semanticIndex === undefined) {
-          throw new IfcInvalidStateError(
-            'session preparation did not produce a semantic index',
-          )
-        }
-        resolver = createElementDataResolver(model, semanticIndex, limit === Infinity ? undefined : limit)
-        snapshotReady = true
-        return result.snapshot
-      } catch (error) {
-        session.dispose()
-        throw error
-      } finally {
-        preparing = false
-        finishPreparation?.()
-      }
-    },
-    async enterEditing(options = {}) {
-      assertUsable()
-      if (active) return Promise.reject(new IfcInvalidStateError('geometry iterator is active'))
-      elements.clear()
-      const result = cacheBarrier.then(async () => {
-        await preparationDone
-        assertUsable()
-        if (!snapshotReady) throw new IfcInvalidStateError('prepareSnapshot() must complete before enterEditing()')
-        const control = modelEditingControl(model)
-        const index = control.enter(options, () => { resolver?.dispose(); resolver = undefined })
-        resolver = index === undefined ? undefined : createElementDataResolver(model, index, limit === Infinity ? undefined : limit)
-        prepared = undefined
-        return control.status()
-      })
-      cacheBarrier = result.then(() => {}, () => {})
-      return result
-    },
-    async prepareEditReferences() { await serialized(() => {
-      model.edit.referenceOwners(0n, 'property')
-      prepareEditLedger(model)
-    }) },
-    async setPropertyValues(edits, options) {
-      const settings = copyMutationOptions(options)
-      const batch = copyPropertyEdits(edits)
-      return propertyMutation(() => model.edit.setPropertyValues(batch, undefined, settings))
-    },
-    async deleteEntities(target, options) {
-      const settings = copyMutationOptions(options)
-      const copy = copyDeleteTarget(target)
-      return propertyMutation(() => model.edit.deleteEntities(copy, onDeleteIndexProgress === undefined ? settings : { ...settings, onIndexProgress: onDeleteIndexProgress }))
-    },
-    async prepareDeleteIndex(options) {
-      const { budget, onProgress, signal } = copyPrepareDeleteIndexOptions(options)
-      if (signal?.aborted) throw abortReason(signal)
-      // Queued like any other session request; chunks yield to the event loop.
-      return await serialized(() => driveDeleteIndex(
-        () => model.edit.advanceDeleteIndex(budget),
-        () => { try { model.edit.cancelDeleteIndex() } catch { /* Model closed. */ } },
-        { ...(onProgress === undefined ? {} : { onProgress }), ...(signal === undefined ? {} : { signal }) },
-        yieldToEvents,
-      ))
-    },
-    async releaseDeleteIndex() { return serialized(() => model.edit.releaseDeleteIndex()) },
-    async getDeleteIndexInfo() {
-      return serialized(() => model.edit.getDeleteIndexInfo())
-    },
-    async removeAddedPropertySet(set, options) {
-      const settings = copyMutationOptions(options)
-      const id = editEntityId(set)
-      return propertyMutation(() => model.edit.removeAddedPropertySet(id, settings))
-    },
-    async addPropertySet(request) {
-      const copy = copyAddPropertySet(request)
-      return propertyMutation(() => model.edit.addPropertySet(copy))
-    },
-    async inspectEdits(expressIDs) {
-      assertUsable()
-      if (!expressIDs.length || expressIDs.length > 500) throw new IfcInvalidArgumentError('Inspect between 1 and 500 elements.')
-      const ids = expressIDs.map(editEntityId)
-      return serialized(() => { const revision = modelEditingControl(model).status().revision; return ids.map(expressID => inspectEditing(model, { expressID }, revision)) })
-    },
-    async inspectEdit(expressID) {
-      assertUsable(); const id = editEntityId(expressID)
-      return serialized(() => {
-        return inspectEditing(model, { expressID: id }, modelEditingControl(model).status().revision)
-      })
-    },
-    async getEditContext(id) { return serialized(() => readEditContext(model, toSafeNumber(editEntityId(id)))) },
-    async getPropertyScope(set, property, offset, includeIds) { return serialized(() => readPropertyScope(model, toSafeNumber(editEntityId(set)), toSafeNumber(editEntityId(property)), offset, includeIds)) },
-    async saveBuffered(options = {}) { const settings = copyMutationOptions(options); return serialized(() => {
-      const revision = modelEditingControl(model).status().revision
-      // Same realm: the editor draws its own owner.
-      return { ...model.edit.saveBuffered(settings), revision, contentRevision: BigInt(revision) }
-    }) },
-    async diff(baseline = 'saved') { return serialized(() => model.edit.diff(baseline)) },
-    acquireReadView(options) { return acquireSessionReadView(localReadView, options) },
-    ...sessionPointMethods(localReadView),
-    getReadViewStats() { return sessionReadViewStats(localReadView) },
-    detectClashes(options = {}) {
-      return withClashCancellation(options, settings => serialized(() => {
-        try { return sessionClash(model, settings) } finally {
-          const rebound = modelEditingControl(model).rebindSessionPrepared()
-          if (rebound) {
-            prepared = rebound
-            resolver?.dispose()
-            const sem = rebound.getSemanticIndex()
-            resolver = sem ? createElementDataResolver(model, sem, limit === Infinity ? undefined : limit) : undefined
-          }
-        }
-      }))
-    },
-    compare(request) {
-      // M7 C1b: Compare calls share the session queue; the engine runs in
-      // this session's WASM owner. A local run cannot be interrupted.
-      return compareInSession({
-        invoke: localCompare, sharedCancel: false, viewId: view => sessionReadViewID(view, localReadView),
-        ownerMemory: async () => { const result = await localCompare({ op: 'stats' }); return result.op === 'stats' ? result.stats.memoryBytes : 0 },
-      }, request)
-    },
-    openCompareStore(input, options) { return openSessionCompareStore(localCompare, input, options) },
-    runIds(input, options) { return runIds(call => serialized(() => dispatchIds(model, call)), input, options) },
-    validate(options) { return sessionValidate(localValidate, options) },
-    validatePreflight(options) { return sessionPreflight(localValidate, options) },
-    async getEditLedger(baseline = 'saved') { return serialized(() => buildEditLedger(model, baseline)) },
-    async getEditLedgers() { return serialized(() => buildEditLedgers(model)) },
-    async getLedgerElements(ids, options = {}) { return serialized(() => editLedgerElements(model, ids.map(elementDataID), options.filter, options.offset, options.limit)) },
-    async markSaved(token, options) {
-      const settings = copyMutationOptions(options)
-      const copy = Number(token)
-      await serialized(() => { modelEditingControl(model).status(); model.edit.markSaved(copy, settings) })
-    },
-    async releaseSave(token) { return serialized(() => { modelEditingControl(model).status(); return model.edit.releaseSave(token) }) },
-    async beginSave(options = {}) {
-      const settings = copyMutationOptions(options), chunkSize = options.chunkSize ?? DEFAULT_SAVE_CHUNK
-      // Same realm: the editor draws its own owner from this realm's counter,
-      // which also issues the worker sessions' owners, so none collide.
-      return serialized(() => { modelEditingControl(model).status(); return model.edit.beginSave(chunkSize, settings) })
-    },
-    async nextSaveChunk(token) { const copy = Number(token); return serialized(() => model.edit.nextSaveChunk(copy)) },
-    async acceptSaveChunk(token) { const copy = Number(token); return serialized(() => model.edit.acceptSaveChunk(copy)) },
-    async cancelSave(token) { const copy = Number(token); return serialized(() => model.edit.cancelSave(copy)) },
-    async saveState(token) { const copy = Number(token); return serialized(() => model.edit.saveState(copy)) },
-    commit(edits, options) { return mutate('commit', edits, options) },
-    undo(options) { return mutate('undo', [], options) },
-    redo(options) { return mutate('redo', [], options) },
-    clearHistory(options) { return mutate('clearHistory', [], options) },
-    async canClearHistory() {
-      assertUsable()
-      const result = cacheBarrier.then(() => { assertUsable(); return modelEditingControl(model).canClearHistory() })
-      cacheBarrier = result.then(() => {}, () => {})
-      return result
-    },
-    async getChangeSummary() {
-      assertUsable()
-      const result = cacheBarrier.then(() => { assertUsable(); return modelEditingControl(model).summary() })
-      cacheBarrier = result.then(() => {}, () => {})
-      return result
-    },
-    async getElementIdentity(inputID, options = {}) {
-      assertUsable()
-      const expressID = elementDataID(inputID)
-      if (!snapshotReady) throw new IfcInvalidStateError('prepareSnapshot() must complete before getElementIdentity()')
-      const result = cacheBarrier.then(() => { assertUsable(); return readElementIdentity(model, expressID, options.includeDescription) })
-      cacheBarrier = result.then(() => {}, () => {})
-      return result
-    },
-    getElementData(inputID, options = {}) {
-      assertUsable()
-      const expressID = elementDataID(inputID)
-      assertExpressID(expressID)
-      if (!snapshotReady) {
-        return Promise.reject(new IfcInvalidStateError(
-          'prepareSnapshot() must complete before getElementData()',
-        ))
-      }
-      const includeContext = options.includeContext === true
-      const cacheKey = includeContext ? `context:${expressID}` : expressID
-      const cached = elements.get(cacheKey)
-      if (cached !== undefined) {
-        elementHits += 1
-        return cached
-      }
-      elementMisses += 1
-      const request = cacheBarrier.then(() => {
-        assertUsable()
-        resolver ??= createElementDataResolver(model, modelEditingControl(model).index(), limit === Infinity ? undefined : limit)
-        return resolver.resolve(expressID, { includeContext })
-      })
-      cacheBarrier = request.then(() => {}, () => {})
-      putCached(elements, cacheKey, request, limit)
-      request.catch(() => {
-        if (elements.get(cacheKey) === request) elements.delete(cacheKey)
-      })
-      return request
-    },
-    async clearCache() {
-      assertUsable()
-      if (!snapshotReady) {
-        throw new IfcInvalidStateError('prepareSnapshot() must complete before clearCache()')
-      }
-      elements.clear()
-      // Earlier synchronous resolutions are registered on this same barrier.
-      // Later requests wait for the clear, including when caching is disabled.
-      cacheBarrier = cacheBarrier.then(() => {
-        assertUsable()
-        resolver?.clearCache()
-      })
-      await cacheBarrier
-    },
-    async getMemoryStats() {
-      assertUsable()
-      return model.getMemoryStats()
-    },
-    async getSourceDigest() {
-      assertUsable()
-      return model.getSourceDigest()
-    },
-    getCacheMetrics() {
-      assertUsable()
-      return sessionMetrics(
-        elements,
-        elementHits,
-        elementMisses,
-        resolver?.getCacheMetrics() ?? EMPTY_RESOLVER_METRICS,
-      )
-    },
-    isDisposed() {
-      syncFault()
-      return disposed
-    },
-    dispose() {
-      if (disposed) return
-      disposed = true
-      const fault = modelFault(model)
-      active?.invalidate(fault === undefined
-        ? new IfcClosedModelError('the model session is disposed')
-        : sessionFaultError(fault))
-      elements.clear()
-      resolver?.dispose()
-      resolver = undefined
-      // M7 C1b: compare stores hold whole sources; release them with the session.
-      releaseCompareOwner(model)
-      if (prepared === undefined) model.close()
-      else prepared.dispose()
-      prepared = undefined
-    },
-    [Symbol.dispose]() {
-      session.dispose()
-    },
-  }
-  registerSessionRefresh(session, async rebuild => {
-    assertUsable()
-    elements.clear()
-    const result = cacheBarrier.then(() => {
-      assertUsable()
-      const control = modelEditingControl(model)
-      const index = control.refresh(control.summary(), () => { resolver?.dispose(); resolver = undefined }, rebuild)
-      resolver = index === undefined ? undefined : createElementDataResolver(model, index, limit === Infinity ? undefined : limit)
-      return control.status()
-    })
-    cacheBarrier = result.then(() => {}, () => {})
-    return result
-  })
-  return session
-}
-
-function shouldUseWorker(options: OpenSessionOptions): boolean {
-  if (options.worker === false) return false
-  if (options.worker === true) return typeof Worker !== 'undefined'
-  return typeof Worker !== 'undefined' && typeof window !== 'undefined'
-}
-
-function createParserWorker(workerUrl: OpenSessionOptions['workerUrl']): Worker {
-  if (workerUrl === undefined) {
-    return new Worker(new URL('../parser.worker.js', import.meta.url), {
-      type: 'module',
-    })
-  }
-  if (workerUrl instanceof URL) {
-    return new Worker(workerUrl, { type: 'module' })
-  }
-  return new Worker(new URL(workerUrl, import.meta.url), { type: 'module' })
-}
 
 type PendingWorkerRequest = {
   readonly resolve: (message: ParserWorkerResponse) => void
@@ -736,7 +95,7 @@ async function openWorkerSession(
           wasmUrl: workerWasmUrl(createOptions.wasmUrl)
             ?? new URL('../slopifc.wasm', import.meta.url).href,
         }
-  const worker = createParserWorker(options.workerUrl)
+  const { worker, ready: workerReady, terminate } = startParserWorker(options.workerUrl)
   let active: ReturnType<typeof createAsyncBatches> | undefined
   let editedActive = false
   let streamActive = false
@@ -793,7 +152,6 @@ async function openWorkerSession(
   // worker (a paused slice, a running engine job) stops at its next check.
   const disposeFlag = createSharedFlag()
   let ready = false
-  let readyResolve: (() => void) | undefined
   let readyReject: ((error: unknown) => void) | undefined
   let nextRequestID = 1
   let disposalRequestID: number | undefined
@@ -811,9 +169,10 @@ async function openWorkerSession(
     number | string,
     { revision: number; value: Promise<IfcElementDataSnapshot | undefined> }
   >()
+  // Settles with the worker's start, or earlier when an abort disposes the session.
   const readyPromise = new Promise<void>((resolve, reject) => {
-    readyResolve = resolve
     readyReject = reject
+    workerReady.then(() => { ready = true; resolve() }, reject)
   })
 
   // Set when the worker reports that its WASM instance trapped.
@@ -827,7 +186,7 @@ async function openWorkerSession(
     worker.removeEventListener('message', onMessage)
     worker.removeEventListener('messageerror', onMessageError)
     worker.removeEventListener('error', onError)
-    worker.terminate()
+    terminate()
   }
   const rejectPending = (error: unknown) => {
     readyReject?.(error)
@@ -836,7 +195,8 @@ async function openWorkerSession(
     pending.clear()
   }
   const crash = (message: string) => {
-    if (disposed) return
+    // Until the worker is ready, `startParserWorker` reports its failures.
+    if (disposed || !ready) return
     disposed = true
     elements.clear()
     const error = new IfcEnvironmentError(message)
@@ -846,13 +206,6 @@ async function openWorkerSession(
   }
   const onMessage = (event: MessageEvent<ParserWorkerResponse>) => {
     const message = event.data
-    if (message?.type === 'ready') {
-      ready = true
-      readyResolve?.()
-      readyResolve = undefined
-      readyReject = undefined
-      return
-    }
     if (
       disposed
       && message?.type === 'disposed'
@@ -910,7 +263,7 @@ async function openWorkerSession(
     }
   }
   const onError = (event: ErrorEvent) => {
-    crash(event.message || 'parser worker crashed')
+    crash(workerCrashMessage(event))
   }
   // Without this, a response that fails to deserialize never settles its request.
   const onMessageError = () => {
@@ -1157,6 +510,7 @@ async function openWorkerSession(
     },
     async prepareSnapshot(options = {}) {
       assertUsable()
+      checkSessionSnapshotOptions(options)
       if (active) throw new IfcInvalidStateError('geometry iterator is active')
       if (snapshotRequested) {
         throw new IfcInvalidStateError(
@@ -1168,10 +522,9 @@ async function openWorkerSession(
       const {
         worker: _worker,
         workerUrl: _workerUrl,
-        transferInput: _transferInput,
         onProgress,
         ...snapshotOptions
-      } = options as PrepareSnapshotOptions
+      } = options
       try {
         const response = await request({
           type: 'prepare',
@@ -1452,6 +805,7 @@ async function openWorkerSession(
     },
     async getElementIdentity(inputID, options = {}) {
       assertUsable()
+      checkOptionKeys(options, elementIdentityKeys, 'getElementIdentity()')
       const expressID = elementDataID(inputID)
       if (!snapshotReady) throw new IfcInvalidStateError('prepareSnapshot() must complete before getElementIdentity()')
       const response = await request({ type: 'elementIdentity', requestID: nextRequestID++, expressID, ...(options.includeDescription ? { includeDescription: true } : {}) })
@@ -1460,6 +814,7 @@ async function openWorkerSession(
     },
     getElementData(inputID, options = {}) {
       assertUsable()
+      checkOptionKeys(options, elementDataKeys, 'getElementData()')
       const expressID = elementDataID(inputID)
       assertExpressID(expressID)
       if (!snapshotReady) {
@@ -1614,21 +969,23 @@ async function openWorkerSession(
 
 /** Open a parser session locally or in a dedicated browser worker. */
 export async function openModelSession(
-  runtime: SlopIfcRuntime,
+  runtime: SlopIfcEngine,
   source: IfcSource,
   options: OpenSessionOptions = {},
   createOptions: CreateSlopIfcOptions = {},
 ): Promise<IfcModelSession> {
   // Capture the option before asynchronous open/prepare or caller mutation.
+  checkOptionKeys(options, sessionKeys, 'openSession()')
   cacheLimit(options.maxCacheEntries)
   options = { ...options }
   if (shouldUseWorker(options)) {
     return (await openWorkerSession({ source }, options, createOptions)).session
   }
-  return openLocalSession(runtime, source, options)
+  return (await import('./local-session.js')).openLocalSession(runtime, source, options)
 }
 
-export async function createModelSession(runtime: SlopIfcRuntime, bootstrap: IfcBootstrapOptions, options: OpenSessionOptions, createOptions: CreateSlopIfcOptions): Promise<{ session: IfcModelSession; source: Blob }> {
+export async function createModelSession(runtime: SlopIfcEngine, bootstrap: IfcBootstrapOptions, options: OpenSessionOptions, createOptions: CreateSlopIfcOptions): Promise<{ session: IfcModelSession; source: Blob }> {
+  checkOptionKeys(options, sessionKeys, 'createSession()')
   const request = structuredClone(bootstrap)
   options = { ...options }
   if (shouldUseWorker(options)) {
@@ -1640,6 +997,5 @@ export async function createModelSession(runtime: SlopIfcRuntime, bootstrap: Ifc
     return { session: result.session, source: result.source }
   }
   options.signal?.throwIfAborted()
-  const source = await bootstrapSessionSource(runtime, request)
-  return { source, session: await openLocalSession(runtime, source, options) }
+  return (await import('./local-session.js')).createLocalSession(runtime, request, options)
 }

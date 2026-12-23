@@ -203,14 +203,14 @@ const Output = union(enum) {
 
     fn open(io: Io, path: []const u8, strict: bool) !Output {
         const dir = Io.Dir.cwd();
-        if (!strict) return .{ .direct = try dir.createFile(io, path, .{}) };
         // Replacement operates on the directory entry. Never replace a link
-        // or device that a streaming writer would have followed.
+        // or device: strict mode refuses it, and the default writes through it.
         const stat = dir.statFile(io, path, .{ .follow_symlinks = false }) catch |e| switch (e) {
             error.FileNotFound => null,
             else => return e,
         };
         if (stat) |s| {
+            if (s.kind != .file and !strict) return .{ .direct = try dir.createFile(io, path, .{}) };
             if (s.kind != .file) return error.InvalidDestinationPath;
             // Directory-level rename rights alone must not bypass a read-only output.
             const existing = try dir.openFile(io, path, .{ .mode = .write_only, .follow_symlinks = false });
@@ -227,6 +227,10 @@ const Output = union(enum) {
             .direct => |f| f,
             .staged => |*stage| stage.file,
         };
+    }
+
+    fn atomic(self: *Output) ?*Io.File.Atomic {
+        return if (self.* == .staged) &self.staged else null;
     }
 
     fn deinit(self: *Output, io: Io) void {
@@ -253,7 +257,7 @@ fn backupMaterial(dir: Io.Dir, io: Io, name: []const u8, backup: []const u8) !bo
 // Install the material library first so the published OBJ references a
 // complete sidecar. Two renames cannot be atomic as a pair. Retain the old
 // sidecar until the OBJ replacement succeeds, and restore it on failure.
-fn publishStrict(ctx: Context, main: *Io.File.Atomic, sidecar: ?*Io.File.Atomic) !void {
+fn publish(ctx: Context, main: *Io.File.Atomic, sidecar: ?*Io.File.Atomic) !void {
     const io = ctx.io;
     const mtl = sidecar orelse return main.replace(io);
     const dir = mtl.dir;
@@ -295,7 +299,7 @@ test "material backup cannot clobber an existing sibling" {
     try std.testing.expectEqualStrings("unrelated", try dir.readFile(io, "taken.bak", &buf));
 }
 
-test "failed strict OBJ replacement rolls back an existing or new material library" {
+test "failed OBJ replacement rolls back an existing or new material library" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -312,7 +316,7 @@ test "failed strict OBJ replacement rolls back an existing or new material libra
         // Simulate a directory appearing after staging.
         try dir.createDir(io, "blocked.obj", .default_dir);
         defer dir.deleteDir(io, "blocked.obj") catch unreachable;
-        if (publishStrict(ctx, &obj, &mtl)) return error.ExpectedFailure else |_| {}
+        if (publish(ctx, &obj, &mtl)) return error.ExpectedFailure else |_| {}
         try std.testing.expect(!mtl.file_exists);
         if (existing) {
             const restored = try dir.readFileAlloc(io, "out.mtl", std.testing.allocator, .unlimited);
@@ -369,13 +373,15 @@ fn write(
     try w.print("  instances: {d}\n", .{file.instanceCount()});
 
     const strict = if (geom_opts.diagnostics) |report| report.mode == .strict else false;
-    var out_file = try Output.open(io, out_path, strict);
+    var out_file = Output.open(io, out_path, strict) catch |e| {
+        try err.print("convert: cannot write '{s}': {s}\n", .{ out_path, @errorName(e) });
+        return e;
+    };
     defer out_file.deinit(io);
     // 512KB buffer — large OBJ exports otherwise syscall-bound.
     const buf = try allocator.alloc(u8, 512 * 1024);
     defer allocator.free(buf);
     var out_writer = out_file.file().writer(io, buf);
-    errdefer if (!strict) out_writer.flush() catch {};
     const ow = &out_writer.interface;
 
     var mtl_path_owned: ?[]u8 = null;
@@ -383,9 +389,6 @@ fn write(
     var mtl_file: ?Output = null;
     defer if (mtl_file) |*f| f.deinit(io);
     var mtl_writer_storage: ?Io.File.Writer = null;
-    errdefer if (!strict) {
-        if (mtl_writer_storage) |*writer| writer.interface.flush() catch {};
-    };
     var mtl_buf: [4096]u8 = undefined;
     var mtl_basename: ?[]const u8 = null;
 
@@ -422,19 +425,26 @@ fn write(
         err.print("convert: {s} export failed: {s}\n", .{ @tagName(fmt), @errorName(e) }) catch {};
         return e;
     };
+    var incomplete = false;
+    if (fmt.isGeometry()) try warnLeftOut(err, effective_options.diagnostics.?);
     if (default_reporting) {
         try printGeometryCoverage(err, &default_report);
         const counts = default_report.counts;
         if (counts.failed_items != 0 or counts.products[@backingInt(slopifc.geom.diagnostics.Outcome.failed)] != 0 or
             counts.reasons[@backingInt(slopifc.geom.diagnostics.Reason.invalid_geometry)] != 0)
         {
-            try err.print("convert: {s} export failed: IncompleteGeometry\n", .{@tagName(fmt)});
-            return error.IncompleteGeometry;
+            // The rest of the model is worth having: write it, and report status 3.
+            try err.print("convert: {s} export is missing geometry: IncompleteGeometry\n", .{@tagName(fmt)});
+            incomplete = true;
         }
     }
     try out_writer.flush();
     if (mtl_writer_storage) |*writer| try writer.flush();
-    if (strict) try publishStrict(ctx, &out_file.staged, if (mtl_file) |*mtl| &mtl.staged else null);
+    const staged_mtl: ?*Io.File.Atomic = if (mtl_file) |*mtl| mtl.atomic() else null;
+    (if (out_file.atomic()) |main| publish(ctx, main, staged_mtl) else if (staged_mtl) |mtl| mtl.replace(io)) catch |e| {
+        try err.print("convert: cannot replace '{s}', which another program may have open: {s}\n", .{ out_path, @errorName(e) });
+        return e;
+    };
     if (result.stats) |stats| try printExportStats(w, stats);
     switch (result.step_mode) {
         .faceted_brep => try w.print("  STEP mode: faceted B-Rep\n", .{}),
@@ -443,6 +453,15 @@ fn write(
     }
 
     try w.print("  wrote: {s}{s}\n", .{ out_path, if (fmt == .obj) " (+ .mtl sidecar)" else "" });
+    if (incomplete) return error.IncompleteGeometry;
+}
+
+/// A file with products missing looks like any other, so say so even when a
+/// report was requested.
+fn warnLeftOut(writer: *Io.Writer, report: *const slopifc.geom.diagnostics.Report) !void {
+    const products = slopifc.geom.diagnostics.Coverage.of(&report.counts);
+    if (products.left_out == 0) return;
+    try writer.print("convert: warning: {d} of {d} products with a body are missing from the output\n", .{ products.left_out, products.with_body });
 }
 
 fn printGeometryCoverage(writer: *Io.Writer, report: *const slopifc.geom.diagnostics.Report) !void {

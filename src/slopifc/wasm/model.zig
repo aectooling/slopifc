@@ -113,6 +113,8 @@ pub const Model = struct {
     /// `render` vertex then index chunk spans, in this ABI's span layout.
     render_chunks: []Span = &.{},
     render_prepared: bool = false,
+    /// Kept for the descriptor this ABI does not expose yet.
+    products: geometry_report.diagnostics.Coverage = .{},
     /// Immutable project unit scale, resolved only if an anchor is requested.
     anchor_unit_scale: ?f64 = null,
     geometry_diagnostics: ?*geometry_report.Owned = null,
@@ -182,7 +184,9 @@ pub const Model = struct {
         if (self.baseReadStatus() != null) return error.InvalidState;
         try batches.validate(flags, options);
         self.batch_cancel.store(0, .release);
-        self.batch_iterator = try batches.Iterator.createWithQuality(abi_allocator, try self.projection(false), flags, ids, options, &self.batch_cancel, &.{}, self.curve_quality_options);
+        const file = try self.projection(false);
+        file.usable(options.mode == .best_effort) catch return error.UnreadableRecord;
+        self.batch_iterator = try batches.Iterator.createWithQuality(abi_allocator, file, flags, ids, options, &self.batch_cancel, &.{}, self.curve_quality_options);
     }
 
     pub fn nextBatch(self: *Model) !?*batches.Batch {
@@ -617,4 +621,10 @@ fn editBaseRowForId(context: *const anyopaque, id: u64) ?u32 {
     const model: *const Model = @ptrCast(@alignCast(context));
     const row = model.baseIndexOfExpressId(id);
     return if (row == unresolved_entity_index) null else row;
+}
+
+/// The failure of a call that cannot leave out what needs an unreadable record.
+pub fn unreadableRecord(file: *const parser.IfcFile) i32 {
+    const damage = file.damage.?;
+    return fail(.parse, "#{d}: {s}", .{ damage.id, @import("../parser/error.zig").describe(damage.reason) });
 }

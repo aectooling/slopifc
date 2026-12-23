@@ -8,7 +8,7 @@ pub const Status = @import("base_types.zig").Status;
 const addressOf = @import("memory.zig").addressOf;
 const offsetOf = @import("memory.zig").offsetOf;
 
-pub const abi_version: u32 = 10;
+pub const abi_version: u32 = 11;
 
 /// The one handle this instance ever hands out. Zero is always invalid.
 pub const model_handle: u32 = 1;

@@ -10,9 +10,8 @@ namespace SlopIfc.Rhino;
 /// Breps are stored relative to the witness centre so selection-dependent origin shifts reuse them.</summary>
 public sealed class BrepConversionCache(long capacityBytes = 256L * 1024 * 1024) : IDisposable
 {
-    // M4 exact edited geometry must scope these keys to the edited geometry revision.
     internal sealed record Key(ulong Product, ulong Item, string Witness, Transform LinearFrame,
-        double Units, double Tolerance, bool Openings, TimeSpan BooleanBudget, string WitnessPolicy, IfcGeometryRevision Revision, GeometryOptions? Preparation);
+        double Units, double Tolerance, bool Openings, TimeSpan BooleanBudget, string WitnessPolicy, GeometryOptions? Preparation);
     private sealed record Entry(Key Key, byte[]? Archive, string Status, bool FinerWitness, long Bytes);
     private readonly object gate = new();
     private readonly Dictionary<Key, LinkedListNode<Entry>> entries = [];

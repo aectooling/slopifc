@@ -21,7 +21,7 @@ dotnet run --project packages/dotnet/Tests -c Release
 ```
 
 The script cross-compiles all five runtime assets, checks that the managed and
-native package versions agree, and packs `out/dotnet/packages/SlopIfc.0.2.3.nupkg`.
+native package versions agree, and packs `out/dotnet/packages/SlopIfc.0.3.0.nupkg`.
 It verifies the managed assembly and all five native assets inside the archive.
 `--check-consumer` copies the consumer outside the checkout, restores only from
 the local feed into a new NuGet cache, and runs it against a copied IFC fixture.
@@ -42,6 +42,21 @@ local package directory. These commands never publish a package.
 
 See the [packaging walkthrough](../../docs/packaging.md) for local checks
 and the Windows release process.
+
+## Hosts
+
+The library loads from `dotnet run`, a framework-dependent or self-contained application, a
+single file (also with `IncludeNativeLibrariesForSelfExtract`), a trimmed or NativeAOT
+application, `dotnet fsi` with `#r "nuget: SlopIfc"`, PowerShell 7 with `Add-Type` on the
+assembly in the NuGet cache, and a plug-in folder such as Rhino's. It looks beside the
+assembly, in `runtimes/<rid>/native` there and in the package, then in the application's
+directory, and at last asks the runtime. When nothing is found, the
+`DllNotFoundException` lists the platform and every path that was tried. The package is
+marked trimmable and AOT compatible.
+
+`python scripts/check-dotnet-hosts` packs the staged native library to a local feed and
+loads it in each of these hosts. NativeAOT needs the C++ linker of the platform. The plug-in
+folder is part of `packages/dotnet/Tests`.
 
 ## Scope
 
@@ -109,6 +124,19 @@ IDs/types match nothing, and repeated IDs do not duplicate output. Unselected
 openings, materials and placement parents remain available as dependencies.
 Bounds/rebasing describe selected geometry; final tables retain batch ordering.
 
+Native threads tessellate products, and the result does not depend on their
+number. `GeometryOptions.Workers` is 0 by default, which chooses it from the model
+size and the logical CPUs, at most eight; small models use no threads. Set 1 for no
+threads or up to 32. This applies to selections, reports and batches too.
+
+`IfcPreparedGeometry.Products` and `GeometrySnapshot.Products` count the selected
+products with a body to build (`WithBody`), those present in the result (`Emitted`)
+and those missing from it (`LeftOut`), with `Diagnostics` off too. Request a report
+to see why products were left out. Each batch counts its own products, and
+`IfcGeometryBatches.GetProductCounts()` returns the total.
+
+Geometry failures throw `IfcGeometryException`, which derives from `IfcException`.
+
 Set `GeometryOptions.CurveQuality = new CurveQualityOptions {
 ChordErrorMetres = 0.001 }` for optional physical curve sampling in either
 `PrepareGeometry` or `PrepareGeometryBatches`. `MaxAngleRadians` defaults to 0.1
@@ -123,11 +151,20 @@ Model and prepared geometry owners implement `IDisposable` through `SafeHandle`.
 Disposal is idempotent. Entity attribute access after model disposal and geometry
 access after geometry disposal throw `ObjectDisposedException`. Owned snapshots
 survive disposal. Internal handle leases protect borrowed native buffers through
-the entire managed copy. Calls on one model are serialized, while independent
-models can operate concurrently.
+the entire managed copy.
 
-Pass a `CancellationToken` to `PrepareGeometry`. Cancellation is cooperative
-between products, so one expensive product may delay it. Cancellation releases
+Any number of threads may use one `IfcModel` at once, and no call waits for another:
+an application can read attributes while geometry is prepared or a file is validated.
+The exception is the first `QuerySemanticBatch` or `QueryAnalytic`, which builds an index
+that later queries share. A query that waits for this cannot be cancelled until the index is there. `Dispose` does not wait either. Running calls finish and
+later ones throw. Calls on an edit model take turns.
+
+Two `IfcEntityRef` values are equal when they come from the same reader and have the
+same Express ID, so they work as keys of a dictionary or a set.
+
+Pass a `CancellationToken` to `PrepareGeometry`, `QuerySemanticBatch`, `QueryAnalytic`,
+`ProjectMetadata` or the tables. Opening an `IfcModel` cannot be cancelled.
+Cancellation is cooperative between products, so one expensive product may delay it. Cancellation releases
 partial native output and leaves the model usable. The synchronous call can run
 on `Task.Run` when a host needs a responsive UI. No Rhino host is required.
 
@@ -148,7 +185,7 @@ IfcExportOutcome written = edited.Export("out.ifc");
 ```
 
 - `IfcEditBase.Open(path | bytes)` opens and freezes the file at revision zero.
-  `IfcEditBase.Attach(IfcModel)` freezes an open eager reader's own opening
+  `IfcEditBase.Attach(IfcModel)` freezes an open reader's own opening
   bytes instead (M5 hybrid attach): it never reads the path again, does not
   copy the source a second time, and survives disposal of the `IfcModel`,
   whose native state the base keeps until the base and every edited model
@@ -171,16 +208,16 @@ IfcExportOutcome written = edited.Export("out.ifc");
   acknowledged) and `Export`. Geometry, analytics and georeferencing read the
   unedited base while `Report.GeometryChanged` is clear; entity references
   reached from those reads show base values. The first base read holds a full
-  copy of the source plus a second, eager parse for the life of the base
-  core: several hundred MB on a 562 MB model. When `Report.GeometryChanged`
+  copy of the source plus a second index for the life of the base core. When `Report.GeometryChanged`
   is set (a storey `Elevation` edit or a deleted opening, for example), the
   first geometry read parses the edited model's own bytes once and keeps that
   projection until the edited model is disposed.
   `Validate` refuses edited content (`UnsupportedOperation`): validate the
   exported file.
-- `Export` uses M5's temporary, destination slot and atomic install in
-  delivery-only mode. It returns no receipt and leaves the saved revision and
-  dirty flag unchanged. `IfcExportOptions` take an expected destination key
+- `Export` writes a temporary beside the destination and installs it
+  atomically. It leaves the saved revision and dirty flag unchanged. The
+  outcome's byte count and SHA-256 come from the write; the file is not read
+  again. `IfcExportOptions` take an expected destination key
   (`IfcDestinationKey.Identify`), an expected destination SHA-256 or
   `NoReplace`.
 - Disposal order is free. Disposing a base with live edited models defers its
@@ -189,21 +226,26 @@ IfcExportOutcome written = edited.Export("out.ifc");
 
 ## Live editing
 
-Open a record-backed session directly, or attach an already opened eager
-reader with `IfcModel.BeginEditing()`. An attachment uses the eager reader's
+Open a record-backed session directly, or attach an already opened
+reader with `IfcModel.BeginEditing()`. An attachment uses the reader's
 opening bytes and owns a lease on them until the edit store releases them.
 
 ```csharp
 using var model = IfcEditModel.Open("input.ifc");
 model.SetAttribute(9, "Name", IfcEditValue.String("Exterior"),
     expectedRevision: model.GetRevision());
-using var publication = model.Save("reviewed.ifc");
+IfcExportOutcome saved = model.Save("reviewed.ifc");
 ```
 
 `IfcEditModel` implements `IIfcReader` and supports explicit transactions,
 history, property and relationship edits, safe deletion, authoring,
 live validation, and buffered, streamed and atomic path saves.
-Dispose an uncommitted transaction to abort it. Buffered saves use
+`Save` marks the model saved. After any failure the old file is in place and
+the model stays unsaved. Saves, exports and `IfcDestinationKey.Identify` take
+turns while they check or replace a destination, also when the paths differ. A
+waiting save sees a cancellation when its turn comes.
+Dispose an uncommitted transaction to abort it. `HistoryBytes` is only in
+`GetState()`, not in the state of each mutation result. Buffered saves use
 `MarkSaved` after delivery. Stream saves acknowledge after flushing. With `markSaved: false`, the caller
 owns the returned receipt and can acknowledge after flushing the destination.
 
@@ -215,7 +257,7 @@ for `Name`, and call `SetAttribute` for `LongName`. IFC2X3 requires an existing
 OwnerHistory ID for storeys and products.
 
 Geometry, analytics and georeferencing read a projection of the committed
-revision: its saved bytes parsed by an eager reader, built on first use and
+revision: its saved bytes opened by a reader, built on first use and
 rebuilt after each commit. Edited and created content renders live; a
 model from `IfcEditModel.Create` prepares the products it authors. Owned
 geometry snapshots report their rendered revision and whether it was stale
@@ -340,8 +382,9 @@ is `Off`. Enable `BestEffort` or `Strict` to request bounded detail records with
 `GeometryBatchOptions` expresses native byte budgets. A whole product may exceed
 `TargetBytes` while still fitting `OutputLimitBytes`; products are never split.
 The target must be positive and no larger than the output limit. Output, scratch
-and context limits must be positive; zero does not select defaults. Cache storage
-is part of the context limit. The [shared batch contract](../../docs/geometry-batches.md)
+and context limits must be positive; zero does not select defaults. The scratch
+limit is for one product, not for all workers together.
+The [shared batch contract](../../docs/geometry-batches.md)
 describes packing overlap and allocation capacity accounting. Input storage,
 managed arrays, report snapshots and allocator bookkeeping are outside the caps.
 `GetMemoryStats()` reports native capacities, including peak consumer-pinned batch
@@ -356,12 +399,14 @@ one product do not fail the pull: an unsupported or malformed Boolean, a cycle o
 the 65,536-node Boolean limit skips only that item (the product's other items
 are kept and it is reported as partial), and a failed final precision check, a
 per-item work or size limit or a curve segment cap excludes the whole product.
-`Strict` throws. `IfcGeometryException.Report` retains available
+A value that cannot be read, such as `nan`, excludes the products that
+[need its record](../../docs/geometry-diagnostics.md#damaged-values); for
+`PrepareGeometry` this requires `BestEffort`. `Strict` throws. `IfcGeometryException.Report` retains available
 coverage; cancellation uses `OperationCanceledException` with an owned report in
 `Data["GeometryReport"]`. Reports and memory remain readable after a native failure
 until disposal. A failed managed copy disposes the iterator to prevent skipping a
-batch on retry. All pulls, report reads, native batch releases and disposal share
-the model's lock; cancellation does not wait for that lock.
+batch on retry. Pulls and report reads of one iterator take turns. Cancellation and
+disposal do not wait for a running pull, and other calls on the model do not either.
 
 Strict render preparation can accept bounded final placement quantization above the declared precision `P` (up to the 0.1 mm positional allowance when `P` is smaller); see the [render precision contract](../../docs/geometry-diagnostics.md#render-precision-contract) for route-specific source guarantees and thin-feature/shading trade-offs.
 
@@ -373,13 +418,43 @@ specific model.
 
 .NET interop follows Microsoft's [native loading guidance](https://learn.microsoft.com/en-us/dotnet/standard/native-interop/native-library-loading)
 and [SafeHandle guidance](https://learn.microsoft.com/en-us/dotnet/standard/native-interop/best-practices).
-The native contract and status codes are documented in [native ABI v1](../../docs/native-abi.md).
+The native contract and status codes are documented in [native ABI](../../docs/native-abi.md).
 
 `IfcModel.GetGeoreferencing()` returns an owned `JsonElement` with per-operation
 statuses and column-major double matrices. It does not change render coordinates.
 See [georeferencing and matrix composition](../../docs/georeferencing.md).
 
-`model.QuerySemantics([42], includeType: true)` returns an owned `JsonElement`
-containing authored properties, quantities, materials and units with provenance.
-IDs and integers are decimal strings; the result survives model disposal.
-See the [shared semantic contract](../../docs/semantic-queries.md).
+`model.ReadProperties()` reads every property and quantity set of every product
+into flat rows, exposed as spans. Strings are decoded only when asked for. `Find`
+looks up one property of one product:
+
+```csharp
+var table = model.ReadProperties();
+foreach (ref readonly var product in table.Products)
+{
+    if (table.Find(product, "Pset_WallCommon", "ThermalTransmittance") is not { } property) continue;
+    var value = table.Values(property)[0];
+    var text = value.Kind switch
+    {
+        IfcTableValueKind.Omitted => "no value",
+        IfcTableValueKind.Real => value.Real.ToString(CultureInfo.InvariantCulture),
+        IfcTableValueKind.Integer => value.Integer.ToString(CultureInfo.InvariantCulture),
+        _ => table.GetString(value.Text),
+    };
+    Console.WriteLine($"#{product.ExpressId} {text}");
+}
+```
+
+An occurrence wins over its type: `Find` returns the product's own property if it
+has one, even without a value, and otherwise the property of its type. If you walk
+the rows yourself, `AssignmentsOf` gives the sets of the type first and the
+product's own sets after them, so let a later property replace an earlier one with
+the same set and property name. `IfcPropertyKind` says which values each kind has,
+and numbers are in the authored unit.
+
+`model.ReadColumns(ids, ["GlobalId", "Name", "type"])` reads attributes of many
+entities the same way, one span per column. Both work on edited models and return
+a copy that does not change with the model.
+`model.QuerySemanticBatch(ids)` returns properties, quantities, materials
+and project units as records. See the
+[shared semantic contract](../../docs/semantic-queries.md).

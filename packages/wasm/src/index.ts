@@ -42,7 +42,7 @@ export type {
 export type { IfcValue } from './core/values.js'
 export type { IfcGeometryBatchOptions, IfcGeometryBatchIterator, IfcGeometryBatchMemory } from './core/geometry-batches.types.js'
 export type { IfcEditedGeometry, IfcEditedGeometryOptions, IfcGeometryPrepareOptions, IfcViewGeometryOptions, IfcEditedGeometryBatchOptions, IfcEditedGeometryIterator, IfcEditedGeometryStats, IfcGeometryAdmission } from './core/edited-geometry.types.js'
-export { geometryAdmissionCompatible } from './core/edited-geometry.js'
+export { geometryAdmissionCompatible } from './core/geometry-options.js'
 export type { IfcGeometryRefresh, IfcGeometryPatch, IfcGeometryFullRefresh, IfcGeometryFullRefreshRequired, IfcGeometryRefreshStale, IfcGeometryRefreshScene, IfcGeometryRefreshSceneOptions, IfcGeometryRefreshOptions, IfcGeometryRefreshReason, IfcGeometryRefreshCounts, IfcGeometryRefreshFrame, IfcGeometryFullStream, IfcAsyncGeometryFullStream, IfcAsyncGeometryRefresh } from './core/geometry-refresh.types.js'
 export type { IfcEditedGeometryStream, IfcAsyncEditedGeometryStream, IfcEditedGeometryStreamOptions, IfcEditedGeometryStreamStep, IfcEditedGeometryStreamSummary, IfcGeometryStreamFrame } from './core/geometry-stream.types.js'
 export type { IfcValidationOptions, IfcValidationReport, IfcValidationDiagnostic } from './core/validation.types.js'
@@ -133,7 +133,7 @@ export {
   INSTANCE_FLAG_MIRRORED,
   INSTANCE_FLAG_NO_INSTANCING,
   INSTANCE_FLAG_TRANSPARENT,
-} from './abi/raw-api.js'
+} from './abi/constants.js'
 export type { GeometryReport, GeometryDiagnosticRecord, GeometryOrigin } from './core/geometry-report.js'
 
 export type { IfcAsyncGeometryBatchIterator } from './snapshot/session.types.js'
@@ -161,7 +161,6 @@ export type { IfcEditContext, IfcPropertyScopePreview } from './snapshot/edit-co
 export { ifcClassName, ifcScalarKind } from './snapshot/schema-presentation.js'
 export type { IfcAttributeName, IfcEntityName, IfcSchemaRelease, IfcEditTarget, IfcNamedAttributeEdit, IfcNamedEditor, IfcNamedEditOptions, IfcNamedPropertyOptions, IfcNamedEditResult, IfcPropertyInput, IfcMutationOptions } from './core/named-editor.js'
 
-export { ifcAttributeIndex, ifcEnumerationValues } from './core/edit-validation.js'
 // M6 A1a read views over internal revision pins (experimental transport for M6 clients).
 export { IfcReadViewError, READ_VIEW_MAX_PAGE_BYTES, READ_VIEW_MIN_PAGE_BYTES, decodeReadViewPage } from './core/read-view.js'
 export type { IfcAcquireReadViewOptions, IfcViewAlias, IfcViewSelector, IfcRetainPointOptions, IfcRetainedPoint, IfcPointList } from './core/read-view.js'

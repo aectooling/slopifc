@@ -5,7 +5,7 @@ import { describe, it, expect } from 'vitest'
 import { createSlopIfc, type IfcClashFinding, type IfcClashModel, type IfcClashOptions, type IfcModelSession } from '../src/index.js'
 import { exportClashesToBcf } from '../src/bcf/index.js'
 
-import { modelReadViewAccess } from '../src/core/model.js'
+import { modelReadViewAccess } from '../src/core/model-access.js'
 
 const wasmBinary = readFileSync(new URL('../dist/slopifc.wasm', import.meta.url))
 const source = readFileSync(new URL('../../../testdata/wall_with_opening.ifc', import.meta.url), 'utf8')
@@ -25,8 +25,8 @@ const fills = source.replace(
 )
 const ids = (rows: IfcClashFinding[]) => rows.map((r) => [r.a.express_id, r.b.express_id])
 const sets = (a?: readonly (number | bigint)[], b?: readonly (number | bigint)[]): IfcClashOptions => ({
-  ...(a ? { setA: [{ expressIds: a }] } : {}),
-  ...(b ? { setB: [{ expressIds: b }] } : {}),
+  ...(a ? { setA: [{ expressIDs: a }] } : {}),
+  ...(b ? { setB: [{ expressIDs: b }] } : {}),
 })
 /** Element sets on the two-wall fixture: 20 and 21 overlap. */
 async function expectWallSets(session: IfcModelSession) {
@@ -41,7 +41,7 @@ async function expectWallSets(session: IfcModelSession) {
   expect(await rows(sets([], []))).toEqual([])
   expect(await rows(sets([999], [20, 21]))).toEqual([])
   expect(await rows(sets([20n], [21n]))).toEqual([[20, 21]])
-  expect(await rows({ setA: [{ modelId: 0 }], setB: [{ expressIds: new Uint32Array([21]) }] })).toEqual([[20, 21]])
+  expect(await rows({ setA: [{ modelId: 0 }], setB: [{ expressIDs: new Uint32Array([21]) }] })).toEqual([[20, 21]])
   await expect(session.detectClashes({ setA: [{ modelId: 3 }] })).rejects.toThrow(RangeError)
   await expect(session.detectClashes(sets([0]))).rejects.toThrow(RangeError)
 }
@@ -104,8 +104,8 @@ describe('clash coordination', () => {
     try {
       await session.prepareSnapshot()
       const report = await session.detectClashes({
-        setA: [{ expressIds: new Array(10_000).fill(20) }],
-        setB: [{ expressIds: [21] }],
+        setA: [{ expressIDs: new Array(10_000).fill(20) }],
+        setB: [{ expressIDs: [21] }],
         memoryLimitBytes: 262_144,
       })
       expect(ids(report.rows)).toEqual([[20, 21]])
@@ -235,10 +235,10 @@ describe('clash coordination', () => {
     expect((await runtime.detectClashes([b, a], swapped)).rows).toEqual(result.rows)
     expect((await runtime.detectClashes([a, b], { ...options, setB: [{ modelId: 4 }] })).rows).toHaveLength(0)
     const [left, right] = [result.rows[0]!.a.express_id, result.rows[0]!.b.express_id].map(Number)
-    const byId = { ...options, setA: [{ modelId: 4, expressIds: [left!] }] }
+    const byId = { ...options, setA: [{ modelId: 4, expressIDs: [left!] }] }
     expect((await runtime.detectClashes([b, a], byId)).rows).toEqual(result.rows)
-    expect((await runtime.detectClashes([a, b], { ...options, setA: [{ modelId: 9, expressIds: [right!] }], setB: [{ modelId: 4 }] })).rows).toEqual(result.rows)
-    expect((await runtime.detectClashes([a, b], { ...byId, setB: [{ modelId: 9, expressIds: [999] }] })).rows).toHaveLength(0)
+    expect((await runtime.detectClashes([a, b], { ...options, setA: [{ modelId: 9, expressIDs: [right!] }], setB: [{ modelId: 4 }] })).rows).toEqual(result.rows)
+    expect((await runtime.detectClashes([a, b], { ...byId, setB: [{ modelId: 9, expressIDs: [999] }] })).rows).toHaveLength(0)
     await expect(runtime.detectClashes([a, b], { ...options, setB: [{ modelId: 5 }] })).rejects.toThrow(RangeError)
     const space = { ...a, metadata: Array.from(rd.entities.expressIDs, () => ({ ifc_class: 'IFCSPACE' })) }
     expect((await runtime.detectClashes([space, b], options)).rows).toHaveLength(0)

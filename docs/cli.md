@@ -4,7 +4,7 @@ Build the dependency-free CLI and library:
 
 ```bash
 zig build
-./zig-out/bin/zigcconvert version            # prints slopifc 0.2.3
+./zig-out/bin/zigcconvert version            # prints slopifc 0.3.0
 ./zig-out/bin/zigcconvert parse   testdata/rich.ifc
 ./zig-out/bin/zigcconvert schema-entities testdata/rich.ifc
 ./zig-out/bin/zigcconvert schema-check --profile ifc-instance-v1 testdata/rich.ifc
@@ -41,8 +41,6 @@ statuses.
 | 7 | `schema-check` result is indeterminate |
 | 8 | `edit`, `create`, `compare` or `session`: an operation was refused (structured error on stderr, or in the session line). `edit` and `create` install nothing; a `session` keeps outputs its earlier `save` steps installed (see `session` below) |
 | 9 | The output was not installed: publication failed before replacement (`destination_exists`, `destination_changed`, `invalid_destination_path`, `destination_in_use`, ...) |
-| 10 | Installed but not acknowledged; the error carries the installed revision, generation, byte count and SHA-256 |
-| 11 | Superseded: another publication replaced the destination first |
 
 `parse` writes failures to stderr as `parse error: <Name>: <description>` and
 writes nothing to stdout. It does not report a byte offset; `schema-check
@@ -50,15 +48,24 @@ writes nothing to stdout. It does not report a byte offset; `schema-check
 
 Geometry exports apply different success policies with and without
 `--geometry-report`. Without a report, failed items or invalid geometry return
-status 3 even when an output file has already been written. Explicit best effort
+status 3 after writing the rest of the model. Explicit best effort
 returns 0 for product-local exclusions, including OBJ/DXF/STEP coordinate
 refusals, and records them in the report. Valid siblings are preserved;
 `failure: null` means no whole-result failure, not complete product coverage.
 Strict sets `failure` and rejects incomplete coverage without replacing existing
-outputs. The diagnostic report is still written on refusal. Strict mode stages
-geometry in the destination directory, so it needs permission to create and
-rename files there. Existing geometry and material outputs must be writable
-regular files. Other hard links keep pointing to the previous contents.
+outputs. The diagnostic report is still written on refusal.
+
+Every conversion writes to a temporary file in the destination directory and
+installs it when the export is complete, so one that stops with an error leaves
+an existing output as it was. It needs permission to create and rename files
+there, and a target that no other program holds open. Stopping it with Ctrl+C can
+leave the temporary file behind. Existing geometry and material outputs must be
+writable. Other hard links keep pointing to the previous contents. An output that
+is a link or device is written directly, except in strict mode, which refuses it.
+
+With or without a report, a conversion that leaves out products prints
+`convert: warning: N of M products with a body are missing from the output` to
+stderr. M does not include products that openings cut away entirely.
 
 For OBJ, the CLI moves the old MTL to a sibling named
 `slopifc-<16 hex digits>.mtl.bak`, installs the new MTL and rolls it back if
@@ -186,10 +193,10 @@ CSV v1 has the exact header
 - The spec is read whole into memory (up to 1 GiB) rather than streamed.
 
 `session` writes one JSON line per operation in source order:
-`{"index", "op", "ok" | "error", "revision"}`. `save` and `save_buffered`
-can name their receipt with `"as"`. That alias is scoped to the invocation,
-and `mark_path_saved`, `path_publication_status`, `release_path_receipt`,
-`mark_saved` and `release_save` use it. `end` closes the model.
+`{"index", "op", "ok" | "error", "revision"}`. `save` writes a file and marks
+the model saved. `save_buffered` can name its receipt with `"as"`. That alias
+is scoped to the invocation, and `mark_saved` and `release_save` use it. `end`
+closes the model.
 
 A session is not a transaction. It is the step-by-step TS session surface,
 for history, inspection and receipt workflows. For all-or-nothing output, use
@@ -197,8 +204,7 @@ for history, inspection and receipt workflows. For all-or-nothing output, use
 
 - Each operation takes effect at its step. A `save` step publishes the model
   as it is at that point and installs its output immediately. A later failure
-  doesn't undo it, because later receipt steps (`path_publication_status`,
-  `mark_path_saved`) need the installed file.
+  doesn't undo it.
 - By default the session stops at the first failure. No later operation runs,
   so no `save` after the failure installs anything. Outputs installed by
   earlier `save` steps stay installed.

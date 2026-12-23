@@ -49,7 +49,7 @@ static class Tests
         using (var prepared = model.PrepareGeometry())
             snapshot = prepared.CopySnapshot();
         var data = SnapshotDecoder.ReadGeometry(snapshot, 0);
-        Check(data.Vertices.Length > 0 && data.Indices.Length % 3 == 0 && data.Normals.Length == data.Vertices.Length, "decoded wall geometry");
+        Check(data.Vertices.Length > 0 && data.Indices.Length % 3 == 0, "decoded wall geometry");
         Check(SnapshotDecoder.WorldMatrix(snapshot, 1000).Length == 16, "world matrix");
         if (native) RunInRhino(snapshot);
         return $"Passed {checks} Rhino conversion checks ({(native ? "including native meshes" : "managed only")}).";
@@ -66,6 +66,8 @@ static class Tests
             var size = mesh.GetBoundingBox(true).Diagonal;
             Check(Math.Abs(size.X - 4000) < 0.01 && Math.Abs(size.Y - 200) < 0.01 && Math.Abs(size.Z - 3000) < 0.01, "mesh in millimetres");
             Check(mesh.IsValid && mesh.Vertices.UseDoublePrecisionVertices, "valid double-precision mesh");
+            Check(mesh.IsClosed && mesh.Normals.All(n => Math.Max(Math.Abs(n.X), Math.Max(Math.Abs(n.Y), Math.Abs(n.Z))) > 0.9999f),
+                "the flat sides of a wall are shaded flat");
         }
         finally { foreach (var entity in result.Entities) foreach (var mesh in entity.Meshes) mesh.Dispose(); }
     }

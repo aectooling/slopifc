@@ -11,9 +11,10 @@ import type {
   ParserWorkerOneShotPrepareRequest,
   ParserWorkerResponse,
 } from './parser-worker-protocol.js'
-import { prepareSnapshotOnRuntime } from './prepare-snapshot.js'
+import { shouldUseWorker, startParserWorker, workerCrashMessage } from './parser-worker.js'
+import { checkSnapshotOptions } from '../core/option-keys.js'
 import { workerWasmUrl } from './worker-wasm-url.js'
-import type { CreateSlopIfcOptions, IfcSource, SlopIfcRuntime } from '../core/runtime.js'
+import type { CreateSlopIfcOptions, IfcSource, SlopIfcEngine } from '../core/runtime.types.js'
 import type { IfcOwnedSnapshot } from './owned-snapshot.js'
 import type { PrepareSnapshotOptions, SnapshotWire } from './snapshot.types.js'
 
@@ -56,12 +57,6 @@ export {
   fromSnapshotWire,
   toSnapshotWire,
 } from './owned-snapshot.js'
-export {
-  prepareSnapshotLocal,
-  prepareSnapshotOnRuntime,
-  snapshotFromModel,
-  prepareSessionSnapshot,
-} from './prepare-snapshot.js'
 
 type WorkerSnapshotOptions = PrepareSnapshotOptions &
   Pick<
@@ -106,31 +101,6 @@ function workerWasmSource(
   }
 }
 
-function shouldUseWorker(options: PrepareSnapshotOptions): boolean {
-  if (options.worker === false) return false
-  if (options.worker === true) return typeof Worker !== 'undefined'
-  return typeof Worker !== 'undefined' && typeof window !== 'undefined'
-}
-
-function createParserWorker(
-  workerUrl: PrepareSnapshotOptions['workerUrl'],
-): Worker {
-  if (workerUrl === undefined) {
-    // Vite and webpack 5 only emit a bundled worker chunk when this
-    // constructor is a single expression with a string-literal URL. A split
-    // `new URL(...)` + `new Worker(url)` inlines parser.worker.ts as a
-    // `data:video/mp2t` asset (the MIME type for `.ts`), and the viewer then
-    // fails with "parser worker failed to start".
-    return new Worker(new URL('../parser.worker.js', import.meta.url), {
-      type: 'module',
-    })
-  }
-  if (workerUrl instanceof URL) {
-    return new Worker(workerUrl, { type: 'module' })
-  }
-  return new Worker(new URL(workerUrl, import.meta.url), { type: 'module' })
-}
-
 async function prepareSnapshotInWorker(
   input: IfcSource,
   options: WorkerSnapshotOptions,
@@ -138,9 +108,9 @@ async function prepareSnapshotInWorker(
 ): Promise<IfcOwnedSnapshot> {
   const payload = workerInput(input, options.transferInput)
   const wasmSource = workerWasmSource(options, createOptions)
-  const worker = createParserWorker(options.workerUrl)
+  const { worker, ready } = startParserWorker(options.workerUrl)
   try {
-    await waitForWorkerReady(worker)
+    await ready
     const {
       worker: _workerFlag,
       workerUrl: _workerUrl,
@@ -181,32 +151,6 @@ async function prepareSnapshotInWorker(
   }
 }
 
-function waitForWorkerReady(worker: Worker): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const onMessage = (event: MessageEvent<ParserWorkerResponse>) => {
-      if (event.data?.type !== 'ready') return
-      cleanup()
-      resolve()
-    }
-    const onError = (event: ErrorEvent) => {
-      cleanup()
-      reject(new IfcEnvironmentError(event.message || 'parser worker failed to start'))
-    }
-    const onMessageError = () => {
-      cleanup()
-      reject(new IfcEnvironmentError('a parser worker message could not be deserialized'))
-    }
-    const cleanup = () => {
-      worker.removeEventListener('message', onMessage)
-      worker.removeEventListener('messageerror', onMessageError)
-      worker.removeEventListener('error', onError)
-    }
-    worker.addEventListener('message', onMessage)
-    worker.addEventListener('messageerror', onMessageError)
-    worker.addEventListener('error', onError)
-  })
-}
-
 function requestWorkerSnapshot(
   worker: Worker,
   request: ParserWorkerRequest,
@@ -216,7 +160,6 @@ function requestWorkerSnapshot(
   return new Promise((resolve, reject) => {
     const onMessage = (event: MessageEvent<ParserWorkerResponse>) => {
       const message = event.data
-      if (message?.type === 'ready') return
       if (message?.type === 'progress') {
         try {
           onProgress?.(message.progress)
@@ -243,7 +186,7 @@ function requestWorkerSnapshot(
     }
     const onError = (event: ErrorEvent) => {
       cleanup()
-      reject(new IfcEnvironmentError(event.message || 'parser worker crashed'))
+      reject(new IfcEnvironmentError(workerCrashMessage(event)))
     }
     // Without this, a response that fails to deserialize never settles.
     const onMessageError = () => {
@@ -272,13 +215,14 @@ function requestWorkerSnapshot(
  * parser. Uses a dedicated worker when available unless `worker: false`.
  */
 export async function prepareSnapshot(
-  runtime: SlopIfcRuntime,
+  runtime: SlopIfcEngine,
   input: IfcSource,
   options: WorkerSnapshotOptions = {},
   createOptions: CreateSlopIfcOptions = {},
 ): Promise<IfcOwnedSnapshot> {
+  checkSnapshotOptions(options)
   if (shouldUseWorker(options)) {
     return prepareSnapshotInWorker(input, options, createOptions)
   }
-  return prepareSnapshotOnRuntime(runtime, input, options)
+  return (await import('./prepare-snapshot.js')).prepareSnapshotOnRuntime(runtime, input, options)
 }

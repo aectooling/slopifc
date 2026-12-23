@@ -36,13 +36,15 @@ pub fn run(ctx: Context, iter: *ArgIterator) !void {
 fn compare(
     allocator: std.mem.Allocator,
     err_writer: *std.Io.Writer,
-    eager: *slopifc.parser.IfcFile,
+    eager: *const slopifc.parser.IfcFile,
     lazy: *const slopifc.parser.RecordStore,
 ) ![]const u8 {
     const eager_schema = eager.header.schemaName() orelse return error.CorpusMismatch;
     if (!std.ascii.eqlIgnoreCase(eager_schema, lazy.schema()) or
         eager.instanceCount() != lazy.count()) return error.CorpusMismatch;
 
+    var row_args: std.heap.ArenaAllocator = .init(allocator);
+    defer row_args.deinit();
     for (0..eager.instanceCount()) |row| {
         const instance = eager.instanceAt(row);
         if ((lazy.idAt(row) orelse return error.CorpusMismatch) != instance.id) return error.CorpusMismatch;
@@ -51,7 +53,8 @@ fn compare(
         }
         var args = instance.args;
         if (args.len == 0) {
-            args = (try eager.materializeTypedArgsAt(row)) orelse args;
+            _ = row_args.reset(.retain_capacity);
+            args = (try eager.materializeTypedArgsAt(row_args.allocator(), row)) orelse args;
         }
         if (args.len != lazy.attrCountAt(row)) return error.CorpusMismatch;
         for (args, 0..) |arg, index| {

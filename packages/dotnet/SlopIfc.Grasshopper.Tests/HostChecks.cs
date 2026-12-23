@@ -155,8 +155,8 @@ internal static partial class HostChecks
                 loaded.NewSolution(false);
                 WaitFor(core, () => loadedGeometry.Params.Output[1].VolatileDataCount > 0, loaded, "restored definition");
                 Check(ElementIds(loadedGeometry).Single() == "20", "restored definition recomputes geometry");
-                Check(!ReferenceEquals(Session(open.Params.Output[0].VolatileData.AllData(true).Single()),
-                    Session(loadedOpen.Params.Output[0].VolatileData.AllData(true).Single())), "restored model is reopened, not a serialized native handle");
+                Check(ReferenceEquals(Session(open.Params.Output[0].VolatileData.AllData(true).Single()),
+                    Session(loadedOpen.Params.Output[0].VolatileData.AllData(true).Single())), "restored definition shares the model of the file that is open");
             }
             finally { Instances.DocumentServer.RemoveDocument(loaded); }
 

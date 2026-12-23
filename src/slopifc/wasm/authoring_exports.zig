@@ -29,8 +29,7 @@ pub export fn slopifc_wasm_edit_create_model(schema_id: u32, timestamp_ptr: [*]c
     const timestamp = mem.borrowed(timestamp_ptr, timestamp_len) orelse return editing.failure(error.InvalidHeaderStamp);
     var buffer: [authoring.empty_source_capacity]u8 = undefined;
     const source = authoring.emptySource(schema, timestamp, &buffer) catch |err| return editing.failure(err);
-    const owned = mem.allocSourceBytes(@intCast(source.len)) orelse return mem.outOfMemory();
-    @memcpy(owned, source);
+    const owned = mem.abi_allocator.dupe(u8, source) catch return mem.outOfMemory();
     return session.slopifc_wasm_open(owned.ptr, @intCast(owned.len), out_handle);
 }
 
@@ -88,9 +87,9 @@ fn run(handle: u32, version: u32, ptr: [*]const u8, len: u32, comptime operation
     };
     if (version != 1) return mem.fail(.abi_version, "edit value format version {d}; supported 1", .{version});
     if (len == 0 or !mem.validSlice(u8, ptr, len)) return mem.fail(.invalid_argument, "invalid edit value input span", .{});
-    var input = values.decode(mem.edit_allocator, ptr[0..len]) catch |err| return editing.failure(err);
+    var input = values.decode(mem.abi_allocator, ptr[0..len]) catch |err| return editing.failure(err);
     defer input.deinit();
-    var scratch: std.heap.ArenaAllocator = .init(mem.edit_allocator);
+    var scratch: std.heap.ArenaAllocator = .init(mem.abi_allocator);
     defer scratch.deinit();
     const a = scratch.allocator();
     const status = editing.slopifc_wasm_edit_begin(handle);
@@ -203,7 +202,7 @@ pub export fn slopifc_wasm_edit_remove_products(handle: u32, ptr: [*]const u8, l
         if (mem.validateOutput(DeletePreview, out, "invalid delete preview output")) |status| return status;
     }
     @import("mesh_exports.zig").requireEditable(model) catch |err| return editing.failure(err);
-    var input = values.decode(mem.edit_allocator, ptr[0..len]) catch |err| return editing.failure(err);
+    var input = values.decode(mem.abi_allocator, ptr[0..len]) catch |err| return editing.failure(err);
     defer input.deinit();
     if (input.value != .list or input.value.list.len > 500) return editing.failure(error.MalformedValue);
     var ids: [500]u64 = undefined;
@@ -217,8 +216,8 @@ pub export fn slopifc_wasm_edit_remove_products(handle: u32, ptr: [*]const u8, l
         .dry_run = preview == 1,
         .report_retained = preview == 1,
         .before_commit = .{ .context = model, .run = preflightDelete },
-    }, mem.edit_allocator) catch |err| return editing.typedFailure(model, err);
-    defer result.deinit(mem.edit_allocator);
+    }, mem.abi_allocator) catch |err| return editing.typedFailure(model, err);
+    defer result.deinit(mem.abi_allocator);
     if (result.summary) |summary| model.recordPublication(summary);
     if (preview == 1) {
         for ([_][]const u64{ result.removed_ids, result.updated_ids, result.retained_ids }, 0..) |rows, i| {
@@ -328,9 +327,9 @@ pub export fn slopifc_wasm_edit_create_product(handle: u32, ptr: [*]const u8, le
         .model => |m| m,
     };
     if (len == 0 or len > 1_000_000 or !mem.validSlice(u8, ptr, len)) return editing.failure(error.MalformedValue);
-    var input = values.decode(mem.edit_allocator, ptr[0..len]) catch |err| return editing.failure(err);
+    var input = values.decode(mem.abi_allocator, ptr[0..len]) catch |err| return editing.failure(err);
     defer input.deinit();
-    var arena: std.heap.ArenaAllocator = .init(mem.edit_allocator);
+    var arena: std.heap.ArenaAllocator = .init(mem.abi_allocator);
     defer arena.deinit();
     const status = editing.slopifc_wasm_edit_begin(handle);
     if (status != types.ok) return status;
@@ -355,7 +354,7 @@ fn bim(handle: u32, version: u32, ptr: [*]const u8, len: u32, out: [*]u8, capaci
     if (model.overlay) |o| if (o.pending != null) return editing.failure(error.TransactionActive);
     const edit = @import("../edit/overlay.zig");
 
-    var arena = std.heap.ArenaAllocator.init(mem.edit_allocator);
+    var arena = std.heap.ArenaAllocator.init(mem.abi_allocator);
     defer arena.deinit();
     if (command) {
         const status = editing.slopifc_wasm_edit_begin(handle);

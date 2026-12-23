@@ -1,5 +1,6 @@
+import { checkOptionKeys, elementDataKeys } from '../core/option-keys.js'
 import { profileSync } from '../diagnostics/edit-profile.js'
-import { modelHasPublishedEdits } from '../core/model.js'
+import { modelHasPublishedEdits } from '../core/model-access.js'
 import { toExpressID, toSafeNumber } from '../core/values.js'
 import type { IfcEntity } from '../core/entities.types.js'
 import type { IfcModel } from '../core/model.types.js'
@@ -10,21 +11,7 @@ import {
   IfcParseError,
 } from '../errors.js'
 import type { IfcSemanticRelationIndex } from '../tables/semantic-relation-index.types.js'
-
-export function cacheLimit(value: number | undefined): number {
-  if (value === undefined) return Infinity
-  if (!Number.isSafeInteger(value) || value < 0) {
-    throw new IfcInvalidArgumentError('maxCacheEntries must be a non-negative safe integer')
-  }
-  return value
-}
-
-/** Optional insertion-order cap; the default keeps existing cache behavior. */
-export function putCached<K, T>(cache: Map<K, T>, key: K, value: T, limit: number): void {
-  if (limit === 0) return
-  cache.set(key, value)
-  if (cache.size > limit) cache.delete(cache.keys().next().value!)
-}
+import { cacheLimit, putCached } from './session-common.js'
 
 export type IfcElementValueSnapshot = {
   readonly name: string
@@ -62,7 +49,7 @@ export type IfcElementDataSnapshot = {
 }
 
 /** Presentation enrichment is explicit; omitted/false preserves pre-M1 reads.
- * Options are not runtime-validated; unknown keys are ignored. Use boolean values
+ * Unknown keys are refused, but values are not checked: use boolean values
  * as declared. Sessions enable context only for literal true; the standalone
  * resolver's resolve options use truthiness for untyped JavaScript values. */
 export type IfcElementDataOptions = { readonly includeContext?: boolean }
@@ -810,6 +797,7 @@ export function createElementDataResolver(
 
   const resolver: IfcElementDataResolver = {
     resolve(inputID, settings = {}) {
+      checkOptionKeys(settings, elementDataKeys, 'resolve()')
       assertUsable()
       if (settings.includeContext && !includeContext) {
         contextResolver ??= createElementDataResolver(model, semanticIndex, maxCacheEntries, { includeContext: true })

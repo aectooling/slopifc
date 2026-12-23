@@ -120,7 +120,7 @@ const GlbConversionWriter = struct {
 
     pub fn write(self: @This(), file: *parser.IfcFile, writer: *std.Io.Writer, options: geom_scope.ConvertGeomOptions) !@import("../serializers/common.zig").ExportStats {
         const glb = @import("../serializers/serializers.zig").glb;
-        var result = try render_impl.buildSelectedForGlb(abi_allocator, file, self.model, glb.prepareFlags(options), null, options.express_ids, options.diagnostics, options.curve_quality);
+        var result = try render_impl.buildSelectedForGlb(abi_allocator, file, self.model, glb.prepareFlags(options), null, options.express_ids, options.diagnostics, options.curve_quality, .{});
         defer result.render_storage.deinit(abi_allocator);
         return glb.writePrepared(file, &result.render_storage, writer, options);
     }
@@ -214,6 +214,7 @@ pub export fn slopifc_wasm_query_analytic(handle: u32, ids: ?[*]align(1) const u
             writer.writer.flush() catch return fail(.internal, "host could not receive analytic data", .{});
             return ok;
         }
+        if (err == error.OutOfMemory) return outOfMemory();
         return fail(.parse, "analytic context failed: {s}", .{@errorName(err)});
     };
     defer context.deinit();
@@ -453,7 +454,6 @@ pub export fn slopifc_wasm_convert_reported(
 }
 
 /// Release exactly the pointer and length returned by reported conversion, once.
-/// Reports use the reusable allocator, not slopifc_wasm_free's source-only pages.
 pub export fn slopifc_wasm_report_free(ptr: ?[*]u8, len: u32) i32 {
     if (ptr == null and len == 0) return ok;
     const bytes = ptr orelse return fail(.invalid_argument, "null report allocation", .{});
@@ -526,6 +526,7 @@ fn convertSelected(
     var temporary = parser.IfcFile.init(abi_allocator, source_name);
     defer temporary.deinit();
     const file = model.operationProjection(!format.isGeometry(), &temporary) catch |err| return conversionFailure(err);
+    file.usable(if (report) |r| r.mode == .best_effort else false) catch return @import("model.zig").unreadableRecord(file);
     // Conversion names are call-scoped borrowed input, never cache them.
     // A header stamp never reaches here for IFC/JSON (`convertsLive`).
     const previous_name = file.source_name;

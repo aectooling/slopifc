@@ -18,10 +18,10 @@ public enum IfcEditErrorCode : uint
     IdentityAttribute = 36, StructuralAttribute = 37, DuplicateAttribute = 38, AmbiguousSelection = 39,
     PropertyNotFound = 40, InternalError = 41, UnsupportedOperation = 42, ReferrersBlocked = 43,
     ParseError = 44, IoError = 45, TransactionActive = 46, SaveChunkPending = 47, SaveChunkMismatch = 48,
-    SaveDeliveryIncomplete = 49, WrongOwner = 50, SaveReleased = 51, SaveFailed = 52, WrongSaveKind = 53,
+    SaveDeliveryIncomplete = 49, WrongOwner = 50, SaveReleased = 51, SaveFailed = 52,
     InvalidDestinationPath = 54, DestinationChanged = 55, DestinationIdentityUnavailable = 56,
-    DestinationExists = 57, DestinationInUse = 58, ReplacementFailed = 59, InstalledNotAcknowledged = 60,
-    Superseded = 61, DestinationUnverified = 62, ExternalOutcomeUnknown = 63, DestinationContentChanged = 64,
+    DestinationExists = 57, DestinationInUse = 58, ReplacementFailed = 59,
+    ExternalOutcomeUnknown = 63, DestinationContentChanged = 64,
     InheritedPropertySet = 65, TypeNotOwner = 66, RequiredInverse = 67, EmptyTypes = 68, DuplicateType = 69,
     StringTooLong = 70, MissingEntropy = 71, InvalidColumns = 72, InvalidDirection = 73,
     InvalidPlacement = 74, InvalidProfile = 75, InvalidSweep = 76, RevolutionAxisClearance = 77,
@@ -101,7 +101,7 @@ internal struct EditOptions
 {
     public uint AbiVersion, DescriptorSize;
     public ulong Reserved;
-    public uint Flags, VerificationTimeoutMs;
+    public uint Flags, ReservedFlags;
     public ulong ExpectedRevision, MemoryCapBytes;
     public nint Cancellation;
     internal static EditOptions Create(nint cancellation) =>
@@ -113,7 +113,7 @@ internal struct EditState
 {
     public uint Lifecycle, Dirty;
     public ulong Revision, SavedRevision, StorageGeneration, EntityCount, SlotHighWater, UndoCount, RedoCount,
-        HistoryBytes, RequestedBytes, PeakRequestedBytes, OwnerGeneration;
+        RequestedBytes, PeakRequestedBytes, OwnerGeneration;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -139,6 +139,7 @@ internal struct EditResultView
     public EditChange Change;
     public EditClearPreflight Preflight;
     public NativeSpan Bytes;
+    public ulong HistoryBytes;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -202,7 +203,7 @@ internal struct EditPathIdentityView
 [StructLayout(LayoutKind.Sequential)]
 internal struct EditPathTimings
 {
-    public ulong ProduceNs, FlushNs, QueueNs, ReplaceNs, VerifyNs, MarkNs, SlotNs, VerifiedBytes;
+    public ulong ProduceNs, FlushNs, QueueNs, ReplaceNs;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -210,9 +211,9 @@ internal unsafe struct EditPathOutcomeView
 {
     public uint AbiVersion, DescriptorSize;
     public ulong Reserved;
-    public uint Publication, Cause, IdentityStrength, HasCurrentIdentity;
-    public ulong Revision, Generation, ByteCount;
-    public EditFileIdentity InstalledIdentity, CurrentIdentity;
+    public uint IdentityStrength;
+    public ulong Revision, ByteCount;
+    public EditFileIdentity InstalledIdentity;
     public NativeSpan ResolvedPath;
     public fixed byte Sha256[32];
     public EditPathTimings Timings;
@@ -280,15 +281,6 @@ internal struct CloseInterrupt
     {
         try { Monitor.Wait(gate); }
         catch (ThreadInterruptedException error) { interrupted ??= error; }
-    }
-
-    internal void DisposeReader(IfcModel reader)
-    {
-        while (true)
-        {
-            try { reader.Dispose(); return; }
-            catch (ThreadInterruptedException error) { interrupted ??= error; }
-        }
     }
 
     internal void Rethrow()
@@ -484,22 +476,13 @@ internal static unsafe partial class EditNative
     internal const uint ListSkipRefused = 1u << 0, ListSeed = 1u << 1;
     internal const uint PathDeliveryOnly = 1u << 0, NoReplace = 1u << 1;
 
-    // Share the read binding's resolver and version check.
-    private static readonly bool HasCheckedClose;
-    static EditNative()
-    {
-        Native.EnsureLoaded();
-        HasCheckedClose = Native.HasExport("slopifc_native_edit_close_checked");
-    }
+    internal static void CheckCloseAllowed() => CheckCompare(CloseChecked(0, out var error), error);
 
-    internal static void CheckCloseAllowed()
-    {
-        if (HasCheckedClose) CheckCompare(CloseChecked(0, out var error), error);
-    }
+    internal const uint ExpectedAbiVersion = 3;
 
     internal static void EnsureFeatures()
     {
-        if (AbiVersion() != 1) throw new IfcException("SlopIfc native edit ABI mismatch: managed binding requires 1.");
+        if (AbiVersion() != ExpectedAbiVersion) throw new IfcException($"SlopIfc native edit ABI mismatch: managed binding requires {ExpectedAbiVersion}.");
         const ulong required = FeatureOverlayBase | FeatureEditListV1;
         if ((Features() & required) != required)
             throw new IfcException("The loaded SlopIfc native library lacks frozen bases and edit lists.");
@@ -600,14 +583,14 @@ internal static unsafe partial class EditNative
     [LibraryImport(Library, EntryPoint = "slopifc_native_edit_read_entities")] internal static partial uint ReadEntities(EditModelHandle model, EditCursor* cursor, uint limit, out nint result, out nint error);
     [LibraryImport(Library, EntryPoint = "slopifc_native_edit_find_entity")] internal static partial uint FindEntity(EditModelHandle model, ulong id, out nint result, out nint error);
     [LibraryImport(Library, EntryPoint = "slopifc_native_edit_find_element_by_guid")] internal static partial uint FindElementByGuid(EditModelHandle model, byte* guid, ulong length, out nint result, out nint error);
-    [LibraryImport(Library, EntryPoint = "slopifc_native_edit_project_metadata")] internal static partial uint ProjectMetadata(EditModelHandle model, ulong* ids, ulong count, out nint result, out nint error);
+    [LibraryImport(Library, EntryPoint = "slopifc_native_edit_project_metadata")] internal static partial uint ProjectMetadata(EditModelHandle model, ulong* ids, ulong count, nint cancellation, out nint result, out nint error);
     [LibraryImport(Library, EntryPoint = "slopifc_native_edit_get_type_counts")] internal static partial uint GetTypeCounts(EditModelHandle model, out nint result, out nint error);
     [LibraryImport(Library, EntryPoint = "slopifc_native_edit_query_type")] internal static partial uint QueryType(EditModelHandle model, byte* name, ulong length, uint includeSubtypes, out nint result, out nint error);
     [LibraryImport(Library, EntryPoint = "slopifc_native_edit_get_schema")] internal static partial uint GetSchema(EditModelHandle model, out nint result, out nint error);
     [LibraryImport(Library, EntryPoint = "slopifc_native_edit_get_open_diagnostics")] internal static partial uint GetOpenDiagnostics(EditModelHandle model, out nint result, out nint error);
     [LibraryImport(Library, EntryPoint = "slopifc_native_edit_get_attribute_name")] internal static partial uint GetAttributeName(EditModelHandle model, ulong id, uint index, out nint result, out nint error);
-    [LibraryImport(Library, EntryPoint = "slopifc_native_edit_read_value")] internal static partial uint ReadValue(EditModelHandle model, ulong id, uint* path, ulong count, out nint result, out nint error);
-    [LibraryImport(Library, EntryPoint = "slopifc_native_edit_query_semantics")] internal static partial uint QuerySemantics(EditModelHandle model, ulong* ids, ulong count, uint includeType, nint cancellation, out nint result, out nint error);
+    [LibraryImport(Library, EntryPoint = "slopifc_native_edit_value")] internal static partial uint Value(EditModelHandle model, ulong id, uint* path, ulong count, out NativeValue value, out nint result, out nint error);
+    [LibraryImport(Library, EntryPoint = "slopifc_native_edit_is_a")] internal static partial uint IsA(EditModelHandle model, ulong id, byte* name, ulong length, out uint result, out nint error);
     [LibraryImport(Library, EntryPoint = "slopifc_native_edit_query_semantics_binary")] internal static partial uint QuerySemanticsBinary(EditModelHandle model, ulong* ids, ulong count, uint includeType, nint cancellation, out nint result, out nint error);
     [LibraryImport(Library, EntryPoint = "slopifc_native_edit_get_source_digest")] internal static partial uint GetSourceDigest(EditModelHandle model, out nint result, out nint error);
 
@@ -616,7 +599,7 @@ internal static unsafe partial class EditNative
     [LibraryImport(Library, EntryPoint = "slopifc_native_edit_save_accept")] internal static partial uint SaveAccept(nint save, ulong ordinal, out nint error);
     [LibraryImport(Library, EntryPoint = "slopifc_native_edit_save_buffered")] internal static partial uint SaveBuffered(EditModelHandle model, EditOptions* options, out nint bytes, out nint save, out nint error);
     [LibraryImport(Library, EntryPoint = "slopifc_native_edit_release_save")] internal static partial void ReleaseSave(nint save);
-    [LibraryImport(Library, EntryPoint = "slopifc_native_edit_save_publish_path_ex")] internal static partial uint SavePublishPathEx(EditModelHandle model, byte* path, ulong length, EditOptions* options, nint expectedDestination, byte* expectedSha256, uint flags, out nint outcome, nint* receipt, out nint error);
+    [LibraryImport(Library, EntryPoint = "slopifc_native_edit_save_publish_path_ex")] internal static partial uint SavePublishPathEx(EditModelHandle model, byte* path, ulong length, EditOptions* options, nint expectedDestination, byte* expectedSha256, uint flags, out nint outcome, out nint error);
     [LibraryImport(Library, EntryPoint = "slopifc_native_edit_path_identity")] internal static partial uint PathIdentity(byte* path, ulong length, out nint identity, out nint error);
     [LibraryImport(Library, EntryPoint = "slopifc_native_edit_path_identity_view")] internal static partial uint PathIdentityView(EditPathIdentityHandle identity, EditPathIdentityView* view, uint capacity);
     [LibraryImport(Library, EntryPoint = "slopifc_native_edit_path_identity_release")] internal static partial void PathIdentityRelease(nint identity);

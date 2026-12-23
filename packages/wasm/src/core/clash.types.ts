@@ -23,7 +23,7 @@ export interface IfcClashSetEntry {
   /** IfcClashModel.modelId; 0 (the session's own model) when omitted. */
   modelId?: number
   /** Omitted: every element of the model. Unknown ids match nothing. */
-  expressIds?: ArrayLike<number | bigint>
+  expressIDs?: ArrayLike<number | bigint>
 }
 export interface IfcClashOptions {
   mode?: 'hard' | 'clearance' | 'both'

@@ -8,8 +8,10 @@ const color = @import("materials/color.zig");
 const IfcFile = @import("parser/ifc_file.zig").IfcFile;
 const Schema = @import("schema/metadata.zig").Schema;
 const LimitedAllocator = @import("limited_allocator.zig").LimitedAllocator;
+const LockedAllocator = @import("locked_allocator.zig").LockedAllocator;
 const Scratch = @import("reusable_scratch_allocator.zig").ReusableScratchAllocator;
 const impl = native.implementation;
+const threaded = !@import("builtin").single_threaded;
 
 pub const Options = struct {
     target_bytes: usize = 8 * 1024 * 1024,
@@ -18,6 +20,9 @@ pub const Options = struct {
     context_limit_bytes: usize = 160 * 1024 * 1024,
     cache_limit_bytes: usize = 64 * 1024 * 1024,
     mode: geom.diagnostics.Mode = .best_effort,
+    /// As `prepared.Execution.workers`. Threads walk ahead of the batch being
+    /// filled and share the limits above, which stay the iterator's bounds.
+    workers: u32 = 1,
 };
 
 /// Validate before allocating an iterator or constructing a caller-owned file projection.
@@ -30,8 +35,8 @@ pub fn validate(flags: u32, options: Options) error{InvalidOptions}!void {
 }
 
 /// Capacities requested from the backing allocator, including temporary growth
-/// and packing overlap. Allocator bookkeeping and borrowed file storage are
-/// outside these limits. Cache payload is a subset of context_bytes.
+/// and packing overlap. Allocator bookkeeping, thread stacks and borrowed file
+/// storage are outside these limits. Cache payload is a subset of context_bytes.
 pub const Memory = struct {
     output_peak_bytes: usize,
     scratch_bytes: usize,
@@ -142,7 +147,11 @@ pub const Iterator = struct {
     options: Options,
     checked: CancellableAllocator,
     context_limit: LimitedAllocator,
+    /// Threads: only counts, as each walk has the limit to itself.
     scratch_limit: LimitedAllocator,
+    context_lock: LockedAllocator,
+    scratch_lock: LockedAllocator,
+    stream: impl.Stream,
     scratch: Scratch,
     preparation: geom.PreparationContext,
     colors: color.ColorIndex,
@@ -151,6 +160,8 @@ pub const Iterator = struct {
     next_row: usize = 0,
     failed: bool = false,
     output_peak: usize = 0,
+    /// Products of every batch so far, those without geometry included.
+    products: geom.diagnostics.Coverage = .{},
     ledger: *Ledger,
     /// Aggregate report for work attempted so far. Detail storage is optional,
     /// supplied by the caller and must remain alive until iterator destruction.
@@ -193,6 +204,9 @@ pub const Iterator = struct {
             .checked = .{ .child = backing, .token = cancellation },
             .context_limit = undefined,
             .scratch_limit = undefined,
+            .context_lock = undefined,
+            .scratch_lock = undefined,
+            .stream = undefined,
             .scratch = undefined,
             .preparation = undefined,
             .colors = undefined,
@@ -201,15 +215,24 @@ pub const Iterator = struct {
             .report = .{ .mode = options.mode, .records = details },
         };
         self.context_limit = LimitedAllocator.init(self.checked.allocator(), options.context_limit_bytes);
-        self.scratch_limit = LimitedAllocator.init(self.checked.allocator(), options.scratch_limit_bytes);
-        self.scratch = Scratch.init(self.scratch_limit.allocator(), options.scratch_limit_bytes, @min(1024 * 1024, options.scratch_limit_bytes));
+        self.scratch_limit = LimitedAllocator.init(self.checked.allocator(), if (threaded) std.math.maxInt(usize) else options.scratch_limit_bytes);
+        self.context_lock = .{ .child = self.context_limit.allocator() };
+        self.scratch_lock = .{ .child = self.scratch_limit.allocator() };
+        self.stream = .{ .shared = self.scratch_lock.allocator() };
+        self.scratch = if (threaded)
+            .initInTwo(self.scratch_lock.allocator(), options.scratch_limit_bytes, @min(4 * 1024 * 1024, options.scratch_limit_bytes / 16))
+        else
+            .init(self.scratch_lock.allocator(), options.scratch_limit_bytes, @min(1024 * 1024, options.scratch_limit_bytes));
         errdefer self.scratch.deinit();
-        const context_alloc = self.context_limit.allocator();
+        const context_alloc = self.context_lock.allocator();
         errdefer self.selected.deinit(context_alloc);
         if (ids) |values| for (values) |id| {
             self.selected.put(context_alloc, id, {}) catch |err| return self.classify(err, false);
         };
         self.preparation = geom.PreparationContext.initWithQuality(context_alloc, file, options.cache_limit_bytes, quality) catch |err| return self.classify(err, false);
+        // A cache that threads fill must not leave less of the context limit to
+        // a product.
+        if (threaded) self.preparation.map_meshes.alloc = self.scratch_lock.allocator();
         errdefer self.preparation.deinit();
         self.colors = color.ColorIndex.build(file, context_alloc) catch |err| return self.classify(err, false);
         return self;
@@ -224,8 +247,8 @@ pub const Iterator = struct {
         // product hit its scratch cap. Its explicit OOM must not inherit that
         // stale product flag; actual output/context caps remain resource limits.
         const scratch_limited = self.report.failure != .out_of_memory and
-            (self.scratch_limit.last_failure_was_limit or self.scratch.last_failure_was_limit);
-        if (err == error.GeometryTooLarge or err == error.OutOfMemory and (output_limited or self.context_limit.last_failure_was_limit or scratch_limited)) {
+            (!threaded and self.scratch_limit.last_failure_was_limit or self.scratch.last_failure_was_limit);
+        if (err == error.GeometryTooLarge or err == error.OutOfMemory and (output_limited or self.context_limit.limit_refused or scratch_limited)) {
             self.report.fatal(.resource_limit);
             return error.GeometryTooLarge;
         }
@@ -233,7 +256,8 @@ pub const Iterator = struct {
         return err;
     }
 
-    /// No work is queued. Each call returns at most one owned batch; a batch
+    /// Threads keep walking between calls, up to a bounded distance ahead; they
+    /// only read the file. Each call returns at most one owned batch; a batch
     /// left empty by best-effort exclusion is skipped, not returned. Failure is
     /// terminal; previously returned batches stay valid. Null means exhausted,
     /// even when selected products have no renderable geometry.
@@ -244,7 +268,10 @@ pub const Iterator = struct {
             self.report.fatal(.cancelled);
             return error.Cancelled;
         }
-        errdefer self.failed = true;
+        errdefer {
+            self.failed = true;
+            if (threaded) self.stream.close();
+        }
         // Best effort can exclude every product of a batch; that batch is not
         // the end of the stream, so keep building until rows are exhausted.
         while (self.next_row != self.file.instanceCount()) {
@@ -253,8 +280,12 @@ pub const Iterator = struct {
                 return error.Cancelled;
             }
             // Classify only this batch's failures; earlier limits were consumed.
-            self.context_limit.last_failure_was_limit = false;
-            self.scratch_limit.last_failure_was_limit = false;
+            {
+                if (threaded) self.context_lock.lock();
+                defer if (threaded) self.context_lock.unlock();
+                self.context_limit.limit_refused = false;
+            }
+            if (!threaded) self.scratch_limit.last_failure_was_limit = false;
             self.scratch.last_failure_was_limit = false;
             const batch = self.backing.create(Batch) catch |err| return self.classify(err, false);
             errdefer self.backing.destroy(batch);
@@ -274,16 +305,21 @@ pub const Iterator = struct {
                 batch.result = impl.buildWithContext(batch.output.allocator(), self.file, Lookup{ .file = self.file, .schema = self.schema }, self.flags, self.checked.token, &self.report, .{
                     .preparation = &self.preparation,
                     .product_scratch = &self.scratch,
-                    .scratch_backing_limit = &self.scratch_limit.last_failure_was_limit,
+                    .scratch_backing_limit = if (threaded) null else &self.scratch_limit.last_failure_was_limit,
                     .colors = &self.colors,
                     .selection = if (self.has_selection) &self.selected else null,
+                    .execution = .{ .workers = self.options.workers },
+                    .stream = if (threaded) &self.stream else null,
                 }, &control) catch |err| {
+                    // The flags read below must not change any more.
+                    if (threaded) self.stream.close();
                     self.output_peak = @max(self.output_peak, batch.output.high_water_bytes);
                     std.debug.assert(batch.output.active_bytes == 0);
                     return self.classify(err, batch.output.last_failure_was_limit);
                 };
             }
             self.next_row = control.next_row;
+            self.products.add(batch.result.products);
             self.output_peak = @max(self.output_peak, batch.output.high_water_bytes);
             if (batch.result.render.instance_count == 0) {
                 batch.result.render_storage.deinit(batch.output.allocator());
@@ -298,14 +334,26 @@ pub const Iterator = struct {
         return null;
     }
 
-    pub fn memory(self: *const Iterator) Memory {
+    pub fn memory(self: *Iterator) Memory {
+        const cache = &self.preparation.map_meshes;
+        cache.lock();
+        const cache_bytes = cache.retained_bytes;
+        cache.unlock();
+        if (threaded) {
+            self.context_lock.lock();
+            self.scratch_lock.lock();
+        }
+        defer if (threaded) {
+            self.scratch_lock.unlock();
+            self.context_lock.unlock();
+        };
         return .{
             .output_peak_bytes = self.output_peak,
             .scratch_bytes = self.scratch_limit.active_bytes,
             .scratch_peak_bytes = self.scratch_limit.high_water_bytes,
             .context_bytes = self.context_limit.active_bytes,
             .context_peak_bytes = self.context_limit.high_water_bytes,
-            .cache_bytes = self.preparation.map_meshes.retained_bytes,
+            .cache_bytes = cache_bytes,
             .consumer_pinned_bytes = self.ledger.bytes,
             .consumer_pinned_peak_bytes = self.ledger.peak,
             .control_bytes = @sizeOf(Iterator) + @sizeOf(Ledger),
@@ -313,8 +361,9 @@ pub const Iterator = struct {
     }
 
     pub fn destroy(self: *Iterator) void {
-        self.colors.deinit(self.context_limit.allocator());
-        self.selected.deinit(self.context_limit.allocator());
+        if (threaded) self.stream.close();
+        self.colors.deinit(self.context_lock.allocator());
+        self.selected.deinit(self.context_lock.allocator());
         self.preparation.deinit();
         self.scratch.deinit();
         std.debug.assert(self.context_limit.active_bytes == 0 and self.scratch_limit.active_bytes == 0);

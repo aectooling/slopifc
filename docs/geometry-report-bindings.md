@@ -118,9 +118,9 @@ iterators also support bounded records.
 
 ## Native and Python
 
-`slopifc_native_geometry_prepare_reported` accepts mode `0/1/2`, detail capacity,
-an explicit selected-ID flag, and separate geometry/report output pointers.
-Selected=0 means all products; selected=1 with count=0 means none. Selection is
+`slopifc_native_geometry_prepare` takes mode `0/1/2`, detail capacity and an
+explicit selected-ID flag in `SlopIfcGeometryOptions`, and has separate
+geometry/report output pointers. Selected=0 means all products; selected=1 with count=0 means none. Selection is
 applied before traversal and preserves dependencies. Both outputs start null.
 Strict failure returns status 9 with no geometry and an owned report. Other
 failures retain the report if its initial allocation succeeded. An allocation
@@ -130,8 +130,7 @@ The report outlives the file and geometry. Call `slopifc_native_geometry_report_
 to obtain borrowed UTF-8 bytes and `slopifc_native_geometry_report_close` exactly
 once. JSON serialization is lazy; if it fails, the report remains owned and can
 be queried again. Successful report reads preserve the preparation error text.
-The Python-private equivalents use existing geometry statuses plus status 6 for
-strict rejection. Existing entrypoints and descriptor layouts are unchanged.
+The Python library exports the same functions with the same statuses.
 
 ```python
 from slopifc.geometry import GeometryOptions, GeometryError
@@ -182,7 +181,8 @@ path and a geometry output format. Strict
 coverage failure exits 3 and still writes the report. Allocation and report I/O
 failure exit 4. A report-write error is printed; if geometry also failed, its
 original exit status takes precedence. Report files must differ from the input, main output and OBJ
-material sidecar. On any failed conversion discard incomplete output files.
+material sidecar. A failed conversion writes no output file and leaves an existing
+one as it was. Only a link or device given as the output is written directly.
 Input/open failures can produce an empty coverage report; their original CLI
 error remains authoritative because geometry was never traversed.
 

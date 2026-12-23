@@ -1,6 +1,7 @@
-//! Filesystem primitives for coordinated native publication.
+//! Filesystem primitives for saving to a path.
 const std = @import("std");
-const os = @import("builtin").os.tag;
+const builtin = @import("builtin");
+const os = builtin.os.tag;
 const session = @import("native_edit_session.zig");
 const a = session.a;
 const io = session.io;
@@ -39,7 +40,7 @@ pub const Destination = struct {
         return other.parent_id == null and std.mem.eql(u8, self.key_parent_path, other.key_parent_path);
     }
     pub fn open(self: Destination) !File {
-        // A changed final symlink must be caught by the resolution recheck.
+        // `resolve` followed the links. One found here was put in place since.
         return self.parent.openFile(io, self.leaf, .{ .follow_symlinks = false });
     }
 };
@@ -95,7 +96,11 @@ pub fn capture(input: []const u8) ![]u8 {
     return path.join(a, &.{ std.mem.sliceTo(cwd, 0), input });
 }
 
+/// Lets a test stand in for a server that does not answer.
+pub var test_resolve: ?*const fn ([]const u8) void = null;
+
 pub fn resolve(absolute: []const u8) !Destination {
+    if (builtin.is_test) if (test_resolve) |hook| hook(absolute);
     var redirected: ?[]u8 = null;
     defer if (redirected) |name| a.free(name);
     var link: [std.fs.max_path_bytes]u8 = undefined;
@@ -213,7 +218,7 @@ fn linuxLeafKey(parent: std.posix.fd_t, leaf: []const u8) ![]u8 {
 fn linux9pCaseSensitive(parent: std.posix.fd_t) !bool {
     // WSL 2 may omit the directory xattr. Find the mount by its descriptor,
     // and accept DrvFs's fixed modes. A directory-specific mode needs the
-    // xattr to establish the coordinator's lookup rule.
+    // xattr to establish the lookup rule.
     const linux = std.os.linux;
     var stat: linux.Statx = undefined;
     if (linux.errno(linux.statx(parent, "", linux.AT.EMPTY_PATH, .{ .MNT_ID = true }, &stat)) != .SUCCESS or !stat.mask.MNT_ID)
@@ -257,17 +262,12 @@ fn posixIdentity(handle: std.posix.fd_t) !Identity {
     return result;
 }
 
-pub fn fileIdentity(file: File, strong: bool) !Identity {
-    if (!strong) return .{};
-    return if (os == .windows) windowsIdentity(file.handle) else posixIdentity(file.handle);
-}
-
 pub fn captureFileIdentity(file: File, strong: bool) !?Identity {
     if (!strong) return null;
     if (os != .windows) return try posixIdentity(file.handle);
     return windowsIdentity(file.handle) catch |err| switch (err) {
         // Some providers report directory IDs but no usable regular-file
-        // IDs. The directory still gives the slot a stable key.
+        // IDs. The directory still gives the destination a stable key.
         error.IdentityUnsupported => null,
         else => return err,
     };
@@ -332,12 +332,12 @@ pub const Temporary = struct {
                 .EXIST => return error.DestinationExists,
                 .NOSYS, .OPNOTSUPP, .INVAL => return error.UnsupportedOperation,
                 .BUSY, .TXTBSY => return error.DestinationInUse,
-                else => return error.ReplacementFailed,
+                else => return refusal(dest),
             }
         }
         self.installed = true;
-        // Verification reopens the installed entry. On DrvFs the new name
-        // may be unavailable to open until the renamed descriptor closes.
+        // On DrvFs the new name may be unavailable to open until the renamed
+        // descriptor closes.
         self.file.close(io);
     }
     pub fn preparePermissions(self: Temporary, dest: Destination, replace: bool) !void {
@@ -349,12 +349,21 @@ pub const Temporary = struct {
             }
         else
             null;
-        if (current) |stat| if (stat.kind != .file) return error.DestinationChanged;
+        if (current) |stat| if (stat.kind != .file)
+            return if (stat.kind == .directory) error.DestinationIsFolder else error.DestinationChanged;
         const permissions = if (current) |stat| File.Permissions.fromMode(stat.permissions.toMode() & 0o777) else self.default_permissions.?;
         try self.file.setPermissions(io, permissions);
         try self.file.sync(io);
     }
 };
+
+/// Why the system refused to replace the destination, as far as it shows.
+fn refusal(dest: Destination) error{ DestinationIsFolder, DestinationReadOnly, ReplacementFailed } {
+    const stat = dest.parent.statFile(io, dest.leaf, .{ .follow_symlinks = false }) catch return error.ReplacementFailed;
+    if (stat.kind == .directory) return error.DestinationIsFolder;
+    // Elsewhere a read-only file can be replaced, so the flag explains nothing.
+    return if (os == .windows and windowsReadOnly(dest)) error.DestinationReadOnly else error.ReplacementFailed;
+}
 
 extern "c" fn realpath([*:0]const u8, ?[*]u8) ?[*:0]u8;
 extern "c" fn renameatx_np(c_int, [*:0]const u8, c_int, [*:0]const u8, c_uint) c_int;
@@ -398,6 +407,9 @@ fn macLeafKey(parent: std.posix.fd_t, leaf: [:0]const u8) ![]u8 {
 
 const share_all = 7;
 const win_invalid_handle: w.HANDLE = @ptrFromInt(std.math.maxInt(usize));
+extern "kernel32" fn GetFileAttributesW([*:0]const u16) callconv(.winapi) u32;
+extern "kernel32" fn FindFirstFileW([*:0]const u16, *FindData) callconv(.winapi) w.HANDLE;
+extern "kernel32" fn FindClose(w.HANDLE) callconv(.winapi) w.BOOL;
 extern "kernel32" fn GetFullPathNameW([*:0]const u16, u32, [*]u16, ?*[*]u16) callconv(.winapi) u32;
 extern "kernel32" fn CreateFileW([*:0]const u16, u32, u32, ?*anyopaque, u32, u32, ?w.HANDLE) callconv(.winapi) w.HANDLE;
 extern "kernel32" fn GetFileInformationByHandleEx(w.HANDLE, u32, *anyopaque, u32) callconv(.winapi) w.BOOL;
@@ -439,7 +451,43 @@ fn windowsFinal(handle: w.HANDLE, flags: u32) !?[]u16 {
     return try a.dupe(u16, buffer[0..len]);
 }
 
+const FindData = extern struct {
+    attributes: u32,
+    times: [3][2]u32,
+    size: [2]u32,
+    reparse_tag: u32,
+    reserved: u32,
+    name: [260]u16,
+    short_name: [14]u16,
+};
+
+/// The full name of a file as its folder lists it. The file is not opened, as
+/// Windows refuses to replace an open file. Null for a link, or if the folder
+/// cannot be listed.
+fn windowsListed(input: []const u8) !?[]u8 {
+    const folder = try windowsOpen(path.dirname(input) orelse return null, true);
+    defer w.CloseHandle(folder);
+    const final = try windowsFinal(folder, 0) orelse return null;
+    defer a.free(final);
+    const parent = try std.unicode.utf16LeToUtf8Alloc(a, final);
+    defer a.free(parent);
+    const name = try path.join(a, &.{ parent, path.basename(input) });
+    defer a.free(name);
+    const wide = try std.unicode.utf8ToUtf16LeAllocZ(a, name);
+    defer a.free(wide);
+    var found: FindData = undefined;
+    const search = FindFirstFileW(wide.ptr, &found);
+    if (search == win_invalid_handle) return if (w.GetLastError() == .FILE_NOT_FOUND) error.FileNotFound else null;
+    _ = FindClose(search);
+    // Links and junctions have the name-surrogate bit; cloud files do not.
+    if (found.attributes & 0x400 != 0 and found.reparse_tag & 0x20000000 != 0) return null;
+    const leaf = try std.unicode.utf16LeToUtf8Alloc(a, std.mem.sliceTo(&found.name, 0));
+    defer a.free(leaf);
+    return try path.join(a, &.{ parent, leaf });
+}
+
 fn windowsResolveExisting(input: []const u8) ![]u8 {
+    if (try windowsListed(input)) |name| return name;
     const handle = try windowsOpen(input, false);
     defer w.CloseHandle(handle);
     // A normalized handle name expands an 8.3 alias and follows reparse points.
@@ -471,7 +519,7 @@ fn windowsParentIdentity(parent: w.HANDLE, canonical: []const u8) !?Identity {
     return windowsIdentity(parent) catch |err| switch (err) {
         error.IdentityUnsupported => blk: {
             // Confirm that lack of a usable ID is a provider property. A
-            // broken query on one directory cannot change its slot's key.
+            // broken query on one directory cannot change its key.
             const start: usize = if (std.ascii.startsWithIgnoreCase(canonical, "\\\\?\\UNC\\")) blk2: {
                 const server_end = std.mem.indexOfScalarPos(u8, canonical, 8, '\\') orelse return error.DestinationIdentityUnavailable;
                 break :blk2 server_end + 1;
@@ -581,7 +629,7 @@ fn windowsInstall(file: File, dest: Destination, replace: bool) !void {
                 .SUCCESS => {},
                 .OBJECT_NAME_COLLISION => error.DestinationExists,
                 .SHARING_VIOLATION, .FILE_LOCK_CONFLICT => error.DestinationInUse,
-                .ACCESS_DENIED => if (try windowsDestinationOpen(dest)) error.DestinationInUse else error.ReplacementFailed,
+                .ACCESS_DENIED => if (try windowsDestinationOpen(dest)) error.DestinationInUse else refusal(dest),
                 .INVALID_PARAMETER, .INVALID_INFO_CLASS, .NOT_SUPPORTED, .NOT_IMPLEMENTED => error.UnsupportedOperation,
                 else => error.ReplacementFailed,
             };
@@ -594,10 +642,18 @@ fn windowsInstall(file: File, dest: Destination, replace: bool) !void {
     return switch (w.GetLastError()) {
         .ALREADY_EXISTS, .FILE_EXISTS => error.DestinationExists,
         .SHARING_VIOLATION, .LOCK_VIOLATION => error.DestinationInUse,
-        .ACCESS_DENIED => if (try windowsDestinationOpen(dest)) error.DestinationInUse else error.ReplacementFailed,
+        .ACCESS_DENIED => if (try windowsDestinationOpen(dest)) error.DestinationInUse else refusal(dest),
         .INVALID_FUNCTION, .NOT_SUPPORTED, .INVALID_PARAMETER => error.UnsupportedOperation,
         else => error.ReplacementFailed,
     };
+}
+
+/// The standard library's Windows `stat` reports no attributes.
+fn windowsReadOnly(dest: Destination) bool {
+    const wide = std.unicode.utf8ToUtf16LeAllocZ(a, dest.absolute) catch return false;
+    defer a.free(wide);
+    const attributes = GetFileAttributesW(wide.ptr);
+    return attributes != std.math.maxInt(u32) and attributes & 1 != 0;
 }
 
 fn windowsDestinationOpen(dest: Destination) !bool {

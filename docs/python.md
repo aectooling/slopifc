@@ -5,11 +5,15 @@ validation report as a dictionary. See [validation reports](validation-api.md)
 for outcomes, limits, and lifetime rules.
 
 A ctypes binding over a Zig shared library. Entities are views into the owning
-file and must not outlive it. Close files explicitly or use a context manager.
-If `KeyboardInterrupt` interrupts a file or geometry iterator's `close()`,
-retain the object and retry the close. Python finalization is best effort: an
-interruption before its retry guard is established, or another interruption
-during its retry, can leave a native allocation or iterator lease unreleased.
+file. Close files explicitly or use a context manager. After that, every read of
+the file, or of an entity from it, raises `RuntimeError("file is closed")`. So
+does an iteration that the close interrupts. `close()` returns at once: a read
+that is running on another thread finishes, and the native memory is freed with
+the last read or geometry iterator that uses it.
+If `KeyboardInterrupt` interrupts a geometry iterator's `close()`, retain the
+object and retry the close. Python finalization is best effort: an interruption
+before its retry guard is established, or another interruption during its retry,
+can leave a native allocation unreleased.
 
 The installable package lives in [`packages/python/`](../packages/python/).
 
@@ -56,20 +60,40 @@ for w in walls:
 
 `slopifc.open()` reads paths in Python and passes the bytes to the native
 parser, so the same code works on Linux, macOS, and Windows. It accepts string,
-bytes, and path-like paths. `slopifc.open_bytes()` parses an in-memory byte
+bytes, and path-like paths, also Windows paths of more than 260 characters.
+`slopifc.open_bytes()` parses an in-memory byte
 string.
+
+Opening indexes the records and does not parse every value. A malformed number,
+enumeration or nesting raises `RuntimeError` with the ID of the record when it is
+read, and `validate()` reports it. Damage to the file structure or to a string
+still fails at `open()`. Geometry with `diagnostics="best_effort"`, and
+`iter_geometry()` unless it is strict, leave out the products that
+[need a damaged record](geometry-diagnostics.md#damaged-values). Other geometry
+calls and `query_analytic()` raise `ValueError` with its ID. `psets()` and `table()`
+leave damaged or dangling items out and issue a warning with their number.
 
 ## Type and value behavior
 
 `File.by_type(name)` and `File.fast_by_type_ids(name)` include schema subtypes
 by default. Pass `include_subtypes=False` for exact-type lookup. Both methods
 match names without regard to case, keep source-file order, and return no
-duplicates. Unknown types return an empty result. On an
-[unsupported schema release](#unsupported-schema-releases), the default raises
+duplicates. A name that no supported schema has raises `ValueError`, also in
+`table()`, `psets()` and `GeometryOptions(entity_types=...)`. A type that only
+another supported schema has returns an empty result, so `by_type("IfcAlignment")`
+works on an IFC4 file. On an [unsupported schema release](#unsupported-schema-releases), the default raises
 `ValueError`.
 
 `Entity.is_a()` returns the concrete IFC type name. `Entity.is_a(name)` checks
-the concrete type and its IFC2X3, IFC4, or IFC4X3 ADD2 ancestors.
+the concrete type and its IFC2X3, IFC4, or IFC4X3 ADD2 ancestors. Like `by_type()`,
+it raises `ValueError` for a name that no supported schema has, and it is `False`
+for a type that only another supported schema has.
+
+Entities are equal, and have the same hash, when they come from the same open file
+and have the same Express ID. Every call that takes an ID also takes an entity of
+that file, or the decimal string that the JSON reports use. It raises `ValueError`
+for an entity of another file and for a number outside the unsigned 64-bit range,
+and `TypeError` for any other type.
 
 Entity attributes map to Python values as follows:
 
@@ -78,14 +102,67 @@ Entity attributes map to Python values as follows:
 | omitted or derived | `None` |
 | integer | `int` |
 | real | `float` |
-| decoded string | `str` |
-| enum | `str`, without surrounding dots |
+| decoded string | `str`. See below for text that is not UTF-8. |
+| boolean or logical | `True`, `False`, or `"UNKNOWN"` for `.U.` |
+| other enum | `str`, without surrounding dots |
 | reference | `Entity`, or `None` for a missing target. Lists retain the original positions. Explicit `by_id` lookups still raise `KeyError` on a miss. |
 | aggregate | `list` |
 | typed wrapper | immutable `TypedValue(type_name, values)` |
 
 `TypedValue.values` is always a tuple. Aggregates may contain nested
-aggregates and typed wrappers.
+aggregates and typed wrappers. Attribute reads, `get_info()`, `table()` and
+`psets()` give the same values, for parsed and edited models. STEP writes booleans
+like enumeration items, so `.T.`, `.F.` and `.U.` are read as such wherever they
+occur; no enumeration in a supported schema has an item with one of these names.
+
+Some files hold raw text in another encoding, although STEP does not allow it. Such
+bytes do not fail a read: Python keeps them as surrogate escapes. Get the text with
+the encoding the author used:
+
+```python
+name = wall.Name.encode("utf-8", "surrogateescape").decode("cp1252")
+```
+
+Writing the escaped string back raises `ValueError`, because the file that slopifc
+writes would not be valid either. Attributes that an edit does not touch keep
+their bytes.
+
+### Properties and columns
+
+Reading attributes one by one is slow on a large model. Two calls read many
+entities at once, from a parsed file or an `EditableFile`, without NumPy:
+
+```python
+with slopifc.open("model.ifc") as f:
+    psets = f.psets()                    # every IfcProduct
+    psets[42]["Pset_WallCommon"]["FireRating"]
+    f.psets("IfcWall")
+    f.psets([42, 43], include_type=False)
+    columns = f.table("IfcWall", ["GlobalId", "Name", "Tag"])
+    list(zip(columns["id"], columns["Name"]))
+```
+
+`psets()` returns `{id: {set name: {property name: value}}}`. The inner dicts
+follow IfcOpenShell's `get_psets`: values of the type come first, the product's
+own values replace them, and `"id"` is the ID of the set. Enumerated and list
+values are lists. Bounded, table, reference and complex properties are dicts with
+their attributes; complex ones have their members under `"properties"`. Booleans
+are `bool` and an unknown logical is `"UNKNOWN"`. Differences from IfcOpenShell:
+`"type"` is the upper-case name that `Entity.type` returns, references and units
+are Express IDs, reference properties are included, and only products, other
+objects and type objects have sets here, not materials or profiles.
+
+A property without a value is `None`, and it still hides the type's value. Sets
+without a name are merged under `""`. In IFC4X3 files the `Specification` of a
+property appears as `"Description"`.
+
+Both calls take a type name with its subtypes, Express IDs or entities of the same
+file. `table()` returns `"id"` and one list per column. Columns are attribute names,
+positions or `"type"`. Values are as in the table above, except that a reference
+is an Express ID and `None` stands in for an attribute the entity does not have.
+
+`query_semantics()` returns the same properties as nested JSON with units,
+measure types, provenance and materials. Use it for small selections.
 
 ### Unsupported schema releases
 
@@ -100,12 +177,12 @@ attributes and does not guess them from a similar release.
 | `by_id`, iteration, `entity[index]`, `entity.is_a()` | work |
 | `by_type()` and `fast_by_type_ids()` with `include_subtypes=False` | work |
 | `by_type(name)`, `fast_by_type_ids(name)` | raise `ValueError`, also for a type that has no subtypes |
-| `entity.is_a(name)` | compares the concrete type only, so `is_a("IfcProduct")` is `False` for a wall |
+| `entity.is_a(name)` | compares the concrete type only, so `is_a("IfcProduct")` is `False` for a wall, and so is any unknown name |
 | `by_guid(guid)` | returns `None` |
 | `entity.Name` and other named attributes | known only for some common types; the rest raise `AttributeError` and list positional names such as `_0` |
 | `validate()` | reports the unsupported schema in the `bind` phase |
-| `prepare_geometry()`, `iter_geometry()` (require NumPy) | raise `ValueError` |
-| `query_semantics()`, `query_analytic()` | raise `RuntimeError` |
+| `prepare_geometry()`, `iter_geometry()` (require NumPy), `query_analytic()` | raise `ValueError` |
+| `query_semantics()`, `psets()`, `table()` | raise `RuntimeError` |
 | `open_for_edit()`, `open_for_edit_bytes()` | raise `IfcEditError` |
 
 ```python
@@ -114,11 +191,12 @@ with slopifc.open("bridge.ifc") as model:  # FILE_SCHEMA(('IFC4X2'))
         print(wall.id, wall[2])
 ```
 
+
 ## Editing
 
 `slopifc.open_for_edit(path)`, `slopifc.open_for_edit_bytes(data)` and
 `slopifc.create(schema="IFC4", ...)` return an `EditableFile`: a native edit
-session over the [edit ABI v1](plans/ifc-write-edit-m5/bindings.md) in
+session over the [edit ABI v3](plans/ifc-write-edit-m5/bindings.md) in
 `include/slopifc_native.h`, which the wheel ships. Each method is atomic,
 publishes at most once and mirrors its `@slopifc/wasm` counterpart in
 snake_case (`set_attribute`, `set_property`, `add_property_set`, `undo`,
@@ -150,22 +228,27 @@ with slopifc.open_for_edit("input.ifc") as model:
   the TS `EditValue` JSON (`{"kind": "ref", "expressID": "9"}`); see
   `slopifc.edit_values`.
 - Failures raise `IfcEditError` (a `RuntimeError`) with a stable `code` and
-  the TS `IfcEditErrorDetails` fields in `details`. Subclasses include
+  the TS `IfcEditErrorDetails` fields in `details`. File errors name the path and
+  the cause, column errors the column. Subclasses include
   `StaleRevisionError`, `ReferencedEntityError` (every holder and target
-  pair), `UnsupportedOperationError`, `InstalledNotAcknowledgedError` and
-  `SupersededError`.
+  pair) and `UnsupportedOperationError`.
 - `save(path)` streams into a temporary beside the resolved destination,
-  renames it atomically and acknowledges the save; `no_replace=True` refuses
-  an existing file atomically. An `InstalledNotAcknowledgedError` carries the
-  installed `publication`, whose `receipt.mark_saved()` retries without
-  writing again. `save_buffered()`, `mark_saved()`, `release_save()` and
+  renames it atomically and marks the model saved; `no_replace=True` refuses
+  an existing file atomically. It returns the installed file's byte count and
+  SHA-256 as written; the file is not read again. After any error the old file
+  is in place and the model stays unsaved. Saves of one process take turns for
+  the destination check and the rename, also when their paths differ, and a
+  waiting save sees a cancellation when its turn comes. `save_buffered()`, `mark_saved()`, `release_save()` and
   `write_to(stream)` follow the TS `saveBuffered` protocol. The stream must
   return a positive byte count for each write. Short writes are retried.
   A write returning zero or `None`, a write exception or a failed flush raises
   `ExternalOutcomeUnknownError` and leaves the saved baseline alone.
 - `with model.transaction() as tx:` stages `create_typed`, `create_typed_at`,
   `reserve_ids` and `stage_attributes` and publishes once on exit. A staged
-  failure aborts the transaction even if caught inside the block.
+  failure aborts the transaction even if caught inside the block. A transaction
+  begun by hand and then dropped is aborted by the model's next call.
+- Mutation results carry the edit counters in `state`. `history_bytes` is only in
+  `get_state()`, because counting it takes longer as history grows.
   `apply_commands` runs ordered property and named commands in one staged
   transaction. Builders (`add_triangle_meshes`, `add_swept_solids`,
   `add_products`, `add_mapped_items`, `add_analytic_breps`) pin C-contiguous
@@ -194,12 +277,21 @@ compatibility promise. The `slopifc_geometry_*` exports have a separate
 [versioned geometry contract](native-geometry.md). `scripts/check-python-abi-symbols` checks each built
 native library against the functions the binding calls.
 
-The schema, entity-type and attribute-name string exports return an owned,
+The schema and attribute-name string exports return an owned,
 non-null string on success, including when the value is empty. Allocation
 failure returns null and sets `slopifc_last_error()` to `OutOfMemory`; a
 successful metadata call leaves the previous error unchanged. The Python binding raises
 `MemoryError` for that null result and releases successful results through
 the owned-holder operation.
+
+`slopifc_python_entity_type` borrows its string from the file, and
+`slopifc_python_text` returns short text in a buffer of the calling thread. Both
+return null for a missing entity or a closed file; the second also for every value
+that is not short text without NUL, which a descriptor query then reads.
+
+Calls that take about a microsecond go through `ctypes.PyDLL`, which keeps the GIL.
+Giving it up costs more than such a call, and beside a busy Python thread each read
+would wait up to 5 ms to get it back. Longer calls release it.
 
 Validation and georeferencing error text is copied into a caller-owned
 1024-byte buffer during the native call, so a reentrant Python signal handler
@@ -213,7 +305,7 @@ and sets `slopifc_last_error()`.
 first index selects an entity attribute and each later index selects a list or
 typed-wrapper child. It writes one caller-owned descriptor and allocates no
 memory. Text pointers borrow UTF-8 bytes from the open file and become invalid
-when `File.close()` runs.
+when the file is freed.
 
 The distributed wheels are 64-bit. The descriptor has 8-byte alignment and
 this layout:
@@ -232,13 +324,15 @@ this layout:
 | `binary_len` | 64-bit `size_t` | 64 |
 | `bit_length` | `uint64_t` | 72 |
 
-The descriptor size is 80 bytes. `slopifc_c_abi_version()` returns 6. Kind
+The descriptor size is 80 bytes. `slopifc_c_abi_version()` returns 8. Kind
 values are omitted 0, derived 1, integer 2, real 3, string 4, enum 5,
 reference 6, list 7, typed wrapper 8, and binary 9.
 Status 0 means success. Error statuses are null file 1, missing entity 2, empty
 path 3, invalid attribute 4, scalar child access 5, child out of range 6, and
-null output descriptor 7. The function clears the descriptor before returning
-an error.
+null output descriptor 7. A value that cannot be read gives 9 for malformed
+text and 10 for exhausted memory; `slopifc_last_error()` names the record. The
+function clears the descriptor before returning an error. `slopifc_entity_query_children` writes a range of the descriptors of one
+collection, or of the entity's attributes when the path is empty.
 
 Binary descriptors borrow `binary_ptr` from the open file and pair it with a
 significant bit length. Python copies that span and returns immutable
@@ -311,7 +405,7 @@ must be enabled. Set `include_normals=False` for position-only buffers and
 before tessellation. Types are unioned and include descendants by default;
 set `include_subtypes=False` for exact types. IDs, types and scopes intersect.
 Omit a filter (`None`) to leave it unrestricted; an empty list selects nothing.
-Missing IDs/types produce no matches, and repeated IDs do not duplicate output.
+IDs and types that the file does not have produce no matches, and repeated IDs do not duplicate output.
 Selection preserves unselected dependencies, including a selected wall's
 openings. Bounds and coordinate rebasing cover the selected geometry. Output
 keeps the existing batch order, independently of the order of supplied IDs.
@@ -378,9 +472,8 @@ native storage, with cleanup deferred if the model lock is contended. See
 Repeated representation maps remain instanced until the caller asks for placed
 meshes.
 
-Use a model from one thread at a time. Preparation and `File.close()` serialize
-with each other, and independent models may prepare concurrently. Existing
-parser queries are not a general thread-safe API.
+Reads of one file may run on several threads. Geometry preparation and
+`query_semantics()` take turns on one file; independent files run concurrently.
 
 The complete [geometry example](../examples/python/geometry.py) exports OBJ/MTL
 and can render a PNG preview. See [example commands](../examples/python/README.md).

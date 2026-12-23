@@ -171,7 +171,7 @@ export type ParserWorkerResponse = { revision?: number } & (
   | ({ type: 'editedGeometryStreamStep'; requestID: number; summary: StreamSummary | undefined } &
       ({ step: 'batch'; renderData: RenderDataWire } | { step: 'pending' | 'done' | 'cancelled'; renderData?: never }))
   | { type: 'editedGeometryStreamClosed'; requestID: number; summary: StreamSummary | undefined }
-  | { type: 'ready' }
+  | { type: 'ready'; version: string }
   | {
       type: 'progress'
       requestID?: number

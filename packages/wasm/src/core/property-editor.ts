@@ -1,16 +1,14 @@
 import {byogEditor, type IfcByogEditor} from './byog-editor.js'
-import { requireEditTarget, requireEditableType, attributeDescriptor, targetContext, validateAttributeInput, validateEditInput, editSchema, isSchemaSubtype } from './edit-validation.js'
+import { requireEditTarget, requireEditableType, attributeDescriptor, targetContext, validateAttributeInput, validateEditInput, isSchemaSubtype, type EditValidationContext } from './edit-validation.js'
 import { checkExpectedRevision, copyMutationOptions, createNamedEditor, type IfcMutationOptions, type IfcNamedEditor } from './named-editor.js'
-import type { IfcEntityStore } from './entities.types.js'
-import { copyArray, copyBytes, copyEditValue, copyText, editEntityId, encodeEditValue, validateEditString, type EditValue } from '../abi/edit-values.js'
+import { copyArray, copyBytes, copyEditValue, editEntityId, encodeEditValue, validateEditString, type EditValue } from '../abi/edit-values.js'
 import type { IfcAttributeEdit, IfcDeleteTarget } from '../snapshot/editing.types.js'
-import { builderAbortReason, type WasmRawApi } from '../abi/raw-api.js'
+import { type WasmRawApi } from '../abi/raw-api.js'
+import { builderAbortReason, copyMappedItemColumns, copyProductColumns, copySweptSolidColumns, encodeProductNames, productEntropyBytes, type IfcBuilderOptions, type IfcMappedItemColumns, type IfcMappedItemResult, type IfcProductColumns, type IfcProductResult, type IfcSweptSolidColumns, type IfcSweptSolidResult, brepEncoding, copyAnalyticBrepColumns, type IfcAnalyticBrepColumns, type IfcAnalyticBrepOptions, type IfcAnalyticBrepResult } from './builders.js'
 import { attributeBatchFailure, editErrorContext, IfcAbiError, IfcClosedModelError, IfcEnvironmentError, IfcError, IfcInvalidArgumentError, IfcInvalidStateError, IfcOutOfMemoryError, IfcStaleRevisionError, namedEditError, type IfcEditErrorDetails } from '../errors.js'
 import { abortReason, copyPrepareDeleteIndexOptions, DELETE_INDEX_CHUNK_ROWS, isPromiseLike, notifyObserver, type IfcDeleteIndexBudget, type IfcDeleteIndexInfo, type IfcPrepareDeleteIndexOptions } from './delete-index.js'
 import { copyPlacedProduct, encodeBootstrap, encodeHeaderStamp, encodePlacedProduct, encodeStoreys, type IfcAddStoreysOptions, type IfcBootstrapOptions, type IfcBootstrapResult, type IfcDeletePlanRow, type IfcHeaderStamp, type IfcPlacedProduct, type IfcProductDeletePlan, type IfcStorey } from './authoring.js'
 import type { IfcTriangleMeshColumns, IfcTriangleMeshOptions, IfcTriangleMeshResult } from './triangle-meshes.js'
-import { copyMappedItemColumns, copyProductColumns, copySweptSolidColumns, encodeProductNames, productEntropyBytes, type IfcBuilderOptions, type IfcMappedItemColumns, type IfcMappedItemResult, type IfcProductColumns, type IfcProductResult, type IfcSweptSolidColumns, type IfcSweptSolidResult } from './builders.js'
-import { brepEncoding, copyAnalyticBrepColumns, type IfcAnalyticBrepColumns, type IfcAnalyticBrepOptions, type IfcAnalyticBrepResult } from './builders.js'
 export type { EditValue } from '../abi/edit-values.js'
 /** @deprecated Use only-this or shared. Retained for existing viewer clients. */
 export type IfcLegacyPropertyScope = 'products' | 'shared-definition'
@@ -48,6 +46,7 @@ export type IfcDeleteOptions = IfcMutationOptions & {
   onIndexProgress?: (info: IfcDeleteIndexInfo) => void
 }
 import { bimEditor, type IfcBimEditor } from './bim-authoring.js'
+import { PULL_ID_SPAN, drawSaveOwner, copyPropertyEdits, copyAddPropertySet } from './property-copies.js'
 export interface IfcPropertyEditor extends IfcNamedEditor, IfcBimEditor, IfcByogEditor {
   /** Create a project, units, contexts and an optional spatial tree in one transaction. */
   bootstrap(options: IfcBootstrapOptions): IfcBootstrapResult
@@ -173,38 +172,6 @@ export interface IfcPropertyEditor extends IfcNamedEditor, IfcBimEditor, IfcByog
  */
 export type IfcPullSaveState = 'ready' | 'pending' | 'complete' | 'cancelled' | 'disposed' | 'failed' | 'released' | 'foreign'
 const PULL_SAVE_STATES: readonly (IfcPullSaveState | undefined)[] = [undefined, 'ready', 'pending', 'complete', 'cancelled', 'disposed', 'failed', 'foreign']
-/** Save tokens (pull and buffered) are `owner * 2^32 + id`: the native id is
- * per WASM instance, so two sessions can both issue id 1; the issuer tells
- * them apart. The SDK never accepts a bare id. */
-const PULL_ID_SPAN = 2 ** 32
-const PULL_OWNER_LIMIT = 2 ** 21
-// One counter per JavaScript realm, shared by every copy of the SDK loaded in
-// it (two installed versions, or two bundles): it lives on globalThis under a
-// registered symbol, not in this module. A worker is its own realm, so the
-// worker runs each save under the owner its caller drew (withCallerSaveOwner).
-const SAVE_OWNER_KEY = Symbol.for('slopifc.saveOwner.v1')
-const saveOwners = ((globalThis as Record<symbol, { next: number } | undefined>)[SAVE_OWNER_KEY] ??= { next: 1 })
-/** Set only inside withCallerSaveOwner, for the one save it runs. */
-let callerOwner: number | undefined
-/**
- * Internal to the SDK (the package exports map does not expose this module):
- * run one saveBuffered or beginSave under an owner drawn in the calling
- * realm. The worker uses it for the owner its session sent; no public option
- * lets a caller choose an owner, so two models never share one.
- */
-export function withCallerSaveOwner<T>(owner: number, run: () => T): T {
-  if (!Number.isInteger(owner) || owner < 1 || owner >= PULL_OWNER_LIMIT) throw new IfcInvalidArgumentError('A save needs the owner its caller drew.')
-  const previous = callerOwner
-  callerOwner = owner
-  try { return run() } finally { callerOwner = previous }
-}
-/** A new save issuer (pull or buffered), unique in this JavaScript realm,
- * across every SDK copy loaded in it. Sessions draw one per save on the
- * calling side, so worker and local tokens never collide. */
-export function allocatePullOwner(): number {
-  if (!Number.isSafeInteger(saveOwners.next) || saveOwners.next < 1 || saveOwners.next >= PULL_OWNER_LIMIT) throw new IfcInvalidStateError('Too many saves in this page. Reload it to save again.')
-  return saveOwners.next++
-}
 /** A pinned pull save (`beginSave`). */
 export interface IfcPullSave {
   /** Opaque: names this pull and the session that began it. */
@@ -258,38 +225,8 @@ function history(owner: IfcOwnerHistory | undefined): EditValue {
     return list([ref(owner.user), ref(owner.application), { kind: 'integer', value: owner.timestamp }])
   } catch (error) { return editErrorContext(error, { attributeName: 'OwnerHistory' }) }
 }
-function copyOwnerHistory(owner?: IfcOwnerHistory): IfcOwnerHistory | undefined {
-  if (typeof owner !== 'object' || owner === null) return owner
-  return { user: owner.user, application: owner.application, timestamp: owner.timestamp }
-}
-
-export function copyPropertyEdits(requests: readonly IfcPropertyEdit[]): IfcPropertyEdit[] {
-  const batch = copyArray(requests, request => ({ request, options: copyMutationOptions(request) }))
-  return batch.map(({ request, options }) => {
-    const { propertySet, property, products, value, createName, valueType, scope, ownerHistory } = request
-    return {
-      ...options, propertySet, property, products: copyArray(products), value: copyEditValue(value),
-      ...(createName === undefined ? {} : { createName }),
-      ...(valueType === undefined ? {} : { valueType }),
-      ...(scope === undefined ? {} : { scope }),
-      ...(ownerHistory === undefined ? {} : { ownerHistory: copyOwnerHistory(ownerHistory)! }),
-    }
-  })
-}
-
-export function copyAddPropertySet(request: IfcAddPropertySet): IfcAddPropertySet {
-  const options = copyMutationOptions(request)
-  const { products, name, properties, ownerHistory, randomBytes } = request
-  return {
-    ...options, products: copyArray(products), name: copyText(name) as string,
-    properties: copyArray(properties, property => ({ name: copyText(property.name) as string, value: copyEditValue(property.value) })),
-    ...(ownerHistory === undefined ? {} : { ownerHistory: copyOwnerHistory(ownerHistory)! }),
-    ...(randomBytes === undefined ? {} : { randomBytes: copyBytes(randomBytes, 'randomBytes') }),
-  }
-}
-
 /** Stateless adapter: revision/history/ownership live in Zig. */
-export function createPropertyEditor(raw: () => WasmRawApi, handle: number, assertEditable: () => void, changed: (relocated?: boolean, operation?: 'propertyValues' | 'undo' | 'redo' | 'clearHistory') => void = () => {}, context?: () => { entities: IfcEntityStore; schema: string }): IfcPropertyEditor {
+export function createPropertyEditor(raw: () => WasmRawApi, handle: number, assertEditable: () => void, changed: (relocated?: boolean, operation?: 'propertyValues' | 'undo' | 'redo' | 'clearHistory') => void = () => {}, context?: () => EditValidationContext): IfcPropertyEditor {
   let publishing = false
   // Automatic delete-index preparation runs one chunk per timer tick. An
   // explicit build owns the core builder; automatic steps then do nothing.
@@ -358,7 +295,7 @@ export function createPropertyEditor(raw: () => WasmRawApi, handle: number, asse
       return
     }
     const active = raw()
-    const table = editSchema(info.schema)
+    const { table } = info
     for (let productIndex = 0; productIndex < ids.length; productIndex += 1) {
       const rawId = ids[productIndex]!
       try {
@@ -418,10 +355,8 @@ export function createPropertyEditor(raw: () => WasmRawApi, handle: number, asse
     if (foreign(token)) throw foreignError(token, action)
     return pullParts(token)
   }
-  /** The SDK's owner for a new save: the caller realm's (worker), else a new one here. */
   const drawOwner = () => {
-    const issuer = callerOwner ?? allocatePullOwner()
-    callerOwner = undefined
+    const issuer = drawSaveOwner()
     issued.add(issuer)
     return issuer
   }
@@ -477,7 +412,7 @@ export function createPropertyEditor(raw: () => WasmRawApi, handle: number, asse
             ...targetContext(info, request.products[0]), requestIndex, productIndex: 0,
             propertyId: request.createName ? undefined : editEntityId(request.property), propertySetId: editEntityId(request.propertySet),
             propertyName: request.createName ?? singleValue?.getString('Name'), setName: propertySet?.getString('Name'),
-          }, expectedType ? { typeName: expectedType, kind: editSchema(info?.schema ?? 'IFC4')?.wrappers[expectedType.toUpperCase()] ?? expectedType } : undefined)
+          }, expectedType ? { typeName: expectedType, kind: info?.table?.wrappers[expectedType.toUpperCase()] ?? expectedType } : undefined)
           return list([products(request.products), ref(request.propertySet), request.createName === undefined ? ref(request.property) : { kind: 'string', value: request.createName }, request.value, { kind: 'integer', value: (request.scope === 'shared-definition' || request.scope === 'shared') ? 1n : 0n }, history(request.ownerHistory), request.valueType === undefined ? { kind: 'omitted' } : { kind: 'string', value: request.valueType }])
         } catch (error) {
           try { editErrorContext(error, { ...(error instanceof IfcError && error.entityId !== undefined ? {} : targetContext(context?.(), request.products[0])), requestIndex }) }
@@ -518,7 +453,7 @@ export function createPropertyEditor(raw: () => WasmRawApi, handle: number, asse
       return publish(copyMutationOptions(options), () => {
         const active = raw()
         const [removed, updated, retained, relationships] = active.editRemoveProducts(handle, targets, true)
-        const binding = context?.(), schema = editSchema(binding?.schema ?? '')
+        const binding = context?.(), schema = binding?.table
         const row = (id: bigint): IfcDeletePlanRow => {
           const entity = binding?.entities.get(id)
           const type = entity?.getTypeName() ?? 'IFC record'
@@ -812,7 +747,7 @@ export function createPropertyEditor(raw: () => WasmRawApi, handle: number, asse
         const binding = context?.()
         const entities = binding?.entities
         const entity = entities?.get(id)
-        if (binding && entity) requireEditableType(editSchema(binding.schema), entity.getTypeName(), id)
+        if (binding && entity) requireEditableType(binding.table, entity.getTypeName(), id)
         if (entity?.getTypeName().toUpperCase() !== 'IFCPROPERTYSET') throw new IfcInvalidArgumentError('Select an added occurrence property set.')
         const added = new Set(active.editDiff(handle, 'saved').records.filter(record => record.kind === 'added').map(record => record.expressID))
         const properties = entity.get(4)
@@ -846,7 +781,7 @@ export function createPropertyEditor(raw: () => WasmRawApi, handle: number, asse
           const info = context?.(), typeName = property.value.kind === 'typed' ? property.value.name : undefined
           try { validateEditString(property.name) }
           catch (error) { return editErrorContext(error, { ...targetContext(info, request.products[0]), requestIndex, propertyName: property.name, setName: request.name }) }
-          validateEditInput(property.value, info, { ...targetContext(info, request.products[0]), requestIndex, productIndex: 0, setName: request.name, propertyName: property.name }, typeName ? { typeName, kind: editSchema(info?.schema ?? 'IFC4')?.wrappers[typeName.toUpperCase()] ?? typeName } : undefined)
+          validateEditInput(property.value, info, { ...targetContext(info, request.products[0]), requestIndex, productIndex: 0, setName: request.name, propertyName: property.name }, typeName ? { typeName, kind: info?.table?.wrappers[typeName.toUpperCase()] ?? typeName } : undefined)
           return list([{ kind: 'string', value: property.name }, property.value])
         })), history(request.ownerHistory)]))
         return publish(request, () => {

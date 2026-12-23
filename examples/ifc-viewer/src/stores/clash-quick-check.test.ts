@@ -65,9 +65,9 @@ it('accumulates changed products across coalesced installs, waits for a current 
   expect(detectClashes).toHaveBeenCalledTimes(1)
   const { setA, setB, workBudget, maxFindings, memoryLimitBytes, strictComplete } = detectClashes.mock.calls[0][0]!
   expect({ workBudget, maxFindings, memoryLimitBytes, strictComplete }).toEqual({ workBudget: 10_000_000, maxFindings: 100, memoryLimitBytes: 64 * 1024 * 1024, strictComplete: false })
-  expect(setA).toEqual([{ expressIds: [1, 9] }])
+  expect(setA).toEqual([{ expressIDs: [1, 9] }])
   // Wall 2 lies within clearance + 0.5 m of wall 1; walls 3 and 4 do not.
-  expect(setB).toEqual([{ expressIds: [1, 9, 2] }])
+  expect(setB).toEqual([{ expressIDs: [1, 9, 2] }])
   await vi.waitFor(() => expect(useClashStore.getState().chip).toEqual({ kind: 'resolved', count: 1 }))
   expect(status()).toEqual({ k12: 'resolved', k34: 'new' })
   // Drained: another publish runs nothing.

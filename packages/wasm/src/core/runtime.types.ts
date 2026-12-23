@@ -34,6 +34,9 @@ export interface CreateSlopIfcOptions {
 /** Byte sources accepted by {@link SlopIfcRuntime.open}. */
 export type IfcSource = File | Blob | ArrayBuffer | Uint8Array
 
+/** The part of a runtime that runs on the calling thread and needs no worker. */
+export type SlopIfcEngine = Pick<SlopIfcRuntime, 'open' | 'createModel' | 'convert' | 'detectClashes'>
+
 /**
  * A compiled slopifc module.
  *
@@ -72,12 +75,12 @@ export interface SlopIfcRuntime {
   ): Promise<IfcModelSession>
   /** Bootstrap a clean IFC4 session and return the baseline bytes it opened. */
   createSession(bootstrap: IfcBootstrapOptions, options?: OpenSessionOptions): Promise<{ session: IfcModelSession; source: Blob }>
+  detectClashes(models: readonly import('./clash.types.js').IfcClashModel[], options?: import('../core/clash.types.js').IfcClashOptions): Promise<import('../core/clash.types.js').IfcClashReportSummaryAndRows>
   /**
    * M7 C1b: compare two independent IFC files with the v1 contract. Opens a
    * dedicated session on `from` (a parser worker by default in a window),
    * streams `to` into the same owner and runs the C1a engine there. The
    * report owns the session; `release()` disposes it.
    */
-  detectClashes(models: readonly import('./clash.types.js').IfcClashModel[], options?: import('../core/clash.types.js').IfcClashOptions): Promise<import('../core/clash.types.js').IfcClashReportSummaryAndRows>
   compare(request: import('./compare.js').IfcFileCompareRequest): Promise<import('./compare.js').IfcCompareReport>
 }

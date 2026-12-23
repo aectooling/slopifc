@@ -694,7 +694,7 @@ pub const Edge = struct {
     from: u32,
     to: u32,
 
-    fn undirected(_: void, x: Edge, y: Edge) bool {
+    pub fn undirected(_: void, x: Edge, y: Edge) bool {
         const a = [2]u32{ @min(x.from, x.to), @max(x.from, x.to) };
         const b = [2]u32{ @min(y.from, y.to), @max(y.from, y.to) };
         return if (a[0] != b[0]) a[0] < b[0] else a[1] < b[1];

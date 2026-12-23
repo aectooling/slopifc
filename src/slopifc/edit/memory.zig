@@ -1,11 +1,12 @@
-//! Edit metadata size classes and shared exact-page allocations for edits,
-//! transfers and streamed saves. Body pages never enter the size classes.
-//! Keeping this allocator separate leaves immutable allocation policy unchanged
-//! and makes reclamation's no-allocation headroom query exact and inspectable.
+//! Edit metadata size classes over the shared page heap, plus whole-page
+//! allocations for edits, transfers and streamed saves. Body pages never enter
+//! the size classes. Keeping metadata in its own classes makes reclamation's
+//! no-allocation headroom query exact and inspectable.
 const std = @import("std");
+const page_heap = @import("../wasm/page_heap.zig");
 pub const is_wasm = @import("builtin").target.cpu.arch == .wasm32;
-pub const page: u64 = 65536;
-pub var maximum_pages: u32 = 65535;
+pub const page: u64 = page_heap.page_bytes;
+const page_alignment: std.mem.Alignment = .fromByteUnits(page_heap.page_bytes);
 pub var last_request: usize = 0;
 /// Non-allocation resource/size limits have no failed allocation request.
 /// WASM failure diagnostic. Native owners report errors per operation and
@@ -17,68 +18,29 @@ pub fn unknownOutOfMemory() error{OutOfMemory} {
     if (is_wasm) last_request = 0;
     return error.OutOfMemory;
 }
-pub var requested_current: u64 = 0;
-pub var requested_peak: u64 = 0;
-pub var grow_calls: u64 = 0;
-pub var grown_bytes: u64 = 0;
 pub const Clock = *const fn () f64;
 pub var bulk_clock: ?Clock = null;
 pub var bulk_grow_ms: f64 = 0;
-const reserve_step = 1024;
-var bulk_step: u16 = 0;
-// Free runs hold their own list nodes. Page indices and counts are u32 so
-// their sum can represent the end of the final page in a 4 GiB memory.
-const Run = struct { pages: u32, next: u32, planned: u32 = 0 };
-var free_pages: u32 = 0;
 
-fn pagePtr(first: u32) [*]u8 {
-    return @ptrFromInt(@as(usize, first) * @as(usize, page));
+/// The declared maximum of the instance's memory, which WASM cannot inspect.
+pub fn setMaximumPages(pages: u32) void {
+    page_heap.heap.maximum_pages = @min(pages, 65535);
 }
-fn run(first: u32) *Run {
-    return @ptrCast(@alignCast(pagePtr(first)));
+pub fn growCalls() u64 {
+    return if (is_wasm) page_heap.heap.grow_calls else 0;
 }
 pub fn committedSlack() u64 {
-    var pages: u64 = 0;
-    var first = free_pages;
-    while (first != 0) : (first = run(first).next) pages += run(first).pages;
-    return pages * page;
+    return if (is_wasm) page_heap.heap.freeBytes() else 0;
 }
+/// Reserve a bulk edit of known size in few steps.
 pub fn setBulkBound(bytes: u64) void {
-    bulk_step = @intCast(@min(reserve_step, @divCeil(bytes, page)));
-}
-
-fn returnRun(first: u32, pages: u32) void {
-    var previous: u32 = 0;
-    var link = &free_pages;
-    while (link.* != 0 and link.* < first) {
-        previous = link.*;
-        link = &run(previous).next;
-    }
-    const following = link.*;
-    std.debug.assert((previous == 0 or previous + run(previous).pages <= first) and
-        (following == 0 or first + pages <= following));
-    const merged: Run = if (following != 0 and first + pages == following)
-        .{ .pages = pages + run(following).pages, .next = run(following).next }
-    else
-        .{ .pages = pages, .next = following };
-    if (previous != 0 and previous + run(previous).pages == first) {
-        run(previous).pages += merged.pages;
-        run(previous).next = merged.next;
-    } else {
-        run(first).* = merged;
-        link.* = first;
-    }
+    page_heap.heap.bulk_step = @intCast(@min(1024, @divCeil(bytes, page)));
 }
 
 pub fn releasePages(bytes: []u8) void {
     std.debug.assert(is_wasm and bytes.len != 0 and bytes.len % page == 0 and @intFromPtr(bytes.ptr) % page == 0);
-    returnRun(@intCast(@intFromPtr(bytes.ptr) / page), @intCast(bytes.len / page));
+    page_heap.allocator.rawFree(bytes, page_alignment, 0);
 }
-// Test/measurement seams, never exported by the production ABI.
-pub var fail_after: ?usize = null;
-pub var allocation_calls: usize = 0;
-pub var fail_grow_after: ?usize = null;
-pub var grow_attempts: usize = 0;
 const class_count = 29; // 8 .. 2^31 bytes
 const small_class_count = 13;
 const large_class_count = class_count - small_class_count;
@@ -107,128 +69,68 @@ fn bytesToPageEnd(address: usize) usize {
     return @as(usize, page) - address % @as(usize, page);
 }
 
-pub fn checkpoint(n: usize) bool {
-    const call = allocation_calls;
-    allocation_calls += 1;
-    if (fail_after) |limit| if (call >= limit) {
-        last_request = n;
-        return false;
-    };
-    return true;
-}
 pub fn grow(bytes: usize) ?[*]u8 {
-    const call = grow_attempts;
-    grow_attempts += 1;
-    if (fail_grow_after) |limit| if (call >= limit) {
-        last_request = bytes;
-        return null;
-    };
     if (!is_wasm) unreachable;
     std.debug.assert(bytes != 0 and bytes % page == 0);
-    const pages: u32 = @intCast(bytes / page);
-    const current: u32 = @intCast(@wasmMemorySize(0));
-    var link = &free_pages;
-    var best: ?*u32 = null;
-    var adjacent: u32 = 0;
-    var tail: *u32 = undefined;
-    while (link.* != 0) {
-        const entry = run(link.*);
-        if (entry.pages >= pages and (best == null or entry.pages < run(best.?.*).pages)) best = link;
-        if (link.* + entry.pages == current) {
-            adjacent = entry.pages;
-            tail = link;
-        }
-        link = &entry.next;
-    }
-    if (best) |slot_ptr| {
-        const first = slot_ptr.*;
-        const entry = run(first).*;
-        if (entry.pages == pages) {
-            slot_ptr.* = entry.next;
-        } else {
-            const rest = first + pages;
-            run(rest).* = .{ .pages = entry.pages - pages, .next = entry.next };
-            slot_ptr.* = rest;
-        }
-        return pagePtr(first);
-    }
-    const available = maximum_pages -| current;
-    const missing = pages - adjacent;
-    if (missing > available) {
-        last_request = bytes;
-        return null;
-    }
-    const request = @max(missing, @min(bulk_step, available));
     const start = if (bulk_clock) |clock| clock() else 0;
-    grow_calls += 1;
-    var first = @wasmMemoryGrow(0, request);
-    var committed = request;
-    // A raw host may declare a lower limit than the SDK's configured limit.
-    if (first == -1 and request != missing) {
-        grow_calls += 1;
-        first = @wasmMemoryGrow(0, missing);
-        committed = missing;
-    }
+    const pages = page_heap.allocator.rawAlloc(bytes, page_alignment, 0);
     if (bulk_clock) |clock| bulk_grow_ms += clock() - start;
-    if (first == -1) {
-        last_request = bytes;
-        return null;
-    }
-    grown_bytes += @as(u64, committed) * page;
-    const first_page = @as(u32, @intCast(first)) - adjacent;
-    if (adjacent != 0) tail.* = 0;
-    if (committed > missing) returnRun(first_page + pages, committed - missing);
-    return pagePtr(first_page);
+    if (pages == null) last_request = bytes;
+    return pages;
 }
 pub fn availableBytes() u64 {
     if (!is_wasm) return std.math.maxInt(u64);
-    return (maximum_pages -| @as(u64, @wasmMemorySize(0))) * page + committedSlack();
+    return @as(u64, page_heap.heap.headroom()) * page + committedSlack();
 }
 
-/// Simulate best-fit page allocations without allocating or changing ownership.
-/// Each free run has a scratch count initialized at the start of every plan.
+/// Simulate the heap's page allocations without allocating: best fit among
+/// the holes, then the end of memory with everything it can still grow by.
+/// Each hole has a scratch count initialized at the start of every plan.
 pub const PagePlan = struct {
-    current: u32,
+    /// Pages left at the end of memory, committed or not.
+    tail: u32,
     spent: u32 = 0,
     available_on_failure: ?u64 = null,
 
     pub fn init() ?PagePlan {
-        const current: u32 = @intCast(@wasmMemorySize(0));
-        if (free_pages == 0) return null;
-        const first_run = run(free_pages);
-        if (first_run.next == 0 and (free_pages + first_run.pages == current or current >= maximum_pages)) return null;
-        var first = free_pages;
-        while (first != 0) : (first = run(first).next) run(first).planned = run(first).pages;
-        return .{ .current = current };
+        const heap = page_heap.heap;
+        const end = heap.memory.size();
+        var plan: PagePlan = .{ .tail = heap.headroom() };
+        var holes = false;
+        var first = heap.free_runs;
+        while (first != 0) : (first = heap.run(first).next) {
+            const entry = heap.run(first);
+            if (first + entry.pages == end) {
+                entry.planned = 0;
+                plan.tail += entry.pages;
+            } else {
+                entry.planned = entry.pages;
+                holes = true;
+            }
+        }
+        // Without holes all free pages are contiguous and a sum is exact.
+        return if (holes) plan else null;
     }
 
     pub fn take(self: *PagePlan, bytes: usize) void {
+        if (!is_wasm) unreachable;
         if (self.available_on_failure != null) return;
         std.debug.assert(bytes != 0 and bytes % page == 0);
         const pages: u32 = @intCast(bytes / page);
-        var first = free_pages;
-        var best: ?*Run = null;
-        var adjacent: ?*Run = null;
-        var largest: u32 = 0;
-        while (first != 0) : (first = run(first).next) {
-            const entry = run(first);
-            if (entry.planned >= pages and (best == null or entry.planned < best.?.planned)) best = entry;
-            if (first + entry.pages == self.current) adjacent = entry;
-            largest = @max(largest, entry.planned);
+        const heap = page_heap.heap;
+        var best: ?*u32 = null;
+        var largest = self.tail;
+        var first = heap.free_runs;
+        while (first != 0) : (first = heap.run(first).next) {
+            const planned = &heap.run(first).planned;
+            if (planned.* >= pages and (best == null or planned.* < best.?.*)) best = planned;
+            largest = @max(largest, planned.*);
         }
-        if (best) |entry| {
-            entry.planned -= pages;
-        } else {
-            const trailing = if (adjacent) |entry| entry.planned else 0;
-            const headroom = maximum_pages -| self.current;
-            const missing = pages - trailing;
-            if (missing > headroom) {
-                self.available_on_failure = @as(u64, self.spent + @max(largest, headroom + trailing)) * page;
-                return;
-            }
-            if (adjacent) |entry| entry.planned = 0;
-            self.current += missing;
-        }
+        const source = best orelse if (self.tail >= pages) &self.tail else {
+            self.available_on_failure = @as(u64, self.spent + largest) * page;
+            return;
+        };
+        source.* -= pages;
         self.spent += pages;
     }
 };
@@ -239,7 +141,6 @@ fn pageCapacity(n: usize) ?usize {
     return rounded / page_bytes * page_bytes;
 }
 fn allocPages(_: *anyopaque, n: usize, alignment: std.mem.Alignment, _: usize) ?[*]u8 {
-    if (!checkpoint(n)) return null;
     const bytes = pageCapacity(n) orelse {
         last_request = n;
         return null;
@@ -316,7 +217,6 @@ fn nextFree(address: usize) usize {
     return @as(*const usize, @ptrFromInt(address)).*;
 }
 fn alloc(_: *anyopaque, n: usize, alignment: std.mem.Alignment, _: usize) ?[*]u8 {
-    if (!checkpoint(n)) return null;
     const size = slot(n, alignment) orelse {
         last_request = 0;
         return null;
@@ -336,16 +236,12 @@ fn alloc(_: *anyopaque, n: usize, alignment: std.mem.Alignment, _: usize) ?[*]u8
         break :small @ptrFromInt(cursor);
     } else grow(size) orelse return null;
     if (c >= small_class_count) funded_large.set(c - small_class_count);
-    requested_current += n;
-    requested_peak = @max(requested_peak, requested_current);
     return ptr;
 }
 fn resize(_: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, n: usize, _: usize) bool {
     // Growth uses alloc/copy/free, matching cost() even within a size class.
     if (n > bytes.len) return false;
-    if (slot(n, alignment) != slot(bytes.len, alignment)) return false;
-    requested_current -= bytes.len - n;
-    return true;
+    return slot(n, alignment) == slot(bytes.len, alignment);
 }
 fn remap(ctx: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, n: usize, ret: usize) ?[*]u8 {
     return if (resize(ctx, bytes, alignment, n, ret)) bytes.ptr else null;
@@ -354,7 +250,6 @@ fn free(_: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, _: usize) void
     const c = class(slot(bytes.len, alignment).?);
     @as(*usize, @ptrCast(@alignCast(bytes.ptr))).* = freeHead(c);
     setFreeHead(c, @intFromPtr(bytes.ptr));
-    requested_current -= bytes.len;
 }
 pub const allocator: std.mem.Allocator = .{ .ptr = @ptrFromInt(1), .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
 

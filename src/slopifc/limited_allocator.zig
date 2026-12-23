@@ -8,6 +8,10 @@ pub const LimitedAllocator = struct {
     active_bytes: usize = 0,
     high_water_bytes: usize = 0,
     last_failure_was_limit: bool = false,
+    /// Unlike the flag above, these stay set until their owner clears them, so
+    /// a refusal that the caller recovered from is still visible afterwards.
+    limit_refused: bool = false,
+    child_refused: bool = false,
 
     pub fn init(child: std.mem.Allocator, limit_bytes: usize) LimitedAllocator {
         return .{ .child = child, .limit_bytes = limit_bytes };
@@ -39,10 +43,12 @@ pub const LimitedAllocator = struct {
         self.last_failure_was_limit = false;
         if (!self.reserve(len)) {
             self.last_failure_was_limit = true;
+            self.limit_refused = true;
             return null;
         }
         return self.child.rawAlloc(len, alignment, return_address) orelse {
             self.release(len);
+            self.child_refused = true;
             return null;
         };
     }

@@ -28,6 +28,57 @@ The last wall exceeds the 64 MiB of scratch memory for one item. It keeps its
 uncut mesh with an `opening_fallback` / `resource_limit` record, and strict
 preparation rejects it.
 
+## Slabs with many holes
+
+A profile or a flat face with holes is triangulated by joining every hole to the
+outline and cutting off ears. The search for the joins grows with the cube of the
+number of holes, so above a fixed amount of work the triangulator of the boolean
+evaluation takes over. It sweeps over the holes once. Both give the same area with
+the same number of triangles; below that point nothing changed.
+
+One slab, single-threaded, best of five runs in December 2026 (Windows x64,
+ReleaseFast). A round hole of 0.1 m radius has 63 corners, in the brep 24. "Lost"
+means that the slab was missing and reported, "filled" that it had lost its holes.
+
+| Slab | Holes | Before | Now |
+|---|---:|---:|---:|
+| Profile with voids | 99 square | 13 ms | 13 ms |
+| | 100 square | lost | 13 ms |
+| | 1,000 square | lost | 29 ms |
+| | 30 round | lost | 3 ms |
+| | 1,000 round | lost | 366 ms |
+| Opening elements | 1,000 square | lost | 34 ms |
+| | 1,000 round | lost | 400 ms |
+| Faceted brep | 1,000 square | filled | 65 ms |
+| | 1,000 round | filled | 291 ms |
+
+One face can have 100,000 corners, and the work for it is limited. How many
+holes fit depends on their corners and their arrangement. Measured for one slab
+with its holes in a square grid:
+
+| Holes | Corners each | Profile cuts | Profile fails | Face cuts | Face fails |
+|---|---:|---:|---:|---:|---:|
+| Square | 4 | 5,000 | 6,000 | 5,041 | 6,084 |
+| Round | 24 | 2,000 | 2,500 | 2,025 | 2,500 |
+| Round | 63 | 1,330 | 1,369 | 1,225 | 1,296 |
+
+Holes in few long rows reach the limit earlier: 5,000 slots of 0.1 m by 0.8 m in
+rows of 500 are too many, in a square grid 6,000 fit. A concave outline can have
+3,100 corners beside its holes, but not 3,200.
+
+An extruded profile above the limit is left out with the reason
+`resource_limit`. A face of a faceted element only loses its holes, which is
+reported as `face_void_fallback`, and the other faces keep theirs. The working
+memory of a face is freed after it and is apart from the memory of its product,
+so one brep can have several such faces: 40 plates with 625 square holes each
+fit, 60 do not.
+That product limit is reached earlier in WebAssembly, where two plates with 1,024
+round holes of 48 corners each are already lost.
+
+On a tilted slab, rounding can make the caps of slots a few millimetres wide
+invalid. Such a slab is left out as before when it has too many holes for the
+first of the two searches.
+
 ## Sample models
 
 Products from the public web-ifc sample models that needed the most triangles:

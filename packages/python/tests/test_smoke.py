@@ -1,13 +1,16 @@
 """End-to-end smoke paths through the Python binding. Core behaviour is tested in Zig."""
 import ctypes
+import gc
+import hashlib
 import io
+import os
 from pathlib import Path
 import re
 
 import pytest
 import slopifc
 from slopifc import _edit_abi as abi
-from slopifc.geometry import _Descriptor, _Span
+from slopifc.geometry import _Descriptor, _Options, _Span
 
 ROOT = Path(__file__).resolve().parents[3]
 WALL = ROOT / "testdata/wall_with_opening.ifc"
@@ -16,9 +19,9 @@ HEADER = (ROOT / "include/slopifc_native.h").read_text(encoding="utf-8")
 
 # sizeof() from include/slopifc_native.h on 64-bit targets.
 EDIT_SIZES = {
-    "Options": 48, "AttributeEdit": 48, "State": 96, "Change": 48, "ClearPreflight": 40, "ResultView": 232,
+    "Options": 48, "AttributeEdit": 48, "State": 88, "Change": 48, "ClearPreflight": 40, "ResultView": 232,
     "Cursor": 48, "ReadRow": 56, "ReadView": 104, "ErrorView": 304, "BrepColumns": 544, "PathIdentityView": 120,
-    "PathTimings": 64, "PathOutcomeView": 216, "HelperOptions": 56, "OwnerHistory": 40, "PropertyEdit": 160,
+    "PathTimings": 32, "PathOutcomeView": 144, "HelperOptions": 56, "OwnerHistory": 40, "PropertyEdit": 160,
     "SingleValue": 40, "AddPropertySet": 136, "MembershipEdit": 56, "Route": 24, "Created": 32,
     "HelperView": 96, "Referrer": 40, "ReferrerView": 40, "ReferenceIndexInfo": 80, "NamedOptions": 56,
     "NamedAttributeEdit": 96, "NamedPropertyOptions": 128, "DeleteIndexBudget": 48, "DeleteIndexInfo": 64,
@@ -31,7 +34,7 @@ EDIT_SIZES = {
 def test_ctypes_layouts_and_statuses_match_the_header():
     for name, size in EDIT_SIZES.items():
         assert ctypes.sizeof(getattr(abi, name)) == size, name
-    assert ctypes.sizeof(_Span) == 16 and ctypes.sizeof(_Descriptor) == 488
+    assert ctypes.sizeof(_Span) == 16 and ctypes.sizeof(_Descriptor) == 512 and ctypes.sizeof(_Options) == 64
     block = HEADER.split("enum {\n SLOPIFC_EDIT_OK = 0,")[1].split("};")[0]
     statuses = {int(v): n.lower() for n, v in re.findall(r"SLOPIFC_EDIT_([A-Z_0-9]+) = (\d+)", "SLOPIFC_EDIT_OK = 0," + block)}
     assert {k: ("entity_referenced" if v == "referrers_blocked" else v) for k, v in statuses.items()} == abi.STATUS_NAMES
@@ -47,12 +50,12 @@ def test_named_reads_match_positional_without_building_a_name_map():
         assert wall.ObjectPlacement.id == wall[5].id
         assert model.by_id(30).Coordinates == [1.5, 0.0, 0.5]
         assert model.by_id(12).Items[0].id == 11
-        assert wall._names is None
+        assert not any("WALL" in type_name.upper() for type_name, _ in model._attribute_names)
         for name in ("Name\x00extra", "name", "PredefinedType"):
             with pytest.raises(AttributeError):
                 getattr(wall, name)
         assert wall.Name == "Wall"
-    with pytest.raises(AttributeError):
+    with pytest.raises(RuntimeError, match="file is closed"):
         _ = wall.Name
 
 
@@ -350,12 +353,18 @@ END-ISO-10303-21;
             g = f.prepare_geometry(workers=workers)
             assert len(g.instances) == 64
             assert 36 not in g.entities.express_ids[g.instances.entity_indices]
+            assert g.products == slopifc.ProductCounts(with_body=65, emitted=64, left_out=1)
+        with f.iter_geometry(workers=4) as batches:
+            each = [batch.products for batch in batches]
+            assert batches.products == slopifc.ProductCounts(65, 64, 1)
+        assert sum(p.emitted for p in each) == 64
         g = f.prepare_geometry(slopifc.GeometryOptions(diagnostics="best_effort", diagnostic_capacity=10))
         assert any(r["product_id"] == "36" and r["reason"] == "invalid_geometry"
                    for r in g.report["records"])
         with pytest.raises(slopifc.GeometryError) as exc:
             f.prepare_geometry(slopifc.GeometryOptions(diagnostics="strict"))
         assert exc.value.report["failure_product_id"] == "36"
+        assert str(exc.value) == "geometry preparation failed: IncompleteGeometry"
 
 
     # A multi-item assembly can still display the paired sheets as
@@ -368,6 +377,69 @@ END-ISO-10303-21;
                    for r in g.report["records"])
         with pytest.raises(slopifc.GeometryError):
             f.prepare_geometry(slopifc.GeometryOptions(diagnostics="strict"))
+
+
+def _columns(count):
+    data = COLUMN.read_text()
+    data = data[:data.rindex("ENDSEC;")]
+    for i in range(1, count):
+        n = 100 * i
+        data += f"""
+#{n}=IFCCARTESIANPOINT(({i}.,0.,0.));
+#{n+1}=IFCAXIS2PLACEMENT3D(#{n},$,$);
+#{n+2}=IFCLOCALPLACEMENT($,#{n+1});
+#{n+3}=IFCEXTRUDEDAREASOLID(#15,#7,#16,{3+i%7}.);
+#{n+4}=IFCSHAPEREPRESENTATION(#8,'Body','SweptSolid',(#{n+3}));
+#{n+5}=IFCPRODUCTDEFINITIONSHAPE($,$,(#{n+4}));
+#{n+6}=IFCCOLUMN('C{i}',#5,'Column',$,$,#{n+2},#{n+5},$);
+"""
+    return (data + "ENDSEC;\nEND-ISO-10303-21;").encode()
+
+
+@pytest.mark.parametrize("selected", [False, True])
+@pytest.mark.parametrize("diagnostics", ["off", "best_effort", "strict"])
+def test_workers_do_not_change_snapshots_reports_or_batches(selected, diagnostics):
+    np = pytest.importorskip("numpy")
+
+    def same(a, b):
+        assert a.report == b.report and a.products == b.products
+        assert len(a.vertex_chunks) == len(b.vertex_chunks) and len(a.index_chunks) == len(b.index_chunks)
+        for x, y in zip(a.vertex_chunks + a.index_chunks, b.vertex_chunks + b.index_chunks):
+            assert x.tobytes() == y.tobytes()
+        for table in ("geometries", "instances", "batches", "entities"):
+            for name, column in vars(getattr(a, table)).items():
+                np.testing.assert_array_equal(column, getattr(getattr(b, table), name))
+        np.testing.assert_array_equal(a.world_from_model, b.world_from_model)
+
+    with slopifc.open_bytes(_columns(200)) as f:
+        ids = [100 * i + 6 for i in range(1, 200, 2)] if selected else None
+        options = slopifc.GeometryOptions(express_ids=ids, diagnostics=diagnostics,
+                                          diagnostic_capacity=0 if diagnostics == "off" else 8)
+        limits = slopifc.GeometryBatchOptions(target_bytes=16 * 1024)
+        serial = f.prepare_geometry(options, workers=1)
+        assert serial.products == slopifc.ProductCounts(*(100, 100) if selected else (200, 200), 0)
+        with f.iter_geometry(options, batches=limits, workers=1) as batches:
+            pulls = list(batches)
+            totals, report = batches.products, batches.report
+        assert len(pulls) > 2 and totals == serial.products
+        for workers in (None, 2, 8):
+            same(f.prepare_geometry(options, workers=workers), serial)
+            with f.iter_geometry(options, batches=limits, workers=workers) as batches:
+                again = list(batches)
+                assert batches.products == totals and batches.report == report
+            assert len(again) == len(pulls)
+            for a, b in zip(again, pulls):
+                same(a, b)
+
+
+@pytest.mark.parametrize("workers", [0, 33, True, 2.0])
+def test_workers_are_validated(workers):
+    pytest.importorskip("numpy")
+    with slopifc.open(WALL) as model:
+        with pytest.raises(ValueError, match="workers"):
+            model.prepare_geometry(workers=workers)
+        with pytest.raises(ValueError, match="workers"):
+            model.iter_geometry(workers=workers)
 
 
 def test_filled_rectangular_composite_and_bounded_clip():
@@ -481,7 +553,9 @@ def test_edit_save_and_reopen(tmp_path):
                                 "properties": [{"name": "Status", "value": slopifc.TypedValue("IFCLABEL", ("Checked",))}]})
         with pytest.raises(slopifc.ReferencedEntityError):
             model.delete([20])
-        model.save(path)
+        saved = model.save(path)
+        assert not model.get_state().dirty
+        assert (saved.byte_count, saved.sha256) == (path.stat().st_size, hashlib.sha256(path.read_bytes()).hexdigest())
     with slopifc.open(path) as reopened:
         assert reopened.by_id(20).Name == "Renamed wall"
         [pset] = [s for s in reopened.by_type("IfcPropertySet") if s.Name == "Smoke"]
@@ -541,6 +615,96 @@ def test_material_indices_are_checked_before_ctypes_narrowing():
             model.place_geometry(dict(asset, materials=[index]), storey_id=storey, name="Valid")
 
 
+def test_small_batches_share_storage_and_survive_undo_and_clear():
+    corners = [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]]
+    faces = [[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]]
+
+    def add(model, i):
+        points = [[x + i, y, z] for x, y, z in corners]
+        return model.add_triangle_meshes(points, faces, [0, 4], [0, 4], [1])
+
+    with slopifc.create("IFC4") as model, slopifc.create("IFC4") as same:
+        start = model.get_state().requested_bytes
+        for i in range(200):
+            add(model, i)
+        # Each batch is a few hundred bytes; one 64 KiB chunk each was 12.8 MB.
+        assert model.get_state().requested_bytes - start < 2_000_000
+        whole = model.save_buffered().bytes
+        assert whole.count(b"IFCTRIANGULATEDFACESET(") == 200
+        for _ in range(50):
+            model.undo()
+        model.clear_history()
+        for i in range(150, 200):
+            add(model, i)
+        for i in range(200):
+            add(same, i)
+        # Undone IDs are not reused, so compare the records without their numbers.
+        rows = lambda data: [re.sub(rb"#\d+", b"#", line) for line in data.splitlines() if line.startswith(b"#")]
+        assert rows(model.save_buffered().bytes) == rows(same.save_buffered().bytes) == rows(whole)
+
+
+def test_file_errors_name_the_path_and_the_cause(tmp_path):
+    def reason(call):
+        with pytest.raises(slopifc.IfcEditError) as caught:
+            call()
+        return str(caught.value)
+
+    missing = str(tmp_path / "missing.ifc")
+    text = reason(lambda: slopifc.open_for_edit(missing))
+    assert "the file does not exist" in text and "missing.ifc" in text
+    assert "is a folder" in reason(lambda: slopifc.open_for_edit(str(tmp_path)))
+    with slopifc.open_for_edit(WALL) as model:
+        text = reason(lambda: model.save(str(tmp_path / "nowhere" / "out.ifc")))
+        assert "the folder does not exist" in text and "out.ifc" in text
+        folder = tmp_path / "folder.ifc"
+        folder.mkdir()
+        assert "is a folder" in reason(lambda: model.save(str(folder)))
+        if os.name == "nt":
+            target = tmp_path / "target.ifc"
+            target.write_text("old")
+            target.chmod(0o444)
+            assert "the file is read-only" in reason(lambda: model.save(str(target)))
+            target.chmod(0o666)
+            with open(target):
+                assert "open in a program" in reason(lambda: model.save(str(target)))
+            assert target.read_text() == "old"
+
+
+def test_column_errors_name_the_column():
+    asset = dict(positions=[0., 0., 0., 1., 0., 0., 0., 1., 0.], indices=[0, 1, 2],
+                 offsets=[0, 0], closed=[0], rgba=[[1., 0., 0., 1.]], material_flags=[0], materials=[0],
+                 names=[], name_offsets=[0, 0], parts=[0], groups=[0, 1])
+    with slopifc.create("IFC4") as model:
+        storey = model.bootstrap("P", spatial=dict(site="S", building="B", storey="L")).created_ids.bootstrap.storey
+        for column, value in (("parts", [7]), ("materials", [3]), ("groups", [0, 2]), ("closed", [2])):
+            with pytest.raises(slopifc.IfcEditError, match=f'column "{column}"') as caught:
+                model.place_geometry(dict(asset, **{column: value}), storey_id=storey, name="Wrong")
+            assert caught.value.code == "invalid_columns"
+        with pytest.raises(slopifc.IfcEditError, match='column "'):
+            model.add_triangle_meshes([[0., 0., 0.]], [[0, 0, 0]], [0, 9], [0, 1], [1])
+
+
+def test_dropped_transaction_does_not_lock_the_model(tmp_path):
+    with slopifc.open_for_edit(WALL) as model:
+        transaction = model.transaction().begin()
+        transaction.stage_attributes([(20, 2, "Lost")])
+        with pytest.raises(slopifc.IfcEditError, match="transaction_active"):
+            model.set_attribute(20, "Name", "Refused")
+        del transaction
+        gc.collect()
+        model.set_attribute(20, "Name", "Kept")
+        assert model.by_id(20).Name == "Kept"
+        assert model.get_revision() == 1
+        # Saving is a next call too.
+        for save in (lambda: model.release_save(model.save_buffered(expected_revision=1)),
+                     lambda: model.write_to(io.BytesIO(), expected_revision=1).release(),
+                     lambda: model.save(tmp_path / "saved.ifc")):
+            transaction = model.transaction().begin()
+            del transaction
+            gc.collect()
+            save()
+
+
 def test_author_storeys_and_spaces(tmp_path):
     path = tmp_path / "rooms.ifc"
     with slopifc.create("IFC4") as model:
@@ -569,3 +733,23 @@ def test_author_storeys_and_spaces(tmp_path):
         containment, = reopened.by_type("IfcRelContainedInSpatialStructure")
         assert containment.RelatingStructure.id == upper
         assert [entity.id for entity in containment.RelatedElements] == [wall]
+
+
+def _document(rows: bytes) -> bytes:
+    return b"ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;" + rows + b"ENDSEC;END-ISO-10303-21;"
+
+
+def test_text_that_is_not_utf8_keeps_its_bytes():
+    data = _document(b"#2=IFCWALL('w',$,'\xe9',$,$,$,$,$,$);")
+    with slopifc.open_bytes(data) as model, slopifc.open_for_edit_bytes(data) as editable:
+        for wall in model.by_id(2), editable.by_id(2):
+            assert wall.Name == wall[2] == wall.get_info()["Name"] == "\udce9"
+        editable.set_attribute(2, "Name", "A")
+        assert r"\udce9" in str(editable.diff())
+
+
+def test_both_readers_give_attributes_without_a_schema_name_the_same_name():
+    data = _document(b"#1=IFCPRESENTATIONSTYLEASSIGNMENT((#2));#2=IFCCURVESTYLE($,$,$,$,$);#3=IFCUNKNOWN('a');")
+    with slopifc.open_bytes(data) as model, slopifc.open_for_edit_bytes(data) as editable:
+        for index in 1, 3:
+            assert list(model.by_id(index).get_info()) == list(editable.by_id(index).get_info())

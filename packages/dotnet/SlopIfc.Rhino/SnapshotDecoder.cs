@@ -3,7 +3,7 @@ namespace SlopIfc.Rhino;
 // Decode chunk ranges with managed arrays so descriptor validation can run without a Rhino host.
 internal static class SnapshotDecoder
 {
-    internal sealed record MeshData(double[] Vertices, float[] Normals, int[] Indices);
+    internal sealed record MeshData(double[] Vertices, int[] Indices);
 
     internal static MeshData ReadGeometry(GeometrySnapshot snapshot, int geometry, CancellationToken cancellationToken = default)
     {
@@ -22,18 +22,13 @@ internal static class SnapshotDecoder
             (ulong)indexOffset + indexCount > (ulong)indices.Length || indexCount % 3 != 0)
             throw Invalid("Invalid geometry range or triangle index count.");
         var points = new double[checked((int)vertexCount * 3)];
-        var normals = stride == 6 ? new float[points.Length] : [];
         for (var i = 0; i < vertexCount; i++)
         {
             if ((i & 4095) == 0) cancellationToken.ThrowIfCancellationRequested();
             var start = checked(((int)vertexOffset + i) * stride);
             for (var k = 0; k < stride; k++)
                 if (!float.IsFinite(vertices[start + k])) throw Invalid("Geometry contains a non-finite vertex or normal.");
-            for (var k = 0; k < 3; k++)
-            {
-                points[i * 3 + k] = vertices[start + k];
-                if (stride == 6) normals[i * 3 + k] = vertices[start + 3 + k];
-            }
+            for (var k = 0; k < 3; k++) points[i * 3 + k] = vertices[start + k];
         }
         var localIndices = new int[checked((int)indexCount)];
         for (var i = 0; i < localIndices.Length; i++)
@@ -44,7 +39,7 @@ internal static class SnapshotDecoder
                 throw Invalid("Triangle references a vertex outside its geometry range.");
             localIndices[i] = checked((int)(index - vertexOffset));
         }
-        return new MeshData(points, normals, localIndices);
+        return new MeshData(points, localIndices);
     }
 
     internal static double[] WorldMatrix(GeometrySnapshot snapshot, double metresToUnits)

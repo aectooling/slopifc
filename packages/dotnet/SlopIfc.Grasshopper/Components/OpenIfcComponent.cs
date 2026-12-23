@@ -1,4 +1,3 @@
-using GH_IO.Serialization;
 using Grasshopper.Kernel;
 using Grasshopper.Kernel.Types;
 using SlopIfc.Grasshopper.Services;
@@ -10,8 +9,10 @@ namespace SlopIfc.Grasshopper.Components;
 public sealed class OpenIfcComponent : AsyncComponent<ModelSession>
 {
     private bool reloadWasTrue;
-    private long revision;
-    private ModelOpenMode mode = ModelOpenMode.Full;
+    // The file as the published model, or the failure to open one, last saw it.
+    private FileStamp? seen;
+    // Reload must read the content, whatever the stamp says.
+    private bool reread;
     private ModelSession? current;
     // Every model this component released or discarded whose file is not yet released: published
     // ones, and ones a newer request superseded before they were published.
@@ -22,13 +23,6 @@ public sealed class OpenIfcComponent : AsyncComponent<ModelSession>
     public OpenIfcComponent() : base("Open IFC", "Open IFC", "Open an IFC file in the background. Reload invalidates the previous model and its entities.", ModelGroup) { }
     public override Guid ComponentGuid => new("b61409c7-ecc1-4f2b-84cb-3501ed133c0d");
 
-    /// <summary>Full (the default) prepares geometry; Data only opens the edit base alone (E7): every
-    /// data, edit, write and diff component works, with one parsed copy of the file and no geometry.</summary>
-    public ModelOpenMode Mode
-    {
-        get => mode;
-        set => SetOption(ref mode, Enum.IsDefined(value) ? value : throw new ArgumentOutOfRangeException(nameof(value)), "Open IFC mode");
-    }
     protected override void RegisterInputParams(GH_InputParamManager p)
     {
         p.AddTextParameter("Path", "Path", "One absolute IFC file path. Right-click Choose IFC file; the Yak sample is misc/planar-opening.ifc.", GH_ParamAccess.tree);
@@ -39,7 +33,11 @@ public sealed class OpenIfcComponent : AsyncComponent<ModelSession>
         p.AddParameter(new ModelParameter(), "Model", "Model", "Live IFC model.", GH_ParamAccess.item);
         p.AddTextParameter("Info", "Info", "File, size, schema, entity count, products by type and storeys.", GH_ParamAccess.item);
     }
-    protected override void Release(ModelSession session) => Drain(session);
+    protected override void Release(ModelSession session)
+    {
+        current = null;
+        Drain(session);
+    }
     protected override void Discard(ModelSession session) => Drain(session);
     private void Drain(ModelSession session)
     {
@@ -64,43 +62,19 @@ public sealed class OpenIfcComponent : AsyncComponent<ModelSession>
             path.ExpireSolution(false);
             ExpireSolution(true);
         }, Params.Input[0].SourceCount == 0);
-        Menu_AppendSeparator(menu);
-        var modes = Menu_AppendItem(menu, "Mode");
-        Menu_AppendItem(modes.DropDown, "Full", (_, _) => Mode = ModelOpenMode.Full, true, mode == ModelOpenMode.Full)
-            .ToolTipText = "Read data and prepare geometry. Every component works.";
-        Menu_AppendItem(modes.DropDown, "Data only", (_, _) => Mode = ModelOpenMode.DataOnly, true, mode == ModelOpenMode.DataOnly)
-            .ToolTipText = "Read data without geometry: one parsed copy of the file, for less memory on large models. Selection, data, edits, Write IFC and IFC Diff work; Geometry and IFC Analytic do not.";
-    }
-
-    public override bool Write(GH_IWriter writer)
-    {
-        writer.SetInt32("Mode", (int)mode);
-        return base.Write(writer);
-    }
-
-    public override bool Read(GH_IReader reader)
-    {
-        // Definitions saved before E7 have no Mode and open in Full.
-        mode = ReadEnum(reader, "Mode", ModelOpenMode.Full);
-        return base.Read(reader);
     }
     protected override void Solve(IGH_DataAccess data)
     {
         var reload = Single<GH_Boolean>(data, 1).Value;
-        if (reload && !reloadWasTrue) revision++;
+        reread |= reload && !reloadWasTrue;
         reloadWasTrue = reload;
         var inputPath = Single<GH_String>(data, 0).Value;
         if (string.IsNullOrWhiteSpace(inputPath))
             throw new ArgumentException("Choose an IFC file from this component's menu, or connect a File Path to Path. Try the Yak sample misc/planar-opening.ifc.");
-        var path = System.IO.Path.GetFullPath(inputPath);
-        var file = new FileInfo(path);
-        if (!file.Exists) throw new FileNotFoundException("IFC file does not exist.", path);
         // Write IFC resolves a relative destination against the saved definition's folder; a
         // relative source spelled the same way is recorded there too (E5 review round 4).
         var definitionFolder = OnPingDocument()?.FilePath is { Length: > 0 } saved ? System.IO.Path.GetDirectoryName(saved) : null;
-        var openMode = mode;
-        var key = (path, file.Length, file.LastWriteTimeUtc.Ticks, revision, openMode);
-        Compute(key, (token, report) =>
+        Compute((inputPath, FileRevision), (token, report) =>
         {
             // Reload order (section 3.9): while this request runs the component publishes no model,
             // so downstream Applies drop their overlays. Open the new file only once every earlier
@@ -108,19 +82,40 @@ public sealed class OpenIfcComponent : AsyncComponent<ModelSession>
             // has released its file: its edit base and Apply results, including a write job that
             // is finishing its installation. One opened model at a time.
             ModelSession[] pending;
-            lock (draining) pending = draining.Where(s => !s.SourceReleased.IsCompleted).ToArray();
+            // A model that another Open IFC still uses does not close, so nobody waits for it.
+            lock (draining) pending = draining.Where(s => !s.IsAlive && !s.SourceReleased.IsCompleted).ToArray();
             if (pending.Length > 0)
             {
                 report("Reloading");
                 foreach (var session in pending) session.SourceReleased.Wait(token);
             }
-            return ModelSession.Open(path, token, report, inputPath, definitionFolder, openMode);
+            seen = null;
+            var path = System.IO.Path.GetFullPath(inputPath);
+            seen = FileStamp.Of(path);
+            if (seen is null) throw new FileNotFoundException($"IFC file does not exist: {path}", path);
+            return ModelSession.Open(path, token, report, inputPath, definitionFolder);
         }, session =>
         {
             current = session;
             data.SetData(0, new ModelGoo(session));
             data.SetData(1, session.Info);
-            Message = session.DataOnly ? $"{session.EntityCount:N0} entities · data only" : $"{session.EntityCount:N0} entities";
+            Message = $"{session.EntityCount:N0} entities";
         });
+        if (IsWorking) reread = false; // The running request reads the content.
+        var (model, demand) = (CurrentSession, reread);
+        Look(() => Changed(model, inputPath, definitionFolder, demand), demand, () => reread = false);
+    }
+
+    /// <summary>Whether the file no longer holds the model's bytes. The same bytes keep the model, so a
+    /// Reload of an unchanged file recomputes nothing.</summary>
+    private bool Changed(ModelSession? model, string inputPath, string? definitionFolder, bool demand)
+    {
+        var path = System.IO.Path.GetFullPath(inputPath);
+        var now = FileStamp.Of(path);
+        if (!demand && now == seen) return false;
+        try { if (now is null || model?.HeldIn(path, inputPath, definitionFolder) != true) return true; }
+        catch (Exception) { return true; } // Opening it reports the problem.
+        seen = now;
+        return false;
     }
 }

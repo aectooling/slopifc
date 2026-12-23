@@ -46,7 +46,9 @@ pub const ConvertGeomOptions = struct {
     /// Internal to render preparation: per-product allocator limit flags. An
     /// allocation failure with either flag set is that product's resource
     /// limit, not exhaustion of the caller's allocator.
-    internal_product_limit_flags: [3]?*const bool = .{ null, null, null },
+    internal_product_limit_flags: [4]?*const bool = @splat(null),
+    /// Internal to threaded render preparation: memory for mapped masters.
+    internal_masters: ?*@import("mesh_cache.zig").Masters = null,
 
     /// True when the last failed allocation hit a per-product limit.
     pub fn productLimitHit(self: ConvertGeomOptions) bool {

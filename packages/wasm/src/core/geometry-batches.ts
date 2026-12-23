@@ -1,24 +1,9 @@
 import type { WasmRawApi } from '../abi/raw-api.js'
 import { withCleanup } from '../cleanup.js'
-import type { RawBatchOptions } from '../abi/raw-api.types.js'
-import { IfcError, IfcInvalidArgumentError } from '../errors.js'
+import { IfcError } from '../errors.js'
 import { createOwnedBatchRenderData } from '../tables/render-data.js'
 import type { GeometryReport } from './geometry-report.js'
-import type { IfcGeometryBatchIterator, IfcGeometryBatchMemory, IfcGeometryBatchOptions } from './geometry-batches.types.js'
-
-export function resolveBatchLimits(options: IfcGeometryBatchOptions): RawBatchOptions {
-  const defaults = { targetBytes: 8 << 20, outputLimitBytes: 64 << 20, scratchLimitBytes: 96 << 20, contextLimitBytes: 160 << 20, cacheLimitBytes: 64 << 20 }
-  const result = { ...defaults, mode: options.diagnostics === 'strict' ? 1 as const : 0 as const }
-  for (const key of Object.keys(defaults) as (keyof typeof defaults)[]) {
-    const value = options[key] === undefined ? defaults[key] : options[key]
-    if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) throw new IfcInvalidArgumentError(`${key} must be uint32`)
-    result[key] = value
-  }
-  if (!result.targetBytes || result.targetBytes > result.outputLimitBytes || !result.scratchLimitBytes || !result.contextLimitBytes || result.cacheLimitBytes > result.contextLimitBytes) {
-    throw new IfcInvalidArgumentError('invalid geometry batch memory limits')
-  }
-  return result
-}
+import type { IfcGeometryBatchIterator, IfcGeometryBatchMemory } from './geometry-batches.types.js'
 
 /** The caller has already begun the native iterator. */
 export function createGeometryBatchIterator(

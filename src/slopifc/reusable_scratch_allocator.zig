@@ -11,6 +11,8 @@ pub const ReusableScratchAllocator = struct {
     child: std.mem.Allocator,
     limit_bytes: usize,
     chunk_bytes: usize,
+    /// The second chunk takes all that the limit leaves.
+    rest_in_one: bool = false,
     chunks: std.ArrayListUnmanaged(Chunk) = .empty,
     current_chunk: usize = 0,
     retained_bytes: usize = 0,
@@ -29,6 +31,18 @@ pub const ReusableScratchAllocator = struct {
         };
     }
 
+    /// For a thread: a first chunk that it keeps, and one of the whole limit for
+    /// work that outgrows it. So all that fits in one block of the limit fits,
+    /// and only large products reserve that much.
+    pub fn initInTwo(child: std.mem.Allocator, limit_bytes: usize, first_bytes: usize) ReusableScratchAllocator {
+        return .{ .child = child, .limit_bytes = limit_bytes +| first_bytes, .chunk_bytes = @max(first_bytes, 1), .rest_in_one = true };
+    }
+
+    /// An empty one with the same limits.
+    pub fn sibling(self: *const ReusableScratchAllocator) ReusableScratchAllocator {
+        return .{ .child = self.child, .limit_bytes = self.limit_bytes, .chunk_bytes = self.chunk_bytes, .rest_in_one = self.rest_in_one };
+    }
+
     pub fn deinit(self: *ReusableScratchAllocator) void {
         for (self.chunks.items) |chunk| self.child.free(chunk.bytes);
         self.chunks.deinit(self.child);
@@ -43,6 +57,18 @@ pub const ReusableScratchAllocator = struct {
     pub fn reset(self: *ReusableScratchAllocator) void {
         self.current_chunk = 0;
         for (self.chunks.items) |*chunk| chunk.end_index = 0;
+    }
+
+    /// As `reset`, and back to one chunk of the usual size. What fits then does
+    /// not depend on what the arena was used for before.
+    pub fn restart(self: *ReusableScratchAllocator) void {
+        self.reset();
+        const usual = @min(self.chunk_bytes, self.limit_bytes);
+        const keep = @intFromBool(self.chunks.items.len != 0 and self.chunks.items[0].bytes.len == usual);
+        for (self.chunks.items[keep..]) |chunk| self.child.free(chunk.bytes);
+        self.chunks.shrinkRetainingCapacity(keep);
+        self.retained_bytes = keep * usual;
+        if (keep == 0) _ = self.addChunk(1, .@"1");
     }
 
     fn allocFromChunk(
@@ -93,7 +119,9 @@ pub const ReusableScratchAllocator = struct {
         // Large allocations get a dedicated right-sized chunk. This prevents a
         // run of allocations just over half a standard chunk from wasting most
         // of the retained-byte budget on unusable tails.
-        const preferred_capacity = if (required > self.chunk_bytes / 2)
+        const preferred_capacity = if (self.rest_in_one and self.chunks.items.len != 0)
+            remaining
+        else if (required > self.chunk_bytes / 2)
             required
         else
             self.chunk_bytes;
@@ -201,6 +229,28 @@ pub const ReusableScratchAllocator = struct {
         .free = free,
     };
 };
+
+test "an arena in two chunks fits what one block of the limit fits" {
+    var scratch = ReusableScratchAllocator.initInTwo(std.testing.allocator, 1024, 64);
+    defer scratch.deinit();
+    const allocator = scratch.allocator();
+    for (0..3) |_| {
+        scratch.restart();
+        try std.testing.expectEqual(@as(usize, 64), scratch.retained_bytes);
+        // A growing list leaves its earlier sizes behind in chunks, but not here.
+        var list: std.ArrayListUnmanaged(u8) = .empty;
+        for (0..1024) |i| {
+            if (i == list.capacity) try list.ensureTotalCapacityPrecise(allocator, @min(1024, i + 40));
+            list.appendAssumeCapacity(@truncate(i));
+        }
+        for (list.items, 0..) |value, i| try std.testing.expectEqual(@as(u8, @truncate(i)), value);
+        try std.testing.expectError(error.OutOfMemory, allocator.alloc(u8, 65));
+        try std.testing.expect(scratch.last_failure_was_limit);
+    }
+    // One larger than the first chunk comes first.
+    scratch.restart();
+    _ = try allocator.alloc(u8, 1024);
+}
 
 test "reusable scratch allocator resets without releasing chunks" {
     var scratch = ReusableScratchAllocator.init(std.testing.allocator, 128, 32);

@@ -25,8 +25,8 @@ REPLACEMENTS = (
         re.compile(r'^(__version__\s*=\s*")([^"]+)(")', re.MULTILINE),
     ),
     (
-        "packages/wasm/src/core/runtime.ts",
-        re.compile(r"^(\s*version:\s*')([^']+)(')", re.MULTILINE),
+        "packages/wasm/src/core/version.ts",
+        re.compile(r"^(export const SLOPIFC_VERSION = ')([^']+)(')", re.MULTILINE),
     ),
     (
         "src/slopifc/root.zig",

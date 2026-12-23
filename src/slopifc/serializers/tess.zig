@@ -834,7 +834,7 @@ fn validateLocal(file: *IfcFile, product: common.EntityInstance, groups: []geom.
         };
         defer mesh.deinit();
         const item = file.byId(group.item_id) orelse return rejectLocal(diagnostics, product.id, group.diagnosticLocation(), .alignment);
-        const declared = geom.productItemPrecision(file, product, item, scope.isSpace(file, product.type_name)) orelse {
+        const declared = try geom.productItemPrecision(scratch, file, product, item, scope.isSpace(file, product.type_name)) orelse {
             return rejectLocal(diagnostics, product.id, group.diagnosticLocation(), .missing_precision);
         };
         // Strict keeps the declared precision, as it does for render sources.
@@ -902,7 +902,7 @@ fn enrichAnalytic(context: *PreparationContext, file: *IfcFile, scratch: std.mem
             // Legacy inputs without context precision retain their existing
             // analytic contract. Bound metadata matching by the shape's f32
             // rounding, never by its possibly enormous world translation.
-            const declared = geom.productItemPrecision(file, product, file.byId(group.item_id).?, scope.isSpace(file, product.type_name)) orelse extent * std.math.floatEps(f32) * 4;
+            const declared = try geom.productItemPrecision(scratch, file, product, file.byId(group.item_id).?, scope.isSpace(file, product.type_name)) orelse extent * std.math.floatEps(f32) * 4;
             // Both local meshes round independently. Their common product
             // placement is applied in f64 and earns no additional allowance.
             const precision = if (!local or strict or metres_per_unit == null) declared else @max(declared, text.storageRounding(group.*, metres_per_unit.?) + text.storageRounding(candidate.*, metres_per_unit.?));
@@ -1001,10 +1001,13 @@ fn tessWorker(context: *PreparationContext, source_context: *PreparationContext,
         const diagnostic = &reports[ordinal];
         diagnostic.attach();
         const inst = file.instanceAt(idx);
+        var precisions: geom.item_precision.Scope = .{ .allocator = a, .file = file };
+        precisions.enter();
+        defer precisions.leave();
         var options = opts;
         options.diagnostics = &diagnostic.report;
-        var markers: SourceMarkers = .{};
-        defer markers.deinit(output_alloc);
+        var markers: SourceMarkers = .{ .allocator = output_alloc };
+        defer markers.deinit();
         var measured: absolute.Groups = .{ .allocator = a };
         var local_groups = geom.walkElementGroupedForTextMeasured(source_context, file, a, output_alloc, inst, options, &markers, &measured) catch |err| failed: {
             sourceWalkFailure(diagnostic, inst, err);

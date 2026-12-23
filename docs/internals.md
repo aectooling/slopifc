@@ -149,7 +149,8 @@ There are two active storage paths. Neither is a deprecated implementation.
 
 | Consumer | Storage | When values are decoded |
 | --- | --- | --- |
-| CLI, Python and public native/.NET parser | `IfcFile` | Eagerly at open; four common mesh types use typed columns. |
+| CLI and serializers | `IfcFile` | Eagerly at open; four common mesh types use typed columns. |
+| C, .NET and Python | `NativeFile` over `RecordStore` | As for WASM. Geometry, clash and analytic queries share one compact `IfcFile` projection, built on first use. |
 | WASM model/session | `RecordStore` (`LazyFile` alias) | Record boundaries and string/binary payloads are checked at open; attribute values are decoded on demand. Geometry preparation projects the semantic rows it needs into a temporary `IfcFile`. |
 
 The strict parser and supported STEP profile are documented in
@@ -175,6 +176,32 @@ Disk reads transfer their buffer to the parser. A UTF-8 BOM produces a suffix
 view while the original allocation remains available for cleanup. In-memory
 `parseBytes` copies input so the caller can release its buffer independently.
 Dense IDs use direct `u32` row tables; sparse IDs use hash indexes.
+
+### Native file handles
+
+[`NativeFile`](../src/slopifc/native_file.zig) is the handle behind the C, .NET and
+Python bindings. It owns the source and its `RecordStore`, and does not change
+after opening except for two parts that are built on first use: the GlobalId map
+and the compact projection for geometry, clash and analytic queries. The first
+caller builds each under the handle's lock and publishes it with an atomic
+pointer, so later readers take no lock. A build that fails leaves nothing behind.
+
+Text without escapes is a slice of the source. Escaped strings and binaries are
+decoded once into a table under a short lock of their own, and stay valid until
+the file closes. A read finds its element by walking the list from its start. When
+that takes more than 256 bytes, the walk goes on to the end once and keeps the
+start of about one element in every 64 bytes, for as long as the file is open. So
+long lists cost the same in every order, and short ones need no memory.
+
+Points, faces and face sets stay in the source, and their cursors report a value
+that they cannot read as absent. Both the native and the WASM projection therefore
+check the syntax of every record while they load and note the damaged ones. When
+there are any, best effort searches the references of each product, from its
+placement and its representation, and leaves the product out before its walk if
+the search meets one ([`damage.zig`](../src/slopifc/parser/damage.zig)). Results are
+shared between products, except for faces and loops, so shared shapes are searched
+once. The base file keeps its list of damaged records, and an edited revision
+checks only those again.
 
 ### Indexed storage and browser sessions
 
@@ -215,6 +242,10 @@ a particular target emits; an explicit WASM SIMD experiment remains separate.
   `copy=False`; .NET snapshots copy buffers. Owned geometry batches are available
   in Zig, native, Python, .NET and WASM. WASM batches copy numeric buffers into
   JavaScript-owned arrays; see [geometry batches](geometry-batches.md).
+  Natively, threads tessellate short runs of products ahead of the calling
+  thread, which assembles them in source order. Each product is walked once, with
+  limits of its own that no other thread draws on, so timing cannot decide what
+  is excluded.
 - [`serializers/tess.zig`](../src/slopifc/serializers/tess.zig) shares product
   source selection, scopes, opening/Boolean policy, proofs, per-product outcomes
   and cleanup among text exporters, using the same source walker as rendering.
@@ -323,6 +354,30 @@ versions; use those versions when reproducing historical measurements. Do not
 erase the build cache as a routine benchmark step: record the source, actual
 compiler, build command and artifact hash instead. CLI subprocess timing includes
 input reads and cleanup; Python/WASM in-process probes have different boundaries.
+
+## Looking for crashes and wrong edits
+
+`python scripts/fuzz` runs damaged and generated files through a local build. Run it by hand
+before a release, and after a change to the parser, the edit core or a binding. It is not
+part of CI or the commit hook. It needs NumPy, and Node for the WebAssembly comparison.
+
+```bash
+zig build -Doptimize=fast && zig build python -Doptimize=fast
+(cd packages/wasm && bun run build)              # without it, that comparison is skipped
+python scripts/fuzz                              # under two minutes, four processes
+python scripts/fuzz --minutes 20 --seed 7 model.ifc
+```
+
+| Check | Fails when |
+| --- | --- |
+| `files` | reading, validation, geometry or export crashes, takes over 30 seconds or 1.5 GB (more for large models), raises an undocumented error, or geometry depends on the number of workers |
+| `edit` | undo does not restore the model, a refused edit changes it, the saved file differs from the live model, a reference has no target, or an indexed lookup disagrees with a scan of the text |
+| `wasm` | Python and WebAssembly disagree on entities, products, geometry or the saved bytes after the same edits |
+
+A failure prints a reduced file in `.build/fuzz` and the command that repeats it. A Debug
+build of the Python library (`zig build python`) is slower and also reports integer overflow
+and out-of-bounds reads where they happen. The generated files are small, so nothing here
+tests the 4 GiB limits.
 
 ## Repository map
 

@@ -276,17 +276,15 @@ public sealed class ModelComparison : IDisposable
 public sealed partial class ModelSession
 {
     /// <summary>Pins this model for M7 compare: the frozen edit base at revision zero for an opened file (the same
-    /// base Apply uses, so a model against its own edits takes the same-base fast path), the overlay for an Apply
-    /// result, or the current revision of a live edit model (section 3.6, Endpoints).</summary>
+    /// base Apply uses, so a model against its own edits takes the same-base fast path), or the overlay for an
+    /// Apply result (section 3.6, Endpoints).</summary>
     internal IfcEditView AcquireCompareView(CancellationToken token)
     {
         lock (gate)
         {
             ObjectDisposedException.ThrowIf(!IsAlive, this);
-            if (live is not null) return live.AcquireView(IfcViewSelector.Current);
             if (edited is not null) return edited.View;
         }
-        var digest = GetSourceDigest(token);
-        return source.EditBase.Get(digest, token).View;
+        return source.EditBase.Get(SourceDigest, token).View;
     }
 }

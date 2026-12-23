@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The plug-in's session layer, compiled against Rhino3dm (openNURBS without Rhino) and small
+       Grasshopper stubs. It needs no Rhino, no licence and no Windows. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <!-- The core library and the converters show their internals to the plug-in's name. -->
+    <AssemblyName>SlopIfc.Grasshopper</AssemblyName>
+    <RootNamespace>SlopIfc.Grasshopper.ManagedTests</RootNamespace>
+    <NoWarn>$(NoWarn);CS0649;CS8632;CA1416</NoWarn>
+    <Services>../SlopIfc.Grasshopper/Services/</Services>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../SlopIfc/SlopIfc.csproj" />
+    <PackageReference Include="Rhino3dm" Version="8.17.0" />
+    <PackageReference Include="System.Drawing.Common" Version="8.0.0" />
+    <Compile Include="../SlopIfc.Rhino/RhinoGeometryConverter.cs;../SlopIfc.Rhino/SnapshotDecoder.cs;../SlopIfc.Rhino/BrepConversionCache.cs" LinkBase="Plugin" />
+    <Compile Include="../SlopIfc.Grasshopper/Types/IfcGoo.cs" LinkBase="Plugin" />
+    <!-- Without the services that need a canvas, WinForms or a running Rhino. -->
+    <Compile Include="$(Services)*.cs" LinkBase="Plugin" Exclude="$(Services)AsyncComponent.cs;$(Services)AuthoringComponent.cs;$(Services)IfcComponent.cs;$(Services)ComponentIcons.cs;$(Services)ComponentSeed.cs;$(Services)PropertyKeyPicker.cs;$(Services)Bake*.cs;$(Services)WriteGuard.cs;$(Services)ModelChecks.cs;$(Services)ModelComparison.cs;$(Services)ModelAuthoring.cs;$(Services)BimAuthoring.cs;$(Services)EditInputs.cs;$(Services)GeometryAlignment.cs;$(Services)ElementTrees.cs" />
+    <EmbeddedResource Include="$(Services)IfcTypeNames.txt" LogicalName="SlopIfc.Grasshopper.Services.IfcTypeNames.txt" />
+    <EmbeddedResource Include="../../../shared/geometry-advice.json" LogicalName="SlopIfc.GeometryAdvice.json" />
+    <EmbeddedResource Include="../../../examples/ifc-viewer/src/lib/pset-templates.generated.json" LogicalName="SlopIfc.PsetTemplates.json" />
+    <None Include="../../../testdata/properties.ifc;../../../examples/grasshopper/demo.ifc.txt;properties.expected.txt" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

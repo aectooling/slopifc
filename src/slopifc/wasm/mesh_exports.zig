@@ -131,7 +131,7 @@ pub export fn slopifc_wasm_edit_triangle_meshes(handle: u32, request: *align(1) 
     if (out_start < @as(u64, columns.ids.ptr) + @as(u64, columns.ids.len) * 8 and
         @as(u64, columns.ids.ptr) < out_start + @sizeOf(Result)) return invalidColumns();
 
-    const before_grows = memory.grow_calls;
+    const before_grows = memory.growCalls();
     const before_grow_ms = memory.bulk_grow_ms;
     memory.bulk_clock = if (types.is_wasm and columns.width & timing_flag != 0) clock else null;
     defer memory.bulk_clock = null;
@@ -154,7 +154,7 @@ pub export fn slopifc_wasm_edit_triangle_meshes(handle: u32, request: *align(1) 
     const commit = if (now) |read| read() else 0;
     const summary = model.commitTransaction() catch |err| return editing.failure(err);
     metrics.commit_ms = if (now) |read| read() - commit else 0;
-    metrics.grow_calls = memory.grow_calls - before_grows;
+    metrics.grow_calls = memory.growCalls() - before_grows;
     metrics.grow_ms = memory.bulk_grow_ms - before_grow_ms;
     metrics.committed_slack = memory.committedSlack();
     metrics.committed_bytes = @as(u64, mem.noteWasmPages()) * memory.page;

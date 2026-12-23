@@ -79,6 +79,7 @@ comptime {
     _ = @import("wasm/prepare_exports.zig");
     _ = @import("wasm/metadata_projection.zig");
     _ = @import("wasm/entity_exports.zig");
+    _ = @import("wasm/schema_exports.zig");
     _ = @import("wasm/batch_exports.zig");
     _ = @import("wasm/live_exports.zig");
     _ = @import("wasm/refresh_exports.zig");
@@ -93,6 +94,7 @@ comptime {
 // Test helpers depend on exports; production modules never import them.
 comptime {
     if (@import("builtin").is_test) {
+        _ = @import("wasm/page_heap.zig");
         _ = @import("wasm/entity_exports_test.zig");
         _ = @import("wasm/edit_exports_test.zig");
         _ = @import("wasm/overlay_test.zig");

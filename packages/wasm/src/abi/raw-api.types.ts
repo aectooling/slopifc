@@ -115,6 +115,7 @@ export interface WasmAbiExports {
   slopifc_wasm_edit_properties?: (handle: number, operation: number, version: number, ptr: number, len: number, out: number) => number
   slopifc_wasm_edit_global_id?: (ptr: number, len: number, out: number) => number
   slopifc_wasm_edit_entity_index_for_global_id?: (handle: number, ptr: number, len: number, out: number) => number
+  slopifc_wasm_edit_schema?: (handle: number, out: number) => number
   slopifc_wasm_edit_create_model?: (schema: number, timestampPtr: number, timestampLen: number, outHandle: number) => number
   slopifc_wasm_edit_require_base?: (handle: number) => number
   slopifc_wasm_edit_live_version?: () => number

@@ -6,6 +6,7 @@ import { createThreeScene } from '../src/three/index.js'
 
 // End-to-end smoke paths through the public API. Core behaviour is tested in Zig.
 const wall = readFileSync(new URL('../../../testdata/wall_with_opening.ifc', import.meta.url))
+const walls = readFileSync(new URL('../../../src/slopifc/testing/unreadable-values.ifc.txt', import.meta.url), 'latin1')
 const wasmBinary = readFileSync(new URL('../dist/slopifc.wasm', import.meta.url))
 const label = (value: string) => ({ kind: 'typed', name: 'IFCLABEL', value: { kind: 'string', value } }) as const
 
@@ -155,6 +156,63 @@ describe('WASM package smoke', () => {
   it('reports malformed input as IfcParseError', async () => {
     const runtime = await createSlopIfc({ wasmBinary })
     await expect(runtime.open(new TextEncoder().encode('not IFC'))).rejects.toBeInstanceOf(IfcParseError)
+  })
+
+  // Each value reads as an absent one, which would draw a wall in the wrong place or without a side.
+  it.each([
+    ['a placement that two walls share', '(30.,0.,0.)', '(nan,0.,0.)', 20n, [90, 91, 92, 95]],
+    ['the coordinate of a face', '(2.,2.,0.)', '(2.,2.x,0.)', 102n, [91, 92, 93, 94, 95]],
+    ['a coordinate list', '(2.,2.,2.),(0.', '(2.,1.2.3,2.),(0.', 60n, [90, 95]],
+    ['an index list', '(1,2,6,5)', '(1,2,-1.#IND,5)', 72n, [90, 91, 95]],
+    ['the length unit', '.LENGTHUNIT.', '.LENGTHUNIT', 5n, []],
+  ])('leaves out what needs %s and names the damaged record', async (_, from, to, record, kept) => {
+    const runtime = await createSlopIfc({ wasmBinary })
+    const text = walls.replace(from, to)
+    expect(text).not.toBe(walls)
+    const bytes = new TextEncoder().encode(text)
+    const drawn = kept.map(BigInt)
+    const all = [90n, 91n, 92n, 93n, 94n, 95n]
+    const named = { message: expect.stringContaining(`#${record}: malformed`) }
+    for (const diagnostics of ['off', 'strict'] as const) {
+      const model = await runtime.open(bytes)
+      try {
+        const error = await model.prepare({ render: { diagnostics } }).catch(reason => reason)
+        expect(error).toBeInstanceOf(IfcParseError)
+        expect(error).toMatchObject(named)
+      } finally { model.close() }
+    }
+    await expect(runtime.convert(bytes, { format: 'obj' })).rejects.toMatchObject(named)
+    const model = await runtime.open(bytes)
+    const whole = await runtime.open(new TextEncoder().encode(walls))
+    try {
+      expect(() => model.iterGeometry({ diagnostics: 'strict' })).toThrow(expect.objectContaining(named))
+      const ids = [...model.iterGeometry()].flatMap(batch => [...batch.entities.expressIDs])
+      expect(ids).toEqual(drawn)
+      const prepared = await model.prepare({ render: { diagnostics: 'best_effort', diagnosticCapacity: 8 } })
+      const render = prepared.renderData!
+      expect([...render.entities.expressIDs]).toEqual(drawn)
+      expect(prepared.report!.records.map(({ product_id, reason, sub_id }) => ({ product_id, reason, sub_id }))).toEqual(
+        all.filter(id => !drawn.includes(id)).map(id => ({ product_id: `${id}`, reason: 'invalid_geometry', sub_id: `${record}` })))
+      if (drawn.length !== 0) {
+        const expected = (await whole.prepare({ render: { expressIDs: drawn } })).renderData!
+        expect([...render.instances.matrices]).toEqual([...expected.instances.matrices])
+        expect([...render.geometries.bounds!]).toEqual([...expected.geometries.bounds!])
+      }
+    } finally { model.close(); whole.close() }
+  })
+
+  it('draws an edited model without what is still damaged', async () => {
+    const runtime = await createSlopIfc({ wasmBinary })
+    const model = await runtime.open(new TextEncoder().encode(walls.replace('(30.,0.,0.)', '(nan,0.,0.)')))
+    const drawn = () => [...model.prepareEditedGeometry().renderData.entities.expressIDs]
+    try {
+      model.edit.setAttribute(90, 'Name', 'Edited')
+      expect(drawn()).toEqual([90n, 91n, 92n, 95n])
+      expect([...model.iterEditedGeometry({ targetBytes: 1 })].flatMap(batch => [...batch.entities.expressIDs])).toEqual([90n, 91n, 92n, 95n])
+      expect(() => model.iterEditedGeometry({ diagnostics: 'strict' })).toThrow(/malformed token \(#20\)/)
+      model.edit.commit([{ expressID: 21, attribute: 0, value: { kind: 'ref', expressID: 1n } }])
+      expect(drawn()).toEqual([90n, 91n, 92n, 93n, 94n, 95n])
+    } finally { model.close() }
   })
 
   it('authors a second storey with a space and a wall through a session', async () => {

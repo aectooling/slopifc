@@ -226,7 +226,7 @@ pub fn readValue(owner: *Owner, product: u64, pset: []const u8, property: []cons
 
 pub fn saveBytes(owner: *Owner) ![]u8 {
     owner.lock();
-    const save = session.Save.begin(owner, null, null, 64 * 1024, false) catch |err| {
+    const save = session.Save.begin(owner, null, null, 64 * 1024) catch |err| {
         owner.unlock();
         return err;
     };

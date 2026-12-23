@@ -52,8 +52,8 @@ public sealed partial class IfcEditModel : IIfcReader
     }
 
     internal EditModelHandle Handle => handle;
-    /// <summary>Delivery-only path publication, as <see cref="IfcEditedModel.Export"/>: no receipt,
-    /// and this session's saved revision and dirty flag are unchanged.</summary>
+    /// <summary>Delivery-only path publication, as <see cref="IfcEditedModel.Export"/>:
+    /// this session's saved revision and dirty flag are unchanged.</summary>
     internal IfcExportOutcome ExportDelivery(string path, IfcExportOptions? options, CancellationToken cancellationToken) =>
         IfcEditedModel.ExportDelivery(handle, path, options, cancellationToken);
     internal HandleLease Lease() => handle.Lease();
@@ -170,7 +170,7 @@ public sealed partial class IfcEditModel : IIfcReader
         }
     }
 
-    public static ulong NativeFeatures => EditNative.AbiVersion() == 1 ? EditNative.Features() : 0;
+    public static ulong NativeFeatures => EditNative.AbiVersion() == EditNative.ExpectedAbiVersion ? EditNative.Features() : 0;
 
     internal static void Require(ulong features)
     {
@@ -191,7 +191,7 @@ public sealed partial class IfcEditModel : IIfcReader
 
     public string Schema => reader.Schema;
     public ulong Count => reader.Count;
-    public IfcEditState GetState() => EditReads.State(handle);
+    public IfcModelState GetState() => EditReads.State(handle);
     public byte[] GetSourceDigest() => EditReads.SourceDigest(handle);
 
     public ulong GetRevision()
@@ -337,9 +337,9 @@ public sealed partial class IfcEditModel : IIfcReader
     public IfcEntityRef? Find(ulong expressId) => reader.Find(expressId);
     public IfcEntityRef? FindByGuid(string guid) => reader.FindByGuid(guid);
     public IReadOnlyList<IfcEntityRef> QueryType(string typeName, bool includeSubtypes = true) => reader.QueryType(typeName, includeSubtypes);
-    public IfcMetadata ProjectMetadata(ReadOnlySpan<ulong> expressIds) => reader.ProjectMetadata(expressIds);
-    public JsonElement QuerySemantics(ReadOnlySpan<ulong> expressIds, bool includeType = true) => reader.QuerySemantics(expressIds, includeType);
-    /// <summary>The same selection as <see cref="QuerySemantics"/>, decoded from semantic binary format 1.</summary>
+    public IfcMetadata ProjectMetadata(ReadOnlySpan<ulong> expressIds, CancellationToken cancellationToken = default) =>
+        reader.ProjectMetadata(expressIds, cancellationToken);
+    /// <summary>The authored properties, quantities, materials and project units of the selected products as records, decoded from semantic binary format 1.</summary>
     public IfcSemanticBatch QuerySemanticBatch(ReadOnlySpan<ulong> expressIds, bool includeType = true, CancellationToken cancellationToken = default) =>
         reader.QuerySemanticBatch(expressIds, includeType, cancellationToken);
     public IfcPropertyMatch? FindPropertyByName(ulong expressId, string propertySet, string property) =>

@@ -10,17 +10,17 @@ namespace SlopIfc.Grasshopper.Components;
 /// <summary>One IDS check: the report, the failed elements per specification and a summary.</summary>
 public sealed record IdsOutcome(IfcIdsReport Report, ElementGoo?[][] Failed, string Summary);
 
-/// <summary>IDS 1.0 checking of any model: opened (Full or Data only), created and edited. No geometry.</summary>
+/// <summary>IDS 1.0 checking of any model: opened, created and edited. No geometry.</summary>
 public sealed class IdsCheckComponent : AsyncComponent<IdsOutcome>
 {
     public IdsCheckComponent() : base("IFC IDS Check", "IFC IDS",
-        "Check a model against an IDS 1.0 document in the background: opened (Full or Data only), created and edited models alike. Needs no geometry.", ModelGroup, GH_Exposure.secondary) { }
+        "Check a model against an IDS 1.0 document in the background: opened, created and edited models alike. Needs no geometry.", ModelGroup, GH_Exposure.secondary) { }
     public override Guid ComponentGuid => new("e3a91c5d-7f24-4b0e-9d63-51c8a2f40b7e");
     public override IEnumerable<string> Keywords => ["ifc", "slopifc", "ids", "information delivery specification", "check", "qa", "requirements"];
 
     protected override void RegisterInputParams(GH_InputParamManager p)
     {
-        p.AddParameter(new ModelParameter(), "Model", "Model", "Any model: opened (Full or Data only), created or edited.", GH_ParamAccess.tree);
+        p.AddParameter(new ModelParameter(), "Model", "Model", "Any model: opened, created or edited.", GH_ParamAccess.tree);
         p.AddTextParameter("IDS", "IDS", "An .ids or .xml file path, or the IDS 1.0 XML itself (text starting with '<'). A relative path resolves beside the saved definition (save it first). An edited file is re-read on the next solve.", GH_ParamAccess.tree);
         p.AddIntegerParameter("Max failures", "Max", "The most failures to list; the total is always counted.", GH_ParamAccess.tree, 10_000);
         p[2].Optional = true;
@@ -35,6 +35,9 @@ public sealed class IdsCheckComponent : AsyncComponent<IdsOutcome>
         p.AddTextParameter("Reasons", "Reasons", "One line per listed failure, one branch per specification {index}.", GH_ParamAccess.tree);
         p.AddTextParameter("Summary", "Summary", "Verdict, specification counts, failures and why a check stopped early.", GH_ParamAccess.item);
     }
+
+    // The IDS file as the last check read it.
+    private FileStamp? seen;
 
     private readonly record struct RequestKey(ModelSession Model, string Source, string Stamp, uint Max);
 
@@ -56,31 +59,37 @@ public sealed class IdsCheckComponent : AsyncComponent<IdsOutcome>
         else
         {
             path = Resolve(text.Trim().Trim('"'));
-            var file = new FileInfo(path);
-            if (!file.Exists) throw new FileNotFoundException($"IDS file not found: {path}", path);
-            // The file's identity on disk: editing it changes the key and re-runs the check.
-            stamp = $"{file.LastWriteTimeUtc.Ticks}:{file.Length}";
+            // Editing the file raises its revision and re-runs the check.
+            stamp = FileRevision.ToString(CultureInfo.InvariantCulture);
         }
         Compute(new RequestKey(session, path ?? "inline", stamp, (uint)max), (token, report) =>
         {
             report("Reading IDS");
-            var xml = path is null ? text : File.ReadAllText(path);
+            var xml = text;
+            if (path is not null)
+            {
+                var file = Path.GetFullPath(path);
+                seen = FileStamp.Of(file);
+                if (seen is null) throw new FileNotFoundException($"IDS file not found: {file}", file);
+                xml = File.ReadAllText(file);
+            }
             token.ThrowIfCancellationRequested();
             report("Compiling IDS");
             var program = IfcIdsProgram.Compile(xml);
             report("Checking IDS");
             return Check(session, program, (uint)max, token);
         }, outcome => Publish(data, outcome));
+        if (path is not null) Look(() => FileStamp.Of(path) != seen);
     }
 
-    private string Resolve(string path)
+    internal string Resolve(string path)
     {
-        if (Path.IsPathRooted(path)) return Path.GetFullPath(path);
+        if (Path.IsPathRooted(path)) return path;
         // Never resolve against the process working directory, which the user cannot see.
         var folder = OnPingDocument()?.FilePath is { Length: > 0 } saved ? Path.GetDirectoryName(saved) : null;
         if (string.IsNullOrEmpty(folder))
             throw new ArgumentException($"The IDS path '{path}' is relative: save the definition first (it resolves beside it), or give a full path.");
-        return Path.GetFullPath(Path.Combine(folder, path));
+        return Path.Combine(folder, path);
     }
 
     internal static IdsOutcome Check(ModelSession session, IfcIdsProgram program, uint max, CancellationToken token)

@@ -8,12 +8,17 @@ const queries = @import("semantic/queries.zig");
 const json_wire = @import("semantic/json.zig");
 const binary_wire = @import("semantic/binary.zig");
 const step_string = @import("parser/step_string.zig");
+const lazy = @import("parser/lazy_value.zig");
+const Argument = @import("parser/entity_instance.zig").Argument;
+const AttrIterator = @import("parser/record_store.zig").AttrIterator;
+const c = @import("c_abi.zig");
+const ArgumentValue = @import("parser/entity_instance.zig").ArgumentValue;
 
 pub const Query = union(enum) {
     entities: struct { cursor: session.Cursor, limit: u32 },
     find: u64,
     find_guid: []const u8,
-    metadata: []const u64,
+    metadata: struct { ids: []const u64, cancellation: ?*session.Cancellation },
     type_counts,
     by_type: struct { name: []const u8, include_subtypes: bool },
     schema,
@@ -56,6 +61,41 @@ fn setIntegers(view: *session.ReadView, integers: []const u64) void {
     view.integers = if (integers.len == 0) null else integers.ptr;
 }
 
+/// Compares the entity's type with `name` and its subtypes, like the eager ABI.
+pub fn isA(owner: *session.Owner, id: u64, name: []const u8) !bool {
+    const reader = owner.committedReader();
+    const type_id = reader.liveType(reader.find(id) orelse return error.UnknownEntity) orelse return error.UnknownEntity;
+    if (reader.file.opaqueTypeName(type_id)) |opaque_name| return std.ascii.eqlIgnoreCase(opaque_name, name);
+    return reader.schema.isA(type_id, reader.schema.entityIndex(name) orelse return false);
+}
+
+/// Describes one value like the eager ABI, without its children. The result
+/// owns the bytes the descriptor points to; it is null when there are none.
+pub fn describeValue(owner: *session.Owner, id: u64, path: []align(1) const u32, out: *c.ValueDescriptor) !?*session.Result {
+    const reader = owner.committedReader();
+    const slot = reader.find(id) orelse return error.UnknownEntity;
+    var bad_step: usize = undefined;
+    const value: semantic.Value = .{ .raw = try reader.valueAt(slot, path, &bad_step) };
+    var scratch: std.heap.ArenaAllocator = .init(owner.budget.allocator());
+    defer scratch.deinit();
+    if (value.kind() == .list or value.kind() == .typed) {
+        var children = try value.children();
+        c.describeValue(@as(ArgumentValue, if (value.typeName()) |name| .{ .typed_wrapper = .{ .name = name, .inner = &.{} } } else .{ .list = &.{} }), out);
+        while (try children.next()) |_| out.child_count += 1;
+    } else c.describeValue(try value.copy(scratch.allocator(), 0), out);
+    if (out.text_len == 0 and out.binary_len == 0) {
+        out.text_ptr = null;
+        out.binary_ptr = null;
+        return null;
+    }
+    const result = try session.Result.create(7, 0);
+    errdefer result.release();
+    // A value has text or bytes, never both.
+    result.bytes = try session.a.dupe(u8, if (out.text_len != 0) out.text_ptr.?[0..out.text_len] else out.binary_ptr.?[0..out.binary_len]);
+    if (out.text_len != 0) out.text_ptr = result.bytes.ptr else out.binary_ptr = result.bytes.ptr;
+    return result;
+}
+
 pub const MetadataRequest = struct { id: u64, index: usize };
 
 pub fn execute(owner: *session.Owner, query: Query, failed_metadata: *?MetadataRequest) !*session.Result {
@@ -95,9 +135,10 @@ pub fn execute(owner: *session.Owner, query: Query, failed_metadata: *?MetadataR
             rows[0] = try metadata(reader, allocator, slot);
             setRows(view, rows);
         },
-        .metadata => |ids| {
-            const rows = try allocator.alloc(session.ReadRow, ids.len);
-            for (ids, rows, 0..) |id, *row, index| {
+        .metadata => |selection| {
+            const rows = try allocator.alloc(session.ReadRow, selection.ids.len);
+            for (selection.ids, rows, 0..) |id, *row, index| {
+                if (index & 1023 == 0) try session.Cancellation.check(selection.cancellation);
                 const slot = reader.find(id) orelse {
                     failed_metadata.* = .{ .id = id, .index = index };
                     return error.UnknownEntity;
@@ -145,11 +186,22 @@ pub fn execute(owner: *session.Owner, query: Query, failed_metadata: *?MetadataR
         },
         .value => |attribute| {
             const slot = reader.find(attribute.id) orelse return error.UnknownEntity;
-            var bad_step: usize = undefined;
-            const raw = try reader.valueAt(slot, attribute.path, &bad_step);
             var scratch: std.heap.ArenaAllocator = .init(owner.budget.allocator());
             defer scratch.deinit();
-            const value = try (semantic.Value{ .raw = raw }).copy(scratch.allocator(), 0);
+            const value: queries.Value = if (attribute.path.len == 0) record: {
+                // One walk: reading each attribute by index starts over at the first.
+                var values: std.ArrayList(Argument) = .empty;
+                var it = AttrIterator.init(reader.recordAt(slot));
+                while (it.next()) |text| {
+                    const raw = lazy.scan(text) orelse return error.MissingValue;
+                    try values.append(scratch.allocator(), .{ .value = try (semantic.Value{ .raw = raw }).copy(scratch.allocator(), 0) });
+                }
+                break :record .{ .list = values.items };
+            } else single: {
+                var bad_step: usize = undefined;
+                const raw = try reader.valueAt(slot, attribute.path, &bad_step);
+                break :single try (semantic.Value{ .raw = raw }).copy(scratch.allocator(), 0);
+            };
             var output: std.Io.Writer.Allocating = .init(allocator);
             defer output.deinit();
             var json: std.json.Stringify = .{ .writer = &output.writer };
@@ -161,10 +213,7 @@ pub fn execute(owner: *session.Owner, query: Query, failed_metadata: *?MetadataR
             const budget = owner.budget.allocator();
             const options: queries.Options = .{ .include_type = selection.include_type };
             const poller = if (selection.cancellation) |token| token.asPoller() else null;
-            var batch = if (poller) |token|
-                try context.queryCancellable(budget, selection.ids, options, token)
-            else
-                try context.query(budget, selection.ids, options);
+            var batch = try context.queryCancellable(budget, selection.ids, options, poller);
             defer batch.deinit();
             owned.setBytes(if (selection.binary) try binary_wire.owned(allocator, &batch, poller) else try json_wire.owned(allocator, &batch));
         },

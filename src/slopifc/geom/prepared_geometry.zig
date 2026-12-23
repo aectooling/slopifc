@@ -3,6 +3,7 @@
 const std = @import("std");
 const absolute = @import("faceted_error.zig");
 const parser = @import("../parser/parser.zig");
+const parser_file = @import("../parser/ifc_file.zig");
 const LimitedAllocator = @import("../limited_allocator.zig").LimitedAllocator;
 const ReusableScratchAllocator = @import("../reusable_scratch_allocator.zig").ReusableScratchAllocator;
 const pure = @import("pure_mesh.zig");
@@ -20,9 +21,19 @@ const curve_quality = @import("curve_quality.zig");
 const color_mod = @import("../materials/color.zig");
 const material_mod = @import("../materials/material_table.zig");
 const unresolved_entity_index = std.math.maxInt(u32);
+const builtin = @import("builtin");
+const threaded = !builtin.single_threaded;
+/// Only for mutexes and conditions, which need no state of their own. An
+/// instance of one's own would replace the host's signal handlers.
+const io = std.Io.Threaded.global_single_threaded.io();
+/// Windows commits all of it. Real models use 0.5 MiB, or 1.4 MiB in a debug build.
+const thread_stack_bytes = 4 * 1024 * 1024;
+/// Automatic thread count, further limited by the CPU count.
+const auto_workers = 8;
+/// Fewer products per thread than this do not pay for starting it, so models
+/// under twice as many stay on the calling thread. Measured on 63 real files.
+const auto_products_per_thread = 32;
 // Deterministic work guard; compiled out of production evaluation paths.
-pub threadlocal var python_workers: u32 = 1;
-pub threadlocal var python_instancing: bool = false;
 pub threadlocal var test_render_evaluations: usize = 0;
 pub const prepare_flag_scope_building: u32 = 0x08;
 pub const prepare_flag_scope_analytical: u32 = 0x10;
@@ -45,6 +56,16 @@ pub const RenderFrame = struct {
     reference: [3]f64 = .{ 0, 0, 0 },
     origin: [3]f64 = .{ 0, 0, 0 },
     captured: bool = false,
+};
+
+/// How to run a preparation. Neither choice changes the prepared triangles.
+pub const Execution = struct {
+    /// Threads that walk products; 1 uses the calling thread only, and 0
+    /// chooses from the CPU count and the number of products. With more than
+    /// one, the caller's allocator must be thread-safe.
+    workers: u32 = 1,
+    /// Store equal meshes once, however the model expresses them.
+    instancing: bool = false,
 };
 
 /// The prepared model's entity rows, behind one concrete interface so each
@@ -332,6 +353,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             shared_cache_evictions: usize = 0,
             render_data_bytes: usize = 0,
             render_capacity_bytes: usize = 0,
+            products: geom.diagnostics.Coverage = .{},
         };
         pub const BuildError = geom.Error || error{ Parse, InvalidOptions };
         const RenderBuildError = BuildError || error{Cancelled};
@@ -347,6 +369,13 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
         // the worker's entire wasm32 address space.
         const product_mesh_budget_bytes: usize = 128 * 1024 * 1024;
         const shared_geometry_cache_budget_bytes = mesh_cache.defaultBudgetBytes;
+
+        fn initScratch(allocator: std.mem.Allocator) ReusableScratchAllocator {
+            return if (threaded)
+                .initInTwo(allocator, product_scratch_budget_bytes, product_scratch_chunk_bytes)
+            else
+                .init(allocator, product_scratch_budget_bytes, product_scratch_chunk_bytes);
+        }
 
         const TempInstance = struct {
             double_sided_surface: bool = false,
@@ -392,129 +421,335 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             }
         };
 
-        // One pending product per worker. Each worker owns its scratch and
-        // limit counters until the ordered consumer releases the product.
-        const Worker = struct {
-            io: std.Io,
-            ready: std.Io.Event = .unset,
-            consumed: std.Io.Event = .unset,
-            stop: std.atomic.Value(bool) = .init(false),
-            thread: ?std.Thread = null,
-            rows: []const usize,
+        // Walks products in row order for one consumer: `take` hands out the
+        // next product and `done` lets go of it. Threads walk ahead of the
+        // consumer in short runs of consecutive products. Each product keeps
+        // its own limits, report, markers and measurements, and each thread its
+        // own memory, so an outcome does not depend on who walked the product or
+        // when. With no threads the consumer walks every product.
+        const Walker = struct {
+            const run_len = 8;
+            /// Runs per thread that may be walked or waiting at a time.
+            const window = 4;
+
+            const Walked = struct {
+                mesh: LimitedAllocator = undefined,
+                report: geom.diagnostics.Report = .{},
+                records: []geom.diagnostics.Record = &.{},
+                markers: SourceMarkers,
+                measurements: absolute.Groups,
+                headers: std.ArrayListUnmanaged(geom.ItemMesh) = .empty,
+                masters: mesh_cache.Masters.Held = .empty,
+                result: geom.Error!?[]geom.ItemMesh = null,
+
+                fn init(allocator: std.mem.Allocator) Walked {
+                    return .{ .markers = .{ .allocator = allocator }, .measurements = .{ .allocator = allocator } };
+                }
+
+                fn discard(self: *Walked) void {
+                    if (self.result catch null) |groups| for (groups) |*group| group.mesh.deinit();
+                    self.result = null;
+                    mesh_cache.Masters.release(&self.masters);
+                }
+
+                fn bytes(self: *const Walked) usize {
+                    var total: usize = 0;
+                    if (self.result catch null) |groups| for (groups) |group| {
+                        total += group.mesh.ownBytes();
+                    };
+                    var masters = self.masters.valueIterator();
+                    while (masters.next()) |master| total += master.mesh.ownBytes();
+                    return total;
+                }
+
+                /// Return everything a thread allocated for this product.
+                fn forget(self: *Walked) void {
+                    self.discard();
+                    self.masters.clearAndFree(self.measurements.allocator);
+                    self.markers.entries.clearAndFree(self.markers.allocator);
+                    self.headers.clearAndFree(self.measurements.allocator);
+                    self.measurements.values.clearAndFree(self.measurements.allocator);
+                }
+            };
+
+            const Slot = struct { ready: bool = false, items: []Walked, bytes: usize = 0 };
+
+            /// Memory of one walk at a time, whatever other threads do.
+            const Scratch = struct {
+                arena: *ReusableScratchAllocator,
+                masters: mesh_cache.Masters,
+
+                fn init(self: *const Walker, arena: *ReusableScratchAllocator) Scratch {
+                    var masters = arena.sibling();
+                    // Few need much, and every thread keeps its first chunk.
+                    masters.chunk_bytes = @max(masters.chunk_bytes / 4, 1);
+                    return .{ .arena = arena, .masters = .{ .arena = masters, .meshes = self.shared } };
+                }
+            };
+
+            a: std.mem.Allocator,
+            /// Scratch, meshes and lists of the threads.
+            shared: std.mem.Allocator,
             file: *parser.IfcFile,
             prep: *geom.PreparationContext,
             options: geom.ConvertGeomOptions,
-            report: geom.diagnostics.Report = .{ .capture_details = false },
-            markers: SourceMarkers = .{},
-            measurements: absolute.Groups,
-            result: geom.Error!?[]geom.ItemMesh = null,
-
+            mode: geom.diagnostics.Mode,
             extrusions: ?*pure.ExtrudeCache,
             cancellation: ?*const std.atomic.Value(u32),
+            own: Walked,
+            current: *Walked = undefined,
 
-            fn run(self: *Worker) void {
+            threads: []std.Thread = &.{},
+            started: usize = 0,
+            rows: []u32 = &.{},
+            slots: []Slot = &.{},
+            items: []Walked = &.{},
+            records: []geom.diagnostics.Record = &.{},
+            /// The consumer's.
+            scratch: Scratch = undefined,
+            cursor: usize = 0,
+
+            /// Guards the fields below and every slot's `ready`.
+            mutex: std.Io.Mutex = .init,
+            room: std.Io.Condition = .init,
+            filled: std.Io.Condition = .init,
+            claimed: usize = 0,
+            consumed: usize = 0,
+            /// Held by finished products. A thread starts no other while this is
+            /// over the scratch limit, except in the run the consumer needs next.
+            ahead_bytes: usize = 0,
+            /// Also skips the rest of a run.
+            stop: std.atomic.Value(bool) = .init(false),
+
+            fn create(shared: std.mem.Allocator, file: *parser.IfcFile, opts: geom.ConvertGeomOptions, report: *const geom.diagnostics.Report, cancellation: ?*const std.atomic.Value(u32), context: BuildContext) error{OutOfMemory}!*Walker {
+                const a = if (context.stream != null) shared else context.preparation.allocator;
+                const self = try a.create(Walker);
+                errdefer a.destroy(self);
+                const per_product: usize = if (report.capture_details or report.record_observer != null) geom.diagnostics.key_count else 0;
+                self.* = .{
+                    .a = a,
+                    .shared = shared,
+                    .file = file,
+                    .prep = context.preparation,
+                    .options = opts,
+                    .mode = report.mode,
+                    .extrusions = pure.extrude_cache,
+                    .cancellation = cancellation,
+                    .own = .init(shared),
+                };
+                self.own.records = try a.alloc(geom.diagnostics.Record, per_product);
+                self.scratch = .init(self, context.product_scratch);
+                // Without memory for them, the consumer does the same work alone.
+                self.start(context, per_product) catch self.stopThreads();
+                return self;
+            }
+
+            fn start(self: *Walker, context: BuildContext, per_product: usize) !void {
+                // A live projection resolves records through a binding of the
+                // calling thread, into state that is not shared.
+                if (parser_file.currentLive() != null) return;
+                var wanted: usize = context.execution.workers;
+                if (wanted == 1) return;
+                if (wanted == 0) wanted = @min(std.Thread.getCpuCount() catch 1, auto_workers);
+                if (wanted < 2) return;
+
+                const a = self.a;
+                var filter = geom_scope.ProductFilter.init(self.file, self.options);
+                var rows: std.ArrayListUnmanaged(u32) = .empty;
+                defer rows.deinit(a);
+                for (0..self.file.instanceCount()) |row| {
+                    if (context.selection) |selected| if (!selected.contains(self.file.ids.items[row])) continue;
+                    if (filter.matchesAt(row)) try rows.append(a, @intCast(row));
+                }
+                if (context.execution.workers == 0) wanted = @min(wanted, rows.items.len / auto_products_per_thread);
+                const count = @min(wanted, std.math.divCeil(usize, rows.items.len, run_len) catch unreachable);
+                if (count < 2) return;
+
+                self.rows = try rows.toOwnedSlice(a);
+                self.threads = try a.alloc(std.Thread, count);
+                self.slots = try a.alloc(Slot, count * window);
+                self.items = try a.alloc(Walked, self.slots.len * run_len);
+                for (self.items) |*item| item.* = .init(self.shared);
+                self.records = try a.alloc(geom.diagnostics.Record, self.items.len * per_product);
+                for (self.items, 0..) |*item, i| item.records = self.records[i * per_product ..][0..per_product];
+                for (self.slots, 0..) |*slot, i| slot.* = .{ .items = self.items[i * run_len ..][0..run_len] };
+                for (self.threads) |*thread| {
+                    thread.* = std.Thread.spawn(.{ .stack_size = thread_stack_bytes }, run, .{self}) catch break;
+                    self.started += 1;
+                }
+                if (self.started == 0) return error.OutOfMemory;
+            }
+
+            fn cancelled(self: *const Walker) bool {
+                return if (self.cancellation) |token| token.load(.acquire) != 0 else false;
+            }
+
+            fn walk(self: *Walker, item: *Walked, scratch: *Scratch, backing_limit: ?*bool, row: usize) void {
+                const arena = scratch.arena;
+                arena.restart();
+                scratch.masters.begin(&item.masters);
+                item.mesh = LimitedAllocator.init(self.shared, product_mesh_budget_bytes);
+                item.report = .{ .mode = self.mode, .capture_details = item.records.len != 0, .records = item.records };
+                item.markers.rollback(0);
+                clearProductLimits(arena, &item.mesh, backing_limit);
+                var opts = self.options;
+                opts.diagnostics = &item.report;
+                opts.internal_product_limit_flags = .{ &arena.last_failure_was_limit, &item.mesh.last_failure_was_limit, backing_limit, &scratch.masters.arena.last_failure_was_limit };
+                opts.internal_masters = &scratch.masters;
+                var precisions: geom.item_precision.Scope = .{ .allocator = self.shared, .file = self.file };
+                precisions.enter();
+                defer precisions.leave();
+                item.result = geom.walkElementGroupedForRenderMeasured(self.prep, self.file, arena.allocator(), item.mesh.allocator(), self.file.instanceAt(row), opts, &item.markers, &item.measurements) catch |err| limited: {
+                    if (err == error.OutOfMemory and opts.productLimitHit() and item.report.failure != .out_of_memory) {
+                        item.report.fatal(.resource_limit);
+                        break :limited error.GeometryTooLarge;
+                    }
+                    break :limited err;
+                };
+            }
+
+            fn run(self: *Walker) void {
                 pure.extrude_cache = self.extrusions;
                 planar_boolean.cancellation = self.cancellation;
-                defer {
-                    pure.extrude_cache = null;
-                    planar_boolean.cancellation = null;
-                }
-                const a = self.prep.allocator;
-                var arena = ReusableScratchAllocator.init(a, product_scratch_budget_bytes, product_scratch_chunk_bytes);
+                var arena = self.scratch.arena.sibling();
                 defer arena.deinit();
-                defer self.markers.deinit(a);
-                defer self.measurements.values.deinit(a);
-                var limit = LimitedAllocator.init(a, product_mesh_budget_bytes);
-                var opts = self.options;
-                opts.diagnostics = &self.report;
-                opts.internal_product_limit_flags = .{ &arena.last_failure_was_limit, &limit.last_failure_was_limit, null };
-                for (self.rows) |row| {
-                    if (self.stop.load(.acquire)) break;
-                    self.report = .{ .capture_details = false };
-                    self.markers.rollback(0);
-                    clearProductLimits(&arena, &limit, null);
-                    self.result = geom.walkElementGroupedForRenderMeasured(self.prep, self.file, arena.allocator(), limit.allocator(), self.file.instanceAt(row), opts, &self.markers, &self.measurements) catch |err| failed: {
-                        if (err == error.OutOfMemory and opts.productLimitHit() and self.report.failure != .out_of_memory) break :failed error.GeometryTooLarge;
-                        break :failed err;
-                    };
-                    self.ready.set(self.io);
-                    self.consumed.waitUncancelable(self.io);
-                    self.consumed.reset();
-                    // On early exit the consumer may never take ownership.
-                    if (self.result catch null) |groups| for (groups) |*g| g.mesh.deinit();
-                    arena.reset();
+                var scratch: Scratch = .init(self, &arena);
+                defer scratch.masters.arena.deinit();
+                self.mutex.lockUncancelable(io);
+                defer self.mutex.unlock(io);
+                while (!self.stop.load(.monotonic) and self.claimed * run_len < self.rows.len) {
+                    if (self.claimed - self.consumed == self.slots.len or self.tooFarAhead(self.claimed)) {
+                        self.room.waitUncancelable(io, &self.mutex);
+                        continue;
+                    }
+                    const index = self.claimed;
+                    const slot = &self.slots[index % self.slots.len];
+                    self.claimed += 1;
+                    slot.bytes = 0;
+                    for (self.rows[index * run_len ..][0..@min(run_len, self.rows.len - index * run_len)], 0..) |row, i| {
+                        while (self.tooFarAhead(index) and !self.stop.load(.monotonic)) self.room.waitUncancelable(io, &self.mutex);
+                        if (self.stop.load(.monotonic) or self.cancelled()) break;
+                        const item = &slot.items[i];
+                        self.mutex.unlock(io);
+                        self.walkAhead(item, &scratch, row);
+                        const bytes = item.bytes();
+                        self.mutex.lockUncancelable(io);
+                        slot.bytes += bytes;
+                        self.ahead_bytes += bytes;
+                    }
+                    slot.ready = true;
+                    self.filled.signal(io);
                 }
             }
 
-            fn take(self: *Worker, markers: *SourceMarkers, measurements: *absolute.Groups, report: *geom.diagnostics.Report, id: u64) RenderBuildError!?[]geom.ItemMesh {
-                self.ready.waitUncancelable(self.io);
-                self.ready.reset();
-                const groups = try self.result;
-                const walked = (WalkCounts{ .products = @splat(0), .exported = 0 }).since(&self.report, id);
-                report.absorb(&self.report, &.{}, id, walked.outcome, walked.exported);
-                for (self.markers.entries.items) |m| try markers.append(self.prep.allocator, m);
-                std.mem.swap(absolute.Groups, measurements, &self.measurements);
-                self.result = null;
+            /// The mutex is held. The consumer's next run is always claimed or
+            /// free to claim, and never waits: so it cannot wait for ever.
+            fn tooFarAhead(self: *const Walker, index: usize) bool {
+                return index != self.consumed and self.ahead_bytes > self.scratch.arena.limit_bytes;
+            }
+
+            fn walkAhead(self: *Walker, item: *Walked, scratch: *Scratch, row: usize) void {
+                self.walk(item, scratch, null, row);
+                const groups = (item.result catch null) orelse return mesh_cache.Masters.release(&item.masters);
+                // The group headers live in this thread's scratch.
+                item.headers.clearRetainingCapacity();
+                if (item.headers.appendSlice(self.shared, groups)) {
+                    item.result = item.headers.items;
+                } else |err| {
+                    item.discard();
+                    item.result = err;
+                }
+            }
+
+            /// The next product's meshes, which the caller frees before `done`.
+            fn take(self: *Walker, row: usize, backing_limit: ?*bool, markers: *SourceMarkers, report: *geom.diagnostics.Report, id: u64) RenderBuildError!?[]geom.ItemMesh {
+                self.current = &self.own;
+                if (self.started != 0) {
+                    const slot = &self.slots[(self.cursor / run_len) % self.slots.len];
+                    if (self.cursor % run_len == 0) {
+                        self.mutex.lockUncancelable(io);
+                        defer self.mutex.unlock(io);
+                        while (!slot.ready) self.filled.waitUncancelable(io, &self.mutex);
+                    }
+                    std.debug.assert(self.rows[self.cursor] == row);
+                    self.current = &slot.items[self.cursor % run_len];
+                }
+                if (self.cancelled()) return error.Cancelled;
+                if (self.started == 0) self.walk(&self.own, &self.scratch, backing_limit, row);
+
+                const item = self.current;
+                errdefer item.discard();
+                const walked = (WalkCounts{ .products = @splat(0), .exported = 0 }).since(&item.report, id);
+                report.absorb(&item.report, item.report.details(), id, walked.outcome, walked.exported);
+                const groups = try item.result;
+                for (item.markers.entries.items) |marker| try markers.append(marker);
+                item.result = null;
                 return groups;
+            }
+
+            fn done(self: *Walker) void {
+                mesh_cache.Masters.release(&self.current.masters);
+                if (self.started == 0) return;
+                self.cursor += 1;
+                if (self.cursor % run_len != 0) return;
+                self.mutex.lockUncancelable(io);
+                const slot = &self.slots[self.consumed % self.slots.len];
+                slot.ready = false;
+                self.ahead_bytes -= slot.bytes;
+                self.consumed += 1;
+                self.mutex.unlock(io);
+                self.room.broadcast(io);
+            }
+
+            fn stopThreads(self: *Walker) void {
+                if (self.started != 0) {
+                    self.mutex.lockUncancelable(io);
+                    self.stop.store(true, .monotonic);
+                    self.mutex.unlock(io);
+                    self.room.broadcast(io);
+                    for (self.threads[0..self.started]) |thread| thread.join();
+                }
+                self.started = 0;
+                for (self.items) |*item| item.forget();
+                self.a.free(self.records);
+                self.a.free(self.items);
+                self.a.free(self.slots);
+                self.a.free(self.threads);
+                self.a.free(self.rows);
+                self.records = &.{};
+                self.items = &.{};
+                self.slots = &.{};
+                self.threads = &.{};
+                self.rows = &.{};
+            }
+
+            fn destroy(self: *Walker) void {
+                self.stopThreads();
+                self.own.forget();
+                self.scratch.masters.arena.deinit();
+                self.a.free(self.own.records);
+                self.a.destroy(self);
             }
         };
 
-        const Workers = struct {
-            runtime: std.Io.Threaded,
-            slots: []Worker,
-            rows: []usize,
-            cursor: usize = 0,
+        /// State of the walk that a batch iterator keeps between its batches,
+        /// so threads can walk ahead of the batch being filled.
+        pub const Stream = struct {
+            walker: ?*Walker = null,
+            /// Memory of all threads and the mesh cache.
+            shared: std.mem.Allocator,
 
-            fn start(a: std.mem.Allocator, file: *parser.IfcFile, prep: *geom.PreparationContext, opts: geom.ConvertGeomOptions, count: usize) !?*Workers {
-                var filter = geom_scope.ProductFilter.init(file, opts);
-                var list: std.ArrayListUnmanaged(usize) = .empty;
-                defer list.deinit(a);
-                for (0..file.instanceCount()) |row| if (filter.matchesAt(row)) {
-                    try list.append(a, row);
-                };
-                if (list.items.len < count) return null;
-                const self = try a.create(Workers);
-                errdefer a.destroy(self);
-                const slots = try a.alloc(Worker, count);
-                errdefer a.free(slots);
-                const rows = try a.alloc(usize, list.items.len);
-                self.* = .{ .runtime = .init(a, .{}), .slots = slots, .rows = rows };
-                var offset: usize = 0;
-                for (slots, 0..) |*w, i| {
-                    const first = offset;
-                    var j = i;
-                    while (j < list.items.len) : (j += count) {
-                        rows[offset] = list.items[j];
-                        offset += 1;
-                    }
-                    w.* = .{ .extrusions = pure.extrude_cache, .cancellation = planar_boolean.cancellation, .rows = rows[first..offset], .file = file, .prep = prep, .options = opts, .io = self.runtime.io(), .measurements = .{ .allocator = a } };
-                }
-                for (slots) |*w| w.thread = std.Thread.spawn(.{}, Worker.run, .{w}) catch {
-                    self.close(a);
-                    return null;
-                };
-                return self;
-            }
-            fn next(self: *Workers) *Worker {
-                defer self.cursor += 1;
-                return &self.slots[self.cursor % self.slots.len];
-            }
-            fn close(self: *Workers, a: std.mem.Allocator) void {
-                for (self.slots) |*w| {
-                    w.stop.store(true, .release);
-                    w.consumed.set(w.io);
-                }
-                for (self.slots) |*w| if (w.thread) |thread| thread.join();
-                self.runtime.deinit();
-                a.free(self.rows);
-                a.free(self.slots);
-                a.destroy(self);
+            /// Must run before the preparation context or the caps go away.
+            pub fn close(self: *Stream) void {
+                if (self.walker) |walker| walker.destroy();
+                self.walker = null;
             }
         };
 
         const ProductBounds = struct {
             entity_index: u32,
             bounds: [6]f64,
+            primary: bool,
         };
 
         const empty_bounds = [6]f64{
@@ -553,6 +788,57 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             scratch.last_failure_was_limit = false;
             mesh.last_failure_was_limit = false;
             if (backing) |flag| flag.* = false;
+        }
+
+        /// Middle of the `primary` products in the fullest cube of this width, or
+        /// null if it holds them all. Cubes overlap by half, and an equal count
+        /// goes to the lowest, so the order of products does not matter.
+        fn densestCentre(allocator: std.mem.Allocator, products: []const ProductBounds, primary: bool, bounds: [6]f64, width: f64) error{OutOfMemory}!?[3]f64 {
+            const Cube = [3]i64;
+            const of = struct {
+                fn cell(product: [6]f64, low: [6]f64, size: f64) Cube {
+                    var at: Cube = undefined;
+                    for (&at, 0..) |*value, axis| {
+                        const middle = product[axis] * 0.5 + product[axis + 3] * 0.5 - low[axis];
+                        value.* = @intFromFloat(@min(middle / size, 0x1p60));
+                    }
+                    return at;
+                }
+            };
+            var counts: std.AutoHashMapUnmanaged(Cube, usize) = .empty;
+            defer counts.deinit(allocator);
+            var fullest: Cube = undefined;
+            var most: usize = 0;
+            var total: usize = 0;
+            for (products) |product| {
+                if (product.primary != primary) continue;
+                total += 1;
+                const last = of.cell(product.bounds, bounds, width / 2);
+                for (0..8) |corner| {
+                    var cube = last;
+                    for (&cube, 0..) |*value, axis| value.* -= @intCast(corner >> @intCast(axis) & 1);
+                    const entry = try counts.getOrPutValue(allocator, cube, 0);
+                    entry.value_ptr.* += 1;
+                    if (entry.value_ptr.* < most or (entry.value_ptr.* == most and std.mem.order(i64, &cube, &fullest) != .lt)) continue;
+                    most = entry.value_ptr.*;
+                    fullest = cube;
+                }
+            }
+            if (most == total) return null;
+            var middle = empty_bounds;
+            for (products) |product| {
+                if (product.primary != primary) continue;
+                const at = of.cell(product.bounds, bounds, width / 2);
+                for (at, fullest) |value, first| {
+                    if (value != first and value != first + 1) break;
+                } else {
+                    updateBounds(&middle, product.bounds[0..3].*);
+                    updateBounds(&middle, product.bounds[3..6].*);
+                }
+            }
+            var centre: [3]f64 = undefined;
+            for (&centre, 0..) |*value, axis| value.* = middle[axis] * 0.5 + middle[axis + 3] * 0.5;
+            return centre;
         }
 
         const Exclusion = struct {
@@ -600,7 +886,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
         /// Drop uploads that no retained instance references, then free chunks
         /// left empty. Each list reserves in geometry order within its last
         /// chunk, so a retained range only moves toward its chunk's start.
-        fn compactGeometry(allocator: std.mem.Allocator, instances: []TempInstance, vertex_stride: u32, vertex_data: *ChunkedRenderList(f32), indices: *ChunkedRenderList(u32), columns: GeometryColumns) error{OutOfMemory}!void {
+        fn compactGeometry(allocator: std.mem.Allocator, instances: []TempInstance, vertex_stride: u32, vertex_data: *ChunkedRenderList(f32), indices: *ChunkedRenderList(u32), columns: GeometryColumns, instancing: bool) error{OutOfMemory}!void {
             const unused = std.math.maxInt(u32);
             const geometry_count = columns.vertex_offsets.items.len;
             const remap = try allocator.alloc(u32, geometry_count);
@@ -631,7 +917,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 const value_count = @as(usize, columns.vertex_counts.items[g]) * vertex_stride;
                 // Only alias fully validated uploads. Keep each source item
                 // row so per-instance provenance survives compaction.
-                if (python_instancing) {
+                if (instancing) {
                     const bytes = std.mem.sliceAsBytes(vertex_chunk[@as(usize, old_vertex) * vertex_stride ..][0..value_count]);
                     const n = columns.index_counts.items[g];
                     const entry = try masters.getOrPut(allocator, std.hash.Wyhash.hash(n, bytes));
@@ -925,7 +1211,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
         }
 
         fn acceptableRender(vertices: []const f32, corners: []const u32, stride: usize, offset: u32, count: usize, precision: RenderPrecision, upload_error: absolute.Bound, nominal: mapping.Mat4, serialized: []const f32, scale: f64, reference: [3]f64, origin_offset: [3]f64, closed: bool, uploaded_bounds: [6]f32) bool {
-            if (@import("builtin").is_test) test_render_evaluations += 1;
+            if (builtin.is_test) test_render_evaluations += 1;
             const residual = if (precision.error_bound == .source) precision.error_bound.source else upload_error;
             return @import("render_tolerance.zig").acceptableWithBounds(vertices, corners, stride, offset, count, nominal, serialized, scale, reference, origin_offset, residual, closed, uploaded_bounds);
         }
@@ -1010,16 +1296,16 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             return total;
         }
 
-        pub fn buildSelectedReportedQuality(abi_allocator: std.mem.Allocator, geom_file: *parser.IfcFile, model: anytype, flags: u32, cancellation: ?*const std.atomic.Value(u32), express_ids: ?[]const u64, report: ?*geom.diagnostics.Report, quality: ?curve_quality.Options) RenderBuildError!Result {
-            return buildSelectedWithFrame(abi_allocator, geom_file, model, flags, cancellation, express_ids, report, quality, false);
+        pub fn buildSelectedReportedQuality(abi_allocator: std.mem.Allocator, geom_file: *parser.IfcFile, model: anytype, flags: u32, cancellation: ?*const std.atomic.Value(u32), express_ids: ?[]const u64, report: ?*geom.diagnostics.Report, quality: ?curve_quality.Options, execution: Execution) RenderBuildError!Result {
+            return buildSelectedWithFrame(abi_allocator, geom_file, model, flags, cancellation, express_ids, report, quality, execution, false);
         }
 
         /// GLB chooses its frame automatically; explicit prepare APIs do not.
-        pub fn buildSelectedForGlb(abi_allocator: std.mem.Allocator, geom_file: *parser.IfcFile, model: anytype, flags: u32, cancellation: ?*const std.atomic.Value(u32), express_ids: ?[]const u64, report: ?*geom.diagnostics.Report, quality: ?curve_quality.Options) RenderBuildError!Result {
-            return buildSelectedWithFrame(abi_allocator, geom_file, model, flags, cancellation, express_ids, report, quality, true);
+        pub fn buildSelectedForGlb(abi_allocator: std.mem.Allocator, geom_file: *parser.IfcFile, model: anytype, flags: u32, cancellation: ?*const std.atomic.Value(u32), express_ids: ?[]const u64, report: ?*geom.diagnostics.Report, quality: ?curve_quality.Options, execution: Execution) RenderBuildError!Result {
+            return buildSelectedWithFrame(abi_allocator, geom_file, model, flags, cancellation, express_ids, report, quality, execution, true);
         }
 
-        fn buildSelectedWithFrame(abi_allocator: std.mem.Allocator, geom_file: *parser.IfcFile, model: anytype, flags: u32, cancellation: ?*const std.atomic.Value(u32), express_ids: ?[]const u64, report: ?*geom.diagnostics.Report, quality: ?curve_quality.Options, auto_glb_frame: bool) RenderBuildError!Result {
+        fn buildSelectedWithFrame(abi_allocator: std.mem.Allocator, geom_file: *parser.IfcFile, model: anytype, flags: u32, cancellation: ?*const std.atomic.Value(u32), express_ids: ?[]const u64, report: ?*geom.diagnostics.Report, quality: ?curve_quality.Options, execution: Execution, auto_glb_frame: bool) RenderBuildError!Result {
             if (cancellation) |token| if (token.load(.acquire) != 0) return error.Cancelled;
             var selected: std.AutoHashMapUnmanaged(u64, void) = .empty;
             defer selected.deinit(abi_allocator);
@@ -1041,11 +1327,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             };
             defer preparation.deinit();
 
-            var product_scratch = ReusableScratchAllocator.init(
-                abi_allocator,
-                product_scratch_budget_bytes,
-                product_scratch_chunk_bytes,
-            );
+            var product_scratch = initScratch(abi_allocator);
             defer product_scratch.deinit();
 
             var colors = color_mod.ColorIndex.build(geom_file, abi_allocator) catch
@@ -1057,6 +1339,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 .colors = &colors,
                 .selection = if (express_ids == null) null else &selected,
                 .auto_glb_frame = auto_glb_frame,
+                .execution = execution,
             }, null);
         }
 
@@ -1120,7 +1403,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                     .evictions = cache.evictions,
                 };
             };
-            var product_scratch = ReusableScratchAllocator.init(abi_allocator, product_scratch_budget_bytes, product_scratch_chunk_bytes);
+            var product_scratch = initScratch(abi_allocator);
             defer product_scratch.deinit();
             var colors = color_mod.ColorIndex.build(geom_file, abi_allocator) catch return error.OutOfMemory;
             defer colors.deinit(abi_allocator);
@@ -1146,6 +1429,9 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             scratch_backing_limit: ?*bool = null,
             /// Live scoped preparations only (M6 B1): fixed and captured frame.
             frame: ?*RenderFrame = null,
+            execution: Execution = .{},
+            /// Batches of one iterator only.
+            stream: ?*Stream = null,
         };
 
         pub const BatchControl = struct {
@@ -1225,7 +1511,8 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                     const product = data.geom_file.byId(data.model.expressIdAt(instance.entity_index)) orelse break :instance_check error.IncompleteGeometry;
                     const item = representation_item orelse break :instance_check error.IncompleteGeometry;
                     const analytical = data.report != null and data.opts.scopes.analytical and geom_scope.isSpace(data.geom_file, product.type_name);
-                    if (ordinary_faceted or measured_sweep) break :precision geom.ordinaryProductPrecision(data.geom_file, product, item, analytical) catch |err| switch (err) {
+                    if (ordinary_faceted or measured_sweep) break :precision geom.ordinaryProductPrecision(data.abi_allocator, data.geom_file, product, item, analytical) catch |err| switch (err) {
+                        error.OutOfMemory => break :instance_check error.OutOfMemory,
                         error.InvalidContext => if (ordinary_faceted) break :instance_check error.IncompleteGeometry else null,
                         error.IncompleteGeometry => break :instance_check error.IncompleteGeometry,
                     };
@@ -1249,12 +1536,12 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                     const vertex_count = data.geometry_vertex_counts.items[g];
                     const index_chunk = data.indices.chunks.items[data.geometry_index_chunk_indices.items[g]];
                     const index_start = data.geometry_index_offsets.items[g];
-                    clearProductLimits(data.product_scratch, data.product_mesh_limit, data.context.scratch_backing_limit);
+                    clearProductLimits(data.product_scratch, data.product_mesh_limit, data.backing_limit);
                     if (!(final_source.verifyReported(data.scratch, data.geom_file, obligation, vertex_chunk[vertex_start..][0 .. @as(usize, vertex_count) * data.vertex_stride], index_chunk[index_start..][0..data.geometry_index_counts.items[g]], data.vertex_stride, data.geometry_vertex_offsets.items[g], vertex_count, serialized, data.origin, data.unit_scale, data.preparation.curve_quality, data.cancellation, failure_detail, instance.matrix, !data.exclude_failed_products) catch |err| {
                         if (data.cancellation) |token| if (token.load(.acquire) != 0) break :instance_check error.Cancelled;
                         const limited = err == error.OutOfMemory and (data.product_scratch.last_failure_was_limit or
-                            if (data.context.scratch_backing_limit) |flag| flag.* else false);
-                        clearProductLimits(data.product_scratch, data.product_mesh_limit, data.context.scratch_backing_limit);
+                            if (data.backing_limit) |flag| flag.* else false);
+                        clearProductLimits(data.product_scratch, data.product_mesh_limit, data.backing_limit);
                         break :instance_check if (limited) error.GeometryTooLarge else err;
                     })) break :instance_check error.IncompleteGeometry;
                     if (data.cancellation) |token| if (token.load(.acquire) != 0) break :instance_check error.Cancelled;
@@ -1283,7 +1570,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                         if (representation_item) |item| {
                             const product = data.geom_file.byId(data.model.expressIdAt(instance.entity_index)) orelse break :instance_check error.IncompleteGeometry;
                             const analytical = data.opts.scopes.analytical and geom_scope.isSpace(data.geom_file, product.type_name);
-                            const declared = geom.ordinaryProductPrecision(data.geom_file, product, item, analytical) catch null;
+                            const declared = geom.ordinaryProductPrecision(data.abi_allocator, data.geom_file, product, item, analytical) catch |err| if (err == error.OutOfMemory) break :instance_check error.OutOfMemory else null;
                             if (declared) |value| precision.declared = value * data.unit_scale;
                         }
                         if (legacy_measured) {
@@ -1455,6 +1742,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
 
         const Proof = union(enum) { pending, ordered, passed, loss: Loss };
 
+        /// A check that finds no memory stays pending.
         fn parallelFinal(data: anytype, instances: []const TempInstance, markers: *const SourceMarkers, count: usize) ?[]Proof {
             if (instances.len < 64) return null;
             const proofs = data.abi_allocator.alloc(Proof, instances.len) catch return null;
@@ -1470,6 +1758,9 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 fn run(self: *@This()) void {
                     var losses: LossMap = .empty;
                     defer losses.deinit(self.input.abi_allocator);
+                    var precisions: geom.item_precision.Scope = .{ .allocator = self.input.abi_allocator, .file = self.input.geom_file };
+                    precisions.enter();
+                    defer precisions.leave();
                     while (true) {
                         const start = self.cursor.fetchAdd(16, .monotonic);
                         if (start >= self.items.len) return;
@@ -1504,7 +1795,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             var threads: [31]std.Thread = undefined;
             var started: usize = 0;
             while (started < @min(count - 1, threads.len)) : (started += 1)
-                threads[started] = std.Thread.spawn(.{}, Task.run, .{&task}) catch break;
+                threads[started] = std.Thread.spawn(.{ .stack_size = thread_stack_bytes }, Task.run, .{&task}) catch break;
             task.run();
             for (threads[0..started]) |thread| thread.join();
             return proofs;
@@ -1518,11 +1809,16 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             const report: ?*geom.diagnostics.Report = caller_report orelse &internal_report;
             const exclude_failed_products = report.?.mode == .best_effort;
             var result: Result = .{};
+            const products_before = geom.diagnostics.Coverage.of(&report.?.counts);
             const preparation = context.preparation;
-            preparation.cancellation = cancellation;
-            defer preparation.cancellation = null;
-            var source_markers: SourceMarkers = .{};
-            defer source_markers.deinit(preparation.allocator);
+            // Threads of a stream read the context between its batches as well.
+            const streaming = if (context.stream) |stream| stream.walker != null else false;
+            if (!streaming) preparation.cancellation = cancellation;
+            defer if (context.stream == null) {
+                preparation.cancellation = null;
+            };
+            var source_markers: SourceMarkers = .{ .allocator = preparation.allocator };
+            defer source_markers.deinit();
             var measured_groups: absolute.Groups = .{ .allocator = abi_allocator };
             defer measured_groups.values.deinit(abi_allocator);
             const product_scratch = context.product_scratch;
@@ -1588,12 +1884,16 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 .diagnostics = report,
                 .internal_unrebased_render_unit_scale = if (coordinate_to_origin) null else unit_scale,
                 .internal_render_include_normals = include_normals,
-                .internal_product_limit_flags = .{ &product_scratch.last_failure_was_limit, &product_mesh_limit.last_failure_was_limit, context.scratch_backing_limit },
+                .internal_product_limit_flags = .{ &product_scratch.last_failure_was_limit, &product_mesh_limit.last_failure_was_limit, context.scratch_backing_limit, null },
             };
-            try enableCacheForRepeatedProducts(geom_file, preparation, opts, context.selection, cancellation);
             const prev_borrow_masters = preparation.map_meshes.borrow_identity_masters;
-            preparation.map_meshes.borrow_identity_masters = true;
-            defer preparation.map_meshes.borrow_identity_masters = prev_borrow_masters;
+            if (!streaming) {
+                try enableCacheForRepeatedProducts(geom_file, preparation, opts, context.selection, cancellation);
+                preparation.map_meshes.borrow_identity_masters = true;
+            }
+            defer if (context.stream == null) {
+                preparation.map_meshes.borrow_identity_masters = prev_borrow_masters;
+            };
             var world_bounds = [6]f64{
                 std.math.inf(f64),
                 std.math.inf(f64),
@@ -1630,7 +1930,9 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             defer product_shared_inserts.deinit(abi_allocator);
 
             const previous_cache = pure.extrude_cache;
-            const cache = if (python_instancing) abi_allocator.create(pure.ExtrudeCache) catch null else null;
+            // WASM has no caller for it, and must not carry the code.
+            const instancing = threaded and context.execution.instancing;
+            const cache = if (instancing and batch == null) abi_allocator.create(pure.ExtrudeCache) catch null else null;
             if (cache) |c| c.* = .{ .allocator = abi_allocator };
             pure.extrude_cache = cache;
             const previous_cancellation = planar_boolean.cancellation;
@@ -1643,18 +1945,28 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                     abi_allocator.destroy(c);
                 }
             }
-            const workers = if (!@import("builtin").single_threaded and python_workers > 1 and caller_report == null and batch == null and context.selection == null)
-                try Workers.start(abi_allocator, geom_file, preparation, opts, python_workers)
-            else
-                null;
-            defer if (!@import("builtin").single_threaded) {
-                if (workers) |pool| pool.close(abi_allocator);
+            const walker = if (threaded) if (streaming) context.stream.?.walker.? else created: {
+                const made = try Walker.create(if (context.stream) |stream| stream.shared else abi_allocator, geom_file, opts, report.?, cancellation, context);
+                if (context.stream) |stream| stream.walker = made;
+                break :created made;
+            } else {};
+            defer if (threaded) {
+                if (context.stream == null) walker.destroy();
             };
+            // Beside the limits of a product and of the output: what is kept for
+            // the checks must not decide what fits.
+            var precisions: geom.item_precision.Scope = .{ .allocator = if (threaded) walker.shared else preparation.allocator, .file = geom_file };
+            precisions.enter();
+            defer precisions.leave();
+            const backing_limit = context.scratch_backing_limit;
             var product_filter = geom_scope.ProductFilter.init(geom_file, opts);
             for ((if (batch) |b| b.next_row else 0)..geom_file.instanceCount()) |entity_index| {
                 if (cancellation) |token| if (token.load(.acquire) != 0) return error.Cancelled;
                 if (batch) |b| {
-                    if (temp_instances.items.len != 0 and b.output.active_bytes >= b.target_bytes) break;
+                    // The walk's measurements are scratch, and are held
+                    // elsewhere where there can be threads.
+                    const walked_bytes = measured_groups.values.capacity * @sizeOf(absolute.Measurement);
+                    if (temp_instances.items.len != 0 and b.output.active_bytes - walked_bytes >= b.target_bytes) break;
                     b.next_row = entity_index + 1;
                 }
                 if (context.selection) |selected| if (!selected.contains(geom_file.ids.items[entity_index])) continue;
@@ -1664,13 +1976,10 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 const walked_before = WalkCounts.of(report.?);
                 // A limit hit by an earlier product must not classify this
                 // product's allocation failure as product-local.
-                clearProductLimits(product_scratch, &product_mesh_limit, context.scratch_backing_limit);
-                const worker = if (!@import("builtin").single_threaded) if (workers) |pool| pool.next() else null else null;
-                defer if (!@import("builtin").single_threaded) {
-                    if (worker) |w| w.consumed.set(w.io);
-                };
-                const walked_groups = if (!@import("builtin").single_threaded and worker != null)
-                    worker.?.take(&source_markers, &measured_groups, report.?, product.id)
+                clearProductLimits(product_scratch, &product_mesh_limit, backing_limit);
+                defer if (threaded) walker.done();
+                const walked_groups = if (threaded)
+                    walker.take(entity_index, backing_limit, &source_markers, report.?, product.id)
                 else
                     geom.walkElementGroupedForRenderMeasured(
                         preparation,
@@ -1692,17 +2001,24 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 if (if (walked_groups) |found| found == null else |_| true) {
                     if (cancellation) |token| if (token.load(.acquire) != 0) return sourceFailure(report, error.Cancelled);
                 }
-                const groups = (try walked_groups) orelse {
-                    clearProductLimits(product_scratch, &product_mesh_limit, context.scratch_backing_limit);
+                const groups = (walked_groups catch |err| {
+                    if (report) |observed| if (observed.failure == null) {
+                        observed.fatal(failureReason(err));
+                        observed.attribute(product.id, 0);
+                    };
+                    return err;
+                }) orelse {
+                    clearProductLimits(product_scratch, &product_mesh_limit, backing_limit);
                     if (source_markers.committed != marker_start) return sourceFailure(report, error.IncompleteGeometry);
                     product_scratch.reset();
                     continue;
                 };
                 // A limit the walk already turned into an exclusion must not
                 // classify a later allocation failure, such as output packing.
-                clearProductLimits(product_scratch, &product_mesh_limit, context.scratch_backing_limit);
+                clearProductLimits(product_scratch, &product_mesh_limit, backing_limit);
 
                 const walked = walked_before.since(report.?, product.id);
+                const measurements = if (threaded) walker.current.measurements.values.items else measured_groups.values.items;
                 // Copy the small group headers out of product scratch, then invalidate
                 // the faceted pools before reserving the final render chunks. Retaining
                 // reusable chunks avoids repeatedly returning arena nodes through the
@@ -1736,7 +2052,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 var failing_location: geom.diagnostics.Location = .{};
                 errdefer if (report) |observed| observed.attribute(product.id, failing_location.item_id);
                 var group_marker = marker_start;
-                const uploaded: RenderBuildError!void = if (measured_groups.values.items.len != groups.len) error.IncompleteGeometry else upload: for (render_groups, 0..) |*group, group_ordinal| {
+                const uploaded: RenderBuildError!void = if (measurements.len != groups.len) error.IncompleteGeometry else upload: for (render_groups, 0..) |*group, group_ordinal| {
                     failing_location = group.diagnosticLocation();
                     const marked = group_marker < source_markers.entries.items.len and
                         source_markers.entries.items[group_marker].group_ordinal == group_ordinal;
@@ -1841,7 +2157,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                     const has_host_openings = subtract_openings and
                         preparation.openings.contains(product.id);
                     const reference_map = if (marked and retained_map and group.map_transform.isIdentity() and
-                        rigid and map_rigid and !has_host_openings and measured_groups.values.items[group_ordinal] == .none)
+                        rigid and map_rigid and !has_host_openings and measurements[group_ordinal] == .none)
                     reference: {
                         const marker = source_markers.entries.items[group_marker];
                         if (marker.kind != .mapped_axis_voided) break :reference null;
@@ -1860,7 +2176,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                     const cached_geometry = if (can_share) sharing.get(shared_key) else null;
 
                     const instance_matrix = if (localize_map or retained_map) combined else if (placement_rigid) group.placement_transform else mapping.Mat4.identity();
-                    const measurement = measured_groups.values.items[group_ordinal];
+                    const measurement = measurements[group_ordinal];
                     const measured: ?absolute.Bound = if (measurement == .source) measurement.source else null;
                     const group_item = geom_file.byId(group.item_id);
                     const measured_sweep = measured != null and if (group_item) |item| item.isType("IFCSWEPTDISKSOLID") else false;
@@ -1873,7 +2189,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                     const placement_owed = measurement == .placement;
                     const placement_candidate = coordinate_to_origin and measurement == .none and !marked and !can_share and
                         ((unit_scale == 1 and placement_rigid) or @import("render_matrix.zig").signedAxis(instance_matrix)) and group.map_transform.isIdentity() and
-                        if (group_item) |item| item.isType("IFCEXTRUDEDAREASOLID") or (item.isType("IFCBOOLEANRESULT") and geom.directSourceSelection(geom_file, product, item, report != null and opts.scopes.analytical and geom_scope.isSpace(geom_file, product.type_name)) != null) else false;
+                        if (group_item) |item| item.isType("IFCEXTRUDEDAREASOLID") or (item.isType("IFCBOOLEANRESULT") and try geom.directSourceSelection(scratch, geom_file, product, item, report != null and opts.scopes.analytical and geom_scope.isSpace(geom_file, product.type_name)) != null) else false;
                     if (placement_owed and (marked or can_share)) break :upload error.IncompleteGeometry;
                     var geometry_index: u32 = undefined;
                     if (cached_geometry) |cached| {
@@ -2176,9 +2492,11 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                     }
                     has_frame_bounds = has_frame_bounds or primary_frame;
                     has_bounds = true;
-                    try product_world_bounds.append(abi_allocator, .{ .entity_index = model.indexOfExpressId(product.id), .bounds = product_bounds });
+                    try product_world_bounds.append(abi_allocator, .{ .entity_index = model.indexOfExpressId(product.id), .bounds = product_bounds, .primary = primary_frame });
                 }
             }
+            // A request during the last walk can have cut it short.
+            if (cancellation) |token| if (token.load(.acquire) != 0) return sourceFailure(report, error.Cancelled);
             std.sort.pdq(TempInstance, temp_instances.items, {}, struct {
                 fn lessThan(_: void, a: TempInstance, b: TempInstance) bool {
                     if (a.geometry_index != b.geometry_index)
@@ -2209,7 +2527,6 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                     origin_offset[axis] = frame.origin[axis] - bounds_reference[axis] * unit_scale;
                 };
                 frame.reference = bounds_reference;
-                frame.origin = origin;
                 frame.captured = has_reference and !frame.fixed;
             }
 
@@ -2274,6 +2591,22 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             const FrameViability = struct { preferred: bool = true, alternate: bool = true };
             var alternate_products: std.AutoHashMapUnmanaged(u32, FrameViability) = .empty;
             defer alternate_products.deinit(abi_allocator);
+            // Checks take their memory where the threads do, so that a batch's
+            // output limit sees the same bytes whoever makes them.
+            const check_allocator = if (threaded) walker.shared else abi_allocator;
+            var render_losses: LossMap = .empty;
+            defer render_losses.deinit(check_allocator);
+            // Placement in binary32 loses millimetres some 10 km from the origin,
+            // so one stray product can cost all others theirs. When the midpoint
+            // rejects products, also try the densest parts of the model, and keep
+            // the origin that rejects the fewest. The midpoint wins a tie. Only
+            // primary products count where there are any, as for the midpoint.
+            const middle = .{ origin, origin_offset };
+            var centre: ?[3]f64 = null;
+            var best: ?[3]f64 = null;
+            var fewest: usize = std.math.maxInt(usize);
+            const fixed_frame = if (context.frame) |frame| frame.fixed else false;
+            var widths: []const f64 = if (coordinate_to_origin and exclude_failed_products and !fixed_frame) &.{ 65536, 32768, 16384 } else &.{};
             matrix_frame: while (true) {
                 for (temp_instances.items) |instance| {
                     var failure_detail: geom.diagnostics.Detail = .precision_loss;
@@ -2318,7 +2651,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                             const product = geom_file.byId(model.expressIdAt(instance.entity_index)) orelse break :placement_check error.IncompleteGeometry;
                             const item = geom_file.byId(representation_item_ids.items[g]) orelse break :placement_check error.IncompleteGeometry;
                             const analytical = report != null and opts.scopes.analytical and geom_scope.isSpace(geom_file, product.type_name);
-                            const source_precision = (geom.ordinaryProductPrecision(geom_file, product, item, analytical) catch break :placement_check error.IncompleteGeometry) orelse break :placement_check error.IncompleteGeometry;
+                            const source_precision = (geom.ordinaryProductPrecision(check_allocator, geom_file, product, item, analytical) catch |err| break :placement_check if (err == error.OutOfMemory) error.OutOfMemory else error.IncompleteGeometry) orelse break :placement_check error.IncompleteGeometry;
                             if ((strict_unit_scale orelse break :placement_check error.IncompleteGeometry) != unit_scale) break :placement_check error.IncompleteGeometry;
                             placement_rounding = true;
                             const declared = render_rounding.multiply(.{ .low = source_precision, .high = source_precision }, .{ .low = unit_scale, .high = unit_scale }).low;
@@ -2339,7 +2672,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                                 break :recovery widened and @import("render_matrix.zig").preservesClosedSupport(fields, vertex_stride, fields, vertex_stride, geometry_vertex_counts.items[g], corners, geometry_vertex_offsets.items[g], instance.matrix, serialized) catch |err| break :placement_check err;
                             };
                             if (!admitted) {
-                                const alternate_safe = if (!exclude_failed_products) true else if (!context.auto_glb_frame or !frame_rebased or geometry_precision.items[g].error_bound != .placement_candidate) false else alternate: {
+                                const alternate_safe = if (!exclude_failed_products) true else if (!context.auto_glb_frame or centre != null or !frame_rebased or geometry_precision.items[g].error_bound != .placement_candidate) false else alternate: {
                                     // A product unrenderable in both frames has no vote.
                                     if (!alternate_ready) {
                                         for (temp_instances.items) |sibling| {
@@ -2368,7 +2701,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                                     }
                                     break :alternate !alternate_veto and (alternate_gain or ((alternate_products.get(instance.entity_index) orelse FrameViability{ .preferred = false, .alternate = false }).alternate));
                                 };
-                                if (context.auto_glb_frame and frame_rebased and geometry_precision.items[g].error_bound == .placement_candidate and alternate_safe) {
+                                if (context.auto_glb_frame and centre == null and frame_rebased and geometry_precision.items[g].error_bound == .placement_candidate and alternate_safe) {
                                     if (cancellation) |token| if (token.load(.acquire) != 0) break :placement_check error.Cancelled;
                                     // Retry only final placement. Geometry and source obligations stay immutable.
                                     frame_rebased = false;
@@ -2402,80 +2735,105 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                         };
                     }
                 }
-                break;
-            }
-            var render_losses: LossMap = .empty;
-            defer render_losses.deinit(abi_allocator);
-            const validation = .{
-                .abi_allocator = abi_allocator,
-                .geom_file = geom_file,
-                .model = model,
-                .opts = &opts,
-                .report = report,
-                .geometry_precision = geometry_precision,
-                .representation_item_ids = representation_item_ids,
-                .cancellation = cancellation,
-                .product_scratch = product_scratch,
-                .product_mesh_limit = &product_mesh_limit,
-                .context = &context,
-                .scratch = scratch,
-                .preparation = preparation,
-                .vertex_data = &vertex_data,
-                .indices = &indices,
-                .geometry_vertex_chunk_indices = geometry_vertex_chunk_indices,
-                .geometry_vertex_offsets = geometry_vertex_offsets,
-                .geometry_vertex_counts = geometry_vertex_counts,
-                .geometry_index_chunk_indices = geometry_index_chunk_indices,
-                .geometry_index_offsets = geometry_index_offsets,
-                .geometry_index_counts = geometry_index_counts,
-                .vertex_stride = vertex_stride,
-                .unit_scale = unit_scale,
-                .origin = origin,
-                .frame_rebased = frame_rebased,
-                .bounds_reference = bounds_reference,
-                .origin_offset = origin_offset,
-                .strict_unit_scale = strict_unit_scale,
-                .coordinate_to_origin = coordinate_to_origin,
-                .geometry_bounds = geometry_bounds,
-                .exclude_failed_products = exclude_failed_products,
-                .instance_matrices = instance_matrices,
-            };
-            const proofs = if (!@import("builtin").single_threaded and workers != null)
-                parallelFinal(&validation, temp_instances.items, &source_markers, workers.?.slots.len)
-            else
-                null;
-            defer if (proofs) |results| abi_allocator.free(results);
-            for (temp_instances.items, 0..) |instance, index| {
-                var failure_detail: geom.diagnostics.Detail = if (instance.deferred_render) .render_precision else .precision_loss;
-                errdefer if (report) |observed| {
-                    if (observed.failure) |reason| observed.fatalItemDetailAt(model.expressIdAt(instance.entity_index), instance.location, reason, if (reason == .invalid_geometry) failure_detail else geom.diagnostics.defaultDetail(reason), instance.walked.summary);
+                if (threaded) product_scratch.restart();
+                var validation = .{
+                    .abi_allocator = check_allocator,
+                    .geom_file = geom_file,
+                    .model = model,
+                    .opts = &opts,
+                    .report = report,
+                    .geometry_precision = geometry_precision,
+                    .representation_item_ids = representation_item_ids,
+                    .cancellation = cancellation,
+                    .product_scratch = product_scratch,
+                    .product_mesh_limit = &product_mesh_limit,
+                    .backing_limit = backing_limit,
+                    .scratch = scratch,
+                    .preparation = preparation,
+                    .vertex_data = &vertex_data,
+                    .indices = &indices,
+                    .geometry_vertex_chunk_indices = geometry_vertex_chunk_indices,
+                    .geometry_vertex_offsets = geometry_vertex_offsets,
+                    .geometry_vertex_counts = geometry_vertex_counts,
+                    .geometry_index_chunk_indices = geometry_index_chunk_indices,
+                    .geometry_index_offsets = geometry_index_offsets,
+                    .geometry_index_counts = geometry_index_counts,
+                    .vertex_stride = vertex_stride,
+                    .unit_scale = unit_scale,
+                    .origin = origin,
+                    .frame_rebased = frame_rebased,
+                    .bounds_reference = bounds_reference,
+                    .origin_offset = origin_offset,
+                    .strict_unit_scale = strict_unit_scale,
+                    .coordinate_to_origin = coordinate_to_origin,
+                    .geometry_bounds = geometry_bounds,
+                    .exclude_failed_products = exclude_failed_products,
+                    .instance_matrices = instance_matrices,
                 };
-                const marker = if (source_markers.committed != 0)
-                    source_markers.consume(&marker_cursor, index, instance.geometry_index, instance.entity_index, model.expressIdAt(instance.entity_index), representation_item_ids.items[instance.geometry_index]) catch |err| return sourceFailure(report, err)
+                const proofs: ?[]Proof = if (threaded and walker.started > 1)
+                    parallelFinal(&validation, temp_instances.items, &source_markers, walker.started)
                 else
                     null;
-                // Already excluded: its marker is consumed in order, but its
-                // remaining checks cannot publish anything.
-                if (excluded.contains(instance.entity_index)) continue;
-                if (proofs) |results| switch (results[index]) {
-                    .passed => continue,
-                    .loss => |loss| {
-                        // Open-support recovery can reclassify prior losses. Replay
-                        // when this product already has a contribution in order.
-                        const entry = try render_losses.getOrPut(abi_allocator, instance.entity_index);
-                        if (!entry.found_existing) {
-                            entry.value_ptr.* = .{ .loss = loss, .location = instance.location };
-                            continue;
-                        }
-                    },
-                    .ordered, .pending => {},
-                };
-                if (try checkFinal(&validation, instance, index, marker, &render_losses, &failure_detail)) |failure| {
-                    const err = failure.reason;
-                    if (!exclude_failed_products or (err != error.IncompleteGeometry and err != error.GeometryTooLarge)) return sourceFailure(report, err);
-                    try noteExclusion(abi_allocator, &excluded, instance, failureReason(err), if (err == error.IncompleteGeometry) failure_detail else geom.diagnostics.defaultDetail(failureReason(err)));
+                defer if (proofs) |results| check_allocator.free(results);
+                for (temp_instances.items, 0..) |instance, index| {
+                    var failure_detail: geom.diagnostics.Detail = if (instance.deferred_render) .render_precision else .precision_loss;
+                    errdefer if (report) |observed| {
+                        if (observed.failure) |reason| observed.fatalItemDetailAt(model.expressIdAt(instance.entity_index), instance.location, reason, if (reason == .invalid_geometry) failure_detail else geom.diagnostics.defaultDetail(reason), instance.walked.summary);
+                    };
+                    const marker = if (source_markers.committed != 0)
+                        source_markers.consume(&marker_cursor, index, instance.geometry_index, instance.entity_index, model.expressIdAt(instance.entity_index), representation_item_ids.items[instance.geometry_index]) catch |err| return sourceFailure(report, err)
+                    else
+                        null;
+                    // Already excluded: its marker is consumed in order, but its
+                    // remaining checks cannot publish anything.
+                    if (excluded.contains(instance.entity_index)) continue;
+                    if (proofs) |results| switch (results[index]) {
+                        .passed => continue,
+                        .loss => |loss| {
+                            // Open-support recovery can reclassify prior losses. Replay
+                            // when this product already has a contribution in order.
+                            const entry = try render_losses.getOrPut(check_allocator, instance.entity_index);
+                            if (!entry.found_existing) {
+                                entry.value_ptr.* = .{ .loss = loss, .location = instance.location };
+                                continue;
+                            }
+                        },
+                        .ordered, .pending => {},
+                    };
+                    if (try checkFinal(&validation, instance, index, marker, &render_losses, &failure_detail)) |failure| {
+                        const err = failure.reason;
+                        if (!exclude_failed_products or (err != error.IncompleteGeometry and err != error.GeometryTooLarge)) return sourceFailure(report, err);
+                        try noteExclusion(abi_allocator, &excluded, instance, failureReason(err), if (err == error.IncompleteGeometry) failure_detail else geom.diagnostics.defaultDetail(failureReason(err)));
+                    }
                 }
+                var rejected: usize = 0;
+                if (excluded.count() != 0) for (product_world_bounds.items) |product| {
+                    rejected += @intFromBool(product.primary == has_frame_bounds and excluded.contains(product.entity_index));
+                };
+                if (rejected < fewest) {
+                    fewest = rejected;
+                    best = centre;
+                }
+                if (fewest == 0) break;
+                centre = while (widths.len != 0) {
+                    defer widths = widths[1..];
+                    const found = try densestCentre(check_allocator, product_world_bounds.items, has_frame_bounds, origin_bounds, widths[0]) orelse continue;
+                    // A narrower cube often holds the same products.
+                    if (best == null or !std.mem.eql(f64, &best.?, &found)) break found;
+                } else if (std.meta.eql(centre, best)) break else best;
+                origin, origin_offset = middle;
+                if (centre) |found| for (0..3) |axis| {
+                    const reference_metres = bounds_reference[axis] * unit_scale;
+                    origin[axis] = reference_metres + found[axis];
+                    origin_offset[axis] = origin[axis] - reference_metres;
+                };
+                frame_rebased = coordinate_to_origin;
+                excluded.clearRetainingCapacity();
+                render_losses.clearRetainingCapacity();
+                instance_matrices.clearRetainingCapacity();
+                marker_cursor = 0;
             }
+            if (context.frame) |frame| frame.origin = origin;
             var strict_render_loss = false;
             for (temp_instances.items) |instance| {
                 if (excluded.contains(instance.entity_index)) continue;
@@ -2493,7 +2851,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             if (strict_render_loss) return error.IncompleteGeometry;
             if (!source_markers.complete(marker_cursor)) return sourceFailure(report, error.IncompleteGeometry);
             // Packing allocates only from the caller's allocator.
-            clearProductLimits(product_scratch, &product_mesh_limit, context.scratch_backing_limit);
+            clearProductLimits(product_scratch, &product_mesh_limit, backing_limit);
             if (excluded.count() != 0) {
                 // No instance, upload or bound of an excluded product is published.
                 // Retained instances were validated against this unchanged frame.
@@ -2525,7 +2883,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             }
             // Final-stage exclusions can leave materials only they referenced.
             if (compact_geometry) try compactMaterials(abi_allocator, temp_instances.items, &materials);
-            if (compact_geometry or python_instancing) try compactGeometry(abi_allocator, temp_instances.items, vertex_stride, &vertex_data, &indices, .{
+            if (compact_geometry or instancing) try compactGeometry(abi_allocator, temp_instances.items, vertex_stride, &vertex_data, &indices, .{
                 .vertex_chunk_indices = &geometry_vertex_chunk_indices,
                 .index_chunk_indices = &geometry_index_chunk_indices,
                 .vertex_offsets = &geometry_vertex_offsets,
@@ -2534,7 +2892,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 .index_counts = &geometry_index_counts,
                 .bounds = &geometry_bounds,
                 .item_ids = &representation_item_ids,
-            });
+            }, instancing);
             for (temp_instances.items, 0..) |instance, index| {
                 const serialized = instance_matrices.items[16 * index ..][0..16];
                 const entity_gop = render_entity_indices.getOrPut(
@@ -2698,12 +3056,22 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 product_scratch.high_water_bytes,
                 product_mesh_limit.high_water_bytes,
             ) catch std.math.maxInt(usize);
-            result.shared_cache_retained_bytes = preparation.map_meshes.retained_bytes;
-            result.shared_cache_hits = preparation.map_meshes.hits;
-            result.shared_cache_misses = preparation.map_meshes.misses;
-            result.shared_cache_evictions = preparation.map_meshes.evictions;
+            {
+                preparation.map_meshes.lock();
+                defer preparation.map_meshes.unlock();
+                result.shared_cache_retained_bytes = preparation.map_meshes.retained_bytes;
+                result.shared_cache_hits = preparation.map_meshes.hits;
+                result.shared_cache_misses = preparation.map_meshes.misses;
+                result.shared_cache_evictions = preparation.map_meshes.evictions;
+            }
             result.render_data_bytes = renderStorageBytes(&storage);
             result.render_capacity_bytes = render_budget.retained_bytes;
+            result.products = geom.diagnostics.Coverage.of(&report.?.counts).since(products_before);
+            if (@hasField(RenderDescriptor, "products_with_body")) {
+                result.render.products_with_body = result.products.with_body;
+                result.render.products_emitted = result.products.emitted;
+                result.render.products_left_out = result.products.left_out;
+            }
             return result;
         }
     };

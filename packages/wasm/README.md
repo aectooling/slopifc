@@ -825,7 +825,7 @@ preserve these fields and the error class. `stale_revision` always uses
 model.getEntities(), while sessions use session.getRevision()/findElementByGuid()/
 findPropertyByName(); stale session save tokens direct callers to saveBuffered() again. Buffered-save token state failures use `IfcInvalidStateError`. Other native state failures may use
 `IfcInvalidArgumentError` with `code: invalid_state`; branch on the code. Host
-argument failures use `IfcInvalidArgumentError`, and ABI integrity failures use
+argument failures use `IfcInvalidArgumentError`, including an option key the call does not know, and ABI integrity failures use
 `IfcAbiError`. For all other codes, branch on `code` because host/core validation
 may report different classes with the same meaning. Indexed attributes are
 **zero-based**, including `commit`'s `attribute` and error request/attribute indices. Human messages describe the failure and recovery. Use the structured target fields
@@ -1167,10 +1167,61 @@ disposed, and the worker drops its instance. A failed `slopifc.wasm` fetch,
 a worker that fails to start or crashes, and a worker message that cannot be
 deserialized reject with `IfcEnvironmentError`.
 
+`IfcEnvironmentError` names the file's URL and the cause: the server's status,
+an HTML fallback page, a missing import, a crash, or a worker that has not
+reported within 60 seconds. A worker from another package version is refused.
+
 The normative contract — integer widths, ownership, `prepare()` defaults, the
 model state machine, the close/detachment sequence, status codes and every
 byte-exact descriptor layout — is
 [`docs/spec-wasm-package-abi.md`](../../docs/spec-wasm-package-abi.md).
+
+## Bundlers and CDNs
+
+The package loads two files at run time: the parser worker and `slopifc.wasm`.
+Vite, webpack 5 and Next.js (webpack and Turbopack) find and emit both without
+configuration when the page and its scripts share an origin. If the scripts are
+served from another one (Next.js `assetPrefix`, Vite `base`), browsers refuse the
+emitted worker: host the package's `dist` folder and pass `workerUrl`, as for a CDN.
+
+The engine is a separate chunk that loads the first time it runs on the page's
+own thread (`runtime.open`, `convert`, `worker: false`). A page whose sessions
+and snapshots run in the worker never downloads it.
+
+**esbuild** emits neither. Bundle the worker as a second entry point, copy the
+WASM file, and pass both URLs:
+
+```sh
+esbuild app.js worker=node_modules/@aectooling/slopifc-wasm/dist/parser.worker.js \
+  --bundle --splitting --format=esm --outdir=public
+cp node_modules/@aectooling/slopifc-wasm/dist/slopifc.wasm public/
+```
+
+```js
+const runtime = await createSlopIfc({ wasmUrl: new URL('/slopifc.wasm', location.href) })
+const session = await runtime.openSession(file, { workerUrl: new URL('/worker.js', location.href) })
+```
+
+`prepareSnapshot` takes `workerUrl` too. Rebuild the worker when you update the
+package. Copying `parser.worker.js` alone is not enough: it imports its siblings.
+
+**CDN.** The whole package can be imported from another origin, or `workerUrl`
+and `wasmUrl` can point there. Browsers refuse a cross-origin worker script, so
+the package starts a small same-origin `blob:` module that imports it. The CDN
+must send CORS headers:
+
+```js
+import { createSlopIfc } from 'https://cdn.example/slopifc-wasm/dist/index.js'
+```
+
+A content security policy then needs all of these. The worker inherits the
+page's policy, and its imports are checked against `worker-src`:
+
+```
+script-src 'self' 'wasm-unsafe-eval' https://cdn.example;
+worker-src blob: https://cdn.example;
+connect-src 'self' https://cdn.example
+```
 
 ## Current usage
 
@@ -1294,7 +1345,9 @@ to each variant's definition/material caches; the element cache shares its limit
 across both variants. Edited plain reads retain property-helper precedence so
 cleared inherited values remain cleared.
 
-Options are not runtime-validated. Unknown keys are ignored. Untyped JavaScript
+Opening, reading, geometry and validation calls refuse an option key they do not
+know. Editing calls refuse only a misspelt `expectedRevision`. Values are not
+checked. Untyped JavaScript
 calls to `session.getElementData` enable context only when `includeContext` is
 the boolean `true`; other values behave like omission. The standalone resolver's
 `resolve` options use truthiness instead, so callers should follow the declared
@@ -1496,4 +1549,7 @@ outside these inexpensive scalar guards. Integers still require bigint payloads.
 `ifcEnumerationValues(typeName, schema?)` returns an owned readonly array of known
 EXPRESS enum literals (or undefined for an unknown type). The default schema is
 IFC4. Use it to populate a client-side enum picker; the SDK also enforces the
-opened file's membership at mutation time.
+opened file's membership at mutation time. `ifcAttributeIndex(ifcClass, attribute,
+schema?)` returns an attribute's zero-based position. Import both from
+`@aectooling/slopifc-wasm/schema`: they need no model or WASM module, but they
+carry about 450 KB of schema tables, which the main entry does not.

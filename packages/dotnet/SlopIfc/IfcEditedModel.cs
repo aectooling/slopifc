@@ -7,7 +7,7 @@ public enum IfcEditLifecycle : uint { Editing = 1, Closed = 2, Frozen = 3 }
 
 /// <summary>Native edit state. An applied edited model is <see cref="IfcEditLifecycle.Frozen"/> at its
 /// published revision; <see cref="Dirty"/> says its content differs from the source. Its saved revision never moves.</summary>
-public sealed record IfcEditState(IfcEditLifecycle Lifecycle, bool Dirty, ulong Revision, ulong SavedRevision,
+public record IfcEditState(IfcEditLifecycle Lifecycle, bool Dirty, ulong Revision, ulong SavedRevision,
     ulong EntityCount, ulong RequestedBytes, ulong PeakRequestedBytes)
 {
     public ulong StorageGeneration { get; init; }
@@ -15,7 +15,14 @@ public sealed record IfcEditState(IfcEditLifecycle Lifecycle, bool Dirty, ulong 
     public ulong SlotHighWater { get; init; }
     public ulong UndoCount { get; init; }
     public ulong RedoCount { get; init; }
-    public ulong HistoryBytes { get; init; }
+}
+
+/// <summary>What GetState reports: the edit state plus <see cref="HistoryBytes"/>, the bytes that undo, redo and
+/// superseded records retain. Mutation results leave it out, because counting it walks the whole history.</summary>
+public sealed record IfcModelState : IfcEditState
+{
+    internal IfcModelState(IfcEditState state, ulong historyBytes) : base(state) => HistoryBytes = historyBytes;
+    public ulong HistoryBytes { get; }
 }
 
 /// <summary>A property found by set and property name. <see cref="Inherited"/> means the product reads it from its type.</summary>
@@ -32,24 +39,18 @@ public sealed record IfcReferenceIndexInfo(bool Present, ulong SegmentBytes, ulo
     public ulong LinkOperations { get; init; }
 }
 
-public enum IfcPublication : uint { Installed = 1, InstalledNotAcknowledged = 2, Superseded = 3, Current = 4, Unverified = 5 }
 public enum IfcIdentityStrength : uint { None = 0, FileId = 1, PathAndDigest = 2 }
 
-public sealed record IfcPublishTimings(TimeSpan Produce, TimeSpan Flush, TimeSpan Queue, TimeSpan Replace,
-    TimeSpan Verify, TimeSpan Slot, ulong VerifiedBytes)
-{
-    public TimeSpan Mark { get; init; }
-}
+/// <summary><paramref name="Queue"/> is the wait for other saves of this process.</summary>
+public sealed record IfcPublishTimings(TimeSpan Produce, TimeSpan Flush, TimeSpan Queue, TimeSpan Replace);
 
-/// <summary>The outcome of a delivery-only export. There is no receipt: nothing was acknowledged,
-/// and the edited model's saved revision and dirty flag are unchanged.</summary>
-public sealed record IfcExportOutcome(IfcPublication Publication, IfcEditErrorCode Cause, ulong Revision,
-    ulong ByteCount, byte[] Sha256, string ResolvedPath, IfcIdentityStrength IdentityStrength, IfcPublishTimings Timings)
+/// <summary>The file a save or export installed. The byte count and SHA-256 come from the write; the
+/// file is not read again.</summary>
+public sealed record IfcExportOutcome(ulong Revision, ulong ByteCount, byte[] Sha256, string ResolvedPath,
+    IfcIdentityStrength IdentityStrength, IfcPublishTimings Timings)
 {
-    public ulong Generation { get; init; }
-    /// <summary>Volume and 16 file ID bytes in the native coordinator's hexadecimal spelling, when available.</summary>
+    /// <summary>Volume and 16 file ID bytes in hexadecimal, when available.</summary>
     public string? InstalledIdentity { get; init; }
-    public string? CurrentIdentity { get; init; }
 }
 
 public sealed record IfcExportOptions
@@ -57,14 +58,11 @@ public sealed record IfcExportOptions
     /// <summary>The destination must still resolve to this key (both resolutions), or the export
     /// returns DestinationChanged and leaves no temporary.</summary>
     public IfcDestinationKey? ExpectedKey { get; init; }
-    /// <summary>SHA-256 the current destination must have under the slot before install, or
+    /// <summary>SHA-256 the current destination must have right before install, or
     /// DestinationContentChanged. Exclusive with <see cref="NoReplace"/>.</summary>
     public byte[]? ExpectedDestinationDigest { get; init; }
     /// <summary>Install only if the destination is absent.</summary>
     public bool NoReplace { get; init; }
-    /// <summary>Post-install verification bound; null uses the native 30-second default. Must be
-    /// positive; a fraction of a millisecond rounds up.</summary>
-    public TimeSpan? VerificationTimeout { get; init; }
 }
 
 /// <summary>An owned destination key from the publisher's own resolution (#379 <c>path_identity</c>).</summary>
@@ -76,7 +74,7 @@ public sealed class IfcDestinationKey : IDisposable
     public string ResolvedPath { get; }
     public string CanonicalParent { get; }
     public string CanonicalLeaf { get; }
-    // The key fields exactly as the native coordinator compares them (`Destination.sameKey`).
+    // The key fields exactly as the native library compares them (`Destination.sameKey`).
     private readonly byte[] leafKey, parentPathKey, parentIdentity;
     private unsafe IfcDestinationKey(EditPathIdentityHandle handle)
     {
@@ -107,7 +105,7 @@ public sealed class IfcDestinationKey : IDisposable
     /// does not exist or the provider gives no file ID.</summary>
     internal byte[]? EntryIdentity { get; }
 
-    /// <summary>Whether both keys name one destination slot, by the native coordinator's own rule:
+    /// <summary>Whether both keys name one destination, by the native library's own rule:
     /// the same leaf key, and the same parent file ID when this key is strong, or, when both are
     /// weak, the same canonical parent path. Spellings of one destination (short names, case
     /// variants, relative paths, junctions, SUBST drives) give equal strong keys. On a weak
@@ -156,20 +154,25 @@ internal static unsafe class EditReads
         EditNative.Check(status, error);
         return Encoding.UTF8.GetString(owned.Bytes());
     }
-    internal static EditState NativeState(EditModelHandle handle)
+    internal static EditState NativeState(EditModelHandle handle) => StateView(handle).State;
+    private static EditResultView StateView(EditModelHandle handle)
     {
         using var lease = handle.Lease();
         var status = EditNative.GetState(handle, out var result, out var error);
         using var owned = new EditResult(result);
         EditNative.Check(status, error);
-        return owned.View().State;
+        return owned.View();
     }
-    internal static IfcEditState State(EditModelHandle handle) => CopyState(NativeState(handle));
+    internal static IfcModelState State(EditModelHandle handle)
+    {
+        var view = StateView(handle);
+        return new(CopyState(view.State), view.HistoryBytes);
+    }
     internal static IfcEditState CopyState(EditState s) => new((IfcEditLifecycle)s.Lifecycle, s.Dirty != 0, s.Revision, s.SavedRevision, s.EntityCount,
             s.RequestedBytes, s.PeakRequestedBytes)
         {
             StorageGeneration = s.StorageGeneration, OwnerGeneration = s.OwnerGeneration, SlotHighWater = s.SlotHighWater,
-            UndoCount = s.UndoCount, RedoCount = s.RedoCount, HistoryBytes = s.HistoryBytes,
+            UndoCount = s.UndoCount, RedoCount = s.RedoCount,
         };
     internal static JsonDocument Json(EditResult result) =>
         JsonDocument.Parse(Native.Copy<byte>(result.View().Bytes), new JsonDocumentOptions { MaxDepth = 256 });
@@ -227,7 +230,7 @@ public sealed partial class IfcEditedModel : IIfcReader
             interrupt.Enter(projectionGate);
             try { owned = projection; projection = null; }
             finally { Monitor.Exit(projectionGate); }
-            if (owned is not null) interrupt.DisposeReader(owned);
+            owned?.Dispose();
             if (releaseCore) core.Release(ref interrupt);
         }
         interrupt.Rethrow();
@@ -239,7 +242,7 @@ public sealed partial class IfcEditedModel : IIfcReader
     {
         get { var state = GetState(); return new(state.OwnerGeneration, state.Revision); }
     }
-    public IfcEditState GetState() { using var lease = Lease(); return EditReads.State(handle); }
+    public IfcModelState GetState() { using var lease = Lease(); return EditReads.State(handle); }
     /// <summary>SHA-256 of the base's opening bytes (M5 <c>getSourceDigest</c>); applying edits never changes it.</summary>
     public byte[] GetSourceDigest() { using var lease = Lease(); return EditReads.SourceDigest(handle); }
 
@@ -251,9 +254,9 @@ public sealed partial class IfcEditedModel : IIfcReader
     public IfcEntityRef? Find(ulong expressId) => reader.Find(expressId);
     public IfcEntityRef? FindByGuid(string guid) => reader.FindByGuid(guid);
     public IReadOnlyList<IfcEntityRef> QueryType(string typeName, bool includeSubtypes = true) => reader.QueryType(typeName, includeSubtypes);
-    public IfcMetadata ProjectMetadata(ReadOnlySpan<ulong> expressIds) => reader.ProjectMetadata(expressIds);
-    public JsonElement QuerySemantics(ReadOnlySpan<ulong> expressIds, bool includeType = true) => reader.QuerySemantics(expressIds, includeType);
-    /// <summary>The same selection as <see cref="QuerySemantics"/>, decoded from semantic binary format 1.</summary>
+    public IfcMetadata ProjectMetadata(ReadOnlySpan<ulong> expressIds, CancellationToken cancellationToken = default) =>
+        reader.ProjectMetadata(expressIds, cancellationToken);
+    /// <summary>The authored properties, quantities, materials and project units of the selected products as records, decoded from semantic binary format 1.</summary>
     public IfcSemanticBatch QuerySemanticBatch(ReadOnlySpan<ulong> expressIds, bool includeType = true, CancellationToken cancellationToken = default) =>
         reader.QuerySemanticBatch(expressIds, includeType, cancellationToken);
     public IfcPropertyMatch? FindPropertyByName(ulong expressId, string propertySet, string property) =>
@@ -325,8 +328,8 @@ public sealed partial class IfcEditedModel : IIfcReader
 
     /// <summary>Analytic geometry of this model. The first read opens an eager reader: of the base
     /// when <see cref="IfcApplyReport.GeometryChanged"/> is clear, else of this model's own bytes.</summary>
-    public JsonElement QueryAnalytic(ReadOnlySpan<ulong> expressIds, AnalyticKinds kinds = AnalyticKinds.All) =>
-        GeometryReader().QueryAnalytic(expressIds, kinds);
+    public JsonElement QueryAnalytic(ReadOnlySpan<ulong> expressIds, AnalyticKinds kinds = AnalyticKinds.All, CancellationToken cancellationToken = default) =>
+        GeometryReader(cancellationToken).QueryAnalytic(expressIds, kinds, cancellationToken);
     /// <summary>Georeferencing of this model, read as <see cref="QueryAnalytic"/> is.</summary>
     public JsonElement GetGeoreferencing() => GeometryReader().GetGeoreferencing();
     /// <summary>Geometry of this model, read as <see cref="QueryAnalytic"/> is. Express IDs are this
@@ -394,10 +397,8 @@ public sealed partial class IfcEditedModel : IIfcReader
         finally { EditNative.ReleaseSave(save); }
     }
 
-    /// <summary>Writes the edited bytes to <paramref name="path"/> with M5's temporary, destination slot
-    /// and atomic install, in delivery-only mode: no receipt, no acknowledgement, and this model's
-    /// saved revision and dirty flag are unchanged. An installed but unverified publication returns
-    /// <see cref="IfcPublication.Unverified"/>; every other failure throws.</summary>
+    /// <summary>Writes the edited bytes to <paramref name="path"/> through a temporary and an atomic
+    /// install. This model's saved revision and dirty flag are unchanged.</summary>
     public IfcExportOutcome Export(string path, IfcExportOptions? options = null, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrEmpty(path);
@@ -406,23 +407,23 @@ public sealed partial class IfcEditedModel : IIfcReader
     }
 
     /// <summary>Delivery-only path publication of any edit handle (an applied overlay, or a live
-    /// session attached to an eager reader's opening bytes): no receipt, nothing marked.</summary>
-    internal static unsafe IfcExportOutcome ExportDelivery(EditModelHandle handle, string path, IfcExportOptions? options, CancellationToken cancellationToken)
+    /// session attached to an eager reader's opening bytes): nothing marked.</summary>
+    internal static IfcExportOutcome ExportDelivery(EditModelHandle handle, string path, IfcExportOptions? options, CancellationToken cancellationToken) =>
+        Publish(handle, path, options, null, EditNative.PathDeliveryOnly, cancellationToken);
+
+    internal static unsafe IfcExportOutcome Publish(EditModelHandle handle, string path, IfcExportOptions? options,
+        ulong? expectedRevision, uint flags, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrEmpty(path);
         options ??= new();
         var digest = options.ExpectedDestinationDigest;
         if (digest is not null && digest.Length != 32) throw new ArgumentException("A destination digest is 32 bytes.", nameof(options));
         if (digest is not null && options.NoReplace) throw new ArgumentException("NoReplace and an expected destination digest are exclusive.", nameof(options));
-        if (options.VerificationTimeout is { } bound && (bound <= TimeSpan.Zero || Math.Ceiling(bound.TotalMilliseconds) > uint.MaxValue))
-            throw new ArgumentOutOfRangeException(nameof(options), bound, "VerificationTimeout must be positive and at most uint.MaxValue milliseconds.");
         var name = Encoding.UTF8.GetBytes(path);
         using var lease = handle.Lease();
         using var cancellation = new EditCancellation(cancellationToken);
-        var native = EditOptions.Create(cancellation.Pointer);
+        var native = IfcEditModel.Options(cancellation, expectedRevision);
         if (options.NoReplace) native.Flags |= EditNative.NoReplace;
-        if (options.VerificationTimeout is { } timeout)
-            native.VerificationTimeoutMs = (uint)Math.Ceiling(timeout.TotalMilliseconds);
         var key = options.ExpectedKey?.Handle;
         var keyAdded = false;
         try
@@ -433,16 +434,11 @@ public sealed partial class IfcEditedModel : IIfcReader
             nint error;
             fixed (byte* p = name) fixed (byte* expected = digest)
                 status = EditNative.SavePublishPathEx(handle, p, (ulong)name.Length, &native,
-                    key?.DangerousGetHandle() ?? 0, expected, EditNative.PathDeliveryOnly, out outcome, null, out error);
+                    key?.DangerousGetHandle() ?? 0, expected, flags, out outcome, out error);
             try
             {
-                if (outcome != 0 && status is 0 or (uint)IfcEditErrorCode.DestinationUnverified)
-                {
-                    if (error != 0) EditNative.ErrorRelease(error);
-                    return Outcome(outcome);
-                }
                 EditNative.Check(status, error, cancellationToken);
-                throw new IfcException("Export returned no outcome.");
+                return Outcome(outcome);
             }
             finally { if (outcome != 0) EditNative.PathOutcomeRelease(outcome); }
         }
@@ -457,20 +453,17 @@ public sealed partial class IfcEditedModel : IIfcReader
         for (var i = 0; i < 32; i++) sha[i] = view.Sha256[i];
         static TimeSpan Ns(ulong ns) => TimeSpan.FromTicks((long)(ns / 100));
         var t = view.Timings;
-        return new((IfcPublication)view.Publication, (IfcEditErrorCode)view.Cause, view.Revision, view.ByteCount, sha,
+        return new(view.Revision, view.ByteCount, sha,
             Native.Decode(view.ResolvedPath), (IfcIdentityStrength)view.IdentityStrength,
-            new(Ns(t.ProduceNs), Ns(t.FlushNs), Ns(t.QueueNs), Ns(t.ReplaceNs), Ns(t.VerifyNs), Ns(t.SlotNs), t.VerifiedBytes)
-            { Mark = Ns(t.MarkNs) })
+            new(Ns(t.ProduceNs), Ns(t.FlushNs), Ns(t.QueueNs), Ns(t.ReplaceNs)))
         {
-            Generation = view.Generation,
-            InstalledIdentity = FileIdentity(view.InstalledIdentity, required: false),
-            CurrentIdentity = view.HasCurrentIdentity != 0 ? FileIdentity(view.CurrentIdentity, required: true) : null,
+            InstalledIdentity = FileIdentity(view.InstalledIdentity),
         };
 
-        static string? FileIdentity(EditFileIdentity identity, bool required)
+        static string? FileIdentity(EditFileIdentity identity)
         {
             var file = new ReadOnlySpan<byte>(identity.File, 16);
-            return !required && identity.Volume == 0 && file.IndexOfAnyExcept((byte)0) < 0
+            return identity.Volume == 0 && file.IndexOfAnyExcept((byte)0) < 0
                 ? null : $"{identity.Volume:x16}:{Convert.ToHexString(file).ToLowerInvariant()}";
         }
     }

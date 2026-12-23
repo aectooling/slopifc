@@ -5,16 +5,20 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const Error = @import("error.zig").Error;
+pub const ParseError = Error;
 const Tokenizer_ = @import("step_tokenizer.zig");
 const Tokenizer = Tokenizer_.Tokenizer;
 const entity = @import("entity_instance.zig");
 const character_decoder = @import("character_decoder.zig");
 const Header_ = @import("header.zig");
 const Header = Header_.Header;
-const RecordStore = @import("record_store.zig").RecordStore;
+const record_store_mod = @import("record_store.zig");
+const RecordStore = record_store_mod.RecordStore;
+pub const Damage = @import("damage.zig").Damage;
 const EntityCursor = @import("entity_cursor.zig").EntityCursor;
 const Schema = @import("../schema/metadata.zig").Schema;
 const exchange_structure = @import("exchange_structure.zig");
+const SlabArena = @import("slab_arena.zig");
 
 const EntityInstance = entity.EntityInstance;
 const Argument = entity.Argument;
@@ -23,7 +27,8 @@ const TypeInterner = @import("type_interner.zig").TypeInterner;
 
 // Typed SoA columns for IFCCARTESIANPOINT, IFCFACE, IFCFACEOUTERBOUND, IFCPOLYLOOP.
 // Mesh-heavy files are dominated by these four types; they decode into typed columns
-// with empty `EntityInstance.args`. Export paths materialize transient `Argument` views.
+// with empty `EntityInstance.args`. Validation and export build transient `Argument`
+// views in memory they own, so reads never write to a parsed file.
 
 /// Which typed kind an instance row is (`none` for everything else).
 pub const TypedKind = enum(u8) {
@@ -40,46 +45,18 @@ pub const CartesianPoint = struct {
     n: u8,
 };
 
-/// Read-only value-query view. `source` is borrowed from the file (or its
-/// RecordStore) and is present only when a source scan may be needed.
-pub const CartesianPointQuery = struct {
-    point: CartesianPoint,
-    source: ?[]const u8,
-
-    /// Coordinates retain their STEP numeric kind, without allocating or
-    /// mutating the file. All-real compact points use the f64 column directly.
-    pub fn coordinate(self: CartesianPointQuery, index: usize) ?ArgumentValue {
-        if (index >= self.point.n) return null;
-        const source = self.source orelse return .{ .real = self.point.c[index] };
-        var tk = Tokenizer.init(source);
-        if ((tk.next() catch return null) != .l_paren) return null;
-        if ((tk.next() catch return null) != .l_paren) return null;
-        for (0..index) |_| {
-            const token = tk.next() catch return null;
-            if (token != .integer and token != .real) return null;
-            if ((tk.next() catch return null) != .comma) return null;
-        }
-        return switch (tk.next() catch return null) {
-            .integer => |raw| .{ .integer = Tokenizer_.parseI64Decimal(raw) orelse return null },
-            .real => .{ .real = self.point.c[index] },
-            else => null,
-        };
-    }
-};
-
 /// IFCFACEOUTERBOUND: loop ref plus verbatim orientation enum (view into source).
 pub const FaceOuterBound = struct {
     loop_ref: u64,
     orientation: []const u8,
 };
 
-/// Per-instance typed slot: kind, compact column index, optional materialized args cache.
+/// Per-instance typed slot: kind and compact column index.
 const TypedSlot = struct {
     kind: TypedKind,
     idx: u32,
     // Only integer coordinates need a source rescan for value access.
     point_has_integer: bool = false,
-    materialized: ?[]const Argument = null,
 };
 
 /// The live-revision hook exists only in native builds. WASM keeps the
@@ -152,7 +129,7 @@ pub const IfcFile = struct {
     source_name: []const u8,
     encoding: character_decoder.Encoding = .ascii,
     /// Arena for per-instance argument storage; freed wholesale in `deinit`.
-    arena: std.heap.ArenaAllocator,
+    arena: SlabArena,
     header: Header,
     /// SoA instance columns. `args_data` is arena-backed; `args_offsets` has a sentinel.
     ids: std.ArrayListUnmanaged(u64) = .empty,
@@ -177,6 +154,9 @@ pub const IfcFile = struct {
     record_store: ?*const RecordStore = null,
     record_rows: []u32 = &.{},
     record_rows_sparse: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+    /// Set by a compact projection when a record cannot be read. Such a record
+    /// stays without arguments; `usable` says whether a call may go on.
+    damage: ?*Damage = null,
     /// Dense express-id -> instance-row lookup for ordinary parsed files.
     /// Sparse files use `by_id` instead so one large express id cannot force a
     /// huge allocation. `maxInt(u32)` marks a missing id.
@@ -196,7 +176,7 @@ pub const IfcFile = struct {
     pub fn init(allocator: std.mem.Allocator, source_name: []const u8) IfcFile {
         return .{
             .allocator = allocator,
-            .arena = std.heap.ArenaAllocator.init(allocator),
+            .arena = SlabArena.init(allocator),
             .source = &[_]u8{},
             .source_name = source_name,
             .header = Header.init(allocator),
@@ -218,6 +198,7 @@ pub const IfcFile = struct {
         self.allocator.free(self.id_rows);
         self.record_rows_sparse.deinit(self.allocator);
         self.allocator.free(self.record_rows);
+        if (self.damage) |damage| damage.destroy();
 
         self.ids.deinit(self.allocator);
         self.type_ids.deinit(self.allocator);
@@ -238,6 +219,11 @@ pub const IfcFile = struct {
         self.header.deinit();
 
         self.arena.deinit();
+    }
+
+    /// Only best effort can leave out what needs an unreadable record.
+    pub fn usable(self: *const IfcFile, best_effort: bool) Error!void {
+        if (!best_effort) if (self.damage) |damage| return damage.reason;
     }
 
     pub fn instanceCount(self: *const IfcFile) usize {
@@ -312,29 +298,20 @@ pub const IfcFile = struct {
             const point = cursor.cartesianPointValue() orelse return null;
             return .{ .c = point.coordinates, .n = point.dimension };
         }
-        const slot = self.typedSlot(id, .point) orelse return null;
+        const slot = self.typedSlot(id, .point) orelse return self.longPointAt(id);
         return self.cartesian_points.items[slot.idx];
     }
 
-    /// Borrow a point for allocation-free tagged value queries. Geometry keeps
-    /// using cartesianPointAt and its unchanged f64-only representation.
-    pub fn cartesianPointQueryAt(self: *const IfcFile, id: u64) ?CartesianPointQuery {
-        if (self.cursorById(id)) |cursor| {
-            const point = cursor.cartesianPointValue() orelse return null;
-            const record = cursor.record();
-            const args_open = findArgsOpen(record) orelse return null;
-            return .{
-                .point = .{ .c = point.coordinates, .n = point.dimension },
-                .source = record[args_open..],
-            };
-        }
-        const row = self.typedSlotRow(id) orelse return null;
-        const slot = self.typed_slots.items[row];
-        if (slot.kind != .point) return null;
-        return .{
-            .point = self.cartesian_points.items[slot.idx],
-            .source = if (slot.point_has_integer) self.sources.items[row] else null,
-        };
+    /// A point with more than three coordinates has no column of its own. Like
+    /// the cursors, this reads its first three.
+    fn longPointAt(self: *const IfcFile, id: u64) ?CartesianPoint {
+        const instance = self.byId(id) orelse return null;
+        if (!instance.isType("IFCCARTESIANPOINT")) return null;
+        const values = instance.listAt(0) orelse return null;
+        if (values.len <= 3) return null;
+        var point: CartesianPoint = .{ .c = undefined, .n = 3 };
+        for (&point.c, values[0..3]) |*coordinate, argument| coordinate.* = argument.value.asReal() orelse return null;
+        return point;
     }
 
     /// IFCPOLYLOOP point refs, or null if `id` isn't a polyloop.
@@ -392,42 +369,16 @@ pub const IfcFile = struct {
         return row;
     }
 
-    /// Positional arg count for typed instances (for C-ABI export without materializing).
-    pub fn typedArgCount(self: *const IfcFile, id: u64) ?usize {
-        if (self.cursorById(id)) |cursor| {
-            return switch (typedKindOf(cursor.typeName())) {
-                .none => null,
-                .point, .polyloop, .face => 1,
-                .face_outer_bound => 2,
-            };
-        }
-        const row = self.typedSlotRow(id) orelse return null;
-        return switch (self.typed_slots.items[row].kind) {
-            .none => null,
-            .point, .polyloop, .face => 1,
-            .face_outer_bound => 2,
-        };
-    }
-
-    /// Build transient `Argument` slice for typed entities (export path; arena-backed).
-    pub fn materializeTypedArgs(self: *IfcFile, inst: EntityInstance) ?[]const Argument {
-        return self.materializeTypedArgsFallible(inst) catch null;
-    }
-
-    /// Validation must distinguish allocation failure from an absent typed slot.
-    pub fn materializeTypedArgsFallible(self: *IfcFile, inst: EntityInstance) std.mem.Allocator.Error!?[]const Argument {
-        const row = self.typedSlotRow(inst.id) orelse return null;
-        return self.materializeTypedArgsAt(row);
-    }
-
-    /// Materialize an instance by row, including duplicate IDs preserved for validation.
-    pub fn materializeTypedArgsAt(self: *IfcFile, row: usize) std.mem.Allocator.Error!?[]const Argument {
+    /// The arguments of a typed row in the generic shape, or null for any other
+    /// row. Takes a row, not an ID, so duplicate IDs preserved for validation
+    /// keep their own arguments. The caller owns the memory and passes an arena
+    /// (a failure leaves partial allocations in it): a read must not write to
+    /// the file, because several threads may read one file at once.
+    pub fn materializeTypedArgsAt(self: *const IfcFile, arena: std.mem.Allocator, row: usize) std.mem.Allocator.Error!?[]const Argument {
         if (self.record_store != null or row >= self.typed_slots.items.len) return null;
-        const arena = self.arena.allocator();
-        if (self.typed_slots.items[row].materialized) |cached| return cached;
         const slot_kind = self.typed_slots.items[row].kind;
         const slot_idx = self.typed_slots.items[row].idx;
-        const result: ?[]const Argument = switch (slot_kind) {
+        return switch (slot_kind) {
             .none => null,
             .point => blk: {
                 const cp = self.cartesian_points.items[slot_idx];
@@ -459,8 +410,6 @@ pub const IfcFile = struct {
                 break :blk args;
             },
         };
-        self.typed_slots.items[row].materialized = result;
-        return result;
     }
 
     /// Dense parsed row for an Express ID, including the dense-ID fast path.
@@ -657,26 +606,26 @@ pub const IfcFile = struct {
             } else {
                 try @call(.always_inline, @TypeOf(self.by_id).ensureTotalCapacity, .{ &self.by_id, self.allocator, try capacity32(count) });
             }
-            try @call(.always_inline, @TypeOf(self.ids).ensureTotalCapacity, .{ &self.ids, self.allocator, count });
-            try @call(.always_inline, @TypeOf(self.type_ids).ensureTotalCapacity, .{ &self.type_ids, self.allocator, count });
-            try @call(.always_inline, @TypeOf(self.sources).ensureTotalCapacity, .{ &self.sources, self.allocator, count });
-            try @call(.always_inline, @TypeOf(self.args_offsets).ensureTotalCapacity, .{ &self.args_offsets, self.allocator, count + 1 });
+            try @call(.always_inline, @TypeOf(self.ids).ensureTotalCapacityPrecise, .{ &self.ids, self.allocator, count });
+            try @call(.always_inline, @TypeOf(self.type_ids).ensureTotalCapacityPrecise, .{ &self.type_ids, self.allocator, count });
+            try @call(.always_inline, @TypeOf(self.sources).ensureTotalCapacityPrecise, .{ &self.sources, self.allocator, count });
+            try @call(.always_inline, @TypeOf(self.args_offsets).ensureTotalCapacityPrecise, .{ &self.args_offsets, self.allocator, count + 1 });
         }
         // Same initial capacity as the eager parser: `typeCounts` iterates this map.
         try @call(.always_inline, @TypeOf(self.by_type).ensureTotalCapacity, .{ &self.by_type, self.allocator, 256 });
         const arena = self.arena.allocator();
         const typed = bounds.points + bounds.face_outer_bounds + bounds.polyloops + bounds.faces;
         // Reserve the per-row slots first so small argument slabs can share their arena block.
-        try @call(.always_inline, @TypeOf(self.typed_slots).ensureTotalCapacity, .{ &self.typed_slots, arena, count + 1 });
-        try @call(.always_inline, @TypeOf(self.args_data).ensureTotalCapacity, .{ &self.args_data, arena, @max((count -| typed) * 8, 1024) });
+        try @call(.always_inline, @TypeOf(self.typed_slots).ensureTotalCapacityPrecise, .{ &self.typed_slots, arena, count + 1 });
+        try @call(.always_inline, @TypeOf(self.args_data).ensureTotalCapacityPrecise, .{ &self.args_data, arena, @max((count -| typed) * 8, 1024) });
         try @call(.always_inline, @TypeOf(self.nested_args_data).ensureTotalCapacity, .{ &self.nested_args_data, arena, 64 });
-        try @call(.always_inline, @TypeOf(self.cartesian_points).ensureTotalCapacity, .{ &self.cartesian_points, arena, @max(bounds.points, 1024) });
-        try @call(.always_inline, @TypeOf(self.face_outer_bounds).ensureTotalCapacity, .{ &self.face_outer_bounds, arena, @max(bounds.face_outer_bounds, 1024) });
-        try @call(.always_inline, @TypeOf(self.poly_loop_off).ensureTotalCapacity, .{ &self.poly_loop_off, arena, @max(bounds.polyloops + 1, 1024) });
-        try @call(.always_inline, @TypeOf(self.face_off).ensureTotalCapacity, .{ &self.face_off, arena, @max(bounds.faces + 1, 1024) });
+        try @call(.always_inline, @TypeOf(self.cartesian_points).ensureTotalCapacityPrecise, .{ &self.cartesian_points, arena, @max(bounds.points, 1024) });
+        try @call(.always_inline, @TypeOf(self.face_outer_bounds).ensureTotalCapacityPrecise, .{ &self.face_outer_bounds, arena, @max(bounds.face_outer_bounds, 1024) });
+        try @call(.always_inline, @TypeOf(self.poly_loop_off).ensureTotalCapacityPrecise, .{ &self.poly_loop_off, arena, @max(bounds.polyloops + 1, 1024) });
+        try @call(.always_inline, @TypeOf(self.face_off).ensureTotalCapacityPrecise, .{ &self.face_off, arena, @max(bounds.faces + 1, 1024) });
         const ref_hint = @max(@max(bounds.polyloops, bounds.faces) * 8, 1024);
-        try @call(.always_inline, @TypeOf(self.poly_loop_refs).ensureTotalCapacity, .{ &self.poly_loop_refs, arena, ref_hint });
-        try @call(.always_inline, @TypeOf(self.face_refs).ensureTotalCapacity, .{ &self.face_refs, arena, ref_hint });
+        try @call(.always_inline, @TypeOf(self.poly_loop_refs).ensureTotalCapacityPrecise, .{ &self.poly_loop_refs, arena, ref_hint });
+        try @call(.always_inline, @TypeOf(self.face_refs).ensureTotalCapacityPrecise, .{ &self.face_refs, arena, ref_hint });
 
         var type_rows: TypeRowCache = .{};
         while (try rows.next()) |record| {
@@ -724,12 +673,16 @@ pub const IfcFile = struct {
         @memset(projected_types, .{});
 
         var semantic_count: usize = 0;
+        var complex_type: ?u16 = null;
         for (0..store.uniqueTypeCount()) |type_index| {
             const type_id = store.presentTypeIdAt(type_index) orelse return Error.MalformedToken;
             if (type_id >= projected_types.len) return Error.MalformedToken;
             const type_name = store.typeNameAt(type_index) orelse return Error.MalformedToken;
-            const source_backed = isSourceBackedTopology(type_name);
+            // A complex instance has no type name and no argument list to
+            // project. Its row resolves, and no reader asks for its values.
+            const source_backed = type_name.len == 0 or isSourceBackedTopology(type_name);
             projected_types[type_id].source_backed = source_backed;
+            if (type_name.len == 0) complex_type = type_id;
             if (!source_backed) {
                 semantic_count = std.math.add(
                     usize,
@@ -760,23 +713,27 @@ pub const IfcFile = struct {
             } else {
                 try self.by_id.ensureTotalCapacity(self.allocator, try capacity32(semantic_count));
             }
-            try self.ids.ensureTotalCapacity(self.allocator, semantic_count);
-            try self.type_ids.ensureTotalCapacity(self.allocator, semantic_count);
-            try self.sources.ensureTotalCapacity(self.allocator, semantic_count);
-            try self.args_offsets.ensureTotalCapacity(self.allocator, semantic_count + 1);
+            try self.ids.ensureTotalCapacityPrecise(self.allocator, semantic_count);
+            try self.type_ids.ensureTotalCapacityPrecise(self.allocator, semantic_count);
+            try self.sources.ensureTotalCapacityPrecise(self.allocator, semantic_count);
+            try self.args_offsets.ensureTotalCapacityPrecise(self.allocator, semantic_count + 1);
         }
         try self.by_type.ensureTotalCapacity(self.allocator, 256);
-        try self.args_data.ensureTotalCapacity(self.arena.allocator(), @max(semantic_count * 5, 1024));
+        try self.args_data.ensureTotalCapacityPrecise(self.arena.allocator(), @max(semantic_count * 5, 1024));
         try self.nested_args_data.ensureTotalCapacity(self.arena.allocator(), 64);
 
         var type_rows = TypeRowCache.init(self);
+        var unreadable: std.ArrayListUnmanaged(record_store_mod.Unreadable) = .empty;
+        defer unreadable.deinit(self.allocator);
         const ProjectState = struct {
             file: *IfcFile,
             store: *const RecordStore,
             projected_types: []TypeProjection,
+            complex_type: ?u16,
             dense_ids: bool,
             dense_semantic_ids: bool,
             type_rows: *TypeRowCache,
+            unreadable: *std.ArrayListUnmanaged(record_store_mod.Unreadable),
 
             // Chunk into bounded noinline activations so V8 tiers this projection
             // loop up from Liftoff to TurboFan within a single prepare().
@@ -800,7 +757,11 @@ pub const IfcFile = struct {
                             try s.file.record_rows_sparse.put(s.file.allocator, id, @intCast(row));
                         }
                     }
-                    if (source_backed) continue;
+                    const record = s.store.recordAt(row) orelse return Error.MalformedToken;
+                    if (source_backed) {
+                        if (record_type_id != s.complex_type) checkRecord(s.file.allocator, record) catch |err| try s.note(row, err);
+                        continue;
+                    }
 
                     // Translate each record-store type once, on its first semantic row,
                     // preserving first-seen IDs without hashing every record's name.
@@ -810,19 +771,16 @@ pub const IfcFile = struct {
                         projection.geometry_id = interned;
                         break :blk interned;
                     };
-                    const record = s.store.recordAt(row) orelse return Error.MalformedToken;
                     const args_open = findArgsOpen(record) orelse return Error.MalformedToken;
 
                     const args_start = s.file.args_data.items.len;
                     try s.file.args_offsets.append(s.file.allocator, args_start);
 
-                    var tk = Tokenizer.init(record[args_open..]);
-                    const arg_source = try entity.parseArgsInto(
-                        &tk,
-                        s.file.arena.allocator(),
-                        &s.file.args_data,
-                        &s.file.nested_args_data,
-                    );
+                    const arg_source = s.file.parseProjected(record[args_open..]) catch |err| unread: {
+                        try s.note(row, err);
+                        s.file.args_data.shrinkRetainingCapacity(args_start);
+                        break :unread record[args_open..];
+                    };
 
                     try s.file.ids.append(s.file.allocator, id);
                     try s.file.type_ids.append(s.file.allocator, type_id);
@@ -836,14 +794,22 @@ pub const IfcFile = struct {
                     try s.type_rows.append(s.file, type_id, idx);
                 }
             }
+
+            fn note(s: *@This(), row: usize, reason: Error) Error!void {
+                @branchHint(.cold);
+                if (reason == error.OutOfMemory) return reason;
+                try s.unreadable.append(s.file.allocator, .{ .row = @intCast(row), .reason = reason });
+            }
         };
         var project_state = ProjectState{
             .file = self,
             .store = store,
             .projected_types = projected_types,
+            .complex_type = complex_type,
             .dense_ids = dense_ids,
             .dense_semantic_ids = dense_semantic_ids,
             .type_rows = &type_rows,
+            .unreadable = &unreadable,
         };
         var row: usize = 0;
         while (row < count) {
@@ -853,6 +819,24 @@ pub const IfcFile = struct {
         }
 
         try self.args_offsets.append(self.allocator, self.args_data.items.len);
+        for (try store.keepUnreadable(unreadable.items)) |found| {
+            try Damage.note(&self.damage, self.allocator, self, recordOf, store.express_ids.at(found.row), found.reason);
+        }
+        if (self.damage) |damage| try damage.settle(self);
+    }
+
+    fn recordOf(context: *const anyopaque, id: u64) ?Damage.Record {
+        const self: *const IfcFile = @ptrCast(@alignCast(context));
+        const instance = self.byId(id) orelse return null;
+        return .{ .type_name = instance.type_name, .text = instance.source };
+    }
+
+    /// The arguments and the `;` of one record that a projection parses.
+    fn parseProjected(self: *IfcFile, text: []const u8) Error![]const u8 {
+        var tk = Tokenizer.init(text);
+        const source = try entity.parseArgsInto(&tk, self.arena.allocator(), &self.args_data, &self.nested_args_data);
+        if (try tk.next() != .semicolon) return Error.MalformedToken;
+        return source;
     }
 
     /// Project semantic rows supplied in saved order by a live revision view.
@@ -900,13 +884,13 @@ pub const IfcFile = struct {
         const hint = bounds.semantic_hint;
         if (hint != 0) {
             try self.by_id.ensureTotalCapacity(self.allocator, try capacity32(hint));
-            try self.ids.ensureTotalCapacity(self.allocator, hint);
-            try self.type_ids.ensureTotalCapacity(self.allocator, hint);
-            try self.sources.ensureTotalCapacity(self.allocator, hint);
-            try self.args_offsets.ensureTotalCapacity(self.allocator, hint + 1);
+            try self.ids.ensureTotalCapacityPrecise(self.allocator, hint);
+            try self.type_ids.ensureTotalCapacityPrecise(self.allocator, hint);
+            try self.sources.ensureTotalCapacityPrecise(self.allocator, hint);
+            try self.args_offsets.ensureTotalCapacityPrecise(self.allocator, hint + 1);
         }
         try self.by_type.ensureTotalCapacity(self.allocator, 256);
-        try self.args_data.ensureTotalCapacity(self.arena.allocator(), @max(hint * 8, 1024));
+        try self.args_data.ensureTotalCapacityPrecise(self.arena.allocator(), @max(hint * 8, 1024));
         try self.nested_args_data.ensureTotalCapacity(self.arena.allocator(), 64);
 
         // Intern each schema type once, on its first semantic row, as
@@ -938,8 +922,12 @@ pub const IfcFile = struct {
             const args_open = findArgsOpen(row.record) orelse return Error.MalformedToken;
             const args_start = self.args_data.items.len;
             try self.args_offsets.append(self.allocator, args_start);
-            var tk = Tokenizer.init(row.record[args_open..]);
-            const arg_source = try entity.parseArgsInto(&tk, self.arena.allocator(), &self.args_data, &self.nested_args_data);
+            const arg_source = self.parseProjected(row.record[args_open..]) catch |err| unread: {
+                const damage = self.damage orelse return err;
+                if (!damage.known.contains(row.id)) return err;
+                self.args_data.shrinkRetainingCapacity(args_start);
+                break :unread row.record[args_open..];
+            };
             try self.ids.append(self.allocator, row.id);
             try self.type_ids.append(self.allocator, type_id);
             try self.sources.append(self.allocator, arg_source);
@@ -1114,25 +1102,25 @@ pub const IfcFile = struct {
             } else {
                 try self.by_id.ensureTotalCapacity(self.allocator, try capacity32(est_count));
             }
-            try self.ids.ensureTotalCapacity(self.allocator, est_count);
-            try self.type_ids.ensureTotalCapacity(self.allocator, est_count);
-            try self.sources.ensureTotalCapacity(self.allocator, est_count);
-            try self.args_offsets.ensureTotalCapacity(self.allocator, est_count + 1);
+            try self.ids.ensureTotalCapacityPrecise(self.allocator, est_count);
+            try self.type_ids.ensureTotalCapacityPrecise(self.allocator, est_count);
+            try self.sources.ensureTotalCapacityPrecise(self.allocator, est_count);
+            try self.args_offsets.ensureTotalCapacityPrecise(self.allocator, est_count + 1);
         }
         try self.by_type.ensureTotalCapacity(self.allocator, 256);
         const non_typed_est = est_count -| counts.typedTotal();
         const args_hint = @min(non_typed_est * 8, data.len / min_argument_bytes);
-        try self.args_data.ensureTotalCapacity(self.arena.allocator(), @max(args_hint, 1024));
+        try self.args_data.ensureTotalCapacityPrecise(self.arena.allocator(), @max(args_hint, 1024));
         try self.nested_args_data.ensureTotalCapacity(self.arena.allocator(), 64);
 
-        try self.typed_slots.ensureTotalCapacity(self.arena.allocator(), est_count + 1);
-        try self.cartesian_points.ensureTotalCapacity(self.arena.allocator(), @max(counts.points, 1024));
-        try self.face_outer_bounds.ensureTotalCapacity(self.arena.allocator(), @max(counts.face_outer_bounds, 1024));
-        try self.poly_loop_off.ensureTotalCapacity(self.arena.allocator(), @max(counts.polyloops + 1, 1024));
-        try self.face_off.ensureTotalCapacity(self.arena.allocator(), @max(counts.faces + 1, 1024));
+        try self.typed_slots.ensureTotalCapacityPrecise(self.arena.allocator(), est_count + 1);
+        try self.cartesian_points.ensureTotalCapacityPrecise(self.arena.allocator(), @max(counts.points, 1024));
+        try self.face_outer_bounds.ensureTotalCapacityPrecise(self.arena.allocator(), @max(counts.face_outer_bounds, 1024));
+        try self.poly_loop_off.ensureTotalCapacityPrecise(self.arena.allocator(), @max(counts.polyloops + 1, 1024));
+        try self.face_off.ensureTotalCapacityPrecise(self.arena.allocator(), @max(counts.faces + 1, 1024));
         const ref_hint = @max(@min(@max(counts.polyloops, counts.faces) * 8, data.len / min_reference_bytes), 1024);
-        try self.poly_loop_refs.ensureTotalCapacity(self.arena.allocator(), ref_hint);
-        try self.face_refs.ensureTotalCapacity(self.arena.allocator(), ref_hint);
+        try self.poly_loop_refs.ensureTotalCapacityPrecise(self.arena.allocator(), ref_hint);
+        try self.face_refs.ensureTotalCapacityPrecise(self.arena.allocator(), ref_hint);
 
         var type_rows = TypeRowCache.init(self);
         while (true) {
@@ -1674,6 +1662,115 @@ fn isSourceBackedTopology(type_slice: []const u8) bool {
     };
 }
 
+/// The records of `store` that cannot be read, from the projection that found
+/// them or else from a scan. They do not change, so the store keeps them.
+pub fn unreadableRecords(store: *const RecordStore) Error![]const record_store_mod.Unreadable {
+    if (store.unreadable.load(.acquire)) |found| return found.items;
+    var unreadable: std.ArrayListUnmanaged(record_store_mod.Unreadable) = .empty;
+    defer unreadable.deinit(store.allocator);
+    for (0..store.count()) |row| {
+        if ((store.typeAt(row) orelse continue).len == 0) continue;
+        checkRecord(store.allocator, store.recordAt(row).?) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            try unreadable.append(store.allocator, .{ .row = @intCast(row), .reason = err });
+        };
+    }
+    return store.keepUnreadable(unreadable.items);
+}
+
+/// Fails when `record` holds a value that cannot be read.
+pub fn checkRecord(allocator: std.mem.Allocator, record: []const u8) Error!void {
+    const args_open = IfcFile.findArgsOpen(record) orelse return Error.MalformedToken;
+    if (isPlainArguments(record[args_open..])) return;
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    var args: std.ArrayListUnmanaged(Argument) = .empty;
+    var nested: std.ArrayListUnmanaged(Argument) = .empty;
+    var tk = Tokenizer.init(record[args_open..]);
+    _ = try entity.parseArgsInto(&tk, arena.allocator(), &args, &nested);
+    if (try tk.next() != .semicolon) return Error.MalformedToken;
+}
+
+/// True for the numbers, references and enumerations that nearly all topology
+/// consists of, in their usual spelling. False says nothing: the parser decides.
+fn isPlainArguments(text: []const u8) bool {
+    var i: usize = 1;
+    var depth: usize = 1;
+    while (i < text.len) {
+        switch (text[i]) {
+            ' ', '\n', '\r' => {
+                i += 1;
+                continue;
+            },
+            '(' => {
+                depth += 1;
+                if (depth > 8) return false;
+                i += 1;
+                continue;
+            },
+            '#' => {
+                const start = i + 1;
+                i = digitsEnd(text, start);
+                if (i == start or i - start > 18) return false;
+            },
+            '-', '0'...'9' => {
+                const start = i + @intFromBool(text[i] == '-');
+                i = digitsEnd(text, start);
+                if (i == start or i - start > 18) return false;
+                if (i < text.len and text[i] == '.') {
+                    const fraction = i + 1;
+                    i = digitsEnd(text, fraction);
+                    if (i - fraction > 30) return false;
+                    if (i < text.len and text[i] == 'E') {
+                        i += 1;
+                        if (i < text.len and (text[i] == '-' or text[i] == '+')) i += 1;
+                        const exponent = i;
+                        i = digitsEnd(text, exponent);
+                        if (i == exponent or i - exponent > 2) return false;
+                    }
+                }
+            },
+            '.' => {
+                const start = i + 1;
+                i = start;
+                while (i < text.len and text[i] >= 'A' and text[i] <= 'Z') i += 1;
+                if (i == start or i >= text.len or text[i] != '.') return false;
+                i += 1;
+            },
+            '$', '*' => i += 1,
+            '\'' => {
+                // An escape in the string needs the parser.
+                i = std.mem.indexOfAnyPos(u8, text, i + 1, "'\\") orelse return false;
+                if (text[i] != '\'') return false;
+                i += 1;
+            },
+            else => return false,
+        }
+        while (true) : (i += 1) {
+            if (i >= text.len) return false;
+            switch (text[i]) {
+                ' ', '\n', '\r' => {},
+                ')' => {
+                    depth -= 1;
+                    if (depth == 0) return i + 1 < text.len and text[i + 1] == ';';
+                },
+                ',' => {
+                    i += 1;
+                    break;
+                },
+                else => return false,
+            }
+        }
+    }
+    return false;
+}
+
+fn digitsEnd(text: []const u8, start: usize) usize {
+    var i = start;
+    while (i < text.len and text[i] -% '0' <= 9) i += 1;
+    return i;
+}
+
 /// Successful typed decode: column kind, index, and verbatim source slice.
 const TypedDecoded = struct {
     kind: TypedKind,
@@ -1700,7 +1797,7 @@ fn materializePointCoordinates(list: []Argument, point: CartesianPoint, source: 
 
 /// Build one top-level list-of-refs arg (the IFCPOLYLOOP / IFCFACE shape) on
 /// `arena`: a single-element slice whose sole arg is a `.list` of `.ref_`
-/// values. Used by `IfcFile.materializeTypedArgs`.
+/// values. Used by `IfcFile.materializeTypedArgsAt`.
 fn materializeRefListArg(arena: std.mem.Allocator, refs: []const u64) std.mem.Allocator.Error![]const Argument {
     const list = try arena.alloc(Argument, refs.len);
     for (refs, 0..) |r, i| list[i] = .{ .value = .{ .ref_ = r } };
@@ -1752,7 +1849,7 @@ test "IfcFile: minimal IFC4 file" {
     try std.testing.expectEqual(@as(?EntityInstance, null), it2.next());
 }
 
-test "IfcFile: materializeTypedArgs reproduces the generic arg shape" {
+test "IfcFile: materializeTypedArgsAt reproduces the generic arg shape" {
     const allocator = std.testing.allocator;
     const src =
         \\ISO-10303-21;
@@ -1765,6 +1862,7 @@ test "IfcFile: materializeTypedArgs reproduces the generic arg shape" {
         \\#1=IFCCARTESIANPOINT((1.0,2.0,3.0));
         \\#3=IFCPOLYLOOP((#1,#1,#1));
         \\#4=IFCFACEOUTERBOUND(#3,.T.);
+        \\#5=IFCCLOSEDSHELL(());
         \\ENDSEC;
         \\END-ISO-10303-21;
     ;
@@ -1772,8 +1870,9 @@ test "IfcFile: materializeTypedArgs reproduces the generic arg shape" {
     defer file.deinit();
 
     // Cartesian point -> 1 list arg of 3 reals.
-    const a1 = file.materializeTypedArgs(file.byId(1).?).?;
-    try std.testing.expect(file.typed_slots.items[file.rowById(1).?].materialized != null);
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    const a1 = (try file.materializeTypedArgsAt(arena.allocator(), file.rowById(1).?)).?;
     try std.testing.expectEqual(@as(usize, 1), a1.len);
     const l1 = switch (a1[0].value) {
         .list => |l| l,
@@ -1783,22 +1882,18 @@ test "IfcFile: materializeTypedArgs reproduces the generic arg shape" {
     try std.testing.expectEqual(@as(f64, 2.0), l1[1].value.real);
 
     // Polyloop -> 1 list arg of refs.
-    const a3 = file.materializeTypedArgs(file.byId(3).?).?;
+    const a3 = (try file.materializeTypedArgsAt(arena.allocator(), file.rowById(3).?)).?;
     try std.testing.expectEqual(@as(u32, 1), a3[0].value.list[0].value.ref_);
 
     // Face outer bound -> ref + enum (2 args).
-    const a4 = file.materializeTypedArgs(file.byId(4).?).?;
+    const a4 = (try file.materializeTypedArgsAt(arena.allocator(), file.rowById(4).?)).?;
     try std.testing.expectEqual(@as(usize, 2), a4.len);
     try std.testing.expectEqual(@as(u32, 3), a4[0].value.ref_);
     try std.testing.expectEqualStrings(".T.", a4[1].value.enum_);
 
-    // Non-typed instance -> null (nothing to materialize).
-    try std.testing.expect(file.materializeTypedArgs(.{
-        .id = 999,
-        .type_name = "",
-        .args = &.{},
-        .source = "",
-    }) == null);
+    // Ordinary and out-of-range rows -> null (nothing to materialize).
+    try std.testing.expect(try file.materializeTypedArgsAt(arena.allocator(), file.rowById(5).?) == null);
+    try std.testing.expect(try file.materializeTypedArgsAt(arena.allocator(), 999) == null);
 }
 
 /// Byte-at-a-time model of the tokenizer's string and comment rules.
@@ -1847,4 +1942,49 @@ test "record prescan matches a byte-at-a-time model on random input" {
         const data = buffer[0..len];
         try std.testing.expectEqual(referenceRecordCount(data), countRecordsAndTypes(data).total);
     }
+}
+
+test "a point with more than three coordinates is its first three, parsed or in the source" {
+    const bytes = "ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;#1=IFCCARTESIANPOINT((1.,2,3.,4.));#2=IFCCARTESIANPOINT(( 1. , 2. , 3. , 4 , 5. ));#3=IFCDIRECTION((1.,2.,3.,4.));ENDSEC;END-ISO-10303-21;";
+    var eager: IfcFile = .init(std.testing.allocator, "");
+    defer eager.deinit();
+    try eager.loadFromBytes(bytes);
+    var store = try RecordStore.initOwned(std.testing.allocator, try std.testing.allocator.dupe(u8, bytes));
+    defer store.deinit();
+    var compact: IfcFile = .init(std.testing.allocator, "");
+    defer compact.deinit();
+    try compact.loadFromRecordStore(&store);
+    for ([_]*const IfcFile{ &eager, &compact }) |file| {
+        for ([_]u64{ 1, 2 }) |id| try std.testing.expectEqual(CartesianPoint{ .c = .{ 1, 2, 3 }, .n = 3 }, file.cartesianPointAt(id).?);
+        try std.testing.expectEqual(null, file.cartesianPointAt(3));
+    }
+}
+
+test "the quick check accepts nothing that the parser refuses" {
+    const pieces = [_][]const u8{ "(", ")", ",", "1", "-", "+", ".", "2.5", "E", "e", "#", "7", "$", "*", ".T.", ".x.", " ", "\n", ";", "'a'", "'b;,'", "''", "\\", "/**/", "1.E400", "123456789012345678", "0" };
+    var random: std.Random.DefaultPrng = .init(7);
+    var accepted: usize = 0;
+    for (0..200_000) |_| {
+        var buffer: [256]u8 = undefined;
+        var record: std.Io.Writer = .fixed(&buffer);
+        // Mostly plausible lists, so that many are accepted.
+        try record.writeAll("(");
+        for (0..random.random().uintLessThan(usize, 5) + 1) |i| {
+            if (i != 0 and random.random().uintLessThan(u8, 12) != 0) try record.writeAll(",");
+            for (0..random.random().uintLessThan(usize, 3) + 1) |_| try record.writeAll(pieces[random.random().uintLessThan(usize, pieces.len)]);
+        }
+        try record.writeAll(");");
+        const text = record.buffered();
+        if (!isPlainArguments(text)) continue;
+        accepted += 1;
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        var args: std.ArrayListUnmanaged(Argument) = .empty;
+        var nested: std.ArrayListUnmanaged(Argument) = .empty;
+        var tk = Tokenizer.init(text);
+        errdefer std.debug.print("accepted: {s}\n", .{text});
+        _ = try entity.parseArgsInto(&tk, arena.allocator(), &args, &nested);
+        try std.testing.expectEqual(.semicolon, std.meta.activeTag(try tk.next()));
+    }
+    try std.testing.expect(accepted > 1000);
 }

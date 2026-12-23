@@ -1,4 +1,4 @@
-import { ifcAttributeIndex } from '@aectooling/slopifc-wasm'
+import { ifcAttributeIndex } from '@aectooling/slopifc-wasm/schema'
 import { createContext, useContext, useSyncExternalStore } from 'react'
 import { flushEditDrafts } from '../lib/edit-drafts'
 import { showUnappliedDrafts } from '../lib/edit-feedback'

@@ -132,7 +132,7 @@ internal sealed class EditBaseCore
         interrupt.Enter(eagerGate);
         try
         {
-            if (eager is { } reader) interrupt.DisposeReader(reader);
+            eager?.Dispose();
             eager = null;
         }
         finally

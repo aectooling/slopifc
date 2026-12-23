@@ -54,22 +54,31 @@ fn frame(v: V) !ctx.Transform {
 }
 const Body = struct { kind: []const u8, items: []const V };
 
+fn wrong(o: *c.edit.EditOverlay, comptime column: []const u8, row: ?usize) error{InvalidColumns} {
+    return c.fail(o, error.InvalidColumns, .{ .column = column, .row = if (row) |i| @intCast(i) else null });
+}
+
 fn stageAsset(g: *const Graph, a: Asset, context: ctx.Context, local: ctx.Transform, repeated: bool, maps: []u64) !Body {
     const o = g.o.?;
     const n = a.mesh.closed.len;
-    if (!c.offsets(a.groups, maps.len, a.parts.len) or maps.len == 0 or n == 0 or a.mesh.offsets.len / 2 != n or a.mesh.offsets.len % 2 != 0 or
-        a.materials.len != n or a.rgba.len != a.flags.len or !c.offsets(a.name_offsets, a.rgba.len, a.names.len)) return error.InvalidColumns;
+    if (maps.len == 0 or !c.offsets(a.groups, maps.len, a.parts.len)) return wrong(o, "groups", null);
+    if (n == 0) return wrong(o, "closed", null);
+    if (a.mesh.offsets.len / 2 != n or a.mesh.offsets.len % 2 != 0) return wrong(o, "offsets", null);
+    if (a.materials.len != n) return wrong(o, "materials", null);
+    if (a.rgba.len != a.flags.len) return wrong(o, "flags", null);
+    if (!c.offsets(a.name_offsets, a.rgba.len, a.names.len)) return wrong(o, "name_offsets", null);
     const count = if (a.nodes.len == 0) maps.len else a.nodes.len;
-    if (a.nodes.len == 0 and a.frames.positions.len != 0) return error.InvalidColumns;
+    if (a.nodes.len == 0 and a.frames.positions.len != 0) return wrong(o, "nodes", null);
     try a.frames.validate(o, a.nodes.len, "nodes");
-    if ((a.scales.len != 0 and a.scales.len != count) or (a.mirrored.len != 0 and a.mirrored.len != count)) return error.InvalidColumns;
-    for (a.nodes) |i| if (i >= maps.len) return error.InvalidColumns;
-    for (a.parts) |i| if (i >= n) return error.InvalidColumns;
-    for (a.materials) |i| if (i < -1 or (i >= 0 and @as(usize, @intCast(i)) >= a.rgba.len)) return error.InvalidColumns;
-    for (a.mesh.closed) |v| if (v > 1) return error.InvalidColumns;
+    if (a.scales.len != 0 and a.scales.len != count) return wrong(o, "scales", null);
+    if (a.mirrored.len != 0 and a.mirrored.len != count) return wrong(o, "mirrored", null);
+    for (a.nodes, 0..) |i, row| if (i >= maps.len) return wrong(o, "nodes", row);
+    for (a.parts, 0..) |i, row| if (i >= n) return wrong(o, "parts", row);
+    for (a.materials, 0..) |i, row| if (i < -1 or (i >= 0 and @as(usize, @intCast(i)) >= a.rgba.len)) return wrong(o, "materials", row);
+    for (a.mesh.closed, 0..) |v, row| if (v > 1) return wrong(o, "closed", row);
     const styles = try g.a.alloc(V, a.rgba.len);
     for (styles, a.rgba, a.flags, 0..) |*dst, rgba, side, i| {
-        if (side > 1) return error.InvalidColumns;
+        if (side > 1) return wrong(o, "flags", i);
         const name = c.slice(u8, a.names, a.name_offsets, i);
         dst.* = try common.namedStyle(g, rgba, if (name.len == 0) .omitted else str(name), side == 1);
     }
@@ -146,7 +155,7 @@ fn stageAsset(g: *const Graph, a: Asset, context: ctx.Context, local: ctx.Transf
             try scales.append(g.a, if (a.scales.len == 0) .{ 1, 1, 1 } else a.scales[i]);
             try mirrors.append(g.a, a.mirrored.len != 0 and a.mirrored[i]);
         }
-        if (frames.items.len == 0) return error.InvalidColumns;
+        if (frames.items.len == 0) return wrong(o, "nodes", null);
         if (!repeated and maps.len == 1 and count == 1 and std.meta.eql(frames.items[0], ctx.Transform{}) and std.meta.eql(scales.items[0], Vec3{ 1, 1, 1 }) and !mirrors.items[0]) {
             map.* = 0;
             return .{ .items = try refs(g, items), .kind = if (g.base.schema != .ifc2x3) "Tessellation" else if (mixed) "SurfaceModel" else "Brep" };

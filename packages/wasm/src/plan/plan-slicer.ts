@@ -1,4 +1,4 @@
-import { INSTANCE_FLAG_HIDDEN } from '../abi/raw-api.js'
+import { INSTANCE_FLAG_HIDDEN } from '../abi/constants.js'
 import { toSafeNumber } from '../core/values.js'
 import type { IfcModel } from '../core/model.types.js'
 import { ifcClassName } from '../snapshot/schema-presentation.js'

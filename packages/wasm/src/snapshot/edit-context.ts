@@ -1,7 +1,7 @@
 import type { IfcModel } from '../core/model.types.js'
 import type { IfcEntity } from '../core/entities.types.js'
 import type { IfcValue } from '../core/values.types.js'
-import { modelEditingControl } from '../core/model.js'
+import { modelEditingControl } from '../core/model-access.js'
 import { createElementDataResolver, projectUnits, unitSymbol, modelPrecision, readElementIdentity, type IfcElementDataSnapshot } from './element-data.js'
 import { ifcClassName } from './schema-presentation.js'
 

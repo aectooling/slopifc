@@ -79,8 +79,8 @@ pub fn checkGuids(o: *edit.EditOverlay, base: edit.Base, random_bytes: []const u
     var end = o.slotHighWater();
     if (o.reference_index) |*index| {
         try index.sync(o, base);
-        var edited = index.guid_rows.valueIterator();
-        while (edited.next()) |id| if (seen.contains(id.*)) return duplicate(o, random_bytes, rows, id.*);
+        var fresh = seen.keyIterator();
+        while (fresh.next()) |id| if (index.stagedGuidCount(id.*) != 0) return duplicate(o, random_bytes, rows, id.*);
         const check_bulk = try index.hasAnyBulkGuids(o, base);
         const check_base = o.base_rows != 0;
         if (!check_bulk and !check_base) return;

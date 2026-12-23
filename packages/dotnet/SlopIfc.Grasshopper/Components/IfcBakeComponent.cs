@@ -209,7 +209,7 @@ public sealed class IfcBakeComponent : AsyncComponent<BakePreparation>
         Menu_AppendItem(menu, "Delete baked objects", (_, _) =>
         {
             try { if (RhinoDoc.ActiveDoc is { } doc) { var count = DeleteBakedObjects(doc); Message = $"Deleted · {count:N0}"; ExpireSolution(true); } }
-            catch (Exception e) { AddRuntimeMessage(GH_RuntimeMessageLevel.Error, e.Message); }
+            catch (Exception e) { AddRuntimeMessage(GH_RuntimeMessageLevel.Error, Failures.Describe(e)); }
         }, !writing && RhinoDoc.ActiveDoc is not null);
         picker.Append(this, menu, 5, additive: true, propertiesOnly: true);
         var colors = Menu_AppendItem(menu, "Color source");

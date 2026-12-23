@@ -163,18 +163,12 @@ pub const SemanticRelationIndex = struct {
         return initSource(allocator, schema, .{ .records = .{ .store = store, .lookup = id_lookup } }, options, diagnostic);
     }
 
-    /// Opt-in eager-file constructor. The file and its IDs remain unmodified.
-    pub fn initFile(allocator: std.mem.Allocator, file: *const @import("../parser/ifc_file.zig").IfcFile, options: BuildOptions) ParseError!SemanticRelationIndex {
-        const schema = Schema.forName(file.header.schemaName() orelse return error.UnsupportedSchema) orelse return error.UnsupportedSchema;
-        return initSource(allocator, schema, .{ .file = file }, options, null);
-    }
-
     pub inline fn initSource(allocator: std.mem.Allocator, schema: Schema, source: reader.Source, options: BuildOptions, diagnostic: ?*BuildDiagnostic) ParseError!SemanticRelationIndex {
         return initSourceWithPoller(allocator, schema, source, options, diagnostic, {});
     }
 
-    pub fn initSourceCancellable(allocator: std.mem.Allocator, schema: Schema, source: reader.Source, options: BuildOptions, cancellation: Cancellation) (ParseError || error{Cancelled})!SemanticRelationIndex {
-        return initSourceWithPoller(allocator, schema, source, options, null, cancellation);
+    pub fn initSourceCancellable(allocator: std.mem.Allocator, schema: Schema, source: reader.Source, options: BuildOptions, diagnostic: ?*BuildDiagnostic, cancellation: Cancellation) (ParseError || error{Cancelled})!SemanticRelationIndex {
+        return initSourceWithPoller(allocator, schema, source, options, diagnostic, cancellation);
     }
 
     inline fn initSourceWithPoller(allocator: std.mem.Allocator, schema: Schema, source: reader.Source, options: BuildOptions, diagnostic: ?*BuildDiagnostic, poller: anytype) BuildError(@TypeOf(poller))!SemanticRelationIndex {
@@ -300,7 +294,7 @@ fn Builder(comptime keep_provenance: bool, comptime source_kind: std.meta.Tag(re
         const Self = @This();
         const Error = BuildError(Poller);
         const Source = @FieldType(reader.Source, @tagName(source_kind));
-        // Specialize once at construction, so legacy compact-file builds do not
+        // Specialize once at construction, so builds over the index do not
         // dispatch on the source representation for every attribute and edge.
         inline fn sourceView(source: Source) reader.Source {
             return @unionInit(reader.Source, @tagName(source_kind), source);
@@ -360,10 +354,7 @@ fn Builder(comptime keep_provenance: bool, comptime source_kind: std.meta.Tag(re
             for (0..sourceView(self.source).count()) |raw_row| {
                 try self.poll(raw_row);
                 const row: u32 = @intCast(raw_row);
-                const type_id = sourceView(self.source).typeId(self.schema, row) orelse {
-                    if (source_kind == .file) self.noteOpaqueRow();
-                    continue;
-                };
+                const type_id = sourceView(self.source).typeId(row) orelse continue;
                 // Model-local extension IDs have no semantic dispatch entry.
                 if (type_id >= dispatch.len) {
                     @branchHint(.cold);
@@ -399,8 +390,8 @@ fn Builder(comptime keep_provenance: bool, comptime source_kind: std.meta.Tag(re
             var retained: usize = 0;
             for (self.edges.items, 0..) |edge, index| {
                 try self.poll(index);
-                const subject = source.typeId(self.schema, edge.subject) orelse continue;
-                const target = source.typeId(self.schema, edge.target) orelse continue;
+                const subject = source.typeId(edge.subject) orelse continue;
+                const target = source.typeId(edge.target) orelse continue;
                 if (subject >= schema_types or target >= schema_types) continue;
                 self.edges.items[retained] = edge;
                 retained += 1;
@@ -550,7 +541,7 @@ fn Builder(comptime keep_provenance: bool, comptime source_kind: std.meta.Tag(re
         }
 
         fn definitionKind(self: *Self, row: u32) SemanticEdgeKind {
-            const type_id = sourceView(self.source).typeId(self.schema, row) orelse return .property_definition;
+            const type_id = sourceView(self.source).typeId(row) orelse return .property_definition;
             return if (self.schema.isA(type_id, self.quantity_type)) .quantity_definition else .property_definition;
         }
 

@@ -22,10 +22,10 @@ try {
       await session.setAttribute(20, 'Name', 'Renamed wall')
     }
     const rows = async (options) => (await session.detectClashes(options)).rows.map((r) => [r.a.express_id, r.b.express_id])
-    assert.deepEqual(await rows({ setA: [{ expressIds: [20] }] }), [[20, 21]])
-    assert.deepEqual(await rows({ setA: [{ expressIds: new Uint32Array([20]) }], setB: [{ expressIds: [21n] }] }), [[20, 21]])
+    assert.deepEqual(await rows({ setA: [{ expressIDs: [20] }] }), [[20, 21]])
+    assert.deepEqual(await rows({ setA: [{ expressIDs: new Uint32Array([20]) }], setB: [{ expressIDs: [21n] }] }), [[20, 21]])
     assert.deepEqual(await rows({ setA: [] }), [])
-    assert.deepEqual(await rows({ setA: [{ expressIds: [999] }], setB: [{ expressIds: [20, 21] }] }), [])
+    assert.deepEqual(await rows({ setA: [{ expressIDs: [999] }], setB: [{ expressIDs: [20, 21] }] }), [])
     await assert.rejects(session.detectClashes({ setA: [{ modelId: 3 }] }), (error) => {
       assert.ok(error instanceof RangeError, `${live ? 'editing' : 'sealed'}: ${error?.name}`)
       assert.match(error.message, /not in the scene/)

@@ -35,7 +35,7 @@ describe('clash review', () => {
   it('compiles class, storey and selection filters that AND together and OR within', () => {
     const entry = { model: { instances: [instance(1, 'IFCWALL', 10), instance(1, 'IFCWALL', 10), instance(2, 'IFCWALL', 11), instance(3, 'IFCSLAB', 10), instance(4, 'IFCBEAM', null)] } } as unknown as ViewerModel
     expect(compile({ filters: [] }, entry, 2)).toEqual({ modelId: 2 })
-    const ids = (filters: Parameters<typeof compile>[0]['filters']) => Array.from(compile({ filters }, entry).expressIds!)
+    const ids = (filters: Parameters<typeof compile>[0]['filters']) => Array.from(compile({ filters }, entry).expressIDs!)
     expect(ids([{ by: 'class', names: ['IFCWALL'] }])).toEqual([1, 2])
     expect(ids([{ by: 'class', names: ['IFCWALL', 'IFCBEAM'] }])).toEqual([1, 2, 4])
     expect(ids([{ by: 'class', names: ['IFCWALL'] }, { by: 'storey', ids: [10] }])).toEqual([1])
@@ -43,23 +43,23 @@ describe('clash review', () => {
     expect(ids([{ by: 'class', names: ['IFCDOOR'] }])).toEqual([])
     expect(compile({ filters: [{ by: 'storey', ids: [10] }] }, entry, 1).modelId).toBe(1)
     const large = { model: { instances: [instance(4294967397, 'IFCWALL', null)] } } as unknown as ViewerModel
-    expect(compile({ filters: [{ by: 'class', names: ['IFCWALL'] }] }, large).expressIds).toEqual([4294967397])
+    expect(compile({ filters: [{ by: 'class', names: ['IFCWALL'] }] }, large).expressIDs).toEqual([4294967397])
   })
 
   it('orients each row from the test\'s own A/B membership', () => {
     const row = finding('x', 5, 7)
     const orient = (setA: Parameters<typeof clashSides>[0], setB: Parameters<typeof clashSides>[1], r = row) => clashSides(setA, setB).orient(r)
-    expect(orient([{ expressIds: [5] }], [{ expressIds: [7] }])).toBe(row)
-    const swapped = orient([{ expressIds: [7] }], [{ expressIds: [5] }])!
+    expect(orient([{ expressIDs: [5] }], [{ expressIDs: [7] }])).toBe(row)
+    const swapped = orient([{ expressIDs: [7] }], [{ expressIDs: [5] }])!
     expect([swapped.a.express_id, swapped.b.express_id, swapped.witness_a, swapped.witness_b]).toEqual([7, 5, [1, 0, 0], [0, 0, 0]])
     // Both orientations fit: canonical order stays.
-    expect(orient([{ expressIds: [5, 7] }], [{ expressIds: [5, 7] }])).toBe(row)
+    expect(orient([{ expressIDs: [5, 7] }], [{ expressIDs: [5, 7] }])).toBe(row)
     // Overlapping sets: whole-model A, B = beams. Beam #101 goes to side B against Pipe #102.
     const beamPipe = finding('bp', 101, 102)
-    const beamSide = orient([{ modelId: 0 }], [{ modelId: 0, expressIds: [101] }], beamPipe)!
+    const beamSide = orient([{ modelId: 0 }], [{ modelId: 0, expressIDs: [101] }], beamPipe)!
     expect([beamSide.a.express_id, beamSide.b.express_id]).toEqual([102, 101])
     // A pair the test does not make is left out, for the scoped check's filter.
-    expect(orient([{ expressIds: [5] }], [{ expressIds: [5] }])).toBeUndefined()
+    expect(orient([{ expressIDs: [5] }], [{ expressIDs: [5] }])).toBeUndefined()
     const federated = finding('y', 5, 5, 1)
     expect(orient([{ modelId: 1 }], [{ modelId: 0 }], federated)!.a.model_id).toBe(1)
     expect(orient([{ modelId: 0 }], [{ modelId: 1 }], federated)).toBe(federated)

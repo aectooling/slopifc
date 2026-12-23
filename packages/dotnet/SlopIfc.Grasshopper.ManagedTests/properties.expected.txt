@@ -1,0 +1,60 @@
+#1
+partial; project: missing
+Pset_WallCommon|FireRating|GH_String:EI90||occurrence; owner #1; relationship #70; no explicit unit
+Pset_WallCommon|IsExternal|GH_Boolean:False||occurrence; owner #1; relationship #70; no explicit unit
+Pset_WallCommon|Status|null||occurrence; owner #1; relationship #70; no explicit unit
+Pset_WallCommon|Count|GH_String:-9223372036854775808||occurrence; owner #1; relationship #70; no explicit unit
+Pset_WallCommon|Known|null||occurrence; owner #1; relationship #70; no explicit unit; UNKNOWN → null
+Kinds λ|Enumerated|GH_String:list(IFCLABEL(A), IFCLABEL(B))||occurrence; owner #1; relationship #72; no explicit unit; aggregate summary (up to 32 items)
+Kinds λ|List|GH_String:list(IFCREAL(1.5), IFCREAL(-0.002))|mm|occurrence; owner #1; relationship #72; explicit unit; aggregate summary (up to 32 items)
+Kinds λ|Bounded.UpperBoundValue|GH_Number:3|mm|occurrence; owner #1; relationship #72; explicit unit
+Kinds λ|Bounded.LowerBoundValue|GH_Number:1|mm|occurrence; owner #1; relationship #72; explicit unit
+Kinds λ|Bounded.SetPointValue|null|mm|occurrence; owner #1; relationship #72; explicit unit
+Kinds λ|Table.DefiningValues|GH_String:list(IFCREAL(1), IFCREAL(2))||occurrence; owner #1; relationship #72; no explicit unit; aggregate summary (up to 32 items)
+Kinds λ|Table.DefinedValues|GH_String:list(IFCLENGTHMEASURE(3), IFCLENGTHMEASURE(4))|mm|occurrence; owner #1; relationship #72; explicit unit; aggregate summary (up to 32 items)
+Kinds λ|Complex.Inner.List|GH_String:list(IFCREAL(1.5), IFCREAL(-0.002))|mm|occurrence; owner #1; relationship #72; explicit unit; aggregate summary (up to 32 items)
+Kinds λ|Complex.Inner.Status|null||occurrence; owner #1; relationship #72; no explicit unit
+Kinds λ|Complex.Bounded.UpperBoundValue|GH_Number:3|mm|occurrence; owner #1; relationship #72; explicit unit
+Kinds λ|Complex.Bounded.LowerBoundValue|GH_Number:1|mm|occurrence; owner #1; relationship #72; explicit unit
+Kinds λ|Complex.Bounded.SetPointValue|null|mm|occurrence; owner #1; relationship #72; explicit unit
+Kinds λ|Complex.IsExternal|GH_Boolean:False||occurrence; owner #1; relationship #72; no explicit unit
+Kinds λ|Inner.List|GH_String:list(IFCREAL(1.5), IFCREAL(-0.002))|mm|occurrence; owner #1; relationship #72; explicit unit; aggregate summary (up to 32 items)
+Kinds λ|Inner.Status|null||occurrence; owner #1; relationship #72; no explicit unit
+Kinds λ| #999|null||occurrence; owner #1; relationship #72; extraction: missing
+IFCPROPERTYSET #17|FireRating|GH_String:EI90||occurrence; owner #1; relationship #73; no explicit unit
+IFCPROPERTYSET #18|IsExternal|GH_Boolean:False||occurrence; owner #1; relationship #73; no explicit unit
+Quantities|Length|GH_Number:12.5|mm|occurrence; owner #1; relationship #73; explicit unit
+Quantities|Pieces|GH_Number:3||occurrence; owner #1; relationship #73; project unit unresolved (missing; no unique compatible definition)
+Quantities|Layer.Length|GH_Number:12.5|mm|occurrence; owner #1; relationship #73; explicit unit
+Pset_WallCommon|FireRating|GH_String:EI30||type; owner #5; type relationship #75; no explicit unit
+Pset_WallCommon|Status|GH_String:Existing||type; owner #5; type relationship #75; no explicit unit
+Pset_WallCommon|ThermalTransmittance|GH_Number:0.24||type; owner #5; type relationship #75; project unit unresolved (missing; no unique compatible definition)
+Pset_WallCommon|FireRating|GH_String:listed first||type; owner #5; type relationship #75; no explicit unit
+Pset_WallCommon|Reference|GH_String:W-é||type; owner #5; type relationship #75; no explicit unit
+#2
+complete; project: missing
+Pset_WallCommon|FireRating|GH_String:EI30||type; owner #5; type relationship #75; no explicit unit
+Pset_WallCommon|Status|GH_String:Existing||type; owner #5; type relationship #75; no explicit unit
+Pset_WallCommon|ThermalTransmittance|GH_Number:0.24||type; owner #5; type relationship #75; project unit unresolved (missing; no unique compatible definition)
+Pset_WallCommon|FireRating|GH_String:listed first||type; owner #5; type relationship #75; no explicit unit
+Pset_WallCommon|Reference|GH_String:W-é||type; owner #5; type relationship #75; no explicit unit
+#3
+partial; project: missing
+Kinds λ|Enumerated|GH_String:list(IFCLABEL(A), IFCLABEL(B))||occurrence; owner #3; relationship #72; no explicit unit; aggregate summary (up to 32 items)
+Kinds λ|List|GH_String:list(IFCREAL(1.5), IFCREAL(-0.002))|mm|occurrence; owner #3; relationship #72; explicit unit; aggregate summary (up to 32 items)
+Kinds λ|Bounded.UpperBoundValue|GH_Number:3|mm|occurrence; owner #3; relationship #72; explicit unit
+Kinds λ|Bounded.LowerBoundValue|GH_Number:1|mm|occurrence; owner #3; relationship #72; explicit unit
+Kinds λ|Bounded.SetPointValue|null|mm|occurrence; owner #3; relationship #72; explicit unit
+Kinds λ|Table.DefiningValues|GH_String:list(IFCREAL(1), IFCREAL(2))||occurrence; owner #3; relationship #72; no explicit unit; aggregate summary (up to 32 items)
+Kinds λ|Table.DefinedValues|GH_String:list(IFCLENGTHMEASURE(3), IFCLENGTHMEASURE(4))|mm|occurrence; owner #3; relationship #72; explicit unit; aggregate summary (up to 32 items)
+Kinds λ|Complex.Inner.List|GH_String:list(IFCREAL(1.5), IFCREAL(-0.002))|mm|occurrence; owner #3; relationship #72; explicit unit; aggregate summary (up to 32 items)
+Kinds λ|Complex.Inner.Status|null||occurrence; owner #3; relationship #72; no explicit unit
+Kinds λ|Complex.Bounded.UpperBoundValue|GH_Number:3|mm|occurrence; owner #3; relationship #72; explicit unit
+Kinds λ|Complex.Bounded.LowerBoundValue|GH_Number:1|mm|occurrence; owner #3; relationship #72; explicit unit
+Kinds λ|Complex.Bounded.SetPointValue|null|mm|occurrence; owner #3; relationship #72; explicit unit
+Kinds λ|Complex.IsExternal|GH_Boolean:False||occurrence; owner #3; relationship #72; no explicit unit
+Kinds λ|Inner.List|GH_String:list(IFCREAL(1.5), IFCREAL(-0.002))|mm|occurrence; owner #3; relationship #72; explicit unit; aggregate summary (up to 32 items)
+Kinds λ|Inner.Status|null||occurrence; owner #3; relationship #72; no explicit unit
+Kinds λ| #999|null||occurrence; owner #3; relationship #72; extraction: missing
+Lining|Lining|null||occurrence; owner #3; relationship #74; extraction: unsupported
+Lining|Lining|null||type; owner #6; type relationship #76; extraction: unsupported

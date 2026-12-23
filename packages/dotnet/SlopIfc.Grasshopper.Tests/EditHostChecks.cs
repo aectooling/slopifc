@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Security.Cryptography;
 using Grasshopper;
 using Grasshopper.Kernel;
@@ -8,8 +9,8 @@ using SlopIfc.Grasshopper.Components;
 using SlopIfc.Grasshopper.Services;
 using SlopIfc.Grasshopper.Types;
 
-// Edit guardrails in a real Rhino host: hybrid attach (no second read of the source), Data only
-// mode (E7) and a chained Apply that Write IFC's source guard refuses to write over its source.
+// Edit guardrails in a real Rhino host: hybrid attach (no second read of the source),
+// definitions saved with the former Data only mode, and a chained Apply that Write IFC's source guard refuses to write over its source.
 internal static partial class HostChecks
 {
     private const string FireRating = "Pset_WallCommon.FireRating";
@@ -22,7 +23,15 @@ internal static partial class HostChecks
         try
         {
             CheckAttachWithoutSource(core, folder);
-            CheckDataOnly(core, folder);
+            CheckSavedMode(core, folder);
+            CheckSharedSession(core, folder);
+            CheckFailures(core, folder);
+            CheckIdsFile(core, folder);
+            CheckRelativePaths();
+            CheckReloads(core, folder);
+            CheckLateLook(core);
+            CheckPreviewReuse(core, folder);
+            CheckPreviewJoins(core, folder);
             CheckChainedSourceGuard(core, folder);
         }
         finally
@@ -55,7 +64,6 @@ internal static partial class HostChecks
             document.NewSolution(false);
             WaitFor(core, () => select.Params.Output[0].VolatileDataCount == 3 && set.Params.Output[0].VolatileDataCount == 3, document, "attach: open and select");
             var model = Model(open);
-            Check(!model.DataOnly, "attach: Open IFC defaults to Full");
 
             File.Delete(source);
             var attaches = EditBaseSlot.Attaches;
@@ -74,8 +82,6 @@ internal static partial class HostChecks
             Check(Out<ElementGoo>(diff, 3).Length == 3 && Out<ElementGoo>(diff, 1).Length == 0 && Out<ElementGoo>(diff, 2).Length == 0,
                 "attach: IFC Diff finds the three rated walls changed");
             Check(EditBaseSlot.Attaches == attaches + 1, "attach: Apply and Diff share one base attached to the open reader");
-            Check(IfcDiffComponent.LargeFullDiffBytes(model, Model(apply)) is null && !diff.RuntimeMessages(GH_RuntimeMessageLevel.Warning).Any(m => m.Contains("Data only")),
-                "attach: a small Full diff suggests no Data only mode");
 
             var record = Press((WriteIfcComponent)write, core, document, "attach: write");
             Check(record.Written && File.Exists(output), "attach: Write IFC writes the edited model without its source file: " + record.Summary);
@@ -86,75 +92,360 @@ internal static partial class HostChecks
         });
     }
 
-    /// Data only: one parsed copy, every data, edit, write and diff component works, Geometry says why it cannot.
-    private static void CheckDataOnly(RhinoCore core, string folder)
+    /// A definition saved with the former Mode "Data only" opens without a message and prepares geometry.
+    private static void CheckSavedMode(RhinoCore core, string folder)
     {
-        var source = CopyDemo(folder, "data-only-source.ifc");
-        var output = Path.Combine(folder, "data-only-out.ifc");
-        var copy = Path.Combine(folder, "data-only-copy.ifc");
+        var source = CopyDemo(folder, "mode-source.ifc");
+        var saved = Path.Combine(folder, "mode.ghx");
         WithDocument(document =>
         {
-            var open = (OpenIfcComponent)Add(document, new OpenIfcComponent());
-            open.Mode = ModelOpenMode.DataOnly;
-            var select = Add(document, new SelectElementsComponent());
-            var values = Add(document, new PropertyValueComponent());
-            var set = Add(document, new SetPropertyComponent());
-            var apply = Add(document, new ApplyEditsComponent());
-            var diff = Add(document, new IfcDiffComponent());
-            var write = Add(document, new WriteIfcComponent());
-            var writeOpened = Add(document, new WriteIfcComponent());
+            var open = Add(document, new OpenIfcComponent());
             var geometry = Add(document, new GeometryComponent());
-            var analytic = Add(document, new AnalyticComponent());
             SetText(open, 0, source);
-            SetText(select, 1, "IfcWall");
-            Wire(open, 0, select, 0);
-            Wire(select, 0, values, 0);
-            SetText(values, 1, FireRating);
-            Wire(select, 0, set, 0);
-            SetText(set, 1, FireRating);
-            Set<IGH_Goo>(set, 2, new GH_String("30min"));
-            Wire(open, 0, apply, 0);
-            Wire(set, 0, apply, 1);
-            Wire(open, 0, diff, 0);
-            Wire(apply, 0, diff, 1);
-            Wire(apply, 0, write, 0);
-            SetText(write, 1, output);
-            Wire(open, 0, writeOpened, 0);
-            SetText(writeOpened, 1, copy);
             Wire(open, 0, geometry, 0);
-            Wire(open, 0, analytic, 1);
-            var attaches = EditBaseSlot.Attaches;
+            Check(new GH_DocumentIO { Document = document }.SaveQuiet(saved), "mode: the definition saves");
+        });
+        var archive = new GH_IO.Serialization.GH_Archive();
+        Check(archive.ReadFromFile(saved), "mode: the definition reads");
+        var objects = archive.GetRootNode.FindChunk("Definition").FindChunk("DefinitionObjects");
+        for (var i = 0; i < objects.GetInt32("ObjectCount"); i++)
+            if (objects.FindChunk("Object", i) is var item && item.GetGuid("GUID") == new OpenIfcComponent().ComponentGuid)
+                ((GH_IO.Serialization.GH_Chunk)item.FindChunk("Container")).SetInt32("Mode", 1);
+        Check(archive.WriteToFile(saved, true, false), "mode: the old setting is stored");
+        using var loaded = ReadDefinition(saved);
+        loaded.Enabled = true;
+        Instances.DocumentServer.AddDocument(loaded);
+        try
+        {
+            loaded.NewSolution(false);
+            var geometry = loaded.Objects.OfType<GeometryComponent>().Single();
+            WaitFor(core, () => geometry.Params.Output[1].VolatileDataCount > 0 && Idle(loaded), loaded, "mode: solve");
+            var messages = loaded.Objects.OfType<OpenIfcComponent>().Single();
+            Check(messages.RuntimeMessages(GH_RuntimeMessageLevel.Error).Count + messages.RuntimeMessages(GH_RuntimeMessageLevel.Warning).Count == 0,
+                "mode: a definition saved in Data only opens without a message");
+        }
+        finally { Instances.DocumentServer.RemoveDocument(loaded); }
+    }
+
+    /// Two Open IFC on one file share a model, a Reload of the same bytes keeps it and what follows from it,
+    /// and changed bytes replace it only where they were reloaded.
+    private static void CheckSharedSession(RhinoCore core, string folder)
+    {
+        var source = CopyDemo(folder, "shared-source.ifc");
+        WithDocument(document =>
+        {
+            var first = Add(document, new OpenIfcComponent());
+            var second = Add(document, new OpenIfcComponent());
+            var select = Add(document, new SelectElementsComponent());
+            SetText(first, 0, source);
+            SetText(second, 0, source);
+            Wire(first, 0, select, 0);
+            SetText(select, 1, "IfcWall");
             document.NewSolution(false);
-            WaitFor(core, () => values.Params.Output[0].VolatileDataCount == 3 && apply.Params.Output[0].VolatileDataCount == 1 &&
-                diff.Params.Output[0].VolatileDataCount == 1 && Idle(document), document, "data only: solve");
+            WaitFor(core, () => second.Params.Output[0].VolatileDataCount == 1 && select.Params.Output[0].VolatileDataCount == 3 && Idle(document), document, "shared: open");
+            var model = Model(first);
+            Check(ReferenceEquals(model, Model(second)), "shared: two Open IFC on one file share its model");
+
+            SetBoolean(first, 1, true);
+            document.NewSolution(false);
+            Check(select.Params.Output[0].VolatileDataCount == 3, "shared: the model stays available while the file is checked");
+            WaitFor(core, () => Idle(document), document, "shared: reload the same bytes");
+            Check(ReferenceEquals(model, Model(first)) && Out<ElementGoo>(select, 0).All(e => ReferenceEquals(e.Value.Session, model)), "shared: a Reload of the same bytes keeps the model");
+
+            var write = (WriteIfcComponent)Add(document, new WriteIfcComponent());
+            var copy = Path.Combine(folder, "shared-copy.ifc");
+            Wire(first, 0, write, 0);
+            SetText(write, 1, copy);
+            var record = Press(write, core, document, "shared: write");
+            Check(record.Written && File.ReadAllBytes(copy).AsSpan().SequenceEqual(File.ReadAllBytes(source)), "shared: a model without edits writes its file's bytes: " + record.Summary);
+            document.RemoveObject(write, false);
+
+            var text = File.ReadAllText(source);
+            File.Move(source, source + ".old");
+            File.WriteAllText(source, text.Replace("60min", "61min"));
+            first.ExpireSolution(false);
+            document.NewSolution(false);
+            WaitFor(core, () => Idle(document) && first.Params.Output[0].VolatileDataCount == 1 && !ReferenceEquals(model, Model(first)), document, "shared: changed bytes");
+            Check(model.IsAlive && ReferenceEquals(model, Model(second)), "shared: the other component keeps its model until it solves");
+        });
+    }
+
+    /// Open IFC opens the next file after a model whose release fails, and its errors name the file and the failure.
+    private static void CheckFailures(RhinoCore core, string folder)
+    {
+        var source = CopyDemo(folder, "failing-source.ifc");
+        var next = CopyDemo(folder, "failing-next.ifc");
+        var missing = Path.Combine(folder, "failing-missing.ifc");
+        WithDocument(document =>
+        {
+            var open = Add(document, new OpenIfcComponent());
+            SetText(open, 0, source);
+            document.NewSolution(false);
+            WaitFor(core, () => open.Params.Output[0].VolatileDataCount == 1 && Idle(document), document, "failures: open");
             var model = Model(open);
-            Check(model.DataOnly && open.Message.EndsWith("data only", StringComparison.Ordinal) && Text(open, 1).Single().Contains("Mode: Data only"),
-                "data only: Open IFC reports the mode");
-            Check(values.Params.Output[0].VolatileData.AllData(false).Select(v => v?.ToString()).SequenceEqual(["60min", null, "90min"]),
-                "data only: Property Value reads the ratings");
-            Check(apply.Message.StartsWith("3 applied", StringComparison.Ordinal), "data only: Apply Edits applies Set Property: " + apply.Message);
-            Check(Out<ElementGoo>(diff, 3).Length == 3, "data only: IFC Diff compares the opened model with its edits");
-            Check(EditBaseSlot.Attaches == attaches, "data only: no eager reader is attached");
-            var geometryErrors = geometry.RuntimeMessages(GH_RuntimeMessageLevel.Error);
-            Check(geometryErrors.Count == 1 && geometryErrors[0] == ModelSession.DataOnlyMessage && geometry.Params.Output[1].VolatileDataCount == 0,
-                "data only: Geometry reports Data only mode and outputs nothing");
-            var analyticErrors = analytic.RuntimeMessages(GH_RuntimeMessageLevel.Error);
-            Check(analyticErrors.Count == 1 && analyticErrors[0] == ModelSession.DataOnlyMessage && analytic.Params.Output[1].VolatileDataCount == 0,
-                "data only: IFC Analytic reports Data only mode and outputs nothing");
-            Check(document.Objects.OfType<GH_Component>().Where(c => c != geometry && c != analytic).All(c => c.RuntimeMessages(GH_RuntimeMessageLevel.Error).Count == 0),
-                "data only: every other component solves: " + Errors(document));
+            var held = typeof(ModelSession).GetField("source", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(model)!;
+            held.GetType().GetField("<Breps>k__BackingField", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(held, null);
+            SetText(open, 0, next);
+            document.NewSolution(false);
+            WaitFor(core, () => open.Params.Output[0].VolatileDataCount == 1 && Idle(document), document, "failures: open the next file");
+            Check(!model.IsAlive && Model(open).IsAlive && NoErrors(document), "failures: a failing release does not hold up the next file");
 
-            var record = Press((WriteIfcComponent)write, core, document, "data only: write edits");
-            Check(record.Written && File.ReadAllText(output).Split("IFCLABEL('30min')").Length - 1 == 3, "data only: Write IFC writes the edited model");
-            var opened = Press((WriteIfcComponent)writeOpened, core, document, "data only: write opened");
-            Check(opened.Written && File.ReadAllBytes(copy).AsSpan().SequenceEqual(File.ReadAllBytes(source)) &&
-                opened.Digest == model.SourceDigest, "data only: Write IFC writes the opened model byte for byte");
+            SetText(open, 0, missing);
+            document.NewSolution(false);
+            WaitFor(core, () => !NoErrors(document) && Idle(document), document, "failures: missing file");
+            Check(open.RuntimeMessages(GH_RuntimeMessageLevel.Error).Single() == $"IFC file does not exist: {missing} [FileNotFoundException]",
+                "failures: the error names the file and the failure: " + Errors(document));
+            File.Copy(source, missing);
+            open.ExpireSolution(false);
+            document.NewSolution(false);
+            WaitFor(core, () => NoErrors(document) && open.Params.Output[0].VolatileDataCount == 1 && Idle(document), document, "failures: the file appears");
+        });
+    }
 
-            // The mode persists; a definition saved before E7 has no Mode and loads in Full (the examples).
-            var saved = Path.Combine(folder, "data-only.ghx");
-            Check(new GH_DocumentIO { Document = document }.SaveQuiet(saved), "data only: the definition saves");
-            using var loaded = ReadDefinition(saved);
-            Check(loaded.Objects.OfType<OpenIfcComponent>().Single().Mode == ModelOpenMode.DataOnly, "data only: Open IFC's Mode persists");
+    /// IFC IDS Check reads its file again when it changed, and only then.
+    private static void CheckIdsFile(RhinoCore core, string folder)
+    {
+        var source = CopyDemo(folder, "ids-source.ifc");
+        var ids = Path.Combine(folder, "requirements.ids");
+        WithDocument(document =>
+        {
+            var open = Add(document, new OpenIfcComponent());
+            var check = Add(document, new IdsCheckComponent());
+            SetText(open, 0, source);
+            Wire(open, 0, check, 0);
+            SetText(check, 1, ids);
+            document.NewSolution(false);
+            WaitFor(core, () => !NoErrors(document) && Idle(document), document, "ids: missing file");
+            Check(Errors(document).Contains(ids), "ids: the error names the missing file: " + Errors(document));
+
+            void Resolve(string operation, Func<bool> done)
+            {
+                check.ExpireSolution(false);
+                document.NewSolution(false);
+                WaitFor(core, () => Idle(document) && done(), document, operation);
+            }
+            File.WriteAllText(ids, BimExampleIds.Trim());
+            Resolve("ids: the file appears", () => check.Params.Output[1].VolatileDataCount == 2);
+            Check(NoErrors(document), "ids: the file is read once it exists: " + Errors(document));
+            var end = BimExampleIds.LastIndexOf("<specification ", StringComparison.Ordinal);
+            var tail = BimExampleIds.IndexOf("</specification>", end, StringComparison.Ordinal) + "</specification>".Length;
+            File.WriteAllText(ids, BimExampleIds.Remove(end, tail - end).Trim());
+            Resolve("ids: the file changes", () => check.Params.Output[1].VolatileDataCount == 1);
+            Check(NoErrors(document), "ids: an edited file is checked again: " + Errors(document));
+        });
+    }
+
+    /// Write IFC and IFC IDS Check resolve a relative path beside a definition on a network share.
+    private static void CheckRelativePaths() => WithDocument(document =>
+    {
+        const string share = @"\\server\share\";
+        var ids = (IdsCheckComponent)Add(document, new IdsCheckComponent());
+        foreach (var folder in new[] { share, share + @"project\" })
+        {
+            document.FilePath = folder + "definition.ghx";
+            Check(Path.GetFullPath(WriteIfcComponent.Resolve("out.ifc", document).Path!) == folder + "out.ifc", $"paths: Write IFC beside {document.FilePath}");
+            Check(Path.GetFullPath(ids.Resolve(@"..\check.ids")) == share + "check.ids", $"paths: IDS Check beside {document.FilePath}");
+        }
+        document.FilePath = null;
+    });
+
+    /// Cancel holds when Reload was pressed before it, and a file that another program is writing is not
+    /// opened again and again.
+    private static void CheckReloads(RhinoCore core, string folder)
+    {
+        void Pump(GH_Document document, int milliseconds)
+        {
+            var timer = System.Diagnostics.Stopwatch.StartNew();
+            WaitFor(core, () => timer.ElapsedMilliseconds > milliseconds, document, "reloads: pump");
+        }
+        var source = CopyDemo(folder, "reloads.ifc");
+        using (ModelSession.Open(source, default)) { }
+        // The entry that an open of this file holds: taking it keeps the next open from finishing.
+        var opening = ((System.Collections.IDictionary)typeof(ModelSession).GetField("OpenFiles", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!)[source]!;
+        foreach (var atLoad in new[] { true, false })
+            WithDocument(document =>
+            {
+                var open = (OpenIfcComponent)Add(document, new OpenIfcComponent());
+                SetText(open, 0, source);
+                SetBoolean(open, 1, atLoad);
+                lock (opening)
+                {
+                    document.NewSolution(false);
+                    if (!atLoad)
+                    {
+                        SetBoolean(open, 1, true);
+                        document.NewSolution(false);
+                    }
+                    Check(open.IsWorking, "reloads: the file is being opened");
+                    open.CancelCurrentWork();
+                }
+                Pump(document, 300);
+                Check(open.Message == "Cancelled" && open.Params.Output[0].VolatileDataCount == 0 && !open.IsWorking,
+                    $"reloads: Cancel holds with Reload {(atLoad ? "true at load" : "pressed while opening")}: {open.Message}");
+            });
+
+        var growing = Path.Combine(folder, "growing.ifc");
+        WithDocument(document =>
+        {
+            var open = Add(document, new OpenIfcComponent());
+            SetText(open, 0, growing);
+            using (var writer = new FileStream(growing, FileMode.Create, FileAccess.Write, FileShare.Read))
+            {
+                var solutions = 0;
+                document.SolutionEnd += (_, _) => { solutions++; writer.WriteByte(32); writer.Flush(true); };
+                document.NewSolution(false);
+                WaitFor(core, () => !NoErrors(document), document, "reloads: a file that is being written");
+                Pump(document, 300);
+                Check(solutions <= 3 && !NoErrors(document), $"reloads: a file that is being written is opened once ({solutions} solutions)");
+            }
+            File.Copy(source, growing, true);
+            open.ExpireSolution(false);
+            document.NewSolution(false);
+            WaitFor(core, () => NoErrors(document) && open.Params.Output[0].VolatileDataCount == 1 && Idle(document), document, "reloads: the finished file");
+        });
+    }
+
+    /// A look at a file that answers after a new request started changes nothing.
+    private static void CheckLateLook(RhinoCore core) => WithDocument(document =>
+    {
+        using var answer = new ManualResetEventSlim();
+        var component = new SlowLook(answer);
+        Add(document, component);
+        void Solve(string file)
+        {
+            component.File = file;
+            component.ExpireSolution(false);
+            document.NewSolution(false);
+        }
+        Solve("first");
+        WaitFor(core, () => component.Shown == "first" && Idle(document), document, "late look: first file");
+        Solve("first");
+        Check(component.IsPending, "late look: the file is being looked at");
+        Solve("second");
+        WaitFor(core, () => component.Shown == "second" && Idle(document), document, "late look: second file");
+        answer.Set();
+        var timer = System.Diagnostics.Stopwatch.StartNew();
+        WaitFor(core, () => timer.ElapsedMilliseconds > 200, document, "late look: answer");
+        Check(component.FilesRead.SequenceEqual(["first", "second"]), "late look: files read: " + string.Join(", ", component.FilesRead));
+    });
+
+    private sealed class SlowLook(ManualResetEventSlim answer) : AsyncComponent<string>("Slow look", "Slow", "Test component.", "Test")
+    {
+        private bool looked;
+        internal string File = "", Shown = "";
+        internal readonly System.Collections.Concurrent.ConcurrentQueue<string> FilesRead = [];
+        public override Guid ComponentGuid => new("5a7f0d52-6b1e-4c39-9d0c-3f2f0f6b8a11");
+        protected override void RegisterInputParams(GH_InputParamManager p) => p.AddTextParameter("Text", "Text", "Text", GH_ParamAccess.tree, "");
+        protected override void RegisterOutputParams(GH_OutputParamManager p) => p.AddTextParameter("Text", "Text", "Text", GH_ParamAccess.item);
+        protected override void Solve(IGH_DataAccess data)
+        {
+            var file = File;
+            Compute((file, FileRevision), _ => { FilesRead.Enqueue(file); return file; }, shown => Shown = shown);
+            // Only the first look finds a change, and only when told to.
+            Look(() => { if (looked) return false; looked = true; answer.Wait(); return true; });
+        }
+    }
+
+    /// Highlight and Values recolour the preview without checking and measuring its meshes again.
+    private static void CheckPreviewReuse(RhinoCore core, string folder)
+    {
+        var source = CopyDemo(folder, "preview-source.ifc");
+        WithDocument(document =>
+        {
+            var open = Add(document, new OpenIfcComponent());
+            var geometry = Add(document, new GeometryComponent());
+            var select = Add(document, new SelectElementsComponent());
+            var preview = (IfcPreviewComponent)Add(document, new IfcPreviewComponent());
+            SetText(open, 0, source);
+            Wire(open, 0, geometry, 0);
+            Wire(open, 0, select, 0);
+            SetText(select, 1, "IfcWall");
+            Wire(geometry, 0, preview, 0);
+            Wire(geometry, 1, preview, 1);
+            document.NewSolution(false);
+            WaitFor(core, () => preview.Params.Output[0].VolatileDataCount > 0 && Idle(document), document, "preview: solve");
+            var (box, validations) = (preview.ClippingBox, preview.Validations);
+            Check(box.IsValid && validations > 0, "preview: the meshes are measured");
+
+            preview.Params.Input[3].AddSource(select.Params.Output[0]);
+            document.NewSolution(false);
+            WaitFor(core, () => Idle(document), document, "preview: highlight");
+            SetText(select, 1, "IfcSlab");
+            document.NewSolution(false);
+            WaitFor(core, () => Idle(document), document, "preview: another highlight");
+            Check(NoErrors(document) && preview.Validations == validations && Near(preview.ClippingBox, box), "preview: a highlight keeps the measured meshes: " + Errors(document));
+
+            SetBoolean(preview, 4, true);
+            document.NewSolution(false);
+            WaitFor(core, () => Idle(document), document, "preview: ghost others");
+            Check(preview.Validations == validations, "preview: ghosting keeps the measured meshes");
+
+            SetBoolean(geometry, 3, true);
+            document.NewSolution(false);
+            WaitFor(core, () => Idle(document) && preview.Params.Output[0].VolatileDataCount > 0, document, "preview: new meshes");
+            Check(NoErrors(document) && preview.Validations > validations && preview.ClippingBox.IsValid, "preview: new meshes are measured: " + Errors(document));
+        });
+    }
+
+    /// IFC Preview draws one mesh per color, keeps it while its parts stay, and releases it with the preview.
+    private static void CheckPreviewJoins(RhinoCore core, string folder)
+    {
+        var source = CopyDemo(folder, "joins-source.ifc");
+        WithDocument(document =>
+        {
+            var open = Add(document, new OpenIfcComponent());
+            var geometry = Add(document, new GeometryComponent());
+            var select = Add(document, new SelectElementsComponent());
+            var preview = (IfcPreviewComponent)Add(document, new IfcPreviewComponent());
+            SetText(open, 0, source);
+            Wire(open, 0, geometry, 0);
+            Wire(open, 0, select, 0);
+            SetText(select, 1, "IfcSlab");
+            Wire(geometry, 0, preview, 0);
+            Wire(geometry, 1, preview, 1);
+            Rhino.Geometry.Mesh[] Joined(string step, Action change)
+            {
+                change();
+                document.NewSolution(false);
+                WaitFor(core, () => Idle(document) && preview.Params.Output[0].VolatileDataCount > 0, document, "joins: " + step);
+                Check(NoErrors(document), "joins: " + step + " solves: " + Errors(document));
+                return [.. preview.JoinedMeshes];
+            }
+            int Vertices(IEnumerable<Rhino.Geometry.Mesh> meshes) => meshes.Sum(mesh => mesh.Vertices.Count);
+
+            var byType = Joined("solve", () => { });
+            var items = geometry.Params.Output[1].VolatileData.AllData(true).Cast<GH_Mesh>().Select(goo => goo.Value).ToArray();
+            var colors = preview.Params.Output[1].VolatileDataCount;
+            Check(preview.DrawnMeshes.Count == colors && colors < items.Length && byType.Length > 0 && Vertices(preview.DrawnMeshes) == Vertices(items),
+                $"joins: {items.Length} meshes are drawn as one mesh for each of {colors} colors ({preview.DrawnMeshes.Count})");
+            Check(Joined("same inputs", () => preview.ExpireSolution(false)).SequenceEqual(byType), "joins: the same inputs keep the joined meshes");
+            Check(Joined("another missing color", () => Set(preview, 5, new GH_Colour(System.Drawing.Color.Blue))).SequenceEqual(byType), "joins: colors alone join nothing again");
+
+            Joined("highlight", () => preview.Params.Input[3].AddSource(select.Params.Output[0]));
+            var slabs = geometry.Params.Output[0].VolatileData.AllData(true).Cast<ElementGoo>().Zip(items)
+                .Where(pair => pair.First.Value.ConcreteType.Equals("IfcSlab", StringComparison.OrdinalIgnoreCase)).Select(pair => pair.Second).ToArray();
+            Check(slabs.Length > 0 && preview.DrawnMeshes.Count <= colors + 1 && preview.Outline.Count > 0 && preview.Outline.Distinct().Count() == preview.Outline.Count && Vertices(preview.DrawnMeshes) == Vertices(items), "joins: highlighted meshes are drawn as one");
+            var ghosted = Joined("ghost others", () => SetBoolean(preview, 4, true));
+            Check(ghosted.Length > 0 && preview.DrawnMeshes.Count == 2 && Vertices([preview.DrawnMeshes[0]]) == Vertices(slabs) && Vertices(preview.DrawnMeshes) == Vertices(items),
+                "joins: ghosted meshes are drawn as one, after the highlighted ones");
+            SetBoolean(preview, 4, false);
+            preview.Params.Input[3].RemoveAllSources();
+            byType = Joined("no highlight", () => { });
+            Check(preview.Outline.Count == 0, "joins: no outline without a highlight");
+
+            var byStorey = Joined("color by storey", () => preview.ColorBy = PreviewColorBy.Storey);
+            Check(!byStorey.Intersect(byType).Any() && Vertices(preview.DrawnMeshes) == Vertices(items) && byType.All(mesh => mesh.Disposed),
+                "joins: other groups of colors are joined again and the old meshes are released");
+
+            Rhino.Geometry.Mesh? started = null;
+            preview.Joining = mesh => { started = mesh; throw new OutOfMemoryException(); };
+            var none = Joined("no memory", () => preview.ColorBy = PreviewColorBy.Type);
+            Check(none.Length == 0 && preview.DrawnMeshes.Count == items.Length && started is { Disposed: true } && byStorey.All(mesh => mesh.Disposed),
+                "joins: without memory every mesh is drawn on its own and the started join is released");
+            preview.Joining = null;
+            var last = Joined("memory again", () => preview.ExpireSolution(false));
+            document.RemoveObject(preview, false);
+            Check(last.Length > 0 && last.All(mesh => mesh.Disposed) && items.All(mesh => !mesh.Disposed && mesh.IsValid), "joins: removing the preview releases its meshes and leaves Geometry's");
         });
     }
 
@@ -202,6 +493,10 @@ internal static partial class HostChecks
                 "chain: the second Apply replays the first and applies Delete Elements and Remove Property Set: " + second.Message);
             Check(edited.Read((reader, _) => reader.FindByGuid(Slab) is null && reader.FindByGuid(UpperWall) is not null, CancellationToken.None),
                 "chain: the slab is deleted");
+            var step = Model(first);
+            Check(step.EditCount == 3 && step.Read((reader, _) => reader.FindByGuid(Slab) is not null, CancellationToken.None) &&
+                step.ResolveValues([step.Read((reader, _) => reader.FindByGuid(UpperWall)!.Value.ExpressId, CancellationToken.None)], FireRating)[0].Value is GH_String { Value: "45min" },
+                "chain: the first Apply's model is unchanged by the second");
 
             var refused = Press((WriteIfcComponent)guarded, core, document, "chain: guarded write");
             Check(!refused.Written && refused.Message == WriteGuard.NotWrittenSource, "chain: Write IFC refuses to overwrite the source: " + refused.Message);

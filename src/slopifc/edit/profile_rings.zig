@@ -3,7 +3,6 @@
 //! builder stages anything, so a refusal leaves the model unchanged.
 const std = @import("std");
 const wasm_sort = @import("../wasm_sort.zig");
-const hole_separation_limits = @import("../geom/hole_separation_limits.zig");
 
 pub const Point = [2]f64;
 
@@ -25,24 +24,12 @@ pub const max_points: usize = 100_000;
 /// valid comb or louvre with a few thousand long teeth along that extent
 /// refuses.
 pub const max_comparisons: usize = 4_000_000;
-/// Points of a profile with voids. The reader checks hole separation with a
-/// sweep along a world axis chosen after placement, with a tolerance that
-/// grows with the distance from the world origin, and refuses a profile once
-/// it has compared `hole_separation_limits.max_comparisons` edge pairs. Which
-/// pairs it compares depends on the placement, so only a profile whose every
-/// edge pair fits under that bound prepares for any placement: n(n - 1) / 2
-/// pairs for n points. The same bound limits the containment passes below to
-/// O(n^2) point and box tests.
-pub const max_voided_points: usize = voidedPoints(hole_separation_limits.max_comparisons);
-
-fn voidedPoints(comptime pairs: usize) usize {
-    const n: usize = (1 + @as(usize, std.math.sqrt(1 + 8 * pairs))) / 2;
-    std.debug.assert(n * (n - 1) / 2 <= pairs and (n + 1) * n / 2 > pairs);
-    return n;
-}
+/// Points of a profile with voids. It limits the containment passes below to
+/// O(n^2) point and box tests. The reader can compare every pair of edges of
+/// such a profile, so it accepts the profile wherever it is placed.
+pub const max_voided_points: usize = 1414;
 
 comptime {
-    std.debug.assert(max_voided_points == 1414);
     std.debug.assert(max_voided_points * max_voided_points <= max_comparisons);
 }
 

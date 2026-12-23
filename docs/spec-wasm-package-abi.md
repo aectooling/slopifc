@@ -1,4 +1,4 @@
-# `@aectooling/slopifc-wasm` package contract and WASM ABI (version 10)
+# `@aectooling/slopifc-wasm` package contract and WASM ABI (version 11)
 
 ## Read-view geometry preparation and fixed origin (additive live ABI 3)
 
@@ -33,8 +33,9 @@ When shared free pages are fragmented, preflight follows the allocation order
 and counts only contiguous capacity for a request that cannot fit.
 Body and metadata budgets remain separate: a free body chunk cannot fund a
 metadata allocation. Bytes still owned by undo/redo are excluded, even when the
-chunk has no current live body. Unowned initial/pre-grown pages and free slots
-in the independent immutable allocator are not available to the edit allocator.
+chunk has no current live body. Whole pages freed by any part of the instance
+count; free slots inside pages of the general size classes do not, nor do initial
+pages the host added above the module's minimum.
 
 `slopifc_wasm_edit_memory_limit(maximum_pages: u32) -> i32` configures the declared
 linear-memory ceiling (1..65536); the package records it at instantiation and
@@ -95,7 +96,8 @@ out: *u32) -> i32`, with the same u64-slot sizing/alignment and paired
 `slopifc_wasm_ids_free` lifecycle as ordinary ID transfers. Only an OOM from
 this edit-input allocator aborts staging. Ordinary `slopifc_wasm_ids_alloc`
 is also used for summary/output copies; its OOM leaves pending edits intact.
-Transfers of at least one WASM page use the shared edit page pool.
+Transfers come from the instance's heap; those above half a WASM page start on a
+page boundary.
 Each edit export resets the request diagnostic at entry. Successful allocations,
 resizes and remaps do not set it; a failed allocation/growth records its request.
 When the request size is unknown (internally zero), including non-allocation
@@ -875,8 +877,7 @@ entrypoint remains unfiltered. `slopifc_wasm_type_selection_ids` fills a caller
 buffer in source order, sized by `slopifc_wasm_type_selection_count`; a short
 buffer returns `ERR_RANGE` without partial output. Temporary ID transfers use
 `slopifc_wasm_ids_alloc(count, out_ptr)` / `slopifc_wasm_ids_free(ptr, count)`
-and the reusable heap, independently of the
-source-page allocation API. Release each buffer with its original count. The
+and the instance's heap. Release each buffer with its original count. The
 package frees these buffers before publishing sealed views.
 ID allocation requires an open or editing model; freeing a transfer after sealing cannot
 grow memory or detach borrowed views. ID transfers use the current module ABI
@@ -938,6 +939,10 @@ package build copies the artifact, emits JS and declarations, and verifies the
 packed tarball contains JS, declarations and the WASM binary.
 
 ### Forward lazy value stream
+
+ABI 11 moves the schema tables into the module: editing needs
+`slopifc_wasm_edit_schema`, which earlier binaries do not export. Compare's
+`StatsV1` is 80 bytes.
 
 ABI 10 exposes raw editing through the private raw adapter and explicit session
 editing transitions with typed attribute commit batches and undo/redo. An
@@ -1178,7 +1183,7 @@ The build stores one u32 offset per base row plus one u32 holder row per
 resolved reference token. Every ID resolves through the model's own lookup.
 It counts and then fills in two passes. When the byte-derived edge bound does
 not fit the budget, an allocation-free measuring pass runs first. The index
-pages come from the shared edit page pool and return to it on release, cancel,
+pages come from the module's heap and return to it on release, cancel,
 or model close, where body writes and saves can reuse them.
 `retained` caps the final array bytes, `peak` the peak requested array bytes
 and `committed` the page-rounded storage; `0xffffffffffffffff` is unlimited.
@@ -1260,6 +1265,12 @@ differs from the last acknowledged save; `slopifc_wasm_prepare` and
 `slopifc_wasm_prepare_selected` apply the same header check, so preparation
 can never seal an unsaved stamp. Other projection reads accept header-only
 edits. IFC and JSON conversion include the committed header stamp.
+
+`slopifc_wasm_edit_schema(handle: u32, out: *Span) -> i32` returns the model's
+schema as JSON: `entities` (`NAME: [SUPERTYPE, {attribute: [index, category,
+type]}]`, own attributes only), `wrappers` (category of each defined type that a
+SELECT admits) and `enums` (literals). The span is empty for an unknown schema and
+is otherwise released with `slopifc_wasm_report_free`.
 
 `slopifc_wasm_edit_diff(handle: u32, baseline: u32, out: *Span) -> i32` returns
 the v1 wire for entity-only differences. A changed `FILE_NAME` uses v2, which
@@ -1746,9 +1757,9 @@ The model owns the plan handle, and closing it revokes all transform handles.
 ([Compare v1](plans/ifc-write-edit-m7/compare-v1.md)) over two endpoints in
 one instance. The Compare code is linked as a **separate object**
 (`src/slopifc/compare_wasm_root.zig`, `build.zig`): it imports no file that
-declares exports, keeps its own error buffer, registries and allocator state
-(`std.heap.wasm_allocator`), and reaches the model only through exported
-functions: `slopifc_wasm_edit_view_retain`/`_release`,
+declares exports, keeps its own error buffer and registries, allocates from the
+instance's one heap (`src/slopifc/wasm/page_heap.zig`) through hidden symbols,
+and reaches the model only through exported functions: `slopifc_wasm_edit_view_retain`/`_release`,
 `slopifc_wasm_source_digest`, `slopifc_wasm_edit_compare_bridge_view`
 (`src/slopifc/wasm/compare_bridge.zig`, the pinned snapshot behind a view
 handle) and `slopifc_wasm_edit_compare_layout` (the main module's layout
@@ -1760,8 +1771,8 @@ code is unchanged instruction for instruction.
 An endpoint (`EndpointV1`, 16 bytes) is `kind` 1, a view handle of the
 instance's model (A1a), or `kind` 2, a compare store: a second IFC file
 streamed into exact linear-memory pages and opened read-only at revision
-zero, with its own owner identity. Released store regions are reused by the
-next store that fits; linear memory never shrinks.
+zero, with its own owner identity. A released store region returns to the heap,
+where any later allocation can use it; linear memory never shrinks.
 
 | Export | Contract |
 | --- | --- |

@@ -123,7 +123,8 @@ fn ownSourceName(file: *IfcFile, name: []const u8) Error!void {
     file.source_name = try file.arena.allocator().dupe(u8, name);
 }
 
-fn readSource(io: std.Io, allocator: std.mem.Allocator, path: []const u8) Error![]u8 {
+/// The whole file, owned by the caller.
+pub fn readSource(io: std.Io, allocator: std.mem.Allocator, path: []const u8) Error![]u8 {
     return std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .unlimited) catch |e| {
         return switch (e) {
             error.FileNotFound => Error.FileNotFound,

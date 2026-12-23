@@ -372,6 +372,32 @@ pub const Counts = struct {
     detail_overflow: u64 = 0,
 };
 
+/// The product counts every prepared result carries, whether or not the
+/// caller asked for a report.
+pub const Coverage = struct {
+    /// Selected products that give a body to build.
+    with_body: u64 = 0,
+    emitted: u64 = 0,
+    /// Products with a body and nothing in the result.
+    left_out: u64 = 0,
+
+    pub fn of(counts: *const Counts) Coverage {
+        // An empty product has no representation, or was cut away entirely.
+        const with_body = counts.attempted_products - counts.products[@backingInt(Outcome.empty)];
+        return .{ .with_body = with_body, .emitted = counts.exported_products, .left_out = with_body - counts.exported_products };
+    }
+
+    pub fn add(self: *Coverage, other: Coverage) void {
+        self.with_body += other.with_body;
+        self.emitted += other.emitted;
+        self.left_out += other.left_out;
+    }
+
+    pub fn since(self: Coverage, before: Coverage) Coverage {
+        return .{ .with_body = self.with_body - before.with_body, .emitted = self.emitted - before.emitted, .left_out = self.left_out - before.left_out };
+    }
+};
+
 /// Shareable across export workers. Only issue records and completed products
 /// take the lock; successful leaves update their product-local counters.
 pub const Report = struct {
@@ -674,7 +700,7 @@ pub const Product = struct {
     } = null,
 
     fn pendingAllocator() std.mem.Allocator {
-        return if (builtin.target.cpu.arch == .wasm32) std.heap.wasm_allocator else std.heap.page_allocator;
+        return if (builtin.target.cpu.arch == .wasm32) @import("../wasm/page_heap.zig").allocator else std.heap.page_allocator;
     }
 
     fn commit(self: *Product) void {

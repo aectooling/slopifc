@@ -78,7 +78,7 @@ of failing the edit. Preparation never changes the content revision.
 
 ## Schema enumeration lookup
 
-Public root export (schema defaults to IFC4); returns an owned array or undefined
+Export of `@aectooling/slopifc-wasm/schema` (schema defaults to IFC4); returns an owned array or undefined
 for an unknown/non-enumeration type. SDK and viewer reject values outside known
 enumerations and reject nonpositive positive measures before mutation.
 

@@ -200,20 +200,22 @@ Standard Text parameters display that label. Get the ID from **Element Info →
 GlobalId** or explicitly cast the element to Text in code. Find Element reads
 the captured GlobalId directly, even after the originating model reloads. Use
 **Element Info → Express ID** for the file-specific Express ID. Open IFC owns the
-session.
-Duplicating a Model/Element shares it. Reloading, changing the file, removing
-Open IFC or unloading/closing the GH document invalidates old references.
+session, and all Open IFC components with the same file path and content share one.
+Duplicating a Model/Element shares it. Changing the file, removing the last
+Open IFC on it or unloading/closing the GH document invalidates old references.
 Saved definitions contain settings and paths, never native handles.
 
 Reload acts on a false-to-true transition. Open IFC also checks file size and
-last-write time when it solves; there is no background file watcher.
+last-write time when it solves; there is no background file watcher. Both checks
+run in the background while the model stays available. When the file still holds
+the same bytes the model is kept and nothing downstream recomputes.
 
-Right-click **Open IFC → Mode**: **Full** (the default, also for older saved
-definitions) prepares geometry and reads data. **Data only** parses the file
-once into the frozen edit base, with no geometry: every data, edit, write and
-diff component works on one parsed copy, while Geometry and IFC Analytic say
-the model is Data only and Model Info skips georeferencing. IFC Diff suggests
-Data only when it compares two Full models over 200 MB.
+An error shows its message, the type of the failure in brackets and each inner
+`Cause`. Advice such as a missing input has no type. No component reads a file on
+Rhino's UI thread, so a slow or absent network drive does not freeze Rhino.
+
+Open IFC has one mode. Definitions saved with **Data only** open as usual and
+now also prepare geometry.
 
 #### Migrating older definitions
 
@@ -283,6 +285,11 @@ Real Numbers use a gradient; Integers, Text and Booleans use categorical colors.
 Null/nonfinite values are Missing (red by default). Storey colors use storey
 identity; colliding names get ` #id`. Preview's full output legend can be larger
 than its bounded viewport legend. **Show viewport legend** toggles that drawing.
+
+Preview joins the elements that look the same into one mesh for drawing, which
+keeps the viewport of a large model fluid, also with a highlight or **Ghost
+others**. Geometry's meshes stay as they are. Highlighted elements show their
+edges through everything in front of them, so that hidden ones are found.
 
 ### Editing: edits are data
 
@@ -375,8 +382,8 @@ or enable and disable. There is no Boolean trigger input.
   progress`. Cancel write, closing the document or removing the component
   stops the write before it installs; once it installs, Write IFC reports
   what happened.
-- **What it writes.** A temporary file beside the destination, then M5's
-  per-destination slot and an atomic install. File, Bytes and Digest
+- **What it writes.** A temporary file beside the destination, then a
+  check of the destination and an atomic install. File, Bytes and Digest
   (SHA-256) describe the installed file; Summary says what was written and
   which guard applied. Nothing is acknowledged or marked saved: the edited
   model keeps no saved state. A model with no edits writes bytes identical
@@ -610,14 +617,13 @@ Message bars show progress while busy and result counts when complete. Right-cli
 inputs retries. Native parsing cannot stop mid-call. Geometry cancellation is
 cooperative between products. Superseded work cannot publish stale results.
 
-Semantic rows are read as native binary batches and kept within a **192 MiB
-estimated retained-memory budget** (rows, Goo, strings, keys and bookkeeping),
-with LRU eviction and no element-count cap; Attributes and Type/Storey/TypeName
-bypass semantic extraction. A session keeps up to two prepared geometry
+The first property key of a model reads all its properties, quantities and
+materials into one table, which stays with the session. Every later key, on any
+selection, reads that table. An edited model reads its own. Attributes and
+Type/Storey/TypeName do not need it. A session keeps up to two prepared geometry
 snapshots for active Geometry components within a 128 MiB target, LRU evicted;
 a larger snapshot stays alone until another is prepared or its last consumer
-leaves. Select fewer elements before querying large property sets. See
-[WP1 measurements](https://github.com/aectooling/slopifc/blob/main/docs/benchmarks/grasshopper-wp1/README.md).
+leaves.
 
 Geometry uses best-effort preparation: valid siblings remain available when
 some products/items cannot be converted. **Summary** reports omitted, partial and

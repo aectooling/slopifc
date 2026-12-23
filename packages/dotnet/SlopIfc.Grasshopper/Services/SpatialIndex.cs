@@ -14,7 +14,7 @@ public sealed class SpatialIndex
     private readonly Dictionary<ulong, HashSet<ulong>> containedChildren = [];
     private readonly Dictionary<ulong, HashSet<ulong>> aggregateChildren = [];
 
-    internal SpatialIndex(ModelReader model, ModelSession session, CancellationToken token)
+    internal SpatialIndex(ModelReader model, CancellationToken token)
     {
         storeys = model.QueryType("IfcBuildingStorey").Select(e => e.ExpressId).ToHashSet();
         Add("IfcRelContainedInSpatialStructure", "RelatedElements", "RelatingStructure", containment);
@@ -35,16 +35,10 @@ public sealed class SpatialIndex
         }
         void Add(string type, string children, string parent, Dictionary<ulong, HashSet<ulong>> destination)
         {
-            foreach (var relation in model.QueryType(type))
+            foreach (var (_, id, target) in model.Relations(type, children, parent, token))
             {
-                token.ThrowIfCancellationRequested();
-                var target = session.Attribute(relation, parent);
-                if (target?.Kind != IfcValueKind.Reference) continue;
-                foreach (var id in session.References(relation, children, token))
-                {
-                    if (!destination.TryGetValue(id, out var targets)) destination[id] = targets = [];
-                    targets.Add(target.ReferenceId); // Repeated identical assignments are harmless.
-                }
+                if (!destination.TryGetValue(id, out var targets)) destination[id] = targets = [];
+                targets.Add(target); // Repeated identical assignments are harmless.
             }
         }
     }
@@ -105,7 +99,7 @@ public sealed partial class ModelSession
     private SpatialIndex? spatialIndex;
     private readonly Dictionary<(uint Type, uint Count, string Name), ulong?> attributeIndices = [];
     public SpatialIndex GetSpatialIndex(CancellationToken token = default) =>
-        Read((native, cancellation) => spatialIndex ??= new(native, this, cancellation), token);
+        Read((native, cancellation) => spatialIndex ??= new(native, cancellation), token);
 
     internal ulong? AttributeIndex(IfcEntityRef entity, string name) =>
         AttributeIndex(entity, name.ToUpperInvariant(), entity.TypeId, entity.AttributeCount);
@@ -117,7 +111,7 @@ public sealed partial class ModelSession
         if (attributeIndices.TryGetValue(key, out var cached)) return cached;
         ulong? found = null;
         for (ulong i = 0; i < count; i++)
-            if (entity.GetAttributeName(i).Equals(name, StringComparison.OrdinalIgnoreCase)) { found = i; break; }
+            if (AttributeName(entity, i).Equals(name, StringComparison.OrdinalIgnoreCase)) { found = i; break; }
         // Include the authored count so short records cannot poison schema positions.
         if (name.Length <= 256)
         {
@@ -125,6 +119,12 @@ public sealed partial class ModelSession
             attributeIndices[key] = found;
         }
         return found;
+    }
+    /// <summary>Empty for an attribute beyond those of the schema.</summary>
+    private static string AttributeName(IfcEntityRef entity, ulong index)
+    {
+        try { return entity.GetAttributeName(index); }
+        catch (IfcException) { return ""; }
     }
     internal IfcValue? Attribute(IfcEntityRef entity, string name) => AttributeIndex(entity, name) is { } i ? entity.GetAttribute(i) : null;
     internal IEnumerable<ulong> References(IfcEntityRef entity, string name, CancellationToken token)
@@ -199,35 +199,6 @@ public sealed partial class ModelSession
         }, token);
     }
 
-    internal (ElementGoo[] Elements, BakeMetadata[] Metadata) CaptureStaleGeometry(ulong[] ids, CancellationToken token) =>
-        Read((native, cancellation) =>
-        {
-            var elements = new ElementGoo[ids.Length];
-            var metadata = new BakeMetadata[ids.Length];
-            var visible = new List<int>();
-            for (var i = 0; i < ids.Length; i++)
-            {
-                cancellation.ThrowIfCancellationRequested();
-                if (native.Find(ids[i]) is { } entity)
-                {
-                    elements[i] = Capture(entity);
-                    visible.Add(i);
-                }
-                else
-                {
-                    // The retained snapshot was prepared from opening content.
-                    // A deleted element still needs an aligned label for its meshes.
-                    elements[i] = Capture(EntityInputs.Resolve(source.Reader, ids[i]));
-                    var reference = elements[i].Value;
-                    metadata[i] = new(reference, reference.GlobalId ?? "", "", null, reference.Name, "", [],
-                        new Dictionary<string, string>());
-                }
-            }
-            var current = BakeAttributes.Capture(visible.Select(i => elements[i].Value).ToArray(), cancellation);
-            for (var i = 0; i < visible.Count; i++) metadata[visible[i]] = current[i];
-            return (elements, metadata);
-        }, token);
-
     internal IReadOnlyDictionary<string, int> AttributeCoverage(ulong[] ids, CancellationToken token) => Read((native, cancellation) =>
     {
         var counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
@@ -240,7 +211,7 @@ public sealed partial class ModelSession
             if (type == uint.MaxValue) continue;
             var count = entity.AttributeCount;
             if (!names.TryGetValue((type, count), out var attributes))
-                names[(type, count)] = attributes = Enumerable.Range(0, checked((int)count)).Select(i => entity.GetAttributeName((ulong)i)).ToArray();
+                names[(type, count)] = attributes = Enumerable.Range(0, checked((int)count)).Select(i => AttributeName(entity, (ulong)i)).ToArray();
             for (var i = 0; i < attributes.Length; i++)
                 if (attributes[i].Length != 0 && entity.GetAttribute((ulong)i).Kind is not (IfcValueKind.Omitted or IfcValueKind.Derived))
                     counts[attributes[i]] = counts.GetValueOrDefault(attributes[i]) + 1;

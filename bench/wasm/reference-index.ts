@@ -1,7 +1,8 @@
 /** Real canonical WASM benchmark; run with bun. No viewer or geometry work. */
 import { readFile, writeFile } from 'node:fs/promises'
 import { performance } from 'node:perf_hooks'
-import { instantiateSlopIfc, planMemoryLayout, readModuleMemoryInfo } from '../../packages/wasm/src/core/runtime.js'
+import { instantiateSlopIfc } from '../../packages/wasm/src/core/engine.js'
+import { planMemoryLayout, readModuleMemoryInfo } from '../../packages/wasm/src/core/wasm-module.js'
 import { createIfcModel } from '../../packages/wasm/src/core/model.js'
 const [wasmPath = 'zig-out/wasm/slopifc.wasm', modelPath = 'samples/2026_BIMprojects/model_1_arc.ifc', output = '.build/reference-index-timings.json', runCount = '5'] = process.argv.slice(2)
 const sampleCount = Number(runCount)

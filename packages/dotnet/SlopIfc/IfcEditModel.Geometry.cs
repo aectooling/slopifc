@@ -16,14 +16,7 @@ public sealed partial class IfcEditModel
         internal void Retain() => Interlocked.Increment(ref references);
         internal void Release()
         {
-            var interrupt = new CloseInterrupt();
-            Release(ref interrupt);
-            interrupt.Rethrow();
-        }
-
-        internal void Release(ref CloseInterrupt interrupt)
-        {
-            if (Interlocked.Decrement(ref references) == 0) interrupt.DisposeReader(Reader);
+            if (Interlocked.Decrement(ref references) == 0) Reader.Dispose();
         }
     }
 
@@ -73,7 +66,7 @@ public sealed partial class IfcEditModel
             projection = null;
         }
         finally { Monitor.Exit(projectionLock); }
-        previous?.Release(ref interrupt);
+        previous?.Release();
     }
 
     private ProjectionLease GetProjection(CancellationToken token)
@@ -166,19 +159,12 @@ public sealed partial class IfcEditModel
         return read(projection.Reader);
     }
 
-    public JsonElement QueryAnalytic(ReadOnlySpan<ulong> expressIds, AnalyticKinds kinds) =>
-        QueryAnalytic(expressIds, kinds, default);
-
-    /// <summary>Queries the committed revision, including edited and created content. Cancellation is
-    /// checked while obtaining the projection and before and after the eager query.</summary>
+    /// <summary>Queries the committed revision, including edited and created content.</summary>
     public JsonElement QueryAnalytic(ReadOnlySpan<ulong> expressIds, AnalyticKinds kinds = AnalyticKinds.All,
         CancellationToken cancellationToken = default)
     {
         using var projection = GetProjection(cancellationToken);
-        cancellationToken.ThrowIfCancellationRequested();
-        var result = projection.Reader.QueryAnalytic(expressIds, kinds);
-        cancellationToken.ThrowIfCancellationRequested();
-        return result;
+        return projection.Reader.QueryAnalytic(expressIds, kinds, cancellationToken);
     }
 
     public JsonElement GetGeoreferencing() => GetGeoreferencing(default);

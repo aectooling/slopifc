@@ -429,7 +429,7 @@ test "prepared geometry measures mapped voids that are conics or derived" {
         errdefer std.debug.print("mapped: {s}\n", .{case[0]});
         var file = try parser.parseBytes(a, product("IFC4", case[0] ++ mapped, "#31"), "mapped.ifc");
         defer file.deinit();
-        try std.testing.expectEqual(case[2], geom.mappedVoidedSelection(&file, file.byId(102).?, file.byId(27).?, false) != null);
+        try std.testing.expectEqual(case[2], try geom.mappedVoidedSelection(a, &file, file.byId(102).?, file.byId(27).?, false) != null);
         inline for (.{ diag.Mode.best_effort, diag.Mode.strict }) |mode| {
             var report: diag.Report = .{ .mode = mode };
             const triangles = try prepare(product("IFC4", case[0] ++ mapped, "#31"), &report);

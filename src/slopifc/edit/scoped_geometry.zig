@@ -38,6 +38,7 @@ const roles = cold_host.role_index;
 const deps = cold_host.render_dependencies;
 const parser_file = cold_host.parser_ifc_file;
 const IfcFile = parser_file.IfcFile;
+const Damage = parser_file.Damage;
 const EntityCursor = cold_host.parser_entity_cursor.EntityCursor;
 const RecordStore = cold_host.parser_record_store.RecordStore;
 const curve_quality = cold_host.geom_curve_quality;
@@ -70,6 +71,24 @@ pub fn declaredWholeType(schema: cold_host.schema_metadata.Schema, type_name: []
         if (schema.isA(t, entry.family)) return true;
     }
     return false;
+}
+
+/// The records of a revision that cannot be read. Edits write only values that
+/// can, so these are base records that no edit replaced or deleted.
+pub fn damageOf(a: std.mem.Allocator, borrow: *const pin.Borrow) !?*Damage {
+    var damage: ?*Damage = null;
+    errdefer if (damage) |made| made.destroy();
+    for (try parser_file.unreadableRecords(borrow.snapshot.reader.file)) |found| {
+        const row = borrow.rowAt(found.row) orelse continue;
+        parser_file.checkRecord(a, borrow.record(row)) catch |err| try Damage.note(&damage, a, borrow, recordOf, row.id, err);
+    }
+    return damage;
+}
+
+fn recordOf(context: *const anyopaque, id: u64) ?Damage.Record {
+    const borrow: *const pin.Borrow = @ptrCast(@alignCast(context));
+    const row = borrow.byId(id) orelse return null;
+    return .{ .type_name = borrow.schema().entityName(row.type_id), .text = borrow.record(row) };
 }
 
 /// Native hook: resolves source-backed rows the projection cannot reach
@@ -964,6 +983,8 @@ pub const Projection = struct {
         topology: TopologyMode = default_topology,
         cancellation: ?*const std.atomic.Value(u32) = null,
         omit_roles: roles.RoleMask = 0,
+        /// Leave out products that need an unreadable record, instead of failing.
+        best_effort: bool = true,
         phase: ?PhaseHook = null,
     };
 
@@ -979,6 +1000,8 @@ pub const Projection = struct {
             self.deinit();
         }
         const stats = &self.stats;
+        self.file.damage = try damageOf(allocator, borrow);
+        try self.file.usable(options.best_effort);
         switch (options.scope) {
             .full, .selected_full => try projectFull(allocator, &self.file, borrow, options.topology, &self.window),
             .selected => |ids| {
@@ -1005,6 +1028,7 @@ pub const Projection = struct {
                 self.slots = &.{};
             },
         }
+        if (self.file.damage) |damage| try damage.settle(&self.file);
         if (self.window) |*w| {
             stats.window_rows = w.rows;
             stats.window_gap_rows = w.gap_rows;
@@ -1075,6 +1099,7 @@ pub fn prepare(comptime Impl: type, allocator: std.mem.Allocator, borrow: *const
         .topology = options.topology,
         .cancellation = options.cancellation,
         .omit_roles = options.omit_roles,
+        .best_effort = if (options.report) |report| report.mode == .best_effort else true,
         .phase = if (options.phase) |p| .{ .context = p.context, .call = p.call } else null,
     }, &stats);
     defer projection.deinit();

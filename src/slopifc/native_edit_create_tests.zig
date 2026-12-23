@@ -135,6 +135,23 @@ fn expectValue(owner: *Owner, id: u64, path: []const u32, expected: []const u8) 
     try t.expectEqualStrings(expected, json);
 }
 
+test "an empty value path reads the whole record as one list" {
+    const src = "ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;#1=IFCORGANIZATION($,'a',$,(#2),*);#2=IFCACTORROLE(.USERDEFINED.,'b',$);ENDSEC;END-ISO-10303-21;";
+    var handle: ?*Owner = null;
+    try eq(Status.ok, native.slopifc_native_edit_open_bytes(src.ptr, src.len, null, &handle, null));
+    const owner = handle.?;
+    defer close(owner);
+    for ([_]u64{ 1, 2 }, [_]u32{ 5, 3 }) |id, count| {
+        const record = try valueJson(owner, id, &.{});
+        defer t.allocator.free(record);
+        for (0..count) |index| {
+            const one = try valueJson(owner, id, &.{@intCast(index)});
+            defer t.allocator.free(one);
+            try expect(std.mem.indexOf(u8, record, one) != null);
+        }
+    }
+}
+
 test "bootstrap stamps the header, creates project, units and contexts and round-trips GlobalIds" {
     const random = fixedEntropy(7 * 16, 3);
     for ([_]u32{ 0, 1, 2 }) |schema| {

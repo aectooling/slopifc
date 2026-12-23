@@ -277,6 +277,20 @@ pub fn failure(err: anyerror) i32 {
     return mem.fail(status, "edit: {s}; geometry", .{@errorName(err)});
 }
 
+/// `failure`, with the record when one of this revision cannot be read.
+fn failureIn(snapshot: *pin.Snapshot, err: anyerror) i32 {
+    switch (err) {
+        error.OutOfMemory, error.ResourceLimit, error.GeometryTooLarge => return failure(err),
+        else => {},
+    }
+    var borrow = pin.Borrow.begin(snapshot) catch return failure(err);
+    defer borrow.end();
+    const damage = (scoped.damageOf(abi_allocator, &borrow) catch null) orelse return failure(err);
+    defer damage.destroy();
+    if (err != damage.reason) return failure(err);
+    return mem.fail(.parse, "edit: {s}; geometry; entity #{d}", .{ @errorName(err), damage.id });
+}
+
 pub fn findPin(state: *LiveState, id: u32) ?*pin.Snapshot {
     for (state.pins.items) |entry| if (entry.id == id) return entry.snapshot;
     return null;
@@ -520,7 +534,7 @@ pub export fn slopifc_wasm_edit_live_begin_batches(handle: u32, pin_id: u32, own
         .quality = model.curve_quality_options,
         .limit_bytes = limitOf(o.limit_bytes),
     }, &stats) catch |err| {
-        const status = failure(err);
+        const status = failureIn(snapshot, err);
         record(state, stats, status);
         return status;
     };
@@ -882,7 +896,7 @@ pub export fn slopifc_wasm_edit_live_begin_stream(handle: u32, pin_id: u32, owne
         .frame = if (o.has_frame == 1) .{ .fixed = true, .reference = o.reference, .origin = o.origin } else null,
         .limit_bytes = limitOf(o.limit_bytes),
     }, &stats) catch |err| {
-        const status = failure(err);
+        const status = failureIn(snapshot, err);
         recordStream(&state.stats, state, stats, status);
         return status;
     };

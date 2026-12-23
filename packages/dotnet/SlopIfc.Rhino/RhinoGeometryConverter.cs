@@ -108,35 +108,30 @@ public static class RhinoGeometryConverter
             var vertexCount = data.Vertices.Length / 3;
             mesh.Vertices.Capacity = vertexCount;
             mesh.Faces.Capacity = data.Indices.Length / 3;
-            if (data.Normals.Length > 0) mesh.Normals.Capacity = vertexCount;
-            // Bulk native calls avoid one crossing per vertex/normal. Reuse a bounded
+            // Bulk native calls avoid one crossing per vertex. Reuse a bounded
             // buffer so large geometry does not require another full-sized copy.
             var points = new Point3d[Math.Min(4096, vertexCount)];
-            var normals = data.Normals.Length == 0 ? [] : new Vector3f[points.Length];
             for (var start = 0; start < vertexCount; start += points.Length)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var length = Math.Min(points.Length, vertexCount - start);
-                if (length != points.Length)
-                {
-                    Array.Resize(ref points, length);
-                    if (normals.Length > 0) Array.Resize(ref normals, length);
-                }
+                if (length != points.Length) Array.Resize(ref points, length);
                 for (var i = 0; i < length; i++)
                 {
                     var offset = (start + i) * 3;
                     points[i] = new(data.Vertices[offset], data.Vertices[offset + 1], data.Vertices[offset + 2]);
-                    if (normals.Length > 0) normals[i] = new(data.Normals[offset], data.Normals[offset + 1], data.Normals[offset + 2]);
                 }
                 mesh.Vertices.AddVertices(points);
-                if (normals.Length > 0 && !mesh.Normals.AddRange(normals)) throw Invalid("Copying mesh normals failed.");
             }
             for (var i = 0; i < data.Indices.Length; i += 3)
             {
                 if ((i & 4095) == 0) cancellationToken.ThrowIfCancellationRequested();
                 mesh.Faces.AddFace(data.Indices[i], data.Indices[i + 1], data.Indices[i + 2]);
             }
-            if (data.Normals.Length == 0) mesh.Normals.ComputeNormals();
+            // Faces that meet at a sharp edge get corners of their own there. With shared ones, whose normals are
+            // averages, Rhino shades flat walls as if they were round.
+            mesh.Unweld(Math.PI / 6, false);
+            mesh.Normals.ComputeNormals();
             cancellationToken.ThrowIfCancellationRequested();
             return mesh;
         }

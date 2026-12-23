@@ -3,9 +3,9 @@ import type { RawRefreshInfo, RawRefreshSceneInfo } from '../abi/raw-api.types.j
 import { withCleanup } from '../cleanup.js'
 import { IfcError, IfcInvalidArgumentError, IfcInvalidStateError } from '../errors.js'
 import { createOwnedBatchRenderData } from '../tables/render-data.js'
-import { liveBatchReader, prepareEditedGeometry, resolveRequestCap } from './edited-geometry.js'
-import { resolveBatchLimits } from './geometry-batches.js'
-import { createEditedGeometryStream, resolveWindowBytes } from './geometry-stream.js'
+import { liveBatchReader, prepareEditedGeometry } from './edited-geometry.js'
+import { positive, resolveBatchLimits, resolveRequestCap, validateRefreshOptions, resolveWindowBytes } from './geometry-options.js'
+import { createEditedGeometryStream } from './geometry-stream.js'
 import type { IfcEditedGeometryStats } from './edited-geometry.types.js'
 import type {
   IfcGeometryRefresh,
@@ -25,64 +25,6 @@ const reasons: readonly (IfcGeometryRefreshReason | undefined)[] = [
 export const DEFAULT_FULL_REFRESH_BYTES = 128n * 1024n * 1024n
 
 const cacheStates = ['unknown', 'enabled', 'disabled'] as const
-
-function positive(value: number | undefined, name: string, fallback: number, max: number): number {
-  if (value === undefined) return fallback
-  if (!Number.isSafeInteger(value) || value < 1 || value > max) throw new IfcInvalidArgumentError(`${name} must be an integer in [1, ${max}]`)
-  return value
-}
-
-/**
- * Refreshes whose patch native `refresh_publish` consumed: published, or
- * refused after it reached the patch (which destroys it). A refusal before
- * that (an unknown scene, a wrong owner) keeps the patch, and the refresh
- * stays discardable. A session releases its own record of a full refresh
- * only once its refresh is in here.
- */
-export const nativePublishConsumed = new WeakSet<object>()
-
-/**
- * Every refresh-option check, with the values native takes. The model runs
- * it, and a session runs it (through `copyRefreshOptions`) before posting
- * options to a worker, so both refuse the same values with `invalid_argument`.
- */
-export function validateRefreshOptions(options: IfcGeometryRefreshOptions) {
-  if (options.fullRefresh !== undefined && options.fullRefresh !== 'off' && options.fullRefresh !== 'capped' && options.fullRefresh !== 'stream') throw new IfcInvalidArgumentError("fullRefresh must be 'off', 'capped' or 'stream'")
-  if (options.buildIndex !== undefined && typeof options.buildIndex !== 'boolean') throw new IfcInvalidArgumentError('buildIndex must be boolean')
-  const native = {
-    buildIndex: options.buildIndex ?? true,
-    maxVisits: BigInt(positive(options.maxVisits, 'maxVisits', 65_536, Number.MAX_SAFE_INTEGER)),
-    maxProducts: positive(options.maxProducts, 'maxProducts', 256, 0xffffffff),
-    scenePercent: positive(options.scenePercent, 'scenePercent', 5, 100),
-    limitBytes: resolveRequestCap(options.maxRequestBytes),
-  }
-  resolveWindowBytes(options.windowBytes)
-  if (options.fullMaxRequestBytes !== undefined) resolveRequestCap(options.fullMaxRequestBytes)
-  return native
-}
-
-/** Read caller options once and validate them, before they cross a worker boundary. */
-export function copyRefreshOptions(options: IfcGeometryRefreshOptions | undefined): IfcGeometryRefreshOptions {
-  if (options === undefined) return {}
-  if (options === null || typeof options !== 'object' || Array.isArray(options)) throw new IfcInvalidArgumentError('refresh options must be an object')
-  const copy = { ...options }
-  validateRefreshOptions(copy)
-  return copy
-}
-
-/** Read scene options once, copying `modelOrigin` by index. */
-export function copySceneOptions(options: IfcGeometryRefreshSceneOptions | undefined): IfcGeometryRefreshSceneOptions {
-  if (options === undefined) return {}
-  if (options === null || typeof options !== 'object' || Array.isArray(options)) throw new IfcInvalidArgumentError('refresh scene options must be an object')
-  const copy = { ...options }
-  if (copy.modelOrigin !== undefined) {
-    const origin = copy.modelOrigin
-    if (origin === null || typeof origin !== 'object' || typeof origin.length !== 'number' || origin.length !== 3) throw new IfcInvalidArgumentError('modelOrigin must hold three numbers')
-    copy.modelOrigin = [Number(origin[0]), Number(origin[1]), Number(origin[2])]
-  }
-  if (copy.scopes !== undefined) copy.scopes = Array.isArray(copy.scopes) ? [...copy.scopes] : copy.scopes
-  return copy
-}
 
 export function preparationKey(flags: number, info: RawRefreshSceneInfo): string {
   const frame = info.hasFrame ? `${info.reference.join(',')}|${info.origin.join(',')}` : 'unrebased'
@@ -131,18 +73,6 @@ export function openGeometryRefreshScene(raw: WasmRawApi, handle: number, flags:
     })
     return sceneOf(flags, info)
   }, () => raw.livePinRelease(handle, pin.id, pin.owner))
-}
-
-/**
- * Refuse a patch for another scene before it reaches WASM, which refuses it
- * too (`SceneMismatch`): its geometry is in that scene's frame.
- */
-export function assertPatchScene(scene: IfcGeometryRefreshScene, refresh: IfcGeometryRefresh | import('./geometry-refresh.types.js').IfcAsyncGeometryRefresh): asserts refresh is import('./geometry-refresh.types.js').IfcGeometryPatch | import('./geometry-refresh.types.js').IfcGeometryFullStream | import('./geometry-refresh.types.js').IfcAsyncGeometryFullStream {
-  if (refresh.kind !== 'patch' && refresh.kind !== 'full_stream') throw new IfcInvalidArgumentError('only a patch or a full stream can be published; open a new scene after a full refresh')
-  if (refresh.owner !== scene.owner) throw new IfcInvalidStateError('another model refreshed this patch; publish it on that model\'s scene')
-  if (refresh.scene !== scene.id || refresh.preparationKey !== scene.preparationKey) {
-    throw new IfcInvalidStateError(`another refresh scene refreshed this patch (scene ${refresh.scene}, not ${scene.id}); publish it on its own scene`)
-  }
 }
 
 function countsOf(info: RawRefreshInfo): IfcGeometryRefreshCounts {

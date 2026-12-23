@@ -3308,6 +3308,20 @@ fn appendCertifiedPair(
     return true;
 }
 
+/// A face whose holes cost the bridge search too much.
+fn appendManyHoles(alloc: std.mem.Allocator, verts: *std.ArrayListUnmanaged(tax.Point3), tris: *std.ArrayListUnmanaged([3]u32), outer: []const V3, holes: []const []const V3, pts3: []const V3, pts2: []const V2, hole_lens: []const usize, issues: ?*diagnostics.Issues, source: ?*const FailureSource) !void {
+    // Near the face, storage rounding is as small as in the finished mesh.
+    const cut = @import("face_triangulation.zig").triangulateRings(alloc, outer, holes, outer[0], vec.newellUnitNormal(outer) orelse .{ 0, 0, 1 }) catch |err| switch (err) {
+        error.InvalidPolygon => return noteFailedRings(issues, source, pts3, pts2, outer.len, hole_lens),
+        error.MeshTooLarge => return error.GeometryTooLarge,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    defer alloc.free(cut);
+    const base: u32 = @intCast(verts.items.len);
+    try verts.appendSlice(alloc, pts3);
+    for (cut) |t| try tris.append(alloc, .{ base + t[0], base + t[1], base + t[2] });
+}
+
 /// Bridge holes greedily (nearest first — list order tangles multi-hole faces), then ear-clip.
 pub fn appendPolygonWithHoles(
     alloc: std.mem.Allocator,
@@ -3354,7 +3368,7 @@ fn appendPolygonWithHolesPolicy(alloc: std.mem.Allocator, verts: *std.ArrayListU
         },
         error.MeshTooLarge => {
             if (holes.len == 1 and try appendCertifiedPair(alloc, verts, tris, proj.pts3, proj.pts2, proj.outer_len, proj.hole_lens, issues, source)) return;
-            return error.GeometryTooLarge;
+            return appendManyHoles(alloc, verts, tris, outer, holes, proj.pts3, proj.pts2, proj.hole_lens, issues, source);
         },
         error.OutOfMemory => return error.OutOfMemory,
     };
@@ -3375,10 +3389,9 @@ fn appendPolygonWithHolesPolicy(alloc: std.mem.Allocator, verts: *std.ArrayListU
     }
     var work_left: usize = bridge_holes.max_work;
     const complete = earclip2WithPolicy(alloc, pts2_ring, &local_idx, &local_tris, &work_left) catch |err| {
-        if (err == error.GeometryTooLarge and holes.len == 1) {
-            if (try appendCertifiedPair(alloc, verts, tris, proj.pts3, proj.pts2, proj.outer_len, proj.hole_lens, issues, source)) return;
-        }
-        return err;
+        if (err != error.GeometryTooLarge) return err;
+        if (holes.len == 1 and try appendCertifiedPair(alloc, verts, tris, proj.pts3, proj.pts2, proj.outer_len, proj.hole_lens, issues, source)) return;
+        return appendManyHoles(alloc, verts, tris, outer, holes, proj.pts3, proj.pts2, proj.hole_lens, issues, source);
     };
     // Never degrade a void face to its outer ring: that fills the very opening
     // represented by InnerCoordIndices. Keep the output unchanged on failure.

@@ -80,6 +80,82 @@ const ReadyEvent = struct {
     fn deinit(_: *ReadyEvent) void {}
 };
 
+/// Memory for the masters that one thread's product uses. It counts the same
+/// whether the cache has a master, takes it or not, and apart from the product's
+/// own memory: so threads that fill the cache cannot decide what fits.
+pub const Masters = struct {
+    arena: ReusableScratchAllocator,
+    meshes: std.mem.Allocator,
+    /// Of the current product.
+    bytes: usize = 0,
+    held: *Held = undefined,
+
+    const limit_bytes = 512 * 1024 * 1024;
+
+    /// The untransformed masters of one product, by representation item. Its
+    /// groups borrow them: what a product repeats takes memory once, and counts
+    /// once, also where the cache is full.
+    pub const Held = std.AutoHashMapUnmanaged(u64, Master);
+    pub const Master = struct {
+        mesh: Mesh,
+        measured: bool,
+        error_bound: ?absolute.Bound,
+        issues: diagnostics.Issues,
+
+        pub fn borrow(self: *const Master) Mesh {
+            var mesh = self.mesh;
+            mesh.borrowed = true;
+            return mesh;
+        }
+    };
+
+    pub fn begin(self: *Masters, held: *Held) void {
+        self.bytes = 0;
+        self.arena.last_failure_was_limit = false;
+        self.held = held;
+    }
+
+    pub fn release(held: *Held) void {
+        var masters = held.valueIterator();
+        while (masters.next()) |master| master.mesh.deinit();
+        held.clearRetainingCapacity();
+    }
+
+    pub fn scratch(self: *Masters) std.mem.Allocator {
+        self.arena.restart();
+        return self.arena.allocator();
+    }
+
+    /// A copy with its transform baked in, which nothing else can use.
+    pub fn use(self: *Masters, mesh: Mesh) error{GeometryTooLarge}!Mesh {
+        self.bytes +|= meshBytes(mesh) orelse limit_bytes + 1;
+        if (self.bytes <= limit_bytes) return mesh;
+        var refused = mesh;
+        refused.deinit();
+        return error.GeometryTooLarge;
+    }
+
+    pub fn hold(self: *Masters, id: u64, master: Master) error{ GeometryTooLarge, OutOfMemory }!Mesh {
+        var again = master.mesh;
+        const entry = self.held.getOrPut(self.meshes, id) catch |err| {
+            again.deinit();
+            return err;
+        };
+        if (entry.found_existing) {
+            again.deinit();
+            if (!entry.value_ptr.measured) {
+                entry.value_ptr.measured = master.measured;
+                entry.value_ptr.error_bound = master.error_bound;
+            }
+        } else {
+            entry.value_ptr.* = master;
+            errdefer self.held.removeByPtr(entry.key_ptr);
+            _ = try self.use(master.mesh);
+        }
+        return entry.value_ptr.borrow();
+    }
+};
+
 const Entry = struct {
     ready: ReadyEvent = .{},
     mesh: ?Mesh = null,
@@ -235,11 +311,11 @@ pub const MapMeshCache = struct {
         return cache;
     }
 
-    fn lock(self: *MapMeshCache) void {
+    pub fn lock(self: *MapMeshCache) void {
         lockAtomic(&self.mutex);
     }
 
-    fn unlock(self: *MapMeshCache) void {
+    pub fn unlock(self: *MapMeshCache) void {
         self.mutex.unlock();
     }
 
@@ -419,8 +495,7 @@ pub const MapMeshCache = struct {
 
         if (!is_new) {
             var sample_pending = false;
-            const waited = !entry.ready.is_set.load(.acquire);
-            if (waited) {
+            if (!entry.ready.is_set.load(.acquire)) {
                 self.waiters_pending += 1;
                 self.unlock();
                 entry.ready.wait();
@@ -450,8 +525,8 @@ pub const MapMeshCache = struct {
             if (entry.failure) |err| {
                 // A memoized allocation failure belongs to the earlier caller's
                 // allocator or per-product limit, which best effort can exclude.
-                // A later caller rebuilds directly against its own allocator.
-                if (err == error.OutOfMemory and !waited) return null;
+                // Another caller rebuilds directly against its own allocator.
+                if (err == error.OutOfMemory) return null;
                 if (resolved) |out| out.* = true;
                 if (reported) {
                     issues.?.merge(entry.issues);
@@ -673,7 +748,7 @@ fn isCanonicalIdentity(accum: mapping.Mat4) bool {
     return std.mem.eql(u8, std.mem.asBytes(&accum.m), std.mem.asBytes(&identity.m));
 }
 
-fn canonicalizeIdentityMaster(mesh: *Mesh) bool {
+pub fn canonicalizeIdentityMaster(mesh: *Mesh) bool {
     if (mesh.verts.len % 3 != 0 or mesh.norms.len != mesh.verts.len or mesh.tris.len % 3 != 0) return false;
     Mesh.checkCounts(mesh.verts.len / 3, mesh.tris.len / 3) catch return false;
     if (mesh.nv > mesh.verts.len / 3) return false;

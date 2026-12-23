@@ -39,6 +39,23 @@ const incomplete_geometry =
     \\END-ISO-10303-21;
 ;
 
+// The same wall twice, the second with a placement that is not supported.
+const missing_product =
+    \\ISO-10303-21;
+    \\HEADER;FILE_DESCRIPTION((''),'2;1');
+    \\FILE_NAME('t','2026',('a'),('a'),'a','a','');FILE_SCHEMA(('IFC4'));
+    \\ENDSEC;DATA;
+    \\#1=IFCDIRECTION((0.,0.,1.));
+    \\#2=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,2.,3.);
+    \\#3=IFCEXTRUDEDAREASOLID(#2,$,#1,4.);
+    \\#4=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#3));
+    \\#5=IFCPRODUCTDEFINITIONSHAPE($,$,(#4));
+    \\#6=IFCLINEARPLACEMENT($,$,$);
+    \\#10=IFCWALL('a',$,$,$,$,$,#5,$,$);
+    \\#11=IFCWALL('b',$,$,$,$,#6,#5,$,$);
+    \\ENDSEC;END-ISO-10303-21;
+;
+
 const duplicate_id =
     \\ISO-10303-21;
     \\HEADER;FILE_DESCRIPTION((''),'2;1');
@@ -73,7 +90,7 @@ const refused_json =
 ;
 const session_json =
     \\{"version":1,"operations":[{"op":"set_attribute","target":10,"name":"Name","value":{"kind":"string","value":"S"}},
-    \\{"op":"undo"},{"op":"get_revision"},{"op":"save","path":"session.ifc","as":"r"},{"op":"path_publication_status","receipt":"r"}]}
+    \\{"op":"undo"},{"op":"get_revision"},{"op":"save","path":"session.ifc"}]}
 ;
 const create_json =
     \\{"version":1,"operations":[
@@ -107,6 +124,7 @@ pub fn main(init: std.process.Init) !void {
     defer allocator.free(fixture);
     try dir.writeFile(io, .{ .sub_path = "fixture.ifc", .data = fixture });
     try dir.writeFile(io, .{ .sub_path = "incomplete.ifc", .data = incomplete_geometry });
+    try dir.writeFile(io, .{ .sub_path = "missing-product.ifc", .data = missing_product });
     try dir.writeFile(io, .{ .sub_path = "duplicate.ifc", .data = duplicate_id });
     try dir.writeFile(io, .{ .sub_path = "edit.ifc", .data = edit_model });
     try dir.writeFile(io, .{ .sub_path = "edit.json", .data = edit_json });
@@ -129,7 +147,34 @@ pub fn main(init: std.process.Init) !void {
     try expectContains(io, allocator, dir, "out.json", "\"entities\"");
     try check(allocator, io, exe, wd, &.{ "convert", "fixture.ifc", "--output", "out.obj" }, 0, "wrote: out.obj", null);
     try expectContains(io, allocator, dir, "out.obj", "mtllib out.mtl");
-    try check(allocator, io, exe, wd, &.{ "convert", "incomplete.ifc", "--output", "incomplete.obj" }, 3, null, "IncompleteGeometry");
+    // One failed item does not cost the rest of the model.
+    try check(allocator, io, exe, wd, &.{ "convert", "incomplete.ifc", "--output", "incomplete.obj" }, 3, "wrote: incomplete.obj", "IncompleteGeometry");
+    try expectContains(io, allocator, dir, "incomplete.obj", "mtllib incomplete.mtl");
+    for ([_][]const u8{ "missing-product.obj", "missing-product.glb" }) |output| {
+        const warning = "warning: 1 of 2 products with a body are missing from the output";
+        try check(allocator, io, exe, wd, &.{ "convert", "missing-product.ifc", "--output", output }, 0, "wrote: ", warning);
+        try check(allocator, io, exe, wd, &.{ "convert", "missing-product.ifc", "--output", output, "--geometry-report", "report.json" }, 0, "wrote: ", warning);
+    }
+
+    // A conversion that fails leaves the previous output as it was.
+    try dir.writeFile(io, .{ .sub_path = "good.glb", .data = "old glb" });
+    try dir.writeFile(io, .{ .sub_path = "empty.ifc", .data = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCPERSON($,'Name',$,$,$,$,$,$);\nENDSEC;\nEND-ISO-10303-21;\n" });
+    try check(allocator, io, exe, wd, &.{ "convert", "empty.ifc", "--output", "good.glb" }, 3, null, "glb export failed");
+    try expectBytes(io, allocator, dir, "good.glb", "old glb");
+    // Output appends to a file the shell opened for that, not over its start.
+    try dir.writeFile(io, .{ .sub_path = "log.txt", .data = "earlier line, longer than the version text that follows it\n" });
+    const append = try allocator.print("@\"{s}\" version >> log.txt\r\n", .{exe});
+    defer allocator.free(append);
+    try dir.writeFile(io, .{ .sub_path = "append.bat", .data = append });
+    const shell: []const []const u8 = if (@import("builtin").os.tag == .windows)
+        &.{ "cmd.exe", "/c", ".\\append.bat" }
+    else
+        &.{ "sh", "-c", "\"$0\" version >> log.txt", exe };
+    const appended = try std.process.run(allocator, io, .{ .argv = shell, .cwd = .{ .path = wd } });
+    try std.testing.expect(appended.term == .exited and appended.term.exited == 0);
+    allocator.free(appended.stdout);
+    allocator.free(appended.stderr);
+    try expectContains(io, allocator, dir, "log.txt", "that follows it\nslopifc");
 
     const strict = &[_][]const u8{ "--geometry-mode", "strict", "--geometry-report", "report.json" };
     try dir.writeFile(io, .{ .sub_path = "keep.obj", .data = "old obj" });
@@ -169,12 +214,12 @@ pub fn main(init: std.process.Init) !void {
     try check(allocator, io, exe, wd, &.{ "create", "--schema", "IFC4", "--spec", "create.json", "--output", "./create.json" }, 1, null, "overwrite the --spec");
     try expectBytes(io, allocator, dir, "edit.json", edit_json);
     try expectBytes(io, allocator, dir, "create.json", create_json);
-    try check(allocator, io, exe, wd, &.{ "edit", "edit.ifc", "--spec", "edit.json", "--output", "edited.ifc" }, 0, "\"publication\":\"installed\"", null);
+    try check(allocator, io, exe, wd, &.{ "edit", "edit.ifc", "--spec", "edit.json", "--output", "edited.ifc" }, 0, "\"publication\":{\"identityStrength\"", null);
     try expectContains(io, allocator, dir, "edited.ifc", "IFCLABEL('new')");
     try check(allocator, io, exe, wd, &.{ "edit", "edited.ifc", "--spec", "edit.csv", "--dry-run" }, 0, "\"dryRun\":true", null);
     try check(allocator, io, exe, wd, &.{ "edit", "edit.ifc", "--spec", "refused.json", "--output", "never.ifc" }, 8, null, "entity_referenced");
     try check(allocator, io, exe, wd, &.{ "edit", "edit.ifc", "--spec", "edit.csv", "--output", "edited.ifc", "--no-replace" }, 9, null, "destination_exists");
-    try check(allocator, io, exe, wd, &.{ "session", "edit.ifc", "--spec", "session.json" }, 0, "\"publication\":\"current\"", null);
+    try check(allocator, io, exe, wd, &.{ "session", "edit.ifc", "--spec", "session.json" }, 0, "\"resolvedPath\"", null);
     try check(allocator, io, exe, wd, &.{ "compare", "edit.ifc", "--after-spec", "edit.json", "--value", "to", "10", "2" }, 0, "'Edited'", null);
     try check(allocator, io, exe, wd, &.{ "create", "--schema", "IFC4", "--spec", "create.json", "--output", "created.ifc" }, 0, "\"bootstrap\"", null);
     try check(allocator, io, exe, wd, &.{ "parse", "created.ifc" }, 0, "IFC4", null);

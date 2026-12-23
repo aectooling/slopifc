@@ -484,3 +484,7 @@ export function encodeProductNames(names: readonly (string | undefined)[] | unde
   const present = hasUndefined ? Uint8Array.from(names, name => name === undefined ? 0 : 1) : new Uint8Array(0)
   return { bytes: buffer.subarray(0, pos), offsets, present }
 }
+/** The reason a cancelled builder batch throws. */
+export function builderAbortReason(signal: AbortSignal): unknown {
+  return signal.reason ?? Object.assign(new Error('builder batch was aborted'), { name: 'AbortError' })
+}

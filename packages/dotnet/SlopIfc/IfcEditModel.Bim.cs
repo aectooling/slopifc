@@ -42,10 +42,17 @@ public sealed record IfcPlacementFrame(double[] Position, double[]? Axis = null,
         : throw new ArgumentException("Placement vectors have three components.");
 }
 
+// Every type that a BIM request holds.
+[JsonSourceGenerationOptions(DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
+[JsonSerializable(typeof(Dictionary<string, object?>))]
+[JsonSerializable(typeof(ulong))]
+[JsonSerializable(typeof(double))]
+[JsonSerializable(typeof(double[][][]))]
+[JsonSerializable(typeof(byte[]))]
+internal sealed partial class BimJson : JsonSerializerContext;
+
 public sealed partial class IfcEditModel
 {
-    private static readonly JsonSerializerOptions BimJson = new() { DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull };
-
     /// <summary>Runs one BIM v1 authoring command or query described as JSON:
     /// <c>{"command": "create_straight_wall", "input": {...}}</c> or <c>{"query": "recognize_wall", "input": 42}</c>.
     /// Input fields are the native snake_case fields; unknown fields are refused, omitted fields take their
@@ -76,7 +83,7 @@ public sealed partial class IfcEditModel
     }
 
     private IfcBimResult Bim(string verb, string name, object input, ulong? expectedRevision, CancellationToken token) =>
-        ExecuteBimCommand(JsonSerializer.Serialize(new Dictionary<string, object> { [verb] = name, ["input"] = input }, BimJson),
+        ExecuteBimCommand(JsonSerializer.Serialize(new() { [verb] = name, ["input"] = input }, BimJson.Default.DictionaryStringObject),
             expectedRevision, token);
 
     private IfcBimResult Command(string name, Dictionary<string, object?> input, byte[]? randomBytes, ulong? expectedRevision, CancellationToken token)

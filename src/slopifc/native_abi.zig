@@ -1,25 +1,31 @@
-//! Public language-neutral native ABI v1. Python keeps its existing exports.
+//! Public language-neutral native ABI v2. Python keeps its existing exports.
 const std = @import("std");
 const c = @import("c_abi.zig");
 const parser = @import("parser/parser.zig");
-const File = parser.IfcFile;
-const Schema = @import("schema/metadata.zig").Schema;
+const native_file = @import("native_file.zig");
+const reports = @import("native_reports.zig");
+const File = native_file.NativeFile;
 const geometry = @import("native_geometry.zig");
-const validator = @import("validator.zig");
+const file_error = @import("file_error.zig");
 comptime {
     _ = @import("native_clash.zig");
 }
 const a = std.heap.c_allocator;
 const Cancellation = std.atomic.Value(u32);
-const Validation = struct { json: [:0]u8 };
-const Georeferencing = struct { json: [:0]u8 };
+pub const Validation = struct { json: [:0]u8 };
+pub const Georeferencing = struct { json: [:0]u8 };
 pub const Text = extern struct { abi_version: u32 = 1, descriptor_size: u32 = @sizeOf(Text), reserved: u64 = 0, ptr: ?[*]const u8 = null, len: u64 = 0 };
-pub const Value = extern struct { abi_version: u32 = 1, descriptor_size: u32 = @sizeOf(Value), reserved: u64 = 0, value: c.ValueDescriptor = std.mem.zeroes(c.ValueDescriptor) };
+pub const Value = c.Value;
 pub const Entity = extern struct { abi_version: u32 = 1, descriptor_size: u32 = @sizeOf(Entity), reserved: u64 = 0, id: u64 = 0, type_id: u32 = std.math.maxInt(u32), attribute_count: u32 = 0, type_name_ptr: ?[*]const u8 = null, type_name_len: u64 = 0, guid_ptr: ?[*]const u8 = null, guid_len: u64 = 0 };
 pub const TypeCount = extern struct { abi_version: u32 = 1, descriptor_size: u32 = @sizeOf(TypeCount), reserved: u64 = 0, count: u64 = 0, type_id: u32 = std.math.maxInt(u32), reserved_type: u32 = 0, name_ptr: ?[*]const u8 = null, name_len: u64 = 0 };
 fn fail(status: u32, message: []const u8) u32 {
     c.setLastError("{s}", .{message});
     return status;
+}
+/// A value that cannot be read, since open does not look at values.
+fn valueFailure(id: u64, err: native_file.Error) u32 {
+    c.setLastError("#{d}: {s}", .{ id, parser.Error_.describe(err) });
+    return if (err == error.OutOfMemory) 5 else 3;
 }
 fn success() u32 {
     c.setLastError("", .{});
@@ -33,10 +39,10 @@ fn slice(ptr: ?[*]const u8, len: u64) ?[]const u8 {
     return (ptr orelse return null)[0 .. std.math.cast(usize, len) orelse return null];
 }
 pub export fn slopifc_native_abi_version() u32 {
-    return 1;
+    return 2;
 }
 pub export fn slopifc_native_version() [*:0]const u8 {
-    return "0.2.3";
+    return "0.3.0";
 }
 pub export fn slopifc_native_last_error() [*:0]const u8 {
     return c.slopifc_last_error();
@@ -95,14 +101,7 @@ pub export fn slopifc_native_open_bytes(data: ?[*]const u8, len: u64, out: ?*?*F
     const o = out orelse return fail(1, "null output");
     o.* = null;
     const bytes = slice(data, len) orelse return fail(1, "null bytes");
-    const f = a.create(File) catch return fail(5, "allocation failed");
-    f.* = File.init(a, "");
-    f.loadFromBytes(bytes) catch |err| {
-        f.deinit();
-        a.destroy(f);
-        return fail(if (err == error.OutOfMemory) 5 else 3, @errorName(err));
-    };
-    o.* = f;
+    o.* = File.openBytes(a, bytes) catch |err| return fail(if (err == error.OutOfMemory) 5 else 3, @errorName(err));
     return success();
 }
 pub export fn slopifc_native_open_path(path: ?[*]const u8, len: u64, out: ?*?*File) u32 {
@@ -110,75 +109,67 @@ pub export fn slopifc_native_open_path(path: ?[*]const u8, len: u64, out: ?*?*Fi
     o.* = null;
     const name = slice(path, len) orelse return fail(1, "null path");
     if (name.len == 0 or std.mem.indexOfScalar(u8, name, 0) != null or !std.unicode.utf8ValidateSlice(name)) return fail(1, "invalid UTF-8 path");
-    const f = a.create(File) catch return fail(5, "allocation failed");
     var threaded: std.Io.Threaded = .init(a, .{});
     defer threaded.deinit();
-    f.* = parser.parseFile(threaded.io(), a, name) catch |err| {
-        a.destroy(f);
+    o.* = openPath(threaded.io(), name) catch |err| {
+        var message: [file_error.max_bytes]u8 = undefined;
         return fail(switch (err) {
             error.OutOfMemory => 5,
             error.FileNotFound, error.AccessDenied, error.IsDir, error.IoError, error.FileTooBig => 4,
             else => 3,
-        }, @errorName(err));
+        }, file_error.describe(&message, err, .open, name) orelse @errorName(err));
     };
-    o.* = f;
     return success();
+}
+fn openPath(io: std.Io, path: []const u8) native_file.Error!*File {
+    return File.openOwned(a, try parser.readSource(io, a, path));
 }
 
 pub export fn slopifc_native_schema(file: ?*File, out: ?*Text) u32 {
     const o = out orelse return fail(1, "null output");
     o.* = .{};
     const f = file orelse return fail(1, "null file");
-    o.* = text(f.header.schemaName() orelse "");
+    o.* = text(f.store.schema());
     return success();
 }
 pub export fn slopifc_native_count(file: ?*File, out: ?*u64) u32 {
     const o = out orelse return fail(1, "null output");
     o.* = 0;
     const f = file orelse return fail(1, "null file");
-    o.* = f.instanceCount();
+    o.* = f.store.count();
     return success();
 }
-fn describe(f: *File, id: u64, o: *Entity) bool {
-    o.* = .{};
-    const inst = f.byId(id) orelse return false;
-    o.id = id;
-    o.attribute_count = @intCast(if (inst.args.len == 0) (f.typedArgCount(id) orelse 0) else inst.args.len);
-    o.type_name_ptr = inst.type_name.ptr;
-    o.type_name_len = inst.type_name.len;
-    if (Schema.forName(f.header.schemaName() orelse "")) |s| {
-        if (s.entityIndex(inst.type_name)) |type_id| {
-            o.type_id = type_id;
-            if (inst.args.len > 0 and std.mem.eql(u8, s.attributeNameAt(type_id, 0) orelse "", "GlobalId")) {
-                if (inst.args[0].value == .string) {
-                    const guid = inst.args[0].value.string;
-                    o.guid_ptr = guid.ptr;
-                    o.guid_len = guid.len;
-                }
-            }
-        }
-    }
-    return true;
+/// A GlobalId that cannot be read is null, so the entity still has its ID and
+/// type. A record whose attributes cannot be told apart fails.
+fn describe(f: *File, row: u32) native_file.Error!Entity {
+    const name = f.typeName(row);
+    const guid = f.guidText(row) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory else null;
+    return .{
+        .id = f.store.express_ids.at(row),
+        .type_id = f.schemaType(row) orelse std.math.maxInt(u32),
+        .attribute_count = try f.attributeCount(row),
+        .type_name_ptr = name.ptr,
+        .type_name_len = name.len,
+        .guid_ptr = if (guid) |s| s.ptr else null,
+        .guid_len = if (guid) |s| s.len else 0,
+    };
 }
 
-/// Exact type counts from the existing index, without visiting entity rows.
+/// Exact type counts from the index, in order of first use in the file.
 /// Count probes/short buffers never write output. Names borrow the open file.
 pub export fn slopifc_native_type_counts(file: ?*File, out: ?[*]TypeCount, capacity: u64, required: ?*u64) u32 {
     const count_out = required orelse return fail(1, "null count output");
     count_out.* = 0;
     const f = file orelse return fail(1, "null file");
     if (out == null and capacity != 0) return fail(1, "null type count output");
-    count_out.* = f.by_type.count();
+    count_out.* = f.store.present_types.len;
     const output = out orelse return success();
     if (capacity < count_out.*) return fail(6, "type count buffer too small");
-    const schema = Schema.forName(f.header.schemaName() orelse "");
-    var entries = f.by_type.iterator();
-    var index: usize = 0;
-    while (entries.next()) |entry| : (index += 1) {
-        const name = f.types.name(entry.key_ptr.*);
+    for (f.store.present_types, 0..) |type_id, index| {
+        const name = f.type_names[type_id];
         output[index] = .{
-            .count = entry.value_ptr.items.len,
-            .type_id = if (schema) |s| s.entityIndex(name) orelse std.math.maxInt(u32) else std.math.maxInt(u32),
+            .count = f.store.type_counts[type_id],
+            .type_id = if (type_id < f.store.schemaTypeCapacity()) type_id else std.math.maxInt(u32),
             .name_ptr = name.ptr,
             .name_len = name.len,
         };
@@ -189,41 +180,44 @@ pub export fn slopifc_native_entity(file: ?*File, id: u64, out: ?*Entity) u32 {
     const o = out orelse return fail(1, "null output");
     o.* = .{};
     const f = file orelse return fail(1, "null file");
-    if (!describe(f, id, o)) return fail(2, "entity not found");
+    const row = f.rowById(id) orelse return fail(2, "entity not found");
+    o.* = describe(f, row) catch |err| return valueFailure(id, err);
     return success();
 }
 pub export fn slopifc_native_entity_at(file: ?*File, index: u64, out: ?*Entity) u32 {
     const o = out orelse return fail(1, "null output");
     o.* = .{};
     const f = file orelse return fail(1, "null file");
-    if (index >= f.instanceCount()) return fail(2, "entity index out of range");
-    return slopifc_native_entity(f, f.ids.items[@intCast(index)], o);
+    if (index >= f.store.count()) return fail(2, "entity index out of range");
+    o.* = describe(f, @intCast(index)) catch |err| return valueFailure(f.store.express_ids.at(@intCast(index)), err);
+    return success();
 }
 pub export fn slopifc_native_by_guid(file: ?*File, guid: ?[*]const u8, len: u64, out: ?*u64) u32 {
     const o = out orelse return fail(1, "null output");
     o.* = 0;
     const f = file orelse return fail(1, "null file");
     const g = slice(guid, len) orelse return fail(1, "null GUID");
-    const inst = f.byGuid(g) orelse return fail(2, "GUID not found");
-    o.* = inst.id;
+    const row = f.rowByGuid(g) catch |err| return fail(5, @errorName(err));
+    o.* = f.store.express_ids.at(row orelse return fail(2, "GUID not found"));
     return success();
 }
 pub export fn slopifc_native_is_a(file: ?*File, id: u64, name: ?[*]const u8, len: u64, out: ?*u32) u32 {
     const o = out orelse return fail(1, "null output");
     o.* = 0;
     const f = file orelse return fail(1, "null file");
-    const inst = f.byId(id) orelse return fail(2, "entity not found");
+    const row = f.rowById(id) orelse return fail(2, "entity not found");
     const n = slice(name, len) orelse return fail(1, "null name");
-    o.* = @intFromBool(c.typeMatches(Schema.forName(f.header.schemaName() orelse ""), inst.type_name, n, true));
+    o.* = @intFromBool(c.isA(f, row, n));
     return success();
 }
 pub export fn slopifc_native_attribute_name(file: ?*File, id: u64, index: u64, out: ?*Text) u32 {
     const o = out orelse return fail(1, "null output");
     o.* = .{};
     const f = file orelse return fail(1, "null file");
-    const inst = f.byId(id) orelse return fail(2, "entity not found");
-    if (index >= c.slopifc_entity_get_attr_count(f, id)) return fail(2, "attribute out of range");
-    const n = c.generatedAttrName(f, inst.type_name, @intCast(index)) orelse return fail(2, "attribute name unavailable for extension type");
+    const row = f.rowById(id) orelse return fail(2, "entity not found");
+    const count = f.attributeCount(row) catch |err| return valueFailure(id, err);
+    if (index >= count) return fail(2, "attribute out of range");
+    const n = c.attributeName(f, row, std.math.cast(u16, index) orelse return fail(2, "attribute out of range")) orelse return fail(2, "attribute name unavailable for extension type");
     o.* = text(n);
     return success();
 }
@@ -231,9 +225,13 @@ pub export fn slopifc_native_value(file: ?*File, id: u64, path: ?[*]const u64, l
     const o = out orelse return fail(1, "null output");
     o.* = .{};
     if (file == null or path == null or len == 0) return fail(1, "invalid value query");
-    const status = c.slopifc_entity_query_value(file, id, path, @intCast(len), &o.value);
-    if (status != 0) return fail(2, "entity or value path not found");
-    return success();
+    return switch (c.slopifc_entity_query_value(file, id, path, @intCast(len), &o.value)) {
+        0 => success(),
+        // The query set the message of these two.
+        9 => 3,
+        10 => 5,
+        else => fail(2, "entity or value path not found"),
+    };
 }
 pub export fn slopifc_native_query_type(file: ?*File, name: ?[*]const u8, len: u64, subtypes: u32, out: ?[*]u64, capacity: u64, required: ?*u64) u32 {
     const r = required orelse return fail(1, "null count output");
@@ -254,9 +252,9 @@ pub export fn slopifc_native_metadata(file: ?*File, ids: ?[*]const u64, count: u
     const input = ids orelse return fail(1, "null IDs");
     const output = out orelse return fail(1, "null output");
     if (capacity < count) return fail(6, "metadata buffer too small");
-    for (input[0..@intCast(count)]) |id| if (f.byId(id) == null) return fail(2, "entity not found");
-    for (input[0..@intCast(count)], 0..) |id, i| {
-        _ = describe(f, id, &output[i]);
+    for (input[0..@intCast(count)]) |id| if (f.rowById(id) == null) return fail(2, "entity not found");
+    for (input[0..@intCast(count)], output) |id, *entity| {
+        entity.* = describe(f, f.rowById(id).?) catch |err| return valueFailure(id, err);
     }
     return success();
 }
@@ -274,69 +272,6 @@ pub export fn slopifc_native_cancellation_request(token: ?*Cancellation) void {
 pub export fn slopifc_native_cancellation_close(token: ?*Cancellation) void {
     if (token) |t| a.destroy(t);
 }
-pub export fn slopifc_native_geometry_prepare(file: ?*File, flags: u32, token: ?*Cancellation, out: ?*?*geometry.Result) u32 {
-    return prepareGeometry(file, flags, token, null, out);
-}
-
-/// Additive diagnostics API. Mode 0/1/2 = off/best effort/strict. Report ownership
-/// transfers even on failure; status 9 means strict incomplete geometry.
-pub export fn slopifc_native_geometry_prepare_reported(file: ?*File, flags: u32, mode: u32, capacity: u64, selected: u32, ids: ?[*]const u64, count: u64, token: ?*Cancellation, out: ?*?*geometry.Result, report_out: ?*?*c.geometry_report.Owned) u32 {
-    return slopifc_native_geometry_prepare_quality(file, flags, mode, capacity, selected, ids, count, token, null, out, report_out);
-}
-
-pub export fn slopifc_native_geometry_prepare_quality(file: ?*File, flags: u32, mode: u32, capacity: u64, selected: u32, ids: ?[*]const u64, count: u64, token: ?*Cancellation, quality: ?*align(1) const c.curve_quality_abi.Options, out: ?*?*geometry.Result, report_out: ?*?*c.geometry_report.Owned) u32 {
-    c.prepareGeometryQuality(file, flags, mode, capacity, selected, ids, count, token, quality, out, report_out) catch |err| {
-        return fail(switch (err) {
-            error.Cancelled => 7,
-            error.OutOfMemory => 5,
-            error.InvalidOptions => 1,
-            error.UnsupportedSchema, error.Parse => 3,
-            error.IncompleteGeometry => 9,
-            else => 8,
-        }, @errorName(err));
-    };
-    return success();
-}
-
-pub export fn slopifc_native_geometry_report_json(report: ?*c.geometry_report.Owned, out: ?*?[*]const u8, len: ?*u64) u32 {
-    return switch (c.slopifc_geometry_report_json(report, out, len)) {
-        3 => 5,
-        else => |status| status,
-    };
-}
-pub export fn slopifc_native_geometry_report_close(report: ?*c.geometry_report.Owned) void {
-    c.slopifc_geometry_report_close(report);
-}
-
-/// Input IDs are borrowed only for this call. Zero IDs selects no products.
-pub export fn slopifc_native_geometry_prepare_selected(file: ?*File, flags: u32, ids: ?[*]const u64, count: u64, token: ?*Cancellation, out: ?*?*geometry.Result) u32 {
-    const o = out orelse return fail(1, "null output");
-    o.* = null;
-    if (count > std.math.maxInt(usize) / @sizeOf(u64) or (count != 0 and ids == null))
-        return fail(1, "invalid selected IDs");
-    const selected: []const u64 = if (count == 0) &.{} else ids.?[0..@intCast(count)];
-    return prepareGeometry(file, flags, token, selected, out);
-}
-
-fn prepareGeometry(file: ?*File, flags: u32, token: ?*Cancellation, selected: ?[]const u64, out: ?*?*geometry.Result) u32 {
-    const o = out orelse return fail(1, "null output");
-    o.* = null;
-    const f = file orelse return fail(1, "null file");
-    const result = a.create(geometry.Result) catch return fail(5, "allocation failed");
-    result.* = geometry.buildSelected(a, f, flags, token, selected) catch |err| {
-        a.destroy(result);
-        return fail(switch (err) {
-            error.Cancelled => 7,
-            error.OutOfMemory => 5,
-            error.InvalidOptions => 1,
-            error.UnsupportedSchema, error.Parse => 3,
-            else => 8,
-        }, @errorName(err));
-    };
-    o.* = result;
-    return success();
-}
-
 fn validationCancelled(context: *const anyopaque) bool {
     const token: *const Cancellation = @ptrCast(@alignCast(context));
     return token.load(.acquire) != 0;
@@ -349,7 +284,7 @@ pub export fn slopifc_native_validate(file: ?*File, max_diagnostics: u32, work_b
     const f = file orelse return fail(1, "null file");
     if (has_work_budget > 1) return fail(1, "invalid work budget flag");
     const result = a.create(Validation) catch return fail(5, "allocation failed");
-    result.json = validator.fileJson(a, f, .{
+    result.json = reports.validationJson(a, f, .{
         .max_diagnostics = max_diagnostics,
         .work_budget = if (has_work_budget == 1) work_budget else null,
         .cancellation = if (token) |t| .{ .context = t, .is_cancelled = validationCancelled } else null,
@@ -366,9 +301,9 @@ pub export fn slopifc_native_georeferencing(file: ?*File, out: ?*?*Georeferencin
     o.* = null;
     const f = file orelse return fail(1, "null file");
     const result = a.create(Georeferencing) catch return fail(5, "allocation failed");
-    result.json = @import("georeferencing.zig").fileJson(a, f) catch |err| {
+    result.json = reports.georeferencingJson(a, f) catch |err| {
         a.destroy(result);
-        return fail(5, @errorName(err));
+        return fail(if (err == error.OutOfMemory) 5 else 3, @errorName(err));
     };
     o.* = result;
     return success();
@@ -447,6 +382,26 @@ test "native ABI statuses, borrowed descriptors, bulk metadata and owned bytes" 
     slopifc_native_close(null);
 }
 
+test "an entity with an unreadable GlobalId keeps its ID and type, and a failure writes nothing" {
+    const src = "ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;#1=IFCWALL(.X,$,'n');#2=IFCSLAB('g',(1,2);#3=IFCDOOR('d',$);ENDSEC;END-ISO-10303-21;";
+    var file: ?*File = null;
+    try std.testing.expectEqual(0, slopifc_native_open_bytes(src.ptr, src.len, &file));
+    defer slopifc_native_close(file);
+    var entity: Entity = undefined;
+    for ([_]u32{ slopifc_native_entity(file, 1, &entity), slopifc_native_entity_at(file, 0, &entity), slopifc_native_metadata(file, &.{1}, 1, @ptrCast(&entity), 1) }) |status| {
+        try std.testing.expectEqual(0, status);
+        try std.testing.expectEqual(1, entity.id);
+        try std.testing.expectEqualStrings("IFCWALL", entity.type_name_ptr.?[0..@intCast(entity.type_name_len)]);
+        try std.testing.expectEqual(3, entity.attribute_count);
+        try std.testing.expectEqual(null, entity.guid_ptr);
+    }
+    for ([_]u32{ slopifc_native_entity(file, 2, &entity), slopifc_native_entity_at(file, 1, &entity) }) |status| {
+        try std.testing.expectEqual(3, status);
+        try std.testing.expectEqual(Entity{}, entity);
+        try std.testing.expectEqualStrings("#2: malformed STEP token", std.mem.span(slopifc_native_last_error()));
+    }
+}
+
 test "native ABI rejects subtype queries on a schema without tables" {
     const src = "ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4X3_RC2'));ENDSEC;DATA;#5=IFCWALL('w',$,$,$,$,$,$,$,$);ENDSEC;END-ISO-10303-21;";
     var file: ?*File = null;
@@ -491,4 +446,8 @@ pub export fn slopifc_native_geometry_memory(result: ?*const geometry.Result, da
     }
     allocated.* = total;
     return success();
+}
+
+test {
+    _ = @import("native_concurrency_test.zig");
 }

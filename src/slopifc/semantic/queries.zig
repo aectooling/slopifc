@@ -3,7 +3,6 @@ const std = @import("std");
 const relations = @import("relation_index.zig");
 const reader = @import("reader.zig");
 const Schema = @import("../schema/metadata.zig").Schema;
-const IfcFile = @import("../parser/ifc_file.zig").IfcFile;
 const RecordStore = @import("../parser/record_store.zig").RecordStore;
 pub const Value = @import("../parser/entity_instance.zig").ArgumentValue;
 pub const Error = @import("../parser/error.zig").Error;
@@ -66,20 +65,20 @@ pub const Batch = struct {
     }
 };
 
-/// Borrows an immutable file and (for compact files) its ID lookup until deinit.
-/// init allocates nothing. The first nonempty query builds the reusable index.
+/// Borrows an immutable record index and its ID lookup until deinit.
+/// init allocates nothing. prepareIndex or the first nonempty query builds the
+/// reusable index; once it exists, queries only read the context and may overlap.
 /// A batch is independently owned and may outlive this context and its file.
 pub const Context = struct {
     allocator: std.mem.Allocator,
     source: reader.Source,
     schema: Schema,
     index: ?relations.SemanticRelationIndex = null,
+    /// Names the relationship that a failed index build stopped at.
+    diagnostic: relations.BuildDiagnostic = .{},
 
     const index_options: relations.BuildOptions = .{ .provenance = true, .validate_references = true };
 
-    pub fn initFile(allocator: std.mem.Allocator, file: *const IfcFile) Error!Context {
-        return .{ .allocator = allocator, .source = .{ .file = file }, .schema = Schema.forName(file.header.schemaName() orelse "") orelse return error.UnsupportedSchema };
-    }
     pub inline fn initRecords(allocator: std.mem.Allocator, store: *const RecordStore, lookup: relations.IdLookup) Error!Context {
         const schema = Schema.forName(store.schema()) orelse return error.UnsupportedSchema;
         if (store.typeIdCapacity() != schema.entityCount() and store.schemaTypeCapacity() != schema.entityCount())
@@ -93,11 +92,19 @@ pub const Context = struct {
     /// IDs are mandatory. Empty selects none; duplicates retain their first
     /// position. Missing/non-product IDs receive explicit result entries.
     pub fn query(self: *Context, allocator: std.mem.Allocator, ids: []const u64, options: Options) Error!Batch {
+        return self.queryCancellable(allocator, ids, options, null) catch |err| switch (err) {
+            error.Cancelled => unreachable,
+            else => |e| return e,
+        };
+    }
+    /// Polls a token while the index builds and before each product.
+    pub fn queryCancellable(self: *Context, allocator: std.mem.Allocator, ids: []const u64, options: Options, token: ?RecordStore.Cancellation) (Error || error{Cancelled})!Batch {
+        if (token) |t| try t.check();
         var arena = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const a = arena.allocator();
         if (ids.len == 0) return .{ .arena = arena, .products = &.{}, .project_units = &.{} };
-        if (self.index == null) self.index = try relations.SemanticRelationIndex.initSource(self.allocator, self.schema, self.source, index_options, null);
+        _ = try self.prepareIndex(token);
         var products: std.ArrayListUnmanaged(Product) = .empty;
         var units: std.ArrayListUnmanaged(ProjectUnits) = .empty;
         var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
@@ -108,6 +115,8 @@ pub const Context = struct {
         for (ids) |id| {
             const entry = try seen.getOrPut(allocator, id);
             if (entry.found_existing) continue;
+            if (token) |t| try t.check();
+            extraction.copied = 0;
             var product = try extraction.product(id, options);
             if (product.project.express_id) |project_id| {
                 const row = self.source.row(project_id).?;
@@ -130,42 +139,36 @@ pub const Context = struct {
     pub fn prepareIndex(self: *Context, token: ?RecordStore.Cancellation) (Error || error{Cancelled})!*const relations.SemanticRelationIndex {
         if (self.index == null) {
             var index = if (token) |t|
-                try relations.SemanticRelationIndex.initSourceCancellable(self.allocator, self.schema, self.source, index_options, t)
+                try relations.SemanticRelationIndex.initSourceCancellable(self.allocator, self.schema, self.source, index_options, &self.diagnostic, t)
             else
-                try relations.SemanticRelationIndex.initSource(self.allocator, self.schema, self.source, index_options, null);
+                try relations.SemanticRelationIndex.initSource(self.allocator, self.schema, self.source, index_options, &self.diagnostic);
             errdefer index.deinit();
             if (token) |t| try t.check();
             self.index = index;
         }
         return &self.index.?;
     }
-
-    pub fn queryCancellable(self: *Context, allocator: std.mem.Allocator, ids: []const u64, options: Options, token: RecordStore.Cancellation) (Error || error{Cancelled})!Batch {
-        try token.check();
-        if (ids.len != 0 and self.index == null) {
-            var index = try relations.SemanticRelationIndex.initSourceCancellable(self.allocator, self.schema, self.source, index_options, token);
-            errdefer index.deinit();
-            try token.check();
-            self.index = index;
-        }
-        return self.query(allocator, ids, options);
-    }
 };
 
 const Category = enum { property_set, quantity_set, property, quantity, material, material_leaf, layer, layer_set, constituent, profile, profile_set, unit, unit_assignment, enumeration, measure, dimensions, derived_unit_element };
 const max_depth = 32;
+/// Nodes and list items copied for one product. The depth limit alone does not bound the work:
+/// sets that share their members expand once per path, 2^32 times for a chain of
+/// 32 pairs. The largest product seen in real models needs 24,000.
+const max_copied = 1 << 17;
 const Extraction = struct {
     context: *Context,
     allocator: std.mem.Allocator,
     path: [max_depth]u64 = undefined,
+    copied: usize = 0,
 
     fn isA(self: *const Extraction, row: u32, name: []const u8) bool {
         const wanted = self.context.schema.entityIndex(name) orelse return false;
-        const actual = self.context.source.typeId(self.context.schema, row) orelse return false;
+        const actual = self.context.source.typeId(row) orelse return false;
         return self.context.schema.isA(actual, wanted);
     }
     fn attribute(self: *const Extraction, row: u32, name: []const u8) ?reader.Value {
-        const actual = self.context.source.typeId(self.context.schema, row) orelse return null;
+        const actual = self.context.source.typeId(row) orelse return null;
         const index = self.context.schema.attrIndex(actual, name) orelse return null;
         return self.context.source.attribute(row, index);
     }
@@ -270,7 +273,8 @@ const Extraction = struct {
     }
     fn node(self: *Extraction, id: u64, category: Category, depth: usize) Error!Node {
         var out = Node{ .express_id = id };
-        if (depth == max_depth) {
+        self.copied += 1;
+        if (depth == max_depth or self.copied > max_copied) {
             out.status = .depth_limit;
             return out;
         }
@@ -283,10 +287,12 @@ const Extraction = struct {
             out.status = .missing;
             return out;
         };
-        const type_id = self.context.source.typeId(self.context.schema, row) orelse {
+        // Types outside the schema are numbered after it.
+        const type_id = self.context.source.typeId(row) orelse self.context.schema.entityCount();
+        if (type_id >= self.context.schema.entityCount()) {
             out.status = .unsupported;
             return out;
-        };
+        }
         out.type_name = try self.allocator.dupe(u8, self.context.schema.entityName(type_id));
         if (!self.accepted(row, category)) {
             out.status = .wrong_type;
@@ -311,6 +317,9 @@ const Extraction = struct {
             } else blk: {
                 out.status = .malformed;
                 break :blk null;
+            };
+            if (copied) |v| if (v == .list) {
+                self.copied += v.list.len;
             };
             try fields.append(self.allocator, .{ .name = try self.allocator.dupe(u8, name), .value = copied });
             if (childCategory(category, name)) |target| {

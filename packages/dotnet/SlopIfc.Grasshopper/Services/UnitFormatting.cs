@@ -24,39 +24,10 @@ public static class UnitFormatting
         };
     }
 
-    internal static string AttributeText(IfcSemanticNode node, string name)
-    {
-        for (var i = 0; i < node.AttributeCount; i++)
-            if (node.AttributeName(i).Equals(name, StringComparison.OrdinalIgnoreCase))
-                return TypedValues.ScalarText(node.AttributeValue(i));
-        return string.Empty;
-    }
-    public static string Format(IfcSemanticNode node, int depth = 0)
-    {
-        if (depth >= 24) return "unit (truncated)";
-        var name = AttributeText(node, "Name");
-        var type = node.TypeName;
-        if (type.Equals("IfcSIUnit", StringComparison.OrdinalIgnoreCase) && name.Length > 0) return Symbol(name, AttributeText(node, "Prefix"));
-        if (name.Length > 0) return name.Trim('.'); // Authored conversion-based/context-dependent unit name.
-        if (type.Equals("IfcDerivedUnit", StringComparison.OrdinalIgnoreCase))
-        {
-            var parts = new List<string>();
-            for (var i = 0; i < node.ChildCount; i++)
-            {
-                var element = node.Child(i);
-                var exponent = AttributeText(element, "Exponent");
-                for (var j = 0; j < element.ChildCount; j++)
-                    parts.Add(Format(element.Child(j), depth + 1) + (exponent == "1" ? "" : "^" + exponent));
-            }
-            if (parts.Count > 0) return string.Join("·", parts);
-        }
-        return type + " #" + node.ExpressId.ToString(System.Globalization.CultureInfo.InvariantCulture);
-    }
-
-    internal static string MeasureUnit(string measure, string attribute, string nodeType)
+    /// <summary>The unit type a measure such as IFCLENGTHMEASURE is given in, or empty.</summary>
+    private static string MeasureUnit(string measure)
     {
         var m = Clean(measure).Replace("IFC", "").Replace("POSITIVE", "").Replace("NONNEGATIVE", "");
-        if (m.Length == 0 && nodeType.StartsWith("IfcQuantity", StringComparison.OrdinalIgnoreCase)) m = attribute.ToUpperInvariant().Replace("VALUE", "") + "MEASURE";
         return m switch
         {
             "LENGTHMEASURE" => "LENGTHUNIT", "AREAMEASURE" => "AREAUNIT", "VOLUMEMEASURE" => "VOLUMEUNIT",
@@ -78,14 +49,21 @@ public static class UnitFormatting
         };
     }
 
-    internal static string ValueUnit(IfcSemanticValue? value, string attribute, string nodeType, int depth = 0)
+    /// <summary>The unit type of a value: from its measure, its quantity type (such as IfcQuantityLength)
+    /// or the one measure all its items have. Empty when it has none.</summary>
+    internal static string ValueUnit(IfcTable table, in IfcTableValue value, string quantity = "", int depth = 0)
     {
         if (depth >= 16) return "";
-        var direct = MeasureUnit(value?.Name ?? "", attribute, nodeType);
+        var direct = MeasureUnit(value.Measure != IfcTable.None ? table.GetSymbol(value.Measure)
+            : quantity.Length > 0 ? quantity["IfcQuantity".Length..] + "Measure" : "");
         if (direct.Length > 0) return direct;
-        if (value is not { Kind: IfcSemanticValueKind.List or IfcSemanticValueKind.Typed } aggregate) return "";
-        var candidates = new HashSet<string>();
-        for (var i = 0; i < aggregate.Count; i++) candidates.Add(ValueUnit(aggregate.Item(i), "", "", depth + 1));
-        return candidates.Count == 1 ? candidates.First() : "";
+        string? shared = null;
+        foreach (ref readonly var item in table.Items(value))
+        {
+            var unit = ValueUnit(table, item, depth: depth + 1);
+            if (shared is not null && shared != unit) return "";
+            shared = unit;
+        }
+        return shared ?? "";
     }
 }

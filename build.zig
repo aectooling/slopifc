@@ -140,7 +140,7 @@ pub fn build(b: *std.Build) void {
     const native_tests = b.addTest(.{
         .name = "native-abi-tests",
         .root_module = native_mod,
-        .filters = &.{ "native_abi.test.", "c_abi.test.", "native_edit_tests.test.", "native_edit_create_tests.test.", "native_edit_list_tests.test.", "native_edit_compare_tests.test.", "native_edit_ledger.test.", "native_edit_validate_tests.test.", "native_geometry.test.", "semantic.native.test.", "analytic.native.test.", "native_clash.test.", "native_edit_bim.test.", "native_edit_ids.test." },
+        .filters = &.{ "native_abi.test.", "native_file.test.", "native_concurrency_test.test.", "geometry_abi.test.", "geometry_batch_abi.test.", "c_abi.test.", "native_edit_tests.test.", "native_edit_create_tests.test.", "native_edit_list_tests.test.", "native_edit_compare_tests.test.", "native_edit_ledger.test.", "native_edit_validate_tests.test.", "native_geometry.test.", "semantic.native.test.", "semantic.table_abi.test.", "analytic.native.test.", "native_clash.test.", "native_edit_bim.test.", "native_edit_ids.test." },
     });
     b.step("native-test", "Test the public native ABI").dependOn(&b.addRunArtifact(native_tests).step);
 
@@ -193,7 +193,7 @@ pub fn build(b: *std.Build) void {
     const py_release_step = b.step("python-release", "Build the Python ctypes shared library for a wheel");
     py_release_step.dependOn(&py_release_install_lib.step);
 
-    // Browser WASM ABI (wasm_allocator; PIC required by wasm-ld)
+    // Browser WASM ABI (PIC required by wasm-ld)
     const wasm_target = b.resolveTargetQuery(.{
         .cpu_arch = .wasm32,
         .os_tag = .freestanding,

@@ -53,7 +53,7 @@ internal sealed class DestinationFacts(IfcDestinationKey key) : IDestinationFact
 internal sealed record OpenedSource(IDestinationFacts? Key, byte[]? FileId, IReadOnlyList<string> Paths, string? Digest, bool Virtual = false)
 {
     internal static OpenedSource Of(ModelSession session) => new(session.SourceKey is { } key ? WriteGuard.Facts(key) : null,
-        session.SourceFileIdentity, session.SourcePaths, session.HeldSourceDigest, session.IsVirtual);
+        session.SourceFileIdentity, session.SourcePaths, session.SourceDigest, session.IsVirtual);
 }
 
 /// <summary>The press's decision for one destination (section 4, Destinations that are source files).</summary>
@@ -108,7 +108,7 @@ internal static class WriteGuard
         byte[]? expectedDigest = null;
         if (isSource)
         {
-            // The digest the destination must still hold under the slot: the written model's base
+            // The digest the destination must still hold right before the install: the written model's base
             // when it came from here, else the one Open IFC whose source this is.
             var digests = holders.Select(h => h.Digest).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
             if (digests.Count > 1)

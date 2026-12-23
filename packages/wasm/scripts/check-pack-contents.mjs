@@ -28,6 +28,8 @@ const REQUIRED = [
   'package/dist/bcf/index.d.ts',
   'package/dist/plan/index.js',
   'package/dist/plan/index.d.ts',
+  'package/dist/schema/index.js',
+  'package/dist/schema/index.d.ts',
   'package/dist/three/index.js',
   'package/dist/three/index.d.ts',
   'package/dist/parser.worker.js',
@@ -92,13 +94,13 @@ try {
     throw new Error('tarball is missing required files')
   }
 
-  // Every emitted JS/declaration/map must still have a source module. Merely
+  // Every emitted JS/declaration file must still have a source module. Merely
   // allowing all of dist/ lets deleted modules survive incremental builds.
   const allowed = new Set([...ALLOWED_TOP_LEVEL, 'package/dist/slopifc.wasm'])
   for (const source of await readdir(join(packageDir, 'src'), { recursive: true })) {
     if (!source.endsWith('.ts')) continue
     const stem = source.replaceAll('\\', '/').slice(0, -3)
-    for (const suffix of ['.js', '.js.map', '.d.ts', '.d.ts.map']) {
+    for (const suffix of ['.js', '.d.ts']) {
       allowed.add(`package/dist/${stem}${suffix}`)
     }
   }

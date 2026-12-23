@@ -463,9 +463,22 @@ pub fn buildMapping(comptime tolerance: f64, allocator: std.mem.Allocator, point
     return buildPolicy(true, true, true, tolerance, allocator, points, outer_len, hole_lens, null);
 }
 
+/// Whether the search must run out of work, whichever hole each step joins.
+/// Exact for holes of one size, so a face with too many costs nothing here.
+fn exceedsWork(outer_len: usize, hole_lens: []const usize) bool {
+    const least = std.mem.min(usize, hole_lens);
+    var ring = outer_len;
+    var work: usize = 0;
+    for (0..hole_lens.len) |joined| {
+        work +|= ring *| (hole_lens.len - joined) *| least;
+        ring +|= least + 2;
+    }
+    return work > max_work;
+}
+
 fn buildPolicy(comptime reference: bool, comptime reference_euclidean: bool, comptime require_reference_visibility: bool, comptime tolerance: f64, allocator: std.mem.Allocator, points: []const Point, outer_len: usize, hole_lens: []const usize, diverged: ?*bool) Error![]u32 {
     const cap = std.math.add(usize, points.len, std.math.mul(usize, hole_lens.len, 2) catch return error.MeshTooLarge) catch return error.MeshTooLarge;
-    if (cap > std.math.maxInt(u32)) return error.MeshTooLarge;
+    if (cap > std.math.maxInt(u32) or (hole_lens.len != 0 and exceedsWork(outer_len, hole_lens))) return error.MeshTooLarge;
     var work: usize = max_work;
     const loops = try validatedLoops(tolerance, allocator, points, outer_len, hole_lens, &work);
     defer allocator.free(loops);

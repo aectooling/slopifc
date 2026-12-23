@@ -1,7 +1,8 @@
 import { IfcReadViewError, acquireSelectedView, readViewError, type ViewSelection } from './read-view.js'
 import { withCleanup } from '../cleanup.js'
 import { dispatchTransform, transformMethods } from './transform.js'
-import { validateAttributeInput } from './edit-validation.js'
+import type { EditSchema } from './edit-schema.js'
+import { validateAttributeInput, type EditValidationContext } from './edit-validation.js'
 import { editIdentityCache, queueEditIdentityInvalidation } from './edit-identity-cache.js'
 import { editEntityId } from '../abi/edit-values.js'
 import { editProfilingEnabled, profileSync } from '../diagnostics/edit-profile.js'
@@ -10,16 +11,16 @@ import { findNamedProperty, findNamedProperties } from './property-lookup.js'
 import { editingCall } from '../abi/editing.js'
 import { ownProductAnchors } from '../snapshot/product-anchors.js'
 import { ownSemanticIndex } from '../tables/owned-semantic-index.js'
-import type { EnterEditingOptions, IfcRevisionChange, IfcEditingState, IfcAttributeEdit, IfcMutationResult } from '../snapshot/editing.types.js'
+import type { EnterEditingOptions, IfcRevisionChange } from '../snapshot/editing.types.js'
 import { createEntityStore } from './entities.js'
 import type { CurveQualityOptions } from './prepare-options.types.js'
-import { createGeometryBatchIterator, resolveBatchLimits } from './geometry-batches.js'
+import { createGeometryBatchIterator } from './geometry-batches.js'
 import type { IfcGeometryBatchIterator, IfcGeometryBatchOptions } from './geometry-batches.types.js'
-import { copyEditedOptions, createEditedGeometryIterator, editedGeometryAdmission, lastEditedGeometryStats, prepareEditedGeometry, validateEditedOptions } from './edited-geometry.js'
+import { createEditedGeometryIterator, editedGeometryAdmission, lastEditedGeometryStats, prepareEditedGeometry, pinCurrent } from './edited-geometry.js'
+import { copyEditedOptions, resolveBatchLimits, validateEditedOptions, assertPatchScene, copyRefreshOptions, copySceneOptions, nativePublishConsumed, copyStreamFrame, copyStreamOptions, resolveWindowBytes } from './geometry-options.js'
 import type { IfcGeometryPrepareOptions, IfcViewGeometryOptions, IfcEditedGeometryBatchOptions, IfcEditedGeometryIterator, IfcEditedGeometryOptions } from './edited-geometry.types.js'
-import { assertPatchScene, copyRefreshOptions, copySceneOptions, nativePublishConsumed, openGeometryRefreshScene, refreshEditedGeometry, sceneOf } from './geometry-refresh.js'
-import { copyStreamFrame, copyStreamOptions, createEditedGeometryStream, resolveWindowBytes } from './geometry-stream.js'
-import { pinCurrent } from './edited-geometry.js'
+import { openGeometryRefreshScene, refreshEditedGeometry, sceneOf } from './geometry-refresh.js'
+import { createEditedGeometryStream } from './geometry-stream.js'
 import type { IfcEditedGeometryStream, IfcEditedGeometryStreamOptions } from './geometry-stream.types.js'
 import {
   IfcClosedModelError,
@@ -34,6 +35,7 @@ import {
 } from '../errors.js'
 import { createMetadataTable } from '../tables/metadata-table.js'
 import { SealedMemory } from '../abi/memory-views.js'
+import { checkBatchOptions, checkOptionKeys, checkPrepareOptions, editedBatchKeys, editedPrepareKeys, editedStreamKeys, refreshKeys, refreshSceneKeys, viewGeometryKeys } from './option-keys.js'
 import { resolvePrepareOptions, type resolveGeometrySelection } from './prepare-options.js'
 import {
   PREPARE_FLAG_INCLUDE_SUBTYPES,
@@ -63,6 +65,7 @@ import type {
 import type { IfcRenderData } from '../tables/render-data.types.js'
 import { createSemanticRelationIndex } from '../tables/semantic-relation-index.js'
 import type { IfcSemanticRelationIndex } from '../tables/semantic-relation-index.types.js'
+import { modelFaults, readViewAccess, modelReadViewAccess, modelEditingControl, editingControls } from './model-access.js'
 
 export type {
   IfcModel,
@@ -299,6 +302,12 @@ export function createIfcModel(
     }
   }
   let entities: IfcEntityStore
+  let schemaTable: { value: EditSchema | undefined } | undefined
+  const editContext: EditValidationContext = {
+    get entities() { return entities },
+    schema: info.schema,
+    get table() { return (schemaTable ??= { value: requireRaw().editSchema(handle) }).value },
+  }
   const modelTransform: import('./transform.js').IfcTransformMethods = transformMethods(async call => dispatchTransform(model, call))
   const model = {
     ...modelTransform,
@@ -312,7 +321,7 @@ export function createIfcModel(
       typeIndex = base = undefined
       if (relocated) { valueOnlyEntries.clear(); wrapperGeneration++; observeMemory() }
       else refreshEditedInfo(operation)
-    }, () => ({ entities, schema: info.schema })),
+    }, () => editContext),
     getSchema() {
       assertReadable('model.getSchema()')
       return info.schema
@@ -488,6 +497,7 @@ export function createIfcModel(
       }
       const diagnostics = options.diagnostics ?? 'best_effort'
       if (!['best_effort', 'strict'].includes(diagnostics) || 'diagnosticCapacity' in options) throw new IfcInvalidArgumentError('geometry batches support best_effort/strict counters only')
+      checkBatchOptions(options)
       const limits = resolveBatchLimits(options)
       const resolved = resolvePrepareOptions({ render: { ...options, diagnostics }, metadata: false })
       checkCurveQuality(resolved.render?.curveQuality)
@@ -503,14 +513,15 @@ export function createIfcModel(
       }
     },
     prepareEditedGeometry(options: IfcGeometryPrepareOptions = {}) {
+      checkOptionKeys(options, editedPrepareKeys, 'prepareEditedGeometry()')
       const request = resolveEditedGeometry('prepareEditedGeometry()', options)
       const activeRaw = requireRaw()
       return prepareEditedGeometry(activeRaw, requireMemory(), handle, request.flags, request.ids, request.cap, request.expected, request.options.modelOrigin)
     },
     iterEditedGeometry(caller: IfcEditedGeometryBatchOptions = {}) {
+      checkOptionKeys(caller, editedBatchKeys, 'iterEditedGeometry()')
       const request = resolveEditedGeometry('iterEditedGeometry()', caller)
       const options = request.options
-      if (options.modelOrigin !== undefined) throw new IfcInvalidArgumentError('modelOrigin is not supported for iterEditedGeometry')
       const diagnostics = options.diagnostics ?? 'best_effort'
       if (!['best_effort', 'strict'].includes(diagnostics)) throw new IfcInvalidArgumentError('edited geometry batches support best_effort/strict counters only')
       const limits = resolveBatchLimits({ ...options, diagnostics })
@@ -526,8 +537,7 @@ export function createIfcModel(
     streamEditedGeometry(caller?: IfcEditedGeometryStreamOptions) {
       // The session's validator: options read once, frame entries finite numbers.
       const copied = copyStreamOptions(caller)
-      const scoped = copied as { expressIDs?: unknown; entityTypes?: unknown }
-      if (scoped.expressIDs !== undefined || scoped.entityTypes !== undefined) throw new IfcInvalidArgumentError('streamEditedGeometry() streams the full scene; use iterEditedGeometry() for a selection')
+      checkOptionKeys(copied, editedStreamKeys, 'streamEditedGeometry()')
       const frame = copied.frame === undefined ? undefined : copyStreamFrame(copied.frame)
       const { frame: _frame, windowBytes: callerWindow, ...rest } = copied
       const windowBytes = resolveWindowBytes(callerWindow)
@@ -566,6 +576,7 @@ export function createIfcModel(
     },
     openGeometryRefreshScene(caller: import('./geometry-refresh.types.js').IfcGeometryRefreshSceneOptions = {}) {
       const options = copySceneOptions(caller)
+      checkOptionKeys(options, refreshSceneKeys, 'openGeometryRefreshScene()')
       const { modelOrigin: _origin, sceneProducts: _products, cacheState: _cache, cacheBailedOut: _bailed, maxRequestBytes: _cap, ...render } = options
       const request = resolveEditedGeometry('openGeometryRefreshScene()', render)
       const activeRaw = requireRaw()
@@ -575,6 +586,7 @@ export function createIfcModel(
     refreshGeometry(scene: import('./geometry-refresh.types.js').IfcGeometryRefreshScene, caller: import('./geometry-refresh.types.js').IfcGeometryRefreshOptions = {}) {
       assertModelState(['open', 'sealed', 'editing'], 'refreshGeometry()')
       const options = copyRefreshOptions(caller)
+      checkOptionKeys(options, refreshKeys, 'refreshGeometry()')
       const activeRaw = requireRaw()
       if (!activeRaw.refreshSupported()) throw new IfcAbiError('WASM module does not support geometry refresh')
       if (activeBatchIterator) throw new IfcInvalidStateError('close the geometry batch iterator before refreshing geometry')
@@ -619,6 +631,7 @@ export function createIfcModel(
     async prepare(options: Parameters<IfcModel['prepare']>[0] = {}) {
       assertModelState(['open'], 'prepare()')
       if (activeBatchIterator) throw new IfcInvalidStateError('close the geometry batch iterator before prepare()')
+      checkPrepareOptions(options)
       const resolved = resolvePrepareOptions(options)
       checkCurveQuality(resolved.render?.curveQuality)
       const activeRaw = requireRaw()
@@ -984,7 +997,7 @@ export function createIfcModel(
           const staged = edits.map((edit, requestIndex) => {
             try {
               if (!Number.isInteger(edit.attribute) || edit.attribute < 0 || edit.attribute > 0xffffffff) throw new IfcInvalidArgumentError(typeof edit.attribute === 'string' ? 'Attribute is a name. Use setAttribute(id, name, value) instead of commit({attribute: name}).' : 'attribute must be u32. Use setAttribute(id, name, value) for named attributes.')
-              return { id: editEntityId(edit.expressID), attribute: edit.attribute, value: validateAttributeInput(edit.value, { entities, schema: info.schema }, edit.expressID, edit.attribute, requestIndex) }
+              return { id: editEntityId(edit.expressID), attribute: edit.attribute, value: validateAttributeInput(edit.value, editContext, edit.expressID, edit.attribute, requestIndex) }
             } catch (error) { return editErrorContext(error, { requestIndex }) }
           })
           activeRaw.editBegin(handle)
@@ -1141,16 +1154,6 @@ export function createIfcModel(
   return model
 }
 
-const modelFaults = new WeakMap<object, () => IfcAbiError | undefined>()
-const readViewAccess = new WeakMap<object, () => { raw: WasmRawApi; handle: number; memory: WebAssembly.Memory; hasActiveBatch: () => boolean }>()
-
-/** Internal seam for `core/read-view.ts`: the open model's raw adapter and handle. */
-export function modelReadViewAccess(model: object): { raw: WasmRawApi; handle: number; memory: WebAssembly.Memory; hasActiveBatch: () => boolean } {
-  const access = readViewAccess.get(model)
-  if (access === undefined) throw new IfcInvalidStateError('unknown model')
-  return access()
-}
-
 /** Prepare directly from the read-view registry in the owning session queue. */
 export function prepareSelectedViewGeometry(model: IfcModel, selection: ViewSelection | number, options: IfcViewGeometryOptions) {
   if (model.getState() === 'sealed') throw new IfcInvalidStateError('enter editing before preparing read-view geometry')
@@ -1158,9 +1161,7 @@ export function prepareSelectedViewGeometry(model: IfcModel, selection: ViewSele
   if (!raw.viewSupported()) throw new IfcReadViewError('unsupported', 'view: this WASM binary has no read-view exports')
   if (!raw.liveGeometrySupported()) throw new IfcAbiError('WASM module does not support edited geometry')
   if (hasActiveBatch()) throw new IfcInvalidStateError('close the geometry batch iterator before edited geometry')
-  const rawOptions = options as IfcEditedGeometryOptions
-  if (rawOptions.entityTypes !== undefined) throw new IfcInvalidArgumentError('entityTypes is not supported for prepareViewGeometry')
-  if (rawOptions.expectedRevision !== undefined) throw new IfcInvalidArgumentError('expectedRevision is not supported for prepareViewGeometry')
+  checkOptionKeys(options, viewGeometryKeys, 'prepareViewGeometry()')
   if (!Array.isArray(options.expressIDs)) throw new IfcInvalidArgumentError('view geometry requires expressIDs')
   const { resolved, cap } = validateEditedOptions(options)
   const ids = resolved.render && resolved.render.expressIDs
@@ -1175,11 +1176,6 @@ export function prepareSelectedViewGeometry(model: IfcModel, selection: ViewSele
   } catch (error) {
     throw readViewError(error)
   }
-}
-
-/** The trap that closed the model, if its WASM instance trapped. */
-export function modelFault(model: object): IfcAbiError | undefined {
-  return modelFaults.get(model)?.()
 }
 
 /** Open model plus the internal entity/query surface used by stores and snapshots. */
@@ -1227,28 +1223,4 @@ function createPreparedModel(
       semanticIndex = undefined
     },
   }
-}
-
-export interface ModelEditingControl {
-  rebindSessionPrepared(): IfcPreparedModel | undefined
-  /** Host-only check: plain reads must not query the edit ABI. */
-  hasPublishedEdits(): boolean
-  summary(): IfcRevisionChange
-  canClearHistory(): import('../snapshot/editing.types.js').IfcClearHistoryPreflight
-  mutate(operation: 'commit' | 'undo' | 'redo' | 'clearHistory', edits?: readonly IfcAttributeEdit[], beforeInvalidate?: () => void): IfcMutationResult
-  enter(options?: EnterEditingOptions, beforeRelease?: () => void): IfcSemanticRelationIndex | undefined
-  refresh(change: IfcRevisionChange, beforeInvalidate?: () => void, forceSemantics?: boolean, operation?: 'propertyValues' | 'commit' | 'undo' | 'redo' | 'clearHistory'): IfcSemanticRelationIndex | undefined
-  topologyGeneration(): number
-  index(): IfcSemanticRelationIndex
-  status(): IfcEditingState
-}
-const editingControls = new WeakMap<object, ModelEditingControl>()
-export function modelHasPublishedEdits(model: object): boolean {
-  return editingControls.get(model)?.hasPublishedEdits() ?? false
-}
-/** Internal session seam: callers must drain queries and own the render snapshot. */
-export function modelEditingControl(model: object): ModelEditingControl {
-  const control = editingControls.get(model)
-  if (!control) throw new IfcInvalidStateError('unknown model')
-  return control
 }

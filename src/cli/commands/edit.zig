@@ -46,11 +46,6 @@ fn codeName(status: Status) []const u8 {
 
 // ---------------------------------------------------------------- runner
 
-const Receipt = union(enum) {
-    path: *ne.path.Receipt,
-    save: *session.Save,
-};
-
 const Comparison = struct {
     job: *Result,
     next: ?compare_abi.Cursor = null,
@@ -62,8 +57,8 @@ pub const Runner = struct {
     schema: u32 = 0,
     /// `$name` aliases for created IDs; scoped to this invocation.
     ids: std.StringHashMapUnmanaged(u64) = .empty,
-    /// Owned save and path receipts named by `as`.
-    receipts: std.StringHashMapUnmanaged(Receipt) = .empty,
+    /// Owned receipts of buffered saves, named by `as`.
+    receipts: std.StringHashMapUnmanaged(*session.Save) = .empty,
     comparisons: std.StringHashMapUnmanaged(Comparison) = .empty,
     failure: ?Json = null,
     spec_message: ?[]const u8 = null,
@@ -71,10 +66,7 @@ pub const Runner = struct {
 
     pub fn deinit(self: *Runner) void {
         var it = self.receipts.valueIterator();
-        while (it.next()) |owned| switch (owned.*) {
-            .path => |r| abi.slopifc_native_edit_release_path_receipt(r),
-            .save => |s| abi.slopifc_native_edit_release_save(s),
-        };
+        while (it.next()) |owned| abi.slopifc_native_edit_release_save(owned.*);
         self.receipts.deinit(self.arena);
         var jobs = self.comparisons.valueIterator();
         while (jobs.next()) |comparison| comparison.job.release();
@@ -262,13 +254,10 @@ pub const Runner = struct {
         .{ .name = "enumeration_values", .fields = &.{ "type", "schema" } },
         .{ .name = "validate", .fields = &.{ "maxDiagnostics", "workBudget" } },
         .{ .name = "is_closed", .fields = &.{} },
-        .{ .name = "save", .fields = expected_only ++ &[_][]const u8{ "path", "noReplace", "as" } },
+        .{ .name = "save", .fields = expected_only ++ &[_][]const u8{ "path", "noReplace" } },
         .{ .name = "save_buffered", .fields = expected_only ++ &[_][]const u8{ "markSaved", "as" } },
         .{ .name = "mark_saved", .fields = expected_only ++ &[_][]const u8{"receipt"} },
         .{ .name = "release_save", .fields = &.{"receipt"} },
-        .{ .name = "mark_path_saved", .fields = &.{"receipt"} },
-        .{ .name = "path_publication_status", .fields = &.{"receipt"} },
-        .{ .name = "release_path_receipt", .fields = &.{"receipt"} },
         .{ .name = "end", .fields = &.{} },
         .{ .name = "close", .fields = &.{} },
     };
@@ -442,7 +431,7 @@ pub const Runner = struct {
         return if (view.integers) |ptr| ptr[0..view.count] else &.{};
     }
 
-    fn stateJson(self: *Runner, state: session.State) !Json {
+    fn stateJson(self: *Runner, state: session.State) !ObjectMap {
         var map: ObjectMap = .empty;
         try self.put(&map, "lifecycle", .{ .string = switch (state.lifecycle) {
             1 => "editing",
@@ -452,14 +441,13 @@ pub const Runner = struct {
         } });
         try self.put(&map, "dirty", .{ .bool = state.dirty != 0 });
         inline for (.{
-            .{ "revision", "revision" },                    .{ "saved_revision", "savedRevision" },
-            .{ "storage_generation", "storageGeneration" }, .{ "entity_count", "entityCount" },
-            .{ "slot_high_water", "slotHighWater" },        .{ "undo_count", "undoCount" },
-            .{ "redo_count", "redoCount" },                 .{ "history_bytes", "historyBytes" },
-            .{ "requested_bytes", "requestedBytes" },       .{ "peak_requested_bytes", "peakRequestedBytes" },
-            .{ "owner_generation", "ownerGeneration" },
+            .{ "revision", "revision" },                       .{ "saved_revision", "savedRevision" },
+            .{ "storage_generation", "storageGeneration" },    .{ "entity_count", "entityCount" },
+            .{ "slot_high_water", "slotHighWater" },           .{ "undo_count", "undoCount" },
+            .{ "redo_count", "redoCount" },                    .{ "requested_bytes", "requestedBytes" },
+            .{ "peak_requested_bytes", "peakRequestedBytes" }, .{ "owner_generation", "ownerGeneration" },
         }) |entry| try self.put(&map, entry[1], self.idString(@field(state, entry[0])));
-        return .{ .object = map };
+        return map;
     }
 
     fn changeJson(self: *Runner, change: session.Change) !Json {
@@ -480,7 +468,7 @@ pub const Runner = struct {
         const view = resultView(result);
         var map: ObjectMap = .empty;
         try self.put(&map, "contentRevision", self.idString(view.state.revision));
-        try self.put(&map, "editing", try self.stateJson(view.state));
+        try self.put(&map, "editing", .{ .object = try self.stateJson(view.state) });
         try self.put(&map, "change", try self.changeJson(view.change));
         if (helper) {
             var h: helpers.HelperView = .{};
@@ -874,7 +862,7 @@ pub const Runner = struct {
     // ------------------------------------------------ the operation table
 
     /// Runs one operation. A mutation with `"as": "name"` that reports a
-    /// `propertySetID` names it for `$name` in later operations (saves use
+    /// `propertySetID` names it for `$name` in later operations (buffered saves use
     /// `as` for their receipt instead).
     pub fn run(self: *Runner, op: Json) anyerror!Json {
         const value = try self.dispatch(op);
@@ -888,7 +876,7 @@ pub const Runner = struct {
         if (op != .object) return self.invalid("each operation must be an object", .{});
         const name = try self.text(try self.need(op, "op"), "op");
         try self.checkFields(op, name);
-        if (self.closed and !eql(name, "is_closed") and !eql(name, "path_publication_status") and !eql(name, "release_path_receipt") and !eql(name, "compare_page")) {
+        if (self.closed and !eql(name, "is_closed") and !eql(name, "compare_page")) {
             self.failure = try self.simpleError("closed_model");
             return error.EditRefused;
         }
@@ -1017,7 +1005,10 @@ pub const Runner = struct {
         if (eql(name, "get_state")) {
             try self.check(abi.slopifc_native_edit_get_state(m, &result, &err), err, result);
             defer abi.slopifc_native_edit_result_release(result.?);
-            return self.stateJson(resultView(result.?).state);
+            const view = resultView(result.?);
+            var map = try self.stateJson(view.state);
+            try self.put(&map, "historyBytes", self.idString(view.history_bytes));
+            return .{ .object = map };
         }
         if (eql(name, "get_change_summary")) {
             try self.check(abi.slopifc_native_edit_get_change_summary(m, &result, &err), err, result);
@@ -1167,37 +1158,16 @@ pub const Runner = struct {
         if (eql(name, "save")) return self.savePath(op);
         if (eql(name, "save_buffered")) return self.saveBuffered(op);
         if (eql(name, "mark_saved")) {
-            const held = try self.findReceipt(op, .save);
+            const alias = try self.text(try self.need(op, "receipt"), "receipt");
+            const held = self.receipts.get(alias) orelse return self.invalid("unknown receipt alias \"{s}\"", .{alias});
             var o = try self.callOptions(op);
-            try self.check(abi.slopifc_native_edit_mark_saved(m, held.save, &o, &err), err, null);
+            try self.check(abi.slopifc_native_edit_mark_saved(m, held, &o, &err), err, null);
             return .null;
         }
         if (eql(name, "release_save")) {
             const alias = try self.text(try self.need(op, "receipt"), "receipt");
             const removed = self.receipts.fetchRemove(alias) orelse return .{ .bool = false };
-            switch (removed.value) {
-                .save => |s| abi.slopifc_native_edit_release_save(s),
-                .path => |r| abi.slopifc_native_edit_release_path_receipt(r),
-            }
-            return .{ .bool = true };
-        }
-        if (eql(name, "mark_path_saved") or eql(name, "path_publication_status")) {
-            const held = try self.findReceipt(op, .path);
-            var o: abi.Options = .{};
-            var outcome: ?*ne.path.Outcome = null;
-            const status = if (eql(name, "mark_path_saved"))
-                abi.slopifc_native_edit_mark_path_saved(held.path, &o, &outcome, &err)
-            else
-                abi.slopifc_native_edit_path_publication_status(held.path, &o, &outcome, &err);
-            return self.publication(status, err, outcome, eql(name, "path_publication_status"));
-        }
-        if (eql(name, "release_path_receipt")) {
-            const alias = try self.text(try self.need(op, "receipt"), "receipt");
-            const removed = self.receipts.fetchRemove(alias) orelse return .{ .bool = false };
-            switch (removed.value) {
-                .path => |r| abi.slopifc_native_edit_release_path_receipt(r),
-                .save => |s| abi.slopifc_native_edit_release_save(s),
-            }
+            abi.slopifc_native_edit_release_save(removed.value);
             return .{ .bool = true };
         }
         if (eql(name, "end") or eql(name, "close")) {
@@ -1386,13 +1356,6 @@ pub const Runner = struct {
         defer page.?.release();
         comparison.next = if (page.?.view.final == 0) next else null;
         return self.parsed(page.?);
-    }
-
-    fn findReceipt(self: *Runner, op: Json, comptime kind: std.meta.Tag(Receipt)) !Receipt {
-        const alias = try self.text(try self.need(op, "receipt"), "receipt");
-        const found = self.receipts.get(alias) orelse return self.invalid("unknown receipt alias \"{s}\"", .{alias});
-        if (found != kind) return self.invalid("receipt \"{s}\" is not a {s} receipt", .{ alias, @tagName(kind) });
-        return found;
     }
 
     fn bootstrap(self: *Runner, op: Json) !Json {
@@ -1725,66 +1688,27 @@ pub const Runner = struct {
         no_replace: bool = false,
         expected_identity: ?*ne.path.PathIdentity = null,
         expected_digest: ?*const [32]u8 = null,
-        alias: ?[]const u8 = null,
     };
 
     fn savePath(self: *Runner, op: Json) !Json {
         var o = try self.callOptions(op);
         if (try self.flag(get(op, "noReplace"), "noReplace")) o.flags |= 2;
         const target_path = try self.text(try self.need(op, "path"), "path");
-        const alias = if (get(op, "as")) |a| try self.text(a, "as") else null;
-        return self.publishPath(.{ .path = target_path, .alias = alias }, &o);
+        return self.publishPath(.{ .path = target_path }, &o);
     }
 
-    /// Coordinated path publication; returns the outcome JSON or refuses.
+    /// Saves to a path; returns the outcome JSON or refuses.
     pub fn publishPath(self: *Runner, request: Publish, o: *abi.Options) !Json {
         var outcome: ?*ne.path.Outcome = null;
-        var installed: ?*ne.path.Receipt = null;
         var err: ?*NativeError = null;
         if (request.no_replace) o.flags |= 2;
-        const status = abi.slopifc_native_edit_save_publish_path_ex(self.owner, request.path.ptr, request.path.len, o, request.expected_identity, request.expected_digest, 0, &outcome, &installed, &err);
-        if (installed) |r| {
-            if (request.alias) |alias| {
-                if (self.receipts.fetchRemove(alias)) |old| switch (old.value) {
-                    .path => |p| abi.slopifc_native_edit_release_path_receipt(p),
-                    .save => |s| abi.slopifc_native_edit_release_save(s),
-                };
-                try self.receipts.put(self.arena, alias, .{ .path = r });
-            } else abi.slopifc_native_edit_release_path_receipt(r);
-        }
-        return self.publication(status, err, outcome, false);
-    }
-
-    fn publication(self: *Runner, status: Status, err: ?*NativeError, outcome: ?*ne.path.Outcome, observe: bool) !Json {
-        const json = if (outcome) |handle| blk: {
-            defer abi.slopifc_native_edit_path_outcome_release(handle);
-            var view: ne.path.View = .{};
-            _ = abi.slopifc_native_edit_path_outcome_view(handle, &view, @sizeOf(ne.path.View));
-            break :blk try self.outcomeJson(view);
-        } else null;
-        if (status == .ok or (observe and json != null and (status == .superseded or status == .destination_unverified))) {
-            if (err) |handle| abi.slopifc_native_edit_error_release(handle);
-            return json orelse .null;
-        }
-        self.failure = try errorJson(self, status, err);
-        if (json) |value| try self.failure.?.object.put(self.arena, "publication", value);
-        return error.EditRefused;
-    }
-
-    fn outcomeJson(self: *Runner, view: ne.path.View) !Json {
+        try self.check(abi.slopifc_native_edit_save_publish_path_ex(self.owner, request.path.ptr, request.path.len, o, request.expected_identity, request.expected_digest, 0, &outcome, &err), err, null);
+        defer abi.slopifc_native_edit_path_outcome_release(outcome);
+        var view: ne.path.View = .{};
+        _ = abi.slopifc_native_edit_path_outcome_view(outcome, &view, @sizeOf(ne.path.View));
         var map: ObjectMap = .empty;
-        try self.put(&map, "publication", .{ .string = switch (@backingInt(view.publication)) {
-            1 => "installed",
-            2 => "installed_not_acknowledged",
-            3 => "superseded",
-            4 => "current",
-            5 => "unverified",
-            else => "unknown",
-        } });
-        if (view.cause != 0) try self.put(&map, "cause", .{ .string = codeName(@fromBackingInt(@intCast(view.cause))) });
-        if (view.identity_strength != 0) try self.put(&map, "identityStrength", .{ .string = if (view.identity_strength == 1) "file_id" else "path_and_digest" });
+        try self.put(&map, "identityStrength", .{ .string = if (view.identity_strength == 1) "file_id" else "path_and_digest" });
         try self.put(&map, "revision", self.idString(view.revision));
-        try self.put(&map, "generation", self.idString(view.generation));
         try self.put(&map, "byteCount", self.idString(view.byte_count));
         const hex = std.fmt.bytesToHex(view.sha256, .lower);
         try self.put(&map, "sha256", .{ .string = try self.arena.dupe(u8, &hex) });
@@ -1810,7 +1734,7 @@ pub const Runner = struct {
             }
         }
         if (get(op, "as")) |alias| {
-            try self.receipts.put(self.arena, try self.text(alias, "as"), .{ .save = save.? });
+            try self.receipts.put(self.arena, try self.text(alias, "as"), save.?);
         } else abi.slopifc_native_edit_release_save(save);
         var map: ObjectMap = .empty;
         try self.put(&map, "length", .{ .integer = @intCast(data.len) });
@@ -2141,17 +2065,6 @@ fn report(ctx: Context, runner: *Runner, err: anyerror, index: ?usize) !void {
     }
 }
 
-/// Exit-status error for a refused publication, by its outcome.
-fn publicationError(runner: *Runner) anyerror {
-    const failure = runner.failure orelse return error.EditRefused;
-    const code = failure.object.get("code").?.string;
-    if (eql(code, "installed_not_acknowledged") or eql(code, "destination_unverified")) {
-        if (failure.object.get("publication") != null) return error.InstalledNotAcknowledged;
-    }
-    if (eql(code, "superseded")) return error.Superseded;
-    return error.NotInstalled;
-}
-
 fn openOwner(ctx: Context, runner: *Runner, path: []const u8) !*Owner {
     var owner: ?*Owner = null;
     var err: ?*NativeError = null;
@@ -2259,7 +2172,7 @@ fn finishBatch(ctx: Context, runner: *Runner, args: Arguments, operations: usize
     const value = runner.publishPath(publish.?, &options) catch |err| {
         if (err != error.EditRefused) return err;
         try report(ctx, runner, err, null);
-        return publicationError(runner);
+        return error.NotInstalled;
     };
     try summary.put(a, "publication", value);
     return writeJson(ctx, .{ .object = summary });
@@ -2430,13 +2343,8 @@ pub fn runSession(ctx: Context, iter: *ArgIterator) !void {
         } else |err| switch (err) {
             error.EditRefused => {
                 try line.put(a, "error", runner.failure orelse .null);
-                const publishing = eql(name, "save") or eql(name, "mark_path_saved");
-                const status = if (publishing) publicationError(&runner) else error.EditRefused;
-                // A save refused after installation still left its output.
-                if (eql(name, "save") and status == error.InstalledNotAcknowledged)
-                    try noteInstalled(&runner, &installed, index, failed != null, runner.failure.?.object.get("publication").?);
                 if (failed == null) {
-                    failed = status;
+                    failed = if (eql(name, "save")) error.NotInstalled else error.EditRefused;
                     failed_index = index;
                     failure = runner.failure orelse .null;
                 }

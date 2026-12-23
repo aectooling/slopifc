@@ -1,6 +1,6 @@
 import { profileSync, profileSample } from '../diagnostics/edit-profile.js'
-import { modelEditingControl } from '../core/model.js'
-import { SEMANTIC_EDGE_PROPERTY_DEFINITION, SEMANTIC_EDGE_TYPE_ASSIGNMENT } from '../abi/raw-api.js'
+import { modelEditingControl, modelReadViewAccess } from '../core/model-access.js'
+import { SEMANTIC_EDGE_PROPERTY_DEFINITION, SEMANTIC_EDGE_TYPE_ASSIGNMENT } from '../abi/constants.js'
 import type { IfcSemanticRelationIndex } from '../tables/semantic-relation-index.types.js'
 import type { IfcModel } from '../core/model.types.js'
 import type { IfcEntity } from '../core/entities.types.js'
@@ -8,7 +8,6 @@ import type { IfcValue } from '../core/values.types.js'
 import type { EditValue } from '../abi/edit-values.js'
 import { IfcInvalidArgumentError } from '../errors.js'
 import { editEntityId } from '../abi/edit-values.js'
-import { ifcAttributeIndex } from '../core/edit-validation.js'
 
 export type IfcEditableProperty = {
   set: number
@@ -115,7 +114,8 @@ function inspectEditingInner(model: IfcModel, data: { expressID: number | bigint
   const { counts, metrics } = ownership(model, index, modelEditingControl(model).topologyGeneration())
   const identity = [{ name: 'Name', attribute: 2 }, { name: 'Description', attribute: 3 }]
   if (entities.byType('IfcObject', { includeSubtypes: true }).has(data.expressID)) identity.push({ name: 'Object type', attribute: 4 })
-  const tag = ifcAttributeIndex(product.getTypeName(), 'Tag', model.getSchema())
+  const { raw, handle } = modelReadViewAccess(model)
+  const tag = get(product, 'Tag') && raw.attributeIndex(handle, raw.entityTypeID(handle, product.getEntityIndex()), 'Tag')
   if (tag !== undefined) identity.push({ name: 'Tag', attribute: tag })
   const definitions: { row: number; source: 'occurrence' | 'type' }[] = []
   const collect = (row: number, source: 'occurrence' | 'type') => index.edgesForEntityIndex(row)?.forEachTargetOfKind('property-definition', target => {

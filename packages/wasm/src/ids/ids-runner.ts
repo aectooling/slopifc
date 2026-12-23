@@ -1,6 +1,7 @@
 import { compileIds } from './ids-xml.js'
 import type { IdsOptions, IdsReportV1 } from './ids.types.js'
-import { modelReadViewAccess } from '../core/model.js'
+import { modelReadViewAccess } from '../core/model-access.js'
+import { checkOptionKeys, idsKeys } from '../core/option-keys.js'
 import { createSharedFlag, raiseSharedFlag } from '../core/compare.js'
 
 export interface IdsCall {
@@ -20,6 +21,7 @@ export async function runIds(
   input: string | Uint8Array,
   options: IdsOptions = {}
 ) {
+  checkOptionKeys(options, idsKeys, 'runIds()')
   const program = typeof input === 'string' ? compileIds(input) : new Uint8Array(input)
   const work = options.workBudget ?? 0xffffffffffffffffn
   if ((typeof work === 'number' && !Number.isSafeInteger(work)) || work < 0 || work > 0xffffffffffffffffn)

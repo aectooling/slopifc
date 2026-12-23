@@ -7,8 +7,9 @@
 > example uses only that public package.
 
 `src/slopifc/wasm_abi.zig` is the dedicated browser ABI. It compiles to
-`wasm32-freestanding` and uses `std.heap.wasm_allocator`; each opened package
-model gets an independent module instance and memory.
+`wasm32-freestanding`; each opened package model gets an independent module
+instance and memory. One heap (`src/slopifc/wasm/page_heap.zig`) serves the
+whole instance.
 
 ## Memory and errors
 
@@ -21,6 +22,9 @@ and may rise.
 - `initialMemoryPages` below the floor is raised to it.
 - `maximumMemoryPages` below the floor makes `createSlopIfc()` throw
   `IfcInvalidArgumentError` naming the required minimum.
+- Memory grows in steps of 1/16 of its current size (1 to 64 MiB), or by the
+  exact need when a step does not fit under the maximum. Freed pages are reused
+  for any later size, but an instance never returns memory to the host.
 - Without `maximumMemoryPages`, memory is capped at 65,535 pages, one page short
   of 4 GiB, so an overflow always traps.
 
@@ -71,7 +75,9 @@ Error reports describe work observed before the failure, potentially only a
 prefix of the model. Their counters do not mean an output file was produced.
 `diagnosticCapacity` defaults to zero (counters only); bounded detail records use
 decimal strings for IFC IDs. `truncated` describes missing detail records, not
-missing counters. Reports survive model closure and each conversion starts fresh.
+missing counters. A file with a damaged value, such as `nan`, converts only with
+`'best_effort'`, without the products that
+[need it](geometry-diagnostics.md#damaged-values). Reports survive model closure and each conversion starts fresh.
 Geometry options are invalid for IFC/JSON output. These opt-in calls require a
 WASM build with the additive reported-conversion and report-release exports; older artifacts produce
 a missing-export error rather than silently ignoring diagnostics.

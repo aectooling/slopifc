@@ -2,7 +2,8 @@ import { sessionClash } from './core/clash.js'
 import { prepareSelectedViewGeometry } from './core/model.js'
 import { dispatchTransform } from './core/transform.js'
 import { readEditContext, readPropertyScope } from './snapshot/edit-context.js'
-import { bootstrapSessionSource, dispatchSessionEdit, isSessionEditRead } from './snapshot/session-edit.js'
+import { isSessionEditRead } from './snapshot/session-edit.js'
+import { dispatchSessionEdit, bootstrapSessionSource } from './snapshot/session-edit-dispatch.js'
 import { dispatchReadView, readViewTransferables } from './core/read-view.js'
 import { compareCallDisposed, compareTransferables, dispatchCompare, releaseCompareOwner, type CompareCall } from './core/compare.js'
 import { dispatchIds } from './ids/ids-runner.js'
@@ -11,16 +12,18 @@ import { checkExpectedRevision } from './core/named-editor.js'
 import { profileSync, profileBytes } from './diagnostics/edit-profile.js'
 import { inspectEditing } from './snapshot/edit-inspection.js'
 import { buildEditLedger, buildEditLedgers, editLedgerElements, prepareEditLedger } from './snapshot/edit-ledger.js'
-import { modelEditingControl } from './core/model.js'
-import { nativePublishConsumed } from './core/geometry-refresh.js'
-import { withCallerSaveOwner } from './core/property-editor.js'
+import { modelEditingControl } from './core/model-access.js'
+import { nativePublishConsumed } from './core/geometry-options.js'
+import { withCallerSaveOwner } from './core/property-copies.js'
 import { driveDeleteIndex, yieldToEvents } from './core/delete-index.js'
 import { workerDeleteIndexPrepares } from './snapshot/worker-delete-index-controls.js'
 import type { IfcGeometryBatchIterator, IfcGeometryBatchMemory } from './core/geometry-batches.types.js'
 import type { GeometryReport } from './core/geometry-report.js'
 import { toRenderDataWire } from './snapshot/render-data-wire.js'
 import type { IfcModel, IfcPreparedModel } from './core/model.js'
-import type { CreateSlopIfcOptions, SlopIfcRuntime } from './core/runtime.js'
+import { createEngine } from './core/engine.js'
+import { SLOPIFC_VERSION } from './core/version.js'
+import type { CreateSlopIfcOptions, SlopIfcEngine } from './core/runtime.types.js'
 import {
   IfcInvalidStateError,
   IfcInvalidArgumentError,
@@ -55,7 +58,7 @@ const workerGlobal = self as unknown as {
   ) => void
 }
 
-let runtime: SlopIfcRuntime | undefined
+let runtime: SlopIfcEngine | undefined
 let model: IfcModel | undefined
 let prepared: IfcPreparedModel | undefined
 let resolver: IfcElementDataResolver | undefined
@@ -271,8 +274,7 @@ async function handleSession(
       if (maximumMemoryPages !== undefined) {
         createOptions.maximumMemoryPages = maximumMemoryPages
       }
-      const { createSlopIfc } = await import('./core/runtime.js')
-      runtime = await createSlopIfc(createOptions)
+      runtime = await createEngine(createOptions)
       const source = 'bootstrap' in message ? await bootstrapSessionSource(runtime, message.bootstrap) : undefined
       model = await runtime.open('source' in message ? message.source : source!, {
         ...(sourceName === undefined ? {} : { sourceName }),
@@ -934,4 +936,4 @@ workerGlobal.onmessage = (event) => {
   queue = queue.then(() => dispatch(message))
 }
 
-postResponse({ type: 'ready' })
+postResponse({ type: 'ready', version: SLOPIFC_VERSION })

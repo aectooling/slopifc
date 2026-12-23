@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""Load a local SlopIfc package in every kind of .NET host and print a table.
+
+Packs the project with the native libraries that are already staged (see
+build-dotnet-package --native-only) and publishes packages/dotnet/Consumer in each form.
+Runtime packs come from the NuGet cache or nuget.org. NativeAOT needs the platform's C++ linker.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+import time
+import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+FIXTURE = ROOT / "testdata/wall_with_opening.ifc"
+SUFFIX = ".exe" if os.name == "nt" else ""
+
+FSI = """#i "nuget: {feed}"
+#r "nuget: SlopIfc, {version}"
+open SlopIfc
+let model = IfcModel.Open(@"{fixture}")
+printfn "read %d entities" model.Count
+"""
+PWSH = """$ErrorActionPreference = 'Stop'
+Add-Type -Path '{package}/lib/net8.0/SlopIfc.dll'
+$model = [SlopIfc.IfcModel]::Open('{fixture}')
+"read $($model.Count) entities"
+"""
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--project", type=Path, default=ROOT / "packages/dotnet/SlopIfc/SlopIfc.csproj")
+    parser.add_argument("--work", type=Path, default=ROOT / ".build/hosts")
+    args = parser.parse_args()
+    work = args.work.resolve()
+    shutil.rmtree(work, ignore_errors=True)
+    feed = work / "feed"
+    feed.mkdir(parents=True)
+    # A new version each time, so that no cache can answer with an older package.
+    version = f"0.0.0-hosts{int(time.time())}"
+    env = os.environ | {"NUGET_PACKAGES": str(work / "cache"), "DOTNET_CLI_TELEMETRY_OPTOUT": "1"}
+    if os.name == "nt":
+        # The NativeAOT targets look for Visual Studio's linker with vswhere.
+        env["PATH"] += os.pathsep + str(Path(os.environ["ProgramFiles(x86)"]) / "Microsoft Visual Studio/Installer")
+    shared = Path(os.environ.get("NUGET_PACKAGES", Path.home() / ".nuget/packages"))
+    settings = ET.Element("configuration")
+    ET.SubElement(ET.SubElement(settings, "packageSources"), "add", key="local", value=str(feed))
+    ET.SubElement(ET.SubElement(settings, "fallbackPackageFolders"), "add", key="shared", value=str(shared))
+    ET.ElementTree(settings).write(work / "NuGet.Config", encoding="utf-8", xml_declaration=True)
+
+    def run(command: list[object], cwd: Path = work) -> str:
+        done = subprocess.run([str(part) for part in command], cwd=cwd, env=env, text=True, encoding="utf-8",
+                              errors="replace", stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=600)
+        if done.returncode:
+            raise RuntimeError(done.stdout.strip())
+        return done.stdout.strip()
+
+    run(["dotnet", "pack", args.project.resolve(), "-c", "Release", "-o", feed, f"-p:Version={version}"])
+    for native in args.project.parent.glob("runtimes/*/native/*"):
+        print(f"packed {native.relative_to(args.project.parent)}")
+    (work / "hosts.fsx").write_text(FSI.format(feed=feed.as_posix(), version=version, fixture=FIXTURE), encoding="utf-8")
+
+    def consumer(name: str, *options: str) -> str:
+        """Publish the consumer with these options and run what came out, from another directory."""
+        folder = work / name
+        shutil.copytree(ROOT / "packages/dotnet/Consumer", folder, ignore=shutil.ignore_patterns("bin", "obj"))
+        output = run(["dotnet", "publish", folder / "Consumer.csproj", "-c", "Release", "-o", folder / "out", "-v", "q",
+                      f"-p:SlopIfcVersion={version}", f"-p:FixturePath={FIXTURE}", *options])
+        warnings = {line.split(" [")[0] for line in output.splitlines() if "warning" in line}
+        result = run([folder / "out" / f"Consumer{SUFFIX}"])
+        return result + "".join(f"\n  {line}" for line in sorted(warnings))
+
+    def missing() -> str:
+        """Without the library, the error names the paths and the platform."""
+        folder = work / "framework"
+        for library in (folder / "out").rglob("*slopifc_native*"):
+            library.unlink()
+        try:
+            run([folder / "out" / f"Consumer{SUFFIX}"])
+        except RuntimeError as error:
+            text = str(error)
+            if "DllNotFoundException" in text and "Tried" in text and str(folder / "out") in text:
+                return "names the platform and the tried paths"
+            raise
+        raise RuntimeError("the consumer ran without a native library")
+
+    single = ("--use-current-runtime", "--self-contained", "-p:PublishSingleFile=true")
+    hosts = {
+        "dotnet run": lambda: run(["dotnet", "run", "--project", work / "run/Consumer.csproj", "-c", "Release",
+                                   f"-p:SlopIfcVersion={version}", f"-p:FixturePath={FIXTURE}"]),
+        "framework-dependent app": lambda: consumer("framework"),
+        "single file": lambda: consumer("single", *single),
+        "single file, self-extracting": lambda: consumer("extract", *single, "-p:IncludeNativeLibrariesForSelfExtract=true"),
+        "trimmed": lambda: consumer("trimmed", "--use-current-runtime", "--self-contained", "-p:PublishTrimmed=true"),
+        "NativeAOT": lambda: consumer("aot", "--use-current-runtime", "-p:PublishAot=true"),
+        "dotnet fsi": lambda: run(["dotnet", "fsi", work / "hosts.fsx"]),
+    }
+    shutil.copytree(ROOT / "packages/dotnet/Consumer", work / "run", ignore=shutil.ignore_patterns("bin", "obj"))
+
+    def attempt(host) -> tuple[bool, str]:
+        try:
+            return True, host()
+        except (RuntimeError, subprocess.TimeoutExpired, OSError) as error:
+            return False, str(error)
+
+    with ThreadPoolExecutor(3) as pool:
+        results = dict(zip(hosts, pool.map(attempt, hosts.values())))
+    # These two use what the hosts above left: the package in the cache, and a published application.
+    package = work / "cache/slopifc" / version
+    (work / "hosts.ps1").write_text(PWSH.format(package=package, fixture=FIXTURE), encoding="utf-8")
+    results["pwsh Add-Type"] = attempt(lambda: run(["pwsh", "-NoProfile", "-File", work / "hosts.ps1"]))
+    results["library missing"] = attempt(missing)
+    for name, (passed, text) in results.items():
+        lines = [line for line in text.splitlines() if line.strip()]
+        shown = lines if passed else [line for line in lines if "xception" in line or "error" in line][:3] or lines[-3:]
+        print(f"{'ok  ' if passed else 'FAIL'} {name}: " + "\n     ".join(line.strip()[:300] for line in shown))
+    return 0 if all(passed for passed, _ in results.values()) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

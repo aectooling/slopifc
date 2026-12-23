@@ -8,7 +8,7 @@ namespace SlopIfc;
 
 /// <summary>The identity of an open file, read from its handle rather than a path: Windows'
 /// <c>FILE_ID_INFO</c> (volume serial number and 128-bit file ID, the same 24 bytes the native
-/// coordinator keys entries by) and the handle's final path. Null where the platform or provider
+/// library compares files by) and the handle's final path. Null where the platform or provider
 /// gives none.</summary>
 internal static partial class FileHandleIdentity
 {
@@ -106,16 +106,6 @@ public sealed partial class IfcModel
             Native.Check(Native.OpenBytes((byte*)data, (ulong)length, out var handle)); // Native copies the bytes.
             return new IfcModel(handle);
         }, out sha256, out read);
-}
-
-public sealed partial class IfcEditBase
-{
-    /// <summary>Opens and freezes the bytes of an already open file, as <see cref="IfcModel.OpenHeld"/>
-    /// reads them, without an eager reader: the base holds the only parsed copy of the source.</summary>
-    internal static unsafe IfcEditBase OpenHeld(FileStream source, out byte[] sha256, out HeldRead read,
-        IfcEditBaseOptions? options = null, CancellationToken cancellationToken = default) =>
-        HeldBytes.Open(source, (data, length) => Open((byte*)data, (ulong)length, fromPath: false, options, cancellationToken),
-            out sha256, out read);
 }
 
 /// <summary>Reads the bytes of an already open file for a parser and hashes exactly those bytes.

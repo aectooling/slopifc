@@ -42,8 +42,9 @@
  * engine job to completion), its replies are discarded by the SDK, and once
  * the message has arrived the same contract holds.
  */
+import { checkCompareRequest } from './option-keys.js'
 import { IfcError, IfcInvalidArgumentError, IfcInvalidStateError } from '../errors.js'
-import { modelReadViewAccess } from './model.js'
+import { modelReadViewAccess } from './model-access.js'
 import type { IfcCompareAdmission, IfcCompareReservation } from './compare-admission.js'
 import { acquireSelectedView, copyViewSelection, decodeReadViewInfo, IfcReadViewError, type IfcSessionReadView, type IfcViewSelector, type IfcViewStamp, type ViewSelection } from './read-view.js'
 
@@ -213,7 +214,8 @@ function count(value: unknown, what: string, max = Number.MAX_SAFE_INTEGER): num
 }
 
 /** Validate and copy options into the wire form. Throws before any I/O. */
-export function encodeCompareOptions(options: IfcCompareOptions): CompareRunWire {
+export function encodeCompareOptions(options: IfcSessionCompareRequest | IfcFileCompareRequest): CompareRunWire {
+  checkCompareRequest(options)
   const version: unknown = options.version
   if (version !== undefined && version !== 1) throw new IfcCompareError('unsupported_version', `compare: UnsupportedVersion (${String(version)})`)
   const mode: unknown = options.mode ?? 'semantic'
@@ -422,7 +424,6 @@ export interface IfcCompareOwnerStats {
   readonly stores: number
   readonly jobs: number
   readonly regionBytes: number
-  readonly freeRegionBytes: number
   readonly indexBytes: number
   readonly jobBytes: number
   /** Owner linear memory, in bytes. */
@@ -489,8 +490,8 @@ function decodeOwnerStats(bytes: Uint8Array, memoryBytes: number): IfcCompareOwn
   const word = (offset: number) => Number(view.getBigUint64(offset, true))
   return {
     stores: view.getUint32(8, true), jobs: view.getUint32(12, true),
-    regionBytes: word(16), freeRegionBytes: word(24), indexBytes: word(32), jobBytes: word(40),
-    memoryBytes, storesOpened: word(56), jobsRun: word(64), jobsCancelled: word(72), refusedCapacity: word(80),
+    regionBytes: word(16), indexBytes: word(24), jobBytes: word(32),
+    memoryBytes, storesOpened: word(48), jobsRun: word(56), jobsCancelled: word(64), refusedCapacity: word(72),
   }
 }
 

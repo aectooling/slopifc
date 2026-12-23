@@ -1,4 +1,5 @@
-import type { CreateSlopIfcOptions, IfcSource, SlopIfcRuntime } from '../core/runtime.js'
+import { createEngine } from '../core/engine.js'
+import type { CreateSlopIfcOptions, IfcSource, SlopIfcEngine } from '../core/runtime.types.js'
 import type {
   IfcModel,
   IfcModelAccess,
@@ -44,7 +45,7 @@ function createProgressReporter(
 }
 
 async function prepareSnapshotOnRuntimeWithProgress(
-  runtime: SlopIfcRuntime,
+  runtime: SlopIfcEngine,
   input: IfcSource,
   options: PrepareSnapshotOptions,
   report: ProgressReporter,
@@ -69,7 +70,7 @@ async function prepareSnapshotOnRuntimeWithProgress(
  * release the parser. Prefer {@link SlopIfcRuntime.prepareSnapshot}.
  */
 export async function prepareSnapshotOnRuntime(
-  runtime: SlopIfcRuntime,
+  runtime: SlopIfcEngine,
   input: IfcSource,
   options: PrepareSnapshotOptions = {},
 ) {
@@ -140,7 +141,9 @@ async function prepareSessionSnapshotWithProgress(
     includeLevels = false,
     includeProductStructure = false,
     includeElementData = false,
-    ...prepareOptions
+    render,
+    metadata: projection,
+    semanticIndex: wantsSemanticIndex,
   } = options
   const lengthScale = includeGridAxes || includeLevels
     ? resolveLengthScale(model)
@@ -149,9 +152,11 @@ async function prepareSessionSnapshotWithProgress(
     || Boolean(includeProductStructure)
     || includeElementData
   report('preparing', model)
+  // Only what prepare() knows: the caller's options also say where the WASM is.
   const prepared = await model.prepare({
-    ...prepareOptions,
-    semanticIndex: prepareOptions.semanticIndex ?? needsSemanticIndex,
+    ...(render === undefined ? {} : { render }),
+    ...(projection === undefined ? {} : { metadata: projection }),
+    semanticIndex: wantsSemanticIndex ?? needsSemanticIndex,
   })
   try {
     const semanticIndex = prepared.getSemanticIndex()
@@ -262,8 +267,6 @@ export async function prepareSnapshotLocal(
   } = options
   const report = createProgressReporter(onProgress)
   report('initializing')
-  // Dynamic import breaks the runtime ↔ prepare-snapshot cycle.
-  const { createSlopIfc } = await import('../core/runtime.js')
   const createOptions: CreateSlopIfcOptions = {}
   if (wasmModule !== undefined) createOptions.wasmModule = wasmModule
   if (wasmUrl !== undefined) createOptions.wasmUrl = wasmUrl
@@ -275,7 +278,7 @@ export async function prepareSnapshotLocal(
   if (maximumMemoryPages !== undefined) {
     createOptions.maximumMemoryPages = maximumMemoryPages
   }
-  const runtime = await createSlopIfc(createOptions)
+  const runtime = await createEngine(createOptions)
   return prepareSnapshotOnRuntimeWithProgress(runtime, input, {
     ...prepareOptions,
     ...(includeGridAxes === undefined ? {} : { includeGridAxes }),

@@ -135,25 +135,22 @@ public static class IfcClashDetector
         var a = setA?.ToArray();
         var b = setB?.ToArray();
         native.SetFlags = (a is null ? 0u : 1) | (b is null ? 0u : 2);
-        return source is null ? Run(null, geometry, native, a, b, cancellationToken)
-            : source.WithHandle(handle => Run(handle, geometry, native, a, b, cancellationToken));
+        if (source is null) return Run(0, geometry, native, a, b, cancellationToken);
+        using var lease = source.Lease();
+        return Run(lease.Pointer, geometry, native, a, b, cancellationToken);
     }
 
-    private static unsafe IfcClashReport Run(ModelHandle? file, IfcPreparedGeometry geometry, NativeClashOptions options,
+    private static unsafe IfcClashReport Run(nint file, IfcPreparedGeometry geometry, NativeClashOptions options,
         ulong[]? a, ulong[]? b, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        using var scope = new NativeCancellationScope(cancellationToken);
-        var cancellation = scope.Handle;
+        using var cancellation = new NativeCancellationScope(cancellationToken);
         nint report;
         fixed (ulong* setA = a) fixed (ulong* setB = b)
         {
             options.SetA = (nint)setA; options.SetACount = (ulong)(a?.Length ?? 0);
             options.SetB = (nint)setB; options.SetBCount = (ulong)(b?.Length ?? 0);
-            var status = file is null
-                ? ClashNative.DetectBare(0, geometry.Handle, in options, cancellation, out report)
-                : ClashNative.Detect(file, geometry.Handle, in options, cancellation, out report);
-            Native.Check(status, cancellationToken);
+            Native.Check(ClashNative.Detect(file, geometry.Handle, in options, cancellation.Pointer, out report), cancellationToken);
         }
         try
         {
@@ -172,16 +169,6 @@ public sealed partial class IfcModel
     {
         using var geometry = PrepareGeometry(null, cancellationToken);
         return IfcClashDetector.Detect(geometry, this, setA, setB, options, cancellationToken);
-    }
-
-    internal T WithHandle<T>(Func<ModelHandle, T> read)
-    {
-        lock (gate)
-        {
-            using var lease = new HandleLease(handle);
-            CheckOpen();
-            return read(handle);
-        }
     }
 }
 
@@ -218,11 +205,7 @@ internal struct NativeClashOptions
 internal static partial class ClashNative
 {
     [LibraryImport(Native.Library, EntryPoint = "slopifc_native_clash_detect")]
-    internal static partial uint Detect(ModelHandle file, GeometryHandle geometry, in NativeClashOptions options,
-        CancellationHandle token, out nint report);
-    [LibraryImport(Native.Library, EntryPoint = "slopifc_native_clash_detect")]
-    internal static partial uint DetectBare(nint file, GeometryHandle geometry, in NativeClashOptions options,
-        CancellationHandle token, out nint report);
+    internal static partial uint Detect(nint file, GeometryHandle geometry, in NativeClashOptions options, nint token, out nint report);
     [LibraryImport(Native.Library, EntryPoint = "slopifc_native_clash_report_json")]
     internal static partial uint ReportJson(nint report, out NativeText text);
     [LibraryImport(Native.Library, EntryPoint = "slopifc_native_clash_report_close")]

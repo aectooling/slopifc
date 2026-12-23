@@ -1,5 +1,6 @@
 //! Owner-local native edit state. Core pointers only escape behind this owner's lock.
 const std = @import("std");
+const builtin = @import("builtin");
 const records = @import("parser/record_store.zig");
 const edit = @import("edit/overlay.zig");
 const writer = @import("edit/writer.zig");
@@ -10,7 +11,9 @@ pub const pins = @import("edit/pin.zig");
 const compare = @import("native_edit_compare.zig");
 pub const point_table = @import("edit/points.zig");
 
-pub const a = std.heap.c_allocator;
+pub const a = if (builtin.is_test) test_heap.allocator() else std.heap.c_allocator;
+/// Lets a test fail the nth allocation from here on.
+pub var test_heap: std.testing.FailingAllocator = .init(std.heap.c_allocator, .{});
 pub const io = std.Io.Threaded.global_single_threaded.io();
 
 /// OS entropy for native owners. Use this, not `io.randomSecure`.
@@ -176,7 +179,6 @@ pub const State = extern struct {
     slot_high_water: u64 = 0,
     undo_count: u64 = 0,
     redo_count: u64 = 0,
-    history_bytes: u64 = 0,
     requested_bytes: u64 = 0,
     peak_requested_bytes: u64 = 0,
     owner_generation: u64 = 0,
@@ -216,6 +218,9 @@ pub const ResultView = extern struct {
     change: Change = .{},
     preflight: edit.EditOverlay.ClearPreflight = .{},
     bytes: Bytes = .{},
+    /// get_state only: the count walks every transaction and live row, too
+    /// slow to repeat for each edit of a long session.
+    history_bytes: u64 = 0,
 };
 
 pub const Cursor = extern struct {
@@ -343,7 +348,6 @@ pub const Result = struct {
 
 pub const Owner = struct {
     refs: RefCount = .{},
-    weak_refs: RefCount = .{},
     mutex: std.Io.Mutex = .init,
     budget: Budget,
     generation: u64,
@@ -352,6 +356,8 @@ pub const Owner = struct {
     order: []u32 = &.{},
     overlay: edit.EditOverlay = undefined,
     last_change: ?*Result = null,
+    /// The row `dirty` last found changed; only a place to look first.
+    changed_row: ?u32 = null,
     reader: read.Reader = undefined,
     overlay_source: @import("semantic/reader.zig").OverlaySource = undefined,
     prepared_semantics: ?semantic.Context = null,
@@ -386,6 +392,8 @@ pub const Owner = struct {
     /// list in one overlay transaction. Helpers then stage into that
     /// transaction instead of beginning and publishing their own.
     staging: bool = false,
+    /// While staging: the relationships consecutive property commands share.
+    memberships: ?*@import("edit/properties.zig").Memberships = null,
     /// E2 lifecycle (`SLOPIFC_EDIT_LIFECYCLE_FROZEN`): set once under the
     /// lock by freeze_base or apply_edit_list. Every mutator then refuses.
     frozen: bool = false,
@@ -498,21 +506,6 @@ pub const Owner = struct {
     pub fn retain(self: *Owner) void {
         self.refs.retain();
     }
-    /// A path receipt keeps the allocation alive, while only strong
-    /// references keep the record store and overlay alive.
-    pub fn retainWeak(self: *Owner) void {
-        self.weak_refs.retain();
-    }
-    pub fn releaseWeak(self: *Owner) void {
-        if (self.weak_refs.drop()) a.destroy(self);
-    }
-    pub fn tryRetain(self: *Owner) bool {
-        var count = self.refs.count.load(.acquire);
-        while (count != 0) {
-            count = self.refs.count.cmpxchgWeak(count, count + 1, .acquire, .monotonic) orelse return true;
-        }
-        return false;
-    }
     pub fn release(self: *Owner) void {
         if (!self.refs.drop()) return;
         if (self.last_change) |result| result.release();
@@ -525,7 +518,7 @@ pub const Owner = struct {
         self.overlay.deinit();
         if (self.store_owner) |frozen_base| {
             std.debug.assert(self.budget.live == 0);
-            self.releaseWeak();
+            a.destroy(self);
             frozen_base.release();
             return;
         }
@@ -538,7 +531,7 @@ pub const Owner = struct {
         self.store.deinit();
         std.debug.assert(self.budget.live == 0);
         if (self.attach_release) |callback| callback(self.attach_context);
-        self.releaseWeak();
+        a.destroy(self);
     }
     fn releaseHelpers(self: *Owner) void {
         const allocator = self.budget.allocator();
@@ -590,12 +583,23 @@ pub const Owner = struct {
         if (storage != self.overlay.storage_generation) return error.RevisionChanged;
     }
     pub fn savePoint(self: *Owner) !void {
+        self.commitSavePoint(try self.prepareSavePoint());
+    }
+    pub const SavePoint = struct { generation: u64, states: edit.EditOverlay.SavedStates };
+    /// Everything about a save point that can fail. The caller keeps the lock
+    /// until it commits or drops the result.
+    pub fn prepareSavePoint(self: *Owner) !SavePoint {
         // A frozen model's saved revision never moves.
         if (self.frozen) return error.Frozen;
-        if (self.overlay.pending != null) return error.TransactionActive;
         const generation = try self.points.nextSaveGeneration();
-        try self.overlay.savePoint();
-        if (self.points.startAcknowledgement(self.stampLocked(), generation)) self.points.captureSaved(self.pinHost());
+        return .{ .generation = generation, .states = try self.overlay.prepareSavePoint() };
+    }
+    pub fn dropSavePoint(self: *Owner, point: *SavePoint) void {
+        point.states.deinit(self.budget.allocator());
+    }
+    pub fn commitSavePoint(self: *Owner, point: SavePoint) void {
+        self.overlay.commitSavePoint(point.states);
+        if (self.points.startAcknowledgement(self.stampLocked(), point.generation)) self.points.captureSaved(self.pinHost());
     }
 
     pub fn cursor(self: *const Owner) Cursor {
@@ -748,7 +752,6 @@ pub const Owner = struct {
             .slot_high_water = overlay.slotHighWater(),
             .undo_count = overlay.cursor,
             .redo_count = overlay.timeline.items.len - overlay.cursor,
-            .history_bytes = overlay.nativeHistoryBytes(),
             .requested_bytes = self.budget.live,
             .peak_requested_bytes = self.budget.peak,
             .owner_generation = self.generation,
@@ -763,19 +766,40 @@ pub const Owner = struct {
         if (!o.dirty()) return false;
         const base_model = self.base();
         if (o.headerChanged(base_model, o.saved_header)) return true;
+        // After a save most touched rows match it, so try the row that last
+        // differed first. The hint is always re-checked, never trusted.
+        if (self.changed_row) |row| if (self.rowChanged(row)) return true;
         var changed = o.touched_map.keyIterator();
-        while (changed.next()) |row| if (self.rowChanged(row.*)) return true;
-        for (0..o.appended.items.len) |i| if (self.rowChanged(o.ordinaryRow(@intCast(i)))) return true;
-        for (o.bulk_batches.items) |batch| {
+        while (changed.next()) |row| if (self.rowChanged(row.*)) {
+            return self.differsAt(row.*);
+        };
+        // Newest first: the oldest rows are the ones a save already covers.
+        var i = o.appended.items.len;
+        while (i != 0) {
+            i -= 1;
+            const row = o.ordinaryRow(@intCast(i));
+            if (self.rowChanged(row)) return self.differsAt(row);
+        }
+        i = o.bulk_batches.items.len;
+        while (i != 0) {
+            i -= 1;
+            const batch = o.bulk_batches.items[i];
             if (batch.live == batch.saved) continue;
             // One side is inactive. Almost always the first row differs.
-            for (0..batch.ids.count) |offset| if (self.rowChanged(batch.first_row + @as(u32, @intCast(offset)))) return true;
+            for (0..batch.ids.count) |offset| {
+                const row = batch.first_row + @as(u32, @intCast(offset));
+                if (self.rowChanged(row)) return self.differsAt(row);
+            }
         }
         var overrides = o.bulk_overrides.keyIterator();
-        while (overrides.next()) |row| if (self.rowChanged(row.*)) return true;
+        while (overrides.next()) |row| if (self.rowChanged(row.*)) return self.differsAt(row.*);
         var saved = o.saved_states.keyIterator();
-        while (saved.next()) |row| if (row.* >= o.base_rows and o.bulkAt(row.*) != null and self.rowChanged(row.*)) return true;
+        while (saved.next()) |row| if (row.* >= o.base_rows and o.bulkAt(row.*) != null and self.rowChanged(row.*)) return self.differsAt(row.*);
         return false;
+    }
+    fn differsAt(self: *Owner, row: u32) bool {
+        self.changed_row = row;
+        return true;
     }
     fn rowChanged(self: *Owner, row: u32) bool {
         const o = &self.overlay;
@@ -974,10 +998,9 @@ pub const Save = struct {
     status: enum { ready, pending, delivered, acknowledged, failed } = .ready,
     ordinal: u64 = 0,
     final: bool = false,
-    path_bound: bool,
 
     /// Caller holds the owner lock.
-    pub fn begin(owner: *Owner, expected: ?u64, token: ?*Cancellation, chunk_size: usize, path_bound: bool) !*Save {
+    pub fn begin(owner: *Owner, expected: ?u64, token: ?*Cancellation, chunk_size: usize) !*Save {
         try owner.checkOpen();
         try owner.checkRevision(expected);
         try Cancellation.check(token);
@@ -995,7 +1018,6 @@ pub const Save = struct {
             .length = pull.layout.length,
             .chunk_size = chunk_size,
             .pull = pull,
-            .path_bound = path_bound,
         };
         return self;
     }
@@ -1075,9 +1097,8 @@ pub const Save = struct {
         if (self.final) self.dropPull();
     }
     /// Caller holds the owner lock. A retryable failure leaves delivery intact.
-    pub fn mark(self: *Save, expected: ?u64, path_bound: bool) !void {
+    pub fn mark(self: *Save, expected: ?u64) !void {
         try self.owner.checkOpen();
-        if (self.path_bound != path_bound) return error.WrongSaveKind;
         if (self.revoked.load(.acquire)) return error.SaveReleased;
         try self.checkCurrent();
         try self.owner.checkRevision(expected);
@@ -1110,6 +1131,7 @@ pub fn readSource(owner: *Owner, path: []const u8, token: ?*Cancellation) ![]u8 
     const file = try std.Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);
     const stat = try file.stat(io);
+    if (stat.kind == .directory) return error.IsDir;
     if (stat.kind != .file) return error.InvalidArgument;
     if (stat.size > std.math.maxInt(u32)) return error.ResourceLimit;
     const allocator = owner.budget.allocator();

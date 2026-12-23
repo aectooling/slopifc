@@ -61,47 +61,36 @@ internal sealed class CancellationHandle : Microsoft.Win32.SafeHandles.SafeHandl
     internal CancellationHandle(nint value) : base(true) => SetHandle(value);
     protected override bool ReleaseHandle() { Native.CancellationClose(handle); return true; }
 }
-/// <summary>A native cancellation token that a managed token requests, for the scope of one call.</summary>
-internal sealed class NativeCancellationScope : IDisposable
+/// <summary>A native cancellation token that a managed token requests, for the scope of one call.
+/// <see cref="Pointer"/> is null when the managed token cannot be cancelled.</summary>
+internal readonly struct NativeCancellationScope : IDisposable
 {
     private readonly CancellationTokenRegistration registration;
-    internal CancellationHandle Handle { get; }
+    private readonly CancellationHandle? handle;
+    internal nint Pointer => handle?.DangerousGetHandle() ?? 0;
     internal NativeCancellationScope(CancellationToken token)
     {
+        if (!token.CanBeCanceled) return;
         Native.Check(Native.CancellationCreate(out var pointer));
-        Handle = new CancellationHandle(pointer);
-        registration = token.Register(static state => Native.CancellationRequest((CancellationHandle)state!), Handle);
+        handle = new CancellationHandle(pointer);
+        registration = token.Register(static state => Native.CancellationRequest((CancellationHandle)state!), handle);
     }
-    public void Dispose() { registration.Dispose(); Handle.Dispose(); }
+    public void Dispose() { registration.Dispose(); handle?.Dispose(); }
 }
-// Retain the parser across independent SafeHandle finalization order.
-internal sealed class SemanticContextHandle : Microsoft.Win32.SafeHandles.SafeHandleZeroOrMinusOneIsInvalid
+/// <summary>A native semantic or analytic context. It keeps the parser open, whatever the order of finalizers.</summary>
+internal sealed class ContextHandle : Microsoft.Win32.SafeHandles.SafeHandleZeroOrMinusOneIsInvalid
 {
     private readonly HandleLease fileLease;
-    internal SemanticContextHandle(nint value, ModelHandle file) : base(true)
+    private readonly Action<nint> close;
+    internal ContextHandle(nint value, ModelHandle file, Action<nint> close) : base(true)
     {
+        this.close = close;
         fileLease = new(file);
         SetHandle(value);
     }
     protected override bool ReleaseHandle()
     {
-        Native.SemanticContextClose(handle);
-        fileLease.Dispose();
-        return true;
-    }
-}
-
-internal sealed class AnalyticContextHandle : Microsoft.Win32.SafeHandles.SafeHandleZeroOrMinusOneIsInvalid
-{
-    private readonly HandleLease fileLease;
-    internal AnalyticContextHandle(nint value, ModelHandle file) : base(true)
-    {
-        fileLease = new(file);
-        SetHandle(value);
-    }
-    protected override bool ReleaseHandle()
-    {
-        Native.AnalyticContextClose(handle);
+        close(handle);
         fileLease.Dispose();
         return true;
     }
@@ -113,27 +102,27 @@ internal static partial class Native
     [LibraryImport(Library, EntryPoint = "slopifc_native_open_bytes")]
     internal static unsafe partial uint OpenBytes(byte* bytes, ulong length, out nint model);
     [LibraryImport(Library, EntryPoint = "slopifc_native_count")]
-    internal static partial uint Count(ModelHandle model, out ulong count);
+    internal static partial uint Count(nint model, out ulong count);
     [LibraryImport(Library, EntryPoint = "slopifc_native_type_counts")]
-    internal static unsafe partial uint TypeCounts(ModelHandle model, NativeTypeCount* output, ulong capacity, out ulong required);
+    internal static unsafe partial uint TypeCounts(nint model, NativeTypeCount* output, ulong capacity, out ulong required);
     [LibraryImport(Library, EntryPoint = "slopifc_native_schema")]
-    internal static partial uint Schema(ModelHandle model, out NativeText text);
+    internal static partial uint Schema(nint model, out NativeText text);
     [LibraryImport(Library, EntryPoint = "slopifc_native_entity_at")]
-    internal static partial uint EntityAt(ModelHandle model, ulong index, out NativeEntity entity);
+    internal static partial uint EntityAt(nint model, ulong index, out NativeEntity entity);
     [LibraryImport(Library, EntryPoint = "slopifc_native_entity")]
-    internal static partial uint Entity(ModelHandle model, ulong id, out NativeEntity entity);
+    internal static partial uint Entity(nint model, ulong id, out NativeEntity entity);
     [LibraryImport(Library, EntryPoint = "slopifc_native_by_guid")]
-    internal static unsafe partial uint ByGuid(ModelHandle model, byte* guid, ulong length, out ulong id);
+    internal static unsafe partial uint ByGuid(nint model, byte* guid, ulong length, out ulong id);
     [LibraryImport(Library, EntryPoint = "slopifc_native_is_a")]
-    internal static unsafe partial uint IsA(ModelHandle model, ulong id, byte* name, ulong length, out uint result);
+    internal static unsafe partial uint IsA(nint model, ulong id, byte* name, ulong length, out uint result);
     [LibraryImport(Library, EntryPoint = "slopifc_native_attribute_name")]
-    internal static partial uint AttributeName(ModelHandle model, ulong id, ulong index, out NativeText text);
+    internal static partial uint AttributeName(nint model, ulong id, ulong index, out NativeText text);
     [LibraryImport(Library, EntryPoint = "slopifc_native_value")]
-    internal static unsafe partial uint Value(ModelHandle model, ulong id, ulong* path, ulong length, out NativeValue value);
+    internal static unsafe partial uint Value(nint model, ulong id, ulong* path, ulong length, out NativeValue value);
     [LibraryImport(Library, EntryPoint = "slopifc_native_query_type")]
-    internal static unsafe partial uint QueryType(ModelHandle model, byte* name, ulong length, uint subtypes, ulong* ids, ulong capacity, out ulong required);
+    internal static unsafe partial uint QueryType(nint model, byte* name, ulong length, uint subtypes, ulong* ids, ulong capacity, out ulong required);
     [LibraryImport(Library, EntryPoint = "slopifc_native_metadata")]
-    internal static unsafe partial uint Metadata(ModelHandle model, ulong* ids, ulong count, NativeEntity* output, ulong capacity);
+    internal static unsafe partial uint Metadata(nint model, ulong* ids, ulong count, NativeEntity* output, ulong capacity);
     [LibraryImport(Library, EntryPoint = "slopifc_native_geometry_memory")]
     internal static partial uint GeometryMemory(GeometryHandle geometry, out ulong dataBytes, out ulong allocatedBytes);
     [LibraryImport(Library, EntryPoint = "slopifc_native_cancellation_create")]
@@ -142,42 +131,34 @@ internal static partial class Native
     internal static partial void CancellationRequest(CancellationHandle token);
     [LibraryImport(Library, EntryPoint = "slopifc_native_cancellation_close")]
     internal static partial void CancellationClose(nint token);
-    [LibraryImport(Library, EntryPoint = "slopifc_native_geometry_prepare")]
-    internal static partial uint PrepareGeometry(ModelHandle model, uint flags, CancellationHandle token, out nint geometry);
-    [LibraryImport(Library, EntryPoint = "slopifc_native_geometry_prepare_selected")]
-    internal static unsafe partial uint PrepareGeometrySelected(ModelHandle model, uint flags, ulong* ids, ulong count, CancellationHandle token, out nint geometry);
     [LibraryImport(Library, EntryPoint = "slopifc_native_validate")]
-    internal static partial uint Validate(ModelHandle model, uint maxDiagnostics, ulong workBudget, uint hasWorkBudget, CancellationHandle token, out nint report);
+    internal static partial uint Validate(nint model, uint maxDiagnostics, ulong workBudget, uint hasWorkBudget, nint token, out nint report);
     [LibraryImport(Library, EntryPoint = "slopifc_native_validation_json")]
     internal static partial uint ValidationJson(nint report, out NativeText text);
     [LibraryImport(Library, EntryPoint = "slopifc_native_validation_close")]
     internal static partial void ValidationClose(nint report);
     [LibraryImport(Library, EntryPoint = "slopifc_native_georeferencing")]
-    internal static partial uint Georeferencing(ModelHandle model, out nint report);
+    internal static partial uint Georeferencing(nint model, out nint report);
     [LibraryImport(Library, EntryPoint = "slopifc_native_georeferencing_json")]
     internal static partial uint GeoreferencingJson(nint report, out NativeText text);
     [LibraryImport(Library, EntryPoint = "slopifc_native_georeferencing_close")]
     internal static partial void GeoreferencingClose(nint report);
     [LibraryImport(Library, EntryPoint = "slopifc_semantic_context_create")]
-    internal static partial uint SemanticContextCreate(ModelHandle model, out nint context);
+    internal static partial uint SemanticContextCreate(nint model, nint token, out nint context);
     [LibraryImport(Library, EntryPoint = "slopifc_semantic_context_close")]
     internal static partial void SemanticContextClose(nint context);
-    [LibraryImport(Library, EntryPoint = "slopifc_semantic_query")]
-    internal static unsafe partial uint SemanticQuery(SemanticContextHandle context, ulong* ids, ulong count, uint includeType, out nint result);
-    [LibraryImport(Library, EntryPoint = "slopifc_semantic_json")]
-    internal static partial uint SemanticJson(nint result, out nint pointer, out ulong length);
     [LibraryImport(Library, EntryPoint = "slopifc_semantic_query_binary")]
-    internal static unsafe partial uint SemanticQueryBinary(SemanticContextHandle context, ulong* ids, ulong count, uint includeType, nint token, out nint result);
+    internal static unsafe partial uint SemanticQueryBinary(nint context, ulong* ids, ulong count, uint includeType, nint token, out nint result);
     [LibraryImport(Library, EntryPoint = "slopifc_semantic_binary")]
     internal static partial uint SemanticBinary(nint result, out nint pointer, out ulong length);
     [LibraryImport(Library, EntryPoint = "slopifc_semantic_result_close")]
     internal static partial void SemanticResultClose(nint result);
     [LibraryImport(Library, EntryPoint = "slopifc_analytic_context_create")]
-    internal static partial uint AnalyticContextCreate(ModelHandle model, out nint context);
+    internal static partial uint AnalyticContextCreate(nint model, out nint context);
     [LibraryImport(Library, EntryPoint = "slopifc_analytic_context_close")]
     internal static partial void AnalyticContextClose(nint context);
     [LibraryImport(Library, EntryPoint = "slopifc_analytic_query")]
-    internal static unsafe partial uint AnalyticQuery(AnalyticContextHandle context, ulong* ids, ulong count, uint kinds, out nint result);
+    internal static unsafe partial uint AnalyticQuery(nint context, ulong* ids, ulong count, uint kinds, nint token, out nint result);
     [LibraryImport(Library, EntryPoint = "slopifc_analytic_json")]
     internal static partial uint AnalyticJson(nint result, out nint pointer, out ulong length);
     [LibraryImport(Library, EntryPoint = "slopifc_analytic_result_close")]

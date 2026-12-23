@@ -7,6 +7,7 @@ const mesh_mod = @import("mesh.zig");
 const taxonomy = @import("taxonomy.zig");
 const vec = @import("vec.zig");
 const bridge_holes = @import("bridge_holes.zig");
+const triangulateRings = @import("face_triangulation.zig").triangulateRings;
 const absolute = @import("faceted_error.zig");
 const render_rounding = @import("render_rounding.zig");
 pub const Mesh = mesh_mod.Mesh;
@@ -996,12 +997,14 @@ fn triangulateWithHolesPolicy(
         const rounded = RoundedCaps{ .base = base, .top = top, .normal = normal };
         return earClipRingBudgeted(allocator, points, ring, &work_left, &rounded);
     }
-    const ring = if (reference)
-        try bridge_holes.buildUnvalidatedReference(epsilon, allocator, points, outer.len, hole_lens, diverged)
+    const built = if (reference)
+        bridge_holes.buildUnvalidatedReference(epsilon, allocator, points, outer.len, hole_lens, diverged)
     else
-        try bridge_holes.build(epsilon, allocator, points, outer.len, hole_lens);
+        bridge_holes.build(epsilon, allocator, points, outer.len, hole_lens);
+    const ring = built catch |err| return if (reference or err != error.MeshTooLarge) err else triangulateRings(allocator, outer, holes, .{ 0, 0, 0 }, normal);
     defer allocator.free(ring);
-    const tris = try earClipRingPolicy(reference, allocator, points, ring, &work_left, null, diverged);
+    const tris = earClipRingPolicy(reference, allocator, points, ring, &work_left, null, diverged) catch |err|
+        return if (reference or err != error.MeshTooLarge) err else triangulateRings(allocator, outer, holes, .{ 0, 0, 0 }, normal);
     errdefer allocator.free(tris);
     if (!reference) try relaxDiagonals(allocator, points, tris);
     return tris;

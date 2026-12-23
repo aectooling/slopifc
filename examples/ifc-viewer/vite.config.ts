@@ -20,6 +20,7 @@ export default defineConfig({
       '@aectooling/slopifc-wasm/importers': resolve(wasmSrc, 'importers/index.ts'),
       '@aectooling/slopifc-wasm/bcf': resolve(wasmSrc, 'bcf/index.ts'),
       '@aectooling/slopifc-wasm/plan': resolve(wasmSrc, 'plan/index.ts'),
+      '@aectooling/slopifc-wasm/schema': resolve(wasmSrc, 'schema/index.ts'),
       '@aectooling/slopifc-wasm/three': resolve(wasmSrc, 'three/index.ts'),
       '@aectooling/slopifc-wasm': resolve(wasmSrc, 'index.ts'),
     },

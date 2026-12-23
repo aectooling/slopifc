@@ -2,9 +2,11 @@
 const std = @import("std");
 const session = @import("native_edit_session.zig");
 const path = @import("native_edit_path.zig");
+const file_error = @import("file_error.zig");
 const checks = @import("edit/checks.zig");
 const overlay = @import("edit/overlay.zig");
 const reads = @import("native_edit_read.zig");
+const c = @import("c_abi.zig");
 const create = @import("native_edit_create.zig");
 const helpers = @import("native_edit_helpers.zig");
 comptime {
@@ -73,16 +75,12 @@ pub const Status = enum(u32) {
     wrong_owner = 50,
     save_released = 51,
     save_failed = 52,
-    wrong_save_kind = 53,
     invalid_destination_path = 54,
     destination_changed = 55,
     destination_identity_unavailable = 56,
     destination_exists = 57,
     destination_in_use = 58,
     replacement_failed = 59,
-    installed_not_acknowledged = 60,
-    superseded = 61,
-    destination_unverified = 62,
     external_outcome_unknown = 63,
     destination_content_changed = 64,
     inherited_property_set = 65,
@@ -166,6 +164,7 @@ pub const absent = std.math.maxInt(u64);
 pub const Error = struct {
     view: ErrorView,
     strings: [1024]u8 = undefined,
+    message: [file_error.max_bytes]u8 = undefined,
     /// Complete delete refusal, grouped by blocked target. Owned by this error.
     referrers: ?*helpers.ReferrerList = null,
     /// Pairs in the refusal, reported even when `referrers` could not be allocated.
@@ -181,7 +180,7 @@ pub const Options = extern struct {
     descriptor_size: u32 = @sizeOf(Options),
     reserved: u64 = 0,
     flags: u32 = 0,
-    verification_timeout_ms: u32 = 0,
+    reserved_flags: u32 = 0,
     expected_revision: u64 = 0,
     memory_cap_bytes: u64 = 0,
     cancellation: ?*Cancellation = null,
@@ -205,6 +204,7 @@ pub const Attribute = extern struct {
 /// refusal) that the parity test lists explicitly.
 const base_reason_entries = .{
     .{ "InvalidArgument", .invalid_argument },
+    .{ "UnknownAttribute", .invalid_argument },
     .{ "InvalidProgram", .invalid_argument },
     .{ "InvalidChunkSize", .invalid_argument },
     .{ "EmptyPath", .invalid_argument },
@@ -432,7 +432,6 @@ const base_reason_entries = .{
     .{ "AddressWindow", .resource_limit },
     .{ "InvalidOptions", .invalid_value },
     .{ "CoverageIncomplete", .internal_error },
-    .{ "WrongSaveKind", .wrong_save_kind },
     .{ "SaveReleased", .save_released },
     .{ "SaveFailed", .save_failed },
     .{ "UnsupportedOperation", .unsupported_operation },
@@ -508,8 +507,8 @@ const base_reason_entries = .{
     .{ "DestinationExists", .destination_exists },
     .{ "DestinationInUse", .destination_in_use },
     .{ "ReplacementFailed", .replacement_failed },
-    .{ "Superseded", .superseded },
-    .{ "DestinationUnverified", .destination_unverified },
+    .{ "DestinationReadOnly", .replacement_failed },
+    .{ "DestinationIsFolder", .replacement_failed },
     .{ "FileNotFound", .io_error },
     .{ "AccessDenied", .io_error },
     .{ "PermissionDenied", .io_error },
@@ -549,6 +548,8 @@ pub const Context = struct {
     entity: u64 = 0,
     attribute: ?u32 = null,
     guid: ?[]const u8 = null,
+    /// The path of a file call. The reason then says what is wrong with it.
+    file: ?struct { action: file_error.Action, path: []const u8 } = null,
     // Helper context. Text is copied into the owned error.
     product_index: ?usize = null,
     property_id: u64 = 0,
@@ -592,14 +593,29 @@ pub fn fail(out: ?*?*Error, err: anyerror, context: Context) Status {
         .table_row = context.table_row orelse absent,
     } };
     // Builder columns are static names; the view borrows them.
-    if (context.column.len != 0) owned.view.column = .from(context.column);
-    if (err == error.UnknownEntity) if (context.guid) |guid| {
-        const shown = guid[0..@min(guid.len, 64)];
-        const reason = std.fmt.bufPrint(&owned.strings, "{s}: GlobalId \"{f}\"{s}", .{
-            @errorName(err), std.zig.fmtString(shown), if (shown.len == guid.len) "" else "...",
-        }) catch unreachable;
+    if (context.column.len != 0) {
+        owned.view.column = .from(context.column);
+        owned.view.reason = .from(if (context.request_index) |row|
+            std.fmt.bufPrint(&owned.message, "{s}: column \"{s}\", row {d}", .{ @errorName(err), context.column, row }) catch unreachable
+        else
+            std.fmt.bufPrint(&owned.message, "{s}: column \"{s}\"", .{ @errorName(err), context.column }) catch unreachable);
+    }
+    if (context.file) |file| if (file_error.describe(&owned.message, err, file.action, file.path)) |reason| {
         owned.view.reason = .from(reason);
     };
+    const unknown: ?struct { []const u8, []const u8 } = switch (err) {
+        error.UnknownEntity => if (context.guid) |guid| .{ "GlobalId ", guid } else null,
+        error.UnknownAttribute => if (context.attribute_name) |name| .{ "", name } else null,
+        else => null,
+    };
+    if (unknown) |found| {
+        const kind, const name = found;
+        const shown = name[0..@min(name.len, 64)];
+        const reason = std.fmt.bufPrint(&owned.message, "{s}: {s}\"{f}\"{s}", .{
+            @errorName(err), kind, std.zig.fmtString(shown), if (shown.len == name.len) "" else "...",
+        }) catch unreachable;
+        owned.view.reason = .from(reason);
+    }
     if (context.detail) |detail| {
         const v = &owned.view;
         v.entity_id = detail.entity;
@@ -660,12 +676,10 @@ pub fn reset(out: ?*?*Error) void {
     if (out) |target| target.* = null;
     last_reason = null;
 }
-pub fn readOptions(input: ?*const Options, allowed_flags: u32, opening: bool, path_options: bool) !Options {
+pub fn readOptions(input: ?*const Options, allowed_flags: u32, opening: bool) !Options {
     const options = input orelse return .{};
-    if (options.abi_version != 1 or options.descriptor_size < @sizeOf(Options) or options.reserved != 0) return error.InvalidArgument;
-    if (options.flags & ~allowed_flags != 0 or
-        (!opening and options.memory_cap_bytes != 0) or (!path_options and options.verification_timeout_ms != 0))
-        return error.InvalidArgument;
+    if (options.abi_version != 1 or options.descriptor_size < @sizeOf(Options) or options.reserved != 0 or options.reserved_flags != 0) return error.InvalidArgument;
+    if (options.flags & ~allowed_flags != 0 or (!opening and options.memory_cap_bytes != 0)) return error.InvalidArgument;
     return options.*;
 }
 pub fn expected(options: Options) ?u64 {
@@ -673,7 +687,7 @@ pub fn expected(options: Options) ?u64 {
 }
 
 pub export fn slopifc_native_edit_abi_version() u32 {
-    return 1;
+    return 3;
 }
 /// Session ABI, committed reads and guarded path publication (bits 0-6).
 /// #386 (M5-2) owns bits 7-13 and #391 (M5-3) bits 14-20; M6 A1a pinned
@@ -739,17 +753,14 @@ pub export fn slopifc_native_edit_cancel_create(out: ?*?*Cancellation) Status {
     return .ok;
 }
 pub export fn slopifc_native_edit_cancel_request(token: ?*Cancellation) void {
-    if (token) |t| {
-        t.requested.store(1, .release);
-        path.signalWaiters();
-    }
+    if (token) |t| t.requested.store(1, .release);
 }
 pub export fn slopifc_native_edit_cancel_release(token: ?*Cancellation) void {
     Cancellation.release(token);
 }
 
 fn open(data: Bytes, input: ?*const Options, from_path: bool) !*Owner {
-    const options = try readOptions(input, 0, true, false);
+    const options = try readOptions(input, 0, true);
     const bytes = try data.slice();
     try Cancellation.check(options.cancellation);
     if (from_path and (bytes.len == 0 or std.mem.indexOfScalar(u8, bytes, 0) != null or !std.unicode.utf8ValidateSlice(bytes))) return error.InvalidArgument;
@@ -763,7 +774,8 @@ fn openAbi(data: Bytes, options: ?*const Options, from_path: bool, out: ?*?*Owne
     reset(err_out);
     const target = out orelse return fail(err_out, error.InvalidArgument, .{});
     target.* = null;
-    target.* = open(data, options, from_path) catch |err| return fail(err_out, err, .{});
+    target.* = open(data, options, from_path) catch |err|
+        return fail(err_out, err, .{ .file = if (from_path) .{ .action = .open, .path = data.slice() catch "" } else null });
     return .ok;
 }
 pub export fn slopifc_native_edit_open_bytes(data: ?[*]const u8, len: u64, options: ?*const Options, out: ?*?*Owner, err_out: ?*?*Error) Status {
@@ -779,10 +791,7 @@ pub export fn slopifc_native_edit_close(owner: ?*Owner) void {
 pub export fn slopifc_native_edit_close_checked(owner: ?*Owner, err_out: ?*?*Error) Status {
     reset(err_out);
     if (compare.inAdmissionCallback()) return fail(err_out, error.InvalidState, .{});
-    if (owner) |model| {
-        model.close();
-        path.signalWaiters();
-    }
+    if (owner) |model| model.close();
     return .ok;
 }
 pub export fn slopifc_native_edit_retain(owner: ?*Owner) void {
@@ -817,6 +826,7 @@ fn inspect(model: *Owner, query: Query) !*Result {
     const preflight: overlay.EditOverlay.ClearPreflight = if (query == .preflight) try model.overlay.nativeClearPreflight(model.budget.headroom()) else .{};
     const result = try Result.create(if (query == .state) 1 else 4, 0);
     result.view.state = model.state();
+    if (query == .state) result.view.history_bytes = model.overlay.nativeHistoryBytes();
     result.view.preflight = preflight;
     return result;
 }
@@ -917,11 +927,11 @@ fn byGuid(ptr: ?[*]const u8, len: u64) !reads.Query {
 pub export fn slopifc_native_edit_find_element_by_guid(owner: ?*Owner, guid: ?[*]const u8, len: u64, out: ?*?*Result, err_out: ?*?*Error) Status {
     return readAbi(owner, byGuid(guid, len), out, err_out);
 }
-fn metadata(ids: ?[*]const u64, count: u64) !reads.Query {
-    return .{ .metadata = try readSlice(u64, ids, count) };
+fn metadata(ids: ?[*]const u64, count: u64, cancellation: ?*Cancellation) !reads.Query {
+    return .{ .metadata = .{ .ids = try readSlice(u64, ids, count), .cancellation = cancellation } };
 }
-pub export fn slopifc_native_edit_project_metadata(owner: ?*Owner, ids: ?[*]const u64, count: u64, out: ?*?*Result, err_out: ?*?*Error) Status {
-    return readAbi(owner, metadata(ids, count), out, err_out);
+pub export fn slopifc_native_edit_project_metadata(owner: ?*Owner, ids: ?[*]const u64, count: u64, cancellation: ?*Cancellation, out: ?*?*Result, err_out: ?*?*Error) Status {
+    return readAbi(owner, metadata(ids, count, cancellation), out, err_out);
 }
 pub export fn slopifc_native_edit_get_type_counts(owner: ?*Owner, out: ?*?*Result, err_out: ?*?*Error) Status {
     return readAbi(owner, .type_counts, out, err_out);
@@ -951,6 +961,47 @@ fn valueAt(id: u64, path_indices: ?[*]const u32, count: u64) !reads.Query {
 pub export fn slopifc_native_edit_read_value(owner: ?*Owner, id: u64, path_indices: ?[*]const u32, count: u64, out: ?*?*Result, err_out: ?*?*Error) Status {
     return readAbi(owner, valueAt(id, path_indices, count), out, err_out);
 }
+/// Retains and locks an open owner for one call. Pair with leave.
+fn enter(owner: ?*Owner) !*Owner {
+    const model = owner orelse return error.InvalidArgument;
+    model.retain();
+    model.lock();
+    errdefer leave(model);
+    try model.checkOpen();
+    return model;
+}
+fn leave(model: *Owner) void {
+    model.unlock();
+    model.release();
+}
+/// The value as the descriptor that slopifc_native_value fills. `storage`
+/// receives the owner of its text or bytes, or null when it has none.
+pub export fn slopifc_native_edit_value(owner: ?*Owner, id: u64, path_indices: ?[*]const u32, count: u64, value: ?*c.Value, storage: ?*?*Result, err_out: ?*?*Error) Status {
+    reset(err_out);
+    const output = value orelse return fail(err_out, error.InvalidArgument, .{});
+    const owned = storage orelse return fail(err_out, error.InvalidArgument, .{});
+    output.* = .{};
+    owned.* = null;
+    const indices = readSlice(u32, path_indices, count) catch |err| return fail(err_out, err, .{});
+    const model = enter(owner) catch |err| return fail(err_out, err, .{});
+    defer leave(model);
+    owned.* = reads.describeValue(model, id, indices, &output.value) catch |err| {
+        output.* = .{};
+        return fail(err_out, err, .{ .entity = id, .attribute = if (indices.len > 0) indices[0] else null });
+    };
+    return .ok;
+}
+/// Writes 1 when the entity has the named type or a subtype of it.
+pub export fn slopifc_native_edit_is_a(owner: ?*Owner, id: u64, name: ?[*]const u8, len: u64, out: ?*u32, err_out: ?*?*Error) Status {
+    reset(err_out);
+    const target = out orelse return fail(err_out, error.InvalidArgument, .{});
+    target.* = 0;
+    const type_name = readSlice(u8, name, len) catch |err| return fail(err_out, err, .{});
+    const model = enter(owner) catch |err| return fail(err_out, err, .{});
+    defer leave(model);
+    target.* = @intFromBool(reads.isA(model, id, type_name) catch |err| return fail(err_out, err, .{ .entity = id }));
+    return .ok;
+}
 fn semantics(ids: ?[*]const u64, count: u64, include_type: u32, cancellation: ?*Cancellation, binary: bool) !reads.Query {
     if (include_type > 1) return error.InvalidArgument;
     return .{ .semantics = .{ .ids = try readSlice(u64, ids, count), .include_type = include_type == 1, .cancellation = cancellation, .binary = binary } };
@@ -977,7 +1028,7 @@ pub fn stage(model: *Owner, attr: Attribute) !void {
     if (attr.entity_id == 0) return error.InvalidEntityId;
     var decoded = try overlay.values.decode(model.budget.allocator(), try attr.value.slice());
     defer decoded.deinit();
-    try checks.setNative(&model.overlay, model.base(), attr.entity_id, attr.attribute_index, decoded.value);
+    try checks.set(&model.overlay, model.base(), attr.entity_id, attr.attribute_index, decoded.value);
 }
 
 fn commit(model: *Owner, attrs: []const Attribute, options: Options, context: *Context) !*Result {
@@ -1001,7 +1052,7 @@ fn commit(model: *Owner, attrs: []const Attribute, options: Options, context: *C
     }
     try Cancellation.check(options.cancellation);
     try model.checkOpen();
-    const summary = model.overlay.nativeCommit(model.base()) catch |err| {
+    const summary = model.overlay.commit(model.base()) catch |err| {
         if (model.overlay.last_write_failure) |detail| {
             context.detail = detail;
             var i = attrs.len;
@@ -1023,7 +1074,7 @@ pub export fn slopifc_native_edit_commit(owner: ?*Owner, attrs: ?[*]const Attrib
     const target = out orelse return fail(err_out, error.InvalidArgument, .{});
     target.* = null;
     const model = owner orelse return fail(err_out, error.InvalidArgument, .{});
-    const options = readOptions(input, expected_flag, false, false) catch |err| return fail(err_out, err, .{});
+    const options = readOptions(input, expected_flag, false) catch |err| return fail(err_out, err, .{});
     if (count > std.math.maxInt(usize) / @sizeOf(Attribute)) return fail(err_out, error.ResourceLimit, .{});
     const rows = if (count == 0) &.{} else (attrs orelse return fail(err_out, error.InvalidArgument, .{}))[0..@intCast(count)];
     model.retain();
@@ -1066,7 +1117,7 @@ fn historyAbi(owner: ?*Owner, input: ?*const Options, operation: History, out: ?
     const target = out orelse return fail(err_out, error.InvalidArgument, .{});
     target.* = null;
     const model = owner orelse return fail(err_out, error.InvalidArgument, .{});
-    const options = readOptions(input, expected_flag, false, false) catch |err| return fail(err_out, err, .{});
+    const options = readOptions(input, expected_flag, false) catch |err| return fail(err_out, err, .{});
     model.retain();
     defer model.release();
     model.lock();
@@ -1089,14 +1140,14 @@ fn begin(model: *Owner, options: Options, chunk_size: usize) !*Save {
     defer model.release();
     model.lock();
     defer model.unlock();
-    return Save.begin(model, expected(options), options.cancellation, chunk_size, false);
+    return Save.begin(model, expected(options), options.cancellation, chunk_size);
 }
 pub export fn slopifc_native_edit_save_begin(owner: ?*Owner, chunk_size: u32, input: ?*const Options, out: ?*?*Save, err_out: ?*?*Error) Status {
     reset(err_out);
     const target = out orelse return fail(err_out, error.InvalidArgument, .{});
     target.* = null;
     const model = owner orelse return fail(err_out, error.InvalidArgument, .{});
-    const options = readOptions(input, expected_flag, false, false) catch |err| return fail(err_out, err, .{});
+    const options = readOptions(input, expected_flag, false) catch |err| return fail(err_out, err, .{});
     target.* = begin(model, options, if (chunk_size == 0) session.default_chunk else chunk_size) catch |err| return fail(err_out, err, .{});
     return .ok;
 }
@@ -1125,11 +1176,11 @@ pub export fn slopifc_native_edit_mark_saved(owner: ?*Owner, handle: ?*Save, inp
     save.retain();
     defer save.release();
     if (model != save.owner) return fail(err_out, error.WrongOwner, .{});
-    const options = readOptions(input, expected_flag, false, false) catch |err| return fail(err_out, err, .{});
+    const options = readOptions(input, expected_flag, false) catch |err| return fail(err_out, err, .{});
     model.lock();
     defer model.unlock();
     Cancellation.check(options.cancellation) catch |err| return fail(err_out, err, .{});
-    save.mark(expected(options), false) catch |err| return fail(err_out, err, .{ .expected = expected(options), .current = model.overlay.revision });
+    save.mark(expected(options)) catch |err| return fail(err_out, err, .{ .expected = expected(options), .current = model.overlay.revision });
     return .ok;
 }
 pub export fn slopifc_native_edit_release_save(handle: ?*Save) void {
@@ -1162,61 +1213,46 @@ pub export fn slopifc_native_edit_save_buffered(owner: ?*Owner, input: ?*const O
     const receipt = save_out orelse return fail(err_out, error.InvalidArgument, .{});
     receipt.* = null;
     const model = owner orelse return fail(err_out, error.InvalidArgument, .{});
-    const options = readOptions(input, expected_flag, false, false) catch |err| return fail(err_out, err, .{});
+    const options = readOptions(input, expected_flag, false) catch |err| return fail(err_out, err, .{});
     receipt.* = buffered(model, options, target) catch |err| return fail(err_out, err, .{});
     return .ok;
 }
 
-fn publicationOptions(input: ?*const Options, publishing: bool) !path.Options {
-    const options = try readOptions(input, if (publishing) expected_flag | no_replace_flag else expected_flag, false, true);
-    return .{
-        .expected = expected(options),
-        .replace = options.flags & no_replace_flag == 0,
-        .cancellation = options.cancellation,
-        .timeout_ms = options.verification_timeout_ms,
-    };
+/// The outcome describes the installed file. A failed save has none: nothing
+/// was installed and the model is as unsaved as before.
+pub export fn slopifc_native_edit_save_publish_path(owner: ?*Owner, name: ?[*]const u8, len: u64, input: ?*const Options, outcome: ?*?*path.Outcome, err_out: ?*?*Error) Status {
+    return slopifc_native_edit_save_publish_path_ex(owner, name, len, input, null, null, 0, outcome, err_out);
 }
-fn pathStatus(result: *path.Outcome, cause: ?anyerror, err_out: ?*?*Error, options: path.Options) Status {
-    const err = cause orelse return .ok;
-    const code = fail(err_out, err, .{ .expected = options.expected });
-    result.view.cause = @backingInt(code);
-    return switch (result.view.publication) {
-        .installed_not_acknowledged => .installed_not_acknowledged,
-        .superseded => .superseded,
-        .destination_unverified => .destination_unverified,
-        else => code,
-    };
-}
-pub export fn slopifc_native_edit_save_publish_path(owner: ?*Owner, name: ?[*]const u8, len: u64, input: ?*const Options, outcome: ?*?*path.Outcome, receipt: ?*?*path.Receipt, err_out: ?*?*Error) Status {
-    return slopifc_native_edit_save_publish_path_ex(owner, name, len, input, null, null, 0, outcome, receipt, err_out);
-}
-pub export fn slopifc_native_edit_save_publish_path_ex(owner: ?*Owner, name: ?[*]const u8, len: u64, input: ?*const Options, identity: ?*const path.PathIdentity, digest: ?*const [32]u8, flags: u32, outcome: ?*?*path.Outcome, receipt: ?*?*path.Receipt, err_out: ?*?*Error) Status {
+pub export fn slopifc_native_edit_save_publish_path_ex(owner: ?*Owner, name: ?[*]const u8, len: u64, input: ?*const Options, identity: ?*const path.PathIdentity, digest: ?*const [32]u8, flags: u32, outcome: ?*?*path.Outcome, err_out: ?*?*Error) Status {
     reset(err_out);
     const result_out = outcome orelse return fail(err_out, error.InvalidArgument, .{});
     result_out.* = null;
-    if (receipt) |target| target.* = null;
-    if (flags & ~@as(u32, 1) != 0 or (flags == 0 and receipt == null)) return fail(err_out, error.InvalidArgument, .{});
+    if (flags & ~@as(u32, 1) != 0) return fail(err_out, error.InvalidArgument, .{});
     const model = owner orelse return fail(err_out, error.InvalidArgument, .{});
-    var options = publicationOptions(input, true) catch |err| return fail(err_out, err, .{});
-    options.acknowledge = flags == 0;
+    const settings = readOptions(input, expected_flag | no_replace_flag, false) catch |err| return fail(err_out, err, .{});
+    const options: path.Options = .{
+        .expected = expected(settings),
+        .cancellation = settings.cancellation,
+        .replace = settings.flags & no_replace_flag == 0,
+        .acknowledge = flags == 0,
+        .destination = identity,
+        .current_digest = if (digest) |sha256| sha256.* else null,
+    };
     // An acknowledged publication would move a frozen model's saved revision.
     if (options.acknowledge and @atomicLoad(bool, &model.frozen, .acquire)) return fail(err_out, error.Frozen, .{});
-    options.destination = identity;
-    options.current_digest = if (digest) |sha256| sha256.* else null;
     const destination = (Bytes{ .ptr = name, .len = len }).slice() catch |err| return fail(err_out, err, .{});
     model.retain();
     defer model.release();
-    const result = path.publish(model, destination, options) catch |err| return fail(err_out, err, .{ .expected = options.expected });
-    result_out.* = result.outcome;
-    if (options.acknowledge) receipt.?.* = result.receipt else result.receipt.release();
-    return pathStatus(result.outcome, result.cause, err_out, options);
+    result_out.* = path.publish(model, destination, options) catch |err|
+        return fail(err_out, err, .{ .expected = options.expected, .file = .{ .action = .save, .path = destination } });
+    return .ok;
 }
 pub export fn slopifc_native_edit_path_identity(name: ?[*]const u8, len: u64, out: ?*?*path.PathIdentity, err_out: ?*?*Error) Status {
     reset(err_out);
     const target = out orelse return fail(err_out, error.InvalidArgument, .{});
     target.* = null;
     const destination = (Bytes{ .ptr = name, .len = len }).slice() catch |err| return fail(err_out, err, .{});
-    target.* = path.PathIdentity.capture(destination) catch |err| return fail(err_out, err, .{});
+    target.* = path.PathIdentity.capture(destination) catch |err| return fail(err_out, err, .{ .file = .{ .action = .save, .path = destination } });
     return .ok;
 }
 pub export fn slopifc_native_edit_path_identity_view(identity: ?*const path.PathIdentity, out: ?*path.IdentityView, capacity: u32) Status {
@@ -1228,34 +1264,6 @@ pub export fn slopifc_native_edit_path_identity_view(identity: ?*const path.Path
 }
 pub export fn slopifc_native_edit_path_identity_release(identity: ?*path.PathIdentity) void {
     if (identity) |handle| handle.release();
-}
-pub export fn slopifc_native_edit_drain_path_verifiers() void {
-    path.drainVerifiers();
-}
-fn observeAbi(handle: ?*path.Receipt, input: ?*const Options, out: ?*?*path.Outcome, err_out: ?*?*Error, mark: bool) Status {
-    reset(err_out);
-    const target = out orelse return fail(err_out, error.InvalidArgument, .{});
-    target.* = null;
-    const receipt = handle orelse return fail(err_out, error.InvalidArgument, .{});
-    const options = publicationOptions(input, false) catch |err| return fail(err_out, err, .{});
-    if (!mark and options.expected != null) return fail(err_out, error.InvalidArgument, .{});
-    receipt.retain();
-    defer receipt.release();
-    const result = path.observe(receipt, options, mark) catch |err| return fail(err_out, err, .{ .expected = options.expected });
-    target.* = result.outcome;
-    return pathStatus(result.outcome, result.cause, err_out, options);
-}
-pub export fn slopifc_native_edit_mark_path_saved(handle: ?*path.Receipt, input: ?*const Options, out: ?*?*path.Outcome, err_out: ?*?*Error) Status {
-    return observeAbi(handle, input, out, err_out, true);
-}
-pub export fn slopifc_native_edit_path_publication_status(handle: ?*path.Receipt, input: ?*const Options, out: ?*?*path.Outcome, err_out: ?*?*Error) Status {
-    return observeAbi(handle, input, out, err_out, false);
-}
-pub export fn slopifc_native_edit_release_path_receipt(handle: ?*path.Receipt) void {
-    if (handle) |receipt| {
-        receipt.revoke();
-        receipt.release();
-    }
 }
 pub export fn slopifc_native_edit_path_outcome_view(handle: ?*const path.Outcome, out: ?*path.View, capacity: u32) Status {
     const result = handle orelse return .invalid_argument;
@@ -1288,6 +1296,7 @@ comptime {
     _ = live_validation;
     _ = @import("native_edit_ids.zig");
     _ = @import("native_edit_bim.zig");
+    _ = @import("native_edit_tables.zig");
     _ = enumerations;
 }
 

@@ -52,7 +52,7 @@ internal static partial class HostChecks
         """;
 
     /// IFC IDS Check: an .ids file that fails one wall (Failed and Reasons on its branch), inline XML that
-    /// passes, a Data only model, and an edited model that adds the missing rating.
+    /// passes, and an edited model that adds the missing rating.
     private static void CheckIds(RhinoCore core, string folder)
     {
         var source = CopyDemo(folder, "ids-source.ifc");
@@ -62,9 +62,6 @@ internal static partial class HostChecks
         {
             var open = Add(document, new OpenIfcComponent());
             SetText(open, 0, source);
-            var dataOnly = (OpenIfcComponent)Add(document, new OpenIfcComponent());
-            dataOnly.Mode = ModelOpenMode.DataOnly;
-            SetText(dataOnly, 0, source);
             var select = Add(document, new SelectElementsComponent());
             Wire(open, 0, select, 0);
             SetText(select, 1, "IfcWall");
@@ -84,10 +81,9 @@ internal static partial class HostChecks
             }
             var fromFile = Ids(open, idsPath);
             var inline = Ids(open, IdsXml(false));
-            var onData = Ids(dataOnly, idsPath);
             var onEdited = Ids(apply, idsPath);
             document.NewSolution(false);
-            WaitFor(core, () => new[] { fromFile, inline, onData, onEdited }.All(c => c.Params.Output[0].VolatileDataCount == 1) && Idle(document), document, "ids: solve");
+            WaitFor(core, () => new[] { fromFile, inline, onEdited }.All(c => c.Params.Output[0].VolatileDataCount == 1) && Idle(document), document, "ids: solve");
             Check(NoErrors(document), "ids: every IDS check solves: " + Errors(document));
             ElementGoo[] Failed(GH_Component c, int spec) => c.Params.Output[3].VolatileData.get_Branch(new GH_Path(spec)).OfType<ElementGoo>().ToArray();
             string[] Reasons(GH_Component c, int spec) => c.Params.Output[4].VolatileData.get_Branch(new GH_Path(spec)).OfType<GH_String>().Select(r => r.Value).ToArray();
@@ -99,9 +95,6 @@ internal static partial class HostChecks
                 Reasons(fromFile, 0).Length == 0 && Reasons(fromFile, 1).Single().StartsWith("#120 IfcWall", StringComparison.OrdinalIgnoreCase),
                 "ids: Failed and Reasons hold the live wall #120 on branch {1}: " + string.Join(" | ", Reasons(fromFile, 1)));
             Check(Out<bool>(inline, 0).Single() && Text(inline, 1).Length == 1, "ids: inline IDS XML passes");
-            var dataFailed = Failed(onData, 1);
-            Check(!Out<bool>(onData, 0).Single() && dataFailed.Length == 1 && dataFailed[0].Value.ExpressId == 120 && ReferenceEquals(dataFailed[0].Value.Session, Model(dataOnly)),
-                "ids: a Data only model checks without geometry and gives its own live elements");
             Check(Out<bool>(onEdited, 0).Single() && Text(onEdited, 5).Single().Contains("edits"), "ids: the edited model with every rating passes: " + Text(onEdited, 5).Single());
         });
     }

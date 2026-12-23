@@ -9,6 +9,7 @@ const AT_REST: ui.ShellState = { navTab: null, lastTab: 'model', inspectorOpen: 
 async function open(page: Page) {
   await ui.openViewer(page, AT_REST)
   await expect(page.locator('.tb-name')).toHaveAttribute('data-active-model', ui.SAMPLE)
+  await ui.cameraReady(page)
 }
 
 /** Picks the element at the middle of the window, where the fitted model sits. */

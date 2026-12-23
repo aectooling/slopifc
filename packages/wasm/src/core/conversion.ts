@@ -1,4 +1,5 @@
 import { IfcInvalidArgumentError } from '../errors.js'
+import { checkConvertOptions } from './option-keys.js'
 import { resolveGeometrySelection } from './prepare-options.js'
 import type {
   IfcConversionFormat,
@@ -38,6 +39,7 @@ export function resolveConvertOptions(
   options: IfcConvertOptions,
   sourceName = 'model.ifc',
 ) {
+  checkConvertOptions(options)
   const info = FORMAT_INFO[options.format]
   if (info === undefined) {
     throw new IfcInvalidArgumentError(

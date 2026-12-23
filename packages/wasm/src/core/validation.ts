@@ -31,9 +31,10 @@
  *   discarded.
  * Use `workBudget` to bound a run.
  */
+import { checkOptionKeys, preflightKeys, validateKeys } from './option-keys.js'
 import { IfcInvalidArgumentError, IfcInvalidStateError } from '../errors.js'
 import { checkExpectedRevision } from './named-editor.js'
-import { modelReadViewAccess } from './model.js'
+import { modelReadViewAccess } from './model-access.js'
 import { readViewError, IfcReadViewError, type IfcViewStamp, type IfcSessionReadView } from './read-view.js'
 import type { IfcValidationDiagnostic, IfcValidationReport } from './validation.types.js'
 
@@ -256,12 +257,14 @@ function expectedRevision(options: IfcLiveValidationOptions): bigint | undefined
 
 /** Copy caller options into a queued call; a bad option is an IfcInvalidArgumentError. */
 export function validateCall(options: IfcLiveValidationOptions = {}): ValidateCall {
+  checkOptionKeys(options, validateKeys, 'validate()')
   if (options === null || typeof options !== 'object') throw new IfcInvalidArgumentError('validation options must be an object')
   const revision = expectedRevision(options)
   const view = viewRef(options.view, 'view')
   return { op: 'validate', view: view.id, owners: viewOwners(view), request: encodeValidateRequest(options), ...(revision === undefined ? {} : { expectedRevision: revision }) }
 }
 export function preflightCall(options: IfcPreflightOptions = {}): ValidateCall {
+  checkOptionKeys(options, preflightKeys, 'validatePreflight()')
   if (options === null || typeof options !== 'object') throw new IfcInvalidArgumentError('validation options must be an object')
   const revision = expectedRevision(options)
   const baseline = viewRef(options.baseline, 'baseline')

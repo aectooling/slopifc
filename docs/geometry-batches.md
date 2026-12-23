@@ -20,10 +20,14 @@ Both APIs and their close/cancellation behavior are documented in the
 Worker batch transport remains separate. Existing full
 snapshots retain their copying and ownership behavior.
 
-There is one producer and no queue or background work. Calling `next()` provides
-backpressure. Product selection intersects the requested scopes; omitted IDs
-select all, while an empty list selects none. Full-model dependencies remain
-available. The opening/color indexes and mapped-mesh cache are reused across
+With one worker there is no background work: calling `next()` provides
+backpressure. With more, threads walk a bounded distance ahead, also between
+calls to `next()`, and then wait. `next()` assembles their products in file
+order, so batches do not depend on the number of workers. Zero workers is
+[automatic](native-geometry.md#workers).
+
+Product selection intersects the requested scopes; omitted IDs select all, while
+an empty list selects none. Full-model dependencies remain available. The opening/color indexes and mapped-mesh cache are reused across
 batches, but mesh, instance, material and entity indices are local to each batch.
 Coordinates use the existing metre-based render contract; each batch has its own
 origin and bounds. Restore that origin to compare/federate batches. No final
@@ -31,26 +35,52 @@ whole-model bounds are promised before traversal finishes.
 
 `target_bytes` is a preferred stopping point checked between whole products.
 `output_limit_bytes` is a hard cap on simultaneously allocated batch buffers,
-temporary product meshes, packing tables and source/destination overlap. It
+packing tables and source/destination overlap. The temporary meshes of a product
+are not part of it. The cap
 charges requested allocation capacity, including unused chunk space, before
-allocation. A product may exceed the preferred target only while the hard cap
+allocation. Only bytes that reach the batch count towards the target, so a
+mesh from the cache and one built again cut batches at the same product. A
+product may exceed the preferred target only while the hard cap
 still permits it. A product or packing operation that cannot fit fails explicitly
 with `GeometryTooLarge`; no unbounded retry or partial successful batch is returned.
 This can require increasing the hard limit even if a product would fit alone.
 
-Scratch memory and persistent context have separate hard caps. Scratch includes
-allocator chunk metadata; context includes selection membership, opening/color
-indexes, cache tables and cached-master construction. Cache retained mesh payload
-also has its existing separate limit and is part of the context capacity. Input
-file storage and its lazy materialization belong to the caller and are outside
-producer limits. Underlying allocator bookkeeping is not included. Fixed
-iterator/ledger/batch handles add their `@sizeOf` values to the configured bounds.
+`scratch_limit_bytes` is what the work on one product may use, on whichever
+thread. What other threads do therefore never excludes a product. A mapped mesh
+is built apart from the product that uses it, with the same limit again, because
+the cache may or may not have it already. The meshes of a product have a fixed
+limit of 128 MiB, and the mapped meshes it uses one of 512 MiB. A mapped mesh
+that a product repeats counts once, unless its transform has to be baked in.
+
+So scratch is not a cap on the total. In the worst case every worker uses twice
+the limit, plus up to 5 MiB that it keeps between products. Finished products
+that wait for `next()` come on top: threads start no new ones while the waiting
+meshes are larger than the scratch limit, except in the run of eight products
+that `next()` needs. In practice few products need much,
+and eight workers take little more than one. Set `workers` to 1 or lower the
+limit where the total must stay small. On Windows, a product that needs more
+than 4 MiB reserves the whole limit while it is worked on, but only uses the
+part it needs.
+
+The context limit is a hard cap for the iterator: selection membership and
+opening/color indexes. The mesh cache has its own limit, and its tables and
+meshes count as scratch. WebAssembly has no threads. There the scratch limit
+caps all scratch, and the cache is part of the context. Input file storage and
+its lazy materialization belong to the caller and are outside producer limits.
+Underlying allocator bookkeeping is not included. Fixed iterator/ledger/batch
+handles add their `@sizeOf` values to the configured bounds.
 
 `memory()` reports output/scratch/context high-water capacities, current cache
-payload, fixed iterator controls and consumer-pinned batch capacities. Completed
-batches are no longer producer working memory. Deliberately keeping every batch
-increases the separately reported consumer-pinned amount; destroying a batch
-releases it. There is no unreported output queue or borrowed cache lifetime.
+payload, fixed iterator controls and consumer-pinned batch capacities. Its
+scratch is the total of all workers, finished products and the mesh cache, so it
+can be larger than the scratch limit. Completed batches are no longer producer
+working memory. Deliberately keeping every batch increases the separately
+reported consumer-pinned amount; destroying a batch releases it. There is no
+unreported output queue or borrowed cache lifetime.
+
+Each batch counts the [products](native-geometry.md#product-counts) since the
+batch before it, and the iterator the products so far. Only the iterator's
+counts include products left out after the last batch.
 
 The iterator retains an aggregate diagnostic report for attempted work. It uses
 best-effort mode by default; strict mode rejects incomplete geometry. Optional
@@ -68,14 +98,17 @@ default-path parity, first-batch latency, throughput and released/retained memor
 
 ## Native and Python adapters
 
-The additive `slopifc_native_geometry_iterator_*` entrypoints in
-[`slopifc_native.h`](../include/slopifc_native.h) are exported by both native
+The `slopifc_native_geometry_iterator_*` entrypoints in
+[`slopifc_geometry.h`](../include/slopifc_geometry.h) are exported by both native
 libraries. They use `SlopIfcStatus`, including cancellation `7`, geometry/resource
-failure `8`, and strict incomplete geometry `9`. A null options pointer selects
-the core defaults; explicit options require version 1, size 64, zero reserved
-fields and mode 1 (best effort) or 2 (strict). Zero budgets are not default aliases.
+failure `8`, and strict incomplete geometry `9`. `create` takes the same
+`SlopIfcGeometryOptions` as full preparation; mode 0 means best effort, and
+instancing is rejected. A null limits pointer selects the core defaults; explicit
+`SlopIfcGeometryBatchLimits` require version 2 and size 48. Zero budgets are not
+default aliases.
 
-`create` borrows the file until `iterator_close` and copies selected IDs. `next`
+`create` borrows the file until `iterator_close` and copies the options. Reading
+the file while threads work ahead is safe. `next`
 returns an owned batch, or success with a null output at exhaustion. Read arrays
 through `batch_descriptor` and destroy with `batch_close`, never the full-snapshot
 `geometry_close`. Serialize all calls and batch destruction for a given iterator,
@@ -100,6 +133,7 @@ with slopifc.open("model.ifc") as model:
         for geometry in batches:
             consume(geometry)  # owned, read-only NumPy arrays
         report = batches.report
+        products = batches.products  # with_body, emitted, left_out
         memory = batches.memory
 ```
 

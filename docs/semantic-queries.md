@@ -16,8 +16,8 @@ defer batch.deinit();
 Express-ID lookup. It does not materialize another `IfcFile` or copy topology
 records. Both constructors allocate nothing. The first nonempty query builds a
 sparse relationship index; subsequent calls reuse it. The context borrows an
-immutable file and lookup, which must outlive the context. Contexts are not
-concurrently mutable. Each returned batch owns its strings, values and nested
+immutable file and lookup, which must outlive the context. Once the index exists
+(`prepareIndex` builds it), queries on one context may overlap. Each returned batch owns its strings, values and nested
 records and remains usable after the context and file close.
 
 IDs are required and retain all 64 bits. Empty IDs select none without building
@@ -79,23 +79,87 @@ statuses; the first project in the file is never substituted. Missing project
 unit references mark the project malformed; malformed unit targets retain their
 own node status in `project_units`.
 
-Semantic child traversal is limited to 32 nodes per path. Cycles, missing
+Semantic child traversal is limited to 32 nodes per path and to 131,072 nodes and list
+items per product, because sets that share members repeat them once per path. The nodes
+after that have the status `depth_limit` and no attributes. Cycles, missing
 targets, wrong target types, unsupported definitions and depth limits appear on
 the affected nodes; parents/products are marked partial. The active path guard
 allows repeated valid members. A malformed relationship or unresolved endpoint
 fails index construction atomically with `MalformedToken`/`UnknownRef`; this
 includes unrelated malformed relationships because the index is shared across
-queries. An unsuccessful build is not cached. There is no apparently complete
-empty result produced by silently discarding those relationships.
+queries. The C, .NET and Python error names the relationship. An unsuccessful
+build is not cached. There is no apparently complete empty result produced by
+silently discarding those relationships.
+
+A malformed value elsewhere does not fail the batch. The attribute is null, its
+node has the status `malformed`, and the parents and the product are `partial`.
+
+## Property and column tables
+
+A semantic batch is a tree per product. To read the properties of a whole model,
+use a property table (`semantic/property_table.zig`), which is flat: products,
+assignments, sets, properties, units and values are arrays of fixed-size rows
+that refer to each other by index, with one text pool. Each set, property and
+unit is in the table once, however many products share it, so its size follows
+the file and not the number of assignments. Equal text has an equal range in the
+pool: find a name once, then compare integers. A table does not change when the
+model is edited and stays valid after the model is closed. In C it owns native
+memory until its close call; Python and .NET copy it and free the native table.
+
+| Binding | Property sets | Attribute columns |
+| --- | --- | --- |
+| Python | `File.psets(type_or_ids=None)` | `File.table(type_or_ids, columns)` |
+| .NET | `ReadProperties(...)` | `ReadColumns(ids, columns)` |
+| C | `slopifc_property_table_create` | `slopifc_column_table_create` |
+| C, edited model | `slopifc_native_edit_property_table` | `slopifc_native_edit_column_table` |
+
+An occurrence wins over its type, property by property. The assignments of a
+product are in that order: first the sets of its type, then its own. Each group is
+ordered by relationship ID and then as the relationship or type lists the sets. So
+where sets or properties share a name, the last one is the product's value. This is
+the order in which IfcOpenShell's `get_psets` applies them. A property without a
+value also wins over the type's value, while an unset attribute of a predefined set
+does not. `psets()` in Python and `Find` in .NET apply the rule; the rows themselves
+are not merged.
+
+Values, measure types, units and provenance are those of the batch. A set inherited
+from a type names the type object and the `IfcRelDefinesByType`. The tables differ
+from the batch in these ways:
+
+- The batch orders assignments by the position of the sets in the file.
+- A malformed, dangling or wrongly typed item is left out and counted in
+  `skipped`. It does not fail the table. Without skipped items nothing is missing.
+  Python issues a warning with the count when it is not zero.
+- An attribute that the record or its schema lacks is a `missing` value.
+- Complex properties nest at most 32 levels. A property that contains itself or
+  nests deeper is left out of the properties that hold it, and counted.
+- More than 67,108,864 assignments of sets to products fail with a resource limit.
+- Attributes of predefined sets, such as `IfcDoorLiningProperties`, are
+  properties of kind `attribute`.
+- The table has no descriptions of sets, quantities and single, enumerated and
+  list properties, and no quantity formulas. An unnamed set has an empty name.
+- The `Specification` of an IFC4X3 property is its `Description` value.
+- An ID that the file lacks is an error, because the caller gave it.
+- Materials and project units are not in the table. A material is a tree of
+  layers, profiles or constituents and has no name and value. Query a batch.
+
+A column table holds chosen attributes of chosen entities, by attribute name or
+position, column by column. The name `type` gives the entity type. A name that
+no type in the schema has is an error; an attribute that one entity's type lacks
+is a `missing` value.
+
+Both are built from the file in one pass, poll a cancellation token and return
+no table on failure. Calls may overlap on one parsed file.
 
 ## Binding boundary
 
-Native, Python, .NET and WASM expose the same owned bulk result. IDs are mandatory;
+Native, Python, .NET and WASM expose the same owned bulk result, .NET as
+`QuerySemanticBatch` and the others as JSON. IDs are mandatory;
 an empty list selects none, duplicate IDs retain their first position, and missing
 IDs produce explicit `missing` entries. `include_type`/`includeType` defaults to
 true and keeps type assignments separate with their provenance. Opening a file or
 preparing geometry does not construct this query context or its index. Each
-binding caches the index only after a nonempty query and releases it on close.
+binding builds the index with its first query and releases it on close.
 
 ```python
 with slopifc.open("model.ifc") as model:
@@ -105,8 +169,8 @@ with slopifc.open("model.ifc") as model:
 
 ```csharp
 using var model = IfcModel.Open("model.ifc");
-JsonElement batch = model.QuerySemantics([42, ulong.MaxValue], includeType: true);
-// The cloned JsonElement owns its contents independently of model.Dispose().
+IfcSemanticBatch batch = model.QuerySemanticBatch([42, ulong.MaxValue], includeType: true);
+// The batch owns its contents independently of model.Dispose().
 ```
 
 ```typescript
@@ -128,13 +192,15 @@ are not counted as retained index storage.
 The additive C API is declared in [`slopifc_native.h`](../include/slopifc_native.h):
 `slopifc_semantic_context_create`, `slopifc_semantic_query`,
 `slopifc_semantic_json`, `slopifc_semantic_result_close`, and
-`slopifc_semantic_context_close`. The context borrows the immutable file; serialize
-all operations and close the context before closing that file. A result owns its
+`slopifc_semantic_context_close`. Creating the context builds the index; after that
+it does not change, so queries on one context may overlap. A nullable token cancels
+the creation with status 7. The context borrows the immutable file: close the context
+before that file. A result owns its
 JSON independently of both; the getter pointer is borrowed until result close.
 Output handles are null on failure. Status 1 is an invalid argument, 3 a source
-or schema failure, and 5 allocation failure. The Python and .NET wrappers perform
-context and file cleanup under their existing model locks. .NET additionally
-retains its parser SafeHandle until the context has been released.
+or schema failure, and 5 allocation failure. The Python wrapper performs context and
+file cleanup under its model lock. .NET keeps one context for each model, shared by
+all threads, which retains the parser SafeHandle until the last query has finished.
 
 The version-1 JSON format contains `products` and `project_units`, following the
 core structures above. IDs, reference values, binary bit lengths, and signed
@@ -174,6 +240,6 @@ and allocator effects limit attribution of that difference. It remains disclosed
 rather than treated as proof of zero overhead. The adapter adds 3.60% to the
 ReleaseFast WASM artifact (5,860,763 to 6,071,878 bytes).
 
-The eager STEP parser, compact reader and semantic value reader accept empty
-aggregates containing whitespace or comments. The eager parser regression test
+The STEP parser, compact reader and semantic value reader accept empty
+aggregates containing whitespace or comments. The parser regression test
 also checks nested aggregates and rejects missing arguments.

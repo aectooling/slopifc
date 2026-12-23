@@ -75,11 +75,11 @@ pub fn verifyReported(
     const selected = switch (marker.kind) {
         .axis_voided => direct: {
             if (marker.mapped_path != null) return false;
-            break :direct geom.directSourceSelection(file, product, item, marker.analytical) orelse return false;
+            break :direct try geom.directSourceSelection(allocator, file, product, item, marker.analytical) orelse return false;
         },
         .mapped_axis_voided => mapped_path: {
             const path = marker.mapped_path orelse return false;
-            const current = geom.mappedVoidedSelection(file, product, item, marker.analytical) orelse return false;
+            const current = try geom.mappedVoidedSelection(allocator, file, product, item, marker.analytical) orelse return false;
             if (!samePath(path, current.path) or !canonicalContext(file, current.selection.root_representation_id)) return false;
             break :mapped_path current.selection;
         },
@@ -187,11 +187,11 @@ pub fn verifyText(allocator: std.mem.Allocator, file: *const parser.IfcFile, mar
     const selected = switch (marker.kind) {
         .axis_voided => direct: {
             if (marker.mapped_path != null) return false;
-            break :direct geom.directSourceSelection(file, product, item, marker.analytical) orelse return false;
+            break :direct try geom.directSourceSelection(allocator, file, product, item, marker.analytical) orelse return false;
         },
         .mapped_axis_voided => mapped_path: {
             const path = marker.mapped_path orelse return false;
-            const current = geom.mappedVoidedSelection(file, product, item, marker.analytical) orelse return false;
+            const current = try geom.mappedVoidedSelection(allocator, file, product, item, marker.analytical) orelse return false;
             if (!samePath(path, current.path) or !canonicalContext(file, current.selection.root_representation_id)) return false;
             break :mapped_path current.selection;
         },

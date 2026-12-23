@@ -14,20 +14,16 @@ public sealed record EditChain(ImmutableArray<IfcEditList> Layers, ImmutableArra
 public sealed record ApplyResult(ModelSession? Model, IfcApplyReport Report, bool SeedIgnored);
 
 /// <summary>The opened file's frozen edit base, shared by every Apply, IFC Diff and Write IFC of it.
-/// A Full model attaches the base to its eager reader on first use (M5 hybrid attach): the base
+/// The base is attached to the opened model on first use (M5 hybrid attach): it
 /// indexes the bytes Open IFC already holds, so nothing is read from disk again and the source is
-/// not held twice. A Data only model opens with its base.</summary>
-internal sealed class EditBaseSlot : IDisposable
+/// not held twice.</summary>
+internal sealed class EditBaseSlot(IfcModel eager) : IDisposable
 {
     private readonly object gate = new();
-    private readonly IfcModel? eager;
     private IfcEditBase? opened;
     private bool disposed;
     /// <summary>Bases attached to an eager reader (host checks count them).</summary>
     internal static int Attaches;
-
-    internal EditBaseSlot(IfcModel eager) => this.eager = eager;
-    internal EditBaseSlot(IfcEditBase opened) => this.opened = opened;
 
     internal IfcEditBase Get(string digest, CancellationToken token)
     {
@@ -35,7 +31,7 @@ internal sealed class EditBaseSlot : IDisposable
         {
             ObjectDisposedException.ThrowIf(disposed, this);
             if (opened is not null) return opened;
-            var created = IfcEditBase.Attach(eager!, cancellationToken: token);
+            var created = IfcEditBase.Attach(eager, cancellationToken: token);
             Interlocked.Increment(ref Attaches);
             // The attached base hashes the reader's own opening bytes, which Open IFC hashed too.
             if (!Convert.ToHexString(created.GetSourceDigest()).Equals(digest, StringComparison.OrdinalIgnoreCase))
@@ -66,9 +62,6 @@ public sealed partial class ModelSession
     public int EditCount => Chain?.EditCount ?? 0;
     internal IfcApplyReport? ApplyReport => Chain is null ? null : edited?.Report;
 
-    private static IReadOnlySet<ulong> AffectedForCache(IfcApplyReport report) =>
-        report.AffectedProducts.ToHashSet();
-
     /// <summary>Applies <paramref name="layer"/> downstream of this model's own layers to the frozen
     /// base of its file. The caller owns the returned model. A refusal in fail mode returns no model.</summary>
     public ApplyResult ApplyEdits(IfcEditList layer, ReadOnlySpan<byte> seed, bool skipRefused,
@@ -89,9 +82,8 @@ public sealed partial class ModelSession
             try
             {
                 var cancellation = linked.Token;
-                var digest = GetSourceDigest(cancellation, report);
                 report?.Invoke("Opening edit base");
-                var editBase = source.EditBase.Get(digest, cancellation);
+                var editBase = source.EditBase.Get(SourceDigest, cancellation);
                 var resolved = ResolveTemplateWrappers(layer, editBase.GetSourceDigest(), cancellation);
                 var layers = (Chain?.Layers ?? []).Add(resolved);
                 // A chain mints with its most upstream seed (section 3.4).
@@ -121,8 +113,8 @@ public sealed partial class ModelSession
                         .Where(o => o.Layer == last && o.Outcome == IfcEditOutcomeKind.Refused).Select(o => o.Index).ToHashSet();
                     var kept = refusedIndices.Count == 0 ? layers
                         : layers.SetItem(last, new IfcEditList(layers[last].Edits.Where((_, i) => !refusedIndices.Contains(i))));
-                    var session = new ModelSession(source, overlay, Path, sourceStamp, cancellation, report, chain: new(kept, chainSeed))
-                        { sourceDigest = digest };
+                    var session = new ModelSession(source, overlay, Path, sourceStamp, cancellation, report, new(kept, chainSeed))
+                        { SourceDigest = SourceDigest };
                     released = true; // The new session owns the retained source reference.
                     return new(session, overlay.Report, ignored);
                 }
@@ -148,8 +140,7 @@ public sealed partial class ModelSession
     // Layers lower one at a time (section 3.3), so the native planner gives an untyped cell the
     // wrapper the state before its layer holds. Template inference reads that same state, the replay
     // origin: the base for an opened model, this model for an Apply result (exactly the replay of
-    // its chain). An overlay attached with WithEdits or WithLiveEdits is not the origin: Apply
-    // replays from the frozen base.
+    // its chain).
     private IfcEditList ResolveTemplateWrappers(IfcEditList layer, byte[] digest, CancellationToken token)
     {
         var edits = layer.Edits.ToArray();
@@ -164,7 +155,7 @@ public sealed partial class ModelSession
         }
         if (candidates.Count == 0) return new IfcEditList(edits);
         var ids = candidates.Select(c => c.Id).Distinct().ToArray();
-        var rows = ReplayOriginRows(ids, token);
+        var rows = QuerySemantics(ids, token: token, once: true);
         foreach (var (index, edit, type, id) in candidates)
         {
             var key = edit.PropertySet + "." + edit.Property;
@@ -173,11 +164,6 @@ public sealed partial class ModelSession
         }
         return new IfcEditList(edits);
     }
-
-    private IReadOnlyDictionary<ulong, ElementSemantics> ReplayOriginRows(ulong[] ids, CancellationToken token) =>
-        Chain is not null
-            ? ReadShared((_, cancellation) => properties.Query(ids, true, cancellation, null), token)
-            : source.Properties.Query(ids, true, token, null);
 
     // Target identity reads the replay origin too (E4 review round 5): the oracle reopens the
     // previous stage's output and looks the target up there, so a row an upstream layer retired

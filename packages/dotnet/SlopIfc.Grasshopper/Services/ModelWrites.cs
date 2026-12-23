@@ -37,7 +37,7 @@ public sealed partial class ModelSession
     /// <summary>`digest:&lt;d&gt;` when this model's content equals a file with SHA-256 d: an opened
     /// model, or an Apply result whose edits lowered nothing. Otherwise a key over the base
     /// source digest, the canonical layers and the seed (section 4, Stale).</summary>
-    internal string ContentKey => contentKey ??= ContentKeyFor(sourceDigest);
+    internal string ContentKey => contentKey ??= ContentKeyFor(SourceDigest);
     internal string? ContentKeyIfReady => Volatile.Read(ref contentKey);
     private Task<string>? contentKeyTask;
 
@@ -66,9 +66,6 @@ public sealed partial class ModelSession
         return contentKey = "edits:" + Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant();
     }
 
-    /// <summary>The SHA-256 of the bytes Open IFC holds (computed from them at open, never reread).</summary>
-    internal string? HeldSourceDigest => sourceDigest;
-
     /// <summary>Whether the source file on disk differs from the bytes Open IFC holds: gone,
     /// unreadable, or a different SHA-256. Exact whatever the file's size and times say, so it is
     /// decided the same way every time. Hashes the file: call it off the UI thread.</summary>
@@ -79,7 +76,7 @@ public sealed partial class ModelSession
         {
             using var stream = new FileStream(Path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             var hash = SHA256.HashDataAsync(stream, token).AsTask().GetAwaiter().GetResult();
-            return !Convert.ToHexString(hash).Equals(sourceDigest, StringComparison.OrdinalIgnoreCase);
+            return !Convert.ToHexString(hash).Equals(SourceDigest, StringComparison.OrdinalIgnoreCase);
         }
         catch (IOException) { return true; }
         catch (UnauthorizedAccessException) { return true; }
@@ -108,18 +105,15 @@ public sealed partial class ModelSession
         }
     }
 
-    /// <summary>Writes this model with M5's temporary, slot and atomic install, delivery only. The
+    /// <summary>Writes this model with a temporary and an atomic install, delivery only. The
     /// caller holds a write lease, so this runs even after the producing component replaced the
     /// model. Nothing is read from disk: an Apply result writes its overlay, and an opened model
     /// writes a session attached to the eager reader's own opening bytes, byte-identical to what
-    /// Open IFC read, whatever happened to the source file since (E5 review round 2). A Data only
-    /// model writes its base's unedited overlay, the same bytes.</summary>
+    /// Open IFC read, whatever happened to the source file since (E5 review round 2).</summary>
     internal IfcExportOutcome Export(string path, IfcExportOptions options, CancellationToken token)
     {
-        if (live is not null) throw new NotSupportedException("Write IFC writes opened files and Apply results, not live edit sessions.");
         if (edited is not null) return edited.Export(path, options, token);
-        if (source.DataReader is { } data) return data.Export(path, options, token);
-        using var attached = source.Geometry.BeginEditing(cancellationToken: token);
+        using var attached = source.Eager.BeginEditing(cancellationToken: token);
         return attached.ExportDelivery(path, options, token);
     }
 }

@@ -1,4 +1,4 @@
-/* Native parser ABI v1. All pointers require their owner to stay open. */
+/* Native parser ABI v2. All pointers require their owner to stay open. */
 #ifndef SLOPIFC_NATIVE_H
 #define SLOPIFC_NATIVE_H
 #include "slopifc_geometry.h"
@@ -22,7 +22,6 @@ typedef struct { uint32_t abi_version, descriptor_size; uint64_t reserved;
 typedef struct { uint32_t abi_version, descriptor_size; uint64_t reserved;
  uint64_t count; uint32_t type_id, reserved_type;
  const uint8_t *name_ptr; uint64_t name_len; } SlopIfcTypeCount;
-typedef struct SlopIfcCancellation SlopIfcCancellation;
 typedef struct SlopIfcValidation SlopIfcValidation;
 typedef struct SlopIfcGeoreferencing SlopIfcGeoreferencing;
 
@@ -32,7 +31,6 @@ typedef struct SlopIfcEditSave SlopIfcEditSave;
 typedef struct SlopIfcEditResult SlopIfcEditResult;
 typedef struct SlopIfcEditError SlopIfcEditError;
 typedef struct SlopIfcEditCancellation SlopIfcEditCancellation;
-typedef struct SlopIfcEditPathReceipt SlopIfcEditPathReceipt;
 typedef struct SlopIfcEditPathIdentity SlopIfcEditPathIdentity;
 typedef struct SlopIfcEditPathOutcome SlopIfcEditPathOutcome;
 typedef struct SlopIfcEditView SlopIfcEditView;
@@ -91,16 +89,12 @@ enum {
  SLOPIFC_EDIT_WRONG_OWNER = 50,
  SLOPIFC_EDIT_SAVE_RELEASED = 51,
  SLOPIFC_EDIT_SAVE_FAILED = 52,
- SLOPIFC_EDIT_WRONG_SAVE_KIND = 53,
  SLOPIFC_EDIT_INVALID_DESTINATION_PATH = 54,
  SLOPIFC_EDIT_DESTINATION_CHANGED = 55,
  SLOPIFC_EDIT_DESTINATION_IDENTITY_UNAVAILABLE = 56,
  SLOPIFC_EDIT_DESTINATION_EXISTS = 57,
  SLOPIFC_EDIT_DESTINATION_IN_USE = 58,
  SLOPIFC_EDIT_REPLACEMENT_FAILED = 59,
- SLOPIFC_EDIT_INSTALLED_NOT_ACKNOWLEDGED = 60,
- SLOPIFC_EDIT_SUPERSEDED = 61,
- SLOPIFC_EDIT_DESTINATION_UNVERIFIED = 62,
  SLOPIFC_EDIT_EXTERNAL_OUTCOME_UNKNOWN = 63,
  SLOPIFC_EDIT_DESTINATION_CONTENT_CHANGED = 64,
  SLOPIFC_EDIT_INHERITED_PROPERTY_SET = 65,
@@ -182,24 +176,17 @@ enum { SLOPIFC_EDIT_LIFECYCLE_EDITING = 1, SLOPIFC_EDIT_LIFECYCLE_CLOSED = 2 };
    (its published revision; dirty 1 when it differs from the source). */
 enum { SLOPIFC_EDIT_LIFECYCLE_FROZEN = 3 };
 enum {
- SLOPIFC_EDIT_PUBLICATION_INSTALLED = 1,
- SLOPIFC_EDIT_PUBLICATION_INSTALLED_NOT_ACKNOWLEDGED = 2,
- SLOPIFC_EDIT_PUBLICATION_SUPERSEDED = 3,
- SLOPIFC_EDIT_PUBLICATION_CURRENT = 4,
- SLOPIFC_EDIT_PUBLICATION_UNVERIFIED = 5
-};
-enum {
  SLOPIFC_EDIT_IDENTITY_FILE_ID = 1,
  SLOPIFC_EDIT_IDENTITY_PATH_AND_DIGEST = 2
 };
 typedef struct { const uint8_t *ptr; uint64_t len; } SlopIfcEditBytes;
 /* Zero cap means uncapped. The cap covers the record store and editing
    allocations that the model owns. Independently owned results and errors
-   use their own allocations. Zero timeout uses the 30-second default. */
+   use their own allocations. */
 typedef struct {
  uint32_t abi_version, descriptor_size;
  uint64_t reserved;
- uint32_t flags, verification_timeout_ms;
+ uint32_t flags, reserved_flags;
  uint64_t expected_revision, memory_cap_bytes;
  SlopIfcEditCancellation *cancellation;
 } SlopIfcEditOptions;
@@ -213,7 +200,7 @@ typedef struct {
 typedef struct {
  uint32_t lifecycle, dirty;
  uint64_t revision, saved_revision, storage_generation, entity_count,
-          slot_high_water, undo_count, redo_count, history_bytes,
+          slot_high_water, undo_count, redo_count,
           requested_bytes, peak_requested_bytes, owner_generation;
 } SlopIfcEditState;
 typedef struct {
@@ -235,6 +222,7 @@ typedef struct {
  SlopIfcEditChange change;
  SlopIfcEditClearPreflight preflight;
  SlopIfcEditBytes bytes;
+ uint64_t history_bytes; /* get_state only: counting it walks the whole history */
 } SlopIfcEditResultView;
 typedef struct {
  uint32_t abi_version, descriptor_size;
@@ -275,7 +263,7 @@ typedef struct {
  uint64_t table_row; /* analytic Brep refusals: zero-based row in column */
 } SlopIfcEditErrorView;
 typedef struct { uint64_t volume; uint8_t file[16]; } SlopIfcEditFileIdentity;
-/* identity_strength describes the coordinator key. A provider with usable
+/* identity_strength describes the destination key. A provider with usable
    directory IDs can still leave an existing file_identity zero. */
 typedef struct {
  uint32_t abi_version, descriptor_size;
@@ -284,18 +272,16 @@ typedef struct {
  SlopIfcEditFileIdentity parent_identity, file_identity;
  SlopIfcEditBytes canonical_parent, canonical_leaf, resolved_path;
 } SlopIfcEditPathIdentityView;
+/* queue_ns is the wait for other saves of this process. */
 typedef struct {
- uint64_t produce_ns, flush_ns, queue_ns, replace_ns, verify_ns, mark_ns,
-          slot_ns, verified_bytes;
+ uint64_t produce_ns, flush_ns, queue_ns, replace_ns;
 } SlopIfcEditPathTimings;
 typedef struct {
  uint32_t abi_version, descriptor_size;
  uint64_t reserved;
- uint32_t publication;
- SlopIfcEditStatus cause;
- uint32_t identity_strength, has_current_identity;
- uint64_t revision, generation, byte_count;
- SlopIfcEditFileIdentity installed_identity, current_identity;
+ uint32_t identity_strength;
+ uint64_t revision, byte_count;
+ SlopIfcEditFileIdentity installed_identity;
  SlopIfcEditBytes resolved_path;
  uint8_t sha256[32];
  SlopIfcEditPathTimings timings;
@@ -358,13 +344,14 @@ SlopIfcEditStatus slopifc_native_edit_cursor_begin(SlopIfcEditModel *, SlopIfcEd
 SlopIfcEditStatus slopifc_native_edit_read_entities(SlopIfcEditModel *, const SlopIfcEditCursor *, uint32_t limit, SlopIfcEditResult **, SlopIfcEditError **);
 /* Find returns one metadata row. Project returns metadata in input order.
    Missing/deleted IDs and absent GUIDs return UNKNOWN_ENTITY. A projection
-   error identifies the missing Express ID and zero-based request index. */
+   error identifies the missing Express ID and zero-based request index.
+   A nullable token is polled while it runs. */
 SlopIfcEditStatus slopifc_native_edit_find_entity(SlopIfcEditModel *, uint64_t id, SlopIfcEditResult **, SlopIfcEditError **);
 /* The GlobalId must be 22 decoded bytes. If several live records share it,
    the last in STEP output order wins. A lookup miss includes the requested
    GlobalId in the owned error reason, escaped and truncated for long input. */
 SlopIfcEditStatus slopifc_native_edit_find_element_by_guid(SlopIfcEditModel *, const uint8_t *, uint64_t len, SlopIfcEditResult **, SlopIfcEditError **);
-SlopIfcEditStatus slopifc_native_edit_project_metadata(SlopIfcEditModel *, const uint64_t *, uint64_t count, SlopIfcEditResult **, SlopIfcEditError **);
+SlopIfcEditStatus slopifc_native_edit_project_metadata(SlopIfcEditModel *, const uint64_t *, uint64_t count, SlopIfcEditCancellation *, SlopIfcEditResult **, SlopIfcEditError **);
 /* Counts are dense by generated schema type ID. Type selection returns
    Express IDs in live slot order. Unknown types return an empty selection.
    include_subtypes must be zero or one. */
@@ -376,13 +363,20 @@ SlopIfcEditStatus slopifc_native_edit_get_open_diagnostics(SlopIfcEditModel *, S
 /* Indices outside the live record's attribute count return ATTRIBUTE_INDEX. */
 /* A valid positional attribute of an opaque extension has an empty name. */
 SlopIfcEditStatus slopifc_native_edit_get_attribute_name(SlopIfcEditModel *, uint64_t id, uint32_t index, SlopIfcEditResult **, SlopIfcEditError **);
-/* Value paths are nonempty, zero-based indices (attribute, then children).
+/* Writes 1 when the entity has the named type or a subtype of it, else 0. */
+SlopIfcEditStatus slopifc_native_edit_is_a(SlopIfcEditModel *, uint64_t id, const uint8_t *name, uint64_t len, uint32_t *out, SlopIfcEditError **);
+/* One value as the descriptor slopifc_native_value fills; children are only
+   counted. The result owns the text or bytes that the descriptor points to.
+   It is null when the value has none. */
+SlopIfcEditStatus slopifc_native_edit_value(SlopIfcEditModel *, uint64_t id, const uint32_t *path, uint64_t count, SlopIfcValue *out, SlopIfcEditResult **, SlopIfcEditError **);
+/* Value paths are zero-based indices (attribute, then children). An empty path
+   reads all attributes of the entity as one list.
    Values use the tagged semantic JSON value shape. Query semantics uses the
    existing semantic JSON v1 batch shape with an explicit ID selection.
    All byte results are length-delimited. */
 SlopIfcEditStatus slopifc_native_edit_read_value(SlopIfcEditModel *, uint64_t id, const uint32_t *path, uint64_t count, SlopIfcEditResult **, SlopIfcEditError **);
-/* A nullable cancellation token is checked before the query and during lazy
-   index preparation. A cancelled build leaves the index unpublished. */
+/* A nullable cancellation token is checked during lazy index preparation and
+   before each product. A cancelled build leaves the index unpublished. */
 SlopIfcEditStatus slopifc_native_edit_query_semantics(SlopIfcEditModel *, const uint64_t *, uint64_t count, uint32_t include_type, SlopIfcEditCancellation *, SlopIfcEditResult **, SlopIfcEditError **);
 /* The same selection and cancellation as query_semantics. The result bytes are
    semantic binary format 1 (see slopifc_semantic_query_binary). */
@@ -403,34 +397,29 @@ SlopIfcEditStatus slopifc_native_edit_save_buffered(SlopIfcEditModel *, const Sl
 SlopIfcEditStatus slopifc_native_edit_mark_saved(SlopIfcEditModel *, SlopIfcEditSave *, const SlopIfcEditOptions *, SlopIfcEditError **);
 void slopifc_native_edit_release_save(SlopIfcEditSave *);
 
-/* Once installed, publish returns an outcome and a receipt on success,
-   INSTALLED_NOT_ACKNOWLEDGED or SUPERSEDED. These handles are independent.
-   A path receipt can be verified after the model closes. A mark retry
-   verifies under the destination slot and performs no replacement.
+/* Writes and flushes a temporary beside the destination, then swaps it in
+   atomically and marks the model saved. The outcome describes the installed
+   file: the byte count and SHA-256 come from the write, and the file is not
+   read again. On any error there is no outcome, the old file is in place and
+   the model stays unsaved.
+   Saves of one process take turns from the destination check to the swap,
+   whatever their paths, because one mutex serves them all. A cancellation
+   requested while a save waits takes effect when its turn comes.
    NO_REPLACE returns UNSUPPORTED_OPERATION without installing if the
    filesystem cannot atomically install only when the destination is absent. */
-SlopIfcEditStatus slopifc_native_edit_save_publish_path(SlopIfcEditModel *, const uint8_t *, uint64_t, const SlopIfcEditOptions *, SlopIfcEditPathOutcome **, SlopIfcEditPathReceipt **, SlopIfcEditError **);
+SlopIfcEditStatus slopifc_native_edit_save_publish_path(SlopIfcEditModel *, const uint8_t *, uint64_t, const SlopIfcEditOptions *, SlopIfcEditPathOutcome **, SlopIfcEditError **);
 /* Identity and the 32-byte SHA-256 are independent, optional preconditions
-   checked in the destination turn. Identity binds the resolved key and
+   checked in the save's turn. Identity binds the resolved key and
    the current entry's existence and file ID (where available). A mismatch
    returns DESTINATION_CHANGED, or DESTINATION_CONTENT_CHANGED for a digest
    mismatch. Use both for an in-place write based on a previously read file.
    Filesystems generally provide no compare-and-replace rename against
    external writers. The last observation precedes the anchored rename.
-   DELIVERY_ONLY returns an installed outcome, leaves the saved baseline
-   intact and clears the optional receipt output. */
-SlopIfcEditStatus slopifc_native_edit_save_publish_path_ex(SlopIfcEditModel *, const uint8_t *, uint64_t, const SlopIfcEditOptions *, const SlopIfcEditPathIdentity *expected_destination, const uint8_t expected_current_sha256[32], uint32_t flags, SlopIfcEditPathOutcome **, SlopIfcEditPathReceipt **, SlopIfcEditError **);
+   DELIVERY_ONLY leaves the saved baseline as it was. */
+SlopIfcEditStatus slopifc_native_edit_save_publish_path_ex(SlopIfcEditModel *, const uint8_t *, uint64_t, const SlopIfcEditOptions *, const SlopIfcEditPathIdentity *expected_destination, const uint8_t expected_current_sha256[32], uint32_t flags, SlopIfcEditPathOutcome **, SlopIfcEditError **);
 SlopIfcEditStatus slopifc_native_edit_path_identity(const uint8_t *, uint64_t, SlopIfcEditPathIdentity **, SlopIfcEditError **);
 SlopIfcEditStatus slopifc_native_edit_path_identity_view(const SlopIfcEditPathIdentity *, SlopIfcEditPathIdentityView *, uint32_t capacity);
 void slopifc_native_edit_path_identity_release(SlopIfcEditPathIdentity *);
-/* Before explicitly unloading either library, stop all calls into that
-   library and drain its path verifiers. This joins any outstanding workers
-   after verification timeout or cancellation and can wait for provider I/O.
-   Complete the drain before dlclose/FreeLibrary. */
-void slopifc_native_edit_drain_path_verifiers(void);
-SlopIfcEditStatus slopifc_native_edit_mark_path_saved(SlopIfcEditPathReceipt *, const SlopIfcEditOptions *, SlopIfcEditPathOutcome **, SlopIfcEditError **);
-SlopIfcEditStatus slopifc_native_edit_path_publication_status(SlopIfcEditPathReceipt *, const SlopIfcEditOptions *, SlopIfcEditPathOutcome **, SlopIfcEditError **);
-void slopifc_native_edit_release_path_receipt(SlopIfcEditPathReceipt *);
 SlopIfcEditStatus slopifc_native_edit_path_outcome_view(const SlopIfcEditPathOutcome *, SlopIfcEditPathOutcomeView *, uint32_t capacity);
 void slopifc_native_edit_path_outcome_release(SlopIfcEditPathOutcome *);
 
@@ -692,15 +681,14 @@ SlopIfcEditStatus slopifc_native_edit_get_element_identity(SlopIfcEditModel *, u
 SlopIfcEditStatus slopifc_native_edit_get_edit_context(SlopIfcEditModel *, uint64_t id, SlopIfcEditCancellation *, SlopIfcEditResult **, SlopIfcEditError **);
 SlopIfcEditStatus slopifc_native_edit_clear_cache(SlopIfcEditModel *, SlopIfcEditError **);
 
-/* Hybrid attach (M5 PR 5): an edit model over an open eager reader handle of
+/* Hybrid attach (M5 PR 5): an edit model over an open reader handle of
    this same library (SlopIfcFile, or the Python core's file handle). The edit
-   store indexes the reader's exact retained opening bytes in place and never
-   re-reads its path; a reader that copied and BOM-stripped its input gets one
-   owned copy with the BOM restored. The reader stays usable and keeps the
-   opening snapshot. The caller keeps the reader open until `release` runs:
-   exactly once, after the edit model's final release, and only when attach
-   returned OK. Options take memory_cap_bytes and cancellation, as for open;
-   borrowed bytes do not count against the cap, a BOM-restored copy does. */
+   store indexes the reader's exact opening bytes in place and never re-reads
+   its path. The reader stays usable and keeps the opening snapshot. The caller
+   keeps the reader open until `release` runs: exactly once, after the edit
+   model's final release, and only when attach returned OK. Options take
+   memory_cap_bytes and cancellation, as for open; the reader's bytes do not
+   count against the cap. */
 enum { SLOPIFC_EDIT_FEATURE_ATTACH = 1u << 29 };
 typedef struct {
     uint32_t abi_version, descriptor_size;
@@ -1442,18 +1430,30 @@ SlopIfcEditStatus slopifc_native_edit_canonical_edit_list(const uint8_t *data, u
 uint32_t slopifc_native_abi_version(void);
 const char *slopifc_native_version(void);
 const char *slopifc_native_last_error(void);
+/* Opening indexes the records: it checks the exchange structure, record
+   boundaries, duplicate IDs and the payload of strings and binaries. Numbers,
+   enumerations and nesting are checked by the call that reads them, which then
+   returns PARSE_ERROR and names the record in slopifc_native_last_error.
+   slopifc_native_validate reports such a value as a parse failure. Best-effort
+   geometry leaves out the products that need such a record and names it in the
+   report. Strict or unreported geometry, analytic and clash calls fail with it.
+   An open file may be read from many threads at once. */
 uint32_t slopifc_native_open_path(const uint8_t *path, uint64_t len, SlopIfcFile **out);
 uint32_t slopifc_native_open_bytes(const uint8_t *data, uint64_t len, SlopIfcFile **out);
 /* Null close is a no-op. Every non-null handle must be closed exactly once. */
 void slopifc_native_close(SlopIfcFile *file);
 uint32_t slopifc_native_schema(SlopIfcFile *file, SlopIfcText *out);
 uint32_t slopifc_native_count(SlopIfcFile *file, uint64_t *out);
-/* Exact concrete-type counts from the parser index; order is unspecified.
+/* Exact concrete-type counts from the index, in order of first use in the file.
    Names are borrowed until file close. Null output with zero capacity probes
    required count; short buffers return BUFFER_TOO_SMALL without writing. */
 uint32_t slopifc_native_type_counts(SlopIfcFile *file, SlopIfcTypeCount *out, uint64_t capacity, uint64_t *required);
+/* A GlobalId that cannot be read is null. On failure the output is cleared. */
 uint32_t slopifc_native_entity_at(SlopIfcFile *file, uint64_t index, SlopIfcEntity *out);
 uint32_t slopifc_native_entity(SlopIfcFile *file, uint64_t id, SlopIfcEntity *out);
+/* The first lookup in a file builds its GlobalId map: about 0.2 s for 180 MB.
+   Every other call that reads one entity or value returns at once, but the
+   first read far into a long list walks all of it: about 1 ms for 1 MB. */
 uint32_t slopifc_native_by_guid(SlopIfcFile *file, const uint8_t *guid, uint64_t len, uint64_t *out);
 /* Without schema tables only the concrete type name matches. */
 uint32_t slopifc_native_is_a(SlopIfcFile *file, uint64_t id, const uint8_t *name, uint64_t len, uint32_t *out);
@@ -1468,12 +1468,9 @@ uint32_t slopifc_native_metadata(SlopIfcFile *file, const uint64_t *ids, uint64_
 uint32_t slopifc_native_cancellation_create(SlopIfcCancellation **out);
 void slopifc_native_cancellation_request(SlopIfcCancellation *token);
 void slopifc_native_cancellation_close(SlopIfcCancellation *token);
-/* Request is thread-safe; token must remain alive until prepare returns.
-   Cancellation is checked between products. Output is null on any failure. */
 /* Logical array payload and total retained requested allocation bytes, including
    unused chunk capacity and descriptor storage. Excludes allocator overhead. */
 uint32_t slopifc_native_geometry_memory(const SlopIfcGeometry *geometry, uint64_t *data_bytes, uint64_t *allocated_bytes);
-uint32_t slopifc_native_geometry_prepare(SlopIfcFile *file, uint32_t flags, SlopIfcCancellation *token, SlopIfcGeometry **out);
 /* Preflight an unplaced faceted face through the native reader's f64
  * ring acceptance and triangulation. Positions are packed f64 xyz triples
  * in model units. Ring lengths are outer first, with bound orientation applied.
@@ -1492,18 +1489,9 @@ uint32_t slopifc_native_faceted_rings_survive(const double *positions, uint64_t 
  * units. Use zero on the other axes. Bit 1 does not compare paired weld keys. */
 uint32_t slopifc_native_check_faceted_rings(const double *positions, uint64_t point_count,
     const uint32_t *ring_lengths, uint64_t ring_count, uint32_t check_display, uint32_t *flags);
-uint32_t slopifc_native_geometry_prepare_selected(SlopIfcFile *file, uint32_t flags, const uint64_t *ids, uint64_t count, SlopIfcCancellation *token, SlopIfcGeometry **out);
-/* Same ownership/options as geometry_prepare_reported, using SlopIfcStatus.
-   Cancellation/resource failures also retain any report allocated before work. */
-uint32_t slopifc_native_geometry_prepare_reported(SlopIfcFile *file, uint32_t flags, uint32_t mode, uint64_t capacity, uint32_t selected, const uint64_t *ids, uint64_t count, SlopIfcCancellation *token, SlopIfcGeometry **out, SlopIfcGeometryReport **report);
-/* Adds optional immutable curve sampling; same cancellation/report ownership. */
-uint32_t slopifc_native_geometry_prepare_quality(SlopIfcFile *file, uint32_t flags, uint32_t mode, uint64_t capacity, uint32_t selected, const uint64_t *ids, uint64_t count, SlopIfcCancellation *token, const SlopIfcCurveQuality *quality, SlopIfcGeometry **out, SlopIfcGeometryReport **report);
-uint32_t slopifc_native_geometry_report_json(SlopIfcGeometryReport *report, const uint8_t **out, uint64_t *len);
-void slopifc_native_geometry_report_close(SlopIfcGeometryReport *report);
-
-/* Opt-in partial instance validation of an already parsed file, not a strict
+/* Opt-in partial instance validation of an open file, not a strict
    STEP syntax/conformance check. OK means a report was produced, including
-   invalid/indeterminate or a bind failure with null verdict. Work budget counts
+   invalid/indeterminate, or a parse or bind failure with null verdict. Work budget counts
    indexed/validated records; has_work_budget=0 is unlimited, 1 enables it.
    Cancellation returns a partial report. Token must live until the call returns.
    The report owns its UTF-8 JSON independently of the file. Getter text is
@@ -1521,25 +1509,28 @@ uint32_t slopifc_native_georeferencing_json(const SlopIfcGeoreferencing *report,
 void slopifc_native_georeferencing_close(SlopIfcGeoreferencing *report);
 /* Owned exact analytic geometry. IDs mandatory; kind mask: axis=1, outline=2,
    prism=4, placement=8, box=16, grid_axis=32. All=63, none=0.
-   Context borrows file; result survives file/context closure. JSON getter span
-   is borrowed until result close. See docs/analytic-geometry.md. */
+   Context borrows file and does not change after creation: queries on one
+   context may overlap. A nullable token is polled between products. Result
+   survives file/context closure. JSON getter span is borrowed until result
+   close. See docs/analytic-geometry.md. */
 typedef struct SlopIfcAnalyticContext SlopIfcAnalyticContext;
 typedef struct SlopIfcAnalyticResult SlopIfcAnalyticResult;
 uint32_t slopifc_analytic_context_create(const SlopIfcFile *file, SlopIfcAnalyticContext **out);
 void slopifc_analytic_context_close(SlopIfcAnalyticContext *context);
-uint32_t slopifc_analytic_query(SlopIfcAnalyticContext *context, const uint64_t *ids, uint64_t count, uint32_t kinds, SlopIfcAnalyticResult **out);
+uint32_t slopifc_analytic_query(SlopIfcAnalyticContext *context, const uint64_t *ids, uint64_t count, uint32_t kinds, SlopIfcCancellation *token, SlopIfcAnalyticResult **out);
 uint32_t slopifc_analytic_json(const SlopIfcAnalyticResult *result, const uint8_t **out, uint64_t *len);
 void slopifc_analytic_result_close(SlopIfcAnalyticResult *result);
 
 /* Opt-in shared semantic API. A context borrows its immutable file until closed;
-   calls on one context must be serialized. The index is built only by a nonempty
-   query. IDs are mandatory: count=0 selects none, duplicates retain first order.
+   it does not change after creation, so queries on one context may overlap.
+   Creation builds the relation index and polls a nullable token meanwhile.
+   IDs are mandatory: count=0 selects none, duplicates retain first order.
    include_type is 0 or 1. Output handles are null on error. A result owns UTF-8
    JSON independently of context/file; its getter pointer lasts until result close.
    JSON IDs and integer values are decimal strings. See docs/semantic-queries.md. */
 typedef struct SlopIfcSemanticContext SlopIfcSemanticContext;
 typedef struct SlopIfcSemanticResult SlopIfcSemanticResult;
-uint32_t slopifc_semantic_context_create(const SlopIfcFile *file, SlopIfcSemanticContext **out);
+uint32_t slopifc_semantic_context_create(const SlopIfcFile *file, SlopIfcCancellation *token, SlopIfcSemanticContext **out);
 void slopifc_semantic_context_close(SlopIfcSemanticContext *context);
 uint32_t slopifc_semantic_query(SlopIfcSemanticContext *context, const uint64_t *ids, uint64_t count, uint32_t include_type, SlopIfcSemanticResult **out);
 uint32_t slopifc_semantic_json(const SlopIfcSemanticResult *result, const uint8_t **out, uint64_t *len);
@@ -1551,13 +1542,103 @@ uint32_t slopifc_semantic_json(const SlopIfcSemanticResult *result, const uint8_
    nodes (32 B), values (16 B), attributes (8 B), children (8 B), u32 string
    offsets (strings + 1) and the string bytes. Indices are u32; 0xFFFFFFFF is
    absent. src/slopifc/semantic/binary.zig is the normative layout. A nullable
-   token is polled during index preparation and between products; cancelled
-   returns SLOPIFC_CANCELLED. Get the bytes with slopifc_semantic_binary (the
+   token is polled between products; cancelled returns SLOPIFC_CANCELLED. Get the bytes with slopifc_semantic_binary (the
    JSON getter refuses a binary result and the reverse) and release the result
    with slopifc_semantic_result_close. */
 uint32_t slopifc_semantic_query_binary(SlopIfcSemanticContext *context, const uint64_t *ids, uint64_t count, uint32_t include_type, SlopIfcCancellation *token, SlopIfcSemanticResult **out);
 uint32_t slopifc_semantic_binary(const SlopIfcSemanticResult *result, const uint8_t **out, uint64_t *len);
 void slopifc_semantic_result_close(SlopIfcSemanticResult *result);
+
+/* Property and column tables: flat, fixed-size rows read in place. Rows refer to
+   each other by index; 0xFFFFFFFF is an absent index. A table owns all of its
+   memory and does not change with the file or model, which may close first.
+   Text is a range of `text` (UTF-8, not NUL-terminated); equal text has the equal
+   range, so names compare as integers. An absent name is empty. */
+typedef struct SlopIfcTableText { uint32_t offset, length; } SlopIfcTableText;
+typedef enum SlopIfcTableValueKind {
+  SLOPIFC_TABLE_OMITTED = 0, SLOPIFC_TABLE_DERIVED = 1, SLOPIFC_TABLE_INTEGER = 2,
+  SLOPIFC_TABLE_REAL = 3, SLOPIFC_TABLE_STRING = 4,
+  SLOPIFC_TABLE_STRING_BYTES = 5, /* not valid UTF-8 */
+  SLOPIFC_TABLE_ENUMERATION = 6, SLOPIFC_TABLE_REFERENCE = 7,
+  SLOPIFC_TABLE_BINARY = 8, SLOPIFC_TABLE_LIST = 9, SLOPIFC_TABLE_TYPED = 10,
+  SLOPIFC_TABLE_MISSING = 11 /* no such attribute, or its value is unreadable */
+} SlopIfcTableValueKind;
+/* payload: int64 or double bits, a referenced Express ID, a binary's bit length,
+   or for list and typed the first item (low 32 bits) and the item count (high 32
+   bits) in `values`. text: a string, an enumeration without dots or a binary's
+   bytes. measure: the symbol of the type written around the value, such as
+   IFCLENGTHMEASURE. Only a wrapper that does not hold exactly one plain value
+   stays a typed row. */
+typedef struct SlopIfcTableValue {
+  uint64_t payload; SlopIfcTableText text; uint32_t measure, kind;
+} SlopIfcTableValue;
+typedef struct SlopIfcTableData {
+  const SlopIfcTableValue *values; uint64_t value_count;
+  const SlopIfcTableText *symbols; uint64_t symbol_count; /* entity types and measures */
+  const uint8_t *text; uint64_t text_length;
+  uint64_t skipped; /* malformed, dangling or wrongly typed items left out */
+} SlopIfcTableData;
+
+/* Assignments of a product are contiguous: the sets of its type, then its own,
+   each by relationship ID and then as listed. An occurrence wins over its type:
+   where sets or properties share a name, take the last one, also when it has no
+   value. Only an unset attribute (kind 9) does not replace one. type_id is the type object a set is inherited from, or 0. relationship_id
+   connects the product to the set or the type; it is 0 when the selected entity
+   is a type object that lists the set. */
+typedef struct SlopIfcTableProduct { uint64_t id; uint32_t first_assignment, assignment_count; } SlopIfcTableProduct;
+typedef struct SlopIfcTableAssignment { uint64_t relationship_id, type_id; uint32_t product, set; } SlopIfcTableAssignment;
+/* kind: 0 properties, 1 quantities, 2 predefined (attributes as properties).
+   members[first_member..] are property indices. Each set, property and unit is
+   in the table once, however many products share it. */
+typedef struct SlopIfcTableSet {
+  uint64_t id; SlopIfcTableText name; uint32_t type, kind, first_member, member_count;
+} SlopIfcTableSet;
+/* kind, with its value rows in order:
+   0 single: value                     1 enumerated: values, enumeration reference
+   2 list: values                      3 bounded: upper, lower, set point, description
+   4 table: defining values, defined values, expression, interpolation, description
+   5 reference: entity, usage name, description
+   6 complex: usage name, description; has members
+   7 quantity: value                   9 attribute of a predefined set: value (id 0)
+   8 complex quantity: discrimination, quality, usage, description; has members
+   Members nest at most 32 levels and never form a cycle. unit is the authored
+   unit (a table's defining unit), or absent where the project's units apply. */
+typedef struct SlopIfcTableProperty {
+  uint64_t id; SlopIfcTableText name;
+  uint32_t type, kind, first_value, value_count, first_member, member_count, unit, defined_unit;
+} SlopIfcTableProperty;
+typedef struct SlopIfcTableUnit {
+  uint64_t id; SlopIfcTableText unit_type, prefix, name; uint32_t type, reserved;
+} SlopIfcTableUnit;
+typedef struct SlopIfcPropertyTable {
+  SlopIfcTableData data;
+  const SlopIfcTableProduct *products; uint64_t product_count;
+  const SlopIfcTableAssignment *assignments; uint64_t assignment_count;
+  const SlopIfcTableSet *sets; uint64_t set_count;
+  const uint32_t *members; uint64_t member_count;
+  const SlopIfcTableProperty *properties; uint64_t property_count;
+  const SlopIfcTableUnit *units; uint64_t unit_count;
+} SlopIfcPropertyTable;
+
+/* A name, or a position where name_length is 0. The name "type" is the entity
+   type. Entity e of column c is data.values[c * entity_count + e]. */
+typedef struct SlopIfcTableColumn { const char *name; uint32_t name_length, index; } SlopIfcTableColumn;
+typedef struct SlopIfcColumnTable { SlopIfcTableData data; uint64_t entity_count, column_count; } SlopIfcColumnTable;
+
+/* all = 1 selects every IfcProduct in file order and takes no IDs. Otherwise the
+   selection keeps the order and repeats of ids, which may name type objects. An
+   ID the file lacks returns SLOPIFC_NOT_FOUND, a name no type in the schema has
+   SLOPIFC_INVALID_ARGUMENT. Calls may overlap on one file. A nullable token is
+   polled while building; a failed or cancelled call sets *out to null. Close
+   accepts null. */
+uint32_t slopifc_property_table_create(const SlopIfcFile *file, const uint64_t *ids, uint64_t count, uint32_t all, uint32_t include_type, SlopIfcCancellation *token, SlopIfcPropertyTable **out);
+void slopifc_property_table_close(SlopIfcPropertyTable *table);
+uint32_t slopifc_column_table_create(const SlopIfcFile *file, const uint64_t *ids, uint64_t count, const SlopIfcTableColumn *columns, uint64_t column_count, SlopIfcCancellation *token, SlopIfcColumnTable **out);
+void slopifc_column_table_close(SlopIfcColumnTable *table);
+/* The same tables of an edited model's current revision, closed the same way. */
+SlopIfcEditStatus slopifc_native_edit_property_table(SlopIfcEditModel *, const uint64_t *ids, uint64_t count, uint32_t all, uint32_t include_type, SlopIfcEditCancellation *, SlopIfcPropertyTable **, SlopIfcEditError **);
+SlopIfcEditStatus slopifc_native_edit_column_table(SlopIfcEditModel *, const uint64_t *ids, uint64_t count, const SlopIfcTableColumn *columns, uint64_t column_count, SlopIfcEditCancellation *, SlopIfcColumnTable **, SlopIfcEditError **);
+
 /* BVH clash detection between the instances of one prepared geometry (the
    engine the WASM clash scene runs). Hard clashes penetrate deeper than
    hard_tolerance_m; clearance clashes are closer than clearance_m. flags: 1 hard,

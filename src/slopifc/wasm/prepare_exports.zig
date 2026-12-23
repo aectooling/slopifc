@@ -24,6 +24,7 @@ const requireBaseModel = @import("model.zig").requireBaseModel;
 const requireModel = @import("model.zig").requireModel;
 const semanticRowForExpressId = @import("model.zig").semanticRowForExpressId;
 const semantic_features_all = @import("types.zig").semantic_features_all;
+const unreadableRecord = @import("model.zig").unreadableRecord;
 const validSlice = @import("memory.zig").validSlice;
 const validateMetadataProjection = @import("metadata_projection.zig").validateMetadataProjection;
 const validateOutput = @import("memory.zig").validateOutput;
@@ -274,7 +275,7 @@ fn prepareSelectedImpl(handle: u32, flags: u32, selected: ?[]const u64) i32 {
         buildRender(model, flags, selected, &failure) catch |err| {
             return switch (err) {
                 error.OutOfMemory => outOfMemory(),
-                error.Parse => fail(.parse, "could not parse IFC geometry input", .{}),
+                error.Parse => if (model.projection_file) |file| unreadableRecord(file) else fail(.parse, "could not parse IFC geometry input", .{}),
                 // Render byte/count limits, or a strict per-product work limit.
                 error.GeometryTooLarge => if (failure.product_id != 0)
                     fail(.range, "geometry preparation exceeded a resource limit at IFC #{d} (item #{d})", .{ failure.product_id, failure.item_id })
@@ -310,10 +311,11 @@ const GeometryFailure = struct {
 
 fn buildRender(model: *Model, flags: u32, selected: ?[]const u64, failure: *GeometryFailure) render_impl.BuildError!void {
     const geom_file = model.projection(false) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.Parse;
+    geom_file.usable(if (model.geometry_diagnostics) |owned| owned.report.mode == .best_effort else false) catch return error.Parse;
     // Diagnostics off prepares as best effort; this summary only names a failure.
     var unreported: geometry_report.diagnostics.Report = .{};
     const report = if (model.geometry_diagnostics) |owned| &owned.report else &unreported;
-    var result = render_impl.buildSelectedReportedQuality(abi_allocator, geom_file, model, flags, null, selected, report, model.curve_quality_options) catch |err| {
+    var result = render_impl.buildSelectedReportedQuality(abi_allocator, geom_file, model, flags, null, selected, report, model.curve_quality_options, .{}) catch |err| {
         failure.* = .{ .product_id = report.failure_product_id, .item_id = report.failure_item_id };
         return switch (err) {
             error.Cancelled => unreachable,
@@ -334,7 +336,8 @@ fn buildRender(model: *Model, flags: u32, selected: ?[]const u64, failure: *Geom
         .index_chunks = Span.ofSlice(Span, chunks[vertex_chunks.len..]),
     };
     inline for (@typeInfo(@TypeOf(result.render)).@"struct".field_names) |name| {
-        if (comptime !std.mem.eql(u8, name, "abi_version") and !std.mem.eql(u8, name, "descriptor_size") and !std.mem.eql(u8, name, "vertex_chunks") and !std.mem.eql(u8, name, "index_chunks")) {
+        // The product counts stay in `model.products`; this ABI has no field for them yet.
+        if (comptime @hasField(@TypeOf(model.render), name) and !std.mem.eql(u8, name, "abi_version") and !std.mem.eql(u8, name, "descriptor_size") and !std.mem.eql(u8, name, "vertex_chunks") and !std.mem.eql(u8, name, "index_chunks")) {
             const value = @field(result.render, name);
             @field(model.render, name) = if (comptime @TypeOf(value) == NativeSpan) wasmSpan(value) else value;
         }

@@ -1,7 +1,6 @@
 """Python ctypes binding for the slopifc C ABI.
 
-Entities are views into the owning File; returned ABI strings are freed by the
-binding. Build the platform library with `zig build python`.
+Entities are views into the owning File. Build the platform library with `zig build python`.
 """
 
 from __future__ import annotations
@@ -13,13 +12,16 @@ import json
 import os
 import platform
 import stat
-import threading
+from array import array
 from dataclasses import dataclass
 from numbers import Integral
 from types import MappingProxyType
-from typing import Iterator, List, Mapping, Optional, Union
+from typing import TYPE_CHECKING, Iterator, List, Mapping, Optional, Union
 
-__version__ = "0.2.3"
+if TYPE_CHECKING:
+    import numpy
+
+__version__ = "0.3.0"
 __all__ = [
     "BrepEncoding",
     "BrepItemKind",
@@ -43,6 +45,7 @@ __all__ = [
     "CurveQuality",
     "GeometryError",
     "Mesh",
+    "ProductCounts",
     "IfcReader",
     "EditableFile",
     "EditableView",
@@ -68,13 +71,10 @@ __all__ = [
     "BufferedSave",
     "SaveReceipt",
     "PathPublication",
-    "PathReceipt",
     "IfcEditError",
     "StaleRevisionError",
     "ReferencedEntityError",
     "UnsupportedOperationError",
-    "InstalledNotAcknowledgedError",
-    "SupersededError",
     "ClosedModelError",
     "TransactionAbortedError",
     "ExternalOutcomeUnknownError",
@@ -87,8 +87,6 @@ try:
     import numpy as _NUMPY
 except ImportError:
     _NUMPY = None  # type: ignore[assignment]
-
-IfcFile = "File"  # set after the class is defined below
 
 
 def _find_library() -> str:
@@ -119,6 +117,10 @@ def _find_library() -> str:
 
 
 _lib = ctypes.CDLL(_find_library())
+# The same library for calls that take about a microsecond and never wait. They
+# keep the GIL: giving it up costs more than the call, and with another busy
+# thread a read would wait for up to 5 ms to get it back.
+_short = ctypes.PyDLL(_lib._name, handle=_lib._handle)
 
 _c_void = ctypes.c_void_p
 _c_u64 = ctypes.c_uint64
@@ -165,118 +167,55 @@ class _NumericShape(ctypes.Structure):
 def _configure() -> None:
     L = _lib
     L.slopifc_c_abi_version.restype = ctypes.c_uint32
-    if L.slopifc_c_abi_version() != 6:
+    if L.slopifc_c_abi_version() != 8:
         raise ImportError("slopifc native library has an incompatible C ABI version")
     L.slopifc_version.restype = _c_charptr
     L.slopifc_last_error.restype = _c_charptr
 
-    L.slopifc_open_bytes.argtypes = [_c_charptr, ctypes.c_size_t]
-    L.slopifc_open_bytes.restype = _c_void
-    L.slopifc_source_alloc.argtypes = [ctypes.c_size_t, ctypes.POINTER(_c_void)]
-    L.slopifc_source_alloc.restype = None
-    L.slopifc_source_free.argtypes = [_c_void, ctypes.c_size_t]
-    L.slopifc_source_free.restype = None
-    L.slopifc_open_owned_source.argtypes = [ctypes.POINTER(_c_void), ctypes.c_size_t, ctypes.POINTER(_c_void)]
-    L.slopifc_open_owned_source.restype = None
-    L.slopifc_close.argtypes = [_c_void]
-    L.slopifc_python_close_owned.argtypes = [ctypes.POINTER(_c_void), ctypes.c_uint32, ctypes.c_size_t]
-    L.slopifc_python_close_owned.restype = None
-    if hasattr(L, "slopifc_semantic_context_create"):
-        L.slopifc_semantic_context_create.argtypes = [_c_void, ctypes.POINTER(_c_void)]
-        L.slopifc_semantic_context_create.restype = ctypes.c_uint32
-        L.slopifc_semantic_context_close.argtypes = [_c_void]
-        L.slopifc_semantic_context_close.restype = None
-        L.slopifc_semantic_query.argtypes = [_c_void, ctypes.POINTER(_c_u64), _c_u64, ctypes.c_uint32, ctypes.POINTER(_c_void)]
-        L.slopifc_semantic_query.restype = ctypes.c_uint32
-        L.slopifc_semantic_json.argtypes = [_c_void, ctypes.POINTER(_c_void), ctypes.POINTER(_c_u64)]
-        L.slopifc_semantic_json.restype = ctypes.c_uint32
-        L.slopifc_semantic_result_close.argtypes = [_c_void]
-        L.slopifc_semantic_result_close.restype = None
-    if hasattr(L, "slopifc_analytic_context_create"):
-        L.slopifc_analytic_context_create.argtypes = [_c_void, ctypes.POINTER(_c_void)]
-        L.slopifc_analytic_context_create.restype = ctypes.c_uint32
-        L.slopifc_analytic_context_close.argtypes = [_c_void]
-        L.slopifc_analytic_context_close.restype = None
-        L.slopifc_analytic_query.argtypes = [_c_void, ctypes.POINTER(_c_u64), _c_u64, ctypes.c_uint32, ctypes.POINTER(_c_void)]
-        L.slopifc_analytic_query.restype = ctypes.c_uint32
-        L.slopifc_analytic_json.argtypes = [_c_void, ctypes.POINTER(_c_void), ctypes.POINTER(_c_u64)]
-        L.slopifc_analytic_json.restype = ctypes.c_uint32
-        L.slopifc_analytic_result_close.argtypes = [_c_void]
-        L.slopifc_analytic_result_close.restype = None
+    holder, ids = ctypes.POINTER(_c_void), ctypes.POINTER(_c_u64)
+    value, status = ctypes.POINTER(_ValueDescriptor), ctypes.c_uint32
+    error = [ctypes.POINTER(ctypes.c_char), ctypes.c_size_t]
+    for name, arguments, result in (
+        ("source_alloc", [ctypes.c_size_t, holder], None),
+        ("open_owned_source", [holder, ctypes.c_size_t, holder], None),
+        ("python_close_owned", [holder, ctypes.c_uint32, ctypes.c_size_t], None),
+        ("semantic_context_create", [_c_void, _c_void, holder], status),
+        ("semantic_query", [_c_void, ids, _c_u64, ctypes.c_uint32, holder], status),
+        ("semantic_json", [_c_void, holder, ids], status),
+        ("analytic_context_create", [_c_void, holder], status),
+        ("analytic_query", [_c_void, ids, _c_u64, ctypes.c_uint32, _c_void, holder], status),
+        ("analytic_json", [_c_void, holder, ids], status),
+        ("python_file_validate_json_with_error",
+         [_c_void, ctypes.c_uint32, _c_u64, ctypes.c_uint32, *error, holder], None),
+        ("python_file_georeferencing_json_with_error", [_c_void, *error, holder], None),
+        ("file_by_guid", [_c_void, _c_charptr], _c_u64),
+        ("file_query_type_ids", [_c_void, _c_charptr, ctypes.c_bool, _c_void, ctypes.c_size_t], _c_u64),
+        ("entity_query_numeric",
+         [_c_void, _c_u64, ids, ctypes.c_size_t, _c_void, ctypes.c_size_t, ctypes.POINTER(_NumericShape)], _c_u8),
+    ):
+        function = getattr(L, "slopifc_" + name)
+        function.argtypes, function.restype = arguments, result
 
-    L.slopifc_file_count.argtypes = [_c_void]
-    L.slopifc_file_count.restype = _c_u64
-    L.slopifc_file_schema.argtypes = [_c_void]
-    L.slopifc_file_schema.restype = _c_void
-    L.slopifc_python_file_schema.argtypes = [_c_void, ctypes.POINTER(_c_void)]
-    L.slopifc_python_file_schema.restype = None
-    L.slopifc_python_file_validate_json.argtypes = [_c_void, ctypes.c_uint32, _c_u64, ctypes.c_uint32, ctypes.POINTER(_c_void)]
-    L.slopifc_python_file_validate_json.restype = None
-    L.slopifc_python_file_georeferencing_json.argtypes = [_c_void, ctypes.POINTER(_c_void)]
-    L.slopifc_python_file_georeferencing_json.restype = None
-    L.slopifc_python_file_validate_json_with_error.argtypes = [
-        _c_void, ctypes.c_uint32, _c_u64, ctypes.c_uint32,
-        ctypes.POINTER(ctypes.c_char), ctypes.c_size_t, ctypes.POINTER(_c_void),
-    ]
-    L.slopifc_python_file_validate_json_with_error.restype = None
-    L.slopifc_python_file_georeferencing_json_with_error.argtypes = [
-        _c_void, ctypes.POINTER(ctypes.c_char), ctypes.c_size_t, ctypes.POINTER(_c_void),
-    ]
-    L.slopifc_python_file_georeferencing_json_with_error.restype = None
-    L.slopifc_file_by_id.argtypes = [_c_void, _c_u64]
-    L.slopifc_file_by_id.restype = _c_u64
-    L.slopifc_file_entity_id_at.argtypes = [_c_void, _c_u64]
-    L.slopifc_file_entity_id_at.restype = _c_u64
-    L.slopifc_file_entity_ids.argtypes = [_c_void, _c_u64, ctypes.POINTER(_c_u64), ctypes.c_size_t]
-    L.slopifc_file_entity_ids.restype = ctypes.c_size_t
-    L.slopifc_file_by_guid.argtypes = [_c_void, _c_charptr]
-    L.slopifc_file_by_guid.restype = _c_u64
-    L.slopifc_file_query_type_ids.argtypes = [
-        _c_void,
-        _c_charptr,
-        ctypes.c_bool,
-        ctypes.c_void_p,
-        ctypes.c_size_t,
-    ]
-    L.slopifc_file_query_type_ids.restype = _c_u64
+    for name, arguments, result in (
+        ("file_count", [_c_void], _c_u64),
+        ("python_file_schema", [_c_void, holder], None),
+        ("file_by_id", [_c_void, _c_u64], _c_u64),
+        ("file_entity_ids", [_c_void, _c_u64, ids, ctypes.c_size_t], ctypes.c_size_t),
+        ("python_is_entity_type", [_c_charptr], ctypes.c_bool),
+        ("python_entity_type", [_c_void, _c_u64], _c_charptr),
+        ("entity_is_a", [_c_void, _c_u64, _c_charptr], ctypes.c_bool),
+        ("entity_get_attr_count", [_c_void, _c_u64], _c_u64),
+        ("python_entity_get_attr_name", [_c_void, _c_u64, _c_u64, holder], None),
+        ("python_text", [_c_void, _c_u64, _c_charptr, _c_u64], _c_charptr),
+        ("python_query_named_value", [_c_void, _c_u64, _c_charptr, value], ctypes.c_int32),
+        ("entity_query_value", [_c_void, _c_u64, ids, ctypes.c_size_t, value], _c_u8),
+        ("entity_query_children",
+         [_c_void, _c_u64, ids, ctypes.c_size_t, _c_u64, value, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)],
+         _c_u8),
+    ):
+        function = getattr(_short, "slopifc_" + name)
+        function.argtypes, function.restype = arguments, result
 
-    L.slopifc_entity_type.argtypes = [_c_void, _c_u64]
-    L.slopifc_entity_type.restype = _c_void
-    L.slopifc_python_entity_type.argtypes = [_c_void, _c_u64, ctypes.POINTER(_c_void)]
-    L.slopifc_python_entity_type.restype = None
-    L.slopifc_entity_is_a.argtypes = [_c_void, _c_u64, _c_charptr]
-    L.slopifc_entity_is_a.restype = ctypes.c_bool
-    L.slopifc_entity_get_attr_count.argtypes = [_c_void, _c_u64]
-    L.slopifc_entity_get_attr_count.restype = _c_u64
-    L.slopifc_entity_get_attr_name.argtypes = [_c_void, _c_u64, _c_u64]
-    L.slopifc_entity_get_attr_name.restype = _c_void
-    L.slopifc_python_entity_get_attr_name.argtypes = [_c_void, _c_u64, _c_u64, ctypes.POINTER(_c_void)]
-    L.slopifc_python_entity_get_attr_name.restype = None
-    L.slopifc_python_query_named_value.argtypes = [
-        _c_void, _c_u64, _c_charptr, ctypes.POINTER(_ValueDescriptor),
-    ]
-    L.slopifc_python_query_named_value.restype = ctypes.c_int32
-    L.slopifc_entity_query_value.argtypes = [
-        _c_void,
-        _c_u64,
-        ctypes.POINTER(_c_u64),
-        ctypes.c_size_t,
-        ctypes.POINTER(_ValueDescriptor),
-    ]
-    L.slopifc_entity_query_value.restype = _c_u8
-    L.slopifc_entity_query_children.argtypes = [
-        _c_void, _c_u64, ctypes.POINTER(_c_u64), ctypes.c_size_t,
-        _c_u64, ctypes.POINTER(_ValueDescriptor), ctypes.c_size_t,
-        ctypes.POINTER(ctypes.c_size_t),
-    ]
-    L.slopifc_entity_query_children.restype = _c_u8
-    L.slopifc_entity_query_numeric.argtypes = [
-        _c_void, _c_u64, ctypes.POINTER(_c_u64), ctypes.c_size_t,
-        _c_void, ctypes.c_size_t, ctypes.POINTER(_NumericShape),
-    ]
-    L.slopifc_entity_query_numeric.restype = _c_u8
-
-    L.slopifc_free_string.argtypes = [_c_void]
 
 _configure()
 
@@ -284,12 +223,15 @@ _configure()
 class _NativeOwner:
     """Retain a native output holder until native code has consumed it."""
 
-    __slots__ = ("pointer", "kind", "size")
+    __slots__ = ("pointer", "kind", "size", "borrows")
 
-    def __init__(self, kind: int, size: int = 0):
+    def __init__(self, kind: int, size: int = 0, borrows=None):
         self.pointer = _c_void()
         self.kind = kind
         self.size = size
+        # Keeps the file open while this is in use. A garbage cycle may free the
+        # file first; closing a query context does not read it.
+        self.borrows = borrows
 
     def close(self):
         _lib.slopifc_python_close_owned(ctypes.byref(self.pointer), self.kind, self.size)
@@ -304,6 +246,34 @@ class _NativeOwner:
                 self.close()
 
 
+class _FileOwner(ctypes.c_void_p):
+    """The native file. It is freed with the last reference to it, or first of all
+    when that reference is part of a garbage cycle: Python finalizes every object
+    of a cycle before it clears any reference. Views then hold a null pointer.
+
+    ``File._handle`` is a view that keeps this object alive. A reader passes the
+    view to native code, so a file closed on another thread stays valid until
+    that call returns. Reads need no lock and ``File.close()`` never waits.
+    """
+
+    # Open native geometry iterators. Their threads read the file between pulls, so
+    # they close before it.
+    iterators: Mapping = {}
+
+    def _free(self):
+        for iterator in self.iterators.values():
+            _lib.slopifc_python_close_owned(ctypes.byref(iterator), _OWNED_GEOMETRY_ITERATOR, 0)
+        _lib.slopifc_python_close_owned(ctypes.byref(self), _OWNED_FILE, 0)
+
+    def __del__(self):
+        try:
+            self._free()
+        finally:
+            # A signal before a native call leaves its holder populated.
+            if self:
+                self._free()
+
+
 _OMITTED = 0
 _DERIVED = 1
 _INTEGER = 2
@@ -314,6 +284,10 @@ _REF = 6
 _LIST = 7
 _TYPED_WRAPPER = 8
 _BINARY = 9
+
+# STEP writes BOOLEAN and LOGICAL values like enumeration items. No enumeration
+# of a supported schema has an item with one of these names.
+_LOGICAL = {"T": True, "F": False, "U": "UNKNOWN"}
 
 
 @dataclass(frozen=True)
@@ -340,7 +314,7 @@ def _take_string(function, *args, _allow_null=False) -> Optional[str]:
             if _allow_null:
                 return None
             raise MemoryError("native string allocation failed")
-        return ctypes.string_at(owner.pointer).decode("utf-8")
+        return ctypes.string_at(owner.pointer).decode("utf-8", "surrogateescape")
     finally:
         # Equivalent to owner.close(): this holder always owns a string.
         _lib.slopifc_python_close_owned(ctypes.byref(owner.pointer), _OWNED_STRING, 0)
@@ -350,11 +324,19 @@ def _last_error() -> str:
     raw = _lib.slopifc_last_error()
     if not raw:
         return ""
-    return ctypes.cast(raw, _c_charptr).value.decode("utf-8") or ""
+    return ctypes.cast(raw, _c_charptr).value.decode("utf-8", "replace")
+
+
+def _check_query(status: int) -> None:
+    if status:
+        message = _last_error()
+        raise MemoryError(message) if status == 5 else RuntimeError(message)
 
 
 @functools.lru_cache(maxsize=64)
 def _encode_type_name(type_name: str) -> bytes:
+    if not isinstance(type_name, str):
+        raise TypeError(f"type_name must be a string, not {type_name!r}")
     if "\0" in type_name:
         raise ValueError("type_name must not contain NUL")
     return type_name.encode("utf-8")
@@ -367,86 +349,115 @@ def _encode_value_path(path: tuple[int, ...]):
     return (_c_u64 * len(path))(*path)
 
 
-def _express_id(value: int) -> int:
-    # ctypes silently reduces integers modulo 2**64. Reject invalid IDs before
-    # crossing the ABI so they cannot accidentally select a different entity.
-    if type(value) is not int and (isinstance(value, bool) or not isinstance(value, Integral)):
-        raise TypeError("express ID must be an integer")
+def _encode_guid(guid: str) -> Optional[bytes]:
+    """The bytes to look up, or None for text that no file can hold."""
+    if not isinstance(guid, str):
+        raise TypeError(f"guid must be a string, not {guid!r}")
+    if "\0" in guid:
+        raise ValueError("guid must not contain NUL")
+    try:
+        return guid.encode("utf-8", "surrogateescape")
+    except UnicodeEncodeError:
+        return None
+
+
+def _id(model, value) -> int:
+    """An Express ID argument of any call on ``model``.
+
+    Takes an entity of that model, an integer, or the decimal string that JSON
+    reports use for an ID. ctypes would silently reduce other integers modulo
+    2**64 and select a different entity.
+    """
+    if type(value) is not int:
+        if isinstance(value, Entity):
+            if value._file is not model:
+                raise ValueError(f"#{value._id} is an entity of another file")
+            return value._id
+        if isinstance(value, bool) or not isinstance(value, (Integral, str)):
+            raise TypeError(f"not an entity or unsigned 64-bit Express ID: {value!r}")
+        if isinstance(value, str) and not (value.isascii() and value.isdigit() and len(value) <= 20):
+            raise ValueError(f"not an entity or unsigned 64-bit Express ID: {value!r}")
+        value = int(value)
     if not 0 <= value < 2**64:
-        raise ValueError("express ID must be an unsigned 64-bit integer")
-    return int(value)
+        raise ValueError(f"not an entity or unsigned 64-bit Express ID: {value!r}")
+    return value
+
+
+def _id_array(model, values):
+    """One ID or many as a ctypes array; see ``_id``."""
+    if isinstance(values, (Entity, Integral, str)):
+        values = (values,)
+    elif _NUMPY is not None and isinstance(values, _NUMPY.ndarray):
+        values = values.tolist()
+    # Most are plain integers, and one table call may take a million of them.
+    ids = [value if type(value) is int and 0 <= value < 2**64 else _id(model, value) for value in values]
+    return (_c_u64 * len(ids)).from_buffer(array("Q", ids))
+
+
+@functools.lru_cache(maxsize=64)
+def _is_entity_type(type_name: str) -> bool:
+    return bool(_short.slopifc_python_is_entity_type(_encode_type_name(type_name)))
+
+
+def _require_entity_type(type_name: str) -> None:
+    if not _is_entity_type(type_name):
+        raise ValueError(f"unknown IFC entity type {type_name!r}")
 
 
 class File:
-    """A parsed IFC file."""
+    """A parsed IFC file.
 
-    __slots__ = ("_handle", "_owned_handle", "_attribute_names", "_lock",
-                 "_geometry_lease_tokens", "_semantic_context", "_semantic_holder")
+    Reads need no lock and may run on several threads. After :meth:`close`,
+    every read of the file or of its entities raises ``RuntimeError``.
+    """
 
-    def __init__(self, handle: int):
+    __slots__ = ("_handle", "_attribute_names", "_lock", "_semantics", "_iterators")
+
+    def __init__(self, owner: _FileOwner):
         from ._cleanup import ModelLock
+        # An exact c_void_p costs half as much per call as a subclass of it.
+        self._handle = _c_void.from_buffer(owner)
+        self._iterators = owner.iterators = {}
+        # Serializes geometry preparation and use of the semantic context.
         self._lock = ModelLock()
-        self._owned_handle = handle if isinstance(handle, _c_void) else _c_void(handle)
-        self._semantic_context = None
-        self._semantic_holder = _c_void()
-        self._handle = self._owned_handle
-        self._geometry_lease_tokens = set()
-        # File scope isolates schemas and releases cached metadata on close.
+        self._semantics = None
+        # File scope isolates schemas and releases cached metadata with the file.
         # Actual arity matters for permissively parsed short/extension records.
         self._attribute_names: dict[tuple[str, int], Mapping[str, int]] = {}
 
     def close(self) -> None:
-        """Close the file. Active geometry iterators retain its native storage."""
-        if not hasattr(self, "_attribute_names"):
-            return  # A partially constructed File has not acquired a file.
-        with self._lock:
-            try:
-                if self._handle:
-                    try:
-                        self._handle = 0
-                        self._semantic_context = None
-                        self._attribute_names.clear()
-                    finally:
-                        self._handle = 0
-                        self._semantic_context = None
-            finally:
-                try:
-                    if self._semantic_holder:
-                        _lib.slopifc_python_close_owned(ctypes.byref(self._semantic_holder), _OWNED_SEMANTIC_CONTEXT, 0)
-                finally:
-                    self._close_unleased_file()
+        """Close the file. Running reads and geometry iterators retain its native storage."""
+        self._handle = None
+        self._semantics = None
 
-    @property
-    def _geometry_leases(self):
-        return len(self._geometry_lease_tokens)
-
-    @property
-    def _pending_handle(self):
-        return (self._owned_handle.value or 0) if not self._handle else 0
-
-    def _close_unleased_file(self):
-        # The context borrows the file, as do any still-registered iterators.
-        if not self._handle and not self._geometry_lease_tokens and not self._semantic_holder and self._owned_handle:
-            _lib.slopifc_python_close_owned(ctypes.byref(self._owned_handle), _OWNED_FILE, 0)
+    def _open(self):
+        handle = self._handle
+        if not handle:  # None after close(), null once a garbage cycle freed the file
+            raise RuntimeError("file is closed")
+        return handle
 
     def prepare_geometry(self, options: GeometryOptions | None = None, *, copy: bool = True,
-                         workers: int = 1, implicit_instancing: bool = False) -> Geometry:
-        """Return geometry in metres; copy=False retains read-only native arrays."""
+                         workers: int | None = None, implicit_instancing: bool = False) -> Geometry:
+        """Return geometry in metres; copy=False retains read-only native arrays.
+
+        workers=None picks the number of threads; the result is the same for any."""
         from .geometry import prepare_geometry
         return prepare_geometry(self, options, copy=copy, workers=workers,
                                 implicit_instancing=implicit_instancing)
 
-    def iter_geometry(self, options: GeometryOptions | None = None, *, batches=None, copy: bool = True):
+    def iter_geometry(self, options: GeometryOptions | None = None, *, batches=None, copy: bool = True,
+                      workers: int | None = None):
         """Pull owned geometry batches; use as a context manager to release early."""
         from .geometry_batches import GeometryIterator
-        return GeometryIterator(self, options, batches, copy=copy)
+        return GeometryIterator(self, options, batches, copy=copy, workers=workers)
 
-    def _release_geometry_lease(self, token):
-        # Caller holds _lock. A retained iterator may finish after File.close().
-        try:
-            self._geometry_lease_tokens.discard(token)
-        finally:
-            self._close_unleased_file()
+    def _report(self, function, *args) -> dict:
+        error = ctypes.create_string_buffer(_ERROR_SNAPSHOT_CAPACITY)
+        value = _take_string(function, self._open(), *args, error, len(error), _allow_null=True)
+        if value is None:
+            message = error.value.decode("utf-8", "replace")
+            raise MemoryError(message) if message == "OutOfMemory" else RuntimeError(message)
+        return json.loads(value)
 
     def validate(self, *, max_diagnostics: int = 1000, work_budget: int | None = None) -> dict:
         """Return owned partial instance-validation JSON as a dict.
@@ -461,20 +472,8 @@ class File:
                 continue
             if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value < limit:
                 raise ValueError(f"{name} must be an unsigned {32 if name == 'max_diagnostics' else 64}-bit integer")
-        function = getattr(_lib, "slopifc_python_file_validate_json_with_error", None)
-        if function is None:
-            raise RuntimeError("native library does not support validation reports")
-        with self._lock:
-            if not self._handle:
-                raise RuntimeError("file is closed")
-            error = ctypes.create_string_buffer(_ERROR_SNAPSHOT_CAPACITY)
-            value = _take_string(function, self._handle, max_diagnostics, work_budget or 0, int(work_budget is not None), error, len(error), _allow_null=True)
-            if value is None:
-                message = error.value.decode("utf-8")
-                if message == "OutOfMemory":
-                    raise MemoryError(message)
-                raise RuntimeError(message)
-            return json.loads(value)
+        return self._report(_lib.slopifc_python_file_validate_json_with_error,
+                            max_diagnostics, work_budget or 0, int(work_budget is not None))
 
     def query_semantics(self, express_ids, *, include_type: bool = True) -> dict:
         """Return owned authored properties, quantities, materials and units.
@@ -485,33 +484,47 @@ class File:
         """
         if not isinstance(include_type, bool):
             raise ValueError("include_type must be boolean")
-        ids = list(express_ids)
-        if any(isinstance(value, bool) or not isinstance(value, Integral) or not 0 <= value < 2**64 for value in ids):
-            raise ValueError("express_ids must contain unsigned 64-bit integers")
-        ids = [int(value) for value in ids]
-        if not hasattr(_lib, "slopifc_semantic_query"):
-            raise RuntimeError("native library does not support semantic queries")
-        def check(status):
-            if status:
-                message = _last_error()
-                if status == 5:
-                    raise MemoryError(message)
-                raise RuntimeError(message)
+        handle = self._open()
+        ids = _id_array(self, express_ids)
         with self._lock:
-            if not self._handle:
-                raise RuntimeError("file is closed")
-            if not self._semantic_context:
-                self._semantic_context = self._semantic_holder
-                check(_lib.slopifc_semantic_context_create(self._handle, ctypes.byref(self._semantic_context)))
-            array = (_c_u64 * len(ids))(*ids)
+            context = self._semantics
+            if context is None:
+                context = _NativeOwner(_OWNED_SEMANTIC_CONTEXT, borrows=handle)
+                _check_query(_lib.slopifc_semantic_context_create(handle, None, ctypes.byref(context.pointer)))
+                self._semantics = context
+                if self._handle is None:  # closed meanwhile: do not retain the file
+                    self._semantics = None
             result = _NativeOwner(_OWNED_SEMANTIC_RESULT)
             try:
-                check(_lib.slopifc_semantic_query(self._semantic_context, array, len(ids), int(include_type), ctypes.byref(result.pointer)))
+                _check_query(_lib.slopifc_semantic_query(
+                    context.pointer, ids, len(ids), int(include_type), ctypes.byref(result.pointer)))
                 pointer, length = _c_void(), _c_u64()
-                check(_lib.slopifc_semantic_json(result.pointer, ctypes.byref(pointer), ctypes.byref(length)))
+                _check_query(_lib.slopifc_semantic_json(result.pointer, ctypes.byref(pointer), ctypes.byref(length)))
                 return json.loads(ctypes.string_at(pointer, length.value))
             finally:
                 result.close()
+
+    def psets(self, type_or_ids=None, *, include_type: bool = True) -> dict:
+        """Return ``{express_id: {set name: {property name: value}}}``.
+
+        ``type_or_ids`` is a type name (with subtypes), Express IDs or entities;
+        by default every IfcProduct. The inner dicts follow IfcOpenShell's
+        ``get_psets``: values of the type come first and the product's own
+        replace them, and ``"id"`` is the set's ID.
+        Use :meth:`query_semantics` for units, measure types and provenance.
+        """
+        from .tables import psets
+        return psets(self, type_or_ids, include_type=include_type)
+
+    def table(self, type_or_ids, columns) -> dict:
+        """Return one list per column, plus ``"id"``, for many entities.
+
+        ``type_or_ids`` is a type name (with subtypes), Express IDs or entities.
+        Columns are attribute names, positions or ``"type"``. A value is None
+        when the entity has no such attribute; a reference is an Express ID.
+        """
+        from .tables import table
+        return table(self, type_or_ids, columns)
 
     def query_analytic(self, express_ids, *, kinds=None) -> dict:
         """Return owned exact geometry in IFC world metres, without tessellation.
@@ -528,34 +541,24 @@ class File:
                 if kind not in names:
                     raise ValueError(f"unknown analytic kind: {kind!r}")
                 mask |= 1 << names.index(kind)
-        ids = list(express_ids)
-        if any(isinstance(v, bool) or not isinstance(v, Integral) or not 0 <= v < 2**64 for v in ids):
-            raise ValueError("express_ids must contain unsigned 64-bit integers")
-        if not hasattr(_lib, "slopifc_analytic_query"):
-            raise RuntimeError("native library does not support analytic queries")
-        def check(status):
-            if status:
-                message = _last_error()
-                if status == 5:
-                    raise MemoryError(message)
-                raise RuntimeError(message)
-        with self._lock:
-            if not self._handle:
-                raise RuntimeError("file is closed")
-            context = _NativeOwner(_OWNED_ANALYTIC_CONTEXT)
-            result = _NativeOwner(_OWNED_ANALYTIC_RESULT)
+        handle = self._open()
+        ids = _id_array(self, express_ids)
+        context = _NativeOwner(_OWNED_ANALYTIC_CONTEXT, borrows=handle)
+        result = _NativeOwner(_OWNED_ANALYTIC_RESULT)
+        try:
+            status = _lib.slopifc_analytic_context_create(handle, ctypes.byref(context.pointer))
+            if status == 3:  # The file cannot be drawn: as from prepare_geometry.
+                raise ValueError(_last_error())
+            _check_query(status)
+            _check_query(_lib.slopifc_analytic_query(context.pointer, ids, len(ids), mask, None, ctypes.byref(result.pointer)))
+            pointer, length = _c_void(), _c_u64()
+            _check_query(_lib.slopifc_analytic_json(result.pointer, ctypes.byref(pointer), ctypes.byref(length)))
+            return json.loads(ctypes.string_at(pointer, length.value))
+        finally:
             try:
-                check(_lib.slopifc_analytic_context_create(self._handle, ctypes.byref(context.pointer)))
-                array = (_c_u64 * len(ids))(*(int(v) for v in ids))
-                check(_lib.slopifc_analytic_query(context.pointer, array, len(ids), mask, ctypes.byref(result.pointer)))
-                pointer, length = _c_void(), _c_u64()
-                check(_lib.slopifc_analytic_json(result.pointer, ctypes.byref(pointer), ctypes.byref(length)))
-                return json.loads(ctypes.string_at(pointer, length.value))
+                result.close()
             finally:
-                try:
-                    result.close()
-                finally:
-                    context.close()
+                context.close()
 
     def get_georeferencing(self) -> dict:
         """Return owned map metadata without changing geometry coordinates.
@@ -563,20 +566,7 @@ class File:
         Check each operation's status. Matrices are column-major f64, produce
         target MapUnit coordinates, and remove the context WCS. IDs are strings.
         """
-        function = getattr(_lib, "slopifc_python_file_georeferencing_json_with_error", None)
-        if function is None:
-            raise RuntimeError("native library does not support georeferencing reports")
-        with self._lock:
-            if not self._handle:
-                raise RuntimeError("file is closed")
-            error = ctypes.create_string_buffer(_ERROR_SNAPSHOT_CAPACITY)
-            value = _take_string(function, self._handle, error, len(error), _allow_null=True)
-            if value is None:
-                message = error.value.decode("utf-8")
-                if message == "OutOfMemory":
-                    raise MemoryError(message)
-                raise RuntimeError(message)
-            return json.loads(value)
+        return self._report(_lib.slopifc_python_file_georeferencing_json_with_error)
 
     def __enter__(self) -> "File":
         return self
@@ -584,58 +574,49 @@ class File:
     def __exit__(self, exc_type, exc, tb) -> None:
         self.close()
 
-    def __del__(self):
-        try:
-            self.close()
-        finally:
-            self.close()
-
     @property
     def schema(self) -> str:
-        with self._lock:
-            s = _take_string(_lib.slopifc_python_file_schema, self._handle)
-            return s or ""
+        return _take_string(_short.slopifc_python_file_schema, self._open()) or ""
 
     @property
     def schema_name(self) -> str:
         return self.schema
 
     def __len__(self) -> int:
-        with self._lock:
-            return int(_lib.slopifc_file_count(self._handle))
+        return _short.slopifc_file_count(self._open())
 
     def __iter__(self) -> Iterator["Entity"]:
-        # Bounded copies amortize ctypes transitions without retaining native
-        # pointers, or allocating an ID array for the entire model.
+        # Bounded copies amortize ctypes transitions without retaining the
+        # file, or allocating an ID array for the entire model.
         ids = (_c_u64 * 1024)()
         offset = 0
         while True:
-            with self._lock:
-                count = _lib.slopifc_file_entity_ids(self._handle, offset, ids, len(ids))
+            count = _short.slopifc_file_entity_ids(self._open(), offset, ids, len(ids))
             if not count:
                 return
-            for i in range(count):
-                if not self._handle:
-                    return
-                if ids[i]:
-                    yield Entity(self, ids[i])
+            for entity_id in ids[:count]:
+                if entity_id:
+                    yield Entity(self, entity_id)
+                    if not self._handle:
+                        self._open()
             offset += count
 
     def __contains__(self, item) -> bool:
-        if isinstance(item, Integral) and not isinstance(item, bool) and 0 <= item < 2**64:
-            with self._lock:
-                return _lib.slopifc_file_by_id(self._handle, int(item)) != 0
-        return False
+        handle = self._open()
+        try:
+            return _short.slopifc_file_by_id(handle, _id(self, item)) != 0
+        except (TypeError, ValueError):
+            return False
 
-    def by_id(self, id: int) -> "Entity":
-        id = _express_id(id)
-        with self._lock:
-            rid = int(_lib.slopifc_file_by_id(self._handle, id))
-        if rid == 0:
+    def by_id(self, id: Union[int, "Entity"]) -> "Entity":
+        id = _id(self, id)
+        if not _short.slopifc_file_by_id(self._handle, id):
+            self._open()
             raise KeyError(f"no entity with id #{id}")
-        return Entity(self, rid)
+        return Entity(self, id)
 
     def by_type(self, type_name: str, include_subtypes: bool = True) -> List["Entity"]:
+        """Return entities of a type in ID order; see :meth:`fast_by_type_ids`."""
         ids = self.fast_by_type_ids(
             type_name, include_subtypes=include_subtypes
         )
@@ -646,38 +627,35 @@ class File:
         return [Entity(self, entity_id) for entity_id in ids]
 
     def by_guid(self, guid: str) -> Optional["Entity"]:
-        if "\0" in guid:
-            raise ValueError("guid must not contain NUL")
-        with self._lock:
-            rid = int(_lib.slopifc_file_by_guid(self._handle, guid.encode("ascii")))
-        if rid == 0:
-            return None
-        return Entity(self, rid)
+        handle = self._open()
+        data = _encode_guid(guid)
+        # The first lookup in a file builds its GlobalId map, which takes a while.
+        found = data is not None and _lib.slopifc_file_by_guid(handle, data)
+        if found:
+            return Entity(self, found)
+        if data is not None and (failure := _last_error()):
+            raise MemoryError(failure)
+        return None
 
     def fast_by_type_ids(
         self, type_name: str, include_subtypes: bool = True
     ) -> Union[List[int], "numpy.ndarray"]:
         """Return ordered IDs for a type, including descendants by default.
 
-        Raises ``ValueError`` when descendants are requested and the file's
-        schema has no generated tables. Exact types can always be queried.
+        Raises ``ValueError`` for a name that no supported schema has, and when
+        descendants are requested and the file's schema has no generated tables.
+        Exact types can always be queried in such a file.
         """
         key = _encode_type_name(type_name)
-        with self._lock:
-            return self._type_ids(key, include_subtypes)
-
-    def _type_ids(self, key: bytes, include_subtypes: bool):
-        # Keep both calls under the same lock: close cannot invalidate the
-        # file between sizing and filling the caller-owned output buffer.
-        required = int(_lib.slopifc_file_query_type_ids(
-            self._handle, key, include_subtypes, None, 0
-        ))
+        query, handle = _lib.slopifc_file_query_type_ids, self._open()
+        required = query(handle, key, include_subtypes, None, 0)
         if required == _QUERY_UNSUPPORTED_SCHEMA:
             raise ValueError(
                 f"unsupported IFC schema {self.schema!r}: subtypes are unknown; "
                 "pass include_subtypes=False to query an exact type"
             )
         if required == 0:
+            self._check_type_name(type_name)
             return [] if _NUMPY is None else _NUMPY.array([], dtype=_NUMPY.uint64)
 
         # NumPy owns the destination, so no temporary ctypes array or copy is
@@ -687,18 +665,19 @@ class File:
             buf = result.ctypes.data_as(ctypes.c_void_p)
         else:
             buf = (_c_u64 * required)()
-        written = int(_lib.slopifc_file_query_type_ids(
-            self._handle, key, include_subtypes, buf, required
-        ))
-        if written != required:
+        if query(handle, key, include_subtypes, buf, required) != required:
             raise RuntimeError("native type query returned an inconsistent count")
+        return result if _NUMPY is not None else buf[:]
 
-        if _NUMPY is not None:
-            return result
-        else:
-            return [int(buf[i]) for i in range(written)]
+    def _check_type_name(self, type_name: str) -> None:
+        """Raise for a name that no schema has, unless this file's schema has no tables."""
+        if not _is_entity_type(type_name) and _lib.slopifc_file_query_type_ids(
+                self._open(), _encode_type_name(type_name), True, None, 0) != _QUERY_UNSUPPORTED_SCHEMA:
+            _require_entity_type(type_name)
 
     def __repr__(self) -> str:
+        if not self._handle:
+            return "<slopifc.File closed>"
         return f"<slopifc.File schema={self.schema!r} instances={len(self)}>"
 
 
@@ -708,20 +687,26 @@ IfcFile = File
 class Entity:
     """A single IFC entity — a view into its owning ``File``.
 
-    Attribute access (``wall.GlobalId``) resolves the schema attribute name
-    via the ABI's name table; positional access (``wall[0]``) hits the raw
-    argument list. Typed values are returned per attribute kind: strings,
-    ints, floats, enums, ``None`` for omitted/derived, nested ``Entity``
-    objects for references.
+    Attribute access (``wall.GlobalId``) uses the schema attribute name;
+    positional access (``wall[0]``) hits the raw argument list. Values are
+    strings, ints, floats, bools, enumeration names, ``None`` for
+    omitted/derived, and nested ``Entity`` objects for references.
+    Entities are equal when they have the same file and the same ID.
     """
 
-    __slots__ = ("_file", "_id", "_names", "_type")
+    __slots__ = ("_file", "_id")
 
     def __init__(self, file: "File", id: int):
         self._file = file
-        self._id = _express_id(id)
-        self._names: Optional[Mapping[str, int]] = None
-        self._type: Optional[str] = None
+        self._id = id
+
+    def __eq__(self, other) -> bool:
+        if not isinstance(other, Entity):
+            return NotImplemented
+        return self._id == other._id and self._file is other._file
+
+    def __hash__(self) -> int:
+        return hash((id(self._file), self._id))
 
     @property
     def id(self) -> int:
@@ -729,91 +714,110 @@ class Entity:
 
     @property
     def type(self) -> str:
-        # Preserve the closed-file behavior even after the value is cached.
-        with self._file._lock:
-            if not self._file._handle:
-                return ""
-            if self._type is None:
-                self._type = _take_string(
-                    _lib.slopifc_python_entity_type, self._file._handle, self._id
-                ) or ""
-            return self._type
+        name = _short.slopifc_python_entity_type(self._file._handle, self._id)
+        if name is None:
+            raise self._missing()
+        return name.decode("utf-8", "surrogateescape")
 
     def is_a(self, name: Optional[str] = None):
-        """Return the concrete type, or test it against a type and its ancestors."""
+        """Return the concrete type, or test it against a type and its ancestors.
+
+        Raises ``ValueError`` for a name that no supported schema has.
+        """
         if name is None:
             return self.type
-        with self._file._lock:
-            return bool(_lib.slopifc_entity_is_a(
-                self._file._handle, self._id, _encode_type_name(name)
-            ))
+        if _short.slopifc_entity_is_a(self._file._handle, self._id, _encode_type_name(name)):
+            return True
+        self._file._open()
+        self._file._check_type_name(name)
+        return False
 
-    def _attr_count(self) -> int:
-        with self._file._lock:
-            return int(_lib.slopifc_entity_get_attr_count(self._file._handle, self._id))
+    def _missing(self) -> Exception:
+        """Why native code found no entity: the file is closed, or has no such ID."""
+        self._file._open()
+        return KeyError(f"no entity with id #{self._id}")
 
-    def _name_map(self) -> Mapping[str, int]:
-        with self._file._lock:
-            return self._read_name_map()
+    def _unreadable(self, status: int) -> Exception:
+        """Why native code could not read a value: opening a file does not check them all."""
+        return MemoryError() if status == 10 else RuntimeError(f"cannot read {_last_error()}")
 
-    def _read_name_map(self) -> Mapping[str, int]:
-        if not self._file._handle:
-            return {}
-        if self._names is None:
-            h = self._file._handle
-            n = self._attr_count()
-            key = (self.type, n)
-            names = self._file._attribute_names.get(key)
-            if names is None:
-                m = {}
-                for i in range(n):
-                    nm = _take_string(_lib.slopifc_python_entity_get_attr_name, h, self._id, i)
-                    if nm is not None:
-                        m[nm] = i
-                names = MappingProxyType(m)
-                self._file._attribute_names[key] = names
-            self._names = names
-        return self._names
+    # EditEntity replaces the reads from here to __getattr__; the rest is shared.
 
-    def _typed_value(self, idx: int):
-        return self._value_at_path((idx,))
+    def _shape(self) -> tuple[str, int]:
+        """Type name and attribute count, which decide the attribute names."""
+        name, count = self.type, _short.slopifc_entity_get_attr_count(self._file._open(), self._id)
+        if count == 2**64 - 1:
+            raise self._unreadable(9)
+        return name, count
 
-    def _value_at_path(self, path: tuple[int, ...]):
-        # Descriptors borrow text from the file. Keep close() out until the
-        # complete value, including nested collection children, is copied.
-        with self._file._lock:
-            return self._read_value_at_path(path)
+    def _attribute_name(self, index: int) -> Optional[str]:
+        return _take_string(_short.slopifc_python_entity_get_attr_name, self._file._open(), self._id, index)
 
-    def _read_value_at_path(self, path: tuple[int, ...]):
-        raw_path = _encode_value_path(path)
-        descriptor = _ValueDescriptor()
-        status = int(_lib.slopifc_entity_query_value(
-            self._file._handle,
-            self._id,
-            raw_path,
-            len(path),
-            ctypes.byref(descriptor),
-        ))
-        if status != 0:
-            raise RuntimeError(f"native value query failed with status {status} at {path!r}")
-        return self._decode_value(descriptor, path)
+    def _value(self, index: int):
+        handle, descriptor = self._file._open(), _ValueDescriptor()
+        status = _short.slopifc_entity_query_value(
+            handle, self._id, _encode_value_path((index,)), 1, descriptor)
+        if status == 4:
+            raise IndexError(index)
+        if status in (9, 10):
+            raise self._unreadable(status)
+        if status:
+            raise self._missing()
+        return self._decode_value(handle, descriptor, (index,))
 
-    def _children_at_path(self, path: tuple[int, ...], count: int):
+    def _values(self, count: int) -> list:
+        return self._children_at_path(self._file._open(), (), count)
+
+    def __getattr__(self, name: str):
+        # Most reads are of short text, which one native call can return.
+        if name.startswith("_"):
+            raise AttributeError(name)
+        if "\0" not in name:
+            key = name.encode("ascii", "replace")
+            text = _short.slopifc_python_text(self._file._handle, self._id, key, 0)
+            if text is not None:
+                return text.decode("utf-8", "surrogateescape")
+            handle, descriptor = self._file._open(), _ValueDescriptor()
+            index = _short.slopifc_python_query_named_value(handle, self._id, key, descriptor)
+            if index >= 0:
+                return self._decode_value(handle, descriptor, (index,))
+        return self._named(name)
+
+    def _named(self, name: str):
+        """Read by the name map, which also knows some names of schemas without tables."""
+        shape = self._shape()
+        names = self._name_map(shape)
+        if name not in names:
+            raise AttributeError(f"{shape[0]}#{self._id} has no attribute {name!r}; known: {sorted(names)}")
+        return self._value(names[name])
+
+    def _name_map(self, shape: tuple[str, int]) -> Mapping[str, int]:
+        names = self._file._attribute_names.get(shape)
+        if names is None:
+            found = ((self._attribute_name(index), index) for index in range(shape[1]))
+            names = MappingProxyType({name: index for name, index in found if name is not None})
+            self._file._attribute_names[shape] = names
+        return names
+
+    def _children_at_path(self, handle, path: tuple[int, ...], count: int):
+        """Items of a collection, or for an empty path the entity's attributes."""
         if not count:
             return []
         raw_path = _encode_value_path(path) if len(path) == 1 else (_c_u64 * len(path))(*path)
-        if count >= 16:
-            packed = self._numeric_children(raw_path, len(path))
+        if path and count >= 16:
+            packed = self._numeric_children(handle, raw_path, len(path))
             if packed is not None:
                 return packed
         descriptors = (_ValueDescriptor * min(count, 256))()
         written = ctypes.c_size_t()
         result = []
         for start in range(0, count, len(descriptors)):
-            status = _lib.slopifc_entity_query_children(
-                self._file._handle, self._id, raw_path, len(path), start,
+            status = _short.slopifc_entity_query_children(
+                handle, self._id, raw_path, len(path), start,
                 descriptors, len(descriptors), ctypes.byref(written),
             )
+            if status in (9, 10):
+                raise self._unreadable(status)
             if status or written.value != min(len(descriptors), count - start):
                 raise RuntimeError(f"native child query failed with status {status} at {path!r}")
             for i in range(written.value):
@@ -821,13 +825,13 @@ class Entity:
                 # Only nested collections need their own path. Scalars can be
                 # decoded without allocating a tuple for every list element.
                 child_path = path + (start + i,) if descriptor.kind in (_LIST, _TYPED_WRAPPER) else path
-                result.append(self._decode_value(descriptor, child_path))
+                result.append(self._decode_value(handle, descriptor, child_path))
         return result
 
-    def _numeric_children(self, raw_path, path_len):
+    def _numeric_children(self, handle, raw_path, path_len):
         shape = _NumericShape()
         query = _lib.slopifc_entity_query_numeric
-        status = query(self._file._handle, self._id, raw_path, path_len, None, 0, ctypes.byref(shape))
+        status = query(handle, self._id, raw_path, path_len, None, 0, ctypes.byref(shape))
         if status or not shape.kind:
             return None
         count = shape.rows * (shape.columns or 1)
@@ -837,7 +841,7 @@ class Entity:
         else:
             values = ((ctypes.c_int64 if shape.kind == _INTEGER else ctypes.c_double) * count)()
             output = values
-        status = query(self._file._handle, self._id, raw_path, path_len, output, count, ctypes.byref(shape))
+        status = query(handle, self._id, raw_path, path_len, output, count, ctypes.byref(shape))
         if status:
             raise RuntimeError(f"native numeric query failed with status {status}")
         if _NUMPY is not None:
@@ -845,152 +849,122 @@ class Entity:
         flat = list(values)
         return [flat[i:i + shape.columns] for i in range(0, count, shape.columns)] if shape.columns else flat
 
-    def _decode_value(self, descriptor: _ValueDescriptor, path: tuple[int, ...]):
-        kind = int(descriptor.kind)
+    def _decode_value(self, handle, descriptor: _ValueDescriptor, path: tuple[int, ...]):
+        # Descriptors borrow text from the file, which ``handle`` keeps alive.
+        kind = descriptor.kind
         if kind in (_OMITTED, _DERIVED):
             return None
         if kind == _INTEGER:
-            return int(descriptor.integer)
+            return descriptor.integer
         if kind == _REAL:
-            return float(descriptor.real)
-        if kind in (_STRING, _ENUM):
-            return descriptor.text_ptr[:descriptor.text_len].decode() if descriptor.text_len else ""
+            return descriptor.real
         if kind == _REF:
-            ref_id = int(descriptor.ref_id)
-            if ref_id == 0:
-                return None
-            try:
-                return self._file.by_id(ref_id)
-            except KeyError:
-                # A dangling reference must not hide its siblings in a list.
-                return None
+            # A dangling reference must not hide its siblings in a list.
+            ref_id = descriptor.ref_id
+            return Entity(self._file, ref_id) if _short.slopifc_file_by_id(handle, ref_id) else None
         if kind == _LIST:
-            return self._children_at_path(path, descriptor.child_count)
-        if kind == _TYPED_WRAPPER:
-            type_name = descriptor.text_ptr[:descriptor.text_len].decode() if descriptor.text_len else ""
-            values = tuple(self._children_at_path(path, descriptor.child_count))
-            return TypedValue(type_name=type_name, values=values)
+            return self._children_at_path(handle, path, descriptor.child_count)
         if kind == _BINARY:
             return BinaryValue(
                 data=ctypes.string_at(descriptor.binary_ptr, descriptor.binary_len),
-                bit_length=int(descriptor.bit_length),
+                bit_length=descriptor.bit_length,
             )
+        size = descriptor.text_len
+        text = descriptor.text_ptr[:size].decode("utf-8", "surrogateescape") if size else ""
+        if kind == _STRING:
+            return text
+        if kind == _ENUM:
+            return _LOGICAL.get(text, text)
+        if kind == _TYPED_WRAPPER:
+            values = self._children_at_path(handle, path, descriptor.child_count)
+            return TypedValue(type_name=text, values=tuple(values))
         raise RuntimeError(f"native value query returned unknown kind {kind}")
 
     def get_attr(self, idx: int):
         """Return the typed value of the positional argument at ``idx``."""
-        with self._file._lock:
-            if idx < 0 or idx >= self._attr_count():
-                raise IndexError(idx)
-            return self._typed_value(idx)
+        if not 0 <= idx < 2**32:
+            raise IndexError(idx)
+        return self._value(idx)
 
     def __getitem__(self, idx: int):
         return self.get_attr(idx)
 
-    @property
-    def Name(self):
-        """Read the common IFC name without a failed Python attribute lookup."""
-        file = self._file
-        with file._lock:
-            descriptor = _ValueDescriptor()
-            index = _lib.slopifc_python_query_named_value(file._handle, self._id, b"Name", descriptor)
-            if index < 0:
-                # Python invokes __getattr__ for synthetic names and errors.
-                raise AttributeError("Name")
-            if descriptor.kind == _STRING:
-                return descriptor.text_ptr[:descriptor.text_len].decode() if descriptor.text_len else ""
-            return self._decode_value(descriptor, (index,))
-
-    def __getattr__(self, name: str):
-        if name.startswith("_"):
-            raise AttributeError(name)
-        with self._file._lock:
-            # Avoid fetching the type, argument count and name table just to
-            # read one field. Keep borrowed text protected through decoding.
-            if self._names is None and name.isascii() and "\x00" not in name:
-                descriptor = _ValueDescriptor()
-                # POINTER(_ValueDescriptor) lets ctypes pass this by reference.
-                index = _lib.slopifc_python_query_named_value(
-                    self._file._handle, self._id, name.encode(), descriptor
-                )
-                if index >= 0:
-                    return self._decode_value(descriptor, (index,))
-            names = self._read_name_map()
-            if name in names:
-                return self._read_value_at_path((names[name],))
-            raise AttributeError(
-                f"{self.type}#{self._id} has no attribute {name!r}; "
-                f"known: {sorted(names)}"
-            )
-
     def get_info(self, include_identifier: bool = True) -> dict:
         """Return the entity identifier, type, and named attributes."""
-        with self._file._lock:
-            info: dict = {}
-            if include_identifier:
-                info["id"] = self._id
-                info["type"] = self.type
-            for nm, idx in self._name_map().items():
-                info[nm] = self._typed_value(idx)
-            return info
+        shape = self._shape()
+        values = self._values(shape[1])
+        info: dict = {"id": self._id, "type": shape[0]} if include_identifier else {}
+        for name, index in self._name_map(shape).items():
+            info[name] = values[index]
+        return info
 
     def info(self) -> str:
         """Human-readable one-line summary (debug aid)."""
-        return f"#{self._id}={self.type}({self._attr_count()} attrs)"
+        type_name, count = self._shape()
+        return f"#{self._id}={type_name}({count} attrs)"
 
     def __repr__(self) -> str:
-        return f"<slopifc.Entity #{self._id} {self.type}>"
+        try:
+            what = self.type
+        except (RuntimeError, KeyError) as error:
+            what = f"({error.args[0]})"
+        return f"<slopifc.{type(self).__name__} #{self._id} {what}>"
 
 
-def _adopt_source(source, size: int, name: str, handle) -> None:
-    # The caller constructs and retains the File before transfer. The native
-    # output remains visible when a pending signal is raised as ctypes returns.
-    _lib.slopifc_open_owned_source(ctypes.byref(source.pointer), size, ctypes.byref(handle))
-    if not handle:
+def _long_path(path):
+    """Windows opens a path of 260 or more characters only in its extended form."""
+    if os.name != "nt":
+        return path
+    full = os.path.abspath(os.fsdecode(path))
+    if len(full) < 260 or full.startswith(("\\\\?\\", "\\\\.\\")):
+        return path
+    return "\\\\?\\UNC" + full[1:] if full.startswith("\\\\") else "\\\\?\\" + full
+
+
+def _allocate_source(size: int) -> _NativeOwner:
+    source = _NativeOwner(_OWNED_SOURCE, size)
+    _lib.slopifc_source_alloc(size, ctypes.byref(source.pointer))
+    if not source.pointer:
+        raise MemoryError(_last_error())
+    return source
+
+
+def _parse(source: _NativeOwner, name: str) -> "File":
+    # Native code clears ``source`` when it consumes it, including on failure,
+    # and fills ``owner``, which frees the file if a signal arrives here.
+    owner = _FileOwner()
+    _lib.slopifc_open_owned_source(ctypes.byref(source.pointer), source.size, ctypes.byref(owner))
+    if not owner:
         raise IOError(f"failed to parse {name}: {_last_error()}")
+    return File(owner)
 
 
 def open(path) -> "File":  # noqa: A001
     """Read and parse an IFC file from a string, bytes, or path-like path."""
-    model = None
-    try:
-        with builtins.open(path, "rb") as stream:
-            info = os.fstat(stream.fileno())
-            if stat.S_ISREG(info.st_mode) and info.st_size > 0:
-                size = info.st_size
-                source = _NativeOwner(_OWNED_SOURCE, size)
-                try:
-                    _lib.slopifc_source_alloc(size, ctypes.byref(source.pointer))
-                    if not source.pointer:
-                        raise MemoryError(_last_error())
-                    # Read directly into the parser's allocation. Python still
-                    # opens the path, preserving its filesystem encoding/errors.
-                    view = memoryview((ctypes.c_ubyte * size).from_address(source.pointer.value)).cast("B")
-                    offset = 0
-                    while offset < size:
-                        count = stream.readinto(view[offset:])
-                        if not count:
-                            break
-                        offset += count
-                    if offset == size and not stream.read(1):
-                        handle = _c_void()
-                        model = File(handle)
-                        _adopt_source(source, size, os.fsdecode(path), handle)
-                    else:
-                        # A file that changed size during the read uses the ordinary
-                        # stream path; do not parse an uninitialized or truncated tail.
-                        stream.seek(0)
-                finally:
-                    source.close()
-                if model is not None:
-                    return model
-            data = stream.read()
-        model = open_bytes(data, name=os.fsdecode(path))
-        return model
-    except BaseException:
-        if model is not None:
-            model.close()
-        raise
+    with builtins.open(_long_path(path), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if stat.S_ISREG(info.st_mode) and info.st_size > 0:
+            size = info.st_size
+            source = _allocate_source(size)
+            try:
+                # Read directly into the parser's allocation. Python still
+                # opens the path, preserving its filesystem encoding/errors.
+                view = memoryview((ctypes.c_ubyte * size).from_address(source.pointer.value)).cast("B")
+                offset = 0
+                while offset < size:
+                    count = stream.readinto(view[offset:])
+                    if not count:
+                        break
+                    offset += count
+                if offset == size and not stream.read(1):
+                    return _parse(source, os.fsdecode(path))
+                # A file that changed size during the read uses the ordinary
+                # stream path; do not parse an uninitialized or truncated tail.
+                stream.seek(0)
+            finally:
+                source.close()
+        data = stream.read()
+    return open_bytes(data, name=os.fsdecode(path))
 
 
 def open_bytes(data: bytes, name: str = "<bytes>") -> "File":
@@ -998,26 +972,12 @@ def open_bytes(data: bytes, name: str = "<bytes>") -> "File":
     if not isinstance(data, bytes):
         raise TypeError("data must be bytes")
     data = bytes(data)
-    size = len(data)
-    source = _NativeOwner(_OWNED_SOURCE, size)
-    model = None
+    source = _allocate_source(len(data))
     try:
-        try:
-            _lib.slopifc_source_alloc(size, ctypes.byref(source.pointer))
-            if not source.pointer:
-                raise MemoryError(_last_error())
-            ctypes.memmove(source.pointer.value, data, size)
-            handle = _c_void()
-            model = File(handle)
-            _adopt_source(source, size, name, handle)
-        finally:
-            # Native clears source when consuming it, including failed parses.
-            source.close()
-        return model
-    except BaseException:
-        if model is not None:
-            model.close()
-        raise
+        ctypes.memmove(source.pointer.value, data, len(data))
+        return _parse(source, name)
+    finally:
+        source.close()
 
 
 def version() -> str:
@@ -1025,7 +985,7 @@ def version() -> str:
     return ctypes.cast(raw, _c_charptr).value.decode("utf-8") if raw else ""
 
 
-from .geometry import CurveQuality, Geometry, GeometryOptions, GeometryError, Mesh
+from .geometry import CurveQuality, Geometry, GeometryOptions, GeometryError, Mesh, ProductCounts
 from .geometry_batches import GeometryBatchOptions, GeometryIterator
 from .edit_values import DERIVED, Enumeration, Logical, Real32, Ref
 from .edit import (
@@ -1039,8 +999,8 @@ from .edit import (
     BrepEncodingUnavailableError,
     BufferedSave, CancellationToken, ClosedModelError, Comparison, EditableFile, EditableView, EditEntity,
     ExternalOutcomeUnknownError, IfcEditCancelledError, IfcEditError, IfcReader,
-    InstalledNotAcknowledgedError, MutationResult, NamedEditResult, PathPublication, PathReceipt,
-    ReferencedEntityError, SaveReceipt, StaleRevisionError, SupersededError, Transaction, TransactionAbortedError,
+    MutationResult, NamedEditResult, PathPublication,
+    ReferencedEntityError, SaveReceipt, StaleRevisionError, Transaction, TransactionAbortedError,
     UnsupportedOperationError, ViewStamp, compare, create, edit_features, generate_global_id, ifc_enumeration_values,
     open_for_edit, open_for_edit_bytes,
 )

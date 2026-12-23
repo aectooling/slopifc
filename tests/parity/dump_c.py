@@ -1,7 +1,9 @@
 """Dump IFC files through the public C ABI (slopifc_native, via ctypes)."""
 import ctypes as c
+import hashlib
 import json
 import os
+import struct
 import sys
 from pathlib import Path
 
@@ -51,8 +53,42 @@ class Descriptor(c.Structure):  # SlopIfcRenderDescriptor
             "batch_geometry_indices", "batch_material_indices", "batch_instance_offsets", "batch_instance_counts",
             "batch_flags", "material_rgba", "material_name_data", "material_name_offsets", "entity_express_ids",
             "entity_type_ids", "model_origin", "world_from_model", "model_bounds", "vertex_chunks", "index_chunks",
-            "geometry_vertex_chunk_indices", "geometry_index_chunk_indices")]
+            "geometry_vertex_chunk_indices", "geometry_index_chunk_indices")] + [(name, c.c_uint64) for name in (
+            "products_with_body", "products_emitted", "products_left_out")]
 
+
+class GeometryOptions(c.Structure):  # SlopIfcGeometryOptions
+    _fields_ = [(name, c.c_uint32) for name in (
+        "abi_version", "descriptor_size", "flags", "workers", "instancing", "mode")] + [
+        ("diagnostic_capacity", c.c_uint64), ("selected", c.c_uint32), ("reserved", c.c_uint32),
+        ("express_ids", c.c_void_p), ("express_id_count", c.c_uint64), ("curve_quality", c.c_void_p)]
+
+
+class TableText(c.Structure):
+    _fields_ = [("offset", c.c_uint32), ("length", c.c_uint32)]
+
+
+def row(name, *fields):
+    return type(name, (c.Structure,), {"_fields_": list(fields)})
+
+
+def u32s(*names):
+    return [(name, c.c_uint32) for name in names]
+
+
+TableValue = row("TableValue", ("payload", c.c_uint64), ("text", TableText), *u32s("measure", "kind"))
+TableProduct = row("TableProduct", ("id", c.c_uint64), *u32s("first_assignment", "assignment_count"))
+TableAssignment = row("TableAssignment", ("relationship_id", c.c_uint64), ("type_id", c.c_uint64), *u32s("product", "set"))
+TableSet = row("TableSet", ("id", c.c_uint64), ("name", TableText), *u32s("type", "kind", "first_member", "member_count"))
+TableProperty = row("TableProperty", ("id", c.c_uint64), ("name", TableText), *u32s(
+    "type", "kind", "first_value", "value_count", "first_member", "member_count", "unit", "defined_unit"))
+TableUnit = row("TableUnit", ("id", c.c_uint64), ("unit_type", TableText), ("prefix", TableText), ("name", TableText),
+                *u32s("type", "reserved"))
+TableColumn = row("TableColumn", ("name", c.c_char_p), *u32s("name_length", "index"))
+DATA = [("values", Span), ("symbols", Span), ("text", Span), ("skipped", c.c_uint64)]  # a pointer and a count each
+PropertyTable = row("PropertyTable", *DATA, *((name, Span) for name in (
+    "products", "assignments", "sets", "members", "properties", "units")))
+ColumnTable = row("ColumnTable", *DATA, ("entity_count", c.c_uint64), ("column_count", c.c_uint64))
 
 lib = c.CDLL(str(LIBRARY))
 lib.slopifc_native_last_error.restype = c.c_char_p
@@ -75,15 +111,19 @@ def attribute(handle, entity_id, index):
     return text(value.text_ptr, value.text_len) if value.kind == 4 else None  # 4: string
 
 
-def products(handle):
-    count, name = c.c_uint64(), b"IFCPRODUCT"
+def ids_of(handle, name):
+    count = c.c_uint64()
     query = ("slopifc_native_query_type", handle, name, c.c_uint64(len(name)), c.c_uint32(1))
     call(*query, None, c.c_uint64(0), c.byref(count))
     ids = (c.c_uint64 * count.value)()
     if count.value:
         call(*query, ids, count, c.byref(count))
+    return list(ids)
+
+
+def products(handle):
     result = {}
-    for entity_id in ids:
+    for entity_id in ids_of(handle, b"IFCPRODUCT"):
         row = Entity()
         call("slopifc_native_entity", handle, c.c_uint64(entity_id), c.byref(row))
         result[str(row.id)] = {"type": text(row.type_ptr, row.type_len), "guid": text(row.guid_ptr, row.guid_len),
@@ -91,12 +131,112 @@ def products(handle):
     return result
 
 
+def digest(lines):
+    return hashlib.sha256("\n".join(lines).encode()).hexdigest()[:16]
+
+
+class Table:
+    """Decoded parts of a property or column table. README.md describes the form of the values."""
+
+    def __init__(self, kind, name, *args):
+        self.pointer = c.c_void_p()
+        call(f"slopifc_{name}_create", *args, None, c.byref(self.pointer))
+        self.close = lambda: getattr(lib, f"slopifc_{name}_close")(self.pointer)
+        self.view = kind.from_address(self.pointer.value)
+        self.pool = bytes(self.view.text.read(c.c_uint8))
+        self.values = self.view.values.read(TableValue)
+        self.symbols = [self.text(s) for s in self.view.symbols.read(TableText)]
+
+    def text(self, t):
+        return self.pool[t.offset:t.offset + t.length].decode()
+
+    def write(self, value, typed):
+        """`typed` keeps measure types, as table() in Python does and psets() does not."""
+        kind, inner = value.kind, None
+        if kind in (0, 1, 11):  # omitted, derived, missing
+            return "$"
+        if kind == 2:
+            inner = str(value.payload - (value.payload >> 63 << 64))
+        elif kind == 3:
+            inner = "r" + struct.pack(">Q", value.payload).hex()
+        elif kind == 4:
+            inner = "'" + self.text(value.text)
+        elif kind == 6:
+            inner = self.text(value.text)
+            if inner not in ("T", "F"):
+                inner = "'" + ("UNKNOWN" if inner == "U" else inner)
+        elif kind == 7:
+            inner = str(value.payload)
+        elif kind in (9, 10):
+            first, count = value.payload & 0xFFFFFFFF, value.payload >> 32
+            inner = ",".join(self.write(v, typed) for v in self.values[first:first + count])
+            if kind == 9 or not typed:
+                inner = f"({inner})"
+        else:
+            raise ValueError(f"value kind {kind}")
+        return f"{self.symbols[value.measure]}({inner})" if typed and value.measure != 0xFFFFFFFF else inner
+
+
+def properties(handle):
+    table = Table(PropertyTable, "property_table", handle, None, c.c_uint64(0), c.c_uint32(1), c.c_uint32(1))
+    try:
+        view = table.view
+        assignments, sets = view.assignments.read(TableAssignment), view.sets.read(TableSet)
+        members, rows, units = view.members.read(c.c_uint32), view.properties.read(TableProperty), view.units.read(TableUnit)
+
+        def held(owner):
+            """Later properties replace earlier ones; an unset attribute of a predefined set is not one."""
+            found = [rows[i] for i in members[owner.first_member:owner.first_member + owner.member_count]]
+            return {table.text(p.name): write(p) for p in found if p.kind != 9 or table.values[p.first_value].kind}
+
+        def write(p):
+            values = [table.write(v, False) for v in table.values[p.first_value:p.first_value + p.value_count]]
+            if p.kind in (0, 1, 2, 7, 9):  # single, enumerated, list, quantity, attribute
+                return values[0]
+            nested = p.kind in (6, 8)
+            fields = [str(p.id), "'" + table.symbols[p.type], *([] if nested else ["'" + table.text(p.name)]),
+                      *(v for v in values if v != "$")]
+            if p.kind == 4:
+                fields += [str(units[u].id) for u in (p.unit, p.defined_unit) if u != 0xFFFFFFFF]
+            if nested:
+                fields += sorted(f"{name}={value}" for name, value in held(p).items())
+            return "{" + ",".join(fields) + "}"
+
+        result = {}
+        for product in view.products.read(TableProduct):
+            found = {}
+            for a in assignments[product.first_assignment:product.first_assignment + product.assignment_count]:
+                assigned = sets[a.set]
+                name = table.text(assigned.name)
+                found.update({f"{name}/{key}": value for key, value in held(assigned).items()})
+                found[f"{name}/id"] = str(assigned.id)
+            result[str(product.id)] = digest(sorted(f"{key}={value}" for key, value in found.items()))
+        return result
+    finally:
+        table.close()
+
+
+def columns(handle):
+    ids = ids_of(handle, b"IFCPRODUCT") + ids_of(handle, b"IFCPROPERTY")
+    names = ["type", "Name", "ObjectPlacement", "NominalValue", "EnumerationValues", 0]
+    wanted = [TableColumn(name.encode(), len(name), 0) if name else TableColumn(None, 0, name) for name in names]
+    table = Table(ColumnTable, "column_table", handle, (c.c_uint64 * len(ids))(*ids), c.c_uint64(len(ids)),
+                  (TableColumn * len(names))(*wanted), c.c_uint64(len(names)))
+    try:
+        count = table.view.entity_count
+        return {str(name): digest(table.write(v, True) for v in table.values[i * count:(i + 1) * count])
+                for i, name in enumerate(names)}
+    finally:
+        table.close()
+
+
 def geometry(handle, flags):
     prepared = c.c_void_p()
-    call("slopifc_native_geometry_prepare", handle, c.c_uint32(flags), None, c.byref(prepared))
+    options = GeometryOptions(1, c.sizeof(GeometryOptions), flags)
+    call("slopifc_native_geometry_prepare", handle, c.byref(options), None, c.byref(prepared), None)
     try:
         d = lib.slopifc_geometry_descriptor(prepared).contents
-        assert (d.abi_version, d.descriptor_size) == (1, c.sizeof(Descriptor))
+        assert (d.abi_version, d.descriptor_size) == (2, c.sizeof(Descriptor))
         u32 = {name: getattr(d, name).read(c.c_uint32) for name, kind in Descriptor._fields_ if kind is Span}
         vertex_chunks = [chunk.read(c.c_float) for chunk in d.vertex_chunks.read(Span)]
         index_chunks = [chunk.read(c.c_uint32) for chunk in d.index_chunks.read(Span)]
@@ -133,6 +273,7 @@ def dump(path):
         flags = BUILDING | SUBTRACT_OPENINGS | BOUNDS | NORMALS
         return {"schema": text(schema.ptr, schema.len), "count": count.value,
                 "types": {text(t.name_ptr, t.name_len): t.count for t in types}, "products": products(handle),
+                "properties": properties(handle), "columns": columns(handle),
                 "geometry": {"as-placed": geometry(handle, flags), "to-origin": geometry(handle, flags | TO_ORIGIN)}}
     finally:
         lib.slopifc_native_close(handle)

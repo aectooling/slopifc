@@ -3,7 +3,8 @@
 import { readFile, writeFile } from 'node:fs/promises'
 import { performance } from 'node:perf_hooks'
 import assert from 'node:assert/strict'
-import { instantiateSlopIfc, planMemoryLayout, readModuleMemoryInfo } from '../../packages/wasm/dist/core/runtime.js'
+import { instantiateSlopIfc } from '../../packages/wasm/dist/core/engine.js'
+import { planMemoryLayout, readModuleMemoryInfo } from '../../packages/wasm/dist/core/wasm-module.js'
 
 const [before, after, input, output, blocks = '3'] = process.argv.slice(2)
 assert(Number.isInteger(Number(blocks)) && Number(blocks) >= 2, 'at least two ABBA blocks are required')

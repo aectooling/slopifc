@@ -1,6 +1,4 @@
 using System.Buffers.Text;
-using System.Collections.Concurrent;
-using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
@@ -8,13 +6,12 @@ using System.Text.Json;
 namespace SlopIfc;
 
 /// <summary>Shared committed reads over mutable edit models and frozen overlays.</summary>
-internal sealed class EditReader(EditModelHandle handle, bool immutable) : IEntityBackend
+internal sealed partial class EditReader(EditModelHandle handle, bool immutable) : IEntityBackend
 {
     private readonly object indexGate = new();
     private (ulong[] Ids, IfcTypeSummary[] Types)? entities;
     private ulong indexRevision;
     private ulong indexStorageGeneration;
-    private readonly ConcurrentDictionary<string, HashSet<ulong>> typeSets = new(StringComparer.Ordinal);
 
     private HandleLease Lease() => handle.Lease();
     public string Schema => EditReads.Schema(handle);
@@ -141,37 +138,26 @@ internal sealed class EditReader(EditModelHandle handle, bool immutable) : IEnti
         }
     }
 
-    public unsafe IfcMetadata ProjectMetadata(ReadOnlySpan<ulong> expressIds)
+    public unsafe IfcMetadata ProjectMetadata(ReadOnlySpan<ulong> expressIds, CancellationToken cancellationToken = default)
     {
         using var lease = Lease();
-        if (expressIds.Length == 0) return new([]);
+        var metadata = new IfcMetadata(expressIds.Length);
+        if (expressIds.Length == 0) return metadata;
+        using var cancellation = new EditCancellation(cancellationToken);
         fixed (ulong* ids = expressIds)
         {
-            var status = EditNative.ProjectMetadata(handle, ids, (ulong)expressIds.Length, out var result, out var error);
+            var status = EditNative.ProjectMetadata(handle, ids, (ulong)expressIds.Length, cancellation.Pointer, out var result, out var error);
             using var owned = new EditResult(result);
-            EditNative.Check(status, error);
+            EditNative.Check(status, error, cancellationToken);
             var rows = owned.Rows();
             var copied = new NativeEntity[rows.Length];
             for (var i = 0; i < rows.Length; i++) copied[i] = rows[i].ToEntity();
-            return new(copied);
+            metadata.Fill(0, copied);
+            return metadata;
         }
     }
 
-    public unsafe JsonElement QuerySemantics(ReadOnlySpan<ulong> expressIds, bool includeType = true)
-    {
-        using var lease = Lease();
-        using var cancellation = new EditCancellation(default);
-        fixed (ulong* ids = expressIds)
-        {
-            var status = EditNative.QuerySemantics(handle, ids, (ulong)expressIds.Length, includeType ? 1u : 0u, cancellation.Pointer, out var result, out var error);
-            using var owned = new EditResult(result);
-            EditNative.Check(status, error);
-            using var document = EditReads.Json(owned);
-            return document.RootElement.Clone();
-        }
-    }
-
-    /// <summary>The same selection as <see cref="QuerySemantics"/>, decoded from semantic binary format 1.</summary>
+    /// <summary>The authored properties, quantities, materials and project units of the selected products as records, decoded from semantic binary format 1.</summary>
     public unsafe IfcSemanticBatch QuerySemanticBatch(ReadOnlySpan<ulong> expressIds, bool includeType = true, CancellationToken cancellationToken = default)
     {
         using var lease = Lease();
@@ -363,15 +349,17 @@ internal sealed class EditReader(EditModelHandle handle, bool immutable) : IEnti
     uint IEntityBackend.EntityAttributeCount(ulong id) => Row(id, true)!.Value.AttributeCount;
     string? IEntityBackend.EntityGlobalId(ulong id) => Row(id, true)!.Value.Guid;
 
-    bool IEntityBackend.IsA(ulong id, string typeName)
+    unsafe bool IEntityBackend.IsA(ulong id, string typeName)
     {
         ArgumentException.ThrowIfNullOrEmpty(typeName);
-        Row(id, true);
-        if (!immutable) return Array.IndexOf(QueryTypeIds(typeName, true), id) >= 0;
-        var key = typeName.ToUpperInvariant();
-        if (!typeSets.TryGetValue(key, out var members))
-            members = typeSets.GetOrAdd(key, [.. QueryTypeIds(typeName, true)]);
-        return members.Contains(id);
+        var bytes = Encoding.UTF8.GetBytes(typeName);
+        using var lease = Lease();
+        fixed (byte* name = bytes)
+        {
+            var status = EditNative.IsA(handle, id, name, (ulong)bytes.Length, out var result, out var error);
+            EditNative.Check(status, error);
+            return result != 0;
+        }
     }
 
     unsafe string IEntityBackend.AttributeName(ulong id, ulong index)
@@ -394,47 +382,11 @@ internal sealed class EditReader(EditModelHandle handle, bool immutable) : IEnti
         using var lease = Lease();
         fixed (uint* p = indices)
         {
-            var status = EditNative.ReadValue(handle, id, p, (ulong)indices.Length, out var result, out var error);
+            // The result owns the text that the value points to.
+            var status = EditNative.Value(handle, id, p, (ulong)indices.Length, out var value, out var result, out var error);
             using var owned = new EditResult(result);
             EditNative.Check(status, error);
-            using var document = EditReads.Json(owned);
-            return ToValue(document.RootElement);
+            return value.Copy();
         }
     }
-
-    /// <summary>Maps the tagged semantic JSON value to the eager reader's descriptor.</summary>
-    internal static IfcValue ToValue(JsonElement value)
-    {
-        var kind = value.GetProperty("kind").GetString();
-        string Text(string name) => value.TryGetProperty(name, out var v) ? v.GetString() ?? "" : "";
-        ulong Decimal(string name) => value.TryGetProperty(name, out var v)
-            ? v.ValueKind == JsonValueKind.String ? ulong.Parse(v.GetString()!, CultureInfo.InvariantCulture) : v.GetUInt64() : 0;
-        ulong Children() => value.TryGetProperty("values", out var v) ? (ulong)v.GetArrayLength() : 0;
-        byte[] Hex() => value.TryGetProperty("bytes_hex", out var v) ? Convert.FromHexString(v.GetString()!) : [];
-        return kind switch
-        {
-            "omitted" => new(IfcValueKind.Omitted, 0, 0, 0, "", 0, [], 0),
-            "derived" => new(IfcValueKind.Derived, 0, 0, 0, "", 0, [], 0),
-            "integer" => new(IfcValueKind.Integer, 0, long.Parse(Text("value"), CultureInfo.InvariantCulture), 0, "", 0, [], 0),
-            "real" => new(IfcValueKind.Real, 0, 0, Real(value.GetProperty("value")), "", 0, [], 0),
-            "string" => new(IfcValueKind.String, 0, 0, 0,
-                value.TryGetProperty("bytes_hex", out _) ? Encoding.UTF8.GetString(Hex()) : Text("value"), 0, [], 0),
-            "enumeration" => new(IfcValueKind.Enumeration, 0, 0, 0, Text("value").Trim('.'), 0, [], 0),
-            "reference" => new(IfcValueKind.Reference, 0, 0, 0, "", Decimal("value"), [], 0),
-            "binary" => new(IfcValueKind.Binary, 0, 0, 0, "", 0, Hex(), Decimal("bit_length")),
-            "list" => new(IfcValueKind.List, Children(), 0, 0, "", 0, [], 0),
-            "typed" => new(IfcValueKind.TypedWrapper, Children(), 0, 0, Text("name"), 0, [], 0),
-            _ => throw new IfcException($"Unsupported value kind {kind}."),
-        };
-    }
-
-    private static double Real(JsonElement value) => value.ValueKind switch
-    {
-        JsonValueKind.Number => value.GetDouble(),
-        _ => value.GetString() switch
-        {
-            "NaN" => double.NaN, "Infinity" => double.PositiveInfinity, "-Infinity" => double.NegativeInfinity,
-            var text => double.Parse(text!, NumberStyles.Float, CultureInfo.InvariantCulture),
-        },
-    };
 }

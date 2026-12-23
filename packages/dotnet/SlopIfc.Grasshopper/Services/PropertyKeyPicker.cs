@@ -101,7 +101,7 @@ public sealed class PropertyKeyPicker
                 KeyCoverage[]? result = null; string? failure = null;
                 try { result = ComputeCoverage(elements, include, propertiesOnly, token); }
                 catch (OperationCanceledException) { }
-                catch (Exception error) { failure = "Keys unavailable: " + error.Message; }
+                catch (Exception error) { failure = "Keys unavailable: " + Failures.Describe(error); }
                 global::Rhino.RhinoApp.InvokeOnUiThread((Action)(() =>
                 {
                     if (!ReferenceEquals(coverageCancellation, source)) return;

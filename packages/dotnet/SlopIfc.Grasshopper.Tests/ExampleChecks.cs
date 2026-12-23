@@ -105,7 +105,6 @@ internal static partial class HostChecks
                 if (name == "create-from-rhino.ghx") { SolveCreateExample(core, document, components, name); return; }
                 if (name == "bim-ids-clash.ghx") { SolveBimExample(core, document, components, name); return; }
                 var open = C("Open IFC");
-                Check(((OpenIfcComponent)open).Mode == ModelOpenMode.Full, name + ": a definition saved without Mode opens in Full");
                 Check(((Grasshopper.Kernel.Parameters.Param_String)open.Params.Input[0]).PersistentData.AllData(true)
                     .Cast<GH_String>().All(value => string.IsNullOrEmpty(value.Value)), "workflow path is portable");
                 Check(document.Objects.OfType<GH_Group>().Count() >= 3 &&

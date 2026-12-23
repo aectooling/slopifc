@@ -34,7 +34,47 @@ public abstract class AsyncComponent<T> : IfcComponent, IAsyncWork where T : cla
 
     public bool IsPending
     {
-        get { lock (gate) return cancellation is not null && (!finished || (result is not null && !published)); }
+        get { lock (gate) return looking is not null || RequestPending; }
+    }
+    private bool RequestPending => cancellation is not null && (!finished || (result is not null && !published));
+
+    // The look at a file in flight; its answer may start a new request.
+    private object? looking;
+    // This solve is the first to show the request's result or failure.
+    private bool delivers;
+    /// <summary>Counts the changes <see cref="Look"/> found. A request that reads a file has it in its key.</summary>
+    protected long FileRevision { get; private set; }
+
+    /// <summary>Asks <paramref name="changed"/> off the UI thread whether the finished request must run again
+    /// because its file changed. The result stays published meanwhile. Only on <paramref name="demand"/> does a
+    /// cancelled request run again, or the solve that first shows a result or failure look: otherwise a file
+    /// that another program is writing would be read again and again.</summary>
+    protected void Look(Func<bool> changed, bool demand = false, Action? looked = null)
+    {
+        var look = new object();
+        lock (gate)
+        {
+            if (RequestPending || ((cancelled || delivers) && !demand)) return;
+            looking = look;
+        }
+        _ = Task.Run(() =>
+        {
+            var again = false;
+            try { again = changed(); }
+            catch (Exception) { /* The request itself reported what is wrong with its file. */ }
+            RhinoApp.InvokeOnUiThread((Action)(() =>
+            {
+                lock (gate)
+                {
+                    if (!ReferenceEquals(looking, look)) return; // A later solve looks again.
+                    looking = null;
+                }
+                looked?.Invoke();
+                if (!again) return;
+                FileRevision++;
+                RefreshSolution();
+            }));
+        });
     }
 
     // A disabled component keeps no result, so it never holds an upstream model alive (for
@@ -149,9 +189,11 @@ public abstract class AsyncComponent<T> : IfcComponent, IAsyncWork where T : cla
             }
             value = result;
             failure = error;
+            delivers = finished && !published;
+            if (failure is not null) published = true;
             Message = cancelled ? "Cancelled" : finished ? string.Empty : progress;
         }
-        if (failure is not null) AddRuntimeMessage(GH_RuntimeMessageLevel.Error, failure.Message);
+        if (failure is not null) AddRuntimeMessage(GH_RuntimeMessageLevel.Error, Failures.Describe(failure));
         else if (value is not null)
         {
             publish(value);
@@ -254,6 +296,7 @@ public abstract class AsyncComponent<T> : IfcComponent, IAsyncWork where T : cla
     private void ResetLocked()
     {
         requestRevision++;
+        looking = null; // A new request reads the file itself.
         // The running worker disposes its own source after noticing it is stale.
         cancellation?.Cancel();
         if (finished) cancellation?.Dispose();

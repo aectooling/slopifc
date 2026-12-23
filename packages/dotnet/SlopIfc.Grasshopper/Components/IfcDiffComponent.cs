@@ -57,9 +57,6 @@ public sealed class IfcDiffComponent : AsyncComponent<ModelComparison>
         var after = Single<ModelGoo>(data, 1);
         if (!before.IsValid) throw new InvalidOperationException("Before: " + before.IsValidWhyNot);
         if (!after.IsValid) throw new InvalidOperationException("After: " + after.IsValidWhyNot);
-        if (LargeFullDiffBytes(before.Value, after.Value) is { } bytes)
-            AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, $"Before and After are Full models of {bytes / (1024 * 1024):N0} MB of IFC. " +
-                "Open them in Data only mode (Open IFC → Mode) to diff with less memory.");
         var categories = ParseCategories(Items<GH_String>(data, 2).Select(s => s?.Value));
         var request = new RequestKey(before.Value, after.Value, categories, mode);
         var options = new IfcCompareOptions { Mode = mode, Categories = categories };
@@ -91,18 +88,6 @@ public sealed class IfcDiffComponent : AsyncComponent<ModelComparison>
         if (comparison.Count(DiffStatus.Unpaired) > 0)
             AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, $"{comparison.Count(DiffStatus.Unpaired):N0} elements have a duplicate or invalid GlobalId and are unpaired on both sides.");
         Message = comparison.Message;
-    }
-
-    /// <summary>Above this many bytes of source, diffing two Full models suggests Data only mode.</summary>
-    internal const long LargeDiffBytes = 200L * 1024 * 1024;
-
-    /// <summary>The combined source size of two Full models over <see cref="LargeDiffBytes"/>, else null.
-    /// Models of one opened file count it once: they share its native state.</summary>
-    internal static long? LargeFullDiffBytes(ModelSession before, ModelSession after)
-    {
-        if (before.DataOnly || after.DataOnly) return null;
-        var bytes = before.SourceLength + (before.SharesSource(after) ? 0 : after.SourceLength);
-        return bytes > LargeDiffBytes ? bytes : null;
     }
 
     /// <summary>Category names, case-insensitive, separated by commas, semicolons or whitespace. None is null
