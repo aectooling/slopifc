@@ -8,7 +8,9 @@
 - Grasshopper: Open IFC no longer stays at "Reloading" for ever when a part of the previous model fails to close. Errors name the type of the failure and its cause. IFC IDS Check and Write IFC no longer look at files on Rhino's UI thread, and IFC Preview no longer checks and measures its meshes again when only the highlight or the values change.
 - Grasshopper: Write IFC and IFC IDS Check resolve a relative path beside a definition on a network share. They looked for `\\server\shareproject\out.ifc` instead of `\\server\share\project\out.ifc`.
 - Grasshopper: a property or quantity in money shows its currency, such as `EUR`, instead of `IfcMonetaryUnit #61`.
-- Grasshopper: IFC Preview joins opaque elements of one color for drawing. On a model with 44,000 meshes a frame takes under 1 ms of Rhino's UI thread instead of 500 ms, and 4 ms with a highlight. Each change of colors takes 0.1 s longer, and the joined meshes need 290 MB there. Highlighted, ghosted and other transparent elements are still drawn one by one, so that they look the same.
+- Grasshopper: IFC Preview joins the elements that look the same for drawing. On a model with 44,000 meshes a frame takes under 1 ms of Rhino's UI thread instead of 500 ms, also with a highlight, and with **Ghost others**, where it took 800 ms. Rhino needs a gigabyte less for that model.
+- Grasshopper: IFC Preview shows the edges of highlighted elements and no longer every triangle, and a selected Preview no longer covers the model with green lines.
+- Grasshopper and `SlopIfc.Rhino`: flat walls and slabs are shaded flat, also when baked. Meshes have separate corners where faces meet at 30° or more, so they have more vertices. They are as closed as before, and Breps are the same.
 - WebAssembly: apps that use the package build with Next.js again, with webpack and Turbopack.
 - WebAssembly: a parser worker or `slopifc.wasm` that does not load is reported with its URL and the cause, a worker
   that never starts no longer hangs the call, and the worker may live on another origin. The README has esbuild and

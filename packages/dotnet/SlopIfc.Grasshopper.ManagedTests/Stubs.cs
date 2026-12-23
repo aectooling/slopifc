@@ -44,6 +44,8 @@ namespace Grasshopper.Kernel.Types
 namespace SlopIfc.Rhino
 {
     public sealed record BestEffortBrepResult(global::Rhino.Geometry.Brep? Brep, string Status) { public bool VerifiedWithFinerWitness { get; init; } }
+    // Rhino3dm has no Unweld; the meshes here keep their shared corners.
+    internal static class RhinoOnly { internal static void Unweld(this global::Rhino.Geometry.Mesh mesh, double angle, bool modifyNormals) { } }
 }
 namespace SlopIfc.Grasshopper.Services
 {

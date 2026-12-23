@@ -138,6 +138,7 @@ public sealed class GeometryComponent : AsyncComponent<GroupedGeometryResult>, I
             Voids = Single<GH_Boolean>(data, 4).Value,
             SubtractOpenings = Single<GH_Boolean>(data, 5).Value,
             CoordinateToOrigin = Single<GH_Boolean>(data, 6).Value,
+            IncludeNormals = false,
             Diagnostics = GeometryDiagnosticMode.BestEffort,
             DiagnosticCapacity = GeometryCoverage.DetailCapacity,
         };

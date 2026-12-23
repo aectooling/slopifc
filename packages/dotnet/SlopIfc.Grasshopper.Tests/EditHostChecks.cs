@@ -424,12 +424,14 @@ internal static partial class HostChecks
             Joined("highlight", () => preview.Params.Input[3].AddSource(select.Params.Output[0]));
             var slabs = geometry.Params.Output[0].VolatileData.AllData(true).Cast<ElementGoo>().Zip(items)
                 .Where(pair => pair.First.Value.ConcreteType.Equals("IfcSlab", StringComparison.OrdinalIgnoreCase)).Select(pair => pair.Second).ToArray();
-            Check(slabs.Length > 0 && slabs.All(preview.DrawnMeshes.Contains) && Vertices(preview.DrawnMeshes) == Vertices(items), "joins: highlighted meshes are drawn on their own");
+            Check(slabs.Length > 0 && preview.DrawnMeshes.Count <= colors + 1 && preview.Outline.Count > 0 && preview.Outline.Distinct().Count() == preview.Outline.Count && Vertices(preview.DrawnMeshes) == Vertices(items), "joins: highlighted meshes are drawn as one");
             var ghosted = Joined("ghost others", () => SetBoolean(preview, 4, true));
-            Check(ghosted.Length == 0 && preview.DrawnMeshes.Count == items.Length, "joins: ghosted meshes blend one by one");
+            Check(ghosted.Length > 0 && preview.DrawnMeshes.Count == 2 && Vertices([preview.DrawnMeshes[0]]) == Vertices(slabs) && Vertices(preview.DrawnMeshes) == Vertices(items),
+                "joins: ghosted meshes are drawn as one, after the highlighted ones");
             SetBoolean(preview, 4, false);
             preview.Params.Input[3].RemoveAllSources();
             byType = Joined("no highlight", () => { });
+            Check(preview.Outline.Count == 0, "joins: no outline without a highlight");
 
             var byStorey = Joined("color by storey", () => preview.ColorBy = PreviewColorBy.Storey);
             Check(!byStorey.Intersect(byType).Any() && Vertices(preview.DrawnMeshes) == Vertices(items) && byType.All(mesh => mesh.Disposed),

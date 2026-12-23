@@ -1,4 +1,5 @@
 using System.Drawing;
+using System.Runtime.InteropServices;
 using Grasshopper.Kernel;
 using Grasshopper.Kernel.Data;
 using Grasshopper.Kernel.Types;
@@ -22,7 +23,7 @@ public sealed class IfcPreviewComponent : AsyncComponent<PreviewMetadata>, IGH_B
 {
     private readonly record struct Item(Mesh Mesh, DisplayMaterial Material, bool Selected, BakeMetadata Metadata, PreviewSwatch Style = PreviewSwatch.Fill);
     private readonly List<Item> items = [];
-    /// <summary>How an item is drawn. Opaque items that look the same are drawn as one mesh.</summary>
+    /// <summary>How an item is drawn. Items that look the same are drawn as one mesh.</summary>
     private readonly record struct Appearance(DisplayMaterial Material, bool Selected, bool Shaded, bool Transparent, bool Normals);
     private readonly List<(Appearance Look, Mesh Mesh)> drawn = [];
     // The joined meshes and what each was made of, kept while the same mesh items arrive.
@@ -32,6 +33,8 @@ public sealed class IfcPreviewComponent : AsyncComponent<PreviewMetadata>, IGH_B
     private readonly List<Item> edgeItems = [];
     private readonly Dictionary<Mesh, Line[]> featureEdges = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<Mesh, Line[]> dashedEdges = new(ReferenceEqualityComparer.Instance);
+    // The edges of the highlighted elements, drawn through everything so that hidden ones are found.
+    private Line[] outline = [];
     private readonly Dictionary<int, DisplayMaterial> materials = [];
     // The mesh items last found valid, in order, and their bounds.
     private (GH_Mesh Item, Mesh Mesh)[] validated = [];
@@ -41,6 +44,7 @@ public sealed class IfcPreviewComponent : AsyncComponent<PreviewMetadata>, IGH_B
     /// <summary>The meshes drawn in every frame, and those among them that this component joined (host checks read them).</summary>
     internal IReadOnlyList<Mesh> DrawnMeshes => drawn.ConvertAll(part => part.Mesh);
     internal IReadOnlyList<Mesh> JoinedMeshes => joined.ConvertAll(part => part.Mesh);
+    internal IReadOnlyList<Line> Outline => outline;
     /// <summary>Gets each new mesh before others are joined into it, so that a host check can make a join fail.</summary>
     internal Action<Mesh>? Joining { get; set; }
     private sealed class CategoryCount(string label, Color color)
@@ -232,6 +236,7 @@ public sealed class IfcPreviewComponent : AsyncComponent<PreviewMetadata>, IGH_B
             ValidateMeshes(meshes);
             bounds = validBounds;
             var parts = new List<(Appearance, Mesh)>(flat.Count);
+            var highlighted = new HashSet<Mesh>(ReferenceEqualityComparer.Instance);
             var at = 0;
             foreach (var branch in meshes.Branches)
             foreach (var goo in branch)
@@ -248,14 +253,17 @@ public sealed class IfcPreviewComponent : AsyncComponent<PreviewMetadata>, IGH_B
                 if (style is PreviewSwatch.Outline or PreviewSwatch.Dashed or PreviewSwatch.EdgedFill && !isSelected)
                 {
                     edgeItems.Add(item);
-                    if (!featureEdges.ContainsKey(mesh)) featureEdges.Add(mesh, FeatureEdges(mesh));
-                    if (style == PreviewSwatch.Dashed && !dashedEdges.ContainsKey(mesh)) dashedEdges.Add(mesh, Dashes(featureEdges[mesh], mesh));
+                    if (style == PreviewSwatch.Dashed && !dashedEdges.ContainsKey(mesh)) dashedEdges.Add(mesh, Dashes(Edges(mesh), mesh));
                 }
+                if (isSelected) highlighted.Add(mesh);
                 parts.Add((new(item.Material, isSelected, Shaded: style is not (PreviewSwatch.Outline or PreviewSwatch.Dashed) || isSelected,
                     Transparent: color.A != 255 && !isSelected, Normals: mesh.Normals.Count > 0), mesh));
                 at++;
             }
             JoinMeshes(parts);
+            foreach (var (mesh, edges) in highlighted.Where(mesh => !featureEdges.ContainsKey(mesh)).ToArray()
+                .AsParallel().Select(mesh => (mesh, FeatureEdges(mesh))).ToArray()) featureEdges.Add(mesh, edges);
+            outline = highlighted.SelectMany(mesh => featureEdges[mesh]).ToArray();
             sessions = metadata.Sessions;
             if (!Live) throw new ObjectDisposedException("IFC model");
             legend = entries;
@@ -290,22 +298,22 @@ public sealed class IfcPreviewComponent : AsyncComponent<PreviewMetadata>, IGH_B
         (validated, validBounds) = (arrived, box);
     }
 
-    /// <summary>Joins the opaque meshes that look the same, because Rhino needs about 12 µs to draw a mesh of any size.
-    /// Joined transparent meshes would blend differently, so those are drawn one by one. The highlight is transparent
-    /// too: what is drawn before it shows through and what is drawn after it does not, so no join spans it.
-    /// Without memory for the joined meshes, every item is drawn on its own.</summary>
+    private Line[] Edges(Mesh mesh)
+    {
+        if (!featureEdges.TryGetValue(mesh, out var edges)) featureEdges.Add(mesh, edges = FeatureEdges(mesh));
+        return edges;
+    }
+
+    /// <summary>Joins the meshes that look the same, because Rhino needs about 12 µs to draw a mesh of any size.
+    /// What is drawn before a transparent mesh shows through it and what is drawn after it does not, so the order is
+    /// opaque, highlighted, transparent. Without memory for the joined meshes, every item is drawn on its own.</summary>
     private void JoinMeshes(List<(Appearance Look, Mesh Mesh)> parts)
     {
+        static int Order(Appearance look) => look.Selected ? 1 : look.Transparent ? 2 : 0;
         var groups = new List<(Appearance Look, List<Mesh> Parts)>();
         var open = new Dictionary<Appearance, (List<Mesh> Parts, int Vertices)>();
         foreach (var (look, mesh) in parts)
         {
-            if (look.Selected || look.Transparent)
-            {
-                groups.Add((look, [mesh]));
-                if (look.Selected) open.Clear();
-                continue;
-            }
             var vertices = mesh.Vertices.Count;
             if (!open.TryGetValue(look, out var group) || group.Vertices + vertices > JoinedVertices)
             {
@@ -320,8 +328,7 @@ public sealed class IfcPreviewComponent : AsyncComponent<PreviewMetadata>, IGH_B
         joined = [];
         try
         {
-            // Opaque meshes first.
-            foreach (var (look, members) in groups.OrderBy(group => group.Look.Transparent))
+            foreach (var (look, members) in groups.OrderBy(group => Order(group.Look)))
             {
                 if (members.Count == 1) { drawn.Add((look, members[0])); continue; }
                 var mesh = earlier[members[0]].FirstOrDefault(join => unused.Contains(join.Mesh) && join.Parts.SequenceEqual(members, ReferenceEqualityComparer.Instance)).Mesh;
@@ -343,7 +350,7 @@ public sealed class IfcPreviewComponent : AsyncComponent<PreviewMetadata>, IGH_B
             System.Diagnostics.Trace.TraceWarning("IFC Preview draws its meshes one by one: " + Failures.Describe(failure));
             ClearJoined();
             drawn.Clear();
-            drawn.AddRange(parts.OrderBy(part => part.Look.Transparent));
+            drawn.AddRange(parts.OrderBy(part => Order(part.Look)));
         }
         finally { foreach (var mesh in unused) mesh.Dispose(); }
     }
@@ -443,12 +450,9 @@ public sealed class IfcPreviewComponent : AsyncComponent<PreviewMetadata>, IGH_B
     {
         if (Hidden || Locked || !Live) return;
         DrawEdges(args.Display, Attributes.Selected ? args.WireColour_Selected : null);
+        if (outline.Length == 0) return;
         args.Display.PushDepthTesting(false);
-        try
-        {
-            foreach (var (look, mesh) in drawn)
-                if (look.Selected || Attributes.Selected) args.Display.DrawMeshWires(mesh, args.WireColour_Selected, args.DefaultCurveThickness);
-        }
+        try { args.Display.DrawLines(outline, args.WireColour_Selected, args.DefaultCurveThickness); }
         finally { args.Display.PopDepthTesting(); }
     }
     // Feature edges in two passes, a light halo under a dark core, so they read on light and dark backgrounds.
@@ -456,7 +460,7 @@ public sealed class IfcPreviewComponent : AsyncComponent<PreviewMetadata>, IGH_B
     {
         foreach (var item in edgeItems)
         {
-            var lines = item.Style == PreviewSwatch.Dashed ? dashedEdges[item.Mesh] : featureEdges[item.Mesh];
+            var lines = item.Style == PreviewSwatch.Dashed ? dashedEdges[item.Mesh] : Edges(item.Mesh);
             if (selected is { } color) { display.DrawLines(lines, color, 2); continue; }
             // Removed is heavy so it reads at a whole-model zoom. Dashes are one mid-grey stroke (a halo around
             // each dash reads as a chain). An added fill takes a thin dark edge only.
@@ -515,7 +519,7 @@ public sealed class IfcPreviewComponent : AsyncComponent<PreviewMetadata>, IGH_B
     private void ClearItems()
     {
         conduit.Enabled = false;
-        items.Clear(); drawn.Clear(); edgeItems.Clear();
+        items.Clear(); drawn.Clear(); edgeItems.Clear(); outline = [];
         foreach (var material in materials.Values) material.Dispose();
         materials.Clear(); sessions = []; legend = []; conduit.InvalidateLayout(); bounds = BoundingBox.Empty;
     }
@@ -533,32 +537,32 @@ public sealed class IfcPreviewComponent : AsyncComponent<PreviewMetadata>, IGH_B
     /// mesh is never modified (no normals are computed on it).</summary>
     internal static Line[] FeatureEdges(Mesh mesh)
     {
-        var edges = new Dictionary<(int, int), (Vector3d Normal, int Count, bool Crease)>();
-        var vertices = mesh.Vertices;
-        Vector3d Normal(MeshFace face)
+        // Whole arrays at once: one call into Rhino for each corner takes most of the time.
+        var points = mesh.Vertices.ToPoint3dArray();
+        var corners = mesh.Faces.ToIntArray(true);
+        // Faces that meet at a sharp edge have corners of their own there, in the same place.
+        var places = new Dictionary<(double, double, double), int>(points.Length);
+        for (var i = 0; i < corners.Length; i++)
         {
-            Point3d P(int i) => vertices[i];
-            var n = face.IsQuad
-                ? Vector3d.CrossProduct(P(face.C) - P(face.A), P(face.D) - P(face.B))
-                : Vector3d.CrossProduct(P(face.B) - P(face.A), P(face.C) - P(face.A));
-            n.Unitize();
-            return n;
+            var point = points[corners[i]];
+            ref var first = ref CollectionsMarshal.GetValueRefOrAddDefault(places, (point.X, point.Y, point.Z), out var known);
+            corners[i] = known ? first : first = corners[i];
         }
+        var edges = new Dictionary<(int, int), (Vector3d Normal, int Count, bool Crease)>(corners.Length / 2);
         var limit = Math.Cos(Math.PI / 6);
-        foreach (var face in mesh.Faces)
+        for (var face = 0; face < corners.Length; face += 3)
         {
-            var normal = Normal(face);
-            int[] corners = face.IsQuad ? [face.A, face.B, face.C, face.D] : [face.A, face.B, face.C];
-            for (var i = 0; i < corners.Length; i++)
+            var normal = Vector3d.CrossProduct(points[corners[face + 1]] - points[corners[face]], points[corners[face + 2]] - points[corners[face]]);
+            var length = normal.Length;
+            if (length > 0) normal /= length;
+            for (var i = 0; i < 3; i++)
             {
-                var (a, b) = (corners[i], corners[(i + 1) % corners.Length]);
-                var key = a < b ? (a, b) : (b, a);
-                if (!edges.TryGetValue(key, out var edge)) edges[key] = (normal, 1, false);
-                else edges[key] = (edge.Normal, edge.Count + 1, edge.Crease || edge.Normal * normal < limit);
+                var (a, b) = (corners[face + i], corners[face + (i + 1) % 3]);
+                ref var edge = ref CollectionsMarshal.GetValueRefOrAddDefault(edges, a < b ? (a, b) : (b, a), out var known);
+                edge = known ? (edge.Normal, edge.Count + 1, edge.Crease || edge.Normal * normal < limit) : (normal, 1, false);
             }
         }
-        return edges.Where(e => e.Value.Count == 1 || e.Value.Crease)
-            .Select(e => new Line(vertices[e.Key.Item1], vertices[e.Key.Item2])).ToArray();
+        return edges.Where(e => e.Value.Count == 1 || e.Value.Crease).Select(e => new Line(points[e.Key.Item1], points[e.Key.Item2])).ToArray();
     }
 
     /// <summary>The edges cut into long dashes (a tenth of the mesh's size, gaps half as long).</summary>
