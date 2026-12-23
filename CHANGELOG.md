@@ -75,6 +75,7 @@
 - **Breaking, .NET:** `IIfcReader.QueryAnalytic` and `IIfcReader.ProjectMetadata` have a `CancellationToken` parameter, and a missing native library is always a `DllNotFoundException`, also on platforms that the package does not support.
 - **Breaking, C:** `slopifc_semantic_context_create`, `slopifc_analytic_query` and `slopifc_native_edit_project_metadata` take a nullable cancellation token before their outputs. Creating a semantic context builds its index, and queries on one semantic or analytic context may overlap. `slopifc_native_edit_value` and `slopifc_native_edit_is_a` are new.
 - Slabs, walls and faceted elements keep their holes when there are many. A slab with 30 round or 100 square holes was missing, and a faceted face lost its holes. A slab with 1,000 round holes takes 0.4 s. The work for one face is limited, at about 1,300 such round or 5,000 square holes: a profile above that is left out with the reason `resource_limit`, a faceted face loses its holes as before.
+- Products with very many items no longer disappear. One with more than some 8,000 mapped or 16,000 direct items was missing, and the time grew with the square of their number: 5,000 mapped items took 5.4 s and now take 0.02 s. A product whose items need more than the 96 MB of scratch memory is still left out, with the reason `resource_limit`.
 
 ## 0.2.3
 

@@ -596,6 +596,9 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 opts.diagnostics = &item.report;
                 opts.internal_product_limit_flags = .{ &arena.last_failure_was_limit, &item.mesh.last_failure_was_limit, backing_limit, &scratch.masters.arena.last_failure_was_limit };
                 opts.internal_masters = &scratch.masters;
+                var precisions: geom.item_precision.Scope = .{ .allocator = self.shared, .file = self.file };
+                precisions.enter();
+                defer precisions.leave();
                 item.result = geom.walkElementGroupedForRenderMeasured(self.prep, self.file, arena.allocator(), item.mesh.allocator(), self.file.instanceAt(row), opts, &item.markers, &item.measurements) catch |err| limited: {
                     if (err == error.OutOfMemory and opts.productLimitHit() and item.report.failure != .out_of_memory) {
                         item.report.fatal(.resource_limit);
@@ -1508,7 +1511,8 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                     const product = data.geom_file.byId(data.model.expressIdAt(instance.entity_index)) orelse break :instance_check error.IncompleteGeometry;
                     const item = representation_item orelse break :instance_check error.IncompleteGeometry;
                     const analytical = data.report != null and data.opts.scopes.analytical and geom_scope.isSpace(data.geom_file, product.type_name);
-                    if (ordinary_faceted or measured_sweep) break :precision geom.ordinaryProductPrecision(data.geom_file, product, item, analytical) catch |err| switch (err) {
+                    if (ordinary_faceted or measured_sweep) break :precision geom.ordinaryProductPrecision(data.abi_allocator, data.geom_file, product, item, analytical) catch |err| switch (err) {
+                        error.OutOfMemory => break :instance_check error.OutOfMemory,
                         error.InvalidContext => if (ordinary_faceted) break :instance_check error.IncompleteGeometry else null,
                         error.IncompleteGeometry => break :instance_check error.IncompleteGeometry,
                     };
@@ -1566,7 +1570,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                         if (representation_item) |item| {
                             const product = data.geom_file.byId(data.model.expressIdAt(instance.entity_index)) orelse break :instance_check error.IncompleteGeometry;
                             const analytical = data.opts.scopes.analytical and geom_scope.isSpace(data.geom_file, product.type_name);
-                            const declared = geom.ordinaryProductPrecision(data.geom_file, product, item, analytical) catch null;
+                            const declared = geom.ordinaryProductPrecision(data.abi_allocator, data.geom_file, product, item, analytical) catch |err| if (err == error.OutOfMemory) break :instance_check error.OutOfMemory else null;
                             if (declared) |value| precision.declared = value * data.unit_scale;
                         }
                         if (legacy_measured) {
@@ -1754,6 +1758,9 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 fn run(self: *@This()) void {
                     var losses: LossMap = .empty;
                     defer losses.deinit(self.input.abi_allocator);
+                    var precisions: geom.item_precision.Scope = .{ .allocator = self.input.abi_allocator, .file = self.input.geom_file };
+                    precisions.enter();
+                    defer precisions.leave();
                     while (true) {
                         const start = self.cursor.fetchAdd(16, .monotonic);
                         if (start >= self.items.len) return;
@@ -1946,6 +1953,11 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             defer if (threaded) {
                 if (context.stream == null) walker.destroy();
             };
+            // Beside the limits of a product and of the output: what is kept for
+            // the checks must not decide what fits.
+            var precisions: geom.item_precision.Scope = .{ .allocator = if (threaded) walker.shared else preparation.allocator, .file = geom_file };
+            precisions.enter();
+            defer precisions.leave();
             const backing_limit = context.scratch_backing_limit;
             var product_filter = geom_scope.ProductFilter.init(geom_file, opts);
             for ((if (batch) |b| b.next_row else 0)..geom_file.instanceCount()) |entity_index| {
@@ -2177,7 +2189,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                     const placement_owed = measurement == .placement;
                     const placement_candidate = coordinate_to_origin and measurement == .none and !marked and !can_share and
                         ((unit_scale == 1 and placement_rigid) or @import("render_matrix.zig").signedAxis(instance_matrix)) and group.map_transform.isIdentity() and
-                        if (group_item) |item| item.isType("IFCEXTRUDEDAREASOLID") or (item.isType("IFCBOOLEANRESULT") and geom.directSourceSelection(geom_file, product, item, report != null and opts.scopes.analytical and geom_scope.isSpace(geom_file, product.type_name)) != null) else false;
+                        if (group_item) |item| item.isType("IFCEXTRUDEDAREASOLID") or (item.isType("IFCBOOLEANRESULT") and try geom.directSourceSelection(scratch, geom_file, product, item, report != null and opts.scopes.analytical and geom_scope.isSpace(geom_file, product.type_name)) != null) else false;
                     if (placement_owed and (marked or can_share)) break :upload error.IncompleteGeometry;
                     var geometry_index: u32 = undefined;
                     if (cached_geometry) |cached| {
@@ -2639,7 +2651,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                             const product = geom_file.byId(model.expressIdAt(instance.entity_index)) orelse break :placement_check error.IncompleteGeometry;
                             const item = geom_file.byId(representation_item_ids.items[g]) orelse break :placement_check error.IncompleteGeometry;
                             const analytical = report != null and opts.scopes.analytical and geom_scope.isSpace(geom_file, product.type_name);
-                            const source_precision = (geom.ordinaryProductPrecision(geom_file, product, item, analytical) catch break :placement_check error.IncompleteGeometry) orelse break :placement_check error.IncompleteGeometry;
+                            const source_precision = (geom.ordinaryProductPrecision(check_allocator, geom_file, product, item, analytical) catch |err| break :placement_check if (err == error.OutOfMemory) error.OutOfMemory else error.IncompleteGeometry) orelse break :placement_check error.IncompleteGeometry;
                             if ((strict_unit_scale orelse break :placement_check error.IncompleteGeometry) != unit_scale) break :placement_check error.IncompleteGeometry;
                             placement_rounding = true;
                             const declared = render_rounding.multiply(.{ .low = source_precision, .high = source_precision }, .{ .low = unit_scale, .high = unit_scale }).low;

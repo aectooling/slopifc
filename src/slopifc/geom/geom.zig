@@ -955,7 +955,7 @@ fn authoredProfileRingMatches(file: *const IfcFile, curve: EntityInstance, point
 fn sourceExtrudeRenderAccurate(file: *const IfcFile, alloc: std.mem.Allocator, product: EntityInstance, item: EntityInstance, mesh: Mesh, world: mapping_mod.Mat4, unit_scale: f64, analytical: bool) Error!bool {
     if (!item.isType("IFCEXTRUDEDAREASOLID") or !hasVoidedProfile(file, item) or !world.isRigid() or
         AffineFrame.init(world) == null or !std.math.isFinite(unit_scale) or unit_scale <= 0) return false;
-    const precision = (productItemPrecision(file, product, item, analytical) orelse return false) * unit_scale;
+    const precision = (try productItemPrecision(alloc, file, product, item, analytical) orelse return false) * unit_scale;
     if (!std.math.isFinite(precision) or precision <= 0) return false;
     var issues: diagnostics.Issues = .{};
     const mapped = (mapping_mod.mapExtrudedWithVoidsWithQuality(file, alloc, item, &issues, null) catch |err| {
@@ -2265,162 +2265,24 @@ fn qualityCacheEligible(context: *const PreparationContext, placement: mapping_m
     return (curve_quality.stretchBound(mapping_mod.Mat4.mul(placement, transform).m) catch return false) <= quality_cache_stretch;
 }
 
-// Bound selected representation/precision searches so malformed graphs cannot
-// consume unbounded time or scratch memory.
-const max_precision_representation_depth = 16;
-const max_precision_representation_visits = 16_384;
 // Simple cap ear clipping has no work counter. Limiting retries to 256
 // points bounds its worst-case cubic search without changing ordinary paths.
 const max_precision_profile_points = 256;
 
-fn representationPrecision(file: *const IfcFile, representation: EntityInstance) error{InvalidContext}!?f64 {
-    const context = representation.valueAt(0) orelse return error.InvalidContext;
-    if (context == .omitted) return null;
-    var current = file.refAt(representation, 0) orelse return error.InvalidContext;
-    var seen: [max_precision_representation_depth + 1]u64 = undefined;
-    for (0..seen.len) |depth| {
-        for (seen[0..depth]) |id| if (id == current.id) return error.InvalidContext;
-        seen[depth] = current.id;
-        if (current.isType("IFCGEOMETRICREPRESENTATIONCONTEXT")) {
-            // This exception needs a real coordinate context, not just an
-            // arbitrary record carrying a positive precision. Reuse the strict
-            // placement reader; leave general schema validation to its owner.
-            const dimension = current.valueAt(2) orelse return error.InvalidContext;
-            if (dimension != .integer or (dimension.integer != 2 and dimension.integer != 3)) return error.InvalidContext;
-            const wcs = file.refAt(current, 4) orelse return error.InvalidContext;
-            if (if (dimension.integer == 2) !wcs.isType("IFCAXIS2PLACEMENT2D") else !wcs.isType("IFCAXIS2PLACEMENT3D")) return error.InvalidContext;
-            _ = mapping_mod.strictAxisPlacementTransform(file, wcs.id) orelse return error.InvalidContext;
-            const value = current.valueAt(3) orelse return error.InvalidContext;
-            if (value == .omitted) return null;
-            const precision = value.asReal() orelse return error.InvalidContext;
-            return if (std.math.isFinite(precision) and precision > 0) precision else error.InvalidContext;
-        }
-        if (!current.isType("IFCGEOMETRICREPRESENTATIONSUBCONTEXT")) return error.InvalidContext;
-        // Precision is derived from ParentContext in a subcontext.
-        for ([_]usize{ 2, 3, 4, 5 }) |index| if ((current.valueAt(index) orelse return error.InvalidContext) != .derived) return error.InvalidContext;
-        _ = (current.valueAt(8) orelse return error.InvalidContext).asEnum() orelse return error.InvalidContext;
-        current = file.refAt(current, 6) orelse return error.InvalidContext;
-        // IFC ParentNoSub: a subcontext's parent must not itself be one.
-        if (!current.isType("IFCGEOMETRICREPRESENTATIONCONTEXT")) return error.InvalidContext;
-    }
-    return error.InvalidContext;
-}
-
-const PrecisionRepresentationSearch = struct {
-    file: *const IfcFile,
-    item_id: u64,
-    unique_leaf: bool = true,
-    allow_absent: bool = false,
-    absent: bool = false,
-    invalid_context: bool = false,
-    visits: usize = 0,
-    representation_id: ?u64 = null,
-    root_representation_id: ?u64 = null,
-    precision: ?f64 = null,
-    has_mapped_items: bool = true,
-    mapped_type_id: ?u16 = null,
-    active: [max_precision_representation_depth + 1]u64 = undefined,
-
-    fn init(file: *const IfcFile, item_id: u64, unique_leaf: bool, allow_absent: bool) PrecisionRepresentationSearch {
-        const mapped_type_id = file.types.findId("IFCMAPPEDITEM");
-        const has_mapped_items = if (mapped_type_id) |mtid|
-            (if (file.by_type.get(mtid)) |rows| rows.items.len != 0 else false)
-        else
-            false;
-        return .{
-            .file = file,
-            .item_id = item_id,
-            .unique_leaf = unique_leaf,
-            .allow_absent = allow_absent,
-            .has_mapped_items = has_mapped_items,
-            .mapped_type_id = mapped_type_id,
-        };
-    }
-
-    // Null is a failed traversal; false is a valid subtree without the target.
-    // Fold each relevant context once after discovering its matching descendants.
-    fn visit(self: *PrecisionRepresentationSearch, representation: EntityInstance, depth: usize) ?bool {
-        if (depth >= self.active.len or self.visits >= max_precision_representation_visits) return null;
-        if (!representation.isType("IFCSHAPEREPRESENTATION")) return if (self.allow_absent) false else null;
-        for (self.active[0..depth]) |id| if (id == representation.id) return if (self.allow_absent) false else null;
-        self.active[depth] = representation.id;
-        self.visits += 1;
-        const items = representation.listAt(3) orelse return if (self.allow_absent) false else null;
-        var found = false;
-        for (items) |arg| {
-            if (self.visits >= max_precision_representation_visits) return null;
-            self.visits += 1;
-            const id = arg.value.asRef() orelse {
-                if (self.allow_absent) continue;
-                return null;
-            };
-            if (id == self.item_id) {
-                if (self.unique_leaf and self.representation_id != null) return null;
-                self.representation_id = representation.id;
-                self.root_representation_id = self.active[0];
-                found = true;
-                continue;
-            }
-            if (self.allow_absent and !self.has_mapped_items) continue;
-            const row = self.file.rowById(id) orelse {
-                if (self.allow_absent) continue;
-                // Source-backed topology items (e.g. IFCTRIANGULATEDFACESET) have
-                // no semantic row but still exist and are never IFCMAPPEDITEM.
-                if (self.file.byId(id) != null) continue;
-                return null;
-            };
-            const mtid = self.mapped_type_id orelse continue;
-            if (self.file.type_ids.items[row] != mtid) continue;
-            const child = self.file.instanceAt(row);
-            const map = self.file.refAt(child, 0) orelse {
-                if (self.allow_absent) continue;
-                return null;
-            };
-            if (!map.isType("IFCREPRESENTATIONMAP")) {
-                if (self.allow_absent) continue;
-                return null;
-            }
-            const mapped_representation = self.file.refAt(map, 1) orelse {
-                if (self.allow_absent) continue;
-                return null;
-            };
-            const child_found = self.visit(mapped_representation, depth + 1) orelse return null;
-            found = found or child_found;
-        }
-        if (!found) return false;
-        const precision = representationPrecision(self.file, representation) catch {
-            if (!self.allow_absent) return null;
-            self.invalid_context = true;
-            return true;
-        };
-        if (precision) |value| {
-            if (self.absent) self.invalid_context = true;
-            self.precision = if (self.precision) |previous| (if (value < previous) value else previous) else value;
-        } else {
-            if (!self.allow_absent) return null;
-            self.absent = true;
-            if (self.precision != null) self.invalid_context = true;
-        }
-        return true;
-    }
-};
-
-/// Search the same preferred representation as the product walker. Reported
-/// analytical spaces select FootPrint when present; other grouped paths select
-/// Body. Only the mapper's fallback pass may use another representation.
+pub const item_precision = @import("item_precision.zig");
 const SourceSelection = struct { representation_id: u64, root_representation_id: u64, precision: f64 };
 
-pub fn productItemPrecision(file: *const IfcFile, product: EntityInstance, item: EntityInstance, reported_analytical: bool) ?f64 {
-    return (productItemSelection(file, product, item, reported_analytical, false) orelse return null).precision;
+pub fn productItemPrecision(alloc: std.mem.Allocator, file: *const IfcFile, product: EntityInstance, item: EntityInstance, reported_analytical: bool) error{OutOfMemory}!?f64 {
+    return (try productItemSelection(alloc, file, product, item, reported_analytical, false) orelse return null).precision;
 }
 
-pub fn directSourceSelection(file: *const IfcFile, product: EntityInstance, item: EntityInstance, analytical: bool) ?SourceSelection {
-    if (productHasMappedItems(file, product)) return null;
-    return productItemSelection(file, product, item, analytical, true);
+pub fn directSourceSelection(alloc: std.mem.Allocator, file: *const IfcFile, product: EntityInstance, item: EntityInstance, analytical: bool) error{OutOfMemory}!?SourceSelection {
+    if (try item_precision.hasMappedItems(file, product, analytical)) return null;
+    return productItemSelection(alloc, file, product, item, analytical, true);
 }
 
-fn directSourceMarker(file: *const IfcFile, product: EntityInstance, item: EntityInstance, analytical: bool, ordinal: usize) ?preparation_context_mod.SourceMarker {
-    const selected = directSourceSelection(file, product, item, analytical) orelse return null;
+fn directSourceMarker(alloc: std.mem.Allocator, file: *const IfcFile, product: EntityInstance, item: EntityInstance, analytical: bool, ordinal: usize) error{OutOfMemory}!?preparation_context_mod.SourceMarker {
+    const selected = try directSourceSelection(alloc, file, product, item, analytical) orelse return null;
     return .{ .kind = .axis_voided, .product_id = product.id, .item_id = item.id, .shape_id = product.refIdAt(6) orelse return null, .representation_id = selected.representation_id, .analytical = analytical, .group_ordinal = ordinal };
 }
 
@@ -2429,11 +2291,11 @@ pub const MappedSourceSelection = struct { selection: SourceSelection, path: ide
 
 /// Same preferred/unique selection and tightest path precision as the walker.
 /// The qualifier adds only the restricted one-level exact identity relation.
-pub fn mappedVoidedSelection(file: *const IfcFile, product: EntityInstance, item: EntityInstance, analytical: bool) ?MappedSourceSelection {
+pub fn mappedVoidedSelection(alloc: std.mem.Allocator, file: *const IfcFile, product: EntityInstance, item: EntityInstance, analytical: bool) error{OutOfMemory}!?MappedSourceSelection {
     // The raw-point witness only represents authored points swept along an axis.
     // Everything else stays on the ordinary measured path.
     if (!@import("slab_source.zig").straightSweep(file, item)) return null;
-    const selection = productItemSelection(file, product, item, analytical, true) orelse return null;
+    const selection = try productItemSelection(alloc, file, product, item, analytical, true) orelse return null;
     const root = file.byId(selection.root_representation_id) orelse return null;
     const items = root.listAt(3) orelse return null;
     if (items.len != 1) return null;
@@ -2517,63 +2379,19 @@ fn mappedSourcePreview(alloc: std.mem.Allocator, file: *const IfcFile, marker: p
     return unrebasedSourcePreview(alloc, file, marker, mesh, fields, world, unit_scale, normals, quality, best_effort);
 }
 
-fn productItemSearch(file: *const IfcFile, product: EntityInstance, item: EntityInstance, reported_analytical: bool, unique_leaf: bool, allow_absent: bool) ?PrecisionRepresentationSearch {
-    const shape = file.refAt(product, 6) orelse return null;
-    const representations = shape.listAt(2) orelse return null;
-    var preferred: []const u8 = "Body";
-    var search = PrecisionRepresentationSearch.init(file, item.id, unique_leaf, allow_absent);
-    if (reported_analytical) for (representations) |arg| {
-        if (search.visits >= max_precision_representation_visits) return null;
-        search.visits += 1;
-        const id = arg.value.asRef() orelse {
-            if (allow_absent) continue;
-            return null;
-        };
-        const rep = file.byId(id) orelse {
-            if (allow_absent) continue;
-            return null;
-        };
-        const identifier = rep.stringAt(1) orelse continue;
-        if (std.ascii.eqlIgnoreCase(identifier, "FootPrint")) {
-            preferred = "FootPrint";
-            break;
-        }
-    };
-    for ([_]bool{ true, false }) |preferred_only| {
-        for (representations) |arg| {
-            if (search.visits >= max_precision_representation_visits) return null;
-            search.visits += 1;
-            const id = arg.value.asRef() orelse {
-                if (allow_absent) continue;
-                return null;
-            };
-            const rep = file.byId(id) orelse {
-                if (allow_absent) continue;
-                return null;
-            };
-            if (preferred_only) {
-                const identifier = rep.stringAt(1) orelse continue;
-                if (!std.ascii.eqlIgnoreCase(identifier, preferred)) continue;
-            }
-            if (search.visit(rep, 0) == null) return null;
-        }
-        if (search.representation_id != null or search.invalid_context) return search;
-    }
-    return null;
-}
-
-fn productItemSelection(file: *const IfcFile, product: EntityInstance, item: EntityInstance, analytical: bool, unique_leaf: bool) ?SourceSelection {
-    const search = productItemSearch(file, product, item, analytical, unique_leaf, false) orelse return null;
-    return .{ .representation_id = search.representation_id.?, .root_representation_id = search.root_representation_id.?, .precision = search.precision orelse return null };
+fn productItemSelection(alloc: std.mem.Allocator, file: *const IfcFile, product: EntityInstance, item: EntityInstance, analytical: bool, unique_leaf: bool) error{OutOfMemory}!?SourceSelection {
+    const found = (item_precision.find(alloc, file, product, item.id, analytical, .strict) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null) orelse return null;
+    if (found.invalid or found.absent or (unique_leaf and found.paths != 1)) return null;
+    return .{ .representation_id = found.representation_id, .root_representation_id = found.root_representation_id, .precision = found.precision orelse return null };
 }
 
 /// Return the selected positional budget, absence, or invalid context separately.
 /// Invalid context never authorizes an exception; ordinary extrusion callers may
 /// retain their unchanged legacy screen without treating it as a precision proof.
-pub fn ordinaryProductPrecision(file: *const IfcFile, product: EntityInstance, item: EntityInstance, analytical: bool) error{ InvalidContext, IncompleteGeometry }!?f64 {
-    const search = productItemSearch(file, product, item, analytical, false, true) orelse return error.IncompleteGeometry;
-    if (search.invalid_context) return if (search.precision != null) error.IncompleteGeometry else error.InvalidContext;
-    return search.precision;
+pub fn ordinaryProductPrecision(alloc: std.mem.Allocator, file: *const IfcFile, product: EntityInstance, item: EntityInstance, analytical: bool) error{ OutOfMemory, InvalidContext, IncompleteGeometry }!?f64 {
+    const found = (item_precision.find(alloc, file, product, item.id, analytical, .lenient) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.IncompleteGeometry) orelse return error.IncompleteGeometry;
+    if (found.invalid) return if (found.precision != null) error.IncompleteGeometry else error.InvalidContext;
+    return found.precision;
 }
 
 const PrecisionMeshEdge = struct { low: u32, high: u32, forward: bool };
@@ -2689,7 +2507,7 @@ fn retryExtrudeWithContextPrecision(
         !accum.isRigid() or !map_transform.isRigid() or !product_placement.isRigid()) return null;
     if (measured_out != null and !map_transform.isIdentity()) return null;
     _ = @import("../units.zig").resolveLengthStrict(file) orelse return null;
-    const precision = productItemPrecision(file, product, item, reported_analytical) orelse return null;
+    const precision = try productItemPrecision(alloc, file, product, item, reported_analytical) orelse return null;
     const local_quality = transformedQuality(quality, quality_placement, accum, null) catch |err| {
         try errors.propagateResource(err);
         return null;
@@ -2761,8 +2579,8 @@ fn retryStraightVoidedSource(
     const source_frame = @import("source_frame.zig");
     const slab_source = @import("slab_source.zig");
     const rendering = @import("render_rounding.zig");
-    if (!map_transform.isIdentity() or productHasMappedItems(file, product)) return null;
-    const precision = productItemPrecision(file, product, item, reported_analytical) orelse return null;
+    if (!map_transform.isIdentity() or try item_precision.hasMappedItems(file, product, reported_analytical)) return null;
+    const precision = try productItemPrecision(alloc, file, product, item, reported_analytical) orelse return null;
     const placed = source_frame.product(file, product) orelse return null;
     if (!std.mem.eql(f64, &placed.nominal.m, &product_placement.m)) return null;
     const outer = if (accum.isIdentity()) source_frame.Frame.identity() else if (std.mem.eql(f64, &accum.m, &placed.nominal.m)) placed else return null;
@@ -2821,19 +2639,10 @@ fn retryStraightVoidedSource(
 }
 
 /// Resolve the same first FootPrint extrusion used by the analytical mapper.
-/// Preflight the selected graph with the retry's work limit before asking the
+/// Check that the selected graph can be read before asking the
 /// normal reported walker for its leaf and accumulated mapping transform.
 fn selectedAnalyticalExtrude(file: *const IfcFile, alloc: std.mem.Allocator, product: EntityInstance) error{ OutOfMemory, GeometryTooLarge }!?mapping_mod.BodyItem {
-    const shape = file.refAt(product, 6) orelse return null;
-    const representations = shape.listAt(2) orelse return null;
-    var search = PrecisionRepresentationSearch.init(file, 0, true, false);
-    for (representations) |arg| {
-        if (search.visits >= max_precision_representation_visits) return null;
-        search.visits += 1;
-        const rep = file.byId(arg.value.asRef() orelse return null) orelse return null;
-        const name = rep.stringAt(1) orelse continue;
-        if (std.ascii.eqlIgnoreCase(name, "FootPrint") and search.visit(rep, 0) == null) return null;
-    }
+    if (!try item_precision.readable(alloc, file, product, true)) return null;
     var report: diagnostics.Report = .{};
     var observer = diagnostics.Product{ .report = &report, .id = product.id };
     const items = (try mapping_mod.resolveProductItemsReported(file, alloc, product, &observer, true)) orelse return null;
@@ -4172,20 +3981,6 @@ fn mappedTransformIssues(file: *const IfcFile, alloc: std.mem.Allocator, product
     return result;
 }
 
-fn productHasMappedItems(file: *const IfcFile, product: EntityInstance) bool {
-    const shape = file.refAt(product, 6) orelse return false;
-    const representations = shape.listAt(2) orelse return false;
-    for (representations) |rep_arg| {
-        const rep = file.byId(rep_arg.value.asRef() orelse continue) orelse continue;
-        const items = rep.listAt(3) orelse continue;
-        for (items) |item_arg| {
-            const item = file.byId(item_arg.value.asRef() orelse continue) orelse continue;
-            if (item.isType("IFCMAPPEDITEM")) return true;
-        }
-    }
-    return false;
-}
-
 fn hasInvalidMappedTransform(file: *const IfcFile, alloc: std.mem.Allocator, product: EntityInstance, analytical: bool) !bool {
     return (try mappedTransformIssues(file, alloc, product, analytical)).bits != 0;
 }
@@ -4401,7 +4196,7 @@ fn walkElementGroupedCore(
         try mapping_mod.resolveProductBodyItems(file, alloc, inst);
     const body_items = items orelse return null;
     defer alloc.free(body_items);
-    if (observer == null and productHasMappedItems(file, inst) and try hasInvalidMappedTransform(file, alloc, inst, false)) return error.IncompleteGeometry;
+    if (observer == null and try item_precision.hasMappedItems(file, inst, false) and try hasInvalidMappedTransform(file, alloc, inst, false)) return error.IncompleteGeometry;
 
     var placement_issues: diagnostics.Issues = .{};
     const placement = mapping_mod.productPlacementCached(file, inst, &placement_issues, &context.linear_placement) orelse {
@@ -4502,7 +4297,7 @@ fn walkElementGroupedCore(
         // A map shares one source between occurrences. Check what its author
         // stated before choosing a reader, so no reader decides validity.
         if (!bake_product_placement and bi.via_map and bi.item.isType("IFCEXTRUDEDAREASOLID") and hasVoidedProfile(file, bi.item)) {
-            const precision = ordinaryProductPrecision(file, inst, bi.item, false) catch null;
+            const precision = ordinaryProductPrecision(alloc, file, inst, bi.item, false) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory else null;
             if (try mapping_mod.voidedExtrusionDefect(file, alloc, bi.item, precision, context.curve_quality)) |defect| {
                 const observed = observer orelse return error.IncompleteGeometry;
                 item_issues.addDetail(.invalid_geometry, defect.detail, defect.id);
@@ -4531,13 +4326,13 @@ fn walkElementGroupedCore(
             hasVoidedProfile(file, bi.item) and !placement_issues.incomplete() and
             !(subtract_voids and openings_index.contains(inst.id)))
         {
-            mapped_source = mappedVoidedSelection(file, inst, bi.item, analytical);
+            mapped_source = try mappedVoidedSelection(alloc, file, inst, bi.item, analytical);
             // This restricted source decoder is eligibility, not ordinary
             // placement validation. General valid frames keep their old route.
             if (mapped_source != null and @import("source_frame.zig").product(file, inst) == null) mapped_source = null;
         }
         const anchorable = ordinary_faceted and measurements != null and !bake_product_placement and !want_analytic and
-            if (ordinaryProductPrecision(file, inst, bi.item, analytical)) |_| true else |_| false;
+            if (ordinaryProductPrecision(alloc, file, inst, bi.item, analytical)) |_| true else |err| if (err == error.OutOfMemory) return error.OutOfMemory else false;
         const openings_host = if (subtract_voids) host else null;
         // No ordinary/cache mesh is built first, and no pending mesh is cached.
         // The witness covers a narrow set of sources. Failing to bind one says
@@ -4639,7 +4434,12 @@ fn walkElementGroupedCore(
         };
         if ((boolean or progress.faceted != null) and measured != null) ordinary_faceted = true;
         var ordinary_context_valid = true;
-        const ordinary_precision = if (ordinary_faceted) ordinaryProductPrecision(file, inst, bi.item, analytical) catch invalid: {
+        const ordinary_precision = if (ordinary_faceted) ordinaryProductPrecision(alloc, file, inst, bi.item, analytical) catch |err| invalid: {
+            if (err == error.OutOfMemory) {
+                if (mapped) |*mesh| mesh.deinit();
+                if (analytic_slot) |ae| mesh_alloc.free(ae.edges);
+                return error.OutOfMemory;
+            }
             ordinary_context_valid = false;
             break :invalid null;
         } else null;
@@ -4694,11 +4494,11 @@ fn walkElementGroupedCore(
                 var marker: preparation_context_mod.SourceMarker = undefined;
                 var selected_map: ?MappedSourceSelection = null;
                 if (bi.via_map) {
-                    selected_map = mappedVoidedSelection(file, inst, bi.item, analytical) orelse break :reference;
+                    selected_map = try mappedVoidedSelection(alloc, file, inst, bi.item, analytical) orelse break :reference;
                     if (!mappedSourceOrder(file, selected_map.?.path, body_items, body_ordinal)) break :reference;
                     marker = mappedSourceMarker(inst, bi.item, selected_map.?, analytical, groups.items.len);
                 } else {
-                    marker = directSourceMarker(file, inst, bi.item, analytical, groups.items.len) orelse break :reference;
+                    marker = try directSourceMarker(alloc, file, inst, bi.item, analytical, groups.items.len) orelse break :reference;
                 }
                 var candidate = (mappedVoidedReference(mesh_alloc, alloc, file, bi.item, context.curve_quality) catch |err| {
                     try errors.propagateResource(err);
@@ -4799,7 +4599,11 @@ fn walkElementGroupedCore(
                         break :valid false;
                     };
                     const bound = measured orelse break :valid false;
-                    const precision = productItemPrecision(file, inst, bi.item, analytical) orelse break :valid false;
+                    const precision = (productItemPrecision(alloc, file, inst, bi.item, analytical) catch |err| {
+                        mesh.deinit();
+                        if (analytic_slot) |ae| mesh_alloc.free(ae.edges);
+                        return err;
+                    }) orelse break :valid false;
                     break :valid absolute.within(bound, precision);
                 } else true;
                 // Without a measured consumer, no later proof can authorize collapsed local faces.
@@ -4845,7 +4649,11 @@ fn walkElementGroupedCore(
                 }
                 if (unrebased_unit_scale) |unit_scale| if (mapped_source != null or axis_voided_retry) {
                     const normals = opts.internal_render_include_normals orelse true;
-                    const marker = if (mapped_source) |selected| mappedSourceMarker(inst, bi.item, selected, analytical, groups.items.len) else directSourceMarker(file, inst, bi.item, analytical, groups.items.len) orelse {
+                    const marker = if (mapped_source) |selected| mappedSourceMarker(inst, bi.item, selected, analytical, groups.items.len) else (directSourceMarker(alloc, file, inst, bi.item, analytical, groups.items.len) catch |err| {
+                        mesh.deinit();
+                        if (analytic_slot) |ae| mesh_alloc.free(ae.edges);
+                        return err;
+                    }) orelse {
                         mesh.deinit();
                         return error.IncompleteGeometry;
                     };
@@ -4894,7 +4702,12 @@ fn walkElementGroupedCore(
                                 bi.item.isType("IFCEXTRUDEDAREASOLID") and subtract_voids and openings_index.contains(inst.id) and
                                 unit_scale == 1 and remaining.isIdentity() and placement.isRigid())
                             stage: {
-                                const declared = ordinaryProductPrecision(file, inst, bi.item, analytical) catch break :stage;
+                                const declared = ordinaryProductPrecision(alloc, file, inst, bi.item, analytical) catch |failure| {
+                                    if (failure != error.OutOfMemory) break :stage;
+                                    mesh.deinit();
+                                    if (analytic_slot) |ae| mesh_alloc.free(ae.edges);
+                                    return error.OutOfMemory;
+                                };
                                 const precision = declared orelse break :stage;
                                 if ((@import("../units.zig").resolveLengthStrict(file) orelse break :stage) != unit_scale) break :stage;
                                 var serialized: [16]f32 = undefined;
@@ -4930,7 +4743,11 @@ fn walkElementGroupedCore(
                                 !(subtract_voids and openings_index.contains(inst.id)) and
                                 @import("slab_source.zig").straightClosedProfile(file, bi.item))
                             source_retry: {
-                                const selected = mappedVoidedSelection(file, inst, bi.item, analytical) orelse break :source_retry;
+                                const selected = (mappedVoidedSelection(alloc, file, inst, bi.item, analytical) catch |failure| {
+                                    mesh.deinit();
+                                    if (analytic_slot) |ae| mesh_alloc.free(ae.edges);
+                                    return failure;
+                                }) orelse break :source_retry;
                                 if (!mappedSourceOrder(file, selected.path, body_items, body_ordinal)) break :source_retry;
                                 const marker = mappedSourceMarker(inst, bi.item, selected, analytical, groups.items.len);
                                 const proved = mappedSourcePreview(alloc, file, marker, mesh.*, world, unit_scale, opts.internal_render_include_normals orelse true, context.curve_quality, false) catch |resource| {
@@ -4945,9 +4762,10 @@ fn walkElementGroupedCore(
                             }
 
                             if (err == error.IncompleteGeometry and measurements != null and observer != null and observer.?.report.mode == .best_effort) {
-                                _ = ordinaryProductPrecision(file, inst, bi.item, analytical) catch {
+                                _ = ordinaryProductPrecision(alloc, file, inst, bi.item, analytical) catch |failure| {
                                     mesh.deinit();
                                     if (analytic_slot) |ae| mesh_alloc.free(ae.edges);
+                                    if (failure == error.OutOfMemory) return error.OutOfMemory;
                                     if (observer) |observed| observed.abort_detail = .missing_precision;
                                     return error.IncompleteGeometry;
                                 };
@@ -5014,7 +4832,7 @@ fn walkElementGroupedCore(
             };
             if (measurements) |out| try out.values.append(out.allocator, if (placement_owed) .placement else if (measured) |bound| .{ .source = bound } else .none);
             if (axis_voided_retry) {
-                try markers.?.append(directSourceMarker(file, inst, bi.item, analytical, groups.items.len - 1) orelse return error.IncompleteGeometry);
+                try markers.?.append(try directSourceMarker(alloc, file, inst, bi.item, analytical, groups.items.len - 1) orelse return error.IncompleteGeometry);
             } else if (mapped_source) |selected| {
                 try markers.?.append(mappedSourceMarker(inst, bi.item, selected, analytical, groups.items.len - 1));
             }
@@ -6834,10 +6652,10 @@ pub fn measuredExtrusionItem(file: *const IfcFile, item: EntityInstance) bool {
     return item.isType("IFCEXTRUDEDAREASOLID") or scope_mod.isSpace(file, item.type_name);
 }
 pub fn ordinaryExtrusionPrecision(alloc: std.mem.Allocator, file: *const IfcFile, product: EntityInstance, item: EntityInstance, analytical: bool) error{ OutOfMemory, GeometryTooLarge, InvalidContext, IncompleteGeometry }!?f64 {
-    if (item.isType("IFCEXTRUDEDAREASOLID") or mapping_mod.sameType(item.type_name, "IFCEXTRUDEDAREASOLIDTAPERED")) return ordinaryProductPrecision(file, product, item, analytical);
+    if (item.isType("IFCEXTRUDEDAREASOLID") or mapping_mod.sameType(item.type_name, "IFCEXTRUDEDAREASOLIDTAPERED")) return ordinaryProductPrecision(alloc, file, product, item, analytical);
     if (item.id != product.id or !scope_mod.isSpace(file, item.type_name)) return error.InvalidContext;
     const selected = (try selectedAnalyticalExtrude(file, alloc, product)) orelse return error.InvalidContext;
-    return ordinaryProductPrecision(file, product, selected.item, true);
+    return ordinaryProductPrecision(alloc, file, product, selected.item, true);
 }
 
 test "nested CSG and oblique bounded half-spaces" {

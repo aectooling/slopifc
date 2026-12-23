@@ -149,6 +149,22 @@ const Model = struct {
         try self.add("#34=IFCSHAPEREPRESENTATION(#4,'Body','{s}',(#33));#35=IFCPRODUCTDEFINITIONSHAPE($,$,(#34));#99=IFCSLAB('slab',$,$,$,$,$,#35,$,$);\n", .{if (s.shape == .brep) "Brep" else "SweptSolid"});
     }
 
+    /// One slab of `count` boxes, each an item of its own or a mapped item.
+    fn items(self: *Model, count: usize, mapped: bool) !void {
+        try self.add("#22=IFCREPRESENTATIONMAP(#2,#12);", .{});
+        for (0..count) |i| {
+            const n = 100 + 10 * i;
+            try self.add("#{d}=IFCCARTESIANPOINT(({d}.,{d}.,0.));", .{ n, i % 100 * 6, i / 100 });
+            if (mapped)
+                try self.add("#{d}=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#{d},$,$);#{d}=IFCMAPPEDITEM(#22,#{d});\n", .{ n + 1, n, n + 2, n + 1 })
+            else
+                try self.add("#{d}=IFCAXIS2PLACEMENT3D(#{d},$,$);#{d}=IFCEXTRUDEDAREASOLID(#10,#{d},#3,3.);\n", .{ n + 1, n, n + 2, n + 1 });
+        }
+        try self.add("#23=IFCSHAPEREPRESENTATION(#4,'Body','{s}',(", .{if (mapped) "MappedRepresentation" else "SweptSolid"});
+        for (0..count) |i| try self.add("{s}#{d}", .{ if (i == 0) "" else ",", 102 + 10 * i });
+        try self.add("));#24=IFCPRODUCTDEFINITIONSHAPE($,$,(#23));#25=IFCSLAB('slab',$,$,$,$,$,#24,$,$);\n", .{});
+    }
+
     fn load(self: *Model) !IfcFile {
         try self.out.writer.writeAll("ENDSEC;END-ISO-10303-21;");
         var file = IfcFile.init(gpa, "limits.ifc");
@@ -158,7 +174,7 @@ const Model = struct {
     }
 };
 
-const Outcome = struct { emitted: u64, left_out: u64, origin: [3]f64 };
+const Outcome = struct { emitted: u64, left_out: u64, instances: usize, origin: [3]f64 };
 
 /// One result for every thread count, with the reasons in `report`.
 fn prepare(file: *IfcFile, report: *diagnostics.Report) !Outcome {
@@ -171,7 +187,7 @@ fn prepareScopes(file: *IfcFile, report: *diagnostics.Report, scopes: u32) !Outc
         report.* = .{ .records = report.records };
         var result = try native.prepare(gpa, file, scopes, .{ .report = report, .execution = .{ .workers = workers } });
         defer result.render_storage.deinit(gpa);
-        const outcome: Outcome = .{ .emitted = result.products.emitted, .left_out = result.products.left_out, .origin = result.render_storage.model_origin[0..3].* };
+        const outcome: Outcome = .{ .emitted = result.products.emitted, .left_out = result.products.left_out, .instances = result.render_storage.instance_geometry_indices.len, .origin = result.render_storage.model_origin[0..3].* };
         if (first) |expected| try testing.expectEqual(expected, outcome) else first = outcome;
     }
     return first.?;
@@ -388,5 +404,19 @@ test "holes that overlap stay refused, however many" {
         _ = try prepare(&file, &report);
         try testing.expect(report.stored_count != 0);
         try testing.expect(records[0].reason != .resource_limit);
+    }
+}
+
+test "a product keeps its items when there are many" {
+    for ([_]bool{ false, true }) |mapped| {
+        var model = try Model.init();
+        defer model.deinit();
+        try model.items(20_000, mapped);
+        var file = try model.load();
+        defer file.deinit();
+        var report: diagnostics.Report = .{};
+        const outcome = try prepare(&file, &report);
+        try testing.expectEqual(1, outcome.emitted);
+        try testing.expectEqual(20_000, outcome.instances);
     }
 }
