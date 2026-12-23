@@ -486,11 +486,13 @@ pub fn addProducts(o: *edit.EditOverlay, base: edit.Base, input: Columns, ids: [
         const aggregates = input.kinds[i] == .space;
         const parent = c.lookup(o, base, container);
         const part = !aggregates and parent != null and parent.?.type_id != edit.unknown_type and base.schema.isA(parent.?.type_id, base.schema.entityIndex("IFCELEMENT").?);
+        const has_adheres = base.schema.entityIndex("IFCRELADHERESTOELEMENT") != null;
         if (voids and (!part or base.schema.isA(parent.?.type_id, subtraction))) return c.fail(o, error.InvalidContainer, .{ .row = index, .column = "containers", .entity = container });
+        if (layout.surface_feature and has_adheres and !part) return c.fail(o, error.InvalidContainer, .{ .row = index, .column = "containers", .entity = container });
         const relation: Relation = if (voids)
             .voids
         else if (layout.surface_feature and part)
-            if (base.schema.entityIndex("IFCRELADHERESTOELEMENT") != null) .adheres else .aggregates
+            if (has_adheres) .adheres else .aggregates
         else if (aggregates or part)
             .aggregates
         else

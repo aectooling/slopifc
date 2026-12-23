@@ -1516,7 +1516,9 @@ with `ignoreHosted: true` (bit `1`), `ignorePathConnected: true` (bit `2`),
 assembly), `ignoreConnected: false` (bit `8`) and `ignoreNonPhysical: true`
 (bit `16`) — equivalent to `exclusionFlags: 23`. Pass `ignoreSameAssembly: false`
 to check elements inside assemblies. `summary.excluded_pairs` reports how many
-broad-phase overlapping candidate pairs were skipped by those rules.
+broad-phase overlapping candidate pairs were skipped by relationship exclusions
+(`ignoreHosted`, `ignorePathConnected`, `ignoreSameAssembly`, `ignoreConnected`);
+non-physical products excluded by `ignoreNonPhysical` are filtered before broad-phase.
 
 `workBudget` defaults to `50_000_000`, `memoryLimitBytes` defaults to 128 MiB,
 and `maxFindings` defaults to `10_000`.

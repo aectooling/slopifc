@@ -97,7 +97,7 @@ export interface IfcClashReportSummaryAndRows {
     version: 1
     hard: number
     clearance: number
-    /** Broad-phase overlapping candidate pairs skipped by active exclusion rules (not confirmed clashes). */
+    /** Broad-phase overlapping candidate pairs skipped by relationship exclusion rules (`ignoreHosted`, `ignorePathConnected`, `ignoreSameAssembly`, `ignoreConnected`). Non-physical products dropped by `ignoreNonPhysical` are filtered before broad-phase and are not counted here. */
     excluded_pairs?: number
     partial: boolean
     ingest_ns?: number

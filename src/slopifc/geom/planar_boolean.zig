@@ -2665,7 +2665,7 @@ test "allocation failure and an exhausted budget are reported" {
             try testing.expectEqual(32, (try collapsed(a, &budget, rest)).tris.len);
         }
     };
-    try testing.checkAllAllocationFailures(testing.allocator, Check.run, .{});
+    try @import("../testing/allocation_failures.zig").checkAllAllocationFailures(testing.allocator, Check.run, .{});
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();

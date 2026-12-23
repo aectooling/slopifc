@@ -929,19 +929,21 @@ fn bsplinePoints2D(file: *const IfcFile, alloc: std.mem.Allocator, curve: Entity
     const turn: f64 = if (quality) |q| q.max_angle else 0.1;
     const sagitta: f64 = if (quality) |q| q.chord_error orelse default_sagitta else default_sagitta;
     var spans = spline.basis.spans();
-    var emitted: usize = 0;
+    var segments: usize = 0;
+    var first_span = true;
     while (spans.next()) |span| {
-        if (emitted >= cap) return error.GeometryTooLarge;
+        if (segments >= cap) return error.GeometryTooLarge;
         params.clearRetainingCapacity();
-        try spline.divide(scratch, &work, &params, span[0], span[1], .{ .turn = turn, .sagitta = sagitta, .count = cap - emitted });
+        try spline.divide(scratch, &work, &params, span[0], span[1], .{ .turn = turn, .sagitta = sagitta, .count = cap - segments - 1 });
         const index = spline.basis.find(span[0]);
-        const start_i: usize = if (emitted == 0) 0 else 1;
+        const start_i: usize = if (first_span) 0 else 1;
         for (start_i..params.items.len + 2) |i| {
             const u = if (i == 0) span[0] else if (i > params.items.len) span[1] else params.items[i - 1];
             const pt = spline.on(index, u).point;
             try out.append(alloc, .{ pt[0], pt[1] });
-            emitted += 1;
         }
+        segments += params.items.len + 1;
+        first_span = false;
     }
 }
 

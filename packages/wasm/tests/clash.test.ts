@@ -497,5 +497,62 @@ ENDSEC;END-ISO-10303-21;`
     } finally {
       cableSession.dispose()
     }
+
+    // Containment edge cases: sample vertex 1e-10 inside boundary + multi-component partial containment.
+    const boxFaces = [0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7, 0, 1, 5, 0, 5, 4, 1, 2, 6, 1, 6, 5, 2, 3, 7, 2, 7, 6, 3, 0, 4, 3, 4, 7]
+    const makeBox = (x0: number, x1: number, h: number, mid = false): [number[], number[]] => {
+      const v = [x0, -h, -h, x1, -h, -h, x1, h, -h, x0, h, -h, x0, -h, h, x1, -h, h, x1, h, h, x0, h, h]
+      const f = boxFaces.slice()
+      if (mid) {
+        v.push(x1, 0, 0)
+        f.splice(18, 6, 1, 2, 8, 2, 6, 8, 6, 5, 8, 5, 1, 8)
+      }
+      return [v, f]
+    }
+    const combine = ([v1, f1]: [number[], number[]], [v2, f2]: [number[], number[]]): [number[], number[]] => [
+      [...v1, ...v2],
+      [...f1, ...f2.map(i => i + v1.length / 3)],
+    ]
+    const makeModel = (boxes: [number[], number[]][]): IfcClashModel => {
+      const u = (fn: (b: [number[], number[]], i: number) => number) => Uint32Array.from(boxes, fn)
+      return {
+        modelId: 0,
+        renderData: {
+          vertexStride: 3,
+          vertexChunks: boxes.map(([v]) => Float32Array.from(v)),
+          indexChunks: boxes.map(([, f]) => Uint32Array.from(f)),
+          geometries: {
+            count: boxes.length,
+            vertexOffsets: u(() => 0),
+            vertexCounts: u(([v]) => v.length / 3),
+            indexOffsets: u(() => 0),
+            indexCounts: u(([, f]) => f.length),
+            vertexChunkIndices: u((_, i) => i),
+            indexChunkIndices: u((_, i) => i),
+          },
+          instances: {
+            count: boxes.length,
+            geometryIndices: u((_, i) => i),
+            entityIndices: u((_, i) => i),
+            matrices: Float32Array.from(boxes.flatMap(() => [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1])),
+            flags: new Uint8Array(boxes.length),
+          },
+          entities: { expressIDs: BigUint64Array.from(boxes, (_, i) => BigInt(i + 1)) },
+          modelOrigin: new Float64Array(3),
+        } as any,
+      }
+    }
+    const graze = await runtime.detectClashes([makeModel([makeBox(-3, 0, 3), makeBox(-1, -1e-10, 1, true)])])
+    expect(graze.rows).toHaveLength(1)
+    expect(graze.rows[0]!.containment).toBe(true)
+
+    const outer = combine(makeBox(-5, -3, 3), makeBox(3, 5, 3))
+    const inner = combine(makeBox(-4.1, -4, 0.05), makeBox(-1, 1, 1))
+    const partialTight = await runtime.detectClashes([makeModel([outer, inner])], { hardToleranceM: 0.001 })
+    expect(partialTight.rows).toHaveLength(1)
+    expect(partialTight.rows[0]!.containment).toBe(false)
+    expect(partialTight.rows[0]!.penetration_depth_m).toBeLessThan(0.2)
+    const partialLoose = await runtime.detectClashes([makeModel([outer, inner])], { hardToleranceM: 1.5 })
+    expect(partialLoose.rows).toHaveLength(0)
   })
 })

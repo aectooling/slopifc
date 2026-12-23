@@ -294,15 +294,53 @@ it('reports actionable transaction and bulk-builder error messages and accepts n
       const pfs = tx.createTyped('IfcPolygonalFaceSet', { Coordinates: pts, Faces: list(faces.map(f => ref(tx.createTyped('IfcIndexedPolygonalFace', { CoordIndex: list(f.map(int)) })))) })
       const at = tx.createTyped('IfcCartesianPoint', { Coordinates: list([0, 0, 0].map(real)) })
       const cone = tx.createTyped('IfcRightCircularCone', { Position: ref(tx.createTyped('IfcAxis2Placement3D', { Location: ref(at) })), Height: real(1), BottomRadius: real(1) })
-      tx.addProducts({
-        typeNames: ['IfcSlab', 'IfcSlab', 'IfcSurfaceFeature', 'IfcElementAssembly'],
-        placements: { positions: new Float64Array(12) },
-        containers: BigUint64Array.of(spatial!.storey, spatial!.storey, spatial!.storey, spatial!.storey),
+      const base = tx.addProducts({
+        typeNames: ['IfcSlab', 'IfcSlab', 'IfcElementAssembly'],
+        placements: { positions: new Float64Array(9) },
+        containers: BigUint64Array.of(spatial!.storey, spatial!.storey, spatial!.storey),
         bodyContext,
-        items: BigUint64Array.of(pfs, cone, pfs),
-        itemOffsets: BigUint64Array.of(0n, 1n, 2n, 3n, 3n),
+        items: BigUint64Array.of(pfs, cone),
+        itemOffsets: BigUint64Array.of(0n, 1n, 2n, 2n),
+      })
+      // Empty assembly also works with omitted or 0n bodyContext.
+      const emptyAsm = tx.addProducts({
+        typeNames: ['IfcElementAssembly'],
+        placements: { positions: new Float64Array(3) },
+        containers: BigUint64Array.of(spatial!.storey),
+        bodyContext: 0n,
+        items: new BigUint64Array(0),
+        itemOffsets: BigUint64Array.of(0n, 0n),
+      })
+      // Mixed IFC4X3 batch on one element host: IfcPlate (IfcRelAggregates) + IfcSurfaceFeature (IfcRelAdheresToElement),
+      // both with auto-generated entropy and explicit 64-byte randomBytes.
+      tx.addProducts({
+        typeNames: ['IfcPlate', 'IfcSurfaceFeature'],
+        placements: { positions: new Float64Array(6) },
+        containers: BigUint64Array.of(base.productIDs[2]!, base.productIDs[2]!),
+        bodyContext,
+        items: BigUint64Array.of(pfs, pfs),
+        itemOffsets: BigUint64Array.of(0n, 1n, 2n),
+      })
+      tx.addProducts({
+        typeNames: ['IfcPlate', 'IfcSurfaceFeature'],
+        placements: { positions: new Float64Array(6) },
+        containers: BigUint64Array.of(emptyAsm.productIDs[0]!, emptyAsm.productIDs[0]!),
+        bodyContext,
+        items: BigUint64Array.of(pfs, pfs),
+        itemOffsets: BigUint64Array.of(0n, 1n, 2n),
+        randomBytes: Uint8Array.from({ length: 64 }, (_, i) => i + 1),
       })
     })
+    const savedText = new TextDecoder().decode(m43.edit.save())
+    expect(savedText).toContain('IFCRELADHERESTOELEMENT(')
+    // IFC4X3 forbids spatial containment of IfcSurfaceFeature (IfcFeatureElement.NotContained / AdheresToElement).
+    expect(() => m43.edit.transaction(tx => tx.addProducts({
+      typeNames: ['IfcSurfaceFeature'],
+      placements: { positions: new Float64Array(3) },
+      containers: BigUint64Array.of(spatial!.storey),
+      items: new BigUint64Array(0),
+      itemOffsets: BigUint64Array.of(0n, 0n),
+    }))).toThrow(/container/i)
   } finally {
     m43.close()
   }

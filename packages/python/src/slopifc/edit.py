@@ -1686,7 +1686,12 @@ class _Builders:
         _require("products")
         keep = _Keep(self._builder_model)
         c = abi.init(abi.ProductColumns())
-        c.body_context = keep.id(_field(columns, "body_context", "bodyContext"))
+        c.items = _id_span(keep, columns["items"], "items")
+        body_context = _field(columns, "body_context", "bodyContext")
+        if c.items.count == 0 and body_context in (None, 0):
+            c.body_context = 0
+        else:
+            c.body_context = keep.id(body_context)
         owner = _field(columns, "owner_history", "ownerHistory")
         if owner is not None:
             c.owner_history = keep.id(owner)
@@ -1701,7 +1706,6 @@ class _Builders:
         c.kinds = _span(keep, kinds, "u1", 1, "kinds")
         c.placements = _frames(keep, columns["placements"], "placements")
         c.containers = _id_span(keep, columns["containers"], "containers")
-        c.items = _id_span(keep, columns["items"], "items")
         c.item_offsets = _span(keep, _field(columns, "item_offsets", "itemOffsets"), "u8", 1, "itemOffsets")
         names = columns.get("names")
         if names is not None:
@@ -1895,11 +1899,14 @@ class Transaction(_Builders):
                 slot.id = keep.id(express_id)
             else:
                 type_name, attributes = row
-            cached = type_cache.get(type_name)
-            if cached is None:
-                cached = keep.bytes(type_name)
-                if isinstance(type_name, (str, bytes)):
+            type_cls = type(type_name)
+            if type_cls is str or type_cls is bytes:
+                cached = type_cache.get(type_name)
+                if cached is None:
+                    cached = keep.bytes(type_name)
                     type_cache[type_name] = cached
+            else:
+                cached = keep.bytes(type_name)
             slot.type_name = cached
             slot.value_wire_version = wire_version
             encoded = encode_attributes(attributes, model)
@@ -2113,20 +2120,21 @@ def _column(keep: _Keep, data, dtype: str, width: int, name: str, *, required=Tr
             raise _invalid(f"{name} is required")
         return None, 0
     codes = {"i4": ctypes.c_int32, "f8": ctypes.c_double, "f4": ctypes.c_float, "u4": ctypes.c_uint32, "u8": ctypes.c_uint64, "u1": ctypes.c_uint8}
-    if dtype == "u1" and isinstance(data, (bytes, bytearray)):
+    data_type = type(data)
+    if dtype == "u1" and (data_type is bytes or data_type is bytearray):
         n = len(data)
         if n % width:
             raise _invalid(f"{name} must hold a multiple of {width} values")
         if not n:
             return None, 0
-        if isinstance(data, bytes):
+        if data_type is bytes:
             ptr = ctypes.c_char_p(data)
             keep.keep((data, ptr))
             return ctypes.cast(ptr, ctypes.c_void_p), n // width
         buf = (ctypes.c_uint8 * n).from_buffer(data)
         keep.keep((data, buf))
         return ctypes.cast(buf, ctypes.c_void_p), n // width
-    if dtype == "u1" and isinstance(data, memoryview) and data.format == "B" and data.c_contiguous:
+    if dtype == "u1" and data_type is memoryview and data.format == "B" and data.c_contiguous:
         if width > 1 and (data.ndim != 2 or data.shape[1] != width) and not (data.ndim == 1 and data.nbytes % width == 0):
             raise _invalid(f"{name} must have shape (n, {width})")
         n = data.nbytes

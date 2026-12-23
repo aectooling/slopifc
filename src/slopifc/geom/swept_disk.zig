@@ -27,6 +27,9 @@ const Segment = struct {
     b: V,
     // Circle: centre, initial radius vector, oriented unit normal and span.
     arc: ?struct { center: V, x: V, normal: V, span: f64 } = null,
+    // Analytic end tangents for subdivided smooth curves (e.g. composite B-splines).
+    t0: ?V = null,
+    t1: ?V = null,
     domain: f64 = 1,
 
     fn point(s: Segment, t: f64) V {
@@ -41,12 +44,22 @@ const Segment = struct {
             const angle = c.span * t;
             return unit(vec.add(vec.scale(c.x, -@sin(angle)), vec.scale(vec.cross(c.normal, c.x), @cos(angle)))).?;
         }
+        if (s.t0) |ta| if (s.t1) |tb| {
+            if (t <= 0) return ta;
+            if (t >= 1) return tb;
+            return unit(vec.add(vec.scale(ta, 1 - t), vec.scale(tb, t))) orelse unit(vec.sub(s.b, s.a)).?;
+        };
         return unit(vec.sub(s.b, s.a)).?;
     }
     fn reverse(s: *Segment) void {
         if (s.arc) |*c| {
             c.x = vec.sub(s.b, c.center);
             c.normal = vec.scale(c.normal, -1);
+        }
+        if (s.t0 != null or s.t1 != null) {
+            const old0 = s.t0;
+            s.t0 = if (s.t1) |v| vec.scale(v, -1) else null;
+            s.t1 = if (old0) |v| vec.scale(v, -1) else null;
         }
         std.mem.swap(V, &s.a, &s.b);
     }
@@ -56,6 +69,8 @@ const Reader = struct {
     file: *const File,
     alloc: std.mem.Allocator,
     issues: ?*diag.Issues,
+    radius: f64 = 0,
+    quality: ?quality_mod.Resolved = null,
     join_tolerance: f64 = undefined, // Set from the section radius before decoding the rail.
     segments: std.ArrayListUnmanaged(Segment) = .empty,
     ancestors: [16]u64 = undefined,
@@ -297,26 +312,35 @@ const Reader = struct {
             for (e.listAt(1).?) |cp| _ = try r.point(cp.value);
             var work: @import("work.zig").Work = .{};
             var params: std.ArrayListUnmanaged(f64) = .empty;
-            const length_scale = @import("../units.zig").resolveLength(r.file).scale_to_metres;
-            const sagitta = if (std.math.isFinite(length_scale) and length_scale > 0) 0.0005 / length_scale else 0.0005;
+            const cap = if (r.quality) |q| @min(q.max_segments, 4096) else 4096;
+            const turn = if (r.quality) |q| q.max_angle else std.math.pi / 32.0;
+            const sagitta = if (r.quality) |q| q.chord_error orelse r.radius / 100 else r.radius / 100;
             var spans = spline.basis.spans();
+            var spline_segments: usize = 0;
             while (spans.next()) |span| {
-                const used = r.segments.items.len;
-                if (used >= 4096) return error.GeometryTooLarge;
+                if (spline_segments >= cap or r.segments.items.len >= 4096) return error.GeometryTooLarge;
+                const remaining = @min(cap - spline_segments, 4096 - r.segments.items.len);
                 params.clearRetainingCapacity();
-                try spline.divide(a, &work, &params, span[0], span[1], .{ .turn = std.math.pi / 32.0, .sagitta = sagitta, .count = 4096 - used });
+                try spline.divide(a, &work, &params, span[0], span[1], .{ .turn = turn, .sagitta = sagitta, .offset = r.radius, .count = remaining - 1 });
                 const span_idx = spline.basis.find(span[0]);
-                var prev = spline.on(span_idx, span[0]).point;
+                var prev_u = span[0];
+                var prev_s = spline.on(span_idx, prev_u);
+                var prev_t = unit(prev_s.tangent) orelse return r.bad(e.id, .invalid_direction);
                 for (0..params.items.len + 1) |i| {
                     const u = if (i < params.items.len) params.items[i] else span[1];
-                    const next = spline.on(span_idx, u).point;
-                    const d = vec.distance(prev, next);
-                    if (d > 0) {
-                        try r.append(.{ .a = prev, .b = next, .domain = d });
-                        prev = next;
+                    const next_s = spline.on(span_idx, u);
+                    const next_t = unit(next_s.tangent) orelse return r.bad(e.id, .invalid_direction);
+                    const du = u - prev_u;
+                    if (du > 0 and vec.distance(prev_s.point, next_s.point) > 0) {
+                        try r.append(.{ .a = prev_s.point, .b = next_s.point, .t0 = prev_t, .t1 = next_t, .domain = du });
+                        spline_segments += 1;
+                        prev_u = u;
+                        prev_s = next_s;
+                        prev_t = next_t;
                     }
                 }
             }
+            if (spline_segments == 0) return r.bad(e.id, .invalid_dimension);
         } else {
             const Schema = @import("../schema/metadata.zig").Schema;
             if (Schema.forName(r.file.header.schemaName() orelse "")) |schema| {
@@ -373,6 +397,8 @@ fn buildImpl(r: *Reader, alloc: std.mem.Allocator, solid: Entity, transform: map
     if (!std.math.isFinite(radius) or radius <= 0) return r.bad(solid.id, .invalid_dimension);
     if (inner) |v| if (!std.math.isFinite(v) or v <= 0 or v >= radius) return r.bad(solid.id, .invalid_dimension);
     // Apply the same tolerance to internal joins and end-to-start closure.
+    r.radius = radius;
+    r.quality = quality;
     r.join_tolerance = mapping.sourceTolerance(r.file, &.{}, radius);
     const rail = try r.ref(solid, 0);
     var stations: std.ArrayListUnmanaged(Station) = .empty;
@@ -760,5 +786,63 @@ test "a composite disk rail accepts only gaps within source precision" {
         const result = try build(&file, arena.allocator(), arena.allocator(), file.byId(17).?, .identity(), null, false, &issues);
         try std.testing.expectEqual(i == 0, result != null);
         if (i != 0) try std.testing.expectEqual(.disconnected_directrix, issues.cause_details[0]);
+    }
+}
+
+test "composite B-spline rail uses knot domain, exact join tangents and quality cap" {
+    const a = std.testing.allocator;
+    // 1) 10 m B-spline with knot domain [0, 1] inside a composite curve trimmed [0, 1] covers the full 10 m.
+    {
+        const src = @import("../testing/step_fixture.zig").document("IFC4", &.{
+            "#1=IFCCARTESIANPOINT((0.,0.,0.));#2=IFCCARTESIANPOINT((5.,0.,0.));#3=IFCCARTESIANPOINT((10.,0.,0.));",
+            "#4=IFCBSPLINECURVEWITHKNOTS(2,(#1,#2,#3),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),.UNSPECIFIED.);",
+            "#5=IFCCOMPOSITECURVESEGMENT(.DISCONTINUOUS.,.T.,#4);#6=IFCCOMPOSITECURVE((#5),.F.);",
+            "#7=IFCSWEPTDISKSOLID(#6,0.02,$,0.,1.);",
+        });
+        var file = try parser.parseBytes(a, src, "composite-spline-trim.ifc");
+        defer file.deinit();
+        var issues: diag.Issues = .{};
+        var result = (try build(&file, a, a, file.byId(7).?, .identity(), null, false, &issues)).?;
+        defer result.mesh.deinit();
+        try std.testing.expect(!issues.incomplete());
+        var max_x: f32 = -std.math.inf(f32);
+        for (0..result.mesh.nv) |i| max_x = @max(max_x, result.mesh.verts[i * 3]);
+        try std.testing.expectApproxEqAbs(@as(f32, 10.0), max_x, 0.05);
+    }
+    // 2) Tangent-continuous CONTSAMEGRADIENT line -> quadratic B-spline succeeds, and respects CurveQuality.max_segments.
+    {
+        const src = @import("../testing/step_fixture.zig").document("IFC4", &.{
+            "#1=IFCCARTESIANPOINT((-2.,0.,0.));#2=IFCCARTESIANPOINT((0.,0.,0.));",
+            "#3=IFCCARTESIANPOINT((1.,0.,0.));#4=IFCCARTESIANPOINT((1.,1.,0.));",
+            "#5=IFCPOLYLINE((#1,#2));#6=IFCCOMPOSITECURVESEGMENT(.CONTSAMEGRADIENT.,.T.,#5);",
+            "#7=IFCBSPLINECURVEWITHKNOTS(2,(#2,#3,#4),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),.UNSPECIFIED.);",
+            "#8=IFCCOMPOSITECURVESEGMENT(.DISCONTINUOUS.,.T.,#7);#9=IFCCOMPOSITECURVE((#6,#8),.F.);",
+            "#10=IFCSWEPTDISKSOLID(#9,0.02,$,$,$);",
+        });
+        var file = try parser.parseBytes(a, src, "composite-spline-tangent.ifc");
+        defer file.deinit();
+        var issues: diag.Issues = .{};
+        var result = (try build(&file, a, a, file.byId(10).?, .identity(), null, false, &issues)).?;
+        defer result.mesh.deinit();
+        try std.testing.expect(!issues.incomplete());
+        const tight = quality_mod.Resolved{ .chord_error = 0.0001, .max_angle = 0.05, .max_segments = 4 };
+        try std.testing.expectError(error.GeometryTooLarge, build(&file, a, a, file.byId(10).?, .identity(), tight, false, &issues));
+    }
+    // 3) Reversed B-spline segment (SameSense = .F.) preserves CONTSAMEGRADIENT join tangent.
+    {
+        const src = @import("../testing/step_fixture.zig").document("IFC4", &.{
+            "#1=IFCCARTESIANPOINT((1.,1.,0.));#2=IFCCARTESIANPOINT((1.,0.,0.));#3=IFCCARTESIANPOINT((0.,0.,0.));",
+            "#4=IFCCARTESIANPOINT((-2.,0.,0.));#5=IFCPOLYLINE((#4,#3));",
+            "#6=IFCCOMPOSITECURVESEGMENT(.CONTSAMEGRADIENT.,.T.,#5);",
+            "#7=IFCBSPLINECURVEWITHKNOTS(2,(#1,#2,#3),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),.UNSPECIFIED.);",
+            "#8=IFCCOMPOSITECURVESEGMENT(.DISCONTINUOUS.,.F.,#7);#9=IFCCOMPOSITECURVE((#6,#8),.F.);",
+            "#10=IFCSWEPTDISKSOLID(#9,0.02,$,$,$);",
+        });
+        var file = try parser.parseBytes(a, src, "composite-spline-reversed.ifc");
+        defer file.deinit();
+        var issues: diag.Issues = .{};
+        var result = (try build(&file, a, a, file.byId(10).?, .identity(), null, false, &issues)).?;
+        defer result.mesh.deinit();
+        try std.testing.expect(!issues.incomplete());
     }
 }

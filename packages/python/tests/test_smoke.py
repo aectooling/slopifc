@@ -1083,16 +1083,16 @@ def test_bulk_builder_gaps_bspline_profile_and_strict_limit_detail(tmp_path):
             "directions": [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
             "depths_or_angles": [2.0, 2.0],
         }).row_ids
-        tx.add_products({"type_names": ["IfcElementAssembly"], "names": ["Asm"], "placements": [[0.0, 0.0, 0.0]],
-                         "containers": [ids.storey], "body_context": ids.body_context, "items": [], "item_offsets": [0, 0],
-                         "random_bytes": bytes(range(32))})
+        asm = tx.add_products({"type_names": ["IfcElementAssembly"], "names": ["Asm"], "placements": [[0.0, 0.0, 0.0]],
+                               "containers": [ids.storey], "body_context": 0, "items": [], "item_offsets": [0, 0],
+                               "random_bytes": bytes(range(32))}).row_ids[0]
         s1 = tx.add_products({"kinds": bytearray([8]), "placements": [[0.0, 0.0, 0.0]], "containers": [ids.storey],
                               "body_context": ids.body_context, "items": [solids[0]], "item_offsets": [0, 1]}).row_ids[0]
         tx.add_products({"kinds": bytes([8]), "placements": [[0.0, 0.0, 0.0]], "containers": [s1],
                          "body_context": ids.body_context, "items": [solids[1]], "item_offsets": [0, 1]})
-        tx.add_products({"type_names": ["IfcSurfaceFeature"], "placements": [[0.0, 0.0, 0.0]], "containers": [ids.storey],
+        tx.add_products({"type_names": ["IfcSurfaceFeature"], "placements": [[0.0, 0.0, 0.0]], "containers": [asm],
                          "body_context": ids.body_context, "items": [solids[0]], "item_offsets": [0, 1]})
-        # #73: B-spline profile outline
+        # #73: B-spline profile outline + bytearray type_name in create_typed_many
         new = lambda kind, *a: Ref(tx.create_typed(kind, a))
         pt = lambda x, y: new("IfcCartesianPoint", [float(x), float(y)])
         bs = new("IfcBSplineCurveWithKnots", 2, [pt(0, 0), pt(1, 0), pt(1, 1), pt(0, 1), pt(0, 0)],
@@ -1101,13 +1101,49 @@ def test_bulk_builder_gaps_bspline_profile_and_strict_limit_detail(tmp_path):
         bs_solid = new("IfcExtrudedAreaSolid", prof, None, new("IfcDirection", [0.0, 0.0, 1.0]), 1.0)
         tx.add_products({"type_names": ["IfcPlate"], "placements": [[2.0, 0.0, 0.0]], "containers": [ids.storey],
                          "body_context": ids.body_context, "items": [bs_solid.express_id], "item_offsets": [0, 1]})
+        # Bytearray and writable memoryview type names remain accepted by create_typed_many.
+        assert len(tx.create_typed_many([(bytearray(b"IfcCartesianPoint"), ([1.0, 2.0, 3.0],)),
+                                         (memoryview(bytearray(b"IfcCartesianPoint")), ([4.0, 5.0, 6.0],))])) == 2
+    # IFC4X3 rejects IfcSurfaceFeature placed directly in a storey (requires an IfcElement host).
+    with pytest.raises(slopifc.IfcEditError):
+        with model.transaction() as tx:
+            tx.add_products({"type_names": ["IfcSurfaceFeature"], "placements": [[0.0, 0.0, 0.0]],
+                             "containers": [ids.storey], "items": [], "item_offsets": [0, 0]})
+    # _column must not trust a bytes subclass that overrides __len__.
+    from slopifc.edit import _Keep, _column
+    class _LyingBytes(bytes):
+        def __len__(self):
+            return 64
+    _, count = _column(_Keep(), _LyingBytes(b"q"), "u1", 1, "kinds")
+    assert count == 1
     bulk_path = tmp_path / "bulk.ifc"
     model.save(bulk_path)
     model.close()
+    assert "IFCRELADHERESTOELEMENT(" in bulk_path.read_text()
     with slopifc.open(bulk_path) as f:
         g = f.prepare_geometry(slopifc.GeometryOptions(diagnostics="best_effort", diagnostic_capacity=9))
         assert g.products.left_out == 0
         assert g.products.emitted == 2  # IfcSurfaceFeature + B-spline IfcPlate (spaces are non-building scope)
+
+    # 4-segment closed degree-1 B-spline profile honors exact max_segments cap (4 passes, 3 fails).
+    m4 = slopifc.create("IFC4")
+    b4 = m4.bootstrap("Cap", spatial={"site": "S", "building": "B", "storey": "G"}).created_ids.bootstrap
+    with m4.transaction() as tx:
+        new = lambda kind, *a: Ref(tx.create_typed(kind, a))
+        pts = [new("IfcCartesianPoint", [float(x), float(y)]) for x, y in ((0, 0), (2, 0), (2, 1), (0, 1))]
+        bs = new("IfcBSplineCurveWithKnots", 1, [*pts, pts[0]], Enumeration("UNSPECIFIED"), True, False,
+                 [2, 1, 1, 1, 2], [0.0, 1.0, 2.0, 3.0, 4.0], Enumeration("UNSPECIFIED"))
+        solid = new("IfcExtrudedAreaSolid", new("IfcArbitraryClosedProfileDef", Enumeration("AREA"), None, bs),
+                    None, new("IfcDirection", [0.0, 0.0, 1.0]), 1.0)
+        tx.add_products({"type_names": ["IfcPlate"], "placements": [[0.0, 0.0, 0.0]], "containers": [b4.storey],
+                         "body_context": b4.body_context, "items": [solid.express_id], "item_offsets": [0, 1]})
+    cap_path = tmp_path / "cap.ifc"
+    m4.save(cap_path)
+    m4.close()
+    with slopifc.open(cap_path) as f:
+        assert f.prepare_geometry(slopifc.GeometryOptions(diagnostics="strict", curve_quality=slopifc.CurveQuality(0.01, 0.3, 4))).products.emitted == 1
+        with pytest.raises(slopifc.GeometryError):
+            f.prepare_geometry(slopifc.GeometryOptions(diagnostics="strict", curve_quality=slopifc.CurveQuality(0.01, 0.3, 3)))
 
     # #56: strict mode names the swept-disk intersection-pair limit.
     model = slopifc.create("IFC4")
