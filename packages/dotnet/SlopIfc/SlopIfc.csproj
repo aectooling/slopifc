@@ -5,7 +5,7 @@
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <IsAotCompatible>true</IsAotCompatible>
-    <Version>0.2.3</Version>
+    <Version>0.3.0</Version>
     <PackageId>SlopIfc</PackageId>
     <Description>Native IFC parsing and prepared geometry for .NET.</Description>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>

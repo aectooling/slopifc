@@ -95,7 +95,7 @@ the registry's website.
    Alternatively, sign in and [upload the verified .nupkg](https://www.nuget.org/packages/manage/upload)
    through the web form. Use one upload method per version.
 5. To test the published package in a .NET 8 project, run
-   `dotnet add package SlopIfc --version 0.2.3` with the published version.
+   `dotnet add package SlopIfc --version 0.3.0` with the published version.
    [Validation and indexing](https://learn.microsoft.com/en-us/nuget/nuget-org/publish-a-package#package-validation-and-indexing)
    usually finish within 15 minutes. Check the publisher account for a
    validation error before retrying a delayed upload.

@@ -30,6 +30,6 @@ pub const validator = @import("validator.zig");
 pub const georeferencing = @import("georeferencing.zig");
 pub const analytic = @import("analytic/queries.zig");
 
-pub const version = "0.2.3";
+pub const version = "0.3.0";
 pub const geometry_report = @import("geometry_report.zig");
 pub const clash = @import("clash/clash.zig");

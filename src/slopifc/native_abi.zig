@@ -42,7 +42,7 @@ pub export fn slopifc_native_abi_version() u32 {
     return 2;
 }
 pub export fn slopifc_native_version() [*:0]const u8 {
-    return "0.2.3";
+    return "0.3.0";
 }
 pub export fn slopifc_native_last_error() [*:0]const u8 {
     return c.slopifc_last_error();

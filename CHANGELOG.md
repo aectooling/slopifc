@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
 
 - Grasshopper: property, quantity and material keys are read from one table per model. On a model of 34,000 products the first key takes 0.8 s instead of 4.6 s and every later one 0.05 s instead of 2 to 3 s, and reading all of them needs less memory. A first request for up to 1,000 elements reads only theirs: on that model 0.2 s instead of 0.5 s, and 0.3 s instead of 0.7 s after each edit. Apply Edits then reads the elements it edits itself, 0.3 s on that model, when it has to find out the type of a value. In a valid file values, units, sources and order are unchanged. In a damaged one a record that cannot be read no longer fails the keys of every element. Some statuses differ there: a property set that cannot be read is left out instead of listed as `malformed`, missing properties come after the others of their set, and a property whose own unit is missing from the file gets the project's unit.
 - Grasshopper: Open IFC no longer has a **Data only** mode, and IFC Diff no longer suggests it for large files. Opening a file fully is now faster and smaller than Data only was (0.4 s and 246 MB instead of 1.4 s and 291 MB on a model of 34,000 products). Definitions saved with it open as usual, and their geometry works.

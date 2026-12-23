@@ -152,7 +152,7 @@ comptime {
 }
 
 pub export fn slopifc_version() [*:0]const u8 {
-    return "slopifc 0.2.3";
+    return "slopifc 0.3.0";
 }
 
 pub export fn slopifc_c_abi_version() u32 {
