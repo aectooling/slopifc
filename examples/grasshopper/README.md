@@ -1,6 +1,6 @@
 # Grasshopper persona workflows
 
-For SlopIfc **0.1.0-beta.3**, Rhino **8.21+ / .NET 8**. Install the prerelease
+For SlopIfc **0.1.0-beta.4**, Rhino **8.21+ / .NET 8**. Install the prerelease
 `slopifc` package with Rhino's PackageManager, then open one definition:
 
 | Definition | Task | Bundled sample result |
