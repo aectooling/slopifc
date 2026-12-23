@@ -173,6 +173,20 @@ internal struct EditHeaderStamp
 }
 
 [StructLayout(LayoutKind.Sequential)]
+internal struct EditHeaderFields
+{
+    public ulong Flags;
+    public NativeSpan Description, Organizations, PreprocessorVersion;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct ExtendedHeaderStamp
+{
+    public EditHeaderStamp Prefix;
+    public EditHeaderFields Fields;
+}
+
+[StructLayout(LayoutKind.Sequential)]
 internal struct EditBootstrap
 {
     public EditHeader Header;
@@ -181,6 +195,7 @@ internal struct EditBootstrap
     public long OwnerTimestamp;
     public EditHeaderStamp HeaderStamp;
     public NativeSpan Random;
+    public EditHeaderFields Fields;
 }
 
 [StructLayout(LayoutKind.Sequential)]

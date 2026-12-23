@@ -119,7 +119,10 @@ it('shares staged geometry between bulk builders and typed writes with atomic ro
   const runtime = await createSlopIfc({ wasmBinary: readFileSync(new URL('../dist/slopifc.wasm', import.meta.url)) })
   const model = await runtime.createModel()
   try {
-    const { bodyContext, spatial } = model.edit.bootstrap({ projectName: 'P', spatial: { site: 'S', building: 'B', storey: 'G' } })
+    const globalIds = ['1', '2', '3', '4'].map(digit => digit.padStart(22, '0'))
+    expect(() => model.edit.bootstrap({ projectName: 'P', globalIds })).toThrow(/GlobalId/)
+    const { project, bodyContext, spatial } = model.edit.bootstrap({ projectName: 'P', spatial: { site: 'S', building: 'B', storey: 'G' }, globalIds })
+    expect([project, spatial!.site, spatial!.building, spatial!.storey].map(id => model.getEntities().get(id)!.getString('GlobalId'))).toEqual(globalIds)
     const storeyGuid = '0123456789ABCDEFGHIJKL'
     const wallGuid = '3ZP0icylv9m7gHuBcnOLpr'
     const storeys = [{ name: 'Second', elevation: 3000 }]
@@ -130,7 +133,14 @@ it('shares staged geometry between bulk builders and typed writes with atomic ro
     const base = model.edit.getRevision()
     expect(() => model.edit.addStoreys(spatial!.building, storeys, { globalIds: ['bad'] })).toThrow(/GlobalId/)
     const placements = { positions: Float64Array.of(0, 0, 0) }
+    expect(() => model.edit.transaction(tx => {
+      tx.addStoreys(spatial!.building, [{ name: 'Third', elevation: 6000 }])
+      try { tx.addStoreys(spatial!.building, storeys, { globalIds: [storeyGuid] }) } catch { /* staging still fails */ }
+    })).toThrow(/staging failed/)
+    expect(model.edit.getRevision()).toBe(base)
+    expect(model.getEntities().byType('IfcBuildingStorey').getCount()).toBe(2)
     const build = (tx: IfcEditTransaction) => {
+      const floor = tx.addStoreysWithPlacements(spatial!.building, [{ name: 'Third', elevation: 6000 }])
       const { solidIDs } = tx.addSweptSolids({
         profileKinds: Uint8Array.of(IfcProfileKind.rectangle),
         profileParameters: Float64Array.of(4, 0.2, 0, 0), placements,
@@ -139,15 +149,16 @@ it('shares staged geometry between bulk builders and typed writes with atomic ro
       })
       const { productIDs, placementIDs } = tx.addProducts({
         kinds: Uint8Array.of(IfcProductKind.wall), placements, bodyContext,
-        containers: BigUint64Array.of(storeyIDs[0]!), items: solidIDs, globalIds: [wallGuid],
+        containers: floor.storeyIDs, items: solidIDs, globalIds: [wallGuid],
         itemOffsets: BigUint64Array.of(0n, 1n),
       })
       tx.stageAttributes([{ expressID: productIDs[0]!, attribute: 2, value: { kind: 'string', value: 'North' } }])
-      return { id: productIDs[0]!, placement: placementIDs[0]! }
+      return { id: productIDs[0]!, placement: placementIDs[0]!, floor }
     }
     expect(() => model.edit.transaction(tx => { build(tx); throw new Error('cancel') })).toThrow('cancel')
     expect(model.edit.getRevision()).toBe(base)
-    const { id, placement } = model.edit.transaction(build)
+    const { id, placement, floor } = model.edit.transaction(build)
+    expect(model.getEntities().get(floor.storeyIDs[0]!)!.getRef('ObjectPlacement')?.getExpressID()).toBe(floor.placementIDs[0])
     expect(model.edit.getRevision()).toBe(base + 1n)
     const wall = model.getEntities().get(id)!
     expect(wall.getString('Name')).toBe('North')
@@ -155,6 +166,7 @@ it('shares staged geometry between bulk builders and typed writes with atomic ro
     expect(wall.getRef('ObjectPlacement')?.getExpressID()).toBe(placement)
     model.edit.undo()
     expect(model.getEntities().get(id)).toBeFalsy()
+    expect(model.getEntities().get(floor.storeyIDs[0]!)).toBeFalsy()
   } finally {
     model.close()
   }
@@ -202,6 +214,27 @@ it('authors named product classes and row attributes while reusing an existing r
     expect(() => model.edit.addProducts({ ...columns, typeNames: ['IfcMaterial'] })).toThrow()
     expect(() => model.edit.addProducts({ ...columns, extraRepresentations: [[first.representationMap]] })).toThrow()
     expect(model.edit.getRevision()).toBe(revision)
+  } finally {
+    model.close()
+  }
+})
+
+it('stamps description and organization in one undoable header update', async () => {
+  const wasmBinary = readFileSync(new URL('../dist/slopifc.wasm', import.meta.url))
+  const runtime = await createSlopIfc({ wasmBinary })
+  const model = await runtime.createModel()
+  try {
+    const original = model.edit.save()
+    const stamp = { timestamp: '2008-04-10T14:00:00', authors: ['Anne'], originatingSystem: 'CAD' }
+    model.edit.stampHeader({ ...stamp, description: ['ViewDefinition [ReferenceView_V1.2]'],
+      organizations: ['Partners'], preprocessorVersion: '1.2' })
+    const result = new TextDecoder().decode(model.edit.save())
+    expect(result).toContain("FILE_DESCRIPTION(('ViewDefinition [ReferenceView_V1.2]'),'2;1');")
+    expect(result).toContain("('Anne'),('Partners'),'1.2','CAD'")
+    const typo = { ...stamp, descripton: ['bad'] }
+    expect(() => model.edit.stampHeader(typo)).toThrow(/descripton/)
+    model.edit.undo()
+    expect(model.edit.save()).toEqual(original)
   } finally {
     model.close()
   }

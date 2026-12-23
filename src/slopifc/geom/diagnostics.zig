@@ -92,6 +92,9 @@ pub const Detail = enum {
     render_precision,
     render_sliver,
     render_damage,
+    product_scratch_limit,
+    product_mesh_limit,
+    sweep_intersection_limit,
 };
 pub const detail_count = @typeInfo(Detail).@"enum".field_names.len;
 /// Complete supported cause vocabulary, in Reason order. This finite catalog
@@ -123,7 +126,7 @@ pub const reason_details: [reason_count][]const Detail = .{
     &.{ .unspecified, .too_few_points, .triangulation_failed, .missing_reference, .invalid_point, .non_reference_member, .unexpected_type, .empty_bound, .invalid_index, .unsupported_type, .zero_area_triangle, .coincident_vertices, .self_intersecting_loop, .non_planar_loop, .welded_collapse, .degenerate_ring, .classification_limit, .precision_loss, .hole_outside_boundary, .overlapping_holes, .duplicate_points, .render_sliver, .render_damage }, // dropped_topology
     &.{ .unspecified, .invalid_point, .too_few_points, .unsupported_curve, .invalid_index, .invalid_dimension, .non_reference_member, .missing_reference, .coincident_vertices, .invalid_attribute }, // dropped_profile
     &.{ .unspecified, .out_of_memory }, // out_of_memory
-    &.{ .unspecified, .resource_limit }, // resource_limit
+    &.{ .unspecified, .resource_limit, .product_scratch_limit, .product_mesh_limit, .sweep_intersection_limit }, // resource_limit
     &.{ .unspecified, .cancelled }, // cancelled
 };
 pub const key_count = count: {
@@ -182,7 +185,7 @@ pub fn origin(reason: Reason, detail: Detail) Origin {
         .missing_reference, .too_few_points, .non_reference_member, .empty_bound, .opening_no_intersection, .invalid_placement, .cycle, .invalid_attribute, .invalid_point, .invalid_index, .invalid_direction, .invalid_dimension, .empty_representation, .unexpected_type, .self_intersecting_loop, .non_planar_loop, .degenerate_ring, .multiple_outer_bounds, .hole_outside_boundary, .overlapping_holes, .duplicate_points, .disconnected_directrix, .invalid_composite_closure, .bend_radius => .model,
         .unsupported_type, .depth_limit, .resource_limit, .out_of_memory, .cancelled, .unsupported_profile, .unsupported_curve, .unsupported_opening, .unsupported_void, .unsupported_operator, .unsupported_operand, .triangulation_failed, .welded_collapse, .alignment, .source_witness, .missing_precision, .all_degenerate_triangles, .classification_limit, .unsupported_curve_parameter, .render_precision => .engine,
         .zero_area_triangle, .render_sliver => .tolerance,
-        .render_damage => .engine,
+        .render_damage, .product_scratch_limit, .product_mesh_limit, .sweep_intersection_limit => .engine,
         .coincident_vertices, .source_walk, .alternate_representation, .standalone_solid, .precision_loss, .boolean_operation_failed => .unknown,
         .unspecified => switch (reason) {
             .missing_reference, .mapping_cycle, .placement_cycle, .boolean_cycle, .invalid_placement => .model,
@@ -694,6 +697,7 @@ pub const Product = struct {
     aborted: bool = false,
     /// Cause reported when the walk ends early with invalid geometry.
     abort_detail: Detail = defaultDetail(.invalid_geometry),
+    limit_detail: Detail = .resource_limit,
     /// Representation item being prepared; zero outside an item.
     current_item: u64 = 0,
     current_counted: bool = false,
@@ -776,7 +780,11 @@ pub const Product = struct {
             self.current_counted = true;
         }
         var issues: Issues = .{};
-        issues.addDetail(reason, if (reason == .invalid_geometry) self.abort_detail else defaultDetail(reason), 0);
+        issues.addDetail(reason, switch (reason) {
+            .invalid_geometry => self.abort_detail,
+            .resource_limit => self.limit_detail,
+            else => defaultDetail(reason),
+        }, 0);
         self.record(self.current_item, issues);
     }
 

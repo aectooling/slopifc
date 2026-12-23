@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Rounded piers and outlines with very short edges now retain their extrusion when endpoint rounding stays within model precision (#79, #101).
+- Geometry preparation avoids repeated precision checks on distant swept disks and uses less memory for large excavation cuts (#100, #102).
+- Large spline faces can retry with coarser display sampling and report the reduced quality. Product diagnostics distinguish scratch, mesh and swept-disk intersection limits (#103, #56).
+- Added circular centre lines, rounded crane rails, spline rails for swept disks, curved surface generators and linear cant transitions (#72, #73).
+- Header stamps can set model view descriptions and preserve other header fields. Unknown keys are rejected in Python and TypeScript (#105).
+- WASM reads project units for bounded and list properties. .NET can create quantity sets (#104, #85).
+- Bootstrap accepts stable GlobalIds. BIM creation can reuse named body colours, and bulk placement directions no longer emit negative zero (#92, #59, #65).
 - Typed edits check enumeration members and reference classes. Validation now counts constrained inverse relationships, including multiple spatial containers (#63, #98).
 - Walls with large grids of rectangular openings keep their cuts. Geometry coverage includes a count of products with opening fallbacks even when detailed diagnostics are disabled (#88).
 - Fine arc sampling, distant solids and swept-disk joins respect the precision of the geometry more consistently (#51, #80, #82).

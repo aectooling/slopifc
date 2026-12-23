@@ -1880,12 +1880,13 @@ near jamb. Linear inputs and returned placement origins use project units.
 
 | Command | Payload fields, in wire order |
 | --- | --- |
-| 1 create wall | storey, start XY, end XY, base Z, thickness, height, justification enum?, name, body RGBA?, owner?, entropy (32 bytes) |
+| 1 create wall | storey, start XY, end XY, base Z, thickness, height, justification enum?, name, body RGBA?, owner?, entropy (32 bytes), body style name? |
 | 2 place window | wall, offset, sill, width, height, frame width, frame depth, name, frame RGBA?, glass RGBA?, entropy (80 bytes) |
 | 3 update wall | wall, start XY?, end XY?, base Z?, thickness?, height? |
 | 4 update window | window, offset?, sill?, width?, height? |
 
 Commands return `[wall, opening?, window?]`. RGB and opacity are in [0,1].
+A trailing body style name may be omitted entirely. When set, it requires body RGBA. Matching names and RGBA values reuse a surface style during the editing session.
 Justification accepts `center`, `left`, or `right` relative to start→end.
 The SDK adds the publication revision to each result.
 
@@ -1899,20 +1900,20 @@ Tag 2 carries a checked unsigned 32-bit count in a little-endian signed 64-bit i
 | 6 | updateStorey | storeyId, elevation?, name? | id |
 | 7 | createGrid | containerId, name, elevation?, uAxes, vAxes, ownerHistory?, randomBytes | gridId, uAxisIds, vAxisIds |
 | 8 | updateGrid | gridId, name?, elevation?, uAxes?, vAxes? | gridId, uAxisIds, vAxisIds |
-| 9 | createSlab | storeyId, outline, voids?, baseZ, thickness, predefinedType?, name, bodyRgba?, ownerHistory?, randomBytes | id |
+| 9 | createSlab | storeyId, outline, voids?, baseZ, thickness, predefinedType?, name, bodyRgba?, ownerHistory?, randomBytes, bodyStyleName? | id |
 | 10 | updateSlab | slabId, outline?, voids?, baseZ?, thickness?, name? | id |
 | 11 | addSlabVoid | slabId, voidRing | id |
 | 12 | placeHostedDoor | wallId, offsetAlongWall, sillHeight?, width, height, frameWidth, frameDepth, name, frameRgba?, panelRgba?, randomBytes | wallId, openingId, doorId |
 | 13 | updateHostedDoor | doorId, offsetAlongWall?, sillHeight?, width?, height? | wallId, openingId, doorId |
-| 14 | createSpace | storeyId, outline, baseZ?, height, name, longName?, bodyRgba?, ownerHistory?, randomBytes | id |
+| 14 | createSpace | storeyId, outline, baseZ?, height, name, longName?, bodyRgba?, ownerHistory?, randomBytes, bodyStyleName? | id |
 | 15 | updateSpace | spaceId, outline?, baseZ?, height?, name?, longName? | id |
-| 16 | createRoof | storeyId, outline, eaveZ, thickness, pitchRadians?, slopeDirection?, name, bodyRgba?, ownerHistory?, randomBytes | id |
+| 16 | createRoof | storeyId, outline, eaveZ, thickness, pitchRadians?, slopeDirection?, name, bodyRgba?, ownerHistory?, randomBytes, bodyStyleName? | id |
 | 17 | updateRoof | roofId, outline?, eaveZ?, thickness?, pitchRadians?, slopeDirection?, name? | id |
 | 18 | createCurtainWall | storeyId, start, end, baseZ, height, columns, rows, mullionWidth, mullionDepth, transomHeight, panelThickness, name, frameRgba?, glassRgba?, ownerHistory?, randomBytes | curtainWallId, memberIds, plateIds |
 | 19 | updateCurtainWall | curtainWallId, start?, end?, baseZ?, height?, columns?, rows?, mullionWidth?, mullionDepth?, transomHeight?, panelThickness?, name?, randomBytes? | curtainWallId, memberIds, plateIds |
 | 20 | joinWalls | wallAId, wallBId, mode?, maxExtension?, minAngleRadians?, ownerHistory?, randomBytes | wallAId, wallBId, connectionId |
 | 21 | unjoinWall | wallId (scalar ref) | id |
-| 22 | createGableRoof | storeyId, ridgeStart, ridgeEnd, span, eaveZ, thickness, pitchRadians, name, bodyRgba?, ownerHistory?, randomBytes | roofId, slab1Id, slab2Id |
+| 22 | createGableRoof | storeyId, ridgeStart, ridgeEnd, span, eaveZ, thickness, pitchRadians, name, bodyRgba?, ownerHistory?, randomBytes, bodyStyleName? | roofId, slab1Id, slab2Id |
 | 23 | updateGableRoof | roofId, ridgeStart?, ridgeEnd?, span?, eaveZ?, thickness?, pitchRadians?, name? | roofId, slab1Id, slab2Id |
 | 24 | clipWallToRoof | wallId, roofId | id |
 | 25 | unclipWall | wallId (scalar ref) | id |

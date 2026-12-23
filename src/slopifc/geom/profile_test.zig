@@ -755,6 +755,32 @@ test "trapezium, tapered flanges and crane rails preserve cross-sectional area" 
     }
 }
 
+test "circular centre lines and crane rail head radii preserve section area (#72)" {
+    const path =
+        \\#20=IFCAXIS2PLACEMENT2D(#4,$);
+        \\#21=IFCCIRCLE(#20,0.5);
+        \\#22=IFCCENTERLINEPROFILEDEF(.AREA.,$,#23,0.05);
+        \\#24=IFCEXTRUDEDAREASOLID(#22,#3,#1,1.);
+        \\#23=IFCTRIMMEDCURVE(#21,(IFCPARAMETERVALUE(0.)),(IFCPARAMETERVALUE(
+    ;
+    inline for (.{ .{ "1.0471975512", pi / 3.0 }, .{ "3.1415926536", pi } }) |case| {
+        const volume = try productVolume("IFC2X3", path ++ case[0] ++ ")),.T.,.PARAMETER.);", "#24");
+        try std.testing.expectApproxEqRel(@as(f64, case[1] * 0.5 * 0.05), volume, 2e-3);
+    }
+    inline for (.{
+        .{ "IFCCRANERAILASHAPEPROFILEDEF(.AREA.,$,$,0.4,0.8,", ",0.36,0.19,0.16,0.2,0.44,0.06,0.11,0.08,$)" },
+        .{ "IFCCRANERAILFSHAPEPROFILEDEF(.AREA.,$,$,0.4,0.6,", ",0.22,0.2,0.44,0.08,0.1,$)" },
+    }) |rail| {
+        const end = rail[1] ++ ";\n#21=IFCEXTRUDEDAREASOLID(#20,#3,#1,1.);";
+        const sharp = try productVolume("IFC2X3", "#20=" ++ rail[0] ++ "$" ++ end, "#21");
+        const rounded = try productVolume("IFC2X3", "#20=" ++ rail[0] ++ "0.04" ++ end, "#21");
+        // The fixture's 0.5 mm chord tolerance samples each quarter with
+        // five triangles. Subtract their area from the two corner squares.
+        const removed = 2 * 0.04 * 0.04 * (1 - 2.5 * @sin(pi / 10.0));
+        try std.testing.expectApproxEqAbs(@as(f64, removed), sharp - rounded, 1e-7);
+    }
+}
+
 test "swept sections preserve spine, revolution and directrix volumes (#73)" {
     const shapes =
         \\#20=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.4,0.6);

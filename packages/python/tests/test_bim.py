@@ -37,6 +37,19 @@ def test_wall_window_and_slab_are_individually_undoable():
         assert model.execute_bim_query("recognize_wall", entity)["opening_ids"] == []
 
 
+def test_named_body_style_is_shared_across_commands():
+    with slopifc.create("IFC4") as model:
+        seed = model.bootstrap("P", spatial=dict(site="S", building="B", storey="G"))
+        body = dict(storey_id=seed.created_ids.bootstrap.storey, body_style_name="Brick red",
+                    body_rgba=[0.63, 0.29, 0.21, 1.0], thickness=0.2)
+        model.execute_bim_command("create_straight_wall", dict(
+            body, start=[0, 0], end=[5, 0], base_z=0, height=3, name="Wall"))
+        model.execute_bim_command("create_slab", dict(
+            body, outline=[[0, 0], [5, 0], [5, 4], [0, 4]], base_z=-0.2, name="Floor"))
+        assert [style.Name for style in model.by_type("IfcSurfaceStyle")] == ["Brick red"]
+        assert len(model.by_type("IfcStyledItem")) == 2
+
+
 def test_bim_errors_do_not_publish():
     with slopifc.create("IFC4") as model:
         seed = model.bootstrap("P", spatial=dict(site="S", building="B", storey="G"))

@@ -715,6 +715,44 @@ const Cutting = struct {
         };
     }
 
+    /// A tessellation cannot reach beyond its point list, even with PnIndex.
+    /// Read that list without retaining topology or building a closed operand
+    /// for every other part of an assembly. Uncertain bounds take the full path.
+    fn misses(self: *Cutting, box: planar.Box, item: Entity, transform: Mat4) planar.Error!bool {
+        if (!item.isType("IFCTRIANGULATEDFACESET") and !item.isType("IFCPOLYGONALFACESET")) return false;
+        const id = item.refIdAt(0) orelse return false;
+        var bounds: planar.Box = .{};
+        if (self.file.cursorById(id)) |cursor| {
+            var coordinates = cursor.cartesianPointList3DCoordinates() orelse return false;
+            while (coordinates.next()) |p| {
+                try self.budget.charge(1);
+                if (!extendBounds(&bounds, box, transform.transformPoint(p))) return false;
+            }
+            if (coordinates.discarded) return false;
+        } else {
+            const list = self.file.byId(id) orelse return false;
+            for (list.listAt(0) orelse return false) |row| {
+                try self.budget.charge(1);
+                const values = switch (row.value) {
+                    .list => |l| l,
+                    else => return false,
+                };
+                if (values.len != 3) return false;
+                var p: V = undefined;
+                for (&p, values) |*x, value| x.* = value.value.asReal() orelse return false;
+                if (!extendBounds(&bounds, box, transform.transformPoint(p))) return false;
+            }
+        }
+        return bounds.lo[0] <= bounds.hi[0];
+    }
+
+    fn extendBounds(bounds: *planar.Box, box: planar.Box, p: V) bool {
+        for (p) |x| if (!std.math.isFinite(x)) return false;
+        bounds.add(p);
+        for (0..3) |i| if (bounds.hi[i] < box.lo[i] or bounds.lo[i] > box.hi[i]) return true;
+        return false;
+    }
+
     fn run(self: *Cutting, solid: PolySolid) geom.GeomError!?PolySolid {
         const a = self.a;
         const file = self.file;
@@ -741,6 +779,7 @@ const Cutting = struct {
                     observed.addDetail(.opening_fallback, .invalid_placement, opening.id);
                     continue;
                 };
+                if (try self.misses(box, item.item, transform)) continue;
                 const local_quality = geom.transform_quality(self.quality, self.placement, transform, null) catch |err| {
                     try geom.errors_mod.propagateResource(err);
                     observed.addDetail(.opening_fallback, .invalid_placement, opening.id);
@@ -1168,6 +1207,24 @@ test "a solid minus itself is evaluated and empty" {
     const result = try m.prepare(try m.wall(try m.boolean(.subtract, block, try m.brep(.{ 0, 0, 0 }, .{ 4, 2, 3 })), &.{}), .strict);
     try testing.expectEqual(0, result.triangles);
     try testing.expectEqual(null, result.detail);
+}
+
+test "tessellated cutters are rejected only when their entire placed point list misses" {
+    var m = try Model.init(testing.allocator);
+    defer m.text.deinit();
+    const points = try m.add("IFCCARTESIANPOINTLIST3D(((20.,0.,0.),(21.,0.,0.),(20.,1.,0.),(20.,0.,1.)))", .{});
+    const pit = try m.add("IFCTRIANGULATEDFACESET(#{d},$,.T.,((1,3,2),(1,2,4),(2,3,4),(3,1,4)),$)", .{points});
+    var file = try m.parse();
+    defer file.deinit();
+    var budget: Budget = .{ .scratch = testing.allocator, .work = 4 };
+    var cutting: Cutting = .{ .a = testing.allocator, .budget = &budget, .index = undefined, .file = &file, .host = 0, .placement = .identity(), .issues = null, .quality = null, .progress = null };
+    const host: planar.Box = .{ .lo = @splat(0), .hi = @splat(1) };
+    try testing.expect(try cutting.misses(host, file.byId(pit).?, .identity()));
+    try testing.expectEqual(0, budget.work);
+    var placed = Mat4.identity();
+    placed.m[3] = -20;
+    budget.work = 4;
+    try testing.expect(!try cutting.misses(host, file.byId(pit).?, placed));
 }
 
 test "openings that cannot be cut leave the others in place" {

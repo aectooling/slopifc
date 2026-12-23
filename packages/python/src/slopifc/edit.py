@@ -2992,17 +2992,19 @@ class EditableFile(_Builders):
                               created_ids=CreatedIds(new_id, 1, (new_id,)))
 
     def bootstrap(self, project_name: str, *, length_prefix: Optional[str] = None, spatial: Optional[Mapping] = None,
-                  owner: Optional[Mapping] = None, header_stamp: Optional[Mapping] = None, random_bytes=None,
+                  owner: Optional[Mapping] = None, header_stamp: Optional[Mapping] = None, random_bytes=None, global_ids=None,
                   expected_revision=None, cancellation: Optional[CancellationToken] = None) -> MutationResult:
         """Create a project, units, contexts and an optional spatial tree (TS ``bootstrap``).
 
         ``created_ids.bootstrap`` holds the :class:`BootstrapIds`. IFC2X3 needs
         ``owner`` (``person``, ``organization``, ``application``,
         ``application_identifier``, ``application_version``, ``timestamp``).
+        Pass ``global_ids`` in project, site, building, storey order or supply
+        only the project ID without a spatial tree. Omit ``random_bytes`` then.
         """
         _require("bootstrap")
         keep = _Keep(self)
-        structure = abi.init(abi.Bootstrap())
+        structure = abi.init(abi.ExtendedBootstrap())
         structure.project_name = keep.bytes(project_name)
         if length_prefix is not None:
             structure.flags |= 1 << 3
@@ -3021,8 +3023,11 @@ class EditableFile(_Builders):
             structure.owner_timestamp = int(owner["timestamp"])
         if header_stamp is not None:
             structure.flags |= 1 << 2
-            structure.header_stamp = self._header_stamp(keep, header_stamp)
-        if random_bytes is not None:
+            self._header_stamp(keep, header_stamp, abi.init(structure.header_stamp), structure.fields)
+        if global_ids is not None:
+            structure.flags |= 1 << 5
+            structure.random_bytes = keep.bytes(_global_id_bytes(global_ids, 4 if spatial is not None else 1, random_bytes))
+        elif random_bytes is not None:
             structure.flags |= 1 << 4
             structure.random_bytes = keep.bytes(_random(random_bytes))
         options = _options(expected_revision)
@@ -3032,16 +3037,42 @@ class EditableFile(_Builders):
             return _mutation(result, created=True)
 
     @staticmethod
-    def _header_stamp(keep: _Keep, stamp: Mapping) -> abi.HeaderStamp:
-        structure = abi.init(abi.HeaderStamp())
+    def _header_stamp(keep: _Keep, stamp: Mapping, structure, fields) -> None:
+        allowed = {"timestamp", "authors", "originating_system", "originatingSystem",
+                   "description", "organizations", "preprocessor_version", "preprocessorVersion"}
+        for name in stamp:
+            if name not in allowed:
+                raise ValueError(f"Unknown header stamp field: {name!r}")
+
+        def strings(key):
+            items = stamp[key]
+            if isinstance(items, (str, bytes)):
+                raise TypeError(f"{key} must be a sequence of strings")
+            items = list(items)
+            if not items or not all(isinstance(item, str) for item in items):
+                raise ValueError(f"{key} must be a nonempty sequence of strings")
+            array = (abi.Bytes * len(items))(*(keep.bytes(item) for item in items))
+            keep.keep(array)
+            return abi.Span(ctypes.cast(array, ctypes.c_void_p), len(items))
+
         structure.timestamp = keep.bytes(stamp["timestamp"])
-        authors = list(stamp.get("authors", ()))
-        array = (abi.Bytes * len(authors))(*(keep.bytes(a) for a in authors))
-        keep.keep(array)
-        structure.authors = ctypes.cast(array, ctypes.c_void_p) if authors else None
-        structure.author_count = len(authors)
+        authors = strings("authors")
+        structure.authors, structure.author_count = authors.ptr, authors.count
         structure.originating_system = keep.bytes(_field(stamp, "originating_system", "originatingSystem", default=""))
-        return structure
+        if "description" in stamp:
+            fields.flags |= 1
+            fields.description = strings("description")
+        if "organizations" in stamp:
+            fields.flags |= 2
+            fields.organizations = strings("organizations")
+        if "preprocessor_version" in stamp or "preprocessorVersion" in stamp:
+            version = _field(stamp, "preprocessor_version", "preprocessorVersion")
+            if not isinstance(version, str):
+                raise TypeError("preprocessor_version must be a string")
+            fields.flags |= 4
+            fields.preprocessor_version = keep.bytes(version)
+        if fields.flags:
+            structure.abi_version = 2
 
     @property
     def _builder_model(self):
@@ -3053,10 +3084,15 @@ class EditableFile(_Builders):
             return _mutation(result, created=True)
 
     def stamp_header(self, stamp: Mapping, *, expected_revision=None) -> MutationResult:
-        """Rewrite FILE_NAME time stamp, authors and originating system."""
+        """Update the STEP timestamp, authors and originating system atomically.
+
+        Optional keys are description and organizations (nonempty lists of
+        strings), and preprocessor_version (a string). Omitted fields survive.
+        """
         _require("bootstrap")
         keep = _Keep(self)
-        structure = self._header_stamp(keep, stamp)
+        structure = abi.init(abi.ExtendedStamp())
+        self._header_stamp(keep, stamp, structure, structure.fields)
         options = _options(expected_revision)
         with self._call("slopifc_native_edit_stamp_header", ctypes.byref(structure), ctypes.byref(options)) as result:
             return _mutation(result)
@@ -3627,7 +3663,7 @@ def create(schema: str = "IFC4", *, timestamp: Optional[str] = None, bootstrap: 
             arguments = dict(bootstrap)
             project = arguments.pop("project_name", None) or arguments.pop("projectName")
             renamed = {{"lengthPrefix": "length_prefix", "headerStamp": "header_stamp",
-                        "randomBytes": "random_bytes"}.get(k, k): v for k, v in arguments.items()}
+                        "randomBytes": "random_bytes", "globalIds": "global_ids"}.get(k, k): v for k, v in arguments.items()}
             model.bootstrap(project, **renamed)
         except BaseException:
             model.close()

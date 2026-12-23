@@ -13,6 +13,39 @@ const ifc = (records: readonly string[]) => new TextEncoder().encode([
   "FILE_NAME('q.ifc','2026-01-01T00:00:00',(''),(''),'','','');", "FILE_SCHEMA(('IFC4'));", 'ENDSEC;', 'DATA;',
   ...records, 'ENDSEC;', 'END-ISO-10303-21;', '',
 ].join('\n'))
+it('resolves project measures and explicit units across IFC property forms', async () => {
+  const runtime = await createSlopIfc({ wasmBinary })
+  const temperature = 'IFCTHERMODYNAMICTEMPERATUREMEASURE(18.)'
+  const session = await runtime.openSession(ifc([
+    '#1=IFCSIUNIT(*,.THERMODYNAMICTEMPERATUREUNIT.,$,.DEGREE_CELSIUS.);',
+    '#2=IFCUNITASSIGNMENT((#1,#11));',
+    "#3=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,$,#2);",
+    "#4=IFCSPACE('0000000000000000000002',$,'Room',$,$,$,$,$,.ELEMENT.,.INTERNAL.,$);",
+    `#5=IFCPROPERTYSINGLEVALUE('Single',$,${temperature},$);`,
+    `#6=IFCPROPERTYBOUNDEDVALUE('Bounded',$,IFCTHERMODYNAMICTEMPERATUREMEASURE(25.),${temperature},$,${temperature});`,
+    `#7=IFCPROPERTYLISTVALUE('List',$,(${temperature},IFCTHERMODYNAMICTEMPERATUREMEASURE(25.)),$);`,
+    "#8=IFCPROPERTYSET('0000000000000000000003',$,'Set',$,(#5,#6,#7,#12,#13,#15,#16));",
+    "#9=IFCRELDEFINESBYPROPERTIES('0000000000000000000004',$,$,$,(#4),#8);",
+    '#10=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);',
+    '#11=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);',
+    `#12=IFCPROPERTYTABLEVALUE('Table',$,(IFCLENGTHMEASURE(1.)),(${temperature}),$,#10,$,$);`,
+    `#13=IFCPROPERTYENUMERATEDVALUE('Enum',$,(${temperature}),$);`,
+    "#14=IFCPROPERTYENUMERATION('Lengths',(IFCLENGTHMEASURE(1.)),#10);",
+    "#15=IFCPROPERTYENUMERATEDVALUE('Explicit',$,(IFCLENGTHMEASURE(1.)),#14);",
+    `#16=IFCPROPERTYLISTVALUE('Mixed',$,(${temperature},IFCLENGTHMEASURE(1.)),$);`,
+  ]), { worker: false })
+  try {
+    await session.prepareSnapshot({ render: false, semanticIndex: true, includeElementData: true })
+    const data = await session.getElementData(4, { includeContext: true })
+    const values = data!.propertySets[0]!.values
+    expect(Object.fromEntries(values.map(v => [v.name, v.unit]))).toEqual({
+      Single: '°C', 'Bounded lower bound': '°C', 'Bounded upper bound': '°C',
+      'Bounded set point': '°C', List: '°C', Table: 'mm → °C', Enum: '°C', Explicit: 'mm', Mixed: null,
+    })
+    expect((await session.getElementData(4))!.propertySets[0]!.values.every(v => v.unit === null)).toBe(true)
+  } finally { session.dispose() }
+})
+
 const source = ifc([
   "#1=IFCPROJECT('0Yj$4Ad$L9QuMOSyGoOAgE',$,'Proj',$,$,$,$,$,$);",
   "#10=IFCWALL('2Ab$4Ad$L9QuMOSyGoOAgE',$,'It''s a wall',$,'Caf\\X\\E9',#5,$,'\\X2\\00E9\\X0\\',.SOLIDWALL.);",

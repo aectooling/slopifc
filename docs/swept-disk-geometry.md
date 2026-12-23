@@ -2,7 +2,14 @@
 
 `IfcSweptDiskSolid` supports three-dimensional polylines, indexed lines and
 arcs, and composite curves containing those forms or `IfcTrimmedCurve`
-on `IfcCircle`. The section is a 64-sided disk by default. Optional
+on `IfcCircle`. A standalone `IfcBSplineCurveWithKnots` or
+`IfcRationalBSplineCurveWithKnots` uses the curve's native knot domain for
+StartParam and EndParam. The sampler trims each span before subdivision
+and keeps both tangents at an interior knot. The chord budget covers all
+spans together. Without a physical tolerance the sampler uses one percent
+of the disk radius for spline chord error.
+
+The section is a 64-sided disk by default. Optional
 `CurveQuality` controls both section and rail sampling; rail sampling uses the
 bend's outer radius (bend radius plus disk radius); section sampling accounts
 for mitre stretch. Analytic rail tangents keep
@@ -18,7 +25,8 @@ valid bends. Crossing sampled rails, reversing joins, inverted longitudinal
 strips and degenerate output fail. This is bounded geometry preparation, not a
 complete EXPRESS or global swept-surface self-intersection validator. Source
 traversal is limited to 16 curves of depth, 4,096 analytic segments and 16,384
-stations, with an additional bounded intersection-pair budget. Exceeding a work,
+stations. The intersection check requires the square of the sampled segment
+count to be at most 8,000,000, allowing 2,828 segments. Exceeding a work,
 point, mesh or allocation budget does not relax sampling or validity.
 
 Polyline parameters count edges, independent of physical length. Composite
@@ -38,7 +46,7 @@ unit still write a line, a half circle and a line as `[0,182]`. Best effort
 draws such a rail if its end parameter is exactly the full length in degrees. It
 keeps an `invalid_attribute` diagnostic, and strict mode rejects it.
 Reparameterized composite segments remain `unsupported_curve_parameter`.
-Other directrix types (including ellipses, splines and unbounded lines) report
+Other directrix types (including ellipses, nested splines and unbounded lines) report
 `unsupported_curve` with the nested entity ID. Missing references report
 `missing_reference`; malformed coordinates, indices and ranges report
 `invalid_geometry`. Segment gaps report `disconnected_directrix`; no edge is

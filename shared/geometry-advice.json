@@ -634,6 +634,18 @@
       "happened": "An engine work, size or scratch/output budget was reached.",
       "check": "The {host} hit a geometry complexity or size limit. Try a smaller export or simplify the affected imported family."
     },
+    "resource_limit:product_scratch_limit": {
+      "happened": "The product exceeded its temporary geometry memory limit.",
+      "check": "Simplify the product or increase the batch scratch budget when available."
+    },
+    "resource_limit:product_mesh_limit": {
+      "happened": "The product exceeded its mesh memory limit.",
+      "check": "Use a coarser curve quality or split the product into smaller elements."
+    },
+    "resource_limit:sweep_intersection_limit": {
+      "happened": "The swept disk exceeded 2,828 sampled segments for intersection checks.",
+      "check": "Simplify the directrix or use a coarser curve quality."
+    },
     "cancelled:unspecified": {
       "happened": "Geometry preparation was cancelled.",
       "check": "Geometry preparation was cancelled. Reopen the model to try again."

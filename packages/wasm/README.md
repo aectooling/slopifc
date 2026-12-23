@@ -97,7 +97,8 @@ const axis = model.edit.transaction(tx => {
 })
 ```
 
-The same callback can call `tx.addSweptSolids`, `tx.addProducts`,
+The same callback can call `tx.addStoreys`, `tx.addStoreysWithPlacements`,
+`tx.addSweptSolids`, `tx.addProducts`,
 `tx.addMappedItems`, `tx.addAnalyticBreps` and `tx.addTriangleMeshes`.
 Use returned IDs in later calls in that transaction. Builder results carry the
 base revision because publication occurs once, when the callback returns.
@@ -111,7 +112,9 @@ extrusions and 40,000 products (280,025 entities), separate calls took
 per case, including the runtime in peak memory.
 
 For stable product and storey IDs, pass one compressed IFC GlobalId per row
-in `addProducts` columns or the `addStoreys` options as `globalIds`. Omit
+in `addProducts` columns or the `addStoreys` options as `globalIds`.
+`bootstrap` accepts `globalIds` in project, site, building, storey order.
+Supply only the project ID when omitting the spatial tree. Omit
 `randomBytes` when using this option. The core derives relationship IDs
 deterministically. `addProducts` returns parallel `productIDs` and `placementIDs`
 arrays. Use `addStoreysWithPlacements` for `storeyIDs` and `placementIDs`,
@@ -120,6 +123,13 @@ or keep using `addStoreys` for just the storey IDs.
 The transaction returns the callback's result after committing. Use the
 transaction handle only inside its callback. A thrown exception, a rejected
 staging call or a callback returning a promise aborts all staged changes.
+
+### Named body styles
+
+When creating a wall, slab, space, roof or gable roof, pass
+`bodyStyleName: 'Brick red'` alongside `bodyRgba: [0.63, 0.29, 0.21, 1]`.
+Matching case-sensitive names and colours share a surface style in the
+editing session. Omit the name to share an unnamed style by colour.
 
 ### Compare revisions in a session
 
@@ -167,7 +177,10 @@ for the given Express IDs or creates one with the supplied Unix timestamp.
 `createModel()` writes the host's current UTC time to the new `FILE_NAME` by
 default. Pass a fixed `timestamp` for reproducible output. Pass `headerStamp`
 during bootstrap or call `edit.stampHeader()` to set the timestamp, authors and
-originating system. Timestamps use extended ISO 8601 with seconds and an
+originating system. Optional `description` and `organizations` accept nonempty
+arrays of strings. Use `description: ['ViewDefinition [ReferenceView_V1.2]']`
+to declare a model view and `preprocessorVersion` for the authoring tool
+version. Omitted fields retain their values. Timestamps use extended ISO 8601 with seconds and an
 optional time zone. STEP limits each author and the originating system to 256
 characters. IFC4 and IFC4X3 ADD2 limit bootstrap names and owner labels and
 identifiers to 255 characters. A plain save preserves the current header.
@@ -1411,7 +1424,10 @@ Plain `getElementData(id)` preserves the pre-M1 snapshot fields and cold read
 schedule on unedited models. For a visible properties panel, explicitly use
 `getElementData(id, { includeContext: true })` to include numeric precision,
 full-precision scalar labels, inferred property units, extended unit symbols
-and occurrence/type precedence. `getEditContext(id)` supplies the richer BIM
+and occurrence/type precedence. Explicit property and enumeration units take
+priority over project units. Lists infer a unit only for a common measure.
+Table values show different column units in the same order as the values
+(`mm → °C`), with `—` for a missing unit. `getEditContext(id)` supplies the richer BIM
 context during editing. Enrichment is lazy, has separate definition/material
 caches and cannot populate or alter a plain result. `clearCache()`, revision
 changes and disposal invalidate both variants. The optional cache limit applies

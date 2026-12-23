@@ -32,6 +32,21 @@ EDIT_SIZES = {
 }
 
 
+def test_sweep_intersection_limit_identifies_the_product_and_budget():
+    points = ",".join(f"({math.cos(i / 6)},{math.sin(i / 6)},{i / 360})" for i in range(2830))
+    data = WALL.read_text().split("#30=")[0].replace(
+        "#11=IFCEXTRUDEDAREASOLID(#10,#4,#1,3.0);",
+        f"#8=IFCCARTESIANPOINTLIST3D(({points}));"
+        "#9=IFCINDEXEDPOLYCURVE(#8,$,$);#11=IFCSWEPTDISKSOLID(#9,0.02,$,$,$);"
+    ) + "ENDSEC;END-ISO-10303-21;"
+    with slopifc.open_bytes(data.encode()) as model:
+        result = model.prepare_geometry(slopifc.GeometryOptions(diagnostics="best_effort", diagnostic_capacity=4))
+        assert any(r["product_id"] == "20" and r["detail"] == "sweep_intersection_limit"
+                   for r in result.report["records"])
+        with pytest.raises(slopifc.GeometryError, match="GeometryTooLarge for product #20"):
+            model.prepare_geometry(slopifc.GeometryOptions(diagnostics="strict"))
+
+
 def test_ctypes_layouts_and_statuses_match_the_header():
     for name, size in EDIT_SIZES.items():
         assert ctypes.sizeof(getattr(abi, name)) == size, name
@@ -932,6 +947,24 @@ def test_edit_value_wire():
     for name in ("", "1A", "_A", "A-B", "A\u00e9"):
         with pytest.raises(ValueError, match="EXPRESS identifier"):
             encode_value(slopifc.Enumeration(name))
+
+
+def test_bootstrap_fixed_ids():
+    ids = [slopifc.generate_global_id(bytes([i]) * 16) for i in range(1, 5)]
+    with slopifc.create("IFC4", bootstrap={"projectName": "P", "globalIds": ids[:1]}) as model:
+        assert model.by_type("IfcProject")[0].GlobalId == ids[0]
+    spatial = {"site": "S", "building": "B", "storey": "G"}
+    def build():
+        with slopifc.create("IFC4") as model:
+            with pytest.raises(ValueError, match="mutually exclusive"):
+                model.bootstrap("P", global_ids=ids, spatial=spatial, random_bytes=bytes(112))
+            model.bootstrap("P", global_ids=ids, spatial=spatial)
+            assert [model.by_type(t)[0].GlobalId for t in (
+                "IfcProject", "IfcSite", "IfcBuilding", "IfcBuildingStorey")] == ids
+            return [rel.GlobalId for rel in model.by_type("IfcRelAggregates")]
+    relations = build()
+    assert len(set(ids + relations)) == 7
+    assert relations == build()
 
 
 def test_author_storeys_and_spaces(tmp_path):

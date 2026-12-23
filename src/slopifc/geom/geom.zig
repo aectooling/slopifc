@@ -2587,34 +2587,61 @@ fn retryExtrudeWithContextPrecision(
 
 /// Prove both caps and every side against the original extrusion, including
 /// short edges for which a relative rounding screen alone is inconclusive.
-fn measuredExtrudeWithinPrecision(mesh_alloc: std.mem.Allocator, alloc: std.mem.Allocator, ex: taxonomy_mod.Extrude, precision: f64, measured_out: ?*?absolute.Bound) Error!?Mesh {
-    var mesh = pure_mesh_mod.tessellateExtrude(mesh_alloc, alloc, ex.base_loop, ex.dir, ex.depth) catch |err| {
-        try errors.propagateResource(err);
-        return null;
-    };
-    errdefer mesh.deinit();
-    var measured: ?absolute.Bound = null;
-    if (!try measureExtrudeOutput(alloc, ex, mesh, &measured)) {
-        // Re-select cap diagonals on the stored endpoints when tiny f64 ears
-        // collapsed. No source point is rounded or removed by this retry.
-        const alternative = pure_mesh_mod.tessellateExtrudeRenderedCaps(mesh_alloc, alloc, ex.base_loop, ex.dir, ex.depth) catch |err| {
+fn measuredExtrudeWithinPrecision(mesh_alloc: std.mem.Allocator, alloc: std.mem.Allocator, original: taxonomy_mod.Extrude, precision: f64, measured_out: ?*?absolute.Bound) Error!?Mesh {
+    // Consecutive endpoints may encode the same stored vertex on both
+    // caps. Prove the remaining ring and charge every original endpoint
+    // against its stored position, including those on collapsed edges.
+    var ex = original;
+    const sweep = vec.scale(vec.normalize(ex.dir) orelse return null, ex.depth);
+    const copy = try alloc.dupe(taxonomy_mod.Point3, ex.base_loop);
+    defer alloc.free(copy);
+    ex.base_loop = pure_mesh_mod.compactStoredLoop(copy, sweep);
+    if (ex.base_loop.len < 3) return null;
+    // A stored triangle can pass the vertex checks but fail the domain
+    // proof. Try each set of diagonals at most once, including that case.
+    for ([_]bool{ false, true }) |rendered_caps| {
+        var mesh = pure_mesh_mod.tessellateExtrudePolicy(rendered_caps, mesh_alloc, alloc, ex.base_loop, ex.dir, ex.depth) catch |err| {
             try errors.propagateResource(err);
-            mesh.deinit();
+            if (!rendered_caps and err == error.IncompleteGeometry) continue;
             return null;
         };
-        mesh.deinit();
-        mesh = alternative;
+        errdefer mesh.deinit();
+        var measured: ?absolute.Bound = null;
         if (!try measureExtrudeOutput(alloc, ex, mesh, &measured)) {
+            mesh.deinit();
+            continue;
+        }
+        if (ex.base_loop.len != original.base_loop.len) {
+            for (original.base_loop) |p| for ([_]taxonomy_mod.Point3{ p, vec.add(p, sweep) }) |point| {
+                absolute.cast(&measured.?, point, .{ @floatCast(point[0]), @floatCast(point[1]), @floatCast(point[2]) }) catch {
+                    mesh.deinit();
+                    return null;
+                };
+            };
+        }
+        if (!absolute.within(measured.?, precision)) {
             mesh.deinit();
             return null;
         }
+        if (measured_out) |out| out.* = measured;
+        return mesh;
     }
-    if (!absolute.within(measured.?, precision)) {
-        mesh.deinit();
-        return null;
-    }
-    if (measured_out) |out| out.* = measured;
-    return mesh;
+    return null;
+}
+
+test "stored cap retry charges collapsed edges against model precision" {
+    const a = std.testing.allocator;
+    const loop = [_]taxonomy_mod.Point3{ .{ -5, -5, 0 }, .{ 5, -5, 0 }, .{ 5, 5 - 1e-7, 0 }, .{ 5 - 1e-7, 5, 0 }, .{ -5, 5, 0 } };
+    const ex: taxonomy_mod.Extrude = .{ .base_loop = &loop, .dir = .{ 0, 0, 1 }, .depth = 3 };
+    var mesh = (try measuredExtrudeWithinPrecision(a, a, ex, 1e-5, null)).?;
+    defer mesh.deinit();
+    try std.testing.expectEqual(8, mesh.nv);
+    try std.testing.expectEqual(12, mesh.nt);
+    try std.testing.expect(try measuredExtrudeWithinPrecision(a, a, ex, 1e-9, null) == null);
+    const far = [_]taxonomy_mod.Point3{ .{ 999990, 999990, 0 }, .{ 1000000, 999990, 0 }, .{ 1000000, 999999.99, 0 }, .{ 999999.99, 1000000, 0 }, .{ 999990, 1000000, 0 } };
+    var distant = ex;
+    distant.base_loop = &far;
+    try std.testing.expect(try measuredExtrudeWithinPrecision(a, a, distant, 1e-5, null) == null);
 }
 
 /// Failed-map-only straight voided-profile adapter. Context approval is never
@@ -3216,6 +3243,24 @@ fn legalBooleanOperand(file: *const IfcFile, item: EntityInstance) bool {
     return false;
 }
 
+/// A reduced display surface cannot stand in for an exact Boolean operand.
+/// Decide before entering CSG so it cannot re-tessellate the host or fall
+/// back to cutting the display mesh when that tessellation exceeds a limit.
+fn finishHostMesh(mesh_alloc: std.mem.Allocator, openings: *const void_graph_mod.OpeningsIndex, file: *IfcFile, host: EntityInstance, item: EntityInstance, accum: mapping_mod.Mat4, original: ?Mesh, placement: mapping_mod.Mat4, issues: ?*diagnostics.Issues, quality: ?curve_quality.Resolved, error_out: ?*?absolute.Bound, reduced_surface: ?u64) Error!?Mesh {
+    var mesh = original;
+    errdefer if (mesh) |*m| m.deinit();
+    if (mesh == null or mesh.?.nt == 0) return mesh;
+    if (reduced_surface != null) {
+        if (void_graph_mod.progressOf(openings, host.id)) |progress| @memset(progress.met, true);
+        diagnostics.noteDetail(issues, .opening_fallback, .resource_limit, firstOpeningId(openings, host.id));
+    } else {
+        const result = try poly.subtractOpenings(mesh_alloc, openings, file, host, item, accum, &mesh, placement, issues, quality, error_out);
+        if (!result.incomplete) return mesh;
+    }
+    if (issues == null and !accum.isIdentity()) return error.IncompleteGeometry;
+    return mesh;
+}
+
 fn mapBodyItemMeshWithBooleans(
     mesh_alloc: std.mem.Allocator,
     openings_index: *const void_graph_mod.OpeningsIndex,
@@ -3243,13 +3288,11 @@ fn mapBodyItemMeshWithBooleans(
     // Openings cut the finished item, whatever it is made of. Only a sweep can
     // take them up in its profile first.
     const boolean = item.isType("IFCBOOLEANCLIPPINGRESULT") or item.isType("IFCBOOLEANRESULT");
-    if (subtract_voids and !boolean and !item.isType("IFCEXTRUDEDAREASOLID")) if (host) |h| if (openings_index.contains(h.id)) {
-        var mesh = try mapBodyItemMeshWithBooleans(mesh_alloc, openings_index, file, alloc, item, accum, h, false, placement, null, issues, quality, error_out, cancellation);
-        errdefer if (mesh) |*m| m.deinit();
-        if (mesh == null or mesh.?.nt == 0) return mesh;
-        const result = try poly.subtractOpenings(mesh_alloc, openings_index, file, h, item, accum, &mesh, placement, issues, quality, error_out);
-        if (result.incomplete and issues == null and !accum.isIdentity()) return error.IncompleteGeometry;
-        return mesh;
+    const advanced = mapping_mod.isAdvancedBrep(item);
+    const cut_host = if (subtract_voids and !boolean and !item.isType("IFCEXTRUDEDAREASOLID") and host != null and openings_index.contains(host.?.id)) host else null;
+    if (!advanced) if (cut_host) |h| {
+        const mesh = try mapBodyItemMeshWithBooleans(mesh_alloc, openings_index, file, alloc, item, accum, h, false, placement, null, issues, quality, error_out, cancellation);
+        return finishHostMesh(mesh_alloc, openings_index, file, h, item, accum, mesh, placement, issues, quality, error_out, null);
     };
 
     if (std.ascii.eqlIgnoreCase(tn, "IFCEXTRUDEDAREASOLID")) {
@@ -3472,7 +3515,7 @@ fn mapBodyItemMeshWithBooleans(
         return mesh;
     }
 
-    if (mapping_mod.isAdvancedBrep(item)) {
+    if (advanced) {
         const local_quality = transformedQuality(quality, placement, accum, issues) catch |err| {
             try errors.propagateResource(err);
             return null;
@@ -3480,7 +3523,9 @@ fn mapBodyItemMeshWithBooleans(
         const brep = mapping_mod.advanced_brep;
         var work = Work{ .cancellation = cancellation };
         var open = false;
-        const faces = brep.collect(file, alloc, item, accum, local_quality, &work) catch |err| recover: {
+        var reduced_surface: ?u64 = null;
+        const faces = brep.collectForDisplay(file, alloc, item, accum, local_quality, &work, &reduced_surface) catch |err| recover: {
+            reduced_surface = null;
             try errors.propagateResource(err);
             const unsupported = err == error.UnsupportedEntity;
             diagnostics.noteDetail(issues, if (unsupported) .unsupported_item else .invalid_geometry, if (unsupported) .unsupported_type else .invalid_attribute, item.id);
@@ -3498,6 +3543,7 @@ fn mapBodyItemMeshWithBooleans(
         } orelse return null;
         defer alloc.free(faces.verts);
         defer alloc.free(faces.tris);
+        if (reduced_surface) |id| diagnostics.noteDetail(issues, .resource_limit, .resource_limit, id);
         var mesh = (try buildMeshFromIndexedFaceted(mesh_alloc, faces, error_out)) orelse return null;
         if (affine.reflected) reverseMeshOrientation(&mesh);
         if (!nondegenerateMeshTriangles(mesh) or (!open and !closedMeshHasVolume(mesh))) {
@@ -3505,6 +3551,7 @@ fn mapBodyItemMeshWithBooleans(
             diagnostics.noteDetail(issues, .invalid_geometry, .precision_loss, item.id);
             return error.IncompleteGeometry;
         }
+        if (cut_host) |h| return finishHostMesh(mesh_alloc, openings_index, file, h, item, accum, mesh, placement, issues, quality, error_out, reduced_surface);
         return mesh;
     }
 
@@ -4205,6 +4252,11 @@ fn walkElementGroupedImpl(
                 else => .invalid_geometry,
             };
             const exclude = report.mode == .best_effort and (limited or err != error.OutOfMemory);
+            if (limited and err == error.OutOfMemory) {
+                const flags = opts.internal_product_limit_flags;
+                if (flags[0] != null and flags[0].?.*) observer.limit_detail = .product_scratch_limit;
+                if (flags[1] != null and flags[1].?.*) observer.limit_detail = .product_mesh_limit;
+            }
             if (limited or err == error.OutOfMemory or exclude) observer.abort(reason) else observer.aborted = true;
             if (exclude) observer.finishExcluded() else _ = observer.finish();
             if (observer.aggregation_failed) return error.OutOfMemory;
@@ -4417,7 +4469,12 @@ fn walkElementGroupedCore(
                 continue;
             };
             const retain_linear = bi.transform.isRigid();
-            const built = try @import("swept_disk.zig").build(file, mesh_alloc, alloc, bi.item, if (retain_linear) mapping_mod.Mat4.identity() else bi.transform, sweep_quality, true, &sweep_issues);
+            const built = @import("swept_disk.zig").build(file, mesh_alloc, alloc, bi.item, if (retain_linear) mapping_mod.Mat4.identity() else bi.transform, sweep_quality, true, &sweep_issues) catch |err| {
+                if (observer) |observed| {
+                    if (sweep_issues.retains(.resource_limit, .sweep_intersection_limit)) observed.limit_detail = .sweep_intersection_limit;
+                }
+                return err;
+            };
             if (observer) |observed| observed.item(bi.item.id, if (built != null) (if (sweep_issues.incomplete()) .partial else .complete) else if (sweep_issues.has(.unsupported_item)) .unsupported else .failed, sweep_issues);
             if (built) |value| {
                 var owned = value.mesh;
@@ -7011,6 +7068,22 @@ test "polygonal clipping results cut solids, walls with openings and mapped wall
     defer void_graph_mod.deinitOpeningsIndex(&openings, a);
     const id = mapping_mod.Mat4.identity();
     const wall = file.byId(17).?;
+    // Use the same cuttable host to isolate the display-only handoff.
+    // An opening must never cut a coarsened mesh, even without diagnostics.
+    for ([_]bool{ true, false }) |report| {
+        var met = [_]bool{false};
+        var progress = void_graph_mod.Progress{ .met = &met };
+        openings.getPtr(wall.id).?.progress = &progress;
+        defer openings.getPtr(wall.id).?.progress = null;
+        const item = file.byId(7).?;
+        var issues: diagnostics.Issues = .{};
+        const original = try mapBodyItemMeshWithBooleans(a, &openings, &file, a, item, id, wall, false, id, null, null, null, null, null);
+        var gross = (try finishHostMesh(a, &openings, &file, wall, item, id, original, id, if (report) &issues else null, null, null, 123)).?;
+        defer gross.deinit();
+        try std.testing.expectApproxEqRel(@as(f64, 12), meshSignedVolume6(gross) / 6, 1e-6);
+        try std.testing.expect(met[0] and !progress.cut);
+        try std.testing.expectEqual(report, issues.retains(.opening_fallback, .resource_limit));
+    }
     // Metres to millimetres, mirrored in x and moved.
     var mapped = id;
     mapped.m[0] = -1000;

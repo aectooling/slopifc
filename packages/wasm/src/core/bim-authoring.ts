@@ -16,6 +16,7 @@ export interface IfcWallInput {
   justification?: 'center' | 'left' | 'right'
   name: string
   bodyRgba?: RGBA
+  bodyStyleName?: string
   ownerHistory?: ID
   randomBytes?: Uint8Array
 }
@@ -156,6 +157,7 @@ export interface IfcSlabInput {
   predefinedType?: 'FLOOR' | 'ROOF' | 'LANDING' | 'BASESLAB' | 'NOTDEFINED'
   name: string
   bodyRgba?: RGBA
+  bodyStyleName?: string
   ownerHistory?: ID
   randomBytes?: Uint8Array
 }
@@ -199,6 +201,7 @@ export interface IfcSpaceInput {
   name: string
   longName?: string
   bodyRgba?: RGBA
+  bodyStyleName?: string
   ownerHistory?: ID
   randomBytes?: Uint8Array
 }
@@ -219,6 +222,7 @@ export interface IfcRoofInput {
   slopeDirection?: XY
   name: string
   bodyRgba?: RGBA
+  bodyStyleName?: string
   ownerHistory?: ID
   randomBytes?: Uint8Array
 }
@@ -367,7 +371,7 @@ export interface IfcWallJoinIds {
 export interface IfcGableRoofInput
   extends Pick<
     IfcRoofInput,
-    'storeyId' | 'name' | 'ownerHistory' | 'randomBytes' | 'bodyRgba' | 'thickness' | 'eaveZ'
+    'storeyId' | 'name' | 'ownerHistory' | 'randomBytes' | 'bodyRgba' | 'bodyStyleName' | 'thickness' | 'eaveZ'
   > {
   ridgeStart: XY
   ridgeEnd: XY
@@ -375,7 +379,7 @@ export interface IfcGableRoofInput
   pitchRadians: number
 }
 export type IfcGableRoofUpdate = { roofId: ID } & Partial<
-  Omit<IfcGableRoofInput, 'storeyId' | 'ownerHistory' | 'randomBytes' | 'bodyRgba'>
+  Omit<IfcGableRoofInput, 'storeyId' | 'ownerHistory' | 'randomBytes' | 'bodyRgba' | 'bodyStyleName'>
 >
 export interface IfcGableRoofIds {
   revision: bigint
@@ -572,6 +576,7 @@ export function bimEditor(call: Call, entropy: (n: number, bytes?: Uint8Array) =
                 vec(i.bodyRgba),
                 id(i.ownerHistory),
                 random(80, i.randomBytes),
+                ...(i.bodyStyleName === undefined ? [] : [name(i.bodyStyleName)]),
               ]),
             ),
           copyMutationOptions(options),
@@ -729,6 +734,7 @@ export function bimEditor(call: Call, entropy: (n: number, bytes?: Uint8Array) =
                 vec(i.bodyRgba),
                 id(i.ownerHistory),
                 random(32, i.randomBytes),
+                ...(i.bodyStyleName === undefined ? [] : [name(i.bodyStyleName)]),
               ]),
             ),
           settings,
@@ -808,6 +814,7 @@ export function bimEditor(call: Call, entropy: (n: number, bytes?: Uint8Array) =
                 vec(i.bodyRgba),
                 id(i.ownerHistory),
                 random(32, i.randomBytes),
+                ...(i.bodyStyleName === undefined ? [] : [name(i.bodyStyleName)]),
               ]),
             ),
           settings,
@@ -847,6 +854,7 @@ export function bimEditor(call: Call, entropy: (n: number, bytes?: Uint8Array) =
                 vec(i.bodyRgba),
                 id(i.ownerHistory),
                 random(32, i.randomBytes),
+                ...(i.bodyStyleName === undefined ? [] : [name(i.bodyStyleName)]),
               ]),
             ),
           settings,
@@ -1243,6 +1251,7 @@ export function bimEditor(call: Call, entropy: (n: number, bytes?: Uint8Array) =
           vec(i.bodyRgba),
           id(i.ownerHistory),
           random(32, i.randomBytes),
+          ...(i.bodyStyleName === undefined ? [] : [name(i.bodyStyleName)]),
         ],
         o,
       )

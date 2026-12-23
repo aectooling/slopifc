@@ -32,9 +32,16 @@ their original evidence rather than tracking every subsequent change.
   limitations](internals.md#known-limitations),
   [geometry diagnostics](geometry-diagnostics.md), and
   [swept-disk coverage](swept-disk-geometry.md). Swept disks now support open and
-  closed line/circular-arc rails with mitres and hollow sections. Contradictory
+  closed line/circular-arc rails with mitres and hollow sections, and standalone
+  3D B-spline rails with explicit knots. Contradictory
   composite closure remains a partial-output model diagnostic. Reparameterized
-  segments and other conics/splines remain unsupported; malformed gaps and bends at or below the disk radius fail.
+  segments, other conics and nested splines remain unsupported. Malformed gaps
+  and circular bends at or below the disk radius fail.
+  Standalone surfaces of linear extrusion and revolution accept planar
+  circular generators, including trimmed arcs and connected composite curves.
+  A closed generator joins its last sample to its first. Circular generators
+  for a revolution require a coplanar axis that stays clear of the curve.
+  Sectioned surfaces still require a straight path and matching sampled rows.
   Native tessellation supports a subset of closed `IfcAdvancedBrep` shells.
   See [geometry export](internals.md#geometry-export) for supported faces.
   Grasshopper Brep phase B3 remains deferred.

@@ -12,6 +12,9 @@ pub const Stamp = struct {
     timestamp: []const u8,
     authors: []const []const u8,
     originating_system: []const u8,
+    description: ?[]const []const u8 = null,
+    organizations: ?[]const []const u8 = null,
+    preprocessor_version: ?[]const u8 = null,
 };
 
 fn digits(text: []const u8) !u16 {
@@ -87,14 +90,8 @@ fn validateText(text: []const u8) !void {
     if (length > max_text_length) return error.StringTooLong;
 }
 
-/// Borrow the argument list of a staged FILE_NAME statement for serialization.
-pub fn payload(statement: []const u8) ![]const u8 {
-    var tokens = @import("../parser/step_tokenizer.zig").Tokenizer.init(statement);
-    if (try tokens.next() != .keyword) return error.InvalidHeaderStamp;
-    return @import("../parser/header.zig").readBalancedParens(&tokens);
-}
-
-fn fileName(base: edit.Base) ![]const u8 {
+fn headerRecords(base: edit.Base) ![]const u8 {
+    var description: ?usize = null;
     const source = base.store.source;
     var rest = source[try statementEnd(source)..]; // ISO-10303-21;
     var in_header = false;
@@ -107,7 +104,10 @@ fn fileName(base: edit.Base) ![]const u8 {
         const keyword = first.keyword;
         if (std.ascii.eqlIgnoreCase(keyword, "ENDSEC") or std.ascii.eqlIgnoreCase(keyword, "DATA")) break;
         const end = try statementEnd(rest);
-        if (in_header and std.ascii.eqlIgnoreCase(keyword, "FILE_NAME")) return rest[start..end];
+        if (in_header and std.ascii.eqlIgnoreCase(keyword, "FILE_DESCRIPTION"))
+            description = source.len - rest.len + start;
+        if (in_header and std.ascii.eqlIgnoreCase(keyword, "FILE_NAME"))
+            return source[description orelse (source.len - rest.len + start) .. source.len - rest.len + end];
         if (!in_header and !std.ascii.eqlIgnoreCase(keyword, "HEADER")) break;
         in_header = true;
         rest = rest[end..];
@@ -125,7 +125,16 @@ pub fn stage(o: *edit.EditOverlay, base: edit.Base, stamp: Stamp) !void {
     for (stamp.authors) |author| try validateText(author);
     try validateText(stamp.originating_system);
 
-    const original = try fileName(base);
+    for ([_]?[]const []const u8{ stamp.description, stamp.organizations }) |optional| {
+        if (optional) |items| {
+            if (items.len == 0) return error.InvalidHeaderStamp;
+            for (items) |item| try validateText(item);
+        }
+    }
+    if (stamp.preprocessor_version) |version| try validateText(version);
+
+    // One patch keeps both records atomic across save, undo and repeated stamps.
+    const original = try headerRecords(base);
     const start = @intFromPtr(original.ptr) - @intFromPtr(base.store.owned.ptr);
     const end = start + original.len;
     const previous = o.pending.?.header orelse o.header;
@@ -139,11 +148,68 @@ pub fn stage(o: *edit.EditOverlay, base: edit.Base, stamp: Stamp) !void {
 }
 
 fn writeStamp(w: *std.Io.Writer, statement: []const u8, stamp: Stamp) !void {
+    const split = try statementEnd(statement);
+    if (split == statement.len) {
+        if (stamp.description != null) return error.InvalidHeaderStamp;
+    } else if (stamp.description != null) {
+        try writeFields(w, statement[0..split], stamp, true);
+    } else try w.writeAll(statement[0..split]);
+    var rest = if (split == statement.len) statement else statement[split..];
+    // The reader tolerates extra header records. Keep them byte-for-byte,
+    // including trivia and quoted semicolons, across repeated stamps.
+    while (rest.len != 0) {
+        var tokens = Tokenizer.init(rest);
+        try tokens.skipTrivia();
+        const start = tokens.position();
+        const first = try tokens.next();
+        if (first != .keyword) return error.InvalidHeaderStamp;
+        if (std.ascii.eqlIgnoreCase(first.keyword, "FILE_NAME")) {
+            try w.writeAll(rest[0..start]);
+            return writeFields(w, rest[start..], stamp, false);
+        }
+        const end = try statementEnd(rest);
+        try w.writeAll(rest[0..end]);
+        rest = rest[end..];
+    }
+    return error.InvalidHeaderStamp;
+}
+
+test "stamping preserves intervening header statements and comments" {
+    const middle = "\nFILE_POPULATION('IFC4','A;B',$); /* untouched */\n";
+    const input = "FILE_DESCRIPTION(('old'),'2;1');" ++ middle ++ "FILE_NAME('n','t',('a'),('o'),'v','s','');";
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try writeStamp(&out.writer, input, .{
+        .description = &.{"new"},
+        .authors = &.{"b"},
+        .timestamp = "2008-04-10T14:00:00",
+        .originating_system = "CAD",
+    });
+    try std.testing.expectEqualStrings("FILE_DESCRIPTION(('new'),'2;1');" ++ middle ++ "FILE_NAME('n','2008-04-10T14:00:00',('b'),('o'),'v','CAD','');", out.written());
+}
+
+fn writeList(w: *std.Io.Writer, items: []const []const u8) !void {
+    try w.writeByte('(');
+    for (items, 0..) |item, i| {
+        if (i != 0) try w.writeByte(',');
+        try edit.values.writeStep(.{ .string = item }, w);
+    }
+    try w.writeByte(')');
+}
+
+fn writeFields(w: *std.Io.Writer, statement: []const u8, stamp: Stamp, description: bool) !void {
     var fields = AttrIterator.init(statement);
     var cursor: usize = 0;
-    for (0..7) |index| {
+    for (0..@as(usize, if (description) 2 else 7)) |index| {
         const field = fields.next() orelse return error.InvalidHeaderStamp;
-        if (index != 1 and index != 2 and index != 5) continue;
+        if (description) {
+            if (index != 0) continue;
+        } else switch (index) {
+            1, 2, 5 => {},
+            3 => if (stamp.organizations == null) continue,
+            4 => if (stamp.preprocessor_version == null) continue,
+            else => continue,
+        }
         var tokens = Tokenizer.init(field);
         try tokens.skipTrivia();
         const first = tokens.position();
@@ -156,15 +222,11 @@ fn writeStamp(w: *std.Io.Writer, statement: []const u8, stamp: Stamp) !void {
         const offset = @intFromPtr(field.ptr) - @intFromPtr(statement.ptr);
         try w.writeAll(statement[cursor .. offset + first]);
         switch (index) {
+            0 => try writeList(w, stamp.description.?),
             1 => try edit.values.writeStep(.{ .string = stamp.timestamp }, w),
-            2 => {
-                try w.writeByte('(');
-                for (stamp.authors, 0..) |author, i| {
-                    if (i != 0) try w.writeByte(',');
-                    try edit.values.writeStep(.{ .string = author }, w);
-                }
-                try w.writeByte(')');
-            },
+            2 => try writeList(w, stamp.authors),
+            3 => try writeList(w, stamp.organizations.?),
+            4 => try edit.values.writeStep(.{ .string = stamp.preprocessor_version.? }, w),
             5 => try edit.values.writeStep(.{ .string = stamp.originating_system }, w),
             else => unreachable,
         }

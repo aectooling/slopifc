@@ -250,6 +250,16 @@ Dispose an uncommitted transaction to abort it. `HistoryBytes` is only in
 `MarkSaved` after delivery. Stream saves acknowledge after flushing. With `markSaved: false`, the caller
 owns the returned receipt and can acknowledge after flushing the destination.
 
+`AddQuantitySet` accepts the same request as `AddPropertySet`. Use typed
+length, area, volume, count, mass or time measures to choose the quantity
+class. `FindPropertyByName` and `SetProperty` also work on simple quantities.
+
+```csharp
+model.AddQuantitySet(new([wallId], "Qto_WallBaseQuantities",
+    [new("NetSideArea", IfcEditValue.Typed("IFCAREAMEASURE", IfcEditValue.Real(12.5)))]));
+model.SetProperty(wallId, "Qto_WallBaseQuantities", "NetSideArea", IfcEditValue.Real(13));
+```
+
 `AddStoreys(buildingId, [new("Upper", 3.5)])` returns the added storey IDs in
 `CreatedIds.RowIds`. Elevations are building-local Z offsets in project units.
 Use `IfcProductKind.Space` in `AddProducts` to aggregate an `IfcSpace` under its storey.
@@ -295,6 +305,9 @@ IDs may be invalid after an abort. The bulk byte columns accept constants from
 `IfcProfileKind`, `IfcSweepKind` and `IfcProductKind`. For products and storeys,
 supply one compressed IFC GlobalId per row in `GlobalIds` or the storey
 `globalIds` argument, omitting `RandomBytes`. `PlacementIds` follows row order.
+`IfcBootstrapOptions.GlobalIds` accepts the project ID followed by the site,
+building and storey IDs when `Spatial` is set. Relationship IDs are derived
+from the child IDs.
 
 For concrete IfcElement classes or IfcSpace, specify `IfcProductColumns.TypeNames`
 such as `["IfcPile", "IfcDoor"]`. Optional columns `Tags`, `ObjectTypes`,

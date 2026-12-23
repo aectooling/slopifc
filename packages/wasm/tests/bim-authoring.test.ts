@@ -296,6 +296,29 @@ it('uses reference-line justification, invalidates GUID lookups and reports entr
   }
 })
 
+it('shares named body styles across creation commands without merging different names', async () => {
+  const model = await (await createSlopIfc({ wasmBinary })).open(add(''))
+  try {
+    const body = { bodyStyleName: 'Brick red', bodyRgba: [0.63, 0.29, 0.21, 1] as const }
+    const wall = {
+      storeyId: 17, start: [0, 0] as const, end: [4000, 0] as const,
+      baseZ: 0, thickness: 200, height: 3000, name: 'Wall',
+    }
+    expect(() => model.edit.createWall({ ...wall, bodyStyleName: 'Missing colour' })).toThrow()
+    model.edit.createWall({ ...wall, ...body })
+    model.edit.createSlab({
+      ...body, storeyId: 17, outline: [[0, 0], [4000, 0], [4000, 3000], [0, 3000]],
+      baseZ: -200, thickness: 200, name: 'Floor',
+    })
+    model.edit.createWall({ ...wall, ...body, bodyStyleName: 'Paint' })
+    const styles = [...model.getEntities().byType('IfcSurfaceStyle')]
+    expect(styles.map(style => style.getString('Name')).sort()).toEqual(['Brick red', 'Paint'])
+    expect(model.getEntities().byType('IfcStyledItem').getCount()).toBe(3)
+  } finally {
+    model.close()
+  }
+})
+
 it('inverts a non-orthonormal frame and rejects singular transforms', () => {
   const skew: IfcPlacementFrame = {
     origin: [4, 1, -8],

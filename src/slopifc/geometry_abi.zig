@@ -66,9 +66,16 @@ pub fn decode(options: ?*const Options) error{InvalidOptions}!Decoded {
 }
 
 pub fn fail(err: anyerror) u32 {
+    return failAt(err, null);
+}
+
+fn failAt(err: anyerror, report: ?*const reports.diagnostics.Report) u32 {
     switch (err) {
         error.UnreadableRecord => {},
-        error.GeometryTooLarge => c.setLastError("geometry preparation failed: GeometryTooLarge. Check coordinate range and the 512 MiB render data limit. Adjust GeometryOptions.CurveQuality, select fewer products or use geometry batches.", .{}),
+        error.GeometryTooLarge => if (report != null and report.?.failure_product_id != 0)
+            c.setLastError("geometry preparation failed: GeometryTooLarge for product #{d}. Check per-product work and memory limits. Simplify the geometry or adjust curve quality.", .{report.?.failure_product_id})
+        else
+            c.setLastError("geometry preparation failed: GeometryTooLarge. Check coordinate range, per-product limits and the 512 MiB render data limit. Adjust curve quality, select fewer products or use geometry batches.", .{}),
         else => c.setLastError("geometry preparation failed: {s}", .{@errorName(err)}),
     }
     return switch (err) {
@@ -94,7 +101,10 @@ pub export fn slopifc_geometry_abi_version() u32 {
 pub export fn slopifc_native_geometry_prepare(file: ?*File, options: ?*const Options, cancellation: ?*const std.atomic.Value(u32), out: ?*?*geometry.Result, report_out: ?*?*reports.Owned) u32 {
     if (out) |o| o.* = null;
     if (report_out) |o| o.* = null;
-    prepare(file, options, cancellation, out, report_out) catch |err| return fail(err);
+    prepare(file, options, cancellation, out, report_out) catch |err| {
+        const owned = if (report_out) |ptr| ptr.* else null;
+        return failAt(err, if (owned) |r| &r.report else null);
+    };
     return success();
 }
 

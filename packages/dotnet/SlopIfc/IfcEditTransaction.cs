@@ -7,7 +7,12 @@ public sealed record IfcTypedEntity(string TypeName, IReadOnlyList<IfcEditValue?
 public sealed record IfcSpatialNames(string Site, string Building, string Storey);
 public sealed record IfcBootstrapOwner(string Person, string Organization, string Application,
     string ApplicationIdentifier, string ApplicationVersion, long Timestamp);
-public sealed record IfcHeaderStamp(string Timestamp, IReadOnlyList<string>? Authors = null, string? OriginatingSystem = null);
+public sealed record IfcHeaderStamp(string Timestamp, IReadOnlyList<string>? Authors = null, string? OriginatingSystem = null)
+{
+    public IReadOnlyList<string>? Description { get; init; }
+    public IReadOnlyList<string>? Organizations { get; init; }
+    public string? PreprocessorVersion { get; init; }
+}
 
 public sealed record IfcBootstrapOptions(string ProjectName)
 {
@@ -15,6 +20,8 @@ public sealed record IfcBootstrapOptions(string ProjectName)
     public IfcSpatialNames? Spatial { get; init; }
     public IfcBootstrapOwner? Owner { get; init; }
     public IfcHeaderStamp? Header { get; init; }
+    /// <summary>Project ID followed by site, building and storey IDs when Spatial is set. Omit RandomBytes.</summary>
+    public IReadOnlyList<string>? GlobalIds { get; init; }
     public byte[]? RandomBytes { get; init; }
 }
 
@@ -218,21 +225,24 @@ public sealed partial class IfcEditModel
         using var lease = Lease();
         using var cancellation = new EditCancellation(cancellationToken);
         using var inputs = new EditInputs();
+        var ids = BuilderIds(options.Spatial is null ? 1 : 4, options.RandomBytes, options.GlobalIds);
         var native = new EditBootstrap
         {
             Header = EditHeader.For<EditBootstrap>(), ProjectName = inputs.Text(options.ProjectName),
             Flags = (options.Spatial is null ? 0u : 1u) | (options.Owner is null ? 0u : 2u) |
                 (options.Header is null ? 0u : 4u) | (options.LengthPrefix is null ? 0u : 8u) |
-                (options.RandomBytes is null ? 0u : 16u),
+                ids.Flags,
             LengthPrefix = inputs.Text(options.LengthPrefix?.ToUpperInvariant()),
             Site = inputs.Text(options.Spatial?.Site), Building = inputs.Text(options.Spatial?.Building), Storey = inputs.Text(options.Spatial?.Storey),
             Person = inputs.Text(options.Owner?.Person), Organization = inputs.Text(options.Owner?.Organization),
             Application = inputs.Text(options.Owner?.Application), ApplicationIdentifier = inputs.Text(options.Owner?.ApplicationIdentifier),
             ApplicationVersion = inputs.Text(options.Owner?.ApplicationVersion), OwnerTimestamp = options.Owner?.Timestamp ?? 0,
+            Fields = options.Header is { } stamp ? HeaderFields(inputs, stamp) : default,
             HeaderStamp = options.Header is { } header ? HeaderInput(inputs, header) : default,
-            Random = inputs.Pin(options.RandomBytes),
+            Random = inputs.Pin(ids.Bytes),
         };
         var operation = Options(cancellation, expectedRevision);
+        if (native.Fields.Flags != 0) native.HeaderStamp.Header.AbiVersion = 2;
         var status = EditNative.Bootstrap(handle, &native, &operation, out var result, out var error);
         return Mutation(status, result, error, cancellationToken, created: true);
     }
@@ -244,11 +254,22 @@ public sealed partial class IfcEditModel
         using var lease = Lease();
         using var cancellation = new EditCancellation(cancellationToken);
         using var inputs = new EditInputs();
-        var input = HeaderInput(inputs, stamp);
+        var input = new ExtendedHeaderStamp { Prefix = HeaderInput(inputs, stamp), Fields = HeaderFields(inputs, stamp) };
+        input.Prefix.Header = EditHeader.For<ExtendedHeaderStamp>();
+        if (input.Fields.Flags != 0) input.Prefix.Header.AbiVersion = 2;
         var operation = Options(cancellation, expectedRevision);
-        var status = EditNative.StampHeader(handle, &input, &operation, out var result, out var error);
+        var status = EditNative.StampHeader(handle, &input.Prefix, &operation, out var result, out var error);
         return Mutation(status, result, error, cancellationToken);
     }
+
+    private static EditHeaderFields HeaderFields(EditInputs inputs, IfcHeaderStamp stamp) => new()
+    {
+        Flags = (stamp.Description is null ? 0u : 1u) | (stamp.Organizations is null ? 0u : 2u) |
+            (stamp.PreprocessorVersion is null ? 0u : 4u),
+        Description = inputs.Pin(stamp.Description?.Select(inputs.Text).ToArray()),
+        Organizations = inputs.Pin(stamp.Organizations?.Select(inputs.Text).ToArray()),
+        PreprocessorVersion = inputs.Text(stamp.PreprocessorVersion),
+    };
 
     private static EditHeaderStamp HeaderInput(EditInputs inputs, IfcHeaderStamp stamp) => new()
     {

@@ -48,7 +48,7 @@ const DecodeError = error{ OutOfMemory, MalformedValue };
 /// Commands by their wire name, in opcode order (opcode = index + 1).
 pub const commands = .{ .create_straight_wall = b.createStraightWall, .place_hosted_window = b.placeHostedWindow, .update_wall = b.updateWall, .update_hosted_window = b.updateHostedWindow, .create_storey = site.createStorey, .update_storey = site.updateStorey, .create_grid = site.createGrid, .update_grid = site.updateGrid, .create_slab = shell.createSlab, .update_slab = shell.updateSlab, .add_slab_void = shell.addSlabVoid, .place_hosted_door = b.placeHostedDoor, .update_hosted_door = b.updateHostedDoor, .create_space = shell.createSpace, .update_space = shell.updateSpace, .create_roof = shell.createRoof, .update_roof = shell.updateRoof, .create_curtain_wall = site.createCurtainWall, .update_curtain_wall = site.updateCurtainWall, .join_walls = b.joinWalls, .unjoin_wall = b.unjoinWall, .create_gable_roof = shell.createGableRoof, .update_gable_roof = shell.updateGableRoof, .clip_wall_to_roof = b.clipWallToRoof, .unclip_wall = b.unclipWall };
 pub const command_names = @typeInfo(@TypeOf(commands)).@"struct".field_names;
-const FieldReader = struct { offset: u16, codec: u8 };
+const FieldReader = struct { offset: u16, codec: u8, trailing: bool };
 const Decoder = *const fn (std.mem.Allocator, V, [*]u8) DecodeError!void;
 fn reader(comptime T: type, comptime default: ?T, comptime binary: bool) Decoder {
     return struct {
@@ -95,13 +95,21 @@ fn fieldsFor(comptime T: type) []const FieldReader {
     @setEvalBranchQuota(10000);
     const info = @typeInfo(T).@"struct";
     var fields: [info.field_names.len]FieldReader = undefined;
-    for (info.field_names, 0..) |name, i| fields[i] = .{ .offset = @offsetOf(T, name), .codec = @intCast(std.mem.indexOfScalar(Decoder, decoders, fieldDecoder(T, i)).?) };
+    for (info.field_names, 0..) |name, i| fields[i] = .{
+        .offset = @offsetOf(T, name),
+        .codec = @intCast(std.mem.indexOfScalar(Decoder, decoders, fieldDecoder(T, i)).?),
+        // Older ABI v1 callers end their tuple at random_bytes.
+        .trailing = std.mem.eql(u8, name, "body_style_name"),
+    };
     const result = fields;
     return &result;
 }
 noinline fn readFields(a: std.mem.Allocator, v: V, result: [*]u8, fields: []const FieldReader) DecodeError!void {
-    if (v != .list or v.list.len != fields.len) return error.MalformedValue;
-    for (fields, v.list) |field, item| try decoders[field.codec](a, item, result + field.offset);
+    if (v != .list or v.list.len > fields.len) return error.MalformedValue;
+    for (fields, 0..) |field, i| {
+        const item: V = if (i < v.list.len) v.list[i] else if (field.trailing) .omitted else return error.MalformedValue;
+        try decoders[field.codec](a, item, result + field.offset);
+    }
 }
 
 const Output = struct {

@@ -12,12 +12,12 @@ const ref = ctx.ref;
 const real = ctx.real;
 const Kind = enum { slab, space, roof };
 const slab_types = enum { FLOOR, ROOF, LANDING, BASESLAB, NOTDEFINED };
-pub const SlabInput = struct { storey_id: u64, outline: Ring, voids: []const Ring = &.{}, base_z: f64, thickness: f64, predefined_type: slab_types = .FLOOR, name: []const u8, body_rgba: ?Color = null, owner_history: ?u64 = null, random_bytes: []const u8 };
+pub const SlabInput = struct { storey_id: u64, outline: Ring, voids: []const Ring = &.{}, base_z: f64, thickness: f64, predefined_type: slab_types = .FLOOR, name: []const u8, body_rgba: ?Color = null, owner_history: ?u64 = null, random_bytes: []const u8, body_style_name: ?[]const u8 = null };
 pub const SlabUpdate = struct { slab_id: u64, outline: ?Ring = null, voids: ?[]const Ring = null, base_z: ?f64 = null, thickness: ?f64 = null, name: ?[]const u8 = null };
 pub const SlabVoidInput = struct { slab_id: u64, void_ring: Ring };
-pub const SpaceInput = struct { storey_id: u64, outline: Ring, base_z: f64 = 0, height: f64, name: []const u8, long_name: ?[]const u8 = null, body_rgba: ?Color = null, owner_history: ?u64 = null, random_bytes: []const u8 };
+pub const SpaceInput = struct { storey_id: u64, outline: Ring, base_z: f64 = 0, height: f64, name: []const u8, long_name: ?[]const u8 = null, body_rgba: ?Color = null, owner_history: ?u64 = null, random_bytes: []const u8, body_style_name: ?[]const u8 = null };
 pub const SpaceUpdate = struct { space_id: u64, outline: ?Ring = null, base_z: ?f64 = null, height: ?f64 = null, name: ?[]const u8 = null, long_name: ?[]const u8 = null };
-pub const RoofInput = struct { storey_id: u64, outline: Ring, eave_z: f64, thickness: f64, pitch_radians: f64 = 0, slope_direction: XY = .{ 1, 0 }, name: []const u8, body_rgba: ?Color = null, owner_history: ?u64 = null, random_bytes: []const u8 };
+pub const RoofInput = struct { storey_id: u64, outline: Ring, eave_z: f64, thickness: f64, pitch_radians: f64 = 0, slope_direction: XY = .{ 1, 0 }, name: []const u8, body_rgba: ?Color = null, owner_history: ?u64 = null, random_bytes: []const u8, body_style_name: ?[]const u8 = null };
 pub const RoofUpdate = struct { roof_id: u64, outline: ?Ring = null, eave_z: ?f64 = null, thickness: ?f64 = null, pitch_radians: ?f64 = null, slope_direction: ?XY = null, name: ?[]const u8 = null };
 
 const Geometry = struct { outline: Ring, voids: []const Ring = &.{}, z: f64, depth: f64, pitch: f64 = 0, ascent: XY = .{ 1, 0 } };
@@ -126,29 +126,29 @@ fn writeGeometry(g: *const Graph, context: ctx.Context, p: ?Product, s: Geometry
     const at = if (p) |old| try c.changePlacement(g, old.id, context.placement, axis, old.shared_at) else try g.create("IFCLOCALPLACEMENT", &.{ ref(context.placement), ref(axis) });
     return .{ .rep = rep, .at = at };
 }
-fn create(g: *const Graph, k: Kind, storey: u64, name: []const u8, owner: ?u64, bytes: []const u8, s: Geometry, rgba: ?Color, tail: []const V) !SingleId {
+fn create(g: *const Graph, k: Kind, storey: u64, name: []const u8, owner: ?u64, bytes: []const u8, s: Geometry, rgba: ?Color, style_name: ?[]const u8, tail: []const V) !SingleId {
     @branchHint(.cold);
     errdefer g.o.?.abort();
     if (!g.isA(storey, "IFCBUILDINGSTOREY")) return error.InvalidContainer;
     const context = try ctx.resolveWithOwner(g, storey, owner);
     try deps.products.checkGuids(g.o.?, g.base, bytes, 1, 2);
-    const shape = try writeGeometry(g, context, null, s, if (rgba) |col| &.{try c.style(g, col)} else &.{});
+    const shape = try writeGeometry(g, context, null, s, try c.bodyStyles(g, rgba, style_name));
     const id = try c.createProduct(g, entity(k), c.gid(bytes, 0), context.owner_history, name, shape.at, shape.rep, tail);
     try c.group(g, k == .space, bytes, 1, context.owner_history, storey, id);
     return .{ .id = id };
 }
 pub fn createSlab(g: *const Graph, i: SlabInput) !SingleId {
     @branchHint(.cold);
-    return create(g, .slab, i.storey_id, i.name, i.owner_history, i.random_bytes, .{ .outline = i.outline, .voids = i.voids, .z = i.base_z, .depth = i.thickness }, i.body_rgba, &.{ .omitted, .{ .enumeration = @tagName(i.predefined_type) } });
+    return create(g, .slab, i.storey_id, i.name, i.owner_history, i.random_bytes, .{ .outline = i.outline, .voids = i.voids, .z = i.base_z, .depth = i.thickness }, i.body_rgba, i.body_style_name, &.{ .omitted, .{ .enumeration = @tagName(i.predefined_type) } });
 }
 pub fn createSpace(g: *const Graph, i: SpaceInput) !SingleId {
     @branchHint(.cold);
     if (i.long_name) |s| try deps.authoring.validateName(g.base.schema, s);
-    return create(g, .space, i.storey_id, i.name, i.owner_history, i.random_bytes, .{ .outline = i.outline, .z = i.base_z, .depth = i.height }, i.body_rgba, &.{ if (i.long_name) |s| ctx.str(s) else .omitted, .{ .enumeration = "ELEMENT" }, if (g.base.schema == .ifc2x3) .{ .enumeration = "INTERNAL" } else .omitted, real(i.base_z) });
+    return create(g, .space, i.storey_id, i.name, i.owner_history, i.random_bytes, .{ .outline = i.outline, .z = i.base_z, .depth = i.height }, i.body_rgba, i.body_style_name, &.{ if (i.long_name) |s| ctx.str(s) else .omitted, .{ .enumeration = "ELEMENT" }, if (g.base.schema == .ifc2x3) .{ .enumeration = "INTERNAL" } else .omitted, real(i.base_z) });
 }
 pub fn createRoof(g: *const Graph, i: RoofInput) !SingleId {
     @branchHint(.cold);
-    return create(g, .roof, i.storey_id, i.name, i.owner_history, i.random_bytes, .{ .outline = i.outline, .z = i.eave_z, .depth = i.thickness, .ascent = i.slope_direction, .pitch = i.pitch_radians }, i.body_rgba, &.{ .omitted, roofType(i.pitch_radians) });
+    return create(g, .roof, i.storey_id, i.name, i.owner_history, i.random_bytes, .{ .outline = i.outline, .z = i.eave_z, .depth = i.thickness, .ascent = i.slope_direction, .pitch = i.pitch_radians }, i.body_rgba, i.body_style_name, &.{ .omitted, roofType(i.pitch_radians) });
 }
 fn update(g: *const Graph, p: Product, name: ?[]const u8, changed: bool) !SingleId {
     @branchHint(.cold);
@@ -213,7 +213,7 @@ pub fn updateRoof(g: *const Graph, i: RoofUpdate) !SingleId {
 }
 
 const Ids = @import("bim_wall.zig").Ids;
-pub const GableRoofInput = struct { storey_id: u64, ridge_start: XY, ridge_end: XY, span: f64, eave_z: f64, thickness: f64, pitch_radians: f64, name: []const u8, body_rgba: ?Color = null, owner_history: ?u64 = null, random_bytes: []const u8 };
+pub const GableRoofInput = struct { storey_id: u64, ridge_start: XY, ridge_end: XY, span: f64, eave_z: f64, thickness: f64, pitch_radians: f64, name: []const u8, body_rgba: ?Color = null, owner_history: ?u64 = null, random_bytes: []const u8, body_style_name: ?[]const u8 = null };
 pub const GableRoofUpdate = struct { roof_id: u64, ridge_start: ?XY = null, ridge_end: ?XY = null, span: ?f64 = null, eave_z: ?f64 = null, thickness: ?f64 = null, pitch_radians: ?f64 = null, name: ?[]const u8 = null };
 pub const Gable = struct { roof_id: u64, storey_id: u64, ridge_start: XY, ridge_end: XY, span: f64, eave_z: f64, thickness: f64, pitch_radians: f64, slab_ids: [2]u64, shared_placement: bool };
 const slope_frame: ctx.Transform = .{ .axes = .{ .{ 0, 1, 0 }, .{ 0, 0, 1 }, .{ 1, 0, 0 } } };
@@ -298,7 +298,7 @@ noinline fn writeGable(g: *const Graph, i: GableRoofInput, old: ?Gable) !Ids {
     const axis = try c.axis3(g, f.origin, f.x);
     const at = if (old) |o| try c.changePlacement(g, o.roof_id, context.placement, axis, o.shared_placement) else try g.create("IFCLOCALPLACEMENT", &.{ ref(context.placement), ref(axis) });
     const roof = if (old) |o| o.roof_id else try c.createProduct(g, "IFCROOF", c.gid(i.random_bytes, 0), owner, i.name, at, 0, &.{ .omitted, .{ .enumeration = "GABLE_ROOF" } });
-    const color: []const V = if (i.body_rgba) |col| &.{try c.style(g, col)} else &.{};
+    const color: []const V = try c.bodyStyles(g, i.body_rgba, i.body_style_name);
     var ids: [2]u64 = undefined;
     const half = i.span / 2;
     for (&ids, 0..) |*id, k| {

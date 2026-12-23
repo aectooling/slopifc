@@ -164,12 +164,15 @@ export interface IfcCreateModelOptions {
   timestamp?: string
 }
 
-/** STEP FILE_NAME fields to update explicitly. */
+/** STEP FILE_DESCRIPTION and FILE_NAME fields to update explicitly. */
 export interface IfcHeaderStamp {
   /** Extended ISO 8601 calendar date and time with seconds and an optional time zone. */
   timestamp: string
   authors: readonly string[]
   originatingSystem: string
+  description?: readonly string[]
+  organizations?: readonly string[]
+  preprocessorVersion?: string
 }
 
 export type IfcLengthPrefix =
@@ -195,6 +198,8 @@ export interface IfcBootstrapOptions extends IfcMutationOptions {
   /** Required in IFC2X3. When supplied, creates owner records for every rooted entity. */
   owner?: IfcBootstrapOwner
   headerStamp?: IfcHeaderStamp
+  /** Project ID followed by site, building and storey IDs when spatial is set. Omit randomBytes. */
+  globalIds?: readonly string[]
   /** Exactly 16 bytes for a project, or 112 with a spatial tree. Defaults to crypto.getRandomValues. */
   randomBytes?: Uint8Array
 }
@@ -409,6 +414,10 @@ export type IfcDeleteOptions = IfcMutationOptions & {
 export type IfcCreateAttributes = readonly EditValue[] | Readonly<Record<string, EditValue>>
 
 export interface IfcBulkBuilders {
+  /** Append storeys to an existing IfcBuilding and return their Express IDs in input order. */
+  addStoreys(building: bigint | number, storeys: readonly IfcStorey[], options?: IfcAddStoreysOptions): BigUint64Array
+  /** Append storeys and return both the storeys and their local placements. */
+  addStoreysWithPlacements(building: bigint | number, storeys: readonly IfcStorey[], options?: IfcAddStoreysOptions): { storeyIDs: BigUint64Array; placementIDs: BigUint64Array }
   /** Append a batch of geometry representation items in one undoable transaction. */
   addTriangleMeshes(columns: IfcTriangleMeshColumns, options?: IfcTriangleMeshOptions): IfcTriangleMeshResult
   /** Append extruded or revolved parametric-profile solids, one per row, in one undoable transaction. */
@@ -437,17 +446,13 @@ export interface IfcPropertyEditor extends IfcBulkBuilders, IfcNamedEditor, IfcB
   createTyped(type: string, attributes: IfcCreateAttributes, options?: IfcMutationOptions): bigint
   /** Create a project, units, contexts and an optional spatial tree in one transaction. */
   bootstrap(options: IfcBootstrapOptions): IfcBootstrapResult
-  /** Append storeys to an existing IfcBuilding and return their Express IDs in input order. */
-  addStoreys(building: bigint | number, storeys: readonly IfcStorey[], options?: IfcAddStoreysOptions): BigUint64Array
-  /** Append storeys and return both the storeys and their local placements. */
-  addStoreysWithPlacements(building: bigint | number, storeys: readonly IfcStorey[], options?: IfcAddStoreysOptions): { storeyIDs: BigUint64Array; placementIDs: BigUint64Array }
   /** Stage geometry, occurrence and containment in a single transaction. */
   createPlacedProduct(product: IfcPlacedProduct, options?: IfcMutationOptions): bigint
   /** Preview an atomic, schema-aware deletion without publishing it. */
   previewProductDelete(ids: readonly (number | bigint)[], options?: IfcMutationOptions): IfcProductDeletePlan
   /** Remove the selected products and safely unlink their dependencies. */
   removeProducts(ids: readonly (number | bigint)[], options?: IfcMutationOptions): bigint
-  /** Update the FILE_NAME timestamp, authors and originating system in one transaction. */
+  /** Update FILE_NAME and optional FILE_DESCRIPTION fields in one transaction. */
   stampHeader(stamp: IfcHeaderStamp, options?: IfcMutationOptions): void
   /** Resolve an existing OwnerHistory ID or create/reuse one for the given user and application. */
   ensureOwnerHistory(request: IfcOwnerHistory, options?: IfcMutationOptions): bigint

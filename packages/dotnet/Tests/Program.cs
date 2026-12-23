@@ -181,6 +181,9 @@ try
     {
         edit.SetAttribute(20, "Name", IfcEditValue.Text("Renamed wall"));
         edit.AddPropertySet(new([20], "Smoke", [new("Status", IfcEditValue.Typed("IFCLABEL", IfcEditValue.Text("Checked")))]));
+        edit.AddQuantitySet(new([20], "Qto_Smoke", [new("Area", IfcEditValue.Typed("IFCAREAMEASURE", IfcEditValue.Real(120)))]));
+        Check(edit.FindPropertyByName(20, "Qto_Smoke", "Area") is { Inherited: false }, "named quantity lookup");
+        edit.SetProperty(20, "Qto_Smoke", "Area", IfcEditValue.Real(125));
         Throws<IfcReferencedEntityException>(() => edit.Delete([20]));
         var saved = edit.Save(output);
         var written = File.ReadAllBytes(output);
@@ -190,6 +193,8 @@ try
     using var reopened = IfcModel.Open(output);
     Check(reopened.Find(20)!.Value.GetAttribute(2).Text == "Renamed wall", "saved attribute edit");
     Check(reopened.QueryType("IfcPropertySet").Any(set => set.GetAttribute(2).Text == "Smoke"), "saved property set");
+    Check(reopened.QueryType("IfcQuantityArea").Any(q => q.GetAttribute("Name").Text == "Area" &&
+        q.GetAttribute("AreaValue").Real == 125), "saved quantity edit");
 }
 finally { File.Delete(output); }
 
@@ -705,8 +710,11 @@ void CheckProductColumns()
 {
     // Extended product columns preserve IFC types, optional attributes and representation maps.
     using (var live = IfcEditModel.Create(IfcEditSchema.Ifc4,
-        new IfcBootstrapOptions("Columns") { Spatial = new("Site", "Building", "Ground") }, out var seed))
+        new IfcBootstrapOptions("Columns") { Spatial = new("Site", "Building", "Ground"),
+            GlobalIds = ["0000000000000000000001", "0000000000000000000002", "0000000000000000000003", "0000000000000000000004"] }, out var seed))
     {
+        Check(live.Find(seed.Project)!.Value.GlobalId == "0000000000000000000001" &&
+            live.Find(seed.Storey)!.Value.GlobalId == "0000000000000000000004", "bootstrap GlobalIds");
         var solid = live.AddSweptSolids(new()
         {
             ProfileKinds = [IfcProfileKind.Rectangle], ProfileParameters = [1, 2, 0, 0],

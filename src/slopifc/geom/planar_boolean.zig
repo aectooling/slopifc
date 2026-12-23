@@ -714,6 +714,12 @@ fn arrange(a: A, budget: *Budget, tolerance: Tolerance, left: []const Solid, rig
     defer arena.deinit();
     var state: Arrangement = .{ .a = arena.allocator(), .passing = .init(budget.scratch), .budget = budget, .tolerance = tolerance, .op = op, .purpose = purpose, .boundary = faces };
     defer state.passing.deinit();
+    // Keep the large, growing arrays outside the arena so replacement
+    // buffers release their predecessors against the same byte limit.
+    defer state.uses.deinit(budget.scratch);
+    defer state.spare.deinit(budget.scratch);
+    defer state.planes.deinit(budget.scratch);
+    defer state.regions.deinit(budget.scratch);
     const solid = (try state.run(left, right)) orelse return null;
     return .{ .verts = try a.dupe(V, solid.verts), .tris = try a.dupe(Tri, solid.tris) };
 }
@@ -920,7 +926,7 @@ const Plane = struct {
 };
 
 const Face = struct { ids: Tri, plane: u32 = none };
-/// A closed operand: a range of `faces` on the left (0) or right (1) side.
+/// A contiguous batch of faces on the left (0) or right (1) side.
 const Part = struct { side: u1, first: usize, last: usize, box: Box };
 /// One segment as it lies in one plane. `turns` counts how often each side's
 /// face outline runs from `lo` to `hi`.
@@ -1038,6 +1044,24 @@ const Arrangement = struct {
 
     /// Null when the only solid on the left can stay as it is.
     fn run(self: *Arrangement, left: []const Solid, right: []const Solid) Error!?Solid {
+        var vertices: usize = 0;
+        var triangles: usize = 0;
+        for ([_][]const Solid{ left, right }) |side| for (side) |s| {
+            vertices +|= s.verts.len;
+            triangles = std.math.add(usize, triangles, s.tris.len) catch return error.GeometryTooLarge;
+        };
+        // Arena growth would retain every previous backing array.
+        if (triangles > 1024) {
+            // A closed triangle mesh usually has about half as many welded
+            // vertices as faces. Triangle soups can supply six times that
+            // many raw points. Let disconnected shells grow as necessary.
+            const estimate = @min(vertices, triangles / 2 + 1024);
+            const cells = std.math.cast(u32, estimate) orelse return error.GeometryTooLarge;
+            try self.faces.ensureTotalCapacityPrecise(self.a, triangles);
+            try self.points.ensureTotalCapacityPrecise(self.a, estimate);
+            try self.chain.ensureTotalCapacityPrecise(self.a, estimate);
+            try self.cells.ensureTotalCapacity(self.a, cells);
+        }
         for ([_][]const Solid{ left, right }) |side| for (side) |s| for (s.verts) |p| {
             self.cell = greater(self.cell, 64 * self.tolerance.at(p));
         };
@@ -1063,6 +1087,9 @@ const Arrangement = struct {
         }
         if (!try self.consistent()) return error.BooleanOperationFailed;
         if (self.purpose == .cut and !self.changed) return null;
+        // The final sort is complete. Reuse its budget for triangulation.
+        self.spare.deinit(self.budget.scratch);
+        self.spare = .empty;
         return try self.build();
     }
 
@@ -1110,7 +1137,7 @@ const Arrangement = struct {
     fn admit(self: *Arrangement, solid: Solid, side: u1) Error!void {
         const ids = try self.a.alloc(u32, solid.verts.len);
         for (solid.verts, ids) |p, *id| id.* = try self.weld(p);
-        const first = self.faces.items.len;
+        var first = self.faces.items.len;
         var box: Box = .{};
         for (solid.tris) |t| {
             const f = Tri{ ids[t[0]], ids[t[1]], ids[t[2]] };
@@ -1119,8 +1146,15 @@ const Arrangement = struct {
             if (f[0] == f[1] or f[1] == f[2] or f[2] == f[0]) continue;
             for (f) |id| box.add(self.points.items[id]);
             try self.faces.append(self.a, .{ .ids = f });
+            // A winding ray need only visit nearby patches of a large mesh.
+            // Keep source order and the same per-triangle inclusion rules.
+            if (self.faces.items.len - first == 64) {
+                try self.parts.append(self.a, .{ .side = side, .first = first, .last = self.faces.items.len, .box = box });
+                first = self.faces.items.len;
+                box = .{};
+            }
         }
-        try self.parts.append(self.a, .{ .side = side, .first = first, .last = self.faces.items.len, .box = box });
+        if (first != self.faces.items.len) try self.parts.append(self.a, .{ .side = side, .first = first, .last = self.faces.items.len, .box = box });
     }
 
     /// Largest triangles first, so slivers follow a well defined plane.
@@ -1136,6 +1170,8 @@ const Arrangement = struct {
             }
         };
         var ranked: std.ArrayList(Ranked) = .empty;
+        defer ranked.deinit(self.budget.scratch);
+        try ranked.ensureTotalCapacityPrecise(self.budget.scratch, self.faces.items.len);
         const pts = self.points.items;
         for (self.faces.items, 0..) |f, i| {
             const corners = [3]V{ pts[f.ids[0]], pts[f.ids[1]], pts[f.ids[2]] };
@@ -1145,7 +1181,7 @@ const Arrangement = struct {
             for (0..3) |k| flat = flat or self.tolerance.between(corners[k], corners[(k + 1) % 3], corners[(k + 2) % 3], 1);
             // Faces that are only a line within the tolerance still hold their
             // neighbours together. They join a plane of those where possible.
-            try ranked.append(self.a, .{
+            try ranked.append(self.budget.scratch, .{
                 .flat = flat,
                 .area = vec.length(n),
                 .face = @intCast(i),
@@ -1165,7 +1201,7 @@ const Arrangement = struct {
                 }
             } else {
                 f.plane = @intCast(self.planes.items.len);
-                try self.planes.append(self.a, .{ .normal = r.normal, .origin = pts[f.ids[0]] });
+                try self.planes.append(self.budget.scratch, .{ .normal = r.normal, .origin = pts[f.ids[0]] });
             }
         }
     }
@@ -1174,7 +1210,8 @@ const Arrangement = struct {
     /// instead of comparing.
     fn sortUses(self: *Arrangement, comptime keys: [3]enum { lo, hi, plane }) Error!void {
         const count = self.uses.items.len;
-        try self.spare.resize(self.a, count);
+        try self.spare.ensureTotalCapacityPrecise(self.budget.scratch, count);
+        self.spare.items.len = count;
         inline for (keys) |key| {
             const name = @tagName(key);
             const limit = if (key == .plane) self.planes.items.len else self.points.items.len;
@@ -1194,7 +1231,7 @@ const Arrangement = struct {
 
     fn addUse(self: *Arrangement, from: u32, to: u32, plane: u32, turns: [2]i32) Error!void {
         if (from == to) return;
-        try self.uses.append(self.a, if (from < to)
+        try self.uses.append(self.budget.scratch, if (from < to)
             .{ .lo = from, .hi = to, .plane = plane, .turns = turns }
         else
             .{ .lo = to, .hi = from, .plane = plane, .turns = .{ -turns[0], -turns[1] } });
@@ -1202,7 +1239,7 @@ const Arrangement = struct {
 
     /// Edges between coplanar triangles of a solid cancel, diagonals included.
     fn outline(self: *Arrangement) Error!void {
-        try self.uses.ensureTotalCapacityPrecise(self.a, 3 * self.faces.items.len);
+        try self.uses.ensureTotalCapacityPrecise(self.budget.scratch, 3 * self.faces.items.len);
         const seen = try self.a.alloc([2]bool, self.planes.items.len);
         @memset(seen, .{ false, false });
         const pts = self.points.items;
@@ -1308,7 +1345,7 @@ const Arrangement = struct {
                 if (boxes[p].overlaps(boxes[q])) try tracer.trace(@min(p, q), @max(p, q));
             }
         }
-        try self.uses.appendSlice(self.a, tracer.found.items);
+        try self.uses.appendSlice(self.budget.scratch, tracer.found.items);
     }
 
     /// Split segments at crossings and at every point they pass within the
@@ -1335,6 +1372,7 @@ const Arrangement = struct {
         const pts = self.points.items;
         // The planes through each point, in order.
         var on: std.ArrayList([2]u32) = .empty;
+        defer on.deinit(self.budget.scratch);
         for (self.planes.items, 0..) |*plane, i| {
             if (plane.first == plane.last) continue;
             const near = self.tolerance.grow(plane.box, 0x1p-23);
@@ -1343,7 +1381,7 @@ const Arrangement = struct {
             for (range) |c| {
                 const p = pts[c.id];
                 if (self.tolerance.on(p, plane)) {
-                    try on.append(self.a, .{ c.id, @intCast(i) });
+                    try on.append(self.budget.scratch, .{ c.id, @intCast(i) });
                 } else if (!self.budget.narrow and plane.blurs(p)) self.budget.narrow = true;
             }
         }
@@ -1369,7 +1407,7 @@ const Arrangement = struct {
                 if (others[0] != plane) continue;
                 while (i < count and self.uses.items[i].lo == lo and self.uses.items[i].hi == hi and self.uses.items[i].plane < plane) i += 1;
                 if (i < count and self.uses.items[i].lo == lo and self.uses.items[i].hi == hi and self.uses.items[i].plane == plane) continue;
-                try self.uses.append(self.a, .{ .lo = lo, .hi = hi, .plane = plane });
+                try self.uses.append(self.budget.scratch, .{ .lo = lo, .hi = hi, .plane = plane });
             }
             while (i < count and self.uses.items[i].lo == lo and self.uses.items[i].hi == hi) i += 1;
         }
@@ -1634,14 +1672,14 @@ const Arrangement = struct {
         std.mem.sort(Outer, outers.items, {}, Outer.before);
 
         const outside: u32 = @intCast(self.regions.items.len);
-        try self.regions.append(self.a, .{});
+        try self.regions.append(self.budget.scratch, .{});
         const region = try a.alloc(u32, areas.items.len);
         @memset(region, none);
         const pending = none - 1;
         for (outers.items) |outer| region[cycle[nodes.items[outer.node].last]] = pending;
         for (region, areas.items) |*r, area| if (r.* != pending) {
             r.* = @intCast(self.regions.items.len);
-            try self.regions.append(self.a, .{ .area = area });
+            try self.regions.append(self.budget.scratch, .{ .area = area });
         };
         try self.budget.chargePairs(outers.items.len, uses.len);
         for (outers.items) |outer| {
@@ -1890,6 +1928,7 @@ const Arrangement = struct {
         const u = (k + 1) % 3;
         const w = (k + 2) % 3;
         var result: Sample = .{};
+        try self.budget.charge(self.parts.items.len);
         for (self.parts.items) |part| {
             if (point[u] < part.box.lo[u] or point[u] > part.box.hi[u] or point[w] < part.box.lo[w] or point[w] > part.box.hi[w]) continue;
             if (if (forward) part.box.hi[k] < point[k] - slack else part.box.lo[k] > point[k] + slack) continue;
@@ -2541,6 +2580,29 @@ fn testPrism(a: A, sides: u32, size: V) !Solid {
         try tris.appendSlice(a, &.{ .{ k, n, n + sides }, .{ k, n + sides, k + sides } });
     }
     return .{ .verts = verts, .tris = tris.items };
+}
+
+test "winding rays skip disjoint patches of the same tessellation" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var budget: Budget = .{ .scratch = a };
+    var state: Arrangement = .{ .a = a, .passing = .init(a), .budget = &budget, .tolerance = .finest, .cell = 1e-8, .op = .subtract, .purpose = .cut };
+    const body = try testBox(a, @splat(0), @splat(1));
+    const remote = try testBox(a, @splat(20), @splat(21));
+    const verts = try std.mem.concat(a, V, &.{ body.verts, remote.verts });
+    const tris = try a.alloc(Tri, body.tris.len + 256);
+    @memcpy(tris[0..body.tris.len], body.tris);
+    for (tris[body.tris.len..], 0..) |*t, i| {
+        for (t, remote.tris[i % remote.tris.len]) |*id, j| id.* = j + @as(u32, @intCast(body.verts.len));
+    }
+    try state.admit(.{ .verts = verts, .tris = tris }, 0);
+    try state.assignPlanes();
+    try state.outline();
+    const bottom = state.faces.items[0].plane;
+    try state.divide(bottom);
+    budget.work = 100;
+    try state.classify(bottom);
 }
 
 test "solids that graze each other keep their volume" {

@@ -426,6 +426,19 @@ function valueSnapshot(
   }
 }
 
+function projectValueUnit(value: IfcValue | undefined, units: ReadonlyMap<string, string>): string | undefined {
+  if (value === undefined) return undefined
+  // One label describes the whole list. Never infer it from a mixed list.
+  let key: string | undefined
+  for (const item of value.kind === 'list' ? value.values : [value]) {
+    if (item.kind !== 'typed') return undefined
+    const measure = item.typeName.toUpperCase().replace(/^IFC(POSITIVE|NONNEGATIVE)?/, '').replace(/MEASURE$/, '')
+    if (key !== undefined && key !== measure) return undefined
+    key = measure
+  }
+  return key === undefined ? undefined : units.get(`${key}UNIT`)
+}
+
 function propertyValues(
   model: IfcModel,
   property: IfcEntity,
@@ -439,7 +452,15 @@ function propertyValues(
   const type = property.getTypeName().toUpperCase()
   const name = (originalPropertyName === undefined ? attributeText(property, 'Name') : originalPropertyName?.trim()) || `Property #${property.getExpressID()}`
   const qualifiedName = prefix.length === 0 ? name : `${prefix} / ${name}`
-  const explicitUnit = snapshotUnit(ref(model, property, 'Unit'), model, includeContext)
+  const unitOwner = includeContext && type === 'IFCPROPERTYENUMERATEDVALUE'
+    ? ref(model, property, 'EnumerationReference') : property
+  const explicitUnit = unitOwner && snapshotUnit(ref(model, unitOwner, 'Unit'), model, includeContext)
+  const snapshot = (label: string, attribute: string) => {
+    const raw = get(property, attribute)
+    const unit = explicitUnit ?? (includeContext ? projectValueUnit(raw, units) : undefined)
+    const value = valueSnapshot(label, raw, unit, includeContext)
+    return value === undefined ? [] : [value]
+  }
 
   if (type === 'IFCCOMPLEXPROPERTY') {
     const expressID = enterNestedElementData('property', property, depth, path)
@@ -452,38 +473,36 @@ function propertyValues(
     }
   }
   if (type === 'IFCPROPERTYSINGLEVALUE') {
-    const nominal = get(property, 'NominalValue')
-    const measure = includeContext && nominal?.kind === 'typed' ? nominal.typeName.toUpperCase().replace(/^IFC(POSITIVE|NONNEGATIVE)?/, '').replace(/MEASURE$/, '') : ''
-    const value = valueSnapshot(qualifiedName, nominal, explicitUnit ?? (includeContext ? units.get(`${measure}UNIT`) : undefined), includeContext)
-    return value === undefined ? [] : [value]
+    return snapshot(qualifiedName, 'NominalValue')
   }
   if (type === 'IFCPROPERTYENUMERATEDVALUE') {
-    const value = valueSnapshot(qualifiedName, get(property, 'EnumerationValues'), explicitUnit, includeContext)
-    return value === undefined ? [] : [value]
+    return snapshot(qualifiedName, 'EnumerationValues')
   }
   if (type === 'IFCPROPERTYLISTVALUE') {
-    const value = valueSnapshot(qualifiedName, get(property, 'ListValues'), explicitUnit, includeContext)
-    return value === undefined ? [] : [value]
+    return snapshot(qualifiedName, 'ListValues')
   }
   if (type === 'IFCPROPERTYBOUNDEDVALUE') {
     return ([
       ['Lower bound', 'LowerBoundValue'],
       ['Upper bound', 'UpperBoundValue'],
       ['Set point', 'SetPointValue'],
-    ] as const).flatMap(([label, attribute]) => {
-      const value = valueSnapshot(`${qualifiedName} ${label.toLowerCase()}`, get(property, attribute), explicitUnit, includeContext)
-      return value === undefined ? [] : [value]
-    })
+    ] as const).flatMap(([label, attribute]) => snapshot(`${qualifiedName} ${label.toLowerCase()}`, attribute))
   }
   if (type === 'IFCPROPERTYTABLEVALUE') {
-    const defining = displayValue(get(property, 'DefiningValues'))?.value
-    const defined = displayValue(get(property, 'DefinedValues'))?.value
+    const inputs = get(property, 'DefiningValues')
+    const outputs = get(property, 'DefinedValues')
+    const defining = displayValue(inputs)?.value
+    const defined = displayValue(outputs)?.value
     if (defining === undefined && defined === undefined) return []
+    const columnUnit = (attribute: string, raw: IfcValue | undefined) => includeContext
+      ? unitSymbol(ref(model, property, attribute), model) ?? projectValueUnit(raw, units) : undefined
+    const from = columnUnit('DefiningUnit', inputs)
+    const to = columnUnit('DefinedUnit', outputs)
     return [{
       name: qualifiedName,
       value: [defining, defined].filter((item) => item !== undefined).join(' → '),
       valueType: 'TABLE',
-      unit: explicitUnit ?? null,
+      unit: from === to ? from ?? null : `${from ?? '—'} → ${to ?? '—'}`,
     }]
   }
   if (type === 'IFCPROPERTYREFERENCEVALUE') {

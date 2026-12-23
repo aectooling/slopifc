@@ -35,6 +35,26 @@ fn seededBytes() [112]u8 {
     return bytes;
 }
 
+test "bootstrap derives each spatial relationship ID from its child and rejects duplicate roots" {
+    const random = seededBytes();
+    var store = try authoring.emptyStore(t.allocator, .ifc4);
+    defer store.deinit();
+    const base: edit.Base = .{ .store = &store, .schema = .ifc4 };
+    var o = edit.EditOverlay.init(t.allocator, 0);
+    defer o.deinit();
+    const opts: authoring.Options = .{ .project_name = "P", .spatial = spatial, .stable_ids = true };
+    try o.begin();
+    try t.expectError(error.DuplicateGlobalId, authoring.bootstrap(&o, base, opts, &@as([64]u8, @splat(0))));
+    try o.begin();
+    _ = try authoring.bootstrap(&o, base, opts, random[0..64]);
+    _ = try o.commit(base);
+    const saved = try writer.buffered(t.allocator, base, &o);
+    defer t.allocator.free(saved.bytes);
+    var expected = random;
+    for (1..4) |child| @import("products.zig").relationshipId(&expected, child + 3, child, .aggregates);
+    for (0..7) |i| try t.expect(std.mem.indexOf(u8, saved.bytes, &authoring.globalId(expected[i * 16 ..][0..16].*)) != null);
+}
+
 test "authoring bootstrap reparses across schemas and IFC4 matches a seeded golden file" {
     const random = seededBytes();
     for ([_]Schema{ .ifc4, .ifc2x3, .ifc4x3_add2 }) |schema| {
@@ -253,6 +273,37 @@ test "editable wall and hosted window publish once per command in each schema" {
         try expectPull(base, &o, after.bytes);
     }
 }
+test "body styles share exact names and colours across commands and recheck live names" {
+    const common = @import("bim_common.zig");
+    const context = @import("authoring_context.zig");
+    for ([_]Schema{ .ifc2x3, .ifc4, .ifc4x3_add2 }) |schema| {
+        var store = try authoring.emptyStore(t.allocator, schema);
+        defer store.deinit();
+        const base = edit.Base{ .store = &store, .schema = schema };
+        var o = edit.EditOverlay.init(t.allocator, 0);
+        defer o.deinit();
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const g: context.Graph = .{ .o = &o, .base = base, .a = arena.allocator() };
+        const rgba = common.Color{ 0.7, 0.3, 0.2, 1 };
+        const label = "Mason's 赤";
+        try o.begin();
+        const original = (try common.bodyStyles(&g, rgba, label))[0].ref;
+        _ = try o.commit(base);
+        try o.begin();
+        try t.expectEqual(original, (try common.bodyStyles(&g, rgba, label))[0].ref);
+        try t.expect(original != (try common.bodyStyles(&g, rgba, null))[0].ref);
+        try t.expect(original != (try common.bodyStyles(&g, rgba, "Other"))[0].ref);
+        try t.expect(original != (try common.bodyStyles(&g, .{ 0.7, 0.3, 0.2, 0.4 }, label))[0].ref);
+        try t.expectError(error.InvalidColour, common.bodyStyles(&g, null, label));
+        try t.expectError(error.MalformedValue, common.bodyStyles(&g, rgba, "  "));
+        const surface = if (schema == .ifc2x3) (try g.refs(original, 0))[0] else original;
+        try g.set(surface, 0, context.str("Renamed"));
+        try t.expect(original != (try common.bodyStyles(&g, rgba, label))[0].ref);
+        _ = try o.commit(base);
+    }
+}
+
 test "face-justified wall joins reclaim private paths while preserving shared resources" {
     const bim = @import("bim_wall.zig");
     const context = @import("authoring_context.zig");

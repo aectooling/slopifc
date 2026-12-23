@@ -101,6 +101,7 @@ pub const WallInput = struct {
     body_rgba: ?Color = null,
     owner_history: ?u64 = null,
     random_bytes: []const u8,
+    body_style_name: ?[]const u8 = null,
 };
 pub const WindowInput = struct {
     wall_id: u64,
@@ -206,7 +207,7 @@ pub fn createStraightWall(g: *const Graph, i: WallInput) !Ids {
     frame.origin[0] -= frame.x[1] * shift;
     frame.origin[1] += frame.x[0] * shift;
     const at = try local(g, context.placement, frame.origin, frame.x);
-    const rep = try wallShape(g, 0, &context, frame.length, i.thickness, i.height, .{}, if (i.body_rgba) |col| &.{try style(g, col)} else &.{});
+    const rep = try wallShape(g, 0, &context, frame.length, i.thickness, i.height, .{}, try common.bodyStyles(g, i.body_rgba, i.body_style_name));
     const wall = try product(g, "IFCWALL", gid(i.random_bytes, 0), owner, i.name, at, rep, 0, 0);
     try relation(g, "IFCRELCONTAINEDINSPATIALSTRUCTURE", gid(i.random_bytes, 1), owner, list(&.{ref(wall)}), ref(i.storey_id));
     return .{ .wall_id = wall };

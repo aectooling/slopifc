@@ -46,12 +46,24 @@ fn ref(input: values.Value) !u64 {
 fn integer(input: values.Value) !i64 {
     return if (input == .integer) input.integer else error.MalformedValue;
 }
+fn headerList(a: std.mem.Allocator, input: values.Value) ![]const []const u8 {
+    if (input != .list or input.list.len > 4096) return error.MalformedValue;
+    const items = try a.alloc([]const u8, input.list.len);
+    for (input.list, items) |value, *item| item.* = try string(value);
+    return items;
+}
+
 fn stamp(a: std.mem.Allocator, input: values.Value) !header.Stamp {
-    const args = try fields(input, 3);
-    if (args[1] != .list) return error.MalformedValue;
-    const authors = try a.alloc([]const u8, args[1].list.len);
-    for (args[1].list, authors) |value, *author| author.* = try string(value);
-    return .{ .timestamp = try string(args[0]), .authors = authors, .originating_system = try string(args[2]) };
+    const extended = input == .list and input.list.len == 6;
+    const args = try fields(input, if (extended) 6 else 3);
+    return .{
+        .timestamp = try string(args[0]),
+        .authors = try headerList(a, args[1]),
+        .originating_system = try string(args[2]),
+        .description = if (extended and args[3] != .omitted) try headerList(a, args[3]) else null,
+        .organizations = if (extended and args[4] != .omitted) try headerList(a, args[4]) else null,
+        .preprocessor_version = if (extended and args[5] != .omitted) try string(args[5]) else null,
+    };
 }
 fn owner(input: values.Value) !authoring.Owner {
     const args = try fields(input, 6);
@@ -92,7 +104,7 @@ fn run(handle: u32, version: u32, ptr: [*]const u8, len: u32, comptime operation
     var scratch: std.heap.ArenaAllocator = .init(mem.abi_allocator);
     defer scratch.deinit();
     const a = scratch.allocator();
-    const status = editing.slopifc_wasm_edit_begin(handle);
+    const status = if (operation == .storeys) editing.beginBuilder(handle, model) else editing.slopifc_wasm_edit_begin(handle);
     if (status != types.ok) return status;
     const result = stage(model, a, input.value, operation) catch |err| {
         model.abortTransaction();
@@ -110,10 +122,15 @@ fn run(handle: u32, version: u32, ptr: [*]const u8, len: u32, comptime operation
         model.abortTransaction();
         return editing.failure(error.InvalidColumns);
     }
-    var revision: u64 = undefined;
-    const committed = editing.slopifc_wasm_edit_commit(handle, &revision);
-    if (committed != types.ok) return committed;
-    if (operation == .storeys) @memcpy(output, result) else if (operation != .stamp) output.* = result;
+    if (operation == .storeys) {
+        _ = editing.finishBuilder(model) catch |err| return editing.failure(err);
+        @memcpy(output, result);
+    } else {
+        var revision: u64 = undefined;
+        const committed = editing.slopifc_wasm_edit_commit(handle, &revision);
+        if (committed != types.ok) return committed;
+        if (operation != .stamp) output.* = result;
+    }
     return types.ok;
 }
 
@@ -130,10 +147,14 @@ fn stage(model: *models.Model, a: std.mem.Allocator, input: values.Value, compti
     const base = model.editBase();
     switch (operation) {
         .bootstrap => {
-            const args = try fields(input, 6);
+            if (input != .list or (input.list.len != 6 and input.list.len != 7)) return error.MalformedValue;
+            const args = input.list;
+            if (args.len == 7 and args[6] != .boolean) return error.MalformedValue;
             const entropy = args[5];
             if (entropy != .binary or entropy.binary.bit_length % 8 != 0) return error.MalformedValue;
-            return authoring.bootstrap(overlay, base, try options(a, args), entropy.binary.data);
+            var config = try options(a, args);
+            config.stable_ids = args.len == 7 and args[6].boolean;
+            return authoring.bootstrap(overlay, base, config, entropy.binary.data);
         },
         .storeys => {
             if (input != .list or input.list.len < 4 or input.list.len > 6) return error.MalformedValue;
