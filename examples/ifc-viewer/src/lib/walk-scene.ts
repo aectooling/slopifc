@@ -125,16 +125,16 @@ export function createWalkScene(models: readonly WalkModel[], planes: readonly P
       return nearest(0.05, far)
     },
 
-    /** Where to stand for a point someone looks at: on it if it is a floor, else on the floor before it. */
-    standAt(point: Vector3, along: Vector3, depth: number): Vector3 | null {
-      const x = point.x - along.x * 0.02, z = point.z - along.z * 0.02
-      // Seen from below it is a ceiling or a wall: the floor is the one under it, never the one on top.
-      const below = along.y > 0
-      const floor = below ? null : floorBelow(x, point.y + WALK_STEP_HEIGHT, z, WALK_STEP_HEIGHT * 2)
-      if (floor !== null && Math.abs(floor - point.y) < 0.05) return standNear(x, floor + WALK_STEP_HEIGHT, z, WALK_STEP_HEIGHT * 2, 1.5, true)
-      const level = Math.hypot(along.x, along.z)
-      if (level < 1e-3) return standNear(x, point.y - 0.05, z, depth, 1.5, true)
-      return standNear(point.x - along.x / level * 0.8, point.y + (below ? -0.05 : 0.05), point.z - along.z / level * 0.8, depth, 1.5, true)
+    /** Where to stand for a surface someone looks at: on it if it is a floor, else on the floor before it. */
+    standAt({ point, distance }: Pick<Hit, 'point' | 'distance'>, along: Vector3, depth: number): Vector3 | null {
+      if (along.y < 0) {
+        const x = point.x - along.x * 0.02, z = point.z - along.z * 0.02
+        const floor = floorBelow(x, point.y + WALK_STEP_HEIGHT, z, WALK_STEP_HEIGHT * 2)
+        if (floor !== null && Math.abs(floor - point.y) < 0.05) return standNear(x, floor + WALK_STEP_HEIGHT, z, WALK_STEP_HEIGHT * 2, 1.5, true)
+      }
+      // Back along the line of sight, which is clear all the way: never over a stair or behind a wall.
+      const back = point.clone().addScaledVector(along, -Math.min(distance, 0.8 / Math.hypot(along.x, along.z)))
+      return standNear(back.x, back.y, back.z, depth, 1.5, true)
     },
 
     standNear,

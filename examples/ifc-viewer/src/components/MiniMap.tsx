@@ -288,6 +288,9 @@ export default function MiniMap(props: MiniMapProps) {
   // Each size starts from its own extent.
   useEffect(() => setManualBounds(null), [large])
 
+  // However the large map closes, the keys go back to the view.
+  useEffect(() => large ? () => document.querySelector<HTMLElement>('.frame-canvas')?.focus({ preventScroll: true }) : undefined, [large])
+
   useEffect(() => {
     const current = currentView.current
     const pose = latestPose.current

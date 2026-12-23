@@ -130,7 +130,7 @@ export default function WalkController({ models, clippingPlanes, exploded, scene
         if (hit.distance < STAND_OFF + 0.5) return null
         return { distance: hit.distance, floor: null, eye: origin.clone().addScaledVector(direction, hit.distance - STAND_OFF) }
       }
-      const floor = live.current.scene.standAt(hit.point, direction, height())
+      const floor = live.current.scene.standAt(hit, direction, height())
       return floor && { distance: hit.distance, floor, eye: eye(floor) }
     }
     const go = (point: Vector2) => {
@@ -154,7 +154,7 @@ export default function WalkController({ models, clippingPlanes, exploded, scene
       const direction = target.clone().sub(camera.position).normalize()
       const hit = scene.look(camera.position, direction, far())
       const centre = sceneBounds.getCenter(new Vector3())
-      return (hit && scene.standAt(hit.point, direction, height()))
+      return (hit && scene.standAt(hit, direction, height()))
         ?? scene.standNear(camera.position.x, camera.position.y, camera.position.z, height(), 1.5)
         ?? scene.standNear(target.x, target.y + 0.5, target.z, height(), 1.5)
         ?? scene.standNear(centre.x, sceneBounds.max.y + 1, centre.z, height(), 8)
@@ -194,6 +194,7 @@ export default function WalkController({ models, clippingPlanes, exploded, scene
       const at = (from === 'pointer' ? destination(s.cursor, 'walk')?.floor : null) ?? landingInView()
       if (!at) return
       s.landing = { at }
+      s.freedAt = -Infinity
       walkStore.setState({ dragLook: false })
       viewerStore.getState().setTool('walk')
       document.querySelector<HTMLElement>('.frame-canvas')?.focus({ preventScroll: true })
@@ -226,7 +227,7 @@ export default function WalkController({ models, clippingPlanes, exploded, scene
     const yaw = headings[0]!.clearance >= 2 ? s.yaw : clearestWalkHeading(headings, s.yaw)
     walkStore.setState({ map: false, gait: 'walk' })
     if (walking) actions.glideTo(actions.eye(at), { yaw, pitch: 0 })
-    else { s.landing = { at, yaw }; walkStore.setState({ dragLook: false }); viewerStore.getState().setTool('walk') }
+    else { s.landing = { at, yaw }; s.freedAt = -Infinity; walkStore.setState({ dragLook: false }); viewerStore.getState().setTool('walk') }
     document.querySelector<HTMLElement>('.frame-canvas')?.focus({ preventScroll: true })
     actions.lock()
   }), [actions])

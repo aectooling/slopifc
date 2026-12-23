@@ -681,7 +681,8 @@ export function createViewerStore(loader: IfcLoader = loadIfc) {
                   : models.find((entry) => entry.id === state.activeModelId)
                 return {
                   ...modelsPatch(models, active?.id ?? null),
-                  ...(models.length === 0 ? { workspaceOffset: null, ...leaveViewTools(state) } : {}),
+                  ...(models.length === 0 ? { workspaceOffset: null } : {}),
+                  ...(models.some(entry => entry.visible) ? {} : leaveViewTools(state)),
                   loading: null,
                 }
               })
