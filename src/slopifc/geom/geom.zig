@@ -2597,41 +2597,36 @@ fn measuredExtrudeWithinPrecision(mesh_alloc: std.mem.Allocator, alloc: std.mem.
     defer alloc.free(copy);
     ex.base_loop = pure_mesh_mod.compactStoredLoop(copy, sweep);
     if (ex.base_loop.len < 3) return null;
-    var mesh = pure_mesh_mod.tessellateExtrude(mesh_alloc, alloc, ex.base_loop, ex.dir, ex.depth) catch |err| {
-        try errors.propagateResource(err);
-        return null;
-    };
-    errdefer mesh.deinit();
-    var measured: ?absolute.Bound = null;
-    if (!try measureExtrudeOutput(alloc, ex, mesh, &measured)) {
-        // Re-select cap diagonals on the stored endpoints when tiny f64 ears
-        // collapsed. No source point is rounded or removed by this retry.
-        const alternative = pure_mesh_mod.tessellateExtrudeRenderedCaps(mesh_alloc, alloc, ex.base_loop, ex.dir, ex.depth) catch |err| {
+    // A stored triangle can pass the vertex checks but fail the domain
+    // proof. Try each set of diagonals at most once, including that case.
+    for ([_]bool{ false, true }) |rendered_caps| {
+        var mesh = pure_mesh_mod.tessellateExtrudePolicy(rendered_caps, mesh_alloc, alloc, ex.base_loop, ex.dir, ex.depth) catch |err| {
             try errors.propagateResource(err);
-            mesh.deinit();
+            if (!rendered_caps and err == error.IncompleteGeometry) continue;
             return null;
         };
-        mesh.deinit();
-        mesh = alternative;
+        errdefer mesh.deinit();
+        var measured: ?absolute.Bound = null;
         if (!try measureExtrudeOutput(alloc, ex, mesh, &measured)) {
+            mesh.deinit();
+            continue;
+        }
+        if (ex.base_loop.len != original.base_loop.len) {
+            for (original.base_loop) |p| for ([_]taxonomy_mod.Point3{ p, vec.add(p, sweep) }) |point| {
+                absolute.cast(&measured.?, point, .{ @floatCast(point[0]), @floatCast(point[1]), @floatCast(point[2]) }) catch {
+                    mesh.deinit();
+                    return null;
+                };
+            };
+        }
+        if (!absolute.within(measured.?, precision)) {
             mesh.deinit();
             return null;
         }
+        if (measured_out) |out| out.* = measured;
+        return mesh;
     }
-    if (ex.base_loop.len != original.base_loop.len) {
-        for (original.base_loop) |p| for ([_]taxonomy_mod.Point3{ p, vec.add(p, sweep) }) |point| {
-            absolute.cast(&measured.?, point, .{ @floatCast(point[0]), @floatCast(point[1]), @floatCast(point[2]) }) catch {
-                mesh.deinit();
-                return null;
-            };
-        };
-    }
-    if (!absolute.within(measured.?, precision)) {
-        mesh.deinit();
-        return null;
-    }
-    if (measured_out) |out| out.* = measured;
-    return mesh;
+    return null;
 }
 
 test "stored cap retry charges collapsed edges against model precision" {
@@ -3248,6 +3243,24 @@ fn legalBooleanOperand(file: *const IfcFile, item: EntityInstance) bool {
     return false;
 }
 
+/// A reduced display surface cannot stand in for an exact Boolean operand.
+/// Decide before entering CSG so it cannot re-tessellate the host or fall
+/// back to cutting the display mesh when that tessellation exceeds a limit.
+fn finishHostMesh(mesh_alloc: std.mem.Allocator, openings: *const void_graph_mod.OpeningsIndex, file: *IfcFile, host: EntityInstance, item: EntityInstance, accum: mapping_mod.Mat4, original: ?Mesh, placement: mapping_mod.Mat4, issues: ?*diagnostics.Issues, quality: ?curve_quality.Resolved, error_out: ?*?absolute.Bound, reduced_surface: ?u64) Error!?Mesh {
+    var mesh = original;
+    errdefer if (mesh) |*m| m.deinit();
+    if (mesh == null or mesh.?.nt == 0) return mesh;
+    if (reduced_surface != null) {
+        if (void_graph_mod.progressOf(openings, host.id)) |progress| @memset(progress.met, true);
+        diagnostics.noteDetail(issues, .opening_fallback, .resource_limit, firstOpeningId(openings, host.id));
+    } else {
+        const result = try poly.subtractOpenings(mesh_alloc, openings, file, host, item, accum, &mesh, placement, issues, quality, error_out);
+        if (!result.incomplete) return mesh;
+    }
+    if (issues == null and !accum.isIdentity()) return error.IncompleteGeometry;
+    return mesh;
+}
+
 fn mapBodyItemMeshWithBooleans(
     mesh_alloc: std.mem.Allocator,
     openings_index: *const void_graph_mod.OpeningsIndex,
@@ -3275,13 +3288,11 @@ fn mapBodyItemMeshWithBooleans(
     // Openings cut the finished item, whatever it is made of. Only a sweep can
     // take them up in its profile first.
     const boolean = item.isType("IFCBOOLEANCLIPPINGRESULT") or item.isType("IFCBOOLEANRESULT");
-    if (subtract_voids and !boolean and !item.isType("IFCEXTRUDEDAREASOLID")) if (host) |h| if (openings_index.contains(h.id)) {
-        var mesh = try mapBodyItemMeshWithBooleans(mesh_alloc, openings_index, file, alloc, item, accum, h, false, placement, null, issues, quality, error_out, cancellation);
-        errdefer if (mesh) |*m| m.deinit();
-        if (mesh == null or mesh.?.nt == 0) return mesh;
-        const result = try poly.subtractOpenings(mesh_alloc, openings_index, file, h, item, accum, &mesh, placement, issues, quality, error_out);
-        if (result.incomplete and issues == null and !accum.isIdentity()) return error.IncompleteGeometry;
-        return mesh;
+    const advanced = mapping_mod.isAdvancedBrep(item);
+    const cut_host = if (subtract_voids and !boolean and !item.isType("IFCEXTRUDEDAREASOLID") and host != null and openings_index.contains(host.?.id)) host else null;
+    if (!advanced) if (cut_host) |h| {
+        const mesh = try mapBodyItemMeshWithBooleans(mesh_alloc, openings_index, file, alloc, item, accum, h, false, placement, null, issues, quality, error_out, cancellation);
+        return finishHostMesh(mesh_alloc, openings_index, file, h, item, accum, mesh, placement, issues, quality, error_out, null);
     };
 
     if (std.ascii.eqlIgnoreCase(tn, "IFCEXTRUDEDAREASOLID")) {
@@ -3504,7 +3515,7 @@ fn mapBodyItemMeshWithBooleans(
         return mesh;
     }
 
-    if (mapping_mod.isAdvancedBrep(item)) {
+    if (advanced) {
         const local_quality = transformedQuality(quality, placement, accum, issues) catch |err| {
             try errors.propagateResource(err);
             return null;
@@ -3540,6 +3551,7 @@ fn mapBodyItemMeshWithBooleans(
             diagnostics.noteDetail(issues, .invalid_geometry, .precision_loss, item.id);
             return error.IncompleteGeometry;
         }
+        if (cut_host) |h| return finishHostMesh(mesh_alloc, openings_index, file, h, item, accum, mesh, placement, issues, quality, error_out, reduced_surface);
         return mesh;
     }
 
@@ -7056,6 +7068,22 @@ test "polygonal clipping results cut solids, walls with openings and mapped wall
     defer void_graph_mod.deinitOpeningsIndex(&openings, a);
     const id = mapping_mod.Mat4.identity();
     const wall = file.byId(17).?;
+    // Use the same cuttable host to isolate the display-only handoff.
+    // An opening must never cut a coarsened mesh, even without diagnostics.
+    for ([_]bool{ true, false }) |report| {
+        var met = [_]bool{false};
+        var progress = void_graph_mod.Progress{ .met = &met };
+        openings.getPtr(wall.id).?.progress = &progress;
+        defer openings.getPtr(wall.id).?.progress = null;
+        const item = file.byId(7).?;
+        var issues: diagnostics.Issues = .{};
+        const original = try mapBodyItemMeshWithBooleans(a, &openings, &file, a, item, id, wall, false, id, null, null, null, null, null);
+        var gross = (try finishHostMesh(a, &openings, &file, wall, item, id, original, id, if (report) &issues else null, null, null, 123)).?;
+        defer gross.deinit();
+        try std.testing.expectApproxEqRel(@as(f64, 12), meshSignedVolume6(gross) / 6, 1e-6);
+        try std.testing.expect(met[0] and !progress.cut);
+        try std.testing.expectEqual(report, issues.retains(.opening_fallback, .resource_limit));
+    }
     // Metres to millimetres, mirrored in x and moved.
     var mapped = id;
     mapped.m[0] = -1000;

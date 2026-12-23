@@ -155,13 +155,37 @@ fn writeStamp(w: *std.Io.Writer, statement: []const u8, stamp: Stamp) !void {
         try writeFields(w, statement[0..split], stamp, true);
     } else try w.writeAll(statement[0..split]);
     var rest = if (split == statement.len) statement else statement[split..];
-    var tokens = Tokenizer.init(rest);
-    try tokens.skipTrivia();
-    try w.writeAll(rest[0..tokens.position()]);
-    rest = rest[tokens.position()..];
-    const first = try tokens.next();
-    if (first != .keyword or !std.ascii.eqlIgnoreCase(first.keyword, "FILE_NAME")) return error.InvalidHeaderStamp;
-    try writeFields(w, rest, stamp, false);
+    // The reader tolerates extra header records. Keep them byte-for-byte,
+    // including trivia and quoted semicolons, across repeated stamps.
+    while (rest.len != 0) {
+        var tokens = Tokenizer.init(rest);
+        try tokens.skipTrivia();
+        const start = tokens.position();
+        const first = try tokens.next();
+        if (first != .keyword) return error.InvalidHeaderStamp;
+        if (std.ascii.eqlIgnoreCase(first.keyword, "FILE_NAME")) {
+            try w.writeAll(rest[0..start]);
+            return writeFields(w, rest[start..], stamp, false);
+        }
+        const end = try statementEnd(rest);
+        try w.writeAll(rest[0..end]);
+        rest = rest[end..];
+    }
+    return error.InvalidHeaderStamp;
+}
+
+test "stamping preserves intervening header statements and comments" {
+    const middle = "\nFILE_POPULATION('IFC4','A;B',$); /* untouched */\n";
+    const input = "FILE_DESCRIPTION(('old'),'2;1');" ++ middle ++ "FILE_NAME('n','t',('a'),('o'),'v','s','');";
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try writeStamp(&out.writer, input, .{
+        .description = &.{"new"},
+        .authors = &.{"b"},
+        .timestamp = "2008-04-10T14:00:00",
+        .originating_system = "CAD",
+    });
+    try std.testing.expectEqualStrings("FILE_DESCRIPTION(('new'),'2;1');" ++ middle ++ "FILE_NAME('n','2008-04-10T14:00:00',('b'),('o'),'v','CAD','');", out.written());
 }
 
 fn writeList(w: *std.Io.Writer, items: []const []const u8) !void {

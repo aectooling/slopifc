@@ -2000,7 +2000,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 if ((recovered or (placement_stage and data.exclude_failed_products)) and !loss_checked) {
                     const fields = data.vertex_data.chunks.items[data.geometry_vertex_chunk_indices.items[g]][@as(usize, data.geometry_vertex_offsets.items[g]) * data.vertex_stride ..];
                     const corners = data.indices.chunks.items[data.geometry_index_chunk_indices.items[g]][data.geometry_index_offsets.items[g]..][0..data.geometry_index_counts.items[g]];
-                    const loss = try @import("render_matrix.zig").canonicalLoss(fields, data.vertex_stride, corners, data.geometry_vertex_offsets.items[g], instance.matrix, serialized, data.geometry_bounds.items[6 * @as(usize, g) ..][0..6].*, @import("render_tolerance.zig").displacement_metres);
+                    const loss = try @import("render_matrix.zig").canonicalLossCached(fields, data.vertex_stride, corners, data.geometry_vertex_offsets.items[g], instance.matrix, serialized, data.geometry_bounds.items[6 * @as(usize, g) ..][0..6].*, @import("render_tolerance.zig").displacement_metres, cache.forGeometry(g));
                     if (loss.large_reversed != 0) {
                         failure_detail.* = .render_precision;
                         break :instance_check error.IncompleteGeometry;

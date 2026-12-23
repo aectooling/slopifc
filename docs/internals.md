@@ -112,7 +112,9 @@ Things that work today, and things that don't, listed by feature area.
   mesh. At that limit it retries once with four times the chord error,
   keeping the boundary and angle limit unchanged. A successful retry reports
   a partial item with `resource_limit` and the surface ID. Strict mode rejects
-  this approximation. Boolean operands do not retry. Both passes share the
+  this approximation. Boolean operands do not retry. A coarsened host
+  stays uncut and reports `opening_fallback/resource_limit` when openings
+  are requested. Both passes share the
   item's budget of 536,870,912 work units, charged for operations such as
   blending control points.
   Unsupported faces prevent the entire shell from being exported.

@@ -1047,15 +1047,20 @@ const Arrangement = struct {
         var vertices: usize = 0;
         var triangles: usize = 0;
         for ([_][]const Solid{ left, right }) |side| for (side) |s| {
-            vertices += s.verts.len;
-            triangles += s.tris.len;
+            vertices +|= s.verts.len;
+            triangles = std.math.add(usize, triangles, s.tris.len) catch return error.GeometryTooLarge;
         };
         // Arena growth would retain every previous backing array.
         if (triangles > 1024) {
+            // A closed triangle mesh usually has about half as many welded
+            // vertices as faces. Triangle soups can supply six times that
+            // many raw points. Let disconnected shells grow as necessary.
+            const estimate = @min(vertices, triangles / 2 + 1024);
+            const cells = std.math.cast(u32, estimate) orelse return error.GeometryTooLarge;
             try self.faces.ensureTotalCapacityPrecise(self.a, triangles);
-            try self.points.ensureTotalCapacityPrecise(self.a, vertices);
-            try self.chain.ensureTotalCapacityPrecise(self.a, vertices);
-            try self.cells.ensureTotalCapacity(self.a, @intCast(vertices));
+            try self.points.ensureTotalCapacityPrecise(self.a, estimate);
+            try self.chain.ensureTotalCapacityPrecise(self.a, estimate);
+            try self.cells.ensureTotalCapacity(self.a, cells);
         }
         for ([_][]const Solid{ left, right }) |side| for (side) |s| for (s.verts) |p| {
             self.cell = greater(self.cell, 64 * self.tolerance.at(p));
