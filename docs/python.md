@@ -196,7 +196,7 @@ with slopifc.open("bridge.ifc") as model:  # FILE_SCHEMA(('IFC4X2'))
 
 `slopifc.open_for_edit(path)`, `slopifc.open_for_edit_bytes(data)` and
 `slopifc.create(schema="IFC4", ...)` return an `EditableFile`: a native edit
-session over the [edit ABI v2](plans/ifc-write-edit-m5/bindings.md) in
+session over the [edit ABI v3](plans/ifc-write-edit-m5/bindings.md) in
 `include/slopifc_native.h`, which the wheel ships. Each method is atomic,
 publishes at most once and mirrors its `@slopifc/wasm` counterpart in
 snake_case (`set_attribute`, `set_property`, `add_property_set`, `undo`,
@@ -231,13 +231,14 @@ with slopifc.open_for_edit("input.ifc") as model:
   the TS `IfcEditErrorDetails` fields in `details`. File errors name the path and
   the cause, column errors the column. Subclasses include
   `StaleRevisionError`, `ReferencedEntityError` (every holder and target
-  pair), `UnsupportedOperationError`, `InstalledNotAcknowledgedError` and
-  `SupersededError`.
+  pair) and `UnsupportedOperationError`.
 - `save(path)` streams into a temporary beside the resolved destination,
-  renames it atomically and acknowledges the save; `no_replace=True` refuses
-  an existing file atomically. An `InstalledNotAcknowledgedError` carries the
-  installed `publication`, whose `receipt.mark_saved()` retries without
-  writing again. `save_buffered()`, `mark_saved()`, `release_save()` and
+  renames it atomically and marks the model saved; `no_replace=True` refuses
+  an existing file atomically. It returns the installed file's byte count and
+  SHA-256 as written; the file is not read again. After any error the old file
+  is in place and the model stays unsaved. Saves of one process take turns for
+  the destination check and the rename, also when their paths differ, and a
+  waiting save sees a cancellation when its turn comes. `save_buffered()`, `mark_saved()`, `release_save()` and
   `write_to(stream)` follow the TS `saveBuffered` protocol. The stream must
   return a positive byte count for each write. Short writes are retried.
   A write returning zero or `None`, a write exception or a failed flush raises

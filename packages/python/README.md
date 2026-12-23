@@ -59,7 +59,7 @@ hook and includes one `.so`, `.dylib`, or `.dll`.
 with slopifc.open_for_edit("input.ifc") as model:
     model.set_attribute(9, "Name", "Exterior")
     model.set_property(9, "Pset_WallCommon", "IsExternal", True)
-    model.save("edited.ifc")  # atomic install, then acknowledgement
+    model.save("edited.ifc")  # atomic install; the model then counts as saved
 
 ```
 
@@ -76,7 +76,7 @@ with slopifc.open_for_edit("source.ifc") as model:
             print(page["rows"])
 ```
 
-`EditableFile` runs the native edit ABI v1 that the wheel ships with its header
+`EditableFile` runs the native edit ABI v3 that the wheel ships with its header
 (`slopifc/include/slopifc_native.h`). See [editing](../../docs/python.md#editing).
 
 ## Geometry

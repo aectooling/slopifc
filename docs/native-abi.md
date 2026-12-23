@@ -10,7 +10,21 @@ package version is 0.2.3. A change to an existing signature, field offset, or
 meaning requires an ABI version bump. Additive exports preserve the version.
 Clients must check the version before calling any other operation. The
 `slopifc_native_edit_*` functions have a version of their own:
-`slopifc_native_edit_abi_version()` returns 2. Their descriptors carry version 1.
+`slopifc_native_edit_abi_version()` returns 3. Their descriptors carry version 1.
+
+`slopifc_native_edit_save_publish_path` and its `_ex` form write a temporary
+beside the destination, flush it, check the destination and swap the file in
+atomically. The model then counts as saved, unless it is a delivery-only save.
+The outcome's byte count and SHA-256 come from the write; the file is not read
+again. After any error the old file is in place and the model stays unsaved.
+Saves of one process take turns from the destination check to the swap, also
+when their paths differ, and `slopifc_native_edit_path_identity` takes a turn
+too. With an expected digest a turn includes hashing the existing file. A save
+that waits for its turn sees a cancellation when the turn comes. Paths are
+resolved before the turn, so a server that does not answer holds up only the
+calls that name it. On Windows a save can fail with `destination_in_use`
+or `replacement_failed` while something else has the file open, such as opening
+a model from that path or looking at it through a symbolic link.
 
 The additive `slopifc_native_georeferencing` create/get-JSON/close functions
 return an owned report with explicit per-operation statuses and matrices. They

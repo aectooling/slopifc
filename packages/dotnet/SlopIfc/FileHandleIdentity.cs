@@ -8,7 +8,7 @@ namespace SlopIfc;
 
 /// <summary>The identity of an open file, read from its handle rather than a path: Windows'
 /// <c>FILE_ID_INFO</c> (volume serial number and 128-bit file ID, the same 24 bytes the native
-/// coordinator keys entries by) and the handle's final path. Null where the platform or provider
+/// library compares files by) and the handle's final path. Null where the platform or provider
 /// gives none.</summary>
 internal static partial class FileHandleIdentity
 {

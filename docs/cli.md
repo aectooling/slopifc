@@ -41,8 +41,6 @@ statuses.
 | 7 | `schema-check` result is indeterminate |
 | 8 | `edit`, `create`, `compare` or `session`: an operation was refused (structured error on stderr, or in the session line). `edit` and `create` install nothing; a `session` keeps outputs its earlier `save` steps installed (see `session` below) |
 | 9 | The output was not installed: publication failed before replacement (`destination_exists`, `destination_changed`, `invalid_destination_path`, `destination_in_use`, ...) |
-| 10 | Installed but not acknowledged; the error carries the installed revision, generation, byte count and SHA-256 |
-| 11 | Superseded: another publication replaced the destination first |
 
 `parse` writes failures to stderr as `parse error: <Name>: <description>` and
 writes nothing to stdout. It does not report a byte offset; `schema-check
@@ -195,10 +193,10 @@ CSV v1 has the exact header
 - The spec is read whole into memory (up to 1 GiB) rather than streamed.
 
 `session` writes one JSON line per operation in source order:
-`{"index", "op", "ok" | "error", "revision"}`. `save` and `save_buffered`
-can name their receipt with `"as"`. That alias is scoped to the invocation,
-and `mark_path_saved`, `path_publication_status`, `release_path_receipt`,
-`mark_saved` and `release_save` use it. `end` closes the model.
+`{"index", "op", "ok" | "error", "revision"}`. `save` writes a file and marks
+the model saved. `save_buffered` can name its receipt with `"as"`. That alias
+is scoped to the invocation, and `mark_saved` and `release_save` use it. `end`
+closes the model.
 
 A session is not a transaction. It is the step-by-step TS session surface,
 for history, inspection and receipt workflows. For all-or-nothing output, use
@@ -206,8 +204,7 @@ for history, inspection and receipt workflows. For all-or-nothing output, use
 
 - Each operation takes effect at its step. A `save` step publishes the model
   as it is at that point and installs its output immediately. A later failure
-  doesn't undo it, because later receipt steps (`path_publication_status`,
-  `mark_path_saved`) need the installed file.
+  doesn't undo it.
 - By default the session stops at the first failure. No later operation runs,
   so no `save` after the failure installs anything. Outputs installed by
   earlier `save` steps stay installed.

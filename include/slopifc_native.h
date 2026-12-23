@@ -31,7 +31,6 @@ typedef struct SlopIfcEditSave SlopIfcEditSave;
 typedef struct SlopIfcEditResult SlopIfcEditResult;
 typedef struct SlopIfcEditError SlopIfcEditError;
 typedef struct SlopIfcEditCancellation SlopIfcEditCancellation;
-typedef struct SlopIfcEditPathReceipt SlopIfcEditPathReceipt;
 typedef struct SlopIfcEditPathIdentity SlopIfcEditPathIdentity;
 typedef struct SlopIfcEditPathOutcome SlopIfcEditPathOutcome;
 typedef struct SlopIfcEditView SlopIfcEditView;
@@ -90,16 +89,12 @@ enum {
  SLOPIFC_EDIT_WRONG_OWNER = 50,
  SLOPIFC_EDIT_SAVE_RELEASED = 51,
  SLOPIFC_EDIT_SAVE_FAILED = 52,
- SLOPIFC_EDIT_WRONG_SAVE_KIND = 53,
  SLOPIFC_EDIT_INVALID_DESTINATION_PATH = 54,
  SLOPIFC_EDIT_DESTINATION_CHANGED = 55,
  SLOPIFC_EDIT_DESTINATION_IDENTITY_UNAVAILABLE = 56,
  SLOPIFC_EDIT_DESTINATION_EXISTS = 57,
  SLOPIFC_EDIT_DESTINATION_IN_USE = 58,
  SLOPIFC_EDIT_REPLACEMENT_FAILED = 59,
- SLOPIFC_EDIT_INSTALLED_NOT_ACKNOWLEDGED = 60,
- SLOPIFC_EDIT_SUPERSEDED = 61,
- SLOPIFC_EDIT_DESTINATION_UNVERIFIED = 62,
  SLOPIFC_EDIT_EXTERNAL_OUTCOME_UNKNOWN = 63,
  SLOPIFC_EDIT_DESTINATION_CONTENT_CHANGED = 64,
  SLOPIFC_EDIT_INHERITED_PROPERTY_SET = 65,
@@ -181,24 +176,17 @@ enum { SLOPIFC_EDIT_LIFECYCLE_EDITING = 1, SLOPIFC_EDIT_LIFECYCLE_CLOSED = 2 };
    (its published revision; dirty 1 when it differs from the source). */
 enum { SLOPIFC_EDIT_LIFECYCLE_FROZEN = 3 };
 enum {
- SLOPIFC_EDIT_PUBLICATION_INSTALLED = 1,
- SLOPIFC_EDIT_PUBLICATION_INSTALLED_NOT_ACKNOWLEDGED = 2,
- SLOPIFC_EDIT_PUBLICATION_SUPERSEDED = 3,
- SLOPIFC_EDIT_PUBLICATION_CURRENT = 4,
- SLOPIFC_EDIT_PUBLICATION_UNVERIFIED = 5
-};
-enum {
  SLOPIFC_EDIT_IDENTITY_FILE_ID = 1,
  SLOPIFC_EDIT_IDENTITY_PATH_AND_DIGEST = 2
 };
 typedef struct { const uint8_t *ptr; uint64_t len; } SlopIfcEditBytes;
 /* Zero cap means uncapped. The cap covers the record store and editing
    allocations that the model owns. Independently owned results and errors
-   use their own allocations. Zero timeout uses the 30-second default. */
+   use their own allocations. */
 typedef struct {
  uint32_t abi_version, descriptor_size;
  uint64_t reserved;
- uint32_t flags, verification_timeout_ms;
+ uint32_t flags, reserved_flags;
  uint64_t expected_revision, memory_cap_bytes;
  SlopIfcEditCancellation *cancellation;
 } SlopIfcEditOptions;
@@ -275,7 +263,7 @@ typedef struct {
  uint64_t table_row; /* analytic Brep refusals: zero-based row in column */
 } SlopIfcEditErrorView;
 typedef struct { uint64_t volume; uint8_t file[16]; } SlopIfcEditFileIdentity;
-/* identity_strength describes the coordinator key. A provider with usable
+/* identity_strength describes the destination key. A provider with usable
    directory IDs can still leave an existing file_identity zero. */
 typedef struct {
  uint32_t abi_version, descriptor_size;
@@ -284,18 +272,16 @@ typedef struct {
  SlopIfcEditFileIdentity parent_identity, file_identity;
  SlopIfcEditBytes canonical_parent, canonical_leaf, resolved_path;
 } SlopIfcEditPathIdentityView;
+/* queue_ns is the wait for other saves of this process. */
 typedef struct {
- uint64_t produce_ns, flush_ns, queue_ns, replace_ns, verify_ns, mark_ns,
-          slot_ns, verified_bytes;
+ uint64_t produce_ns, flush_ns, queue_ns, replace_ns;
 } SlopIfcEditPathTimings;
 typedef struct {
  uint32_t abi_version, descriptor_size;
  uint64_t reserved;
- uint32_t publication;
- SlopIfcEditStatus cause;
- uint32_t identity_strength, has_current_identity;
- uint64_t revision, generation, byte_count;
- SlopIfcEditFileIdentity installed_identity, current_identity;
+ uint32_t identity_strength;
+ uint64_t revision, byte_count;
+ SlopIfcEditFileIdentity installed_identity;
  SlopIfcEditBytes resolved_path;
  uint8_t sha256[32];
  SlopIfcEditPathTimings timings;
@@ -411,34 +397,29 @@ SlopIfcEditStatus slopifc_native_edit_save_buffered(SlopIfcEditModel *, const Sl
 SlopIfcEditStatus slopifc_native_edit_mark_saved(SlopIfcEditModel *, SlopIfcEditSave *, const SlopIfcEditOptions *, SlopIfcEditError **);
 void slopifc_native_edit_release_save(SlopIfcEditSave *);
 
-/* Once installed, publish returns an outcome and a receipt on success,
-   INSTALLED_NOT_ACKNOWLEDGED or SUPERSEDED. These handles are independent.
-   A path receipt can be verified after the model closes. A mark retry
-   verifies under the destination slot and performs no replacement.
+/* Writes and flushes a temporary beside the destination, then swaps it in
+   atomically and marks the model saved. The outcome describes the installed
+   file: the byte count and SHA-256 come from the write, and the file is not
+   read again. On any error there is no outcome, the old file is in place and
+   the model stays unsaved.
+   Saves of one process take turns from the destination check to the swap,
+   whatever their paths, because one mutex serves them all. A cancellation
+   requested while a save waits takes effect when its turn comes.
    NO_REPLACE returns UNSUPPORTED_OPERATION without installing if the
    filesystem cannot atomically install only when the destination is absent. */
-SlopIfcEditStatus slopifc_native_edit_save_publish_path(SlopIfcEditModel *, const uint8_t *, uint64_t, const SlopIfcEditOptions *, SlopIfcEditPathOutcome **, SlopIfcEditPathReceipt **, SlopIfcEditError **);
+SlopIfcEditStatus slopifc_native_edit_save_publish_path(SlopIfcEditModel *, const uint8_t *, uint64_t, const SlopIfcEditOptions *, SlopIfcEditPathOutcome **, SlopIfcEditError **);
 /* Identity and the 32-byte SHA-256 are independent, optional preconditions
-   checked in the destination turn. Identity binds the resolved key and
+   checked in the save's turn. Identity binds the resolved key and
    the current entry's existence and file ID (where available). A mismatch
    returns DESTINATION_CHANGED, or DESTINATION_CONTENT_CHANGED for a digest
    mismatch. Use both for an in-place write based on a previously read file.
    Filesystems generally provide no compare-and-replace rename against
    external writers. The last observation precedes the anchored rename.
-   DELIVERY_ONLY returns an installed outcome, leaves the saved baseline
-   intact and clears the optional receipt output. */
-SlopIfcEditStatus slopifc_native_edit_save_publish_path_ex(SlopIfcEditModel *, const uint8_t *, uint64_t, const SlopIfcEditOptions *, const SlopIfcEditPathIdentity *expected_destination, const uint8_t expected_current_sha256[32], uint32_t flags, SlopIfcEditPathOutcome **, SlopIfcEditPathReceipt **, SlopIfcEditError **);
+   DELIVERY_ONLY leaves the saved baseline as it was. */
+SlopIfcEditStatus slopifc_native_edit_save_publish_path_ex(SlopIfcEditModel *, const uint8_t *, uint64_t, const SlopIfcEditOptions *, const SlopIfcEditPathIdentity *expected_destination, const uint8_t expected_current_sha256[32], uint32_t flags, SlopIfcEditPathOutcome **, SlopIfcEditError **);
 SlopIfcEditStatus slopifc_native_edit_path_identity(const uint8_t *, uint64_t, SlopIfcEditPathIdentity **, SlopIfcEditError **);
 SlopIfcEditStatus slopifc_native_edit_path_identity_view(const SlopIfcEditPathIdentity *, SlopIfcEditPathIdentityView *, uint32_t capacity);
 void slopifc_native_edit_path_identity_release(SlopIfcEditPathIdentity *);
-/* Before explicitly unloading either library, stop all calls into that
-   library and drain its path verifiers. This joins any outstanding workers
-   after verification timeout or cancellation and can wait for provider I/O.
-   Complete the drain before dlclose/FreeLibrary. */
-void slopifc_native_edit_drain_path_verifiers(void);
-SlopIfcEditStatus slopifc_native_edit_mark_path_saved(SlopIfcEditPathReceipt *, const SlopIfcEditOptions *, SlopIfcEditPathOutcome **, SlopIfcEditError **);
-SlopIfcEditStatus slopifc_native_edit_path_publication_status(SlopIfcEditPathReceipt *, const SlopIfcEditOptions *, SlopIfcEditPathOutcome **, SlopIfcEditError **);
-void slopifc_native_edit_release_path_receipt(SlopIfcEditPathReceipt *);
 SlopIfcEditStatus slopifc_native_edit_path_outcome_view(const SlopIfcEditPathOutcome *, SlopIfcEditPathOutcomeView *, uint32_t capacity);
 void slopifc_native_edit_path_outcome_release(SlopIfcEditPathOutcome *);
 

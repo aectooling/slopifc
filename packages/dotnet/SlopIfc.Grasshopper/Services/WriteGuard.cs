@@ -108,7 +108,7 @@ internal static class WriteGuard
         byte[]? expectedDigest = null;
         if (isSource)
         {
-            // The digest the destination must still hold under the slot: the written model's base
+            // The digest the destination must still hold right before the install: the written model's base
             // when it came from here, else the one Open IFC whose source this is.
             var digests = holders.Select(h => h.Digest).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
             if (digests.Count > 1)

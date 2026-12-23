@@ -28,7 +28,7 @@ pub const AttachOptions = extern struct {
 };
 
 fn attachOwner(file: *const NativeFile, lease: AttachOptions, input: ?*const abi.Options) !*Owner {
-    const options = try abi.readOptions(input, 0, true, false);
+    const options = try abi.readOptions(input, 0, true);
     try Cancellation.check(options.cancellation);
     const owner = try Owner.create(options.memory_cap_bytes);
     errdefer a.destroy(owner);

@@ -121,7 +121,7 @@ pub export fn slopifc_native_edit_create(schema_id: u32, timestamp: ?[*]const u8
 }
 
 fn createModel(schema_id: u32, timestamp: Bytes, input: ?*const Options) !*Owner {
-    const options = try abi.readOptions(input, 0, true, false);
+    const options = try abi.readOptions(input, 0, true);
     const schema: Schema = switch (schema_id) {
         0 => .ifc4,
         1 => .ifc2x3,
@@ -244,7 +244,7 @@ pub export fn slopifc_native_edit_bootstrap(owner: ?*Owner, request: ?*const Boo
     const target = out orelse return abi.fail(err_out, error.InvalidArgument, .{});
     target.* = null;
     const req = request orelse return abi.fail(err_out, error.InvalidArgument, .{});
-    const options = abi.readOptions(input, abi.expected_flag, false, false) catch |err| return abi.fail(err_out, err, .{});
+    const options = abi.readOptions(input, abi.expected_flag, false) catch |err| return abi.fail(err_out, err, .{});
     const model = retain(owner, err_out) orelse return .invalid_argument;
     defer model.release();
     model.lock();
@@ -278,7 +278,7 @@ pub export fn slopifc_native_edit_stamp_header(owner: ?*Owner, request: ?*const 
     const target = out orelse return abi.fail(err_out, error.InvalidArgument, .{});
     target.* = null;
     const req = request orelse return abi.fail(err_out, error.InvalidArgument, .{});
-    const options = abi.readOptions(input, abi.expected_flag, false, false) catch |err| return abi.fail(err_out, err, .{});
+    const options = abi.readOptions(input, abi.expected_flag, false) catch |err| return abi.fail(err_out, err, .{});
     const model = retain(owner, err_out) orelse return .invalid_argument;
     defer model.release();
     model.lock();
@@ -306,7 +306,7 @@ pub export fn slopifc_native_edit_begin_transaction(owner: ?*Owner, input: ?*con
     abi.reset(err_out);
     const target = out orelse return abi.fail(err_out, error.InvalidArgument, .{});
     target.* = 0;
-    const options = abi.readOptions(input, abi.expected_flag, false, false) catch |err| return abi.fail(err_out, err, .{});
+    const options = abi.readOptions(input, abi.expected_flag, false) catch |err| return abi.fail(err_out, err, .{});
     const model = retain(owner, err_out) orelse return .invalid_argument;
     defer model.release();
     model.lock();
@@ -469,7 +469,7 @@ pub export fn slopifc_native_edit_publish_transaction(owner: ?*Owner, token: u64
     abi.reset(err_out);
     const target = out orelse return abi.fail(err_out, error.InvalidArgument, .{});
     target.* = null;
-    const options = abi.readOptions(input, abi.expected_flag, false, false) catch |err| return abi.fail(err_out, err, .{});
+    const options = abi.readOptions(input, abi.expected_flag, false) catch |err| return abi.fail(err_out, err, .{});
     const model = retain(owner, err_out) orelse return .invalid_argument;
     defer model.release();
     model.lock();
@@ -957,7 +957,7 @@ fn buildAbi(comptime builder: Builder, owner: ?*Owner, request: ?*const Request(
     const target = out orelse return abi.fail(err_out, error.InvalidArgument, .{});
     target.* = null;
     const req = request orelse return abi.fail(err_out, error.InvalidArgument, .{});
-    const options = abi.readOptions(input, abi.expected_flag, false, false) catch |err| return abi.fail(err_out, err, .{});
+    const options = abi.readOptions(input, abi.expected_flag, false) catch |err| return abi.fail(err_out, err, .{});
     const model = retain(owner, err_out) orelse return .invalid_argument;
     defer model.release();
     model.lock();
@@ -1053,7 +1053,7 @@ fn bimCall(owner: ?*Owner, version: u32, bytes: Bytes, input: ?*const Options, o
     const target = out orelse return abi.fail(err_out, error.InvalidArgument, .{});
     target.* = null;
     if (version != 1) return abi.fail(err_out, error.UnsupportedVersion, .{});
-    const options = abi.readOptions(input, abi.expected_flag, false, false) catch |err| return abi.fail(err_out, err, .{});
+    const options = abi.readOptions(input, abi.expected_flag, false) catch |err| return abi.fail(err_out, err, .{});
     const model = retain(owner, err_out) orelse return .invalid_argument;
     defer model.release();
     model.lock();

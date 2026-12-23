@@ -52,8 +52,8 @@ public sealed partial class IfcEditModel : IIfcReader
     }
 
     internal EditModelHandle Handle => handle;
-    /// <summary>Delivery-only path publication, as <see cref="IfcEditedModel.Export"/>: no receipt,
-    /// and this session's saved revision and dirty flag are unchanged.</summary>
+    /// <summary>Delivery-only path publication, as <see cref="IfcEditedModel.Export"/>:
+    /// this session's saved revision and dirty flag are unchanged.</summary>
     internal IfcExportOutcome ExportDelivery(string path, IfcExportOptions? options, CancellationToken cancellationToken) =>
         IfcEditedModel.ExportDelivery(handle, path, options, cancellationToken);
     internal HandleLease Lease() => handle.Lease();

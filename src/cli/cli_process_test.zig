@@ -90,7 +90,7 @@ const refused_json =
 ;
 const session_json =
     \\{"version":1,"operations":[{"op":"set_attribute","target":10,"name":"Name","value":{"kind":"string","value":"S"}},
-    \\{"op":"undo"},{"op":"get_revision"},{"op":"save","path":"session.ifc","as":"r"},{"op":"path_publication_status","receipt":"r"}]}
+    \\{"op":"undo"},{"op":"get_revision"},{"op":"save","path":"session.ifc"}]}
 ;
 const create_json =
     \\{"version":1,"operations":[
@@ -214,12 +214,12 @@ pub fn main(init: std.process.Init) !void {
     try check(allocator, io, exe, wd, &.{ "create", "--schema", "IFC4", "--spec", "create.json", "--output", "./create.json" }, 1, null, "overwrite the --spec");
     try expectBytes(io, allocator, dir, "edit.json", edit_json);
     try expectBytes(io, allocator, dir, "create.json", create_json);
-    try check(allocator, io, exe, wd, &.{ "edit", "edit.ifc", "--spec", "edit.json", "--output", "edited.ifc" }, 0, "\"publication\":\"installed\"", null);
+    try check(allocator, io, exe, wd, &.{ "edit", "edit.ifc", "--spec", "edit.json", "--output", "edited.ifc" }, 0, "\"publication\":{\"identityStrength\"", null);
     try expectContains(io, allocator, dir, "edited.ifc", "IFCLABEL('new')");
     try check(allocator, io, exe, wd, &.{ "edit", "edited.ifc", "--spec", "edit.csv", "--dry-run" }, 0, "\"dryRun\":true", null);
     try check(allocator, io, exe, wd, &.{ "edit", "edit.ifc", "--spec", "refused.json", "--output", "never.ifc" }, 8, null, "entity_referenced");
     try check(allocator, io, exe, wd, &.{ "edit", "edit.ifc", "--spec", "edit.csv", "--output", "edited.ifc", "--no-replace" }, 9, null, "destination_exists");
-    try check(allocator, io, exe, wd, &.{ "session", "edit.ifc", "--spec", "session.json" }, 0, "\"publication\":\"current\"", null);
+    try check(allocator, io, exe, wd, &.{ "session", "edit.ifc", "--spec", "session.json" }, 0, "\"resolvedPath\"", null);
     try check(allocator, io, exe, wd, &.{ "compare", "edit.ifc", "--after-spec", "edit.json", "--value", "to", "10", "2" }, 0, "'Edited'", null);
     try check(allocator, io, exe, wd, &.{ "create", "--schema", "IFC4", "--spec", "create.json", "--output", "created.ifc" }, 0, "\"bootstrap\"", null);
     try check(allocator, io, exe, wd, &.{ "parse", "created.ifc" }, 0, "IFC4", null);

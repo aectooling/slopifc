@@ -478,15 +478,6 @@ internal static unsafe partial class EditNative
     [LibraryImport(Library, EntryPoint = "slopifc_native_edit_mark_saved")]
     internal static partial uint MarkSaved(EditModelHandle model, EditSaveHandle save, EditOptions* options, out nint error);
 
-    [LibraryImport(Library, EntryPoint = "slopifc_native_edit_mark_path_saved")]
-    internal static partial uint MarkPathSaved(EditPathReceiptHandle receipt, EditOptions* options, out nint outcome, out nint error);
-
-    [LibraryImport(Library, EntryPoint = "slopifc_native_edit_path_publication_status")]
-    internal static partial uint PathPublicationStatus(EditPathReceiptHandle receipt, EditOptions* options, out nint outcome, out nint error);
-
-    [LibraryImport(Library, EntryPoint = "slopifc_native_edit_release_path_receipt")]
-    internal static partial void ReleasePathReceipt(nint receipt);
-
     [LibraryImport(Library, EntryPoint = "slopifc_native_edit_result_helper_view")]
     internal static partial uint ResultHelperView(nint result, EditHelperView* view, uint capacity);
 

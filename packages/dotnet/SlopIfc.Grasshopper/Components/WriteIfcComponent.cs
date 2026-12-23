@@ -298,13 +298,12 @@ public sealed class WriteIfcComponent : IfcComponent
             outcome.ByteCount.ToString("N0", CultureInfo.InvariantCulture) + " bytes · SHA-256 " + digest,
             "destination identity: " + (outcome.IdentityStrength == IfcIdentityStrength.FileId ? "file ID" : "path and digest"),
         };
-        if (outcome.Publication == IfcPublication.Unverified) lines.Add("installed; post-install verification did not complete");
         lines.AddRange(notes);
         return new("Written · " + Size(outcome.ByteCount), string.Join(Environment.NewLine, lines), file,
             outcome.ByteCount, digest, contentKey);
     }
 
-    // The coordinator resolves through the final path of the parent handle, which Windows spells
+    // The native library resolves through the final path of the parent handle, which Windows spells
     // in the extended-length form. File shows the ordinary DOS path.
     internal static string DisplayPath(string resolved) => ModelSession.OrdinaryPath(resolved);
 

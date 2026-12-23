@@ -39,10 +39,10 @@ __all__ = [
     "EditState", "ModelState", "RevisionChange", "MutationResult", "NamedEditResult", "ProductRoute",
     "CreatedEntity", "CreatedIds", "BootstrapIds", "ClearHistoryPreflight",
     "ReferenceIndexInfo", "NamedProperty", "EditDiff", "RecordChange", "AttributeChange",
-    "BufferedSave", "SaveReceipt", "PathPublication", "PathReceipt", "DeleteReferrer",
+    "BufferedSave", "SaveReceipt", "PathPublication", "DeleteReferrer",
     "IfcEditError", "StaleRevisionError", "ReferencedEntityError", "ClosedModelError",
     "UnsupportedOperationError", "IfcEditCancelledError", "IfcEditOutOfMemoryError",
-    "InstalledNotAcknowledgedError", "SupersededError", "ExternalOutcomeUnknownError",
+    "ExternalOutcomeUnknownError",
     "TransactionAbortedError",
     "EditableView", "ViewStamp", "Comparison", "compare",
     "BrepEncoding",
@@ -126,23 +126,6 @@ class TransactionAbortedError(IfcEditError):
     """A staged failure aborted the transaction; nothing was published."""
 
 
-class InstalledNotAcknowledgedError(IfcEditError):
-    """The file was installed but the saved baseline did not move.
-
-    :attr:`publication` describes the installed bytes; when its cause is
-    retryable, ``publication.receipt.mark_saved()`` retries acknowledgement
-    without writing again.
-    """
-
-    publication: "PathPublication"
-
-
-class SupersededError(IfcEditError):
-    """Another publication replaced the destination; terminal for acknowledgement."""
-
-    publication: "PathPublication"
-
-
 class ExternalOutcomeUnknownError(IfcEditError):
     """A sink raised after it was called; the bytes may have been published.
 
@@ -175,8 +158,6 @@ _ERROR_TYPES = {
     "unsupported_operation": UnsupportedOperationError,
     "cancelled": IfcEditCancelledError,
     "out_of_memory": IfcEditOutOfMemoryError,
-    "installed_not_acknowledged": InstalledNotAcknowledgedError,
-    "superseded": SupersededError,
     "external_outcome_unknown": ExternalOutcomeUnknownError,
 }
 
@@ -367,16 +348,13 @@ def _borrow_token(cancellation, options=None):
         yield handle
 
 
-def _options(expected_revision=None, *, no_replace=False, memory_cap_bytes=None,
-             verification_timeout_ms=None):
+def _options(expected_revision=None, *, no_replace=False, memory_cap_bytes=None):
     options = abi.init(abi.Options())
     _expected(options, expected_revision)
     if no_replace:
         options.flags |= abi.NO_REPLACE
     if memory_cap_bytes is not None:
         options.memory_cap_bytes = _u64(memory_cap_bytes, "memory_cap_bytes")
-    if verification_timeout_ms is not None:
-        options.verification_timeout_ms = int(verification_timeout_ms)
     return options
 
 
@@ -776,7 +754,6 @@ def _decode_diff(data: bytes, baseline: str) -> EditDiff:
     return EditDiff(baseline, revision, baseline_revision, tuple(records), header == 1)
 
 
-_PUBLICATION = {1: "installed", 2: "installed_not_acknowledged", 3: "superseded", 4: "current", 5: "unverified"}
 _IDENTITY = {1: "file_id", 2: "path_and_digest"}
 
 
@@ -786,41 +763,30 @@ def _identity(identity) -> str:
 
 @dataclass(frozen=True)
 class PathPublication(_Dto):
-    """A coordinated path publication outcome (``SlopIfcEditPathOutcome``).
+    """The file a save installed (``SlopIfcEditPathOutcome``).
 
-    ``receipt`` is the owned :class:`PathReceipt` when one was issued; it can
-    retry acknowledgement or report destination status, including after the
-    model closes.
+    The byte count and SHA-256 come from the write; the file is not read again.
     """
 
-    publication: str
-    cause: Optional[str]
     identity_strength: Optional[str]
     revision: int
-    generation: int
     byte_count: int
     sha256: str
     resolved_path: str
     installed_identity: Optional[str]
-    current_identity: Optional[str]
     timings: Mapping[str, int] = field(default_factory=dict)
-    receipt: Optional["PathReceipt"] = field(default=None, compare=False, repr=False)
 
     def to_json(self) -> dict:
-        out = {"publication": self.publication, "revision": str(self.revision),
-               "generation": str(self.generation), "byteCount": str(self.byte_count),
+        out = {"revision": str(self.revision), "byteCount": str(self.byte_count),
                "sha256": self.sha256, "resolvedPath": self.resolved_path}
-        for name, value in (("cause", self.cause), ("identityStrength", self.identity_strength),
-                            ("installedIdentity", self.installed_identity),
-                            ("currentIdentity", self.current_identity)):
+        for name, value in (("identityStrength", self.identity_strength),
+                            ("installedIdentity", self.installed_identity)):
             if value is not None:
                 out[name] = value
         return out
 
 
-def _outcome(handle, receipt=None) -> Optional[PathPublication]:
-    if not handle:
-        return None
+def _outcome(handle) -> PathPublication:
     try:
         view = abi.init(abi.PathOutcomeView())
         status = _lib.slopifc_native_edit_path_outcome_view(handle, ctypes.byref(view), ctypes.sizeof(view))
@@ -828,16 +794,12 @@ def _outcome(handle, receipt=None) -> Optional[PathPublication]:
             raise _error(status, None)
         installed = view.installed_identity
         return PathPublication(
-            publication=_PUBLICATION.get(int(view.publication), str(view.publication)),
-            cause=abi.STATUS_NAMES.get(int(view.cause)) if view.cause else None,
             identity_strength=_IDENTITY.get(int(view.identity_strength)),
-            revision=int(view.revision), generation=int(view.generation),
+            revision=int(view.revision),
             byte_count=int(view.byte_count), sha256=bytes(view.sha256).hex(),
             resolved_path=_text(view.resolved_path),
             installed_identity=_identity(installed) if installed.volume or any(installed.file) else None,
-            current_identity=_identity(view.current_identity) if view.has_current_identity else None,
-            timings={name: int(getattr(view.timings, name)) for name in abi.TIMING_FIELDS},
-            receipt=receipt)
+            timings={name: int(getattr(view.timings, name)) for name in abi.TIMING_FIELDS})
     finally:
         _lib.slopifc_native_edit_path_outcome_release(handle)
 
@@ -1393,70 +1355,6 @@ class BufferedSave:
     @property
     def token(self) -> SaveReceipt:
         return self.receipt
-
-
-class PathReceipt:
-    """An owned path receipt. It can verify the destination after model close."""
-
-    __slots__ = ("_handle", "_lock", "__weakref__")
-
-    def __init__(self, handle):
-        self._handle = handle
-        self._lock = threading.Lock()
-
-    def _pointer(self):
-        if not self._handle:
-            raise IfcEditError("invalid_state", "path receipt is released", status=6)
-        return self._handle
-
-    def mark_saved(self, *, cancellation: Optional[CancellationToken] = None,
-                   verification_timeout_ms: Optional[int] = None) -> PathPublication:
-        """Retry acknowledgement under the destination slot; never writes again."""
-        return self._outcome(_lib.slopifc_native_edit_mark_path_saved, cancellation, verification_timeout_ms)
-
-    def status(self, *, cancellation: Optional[CancellationToken] = None,
-               verification_timeout_ms: Optional[int] = None) -> PathPublication:
-        """Verify the destination without acknowledging.
-
-        Returns the observation (``current``, ``superseded`` or ``unverified``)
-        rather than raising for it; other failures raise.
-        """
-        return self._outcome(_lib.slopifc_native_edit_path_publication_status, cancellation, verification_timeout_ms,
-                             observe=True)
-
-    def _outcome(self, function, cancellation, timeout, observe=False) -> PathPublication:
-        options = _options(verification_timeout_ms=timeout)
-        out, err = ctypes.c_void_p(), ctypes.c_void_p()
-        with _borrow_token(cancellation, options), self._lock:
-            status = function(self._pointer(), ctypes.byref(options), ctypes.byref(out), ctypes.byref(err))
-        publication = _outcome(out, self)
-        if status:
-            error = _error(status, err)
-            if observe and publication is not None and error.code in ("superseded", "destination_unverified"):
-                return publication
-            error.publication = publication
-            raise error
-        if err:
-            _lib.slopifc_native_edit_error_release(err)
-        return publication
-
-    def release(self) -> None:
-        with self._lock:
-            handle, self._handle = self._handle, None
-        if handle:
-            _lib.slopifc_native_edit_release_path_receipt(handle)
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        self.release()
-
-    def __del__(self):
-        try:
-            self.release()
-        except Exception:
-            pass
 
 
 # ---------------------------------------------------------------- reader protocol
@@ -2901,36 +2799,30 @@ class EditableFile:
     # --------------------------------------------------- saving
 
     def save(self, path, *, expected_revision=None, no_replace: bool = False,
-             cancellation: Optional[CancellationToken] = None,
-             verification_timeout_ms: Optional[int] = None) -> PathPublication:
-        """Atomically install the current revision at ``path`` and acknowledge it.
+             cancellation: Optional[CancellationToken] = None) -> PathPublication:
+        """Atomically install the current revision at ``path`` and mark it saved.
 
         The temporary is written beside the resolved destination and renamed
         over it. ``no_replace`` refuses an existing destination atomically.
-        Raises :class:`InstalledNotAcknowledgedError` (retry with
-        ``error.publication.receipt.mark_saved()``) or :class:`SupersededError`
-        after installation, and other :class:`IfcEditError` codes before it.
+        After any :class:`IfcEditError` the old file is in place and the model
+        stays unsaved. Saves of one process take turns for the destination
+        check and the rename, whatever their paths; a waiting save sees a
+        cancellation when its turn comes.
         """
         data = _path_bytes(path)
-        options = _options(expected_revision, no_replace=no_replace, verification_timeout_ms=verification_timeout_ms)
-        out, receipt, err = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
+        options = _options(expected_revision, no_replace=no_replace)
+        out, err = ctypes.c_void_p(), ctypes.c_void_p()
         with _borrow_token(cancellation, options):
             pointer = self._acquire()
             try:
                 status = _lib.slopifc_native_edit_save_publish_path(
                     pointer, data, len(data), ctypes.byref(options),
-                    ctypes.byref(out), ctypes.byref(receipt), ctypes.byref(err))
+                    ctypes.byref(out), ctypes.byref(err))
             finally:
                 self._gate.release()
-        owned = PathReceipt(receipt) if receipt else None
-        publication = _outcome(out, owned)
         if status:
-            error = _error(status, err)
-            error.publication = publication
-            raise error
-        if err:
-            _lib.slopifc_native_edit_error_release(err)
-        return publication
+            raise _error(status, err)
+        return _outcome(out)
 
     def _pinned_revision(self, expected_revision):
         """The revision a save will capture: the caller's, or the current one checked natively."""

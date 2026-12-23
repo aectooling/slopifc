@@ -3107,7 +3107,7 @@ pub export fn slopifc_native_edit_open_overlay(base_owner: ?*Owner, input: ?*con
     const target = out orelse return abi.fail(err_out, error.InvalidArgument, .{});
     target.* = null;
     const frozen_base = base_owner orelse return abi.fail(err_out, error.InvalidArgument, .{});
-    const options = abi.readOptions(input, 0, true, false) catch |err| return abi.fail(err_out, err, .{});
+    const options = abi.readOptions(input, 0, true) catch |err| return abi.fail(err_out, err, .{});
     Cancellation.check(options.cancellation) catch |err| return abi.fail(err_out, err, .{});
     frozen_base.retain();
     defer frozen_base.release();

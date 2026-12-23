@@ -16,7 +16,7 @@ _i32 = ctypes.c_int32
 _i64 = ctypes.c_int64
 _ptr = ctypes.c_void_p
 
-ABI_VERSION = 2
+ABI_VERSION = 3
 # Every descriptor carries its own version.
 DESCRIPTOR_VERSION = 1
 VALUE_WIRE_VERSION = 1
@@ -40,11 +40,10 @@ STATUS_NAMES = {
     40: "property_not_found", 41: "internal_error", 42: "unsupported_operation",
     43: "entity_referenced", 44: "parse_error", 45: "io_error", 46: "transaction_active",
     47: "save_chunk_pending", 48: "save_chunk_mismatch", 49: "save_delivery_incomplete",
-    50: "wrong_owner", 51: "save_released", 52: "save_failed", 53: "wrong_save_kind",
+    50: "wrong_owner", 51: "save_released", 52: "save_failed",
     54: "invalid_destination_path", 55: "destination_changed",
     56: "destination_identity_unavailable", 57: "destination_exists", 58: "destination_in_use",
-    59: "replacement_failed", 60: "installed_not_acknowledged", 61: "superseded",
-    62: "destination_unverified", 63: "external_outcome_unknown",
+    59: "replacement_failed", 63: "external_outcome_unknown",
     64: "destination_content_changed", 65: "inherited_property_set", 66: "type_not_owner",
     67: "required_inverse", 68: "empty_types", 69: "duplicate_type", 70: "string_too_long",
     71: "missing_entropy", 72: "invalid_columns", 73: "invalid_direction",
@@ -60,8 +59,6 @@ OK = 0
 CLOSED_MODEL = 3
 UNKNOWN_ENTITY = 7
 INVALID_ARGUMENT = 1
-INSTALLED_NOT_ACKNOWLEDGED = 60
-SUPERSEDED = 61
 
 # Feature bits used by the Python adapter.
 FEATURE_SESSION = 1 << 0
@@ -122,7 +119,7 @@ class Bytes(ctypes.Structure):
 
 class Options(ctypes.Structure):
     _fields_ = [("abi_version", _u32), ("descriptor_size", _u32), ("reserved", _u64),
-                ("flags", _u32), ("verification_timeout_ms", _u32),
+                ("flags", _u32), ("reserved_flags", _u32),
                 ("expected_revision", _u64), ("memory_cap_bytes", _u64), ("cancellation", _ptr)]
 
 
@@ -201,8 +198,7 @@ class PathIdentityView(ctypes.Structure):
                 ("canonical_leaf", Bytes), ("resolved_path", Bytes)]
 
 
-TIMING_FIELDS = ("produce_ns", "flush_ns", "queue_ns", "replace_ns", "verify_ns", "mark_ns",
-                 "slot_ns", "verified_bytes")
+TIMING_FIELDS = ("produce_ns", "flush_ns", "queue_ns", "replace_ns")
 
 
 class PathTimings(ctypes.Structure):
@@ -211,10 +207,8 @@ class PathTimings(ctypes.Structure):
 
 class PathOutcomeView(ctypes.Structure):
     _fields_ = [("abi_version", _u32), ("descriptor_size", _u32), ("reserved", _u64),
-                ("publication", _u32), ("cause", _u32), ("identity_strength", _u32),
-                ("has_current_identity", _u32), ("revision", _u64), ("generation", _u64),
-                ("byte_count", _u64), ("installed_identity", FileIdentity),
-                ("current_identity", FileIdentity), ("resolved_path", Bytes),
+                ("identity_strength", _u32), ("revision", _u64), ("byte_count", _u64),
+                ("installed_identity", FileIdentity), ("resolved_path", Bytes),
                 ("sha256", _u8 * 32), ("timings", PathTimings)]
 
 
@@ -589,10 +583,7 @@ SIGNATURES = (
     ("slopifc_native_edit_save_buffered", _S, [_ptr, P(Options), PP, PP, PP]),
     ("slopifc_native_edit_mark_saved", _S, [_ptr, _ptr, P(Options), PP]),
     ("slopifc_native_edit_release_save", None, [_ptr]),
-    ("slopifc_native_edit_save_publish_path", _S, [_ptr, _ptr, _u64, P(Options), PP, PP, PP]),
-    ("slopifc_native_edit_mark_path_saved", _S, [_ptr, P(Options), PP, PP]),
-    ("slopifc_native_edit_path_publication_status", _S, [_ptr, P(Options), PP, PP]),
-    ("slopifc_native_edit_release_path_receipt", None, [_ptr]),
+    ("slopifc_native_edit_save_publish_path", _S, [_ptr, _ptr, _u64, P(Options), PP, PP]),
     ("slopifc_native_edit_path_outcome_view", _S, [_ptr, P(PathOutcomeView), _u32]),
     ("slopifc_native_edit_path_outcome_release", None, [_ptr]),
     ("slopifc_native_edit_set_property_value", _S, [_ptr, P(PropertyEdit), P(HelperOptions), PP, PP]),

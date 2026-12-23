@@ -105,7 +105,7 @@ public sealed partial class ModelSession
         }
     }
 
-    /// <summary>Writes this model with M5's temporary, slot and atomic install, delivery only. The
+    /// <summary>Writes this model with a temporary and an atomic install, delivery only. The
     /// caller holds a write lease, so this runs even after the producing component replaced the
     /// model. Nothing is read from disk: an Apply result writes its overlay, and an opened model
     /// writes a session attached to the eager reader's own opening bytes, byte-identical to what

@@ -24,7 +24,7 @@ pub export fn slopifc_native_edit_point_retain(owner: ?*Owner, name: ?[*]const u
     target.* = .{ .owner_generation = 0, .revision = 0, .storage_generation = 0 };
     const model = owner orelse return abi.fail(err_out, error.InvalidArgument, .{});
     const text = readName(name, length) catch |err| return abi.fail(err_out, err, .{});
-    const opts = abi.readOptions(options, abi.expected_flag, false, false) catch |err| return abi.fail(err_out, err, .{});
+    const opts = abi.readOptions(options, abi.expected_flag, false) catch |err| return abi.fail(err_out, err, .{});
     model.retain();
     defer model.release();
     model.lock();

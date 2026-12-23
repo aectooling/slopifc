@@ -382,8 +382,8 @@ or enable and disable. There is no Boolean trigger input.
   progress`. Cancel write, closing the document or removing the component
   stops the write before it installs; once it installs, Write IFC reports
   what happened.
-- **What it writes.** A temporary file beside the destination, then M5's
-  per-destination slot and an atomic install. File, Bytes and Digest
+- **What it writes.** A temporary file beside the destination, then a
+  check of the destination and an atomic install. File, Bytes and Digest
   (SHA-256) describe the installed file; Summary says what was written and
   which guard applied. Nothing is acknowledged or marked saved: the edited
   model keeps no saved state. A model with no edits writes bytes identical

@@ -18,10 +18,10 @@ public enum IfcEditErrorCode : uint
     IdentityAttribute = 36, StructuralAttribute = 37, DuplicateAttribute = 38, AmbiguousSelection = 39,
     PropertyNotFound = 40, InternalError = 41, UnsupportedOperation = 42, ReferrersBlocked = 43,
     ParseError = 44, IoError = 45, TransactionActive = 46, SaveChunkPending = 47, SaveChunkMismatch = 48,
-    SaveDeliveryIncomplete = 49, WrongOwner = 50, SaveReleased = 51, SaveFailed = 52, WrongSaveKind = 53,
+    SaveDeliveryIncomplete = 49, WrongOwner = 50, SaveReleased = 51, SaveFailed = 52,
     InvalidDestinationPath = 54, DestinationChanged = 55, DestinationIdentityUnavailable = 56,
-    DestinationExists = 57, DestinationInUse = 58, ReplacementFailed = 59, InstalledNotAcknowledged = 60,
-    Superseded = 61, DestinationUnverified = 62, ExternalOutcomeUnknown = 63, DestinationContentChanged = 64,
+    DestinationExists = 57, DestinationInUse = 58, ReplacementFailed = 59,
+    ExternalOutcomeUnknown = 63, DestinationContentChanged = 64,
     InheritedPropertySet = 65, TypeNotOwner = 66, RequiredInverse = 67, EmptyTypes = 68, DuplicateType = 69,
     StringTooLong = 70, MissingEntropy = 71, InvalidColumns = 72, InvalidDirection = 73,
     InvalidPlacement = 74, InvalidProfile = 75, InvalidSweep = 76, RevolutionAxisClearance = 77,
@@ -101,7 +101,7 @@ internal struct EditOptions
 {
     public uint AbiVersion, DescriptorSize;
     public ulong Reserved;
-    public uint Flags, VerificationTimeoutMs;
+    public uint Flags, ReservedFlags;
     public ulong ExpectedRevision, MemoryCapBytes;
     public nint Cancellation;
     internal static EditOptions Create(nint cancellation) =>
@@ -203,7 +203,7 @@ internal struct EditPathIdentityView
 [StructLayout(LayoutKind.Sequential)]
 internal struct EditPathTimings
 {
-    public ulong ProduceNs, FlushNs, QueueNs, ReplaceNs, VerifyNs, MarkNs, SlotNs, VerifiedBytes;
+    public ulong ProduceNs, FlushNs, QueueNs, ReplaceNs;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -211,9 +211,9 @@ internal unsafe struct EditPathOutcomeView
 {
     public uint AbiVersion, DescriptorSize;
     public ulong Reserved;
-    public uint Publication, Cause, IdentityStrength, HasCurrentIdentity;
-    public ulong Revision, Generation, ByteCount;
-    public EditFileIdentity InstalledIdentity, CurrentIdentity;
+    public uint IdentityStrength;
+    public ulong Revision, ByteCount;
+    public EditFileIdentity InstalledIdentity;
     public NativeSpan ResolvedPath;
     public fixed byte Sha256[32];
     public EditPathTimings Timings;
@@ -478,7 +478,7 @@ internal static unsafe partial class EditNative
 
     internal static void CheckCloseAllowed() => CheckCompare(CloseChecked(0, out var error), error);
 
-    internal const uint ExpectedAbiVersion = 2;
+    internal const uint ExpectedAbiVersion = 3;
 
     internal static void EnsureFeatures()
     {
@@ -599,7 +599,7 @@ internal static unsafe partial class EditNative
     [LibraryImport(Library, EntryPoint = "slopifc_native_edit_save_accept")] internal static partial uint SaveAccept(nint save, ulong ordinal, out nint error);
     [LibraryImport(Library, EntryPoint = "slopifc_native_edit_save_buffered")] internal static partial uint SaveBuffered(EditModelHandle model, EditOptions* options, out nint bytes, out nint save, out nint error);
     [LibraryImport(Library, EntryPoint = "slopifc_native_edit_release_save")] internal static partial void ReleaseSave(nint save);
-    [LibraryImport(Library, EntryPoint = "slopifc_native_edit_save_publish_path_ex")] internal static partial uint SavePublishPathEx(EditModelHandle model, byte* path, ulong length, EditOptions* options, nint expectedDestination, byte* expectedSha256, uint flags, out nint outcome, nint* receipt, out nint error);
+    [LibraryImport(Library, EntryPoint = "slopifc_native_edit_save_publish_path_ex")] internal static partial uint SavePublishPathEx(EditModelHandle model, byte* path, ulong length, EditOptions* options, nint expectedDestination, byte* expectedSha256, uint flags, out nint outcome, out nint error);
     [LibraryImport(Library, EntryPoint = "slopifc_native_edit_path_identity")] internal static partial uint PathIdentity(byte* path, ulong length, out nint identity, out nint error);
     [LibraryImport(Library, EntryPoint = "slopifc_native_edit_path_identity_view")] internal static partial uint PathIdentityView(EditPathIdentityHandle identity, EditPathIdentityView* view, uint capacity);
     [LibraryImport(Library, EntryPoint = "slopifc_native_edit_path_identity_release")] internal static partial void PathIdentityRelease(nint identity);

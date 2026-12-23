@@ -1260,8 +1260,14 @@ pub const EditOverlay = struct {
         return if (self.cursor == 0) null else self.timeline.items[self.cursor - 1];
     }
     pub fn savePoint(self: *EditOverlay) !void {
+        self.commitSavePoint(try self.prepareSavePoint());
+    }
+    pub const SavedStates = @import("map.zig").Map(u32, State);
+    /// The part of a save point that can fail. `commitSavePoint` takes the
+    /// result, with no edit in between, or the caller frees it.
+    pub fn prepareSavePoint(self: *const EditOverlay) !SavedStates {
         if (self.pending != null) return error.TransactionActive;
-        var states: @import("map.zig").Map(u32, State) = .empty;
+        var states: SavedStates = .empty;
         errdefer states.deinit(self.allocator);
         // Match the writer: only published bits identify changed base rows.
         // The bitset is lazily allocated, so even an in-range map key is not
@@ -1271,6 +1277,9 @@ pub const EditOverlay = struct {
         for (self.appended.items, 0..) |item, i| if (item.live()) try states.put(self.allocator, self.ordinaryRow(@intCast(i)), item);
         var overrides = self.bulk_overrides.iterator();
         while (overrides.next()) |item| try states.put(self.allocator, item.key_ptr.*, item.value_ptr.*);
+        return states;
+    }
+    pub fn commitSavePoint(self: *EditOverlay, states: SavedStates) void {
         self.saved_states.deinit(self.allocator);
         self.saved_states = states;
         self.saved_header = self.header;

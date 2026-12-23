@@ -75,16 +75,12 @@ pub const Status = enum(u32) {
     wrong_owner = 50,
     save_released = 51,
     save_failed = 52,
-    wrong_save_kind = 53,
     invalid_destination_path = 54,
     destination_changed = 55,
     destination_identity_unavailable = 56,
     destination_exists = 57,
     destination_in_use = 58,
     replacement_failed = 59,
-    installed_not_acknowledged = 60,
-    superseded = 61,
-    destination_unverified = 62,
     external_outcome_unknown = 63,
     destination_content_changed = 64,
     inherited_property_set = 65,
@@ -184,7 +180,7 @@ pub const Options = extern struct {
     descriptor_size: u32 = @sizeOf(Options),
     reserved: u64 = 0,
     flags: u32 = 0,
-    verification_timeout_ms: u32 = 0,
+    reserved_flags: u32 = 0,
     expected_revision: u64 = 0,
     memory_cap_bytes: u64 = 0,
     cancellation: ?*Cancellation = null,
@@ -436,7 +432,6 @@ const base_reason_entries = .{
     .{ "AddressWindow", .resource_limit },
     .{ "InvalidOptions", .invalid_value },
     .{ "CoverageIncomplete", .internal_error },
-    .{ "WrongSaveKind", .wrong_save_kind },
     .{ "SaveReleased", .save_released },
     .{ "SaveFailed", .save_failed },
     .{ "UnsupportedOperation", .unsupported_operation },
@@ -514,8 +509,6 @@ const base_reason_entries = .{
     .{ "ReplacementFailed", .replacement_failed },
     .{ "DestinationReadOnly", .replacement_failed },
     .{ "DestinationIsFolder", .replacement_failed },
-    .{ "Superseded", .superseded },
-    .{ "DestinationUnverified", .destination_unverified },
     .{ "FileNotFound", .io_error },
     .{ "AccessDenied", .io_error },
     .{ "PermissionDenied", .io_error },
@@ -683,12 +676,10 @@ pub fn reset(out: ?*?*Error) void {
     if (out) |target| target.* = null;
     last_reason = null;
 }
-pub fn readOptions(input: ?*const Options, allowed_flags: u32, opening: bool, path_options: bool) !Options {
+pub fn readOptions(input: ?*const Options, allowed_flags: u32, opening: bool) !Options {
     const options = input orelse return .{};
-    if (options.abi_version != 1 or options.descriptor_size < @sizeOf(Options) or options.reserved != 0) return error.InvalidArgument;
-    if (options.flags & ~allowed_flags != 0 or
-        (!opening and options.memory_cap_bytes != 0) or (!path_options and options.verification_timeout_ms != 0))
-        return error.InvalidArgument;
+    if (options.abi_version != 1 or options.descriptor_size < @sizeOf(Options) or options.reserved != 0 or options.reserved_flags != 0) return error.InvalidArgument;
+    if (options.flags & ~allowed_flags != 0 or (!opening and options.memory_cap_bytes != 0)) return error.InvalidArgument;
     return options.*;
 }
 pub fn expected(options: Options) ?u64 {
@@ -696,7 +687,7 @@ pub fn expected(options: Options) ?u64 {
 }
 
 pub export fn slopifc_native_edit_abi_version() u32 {
-    return 2;
+    return 3;
 }
 /// Session ABI, committed reads and guarded path publication (bits 0-6).
 /// #386 (M5-2) owns bits 7-13 and #391 (M5-3) bits 14-20; M6 A1a pinned
@@ -762,17 +753,14 @@ pub export fn slopifc_native_edit_cancel_create(out: ?*?*Cancellation) Status {
     return .ok;
 }
 pub export fn slopifc_native_edit_cancel_request(token: ?*Cancellation) void {
-    if (token) |t| {
-        t.requested.store(1, .release);
-        path.signalWaiters();
-    }
+    if (token) |t| t.requested.store(1, .release);
 }
 pub export fn slopifc_native_edit_cancel_release(token: ?*Cancellation) void {
     Cancellation.release(token);
 }
 
 fn open(data: Bytes, input: ?*const Options, from_path: bool) !*Owner {
-    const options = try readOptions(input, 0, true, false);
+    const options = try readOptions(input, 0, true);
     const bytes = try data.slice();
     try Cancellation.check(options.cancellation);
     if (from_path and (bytes.len == 0 or std.mem.indexOfScalar(u8, bytes, 0) != null or !std.unicode.utf8ValidateSlice(bytes))) return error.InvalidArgument;
@@ -803,10 +791,7 @@ pub export fn slopifc_native_edit_close(owner: ?*Owner) void {
 pub export fn slopifc_native_edit_close_checked(owner: ?*Owner, err_out: ?*?*Error) Status {
     reset(err_out);
     if (compare.inAdmissionCallback()) return fail(err_out, error.InvalidState, .{});
-    if (owner) |model| {
-        model.close();
-        path.signalWaiters();
-    }
+    if (owner) |model| model.close();
     return .ok;
 }
 pub export fn slopifc_native_edit_retain(owner: ?*Owner) void {
@@ -1089,7 +1074,7 @@ pub export fn slopifc_native_edit_commit(owner: ?*Owner, attrs: ?[*]const Attrib
     const target = out orelse return fail(err_out, error.InvalidArgument, .{});
     target.* = null;
     const model = owner orelse return fail(err_out, error.InvalidArgument, .{});
-    const options = readOptions(input, expected_flag, false, false) catch |err| return fail(err_out, err, .{});
+    const options = readOptions(input, expected_flag, false) catch |err| return fail(err_out, err, .{});
     if (count > std.math.maxInt(usize) / @sizeOf(Attribute)) return fail(err_out, error.ResourceLimit, .{});
     const rows = if (count == 0) &.{} else (attrs orelse return fail(err_out, error.InvalidArgument, .{}))[0..@intCast(count)];
     model.retain();
@@ -1132,7 +1117,7 @@ fn historyAbi(owner: ?*Owner, input: ?*const Options, operation: History, out: ?
     const target = out orelse return fail(err_out, error.InvalidArgument, .{});
     target.* = null;
     const model = owner orelse return fail(err_out, error.InvalidArgument, .{});
-    const options = readOptions(input, expected_flag, false, false) catch |err| return fail(err_out, err, .{});
+    const options = readOptions(input, expected_flag, false) catch |err| return fail(err_out, err, .{});
     model.retain();
     defer model.release();
     model.lock();
@@ -1155,14 +1140,14 @@ fn begin(model: *Owner, options: Options, chunk_size: usize) !*Save {
     defer model.release();
     model.lock();
     defer model.unlock();
-    return Save.begin(model, expected(options), options.cancellation, chunk_size, false);
+    return Save.begin(model, expected(options), options.cancellation, chunk_size);
 }
 pub export fn slopifc_native_edit_save_begin(owner: ?*Owner, chunk_size: u32, input: ?*const Options, out: ?*?*Save, err_out: ?*?*Error) Status {
     reset(err_out);
     const target = out orelse return fail(err_out, error.InvalidArgument, .{});
     target.* = null;
     const model = owner orelse return fail(err_out, error.InvalidArgument, .{});
-    const options = readOptions(input, expected_flag, false, false) catch |err| return fail(err_out, err, .{});
+    const options = readOptions(input, expected_flag, false) catch |err| return fail(err_out, err, .{});
     target.* = begin(model, options, if (chunk_size == 0) session.default_chunk else chunk_size) catch |err| return fail(err_out, err, .{});
     return .ok;
 }
@@ -1191,11 +1176,11 @@ pub export fn slopifc_native_edit_mark_saved(owner: ?*Owner, handle: ?*Save, inp
     save.retain();
     defer save.release();
     if (model != save.owner) return fail(err_out, error.WrongOwner, .{});
-    const options = readOptions(input, expected_flag, false, false) catch |err| return fail(err_out, err, .{});
+    const options = readOptions(input, expected_flag, false) catch |err| return fail(err_out, err, .{});
     model.lock();
     defer model.unlock();
     Cancellation.check(options.cancellation) catch |err| return fail(err_out, err, .{});
-    save.mark(expected(options), false) catch |err| return fail(err_out, err, .{ .expected = expected(options), .current = model.overlay.revision });
+    save.mark(expected(options)) catch |err| return fail(err_out, err, .{ .expected = expected(options), .current = model.overlay.revision });
     return .ok;
 }
 pub export fn slopifc_native_edit_release_save(handle: ?*Save) void {
@@ -1228,55 +1213,39 @@ pub export fn slopifc_native_edit_save_buffered(owner: ?*Owner, input: ?*const O
     const receipt = save_out orelse return fail(err_out, error.InvalidArgument, .{});
     receipt.* = null;
     const model = owner orelse return fail(err_out, error.InvalidArgument, .{});
-    const options = readOptions(input, expected_flag, false, false) catch |err| return fail(err_out, err, .{});
+    const options = readOptions(input, expected_flag, false) catch |err| return fail(err_out, err, .{});
     receipt.* = buffered(model, options, target) catch |err| return fail(err_out, err, .{});
     return .ok;
 }
 
-fn publicationOptions(input: ?*const Options, publishing: bool) !path.Options {
-    const options = try readOptions(input, if (publishing) expected_flag | no_replace_flag else expected_flag, false, true);
-    return .{
-        .expected = expected(options),
-        .replace = options.flags & no_replace_flag == 0,
-        .cancellation = options.cancellation,
-        .timeout_ms = options.verification_timeout_ms,
-    };
+/// The outcome describes the installed file. A failed save has none: nothing
+/// was installed and the model is as unsaved as before.
+pub export fn slopifc_native_edit_save_publish_path(owner: ?*Owner, name: ?[*]const u8, len: u64, input: ?*const Options, outcome: ?*?*path.Outcome, err_out: ?*?*Error) Status {
+    return slopifc_native_edit_save_publish_path_ex(owner, name, len, input, null, null, 0, outcome, err_out);
 }
-fn pathStatus(result: *path.Outcome, cause: ?anyerror, err_out: ?*?*Error, options: path.Options) Status {
-    const err = cause orelse return .ok;
-    const code = fail(err_out, err, .{ .expected = options.expected });
-    result.view.cause = @backingInt(code);
-    return switch (result.view.publication) {
-        .installed_not_acknowledged => .installed_not_acknowledged,
-        .superseded => .superseded,
-        .destination_unverified => .destination_unverified,
-        else => code,
-    };
-}
-pub export fn slopifc_native_edit_save_publish_path(owner: ?*Owner, name: ?[*]const u8, len: u64, input: ?*const Options, outcome: ?*?*path.Outcome, receipt: ?*?*path.Receipt, err_out: ?*?*Error) Status {
-    return slopifc_native_edit_save_publish_path_ex(owner, name, len, input, null, null, 0, outcome, receipt, err_out);
-}
-pub export fn slopifc_native_edit_save_publish_path_ex(owner: ?*Owner, name: ?[*]const u8, len: u64, input: ?*const Options, identity: ?*const path.PathIdentity, digest: ?*const [32]u8, flags: u32, outcome: ?*?*path.Outcome, receipt: ?*?*path.Receipt, err_out: ?*?*Error) Status {
+pub export fn slopifc_native_edit_save_publish_path_ex(owner: ?*Owner, name: ?[*]const u8, len: u64, input: ?*const Options, identity: ?*const path.PathIdentity, digest: ?*const [32]u8, flags: u32, outcome: ?*?*path.Outcome, err_out: ?*?*Error) Status {
     reset(err_out);
     const result_out = outcome orelse return fail(err_out, error.InvalidArgument, .{});
     result_out.* = null;
-    if (receipt) |target| target.* = null;
-    if (flags & ~@as(u32, 1) != 0 or (flags == 0 and receipt == null)) return fail(err_out, error.InvalidArgument, .{});
+    if (flags & ~@as(u32, 1) != 0) return fail(err_out, error.InvalidArgument, .{});
     const model = owner orelse return fail(err_out, error.InvalidArgument, .{});
-    var options = publicationOptions(input, true) catch |err| return fail(err_out, err, .{});
-    options.acknowledge = flags == 0;
+    const settings = readOptions(input, expected_flag | no_replace_flag, false) catch |err| return fail(err_out, err, .{});
+    const options: path.Options = .{
+        .expected = expected(settings),
+        .cancellation = settings.cancellation,
+        .replace = settings.flags & no_replace_flag == 0,
+        .acknowledge = flags == 0,
+        .destination = identity,
+        .current_digest = if (digest) |sha256| sha256.* else null,
+    };
     // An acknowledged publication would move a frozen model's saved revision.
     if (options.acknowledge and @atomicLoad(bool, &model.frozen, .acquire)) return fail(err_out, error.Frozen, .{});
-    options.destination = identity;
-    options.current_digest = if (digest) |sha256| sha256.* else null;
     const destination = (Bytes{ .ptr = name, .len = len }).slice() catch |err| return fail(err_out, err, .{});
     model.retain();
     defer model.release();
-    const result = path.publish(model, destination, options) catch |err|
+    result_out.* = path.publish(model, destination, options) catch |err|
         return fail(err_out, err, .{ .expected = options.expected, .file = .{ .action = .save, .path = destination } });
-    result_out.* = result.outcome;
-    if (options.acknowledge) receipt.?.* = result.receipt else result.receipt.release();
-    return pathStatus(result.outcome, result.cause, err_out, options);
+    return .ok;
 }
 pub export fn slopifc_native_edit_path_identity(name: ?[*]const u8, len: u64, out: ?*?*path.PathIdentity, err_out: ?*?*Error) Status {
     reset(err_out);
@@ -1295,34 +1264,6 @@ pub export fn slopifc_native_edit_path_identity_view(identity: ?*const path.Path
 }
 pub export fn slopifc_native_edit_path_identity_release(identity: ?*path.PathIdentity) void {
     if (identity) |handle| handle.release();
-}
-pub export fn slopifc_native_edit_drain_path_verifiers() void {
-    path.drainVerifiers();
-}
-fn observeAbi(handle: ?*path.Receipt, input: ?*const Options, out: ?*?*path.Outcome, err_out: ?*?*Error, mark: bool) Status {
-    reset(err_out);
-    const target = out orelse return fail(err_out, error.InvalidArgument, .{});
-    target.* = null;
-    const receipt = handle orelse return fail(err_out, error.InvalidArgument, .{});
-    const options = publicationOptions(input, false) catch |err| return fail(err_out, err, .{});
-    if (!mark and options.expected != null) return fail(err_out, error.InvalidArgument, .{});
-    receipt.retain();
-    defer receipt.release();
-    const result = path.observe(receipt, options, mark) catch |err| return fail(err_out, err, .{ .expected = options.expected });
-    target.* = result.outcome;
-    return pathStatus(result.outcome, result.cause, err_out, options);
-}
-pub export fn slopifc_native_edit_mark_path_saved(handle: ?*path.Receipt, input: ?*const Options, out: ?*?*path.Outcome, err_out: ?*?*Error) Status {
-    return observeAbi(handle, input, out, err_out, true);
-}
-pub export fn slopifc_native_edit_path_publication_status(handle: ?*path.Receipt, input: ?*const Options, out: ?*?*path.Outcome, err_out: ?*?*Error) Status {
-    return observeAbi(handle, input, out, err_out, false);
-}
-pub export fn slopifc_native_edit_release_path_receipt(handle: ?*path.Receipt) void {
-    if (handle) |receipt| {
-        receipt.revoke();
-        receipt.release();
-    }
 }
 pub export fn slopifc_native_edit_path_outcome_view(handle: ?*const path.Outcome, out: ?*path.View, capacity: u32) Status {
     const result = handle orelse return .invalid_argument;

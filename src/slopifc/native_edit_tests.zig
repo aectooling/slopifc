@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const native = @import("native_edit_abi.zig");
 const session = @import("native_edit_session.zig");
 const publication = @import("native_edit_path.zig");
+const fs = @import("native_edit_fs.zig");
 const a = std.testing.allocator;
 const io = std.testing.io;
 const expect = std.testing.expect;
@@ -48,6 +49,11 @@ fn commit(owner: *session.Owner, edits: []const native.testing.AttributeEdit) !*
 }
 fn editName(owner: *session.Owner) !void {
     const result = try commit(owner, &.{attribute(wall, 2, golden_name)});
+    result.release();
+}
+
+fn editLabel(owner: *session.Owner) !void {
+    const result = try commit(owner, &.{attribute(3, 2, golden_label)});
     result.release();
 }
 
@@ -129,6 +135,11 @@ const Harness = struct {
     fn name(self: Harness, leaf: []const u8) ![]u8 {
         return std.fs.path.join(a, &.{ self.root, leaf });
     }
+    fn holds(self: Harness, leaf: []const u8, digest: [32]u8) !void {
+        const bytes = try self.sandbox.dir.readFileAlloc(io, leaf, a, .unlimited);
+        defer a.free(bytes);
+        try eq(digest, sha256(bytes));
+    }
     fn only(self: Harness, expected: []const []const u8) !void {
         var it = self.sandbox.dir.iterate();
         var count: usize = 0;
@@ -163,19 +174,7 @@ fn supportsAtomicNoReplace(dir: std.Io.Dir) !bool {
     };
 }
 
-fn expectNoReplaceCollision(result: anyerror!publication.Result, supported: bool) !void {
-    const installed = result catch |err| {
-        // Some providers report the existing entry before checking whether
-        // they can honor the no-replace flag for an absent destination.
-        if (err == error.DestinationExists or (!supported and err == error.UnsupportedOperation)) return;
-        return err;
-    };
-    installed.receipt.release();
-    installed.outcome.release();
-    return error.TestExpectedError;
-}
-
-test "save atomic no-replace collision leaves earlier generation and bytes intact" {
+test "save atomic no-replace collision leaves the earlier file intact" {
     var box = try Harness.init();
     defer box.deinit();
     const name = try box.name("target.ifc");
@@ -188,39 +187,284 @@ test "save atomic no-replace collision leaves earlier generation and bytes intac
     const supported = try supportsAtomicNoReplace(box.sandbox.dir);
     if (!supported) {
         var result: ?*publication.Outcome = null;
-        var receipt: ?*publication.Receipt = null;
         const options: Options = .{ .flags = 2 }; // SLOPIFC_EDIT_NO_REPLACE
-        try eq(Status.unsupported_operation, native.slopifc_native_edit_save_publish_path(
-            first,
-            name.ptr,
-            name.len,
-            &options,
-            &result,
-            &receipt,
-            null,
-        ));
-        try expect(result == null and receipt == null);
+        try eq(Status.unsupported_operation, native.slopifc_native_edit_save_publish_path(first, name.ptr, name.len, &options, &result, null));
+        try expect(result == null);
         try box.only(&.{});
     }
     const good = try publication.publish(first, name, .{ .replace = !supported });
-    defer good.receipt.release();
-    defer good.outcome.release();
-    try expect(good.cause == null);
-    try expectNoReplaceCollision(publication.publish(second, name, .{ .replace = false }), supported);
-    const status = try publication.observe(good.receipt, .{}, false);
-    defer status.outcome.release();
-    try expect(status.cause == null);
-    const replacement = try publication.publish(first, name, .{});
-    defer replacement.receipt.release();
-    defer replacement.outcome.release();
-    try expect(replacement.cause == null);
-    try eq(good.outcome.view.generation + 1, replacement.outcome.view.generation);
-    try std.testing.expectEqualSlices(u8, &good.outcome.view.sha256, &replacement.outcome.view.sha256);
-    try expect(!first.overlay.dirty());
-    const old = try publication.observe(good.receipt, .{}, false);
-    defer old.outcome.release();
-    try eq(error.Superseded, old.cause.?);
+    defer good.release();
+    if (publication.publish(second, name, .{ .replace = false })) |outcome| {
+        outcome.release();
+        return error.TestExpectedError;
+    } else |err| {
+        // Some providers report the existing entry before checking whether
+        // they can honor the no-replace flag for an absent destination.
+        if (err != error.DestinationExists and (supported or err != error.UnsupportedOperation)) return err;
+    }
+    try box.holds("target.ifc", good.view.sha256);
+    try expect(!first.overlay.dirty() and second.overlay.dirty());
+    const replacement = try publication.publish(second, name, .{});
+    defer replacement.release();
+    try box.holds("target.ifc", replacement.view.sha256);
+    try expect(!second.overlay.dirty());
     try box.only(&.{"target.ifc"});
+}
+
+const Saver = struct {
+    owner: *session.Owner,
+    name: []const u8,
+    options: publication.Options = .{},
+    ready: *std.atomic.Value(u32),
+    outcome: anyerror!*publication.Outcome = error.Unexpected,
+
+    fn run(self: *Saver) void {
+        _ = self.ready.fetchAdd(1, .acq_rel);
+        while (self.ready.load(.acquire) < 2) std.atomic.spinLoopHint();
+        self.outcome = publication.publish(self.owner, self.name, self.options);
+    }
+};
+
+test "of two saves that expect the same existing file, one wins and the other stays unsaved" {
+    var box = try Harness.init();
+    defer box.deinit();
+    const name = try box.name("target.ifc");
+    defer a.free(name);
+    // Without the swap mutex both succeed in about one round of six.
+    for (0..100) |_| {
+        try box.sandbox.dir.writeFile(io, .{ .sub_path = "target.ifc", .data = "old" });
+        const seen = try publication.PathIdentity.capture(name);
+        defer seen.release();
+        var ready: std.atomic.Value(u32) = .init(0);
+        var savers: [2]Saver = undefined;
+        for (&savers) |*saver| saver.* = .{ .owner = try model(), .name = name, .options = .{ .destination = seen }, .ready = &ready };
+        defer for (savers) |saver| close(saver.owner);
+        try editName(savers[0].owner);
+        try editLabel(savers[1].owner);
+        const thread = try std.Thread.spawn(.{}, Saver.run, .{&savers[0]});
+        savers[1].run();
+        thread.join();
+        var winners: usize = 0;
+        for (savers) |saver| {
+            if (saver.outcome) |outcome| {
+                defer outcome.release();
+                winners += 1;
+                try expect(!saver.owner.overlay.dirty());
+                try box.holds("target.ifc", outcome.view.sha256);
+            } else |err| {
+                try eq(error.DestinationChanged, err);
+                try expect(saver.owner.overlay.dirty());
+            }
+        }
+        try eq(@as(usize, 1), winners);
+        try box.only(&.{"target.ifc"});
+    }
+}
+
+test "looking at a destination does not disturb a save to it" {
+    var box = try Harness.init();
+    defer box.deinit();
+    const name = try box.name("target.ifc");
+    defer a.free(name);
+    const owner = try model();
+    defer close(owner);
+    const Looker = struct {
+        fn run(path: []const u8, stop: *std.atomic.Value(bool), failed: *std.atomic.Value(bool)) void {
+            while (!stop.load(.acquire)) {
+                const seen = publication.PathIdentity.capture(path) catch {
+                    failed.store(true, .release);
+                    return;
+                };
+                seen.release();
+            }
+        }
+    };
+    var stop: std.atomic.Value(bool) = .init(false);
+    var failed: std.atomic.Value(bool) = .init(false);
+    {
+        const looker = try std.Thread.spawn(.{}, Looker.run, .{ name, &stop, &failed });
+        defer looker.join();
+        defer stop.store(true, .release);
+        // On Windows about every second save failed while looks took no turn.
+        for (0..50) |_| (try publication.publish(owner, name, .{})).release();
+    }
+    try expect(!failed.load(.acquire));
+}
+
+/// Stands in for a server: resolving `path` does not return until `answer`.
+const DeadServer = struct {
+    var path: []const u8 = "";
+    var calls_before: std.atomic.Value(u32) = .init(0);
+    var waiting: std.atomic.Value(bool) = .init(false);
+    var answer: std.atomic.Value(bool) = .init(false);
+    var gave_up: std.atomic.Value(bool) = .init(false);
+
+    fn resolve(name: []const u8) void {
+        if (!std.mem.endsWith(u8, name, path)) return;
+        if (calls_before.load(.acquire) > 0) {
+            _ = calls_before.fetchSub(1, .acq_rel);
+            return;
+        }
+        waiting.store(true, .release);
+        // Bounded, so that a failure is reported and does not hang the tests.
+        for (0..10_000) |_| {
+            if (answer.load(.acquire)) return;
+            io.sleep(.fromMilliseconds(1), .awake) catch {};
+        }
+        gave_up.store(true, .release);
+    }
+    fn look(name: []const u8) void {
+        if (publication.PathIdentity.capture(name)) |seen| seen.release() else |_| {}
+    }
+    fn save(owner: *session.Owner, name: []const u8) void {
+        if (publication.publish(owner, name, .{})) |outcome| outcome.release() else |_| {}
+    }
+};
+
+test "a path that does not answer holds up no other save or look" {
+    var box = try Harness.init();
+    defer box.deinit();
+    const local = try box.name("local.ifc");
+    defer a.free(local);
+    const remote = try box.name("remote.ifc");
+    defer a.free(remote);
+    const here = try model();
+    defer close(here);
+    const there = try model();
+    defer close(there);
+    DeadServer.path = "remote.ifc";
+    fs.test_resolve = DeadServer.resolve;
+    defer fs.test_resolve = null;
+    // A look, a save as it starts, and a save before its swap.
+    for ([_]struct { bool, u32 }{ .{ false, 0 }, .{ true, 0 }, .{ true, 1 } }) |case| {
+        const saves, const calls_before = case;
+        DeadServer.calls_before.store(calls_before, .release);
+        DeadServer.waiting.store(false, .release);
+        DeadServer.answer.store(false, .release);
+        const thread = if (saves)
+            try std.Thread.spawn(.{}, DeadServer.save, .{ there, remote })
+        else
+            try std.Thread.spawn(.{}, DeadServer.look, .{remote});
+        {
+            defer thread.join();
+            defer DeadServer.answer.store(true, .release);
+            while (!DeadServer.waiting.load(.acquire)) try std.Thread.yield();
+            (try publication.publish(here, local, .{})).release();
+            (try publication.PathIdentity.capture(local)).release();
+        }
+        try expect(!DeadServer.gave_up.load(.acquire));
+    }
+}
+
+test "another spelling and a link name the same destination" {
+    var box = try Harness.init();
+    defer box.deinit();
+    const name = try box.name("Target.ifc");
+    defer a.free(name);
+    try box.sandbox.dir.writeFile(io, .{ .sub_path = "Target.ifc", .data = "old" });
+    try box.sandbox.dir.createDir(io, "sub", .default_dir);
+    const direct = try publication.PathIdentity.capture(name);
+    defer direct.release();
+    if (builtin.os.tag == .windows) {
+        const spelled = try box.name("TARGET.IFC");
+        defer a.free(spelled);
+        const seen = try publication.PathIdentity.capture(spelled);
+        defer seen.release();
+        try expect(direct.destination.sameKey(seen.destination));
+        try std.testing.expectEqualStrings(direct.destination.absolute, seen.destination.absolute);
+    }
+    const target = if (builtin.os.tag == .windows) "..\\Target.ifc" else "../Target.ifc";
+    // Windows may not let this account create links.
+    box.sandbox.dir.symLink(io, target, "sub/link.ifc", .{}) catch return error.SkipZigTest;
+    const link = try box.name("sub/link.ifc");
+    defer a.free(link);
+    const owner = try model();
+    defer close(owner);
+    const outcome = try publication.publish(owner, link, .{ .destination = direct });
+    defer outcome.release();
+    try box.holds("Target.ifc", outcome.view.sha256);
+}
+
+test "a save without memory leaves the old file and an unsaved model, or finishes" {
+    var box = try Harness.init();
+    defer box.deinit();
+    const name = try box.name("target.ifc");
+    defer a.free(name);
+    const heap = &session.test_heap;
+    defer heap.fail_index = std.math.maxInt(usize);
+    var refused: usize = 0;
+    for (0..1000) |n| {
+        const owner = try model();
+        defer close(owner);
+        try editName(owner);
+        try box.sandbox.dir.writeFile(io, .{ .sub_path = "target.ifc", .data = "old" });
+        var outcome: ?*publication.Outcome = null;
+        heap.has_induced_failure = false;
+        heap.fail_index = heap.alloc_index + n;
+        const status = native.slopifc_native_edit_save_publish_path(owner, name.ptr, name.len, null, &outcome, null);
+        heap.fail_index = std.math.maxInt(usize);
+        try box.only(&.{"target.ifc"});
+        if (status == .ok) {
+            defer native.slopifc_native_edit_path_outcome_release(outcome);
+            try box.holds("target.ifc", outcome.?.view.sha256);
+            try expect(!owner.overlay.dirty());
+            if (heap.has_induced_failure) continue;
+            // The save point's own allocation is among the refusals.
+            try expect(refused > 10);
+            return;
+        }
+        refused += 1;
+        try eq(Status.out_of_memory, status);
+        try expect(outcome == null and owner.overlay.dirty());
+        try eq(@as(u64, 0), owner.overlay.saved_revision);
+        try box.holds("target.ifc", sha256("old"));
+    }
+    return error.TestUnexpectedResult;
+}
+
+fn sha256(bytes: []const u8) [32]u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    return digest;
+}
+
+test "an edit during a save refuses it or stays unsaved" {
+    var box = try Harness.init();
+    defer box.deinit();
+    const name = try box.name("target.ifc");
+    defer a.free(name);
+    const owner = try model();
+    defer close(owner);
+    const Editor = struct {
+        fn run(target: *session.Owner, stop: *std.atomic.Value(bool)) void {
+            while (!stop.load(.acquire)) {
+                editName(target) catch unreachable;
+                var result: ?*Result = null;
+                if (native.slopifc_native_edit_undo(target, null, &result, null) != .ok) unreachable;
+                result.?.release();
+                std.Thread.yield() catch {};
+            }
+        }
+    };
+    var stop: std.atomic.Value(bool) = .init(false);
+    const editor = try std.Thread.spawn(.{}, Editor.run, .{ owner, &stop });
+    defer editor.join();
+    defer stop.store(true, .release);
+    var last = sha256("old");
+    try box.sandbox.dir.writeFile(io, .{ .sub_path = "target.ifc", .data = "old" });
+    for (0..100) |_| {
+        const outcome = publication.publish(owner, name, .{}) catch |err| {
+            try eq(error.RevisionChanged, err);
+            try box.holds("target.ifc", last);
+            continue;
+        };
+        defer outcome.release();
+        last = outcome.view.sha256;
+        try box.holds("target.ifc", last);
+        owner.lock();
+        defer owner.unlock();
+        try eq(outcome.view.revision, owner.overlay.saved_revision);
+    }
 }
 
 const helpers = @import("native_edit_helpers.zig");

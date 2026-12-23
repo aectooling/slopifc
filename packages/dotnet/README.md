@@ -214,9 +214,10 @@ IfcExportOutcome written = edited.Export("out.ifc");
   projection until the edited model is disposed.
   `Validate` refuses edited content (`UnsupportedOperation`): validate the
   exported file.
-- `Export` uses M5's temporary, destination slot and atomic install in
-  delivery-only mode. It returns no receipt and leaves the saved revision and
-  dirty flag unchanged. `IfcExportOptions` take an expected destination key
+- `Export` writes a temporary beside the destination and installs it
+  atomically. It leaves the saved revision and dirty flag unchanged. The
+  outcome's byte count and SHA-256 come from the write; the file is not read
+  again. `IfcExportOptions` take an expected destination key
   (`IfcDestinationKey.Identify`), an expected destination SHA-256 or
   `NoReplace`.
 - Disposal order is free. Disposing a base with live edited models defers its
@@ -233,12 +234,16 @@ opening bytes and owns a lease on them until the edit store releases them.
 using var model = IfcEditModel.Open("input.ifc");
 model.SetAttribute(9, "Name", IfcEditValue.String("Exterior"),
     expectedRevision: model.GetRevision());
-using var publication = model.Save("reviewed.ifc");
+IfcExportOutcome saved = model.Save("reviewed.ifc");
 ```
 
 `IfcEditModel` implements `IIfcReader` and supports explicit transactions,
 history, property and relationship edits, safe deletion, authoring,
 live validation, and buffered, streamed and atomic path saves.
+`Save` marks the model saved. After any failure the old file is in place and
+the model stays unsaved. Saves, exports and `IfcDestinationKey.Identify` take
+turns while they check or replace a destination, also when the paths differ. A
+waiting save sees a cancellation when its turn comes.
 Dispose an uncommitted transaction to abort it. `HistoryBytes` is only in
 `GetState()`, not in the state of each mutation result. Buffered saves use
 `MarkSaved` after delivery. Stream saves acknowledge after flushing. With `markSaved: false`, the caller

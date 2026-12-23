@@ -1,5 +1,6 @@
 using SlopIfc;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 
 // End-to-end smoke paths through the managed binding. Core behaviour is tested in Zig.
@@ -20,6 +21,7 @@ Check(Marshal.SizeOf<RenderDescriptor>() == 512 && Marshal.OffsetOf<RenderDescri
 Check(Marshal.SizeOf<NativeGeometryOptions>() == 64 && Marshal.SizeOf<NativeBatchLimits>() == 48 && Marshal.SizeOf<NativeBatchMemory>() == 80, "batch layouts");
 Check(Marshal.SizeOf<NativeCurveQuality>() == 32 && Marshal.OffsetOf<NativeCurveQuality>(nameof(NativeCurveQuality.ChordErrorMetres)).ToInt32() == 8, "quality layout");
 Check(Marshal.SizeOf<EditOptions>() == 48 && Marshal.SizeOf<EditState>() == 88 && Marshal.SizeOf<EditChange>() == 48, "edit option/state layouts");
+Check(Marshal.SizeOf<EditPathOutcomeView>() == 144 && Marshal.SizeOf<EditPathIdentityView>() == 120, "path layouts");
 Check(Marshal.SizeOf<EditResultView>() == 232 && Marshal.OffsetOf<EditResultView>(nameof(EditResultView.Bytes)).ToInt32() == 208, "edit result layout");
 Check(Marshal.SizeOf<EditReadRow>() == 56 && Marshal.SizeOf<EditCursor>() == 48 && Marshal.SizeOf<EditReadView>() == 104, "edit read layouts");
 Check(Marshal.SizeOf<EditErrorView>() == 304 && Marshal.OffsetOf<EditErrorView>(nameof(EditErrorView.TableRow)).ToInt32() == 296, "edit error layout");
@@ -137,7 +139,10 @@ try
         edit.SetAttribute(20, "Name", IfcEditValue.Text("Renamed wall"));
         edit.AddPropertySet(new([20], "Smoke", [new("Status", IfcEditValue.Typed("IFCLABEL", IfcEditValue.Text("Checked")))]));
         Throws<IfcReferencedEntityException>(() => edit.Delete([20]));
-        edit.Save(output);
+        var saved = edit.Save(output);
+        var written = File.ReadAllBytes(output);
+        Check(saved.ByteCount == (ulong)written.Length && saved.Sha256.AsSpan().SequenceEqual(SHA256.HashData(written)), "a save reports what it wrote");
+        Check(!edit.GetState().Dirty, "a save marks the model saved");
     }
     using var reopened = IfcModel.Open(output);
     Check(reopened.Find(20)!.Value.GetAttribute(2).Text == "Renamed wall", "saved attribute edit");
@@ -222,7 +227,7 @@ try
             Check(a.ToArray().AsSpan().SequenceEqual(b.ToArray()), "attached and path-opened bases export identical edits");
         }
         var outcome = edited.Export(attachOut);
-        Check(outcome.Publication == IfcPublication.Installed && File.Exists(attachOut), "attached edits export to a new path");
+        Check(outcome.ByteCount == (ulong)new FileInfo(attachOut).Length, "attached edits export to a new path");
         using (var reopened = IfcModel.Open(attachOut))
             Check(reopened.Find(20)!.Value.GetAttribute(2).Text == "Attached wall", "exported attached edits reopen");
         using (var from = attached.View)

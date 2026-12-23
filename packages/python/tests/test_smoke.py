@@ -1,6 +1,7 @@
 """End-to-end smoke paths through the Python binding. Core behaviour is tested in Zig."""
 import ctypes
 import gc
+import hashlib
 import io
 import os
 from pathlib import Path
@@ -20,7 +21,7 @@ HEADER = (ROOT / "include/slopifc_native.h").read_text(encoding="utf-8")
 EDIT_SIZES = {
     "Options": 48, "AttributeEdit": 48, "State": 88, "Change": 48, "ClearPreflight": 40, "ResultView": 232,
     "Cursor": 48, "ReadRow": 56, "ReadView": 104, "ErrorView": 304, "BrepColumns": 544, "PathIdentityView": 120,
-    "PathTimings": 64, "PathOutcomeView": 216, "HelperOptions": 56, "OwnerHistory": 40, "PropertyEdit": 160,
+    "PathTimings": 32, "PathOutcomeView": 144, "HelperOptions": 56, "OwnerHistory": 40, "PropertyEdit": 160,
     "SingleValue": 40, "AddPropertySet": 136, "MembershipEdit": 56, "Route": 24, "Created": 32,
     "HelperView": 96, "Referrer": 40, "ReferrerView": 40, "ReferenceIndexInfo": 80, "NamedOptions": 56,
     "NamedAttributeEdit": 96, "NamedPropertyOptions": 128, "DeleteIndexBudget": 48, "DeleteIndexInfo": 64,
@@ -552,7 +553,9 @@ def test_edit_save_and_reopen(tmp_path):
                                 "properties": [{"name": "Status", "value": slopifc.TypedValue("IFCLABEL", ("Checked",))}]})
         with pytest.raises(slopifc.ReferencedEntityError):
             model.delete([20])
-        model.save(path)
+        saved = model.save(path)
+        assert not model.get_state().dirty
+        assert (saved.byte_count, saved.sha256) == (path.stat().st_size, hashlib.sha256(path.read_bytes()).hexdigest())
     with slopifc.open(path) as reopened:
         assert reopened.by_id(20).Name == "Renamed wall"
         [pset] = [s for s in reopened.by_type("IfcPropertySet") if s.Name == "Smoke"]
