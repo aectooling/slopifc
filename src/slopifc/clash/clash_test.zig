@@ -543,9 +543,11 @@ test "open surface flush on bent block has no hard clash, while piercing sheet d
         const pl_m = t.Mesh{ .vertices = &pl_v, .indices = &pl_i, .stride = 3, .bounds = .{ .lo = .{ 0.125, 0.125, 0.125 }, .hi = .{ 0.625, 0.375, 0.625 } } };
         const nd_v = [_]f32{ 0.125, 0.125, 0.625, 0.625, 0.125, 0.125, 0.0625, 0.4375, 0.0625 };
         const nd_m = t.Mesh{ .vertices = &nd_v, .indices = &pl_i, .stride = 3, .bounds = .{ .lo = .{ 0.0625, 0.125, 0.0625 }, .hi = .{ 0.625, 0.4375, 0.625 } } };
+        const nd2_v = [_]f32{ 0.125, 0.1875, 0.5, 0.5, 0.1875, 0.125, 0.03125, 0.46875, 0.03125 };
+        const nd2_m = t.Mesh{ .vertices = &nd2_v, .indices = &pl_i, .stride = 3, .bounds = .{ .lo = .{ 0.03125, 0.1875, 0.03125 }, .hi = .{ 0.5, 0.46875, 0.5 } } };
         const ridge_v = [_]f32{ 0.5, 0.125, 0.0, 0.0625, 0.34375, 0.0, 0.0625, 0.34375, 1.0 };
         const ridge_m = t.Mesh{ .vertices = &ridge_v, .indices = &pl_i, .stride = 3, .bounds = .{ .lo = .{ 0.0625, 0.125, 0.0 }, .hi = .{ 0.5, 0.34375, 1.0 } } };
-        for ([_]t.Mesh{ pl_m, nd_m, ridge_m }) |tm| {
+        for ([_]t.Mesh{ pl_m, nd_m, nd2_m, ridge_m }) |tm| {
             for ([_]f64{ 0.249999999, 0.25 }) |ht| {
                 var c_pl = t.Control{ .req = .{ .hard_tolerance_m = ht, .work_budget = 50_000 } };
                 const r_pl = try engine.run(a, std.testing.allocator, .{ .products = &.{ product(1, 0), p_cut }, .meshes = &.{ mesh, tm }, .excluded = .{} }, &c_pl);
@@ -561,6 +563,31 @@ test "open surface flush on bent block has no hard clash, while piercing sheet d
                 var c_sc = t.Control{ .req = .{ .hard_tolerance_m = 0.001, .work_budget = 50_000 } };
                 const r_sc = try engine.run(a, std.testing.allocator, .{ .products = &.{ pc, pt }, .meshes = &.{ mesh, tm }, .excluded = .{} }, &c_sc);
                 try std.testing.expectEqual(@as(usize, 1), r_sc.rows.len);
+            }
+        }
+        // Sweep 64 dyadic triangles on x+2y+z=1 containing (0.25,0.25,0.25) at both 1x (0.25) and 4mm (0.001).
+        for ([_]f32{ 1, 3, 5, 7 }) |di| {
+            for ([_]f32{ 1, 3, 5, 7 }) |dj| {
+                for ([_]f32{ 1, 3, 5, 7 }) |dk| {
+                    const sv = [_]f32{
+                        0.25 - di / 32.0, 0.25 - dj / 64.0, 0.25 + di / 32.0 + dj / 32.0,
+                        0.25 + dj / 32.0, 0.25 - dk / 64.0, 0.25 - dj / 32.0 + dk / 32.0,
+                        0.25,             0.25 + di / 64.0, 0.25 - di / 32.0,
+                    };
+                    const sm = t.Mesh{ .vertices = &sv, .indices = &pl_i, .stride = 3, .bounds = .{
+                        .lo = .{ @min(sv[0], @min(sv[3], sv[6])), @min(sv[1], @min(sv[4], sv[7])), @min(sv[2], @min(sv[5], sv[8])) },
+                        .hi = .{ @max(sv[0], @max(sv[3], sv[6])), @max(sv[1], @max(sv[4], sv[7])), @max(sv[2], @max(sv[5], sv[8])) },
+                    } };
+                    var c1 = t.Control{ .req = .{ .hard_tolerance_m = 0.25, .work_budget = 50_000 } };
+                    try std.testing.expectEqual(@as(usize, 1), (try engine.run(a, std.testing.allocator, .{ .products = &.{ product(1, 0), p_cut }, .meshes = &.{ mesh, sm }, .excluded = .{} }, &c1)).rows.len);
+                    const sc4 = t.Transform{ .cols = .{ .{ 0.004, 0, 0 }, .{ 0, 0.004, 0 }, .{ 0, 0, 0.004 } }, .offset = @splat(0) };
+                    var pc4 = product(1, 0);
+                    pc4.matrix = sc4;
+                    var pt4 = p_cut;
+                    pt4.matrix = sc4;
+                    var c4 = t.Control{ .req = .{ .hard_tolerance_m = 0.001, .work_budget = 50_000 } };
+                    try std.testing.expectEqual(@as(usize, 1), (try engine.run(a, std.testing.allocator, .{ .products = &.{ pc4, pt4 }, .meshes = &.{ mesh, sm }, .excluded = .{} }, &c4)).rows.len);
+                }
             }
         }
     }
@@ -630,6 +657,31 @@ test "open surface flush on bent block has no hard clash, while piercing sheet d
         p_tp.matrix = rot_x;
         var c_gc = t.Control{ .req = .{ .hard_tolerance_m = 0.001, .work_budget = 250_000 } };
         try std.testing.expectEqual(@as(usize, 0), (try engine.run(a, std.testing.allocator, .{ .products = &.{ p_gc, p_tp }, .meshes = &.{ grid_cube, top_m }, .excluded = .{} }, &c_gc)).rows.len);
+
+        // Ridge triangle against the subdivided 32x32 grid cube at exact threshold 0.25,
+        // 0.249999999, 0.250000001, and 4 mm / 1 mm scaling must solve cleanly without budget blowup.
+        const ridge_v2 = [_]f32{ 0.5, 0.125, 0.0, 0.0625, 0.34375, 0.0, 0.0625, 0.34375, 1.0 };
+        const ridge_m2 = t.Mesh{ .vertices = &ridge_v2, .indices = &top_i, .stride = 3, .bounds = .{ .lo = .{ 0.0625, 0.125, 0.0 }, .hi = .{ 0.5, 0.34375, 1.0 } } };
+        for ([_]f64{ 0.249999999, 0.25 }) |ht| {
+            var c_rg = t.Control{ .req = .{ .hard_tolerance_m = ht, .work_budget = 350_000 } };
+            const r_rg = try engine.run(a, std.testing.allocator, .{ .products = &.{ product(1, 0), p_cut }, .meshes = &.{ grid_cube, ridge_m2 }, .excluded = .{} }, &c_rg);
+            try std.testing.expectEqual(@as(usize, 1), r_rg.rows.len);
+            try std.testing.expect(r_rg.rows[0].penetration_depth_m >= ht);
+        }
+        {
+            var c_above = t.Control{ .req = .{ .hard_tolerance_m = 0.250000001, .work_budget = 350_000 } };
+            try std.testing.expectEqual(@as(usize, 0), (try engine.run(a, std.testing.allocator, .{ .products = &.{ product(1, 0), p_cut }, .meshes = &.{ grid_cube, ridge_m2 }, .excluded = .{} }, &c_above)).rows.len);
+        }
+        for ([_]f64{ 0.004, 0.00400002 }) |s_fac| {
+            const sc = t.Transform{ .cols = .{ .{ s_fac, 0, 0 }, .{ 0, s_fac, 0 }, .{ 0, 0, s_fac } }, .offset = @splat(0) };
+            var pc = product(1, 0);
+            pc.matrix = sc;
+            var pt = p_cut;
+            pt.matrix = sc;
+            var c_sc = t.Control{ .req = .{ .hard_tolerance_m = 0.001, .work_budget = 350_000 } };
+            const r_sc = try engine.run(a, std.testing.allocator, .{ .products = &.{ pc, pt }, .meshes = &.{ grid_cube, ridge_m2 }, .excluded = .{} }, &c_sc);
+            try std.testing.expectEqual(@as(usize, 1), r_sc.rows.len);
+        }
     }
 
     // Exterior triangle on plane x+y=0 grazing the unit cube's vertical edge (0,0,z) through its interior
@@ -669,11 +721,26 @@ test "open surface flush on bent block has no hard clash, while piercing sheet d
             var c_ov = t.Control{ .req = .{ .flags = req_flags, .hard_tolerance_m = 0.001 } };
             try std.testing.expectEqual(@as(usize, 0), (try engine.run(a, std.testing.allocator, .{ .products = &.{ product(1, 0), p_cut }, .meshes = &.{ ov_m, tri_m }, .excluded = .{} }, &c_ov)).rows.len);
         }
+        // Triangle crossing C1 from inside C0 must agree between flags=33 and flags=1 with no runaway work.
+        const deep_v = [_]f32{ 0.125, 0.25, 0.5, 0.5625, 0.03125, 0.5, 0.5625, 0.03125, 0.625 };
+        const deep_m = t.Mesh{ .vertices = &deep_v, .indices = &tri_i, .stride = 3, .bounds = .{ .lo = .{ 0.125, 0.03125, 0.5 }, .hi = .{ 0.5625, 0.25, 0.625 } } };
+        for ([_]u32{ 33, 1 }) |req_flags| {
+            var c_dp = t.Control{ .req = .{ .flags = req_flags, .hard_tolerance_m = 0.15, .work_budget = 50_000 } };
+            const r_dp = try engine.run(a, std.testing.allocator, .{ .products = &.{ product(1, 0), p_cut }, .meshes = &.{ ov_m, deep_m }, .excluded = .{} }, &c_dp);
+            try std.testing.expectEqual(@as(usize, 1), r_dp.rows.len);
+            try std.testing.expectApproxEqAbs(@as(f64, 0.20833333333333334), r_dp.rows[0].penetration_depth_m, 1e-4);
+        }
     }
 
     // Linear scaling for N sheared cubes whose AABBs overlap in a transitive chain
-    // (x, k + x + 0.25y, z), each crossed by 1 open triangle, under flags=1: must stay O(N log N).
+    // (x, k + x + 0.25y, z), each crossed by 1 open triangle, under flags=1: must stay O(N log N)
+    // even when rigidly rotated so the chain axis aligns with the legacy world tilt ray.
     {
+        const ray_t = t.V{ 1, 0.13719, 0.27183 };
+        const uy = t.scale(ray_t, 1.0 / @sqrt(t.dot(ray_t, ray_t)));
+        const ax_v = t.cross(uy, .{ 0, 0, 1 });
+        const ux = t.scale(ax_v, 1.0 / @sqrt(t.dot(ax_v, ax_v)));
+        const rot_tilt = t.Transform{ .cols = .{ ux, uy, t.cross(ux, uy) }, .offset = @splat(0) };
         var work_250: u64 = 0;
         var work_1000: u64 = 0;
         for ([_]usize{ 250, 1000 }) |n_cubes| {
@@ -709,14 +776,18 @@ test "open surface flush on bent block has no hard clash, while piercing sheet d
             const max_y: f64 = @as(f64, @floatFromInt(n_cubes)) + 1.25;
             const multi_cube_m = t.Mesh{ .vertices = cv, .indices = ci, .stride = 3, .bounds = .{ .lo = .{ 0, 0, 0 }, .hi = .{ 1, max_y, 1 } } };
             const multi_tri_m = t.Mesh{ .vertices = tv, .indices = ti, .stride = 3, .bounds = .{ .lo = .{ -0.125, 0, 0.5 }, .hi = .{ 0.125, max_y, 0.625 } } };
+            var pc = product(1, 0);
+            pc.matrix = rot_tilt;
+            var pt = p_cut;
+            pt.matrix = rot_tilt;
             var c_lin = t.Control{ .req = .{ .flags = 1, .hard_tolerance_m = 0.001, .work_budget = 5_000_000 } };
-            const r_lin = try engine.run(a, std.testing.allocator, .{ .products = &.{ product(1, 0), p_cut }, .meshes = &.{ multi_cube_m, multi_tri_m }, .excluded = .{} }, &c_lin);
+            const r_lin = try engine.run(a, std.testing.allocator, .{ .products = &.{ pc, pt }, .meshes = &.{ multi_cube_m, multi_tri_m }, .excluded = .{} }, &c_lin);
             try std.testing.expectEqual(@as(usize, 1), r_lin.rows.len);
             if (n_cubes == 250) work_250 = r_lin.work else if (n_cubes == 1000) work_1000 = r_lin.work;
         }
-        // 4x more sheared cubes must scale near-linearly (O(N log N)), nowhere near 16x quadratic.
+        // 4x more rotated sheared cubes must scale near-linearly (O(N log N)), nowhere near 16x quadratic.
         try std.testing.expect(work_1000 < work_250 * 6);
-        try std.testing.expect(work_1000 < 2_000_000);
+        try std.testing.expect(work_1000 < 2_500_000);
     }
 
     // Cached component scans via `.comps_slot` must account for component/vertex/triangle ticks
