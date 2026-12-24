@@ -125,12 +125,31 @@ fn inside(point: Point, polygon: []const Point) ?bool {
     return winding != 0;
 }
 
-fn validateDomain(points: []const Point, loops: []const Loop) bool {
+const stack_points = 256;
+const max_points = 4096;
+const max_triangles = max_points + 2 * 16 - 2;
+
+fn validateDomain(allocator: std.mem.Allocator, points: []const Point, loops: []const Loop) Error!bool {
     const n = points.len;
     for (points) |point| for (point) |component| {
         if (!finite(component)) return false;
     };
-    var next_idx: [256]u16 = undefined;
+    var stack_next: [stack_points]u16 = undefined;
+    var stack_emin_x: [stack_points]f64 = undefined;
+    var stack_emax_x: [stack_points]f64 = undefined;
+    var stack_emin_y: [stack_points]f64 = undefined;
+    var stack_emax_y: [stack_points]f64 = undefined;
+    const heap = n > stack_points;
+    const next_idx = if (!heap) stack_next[0..n] else try allocator.alloc(u16, n);
+    defer if (heap) allocator.free(next_idx);
+    const emin_x = if (!heap) stack_emin_x[0..n] else try allocator.alloc(f64, n);
+    defer if (heap) allocator.free(emin_x);
+    const emax_x = if (!heap) stack_emax_x[0..n] else try allocator.alloc(f64, n);
+    defer if (heap) allocator.free(emax_x);
+    const emin_y = if (!heap) stack_emin_y[0..n] else try allocator.alloc(f64, n);
+    defer if (heap) allocator.free(emin_y);
+    const emax_y = if (!heap) stack_emax_y[0..n] else try allocator.alloc(f64, n);
+    defer if (heap) allocator.free(emax_y);
     for (loops) |loop| {
         var k: usize = 0;
         while (k + 1 < loop.len) : (k += 1) {
@@ -138,10 +157,6 @@ fn validateDomain(points: []const Point, loops: []const Loop) bool {
         }
         next_idx[loop.start + loop.len - 1] = @intCast(loop.start);
     }
-    var emin_x: [256]f64 = undefined;
-    var emax_x: [256]f64 = undefined;
-    var emin_y: [256]f64 = undefined;
-    var emax_y: [256]f64 = undefined;
     for (0..n) |i| {
         const ni: usize = next_idx[i];
         const nni: usize = next_idx[ni];
@@ -158,17 +173,29 @@ fn validateDomain(points: []const Point, loops: []const Loop) bool {
         // Sweep-line by emin_x: any edge with emin_x[j] > emax_x[i] is
         // guaranteed separated on X, turning O(n^2) checks into O(n log n)
         // with identical mathematical coverage.
-        var order: [256]u16 = undefined;
+        var stack_order: [stack_points]u16 = undefined;
+        const order = if (!heap) stack_order[0..n] else try allocator.alloc(u16, n);
+        defer if (heap) allocator.free(order);
         for (0..n) |i| order[i] = @intCast(i);
-        // Insertion sort is fast for mostly-ordered polygon edges (n <= 256).
-        for (1..n) |k| {
-            const key = order[k];
-            const key_x = emin_x[key];
-            var m = k;
-            while (m > 0 and emin_x[order[m - 1]] > key_x) : (m -= 1) {
-                order[m] = order[m - 1];
+        if (!heap) {
+            // Insertion sort is fast for mostly-ordered polygon edges (n <= 256).
+            for (1..n) |k| {
+                const key = order[k];
+                const key_x = emin_x[key];
+                var m = k;
+                while (m > 0 and emin_x[order[m - 1]] > key_x) : (m -= 1) {
+                    order[m] = order[m - 1];
+                }
+                order[m] = key;
             }
-            order[m] = key;
+        } else {
+            const Ctx = struct {
+                xs: []const f64,
+                fn less(ctx: @This(), a: u16, b: u16) bool {
+                    return ctx.xs[a] < ctx.xs[b];
+                }
+            };
+            std.sort.pdq(u16, order, Ctx{ .xs = emin_x }, Ctx.less);
         }
         for (0..n) |oi| {
             const i: usize = order[oi];
@@ -216,10 +243,11 @@ fn validateDomain(points: []const Point, loops: []const Loop) bool {
     return true;
 }
 
-const EdgeSlot = struct { key: u16 = 0, sum: i16 = 0 };
+const EdgeSlot = struct { key: u32 = 0, sum: i16 = 0 };
 
-fn verifyBoundaryWithTable(
-    comptime cap: usize,
+fn verifyBoundaryOnTable(
+    table: []EdgeSlot,
+    used: []bool,
     n: usize,
     outer_len: usize,
     hole_lens: []const usize,
@@ -227,10 +255,9 @@ fn verifyBoundaryWithTable(
     triangles: []const [3]u32,
     max_distinct: usize,
 ) bool {
+    const cap: u32 = @intCast(table.len);
     const mask: u32 = cap - 1;
-    const shift: u5 = 32 - @ctz(@as(u32, cap));
-    var table: [cap]EdgeSlot = @splat(.{});
-    var used: [256]bool = @splat(false);
+    const shift: u5 = @intCast(32 - @ctz(cap));
     var distinct: usize = 0;
     var nonzero: usize = 0;
 
@@ -246,9 +273,9 @@ fn verifyBoundaryWithTable(
             if (a == b) return false;
             const low: u16 = @intCast(if (a < b) a else b);
             const high: u16 = @intCast(if (a < b) b else a);
-            const key: u16 = (low << 8) | high;
+            const key: u32 = (@as(u32, low) << 16) | high;
             const dir: i16 = if (a < b) 1 else -1;
-            var idx: u32 = (@as(u32, key) *% 0x9e37_79b1) >> shift;
+            var idx: u32 = (key *% 0x9e37_79b1) >> shift;
             while (true) : (idx = (idx + 1) & mask) {
                 const slot = &table[idx];
                 if (slot.key == 0) {
@@ -286,9 +313,9 @@ fn verifyBoundaryWithTable(
             const b = if (reverse) u else v;
             const low: u16 = @intCast(if (a < b) a else b);
             const high: u16 = @intCast(if (a < b) b else a);
-            const key: u16 = (low << 8) | high;
+            const key: u32 = (@as(u32, low) << 16) | high;
             const dir: i16 = if (a < b) -1 else 1;
-            var idx: u32 = (@as(u32, key) *% 0x9e37_79b1) >> shift;
+            var idx: u32 = (key *% 0x9e37_79b1) >> shift;
             while (true) : (idx = (idx + 1) & mask) {
                 const slot = &table[idx];
                 if (slot.key == 0) return false;
@@ -310,10 +337,24 @@ fn verifyBoundaryWithTable(
     return nonzero == 0;
 }
 
+fn verifyBoundaryWithTable(
+    comptime cap: usize,
+    n: usize,
+    outer_len: usize,
+    hole_lens: []const usize,
+    reverse_holes: []const bool,
+    triangles: []const [3]u32,
+    max_distinct: usize,
+) bool {
+    var table: [cap]EdgeSlot = @splat(.{});
+    var used: [stack_points]bool = @splat(false);
+    return verifyBoundaryOnTable(&table, used[0..n], n, outer_len, hole_lens, reverse_holes, triangles, max_distinct);
+}
+
 /// Integer boundary only; strict geometry/domain proofs remain the caller's duty.
 /// This predicate alone does not prove exact edge incidence or valid coverage.
-pub fn verifyBoundary(_: std.mem.Allocator, n: usize, outer_len: usize, hole_lens: []const usize, reverse_holes: []const bool, triangles: []const [3]u32) Error!bool {
-    if (n < 3 or n > 256 or outer_len < 3 or outer_len > n or hole_lens.len > 16 or
+pub fn verifyBoundary(allocator: std.mem.Allocator, n: usize, outer_len: usize, hole_lens: []const usize, reverse_holes: []const bool, triangles: []const [3]u32) Error!bool {
+    if (n < 3 or n > max_points or outer_len < 3 or outer_len > n or hole_lens.len > 16 or
         reverse_holes.len != hole_lens.len or triangles.len != n + 2 * hole_lens.len - 2) return false;
     var total = outer_len;
     for (hole_lens) |len| {
@@ -324,13 +365,23 @@ pub fn verifyBoundary(_: std.mem.Allocator, n: usize, outer_len: usize, hole_len
     // Every cancelling undirected edge appears at least twice, so at most
     // (triangles.len * 3 + n) / 2 distinct edges can ever all sum to zero.
     const max_distinct = (triangles.len * 3 + n) / 2;
-    if (max_distinct <= 64) {
-        return verifyBoundaryWithTable(128, n, outer_len, hole_lens, reverse_holes, triangles, max_distinct);
-    } else if (max_distinct <= 256) {
-        return verifyBoundaryWithTable(512, n, outer_len, hole_lens, reverse_holes, triangles, max_distinct);
-    } else {
-        return verifyBoundaryWithTable(1024, n, outer_len, hole_lens, reverse_holes, triangles, max_distinct);
+    if (n <= stack_points) {
+        if (max_distinct <= 64) {
+            return verifyBoundaryWithTable(128, n, outer_len, hole_lens, reverse_holes, triangles, max_distinct);
+        } else if (max_distinct <= 256) {
+            return verifyBoundaryWithTable(512, n, outer_len, hole_lens, reverse_holes, triangles, max_distinct);
+        } else if (max_distinct <= 512) {
+            return verifyBoundaryWithTable(1024, n, outer_len, hole_lens, reverse_holes, triangles, max_distinct);
+        }
     }
+    const cap = std.math.ceilPowerOfTwo(usize, max_distinct * 2) catch return error.MeshTooLarge;
+    const table = try allocator.alloc(EdgeSlot, cap);
+    defer allocator.free(table);
+    @memset(table, .{});
+    const used = try allocator.alloc(bool, n);
+    defer allocator.free(used);
+    @memset(used, false);
+    return verifyBoundaryOnTable(table, used, n, outer_len, hole_lens, reverse_holes, triangles, max_distinct);
 }
 
 pub fn verify(allocator: std.mem.Allocator, face: Face) Error!bool {
@@ -346,7 +397,7 @@ pub fn verifyPrescribedPlanarDomain(allocator: std.mem.Allocator, face: Face) Er
 fn verifyImpl(comptime metric: bool, comptime prescribed: bool, allocator: std.mem.Allocator, face: Face) Error!bool {
     @setFloatMode(.strict);
     const n = face.source.len;
-    if (n < 3 or n > 256 or face.hole_lens.len > 16 or face.triangles.len > 1024 or
+    if (n < 3 or n > max_points or face.hole_lens.len > 16 or face.triangles.len > max_triangles or
         face.source_ids.len != n or face.possible.len != n or face.outer_len < 3 or face.outer_len > n or
         (metric and (!std.math.isFinite(face.precision) or face.precision <= 0))) return false;
     var loops: [17]Loop = undefined;
@@ -361,8 +412,17 @@ fn verifyImpl(comptime metric: bool, comptime prescribed: bool, allocator: std.m
     if (offset != n or face.triangles.len != n + 2 * face.hole_lens.len - 2) return false;
     for (face.source_error) |value| if (!std.math.isFinite(value) or value < 0) return false;
     const source_error = rounding.displacement(.{ exact(face.source_error[0]), exact(face.source_error[1]), exact(face.source_error[2]) }, .{ 0, 0, 0 });
-    for (face.source_ids, 0..) |id, i| {
-        for (face.source_ids[i + 1 ..]) |other| if (id == other) return false;
+    if (n <= stack_points) {
+        for (face.source_ids, 0..) |id, i| {
+            for (face.source_ids[i + 1 ..]) |other| if (id == other) return false;
+        }
+    } else {
+        const sorted_ids = try allocator.dupe(u64, face.source_ids);
+        defer allocator.free(sorted_ids);
+        std.sort.pdq(u64, sorted_ids, {}, std.sort.asc(u64));
+        for (1..n) |i| if (sorted_ids[i] == sorted_ids[i - 1]) return false;
+    }
+    for (0..n) |i| {
         for (face.source[i], face.possible[i]) |coordinate, possible| if (!std.math.isFinite(coordinate) or !finite(possible)) return false;
         if (metric) {
             const displacement = std.math.nextAfter(f64, rounding.displacement(face.possible[i], face.source[i]) + source_error, std.math.inf(f64));
@@ -410,7 +470,7 @@ fn verifyImpl(comptime metric: bool, comptime prescribed: bool, allocator: std.m
         possible[i] = .{ face.possible[i][x], face.possible[i][y] };
         for (source[i], possible[i]) |a, b| identical = identical and @as(u64, @bitCast(a.low)) == @as(u64, @bitCast(b.low)) and @as(u64, @bitCast(a.high)) == @as(u64, @bitCast(b.high));
     }
-    if (!validateDomain(source, rings) or (!identical and !validateDomain(possible, rings))) return false;
+    if (!try validateDomain(allocator, source, rings) or (!identical and !try validateDomain(allocator, possible, rings))) return false;
     const winding = ringSign(source[0..face.outer_len]);
     if (winding == 0 or (!identical and ringSign(possible[0..face.outer_len]) != winding)) return false;
     var reverse_holes: [16]bool = undefined;

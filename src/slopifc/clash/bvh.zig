@@ -32,7 +32,9 @@ pub const Tree = struct {
     pub fn build(a: std.mem.Allocator, boxes: []const Box, control: *t.Control) !Tree {
         if (boxes.len == 0) return .{ .nodes = &.{}, .ids = &.{} };
         const nodes = try a.alloc(Node, boxes.len * 2);
+        errdefer a.free(nodes);
         const ids = try a.alloc(u32, boxes.len);
+        errdefer a.free(ids);
         for (ids, 0..) |*id, i| id.* = @intCast(i);
         const Range = struct { node: u32, start: u32, end: u32, depth: u32 };
         var stack: [64]Range = undefined;

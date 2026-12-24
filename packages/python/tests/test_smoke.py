@@ -1162,3 +1162,144 @@ def test_bulk_builder_gaps_bspline_profile_and_strict_limit_detail(tmp_path):
     with slopifc.open(lim_path) as f:
         with pytest.raises(slopifc.GeometryError, match=r"swept-disk intersection-pair limit"):
             f.prepare_geometry(slopifc.GeometryOptions(diagnostics="strict"))
+
+
+def test_wave1_geometry_alignment_tapered_openings_and_instancing(tmp_path):
+    Ref, E, TypedValue = slopifc.Ref, slopifc.Enumeration, slopifc.TypedValue
+
+    # #264: map-coordinate bend near alignment start is preserved.
+    m = slopifc.create("IFC4X3_ADD2")
+    body = Ref(m.bootstrap("P").created_ids.bootstrap.body_context)
+    with m.transaction() as tx:
+        new = lambda kind, *a: Ref(tx.create_typed(kind, a))
+        pt = lambda *c: new("IfcCartesianPoint", [float(v) for v in c])
+        lm = lambda v: TypedValue("IFCLENGTHMEASURE", (float(v),))
+        line = new("IfcLine", pt(0, 0), new("IfcVector", new("IfcDirection", [1.0, 0.0]), 1.0))
+        seg1 = new("IfcCurveSegment", E("CONTINUOUS"), new("IfcAxis2Placement2D", pt(500000, 6000000), new("IfcDirection", [1.0, 0.0])), lm(0), lm(10.0), line)
+        seg2 = new("IfcCurveSegment", E("DISCONTINUOUS"), new("IfcAxis2Placement2D", pt(500010, 6000000), new("IfcDirection", [math.cos(0.05), math.sin(0.05)])), lm(0), lm(10.0), line)
+        plan = new("IfcCompositeCurve", [seg1, seg2], False)
+        grad = new("IfcGradientCurve", [new("IfcCurveSegment", E("DISCONTINUOUS"), new("IfcAxis2Placement2D", pt(0, 100), new("IfcDirection", [1.0, 0.0])), lm(0), lm(20.0), line)], False, plan, None)
+        prof = new("IfcRectangleProfileDef", E("AREA"), None, None, 0.4, 0.2)
+        at = lambda s: new("IfcAxis2PlacementLinear", new("IfcPointByDistanceExpression", lm(s), None, None, None, grad), None, None)
+        solid = new("IfcSectionedSolidHorizontal", grad, [prof, prof], [at(9.95), at(15.0)])
+        new("IfcCourse", slopifc.generate_global_id(), None, None, None, None, None, new("IfcProductDefinitionShape", None, None, [new("IfcShapeRepresentation", body, "Body", "AdvancedSweptSolid", [solid])]), None, None)
+    p = tmp_path / "264.ifc"
+    m.save(p)
+    m.close()
+    with slopifc.open(p) as f:
+        assert len(f.prepare_geometry(slopifc.GeometryOptions(diagnostics="strict")).entities.express_ids) == 1
+
+    # #114, #115, #153: 6-decimal cant, IfcLine cant interpolation, and IfcPolynomialCurve constant term y[0]=10.
+    m = slopifc.create("IFC4X3_ADD2")
+    body = Ref(m.bootstrap("P").created_ids.bootstrap.body_context)
+    with m.transaction() as tx:
+        new = lambda kind, *a: Ref(tx.create_typed(kind, a))
+        pt = lambda *c: new("IfcCartesianPoint", [float(v) for v in c])
+        lm = lambda v: TypedValue("IFCLENGTHMEASURE", (float(v),))
+        line = new("IfcLine", pt(0, 0), new("IfcVector", new("IfcDirection", [1.0, 0.0]), 1.0))
+        plan = new("IfcCompositeCurve", [
+            new("IfcCurveSegment", E("CONTINUOUS"), new("IfcAxis2Placement2D", pt(0, 0), new("IfcDirection", [1.0, 0.0])), lm(0), lm(50), line),
+            new("IfcCurveSegment", E("DISCONTINUOUS"), new("IfcAxis2Placement2D", pt(50, 0), new("IfcDirection", [1.0, 0.0])), lm(0), lm(0), line),
+        ], False)
+        parabola = new("IfcPolynomialCurve", new("IfcAxis2Placement2D", pt(0, 0), None), [0.0, 1.0], [10.0, 0.02, -0.0004], None)
+        length = 2 * (0.02 * math.sqrt(1.0004) + math.asinh(0.02)) / 0.0016
+        grad = new("IfcGradientCurve", [
+            new("IfcCurveSegment", E("CONTINUOUS"), new("IfcAxis2Placement2D", pt(0, 10), new("IfcDirection", [1.0, 0.02])), lm(0), lm(length), parabola),
+            new("IfcCurveSegment", E("DISCONTINUOUS"), new("IfcAxis2Placement2D", pt(50, 10), new("IfcDirection", [1.0, -0.02])), lm(0), lm(0), line),
+        ], False, plan, None)
+        cant = new("IfcSegmentedReferenceCurve", [
+            new("IfcCurveSegment", E("CONTINUOUS"), new("IfcAxis2Placement3D", pt(0, 0, 0), new("IfcDirection", [0.0, 0.0, 1.0]), new("IfcDirection", [1.0, 0.0024, 0.0])), lm(0), lm(25), line),
+            new("IfcCurveSegment", E("DISCONTINUOUS"), new("IfcAxis2Placement3D", pt(25, 0.06, 0), new("IfcDirection", [0.0, 0.12, 0.992774]), new("IfcDirection", [1.0, 0.0, 0.0])), lm(0), lm(25), line),
+        ], False, grad, None)
+        prof = new("IfcRectangleProfileDef", E("AREA"), None, None, 1.0, 0.2)
+        at = lambda s: new("IfcAxis2PlacementLinear", new("IfcPointByDistanceExpression", lm(s), None, None, None, cant), None, None)
+        solid = new("IfcSectionedSolidHorizontal", cant, [prof, prof], [at(0), at(50)])
+        new("IfcCourse", slopifc.generate_global_id(), None, None, None, None, None, new("IfcProductDefinitionShape", None, None, [new("IfcShapeRepresentation", body, "Body", "AdvancedSweptSolid", [solid])]), None, None)
+    p = tmp_path / "cant_poly.ifc"
+    m.save(p)
+    m.close()
+    with slopifc.open(p) as f:
+        g = f.prepare_geometry(slopifc.GeometryOptions(diagnostics="strict"))
+        assert len(g.entities.express_ids) == 1
+        assert g.model_bounds[1][2] - g.model_bounds[0][2] > 0.55
+
+    # #147: tapered cone Boolean at x=64 m and x=500 m.
+    for x in (64.0, 500.0):
+        m = slopifc.create("IFC4")
+        boot = m.bootstrap("P", spatial={"site": "S", "building": "B", "storey": "G"}).created_ids.bootstrap
+        with m.transaction() as tx:
+            new = lambda kind, *a: Ref(tx.create_typed(kind, a))
+            at = lambda *c: new("IfcAxis2Placement3D", new("IfcCartesianPoint", [float(v) for v in c]), None, None)
+            disc = lambda r: new("IfcCircleProfileDef", E("AREA"), None, None, r)
+            up = new("IfcDirection", [0.0, 0.0, 1.0])
+            box = new("IfcExtrudedAreaSolid", new("IfcRectangleProfileDef", E("AREA"), None, None, 10.0, 10.0), at(x, 0, 0), up, 3.0)
+            cone = new("IfcExtrudedAreaSolidTapered", disc(1.0), at(x, 0, -1), up, 5.0, disc(3.0))
+            item = new("IfcBooleanResult", E("DIFFERENCE"), box, cone)
+            shape = new("IfcProductDefinitionShape", None, None, [new("IfcShapeRepresentation", Ref(boot.body_context), "Body", "CSG", [item])])
+            slab = new("IfcSlab", slopifc.generate_global_id(), None, None, None, None, new("IfcLocalPlacement", None, at(0, 0, 0)), shape, None, None)
+            new("IfcRelContainedInSpatialStructure", slopifc.generate_global_id(), None, None, None, [slab], Ref(boot.storey))
+        p = tmp_path / f"147_{int(x)}.ifc"
+        m.save(p)
+        m.close()
+        with slopifc.open(p) as f:
+            g = f.prepare_geometry(slopifc.GeometryOptions(diagnostics="best_effort", diagnostic_capacity=5, curve_quality=slopifc.CurveQuality(0.0005, 0.35, 4096)))
+            assert len(g.instances) == 1 and g.report["records"] == []
+            mesh = g.instance_mesh(0)
+            a, b, c = (mesh.vertices[mesh.triangles[:, k]].astype(float) - (x, 0, 0) for k in range(3))
+            vol = ((b[:, [1, 2, 0]] * c[:, [2, 0, 1]] - b[:, [2, 0, 1]] * c[:, [1, 2, 0]]) * a).sum() / 6
+            assert abs(vol - 261.18) < 0.25
+
+    # #258: 30 mapped round bolts authored at x=100 m share 1 master mesh.
+    m = slopifc.create("IFC4")
+    boot = m.bootstrap("P", spatial={"site": "S", "building": "B", "storey": "G"}).created_ids.bootstrap
+    with m.transaction() as tx:
+        new = lambda kind, *a: Ref(tx.create_typed(kind, a))
+        at = lambda *c: new("IfcAxis2Placement3D", new("IfcCartesianPoint", [float(v) for v in c]), None, None)
+        bar = new("IfcExtrudedAreaSolid", new("IfcCircleProfileDef", E("AREA"), None, None, 0.012), at(100, 0, 0), new("IfcDirection", [0.0, 0.0, 1.0]), 0.1)
+        rmap = new("IfcRepresentationMap", at(0, 0, 0), new("IfcShapeRepresentation", Ref(boot.body_context), "Body", "SweptSolid", [bar]))
+        op = new("IfcCartesianTransformationOperator3D", None, None, new("IfcCartesianPoint", [0.0, 0.0, 0.0]), 1.0, None)
+        prods = [new("IfcMechanicalFastener", slopifc.generate_global_id(), None, None, None, None,
+                     new("IfcLocalPlacement", None, at(0, k * 0.2, 0)),
+                     new("IfcProductDefinitionShape", None, None, [new("IfcShapeRepresentation", Ref(boot.body_context), "Body", "MappedRepresentation", [new("IfcMappedItem", rmap, op)])]),
+                     None, None, None, None) for k in range(30)]
+        new("IfcRelContainedInSpatialStructure", slopifc.generate_global_id(), None, None, None, prods, Ref(boot.storey))
+    p = tmp_path / "258.ifc"
+    m.save(p)
+    m.close()
+    with slopifc.open(p) as f:
+        g = f.prepare_geometry(slopifc.GeometryOptions(diagnostics="strict", curve_quality=slopifc.CurveQuality(0.0005, 0.1, 4096)))
+        assert len(g.instances) == 30
+        assert len(set(g.instances.geometry_indices.tolist())) == 1
+
+    # #116: 120 distant faceted-brep excavations cut cleanly without hitting resource_limit.
+    m = slopifc.create("IFC4X3_ADD2")
+    boot = m.bootstrap("P", spatial={"site": "S", "building": "B", "storey": "G"}).created_ids.bootstrap
+    guid = slopifc.generate_global_id
+    with m.transaction() as tx:
+        new = lambda k, *a: Ref(tx.create_typed(k, a))
+        place = new("IfcLocalPlacement", None, new("IfcAxis2Placement3D", new("IfcCartesianPoint", [0.0, 0.0, 0.0]), None, None))
+        shape = lambda k, item: new("IfcProductDefinitionShape", None, None, [new("IfcShapeRepresentation", Ref(boot.body_context), "Body", k, [item])])
+        ground = new("IfcGeomodel", guid(), None, "Ground", None, None, place, None, None)
+        cube = new("IfcExtrudedAreaSolid", new("IfcRectangleProfileDef", E("AREA"), None, None, 1.0, 1.0), None, new("IfcDirection", [0.0, 0.0, 1.0]), 1.0)
+        part = new("IfcGeotechnicalStratum", guid(), None, "Part", None, None, place, shape("SweptSolid", cube), None, E("SOLID"))
+        new("IfcRelAggregates", guid(), None, None, None, ground, [part])
+        new("IfcRelContainedInSpatialStructure", guid(), None, None, None, [ground], Ref(boot.site))
+        quads = ((0, 3, 2, 1), (4, 5, 6, 7), (0, 1, 5, 4), (1, 2, 6, 5), (2, 3, 7, 6), (3, 0, 4, 7))
+        for k in range(120):
+            ox = 20.0 * k
+            c = [new("IfcCartesianPoint", [float(px), float(py), float(pz)]) for px, py, pz in (
+                (ox - 1, -1, 0.8), (ox + 1, -1, 0.8), (ox + 1, 1, 0.8), (ox - 1, 1, 0.8),
+                (ox - 1, -1, 1.1), (ox + 1, -1, 1.1), (ox + 1, 1, 1.1), (ox - 1, 1, 1.1),
+            )]
+            fs = [new("IfcFace", [new("IfcFaceOuterBound", new("IfcPolyLoop", [c[i] for i in q]), True)]) for q in quads]
+            pit = new("IfcEarthworksCut", guid(), None, "Pit", None, None, place, shape("Brep", new("IfcFacetedBrep", new("IfcClosedShell", fs))), None, E("EXCAVATION"))
+            new("IfcRelVoidsElement", guid(), None, None, None, ground, pit)
+    p = tmp_path / "116.ifc"
+    m.save(p)
+    m.close()
+    with slopifc.open(p) as f:
+        g = f.prepare_geometry(slopifc.GeometryOptions(entity_types=["IfcGeotechnicalStratum"], diagnostics="strict"))
+        mesh = g.instance_mesh(0)
+        a, b, c = (mesh.vertices[mesh.triangles[:, k]].astype(float) for k in range(3))
+        vol = ((b[:, [1, 2, 0]] * c[:, [2, 0, 1]] - b[:, [2, 0, 1]] * c[:, [1, 2, 0]]) * a).sum() / 6
+        assert abs(vol - 0.8) < 1e-3

@@ -572,4 +572,102 @@ ENDSEC;END-ISO-10303-21;`
     const rotLoose = await runtime.detectClashes([rotModel], { hardToleranceM: 0.1 })
     expect(rotLoose.rows).toHaveLength(0)
   })
+  it('excludes PROVISIONFORVOID by default and avoids flush open-surface and bend-edge grazing spikes (#118, #135, #251, #259)', async () => {
+    const runtime = await createSlopIfc({ wasmBinary })
+
+    // #118: PROVISIONFORVOID instance and type excluded when ignoreNonPhysical is on.
+    const voidIfc = `ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('ViewDefinition [CoordinationView]'),'2;1');
+FILE_NAME('p.ifc','2026-01-01T00:00:00',(''),(''),'','','');
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,(#2),#3);
+#2=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#4,$);
+#3=IFCUNITASSIGNMENT((#5));
+#4=IFCAXIS2PLACEMENT3D(#6,$,$);
+#5=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+#6=IFCCARTESIANPOINT((0.,0.,0.));
+#7=IFCDIRECTION((0.,0.,1.));
+#8=IFCLOCALPLACEMENT($,#4);
+#9=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,1.,1.);
+#10=IFCEXTRUDEDAREASOLID(#9,#4,#7,1.);
+#11=IFCSHAPEREPRESENTATION(#2,'Body','SweptSolid',(#10));
+#12=IFCPRODUCTDEFINITIONSHAPE($,$,(#11));
+#20=IFCPIPESEGMENT('0000000000000000000020',$,'Pipe',$,$,#8,#12,$,$);
+#21=IFCBUILDINGELEMENTPROXY('0000000000000000000021',$,'Void',$,$,#8,#12,$,.PROVISIONFORVOID.);
+#22=IFCBUILDINGELEMENTPROXYTYPE('0000000000000000000022',$,'VoidType',$,$,$,$,$,$,.PROVISIONFORVOID.);
+#23=IFCBUILDINGELEMENTPROXY('0000000000000000000023',$,'TypedVoid',$,$,#8,#12,$,$);
+#24=IFCRELDEFINESBYTYPE('0000000000000000000024',$,$,$,(#23),#22);
+#25=IFCBUILDINGELEMENTPROXY('0000000000000000000025',$,'EscapedVoid',$,'PROVISIONFORV\\X2\\004F\\X0\\ID',#8,#12,$,.USERDEFINED.);
+ENDSEC;
+END-ISO-10303-21;
+`
+    const voidSession = await runtime.openSession(new TextEncoder().encode(voidIfc), { worker: false })
+    try {
+      await voidSession.prepareSnapshot()
+      expect((await voidSession.detectClashes()).rows).toHaveLength(0)
+      expect((await voidSession.detectClashes({ ignoreNonPhysical: false })).rows).toHaveLength(6)
+    } finally {
+      voidSession.dispose()
+    }
+
+    // #135: open sheet flush on bent closed block produces 0 hard clashes.
+    for (const bend of [0, 1, -1, -3]) {
+      const blockV = Float32Array.from([
+        0, 0, 0, 1, 0, 0, 2, 0, 0, 0, 1, 0, 1, 1, 0, 2, 1, 0,
+        0, 0, 1, 1, 0, 1 + bend, 2, 0, 1, 0, 1, 1, 1, 1, 1 + bend, 2, 1, 1,
+      ])
+      const blockI = Uint32Array.from([
+        0, 4, 1, 0, 3, 4, 1, 5, 2, 1, 4, 5,
+        6, 7, 10, 6, 10, 9, 7, 8, 11, 7, 11, 10,
+        0, 1, 7, 0, 7, 6, 1, 2, 8, 1, 8, 7,
+        4, 3, 9, 4, 9, 10, 5, 4, 10, 5, 10, 11,
+        3, 0, 6, 3, 6, 9, 2, 5, 11, 2, 11, 8,
+      ])
+      const sheetV = Float32Array.from([0, 0, 1, 1, 0, 1 + bend, 2, 0, 1, 0, 1, 1, 1, 1, 1 + bend, 2, 1, 1])
+      const sheetI = Uint32Array.from([0, 1, 4, 0, 4, 3, 1, 2, 5, 1, 5, 4])
+      const rd = {
+        vertexStride: 3,
+        vertexChunks: [blockV, sheetV],
+        indexChunks: [blockI, sheetI],
+        geometries: { count: 2, vertexOffsets: Uint32Array.of(0, 0), vertexCounts: Uint32Array.of(12, 6), indexOffsets: Uint32Array.of(0, 0), indexCounts: Uint32Array.of(blockI.length, sheetI.length), vertexChunkIndices: Uint32Array.of(0, 1), indexChunkIndices: Uint32Array.of(0, 1) },
+        instances: { count: 2, geometryIndices: Uint32Array.of(0, 1), entityIndices: Uint32Array.of(0, 1), matrices: Float32Array.from([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]), flags: new Uint8Array(2) },
+        entities: { expressIDs: BigUint64Array.of(1n, 2n) },
+        modelOrigin: new Float64Array(3),
+      } as any
+      const res = await runtime.detectClashes([{ modelId: 0, renderData: rd }], { mode: 'hard', hardToleranceM: 0 })
+      expect(res.rows).toHaveLength(0)
+    }
+
+    // #259: 6 m house sunk 1 mm into level ground bounded by rising slopes reports 1.0 mm across slopes.
+    for (const slope of [0.01, 0.05, 0.1, 0.2]) {
+      const model = await runtime.createModel({ schema: 'IFC4', timestamp: '2026-01-01T00:00:00' })
+      const { bodyContext, spatial } = model.edit.bootstrap({ projectName: 'P', spatial: { site: 'S', building: 'B', storey: 'G' } })
+      const z = 5 * slope
+      const { solidIDs } = model.edit.addSweptSolids({
+        profileKinds: Uint8Array.of(IfcProfileKind.polyline, IfcProfileKind.rectangle),
+        profileParameters: Float64Array.of(0, 0, 0, 0, 6, 7, 0, 0),
+        placements: { positions: Float64Array.of(0, 9, 0, 3, 4.5, -0.001), axes: Float64Array.of(0, -1, 0, 0, 0, 1), refDirections: Float64Array.of(1, 0, 0, 1, 0, 0) },
+        kinds: new Uint8Array(2).fill(IfcSweepKind.extrusion),
+        directions: Float64Array.of(0, 0, 1, 0, 0, 1),
+        depthsOrAngles: Float64Array.of(9, 3),
+        ringPoints: Float64Array.of(-5, z - 0.15, 0, -0.15, 6, -0.15, 11, z - 0.15, 11, z, 6, 0, 0, 0, -5, z),
+        ringOffsets: BigUint64Array.of(0n, 8n),
+        profileRingOffsets: BigUint64Array.of(0n, 1n, 1n),
+      })
+      model.edit.addProducts({ kinds: Uint8Array.of(IfcProductKind.slab, IfcProductKind.wall), placements: { positions: new Float64Array(6) }, containers: new BigUint64Array(2).fill(spatial!.storey), bodyContext, items: solidIDs, itemOffsets: BigUint64Array.of(0n, 1n, 2n) })
+      const s = await runtime.openSession(model.edit.save(), { worker: false })
+      model.close()
+      try {
+        await s.prepareSnapshot()
+        const { rows } = await s.detectClashes({ mode: 'hard', hardToleranceM: 0 })
+        expect(rows).toHaveLength(1)
+        expect(rows[0]!.penetration_depth_m).toBeCloseTo(0.001, 4)
+      } finally {
+        s.dispose()
+      }
+    }
+  })
 })

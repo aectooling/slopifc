@@ -60,8 +60,8 @@ pub fn verifyReported(
 ) Error!bool {
     if (cancellation) |token| if (token.load(.acquire) != 0) return error.Cancelled;
     if (matrix.len != 16 or (stride != 3 and stride != 6) or
-        vertex_count == 0 or vertex_count > 512 or vertices.len != vertex_count * stride or
-        indices.len == 0 or indices.len > 3252 or indices.len % 3 != 0) return false;
+        vertex_count == 0 or vertex_count > 2 * slab.max_points or vertices.len != vertex_count * stride or
+        indices.len == 0 or indices.len > 3 * slab.max_triangles or indices.len % 3 != 0) return false;
     for (matrix) |value| if (!std.math.isFinite(value)) return false;
     if (matrix[3] != 0 or matrix[7] != 0 or matrix[11] != 0 or matrix[15] != 1) return false;
     for (origin) |value| if (!std.math.isFinite(value)) return false;
@@ -178,7 +178,7 @@ pub fn verifyReported(
 /// positions in IFC units. No f32 instance matrix or automatic render origin
 /// participates; the original source/context/unit restrictions are retained.
 pub fn verifyText(allocator: std.mem.Allocator, file: *const parser.IfcFile, marker: Marker, mesh: @import("mesh.zig").Mesh, vertices: []const f64, quality: ?geom.curve_quality.Resolved) Error!bool {
-    if (mesh.nv == 0 or mesh.nv > 512 or mesh.tris.len > 3252 or vertices.len != @as(usize, mesh.nv) * 3) return false;
+    if (mesh.nv == 0 or mesh.nv > 2 * slab.max_points or mesh.tris.len > 3 * slab.max_triangles or vertices.len != @as(usize, mesh.nv) * 3) return false;
     const scale = @import("../units.zig").resolveLengthStrict(file) orelse return false;
     _ = frame.explicitLengthScale(file, scale) orelse return false;
     const product = file.byId(marker.product_id) orelse return false;

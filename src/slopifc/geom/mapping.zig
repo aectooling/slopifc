@@ -700,6 +700,25 @@ fn roundedRectangleDimensionsLoop2D(
 }
 
 /// Ellipse about the profile origin; a circle has equal semi-axes.
+fn ellipseLoopWithCount2D(
+    file: *const IfcFile,
+    alloc: std.mem.Allocator,
+    prof: EntityInstance,
+    rx: f64,
+    ry: f64,
+    n: usize,
+    quality: ?curve_quality.Resolved,
+) Error![]V2 {
+    const b = profileBasis2(file, prof);
+    if (quality != null) try curve_quality.checkPointCount(n, V2);
+    const out = try alloc.alloc(V2, n);
+    for (0..n) |i| {
+        const t = (2.0 * std.math.pi * @as(f64, @floatFromInt(i))) / @as(f64, @floatFromInt(n));
+        out[i] = mapPoint2(b, .{ rx * @cos(t), ry * @sin(t) });
+    }
+    return out;
+}
+
 fn ellipseLoop2D(
     file: *const IfcFile,
     alloc: std.mem.Allocator,
@@ -712,15 +731,8 @@ fn ellipseLoop2D(
     const ry = semi_y orelse return null;
     if (rx <= 0 or ry <= 0) return null;
 
-    const b = profileBasis2(file, prof);
     const n = try qualitySampleCount(quality, @max(rx, ry), 2.0 * std.math.pi, 3);
-    if (quality != null) try curve_quality.checkPointCount(n, V2);
-    const out = try alloc.alloc(V2, n);
-    for (0..n) |i| {
-        const t = (2.0 * std.math.pi * @as(f64, @floatFromInt(i))) / @as(f64, @floatFromInt(n));
-        out[i] = mapPoint2(b, .{ rx * @cos(t), ry * @sin(t) });
-    }
-    return out;
+    return try ellipseLoopWithCount2D(file, alloc, prof, rx, ry, n, quality);
 }
 
 /// An omitted optional measure takes `default`; an unusable one is an error.
@@ -1747,12 +1759,15 @@ fn profileLoopsWithVoidsCore(
         const thickness = realArg(prof, 4) orelse return null;
         if (thickness <= 0 or thickness >= radius) return null;
 
-        const outer = (try ellipseLoop2D(file, alloc, prof, radius, radius, quality)) orelse return null;
+        // Sample both concentric circles with the outer radius's segment count
+        // so coarse chord budgets never assign different N to thin-walled rings.
+        // Call qualitySampleCount twice to keep loftRings' two-slot Plan synced.
+        const outer_n = try qualitySampleCount(quality, radius, 2.0 * std.math.pi, 3);
+        const hole_n = try qualitySampleCount(quality, radius, 2.0 * std.math.pi, 3);
+        const n = @max(outer_n, hole_n);
+        const outer = try ellipseLoopWithCount2D(file, alloc, prof, radius, radius, n, quality);
         errdefer alloc.free(outer);
-        const hole = (try ellipseLoop2D(file, alloc, prof, radius - thickness, radius - thickness, quality)) orelse {
-            alloc.free(outer);
-            return null;
-        };
+        const hole = try ellipseLoopWithCount2D(file, alloc, prof, radius - thickness, radius - thickness, n, quality);
         errdefer alloc.free(hole);
         const inner = try alloc.alloc([]V2, 1);
         inner[0] = hole;

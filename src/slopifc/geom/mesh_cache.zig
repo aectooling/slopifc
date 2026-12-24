@@ -34,6 +34,12 @@ pub const MeasuredBuilder = struct {
     build: *const fn (*const IfcFile, std.mem.Allocator, std.mem.Allocator, EntityInstance, ?quality.Resolved, ?*diagnostics.Issues, *?absolute.Bound, ?[3]f64) GeometryError!?Mesh,
 };
 
+pub const LocalizedBuilder = struct {
+    origin: ?[3]f64,
+    retain_origin: bool,
+    build: *const fn (*const IfcFile, std.mem.Allocator, std.mem.Allocator, EntityInstance, ?quality.Resolved, ?*diagnostics.Issues, ?*?absolute.Bound, ?[3]f64, *?[3]f64) GeometryError!?Mesh,
+};
+
 fn invokeBuild(
     comptime reported: bool,
     build_fn: anytype,
@@ -43,16 +49,31 @@ fn invokeBuild(
     scratch_alloc: std.mem.Allocator,
     item: EntityInstance,
     issues: ?*diagnostics.Issues,
-    error_out: *?absolute.Bound,
+    error_out: ?*?absolute.Bound,
+    origin_out: *?[3]f64,
 ) GeometryError!?Mesh {
-    return if (@TypeOf(build_fn) == MeasuredBuilder)
-        build_fn.build(file, output_alloc, scratch_alloc, item, curve_quality, issues, error_out, build_fn.origin)
-    else if (@TypeOf(build_fn) == QualityBuildFn)
-        build_fn(file, output_alloc, scratch_alloc, item, curve_quality.?, issues)
-    else if (reported)
-        build_fn(file, output_alloc, scratch_alloc, item, issues.?)
-    else
-        build_fn(file, output_alloc, scratch_alloc, item);
+    origin_out.* = null;
+    if (@TypeOf(build_fn) == LocalizedBuilder) {
+        return build_fn.build(file, output_alloc, scratch_alloc, item, curve_quality, issues, error_out, build_fn.origin, origin_out);
+    } else if (@TypeOf(build_fn) == MeasuredBuilder) {
+        return build_fn.build(file, output_alloc, scratch_alloc, item, curve_quality, issues, error_out.?, build_fn.origin);
+    } else if (@TypeOf(build_fn) == QualityBuildFn) {
+        return build_fn(file, output_alloc, scratch_alloc, item, curve_quality.?, issues);
+    } else if (reported) {
+        return build_fn(file, output_alloc, scratch_alloc, item, issues.?);
+    } else {
+        return build_fn(file, output_alloc, scratch_alloc, item);
+    }
+}
+
+fn effectiveTransform(accum: mapping.Mat4, origin: ?[3]f64, retain_origin: bool) mapping.Mat4 {
+    if (retain_origin) return accum;
+    const at = origin orelse return accum;
+    var shift = mapping.Mat4.identity();
+    shift.m[3] = at[0];
+    shift.m[7] = at[1];
+    shift.m[11] = at[2];
+    return mapping.Mat4.mul(accum, shift);
 }
 
 fn lockAtomic(mutex: *std.atomic.Mutex) void {
@@ -106,6 +127,7 @@ pub const Masters = struct {
         mesh: Mesh,
         measured: bool,
         error_bound: ?absolute.Bound,
+        origin: ?[3]f64 = null,
         issues: diagnostics.Issues,
 
         pub fn borrow(self: *const Master) Mesh {
@@ -164,6 +186,7 @@ pub const Masters = struct {
 
 const Entry = struct {
     anchored: bool,
+    origin: ?[3]f64 = null,
     ready: ReadyEvent = .{},
     mesh: ?Mesh = null,
     error_bound: ?absolute.Bound = null,
@@ -416,21 +439,21 @@ pub const MapMeshCache = struct {
         scratch_alloc: std.mem.Allocator,
         build_fn: BuildFn,
     ) GeometryError!?Mesh {
-        return self.getOrBuildImpl(file, item, accum, result_alloc, scratch_alloc, false, build_fn, null, null, null, null);
+        return self.getOrBuildImpl(file, item, accum, result_alloc, scratch_alloc, false, build_fn, null, null, null, null, null);
     }
 
-    pub const ObservedResult = struct { mesh: ?Mesh, resolved: bool };
+    pub const ObservedResult = struct { mesh: ?Mesh, resolved: bool, origin: ?[3]f64 = null };
     /// Like getOrBuild, but distinguishes a memoized empty result from an
     /// unavailable or evicted entry so callers do not rebuild failed masters.
     pub fn getOrBuildObserved(self: *MapMeshCache, file: *const IfcFile, item: EntityInstance, accum: mapping.Mat4, result_alloc: std.mem.Allocator, scratch_alloc: std.mem.Allocator, build_fn: BuildFn) GeometryError!ObservedResult {
         var resolved = false;
-        const mesh = try self.getOrBuildImpl(file, item, accum, result_alloc, scratch_alloc, false, build_fn, null, &resolved, null, null);
+        const mesh = try self.getOrBuildImpl(file, item, accum, result_alloc, scratch_alloc, false, build_fn, null, &resolved, null, null, null);
         return .{ .mesh = mesh, .resolved = resolved };
     }
 
     pub fn getOrBuildReported(self: *MapMeshCache, file: *const IfcFile, item: EntityInstance, accum: mapping.Mat4, result_alloc: std.mem.Allocator, scratch_alloc: std.mem.Allocator, build_fn: ReportedBuildFn, issues: *diagnostics.Issues) GeometryError!ObservedResult {
         var resolved = false;
-        const mesh = try self.getOrBuildImpl(file, item, accum, result_alloc, scratch_alloc, true, build_fn, issues, &resolved, null, null);
+        const mesh = try self.getOrBuildImpl(file, item, accum, result_alloc, scratch_alloc, true, build_fn, issues, &resolved, null, null, null);
         return .{ .mesh = mesh, .resolved = resolved };
     }
 
@@ -438,17 +461,28 @@ pub const MapMeshCache = struct {
     pub fn getOrBuildWithQuality(self: *MapMeshCache, file: *const IfcFile, item: EntityInstance, accum: mapping.Mat4, result_alloc: std.mem.Allocator, scratch_alloc: std.mem.Allocator, build_fn: QualityBuildFn, curve_quality: quality.Resolved, issues: ?*diagnostics.Issues) GeometryError!ObservedResult {
         var resolved = false;
         const mesh = if (issues) |observed|
-            try self.getOrBuildImpl(file, item, accum, result_alloc, scratch_alloc, true, build_fn, observed, &resolved, curve_quality, null)
+            try self.getOrBuildImpl(file, item, accum, result_alloc, scratch_alloc, true, build_fn, observed, &resolved, curve_quality, null, null)
         else
-            try self.getOrBuildImpl(file, item, accum, result_alloc, scratch_alloc, false, build_fn, null, &resolved, curve_quality, null);
+            try self.getOrBuildImpl(file, item, accum, result_alloc, scratch_alloc, false, build_fn, null, &resolved, curve_quality, null, null);
         return .{ .mesh = mesh, .resolved = resolved };
     }
 
     pub fn getOrBuildMeasured(self: *MapMeshCache, file: *const IfcFile, item: EntityInstance, accum: mapping.Mat4, result_alloc: std.mem.Allocator, scratch_alloc: std.mem.Allocator, build_fn: MeasuredBuilder, curve_quality: ?quality.Resolved, issues: ?*diagnostics.Issues, out: *?absolute.Bound) GeometryError!ObservedResult {
         out.* = null;
         var resolved = false;
-        const mesh = if (issues) |observed| try self.getOrBuildImpl(file, item, accum, result_alloc, scratch_alloc, true, build_fn, observed, &resolved, curve_quality, out) else try self.getOrBuildImpl(file, item, accum, result_alloc, scratch_alloc, false, build_fn, null, &resolved, curve_quality, out);
+        const mesh = if (issues) |observed| try self.getOrBuildImpl(file, item, accum, result_alloc, scratch_alloc, true, build_fn, observed, &resolved, curve_quality, out, null) else try self.getOrBuildImpl(file, item, accum, result_alloc, scratch_alloc, false, build_fn, null, &resolved, curve_quality, out, null);
         return .{ .mesh = mesh, .resolved = resolved };
+    }
+
+    pub fn getOrBuildLocalized(self: *MapMeshCache, file: *const IfcFile, item: EntityInstance, accum: mapping.Mat4, result_alloc: std.mem.Allocator, scratch_alloc: std.mem.Allocator, build_fn: LocalizedBuilder, curve_quality: ?quality.Resolved, issues: ?*diagnostics.Issues, out: ?*?absolute.Bound) GeometryError!ObservedResult {
+        if (out) |slot| slot.* = null;
+        var resolved = false;
+        var used_origin: ?[3]f64 = null;
+        const mesh = if (issues) |observed|
+            try self.getOrBuildImpl(file, item, accum, result_alloc, scratch_alloc, true, build_fn, observed, &resolved, curve_quality, out, &used_origin)
+        else
+            try self.getOrBuildImpl(file, item, accum, result_alloc, scratch_alloc, false, build_fn, null, &resolved, curve_quality, out, &used_origin);
+        return .{ .mesh = mesh, .resolved = resolved, .origin = used_origin };
     }
 
     fn getOrBuildImpl(
@@ -464,6 +498,7 @@ pub const MapMeshCache = struct {
         resolved: ?*bool,
         curve_quality: ?quality.Resolved,
         error_out: ?*?absolute.Bound,
+        origin_out: ?*?[3]f64,
     ) GeometryError!?Mesh {
         // Relaxed load: stale false costs at most one extra lookup.
         if (self.disabled.load(.monotonic)) return null;
@@ -475,7 +510,8 @@ pub const MapMeshCache = struct {
             self.unlock();
             return null;
         }
-        const anchored = @TypeOf(build_fn) == MeasuredBuilder and build_fn.origin != null;
+        const anchored = (@TypeOf(build_fn) == MeasuredBuilder or @TypeOf(build_fn) == LocalizedBuilder) and build_fn.origin != null;
+        const retain_origin = @TypeOf(build_fn) == LocalizedBuilder and build_fn.retain_origin;
         var is_new = false;
         const entry: *Entry = if (self.bailed_out) self.entries.get(item.id) orelse {
             self.unavailable += 1;
@@ -556,15 +592,24 @@ pub const MapMeshCache = struct {
                 if (!entry.reported) {
                     defer if (sample_pending) self.confirmSampleOutsideLock();
                     var rebuilt_bound: ?absolute.Bound = null;
-                    var master = (try invokeBuild(reported, build_fn, curve_quality, file, result_alloc, scratch_alloc, item, issues, &rebuilt_bound)) orelse return null;
+                    var rebuilt_origin: ?[3]f64 = null;
+                    var master = (try invokeBuild(reported, build_fn, curve_quality, file, result_alloc, scratch_alloc, item, issues, if (error_out != null) &rebuilt_bound else null, &rebuilt_origin)) orelse return null;
                     defer master.deinit();
-                    return cloneAndTransform(master, accum, result_alloc, rebuilt_bound, error_out);
+                    if (retain_origin) if (origin_out) |slot| {
+                        slot.* = rebuilt_origin;
+                    };
+                    const eff = effectiveTransform(accum, rebuilt_origin, retain_origin);
+                    return cloneAndTransform(master, eff, result_alloc, rebuilt_bound, error_out);
                 }
                 issues.?.merge(entry.issues);
             }
             const master = entry.mesh orelse return null;
+            if (retain_origin) if (origin_out) |slot| {
+                slot.* = entry.origin;
+            };
+            const eff = effectiveTransform(accum, entry.origin, retain_origin);
             if (self.borrow_identity_masters and entry.identity_canonical) {
-                if (isCanonicalIdentity(accum)) {
+                if (isCanonicalIdentity(eff)) {
                     if (borrowIdentity(master, entry.error_bound, error_out)) |borrowed| {
                         if (sample_pending) self.confirmSampleOutsideLock();
                         return borrowed;
@@ -574,7 +619,8 @@ pub const MapMeshCache = struct {
                     // rebuild raw for non-identity transforms to stay bit-identical.
                     var discard_issues: diagnostics.Issues = .{};
                     var rebuilt_bound: ?absolute.Bound = null;
-                    var raw_master = (invokeBuild(reported, build_fn, curve_quality, file, result_alloc, scratch_alloc, item, if (reported) &discard_issues else null, &rebuilt_bound) catch |err| {
+                    var rebuilt_origin: ?[3]f64 = null;
+                    var raw_master = (invokeBuild(reported, build_fn, curve_quality, file, result_alloc, scratch_alloc, item, if (reported) &discard_issues else null, if (error_out != null) &rebuilt_bound else null, &rebuilt_origin) catch |err| {
                         self.rejectProvisionalHit(sample_pending);
                         return err;
                     }) orelse {
@@ -582,7 +628,8 @@ pub const MapMeshCache = struct {
                         return null;
                     };
                     defer raw_master.deinit();
-                    const rebuilt = cloneAndTransform(raw_master, accum, result_alloc, rebuilt_bound, error_out) catch |err| {
+                    const raw_eff = effectiveTransform(accum, rebuilt_origin, retain_origin);
+                    const rebuilt = cloneAndTransform(raw_master, raw_eff, result_alloc, rebuilt_bound, error_out) catch |err| {
                         self.rejectProvisionalHit(sample_pending);
                         return err;
                     };
@@ -594,7 +641,7 @@ pub const MapMeshCache = struct {
                     return rebuilt;
                 }
             }
-            const cloned = cloneAndTransform(master, accum, result_alloc, entry.error_bound, error_out) catch |err| {
+            const cloned = cloneAndTransform(master, eff, result_alloc, entry.error_bound, error_out) catch |err| {
                 self.rejectProvisionalHit(sample_pending);
                 return err;
             };
@@ -614,7 +661,8 @@ pub const MapMeshCache = struct {
         entry.reported = reported;
         if (resolved) |out| out.* = true;
         const pack_admitted = builtin.single_threaded and self.borrow_identity_masters;
-        const built = invokeBuild(reported, build_fn, curve_quality, file, self.alloc, scratch_alloc, item, if (reported) &entry.issues else null, &entry.error_bound);
+        var built_origin: ?[3]f64 = null;
+        const built = invokeBuild(reported, build_fn, curve_quality, file, self.alloc, scratch_alloc, item, if (reported) &entry.issues else null, if (error_out != null or @TypeOf(build_fn) == MeasuredBuilder) &entry.error_bound else null, &built_origin);
         if (reported) issues.?.merge(entry.issues);
         const master = built catch |err| {
             entry.failure = err;
@@ -626,10 +674,15 @@ pub const MapMeshCache = struct {
         };
         if (master) |m| {
             entry.produced_mesh = true;
+            entry.origin = built_origin;
+            if (retain_origin) if (origin_out) |slot| {
+                slot.* = built_origin;
+            };
             // This budget covers retained mesh buffers. Inline entry metadata is
             // allocated before admission and remains accounted by the context allocator.
             const retained = meshBytes(m) orelse std.math.maxInt(usize);
-            const canonical_accum = isCanonicalIdentity(accum);
+            const eff = effectiveTransform(accum, built_origin, retain_origin);
+            const canonical_accum = isCanonicalIdentity(eff);
             var stored = m;
             var arena_backed = false;
             var is_canonical = false;
@@ -678,12 +731,12 @@ pub const MapMeshCache = struct {
                     self.finishBuildLocked(entry);
                     self.unlock();
                 }
-                return cloneAndTransform(m, accum, result_alloc, entry.error_bound, error_out);
+                return cloneAndTransform(m, eff, result_alloc, entry.error_bound, error_out);
             }
             const result: GeometryError!?Mesh = if (self.borrow_identity_masters and is_canonical and canonical_accum)
-                (borrowIdentity(stored, entry.error_bound, error_out) orelse cloneAndTransform(stored, accum, result_alloc, entry.error_bound, error_out))
+                (borrowIdentity(stored, entry.error_bound, error_out) orelse cloneAndTransform(stored, eff, result_alloc, entry.error_bound, error_out))
             else
-                cloneAndTransform(stored, accum, result_alloc, entry.error_bound, error_out);
+                cloneAndTransform(stored, eff, result_alloc, entry.error_bound, error_out);
             if (sample_pending) {
                 self.lock();
                 self.completeBuildLocked();

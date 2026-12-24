@@ -269,6 +269,8 @@ const Tree = struct {
     shells: bool = false,
     /// Whether an operand is bound to follow its source faces.
     faceted: bool = false,
+    /// Optional target AABB for single-leaf opening culling before `outward`/`admit`.
+    clip_box: ?planar.Box = null,
     /// The entity to blame for a failure.
     culprit: u64 = 0,
 
@@ -381,6 +383,11 @@ const Tree = struct {
         };
         tree.faceted = tree.faceted or geom.ordinary_faceted(item);
         var value: Value = .{ .box = .of(shape.verts) };
+        if (tree.clip_box) |target| {
+            var placed_box: planar.Box = .{};
+            for (shape.verts) |p| placed_box.add(tree.transform.transformPoint(p));
+            if (!target.overlaps(placed_box)) return value;
+        }
         // A hole that could not be cut into its face is reported, and lies on
         // the whole face as one that is turned over.
         const faces: planar.Faces = if (item.isType("IFCEXTRUDEDAREASOLID") or observed.has(.face_void_fallback)) .outlined else .exact;
@@ -419,8 +426,7 @@ const Tree = struct {
             }
             const schema = file.header.schemaName() orelse "";
             if (mapping.sameType(schema, "IFC2X3") or mapping.sameType(schema, "IFC2X3TC1")) return error.UnsupportedBooleanOperand;
-            var precision = false;
-            return geom.tapered.build(file, a, item, position, false, tree.quality, null, &precision);
+            return geom.tapered.buildExact(file, a, item, position, false, tree.quality);
         }
         if (mapping.isAdvancedBrep(item)) {
             var work: geom.Work = .{ .cancellation = planar.cancellation };
@@ -725,35 +731,170 @@ const Cutting = struct {
         };
     }
 
-    /// A tessellation cannot reach beyond its point list, even with PnIndex.
-    /// Read that list without retaining topology or building a closed operand
-    /// for every other part of an assembly. Uncertain bounds take the full path.
+    const MissState = enum(u8) { visiting, hit, miss };
+
+    /// Cheap conservative AABB rejection before meshing or closing an opening.
+    /// Uncertain bounds return `false` and fall through to the full path.
     fn misses(self: *Cutting, box: planar.Box, item: Entity, transform: Mat4) planar.Error!bool {
-        if (!item.isType("IFCTRIANGULATEDFACESET") and !item.isType("IFCPOLYGONALFACESET")) return false;
-        const id = item.refIdAt(0) orelse return false;
-        var bounds: planar.Box = .{};
-        if (self.file.cursorById(id)) |cursor| {
-            var coordinates = cursor.cartesianPointList3DCoordinates() orelse return false;
-            while (coordinates.next()) |p| {
-                try self.budget.charge(1);
-                if (!extendBounds(&bounds, box, transform.transformPoint(p))) return false;
+        var memo: std.AutoHashMapUnmanaged(u64, MissState) = .{};
+        defer memo.deinit(self.budget.scratch);
+        return self.missesAt(&memo, box, item, transform, 0);
+    }
+
+    fn missesAt(self: *Cutting, memo: *std.AutoHashMapUnmanaged(u64, MissState), box: planar.Box, item: Entity, transform: Mat4, depth: usize) planar.Error!bool {
+        if (depth >= 16) return false;
+        if (memo.get(item.id)) |state| return state == .miss;
+        try memo.put(self.budget.scratch, item.id, .visiting);
+        const result = try self.missesUncached(memo, box, item, transform, depth);
+        try memo.put(self.budget.scratch, item.id, if (result) .miss else .hit);
+        return result;
+    }
+
+    fn missesUncached(self: *Cutting, memo: *std.AutoHashMapUnmanaged(u64, MissState), box: planar.Box, item: Entity, transform: Mat4, depth: usize) planar.Error!bool {
+        if (item.isType("IFCTRIANGULATEDFACESET") or item.isType("IFCPOLYGONALFACESET")) {
+            const id = item.refIdAt(0) orelse return false;
+            var bounds: planar.Box = .{};
+            if (self.file.cursorById(id)) |cursor| {
+                var coordinates = cursor.cartesianPointList3DCoordinates() orelse return false;
+                while (coordinates.next()) |p| {
+                    try self.budget.charge(1);
+                    if (!extendBounds(&bounds, box, transform.transformPoint(p))) return false;
+                }
+                if (coordinates.discarded) return false;
+            } else {
+                const list = self.file.byId(id) orelse return false;
+                for (list.listAt(0) orelse return false) |row| {
+                    try self.budget.charge(1);
+                    const values = switch (row.value) {
+                        .list => |l| l,
+                        else => return false,
+                    };
+                    if (values.len != 3) return false;
+                    var p: V = undefined;
+                    for (&p, values) |*x, value| x.* = value.value.asReal() orelse return false;
+                    if (!extendBounds(&bounds, box, transform.transformPoint(p))) return false;
+                }
             }
-            if (coordinates.discarded) return false;
-        } else {
-            const list = self.file.byId(id) orelse return false;
-            for (list.listAt(0) orelse return false) |row| {
-                try self.budget.charge(1);
-                const values = switch (row.value) {
-                    .list => |l| l,
-                    else => return false,
-                };
-                if (values.len != 3) return false;
-                var p: V = undefined;
-                for (&p, values) |*x, value| x.* = value.value.asReal() orelse return false;
-                if (!extendBounds(&bounds, box, transform.transformPoint(p))) return false;
+            return bounds.lo[0] <= bounds.hi[0];
+        }
+        if (item.isType("IFCFACETEDBREP") or item.isType("IFCFACETEDBREPWITHVOIDS")) {
+            const shell = self.file.refAt(item, 0) orelse return false;
+            var bounds: planar.Box = .{};
+            if (!try self.scanShellBounds(&bounds, box, shell, transform)) return false;
+            return bounds.lo[0] <= bounds.hi[0];
+        }
+        if (item.isType("IFCSHELLBASEDSURFACEMODEL") or item.isType("IFCFACEBASEDSURFACEMODEL")) {
+            const shells = item.listAt(0) orelse return false;
+            var bounds: planar.Box = .{};
+            for (shells) |entry| {
+                const shell = self.file.byId(entry.value.asRef() orelse return false) orelse return false;
+                if (!try self.scanShellBounds(&bounds, box, shell, transform)) return false;
+            }
+            return bounds.lo[0] <= bounds.hi[0];
+        }
+        if (geom.primitive.kind(item)) |k| {
+            const pos = geom.solid_position(self.file, item, false) orelse return false;
+            const local_xform = Mat4.mul(transform, pos);
+            var lo: V = undefined;
+            var hi: V = undefined;
+            switch (k) {
+                .block => {
+                    const lx = (item.valueAt(1) orelse return false).asReal() orelse return false;
+                    const ly = (item.valueAt(2) orelse return false).asReal() orelse return false;
+                    const lz = (item.valueAt(3) orelse return false).asReal() orelse return false;
+                    if (!(lx > 0 and ly > 0 and lz > 0)) return false;
+                    lo = .{ 0, 0, 0 };
+                    hi = .{ lx, ly, lz };
+                },
+                .sphere => {
+                    const r = (item.valueAt(1) orelse return false).asReal() orelse return false;
+                    if (!(r > 0)) return false;
+                    lo = .{ -r, -r, -r };
+                    hi = .{ r, r, r };
+                },
+                .cylinder, .cone => {
+                    const h = (item.valueAt(1) orelse return false).asReal() orelse return false;
+                    const r = (item.valueAt(2) orelse return false).asReal() orelse return false;
+                    if (!(h > 0 and r > 0)) return false;
+                    lo = .{ -r, -r, 0 };
+                    hi = .{ r, r, h };
+                },
+                .pyramid => {
+                    const lx = (item.valueAt(1) orelse return false).asReal() orelse return false;
+                    const ly = (item.valueAt(2) orelse return false).asReal() orelse return false;
+                    const h = (item.valueAt(3) orelse return false).asReal() orelse return false;
+                    if (!(lx > 0 and ly > 0 and h > 0)) return false;
+                    lo = .{ 0, 0, 0 };
+                    hi = .{ lx, ly, h };
+                },
+            }
+            return self.boxCornersMiss(box, local_xform, lo, hi);
+        }
+        if (mapping.sameType(item.type_name, "IFCCSGSOLID")) {
+            try self.budget.charge(1);
+            const child = self.file.refAt(item, 0) orelse return false;
+            return self.missesAt(memo, box, child, transform, depth + 1);
+        }
+        if (item.isType("IFCBOOLEANRESULT") or item.isType("IFCBOOLEANCLIPPINGRESULT")) {
+            try self.budget.charge(1);
+            const name = item.enumAt(0) orelse return false;
+            const first = self.file.refAt(item, 1) orelse return false;
+            const second = self.file.refAt(item, 2) orelse return false;
+            if (mapping.sameType(name, ".DIFFERENCE.")) {
+                return self.missesAt(memo, box, first, transform, depth + 1);
+            } else if (mapping.sameType(name, ".INTERSECTION.")) {
+                if (try self.missesAt(memo, box, first, transform, depth + 1)) return true;
+                return self.missesAt(memo, box, second, transform, depth + 1);
+            } else if (mapping.sameType(name, ".UNION.")) {
+                if (!try self.missesAt(memo, box, first, transform, depth + 1)) return false;
+                return self.missesAt(memo, box, second, transform, depth + 1);
             }
         }
+        return false;
+    }
+
+    fn scanShellBounds(self: *Cutting, bounds: *planar.Box, box: planar.Box, shell: Entity, transform: Mat4) planar.Error!bool {
+        const faces = shell.listAt(0) orelse return false;
+        for (faces) |f_entry| {
+            const face = self.file.byId(f_entry.value.asRef() orelse return false) orelse return false;
+            const face_bounds = face.listAt(0) orelse return false;
+            for (face_bounds) |b_entry| {
+                const fb = self.file.byId(b_entry.value.asRef() orelse return false) orelse return false;
+                const loop = self.file.refAt(fb, 0) orelse return false;
+                if (!loop.isType("IFCPOLYLOOP")) return false;
+                const poly = loop.listAt(0) orelse return false;
+                for (poly) |p_entry| {
+                    try self.budget.charge(1);
+                    const pt = self.file.cartesianPointAt(p_entry.value.asRef() orelse return false) orelse return false;
+                    if (!extendBounds(bounds, box, transform.transformPoint(pt.c))) return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    fn boxCornersMiss(self: *Cutting, box: planar.Box, transform: Mat4, lo: V, hi: V) planar.Error!bool {
+        try self.budget.charge(8);
+        var bounds: planar.Box = .{};
+        for (0..8) |mask| {
+            const corner: V = .{
+                if (mask & 1 != 0) hi[0] else lo[0],
+                if (mask & 2 != 0) hi[1] else lo[1],
+                if (mask & 4 != 0) hi[2] else lo[2],
+            };
+            if (!extendBounds(&bounds, box, transform.transformPoint(corner))) return false;
+        }
         return bounds.lo[0] <= bounds.hi[0];
+    }
+
+    fn cloneSolid(dst: A, src: PolySolid) error{OutOfMemory}!PolySolid {
+        return .{
+            .verts = try dst.dupe(V, src.verts),
+            .tris = try dst.dupe(Tri, src.tris),
+            .verts_are_welded = src.verts_are_welded,
+            .rounded = src.rounded,
+            .noise = src.noise,
+        };
     }
 
     fn extendBounds(bounds: *planar.Box, box: planar.Box, p: V) bool {
@@ -774,10 +915,16 @@ const Cutting = struct {
         const to_host = self.placement.invertOrthonormal();
         var cutters: std.ArrayList(Cutter) = .empty;
         var nodes: usize = max_nodes;
+        // Isolate per-opening meshing and closing in a resettable arena so many
+        // distant openings do not accumulate memory in the host's 64 MiB arena.
+        var probe = std.heap.ArenaAllocator.init(self.budget.scratch);
+        defer probe.deinit();
         for (openings.items, 0..) |opening, i| {
+            _ = probe.reset(.free_all);
+            const probe_a = probe.allocator();
             var observed: Issues = .{};
             const position = mapping.productPlacementReported(file, opening, &observed);
-            const items = try mapping.openingItems(file, a, opening, &observed);
+            const items = try mapping.openingItems(file, probe_a, opening, &observed);
             // An opening shared with other parts may miss this one. Only its
             // bounds need to be trustworthy then.
             var reaches = false;
@@ -795,7 +942,20 @@ const Cutting = struct {
                     observed.addDetail(.opening_fallback, .invalid_placement, opening.id);
                     continue;
                 };
-                var tree: Tree = .{ .a = a, .file = file, .openings = self.index, .transform = transform, .reflected = frame.reflected, .sizes = sizes, .issues = &observed, .quality = local_quality, .budget = self.budget, .nodes = &nodes };
+                const is_boolean = item.item.isType("IFCBOOLEANRESULT") or item.item.isType("IFCBOOLEANCLIPPINGRESULT") or mapping.sameType(item.item.type_name, "IFCCSGSOLID");
+                var tree: Tree = .{
+                    .a = probe_a,
+                    .file = file,
+                    .openings = self.index,
+                    .transform = transform,
+                    .reflected = frame.reflected,
+                    .sizes = sizes,
+                    .issues = &observed,
+                    .quality = local_quality,
+                    .budget = self.budget,
+                    .nodes = &nodes,
+                    .clip_box = if (is_boolean) null else box,
+                };
                 const solids = solve: {
                     const value = tree.operand(item.item) catch |err| break :solve err;
                     break :solve tree.solids(value);
@@ -812,9 +972,9 @@ const Cutting = struct {
                     continue;
                 };
                 // One that takes nothing from this item asks nothing of it.
-                for (solids) |cutter| if (try planar.removes(a, self.budget, solid, cutter)) {
+                for (solids) |cutter| if (try planar.removes(probe_a, self.budget, solid, cutter)) {
                     reaches = true;
-                    try cutters.append(a, .{ .solid = cutter, .opening = opening.id, .faceted = tree.faceted });
+                    try cutters.append(a, .{ .solid = try cloneSolid(a, cutter), .opening = opening.id, .faceted = tree.faceted });
                 };
             }
             // It is reported when no item of the product loses anything.

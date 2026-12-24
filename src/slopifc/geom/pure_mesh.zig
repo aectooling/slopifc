@@ -1193,10 +1193,9 @@ test "stored cap retry rejects a notch that touches the opposite edge only after
 }
 
 fn triangulateRenderedLoop(allocator: std.mem.Allocator, loop: []const Point3, normal: Vec3, sweep: Vec3) ![][3]u32 {
-    const small = loop.len < 256;
-    const base = try allocator.alloc(Point3, if (small) loop.len else 0);
+    const base = try allocator.alloc(Point3, loop.len);
     defer allocator.free(base);
-    const top = try allocator.alloc(Point3, base.len);
+    const top = try allocator.alloc(Point3, loop.len);
     defer allocator.free(top);
     const points = try allocator.alloc(Point2, loop.len);
     defer allocator.free(points);
@@ -1211,7 +1210,7 @@ fn triangulateRenderedLoop(allocator: std.mem.Allocator, loop: []const Point3, n
             var stored: Point3 = undefined;
             for (0..3) |axis| stored[axis] = @as(f32, @floatCast(p[axis] + delta[axis]));
             if (!isFinitePoint(stored)) return error.InvalidPolygon;
-            if (small) (if (cap == 0) top else base)[i] = stored;
+            (if (cap == 0) top else base)[i] = stored;
             points[i] = .{ stored[(drop + 1) % 3], stored[(drop + 2) % 3] };
         }
         if (cap == 1 or sweep[(drop + 1) % 3] != 0 or sweep[(drop + 2) % 3] != 0)
@@ -1224,11 +1223,11 @@ fn triangulateRenderedLoop(allocator: std.mem.Allocator, loop: []const Point3, n
         ring[i] = @intCast(i);
     }
     conditionProjection(points);
-    // Large rings need the indexed search on retry too. The checked cap
-    // writer verifies the resulting triangles on both stored planes.
-    if (loop.len >= 256) return EarIndex.clip(allocator, points, ring);
-    var work: usize = bridge_holes.max_work;
     const rounded: RoundedCaps = .{ .base = base, .top = top, .normal = normal };
+    // Large rings use the indexed search on retry too, honoring RoundedCaps
+    // so near-collinear wavy outlines do not pick collapsed stored ears.
+    if (loop.len >= 256) return EarIndex.clipRounded(allocator, points, ring, &rounded);
+    var work: usize = bridge_holes.max_work;
     return earClipRingBudgeted(allocator, points, ring, &work, &rounded);
 }
 
@@ -1301,10 +1300,19 @@ const EarIndex = struct {
 
     fn clip(allocator: std.mem.Allocator, points: []const Point2, ring: []const u32) ![][3]u32 {
         var budget: Budget = .{ .scratch = allocator };
-        return clipWithBudget(allocator, points, ring, &budget);
+        return clipWithBudgetRounded(allocator, points, ring, &budget, null);
+    }
+
+    fn clipRounded(allocator: std.mem.Allocator, points: []const Point2, ring: []const u32, rounded: *const RoundedCaps) ![][3]u32 {
+        var budget: Budget = .{ .scratch = allocator };
+        return clipWithBudgetRounded(allocator, points, ring, &budget, rounded);
     }
 
     fn clipWithBudget(allocator: std.mem.Allocator, points: []const Point2, ring: []const u32, budget: *Budget) ![][3]u32 {
+        return clipWithBudgetRounded(allocator, points, ring, budget, null);
+    }
+
+    fn clipWithBudgetRounded(allocator: std.mem.Allocator, points: []const Point2, ring: []const u32, budget: *Budget, rounded: ?*const RoundedCaps) ![][3]u32 {
         const leaves = std.math.ceilPowerOfTwo(usize, (ring.len + block - 1) / block) catch return error.MeshTooLarge;
         const levels = std.math.log2_int(usize, leaves) + 1;
         const nodes = try allocator.alloc(Bounds, 2 * leaves);
@@ -1340,7 +1348,8 @@ const EarIndex = struct {
                 const c = points[ring[q]];
                 try tree.charge(1);
                 const convex = orient(a, b, c) > epsilon;
-                if (convex and !try tree.contains(1, a, b, c)) {
+                const supported = if (rounded) |caps| caps.supports(ring[p], ring[i], ring[q]) else true;
+                if (convex and supported and !try tree.contains(1, a, b, c)) {
                     try tree.charge(levels);
                     triangle.* = .{ ring[p], ring[i], ring[q] };
                     links[p].next = q;
@@ -1355,12 +1364,14 @@ const EarIndex = struct {
                     start = @min(p, q, blocked);
                     break;
                 }
-                if (convex) blocked = @min(blocked, i);
+                if (convex and supported) blocked = @min(blocked, i);
                 i = q;
-                if (i == first) return error.InvalidPolygon;
+                if (i == start) return error.InvalidPolygon;
             }
         }
-        triangles[triangles.len - 1] = .{ ring[first], ring[links[first].next], ring[links[first].prev] };
+        const last: [3]u32 = .{ ring[first], ring[links[first].next], ring[links[first].prev] };
+        if (rounded) |caps| if (!caps.supports(last[0], last[1], last[2])) return error.InvalidPolygon;
+        triangles[triangles.len - 1] = last;
         return triangles;
     }
 };

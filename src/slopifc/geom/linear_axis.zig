@@ -213,6 +213,11 @@ fn atStation(file: *const IfcFile, curve: Entity, station: f64, comptime dimensi
     return .{ .segment = active orelse return null, .frame = frame, .next_frame = next_frame };
 }
 
+// Context precision (or 6-decimal STEP floor) for cant lift and station joins.
+fn cantLiftTolerance(file: *const IfcFile, m: [16]f64, end: [16]f64, span: f64) f64 {
+    return @max(2e-6, mapping.sourceTolerance(file, &.{ .{ m[3], m[7], 0 }, .{ end[3], end[7], 0 } }, span));
+}
+
 // Cant placements store station and mean rail lift. The up vector's
 // lateral component is the signed rail height difference divided by gauge.
 fn cantFrame(file: *const IfcFile, curve: Entity, station: f64, base: Mat4) ?Mat4 {
@@ -221,7 +226,6 @@ fn cantFrame(file: *const IfcFile, curve: Entity, station: f64, base: Mat4) ?Mat
     const parent = parentCurve(file, part.segment) orelse return null;
     const start = length(part.segment, 2) orelse return null;
     const span = length(part.segment, 3) orelse return null;
-    if (station - m[3] > @abs(span) + endSlack(station)) return null;
     if (parent.isType("IFCCLOTHOID")) {
         // For linear cant the signed clothoid constant A encodes the
         // change in mean lift L³/(A|A|). It cannot determine which rail
@@ -235,18 +239,22 @@ fn cantFrame(file: *const IfcFile, curve: Entity, station: f64, base: Mat4) ?Mat
         const local = mapping.strictAxisPlacementTransform(file, position.id) orelse return null;
         if (!local.isIdentity()) return null;
         const end = (part.next_frame orelse return null).m;
-        if (@abs(end[3] - m[3] - span) > endSlack(end[3])) return null;
+        const lift_tol = cantLiftTolerance(file, m, end, span);
+        const dir_tol = @min(1e-3, @max(5e-6, lift_tol / span));
+        const run = end[3] - m[3];
+        if (!(run > 0) or @abs(run - span) > @max(endSlack(end[3]), lift_tol)) return null;
+        if (station > end[3] + endSlack(station)) return null;
         inline for (.{ m, end }) |f| {
-            if (f[11] != 0 or @abs(f[2]) > 1e-12 or f[10] <= 0 or f[0] <= 0) return null;
+            if (f[11] != 0 or @abs(f[2]) > dir_tol or f[10] <= 0 or f[0] <= 0) return null;
         }
         const a = curves.number(parent, 1) catch return null;
         if (a == 0) return null;
         const slope = (span / a) * (span / @abs(a));
-        if (!std.math.isFinite(slope) or @abs((end[7] - m[7]) / span - slope) > 1e-10) return null;
+        if (!std.math.isFinite(slope) or @abs((end[7] - m[7]) - slope * span) > lift_tol) return null;
         // Axis2Placement3D projects (1, slope, 0) onto the plane
         // perpendicular to (0, sin roll, cos roll), then normalizes it.
-        if (@abs(m[4] - m[0] * slope * m[10] * m[10]) > 1e-9) return null;
-        const t = (station - m[3]) / span;
+        if (@abs(m[4] - m[0] * slope * m[10] * m[10]) > dir_tol) return null;
+        const t = std.math.clamp((station - m[3]) / run, 0, 1);
         const sine = m[6] + t * (end[6] - m[6]);
         if (!(@abs(sine) < 1)) return null;
         const cosine = @sqrt(1 - sine * sine);
@@ -258,7 +266,44 @@ fn cantFrame(file: *const IfcFile, curve: Entity, station: f64, base: Mat4) ?Mat
         }));
     }
     if (!parent.isType("IFCLINE")) return null;
-    if (@abs(m[0] - 1) > 1e-12 or m[11] != 0) return null;
+    const transition = part.segment.enumAt(0) orelse return null;
+    var continuous_span_ok = false;
+    if (part.next_frame) |next| {
+        const end = next.m;
+        if (!std.ascii.eqlIgnoreCase(transition, ".DISCONTINUOUS.")) {
+            const run = end[3] - m[3];
+            const changing = @abs(end[6] - m[6]) > 1e-12 or @abs(end[7] - m[7]) > 1e-12;
+            if (run > 0 and span > 0) {
+                const lift_tol = cantLiftTolerance(file, m, end, run);
+                const dir_tol = @min(1e-3, @max(5e-6, lift_tol / run));
+                const chord_len = std.math.hypot(run, end[7] - m[7]);
+                const span_tol = @max(endSlack(end[3]), lift_tol);
+                if (@abs(span - run) <= span_tol or @abs(span - chord_len) <= span_tol) {
+                    if (station > end[3] + endSlack(station)) return null;
+                    continuous_span_ok = true;
+                    if (changing) {
+                        inline for (.{ m, end }) |f| {
+                            if (f[11] != 0 or @abs(f[2]) > dir_tol or f[10] <= 0 or f[0] <= 0) return null;
+                        }
+                        const slope = (end[7] - m[7]) / run;
+                        if (!std.math.isFinite(slope) or @abs(m[4] - m[0] * slope * m[10] * m[10]) > dir_tol) return null;
+                        const t = std.math.clamp((station - m[3]) / run, 0, 1);
+                        const sine = m[6] + t * (end[6] - m[6]);
+                        if (!(@abs(sine) < 1)) return null;
+                        const cosine = @sqrt(1 - sine * sine);
+                        return Mat4.mul(base, Mat4.fromBasis(.{
+                            .origin = .{ 0, 0, m[7] + t * (end[7] - m[7]) },
+                            .x = .{ 1, 0, 0 },
+                            .y = .{ 0, cosine, -sine },
+                            .z = .{ 0, sine, cosine },
+                        }));
+                    }
+                } else if (changing) return null;
+            } else if (changing) return null;
+        }
+    }
+    if (!continuous_span_ok and station - m[3] > @abs(span) + endSlack(station)) return null;
+    if (@abs(m[0] - 1) > 1e-6 or m[11] != 0) return null;
     var rotation = part.frame;
     rotation.m[3] = 0;
     rotation.m[7] = 0;
@@ -279,7 +324,9 @@ fn parabolicGrade(file: *const IfcFile, parent: Entity, frame: Mat4, start: f64,
     const x = parent.listAt(1) orelse return null;
     const y = parent.listAt(2) orelse return null;
     if (x.len != 2 or y.len != 3) return null;
-    if ((x[0].value.asReal() orelse return null) != 0 or (y[0].value.asReal() orelse return null) != 0) return null;
+    if ((x[0].value.asReal() orelse return null) != 0) return null;
+    const y0 = y[0].value.asReal() orelse return null;
+    if (!std.math.isFinite(y0)) return null;
     const scale = x[1].value.asReal() orelse return null;
     if (!(scale > 0)) return null;
     const slope = (y[1].value.asReal() orelse return null) / scale;
@@ -419,6 +466,8 @@ test "parabolic grade requires a canonical parent and forward station tangent" {
     const grade = parabolicGrade(&file, file.byId(9).?, forward, 0, 5, 12).?;
     try std.testing.expectApproxEqAbs(@as(f64, 6), grade.height, 1e-12);
     try std.testing.expect(parabolicGrade(&file, file.byId(9).?, reverse, 0, 5, 12) == null);
-    for ([_]u64{ 10, 11, 12, 13 }) |id|
+    const shifted = parabolicGrade(&file, file.byId(13).?, forward, 0, 5, 12).?;
+    try std.testing.expectApproxEqAbs(@as(f64, 6), shifted.height, 1e-12);
+    for ([_]u64{ 10, 11, 12 }) |id|
         try std.testing.expect(parabolicGrade(&file, file.byId(id).?, forward, 0, 5, 12) == null);
 }
