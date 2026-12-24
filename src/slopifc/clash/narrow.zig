@@ -451,19 +451,21 @@ const Entry = struct {
         return std.math.order(x.lb, y.lb);
     }
 };
-noinline fn overlapDepth(a: Shape, b: Shape, relative: ?t.Transform) f64 {
+noinline fn boxOverlapDepth(local: Box, m_a: t.Transform, other_local: Box, relative: ?t.Transform) f64 {
     const m = relative orelse return t.inf;
-    const local = a.mesh.bounds;
-    const remote = m.bounds(b.mesh.bounds);
+    const remote = m.bounds(other_local);
     const widths: [3]f64 = @min(local.hi, remote.hi) - @max(local.lo, remote.lo);
-    const cols = a.m.cols;
-    const volume = @abs(a.m.determinant());
+    const cols = m_a.cols;
+    const volume = @abs(m_a.determinant());
     var upper = t.inf;
     for (0..3) |i| {
         const n = cross(cols[(i + 1) % 3], cols[(i + 2) % 3]);
         upper = @min(upper, widths[i] * volume / @sqrt(dot(n, n)));
     }
     return upper;
+}
+noinline fn overlapDepth(a: Shape, b: Shape, relative: ?t.Transform) f64 {
+    return boxOverlapDepth(a.mesh.bounds, a.m, b.mesh.bounds, relative);
 }
 pub noinline fn inspect(alloc: std.mem.Allocator, a: Shape, b: Shape, c: *t.Control) !Hit {
     if (a.mesh.indices.len < 3 or b.mesh.indices.len < 3) return .{};
@@ -541,7 +543,7 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a: Shape, b: Shape, c: *t.Cont
         }
     }
     if (hard and !crossed and c.req.flags & 32 != 0) {
-        for ([2]Shape{ a, b }, [2]Shape{ b, a }) |s, other| {
+        for ([2]Shape{ a, b }, [2]Shape{ b, a }, [2]?t.Transform{ a_from_b, b_from_a }, [2]?t.Transform{ b_from_a, a_from_b }) |s, other, s_from_other, other_from_s| {
             const ob = other.bounds(0);
             if (try s.ensureComponents(alloc, c)) |comps| {
                 var inside_comps: usize = 0;
@@ -579,7 +581,12 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a: Shape, b: Shape, c: *t.Cont
                         return hit;
                     }
                     const comp_overlap = Box{ .lo = @max(cb.lo, ob.lo), .hi = @min(cb.hi, ob.hi) };
-                    const comp_extent = @min(@reduce(.Min, comp_overlap.hi - comp_overlap.lo), extent);
+                    const comp_extent = @min(
+                        @reduce(.Min, comp_overlap.hi - comp_overlap.lo),
+                        boxOverlapDepth(comp.bounds, s.m, other.mesh.bounds, s_from_other),
+                        boxOverlapDepth(other.mesh.bounds, other.m, comp.bounds, other_from_s),
+                        extent,
+                    );
                     if (ob.contains(cb)) {
                         hit.depth = @max(hit.depth, comp_extent);
                         hit.box = hit.box.join(cb);

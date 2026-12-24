@@ -554,5 +554,22 @@ ENDSEC;END-ISO-10303-21;`
     expect(partialTight.rows[0]!.penetration_depth_m).toBeLessThan(0.2)
     const partialLoose = await runtime.detectClashes([makeModel([outer, inner])], { hardToleranceM: 1.5 })
     expect(partialLoose.rows).toHaveLength(0)
+
+    // Rotated 45° thin (2 x 0.01 x 2) component inside a large box alongside a second disconnected component
+    // must bound depth by its rotated local thickness (~0.01 m), not its world AABB (~1.42 m).
+    const makeRect = (x0: number, x1: number, y0: number, y1: number, z0: number, z1: number): [number[], number[]] => [
+      [x0, y0, z0, x1, y0, z0, x1, y1, z0, x0, y1, z0, x0, y0, z1, x1, y0, z1, x1, y1, z1, x0, y1, z1],
+      boxFaces.slice(),
+    ]
+    const rotInner = combine(makeRect(-1, 1, -0.005, 0.005, -1, 1), makeRect(10, 12, 10, 12, -1, 1))
+    const rotOuter = makeBox(-5, 5, 5)
+    const rotModel = makeModel([rotOuter, rotInner])
+    const s = Math.SQRT1_2
+    rotModel.renderData.instances.matrices.set([s, s, 0, 0, -s, s, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1], 16)
+    const rotTight = await runtime.detectClashes([rotModel], { hardToleranceM: 0.001 })
+    expect(rotTight.rows).toHaveLength(1)
+    expect(rotTight.rows[0]!.penetration_depth_m).toBeLessThan(0.02)
+    const rotLoose = await runtime.detectClashes([rotModel], { hardToleranceM: 0.1 })
+    expect(rotLoose.rows).toHaveLength(0)
   })
 })
