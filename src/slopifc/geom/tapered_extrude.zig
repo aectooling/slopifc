@@ -96,7 +96,7 @@ fn buildFromRings(
 
 /// Remove consecutive ring vertices when either cap collapses in binary32
 /// storage and collapsing the paired vertex on both caps keeps every original
-/// endpoint within the declared context precision.
+/// endpoint within the declared context precision against its final kept vertex.
 fn compactStoredRings(
     arena: std.mem.Allocator,
     ends: [2][]const []const vec.Vec2,
@@ -108,6 +108,7 @@ fn compactStoredRings(
     const num_rings = ends[0].len;
     const out0 = try arena.alloc([]const vec.Vec2, num_rings);
     const out1 = try arena.alloc([]const vec.Vec2, num_rings);
+    var final_bound = bound.*;
     var changed = false;
     var offset: usize = 0;
     for (0..num_rings) |k| {
@@ -116,19 +117,20 @@ fn compactStoredRings(
         const s1 = verts[count + offset .. count + offset + len];
         const r0 = try arena.alloc(vec.Vec2, len);
         const r1 = try arena.alloc(vec.Vec2, len);
-        var kept_idx = try arena.alloc(usize, len);
+        const kept_idx = try arena.alloc(usize, len);
+        const rep_of = try arena.alloc(usize, len);
         var n: usize = 0;
         for (0..len) |i| {
             if (n != 0) {
                 const prev = kept_idx[n - 1];
                 if (sameStoredPoint(s0[prev], s0[i]) or sameStoredPoint(s1[prev], s1[i])) {
-                    var candidate = bound.*;
+                    var candidate = final_bound;
                     const q0: [3]f32 = .{ @floatCast(s0[prev][0]), @floatCast(s0[prev][1]), @floatCast(s0[prev][2]) };
                     const q1: [3]f32 = .{ @floatCast(s1[prev][0]), @floatCast(s1[prev][1]), @floatCast(s1[prev][2]) };
                     if (context.absolute_error.cast(&candidate, s0[i], q0)) |_| {
                         if (context.absolute_error.cast(&candidate, s1[i], q1)) |_| {
                             if (context.absolute_error.within(candidate, precision)) {
-                                bound.* = candidate;
+                                rep_of[i] = prev;
                                 changed = true;
                                 continue;
                             }
@@ -139,31 +141,54 @@ fn compactStoredRings(
             r0[n] = ends[0][k][i];
             r1[n] = ends[1][k][i];
             kept_idx[n] = i;
+            rep_of[i] = i;
             n += 1;
         }
         if (n > 1) {
             const first = kept_idx[0];
             const last = kept_idx[n - 1];
             if (sameStoredPoint(s0[first], s0[last]) or sameStoredPoint(s1[first], s1[last])) {
-                var candidate = bound.*;
+                // Revalidate EVERY original vertex represented by `last` against `first`
+                // so chained merges across the ring seam cannot exceed precision.
+                var candidate = final_bound;
                 const q0: [3]f32 = .{ @floatCast(s0[first][0]), @floatCast(s0[first][1]), @floatCast(s0[first][2]) };
                 const q1: [3]f32 = .{ @floatCast(s1[first][0]), @floatCast(s1[first][1]), @floatCast(s1[first][2]) };
-                if (context.absolute_error.cast(&candidate, s0[last], q0)) |_| {
-                    if (context.absolute_error.cast(&candidate, s1[last], q1)) |_| {
-                        if (context.absolute_error.within(candidate, precision)) {
-                            bound.* = candidate;
-                            n -= 1;
-                            changed = true;
-                        }
-                    } else |_| {}
-                } else |_| {}
+                var ok = true;
+                for (0..len) |orig| {
+                    if (rep_of[orig] != last) continue;
+                    context.absolute_error.cast(&candidate, s0[orig], q0) catch {
+                        ok = false;
+                        break;
+                    };
+                    context.absolute_error.cast(&candidate, s1[orig], q1) catch {
+                        ok = false;
+                        break;
+                    };
+                }
+                if (ok and context.absolute_error.within(candidate, precision)) {
+                    for (0..len) |orig| if (rep_of[orig] == last) {
+                        rep_of[orig] = first;
+                    };
+                    n -= 1;
+                    changed = true;
+                }
             }
         }
         if (n < 3) return null;
+        // Recompute exact worst-case bound for every original endpoint against its final representative.
+        for (0..len) |orig| {
+            const rep = rep_of[orig];
+            const q0: [3]f32 = .{ @floatCast(s0[rep][0]), @floatCast(s0[rep][1]), @floatCast(s0[rep][2]) };
+            const q1: [3]f32 = .{ @floatCast(s1[rep][0]), @floatCast(s1[rep][1]), @floatCast(s1[rep][2]) };
+            context.absolute_error.cast(&final_bound, s0[orig], q0) catch return null;
+            context.absolute_error.cast(&final_bound, s1[orig], q1) catch return null;
+        }
+        if (!context.absolute_error.within(final_bound, precision)) return null;
         out0[k] = r0[0..n];
         out1[k] = r1[0..n];
         offset += len;
     }
+    bound.* = final_bound;
     return .{ .ends = .{ out0, out1 }, .changed = changed };
 }
 
@@ -478,5 +503,40 @@ test "short-side tapered extrusion compacts within declared context precision an
         var used = false;
         var bound: ?context.absolute_error.Bound = null;
         try std.testing.expectError(error.IncompleteGeometry, buildWithBound(&file, arena.allocator(), file.byId(17).?, mapping.Mat4.identity(), false, null, file.byId(20), &used, &bound));
+    }
+
+    // Chained collapse across the closing seam exceeding declared precision must be rejected.
+    {
+        const seam_src = context.step_fixture.document("IFC4", &.{
+            "#1=IFCCARTESIANPOINT((0.,0.,0.));",
+            "#2=IFCAXIS2PLACEMENT3D(#1,$,$);",
+            "#3=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,0.001,#2,$);",
+            "#4=IFCDIRECTION((0.,0.,1.));",
+            "#5=IFCCARTESIANPOINT((32768.,32768.0004));",
+            "#6=IFCCARTESIANPOINT((32778.,32768.));",
+            "#7=IFCCARTESIANPOINT((32778.,32778.));",
+            "#8=IFCCARTESIANPOINT((32768.,32778.));",
+            "#9=IFCCARTESIANPOINT((32768.0008,32768.));",
+            "#10=IFCCARTESIANPOINT((32767.9992,32768.0002));",
+            "#11=IFCPOLYLINE((#9,#6,#7,#8,#5,#10,#9));",
+            "#12=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#11);",
+            "#13=IFCCARTESIANPOINT((-32768.,-32768.));",
+            "#14=IFCCARTESIANTRANSFORMATIONOPERATOR2D($,$,#13,1.);",
+            "#15=IFCDERIVEDPROFILEDEF(.AREA.,$,#12,#14,$);",
+            "#16=IFCEXTRUDEDAREASOLIDTAPERED(#12,$,#4,3.,#15);",
+            "#17=IFCSHAPEREPRESENTATION(#3,'Body','AdvancedSweptSolid',(#16));",
+            "#18=IFCPRODUCTDEFINITIONSHAPE($,$,(#17));",
+            "#19=IFCSLAB('seam',$,$,$,$,$,#18,$,$);",
+            "#20=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);",
+            "#21=IFCUNITASSIGNMENT((#20));",
+            "#22=IFCPROJECT('P',$,$,$,$,$,$,(#3),#21);",
+        });
+        var file = try context.step_parser.parseBytes(allocator, seam_src, "seam-taper.ifc");
+        defer file.deinit();
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        var used = false;
+        var bound: ?context.absolute_error.Bound = null;
+        try std.testing.expectError(error.IncompleteGeometry, buildWithBound(&file, arena.allocator(), file.byId(16).?, mapping.Mat4.identity(), false, null, file.byId(19), &used, &bound));
     }
 }

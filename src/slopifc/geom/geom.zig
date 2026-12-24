@@ -4495,7 +4495,7 @@ fn walkElementGroupedCore(
         }
         var bound: ?absolute.Bound = null;
         if (observer) |observed| observed.beginSource(first.item.id, first.item.id);
-        var result = try poly.evaluateBodies(mesh_alloc, openings_index, file, operands.items, host, frame, if (observer != null) &issues else null, context.curve_quality, &bound);
+        var result = try poly.evaluateBodies(mesh_alloc, openings_index, file, operands.items, if (subtract_voids) host else null, frame, if (observer != null) &issues else null, context.curve_quality, &bound);
         errdefer result.deinit();
         if (unrebased_unit_scale) |scale| try checkUnrebasedRenderMesh(result, placement, scale);
         if (measurements) |out| try out.values.append(out.allocator, if (bound) |b| .{ .source = b } else .none);
@@ -4694,7 +4694,7 @@ fn walkElementGroupedCore(
                 !placement_issues.incomplete() and placement.isRigid() and
                 (bi.item.isType("IFCBOOLEANRESULT") or bi.item.isType("IFCEXTRUDEDAREASOLID")))
             {
-                const local = localSweep(mesh_alloc, alloc, file, bi.item, context.curve_quality, host, placement, openings_index) catch |failure| failed: {
+                const local = localSweep(mesh_alloc, alloc, file, bi.item, context.curve_quality, if (subtract_voids) host else null, placement, openings_index) catch |failure| failed: {
                     try errors.propagateResource(failure);
                     break :failed null;
                 };
@@ -4926,7 +4926,7 @@ fn walkElementGroupedCore(
                     continue;
                 }
                 if (!precision_faceted and !measured_extrude and bake_product_placement and !retained_local and !worldMeshHasResolution(mesh.*)) {
-                    const exact_extrude = if (host == null or !openings_index.contains(inst.id))
+                    const exact_extrude = if (!subtract_voids or !openings_index.contains(inst.id))
                         sourceExtrudeOutputAccurate(file, alloc, bi.item, item_transform, mesh.*, context.curve_quality) catch |err| {
                             mesh.deinit();
                             if (analytic_slot) |ae| mesh_alloc.free(ae.edges);

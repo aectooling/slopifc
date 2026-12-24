@@ -267,37 +267,42 @@ fn cantFrame(file: *const IfcFile, curve: Entity, station: f64, base: Mat4) ?Mat
     }
     if (!parent.isType("IFCLINE")) return null;
     const transition = part.segment.enumAt(0) orelse return null;
+    var continuous_span_ok = false;
     if (part.next_frame) |next| {
         const end = next.m;
-        if (!std.ascii.eqlIgnoreCase(transition, ".DISCONTINUOUS.") and
-            (@abs(end[6] - m[6]) > 1e-12 or @abs(end[7] - m[7]) > 1e-12))
-        {
+        if (!std.ascii.eqlIgnoreCase(transition, ".DISCONTINUOUS.")) {
             const run = end[3] - m[3];
-            if (!(run > 0) or !(span > 0)) return null;
-            const lift_tol = cantLiftTolerance(file, m, end, run);
-            const dir_tol = @min(1e-3, @max(5e-6, lift_tol / run));
-            const chord_len = std.math.hypot(run, end[7] - m[7]);
-            const span_tol = @max(endSlack(end[3]), lift_tol);
-            if (@abs(span - run) > span_tol and @abs(span - chord_len) > span_tol) return null;
-            if (station > end[3] + endSlack(station)) return null;
-            inline for (.{ m, end }) |f| {
-                if (f[11] != 0 or @abs(f[2]) > dir_tol or f[10] <= 0 or f[0] <= 0) return null;
-            }
-            const slope = (end[7] - m[7]) / run;
-            if (!std.math.isFinite(slope) or @abs(m[4] - m[0] * slope * m[10] * m[10]) > dir_tol) return null;
-            const t = std.math.clamp((station - m[3]) / run, 0, 1);
-            const sine = m[6] + t * (end[6] - m[6]);
-            if (!(@abs(sine) < 1)) return null;
-            const cosine = @sqrt(1 - sine * sine);
-            return Mat4.mul(base, Mat4.fromBasis(.{
-                .origin = .{ 0, 0, m[7] + t * (end[7] - m[7]) },
-                .x = .{ 1, 0, 0 },
-                .y = .{ 0, cosine, -sine },
-                .z = .{ 0, sine, cosine },
-            }));
+            const changing = @abs(end[6] - m[6]) > 1e-12 or @abs(end[7] - m[7]) > 1e-12;
+            if (run > 0 and span > 0) {
+                const lift_tol = cantLiftTolerance(file, m, end, run);
+                const dir_tol = @min(1e-3, @max(5e-6, lift_tol / run));
+                const chord_len = std.math.hypot(run, end[7] - m[7]);
+                const span_tol = @max(endSlack(end[3]), lift_tol);
+                if (@abs(span - run) <= span_tol or @abs(span - chord_len) <= span_tol) {
+                    if (station > end[3] + endSlack(station)) return null;
+                    continuous_span_ok = true;
+                    if (changing) {
+                        inline for (.{ m, end }) |f| {
+                            if (f[11] != 0 or @abs(f[2]) > dir_tol or f[10] <= 0 or f[0] <= 0) return null;
+                        }
+                        const slope = (end[7] - m[7]) / run;
+                        if (!std.math.isFinite(slope) or @abs(m[4] - m[0] * slope * m[10] * m[10]) > dir_tol) return null;
+                        const t = std.math.clamp((station - m[3]) / run, 0, 1);
+                        const sine = m[6] + t * (end[6] - m[6]);
+                        if (!(@abs(sine) < 1)) return null;
+                        const cosine = @sqrt(1 - sine * sine);
+                        return Mat4.mul(base, Mat4.fromBasis(.{
+                            .origin = .{ 0, 0, m[7] + t * (end[7] - m[7]) },
+                            .x = .{ 1, 0, 0 },
+                            .y = .{ 0, cosine, -sine },
+                            .z = .{ 0, sine, cosine },
+                        }));
+                    }
+                } else if (changing) return null;
+            } else if (changing) return null;
         }
     }
-    if (station - m[3] > @abs(span) + endSlack(station)) return null;
+    if (!continuous_span_ok and station - m[3] > @abs(span) + endSlack(station)) return null;
     if (@abs(m[0] - 1) > 1e-6 or m[11] != 0) return null;
     var rotation = part.frame;
     rotation.m[3] = 0;

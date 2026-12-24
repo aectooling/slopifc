@@ -1196,6 +1196,31 @@ test "map-coordinate alignment bend, 6-decimal cant lift, IfcLine cant interpola
     try std.testing.expectApproxEqAbs(@as(f64, 0.03), mid115.m[11], 1e-12);
     try std.testing.expectApproxEqAbs(@as(f64, 0.06), mid115.m[6], 1e-12);
 
+    // Constant-cant continuous IfcLine join with 1e-6 station tolerance covers interior join interval.
+    const cant_const_text = fixture.document("IFC4X3_ADD2", &.{
+        "#1=IFCCARTESIANPOINT((0.,0.));",
+        "#2=IFCAXIS2PLACEMENT2D(#1,$);",
+        "#3=IFCDIRECTION((1.,0.));",
+        "#4=IFCVECTOR(#3,1.);",
+        "#5=IFCLINE(#1,#4);",
+        "#6=IFCCURVESEGMENT(.CONTINUOUS.,#2,IFCLENGTHMEASURE(0.),IFCLENGTHMEASURE(20.),#5);",
+        "#7=IFCCOMPOSITECURVE((#6),.F.);",
+        "#8=IFCGRADIENTCURVE((#6),.F.,#7,$);",
+        "#10=IFCCARTESIANPOINT((0.,0.,0.));",
+        "#11=IFCDIRECTION((1.,0.,0.));",
+        "#12=IFCDIRECTION((0.,0.,1.));",
+        "#13=IFCAXIS2PLACEMENT3D(#10,#12,#11);",
+        "#14=IFCCURVESEGMENT(.CONTINUOUS.,#13,IFCLENGTHMEASURE(0.),IFCLENGTHMEASURE(10.),#5);",
+        "#15=IFCCARTESIANPOINT((10.000001,0.,0.));",
+        "#18=IFCAXIS2PLACEMENT3D(#15,#12,#11);",
+        "#19=IFCCURVESEGMENT(.DISCONTINUOUS.,#18,IFCLENGTHMEASURE(0.),IFCLENGTHMEASURE(10.),#5);",
+        "#20=IFCSEGMENTEDREFERENCECURVE((#14,#19),.F.,#8,$);",
+    });
+    var file_const = try parser.parseBytes(std.testing.allocator, cant_const_text, "cant-const.ifc");
+    defer file_const.deinit();
+    const join_const = axis.curveFrame(&file_const, file_const.byId(20).?, 10.0000005).?;
+    try std.testing.expectApproxEqAbs(@as(f64, 0), join_const.m[6], 1e-12);
+
     // #153: IfcPolynomialCurve with non-zero constant term y[0] = 10.0 produces identical crest.
     const poly153_text = fixture.document("IFC4X3_ADD2", &.{
         "#1=IFCCARTESIANPOINT((0.,0.));",

@@ -295,6 +295,59 @@ test "open surface flush on bent block has no hard clash, while piercing sheet d
             try std.testing.expectApproxEqAbs(@as(f64, 1), hi[axis], 1e-6);
         }
     }
+
+    // Exterior open triangle sharing ONE vertex (0,0,0) with closed unit cube must not destroy cube closure.
+    {
+        const pinch_v = vertices ++ [_]f32{ -1, 0, 0, 0, -1, 0 };
+        const pinch_i = indices ++ [_]u32{ 0, 8, 9 };
+        const pinch_m = t.Mesh{ .vertices = &pinch_v, .indices = &pinch_i, .stride = 3, .bounds = .{ .lo = .{ -1, -1, 0 }, .hi = .{ 1, 1, 1 } } };
+        var inner_p2 = product(2, 0);
+        inner_p2.geometry = 1;
+        inner_p2.matrix.cols = .{ .{ 0.02, 0, 0 }, .{ 0, 0.02, 0 }, .{ 0, 0, 0.02 } };
+        inner_p2.matrix.offset = .{ 0.49, 0.49, 0.49 };
+        var c_pinch = t.Control{ .req = .{ .hard_tolerance_m = 0.001 } };
+        const pinch_res = try engine.run(a, std.testing.allocator, .{ .products = &.{ product(1, 0), inner_p2 }, .meshes = &.{ pinch_m, mesh }, .excluded = .{} }, &c_pinch);
+        try std.testing.expectEqual(@as(usize, 1), pinch_res.rows.len);
+        try std.testing.expect(pinch_res.rows[0].containment);
+        try std.testing.expectApproxEqAbs(@as(f64, 0.02), pinch_res.rows[0].penetration_depth_m, 1e-6);
+    }
+
+    // Identical disconnected exterior open triangles on both solids must not inflate 0.02 m containment or ignore checkContainment=false.
+    {
+        const a_ext_v = vertices ++ [_]f32{ 5, 5, 0, 6, 5, 0, 5.5, 6, 0 };
+        const a_ext_i = indices ++ [_]u32{ 8, 9, 10 };
+        const a_ext_m = t.Mesh{ .vertices = &a_ext_v, .indices = &a_ext_i, .stride = 3, .bounds = .{ .lo = .{ 0, 0, 0 }, .hi = .{ 6, 6, 1 } } };
+        const b_ext_v = [_]f32{
+            0.49, 0.49, 0.49, 0.51, 0.49, 0.49, 0.51, 0.51, 0.49, 0.49, 0.51, 0.49,
+            0.49, 0.49, 0.51, 0.51, 0.49, 0.51, 0.51, 0.51, 0.51, 0.49, 0.51, 0.51,
+            5,    5,    0,    6,    5,    0,    5.5,  6,    0,
+        };
+        const b_ext_m = t.Mesh{ .vertices = &b_ext_v, .indices = &a_ext_i, .stride = 3, .bounds = .{ .lo = .{ 0.49, 0.49, 0 }, .hi = .{ 6, 6, 0.51 } } };
+        var p_b = product(2, 0);
+        p_b.geometry = 1;
+        var c_on = t.Control{ .req = .{ .flags = 33, .hard_tolerance_m = 0.001 } };
+        const res_on = try engine.run(a, std.testing.allocator, .{ .products = &.{ product(1, 0), p_b }, .meshes = &.{ a_ext_m, b_ext_m }, .excluded = .{} }, &c_on);
+        try std.testing.expectEqual(@as(usize, 1), res_on.rows.len);
+        try std.testing.expectApproxEqAbs(@as(f64, 0.02), res_on.rows[0].penetration_depth_m, 1e-6);
+        var c_off = t.Control{ .req = .{ .flags = 1, .hard_tolerance_m = 0.001 } };
+        try std.testing.expectEqual(@as(usize, 0), (try engine.run(a, std.testing.allocator, .{ .products = &.{ product(1, 0), p_b }, .meshes = &.{ a_ext_m, b_ext_m }, .excluded = .{} }, &c_off)).rows.len);
+    }
+
+    // Contained open triangle spanning unit cube interior at z=0.5 measures ~0.5 m regardless of corner proximity to walls.
+    {
+        const span_v = [_]f32{ 0.0001, 0.0001, 0.5, 0.9999, 0.0001, 0.5, 0.5, 0.9999, 0.5 };
+        const span_i = [_]u32{ 0, 1, 2 };
+        const span_m = t.Mesh{ .vertices = &span_v, .indices = &span_i, .stride = 3, .bounds = .{ .lo = .{ 0.0001, 0.0001, 0.5 }, .hi = .{ 0.9999, 0.9999, 0.5 } } };
+        const span_res = try engine.run(a, std.testing.allocator, .{ .products = &.{ product(1, 0), p_cut }, .meshes = &.{ mesh, span_m }, .excluded = .{} }, &c_tol);
+        try std.testing.expectEqual(@as(usize, 1), span_res.rows.len);
+        try std.testing.expectApproxEqAbs(@as(f64, 0.5), span_res.rows[0].penetration_depth_m, 1e-4);
+    }
+
+    // Clearance-only mode (flags=34) suppresses piercing sheet consistently regardless of local orientation.
+    {
+        var c_clr = t.Control{ .req = .{ .flags = 34, .clearance_m = 0.1 } };
+        try std.testing.expectEqual(@as(usize, 0), (try engine.run(a, std.testing.allocator, .{ .products = &.{ product(1, 0), p_cut }, .meshes = &.{ mesh, cut_m }, .excluded = .{} }, &c_clr)).rows.len);
+    }
 }
 
 test "touching sloped boxes and bend-edge contact reject grazing spikes (#251, #259)" {

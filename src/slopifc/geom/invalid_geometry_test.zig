@@ -1048,4 +1048,48 @@ test "slanted near-collinear corner, >256-point wavy profile, and off-origin map
             try std.testing.expectEqual(@as(usize, 1), res.render.instance_count);
         }
     }
+
+    // Disabling opening subtraction must leave projected-feature and local-sweep hosts uncut.
+    {
+        const prepared = @import("prepared_geometry.zig");
+        const src = step.document("IFC4", &.{
+            "#1=IFCCARTESIANPOINT((0.,0.,0.));",
+            "#2=IFCAXIS2PLACEMENT3D(#1,$,$);",
+            "#3=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#2,$);",
+            "#4=IFCDIRECTION((0.,0.,1.));",
+            "#5=IFCLOCALPLACEMENT($,#2);",
+            "#6=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,2.,2.);",
+            "#7=IFCEXTRUDEDAREASOLID(#6,#2,#4,2.);",
+            "#8=IFCSHAPEREPRESENTATION(#3,'Body','SweptSolid',(#7));",
+            "#9=IFCPRODUCTDEFINITIONSHAPE($,$,(#8));",
+            "#10=IFCWALL('W',$,$,$,$,#5,#9,$,$);",
+            "#11=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.5,0.5);",
+            "#12=IFCEXTRUDEDAREASOLID(#11,#2,#4,2.);",
+            "#13=IFCSHAPEREPRESENTATION(#3,'Body','SweptSolid',(#12));",
+            "#14=IFCPRODUCTDEFINITIONSHAPE($,$,(#13));",
+            "#15=IFCPROJECTIONELEMENT('P',$,$,$,$,#5,#14,$,$);",
+            "#16=IFCRELPROJECTSELEMENT('RP',$,$,$,#10,#15);",
+            "#17=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,1.,1.);",
+            "#18=IFCEXTRUDEDAREASOLID(#17,#2,#4,2.);",
+            "#19=IFCSHAPEREPRESENTATION(#3,'Body','SweptSolid',(#18));",
+            "#20=IFCPRODUCTDEFINITIONSHAPE($,$,(#19));",
+            "#21=IFCOPENINGELEMENT('O',$,$,$,$,#5,#20,$,$);",
+            "#22=IFCRELVOIDSELEMENT('RV',$,$,$,#10,#21);",
+            "#23=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);",
+            "#24=IFCUNITASSIGNMENT((#23));",
+            "#25=IFCPROJECT('PRJ',$,$,$,$,$,$,(#3),#24);",
+        });
+        var file = try parser.parseBytes(a, src, "no-cut.ifc");
+        defer file.deinit();
+        var uncut_report: diag.Report = .{ .mode = .strict };
+        var uncut = try native.buildSelectedReportedQuality(a, &file, flags, null, null, &uncut_report, null);
+        defer uncut.render_storage.deinit(a);
+        var cut_report: diag.Report = .{ .mode = .strict };
+        var cut = try native.buildSelectedReportedQuality(a, &file, flags | prepared.prepare_flag_subtract_openings, null, null, &cut_report, null);
+        defer cut.render_storage.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), uncut.render.instance_count);
+        try std.testing.expectEqual(@as(usize, 1), cut.render.instance_count);
+        // Uncut wall with projected feature has 12 triangles (box); opening cut adds hole faces.
+        try std.testing.expect(cut.render_storage.geometry_index_counts[0] > uncut.render_storage.geometry_index_counts[0]);
+    }
 }
