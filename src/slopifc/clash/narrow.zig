@@ -195,6 +195,11 @@ pub const Components = struct {
     open_tris: []const u32 = &.{},
     /// Per-triangle component index (only populated when `items.len > 1`).
     tri_comp: []const u32 = &.{},
+    /// AABB-overlap parity groups across closed components (populated only when >1 closed shell).
+    /// Closed shells whose AABBs overlap share a group so odd-even parity is always exact.
+    parity_group_of: []const u32 = &.{},
+    parity_group_offsets: []const u32 = &.{},
+    parity_group_members: []const u32 = &.{},
     all_closed: bool,
     any_closed: bool,
     closed_local_bounds: Box = .{},
@@ -335,7 +340,9 @@ pub noinline fn buildComponents(cache_alloc: std.mem.Allocator, scratch: std.mem
     }
 
     const items = try cache_alloc.alloc(Component, comp_count);
+    errdefer cache_alloc.free(items);
     const unique_verts = try cache_alloc.alloc(V, total_cv);
+    errdefer cache_alloc.free(unique_verts);
     const cursors = try scratch.alloc(u32, comp_count);
     defer scratch.free(cursors);
     var offset: u32 = 0;
@@ -408,6 +415,7 @@ pub noinline fn buildComponents(cache_alloc: std.mem.Allocator, scratch: std.mem
 
     var all_closed = comp_count > 0;
     var any_closed = false;
+    var closed_count: u32 = 0;
     var open_tri_total: u32 = 0;
     var closed_local_bounds = Box{};
     for (items, 0..) |*item, cid| {
@@ -418,6 +426,7 @@ pub noinline fn buildComponents(cache_alloc: std.mem.Allocator, scratch: std.mem
         item.closed = closed;
         if (closed) {
             any_closed = true;
+            closed_count += 1;
             closed_local_bounds = closed_local_bounds.join(item.bounds);
         } else {
             all_closed = false;
@@ -425,7 +434,90 @@ pub noinline fn buildComponents(cache_alloc: std.mem.Allocator, scratch: std.mem
             open_tri_total += tri_counts[cid];
         }
     }
+    // Group closed shells whose AABBs overlap via a 3D SAH BVH over closed
+    // component bounds (O(M log M) in any 1D, 2D, or 3D layout) so nested
+    // cavities and overlapping sibling shells share odd-even parity.
+    var parity_group_of: []u32 = &.{};
+    errdefer if (parity_group_of.len != 0) cache_alloc.free(parity_group_of);
+    var parity_group_offsets: []u32 = &.{};
+    errdefer if (parity_group_offsets.len != 0) cache_alloc.free(parity_group_offsets);
+    var parity_group_members: []u32 = &.{};
+    errdefer if (parity_group_members.len != 0) cache_alloc.free(parity_group_members);
+    if (closed_count > 1) {
+        const closed_ids = try scratch.alloc(u32, closed_count);
+        defer scratch.free(closed_ids);
+        const closed_boxes = try scratch.alloc(Box, closed_count);
+        defer scratch.free(closed_boxes);
+        var ci: usize = 0;
+        for (items, 0..) |item, cid| {
+            if (item.closed) {
+                closed_ids[ci] = @intCast(cid);
+                closed_boxes[ci] = item.bounds;
+                ci += 1;
+            }
+        }
+        var pg_arena = std.heap.ArenaAllocator.init(scratch);
+        defer pg_arena.deinit();
+        const pg_tree = try Tree.build(pg_arena.allocator(), closed_boxes, c);
+        const pg_parent = try scratch.alloc(u32, comp_count);
+        defer scratch.free(pg_parent);
+        for (0..comp_count) |k| pg_parent[k] = @intCast(k);
+        var qstack: [65]u32 = undefined;
+        for (closed_ids, 0..) |cid_a, idx_a| {
+            const ba = closed_boxes[idx_a];
+            qstack[0] = 0;
+            var sp: usize = 1;
+            while (sp > 0) {
+                sp -= 1;
+                const node = pg_tree.nodes[qstack[sp]];
+                try c.tick();
+                if (node.box().distance(ba) > 0) continue;
+                if (node.count == 0) {
+                    qstack[sp] = node.first;
+                    qstack[sp + 1] = node.first + 1;
+                    sp += 2;
+                    continue;
+                }
+                for (pg_tree.ids[node.first..][0..node.count]) |idx_b| {
+                    if (idx_b <= idx_a) continue;
+                    try c.tick();
+                    if (ba.distance(closed_boxes[idx_b]) == 0) {
+                        const ra = findRoot(pg_parent, cid_a);
+                        const rb = findRoot(pg_parent, closed_ids[idx_b]);
+                        if (ra != rb) pg_parent[rb] = ra;
+                    }
+                }
+            }
+        }
+        parity_group_of = try cache_alloc.alloc(u32, comp_count);
+        @memset(parity_group_of, std.math.maxInt(u32));
+        const root_to_pg = try scratch.alloc(u32, comp_count);
+        defer scratch.free(root_to_pg);
+        @memset(root_to_pg, std.math.maxInt(u32));
+        var pg_count: u32 = 0;
+        for (closed_ids) |cid| {
+            const r = findRoot(pg_parent, cid);
+            if (root_to_pg[r] == std.math.maxInt(u32)) {
+                root_to_pg[r] = pg_count;
+                pg_count += 1;
+            }
+            parity_group_of[cid] = root_to_pg[r];
+        }
+        parity_group_offsets = try cache_alloc.alloc(u32, pg_count + 1);
+        @memset(parity_group_offsets, 0);
+        for (closed_ids) |cid| parity_group_offsets[parity_group_of[cid] + 1] += 1;
+        for (0..pg_count) |g| parity_group_offsets[g + 1] += parity_group_offsets[g];
+        parity_group_members = try cache_alloc.alloc(u32, closed_count);
+        const pg_cur = try scratch.dupe(u32, parity_group_offsets[0..pg_count]);
+        defer scratch.free(pg_cur);
+        for (closed_ids) |cid| {
+            const g = parity_group_of[cid];
+            parity_group_members[pg_cur[g]] = cid;
+            pg_cur[g] += 1;
+        }
+    }
     var open_tris: []u32 = &.{};
+    errdefer if (open_tris.len != 0) cache_alloc.free(open_tris);
     if (open_tri_total > 0) {
         open_tris = try cache_alloc.alloc(u32, open_tri_total);
         for (items, 0..) |item, cid| cursors[cid] = item.first_tri;
@@ -439,11 +531,13 @@ pub noinline fn buildComponents(cache_alloc: std.mem.Allocator, scratch: std.mem
         }
     }
     var tri_comp_out: []u32 = &.{};
+    errdefer if (tri_comp_out.len != 0) cache_alloc.free(tri_comp_out);
     if (comp_count > 1) {
         tri_comp_out = try cache_alloc.alloc(u32, tri_count);
         for (tri_comp_scratch, tri_comp_out) |src, *dst| dst.* = if (src == std.math.maxInt(u32)) 0 else src;
     }
     var tri_closed_bits: []u8 = &.{};
+    errdefer if (tri_closed_bits.len != 0) cache_alloc.free(tri_closed_bits);
     if (any_closed and !all_closed) {
         tri_closed_bits = try cache_alloc.alloc(u8, (tri_count + 7) / 8);
         @memset(tri_closed_bits, 0);
@@ -459,6 +553,9 @@ pub noinline fn buildComponents(cache_alloc: std.mem.Allocator, scratch: std.mem
         .unique_verts = unique_verts,
         .open_tris = open_tris,
         .tri_comp = tri_comp_out,
+        .parity_group_of = parity_group_of,
+        .parity_group_offsets = parity_group_offsets,
+        .parity_group_members = parity_group_members,
         .all_closed = all_closed,
         .any_closed = any_closed,
         .closed_local_bounds = closed_local_bounds,
@@ -473,9 +570,10 @@ pub const Shape = struct {
     comps_slot: ?*?Components = null,
     cache_alloc: ?std.mem.Allocator = null,
     comps: ?Components = null,
-    /// Optional per-component filter; when non-null, only closed components
-    /// whose bit is true participate in ray/surfaceDistance queries.
-    active_comps: ?[]const bool = null,
+    /// Optional per-component stamp filter; when non-null, only closed
+    /// components whose stamp equals `active_stamp` participate in queries.
+    active_stamps: ?[]const u32 = null,
+    active_stamp: u32 = 0,
     pub noinline fn tri(s: Shape, i: u32) Tri {
         var a = s.mesh.triangle(i);
         for (&a) |*p| p.* = s.m.apply(p.*);
@@ -485,7 +583,7 @@ pub const Shape = struct {
     inline fn triClosed(s: Shape, ti: u32) bool {
         const cp = s.comps orelse return true;
         if (!cp.triClosed(ti)) return false;
-        if (s.active_comps) |mask| return mask[cp.componentOf(ti)];
+        if (s.active_stamps) |stamps| return stamps[cp.componentOf(ti)] == s.active_stamp;
         return true;
     }
     fn resolveComponents(s: Shape, fallback_alloc: std.mem.Allocator, scratch: std.mem.Allocator, c: *t.Control) !Components {
@@ -970,13 +1068,15 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
     }
     if (hard) {
         const check_containment = c.req.flags & 32 != 0;
-        var mask_stack: [64]bool = undefined;
+        var stamp_stack: [64]u32 = @splat(0);
         const max_other_comps = @max(a_comps.items.len, b_comps.items.len);
-        const mask_heap: ?[]bool = if (!check_containment and max_other_comps > mask_stack.len)
-            try alloc.alloc(bool, max_other_comps)
-        else
-            null;
-        defer if (mask_heap) |buf| alloc.free(buf);
+        const stamp_heap: ?[]u32 = if (!check_containment and max_other_comps > stamp_stack.len) blk: {
+            const buf = try alloc.alloc(u32, max_other_comps);
+            @memset(buf, 0);
+            break :blk buf;
+        } else null;
+        defer if (stamp_heap) |buf| alloc.free(buf);
+        var current_stamp: u32 = 0;
 
         // Build O(E) per-component adjacency CSR from `cross_pairs` when containment
         // is disabled so multi-component meshes never scan `cross_pairs` quadratically.
@@ -1045,46 +1145,47 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
                 try c.tick();
                 var other = other_base;
                 var ob = ob_all;
+                var other_local = other_local_closed;
                 var other_min_dim = other_min_dim_all;
-                // When containment is disabled, restrict interior queries of a
-                // crossed component to ONLY closed shells of `other` that crossed
-                // `comp` PLUS any enclosing closed shells that contain them (so
-                // nested cavity shells keep exact inside/outside parity!).
+                // When containment is disabled, activate ONLY closed shells of
+                // `other` that crossed `comp` plus their precomputed AABB-overlap
+                // parity group (O(1) stamp advance, no per-component memset or scan).
                 if (!check_containment) {
                     if (s_adj.offsets.len == 0) continue;
                     const start = s_adj.offsets[cid];
                     const end = s_adj.offsets[cid + 1];
-                    const active = (mask_heap orelse mask_stack[0..other_comps.items.len])[0..other_comps.items.len];
-                    @memset(active, false);
+                    const stamps = (stamp_heap orelse stamp_stack[0..other_comps.items.len])[0..other_comps.items.len];
+                    current_stamp +%= 1;
+                    if (current_stamp == 0) {
+                        @memset(stamps, 0);
+                        current_stamp = 1;
+                    }
                     var any_active = false;
                     var active_local_bounds = Box{};
                     for (s_adj.neighbors[start..end]) |o_id| {
                         try c.tick();
-                        if (other_comps.items[o_id].closed and !active[o_id]) {
-                            active[o_id] = true;
-                            any_active = true;
+                        if (!other_comps.items[o_id].closed or stamps[o_id] == current_stamp) continue;
+                        any_active = true;
+                        if (other_comps.parity_group_of.len != 0) {
+                            const g = other_comps.parity_group_of[o_id];
+                            const gs = other_comps.parity_group_offsets[g];
+                            const ge = other_comps.parity_group_offsets[g + 1];
+                            for (other_comps.parity_group_members[gs..ge]) |member| {
+                                try c.tick();
+                                if (stamps[member] != current_stamp) {
+                                    stamps[member] = current_stamp;
+                                    active_local_bounds = active_local_bounds.join(other_comps.items[member].bounds);
+                                }
+                            }
+                        } else {
+                            stamps[o_id] = current_stamp;
                             active_local_bounds = active_local_bounds.join(other_comps.items[o_id].bounds);
                         }
                     }
                     if (!any_active) continue;
-                    // Include enclosing/overlapping sibling closed shells (e.g. an outer
-                    // shell enclosing a crossed cavity shell) to preserve exact parity.
-                    if (other_comps.items.len > 1) {
-                        var grew = true;
-                        while (grew) {
-                            grew = false;
-                            for (other_comps.items, 0..) |oc, oid| {
-                                try c.tick();
-                                if (!oc.closed or active[oid]) continue;
-                                if (oc.bounds.contains(active_local_bounds) or active_local_bounds.contains(oc.bounds)) {
-                                    active[oid] = true;
-                                    active_local_bounds = active_local_bounds.join(oc.bounds);
-                                    grew = true;
-                                }
-                            }
-                        }
-                    }
-                    other.active_comps = active;
+                    other.active_stamps = stamps;
+                    other.active_stamp = current_stamp;
+                    other_local = active_local_bounds;
                     ob = other.m.bounds(active_local_bounds);
                     other_min_dim = @reduce(.Min, ob.hi - ob.lo);
                 }
@@ -1109,8 +1210,8 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
                     const comp_overlap = Box{ .lo = @max(cb.lo, ob.lo), .hi = @min(cb.hi, ob.hi) };
                     const cap_depth = @min(
                         @reduce(.Min, comp_overlap.hi - comp_overlap.lo),
-                        boxOverlapDepth(comp.bounds, s.m, other_local_closed, s_from_other),
-                        boxOverlapDepth(other_local_closed, other.m, comp.bounds, other_from_s),
+                        boxOverlapDepth(comp.bounds, s.m, other_local, s_from_other),
+                        boxOverlapDepth(other_local, other.m, comp.bounds, other_from_s),
                         other_min_dim,
                     );
                     for (s_comps.unique_verts[comp.first_vert..][0..comp.vert_count]) |lv| {
@@ -1209,10 +1310,225 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
     return hit;
 }
 
-/// True when every vertex of `tr` lies on a single closed boundary face of `s`
-/// (e.g. a flush open surface sharing faces with a closed block), proving zero
-/// interior penetration without subdividing `tr`.
-noinline fn isFlushOnBoundaryFace(s: Shape, tr: Tri, c: *t.Control) !bool {
+const Poly2 = struct {
+    pts: [16][2]f64 = undefined,
+    len: u8 = 0,
+
+    fn area2(self: Poly2) f64 {
+        if (self.len < 3) return 0;
+        var sum: f64 = 0;
+        const p0 = self.pts[0];
+        var i: usize = 1;
+        while (i + 1 < self.len) : (i += 1) {
+            const a = self.pts[i];
+            const b = self.pts[i + 1];
+            sum += (a[0] - p0[0]) * (b[1] - p0[1]) - (a[1] - p0[1]) * (b[0] - p0[0]);
+        }
+        return 0.5 * sum;
+    }
+
+    fn clipHalfPlane(self: Poly2, origin: [2]f64, normal2: [2]f64, offset: f64, keep_ge: bool) ?Poly2 {
+        var out: Poly2 = .{};
+        if (self.len < 3) return out;
+        var prev = self.pts[self.len - 1];
+        var dp = (prev[0] - origin[0]) * normal2[0] + (prev[1] - origin[1]) * normal2[1] - offset;
+        var prev_in = if (keep_ge) dp >= 0 else dp <= 0;
+        for (self.pts[0..self.len]) |cur| {
+            const dc = (cur[0] - origin[0]) * normal2[0] + (cur[1] - origin[1]) * normal2[1] - offset;
+            const cur_in = if (keep_ge) dc >= 0 else dc <= 0;
+            if (prev_in != cur_in) {
+                const denom = dp - dc;
+                const frac = if (denom != 0) clamp(dp / denom) else 0.5;
+                if (out.len >= out.pts.len) return null;
+                out.pts[out.len] = .{
+                    prev[0] + (cur[0] - prev[0]) * frac,
+                    prev[1] + (cur[1] - prev[1]) * frac,
+                };
+                out.len += 1;
+            }
+            if (cur_in) {
+                if (out.len >= out.pts.len) return null;
+                out.pts[out.len] = cur;
+                out.len += 1;
+            }
+            prev = cur;
+            dp = dc;
+            prev_in = cur_in;
+        }
+        return out;
+    }
+};
+
+/// Subtract all coplanar closed boundary faces of `s` from `tr` in 2D and
+/// append the triangulated uncovered remainder to `out`.
+/// - A flush triangle (even spanning a triangulation diagonal) yields 0 triangles.
+/// - A half-flush / half-outside triangle yields only the outside portion.
+/// - A triangle coplanar with a concave step face and extending into the solid
+///   interior preserves the exact interior portion with zero false pruning.
+noinline fn uncoveredByCoplanarBoundary(alloc: std.mem.Allocator, s: Shape, tr: Tri, out: *std.ArrayList(Tri), c: *t.Control) !void {
+    const n_tr = normal(tr);
+    if (dot(n_tr, n_tr) == 0) return;
+    const tb_box = Box.triangle(tr);
+    const pad = eps * 16;
+    const query = Box{ .lo = tb_box.lo - @as(V, @splat(pad)), .hi = tb_box.hi + @as(V, @splat(pad)) };
+    const orig = tr[0];
+    const u_axis = unit(tr[1] - orig);
+    const v_axis = cross(n_tr, u_axis);
+    var init_poly: Poly2 = .{ .len = 3 };
+    inline for (0..3) |k| {
+        const d = tr[k] - orig;
+        init_poly.pts[k] = .{ dot(d, u_axis), dot(d, v_axis) };
+    }
+    if (init_poly.area2() < 0) std.mem.swap([2]f64, &init_poly.pts[1], &init_poly.pts[2]);
+
+    var uncovered: std.ArrayList(Poly2) = .empty;
+    defer uncovered.deinit(alloc);
+    var next: std.ArrayList(Poly2) = .empty;
+    defer next.deinit(alloc);
+    try uncovered.append(alloc, init_poly);
+    var modified = false;
+
+    var stack: [65]u32 = undefined;
+    stack[0] = 0;
+    var sp: usize = 1;
+    while (sp > 0 and uncovered.items.len > 0) {
+        sp -= 1;
+        const i = stack[sp];
+        try c.tick();
+        if (s.bounds(i).distance(query) > 0) continue;
+        const n = s.count(i);
+        if (n == 0) {
+            const tree = s.tree orelse continue;
+            const first = tree.nodes[i].first;
+            stack[sp] = first;
+            stack[sp + 1] = first + 1;
+            sp += 2;
+            continue;
+        }
+        for (0..n) |k| {
+            try c.tick();
+            const ti = s.prim(i, k);
+            if (!s.triClosed(ti)) continue;
+            const face = s.tri(ti);
+            if (Box.triangle(face).distance(query) > 0) continue;
+            var face_coplanar = true;
+            inline for (0..3) |fv| {
+                if (@abs(dot(face[fv] - orig, n_tr)) > pad) {
+                    face_coplanar = false;
+                    break;
+                }
+            }
+            if (!face_coplanar) continue;
+            // O(1) fast path when a single boundary face covers the whole triangle.
+            if (!modified) {
+                var all_on = true;
+                inline for (0..3) |v_idx| {
+                    const df = closestPoint(tr[v_idx], face) - tr[v_idx];
+                    if (dot(df, df) > pad * pad) {
+                        all_on = false;
+                        break;
+                    }
+                }
+                if (all_on) return;
+            }
+            var f2: [3][2]f64 = undefined;
+            inline for (0..3) |fv| {
+                const df = face[fv] - orig;
+                f2[fv] = .{ dot(df, u_axis), dot(df, v_axis) };
+            }
+            const f_area2 = (f2[1][0] - f2[0][0]) * (f2[2][1] - f2[0][1]) - (f2[1][1] - f2[0][1]) * (f2[2][0] - f2[0][0]);
+            if (@abs(f_area2) <= pad * pad) continue;
+            if (f_area2 < 0) std.mem.swap([2]f64, &f2[1], &f2[2]);
+            const f_lo_x = @min(f2[0][0], @min(f2[1][0], f2[2][0])) - pad;
+            const f_hi_x = @max(f2[0][0], @max(f2[1][0], f2[2][0])) + pad;
+            const f_lo_y = @min(f2[0][1], @min(f2[1][1], f2[2][1])) - pad;
+            const f_hi_y = @max(f2[0][1], @max(f2[1][1], f2[2][1])) + pad;
+
+            next.clearRetainingCapacity();
+            var bailed = false;
+            for (uncovered.items) |poly| {
+                try c.tick();
+                var p_lo_x = poly.pts[0][0];
+                var p_hi_x = p_lo_x;
+                var p_lo_y = poly.pts[0][1];
+                var p_hi_y = p_lo_y;
+                for (poly.pts[1..poly.len]) |pt| {
+                    p_lo_x = @min(p_lo_x, pt[0]);
+                    p_hi_x = @max(p_hi_x, pt[0]);
+                    p_lo_y = @min(p_lo_y, pt[1]);
+                    p_hi_y = @max(p_hi_y, pt[1]);
+                }
+                if (p_hi_x < f_lo_x or p_lo_x > f_hi_x or p_hi_y < f_lo_y or p_lo_y > f_hi_y) {
+                    try next.append(alloc, poly);
+                    continue;
+                }
+                var rem = poly;
+                var clipped_any = false;
+                for (0..3) |ei| {
+                    const a2 = f2[ei];
+                    const b2 = f2[(ei + 1) % 3];
+                    const ex = b2[0] - a2[0];
+                    const ey = b2[1] - a2[1];
+                    const el = @sqrt(ex * ex + ey * ey);
+                    if (el == 0) continue;
+                    const in_n = [2]f64{ -ey / el, ex / el };
+                    const out_p = rem.clipHalfPlane(a2, in_n, -pad, false) orelse {
+                        bailed = true;
+                        break;
+                    };
+                    if (out_p.len >= 3 and out_p.area2() > pad * pad) {
+                        if (next.items.len >= 64) {
+                            bailed = true;
+                            break;
+                        }
+                        try next.append(alloc, out_p);
+                    }
+                    rem = rem.clipHalfPlane(a2, in_n, -pad, true) orelse {
+                        bailed = true;
+                        break;
+                    };
+                    if (rem.len < 3) break;
+                    clipped_any = true;
+                }
+                if (bailed) break;
+                if (clipped_any and rem.len >= 3 and rem.area2() > pad * pad) modified = true;
+            }
+            if (bailed) {
+                try out.append(alloc, tr);
+                return;
+            }
+            std.mem.swap(std.ArrayList(Poly2), &uncovered, &next);
+            if (uncovered.items.len == 0) return;
+        }
+    }
+
+    if (!modified) {
+        try out.append(alloc, tr);
+        return;
+    }
+    for (uncovered.items) |poly| {
+        if (poly.len < 3) continue;
+        const p0 = orig + scale(u_axis, poly.pts[0][0]) + scale(v_axis, poly.pts[0][1]);
+        var pi: usize = 1;
+        while (pi + 1 < poly.len) : (pi += 1) {
+            const p1 = orig + scale(u_axis, poly.pts[pi][0]) + scale(v_axis, poly.pts[pi][1]);
+            const p2 = orig + scale(u_axis, poly.pts[pi + 1][0]) + scale(v_axis, poly.pts[pi + 1][1]);
+            try out.append(alloc, .{ p0, p1, p2 });
+        }
+    }
+}
+
+/// Exact topological exterior-pruning predicate: returns true iff some closed
+/// boundary face of `s` intersects the open interior of `tr`. When `center(tr)`
+/// is strictly outside `s` and this returns false, convexity of `tr` guarantees
+/// `tr` contains zero strictly interior points of `s`.
+noinline fn hasInteriorBoundaryHit(s: Shape, tr: Tri, c: *t.Control) !bool {
+    const n_tr = normal(tr);
+    if (dot(n_tr, n_tr) == 0) return false;
+    var edge_in: [3]V = undefined;
+    inline for (0..3) |k| {
+        edge_in[k] = cross(n_tr, unit(tr[(k + 1) % 3] - tr[k]));
+    }
     const tb_box = Box.triangle(tr);
     const pad = eps * 16;
     const query = Box{ .lo = tb_box.lo - @as(V, @splat(pad)), .hi = tb_box.hi + @as(V, @splat(pad)) };
@@ -1239,15 +1555,28 @@ noinline fn isFlushOnBoundaryFace(s: Shape, tr: Tri, c: *t.Control) !bool {
             if (!s.triClosed(ti)) continue;
             const face = s.tri(ti);
             if (Box.triangle(face).distance(query) > 0) continue;
-            var all_on = true;
-            inline for (0..3) |v_idx| {
-                const d = closestPoint(tr[v_idx], face) - tr[v_idx];
-                if (dot(d, d) > pad * pad) {
-                    all_on = false;
+            const n_f = normal(face);
+            const axis = cross(n_tr, n_f);
+            if (dot(axis, axis) <= 1e-24) {
+                if (@abs(dot(face[0] - tr[0], n_tr)) <= pad) {
+                    if (coplanar(tr, face, n_tr) != null or coplanar(tr, .{ face[0], face[2], face[1] }, n_tr) != null) return true;
+                }
+                continue;
+            }
+            const d = unit(axis);
+            const ac = cut(tr, face[0], n_f, d, eps) orelse continue;
+            const bc = cut(face, tr[0], n_tr, d, eps) orelse continue;
+            const lo = if (dot(ac[0] - bc[0], d) > 0) ac[0] else bc[0];
+            const hi = if (dot(ac[1] - bc[1], d) < 0) ac[1] else bc[1];
+            if (dot(hi - lo, d) < -eps) continue;
+            var on_single_edge = false;
+            inline for (0..3) |ek| {
+                if (@abs(dot(lo - tr[ek], edge_in[ek])) <= eps and @abs(dot(hi - tr[ek], edge_in[ek])) <= eps) {
+                    on_single_edge = true;
                     break;
                 }
             }
-            if (all_on) return true;
+            if (!on_single_edge) return true;
         }
     }
     return false;
@@ -1285,8 +1614,8 @@ noinline fn maxOpenComponentDepth(
 
     const samplePoint = struct {
         fn run(w: V, oth: Shape, box_ob: Box, best_ptr: *f64, hbox: *Box, ctrl: *t.Control) !void {
-            if (!box_ob.contains(Box.point(w))) return;
             try ctrl.tick();
+            if (!box_ob.contains(Box.point(w))) return;
             const pr = try ray(oth, w, tilt, ctrl);
             if (!pr.inside or pr.grazed) return;
             const d = try surfaceDistance(oth, w, ctrl);
@@ -1303,11 +1632,16 @@ noinline fn maxOpenComponentDepth(
 
     var pq = std.PriorityQueue(SubTri, void, SubTri.order).initContext({});
     defer pq.deinit(alloc);
+    var seed_tris: std.ArrayList(Tri) = .empty;
+    defer seed_tris.deinit(alloc);
 
     const evalPush = struct {
         fn run(a: std.mem.Allocator, q: *std.PriorityQueue(SubTri, void, SubTri.order), tr: Tri, oth: Shape, box_ob: Box, cap_val: f64, h_tol: f64, best_ptr: *f64, hbox: *Box, ctrl: *t.Control) !void {
-            if (box_ob.distance(Box.triangle(tr)) > 0) return;
             try ctrl.tick();
+            const tb = Box.triangle(tr);
+            inline for (0..3) |ax| {
+                if (tb.hi[ax] <= box_ob.lo[ax] + eps or tb.lo[ax] >= box_ob.hi[ax] - eps) return;
+            }
             const center = scale(tr[0] + tr[1] + tr[2], 1.0 / 3.0);
             var radius_sq: f64 = 0;
             inline for (0..3) |k| {
@@ -1340,18 +1674,26 @@ noinline fn maxOpenComponentDepth(
                         upper = @min(upper, @sqrt(face_max_sq));
                     }
                 } else if (!pr.grazed) {
-                    const d_out = try surfaceDistance(oth, center, ctrl);
-                    upper = radius - d_out;
-                } else {
-                    if (try isFlushOnBoundaryFace(oth, tr, ctrl)) return;
+                    if (!(try hasInteriorBoundaryHit(oth, tr, ctrl))) return;
+                    const sd = try surfaceDistanceWithFace(oth, center, ctrl);
+                    upper = radius - sd.dist;
+                    if (sd.face) |face| {
+                        var face_max_sq: f64 = 0;
+                        inline for (0..3) |k| {
+                            const df = closestPoint(tr[k], face) - tr[k];
+                            face_max_sq = @max(face_max_sq, dot(df, df));
+                        }
+                        upper = @min(upper, @sqrt(face_max_sq));
+                    }
                 }
             } else {
                 const d_box = @sqrt(box_ob.distance(Box.point(center)));
                 upper = radius - d_box;
+                if (upper > best_ptr.* and !(try hasInteriorBoundaryHit(oth, tr, ctrl))) return;
             }
             upper = @min(upper, cap_val);
             const tol_unresolved = h_tol > 0 and best_ptr.* < h_tol and upper >= h_tol;
-            const min_gain = if (tol_unresolved) 1e-8 else @max(1e-6, best_ptr.* * 1e-5);
+            const min_gain = if (tol_unresolved) @max(1e-14, h_tol * 1e-12) else @max(1e-6, best_ptr.* * 1e-5);
             if (upper > best_ptr.* + min_gain) {
                 try q.push(a, .{ .tri = tr, .upper = upper, .radius = radius });
             }
@@ -1359,18 +1701,32 @@ noinline fn maxOpenComponentDepth(
     }.run;
 
     for (s_comps.open_tris[comp.first_tri..][0..comp.tri_count]) |ti| {
+        try c.tick();
         const tr = s.tri(ti);
-        if (ob.distance(Box.triangle(tr)) > 0) continue;
-        // Seed with closest point to enclosing solid center so stretched blocks
-        // (e.g. 100x1x1) hit the exact interior ridge at iteration zero.
-        try samplePoint(closestPoint(ob_center, tr), other, ob, &best, hit_box, c);
-        if (try isFlushOnBoundaryFace(other, tr, c)) continue;
-        try evalPush(alloc, &pq, tr, other, ob, cap, hard_tol, &best, hit_box, c);
+        const tb = Box.triangle(tr);
+        var strict_overlap = true;
+        inline for (0..3) |ax| {
+            if (tb.hi[ax] <= ob.lo[ax] + eps or tb.lo[ax] >= ob.hi[ax] - eps) {
+                strict_overlap = false;
+                break;
+            }
+        }
+        if (!strict_overlap) continue;
+        // Strip coplanar closed boundary faces first so flush sheets (even across
+        // triangulation diagonals) vanish at depth 0 while interior portions stay intact.
+        seed_tris.clearRetainingCapacity();
+        try uncoveredByCoplanarBoundary(alloc, other, tr, &seed_tris, c);
+        for (seed_tris.items) |sub| {
+            // Seed with closest point to enclosing solid center so stretched blocks
+            // (e.g. 100x1x1) hit the exact interior ridge at iteration zero.
+            try samplePoint(closestPoint(ob_center, sub), other, ob, &best, hit_box, c);
+            try evalPush(alloc, &pq, sub, other, ob, cap, hard_tol, &best, hit_box, c);
+        }
     }
 
     while (pq.pop()) |item| {
         const tol_unresolved = hard_tol > 0 and best < hard_tol and item.upper >= hard_tol;
-        const conv_tol = if (tol_unresolved) 1e-8 else @max(1e-6, best * 1e-5);
+        const conv_tol = if (tol_unresolved) @max(1e-14, hard_tol * 1e-12) else @max(1e-6, best * 1e-5);
         if (item.upper <= best + conv_tol or (!tol_unresolved and best >= cap - conv_tol)) break;
         // Longest-edge bisection halves the longest dimension every step,
         // eliminating extreme triangle aspect ratios in O(log(aspect)) pops.
@@ -1380,21 +1736,23 @@ noinline fn maxOpenComponentDepth(
         const e01 = dot(v1 - v0, v1 - v0);
         const e12 = dot(v2 - v1, v2 - v1);
         const e20 = dot(v0 - v2, v0 - v2);
+        var mid: V = undefined;
         var c0: Tri = undefined;
         var c1: Tri = undefined;
         if (e01 >= e12 and e01 >= e20) {
-            const mid = scale(v0 + v1, 0.5);
+            mid = scale(v0 + v1, 0.5);
             c0 = .{ v0, mid, v2 };
             c1 = .{ mid, v1, v2 };
         } else if (e12 >= e20) {
-            const mid = scale(v1 + v2, 0.5);
+            mid = scale(v1 + v2, 0.5);
             c0 = .{ v0, v1, mid };
             c1 = .{ v0, mid, v2 };
         } else {
-            const mid = scale(v2 + v0, 0.5);
+            mid = scale(v2 + v0, 0.5);
             c0 = .{ v0, v1, mid };
             c1 = .{ mid, v1, v2 };
         }
+        try samplePoint(mid, other, ob, &best, hit_box, c);
         try evalPush(alloc, &pq, c0, other, ob, cap, hard_tol, &best, hit_box, c);
         try evalPush(alloc, &pq, c1, other, ob, cap, hard_tol, &best, hit_box, c);
     }
