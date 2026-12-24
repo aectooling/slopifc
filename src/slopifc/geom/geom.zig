@@ -3578,10 +3578,11 @@ fn mapBodyItemMeshWithBooleans(
         var open = false;
         var reduced_surface: ?u64 = null;
         const faces = brep.collectForDisplay(file, alloc, item, accum, local_quality, &work, &reduced_surface) catch |err| recover: {
+            const culprit = reduced_surface orelse item.id;
             reduced_surface = null;
             try errors.propagateResource(err);
             const unsupported = err == error.UnsupportedEntity;
-            diagnostics.noteDetail(issues, if (unsupported) .unsupported_item else .invalid_geometry, if (unsupported) .unsupported_type else .invalid_attribute, item.id);
+            diagnostics.noteDetail(issues, if (unsupported) .unsupported_item else .invalid_geometry, if (unsupported) .unsupported_type else .invalid_attribute, if (unsupported) culprit else item.id);
             // Whatever a repair draws, the source stays defective: keep the
             // diagnostic, and never use such geometry as a Boolean operand or
             // opening. From the least change to the source to the greatest.

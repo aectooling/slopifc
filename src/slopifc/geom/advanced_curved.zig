@@ -191,6 +191,7 @@ pub fn append(ctx: *Context, surface: Entity, same_sense: bool, loops: []const [
     }
     if (offset != ring.len) return invalid;
     if (surface.isType("IFCSURFACEOFREVOLUTION")) return revolve(ctx, surface, edges[0..edge_sizes.len]);
+    if (surface.isType("IFCSPHERICALSURFACE") or surface.isType("IFCTOROIDALSURFACE")) return round(ctx, surface, edges[0..edge_sizes.len]);
     if (surface.isType("IFCRATIONALBSPLINESURFACEWITHKNOTS") and edge_sizes.len == 4) return ruled(ctx, surface, edges);
     return unsupported;
 }
@@ -270,6 +271,46 @@ fn generatorLine(ctx: *Context, curve: Entity) Error!GeneratorLine {
     return .{ .origin = coords.c, .direction = dir };
 }
 
+const Sides = struct { []u32, []u32, []u32, []u32, f64, f64 };
+
+/// Two edges around the axis, or one and a pole, with the edges between them
+/// and the angles that both cover.
+fn sides(ctx: *Context, axis: Axis, edges: []const []u32) Error!Sides {
+    // The other two edges follow the generator, possibly at a varying
+    // longitude where a pipe elbow meets another cylindrical surface.
+    const first = for (edges, 0..) |edge, i| {
+        if (axis.rim(ctx, edge) != null) break i;
+    } else return unsupported;
+    const top = edges[first];
+    const right = edges[(first + 1) % edges.len];
+    const left = edges[(first + edges.len - 1) % edges.len];
+    const bottom = if (edges.len == 4) edges[(first + 2) % 4] else right[right.len - 1 ..];
+    std.mem.reverse(u32, left);
+    std.mem.reverse(u32, bottom);
+    const sweep = axis.rim(ctx, top).?;
+    const end_sweep = if (bottom.len == 1) sweep else axis.rim(ctx, bottom) orelse return unsupported;
+    if (!(end_sweep * sweep > 0)) return invalid;
+    return .{ top, right, bottom, left, sweep, end_sweep };
+}
+
+/// A patch of a sphere or a torus between two of its own parallels needs far
+/// fewer triangles as a grid. Any other face is triangulated as trimmed.
+fn round(ctx: *Context, surface: Entity, edges: []const []u32) Error!void {
+    const frame = ctx.file.refAt(surface, 0) orelse return invalid;
+    if (!frame.isType("IFCAXIS2PLACEMENT3D")) return invalid;
+    const position = mapping.strictAxisPlacementTransform(ctx.file, frame.id) orelse return invalid;
+    const torus = surface.isType("IFCTOROIDALSURFACE");
+    const tube = Tube{
+        .axis = .{ .origin = position.transformPoint(@splat(0)), .normal = position.transformVec(.{ 0, 0, 1 }) },
+        .major = if (torus) try number(surface, 1) else 0,
+        .height = 0,
+        .minor = try number(surface, if (torus) 2 else 1),
+    };
+    if (!(tube.minor > 0 and (!torus or tube.minor < tube.major))) return invalid;
+    const top, const right, const bottom, const left, const sweep, const end_sweep = try sides(ctx, tube.axis, edges);
+    try tube.fill(ctx, .{ top, right, bottom, left }, sweep, end_sweep);
+}
+
 fn revolve(ctx: *Context, surface: Entity, edges: []const []u32) Error!void {
     // Position carries both the generator and its axis into the shell.
     // Compare heights and radii in their respective frames.
@@ -289,20 +330,7 @@ fn revolve(ctx: *Context, surface: Entity, edges: []const []u32) Error!void {
         ctx.file.refAt(curve, 0) orelse return invalid
     else if (curve.isType("IFCPOLYLINE")) curve else return unsupported;
 
-    // The other two edges follow the generator, possibly at a varying
-    // longitude where a pipe elbow meets another cylindrical surface.
-    const first = for (edges, 0..) |edge, i| {
-        if (axis.rim(ctx, edge) != null) break i;
-    } else return unsupported;
-    const top = edges[first];
-    const right = edges[(first + 1) % edges.len];
-    const left = edges[(first + edges.len - 1) % edges.len];
-    const bottom = if (edges.len == 4) edges[(first + 2) % 4] else right[right.len - 1 ..];
-    std.mem.reverse(u32, left);
-    std.mem.reverse(u32, bottom);
-    const sweep = axis.rim(ctx, top).?;
-    const end_sweep = if (bottom.len == 1) sweep else axis.rim(ctx, bottom) orelse return unsupported;
-    if (!(end_sweep * sweep > 0)) return invalid;
+    const top, const right, const bottom, const left, const sweep, const end_sweep = try sides(ctx, axis, edges);
     const a = axis.split(ctx.verts.items[top[0]]);
     const b = axis.split(ctx.verts.items[bottom[0]]);
     const tol = 1e-7 * @max(1, a.radius, b.radius);
@@ -411,7 +439,7 @@ const Tube = struct {
             const centre = vec.add(self.axis.origin, vec.scale(self.axis.normal, h));
             const from = longitude(l, t, &lc);
             const span = sweep + longitude(r, t, &rc) - from;
-            if (!(span * sweep > 0 and @abs(span) <= std.math.tau)) return unsupported;
+            if (!(span * sweep > 0 and @abs(span) <= std.math.tau + 1e-7)) return unsupported;
             // A sphere's equator or a torus's outer arc can be much
             // wider than either rim. Size each parallel independently
             // without changing any vertices shared with adjacent faces.

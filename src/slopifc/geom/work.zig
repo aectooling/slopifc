@@ -22,7 +22,11 @@ pub const Work = struct {
         self.unpolled += units;
         if (self.unpolled < interval) return;
         self.unpolled = 0;
-        if (self.cancellation) |token| if (token.load(.acquire) != 0) return error.GeometryTooLarge;
+        if (self.cancelled()) return error.GeometryTooLarge;
+    }
+
+    pub fn cancelled(self: Work) bool {
+        return if (self.cancellation) |token| token.load(.acquire) != 0 else false;
     }
 };
 

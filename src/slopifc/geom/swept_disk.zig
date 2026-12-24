@@ -391,15 +391,16 @@ const Station = struct { point: V, incoming: V, outgoing: V };
 fn buildImpl(r: *Reader, alloc: std.mem.Allocator, solid: Entity, transform: mapping.Mat4, quality: ?quality_mod.Resolved, localize: bool) Error!Result {
     const polygonal = solid.isType("IFCSWEPTDISKSOLIDPOLYGONAL");
     if (solid.args.len != @as(usize, if (polygonal) 6 else 5)) return r.bad(solid.id, .invalid_attribute);
+    var bend: f64 = 0;
     if (polygonal and solid.args[5].value != .omitted) {
-        const fillet = solid.args[5].value.asReal() orelse return r.bad(solid.id, .invalid_dimension);
-        if (!std.math.isFinite(fillet) or fillet < 0) return r.bad(solid.id, .invalid_dimension);
-        if (fillet > 0) return r.unsupported(solid.id, .unsupported_curve);
+        bend = solid.args[5].value.asReal() orelse return r.bad(solid.id, .invalid_dimension);
+        if (!std.math.isFinite(bend) or bend < 0) return r.bad(solid.id, .invalid_dimension);
     }
     const radius = solid.args[1].value.asReal() orelse return r.bad(solid.id, .invalid_dimension);
     const inner: ?f64 = if (solid.args[2].value == .omitted) null else solid.args[2].value.asReal() orelse return r.bad(solid.id, .invalid_dimension);
     if (!std.math.isFinite(radius) or radius <= 0) return r.bad(solid.id, .invalid_dimension);
     if (inner) |v| if (!std.math.isFinite(v) or v <= 0 or v >= radius) return r.bad(solid.id, .invalid_dimension);
+    if (bend > 0 and bend < radius) return r.bad(solid.id, .bend_radius);
     // Apply the same tolerance to internal joins and end-to-start closure.
     r.join_tolerance = mapping.sourceTolerance(r.file, &.{}, radius);
     const rail = try r.ref(solid, 0);
@@ -416,9 +417,74 @@ fn buildImpl(r: *Reader, alloc: std.mem.Allocator, solid: Entity, transform: map
         try splineStations(r, solid, rail, radius, quality, &stations);
     } else {
         try r.curve(rail, 0);
+        if (bend > 0) try fillet(r, solid, bend);
         try segmentStations(r, solid, radius, quality, &stations);
     }
     return sweep(r, alloc, solid, transform, quality, localize, radius, inner, &stations);
+}
+
+/// Round the corners of a polyline with arcs of one radius, tangent to both
+/// edges. An arc takes the parameters of the two pieces of edge it replaces,
+/// so a trim still counts the edges of the polyline as it was written.
+fn fillet(r: *Reader, solid: Entity, radius: f64) Error!void {
+    const Corner = struct { setback: f64 = 0, normal: V = undefined, span: f64 = 0 };
+    const lines = try r.alloc.dupe(Segment, r.segments.items);
+    defer r.alloc.free(lines);
+    const n = lines.len;
+    if (n == 0) return r.bad(solid.id, .too_few_points);
+    const total: f64 = @floatFromInt(n);
+    const whole = (solid.args[3].value == .omitted or solid.args[3].value.asReal() == 0) and
+        (solid.args[4].value == .omitted or solid.args[4].value.asReal() == total);
+    // A whole closed bar has no ends, so its first point is a corner as well.
+    const closed = n > 2 and whole and vec.distance(lines[0].a, lines[n - 1].b) <= r.join_tolerance;
+    // Corner i lies before line i.
+    const corners = try r.alloc.alloc(Corner, n + 1);
+    defer r.alloc.free(corners);
+    @memset(corners, .{});
+    for (corners, 0..) |*corner, i| {
+        if (i % n == 0 and !closed) continue;
+        const u = lines[(i + n - 1) % n].tangent(1).?;
+        const v = lines[i % n].tangent(0).?;
+        const cross = vec.cross(u, v);
+        const sine = vec.length(cross);
+        const cosine = vec.dot(u, v);
+        if (cosine < 0 and (sine == 0 or 1 + cosine <= 1e-12)) return r.bad(solid.id, .invalid_direction);
+        const setback = radius * sine / (1 + cosine); // tan(turn / 2)
+        if (!std.math.isFinite(setback)) return r.bad(solid.id, .invalid_direction);
+        if (setback <= r.join_tolerance) continue;
+        corner.* = .{ .setback = setback, .normal = vec.scale(cross, 1 / sine), .span = std.math.atan2(sine, cosine) };
+    }
+    r.segments.clearRetainingCapacity();
+    // The parameter that the rail has reached.
+    var from = corners[0].setback / vec.distance(lines[0].a, lines[0].b);
+    for (lines, corners[0..n], corners[1..], 0..) |s, before, after, i| {
+        const u = s.tangent(0).?;
+        const length = vec.distance(s.a, s.b);
+        const rest = length - before.setback - after.setback;
+        if (!(rest >= -r.join_tolerance)) return r.bad(solid.id, .bend_radius);
+        const at = @as(f64, @floatFromInt(i)) + 1;
+        const end = vec.sub(s.b, vec.scale(u, after.setback));
+        // Two arcs may use up the whole edge between them, as in a hook.
+        if (rest > r.join_tolerance) {
+            const to = at - after.setback / length;
+            try r.append(.{ .a = vec.add(s.a, vec.scale(u, before.setback)), .b = end, .domain = to - from });
+            from = to;
+        }
+        if (after.setback > 0) {
+            const following = lines[(i + 1) % n];
+            const to = at + after.setback / vec.distance(following.a, following.b);
+            const inward = vec.scale(vec.cross(after.normal, u), radius);
+            try r.append(.{
+                .a = end,
+                .b = vec.add(following.a, vec.scale(following.tangent(0).?, after.setback)),
+                .domain = to - from,
+                .arc = .{ .center = vec.add(end, inward), .x = vec.scale(inward, -1), .normal = after.normal, .span = after.span },
+            });
+            from = to;
+        } else if (i + 1 == n and from < total and r.segments.items.len > 0) {
+            r.segments.items[r.segments.items.len - 1].domain += total - from;
+        }
+    }
 }
 
 /// Trim in native knot coordinates. Sample each span independently so the
@@ -852,21 +918,99 @@ test "swept disk samples the draped tendon and trims in its native knot domain" 
     try std.testing.expect(try build(&file, a, a, file.byId(7).?, .identity(), quality, true, &issues) == null);
 }
 
-test "polygonal disk mitres a corner only without a fillet" {
-    const src = @import("../testing/step_fixture.zig").document("IFC4", &.{
-        "#1=IFCCARTESIANPOINT((0.,0.,0.));#2=IFCCARTESIANPOINT((1.,0.,0.));#3=IFCCARTESIANPOINT((1.,1.,0.));",
-        "#4=IFCPOLYLINE((#1,#2,#3));#5=IFCSWEPTDISKSOLIDPOLYGONAL(#4,0.1,$,$,$,$);",
-        "#6=IFCSWEPTDISKSOLIDPOLYGONAL(#4,0.1,$,$,$,0.2);",
-    });
-    var file = try @import("../parser/parser.zig").parseBytes(std.testing.allocator, src, "polygonal-disk.ifc");
-    defer file.deinit();
+/// The volume that a sweep encloses, after checking that each side of a
+/// triangle meets exactly one opposite side.
+fn closedVolume(alloc: std.mem.Allocator, mesh: Mesh) !f64 {
+    const solid: @import("taxonomy.zig").Faceted = .{ .verts = try alloc.alloc(V, mesh.nv), .tris = try alloc.alloc([3]u32, mesh.nt), .verts_are_welded = true };
+    for (@constCast(solid.verts), 0..) |*p, i| for (p, mesh.verts[3 * i ..][0..3]) |*x, value| {
+        x.* = value;
+    };
+    for (@constCast(solid.tris), 0..) |*t, i| t.* = mesh.tris[3 * i ..][0..3].*;
+    return (try @import("../testing/closed_mesh.zig").measure(alloc, solid)).volume;
+}
+
+test "polygonal disk mitres a corner or rounds it with its fillet" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var issues: diag.Issues = .{};
     const a = arena.allocator();
-    try std.testing.expect(try build(&file, a, a, file.byId(5).?, .identity(), null, false, &issues) != null);
-    try std.testing.expect(try build(&file, a, a, file.byId(6).?, .identity(), null, false, &issues) == null);
-    try std.testing.expect(issues.has(.unsupported_item));
+    const pi = std.math.pi;
+    const quarter = 2 - pi / 2.0; // what an arc of radius 1 saves at a right angle
+    const s2 = @sqrt(@as(f64, 2));
+    const bend = [_]V{ .{ 0, 0, 0 }, .{ 1, 0, 0 }, .{ 1, 1, 0 } };
+    const Outcome = union(enum) { length: f64, detail: diag.Detail };
+    // Pappus: a bar holds its section times the length of its centre line.
+    const cases = [_]struct { []const V, []const u8, Outcome }{
+        .{ &bend, "$,$,$", .{ .length = 2 } },
+        .{ &bend, "$,$,0.", .{ .length = 2 } },
+        .{ &bend, "$,$,0.2", .{ .length = 2 - 0.2 * quarter } },
+        // A trim counts edges as written: from the middle of one to the
+        // middle of the next, over a whole and over half an arc.
+        .{ &bend, "0.5,1.5,0.2", .{ .length = 1 - 0.2 * quarter } },
+        .{ &bend, "0.,1.,0.2", .{ .length = 1 - 0.1 * quarter } },
+        .{ &bend, "0.,2.,0.2", .{ .length = 2 - 0.2 * quarter } },
+        // The arc may use up both edges, but not more.
+        .{ &bend, "$,$,1.", .{ .length = pi / 2.0 } },
+        .{ &bend, "$,$,1.01", .{ .detail = .bend_radius } },
+        // A hook: two arcs meet and leave no straight piece between them.
+        .{ &.{ .{ 0, 0, 0 }, .{ 1, 0, 0 }, .{ 1, 0.4, 0 }, .{ 0, 0.4, 0 } }, "$,$,0.2", .{ .length = 1.6 + 0.2 * pi } },
+        // Not in one plane, with a turn of 45 degrees and one of 135.
+        .{ &.{ .{ 0, 0, 0 }, .{ 1, 0, 0 }, .{ 2, 1, 0 }, .{ 2 - 1 / s2, 1 - 1 / s2, 1 } }, "$,$,0.05", .{
+            .length = 1 + s2 + s2 - 0.1 * (@tan(pi / 8.0) + @tan(3 * pi / 8.0)) + 0.05 * pi,
+        } },
+        // A straight corner needs no arc, a reversal has none.
+        .{ &.{ .{ 0, 0, 0 }, .{ 1, 0, 0 }, .{ 2, 0, 0 } }, "$,$,0.2", .{ .length = 2 } },
+        .{ &.{ .{ 0, 0, 0 }, .{ 1, 0, 0 }, .{ 0.5, 0, 0 } }, "$,$,0.2", .{ .detail = .invalid_direction } },
+        // A closed link has a corner where it begins, too.
+        .{ &.{ .{ 0, 0, 0 }, .{ 1, 0, 0 }, .{ 1, 1, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 0 } }, "$,$,0.2", .{ .length = 4 - 0.8 * quarter } },
+        // CorrectRadii: a bend is not tighter than the bar is thick, and an
+        // equal-radius bend pinches to a singularity; straight bars accept >=.
+        .{ &bend, "$,$,0.01", .{ .detail = .bend_radius } },
+        .{ &bend, "$,$,0.02", .{ .detail = .bend_radius } },
+        .{ &.{ .{ 0, 0, 0 }, .{ 1, 0, 0 } }, "$,$,0.01", .{ .detail = .bend_radius } },
+        .{ &.{ .{ 0, 0, 0 }, .{ 1, 0, 0 } }, "$,$,0.02", .{ .length = 1 } },
+        .{ &bend, "$,$,-0.05", .{ .detail = .invalid_dimension } },
+        // Overlapping fillets on the middle leg of a hook.
+        .{ &.{ .{ 0, 0, 0 }, .{ 1, 0, 0 }, .{ 1, 0.3, 0 }, .{ 0, 0.3, 0 } }, "$,$,0.2", .{ .detail = .bend_radius } },
+        // Nearly 180-degree hairpin reversal.
+        .{ &.{ .{ 0, 0, 0 }, .{ 1, 0, 0 }, .{ 0, 1e-9, 0 } }, "$,$,0.2", .{ .detail = .invalid_direction } },
+        // Tiny collinear segments below join_tolerance fail cleanly without panic.
+        .{ &.{ .{ 0, 0, 0 }, .{ 1e-12, 0, 0 }, .{ 2e-12, 0, 0 } }, "$,$,0.2", .{ .detail = .too_few_points } },
+    };
+    const quality = quality_mod.Resolved{ .chord_error = 1e-5, .max_angle = 0.05, .max_segments = 4096 };
+    for (cases, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        var w = @import("../testing/brep_writer.zig").Writer{ .a = a };
+        const id = try w.put("IFCSWEPTDISKSOLIDPOLYGONAL(#{d},0.02,$,{s})", .{ try w.polyline(case[0]), case[1] });
+        var file = try w.parse();
+        defer file.deinit();
+        var issues: diag.Issues = .{};
+        const built = try build(&file, a, a, file.byId(id).?, .identity(), quality, false, &issues);
+        switch (case[2]) {
+            .length => |length| {
+                try std.testing.expect(!issues.incomplete());
+                const volume = try closedVolume(a, built.?.mesh);
+                try std.testing.expectApproxEqRel(pi * 0.02 * 0.02 * length, volume, 2e-3);
+            },
+            .detail => |detail| {
+                try std.testing.expect(built == null);
+                try std.testing.expectEqual(detail, issues.cause_details[0]);
+            },
+        }
+    }
+    // Plain IfcIndexedPolyCurve (omitted Segments) also rounds corners with FilletRadius.
+    {
+        var w = @import("../testing/brep_writer.zig").Writer{ .a = a };
+        const pts = try w.put("IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(1.,0.,0.),(1.,1.,0.)))", .{});
+        const rail = try w.put("IFCINDEXEDPOLYCURVE(#{d},$,.F.)", .{pts});
+        const id = try w.put("IFCSWEPTDISKSOLIDPOLYGONAL(#{d},0.02,$,0.5,1.5,0.2)", .{rail});
+        var file = try w.parse();
+        defer file.deinit();
+        var issues: diag.Issues = .{};
+        const built = try build(&file, a, a, file.byId(id).?, .identity(), quality, false, &issues);
+        try std.testing.expect(!issues.incomplete());
+        const volume = try closedVolume(a, built.?.mesh);
+        try std.testing.expectApproxEqRel(pi * 0.02 * 0.02 * (1 - 0.2 * quarter), volume, 2e-3);
+    }
 }
 
 test "swept disk distinguishes an open rail from a closed one across project units" {

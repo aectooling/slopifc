@@ -482,3 +482,620 @@ test "a spline surface, polynomial or rational, closes on its boundary curves" {
         try expectSolid(&w, try w.brep(&faces), 13.0 / 9.0, @splat(0), .{ 1, 1, crown }, 2e-3);
     }
 }
+
+const lab = false;
+
+/// Writes round solids in a frame of their own, tilted against every axis.
+const Turned = struct {
+    w: Writer,
+    const x = V{ 2.0 / 3.0, 2.0 / 3.0, 1.0 / 3.0 };
+    const y = V{ -2.0 / 3.0, 1.0 / 3.0, 2.0 / 3.0 };
+    const z = V{ 1.0 / 3.0, -2.0 / 3.0, 2.0 / 3.0 };
+    const origin = V{ 30, -7, 4 };
+
+    fn direction(p: V) V {
+        return vec.add(vec.scale(x, p[0]), vec.add(vec.scale(y, p[1]), vec.scale(z, p[2])));
+    }
+    fn place(p: V) V {
+        return vec.add(origin, direction(p));
+    }
+    fn vertex(t: *Turned, p: V) !u64 {
+        return t.w.vertex(place(p));
+    }
+    fn frame(t: *Turned, at: V, axis: V, side: V) !u64 {
+        return t.w.frame(place(at), direction(axis), direction(side));
+    }
+    fn plane(t: *Turned, normal: V, side: V, at: V) !u64 {
+        return t.w.plane(direction(normal), direction(side), place(at));
+    }
+    fn arc(t: *Turned, from: u64, to: u64, at: V, axis: V, side: V, radius: f64) !i64 {
+        return t.w.edge(from, to, try t.w.put("IFCCIRCLE(#{d},{e})", .{ try t.frame(at, axis, side), radius }), true);
+    }
+    /// A whole circle about z that starts at x.
+    fn circle(t: *Turned, radius: f64, height: f64) !i64 {
+        const v = try t.vertex(.{ radius, 0, height });
+        return t.arc(v, v, .{ 0, 0, height }, up, ahead, radius);
+    }
+    fn sphere(t: *Turned, radius: f64) !u64 {
+        return t.w.put("IFCSPHERICALSURFACE(#{d},{e})", .{ try t.frame(@splat(0), up, ahead), radius });
+    }
+    fn torus(t: *Turned, major: f64, minor: f64) !u64 {
+        return t.w.put("IFCTOROIDALSURFACE(#{d},{e},{e})", .{ try t.frame(@splat(0), up, ahead), major, minor });
+    }
+    fn cylinder(t: *Turned, radius: f64) !u64 {
+        return t.w.put("IFCCYLINDRICALSURFACE(#{d},{e})", .{ try t.frame(@splat(0), up, ahead), radius });
+    }
+};
+
+const Round = enum {
+    elbow_halves,
+    elbow_seam,
+    elbow_bands,
+    long_elbow,
+    ring,
+    rounded_disc,
+    dome,
+    dome_seam,
+    deep_dome,
+    octant,
+    ball_seam,
+    ball_vertex,
+    zone_seam,
+    napkin_ring,
+
+    const major = 3.0;
+    const minor = 1.0;
+
+    /// The solid, and the first of its round faces alone, as a shell.
+    fn write(self: Round, t: *Turned) !struct { solid: u64, round: u64, volume: f64 } {
+        const w = &t.w;
+        const tube = pi * minor * minor * major; // per radian
+        switch (self) {
+            .elbow_halves, .elbow_seam, .elbow_bands, .long_elbow => {
+                const turn: f64 = if (self == .long_elbow) 1.75 * pi else pi / 2.0;
+                const c = @cos(turn);
+                const s = @sin(turn);
+                const out = V{ c, s, 0 };
+                const a = try t.vertex(.{ major + minor, 0, 0 });
+                const b = try t.vertex(vec.scale(out, major + minor));
+                const surface = try t.torus(major, minor);
+                const first = try t.plane(.{ 0, -1, 0 }, ahead, .{ major, 0, 0 });
+                const last = try t.plane(.{ -s, c, 0 }, out, vec.scale(out, major));
+                const mid = vec.scale(out, major);
+                var faces: []const u64 = undefined;
+                if (self == .elbow_halves) {
+                    const d = try t.vertex(.{ major - minor, 0, 0 });
+                    const e = try t.vertex(vec.scale(out, major - minor));
+                    const far = try t.arc(a, b, @splat(0), up, ahead, major + minor);
+                    const near = try t.arc(d, e, @splat(0), up, ahead, major - minor);
+                    // Both circles begin outside and go up.
+                    const lower = [2]i64{ try t.arc(a, d, .{ major, 0, 0 }, .{ 0, -1, 0 }, ahead, minor), try t.arc(d, a, .{ major, 0, 0 }, .{ 0, -1, 0 }, ahead, minor) };
+                    const upper = [2]i64{ try t.arc(b, e, mid, .{ s, -c, 0 }, out, minor), try t.arc(e, b, mid, .{ s, -c, 0 }, out, minor) };
+                    faces = try w.a.dupe(u64, &.{
+                        try w.face(surface, true, &.{&.{ far, upper[0], -near, -lower[0] }}),
+                        try w.face(surface, true, &.{&.{ near, upper[1], -far, -lower[1] }}),
+                        try w.face(first, true, &.{&.{ lower[0], lower[1] }}),
+                        try w.face(last, true, &.{&.{ -upper[1], -upper[0] }}),
+                    });
+                } else {
+                    const lower = try t.arc(a, a, .{ major, 0, 0 }, .{ 0, -1, 0 }, ahead, minor);
+                    const upper = try t.arc(b, b, mid, .{ s, -c, 0 }, out, minor);
+                    const side = if (self != .elbow_seam)
+                        try w.face(surface, true, &.{ &.{-lower}, &.{upper} })
+                    else seam: {
+                        const far = try t.arc(a, b, @splat(0), up, ahead, major + minor);
+                        break :seam try w.face(surface, true, &.{&.{ far, upper, -far, -lower }});
+                    };
+                    faces = try w.a.dupe(u64, &.{ side, try w.face(first, true, &.{&.{lower}}), try w.face(last, true, &.{&.{-upper}}) });
+                }
+                return .{ .solid = try w.brep(faces), .round = try w.brep(faces[0..1]), .volume = tube * turn };
+            },
+            .ring => {
+                const a = try t.vertex(.{ major + minor, 0, 0 });
+                const far = try t.arc(a, a, @splat(0), up, ahead, major + minor);
+                const section = try t.arc(a, a, .{ major, 0, 0 }, .{ 0, -1, 0 }, ahead, minor);
+                const solid = try w.brep(&.{try w.face(try t.torus(major, minor), true, &.{&.{ far, section, -far, -section }})});
+                return .{ .solid = solid, .round = solid, .volume = tube * 2 * pi };
+            },
+            .rounded_disc => {
+                // A disc of thickness 1 whose upper edge is a quarter torus.
+                const rim = try t.circle(major + minor, 0);
+                const top = try t.circle(major, minor);
+                const base = [_]u64{
+                    try w.face(try t.torus(major, minor), true, &.{ &.{rim}, &.{-top} }),
+                    try w.face(try t.plane(up, ahead, .{ 0, 0, minor }), true, &.{&.{top}}),
+                    try w.face(try t.plane(.{ 0, 0, -1 }, ahead, @splat(0)), true, &.{&.{-rim}}),
+                };
+                // Pappus for the quarter disc outside the core.
+                const quarter = pi / 4.0 * 2 * pi * (major + 4.0 / (3 * pi));
+                return .{ .solid = try w.brep(&base), .round = try w.brep(base[0..1]), .volume = pi * major * major * minor + quarter };
+            },
+            .dome, .dome_seam, .deep_dome => {
+                const height: f64 = if (self == .deep_dome) -minor * 0.9999 else 0;
+                const radius = @sqrt(minor * minor - height * height);
+                const v = try t.vertex(.{ radius, 0, height });
+                const rim = try t.arc(v, v, .{ 0, 0, height }, up, ahead, radius);
+                const surface = try t.sphere(minor);
+                const cap = if (self != .dome_seam) try w.face(surface, true, &.{&.{rim}}) else seam: {
+                    const seam = try t.arc(v, try t.vertex(.{ 0, 0, minor }), @splat(0), .{ 0, -1, 0 }, ahead, minor);
+                    break :seam try w.face(surface, true, &.{&.{ rim, seam, -seam }});
+                };
+                const floor = try w.face(try t.plane(.{ 0, 0, -1 }, ahead, .{ 0, 0, height }), true, &.{&.{-rim}});
+                const h = minor - height;
+                return .{ .solid = try w.brep(&.{ cap, floor }), .round = try w.brep(&.{cap}), .volume = pi * h * h * (3 * minor - h) / 3 };
+            },
+            .octant => {
+                const axes = [3]V{ ahead, .{ 0, 1, 0 }, up };
+                var corners: [3]u64 = undefined;
+                for (axes, &corners) |axis, *id| id.* = try t.vertex(axis);
+                const centre = try t.vertex(@splat(0));
+                var arcs: [3]i64 = undefined;
+                var rays: [3]i64 = undefined;
+                for (0..3) |i| {
+                    arcs[i] = try t.arc(corners[i], corners[(i + 1) % 3], @splat(0), axes[(i + 2) % 3], axes[i], 1);
+                    rays[i] = try w.straight(centre, corners[i], Turned.place(@splat(0)), Turned.place(axes[i]));
+                }
+                var faces = [4]u64{ try w.face(try t.sphere(1), true, &.{&arcs}), 0, 0, 0 };
+                for (0..3) |i| faces[i + 1] = try w.face(try t.plane(vec.scale(axes[(i + 2) % 3], -1), axes[i], @splat(0)), true, &.{&.{ rays[(i + 1) % 3], -arcs[i], -rays[i] }});
+                return .{ .solid = try w.brep(&faces), .round = try w.brep(faces[0..1]), .volume = pi / 6.0 };
+            },
+            .ball_seam, .ball_vertex => {
+                const south = try t.vertex(.{ 0, 0, -1 });
+                const bound = if (self == .ball_seam) seam: {
+                    const seam = try t.arc(south, try t.vertex(up), @splat(0), .{ 0, -1, 0 }, .{ 0, 0, -1 }, 1);
+                    break :seam try w.boundary(&.{ seam, -seam }, true, true);
+                } else try w.put("IFCFACEOUTERBOUND(#{d},.T.)", .{try w.put("IFCVERTEXLOOP(#{d})", .{south})});
+                const solid = try w.brep(&.{try w.bounded(try t.sphere(1), true, &.{bound})});
+                return .{ .solid = solid, .round = solid, .volume = 4 * pi / 3.0 };
+            },
+            .zone_seam => {
+                // Between the latitudes of 30 degrees south and north.
+                const r = @sqrt(0.75);
+                const low = try t.vertex(.{ r, 0, -0.5 });
+                const high = try t.vertex(.{ r, 0, 0.5 });
+                const rims = [2]i64{ try t.arc(low, low, .{ 0, 0, -0.5 }, up, ahead, r), try t.arc(high, high, .{ 0, 0, 0.5 }, up, ahead, r) };
+                const seam = try t.arc(low, high, @splat(0), .{ 0, -1, 0 }, ahead, 1);
+                const faces = [_]u64{
+                    try w.face(try t.sphere(1), true, &.{&.{ rims[0], seam, -rims[1], -seam }}),
+                    try w.face(try t.plane(up, ahead, .{ 0, 0, 0.5 }), true, &.{&.{rims[1]}}),
+                    try w.face(try t.plane(.{ 0, 0, -1 }, ahead, .{ 0, 0, -0.5 }), true, &.{&.{-rims[0]}}),
+                };
+                return .{ .solid = try w.brep(&faces), .round = try w.brep(faces[0..1]), .volume = pi * (1 - 1.0 / 12.0) };
+            },
+            .napkin_ring => {
+                // A ball with a round hole through it, no face with a seam.
+                const r = 0.6;
+                const rims = [2]i64{ try t.circle(r, -0.8), try t.circle(r, 0.8) };
+                const faces = [_]u64{
+                    try w.face(try t.sphere(1), true, &.{ &.{rims[0]}, &.{-rims[1]} }),
+                    try w.face(try t.cylinder(r), false, &.{ &.{-rims[0]}, &.{rims[1]} }),
+                };
+                return .{ .solid = try w.brep(&faces), .round = try w.brep(faces[0..1]), .volume = pi * 1.6 * 1.6 * 1.6 / 6.0 };
+            },
+        }
+    }
+
+    /// A point of the round surface: around the axis, then around the tube or
+    /// up from the equator.
+    fn at(self: Round, uv: [2]f64) V {
+        const centre: f64 = if (self == .elbow_bands) major else 0;
+        const r = centre + @cos(uv[1]);
+        return .{ r * @cos(uv[0]), r * @sin(uv[0]), @sin(uv[1]) };
+    }
+
+    /// How far a point lies from the round surface, and which way is out.
+    fn off(self: Round, p: V) struct { f64, V } {
+        const d = vec.sub(p, Turned.origin);
+        switch (self) {
+            .elbow_halves, .elbow_seam, .elbow_bands, .long_elbow, .ring, .rounded_disc => {
+                const h = vec.dot(d, Turned.z);
+                const centre = vec.scale(vec.normalize(vec.sub(d, vec.scale(Turned.z, h))).?, major);
+                const out = vec.sub(d, centre);
+                return .{ vec.length(out) - minor, vec.normalize(out).? };
+            },
+            else => return .{ vec.length(d) - 1, vec.normalize(d).? },
+        }
+    }
+};
+
+test "faces on a sphere or a torus close their solid, follow the surface and point outward" {
+    for (std.enums.values(Round)) |shape| for ([_]f64{ 1e-2, 1e-3 }) |chord| {
+        errdefer std.debug.print("{t} at {d}\n", .{ shape, chord });
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var t = Turned{ .w = .{ .a = a } };
+        const item = try shape.write(&t);
+        var file = try t.w.parse();
+        defer file.deinit();
+        const quality = Quality{ .chord_error = chord, .max_angle = 0.35, .max_segments = 4096 };
+        var work: Work = .{};
+        const solid = (try brep.collect(&file, a, file.byId(item.solid).?, .identity(), quality, &work)).?;
+        const found = try closed_mesh.measure(a, solid);
+        // Every vertex is on the solid, so chords only take volume away, but
+        // where the surface is hollow.
+        try testing.expectApproxEqRel(item.volume, found.volume, 6 * chord);
+        const sheet = if (item.round == item.solid) solid else try brep.collectOpen(&file, a, file.byId(item.round).?, .identity(), quality, &work);
+        var worst: f64 = 0;
+        var flattest: f64 = 1;
+        for (sheet.tris) |tri| {
+            const p = [3]V{ sheet.verts[tri[0]], sheet.verts[tri[1]], sheet.verts[tri[2]] };
+            const normal = vec.normalize(vec.cross(vec.sub(p[1], p[0]), vec.sub(p[2], p[0]))).?;
+            for (0..7) |i| for (0..7 - i) |j| {
+                const u = @as(f64, @floatFromInt(i)) / 6;
+                const v = @as(f64, @floatFromInt(j)) / 6;
+                const q = vec.add(p[0], vec.add(vec.scale(vec.sub(p[1], p[0]), u), vec.scale(vec.sub(p[2], p[0]), v)));
+                const distance, const out = shape.off(q);
+                worst = @max(worst, @abs(distance));
+                flattest = @min(flattest, vec.dot(normal, out));
+            };
+            for (p) |corner| try testing.expect(@abs(shape.off(corner)[0]) < 1e-9);
+        }
+        if (lab) std.debug.print("{t:14} chord {e:7.0}  {d:6} triangles  volume {d:9.6} of {d:9.6} ({e:8.1})  off {e:8.2}  cos {d:.4}  work {d}\n", .{ shape, chord, solid.tris.len, found.volume, item.volume, found.volume / item.volume - 1, worst, flattest, (1 << 29) - work.remaining });
+        // A cell of a grid can sag along both of its directions at once.
+        try testing.expect(worst <= 2 * chord);
+        try testing.expect(flattest > 0.7);
+    };
+}
+
+/// A loop of polylines around a patch of the parameters, counterclockwise.
+fn patch(t: *Turned, shape: Round, lo: [2]f64, hi: [2]f64) ![]const i64 {
+    const steps = 24;
+    const corners = [4][2]f64{ lo, .{ hi[0], lo[1] }, hi, .{ lo[0], hi[1] } };
+    var ends: [4]u64 = undefined;
+    for (corners, &ends) |uv, *id| id.* = try t.vertex(shape.at(uv));
+    const edges = try t.w.a.alloc(i64, 4);
+    for (edges, 0..) |*edge, i| {
+        const from = corners[i];
+        const to = corners[(i + 1) % 4];
+        var points: [steps + 1]V = undefined;
+        for (&points, 0..) |*p, k| {
+            const s = @as(f64, @floatFromInt(k)) / steps;
+            p.* = Turned.place(shape.at(.{ from[0] + (to[0] - from[0]) * s, from[1] + (to[1] - from[1]) * s }));
+        }
+        edge.* = try t.w.edge(ends[i], ends[(i + 1) % 4], try t.w.polyline(&points), true);
+    }
+    return edges;
+}
+
+test "a band around a torus or a sphere keeps its holes, wherever its cut would fall" {
+    // The cut would run along v = 0 of the elbow. The sphere has none.
+    for ([_]Round{ .elbow_bands, .napkin_ring }) |shape| for ([_][2]f64{ .{ 0.5, -0.4 }, .{ 0.5, 0.05 }, .{ 0.02, -0.3 }, .{ 0.9, 2.8 } }) |at| {
+        const torus = shape == .elbow_bands;
+        if (!torus and at[1] > 1) continue;
+        errdefer std.debug.print("{t} with a hole at {any}\n", .{ shape, at });
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var t = Turned{ .w = .{ .a = a } };
+        const w = &t.w;
+        const size = [2]f64{ 0.5, 0.6 };
+        const hole = try patch(&t, shape, at, .{ at[0] + size[0], at[1] + size[1] });
+        std.mem.reverse(i64, @constCast(hole));
+        for (@constCast(hole)) |*edge| edge.* = -edge.*;
+        var area: f64 = undefined;
+        const loops: [2]i64 = if (torus) bands: {
+            const lower = try t.vertex(.{ Round.major + Round.minor, 0, 0 });
+            const upper = try t.vertex(.{ 0, Round.major + Round.minor, 0 });
+            area = pi / 2.0 * 2 * pi * Round.major - size[0] * (Round.major * size[1] + @sin(at[1] + size[1]) - @sin(at[1]));
+            break :bands .{ -try t.arc(lower, lower, .{ Round.major, 0, 0 }, .{ 0, -1, 0 }, ahead, 1), try t.arc(upper, upper, .{ 0, Round.major, 0 }, .{ 1, 0, 0 }, .{ 0, 1, 0 }, 1) };
+        } else zone: {
+            area = 2 * pi * 1.6 - size[0] * (@sin(at[1] + size[1]) - @sin(at[1]));
+            break :zone .{ try t.circle(0.6, -0.8), -try t.circle(0.6, 0.8) };
+        };
+        const item = try w.brep(&.{try w.face(if (torus) try t.torus(Round.major, Round.minor) else try t.sphere(1), true, &.{ loops[0..1], hole, loops[1..2] })});
+        var file = try w.parse();
+        defer file.deinit();
+        var work: Work = .{};
+        const sheet = try brep.collectOpen(&file, a, file.byId(item).?, .identity(), .{ .chord_error = 1e-3, .max_angle = 0.35, .max_segments = 4096 }, &work);
+        var found: f64 = 0;
+        for (sheet.tris) |tri| found += vec.length(vec.cross(vec.sub(sheet.verts[tri[1]], sheet.verts[tri[0]]), vec.sub(sheet.verts[tri[2]], sheet.verts[tri[0]]))) / 2;
+        try testing.expectApproxEqRel(area, found, 2e-3);
+    };
+}
+
+test "a ball inside a box is a void when its sphere faces inward" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]bool{ false, true }) |outward| {
+        var w = Writer{ .a = a };
+        const box = try w.box(@splat(-2), @splat(4));
+        const pole = try w.put("IFCVERTEXLOOP(#{d})", .{try w.vertex(up)});
+        const ball = try w.bounded(try w.put("IFCSPHERICALSURFACE(#{d},1.)", .{try w.frame(@splat(0), up, ahead)}), outward, &.{try w.put("IFCFACEOUTERBOUND(#{d},.T.)", .{pole})});
+        const item = try w.put("IFCADVANCEDBREPWITHVOIDS(#{d},(#{d}))", .{ box - 1, try w.put("IFCCLOSEDSHELL((#{d}))", .{ball}) });
+        var file = try w.parse();
+        defer file.deinit();
+        var work: Work = .{};
+        const solid = (try brep.collect(&file, a, file.byId(item).?, .identity(), fine, &work)).?;
+        const sign: f64 = if (outward) 1 else -1;
+        try closed_mesh.expect(a, solid, 64 + sign * 4 * pi / 3.0, @splat(-2), @splat(2), 1e-2);
+    }
+}
+
+/// A wing of two wavy cubic faces, the upper one and its mirror image.
+fn wing(w: *Writer, length: f64) !u64 {
+    const heights = [_]f64{ 0, 0.4, 0.48, 0 };
+    const chords = [_]f64{ 0, 0, 1.6, 4 };
+    const stations = [_]f64{ 0, 1.0 / 3.0, 2.0 / 3.0, 1 };
+    const swell = [_]f64{ 0, 1.3, 0.8, 0 };
+    const corners = [4]V{ @splat(0), .{ 4, 0, 0 }, .{ 4, length, 0 }, .{ 0, length, 0 } };
+    var ids: [4]u64 = undefined;
+    for (corners, &ids) |p, *id| id.* = try w.vertex(p);
+    var edges: [4]i64 = undefined;
+    for (&edges, 0..) |*edge, i| edge.* = try w.straight(ids[i], ids[(i + 1) % 4], corners[i], corners[(i + 1) % 4]);
+    var faces: [2]u64 = undefined;
+    for (&faces, [_]f64{ 1, -1 }) |*face, sign| {
+        var rows: [4][]const u8 = undefined;
+        for (&rows, chords, heights) |*row, x, z| {
+            var points: [4]u64 = undefined;
+            for (&points, stations, swell) |*p, v, s| p.* = try w.point(.{ x, length * v, sign * z * s });
+            row.* = try w.refs(&points);
+        }
+        const surface = try w.put("IFCBSPLINESURFACEWITHKNOTS(3,3,({s},{s},{s},{s}),.UNSPECIFIED.,.F.,.F.,.F.,(4,4),(4,4),(0.,1.),(0.,1.),.UNSPECIFIED.)", .{ rows[0], rows[1], rows[2], rows[3] });
+        const under = [4]i64{ -edges[3], -edges[2], -edges[1], -edges[0] };
+        face.* = try w.face(surface, sign > 0, &.{if (sign > 0) &edges else &under});
+    }
+    return w.brep(&faces);
+}
+
+test "a display solid without enough work starts again coarser, whole and closed" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var w = Writer{ .a = a };
+    const id = try wing(&w, 10);
+    var file = try w.parse();
+    defer file.deinit();
+    const item = file.byId(id).?;
+    const quality = Quality{ .chord_error = 1e-3, .max_angle = 0.35, .max_segments = 4096 };
+    var culprit: ?u64 = null;
+    var ample: Work = .{};
+    const exact = (try brep.collectForDisplay(&file, a, item, .identity(), quality, &ample, &culprit)).?;
+    try testing.expectEqual(null, culprit);
+    // Enough for one of the two faces.
+    const scarce = ((1 << 29) - ample.remaining) * 3 / 4;
+    var work = Work{ .remaining = scarce };
+    try testing.expectError(error.GeometryTooLarge, brep.collect(&file, a, item, .identity(), quality, &work));
+    work = .{ .remaining = scarce };
+    const coarse = (try brep.collectForDisplay(&file, a, item, .identity(), quality, &work, &culprit)).?;
+    try testing.expect(file.byId(culprit.?).?.isType("IFCBSPLINESURFACEWITHKNOTS"));
+    try testing.expect(coarse.tris.len < exact.tris.len / 2);
+    const volume = (try closed_mesh.measure(a, exact)).volume;
+    try testing.expectApproxEqRel(volume, (try closed_mesh.measure(a, coarse)).volume, 1e-2);
+    // A product's scratch takes nothing back before the product is done. All
+    // tries together need no more of it than one without a limit on its work.
+    const Scratch = @import("../reusable_scratch_allocator.zig").ReusableScratchAllocator;
+    var roomy = Scratch.init(testing.allocator, 1 << 30, 1 << 16);
+    defer roomy.deinit();
+    ample = .{};
+    _ = try brep.collectForDisplay(&file, roomy.allocator(), item, .identity(), quality, &ample, &culprit);
+    var tight = Scratch.init(testing.allocator, roomy.high_water_bytes, 1 << 16);
+    defer tight.deinit();
+    work = .{ .remaining = scarce };
+    _ = try brep.collectForDisplay(&file, tight.allocator(), item, .identity(), quality, &work, &culprit);
+    // Without a chord error there is nothing to relax, and a cancellation ends
+    // the first try.
+    work = .{ .remaining = 1 };
+    try testing.expectError(error.GeometryTooLarge, brep.collectForDisplay(&file, a, item, .identity(), null, &work, &culprit));
+    var token = @import("work.zig").Cancellation.init(1);
+    work = .{ .cancellation = &token };
+    try testing.expectError(error.GeometryTooLarge, brep.collectForDisplay(&file, a, item, .identity(), quality, &work, &culprit));
+}
+
+/// Exact rational quadratic NURBS quarter-circle arc from start along +axis toward end.
+fn nurbsQuarterArc(t: *Turned, from: u64, to: u64, centre: V, u_dir: V, v_dir: V, radius: f64) !i64 {
+    const p0 = try t.w.point(Turned.place(vec.add(centre, vec.scale(u_dir, radius))));
+    const p1 = try t.w.point(Turned.place(vec.add(centre, vec.add(vec.scale(u_dir, radius), vec.scale(v_dir, radius)))));
+    const p2 = try t.w.point(Turned.place(vec.add(centre, vec.scale(v_dir, radius))));
+    const w_mid = @sqrt(0.5);
+    const curve = try t.w.put(
+        "IFCRATIONALBSPLINECURVEWITHKNOTS(2,(#{d},#{d},#{d}),.CIRCULAR_ARC.,.F.,.F.,(3,3),(0.,1.),.UNSPECIFIED.,(1.,{e},1.))",
+        .{ p0, p1, p2, w_mid },
+    );
+    return t.w.edge(from, to, curve, true);
+}
+
+test "sphere and torus faces accept ellipse and B-spline trims" {
+    const quality = Quality{ .chord_error = 2e-3, .max_angle = 0.35, .max_segments = 4096 };
+    // 1) Sphere dome bounded by a full IfcEllipse (equal semi-axes) on a tilted frame.
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var t = Turned{ .w = .{ .a = a } };
+        const v = try t.vertex(ahead);
+        const rim = try t.w.edge(v, v, try t.w.put("IFCELLIPSE(#{d},1.,1.)", .{try t.frame(@splat(0), up, ahead)}), true);
+        const item = try t.w.brep(&.{
+            try t.w.face(try t.sphere(1), true, &.{&.{rim}}),
+            try t.w.face(try t.plane(.{ 0, 0, -1 }, ahead, @splat(0)), true, &.{&.{-rim}}),
+        });
+        var file = try t.w.parse();
+        defer file.deinit();
+        var work: Work = .{};
+        const solid = (try brep.collect(&file, a, file.byId(item).?, .identity(), quality, &work)).?;
+        const found = try closed_mesh.measure(a, solid);
+        try testing.expectApproxEqRel(2.0 * pi / 3.0, found.volume, 1e-2);
+    }
+    // 2) Sphere octant bounded by rational quadratic B-spline arcs.
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var t = Turned{ .w = .{ .a = a } };
+        const axes = [3]V{ ahead, .{ 0, 1, 0 }, up };
+        var corners: [3]u64 = undefined;
+        for (axes, &corners) |axis, *id| id.* = try t.vertex(axis);
+        const centre = try t.vertex(@splat(0));
+        var arcs: [3]i64 = undefined;
+        var rays: [3]i64 = undefined;
+        for (0..3) |i| {
+            arcs[i] = try nurbsQuarterArc(&t, corners[i], corners[(i + 1) % 3], @splat(0), axes[i], axes[(i + 1) % 3], 1);
+            rays[i] = try t.w.straight(centre, corners[i], Turned.place(@splat(0)), Turned.place(axes[i]));
+        }
+        var faces = [4]u64{ try t.w.face(try t.sphere(1), true, &.{&arcs}), 0, 0, 0 };
+        for (0..3) |i| faces[i + 1] = try t.w.face(try t.plane(vec.scale(axes[(i + 2) % 3], -1), axes[i], @splat(0)), true, &.{&.{ rays[(i + 1) % 3], -arcs[i], -rays[i] }});
+        const item = try t.w.brep(&faces);
+        var file = try t.w.parse();
+        defer file.deinit();
+        var work: Work = .{};
+        const solid = (try brep.collect(&file, a, file.byId(item).?, .identity(), quality, &work)).?;
+        const found = try closed_mesh.measure(a, solid);
+        try testing.expectApproxEqRel(pi / 6.0, found.volume, 1e-2);
+    }
+    // 3) Torus elbow bounded by IfcEllipse rims and rational B-spline meridians.
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var t = Turned{ .w = .{ .a = a } };
+        const major = Round.major;
+        const minor = Round.minor;
+        const p_a = try t.vertex(.{ major + minor, 0, 0 });
+        const p_b = try t.vertex(.{ 0, major + minor, 0 });
+        const p_c = try t.vertex(.{ major - minor, 0, 0 });
+        const p_d = try t.vertex(.{ 0, major - minor, 0 });
+        const p_t0 = try t.vertex(.{ major, 0, minor });
+        const p_t1 = try t.vertex(.{ 0, major, minor });
+        const p_b0 = try t.vertex(.{ major, 0, -minor });
+        const p_b1 = try t.vertex(.{ 0, major, -minor });
+        // Outer and inner parallels as IfcEllipse; tube meridians as rational B-splines.
+        const far = try t.w.edge(p_a, p_b, try t.w.put("IFCELLIPSE(#{d},{e},{e})", .{ try t.frame(@splat(0), up, ahead), major + minor, major + minor }), true);
+        const near = try t.w.edge(p_c, p_d, try t.w.put("IFCELLIPSE(#{d},{e},{e})", .{ try t.frame(@splat(0), up, ahead), major - minor, major - minor }), true);
+        const lo0 = try nurbsQuarterArc(&t, p_a, p_t0, .{ major, 0, 0 }, ahead, up, minor);
+        const lo1 = try nurbsQuarterArc(&t, p_t0, p_c, .{ major, 0, 0 }, up, .{ -1, 0, 0 }, minor);
+        const lo2 = try nurbsQuarterArc(&t, p_c, p_b0, .{ major, 0, 0 }, .{ -1, 0, 0 }, .{ 0, 0, -1 }, minor);
+        const lo3 = try nurbsQuarterArc(&t, p_b0, p_a, .{ major, 0, 0 }, .{ 0, 0, -1 }, ahead, minor);
+        const hi0 = try nurbsQuarterArc(&t, p_b, p_t1, .{ 0, major, 0 }, .{ 0, 1, 0 }, up, minor);
+        const hi1 = try nurbsQuarterArc(&t, p_t1, p_d, .{ 0, major, 0 }, up, .{ 0, -1, 0 }, minor);
+        const hi2 = try nurbsQuarterArc(&t, p_d, p_b1, .{ 0, major, 0 }, .{ 0, -1, 0 }, .{ 0, 0, -1 }, minor);
+        const hi3 = try nurbsQuarterArc(&t, p_b1, p_b, .{ 0, major, 0 }, .{ 0, 0, -1 }, .{ 0, 1, 0 }, minor);
+        const surface = try t.torus(major, minor);
+        const first = try t.plane(.{ 0, -1, 0 }, ahead, .{ major, 0, 0 });
+        const last = try t.plane(.{ -1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, major, 0 });
+        const item = try t.w.brep(&.{
+            try t.w.face(surface, true, &.{&.{ far, hi0, hi1, -near, -lo1, -lo0 }}),
+            try t.w.face(surface, true, &.{&.{ near, hi2, hi3, -far, -lo3, -lo2 }}),
+            try t.w.face(first, true, &.{&.{ lo0, lo1, lo2, lo3 }}),
+            try t.w.face(last, true, &.{&.{ -hi3, -hi2, -hi1, -hi0 }}),
+        });
+        var file = try t.w.parse();
+        defer file.deinit();
+        var work: Work = .{};
+        const solid = (try brep.collect(&file, a, file.byId(item).?, .identity(), quality, &work)).?;
+        const found = try closed_mesh.measure(a, solid);
+        try testing.expectApproxEqRel(pi * minor * minor * major * pi / 2.0, found.volume, 1e-2);
+    }
+}
+
+test "sphere and torus edge-case rejections report clean diagnostics" {
+    const quality = Quality{ .chord_error = 2e-3, .max_angle = 0.35, .max_segments = 4096 };
+    // 1) Self-intersecting tori (minor == major and minor > major) and non-positive radii fail cleanly.
+    for ([_][2]f64{ .{ 1.0, 1.0 }, .{ 1.0, 1.5 }, .{ 2.0, 0.0 }, .{ 2.0, -0.5 } }) |radii| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var t = Turned{ .w = .{ .a = a } };
+        const major = radii[0];
+        const minor = radii[1];
+        const r_loop = @max(minor, 0.5);
+        const v = try t.vertex(.{ major + r_loop, 0, 0 });
+        const rim = try t.arc(v, v, .{ major, 0, 0 }, .{ 0, -1, 0 }, ahead, r_loop);
+        const item = try t.w.brep(&.{try t.w.face(try t.torus(major, minor), true, &.{&.{rim}})});
+        var file = try t.w.parse();
+        defer file.deinit();
+        var work: Work = .{};
+        var culprit: ?u64 = null;
+        try testing.expectError(error.MalformedGeometry, brep.collectForDisplay(&file, a, file.byId(item).?, .identity(), quality, &work, &culprit));
+    }
+    // 2) Unsupported single-loop wrap on a torus reports UnsupportedEntity naming the surface.
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var t = Turned{ .w = .{ .a = a } };
+        const v = try t.vertex(.{ Round.major + Round.minor, 0, 0 });
+        const meridian = try t.arc(v, v, .{ Round.major, 0, 0 }, .{ 0, -1, 0 }, ahead, Round.minor);
+        const surf = try t.torus(Round.major, Round.minor);
+        const item = try t.w.brep(&.{try t.w.face(surf, true, &.{&.{meridian}})});
+        var file = try t.w.parse();
+        defer file.deinit();
+        var work: Work = .{};
+        var culprit: ?u64 = null;
+        try testing.expectError(error.UnsupportedEntity, brep.collectForDisplay(&file, a, file.byId(item).?, .identity(), quality, &work, &culprit));
+        try testing.expectEqual(surf, culprit);
+    }
+    // 3) Off-surface loop on a sphere reports MalformedGeometry, never UnsupportedEntity.
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var t = Turned{ .w = .{ .a = a } };
+        const rim = try t.circle(2.0, 0.0);
+        const item = try t.w.brep(&.{try t.w.face(try t.sphere(1.0), true, &.{&.{rim}})});
+        var file = try t.w.parse();
+        defer file.deinit();
+        var work: Work = .{};
+        var culprit: ?u64 = null;
+        try testing.expectError(error.MalformedGeometry, brep.collectForDisplay(&file, a, file.byId(item).?, .identity(), quality, &work, &culprit));
+    }
+    // 4) Non-positive sphere radius and malformed vertex loop report MalformedGeometry.
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var t = Turned{ .w = .{ .a = a } };
+        const pole = try t.w.put("IFCVERTEXLOOP(#{d})", .{try t.vertex(up)});
+        const item = try t.w.brep(&.{try t.w.bounded(try t.sphere(0.0), true, &.{try t.w.put("IFCFACEOUTERBOUND(#{d},.T.)", .{pole})})});
+        var file = try t.w.parse();
+        defer file.deinit();
+        var work: Work = .{};
+        try testing.expectError(error.MalformedGeometry, brep.collect(&file, a, file.byId(item).?, .identity(), quality, &work));
+    }
+    // 5) Unsupported surface type names the offending surface ID in culprit.
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var t = Turned{ .w = .{ .a = a } };
+        const rim = try t.circle(1.0, 0.0);
+        const cone = try t.w.put("IFCCONICALSURFACE(#{d},1.,0.5)", .{try t.frame(@splat(0), up, ahead)});
+        const item = try t.w.brep(&.{try t.w.face(cone, true, &.{&.{rim}})});
+        var file = try t.w.parse();
+        defer file.deinit();
+        var work: Work = .{};
+        var culprit: ?u64 = null;
+        try testing.expectError(error.UnsupportedEntity, brep.collectForDisplay(&file, a, file.byId(item).?, .identity(), quality, &work, &culprit));
+        try testing.expectEqual(cone, culprit);
+    }
+    // 6) Inward-facing torus band (same_sense = false) as a void inside a box closes with reduced volume.
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var w = Writer{ .a = a };
+        const box = try w.box(.{ -6, -6, -6 }, .{ 12, 12, 12 });
+        const major: f64 = 3.0;
+        const minor: f64 = 1.0;
+        const p_a = try w.vertex(.{ major + minor, 0, 0 });
+        const p_b = try w.vertex(.{ 0, major + minor, 0 });
+        const lower = try w.edge(p_a, p_a, try w.put("IFCCIRCLE(#{d},{e})", .{ try w.frame(.{ major, 0, 0 }, .{ 0, -1, 0 }, ahead), minor }), true);
+        const upper = try w.edge(p_b, p_b, try w.put("IFCCIRCLE(#{d},{e})", .{ try w.frame(.{ 0, major, 0 }, .{ 1, 0, 0 }, .{ 0, 1, 0 }), minor }), true);
+        const surf = try w.put("IFCTOROIDALSURFACE(#{d},{e},{e})", .{ try w.frame(@splat(0), up, ahead), major, minor });
+        const first = try w.plane(.{ 0, -1, 0 }, ahead, .{ major, 0, 0 });
+        const last = try w.plane(.{ -1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, major, 0 });
+        // Reversed loops and same_sense = false carve the elbow as a void.
+        const void_shell = try w.put("IFCCLOSEDSHELL((#{d},#{d},#{d}))", .{
+            try w.face(surf, false, &.{ &.{lower}, &.{-upper} }),
+            try w.face(first, false, &.{&.{-lower}}),
+            try w.face(last, false, &.{&.{upper}}),
+        });
+        const item = try w.put("IFCADVANCEDBREPWITHVOIDS(#{d},(#{d}))", .{ box - 1, void_shell });
+        var file = try w.parse();
+        defer file.deinit();
+        var work: Work = .{};
+        const solid = (try brep.collect(&file, a, file.byId(item).?, .identity(), quality, &work)).?;
+        const expected = 12.0 * 12.0 * 12.0 - pi * minor * minor * major * pi / 2.0;
+        try closed_mesh.expect(a, solid, expected, .{ -6, -6, -6 }, .{ 6, 6, 6 }, 2e-2);
+    }
+}

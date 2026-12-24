@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `IfcAdvancedBrep` faces on an `IfcSphericalSurface` or an `IfcToroidalSurface` are drawn, with or without a seam and with any holes. A record for a face that cannot be drawn names its surface or curve (#255).
+- `IfcSweptDiskSolidPolygonal` rounds its corners with a `FilletRadius` (#125).
+- A solid with several large curved faces is drawn coarser instead of left out when it exceeds its limits, and one large face no longer depends on how late it does (#122).
 - Alignment sweeps preserve sharp bends near the start at map coordinates, accept 6-decimal cant lift/direction tolerances, interpolate roll and lift linearly across continuous `IfcLine` cant transitions, and accept nonzero constant terms in `IfcPolynomialCurve` vertical grades (#114, #115, #153, #264).
 - Tapered extrusions evaluate exact `f64` operands in CSG Booleans at any product offset and compact short stored sides within declared context precision; thin circular hollow profiles match inner/outer chord counts at coarse curve quality (#113, #117, #147).
 - Slanted extrusions with near-collinear corners and wavy profiles above 256 points (up to 4096 vertices with stack-256 fast paths) render cleanly, off-origin mapped parts retain shared instancing via localized masters, and distant faceted-brep/surface-model openings are culled before allocation without tripping per-product resource limits (#116, #205, #240, #258).
