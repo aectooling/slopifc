@@ -790,9 +790,10 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
         };
 
         /// A shared upload inserted by the product being uploaded.
-        const SharedInsert = struct {
-            reference: bool,
-            key: SharedGeometryKey,
+        const SharedInsert = union(enum) {
+            shared: SharedGeometryKey,
+            reference: SharedGeometryKey,
+            structural: usize,
         };
 
         /// Per-product limit flags describe one product operation only.
@@ -906,54 +907,57 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             @memset(max_indices, 0);
             for (columns.vertex_chunk_indices.items, columns.index_counts.items) |chunk, n|
                 max_indices[chunk] = @max(max_indices[chunk], n);
-            var current: ?u32 = null;
-            var source: []const f32 = &.{};
             var shading: @import("crease_normals.zig").Scratch = undefined;
             defer scratch.reset();
             var masters: std.AutoHashMapUnmanaged([2]u32, usize) = .empty;
             defer masters.deinit(allocator);
-            for (columns.vertex_offsets.items, 0..) |base, g| {
-                if (cancellation) |token| if (token.load(.monotonic) != 0) return error.Cancelled;
-                const chunk = columns.vertex_chunk_indices.items[g];
-                if (instancing) {
-                    const entry = try masters.getOrPut(allocator, .{ chunk, base });
-                    if (entry.found_existing) {
-                        inline for (.{ "vertex_chunk_indices", "vertex_offsets", "vertex_counts" }) |name| {
-                            @field(columns, name).items[g] = @field(columns, name).items[entry.value_ptr.*];
+            // Process one source chunk at a time so even when a dropped master
+            // causes a later alias to own an earlier chunk's range, each source
+            // chunk is staged once and freed before moving to the next.
+            for (0..vertices.chunks.items.len) |target_chunk| {
+                const original = vertices.chunks.items[target_chunk];
+                if (original.len == 0) continue;
+                var staged = false;
+                var source: []const f32 = &.{};
+                for (columns.vertex_offsets.items, 0..) |base, g| {
+                    if (cancellation) |token| if (token.load(.monotonic) != 0) return error.Cancelled;
+                    const chunk = columns.vertex_chunk_indices.items[g];
+                    if (chunk != target_chunk) continue;
+                    if (instancing) {
+                        const entry = try masters.getOrPut(allocator, .{ chunk, base });
+                        if (entry.found_existing) {
+                            inline for (.{ "vertex_chunk_indices", "vertex_offsets", "vertex_counts" }) |name| {
+                                @field(columns, name).items[g] = @field(columns, name).items[entry.value_ptr.*];
+                            }
+                            continue;
                         }
-                        continue;
+                        entry.value_ptr.* = g;
                     }
-                    entry.value_ptr.* = g;
-                }
-                if (current != chunk) {
-                    // Compaction leaves unique ranges in ascending chunk order.
-                    // Transfer one chunk to bounded scratch and release its
-                    // output capacity before reserving any shaded vertices.
-                    std.debug.assert(current == null or current.? < chunk);
-                    current = chunk;
-                    scratch.restart();
-                    const original = vertices.chunks.items[chunk];
-                    // Original normals are discarded. Only stage xyz, so even a
-                    // million disjoint triangles fit in the 96 MiB arena.
-                    const positions = try scratch.allocator().alloc(f32, vertices.used.items[chunk] / 2);
-                    for (0..positions.len / 3) |i| {
-                        if (i % 1024 == 0) if (cancellation) |token| if (token.load(.monotonic) != 0) return error.Cancelled;
-                        @memcpy(positions[3 * i ..][0..3], original[6 * i ..][0..3]);
+                    if (!staged) {
+                        staged = true;
+                        scratch.restart();
+                        // Original normals are discarded. Only stage xyz, so even a
+                        // million disjoint triangles fit in the 96 MiB arena.
+                        const positions = try scratch.allocator().alloc(f32, vertices.used.items[target_chunk] / 2);
+                        for (0..positions.len / 3) |i| {
+                            if (i % 1024 == 0) if (cancellation) |token| if (token.load(.monotonic) != 0) return error.Cancelled;
+                            @memcpy(positions[3 * i ..][0..3], original[6 * i ..][0..3]);
+                        }
+                        source = positions;
+                        vertices.budget.release(original.len * @sizeOf(f32));
+                        allocator.free(original);
+                        vertices.chunks.items[target_chunk] = &.{};
+                        shading = try .init(scratch.allocator(), max_indices[target_chunk], cancellation);
                     }
-                    source = positions;
-                    vertices.budget.release(original.len * @sizeOf(f32));
-                    allocator.free(original);
-                    vertices.chunks.items[chunk] = &.{};
-                    shading = try .init(scratch.allocator(), max_indices[chunk], cancellation);
+                    const fields = source[3 * @as(usize, base) ..][0 .. 3 * @as(usize, columns.vertex_counts.items[g])];
+                    const tris = indices.chunks.items[columns.index_chunk_indices.items[g]][columns.index_offsets.items[g]..][0..columns.index_counts.items[g]];
+                    const slot = try output.reserve(try shading.prepare(fields, base, tris));
+                    const offset = slot.offset / 6;
+                    try shading.write(fields, base, tris, slot.items, offset);
+                    columns.vertex_chunk_indices.items[g] = slot.chunk_index;
+                    columns.vertex_offsets.items[g] = offset;
+                    columns.vertex_counts.items[g] = @intCast(slot.items.len / 6);
                 }
-                const fields = source[3 * @as(usize, base) ..][0 .. 3 * @as(usize, columns.vertex_counts.items[g])];
-                const tris = indices.chunks.items[columns.index_chunk_indices.items[g]][columns.index_offsets.items[g]..][0..columns.index_counts.items[g]];
-                const slot = try output.reserve(try shading.prepare(fields, base, tris));
-                const offset = slot.offset / 6;
-                try shading.write(fields, base, tris, slot.items, offset);
-                columns.vertex_chunk_indices.items[g] = slot.chunk_index;
-                columns.vertex_offsets.items[g] = offset;
-                columns.vertex_counts.items[g] = @intCast(slot.items.len / 6);
             }
             vertices.deinit();
             vertices.* = output;
@@ -1157,62 +1161,114 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             const index_chunk_remap = try allocator.alloc(u32, indices.chunks.items.len);
             defer allocator.free(index_chunk_remap);
 
-            var masters: std.AutoHashMapUnmanaged(u64, usize) = .empty;
+            const RangeKey = struct {
+                v_chunk: u32,
+                v_offset: u32,
+                i_chunk: u32,
+                i_offset: u32,
+            };
+            const CompactedSlot = struct {
+                v_chunk: u32,
+                i_chunk: u32,
+                v_offset: u32,
+                v_count: u32,
+                i_offset: u32,
+                i_count: u32,
+            };
+            // Pre-pass: record every uploaded range referenced by at least one
+            // kept geometry so a dropped first-owner range is still compacted
+            // in ascending offset order before later geometries overwrite it.
+            var needed_ranges: std.AutoHashMapUnmanaged(RangeKey, void) = .empty;
+            defer needed_ranges.deinit(allocator);
+            for (0..geometry_count) |g| {
+                if (remap[g] == unused) continue;
+                try needed_ranges.put(allocator, .{
+                    .v_chunk = columns.vertex_chunk_indices.items[g],
+                    .v_offset = columns.vertex_offsets.items[g],
+                    .i_chunk = columns.index_chunk_indices.items[g],
+                    .i_offset = columns.index_offsets.items[g],
+                }, {});
+            }
+
+            var compacted_ranges: std.AutoHashMapUnmanaged(RangeKey, CompactedSlot) = .empty;
+            defer compacted_ranges.deinit(allocator);
+            var masters: std.AutoHashMapUnmanaged(u64, CompactedSlot) = .empty;
             defer masters.deinit(allocator);
             var kept: usize = 0;
             for (0..geometry_count) |g| {
-                if (remap[g] == unused) continue;
                 const vertex_chunk_index = columns.vertex_chunk_indices.items[g];
                 const index_chunk_index = columns.index_chunk_indices.items[g];
-                const vertex_chunk = vertex_data.chunks.items[vertex_chunk_index];
-                const index_chunk = indices.chunks.items[index_chunk_index];
                 const old_vertex = columns.vertex_offsets.items[g];
-                const value_count = @as(usize, columns.vertex_counts.items[g]) * vertex_stride;
-                // Only alias fully validated uploads. Keep each source item
-                // row so per-instance provenance survives compaction.
-                if (instancing) {
-                    const bytes = std.mem.sliceAsBytes(vertex_chunk[@as(usize, old_vertex) * vertex_stride ..][0..value_count]);
-                    const n = columns.index_counts.items[g];
-                    const entry = try masters.getOrPut(allocator, std.hash.Wyhash.hash(n, bytes));
-                    if (!entry.found_existing) {
-                        entry.value_ptr.* = kept;
-                    } else exact: {
-                        const master = entry.value_ptr.*;
-                        if (columns.vertex_counts.items[master] != columns.vertex_counts.items[g] or columns.index_counts.items[master] != n) break :exact;
-                        const base = columns.vertex_offsets.items[master];
-                        const data = vertex_data.chunks.items[columns.vertex_chunk_indices.items[master]][@as(usize, base) * vertex_stride ..][0..value_count];
-                        if (!std.mem.eql(u8, bytes, std.mem.sliceAsBytes(data))) break :exact;
-                        const tris = indices.chunks.items[columns.index_chunk_indices.items[master]][columns.index_offsets.items[master]..][0..n];
-                        for (tris, index_chunk[columns.index_offsets.items[g]..][0..n]) |l, r| if (l - base != r - old_vertex) break :exact;
-                        inline for (.{ "vertex_chunk_indices", "index_chunk_indices", "vertex_offsets", "vertex_counts", "index_offsets", "index_counts" }) |name| {
-                            @field(columns, name).items[kept] = @field(columns, name).items[master];
-                        }
-                        std.mem.copyForwards(f32, columns.bounds.items[6 * kept ..][0..6], columns.bounds.items[6 * g ..][0..6]);
-                        columns.item_ids.items[kept] = columns.item_ids.items[g];
-                        remap[g] = @intCast(kept);
-                        kept += 1;
-                        continue;
-                    }
-                }
-                const vertex_start = vertex_used[vertex_chunk_index];
-                std.debug.assert(vertex_start <= @as(usize, old_vertex) * vertex_stride);
-                std.mem.copyForwards(f32, vertex_chunk[vertex_start..][0..value_count], vertex_chunk[@as(usize, old_vertex) * vertex_stride ..][0..value_count]);
-                vertex_used[vertex_chunk_index] = vertex_start + value_count;
-                const new_vertex: u32 = @intCast(vertex_start / vertex_stride);
-                const index_count = columns.index_counts.items[g];
-                const index_start = index_used[index_chunk_index];
-                std.debug.assert(index_start <= columns.index_offsets.items[g]);
-                const moved = index_chunk[index_start..][0..index_count];
-                std.mem.copyForwards(u32, moved, index_chunk[columns.index_offsets.items[g]..][0..index_count]);
-                for (moved) |*corner| corner.* -= old_vertex - new_vertex;
-                index_used[index_chunk_index] = index_start + index_count;
+                const old_index = columns.index_offsets.items[g];
+                const range_key: RangeKey = .{
+                    .v_chunk = vertex_chunk_index,
+                    .v_offset = old_vertex,
+                    .i_chunk = index_chunk_index,
+                    .i_offset = old_index,
+                };
+                if (!needed_ranges.contains(range_key)) continue;
 
-                columns.vertex_chunk_indices.items[kept] = vertex_chunk_index;
-                columns.index_chunk_indices.items[kept] = index_chunk_index;
-                columns.vertex_offsets.items[kept] = new_vertex;
-                columns.vertex_counts.items[kept] = columns.vertex_counts.items[g];
-                columns.index_offsets.items[kept] = @intCast(index_start);
-                columns.index_counts.items[kept] = index_count;
+                const slot: CompactedSlot = if (compacted_ranges.get(range_key)) |existing|
+                    existing
+                else resolve: {
+                    const vertex_chunk = vertex_data.chunks.items[vertex_chunk_index];
+                    const index_chunk = indices.chunks.items[index_chunk_index];
+                    const v_count = columns.vertex_counts.items[g];
+                    const value_count = @as(usize, v_count) * vertex_stride;
+                    const index_count = columns.index_counts.items[g];
+                    // Only alias fully validated uploads. Keep each source item
+                    // row so per-instance provenance survives compaction.
+                    if (instancing) {
+                        const bytes = std.mem.sliceAsBytes(vertex_chunk[@as(usize, old_vertex) * vertex_stride ..][0..value_count]);
+                        const entry = try masters.getOrPut(allocator, std.hash.Wyhash.hash(index_count, bytes));
+                        if (entry.found_existing) exact: {
+                            const master = entry.value_ptr.*;
+                            if (master.v_count != v_count or master.i_count != index_count) break :exact;
+                            const base = master.v_offset;
+                            const data = vertex_data.chunks.items[master.v_chunk][@as(usize, base) * vertex_stride ..][0..value_count];
+                            if (!std.mem.eql(u8, bytes, std.mem.sliceAsBytes(data))) break :exact;
+                            const tris = indices.chunks.items[master.i_chunk][master.i_offset..][0..index_count];
+                            for (tris, index_chunk[old_index..][0..index_count]) |l, r| if (l - base != r - old_vertex) break :exact;
+                            try compacted_ranges.put(allocator, range_key, master);
+                            break :resolve master;
+                        }
+                    }
+                    const vertex_start = vertex_used[vertex_chunk_index];
+                    std.debug.assert(vertex_start <= @as(usize, old_vertex) * vertex_stride);
+                    std.mem.copyForwards(f32, vertex_chunk[vertex_start..][0..value_count], vertex_chunk[@as(usize, old_vertex) * vertex_stride ..][0..value_count]);
+                    vertex_used[vertex_chunk_index] = vertex_start + value_count;
+                    const new_vertex: u32 = @intCast(vertex_start / vertex_stride);
+                    const index_start = index_used[index_chunk_index];
+                    std.debug.assert(index_start <= old_index);
+                    const moved = index_chunk[index_start..][0..index_count];
+                    std.mem.copyForwards(u32, moved, index_chunk[old_index..][0..index_count]);
+                    for (moved) |*corner| corner.* -= old_vertex - new_vertex;
+                    index_used[index_chunk_index] = index_start + index_count;
+
+                    const created: CompactedSlot = .{
+                        .v_chunk = vertex_chunk_index,
+                        .i_chunk = index_chunk_index,
+                        .v_offset = new_vertex,
+                        .v_count = v_count,
+                        .i_offset = @intCast(index_start),
+                        .i_count = index_count,
+                    };
+                    if (instancing) {
+                        const bytes = std.mem.sliceAsBytes(vertex_chunk[vertex_start..][0..value_count]);
+                        const h = std.hash.Wyhash.hash(index_count, bytes);
+                        if (!masters.contains(h)) try masters.put(allocator, h, created);
+                    }
+                    try compacted_ranges.put(allocator, range_key, created);
+                    break :resolve created;
+                };
+
+                if (remap[g] == unused) continue;
+                columns.vertex_chunk_indices.items[kept] = slot.v_chunk;
+                columns.index_chunk_indices.items[kept] = slot.i_chunk;
+                columns.vertex_offsets.items[kept] = slot.v_offset;
+                columns.vertex_counts.items[kept] = slot.v_count;
+                columns.index_offsets.items[kept] = slot.i_offset;
+                columns.index_counts.items[kept] = slot.i_count;
                 std.mem.copyForwards(f32, columns.bounds.items[6 * kept ..][0..6], columns.bounds.items[6 * g ..][0..6]);
                 columns.item_ids.items[kept] = columns.item_ids.items[g];
                 remap[g] = @intCast(kept);
@@ -2134,6 +2190,9 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             defer temp_instances.deinit(abi_allocator);
             var shared_geometry: std.AutoHashMapUnmanaged(SharedGeometryKey, u32) = .empty;
             defer shared_geometry.deinit(abi_allocator);
+            // Content-addressed structural instancing for unmapped identical solids.
+            var structural_geometry: std.AutoHashMapUnmanaged(usize, u32) = .empty;
+            defer structural_geometry.deinit(abi_allocator);
             // Reference fields must never alias an ordinary producer's entry.
             // This rare upload table stores geometry, not source approval.
             var reference_geometry: std.AutoHashMapUnmanaged(SharedGeometryKey, u32) = .empty;
@@ -2214,12 +2273,20 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             const previous_cache = pure.extrude_cache;
             // WASM has no caller for it, and must not carry the code.
             const instancing = threaded and context.execution.instancing;
+            const prev_structural_enabled = preparation.structural_meshes.enabled.load(.acquire);
+            const enable_structural = !streaming and instancing and batch == null;
+            if (enable_structural) {
+                preparation.structural_meshes.enabled.store(true, .release);
+            }
             const cache = if (instancing and batch == null) abi_allocator.create(pure.ExtrudeCache) catch null else null;
             if (cache) |c| c.* = .{ .allocator = abi_allocator };
             pure.extrude_cache = cache;
             const previous_cancellation = planar_boolean.cancellation;
             planar_boolean.cancellation = cancellation;
             defer {
+                if (enable_structural) {
+                    preparation.structural_meshes.enabled.store(prev_structural_enabled, .release);
+                }
                 planar_boolean.cancellation = previous_cancellation;
                 pure.extrude_cache = previous_cache;
                 if (cache) |c| {
@@ -2448,14 +2515,25 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                             break :upload error.IncompleteGeometry;
                         break :reference @as(?u64, path.source_map_id);
                     } else @as(?u64, null);
-                    const can_share = reference_map != null or (!marked and group.representation_map_id != null and rigid and map_rigid and
+                    const can_share_structural = !marked and group.structural_master != null and
+                        rigid and map_rigid and !has_host_openings and
+                        !materials.colors.by_face.contains(group.item_id);
+                    const structural_key: usize = if (group.structural_master) |m| @intFromPtr(m) else 0;
+                    const can_share_map = reference_map != null or (!marked and group.representation_map_id != null and rigid and map_rigid and
                         !has_host_openings);
+                    const can_share = can_share_map or can_share_structural;
                     const shared_key: SharedGeometryKey = .{
                         .representation_map_id = reference_map orelse group.representation_map_id orelse 0,
                         .item_id = group.item_id,
                     };
                     const sharing = if (reference_map != null) &reference_geometry else &shared_geometry;
-                    const cached_geometry = if (can_share) sharing.get(shared_key) else null;
+                    const cached_geometry = if (can_share_structural)
+                        structural_geometry.get(structural_key)
+                    else if (can_share_map)
+                        sharing.get(shared_key)
+                    else
+                        null;
+                    const structural_alias = can_share_structural and cached_geometry != null;
 
                     const instance_matrix = if (localize_map or retained_map) combined else if (placement_rigid) group.placement_transform else mapping.Mat4.identity();
                     const measurement = measurements[group_ordinal];
@@ -2474,7 +2552,39 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                         if (group_item) |item| item.isType("IFCEXTRUDEDAREASOLID") or (item.isType("IFCBOOLEANRESULT") and try geom.directSourceSelection(scratch, geom_file, product, item, report != null and opts.scopes.analytical and geom_scope.isSpace(geom_file, product.type_name)) != null) else false;
                     if (placement_owed and (marked or can_share)) break :upload error.IncompleteGeometry;
                     var geometry_index: u32 = undefined;
-                    if (cached_geometry) |cached| {
+                    if (structural_alias) {
+                        // Reuse the master's uploaded vertex/index buffers without
+                        // allocating or copying geometry data, while keeping a
+                        // lightweight per-item row so per-instance provenance
+                        // (`geometry_representation_item_ids`) survives intact.
+                        const master_g = cached_geometry.?;
+                        if (geometry_vertex_offsets.items.len >= std.math.maxInt(u32))
+                            return error.GeometryTooLarge;
+                        geometry_index = @intCast(geometry_vertex_offsets.items.len);
+                        try appendChecked(u32, abi_allocator, &geometry_vertex_chunk_indices, geometry_vertex_chunk_indices.items[master_g]);
+                        try appendChecked(u32, abi_allocator, &geometry_index_chunk_indices, geometry_index_chunk_indices.items[master_g]);
+                        try appendChecked(u32, abi_allocator, &geometry_vertex_offsets, geometry_vertex_offsets.items[master_g]);
+                        try appendChecked(u32, abi_allocator, &geometry_vertex_counts, geometry_vertex_counts.items[master_g]);
+                        try appendChecked(u32, abi_allocator, &geometry_index_offsets, geometry_index_offsets.items[master_g]);
+                        try appendChecked(u32, abi_allocator, &geometry_index_counts, geometry_index_counts.items[master_g]);
+                        try appendChecked(u64, abi_allocator, &representation_item_ids, group.item_id);
+                        const master_prec = geometry_precision.items[master_g];
+                        try appendChecked(RenderPrecision, abi_allocator, &geometry_precision, .{
+                            .error_bound = if (measured != null) .{ .source = .{ 0, 0, 0 } } else .none,
+                            .holed_extrusion = holed_extrusion,
+                            .faceted = group.faceted,
+                            .oblique_extrusion = group.mesh.oblique,
+                            .upload_loss = master_prec.upload_loss,
+                            .minimum_altitude = master_prec.minimum_altitude,
+                            .magnitude = master_prec.magnitude,
+                        });
+                        inline for (0..6) |axis| try appendChecked(
+                            f32,
+                            abi_allocator,
+                            &geometry_bounds,
+                            geometry_bounds.items[6 * @as(usize, master_g) + axis],
+                        );
+                    } else if (cached_geometry) |cached| {
                         geometry_index = cached;
                     } else {
                         if (geometry_vertex_offsets.items.len >= std.math.maxInt(u32))
@@ -2584,8 +2694,11 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                                 renderFloat(local_bounds[axis], null) catch |err| break :upload err,
                             );
                         }
-                        if (can_share) {
-                            try product_shared_inserts.append(abi_allocator, .{ .reference = reference_map != null, .key = shared_key });
+                        if (can_share_structural) {
+                            try product_shared_inserts.append(abi_allocator, .{ .structural = structural_key });
+                            try structural_geometry.put(abi_allocator, structural_key, geometry_index);
+                        } else if (can_share_map) {
+                            try product_shared_inserts.append(abi_allocator, if (reference_map != null) .{ .reference = shared_key } else .{ .shared = shared_key });
                             try sharing.put(abi_allocator, shared_key, geometry_index);
                         }
                     }
@@ -2738,9 +2851,11 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                         return sourceFailure(report, err);
                     temp_instances.shrinkRetainingCapacity(product_instance_start);
                     source_markers.rollback(marker_start);
-                    for (product_shared_inserts.items) |inserted| {
-                        _ = (if (inserted.reference) &reference_geometry else &shared_geometry).remove(inserted.key);
-                    }
+                    for (product_shared_inserts.items) |inserted| switch (inserted) {
+                        .shared => |k| _ = shared_geometry.remove(k),
+                        .reference => |k| _ = reference_geometry.remove(k),
+                        .structural => |k| _ = structural_geometry.remove(k),
+                    };
                     // Drop every column of this product's uploads, including a
                     // partially appended one, so later uploads stay aligned,
                     // and reclaim their reservations before later products.

@@ -9,6 +9,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const IfcFile = @import("../parser/ifc_file.zig").IfcFile;
 const mesh_cache_mod = @import("mesh_cache.zig");
+const structural_cache_mod = @import("structural_cache.zig");
 const void_graph = @import("void_graph.zig");
 const quality = @import("curve_quality.zig");
 
@@ -17,6 +18,7 @@ pub const PreparationContext = struct {
     openings: void_graph.OpeningsIndex,
     projections: void_graph.Projections = .{},
     map_meshes: mesh_cache_mod.MapMeshCache,
+    structural_meshes: structural_cache_mod.StructuralCache = .empty,
     strict_unit_scale: ?f64 = null,
     linear_placement: @import("mapping.zig").LinearPlacementCache = .{},
     /// Fixed at construction. Changing this while retaining cache entries is invalid.
@@ -61,10 +63,15 @@ pub const PreparationContext = struct {
                 file,
                 cache_budget_bytes,
             ),
+            .structural_meshes = structural_cache_mod.StructuralCache.initWithBudget(
+                allocator,
+                cache_budget_bytes,
+            ),
         };
     }
 
     pub fn deinit(self: *PreparationContext) void {
+        self.structural_meshes.deinit();
         self.map_meshes.deinit();
         void_graph.deinitOpeningsIndex(&self.openings, self.allocator);
         self.projections.deinit(self.allocator);

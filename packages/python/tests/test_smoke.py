@@ -1303,3 +1303,84 @@ def test_wave1_geometry_alignment_tapered_openings_and_instancing(tmp_path):
         a, b, c = (mesh.vertices[mesh.triangles[:, k]].astype(float) for k in range(3))
         vol = ((b[:, [1, 2, 0]] * c[:, [2, 0, 1]] - b[:, [2, 0, 1]] * c[:, [1, 2, 0]]) * a).sum() / 6
         assert abs(vol - 0.8) < 1e-3
+
+
+def test_wave2_autoinstancing_and_spatial_holes(tmp_path):
+    pytest.importorskip("numpy")
+    E, Ref = slopifc.Enumeration, slopifc.Ref
+
+    # #123: hole inside another hole among 90 and 200 holes classifies as overlapping_holes/model.
+    for count in (90, 200):
+        m = slopifc.create("IFC4X3_ADD2")
+        body = Ref(m.bootstrap("case").created_ids.bootstrap.body_context)
+        with m.transaction() as tx:
+            new = lambda kind, *a: Ref(tx.create_typed(kind, a))
+            def square(x, y, size):
+                pts = [new("IfcCartesianPoint", [float(a), float(b)]) for a, b in ((x, y), (x + size, y), (x + size, y + size), (x, y + size))]
+                return new("IfcPolyline", [*pts, pts[0]])
+            holes = [square(2 * (i % 16) + 0.5, 2 * (i // 16) + 0.5, 1) for i in range(count)] + [square(0.75, 0.75, 0.5)]
+            prof = new("IfcArbitraryProfileDefWithVoids", E("AREA"), None, square(-1, -1, 40), holes)
+            solid = new("IfcExtrudedAreaSolid", prof, None, new("IfcDirection", [0.0, 0.0, 1.0]), 0.1)
+            shape = new("IfcProductDefinitionShape", None, None, [new("IfcShapeRepresentation", body, "Body", "SweptSolid", [solid])])
+            new("IfcSlab", slopifc.generate_global_id(), None, None, None, None, None, shape, None, None)
+        p = tmp_path / f"123_{count}.ifc"
+        m.save(p)
+        m.close()
+        with slopifc.open(p) as f:
+            g = f.prepare_geometry(slopifc.GeometryOptions(diagnostics="best_effort", diagnostic_capacity=9))
+            assert len(g.instance_mesh(0).triangles) == 12
+            assert [(r["reason"], r["detail"], r["origin"]) for r in g.report["records"]] == [
+                ("profile_void_fallback", "overlapping_holes", "model")
+            ]
+
+    # #90 (holes): 2,000 round holes in a 50x40 slab prepare cleanly with zero diagnostics.
+    cols, rows = 50, 40
+    m = slopifc.create("IFC4")
+    boot = m.bootstrap("P", spatial={"site": "S", "building": "B", "storey": "G"}).created_ids.bootstrap
+    with m.transaction() as tx:
+        new = lambda kind, *a: Ref(tx.create_typed(kind, a))
+        pt = lambda *c: new("IfcCartesianPoint", [float(v) for v in c])
+        x, y = cols / 2, rows / 2
+        corners = [pt(0, 0), pt(x, 0), pt(x, y), pt(0, y)]
+        circles = [new("IfcCircle", new("IfcAxis2Placement2D", pt(i % cols / 2 + 0.25, i // cols / 2 + 0.25), None), 0.125)
+                   for i in range(cols * rows)]
+        prof = new("IfcArbitraryProfileDefWithVoids", E("AREA"), None, new("IfcPolyline", [*corners, corners[0]]), circles)
+        solid = new("IfcExtrudedAreaSolid", prof, None, new("IfcDirection", [0.0, 0.0, 1.0]), 0.25)
+        shape = new("IfcProductDefinitionShape", None, None, [new("IfcShapeRepresentation", Ref(boot.body_context), "Body", "SweptSolid", [solid])])
+        place = new("IfcLocalPlacement", None, new("IfcAxis2Placement3D", pt(0, 0, 0), None, None))
+        slab = new("IfcSlab", slopifc.generate_global_id(), None, "Slab", None, None, place, shape, None, None)
+        new("IfcRelContainedInSpatialStructure", slopifc.generate_global_id(), None, None, None, [slab], Ref(boot.storey))
+    p = tmp_path / "90_2000_holes.ifc"
+    m.save(p)
+    m.close()
+    with slopifc.open(p) as f:
+        g = f.prepare_geometry(slopifc.GeometryOptions(diagnostics="strict"))
+        assert len(g.instances) == 1
+        assert len(g.instance_mesh(0).triangles) > 200_000
+
+    # Structural auto-instancing: 40 unmapped circular columns with distant Solid.Position share 1 master
+    # while keeping all 40 distinct source representation_item_ids.
+    m = slopifc.create("IFC4")
+    boot = m.bootstrap("P", spatial={"site": "S", "building": "B", "storey": "G"}).created_ids.bootstrap
+    with m.transaction() as tx:
+        new = lambda kind, *a: Ref(tx.create_typed(kind, a))
+        pt = lambda *c: new("IfcCartesianPoint", [float(v) for v in c])
+        zdir = new("IfcDirection", [0.0, 0.0, 1.0])
+        origin_pl = new("IfcLocalPlacement", None, new("IfcAxis2Placement3D", pt(0, 0, 0), None, None))
+        cols_ent = []
+        for i in range(40):
+            prof = new("IfcCircleProfileDef", E("AREA"), None, None, 0.25)
+            pos = new("IfcAxis2Placement3D", pt(500_000.0 + i * 2.0, 500_000.0, 0.0), None, None)
+            solid = new("IfcExtrudedAreaSolid", prof, pos, zdir, 3.0)
+            shape = new("IfcProductDefinitionShape", None, None, [new("IfcShapeRepresentation", Ref(boot.body_context), "Body", "SweptSolid", [solid])])
+            cols_ent.append(new("IfcColumn", slopifc.generate_global_id(), None, f"C{i}", None, None, origin_pl, shape, None, None))
+        new("IfcRelContainedInSpatialStructure", slopifc.generate_global_id(), None, None, None, cols_ent, Ref(boot.storey))
+    p = tmp_path / "structural_autoinstance.ifc"
+    m.save(p)
+    m.close()
+    with slopifc.open(p) as f:
+        g = f.prepare_geometry(slopifc.GeometryOptions(diagnostics="strict"), workers=4, implicit_instancing=True)
+        assert len(g.instances) == 40
+        assert len(g.geometries) == 1
+        assert len(g.batches) == 1
+        assert len(set(g.instances.representation_item_ids.tolist())) == 40
