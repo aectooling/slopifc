@@ -538,12 +538,23 @@ fn segmentStations(r: *Reader, solid: Entity, radius: f64, quality: ?quality_mod
         const next_cursor = cursor.addReal(s.domain);
         const start = if (open_start) cursor else DD.max(parameters[0], cursor);
         const end = if (open_end) next_cursor else DD.min(parameters[1], next_cursor);
-        const included = DD.cmp(end, start) == .gt or
-            (open_end and DD.cmp(cursor, parameters[0]) != .lt) or
-            (open_start and DD.cmp(next_cursor, parameters[1]) != .gt and DD.cmp(cursor, parameters[1]) == .lt);
+        const tol = 4 * std.math.floatEps(f64) * @max(1.0, @abs(next_cursor.value()));
+        const can_snap = s.domain > 2 * tol;
+        const included = if (can_snap)
+            DD.sub(end, start).value() > tol
+        else
+            DD.cmp(end, start) == .gt or
+                (open_end and DD.cmp(cursor, parameters[0]) != .lt) or
+                (open_start and DD.cmp(next_cursor, parameters[1]) != .gt and DD.cmp(cursor, parameters[1]) == .lt);
         if (included) {
-            const lo = if (open_start or DD.cmp(parameters[0], cursor) != .gt) @as(f64, 0) else std.math.clamp(DD.sub(start, cursor).value() / s.domain, 0, 1);
-            const hi = if (open_end or DD.cmp(parameters[1], next_cursor) != .lt) @as(f64, 1) else std.math.clamp(DD.sub(end, cursor).value() / s.domain, 0, 1);
+            const lo = if (open_start or DD.cmp(parameters[0], cursor) != .gt or (can_snap and DD.sub(start, cursor).value() <= tol))
+                @as(f64, 0)
+            else
+                std.math.clamp(DD.sub(start, cursor).value() / s.domain, 0, 1);
+            const hi = if (open_end or DD.cmp(parameters[1], next_cursor) != .lt or (can_snap and DD.sub(next_cursor, end).value() <= tol))
+                @as(f64, 1)
+            else
+                std.math.clamp(DD.sub(end, cursor).value() / s.domain, 0, 1);
             if (s.spline) |sp| {
                 const Curve = @import("nurbs.zig").Curve;
                 const trim_lo = if (sp.reversed) sp.param(hi) else sp.param(lo);
@@ -1051,5 +1062,37 @@ test "composite B-spline rail uses analytic knot domain, exact join tangents, qu
         }
         try std.testing.expectApproxEqAbs(case[1], min_x, 0.05);
         try std.testing.expectApproxEqAbs(case[2], max_x, 0.05);
+    }
+    // 7) Ordinary decimal trim boundaries (e.g. 1.0 + 0.1 vs 1.1, 1.0 + 0.2 vs 1.2) snap f64 representation residuals
+    //    instead of creating zero-length slivers on adjacent segments.
+    inline for (.{
+        .{ "0.1", "1.,1.1", @as(f32, 2.0), @as(f32, 10.0) },
+        .{ "0.2", "1.,1.2", @as(f32, 2.0), @as(f32, 10.0) },
+        .{ "0.2", "1.2,1.5", @as(f32, 10.0), @as(f32, 10.6) },
+    }) |case| {
+        const src = @import("../testing/step_fixture.zig").document("IFC4", &.{
+            "#1=IFCCARTESIANPOINT((0.,0.,0.));#2=IFCCARTESIANPOINT((2.,0.,0.));",
+            "#3=IFCCARTESIANPOINT((6.,0.,0.));#4=IFCCARTESIANPOINT((10.,0.,0.));#11=IFCCARTESIANPOINT((12.,0.,0.));",
+            "#5=IFCPOLYLINE((#1,#2));#6=IFCCOMPOSITECURVESEGMENT(.CONTINUOUS.,.T.,#5);",
+            "#7=IFCBSPLINECURVEWITHKNOTS(2,(#2,#3,#4),.UNSPECIFIED.,.F.,.F.,(3,3),(0.," ++ case[0] ++ "),.UNSPECIFIED.);",
+            "#8=IFCCOMPOSITECURVESEGMENT(.CONTINUOUS.,.T.,#7);",
+            "#12=IFCPOLYLINE((#4,#11));#13=IFCCOMPOSITECURVESEGMENT(.DISCONTINUOUS.,.T.,#12);",
+            "#9=IFCCOMPOSITECURVE((#6,#8,#13),.F.);",
+            "#10=IFCSWEPTDISKSOLID(#9,0.02,$," ++ case[1] ++ ");",
+        });
+        var file = try parser.parseBytes(a, src, "composite-spline-decimal-trim.ifc");
+        defer file.deinit();
+        var issues: diag.Issues = .{};
+        var result = (try build(&file, a, a, file.byId(10).?, .identity(), null, false, &issues)).?;
+        defer result.mesh.deinit();
+        try std.testing.expect(!issues.incomplete());
+        var min_x: f32 = std.math.inf(f32);
+        var max_x: f32 = -std.math.inf(f32);
+        for (0..result.mesh.nv) |i| {
+            min_x = @min(min_x, result.mesh.verts[i * 3]);
+            max_x = @max(max_x, result.mesh.verts[i * 3]);
+        }
+        try std.testing.expectApproxEqAbs(case[2], min_x, 0.05);
+        try std.testing.expectApproxEqAbs(case[3], max_x, 0.05);
     }
 }
