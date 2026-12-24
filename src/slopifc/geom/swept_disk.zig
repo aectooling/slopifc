@@ -470,38 +470,80 @@ fn splineStations(r: *Reader, solid: Entity, rail: Entity, radius: f64, quality:
     }
 }
 
+/// Double-double accumulator for composite curve parameter domains so tiny
+/// knot intervals (e.g. 1e-17 after a unit line) are not lost to f64 rounding.
+const DD = struct {
+    hi: f64,
+    lo: f64 = 0,
+
+    fn twoSum(a: f64, b: f64) DD {
+        const s = a + b;
+        const v = s - a;
+        return .{ .hi = s, .lo = (a - (s - v)) + (b - v) };
+    }
+    fn addReal(a: DD, b: f64) DD {
+        const s = twoSum(a.hi, b);
+        return twoSum(s.hi, s.lo + a.lo);
+    }
+    fn sub(a: DD, b: DD) DD {
+        const s = twoSum(a.hi, -b.hi);
+        const t = twoSum(a.lo, -b.lo);
+        const c = twoSum(s.hi, s.lo + t.hi);
+        return twoSum(c.hi, c.lo + t.lo);
+    }
+    fn cmp(a: DD, b: DD) std.math.Order {
+        const d = sub(a, b);
+        const v = d.hi + d.lo;
+        return if (v < 0) .lt else if (v > 0) .gt else .eq;
+    }
+    fn min(a: DD, b: DD) DD {
+        return if (cmp(a, b) == .lt) a else b;
+    }
+    fn max(a: DD, b: DD) DD {
+        return if (cmp(a, b) == .gt) a else b;
+    }
+    fn value(a: DD) f64 {
+        return a.hi + a.lo;
+    }
+};
+
 fn segmentStations(r: *Reader, solid: Entity, radius: f64, quality: ?quality_mod.Resolved, stations: *std.ArrayListUnmanaged(Station)) Error!void {
     const segments = r.segments.items;
     if (segments.len == 0) return r.bad(solid.id, .too_few_points);
-    var domain: f64 = 0;
+    var domain: DD = .{ .hi = 0 };
     for (segments, 0..) |s, i| {
         if (i > 0 and vec.distance(segments[i - 1].b, s.a) > r.join_tolerance) return r.bad(solid.id, .disconnected_directrix);
         if (s.arc) |c| if (vec.length(c.x) <= radius) return r.bad(solid.id, .bend_radius);
-        domain += s.domain;
+        domain = domain.addReal(s.domain);
     }
-    var parameters = [2]f64{ 0, domain };
-    const whole = wholeRailInDegrees(r, solid, domain);
+    if (!std.math.isFinite(domain.hi) or !std.math.isFinite(domain.lo)) return r.bad(solid.id, .invalid_dimension);
+    var parameters = [2]DD{ .{ .hi = 0 }, domain };
+    const whole = wholeRailInDegrees(r, solid, domain.value());
     // The rail is certain, but the file does not say so in its own units.
     if (whole) diag.noteDetail(r.issues, .invalid_geometry, .invalid_attribute, solid.id);
     if (!whole) for (solid.args[3..5], 0..) |arg, i| {
         if (arg.value == .omitted) {
             if (std.ascii.startsWithIgnoreCase(r.file.header.schemaName() orelse "", "IFC2X3")) return r.bad(solid.id, .invalid_attribute);
-        } else parameters[i] = arg.value.asReal() orelse return r.bad(solid.id, .invalid_attribute);
-        if (!std.math.isFinite(parameters[i]) or parameters[i] < 0 or parameters[i] > domain + 1e-9) return r.bad(solid.id, .invalid_attribute);
-        parameters[i] = @min(parameters[i], domain);
+        } else {
+            const v = arg.value.asReal() orelse return r.bad(solid.id, .invalid_attribute);
+            if (!std.math.isFinite(v) or v < 0 or DD.sub(.{ .hi = v }, domain).value() > 1e-9) return r.bad(solid.id, .invalid_attribute);
+            parameters[i] = DD.min(.{ .hi = v }, domain);
+        }
     };
-    if (parameters[0] >= parameters[1]) return r.bad(solid.id, .invalid_attribute);
+    if (DD.cmp(parameters[0], parameters[1]) != .lt) return r.bad(solid.id, .invalid_attribute);
     const open_start = whole or solid.args[3].value == .omitted;
     const open_end = whole or solid.args[4].value == .omitted;
-    var cursor: f64 = 0;
+    var cursor: DD = .{ .hi = 0 };
     for (segments) |s| {
-        const next_cursor = cursor + s.domain;
-        const start = if (open_start) cursor else @max(parameters[0], cursor);
-        const end = if (open_end) next_cursor else @min(parameters[1], next_cursor);
-        const included = end > start or (open_end and cursor >= parameters[0]) or (open_start and next_cursor <= parameters[1] and cursor < parameters[1]);
+        const next_cursor = cursor.addReal(s.domain);
+        const start = if (open_start) cursor else DD.max(parameters[0], cursor);
+        const end = if (open_end) next_cursor else DD.min(parameters[1], next_cursor);
+        const included = DD.cmp(end, start) == .gt or
+            (open_end and DD.cmp(cursor, parameters[0]) != .lt) or
+            (open_start and DD.cmp(next_cursor, parameters[1]) != .gt and DD.cmp(cursor, parameters[1]) == .lt);
         if (included) {
-            const lo = if (open_start or parameters[0] <= cursor) @as(f64, 0) else (start - cursor) / s.domain;
-            const hi = if (open_end or parameters[1] >= next_cursor) @as(f64, 1) else (end - cursor) / s.domain;
+            const lo = if (open_start or DD.cmp(parameters[0], cursor) != .gt) @as(f64, 0) else std.math.clamp(DD.sub(start, cursor).value() / s.domain, 0, 1);
+            const hi = if (open_end or DD.cmp(parameters[1], next_cursor) != .lt) @as(f64, 1) else std.math.clamp(DD.sub(end, cursor).value() / s.domain, 0, 1);
             if (s.spline) |sp| {
                 const Curve = @import("nurbs.zig").Curve;
                 const trim_lo = if (sp.reversed) sp.param(hi) else sp.param(lo);
@@ -568,7 +610,7 @@ fn segmentStations(r: *Reader, solid: Entity, radius: f64, quality: ?quality_mod
                 }
             }
         }
-        cursor += s.domain;
+        cursor = next_cursor;
     }
 }
 
@@ -974,15 +1016,26 @@ test "composite B-spline rail uses analytic knot domain, exact join tangents, qu
         try std.testing.expect(try build(&file, a, a, file.byId(12).?, .identity(), null, false, &issues) == null);
         try std.testing.expect(issues.has(.invalid_geometry));
     }
-    // 6) Tiny-domain spline [0, 1e-17] following a unit-domain line (cursor + domain == cursor in f64) is not skipped when untrimmed.
-    {
+    // 6) Tiny-domain spline [0, 1e-17] following a unit-domain line:
+    //    untrimmed ($,$), open-ended (1.,$), and explicit trim (1.,1.5) with a trailing unit line all include the spline accurately.
+    inline for (.{
+        .{ "$,$", @as(f32, 0.0), @as(f32, 10.0), false },
+        .{ "1.,$", @as(f32, 2.0), @as(f32, 10.0), false },
+        .{ "1.,1.5", @as(f32, 2.0), @as(f32, 11.0), true },
+    }) |case| {
+        const tail = if (case[3])
+            "#11=IFCCARTESIANPOINT((12.,0.,0.));#12=IFCPOLYLINE((#4,#11));#13=IFCCOMPOSITECURVESEGMENT(.DISCONTINUOUS.,.T.,#12);"
+        else
+            "";
+        const segs = if (case[3]) "(#6,#8,#13)" else "(#6,#8)";
+        const mid_trans = if (case[3]) ".CONTINUOUS." else ".DISCONTINUOUS.";
         const src = @import("../testing/step_fixture.zig").document("IFC4", &.{
             "#1=IFCCARTESIANPOINT((0.,0.,0.));#2=IFCCARTESIANPOINT((2.,0.,0.));",
             "#3=IFCCARTESIANPOINT((6.,0.,0.));#4=IFCCARTESIANPOINT((10.,0.,0.));",
             "#5=IFCPOLYLINE((#1,#2));#6=IFCCOMPOSITECURVESEGMENT(.CONTINUOUS.,.T.,#5);",
             "#7=IFCBSPLINECURVEWITHKNOTS(2,(#2,#3,#4),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.E-17),.UNSPECIFIED.);",
-            "#8=IFCCOMPOSITECURVESEGMENT(.DISCONTINUOUS.,.T.,#7);#9=IFCCOMPOSITECURVE((#6,#8),.F.);",
-            "#10=IFCSWEPTDISKSOLID(#9,0.02,$,$,$);",
+            "#8=IFCCOMPOSITECURVESEGMENT(" ++ mid_trans ++ ",.T.,#7);" ++ tail ++ "#9=IFCCOMPOSITECURVE(" ++ segs ++ ",.F.);",
+            "#10=IFCSWEPTDISKSOLID(#9,0.02,$," ++ case[0] ++ ");",
         });
         var file = try parser.parseBytes(a, src, "composite-spline-tiny-domain.ifc");
         defer file.deinit();
@@ -990,8 +1043,13 @@ test "composite B-spline rail uses analytic knot domain, exact join tangents, qu
         var result = (try build(&file, a, a, file.byId(10).?, .identity(), null, false, &issues)).?;
         defer result.mesh.deinit();
         try std.testing.expect(!issues.incomplete());
+        var min_x: f32 = std.math.inf(f32);
         var max_x: f32 = -std.math.inf(f32);
-        for (0..result.mesh.nv) |i| max_x = @max(max_x, result.mesh.verts[i * 3]);
-        try std.testing.expectApproxEqAbs(@as(f32, 10.0), max_x, 0.05);
+        for (0..result.mesh.nv) |i| {
+            min_x = @min(min_x, result.mesh.verts[i * 3]);
+            max_x = @max(max_x, result.mesh.verts[i * 3]);
+        }
+        try std.testing.expectApproxEqAbs(case[1], min_x, 0.05);
+        try std.testing.expectApproxEqAbs(case[2], max_x, 0.05);
     }
 }
