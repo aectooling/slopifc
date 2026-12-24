@@ -211,7 +211,17 @@ fn halfSpace(a: A, budget: *Budget, file: *File, item: Entity, box: planar.Box, 
     const top = try a.alloc(V, outline.len);
     // The material lies against the normal, up the axis or down.
     const up: f64 = if (slope > 0) -1 else 1;
-    var far = reach;
+    var far: f64 = if (points != null) blk: {
+        var limit_z: f64 = -std.math.inf(f64);
+        const z_axis = axisZ(&frame);
+        const f_origin = axisOrigin(&frame);
+        for (0..8) |corner| {
+            var p: V = undefined;
+            for (&p, 0..) |*x, i| x.* = if (corner >> @intCast(i) & 1 == 0) box.lo[i] else box.hi[i];
+            limit_z = @max(limit_z, up * v.dot(v.sub(p, f_origin), z_axis));
+        }
+        break :blk limit_z + @max(1.0, @abs(limit_z) * 1e-6);
+    } else reach;
     for (outline, base) |xy, *p| {
         const foot = frame.transformPoint(.{ xy[0], xy[1], 0 });
         p.* = .{ xy[0], xy[1], v.dot(normal, v.sub(origin, foot)) / slope };

@@ -22,11 +22,28 @@ fn unit(v: V) ?V {
     return if (std.math.isFinite(length) and length > 0) vec.scale(scaled, 1 / length) else null;
 }
 
+const SplineSeg = struct {
+    curve: @import("nurbs.zig").Curve,
+    u0: f64,
+    u1: f64,
+    start_tangent: V,
+    end_tangent: V,
+    reversed: bool = false,
+    id: u64,
+
+    fn param(sp: SplineSeg, t: f64) f64 {
+        if (t <= 0) return if (sp.reversed) sp.u1 else sp.u0;
+        if (t >= 1) return if (sp.reversed) sp.u0 else sp.u1;
+        return if (sp.reversed) sp.u1 - t * (sp.u1 - sp.u0) else sp.u0 + t * (sp.u1 - sp.u0);
+    }
+};
+
 const Segment = struct {
     a: V,
     b: V,
     // Circle: centre, initial radius vector, oriented unit normal and span.
     arc: ?struct { center: V, x: V, normal: V, span: f64 } = null,
+    spline: ?SplineSeg = null,
     domain: f64 = 1,
 
     fn point(s: Segment, t: f64) V {
@@ -34,19 +51,33 @@ const Segment = struct {
             const angle = c.span * t;
             return vec.add(c.center, vec.add(vec.scale(c.x, @cos(angle)), vec.scale(vec.cross(c.normal, c.x), @sin(angle))));
         }
+        if (s.spline) |sp| {
+            const u = sp.param(t);
+            return sp.curve.on(sp.curve.basis.find(u), u).point;
+        }
         return vec.add(s.a, vec.scale(vec.sub(s.b, s.a), t));
     }
-    fn tangent(s: Segment, t: f64) V {
+    fn tangent(s: Segment, t: f64) ?V {
         if (s.arc) |c| {
             const angle = c.span * t;
-            return unit(vec.add(vec.scale(c.x, -@sin(angle)), vec.scale(vec.cross(c.normal, c.x), @cos(angle)))).?;
+            return unit(vec.add(vec.scale(c.x, -@sin(angle)), vec.scale(vec.cross(c.normal, c.x), @cos(angle))));
         }
-        return unit(vec.sub(s.b, s.a)).?;
+        if (s.spline) |sp| {
+            if (t <= 0) return if (sp.reversed) vec.scale(sp.end_tangent, -1) else sp.start_tangent;
+            if (t >= 1) return if (sp.reversed) vec.scale(sp.start_tangent, -1) else sp.end_tangent;
+            const u = sp.param(t);
+            const raw = unit(sp.curve.on(sp.curve.basis.find(u), u).tangent) orelse return null;
+            return if (sp.reversed) vec.scale(raw, -1) else raw;
+        }
+        return unit(vec.sub(s.b, s.a));
     }
     fn reverse(s: *Segment) void {
         if (s.arc) |*c| {
             c.x = vec.sub(s.b, c.center);
             c.normal = vec.scale(c.normal, -1);
+        }
+        if (s.spline) |*sp| {
+            sp.reversed = !sp.reversed;
         }
         std.mem.swap(V, &s.a, &s.b);
     }
@@ -55,10 +86,16 @@ const Segment = struct {
 const Reader = struct {
     file: *const File,
     alloc: std.mem.Allocator,
+    curve_arena: std.heap.ArenaAllocator,
     issues: ?*diag.Issues,
     join_tolerance: f64 = undefined, // Set from the section radius before decoding the rail.
     segments: std.ArrayListUnmanaged(Segment) = .empty,
     ancestors: [16]u64 = undefined,
+
+    fn deinit(r: *Reader) void {
+        r.segments.deinit(r.alloc);
+        r.curve_arena.deinit();
+    }
 
     fn bad(r: *Reader, id: u64, detail: diag.Detail) Error {
         diag.noteDetail(r.issues, .invalid_geometry, detail, id);
@@ -93,7 +130,7 @@ const Reader = struct {
         if (r.segments.items.len == 4096) return error.GeometryTooLarge;
         if (!std.math.isFinite(s.domain) or s.domain <= 0 or
             (!std.math.isFinite(vec.distance(s.a, s.b))) or
-            (s.arc == null and unit(vec.sub(s.b, s.a)) == null)) return r.bad(0, .invalid_dimension);
+            (s.arc == null and s.spline == null and unit(vec.sub(s.b, s.a)) == null)) return r.bad(0, .invalid_dimension);
         try r.segments.append(r.alloc, s);
     }
     fn line(r: *Reader, a: V, b: V) Error!void {
@@ -255,7 +292,11 @@ const Reader = struct {
                     const previous_id = segments[i - 1].value.asRef().?;
                     const previous = r.file.byId(previous_id).?;
                     const code = previous.enumAt(0).?;
-                    if (!std.ascii.eqlIgnoreCase(code, ".CONTINUOUS.") and vec.dot(r.segments.items[start - 1].tangent(1), r.segments.items[start].tangent(0)) < 1 - 1e-8) return r.bad(previous_id, .invalid_direction);
+                    if (!std.ascii.eqlIgnoreCase(code, ".CONTINUOUS.")) {
+                        const prev_t = r.segments.items[start - 1].tangent(1) orelse return r.bad(previous_id, .invalid_direction);
+                        const next_t = r.segments.items[start].tangent(0) orelse return r.bad(previous_id, .invalid_direction);
+                        if (vec.dot(prev_t, next_t) < 1 - 1e-8) return r.bad(previous_id, .invalid_direction);
+                    }
                 }
                 if (i + 1 == segments.len and !open and vec.distance(r.segments.items[begin].a, r.segments.items[r.segments.items.len - 1].b) > r.join_tolerance) {
                     // Existing best-effort contract: retain explicit bounded
@@ -287,6 +328,23 @@ const Reader = struct {
             var s = Segment{ .a = vec.add(basis.origin, x), .b = undefined, .domain = span / factor, .arc = .{ .center = basis.origin, .x = x, .normal = vec.scale(basis.z, if (sense_value) @as(f64, 1) else -1), .span = span } };
             s.b = s.point(1);
             try r.append(s);
+        } else if (e.isType("IFCBSPLINECURVEWITHKNOTS") or e.isType("IFCRATIONALBSPLINECURVEWITHKNOTS")) {
+            const Curve = @import("nurbs.zig").Curve;
+            if (e.enumAt(4)) |v| if (std.ascii.eqlIgnoreCase(v, ".T.")) return r.bad(e.id, .self_intersecting_loop);
+            const spline = try Curve.read(r.file, r.curve_arena.allocator(), e);
+            for (e.listAt(1).?) |cp| _ = try r.point(cp.value);
+            const dom = spline.basis.domain();
+            if (!std.math.isFinite(dom[0]) or !std.math.isFinite(dom[1]) or dom[1] <= dom[0]) return r.bad(e.id, .invalid_dimension);
+            const start_s = spline.on(spline.basis.find(dom[0]), dom[0]);
+            const end_s = spline.on(spline.basis.find(dom[1]), dom[1]);
+            const start_t = unit(start_s.tangent) orelse return r.bad(e.id, .invalid_direction);
+            const end_t = unit(end_s.tangent) orelse return r.bad(e.id, .invalid_direction);
+            try r.append(.{
+                .a = start_s.point,
+                .b = end_s.point,
+                .spline = .{ .curve = spline, .u0 = dom[0], .u1 = dom[1], .start_tangent = start_t, .end_tangent = end_t, .id = e.id },
+                .domain = dom[1] - dom[0],
+            });
         } else {
             const Schema = @import("../schema/metadata.zig").Schema;
             if (Schema.forName(r.file.header.schemaName() orelse "")) |schema| {
@@ -302,8 +360,8 @@ const Reader = struct {
 pub const Result = struct { mesh: Mesh, anchor: V, error_bound: absolute.Bound };
 
 pub fn build(file: *const File, alloc: std.mem.Allocator, scratch: std.mem.Allocator, solid: Entity, transform: mapping.Mat4, quality: ?quality_mod.Resolved, localize: bool, issues: ?*diag.Issues) error{ OutOfMemory, GeometryTooLarge, IncompleteGeometry }!?Result {
-    var reader = Reader{ .file = file, .alloc = scratch, .issues = issues };
-    defer reader.segments.deinit(scratch);
+    var reader = Reader{ .file = file, .alloc = scratch, .curve_arena = std.heap.ArenaAllocator.init(scratch), .issues = issues };
+    defer reader.deinit();
     return buildImpl(&reader, alloc, solid, transform, quality, localize) catch |err| switch (err) {
         error.OutOfMemory, error.GeometryTooLarge, error.IncompleteGeometry => return @errorCast(err),
         else => {
@@ -345,6 +403,13 @@ fn buildImpl(r: *Reader, alloc: std.mem.Allocator, solid: Entity, transform: map
     // Apply the same tolerance to internal joins and end-to-start closure.
     r.join_tolerance = mapping.sourceTolerance(r.file, &.{}, radius);
     const rail = try r.ref(solid, 0);
+    // IFC4/IFC4X3 DirectrixIsPolyline: IfcSweptDiskSolidPolygonal only accepts
+    // IfcPolyline or IfcIndexedPolyCurve without explicit Segments.
+    if (polygonal) {
+        const is_polyline = rail.isType("IFCPOLYLINE");
+        const is_plain_indexed = rail.isType("IFCINDEXEDPOLYCURVE") and rail.valueAt(1) != null and rail.valueAt(1).? == .omitted;
+        if (!is_polyline and !is_plain_indexed) return r.bad(solid.id, .invalid_attribute);
+    }
     var stations: std.ArrayListUnmanaged(Station) = .empty;
     defer stations.deinit(r.alloc);
     if (!polygonal and (rail.isType("IFCBSPLINECURVEWITHKNOTS") or rail.isType("IFCRATIONALBSPLINECURVEWITHKNOTS"))) {
@@ -405,45 +470,164 @@ fn splineStations(r: *Reader, solid: Entity, rail: Entity, radius: f64, quality:
     }
 }
 
+/// Double-double accumulator for composite curve parameter domains so tiny
+/// knot intervals (e.g. 1e-17 after a unit line) are not lost to f64 rounding.
+const DD = struct {
+    hi: f64,
+    lo: f64 = 0,
+
+    fn twoSum(a: f64, b: f64) DD {
+        const s = a + b;
+        const v = s - a;
+        return .{ .hi = s, .lo = (a - (s - v)) + (b - v) };
+    }
+    fn addReal(a: DD, b: f64) DD {
+        const s = twoSum(a.hi, b);
+        return twoSum(s.hi, s.lo + a.lo);
+    }
+    fn sub(a: DD, b: DD) DD {
+        const s = twoSum(a.hi, -b.hi);
+        const t = twoSum(a.lo, -b.lo);
+        const c = twoSum(s.hi, s.lo + t.hi);
+        return twoSum(c.hi, c.lo + t.lo);
+    }
+    fn cmp(a: DD, b: DD) std.math.Order {
+        const d = sub(a, b);
+        const v = d.hi + d.lo;
+        return if (v < 0) .lt else if (v > 0) .gt else .eq;
+    }
+    fn min(a: DD, b: DD) DD {
+        return if (cmp(a, b) == .lt) a else b;
+    }
+    fn max(a: DD, b: DD) DD {
+        return if (cmp(a, b) == .gt) a else b;
+    }
+    fn value(a: DD) f64 {
+        return a.hi + a.lo;
+    }
+};
+
 fn segmentStations(r: *Reader, solid: Entity, radius: f64, quality: ?quality_mod.Resolved, stations: *std.ArrayListUnmanaged(Station)) Error!void {
     const segments = r.segments.items;
     if (segments.len == 0) return r.bad(solid.id, .too_few_points);
-    var domain: f64 = 0;
+    var domain: DD = .{ .hi = 0 };
     for (segments, 0..) |s, i| {
         if (i > 0 and vec.distance(segments[i - 1].b, s.a) > r.join_tolerance) return r.bad(solid.id, .disconnected_directrix);
         if (s.arc) |c| if (vec.length(c.x) <= radius) return r.bad(solid.id, .bend_radius);
-        domain += s.domain;
+        domain = domain.addReal(s.domain);
     }
-    var parameters = [2]f64{ 0, domain };
-    const whole = wholeRailInDegrees(r, solid, domain);
+    if (!std.math.isFinite(domain.hi) or !std.math.isFinite(domain.lo)) return r.bad(solid.id, .invalid_dimension);
+    var parameters = [2]DD{ .{ .hi = 0 }, domain };
+    const whole = wholeRailInDegrees(r, solid, domain.value());
     // The rail is certain, but the file does not say so in its own units.
     if (whole) diag.noteDetail(r.issues, .invalid_geometry, .invalid_attribute, solid.id);
     if (!whole) for (solid.args[3..5], 0..) |arg, i| {
         if (arg.value == .omitted) {
             if (std.ascii.startsWithIgnoreCase(r.file.header.schemaName() orelse "", "IFC2X3")) return r.bad(solid.id, .invalid_attribute);
-        } else parameters[i] = arg.value.asReal() orelse return r.bad(solid.id, .invalid_attribute);
-        if (!std.math.isFinite(parameters[i]) or parameters[i] < 0 or parameters[i] > domain + 1e-9) return r.bad(solid.id, .invalid_attribute);
-        parameters[i] = @min(parameters[i], domain);
+        } else {
+            const v = arg.value.asReal() orelse return r.bad(solid.id, .invalid_attribute);
+            if (!std.math.isFinite(v) or v < 0 or DD.sub(.{ .hi = v }, domain).value() > 1e-9) return r.bad(solid.id, .invalid_attribute);
+            parameters[i] = DD.min(.{ .hi = v }, domain);
+        }
     };
-    if (parameters[0] >= parameters[1]) return r.bad(solid.id, .invalid_attribute);
-    var cursor: f64 = 0;
+    if (DD.cmp(parameters[0], parameters[1]) != .lt) return r.bad(solid.id, .invalid_attribute);
+    const open_start = whole or solid.args[3].value == .omitted;
+    const open_end = whole or solid.args[4].value == .omitted;
+    var cursor: DD = .{ .hi = 0 };
     for (segments) |s| {
-        const start = @max(parameters[0], cursor);
-        const end = @min(parameters[1], cursor + s.domain);
-        if (end > start) {
-            const lo = (start - cursor) / s.domain;
-            const hi = (end - cursor) / s.domain;
-            const n: usize = if (s.arc) |c| try mapping.qualitySampleCount(quality, vec.length(c.x) + radius, c.span * (hi - lo), 2) else 1;
-            if (n >= 16384 - stations.items.len) return error.GeometryTooLarge;
-            for (0..n + 1) |i| {
-                const t = lo + (hi - lo) * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(n));
-                const tangent = s.tangent(t);
-                if (i == 0 and stations.items.len != 0) {
-                    stations.items[stations.items.len - 1].outgoing = tangent;
-                } else try stations.append(r.alloc, .{ .point = s.point(t), .incoming = tangent, .outgoing = tangent });
+        const next_cursor = cursor.addReal(s.domain);
+        const start = if (open_start) cursor else DD.max(parameters[0], cursor);
+        const end = if (open_end) next_cursor else DD.min(parameters[1], next_cursor);
+        const cursor_f = cursor.value();
+        const next_f = next_cursor.value();
+        const distinct_bounds = cursor_f < next_f;
+        const at_cursor_start = distinct_bounds and !open_start and parameters[0].lo == 0 and parameters[0].hi == cursor_f;
+        const at_next_start = distinct_bounds and !open_start and parameters[0].lo == 0 and parameters[0].hi == next_f;
+        const at_cursor_end = distinct_bounds and !open_end and parameters[1].lo == 0 and parameters[1].hi == cursor_f;
+        const at_next_end = distinct_bounds and !open_end and parameters[1].lo == 0 and parameters[1].hi == next_f;
+        const included = !at_cursor_end and !at_next_start and (DD.cmp(end, start) == .gt or
+            (open_end and DD.cmp(cursor, parameters[0]) != .lt) or
+            (open_start and DD.cmp(next_cursor, parameters[1]) != .gt and DD.cmp(cursor, parameters[1]) == .lt));
+        if (included) {
+            const lo = if (open_start or at_cursor_start or DD.cmp(parameters[0], cursor) != .gt)
+                @as(f64, 0)
+            else
+                std.math.clamp(DD.sub(start, cursor).value() / s.domain, 0, 1);
+            const hi = if (open_end or at_next_end or DD.cmp(parameters[1], next_cursor) != .lt)
+                @as(f64, 1)
+            else
+                std.math.clamp(DD.sub(end, cursor).value() / s.domain, 0, 1);
+            if (!(hi > lo)) {
+                cursor = next_cursor;
+                continue;
+            }
+            if (s.spline) |sp| {
+                const Curve = @import("nurbs.zig").Curve;
+                const trim_lo = if (sp.reversed) sp.param(hi) else sp.param(lo);
+                const trim_hi = if (sp.reversed) sp.param(lo) else sp.param(hi);
+                var local: std.ArrayListUnmanaged(Station) = .empty;
+                defer local.deinit(r.alloc);
+                var arena = std.heap.ArenaAllocator.init(r.alloc);
+                defer arena.deinit();
+                const scratch_a = arena.allocator();
+                var work: @import("work.zig").Work = .{};
+                var params: std.ArrayListUnmanaged(f64) = .empty;
+                const cap = if (quality) |q| @min(q.max_segments, 4096) else 4096;
+                var spans = sp.curve.basis.spans();
+                while (spans.next()) |span| {
+                    const s_lo = @max(span[0], trim_lo);
+                    const s_hi = @min(span[1], trim_hi);
+                    if (s_lo >= s_hi) continue;
+                    const used = local.items.len -| 1;
+                    if (used >= cap) return error.GeometryTooLarge;
+                    const limit = Curve.Limit{
+                        .turn = if (quality) |q| q.max_angle else std.math.pi / 32.0,
+                        .sagitta = if (quality) |q| q.chord_error orelse radius / 100 else radius / 100,
+                        .offset = radius,
+                        .count = cap - used - 1,
+                    };
+                    params.clearRetainingCapacity();
+                    try sp.curve.divide(scratch_a, &work, &params, s_lo, s_hi, limit);
+                    const index = sp.curve.basis.find(s_lo);
+                    for (0..params.items.len + 2) |i| {
+                        const u = if (i == 0) s_lo else if (i > params.items.len) s_hi else params.items[i - 1];
+                        const sample = sp.curve.on(index, u);
+                        const tangent = unit(sample.tangent) orelse return r.bad(sp.id, .invalid_direction);
+                        if (i == 0 and local.items.len != 0) {
+                            local.items[local.items.len - 1].outgoing = tangent;
+                        } else {
+                            if (local.items.len + stations.items.len >= 16384) return error.GeometryTooLarge;
+                            try local.append(r.alloc, .{ .point = sample.point, .incoming = tangent, .outgoing = tangent });
+                        }
+                    }
+                }
+                if (local.items.len < 2) return r.bad(sp.id, .invalid_dimension);
+                if (sp.reversed) {
+                    std.mem.reverse(Station, local.items);
+                    for (local.items) |*st| {
+                        const old_in = st.incoming;
+                        st.incoming = vec.scale(st.outgoing, -1);
+                        st.outgoing = vec.scale(old_in, -1);
+                    }
+                }
+                for (local.items, 0..) |st, i| {
+                    if (i == 0 and stations.items.len != 0) {
+                        stations.items[stations.items.len - 1].outgoing = st.outgoing;
+                    } else try stations.append(r.alloc, st);
+                }
+            } else {
+                const n: usize = if (s.arc) |c| try mapping.qualitySampleCount(quality, vec.length(c.x) + radius, c.span * (hi - lo), 2) else 1;
+                if (n >= 16384 - stations.items.len) return error.GeometryTooLarge;
+                for (0..n + 1) |i| {
+                    const t = lo + (hi - lo) * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(n));
+                    const tangent = s.tangent(t) orelse return r.bad(solid.id, .invalid_direction);
+                    if (i == 0 and stations.items.len != 0) {
+                        stations.items[stations.items.len - 1].outgoing = tangent;
+                    } else try stations.append(r.alloc, .{ .point = s.point(t), .incoming = tangent, .outgoing = tangent });
+                }
             }
         }
-        cursor += s.domain;
+        cursor = next_cursor;
     }
 }
 
@@ -730,5 +914,245 @@ test "a composite disk rail accepts only gaps within source precision" {
         const result = try build(&file, arena.allocator(), arena.allocator(), file.byId(17).?, .identity(), null, false, &issues);
         try std.testing.expectEqual(i == 0, result != null);
         if (i != 0) try std.testing.expectEqual(.disconnected_directrix, issues.cause_details[0]);
+    }
+}
+
+test "composite B-spline rail uses analytic knot domain, exact join tangents, quality cap and polygonal guard" {
+    const a = std.testing.allocator;
+    // 1) Non-uniformly spaced collinear quadratic [0, 1, 10] on [0, 1] evaluates analytically at trim u = 0.25 -> x = 1.0 (not linear chord 1.5/2.5), both forward and reversed.
+    inline for (.{
+        .{ ".T.", "0.,0.25", @as(f32, 0.0), @as(f32, 1.0) },
+        .{ ".F.", "0.,0.75", @as(f32, 1.0), @as(f32, 10.0) },
+    }) |case| {
+        const src = @import("../testing/step_fixture.zig").document("IFC4", &.{
+            "#1=IFCCARTESIANPOINT((0.,0.,0.));#2=IFCCARTESIANPOINT((1.,0.,0.));#3=IFCCARTESIANPOINT((10.,0.,0.));",
+            "#4=IFCBSPLINECURVEWITHKNOTS(2,(#1,#2,#3),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),.UNSPECIFIED.);",
+            "#5=IFCCOMPOSITECURVESEGMENT(.DISCONTINUOUS.," ++ case[0] ++ ",#4);#6=IFCCOMPOSITECURVE((#5),.F.);#7=IFCSWEPTDISKSOLID(#6,0.02,$," ++ case[1] ++ ");",
+        });
+        var file = try parser.parseBytes(a, src, "composite-spline-trim.ifc");
+        defer file.deinit();
+        var issues: diag.Issues = .{};
+        var result = (try build(&file, a, a, file.byId(7).?, .identity(), null, false, &issues)).?;
+        defer result.mesh.deinit();
+        try std.testing.expect(!issues.incomplete());
+        var min_x: f32 = std.math.inf(f32);
+        var max_x: f32 = -std.math.inf(f32);
+        for (0..result.mesh.nv) |i| {
+            min_x = @min(min_x, result.mesh.verts[i * 3]);
+            max_x = @max(max_x, result.mesh.verts[i * 3]);
+        }
+        try std.testing.expectApproxEqAbs(case[2], min_x, 0.05);
+        try std.testing.expectApproxEqAbs(case[3], max_x, 0.05);
+    }
+    // 2) Tangent-continuous CONTSAMEGRADIENT line -> quadratic B-spline succeeds, and rail subdivision honors max_segments independently of disk cross-section (5 sides <= cap 6).
+    {
+        const src = @import("../testing/step_fixture.zig").document("IFC4", &.{
+            "#1=IFCCARTESIANPOINT((-2.,0.,0.));#2=IFCCARTESIANPOINT((0.,0.,0.));",
+            "#3=IFCCARTESIANPOINT((10.,0.,0.));#4=IFCCARTESIANPOINT((10.,10.,0.));",
+            "#5=IFCPOLYLINE((#1,#2));#6=IFCCOMPOSITECURVESEGMENT(.CONTSAMEGRADIENT.,.T.,#5);",
+            "#7=IFCBSPLINECURVEWITHKNOTS(2,(#2,#3,#4),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),.UNSPECIFIED.);",
+            "#8=IFCCOMPOSITECURVESEGMENT(.DISCONTINUOUS.,.T.,#7);#9=IFCCOMPOSITECURVE((#6,#8),.F.);",
+            "#10=IFCSWEPTDISKSOLID(#9,0.005,$,$,$);",
+        });
+        var file = try parser.parseBytes(a, src, "composite-spline-tangent.ifc");
+        defer file.deinit();
+        var issues: diag.Issues = .{};
+        // Cross-section at radius 0.005 with chord_error=0.01, max_angle=1.5 needs only 5 sides (<= 6),
+        // while the 10 m curved B-spline rail needs > 6 segments.
+        const loose = quality_mod.Resolved{ .chord_error = 0.01, .max_angle = 1.5, .max_segments = 64 };
+        var result = (try build(&file, a, a, file.byId(10).?, .identity(), loose, false, &issues)).?;
+        defer result.mesh.deinit();
+        try std.testing.expect(!issues.incomplete());
+        const tight = quality_mod.Resolved{ .chord_error = 0.01, .max_angle = 1.5, .max_segments = 6 };
+        try std.testing.expectError(error.GeometryTooLarge, build(&file, a, a, file.byId(10).?, .identity(), tight, false, &issues));
+    }
+    // 3) Reversed B-spline segment (SameSense = .F.) preserves CONTSAMEGRADIENT join tangent.
+    {
+        const src = @import("../testing/step_fixture.zig").document("IFC4", &.{
+            "#1=IFCCARTESIANPOINT((1.,1.,0.));#2=IFCCARTESIANPOINT((1.,0.,0.));#3=IFCCARTESIANPOINT((0.,0.,0.));",
+            "#4=IFCCARTESIANPOINT((-2.,0.,0.));#5=IFCPOLYLINE((#4,#3));",
+            "#6=IFCCOMPOSITECURVESEGMENT(.CONTSAMEGRADIENT.,.T.,#5);",
+            "#7=IFCBSPLINECURVEWITHKNOTS(2,(#1,#2,#3),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),.UNSPECIFIED.);",
+            "#8=IFCCOMPOSITECURVESEGMENT(.DISCONTINUOUS.,.F.,#7);#9=IFCCOMPOSITECURVE((#6,#8),.F.);",
+            "#10=IFCSWEPTDISKSOLID(#9,0.02,$,$,$);",
+        });
+        var file = try parser.parseBytes(a, src, "composite-spline-reversed.ifc");
+        defer file.deinit();
+        var issues: diag.Issues = .{};
+        var result = (try build(&file, a, a, file.byId(10).?, .identity(), null, false, &issues)).?;
+        defer result.mesh.deinit();
+        try std.testing.expect(!issues.incomplete());
+    }
+    // 4) IfcSweptDiskSolidPolygonal rejects a B-spline directrix (DirectrixIsPolyline).
+    {
+        const src = @import("../testing/step_fixture.zig").document("IFC4", &.{
+            "#1=IFCCARTESIANPOINT((0.,0.,0.));#2=IFCCARTESIANPOINT((1.,0.,0.));#3=IFCCARTESIANPOINT((2.,0.,0.));",
+            "#4=IFCBSPLINECURVEWITHKNOTS(2,(#1,#2,#3),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),.UNSPECIFIED.);",
+            "#5=IFCSWEPTDISKSOLIDPOLYGONAL(#4,0.02,$,$,$,$);",
+        });
+        var file = try parser.parseBytes(a, src, "polygonal-spline-rejected.ifc");
+        defer file.deinit();
+        var issues: diag.Issues = .{};
+        try std.testing.expect(try build(&file, a, a, file.byId(5).?, .identity(), null, false, &issues) == null);
+        try std.testing.expectEqual(.invalid_attribute, issues.cause_details[0]);
+    }
+    // 5) Extreme knot-scale cancellation [-1, 0, 1e-17]: untrimmed composite spline (forward & reversed) preserves exact endpoint x=10,
+    //    and gradient-continuity join with a zero tangent at u=0 does not panic or mis-evaluate the endpoint tangent.
+    inline for (.{ ".T.", ".F." }) |sense| {
+        const src = @import("../testing/step_fixture.zig").document("IFC4", &.{
+            "#1=IFCCARTESIANPOINT((0.,0.,0.));#2=IFCCARTESIANPOINT((1.,0.,0.));#3=IFCCARTESIANPOINT((2.,0.,0.));",
+            "#4=IFCCARTESIANPOINT((6.,0.,0.));#5=IFCCARTESIANPOINT((10.,0.,0.));",
+            "#6=IFCBSPLINECURVEWITHKNOTS(2,(#1,#2,#3,#4,#5),.UNSPECIFIED.,.F.,.F.,(3,2,3),(-1.,0.,1.E-17),.UNSPECIFIED.);",
+            "#7=IFCCOMPOSITECURVESEGMENT(.DISCONTINUOUS.," ++ sense ++ ",#6);#8=IFCCOMPOSITECURVE((#7),.F.);",
+            "#9=IFCSWEPTDISKSOLID(#8,0.02,$,$,$);",
+        });
+        var file = try parser.parseBytes(a, src, "composite-spline-cancel.ifc");
+        defer file.deinit();
+        var issues: diag.Issues = .{};
+        var result = (try build(&file, a, a, file.byId(9).?, .identity(), null, false, &issues)).?;
+        defer result.mesh.deinit();
+        try std.testing.expect(!issues.incomplete());
+        var max_x: f32 = -std.math.inf(f32);
+        for (0..result.mesh.nv) |i| max_x = @max(max_x, result.mesh.verts[i * 3]);
+        try std.testing.expectApproxEqAbs(@as(f32, 10.0), max_x, 0.05);
+    }
+    {
+        const src = @import("../testing/step_fixture.zig").document("IFC4", &.{
+            "#1=IFCCARTESIANPOINT((0.,0.,0.));#2=IFCCARTESIANPOINT((1.,0.,0.));#3=IFCCARTESIANPOINT((2.,0.,0.));",
+            "#4=IFCCARTESIANPOINT((2.,0.,0.));#5=IFCCARTESIANPOINT((10.,0.,0.));#6=IFCCARTESIANPOINT((12.,0.,0.));",
+            "#7=IFCBSPLINECURVEWITHKNOTS(2,(#1,#2,#3,#4,#5),.UNSPECIFIED.,.F.,.F.,(3,2,3),(-1.,0.,1.E-17),.UNSPECIFIED.);",
+            "#8=IFCCOMPOSITECURVESEGMENT(.CONTSAMEGRADIENT.,.T.,#7);",
+            "#9=IFCPOLYLINE((#5,#6));#10=IFCCOMPOSITECURVESEGMENT(.DISCONTINUOUS.,.T.,#9);",
+            "#11=IFCCOMPOSITECURVE((#8,#10),.F.);#12=IFCSWEPTDISKSOLID(#11,0.02,$,$,$);",
+        });
+        var file = try parser.parseBytes(a, src, "composite-spline-cancel-tangent.ifc");
+        defer file.deinit();
+        var issues: diag.Issues = .{};
+        // Exact endpoint tangent at u=1e-17 passes CONTSAMEGRADIENT without panicking;
+        // the degenerate zero tangent at interior knot u=0 is rejected cleanly during subdivision.
+        try std.testing.expect(try build(&file, a, a, file.byId(12).?, .identity(), null, false, &issues) == null);
+        try std.testing.expect(issues.has(.invalid_geometry));
+    }
+    // 6) Tiny-domain spline [0, 1e-17] following a unit-domain line:
+    //    untrimmed ($,$), open-ended (1.,$), and explicit trim (1.,1.5) with a trailing unit line all include the spline accurately.
+    inline for (.{
+        .{ "$,$", @as(f32, 0.0), @as(f32, 10.0), false },
+        .{ "1.,$", @as(f32, 2.0), @as(f32, 10.0), false },
+        .{ "1.,1.5", @as(f32, 2.0), @as(f32, 11.0), true },
+    }) |case| {
+        const tail = if (case[3])
+            "#11=IFCCARTESIANPOINT((12.,0.,0.));#12=IFCPOLYLINE((#4,#11));#13=IFCCOMPOSITECURVESEGMENT(.DISCONTINUOUS.,.T.,#12);"
+        else
+            "";
+        const segs = if (case[3]) "(#6,#8,#13)" else "(#6,#8)";
+        const mid_trans = if (case[3]) ".CONTINUOUS." else ".DISCONTINUOUS.";
+        const src = @import("../testing/step_fixture.zig").document("IFC4", &.{
+            "#1=IFCCARTESIANPOINT((0.,0.,0.));#2=IFCCARTESIANPOINT((2.,0.,0.));",
+            "#3=IFCCARTESIANPOINT((6.,0.,0.));#4=IFCCARTESIANPOINT((10.,0.,0.));",
+            "#5=IFCPOLYLINE((#1,#2));#6=IFCCOMPOSITECURVESEGMENT(.CONTINUOUS.,.T.,#5);",
+            "#7=IFCBSPLINECURVEWITHKNOTS(2,(#2,#3,#4),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.E-17),.UNSPECIFIED.);",
+            "#8=IFCCOMPOSITECURVESEGMENT(" ++ mid_trans ++ ",.T.,#7);" ++ tail ++ "#9=IFCCOMPOSITECURVE(" ++ segs ++ ",.F.);",
+            "#10=IFCSWEPTDISKSOLID(#9,0.02,$," ++ case[0] ++ ");",
+        });
+        var file = try parser.parseBytes(a, src, "composite-spline-tiny-domain.ifc");
+        defer file.deinit();
+        var issues: diag.Issues = .{};
+        var result = (try build(&file, a, a, file.byId(10).?, .identity(), null, false, &issues)).?;
+        defer result.mesh.deinit();
+        try std.testing.expect(!issues.incomplete());
+        var min_x: f32 = std.math.inf(f32);
+        var max_x: f32 = -std.math.inf(f32);
+        for (0..result.mesh.nv) |i| {
+            min_x = @min(min_x, result.mesh.verts[i * 3]);
+            max_x = @max(max_x, result.mesh.verts[i * 3]);
+        }
+        try std.testing.expectApproxEqAbs(case[1], min_x, 0.05);
+        try std.testing.expectApproxEqAbs(case[2], max_x, 0.05);
+    }
+    // 7) Ordinary decimal trim boundaries (e.g. 1.0 + 0.1 vs 1.1, 1.0 + 0.2 vs 1.2) snap f64 representation residuals
+    //    instead of creating zero-length slivers on adjacent segments.
+    inline for (.{
+        .{ "0.1", "1.,1.1", @as(f32, 2.0), @as(f32, 10.0) },
+        .{ "0.2", "1.,1.2", @as(f32, 2.0), @as(f32, 10.0) },
+        .{ "0.2", "1.2,1.5", @as(f32, 10.0), @as(f32, 10.6) },
+    }) |case| {
+        const src = @import("../testing/step_fixture.zig").document("IFC4", &.{
+            "#1=IFCCARTESIANPOINT((0.,0.,0.));#2=IFCCARTESIANPOINT((2.,0.,0.));",
+            "#3=IFCCARTESIANPOINT((6.,0.,0.));#4=IFCCARTESIANPOINT((10.,0.,0.));#11=IFCCARTESIANPOINT((12.,0.,0.));",
+            "#5=IFCPOLYLINE((#1,#2));#6=IFCCOMPOSITECURVESEGMENT(.CONTINUOUS.,.T.,#5);",
+            "#7=IFCBSPLINECURVEWITHKNOTS(2,(#2,#3,#4),.UNSPECIFIED.,.F.,.F.,(3,3),(0.," ++ case[0] ++ "),.UNSPECIFIED.);",
+            "#8=IFCCOMPOSITECURVESEGMENT(.CONTINUOUS.,.T.,#7);",
+            "#12=IFCPOLYLINE((#4,#11));#13=IFCCOMPOSITECURVESEGMENT(.DISCONTINUOUS.,.T.,#12);",
+            "#9=IFCCOMPOSITECURVE((#6,#8,#13),.F.);",
+            "#10=IFCSWEPTDISKSOLID(#9,0.02,$," ++ case[1] ++ ");",
+        });
+        var file = try parser.parseBytes(a, src, "composite-spline-decimal-trim.ifc");
+        defer file.deinit();
+        var issues: diag.Issues = .{};
+        var result = (try build(&file, a, a, file.byId(10).?, .identity(), null, false, &issues)).?;
+        defer result.mesh.deinit();
+        try std.testing.expect(!issues.incomplete());
+        var min_x: f32 = std.math.inf(f32);
+        var max_x: f32 = -std.math.inf(f32);
+        for (0..result.mesh.nv) |i| {
+            min_x = @min(min_x, result.mesh.verts[i * 3]);
+            max_x = @max(max_x, result.mesh.verts[i * 3]);
+        }
+        try std.testing.expectApproxEqAbs(case[2], min_x, 0.05);
+        try std.testing.expectApproxEqAbs(case[3], max_x, 0.05);
+    }
+    // 8) Representable interior trims on small-domain splines ([0, 4e-15] spanning 8 units) are preserved without an absolute floor.
+    inline for (.{
+        .{ "1.E-15,1.5E-15", @as(f32, 2.0), @as(f32, 3.0) },
+        .{ "5.E-16,3.5E-15", @as(f32, 1.0), @as(f32, 7.0) },
+    }) |case| {
+        const src = @import("../testing/step_fixture.zig").document("IFC4", &.{
+            "#1=IFCCARTESIANPOINT((0.,0.,0.));#2=IFCCARTESIANPOINT((4.,0.,0.));#3=IFCCARTESIANPOINT((8.,0.,0.));",
+            "#4=IFCBSPLINECURVEWITHKNOTS(2,(#1,#2,#3),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,4.E-15),.UNSPECIFIED.);",
+            "#5=IFCCOMPOSITECURVESEGMENT(.DISCONTINUOUS.,.T.,#4);#6=IFCCOMPOSITECURVE((#5),.F.);",
+            "#7=IFCSWEPTDISKSOLID(#6,0.02,$," ++ case[0] ++ ");",
+        });
+        var file = try parser.parseBytes(a, src, "composite-spline-small-interior.ifc");
+        defer file.deinit();
+        var issues: diag.Issues = .{};
+        var result = (try build(&file, a, a, file.byId(7).?, .identity(), null, false, &issues)).?;
+        defer result.mesh.deinit();
+        try std.testing.expect(!issues.incomplete());
+        var min_x: f32 = std.math.inf(f32);
+        var max_x: f32 = -std.math.inf(f32);
+        for (0..result.mesh.nv) |i| {
+            min_x = @min(min_x, result.mesh.verts[i * 3]);
+            max_x = @max(max_x, result.mesh.verts[i * 3]);
+        }
+        try std.testing.expectApproxEqAbs(case[1], min_x, 0.05);
+        try std.testing.expectApproxEqAbs(case[2], max_x, 0.05);
+    }
+    // 9) Representable interior trims 1 ULP from a rounded boundary (line(1) + spline([0, 5.6e-16]) spanning x=2..10) are not snapped.
+    inline for (.{
+        .{ "1.,1.0000000000000004", @as(f32, 2.0), @as(f32, 8.34413) },
+        .{ "1.0000000000000004,$", @as(f32, 8.34413), @as(f32, 10.0) },
+    }) |case| {
+        const src = @import("../testing/step_fixture.zig").document("IFC4", &.{
+            "#1=IFCCARTESIANPOINT((0.,0.,0.));#2=IFCCARTESIANPOINT((2.,0.,0.));",
+            "#3=IFCCARTESIANPOINT((6.,0.,0.));#4=IFCCARTESIANPOINT((10.,0.,0.));",
+            "#5=IFCPOLYLINE((#1,#2));#6=IFCCOMPOSITECURVESEGMENT(.CONTINUOUS.,.T.,#5);",
+            "#7=IFCBSPLINECURVEWITHKNOTS(2,(#2,#3,#4),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,5.6E-16),.UNSPECIFIED.);",
+            "#8=IFCCOMPOSITECURVESEGMENT(.DISCONTINUOUS.,.T.,#7);#9=IFCCOMPOSITECURVE((#6,#8),.F.);",
+            "#10=IFCSWEPTDISKSOLID(#9,0.02,$," ++ case[0] ++ ");",
+        });
+        var file = try parser.parseBytes(a, src, "composite-spline-1ulp-interior.ifc");
+        defer file.deinit();
+        var issues: diag.Issues = .{};
+        var result = (try build(&file, a, a, file.byId(10).?, .identity(), null, false, &issues)).?;
+        defer result.mesh.deinit();
+        try std.testing.expect(!issues.incomplete());
+        var min_x: f32 = std.math.inf(f32);
+        var max_x: f32 = -std.math.inf(f32);
+        for (0..result.mesh.nv) |i| {
+            min_x = @min(min_x, result.mesh.verts[i * 3]);
+            max_x = @max(max_x, result.mesh.verts[i * 3]);
+        }
+        try std.testing.expectApproxEqAbs(case[1], min_x, 0.05);
+        try std.testing.expectApproxEqAbs(case[2], max_x, 0.05);
     }
 }

@@ -406,7 +406,7 @@ export function createPropertyEditor(raw: () => WasmRawApi, handle: number, asse
           const needed = copy.globalIds === undefined ? productEntropyBytes(copy) : 16 * copy.kinds.length
           const randomBytes = copy.globalIds !== undefined ? globalIdBytes(copy.globalIds, copy.kinds.length, copy.randomBytes)
             : copy.randomBytes === undefined ? randomPool(needed).bytes
-            : copy.randomBytes.subarray(0, needed)
+            : copy.randomBytes
           const names = encodeProductNames(copy.names)
           const signal = builderSignal(options)
           return () => raw().editProducts(handle, { ...copy, randomBytes }, names, measureTimings, signal)

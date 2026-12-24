@@ -616,7 +616,7 @@ pub fn fail(out: ?*?*Error, err: anyerror, context: Context) Status {
         }) catch unreachable;
         owned.view.reason = .from(reason);
     }
-    if (context.detail) |detail| {
+    if (context.detail) |*detail| {
         const v = &owned.view;
         v.entity_id = detail.entity;
         if (detail.attribute) |index| v.attribute_index = index;
@@ -630,7 +630,7 @@ pub fn fail(out: ?*?*Error, err: anyerror, context: Context) Status {
         v.attribute_name = copyText(&spare, detail.attribute_name);
         v.requested_attribute_name = copyText(&spare, detail.requested_attribute_name);
         v.expected_kind = copyText(&spare, detail.expected_kind);
-        v.received_kind = copyText(&spare, detail.received_kind);
+        v.received_kind = copyText(&spare, detail.receivedKindText());
     }
     helperContext(owned, context);
     target.* = owned;

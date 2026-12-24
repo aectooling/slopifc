@@ -55,6 +55,11 @@ pub fn fail(o: *edit.EditOverlay, err: anytype, failure: Failure) @TypeOf(err) {
         if (inner.row) |row| merged.row = row;
         if (inner.column.len != 0) merged.column = inner.column;
         if (inner.entity != 0) merged.entity = inner.entity;
+        if (inner.entity_type.len != 0) merged.entity_type = inner.entity_type;
+        if (inner.detail_len != 0) {
+            merged.detail_buf = inner.detail_buf;
+            merged.detail_len = inner.detail_len;
+        }
         if (inner.required_bytes != 0) merged.required_bytes = inner.required_bytes;
         if (inner.ring) |ring| merged.ring = ring;
         if (inner.table_row) |row| merged.table_row = row;
@@ -281,6 +286,8 @@ pub const RecordKind = enum {
     IFCRECTANGLEPROFILEDEF,
     IFCCIRCLEPROFILEDEF,
     IFCISHAPEPROFILEDEF,
+    IFCCIRCLEHOLLOWPROFILEDEF,
+    IFCRECTANGLEHOLLOWPROFILEDEF,
     IFCPOLYLINE,
     IFCARBITRARYCLOSEDPROFILEDEF,
     IFCARBITRARYPROFILEDEFWITHVOIDS,
@@ -318,6 +325,7 @@ pub const RecordKind = enum {
     IFCBUILDINGELEMENTPART,
     IFCBUILDINGSTOREY,
     IFCRELAGGREGATES,
+    IFCRELADHERESTOELEMENT,
     IFCRELVOIDSELEMENT,
     IFCRELCONTAINEDINSPATIALSTRUCTURE,
     IFCREPRESENTATIONMAP,
@@ -451,6 +459,8 @@ pub const Encoder = struct {
             .rectangle => .IFCRECTANGLEPROFILEDEF,
             .circle => .IFCCIRCLEPROFILEDEF,
             .i_shape => .IFCISHAPEPROFILEDEF,
+            .circle_hollow => .IFCCIRCLEHOLLOWPROFILEDEF,
+            .rectangle_hollow => .IFCRECTANGLEHOLLOWPROFILEDEF,
             .polyline => .IFCPOLYLINE,
             .arbitrary_closed => .IFCARBITRARYCLOSEDPROFILEDEF,
             .arbitrary_voids => .IFCARBITRARYPROFILEDEFWITHVOIDS,
@@ -470,12 +480,13 @@ pub const Encoder = struct {
                     item.optionalRef(key.values[2]);
                 }
             },
-            .rectangle, .circle, .i_shape => {
+            .rectangle, .circle, .i_shape, .circle_hollow, .rectangle_hollow => {
                 item.put(".AREA.,$,");
                 item.optionalRef(key.values[4]);
                 const count: usize = switch (key.kind) {
-                    .rectangle => 2,
+                    .rectangle, .circle_hollow => 2,
                     .circle => 1,
+                    .rectangle_hollow => 3,
                     .i_shape => 4,
                     else => unreachable,
                 };
@@ -484,6 +495,7 @@ pub const Encoder = struct {
                     item.number(@bitCast(bits));
                 }
                 if (key.kind == .i_shape) item.put(if (self.schema == .ifc2x3) ",$" else ",$,$,$");
+                if (key.kind == .rectangle_hollow) item.put(",$,$");
             },
             .polyline => {
                 // Closed by repeating the first point.
@@ -599,16 +611,22 @@ fn checkBodyContext(o: *edit.EditOverlay, base: edit.Base, id: u64) !void {
     if (dim.kind != .integer or dim.integer != 3) return error.InvalidBodyContext;
 }
 
-pub const ShapeKind = enum { SweptSolid, Tessellation, Brep, SurfaceModel, MappedRepresentation, AdvancedBrep, AdvancedSweptSolid, CSG, Clipping };
+pub const ShapeKind = enum { SweptSolid, Tessellation, Brep, SurfaceModel, MappedRepresentation, AdvancedBrep, AdvancedSweptSolid, SectionedSpine, SolidModel, CSG, Clipping };
 
 pub const ItemCheck = struct {
     seen: std.AutoHashMapUnmanaged(Item, void) = .empty,
     cached_schema: ?@import("../schema/metadata.zig").Schema = null,
     extruded_id: u16 = 0,
     revolved_id: u16 = 0,
+    swept_area_id: u16 = 0,
+    surface_curve_swept_id: ?u16 = null,
     swept_disk_id: u16 = 0,
+    sectioned_solid_horizontal_id: ?u16 = null,
+    sectioned_spine_id: ?u16 = null,
     boolean_id: u16 = 0,
     clipping_id: u16 = 0,
+    csg_solid_id: ?u16 = null,
+    csg_primitive_id: ?u16 = null,
     faceted_brep_id: u16 = 0,
     faceted_brep_voids_id: u16 = 0,
     face_surface_id: u16 = 0,
@@ -616,6 +634,7 @@ pub const ItemCheck = struct {
     advanced_brep_id: ?u16 = null,
     advanced_brep_voids_id: ?u16 = null,
     mapped_item_id: u16 = 0,
+    tessellated_id: ?u16 = null,
     triangulated_id: ?u16 = null,
 
     // A distinct key type keeps this set's hash-map code separate from the
@@ -632,9 +651,15 @@ pub const ItemCheck = struct {
         self.cached_schema = schema;
         self.extruded_id = schema.entityIndex("IFCEXTRUDEDAREASOLID").?;
         self.revolved_id = schema.entityIndex("IFCREVOLVEDAREASOLID").?;
+        self.swept_area_id = schema.entityIndex("IFCSWEPTAREASOLID").?;
+        self.surface_curve_swept_id = schema.entityIndex("IFCSURFACECURVESWEPTAREASOLID");
         self.swept_disk_id = schema.entityIndex("IFCSWEPTDISKSOLID").?;
+        self.sectioned_solid_horizontal_id = schema.entityIndex("IFCSECTIONEDSOLIDHORIZONTAL");
+        self.sectioned_spine_id = schema.entityIndex("IFCSECTIONEDSPINE");
         self.boolean_id = schema.entityIndex("IFCBOOLEANRESULT").?;
         self.clipping_id = schema.entityIndex("IFCBOOLEANCLIPPINGRESULT").?;
+        self.csg_solid_id = schema.entityIndex("IFCCSGSOLID");
+        self.csg_primitive_id = schema.entityIndex("IFCCSGPRIMITIVE3D");
         self.faceted_brep_id = schema.entityIndex("IFCFACETEDBREP").?;
         self.faceted_brep_voids_id = schema.entityIndex("IFCFACETEDBREPWITHVOIDS").?;
         self.face_surface_id = schema.entityIndex("IFCFACEBASEDSURFACEMODEL").?;
@@ -642,6 +667,7 @@ pub const ItemCheck = struct {
         self.advanced_brep_id = schema.entityIndex("IFCADVANCEDBREP");
         self.advanced_brep_voids_id = schema.entityIndex("IFCADVANCEDBREPWITHVOIDS");
         self.mapped_item_id = schema.entityIndex("IFCMAPPEDITEM").?;
+        self.tessellated_id = schema.entityIndex("IFCTESSELLATEDFACESET");
         self.triangulated_id = schema.entityIndex("IFCTRIANGULATEDFACESET");
     }
 
@@ -671,17 +697,22 @@ pub const ItemCheck = struct {
                 .AdvancedBrep
             else if (t == self.mapped_item_id)
                 .MappedRepresentation
-            else if (self.triangulated_id == t)
+            else if (self.triangulated_id == t or (self.tessellated_id != null and base.schema.isA(t, self.tessellated_id.?)))
                 .Tessellation
             else if (t == self.clipping_id)
                 .Clipping
-            else if (t == self.boolean_id)
+            else if (t == self.boolean_id or (base.schema != .ifc2x3 and (self.csg_solid_id == t or (self.csg_primitive_id != null and base.schema.isA(t, self.csg_primitive_id.?)))))
                 .CSG
-            else if (base.schema.isA(t, self.swept_disk_id))
+            else if (base.schema == .ifc2x3 and self.csg_solid_id == t)
+                .SolidModel
+            else if ((base.schema == .ifc2x3 and (self.surface_curve_swept_id == t or base.schema.isA(t, self.swept_disk_id))) or
+                (base.schema != .ifc2x3 and (base.schema.isA(t, self.swept_disk_id) or base.schema.isA(t, self.swept_area_id) or (self.sectioned_solid_horizontal_id != null and base.schema.isA(t, self.sectioned_solid_horizontal_id.?)))))
                 .AdvancedSweptSolid
+            else if (self.sectioned_spine_id == t)
+                .SectionedSpine
             else
-                return fail(o, error.InvalidRepresentationItem, .{ .entity = item });
-            if (result) |previous| if (kind != previous) return fail(o, error.MixedRepresentationTypes, .{ .entity = item });
+                return fail(o, error.InvalidRepresentationItem, .{ .entity = item, .entity_type = base.schema.entityName(t) });
+            if (result) |previous| if (kind != previous) return fail(o, error.MixedRepresentationTypes, .{ .entity = item, .entity_type = base.schema.entityName(t) });
             result = kind;
         }
         return result.?;

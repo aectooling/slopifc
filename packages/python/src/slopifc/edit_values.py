@@ -158,26 +158,68 @@ def _finite(value: float) -> float:
     return value
 
 
+_PACK_U32 = struct.Struct("<I").pack
+_PACK_F32 = struct.Struct("<Bf").pack
+_PACK_F64 = struct.Struct("<Bd").pack
+_PACK_I64 = struct.Struct("<Bq").pack
+_PACK_U64 = struct.Struct("<BQ").pack
+_PACK_TAG_U32 = struct.Struct("<BI").pack
+_B_OMITTED = bytes((_OMITTED,))
+_B_DERIVED = bytes((_DERIVED,))
+_B_BOOL = (bytes((_BOOLEAN, 0)), bytes((_BOOLEAN, 1)))
+_B_LOGICAL = {False: bytes((_LOGICAL, 0)), True: bytes((_LOGICAL, 1)), "unknown": bytes((_LOGICAL, 2))}
+
+
 def _encode(value: Any, out: list, depth: int, model) -> None:
     if depth > _MAX_DEPTH:
         raise ValueError("edit value nesting is too deep")
 
-    if type(value) is float:
-        out.append(struct.pack("<Bd", _REAL64, _finite(value)))
-    elif value is None or value is OMITTED:
-        out.append(bytes((_OMITTED,)))
+    if value is None or value is OMITTED:
+        out.append(_B_OMITTED)
+        return
+    t = type(value)
+    if t is Ref:
+        out.append(_PACK_U64(_REF, value.express_id))
+    elif t is str:
+        data = _utf8(value)
+        if len(data) >= 2**32:
+            raise ValueError("string is too long")
+        out.append(_PACK_TAG_U32(_STRING, len(data)))
+        out.append(data)
+    elif t is float:
+        if not math.isfinite(value):
+            raise ValueError("edit reals must be finite")
+        out.append(_PACK_F64(_REAL64, value))
+    elif t is Enumeration:
+        name = value.value
+        if not isinstance(name, str) or not name.isascii() or not name.isidentifier() or not name[0].isalpha():
+            raise ValueError(f"enumeration must be an EXPRESS identifier, got {name!r}")
+        data = name.encode("ascii")
+        out.append(_PACK_TAG_U32(_ENUM, len(data)))
+        out.append(data)
+    elif t is int:
+        if not -2**63 <= value < 2**63:
+            raise ValueError("edit integers must fit in a signed 64-bit integer")
+        out.append(_PACK_I64(_INTEGER, value))
+    elif t is list or t is tuple:
+        if len(value) >= 2**32:
+            raise ValueError("edit list is too long")
+        out.append(_PACK_TAG_U32(_LIST, len(value)))
+        next_depth = depth + 1
+        for item in value:
+            _encode(item, out, next_depth, model)
+    elif t is bool:
+        out.append(_B_BOOL[1 if value else 0])
     elif value is DERIVED:
-        out.append(bytes((_DERIVED,)))
-    elif isinstance(value, bool):
-        out.append(bytes((_BOOLEAN, int(value))))
+        out.append(_B_DERIVED)
     elif isinstance(value, Logical):
-        out.append(bytes((_LOGICAL, {False: 0, True: 1, "unknown": 2}[value.value])))
+        out.append(_B_LOGICAL[value.value])
     elif isinstance(value, Real32):
-        out.append(bytes((_REAL32,)) + struct.pack("<f", _finite(value.value)))
+        out.append(_PACK_F32(_REAL32, _finite(value.value)))
     elif isinstance(value, Ref):
-        out.append(bytes((_REF,)) + struct.pack("<Q", value.express_id))
+        out.append(_PACK_U64(_REF, value.express_id))
     elif isinstance(value, Entity):
-        out.append(bytes((_REF,)) + struct.pack("<Q", value.id if model is None else _id(model, value)))
+        out.append(_PACK_U64(_REF, value.id if model is None else _id(model, value)))
     elif isinstance(value, Enumeration):
         out.append(bytes((_ENUM,)) + _blob(_identifier(value.value, "enumeration"), "enumeration"))
     elif isinstance(value, str):
@@ -197,32 +239,33 @@ def _encode(value: Any, out: list, depth: int, model) -> None:
         data = bytes(value.data)
         if len(data) != (bits + 7) // 8:
             raise ValueError("BinaryValue data length must match bit_length")
-        out.append(bytes((_BINARY,)) + struct.pack("<Q", bits) + data)
+        out.append(_PACK_U64(_BINARY, bits))
+        out.append(data)
     elif isinstance(value, dict):
         _encode(value_from_json(value), out, depth, model)
     elif isinstance(value, (list, tuple)):
         if len(value) >= 2**32:
             raise ValueError("edit list is too long")
-        out.append(bytes((_LIST,)) + _u32(len(value)))
+        out.append(_PACK_TAG_U32(_LIST, len(value)))
         for item in value:
             _encode(item, out, depth + 1, model)
     else:
         kind = _numpy_kind(value)
         if kind == _REAL32:
-            out.append(bytes((_REAL32,)) + struct.pack("<f", _finite(value)))
+            out.append(_PACK_F32(_REAL32, _finite(value)))
         elif kind == _REAL64:
-            out.append(bytes((_REAL64,)) + struct.pack("<d", _finite(value)))
+            out.append(_PACK_F64(_REAL64, _finite(value)))
         elif kind == _INTEGER:
             _encode(int(value), out, depth, model)
         elif kind == _BOOLEAN:
-            out.append(bytes((_BOOLEAN, int(bool(value)))))
+            out.append(_B_BOOL[1 if bool(value) else 0])
         elif isinstance(value, Integral):
             number = int(value)
             if not -2**63 <= number < 2**63:
                 raise ValueError("edit integers must fit in a signed 64-bit integer")
-            out.append(bytes((_INTEGER,)) + struct.pack("<q", number))
+            out.append(_PACK_I64(_INTEGER, number))
         elif isinstance(value, Real):
-            out.append(bytes((_REAL64,)) + struct.pack("<d", _finite(value)))
+            out.append(_PACK_F64(_REAL64, _finite(value)))
         else:
             raise TypeError(f"cannot encode {type(value).__name__} as an edit value")
 
@@ -236,8 +279,9 @@ def encode_value(value: Any, model=None) -> bytes:
 
 def encode_attributes(values, model=None) -> bytes:
     """Encode an entity argument tuple: a u32 count, then one value each."""
-    values = list(values)
-    out: list = [_u32(len(values))]
+    if not isinstance(values, (list, tuple)):
+        values = list(values)
+    out: list = [_PACK_U32(len(values))]
     for value in values:
         _encode(value, out, 0, model)
     return b"".join(out)

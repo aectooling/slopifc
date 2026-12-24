@@ -239,3 +239,109 @@ it('stamps description and organization in one undoable header update', async ()
     model.close()
   }
 })
+
+it('reports actionable transaction and bulk-builder error messages and accepts new builder items (#107, #62)', async () => {
+  const wasmBinary = readFileSync(new URL('../dist/slopifc.wasm', import.meta.url))
+  const runtime = await createSlopIfc({ wasmBinary })
+
+  // #107: bad enum, wrong ref, abstract type, bad arity
+  const m23 = await runtime.createModel({ schema: 'IFC2X3', timestamp: '2026-01-01T00:00:00' })
+  try {
+    expect(() => m23.edit.transaction(tx => tx.createTyped('IfcSIUnit', { UnitType: { kind: 'enumeration', value: 'LENGTHUNIT' }, Name: { kind: 'enumeration', value: 'METER' } }))).toThrow(/IfcSIUnitName has no value METER/)
+    expect(() => m23.edit.transaction(tx => {
+      const steel = tx.createTyped('IfcMaterial', { Name: { kind: 'string', value: 'Steel' } })
+      tx.createTyped('IfcFacetedBrep', { Outer: { kind: 'ref', expressID: steel } })
+    })).toThrow(/expected IfcClosedShell, received IFCMATERIAL #\d+/)
+    expect(() => m23.edit.transaction(tx => tx.createTyped('IfcProduct', []))).toThrow(/abstract entity type cannot be instantiated/)
+    expect(() => m23.edit.transaction(tx => tx.createTyped('IfcCartesianPoint', []))).toThrow(/expected 1 attributes, received 0/)
+  } finally {
+    m23.close()
+  }
+
+  // #107 predefinedTypes + #62 hollow profiles, PolygonalFaceSet, CSG, SurfaceFeature, empty assembly, bad item class
+  const m43 = await runtime.createModel({ schema: 'IFC4X3_ADD2', timestamp: '2026-01-01T00:00:00' })
+  try {
+    const { bodyContext, spatial } = m43.edit.bootstrap({ projectName: 'P', spatial: { site: 'S', building: 'B', storey: 'L' } })
+    expect(() => m43.edit.transaction(tx => tx.addProducts({
+      typeNames: ['IfcSlab'], predefinedTypes: ['FLOR'], placements: { positions: new Float64Array(3) },
+      containers: BigUint64Array.of(spatial!.storey), bodyContext, items: new BigUint64Array(0), itemOffsets: BigUint64Array.of(0n, 0n),
+    }))).toThrow(/predefinedTypes.*FLOR/)
+    expect(() => m43.edit.transaction(tx => {
+      const pt = tx.createTyped('IfcCartesianPoint', { Coordinates: { kind: 'list', values: [0, 0, 0].map(value => ({ kind: 'real64' as const, value })) } })
+      tx.addProducts({
+        typeNames: ['IfcSlab'], placements: { positions: new Float64Array(3) },
+        containers: BigUint64Array.of(spatial!.storey), bodyContext, items: BigUint64Array.of(pt), itemOffsets: BigUint64Array.of(0n, 1n),
+      })
+    })).toThrow(/IFCCARTESIANPOINT #\d+/)
+
+    const { solidIDs } = m43.edit.addSweptSolids({
+      profileKinds: Uint8Array.of(IfcProfileKind.circleHollow, IfcProfileKind.rectangleHollow),
+      profileParameters: Float64Array.of(0.2, 0.02, 0, 0, 0.4, 0.3, 0.02, 0),
+      placements: { positions: Float64Array.of(0, 0, 0, 1, 0, 0) },
+      kinds: Uint8Array.of(IfcSweepKind.extrusion, IfcSweepKind.extrusion),
+      directions: Float64Array.of(0, 0, 1, 0, 0, 1),
+      depthsOrAngles: Float64Array.of(2, 2),
+    })
+    expect(solidIDs).toHaveLength(2)
+    m43.edit.transaction(tx => {
+      const real = (value: number) => ({ kind: 'real64' as const, value })
+      const int = (n: number) => ({ kind: 'integer' as const, value: BigInt(n) })
+      const ref = (expressID: bigint) => ({ kind: 'ref' as const, expressID })
+      const list = (values: any[]) => ({ kind: 'list' as const, values })
+      const corners = [[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]]
+      const faces = [[1, 3, 2], [1, 2, 4], [2, 3, 4], [3, 1, 4]]
+      const pts = ref(tx.createTyped('IfcCartesianPointList3D', { CoordList: list(corners.map(p => list(p.map(real)))) }))
+      const pfs = tx.createTyped('IfcPolygonalFaceSet', { Coordinates: pts, Faces: list(faces.map(f => ref(tx.createTyped('IfcIndexedPolygonalFace', { CoordIndex: list(f.map(int)) })))) })
+      const at = tx.createTyped('IfcCartesianPoint', { Coordinates: list([0, 0, 0].map(real)) })
+      const cone = tx.createTyped('IfcRightCircularCone', { Position: ref(tx.createTyped('IfcAxis2Placement3D', { Location: ref(at) })), Height: real(1), BottomRadius: real(1) })
+      const base = tx.addProducts({
+        typeNames: ['IfcSlab', 'IfcSlab', 'IfcElementAssembly'],
+        placements: { positions: new Float64Array(9) },
+        containers: BigUint64Array.of(spatial!.storey, spatial!.storey, spatial!.storey),
+        bodyContext,
+        items: BigUint64Array.of(pfs, cone),
+        itemOffsets: BigUint64Array.of(0n, 1n, 2n, 2n),
+      })
+      // Empty assembly also works with omitted or 0n bodyContext.
+      const emptyAsm = tx.addProducts({
+        typeNames: ['IfcElementAssembly'],
+        placements: { positions: new Float64Array(3) },
+        containers: BigUint64Array.of(spatial!.storey),
+        bodyContext: 0n,
+        items: new BigUint64Array(0),
+        itemOffsets: BigUint64Array.of(0n, 0n),
+      })
+      // Mixed IFC4X3 batch on one element host: IfcPlate (IfcRelAggregates) + IfcSurfaceFeature (IfcRelAdheresToElement),
+      // both with auto-generated entropy and explicit 64-byte randomBytes.
+      tx.addProducts({
+        typeNames: ['IfcPlate', 'IfcSurfaceFeature'],
+        placements: { positions: new Float64Array(6) },
+        containers: BigUint64Array.of(base.productIDs[2]!, base.productIDs[2]!),
+        bodyContext,
+        items: BigUint64Array.of(pfs, pfs),
+        itemOffsets: BigUint64Array.of(0n, 1n, 2n),
+      })
+      tx.addProducts({
+        typeNames: ['IfcPlate', 'IfcSurfaceFeature'],
+        placements: { positions: new Float64Array(6) },
+        containers: BigUint64Array.of(emptyAsm.productIDs[0]!, emptyAsm.productIDs[0]!),
+        bodyContext,
+        items: BigUint64Array.of(pfs, pfs),
+        itemOffsets: BigUint64Array.of(0n, 1n, 2n),
+        randomBytes: Uint8Array.from({ length: 64 }, (_, i) => i + 1),
+      })
+    })
+    const savedText = new TextDecoder().decode(m43.edit.save())
+    expect(savedText).toContain('IFCRELADHERESTOELEMENT(')
+    // IFC4X3 forbids spatial containment of IfcSurfaceFeature (IfcFeatureElement.NotContained / AdheresToElement).
+    expect(() => m43.edit.transaction(tx => tx.addProducts({
+      typeNames: ['IfcSurfaceFeature'],
+      placements: { positions: new Float64Array(3) },
+      containers: BigUint64Array.of(spatial!.storey),
+      items: new BigUint64Array(0),
+      itemOffsets: BigUint64Array.of(0n, 0n),
+    }))).toThrow(/container/i)
+  } finally {
+    m43.close()
+  }
+})

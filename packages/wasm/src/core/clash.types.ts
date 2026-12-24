@@ -37,7 +37,27 @@ export interface IfcClashOptions {
    */
   setA?: readonly IfcClashSetEntry[]
   setB?: readonly IfcClashSetEntry[]
+  /**
+   * Raw bitmask of pair-exclusion rules. Defaults to `23` (`0x17`):
+   * - `1`: hosted elements (`IfcRelVoidsElement`, `IfcRelFillsElement`)
+   * - `2`: path-connected elements (`IfcRelConnectsPathElements`)
+   * - `4`: parts of the same `IfcRelAggregates` assembly (`ignoreSameAssembly`)
+   * - `8`: generally connected elements (`IfcRelConnectsElements`, off by default)
+   * - `16`: non-physical products such as spaces, openings and annotations
+   *
+   * Prefer the named `ignore*` booleans below; do not combine `exclusionFlags` with them.
+   */
   exclusionFlags?: number
+  /** Skip openings and fillings with their hosts (`IfcRelVoidsElement`, `IfcRelFillsElement`). Defaults to `true`. */
+  ignoreHosted?: boolean
+  /** Skip elements joined by `IfcRelConnectsPathElements` (wall joins). Defaults to `true`. */
+  ignorePathConnected?: boolean
+  /** Skip parts of the same `IfcRelAggregates` assembly. Defaults to `true`. */
+  ignoreSameAssembly?: boolean
+  /** Skip elements joined by `IfcRelConnectsElements`. Defaults to `false`. */
+  ignoreConnected?: boolean
+  /** Skip spaces, openings, annotations and other non-physical products. Defaults to `true`. */
+  ignoreNonPhysical?: boolean
   /** Maximum work units per run. Defaults to 50,000,000. */
   workBudget?: number
   /** Budget for clash detection and live geometry preparation. Defaults to 128 MiB. */
@@ -77,6 +97,8 @@ export interface IfcClashReportSummaryAndRows {
     version: 1
     hard: number
     clearance: number
+    /** Broad-phase overlapping candidate pairs skipped by relationship exclusion rules (`ignoreHosted`, `ignorePathConnected`, `ignoreSameAssembly`, `ignoreConnected`). Non-physical products dropped by `ignoreNonPhysical` are filtered before broad-phase and are not counted here. */
+    excluded_pairs?: number
     partial: boolean
     ingest_ns?: number
     detect_ns?: number

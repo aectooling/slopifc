@@ -3,7 +3,7 @@ const std = @import("std");
 
 pub const max_entries = 4096;
 
-pub const Kind = enum { point2, point3, direction, axis1, axis2, axis3, rectangle, circle, i_shape, polyline, arbitrary_closed, arbitrary_voids };
+pub const Kind = enum { point2, point3, direction, axis1, axis2, axis3, rectangle, circle, i_shape, circle_hollow, rectangle_hollow, polyline, arbitrary_closed, arbitrary_voids };
 pub const Key = struct {
     values: [5]u64,
     kind: Kind,

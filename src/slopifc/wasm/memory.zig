@@ -21,7 +21,7 @@ const heap_size = if (is_wasm) 0 else 16 * 1024 * 1024;
 
 const Statics = struct {
     /// Message for the most recent failing call.
-    error_buf: [512]u8 = undefined,
+    error_buf: [1024]u8 = undefined,
     error_len: usize = 0,
     /// Out-parameter block for hosts that have nowhere else to write.
     scratch: [1024]u8 align(8) = undefined,

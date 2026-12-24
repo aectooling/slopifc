@@ -4,7 +4,7 @@ import type { IfcCreatedIdRange, IfcTriangleMeshMetrics, IfcTriangleMeshOptions 
 
 /** Profile kinds for `IfcSweptSolidColumns.profileKinds`. `polyline` takes its outline and
  * voids from the ring columns. */
-export const IfcProfileKind = { rectangle: 0, circle: 1, iShape: 2, polyline: 3 } as const
+export const IfcProfileKind = { rectangle: 0, circle: 1, iShape: 2, polyline: 3, circleHollow: 4, rectangleHollow: 5 } as const
 /** Sweep kinds for `IfcSweptSolidColumns.kinds`. */
 export const IfcSweepKind = { extrusion: 0, revolution: 1 } as const
 /** Product kinds for `IfcProductColumns.kinds`. IFC2X3 writes furniture as IfcFurnishingElement. */
@@ -172,8 +172,8 @@ export interface IfcProductColumns extends IfcProductAttributes {
   readonly placements: IfcFrameColumns
   /** One spatial container or parent element ID per row. An element parent aggregates its parts. For space rows, supply an IfcBuildingStorey ID. */
   readonly containers: BigUint64Array
-  /** The 3D Body subcontext, for example `bootstrap().bodyContext`. */
-  readonly bodyContext: bigint | number
+  /** The 3D Body subcontext, for example `bootstrap().bodyContext`. Optional (or `0n`) when `items` is empty. */
+  readonly bodyContext?: bigint | number
   /** Required for IFC2X3; applied to every product and relationship. */
   readonly ownerHistory?: bigint | number
   /** Representation item IDs, grouped by itemOffsets. Items in one product share a representation type. */
@@ -517,14 +517,17 @@ export function copyProductColumns(input: IfcProductColumns | OwnedProducts): Ow
       }
     }
   }
+  const copiedItems = column(builder, 'items', items, 'BigUint64Array')
   const copy = {
     ...attributes,
     kinds: productKinds,
     placements: frames(builder, 'placements', placements),
     containers: containerIDs,
-    bodyContext: entity(bodyContext, 'bodyContext'),
+    bodyContext: copiedItems.length === 0 && (bodyContext === undefined || bodyContext === 0 || bodyContext === 0n)
+      ? 0n
+      : entity(bodyContext as bigint | number, 'bodyContext'),
     ...(ownerHistory === undefined ? {} : { ownerHistory: entity(ownerHistory, 'ownerHistory') }),
-    items: column(builder, 'items', items, 'BigUint64Array'),
+    items: copiedItems,
     itemOffsets: column(builder, 'itemOffsets', itemOffsets, 'BigUint64Array'),
     ...(globalIds === undefined ? {} : { globalIds: copyGlobalIds(globalIds) }),
     ...(copiedNames === undefined ? {} : { names: copiedNames }),
@@ -569,19 +572,23 @@ export function copyMappedItemColumns(input: IfcMappedItemColumns | OwnedMappedI
 const sharedNameEncoder = new TextEncoder()
 
 const voidingTypes = new Set(['IFCOPENINGELEMENT', 'IFCOPENINGSTANDARDCASE', 'IFCVOIDINGFEATURE', 'IFCEARTHWORKSCUT'])
+const surfaceFeatureTypes = new Set(['IFCSURFACEFEATURE'])
 
 /** 16 bytes per product plus 16 per relationship. Each void has its own relationship. */
 export function productEntropyBytes(columns: OwnedProducts): number {
   const contained = new Set<bigint>()
   const aggregated = new Set<bigint>()
+  const adhered = new Set<bigint>()
   let voids = 0
   columns.containers.forEach((id, i) => {
     const type = columns.typeNames?.[i]
-    if (type && voidingTypes.has(type.toUpperCase())) voids++
+    const upper = type?.toUpperCase()
+    if (upper && voidingTypes.has(upper)) voids++
+    else if (upper && surfaceFeatureTypes.has(upper)) adhered.add(id)
     else if (columns.kinds[i] === IfcProductKind.space) aggregated.add(id)
     else contained.add(id)
   })
-  return 16 * (columns.kinds.length + contained.size + aggregated.size + voids)
+  return 16 * (columns.kinds.length + contained.size + aggregated.size + adhered.size + voids)
 }
 
 /** UTF-8 bytes, rows + 1 offsets and, when any name is absent, presence flags. */

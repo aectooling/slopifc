@@ -348,12 +348,14 @@ fn execute(s: *Scene, req: t.Request) !u32 {
     if (req.flags & 4 != 0) sets = try Sets.init(a, try slice(Member, .{ .ptr = req.members_ptr, .len = req.members_len }, null), &control);
     j.digests = try a.alloc(groups.ModelDigest, s.models.items.len);
     for (s.models.items, j.digests) |m, *item| {
-        item.* = .{ .model_id = m.desc.model, .digest = try load(s, m, if (sets) |*v| v else null, &meshes, &products, &excluded, a, &control) };
+        item.* = .{ .model_id = m.desc.model, .digest = load(s, m, if (sets) |*v| v else null, &meshes, &products, &excluded, a, &control) catch |err|
+            return if (err == error.OutOfMemory and (j.counter.refused or s.counter.refused)) error.MemoryLimit else err };
     }
     std.sort.heap(groups.ModelDigest, j.digests, {}, groups.ModelDigest.less);
     const loaded = nanos();
     j.ingest_ns = loaded -| started;
-    j.result = try engine.run(a, mem, .{ .meshes = meshes.items, .products = products.items, .excluded = excluded }, &control);
+    j.result = engine.run(a, mem, .{ .meshes = meshes.items, .products = products.items, .excluded = excluded }, &control) catch |err|
+        return if (err == error.OutOfMemory and (j.counter.refused or s.counter.refused)) error.MemoryLimit else err;
     j.detect_ns = nanos() -| loaded;
     j.id = id();
     j.output = &.{};
@@ -394,6 +396,7 @@ pub export fn slopifc_wasm_edit_clash_summary(key: u32, out: *align(1) Span) i32
     var scratch = std.heap.ArenaAllocator.init(j.counter.interface());
     defer scratch.deinit();
     var summary = groups.build(scratch.allocator(), j.result.rows, j.result.partial, s.counter.peak) catch |e| return fail(e);
+    summary.excluded_pairs = j.result.excluded_pairs;
     summary.model_digests = j.digests;
     summary.ingest_ns = j.ingest_ns;
     summary.detect_ns = j.detect_ns;

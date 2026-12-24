@@ -179,16 +179,138 @@ pub noinline fn distance(a: Tri, b: Tri, best: *Distance) void {
         }
     }
 }
+pub const Component = struct {
+    bounds: Box,
+    sample: V,
+    first_vert: u32,
+    vert_count: u32,
+};
+pub const Components = struct {
+    items: []const Component,
+    unique_verts: []const V,
+};
+const PosKey = [3]u32;
+fn posKey(xyz: [3]f32) PosKey {
+    return .{
+        if (xyz[0] == 0) 0 else @bitCast(xyz[0]),
+        if (xyz[1] == 0) 0 else @bitCast(xyz[1]),
+        if (xyz[2] == 0) 0 else @bitCast(xyz[2]),
+    };
+}
+fn findRoot(parent: []u32, start: u32) u32 {
+    var r = start;
+    while (parent[r] != r) r = parent[r];
+    var x = start;
+    while (parent[x] != r) {
+        const next = parent[x];
+        parent[x] = r;
+        x = next;
+    }
+    return r;
+}
+pub noinline fn buildComponents(cache_alloc: std.mem.Allocator, scratch: std.mem.Allocator, mesh: t.Mesh, c: *t.Control) !Components {
+    const tri_count = mesh.indices.len / 3;
+    if (tri_count == 0) return .{ .items = &.{}, .unique_verts = &.{} };
+    var by_pos: std.AutoHashMapUnmanaged(PosKey, u32) = .{};
+    defer by_pos.deinit(scratch);
+    var verts: std.ArrayList(V) = .empty;
+    defer verts.deinit(scratch);
+    var parent: std.ArrayList(u32) = .empty;
+    defer parent.deinit(scratch);
+    for (0..tri_count) |ti| {
+        if (ti % 64 == 0) try c.tick();
+        var ids: [3]u32 = undefined;
+        for (0..3) |k| {
+            const idx = mesh.indices[ti * 3 + k];
+            const xyz = mesh.vertices[@as(usize, idx) * mesh.stride ..][0..3].*;
+            const gop = try by_pos.getOrPut(scratch, posKey(xyz));
+            if (!gop.found_existing) {
+                const vid: u32 = @intCast(verts.items.len);
+                gop.value_ptr.* = vid;
+                try verts.append(scratch, .{ xyz[0], xyz[1], xyz[2] });
+                try parent.append(scratch, vid);
+            }
+            ids[k] = gop.value_ptr.*;
+        }
+        const r0 = findRoot(parent.items, ids[0]);
+        const r1 = findRoot(parent.items, ids[1]);
+        if (r0 != r1) parent.items[r1] = r0;
+        const r2 = findRoot(parent.items, ids[2]);
+        const r01 = findRoot(parent.items, ids[0]);
+        if (r01 != r2) parent.items[r2] = r01;
+    }
+    const vcount = verts.items.len;
+    const comp_of = try scratch.alloc(u32, vcount);
+    defer scratch.free(comp_of);
+    const root_to_comp = try scratch.alloc(u32, vcount);
+    defer scratch.free(root_to_comp);
+    @memset(root_to_comp, std.math.maxInt(u32));
+    var comp_count: u32 = 0;
+    for (0..vcount) |vi| {
+        const root = findRoot(parent.items, @intCast(vi));
+        if (root_to_comp[root] == std.math.maxInt(u32)) {
+            root_to_comp[root] = comp_count;
+            comp_count += 1;
+        }
+        comp_of[vi] = root_to_comp[root];
+    }
+    const counts = try scratch.alloc(u32, comp_count);
+    defer scratch.free(counts);
+    @memset(counts, 0);
+    for (comp_of) |cid| counts[cid] += 1;
+    const items = try cache_alloc.alloc(Component, comp_count);
+    const unique_verts = try cache_alloc.alloc(V, vcount);
+    const cursors = try scratch.alloc(u32, comp_count);
+    defer scratch.free(cursors);
+    var offset: u32 = 0;
+    for (0..comp_count) |cid| {
+        items[cid] = .{ .bounds = .{}, .sample = @splat(0), .first_vert = offset, .vert_count = counts[cid] };
+        cursors[cid] = offset;
+        offset += counts[cid];
+    }
+    for (verts.items, comp_of) |v, cid| {
+        const pos = cursors[cid];
+        unique_verts[pos] = v;
+        cursors[cid] = pos + 1;
+        items[cid].bounds = items[cid].bounds.join(Box.point(v));
+    }
+    for (items) |*item| {
+        const center = item.bounds.center();
+        const slice = unique_verts[item.first_vert..][0..item.vert_count];
+        var best = slice[0];
+        var best_sq = dot(best - center, best - center);
+        for (slice[1..]) |v| {
+            const d = v - center;
+            const sq = dot(d, d);
+            if (sq < best_sq) {
+                best_sq = sq;
+                best = v;
+            }
+        }
+        item.sample = best;
+    }
+    return .{ .items = items, .unique_verts = unique_verts };
+}
 pub const Shape = struct {
     mesh: t.Mesh,
     m: t.Transform,
     tree: ?Tree,
     flipped: bool = false,
+    comps_slot: ?*?Components = null,
+    cache_alloc: ?std.mem.Allocator = null,
     pub noinline fn tri(s: Shape, i: u32) Tri {
         var a = s.mesh.triangle(i);
         for (&a) |*p| p.* = s.m.apply(p.*);
         if (s.flipped) std.mem.swap(V, &a[1], &a[2]);
         return a;
+    }
+    fn ensureComponents(s: Shape, scratch: std.mem.Allocator, c: *t.Control) !?Components {
+        const slot = s.comps_slot orelse return null;
+        if (slot.*) |existing| return existing;
+        const ca = s.cache_alloc orelse return null;
+        const built = try buildComponents(ca, scratch, s.mesh, c);
+        slot.* = built;
+        return built;
     }
     noinline fn bounds(s: Shape, i: u32) Box {
         return s.m.bounds(s.local(i));
@@ -203,12 +325,13 @@ pub const Shape = struct {
         return if (s.tree) |tr| tr.ids[tr.nodes[i].first + k] else @intCast(k);
     }
 };
-noinline fn rayHit(p: V, d: V, tr: Tri) ?f64 {
+const RayHit = union(enum) { miss, grazed, hit: f64 };
+noinline fn rayHit(p: V, d: V, tr: Tri) RayHit {
     // Shear into ray space and give each projected shared edge to exactly
     // one triangle, including when the hit is on a tessellation diagonal.
     const dir: [3]f64 = d;
     const z: usize = if (@abs(dir[0]) >= @abs(dir[1]) and @abs(dir[0]) >= @abs(dir[2])) 0 else if (@abs(dir[1]) >= @abs(dir[2])) 1 else 2;
-    if (dir[z] == 0) return null;
+    if (dir[z] == 0) return .miss;
     const x = (z + 1) % 3;
     const y = (z + 2) % 3;
     var u: [3]f64 = undefined;
@@ -227,18 +350,19 @@ noinline fn rayHit(p: V, d: V, tr: Tri) ?f64 {
         e[i] = u[i] * v[j] - u[j] * v[i];
         det += e[i];
     }
-    if (det == 0) return null;
+    if (det == 0) return .miss;
     for (e, 0..) |edge, i| {
         if (edge != 0) {
-            if ((edge < 0) != (det < 0)) return null;
+            if ((edge < 0) != (det < 0)) return .miss;
         } else {
             const j = (i + 1) % 3;
             const ascending = v[i] < v[j] or (v[i] == v[j] and u[i] > u[j]);
-            if (ascending != (det > 0)) return null;
+            if (ascending != (det > 0)) return .miss;
         }
     }
     const k = (e[0] * height[2] + e[1] * height[0] + e[2] * height[1]) / det;
-    return if (k > eps) k else null;
+    if (k > eps) return .{ .hit = k };
+    return if (k >= -eps) .grazed else .miss;
 }
 fn rayBox(p: V, d: V, b: Box) bool {
     var lo: f64 = 0;
@@ -255,9 +379,10 @@ fn rayBox(p: V, d: V, b: Box) bool {
     }
     return hi >= lo;
 }
-noinline fn ray(s: Shape, p: V, d: V, c: *t.Control) !struct { inside: bool, exit: f64 } {
+noinline fn ray(s: Shape, p: V, d: V, c: *t.Control) !struct { inside: bool, exit: f64, grazed: bool } {
     var count: u32 = 0;
     var near = t.inf;
+    var grazed = false;
     var stack: [65]u32 = undefined;
     stack[0] = 0;
     var sp: usize = 1;
@@ -277,13 +402,17 @@ noinline fn ray(s: Shape, p: V, d: V, c: *t.Control) !struct { inside: bool, exi
         }
         for (0..n) |k| {
             try c.tick();
-            if (rayHit(p, d, s.tri(s.prim(i, k)))) |h| {
-                near = @min(near, h);
-                count += 1;
+            switch (rayHit(p, d, s.tri(s.prim(i, k)))) {
+                .hit => |h| {
+                    near = @min(near, h);
+                    count += 1;
+                },
+                .grazed => grazed = true,
+                .miss => {},
             }
         }
     }
-    return .{ .inside = count % 2 == 1, .exit = near };
+    return .{ .inside = count % 2 == 1, .exit = near, .grazed = grazed };
 }
 const tilt: V = .{ 1, 0.13719, 0.27183 };
 noinline fn surfaceDistance(s: Shape, p: V, c: *t.Control) !f64 {
@@ -322,19 +451,21 @@ const Entry = struct {
         return std.math.order(x.lb, y.lb);
     }
 };
-noinline fn overlapDepth(a: Shape, b: Shape, relative: ?t.Transform) f64 {
+noinline fn boxOverlapDepth(local: Box, m_a: t.Transform, other_local: Box, relative: ?t.Transform) f64 {
     const m = relative orelse return t.inf;
-    const local = a.mesh.bounds;
-    const remote = m.bounds(b.mesh.bounds);
+    const remote = m.bounds(other_local);
     const widths: [3]f64 = @min(local.hi, remote.hi) - @max(local.lo, remote.lo);
-    const cols = a.m.cols;
-    const volume = @abs(a.m.determinant());
+    const cols = m_a.cols;
+    const volume = @abs(m_a.determinant());
     var upper = t.inf;
     for (0..3) |i| {
         const n = cross(cols[(i + 1) % 3], cols[(i + 2) % 3]);
         upper = @min(upper, widths[i] * volume / @sqrt(dot(n, n)));
     }
     return upper;
+}
+noinline fn overlapDepth(a: Shape, b: Shape, relative: ?t.Transform) f64 {
+    return boxOverlapDepth(a.mesh.bounds, a.m, b.mesh.bounds, relative);
 }
 pub noinline fn inspect(alloc: std.mem.Allocator, a: Shape, b: Shape, c: *t.Control) !Hit {
     if (a.mesh.indices.len < 3 or b.mesh.indices.len < 3) return .{};
@@ -411,24 +542,135 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a: Shape, b: Shape, c: *t.Cont
             }
         }
     }
-    if (hard and (crossed or c.req.flags & 32 != 0)) {
-        for ([2]Shape{ a, b }, [2]Shape{ b, a }) |s, other| {
-            for (0..s.mesh.indices.len / 3) |i| {
-                const tr = s.tri(@intCast(i));
-                for (tr) |v| {
+    if (hard and !crossed and c.req.flags & 32 != 0) {
+        for ([2]Shape{ a, b }, [2]Shape{ b, a }, [2]?t.Transform{ a_from_b, b_from_a }, [2]?t.Transform{ b_from_a, a_from_b }) |s, other, s_from_other, other_from_s| {
+            const ob = other.bounds(0);
+            if (try s.ensureComponents(alloc, c)) |comps| {
+                var inside_comps: usize = 0;
+                for (comps.items) |comp| {
                     try c.tick();
-                    if (!other.bounds(0).contains(Box.point(v)) or !(try ray(other, v, tilt, c)).inside) continue;
-                    const depth = try surfaceDistance(other, v, c);
+                    const cb = s.m.bounds(comp.bounds);
+                    if (ob.distance(cb) > 0) continue;
+                    const v = s.m.apply(comp.sample);
+                    if (!ob.contains(Box.point(v))) continue;
+                    const probe = try ray(other, v, tilt, c);
+                    var depth: f64 = if (probe.inside) try surfaceDistance(other, v, c) else 0;
+                    // If the representative vertex grazed `other`'s boundary
+                    // (within `eps` of a face so `rayHit` dropped the exit hit
+                    // or `surfaceDistance <= eps`), scan the component's
+                    // vertices once to find a strictly interior witness.
+                    if ((probe.inside and depth <= eps) or (!probe.inside and probe.grazed)) {
+                        depth = 0;
+                        for (comps.unique_verts[comp.first_vert..][0..comp.vert_count]) |lv| {
+                            try c.tick();
+                            const w = s.m.apply(lv);
+                            if (!ob.contains(Box.point(w)) or !(try ray(other, w, tilt, c)).inside) continue;
+                            const d = try surfaceDistance(other, w, c);
+                            if (d > eps) {
+                                depth = d;
+                                break;
+                            }
+                        }
+                    }
                     if (depth <= eps) continue;
-                    if (!crossed and other.bounds(0).contains(s.bounds(0))) {
+                    inside_comps += 1;
+                    if (comps.items.len == 1 and ob.contains(s.bounds(0))) {
                         hit.contained = true;
                         hit.depth = extent;
                         hit.box = s.bounds(0);
                         return hit;
                     }
-                    hit.depth = @max(hit.depth, @min(depth, extent));
-                    hit.box = hit.box.join(Box.point(v));
+                    const comp_overlap = Box{ .lo = @max(cb.lo, ob.lo), .hi = @min(cb.hi, ob.hi) };
+                    const comp_extent = @min(
+                        @reduce(.Min, comp_overlap.hi - comp_overlap.lo),
+                        boxOverlapDepth(comp.bounds, s.m, other.mesh.bounds, s_from_other),
+                        boxOverlapDepth(other.mesh.bounds, other.m, comp.bounds, other_from_s),
+                        extent,
+                    );
+                    if (ob.contains(cb)) {
+                        hit.depth = @max(hit.depth, comp_extent);
+                        hit.box = hit.box.join(cb);
+                        continue;
+                    }
+                    var max_depth = depth;
+                    for (comps.unique_verts[comp.first_vert..][0..comp.vert_count]) |lv| {
+                        try c.tick();
+                        const w = s.m.apply(lv);
+                        if (!ob.contains(Box.point(w)) or !(try ray(other, w, tilt, c)).inside) continue;
+                        const d = try surfaceDistance(other, w, c);
+                        if (d > eps) {
+                            max_depth = @max(max_depth, d);
+                            hit.box = hit.box.join(Box.point(w));
+                        }
+                    }
+                    hit.depth = @max(hit.depth, @min(max_depth, comp_extent));
                 }
+                if (comps.items.len > 1 and inside_comps == comps.items.len and ob.contains(s.bounds(0))) {
+                    hit.contained = true;
+                    hit.depth = extent;
+                    hit.box = s.bounds(0);
+                    return hit;
+                }
+            } else {
+                for (0..s.mesh.indices.len / 3) |i| {
+                    const tr = s.tri(@intCast(i));
+                    for (tr) |v| {
+                        try c.tick();
+                        if (!ob.contains(Box.point(v)) or !(try ray(other, v, tilt, c)).inside) continue;
+                        const depth = try surfaceDistance(other, v, c);
+                        if (depth <= eps) continue;
+                        if (ob.contains(s.bounds(0))) {
+                            hit.contained = true;
+                            hit.depth = extent;
+                            hit.box = s.bounds(0);
+                            return hit;
+                        }
+                        hit.depth = @max(hit.depth, @min(depth, extent));
+                        hit.box = hit.box.join(Box.point(v));
+                    }
+                }
+            }
+        }
+    } else if (hard and crossed) {
+        for ([2]Shape{ a, b }, [2]Shape{ b, a }) |s, other| {
+            if (s.mesh.indices.len == 0) continue;
+            const ob = other.bounds(0);
+            var min_idx: u32 = std.math.maxInt(u32);
+            var max_idx: u32 = 0;
+            for (s.mesh.indices) |idx| {
+                min_idx = @min(min_idx, idx);
+                max_idx = @max(max_idx, idx);
+            }
+            const span: usize = @as(usize, max_idx - min_idx) + 1;
+            const use_bitset = span <= 65536 or span <= s.mesh.indices.len * 4;
+            var stack_bits: [64]u8 = @splat(0);
+            const heap_bits: ?[]u8 = if (use_bitset and span > stack_bits.len * 8) blk: {
+                const buf = try alloc.alloc(u8, (span + 7) / 8);
+                @memset(buf, 0);
+                break :blk buf;
+            } else null;
+            defer if (heap_bits) |buf| alloc.free(buf);
+            const visited_bits: []u8 = if (heap_bits) |buf| buf else stack_bits[0..];
+            var seen_sparse: std.AutoHashMapUnmanaged(u32, void) = .{};
+            defer seen_sparse.deinit(alloc);
+            for (s.mesh.indices) |idx| {
+                if (use_bitset) {
+                    const rel: usize = idx - min_idx;
+                    const mask = @as(u8, 1) << @intCast(rel & 7);
+                    if (visited_bits[rel >> 3] & mask != 0) continue;
+                    visited_bits[rel >> 3] |= mask;
+                } else {
+                    const gop = try seen_sparse.getOrPut(alloc, idx);
+                    if (gop.found_existing) continue;
+                }
+                const xyz = s.mesh.vertices[@as(usize, idx) * s.mesh.stride ..][0..3];
+                const v = s.m.apply(.{ xyz[0], xyz[1], xyz[2] });
+                try c.tick();
+                if (!ob.contains(Box.point(v)) or !(try ray(other, v, tilt, c)).inside) continue;
+                const depth = try surfaceDistance(other, v, c);
+                if (depth <= eps) continue;
+                hit.depth = @max(hit.depth, @min(depth, extent));
+                hit.box = hit.box.join(Box.point(v));
             }
         }
     }

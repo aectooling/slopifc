@@ -627,10 +627,9 @@ test "an unsupported composite segment cannot turn into a straight edge" {
         \\#21=IFCCOMPOSITECURVE((#22,#23),.F.);
         \\#22=IFCCOMPOSITECURVESEGMENT(.CONTINUOUS.,.T.,#24);
         \\#23=IFCCOMPOSITECURVESEGMENT(.CONTINUOUS.,.T.,#25);
-        \\#24=IFCBSPLINECURVEWITHKNOTS(2,(#26,#27,#28),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),.UNSPECIFIED.);
+        \\#24=IFCOFFSETCURVE2D(#25,0.1,.F.);
         \\#25=IFCPOLYLINE((#28,#29,#30,#26));
         \\#26=IFCCARTESIANPOINT((0.3,-0.1));
-        \\#27=IFCCARTESIANPOINT((0.,0.6));
         \\#28=IFCCARTESIANPOINT((-0.3,-0.1));
         \\#29=IFCCARTESIANPOINT((-0.3,-0.2));
         \\#30=IFCCARTESIANPOINT((0.3,-0.2));

@@ -288,7 +288,7 @@ fn detect(file: ?*File, r: *const geometry.Result, o: Options, token: ?*const Ca
     var out: std.Io.Writer.Allocating = .init(a);
     defer out.deinit();
     const w = &out.writer;
-    w.print("{{\"version\":1,\"partial\":{},\"work\":{d},\"peak_bytes\":{d},\"count\":{d},\"findings\":", .{ result.partial, result.work, counter.peak, result.rows.len }) catch return error.OutOfMemory;
+    w.print("{{\"version\":1,\"partial\":{},\"work\":{d},\"peak_bytes\":{d},\"count\":{d},\"excluded_pairs\":{d},\"findings\":", .{ result.partial, result.work, counter.peak, result.rows.len, result.excluded_pairs }) catch return error.OutOfMemory;
     engine.report.write(w, result.rows) catch return error.OutOfMemory;
     w.writeByte('}') catch return error.OutOfMemory;
     return out.toOwnedSliceSentinel(0) catch error.OutOfMemory;

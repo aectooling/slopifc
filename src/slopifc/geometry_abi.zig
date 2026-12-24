@@ -69,15 +69,35 @@ pub fn fail(err: anyerror) u32 {
     return failAt(err, null);
 }
 
-fn failAt(err: anyerror, report: ?*const reports.diagnostics.Report) u32 {
+pub fn failBatch(err: anyerror, report: ?*const reports.diagnostics.Report) u32 {
     switch (err) {
         error.UnreadableRecord => {},
-        error.GeometryTooLarge => if (report != null and report.?.failure_product_id != 0)
-            c.setLastError("geometry preparation failed: GeometryTooLarge for product #{d}. Check per-product work and memory limits. Simplify the geometry or adjust curve quality.", .{report.?.failure_product_id})
-        else
-            c.setLastError("geometry preparation failed: GeometryTooLarge. Check coordinate range, per-product limits and the 512 MiB render data limit. Adjust curve quality, select fewer products or use geometry batches.", .{}),
-        else => c.setLastError("geometry preparation failed: {s}", .{@errorName(err)}),
+        error.GeometryTooLarge => {
+            const detail = if (report) |r| limitDescription(r.failure_detail) else null;
+            if (report != null and report.?.failure_product_id != 0) {
+                if (detail) |desc|
+                    c.setLastError("geometry preparation failed: GeometryTooLarge for product #{d} ({s}). Adjust batch limits (output_limit_bytes, scratch_limit_bytes, context_limit_bytes, cache_limit_bytes) or curve quality.", .{ report.?.failure_product_id, desc })
+                else
+                    c.setLastError("geometry preparation failed: GeometryTooLarge for product #{d}. Adjust batch limits (output_limit_bytes, scratch_limit_bytes, context_limit_bytes, cache_limit_bytes) or curve quality.", .{report.?.failure_product_id});
+            } else {
+                c.setLastError("geometry preparation failed: GeometryTooLarge. Adjust batch limits (output_limit_bytes, scratch_limit_bytes, context_limit_bytes, cache_limit_bytes) or curve quality.", .{});
+            }
+        },
+        else => return failAt(err, report),
     }
+    return statusFor(err);
+}
+
+fn limitDescription(detail: reports.diagnostics.Detail) ?[]const u8 {
+    return switch (detail) {
+        .product_scratch_limit => "exceeded 96 MiB per-product scratch limit",
+        .product_mesh_limit => "exceeded 128 MiB per-product mesh limit",
+        .sweep_intersection_limit => "exceeded swept-disk intersection-pair limit (about 2,828 segments)",
+        else => null,
+    };
+}
+
+fn statusFor(err: anyerror) u32 {
     return switch (err) {
         error.InvalidOptions => 1,
         error.UnsupportedSchema, error.Parse, error.UnreadableRecord => 3,
@@ -86,6 +106,20 @@ fn failAt(err: anyerror, report: ?*const reports.diagnostics.Report) u32 {
         error.IncompleteGeometry => 9,
         else => 8,
     };
+}
+
+fn failAt(err: anyerror, report: ?*const reports.diagnostics.Report) u32 {
+    switch (err) {
+        error.UnreadableRecord => {},
+        error.GeometryTooLarge => if (report != null and report.?.failure_product_id != 0) {
+            if (limitDescription(report.?.failure_detail)) |desc|
+                c.setLastError("geometry preparation failed: GeometryTooLarge for product #{d} ({s}). Simplify the geometry or adjust curve quality.", .{ report.?.failure_product_id, desc })
+            else
+                c.setLastError("geometry preparation failed: GeometryTooLarge for product #{d}. Check per-product work and memory limits (96 MiB scratch, 128 MiB mesh) or curve quality.", .{report.?.failure_product_id});
+        } else c.setLastError("geometry preparation failed: GeometryTooLarge. Check coordinate range, per-product limits and the 512 MiB render data limit. Adjust curve quality, select fewer products or use geometry batches.", .{}),
+        else => c.setLastError("geometry preparation failed: {s}", .{@errorName(err)}),
+    }
+    return statusFor(err);
 }
 pub fn success() u32 {
     c.setLastError("", .{});
@@ -101,14 +135,15 @@ pub export fn slopifc_geometry_abi_version() u32 {
 pub export fn slopifc_native_geometry_prepare(file: ?*File, options: ?*const Options, cancellation: ?*const std.atomic.Value(u32), out: ?*?*geometry.Result, report_out: ?*?*reports.Owned) u32 {
     if (out) |o| o.* = null;
     if (report_out) |o| o.* = null;
-    prepare(file, options, cancellation, out, report_out) catch |err| {
+    var unreported: reports.diagnostics.Report = .{ .capture_details = false };
+    prepare(file, options, cancellation, out, report_out, &unreported) catch |err| {
         const owned = if (report_out) |ptr| ptr.* else null;
-        return failAt(err, if (owned) |r| &r.report else null);
+        return failAt(err, if (owned) |r| &r.report else &unreported);
     };
     return success();
 }
 
-fn prepare(file: ?*File, options: ?*const Options, cancellation: ?*const std.atomic.Value(u32), out: ?*?*geometry.Result, report_out: ?*?*reports.Owned) !void {
+fn prepare(file: ?*File, options: ?*const Options, cancellation: ?*const std.atomic.Value(u32), out: ?*?*geometry.Result, report_out: ?*?*reports.Owned, unreported: *reports.diagnostics.Report) !void {
     const output = out orelse return error.InvalidOptions;
     const source = file orelse return error.InvalidOptions;
     const request = try decode(options);
@@ -126,7 +161,7 @@ fn prepare(file: ?*File, options: ?*const Options, cancellation: ?*const std.ato
     errdefer allocator.destroy(result);
     result.* = try geometry.prepare(allocator, try parsed(source, report), request.flags, .{
         .express_ids = request.express_ids,
-        .report = report,
+        .report = report orelse unreported,
         .quality = request.quality,
         .cancellation = cancellation,
         .execution = request.execution,

@@ -395,8 +395,15 @@ function formatEditMessage(error: IfcError): void {
   if (builder !== undefined) {
     const reason = nativeEditPrefix.exec(native)?.[1] ?? ''
     const text = builderReasons[reason] ?? reason.replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase()
-    const where = [error.requestIndex === undefined ? undefined : `row ${error.requestIndex}`, error.column, error.tableRow === undefined ? undefined : `table row ${error.tableRow}`, error.ringIndex === undefined ? undefined : `ring ${error.ringIndex}`, error.entityId === undefined ? undefined : `#${error.entityId}`,
-      error.requiredRandomBytes === undefined ? undefined : `need ${error.requiredRandomBytes} bytes`].filter(Boolean).join(', ')
+    const where = [
+      error.requestIndex === undefined ? undefined : `row ${error.requestIndex}`,
+      error.column,
+      error.tableRow === undefined ? undefined : `table row ${error.tableRow}`,
+      error.ringIndex === undefined ? undefined : `ring ${error.ringIndex}`,
+      error.entityId === undefined ? undefined : error.entityType === undefined ? `#${error.entityId}` : `${error.entityType} #${error.entityId}`,
+      error.receivedKind === undefined ? undefined : `value ${error.receivedKind}`,
+      error.requiredRandomBytes === undefined ? undefined : `need ${error.requiredRandomBytes} bytes`,
+    ].filter(Boolean).join(', ')
     error.message = `Cannot add ${builderLabels[builder] ?? builder}: ${text}${where === '' ? '' : ` (${where})`}. ${editRecovery(error.code)}`
     builderErrors.add(error)
     return
@@ -411,13 +418,16 @@ function formatEditMessage(error: IfcError): void {
   const reasons: Partial<Record<IfcEditErrorCode, string>> = {
     unknown_entity: 'entity does not exist', wrong_value_kind: 'value has the wrong kind',
     required_attribute: 'a required attribute is absent', derived_attribute: 'attribute requires its schema-defined derived status',
-    arity: 'record layout does not match the requested schema slot', attribute_index: 'attribute index is outside the schema',
+    arity: error.schemaArity !== undefined && error.recordArity !== undefined
+      ? `expected ${error.schemaArity} attributes, received ${error.recordArity}`
+      : 'record layout does not match the requested schema slot',
+    attribute_index: 'attribute index is outside the schema',
     missing_reference: `referenced entity #${error.referencedId} does not exist`,
     product_not_owner: `product does not own property set #${error.propertySetId}`,
     inherited_property_set: `product inherits the property set from type #${error.referencedId}`,
     type_not_owner: `type does not own property set #${error.propertySetId}`,
     required_inverse: 'the edit would leave a required inverse empty',
-    wrong_entity_type: `expected ${error.expectedType ?? 'a supported IFC type'}, received ${error.entityType ?? 'an unknown type'}`,
+    wrong_entity_type: `expected ${error.expectedType ?? 'a supported IFC type'}, received ${error.receivedKind ?? error.entityType ?? 'an unknown type'}${error.referencedId === undefined ? '' : ` #${error.referencedId}`}`,
     property_not_in_set: `property is not a member of property set #${error.propertySetId}`,
     property_type_change: 'value does not match the existing IFC wrapper',
     property_not_found: 'named property was not found',
@@ -425,12 +435,16 @@ function formatEditMessage(error: IfcError): void {
     owner_history_required: 'IFC2X3 requires an OwnerHistory', duplicate_property: 'duplicate property name',
     ambiguous_occurrence_set: 'multiple occurrence sets match the inherited set name',
     duplicate_set_name: 'a set with this name already exists', unnamed_inherited_set: 'inherited set needs a name for product-scoped editing',
-    entity_not_editable: 'entity has no editable simple attribute representation',
+    entity_not_editable: /WriteCheckFailed: abstract_type\b/.test(native) ? 'abstract entity type cannot be instantiated' : 'entity has no editable simple attribute representation',
     insufficient_entropy: `need at least ${error.requiredRandomBytes} random bytes`,
     string_too_long: 'string exceeds the schema length limit',
     out_of_memory: `out of memory (requested bytes: ${/requested bytes: (\d+)/.exec(native)?.[1] ?? 0})`,
   }
-  const kinds = error.expectedKind === undefined ? '' : ` Expected ${error.expectedKind}${error.receivedKind === undefined ? '' : `, received ${error.receivedKind}`}.`
+  const kinds = error.expectedKind === undefined
+    ? ''
+    : error.expectedKind === 'enumeration' && error.expectedType !== undefined && error.receivedKind?.startsWith('.') && error.receivedKind.endsWith('.')
+      ? ` ${error.expectedType} has no value ${error.receivedKind.slice(1, -1)}.`
+      : ` Expected ${error.expectedKind === 'enumeration' && error.expectedType !== undefined ? `${error.expectedType} (enumeration)` : error.expectedKind}${error.receivedKind === undefined ? '' : `, received ${error.receivedKind}`}.`
   const gap = error.requestedAttributeName === undefined ? '' : ` Requested ${error.requestedAttributeName} (index ${error.requestedAttributeIndex}); required gap ${attribute} (index ${error.attributeIndex}).`
   const context = [error.propertyName === undefined ? undefined : `property '${error.propertyName}'`, error.setName === undefined ? undefined : `set '${error.setName}'`].filter(Boolean)
   const nativeReason = nativeEditPrefix.exec(native)?.[1]

@@ -452,4 +452,124 @@ ENDSEC;END-ISO-10303-21;`
       expect(again.bytes).toEqual(exported.bytes)
     }
   })
+  it('exposes named ignore* switches, reports excluded_pairs and keeps bent-cable containment fast', async () => {
+    const runtime = await createSlopIfc({ wasmBinary })
+    const asmSource = wall.replace('#21=IFCWALL', "#77=IFCRELAGGREGATES('A',$,$,$,#20,(#21));\n#21=IFCWALL")
+    const session = await runtime.openSession(new TextEncoder().encode(asmSource), { worker: false })
+    try {
+      await session.prepareSnapshot()
+      const def = await session.detectClashes({ mode: 'hard' })
+      expect(def.rows).toHaveLength(0)
+      expect(def.summary.excluded_pairs).toBe(1)
+      const intra = await session.detectClashes({ mode: 'hard', ignoreSameAssembly: false })
+      expect(intra.rows).toHaveLength(1)
+      expect(intra.summary.excluded_pairs).toBe(0)
+      await expect(session.detectClashes({ exclusionFlags: 23, ignoreSameAssembly: false })).rejects.toThrow(/Cannot combine exclusionFlags/)
+    } finally {
+      session.dispose()
+    }
+
+    // #108: parallel bent cables do not blow the work budget with checkContainment enabled.
+    const model = await runtime.createModel({ schema: 'IFC4', timestamp: '2026-01-01T00:00:00' })
+    const ids = model.edit.bootstrap({ projectName: 'P', spatial: { site: 'S', building: 'B', storey: 'G' } })
+    const text = (value: string) => ({ kind: 'string' as const, value })
+    const real = (value: number) => ({ kind: 'real64' as const, value })
+    const list = (values: any[]) => ({ kind: 'list' as const, values })
+    const ref = (expressID: bigint) => ({ kind: 'ref' as const, expressID })
+    model.edit.transaction(tx => {
+      const cables = Array.from({ length: 50 }, (_, i) => {
+        const y = 0.014 * i
+        const pts = [[0, y, 0], [20 - y, y, 0], [20 - y, 20, 0]]
+        const line = tx.createTyped('IfcPolyline', { Points: list(pts.map(p => ref(tx.createTyped('IfcCartesianPoint', { Coordinates: list(p.map(real)) })))) })
+        const disk = tx.createTyped('IfcSweptDiskSolid', { Directrix: ref(line), Radius: real(0.005) })
+        const body = tx.createTyped('IfcShapeRepresentation', { ContextOfItems: ref(ids.bodyContext), RepresentationIdentifier: text('Body'), RepresentationType: text('AdvancedSweptSolid'), Items: list([ref(disk)]) })
+        const shape = tx.createTyped('IfcProductDefinitionShape', { Representations: list([ref(body)]) })
+        return ref(tx.createTyped('IfcCableSegment', { GlobalId: text(model.edit.generateGlobalId()), Name: text(`Cable ${i}`), Representation: ref(shape) }))
+      })
+      tx.createTyped('IfcRelContainedInSpatialStructure', { GlobalId: text(model.edit.generateGlobalId()), RelatedElements: list(cables), RelatingStructure: ref(ids.spatial!.storey) })
+    })
+    const cableSession = await runtime.openSession(model.edit.save(), { worker: false })
+    model.close()
+    try {
+      await cableSession.prepareSnapshot({ render: { curveQuality: { chordErrorMetres: 0.0002, maxAngleRadians: 0.21, maxSegments: 64 } } })
+      const res = await cableSession.detectClashes({ mode: 'hard', checkContainment: true, workBudget: 2_000_000 })
+      expect(res.rows).toHaveLength(0)
+    } finally {
+      cableSession.dispose()
+    }
+
+    // Containment edge cases: sample vertex 1e-10 inside boundary + multi-component partial containment.
+    const boxFaces = [0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7, 0, 1, 5, 0, 5, 4, 1, 2, 6, 1, 6, 5, 2, 3, 7, 2, 7, 6, 3, 0, 4, 3, 4, 7]
+    const makeBox = (x0: number, x1: number, h: number, mid = false): [number[], number[]] => {
+      const v = [x0, -h, -h, x1, -h, -h, x1, h, -h, x0, h, -h, x0, -h, h, x1, -h, h, x1, h, h, x0, h, h]
+      const f = boxFaces.slice()
+      if (mid) {
+        v.push(x1, 0, 0)
+        f.splice(18, 6, 1, 2, 8, 2, 6, 8, 6, 5, 8, 5, 1, 8)
+      }
+      return [v, f]
+    }
+    const combine = ([v1, f1]: [number[], number[]], [v2, f2]: [number[], number[]]): [number[], number[]] => [
+      [...v1, ...v2],
+      [...f1, ...f2.map(i => i + v1.length / 3)],
+    ]
+    const makeModel = (boxes: [number[], number[]][]): IfcClashModel => {
+      const u = (fn: (b: [number[], number[]], i: number) => number) => Uint32Array.from(boxes, fn)
+      return {
+        modelId: 0,
+        renderData: {
+          vertexStride: 3,
+          vertexChunks: boxes.map(([v]) => Float32Array.from(v)),
+          indexChunks: boxes.map(([, f]) => Uint32Array.from(f)),
+          geometries: {
+            count: boxes.length,
+            vertexOffsets: u(() => 0),
+            vertexCounts: u(([v]) => v.length / 3),
+            indexOffsets: u(() => 0),
+            indexCounts: u(([, f]) => f.length),
+            vertexChunkIndices: u((_, i) => i),
+            indexChunkIndices: u((_, i) => i),
+          },
+          instances: {
+            count: boxes.length,
+            geometryIndices: u((_, i) => i),
+            entityIndices: u((_, i) => i),
+            matrices: Float32Array.from(boxes.flatMap(() => [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1])),
+            flags: new Uint8Array(boxes.length),
+          },
+          entities: { expressIDs: BigUint64Array.from(boxes, (_, i) => BigInt(i + 1)) },
+          modelOrigin: new Float64Array(3),
+        } as any,
+      }
+    }
+    const graze = await runtime.detectClashes([makeModel([makeBox(-3, 0, 3), makeBox(-1, -1e-10, 1, true)])])
+    expect(graze.rows).toHaveLength(1)
+    expect(graze.rows[0]!.containment).toBe(true)
+
+    const outer = combine(makeBox(-5, -3, 3), makeBox(3, 5, 3))
+    const inner = combine(makeBox(-4.1, -4, 0.05), makeBox(-1, 1, 1))
+    const partialTight = await runtime.detectClashes([makeModel([outer, inner])], { hardToleranceM: 0.001 })
+    expect(partialTight.rows).toHaveLength(1)
+    expect(partialTight.rows[0]!.containment).toBe(false)
+    expect(partialTight.rows[0]!.penetration_depth_m).toBeLessThan(0.2)
+    const partialLoose = await runtime.detectClashes([makeModel([outer, inner])], { hardToleranceM: 1.5 })
+    expect(partialLoose.rows).toHaveLength(0)
+
+    // Rotated 45° thin (2 x 0.01 x 2) component inside a large box alongside a second disconnected component
+    // must bound depth by its rotated local thickness (~0.01 m), not its world AABB (~1.42 m).
+    const makeRect = (x0: number, x1: number, y0: number, y1: number, z0: number, z1: number): [number[], number[]] => [
+      [x0, y0, z0, x1, y0, z0, x1, y1, z0, x0, y1, z0, x0, y0, z1, x1, y0, z1, x1, y1, z1, x0, y1, z1],
+      boxFaces.slice(),
+    ]
+    const rotInner = combine(makeRect(-1, 1, -0.005, 0.005, -1, 1), makeRect(10, 12, 10, 12, -1, 1))
+    const rotOuter = makeBox(-5, 5, 5)
+    const rotModel = makeModel([rotOuter, rotInner])
+    const s = Math.SQRT1_2
+    rotModel.renderData.instances.matrices.set([s, s, 0, 0, -s, s, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1], 16)
+    const rotTight = await runtime.detectClashes([rotModel], { hardToleranceM: 0.001 })
+    expect(rotTight.rows).toHaveLength(1)
+    expect(rotTight.rows[0]!.penetration_depth_m).toBeLessThan(0.02)
+    const rotLoose = await runtime.detectClashes([rotModel], { hardToleranceM: 0.1 })
+    expect(rotLoose.rows).toHaveLength(0)
+  })
 })

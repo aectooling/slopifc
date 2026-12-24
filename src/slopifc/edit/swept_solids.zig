@@ -11,7 +11,7 @@ const Scanner = cold_host.ref_scan.Scanner;
 const rings = cold_host.profile_rings;
 
 /// `polyline` takes its outline and voids from the ring columns.
-pub const ProfileKind = enum(u8) { rectangle, circle, i_shape, polyline };
+pub const ProfileKind = enum(u8) { rectangle, circle, i_shape, polyline, circle_hollow, rectangle_hollow };
 pub const SweepKind = enum(u8) { extrusion, revolution };
 // A conservative builder floor, stricter than the reader's positive-angle
 // rule. Near-zero sweeps leave thin triangles that strict render checks can
@@ -78,8 +78,9 @@ pub const Columns = struct {
 fn profileKey(kind: ProfileKind, parameters: [4]f64, position: u64) !c.Key {
     try c.finite(&parameters);
     const width: usize = switch (kind) {
-        .rectangle => 2,
+        .rectangle, .circle_hollow => 2,
         .circle => 1,
+        .rectangle_hollow => 3,
         .i_shape => 4,
         .polyline => unreachable,
     };
@@ -87,10 +88,16 @@ fn profileKey(kind: ProfileKind, parameters: [4]f64, position: u64) !c.Key {
     for (parameters[width..]) |value| if (value != 0) return error.InvalidProfileParameters;
     if (kind == .i_shape and (parameters[2] >= parameters[0] or parameters[3] >= parameters[1] / 2))
         return error.InvalidProfileParameters;
+    if (kind == .circle_hollow and parameters[1] >= parameters[0])
+        return error.InvalidProfileParameters;
+    if (kind == .rectangle_hollow and (parameters[2] >= parameters[0] / 2 or parameters[2] >= parameters[1] / 2))
+        return error.InvalidProfileParameters;
     var key = c.Key.reals(switch (kind) {
         .rectangle => .rectangle,
         .circle => .circle,
         .i_shape => .i_shape,
+        .circle_hollow => .circle_hollow,
+        .rectangle_hollow => .rectangle_hollow,
         .polyline => unreachable,
     }, parameters[0..width]);
     key.values[4] = position;
@@ -112,8 +119,8 @@ fn axisSpan(kind: ProfileKind, parameters: [4]f64, origin: c.Vec3, direction: c.
         .distance = @abs(offset.value),
         .uncertainty = offset.uncertainty,
         .extent = switch (kind) {
-            .circle => parameters[0],
-            .rectangle, .i_shape => @abs(normal[0]) * (parameters[0] / 2) + @abs(normal[1]) * (parameters[1] / 2),
+            .circle, .circle_hollow => parameters[0],
+            .rectangle, .i_shape, .rectangle_hollow => @abs(normal[0]) * (parameters[0] / 2) + @abs(normal[1]) * (parameters[1] / 2),
             .polyline => unreachable,
         },
     };

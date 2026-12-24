@@ -1507,6 +1507,22 @@ boundaries, not estimated per-entity completion percentages.
 
 Compile-checked usage examples live in [`examples/`](examples/).
 
+## Clash detection
+
+`await session.detectClashes(options)` checks prepared geometry for hard
+interpenetration and clearance clashes. By default it excludes related pairs
+with `ignoreHosted: true` (bit `1`), `ignorePathConnected: true` (bit `2`),
+`ignoreSameAssembly: true` (bit `4`, parts of the same `IfcRelAggregates`
+assembly), `ignoreConnected: false` (bit `8`) and `ignoreNonPhysical: true`
+(bit `16`) — equivalent to `exclusionFlags: 23`. Pass `ignoreSameAssembly: false`
+to check elements inside assemblies. `summary.excluded_pairs` reports how many
+broad-phase overlapping candidate pairs were skipped by relationship exclusions
+(`ignoreHosted`, `ignorePathConnected`, `ignoreSameAssembly`, `ignoreConnected`);
+non-physical products excluded by `ignoreNonPhysical` are filtered before broad-phase.
+
+`workBudget` defaults to `50_000_000`, `memoryLimitBytes` defaults to 128 MiB,
+and `maxFindings` defaults to `10_000`.
+
 ## Curve sampling
 
 Pass `render: { curveQuality: { chordErrorMetres: 0.001 } }` to `prepare()`, a

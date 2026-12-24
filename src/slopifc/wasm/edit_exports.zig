@@ -141,7 +141,7 @@ pub fn typedFailure(model: *Model, err: anyerror) i32 {
         return mem.fail(.invalid_argument, "edit: EntityReferenced: {d} live entities reference the delete targets", .{total});
     }
     if (err == error.WriteCheckFailed) {
-        if (model.overlay.?.last_write_failure) |detail| return mem.fail(.invalid_argument, "edit: WriteCheckFailed: {s}; entity #{d}; attribute {any}; requested_attribute {any}; requested_attribute_name {s}; arity {any}/{any}; entity_type {s}; attribute_name {s}; expected_kind {s}; received_kind {s}; reference {any}", .{ @tagName(detail.reason), detail.entity, detail.attribute, detail.requested_attribute, detail.requested_attribute_name orelse "unknown", detail.record_arity, detail.schema_arity, detail.entity_type orelse "unknown", detail.attribute_name orelse "unknown", diagnosticKind(detail.expected_kind), diagnosticKind(detail.received_kind), detail.referenced_id });
+        if (model.overlay.?.last_write_failure) |*detail| return mem.fail(.invalid_argument, "edit: WriteCheckFailed: {s}; entity #{d}; attribute {any}; requested_attribute {any}; requested_attribute_name {s}; arity {any}/{any}; entity_type {s}; expected_type {s}; attribute_name {s}; expected_kind {s}; received_kind {s}; reference {any}", .{ @tagName(detail.reason), detail.entity, detail.attribute, detail.requested_attribute, detail.requested_attribute_name orelse "unknown", detail.record_arity, detail.schema_arity, detail.entity_type orelse "unknown", diagnosticKind(detail.expected_type), detail.attribute_name orelse "unknown", diagnosticKind(detail.expected_kind), diagnosticKind(detail.receivedKindText()), detail.referenced_id });
     }
     return failure(err);
 }
@@ -909,7 +909,7 @@ pub fn propertyFailure(model: *Model, err: anyerror, context: HelperFailure) i32
     const expected = if (detail) |d| d.expected_kind else null;
     const property_target = entity != null and entity == context.property and
         (if (detail) |d| d.attribute != null and d.expected_type == null else err == error.ExpectedTypedPropertyValue);
-    const received = if (detail) |d| d.received_kind orelse (if (property_target) context.received_kind else null) else if (property_target) context.received_kind else null;
+    const received = if (detail) |*d| d.receivedKindText() orelse (if (property_target) context.received_kind else null) else if (property_target) context.received_kind else null;
     // Compact, bounded diagnostics fit the shared 512-byte last-error buffer.
     // The host never needs to reconstruct which request or entity failed.
     return mem.fail(if (err == error.UnknownEntity or err == error.InactiveEntity) .invalid_argument else failureStatus(err), "edit: {s}{s}; request_index {any}; entity #{any}; property_id {any}; property_set_id {any}; attribute {any}; attribute_name {s}; expected_type {s}; entity_type {s}; expected_kind {s}; received_kind {s}; reference {any}; requested bytes: {d}", .{
