@@ -491,13 +491,17 @@ fn segmentStations(r: *Reader, solid: Entity, radius: f64, quality: ?quality_mod
         parameters[i] = @min(parameters[i], domain);
     };
     if (parameters[0] >= parameters[1]) return r.bad(solid.id, .invalid_attribute);
+    const open_start = whole or solid.args[3].value == .omitted;
+    const open_end = whole or solid.args[4].value == .omitted;
     var cursor: f64 = 0;
     for (segments) |s| {
-        const start = @max(parameters[0], cursor);
-        const end = @min(parameters[1], cursor + s.domain);
-        if (end > start) {
-            const lo = if (start <= cursor) @as(f64, 0) else (start - cursor) / s.domain;
-            const hi = if (end >= cursor + s.domain) @as(f64, 1) else (end - cursor) / s.domain;
+        const next_cursor = cursor + s.domain;
+        const start = if (open_start) cursor else @max(parameters[0], cursor);
+        const end = if (open_end) next_cursor else @min(parameters[1], next_cursor);
+        const included = end > start or (open_end and cursor >= parameters[0]) or (open_start and next_cursor <= parameters[1] and cursor < parameters[1]);
+        if (included) {
+            const lo = if (open_start or parameters[0] <= cursor) @as(f64, 0) else (start - cursor) / s.domain;
+            const hi = if (open_end or parameters[1] >= next_cursor) @as(f64, 1) else (end - cursor) / s.domain;
             if (s.spline) |sp| {
                 const Curve = @import("nurbs.zig").Curve;
                 const trim_lo = if (sp.reversed) sp.param(hi) else sp.param(lo);
@@ -969,5 +973,25 @@ test "composite B-spline rail uses analytic knot domain, exact join tangents, qu
         // the degenerate zero tangent at interior knot u=0 is rejected cleanly during subdivision.
         try std.testing.expect(try build(&file, a, a, file.byId(12).?, .identity(), null, false, &issues) == null);
         try std.testing.expect(issues.has(.invalid_geometry));
+    }
+    // 6) Tiny-domain spline [0, 1e-17] following a unit-domain line (cursor + domain == cursor in f64) is not skipped when untrimmed.
+    {
+        const src = @import("../testing/step_fixture.zig").document("IFC4", &.{
+            "#1=IFCCARTESIANPOINT((0.,0.,0.));#2=IFCCARTESIANPOINT((2.,0.,0.));",
+            "#3=IFCCARTESIANPOINT((6.,0.,0.));#4=IFCCARTESIANPOINT((10.,0.,0.));",
+            "#5=IFCPOLYLINE((#1,#2));#6=IFCCOMPOSITECURVESEGMENT(.CONTINUOUS.,.T.,#5);",
+            "#7=IFCBSPLINECURVEWITHKNOTS(2,(#2,#3,#4),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.E-17),.UNSPECIFIED.);",
+            "#8=IFCCOMPOSITECURVESEGMENT(.DISCONTINUOUS.,.T.,#7);#9=IFCCOMPOSITECURVE((#6,#8),.F.);",
+            "#10=IFCSWEPTDISKSOLID(#9,0.02,$,$,$);",
+        });
+        var file = try parser.parseBytes(a, src, "composite-spline-tiny-domain.ifc");
+        defer file.deinit();
+        var issues: diag.Issues = .{};
+        var result = (try build(&file, a, a, file.byId(10).?, .identity(), null, false, &issues)).?;
+        defer result.mesh.deinit();
+        try std.testing.expect(!issues.incomplete());
+        var max_x: f32 = -std.math.inf(f32);
+        for (0..result.mesh.nv) |i| max_x = @max(max_x, result.mesh.verts[i * 3]);
+        try std.testing.expectApproxEqAbs(@as(f32, 10.0), max_x, 0.05);
     }
 }
