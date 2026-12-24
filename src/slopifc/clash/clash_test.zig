@@ -404,6 +404,65 @@ test "open surface flush on bent block has no hard clash, while piercing sheet d
         const r_no_cont = try engine.run(a, std.testing.allocator, .{ .products = &.{ product(1, 0), inner25 }, .meshes = &.{ outer_and_nick_m, mesh }, .excluded = .{} }, &c_no_cont);
         try std.testing.expectEqual(@as(usize, 0), r_no_cont.rows.len);
     }
+
+    // Stretched 100x1x1 block & 220x2.2x2.2 mm block & tight 0.49999 m threshold must converge
+    // to exact depth independent of triangle aspect ratio or subdivision.
+    {
+        const s100_v = [_]f32{ 0.01, 0.01, 0.5, 99.99, 0.01, 0.5, 50.0, 0.99, 0.5 };
+        const s100_i = [_]u32{ 0, 1, 2 };
+        const s100_m = t.Mesh{ .vertices = &s100_v, .indices = &s100_i, .stride = 3, .bounds = .{ .lo = .{ 0.01, 0.01, 0.5 }, .hi = .{ 99.99, 0.99, 0.5 } } };
+        var b100 = product(1, 0);
+        b100.matrix.cols = .{ .{ 100, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } };
+        const r100 = try engine.run(a, std.testing.allocator, .{ .products = &.{ b100, p_cut }, .meshes = &.{ mesh, s100_m }, .excluded = .{} }, &c_tol);
+        try std.testing.expectEqual(@as(usize, 1), r100.rows.len);
+        try std.testing.expectApproxEqAbs(@as(f64, 0.5), r100.rows[0].penetration_depth_m, 1e-4);
+
+        // Scaled to 220x2.2x2.2 mm: depth is 1.1 mm (> 1 mm default hard tolerance).
+        var b220 = product(1, 0);
+        b220.matrix.cols = .{ .{ 0.22, 0, 0 }, .{ 0, 0.0022, 0 }, .{ 0, 0, 0.0022 } };
+        var p220 = product(2, 0);
+        p220.geometry = 1;
+        p220.matrix.cols = .{ .{ 0.0022, 0, 0 }, .{ 0, 0.0022, 0 }, .{ 0, 0, 0.0022 } };
+        const r220 = try engine.run(a, std.testing.allocator, .{ .products = &.{ b220, p220 }, .meshes = &.{ mesh, s100_m }, .excluded = .{} }, &c_tol);
+        try std.testing.expectEqual(@as(usize, 1), r220.rows.len);
+        try std.testing.expectApproxEqAbs(@as(f64, 0.0011), r220.rows[0].penetration_depth_m, 1e-6);
+
+        // Tight 0.49999 m threshold on unit cube must still detect coarse triangle.
+        const tight_v = [_]f32{ 0.0001, 0.0001, 0.5, 0.9999, 0.0001, 0.5, 0.5, 0.9999, 0.5 };
+        const tight_m = t.Mesh{ .vertices = &tight_v, .indices = &s100_i, .stride = 3, .bounds = .{ .lo = .{ 0.0001, 0.0001, 0.5 }, .hi = .{ 0.9999, 0.9999, 0.5 } } };
+        var c_tight = t.Control{ .req = .{ .hard_tolerance_m = 0.49999 } };
+        const r_tight = try engine.run(a, std.testing.allocator, .{ .products = &.{ product(1, 0), p_cut }, .meshes = &.{ mesh, tight_m }, .excluded = .{} }, &c_tight);
+        try std.testing.expectEqual(@as(usize, 1), r_tight.rows.len);
+        try std.testing.expect(r_tight.rows[0].penetration_depth_m >= 0.49999);
+    }
+
+    // Hollow cube with reversed-winding cavity [0.25, 0.75]^3: open triangle entering wall by 0.1 mm
+    // must report ~0.1 mm (not 250 mm cavity) even when containment is disabled (flags=1).
+    {
+        var cav_v: [16 * 3]f32 = undefined;
+        @memcpy(cav_v[0..24], &vertices);
+        for (0..8) |k| {
+            cav_v[24 + k * 3 + 0] = 0.25 + 0.5 * vertices[k * 3 + 0];
+            cav_v[24 + k * 3 + 1] = 0.25 + 0.5 * vertices[k * 3 + 1];
+            cav_v[24 + k * 3 + 2] = 0.25 + 0.5 * vertices[k * 3 + 2];
+        }
+        var cav_i: [72]u32 = undefined;
+        @memcpy(cav_i[0..36], &indices);
+        var ti: usize = 0;
+        while (ti < 36) : (ti += 3) {
+            cav_i[36 + ti + 0] = 8 + indices[ti + 0];
+            cav_i[36 + ti + 1] = 8 + indices[ti + 2];
+            cav_i[36 + ti + 2] = 8 + indices[ti + 1];
+        }
+        const cav_m = t.Mesh{ .vertices = &cav_v, .indices = &cav_i, .stride = 3, .bounds = mesh.bounds };
+        const tri_v = [_]f32{ 0.2499, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.6, 0.5 };
+        const tri_i = [_]u32{ 0, 1, 2 };
+        const tri_m = t.Mesh{ .vertices = &tri_v, .indices = &tri_i, .stride = 3, .bounds = .{ .lo = .{ 0.2499, 0.5, 0.5 }, .hi = .{ 0.5, 0.6, 0.5 } } };
+        for ([_]u32{ 33, 1 }) |req_flags| {
+            var c_cav = t.Control{ .req = .{ .flags = req_flags, .hard_tolerance_m = 0.001 } };
+            try std.testing.expectEqual(@as(usize, 0), (try engine.run(a, std.testing.allocator, .{ .products = &.{ product(1, 0), p_cut }, .meshes = &.{ cav_m, tri_m }, .excluded = .{} }, &c_cav)).rows.len);
+        }
+    }
 }
 
 test "touching sloped boxes and bend-edge contact reject grazing spikes (#251, #259)" {

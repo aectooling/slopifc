@@ -675,9 +675,13 @@ noinline fn rayExit(s: Shape, p: V, d: V, c: *t.Control) !struct { exit: f64, gr
 }
 const tilt: V = .{ 1, 0.13719, 0.27183 };
 noinline fn surfaceDistance(s: Shape, p: V, c: *t.Control) !f64 {
+    return (try surfaceDistanceWithFace(s, p, c)).dist;
+}
+noinline fn surfaceDistanceWithFace(s: Shape, p: V, c: *t.Control) !struct { dist: f64, face: ?Tri } {
     const Node = struct { id: u32, dist: f64 };
     const pt = Box.point(p);
     var best = t.inf;
+    var best_face: ?Tri = null;
     var stack: [65]Node = undefined;
     stack[0] = .{ .id = 0, .dist = s.bounds(0).distance(pt) };
     var sp: usize = 1;
@@ -720,11 +724,16 @@ noinline fn surfaceDistance(s: Shape, p: V, c: *t.Control) !f64 {
             try c.tick();
             const ti = s.prim(i, k);
             if (!s.triClosed(ti)) continue;
-            const v = closestPoint(p, s.tri(ti)) - p;
-            best = @min(best, dot(v, v));
+            const face = s.tri(ti);
+            const v = closestPoint(p, face) - p;
+            const sq = dot(v, v);
+            if (sq < best) {
+                best = sq;
+                best_face = face;
+            }
         }
     }
-    return @sqrt(best);
+    return .{ .dist = @sqrt(best), .face = best_face };
 }
 /// Distance along an in-plane unit ray `q + t * d` (`t > 0`) to exit `tr`.
 /// Returns 0 if `q` lies outside `tr`.
@@ -969,16 +978,60 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
             null;
         defer if (mask_heap) |buf| alloc.free(buf);
 
+        // Build O(E) per-component adjacency CSR from `cross_pairs` when containment
+        // is disabled so multi-component meshes never scan `cross_pairs` quadratically.
+        const Adj = struct {
+            offsets: []u32 = &.{},
+            neighbors: []u32 = &.{},
+            fn deinit(self: @This(), al: std.mem.Allocator) void {
+                if (self.offsets.len != 0) al.free(self.offsets);
+                if (self.neighbors.len != 0) al.free(self.neighbors);
+            }
+        };
+        var a_adj: Adj = .{};
+        defer a_adj.deinit(alloc);
+        var b_adj: Adj = .{};
+        defer b_adj.deinit(alloc);
+        if (!check_containment and cross_pairs.count() > 0) {
+            const e_count = cross_pairs.count();
+            a_adj.offsets = try alloc.alloc(u32, a_comps.items.len + 1);
+            @memset(a_adj.offsets, 0);
+            b_adj.offsets = try alloc.alloc(u32, b_comps.items.len + 1);
+            @memset(b_adj.offsets, 0);
+            var it1 = cross_pairs.keyIterator();
+            while (it1.next()) |pair| {
+                try c.tick();
+                a_adj.offsets[pair.a + 1] += 1;
+                b_adj.offsets[pair.b + 1] += 1;
+            }
+            for (0..a_comps.items.len) |i| a_adj.offsets[i + 1] += a_adj.offsets[i];
+            for (0..b_comps.items.len) |i| b_adj.offsets[i + 1] += b_adj.offsets[i];
+            a_adj.neighbors = try alloc.alloc(u32, e_count);
+            b_adj.neighbors = try alloc.alloc(u32, e_count);
+            const a_cur = try alloc.dupe(u32, a_adj.offsets[0..a_comps.items.len]);
+            defer alloc.free(a_cur);
+            const b_cur = try alloc.dupe(u32, b_adj.offsets[0..b_comps.items.len]);
+            defer alloc.free(b_cur);
+            var it2 = cross_pairs.keyIterator();
+            while (it2.next()) |pair| {
+                try c.tick();
+                a_adj.neighbors[a_cur[pair.a]] = pair.b;
+                a_cur[pair.a] += 1;
+                b_adj.neighbors[b_cur[pair.b]] = pair.a;
+                b_cur[pair.b] += 1;
+            }
+        }
+
         for (
-            [2]bool{ true, false },
             [2]Shape{ a, b },
             [2]Components{ a_comps, b_comps },
             [2][]const bool{ a_crossed, b_crossed },
+            [2]Adj{ a_adj, b_adj },
             [2]Shape{ b, a },
             [2]Components{ b_comps, a_comps },
             [2]?t.Transform{ a_from_b, b_from_a },
             [2]?t.Transform{ b_from_a, a_from_b },
-        ) |s_is_a, s, s_comps, s_crossed, other_base, other_comps, s_from_other, other_from_s| {
+        ) |s, s_comps, s_crossed, s_adj, other_base, other_comps, s_from_other, other_from_s| {
             if (!other_comps.any_closed or s_comps.items.len == 0) continue;
             const ob_all = other_base.m.bounds(other_comps.closed_local_bounds);
             const other_local_closed = other_comps.closed_local_bounds;
@@ -994,25 +1047,43 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
                 var ob = ob_all;
                 var other_min_dim = other_min_dim_all;
                 // When containment is disabled, restrict interior queries of a
-                // crossed component to ONLY the closed shells of `other` that
-                // actually crossed `comp` so unrelated enclosing shells cannot
-                // inflate penetration depth.
+                // crossed component to ONLY closed shells of `other` that crossed
+                // `comp` PLUS any enclosing closed shells that contain them (so
+                // nested cavity shells keep exact inside/outside parity!).
                 if (!check_containment) {
+                    if (s_adj.offsets.len == 0) continue;
+                    const start = s_adj.offsets[cid];
+                    const end = s_adj.offsets[cid + 1];
                     const active = (mask_heap orelse mask_stack[0..other_comps.items.len])[0..other_comps.items.len];
                     @memset(active, false);
                     var any_active = false;
                     var active_local_bounds = Box{};
-                    var cp_it = cross_pairs.keyIterator();
-                    while (cp_it.next()) |pair| {
-                        const s_id = if (s_is_a) pair.a else pair.b;
-                        const o_id = if (s_is_a) pair.b else pair.a;
-                        if (s_id == cid and other_comps.items[o_id].closed) {
+                    for (s_adj.neighbors[start..end]) |o_id| {
+                        try c.tick();
+                        if (other_comps.items[o_id].closed and !active[o_id]) {
                             active[o_id] = true;
                             any_active = true;
                             active_local_bounds = active_local_bounds.join(other_comps.items[o_id].bounds);
                         }
                     }
                     if (!any_active) continue;
+                    // Include enclosing/overlapping sibling closed shells (e.g. an outer
+                    // shell enclosing a crossed cavity shell) to preserve exact parity.
+                    if (other_comps.items.len > 1) {
+                        var grew = true;
+                        while (grew) {
+                            grew = false;
+                            for (other_comps.items, 0..) |oc, oid| {
+                                try c.tick();
+                                if (!oc.closed or active[oid]) continue;
+                                if (oc.bounds.contains(active_local_bounds) or active_local_bounds.contains(oc.bounds)) {
+                                    active[oid] = true;
+                                    active_local_bounds = active_local_bounds.join(oc.bounds);
+                                    grew = true;
+                                }
+                            }
+                        }
+                    }
                     other.active_comps = active;
                     ob = other.m.bounds(active_local_bounds);
                     other_min_dim = @reduce(.Min, ob.hi - ob.lo);
@@ -1023,10 +1094,9 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
 
                 if (!comp.closed) {
                     // Open components have no volumetric thickness of their own.
-                    // Maximize interior surface distance via 1-Lipschitz branch-and-bound
-                    // over the component's triangles so depth is tessellation-independent
-                    // and unaffected by touching vertices. Any point inside a closed solid
-                    // of minimum AABB span W is at most W/2 from its boundary.
+                    // Maximize interior surface distance via 1-Lipschitz longest-edge
+                    // branch-and-bound over the component's triangles so depth is
+                    // tessellation-independent and unaffected by touching vertices.
                     const max_depth = try maxOpenComponentDepth(alloc, s, s_comps, comp, other, ob, 0.5 * other_min_dim, &hit.box, c);
                     if (max_depth > eps) {
                         if (!comp_crossed) inside_uncrossed_comps += 1;
@@ -1139,11 +1209,55 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
     return hit;
 }
 
-/// 1-Lipschitz branch-and-bound maximization of interior surface distance over
-/// an open component's triangles inside `other`'s closed shells.
-/// Because Euclidean distance to any surface is 1-Lipschitz, `f(center) + R`
-/// (or `R - d_out` when `center` is outside) is an exact upper bound on each
-/// sub-triangle, yielding tessellation-independent penetration depth.
+/// True when every vertex of `tr` lies on a single closed boundary face of `s`
+/// (e.g. a flush open surface sharing faces with a closed block), proving zero
+/// interior penetration without subdividing `tr`.
+noinline fn isFlushOnBoundaryFace(s: Shape, tr: Tri, c: *t.Control) !bool {
+    const tb_box = Box.triangle(tr);
+    const pad = eps * 16;
+    const query = Box{ .lo = tb_box.lo - @as(V, @splat(pad)), .hi = tb_box.hi + @as(V, @splat(pad)) };
+    var stack: [65]u32 = undefined;
+    stack[0] = 0;
+    var sp: usize = 1;
+    while (sp > 0) {
+        sp -= 1;
+        const i = stack[sp];
+        try c.tick();
+        if (s.bounds(i).distance(query) > 0) continue;
+        const n = s.count(i);
+        if (n == 0) {
+            const tree = s.tree orelse continue;
+            const first = tree.nodes[i].first;
+            stack[sp] = first;
+            stack[sp + 1] = first + 1;
+            sp += 2;
+            continue;
+        }
+        for (0..n) |k| {
+            try c.tick();
+            const ti = s.prim(i, k);
+            if (!s.triClosed(ti)) continue;
+            const face = s.tri(ti);
+            if (Box.triangle(face).distance(query) > 0) continue;
+            var all_on = true;
+            inline for (0..3) |v_idx| {
+                const d = closestPoint(tr[v_idx], face) - tr[v_idx];
+                if (dot(d, d) > pad * pad) {
+                    all_on = false;
+                    break;
+                }
+            }
+            if (all_on) return true;
+        }
+    }
+    return false;
+}
+
+/// 1-Lipschitz longest-edge branch-and-bound maximization of interior surface
+/// distance over an open component's triangles inside `other`'s closed shells.
+/// Longest-edge bisection eliminates high aspect ratios in O(log(aspect)) steps,
+/// and exact upper bounds guarantee tessellation-independent convergence across
+/// arbitrary tolerance thresholds.
 noinline fn maxOpenComponentDepth(
     alloc: std.mem.Allocator,
     s: Shape,
@@ -1162,29 +1276,36 @@ noinline fn maxOpenComponentDepth(
         fn order(_: void, x: @This(), y: @This()) std.math.Order {
             const ord = std.math.order(y.upper, x.upper);
             if (ord != .eq) return ord;
-            // On a flat optimal ridge where upper hits `cap`, descend depth-first
-            // (smaller radius first) instead of breadth-first across the whole ridge.
             return std.math.order(x.radius, y.radius);
         }
     };
+    const ob_center = ob.center();
+    const hard_tol = c.req.hard_tolerance_m;
     var best: f64 = 0;
-    for (s_comps.unique_verts[comp.first_vert..][0..comp.vert_count]) |lv| {
-        try c.tick();
-        const w = s.m.apply(lv);
-        if (!ob.contains(Box.point(w))) continue;
-        const pr = try ray(other, w, tilt, c);
-        if (!pr.inside or pr.grazed) continue;
-        const d = try surfaceDistance(other, w, c);
-        if (d > eps) {
-            best = @max(best, d);
-            hit_box.* = hit_box.join(Box.point(w));
+
+    const samplePoint = struct {
+        fn run(w: V, oth: Shape, box_ob: Box, best_ptr: *f64, hbox: *Box, ctrl: *t.Control) !void {
+            if (!box_ob.contains(Box.point(w))) return;
+            try ctrl.tick();
+            const pr = try ray(oth, w, tilt, ctrl);
+            if (!pr.inside or pr.grazed) return;
+            const d = try surfaceDistance(oth, w, ctrl);
+            if (d > eps) {
+                best_ptr.* = @max(best_ptr.*, d);
+                hbox.* = hbox.join(Box.point(w));
+            }
         }
+    }.run;
+
+    for (s_comps.unique_verts[comp.first_vert..][0..comp.vert_count]) |lv| {
+        try samplePoint(s.m.apply(lv), other, ob, &best, hit_box, c);
     }
+
     var pq = std.PriorityQueue(SubTri, void, SubTri.order).initContext({});
     defer pq.deinit(alloc);
 
     const evalPush = struct {
-        fn run(a: std.mem.Allocator, q: *std.PriorityQueue(SubTri, void, SubTri.order), tr: Tri, oth: Shape, box_ob: Box, cap_val: f64, best_ptr: *f64, hbox: *Box, ctrl: *t.Control) !void {
+        fn run(a: std.mem.Allocator, q: *std.PriorityQueue(SubTri, void, SubTri.order), tr: Tri, oth: Shape, box_ob: Box, cap_val: f64, h_tol: f64, best_ptr: *f64, hbox: *Box, ctrl: *t.Control) !void {
             if (box_ob.distance(Box.triangle(tr)) > 0) return;
             try ctrl.tick();
             const center = scale(tr[0] + tr[1] + tr[2], 1.0 / 3.0);
@@ -1194,26 +1315,44 @@ noinline fn maxOpenComponentDepth(
                 radius_sq = @max(radius_sq, dot(dv, dv));
             }
             const radius = @sqrt(radius_sq);
+            if (radius <= eps) return;
             var upper: f64 = radius;
             if (box_ob.contains(Box.point(center))) {
                 const pr = try ray(oth, center, tilt, ctrl);
                 if (pr.inside and !pr.grazed) {
-                    const d = try surfaceDistance(oth, center, ctrl);
+                    const sd = try surfaceDistanceWithFace(oth, center, ctrl);
+                    const d = sd.dist;
                     if (d > eps) {
                         best_ptr.* = @max(best_ptr.*, d);
                         hbox.* = hbox.join(Box.point(center));
                     }
                     upper = d + radius;
+                    // Since distance to any convex triangle `face` is convex in R^3,
+                    // max_{p in tr} dist(p, face) == max_{k=0..2} dist(tr[k], face)
+                    // is a sound, exact upper bound that immediately prunes sheets
+                    // parallel to a boundary face with zero subdivisions.
+                    if (sd.face) |face| {
+                        var face_max_sq: f64 = 0;
+                        inline for (0..3) |k| {
+                            const df = closestPoint(tr[k], face) - tr[k];
+                            face_max_sq = @max(face_max_sq, dot(df, df));
+                        }
+                        upper = @min(upper, @sqrt(face_max_sq));
+                    }
                 } else if (!pr.grazed) {
                     const d_out = try surfaceDistance(oth, center, ctrl);
                     upper = radius - d_out;
+                } else {
+                    if (try isFlushOnBoundaryFace(oth, tr, ctrl)) return;
                 }
             } else {
                 const d_box = @sqrt(box_ob.distance(Box.point(center)));
                 upper = radius - d_box;
             }
             upper = @min(upper, cap_val);
-            if (upper > best_ptr.* + 1e-5) {
+            const tol_unresolved = h_tol > 0 and best_ptr.* < h_tol and upper >= h_tol;
+            const min_gain = if (tol_unresolved) 1e-8 else @max(1e-6, best_ptr.* * 1e-5);
+            if (upper > best_ptr.* + min_gain) {
                 try q.push(a, .{ .tri = tr, .upper = upper, .radius = radius });
             }
         }
@@ -1221,31 +1360,43 @@ noinline fn maxOpenComponentDepth(
 
     for (s_comps.open_tris[comp.first_tri..][0..comp.tri_count]) |ti| {
         const tr = s.tri(ti);
-        try evalPush(alloc, &pq, tr, other, ob, cap, &best, hit_box, c);
+        if (ob.distance(Box.triangle(tr)) > 0) continue;
+        // Seed with closest point to enclosing solid center so stretched blocks
+        // (e.g. 100x1x1) hit the exact interior ridge at iteration zero.
+        try samplePoint(closestPoint(ob_center, tr), other, ob, &best, hit_box, c);
+        if (try isFlushOnBoundaryFace(other, tr, c)) continue;
+        try evalPush(alloc, &pq, tr, other, ob, cap, hard_tol, &best, hit_box, c);
     }
 
-    var iters: usize = 0;
-    const max_iters: usize = 128;
     while (pq.pop()) |item| {
-        const tol = @max(1e-5, best * 1e-4);
-        if (item.upper <= best + tol or best >= cap - tol) break;
-        if (iters >= max_iters) break;
-        iters += 1;
+        const tol_unresolved = hard_tol > 0 and best < hard_tol and item.upper >= hard_tol;
+        const conv_tol = if (tol_unresolved) 1e-8 else @max(1e-6, best * 1e-5);
+        if (item.upper <= best + conv_tol or (!tol_unresolved and best >= cap - conv_tol)) break;
+        // Longest-edge bisection halves the longest dimension every step,
+        // eliminating extreme triangle aspect ratios in O(log(aspect)) pops.
         const v0 = item.tri[0];
         const v1 = item.tri[1];
         const v2 = item.tri[2];
-        const m01 = scale(v0 + v1, 0.5);
-        const m12 = scale(v1 + v2, 0.5);
-        const m20 = scale(v2 + v0, 0.5);
-        const children = [4]Tri{
-            .{ v0, m01, m20 },
-            .{ m01, v1, m12 },
-            .{ m20, m12, v2 },
-            .{ m01, m12, m20 },
-        };
-        for (children) |ch| {
-            try evalPush(alloc, &pq, ch, other, ob, cap, &best, hit_box, c);
+        const e01 = dot(v1 - v0, v1 - v0);
+        const e12 = dot(v2 - v1, v2 - v1);
+        const e20 = dot(v0 - v2, v0 - v2);
+        var c0: Tri = undefined;
+        var c1: Tri = undefined;
+        if (e01 >= e12 and e01 >= e20) {
+            const mid = scale(v0 + v1, 0.5);
+            c0 = .{ v0, mid, v2 };
+            c1 = .{ mid, v1, v2 };
+        } else if (e12 >= e20) {
+            const mid = scale(v1 + v2, 0.5);
+            c0 = .{ v0, v1, mid };
+            c1 = .{ v0, mid, v2 };
+        } else {
+            const mid = scale(v2 + v0, 0.5);
+            c0 = .{ v0, v1, mid };
+            c1 = .{ mid, v1, v2 };
         }
+        try evalPush(alloc, &pq, c0, other, ob, cap, hard_tol, &best, hit_box, c);
+        try evalPush(alloc, &pq, c1, other, ob, cap, hard_tol, &best, hit_box, c);
     }
     return best;
 }
