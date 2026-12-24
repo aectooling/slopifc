@@ -282,13 +282,21 @@ const Loft = struct {
             const f32_gap = @min(4 * @import("render_tolerance.zig").step(local_scale), max_gap);
             const slack = @max(tiny, f32_gap);
             const frame1 = try self.frame(station);
+            // At a segment breakpoint `frame(station)` evaluates the incoming
+            // segment; probe slightly past `station` to verify outgoing tangent
+            // continuity before allowing rounding-based sliver suppression.
+            const after_station = @min(right.station, station + @max(tiny * 4, 1e-9 * @max(1, @abs(station))));
+            const joint_smooth = if (after_station > station) blk: {
+                const frame_after = self.frame(after_station) catch break :blk false;
+                break :blk smoothFrames(frame1, frame_after);
+            } else true;
             // Skip smooth-join slivers that would collapse in localized f32
             // storage, while preserving genuine alignment bends and kinks.
-            if (station <= last.station + slack and smoothFrames(frame0, frame1)) {
+            if (joint_smooth and station <= last.station + slack and smoothFrames(frame0, frame1)) {
                 pending.* = pending.*[1..];
                 continue;
             }
-            if (station >= right.station - slack and smoothFrames(frame1, rf)) {
+            if (joint_smooth and station >= right.station - slack and smoothFrames(frame1, rf)) {
                 pending.* = pending.*[1..];
                 continue;
             }
@@ -1100,6 +1108,36 @@ test "map-coordinate alignment bend, 6-decimal cant lift, IfcLine cant interpola
     const bend_solid = try buildTest(&bend_file, a, bend_file.byId(22).?, null);
     try std.testing.expect(bend_solid.verts.len >= 12);
 
+    // Near-start bend 1e-6 m before the breakpoint must still preserve the bend ring.
+    const bend_close_text = fixture.document("IFC4X3_ADD2", &.{
+        "#1=IFCCARTESIANPOINT((0.,0.));",
+        "#2=IFCDIRECTION((1.,0.));",
+        "#3=IFCVECTOR(#2,1.);",
+        "#4=IFCLINE(#1,#3);",
+        "#5=IFCCARTESIANPOINT((500000.,6000000.));",
+        "#6=IFCAXIS2PLACEMENT2D(#5,#2);",
+        "#7=IFCCURVESEGMENT(.CONTINUOUS.,#6,IFCLENGTHMEASURE(0.),IFCLENGTHMEASURE(10.),#4);",
+        "#8=IFCCARTESIANPOINT((500010.,6000000.));",
+        "#9=IFCDIRECTION((0.9987502603949663,0.04997916927067833));",
+        "#10=IFCAXIS2PLACEMENT2D(#8,#9);",
+        "#11=IFCCURVESEGMENT(.DISCONTINUOUS.,#10,IFCLENGTHMEASURE(0.),IFCLENGTHMEASURE(10.),#4);",
+        "#12=IFCCOMPOSITECURVE((#7,#11),.F.);",
+        "#13=IFCCARTESIANPOINT((0.,100.));",
+        "#14=IFCAXIS2PLACEMENT2D(#13,#2);",
+        "#15=IFCCURVESEGMENT(.DISCONTINUOUS.,#14,IFCLENGTHMEASURE(0.),IFCLENGTHMEASURE(20.),#4);",
+        "#16=IFCGRADIENTCURVE((#15),.F.,#12,$);",
+        "#17=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(9.999999),$,$,$,#16);",
+        "#18=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(15.),$,$,$,#16);",
+        "#19=IFCAXIS2PLACEMENTLINEAR(#17,$,$);",
+        "#20=IFCAXIS2PLACEMENTLINEAR(#18,$,$);",
+        "#21=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.4,0.2);",
+        "#22=IFCSECTIONEDSOLIDHORIZONTAL(#16,(#21,#21),(#19,#20));",
+    });
+    var bend_close_file = try parser.parseBytes(std.testing.allocator, bend_close_text, "bend264-close.ifc");
+    defer bend_close_file.deinit();
+    const bend_close_solid = try buildTest(&bend_close_file, a, bend_close_file.byId(22).?, null);
+    try std.testing.expect(bend_close_solid.verts.len >= 12);
+
     // #114: 6-decimal clothoid cant lift & direction tolerance.
     const cant114_text = fixture.document("IFC4X3_ADD2", &.{
         "#1=IFCCARTESIANPOINT((0.,0.));",
@@ -1116,7 +1154,7 @@ test "map-coordinate alignment bend, 6-decimal cant lift, IfcLine cant interpola
         "#12=IFCDIRECTION((0.,0.,1.));",
         "#13=IFCAXIS2PLACEMENT3D(#10,#12,#11);",
         "#14=IFCCURVESEGMENT(.CONTINUOUS.,#13,IFCLENGTHMEASURE(0.),IFCLENGTHMEASURE(10.),#9);",
-        "#15=IFCCARTESIANPOINT((10.,0.100001,0.));",
+        "#15=IFCCARTESIANPOINT((10.000001,0.100001,0.));",
         "#16=IFCDIRECTION((0.,0.2,0.979796));",
         "#17=IFCDIRECTION((1.,0.,0.));",
         "#18=IFCAXIS2PLACEMENT3D(#15,#16,#17);",
@@ -1127,6 +1165,8 @@ test "map-coordinate alignment bend, 6-decimal cant lift, IfcLine cant interpola
     defer file114.deinit();
     const mid114 = axis.curveFrame(&file114, file114.byId(20).?, 5).?;
     try std.testing.expectApproxEqAbs(@as(f64, 0.1), mid114.m[6], 1e-4);
+    const join114 = axis.curveFrame(&file114, file114.byId(20).?, 10.0000005).?;
+    try std.testing.expectApproxEqAbs(@as(f64, 0.2), join114.m[6], 1e-4);
 
     // #115: IfcLine parent curve with continuous transition interpolates roll and lift linearly.
     const cant115_text = fixture.document("IFC4X3_ADD2", &.{

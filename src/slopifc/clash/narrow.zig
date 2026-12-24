@@ -184,10 +184,23 @@ pub const Component = struct {
     sample: V,
     first_vert: u32,
     vert_count: u32,
+    closed: bool,
 };
 pub const Components = struct {
     items: []const Component,
     unique_verts: []const V,
+    all_closed: bool,
+    any_closed: bool,
+    closed_local_bounds: Box = .{},
+    /// Non-empty only when the mesh mixes closed and open components.
+    /// Bit `ti` is 1 iff triangle `ti` belongs to a closed component.
+    tri_closed_bits: []const u8 = &.{},
+
+    pub inline fn triClosed(self: Components, ti: u32) bool {
+        if (self.all_closed) return true;
+        if (!self.any_closed) return false;
+        return (self.tri_closed_bits[ti >> 3] & (@as(u8, 1) << @intCast(ti & 7))) != 0;
+    }
 };
 const PosKey = [3]u32;
 fn posKey(xyz: [3]f32) PosKey {
@@ -210,13 +223,17 @@ fn findRoot(parent: []u32, start: u32) u32 {
 }
 pub noinline fn buildComponents(cache_alloc: std.mem.Allocator, scratch: std.mem.Allocator, mesh: t.Mesh, c: *t.Control) !Components {
     const tri_count = mesh.indices.len / 3;
-    if (tri_count == 0) return .{ .items = &.{}, .unique_verts = &.{} };
+    if (tri_count == 0) return .{ .items = &.{}, .unique_verts = &.{}, .all_closed = false, .any_closed = false };
     var by_pos: std.AutoHashMapUnmanaged(PosKey, u32) = .{};
     defer by_pos.deinit(scratch);
     var verts: std.ArrayList(V) = .empty;
     defer verts.deinit(scratch);
     var parent: std.ArrayList(u32) = .empty;
     defer parent.deinit(scratch);
+    const tri_vids = try scratch.alloc([3]u32, tri_count);
+    defer scratch.free(tri_vids);
+    const tri_valid = try scratch.alloc(bool, tri_count);
+    defer scratch.free(tri_valid);
     for (0..tri_count) |ti| {
         if (ti % 64 == 0) try c.tick();
         var ids: [3]u32 = undefined;
@@ -232,6 +249,10 @@ pub noinline fn buildComponents(cache_alloc: std.mem.Allocator, scratch: std.mem
             }
             ids[k] = gop.value_ptr.*;
         }
+        tri_vids[ti] = ids;
+        const valid = ids[0] != ids[1] and ids[1] != ids[2] and ids[2] != ids[0];
+        tri_valid[ti] = valid;
+        if (!valid) continue;
         const r0 = findRoot(parent.items, ids[0]);
         const r1 = findRoot(parent.items, ids[1]);
         if (r0 != r1) parent.items[r1] = r0;
@@ -264,7 +285,7 @@ pub noinline fn buildComponents(cache_alloc: std.mem.Allocator, scratch: std.mem
     defer scratch.free(cursors);
     var offset: u32 = 0;
     for (0..comp_count) |cid| {
-        items[cid] = .{ .bounds = .{}, .sample = @splat(0), .first_vert = offset, .vert_count = counts[cid] };
+        items[cid] = .{ .bounds = .{}, .sample = @splat(0), .first_vert = offset, .vert_count = counts[cid], .closed = false };
         cursors[cid] = offset;
         offset += counts[cid];
     }
@@ -289,32 +310,39 @@ pub noinline fn buildComponents(cache_alloc: std.mem.Allocator, scratch: std.mem
         }
         item.sample = best;
     }
-    return .{ .items = items, .unique_verts = unique_verts };
-}
-pub noinline fn meshIsClosed(scratch: std.mem.Allocator, mesh: t.Mesh, c: *t.Control) !bool {
-    const tri_count = mesh.indices.len / 3;
-    if (tri_count < 4) return false;
-    var by_pos: std.AutoHashMapUnmanaged(PosKey, u32) = .{};
-    defer by_pos.deinit(scratch);
-    var odd_edges: std.AutoHashMapUnmanaged(u64, void) = .{};
+    // Classify each connected component's volumetric closure: requires >= 4
+    // non-degenerate faces, even undirected edge incidence, no duplicate
+    // geometric triangles (rejecting double-sided sheets), and nonzero volume.
+    const tri_counts = try scratch.alloc(u32, comp_count);
+    defer scratch.free(tri_counts);
+    @memset(tri_counts, 0);
+    const has_dup_face = try scratch.alloc(bool, comp_count);
+    defer scratch.free(has_dup_face);
+    @memset(has_dup_face, false);
+    const signed_vol6 = try scratch.alloc(f64, comp_count);
+    defer scratch.free(signed_vol6);
+    @memset(signed_vol6, 0);
+    var odd_edges: std.AutoHashMapUnmanaged(u64, u32) = .{};
     defer odd_edges.deinit(scratch);
-    var next_id: u32 = 0;
-    var valid_tris: usize = 0;
+    var seen_faces: std.AutoHashMapUnmanaged([3]u32, void) = .{};
+    defer seen_faces.deinit(scratch);
     for (0..tri_count) |ti| {
         if (ti % 64 == 0) try c.tick();
-        var ids: [3]u32 = undefined;
-        for (0..3) |k| {
-            const idx = mesh.indices[ti * 3 + k];
-            const xyz = mesh.vertices[@as(usize, idx) * mesh.stride ..][0..3].*;
-            const gop = try by_pos.getOrPut(scratch, posKey(xyz));
-            if (!gop.found_existing) {
-                gop.value_ptr.* = next_id;
-                next_id += 1;
-            }
-            ids[k] = gop.value_ptr.*;
-        }
-        if (ids[0] == ids[1] or ids[1] == ids[2] or ids[2] == ids[0]) continue;
-        valid_tris += 1;
+        if (!tri_valid[ti]) continue;
+        const ids = tri_vids[ti];
+        const cid = comp_of[ids[0]];
+        tri_counts[cid] += 1;
+        var fkey = ids;
+        if (fkey[0] > fkey[1]) std.mem.swap(u32, &fkey[0], &fkey[1]);
+        if (fkey[1] > fkey[2]) std.mem.swap(u32, &fkey[1], &fkey[2]);
+        if (fkey[0] > fkey[1]) std.mem.swap(u32, &fkey[0], &fkey[1]);
+        const fgop = try seen_faces.getOrPut(scratch, fkey);
+        if (fgop.found_existing) has_dup_face[cid] = true;
+        const origin = items[cid].bounds.lo;
+        const p0 = verts.items[ids[0]] - origin;
+        const p1 = verts.items[ids[1]] - origin;
+        const p2 = verts.items[ids[2]] - origin;
+        signed_vol6[cid] += dot(p0, cross(p1, p2));
         inline for (0..3) |e| {
             const u = ids[e];
             const v = ids[(e + 1) % 3];
@@ -322,10 +350,54 @@ pub noinline fn meshIsClosed(scratch: std.mem.Allocator, mesh: t.Mesh, c: *t.Con
             const hi = if (u < v) v else u;
             const key = (@as(u64, lo) << 32) | hi;
             const egop = try odd_edges.getOrPut(scratch, key);
-            if (egop.found_existing) _ = odd_edges.remove(key);
+            if (egop.found_existing) {
+                _ = odd_edges.remove(key);
+            } else {
+                egop.value_ptr.* = cid;
+            }
         }
     }
-    return valid_tris >= 4 and odd_edges.count() == 0;
+    const comp_has_odd = try scratch.alloc(bool, comp_count);
+    defer scratch.free(comp_has_odd);
+    @memset(comp_has_odd, false);
+    var odd_it = odd_edges.valueIterator();
+    while (odd_it.next()) |cid_ptr| comp_has_odd[cid_ptr.*] = true;
+
+    var all_closed = comp_count > 0;
+    var any_closed = false;
+    var closed_local_bounds = Box{};
+    for (items, 0..) |*item, cid| {
+        const size = item.bounds.hi - item.bounds.lo;
+        const scale_len = @max(size[0], @max(size[1], size[2]));
+        const vol_eps = @max(1e-18, 1e-12 * scale_len * scale_len * scale_len);
+        const closed = tri_counts[cid] >= 4 and !comp_has_odd[cid] and !has_dup_face[cid] and @abs(signed_vol6[cid]) > vol_eps;
+        item.closed = closed;
+        if (closed) {
+            any_closed = true;
+            closed_local_bounds = closed_local_bounds.join(item.bounds);
+        } else {
+            all_closed = false;
+        }
+    }
+    var tri_closed_bits: []u8 = &.{};
+    if (any_closed and !all_closed) {
+        tri_closed_bits = try cache_alloc.alloc(u8, (tri_count + 7) / 8);
+        @memset(tri_closed_bits, 0);
+        for (0..tri_count) |ti| {
+            if (!tri_valid[ti]) continue;
+            if (items[comp_of[tri_vids[ti][0]]].closed) {
+                tri_closed_bits[ti >> 3] |= @as(u8, 1) << @intCast(ti & 7);
+            }
+        }
+    }
+    return .{
+        .items = items,
+        .unique_verts = unique_verts,
+        .all_closed = all_closed,
+        .any_closed = any_closed,
+        .closed_local_bounds = closed_local_bounds,
+        .tri_closed_bits = tri_closed_bits,
+    };
 }
 pub const Shape = struct {
     mesh: t.Mesh,
@@ -333,27 +405,27 @@ pub const Shape = struct {
     tree: ?Tree,
     flipped: bool = false,
     comps_slot: ?*?Components = null,
-    closed_slot: ?*u8 = null,
     cache_alloc: ?std.mem.Allocator = null,
+    comps: ?Components = null,
     pub noinline fn tri(s: Shape, i: u32) Tri {
         var a = s.mesh.triangle(i);
         for (&a) |*p| p.* = s.m.apply(p.*);
         if (s.flipped) std.mem.swap(V, &a[1], &a[2]);
         return a;
     }
-    fn ensureComponents(s: Shape, scratch: std.mem.Allocator, c: *t.Control) !?Components {
-        const slot = s.comps_slot orelse return null;
-        if (slot.*) |existing| return existing;
-        const ca = s.cache_alloc orelse return null;
-        const built = try buildComponents(ca, scratch, s.mesh, c);
-        slot.* = built;
-        return built;
+    inline fn triClosed(s: Shape, ti: u32) bool {
+        return if (s.comps) |cp| cp.triClosed(ti) else true;
     }
-    fn isClosed(s: Shape, scratch: std.mem.Allocator, c: *t.Control) !bool {
-        if (s.closed_slot) |slot| if (slot.* != 0) return slot.* == 2;
-        const closed = try meshIsClosed(scratch, s.mesh, c);
-        if (s.closed_slot) |slot| slot.* = if (closed) 2 else 1;
-        return closed;
+    fn resolveComponents(s: Shape, fallback_alloc: std.mem.Allocator, scratch: std.mem.Allocator, c: *t.Control) !Components {
+        if (s.comps_slot) |slot| {
+            if (slot.*) |existing| return existing;
+            if (s.cache_alloc) |ca| {
+                const built = try buildComponents(ca, scratch, s.mesh, c);
+                slot.* = built;
+                return built;
+            }
+        }
+        return buildComponents(fallback_alloc, scratch, s.mesh, c);
     }
     noinline fn bounds(s: Shape, i: u32) Box {
         return s.m.bounds(s.local(i));
@@ -448,7 +520,9 @@ noinline fn ray(s: Shape, p: V, d: V, c: *t.Control) !struct { inside: bool, exi
         }
         for (0..n) |k| {
             try c.tick();
-            switch (rayHit(p, d, s.tri(s.prim(i, k)))) {
+            const ti = s.prim(i, k);
+            if (!s.triClosed(ti)) continue;
+            switch (rayHit(p, d, s.tri(ti))) {
                 .hit => |h| {
                     near = @min(near, h);
                     count += 1;
@@ -516,7 +590,9 @@ noinline fn rayExit(s: Shape, p: V, d: V, c: *t.Control) !struct { exit: f64, gr
         }
         for (0..n) |k| {
             try c.tick();
-            switch (rayHit(p, d, s.tri(s.prim(i, k)))) {
+            const ti = s.prim(i, k);
+            if (!s.triClosed(ti)) continue;
+            switch (rayHit(p, d, s.tri(ti))) {
                 .hit => |h| near = @min(near, h),
                 .grazed => grazed = true,
                 .miss => {},
@@ -570,7 +646,9 @@ noinline fn surfaceDistance(s: Shape, p: V, c: *t.Control) !f64 {
         }
         for (0..n) |k| {
             try c.tick();
-            const v = closestPoint(p, s.tri(s.prim(i, k))) - p;
+            const ti = s.prim(i, k);
+            if (!s.triClosed(ti)) continue;
+            const v = closestPoint(p, s.tri(ti)) - p;
             best = @min(best, dot(v, v));
         }
     }
@@ -620,8 +698,10 @@ noinline fn boxOverlapDepth(local: Box, m_a: t.Transform, other_local: Box, rela
 noinline fn overlapDepth(a: Shape, b: Shape, relative: ?t.Transform) f64 {
     return boxOverlapDepth(a.mesh.bounds, a.m, b.mesh.bounds, relative);
 }
-pub noinline fn inspect(alloc: std.mem.Allocator, a: Shape, b: Shape, c: *t.Control) !Hit {
-    if (a.mesh.indices.len < 3 or b.mesh.indices.len < 3) return .{};
+pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *t.Control) !Hit {
+    if (a_in.mesh.indices.len < 3 or b_in.mesh.indices.len < 3) return .{};
+    var a = a_in;
+    var b = b_in;
     const ab = a.bounds(0);
     const bb = b.bounds(0);
     const overlap = Box{ .lo = @max(ab.lo, bb.lo), .hi = @min(ab.hi, bb.hi) };
@@ -629,19 +709,40 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a: Shape, b: Shape, c: *t.Cont
     const b_from_a = b.m.relative(a.m);
     const closed_extent = @min(@reduce(.Min, overlap.hi - overlap.lo), overlapDepth(a, b, a_from_b), overlapDepth(b, a, b_from_a));
     const touches = @reduce(.Min, overlap.hi - overlap.lo) >= -eps;
-    var extent = closed_extent;
     var hit = Hit{};
     hit.closest.sq = if (c.req.flags & 2 != 0) c.req.clearance_m * c.req.clearance_m else 0;
     const may_hard = touches and (closed_extent > eps or c.req.flags & 1 != 0);
     if (!may_hard and hit.closest.sq == 0) return hit;
-    const a_closed = if (may_hard) try a.isClosed(alloc, c) else true;
-    const b_closed = if (may_hard) try b.isClosed(alloc, c) else true;
-    if (a_closed != b_closed) {
-        const closed_b = if (a_closed) ab else bb;
-        extent = @reduce(.Min, closed_b.hi - closed_b.lo);
+
+    var local_comps_arena = std.heap.ArenaAllocator.init(alloc);
+    defer local_comps_arena.deinit();
+    var a_comps: Components = .{ .items = &.{}, .unique_verts = &.{}, .all_closed = false, .any_closed = false };
+    var b_comps: Components = .{ .items = &.{}, .unique_verts = &.{}, .all_closed = false, .any_closed = false };
+    var hard = false;
+    var extent = closed_extent;
+    if (may_hard) {
+        a_comps = try a.resolveComponents(local_comps_arena.allocator(), alloc, c);
+        b_comps = try b.resolveComponents(local_comps_arena.allocator(), alloc, c);
+        a.comps = a_comps;
+        b.comps = b_comps;
+        if (a_comps.any_closed or b_comps.any_closed) {
+            if (!a_comps.all_closed or !b_comps.all_closed) {
+                var max_closed: f64 = 0;
+                if (a_comps.any_closed) {
+                    const acb = a.m.bounds(a_comps.closed_local_bounds);
+                    max_closed = @max(max_closed, @reduce(.Min, acb.hi - acb.lo));
+                }
+                if (b_comps.any_closed) {
+                    const bcb = b.m.bounds(b_comps.closed_local_bounds);
+                    max_closed = @max(max_closed, @reduce(.Min, bcb.hi - bcb.lo));
+                }
+                extent = @max(closed_extent, max_closed);
+            }
+            hard = extent > eps and extent >= c.req.hard_tolerance_m;
+        }
     }
-    const hard = touches and extent > eps and extent >= c.req.hard_tolerance_m;
     if (!hard and hit.closest.sq == 0) return hit;
+    const solid_extent = if (a_comps.all_closed and b_comps.all_closed) closed_extent else extent;
     var heap = std.PriorityQueue(Entry, void, Entry.order).initContext({});
     defer heap.deinit(alloc);
     try heap.push(alloc, .{ .a = 0, .b = 0, .lb = ab.distance(bb) });
@@ -670,18 +771,22 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a: Shape, b: Shape, c: *t.Cont
             continue;
         }
         for (0..an) |ai| {
-            const ta = a.tri(a.prim(e.a, ai));
+            const pa_idx = a.prim(e.a, ai);
+            const ta = a.tri(pa_idx);
+            const ta_closed = a.triClosed(pa_idx);
             for (0..bn) |bi| {
                 try c.tick();
-                const tb = b.tri(b.prim(e.b, bi));
+                const pb_idx = b.prim(e.b, bi);
+                const tb = b.tri(pb_idx);
                 const lb = Box.triangle(ta).distance(Box.triangle(tb));
                 if (lb > 0 and lb >= hit.closest.sq) continue;
                 if (c.req.flags & 2 != 0 and hit.closest.sq > 0) distance(ta, tb, &hit.closest);
                 if (!hard or lb > 0) continue;
                 const seg = chord(ta, tb, true) orelse continue;
                 crossed = true;
+                const tb_closed = b.triClosed(pb_idx);
                 const m = t.scale(seg[0] + seg[1], 0.5);
-                if (a_closed and b_closed) {
+                if (ta_closed and tb_closed) {
                     const d = unit(-normal(ta) - normal(tb));
                     if (dot(d, d) == 0) continue;
                     // Confirm a point strictly inside both solids (never grazed)
@@ -701,8 +806,8 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a: Shape, b: Shape, c: *t.Cont
                     // only bound the diameter of the ball at its midpoint.
                     // Both surfaces constrain the actual radius of that ball.
                     const length = exit + eps * 8;
-                    const bound = @min(extent, length);
-                    if (bound <= hit.depth) continue;
+                    const bound = @min(solid_extent, length);
+                    if (bound <= eps) continue;
                     const center = m + scale(d, length * 0.5);
                     // Unsigned surfaceDistance is valid only when `center` is
                     // strictly inside both solids (not across a touching face or bend).
@@ -710,21 +815,30 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a: Shape, b: Shape, c: *t.Cont
                     if (!ca.inside or ca.grazed) continue;
                     const cb = try ray(b, center, tilt, c);
                     if (!cb.inside or cb.grazed) continue;
-                    const diameter = @min(bound, 2 * try surfaceDistance(a, center, c));
-                    if (diameter <= hit.depth) continue;
-                    const depth = @min(diameter, 2 * try surfaceDistance(b, center, c));
+                    // Accumulate confirmed interior intersection segments
+                    // independently of whether this segment raises `hit.depth`
+                    // so `hit.box` and contact points do not depend on triangle order.
+                    if (bound <= hit.depth) {
+                        hit.box = hit.box.join(Box.point(seg[0])).join(Box.point(seg[1]));
+                        continue;
+                    }
+                    const da = 2 * try surfaceDistance(a, center, c);
+                    if (da <= eps) continue;
+                    const db = 2 * try surfaceDistance(b, center, c);
+                    if (db <= eps) continue;
+                    const depth = @min(bound, da, db);
                     if (depth > eps) {
                         hit.depth = @max(hit.depth, depth);
                         hit.box = hit.box.join(Box.point(seg[0])).join(Box.point(seg[1]));
                     }
-                } else if (a_closed != b_closed) {
+                } else if (ta_closed != tb_closed) {
                     // An open surface has no interior; test only whether the open
                     // triangle strictly pierces the interior of the closed solid.
                     const line = seg[1] - seg[0];
                     if (dot(line, line) <= 0) continue;
-                    const open_tri = if (a_closed) tb else ta;
-                    const closed_tri = if (a_closed) ta else tb;
-                    const closed_s = if (a_closed) a else b;
+                    const open_tri = if (ta_closed) tb else ta;
+                    const closed_tri = if (ta_closed) ta else tb;
+                    const closed_s = if (ta_closed) a else b;
                     const n_open = normal(open_tri);
                     const n_closed = normal(closed_tri);
                     var dir_in = unit(cross(n_open, unit(line)));
@@ -751,29 +865,38 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a: Shape, b: Shape, c: *t.Cont
         }
     }
     if (hard and !crossed and c.req.flags & 32 != 0) {
-        for ([2]Shape{ a, b }, [2]Shape{ b, a }, [2]bool{ b_closed, a_closed }, [2]?t.Transform{ a_from_b, b_from_a }, [2]?t.Transform{ b_from_a, a_from_b }) |s, other, other_closed, s_from_other, other_from_s| {
-            if (!other_closed) continue;
-            const ob = other.bounds(0);
-            if (try s.ensureComponents(alloc, c)) |comps| {
-                var inside_comps: usize = 0;
-                for (comps.items) |comp| {
-                    try c.tick();
-                    const cb = s.m.bounds(comp.bounds);
-                    if (ob.distance(cb) > 0) continue;
-                    const v = s.m.apply(comp.sample);
-                    if (!ob.contains(Box.point(v))) continue;
+        for (
+            [2]Shape{ a, b },
+            [2]Components{ a_comps, b_comps },
+            [2]Shape{ b, a },
+            [2]Components{ b_comps, a_comps },
+            [2]?t.Transform{ a_from_b, b_from_a },
+            [2]?t.Transform{ b_from_a, a_from_b },
+        ) |s, s_comps, other, other_comps, s_from_other, other_from_s| {
+            if (!other_comps.any_closed or s_comps.items.len == 0) continue;
+            const ob = other.m.bounds(other_comps.closed_local_bounds);
+            const other_local_closed = other_comps.closed_local_bounds;
+            const other_min_dim = @reduce(.Min, ob.hi - ob.lo);
+            var inside_comps: usize = 0;
+            for (s_comps.items) |comp| {
+                try c.tick();
+                const cb = s.m.bounds(comp.bounds);
+                if (ob.distance(cb) > 0) continue;
+                const v = s.m.apply(comp.sample);
+                var depth: f64 = 0;
+                if (ob.contains(Box.point(v))) {
                     const probe = try ray(other, v, tilt, c);
-                    var depth: f64 = if (probe.inside) try surfaceDistance(other, v, c) else 0;
-                    // If the representative vertex grazed `other`'s boundary
-                    // (within `eps` of a face so `rayHit` dropped the exit hit
-                    // or `surfaceDistance <= eps`), scan the component's
-                    // vertices once to find a strictly interior witness.
-                    if ((probe.inside and depth <= eps) or (!probe.inside and probe.grazed)) {
+                    if (probe.inside and !probe.grazed) {
+                        depth = try surfaceDistance(other, v, c);
+                    }
+                    if (depth <= eps and (probe.inside or probe.grazed)) {
                         depth = 0;
-                        for (comps.unique_verts[comp.first_vert..][0..comp.vert_count]) |lv| {
+                        for (s_comps.unique_verts[comp.first_vert..][0..comp.vert_count]) |lv| {
                             try c.tick();
                             const w = s.m.apply(lv);
-                            if (!ob.contains(Box.point(w)) or !(try ray(other, w, tilt, c)).inside) continue;
+                            if (!ob.contains(Box.point(w))) continue;
+                            const pr = try ray(other, w, tilt, c);
+                            if (!pr.inside or pr.grazed) continue;
                             const d = try surfaceDistance(other, w, c);
                             if (d > eps) {
                                 depth = d;
@@ -781,31 +904,48 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a: Shape, b: Shape, c: *t.Cont
                             }
                         }
                     }
-                    if (depth <= eps) continue;
-                    inside_comps += 1;
-                    if (comps.items.len == 1 and ob.contains(s.bounds(0))) {
-                        hit.contained = true;
-                        hit.depth = extent;
-                        hit.box = s.bounds(0);
-                        return hit;
+                } else {
+                    for (s_comps.unique_verts[comp.first_vert..][0..comp.vert_count]) |lv| {
+                        try c.tick();
+                        const w = s.m.apply(lv);
+                        if (!ob.contains(Box.point(w))) continue;
+                        const pr = try ray(other, w, tilt, c);
+                        if (!pr.inside or pr.grazed) continue;
+                        const d = try surfaceDistance(other, w, c);
+                        if (d > eps) {
+                            depth = d;
+                            break;
+                        }
                     }
+                }
+                if (depth <= eps) continue;
+                inside_comps += 1;
+                if (comp.closed) {
                     const comp_overlap = Box{ .lo = @max(cb.lo, ob.lo), .hi = @min(cb.hi, ob.hi) };
                     const comp_extent = @min(
                         @reduce(.Min, comp_overlap.hi - comp_overlap.lo),
-                        boxOverlapDepth(comp.bounds, s.m, other.mesh.bounds, s_from_other),
-                        boxOverlapDepth(other.mesh.bounds, other.m, comp.bounds, other_from_s),
-                        extent,
+                        boxOverlapDepth(comp.bounds, s.m, other_local_closed, s_from_other),
+                        boxOverlapDepth(other_local_closed, other.m, comp.bounds, other_from_s),
+                        other_min_dim,
                     );
+                    if (s_comps.items.len == 1 and ob.contains(cb)) {
+                        hit.contained = true;
+                        hit.depth = comp_extent;
+                        hit.box = cb;
+                        return hit;
+                    }
                     if (ob.contains(cb)) {
                         hit.depth = @max(hit.depth, comp_extent);
                         hit.box = hit.box.join(cb);
                         continue;
                     }
                     var max_depth = depth;
-                    for (comps.unique_verts[comp.first_vert..][0..comp.vert_count]) |lv| {
+                    for (s_comps.unique_verts[comp.first_vert..][0..comp.vert_count]) |lv| {
                         try c.tick();
                         const w = s.m.apply(lv);
-                        if (!ob.contains(Box.point(w)) or !(try ray(other, w, tilt, c)).inside) continue;
+                        if (!ob.contains(Box.point(w))) continue;
+                        const pr = try ray(other, w, tilt, c);
+                        if (!pr.inside or pr.grazed) continue;
                         const d = try surfaceDistance(other, w, c);
                         if (d > eps) {
                             max_depth = @max(max_depth, d);
@@ -813,39 +953,37 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a: Shape, b: Shape, c: *t.Cont
                         }
                     }
                     hit.depth = @max(hit.depth, @min(max_depth, comp_extent));
-                }
-                if (comps.items.len > 1 and inside_comps == comps.items.len and ob.contains(s.bounds(0))) {
-                    hit.contained = true;
-                    hit.depth = extent;
-                    hit.box = s.bounds(0);
-                    return hit;
-                }
-            } else {
-                for (0..s.mesh.indices.len / 3) |i| {
-                    const tr = s.tri(@intCast(i));
-                    for (tr) |v| {
+                } else {
+                    // Open components have no volumetric thickness of their own;
+                    // measure penetration strictly by interior surface-distance witnesses.
+                    var max_depth: f64 = 0;
+                    for (s_comps.unique_verts[comp.first_vert..][0..comp.vert_count]) |lv| {
                         try c.tick();
-                        if (!ob.contains(Box.point(v))) continue;
-                const pr = try ray(other, v, tilt, c);
-                if (!pr.inside or pr.grazed) continue;
-                        const depth = try surfaceDistance(other, v, c);
-                        if (depth <= eps) continue;
-                        if (ob.contains(s.bounds(0))) {
-                            hit.contained = true;
-                            hit.depth = extent;
-                            hit.box = s.bounds(0);
-                            return hit;
+                        const w = s.m.apply(lv);
+                        if (!ob.contains(Box.point(w))) continue;
+                        const pr = try ray(other, w, tilt, c);
+                        if (!pr.inside or pr.grazed) continue;
+                        const d = try surfaceDistance(other, w, c);
+                        if (d > eps) {
+                            max_depth = @max(max_depth, d);
+                            hit.box = hit.box.join(Box.point(w));
                         }
-                        hit.depth = @max(hit.depth, @min(depth, extent));
-                        hit.box = hit.box.join(Box.point(v));
+                    }
+                    if (max_depth > eps) {
+                        hit.depth = @max(hit.depth, @min(max_depth, other_min_dim));
                     }
                 }
             }
+            if (inside_comps == s_comps.items.len and ob.contains(s.bounds(0)) and hit.depth > eps) {
+                hit.contained = true;
+                hit.box = s.bounds(0);
+                return hit;
+            }
         }
     } else if (hard and crossed) {
-        for ([2]Shape{ a, b }, [2]Shape{ b, a }, [2]bool{ b_closed, a_closed }) |s, other, other_closed| {
-            if (!other_closed or s.mesh.indices.len == 0) continue;
-            const ob = other.bounds(0);
+        for ([2]Shape{ a, b }, [2]Shape{ b, a }, [2]Components{ b_comps, a_comps }) |s, other, other_comps| {
+            if (!other_comps.any_closed or s.mesh.indices.len == 0) continue;
+            const ob = other.m.bounds(other_comps.closed_local_bounds);
             var min_idx: u32 = std.math.maxInt(u32);
             var max_idx: u32 = 0;
             for (s.mesh.indices) |idx| {

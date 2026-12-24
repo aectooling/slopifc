@@ -1001,5 +1001,51 @@ test "slanted near-collinear corner, >256-point wavy profile, and off-origin map
         defer res.render_storage.deinit(a);
         try std.testing.expectEqual(@as(usize, 2), res.render.instance_count);
         try std.testing.expectEqual(@as(usize, 1), res.render.geometry_count);
+
+        // Allocation failure injection across localized master retry must neither leak nor double-free.
+        const Runner = struct {
+            fn run(alloc: std.mem.Allocator, f: *parser.IfcFile) !void {
+                var r: diag.Report = .{ .mode = .strict };
+                var out = try native.buildSelectedReportedQuality(alloc, f, flags, null, null, &r, .{ .chord_error_metres = 0.0005, .max_angle_radians = 0.1, .max_segments = 4096 });
+                out.render_storage.deinit(alloc);
+            }
+        };
+        try @import("../testing/allocation_failures.zig").checkAllAllocationFailures(a, Runner.run, .{&file});
+    }
+
+    // #113: short-side tapered extrusion succeeds both with and without opening subtraction.
+    {
+        const prepared = @import("prepared_geometry.zig");
+        const src = step.document("IFC4", &.{
+            "#1=IFCCARTESIANPOINT((0.,0.,0.));",
+            "#2=IFCAXIS2PLACEMENT3D(#1,$,$);",
+            "#3=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#2,$);",
+            "#4=IFCDIRECTION((0.,0.,1.));",
+            "#5=IFCCARTESIANPOINT((-5.,-5.));",
+            "#6=IFCCARTESIANPOINT((5.,-5.));",
+            "#7=IFCCARTESIANPOINT((5.,4.9999998));",
+            "#8=IFCCARTESIANPOINT((4.9999998,5.));",
+            "#9=IFCCARTESIANPOINT((-5.,5.));",
+            "#10=IFCPOLYLINE((#5,#6,#7,#8,#9,#5));",
+            "#11=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#10);",
+            "#12=IFCCARTESIANPOINT((0.,0.));",
+            "#13=IFCCARTESIANTRANSFORMATIONOPERATOR2D($,$,#12,0.75);",
+            "#14=IFCDERIVEDPROFILEDEF(.AREA.,$,#11,#13,$);",
+            "#15=IFCEXTRUDEDAREASOLIDTAPERED(#11,$,#4,3.,#14);",
+            "#16=IFCSHAPEREPRESENTATION(#3,'Body','AdvancedSweptSolid',(#15));",
+            "#17=IFCPRODUCTDEFINITIONSHAPE($,$,(#16));",
+            "#18=IFCSLAB('short',$,$,$,$,$,#17,$,$);",
+            "#19=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);",
+            "#20=IFCUNITASSIGNMENT((#19));",
+            "#21=IFCPROJECT('P',$,$,$,$,$,$,(#3),#20);",
+        });
+        var file = try parser.parseBytes(a, src, "short113.ifc");
+        defer file.deinit();
+        for ([_]u32{ flags, flags | prepared.prepare_flag_subtract_openings }) |prep_flags| {
+            var report: diag.Report = .{ .mode = .strict };
+            var res = try native.buildSelectedReportedQuality(a, &file, prep_flags, null, null, &report, null);
+            defer res.render_storage.deinit(a);
+            try std.testing.expectEqual(@as(usize, 1), res.render.instance_count);
+        }
     }
 }

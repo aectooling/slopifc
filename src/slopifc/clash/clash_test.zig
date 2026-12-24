@@ -236,6 +236,65 @@ test "open surface flush on bent block has no hard clash, while piercing sheet d
     const pierced = try engine.run(a, std.testing.allocator, .{ .products = &.{ product(1, 0), p_cut }, .meshes = &.{ mesh, cut_m }, .excluded = .{} }, &control);
     try std.testing.expectEqual(@as(usize, 1), pierced.rows.len);
     try std.testing.expect(pierced.rows[0].penetration_depth_m >= 0.24);
+
+    // Double-sided piercing sheet (front + reversed back triangles) must remain open and still detect.
+    const dbl_i = [_]u32{ 0, 1, 2, 0, 2, 3, 2, 1, 0, 3, 2, 0 };
+    const dbl_m = t.Mesh{ .vertices = &cut_v, .indices = &dbl_i, .stride = 3, .bounds = cut_m.bounds };
+    const dbl_pierced = try engine.run(a, std.testing.allocator, .{ .products = &.{ product(1, 0), p_cut }, .meshes = &.{ mesh, dbl_m }, .excluded = .{} }, &control);
+    try std.testing.expectEqual(@as(usize, 1), dbl_pierced.rows.len);
+    try std.testing.expect(dbl_pierced.rows[0].penetration_depth_m >= 0.24);
+
+    // Contained open triangle 0.1 mm inside unit cube measures 0.1 mm (not 1.0 m).
+    const thin_v = [_]f32{ 0.3, 0.3, 0.0001, 0.6, 0.3, 0.0001, 0.45, 0.6, 0.0001 };
+    const thin_i = [_]u32{ 0, 1, 2 };
+    const thin_m = t.Mesh{ .vertices = &thin_v, .indices = &thin_i, .stride = 3, .bounds = .{ .lo = .{ 0.3, 0.3, 0.0001 }, .hi = .{ 0.6, 0.6, 0.0001 } } };
+    var c_tol = t.Control{ .req = .{ .hard_tolerance_m = 0.001 } };
+    try std.testing.expectEqual(@as(usize, 0), (try engine.run(a, std.testing.allocator, .{ .products = &.{ product(1, 0), p_cut }, .meshes = &.{ mesh, thin_m }, .excluded = .{} }, &c_tol)).rows.len);
+    var c_zero = t.Control{ .req = .{ .hard_tolerance_m = 0 } };
+    const thin_res = try engine.run(a, std.testing.allocator, .{ .products = &.{ product(1, 0), p_cut }, .meshes = &.{ mesh, thin_m }, .excluded = .{} }, &c_zero);
+    try std.testing.expectEqual(@as(usize, 1), thin_res.rows.len);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.0001), thin_res.rows[0].penetration_depth_m, 1e-6);
+
+    // Disconnected distant open triangle must not hide containment of an interior open triangle.
+    const two_open_v = [_]f32{ 0.3, 0.3, 0.5, 0.6, 0.3, 0.5, 0.45, 0.6, 0.5, 5.0, 5.0, 0.5, 5.3, 5.0, 0.5, 5.15, 5.3, 0.5 };
+    const two_open_i = [_]u32{ 0, 1, 2, 3, 4, 5 };
+    const two_open_m = t.Mesh{ .vertices = &two_open_v, .indices = &two_open_i, .stride = 3, .bounds = .{ .lo = .{ 0.3, 0.3, 0.5 }, .hi = .{ 5.3, 5.3, 0.5 } } };
+    const two_open_res = try engine.run(a, std.testing.allocator, .{ .products = &.{ product(1, 0), p_cut }, .meshes = &.{ mesh, two_open_m }, .excluded = .{} }, &c_tol);
+    try std.testing.expectEqual(@as(usize, 1), two_open_res.rows.len);
+    try std.testing.expect(!two_open_res.rows[0].containment);
+    try std.testing.expect(two_open_res.rows[0].penetration_depth_m >= 0.29);
+
+    // Closed unit cube plus distant open triangle still contains an inner 0.2 m cube.
+    const mixed_v = vertices ++ [_]f32{ 5, 5, 0, 6, 5, 0, 5.5, 6, 0 };
+    const mixed_i = indices ++ [_]u32{ 8, 9, 10 };
+    const mixed_m = t.Mesh{ .vertices = &mixed_v, .indices = &mixed_i, .stride = 3, .bounds = .{ .lo = .{ 0, 0, 0 }, .hi = .{ 6, 6, 1 } } };
+    var inner_p = product(2, 0);
+    inner_p.geometry = 1;
+    inner_p.matrix.cols = .{ .{ 0.2, 0, 0 }, .{ 0, 0.2, 0 }, .{ 0, 0, 0.2 } };
+    inner_p.matrix.offset = .{ 0.4, 0.4, 0.4 };
+    const mixed_res = try engine.run(a, std.testing.allocator, .{ .products = &.{ product(1, 0), inner_p }, .meshes = &.{ mixed_m, mesh }, .excluded = .{} }, &c_tol);
+    try std.testing.expectEqual(@as(usize, 1), mixed_res.rows.len);
+    try std.testing.expect(mixed_res.rows[0].containment);
+
+    // Clash bounds for identical unit cubes are invariant to triangle ordering.
+    for ([_]usize{ 0, 2, 4 }) |rot_tris| {
+        var rot_i: [indices.len]u32 = undefined;
+        const shift = rot_tris * 3;
+        @memcpy(rot_i[0 .. indices.len - shift], indices[shift..]);
+        @memcpy(rot_i[indices.len - shift ..], indices[0..shift]);
+        const rot_m = t.Mesh{ .vertices = &vertices, .indices = &rot_i, .stride = 3, .bounds = mesh.bounds };
+        var p_same = product(2, 0);
+        p_same.geometry = 1;
+        var c_same = t.Control{ .req = .{ .hard_tolerance_m = 0 } };
+        const res = try engine.run(a, std.testing.allocator, .{ .products = &.{ product(1, 0), p_same }, .meshes = &.{ rot_m, rot_m }, .excluded = .{} }, &c_same);
+        try std.testing.expectEqual(@as(usize, 1), res.rows.len);
+        const lo = res.rows[0].clash_aabb[0] - product(1, 0).origin;
+        const hi = res.rows[0].clash_aabb[1] - product(1, 0).origin;
+        inline for (0..3) |axis| {
+            try std.testing.expectApproxEqAbs(@as(f64, 0), lo[axis], 1e-6);
+            try std.testing.expectApproxEqAbs(@as(f64, 1), hi[axis], 1e-6);
+        }
+    }
 }
 
 test "touching sloped boxes and bend-edge contact reject grazing spikes (#251, #259)" {
@@ -312,13 +371,29 @@ test "nearer-child-first surface distance stays well within work budget on large
         try idx_list.appendSlice(a, &.{ at(i, j, 0), at(i + 1, j, 0), at(i + 1, j + 1, 0), at(i, j, 0), at(i + 1, j + 1, 0), at(i, j + 1, 0) });
         try idx_list.appendSlice(a, &.{ at(i + 1, j + 1, 1), at(i + 1, j, 1), at(i, j, 1), at(i, j + 1, 1), at(i + 1, j + 1, 1), at(i, j, 1) });
     };
+    // Close the perimeter with side walls so the ground is a genuine closed BVH-backed solid.
+    var rim: std.ArrayList([2]usize) = .empty;
+    for (0..n) |i| try rim.append(a, .{ i, 0 });
+    for (0..n) |j| try rim.append(a, .{ n, j });
+    var ii: usize = n;
+    while (ii > 0) : (ii -= 1) try rim.append(a, .{ ii, n });
+    var jj: usize = n;
+    while (jj > 0) : (jj -= 1) try rim.append(a, .{ 0, jj });
+    for (0..rim.items.len) |k| {
+        const p = rim.items[k];
+        const q = rim.items[(k + 1) % rim.items.len];
+        try idx_list.appendSlice(a, &.{
+            at(p[0], p[1], 1), at(q[0], q[1], 1), at(q[0], q[1], 0),
+            at(p[0], p[1], 1), at(q[0], q[1], 0), at(p[0], p[1], 0),
+        });
+    }
     const ground_m = t.Mesh{ .vertices = verts, .indices = idx_list.items, .stride = 3, .bounds = .{ .lo = .{ 0, 0, -5 }, .hi = .{ @floatFromInt(n), @floatFromInt(n), 0 } } };
     var pile = product(2, 0);
     pile.geometry = 1;
     pile.matrix.cols = .{ .{ 0.5, 0, 0 }, .{ 0, 0.5, 0 }, .{ 0, 0, 2 } };
     pile.matrix.offset = .{ 16, 16, -1 };
-    var c132 = t.Control{ .req = .{ .flags = 33, .work_budget = 250_000 } };
+    var c132 = t.Control{ .req = .{ .flags = 33, .work_budget = 60_000 } };
     const res = try engine.run(a, std.testing.allocator, .{ .products = &.{ product(1, 0), pile }, .meshes = &.{ ground_m, mesh }, .excluded = .{} }, &c132);
     try std.testing.expectEqual(@as(usize, 1), res.rows.len);
-    try std.testing.expect(c132.work < 250_000);
+    try std.testing.expect(c132.work < 60_000);
 }

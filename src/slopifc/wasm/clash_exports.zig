@@ -586,7 +586,10 @@ fn metadata(handle: u32, borrow: ?*pin.Borrow, sem: ?*const abi.SemanticIndexDes
             if (predef_text.len == 0 or std.mem.eql(u8, predef_text, "$") or
                 std.ascii.eqlIgnoreCase(predef_text, "USERDEFINED") or std.ascii.eqlIgnoreCase(predef_text, "NOTDEFINED"))
             {
-                if (attr(row.line, 4)) |obj| if (std.ascii.eqlIgnoreCase(obj.payload, "PROVISIONFORVOID")) break :blk true;
+                if (attr(row.line, 4)) |obj| {
+                    const obj_text = try decoded(a, obj.payload);
+                    if (std.ascii.eqlIgnoreCase(obj_text, "PROVISIONFORVOID")) break :blk true;
+                }
             }
             if (types_map.get(p.id)) |type_id| if (rows.get(type_id)) |tr| {
                 if (classIs(tr.cls, "IFCBUILDINGELEMENTPROXYTYPE")) {
@@ -596,7 +599,10 @@ fn metadata(handle: u32, borrow: ?*pin.Borrow, sem: ?*const abi.SemanticIndexDes
                     if (ty_text.len == 0 or std.mem.eql(u8, ty_text, "$") or
                         std.ascii.eqlIgnoreCase(ty_text, "USERDEFINED") or std.ascii.eqlIgnoreCase(ty_text, "NOTDEFINED"))
                     {
-                        if (attr(tr.line, 8)) |el| if (std.ascii.eqlIgnoreCase(el.payload, "PROVISIONFORVOID")) break :blk true;
+                        if (attr(tr.line, 8)) |el| {
+                            const el_text = try decoded(a, el.payload);
+                            if (std.ascii.eqlIgnoreCase(el_text, "PROVISIONFORVOID")) break :blk true;
+                        }
                     }
                 }
             };

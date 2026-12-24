@@ -896,4 +896,21 @@ test "tapered extrusion boolean at >=64 m and distant faceted-brep openings (#14
         const result = try m.prepare(part, .strict);
         try testing.expectApproxEqAbs(@as(f64, 0.8), result.volume, 1e-4);
     }
+
+    // Shared Boolean DAG opening preflight must memoize rather than expand 2^15 times.
+    {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(1e-5);
+        const host = try m.box(.{ 0, 0, 0 }, .{ 1, 1, 1 });
+        const part = try m.wall(host, &.{});
+        const assembly = try m.add("IFCELEMENTASSEMBLY('a',$,$,$,$,#4,$,$,$,$)", .{});
+        _ = try m.add("IFCRELAGGREGATES('g',$,$,$,#{d},(#{d}))", .{ assembly, part });
+        try m.open(assembly, try m.brep(.{ -1, -1, 0.8 }, .{ 1, 1, 1.1 }));
+        var node = try m.add("IFCBLOCK(#{d},1.,1.,1.)", .{try m.add("IFCAXIS2PLACEMENT3D(#{d},$,$)", .{try m.point(.{ 100, 0, 0 })})});
+        for (0..15) |_| node = try m.boolean(.join, node, node);
+        try m.open(assembly, node);
+        const result = try m.prepare(part, .strict);
+        try testing.expectApproxEqAbs(@as(f64, 0.8), result.volume, 1e-4);
+    }
 }

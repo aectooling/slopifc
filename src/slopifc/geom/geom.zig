@@ -2314,7 +2314,8 @@ fn buildCacheMaster(
         try errors.propagateResource(err);
         return null;
     }) orelse return null;
-    errdefer master.deinit();
+    var master_owned = true;
+    errdefer if (master_owned) master.deinit();
     if (try certifyLocalMesh(file, scratch_alloc, item, frame, mapping_mod.Mat4.identity(), master, quality, if (issues != null) &master_issues else null, error_out != null)) {
         if (issues) |observed| observed.merge(master_issues);
         return master;
@@ -2335,6 +2336,7 @@ fn buildCacheMaster(
         if (std.math.isFinite(mid[0]) and std.math.isFinite(mid[1]) and std.math.isFinite(mid[2]) and
             @max(@abs(mid[0]), @max(@abs(mid[1]), @abs(mid[2]))) > 1e-6)
         {
+            master_owned = false;
             master.deinit();
             master_issues = .{};
             if (error_out) |out| out.* = null;
@@ -2353,6 +2355,7 @@ fn buildCacheMaster(
             return null;
         }
     }
+    master_owned = false;
     master.deinit();
     return null;
 }
@@ -3193,6 +3196,7 @@ fn anchoredMesh(
     item: EntityInstance,
     transform: mapping_mod.Mat4,
     host: ?EntityInstance,
+    subtract_voids: bool,
     placement: mapping_mod.Mat4,
     at: taxonomy_mod.Point3,
     issues: ?*diagnostics.Issues,
@@ -3200,7 +3204,7 @@ fn anchoredMesh(
 ) Error!?Mesh {
     const local = mapping_mod.Mat4.mul(translationBy(vec.scale(at, -1)), transform);
     const frame = mapping_mod.Mat4.mul(placement, translationBy(at));
-    return mapBodyItemMeshUncached(mesh_alloc, openings_index, file, alloc, item, local, host, host != null, frame, null, issues, context.curve_quality, measured, context.cancellation) catch |err| {
+    return mapBodyItemMeshUncached(mesh_alloc, openings_index, file, alloc, item, local, host, subtract_voids, frame, null, issues, context.curve_quality, measured, context.cancellation) catch |err| {
         try errors.propagateResource(err);
         return null;
     };
@@ -3798,7 +3802,7 @@ noinline fn mapAdditionalSolid(mesh_alloc: std.mem.Allocator, openings: *const v
             }
         }
     }
-    if ((!tapered and !applyAffineMesh(&mesh, transform, frame, null)) or (!used_precision and !nondegenerateMeshTriangles(mesh)) or
+    if ((!tapered and !applyAffineMesh(&mesh, transform, frame, null)) or !nondegenerateMeshTriangles(mesh) or
         !(meshSignedVolume6(mesh) > 0) or (used_precision and (if (error_out) |out| out.* == null else true)))
     {
         diagnostics.noteDetail(issues, .invalid_geometry, .precision_loss, item.id);
@@ -4447,7 +4451,7 @@ fn walkElementGroupedCore(
         }
         return error.IncompleteGeometry;
     }
-    const host: ?EntityInstance = if (subtract_voids) inst else null;
+    const host: ?EntityInstance = inst;
 
     var groups: std.ArrayListUnmanaged(ItemMesh) = .empty;
     errdefer {
@@ -4617,7 +4621,6 @@ fn walkElementGroupedCore(
         }
         const anchorable = ordinary_faceted and measurements != null and !bake_product_placement and !want_analytic and
             if (ordinaryProductPrecision(alloc, file, inst, bi.item, analytical)) |_| true else |err| if (err == error.OutOfMemory) return error.OutOfMemory else false;
-        const openings_host = if (subtract_voids) host else null;
         // No ordinary/cache mesh is built first, and no pending mesh is cached.
         // The witness covers a narrow set of sources. Failing to bind one says
         // nothing about validity, so the item then takes the ordinary route.
@@ -4650,7 +4653,7 @@ fn walkElementGroupedCore(
                 const at = item_transform.transformPoint(point);
                 var local_issues: diagnostics.Issues = .{};
                 var local_bound: ?absolute.Bound = null;
-                if (anchoredMesh(context, mesh_alloc, openings_index, file, alloc, bi.item, item_transform, openings_host, item_placement, at, if (observer != null) &local_issues else null, &local_bound) catch |err| break :built err) |mesh| {
+                if (anchoredMesh(context, mesh_alloc, openings_index, file, alloc, bi.item, item_transform, host, subtract_voids, item_placement, at, if (observer != null) &local_issues else null, &local_bound) catch |err| break :built err) |mesh| {
                     item_issues = local_issues;
                     measured = local_bound;
                     anchor = at;
@@ -4760,7 +4763,7 @@ fn walkElementGroupedCore(
                 if (defer_map_translation) at = vec.add(at, .{ item_transform.m[3], item_transform.m[7], item_transform.m[11] });
                 var local_bound: ?absolute.Bound = null;
                 var local_issues: diagnostics.Issues = .{};
-                if (try anchoredMesh(context, mesh_alloc, openings_index, file, alloc, bi.item, item_transform, openings_host, item_placement, at, &local_issues, &local_bound)) |local| {
+                if (try anchoredMesh(context, mesh_alloc, openings_index, file, alloc, bi.item, item_transform, host, subtract_voids, item_placement, at, &local_issues, &local_bound)) |local| {
                     mesh.deinit();
                     mapped = local;
                     // The coarse build may have dropped faces that this keeps.

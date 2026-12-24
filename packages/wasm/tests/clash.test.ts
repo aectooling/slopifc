@@ -600,6 +600,7 @@ DATA;
 #22=IFCBUILDINGELEMENTPROXYTYPE('0000000000000000000022',$,'VoidType',$,$,$,$,$,$,.PROVISIONFORVOID.);
 #23=IFCBUILDINGELEMENTPROXY('0000000000000000000023',$,'TypedVoid',$,$,#8,#12,$,$);
 #24=IFCRELDEFINESBYTYPE('0000000000000000000024',$,$,$,(#23),#22);
+#25=IFCBUILDINGELEMENTPROXY('0000000000000000000025',$,'EscapedVoid',$,'PROVISIONFORV\\X2\\004F\\X0\\ID',#8,#12,$,.USERDEFINED.);
 ENDSEC;
 END-ISO-10303-21;
 `
@@ -607,7 +608,7 @@ END-ISO-10303-21;
     try {
       await voidSession.prepareSnapshot()
       expect((await voidSession.detectClashes()).rows).toHaveLength(0)
-      expect((await voidSession.detectClashes({ ignoreNonPhysical: false })).rows).toHaveLength(3)
+      expect((await voidSession.detectClashes({ ignoreNonPhysical: false })).rows).toHaveLength(6)
     } finally {
       voidSession.dispose()
     }

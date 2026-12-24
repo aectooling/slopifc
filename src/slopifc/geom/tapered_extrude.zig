@@ -94,13 +94,16 @@ fn buildFromRings(
     return .{ .verts = verts, .tris = tris.items, .verts_are_welded = true };
 }
 
-/// Remove consecutive ring vertices whose transformed start and end endpoints
-/// both cast to the exact same binary32 coordinates.
+/// Remove consecutive ring vertices when either cap collapses in binary32
+/// storage and collapsing the paired vertex on both caps keeps every original
+/// endpoint within the declared context precision.
 fn compactStoredRings(
     arena: std.mem.Allocator,
     ends: [2][]const []const vec.Vec2,
     verts: []const tax.Point3,
     count: usize,
+    bound: *context.Bound,
+    precision: f64,
 ) !?struct { ends: [2][]const []const vec.Vec2, changed: bool } {
     const num_rings = ends[0].len;
     const out0 = try arena.alloc([]const vec.Vec2, num_rings);
@@ -118,9 +121,19 @@ fn compactStoredRings(
         for (0..len) |i| {
             if (n != 0) {
                 const prev = kept_idx[n - 1];
-                if (sameStoredPoint(s0[prev], s0[i]) and sameStoredPoint(s1[prev], s1[i])) {
-                    changed = true;
-                    continue;
+                if (sameStoredPoint(s0[prev], s0[i]) or sameStoredPoint(s1[prev], s1[i])) {
+                    var candidate = bound.*;
+                    const q0: [3]f32 = .{ @floatCast(s0[prev][0]), @floatCast(s0[prev][1]), @floatCast(s0[prev][2]) };
+                    const q1: [3]f32 = .{ @floatCast(s1[prev][0]), @floatCast(s1[prev][1]), @floatCast(s1[prev][2]) };
+                    if (context.absolute_error.cast(&candidate, s0[i], q0)) |_| {
+                        if (context.absolute_error.cast(&candidate, s1[i], q1)) |_| {
+                            if (context.absolute_error.within(candidate, precision)) {
+                                bound.* = candidate;
+                                changed = true;
+                                continue;
+                            }
+                        } else |_| {}
+                    } else |_| {}
                 }
             }
             r0[n] = ends[0][k][i];
@@ -131,9 +144,19 @@ fn compactStoredRings(
         if (n > 1) {
             const first = kept_idx[0];
             const last = kept_idx[n - 1];
-            if (sameStoredPoint(s0[first], s0[last]) and sameStoredPoint(s1[first], s1[last])) {
-                n -= 1;
-                changed = true;
+            if (sameStoredPoint(s0[first], s0[last]) or sameStoredPoint(s1[first], s1[last])) {
+                var candidate = bound.*;
+                const q0: [3]f32 = .{ @floatCast(s0[first][0]), @floatCast(s0[first][1]), @floatCast(s0[first][2]) };
+                const q1: [3]f32 = .{ @floatCast(s1[first][0]), @floatCast(s1[first][1]), @floatCast(s1[first][2]) };
+                if (context.absolute_error.cast(&candidate, s0[last], q0)) |_| {
+                    if (context.absolute_error.cast(&candidate, s1[last], q1)) |_| {
+                        if (context.absolute_error.within(candidate, precision)) {
+                            bound.* = candidate;
+                            n -= 1;
+                            changed = true;
+                        }
+                    } else |_| {}
+                } else |_| {}
             }
         }
         if (n < 3) return null;
@@ -209,26 +232,26 @@ fn buildImpl(file: *const File, arena: std.mem.Allocator, item: Entity, transfor
             context.absolute_error.cast(&bound, p, q) catch return error.IncompleteGeometry;
         }
         if (!context.absolute_error.within(bound, precision)) return error.IncompleteGeometry;
-        const compacted = (try compactStoredRings(arena, ends, built.verts, count)) orelse return error.IncompleteGeometry;
-        const final_solid = if (compacted.changed)
-            buildFromRings(arena, compacted.ends, sweep, dir, transform, reflected) catch |rebuild_err| switch (rebuild_err) {
-                error.OutOfMemory, error.GeometryTooLarge => return rebuild_err,
-                else => return error.IncompleteGeometry,
-            }
-        else
-            built;
-        if (rings.len > 1) {
-            var final_count: usize = 0;
-            for (compacted.ends[0]) |r| final_count += r.len;
-            for (0..2) |cap| {
-                var offset = cap * final_count;
-                const direction = if (cap == 0) world_sweep else vec.scale(world_sweep, -1);
-                for (compacted.ends[0], rings) |r, *ring| {
-                    ring.* = @constCast(final_solid.verts[offset..][0..r.len]);
-                    offset += r.len;
+        const compacted = (try compactStoredRings(arena, ends, built.verts, count, &bound, precision)) orelse return error.IncompleteGeometry;
+        if (!compacted.changed) return error.IncompleteGeometry;
+        const final_solid = buildFromRings(arena, compacted.ends, sweep, dir, transform, reflected) catch |rebuild_err| switch (rebuild_err) {
+            error.OutOfMemory, error.GeometryTooLarge => return rebuild_err,
+            else => return error.IncompleteGeometry,
+        };
+        var final_count: usize = 0;
+        for (compacted.ends[0]) |r| final_count += r.len;
+        for (0..2) |cap| {
+            var offset = cap * final_count;
+            const direction = if (cap == 0) world_sweep else vec.scale(world_sweep, -1);
+            for (compacted.ends[0], rings) |r, *ring| {
+                ring.* = @constCast(final_solid.verts[offset..][0..r.len]);
+                for (0..r.len) |i| {
+                    if (sameStoredPoint(ring.*[i], ring.*[(i + 1) % r.len])) return error.IncompleteGeometry;
                 }
-                try context.check_holes(arena, rings[0], rings[1..], direction, distance);
+                try context.check_caps(arena, file, precision_product, item, ring.*, direction, distance, used_precision);
+                offset += r.len;
             }
+            if (rings.len > 1) try context.check_holes(arena, rings[0], rings[1..], direction, distance);
         }
         used_precision.* = true;
         if (bound_out) |out| out.* = bound;
@@ -381,36 +404,79 @@ test "hollow rectangle taper rejects stadium orientation flip and oversized fill
     try std.testing.expectError(error.InvalidDimension, build(&file, arena.allocator(), file.byId(6).?, mapping.Mat4.identity(), false, quality, null, &used));
 }
 
-test "short-side tapered extrusion compacts within declared context precision (#113)" {
+test "short-side tapered extrusion compacts within declared context precision and rejects self-touching caps (#113)" {
     const allocator = std.testing.allocator;
-    const source = context.step_fixture.document("IFC4", &.{
-        "#1=IFCCARTESIANPOINT((0.,0.,0.));",
-        "#2=IFCAXIS2PLACEMENT3D(#1,$,$);",
-        "#3=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#2,$);",
-        "#4=IFCDIRECTION((0.,0.,1.));",
-        "#5=IFCCARTESIANPOINT((-5.,-5.));",
-        "#6=IFCCARTESIANPOINT((5.,-5.));",
-        "#7=IFCCARTESIANPOINT((5.,4.999999));",
-        "#8=IFCCARTESIANPOINT((4.999999,5.));",
-        "#9=IFCCARTESIANPOINT((-5.,5.));",
-        "#10=IFCPOLYLINE((#5,#6,#7,#8,#9,#5));",
-        "#11=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#10);",
-        "#12=IFCCARTESIANPOINT((0.,0.));",
-        "#13=IFCCARTESIANTRANSFORMATIONOPERATOR2D($,$,#12,0.97);",
-        "#14=IFCDERIVEDPROFILEDEF(.AREA.,$,#11,#13,$);",
-        "#15=IFCEXTRUDEDAREASOLIDTAPERED(#11,$,#4,3.,#14);",
-        "#16=IFCSHAPEREPRESENTATION(#3,'Body','AdvancedSweptSolid',(#15));",
-        "#17=IFCPRODUCTDEFINITIONSHAPE($,$,(#16));",
-        "#18=IFCSLAB('short',$,$,$,$,$,#17,$,$);",
-    });
-    var file = try context.step_parser.parseBytes(allocator, source, "short-taper.ifc");
-    defer file.deinit();
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    var used = false;
-    var bound: ?context.absolute_error.Bound = null;
-    const mesh = try buildWithBound(&file, arena.allocator(), file.byId(15).?, mapping.Mat4.identity(), false, null, file.byId(18), &used, &bound);
-    try std.testing.expect(used);
-    try std.testing.expect(mesh.tris.len > 0);
-    try std.testing.expect(bound != null and context.absolute_error.within(bound.?, 1e-5));
+    // 4.9999998 collapses onto 5.0 in binary32 on the bottom cap (scale 0.97 collapses both; scale 0.75 is one-sided).
+    inline for (.{ "0.97", "0.75" }) |scale_txt| {
+        const source = context.step_fixture.document("IFC4", &.{
+            "#1=IFCCARTESIANPOINT((0.,0.,0.));",
+            "#2=IFCAXIS2PLACEMENT3D(#1,$,$);",
+            "#3=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#2,$);",
+            "#4=IFCDIRECTION((0.,0.,1.));",
+            "#5=IFCCARTESIANPOINT((-5.,-5.));",
+            "#6=IFCCARTESIANPOINT((5.,-5.));",
+            "#7=IFCCARTESIANPOINT((5.,4.9999998));",
+            "#8=IFCCARTESIANPOINT((4.9999998,5.));",
+            "#9=IFCCARTESIANPOINT((-5.,5.));",
+            "#10=IFCPOLYLINE((#5,#6,#7,#8,#9,#5));",
+            "#11=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#10);",
+            "#12=IFCCARTESIANPOINT((0.,0.));",
+            "#13=IFCCARTESIANTRANSFORMATIONOPERATOR2D($,$,#12," ++ scale_txt ++ ");",
+            "#14=IFCDERIVEDPROFILEDEF(.AREA.,$,#11,#13,$);",
+            "#15=IFCEXTRUDEDAREASOLIDTAPERED(#11,$,#4,3.,#14);",
+            "#16=IFCSHAPEREPRESENTATION(#3,'Body','AdvancedSweptSolid',(#15));",
+            "#17=IFCPRODUCTDEFINITIONSHAPE($,$,(#16));",
+            "#18=IFCSLAB('short',$,$,$,$,$,#17,$,$);",
+            "#19=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);",
+            "#20=IFCUNITASSIGNMENT((#19));",
+            "#21=IFCPROJECT('P',$,$,$,$,$,$,(#3),#20);",
+        });
+        var file = try context.step_parser.parseBytes(allocator, source, "short-taper.ifc");
+        defer file.deinit();
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        var used = false;
+        var bound: ?context.absolute_error.Bound = null;
+        const mesh = try buildWithBound(&file, arena.allocator(), file.byId(15).?, mapping.Mat4.identity(), false, null, file.byId(18), &used, &bound);
+        try std.testing.expect(used);
+        try std.testing.expectEqual(@as(usize, 8), mesh.verts.len);
+        try std.testing.expectEqual(@as(usize, 12), mesh.tris.len);
+        try std.testing.expect(bound != null and context.absolute_error.within(bound.?, 1e-5));
+    }
+
+    // Self-touching notch (tip rounds onto opposite edge at (5,5)) must still be rejected.
+    {
+        const notch_src = context.step_fixture.document("IFC4", &.{
+            "#1=IFCCARTESIANPOINT((0.,0.,0.));",
+            "#2=IFCAXIS2PLACEMENT3D(#1,$,$);",
+            "#3=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#2,$);",
+            "#4=IFCDIRECTION((0.,0.,1.));",
+            "#5=IFCCARTESIANPOINT((0.,5.));",
+            "#6=IFCCARTESIANPOINT((10.,5.));",
+            "#7=IFCCARTESIANPOINT((10.,10.));",
+            "#8=IFCCARTESIANPOINT((6.,10.));",
+            "#9=IFCCARTESIANPOINT((5.,5.0000002));",
+            "#10=IFCCARTESIANPOINT((4.,10.));",
+            "#11=IFCCARTESIANPOINT((0.,10.));",
+            "#12=IFCPOLYLINE((#5,#6,#7,#8,#9,#10,#11,#5));",
+            "#13=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#12);",
+            "#14=IFCCARTESIANPOINT((0.,0.));",
+            "#15=IFCCARTESIANTRANSFORMATIONOPERATOR2D($,$,#14,0.5);",
+            "#16=IFCDERIVEDPROFILEDEF(.AREA.,$,#13,#15,$);",
+            "#17=IFCEXTRUDEDAREASOLIDTAPERED(#13,$,#4,3.,#16);",
+            "#18=IFCSHAPEREPRESENTATION(#3,'Body','AdvancedSweptSolid',(#17));",
+            "#19=IFCPRODUCTDEFINITIONSHAPE($,$,(#18));",
+            "#20=IFCSLAB('notch',$,$,$,$,$,#19,$,$);",
+            "#21=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);",
+            "#22=IFCUNITASSIGNMENT((#21));",
+            "#23=IFCPROJECT('P',$,$,$,$,$,$,(#3),#22);",
+        });
+        var file = try context.step_parser.parseBytes(allocator, notch_src, "notch-taper.ifc");
+        defer file.deinit();
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        var used = false;
+        var bound: ?context.absolute_error.Bound = null;
+        try std.testing.expectError(error.IncompleteGeometry, buildWithBound(&file, arena.allocator(), file.byId(17).?, mapping.Mat4.identity(), false, null, file.byId(20), &used, &bound));
+    }
 }

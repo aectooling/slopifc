@@ -731,14 +731,26 @@ const Cutting = struct {
         };
     }
 
+    const MissState = enum(u8) { visiting, hit, miss };
+
     /// Cheap conservative AABB rejection before meshing or closing an opening.
     /// Uncertain bounds return `false` and fall through to the full path.
     fn misses(self: *Cutting, box: planar.Box, item: Entity, transform: Mat4) planar.Error!bool {
-        return self.missesAt(box, item, transform, 0);
+        var memo: std.AutoHashMapUnmanaged(u64, MissState) = .{};
+        defer memo.deinit(self.budget.scratch);
+        return self.missesAt(&memo, box, item, transform, 0);
     }
 
-    fn missesAt(self: *Cutting, box: planar.Box, item: Entity, transform: Mat4, depth: usize) planar.Error!bool {
+    fn missesAt(self: *Cutting, memo: *std.AutoHashMapUnmanaged(u64, MissState), box: planar.Box, item: Entity, transform: Mat4, depth: usize) planar.Error!bool {
         if (depth >= 16) return false;
+        if (memo.get(item.id)) |state| return state == .miss;
+        try memo.put(self.budget.scratch, item.id, .visiting);
+        const result = try self.missesUncached(memo, box, item, transform, depth);
+        try memo.put(self.budget.scratch, item.id, if (result) .miss else .hit);
+        return result;
+    }
+
+    fn missesUncached(self: *Cutting, memo: *std.AutoHashMapUnmanaged(u64, MissState), box: planar.Box, item: Entity, transform: Mat4, depth: usize) planar.Error!bool {
         if (item.isType("IFCTRIANGULATEDFACESET") or item.isType("IFCPOLYGONALFACESET")) {
             const id = item.refIdAt(0) orelse return false;
             var bounds: planar.Box = .{};
@@ -816,24 +828,26 @@ const Cutting = struct {
                     hi = .{ lx, ly, h };
                 },
             }
-            return boxCornersMiss(box, local_xform, lo, hi);
+            return self.boxCornersMiss(box, local_xform, lo, hi);
         }
         if (mapping.sameType(item.type_name, "IFCCSGSOLID")) {
+            try self.budget.charge(1);
             const child = self.file.refAt(item, 0) orelse return false;
-            return self.missesAt(box, child, transform, depth + 1);
+            return self.missesAt(memo, box, child, transform, depth + 1);
         }
         if (item.isType("IFCBOOLEANRESULT") or item.isType("IFCBOOLEANCLIPPINGRESULT")) {
+            try self.budget.charge(1);
             const name = item.enumAt(0) orelse return false;
             const first = self.file.refAt(item, 1) orelse return false;
             const second = self.file.refAt(item, 2) orelse return false;
             if (mapping.sameType(name, ".DIFFERENCE.")) {
-                return self.missesAt(box, first, transform, depth + 1);
+                return self.missesAt(memo, box, first, transform, depth + 1);
             } else if (mapping.sameType(name, ".INTERSECTION.")) {
-                if (try self.missesAt(box, first, transform, depth + 1)) return true;
-                return self.missesAt(box, second, transform, depth + 1);
+                if (try self.missesAt(memo, box, first, transform, depth + 1)) return true;
+                return self.missesAt(memo, box, second, transform, depth + 1);
             } else if (mapping.sameType(name, ".UNION.")) {
-                if (!try self.missesAt(box, first, transform, depth + 1)) return false;
-                return self.missesAt(box, second, transform, depth + 1);
+                if (!try self.missesAt(memo, box, first, transform, depth + 1)) return false;
+                return self.missesAt(memo, box, second, transform, depth + 1);
             }
         }
         return false;
@@ -859,7 +873,8 @@ const Cutting = struct {
         return true;
     }
 
-    fn boxCornersMiss(box: planar.Box, transform: Mat4, lo: V, hi: V) bool {
+    fn boxCornersMiss(self: *Cutting, box: planar.Box, transform: Mat4, lo: V, hi: V) planar.Error!bool {
+        try self.budget.charge(8);
         var bounds: planar.Box = .{};
         for (0..8) |mask| {
             const corner: V = .{
