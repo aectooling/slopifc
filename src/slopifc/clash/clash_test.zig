@@ -797,6 +797,55 @@ test "open surface flush on bent block has no hard clash, while piercing sheet d
         }
     }
 
+    // Large-translation scaled search, near-uniform transform minimum singular value,
+    // and rounded non-LP center witnesses (1/3 at offset 1000) must never produce false positives.
+    {
+        var two_v: [48]f32 = undefined;
+        var two_i: [72]u32 = undefined;
+        @memcpy(two_v[0..24], &vertices);
+        @memcpy(two_i[0..36], &indices);
+        for (0..24) |j| two_v[24 + j] = vertices[j] + (if (j % 3 == 0) @as(f32, 3) else 0);
+        for (0..36) |j| two_i[36 + j] = 8 + indices[j];
+        const two_m = t.Mesh{ .vertices = &two_v, .indices = &two_i, .stride = 3, .bounds = .{ .lo = @splat(0), .hi = .{ 4, 1, 1 } } };
+
+        // 1. Scale 1.7 at X offset 10,000,000: surfaceDistanceExact128 must not prune away all faces.
+        const k_sc: f64 = 1.7;
+        const big_off: f64 = 10_000_000;
+        var pc_big = product(1, 0);
+        pc_big.matrix.cols = .{ .{ k_sc, 0, 0 }, .{ 0, k_sc, 0 }, .{ 0, 0, k_sc } };
+        pc_big.matrix.offset[0] = big_off;
+        const sv_big = [_]f32{ 0.125, 0.25, 0.25, 0.125, 0.5, 0.5, 0.125, 0.25, 0.5 };
+        var tm_big = t.Mesh{ .vertices = &sv_big, .indices = &.{ 0, 1, 2 }, .stride = 3, .bounds = .{} };
+        tm_big.bounds = t.Box.triangle(tm_big.triangle(0));
+        var pt_big = p_cut;
+        pt_big.matrix = pc_big.matrix;
+        const true_depth = (big_off + k_sc * 0.125) - big_off;
+        var c_big = t.Control{ .req = .{ .flags = 33, .hard_tolerance_m = true_depth + 1e-11 } };
+        try std.testing.expectEqual(@as(usize, 0), (try engine.run(a, std.testing.allocator, .{ .products = &.{ pc_big, pt_big }, .meshes = &.{ two_m, tm_big }, .excluded = .{} }, &c_big)).rows.len);
+
+        // 2. Near-uniform diag(1, 0.9999999996, 1): Gershgorin lower bound must not prune Y face.
+        var pc_nu = product(1, 0);
+        pc_nu.matrix.cols[1][1] = 0.9999999996;
+        const sv_nu = [_]f32{ 0.25, 0.25, 0.25, 0.25, 0.125, 0.125, 0.25, 0.125, 0.25 };
+        var tm_nu = t.Mesh{ .vertices = &sv_nu, .indices = &.{ 0, 1, 2 }, .stride = 3, .bounds = .{} };
+        tm_nu.bounds = t.Box.triangle(tm_nu.triangle(0));
+        var pt_nu = p_cut;
+        pt_nu.matrix = pc_nu.matrix;
+        var c_nu = t.Control{ .req = .{ .flags = 33, .hard_tolerance_m = 0.24999999995 } };
+        try std.testing.expectEqual(@as(usize, 0), (try engine.run(a, std.testing.allocator, .{ .products = &.{ pc_nu, pt_nu }, .meshes = &.{ two_m, tm_nu }, .excluded = .{} }, &c_nu)).rows.len);
+
+        // 3. Rounded non-LP center at (1000,1000,1000) with exact max 1/3 must not report > 1/3.
+        const sv_rd = [_]f32{ 0.5, 0.25, 0.25, 0.25, 0.5, 0.25, 0.25, 0.25, 0.5 };
+        var tm_rd = t.Mesh{ .vertices = &sv_rd, .indices = &.{ 0, 1, 2 }, .stride = 3, .bounds = .{} };
+        tm_rd.bounds = t.Box.triangle(tm_rd.triangle(0));
+        var pc_rd = product(1, 0);
+        pc_rd.matrix.offset = @splat(1000);
+        var pt_rd = p_cut;
+        pt_rd.matrix = pc_rd.matrix;
+        var c_rd = t.Control{ .req = .{ .flags = 33, .hard_tolerance_m = 0.333333333333335 } };
+        try std.testing.expectEqual(@as(usize, 0), (try engine.run(a, std.testing.allocator, .{ .products = &.{ pc_rd, pt_rd }, .meshes = &.{ mesh, tm_rd }, .excluded = .{} }, &c_rd)).rows.len);
+    }
+
     // Parallel disjoint oblique plates with normal (1,1,1) and identity transform must scale
     // near-linearly (O(N log N)) via PCA-frame ray_tree rather than quadratically.
     {
