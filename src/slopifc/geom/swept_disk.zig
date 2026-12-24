@@ -26,8 +26,16 @@ const SplineSeg = struct {
     curve: @import("nurbs.zig").Curve,
     u0: f64,
     u1: f64,
+    start_tangent: V,
+    end_tangent: V,
     reversed: bool = false,
     id: u64,
+
+    fn param(sp: SplineSeg, t: f64) f64 {
+        if (t <= 0) return if (sp.reversed) sp.u1 else sp.u0;
+        if (t >= 1) return if (sp.reversed) sp.u0 else sp.u1;
+        return if (sp.reversed) sp.u1 - t * (sp.u1 - sp.u0) else sp.u0 + t * (sp.u1 - sp.u0);
+    }
 };
 
 const Segment = struct {
@@ -44,22 +52,24 @@ const Segment = struct {
             return vec.add(c.center, vec.add(vec.scale(c.x, @cos(angle)), vec.scale(vec.cross(c.normal, c.x), @sin(angle))));
         }
         if (s.spline) |sp| {
-            const u = if (sp.reversed) sp.u1 - t * (sp.u1 - sp.u0) else sp.u0 + t * (sp.u1 - sp.u0);
+            const u = sp.param(t);
             return sp.curve.on(sp.curve.basis.find(u), u).point;
         }
         return vec.add(s.a, vec.scale(vec.sub(s.b, s.a), t));
     }
-    fn tangent(s: Segment, t: f64) V {
+    fn tangent(s: Segment, t: f64) ?V {
         if (s.arc) |c| {
             const angle = c.span * t;
-            return unit(vec.add(vec.scale(c.x, -@sin(angle)), vec.scale(vec.cross(c.normal, c.x), @cos(angle)))).?;
+            return unit(vec.add(vec.scale(c.x, -@sin(angle)), vec.scale(vec.cross(c.normal, c.x), @cos(angle))));
         }
         if (s.spline) |sp| {
-            const u = if (sp.reversed) sp.u1 - t * (sp.u1 - sp.u0) else sp.u0 + t * (sp.u1 - sp.u0);
-            const raw = unit(sp.curve.on(sp.curve.basis.find(u), u).tangent).?;
+            if (t <= 0) return if (sp.reversed) vec.scale(sp.end_tangent, -1) else sp.start_tangent;
+            if (t >= 1) return if (sp.reversed) vec.scale(sp.start_tangent, -1) else sp.end_tangent;
+            const u = sp.param(t);
+            const raw = unit(sp.curve.on(sp.curve.basis.find(u), u).tangent) orelse return null;
             return if (sp.reversed) vec.scale(raw, -1) else raw;
         }
-        return unit(vec.sub(s.b, s.a)).?;
+        return unit(vec.sub(s.b, s.a));
     }
     fn reverse(s: *Segment) void {
         if (s.arc) |*c| {
@@ -282,7 +292,11 @@ const Reader = struct {
                     const previous_id = segments[i - 1].value.asRef().?;
                     const previous = r.file.byId(previous_id).?;
                     const code = previous.enumAt(0).?;
-                    if (!std.ascii.eqlIgnoreCase(code, ".CONTINUOUS.") and vec.dot(r.segments.items[start - 1].tangent(1), r.segments.items[start].tangent(0)) < 1 - 1e-8) return r.bad(previous_id, .invalid_direction);
+                    if (!std.ascii.eqlIgnoreCase(code, ".CONTINUOUS.")) {
+                        const prev_t = r.segments.items[start - 1].tangent(1) orelse return r.bad(previous_id, .invalid_direction);
+                        const next_t = r.segments.items[start].tangent(0) orelse return r.bad(previous_id, .invalid_direction);
+                        if (vec.dot(prev_t, next_t) < 1 - 1e-8) return r.bad(previous_id, .invalid_direction);
+                    }
                 }
                 if (i + 1 == segments.len and !open and vec.distance(r.segments.items[begin].a, r.segments.items[r.segments.items.len - 1].b) > r.join_tolerance) {
                     // Existing best-effort contract: retain explicit bounded
@@ -323,11 +337,12 @@ const Reader = struct {
             if (!std.math.isFinite(dom[0]) or !std.math.isFinite(dom[1]) or dom[1] <= dom[0]) return r.bad(e.id, .invalid_dimension);
             const start_s = spline.on(spline.basis.find(dom[0]), dom[0]);
             const end_s = spline.on(spline.basis.find(dom[1]), dom[1]);
-            if (unit(start_s.tangent) == null or unit(end_s.tangent) == null) return r.bad(e.id, .invalid_direction);
+            const start_t = unit(start_s.tangent) orelse return r.bad(e.id, .invalid_direction);
+            const end_t = unit(end_s.tangent) orelse return r.bad(e.id, .invalid_direction);
             try r.append(.{
                 .a = start_s.point,
                 .b = end_s.point,
-                .spline = .{ .curve = spline, .u0 = dom[0], .u1 = dom[1], .id = e.id },
+                .spline = .{ .curve = spline, .u0 = dom[0], .u1 = dom[1], .start_tangent = start_t, .end_tangent = end_t, .id = e.id },
                 .domain = dom[1] - dom[0],
             });
         } else {
@@ -481,13 +496,12 @@ fn segmentStations(r: *Reader, solid: Entity, radius: f64, quality: ?quality_mod
         const start = @max(parameters[0], cursor);
         const end = @min(parameters[1], cursor + s.domain);
         if (end > start) {
-            const lo = (start - cursor) / s.domain;
-            const hi = (end - cursor) / s.domain;
+            const lo = if (start <= cursor) @as(f64, 0) else (start - cursor) / s.domain;
+            const hi = if (end >= cursor + s.domain) @as(f64, 1) else (end - cursor) / s.domain;
             if (s.spline) |sp| {
                 const Curve = @import("nurbs.zig").Curve;
-                const span_len = sp.u1 - sp.u0;
-                const trim_lo = if (sp.reversed) sp.u1 - hi * span_len else sp.u0 + lo * span_len;
-                const trim_hi = if (sp.reversed) sp.u1 - lo * span_len else sp.u0 + hi * span_len;
+                const trim_lo = if (sp.reversed) sp.param(hi) else sp.param(lo);
+                const trim_hi = if (sp.reversed) sp.param(lo) else sp.param(hi);
                 var local: std.ArrayListUnmanaged(Station) = .empty;
                 defer local.deinit(r.alloc);
                 var arena = std.heap.ArenaAllocator.init(r.alloc);
@@ -543,7 +557,7 @@ fn segmentStations(r: *Reader, solid: Entity, radius: f64, quality: ?quality_mod
                 if (n >= 16384 - stations.items.len) return error.GeometryTooLarge;
                 for (0..n + 1) |i| {
                     const t = lo + (hi - lo) * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(n));
-                    const tangent = s.tangent(t);
+                    const tangent = s.tangent(t) orelse return r.bad(solid.id, .invalid_direction);
                     if (i == 0 and stations.items.len != 0) {
                         stations.items[stations.items.len - 1].outgoing = tangent;
                     } else try stations.append(r.alloc, .{ .point = s.point(t), .incoming = tangent, .outgoing = tangent });
@@ -918,5 +932,42 @@ test "composite B-spline rail uses analytic knot domain, exact join tangents, qu
         var issues: diag.Issues = .{};
         try std.testing.expect(try build(&file, a, a, file.byId(5).?, .identity(), null, false, &issues) == null);
         try std.testing.expectEqual(.invalid_attribute, issues.cause_details[0]);
+    }
+    // 5) Extreme knot-scale cancellation [-1, 0, 1e-17]: untrimmed composite spline (forward & reversed) preserves exact endpoint x=10,
+    //    and gradient-continuity join with a zero tangent at u=0 does not panic or mis-evaluate the endpoint tangent.
+    inline for (.{ ".T.", ".F." }) |sense| {
+        const src = @import("../testing/step_fixture.zig").document("IFC4", &.{
+            "#1=IFCCARTESIANPOINT((0.,0.,0.));#2=IFCCARTESIANPOINT((1.,0.,0.));#3=IFCCARTESIANPOINT((2.,0.,0.));",
+            "#4=IFCCARTESIANPOINT((6.,0.,0.));#5=IFCCARTESIANPOINT((10.,0.,0.));",
+            "#6=IFCBSPLINECURVEWITHKNOTS(2,(#1,#2,#3,#4,#5),.UNSPECIFIED.,.F.,.F.,(3,2,3),(-1.,0.,1.E-17),.UNSPECIFIED.);",
+            "#7=IFCCOMPOSITECURVESEGMENT(.DISCONTINUOUS.," ++ sense ++ ",#6);#8=IFCCOMPOSITECURVE((#7),.F.);",
+            "#9=IFCSWEPTDISKSOLID(#8,0.02,$,$,$);",
+        });
+        var file = try parser.parseBytes(a, src, "composite-spline-cancel.ifc");
+        defer file.deinit();
+        var issues: diag.Issues = .{};
+        var result = (try build(&file, a, a, file.byId(9).?, .identity(), null, false, &issues)).?;
+        defer result.mesh.deinit();
+        try std.testing.expect(!issues.incomplete());
+        var max_x: f32 = -std.math.inf(f32);
+        for (0..result.mesh.nv) |i| max_x = @max(max_x, result.mesh.verts[i * 3]);
+        try std.testing.expectApproxEqAbs(@as(f32, 10.0), max_x, 0.05);
+    }
+    {
+        const src = @import("../testing/step_fixture.zig").document("IFC4", &.{
+            "#1=IFCCARTESIANPOINT((0.,0.,0.));#2=IFCCARTESIANPOINT((1.,0.,0.));#3=IFCCARTESIANPOINT((2.,0.,0.));",
+            "#4=IFCCARTESIANPOINT((2.,0.,0.));#5=IFCCARTESIANPOINT((10.,0.,0.));#6=IFCCARTESIANPOINT((12.,0.,0.));",
+            "#7=IFCBSPLINECURVEWITHKNOTS(2,(#1,#2,#3,#4,#5),.UNSPECIFIED.,.F.,.F.,(3,2,3),(-1.,0.,1.E-17),.UNSPECIFIED.);",
+            "#8=IFCCOMPOSITECURVESEGMENT(.CONTSAMEGRADIENT.,.T.,#7);",
+            "#9=IFCPOLYLINE((#5,#6));#10=IFCCOMPOSITECURVESEGMENT(.DISCONTINUOUS.,.T.,#9);",
+            "#11=IFCCOMPOSITECURVE((#8,#10),.F.);#12=IFCSWEPTDISKSOLID(#11,0.02,$,$,$);",
+        });
+        var file = try parser.parseBytes(a, src, "composite-spline-cancel-tangent.ifc");
+        defer file.deinit();
+        var issues: diag.Issues = .{};
+        // Exact endpoint tangent at u=1e-17 passes CONTSAMEGRADIENT without panicking;
+        // the degenerate zero tangent at interior knot u=0 is rejected cleanly during subdivision.
+        try std.testing.expect(try build(&file, a, a, file.byId(12).?, .identity(), null, false, &issues) == null);
+        try std.testing.expect(issues.has(.invalid_geometry));
     }
 }
