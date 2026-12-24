@@ -1,6 +1,7 @@
 const std = @import("std");
 const t = @import("types.zig");
-const Tree = @import("bvh.zig").Tree;
+const bvh = @import("bvh.zig");
+const Tree = bvh.Tree;
 const V = t.V;
 const Tri = t.Tri;
 const Box = t.Box;
@@ -197,6 +198,14 @@ pub const Components = struct {
     tri_comp: []const u32 = &.{},
     /// Number of closed shell components in this mesh.
     closed_count: u32 = 0,
+    /// Local orthonormal basis chosen from per-component face-normal and
+    /// median-trimmed centroid PCA when it tightens closed-component OBBs
+    /// (aligning one axis with oblique plate/rod stacks and two axes inside
+    /// the plate plane so 3-axis lockstep rays exit in O(log N)).
+    ray_basis: [3]V = .{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } },
+    /// Optional triangle BVH built in `ray_basis` coordinates when `ray_basis`
+    /// materially shrinks closed-component bounding boxes over local (X,Y,Z).
+    ray_tree: ?Tree = null,
     all_closed: bool,
     any_closed: bool,
     closed_local_bounds: Box = .{},
@@ -232,6 +241,53 @@ fn findRoot(parent: []u32, start: u32) u32 {
         x = next;
     }
     return r;
+}
+fn rotPoint(basis: [3]V, v: V) V {
+    return .{ dot(basis[0], v), dot(basis[1], v), dot(basis[2], v) };
+}
+fn jacobiBasis(cov_in: [3][3]f64) [3]V {
+    var cov = cov_in;
+    var eig = [3][3]f64{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } };
+    var sweep: usize = 0;
+    while (sweep < 12) : (sweep += 1) {
+        inline for ([3][2]usize{ .{ 0, 1 }, .{ 0, 2 }, .{ 1, 2 } }) |pair| {
+            const p = pair[0];
+            const q = pair[1];
+            const apq = cov[p][q];
+            if (@abs(apq) > 1e-18 * (@abs(cov[p][p]) + @abs(cov[q][q]) + 1.0)) {
+                const tau = (cov[q][q] - cov[p][p]) / (2.0 * apq);
+                const tan_t = if (tau >= 0) 1.0 / (tau + @sqrt(1.0 + tau * tau)) else -1.0 / (-tau + @sqrt(1.0 + tau * tau));
+                const cos_t = 1.0 / @sqrt(1.0 + tan_t * tan_t);
+                const sin_t = tan_t * cos_t;
+                const app = cov[p][p];
+                const aqq = cov[q][q];
+                cov[p][p] = app - tan_t * apq;
+                cov[q][q] = aqq + tan_t * apq;
+                cov[p][q] = 0;
+                cov[q][p] = 0;
+                inline for (0..3) |r| {
+                    if (r != p and r != q) {
+                        const arp = cov[r][p];
+                        const arq = cov[r][q];
+                        cov[r][p] = cos_t * arp - sin_t * arq;
+                        cov[p][r] = cov[r][p];
+                        cov[r][q] = sin_t * arp + cos_t * arq;
+                        cov[q][r] = cov[r][q];
+                    }
+                    const erp = eig[r][p];
+                    const erq = eig[r][q];
+                    eig[r][p] = cos_t * erp - sin_t * erq;
+                    eig[r][q] = sin_t * erp + cos_t * erq;
+                }
+            }
+        }
+    }
+    var out = [3]V{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } };
+    inline for (0..3) |col| {
+        const v = unit(.{ eig[0][col], eig[1][col], eig[2][col] });
+        if (dot(v, v) > 0) out[col] = v;
+    }
+    return out;
 }
 pub noinline fn buildComponents(cache_alloc: std.mem.Allocator, scratch: std.mem.Allocator, mesh: t.Mesh, c: *t.Control) !Components {
     const tri_count = mesh.indices.len / 3;
@@ -463,31 +519,217 @@ pub noinline fn buildComponents(cache_alloc: std.mem.Allocator, scratch: std.mem
             }
         }
     }
+    // Evaluate per-component normalized face-normal PCA and median-trimmed
+    // centroid PCA; when a rotated orthonormal basis materially shrinks closed
+    // component OBBs (e.g. oblique parallel plate stacks with normal (1,1,1)),
+    // build a tight PCA-frame `ray_tree` so 3-axis lockstep rays exit in O(log N).
+    var ray_basis = [3]V{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } };
+    var ray_tree: ?Tree = null;
+    if (any_closed and tri_count >= 16) {
+        var std_vol: f64 = 0;
+        var std_area: f64 = 0;
+        for (items) |item| {
+            if (!item.closed) continue;
+            const ext = item.bounds.hi - item.bounds.lo;
+            std_vol += @max(0.0, ext[0]) * @max(0.0, ext[1]) * @max(0.0, ext[2]);
+            std_area += item.bounds.area();
+        }
+        var cands: [2][3]V = undefined;
+        var n_cands: usize = 0;
+
+        // Candidate 1: per-component area-normalized face-normal covariance.
+        {
+            const comp_area = try scratch.alloc(f64, comp_count);
+            defer scratch.free(comp_area);
+            @memset(comp_area, 0);
+            for (0..tri_count) |ti| {
+                if (!tri_valid[ti]) continue;
+                const cid = tri_comp_scratch[ti];
+                if (!items[cid].closed) continue;
+                const tri = mesh.triangle(@intCast(ti));
+                const cr = cross(tri[1] - tri[0], tri[2] - tri[0]);
+                comp_area[cid] += @sqrt(dot(cr, cr));
+            }
+            var ncov = [3][3]f64{ .{ 0, 0, 0 }, .{ 0, 0, 0 }, .{ 0, 0, 0 } };
+            var has_n = false;
+            for (0..tri_count) |ti| {
+                if (!tri_valid[ti]) continue;
+                const cid = tri_comp_scratch[ti];
+                if (!items[cid].closed or comp_area[cid] <= 0) continue;
+                const tri = mesh.triangle(@intCast(ti));
+                const cr = cross(tri[1] - tri[0], tri[2] - tri[0]);
+                const l = @sqrt(dot(cr, cr));
+                if (l <= 0) continue;
+                const u: [3]f64 = scale(cr, 1.0 / l);
+                const w = l / comp_area[cid];
+                inline for (0..3) |r| {
+                    inline for (0..3) |col| ncov[r][col] += w * u[r] * u[col];
+                }
+                has_n = true;
+            }
+            if (has_n) {
+                cands[n_cands] = jacobiBasis(ncov);
+                n_cands += 1;
+            }
+        }
+
+        // Candidate 2: median-trimmed closed-component centroid covariance.
+        if (closed_count >= 4) {
+            const centers = try scratch.alloc([3]f64, closed_count);
+            defer scratch.free(centers);
+            var ci: usize = 0;
+            for (items) |item| {
+                if (item.closed) {
+                    centers[ci] = item.bounds.center();
+                    ci += 1;
+                }
+            }
+            const vals = try scratch.alloc(f64, closed_count);
+            defer scratch.free(vals);
+            var med = [3]f64{ 0, 0, 0 };
+            for (0..3) |ax| {
+                for (0..closed_count) |k| vals[k] = centers[k][ax];
+                std.sort.pdq(f64, vals, {}, std.sort.asc(f64));
+                med[ax] = vals[closed_count / 2];
+            }
+            for (0..closed_count) |k| {
+                const dx = centers[k][0] - med[0];
+                const dy = centers[k][1] - med[1];
+                const dz = centers[k][2] - med[2];
+                vals[k] = dx * dx + dy * dy + dz * dz;
+            }
+            std.sort.pdq(f64, vals, {}, std.sort.asc(f64));
+            const med_d2 = vals[closed_count / 2];
+            const cutoff = if (med_d2 > 0) med_d2 * 16.0 else t.inf;
+            var mean = [3]f64{ 0, 0, 0 };
+            var kept: f64 = 0;
+            for (centers) |pt| {
+                const dx = pt[0] - med[0];
+                const dy = pt[1] - med[1];
+                const dz = pt[2] - med[2];
+                if (dx * dx + dy * dy + dz * dz <= cutoff) {
+                    mean[0] += pt[0];
+                    mean[1] += pt[1];
+                    mean[2] += pt[2];
+                    kept += 1;
+                }
+            }
+            if (kept >= 3) {
+                mean[0] /= kept;
+                mean[1] /= kept;
+                mean[2] /= kept;
+                var cov = [3][3]f64{ .{ 0, 0, 0 }, .{ 0, 0, 0 }, .{ 0, 0, 0 } };
+                for (centers) |pt| {
+                    const dx = pt[0] - med[0];
+                    const dy = pt[1] - med[1];
+                    const dz = pt[2] - med[2];
+                    if (dx * dx + dy * dy + dz * dz <= cutoff) {
+                        const q = [3]f64{ pt[0] - mean[0], pt[1] - mean[1], pt[2] - mean[2] };
+                        inline for (0..3) |r| {
+                            inline for (0..3) |col| cov[r][col] += q[r] * q[col];
+                        }
+                    }
+                }
+                cands[n_cands] = jacobiBasis(cov);
+                n_cands += 1;
+            }
+        }
+
+        if (n_cands > 0 and (std_vol > 0 or std_area > 0)) {
+            const comp_boxes = try scratch.alloc(Box, comp_count);
+            defer scratch.free(comp_boxes);
+            var best_ratio: f64 = 1.0;
+            var use_ray_tree = false;
+            for (cands[0..n_cands]) |cand| {
+                // Skip bases already aligned with local (X,Y,Z).
+                var max_diag: f64 = 0;
+                inline for (0..3) |r| {
+                    var best_c: f64 = 0;
+                    inline for (0..3) |col| best_c = @max(best_c, @abs(@as([3]f64, cand[col])[r]));
+                    max_diag += best_c;
+                }
+                if (max_diag > 2.999) continue;
+                @memset(comp_boxes, Box{});
+                for (0..tri_count) |ti| {
+                    if (!tri_valid[ti]) continue;
+                    const cid = tri_comp_scratch[ti];
+                    if (!items[cid].closed) continue;
+                    const tri = mesh.triangle(@intCast(ti));
+                    inline for (0..3) |k| comp_boxes[cid] = comp_boxes[cid].join(Box.point(rotPoint(cand, tri[k])));
+                }
+                var cand_vol: f64 = 0;
+                var cand_area: f64 = 0;
+                for (items, comp_boxes) |item, cb| {
+                    if (!item.closed) continue;
+                    const ext = cb.hi - cb.lo;
+                    cand_vol += @max(0.0, ext[0]) * @max(0.0, ext[1]) * @max(0.0, ext[2]);
+                    cand_area += cb.area();
+                }
+                const vol_ok = std_vol > 0 and cand_vol < std_vol * 0.5;
+                const area_ok = std_area > 0 and cand_area < std_area * 0.8;
+                if (vol_ok or area_ok) {
+                    const ratio = if (std_vol > 0) cand_vol / std_vol else cand_area / std_area;
+                    if (!use_ray_tree or ratio < best_ratio) {
+                        best_ratio = ratio;
+                        ray_basis = cand;
+                        use_ray_tree = true;
+                    }
+                }
+            }
+            if (use_ray_tree) {
+                var bvh_arena = std.heap.ArenaAllocator.init(scratch);
+                defer bvh_arena.deinit();
+                const rot_boxes = try bvh_arena.allocator().alloc(Box, tri_count);
+                for (0..tri_count) |ti| {
+                    try c.tick();
+                    const tri = mesh.triangle(@intCast(ti));
+                    rot_boxes[ti] = Box.triangle(.{
+                        rotPoint(ray_basis, tri[0]),
+                        rotPoint(ray_basis, tri[1]),
+                        rotPoint(ray_basis, tri[2]),
+                    });
+                }
+                const raw = try Tree.build(bvh_arena.allocator(), rot_boxes, c);
+                const rt_nodes = try cache_alloc.dupe(bvh.Node, raw.nodes);
+                errdefer cache_alloc.free(rt_nodes);
+                const rt_ids = try cache_alloc.dupe(u32, raw.ids);
+                ray_tree = .{ .nodes = rt_nodes, .ids = rt_ids };
+            }
+        }
+    }
     return .{
         .items = items,
         .unique_verts = unique_verts,
         .open_tris = open_tris,
         .tri_comp = tri_comp_out,
         .closed_count = closed_count,
+        .ray_basis = ray_basis,
+        .ray_tree = ray_tree,
         .all_closed = all_closed,
         .any_closed = any_closed,
         .closed_local_bounds = closed_local_bounds,
         .tri_closed_bits = tri_closed_bits,
     };
 }
-fn shapeRayDirs(m: t.Transform) [3]V {
-    var e0 = unit(m.cols[0]);
+fn shapeRayDirs(m: t.Transform, basis: [3]V) [3]V {
+    const applyLin = struct {
+        fn run(tr: t.Transform, v: V) V {
+            const a: [3]f64 = v;
+            return scale(tr.cols[0], a[0]) + scale(tr.cols[1], a[1]) + scale(tr.cols[2], a[2]);
+        }
+    }.run;
+    var e0 = unit(applyLin(m, basis[0]));
     if (dot(e0, e0) == 0) e0 = .{ 1, 0, 0 };
-    var e1 = unit(m.cols[1] - scale(e0, dot(m.cols[1], e0)));
+    var e1 = unit(applyLin(m, basis[1]) - scale(e0, dot(applyLin(m, basis[1]), e0)));
     if (dot(e1, e1) == 0) {
         const ref: V = if (@abs(e0[0]) < 0.9) .{ 1, 0, 0 } else .{ 0, 1, 0 };
         e1 = unit(cross(e0, ref));
     }
     const e2 = unit(cross(e0, e1));
     return .{
-        unit(e0 + scale(e1, 0.00013719) + scale(e2, 0.00027183)),
-        unit(scale(e0, -0.00013719) + e1 + scale(e2, 0.00027183)),
-        unit(scale(e0, -0.00027183) + scale(e1, -0.00013719) + e2),
+        unit(e0 + scale(e1, 1.3719e-7) + scale(e2, 2.7183e-7)),
+        unit(scale(e0, -1.3719e-7) + e1 + scale(e2, 2.7183e-7)),
+        unit(scale(e0, -2.7183e-7) + scale(e1, -1.3719e-7) + e2),
     };
 }
 pub const Shape = struct {
@@ -498,24 +740,53 @@ pub const Shape = struct {
     comps_slot: ?*?Components = null,
     cache_alloc: ?std.mem.Allocator = null,
     comps: ?Components = null,
-    /// Three mutually orthogonal, rotation-invariant ray directions derived from
-    /// `m`'s orthonormal frame (independent of `mesh.bounds`). Interleaved
-    /// lockstep BVH traversal finishes in O(min_axis cost), guaranteeing O(log N)
-    /// exits for any 1D/2D shell layout regardless of rotation or distant outliers.
+    /// Three mutually orthogonal, rotation- and outlier-invariant ray directions
+    /// derived from `m` and `comps.ray_basis`. Interleaved lockstep BVH traversal
+    /// finishes in O(min_axis cost), guaranteeing O(log N) exits across oblique
+    /// plate stacks, rotated chains, and meshes with distant outliers.
     ray_dirs: [3]V = .{
-        .{ 1, 0.00013719, 0.00027183 },
-        .{ -0.00013719, 1, 0.00027183 },
-        .{ -0.00027183, -0.00013719, 1 },
+        .{ 1, 1.3719e-5, 2.7183e-5 },
+        .{ -1.3719e-5, 1, 2.7183e-5 },
+        .{ -2.7183e-5, -1.3719e-5, 1 },
     },
-    /// Cached inverse of `m` so ray-BVH culling tests tight local node AABBs
-    /// without world-space rotation bloat.
+    ray_dirs_ready: bool = false,
+    /// Cached inverse of `treeTransform()` so ray-BVH and distance-BVH culling
+    /// test tight local/PCA node AABBs without world-space rotation bloat.
     inv_m: ?t.Transform = null,
+    /// Transform mapping `tree` node coordinates to world space. When `comps.ray_tree`
+    /// replaces `tree`, equals `m * R` (with orthonormal PCA columns `R = comps.ray_basis`).
+    tree_m: ?t.Transform = null,
     /// Optional per-component stamp filter used when containment is disabled:
     /// rays always run unmasked across all closed shells for exact odd-even
     /// parity, and an interior point qualifies iff an allowed shell had odd
     /// ray parity or owns the closest boundary face.
     allowed_stamps: ?[]const u32 = null,
     allowed_stamp: u32 = 0,
+    inline fn treeTransform(s: Shape) t.Transform {
+        return s.tree_m orelse s.m;
+    }
+    fn bindRayTree(s: *Shape) void {
+        const cp = s.comps orelse return;
+        const rt = cp.ray_tree orelse return;
+        if (s.tree_m != null) return;
+        const applyLin = struct {
+            fn run(tr: t.Transform, v: V) V {
+                const a: [3]f64 = v;
+                return scale(tr.cols[0], a[0]) + scale(tr.cols[1], a[1]) + scale(tr.cols[2], a[2]);
+            }
+        }.run;
+        const tm = t.Transform{
+            .cols = .{
+                applyLin(s.m, cp.ray_basis[0]),
+                applyLin(s.m, cp.ray_basis[1]),
+                applyLin(s.m, cp.ray_basis[2]),
+            },
+            .offset = s.m.offset,
+        };
+        s.tree = rt;
+        s.tree_m = tm;
+        s.inv_m = tm.relative(.{ .cols = .{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } }, .offset = @splat(0) });
+    }
     pub noinline fn tri(s: Shape, i: u32) Tri {
         var a = s.mesh.triangle(i);
         for (&a) |*p| p.* = s.m.apply(p.*);
@@ -545,7 +816,7 @@ pub const Shape = struct {
         return buildComponents(fallback_alloc, scratch, s.mesh, c);
     }
     noinline fn bounds(s: Shape, i: u32) Box {
-        return s.m.bounds(s.local(i));
+        return s.treeTransform().bounds(s.local(i));
     }
     fn local(s: Shape, i: u32) Box {
         return if (s.tree) |tr| tr.nodes[i].box() else s.mesh.bounds;
@@ -615,7 +886,26 @@ fn rayBox(p: V, d: V, b: Box) bool {
     return rayBoxDist(p, d, b) != null;
 }
 const RayParity = struct { inside: bool, exit: f64, grazed: bool, allowed_odd: bool };
-noinline fn raySingle(s: Shape, p: V, d: V, c: *t.Control) !RayParity {
+fn minSingularScaleSq(m: t.Transform, inv_m: t.Transform) f64 {
+    const c0 = dot(m.cols[0], m.cols[0]);
+    const c1 = dot(m.cols[1], m.cols[1]);
+    const c2 = dot(m.cols[2], m.cols[2]);
+    if (c0 > 0) {
+        const tol = c0 * 1e-9;
+        if (@abs(c1 - c0) <= tol and @abs(c2 - c0) <= tol and
+            @abs(dot(m.cols[0], m.cols[1])) <= tol and
+            @abs(dot(m.cols[0], m.cols[2])) <= tol and
+            @abs(dot(m.cols[1], m.cols[2])) <= tol)
+        {
+            return c0;
+        }
+    }
+    const frob_sq = dot(inv_m.cols[0], inv_m.cols[0]) + dot(inv_m.cols[1], inv_m.cols[1]) + dot(inv_m.cols[2], inv_m.cols[2]);
+    return if (frob_sq > 0) 1.0 / frob_sq else 0.0;
+}
+noinline fn raySingle(s_in: Shape, p: V, d: V, c: *t.Control) !RayParity {
+    var s = s_in;
+    if (s.tree_m == null and s.comps != null and s.comps.?.ray_tree != null) s.bindRayTree();
     var count: u32 = 0;
     var near = t.inf;
     var grazed = false;
@@ -624,6 +914,11 @@ noinline fn raySingle(s: Shape, p: V, d: V, c: *t.Control) !RayParity {
     var odd_len: usize = 0;
     var odd_overflow = false;
     const stamps = s.allowed_stamps;
+    const p_loc: ?V = if (s.inv_m) |im| im.apply(p) else null;
+    const d_loc: V = if (s.inv_m) |im| blk: {
+        const wd: [3]f64 = d;
+        break :blk scale(im.cols[0], wd[0]) + scale(im.cols[1], wd[1]) + scale(im.cols[2], wd[2]);
+    } else @splat(0);
     var stack: [65]u32 = undefined;
     stack[0] = 0;
     var sp: usize = 1;
@@ -631,7 +926,8 @@ noinline fn raySingle(s: Shape, p: V, d: V, c: *t.Control) !RayParity {
         sp -= 1;
         const i = stack[sp];
         try c.tick();
-        if (!rayBox(p, d, s.bounds(i))) continue;
+        const hit_node = if (p_loc) |pl| rayBox(pl, d_loc, s.local(i)) else rayBox(p, d, s.bounds(i));
+        if (!hit_node) continue;
         const n = s.count(i);
         if (n == 0) {
             const tr = s.tree orelse continue;
@@ -692,9 +988,12 @@ noinline fn raySingle(s: Shape, p: V, d: V, c: *t.Control) !RayParity {
 /// directly; on large BVHs interleaves all 3 mutually orthogonal directions in
 /// lockstep (1 node pop per axis) and returns as soon as the first non-grazed
 /// direction finishes, capping total work at 3 × min_axis(cost).
-noinline fn ray(s: Shape, p: V, c: *t.Control) !RayParity {
-    const tr = s.tree orelse return raySingle(s, p, s.ray_dirs[0], c);
-    if (tr.nodes.len <= 64) return raySingle(s, p, s.ray_dirs[0], c);
+noinline fn ray(s_in: Shape, p: V, c: *t.Control) !RayParity {
+    var s = s_in;
+    if (s.tree_m == null and s.comps != null and s.comps.?.ray_tree != null) s.bindRayTree();
+    const dirs = if (s.ray_dirs_ready) s.ray_dirs else if (s.comps) |cp| shapeRayDirs(s.m, cp.ray_basis) else s.ray_dirs;
+    const tr = s.tree orelse return raySingle(s, p, dirs[0], c);
+    if (tr.nodes.len <= 64) return raySingle(s, p, dirs[0], c);
 
     const State = struct {
         stack: [65]u32 = undefined,
@@ -715,7 +1014,7 @@ noinline fn ray(s: Shape, p: V, c: *t.Control) !RayParity {
     var d_locs: [3]V = undefined;
     if (s.inv_m) |im| {
         inline for (0..3) |ax| {
-            const wd: [3]f64 = s.ray_dirs[ax];
+            const wd: [3]f64 = dirs[ax];
             d_locs[ax] = scale(im.cols[0], wd[0]) + scale(im.cols[1], wd[1]) + scale(im.cols[2], wd[2]);
         }
     }
@@ -725,7 +1024,7 @@ noinline fn ray(s: Shape, p: V, c: *t.Control) !RayParity {
         inline for (0..3) |ax| {
             if (!st[ax].done) {
                 any_active = true;
-                const d = s.ray_dirs[ax];
+                const d = dirs[ax];
                 st[ax].sp -= 1;
                 const i = st[ax].stack[st[ax].sp];
                 try c.tick();
@@ -803,7 +1102,7 @@ const CrossPair = struct { a: u32, b: u32 };
 /// outlier shells or arbitrary rotations never degrade scaling.
 noinline fn recordContainingShells(
     alloc: std.mem.Allocator,
-    s: Shape,
+    s_in: Shape,
     p: V,
     skip_cid: u32,
     other_cid: u32,
@@ -811,6 +1110,8 @@ noinline fn recordContainingShells(
     cross_pairs: *std.AutoHashMapUnmanaged(CrossPair, void),
     c: *t.Control,
 ) !void {
+    var s = s_in;
+    if (s.tree_m == null and s.comps != null and s.comps.?.ray_tree != null) s.bindRayTree();
     const cp = s.comps orelse return;
     const State = struct {
         stack: [65]u32 = undefined,
@@ -821,6 +1122,7 @@ noinline fn recordContainingShells(
         len: usize = 0,
         extra: std.AutoHashMapUnmanaged(u32, u8) = .{},
     };
+    const dirs = if (s.ray_dirs_ready) s.ray_dirs else shapeRayDirs(s.m, cp.ray_basis);
     const multi = if (s.tree) |tr| tr.nodes.len > 64 else false;
     const n_axes: usize = if (multi) 3 else 1;
     var st = [3]State{ .{}, .{}, .{} };
@@ -830,7 +1132,7 @@ noinline fn recordContainingShells(
     var d_locs: [3]V = undefined;
     if (s.inv_m) |im| {
         for (0..n_axes) |ax| {
-            const wd: [3]f64 = s.ray_dirs[ax];
+            const wd: [3]f64 = dirs[ax];
             d_locs[ax] = scale(im.cols[0], wd[0]) + scale(im.cols[1], wd[1]) + scale(im.cols[2], wd[2]);
         }
     }
@@ -841,7 +1143,7 @@ noinline fn recordContainingShells(
         for (0..n_axes) |ax| {
             if (st[ax].done) continue;
             any_active = true;
-            const d = s.ray_dirs[ax];
+            const d = dirs[ax];
             st[ax].sp -= 1;
             const i = st[ax].stack[st[ax].sp];
             try c.tick();
@@ -913,7 +1215,17 @@ noinline fn rayExit(s: Shape, p: V, d: V, c: *t.Control) !struct { exit: f64, gr
     const Node = struct { id: u32, dist: f64 };
     var near = t.inf;
     var grazed = false;
-    const root_d = rayBoxDist(p, d, s.bounds(0)) orelse return .{ .exit = t.inf, .grazed = false };
+    const p_loc: ?V = if (s.inv_m) |im| im.apply(p) else null;
+    const d_loc: V = if (s.inv_m) |im| blk: {
+        const wd: [3]f64 = d;
+        break :blk scale(im.cols[0], wd[0]) + scale(im.cols[1], wd[1]) + scale(im.cols[2], wd[2]);
+    } else @splat(0);
+    const nodeRayDist = struct {
+        inline fn run(sh: Shape, idx: u32, wp: V, wd: V, lp: ?V, ld: V) ?f64 {
+            return if (lp) |ql| rayBoxDist(ql, ld, sh.local(idx)) else rayBoxDist(wp, wd, sh.bounds(idx));
+        }
+    }.run;
+    const root_d = nodeRayDist(s, 0, p, d, p_loc, d_loc) orelse return .{ .exit = t.inf, .grazed = false };
     var stack: [65]Node = undefined;
     stack[0] = .{ .id = 0, .dist = root_d };
     var sp: usize = 1;
@@ -927,8 +1239,8 @@ noinline fn rayExit(s: Shape, p: V, d: V, c: *t.Control) !struct { exit: f64, gr
         if (n == 0) {
             const tr = s.tree orelse continue;
             const first = tr.nodes[i].first;
-            const d0 = rayBoxDist(p, d, s.bounds(first));
-            const d1 = rayBoxDist(p, d, s.bounds(first + 1));
+            const d0 = nodeRayDist(s, first, p, d, p_loc, d_loc);
+            const d1 = nodeRayDist(s, first + 1, p, d, p_loc, d_loc);
             if (d0 != null and d1 != null) {
                 if (d0.? <= d1.?) {
                     if (d1.? < near) {
@@ -982,11 +1294,20 @@ noinline fn surfaceDistance(s: Shape, p: V, c: *t.Control) !f64 {
 noinline fn surfaceDistanceWithFace(s: Shape, p: V, c: *t.Control) !struct { dist: f64, face: ?Tri, tri_idx: u32 } {
     const Node = struct { id: u32, dist: f64 };
     const pt = Box.point(p);
+    const pt_loc: ?Box = if (s.inv_m) |im| Box.point(im.apply(p)) else null;
+    const loc_scale_sq: f64 = if (s.inv_m) |im| minSingularScaleSq(s.treeTransform(), im) else 0.0;
+    const nodeDist = struct {
+        inline fn run(sh: Shape, idx: u32, wpt: Box, lpt: ?Box, lss: f64) f64 {
+            var d = sh.bounds(idx).distance(wpt);
+            if (lpt) |lp| d = @max(d, sh.local(idx).distance(lp) * lss);
+            return d;
+        }
+    }.run;
     var best = t.inf;
     var best_face: ?Tri = null;
     var best_ti: u32 = 0;
     var stack: [65]Node = undefined;
-    stack[0] = .{ .id = 0, .dist = s.bounds(0).distance(pt) };
+    stack[0] = .{ .id = 0, .dist = nodeDist(s, 0, pt, pt_loc, loc_scale_sq) };
     var sp: usize = 1;
     while (sp > 0) {
         sp -= 1;
@@ -998,8 +1319,8 @@ noinline fn surfaceDistanceWithFace(s: Shape, p: V, c: *t.Control) !struct { dis
         if (n == 0) {
             const tr = s.tree orelse continue;
             const first = tr.nodes[i].first;
-            const d0 = s.bounds(first).distance(pt);
-            const d1 = s.bounds(first + 1).distance(pt);
+            const d0 = nodeDist(s, first, pt, pt_loc, loc_scale_sq);
+            const d1 = nodeDist(s, first + 1, pt, pt_loc, loc_scale_sq);
             // Push the farther child first so the nearer child tightens `best`
             // immediately and prunes distant subtrees on large wide meshes.
             if (d0 <= d1) {
@@ -1088,8 +1409,6 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
     var a = a_in;
     var b = b_in;
     const identity_m = t.Transform{ .cols = .{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } }, .offset = @splat(0) };
-    a.ray_dirs = shapeRayDirs(a.m);
-    b.ray_dirs = shapeRayDirs(b.m);
     a.inv_m = a.m.relative(identity_m);
     b.inv_m = b.m.relative(identity_m);
     const ab = a.bounds(0);
@@ -1115,6 +1434,12 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
         b_comps = try b.resolveComponents(local_comps_arena.allocator(), alloc, c);
         a.comps = a_comps;
         b.comps = b_comps;
+        a.bindRayTree();
+        b.bindRayTree();
+        a.ray_dirs = shapeRayDirs(a.m, a_comps.ray_basis);
+        b.ray_dirs = shapeRayDirs(b.m, b_comps.ray_basis);
+        a.ray_dirs_ready = true;
+        b.ray_dirs_ready = true;
         if (a_comps.any_closed or b_comps.any_closed) {
             if (!a_comps.all_closed or !b_comps.all_closed) {
                 var max_closed: f64 = 0;
@@ -1151,6 +1476,8 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
     const b_crossed: []bool = if (hard) (b_crossed_heap orelse b_crossed_stack[0..b_comps.items.len]) else &.{};
     var cross_pairs: std.AutoHashMapUnmanaged(CrossPair, void) = .{};
     defer cross_pairs.deinit(alloc);
+    const bvh_a_from_b = a.treeTransform().relative(b.treeTransform());
+    const bvh_b_from_a = b.treeTransform().relative(a.treeTransform());
     var heap = std.PriorityQueue(Entry, void, Entry.order).initContext({});
     defer heap.deinit(alloc);
     try heap.push(alloc, .{ .a = 0, .b = 0, .lb = ab.distance(bb) });
@@ -1170,8 +1497,8 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
                 if (lb == 0 and hit.closest.sq == 0) {
                     const al = a.local(ai);
                     const bl = b.local(bi);
-                    if (a_from_b) |m| if (al.distance(m.bounds(bl)) > eps * eps) continue;
-                    if (b_from_a) |m| if (bl.distance(m.bounds(al)) > eps * eps) continue;
+                    if (bvh_a_from_b) |m| if (al.distance(m.bounds(bl)) > eps * eps) continue;
+                    if (bvh_b_from_a) |m| if (bl.distance(m.bounds(al)) > eps * eps) continue;
                 }
                 if (lb == 0 or lb < hit.closest.sq) try heap.push(alloc, .{ .a = ai, .b = bi, .lb = lb });
             }
@@ -1509,9 +1836,10 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
                 }
                 hit.depth = @max(hit.depth, @min(max_depth, comp_extent));
             }
-            if (!any_crossed_comp and check_containment and inside_uncrossed_comps == s_comps.items.len and ob_all.contains(s.bounds(0)) and hit.depth > eps) {
+            const s_world_box = s.m.bounds(s.mesh.bounds);
+            if (!any_crossed_comp and check_containment and inside_uncrossed_comps == s_comps.items.len and ob_all.contains(s_world_box) and hit.depth > eps) {
                 hit.contained = true;
-                hit.box = s.bounds(0);
+                hit.box = s_world_box;
                 return hit;
             }
         }
@@ -1609,6 +1937,7 @@ noinline fn pruneOrSplitCoplanar(alloc: std.mem.Allocator, s: Shape, tr: Tri, ou
     var any_coplanar = false;
     var center_covered = false;
 
+    const query_loc: ?Box = if (s.inv_m) |im| im.bounds(query) else null;
     var stack: [65]u32 = undefined;
     stack[0] = 0;
     var sp: usize = 1;
@@ -1617,6 +1946,7 @@ noinline fn pruneOrSplitCoplanar(alloc: std.mem.Allocator, s: Shape, tr: Tri, ou
         const i = stack[sp];
         try c.tick();
         if (s.bounds(i).distance(query) > 0) continue;
+        if (query_loc) |ql| if (s.local(i).distance(ql) > 0) continue;
         const n = s.count(i);
         if (n == 0) {
             const tree = s.tree orelse continue;
@@ -1782,6 +2112,7 @@ noinline fn findInteriorBoundaryHit(s: Shape, tr: Tri, c: *t.Control) !?Tri {
     const tb_box = Box.triangle(tr);
     const pad = eps * 16;
     const query = Box{ .lo = tb_box.lo - @as(V, @splat(pad)), .hi = tb_box.hi + @as(V, @splat(pad)) };
+    const query_loc: ?Box = if (s.inv_m) |im| im.bounds(query) else null;
     var stack: [65]u32 = undefined;
     stack[0] = 0;
     var sp: usize = 1;
@@ -1790,6 +2121,7 @@ noinline fn findInteriorBoundaryHit(s: Shape, tr: Tri, c: *t.Control) !?Tri {
         const i = stack[sp];
         try c.tick();
         if (s.bounds(i).distance(query) > 0) continue;
+        if (query_loc) |ql| if (s.local(i).distance(ql) > 0) continue;
         const n = s.count(i);
         if (n == 0) {
             const tree = s.tree orelse continue;
@@ -1882,6 +2214,7 @@ noinline fn isCoplanarCovered(alloc: std.mem.Allocator, s: Shape, tr_proj: Tri, 
     defer edges.deinit(alloc);
     var probe_covered = false;
 
+    const query_loc: ?Box = if (s.inv_m) |im| im.bounds(query) else null;
     var stack: [65]u32 = undefined;
     stack[0] = 0;
     var sp: usize = 1;
@@ -1890,6 +2223,7 @@ noinline fn isCoplanarCovered(alloc: std.mem.Allocator, s: Shape, tr_proj: Tri, 
         const i = stack[sp];
         try c.tick();
         if (s.bounds(i).distance(query) > 0) continue;
+        if (query_loc) |ql| if (s.local(i).distance(ql) > 0) continue;
         const n = s.count(i);
         if (n == 0) {
             const tree = s.tree orelse continue;
@@ -2069,10 +2403,9 @@ fn facePlane128(face: Tri, ref_pt: V) struct { n: [3]f128, d: f128, ok: bool } {
     return .{ .n = n, .d = d, .ok = true };
 }
 
-fn exactPointTriDist(p: V, face: Tri) f64 {
-    const fp = facePlane128(face, p);
-    const pp: [3]f64 = p;
-    const p128 = [3]f128{ @as(f128, pp[0]), @as(f128, pp[1]), @as(f128, pp[2]) };
+fn exactPointTriDist128(p128: [3]f128, face: Tri) f128 {
+    const p64: V = .{ @floatCast(p128[0]), @floatCast(p128[1]), @floatCast(p128[2]) };
+    const fp = facePlane128(face, p64);
     if (fp.ok) {
         const sd = p128[0] * fp.n[0] + p128[1] * fp.n[1] + p128[2] * fp.n[2] - fp.d;
         const q = [3]f128{ p128[0] - fp.n[0] * sd, p128[1] - fp.n[1] * sd, p128[2] - fp.n[2] * sd };
@@ -2094,7 +2427,7 @@ fn exactPointTriDist(p: V, face: Tri) f64 {
             const cr = [3]f128{ ab[1] * aq[2] - ab[2] * aq[1], ab[2] * aq[0] - ab[0] * aq[2], ab[0] * aq[1] - ab[1] * aq[0] };
             if (cr[0] * fn_raw[0] + cr[1] * fn_raw[1] + cr[2] * fn_raw[2] < 0) inside = false;
         }
-        if (inside) return @floatCast(@abs(sd));
+        if (inside) return @abs(sd);
     }
     // Closest point on boundary edges in f128.
     var best_sq: f128 = 1e300;
@@ -2116,7 +2449,153 @@ fn exactPointTriDist(p: V, face: Tri) f64 {
         const sq = dx * dx + dy * dy + dz * dz;
         if (sq < best_sq) best_sq = sq;
     }
-    return @floatCast(sqrt128(best_sq));
+    return sqrt128(best_sq);
+}
+
+/// Exact f128 surface distance from a high-precision witness `p128` to all
+/// closed boundary faces of `s` within `approx_dist + slack`, preventing both
+/// false negatives and false positives when `p128` sits near an exact tolerance
+/// threshold at large coordinates (e.g. translated by (1000,1000,1000)).
+noinline fn surfaceDistanceExact128(s: Shape, p128: [3]f128, approx_dist: f64, c: *t.Control) !f64 {
+    const Node = struct { id: u32, dist: f64 };
+    const p64: V = .{ @floatCast(p128[0]), @floatCast(p128[1]), @floatCast(p128[2]) };
+    const pt = Box.point(p64);
+    const pt_loc: ?Box = if (s.inv_m) |im| Box.point(im.apply(p64)) else null;
+    const loc_scale_sq: f64 = if (s.inv_m) |im| minSingularScaleSq(s.treeTransform(), im) else 0.0;
+    const nodeDist = struct {
+        inline fn run(sh: Shape, idx: u32, wpt: Box, lpt: ?Box, lss: f64) f64 {
+            var d = sh.bounds(idx).distance(wpt);
+            if (lpt) |lp| d = @max(d, sh.local(idx).distance(lp) * lss);
+            return d;
+        }
+    }.run;
+    const pad = @max(1e-9, approx_dist * 1e-9);
+    var best128: f128 = 1e300;
+    var bound: f64 = approx_dist + pad;
+    var bound_sq: f64 = bound * bound;
+    var stack: [65]Node = undefined;
+    stack[0] = .{ .id = 0, .dist = nodeDist(s, 0, pt, pt_loc, loc_scale_sq) };
+    var sp: usize = 1;
+    while (sp > 0) {
+        sp -= 1;
+        const entry = stack[sp];
+        if (entry.dist > bound_sq) continue;
+        try c.tick();
+        const i = entry.id;
+        const n = s.count(i);
+        if (n == 0) {
+            const tr = s.tree orelse continue;
+            const first = tr.nodes[i].first;
+            const d0 = nodeDist(s, first, pt, pt_loc, loc_scale_sq);
+            const d1 = nodeDist(s, first + 1, pt, pt_loc, loc_scale_sq);
+            if (d0 <= d1) {
+                if (d1 <= bound_sq) {
+                    stack[sp] = .{ .id = first + 1, .dist = d1 };
+                    sp += 1;
+                }
+                if (d0 <= bound_sq) {
+                    stack[sp] = .{ .id = first, .dist = d0 };
+                    sp += 1;
+                }
+            } else {
+                if (d0 <= bound_sq) {
+                    stack[sp] = .{ .id = first, .dist = d0 };
+                    sp += 1;
+                }
+                if (d1 <= bound_sq) {
+                    stack[sp] = .{ .id = first + 1, .dist = d1 };
+                    sp += 1;
+                }
+            }
+            continue;
+        }
+        for (0..n) |k| {
+            try c.tick();
+            const ti = s.prim(i, k);
+            if (!s.triClosed(ti)) continue;
+            const face = s.tri(ti);
+            if (Box.triangle(face).distance(pt) > bound_sq) continue;
+            const d128 = exactPointTriDist128(p128, face);
+            if (d128 < best128) {
+                best128 = d128;
+                const b64: f64 = @floatCast(best128);
+                bound = b64 + @max(1e-9, b64 * 1e-9);
+                bound_sq = bound * bound;
+            }
+        }
+    }
+    return @floatCast(best128);
+}
+
+/// Exact convex level-set feasibility certificate in f128:
+/// Clips `tr` against all valid linear plane half-spaces `(p · n_i - d_i >= r)`
+/// to obtain the exact convex polygon P(r), then checks whether EVERY finite
+/// boundary constraint `con.face` achieves distance `>= r` at some vertex of P(r).
+/// By convexity of `p -> dist(p, con.face)`, returning `false` mathematically
+/// certifies `max_{p in tr} depth(p) < r` — immediately pruning curved ridges
+/// (e.g. plane-vs-edge intersections) even 1e-13 below a threshold with 0 pops.
+noinline fn canReachDepth(tr: Tri, cons: []const BoundConstraint, target_r: f64) bool {
+    const r128: f128 = @as(f128, target_r);
+    const slack: f128 = @as(f128, 1e-15) * @max(@as(f128, 1e-12), r128);
+    var poly_a: [16][3]f128 = undefined;
+    var poly_b: [16][3]f128 = undefined;
+    var len: usize = 3;
+    inline for (0..3) |k| {
+        const tk: [3]f64 = tr[k];
+        poly_a[k] = .{ @as(f128, tk[0]), @as(f128, tk[1]), @as(f128, tk[2]) };
+    }
+    for (cons) |con| {
+        if (!con.plane_valid) continue;
+        // Soundness guard: only clip by planes that `tr` does not straddle.
+        var all_pos = true;
+        const plane_tol = @as(f128, 1e-15) * @max(@as(f128, 1.0), @abs(con.plane_d128));
+        inline for (0..3) |k| {
+            const tk: [3]f64 = tr[k];
+            const sd = @as(f128, tk[0]) * con.plane_n128[0] + @as(f128, tk[1]) * con.plane_n128[1] + @as(f128, tk[2]) * con.plane_n128[2] - con.plane_d128;
+            if (sd < -plane_tol) all_pos = false;
+        }
+        if (!all_pos) continue;
+
+        const thresh = r128 - slack;
+        var out_len: usize = 0;
+        var prev = poly_a[len - 1];
+        var dp = prev[0] * con.plane_n128[0] + prev[1] * con.plane_n128[1] + prev[2] * con.plane_n128[2] - con.plane_d128 - thresh;
+        for (poly_a[0..len]) |cur| {
+            const dc = cur[0] * con.plane_n128[0] + cur[1] * con.plane_n128[1] + cur[2] * con.plane_n128[2] - con.plane_d128 - thresh;
+            const prev_in = dp >= 0;
+            const cur_in = dc >= 0;
+            if (prev_in != cur_in) {
+                const denom = dp - dc;
+                const frac: f128 = if (denom != 0) @min(@as(f128, 1), @max(@as(f128, 0), dp / denom)) else 0.5;
+                if (out_len >= poly_b.len) return true;
+                poly_b[out_len] = .{
+                    prev[0] + (cur[0] - prev[0]) * frac,
+                    prev[1] + (cur[1] - prev[1]) * frac,
+                    prev[2] + (cur[2] - prev[2]) * frac,
+                };
+                out_len += 1;
+            }
+            if (cur_in) {
+                if (out_len >= poly_b.len) return true;
+                poly_b[out_len] = cur;
+                out_len += 1;
+            }
+            prev = cur;
+            dp = dc;
+        }
+        if (out_len == 0) return false;
+        @memcpy(poly_a[0..out_len], poly_b[0..out_len]);
+        len = out_len;
+    }
+    for (cons) |con| {
+        var max_d: f128 = 0;
+        for (poly_a[0..len]) |v| {
+            const d128 = exactPointTriDist128(v, con.face);
+            if (d128 > max_d) max_d = d128;
+        }
+        if (max_d < r128 - slack) return false;
+    }
+    return true;
 }
 
 const SupportPlane128 = struct { n: [3]f128, d: f128 };
@@ -2124,7 +2603,7 @@ const SupportPlane128 = struct { n: [3]f128, d: f128 };
 /// Exact 3-variable f128 LP over `tr` maximizing min_i (p · n_i - d_i) for
 /// tangent support planes (used by SLP to converge quadratically on curved
 /// edge/vertex ridges like plane-vs-edge intersections).
-noinline fn solveSupportLP128(tr: Tri, planes: []const SupportPlane128) V {
+noinline fn solveSupportLP128(tr: Tri, planes: []const SupportPlane128) struct { point: V, point128: [3]f128 } {
     const m = planes.len;
     var tr128: [3][3]f128 = undefined;
     inline for (0..3) |k| {
@@ -2244,7 +2723,8 @@ noinline fn solveSupportLP128(tr: Tri, planes: []const SupportPlane128) V {
     }
 
     const inv = if (tie_count > 0) @as(f128, 1.0) / tie_count else @as(f128, 1.0);
-    return .{ @floatCast(tie_p_sum[0] * inv), @floatCast(tie_p_sum[1] * inv), @floatCast(tie_p_sum[2] * inv) };
+    const p128 = [3]f128{ tie_p_sum[0] * inv, tie_p_sum[1] * inv, tie_p_sum[2] * inv };
+    return .{ .point = .{ @floatCast(p128[0]), @floatCast(p128[1]), @floatCast(p128[2]) }, .point128 = p128 };
 }
 
 fn solve3x3f128(a_in: [3][3]f128, rhs_in: [3]f128) ?[3]f128 {
@@ -2290,7 +2770,7 @@ fn solve3x3f128(a_in: [3][3]f128, rhs_in: [3]f128) ?[3]f128 {
 /// tessellation on 4×4..64×64 grids) with finite-triangle distances. Also solves
 /// direct 3D 3-plane intersections in `f128` so exact threshold peaks hit 0-ULP
 /// accuracy across arbitrary dyadic/scaled triangles.
-noinline fn solveJensenLP(tr: Tri, cons: []const BoundConstraint) struct { upper: f64, point: V, lam: [3]f64 } {
+noinline fn solveJensenLP(tr: Tri, cons: []const BoundConstraint) struct { upper: f64, point: V, point128: [3]f128, lam: [3]f64 } {
     const m = cons.len;
     var d: [8][3]f128 = undefined;
     var tr128: [3][3]f128 = undefined;
@@ -2436,9 +2916,10 @@ noinline fn solveJensenLP(tr: Tri, cons: []const BoundConstraint) struct { upper
 
     const inv = if (tie_count > 0) @as(f128, 1.0) / tie_count else @as(f128, 1.0);
     const lam = [3]f64{ @floatCast(tie_l_sum[0] * inv), @floatCast(tie_l_sum[1] * inv), @floatCast(tie_l_sum[2] * inv) };
-    const p: V = .{ @floatCast(tie_p_sum[0] * inv), @floatCast(tie_p_sum[1] * inv), @floatCast(tie_p_sum[2] * inv) };
+    const p128 = [3]f128{ tie_p_sum[0] * inv, tie_p_sum[1] * inv, tie_p_sum[2] * inv };
+    const p: V = .{ @floatCast(p128[0]), @floatCast(p128[1]), @floatCast(p128[2]) };
     const bv64: f64 = @floatCast(best_val);
-    return .{ .upper = bv64 + 1e-15 * @max(1.0, bv64), .point = p, .lam = lam };
+    return .{ .upper = bv64 + 1e-15 * @max(1.0, bv64), .point = p, .point128 = p128, .lam = lam };
 }
 
 fn projectTriToPlane(tr: Tri, plane_pt: V, plane_n: V) Tri {
@@ -2487,8 +2968,9 @@ noinline fn maxOpenComponentDepth(
             if (!oth.pointAllowed(pr.allowed_odd, sd.tri_idx)) return;
             var dist = sd.dist;
             const ht = ctrl.req.hard_tolerance_m;
-            if (ht > 0 and dist < ht and dist >= ht - @max(1e-13, ht * 1e-11)) {
-                if (sd.face) |face| dist = @max(dist, exactPointTriDist(w, face));
+            if (ht > 0 and @abs(dist - ht) <= @max(1e-11, ht * 1e-10)) {
+                const wa: [3]f64 = w;
+                dist = try surfaceDistanceExact128(oth, .{ @as(f128, wa[0]), @as(f128, wa[1]), @as(f128, wa[2]) }, dist, ctrl);
             }
             if (dist > eps) {
                 best_ptr.* = @max(best_ptr.*, dist);
@@ -2598,8 +3080,13 @@ noinline fn maxOpenComponentDepth(
                         }
                         upper = @min(radius, sd.dist + radius);
                     } else {
-                        if (sd.dist > eps) {
-                            best_ptr.* = @max(best_ptr.*, sd.dist);
+                        var cdist = sd.dist;
+                        if (h_tol > 0 and @abs(cdist - h_tol) <= @max(1e-11, h_tol * 1e-10)) {
+                            const ca: [3]f64 = center;
+                            cdist = try surfaceDistanceExact128(oth, .{ @as(f128, ca[0]), @as(f128, ca[1]), @as(f128, ca[2]) }, cdist, ctrl);
+                        }
+                        if (cdist > eps) {
+                            best_ptr.* = @max(best_ptr.*, cdist);
                             hbox.* = hbox.join(Box.point(center));
                         }
                         upper = sd.dist + radius;
@@ -2644,8 +3131,8 @@ noinline fn maxOpenComponentDepth(
                                     const lsd = try surfaceDistanceWithFace(oth, lp.point, ctrl);
                                     if (oth.pointAllowed(lpr.allowed_odd, lsd.tri_idx)) {
                                         var ldist = lsd.dist;
-                                        if (h_tol > 0 and ldist < h_tol and ldist >= h_tol - @max(1e-13, h_tol * 1e-11)) {
-                                            if (lsd.face) |lfk| ldist = @max(ldist, exactPointTriDist(lp.point, lfk));
+                                        if (h_tol > 0 and @abs(ldist - h_tol) <= @max(1e-11, h_tol * 1e-10)) {
+                                            ldist = try surfaceDistanceExact128(oth, lp.point128, ldist, ctrl);
                                         }
                                         if (ldist > eps) {
                                             best_ptr.* = @max(best_ptr.*, ldist);
@@ -2724,7 +3211,8 @@ noinline fn maxOpenComponentDepth(
                                                 }
                                             }
                                             if (ns < 2) break;
-                                            const p_next = solveSupportLP128(tr, sup[0..ns]);
+                                            const slp_res = solveSupportLP128(tr, sup[0..ns]);
+                                            const p_next = slp_res.point;
                                             const step = p_next - p_cur;
                                             if (box_ob.contains(Box.point(p_next))) {
                                                 const spr = try ray(oth, p_next, ctrl);
@@ -2732,8 +3220,8 @@ noinline fn maxOpenComponentDepth(
                                                     const ssd = try surfaceDistanceWithFace(oth, p_next, ctrl);
                                                     if (oth.pointAllowed(spr.allowed_odd, ssd.tri_idx)) {
                                                         var sdist = ssd.dist;
-                                                        if (h_tol > 0 and sdist < h_tol and sdist >= h_tol - @max(1e-13, h_tol * 1e-11)) {
-                                                            if (ssd.face) |sfk| sdist = @max(sdist, exactPointTriDist(p_next, sfk));
+                                                        if (h_tol > 0 and @abs(sdist - h_tol) <= @max(1e-11, h_tol * 1e-10)) {
+                                                            sdist = try surfaceDistanceExact128(oth, slp_res.point128, sdist, ctrl);
                                                         }
                                                         if (sdist > eps) {
                                                             best_ptr.* = @max(best_ptr.*, sdist);
@@ -2753,6 +3241,17 @@ noinline fn maxOpenComponentDepth(
                                             if (h_tol > 0 and best_ptr.* >= h_tol) break;
                                             if (dot(step, step) <= 1e-30) break;
                                         }
+                                    }
+                                }
+                                // Exact convex level-set feasibility certificate: prune curved
+                                // ridges immediately when no vertex of P(target) satisfies all faces.
+                                if (nf >= 2) {
+                                    const tol_cert = h_tol > 0 and best_ptr.* < h_tol and upper >= h_tol;
+                                    if (tol_cert) {
+                                        if (!canReachDepth(tr, cons[0..nf], h_tol)) return;
+                                    } else {
+                                        const mg_cert = @max(1e-6, best_ptr.* * 1e-5);
+                                        if (upper > best_ptr.* + mg_cert and !canReachDepth(tr, cons[0..nf], best_ptr.* + mg_cert)) return;
                                     }
                                 }
                             }

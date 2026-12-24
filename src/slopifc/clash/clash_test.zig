@@ -762,8 +762,91 @@ test "open surface flush on bent block has no hard clash, while piercing sheet d
                 const r_r4 = try engine.run(a, std.testing.allocator, .{ .products = &.{ product(1, 0), p_cut }, .meshes = &.{ ov2_m, r4_m }, .excluded = .{} }, &c_r4);
                 try std.testing.expectEqual(@as(usize, 1), r_r4.rows.len);
                 try std.testing.expect(r_r4.rows[0].penetration_depth_m >= 0.3125);
+                // Near-misses just above the curved ridge (0.3125) must prune immediately via
+                // exact convex level-set feasibility rather than exhausting the work budget.
+                for ([_]f64{ 0.3125000000005, 0.31250000001 }) |ht_above| {
+                    var c_near = t.Control{ .req = .{ .flags = req_flags, .hard_tolerance_m = ht_above, .work_budget = 250_000 } };
+                    const r_near = try engine.run(a, std.testing.allocator, .{ .products = &.{ product(1, 0), p_cut }, .meshes = &.{ ov2_m, r4_m }, .excluded = .{} }, &c_near);
+                    try std.testing.expectEqual(@as(usize, 0), r_near.rows.len);
+                }
             }
         }
+    }
+
+    // Exact-threshold f128 witness validation under rotation + large translations:
+    // triangle on x + 2y + 2z = 1 has exact transformed max depth = 1.0 at local (0.2, 0.2, 0.2),
+    // preventing both false negatives at 1.0 and false positives at 1.000000000000002.
+    {
+        const f5_v = [_]f32{ 0.5, 0.125, 0.125, 0.125, 0.3125, 0.125, 0.125, 0.125, 0.3125 };
+        const f5_i = [_]u32{ 0, 1, 2 };
+        var f5_m = t.Mesh{ .vertices = &f5_v, .indices = &f5_i, .stride = 3, .bounds = .{} };
+        f5_m.bounds = t.Box.triangle(f5_m.triangle(0));
+        for ([_]f64{ 0, 2, 100, 1000 }) |off| {
+            const m5 = t.Transform{ .cols = .{ .{ 4, 3, 0 }, .{ -3, 4, 0 }, .{ 0, 0, 5 } }, .offset = @splat(off) };
+            var pc = product(1, 0);
+            pc.matrix = m5;
+            var pt = p_cut;
+            pt.matrix = m5;
+            var c_eq = t.Control{ .req = .{ .flags = 33, .hard_tolerance_m = 1.0 } };
+            const r_eq = try engine.run(a, std.testing.allocator, .{ .products = &.{ pc, pt }, .meshes = &.{ mesh, f5_m }, .excluded = .{} }, &c_eq);
+            try std.testing.expectEqual(@as(usize, 1), r_eq.rows.len);
+            try std.testing.expect(r_eq.rows[0].penetration_depth_m >= 1.0);
+            var c_hi = t.Control{ .req = .{ .flags = 33, .hard_tolerance_m = 1.000000000000002 } };
+            const r_hi = try engine.run(a, std.testing.allocator, .{ .products = &.{ pc, pt }, .meshes = &.{ mesh, f5_m }, .excluded = .{} }, &c_hi);
+            try std.testing.expectEqual(@as(usize, 0), r_hi.rows.len);
+        }
+    }
+
+    // Parallel disjoint oblique plates with normal (1,1,1) and identity transform must scale
+    // near-linearly (O(N log N)) via PCA-frame ray_tree rather than quadratically.
+    {
+        var work_250: u64 = 0;
+        var work_1000: u64 = 0;
+        for ([_]usize{ 250, 1000 }) |n_plates| {
+            const pv = try a.alloc(f32, n_plates * 24);
+            const pi = try a.alloc(u32, n_plates * 36);
+            const tv = try a.alloc(f32, n_plates * 9);
+            const ti = try a.alloc(u32, n_plates * 3);
+            var p_bounds = t.Box{};
+            var t_bounds = t.Box{};
+            for (0..n_plates) |k| {
+                const kf: f32 = @floatFromInt(k);
+                for (0..8) |j| {
+                    const u: f32 = 8192.0 * (vertices[j * 3 + 0] - 0.5);
+                    const v: f32 = 8192.0 * (vertices[j * 3 + 1] - 0.5);
+                    const h: f32 = kf + 0.25 * vertices[j * 3 + 2];
+                    pv[k * 24 + j * 3 + 0] = h + u + v;
+                    pv[k * 24 + j * 3 + 1] = h - u + v;
+                    pv[k * 24 + j * 3 + 2] = h - 2.0 * v;
+                    p_bounds = p_bounds.join(t.Box.point(.{ pv[k * 24 + j * 3 + 0], pv[k * 24 + j * 3 + 1], pv[k * 24 + j * 3 + 2] }));
+                }
+                for (0..36) |j| pi[k * 36 + j] = @as(u32, @intCast(k * 8)) + indices[j];
+                // Small open triangle piercing plate k near its center.
+                tv[k * 9 + 0] = kf - 0.125;
+                tv[k * 9 + 1] = kf - 0.125;
+                tv[k * 9 + 2] = kf - 0.125;
+                tv[k * 9 + 3] = kf + 0.125;
+                tv[k * 9 + 4] = kf + 0.125;
+                tv[k * 9 + 5] = kf + 0.125;
+                tv[k * 9 + 6] = kf + 0.125 + 0.25;
+                tv[k * 9 + 7] = kf + 0.125 - 0.25;
+                tv[k * 9 + 8] = kf + 0.125;
+                inline for (0..3) |vj| {
+                    t_bounds = t_bounds.join(t.Box.point(.{ tv[k * 9 + vj * 3 + 0], tv[k * 9 + vj * 3 + 1], tv[k * 9 + vj * 3 + 2] }));
+                }
+                ti[k * 3 + 0] = @intCast(k * 3 + 0);
+                ti[k * 3 + 1] = @intCast(k * 3 + 1);
+                ti[k * 3 + 2] = @intCast(k * 3 + 2);
+            }
+            const plate_m = t.Mesh{ .vertices = pv, .indices = pi, .stride = 3, .bounds = p_bounds };
+            const pierce_m = t.Mesh{ .vertices = tv, .indices = ti, .stride = 3, .bounds = t_bounds };
+            var c_pl = t.Control{ .req = .{ .flags = 1, .hard_tolerance_m = 0.001, .work_budget = 6_000_000 } };
+            const r_pl = try engine.run(a, std.testing.allocator, .{ .products = &.{ product(1, 0), p_cut }, .meshes = &.{ plate_m, pierce_m }, .excluded = .{} }, &c_pl);
+            try std.testing.expectEqual(@as(usize, 1), r_pl.rows.len);
+            if (n_plates == 250) work_250 = r_pl.work else if (n_plates == 1000) work_1000 = r_pl.work;
+        }
+        try std.testing.expect(work_1000 < work_250 * 6);
+        try std.testing.expect(work_1000 < 5_000_000);
     }
 
     // Linear scaling for N sheared cubes whose AABBs overlap in a transitive chain
