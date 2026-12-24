@@ -475,22 +475,20 @@ pub noinline fn buildComponents(cache_alloc: std.mem.Allocator, scratch: std.mem
         .tri_closed_bits = tri_closed_bits,
     };
 }
-fn shapeRayDir(mesh: t.Mesh, m: t.Transform) V {
-    const span: [3]f64 = mesh.bounds.hi - mesh.bounds.lo;
-    var best_ax: usize = 0;
-    var best_span = t.inf;
-    inline for (0..3) |ax| {
-        if (span[ax] > 0 and span[ax] < best_span) {
-            best_span = span[ax];
-            best_ax = ax;
-        }
+fn shapeRayDirs(m: t.Transform) [3]V {
+    var e0 = unit(m.cols[0]);
+    if (dot(e0, e0) == 0) e0 = .{ 1, 0, 0 };
+    var e1 = unit(m.cols[1] - scale(e0, dot(m.cols[1], e0)));
+    if (dot(e1, e1) == 0) {
+        const ref: V = if (@abs(e0[0]) < 0.9) .{ 1, 0, 0 } else .{ 0, 1, 0 };
+        e1 = unit(cross(e0, ref));
     }
-    var loc = [3]f64{ 0, 0, 0 };
-    loc[best_ax] = 1.0;
-    loc[(best_ax + 1) % 3] = 0.00013719;
-    loc[(best_ax + 2) % 3] = 0.00027183;
-    const world = unit(scale(m.cols[0], loc[0]) + scale(m.cols[1], loc[1]) + scale(m.cols[2], loc[2]));
-    return if (dot(world, world) > 0) world else tilt;
+    const e2 = unit(cross(e0, e1));
+    return .{
+        unit(e0 + scale(e1, 0.00013719) + scale(e2, 0.00027183)),
+        unit(scale(e0, -0.00013719) + e1 + scale(e2, 0.00027183)),
+        unit(scale(e0, -0.00027183) + scale(e1, -0.00013719) + e2),
+    };
 }
 pub const Shape = struct {
     mesh: t.Mesh,
@@ -500,10 +498,18 @@ pub const Shape = struct {
     comps_slot: ?*?Components = null,
     cache_alloc: ?std.mem.Allocator = null,
     comps: ?Components = null,
-    /// Rotation-invariant ray direction aligned with the shortest local axis of
-    /// `mesh.bounds` (with irrational transverse tilt) so long 1D/2D chains of
-    /// shells exit in O(1) hops regardless of rigid world rotation.
-    ray_dir: V = tilt,
+    /// Three mutually orthogonal, rotation-invariant ray directions derived from
+    /// `m`'s orthonormal frame (independent of `mesh.bounds`). Interleaved
+    /// lockstep BVH traversal finishes in O(min_axis cost), guaranteeing O(log N)
+    /// exits for any 1D/2D shell layout regardless of rotation or distant outliers.
+    ray_dirs: [3]V = .{
+        .{ 1, 0.00013719, 0.00027183 },
+        .{ -0.00013719, 1, 0.00027183 },
+        .{ -0.00027183, -0.00013719, 1 },
+    },
+    /// Cached inverse of `m` so ray-BVH culling tests tight local node AABBs
+    /// without world-space rotation bloat.
+    inv_m: ?t.Transform = null,
     /// Optional per-component stamp filter used when containment is disabled:
     /// rays always run unmasked across all closed shells for exact odd-even
     /// parity, and an interior point qualifies iff an allowed shell had odd
@@ -608,7 +614,8 @@ fn rayBoxDist(p: V, d: V, b: Box) ?f64 {
 fn rayBox(p: V, d: V, b: Box) bool {
     return rayBoxDist(p, d, b) != null;
 }
-noinline fn ray(s: Shape, p: V, d: V, c: *t.Control) !struct { inside: bool, exit: f64, grazed: bool, allowed_odd: bool } {
+const RayParity = struct { inside: bool, exit: f64, grazed: bool, allowed_odd: bool };
+noinline fn raySingle(s: Shape, p: V, d: V, c: *t.Control) !RayParity {
     var count: u32 = 0;
     var near = t.inf;
     var grazed = false;
@@ -681,17 +688,123 @@ noinline fn ray(s: Shape, p: V, d: V, c: *t.Control) !struct { inside: bool, exi
     }
     return .{ .inside = count % 2 == 1, .exit = near, .grazed = grazed, .allowed_odd = allowed_odd };
 }
+/// Rotation- and outlier-invariant ray parity: on small meshes uses `s.ray_dirs[0]`
+/// directly; on large BVHs interleaves all 3 mutually orthogonal directions in
+/// lockstep (1 node pop per axis) and returns as soon as the first non-grazed
+/// direction finishes, capping total work at 3 × min_axis(cost).
+noinline fn ray(s: Shape, p: V, c: *t.Control) !RayParity {
+    const tr = s.tree orelse return raySingle(s, p, s.ray_dirs[0], c);
+    if (tr.nodes.len <= 64) return raySingle(s, p, s.ray_dirs[0], c);
+
+    const State = struct {
+        stack: [65]u32 = undefined,
+        sp: usize = 1,
+        count: u32 = 0,
+        near: f64 = t.inf,
+        grazed: bool = false,
+        done: bool = false,
+        odd_ids: [32]u32 = undefined,
+        odd_par: [32]u8 = undefined,
+        odd_len: usize = 0,
+        odd_overflow: bool = false,
+    };
+    var st = [3]State{ .{}, .{}, .{} };
+    inline for (0..3) |ax| st[ax].stack[0] = 0;
+    const stamps = s.allowed_stamps;
+    const p_loc: ?V = if (s.inv_m) |im| im.apply(p) else null;
+    var d_locs: [3]V = undefined;
+    if (s.inv_m) |im| {
+        inline for (0..3) |ax| {
+            const wd: [3]f64 = s.ray_dirs[ax];
+            d_locs[ax] = scale(im.cols[0], wd[0]) + scale(im.cols[1], wd[1]) + scale(im.cols[2], wd[2]);
+        }
+    }
+
+    while (true) {
+        var any_active = false;
+        inline for (0..3) |ax| {
+            if (!st[ax].done) {
+                any_active = true;
+                const d = s.ray_dirs[ax];
+                st[ax].sp -= 1;
+                const i = st[ax].stack[st[ax].sp];
+                try c.tick();
+                const hit_node = if (p_loc) |pl| rayBox(pl, d_locs[ax], s.local(i)) else rayBox(p, d, s.bounds(i));
+                if (hit_node) {
+                    const n = s.count(i);
+                    if (n == 0) {
+                        const first = tr.nodes[i].first;
+                        st[ax].stack[st[ax].sp] = first;
+                        st[ax].stack[st[ax].sp + 1] = first + 1;
+                        st[ax].sp += 2;
+                    } else {
+                        for (0..n) |k| {
+                            try c.tick();
+                            const ti = s.prim(i, k);
+                            if (!s.triClosed(ti)) continue;
+                            switch (rayHit(p, d, s.tri(ti))) {
+                                .hit => |h| {
+                                    st[ax].near = @min(st[ax].near, h);
+                                    st[ax].count += 1;
+                                    if (stamps) |stp| {
+                                        const cid = if (s.comps) |cp| cp.componentOf(ti) else 0;
+                                        if (stp[cid] == s.allowed_stamp) {
+                                            var found = false;
+                                            for (0..st[ax].odd_len) |oi| {
+                                                if (st[ax].odd_ids[oi] == cid) {
+                                                    st[ax].odd_par[oi] ^= 1;
+                                                    found = true;
+                                                    break;
+                                                }
+                                            }
+                                            if (!found) {
+                                                if (st[ax].odd_len < st[ax].odd_ids.len) {
+                                                    st[ax].odd_ids[st[ax].odd_len] = cid;
+                                                    st[ax].odd_par[st[ax].odd_len] = 1;
+                                                    st[ax].odd_len += 1;
+                                                } else {
+                                                    st[ax].odd_overflow = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                },
+                                .grazed => st[ax].grazed = true,
+                                .miss => {},
+                            }
+                        }
+                    }
+                }
+                if (st[ax].sp == 0) {
+                    st[ax].done = true;
+                    if (!st[ax].grazed) {
+                        var allowed_odd = stamps == null or st[ax].odd_overflow;
+                        if (!allowed_odd) {
+                            for (0..st[ax].odd_len) |oi| {
+                                if (st[ax].odd_par[oi] == 1) {
+                                    allowed_odd = true;
+                                    break;
+                                }
+                            }
+                        }
+                        return .{ .inside = st[ax].count % 2 == 1, .exit = st[ax].near, .grazed = false, .allowed_odd = allowed_odd };
+                    }
+                }
+            }
+        }
+        if (!any_active) break;
+    }
+    return .{ .inside = st[0].count % 2 == 1, .exit = st[0].near, .grazed = true, .allowed_odd = false };
+}
 const CrossPair = struct { a: u32, b: u32 };
 /// Record every closed shell of `s` (other than `skip_cid`) that strictly
-/// contains the crossing midpoint `p` (odd ray parity along `d`) into
-/// `cross_pairs`. Used when containment is disabled so crossings into a
-/// cavity or overlapping sibling shell automatically authorize the enclosing
-/// solid region without building transitive AABB parity groups.
+/// contains the crossing midpoint `p` (odd ray parity) into `cross_pairs`.
+/// Uses the same 3-axis orthogonal lockstep traversal on large BVHs so distant
+/// outlier shells or arbitrary rotations never degrade scaling.
 noinline fn recordContainingShells(
     alloc: std.mem.Allocator,
     s: Shape,
     p: V,
-    d: V,
     skip_cid: u32,
     other_cid: u32,
     swap_pair: bool,
@@ -699,66 +812,95 @@ noinline fn recordContainingShells(
     c: *t.Control,
 ) !void {
     const cp = s.comps orelse return;
-    var ids: [32]u32 = undefined;
-    var par: [32]u8 = undefined;
-    var len: usize = 0;
-    var extra: std.AutoHashMapUnmanaged(u32, u8) = .{};
-    defer extra.deinit(alloc);
-    var stack: [65]u32 = undefined;
-    stack[0] = 0;
-    var sp: usize = 1;
-    while (sp > 0) {
-        sp -= 1;
-        const i = stack[sp];
-        try c.tick();
-        if (!rayBox(p, d, s.bounds(i))) continue;
-        const n = s.count(i);
-        if (n == 0) {
-            const tr = s.tree orelse continue;
-            const first = tr.nodes[i].first;
-            stack[sp] = first;
-            stack[sp + 1] = first + 1;
-            sp += 2;
-            continue;
-        }
-        for (0..n) |k| {
-            try c.tick();
-            const ti = s.prim(i, k);
-            if (!s.triClosed(ti)) continue;
-            const cid = cp.componentOf(ti);
-            if (cid == skip_cid) continue;
-            switch (rayHit(p, d, s.tri(ti))) {
-                .hit => {
-                    var found = false;
-                    for (0..len) |oi| {
-                        if (ids[oi] == cid) {
-                            par[oi] ^= 1;
-                            found = true;
-                            break;
-                        }
-                    }
-                    if (!found) {
-                        if (len < ids.len) {
-                            ids[len] = cid;
-                            par[len] = 1;
-                            len += 1;
-                        } else {
-                            const gop = try extra.getOrPut(alloc, cid);
-                            gop.value_ptr.* = if (gop.found_existing) gop.value_ptr.* ^ 1 else 1;
-                        }
-                    }
-                },
-                .grazed, .miss => {},
-            }
+    const State = struct {
+        stack: [65]u32 = undefined,
+        sp: usize = 1,
+        done: bool = false,
+        ids: [32]u32 = undefined,
+        par: [32]u8 = undefined,
+        len: usize = 0,
+        extra: std.AutoHashMapUnmanaged(u32, u8) = .{},
+    };
+    const multi = if (s.tree) |tr| tr.nodes.len > 64 else false;
+    const n_axes: usize = if (multi) 3 else 1;
+    var st = [3]State{ .{}, .{}, .{} };
+    defer for (0..n_axes) |ax| st[ax].extra.deinit(alloc);
+    for (0..n_axes) |ax| st[ax].stack[0] = 0;
+    const p_loc: ?V = if (s.inv_m) |im| im.apply(p) else null;
+    var d_locs: [3]V = undefined;
+    if (s.inv_m) |im| {
+        for (0..n_axes) |ax| {
+            const wd: [3]f64 = s.ray_dirs[ax];
+            d_locs[ax] = scale(im.cols[0], wd[0]) + scale(im.cols[1], wd[1]) + scale(im.cols[2], wd[2]);
         }
     }
-    for (0..len) |oi| {
-        if (par[oi] == 1) {
-            const key: CrossPair = if (swap_pair) .{ .a = ids[oi], .b = other_cid } else .{ .a = other_cid, .b = ids[oi] };
+
+    var win_ax: usize = 0;
+    outer: while (true) {
+        var any_active = false;
+        for (0..n_axes) |ax| {
+            if (st[ax].done) continue;
+            any_active = true;
+            const d = s.ray_dirs[ax];
+            st[ax].sp -= 1;
+            const i = st[ax].stack[st[ax].sp];
+            try c.tick();
+            const hit_node = if (p_loc) |pl| rayBox(pl, d_locs[ax], s.local(i)) else rayBox(p, d, s.bounds(i));
+            if (hit_node) {
+                const n = s.count(i);
+                if (n == 0) {
+                    const tr = s.tree orelse continue;
+                    const first = tr.nodes[i].first;
+                    st[ax].stack[st[ax].sp] = first;
+                    st[ax].stack[st[ax].sp + 1] = first + 1;
+                    st[ax].sp += 2;
+                } else {
+                    for (0..n) |k| {
+                        try c.tick();
+                        const ti = s.prim(i, k);
+                        if (!s.triClosed(ti)) continue;
+                        const cid = cp.componentOf(ti);
+                        if (cid == skip_cid) continue;
+                        switch (rayHit(p, d, s.tri(ti))) {
+                            .hit => {
+                                var found = false;
+                                for (0..st[ax].len) |oi| {
+                                    if (st[ax].ids[oi] == cid) {
+                                        st[ax].par[oi] ^= 1;
+                                        found = true;
+                                        break;
+                                    }
+                                }
+                                if (!found) {
+                                    if (st[ax].len < st[ax].ids.len) {
+                                        st[ax].ids[st[ax].len] = cid;
+                                        st[ax].par[st[ax].len] = 1;
+                                        st[ax].len += 1;
+                                    } else {
+                                        const gop = try st[ax].extra.getOrPut(alloc, cid);
+                                        gop.value_ptr.* = if (gop.found_existing) gop.value_ptr.* ^ 1 else 1;
+                                    }
+                                }
+                            },
+                            .grazed, .miss => {},
+                        }
+                    }
+                }
+            }
+            if (st[ax].sp == 0) {
+                win_ax = ax;
+                break :outer;
+            }
+        }
+        if (!any_active) break;
+    }
+    for (0..st[win_ax].len) |oi| {
+        if (st[win_ax].par[oi] == 1) {
+            const key: CrossPair = if (swap_pair) .{ .a = st[win_ax].ids[oi], .b = other_cid } else .{ .a = other_cid, .b = st[win_ax].ids[oi] };
             try cross_pairs.put(alloc, key, {});
         }
     }
-    var it = extra.iterator();
+    var it = st[win_ax].extra.iterator();
     while (it.next()) |e| {
         if (e.value_ptr.* == 1) {
             const key: CrossPair = if (swap_pair) .{ .a = e.key_ptr.*, .b = other_cid } else .{ .a = other_cid, .b = e.key_ptr.* };
@@ -945,8 +1087,11 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
     if (a_in.mesh.indices.len < 3 or b_in.mesh.indices.len < 3) return .{};
     var a = a_in;
     var b = b_in;
-    a.ray_dir = shapeRayDir(a.mesh, a.m);
-    b.ray_dir = shapeRayDir(b.mesh, b.m);
+    const identity_m = t.Transform{ .cols = .{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } }, .offset = @splat(0) };
+    a.ray_dirs = shapeRayDirs(a.m);
+    b.ray_dirs = shapeRayDirs(b.m);
+    a.inv_m = a.m.relative(identity_m);
+    b.inv_m = b.m.relative(identity_m);
     const ab = a.bounds(0);
     const bb = b.bounds(0);
     const overlap = Box{ .lo = @max(ab.lo, bb.lo), .hi = @min(ab.hi, bb.hi) };
@@ -1055,10 +1200,10 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
                 const m = t.scale(seg[0] + seg[1], 0.5);
                 if (c.req.flags & 32 == 0) {
                     if (tb_closed and b_comps.closed_count > 1) {
-                        try recordContainingShells(alloc, b, m, b.ray_dir, cb_comp, ca_comp, false, &cross_pairs, c);
+                        try recordContainingShells(alloc, b, m, cb_comp, ca_comp, false, &cross_pairs, c);
                     }
                     if (ta_closed and a_comps.closed_count > 1) {
-                        try recordContainingShells(alloc, a, m, a.ray_dir, ca_comp, cb_comp, true, &cross_pairs, c);
+                        try recordContainingShells(alloc, a, m, ca_comp, cb_comp, true, &cross_pairs, c);
                     }
                 }
                 if (ta_closed and tb_closed) {
@@ -1067,9 +1212,9 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
                     // Confirm a point strictly inside both solids (never grazed)
                     // before measuring the inward chord.
                     const p = m + scale(d, eps * 8);
-                    const pa = try ray(a, p, a.ray_dir, c);
+                    const pa = try ray(a, p, c);
                     if (!pa.inside or pa.grazed) continue;
-                    const pb = try ray(b, p, b.ray_dir, c);
+                    const pb = try ray(b, p, c);
                     if (!pb.inside or pb.grazed) continue;
                     const ea = try rayExit(a, p, d, c);
                     if (!std.math.isFinite(ea.exit) or ea.grazed) continue;
@@ -1086,9 +1231,9 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
                     const center = m + scale(d, length * 0.5);
                     // Unsigned surfaceDistance is valid only when `center` is
                     // strictly inside both solids (not across a touching face or bend).
-                    const ca = try ray(a, center, a.ray_dir, c);
+                    const ca = try ray(a, center, c);
                     if (!ca.inside or ca.grazed) continue;
-                    const cb = try ray(b, center, b.ray_dir, c);
+                    const cb = try ray(b, center, c);
                     if (!cb.inside or cb.grazed) continue;
                     // Accumulate confirmed interior intersection segments
                     // independently of whether this segment raises `hit.depth`
@@ -1122,13 +1267,13 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
                     const q = m + scale(dir_in, eps * 8);
                     const tri_exit = triRayExit(open_tri, q, dir_in, n_open);
                     if (tri_exit <= eps) continue;
-                    const pq = try ray(closed_s, q, closed_s.ray_dir, c);
+                    const pq = try ray(closed_s, q, c);
                     if (!pq.inside or pq.grazed) continue;
                     const solid_exit = try rayExit(closed_s, q, dir_in, c);
                     const step_len = @min(tri_exit, solid_exit.exit);
                     if (!std.math.isFinite(step_len) or step_len <= eps) continue;
                     const center = q + scale(dir_in, step_len * 0.5);
-                    const cc = try ray(closed_s, center, closed_s.ray_dir, c);
+                    const cc = try ray(closed_s, center, c);
                     if (!cc.inside or cc.grazed) continue;
                     const depth = @min(extent, try surfaceDistance(closed_s, center, c));
                     if (depth > eps) {
@@ -1281,7 +1426,7 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
                         try c.tick();
                         const w = s.m.apply(lv);
                         if (!ob.contains(Box.point(w))) continue;
-                        const pr = try ray(other, w, other.ray_dir, c);
+                        const pr = try ray(other, w, c);
                         if (!pr.inside or pr.grazed) continue;
                         const sd = try surfaceDistanceWithFace(other, w, c);
                         if (!other.pointAllowed(pr.allowed_odd, sd.tri_idx)) continue;
@@ -1296,7 +1441,7 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
                 const v = s.m.apply(comp.sample);
                 var depth: f64 = 0;
                 if (ob.contains(Box.point(v))) {
-                    const probe = try ray(other, v, other.ray_dir, c);
+                    const probe = try ray(other, v, c);
                     if (probe.inside and !probe.grazed) {
                         depth = try surfaceDistance(other, v, c);
                     }
@@ -1306,7 +1451,7 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
                             try c.tick();
                             const w = s.m.apply(lv);
                             if (!ob.contains(Box.point(w))) continue;
-                            const pr = try ray(other, w, other.ray_dir, c);
+                            const pr = try ray(other, w, c);
                             if (!pr.inside or pr.grazed) continue;
                             const d = try surfaceDistance(other, w, c);
                             if (d > eps) {
@@ -1320,7 +1465,7 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
                         try c.tick();
                         const w = s.m.apply(lv);
                         if (!ob.contains(Box.point(w))) continue;
-                        const pr = try ray(other, w, other.ray_dir, c);
+                        const pr = try ray(other, w, c);
                         if (!pr.inside or pr.grazed) continue;
                         const d = try surfaceDistance(other, w, c);
                         if (d > eps) {
@@ -1354,7 +1499,7 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
                     try c.tick();
                     const w = s.m.apply(lv);
                     if (!ob.contains(Box.point(w))) continue;
-                    const pr = try ray(other, w, other.ray_dir, c);
+                    const pr = try ray(other, w, c);
                     if (!pr.inside or pr.grazed) continue;
                     const d = try surfaceDistance(other, w, c);
                     if (d > eps) {
@@ -1881,8 +2026,226 @@ const BoundConstraint = struct {
     tri_idx: u32,
     plane_n: V,
     plane_d: f64,
+    plane_n128: [3]f128,
+    plane_d128: f128,
     plane_valid: bool,
 };
+
+fn sqrt128(x: f128) f128 {
+    if (x <= 0) return 0;
+    var r: f128 = @as(f128, @sqrt(@as(f64, @floatCast(x))));
+    if (r == 0) return 0;
+    r = 0.5 * (r + x / r);
+    r = 0.5 * (r + x / r);
+    return r;
+}
+
+fn facePlane128(face: Tri, ref_pt: V) struct { n: [3]f128, d: f128, ok: bool } {
+    const f0: [3]f64 = face[0];
+    const f1: [3]f64 = face[1];
+    const f2: [3]f64 = face[2];
+    const p0 = [3]f128{ @as(f128, f0[0]), @as(f128, f0[1]), @as(f128, f0[2]) };
+    const e1 = [3]f128{ @as(f128, f1[0]) - p0[0], @as(f128, f1[1]) - p0[1], @as(f128, f1[2]) - p0[2] };
+    const e2 = [3]f128{ @as(f128, f2[0]) - p0[0], @as(f128, f2[1]) - p0[1], @as(f128, f2[2]) - p0[2] };
+    var n = [3]f128{
+        e1[1] * e2[2] - e1[2] * e2[1],
+        e1[2] * e2[0] - e1[0] * e2[2],
+        e1[0] * e2[1] - e1[1] * e2[0],
+    };
+    const l2 = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
+    if (l2 <= 0) return .{ .n = .{ 0, 0, 0 }, .d = 0, .ok = false };
+    const inv = @as(f128, 1.0) / sqrt128(l2);
+    n[0] *= inv;
+    n[1] *= inv;
+    n[2] *= inv;
+    const rp: [3]f64 = ref_pt;
+    const orient = (@as(f128, rp[0]) - p0[0]) * n[0] + (@as(f128, rp[1]) - p0[1]) * n[1] + (@as(f128, rp[2]) - p0[2]) * n[2];
+    if (orient < 0) {
+        n[0] = -n[0];
+        n[1] = -n[1];
+        n[2] = -n[2];
+    }
+    const d = p0[0] * n[0] + p0[1] * n[1] + p0[2] * n[2];
+    return .{ .n = n, .d = d, .ok = true };
+}
+
+fn exactPointTriDist(p: V, face: Tri) f64 {
+    const fp = facePlane128(face, p);
+    const pp: [3]f64 = p;
+    const p128 = [3]f128{ @as(f128, pp[0]), @as(f128, pp[1]), @as(f128, pp[2]) };
+    if (fp.ok) {
+        const sd = p128[0] * fp.n[0] + p128[1] * fp.n[1] + p128[2] * fp.n[2] - fp.d;
+        const q = [3]f128{ p128[0] - fp.n[0] * sd, p128[1] - fp.n[1] * sd, p128[2] - fp.n[2] * sd };
+        // Check if orthogonal projection `q` lies inside `face` using f128 edge signs.
+        var fv: [3][3]f128 = undefined;
+        inline for (0..3) |k| {
+            const fk: [3]f64 = face[k];
+            fv[k] = .{ @as(f128, fk[0]), @as(f128, fk[1]), @as(f128, fk[2]) };
+        }
+        const e1 = [3]f128{ fv[1][0] - fv[0][0], fv[1][1] - fv[0][1], fv[1][2] - fv[0][2] };
+        const e2 = [3]f128{ fv[2][0] - fv[0][0], fv[2][1] - fv[0][1], fv[2][2] - fv[0][2] };
+        const fn_raw = [3]f128{ e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0] };
+        var inside = true;
+        inline for (0..3) |k| {
+            const a = fv[k];
+            const b = fv[(k + 1) % 3];
+            const ab = [3]f128{ b[0] - a[0], b[1] - a[1], b[2] - a[2] };
+            const aq = [3]f128{ q[0] - a[0], q[1] - a[1], q[2] - a[2] };
+            const cr = [3]f128{ ab[1] * aq[2] - ab[2] * aq[1], ab[2] * aq[0] - ab[0] * aq[2], ab[0] * aq[1] - ab[1] * aq[0] };
+            if (cr[0] * fn_raw[0] + cr[1] * fn_raw[1] + cr[2] * fn_raw[2] < 0) inside = false;
+        }
+        if (inside) return @floatCast(@abs(sd));
+    }
+    // Closest point on boundary edges in f128.
+    var best_sq: f128 = 1e300;
+    inline for (0..3) |k| {
+        const fa: [3]f64 = face[k];
+        const fb: [3]f64 = face[(k + 1) % 3];
+        const a = [3]f128{ @as(f128, fa[0]), @as(f128, fa[1]), @as(f128, fa[2]) };
+        const b = [3]f128{ @as(f128, fb[0]), @as(f128, fb[1]), @as(f128, fb[2]) };
+        const ab = [3]f128{ b[0] - a[0], b[1] - a[1], b[2] - a[2] };
+        const dd = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
+        var frac: f128 = 0;
+        if (dd > 0) {
+            frac = ((p128[0] - a[0]) * ab[0] + (p128[1] - a[1]) * ab[1] + (p128[2] - a[2]) * ab[2]) / dd;
+            frac = @min(@as(f128, 1), @max(@as(f128, 0), frac));
+        }
+        const dx = p128[0] - (a[0] + ab[0] * frac);
+        const dy = p128[1] - (a[1] + ab[1] * frac);
+        const dz = p128[2] - (a[2] + ab[2] * frac);
+        const sq = dx * dx + dy * dy + dz * dz;
+        if (sq < best_sq) best_sq = sq;
+    }
+    return @floatCast(sqrt128(best_sq));
+}
+
+const SupportPlane128 = struct { n: [3]f128, d: f128 };
+
+/// Exact 3-variable f128 LP over `tr` maximizing min_i (p · n_i - d_i) for
+/// tangent support planes (used by SLP to converge quadratically on curved
+/// edge/vertex ridges like plane-vs-edge intersections).
+noinline fn solveSupportLP128(tr: Tri, planes: []const SupportPlane128) V {
+    const m = planes.len;
+    var tr128: [3][3]f128 = undefined;
+    inline for (0..3) |k| {
+        const tk: [3]f64 = tr[k];
+        tr128[k] = .{ @as(f128, tk[0]), @as(f128, tk[1]), @as(f128, tk[2]) };
+    }
+    var d: [8][3]f128 = undefined;
+    for (0..m) |i| {
+        inline for (0..3) |k| {
+            d[i][k] = tr128[k][0] * planes[i].n[0] + tr128[k][1] * planes[i].n[1] + tr128[k][2] * planes[i].n[2] - planes[i].d;
+        }
+    }
+    const e1 = [3]f128{ tr128[1][0] - tr128[0][0], tr128[1][1] - tr128[0][1], tr128[1][2] - tr128[0][2] };
+    const e2 = [3]f128{ tr128[2][0] - tr128[0][0], tr128[2][1] - tr128[0][1], tr128[2][2] - tr128[0][2] };
+    const n_tr128 = [3]f128{
+        e1[1] * e2[2] - e1[2] * e2[1],
+        e1[2] * e2[0] - e1[0] * e2[2],
+        e1[0] * e2[1] - e1[1] * e2[0],
+    };
+    const rhs_tr128 = n_tr128[0] * tr128[0][0] + n_tr128[1] * tr128[0][1] + n_tr128[2] * tr128[0][2];
+
+    var best_val: f128 = -1e300;
+    var tie_p_sum = [3]f128{ 0, 0, 0 };
+    var tie_count: f128 = 0;
+
+    const consider = struct {
+        fn run(l0: f128, l1: f128, l2: f128, p_opt: ?[3]f128, t128: *const [3][3]f128, d_mat: *const [8][3]f128, nf: usize, bv: *f128, ps: *[3]f128, tc: *f128) void {
+            var val: f128 = 1e300;
+            for (0..nf) |i| {
+                const v = l0 * d_mat[i][0] + l1 * d_mat[i][1] + l2 * d_mat[i][2];
+                if (v < val) val = v;
+            }
+            const p = p_opt orelse [3]f128{
+                l0 * t128[0][0] + l1 * t128[1][0] + l2 * t128[2][0],
+                l0 * t128[0][1] + l1 * t128[1][1] + l2 * t128[2][1],
+                l0 * t128[0][2] + l1 * t128[1][2] + l2 * t128[2][2],
+            };
+            const tie_eps: f128 = 1e-13 * @max(@as(f128, 1e-12), @abs(bv.*));
+            if (val > bv.* + tie_eps) {
+                bv.* = val;
+                ps.* = p;
+                tc.* = 1;
+            } else if (val >= bv.* - tie_eps) {
+                if (val > bv.*) bv.* = val;
+                ps[0] += p[0];
+                ps[1] += p[1];
+                ps[2] += p[2];
+                tc.* += 1;
+            }
+        }
+    }.run;
+
+    consider(1, 0, 0, null, &tr128, &d, m, &best_val, &tie_p_sum, &tie_count);
+    consider(0, 1, 0, null, &tr128, &d, m, &best_val, &tie_p_sum, &tie_count);
+    consider(0, 0, 1, null, &tr128, &d, m, &best_val, &tie_p_sum, &tie_count);
+
+    const edge_pairs = [3][2]usize{ .{ 0, 1 }, .{ 1, 2 }, .{ 2, 0 } };
+    for (edge_pairs) |ep| {
+        const ea = ep[0];
+        const eb = ep[1];
+        for (0..m) |i| {
+            for (i + 1..m) |j| {
+                const denom = (d[i][eb] - d[i][ea]) - (d[j][eb] - d[j][ea]);
+                if (@abs(denom) <= 1e-30) continue;
+                const frac = (d[j][ea] - d[i][ea]) / denom;
+                if (frac > 0 and frac < 1) {
+                    var lam = [3]f128{ 0, 0, 0 };
+                    lam[ea] = 1.0 - frac;
+                    lam[eb] = frac;
+                    consider(lam[0], lam[1], lam[2], null, &tr128, &d, m, &best_val, &tie_p_sum, &tie_count);
+                }
+            }
+        }
+    }
+
+    for (0..m) |i| {
+        for (i + 1..m) |j| {
+            const a1 = (d[i][1] - d[i][0]) - (d[j][1] - d[j][0]);
+            const b1 = (d[i][2] - d[i][0]) - (d[j][2] - d[j][0]);
+            const c1 = d[j][0] - d[i][0];
+            for (j + 1..m) |k| {
+                const a2 = (d[i][1] - d[i][0]) - (d[k][1] - d[k][0]);
+                const b2 = (d[i][2] - d[i][0]) - (d[k][2] - d[k][0]);
+                const c2 = d[k][0] - d[i][0];
+                const det = a1 * b2 - a2 * b1;
+                if (@abs(det) <= 1e-30) continue;
+                var l1 = (c1 * b2 - c2 * b1) / det;
+                var l2 = (a1 * c2 - a2 * c1) / det;
+                var l0 = 1.0 - l1 - l2;
+                if (l0 >= -1e-12 and l1 >= -1e-12 and l2 >= -1e-12) {
+                    l0 = @max(@as(f128, 0), l0);
+                    l1 = @max(@as(f128, 0), l1);
+                    l2 = @max(@as(f128, 0), l2);
+                    const s = l0 + l1 + l2;
+                    if (s > 0) {
+                        const nl0 = l0 / s;
+                        const nl1 = l1 / s;
+                        const nl2 = l2 / s;
+                        var p_direct: ?[3]f128 = null;
+                        const row0 = [3]f128{ planes[i].n[0] - planes[j].n[0], planes[i].n[1] - planes[j].n[1], planes[i].n[2] - planes[j].n[2] };
+                        const row1 = [3]f128{ planes[i].n[0] - planes[k].n[0], planes[i].n[1] - planes[k].n[1], planes[i].n[2] - planes[k].n[2] };
+                        const rhs = [3]f128{ planes[i].d - planes[j].d, planes[i].d - planes[k].d, rhs_tr128 };
+                        if (solve3x3f128(.{ row0, row1, n_tr128 }, rhs)) |p3| {
+                            const bx = nl0 * tr128[0][0] + nl1 * tr128[1][0] + nl2 * tr128[2][0];
+                            const by = nl0 * tr128[0][1] + nl1 * tr128[1][1] + nl2 * tr128[2][1];
+                            const bz = nl0 * tr128[0][2] + nl1 * tr128[1][2] + nl2 * tr128[2][2];
+                            const dx = p3[0] - bx;
+                            const dy = p3[1] - by;
+                            const dz = p3[2] - bz;
+                            if (dx * dx + dy * dy + dz * dz <= 1e-18) p_direct = p3;
+                        }
+                        consider(nl0, nl1, nl2, p_direct, &tr128, &d, m, &best_val, &tie_p_sum, &tie_count);
+                    }
+                }
+            }
+        }
+    }
+
+    const inv = if (tie_count > 0) @as(f128, 1.0) / tie_count else @as(f128, 1.0);
+    return .{ @floatCast(tie_p_sum[0] * inv), @floatCast(tie_p_sum[1] * inv), @floatCast(tie_p_sum[2] * inv) };
+}
 
 fn solve3x3f128(a_in: [3][3]f128, rhs_in: [3]f128) ?[3]f128 {
     var m: [3][4]f128 = undefined;
@@ -1937,10 +2300,10 @@ noinline fn solveJensenLP(tr: Tri, cons: []const BoundConstraint) struct { upper
     }
     for (0..m) |i| {
         if (cons[i].plane_valid) {
-            const pn: [3]f64 = cons[i].plane_n;
-            const pd: f128 = @as(f128, cons[i].plane_d);
+            const pn = cons[i].plane_n128;
+            const pd = cons[i].plane_d128;
             inline for (0..3) |k| {
-                const sd = tr128[k][0] * @as(f128, pn[0]) + tr128[k][1] * @as(f128, pn[1]) + tr128[k][2] * @as(f128, pn[2]) - pd;
+                const sd = tr128[k][0] * pn[0] + tr128[k][1] * pn[1] + tr128[k][2] * pn[2] - pd;
                 d[i][k] = @abs(sd);
             }
         } else {
@@ -2048,12 +2411,12 @@ noinline fn solveJensenLP(tr: Tri, cons: []const BoundConstraint) struct { upper
                         const nl2 = l2 / s;
                         var p_direct: ?[3]f128 = null;
                         if (cons[i].plane_valid and cons[j].plane_valid and cons[k].plane_valid) {
-                            const ni: [3]f64 = cons[i].plane_n;
-                            const nj: [3]f64 = cons[j].plane_n;
-                            const nk: [3]f64 = cons[k].plane_n;
-                            const row0 = [3]f128{ @as(f128, ni[0]) - @as(f128, nj[0]), @as(f128, ni[1]) - @as(f128, nj[1]), @as(f128, ni[2]) - @as(f128, nj[2]) };
-                            const row1 = [3]f128{ @as(f128, ni[0]) - @as(f128, nk[0]), @as(f128, ni[1]) - @as(f128, nk[1]), @as(f128, ni[2]) - @as(f128, nk[2]) };
-                            const rhs = [3]f128{ @as(f128, cons[i].plane_d) - @as(f128, cons[j].plane_d), @as(f128, cons[i].plane_d) - @as(f128, cons[k].plane_d), rhs_tr128 };
+                            const ni = cons[i].plane_n128;
+                            const nj = cons[j].plane_n128;
+                            const nk = cons[k].plane_n128;
+                            const row0 = [3]f128{ ni[0] - nj[0], ni[1] - nj[1], ni[2] - nj[2] };
+                            const row1 = [3]f128{ ni[0] - nk[0], ni[1] - nk[1], ni[2] - nk[2] };
+                            const rhs = [3]f128{ cons[i].plane_d128 - cons[j].plane_d128, cons[i].plane_d128 - cons[k].plane_d128, rhs_tr128 };
                             if (solve3x3f128(.{ row0, row1, n_tr128 }, rhs)) |p3| {
                                 const bx = nl0 * tr128[0][0] + nl1 * tr128[1][0] + nl2 * tr128[2][0];
                                 const by = nl0 * tr128[0][1] + nl1 * tr128[1][1] + nl2 * tr128[2][1];
@@ -2118,12 +2481,17 @@ noinline fn maxOpenComponentDepth(
         fn run(w: V, oth: Shape, box_ob: Box, best_ptr: *f64, hbox: *Box, ctrl: *t.Control) !void {
             try ctrl.tick();
             if (!box_ob.contains(Box.point(w))) return;
-            const pr = try ray(oth, w, oth.ray_dir, ctrl);
+            const pr = try ray(oth, w, ctrl);
             if (!pr.inside or pr.grazed) return;
             const sd = try surfaceDistanceWithFace(oth, w, ctrl);
             if (!oth.pointAllowed(pr.allowed_odd, sd.tri_idx)) return;
-            if (sd.dist > eps) {
-                best_ptr.* = @max(best_ptr.*, sd.dist);
+            var dist = sd.dist;
+            const ht = ctrl.req.hard_tolerance_m;
+            if (ht > 0 and dist < ht and dist >= ht - @max(1e-13, ht * 1e-11)) {
+                if (sd.face) |face| dist = @max(dist, exactPointTriDist(w, face));
+            }
+            if (dist > eps) {
+                best_ptr.* = @max(best_ptr.*, dist);
                 hbox.* = hbox.join(Box.point(w));
             }
         }
@@ -2143,6 +2511,8 @@ noinline fn maxOpenComponentDepth(
             if (nf.* >= cons.len) return false;
             var pn = normal(face);
             var pd: f64 = 0;
+            var pn128 = [3]f128{ 0, 0, 0 };
+            var pd128: f128 = 0;
             var plane_valid = false;
             if (dot(pn, pn) > 0) {
                 if (dot(ref_pt - face[0], pn) < 0) pn = -pn;
@@ -2156,6 +2526,15 @@ noinline fn maxOpenComponentDepth(
                 }
                 const proj = projectTriToPlane(tr, face[0], pn);
                 plane_valid = try isCoplanarCovered(a, oth, proj, face[0], pn, ctrl);
+                if (plane_valid) {
+                    const fp = facePlane128(face, ref_pt);
+                    if (fp.ok) {
+                        pn128 = fp.n;
+                        pd128 = fp.d;
+                    } else {
+                        plane_valid = false;
+                    }
+                }
             } else {
                 for (cons[0..nf.*]) |existing| if (existing.tri_idx == tri_idx) return false;
             }
@@ -2164,6 +2543,8 @@ noinline fn maxOpenComponentDepth(
                 .tri_idx = tri_idx,
                 .plane_n = pn,
                 .plane_d = pd,
+                .plane_n128 = pn128,
+                .plane_d128 = pd128,
                 .plane_valid = plane_valid,
             };
             nf.* += 1;
@@ -2190,7 +2571,7 @@ noinline fn maxOpenComponentDepth(
 
             var upper: f64 = radius;
             if (box_ob.contains(Box.point(center))) {
-                const pr = try ray(oth, center, oth.ray_dir, ctrl);
+                const pr = try ray(oth, center, ctrl);
                 if (pr.inside and !pr.grazed) {
                     const sd = try surfaceDistanceWithFace(oth, center, ctrl);
                     const allowed = oth.pointAllowed(pr.allowed_odd, sd.tri_idx);
@@ -2247,21 +2628,29 @@ noinline fn maxOpenComponentDepth(
                                     }
                                 }
                                 var round: usize = 0;
+                                var last_lp_pt = center;
                                 const max_rounds: usize = if (split_budget > 0 or tol_pre) 6 else 1;
                                 while (round < max_rounds and nf > 0) : (round += 1) {
                                     try ctrl.tick();
                                     const lp = solveJensenLP(tr, cons[0..nf]);
+                                    last_lp_pt = lp.point;
                                     upper = @min(upper, lp.upper);
                                     const tol_u = h_tol > 0 and best_ptr.* < h_tol and upper >= h_tol;
                                     const mg = if (tol_u) @max(1e-14, h_tol * 1e-12) else @max(1e-6, best_ptr.* * 1e-5);
                                     if (!tol_u and upper <= best_ptr.* + mg) break;
                                     if (!box_ob.contains(Box.point(lp.point))) break;
-                                    const lpr = try ray(oth, lp.point, oth.ray_dir, ctrl);
+                                    const lpr = try ray(oth, lp.point, ctrl);
                                     if (!lpr.inside or lpr.grazed) break;
                                     const lsd = try surfaceDistanceWithFace(oth, lp.point, ctrl);
-                                    if (oth.pointAllowed(lpr.allowed_odd, lsd.tri_idx) and lsd.dist > eps) {
-                                        best_ptr.* = @max(best_ptr.*, lsd.dist);
-                                        hbox.* = hbox.join(Box.point(lp.point));
+                                    if (oth.pointAllowed(lpr.allowed_odd, lsd.tri_idx)) {
+                                        var ldist = lsd.dist;
+                                        if (h_tol > 0 and ldist < h_tol and ldist >= h_tol - @max(1e-13, h_tol * 1e-11)) {
+                                            if (lsd.face) |lfk| ldist = @max(ldist, exactPointTriDist(lp.point, lfk));
+                                        }
+                                        if (ldist > eps) {
+                                            best_ptr.* = @max(best_ptr.*, ldist);
+                                            hbox.* = hbox.join(Box.point(lp.point));
+                                        }
                                     }
                                     const tol_after = h_tol > 0 and best_ptr.* < h_tol and upper >= h_tol;
                                     const mg_after = if (tol_after) @max(1e-14, h_tol * 1e-12) else @max(1e-6, best_ptr.* * 1e-5);
@@ -2275,8 +2664,8 @@ noinline fn maxOpenComponentDepth(
                                 }
                                 // If `tr` straddles a boundary face while `center` is inside,
                                 // unsigned distances from exterior vertices inflate the Jensen
-                                // bound; clip along the crossing face plane so interior subtriangles
-                                // have exact zero-distance boundary vertices.
+                                // bound; clip along the crossing face plane FIRST so interior
+                                // subtriangles have exact zero-distance boundary vertices.
                                 const tol_post = h_tol > 0 and best_ptr.* < h_tol and upper >= h_tol;
                                 const mg_post = if (tol_post) @max(1e-14, h_tol * 1e-12) else @max(1e-6, best_ptr.* * 1e-5);
                                 if (upper > best_ptr.* + mg_post and split_budget > 0) {
@@ -2294,6 +2683,75 @@ noinline fn maxOpenComponentDepth(
                                                 }
                                                 return;
                                             }
+                                        }
+                                    }
+                                }
+                                // Sequential Linear Programming (SLP) over tangent support planes
+                                // for curved edge/vertex constraints (e.g. plane-vs-edge ridges):
+                                // converges quadratically to the exact ridge peak without lowering `upper`.
+                                const tol_slp = h_tol > 0 and best_ptr.* < h_tol and upper >= h_tol;
+                                const mg_slp = if (tol_slp) @max(1e-14, h_tol * 1e-12) else @max(1e-6, best_ptr.* * 1e-5);
+                                if (upper > best_ptr.* + mg_slp and nf >= 2 and (split_budget > 0 or tol_slp)) {
+                                    var has_curved = false;
+                                    for (cons[0..nf]) |con| if (!con.plane_valid) {
+                                        has_curved = true;
+                                        break;
+                                    };
+                                    if (has_curved) {
+                                        var p_cur = last_lp_pt;
+                                        var slp_it: usize = 0;
+                                        while (slp_it < 6) : (slp_it += 1) {
+                                            try ctrl.tick();
+                                            var sup: [8]SupportPlane128 = undefined;
+                                            var ns: usize = 0;
+                                            for (cons[0..nf]) |con| {
+                                                if (con.plane_valid) {
+                                                    sup[ns] = .{ .n = con.plane_n128, .d = con.plane_d128 };
+                                                    ns += 1;
+                                                } else {
+                                                    const qp = closestPoint(p_cur, con.face);
+                                                    const pc: [3]f64 = p_cur;
+                                                    const qc: [3]f64 = qp;
+                                                    const g = [3]f128{ @as(f128, pc[0]) - @as(f128, qc[0]), @as(f128, pc[1]) - @as(f128, qc[1]), @as(f128, pc[2]) - @as(f128, qc[2]) };
+                                                    const gl2 = g[0] * g[0] + g[1] * g[1] + g[2] * g[2];
+                                                    if (gl2 > 1e-30) {
+                                                        const inv_g = @as(f128, 1.0) / sqrt128(gl2);
+                                                        const gn = [3]f128{ g[0] * inv_g, g[1] * inv_g, g[2] * inv_g };
+                                                        const gd = @as(f128, qc[0]) * gn[0] + @as(f128, qc[1]) * gn[1] + @as(f128, qc[2]) * gn[2];
+                                                        sup[ns] = .{ .n = gn, .d = gd };
+                                                        ns += 1;
+                                                    }
+                                                }
+                                            }
+                                            if (ns < 2) break;
+                                            const p_next = solveSupportLP128(tr, sup[0..ns]);
+                                            const step = p_next - p_cur;
+                                            if (box_ob.contains(Box.point(p_next))) {
+                                                const spr = try ray(oth, p_next, ctrl);
+                                                if (spr.inside and !spr.grazed) {
+                                                    const ssd = try surfaceDistanceWithFace(oth, p_next, ctrl);
+                                                    if (oth.pointAllowed(spr.allowed_odd, ssd.tri_idx)) {
+                                                        var sdist = ssd.dist;
+                                                        if (h_tol > 0 and sdist < h_tol and sdist >= h_tol - @max(1e-13, h_tol * 1e-11)) {
+                                                            if (ssd.face) |sfk| sdist = @max(sdist, exactPointTriDist(p_next, sfk));
+                                                        }
+                                                        if (sdist > eps) {
+                                                            best_ptr.* = @max(best_ptr.*, sdist);
+                                                            hbox.* = hbox.join(Box.point(p_next));
+                                                        }
+                                                    }
+                                                    if (ssd.face) |sfk| {
+                                                        _ = try addConstraint(a, &cons, &nf, sfk, ssd.tri_idx, p_next, tr, oth, ctrl);
+                                                    }
+                                                    p_cur = p_next;
+                                                } else {
+                                                    p_cur = scale(p_cur + p_next, 0.5);
+                                                }
+                                            } else {
+                                                p_cur = scale(p_cur + p_next, 0.5);
+                                            }
+                                            if (h_tol > 0 and best_ptr.* >= h_tol) break;
+                                            if (dot(step, step) <= 1e-30) break;
                                         }
                                     }
                                 }
