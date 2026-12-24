@@ -348,6 +348,62 @@ test "open surface flush on bent block has no hard clash, while piercing sheet d
         var c_clr = t.Control{ .req = .{ .flags = 34, .clearance_m = 0.1 } };
         try std.testing.expectEqual(@as(usize, 0), (try engine.run(a, std.testing.allocator, .{ .products = &.{ product(1, 0), p_cut }, .meshes = &.{ mesh, cut_m }, .excluded = .{} }, &c_clr)).rows.len);
     }
+
+    // Clearance query on two meshes with >64 disconnected open components must not panic.
+    {
+        var v65: [65 * 9]f32 = undefined;
+        var idx65: [65 * 3]u32 = undefined;
+        for (0..65) |k| {
+            const x: f32 = @floatFromInt(k * 2);
+            v65[k * 9 + 0] = x;
+            v65[k * 9 + 1] = 0;
+            v65[k * 9 + 2] = 0;
+            v65[k * 9 + 3] = x + 1;
+            v65[k * 9 + 4] = 0;
+            v65[k * 9 + 5] = 0;
+            v65[k * 9 + 6] = x;
+            v65[k * 9 + 7] = 1;
+            v65[k * 9 + 8] = 0;
+            idx65[k * 3 + 0] = @intCast(k * 3);
+            idx65[k * 3 + 1] = @intCast(k * 3 + 1);
+            idx65[k * 3 + 2] = @intCast(k * 3 + 2);
+        }
+        const m65 = t.Mesh{ .vertices = &v65, .indices = &idx65, .stride = 3, .bounds = .{ .lo = .{ 0, 0, 0 }, .hi = .{ 130, 1, 0 } } };
+        var c65 = t.Control{ .req = .{ .flags = 34, .clearance_m = 0.1 } };
+        const r65 = try engine.run(a, std.testing.allocator, .{ .products = &.{ product(1, 0), product(2, 0) }, .meshes = &.{m65}, .excluded = .{} }, &c65);
+        try std.testing.expectEqual(@as(usize, 1), r65.rows.len);
+    }
+
+    // Touching corner vertex on a contained open triangle AND stretched 10x1x1 block must still report ~0.5 m.
+    {
+        const touch_v = [_]f32{ 0.0, 0.0001, 0.5, 0.9999, 0.0001, 0.5, 0.5, 0.9999, 0.5 };
+        const touch_i = [_]u32{ 0, 1, 2 };
+        const touch_m = t.Mesh{ .vertices = &touch_v, .indices = &touch_i, .stride = 3, .bounds = .{ .lo = .{ 0, 0.0001, 0.5 }, .hi = .{ 0.9999, 0.9999, 0.5 } } };
+        const touch_res = try engine.run(a, std.testing.allocator, .{ .products = &.{ product(1, 0), p_cut }, .meshes = &.{ mesh, touch_m }, .excluded = .{} }, &c_tol);
+        try std.testing.expectEqual(@as(usize, 1), touch_res.rows.len);
+        try std.testing.expectApproxEqAbs(@as(f64, 0.5), touch_res.rows[0].penetration_depth_m, 1e-3);
+
+        var long_block = product(1, 0);
+        long_block.matrix.cols = .{ .{ 10, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } };
+        const long_res = try engine.run(a, std.testing.allocator, .{ .products = &.{ long_block, p_cut }, .meshes = &.{ mesh, touch_m }, .excluded = .{} }, &c_tol);
+        try std.testing.expectEqual(@as(usize, 1), long_res.rows.len);
+        try std.testing.expectApproxEqAbs(@as(f64, 0.5), long_res.rows[0].penetration_depth_m, 1e-3);
+    }
+
+    // With containment disabled (flags=1), an open triangle nicking an inner cube by 0.1 mm
+    // must NOT be inflated to 0.25 m by an unrelated enclosing outer cube on the same mesh.
+    {
+        const outer_and_nick_v = vertices ++ [_]f32{ 0.3749, 0.5, 0.5, 0.3751, 0.5, 0.5, 0.3749, 0.55, 0.5 };
+        const outer_and_nick_i = indices ++ [_]u32{ 8, 9, 10 };
+        const outer_and_nick_m = t.Mesh{ .vertices = &outer_and_nick_v, .indices = &outer_and_nick_i, .stride = 3, .bounds = .{ .lo = .{ 0, 0, 0 }, .hi = .{ 1, 1, 1 } } };
+        var inner25 = product(2, 0);
+        inner25.geometry = 1;
+        inner25.matrix.cols = .{ .{ 0.25, 0, 0 }, .{ 0, 0.25, 0 }, .{ 0, 0, 0.25 } };
+        inner25.matrix.offset = .{ 0.375, 0.375, 0.375 };
+        var c_no_cont = t.Control{ .req = .{ .flags = 1, .hard_tolerance_m = 0.001 } };
+        const r_no_cont = try engine.run(a, std.testing.allocator, .{ .products = &.{ product(1, 0), inner25 }, .meshes = &.{ outer_and_nick_m, mesh }, .excluded = .{} }, &c_no_cont);
+        try std.testing.expectEqual(@as(usize, 0), r_no_cont.rows.len);
+    }
 }
 
 test "touching sloped boxes and bend-edge contact reject grazing spikes (#251, #259)" {

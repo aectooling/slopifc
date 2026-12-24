@@ -473,6 +473,9 @@ pub const Shape = struct {
     comps_slot: ?*?Components = null,
     cache_alloc: ?std.mem.Allocator = null,
     comps: ?Components = null,
+    /// Optional per-component filter; when non-null, only closed components
+    /// whose bit is true participate in ray/surfaceDistance queries.
+    active_comps: ?[]const bool = null,
     pub noinline fn tri(s: Shape, i: u32) Tri {
         var a = s.mesh.triangle(i);
         for (&a) |*p| p.* = s.m.apply(p.*);
@@ -480,7 +483,10 @@ pub const Shape = struct {
         return a;
     }
     inline fn triClosed(s: Shape, ti: u32) bool {
-        return if (s.comps) |cp| cp.triClosed(ti) else true;
+        const cp = s.comps orelse return true;
+        if (!cp.triClosed(ti)) return false;
+        if (s.active_comps) |mask| return mask[cp.componentOf(ti)];
+        return true;
     }
     fn resolveComponents(s: Shape, fallback_alloc: std.mem.Allocator, scratch: std.mem.Allocator, c: *t.Control) !Components {
         if (s.comps_slot) |slot| {
@@ -823,8 +829,11 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
         break :blk s;
     } else null;
     defer if (b_crossed_heap) |s| alloc.free(s);
-    const a_crossed = a_crossed_heap orelse a_crossed_stack[0..a_comps.items.len];
-    const b_crossed = b_crossed_heap orelse b_crossed_stack[0..b_comps.items.len];
+    const a_crossed: []bool = if (hard) (a_crossed_heap orelse a_crossed_stack[0..a_comps.items.len]) else &.{};
+    const b_crossed: []bool = if (hard) (b_crossed_heap orelse b_crossed_stack[0..b_comps.items.len]) else &.{};
+    const CrossPair = struct { a: u32, b: u32 };
+    var cross_pairs: std.AutoHashMapUnmanaged(CrossPair, void) = .{};
+    defer cross_pairs.deinit(alloc);
     var heap = std.PriorityQueue(Entry, void, Entry.order).initContext({});
     defer heap.deinit(alloc);
     try heap.push(alloc, .{ .a = 0, .b = 0, .lb = ab.distance(bb) });
@@ -866,8 +875,11 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
                 const tb_closed = b.triClosed(pb_idx);
                 if (!ta_closed and !tb_closed) continue;
                 const seg = chord(ta, tb, true) orelse continue;
-                a_crossed[a_comps.componentOf(pa_idx)] = true;
-                b_crossed[b_comps.componentOf(pb_idx)] = true;
+                const ca_comp = a_comps.componentOf(pa_idx);
+                const cb_comp = b_comps.componentOf(pb_idx);
+                a_crossed[ca_comp] = true;
+                b_crossed[cb_comp] = true;
+                try cross_pairs.put(alloc, .{ .a = ca_comp, .b = cb_comp }, {});
                 const m = t.scale(seg[0] + seg[1], 0.5);
                 if (ta_closed and tb_closed) {
                     const d = unit(-normal(ta) - normal(tb));
@@ -949,7 +961,16 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
     }
     if (hard) {
         const check_containment = c.req.flags & 32 != 0;
+        var mask_stack: [64]bool = undefined;
+        const max_other_comps = @max(a_comps.items.len, b_comps.items.len);
+        const mask_heap: ?[]bool = if (!check_containment and max_other_comps > mask_stack.len)
+            try alloc.alloc(bool, max_other_comps)
+        else
+            null;
+        defer if (mask_heap) |buf| alloc.free(buf);
+
         for (
+            [2]bool{ true, false },
             [2]Shape{ a, b },
             [2]Components{ a_comps, b_comps },
             [2][]const bool{ a_crossed, b_crossed },
@@ -957,12 +978,11 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
             [2]Components{ b_comps, a_comps },
             [2]?t.Transform{ a_from_b, b_from_a },
             [2]?t.Transform{ b_from_a, a_from_b },
-        ) |s, s_comps, s_crossed, other, other_comps, s_from_other, other_from_s| {
+        ) |s_is_a, s, s_comps, s_crossed, other_base, other_comps, s_from_other, other_from_s| {
             if (!other_comps.any_closed or s_comps.items.len == 0) continue;
-            const ob = other.m.bounds(other_comps.closed_local_bounds);
+            const ob_all = other_base.m.bounds(other_comps.closed_local_bounds);
             const other_local_closed = other_comps.closed_local_bounds;
-            const other_min_dim = @reduce(.Min, ob.hi - ob.lo);
-            const ob_center = ob.center();
+            const other_min_dim_all = @reduce(.Min, ob_all.hi - ob_all.lo);
             var inside_uncrossed_comps: usize = 0;
             var any_crossed_comp = false;
             for (s_comps.items, 0..) |comp, cid| {
@@ -970,20 +990,59 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
                 if (comp_crossed) any_crossed_comp = true;
                 if (!comp_crossed and !check_containment) continue;
                 try c.tick();
+                var other = other_base;
+                var ob = ob_all;
+                var other_min_dim = other_min_dim_all;
+                // When containment is disabled, restrict interior queries of a
+                // crossed component to ONLY the closed shells of `other` that
+                // actually crossed `comp` so unrelated enclosing shells cannot
+                // inflate penetration depth.
+                if (!check_containment) {
+                    const active = (mask_heap orelse mask_stack[0..other_comps.items.len])[0..other_comps.items.len];
+                    @memset(active, false);
+                    var any_active = false;
+                    var active_local_bounds = Box{};
+                    var cp_it = cross_pairs.keyIterator();
+                    while (cp_it.next()) |pair| {
+                        const s_id = if (s_is_a) pair.a else pair.b;
+                        const o_id = if (s_is_a) pair.b else pair.a;
+                        if (s_id == cid and other_comps.items[o_id].closed) {
+                            active[o_id] = true;
+                            any_active = true;
+                            active_local_bounds = active_local_bounds.join(other_comps.items[o_id].bounds);
+                        }
+                    }
+                    if (!any_active) continue;
+                    other.active_comps = active;
+                    ob = other.m.bounds(active_local_bounds);
+                    other_min_dim = @reduce(.Min, ob.hi - ob.lo);
+                }
+
                 const cb = s.m.bounds(comp.bounds);
                 if (ob.distance(cb) > 0) continue;
 
+                if (!comp.closed) {
+                    // Open components have no volumetric thickness of their own.
+                    // Maximize interior surface distance via 1-Lipschitz branch-and-bound
+                    // over the component's triangles so depth is tessellation-independent
+                    // and unaffected by touching vertices. Any point inside a closed solid
+                    // of minimum AABB span W is at most W/2 from its boundary.
+                    const max_depth = try maxOpenComponentDepth(alloc, s, s_comps, comp, other, ob, 0.5 * other_min_dim, &hit.box, c);
+                    if (max_depth > eps) {
+                        if (!comp_crossed) inside_uncrossed_comps += 1;
+                        hit.depth = @max(hit.depth, @min(max_depth, 0.5 * other_min_dim));
+                    }
+                    continue;
+                }
+
                 if (comp_crossed) {
                     const comp_overlap = Box{ .lo = @max(cb.lo, ob.lo), .hi = @min(cb.hi, ob.hi) };
-                    const cap_depth = if (comp.closed)
-                        @min(
-                            @reduce(.Min, comp_overlap.hi - comp_overlap.lo),
-                            boxOverlapDepth(comp.bounds, s.m, other_local_closed, s_from_other),
-                            boxOverlapDepth(other_local_closed, other.m, comp.bounds, other_from_s),
-                            other_min_dim,
-                        )
-                    else
-                        other_min_dim;
+                    const cap_depth = @min(
+                        @reduce(.Min, comp_overlap.hi - comp_overlap.lo),
+                        boxOverlapDepth(comp.bounds, s.m, other_local_closed, s_from_other),
+                        boxOverlapDepth(other_local_closed, other.m, comp.bounds, other_from_s),
+                        other_min_dim,
+                    );
                     for (s_comps.unique_verts[comp.first_vert..][0..comp.vert_count]) |lv| {
                         try c.tick();
                         const w = s.m.apply(lv);
@@ -998,31 +1057,16 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
                     continue;
                 }
 
-                // Uncrossed component: test containment inside `other`'s closed shells.
-                if (comp.closed) {
-                    const v = s.m.apply(comp.sample);
-                    var depth: f64 = 0;
-                    if (ob.contains(Box.point(v))) {
-                        const probe = try ray(other, v, tilt, c);
-                        if (probe.inside and !probe.grazed) {
-                            depth = try surfaceDistance(other, v, c);
-                        }
-                        if (depth <= eps and (probe.inside or probe.grazed)) {
-                            depth = 0;
-                            for (s_comps.unique_verts[comp.first_vert..][0..comp.vert_count]) |lv| {
-                                try c.tick();
-                                const w = s.m.apply(lv);
-                                if (!ob.contains(Box.point(w))) continue;
-                                const pr = try ray(other, w, tilt, c);
-                                if (!pr.inside or pr.grazed) continue;
-                                const d = try surfaceDistance(other, w, c);
-                                if (d > eps) {
-                                    depth = d;
-                                    break;
-                                }
-                            }
-                        }
-                    } else {
+                // Uncrossed closed component: test containment inside `other`'s closed shells.
+                const v = s.m.apply(comp.sample);
+                var depth: f64 = 0;
+                if (ob.contains(Box.point(v))) {
+                    const probe = try ray(other, v, tilt, c);
+                    if (probe.inside and !probe.grazed) {
+                        depth = try surfaceDistance(other, v, c);
+                    }
+                    if (depth <= eps and (probe.inside or probe.grazed)) {
+                        depth = 0;
                         for (s_comps.unique_verts[comp.first_vert..][0..comp.vert_count]) |lv| {
                             try c.tick();
                             const w = s.m.apply(lv);
@@ -1036,45 +1080,7 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
                             }
                         }
                     }
-                    if (depth <= eps) continue;
-                    inside_uncrossed_comps += 1;
-                    const comp_overlap = Box{ .lo = @max(cb.lo, ob.lo), .hi = @min(cb.hi, ob.hi) };
-                    const comp_extent = @min(
-                        @reduce(.Min, comp_overlap.hi - comp_overlap.lo),
-                        boxOverlapDepth(comp.bounds, s.m, other_local_closed, s_from_other),
-                        boxOverlapDepth(other_local_closed, other.m, comp.bounds, other_from_s),
-                        other_min_dim,
-                    );
-                    if (s_comps.items.len == 1 and ob.contains(cb)) {
-                        hit.contained = true;
-                        hit.depth = comp_extent;
-                        hit.box = cb;
-                        return hit;
-                    }
-                    if (ob.contains(cb)) {
-                        hit.depth = @max(hit.depth, comp_extent);
-                        hit.box = hit.box.join(cb);
-                        continue;
-                    }
-                    var max_depth = depth;
-                    for (s_comps.unique_verts[comp.first_vert..][0..comp.vert_count]) |lv| {
-                        try c.tick();
-                        const w = s.m.apply(lv);
-                        if (!ob.contains(Box.point(w))) continue;
-                        const pr = try ray(other, w, tilt, c);
-                        if (!pr.inside or pr.grazed) continue;
-                        const d = try surfaceDistance(other, w, c);
-                        if (d > eps) {
-                            max_depth = @max(max_depth, d);
-                            hit.box = hit.box.join(Box.point(w));
-                        }
-                    }
-                    hit.depth = @max(hit.depth, @min(max_depth, comp_extent));
                 } else {
-                    // Open components have no volumetric thickness of their own;
-                    // test vertices AND interior face witnesses (centroid + closest
-                    // point to enclosing center) so depth is tessellation-independent.
-                    var max_depth: f64 = 0;
                     for (s_comps.unique_verts[comp.first_vert..][0..comp.vert_count]) |lv| {
                         try c.tick();
                         const w = s.m.apply(lv);
@@ -1083,34 +1089,47 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
                         if (!pr.inside or pr.grazed) continue;
                         const d = try surfaceDistance(other, w, c);
                         if (d > eps) {
-                            max_depth = @max(max_depth, d);
-                            hit.box = hit.box.join(Box.point(w));
+                            depth = d;
+                            break;
                         }
-                    }
-                    for (s_comps.open_tris[comp.first_tri..][0..comp.tri_count]) |ti| {
-                        try c.tick();
-                        const tr = s.tri(ti);
-                        if (ob.distance(Box.triangle(tr)) > 0) continue;
-                        const centroid = scale(tr[0] + tr[1] + tr[2], 1.0 / 3.0);
-                        const nearest_center = closestPoint(ob_center, tr);
-                        for ([2]V{ centroid, nearest_center }) |w| {
-                            if (!ob.contains(Box.point(w))) continue;
-                            const pr = try ray(other, w, tilt, c);
-                            if (!pr.inside or pr.grazed) continue;
-                            const d = try surfaceDistance(other, w, c);
-                            if (d > eps) {
-                                max_depth = @max(max_depth, d);
-                                hit.box = hit.box.join(Box.point(w));
-                            }
-                        }
-                    }
-                    if (max_depth > eps) {
-                        inside_uncrossed_comps += 1;
-                        hit.depth = @max(hit.depth, @min(max_depth, other_min_dim));
                     }
                 }
+                if (depth <= eps) continue;
+                inside_uncrossed_comps += 1;
+                const comp_overlap = Box{ .lo = @max(cb.lo, ob.lo), .hi = @min(cb.hi, ob.hi) };
+                const comp_extent = @min(
+                    @reduce(.Min, comp_overlap.hi - comp_overlap.lo),
+                    boxOverlapDepth(comp.bounds, s.m, other_local_closed, s_from_other),
+                    boxOverlapDepth(other_local_closed, other.m, comp.bounds, other_from_s),
+                    other_min_dim,
+                );
+                if (s_comps.items.len == 1 and ob.contains(cb)) {
+                    hit.contained = true;
+                    hit.depth = comp_extent;
+                    hit.box = cb;
+                    return hit;
+                }
+                if (ob.contains(cb)) {
+                    hit.depth = @max(hit.depth, comp_extent);
+                    hit.box = hit.box.join(cb);
+                    continue;
+                }
+                var max_depth = depth;
+                for (s_comps.unique_verts[comp.first_vert..][0..comp.vert_count]) |lv| {
+                    try c.tick();
+                    const w = s.m.apply(lv);
+                    if (!ob.contains(Box.point(w))) continue;
+                    const pr = try ray(other, w, tilt, c);
+                    if (!pr.inside or pr.grazed) continue;
+                    const d = try surfaceDistance(other, w, c);
+                    if (d > eps) {
+                        max_depth = @max(max_depth, d);
+                        hit.box = hit.box.join(Box.point(w));
+                    }
+                }
+                hit.depth = @max(hit.depth, @min(max_depth, comp_extent));
             }
-            if (!any_crossed_comp and check_containment and inside_uncrossed_comps == s_comps.items.len and ob.contains(s.bounds(0)) and hit.depth > eps) {
+            if (!any_crossed_comp and check_containment and inside_uncrossed_comps == s_comps.items.len and ob_all.contains(s.bounds(0)) and hit.depth > eps) {
                 hit.contained = true;
                 hit.box = s.bounds(0);
                 return hit;
@@ -1118,4 +1137,115 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
         }
     }
     return hit;
+}
+
+/// 1-Lipschitz branch-and-bound maximization of interior surface distance over
+/// an open component's triangles inside `other`'s closed shells.
+/// Because Euclidean distance to any surface is 1-Lipschitz, `f(center) + R`
+/// (or `R - d_out` when `center` is outside) is an exact upper bound on each
+/// sub-triangle, yielding tessellation-independent penetration depth.
+noinline fn maxOpenComponentDepth(
+    alloc: std.mem.Allocator,
+    s: Shape,
+    s_comps: Components,
+    comp: Component,
+    other: Shape,
+    ob: Box,
+    cap: f64,
+    hit_box: *Box,
+    c: *t.Control,
+) !f64 {
+    const SubTri = struct {
+        tri: Tri,
+        upper: f64,
+        radius: f64,
+        fn order(_: void, x: @This(), y: @This()) std.math.Order {
+            const ord = std.math.order(y.upper, x.upper);
+            if (ord != .eq) return ord;
+            // On a flat optimal ridge where upper hits `cap`, descend depth-first
+            // (smaller radius first) instead of breadth-first across the whole ridge.
+            return std.math.order(x.radius, y.radius);
+        }
+    };
+    var best: f64 = 0;
+    for (s_comps.unique_verts[comp.first_vert..][0..comp.vert_count]) |lv| {
+        try c.tick();
+        const w = s.m.apply(lv);
+        if (!ob.contains(Box.point(w))) continue;
+        const pr = try ray(other, w, tilt, c);
+        if (!pr.inside or pr.grazed) continue;
+        const d = try surfaceDistance(other, w, c);
+        if (d > eps) {
+            best = @max(best, d);
+            hit_box.* = hit_box.join(Box.point(w));
+        }
+    }
+    var pq = std.PriorityQueue(SubTri, void, SubTri.order).initContext({});
+    defer pq.deinit(alloc);
+
+    const evalPush = struct {
+        fn run(a: std.mem.Allocator, q: *std.PriorityQueue(SubTri, void, SubTri.order), tr: Tri, oth: Shape, box_ob: Box, cap_val: f64, best_ptr: *f64, hbox: *Box, ctrl: *t.Control) !void {
+            if (box_ob.distance(Box.triangle(tr)) > 0) return;
+            try ctrl.tick();
+            const center = scale(tr[0] + tr[1] + tr[2], 1.0 / 3.0);
+            var radius_sq: f64 = 0;
+            inline for (0..3) |k| {
+                const dv = tr[k] - center;
+                radius_sq = @max(radius_sq, dot(dv, dv));
+            }
+            const radius = @sqrt(radius_sq);
+            var upper: f64 = radius;
+            if (box_ob.contains(Box.point(center))) {
+                const pr = try ray(oth, center, tilt, ctrl);
+                if (pr.inside and !pr.grazed) {
+                    const d = try surfaceDistance(oth, center, ctrl);
+                    if (d > eps) {
+                        best_ptr.* = @max(best_ptr.*, d);
+                        hbox.* = hbox.join(Box.point(center));
+                    }
+                    upper = d + radius;
+                } else if (!pr.grazed) {
+                    const d_out = try surfaceDistance(oth, center, ctrl);
+                    upper = radius - d_out;
+                }
+            } else {
+                const d_box = @sqrt(box_ob.distance(Box.point(center)));
+                upper = radius - d_box;
+            }
+            upper = @min(upper, cap_val);
+            if (upper > best_ptr.* + 1e-5) {
+                try q.push(a, .{ .tri = tr, .upper = upper, .radius = radius });
+            }
+        }
+    }.run;
+
+    for (s_comps.open_tris[comp.first_tri..][0..comp.tri_count]) |ti| {
+        const tr = s.tri(ti);
+        try evalPush(alloc, &pq, tr, other, ob, cap, &best, hit_box, c);
+    }
+
+    var iters: usize = 0;
+    const max_iters: usize = 128;
+    while (pq.pop()) |item| {
+        const tol = @max(1e-5, best * 1e-4);
+        if (item.upper <= best + tol or best >= cap - tol) break;
+        if (iters >= max_iters) break;
+        iters += 1;
+        const v0 = item.tri[0];
+        const v1 = item.tri[1];
+        const v2 = item.tri[2];
+        const m01 = scale(v0 + v1, 0.5);
+        const m12 = scale(v1 + v2, 0.5);
+        const m20 = scale(v2 + v0, 0.5);
+        const children = [4]Tri{
+            .{ v0, m01, m20 },
+            .{ m01, v1, m12 },
+            .{ m20, m12, v2 },
+            .{ m01, m12, m20 },
+        };
+        for (children) |ch| {
+            try evalPush(alloc, &pq, ch, other, ob, cap, &best, hit_box, c);
+        }
+    }
+    return best;
 }
