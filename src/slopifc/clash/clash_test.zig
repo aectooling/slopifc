@@ -535,26 +535,117 @@ test "open surface flush on bent block has no hard clash, while piercing sheet d
     }
 
     // Plane x+2y+z=1 inside unit cube has exact max depth 0.25 at (0.25,0.25,0.25);
-    // must match at 0.249999999 & 0.25 m, and at 4 mm & 4.00002 mm scaling under default 1 mm tolerance.
+    // must match at 0.249999999 & 0.25 m, and at 4 mm & 4.00002 mm scaling under default 1 mm tolerance,
+    // including non-dyadic vertices and 1D interior ridges without exhausting work budget.
     {
         const pl_v = [_]f32{ 0.125, 0.125, 0.625, 0.625, 0.125, 0.125, 0.125, 0.375, 0.125 };
         const pl_i = [_]u32{ 0, 1, 2 };
         const pl_m = t.Mesh{ .vertices = &pl_v, .indices = &pl_i, .stride = 3, .bounds = .{ .lo = .{ 0.125, 0.125, 0.125 }, .hi = .{ 0.625, 0.375, 0.625 } } };
-        for ([_]f64{ 0.249999999, 0.25 }) |ht| {
-            var c_pl = t.Control{ .req = .{ .hard_tolerance_m = ht } };
-            const r_pl = try engine.run(a, std.testing.allocator, .{ .products = &.{ product(1, 0), p_cut }, .meshes = &.{ mesh, pl_m }, .excluded = .{} }, &c_pl);
-            try std.testing.expectEqual(@as(usize, 1), r_pl.rows.len);
-            try std.testing.expect(r_pl.rows[0].penetration_depth_m >= ht);
+        const nd_v = [_]f32{ 0.125, 0.125, 0.625, 0.625, 0.125, 0.125, 0.0625, 0.4375, 0.0625 };
+        const nd_m = t.Mesh{ .vertices = &nd_v, .indices = &pl_i, .stride = 3, .bounds = .{ .lo = .{ 0.0625, 0.125, 0.0625 }, .hi = .{ 0.625, 0.4375, 0.625 } } };
+        const ridge_v = [_]f32{ 0.5, 0.125, 0.0, 0.0625, 0.34375, 0.0, 0.0625, 0.34375, 1.0 };
+        const ridge_m = t.Mesh{ .vertices = &ridge_v, .indices = &pl_i, .stride = 3, .bounds = .{ .lo = .{ 0.0625, 0.125, 0.0 }, .hi = .{ 0.5, 0.34375, 1.0 } } };
+        for ([_]t.Mesh{ pl_m, nd_m, ridge_m }) |tm| {
+            for ([_]f64{ 0.249999999, 0.25 }) |ht| {
+                var c_pl = t.Control{ .req = .{ .hard_tolerance_m = ht, .work_budget = 50_000 } };
+                const r_pl = try engine.run(a, std.testing.allocator, .{ .products = &.{ product(1, 0), p_cut }, .meshes = &.{ mesh, tm }, .excluded = .{} }, &c_pl);
+                try std.testing.expectEqual(@as(usize, 1), r_pl.rows.len);
+                try std.testing.expect(r_pl.rows[0].penetration_depth_m >= ht);
+            }
+            for ([_]f64{ 0.004, 0.00400002 }) |s_fac| {
+                const sc = t.Transform{ .cols = .{ .{ s_fac, 0, 0 }, .{ 0, s_fac, 0 }, .{ 0, 0, s_fac } }, .offset = @splat(0) };
+                var pc = product(1, 0);
+                pc.matrix = sc;
+                var pt = p_cut;
+                pt.matrix = sc;
+                var c_sc = t.Control{ .req = .{ .hard_tolerance_m = 0.001, .work_budget = 50_000 } };
+                const r_sc = try engine.run(a, std.testing.allocator, .{ .products = &.{ pc, pt }, .meshes = &.{ mesh, tm }, .excluded = .{} }, &c_sc);
+                try std.testing.expectEqual(@as(usize, 1), r_sc.rows.len);
+            }
         }
-        for ([_]f64{ 0.004, 0.00400002 }) |s_fac| {
-            const sc = t.Transform{ .cols = .{ .{ s_fac, 0, 0 }, .{ 0, s_fac, 0 }, .{ 0, 0, s_fac } }, .offset = @splat(0) };
+    }
+
+    // Subdivided 32x32 quad-grid cube rotated 45° around X with flush top triangle must prune cleanly.
+    {
+        const g: usize = 32;
+        const side_verts = (g + 1) * (g + 1);
+        const gv = try a.alloc(f32, side_verts * 2 * 3);
+        // Bottom grid (z=0): 0..side_verts-1; Top grid (z=1): side_verts..2*side_verts-1
+        for (0..g + 1) |iy| {
+            const fy: f32 = @as(f32, @floatFromInt(iy)) / @as(f32, @floatFromInt(g));
+            for (0..g + 1) |ix| {
+                const fx: f32 = @as(f32, @floatFromInt(ix)) / @as(f32, @floatFromInt(g));
+                const idx = iy * (g + 1) + ix;
+                gv[idx * 3 + 0] = fx;
+                gv[idx * 3 + 1] = fy;
+                gv[idx * 3 + 2] = 0.0;
+                gv[(side_verts + idx) * 3 + 0] = fx;
+                gv[(side_verts + idx) * 3 + 1] = fy;
+                gv[(side_verts + idx) * 3 + 2] = 1.0;
+            }
+        }
+        var gi_list: std.ArrayList(u32) = .empty;
+        for (0..g) |iy| {
+            for (0..g) |ix| {
+                const b00: u32 = @intCast(iy * (g + 1) + ix);
+                const b10 = b00 + 1;
+                const b01 = b00 + @as(u32, @intCast(g + 1));
+                const b11 = b01 + 1;
+                // Bottom (z=0, -Z)
+                try gi_list.appendSlice(a, &.{ b00, b11, b10, b00, b01, b11 });
+                // Top (z=1, +Z)
+                const off: u32 = @intCast(side_verts);
+                try gi_list.appendSlice(a, &.{ off + b00, off + b10, off + b11, off + b00, off + b11, off + b01 });
+            }
+        }
+        const off: u32 = @intCast(side_verts);
+        for (0..g) |k| {
+            // Front (y=0, -Y)
+            const f0: u32 = @intCast(k);
+            const f1 = f0 + 1;
+            try gi_list.appendSlice(a, &.{ f0, f1, off + f1, f0, off + f1, off + f0 });
+            // Back (y=1, +Y)
+            const bk0: u32 = @intCast(g * (g + 1) + k);
+            const bk1 = bk0 + 1;
+            try gi_list.appendSlice(a, &.{ bk0, off + bk1, bk1, bk0, off + bk0, off + bk1 });
+            // Left (x=0, -X)
+            const l0: u32 = @intCast(k * (g + 1));
+            const l1 = l0 + @as(u32, @intCast(g + 1));
+            try gi_list.appendSlice(a, &.{ l0, off + l1, l1, l0, off + l0, off + l1 });
+            // Right (x=1, +X)
+            const r0: u32 = @intCast(k * (g + 1) + g);
+            const r1 = r0 + @as(u32, @intCast(g + 1));
+            try gi_list.appendSlice(a, &.{ r0, r1, off + r1, r0, off + r1, off + r0 });
+        }
+        const grid_cube = t.Mesh{ .vertices = gv, .indices = gi_list.items, .stride = 3, .bounds = .{ .lo = .{ 0, 0, 0 }, .hi = .{ 1, 1, 1 } } };
+        const top_v = [_]f32{ 0.125, 0.125, 1.0, 0.875, 0.125, 1.0, 0.5, 0.875, 1.0 };
+        const top_i = [_]u32{ 0, 1, 2 };
+        const top_m = t.Mesh{ .vertices = &top_v, .indices = &top_i, .stride = 3, .bounds = .{ .lo = .{ 0.125, 0.125, 1 }, .hi = .{ 0.875, 0.875, 1 } } };
+        const c45 = @cos(std.math.pi / 4.0);
+        const s45 = @sin(std.math.pi / 4.0);
+        const rot_x = t.Transform{ .cols = .{ .{ 1, 0, 0 }, .{ 0, c45, s45 }, .{ 0, -s45, c45 } }, .offset = @splat(0) };
+        var p_gc = product(1, 0);
+        p_gc.matrix = rot_x;
+        var p_tp = p_cut;
+        p_tp.matrix = rot_x;
+        var c_gc = t.Control{ .req = .{ .hard_tolerance_m = 0.001, .work_budget = 250_000 } };
+        try std.testing.expectEqual(@as(usize, 0), (try engine.run(a, std.testing.allocator, .{ .products = &.{ p_gc, p_tp }, .meshes = &.{ grid_cube, top_m }, .excluded = .{} }, &c_gc)).rows.len);
+    }
+
+    // Exterior triangle on plane x+y=0 grazing the unit cube's vertical edge (0,0,z) through its interior
+    // must prune immediately via cut-plane splitting, even when scaled 4x.
+    {
+        const gr_v = [_]f32{ -1.0, 1.0, 0.125, 0.5, -0.5, 0.125, 0.5, -0.5, 0.875 };
+        const gr_i = [_]u32{ 0, 1, 2 };
+        const gr_m = t.Mesh{ .vertices = &gr_v, .indices = &gr_i, .stride = 3, .bounds = .{ .lo = .{ -1, -0.5, 0.125 }, .hi = .{ 0.5, 1, 0.875 } } };
+        for ([_]f64{ 1.0, 4.0 }) |sf| {
+            const sc = t.Transform{ .cols = .{ .{ sf, 0, 0 }, .{ 0, sf, 0 }, .{ 0, 0, sf } }, .offset = @splat(0) };
             var pc = product(1, 0);
             pc.matrix = sc;
             var pt = p_cut;
             pt.matrix = sc;
-            var c_sc = t.Control{ .req = .{ .hard_tolerance_m = 0.001 } };
-            const r_sc = try engine.run(a, std.testing.allocator, .{ .products = &.{ pc, pt }, .meshes = &.{ mesh, pl_m }, .excluded = .{} }, &c_sc);
-            try std.testing.expectEqual(@as(usize, 1), r_sc.rows.len);
+            var c_gr = t.Control{ .req = .{ .hard_tolerance_m = 0.001, .work_budget = 50_000 } };
+            try std.testing.expectEqual(@as(usize, 0), (try engine.run(a, std.testing.allocator, .{ .products = &.{ pc, pt }, .meshes = &.{ mesh, gr_m }, .excluded = .{} }, &c_gr)).rows.len);
         }
     }
 
@@ -580,51 +671,60 @@ test "open surface flush on bent block has no hard clash, while piercing sheet d
         }
     }
 
-    // Linear scaling for N spaced cubes stacked along Y (each crossed by 1 open triangle) under flags=1:
-    // must stay O(N log N), never quadratic.
+    // Linear scaling for N sheared cubes whose AABBs overlap in a transitive chain
+    // (x, k + x + 0.25y, z), each crossed by 1 open triangle, under flags=1: must stay O(N log N).
     {
-        const n_cubes: usize = 500;
-        const cv = try a.alloc(f32, n_cubes * 24);
-        const ci = try a.alloc(u32, n_cubes * 36);
-        const tv = try a.alloc(f32, n_cubes * 9);
-        const ti = try a.alloc(u32, n_cubes * 3);
-        for (0..n_cubes) |k| {
-            const dy: f32 = @floatFromInt(k * 2);
-            for (0..8) |vi| {
-                cv[k * 24 + vi * 3 + 0] = vertices[vi * 3 + 0];
-                cv[k * 24 + vi * 3 + 1] = vertices[vi * 3 + 1] + dy;
-                cv[k * 24 + vi * 3 + 2] = vertices[vi * 3 + 2];
+        var work_250: u64 = 0;
+        var work_1000: u64 = 0;
+        for ([_]usize{ 250, 1000 }) |n_cubes| {
+            const cv = try a.alloc(f32, n_cubes * 24);
+            const ci = try a.alloc(u32, n_cubes * 36);
+            const tv = try a.alloc(f32, n_cubes * 9);
+            const ti = try a.alloc(u32, n_cubes * 3);
+            for (0..n_cubes) |k| {
+                const kf: f32 = @floatFromInt(k);
+                for (0..8) |vi| {
+                    const vx = vertices[vi * 3 + 0];
+                    const vy = vertices[vi * 3 + 1];
+                    const vz = vertices[vi * 3 + 2];
+                    cv[k * 24 + vi * 3 + 0] = vx;
+                    cv[k * 24 + vi * 3 + 1] = kf + vx + 0.25 * vy;
+                    cv[k * 24 + vi * 3 + 2] = vz;
+                }
+                for (0..36) |ii| ci[k * 36 + ii] = @as(u32, @intCast(k * 8)) + indices[ii];
+                // Exact dyadic offsets so f32 coordinates stay geometrically identical across 2^9.
+                tv[k * 9 + 0] = -0.125;
+                tv[k * 9 + 1] = kf + 0.125;
+                tv[k * 9 + 2] = 0.5;
+                tv[k * 9 + 3] = 0.125;
+                tv[k * 9 + 4] = kf + 0.25;
+                tv[k * 9 + 5] = 0.5;
+                tv[k * 9 + 6] = 0.125;
+                tv[k * 9 + 7] = kf + 0.25;
+                tv[k * 9 + 8] = 0.625;
+                ti[k * 3 + 0] = @intCast(k * 3 + 0);
+                ti[k * 3 + 1] = @intCast(k * 3 + 1);
+                ti[k * 3 + 2] = @intCast(k * 3 + 2);
             }
-            for (0..36) |ii| ci[k * 36 + ii] = @as(u32, @intCast(k * 8)) + indices[ii];
-            tv[k * 9 + 0] = -0.1;
-            tv[k * 9 + 1] = dy + 0.5;
-            tv[k * 9 + 2] = 0.5;
-            tv[k * 9 + 3] = 0.1;
-            tv[k * 9 + 4] = dy + 0.5;
-            tv[k * 9 + 5] = 0.5;
-            tv[k * 9 + 6] = 0.1;
-            tv[k * 9 + 7] = dy + 0.6;
-            tv[k * 9 + 8] = 0.5;
-            ti[k * 3 + 0] = @intCast(k * 3 + 0);
-            ti[k * 3 + 1] = @intCast(k * 3 + 1);
-            ti[k * 3 + 2] = @intCast(k * 3 + 2);
+            const max_y: f64 = @as(f64, @floatFromInt(n_cubes)) + 1.25;
+            const multi_cube_m = t.Mesh{ .vertices = cv, .indices = ci, .stride = 3, .bounds = .{ .lo = .{ 0, 0, 0 }, .hi = .{ 1, max_y, 1 } } };
+            const multi_tri_m = t.Mesh{ .vertices = tv, .indices = ti, .stride = 3, .bounds = .{ .lo = .{ -0.125, 0, 0.5 }, .hi = .{ 0.125, max_y, 0.625 } } };
+            var c_lin = t.Control{ .req = .{ .flags = 1, .hard_tolerance_m = 0.001, .work_budget = 5_000_000 } };
+            const r_lin = try engine.run(a, std.testing.allocator, .{ .products = &.{ product(1, 0), p_cut }, .meshes = &.{ multi_cube_m, multi_tri_m }, .excluded = .{} }, &c_lin);
+            try std.testing.expectEqual(@as(usize, 1), r_lin.rows.len);
+            if (n_cubes == 250) work_250 = r_lin.work else if (n_cubes == 1000) work_1000 = r_lin.work;
         }
-        const max_y: f64 = @floatFromInt(n_cubes * 2);
-        const multi_cube_m = t.Mesh{ .vertices = cv, .indices = ci, .stride = 3, .bounds = .{ .lo = .{ 0, 0, 0 }, .hi = .{ 1, max_y, 1 } } };
-        const multi_tri_m = t.Mesh{ .vertices = tv, .indices = ti, .stride = 3, .bounds = .{ .lo = .{ -0.1, 0, 0.5 }, .hi = .{ 0.1, max_y, 0.5 } } };
-        var c_lin = t.Control{ .req = .{ .flags = 1, .hard_tolerance_m = 0.001, .work_budget = 800_000 } };
-        const r_lin = try engine.run(a, std.testing.allocator, .{ .products = &.{ product(1, 0), p_cut }, .meshes = &.{ multi_cube_m, multi_tri_m }, .excluded = .{} }, &c_lin);
-        try std.testing.expectEqual(@as(usize, 1), r_lin.rows.len);
-        try std.testing.expect(r_lin.work < 600_000);
+        // 4x more sheared cubes must scale near-linearly (O(N log N)), nowhere near 16x quadratic.
+        try std.testing.expect(work_1000 < work_250 * 6);
+        try std.testing.expect(work_1000 < 2_000_000);
     }
 
-    // Cached open-component scans must account for vertex and triangle iterations in c.work.
+    // Cached component scans via `.comps_slot` must account for component/vertex/triangle ticks
+    // under both flags=33 (connected open strip) and flags=1 (disconnected uncrossed components).
     {
         const n_tris: usize = 2000;
         const sv = try a.alloc(f32, (n_tris + 2) * 3);
         const si = try a.alloc(u32, n_tris * 3);
-        // Connected strip spanning x in [-2, 2] at y = 2 (aggregate AABB overlaps unit cube in X, all tris outside cube).
-        // Connect back to (-2, -2, 0.5) so aggregate AABB strictly overlaps unit cube [0,1]^3 while every tri misses it.
         sv[0] = -2;
         sv[1] = -2;
         sv[2] = 0.5;
@@ -642,20 +742,49 @@ test "open surface flush on bent block has no hard clash, while piercing sheet d
         }
         const strip_m = t.Mesh{ .vertices = sv, .indices = si, .stride = 3, .bounds = .{ .lo = .{ -2, -2, 0.5 }, .hi = .{ 2, 2.5, 0.5 } } };
         var c_cache = t.Control{ .req = .{ .flags = 33, .hard_tolerance_m = 0.001 } };
-        var sa = narrow.Shape{ .mesh = mesh, .m = product(1, 0).matrix, .tree = null, .comps = null };
-        var sb = narrow.Shape{ .mesh = strip_m, .m = p_cut.matrix, .tree = null, .comps = null };
-        // Build trees and components up front so the inspect call exercises the cached path.
+        var a_slot: ?narrow.Components = try narrow.buildComponents(a, std.testing.allocator, mesh, &c_cache);
+        var b_slot: ?narrow.Components = try narrow.buildComponents(a, std.testing.allocator, strip_m, &c_cache);
+        var sa = narrow.Shape{ .mesh = mesh, .m = product(1, 0).matrix, .tree = null, .comps_slot = &a_slot };
+        var sb = narrow.Shape{ .mesh = strip_m, .m = p_cut.matrix, .tree = null, .comps_slot = &b_slot };
         const a_boxes = try a.alloc(t.Box, mesh.indices.len / 3);
         for (a_boxes, 0..) |*bx, ti_i| bx.* = t.Box.triangle(sa.tri(@intCast(ti_i)));
         sa.tree = try @import("bvh.zig").Tree.build(a, a_boxes, &c_cache);
-        sa.comps = try narrow.buildComponents(a, std.testing.allocator, mesh, &c_cache);
         const b_boxes = try a.alloc(t.Box, strip_m.indices.len / 3);
         for (b_boxes, 0..) |*bx, ti_i| bx.* = t.Box.triangle(sb.tri(@intCast(ti_i)));
         sb.tree = try @import("bvh.zig").Tree.build(a, b_boxes, &c_cache);
-        sb.comps = try narrow.buildComponents(a, std.testing.allocator, strip_m, &c_cache);
         var c_work = t.Control{ .req = .{ .flags = 33, .hard_tolerance_m = 0.001 } };
         _ = try narrow.inspect(std.testing.allocator, sa, sb, &c_work);
         try std.testing.expect(c_work.work >= n_tris);
+
+        // Disconnected alternating triangles at x=-2 and x=2 under flags=1: must tick per component.
+        const n_disc: usize = 1000;
+        const dv = try a.alloc(f32, n_disc * 9);
+        const di = try a.alloc(u32, n_disc * 3);
+        for (0..n_disc) |k| {
+            const x: f32 = if (k % 2 == 0) -2.0 else 2.0;
+            const z: f32 = @as(f32, @floatFromInt(k)) * 0.0005;
+            dv[k * 9 + 0] = x;
+            dv[k * 9 + 1] = 0.0;
+            dv[k * 9 + 2] = z;
+            dv[k * 9 + 3] = x;
+            dv[k * 9 + 4] = 0.5;
+            dv[k * 9 + 5] = z;
+            dv[k * 9 + 6] = x;
+            dv[k * 9 + 7] = 0.25;
+            dv[k * 9 + 8] = z + 0.0002;
+            di[k * 3 + 0] = @intCast(k * 3 + 0);
+            di[k * 3 + 1] = @intCast(k * 3 + 1);
+            di[k * 3 + 2] = @intCast(k * 3 + 2);
+        }
+        const disc_m = t.Mesh{ .vertices = dv, .indices = di, .stride = 3, .bounds = .{ .lo = .{ -2, 0, 0 }, .hi = .{ 2, 0.5, 0.6 } } };
+        var d_slot: ?narrow.Components = try narrow.buildComponents(a, std.testing.allocator, disc_m, &c_cache);
+        var sd_shape = narrow.Shape{ .mesh = disc_m, .m = p_cut.matrix, .tree = null, .comps_slot = &d_slot };
+        const d_boxes = try a.alloc(t.Box, disc_m.indices.len / 3);
+        for (d_boxes, 0..) |*bx, ti_i| bx.* = t.Box.triangle(sd_shape.tri(@intCast(ti_i)));
+        sd_shape.tree = try @import("bvh.zig").Tree.build(a, d_boxes, &c_cache);
+        var c_disc = t.Control{ .req = .{ .flags = 1, .hard_tolerance_m = 0.001 } };
+        _ = try narrow.inspect(std.testing.allocator, sa, sd_shape, &c_disc);
+        try std.testing.expect(c_disc.work >= n_disc);
     }
 }
 
