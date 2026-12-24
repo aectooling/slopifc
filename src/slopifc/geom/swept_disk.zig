@@ -538,19 +538,22 @@ fn segmentStations(r: *Reader, solid: Entity, radius: f64, quality: ?quality_mod
         const next_cursor = cursor.addReal(s.domain);
         const start = if (open_start) cursor else DD.max(parameters[0], cursor);
         const end = if (open_end) next_cursor else DD.min(parameters[1], next_cursor);
-        const start_tol = if (s.domain > 4 * @abs(cursor.lo)) 2 * @abs(cursor.lo) else 0;
-        const end_tol = if (s.domain > 4 * @abs(next_cursor.lo)) 2 * @abs(next_cursor.lo) else 0;
-        const trimmed_before_start = !open_end and start_tol > 0 and DD.sub(end, cursor).value() <= start_tol;
-        const trimmed_past_end = !open_start and end_tol > 0 and DD.sub(next_cursor, start).value() <= end_tol;
-        const included = !trimmed_before_start and !trimmed_past_end and (DD.cmp(end, start) == .gt or
+        const cursor_f = cursor.value();
+        const next_f = next_cursor.value();
+        const distinct_bounds = cursor_f < next_f;
+        const at_cursor_start = distinct_bounds and !open_start and parameters[0].lo == 0 and parameters[0].hi == cursor_f;
+        const at_next_start = distinct_bounds and !open_start and parameters[0].lo == 0 and parameters[0].hi == next_f;
+        const at_cursor_end = distinct_bounds and !open_end and parameters[1].lo == 0 and parameters[1].hi == cursor_f;
+        const at_next_end = distinct_bounds and !open_end and parameters[1].lo == 0 and parameters[1].hi == next_f;
+        const included = !at_cursor_end and !at_next_start and (DD.cmp(end, start) == .gt or
             (open_end and DD.cmp(cursor, parameters[0]) != .lt) or
             (open_start and DD.cmp(next_cursor, parameters[1]) != .gt and DD.cmp(cursor, parameters[1]) == .lt));
         if (included) {
-            const lo = if (open_start or DD.cmp(parameters[0], cursor) != .gt or (start_tol > 0 and DD.sub(start, cursor).value() <= start_tol))
+            const lo = if (open_start or at_cursor_start or DD.cmp(parameters[0], cursor) != .gt)
                 @as(f64, 0)
             else
                 std.math.clamp(DD.sub(start, cursor).value() / s.domain, 0, 1);
-            const hi = if (open_end or DD.cmp(parameters[1], next_cursor) != .lt or (end_tol > 0 and DD.sub(next_cursor, end).value() <= end_tol))
+            const hi = if (open_end or at_next_end or DD.cmp(parameters[1], next_cursor) != .lt)
                 @as(f64, 1)
             else
                 std.math.clamp(DD.sub(end, cursor).value() / s.domain, 0, 1);
@@ -1113,6 +1116,34 @@ test "composite B-spline rail uses analytic knot domain, exact join tangents, qu
         defer file.deinit();
         var issues: diag.Issues = .{};
         var result = (try build(&file, a, a, file.byId(7).?, .identity(), null, false, &issues)).?;
+        defer result.mesh.deinit();
+        try std.testing.expect(!issues.incomplete());
+        var min_x: f32 = std.math.inf(f32);
+        var max_x: f32 = -std.math.inf(f32);
+        for (0..result.mesh.nv) |i| {
+            min_x = @min(min_x, result.mesh.verts[i * 3]);
+            max_x = @max(max_x, result.mesh.verts[i * 3]);
+        }
+        try std.testing.expectApproxEqAbs(case[1], min_x, 0.05);
+        try std.testing.expectApproxEqAbs(case[2], max_x, 0.05);
+    }
+    // 9) Representable interior trims 1 ULP from a rounded boundary (line(1) + spline([0, 5.6e-16]) spanning x=2..10) are not snapped.
+    inline for (.{
+        .{ "1.,1.0000000000000004", @as(f32, 2.0), @as(f32, 8.34413) },
+        .{ "1.0000000000000004,$", @as(f32, 8.34413), @as(f32, 10.0) },
+    }) |case| {
+        const src = @import("../testing/step_fixture.zig").document("IFC4", &.{
+            "#1=IFCCARTESIANPOINT((0.,0.,0.));#2=IFCCARTESIANPOINT((2.,0.,0.));",
+            "#3=IFCCARTESIANPOINT((6.,0.,0.));#4=IFCCARTESIANPOINT((10.,0.,0.));",
+            "#5=IFCPOLYLINE((#1,#2));#6=IFCCOMPOSITECURVESEGMENT(.CONTINUOUS.,.T.,#5);",
+            "#7=IFCBSPLINECURVEWITHKNOTS(2,(#2,#3,#4),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,5.6E-16),.UNSPECIFIED.);",
+            "#8=IFCCOMPOSITECURVESEGMENT(.DISCONTINUOUS.,.T.,#7);#9=IFCCOMPOSITECURVE((#6,#8),.F.);",
+            "#10=IFCSWEPTDISKSOLID(#9,0.02,$," ++ case[0] ++ ");",
+        });
+        var file = try parser.parseBytes(a, src, "composite-spline-1ulp-interior.ifc");
+        defer file.deinit();
+        var issues: diag.Issues = .{};
+        var result = (try build(&file, a, a, file.byId(10).?, .identity(), null, false, &issues)).?;
         defer result.mesh.deinit();
         try std.testing.expect(!issues.incomplete());
         var min_x: f32 = std.math.inf(f32);
