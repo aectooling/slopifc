@@ -21,18 +21,21 @@ noinline fn capTriangles(arena: std.mem.Allocator, rings: [][]tax.Point3, normal
     for (faces) |t| tris.appendAssumeCapacity(.{ base + t[0], base + t[1], base + t[2] });
 }
 
-pub noinline fn build(file: *const File, arena: std.mem.Allocator, item: Entity, transform: mapping.Mat4, reflected: bool, quality: ?Quality, precision_product: ?Entity, used_precision: *bool) !tax.Faceted {
-    @branchHint(.cold);
-    const start = @call(.never_inline, File.refAt, .{ file, item, 0 }) orelse return error.UnsupportedEntity;
-    const end = @call(.never_inline, File.refAt, .{ file, item, 4 }) orelse return error.UnsupportedEntity;
-    const depth = try context.primitive.dimension(item, 3);
-    _ = item.refIdAt(2) orelse return error.InvalidDirection;
-    const dir = mapping.strictPlacementDirection(file, item, 2, 3, .{ 0, 0, 1 }) orelse return error.InvalidDirection;
-    if (@abs(dir[2]) <= 1e-10) return error.InvalidDirection;
-    const sweep = vec.scale(dir, depth);
-    if (!mapping.derivesProfile(file, start, end) and (!context.profiles.parameterized(start) or !end.isType(start.type_name)))
-        return error.UnsupportedEntity;
-    const ends = try mapping.loftRings(file, arena, &.{ start, end }, quality, std.math.maxInt(u32) / 2);
+fn sameStoredPoint(a: tax.Point3, b: tax.Point3) bool {
+    for (0..3) |k| {
+        if (@as(f32, @floatCast(a[k])) != @as(f32, @floatCast(b[k]))) return false;
+    }
+    return true;
+}
+
+fn buildFromRings(
+    arena: std.mem.Allocator,
+    ends: [2][]const []const vec.Vec2,
+    sweep: tax.Vec3,
+    dir: tax.Vec3,
+    transform: mapping.Mat4,
+    reflected: bool,
+) !tax.Faceted {
     const a = ends[0];
     var count: usize = 0;
     for (a) |r| count += r.len;
@@ -88,19 +91,150 @@ pub noinline fn build(file: *const File, arena: std.mem.Allocator, item: Entity,
     if (reflected) for (tris.items) |*t| {
         std.mem.swap(u32, &t[1], &t[2]);
     };
-    const world_sweep = transform.transformVec(sweep);
-    for (0..2) |cap| {
-        var offset = cap * count;
-        const distance = vec.length(world_sweep);
-        const direction = if (cap == 0) world_sweep else vec.scale(world_sweep, -1);
-        for (a, rings) |r, *ring| {
-            ring.* = verts[offset..][0..r.len];
-            try context.check_caps(arena, file, precision_product, item, ring.*, direction, distance, used_precision);
-            offset += r.len;
-        }
-        if (rings.len > 1) try context.check_holes(arena, rings[0], rings[1..], direction, distance);
-    }
     return .{ .verts = verts, .tris = tris.items, .verts_are_welded = true };
+}
+
+/// Remove consecutive ring vertices whose transformed start and end endpoints
+/// both cast to the exact same binary32 coordinates.
+fn compactStoredRings(
+    arena: std.mem.Allocator,
+    ends: [2][]const []const vec.Vec2,
+    verts: []const tax.Point3,
+    count: usize,
+) !?struct { ends: [2][]const []const vec.Vec2, changed: bool } {
+    const num_rings = ends[0].len;
+    const out0 = try arena.alloc([]const vec.Vec2, num_rings);
+    const out1 = try arena.alloc([]const vec.Vec2, num_rings);
+    var changed = false;
+    var offset: usize = 0;
+    for (0..num_rings) |k| {
+        const len = ends[0][k].len;
+        const s0 = verts[offset .. offset + len];
+        const s1 = verts[count + offset .. count + offset + len];
+        const r0 = try arena.alloc(vec.Vec2, len);
+        const r1 = try arena.alloc(vec.Vec2, len);
+        var kept_idx = try arena.alloc(usize, len);
+        var n: usize = 0;
+        for (0..len) |i| {
+            if (n != 0) {
+                const prev = kept_idx[n - 1];
+                if (sameStoredPoint(s0[prev], s0[i]) and sameStoredPoint(s1[prev], s1[i])) {
+                    changed = true;
+                    continue;
+                }
+            }
+            r0[n] = ends[0][k][i];
+            r1[n] = ends[1][k][i];
+            kept_idx[n] = i;
+            n += 1;
+        }
+        if (n > 1) {
+            const first = kept_idx[0];
+            const last = kept_idx[n - 1];
+            if (sameStoredPoint(s0[first], s0[last]) and sameStoredPoint(s1[first], s1[last])) {
+                n -= 1;
+                changed = true;
+            }
+        }
+        if (n < 3) return null;
+        out0[k] = r0[0..n];
+        out1[k] = r1[0..n];
+        offset += len;
+    }
+    return .{ .ends = .{ out0, out1 }, .changed = changed };
+}
+
+pub noinline fn build(file: *const File, arena: std.mem.Allocator, item: Entity, transform: mapping.Mat4, reflected: bool, quality: ?Quality, precision_product: ?Entity, used_precision: *bool) !tax.Faceted {
+    return buildImpl(file, arena, item, transform, reflected, quality, precision_product, used_precision, null, true);
+}
+
+pub noinline fn buildWithBound(file: *const File, arena: std.mem.Allocator, item: Entity, transform: mapping.Mat4, reflected: bool, quality: ?Quality, precision_product: ?Entity, used_precision: *bool, bound_out: ?*?context.Bound) !tax.Faceted {
+    return buildImpl(file, arena, item, transform, reflected, quality, precision_product, used_precision, bound_out, true);
+}
+
+/// Exact f64 tapered operand for Boolean evaluation; skips the f32 storage
+/// screen because `poly_csg` evaluates in f64 and validates f32 storability once.
+pub noinline fn buildExact(file: *const File, arena: std.mem.Allocator, item: Entity, transform: mapping.Mat4, reflected: bool, quality: ?Quality) !tax.Faceted {
+    var unused = false;
+    return buildImpl(file, arena, item, transform, reflected, quality, null, &unused, null, false);
+}
+
+fn buildImpl(file: *const File, arena: std.mem.Allocator, item: Entity, transform: mapping.Mat4, reflected: bool, quality: ?Quality, precision_product: ?Entity, used_precision: *bool, bound_out: ?*?context.Bound, check_storage: bool) !tax.Faceted {
+    @branchHint(.cold);
+    const start = @call(.never_inline, File.refAt, .{ file, item, 0 }) orelse return error.UnsupportedEntity;
+    const end = @call(.never_inline, File.refAt, .{ file, item, 4 }) orelse return error.UnsupportedEntity;
+    const depth = try context.primitive.dimension(item, 3);
+    _ = item.refIdAt(2) orelse return error.InvalidDirection;
+    const dir = mapping.strictPlacementDirection(file, item, 2, 3, .{ 0, 0, 1 }) orelse return error.InvalidDirection;
+    if (@abs(dir[2]) <= 1e-10) return error.InvalidDirection;
+    const sweep = vec.scale(dir, depth);
+    if (!mapping.derivesProfile(file, start, end) and (!context.profiles.parameterized(start) or !end.isType(start.type_name)))
+        return error.UnsupportedEntity;
+    const raw_ends = try mapping.loftRings(file, arena, &.{ start, end }, quality, std.math.maxInt(u32) / 2);
+    const ends = [2][]const []const vec.Vec2{ raw_ends[0], raw_ends[1] };
+    const a = ends[0];
+    var count: usize = 0;
+    for (a) |r| count += r.len;
+    const built = try buildFromRings(arena, ends, sweep, dir, transform, reflected);
+    if (!check_storage) return built;
+
+    const world_sweep = transform.transformVec(sweep);
+    const distance = vec.length(world_sweep);
+    const rings = try arena.alloc([]tax.Point3, a.len);
+    const cap_check: anyerror!void = blk: {
+        for (0..2) |cap| {
+            var offset = cap * count;
+            const direction = if (cap == 0) world_sweep else vec.scale(world_sweep, -1);
+            for (a, rings) |r, *ring| {
+                ring.* = @constCast(built.verts[offset..][0..r.len]);
+                context.check_caps(arena, file, precision_product, item, ring.*, direction, distance, used_precision) catch |err| break :blk err;
+                offset += r.len;
+            }
+            if (rings.len > 1) context.check_holes(arena, rings[0], rings[1..], direction, distance) catch |err| break :blk err;
+        }
+    };
+    cap_check catch |err| {
+        if (err != error.IncompleteGeometry) return err;
+        const product = precision_product orelse return error.IncompleteGeometry;
+        _ = context.units.resolveLengthStrict(file) orelse return error.IncompleteGeometry;
+        const precision = (context.ordinary_precision(arena, file, product, item, false) catch |p_err| switch (p_err) {
+            error.InvalidContext, error.IncompleteGeometry => return error.IncompleteGeometry,
+            error.OutOfMemory => return error.OutOfMemory,
+            error.GeometryTooLarge => return error.GeometryTooLarge,
+        }) orelse return error.IncompleteGeometry;
+        // Charge every original endpoint against its binary32 cast.
+        var bound: context.Bound = .{ 0, 0, 0 };
+        for (built.verts) |p| {
+            const q: [3]f32 = .{ @floatCast(p[0]), @floatCast(p[1]), @floatCast(p[2]) };
+            context.absolute_error.cast(&bound, p, q) catch return error.IncompleteGeometry;
+        }
+        if (!context.absolute_error.within(bound, precision)) return error.IncompleteGeometry;
+        const compacted = (try compactStoredRings(arena, ends, built.verts, count)) orelse return error.IncompleteGeometry;
+        const final_solid = if (compacted.changed)
+            buildFromRings(arena, compacted.ends, sweep, dir, transform, reflected) catch |rebuild_err| switch (rebuild_err) {
+                error.OutOfMemory, error.GeometryTooLarge => return rebuild_err,
+                else => return error.IncompleteGeometry,
+            }
+        else
+            built;
+        if (rings.len > 1) {
+            var final_count: usize = 0;
+            for (compacted.ends[0]) |r| final_count += r.len;
+            for (0..2) |cap| {
+                var offset = cap * final_count;
+                const direction = if (cap == 0) world_sweep else vec.scale(world_sweep, -1);
+                for (compacted.ends[0], rings) |r, *ring| {
+                    ring.* = @constCast(final_solid.verts[offset..][0..r.len]);
+                    offset += r.len;
+                }
+                try context.check_holes(arena, rings[0], rings[1..], direction, distance);
+            }
+        }
+        used_precision.* = true;
+        if (bound_out) |out| out.* = bound;
+        return final_solid;
+    };
+    return built;
 }
 
 test "taper refuses different profiles, mirrored operators, wrong parents and collapsed caps" {
@@ -245,4 +379,38 @@ test "hollow rectangle taper rejects stadium orientation flip and oversized fill
     const quality = Quality{ .chord_error = 0.001, .max_angle = 0.2, .max_segments = 4096 };
     try std.testing.expectError(error.UnsupportedEntity, build(&file, arena.allocator(), file.byId(5).?, mapping.Mat4.identity(), false, quality, null, &used));
     try std.testing.expectError(error.InvalidDimension, build(&file, arena.allocator(), file.byId(6).?, mapping.Mat4.identity(), false, quality, null, &used));
+}
+
+test "short-side tapered extrusion compacts within declared context precision (#113)" {
+    const allocator = std.testing.allocator;
+    const source = context.step_fixture.document("IFC4", &.{
+        "#1=IFCCARTESIANPOINT((0.,0.,0.));",
+        "#2=IFCAXIS2PLACEMENT3D(#1,$,$);",
+        "#3=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#2,$);",
+        "#4=IFCDIRECTION((0.,0.,1.));",
+        "#5=IFCCARTESIANPOINT((-5.,-5.));",
+        "#6=IFCCARTESIANPOINT((5.,-5.));",
+        "#7=IFCCARTESIANPOINT((5.,4.999999));",
+        "#8=IFCCARTESIANPOINT((4.999999,5.));",
+        "#9=IFCCARTESIANPOINT((-5.,5.));",
+        "#10=IFCPOLYLINE((#5,#6,#7,#8,#9,#5));",
+        "#11=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#10);",
+        "#12=IFCCARTESIANPOINT((0.,0.));",
+        "#13=IFCCARTESIANTRANSFORMATIONOPERATOR2D($,$,#12,0.97);",
+        "#14=IFCDERIVEDPROFILEDEF(.AREA.,$,#11,#13,$);",
+        "#15=IFCEXTRUDEDAREASOLIDTAPERED(#11,$,#4,3.,#14);",
+        "#16=IFCSHAPEREPRESENTATION(#3,'Body','AdvancedSweptSolid',(#15));",
+        "#17=IFCPRODUCTDEFINITIONSHAPE($,$,(#16));",
+        "#18=IFCSLAB('short',$,$,$,$,$,#17,$,$);",
+    });
+    var file = try context.step_parser.parseBytes(allocator, source, "short-taper.ifc");
+    defer file.deinit();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var used = false;
+    var bound: ?context.absolute_error.Bound = null;
+    const mesh = try buildWithBound(&file, arena.allocator(), file.byId(15).?, mapping.Mat4.identity(), false, null, file.byId(18), &used, &bound);
+    try std.testing.expect(used);
+    try std.testing.expect(mesh.tris.len > 0);
+    try std.testing.expect(bound != null and context.absolute_error.within(bound.?, 1e-5));
 }

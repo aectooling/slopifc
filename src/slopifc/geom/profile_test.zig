@@ -850,3 +850,18 @@ test "mitred centre lines and composite extrusions retain their areas" {
         try std.testing.expectApproxEqRel(@as(f64, 0.08), try productVolume("IFC4", rows, "#25"), 1e-5);
     }
 }
+
+test "thin circular hollow duct retains valid rings at coarse curve quality (#117)" {
+    const duct =
+        \\#20=IFCCIRCLEHOLLOWPROFILEDEF(.AREA.,$,$,0.2,0.002);
+        \\#21=IFCEXTRUDEDAREASOLID(#20,$,#1,2.);
+    ;
+    var file = try parser.parseBytes(a, product("IFC4", duct, "#21"), "duct.ifc");
+    defer file.deinit();
+    for ([_]f64{ 0.0002, 0.001, 0.005 }) |chord| {
+        var report: diag.Report = .{ .mode = .strict };
+        var result = try native.buildSelectedReportedQuality(a, &file, scope, null, null, &report, .{ .chord_error_metres = chord, .max_angle_radians = 0.8, .max_segments = 4096 });
+        defer result.render_storage.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), result.render.instance_count);
+    }
+}

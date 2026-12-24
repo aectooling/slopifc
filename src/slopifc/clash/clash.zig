@@ -8,7 +8,7 @@ const Box = types.Box;
 pub const Scene = struct { meshes: []const types.Mesh, products: []const types.Product, excluded: exclusions.Index };
 pub const Result = struct { rows: []report.Finding, partial: bool, work: u64, excluded_pairs: u64 = 0 };
 const ElementKey = struct { ma: u32, mb: u32, a: u64, b: u64 };
-noinline fn shape(s: Scene, p: types.Product, origin: types.V, trees: []?Tree, comps: []?narrow.Components, arena: std.mem.Allocator, c: *types.Control) !narrow.Shape {
+noinline fn shape(s: Scene, p: types.Product, origin: types.V, trees: []?Tree, comps: []?narrow.Components, closed: []u8, arena: std.mem.Allocator, c: *types.Control) !narrow.Shape {
     const mesh = s.meshes[p.geometry];
     const n = mesh.indices.len / 3;
     if (n >= 16 and trees[p.geometry] == null) {
@@ -21,7 +21,7 @@ noinline fn shape(s: Scene, p: types.Product, origin: types.V, trees: []?Tree, c
     }
     var matrix = p.matrix;
     matrix.offset += p.origin - origin;
-    return .{ .mesh = mesh, .m = matrix, .tree = trees[p.geometry], .flipped = matrix.determinant() < 0, .comps_slot = &comps[p.geometry], .cache_alloc = arena };
+    return .{ .mesh = mesh, .m = matrix, .tree = trees[p.geometry], .flipped = matrix.determinant() < 0, .comps_slot = &comps[p.geometry], .closed_slot = &closed[p.geometry], .cache_alloc = arena };
 }
 // Allocators are job-owned. Scratch dies on return. The result and its UUIDs
 // live in the caller's result arena.
@@ -35,6 +35,8 @@ pub noinline fn run(result: std.mem.Allocator, scratch: std.mem.Allocator, s: Sc
     @memset(trees, null);
     const comps = try alloc.alloc(?narrow.Components, s.meshes.len);
     @memset(comps, null);
+    const closed = try alloc.alloc(u8, s.meshes.len);
+    @memset(closed, 0);
     const boxes = try alloc.alloc(Box, s.products.len);
     var origin: types.V = @splat(types.inf);
     for (s.products) |p| origin = @min(origin, p.origin);
@@ -91,8 +93,8 @@ pub noinline fn run(result: std.mem.Allocator, scratch: std.mem.Allocator, s: Sc
                 const swap = prod.model > other.model or (prod.model == other.model and prod.id > other.id);
                 const a = if (swap) other else prod;
                 const b = if (swap) prod else other;
-                const sa = try shape(s, a, origin, trees, comps, alloc, c);
-                const sb = try shape(s, b, origin, trees, comps, alloc, c);
+                const sa = try shape(s, a, origin, trees, comps, closed, alloc, c);
+                const sb = try shape(s, b, origin, trees, comps, closed, alloc, c);
                 const h = try narrow.inspect(scratch, sa, sb, c);
                 const hard = h.depth > 0 and h.depth >= c.req.hard_tolerance_m;
                 const kind: report.Kind = if (hard and c.req.flags & 1 != 0) .hard else if (!hard and h.closest.sq < limit) .clearance else continue;

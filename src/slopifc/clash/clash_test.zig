@@ -195,3 +195,130 @@ test "six independently coloured faces retain containment of an inner cube" {
     try std.testing.expectEqual(1, result.rows.len);
     try std.testing.expect(result.rows[0].containment);
 }
+
+test "open surface flush on bent block has no hard clash, while piercing sheet detects (#135)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]f32{ 0, 1, -1, -3 }) |bend| {
+        const block_v = [_]f32{
+            0, 0, 0, 1, 0, 0,        2, 0, 0, 0, 1, 0, 1, 1, 0,        2, 1, 0,
+            0, 0, 1, 1, 0, 1 + bend, 2, 0, 1, 0, 1, 1, 1, 1, 1 + bend, 2, 1, 1,
+        };
+        const block_i = [_]u32{
+            0, 4, 1, 0, 3, 4,  1, 5, 2, 1, 4,  5,
+            6, 7, 10, 6, 10, 9, 7, 8, 11, 7, 11, 10,
+            0, 1, 7, 0, 7, 6,  1, 2, 8, 1, 8,  7,
+            4, 3, 9, 4, 9, 10, 5, 4, 10, 5, 10, 11,
+            3, 0, 6, 3, 6, 9,  2, 5, 11, 2, 11, 8,
+        };
+        const sheet_v = [_]f32{
+            0, 0, 1, 1, 0, 1 + bend, 2, 0, 1, 0, 1, 1, 1, 1, 1 + bend, 2, 1, 1,
+        };
+        const sheet_i = [_]u32{ 0, 1, 4, 0, 4, 3, 1, 2, 5, 1, 5, 4 };
+        const lo_z: f64 = @min(@as(f64, 0), @as(f64, 1 + bend));
+        const hi_z: f64 = @max(@as(f64, 1), @as(f64, 1 + bend));
+        const block_m = t.Mesh{ .vertices = &block_v, .indices = &block_i, .stride = 3, .bounds = .{ .lo = .{ 0, 0, lo_z }, .hi = .{ 2, 1, hi_z } } };
+        const sheet_m = t.Mesh{ .vertices = &sheet_v, .indices = &sheet_i, .stride = 3, .bounds = .{ .lo = .{ 0, 0, @min(1.0, 1.0 + bend) }, .hi = .{ 2, 1, hi_z } } };
+        var p2 = product(2, 0);
+        p2.geometry = 1;
+        var control = t.Control{ .req = .{ .hard_tolerance_m = 0 } };
+        const flush = try engine.run(a, std.testing.allocator, .{ .products = &.{ product(1, 0), p2 }, .meshes = &.{ block_m, sheet_m }, .excluded = .{} }, &control);
+        try std.testing.expectEqual(@as(usize, 0), flush.rows.len);
+    }
+    // A single open sheet slicing straight through the middle of the unit cube must still detect.
+    const cut_v = [_]f32{ -0.5, -0.5, 0.5, 1.5, -0.5, 0.5, 1.5, 1.5, 0.5, -0.5, 1.5, 0.5 };
+    const cut_i = [_]u32{ 0, 1, 2, 0, 2, 3 };
+    const cut_m = t.Mesh{ .vertices = &cut_v, .indices = &cut_i, .stride = 3, .bounds = .{ .lo = .{ -0.5, -0.5, 0.5 }, .hi = .{ 1.5, 1.5, 0.5 } } };
+    var p_cut = product(2, 0);
+    p_cut.geometry = 1;
+    var control = t.Control{ .req = .{ .hard_tolerance_m = 0.001 } };
+    const pierced = try engine.run(a, std.testing.allocator, .{ .products = &.{ product(1, 0), p_cut }, .meshes = &.{ mesh, cut_m }, .excluded = .{} }, &control);
+    try std.testing.expectEqual(@as(usize, 1), pierced.rows.len);
+    try std.testing.expect(pierced.rows[0].penetration_depth_m >= 0.24);
+}
+
+test "touching sloped boxes and bend-edge contact reject grazing spikes (#251, #259)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // #251: rafter flush under sloped board across tilted frame.
+    const slope: f64 = 0.4;
+    const cos = 1.0 / @sqrt(1.0 + slope * slope);
+    const sin = slope * cos;
+    var board = product(1, 0);
+    board.matrix.cols = .{ .{ 4 * cos, 0, 4 * sin }, .{ 0, 1, 0 }, .{ -0.03 * sin, 0, 0.03 * cos } };
+    var rafter = product(2, 0);
+    rafter.matrix.cols = .{ .{ 4 * cos, 0, 4 * sin }, .{ 0, 0.08, 0 }, .{ -0.16 * sin, 0, 0.16 * cos } };
+    rafter.matrix.offset = .{ 0.16 * sin, 0.4, -0.16 * cos };
+    var ctrl = t.Control{ .req = .{ .hard_tolerance_m = 0 } };
+    const r251 = try engine.run(a, std.testing.allocator, .{ .products = &.{ board, rafter }, .meshes = &.{mesh}, .excluded = .{} }, &ctrl);
+    for (r251.rows) |row| try std.testing.expect(row.penetration_depth_m <= 1e-4);
+
+    // #259: 6 m house sunk 1 mm into level ground bounded by rising slopes on both sides.
+    for ([_]f32{ 0.01, 0.05, 0.1, 0.2 }) |s| {
+        const z = 5 * s;
+        // Extrude 8-vertex 2D cross-section along Y=[0, 9] with Z up.
+        const g_v = [_]f32{
+            -5, 0, z - 0.15, 0, 0, -0.15, 6, 0, -0.15, 11, 0, z - 0.15, 11, 0, z, 6, 0, 0, 0, 0, 0, -5, 0, z,
+            -5, 9, z - 0.15, 0, 9, -0.15, 6, 9, -0.15, 11, 9, z - 0.15, 11, 9, z, 6, 9, 0, 0, 9, 0, -5, 9, z,
+        };
+        const g_i = [_]u32{
+            // front cap (y=0, outward -Y)
+            0, 1, 6, 0, 6, 7, 1, 2, 5, 1, 5, 6, 2, 3, 4, 2, 4, 5,
+            // back cap (y=9, outward +Y)
+            8, 14, 9, 8, 15, 14, 9, 13, 10, 9, 14, 13, 10, 12, 11, 10, 13, 12,
+            // side ring
+            0, 8, 9, 0, 9, 1, 1, 9, 10, 1, 10, 2, 2, 10, 11, 2, 11, 3, 3, 11, 12, 3, 12, 4,
+            4, 12, 13, 4, 13, 5, 5, 13, 14, 5, 14, 6, 6, 14, 15, 6, 15, 7, 7, 15, 8, 7, 8, 0,
+        };
+        const ground_m = t.Mesh{ .vertices = &g_v, .indices = &g_i, .stride = 3, .bounds = .{ .lo = .{ -5, 0, -0.15 }, .hi = .{ 11, 9, z } } };
+        var ground_p = product(1, 0);
+        ground_p.geometry = 0;
+        var house_p = product(2, 0);
+        house_p.geometry = 1;
+        house_p.matrix.cols = .{ .{ 6, 0, 0 }, .{ 0, 7, 0 }, .{ 0, 0, 3 } };
+        house_p.matrix.offset = .{ 0, 1, -0.001 };
+        var c259 = t.Control{ .req = .{ .hard_tolerance_m = 0 } };
+        const res = try engine.run(a, std.testing.allocator, .{ .products = &.{ ground_p, house_p }, .meshes = &.{ ground_m, mesh }, .excluded = .{} }, &c259);
+        try std.testing.expectEqual(@as(usize, 1), res.rows.len);
+        try std.testing.expectApproxEqAbs(@as(f64, 0.001), res.rows[0].penetration_depth_m, 5e-5);
+    }
+}
+
+test "nearer-child-first surface distance stays well within work budget on large grids (#132)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const n: usize = 32;
+    const m: usize = n + 1;
+    var verts = try a.alloc(f32, 3 * 2 * m * m);
+    var v_idx: usize = 0;
+    for ([_]f32{ 0, -5 }) |z| {
+        for (0..m) |i| for (0..m) |j| {
+            verts[v_idx] = @floatFromInt(i);
+            verts[v_idx + 1] = @floatFromInt(j);
+            verts[v_idx + 2] = z;
+            v_idx += 3;
+        };
+    }
+    var idx_list: std.ArrayList(u32) = .empty;
+    const at = struct {
+        fn f(i: usize, j: usize, low: usize) u32 {
+            return @intCast(i * m + j + low * m * m);
+        }
+    }.f;
+    for (0..n) |i| for (0..n) |j| {
+        try idx_list.appendSlice(a, &.{ at(i, j, 0), at(i + 1, j, 0), at(i + 1, j + 1, 0), at(i, j, 0), at(i + 1, j + 1, 0), at(i, j + 1, 0) });
+        try idx_list.appendSlice(a, &.{ at(i + 1, j + 1, 1), at(i + 1, j, 1), at(i, j, 1), at(i, j + 1, 1), at(i + 1, j + 1, 1), at(i, j, 1) });
+    };
+    const ground_m = t.Mesh{ .vertices = verts, .indices = idx_list.items, .stride = 3, .bounds = .{ .lo = .{ 0, 0, -5 }, .hi = .{ @floatFromInt(n), @floatFromInt(n), 0 } } };
+    var pile = product(2, 0);
+    pile.geometry = 1;
+    pile.matrix.cols = .{ .{ 0.5, 0, 0 }, .{ 0, 0.5, 0 }, .{ 0, 0, 2 } };
+    pile.matrix.offset = .{ 16, 16, -1 };
+    var c132 = t.Control{ .req = .{ .flags = 33, .work_budget = 250_000 } };
+    const res = try engine.run(a, std.testing.allocator, .{ .products = &.{ product(1, 0), pile }, .meshes = &.{ ground_m, mesh }, .excluded = .{} }, &c132);
+    try std.testing.expectEqual(@as(usize, 1), res.rows.len);
+    try std.testing.expect(c132.work < 250_000);
+}

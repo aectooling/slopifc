@@ -489,6 +489,7 @@ fn metadata(handle: u32, borrow: ?*pin.Borrow, sem: ?*const abi.SemanticIndexDes
     var fills: std.ArrayList([2]u64) = .empty;
     var parents: IdMap = .{};
     var spatial: IdMap = .{};
+    var types_map: IdMap = .{};
     const row_ids = try a.alloc(u64, if (sem != null) info.slot_high_water else 0);
     @memset(row_ids, 0);
     for (0..if (borrow) |v| v.slotBound() else info.slot_high_water) |i| {
@@ -511,18 +512,26 @@ fn metadata(handle: u32, borrow: ?*pin.Borrow, sem: ?*const abi.SemanticIndexDes
         const fill = classIs(cls, "IFCRELFILLSELEMENT");
         const agg = classIs(cls, "IFCRELAGGREGATES");
         const contained = classIs(cls, "IFCRELCONTAINEDINSPATIALSTRUCTURE");
+        const by_type = classIs(cls, "IFCRELDEFINESBYTYPE");
         const sem_spatial = sem != null and (sem.?.feature_flags & abi.semantic_feature_spatial) != 0;
         const sem_agg = sem != null and (sem.?.feature_flags & abi.semantic_feature_aggregate) != 0;
-        if ((sem_agg and agg) or (sem_spatial and contained)) continue;
-        if (!path and !general and !voids and !fill and !agg and !contained) continue;
+        const sem_type = sem != null and (sem.?.feature_flags & abi.semantic_feature_type) != 0;
+        if ((sem_agg and agg) or (sem_spatial and contained) or (sem_type and by_type)) continue;
+        if (!path and !general and !voids and !fill and !agg and !contained and !by_type) continue;
         const l = attr(line, if (path or general) 5 else 4) orelse continue;
         const r = attr(line, if (path or general) 6 else 5) orelse continue;
-        if (agg or contained) {
+        if (agg or contained or by_type) {
             const list = if (agg) r else l;
             var refs = list.refs() catch continue;
             while (try refs.next()) |child| {
                 try c.tick();
-                if (agg) try parents.put(a, child, l.ref) else try spatial.put(a, child, r.ref);
+                if (agg) {
+                    try parents.put(a, child, l.ref);
+                } else if (contained) {
+                    try spatial.put(a, child, r.ref);
+                } else {
+                    try types_map.put(a, child, r.ref);
+                }
             }
             continue;
         }
@@ -539,6 +548,7 @@ fn metadata(handle: u32, borrow: ?*pin.Borrow, sem: ?*const abi.SemanticIndexDes
             for (offsets[i]..offsets[i + 1]) |k| {
                 try c.tick();
                 switch (kinds[k]) {
+                    3 => try types_map.put(a, row_ids[subject], row_ids[targets[k]]),
                     4 => try spatial.put(a, row_ids[subject], row_ids[targets[k]]),
                     5 => try parents.put(a, row_ids[subject], row_ids[targets[k]]),
                     else => {},
@@ -568,7 +578,31 @@ fn metadata(handle: u32, borrow: ?*pin.Borrow, sem: ?*const abi.SemanticIndexDes
         p.guid = (attr(row.line, 0) orelse continue).payload;
         p.name = if (attr(row.line, 2)) |v| v.payload else "";
         p.ifc_class = row.cls;
-        p.physical = !nonPhysical(row.cls);
+        const provision_void = blk: {
+            if (!classIs(row.cls, "IFCBUILDINGELEMENTPROXY")) break :blk false;
+            const predef = attr(row.line, 8);
+            const predef_text = if (predef) |v| std.mem.trim(u8, v.payload, ".") else "";
+            if (std.ascii.eqlIgnoreCase(predef_text, "PROVISIONFORVOID")) break :blk true;
+            if (predef_text.len == 0 or std.mem.eql(u8, predef_text, "$") or
+                std.ascii.eqlIgnoreCase(predef_text, "USERDEFINED") or std.ascii.eqlIgnoreCase(predef_text, "NOTDEFINED"))
+            {
+                if (attr(row.line, 4)) |obj| if (std.ascii.eqlIgnoreCase(obj.payload, "PROVISIONFORVOID")) break :blk true;
+            }
+            if (types_map.get(p.id)) |type_id| if (rows.get(type_id)) |tr| {
+                if (classIs(tr.cls, "IFCBUILDINGELEMENTPROXYTYPE")) {
+                    const ty_predef = attr(tr.line, 9);
+                    const ty_text = if (ty_predef) |v| std.mem.trim(u8, v.payload, ".") else "";
+                    if (std.ascii.eqlIgnoreCase(ty_text, "PROVISIONFORVOID")) break :blk true;
+                    if (ty_text.len == 0 or std.mem.eql(u8, ty_text, "$") or
+                        std.ascii.eqlIgnoreCase(ty_text, "USERDEFINED") or std.ascii.eqlIgnoreCase(ty_text, "NOTDEFINED"))
+                    {
+                        if (attr(tr.line, 8)) |el| if (std.ascii.eqlIgnoreCase(el.payload, "PROVISIONFORVOID")) break :blk true;
+                    }
+                }
+            };
+            break :blk false;
+        };
+        p.physical = !nonPhysical(row.cls) and !provision_void;
         var cur = p.id;
         var storey = spatial.get(cur);
         var steps: usize = 0;

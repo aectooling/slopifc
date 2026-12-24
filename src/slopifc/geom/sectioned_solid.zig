@@ -230,6 +230,8 @@ const Loft = struct {
     path: Path,
     quality: ?Quality,
     chord: f64,
+    unit_scale: f64,
+    anchor: V = .{ 0, 0, 0 },
     vertices: std.ArrayListUnmanaged(V) = .empty,
     segments: usize = 0,
     steps_per_unit: f64 = 0,
@@ -245,32 +247,56 @@ const Loft = struct {
         for (vertices, points) |*point, p| point.* = basis.transformPoint(.{ 0, p[0], p[1] });
     }
 
-    fn ringCoordScale(points: []const P, basis: Frame) f64 {
-        var scale: f64 = @max(@abs(basis.m[3]), @max(@abs(basis.m[7]), @abs(basis.m[11])));
+    fn ringLocalScale(points: []const P, basis: Frame, anchor: V) f64 {
+        const o = vec.sub(basis.transformPoint(.{ 0, 0, 0 }), anchor);
+        var scale: f64 = @max(@abs(o[0]), @max(@abs(o[1]), @abs(o[2])));
         for (points) |p| {
-            const v = basis.transformPoint(.{ 0, p[0], p[1] });
+            const v = vec.sub(basis.transformPoint(.{ 0, p[0], p[1] }), anchor);
             scale = @max(scale, @max(@abs(v[0]), @max(@abs(v[1]), @abs(v[2]))));
         }
         return scale;
     }
 
+    fn smoothFrames(a: Frame, b: Frame) bool {
+        const ax = a.transformVec(.{ 1, 0, 0 });
+        const bx = b.transformVec(.{ 1, 0, 0 });
+        const az = a.transformVec(.{ 0, 0, 1 });
+        const bz = b.transformVec(.{ 0, 0, 1 });
+        return vec.dot(ax, bx) >= 1.0 - 1e-6 and vec.dot(az, bz) >= 1.0 - 1e-6;
+    }
+
     fn interval(self: *Loft, left: Section, right: Section, lf: Frame, rf: Frame, pending: *[]const f64) !void {
         var last = left;
         var frame0 = lf;
-        const right_scale = ringCoordScale(right.points, rf);
+        const right_scale = ringLocalScale(right.points, rf, self.anchor);
+        const max_gap = if (self.chord > 0) 0.5 * self.chord else 0.00025 / self.unit_scale;
         while (pending.len != 0) {
             const station = pending.*[0];
-            const coord_scale = @max(ringCoordScale(last.points, frame0), right_scale);
-            const f32_gap = 4 * @import("render_tolerance.zig").step(coord_scale);
-            const slack = @max(1e-11 * @max(1, @abs(station)), f32_gap);
-            if (station >= right.station - slack) break;
+            const tiny = 1e-11 * @max(1, @abs(station));
+            if (station >= right.station - tiny) break;
+            if (station <= last.station + tiny) {
+                pending.* = pending.*[1..];
+                continue;
+            }
+            const local_scale = @max(ringLocalScale(last.points, frame0, self.anchor), right_scale);
+            const f32_gap = @min(4 * @import("render_tolerance.zig").step(local_scale), max_gap);
+            const slack = @max(tiny, f32_gap);
+            const frame1 = try self.frame(station);
+            // Skip smooth-join slivers that would collapse in localized f32
+            // storage, while preserving genuine alignment bends and kinks.
+            if (station <= last.station + slack and smoothFrames(frame0, frame1)) {
+                pending.* = pending.*[1..];
+                continue;
+            }
+            if (station >= right.station - slack and smoothFrames(frame1, rf)) {
+                pending.* = pending.*[1..];
+                continue;
+            }
             pending.* = pending.*[1..];
-            if (station <= last.station + slack) continue;
             const fraction = (station - left.station) / (right.station - left.station);
             const points = try self.a.alloc(P, left.points.len);
             for (points, left.points, right.points) |*v, p, q| v.* = .{ p[0] + fraction * (q[0] - p[0]), p[1] + fraction * (q[1] - p[1]) };
             const next = Section{ .station = station, .points = points };
-            const frame1 = try self.frame(station);
             try self.span(last, next, frame0, frame1, 0);
             last = next;
             frame0 = frame1;
@@ -453,7 +479,8 @@ fn buildLoft(file: *const parser.IfcFile, a: A, original: Path, areas: []const E
         for (try following.addManyAsSlice(a, ring.len), 1..) |*next, j| next.* = @intCast(base + j % ring.len);
     }
     const n = following.items.len;
-    var loft = Loft{ .work = work, .a = a, .file = file, .path = path, .quality = quality, .chord = chord };
+    const unit_scale = units.resolveLength(file).scale_to_metres;
+    var loft = Loft{ .work = work, .a = a, .file = file, .path = path, .quality = quality, .chord = chord, .unit_scale = unit_scale };
     var fans: std.ArrayListUnmanaged(u16) = .empty;
     var pending: []const f64 = if (path == .alignment) try breakpoints(file, a, path.alignment) else &.{};
     // Alignment lookup scans segment lists on each frame evaluation.
@@ -474,6 +501,7 @@ fn buildLoft(file: *const parser.IfcFile, a: A, original: Path, areas: []const E
         const frame = try loft.frame(current.station);
         if (i == 0) {
             first_frame = frame;
+            loft.anchor = frame.transformPoint(.{ 0, 0, 0 });
             try loft.addSection(current.points, frame);
         } else {
             if (prev.station >= current.station) return error.MalformedGeometry;
@@ -1034,4 +1062,117 @@ test "linear cant interpolates lift and rail height difference across a clothoid
     const solid = try buildTest(&file, arena.allocator(), file.byId(26).?, null);
     try std.testing.expect(solid.verts.len > 12);
     try std.testing.expectEqual(2 * solid.verts.len - 4, solid.tris.len);
+}
+
+test "map-coordinate alignment bend, 6-decimal cant lift, IfcLine cant interpolation, and polynomial constant terms (#264, #114, #115, #153)" {
+    const fixture = @import("../testing/step_fixture.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // #264: bend 0.05 m after start at map coordinates (500000, 6000000, 100) must not drop the bend ring.
+    const bend_text = fixture.document("IFC4X3_ADD2", &.{
+        "#1=IFCCARTESIANPOINT((0.,0.));",
+        "#2=IFCDIRECTION((1.,0.));",
+        "#3=IFCVECTOR(#2,1.);",
+        "#4=IFCLINE(#1,#3);",
+        "#5=IFCCARTESIANPOINT((500000.,6000000.));",
+        "#6=IFCAXIS2PLACEMENT2D(#5,#2);",
+        "#7=IFCCURVESEGMENT(.CONTINUOUS.,#6,IFCLENGTHMEASURE(0.),IFCLENGTHMEASURE(10.),#4);",
+        "#8=IFCCARTESIANPOINT((500010.,6000000.));",
+        "#9=IFCDIRECTION((0.9987502603949663,0.04997916927067833));",
+        "#10=IFCAXIS2PLACEMENT2D(#8,#9);",
+        "#11=IFCCURVESEGMENT(.DISCONTINUOUS.,#10,IFCLENGTHMEASURE(0.),IFCLENGTHMEASURE(10.),#4);",
+        "#12=IFCCOMPOSITECURVE((#7,#11),.F.);",
+        "#13=IFCCARTESIANPOINT((0.,100.));",
+        "#14=IFCAXIS2PLACEMENT2D(#13,#2);",
+        "#15=IFCCURVESEGMENT(.DISCONTINUOUS.,#14,IFCLENGTHMEASURE(0.),IFCLENGTHMEASURE(20.),#4);",
+        "#16=IFCGRADIENTCURVE((#15),.F.,#12,$);",
+        "#17=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(9.95),$,$,$,#16);",
+        "#18=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(15.),$,$,$,#16);",
+        "#19=IFCAXIS2PLACEMENTLINEAR(#17,$,$);",
+        "#20=IFCAXIS2PLACEMENTLINEAR(#18,$,$);",
+        "#21=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.4,0.2);",
+        "#22=IFCSECTIONEDSOLIDHORIZONTAL(#16,(#21,#21),(#19,#20));",
+    });
+    var bend_file = try parser.parseBytes(std.testing.allocator, bend_text, "bend264.ifc");
+    defer bend_file.deinit();
+    const bend_solid = try buildTest(&bend_file, a, bend_file.byId(22).?, null);
+    try std.testing.expect(bend_solid.verts.len >= 12);
+
+    // #114: 6-decimal clothoid cant lift & direction tolerance.
+    const cant114_text = fixture.document("IFC4X3_ADD2", &.{
+        "#1=IFCCARTESIANPOINT((0.,0.));",
+        "#2=IFCAXIS2PLACEMENT2D(#1,$);",
+        "#3=IFCDIRECTION((1.,0.));",
+        "#4=IFCVECTOR(#3,1.);",
+        "#5=IFCLINE(#1,#4);",
+        "#6=IFCCURVESEGMENT(.CONTINUOUS.,#2,IFCLENGTHMEASURE(0.),IFCLENGTHMEASURE(20.),#5);",
+        "#7=IFCCOMPOSITECURVE((#6),.F.);",
+        "#8=IFCGRADIENTCURVE((#6),.F.,#7,$);",
+        "#9=IFCCLOTHOID(#2,100.);",
+        "#10=IFCCARTESIANPOINT((0.,0.,0.));",
+        "#11=IFCDIRECTION((1.,0.009999,0.));",
+        "#12=IFCDIRECTION((0.,0.,1.));",
+        "#13=IFCAXIS2PLACEMENT3D(#10,#12,#11);",
+        "#14=IFCCURVESEGMENT(.CONTINUOUS.,#13,IFCLENGTHMEASURE(0.),IFCLENGTHMEASURE(10.),#9);",
+        "#15=IFCCARTESIANPOINT((10.,0.100001,0.));",
+        "#16=IFCDIRECTION((0.,0.2,0.979796));",
+        "#17=IFCDIRECTION((1.,0.,0.));",
+        "#18=IFCAXIS2PLACEMENT3D(#15,#16,#17);",
+        "#19=IFCCURVESEGMENT(.DISCONTINUOUS.,#18,IFCLENGTHMEASURE(0.),IFCLENGTHMEASURE(10.),#5);",
+        "#20=IFCSEGMENTEDREFERENCECURVE((#14,#19),.F.,#8,$);",
+    });
+    var file114 = try parser.parseBytes(std.testing.allocator, cant114_text, "cant114.ifc");
+    defer file114.deinit();
+    const mid114 = axis.curveFrame(&file114, file114.byId(20).?, 5).?;
+    try std.testing.expectApproxEqAbs(@as(f64, 0.1), mid114.m[6], 1e-4);
+
+    // #115: IfcLine parent curve with continuous transition interpolates roll and lift linearly.
+    const cant115_text = fixture.document("IFC4X3_ADD2", &.{
+        "#1=IFCCARTESIANPOINT((0.,0.));",
+        "#2=IFCAXIS2PLACEMENT2D(#1,$);",
+        "#3=IFCDIRECTION((1.,0.));",
+        "#4=IFCVECTOR(#3,1.);",
+        "#5=IFCLINE(#1,#4);",
+        "#6=IFCCURVESEGMENT(.CONTINUOUS.,#2,IFCLENGTHMEASURE(0.),IFCLENGTHMEASURE(20.),#5);",
+        "#7=IFCCOMPOSITECURVE((#6),.F.);",
+        "#8=IFCGRADIENTCURVE((#6),.F.,#7,$);",
+        "#10=IFCCARTESIANPOINT((0.,0.,0.));",
+        "#11=IFCDIRECTION((1.,0.006,0.));",
+        "#12=IFCDIRECTION((0.,0.,1.));",
+        "#13=IFCAXIS2PLACEMENT3D(#10,#12,#11);",
+        "#14=IFCCURVESEGMENT(.CONTINUOUS.,#13,IFCLENGTHMEASURE(0.),IFCLENGTHMEASURE(10.),#5);",
+        "#15=IFCCARTESIANPOINT((10.,0.06,0.));",
+        "#16=IFCDIRECTION((0.,0.12,0.9927738916792685));",
+        "#17=IFCDIRECTION((1.,0.,0.));",
+        "#18=IFCAXIS2PLACEMENT3D(#15,#16,#17);",
+        "#19=IFCCURVESEGMENT(.DISCONTINUOUS.,#18,IFCLENGTHMEASURE(0.),IFCLENGTHMEASURE(10.),#5);",
+        "#20=IFCSEGMENTEDREFERENCECURVE((#14,#19),.F.,#8,$);",
+    });
+    var file115 = try parser.parseBytes(std.testing.allocator, cant115_text, "cant115.ifc");
+    defer file115.deinit();
+    const mid115 = axis.curveFrame(&file115, file115.byId(20).?, 5).?;
+    try std.testing.expectApproxEqAbs(@as(f64, 0.03), mid115.m[11], 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.06), mid115.m[6], 1e-12);
+
+    // #153: IfcPolynomialCurve with non-zero constant term y[0] = 10.0 produces identical crest.
+    const poly153_text = fixture.document("IFC4X3_ADD2", &.{
+        "#1=IFCCARTESIANPOINT((0.,0.));",
+        "#2=IFCAXIS2PLACEMENT2D(#1,$);",
+        "#3=IFCDIRECTION((1.,0.));",
+        "#4=IFCVECTOR(#3,1.);",
+        "#5=IFCLINE(#1,#4);",
+        "#6=IFCCURVESEGMENT(.CONTINUOUS.,#2,IFCLENGTHMEASURE(0.),IFCLENGTHMEASURE(50.),#5);",
+        "#7=IFCCOMPOSITECURVE((#6),.F.);",
+        "#8=IFCPOLYNOMIALCURVE(#2,(0.,1.),(10.,0.02,-0.0004),$);",
+        "#9=IFCDIRECTION((1.,0.02));",
+        "#10=IFCAXIS2PLACEMENT2D(#1,#9);",
+        "#11=IFCCURVESEGMENT(.CONTINUOUS.,#10,IFCLENGTHMEASURE(0.),IFCLENGTHMEASURE(50.0033331333619),#8);",
+        "#12=IFCGRADIENTCURVE((#11),.F.,#7,$);",
+    });
+    var file153 = try parser.parseBytes(std.testing.allocator, poly153_text, "poly153.ifc");
+    defer file153.deinit();
+    const crest153 = axis.curveFrame(&file153, file153.byId(12).?, 25).?;
+    try std.testing.expectApproxEqAbs(@as(f64, 0.25), crest153.m[11], 1e-10);
 }

@@ -14,9 +14,12 @@ const Argument = @import("../parser/entity_instance.zig").Argument;
 const quality_mod = @import("curve_quality.zig");
 const Point = [3]f64;
 const I = rounding.Interval;
-const max_points = 256;
+pub const stack_points = 256;
+pub const max_points = 4096;
 const max_rings = 17;
-const max_triangles = 4 * max_points + 4 * (max_rings - 1) - 4;
+const stack_triangles = 4 * stack_points + 4 * (max_rings - 1) - 4;
+const stack_cap_triangles = stack_points + 2 * (max_rings - 1) - 2;
+pub const max_triangles = 4 * max_points + 4 * (max_rings - 1) - 4;
 
 pub const Witness = struct {
     /// Original ordered rings; endpoints use interleaved base/top indices.
@@ -340,19 +343,31 @@ fn verifyFaceData(comptime metric: bool, comptime role: enum { full, side, paire
         return (omitted[0] + 2) % 4 == omitted[1];
     }
 
-    var source: [max_points]Point = undefined;
-    var output: [max_points][3]I = undefined;
-    var source_ids: [max_points]u64 = undefined;
-    var local: [2 * max_points]u32 = undefined;
-    @memset(local[0 .. 2 * witness.n], std.math.maxInt(u32));
     if (globals.len > max_points) return false;
+    const heap = witness.n > stack_points;
+    var stack_source: [stack_points]Point = undefined;
+    var stack_output: [stack_points][3]I = undefined;
+    var stack_source_ids: [stack_points]u64 = undefined;
+    var stack_local: [2 * stack_points]u32 = undefined;
+    const source = if (!heap) stack_source[0..globals.len] else try a.alloc(Point, globals.len);
+    defer if (heap) a.free(source);
+    const output = if (!heap) stack_output[0..globals.len] else try a.alloc([3]I, globals.len);
+    defer if (heap) a.free(output);
+    const source_ids = if (!heap) stack_source_ids[0..globals.len] else try a.alloc(u64, globals.len);
+    defer if (heap) a.free(source_ids);
+    const local = if (!heap) stack_local[0 .. 2 * witness.n] else try a.alloc(u32, 2 * witness.n);
+    defer if (heap) a.free(local);
+    @memset(local, std.math.maxInt(u32));
     for (globals, 0..) |id, i| {
         source[i] = witness.source[id];
         output[i] = possible[id];
         source_ids[i] = id;
         local[id] = @intCast(i);
     }
-    var triangles: [max_points + 2 * (max_rings - 1) - 2][3]u32 = undefined;
+    const max_cap_tris = globals.len + 2 * (max_rings - 1) - 2;
+    var stack_tris: [stack_cap_triangles][3]u32 = undefined;
+    const triangles = if (max_cap_tris <= stack_cap_triangles) stack_tris[0..max_cap_tris] else try a.alloc([3]u32, max_cap_tris);
+    defer if (max_cap_tris > stack_cap_triangles) a.free(triangles);
     var nt: usize = 0;
     for (selected) |ti| {
         const raw = indices[3 * @as(usize, ti) ..][0..3];
@@ -376,7 +391,9 @@ fn verifyFaceData(comptime metric: bool, comptime role: enum { full, side, paire
     const want_pos = normal[drop] > 0;
     const e0 = witness.source_error[ax0];
     const e1 = witness.source_error[ax1];
-    var src_proj: [max_points][2]I = undefined;
+    var stack_src_proj: [stack_points][2]I = undefined;
+    const src_proj = if (!heap) stack_src_proj[0..globals.len] else try a.alloc([2]I, globals.len);
+    defer if (heap) a.free(src_proj);
     var src_ordered = true;
     if (!metric or (e0 == 0 and e1 == 0)) {
         for (0..globals.len) |i| {
@@ -720,8 +737,7 @@ pub fn boundsStoredPrism(a: std.mem.Allocator, fields: []const f32, indices: []c
     defer a.free(points);
     for (points, 0..) |*point, i| for (point, fields[3 * i ..][0..3]) |*out, value| {
         if (!std.math.isFinite(value)) return false;
-        const again = @abs(@as(f64, value)) * 0x1p-23;
-        out.* = .{ .low = value - again, .high = value + again };
+        out.* = frame.exact(value);
     };
     return boundsProducedPrism(a, points, indices, 0);
 }
@@ -807,19 +823,25 @@ fn verifySweepData(comptime metric: bool, a: std.mem.Allocator, witness: *const 
     }
     if (metric and !(low_source < high_source)) return false;
     comptime std.debug.assert(max_triangles <= std.math.maxInt(u16));
-    var pending_ids: [max_triangles]u16 = undefined;
-    const selected = pending_ids[0..nt];
+    const heap = n > stack_points;
+    var stack_pending: [stack_triangles]u16 = undefined;
+    const selected = if (nt <= stack_triangles) stack_pending[0..nt] else try a.alloc(u16, nt);
+    defer if (nt > stack_triangles) a.free(selected);
     @memset(selected, std.math.maxInt(u16));
-    var ordered: [max_points]u32 = undefined;
+    var stack_ordered: [stack_points]u32 = undefined;
+    const ordered = if (!heap) stack_ordered[0..n] else try a.alloc(u32, n);
+    defer if (heap) a.free(ordered);
     var reverse_top: [max_rings]bool = undefined;
+    var stack_ring: [stack_points]Point = undefined;
+    const ring_buf = if (!heap) stack_ring[0..n] else try a.alloc(Point, n);
+    defer if (heap) a.free(ring_buf);
     var offset: usize = 0;
     for (witness.ring_lens, 0..) |len, ri| {
-        var ring: [max_points]Point = undefined;
         for (0..len) |i| {
-            ring[i] = witness.source[2 * (offset + i)];
+            ring_buf[i] = witness.source[2 * (offset + i)];
             ordered[offset + i] = @intCast(offset + (i + 1) % len);
         }
-        const facing = vec.dot(vec.newellNormal(ring[0..len]), witness.sweep);
+        const facing = vec.dot(vec.newellNormal(ring_buf[0..len]), witness.sweep);
         if (!std.math.isFinite(facing) or facing == 0) return false;
         reverse_top[ri] = (facing > 0) != (ri == 0);
         offset += len;

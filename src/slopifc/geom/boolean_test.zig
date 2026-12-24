@@ -863,3 +863,37 @@ test "a render cancelled during a boolean ends as cancelled" {
         }
     }
 }
+
+test "tapered extrusion boolean at >=64 m and distant faceted-brep openings (#147, #116)" {
+    // #147: box minus circular tapered cone at x = 64 m and x = 100 m.
+    for ([_]f64{ 64, 100 }) |x| {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(1e-5);
+        const box = try m.box(.{ x - 5, -5, 0 }, .{ x + 5, 5, 3 });
+        const pos = try m.add("IFCAXIS2PLACEMENT3D(#{d},$,$)", .{try m.point(.{ x, 0, -1 })});
+        const c1 = try m.add("IFCCIRCLEPROFILEDEF(.AREA.,$,$,1.)", .{});
+        const c2 = try m.add("IFCCIRCLEPROFILEDEF(.AREA.,$,$,3.)", .{});
+        const cone = try m.add("IFCEXTRUDEDAREASOLIDTAPERED(#{d},#{d},#1,5.,#{d})", .{ c1, pos, c2 });
+        const wall = try m.wall(try m.boolean(.subtract, box, cone), &.{});
+        const result = try m.prepare(wall, .strict);
+        try testing.expectApproxEqAbs(@as(f64, 261.18), result.volume, 0.25);
+    }
+
+    // #116: 60 faceted-brep openings on an aggregate where 59 lie far from the part are culled cleanly.
+    {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(1e-5);
+        const host = try m.box(.{ 0, 0, 0 }, .{ 1, 1, 1 });
+        const part = try m.wall(host, &.{});
+        const assembly = try m.add("IFCELEMENTASSEMBLY('a',$,$,$,$,#4,$,$,$,$)", .{});
+        _ = try m.add("IFCRELAGGREGATES('g',$,$,$,#{d},(#{d}))", .{ assembly, part });
+        for (0..60) |k| {
+            const ox: f64 = @floatFromInt(20 * k);
+            try m.open(assembly, try m.brep(.{ ox - 1, -1, 0.8 }, .{ ox + 1, 1, 1.1 }));
+        }
+        const result = try m.prepare(part, .strict);
+        try testing.expectApproxEqAbs(@as(f64, 0.8), result.volume, 1e-4);
+    }
+}

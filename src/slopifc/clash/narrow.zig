@@ -291,12 +291,49 @@ pub noinline fn buildComponents(cache_alloc: std.mem.Allocator, scratch: std.mem
     }
     return .{ .items = items, .unique_verts = unique_verts };
 }
+pub noinline fn meshIsClosed(scratch: std.mem.Allocator, mesh: t.Mesh, c: *t.Control) !bool {
+    const tri_count = mesh.indices.len / 3;
+    if (tri_count < 4) return false;
+    var by_pos: std.AutoHashMapUnmanaged(PosKey, u32) = .{};
+    defer by_pos.deinit(scratch);
+    var odd_edges: std.AutoHashMapUnmanaged(u64, void) = .{};
+    defer odd_edges.deinit(scratch);
+    var next_id: u32 = 0;
+    var valid_tris: usize = 0;
+    for (0..tri_count) |ti| {
+        if (ti % 64 == 0) try c.tick();
+        var ids: [3]u32 = undefined;
+        for (0..3) |k| {
+            const idx = mesh.indices[ti * 3 + k];
+            const xyz = mesh.vertices[@as(usize, idx) * mesh.stride ..][0..3].*;
+            const gop = try by_pos.getOrPut(scratch, posKey(xyz));
+            if (!gop.found_existing) {
+                gop.value_ptr.* = next_id;
+                next_id += 1;
+            }
+            ids[k] = gop.value_ptr.*;
+        }
+        if (ids[0] == ids[1] or ids[1] == ids[2] or ids[2] == ids[0]) continue;
+        valid_tris += 1;
+        inline for (0..3) |e| {
+            const u = ids[e];
+            const v = ids[(e + 1) % 3];
+            const lo = if (u < v) u else v;
+            const hi = if (u < v) v else u;
+            const key = (@as(u64, lo) << 32) | hi;
+            const egop = try odd_edges.getOrPut(scratch, key);
+            if (egop.found_existing) _ = odd_edges.remove(key);
+        }
+    }
+    return valid_tris >= 4 and odd_edges.count() == 0;
+}
 pub const Shape = struct {
     mesh: t.Mesh,
     m: t.Transform,
     tree: ?Tree,
     flipped: bool = false,
     comps_slot: ?*?Components = null,
+    closed_slot: ?*u8 = null,
     cache_alloc: ?std.mem.Allocator = null,
     pub noinline fn tri(s: Shape, i: u32) Tri {
         var a = s.mesh.triangle(i);
@@ -311,6 +348,12 @@ pub const Shape = struct {
         const built = try buildComponents(ca, scratch, s.mesh, c);
         slot.* = built;
         return built;
+    }
+    fn isClosed(s: Shape, scratch: std.mem.Allocator, c: *t.Control) !bool {
+        if (s.closed_slot) |slot| if (slot.* != 0) return slot.* == 2;
+        const closed = try meshIsClosed(scratch, s.mesh, c);
+        if (s.closed_slot) |slot| slot.* = if (closed) 2 else 1;
+        return closed;
     }
     noinline fn bounds(s: Shape, i: u32) Box {
         return s.m.bounds(s.local(i));
@@ -364,12 +407,12 @@ noinline fn rayHit(p: V, d: V, tr: Tri) RayHit {
     if (k > eps) return .{ .hit = k };
     return if (k >= -eps) .grazed else .miss;
 }
-fn rayBox(p: V, d: V, b: Box) bool {
+fn rayBoxDist(p: V, d: V, b: Box) ?f64 {
     var lo: f64 = 0;
     var hi = t.inf;
     for (0..3) |i| {
         if (@as([3]f64, d)[i] == 0) {
-            if (@as([3]f64, p)[i] < @as([3]f64, b.lo)[i] or @as([3]f64, p)[i] > @as([3]f64, b.hi)[i]) return false;
+            if (@as([3]f64, p)[i] < @as([3]f64, b.lo)[i] or @as([3]f64, p)[i] > @as([3]f64, b.hi)[i]) return null;
             continue;
         }
         const a = (@as([3]f64, b.lo)[i] - @as([3]f64, p)[i]) / @as([3]f64, d)[i];
@@ -377,7 +420,10 @@ fn rayBox(p: V, d: V, b: Box) bool {
         lo = @max(lo, @min(a, z));
         hi = @min(hi, @max(a, z));
     }
-    return hi >= lo;
+    return if (hi >= lo) lo else null;
+}
+fn rayBox(p: V, d: V, b: Box) bool {
+    return rayBoxDist(p, d, b) != null;
 }
 noinline fn ray(s: Shape, p: V, d: V, c: *t.Control) !struct { inside: bool, exit: f64, grazed: bool } {
     var count: u32 = 0;
@@ -414,24 +460,112 @@ noinline fn ray(s: Shape, p: V, d: V, c: *t.Control) !struct { inside: bool, exi
     }
     return .{ .inside = count % 2 == 1, .exit = near, .grazed = grazed };
 }
-const tilt: V = .{ 1, 0.13719, 0.27183 };
-noinline fn surfaceDistance(s: Shape, p: V, c: *t.Control) !f64 {
-    var best = t.inf;
-    var stack: [65]u32 = undefined;
-    stack[0] = 0;
+/// Nearest positive ray hit with nearer-child-first BVH traversal and distance pruning.
+noinline fn rayExit(s: Shape, p: V, d: V, c: *t.Control) !struct { exit: f64, grazed: bool } {
+    const Node = struct { id: u32, dist: f64 };
+    var near = t.inf;
+    var grazed = false;
+    const root_d = rayBoxDist(p, d, s.bounds(0)) orelse return .{ .exit = t.inf, .grazed = false };
+    var stack: [65]Node = undefined;
+    stack[0] = .{ .id = 0, .dist = root_d };
     var sp: usize = 1;
     while (sp > 0) {
         sp -= 1;
-        const i = stack[sp];
+        const entry = stack[sp];
+        if (entry.dist >= near) continue;
         try c.tick();
-        if (s.bounds(i).distance(Box.point(p)) >= best) continue;
+        const i = entry.id;
         const n = s.count(i);
         if (n == 0) {
             const tr = s.tree orelse continue;
             const first = tr.nodes[i].first;
-            stack[sp] = first;
-            stack[sp + 1] = first + 1;
-            sp += 2;
+            const d0 = rayBoxDist(p, d, s.bounds(first));
+            const d1 = rayBoxDist(p, d, s.bounds(first + 1));
+            if (d0 != null and d1 != null) {
+                if (d0.? <= d1.?) {
+                    if (d1.? < near) {
+                        stack[sp] = .{ .id = first + 1, .dist = d1.? };
+                        sp += 1;
+                    }
+                    if (d0.? < near) {
+                        stack[sp] = .{ .id = first, .dist = d0.? };
+                        sp += 1;
+                    }
+                } else {
+                    if (d0.? < near) {
+                        stack[sp] = .{ .id = first, .dist = d0.? };
+                        sp += 1;
+                    }
+                    if (d1.? < near) {
+                        stack[sp] = .{ .id = first + 1, .dist = d1.? };
+                        sp += 1;
+                    }
+                }
+            } else if (d0) |v0| {
+                if (v0 < near) {
+                    stack[sp] = .{ .id = first, .dist = v0 };
+                    sp += 1;
+                }
+            } else if (d1) |v1| {
+                if (v1 < near) {
+                    stack[sp] = .{ .id = first + 1, .dist = v1 };
+                    sp += 1;
+                }
+            }
+            continue;
+        }
+        for (0..n) |k| {
+            try c.tick();
+            switch (rayHit(p, d, s.tri(s.prim(i, k)))) {
+                .hit => |h| near = @min(near, h),
+                .grazed => grazed = true,
+                .miss => {},
+            }
+        }
+    }
+    return .{ .exit = near, .grazed = grazed };
+}
+const tilt: V = .{ 1, 0.13719, 0.27183 };
+noinline fn surfaceDistance(s: Shape, p: V, c: *t.Control) !f64 {
+    const Node = struct { id: u32, dist: f64 };
+    const pt = Box.point(p);
+    var best = t.inf;
+    var stack: [65]Node = undefined;
+    stack[0] = .{ .id = 0, .dist = s.bounds(0).distance(pt) };
+    var sp: usize = 1;
+    while (sp > 0) {
+        sp -= 1;
+        const entry = stack[sp];
+        if (entry.dist >= best) continue;
+        try c.tick();
+        const i = entry.id;
+        const n = s.count(i);
+        if (n == 0) {
+            const tr = s.tree orelse continue;
+            const first = tr.nodes[i].first;
+            const d0 = s.bounds(first).distance(pt);
+            const d1 = s.bounds(first + 1).distance(pt);
+            // Push the farther child first so the nearer child tightens `best`
+            // immediately and prunes distant subtrees on large wide meshes.
+            if (d0 <= d1) {
+                if (d1 < best) {
+                    stack[sp] = .{ .id = first + 1, .dist = d1 };
+                    sp += 1;
+                }
+                if (d0 < best) {
+                    stack[sp] = .{ .id = first, .dist = d0 };
+                    sp += 1;
+                }
+            } else {
+                if (d0 < best) {
+                    stack[sp] = .{ .id = first, .dist = d0 };
+                    sp += 1;
+                }
+                if (d1 < best) {
+                    stack[sp] = .{ .id = first + 1, .dist = d1 };
+                    sp += 1;
+                }
+            }
             continue;
         }
         for (0..n) |k| {
@@ -441,6 +575,25 @@ noinline fn surfaceDistance(s: Shape, p: V, c: *t.Control) !f64 {
         }
     }
     return @sqrt(best);
+}
+/// Distance along an in-plane unit ray `q + t * d` (`t > 0`) to exit `tr`.
+/// Returns 0 if `q` lies outside `tr`.
+noinline fn triRayExit(tr: Tri, q: V, d: V, n: V) f64 {
+    var best = t.inf;
+    for (0..3) |i| {
+        const a = tr[i];
+        const b = tr[(i + 1) % 3];
+        const edge = b - a;
+        const inward = cross(n, edge);
+        const signed = dot(q - a, inward);
+        if (signed < -eps) return 0;
+        const rate = dot(d, inward);
+        if (rate < -1e-12) {
+            const dist = @max(0, signed) / (-rate);
+            best = @min(best, dist);
+        }
+    }
+    return if (std.math.isFinite(best)) best else 0;
 }
 pub const Hit = struct { depth: f64 = 0, contained: bool = false, box: Box = .{}, closest: Distance = .{} };
 const Entry = struct {
@@ -474,10 +627,20 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a: Shape, b: Shape, c: *t.Cont
     const overlap = Box{ .lo = @max(ab.lo, bb.lo), .hi = @min(ab.hi, bb.hi) };
     const a_from_b = a.m.relative(b.m);
     const b_from_a = b.m.relative(a.m);
-    const extent = @min(@reduce(.Min, overlap.hi - overlap.lo), overlapDepth(a, b, a_from_b), overlapDepth(b, a, b_from_a));
-    const hard = extent > eps and extent >= c.req.hard_tolerance_m;
+    const closed_extent = @min(@reduce(.Min, overlap.hi - overlap.lo), overlapDepth(a, b, a_from_b), overlapDepth(b, a, b_from_a));
+    const touches = @reduce(.Min, overlap.hi - overlap.lo) >= -eps;
+    var extent = closed_extent;
     var hit = Hit{};
     hit.closest.sq = if (c.req.flags & 2 != 0) c.req.clearance_m * c.req.clearance_m else 0;
+    const may_hard = touches and (closed_extent > eps or c.req.flags & 1 != 0);
+    if (!may_hard and hit.closest.sq == 0) return hit;
+    const a_closed = if (may_hard) try a.isClosed(alloc, c) else true;
+    const b_closed = if (may_hard) try b.isClosed(alloc, c) else true;
+    if (a_closed != b_closed) {
+        const closed_b = if (a_closed) ab else bb;
+        extent = @reduce(.Min, closed_b.hi - closed_b.lo);
+    }
+    const hard = touches and extent > eps and extent >= c.req.hard_tolerance_m;
     if (!hard and hit.closest.sq == 0) return hit;
     var heap = std.PriorityQueue(Entry, void, Entry.order).initContext({});
     defer heap.deinit(alloc);
@@ -518,32 +681,78 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a: Shape, b: Shape, c: *t.Cont
                 const seg = chord(ta, tb, true) orelse continue;
                 crossed = true;
                 const m = t.scale(seg[0] + seg[1], 0.5);
-                const d = unit(-normal(ta) - normal(tb));
-                if (dot(d, d) == 0) continue;
-                // Confirm a point immediately inside both surfaces before measuring the
-                // inward chord. This also rejects shared edges and opposite flush faces.
-                const p = m + scale(d, eps * 8);
-                if (!(try ray(a, p, tilt, c)).inside or !(try ray(b, p, tilt, c)).inside) continue;
-                const exit = @min((try ray(a, p, d, c)).exit, (try ray(b, p, d, c)).exit);
-                if (!std.math.isFinite(exit)) continue;
-                hit.box = hit.box.join(Box.point(seg[0])).join(Box.point(seg[1]));
-                // A chord can run lengthwise down a very thin overlap, e.g.
-                // along the edge of a notch. Its length and the two boxes
-                // only bound the diameter of the ball at its midpoint.
-                // Both surfaces constrain the actual radius of that ball.
-                const length = exit + eps * 8;
-                const bound = @min(extent, length);
-                if (bound <= hit.depth) continue;
-                const center = m + scale(d, length * 0.5);
-                const diameter = @min(bound, 2 * try surfaceDistance(a, center, c));
-                if (diameter <= hit.depth) continue;
-                const depth = @min(diameter, 2 * try surfaceDistance(b, center, c));
-                if (depth > eps) hit.depth = @max(hit.depth, depth);
+                if (a_closed and b_closed) {
+                    const d = unit(-normal(ta) - normal(tb));
+                    if (dot(d, d) == 0) continue;
+                    // Confirm a point strictly inside both solids (never grazed)
+                    // before measuring the inward chord.
+                    const p = m + scale(d, eps * 8);
+                    const pa = try ray(a, p, tilt, c);
+                    if (!pa.inside or pa.grazed) continue;
+                    const pb = try ray(b, p, tilt, c);
+                    if (!pb.inside or pb.grazed) continue;
+                    const ea = try rayExit(a, p, d, c);
+                    if (!std.math.isFinite(ea.exit) or ea.grazed) continue;
+                    const eb = try rayExit(b, p, d, c);
+                    if (!std.math.isFinite(eb.exit) or eb.grazed) continue;
+                    const exit = @min(ea.exit, eb.exit);
+                    // A chord can run lengthwise down a very thin overlap, e.g.
+                    // along the edge of a notch. Its length and the two boxes
+                    // only bound the diameter of the ball at its midpoint.
+                    // Both surfaces constrain the actual radius of that ball.
+                    const length = exit + eps * 8;
+                    const bound = @min(extent, length);
+                    if (bound <= hit.depth) continue;
+                    const center = m + scale(d, length * 0.5);
+                    // Unsigned surfaceDistance is valid only when `center` is
+                    // strictly inside both solids (not across a touching face or bend).
+                    const ca = try ray(a, center, tilt, c);
+                    if (!ca.inside or ca.grazed) continue;
+                    const cb = try ray(b, center, tilt, c);
+                    if (!cb.inside or cb.grazed) continue;
+                    const diameter = @min(bound, 2 * try surfaceDistance(a, center, c));
+                    if (diameter <= hit.depth) continue;
+                    const depth = @min(diameter, 2 * try surfaceDistance(b, center, c));
+                    if (depth > eps) {
+                        hit.depth = @max(hit.depth, depth);
+                        hit.box = hit.box.join(Box.point(seg[0])).join(Box.point(seg[1]));
+                    }
+                } else if (a_closed != b_closed) {
+                    // An open surface has no interior; test only whether the open
+                    // triangle strictly pierces the interior of the closed solid.
+                    const line = seg[1] - seg[0];
+                    if (dot(line, line) <= 0) continue;
+                    const open_tri = if (a_closed) tb else ta;
+                    const closed_tri = if (a_closed) ta else tb;
+                    const closed_s = if (a_closed) a else b;
+                    const n_open = normal(open_tri);
+                    const n_closed = normal(closed_tri);
+                    var dir_in = unit(cross(n_open, unit(line)));
+                    if (dot(dir_in, -n_closed) < 0) dir_in = -dir_in;
+                    if (dot(dir_in, -n_closed) <= 1e-6) continue;
+                    const q = m + scale(dir_in, eps * 8);
+                    const tri_exit = triRayExit(open_tri, q, dir_in, n_open);
+                    if (tri_exit <= eps) continue;
+                    const pq = try ray(closed_s, q, tilt, c);
+                    if (!pq.inside or pq.grazed) continue;
+                    const solid_exit = try rayExit(closed_s, q, dir_in, c);
+                    const step_len = @min(tri_exit, solid_exit.exit);
+                    if (!std.math.isFinite(step_len) or step_len <= eps) continue;
+                    const center = q + scale(dir_in, step_len * 0.5);
+                    const cc = try ray(closed_s, center, tilt, c);
+                    if (!cc.inside or cc.grazed) continue;
+                    const depth = @min(extent, try surfaceDistance(closed_s, center, c));
+                    if (depth > eps) {
+                        hit.depth = @max(hit.depth, depth);
+                        hit.box = hit.box.join(Box.point(seg[0])).join(Box.point(seg[1]));
+                    }
+                }
             }
         }
     }
     if (hard and !crossed and c.req.flags & 32 != 0) {
-        for ([2]Shape{ a, b }, [2]Shape{ b, a }, [2]?t.Transform{ a_from_b, b_from_a }, [2]?t.Transform{ b_from_a, a_from_b }) |s, other, s_from_other, other_from_s| {
+        for ([2]Shape{ a, b }, [2]Shape{ b, a }, [2]bool{ b_closed, a_closed }, [2]?t.Transform{ a_from_b, b_from_a }, [2]?t.Transform{ b_from_a, a_from_b }) |s, other, other_closed, s_from_other, other_from_s| {
+            if (!other_closed) continue;
             const ob = other.bounds(0);
             if (try s.ensureComponents(alloc, c)) |comps| {
                 var inside_comps: usize = 0;
@@ -616,7 +825,9 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a: Shape, b: Shape, c: *t.Cont
                     const tr = s.tri(@intCast(i));
                     for (tr) |v| {
                         try c.tick();
-                        if (!ob.contains(Box.point(v)) or !(try ray(other, v, tilt, c)).inside) continue;
+                        if (!ob.contains(Box.point(v))) continue;
+                const pr = try ray(other, v, tilt, c);
+                if (!pr.inside or pr.grazed) continue;
                         const depth = try surfaceDistance(other, v, c);
                         if (depth <= eps) continue;
                         if (ob.contains(s.bounds(0))) {
@@ -632,8 +843,8 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a: Shape, b: Shape, c: *t.Cont
             }
         }
     } else if (hard and crossed) {
-        for ([2]Shape{ a, b }, [2]Shape{ b, a }) |s, other| {
-            if (s.mesh.indices.len == 0) continue;
+        for ([2]Shape{ a, b }, [2]Shape{ b, a }, [2]bool{ b_closed, a_closed }) |s, other, other_closed| {
+            if (!other_closed or s.mesh.indices.len == 0) continue;
             const ob = other.bounds(0);
             var min_idx: u32 = std.math.maxInt(u32);
             var max_idx: u32 = 0;
@@ -666,7 +877,9 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a: Shape, b: Shape, c: *t.Cont
                 const xyz = s.mesh.vertices[@as(usize, idx) * s.mesh.stride ..][0..3];
                 const v = s.m.apply(.{ xyz[0], xyz[1], xyz[2] });
                 try c.tick();
-                if (!ob.contains(Box.point(v)) or !(try ray(other, v, tilt, c)).inside) continue;
+                if (!ob.contains(Box.point(v))) continue;
+                const pr = try ray(other, v, tilt, c);
+                if (!pr.inside or pr.grazed) continue;
                 const depth = try surfaceDistance(other, v, c);
                 if (depth <= eps) continue;
                 hit.depth = @max(hit.depth, @min(depth, extent));

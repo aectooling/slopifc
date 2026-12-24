@@ -155,9 +155,32 @@ fn nonPhysical(cls: []const u8) bool {
     for ([_][]const u8{ "IFCSPACE", "IFCOPENINGELEMENT", "IFCSITE", "IFCBUILDING", "IFCBUILDINGSTOREY", "IFCPROJECT", "IFCANNOTATION", "IFCVIRTUALELEMENT", "IFCVOIDINGFEATURE", "IFCGRID", "IFCEXTERNALSPATIALELEMENT" }) |name| if (classIs(name, cls)) return true;
     return false;
 }
-fn text(al: std.mem.Allocator, inst: Instance, index: usize) ![]const u8 {
-    const raw = inst.stringAt(index) orelse return "";
-    return if (try @import("parser/step_string.zig").decodeOwnedIfNeeded(al, raw)) |owned| owned.text else raw;
+fn enumMatches(value: ?[]const u8, name: []const u8) bool {
+    const raw = value orelse return false;
+    return std.ascii.eqlIgnoreCase(std.mem.trim(u8, raw, "."), name);
+}
+fn allowsCustomProvisionType(predef: ?[]const u8) bool {
+    const raw = predef orelse return true;
+    const trimmed = std.mem.trim(u8, raw, ".");
+    return trimmed.len == 0 or std.ascii.eqlIgnoreCase(trimmed, "USERDEFINED") or std.ascii.eqlIgnoreCase(trimmed, "NOTDEFINED");
+}
+fn isProvisionForVoid(f: *const IfcFile, inst: Instance, types_map: *const std.AutoHashMapUnmanaged(u64, u64)) bool {
+    if (!classIs(inst.type_name, "IFCBUILDINGELEMENTPROXY")) return false;
+    const predef = inst.enumAt(8);
+    if (enumMatches(predef, "PROVISIONFORVOID")) return true;
+    if (allowsCustomProvisionType(predef)) {
+        if (inst.stringAt(4)) |obj_type| if (std.ascii.eqlIgnoreCase(obj_type, "PROVISIONFORVOID")) return true;
+    }
+    if (types_map.get(inst.id)) |type_id| if (f.byId(type_id)) |ty| {
+        if (classIs(ty.type_name, "IFCBUILDINGELEMENTPROXYTYPE")) {
+            const ty_predef = ty.enumAt(9);
+            if (enumMatches(ty_predef, "PROVISIONFORVOID")) return true;
+            if (allowsCustomProvisionType(ty_predef)) {
+                if (ty.stringAt(8)) |el_type| if (std.ascii.eqlIgnoreCase(el_type, "PROVISIONFORVOID")) return true;
+            }
+        }
+    };
+    return false;
 }
 fn refs(inst: Instance, index: usize) []const Argument {
     const value = inst.valueAt(index) orelse return &.{};
@@ -174,6 +197,7 @@ fn metadata(f: *const IfcFile, al: std.mem.Allocator, products: []t.Product, x: 
     var hosts: IdMap = .{};
     var parents: IdMap = .{};
     var spatial: IdMap = .{};
+    var types_map: IdMap = .{};
     var fills: std.ArrayList([2]u64) = .empty;
     for (0..f.instanceCount()) |row| {
         try control.tick();
@@ -185,7 +209,8 @@ fn metadata(f: *const IfcFile, al: std.mem.Allocator, products: []t.Product, x: 
         const fill = classIs(cls, "IFCRELFILLSELEMENT");
         const agg = classIs(cls, "IFCRELAGGREGATES");
         const contained = classIs(cls, "IFCRELCONTAINEDINSPATIALSTRUCTURE");
-        if (!path and !general and !voids and !fill and !agg and !contained) continue;
+        const by_type = classIs(cls, "IFCRELDEFINESBYTYPE");
+        if (!path and !general and !voids and !fill and !agg and !contained and !by_type) continue;
         const left: usize = if (path or general) 5 else 4;
         if (agg) {
             const parent = inst.refIdAt(4) orelse continue;
@@ -195,6 +220,11 @@ fn metadata(f: *const IfcFile, al: std.mem.Allocator, products: []t.Product, x: 
         if (contained) {
             const structure = inst.refIdAt(5) orelse continue;
             for (refs(inst, 4)) |child| if (child.value.asRef()) |id| try spatial.put(al, id, structure);
+            continue;
+        }
+        if (by_type) {
+            const relating = inst.refIdAt(5) orelse continue;
+            for (refs(inst, 4)) |child| if (child.value.asRef()) |id| try types_map.put(al, id, relating);
             continue;
         }
         const l = inst.refIdAt(left) orelse continue;
@@ -222,9 +252,10 @@ fn metadata(f: *const IfcFile, al: std.mem.Allocator, products: []t.Product, x: 
         try control.tick();
         const inst = f.byId(p.id) orelse continue;
         p.ifc_class = inst.type_name;
-        p.physical = !nonPhysical(inst.type_name);
+        p.physical = !nonPhysical(inst.type_name) and !isProvisionForVoid(f, inst, &types_map);
         p.guid = inst.stringAt(0) orelse "";
-        p.name = try text(al, inst, 2);
+        // EntityInstance.stringAt already returns decoded UTF-8.
+        p.name = inst.stringAt(2) orelse "";
         var current = p.id;
         var storey = spatial.get(current);
         var steps: usize = 0;
@@ -240,7 +271,7 @@ fn metadata(f: *const IfcFile, al: std.mem.Allocator, products: []t.Product, x: 
         p.family = current;
         if (storey) |id| if (f.byId(id)) |s| {
             p.storey_guid = s.stringAt(0) orelse "";
-            p.storey = try text(al, s, 2);
+            p.storey = s.stringAt(2) orelse "";
         };
     }
 }

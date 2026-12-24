@@ -815,5 +815,54 @@ using (var bim = IfcEditModel.Create(IfcEditSchema.Ifc4,
     Check(report.Clashes.All(x => x.Kind == IfcClashKind.Hard), $"authored model clash report: {report.RawJson}");
 }
 
+// #253: product names containing apostrophes or backslashes are preserved by DetectClashes.
+foreach (var specialName in new[] { "Ladder", "Ship's ladder", "'Ain Ghazal", @"A\B" })
+{
+    using var m = IfcEditModel.Create(IfcEditSchema.Ifc4,
+        new IfcBootstrapOptions("Names") { Spatial = new("S", "B", "G") }, out var ids, "2026-01-01T00:00:00Z");
+    m.CreateStraightWall(ids.Storey, (0, 0), (4, 0), 0.2, 3, specialName);
+    m.CreateStraightWall(ids.Storey, (0, 0.1), (4, 0.1), 0.2, 3, specialName);
+    using var saved = m.SaveBuffered();
+    using var reopened = IfcModel.Open(saved.Bytes);
+    var res = IfcClashDetector.Detect(reopened);
+    Check(res.Clashes.Count == 1 && res.Clashes[0].ElementA.Name == specialName && res.Clashes[0].ElementB.Name == specialName,
+        $"clash preserves product name '{specialName}': got '{res.Clashes.FirstOrDefault()?.ElementA.Name}'");
+}
+
+// #118: PROVISIONFORVOID instance and type are ignored under default non-physical exclusion.
+{
+    const string voidIfc = """
+        ISO-10303-21;
+        HEADER;
+        FILE_DESCRIPTION(('ViewDefinition [CoordinationView]'),'2;1');
+        FILE_NAME('p.ifc','2026-01-01T00:00:00',(''),(''),'','','');
+        FILE_SCHEMA(('IFC4'));
+        ENDSEC;
+        DATA;
+        #1=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,(#2),#3);
+        #2=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#4,$);
+        #3=IFCUNITASSIGNMENT((#5));
+        #4=IFCAXIS2PLACEMENT3D(#6,$,$);
+        #5=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+        #6=IFCCARTESIANPOINT((0.,0.,0.));
+        #7=IFCDIRECTION((0.,0.,1.));
+        #8=IFCLOCALPLACEMENT($,#4);
+        #9=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,1.,1.);
+        #10=IFCEXTRUDEDAREASOLID(#9,#4,#7,1.);
+        #11=IFCSHAPEREPRESENTATION(#2,'Body','SweptSolid',(#10));
+        #12=IFCPRODUCTDEFINITIONSHAPE($,$,(#11));
+        #20=IFCPIPESEGMENT('0000000000000000000020',$,'Pipe',$,$,#8,#12,$,$);
+        #21=IFCBUILDINGELEMENTPROXY('0000000000000000000021',$,'Void',$,$,#8,#12,$,.PROVISIONFORVOID.);
+        #22=IFCBUILDINGELEMENTPROXYTYPE('0000000000000000000022',$,'VoidType',$,$,$,$,$,$,.PROVISIONFORVOID.);
+        #23=IFCBUILDINGELEMENTPROXY('0000000000000000000023',$,'TypedVoid',$,$,#8,#12,$,$);
+        #24=IFCRELDEFINESBYTYPE('0000000000000000000024',$,$,$,(#23),#22);
+        ENDSEC;
+        END-ISO-10303-21;
+        """;
+    using var m = IfcModel.Open(Encoding.UTF8.GetBytes(voidIfc));
+    Check(IfcClashDetector.Detect(m).Clashes.Count == 0, "PROVISIONFORVOID excluded by default");
+    Check(IfcClashDetector.Detect(m, options: new() { IgnoreNonPhysical = false }).Clashes.Count == 3, "PROVISIONFORVOID included when IgnoreNonPhysical=false");
+}
+
 Throws<IfcException>(() => IfcModel.Open(Encoding.UTF8.GetBytes("not IFC")).Dispose());
 Console.WriteLine($"SlopIfc managed smoke tests passed: {checks} checks.");

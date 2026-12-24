@@ -2179,14 +2179,21 @@ fn cacheMasterFeature(file: *const IfcFile, alloc: std.mem.Allocator, item: Enti
     mesh.validateForExport() catch return null;
     const altitude = minimumMeshAltitude(mesh) orelse return null;
     if (closedSolidItem(file, item) and !closedMeshHasVolume(mesh)) return null;
-    var magnitude = source.magnitude;
+    var mesh_magnitude: f64 = 0;
     for (mesh.verts) |coordinate| {
-        magnitude = @max(magnitude, @abs(@as(f64, coordinate)));
+        mesh_magnitude = @max(mesh_magnitude, @abs(@as(f64, coordinate)));
     }
     const source_feature = (try sourceGeometryFeature(file, alloc, item, transform, quality, source.exact_points)) orelse return null;
     const feature = @min(altitude, source_feature);
-    if (!std.math.isFinite(magnitude) or feature <= 0) return null;
-    if (4 * std.math.floatEps(f32) * magnitude > feature / 256) {
+    if (!std.math.isFinite(source.magnitude) or !std.math.isFinite(mesh_magnitude) or feature <= 0) return null;
+    // When `transform` shifts the solid into a localized frame in f64 before
+    // binary32 storage, f32 quantization scales with `mesh_magnitude`, while
+    // `source.magnitude` contributes only f64 cancellation rounding.
+    const rounding_bound = if (transform.isIdentity())
+        4 * std.math.floatEps(f32) * @max(source.magnitude, mesh_magnitude)
+    else
+        4 * std.math.floatEps(f32) * mesh_magnitude + 4 * std.math.floatEps(f64) * source.magnitude;
+    if (rounding_bound > feature / 256) {
         // A magnitude-only bound is too pessimistic for finely sampled curves.
         // An extrusion can instead prove its actual endpoint rounding and
         // expected topology; the shifted-mesh comparison still follows below.
@@ -2297,7 +2304,9 @@ fn buildCacheMaster(
     issues: ?*diagnostics.Issues,
     error_out: ?*?absolute.Bound,
     origin: ?taxonomy_mod.Point3,
+    used_origin: ?*?taxonomy_mod.Point3,
 ) Error!?Mesh {
+    if (used_origin) |slot| slot.* = null;
     const frame = if (origin) |point| translationBy(vec.scale(point, -1)) else mapping_mod.Mat4.identity();
     const no_openings: void_graph_mod.OpeningsIndex = .empty;
     var master_issues: diagnostics.Issues = .{};
@@ -2306,12 +2315,46 @@ fn buildCacheMaster(
         return null;
     }) orelse return null;
     errdefer master.deinit();
-    if (!try certifyLocalMesh(file, scratch_alloc, item, frame, mapping_mod.Mat4.identity(), master, quality, if (issues != null) &master_issues else null, error_out != null)) {
-        master.deinit();
-        return null;
+    if (try certifyLocalMesh(file, scratch_alloc, item, frame, mapping_mod.Mat4.identity(), master, quality, if (issues != null) &master_issues else null, error_out != null)) {
+        if (issues) |observed| observed.merge(master_issues);
+        return master;
     }
-    if (issues) |observed| observed.merge(master_issues);
-    return master;
+    // When a mapped part sits off its map's origin (e.g., bolts >= 1.3 m away),
+    // thin cap triangles can fail f32 certification at the raw map offset.
+    // Retry once localized around the deterministic AABB midpoint and return
+    // that anchor so every rigid occurrence still shares one master mesh.
+    if (origin == null and used_origin != null and master.nv > 0) {
+        var lo: taxonomy_mod.Point3 = @splat(std.math.inf(f64));
+        var hi: taxonomy_mod.Point3 = @splat(-std.math.inf(f64));
+        for (0..master.nv) |i| for (0..3) |axis| {
+            const v: f64 = master.verts[3 * i + axis];
+            lo[axis] = @min(lo[axis], v);
+            hi[axis] = @max(hi[axis], v);
+        };
+        const mid: taxonomy_mod.Point3 = .{ (lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5 };
+        if (std.math.isFinite(mid[0]) and std.math.isFinite(mid[1]) and std.math.isFinite(mid[2]) and
+            @max(@abs(mid[0]), @max(@abs(mid[1]), @abs(mid[2]))) > 1e-6)
+        {
+            master.deinit();
+            master_issues = .{};
+            if (error_out) |out| out.* = null;
+            const loc_frame = translationBy(vec.scale(mid, -1));
+            var localized = (mapBodyItemMeshUncached(output_alloc, &no_openings, @constCast(file), scratch_alloc, item, loc_frame, null, false, mapping_mod.Mat4.identity(), null, if (issues != null) &master_issues else null, quality, error_out, null) catch |err| {
+                try errors.propagateResource(err);
+                return null;
+            }) orelse return null;
+            errdefer localized.deinit();
+            if (try certifyLocalMesh(file, scratch_alloc, item, loc_frame, mapping_mod.Mat4.identity(), localized, quality, if (issues != null) &master_issues else null, error_out != null)) {
+                used_origin.?.* = mid;
+                if (issues) |observed| observed.merge(master_issues);
+                return localized;
+            }
+            localized.deinit();
+            return null;
+        }
+    }
+    master.deinit();
+    return null;
 }
 
 fn qualityCacheEligible(context: *const PreparationContext, placement: mapping_mod.Mat4, transform: mapping_mod.Mat4) bool {
@@ -2321,9 +2364,10 @@ fn qualityCacheEligible(context: *const PreparationContext, placement: mapping_m
     return (curve_quality.stretchBound(mapping_mod.Mat4.mul(placement, transform).m) catch return false) <= quality_cache_stretch;
 }
 
-// Simple cap ear clipping has no work counter. Limiting retries to 256
-// points bounds its worst-case cubic search without changing ordinary paths.
-const max_precision_profile_points = 256;
+// Precision profile proofs use a 256-vertex stack fast path and heap-allocate
+// up to 4096 vertices so large wavy outlines do not drop with precision_loss.
+const stack_precision_profile_points = 256;
+const max_precision_profile_points = 4096;
 
 pub const item_precision = @import("item_precision.zig");
 const SourceSelection = struct { representation_id: u64, root_representation_id: u64, precision: f64 };
@@ -2485,9 +2529,16 @@ fn measureExtrudeDomain(alloc: std.mem.Allocator, points: []const taxonomy_mod.P
     const axis = sweepAxis(sweep) orelse return false;
     const frame = @import("source_frame.zig");
     const slab = @import("slab_source.zig");
-    var source: [2 * max_precision_profile_points][3]f64 = undefined;
-    var boxes: [2 * max_precision_profile_points][3]render_rounding.Interval = undefined;
-    var possible: [2 * max_precision_profile_points][3]render_rounding.Interval = undefined;
+    const heap = n > stack_precision_profile_points;
+    var stack_source: [2 * stack_precision_profile_points][3]f64 = undefined;
+    var stack_boxes: [2 * stack_precision_profile_points][3]render_rounding.Interval = undefined;
+    var stack_possible: [2 * stack_precision_profile_points][3]render_rounding.Interval = undefined;
+    const source = if (!heap) stack_source[0 .. 2 * n] else try alloc.alloc([3]f64, 2 * n);
+    defer if (heap) alloc.free(source);
+    const boxes = if (!heap) stack_boxes[0 .. 2 * n] else try alloc.alloc([3]render_rounding.Interval, 2 * n);
+    defer if (heap) alloc.free(boxes);
+    const possible = if (!heap) stack_possible[0 .. 2 * n] else try alloc.alloc([3]render_rounding.Interval, 2 * n);
+    defer if (heap) alloc.free(possible);
     var bound: absolute.Bound = .{ 0, 0, 0 };
     for (points, 0..) |point, i| for (0..2) |cap| {
         const j = 2 * i + cap;
@@ -2501,8 +2552,8 @@ fn measureExtrudeDomain(alloc: std.mem.Allocator, points: []const taxonomy_mod.P
         }
         absolute.cast(&bound, source[j], q) catch return false;
     };
-    const data: slab.Sweep = .{ .n = n, .ring_lens = &.{n}, .source = source[0 .. 2 * n], .boxes = boxes[0 .. 2 * n], .source_error = .{ 0, 0, 0 }, .sweep = sweep, .axis = axis };
-    if (!(slab.verifySweepProductDomain(alloc, &data, mesh.tris, 0, possible[0 .. 2 * n]) catch |err| switch (err) {
+    const data: slab.Sweep = .{ .n = n, .ring_lens = &.{n}, .source = source, .boxes = boxes, .source_error = .{ 0, 0, 0 }, .sweep = sweep, .axis = axis };
+    if (!(slab.verifySweepProductDomain(alloc, &data, mesh.tris, 0, possible) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.MeshTooLarge => return false,
     })) return false;
@@ -2766,6 +2817,7 @@ fn mapBodyItemMesh(
     placement: mapping_mod.Mat4,
     via_map: bool,
     master_origin: ?taxonomy_mod.Point3,
+    master_anchor_out: ?*?taxonomy_mod.Point3,
     preserve_map_transform: *bool,
     defer_map_translation: *bool,
     allow_deferred_translation: bool,
@@ -2776,36 +2828,16 @@ fn mapBodyItemMesh(
     // STEP's local candidate still needs its full analytic transform.
     const render_output = allow_deferred_translation and analytic_out == null;
     if (error_out) |out| out.* = null;
+    if (master_anchor_out) |out| out.* = null;
     // Cache bypassed when `analytic_out` is set (STEP B-Rep arc detection).
     if (analytic_out == null and mapCacheEligible(openings_index, via_map, accum, host, subtract_voids) and qualityCacheEligible(context, placement, accum)) {
-        const buildIdentity = struct {
-            fn build(
-                f: *const IfcFile,
-                output_alloc: std.mem.Allocator,
-                scratch_alloc: std.mem.Allocator,
-                it: EntityInstance,
-            ) Error!?Mesh {
-                return buildCacheMaster(f, output_alloc, scratch_alloc, it, null, null, null, null);
-            }
-        }.build;
-
         const output_transform = if (preserve_map_transform.*)
             mapping_mod.Mat4.identity()
         else
             accum;
-        const buildReported = struct {
-            fn build(f: *const IfcFile, output_alloc: std.mem.Allocator, scratch_alloc: std.mem.Allocator, it: EntityInstance, observed: *diagnostics.Issues) Error!?Mesh {
-                return buildCacheMaster(f, output_alloc, scratch_alloc, it, null, observed, null, null);
-            }
-        }.build;
-        const buildQuality = struct {
-            fn build(f: *const IfcFile, output_alloc: std.mem.Allocator, scratch_alloc: std.mem.Allocator, it: EntityInstance, quality: curve_quality.Resolved, observed: ?*diagnostics.Issues) Error!?Mesh {
-                return buildCacheMaster(f, output_alloc, scratch_alloc, it, quality, observed, null, null);
-            }
-        }.build;
-        const buildMeasured = struct {
-            fn build(f: *const IfcFile, output_alloc: std.mem.Allocator, scratch_alloc: std.mem.Allocator, it: EntityInstance, quality: ?curve_quality.Resolved, observed: ?*diagnostics.Issues, out: *?absolute.Bound, origin: ?taxonomy_mod.Point3) Error!?Mesh {
-                return buildCacheMaster(f, output_alloc, scratch_alloc, it, quality, observed, out, origin);
+        const buildLocalized = struct {
+            fn build(f: *const IfcFile, output_alloc: std.mem.Allocator, scratch_alloc: std.mem.Allocator, it: EntityInstance, quality: ?curve_quality.Resolved, observed: ?*diagnostics.Issues, out: ?*?absolute.Bound, origin: ?taxonomy_mod.Point3, used_origin: *?taxonomy_mod.Point3) Error!?Mesh {
+                return buildCacheMaster(f, output_alloc, scratch_alloc, it, quality, observed, out, origin, used_origin);
             }
         }.build;
         const master_alloc = if (masters) |own| own.meshes else mesh_alloc;
@@ -2820,31 +2852,30 @@ fn mapBodyItemMesh(
         // context allocator just to evict it immediately.
         const cached: mesh_cache_mod.MapMeshCache.ObservedResult = if (context.map_meshes.budget_bytes == 0)
             .{ .mesh = null, .resolved = false }
-        else if (error_out) |out|
-            try context.map_meshes.getOrBuildMeasured(file, item, output_transform, master_alloc, build_alloc, .{ .build = buildMeasured, .origin = master_origin }, quality, observed, out)
-        else if (quality) |fixed|
-            try context.map_meshes.getOrBuildWithQuality(file, item, output_transform, master_alloc, build_alloc, buildQuality, fixed, observed)
-        else if (observed) |noted|
-            try context.map_meshes.getOrBuildReported(file, item, output_transform, master_alloc, build_alloc, buildReported, noted)
         else
-            try context.map_meshes.getOrBuildObserved(file, item, output_transform, master_alloc, build_alloc, buildIdentity);
+            try context.map_meshes.getOrBuildLocalized(file, item, output_transform, master_alloc, build_alloc, .{ .build = buildLocalized, .origin = master_origin, .retain_origin = preserve_map_transform.* }, quality, observed, error_out);
         const key = mesh_cache_mod.Masters.Key{ .id = item.id, .anchored = master_origin != null };
         var master = cached.mesh;
+        var used_origin = cached.origin;
         if (preserve_map_transform.* and !cached.resolved and master == null) {
             if (masters) |own| if (own.held.getPtr(key)) |held| if (held.measured or error_out == null) {
                 if (error_out) |out| out.* = held.error_bound;
+                if (master_anchor_out) |out| out.* = held.origin;
                 found = held.issues;
                 return held.borrow();
             };
-            master = try buildCacheMaster(file, master_alloc, if (masters) |own| own.scratch() else alloc, item, quality, observed, error_out, master_origin);
+            master = try buildCacheMaster(file, master_alloc, if (masters) |own| own.scratch() else alloc, item, quality, observed, error_out, master_origin, &used_origin);
             // As the cache returns it: whether it still admits meshes
             // depends on timing, and must not show in the normals.
             if (master) |*built| _ = mesh_cache_mod.canonicalizeIdentityMaster(built);
         }
         if (master) |mesh| {
+            if (preserve_map_transform.*) if (master_anchor_out) |out| {
+                out.* = used_origin;
+            };
             const own = masters orelse return mesh;
             if (!preserve_map_transform.*) return try own.use(mesh);
-            return try own.hold(key, .{ .mesh = mesh, .measured = error_out != null, .error_bound = if (error_out) |out| out.* else null, .issues = found });
+            return try own.hold(key, .{ .mesh = mesh, .measured = error_out != null, .error_bound = if (error_out) |out| out.* else null, .origin = used_origin, .issues = found });
         }
     }
     preserve_map_transform.* = false;
@@ -3212,6 +3243,9 @@ fn sourcePoint(file: *const IfcFile, item: EntityInstance) ?taxonomy_mod.Point3 
 }
 
 /// Depth first, so that a shell leads to a corner of its first face.
+/// Alignment gradient/cant curves store station-elevation or roll offsets in
+/// attribute 0 (`Segments`) and world/map XY in attribute 2 (`BaseCurve`), so
+/// follow `BaseCurve` first to obtain a genuine world anchor point.
 fn firstPoint(file: *const IfcFile, e: EntityInstance, budget: *usize) ?taxonomy_mod.Point3 {
     if (budget.* == 0) return null;
     budget.* -= 1;
@@ -3219,6 +3253,20 @@ fn firstPoint(file: *const IfcFile, e: EntityInstance, budget: *usize) ?taxonomy
     if (e.isType("IFCCARTESIANPOINTLIST3D")) {
         var points = (file.cursorById(e.id) orelse return null).cartesianPointList3DCoordinates() orelse return null;
         return points.next();
+    }
+    if (e.isType("IFCGRADIENTCURVE") or e.isType("IFCSEGMENTEDREFERENCECURVE")) {
+        if (file.refAt(e, 2)) |base| {
+            if (firstPoint(file, base, budget)) |point| {
+                if (e.isType("IFCGRADIENTCURVE") and point[2] == 0) {
+                    if (e.listAt(0)) |segs| if (segs.len != 0) if (segs[0].value.asRef()) |sid| {
+                        if (file.byId(sid)) |seg| if (firstPoint(file, seg, budget)) |sp| {
+                            return .{ point[0], point[1], sp[1] };
+                        };
+                    };
+                }
+                return point;
+            }
+        }
     }
     for (0..e.args.len) |i| {
         if (file.refAt(e, i)) |child| {
@@ -3444,9 +3492,10 @@ fn mapBodyItemMeshWithBooleans(
         };
         errdefer mesh.deinit();
         if (error_out) |out| {
-            // Slanted sweeps that pass the ordinary screen keep using it. Only
-            // the precision alternative needs their measured domain.
-            if (used_precision or sweepsAlongAxis(ex.dir)) _ = try measureExtrudeOutput(alloc, ex, mesh, out);
+            // Slanted sweeps and large sampled curves that pass the ordinary
+            // screen keep using it; only precision-assisted extrusions need
+            // the measured domain beyond the 256-point fast path.
+            if (used_precision or (sweepsAlongAxis(ex.dir) and ex.base_loop.len <= stack_precision_profile_points)) _ = try measureExtrudeOutput(alloc, ex, mesh, out);
         }
         if (used_precision and (if (error_out) |out| out.* == null else true)) return error.IncompleteGeometry;
         if (analytic_out) |out| if (isSimilarity(accum)) {
@@ -3672,6 +3721,8 @@ pub const PolyContext = struct {
     pub const closed_faceted = closedFacetedItem;
     pub const ordinary_faceted = ordinaryFacetedItem;
     pub const Bound = absolute.Bound;
+    pub const absolute_error = absolute;
+    pub const ordinary_precision = ordinaryExtrusionPrecision;
     pub const add_bounds = absolute.add;
     pub const units = @import("../units.zig");
     pub const map_item = mapBodyItemMeshWithBooleans;
@@ -3721,7 +3772,8 @@ noinline fn mapAdditionalSolid(mesh_alloc: std.mem.Allocator, openings: *const v
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     var used_precision = false;
-    const faces = (if (kind) |shape| primitives.build(arena.allocator(), item, shape, local_quality) else @import("tapered_extrude.zig").build(file, arena.allocator(), item, transform, frame.reflected, local_quality, if (error_out != null) host else null, &used_precision)) catch |err| {
+    var tapered_bound: ?absolute.Bound = null;
+    const faces = (if (kind) |shape| primitives.build(arena.allocator(), item, shape, local_quality) else @import("tapered_extrude.zig").buildWithBound(file, arena.allocator(), item, transform, frame.reflected, local_quality, if (error_out != null) host else null, &used_precision, &tapered_bound)) catch |err| {
         try errors.propagateResource(err);
         switch (err) {
             error.InvalidDimension => diagnostics.noteDetail(issues, .invalid_geometry, .invalid_dimension, item.id),
@@ -3737,6 +3789,15 @@ noinline fn mapAdditionalSolid(mesh_alloc: std.mem.Allocator, openings: *const v
     };
     var mesh = (try buildMeshFromIndexedFaceted(mesh_alloc, faces, if (tapered) error_out else null)) orelse return error.IncompleteGeometry;
     errdefer mesh.deinit();
+    if (tapered and used_precision) {
+        if (error_out) |out| {
+            if (tapered_bound) |tb| {
+                if (out.*) |lb| {
+                    out.* = .{ @max(tb[0], lb[0]), @max(tb[1], lb[1]), @max(tb[2], lb[2]) };
+                } else out.* = tb;
+            }
+        }
+    }
     if ((!tapered and !applyAffineMesh(&mesh, transform, frame, null)) or (!used_precision and !nondegenerateMeshTriangles(mesh)) or
         !(meshSignedVolume6(mesh) > 0) or (used_precision and (if (error_out) |out| out.* == null else true)))
     {
@@ -4538,6 +4599,7 @@ fn walkElementGroupedCore(
         // Faces authored kilometres from their own origin outgrow binary32.
         // Store them about a local anchor, which stays in the f64 transform.
         var anchor: ?taxonomy_mod.Point3 = null;
+        var master_auto_origin: ?taxonomy_mod.Point3 = null;
         // Use the source position as a common origin for rigid occurrences.
         // The occurrence carries its transformed origin in f64.
         const solid_origin = if (measurements != null and !bake_product_placement and !want_analytic and !placement_issues.incomplete())
@@ -4576,12 +4638,12 @@ fn walkElementGroupedCore(
             if (origin != null and master_origin == null) preserve_map_transform = false;
             const storage = if (origin) |at| mapping_mod.Mat4.mul(translationBy(vec.scale(at, -1)), item_transform) else item_transform;
             const frame = if (origin) |at| mapping_mod.Mat4.mul(item_placement, translationBy(at)) else item_placement;
-            const direct = mapBodyItemMesh(context, openings_index, file, alloc, mesh_alloc, if (builtin.single_threaded) null else opts.internal_masters, bi.item, storage, host, subtract_voids, frame, bi.via_map and (origin == null or master_origin != null), master_origin, &preserve_map_transform, &defer_map_translation, !bake_product_placement or !want_analytic, analytic_out, if (observer != null) &item_issues else null, if ((ordinary_faceted or boolean or (!bake_product_placement and bi.item.isType("IFCEXTRUDEDAREASOLID"))) and (measurements != null or bake_product_placement)) &measured else null);
+            const direct = mapBodyItemMesh(context, openings_index, file, alloc, mesh_alloc, if (builtin.single_threaded) null else opts.internal_masters, bi.item, storage, host, subtract_voids, frame, bi.via_map and (origin == null or master_origin != null), master_origin, &master_auto_origin, &preserve_map_transform, &defer_map_translation, !bake_product_placement or !want_analytic, analytic_out, if (observer != null) &item_issues else null, if ((ordinary_faceted or boolean or (!bake_product_placement and bi.item.isType("IFCEXTRUDEDAREASOLID"))) and (measurements != null or bake_product_placement)) &measured else null);
             // Features thinner than the binary32 grid at the authored distance
             // are gone from a direct build. Go back to the f64 source. A brep
             // reports that as an error, and null for invalid topology.
             const gone = if (direct) |mesh| missing: {
-                if (mesh != null) anchor = origin;
+                if (mesh != null) anchor = if (origin != null) origin else if (master_auto_origin) |point| item_transform.transformPoint(point) else null;
                 break :missing mesh == null and !mapping_mod.isAdvancedBrep(bi.item);
             } else |err| err == error.IncompleteGeometry;
             if (gone and anchorable and !placement_issues.incomplete()) if (sourcePoint(file, bi.item)) |point| {
@@ -4762,7 +4824,7 @@ fn walkElementGroupedCore(
             if (mapped) |*mesh| if (mesh.nt != 0 and mesh.nv != 0) {
                 var retained_local = preserve_map_transform or defer_map_translation;
                 if (ordinary_faceted and ordinary_precision == null and retained_local) {
-                    var frame = if (preserve_map_transform) mapping_mod.Mat4.identity() else item_transform;
+                    var frame = if (preserve_map_transform) (if (master_auto_origin) |pt| translationBy(vec.scale(pt, -1)) else mapping_mod.Mat4.identity()) else item_transform;
                     if (defer_map_translation) {
                         frame.m[3] = 0;
                         frame.m[7] = 0;
@@ -4801,6 +4863,10 @@ fn walkElementGroupedCore(
                         output_transform.m[3] = item_transform.m[3];
                         output_transform.m[7] = item_transform.m[7];
                         output_transform.m[11] = item_transform.m[11];
+                    }
+                    if (anchor) |at| {
+                        output_transform = withTranslation(output_transform, at);
+                        anchor = null;
                     }
                     applyWorldTransform(mesh, output_transform, precision_faceted, if (ordinary_faceted) &measured else null) catch |err| {
                         mesh.deinit();
@@ -4922,7 +4988,7 @@ fn walkElementGroupedCore(
                     if (anchor) |at| remaining = withTranslation(remaining, at);
                     const world = mapping_mod.Mat4.mul(placement, remaining);
                     render_check: {
-                        const rendering: Error!void = if (measured_extrude)
+                        const rendering: Error!void = if (measured_extrude and measuredExtrusionItem(file, bi.item))
                             if (measuredExtrudeRenderAccurate(alloc, file, inst, bi.item, analytical, mesh.*, measured.?, world, unit_scale)) |accurate| (if (accurate) {} else error.IncompleteGeometry) else |err| err
                         else
                             checkUnrebasedRenderMesh(mesh.*, world, unit_scale);
@@ -4958,7 +5024,7 @@ fn walkElementGroupedCore(
                                 }
                             }
                             const accurate = if (err == error.IncompleteGeometry and preserve_map_transform and !defer_map_translation and
-                                !item_issues.incomplete() and !placement_issues.incomplete() and
+                                anchor == null and !item_issues.incomplete() and !placement_issues.incomplete() and
                                 !(subtract_voids and openings_index.contains(inst.id)))
                                 sourceExtrudeRenderAccurate(file, alloc, inst, bi.item, mesh.*, world, unit_scale, observer != null and opts.scopes.analytical and scope_mod.isSpace(file, inst.type_name)) catch |resource| {
                                     mesh.deinit();
@@ -6752,9 +6818,16 @@ pub fn extrusionDomainBetween(alloc: std.mem.Allocator, source_fields: []const f
     var source_signs = [3]f64{ 1, 1, 1 };
     const frame = @import("source_frame.zig");
     const slab = @import("slab_source.zig");
-    var source: [2 * max_precision_profile_points][3]f64 = undefined;
-    var boxes: [2 * max_precision_profile_points][3]render_rounding.Interval = undefined;
-    var possible: [2 * max_precision_profile_points][3]render_rounding.Interval = undefined;
+    const heap = count > 2 * stack_precision_profile_points;
+    var stack_source: [2 * stack_precision_profile_points][3]f64 = undefined;
+    var stack_boxes: [2 * stack_precision_profile_points][3]render_rounding.Interval = undefined;
+    var stack_possible: [2 * stack_precision_profile_points][3]render_rounding.Interval = undefined;
+    const source = if (!heap) stack_source[0..count] else try alloc.alloc([3]f64, count);
+    defer if (heap) alloc.free(source);
+    const boxes = if (!heap) stack_boxes[0..count] else try alloc.alloc([3]render_rounding.Interval, count);
+    defer if (heap) alloc.free(boxes);
+    const possible = if (!heap) stack_possible[0..count] else try alloc.alloc([3]render_rounding.Interval, count);
+    defer if (heap) alloc.free(possible);
     var proper_axes = false;
     if (serialized) |matrix| {
         if (matrix.len != 16) return false;
@@ -6845,7 +6918,7 @@ fn measuredExtrudeRenderAccurate(alloc: std.mem.Allocator, file: *const IfcFile,
     const declared = @import("../units.zig").resolveLengthStrict(file) orelse return false;
     if (declared != unit_scale) return false;
     const precision = render_rounding.multiply(.{ .low = source_precision, .high = source_precision }, .{ .low = unit_scale, .high = unit_scale }).low;
-    var stack_fields: [6 * max_precision_profile_points]f32 = undefined;
+    var stack_fields: [6 * stack_precision_profile_points]f32 = undefined;
     const field_count = std.math.mul(usize, mesh.nv, 3) catch return error.GeometryTooLarge;
     const fields = if (field_count <= stack_fields.len) stack_fields[0..field_count] else try alloc.alloc(f32, field_count);
     defer if (field_count > stack_fields.len) alloc.free(fields);

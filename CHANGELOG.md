@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Alignment sweeps preserve sharp bends near the start at map coordinates, accept 6-decimal cant lift/direction tolerances, interpolate roll and lift linearly across continuous `IfcLine` cant transitions, and accept nonzero constant terms in `IfcPolynomialCurve` vertical grades (#114, #115, #153, #264).
+- Tapered extrusions evaluate exact `f64` operands in CSG Booleans at any product offset and compact short stored sides within declared context precision; thin circular hollow profiles match inner/outer chord counts at coarse curve quality (#113, #117, #147).
+- Slanted extrusions with near-collinear corners and wavy profiles above 256 points (up to 4096 vertices with stack-256 fast paths) render cleanly, off-origin mapped parts retain shared instancing via localized masters, and distant faceted-brep/surface-model openings are culled before allocation without tripping per-product resource limits (#116, #205, #240, #258).
+- Clash detection accelerates large ground meshes with nearer-child-first BVH distance and ray traversal, excludes `PROVISIONFORVOID` proxies/types under `ignoreNonPhysical`, avoids false hard clashes on flush open surfaces and grazing contact spikes, and preserves apostrophes and backslashes in .NET clash metadata (#118, #132, #135, #251, #253, #259).
 - Python bulk builders pass `bytes`, `bytearray` and byte `memoryview` columns directly without element-by-element checks, and `create_typed_many` packs attributes and reuses a scratch decode arena (#111, #112).
 - Clash containment checks weld connected components once per mesh instead of casting a ray for every triangle corner, and expose named `ignore*` switches plus `excluded_pairs` in TypeScript and .NET (#106, #108).
 - Thin sloped parts far from the model middle and `IfcSectionedSolidHorizontal` solids starting just before an alignment joint are no longer dropped due to float32 quantization (#52, #109).

@@ -904,3 +904,102 @@ test "proving an oblique sweep again leaks nothing when memory runs out" {
             try @import("../testing/allocation_failures.zig").checkAllAllocationFailures(a, walkAndFree, .{ &file, analytic });
     }
 }
+
+test "slanted near-collinear corner, >256-point wavy profile, and off-origin mapped bolts (#240, #205, #258)" {
+    // #240: slanted extrusion with near-collinear corner is accepted without false bounds rejection.
+    {
+        const source = comptime model(metres, "1.E-5", "1.,0.,0.", "#40",
+            \\#20=IFCCARTESIANPOINTLIST2D(((0.,0.),(1.,0.0000001),(2.,0.),(1.,2.),(0.,0.)));
+            \\#21=IFCINDEXEDPOLYCURVE(#20,$,$);
+            \\#22=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#21);
+            \\#23=IFCDIRECTION((0.0335,0.,1.));
+            \\#40=IFCEXTRUDEDAREASOLID(#22,#2,#23,1.);
+        );
+        var file = try parser.parseBytes(a, source, "slanted240.ifc");
+        defer file.deinit();
+        var report: diag.Report = .{ .mode = .strict };
+        var res = try native.buildSelectedReportedQuality(a, &file, flags, null, null, &report, null);
+        defer res.render_storage.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), res.render.instance_count);
+    }
+
+    // #205: wavy polyline profile with >256 vertices (322 vertices) succeeds in strict mode.
+    {
+        var buf: std.Io.Writer.Allocating = .init(a);
+        defer buf.deinit();
+        try buf.writer.writeAll("ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n" ++
+            "#1=IFCCARTESIANPOINT((0.,0.,0.));\n#2=IFCAXIS2PLACEMENT3D(#1,$,$);\n#3=IFCDIRECTION((0.,0.,1.));\n" ++
+            "#4=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#2,$);\n#5=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n" ++
+            "#6=IFCUNITASSIGNMENT((#5));\n#7=IFCPROJECT('P',$,$,$,$,$,$,(#4),#6);\n#8=IFCLOCALPLACEMENT($,#2);\n" ++
+            "#20=IFCCARTESIANPOINTLIST2D((");
+        const n_half: usize = 160;
+        var first = true;
+        for (0..n_half + 1) |i| {
+            const x = 0.2 * @as(f64, @floatFromInt(i)) / 16.0;
+            const y = 0.025 * @sin(2.0 * std.math.pi * @as(f64, @floatFromInt(i)) / 16.0) + 0.01;
+            if (!first) try buf.writer.writeByte(',');
+            first = false;
+            try buf.writer.print("({d:.8},{d:.8})", .{ x, y });
+        }
+        var j: usize = n_half + 1;
+        while (j > 0) {
+            j -= 1;
+            const x = 0.2 * @as(f64, @floatFromInt(j)) / 16.0;
+            const y = 0.025 * @sin(2.0 * std.math.pi * @as(f64, @floatFromInt(j)) / 16.0) - 0.01;
+            try buf.writer.print(",({d:.8},{d:.8})", .{ x, y });
+        }
+        try buf.writer.writeAll(",(0.,0.01)));\n" ++
+            "#21=IFCINDEXEDPOLYCURVE(#20,$,$);\n#22=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#21);\n" ++
+            "#23=IFCEXTRUDEDAREASOLID(#22,#2,#3,3.);\n#24=IFCSHAPEREPRESENTATION(#4,'Body','SweptSolid',(#23));\n" ++
+            "#25=IFCPRODUCTDEFINITIONSHAPE($,$,(#24));\n#26=IFCWALL('W',$,$,$,$,#8,#25,$,$);\nENDSEC;\nEND-ISO-10303-21;\n");
+        var file = try parser.parseBytes(a, buf.written(), "wavy205.ifc");
+        defer file.deinit();
+        var report: diag.Report = .{ .mode = .strict };
+        var res = try native.buildSelectedReportedQuality(a, &file, flags, null, null, &report, null);
+        defer res.render_storage.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), res.render.instance_count);
+    }
+
+    // #258: mapped round bolts authored off map origin retain 1 shared master mesh.
+    {
+        const source =
+            \\ISO-10303-21;
+            \\HEADER;
+            \\FILE_SCHEMA(('IFC4'));
+            \\ENDSEC;
+            \\DATA;
+            \\#1=IFCCARTESIANPOINT((0.,0.,0.));
+            \\#2=IFCAXIS2PLACEMENT3D(#1,$,$);
+            \\#3=IFCDIRECTION((0.,0.,1.));
+            \\#4=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#2,$);
+            \\#5=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+            \\#6=IFCUNITASSIGNMENT((#5));
+            \\#7=IFCPROJECT('P',$,$,$,$,$,$,(#4),#6);
+            \\#10=IFCCARTESIANPOINT((100.,0.,0.));
+            \\#11=IFCAXIS2PLACEMENT3D(#10,$,$);
+            \\#12=IFCCIRCLEPROFILEDEF(.AREA.,$,$,0.012);
+            \\#13=IFCEXTRUDEDAREASOLID(#12,#11,#3,0.1);
+            \\#14=IFCSHAPEREPRESENTATION(#4,'Body','SweptSolid',(#13));
+            \\#15=IFCREPRESENTATIONMAP(#2,#14);
+            \\#16=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#1,1.,$);
+            \\#17=IFCMAPPEDITEM(#15,#16);
+            \\#18=IFCSHAPEREPRESENTATION(#4,'Body','MappedRepresentation',(#17));
+            \\#19=IFCPRODUCTDEFINITIONSHAPE($,$,(#18));
+            \\#20=IFCLOCALPLACEMENT($,#2);
+            \\#21=IFCCARTESIANPOINT((0.,1.,0.));
+            \\#22=IFCAXIS2PLACEMENT3D(#21,$,$);
+            \\#23=IFCLOCALPLACEMENT($,#22);
+            \\#30=IFCCOLUMN('C1',$,$,$,$,#20,#19,$,$);
+            \\#31=IFCCOLUMN('C2',$,$,$,$,#23,#19,$,$);
+            \\ENDSEC;
+            \\END-ISO-10303-21;
+        ;
+        var file = try parser.parseBytes(a, source, "bolts258.ifc");
+        defer file.deinit();
+        var report: diag.Report = .{ .mode = .strict };
+        var res = try native.buildSelectedReportedQuality(a, &file, flags, null, null, &report, .{ .chord_error_metres = 0.0005, .max_angle_radians = 0.1, .max_segments = 4096 });
+        defer res.render_storage.deinit(a);
+        try std.testing.expectEqual(@as(usize, 2), res.render.instance_count);
+        try std.testing.expectEqual(@as(usize, 1), res.render.geometry_count);
+    }
+}
