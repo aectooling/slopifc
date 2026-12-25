@@ -3572,8 +3572,9 @@ fn mapBodyItemMeshWithBooleans(
     // take them up in its profile first.
     const boolean = item.isType("IFCBOOLEANCLIPPINGRESULT") or item.isType("IFCBOOLEANRESULT");
     const advanced = mapping_mod.isAdvancedBrep(item);
+    const surface_model_host = item.isType("IFCSHELLBASEDSURFACEMODEL") or item.isType("IFCFACEBASEDSURFACEMODEL");
     const cut_host = if (subtract_voids and !boolean and !item.isType("IFCEXTRUDEDAREASOLID") and host != null and openings_index.contains(host.?.id)) host else null;
-    if (!advanced) if (cut_host) |h| {
+    if (!advanced and !surface_model_host) if (cut_host) |h| {
         const mesh = try mapBodyItemMeshWithBooleans(mesh_alloc, openings_index, file, alloc, item, accum, h, false, placement, null, issues, quality, error_out, cancellation);
         return finishHostMesh(mesh_alloc, openings_index, file, h, item, accum, mesh, placement, issues, quality, error_out, null);
     };
@@ -3859,7 +3860,8 @@ fn mapBodyItemMeshWithBooleans(
             try errors.propagateResource(err);
             return null;
         } else null;
-        const f = mapping_mod.collectFacetedWithQuality(file, alloc, item, accum, observed, false, local_quality, cancellation) catch |err| {
+        var reduced_surface: ?u64 = null;
+        const f = mapping_mod.collectFacetedWithQuality(file, alloc, item, accum, observed, false, local_quality, true, &reduced_surface, cancellation) catch |err| {
             try errors.propagateResource(err);
             return null;
         };
@@ -3874,6 +3876,7 @@ fn mapBodyItemMeshWithBooleans(
         const ff = f orelse return null;
         var mesh = (try buildMeshFromFaceted(mesh_alloc, alloc, ff, error_out)) orelse return null;
         if (affine.reflected) reverseMeshOrientation(&mesh);
+        if (surface_model) if (cut_host) |h| return finishHostMesh(mesh_alloc, openings_index, file, h, item, accum, mesh, placement, issues, quality, error_out, reduced_surface);
         return mesh;
     }
 

@@ -5074,6 +5074,10 @@ fn collectShell(
         diagnostics.noteDetail(issues, .dropped_topology, .empty_bound, shell.id);
         return;
     };
+    if (faces.len == 0) {
+        diagnostics.noteDetail(issues, .dropped_topology, .empty_bound, shell.id);
+        return;
+    }
     var scratch: FaceRingScratch = .{};
     defer scratch.deinit(alloc);
     for (faces) |f| {
@@ -5798,6 +5802,10 @@ fn scanSurfaceModelFaces(
         has_malformed.* = true;
         return;
     };
+    if (shells.len == 0) {
+        has_malformed.* = true;
+        return;
+    }
     for (shells) |member| {
         const shell_id = member.value.asRef() orelse {
             has_malformed.* = true;
@@ -5822,6 +5830,10 @@ fn scanSurfaceModelFaces(
             has_malformed.* = true;
             continue;
         };
+        if (faces.len == 0) {
+            has_malformed.* = true;
+            continue;
+        }
         for (faces) |f| {
             const face_id = f.value.asRef() orelse {
                 has_malformed.* = true;
@@ -5889,10 +5901,21 @@ pub fn collectFacetedReported(file: *const IfcFile, alloc: std.mem.Allocator, it
 }
 
 pub fn collectFacetedWithReplay(file: *const IfcFile, alloc: std.mem.Allocator, item: EntityInstance, accum: Mat4, issues: ?*diagnostics.Issues, comptime full_replay: bool, cancellation: ?*const @import("work.zig").Cancellation) Error!?tax.Faceted {
-    return collectFacetedWithQuality(file, alloc, item, accum, issues, full_replay, null, cancellation);
+    return collectFacetedWithQuality(file, alloc, item, accum, issues, full_replay, null, true, null, cancellation);
 }
 
-pub fn collectFacetedWithQuality(file: *const IfcFile, alloc: std.mem.Allocator, item: EntityInstance, accum: Mat4, issues: ?*diagnostics.Issues, comptime full_replay: bool, quality: ?curve_quality.Resolved, cancellation: ?*const @import("work.zig").Cancellation) Error!?tax.Faceted {
+pub fn collectFacetedWithQuality(
+    file: *const IfcFile,
+    alloc: std.mem.Allocator,
+    item: EntityInstance,
+    accum: Mat4,
+    issues: ?*diagnostics.Issues,
+    comptime full_replay: bool,
+    quality: ?curve_quality.Resolved,
+    allow_display_coarsening: bool,
+    reduced_surface: ?*?u64,
+    cancellation: ?*const @import("work.zig").Cancellation,
+) Error!?tax.Faceted {
     var verts: std.ArrayListUnmanaged(tax.Point3) = .empty;
     defer verts.deinit(alloc);
     var tris: std.ArrayListUnmanaged([3]u32) = .empty;
@@ -5919,9 +5942,26 @@ pub fn collectFacetedWithQuality(file: *const IfcFile, alloc: std.mem.Allocator,
             alloc.free(af.tris);
         };
         if (adv_faces.items.len != 0) {
+            const effective_quality: ?curve_quality.Resolved = if (quality) |q| q else blk: {
+                // Resolved.init gives 0.5 mm physical error for valid or absent units
+                // and chord_error = null for cyclic/unusable units so curved faces
+                // never silently flatten on unit errors.
+                const default_q = curve_quality.Resolved.init(file, .{
+                    .chord_error_metres = 0.0005,
+                    .max_angle_radians = 0.35,
+                    .max_segments = 4096,
+                }) catch |err| switch (err) {
+                    error.GeometryTooLarge => return error.GeometryTooLarge,
+                    error.InvalidOptions => return error.MalformedGeometry,
+                };
+                break :blk default_q.withTransform(accum.m) catch |err| {
+                    diagnostics.noteDetail(issues, .invalid_geometry, .invalid_placement, item.id);
+                    return err;
+                };
+            };
             var work: @import("work.zig").Work = .{ .cancellation = cancellation };
             var culprit: ?u64 = null;
-            adv_faceted = advanced_brep.collectSurfaceFaces(file, alloc, adv_faces.items, accum, quality, &work, &culprit, true) catch |err| {
+            adv_faceted = advanced_brep.collectSurfaceFaces(file, alloc, adv_faces.items, accum, effective_quality, &work, &culprit, allow_display_coarsening) catch |err| {
                 const culprit_id = culprit orelse item.id;
                 switch (err) {
                     error.UnsupportedEntity => diagnostics.noteDetail(
@@ -5937,8 +5977,12 @@ pub fn collectFacetedWithQuality(file: *const IfcFile, alloc: std.mem.Allocator,
                 return err;
             };
             // Propagate display coarsening diagnostics so strict mode rejects
-            // coarsened surface models and best-effort reports resource_limit.
-            if (culprit) |id| diagnostics.noteDetail(issues, .resource_limit, .resource_limit, id);
+            // coarsened surface models, best-effort reports resource_limit, and
+            // opening hosts do not cut coarsened geometry.
+            if (culprit) |id| {
+                diagnostics.noteDetail(issues, .resource_limit, .resource_limit, id);
+                if (reduced_surface) |out| out.* = id;
+            }
             if (!has_faceted and !has_malformed) return adv_faceted;
         }
         const skip_advanced = adv_faces.items.len != 0;

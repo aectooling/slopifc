@@ -993,12 +993,20 @@ const Side = [2]u32;
 /// How far a side leaves the surface, and where to split it.
 const Bow = struct { off: f64 = 0, at: f64 = 0.5 };
 
+fn orientExact(a: UV, b: UV, c: UV) f128 {
+    const bx = @as(f128, b[0]) - @as(f128, a[0]);
+    const by = @as(f128, b[1]) - @as(f128, a[1]);
+    const cx = @as(f128, c[0]) - @as(f128, a[0]);
+    const cy = @as(f128, c[1]) - @as(f128, a[1]);
+    return bx * cy - by * cx;
+}
+
 /// O(N) zigzag triangulation for a simple weakly-convex CCW parameter ring
 /// (such as a rectangular UV patch or a seam-cut ruled face). Avoids the O(N^2)
 /// fan triangulation produced by ear clipping on long thin two-rail strips.
-/// Requires exact non-negative turns, no zero-length edges or 180-degree
-/// fold-backs, winding number 1, and exact monotone chains (zero tolerance);
-/// any ring failing these checks falls back to general ear clipping.
+/// Requires exact non-negative turns in f128, no zero-length edges or
+/// 180-degree fold-backs, winding number 1, and exact monotone chains (zero
+/// tolerance); any ring failing these checks falls back to general ear clipping.
 fn triangulateConvexStrip(alloc: A, verts: []const Vertex) Error!?[][3]u32 {
     const n = verts.len;
     if (n < 8) return null;
@@ -1007,7 +1015,7 @@ fn triangulateConvexStrip(alloc: A, verts: []const Vertex) Error!?[][3]u32 {
             return e[1] > 0 or (e[1] == 0 and e[0] >= 0);
         }
     }.check;
-    var signed2: f64 = 0;
+    var signed2: f128 = 0;
     var wraps: usize = 0;
     for (0..n) |i| {
         const a = verts[i].uv;
@@ -1018,15 +1026,17 @@ fn triangulateConvexStrip(alloc: A, verts: []const Vertex) Error!?[][3]u32 {
         const len1_sq = e1[0] * e1[0] + e1[1] * e1[1];
         const len2_sq = e2[0] * e2[0] + e2[1] * e2[1];
         if (!(len1_sq > 0 and len2_sq > 0 and std.math.isFinite(len1_sq + len2_sq))) return null;
-        const turn = orient(a, b, c);
+        const turn = orientExact(a, b, c);
         if (!std.math.isFinite(turn) or turn < 0) return null;
         // Reject 180-degree fold-backs on collinear consecutive edges.
-        if (turn == 0 and !(e1[0] * e2[0] + e1[1] * e2[1] > 0)) return null;
+        const dot = (@as(f128, b[0]) - @as(f128, a[0])) * (@as(f128, c[0]) - @as(f128, b[0])) +
+            (@as(f128, b[1]) - @as(f128, a[1])) * (@as(f128, c[1]) - @as(f128, b[1]));
+        if (turn == 0 and !(dot > 0)) return null;
         if (upperHalf(e1) != upperHalf(e2) and upperHalf(e2)) {
             wraps += 1;
             if (wraps > 1) return null;
         }
-        signed2 += a[0] * b[1] - a[1] * b[0];
+        signed2 += @as(f128, a[0]) * @as(f128, b[1]) - @as(f128, a[1]) * @as(f128, b[0]);
     }
     if (!(signed2 > 0) or wraps != 1) return null;
     var lo_uv = verts[0].uv;
@@ -1073,7 +1083,7 @@ fn triangulateConvexStrip(alloc: A, verts: []const Vertex) Error!?[][3]u32 {
         const uj: u32 = @intCast((left + n - j) % n);
         if (i + 1 == lower_len - 1 and j + 1 == upper_len - 1) {
             const t = [3]u32{ li, @intCast(right), uj };
-            if (!(orient(verts[t[0]].uv, verts[t[1]].uv, verts[t[2]].uv) > 0)) return null;
+            if (!(orientExact(verts[t[0]].uv, verts[t[1]].uv, verts[t[2]].uv) > 0 and orient(verts[t[0]].uv, verts[t[1]].uv, verts[t[2]].uv) > 0)) return null;
             tris[out] = t;
             out += 1;
             break;
@@ -1083,14 +1093,14 @@ fn triangulateConvexStrip(alloc: A, verts: []const Vertex) Error!?[][3]u32 {
         if (advance_lower) {
             const nxt: u32 = @intCast((left + i + 1) % n);
             const t = [3]u32{ li, nxt, uj };
-            if (!(orient(verts[t[0]].uv, verts[t[1]].uv, verts[t[2]].uv) > 0)) return null;
+            if (!(orientExact(verts[t[0]].uv, verts[t[1]].uv, verts[t[2]].uv) > 0 and orient(verts[t[0]].uv, verts[t[1]].uv, verts[t[2]].uv) > 0)) return null;
             tris[out] = t;
             out += 1;
             i += 1;
         } else {
             const nxt: u32 = @intCast((left + n - j - 1) % n);
             const t = [3]u32{ li, nxt, uj };
-            if (!(orient(verts[t[0]].uv, verts[t[1]].uv, verts[t[2]].uv) > 0)) return null;
+            if (!(orientExact(verts[t[0]].uv, verts[t[1]].uv, verts[t[2]].uv) > 0 and orient(verts[t[0]].uv, verts[t[1]].uv, verts[t[2]].uv) > 0)) return null;
             tris[out] = t;
             out += 1;
             j += 1;
@@ -1878,4 +1888,22 @@ test "triangulateConvexStrip declines narrow self-intersecting UV rings and cyli
         try ctx.verts.append(aa, .{ @cos(uv[0]), @sin(uv[0]), uv[1] });
     }
     try std.testing.expectError(error.MalformedGeometry, append(&ctx, file.byId(3).?, true, &.{&loop}));
+
+    // (0,0), (1,0.1), (5,0.5) evaluates to 0.0 in f64 but has a negative f128
+    // determinant; triangulateConvexStrip must decline any ring containing it.
+    const f64_tie_ring = [_]UV{
+        .{ 0.0, 0.0 },
+        .{ 1.0, 0.1 },
+        .{ 5.0, 0.5 },
+        .{ 5.0, 1.0 },
+        .{ 4.0, 1.0 },
+        .{ 3.0, 1.0 },
+        .{ 2.0, 1.0 },
+        .{ 0.0, 1.0 },
+    };
+    var tie_verts: [f64_tie_ring.len]Vertex = undefined;
+    for (f64_tie_ring, &tie_verts) |uv, *v| v.* = .{ .uv = uv, .point = .{ uv[0], uv[1], 0 } };
+    try std.testing.expectEqual(@as(f64, 0.0), orient(f64_tie_ring[0], f64_tie_ring[1], f64_tie_ring[2]));
+    try std.testing.expect(orientExact(f64_tie_ring[0], f64_tie_ring[1], f64_tie_ring[2]) < 0);
+    try std.testing.expectEqual(@as(?[][3]u32, null), try triangulateConvexStrip(a, &tie_verts));
 }

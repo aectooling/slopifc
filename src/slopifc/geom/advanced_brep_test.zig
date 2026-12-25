@@ -1514,7 +1514,7 @@ test "curved IfcAdvancedFace in IfcShellBasedSurfaceModel and IfcFaceBasedSurfac
         const dome_quality = Quality{ .chord_error = 5e-4, .max_angle = 0.35, .max_segments = 4096 };
         for ([_]u64{ sbsm, fbsm }) |model_id| {
             var issues: diag.Issues = .{};
-            const faceted = (try mapping.collectFacetedWithQuality(&file, a, file.byId(model_id).?, .identity(), &issues, false, dome_quality, null)).?;
+            const faceted = (try mapping.collectFacetedWithQuality(&file, a, file.byId(model_id).?, .identity(), &issues, false, dome_quality, true, null, null)).?;
             try testing.expect(!issues.incomplete());
             try testing.expect(faceted.tris.len > 1000);
             var z_max: f64 = -std.math.inf(f64);
@@ -1530,7 +1530,7 @@ test "curved IfcAdvancedFace in IfcShellBasedSurfaceModel and IfcFaceBasedSurfac
         // Planar IfcAdvancedFace with straight or curved B-spline trim in a surface model.
         {
             var issues: diag.Issues = .{};
-            const faceted = (try mapping.collectFacetedWithQuality(&file, a, file.byId(planar_sbsm).?, .identity(), &issues, false, dome_quality, null)).?;
+            const faceted = (try mapping.collectFacetedWithQuality(&file, a, file.byId(planar_sbsm).?, .identity(), &issues, false, dome_quality, true, null, null)).?;
             try testing.expect(!issues.incomplete());
             var z_max: f64 = -std.math.inf(f64);
             var y_min: f64 = std.math.inf(f64);
@@ -1548,7 +1548,7 @@ test "curved IfcAdvancedFace in IfcShellBasedSurfaceModel and IfcFaceBasedSurfac
             var issues: diag.Issues = .{};
             try testing.expectError(
                 error.UnsupportedEntity,
-                mapping.collectFacetedWithQuality(&file, a, file.byId(unsup_sbsm).?, .identity(), &issues, false, dome_quality, null),
+                mapping.collectFacetedWithQuality(&file, a, file.byId(unsup_sbsm).?, .identity(), &issues, false, dome_quality, true, null, null),
             );
             try testing.expect(issues.has(.unsupported_item));
         }

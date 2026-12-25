@@ -494,3 +494,60 @@ ENDSEC;END-ISO-10303-21;
             model.prepare_geometry(
                 GeometryOptions(diagnostics="strict", curve_quality=CurveQuality(0.0005, 0.35))
             )
+
+
+def test_surface_model_opening_quality_and_empty_shell_293():
+    cyl_opening_ifc = """ISO-10303-21;
+HEADER;FILE_DESCRIPTION((''),'2;1');FILE_NAME('','2026-01-01T00:00:00',(''),(''),'','','');FILE_SCHEMA(('IFC4'));ENDSEC;
+DATA;
+#1=IFCCARTESIANPOINT((0.,0.,0.));
+#2=IFCAXIS2PLACEMENT3D(#1,$,$);
+#3=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#2,$);
+#4=IFCLOCALPLACEMENT($,#2);
+#10=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+#11=IFCUNITASSIGNMENT((#10));
+#12=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,(#3),#11);
+#20=IFCCARTESIANPOINT((0.,0.,4.));
+#21=IFCAXIS2PLACEMENT3D(#20,$,$);
+#22=IFCCARTESIANPOINT((1.,0.,0.));
+#23=IFCCARTESIANPOINT((1.,0.,4.));
+#24=IFCVERTEXPOINT(#22);
+#25=IFCVERTEXPOINT(#23);
+#26=IFCCIRCLE(#2,1.);
+#27=IFCCIRCLE(#21,1.);
+#28=IFCPOLYLINE((#22,#23));
+#29=IFCEDGECURVE(#24,#24,#26,.T.);
+#30=IFCEDGECURVE(#25,#25,#27,.T.);
+#31=IFCEDGECURVE(#24,#25,#28,.T.);
+#32=IFCORIENTEDEDGE(*,*,#29,.T.);#33=IFCORIENTEDEDGE(*,*,#31,.T.);#34=IFCORIENTEDEDGE(*,*,#30,.F.);#35=IFCORIENTEDEDGE(*,*,#31,.F.);
+#36=IFCEDGELOOP((#32,#33,#34,#35));
+#37=IFCFACEOUTERBOUND(#36,.T.);
+#38=IFCCYLINDRICALSURFACE(#2,1.);
+#39=IFCADVANCEDFACE((#37),#38,.T.);
+#40=IFCORIENTEDEDGE(*,*,#29,.F.);#41=IFCEDGELOOP((#40));#42=IFCFACEOUTERBOUND(#41,.T.);#43=IFCPLANE(#2);#44=IFCADVANCEDFACE((#42),#43,.F.);
+#45=IFCORIENTEDEDGE(*,*,#30,.T.);#46=IFCEDGELOOP((#45));#47=IFCFACEOUTERBOUND(#46,.T.);#48=IFCPLANE(#21);#49=IFCADVANCEDFACE((#47),#48,.T.);
+#50=IFCCLOSEDSHELL((#39,#44,#49));
+#51=IFCSHELLBASEDSURFACEMODEL((#50));
+#52=IFCSHAPEREPRESENTATION(#3,'Body','SurfaceModel',(#51));
+#53=IFCPRODUCTDEFINITIONSHAPE($,$,(#52));
+#54=IFCWALL('0000000000000000000002',$,'cyl',$,$,#4,#53,$,$);
+#60=IFCCARTESIANPOINT((0.,0.,1.));
+#61=IFCAXIS2PLACEMENT3D(#60,$,$);
+#62=IFCDIRECTION((0.,0.,1.));
+#63=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,3.,0.5);
+#64=IFCEXTRUDEDAREASOLID(#63,#61,#62,2.);
+#65=IFCSHAPEREPRESENTATION(#3,'Body','SweptSolid',(#64));
+#66=IFCPRODUCTDEFINITIONSHAPE($,$,(#65));
+#67=IFCOPENINGELEMENT('0000000000000000000003',$,'slot',$,$,#4,#66,$,$);
+#68=IFCRELVOIDSELEMENT('0000000000000000000004',$,$,$,#54,#67);
+ENDSEC;END-ISO-10303-21;
+"""
+    with slopifc.open_bytes(cyl_opening_ifc.encode()) as model:
+        coarse = model.prepare_geometry(
+            GeometryOptions(diagnostics="strict", curve_quality=CurveQuality(0.05, 0.35))
+        )
+        fine = model.prepare_geometry(
+            GeometryOptions(diagnostics="strict", curve_quality=CurveQuality(0.00001, 0.35))
+        )
+        assert len(coarse.instance_mesh(0).triangles) < 120
+        assert len(fine.instance_mesh(0).triangles) > 1500

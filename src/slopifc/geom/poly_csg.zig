@@ -417,10 +417,11 @@ const Tree = struct {
 
     fn collectFaceted(tree: *Tree, item: Entity, issues: *Issues) !PolySolid {
         const scratch = tree.budget.scratch;
-        const collected = (try mapping.collectFacetedReported(tree.file, scratch, item, .identity(), issues)) orelse return error.UnsupportedBooleanOperand;
+        const collected = (try mapping.collectFacetedWithQuality(tree.file, scratch, item, .identity(), issues, false, tree.quality, false, null, planar.cancellation)) orelse return error.UnsupportedBooleanOperand;
         defer {
             scratch.free(collected.verts);
             scratch.free(collected.tris);
+            if (collected.tri_faces.len != 0) scratch.free(collected.tri_faces);
         }
         return .{
             .verts = try tree.a.dupe(V, collected.verts),

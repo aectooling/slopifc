@@ -1687,4 +1687,263 @@ test "surface model honours caller CurveQuality, reports coarsening, rejects cyc
             native.buildSelectedReportedQuality(a, &file, prep_flags, null, null, &strict_report, null),
         );
     }
+
+    // 5) Omitted (null) CurveQuality with valid metre units refines a shallow 10 mm-rise
+    //    B-spline dome in both IfcShellBasedSurfaceModel and IfcFaceBasedSurfaceModel
+    //    (never flattening to 2 triangles at Z=0), while cyclic units still fail cleanly.
+    inline for (.{
+        "#50=IFCOPENSHELL((#48));\n#51=IFCSHELLBASEDSURFACEMODEL((#50));",
+        "#50=IFCCONNECTEDFACESET((#48));\n#51=IFCFACEBASEDSURFACEMODEL((#50));",
+    }) |model_decl| {
+        const valid_src = comptime step.document("IFC4", &.{
+            metres,
+            "#1=IFCCARTESIANPOINT((0.,0.,0.));",
+            "#2=IFCAXIS2PLACEMENT3D(#1,$,$);",
+            "#3=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#2,$);",
+            "#4=IFCLOCALPLACEMENT($,#2);",
+            "#20=IFCCARTESIANPOINT((0.,0.,0.));#21=IFCCARTESIANPOINT((0.,5.,0.));#22=IFCCARTESIANPOINT((0.,10.,0.));",
+            "#23=IFCCARTESIANPOINT((5.,0.,0.));#24=IFCCARTESIANPOINT((5.,5.,0.04));#25=IFCCARTESIANPOINT((5.,10.,0.));",
+            "#26=IFCCARTESIANPOINT((10.,0.,0.));#27=IFCCARTESIANPOINT((10.,5.,0.));#28=IFCCARTESIANPOINT((10.,10.,0.));",
+            "#30=IFCVERTEXPOINT(#20);#31=IFCVERTEXPOINT(#26);#32=IFCVERTEXPOINT(#28);#33=IFCVERTEXPOINT(#22);",
+            "#34=IFCPOLYLINE((#20,#26));#35=IFCPOLYLINE((#26,#28));#36=IFCPOLYLINE((#28,#22));#37=IFCPOLYLINE((#22,#20));",
+            "#38=IFCEDGECURVE(#30,#31,#34,.T.);#39=IFCEDGECURVE(#31,#32,#35,.T.);#40=IFCEDGECURVE(#32,#33,#36,.T.);#41=IFCEDGECURVE(#33,#30,#37,.T.);",
+            "#42=IFCORIENTEDEDGE(*,*,#38,.T.);#43=IFCORIENTEDEDGE(*,*,#39,.T.);#44=IFCORIENTEDEDGE(*,*,#40,.T.);#45=IFCORIENTEDEDGE(*,*,#41,.T.);",
+            "#46=IFCEDGELOOP((#42,#43,#44,#45));",
+            "#47=IFCFACEOUTERBOUND(#46,.T.);",
+            "#49=IFCBSPLINESURFACEWITHKNOTS(2,2,((#20,#21,#22),(#23,#24,#25),(#26,#27,#28)),.UNSPECIFIED.,.F.,.F.,.F.,(3,3),(3,3),(0.,1.),(0.,1.),.UNSPECIFIED.);",
+            "#48=IFCADVANCEDFACE((#47),#49,.T.);",
+            model_decl,
+            "#52=IFCSHAPEREPRESENTATION(#3,'Body','SurfaceModel',(#51));",
+            "#53=IFCPRODUCTDEFINITIONSHAPE($,$,(#52));",
+            "#54=IFCCOVERING('0000000000000000002935',$,'shallow-dome',$,$,#4,#53,$,$);",
+        });
+        var file = try parser.parseBytes(a, valid_src, "shallow-null-q.ifc");
+        defer file.deinit();
+        var strict_report: diag.Report = .{ .mode = .strict };
+        var res = try native.buildSelectedReportedQuality(a, &file, prep_flags, null, null, &strict_report, null);
+        defer res.render_storage.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), strict_report.observed_count);
+        try std.testing.expectEqual(@as(usize, 1), res.render.instance_count);
+        const g = res.render_storage.instance_geometry_indices[0];
+        const tris = res.render_storage.geometry_index_counts[g] / 3;
+        try std.testing.expect(tris >= 50);
+        const b = res.render_storage.geometry_bounds[g * 6 ..][0..6];
+        try std.testing.expectApproxEqAbs(@as(f32, 0.01), b[5], 0.002);
+
+        const cyclic_src = comptime step.document("IFC4", &.{
+            unusable,
+            "#1=IFCCARTESIANPOINT((0.,0.,0.));",
+            "#2=IFCAXIS2PLACEMENT3D(#1,$,$);",
+            "#3=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#2,$);",
+            "#4=IFCLOCALPLACEMENT($,#2);",
+            "#20=IFCCARTESIANPOINT((0.,0.,0.));#21=IFCCARTESIANPOINT((0.,5.,0.));#22=IFCCARTESIANPOINT((0.,10.,0.));",
+            "#23=IFCCARTESIANPOINT((5.,0.,0.));#24=IFCCARTESIANPOINT((5.,5.,0.04));#25=IFCCARTESIANPOINT((5.,10.,0.));",
+            "#26=IFCCARTESIANPOINT((10.,0.,0.));#27=IFCCARTESIANPOINT((10.,5.,0.));#28=IFCCARTESIANPOINT((10.,10.,0.));",
+            "#30=IFCVERTEXPOINT(#20);#31=IFCVERTEXPOINT(#26);#32=IFCVERTEXPOINT(#28);#33=IFCVERTEXPOINT(#22);",
+            "#34=IFCPOLYLINE((#20,#26));#35=IFCPOLYLINE((#26,#28));#36=IFCPOLYLINE((#28,#22));#37=IFCPOLYLINE((#22,#20));",
+            "#38=IFCEDGECURVE(#30,#31,#34,.T.);#39=IFCEDGECURVE(#31,#32,#35,.T.);#40=IFCEDGECURVE(#32,#33,#36,.T.);#41=IFCEDGECURVE(#33,#30,#37,.T.);",
+            "#42=IFCORIENTEDEDGE(*,*,#38,.T.);#43=IFCORIENTEDEDGE(*,*,#39,.T.);#44=IFCORIENTEDEDGE(*,*,#40,.T.);#45=IFCORIENTEDEDGE(*,*,#41,.T.);",
+            "#46=IFCEDGELOOP((#42,#43,#44,#45));",
+            "#47=IFCFACEOUTERBOUND(#46,.T.);",
+            "#49=IFCBSPLINESURFACEWITHKNOTS(2,2,((#20,#21,#22),(#23,#24,#25),(#26,#27,#28)),.UNSPECIFIED.,.F.,.F.,.F.,(3,3),(3,3),(0.,1.),(0.,1.),.UNSPECIFIED.);",
+            "#48=IFCADVANCEDFACE((#47),#49,.T.);",
+            model_decl,
+            "#52=IFCSHAPEREPRESENTATION(#3,'Body','SurfaceModel',(#51));",
+            "#53=IFCPRODUCTDEFINITIONSHAPE($,$,(#52));",
+            "#54=IFCCOVERING('0000000000000000002936',$,'cyclic-null-q',$,$,#4,#53,$,$);",
+        });
+        var cfile = try parser.parseBytes(a, cyclic_src, "cyclic-null-q.ifc");
+        defer cfile.deinit();
+        var records: [8]diag.Record = undefined;
+        var be_report: diag.Report = .{ .mode = .best_effort, .capture_details = true, .records = &records };
+        var be = try native.buildSelectedReportedQuality(a, &cfile, prep_flags, null, null, &be_report, null);
+        defer be.render_storage.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), be.render.instance_count);
+        try std.testing.expect(be_report.observed_count > 0);
+    }
+
+    // 6) Empty shell IFCOPENSHELL(()) alongside a valid advanced face reports
+    //    dropped_topology and fails strict mode.
+    {
+        const src = comptime step.document("IFC4", &.{
+            metres,
+            "#1=IFCCARTESIANPOINT((0.,0.,0.));",
+            "#2=IFCAXIS2PLACEMENT3D(#1,$,$);",
+            "#3=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#2,$);",
+            "#4=IFCLOCALPLACEMENT($,#2);",
+            "#20=IFCCARTESIANPOINT((0.,0.,0.));#21=IFCCARTESIANPOINT((2.,0.,0.));#22=IFCCARTESIANPOINT((0.,2.,0.));",
+            "#23=IFCVERTEXPOINT(#20);#24=IFCVERTEXPOINT(#21);#25=IFCVERTEXPOINT(#22);",
+            "#26=IFCPOLYLINE((#20,#21));#27=IFCPOLYLINE((#21,#22));#28=IFCPOLYLINE((#22,#20));",
+            "#29=IFCEDGECURVE(#23,#24,#26,.T.);#30=IFCEDGECURVE(#24,#25,#27,.T.);#31=IFCEDGECURVE(#25,#23,#28,.T.);",
+            "#32=IFCORIENTEDEDGE(*,*,#29,.T.);#33=IFCORIENTEDEDGE(*,*,#30,.T.);#34=IFCORIENTEDEDGE(*,*,#31,.T.);",
+            "#35=IFCEDGELOOP((#32,#33,#34));",
+            "#36=IFCFACEOUTERBOUND(#35,.T.);",
+            "#37=IFCPLANE(#2);",
+            "#38=IFCADVANCEDFACE((#36),#37,.T.);",
+            "#39=IFCOPENSHELL((#38));",
+            "#40=IFCOPENSHELL(());",
+            "#41=IFCSHELLBASEDSURFACEMODEL((#39,#40));",
+            "#42=IFCSHAPEREPRESENTATION(#3,'Body','SurfaceModel',(#41));",
+            "#43=IFCPRODUCTDEFINITIONSHAPE($,$,(#42));",
+            "#44=IFCCOVERING('0000000000000000002937',$,'empty-shell',$,$,#4,#43,$,$);",
+        });
+        var file = try parser.parseBytes(a, src, "empty-shell293.ifc");
+        defer file.deinit();
+        var records: [8]diag.Record = undefined;
+        var be_report: diag.Report = .{ .mode = .best_effort, .capture_details = true, .records = &records };
+        var be = try native.buildSelectedReportedQuality(a, &file, prep_flags, null, null, &be_report, null);
+        defer be.render_storage.deinit(a);
+        try std.testing.expect(be_report.observed_count > 0);
+        try std.testing.expectEqual(diag.Reason.dropped_topology, records[0].reason);
+
+        var strict_report: diag.Report = .{ .mode = .strict };
+        try std.testing.expectError(
+            error.IncompleteGeometry,
+            native.buildSelectedReportedQuality(a, &file, prep_flags, null, null, &strict_report, null),
+        );
+    }
+
+    // 7) Opening subtraction on a closed cylindrical IfcShellBasedSurfaceModel honors
+    //    CurveQuality (chord 0.05 vs 0.00001) and does not silently cut display-coarsened geometry.
+    {
+        const cyl_opening_src = comptime step.document("IFC4", &.{
+            metres,
+            "#1=IFCCARTESIANPOINT((0.,0.,0.));",
+            "#2=IFCAXIS2PLACEMENT3D(#1,$,$);",
+            "#3=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#2,$);",
+            "#4=IFCLOCALPLACEMENT($,#2);",
+            "#20=IFCCARTESIANPOINT((0.,0.,4.));",
+            "#21=IFCAXIS2PLACEMENT3D(#20,$,$);",
+            "#22=IFCCARTESIANPOINT((1.,0.,0.));",
+            "#23=IFCCARTESIANPOINT((1.,0.,4.));",
+            "#24=IFCVERTEXPOINT(#22);",
+            "#25=IFCVERTEXPOINT(#23);",
+            "#26=IFCCIRCLE(#2,1.);",
+            "#27=IFCCIRCLE(#21,1.);",
+            "#28=IFCPOLYLINE((#22,#23));",
+            "#29=IFCEDGECURVE(#24,#24,#26,.T.);",
+            "#30=IFCEDGECURVE(#25,#25,#27,.T.);",
+            "#31=IFCEDGECURVE(#24,#25,#28,.T.);",
+            // Side wall (cylindrical)
+            "#32=IFCORIENTEDEDGE(*,*,#29,.T.);#33=IFCORIENTEDEDGE(*,*,#31,.T.);#34=IFCORIENTEDEDGE(*,*,#30,.F.);#35=IFCORIENTEDEDGE(*,*,#31,.F.);",
+            "#36=IFCEDGELOOP((#32,#33,#34,#35));",
+            "#37=IFCFACEOUTERBOUND(#36,.T.);",
+            "#38=IFCCYLINDRICALSURFACE(#2,1.);",
+            "#39=IFCADVANCEDFACE((#37),#38,.T.);",
+            // Bottom cap
+            "#40=IFCORIENTEDEDGE(*,*,#29,.F.);",
+            "#41=IFCEDGELOOP((#40));",
+            "#42=IFCFACEOUTERBOUND(#41,.T.);",
+            "#43=IFCPLANE(#2);",
+            "#44=IFCADVANCEDFACE((#42),#43,.F.);",
+            // Top cap
+            "#45=IFCORIENTEDEDGE(*,*,#30,.T.);",
+            "#46=IFCEDGELOOP((#45));",
+            "#47=IFCFACEOUTERBOUND(#46,.T.);",
+            "#48=IFCPLANE(#21);",
+            "#49=IFCADVANCEDFACE((#47),#48,.T.);",
+            "#50=IFCCLOSEDSHELL((#39,#44,#49));",
+            "#51=IFCSHELLBASEDSURFACEMODEL((#50));",
+            "#52=IFCSHAPEREPRESENTATION(#3,'Body','SurfaceModel',(#51));",
+            "#53=IFCPRODUCTDEFINITIONSHAPE($,$,(#52));",
+            "#54=IFCWALL('0000000000000000002938',$,'cyl-wall',$,$,#4,#53,$,$);",
+            // Rectangular opening cutting through the cylinder at z in [1, 3]
+            "#60=IFCCARTESIANPOINT((0.,0.,1.));",
+            "#61=IFCAXIS2PLACEMENT3D(#60,$,$);",
+            "#62=IFCDIRECTION((0.,0.,1.));",
+            "#63=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,3.,0.5);",
+            "#64=IFCEXTRUDEDAREASOLID(#63,#61,#62,2.);",
+            "#65=IFCSHAPEREPRESENTATION(#3,'Body','SweptSolid',(#64));",
+            "#66=IFCPRODUCTDEFINITIONSHAPE($,$,(#65));",
+            "#67=IFCOPENINGELEMENT('0000000000000000002939',$,'slot',$,$,#4,#66,$,$);",
+            "#68=IFCRELVOIDSELEMENT('000000000000000000293A',$,$,$,#54,#67);",
+        });
+        var file = try parser.parseBytes(a, cyl_opening_src, "cyl-opening293.ifc");
+        defer file.deinit();
+        const void_flags = prep_flags | prepared.prepare_flag_subtract_openings;
+        var coarse_report: diag.Report = .{ .mode = .strict };
+        var coarse = try native.buildSelectedReportedQuality(a, &file, void_flags, null, null, &coarse_report, cq.Options{ .chord_error_metres = 0.05, .max_angle_radians = 0.35, .max_segments = 4096 });
+        defer coarse.render_storage.deinit(a);
+        var fine_report: diag.Report = .{ .mode = .strict };
+        var fine_res = try native.buildSelectedReportedQuality(a, &file, void_flags, null, null, &fine_report, cq.Options{ .chord_error_metres = 0.00001, .max_angle_radians = 0.35, .max_segments = 4096 });
+        defer fine_res.render_storage.deinit(a);
+        const coarse_tris = coarse.render_storage.geometry_index_counts[coarse.render_storage.instance_geometry_indices[0]] / 3;
+        const fine_tris = fine_res.render_storage.geometry_index_counts[fine_res.render_storage.instance_geometry_indices[0]] / 3;
+        try std.testing.expect(coarse_tris < 120);
+        try std.testing.expect(fine_tris > 1500);
+    }
+
+    // 8) Display-coarsened closed cylindrical surface model with opening must NOT silently
+    //    cut coarsened geometry: best_effort reports resource_limit + opening_fallback, strict fails.
+    {
+        const huge_cyl_opening_src = comptime step.document("IFC4", &.{
+            metres,
+            "#1=IFCCARTESIANPOINT((0.,0.,0.));",
+            "#2=IFCAXIS2PLACEMENT3D(#1,$,$);",
+            "#3=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#2,$);",
+            "#4=IFCLOCALPLACEMENT($,#2);",
+            "#20=IFCCARTESIANPOINT((0.,0.,4.));",
+            "#21=IFCAXIS2PLACEMENT3D(#20,$,$);",
+            "#22=IFCCARTESIANPOINT((2000.,0.,0.));",
+            "#23=IFCCARTESIANPOINT((2000.,0.,4.));",
+            "#24=IFCVERTEXPOINT(#22);",
+            "#25=IFCVERTEXPOINT(#23);",
+            "#26=IFCCIRCLE(#2,2000.);",
+            "#27=IFCCIRCLE(#21,2000.);",
+            "#28=IFCPOLYLINE((#22,#23));",
+            "#29=IFCEDGECURVE(#24,#24,#26,.T.);",
+            "#30=IFCEDGECURVE(#25,#25,#27,.T.);",
+            "#31=IFCEDGECURVE(#24,#25,#28,.T.);",
+            "#32=IFCORIENTEDEDGE(*,*,#29,.T.);#33=IFCORIENTEDEDGE(*,*,#31,.T.);#34=IFCORIENTEDEDGE(*,*,#30,.F.);#35=IFCORIENTEDEDGE(*,*,#31,.F.);",
+            "#36=IFCEDGELOOP((#32,#33,#34,#35));",
+            "#37=IFCFACEOUTERBOUND(#36,.T.);",
+            "#38=IFCCYLINDRICALSURFACE(#2,2000.);",
+            "#39=IFCADVANCEDFACE((#37),#38,.T.);",
+            "#40=IFCORIENTEDEDGE(*,*,#29,.F.);",
+            "#41=IFCEDGELOOP((#40));",
+            "#42=IFCFACEOUTERBOUND(#41,.T.);",
+            "#43=IFCPLANE(#2);",
+            "#44=IFCADVANCEDFACE((#42),#43,.F.);",
+            "#45=IFCORIENTEDEDGE(*,*,#30,.T.);",
+            "#46=IFCEDGELOOP((#45));",
+            "#47=IFCFACEOUTERBOUND(#46,.T.);",
+            "#48=IFCPLANE(#21);",
+            "#49=IFCADVANCEDFACE((#47),#48,.T.);",
+            "#50=IFCCLOSEDSHELL((#39,#44,#49));",
+            "#51=IFCSHELLBASEDSURFACEMODEL((#50));",
+            "#52=IFCSHAPEREPRESENTATION(#3,'Body','SurfaceModel',(#51));",
+            "#53=IFCPRODUCTDEFINITIONSHAPE($,$,(#52));",
+            "#54=IFCWALL('000000000000000000293B',$,'huge-cyl-wall',$,$,#4,#53,$,$);",
+            "#60=IFCCARTESIANPOINT((0.,0.,1.));",
+            "#61=IFCAXIS2PLACEMENT3D(#60,$,$);",
+            "#62=IFCDIRECTION((0.,0.,1.));",
+            "#63=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,5000.,10.);",
+            "#64=IFCEXTRUDEDAREASOLID(#63,#61,#62,2.);",
+            "#65=IFCSHAPEREPRESENTATION(#3,'Body','SweptSolid',(#64));",
+            "#66=IFCPRODUCTDEFINITIONSHAPE($,$,(#65));",
+            "#67=IFCOPENINGELEMENT('000000000000000000293C',$,'slot',$,$,#4,#66,$,$);",
+            "#68=IFCRELVOIDSELEMENT('000000000000000000293D',$,$,$,#54,#67);",
+        });
+        var file = try parser.parseBytes(a, huge_cyl_opening_src, "huge-cyl-opening293.ifc");
+        defer file.deinit();
+        const void_flags = prep_flags | prepared.prepare_flag_subtract_openings;
+        const q = cq.Options{ .chord_error_metres = 0.0005, .max_angle_radians = 0.35, .max_segments = 4096 };
+        var records: [8]diag.Record = undefined;
+        var be_report: diag.Report = .{ .mode = .best_effort, .capture_details = true, .records = &records };
+        var be = try native.buildSelectedReportedQuality(a, &file, void_flags, null, null, &be_report, q);
+        defer be.render_storage.deinit(a);
+        var saw_limit = false;
+        var saw_opening_fallback = false;
+        for (records[0..be_report.stored_count]) |rec| {
+            if (rec.reason == .resource_limit) saw_limit = true;
+            if (rec.reason == .opening_fallback and rec.detail == .resource_limit) saw_opening_fallback = true;
+        }
+        try std.testing.expect(saw_limit and saw_opening_fallback);
+
+        var strict_report: diag.Report = .{ .mode = .strict };
+        try std.testing.expectError(
+            error.IncompleteGeometry,
+            native.buildSelectedReportedQuality(a, &file, void_flags, null, null, &strict_report, q),
+        );
+    }
 }
