@@ -253,3 +253,17 @@ test "live_prepare_view validates options, origin v2, sealed models and historic
     try t.expectEqual(0, prepare.slopifc_wasm_prepare(sealed, prepare.prepare_flag_metadata));
     try t.expectEqual(@backingInt(types.Status.invalid_state), live.slopifc_wasm_edit_live_prepare_view(sealed, 1, flags, &ids, ids.len, &v1, &batch));
 }
+
+test "failed eager slopifc_wasm_edit_prepare reclaims unpublished index runs" {
+    const models = @import("model.zig");
+    const h = try helpers.openTestModel(source);
+    defer _ = s.slopifc_wasm_close(h);
+    // Ensure edit_abi exists (so prepare takes the prepared_index branch), then fail prepare under tight cap.
+    try t.expectEqual(0, e.slopifc_wasm_edit_index_release(h));
+    try t.expectEqual(@backingInt(types.Status.out_of_memory), e.slopifc_wasm_edit_prepare(h, 65536));
+    const model = models.active.?;
+    const prepared = &model.edit_abi.?.prepared_index.?;
+    try t.expect(prepared.index == null);
+    try t.expectEqual(@as(usize, 0), prepared.arena.chunks.items.len);
+    try t.expectEqual(@as(usize, 0), prepared.arena.retainedBytes());
+}

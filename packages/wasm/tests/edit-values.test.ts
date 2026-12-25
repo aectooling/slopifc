@@ -420,3 +420,52 @@ it('preserves explicit scanMode across tight-memory edits, undo, redo, and clear
     model.close()
   }
 })
+
+it('reclaims prepared reference index during affordable WASM typed commit at 60 and 61 pages', async () => {
+  const wasmBinary = readFileSync(new URL('../dist/slopifc.wasm', import.meta.url))
+  for (const maximumMemoryPages of [60, 61]) {
+    const runtime = await createSlopIfc({ wasmBinary, maximumMemoryPages })
+    const model = await runtime.open(tightFixture)
+    try {
+      model.edit.prepareReferenceIndex()
+      expect(model.edit.getReferenceIndexInfo().present).toBe(true)
+      const value = 'A'.repeat(50_000)
+      model.edit.commit([{ expressID: 10n, attribute: 3, value: { kind: 'string', value } }])
+      expect(model.edit.getRevision()).toBe(1n)
+      expect(model.getEntities().get(10n)?.getString('Description')).toBe(value)
+      expect(model.edit.getReferenceIndexInfo().present).toBe(false)
+    } finally {
+      model.close()
+    }
+  }
+})
+
+it('reclaims unpublished index pages when eager prepareReferenceIndex fails under cap', async () => {
+  const wasmBinary = readFileSync(new URL('../dist/slopifc.wasm', import.meta.url))
+  const runtime = await createSlopIfc({ wasmBinary, maximumMemoryPages: 96 })
+  const model = await runtime.open(tightFixture)
+  try {
+    // Cap too small for the 131 KiB index forces prepareReferenceIndex to fail;
+    // it must leave zero unpublished index pages or pre-funded pages trapped.
+    expect(() => model.edit.prepareReferenceIndex(100_000n)).toThrow(/memory/i)
+    expect(model.edit.getReferenceIndexInfo().present).toBe(false)
+
+    // Repeat with an uncapped prepare that fails mid-build under a tight 50-page limit.
+    const tightRuntime = await createSlopIfc({ wasmBinary, maximumMemoryPages: 50 })
+    const tightModel = await tightRuntime.open(tightFixture)
+    try {
+      const before = tightModel.getMemoryStats().wasmPagesCurrent
+      expect(() => tightModel.edit.prepareReferenceIndex()).toThrow(/memory/i)
+      expect(tightModel.edit.getReferenceIndexInfo().present).toBe(false)
+      // An affordable edit must still succeed after the failed eager prepare.
+      tightModel.edit.commit([{ expressID: 10n, attribute: 2, value: { kind: 'string', value: 'AfterFailedPrepare' } }])
+      expect(tightModel.edit.getRevision()).toBe(1n)
+      expect(tightModel.getEntities().get(10n)?.getString('Name')).toBe('AfterFailedPrepare')
+      expect(tightModel.getMemoryStats().wasmPagesCurrent).toBeGreaterThanOrEqual(before)
+    } finally {
+      tightModel.close()
+    }
+  } finally {
+    model.close()
+  }
+})

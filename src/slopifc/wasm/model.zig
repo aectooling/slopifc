@@ -320,10 +320,19 @@ pub const Model = struct {
         if (self.semantic_index) |*index| index.deinit();
         self.semantic_index = null;
     }
+    pub fn pendingIsEmpty(self: *const Model) bool {
+        const o = self.overlay orelse return false;
+        const p = o.pending orelse return false;
+        return p.changes.items.len == 0 and p.ranges.items.len == 0 and p.header == null and p.bulk_batch == null;
+    }
     pub fn commitTransaction(self: *Model) !edit.Summary {
         const overlay = self.overlay orelse return error.NoTransaction;
         errdefer overlay.abort();
-        try self.preflightTransactionText();
+        self.preflightTransactionText() catch |err| {
+            if (err == error.OutOfMemory and self.reclaimReferenceIndexForOom()) {
+                try self.preflightTransactionText();
+            } else return err;
+        };
         const summary = try overlay.commit(self.editBase());
         self.recordPublication(summary);
         return summary;

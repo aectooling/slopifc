@@ -99,39 +99,65 @@ fn run(handle: u32, version: u32, ptr: [*]const u8, len: u32, comptime operation
     };
     if (version != 1) return mem.fail(.abi_version, "edit value format version {d}; supported 1", .{version});
     if (len == 0 or !mem.validSlice(u8, ptr, len)) return mem.fail(.invalid_argument, "invalid edit value input span", .{});
-    var input = values.decode(mem.abi_allocator, ptr[0..len]) catch |err| return editing.failure(err);
-    defer input.deinit();
-    var scratch: std.heap.ArenaAllocator = .init(mem.abi_allocator);
-    defer scratch.deinit();
-    const a = scratch.allocator();
-    const status = if (operation == .storeys) editing.beginBuilder(handle, model) else editing.slopifc_wasm_edit_begin(handle);
-    if (status != types.ok) return status;
-    const result = stage(model, a, input.value, operation) catch |err| {
-        model.abortTransaction();
-        if (err == error.InsufficientEntropy) {
-            if (operation == .bootstrap) return editing.insufficientEntropy(authoring.requiredRandomBytes(input.value.list[2] != .omitted), .{});
-            if (operation == .storeys) return editing.insufficientEntropy(authoring.storeyRandomBytes(input.value.list[2].list.len), .{});
+    var input = values.decode(mem.abi_allocator, ptr[0..len]) catch |err| blk: {
+        if (err == error.OutOfMemory and model.reclaimReferenceIndexForOom()) {
+            break :blk values.decode(mem.abi_allocator, ptr[0..len]) catch |retry_err| return editing.failure(retry_err);
         }
-        if (operation == .storeys and err == error.InvalidContainerPlacement) {
-            const detail = model.overlay.?.last_builder_failure.?;
-            return mem.fail(.invalid_argument, "edit: InvalidContainerPlacement; builder storeys; column building; entity #{d}", .{detail.entity});
-        }
-        return if (operation == .owner_history) editing.propertyFailure(model, err, .{}) else editing.typedFailure(model, err);
+        return editing.failure(err);
     };
-    if (operation == .storeys and output.len != result.len) {
-        model.abortTransaction();
-        return editing.failure(error.InvalidColumns);
+    defer input.deinit();
+    const is_composing = operation == .storeys and editing.composing(model);
+    const id_mark: @import("../edit/overlay.zig").EditOverlay.IdCursor = if (model.overlay) |o| o.idCursor() else .{ .next = 0, .first = null, .exhausted = false };
+    var attempt: u8 = 0;
+    while (true) : (attempt += 1) {
+        var scratch: std.heap.ArenaAllocator = .init(mem.abi_allocator);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        const status = if (operation == .storeys) editing.beginBuilder(handle, model) else editing.slopifc_wasm_edit_begin(handle);
+        if (status != types.ok) return status;
+        const result = stage(model, a, input.value, operation) catch |err| {
+            model.abortTransaction();
+            if (err == error.OutOfMemory and attempt == 0 and !is_composing and model.reclaimReferenceIndexForOom()) {
+                if (model.overlay) |o| o.restoreIdCursor(id_mark);
+                continue;
+            }
+            if (err == error.InsufficientEntropy) {
+                if (operation == .bootstrap) return editing.insufficientEntropy(authoring.requiredRandomBytes(input.value.list[2] != .omitted), .{});
+                if (operation == .storeys) return editing.insufficientEntropy(authoring.storeyRandomBytes(input.value.list[2].list.len), .{});
+            }
+            if (operation == .storeys and err == error.InvalidContainerPlacement) {
+                const detail = model.overlay.?.last_builder_failure.?;
+                return mem.fail(.invalid_argument, "edit: InvalidContainerPlacement; builder storeys; column building; entity #{d}", .{detail.entity});
+            }
+            return if (operation == .owner_history) editing.propertyFailure(model, err, .{}) else editing.typedFailure(model, err);
+        };
+        if (operation == .storeys and output.len != result.len) {
+            model.abortTransaction();
+            return editing.failure(error.InvalidColumns);
+        }
+        if (operation == .storeys) {
+            _ = editing.finishBuilder(model) catch |err| {
+                if (err == error.OutOfMemory and attempt == 0 and !is_composing and model.reclaimReferenceIndexForOom()) {
+                    if (model.overlay) |o| o.restoreIdCursor(id_mark);
+                    continue;
+                }
+                return editing.failure(err);
+            };
+            @memcpy(output, result);
+        } else {
+            var revision: u64 = undefined;
+            const committed = editing.slopifc_wasm_edit_commit(handle, &revision);
+            if (committed != types.ok) {
+                if (committed == @backingInt(types.Status.out_of_memory) and attempt == 0 and model.reclaimReferenceIndexForOom()) {
+                    if (model.overlay) |o| o.restoreIdCursor(id_mark);
+                    continue;
+                }
+                return committed;
+            }
+            if (operation != .stamp) output.* = result;
+        }
+        return types.ok;
     }
-    if (operation == .storeys) {
-        _ = editing.finishBuilder(model) catch |err| return editing.failure(err);
-        @memcpy(output, result);
-    } else {
-        var revision: u64 = undefined;
-        const committed = editing.slopifc_wasm_edit_commit(handle, &revision);
-        if (committed != types.ok) return committed;
-        if (operation != .stamp) output.* = result;
-    }
-    return types.ok;
 }
 
 fn Result(comptime operation: Operation) type {
@@ -230,7 +256,12 @@ pub export fn slopifc_wasm_edit_remove_products(handle: u32, ptr: [*]const u8, l
         if (mem.validateOutput(DeletePreview, out, "invalid delete preview output")) |status| return status;
     }
     @import("mesh_exports.zig").requireEditable(model) catch |err| return editing.failure(err);
-    var input = values.decode(mem.abi_allocator, ptr[0..len]) catch |err| return editing.failure(err);
+    var input = values.decode(mem.abi_allocator, ptr[0..len]) catch |err| blk: {
+        if (err == error.OutOfMemory and model.reclaimReferenceIndexForOom()) {
+            break :blk values.decode(mem.abi_allocator, ptr[0..len]) catch |retry_err| return editing.failure(retry_err);
+        }
+        return editing.failure(err);
+    };
     defer input.deinit();
     if (input.value != .list or input.value.list.len > 500) return editing.failure(error.MalformedValue);
     var ids: [500]u64 = undefined;
@@ -240,11 +271,21 @@ pub export fn slopifc_wasm_edit_remove_products(handle: u32, ptr: [*]const u8, l
         if (status != types.ok) return status;
         model.abortTransaction();
     }
-    const result = safe.removeProducts(model.overlay.?, model.editBase(), ids[0..input.value.list.len], .{
-        .dry_run = preview == 1,
-        .report_retained = preview == 1,
-        .before_commit = .{ .context = model, .run = preflightDelete },
-    }, mem.abi_allocator) catch |err| return editing.typedFailure(model, err);
+    const id_mark = model.overlay.?.idCursor();
+    var attempt: u8 = 0;
+    const result = while (true) : (attempt += 1) {
+        break safe.removeProducts(model.overlay.?, model.editBase(), ids[0..input.value.list.len], .{
+            .dry_run = preview == 1,
+            .report_retained = preview == 1,
+            .before_commit = .{ .context = model, .run = preflightDelete },
+        }, mem.abi_allocator) catch |err| {
+            if (err == error.OutOfMemory and attempt == 0 and model.reclaimReferenceIndexForOom()) {
+                model.overlay.?.restoreIdCursor(id_mark);
+                continue;
+            }
+            return editing.typedFailure(model, err);
+        };
+    };
     defer result.deinit(mem.abi_allocator);
     if (result.summary) |summary| model.recordPublication(summary);
     if (preview == 1) {
@@ -355,19 +396,38 @@ pub export fn slopifc_wasm_edit_create_product(handle: u32, ptr: [*]const u8, le
         .model => |m| m,
     };
     if (len == 0 or len > 1_000_000 or !mem.validSlice(u8, ptr, len)) return editing.failure(error.MalformedValue);
-    var input = values.decode(mem.abi_allocator, ptr[0..len]) catch |err| return editing.failure(err);
-    defer input.deinit();
-    var arena: std.heap.ArenaAllocator = .init(mem.abi_allocator);
-    defer arena.deinit();
-    const status = editing.slopifc_wasm_edit_begin(handle);
-    if (status != types.ok) return status;
-    const id = stageProduct(model, arena.allocator(), input.value) catch |err| {
-        model.abortTransaction();
-        return editing.typedFailure(model, err);
+    var input = values.decode(mem.abi_allocator, ptr[0..len]) catch |err| blk: {
+        if (err == error.OutOfMemory and model.reclaimReferenceIndexForOom()) {
+            break :blk values.decode(mem.abi_allocator, ptr[0..len]) catch |retry_err| return editing.failure(retry_err);
+        }
+        return editing.failure(err);
     };
-    _ = model.commitTransaction() catch |err| return editing.typedFailure(model, err);
-    out.* = id;
-    return types.ok;
+    defer input.deinit();
+    const id_mark: @import("../edit/overlay.zig").EditOverlay.IdCursor = if (model.overlay) |o| o.idCursor() else .{ .next = 0, .first = null, .exhausted = false };
+    var attempt: u8 = 0;
+    while (true) : (attempt += 1) {
+        var arena: std.heap.ArenaAllocator = .init(mem.abi_allocator);
+        defer arena.deinit();
+        const status = editing.slopifc_wasm_edit_begin(handle);
+        if (status != types.ok) return status;
+        const id = stageProduct(model, arena.allocator(), input.value) catch |err| {
+            model.abortTransaction();
+            if (err == error.OutOfMemory and attempt == 0 and model.reclaimReferenceIndexForOom()) {
+                if (model.overlay) |o| o.restoreIdCursor(id_mark);
+                continue;
+            }
+            return editing.typedFailure(model, err);
+        };
+        _ = model.commitTransaction() catch |err| {
+            if (err == error.OutOfMemory and attempt == 0 and model.reclaimReferenceIndexForOom()) {
+                if (model.overlay) |o| o.restoreIdCursor(id_mark);
+                continue;
+            }
+            return editing.typedFailure(model, err);
+        };
+        out.* = id;
+        return types.ok;
+    }
 }
 fn bim(handle: u32, version: u32, ptr: [*]const u8, len: u32, out: [*]u8, capacity: u32, needed: *align(1) u32, command: bool) i32 {
     @import("../edit/memory.zig").last_request = 0;
@@ -382,33 +442,47 @@ fn bim(handle: u32, version: u32, ptr: [*]const u8, len: u32, out: [*]u8, capaci
     if (model.overlay) |o| if (o.pending != null) return editing.failure(error.TransactionActive);
     const edit = @import("../edit/overlay.zig");
 
-    var arena = std.heap.ArenaAllocator.init(mem.abi_allocator);
-    defer arena.deinit();
-    if (command) {
-        const status = editing.slopifc_wasm_edit_begin(handle);
-        if (status != types.ok) return status;
-    }
-    const prepared: ?*const edit.reference.Index = if (model.edit_abi) |state| blk: {
-        if (state.prepared_index) |*p| if (p.index) |*idx| break :blk idx;
-        break :blk null;
-    } else null;
-    const bytes = @import("../edit/bim_request.zig").run(&.{ .base = model.editBase(), .o = model.overlay, .prepared = prepared, .a = arena.allocator() }, ptr[0..len], command) catch |err| {
-        if (command) model.abortTransaction();
-        if (err == error.InsufficientEntropy) return editing.insufficientEntropy(@intCast(model.overlay.?.last_builder_failure.?.required_bytes), .{});
-        return editing.typedFailure(model, err);
-    };
-    needed.* = @intCast(bytes.len);
-    if (bytes.len > capacity) {
-        if (command) model.abortTransaction();
+    const id_mark: edit.EditOverlay.IdCursor = if (model.overlay) |o| o.idCursor() else .{ .next = 0, .first = null, .exhausted = false };
+    var attempt: u8 = 0;
+    while (true) : (attempt += 1) {
+        var arena = std.heap.ArenaAllocator.init(mem.abi_allocator);
+        defer arena.deinit();
+        if (command) {
+            const status = editing.slopifc_wasm_edit_begin(handle);
+            if (status != types.ok) return status;
+        }
+        const prepared: ?*const edit.reference.Index = if (model.edit_abi) |state| blk: {
+            if (state.prepared_index) |*p| if (p.index) |*idx| break :blk idx;
+            break :blk null;
+        } else null;
+        const bytes = @import("../edit/bim_request.zig").run(&.{ .base = model.editBase(), .o = model.overlay, .prepared = prepared, .a = arena.allocator() }, ptr[0..len], command) catch |err| {
+            if (command) model.abortTransaction();
+            if (err == error.OutOfMemory and attempt == 0 and model.reclaimReferenceIndexForOom()) {
+                if (command) if (model.overlay) |o| o.restoreIdCursor(id_mark);
+                continue;
+            }
+            if (err == error.InsufficientEntropy) return editing.insufficientEntropy(@intCast(model.overlay.?.last_builder_failure.?.required_bytes), .{});
+            return editing.typedFailure(model, err);
+        };
+        needed.* = @intCast(bytes.len);
+        if (bytes.len > capacity) {
+            if (command) model.abortTransaction();
+            return types.ok;
+        }
+        if (command) {
+            var revision: u64 = 0;
+            const status = editing.slopifc_wasm_edit_commit(handle, &revision);
+            if (status != types.ok) {
+                if (status == @backingInt(types.Status.out_of_memory) and attempt == 0 and model.reclaimReferenceIndexForOom()) {
+                    if (model.overlay) |o| o.restoreIdCursor(id_mark);
+                    continue;
+                }
+                return status;
+            }
+        }
+        @memcpy(out[0..bytes.len], bytes);
         return types.ok;
     }
-    if (command) {
-        var revision: u64 = 0;
-        const status = editing.slopifc_wasm_edit_commit(handle, &revision);
-        if (status != types.ok) return status;
-    }
-    @memcpy(out[0..bytes.len], bytes);
-    return types.ok;
 }
 pub export fn slopifc_wasm_edit_bim_query(handle: u32, version: u32, ptr: [*]const u8, len: u32, out: [*]u8, capacity: u32, needed: *align(1) u32) i32 {
     return bim(handle, version, ptr, len, out, capacity, needed, false);

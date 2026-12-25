@@ -86,7 +86,12 @@ pub export fn slopifc_wasm_edit_mesh_input_alloc(handle: u32, count: u32, out: *
     };
     requireBuilder(model) catch |err| return editing.failure(err);
     if (count == 0 or count > std.math.maxInt(usize) / @sizeOf(u64)) return invalidColumns();
-    const buffer = transfer.alloc(u64, count) catch |err| return editing.failure(err);
+    const buffer = transfer.alloc(u64, count) catch |err| blk: {
+        if (err == error.OutOfMemory and model.reclaimReferenceIndexForOom()) {
+            break :blk transfer.alloc(u64, count) catch |retry_err| return editing.failure(retry_err);
+        }
+        return editing.failure(err);
+    };
     out.* = mem.offsetOf(buffer.ptr);
     return types.ok;
 }
@@ -141,31 +146,49 @@ pub export fn slopifc_wasm_edit_triangle_meshes(handle: u32, request: *align(1) 
     memory.bulk_clock = if (types.is_wasm and columns.width & timing_flag != 0) clock else null;
     defer memory.bulk_clock = null;
     const now = memory.bulk_clock;
-    const bookkeeping = if (now) |read| read() else 0;
-    const status = editing.beginBuilder(handle, model);
-    if (status != types.ok) return status;
-    const setup_ms = if (now) |read| read() - bookkeeping else 0;
-    var metrics: meshes.Metrics = .{};
-    if (columns.width & cancel_flag != 0) model.overlay.?.bulk_cancellation = hostCancellation();
-    const staged = meshes.stage(model.overlay.?, model.editBase(), .{
-        .positions = positions,
-        .indices = indices,
-        .offsets = offsets,
-        .closed = closed,
-    }, ids, &metrics, memory.bulk_clock);
-    model.overlay.?.bulk_cancellation = null;
-    staged catch |err| return editing.failure(err);
-    metrics.bookkeeping_ms += setup_ms;
-    const commit = if (now) |read| read() else 0;
-    const summary = editing.finishBuilder(model) catch |err| return editing.failure(err);
-    metrics.commit_ms = if (now) |read| read() - commit else 0;
-    metrics.grow_calls = memory.growCalls() - before_grows;
-    metrics.grow_ms = memory.bulk_grow_ms - before_grow_ms;
-    metrics.committed_slack = memory.committedSlack();
-    metrics.committed_bytes = @as(u64, mem.noteWasmPages()) * memory.page;
-    const range = summary.created_range.?;
-    out.* = .{ .first_id = range.first, .revision = summary.revision, .record_count = range.count, .metrics = metrics };
-    return types.ok;
+    const is_composing = editing.composing(model);
+    const id_mark: @import("../edit/overlay.zig").EditOverlay.IdCursor = if (model.overlay) |o| o.idCursor() else .{ .next = 0, .first = null, .exhausted = false };
+    var attempt: u8 = 0;
+    while (true) : (attempt += 1) {
+        const bookkeeping = if (now) |read| read() else 0;
+        const status = editing.beginBuilder(handle, model);
+        if (status != types.ok) return status;
+        const setup_ms = if (now) |read| read() - bookkeeping else 0;
+        var metrics: meshes.Metrics = .{};
+        if (columns.width & cancel_flag != 0) model.overlay.?.bulk_cancellation = hostCancellation();
+        const staged = meshes.stage(model.overlay.?, model.editBase(), .{
+            .positions = positions,
+            .indices = indices,
+            .offsets = offsets,
+            .closed = closed,
+        }, ids, &metrics, memory.bulk_clock);
+        model.overlay.?.bulk_cancellation = null;
+        staged catch |err| {
+            model.abortTransaction();
+            if (err == error.OutOfMemory and attempt == 0 and !is_composing and model.reclaimReferenceIndexForOom()) {
+                if (model.overlay) |o| o.restoreIdCursor(id_mark);
+                continue;
+            }
+            return editing.failure(err);
+        };
+        metrics.bookkeeping_ms += setup_ms;
+        const commit = if (now) |read| read() else 0;
+        const summary = editing.finishBuilder(model) catch |err| {
+            if (err == error.OutOfMemory and attempt == 0 and !is_composing and model.reclaimReferenceIndexForOom()) {
+                if (model.overlay) |o| o.restoreIdCursor(id_mark);
+                continue;
+            }
+            return editing.failure(err);
+        };
+        metrics.commit_ms = if (now) |read| read() - commit else 0;
+        metrics.grow_calls = memory.growCalls() - before_grows;
+        metrics.grow_ms = memory.bulk_grow_ms - before_grow_ms;
+        metrics.committed_slack = memory.committedSlack();
+        metrics.committed_bytes = @as(u64, mem.noteWasmPages()) * memory.page;
+        const range = summary.created_range.?;
+        out.* = .{ .first_id = range.first, .revision = summary.revision, .record_count = range.count, .metrics = metrics };
+        return types.ok;
+    }
 }
 
 fn invalidColumns() i32 {
