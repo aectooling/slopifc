@@ -344,3 +344,46 @@ test "read_state matches get_state across edits, saves and close without walking
     native.slopifc_native_edit_release(model);
     closed = true;
 }
+
+test "add_property_set succeeds under tight 100 KB and 170 KB memory caps by reclaiming lazy index" {
+    const helpers = @import("native_edit_helpers.zig");
+    const values = @import("edit/value.zig");
+    const fixture = @import("testing/step_fixture.zig").document("IFC4", &.{
+        "#1=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,$,$);",
+        "#10=IFCWALL('0000000000000000000010',$,'W',$,$,$,$,$,$);",
+        "#20=IFCPROPERTYSINGLEVALUE('Old',$,IFCLABEL('x'),$);",
+        "#30=IFCPROPERTYSET('0000000000000000000030',$,'Existing',$,(#20));",
+    });
+    const encoded = try values.encode(t.allocator, .{ .typed = .{ .name = "IFCLABEL", .value = &.{ .string = "v" } } });
+    defer t.allocator.free(encoded);
+    const props = [_]helpers.SingleValue{.{
+        .name = .from("P"),
+        .value = .from(encoded),
+    }};
+    const products = [_]u64{10};
+    const rand = fixedEntropy(32, 19);
+    const req: helpers.AddPropertySet = .{
+        .flags = helpers.flag_random_bytes,
+        .products = &products,
+        .product_count = products.len,
+        .name = .from("Added"),
+        .properties = &props,
+        .property_count = props.len,
+        .random_bytes = .from(&rand),
+    };
+
+    for ([_]u64{ 100_000, 170_000 }) |cap| {
+        var opts: native.Options = .{ .memory_cap_bytes = cap };
+        var owner: ?*Owner = null;
+        try eq(Status.ok, native.slopifc_native_edit_open_bytes(fixture.ptr, fixture.len, &opts, &owner, null));
+        defer close(owner.?);
+        var result: ?*Result = null;
+        try eq(Status.ok, helpers.slopifc_native_edit_add_property_set(owner, &req, null, &result, null));
+        defer result.?.release();
+        const st = try state(owner.?);
+        try eq(@as(u64, 1), st.revision);
+        try expect(st.requested_bytes <= cap);
+        try expect(st.peak_requested_bytes <= cap);
+        try expect(owner.?.overlay.reference_index == null);
+    }
+}

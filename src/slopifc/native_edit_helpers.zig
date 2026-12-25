@@ -248,10 +248,13 @@ pub fn mutationResult(count: usize) !*Result {
 }
 
 /// Cancellable, lazy reference index preparation used before helper work.
-/// An allocation failure falls back to exact scans exactly as the helper
-/// path does. Cancellation leaves no index published.
+/// An allocation failure falls back to exact scans without retaining index
+/// pages or marking the owner's budget as refused. Cancellation leaves no
+/// index published.
 pub fn prepareIndex(model: *Owner, token: ?*Cancellation) !void {
+    const prev_refused = model.budget.refused_capacity;
     try model.overlay.ensureReferenceIndexForHelperCancellable(model.base(), if (token) |t| t.asPoller() else null);
+    if (model.overlay.reference_index == null) model.budget.refused_capacity = prev_refused;
 }
 
 fn propertyNames(model: *Owner, token: ?*Cancellation) !*properties.PropertyNames {
@@ -755,14 +758,48 @@ fn addSet(model: *Owner, request: AddPropertySet, props: []const properties.Prop
     }
     const pool = try Pool.init(32, if (request.flags & flag_random_bytes != 0) try request.random_bytes.slice() else null, true);
     defer pool.deinit();
+    const had_index = model.overlay.reference_index != null;
+    const prev_refused = model.budget.refused_capacity;
     try prepareIndex(model, settings.cancellation);
     const old = model.cursor();
     const result = try mutationResult(0);
     errdefer result.release();
     const extra = try attachExtra(result);
+    const saved_context = context.*;
+    var attempt: u8 = 0;
+    while (true) : (attempt += 1) {
+        const set = stageAndPublishAddSet(model, request, products, name, props, pool.bytes, result, extra, old, settings, context) catch |err| {
+            if (err == error.OutOfMemory and attempt == 0 and !had_index and !model.staging and model.overlay.reference_index != null) {
+                model.overlay.reclaimReferenceIndexForRetry();
+                model.budget.refused_capacity = prev_refused;
+                context.* = saved_context;
+                continue;
+            }
+            return err;
+        };
+        _ = set;
+        break;
+    }
+    _ = scratch;
+    return result;
+}
+
+fn stageAndPublishAddSet(
+    model: *Owner,
+    request: AddPropertySet,
+    products: []const u64,
+    name: []const u8,
+    props: []const properties.Property,
+    entropy: []const u8,
+    result: *Result,
+    extra: *Extra,
+    old: session.Cursor,
+    settings: Settings,
+    context: *Context,
+) !u64 {
     try beginOverlay(model);
-    errdefer model.overlay.abort();
-    var batch = try properties.Batch.initWithoutPreparingIndex(&model.overlay, model.base(), pool.bytes);
+    errdefer if (!model.staging) model.overlay.abort();
+    var batch = try properties.Batch.initWithoutPreparingIndex(&model.overlay, model.base(), entropy);
     defer batch.deinit();
     var failure: requests.Failure = .{};
     const history = try ownerHistory(request.owner_history);
@@ -782,8 +819,7 @@ fn addSet(model: *Owner, request: AddPropertySet, props: []const properties.Prop
     extra.view.property_set_id = set;
     extra.finish();
     try publish(model, result, old, settings.cancellation);
-    _ = scratch;
-    return result;
+    return set;
 }
 
 pub export fn slopifc_native_edit_add_property_set(owner: ?*Owner, request: ?*const AddPropertySet, input: ?*const HelperOptions, out: ?*?*Result, err_out: ?*?*Error) Status {

@@ -923,6 +923,43 @@ fn build(comptime builder: Builder, model: *Owner, request: *const Request(build
     result.created_ids = try a.alloc(u64, @intCast(rows));
     if (placed) result.placement_ids = try a.alloc(u64, @intCast(rows));
     const old = model.cursor();
+    const had_index = model.overlay.reference_index != null;
+    const prev_refused = model.budget.refused_capacity;
+    const saved_context = context.*;
+    var attempt: u8 = 0;
+    const range, const done = while (true) : (attempt += 1) {
+        break stageAndPublishBuilder(builder, model, request, result, old, token, options, context) catch |err| {
+            if (builder == .byog and err == error.OutOfMemory and attempt == 0 and token == null and !had_index and model.overlay.reference_index != null) {
+                model.overlay.reclaimReferenceIndexForRetry();
+                model.budget.refused_capacity = prev_refused;
+                context.* = saved_context;
+                continue;
+            }
+            return err;
+        };
+    };
+    result.created = .{
+        .first_id = range.first,
+        .record_count = range.count,
+        .map_id = done.map_id,
+        .row_ids = if (result.created_ids.len == 0) null else result.created_ids.ptr,
+        .row_count = result.created_ids.len,
+        .upper_bound = done.upper_bound,
+        .body_bytes = done.body_bytes,
+    };
+    return result;
+}
+
+fn stageAndPublishBuilder(
+    comptime builder: Builder,
+    model: *Owner,
+    request: *const Request(builder),
+    result: *Result,
+    old: session.Cursor,
+    token: ?u64,
+    options: Options,
+    context: *Context,
+) !struct { edit.bulk.IdRange, Staged } {
     if (token != null) model.overlay.composeBuilders() else try model.overlay.begin();
     // A refused or aborted batch publishes nothing. Its large chunks can
     // only serve another batch, so return them to the owner budget now:
@@ -952,22 +989,17 @@ fn build(comptime builder: Builder, model: *Owner, request: *const Request(build
     };
     // A composed BYOG batch has ordinary touched IDs. Reserve result storage
     // before publishing, so allocation failure can still abort the transaction.
-    if (builder == .byog) result.ids = try a.alloc(u64, model.overlay.pending.?.ids.items.len);
+    if (builder == .byog) {
+        if (result.ids.len < model.overlay.pending.?.ids.items.len) {
+            result.ids = try a.realloc(result.ids, model.overlay.pending.?.ids.items.len);
+        }
+    }
     try checkOutputLength(model, done.body_bytes);
     const range = if (token != null) blk: {
         try Cancellation.check(options.cancellation);
         break :blk try model.overlay.finishStagedBuilder(model.base());
     } else (try publish(model, result, old, options)).created_range orelse edit.bulk.IdRange{ .first = 0, .count = 0 };
-    result.created = .{
-        .first_id = range.first,
-        .record_count = range.count,
-        .map_id = done.map_id,
-        .row_ids = if (result.created_ids.len == 0) null else result.created_ids.ptr,
-        .row_count = result.created_ids.len,
-        .upper_bound = done.upper_bound,
-        .body_bytes = done.body_bytes,
-    };
-    return result;
+    return .{ range, done };
 }
 
 /// The core builders' chunk poll: the caller's token, or a concurrent

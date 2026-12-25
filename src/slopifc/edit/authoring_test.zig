@@ -853,3 +853,155 @@ test "extra representations require a unique unowned shape and projection parts 
     try o.begin();
     try t.expectError(error.InvalidContainer, authoring.addProducts(&o, base, columns, ids[0..1], &metrics, null));
 }
+
+test "ReplaceProductGeometry scratch scales linearly under shared spatial containment" {
+    const byog = @import("byog.zig");
+    const ctx = @import("authoring_context.zig");
+    const CountingAllocator = struct {
+        backing: std.mem.Allocator,
+        allocated: usize = 0,
+
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{ .ptr = self, .vtable = &.{ .alloc = allocFn, .resize = resizeFn, .remap = remapFn, .free = freeFn } };
+        }
+        fn allocFn(p: *anyopaque, n: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(p));
+            self.allocated += n;
+            return self.backing.rawAlloc(n, alignment, ra);
+        }
+        fn resizeFn(p: *anyopaque, buf: []u8, alignment: std.mem.Alignment, n: usize, ra: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(p));
+            if (n > buf.len) self.allocated += n - buf.len;
+            return self.backing.rawResize(buf, alignment, n, ra);
+        }
+        fn remapFn(p: *anyopaque, buf: []u8, alignment: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(p));
+            if (n > buf.len) self.allocated += n - buf.len;
+            return self.backing.rawRemap(buf, alignment, n, ra);
+        }
+        fn freeFn(p: *anyopaque, buf: []u8, alignment: std.mem.Alignment, ra: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(p));
+            self.backing.rawFree(buf, alignment, ra);
+        }
+    };
+
+    const measure = struct {
+        fn run(count: usize) !usize {
+            var store = try authoring.emptyStore(t.allocator, .ifc4);
+            defer store.deinit();
+            const base: edit.Base = .{ .store = &store, .schema = .ifc4 };
+            var o = edit.EditOverlay.init(t.allocator, 0);
+            defer o.deinit();
+            try o.begin();
+            const boot = try authoring.bootstrap(&o, base, .{ .project_name = "Containment", .spatial = spatial, .owner = owner }, &seededBytes());
+            _ = try o.commit(base);
+
+            const tetra_pos = [_]f64{ 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+            const tetra_idx = [_]u32{ 0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3 };
+            const pos_all = try t.allocator.alloc(f64, count * tetra_pos.len);
+            defer t.allocator.free(pos_all);
+            const idx_all = try t.allocator.alloc(u32, count * tetra_idx.len);
+            defer t.allocator.free(idx_all);
+            const mesh_offsets = try t.allocator.alloc(u32, count * 2);
+            defer t.allocator.free(mesh_offsets);
+            const closed_all = try t.allocator.alloc(u8, count);
+            defer t.allocator.free(closed_all);
+            const kinds = try t.allocator.alloc(authoring.ProductKind, count);
+            defer t.allocator.free(kinds);
+            const placements = try t.allocator.alloc([3]f64, count);
+            defer t.allocator.free(placements);
+            const containers = try t.allocator.alloc(u64, count);
+            defer t.allocator.free(containers);
+            const item_offsets = try t.allocator.alloc(u64, count + 1);
+            defer t.allocator.free(item_offsets);
+            const mesh_ids = try t.allocator.alloc(u64, count);
+            defer t.allocator.free(mesh_ids);
+            const prod_ids = try t.allocator.alloc(u64, count);
+            defer t.allocator.free(prod_ids);
+            const rand = try t.allocator.alloc(u8, (count + 2) * 16);
+            defer t.allocator.free(rand);
+            for (0..count) |i| {
+                @memcpy(pos_all[i * tetra_pos.len ..][0..tetra_pos.len], &tetra_pos);
+                @memcpy(idx_all[i * tetra_idx.len ..][0..tetra_idx.len], &tetra_idx);
+                mesh_offsets[i * 2] = @intCast(i * 4);
+                mesh_offsets[i * 2 + 1] = @intCast(i * 4);
+                closed_all[i] = 1;
+                kinds[i] = .column;
+                placements[i] = .{ @floatFromInt(i), 0, 0 };
+                containers[i] = boot.storey;
+                item_offsets[i] = i;
+            }
+            item_offsets[count] = count;
+            for (0..count + 2) |k| {
+                @memset(rand[k * 16 ..][0..16], 0);
+                std.mem.writeInt(u64, rand[k * 16 + 8 ..][0..8], 500_000 + k, .big);
+            }
+
+            try o.begin();
+            var mesh_metrics: @import("meshes.zig").Metrics = .{};
+            try @import("meshes.zig").stage(&o, base, .{
+                .positions = .{ .f64 = pos_all },
+                .indices = idx_all,
+                .offsets = mesh_offsets,
+                .closed = closed_all,
+            }, mesh_ids, &mesh_metrics, null);
+            _ = try o.commit(base);
+            try o.begin();
+            var prod_metrics: authoring.BulkMetrics = .{};
+            try authoring.addProducts(&o, base, .{
+                .kinds = kinds,
+                .placements = .{ .positions = placements },
+                .containers = containers,
+                .body_context = boot.body_context,
+                .owner_history = boot.owner_history,
+                .items = mesh_ids,
+                .item_offsets = item_offsets,
+                .random_bytes = rand,
+            }, prod_ids, &prod_metrics, null);
+            _ = try o.commit(base);
+
+            const repl_pos = [_]f64{ 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 2 };
+            const asset: byog.Asset = .{
+                .mesh = .{
+                    .positions = .{ .f64 = &repl_pos },
+                    .indices = &tetra_idx,
+                    .offsets = &.{ 0, 0 },
+                    .closed = &.{1},
+                },
+                .materials = &.{-1},
+                .rgba = &.{},
+                .flags = &.{},
+                .names = &.{},
+                .name_offsets = &.{0},
+                .parts = &.{0},
+                .groups = &.{ 0, 1 },
+                .nodes = &.{},
+                .frames = .{ .positions = &.{} },
+                .scales = &.{},
+                .mirrored = &.{},
+            };
+
+            // Warm up reference index once, then measure total scratch allocated across all `count` calls.
+            var counter: CountingAllocator = .{ .backing = t.allocator };
+            for (prod_ids, 0..) |pid, i| {
+                var scratch = std.heap.ArenaAllocator.init(if (i == 0) t.allocator else counter.allocator());
+                defer scratch.deinit();
+                try o.begin();
+                o.composeBuilders();
+                var out_id: [1]u64 = undefined;
+                var out_map: [1]u64 = undefined;
+                const payload = ctx.list(&.{ ctx.ref(pid), .omitted, .omitted });
+                try byog.replaceProductGeometry(&.{ .o = &o, .base = base, .a = scratch.allocator() }, asset, payload, 8, &out_id, &out_map);
+                _ = try o.commit(base);
+            }
+            return counter.allocated;
+        }
+    }.run;
+
+    const small_bytes = try measure(128);
+    const large_bytes = try measure(2048);
+    // 16x products must scale linearly (~16x scratch), never quadratically (~172x).
+    const per_small = small_bytes / 127;
+    const per_large = large_bytes / 2047;
+    try t.expect(per_large <= per_small * 2);
+}

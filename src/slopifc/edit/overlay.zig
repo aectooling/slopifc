@@ -259,11 +259,17 @@ pub const EditOverlay = struct {
         if (self.reference_index != null or self.reference_scan_mode) return;
         self.prepareReferenceIndexImpl(base, std.math.maxInt(u64), cancellation) catch |err| {
             if (err != error.OutOfMemory) return err;
-            self.releaseReferenceIndex();
-            self.reference_retry_after_clear = true;
-            self.reference_build_fallbacks +|= 1;
-            memory.noteRequest(0);
+            self.reclaimReferenceIndexForRetry();
         };
+    }
+    /// Drop a lazily built reference index and free its index-pool pages so an
+    /// edit that hit OutOfMemory under a tight budget can retry on the scan path.
+    pub fn reclaimReferenceIndexForRetry(self: *EditOverlay) void {
+        self.releaseReferenceIndex();
+        self.arena.reclaimFreeIndexRuns();
+        self.reference_retry_after_clear = true;
+        self.reference_build_fallbacks +|= 1;
+        memory.noteRequest(0);
     }
     pub fn referenceInfo(self: *const EditOverlay) reference.Info {
         const dirty_bytes = @import("map.zig").bytes(u32, void, &self.reference_dirty) + self.reference_dirty_rows.capacity * @sizeOf(u32);

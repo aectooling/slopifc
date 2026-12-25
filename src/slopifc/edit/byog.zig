@@ -257,7 +257,7 @@ fn spatialContainer(g: *const Graph, id: u64) !u64 {
         const parents = try g.holders(child, &.{ "IFCRELAGGREGATES", "IFCRELNESTS" });
         var parent: u64 = 0;
         for (parents) |rel| {
-            if (std.mem.indexOfScalar(u64, try g.refs(rel, 5), child) == null) continue;
+            if (!try g.hasRef(rel, 5, child)) continue;
             if (parent != 0) return error.AmbiguousParent;
             parent = try g.link(rel, 4);
         }

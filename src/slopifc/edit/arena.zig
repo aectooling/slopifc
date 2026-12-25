@@ -62,6 +62,15 @@ pub const Arena = struct {
         chunk.free = true;
         chunk.used = 0;
     }
+    /// Free all released index-pool runs so a failed or reclaimed lazy
+    /// reference index retains zero bytes against the owner's memory cap.
+    pub fn reclaimFreeIndexRuns(self: *Arena) void {
+        for (self.chunks.items) |*chunk| {
+            if (!chunk.reusable() or !chunk.index_pool or chunk.index_owned or chunk.bytes.len == 0) continue;
+            if (wasm) @import("memory.zig").releasePages(chunk.bytes) else self.allocator.free(chunk.bytes);
+            chunk.* = .{ .bytes = &.{}, .free = true };
+        }
+    }
     pub fn indexRunCost(self: *const Arena, size: usize) u64 {
         const capacity = std.mem.alignForward(usize, @max(size, 1), page_bytes);
         for (self.chunks.items) |chunk| if (chunk.reusable() and chunk.bytes.len == capacity) return 0;

@@ -640,10 +640,19 @@ pub const Owner = struct {
     }
 
     /// Reusable product -> property-set assignment index for the committed
-    /// revision, invalidated on any revision or storage change. Hold lock.
-    pub fn propertyIndex(self: *Owner, source: @import("semantic/reader.zig").Source, poll: table_values.Poll) property_table.Error!*const property_table.Index {
+    /// revision, charged to the owner's memory budget and invalidated on any
+    /// revision or storage change. Returns null on budget OOM so callers fall
+    /// back to an uncached query without breaching the cap. Hold lock.
+    pub fn propertyIndex(self: *Owner, source: @import("semantic/reader.zig").Source, poll: table_values.Poll) property_table.Error!?*const property_table.Index {
         if (self.property_index == null) {
-            self.property_index = try property_table.Index.build(a, self.schema, source, .{}, poll);
+            const prev_refused = self.budget.refused_capacity;
+            self.property_index = property_table.Index.build(self.budget.allocator(), self.schema, source, .{}, poll) catch |err| switch (err) {
+                error.OutOfMemory => {
+                    self.budget.refused_capacity = prev_refused;
+                    return null;
+                },
+                else => return err,
+            };
         }
         return &self.property_index.?;
     }

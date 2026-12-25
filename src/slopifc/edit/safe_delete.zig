@@ -995,6 +995,19 @@ const Work = struct {
                     if (self.isA(member.type_id, "IFCPROPERTYSETDEFINITION")) break true;
                 } else false;
                 if (!any_def) continue;
+                // Only inspect/rewrite when at least one removed definition appears in this attribute.
+                var mentioned = false;
+                var refs = Scanner.initFragment(value.text);
+                while (refs.next()) |id| {
+                    if (lookup.get(id)) |member_type| {
+                        if (self.isA(member_type, "IFCPROPERTYSETDEFINITION")) {
+                            mentioned = true;
+                            break;
+                        }
+                    }
+                }
+                if (!mentioned) continue;
+                if (value.childCount() != 1) return error.InvalidPropertyGraph;
                 const child = value.child(0) orelse return error.InvalidPropertyGraph;
                 const ids = try self.refList(child);
                 var len: usize = 0;

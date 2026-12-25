@@ -638,3 +638,47 @@ test "cached property index matches uncached build and invalidates across edits 
     }
     try std.testing.expect(found_updated);
 }
+
+test "owner property index charges owner budget and falls back cleanly under tight cap" {
+    const source = comptime fixture("IFC4", "");
+    const one_id = [_]u64{1};
+
+    // (a) Generous cap: retained property index is charged to the owner's budget and refunded on invalidation.
+    {
+        var opts: native.Options = .{ .memory_cap_bytes = 500_000 };
+        var owner: ?*session.Owner = null;
+        try expectEqual(native.testing.EditStatus.ok, native.slopifc_native_edit_open_bytes(source.ptr, source.len, &opts, &owner, null));
+        defer {
+            native.slopifc_native_edit_close(owner);
+            native.slopifc_native_edit_release(owner);
+        }
+        const live_before = owner.?.budget.live;
+        var table: ?*table_abi.PropertyTable = null;
+        try expectEqual(native.testing.EditStatus.ok, tables.slopifc_native_edit_property_table(owner, &one_id, 1, 0, 1, null, &table, null));
+        defer table_abi.slopifc_property_table_close(table);
+        try std.testing.expect(owner.?.property_index != null);
+        try std.testing.expect(owner.?.budget.live > live_before);
+        try std.testing.expect(owner.?.budget.live <= 500_000);
+        try std.testing.expect(owner.?.budget.peak <= 500_000);
+    }
+
+    // (b) Tight 10,000-byte cap: index build does not fit, so property table falls back to uncached without exceeding cap.
+    {
+        var opts: native.Options = .{ .memory_cap_bytes = 10_000 };
+        var owner: ?*session.Owner = null;
+        try expectEqual(native.testing.EditStatus.ok, native.slopifc_native_edit_open_bytes(source.ptr, source.len, &opts, &owner, null));
+        defer {
+            native.slopifc_native_edit_close(owner);
+            native.slopifc_native_edit_release(owner);
+        }
+        const live_before = owner.?.budget.live;
+        var table: ?*table_abi.PropertyTable = null;
+        try expectEqual(native.testing.EditStatus.ok, tables.slopifc_native_edit_property_table(owner, &one_id, 1, 0, 1, null, &table, null));
+        defer table_abi.slopifc_property_table_close(table);
+        try std.testing.expect(owner.?.property_index == null);
+        try expectEqual(live_before, owner.?.budget.live);
+        try std.testing.expect(owner.?.budget.peak <= 10_000);
+        try expectEqual(@as(u64, 1), table.?.product_count);
+        try std.testing.expect(table.?.products[0].assignment_count > 0);
+    }
+}

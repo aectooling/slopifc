@@ -245,3 +245,27 @@ test "removeProducts batches relationship list rewrites once per relationship (#
     for (kept, 0..) |id, i| try t.expectEqual(@as(u64, 10 + removed_count + i), id);
     try validateSave(base, &o, doc.items);
 }
+
+test "removeRelationshipMember rejects multi-child IFCPROPERTYSETDEFINITIONSET without losing sets" {
+    const malformed = fixture.document("IFC4", &.{
+        "#10=IFCWALL('0000000000000000000010',$,'W',$,$,$,$,$,$);",
+        "#20=IFCPROPERTYSINGLEVALUE('A',$,IFCLABEL('a'),$);",
+        "#30=IFCPROPERTYSET('0000000000000000000030',$,'S1',$,(#20));",
+        "#31=IFCPROPERTYSET('0000000000000000000031',$,'S2',$,(#20));",
+        "#32=IFCPROPERTYSET('0000000000000000000032',$,'S3',$,(#20));",
+        "#40=IFCRELDEFINESBYPROPERTIES('0000000000000000000040',$,$,$,(#10),IFCPROPERTYSETDEFINITIONSET((#30,#31),(#32)));",
+    });
+    var store = try fixtureStore(malformed);
+    defer store.deinit();
+    const base: edit.Base = .{ .store = &store, .schema = schema };
+    var o = edit.EditOverlay.init(a, @intCast(store.count()));
+    defer o.deinit();
+
+    try t.expectError(error.InvalidPropertyGraph, safe.removeRelationshipMember(&o, base, 40, 30, .{}, a));
+    try t.expectEqual(@as(u64, 0), o.revision);
+    try t.expect(o.pending == null and !o.dirty());
+    const rel_body = try props.record(&o, base, 40);
+    try t.expect(std.mem.indexOf(u8, rel_body, "#30") != null);
+    try t.expect(std.mem.indexOf(u8, rel_body, "#31") != null);
+    try t.expect(std.mem.indexOf(u8, rel_body, "#32") != null);
+}

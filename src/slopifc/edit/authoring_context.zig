@@ -85,6 +85,51 @@ pub const Graph = struct {
         while (try iter.next()) |entry| try out.append(g.a, entry);
         return out.items;
     }
+    /// Streaming membership check for a reference-list attribute without
+    /// allocating the full list into scratch memory.
+    pub noinline fn hasRef(g: *const Graph, id: u64, index: usize, target: u64) !bool {
+        const value = try g.attr(id, index);
+        if (value.kind == .list and value.text.len >= 4 and value.text[0] == '(' and value.text[value.text.len - 1] == ')') {
+            const inner = value.text[1 .. value.text.len - 1];
+            var i: usize = 0;
+            var found = false;
+            var plain = true;
+            while (i < inner.len) {
+                if (inner[i] != '#') {
+                    plain = false;
+                    break;
+                }
+                i += 1;
+                const start = i;
+                var current: u64 = 0;
+                while (i < inner.len and inner[i] >= '0' and inner[i] <= '9') : (i += 1) {
+                    if (i - start >= 18) {
+                        plain = false;
+                        break;
+                    }
+                    current = current * 10 + (inner[i] - '0');
+                }
+                if (!plain or i == start) {
+                    plain = false;
+                    break;
+                }
+                if (current == target) found = true;
+                if (i < inner.len) {
+                    if (inner[i] != ',' or i + 1 >= inner.len) {
+                        plain = false;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            if (plain) return found;
+        }
+        var iter = try value.refs();
+        while (try iter.next()) |entry| {
+            if (entry == target) return true;
+        }
+        return false;
+    }
     /// Scan reference tokens only in live rows of a permitted holder type.
     pub noinline fn holders(g: *const Graph, target: u64, names: []const []const u8) ![]u64 {
         return g.scanRows(target, target, names);
@@ -155,7 +200,7 @@ pub const Graph = struct {
     pub fn parent(g: *const Graph, child: u64, rel: []const u8, children: usize, parent_index: usize) !u64 {
         var parent_id: u64 = 0;
         for (try g.related(child, rel)) |r| {
-            if (std.mem.indexOfScalar(u64, try g.refs(r, children), child) == null) continue;
+            if (!try g.hasRef(r, children, child)) continue;
             if (parent_id != 0) return error.AmbiguousParent;
             parent_id = try g.link(r, parent_index);
         }

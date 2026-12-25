@@ -930,9 +930,24 @@ pub fn propertyFailure(model: *Model, err: anyerror, context: HelperFailure) i32
     });
 }
 fn helperRequest(model: *Model, operation: u32, decoded: values.Value, entropy_required: *usize, context: *HelperFailure, output: ?[]align(1) properties.ValueRoute) !u64 {
+    try ensureState(model);
+    const had_index = model.overlay != null and model.overlay.?.reference_index != null;
+    var attempt: u8 = 0;
+    while (true) : (attempt += 1) {
+        return helperRequestImpl(model, operation, decoded, entropy_required, context, output) catch |err| {
+            if (err == error.OutOfMemory and attempt == 0 and !had_index and model.overlay != null and model.overlay.?.reference_index != null) {
+                model.overlay.?.reclaimReferenceIndexForRetry();
+                context.* = .{};
+                entropy_required.* = 0;
+                continue;
+            }
+            return err;
+        };
+    }
+}
+fn helperRequestImpl(model: *Model, operation: u32, decoded: values.Value, entropy_required: *usize, context: *HelperFailure, output: ?[]align(1) properties.ValueRoute) !u64 {
     const input = try list(decoded);
     if (input.len < 2 or input[0] != .binary or input[0].binary.bit_length % 128 != 0) return error.InvalidPropertyRequest;
-    try ensureState(model);
     try model.beginTransaction(overlay_allocator);
     errdefer model.abortTransaction();
     var scratch: std.heap.ArenaAllocator = .init(mem.abi_allocator);
