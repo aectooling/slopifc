@@ -1308,18 +1308,94 @@ noinline fn ray(s_in: Shape, p: V, c: *t.Control) !RayParity {
     return .{ .inside = st[0].count % 2 == 1, .exit = st[0].near, .grazed = true, .allowed_odd = false };
 }
 const CrossPair = struct { a: u32, b: u32 };
-const CrossWitness = struct {
-    /// Length-weighted sum of confirmed crossing chord midpoints for this
-    /// specific `(a_comp, b_comp)` component pair (100% rotation-invariant and
-    /// invariant to subdividing triangles along the intersection chord).
+const CrossCluster = struct {
     sum: V = @splat(0),
     weight: f64 = 0,
+    inline fn mean(self: CrossCluster) V {
+        return scale(self.sum, 1.0 / self.weight);
+    }
+};
+const CrossWitness = struct {
+    const max_clusters: usize = 12;
+    /// Length-weighted sum of confirmed crossing chord midpoints, bounding box,
+    /// and up to 12 spatially separated crossing clusters for this specific
+    /// `(a_comp, b_comp)` pair (100% rotation-invariant and captures multi-waist
+    /// crossings independently instead of collapsing them into one aggregate box).
+    sum: V = @splat(0),
+    weight: f64 = 0,
+    box: Box = .{},
+    clusters: [max_clusters]CrossCluster = @splat(.{}),
+    n_clusters: u8 = 0,
+    min_pair_sq: f64 = -1,
+    min_pair_i: u8 = 0,
+    min_pair_j: u8 = 0,
+
+    fn updateMinPair(self: *CrossWitness) void {
+        const n: usize = self.n_clusters;
+        var best_sq = t.inf;
+        var bi: u8 = 0;
+        var bj: u8 = 1;
+        for (0..n) |i| {
+            const ci = self.clusters[i].mean();
+            for (i + 1..n) |j| {
+                const diff = ci - self.clusters[j].mean();
+                const sq = dot(diff, diff);
+                if (sq < best_sq) {
+                    best_sq = sq;
+                    bi = @intCast(i);
+                    bj = @intCast(j);
+                }
+            }
+        }
+        self.min_pair_sq = best_sq;
+        self.min_pair_i = bi;
+        self.min_pair_j = bj;
+    }
+
     fn add(self: *CrossWitness, seg: [2]V) void {
         const m = scale(seg[0] + seg[1], 0.5);
         const d = seg[1] - seg[0];
         const w = @max(@sqrt(dot(d, d)), eps);
         self.sum += scale(m, w);
         self.weight += w;
+        self.box = self.box.join(Box.point(seg[0])).join(Box.point(seg[1]));
+
+        const n: usize = self.n_clusters;
+        const merge_eps_sq = (eps * 16) * (eps * 16);
+        var near_i: usize = 0;
+        var near_sq = t.inf;
+        for (0..n) |i| {
+            const diff = m - self.clusters[i].mean();
+            const sq = dot(diff, diff);
+            if (sq < near_sq) {
+                near_sq = sq;
+                near_i = i;
+            }
+        }
+        if (n < max_clusters) {
+            if (n > 0 and near_sq <= merge_eps_sq) {
+                self.clusters[near_i].sum += scale(m, w);
+                self.clusters[near_i].weight += w;
+            } else {
+                self.clusters[n] = .{ .sum = scale(m, w), .weight = w };
+                self.n_clusters += 1;
+                if (self.n_clusters == max_clusters) self.updateMinPair();
+            }
+            return;
+        }
+        if (self.min_pair_sq < 0) self.updateMinPair();
+        if (near_sq <= self.min_pair_sq) {
+            self.clusters[near_i].sum += scale(m, w);
+            self.clusters[near_i].weight += w;
+            if (near_i == self.min_pair_i or near_i == self.min_pair_j) self.updateMinPair();
+        } else {
+            const i: usize = self.min_pair_i;
+            const j: usize = self.min_pair_j;
+            self.clusters[i].sum += self.clusters[j].sum;
+            self.clusters[i].weight += self.clusters[j].weight;
+            self.clusters[j] = .{ .sum = scale(m, w), .weight = w };
+            self.updateMinPair();
+        }
     }
     fn mean(self: CrossWitness) ?V {
         return if (self.weight > 0) scale(self.sum, 1.0 / self.weight) else null;
@@ -2417,7 +2493,8 @@ noinline fn sliceComponent2D(
     segs: *std.ArrayList(SliceSeg2),
     c: *t.Control,
 ) !void {
-    const plane_d = dot(plane_origin, sweep);
+    const coord_mag = @max(@reduce(.Max, @abs(plane_origin)), 1.0);
+    const box_pad = @max(eps, 64.0 * std.math.floatEps(f64) * coord_mag);
     const tri_count = shell.mesh.indices.len / 3;
 
     const visitTri = struct {
@@ -2428,7 +2505,6 @@ noinline fn sliceComponent2D(
             comp_id: u32,
             ti: u32,
             p_orig: V,
-            p_d: f64,
             sw: V,
             ux: V,
             vx: V,
@@ -2445,11 +2521,11 @@ noinline fn sliceComponent2D(
             };
             if (std.meta.eql(ks[0], ks[1]) or std.meta.eql(ks[1], ks[2]) or std.meta.eql(ks[2], ks[0])) return;
             const raw = sh.mesh.triangle(ti);
-            const pts = [3]V{ sh.m.apply(raw[0]), sh.m.apply(raw[1]), sh.m.apply(raw[2]) };
+            const rel = [3]V{ sh.m.apply(raw[0]) - p_orig, sh.m.apply(raw[1]) - p_orig, sh.m.apply(raw[2]) - p_orig };
             const sd = [3]f64{
-                dot(pts[0], sw) - p_d,
-                dot(pts[1], sw) - p_d,
-                dot(pts[2], sw) - p_d,
+                dot(rel[0], sw),
+                dot(rel[1], sw),
+                dot(rel[2], sw),
             };
             const pos = [3]bool{ sd[0] > 0, sd[1] > 0, sd[2] > 0 };
             if (pos[0] == pos[1] and pos[1] == pos[2]) return;
@@ -2468,8 +2544,8 @@ noinline fn sliceComponent2D(
                     const hi = if (!pos[ia]) ib else ia;
                     const denom = sd[hi] - sd[lo];
                     const frac = if (denom > 0) clamp((-sd[lo]) / denom) else 0.0;
-                    const q3 = pts[lo] + scale(pts[hi] - pts[lo], frac);
-                    hit_pts[nh] = slicePoint2D(q3, p_orig, ux, vx);
+                    const q_rel = rel[lo] + scale(rel[hi] - rel[lo], frac);
+                    hit_pts[nh] = .{ dot(q_rel, ux), dot(q_rel, vx) };
                     hit_keys[nh] = if (posKeyLess(ks[lo], ks[hi])) .{ ks[lo], ks[hi] } else .{ ks[hi], ks[lo] };
                     nh += 1;
                 }
@@ -2486,17 +2562,20 @@ noinline fn sliceComponent2D(
     }.run;
 
     const nodeHitsPlane = struct {
-        inline fn run(b: Box, sw: V, p_d: f64) bool {
+        inline fn run(b: Box, p_orig: V, sw: V, pad: f64) bool {
             const sa: [3]f64 = sw;
+            const po: [3]f64 = p_orig;
+            const blo: [3]f64 = b.lo;
+            const bhi: [3]f64 = b.hi;
             var lo: f64 = 0;
             var hi: f64 = 0;
             inline for (0..3) |k| {
-                const a0 = sa[k] * @as([3]f64, b.lo)[k];
-                const a1 = sa[k] * @as([3]f64, b.hi)[k];
+                const a0 = sa[k] * (blo[k] - po[k]);
+                const a1 = sa[k] * (bhi[k] - po[k]);
                 lo += @min(a0, a1);
                 hi += @max(a0, a1);
             }
-            return lo <= p_d + eps and hi >= p_d - eps;
+            return lo <= pad and hi >= -pad;
         }
     }.run;
 
@@ -2509,8 +2588,8 @@ noinline fn sliceComponent2D(
             const id = todo[sp];
             try c.tick();
             const nb = shell.bounds(id);
-            if (nb.distance(comp_world_box) > eps * eps) continue;
-            if (!nodeHitsPlane(nb, sweep, plane_d)) continue;
+            if (nb.distance(comp_world_box) > box_pad * box_pad) continue;
+            if (!nodeHitsPlane(nb, plane_origin, sweep, box_pad)) continue;
             const n = shell.count(id);
             if (n == 0) {
                 const first = tr.nodes[id].first;
@@ -2521,13 +2600,13 @@ noinline fn sliceComponent2D(
             }
             for (0..n) |k| {
                 try c.tick();
-                try visitTri(alloc, shell, shell_comps, cid, shell.prim(id, k), plane_origin, plane_d, sweep, u, v, segs);
+                try visitTri(alloc, shell, shell_comps, cid, shell.prim(id, k), plane_origin, sweep, u, v, segs);
             }
         }
     } else {
         for (0..tri_count) |ti| {
             try c.tick();
-            try visitTri(alloc, shell, shell_comps, cid, @intCast(ti), plane_origin, plane_d, sweep, u, v, segs);
+            try visitTri(alloc, shell, shell_comps, cid, @intCast(ti), plane_origin, sweep, u, v, segs);
         }
     }
 }
@@ -2540,6 +2619,18 @@ noinline fn chainSliceLoops(
     segs: []const SliceSeg2,
     loop_pts: *std.ArrayList([2]f64),
     loops: *std.ArrayList(Loop2D),
+    c: *t.Control,
+) !bool {
+    return chainSliceLoopsMin(alloc, segs, loop_pts, loops, 2, c);
+}
+
+noinline fn chainSliceLoopsMin(
+    alloc: std.mem.Allocator,
+    segs: []const SliceSeg2,
+    loop_pts: *std.ArrayList([2]f64),
+    loops: *std.ArrayList(Loop2D),
+    min_loops: usize,
+    c: *t.Control,
 ) !bool {
     const m = segs.len;
     if (m < 3) return false;
@@ -2554,6 +2645,7 @@ noinline fn chainSliceLoops(
     @memset(next_he, nil);
 
     for (segs, 0..) |seg, i| {
+        if (i & 15 == 0) try c.tick();
         const keys = [2]SliceEdgeKey{ seg.key_a, seg.key_b };
         for (keys, 0..) |key, end_i| {
             const he: u32 = @intCast(i * 2 + end_i);
@@ -2567,7 +2659,10 @@ noinline fn chainSliceLoops(
         }
     }
     var dit = deg.valueIterator();
+    var deg_i: usize = 0;
     while (dit.next()) |d_ptr| {
+        if (deg_i & 15 == 0) try c.tick();
+        deg_i += 1;
         if (d_ptr.* != 2) return false;
     }
 
@@ -2576,6 +2671,7 @@ noinline fn chainSliceLoops(
     @memset(used, false);
 
     for (0..m) |start_i| {
+        if (start_i & 15 == 0) try c.tick();
         if (used[start_i]) continue;
         const loop_start = loop_pts.items.len;
         var cur_seg: usize = start_i;
@@ -2583,6 +2679,7 @@ noinline fn chainSliceLoops(
         const start_key = segs[start_i].key_a;
         var steps: usize = 0;
         while (steps <= m) : (steps += 1) {
+            if (steps & 15 == 0) try c.tick();
             if (used[cur_seg]) return false;
             used[cur_seg] = true;
             const p_in = if (enter_end == 0) segs[cur_seg].a else segs[cur_seg].b;
@@ -2630,6 +2727,7 @@ noinline fn chainSliceLoops(
             var write: usize = loop_start;
             var removed = false;
             for (0..cur_len) |k| {
+                if (k & 15 == 0) try c.tick();
                 const prev = if (write > loop_start) loop_pts.items[write - 1] else loop_pts.items[loop_start + cur_len - 1];
                 const cur = loop_pts.items[loop_start + k];
                 const next = loop_pts.items[loop_start + ((k + 1) % cur_len)];
@@ -2656,6 +2754,7 @@ noinline fn chainSliceLoops(
             const pts = loop_pts.items[loop_start..][0..len];
             var area2: f64 = 0;
             for (0..len) |k| {
+                if (k & 31 == 0) try c.tick();
                 const a = pts[k];
                 const b = pts[(k + 1) % len];
                 area2 += a[0] * b[1] - b[0] * a[1];
@@ -2666,7 +2765,7 @@ noinline fn chainSliceLoops(
             }
         }
     }
-    return loops.items.len >= 2;
+    return loops.items.len >= min_loops;
 }
 
 const PointInLoop = enum { outside, inside, on_edge };
@@ -2803,18 +2902,19 @@ noinline fn computeComponentFrame(
     if (eig_vals[order[1]] > eig_vals[order[2]]) std.mem.swap(usize, &order[1], &order[2]);
     if (eig_vals[order[0]] > eig_vals[order[1]]) std.mem.swap(usize, &order[0], &order[1]);
 
+    const anchor = comp_world_box.center();
     var lo = [3]f64{ t.inf, t.inf, t.inf };
     var hi = [3]f64{ -t.inf, -t.inf, -t.inf };
     for (shell_comps.unique_verts[comp.first_vert..][0..comp.vert_count], 0..) |lv, vi| {
         if (vi % 64 == 0) try c.tick();
-        const w = shell.m.apply(lv);
+        const w = shell.m.apply(lv) - anchor;
         inline for (0..3) |k| {
             const p = dot(w, raw_basis[k]);
             lo[k] = @min(lo[k], p);
             hi[k] = @max(hi[k], p);
         }
     }
-    const base = scale(raw_basis[0], 0.5 * (lo[0] + hi[0])) +
+    const base = anchor + scale(raw_basis[0], 0.5 * (lo[0] + hi[0])) +
         scale(raw_basis[1], 0.5 * (lo[1] + hi[1])) +
         scale(raw_basis[2], 0.5 * (lo[2] + hi[2]));
     return .{ .basis = raw_basis, .order = order, .base = base, .valid = true };
@@ -3151,7 +3251,7 @@ noinline fn componentObstruction(
         loop_pts.clearRetainingCapacity();
         loops.clearRetainingCapacity();
         try sliceComponent2D(alloc, shell, shell_comps, cid, comp_world_box, c_axis, sweep, u, v, &segs, c);
-        if (!(try chainSliceLoops(alloc, segs.items, &loop_pts, &loops))) continue;
+        if (!(try chainSliceLoops(alloc, segs.items, &loop_pts, &loops, c))) continue;
 
         for (valid_cands[0..n_valid]) |center| {
             const span = try probeSliceCavity(shell_comp, host, host_frame, center, c_axis, sweep, u, v, loop_pts.items, loops.items, c);
@@ -3215,9 +3315,1709 @@ noinline fn measureThroughObstruction(
         const fb = b_frames[pair.b].?;
         const span_ab = try componentObstruction(alloc, a, a_comps, pair.a, ca, fa, b, fb, comp_ov, hit.box, witness, c);
         const span_ba = try componentObstruction(alloc, b, b_comps, pair.b, cb, fb, a, fa, comp_ov, hit.box, witness, c);
-        const span = @min(@max(span_ab, span_ba), comp_cap);
+        var span = @min(@max(span_ab, span_ba), comp_cap);
+        if (span < comp_cap - eps) {
+            const hollow_span = try measureHollowVsHollow(alloc, a, a_comps, pair.a, ca, fa, b, b_comps, pair.b, cb, fb, comp_ov, hit.box, witness, comp_cap, @max(hit.depth, span), c);
+            if (hollow_span > span) span = @min(hollow_span, comp_cap);
+        }
         if (span > hit.depth) hit.depth = span;
     }
+}
+
+fn pointInLoop2DBudget(p: [2]f64, pts: []const [2]f64, c: *t.Control) !PointInLoop {
+    var inside = false;
+    const n = pts.len;
+    const edge_tol_sq = (eps * 16) * (eps * 16);
+    for (0..n) |i| {
+        if (i & 31 == 0) try c.tick();
+        const a = pts[i];
+        const b = pts[(i + 1) % n];
+        const dx = b[0] - a[0];
+        const dy = b[1] - a[1];
+        const len2 = dx * dx + dy * dy;
+        if (len2 > 0) {
+            const t_cl = clamp(((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2);
+            const qx = a[0] + dx * t_cl - p[0];
+            const qy = a[1] + dy * t_cl - p[1];
+            if (qx * qx + qy * qy <= edge_tol_sq) return .on_edge;
+        }
+        if ((a[1] > p[1]) != (b[1] > p[1])) {
+            const x_cross = a[0] + (p[1] - a[1]) * dx / dy;
+            if (p[0] < x_cross) inside = !inside;
+        }
+    }
+    return if (inside) .inside else .outside;
+}
+
+fn loopSignedArea2Budget(pts: []const [2]f64, c: *t.Control) !f64 {
+    var area2: f64 = 0;
+    const n = pts.len;
+    for (0..n) |i| {
+        if (i & 31 == 0) try c.tick();
+        const a = pts[i];
+        const b = pts[(i + 1) % n];
+        area2 += a[0] * b[1] - b[0] * a[1];
+    }
+    return area2;
+}
+
+fn coordStep(p: V) f64 {
+    const mag = @max(@reduce(.Max, @abs(p)), 1.0);
+    return @max(eps * 32, 64.0 * std.math.floatEps(f64) * mag);
+}
+
+fn loopSignedArea2(pts: []const [2]f64) f64 {
+    var area2: f64 = 0;
+    const n = pts.len;
+    for (0..n) |i| {
+        const a = pts[i];
+        const b = pts[(i + 1) % n];
+        area2 += a[0] * b[1] - b[0] * a[1];
+    }
+    return area2;
+}
+
+/// Budgeted exact 2D signed distance (positive inside, negative outside) and
+/// unit inward gradient from `p` to a simple closed polygon `pts`.
+fn signedDistAndGradLoop2D(p: [2]f64, pts: []const [2]f64, ccw: bool, c: *t.Control) !struct { sd: f64, grad: [2]f64, on_edge: bool } {
+    const n = pts.len;
+    var inside = false;
+    var best_d2 = t.inf;
+    var best_q = pts[0];
+    var best_edge: usize = 0;
+    for (0..n) |i| {
+        if (i & 15 == 0) try c.tick();
+        const a = pts[i];
+        const b = pts[(i + 1) % n];
+        const dx = b[0] - a[0];
+        const dy = b[1] - a[1];
+        const len2 = dx * dx + dy * dy;
+        const tc = if (len2 > 0) clamp(((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2) else 0.0;
+        const qx = a[0] + dx * tc;
+        const qy = a[1] + dy * tc;
+        const rx = p[0] - qx;
+        const ry = p[1] - qy;
+        const d2 = rx * rx + ry * ry;
+        if (d2 < best_d2) {
+            best_d2 = d2;
+            best_q = .{ qx, qy };
+            best_edge = i;
+        }
+        if ((a[1] > p[1]) != (b[1] > p[1])) {
+            const x_cross = a[0] + (p[1] - a[1]) * dx / dy;
+            if (p[0] < x_cross) inside = !inside;
+        }
+    }
+    const edge_tol_sq = (eps * 16) * (eps * 16);
+    const on_edge = best_d2 <= edge_tol_sq;
+    if (best_d2 <= 1e-24) {
+        const a = pts[best_edge];
+        const b = pts[(best_edge + 1) % n];
+        const dx = b[0] - a[0];
+        const dy = b[1] - a[1];
+        const l = @sqrt(dx * dx + dy * dy);
+        const grad: [2]f64 = if (l > 1e-18)
+            (if (ccw) .{ -dy / l, dx / l } else .{ dy / l, -dx / l })
+        else
+            .{ 0, 0 };
+        return .{ .sd = 0, .grad = grad, .on_edge = true };
+    }
+    const dist = @sqrt(best_d2);
+    const sign: f64 = if (inside) 1.0 else -1.0;
+    return .{
+        .sd = sign * dist,
+        .grad = .{ sign * (p[0] - best_q[0]) / dist, sign * (p[1] - best_q[1]) / dist },
+        .on_edge = on_edge,
+    };
+}
+
+fn rayLoop2DBudget(origin: [2]f64, dir: [2]f64, pts: []const [2]f64, min_t: f64, c: *t.Control) !f64 {
+    var best = t.inf;
+    const n = pts.len;
+    for (0..n) |i| {
+        if (i & 15 == 0) try c.tick();
+        const a = pts[i];
+        const b = pts[(i + 1) % n];
+        const ex = b[0] - a[0];
+        const ey = b[1] - a[1];
+        const det = dir[0] * ey - dir[1] * ex;
+        if (@abs(det) <= 1e-18) continue;
+        const wx = a[0] - origin[0];
+        const wy = a[1] - origin[1];
+        const dist = (wx * ey - wy * ex) / det;
+        const s = (wx * dir[1] - wy * dir[0]) / det;
+        if (dist > min_t and s >= -1e-9 and s <= 1.0 + 1e-9) {
+            best = @min(best, dist);
+        }
+    }
+    return best;
+}
+
+/// Find up to 4 strictly interior 2D candidate points for any simple polygon
+/// (convex, concave, or multi-lobe/dumbbell).
+fn loopInteriorPoints2D(pts: []const [2]f64, out: *[4][2]f64, c: *t.Control) !usize {
+    if (pts.len < 3) return 0;
+    var count: usize = 0;
+    var sum_x: f64 = 0;
+    var sum_y: f64 = 0;
+    var y_lo = t.inf;
+    var y_hi = -t.inf;
+    for (pts, 0..) |pt, i| {
+        if (i & 31 == 0) try c.tick();
+        sum_x += pt[0];
+        sum_y += pt[1];
+        y_lo = @min(y_lo, pt[1]);
+        y_hi = @max(y_hi, pt[1]);
+    }
+    const inv_n = 1.0 / @as(f64, @floatFromInt(pts.len));
+    const mean = [2]f64{ sum_x * inv_n, sum_y * inv_n };
+    if ((try pointInLoop2DBudget(mean, pts, c)) == .inside) {
+        out[count] = mean;
+        count += 1;
+    }
+    if (y_hi <= y_lo + eps) return count;
+    for ([3]f64{ 0.5, 0.37, 0.63 }) |frac| {
+        if (count >= out.len) break;
+        const y_scan = y_lo + frac * (y_hi - y_lo);
+        var xs: [64]f64 = undefined;
+        var nx: usize = 0;
+        for (0..pts.len) |i| {
+            if (i & 31 == 0) try c.tick();
+            const a = pts[i];
+            const b = pts[(i + 1) % pts.len];
+            if ((a[1] > y_scan) != (b[1] > y_scan)) {
+                if (nx < xs.len) {
+                    xs[nx] = a[0] + (y_scan - a[1]) * (b[0] - a[0]) / (b[1] - a[1]);
+                    nx += 1;
+                }
+            }
+        }
+        if (nx < 2) continue;
+        std.sort.insertion(f64, xs[0..nx], {}, std.sort.asc(f64));
+        var best_w: f64 = 0;
+        var best_p: ?[2]f64 = null;
+        var k: usize = 0;
+        while (k + 1 < nx) : (k += 2) {
+            const w = xs[k + 1] - xs[k];
+            if (w > best_w) {
+                const cand = [2]f64{ 0.5 * (xs[k] + xs[k + 1]), y_scan };
+                if ((try pointInLoop2DBudget(cand, pts, c)) == .inside) {
+                    best_w = w;
+                    best_p = cand;
+                }
+            }
+        }
+        if (best_p) |p| {
+            var dup = false;
+            for (out[0..count]) |prev| {
+                const dx = p[0] - prev[0];
+                const dy = p[1] - prev[1];
+                if (dx * dx + dy * dy <= 1e-12) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                out[count] = p;
+                count += 1;
+            }
+        }
+    }
+    return count;
+}
+
+const HollowSection = struct {
+    orig: V,
+    u: V,
+    v: V,
+    sweep: V,
+    outer: [][2]f64,
+    inner: [][2]f64,
+    outer_ccw: bool,
+    outer_area: f64,
+    center2: [2]f64,
+    r_in_max: f64,
+    r_out_max: f64,
+    t_lo: f64,
+    t_hi: f64,
+
+    fn deinit(self: HollowSection, a: std.mem.Allocator) void {
+        a.free(self.outer);
+        a.free(self.inner);
+    }
+
+    fn lift(self: HollowSection, p2: [2]f64) V {
+        return self.orig + scale(self.u, p2[0]) + scale(self.v, p2[1]);
+    }
+
+    fn eval(self: HollowSection, p: V, c: *t.Control) !struct { sd: f64, grad: V } {
+        const q = p - self.orig;
+        const p2 = [2]f64{ dot(q, self.u), dot(q, self.v) };
+        const tz = dot(q, self.sweep);
+        const r2 = try signedDistAndGradLoop2D(p2, self.outer, self.outer_ccw, c);
+        const g2 = scale(self.u, r2.grad[0]) + scale(self.v, r2.grad[1]);
+        const d_lo = tz - self.t_lo;
+        const d_hi = self.t_hi - tz;
+        if (r2.sd <= d_lo and r2.sd <= d_hi) {
+            return .{ .sd = r2.sd, .grad = g2 };
+        } else if (d_lo <= d_hi) {
+            return .{ .sd = d_lo, .grad = self.sweep };
+        } else {
+            return .{ .sd = d_hi, .grad = -self.sweep };
+        }
+    }
+};
+
+/// Extract a verified closed hollow transverse cross-section (outer loop enclosing
+/// a thin-walled inner cavity loop, plus component axial span) for closed component
+/// `cid` near the confirmed crossing witness `ref`. Returns `null` for solid
+/// shapes and open U/C-channels (fast-rejecting solid shapes before slicing).
+noinline fn extractHollowSection(
+    alloc: std.mem.Allocator,
+    shell: Shape,
+    shell_comps: Components,
+    cid: u32,
+    comp: Component,
+    frame: ComponentFrame,
+    ref: V,
+    c: *t.Control,
+) !?HollowSection {
+    if (!frame.valid or comp.vert_count < 6) return null;
+    const comp_world_box = shell.m.bounds(comp.bounds);
+    var shell_comp = shell;
+    shell_comp.only_comp = cid;
+    shell_comp.only_comp_box = comp_world_box;
+
+    var segs: std.ArrayList(SliceSeg2) = .empty;
+    defer segs.deinit(alloc);
+    var loop_pts: std.ArrayList([2]f64) = .empty;
+    defer loop_pts.deinit(alloc);
+    var loops: std.ArrayList(Loop2D) = .empty;
+    defer loops.deinit(alloc);
+
+    for (0..3) |zi| {
+        const k_sw = frame.order[zi];
+        const sweep = frame.basis[k_sw];
+        const u = frame.basis[(k_sw + 1) % 3];
+        const v = frame.basis[(k_sw + 2) % 3];
+        const orig = frame.base + scale(sweep, dot(ref - frame.base, sweep));
+        const step = coordStep(orig);
+
+        // Fast O(log N) pre-check: skip slicing solid prisms whose centerline lies inside the solid.
+        const cav0 = try ray(shell_comp, orig, c);
+        if (cav0.inside and !cav0.grazed) continue;
+
+        segs.clearRetainingCapacity();
+        loop_pts.clearRetainingCapacity();
+        loops.clearRetainingCapacity();
+        try sliceComponent2D(alloc, shell, shell_comps, cid, comp_world_box, orig, sweep, u, v, &segs, c);
+        if (!(try chainSliceLoops(alloc, segs.items, &loop_pts, &loops, c))) continue;
+
+        const ref2 = slicePoint2D(ref, orig, u, v);
+        var v_lo = t.inf;
+        var v_hi = -t.inf;
+        for (shell_comps.unique_verts[comp.first_vert..][0..comp.vert_count], 0..) |lv, vi| {
+            if (vi % 64 == 0) try c.tick();
+            const tz = dot(shell.m.apply(lv) - orig, sweep);
+            v_lo = @min(v_lo, tz);
+            v_hi = @max(v_hi, tz);
+        }
+        if (v_hi <= v_lo + step) continue;
+
+        const Best = struct { outer_i: usize, inner_i: usize, outer_ccw: bool, center2: [2]f64, score: f64 };
+        var best: ?Best = null;
+
+        for (loops.items, 0..) |inner_lp, inner_i| {
+            try c.tick();
+            const inner_pts = loop_pts.items[inner_lp.start..][0..inner_lp.len];
+            var c_cands: [4][2]f64 = undefined;
+            const n_cands = try loopInteriorPoints2D(inner_pts, &c_cands, c);
+            if (n_cands == 0) continue;
+
+            // Pick a rotation-invariant pair of orthogonal transverse axes aligned
+            // with the longest edge of `inner_pts` (flat wall for rectangular ducts).
+            var n0 = [2]f64{ 1, 0 };
+            var best_elen2: f64 = 0;
+            for (0..inner_pts.len) |ei| {
+                if (ei & 31 == 0) try c.tick();
+                const p0 = inner_pts[ei];
+                const p1 = inner_pts[(ei + 1) % inner_pts.len];
+                const dx = p1[0] - p0[0];
+                const dy = p1[1] - p0[1];
+                const l2 = dx * dx + dy * dy;
+                if (l2 > best_elen2) {
+                    best_elen2 = l2;
+                    const l = @sqrt(l2);
+                    n0 = .{ -dy / l, dx / l };
+                }
+            }
+            const n1 = [2]f64{ -n0[1], n0[0] };
+
+            var chosen_outer: ?usize = null;
+            var chosen_center: [2]f64 = undefined;
+            for (c_cands[0..n_cands]) |c_in| {
+                var enc_count: usize = 0;
+                var outer_i_opt: ?usize = null;
+                for (loops.items, 0..) |lp, li| {
+                    const pts = loop_pts.items[lp.start..][0..lp.len];
+                    switch (try pointInLoop2DBudget(c_in, pts, c)) {
+                        .on_edge => {
+                            enc_count = 0;
+                            break;
+                        },
+                        .outside => {},
+                        .inside => {
+                            enc_count += 1;
+                            if (li != inner_i and lp.abs_area > inner_lp.abs_area) {
+                                if (outer_i_opt == null or lp.abs_area < loops.items[outer_i_opt.?].abs_area) {
+                                    outer_i_opt = li;
+                                }
+                            }
+                        },
+                    }
+                }
+                if (enc_count < 2 or enc_count % 2 != 0) continue;
+                const outer_i = outer_i_opt orelse continue;
+                const outer_lp = loops.items[outer_i];
+                if (inner_lp.abs_area <= 0.25 * outer_lp.abs_area) continue;
+                const outer_pts = loop_pts.items[outer_lp.start..][0..outer_lp.len];
+
+                const c3 = orig + scale(u, c_in[0]) + scale(v, c_in[1]);
+                const cav_r = try ray(shell_comp, c3, c);
+                if (cav_r.inside or cav_r.grazed) continue;
+
+                var valid_ring = true;
+                for ([2][2]f64{ n0, n1 }) |ax2| {
+                    const ax3 = scale(u, ax2[0]) + scale(v, ax2[1]);
+                    const dirs2 = [2][2]f64{ ax2, .{ -ax2[0], -ax2[1] } };
+                    const dirs3 = [2]V{ ax3, -ax3 };
+                    var inner_d: [2]f64 = undefined;
+                    var thick: [2]f64 = undefined;
+                    for (0..2) |si| {
+                        const id = try rayLoop2DBudget(c_in, dirs2[si], inner_pts, step, c);
+                        if (!std.math.isFinite(id) or id <= step) {
+                            valid_ring = false;
+                            break;
+                        }
+                        const od = try rayLoop2DBudget(c_in, dirs2[si], outer_pts, id + step, c);
+                        if (!std.math.isFinite(od) or od <= id + step) {
+                            valid_ring = false;
+                            break;
+                        }
+                        const tw = od - id;
+                        const wall_pt = c3 + scale(dirs3[si], id + 0.5 * tw);
+                        const in_wall = try ray(shell_comp, wall_pt, c);
+                        if (!in_wall.inside or in_wall.grazed) {
+                            valid_ring = false;
+                            break;
+                        }
+                        const ext_pt = c3 + scale(dirs3[si], od + step);
+                        const out_r = try ray(shell_comp, ext_pt, c);
+                        if (out_r.inside or out_r.grazed) {
+                            valid_ring = false;
+                            break;
+                        }
+                        inner_d[si] = id;
+                        thick[si] = tw;
+                    }
+                    if (!valid_ring) break;
+                    const cav_w = inner_d[0] + inner_d[1];
+                    if (thick[0] >= cav_w * 0.25 or thick[1] >= cav_w * 0.25) {
+                        valid_ring = false;
+                        break;
+                    }
+                }
+                if (valid_ring) {
+                    chosen_outer = outer_i;
+                    chosen_center = c_in;
+                    break;
+                }
+            }
+            const outer_i = chosen_outer orelse continue;
+            const outer_lp = loops.items[outer_i];
+            const outer_pts = loop_pts.items[outer_lp.start..][0..outer_lp.len];
+            const outer_ccw = (try loopSignedArea2Budget(outer_pts, c)) > 0;
+            const score = (try signedDistAndGradLoop2D(ref2, outer_pts, outer_ccw, c)).sd;
+            if (best == null or score > best.?.score) {
+                best = .{
+                    .outer_i = outer_i,
+                    .inner_i = inner_i,
+                    .outer_ccw = outer_ccw,
+                    .center2 = chosen_center,
+                    .score = score,
+                };
+            }
+        }
+        if (best) |b| {
+            const outer_lp = loops.items[b.outer_i];
+            const inner_lp = loops.items[b.inner_i];
+            if (b.score < -0.1 * @sqrt(outer_lp.abs_area)) continue;
+            const outer_src = loop_pts.items[outer_lp.start..][0..outer_lp.len];
+            const r_in_max = @max(0.0, (try signedDistAndGradLoop2D(b.center2, outer_src, b.outer_ccw, c)).sd);
+            var r_out_max: f64 = 0;
+            for (outer_src, 0..) |pt, pi| {
+                if (pi & 31 == 0) try c.tick();
+                const dx = pt[0] - b.center2[0];
+                const dy = pt[1] - b.center2[1];
+                r_out_max = @max(r_out_max, @sqrt(dx * dx + dy * dy));
+            }
+            const outer_copy = try alloc.dupe([2]f64, outer_src);
+            errdefer alloc.free(outer_copy);
+            const inner_copy = try alloc.dupe([2]f64, loop_pts.items[inner_lp.start..][0..inner_lp.len]);
+            return .{
+                .orig = orig,
+                .u = u,
+                .v = v,
+                .sweep = sweep,
+                .outer = outer_copy,
+                .inner = inner_copy,
+                .outer_ccw = b.outer_ccw,
+                .outer_area = outer_lp.abs_area,
+                .center2 = b.center2,
+                .r_in_max = r_in_max,
+                .r_out_max = r_out_max,
+                .t_lo = v_lo,
+                .t_hi = v_hi,
+            };
+        }
+    }
+    return null;
+}
+
+const CachedSlice = struct {
+    valid: bool = false,
+    tz: f64 = 0,
+    has_loops: bool = false,
+    loop_pts: std.ArrayList([2]f64) = .empty,
+    loops: std.ArrayList(Loop2D) = .empty,
+};
+
+const SliceCache = struct {
+    slots: [12]CachedSlice = @splat(.{}),
+    used: usize = 0,
+    next_evict: usize = 0,
+    segs: std.ArrayList(SliceSeg2) = .empty,
+
+    fn deinit(self: *SliceCache, alloc: std.mem.Allocator) void {
+        for (&self.slots) |*s| {
+            s.loop_pts.deinit(alloc);
+            s.loops.deinit(alloc);
+        }
+        self.segs.deinit(alloc);
+    }
+
+    fn find(self: *const SliceCache, tz: f64, tol: f64) ?*const CachedSlice {
+        for (self.slots[0..self.used]) |*s| {
+            if (s.valid and @abs(s.tz - tz) <= tol) return s;
+        }
+        return null;
+    }
+
+    fn getOrBuild(
+        self: *SliceCache,
+        alloc: std.mem.Allocator,
+        shell: Shape,
+        shell_comps: Components,
+        cid: u32,
+        comp_world_box: Box,
+        sec: HollowSection,
+        tz: f64,
+        tol: f64,
+        c: *t.Control,
+    ) !*const CachedSlice {
+        if (self.find(tz, tol)) |hit| return hit;
+        const idx: usize = if (self.used < self.slots.len) blk: {
+            const i = self.used;
+            self.used += 1;
+            break :blk i;
+        } else blk: {
+            const i = self.next_evict;
+            self.next_evict = (self.next_evict + 1) % self.slots.len;
+            break :blk i;
+        };
+        var slot = &self.slots[idx];
+        slot.valid = false;
+        slot.has_loops = false;
+        slot.loop_pts.clearRetainingCapacity();
+        slot.loops.clearRetainingCapacity();
+        self.segs.clearRetainingCapacity();
+        const plane_orig = sec.orig + scale(sec.sweep, tz);
+        try sliceComponent2D(alloc, shell, shell_comps, cid, comp_world_box, plane_orig, sec.sweep, sec.u, sec.v, &self.segs, c);
+        slot.has_loops = try chainSliceLoopsMin(alloc, self.segs.items, &slot.loop_pts, &slot.loops, 1, c);
+        slot.tz = tz;
+        slot.valid = true;
+        return slot;
+    }
+};
+
+/// Evaluate `shell` component `cid` at cached transverse slice `tz_slice` and
+/// return the verified signed 2D distance from `pt` to the enclosing outer loop
+/// (> 0 strictly inside `cid`'s filled outer volume, 0 on boundary, < 0 outside).
+noinline fn evalSliceFillAtPoint(
+    alloc: std.mem.Allocator,
+    shell: Shape,
+    shell_comps: Components,
+    cid: u32,
+    comp_world_box: Box,
+    sec: HollowSection,
+    pt: V,
+    tz_slice: f64,
+    cache: *SliceCache,
+    c: *t.Control,
+) !f64 {
+    const step = coordStep(sec.orig);
+    const slot = try cache.getOrBuild(alloc, shell, shell_comps, cid, comp_world_box, sec, tz_slice, step * 8.0, c);
+    if (!slot.has_loops) return -t.inf;
+
+    var shell_comp = shell;
+    shell_comp.only_comp = cid;
+    shell_comp.only_comp_box = comp_world_box;
+
+    const q = pt - sec.orig;
+    const p2 = [2]f64{ dot(q, sec.u), dot(q, sec.v) };
+    const pt_on_slice = sec.orig + scale(sec.sweep, slot.tz) + scale(sec.u, p2[0]) + scale(sec.v, p2[1]);
+
+    var enc_count: usize = 0;
+    var smallest_enc: ?usize = null;
+    var outer_enc: ?usize = null;
+    for (slot.loops.items, 0..) |lp, li| {
+        const pts = slot.loop_pts.items[lp.start..][0..lp.len];
+        switch (try pointInLoop2DBudget(p2, pts, c)) {
+            .outside => {},
+            .on_edge, .inside => {
+                enc_count += 1;
+                if (smallest_enc == null or lp.abs_area < slot.loops.items[smallest_enc.?].abs_area) {
+                    outer_enc = smallest_enc;
+                    smallest_enc = li;
+                } else if (outer_enc == null or lp.abs_area < slot.loops.items[outer_enc.?].abs_area) {
+                    outer_enc = li;
+                }
+            },
+        }
+    }
+    if (enc_count == 0) {
+        var max_sd: f64 = -t.inf;
+        for (slot.loops.items) |lp| {
+            const pts = slot.loop_pts.items[lp.start..][0..lp.len];
+            const ccw = (try loopSignedArea2Budget(pts, c)) > 0;
+            const r = try signedDistAndGradLoop2D(p2, pts, ccw, c);
+            max_sd = @max(max_sd, r.sd);
+        }
+        return @min(max_sd, 0.0);
+    }
+    if (enc_count % 2 == 1) {
+        // Inside solid wall, rib, or solid end-cap: confirm 3D solid parity.
+        const outer_lp = slot.loops.items[smallest_enc.?];
+        const outer_pts = slot.loop_pts.items[outer_lp.start..][0..outer_lp.len];
+        const outer_ccw = (try loopSignedArea2Budget(outer_pts, c)) > 0;
+        const ro = try signedDistAndGradLoop2D(p2, outer_pts, outer_ccw, c);
+        if (ro.sd <= eps) return @min(ro.sd, 0.0);
+        const pr = try ray(shell_comp, pt_on_slice, c);
+        if (!pr.inside and !pr.grazed) return 0;
+        return ro.sd;
+    }
+    // Even non-zero nesting: inside hollow cavity enclosed by `outer_enc`.
+    const outer_idx = outer_enc orelse return 0;
+    const outer_lp = slot.loops.items[outer_idx];
+    const outer_pts = slot.loop_pts.items[outer_lp.start..][0..outer_lp.len];
+    const outer_ccw = (try loopSignedArea2Budget(outer_pts, c)) > 0;
+    const ro = try signedDistAndGradLoop2D(p2, outer_pts, outer_ccw, c);
+    if (ro.sd <= eps) return @min(ro.sd, 0.0);
+    const inner_lp = slot.loops.items[smallest_enc.?];
+    const inner_pts = slot.loop_pts.items[inner_lp.start..][0..inner_lp.len];
+    const in_inner = try pointInLoop2DBudget(p2, inner_pts, c);
+    if (in_inner != .on_edge) {
+        const pr = try ray(shell_comp, pt_on_slice, c);
+        if (in_inner == .inside) {
+            if (pr.inside or pr.grazed) return 0;
+        } else {
+            if (!pr.inside and !pr.grazed) return 0;
+        }
+    }
+    return ro.sd;
+}
+
+/// Returns true iff `other`'s ACTUAL 3D mesh (vertices + edges clipped to `host`'s
+/// axial slab `[host_sec.t_lo, host_sec.t_hi]` AND intersected with the confirmed
+/// crossing planes) protrudes strictly outside `host`'s actual 3D outer surface,
+/// or coincides with `host`'s outer surface everywhere.
+/// Strictly O(N log N) via pure O(1) sector×band bucketing, cached slices, and
+/// O(log N) BVH ray pre-filtering — handles unsubdivided pipes in narrowed sleeves,
+/// tapered 1,024-sided cones, and finite short ducts.
+noinline fn extendsOutsideActual3D(
+    alloc: std.mem.Allocator,
+    host_shell: Shape,
+    host_comps: Components,
+    host_cid: u32,
+    host_comp: Component,
+    host_sec: HollowSection,
+    other_shell: Shape,
+    other_comps: Components,
+    other_cid: u32,
+    other_comp: Component,
+    pair_witness: CrossWitness,
+    c: *t.Control,
+) !bool {
+    const host_box = host_shell.m.bounds(host_comp.bounds);
+    const other_box = other_shell.m.bounds(other_comp.bounds);
+    const step = coordStep(host_sec.orig);
+    const outer_tol = @max(eps * 4, 64.0 * std.math.floatEps(f64) * @max(@reduce(.Max, @abs(host_sec.orig)), 1.0));
+    const n_sec: usize = 32;
+    const max_cp: usize = 12;
+    const n_bands: usize = 3 + max_cp; // 0..2 = low/mid/high slab, 3..14 = distinct crossing planes
+
+    var cross_planes: [max_cp]f64 = @splat(0.0);
+    var n_cp: usize = 1;
+    if (pair_witness.weight > 0) {
+        const tz_dedup = @max(step * 8.0, 0.004 * (host_sec.t_hi - host_sec.t_lo));
+        const addPlane = struct {
+            fn run(cand_in: f64, t_lo: f64, t_hi: f64, dedup: f64, planes: *[max_cp]f64, count: *usize) void {
+                const cand = @min(t_hi, @max(t_lo, cand_in));
+                for (planes[0..count.*]) |prev| {
+                    if (@abs(cand - prev) <= dedup) return;
+                }
+                if (count.* < max_cp) {
+                    planes[count.*] = cand;
+                    count.* += 1;
+                }
+            }
+        }.run;
+
+        // First add each spatially distinct crossing cluster (handles multi-waist sleeves
+        // whose waists sit at separated axial positions, e.g. z = ±0.57 m).
+        for (pair_witness.clusters[0..pair_witness.n_clusters]) |cl| {
+            if (cl.weight <= 0) continue;
+            const tz_c = dot(cl.mean() - host_sec.orig, host_sec.sweep);
+            addPlane(tz_c, host_sec.t_lo, host_sec.t_hi, tz_dedup, &cross_planes, &n_cp);
+        }
+
+        // Also include the aggregate witness box midpoint and ends as fallback planes.
+        const sa: [3]f64 = host_sec.sweep;
+        const po: [3]f64 = host_sec.orig;
+        const blo: [3]f64 = pair_witness.box.lo;
+        const bhi: [3]f64 = pair_witness.box.hi;
+        var w_lo: f64 = 0;
+        var w_hi: f64 = 0;
+        inline for (0..3) |k| {
+            const a0 = sa[k] * (blo[k] - po[k]);
+            const a1 = sa[k] * (bhi[k] - po[k]);
+            w_lo += @min(a0, a1);
+            w_hi += @max(a0, a1);
+        }
+        w_lo = @min(host_sec.t_hi, @max(host_sec.t_lo, w_lo));
+        w_hi = @min(host_sec.t_hi, @max(host_sec.t_lo, w_hi));
+        const w_mid = 0.5 * (w_lo + w_hi);
+        for ([3]f64{ w_mid, w_lo, w_hi }) |cand| {
+            addPlane(cand, host_sec.t_lo, host_sec.t_hi, tz_dedup, &cross_planes, &n_cp);
+        }
+    }
+
+    const Bucket = struct {
+        valid: bool = false,
+        d: f64 = -1,
+        pt: V = @splat(0),
+        p2: [2]f64 = .{ 0, 0 },
+        tz: f64 = 0,
+    };
+    var buckets: [n_bands][n_sec]Bucket = @splat(@splat(.{}));
+    var any_point = false;
+    var min_r: f64 = t.inf;
+
+    const considerPoint = struct {
+        inline fn run(
+            h_sec: HollowSection,
+            w: V,
+            tz: f64,
+            band_override: ?usize,
+            bks: *[n_bands][n_sec]Bucket,
+            any_p: *bool,
+            min_rad: *f64,
+        ) void {
+            any_p.* = true;
+            const q = w - h_sec.orig;
+            const p2 = [2]f64{ dot(q, h_sec.u), dot(q, h_sec.v) };
+            const dx = p2[0] - h_sec.center2[0];
+            const dy = p2[1] - h_sec.center2[1];
+            const d = @sqrt(dx * dx + dy * dy);
+            if (d < min_rad.*) min_rad.* = d;
+            const band: usize = band_override orelse blk: {
+                const span = h_sec.t_hi - h_sec.t_lo;
+                const frac = if (span > eps) (tz - h_sec.t_lo) / span else 0.5;
+                break :blk if (frac <= 0.25) 0 else if (frac >= 0.75) 2 else 1;
+            };
+            const ang = std.math.atan2(dy, dx);
+            const si = @min(n_sec - 1, @as(usize, @intFromFloat(@max(0.0, (ang + std.math.pi) / (2.0 * std.math.pi) * @as(f64, @floatFromInt(n_sec))))));
+            if (!bks[band][si].valid or d > bks[band][si].d) {
+                bks[band][si] = .{ .valid = true, .d = d, .pt = w, .p2 = p2, .tz = tz };
+            }
+        }
+    }.run;
+
+    // 1. Scan actual 3D vertices of `other_comp` inside `host`'s axial slab (O(N), zero slices).
+    for (other_comps.unique_verts[other_comp.first_vert..][0..other_comp.vert_count], 0..) |lv, vi| {
+        if (vi & 15 == 0) try c.tick();
+        const w = other_shell.m.apply(lv);
+        const tz = dot(w - host_sec.orig, host_sec.sweep);
+        if (tz < host_sec.t_lo - step or tz > host_sec.t_hi + step) continue;
+        considerPoint(host_sec, w, tz, null, &buckets, &any_point, &min_r);
+    }
+
+    // 2. Clip actual 3D triangle edges of `other_comp` that straddle `t_lo`, `t_hi`,
+    //    or any confirmed crossing plane `cross_planes[0..n_cp]` (catches unsubdivided
+    //    long pipes protruding through a locally narrowed sleeve waist!).
+    const host_nonconvex = host_sec.r_in_max < 0.45 * host_sec.r_out_max;
+    const visitTri = struct {
+        fn run(
+            h_sec: HollowSection,
+            o_sh: Shape,
+            o_cp: Components,
+            o_cid: u32,
+            ti: u32,
+            st: f64,
+            check_mid: bool,
+            cps: []const f64,
+            bks: *[n_bands][n_sec]Bucket,
+            any_p: *bool,
+            min_rad: *f64,
+        ) void {
+            if (!o_sh.triClosed(ti) or o_cp.componentOf(ti) != o_cid) return;
+            const tr = o_sh.tri(ti);
+            const tzs = [3]f64{
+                dot(tr[0] - h_sec.orig, h_sec.sweep),
+                dot(tr[1] - h_sec.orig, h_sec.sweep),
+                dot(tr[2] - h_sec.orig, h_sec.sweep),
+            };
+            const lo_t = @min(tzs[0], @min(tzs[1], tzs[2]));
+            const hi_t = @max(tzs[0], @max(tzs[1], tzs[2]));
+            if (hi_t < h_sec.t_lo - st or lo_t > h_sec.t_hi + st) return;
+            const straddles_end = lo_t < h_sec.t_lo - st or hi_t > h_sec.t_hi + st;
+            var straddles_cp = false;
+            for (cps) |cp| {
+                if (lo_t <= cp + st and hi_t >= cp - st) {
+                    straddles_cp = true;
+                    break;
+                }
+            }
+            if (!straddles_end and !straddles_cp and !check_mid) return;
+
+            const edge_pairs = [3][2]usize{ .{ 0, 1 }, .{ 1, 2 }, .{ 2, 0 } };
+            inline for (edge_pairs) |ep| {
+                const ia = ep[0];
+                const ib = ep[1];
+                const za = tzs[ia];
+                const zb = tzs[ib];
+                const dz = zb - za;
+                if (straddles_end or check_mid) {
+                    var s0: f64 = 0;
+                    var s1: f64 = 1;
+                    var valid_seg = true;
+                    if (@abs(dz) <= 1e-15) {
+                        if (za < h_sec.t_lo - st or za > h_sec.t_hi + st) valid_seg = false;
+                    } else if (dz > 0) {
+                        s0 = @max(s0, (h_sec.t_lo - za) / dz);
+                        s1 = @min(s1, (h_sec.t_hi - za) / dz);
+                    } else {
+                        s0 = @max(s0, (h_sec.t_hi - za) / dz);
+                        s1 = @min(s1, (h_sec.t_lo - za) / dz);
+                    }
+                    if (valid_seg and s0 <= s1 + 1e-12) {
+                        const cs0 = clamp(s0);
+                        const cs1 = clamp(s1);
+                        if (cs0 > 1e-9) {
+                            const q = tr[ia] + scale(tr[ib] - tr[ia], cs0);
+                            considerPoint(h_sec, q, za + dz * cs0, null, bks, any_p, min_rad);
+                        }
+                        if (cs1 < 1.0 - 1e-9) {
+                            const q = tr[ia] + scale(tr[ib] - tr[ia], cs1);
+                            considerPoint(h_sec, q, za + dz * cs1, null, bks, any_p, min_rad);
+                        }
+                        if (check_mid) {
+                            const cm = 0.5 * (cs0 + cs1);
+                            const q = tr[ia] + scale(tr[ib] - tr[ia], cm);
+                            considerPoint(h_sec, q, za + dz * cm, null, bks, any_p, min_rad);
+                        }
+                    }
+                }
+                if (straddles_cp and @abs(dz) > 1e-15) {
+                    for (cps, 0..) |cp, ci| {
+                        if ((za - cp) * (zb - cp) <= 0) {
+                            const s_cp = clamp((cp - za) / dz);
+                            const q = tr[ia] + scale(tr[ib] - tr[ia], s_cp);
+                            considerPoint(h_sec, q, cp, 3 + ci, bks, any_p, min_rad);
+                        }
+                    }
+                }
+            }
+        }
+    }.run;
+
+    const nodeInSlab = struct {
+        inline fn run(b: Box, orig: V, sw: V, t_lo: f64, t_hi: f64, pad: f64, check_mid: bool, cps: []const f64) bool {
+            const sa: [3]f64 = sw;
+            const po: [3]f64 = orig;
+            const blo: [3]f64 = b.lo;
+            const bhi: [3]f64 = b.hi;
+            var lo: f64 = 0;
+            var hi: f64 = 0;
+            inline for (0..3) |k| {
+                const a0 = sa[k] * (blo[k] - po[k]);
+                const a1 = sa[k] * (bhi[k] - po[k]);
+                lo += @min(a0, a1);
+                hi += @max(a0, a1);
+            }
+            if (hi < t_lo - pad or lo > t_hi + pad) return false;
+            if (check_mid or lo < t_lo - pad or hi > t_hi + pad) return true;
+            for (cps) |cp| {
+                if (lo <= cp + pad and hi >= cp - pad) return true;
+            }
+            return false;
+        }
+    }.run;
+
+    const cps = cross_planes[0..n_cp];
+    if (other_shell.tree) |tr| {
+        var todo: [65]u32 = undefined;
+        todo[0] = 0;
+        var sp: usize = 1;
+        while (sp > 0) {
+            sp -= 1;
+            const id = todo[sp];
+            try c.tick();
+            const nb = other_shell.bounds(id);
+            if (nb.distance(other_box) > step * step) continue;
+            if (!nodeInSlab(nb, host_sec.orig, host_sec.sweep, host_sec.t_lo, host_sec.t_hi, step, host_nonconvex, cps)) continue;
+            const n = other_shell.count(id);
+            if (n == 0) {
+                const first = tr.nodes[id].first;
+                todo[sp] = first;
+                todo[sp + 1] = first + 1;
+                sp += 2;
+                continue;
+            }
+            for (0..n) |k| {
+                try c.tick();
+                visitTri(host_sec, other_shell, other_comps, other_cid, other_shell.prim(id, k), step, host_nonconvex, cps, &buckets, &any_point, &min_r);
+            }
+        }
+    } else {
+        for (0..other_shell.mesh.indices.len / 3) |ti| {
+            try c.tick();
+            visitTri(host_sec, other_shell, other_comps, other_cid, @intCast(ti), step, host_nonconvex, cps, &buckets, &any_point, &min_r);
+        }
+    }
+
+    if (!any_point) return false;
+
+    var host_comp_shape = host_shell;
+    host_comp_shape.only_comp = host_cid;
+    host_comp_shape.only_comp_box = host_box;
+
+    var cache: SliceCache = .{};
+    defer cache.deinit(alloc);
+    const cap_inset = @min(step * 4.0, 0.01 * (host_sec.t_hi - host_sec.t_lo));
+
+    const isOutsideHostActual = struct {
+        fn run(
+            al: std.mem.Allocator,
+            h_sh: Shape,
+            h_comp_sh: Shape,
+            h_cp: Components,
+            h_cid: u32,
+            h_box: Box,
+            h_sec: HollowSection,
+            pt: V,
+            tz: f64,
+            c_inset: f64,
+            st: f64,
+            o_tol: f64,
+            sl_cache: *SliceCache,
+            ctrl: *t.Control,
+        ) !bool {
+            const tz_in = @min(h_sec.t_hi - c_inset, @max(h_sec.t_lo + c_inset, tz));
+            const pt_slice = pt + scale(h_sec.sweep, tz_in - tz);
+            // If all 6 slice slots are occupied and this `tz_in` misses the cache,
+            // run an O(log N) 3D BVH parity + transverse-ray check so tilted
+            // 1,024-sided sleeves never thrash the slice cache.
+            if (sl_cache.used >= sl_cache.slots.len and sl_cache.find(tz_in, st * 8.0) == null) {
+                const pr = try ray(h_comp_sh, pt_slice, ctrl);
+                if (pr.inside and !pr.grazed) return false;
+                if (!pr.inside and !pr.grazed) {
+                    var any_escaped = false;
+                    for ([4]V{ h_sec.u, -h_sec.u, h_sec.v, -h_sec.v }) |dir| {
+                        const ex = try rayExit(h_comp_sh, pt_slice, dir, ctrl);
+                        if (ex.grazed or !std.math.isFinite(ex.exit)) {
+                            any_escaped = true;
+                            break;
+                        }
+                    }
+                    if (!any_escaped) return false;
+                }
+            }
+            const inside_d = try evalSliceFillAtPoint(al, h_sh, h_cp, h_cid, h_box, h_sec, pt_slice, tz_in, sl_cache, ctrl);
+            return inside_d < -o_tol;
+        }
+    }.run;
+
+    // 3. Evaluate the <= 192 sector-extremal points against `host`'s outer boundary.
+    var any_non_coincident = false;
+    var band_top_d: [n_bands]f64 = @splat(-1);
+    var band_top_pt: [n_bands]V = undefined;
+    var band_top_tz: [n_bands]f64 = @splat(0);
+    var band_min_sd: [n_bands]f64 = @splat(t.inf);
+    var band_min_pt: [n_bands]V = undefined;
+    var band_min_tz: [n_bands]f64 = @splat(0);
+    for (0..n_bands) |band| {
+        for (buckets[band]) |bk| {
+            if (!bk.valid) continue;
+            if (bk.d > band_top_d[band]) {
+                band_top_d[band] = bk.d;
+                band_top_pt[band] = bk.pt;
+                band_top_tz[band] = bk.tz;
+            }
+            // Fast O(1) strictly-inside check against inscribed circle around `center2`.
+            if (bk.d < host_sec.r_in_max - outer_tol) {
+                any_non_coincident = true;
+                continue;
+            }
+            const r = try signedDistAndGradLoop2D(bk.p2, host_sec.outer, host_sec.outer_ccw, c);
+            if (r.sd < band_min_sd[band]) {
+                band_min_sd[band] = r.sd;
+                band_min_pt[band] = bk.pt;
+                band_min_tz[band] = bk.tz;
+            }
+            if (r.sd < -outer_tol) {
+                if (try isOutsideHostActual(alloc, host_shell, host_comp_shape, host_comps, host_cid, host_box, host_sec, bk.pt, bk.tz, cap_inset, step, outer_tol, &cache, c)) {
+                    return true;
+                }
+            }
+            if (@abs(r.sd) > outer_tol) any_non_coincident = true;
+        }
+    }
+
+    // 4. For tapered/narrowed hosts where the outer wall contracts away from `tz = 0`:
+    //    - Verify the extremal points in bands 0 and 2 directly against `host`'s cached slice.
+    //    - For every distinct off-center crossing plane (`cps[1..n_cp]`), all <= 32 buckets
+    //      in band `3 + ci` share the exact same `tz = cps[ci]`, so one cached slice checks
+    //      every angular sector (catching protrusions even when narrower than `host_sec` at `tz = 0`).
+    for ([2]usize{ 0, 2 }) |band| {
+        if (band_top_d[band] >= 0 and @abs(band_top_tz[band]) > step) {
+            if (try isOutsideHostActual(alloc, host_shell, host_comp_shape, host_comps, host_cid, host_box, host_sec, band_top_pt[band], band_top_tz[band], cap_inset, step, outer_tol, &cache, c)) {
+                return true;
+            }
+        }
+        if (std.math.isFinite(band_min_sd[band]) and @abs(band_min_tz[band]) > step) {
+            const diff = band_min_pt[band] - band_top_pt[band];
+            if (dot(diff, diff) > step * step) {
+                if (try isOutsideHostActual(alloc, host_shell, host_comp_shape, host_comps, host_cid, host_box, host_sec, band_min_pt[band], band_min_tz[band], cap_inset, step, outer_tol, &cache, c)) {
+                    return true;
+                }
+            }
+        }
+    }
+    for (1..n_cp) |ci| {
+        if (@abs(cps[ci]) <= step * 8.0) continue;
+        const band = 3 + ci;
+        for (buckets[band]) |bk| {
+            if (!bk.valid) continue;
+            if (try isOutsideHostActual(alloc, host_shell, host_comp_shape, host_comps, host_cid, host_box, host_sec, bk.pt, bk.tz, cap_inset, step, outer_tol, &cache, c)) {
+                return true;
+            }
+        }
+    }
+
+    // Allow exact superimposed identical outer pipes (every point lies on `host.outer`
+    // and encloses `host.center2`), while excluding pipes strictly inside a sleeve.
+    return !any_non_coincident and min_r >= host_sec.r_in_max - outer_tol;
+}
+
+/// Returns true iff `m` (already confirmed in air along `n_out`) is completely
+/// enclosed 360 degrees by `sh_comp` inside the local plane `span(n_out, e)`.
+fn enclosedInLocalPlane(sh_comp: Shape, m: V, n_out: V, e: V, ctrl: *t.Control) !bool {
+    const inv_s2: f64 = 0.7071067811865475;
+    const dirs = [6]V{
+        e,
+        -e,
+        scale(n_out + e, inv_s2),
+        scale(n_out - e, inv_s2),
+        scale(-n_out + e, inv_s2),
+        scale(-n_out - e, inv_s2),
+    };
+    for (dirs) |dir| {
+        const ex = try rayExit(sh_comp, m, dir, ctrl);
+        if (ex.grazed or !std.math.isFinite(ex.exit)) return false;
+    }
+    return true;
+}
+
+/// Classify whether closed-shell triangle `tr` of component `cid` lies on `cid`'s
+/// **outer** boundary (adjacent to exterior air) rather than an inner hollow-cavity
+/// wall. Uses local-frame 360-degree enclosure around the triangle's outward normal
+/// so straight pipes, tapered reducers, stepped external ribs/troughs, end-caps,
+/// AND curved 90/180-degree elbows classify accurately under any rigid rotation.
+noinline fn isOuterTriangle(
+    alloc: std.mem.Allocator,
+    shell: Shape,
+    shell_comp: Shape,
+    shell_comps: Components,
+    cid: u32,
+    comp_world_box: Box,
+    sec: HollowSection,
+    tr: Tri,
+    cache: *SliceCache,
+    c: *t.Control,
+) !bool {
+    const n = normal(tr);
+    if (dot(n, n) <= 1e-18) return false;
+    const cent = scale(tr[0] + tr[1] + tr[2], 1.0 / 3.0);
+    const pstep = coordStep(cent);
+
+    const classifyAirPoint = struct {
+        fn run(
+            al: std.mem.Allocator,
+            sh: Shape,
+            sh_comp: Shape,
+            sh_cp: Components,
+            comp_id: u32,
+            c_box: Box,
+            h_sec: HollowSection,
+            face: Tri,
+            q_air: V,
+            n_out: V,
+            st: f64,
+            sl_cache: *SliceCache,
+            ctrl: *t.Control,
+        ) !bool {
+            // 1. Cast ray along outward face normal `+n_out`.
+            const ex_fwd = try rayExit(sh_comp, q_air, n_out, ctrl);
+            if (!ex_fwd.grazed and !std.math.isFinite(ex_fwd.exit)) {
+                // Escaped to infinity along `+n_out`. Usually exterior; guard only
+                // sloped tapered inner walls (e.g. short reducers where `+n_out`
+                // tilts axially and exits an open mouth) using the purely transverse
+                // projection confirmed by the cached 2D slice at `tz_q`.
+                const sw_dot = dot(n_out, h_sec.sweep);
+                if (@abs(sw_dot) > 0.02 and @abs(sw_dot) < 0.99) {
+                    const qq = q_air - h_sec.orig;
+                    const tz_q = dot(qq, h_sec.sweep);
+                    if (tz_q >= h_sec.t_lo - st and tz_q <= h_sec.t_hi + st) {
+                        const n_perp = n_out - scale(h_sec.sweep, sw_dot);
+                        const np_len2 = dot(n_perp, n_perp);
+                        if (np_len2 > 1e-12) {
+                            const d_t = scale(n_perp, 1.0 / @sqrt(np_len2));
+                            const ex_t = try rayExit(sh_comp, q_air, d_t, ctrl);
+                            if (!ex_t.grazed and std.math.isFinite(ex_t.exit) and ex_t.exit > st) {
+                                const m_t = q_air + scale(d_t, 0.5 * ex_t.exit);
+                                const pm = try ray(sh_comp, m_t, ctrl);
+                                if (!pm.inside and !pm.grazed) {
+                                    const e_t = unit(cross(h_sec.sweep, d_t));
+                                    if (dot(e_t, e_t) > 0.5 and try enclosedInLocalPlane(sh_comp, m_t, d_t, e_t, ctrl)) {
+                                        const cap_inset = @min(st * 4.0, 0.01 * (h_sec.t_hi - h_sec.t_lo));
+                                        const tz_in = @min(h_sec.t_hi - cap_inset, @max(h_sec.t_lo + cap_inset, tz_q));
+                                        const q_sl = q_air + scale(h_sec.sweep, tz_in - tz_q);
+                                        const fill_d = try evalSliceFillAtPoint(al, sh, sh_cp, comp_id, c_box, h_sec, q_sl, tz_in, sl_cache, ctrl);
+                                        if (fill_d > eps) return false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                return true;
+            }
+
+            // 2. `+n_out` hit component `cid` at finite distance `d_hit`: test whether
+            //    the midpoint `m` is enclosed 360 degrees in ANY local cross-section
+            //    plane `span(n_out, e)` perpendicular to the local pipe/elbow tangent.
+            if (!ex_fwd.grazed and std.math.isFinite(ex_fwd.exit) and ex_fwd.exit > st) {
+                const m = q_air + scale(n_out, 0.5 * ex_fwd.exit);
+                const pm = try ray(sh_comp, m, ctrl);
+                if (!pm.inside and !pm.grazed) {
+                    var cands: [15]V = undefined;
+                    var n_cands: usize = 0;
+                    const pushDir = struct {
+                        fn run(raw: V, normal_v: V, out: *[15]V, count: *usize) void {
+                            if (count.* >= out.len) return;
+                            const proj = raw - scale(normal_v, dot(raw, normal_v));
+                            const len2 = dot(proj, proj);
+                            if (len2 <= 1e-12) return;
+                            const u = scale(proj, 1.0 / @sqrt(len2));
+                            for (out[0..count.*]) |prev| {
+                                if (@abs(dot(u, prev)) > 1.0 - 1e-4) return;
+                            }
+                            out[count.*] = u;
+                            count.* += 1;
+                        }
+                    }.run;
+
+                    // Priority 1: component cross-section direction (exact for straight/tapered/non-convex ducts).
+                    pushDir(cross(n_out, h_sec.sweep), n_out, &cands, &n_cands);
+                    // Priority 2: triangle edge directions & their tangent perpendiculars (exact
+                    // 0-degree local cross-section plane on curved 90/180-deg elbows, even at open mouths!).
+                    inline for (0..3) |ei| {
+                        const ed = face[(ei + 1) % 3] - face[ei];
+                        pushDir(ed, n_out, &cands, &n_cands);
+                        pushDir(cross(n_out, ed), n_out, &cands, &n_cands);
+                    }
+                    // Priority 3: 8 evenly spaced local tangent directions (11.25-deg max error,
+                    // handles arbitrarily retriangulated curved elbows under any rigid rotation).
+                    const b1 = if (n_cands > 0) cands[0] else blk: {
+                        const na: [3]f64 = n_out;
+                        const ref_ax: V = if (@abs(na[0]) < 0.9) .{ 1, 0, 0 } else .{ 0, 1, 0 };
+                        break :blk unit(cross(n_out, ref_ax));
+                    };
+                    const b2 = unit(cross(n_out, b1));
+                    for (0..8) |k| {
+                        const ang = std.math.pi * @as(f64, @floatFromInt(k)) / 8.0;
+                        pushDir(scale(b1, @cos(ang)) + scale(b2, @sin(ang)), n_out, &cands, &n_cands);
+                    }
+
+                    for (cands[0..n_cands]) |e| {
+                        try ctrl.tick();
+                        if (try enclosedInLocalPlane(sh_comp, m, n_out, e, ctrl)) return false;
+                    }
+                    return true;
+                }
+            }
+
+            // 3. Rare grazing fallback: fall back to cached 2D slice classification.
+            const qq = q_air - h_sec.orig;
+            const tz_q = dot(qq, h_sec.sweep);
+            if (tz_q < h_sec.t_lo - st or tz_q > h_sec.t_hi + st) return true;
+            const cap_inset = @min(st * 4.0, 0.01 * (h_sec.t_hi - h_sec.t_lo));
+            const tz_in = @min(h_sec.t_hi - cap_inset, @max(h_sec.t_lo + cap_inset, tz_q));
+            const q_sl = q_air + scale(h_sec.sweep, tz_in - tz_q);
+            const fill_d = try evalSliceFillAtPoint(al, sh, sh_cp, comp_id, c_box, h_sec, q_sl, tz_in, sl_cache, ctrl);
+            return fill_d <= eps;
+        }
+    }.run;
+
+    const sample_pts = [2]V{
+        cent,
+        scale(tr[0], 0.5) + scale(tr[1], 0.25) + scale(tr[2], 0.25),
+    };
+    const mults = [2]f64{ 1.0, 4.0 };
+    for (sample_pts) |sp_pt| {
+        for (mults) |mult| {
+            const c_pos = sp_pt + scale(n, pstep * mult);
+            const c_neg = sp_pt - scale(n, pstep * mult);
+            const r_pos = try ray(shell_comp, c_pos, c);
+            const r_neg = try ray(shell_comp, c_neg, c);
+            if (r_pos.grazed or r_neg.grazed) continue;
+            if (!r_pos.inside and r_neg.inside) {
+                return classifyAirPoint(alloc, shell, shell_comp, shell_comps, cid, comp_world_box, sec, tr, c_pos, n, pstep, cache, c);
+            }
+            if (!r_neg.inside and r_pos.inside) {
+                return classifyAirPoint(alloc, shell, shell_comp, shell_comps, cid, comp_world_box, sec, tr, c_neg, -n, pstep, cache, c);
+            }
+            if (r_pos.inside and r_neg.inside) return false;
+            // Both sides air (e.g. wall thinner than pstep): outer if either side is exterior.
+            if (try classifyAirPoint(alloc, shell, shell_comp, shell_comps, cid, comp_world_box, sec, tr, c_pos, n, pstep, cache, c)) return true;
+            return classifyAirPoint(alloc, shell, shell_comp, shell_comps, cid, comp_world_box, sec, tr, c_neg, -n, pstep, cache, c);
+        }
+    }
+    // Grazing fallback: check both sides directly.
+    if (try classifyAirPoint(alloc, shell, shell_comp, shell_comps, cid, comp_world_box, sec, tr, cent + scale(n, pstep * 2.0), n, pstep, cache, c)) return true;
+    return classifyAirPoint(alloc, shell, shell_comp, shell_comps, cid, comp_world_box, sec, tr, cent - scale(n, pstep * 2.0), -n, pstep, cache, c);
+}
+
+/// Exact, 100% rotation-invariant 3D BVH sphere query computing
+/// `min(r_upper, min_{T in dH_outer} dist(p, T))` for closed hollow component `cid`.
+/// Nearer-child-first traversal prunes all subtrees beyond the current best radius.
+noinline fn outerSurfaceDistance3D(
+    alloc: std.mem.Allocator,
+    shell: Shape,
+    shell_comp: Shape,
+    shell_comps: Components,
+    cid: u32,
+    comp_world_box: Box,
+    sec: HollowSection,
+    p: V,
+    r_upper: f64,
+    cache: *SliceCache,
+    c: *t.Control,
+) !f64 {
+    if (r_upper <= eps) return 0;
+    const Node = struct { id: u32, dist: f64 };
+    const pt = Box.point(p);
+    const pt_loc: ?Box = if (shell_comp.inv_m) |im| invLocalPointBox(shell_comp.treeTransform(), im, p) else null;
+    const loc_scale_sq: f64 = if (shell_comp.inv_m) |im| minSingularScaleSq(shell_comp.treeTransform(), im) else 0.0;
+    const nodeDist = struct {
+        inline fn run(sh: Shape, idx: u32, wpt: Box, lpt: ?Box, lss: f64) f64 {
+            var d = sh.bounds(idx).distance(wpt);
+            if (lpt) |lp| d = @max(d, sh.local(idx).distance(lp) * lss);
+            return d;
+        }
+    }.run;
+
+    var best_sq = r_upper * r_upper;
+    var stack: [65]Node = undefined;
+    const root_d = nodeDist(shell_comp, 0, pt, pt_loc, loc_scale_sq);
+    if (root_d >= best_sq) return r_upper;
+    stack[0] = .{ .id = 0, .dist = root_d };
+    var sp: usize = 1;
+    while (sp > 0) {
+        sp -= 1;
+        const entry = stack[sp];
+        if (entry.dist >= best_sq) continue;
+        try c.tick();
+        const i = entry.id;
+        if (shell_comp.bounds(i).distance(comp_world_box) > eps * eps) continue;
+        const n = shell_comp.count(i);
+        if (n == 0) {
+            const tr = shell_comp.tree orelse continue;
+            const first = tr.nodes[i].first;
+            const d0 = nodeDist(shell_comp, first, pt, pt_loc, loc_scale_sq);
+            const d1 = nodeDist(shell_comp, first + 1, pt, pt_loc, loc_scale_sq);
+            if (d0 <= d1) {
+                if (d1 < best_sq) {
+                    stack[sp] = .{ .id = first + 1, .dist = d1 };
+                    sp += 1;
+                }
+                if (d0 < best_sq) {
+                    stack[sp] = .{ .id = first, .dist = d0 };
+                    sp += 1;
+                }
+            } else {
+                if (d0 < best_sq) {
+                    stack[sp] = .{ .id = first, .dist = d0 };
+                    sp += 1;
+                }
+                if (d1 < best_sq) {
+                    stack[sp] = .{ .id = first + 1, .dist = d1 };
+                    sp += 1;
+                }
+            }
+            continue;
+        }
+        for (0..n) |k| {
+            try c.tick();
+            const ti = shell_comp.prim(i, k);
+            if (!shell_comp.triClosed(ti) or shell_comps.componentOf(ti) != cid) continue;
+            const face = shell_comp.tri(ti);
+            const v = closestPoint(p, face) - p;
+            const sq = dot(v, v);
+            if (sq < best_sq) {
+                if (try isOuterTriangle(alloc, shell, shell_comp, shell_comps, cid, comp_world_box, sec, face, cache, c)) {
+                    best_sq = sq;
+                    if (best_sq <= eps * eps) return 0;
+                }
+            }
+        }
+    }
+    return @sqrt(best_sq);
+}
+
+/// Verify candidate inscribed ball `B(p, r_cand)` against `shell`'s actual 3D
+/// closed hollow component `cid` using exact 3D BVH outer-surface distance plus
+/// axial end-mouth verification (100% rotation-invariant, handles stepped ribs,
+/// flanges, tapers, bends, and open-ended short ducts).
+noinline fn verifyHollowWitness(
+    alloc: std.mem.Allocator,
+    shell: Shape,
+    shell_comps: Components,
+    cid: u32,
+    comp: Component,
+    sec: HollowSection,
+    p: V,
+    r_cand: f64,
+    c: *t.Control,
+) !f64 {
+    const q = p - sec.orig;
+    const tz = dot(q, sec.sweep);
+    const step = coordStep(p);
+    const d_ax_box = @min(tz - sec.t_lo, sec.t_hi - tz);
+    if (d_ax_box <= eps) return 0;
+
+    const comp_world_box = shell.m.bounds(comp.bounds);
+    var shell_comp = shell;
+    shell_comp.only_comp = cid;
+    shell_comp.only_comp_box = comp_world_box;
+
+    var cache: SliceCache = .{};
+    defer cache.deinit(alloc);
+
+    var d0: f64 = 0;
+    if (@abs(tz) <= step) {
+        const p2 = [2]f64{ dot(q, sec.u), dot(q, sec.v) };
+        const ro = try signedDistAndGradLoop2D(p2, sec.outer, sec.outer_ccw, c);
+        if (ro.sd <= eps) return 0;
+        const in_inner = try pointInLoop2DBudget(p2, sec.inner, c);
+        if (in_inner != .on_edge) {
+            const pr = try ray(shell_comp, p, c);
+            if (in_inner == .inside) {
+                if (pr.inside or pr.grazed) return 0;
+            } else {
+                if (!pr.inside and !pr.grazed) return 0;
+            }
+        }
+        d0 = ro.sd;
+    } else {
+        d0 = try evalSliceFillAtPoint(alloc, shell, shell_comps, cid, comp_world_box, sec, p, tz, &cache, c);
+        if (d0 <= eps) return 0;
+    }
+
+    var r_max = @min(r_cand, @min(d0, d_ax_box));
+    if (r_max <= eps) return 0;
+
+    // Exact 3D distance to every outer-surface triangle of `cid` via BVH sphere query:
+    // clamps stepped external ribs, shoulders, flanges, and tapered walls exactly in 3D.
+    r_max = try outerSurfaceDistance3D(alloc, shell, shell_comp, shell_comps, cid, comp_world_box, sec, p, r_max, &cache, c);
+    if (r_max <= eps) return 0;
+
+    // Also verify axial poles `p ± r_max * sweep` lie inside `cid`'s filled volume
+    // (guards open hollow pipe mouths where no cap triangles span the interior hole).
+    for ([2]V{ sec.sweep, -sec.sweep }) |dir| {
+        const sign_d: f64 = if (dot(dir, sec.sweep) > 0) 1.0 else -1.0;
+        const r_pole = @max(0.0, r_max - step * 4.0);
+        const d_pole = if (r_pole > step)
+            try evalSliceFillAtPoint(alloc, shell, shell_comps, cid, comp_world_box, sec, p + scale(dir, r_pole), tz + sign_d * r_pole, &cache, c)
+        else
+            d0;
+        if (d_pole <= eps) {
+            var lo: f64 = 0;
+            var hi: f64 = r_max;
+            for (0..8) |_| {
+                try c.tick();
+                const mid = 0.5 * (lo + hi);
+                const dm = try evalSliceFillAtPoint(alloc, shell, shell_comps, cid, comp_world_box, sec, p + scale(dir, mid), tz + sign_d * mid, &cache, c);
+                if (dm > eps) lo = mid else hi = mid;
+            }
+            r_max = @min(r_max, hi);
+        }
+        if (r_max <= eps) return 0;
+    }
+    return r_max;
+}
+
+/// Collect rotation-invariant candidate seeds from one hollow section (centerline
+/// sweep across `comp_ov` plus medial-axis lobe midpoints) to prevent non-convex
+/// multi-lobe profiles from getting trapped in narrow connecting throats.
+fn collectSectionSeeds(
+    sec: HollowSection,
+    other: HollowSection,
+    comp_ov: Box,
+    out: *[20]V,
+    c: *t.Control,
+) !usize {
+    var n: usize = 0;
+    const c_self = sec.lift(sec.center2);
+    const c_oth = other.lift(other.center2);
+    const d_s = sec.sweep;
+    const d_o = other.sweep;
+    const b_dot = dot(d_s, d_o);
+    const denom = 1.0 - b_dot * b_dot;
+
+    // 1. Centerline sweep of `sec` clipped to `comp_ov` (7 evenly spaced points).
+    var s_lo = sec.t_lo;
+    var s_hi = sec.t_hi;
+    var ok = true;
+    const cs: [3]f64 = c_self;
+    const ds: [3]f64 = d_s;
+    const blo: [3]f64 = comp_ov.lo;
+    const bhi: [3]f64 = comp_ov.hi;
+    inline for (0..3) |k| {
+        if (@abs(ds[k]) <= 1e-12) {
+            if (cs[k] < blo[k] - eps or cs[k] > bhi[k] + eps) ok = false;
+        } else {
+            const t0 = (blo[k] - cs[k]) / ds[k];
+            const t1 = (bhi[k] - cs[k]) / ds[k];
+            s_lo = @max(s_lo, @min(t0, t1));
+            s_hi = @min(s_hi, @max(t0, t1));
+        }
+    }
+    if (ok and s_hi >= s_lo) {
+        const span = s_hi - s_lo;
+        for (0..7) |k| {
+            if (n >= out.len) break;
+            const frac = (@as(f64, @floatFromInt(k)) + 0.5) / 7.0;
+            out[n] = c_self + scale(d_s, s_lo + span * frac);
+            n += 1;
+        }
+    }
+
+    // 2. Medial-axis chord midpoints from up to 12 edges of `sec.outer` (hits every lobe).
+    const m = sec.outer.len;
+    const step_e = @max(@as(usize, 1), (m + 11) / 12);
+    const rstep = coordStep(sec.orig);
+    var ei: usize = 0;
+    while (ei < m and n < out.len) : (ei += step_e) {
+        try c.tick();
+        const p0 = sec.outer[ei];
+        const p1 = sec.outer[(ei + 1) % m];
+        const dx = p1[0] - p0[0];
+        const dy = p1[1] - p0[1];
+        const l = @sqrt(dx * dx + dy * dy);
+        if (l <= 1e-12) continue;
+        const n_in: [2]f64 = if (sec.outer_ccw) .{ -dy / l, dx / l } else .{ dy / l, -dx / l };
+        const mid2 = [2]f64{ 0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1]) };
+        const hit_d = try rayLoop2DBudget(mid2, n_in, sec.outer, rstep, c);
+        if (!std.math.isFinite(hit_d) or hit_d <= rstep) continue;
+        const lobe2 = [2]f64{ mid2[0] + 0.5 * hit_d * n_in[0], mid2[1] + 0.5 * hit_d * n_in[1] };
+        if ((try pointInLoop2DBudget(lobe2, sec.outer, c)) != .inside) continue;
+        const lobe3 = sec.lift(lobe2);
+        var s_proj: f64 = 0;
+        if (denom > 1e-12) {
+            const w0 = lobe3 - c_oth;
+            s_proj = (b_dot * dot(d_o, w0) - dot(d_s, w0)) / denom;
+        } else {
+            s_proj = dot(c_oth - lobe3, d_s);
+        }
+        s_proj = @min(sec.t_hi, @max(sec.t_lo, s_proj));
+        out[n] = lobe3 + scale(d_s, s_proj);
+        n += 1;
+    }
+    return n;
+}
+
+/// Measure outer-envelope penetration depth for two actively wall-crossing closed
+/// hollow components (e.g. two crossing or side-by-side overlapping pipes/ducts).
+/// Rotation-invariant, order-symmetric `(A, B) == (B, A)`, and excludes pipes
+/// sitting inside a sleeve without breaking through the sleeve's outer wall.
+noinline fn measureHollowVsHollow(
+    alloc: std.mem.Allocator,
+    a: Shape,
+    a_comps: Components,
+    cid_a: u32,
+    ca: Component,
+    fa: ComponentFrame,
+    b: Shape,
+    b_comps: Components,
+    cid_b: u32,
+    cb: Component,
+    fb: ComponentFrame,
+    comp_ov: Box,
+    hit_box: Box,
+    pair_witness: CrossWitness,
+    comp_cap: f64,
+    current_best: f64,
+    c: *t.Control,
+) !f64 {
+    const ov_center = comp_ov.center();
+    const local_hit = Box{ .lo = @max(hit_box.lo, comp_ov.lo), .hi = @min(hit_box.hi, comp_ov.hi) };
+    const has_local_hit = local_hit.lo[0] <= local_hit.hi[0] and local_hit.lo[1] <= local_hit.hi[1] and local_hit.lo[2] <= local_hit.hi[2];
+    const ref = pair_witness.mean() orelse (if (has_local_hit) local_hit.center() else ov_center);
+
+    const sec_a = (try extractHollowSection(alloc, a, a_comps, cid_a, ca, fa, ref, c)) orelse return 0;
+    defer sec_a.deinit(alloc);
+    const sec_b = (try extractHollowSection(alloc, b, b_comps, cid_b, cb, fb, ref, c)) orelse return 0;
+    defer sec_b.deinit(alloc);
+
+    // Exclude pipe-in-sleeve containment (including tapered/inclined inner pipes
+    // staying inside the sleeve's actual 3D outer surface).
+    if (!(try extendsOutsideActual3D(alloc, a, a_comps, cid_a, ca, sec_a, b, b_comps, cid_b, cb, pair_witness, c))) return 0;
+    if (!(try extendsOutsideActual3D(alloc, b, b_comps, cid_b, cb, sec_b, a, a_comps, cid_a, ca, pair_witness, c))) return 0;
+
+    // Build rotation-invariant, (A, B)-symmetric seed points from both axes and lobes.
+    const c_a = sec_a.lift(sec_a.center2);
+    const c_b = sec_b.lift(sec_b.center2);
+    const d_a = sec_a.sweep;
+    const d_b = sec_b.sweep;
+    const b_dot = dot(d_a, d_b);
+    const denom = 1.0 - b_dot * b_dot;
+    var q_a: V = undefined;
+    var q_b: V = undefined;
+    if (denom > 1e-12) {
+        const w0 = c_a - c_b;
+        const d_val = dot(d_a, w0);
+        const e_val = dot(d_b, w0);
+        const s_cl = @min(sec_a.t_hi, @max(sec_a.t_lo, (b_dot * e_val - d_val) / denom));
+        const t_cl = @min(sec_b.t_hi, @max(sec_b.t_lo, (e_val - b_dot * d_val) / denom));
+        q_a = c_a + scale(d_a, s_cl);
+        q_b = c_b + scale(d_b, t_cl);
+    } else {
+        const s_cl = @min(sec_a.t_hi, @max(sec_a.t_lo, dot(ref - c_a, d_a)));
+        const t_cl = @min(sec_b.t_hi, @max(sec_b.t_lo, dot(ref - c_b, d_b)));
+        q_a = c_a + scale(d_a, s_cl);
+        q_b = c_b + scale(d_b, t_cl);
+    }
+
+    const evalPair = struct {
+        fn run(p: V, sa: HollowSection, sb: HollowSection, ctrl: *t.Control) !struct { val: f64, grad: V } {
+            const ea = try sa.eval(p, ctrl);
+            const eb = try sb.eval(p, ctrl);
+            if (ea.sd < eb.sd - 1e-12) return .{ .val = ea.sd, .grad = ea.grad };
+            if (eb.sd < ea.sd - 1e-12) return .{ .val = eb.sd, .grad = eb.grad };
+            return .{ .val = @min(ea.sd, eb.sd), .grad = unit(ea.grad + eb.grad) };
+        }
+    }.run;
+
+    var seeds_a: [20]V = undefined;
+    const na = try collectSectionSeeds(sec_a, sec_b, comp_ov, &seeds_a, c);
+    var seeds_b: [20]V = undefined;
+    const nb = try collectSectionSeeds(sec_b, sec_a, comp_ov, &seeds_b, c);
+
+    // Pick top 3 distinct seeds from A's set and top 3 from B's set (exact (A, B) symmetry).
+    const pickTop = struct {
+        fn run(cands: []const V, sa: HollowSection, sb: HollowSection, dest: *[3]V, ctrl: *t.Control) !usize {
+            var vals: [3]f64 = .{ -t.inf, -t.inf, -t.inf };
+            var n_out: usize = 0;
+            for (cands) |pt| {
+                const ev = try evalPair(pt, sa, sb, ctrl);
+                var dup_i: ?usize = null;
+                for (0..n_out) |k| {
+                    const diff = pt - dest[k];
+                    if (dot(diff, diff) <= 1e-8) {
+                        dup_i = k;
+                        break;
+                    }
+                }
+                if (dup_i) |k| {
+                    if (ev.val > vals[k]) {
+                        vals[k] = ev.val;
+                        dest[k] = pt;
+                    }
+                    continue;
+                }
+                if (n_out < 3) {
+                    dest[n_out] = pt;
+                    vals[n_out] = ev.val;
+                    n_out += 1;
+                } else {
+                    var min_k: usize = 0;
+                    if (vals[1] < vals[min_k]) min_k = 1;
+                    if (vals[2] < vals[min_k]) min_k = 2;
+                    if (ev.val > vals[min_k]) {
+                        vals[min_k] = ev.val;
+                        dest[min_k] = pt;
+                    }
+                }
+            }
+            return n_out;
+        }
+    }.run;
+
+    var run_seeds: [10]V = undefined;
+    run_seeds[0] = ref;
+    run_seeds[1] = scale(q_a + q_b, 0.5);
+    run_seeds[2] = q_a;
+    run_seeds[3] = q_b;
+    var n_run: usize = 4;
+    var top_a: [3]V = undefined;
+    const n_ta = try pickTop(seeds_a[0..na], sec_a, sec_b, &top_a, c);
+    for (top_a[0..n_ta]) |pt| {
+        run_seeds[n_run] = pt;
+        n_run += 1;
+    }
+    var top_b: [3]V = undefined;
+    const n_tb = try pickTop(seeds_b[0..nb], sec_a, sec_b, &top_b, c);
+    for (top_b[0..n_tb]) |pt| {
+        run_seeds[n_run] = pt;
+        n_run += 1;
+    }
+
+    const axis_gap = @sqrt(dot(q_b - q_a, q_b - q_a));
+    const char_len = @max(axis_gap, @min(comp_cap, @max(@sqrt(sec_a.outer_area), @sqrt(sec_b.outer_area))));
+    const init_step = @min(comp_cap, @max(1e-4, 0.25 * char_len));
+
+    const Cand = struct { val: f64, p: V };
+    var cands: [10]Cand = undefined;
+    var n_cands: usize = 0;
+
+    for (run_seeds[0..n_run]) |seed| {
+        var cur_p = seed;
+        var cur = try evalPair(cur_p, sec_a, sec_b, c);
+        var loc_best_val = cur.val;
+        var loc_best_p = cur_p;
+        var step = init_step;
+        var prev_g: V = @splat(0);
+
+        // Phase 1: adaptive ridge-following subgradient ascent.
+        for (0..64) |_| {
+            try c.tick();
+            if (dot(cur.grad, cur.grad) <= 1e-18) break;
+            const cand1 = cur_p + scale(cur.grad, step);
+            const ev1 = try evalPair(cand1, sec_a, sec_b, c);
+            if (ev1.val > cur.val + 1e-13) {
+                prev_g = cur.grad;
+                cur_p = cand1;
+                cur = ev1;
+                if (cur.val > loc_best_val) {
+                    loc_best_val = cur.val;
+                    loc_best_p = cur_p;
+                }
+                step = @min(step * 1.2, comp_cap);
+                continue;
+            }
+            if (dot(prev_g, prev_g) > 0.5) {
+                const avg = unit(cur.grad + prev_g);
+                if (dot(avg, avg) > 0.5) {
+                    const cand2 = cur_p + scale(avg, step);
+                    const ev2 = try evalPair(cand2, sec_a, sec_b, c);
+                    if (ev2.val > cur.val + 1e-13) {
+                        prev_g = avg;
+                        cur_p = cand2;
+                        cur = ev2;
+                        if (cur.val > loc_best_val) {
+                            loc_best_val = cur.val;
+                            loc_best_p = cur_p;
+                        }
+                        continue;
+                    }
+                }
+            }
+            prev_g = cur.grad;
+            step *= 0.5;
+            if (step < 1e-11) break;
+        }
+
+        // Phase 2: geometric-step subgradient refinement (climbs 3+ face ridges).
+        var p_sub = loc_best_p;
+        var gstep = @min(comp_cap, @max(1e-4, 0.2 * init_step));
+        for (0..64) |_| {
+            try c.tick();
+            const ev = try evalPair(p_sub, sec_a, sec_b, c);
+            if (ev.val > loc_best_val) {
+                loc_best_val = ev.val;
+                loc_best_p = p_sub;
+            }
+            if (dot(ev.grad, ev.grad) <= 1e-18) break;
+            p_sub += scale(ev.grad, gstep);
+            gstep *= 0.88;
+        }
+
+        if (2.0 * loc_best_val > current_best + eps) {
+            var dup = false;
+            for (cands[0..n_cands]) |*prev| {
+                const diff = loc_best_p - prev.p;
+                if (dot(diff, diff) <= 1e-10) {
+                    if (loc_best_val > prev.val) {
+                        prev.val = loc_best_val;
+                        prev.p = loc_best_p;
+                    }
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup and n_cands < cands.len) {
+                cands[n_cands] = .{ .val = loc_best_val, .p = loc_best_p };
+                n_cands += 1;
+            }
+        }
+    }
+
+    if (n_cands == 0) return 0;
+
+    // Sort competing 2D candidates by descending provisional depth so a distant
+    // tie-broken ridge point that fails 3D verification never discards a valid local witness.
+    for (1..n_cands) |i| {
+        const key = cands[i];
+        var j = i;
+        while (j > 0 and cands[j - 1].val < key.val) : (j -= 1) {
+            cands[j] = cands[j - 1];
+        }
+        cands[j] = key;
+    }
+
+    var verified_best = current_best;
+    for (cands[0..n_cands]) |cand| {
+        if (2.0 * cand.val <= verified_best + eps) break;
+        const r_cand = @min(cand.val, 0.5 * comp_cap);
+        const r_a = try verifyHollowWitness(alloc, a, a_comps, cid_a, ca, sec_a, cand.p, r_cand, c);
+        if (2.0 * r_a <= verified_best + eps) continue;
+        const r_b = try verifyHollowWitness(alloc, b, b_comps, cid_b, cb, sec_b, cand.p, @min(r_cand, r_a), c);
+        const d = @min(2.0 * @min(r_a, r_b), comp_cap);
+        if (d > verified_best + eps) verified_best = d;
+    }
+    return if (verified_best > current_best + eps) verified_best else 0;
 }
 
 /// Split triangle `tr` by a 3D plane `(plane_pt, plane_n)` into 1..3 child
@@ -4846,4 +6646,159 @@ test "canReachDepth does not clip straddling triangle at large plane offset" {
     const d: f64 = @floatCast(@min(exactPointTriDist128(pt, face), exactPointTriDist128(pt, f2)));
     try std.testing.expect(d >= r);
     try std.testing.expect(canReachDepth(tr, &cons, r));
+}
+
+test "90-degree hollow elbow outer classification ignores all cavity triangles and preserves exact outer distance (#300)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ident = t.Transform{ .cols = .{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } }, .offset = @splat(0) };
+    const rot = t.Transform{ .cols = .{ .{ 0.8, -0.6, 0 }, .{ 0.48, 0.64, -0.6 }, .{ 0.36, 0.48, 0.8 } }, .offset = @splat(0) };
+
+    const sides: u32 = 32;
+    const steps: u32 = 16;
+    const base: u32 = sides * (steps + 1);
+    const theta = std.math.pi / 4.0;
+    var verts: std.ArrayList(f32) = .empty;
+    var idxs: std.ArrayList(u32) = .empty;
+    var bnd = Box{};
+    for ([_]f64{ 0.1, 0.095 }) |r| {
+        for (0..steps + 1) |k| {
+            const ang = theta * (@as(f64, @floatFromInt(k)) / 8.0 - 1.0);
+            for (0..sides) |i| {
+                const phi = 2.0 * std.math.pi * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(sides));
+                const rad = 0.5 - r * @cos(phi);
+                const pt: [3]f32 = .{
+                    @floatCast(0.5 - rad * @cos(ang)),
+                    @floatCast(r * @sin(phi)),
+                    @floatCast(rad * @sin(ang)),
+                };
+                try verts.appendSlice(a, &pt);
+                bnd = bnd.join(Box.point(.{ pt[0], pt[1], pt[2] }));
+            }
+        }
+    }
+    const pushQuad = struct {
+        fn run(al: std.mem.Allocator, list: *std.ArrayList(u32), v0: u32, v1: u32, v2: u32, v3: u32) !void {
+            try list.appendSlice(al, &.{ v0, v1, v2, v0, v2, v3 });
+        }
+    }.run;
+    for (0..steps) |k| {
+        for (0..sides) |i| {
+            const u: u32 = @intCast(k * sides + i);
+            const v: u32 = @intCast(k * sides + (i + 1) % sides);
+            try pushQuad(a, &idxs, u, v, v + sides, u + sides);
+            try pushQuad(a, &idxs, u + base, u + base + sides, v + base + sides, v + base);
+        }
+    }
+    for (0..sides) |i| {
+        const u: u32 = @intCast(i);
+        const v: u32 = @intCast((i + 1) % sides);
+        const e = sides * steps;
+        try pushQuad(a, &idxs, u, u + base, v + base, v);
+        try pushQuad(a, &idxs, u + e, v + e, v + base + e, u + base + e);
+    }
+    const m = t.Mesh{ .vertices = verts.items, .indices = idxs.items, .stride = 3, .bounds = bnd };
+    const tri_count = m.indices.len / 3;
+    const boxes = try a.alloc(Box, tri_count);
+    for (boxes, 0..) |*b, i| b.* = Box.triangle(m.triangle(@intCast(i)));
+
+    var ctrl = t.Control{ .req = .{} };
+    const cp = try buildComponents(a, a, m, &ctrl);
+    const tree = try Tree.build(a, boxes, &ctrl);
+
+    for ([2]t.Transform{ ident, rot }) |xf| {
+        var sh = Shape{ .mesh = m, .m = xf, .tree = tree, .comps = cp, .ray_dirs = shapeRayDirs(xf, cp.ray_basis), .ray_dirs_ready = true };
+        sh.bindRayTree();
+        const comp = cp.items[0];
+        const wb = xf.bounds(comp.bounds);
+        const fr = try computeComponentFrame(sh, cp, 0, comp, &ctrl);
+        const sec = (try extractHollowSection(a, sh, cp, 0, comp, fr, xf.apply(.{ 0, 0, 0.00123 }), &ctrl)).?;
+        defer sec.deinit(a);
+        var cache = SliceCache{};
+        defer cache.deinit(a);
+        var sc = sh;
+        sc.only_comp = 0;
+        sc.only_comp_box = wb;
+
+        // Every one of the 2,176 triangles (1,024 outer, 1,024 inner, 128 end-cap) must classify cleanly.
+        for (0..tri_count) |ti| {
+            const cls: usize = if (ti >= tri_count - 4 * sides) 2 else (ti % 4) / 2;
+            const outer = try isOuterTriangle(a, sh, sc, cp, 0, wb, sec, sh.tri(@intCast(ti)), &cache, &ctrl);
+            try std.testing.expectEqual(cls != 1, outer);
+        }
+
+        // Verify exact 3D outer-surface distance (~5.972 mm, NOT 1.000 mm) and 4 mm witness ball
+        // at a point 1 mm inside an inner-wall triangle near the angled mid-bend.
+        const sample_inner_ti: u32 = 8 * sides * 4 + 2; // middle ring, inner-wall triangle
+        const f = sh.tri(sample_inner_ti);
+        const pc = scale(f[0] + f[1] + f[2], 1.0 / 3.0) + scale(normal(f), 0.001);
+        var expected_outer = t.inf;
+        for (0..tri_count) |oi| {
+            if (oi < tri_count - 4 * sides and oi % 4 >= 2) continue;
+            const vec = closestPoint(pc, sh.tri(@intCast(oi))) - pc;
+            expected_outer = @min(expected_outer, @sqrt(dot(vec, vec)));
+        }
+        const got_outer = try outerSurfaceDistance3D(a, sh, sc, cp, 0, wb, sec, pc, 0.01, &cache, &ctrl);
+        try std.testing.expect(expected_outer > 0.0055);
+        try std.testing.expectApproxEqAbs(expected_outer, got_outer, 1e-7);
+        const verified_r = try verifyHollowWitness(a, sh, cp, 0, comp, sec, pc, 0.004, &ctrl);
+        try std.testing.expectApproxEqAbs(@as(f64, 0.004), verified_r, 1e-7);
+    }
+
+    // Also verify a steep 45-degree hollow reducer (r = 0.10 -> 0.15 m, len = 0.05 m, wall = 0.6 mm)
+    // classifies all 64 inner-wall triangles as interior and all 64 outer-wall + 128 annular end-cap
+    // triangles as exterior under both ident and rot.
+    {
+        const r_sides: u32 = 32;
+        var rv: std.ArrayList(f32) = .empty;
+        var ri: std.ArrayList(u32) = .empty;
+        var rb = Box{};
+        for ([_]struct { r0: f64, r1: f64 }{
+            .{ .r0 = 0.10, .r1 = 0.15 },
+            .{ .r0 = 0.10 - 0.0006, .r1 = 0.15 - 0.0006 },
+        }) |pair_r| {
+            for ([_]struct { z: f64, r: f64 }{ .{ .z = 0.0, .r = pair_r.r0 }, .{ .z = 0.05, .r = pair_r.r1 } }) |ring| {
+                for (0..r_sides) |k| {
+                    const ang = 2.0 * std.math.pi * @as(f64, @floatFromInt(k)) / @as(f64, @floatFromInt(r_sides));
+                    const pt: [3]f32 = .{ @floatCast(ring.r * @cos(ang)), @floatCast(ring.r * @sin(ang)), @floatCast(ring.z) };
+                    try rv.appendSlice(a, &pt);
+                    rb = rb.join(Box.point(.{ pt[0], pt[1], pt[2] }));
+                }
+            }
+        }
+        for (0..r_sides) |k| {
+            const i: u32 = @intCast(k);
+            const j = (i + 1) % r_sides;
+            try pushQuad(a, &ri, i, j, j + r_sides, i + r_sides); // outer wall (cls 0)
+            try pushQuad(a, &ri, 2 * r_sides + i, 3 * r_sides + i, 3 * r_sides + j, 2 * r_sides + j); // inner wall (cls 1)
+            try pushQuad(a, &ri, i, 2 * r_sides + i, 2 * r_sides + j, j); // bottom cap (cls 2)
+            try pushQuad(a, &ri, r_sides + i, r_sides + j, 3 * r_sides + j, 3 * r_sides + i); // top cap (cls 2)
+        }
+        const rm = t.Mesh{ .vertices = rv.items, .indices = ri.items, .stride = 3, .bounds = rb };
+        const r_tcount = rm.indices.len / 3;
+        const r_boxes = try a.alloc(Box, r_tcount);
+        for (r_boxes, 0..) |*b, idx| b.* = Box.triangle(rm.triangle(@intCast(idx)));
+        const r_cp = try buildComponents(a, a, rm, &ctrl);
+        const r_tree = try Tree.build(a, r_boxes, &ctrl);
+        for ([2]t.Transform{ ident, rot }) |xf| {
+            var sh = Shape{ .mesh = rm, .m = xf, .tree = r_tree, .comps = r_cp, .ray_dirs = shapeRayDirs(xf, r_cp.ray_basis), .ray_dirs_ready = true };
+            sh.bindRayTree();
+            const comp = r_cp.items[0];
+            const wb = xf.bounds(comp.bounds);
+            const fr = try computeComponentFrame(sh, r_cp, 0, comp, &ctrl);
+            const sec = (try extractHollowSection(a, sh, r_cp, 0, comp, fr, xf.apply(.{ 0, 0.144, 0.025 }), &ctrl)).?;
+            defer sec.deinit(a);
+            var cache = SliceCache{};
+            defer cache.deinit(a);
+            var sc = sh;
+            sc.only_comp = 0;
+            sc.only_comp_box = wb;
+            for (0..r_tcount) |ti| {
+                const cls = @min(@as(usize, 2), (ti % 8) / 2);
+                const outer = try isOuterTriangle(a, sh, sc, r_cp, 0, wb, sec, sh.tri(@intCast(ti)), &cache, &ctrl);
+                try std.testing.expectEqual(cls != 1, outer);
+            }
+        }
+    }
 }

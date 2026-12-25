@@ -794,4 +794,45 @@ ENDSEC;END-ISO-10303-21;`
       }
     }
   })
+
+  it('measures outer-envelope depth for crossing and overlapping hollow pipes while excluding touching pipes and sleeves (#300)', async () => {
+    const runtime = await createSlopIfc({ wasmBinary })
+    const real = (v: number) => (Number.isInteger(v) ? `${v}.` : String(v))
+    const pipe = (id: number, name: string, radius: number, wall: number, axes: string) =>
+      `#${id}=IFCCIRCLEHOLLOWPROFILEDEF(.AREA.,$,$,${real(radius)},${real(wall)});#${id + 1}=IFCEXTRUDEDAREASOLID(#${id},${axes},#8,2.);#${id + 2}=IFCSHAPEREPRESENTATION(#2,'Body','SweptSolid',(#${id + 1}));#${id + 3}=IFCPRODUCTDEFINITIONSHAPE($,$,(#${id + 2}));#${id + 4}=IFCPIPESEGMENT('00000000000000000000${id}',$,'${name}',$,$,#7,#${id + 3},$,.RIGIDSEGMENT.);`
+    const makeIfc = (a: [number, number], b: [number, number], off: number, across: boolean) => `ISO-10303-21;HEADER;FILE_DESCRIPTION((''),'2;1');FILE_NAME('','2026-01-01T00:00:00',(''),(''),'','','');FILE_SCHEMA(('IFC4'));ENDSEC;DATA;
+#1=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,(#2),#3);#2=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#4,$);#3=IFCUNITASSIGNMENT((#5));
+#4=IFCAXIS2PLACEMENT3D(#6,$,$);#5=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);#6=IFCCARTESIANPOINT((0.,0.,0.));#7=IFCLOCALPLACEMENT($,#4);#8=IFCDIRECTION((0.,0.,1.));
+#30=IFCDIRECTION((1.,0.,0.));#31=IFCDIRECTION((0.,1.,0.));#32=IFCCARTESIANPOINT((${across ? '-1.' : '0.'},${real(off)},${across ? '1.' : '0.'}));#33=IFCAXIS2PLACEMENT3D(#32,${across ? '#30,#31' : '$,$'});
+${pipe(10, 'A', a[0], a[1], '$')}${pipe(20, 'B', b[0], b[1], '#33')}ENDSEC;END-ISO-10303-21;`
+
+    const cases: [string, [number, number], [number, number], number, boolean, number, number][] = [
+      ['DN50 across DN150 through middle', [0.0841, 0.0045], [0.0302, 0.0029], 0, true, 0.058, 0.061],
+      ['two DN100 across each other', [0.0572, 0.0036], [0.0572, 0.0036], 0, true, 0.111, 0.115],
+      ['DN50 across 250 mm duct (0.6 mm sheet)', [0.125, 0.0006], [0.0302, 0.0029], 0, true, 0.058, 0.061],
+      ['DN100 beside DN100, 19 mm too close', [0.0572, 0.0036], [0.0572, 0.0036], 0.0954, false, 0.0175, 0.0195],
+      ['DN100 beside DN100, touching', [0.0572, 0.0036], [0.0572, 0.0036], 0.1144, false, 0, 0],
+      ['DN50 lying on DN150, across', [0.0841, 0.0045], [0.0302, 0.0029], 0.1143, true, 0, 0],
+      ['DN50 concentric inside DN150 sleeve', [0.0841, 0.0045], [0.0302, 0.0029], 0, false, 0, 0],
+      ['DN50 offset inside DN150 sleeve', [0.0841, 0.0045], [0.0302, 0.0029], 0.04, false, 0, 0],
+    ]
+    for (const [label, a, b, off, across, minDepth, maxDepth] of cases) {
+      const session = await runtime.openSession(new TextEncoder().encode(makeIfc(a, b, off, across)), { worker: false })
+      try {
+        await session.prepareSnapshot({})
+        for (const hardToleranceM of [0, 0.001, 0.005]) {
+          const { rows } = await session.detectClashes({ mode: 'hard', hardToleranceM })
+          if (maxDepth === 0) {
+            expect(rows, `${label} @ ${hardToleranceM}`).toHaveLength(0)
+          } else {
+            expect(rows, `${label} @ ${hardToleranceM}`).toHaveLength(1)
+            expect(rows[0]!.penetration_depth_m, label).toBeGreaterThanOrEqual(minDepth)
+            expect(rows[0]!.penetration_depth_m, label).toBeLessThanOrEqual(maxDepth)
+          }
+        }
+      } finally {
+        session.dispose()
+      }
+    }
+  })
 })

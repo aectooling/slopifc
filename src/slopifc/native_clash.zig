@@ -314,7 +314,7 @@ fn detect(file: ?*File, r: *const geometry.Result, o: Options, token: ?*const Ca
     const result = if (products.items.len < 2)
         engine.Result{ .rows = &.{}, .partial = false, .work = control.work }
     else
-        engine.run(al, al, .{ .meshes = meshes.items, .products = products.items, .excluded = excluded }, &control) catch |err| return if (err == error.OutOfMemory and counter.refused) error.MemoryLimit else err;
+        engine.run(al, counter.interface(), .{ .meshes = meshes.items, .products = products.items, .excluded = excluded }, &control) catch |err| return if (err == error.OutOfMemory and counter.refused) error.MemoryLimit else err;
 
     var out: std.Io.Writer.Allocating = .init(a);
     defer out.deinit();
