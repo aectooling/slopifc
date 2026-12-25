@@ -787,6 +787,8 @@ pub const Batch = struct {
         if (self.minted.count() == 0) return;
         try self.sync();
         if (self.o.reference_index) |*index| {
+            const borrow_guard = cold_host.memory.borrowReferenceIndex();
+            defer borrow_guard.release();
             var minted = self.minted.iterator();
             while (minted.next()) |entry| {
                 if (entry.value_ptr.* != std.math.maxInt(u32)) continue;
@@ -853,7 +855,11 @@ pub const Batch = struct {
         return self.o.referenceHolders(self.base, target, self.a());
     }
     fn soleHolder(self: *Batch, target: u64, holder: u64) !bool {
-        if (self.o.reference_index) |*index| return index.soleHolder(self.o, self.base, target, try rowFor(self.o, self.base, holder), self.a());
+        if (self.o.reference_index) |*index| {
+            const borrow_guard = cold_host.memory.borrowReferenceIndex();
+            defer borrow_guard.release();
+            return index.soleHolder(self.o, self.base, target, try rowFor(self.o, self.base, holder), self.a());
+        }
         const all = try self.holders(target);
         return all.len == 1 and all[0] == holder;
     }
@@ -1606,16 +1612,42 @@ pub const Batch = struct {
             }
         } = .{ .batch = self, .targets = &targets, .existing = existing, .ignored = ignored_relationships };
         const relationship_types = reference.holderTypes(self.base, &.{"IFCRELDEFINESBYPROPERTIES"});
-        if (self.o.reference_index == null) {
-            try self.eachRowOfTypes(relationship_types, &collect);
-        } else {
-            // The index names each product's holders: visit those once.
-            var visited: std.AutoHashMapUnmanaged(u64, void) = .empty;
-            for (products_ids) |product| {
-                const candidates = try self.o.reference_index.?.holdersOfTypes(self.o, self.base, product, relationship_types, self.a());
-                for (candidates) |id| try self.visitRelationship(&visited, id, relationship_types, &collect);
+        var indexed_done = false;
+        if (self.o.reference_index) |*index| {
+            const indexed_ok = blk: {
+                const borrow_guard = cold_host.memory.borrowReferenceIndex();
+                defer borrow_guard.release();
+                // The index names each product's holders: visit those once.
+                var visited: std.AutoHashMapUnmanaged(u64, void) = .empty;
+                for (products_ids) |product| {
+                    const candidates = index.holdersOfTypes(self.o, self.base, product, relationship_types, self.a()) catch |err| {
+                        if (err == error.OutOfMemory and cold_host.memory.is_wasm) break :blk false;
+                        return err;
+                    };
+                    for (candidates) |id| self.visitRelationship(&visited, id, relationship_types, &collect) catch |err| {
+                        if (err == error.OutOfMemory and cold_host.memory.is_wasm) break :blk false;
+                        return err;
+                    };
+                }
+                for (self.memberships().extended.items) |id| self.visitRelationship(&visited, id, relationship_types, &collect) catch |err| {
+                    if (err == error.OutOfMemory and cold_host.memory.is_wasm) break :blk false;
+                    return err;
+                };
+                break :blk true;
+            };
+            if (indexed_ok) {
+                indexed_done = true;
+            } else {
+                if (cold_host.memory.referenceIndexBorrowed()) return error.OutOfMemory;
+                // Borrow released: evict the optional index in-place and fall
+                // through to the single-pass exact scan without losing state.
+                self.o.reclaimReferenceIndexInPlace();
+                _ = cold_host.memory.reclaimUnusedPages();
+                for (existing) |*list| list.clearRetainingCapacity();
             }
-            for (self.memberships().extended.items) |id| try self.visitRelationship(&visited, id, relationship_types, &collect);
+        }
+        if (!indexed_done) {
+            try self.eachRowOfTypes(relationship_types, &collect);
         }
         for (products_ids) |id| {
             if (!try self.isType(id)) continue;

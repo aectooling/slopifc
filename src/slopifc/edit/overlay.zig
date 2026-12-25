@@ -404,7 +404,11 @@ pub const EditOverlay = struct {
         return self.referenceHoldersOfTypes(base, target, null, a);
     }
     pub fn referenceHoldersOfTypes(self: *EditOverlay, base: Base, target: u64, permitted: ?[]const bool, a: std.mem.Allocator) ![]u64 {
-        if (self.reference_index) |*index| return index.holdersOfTypes(self, base, target, permitted, a);
+        if (self.reference_index) |*index| {
+            const borrow_guard = memory.borrowReferenceIndex();
+            defer borrow_guard.release();
+            return index.holdersOfTypes(self, base, target, permitted, a);
+        }
         return reference.exactHolders(self, base, target, permitted, a);
     }
     /// Whether this target's exact holder query avoids scanning the base.
@@ -729,7 +733,7 @@ pub const EditOverlay = struct {
             const required = self.touched_map.count() + self.appended.items.len + self.bulk_overrides.count() + self.pending.?.latest.count() + 1;
             self.reserveReferenceDirty(@max(required, self.reference_dirty_rows.items.len + 1)) catch |err| {
                 if (err == error.OutOfMemory and memory.is_wasm and !memory.referenceIndexBorrowed()) {
-                    self.reclaimReferenceIndexForRetry();
+                    self.reclaimReferenceIndexInPlace();
                     _ = memory.reclaimUnusedPages();
                 } else return err;
             };
@@ -1330,7 +1334,7 @@ pub const EditOverlay = struct {
         // adds unrelated rows. Reserve for history rows before publishing.
         if (self.reference_index != null) self.reserveUnusedReferenceDirty(changes.len) catch |err| {
             if (err == error.OutOfMemory and memory.is_wasm and !memory.referenceIndexBorrowed()) {
-                self.reclaimReferenceIndexForRetry();
+                self.reclaimReferenceIndexInPlace();
                 _ = memory.reclaimUnusedPages();
             } else return err;
         };
@@ -1358,7 +1362,7 @@ pub const EditOverlay = struct {
         const changes = self.history.items[index].changes.items;
         if (self.reference_index != null) self.reserveUnusedReferenceDirty(changes.len) catch |err| {
             if (err == error.OutOfMemory and memory.is_wasm and !memory.referenceIndexBorrowed()) {
-                self.reclaimReferenceIndexForRetry();
+                self.reclaimReferenceIndexInPlace();
                 _ = memory.reclaimUnusedPages();
             } else return err;
         };

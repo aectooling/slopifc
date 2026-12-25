@@ -674,8 +674,15 @@ pub fn installOomReclaimer() void {
     }
 }
 
+pub fn uninstallOomReclaimer() void {
+    if (@import("types.zig").is_wasm) {
+        @import("page_heap.zig").heap.oom_reclaim = null;
+    }
+}
+
 fn reclaimActiveModelForOom() bool {
     const model = active orelse return false;
+    if (model.state == .closed) return false;
     return model.reclaimReferenceIndexForOomInPlace();
 }
 

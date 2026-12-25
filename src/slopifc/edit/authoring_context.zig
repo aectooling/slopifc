@@ -162,8 +162,12 @@ pub const Graph = struct {
             }
         };
         if (g.o) |o| {
-            if (target != 0 and o.hasIndexedReferenceHolders(g.base, target))
-                return o.reference_index.?.holdersOfTypes(o, g.base, target, permitted, g.a);
+            if (target != 0) if (o.reference_index) |*index| {
+                const borrow_guard = deps.memory.borrowReferenceIndex();
+                defer borrow_guard.release();
+                if (index.coversTarget(g.base, target))
+                    return index.holdersOfTypes(o, g.base, target, permitted, g.a);
+            };
         }
         // Walk the compact base type column first. Only bodies in holder
         // families can contain an edge, even in a very large geometry model.

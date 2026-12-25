@@ -605,3 +605,82 @@ it('reclaims prepared reference index for composed builders inside edit.transact
     model.close()
   }
 })
+
+it('keeps checkOccurrenceNames sound across multi-product allocation pressure and model close/reopen', async () => {
+  const wasmBinary = readFileSync(new URL('../dist/slopifc.wasm', import.meta.url))
+  const productCount = 200
+  const lines = [
+    'ISO-10303-21;',
+    'HEADER;',
+    "FILE_DESCRIPTION(('ViewDefinition [CoordinationView]'),'2;1');",
+    "FILE_NAME('pset-loop.ifc','2026-01-01T00:00:00',('A'),('O'),'S','S','');",
+    "FILE_SCHEMA(('IFC4'));",
+    'ENDSEC;',
+    'DATA;',
+    "#1=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,$,$);",
+  ]
+  const products: bigint[] = []
+  for (let i = 0; i < productCount; i += 1) {
+    const wallId = 100 + i
+    const psetId = 1000 + i
+    const relId = 2000 + i
+    const g = (prefix: string) => `${prefix}${String(i).padStart(20, '0')}`
+    products.push(BigInt(wallId))
+    lines.push(`#${wallId}=IFCWALL('${g('1W')}',$,'W${i}',$,$,$,$,$,$);`)
+    lines.push(`#${psetId}=IFCPROPERTYSET('${g('2P')}',$,'Existing_${i}',$,());`)
+    lines.push(`#${relId}=IFCRELDEFINESBYPROPERTIES('${g('3R')}',$,$,$,(#${wallId}),#${psetId});`)
+  }
+  lines.push('ENDSEC;', 'END-ISO-10303-21;', '')
+  const doc = new TextEncoder().encode(lines.join('\n'))
+  const randomBytes = Uint8Array.from({ length: 32 }, (_, i) => i + 5)
+
+  // Sweep tight page limits where the reference index fits on prepare (56..60)
+  // and checkOccurrenceNames hits allocation pressure mid-loop (56..58),
+  // evicting cleanly and falling back to the exact scan without trapping.
+  for (const maximumMemoryPages of [56, 57, 58, 59, 60]) {
+    const runtime = await createSlopIfc({ wasmBinary, maximumMemoryPages })
+    const model = await runtime.open(doc)
+    try {
+      model.edit.prepareReferenceIndex()
+      expect(model.edit.getReferenceIndexInfo().present).toBe(true)
+      // Duplicate occurrence name on the last product must still be detected
+      // accurately even when the index is evicted mid-loop under tight memory.
+      expect(() =>
+        model.edit.addPropertySet({
+          products,
+          name: `Existing_${productCount - 1}`,
+          properties: [{ name: 'P', value: { kind: 'typed', name: 'IFCLABEL', value: { kind: 'string', value: 'v' } } }],
+          randomBytes,
+        }),
+      ).toThrow(/a set with this name already exists/i)
+      expect(model.edit.getRevision()).toBe(0n)
+      if (maximumMemoryPages <= 58) expect(model.edit.getReferenceIndexInfo().present).toBe(false)
+
+      // Distinct property set across all 200 products must succeed cleanly.
+      const setId = model.edit.addPropertySet({
+        products,
+        name: 'SharedNew',
+        properties: [{ name: 'P', value: { kind: 'typed', name: 'IFCLABEL', value: { kind: 'string', value: 'v' } } }],
+        randomBytes,
+      })
+      expect(setId).toBe(2201n)
+      expect(model.edit.getRevision()).toBe(1n)
+    } finally {
+      model.close()
+    }
+
+    // Reopening a second model in the same WASM runtime after closing the first
+    // must keep OOM reclamation working cleanly with no stale pointer access.
+    if (maximumMemoryPages >= 58) {
+      const second = await runtime.open(tightFixture)
+      try {
+        second.edit.prepareReferenceIndex()
+        second.edit.commit([{ expressID: 10n, attribute: 3, value: { kind: 'string', value: 'B'.repeat(50_000) } }])
+        expect(second.edit.getRevision()).toBe(1n)
+        expect(second.getEntities().get(10n)?.getString('Description')).toBe('B'.repeat(50_000))
+      } finally {
+        second.close()
+      }
+    }
+  }
+})

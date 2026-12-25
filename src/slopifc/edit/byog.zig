@@ -279,28 +279,51 @@ fn foreignHolders(g: *const Graph, product: u64, pds: u64, reps: []const u64) !H
         try foreign.put(g.a, rep, 0);
         lowest = @min(lowest, rep);
     }
-    const indexed = if (g.o) |o| blk: {
-        if (!o.hasIndexedReferenceHolders(g.base, pds)) break :blk false;
-        for (reps) |rep| if (rep != pds and !o.hasIndexedReferenceHolders(g.base, rep)) break :blk false;
-        break :blk true;
-    } else false;
-    if (indexed) {
-        for (try g.holders(pds, &.{"IFCPRODUCT"})) |holder| {
-            if (holder == product or holder == pds) continue;
-            if (try g.link(holder, 6) == pds) {
-                foreign.getPtr(pds).?.* = holder;
-                break;
-            }
-        }
-        for (reps) |rep| {
-            if (rep == pds) continue;
-            for (try g.holders(rep, &.{ "IFCPRODUCTREPRESENTATION", "IFCSHAPEASPECT", "IFCREPRESENTATIONMAP" })) |holder| {
+    if (g.o) |o| {
+        const indexed_ok: ?bool = blk: {
+            const borrow_guard = deps.memory.borrowReferenceIndex();
+            defer borrow_guard.release();
+            if (!o.hasIndexedReferenceHolders(g.base, pds)) break :blk false;
+            for (reps) |rep| if (rep != pds and !o.hasIndexedReferenceHolders(g.base, rep)) break :blk false;
+            const pds_holders = g.holders(pds, &.{"IFCPRODUCT"}) catch |err| {
+                if (err == error.OutOfMemory and deps.memory.is_wasm) break :blk null;
+                return err;
+            };
+            for (pds_holders) |holder| {
                 if (holder == product or holder == pds) continue;
-                foreign.getPtr(rep).?.* = holder;
-                break;
+                const linked = g.link(holder, 6) catch |err| {
+                    if (err == error.OutOfMemory and deps.memory.is_wasm) break :blk null;
+                    return err;
+                };
+                if (linked == pds) {
+                    foreign.getPtr(pds).?.* = holder;
+                    break;
+                }
             }
+            for (reps) |rep| {
+                if (rep == pds) continue;
+                const rep_holders = g.holders(rep, &.{ "IFCPRODUCTREPRESENTATION", "IFCSHAPEASPECT", "IFCREPRESENTATIONMAP" }) catch |err| {
+                    if (err == error.OutOfMemory and deps.memory.is_wasm) break :blk null;
+                    return err;
+                };
+                for (rep_holders) |holder| {
+                    if (holder == product or holder == pds) continue;
+                    foreign.getPtr(rep).?.* = holder;
+                    break;
+                }
+            }
+            break :blk true;
+        };
+        if (indexed_ok == true) return foreign;
+        if (indexed_ok == null) {
+            if (deps.memory.referenceIndexBorrowed()) return error.OutOfMemory;
+            // Borrow released: evict optional index in-place and fall back to
+            // the single-pass scan without degrading to per-rep scans.
+            o.reclaimReferenceIndexInPlace();
+            _ = deps.memory.reclaimUnusedPages();
+            var vals = foreign.valueIterator();
+            while (vals.next()) |v| v.* = 0;
         }
-        return foreign;
     }
     for (try g.scanRows(0, lowest, &.{ "IFCPRODUCT", "IFCPRODUCTREPRESENTATION", "IFCSHAPEASPECT", "IFCREPRESENTATIONMAP" })) |holder| {
         if (holder == product or holder == pds) continue;

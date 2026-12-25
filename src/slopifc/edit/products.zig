@@ -150,7 +150,7 @@ pub fn checkGuids(o: *edit.EditOverlay, base: edit.Base, random_bytes: []const u
             end = maybe_end orelse return;
         } else |err| {
             if (err == error.OutOfMemory and mem_mod.is_wasm and !mem_mod.referenceIndexBorrowed()) {
-                o.reclaimReferenceIndexForRetry();
+                o.reclaimReferenceIndexInPlace();
                 _ = mem_mod.reclaimUnusedPages();
             } else return err;
         }
@@ -380,29 +380,41 @@ fn checkShapeOwners(o: *edit.EditOverlay, base: edit.Base, shapes: *const ShapeO
     const aspect = schema.entityIndex("IFCSHAPEASPECT").?;
     const map = schema.entityIndex("IFCREPRESENTATIONMAP").?;
     try o.ensureReferenceIndexForHelper(base);
-    // In scan mode, walk the model only once even for thousands of axes.
-    if (o.reference_index == null and shapes.count() > 1) {
-        for (0..edit.reference.bound(o)) |r| {
-            try poller.tick(1);
-            const state = o.stagedState(base, @intCast(r));
-            if (state != .record) continue;
-            const t = state.record.type_id;
-            if (t != aspect and t != map and !schema.isA(t, product)) continue;
-            var refs = @import("ref_scan.zig").Scanner.init(o.bytes(base, state.record));
-            while (refs.next()) |id| if (shapes.get(id)) |row| return c.fail(o, error.InvalidProductColumns, .{ .row = row, .column = "extraRepresentations", .entity = id });
-        }
-        return;
+    if (o.reference_index != null) {
+        const mem_mod = @import("memory.zig");
+        const indexed_ok = blk: {
+            const borrow_guard = mem_mod.borrowReferenceIndex();
+            defer borrow_guard.release();
+            var it = shapes.iterator();
+            while (it.next()) |shape| {
+                try poller.tick(1);
+                const holders = o.referenceHolders(base, shape.key_ptr.*, o.allocator) catch |err| {
+                    if (err == error.OutOfMemory and mem_mod.is_wasm) break :blk false;
+                    return err;
+                };
+                defer o.allocator.free(holders);
+                for (holders) |holder| {
+                    const entry = c.lookup(o, base, holder) orelse continue;
+                    const t = entry.type_id;
+                    if (t == aspect or t == map or schema.isA(t, product)) return c.fail(o, error.InvalidProductColumns, .{ .row = shape.value_ptr.*, .column = "extraRepresentations", .entity = shape.key_ptr.* });
+                }
+            }
+            break :blk true;
+        };
+        if (indexed_ok) return;
+        if (mem_mod.referenceIndexBorrowed()) return error.OutOfMemory;
+        o.reclaimReferenceIndexInPlace();
+        _ = mem_mod.reclaimUnusedPages();
     }
-    var it = shapes.iterator();
-    while (it.next()) |shape| {
+    // In scan mode (or after WASM OOM fallback), walk the model once.
+    for (0..edit.reference.bound(o)) |r| {
         try poller.tick(1);
-        const holders = try o.referenceHolders(base, shape.key_ptr.*, o.allocator);
-        defer o.allocator.free(holders);
-        for (holders) |holder| {
-            const entry = c.lookup(o, base, holder) orelse continue;
-            const t = entry.type_id;
-            if (t == aspect or t == map or schema.isA(t, product)) return c.fail(o, error.InvalidProductColumns, .{ .row = shape.value_ptr.*, .column = "extraRepresentations", .entity = shape.key_ptr.* });
-        }
+        const state = o.stagedState(base, @intCast(r));
+        if (state != .record) continue;
+        const t = state.record.type_id;
+        if (t != aspect and t != map and !schema.isA(t, product)) continue;
+        var refs = @import("ref_scan.zig").Scanner.init(o.bytes(base, state.record));
+        while (refs.next()) |id| if (shapes.get(id)) |row| return c.fail(o, error.InvalidProductColumns, .{ .row = row, .column = "extraRepresentations", .entity = id });
     }
 }
 
