@@ -152,6 +152,7 @@ export interface WasmAbiExports {
   slopifc_wasm_edit_bootstrap?: (handle: number, version: number, ptr: number, len: number, out: number) => number
   slopifc_wasm_edit_bim_query?: (handle: number, version: number, ptr: number, len: number, out: number, capacity: number, needed: number) => number
   slopifc_wasm_edit_bim_command?: (handle: number, version: number, ptr: number, len: number, out: number, capacity: number, needed: number) => number
+  slopifc_wasm_edit_bim_exec?: (handle: number, version: number, ptr: number, len: number, command: number, out: number) => number
   slopifc_wasm_edit_storeys?: (handle: number, version: number, ptr: number, len: number, out: number, count: number) => number
   slopifc_wasm_edit_remove_products?: (handle: number, ptr: number, len: number, preview: number, out: number) => number
   slopifc_wasm_edit_create_product?: (handle: number, ptr: number, len: number, out: number) => number

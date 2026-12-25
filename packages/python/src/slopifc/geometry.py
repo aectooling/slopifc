@@ -350,6 +350,11 @@ class GeometryError(RuntimeError):
         self.status = status
         self.report = report
 
+    def __reduce__(self):
+        args = (self.args[0] if self.args else "", self.status, self.report)
+        state = {k: v for k, v in self.__dict__.items() if k not in ("status", "report")}
+        return (type(self), args, state) if state else (type(self), args)
+
 
 class _Span(ctypes.Structure):
     _fields_ = [("ptr", ctypes.c_void_p), ("len", ctypes.c_uint64)]

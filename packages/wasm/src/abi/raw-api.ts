@@ -1520,58 +1520,78 @@ export function createWasmRawApi(
       })
     },
     editBim(handle: number, command: boolean, input: EditValue): unknown[] {
-      const run = requiredEditExport(command ? 'slopifc_wasm_edit_bim_command' : 'slopifc_wasm_edit_bim_query')
+      const decodeTuple = (out: number, size: number): unknown[] => {
+        const view = dataView()
+        if (out + size > view.byteLength) throw new IfcAbiError('BIM result outside memory')
+        if (command) resetGuidIndex()
+        let cursor = out
+        function take(bytes: number): number {
+          const start = cursor
+          cursor += bytes
+          if (cursor > out + size) throw new IfcAbiError('Truncated BIM result')
+          return start
+        }
+        function read(depth = 0): unknown {
+          if (depth > 16) throw new IfcAbiError('Invalid BIM result nesting')
+          const tag = view.getUint8(take(1))
+          switch (tag) {
+            case 0: return undefined
+            case 2: {
+              const n = view.getBigInt64(take(8), true)
+              if (n < 0n || n > 0xffffffffn) throw new IfcAbiError('Invalid BIM u32')
+              return Number(n)
+            }
+            case 7: {
+              const n = view.getUint32(take(4), true)
+              return new TextDecoder('utf-8', { ignoreBOM: true }).decode(new Uint8Array(view.buffer, take(n), n))
+            }
+            case 4: return view.getFloat64(take(8), true)
+            case 5: {
+              const flag = view.getUint8(take(1))
+              if (flag > 1) throw new IfcAbiError('Invalid BIM boolean')
+              return flag === 1
+            }
+            case 10: return view.getBigUint64(take(8), true)
+            case 12: {
+              const n = view.getUint32(take(4), true)
+              if (n > out + size - cursor) throw new IfcAbiError('Invalid BIM result length')
+              return Array.from({ length: n }, () => read(depth + 1))
+            }
+            default: throw new IfcAbiError('Invalid BIM result tag')
+          }
+        }
+        const tuple = read()
+        if (!Array.isArray(tuple) || cursor !== out + size) throw new IfcAbiError('Invalid BIM result tuple')
+        return tuple
+      }
       return withEditBytes(encodeEditValue(input), (ptr, len) => {
-        let capacity = 1024
-        for (let attempt = 0; attempt < 2; attempt++) {
+        if (exports.slopifc_wasm_edit_bim_exec !== undefined) {
+          const status = exports.slopifc_wasm_edit_bim_exec(handle, 1, ptr, len, command ? 1 : 0, scratchPtr)
+          if (command) checkEditCommit(status, handle)
+          else check(status)
+          const span = spanAt()
+          return decodeTuple(span.ptr, span.len)
+        }
+        const run = requiredEditExport(command ? 'slopifc_wasm_edit_bim_command' : 'slopifc_wasm_edit_bim_query')
+        let capacity = 65536
+        const maxAttempts = command ? 1 : 2
+        for (let attempt = 0; attempt < maxAttempts; attempt++) {
           const result = withEditAllocation(capacity, out => {
             const status = run(handle, 1, ptr, len, out, capacity, scratchPtr)
             if (command) checkEditCommit(status, handle)
             else check(status)
             const view = dataView()
             const size = view.getUint32(scratchPtr, true)
-            if (size > capacity) { capacity = size; return undefined }
-            if (out + size > view.byteLength) throw new IfcAbiError('BIM result outside memory')
-            if (command) resetGuidIndex()
-            let cursor = out
-            function take(bytes: number): number {
-              const start = cursor
-              cursor += bytes
-              if (cursor > out + size) throw new IfcAbiError('Truncated BIM result')
-              return start
-            }
-            function read(depth = 0): unknown {
-              if (depth > 16) throw new IfcAbiError('Invalid BIM result nesting')
-              const tag = view.getUint8(take(1))
-              switch (tag) {
-                case 0: return undefined
-                case 2: {
-                  const n = view.getBigInt64(take(8), true)
-                  if (n < 0n || n > 0xffffffffn) throw new IfcAbiError('Invalid BIM u32')
-                  return Number(n)
-                }
-                case 7: {
-                  const n = view.getUint32(take(4), true)
-                  return new TextDecoder('utf-8', { ignoreBOM: true }).decode(new Uint8Array(view.buffer, take(n), n))
-                }
-                case 4: return view.getFloat64(take(8), true)
-                case 5: {
-                  const flag = view.getUint8(take(1))
-                  if (flag > 1) throw new IfcAbiError('Invalid BIM boolean')
-                  return flag === 1
-                }
-                case 10: return view.getBigUint64(take(8), true)
-                case 12: {
-                  const n = view.getUint32(take(4), true)
-                  if (n > out + size - cursor) throw new IfcAbiError('Invalid BIM result length')
-                  return Array.from({ length: n }, () => read(depth + 1))
-                }
-                default: throw new IfcAbiError('Invalid BIM result tag')
+            if (size > capacity) {
+              if (command) {
+                throw new IfcAbiError(
+                  `BIM command result (${size} bytes) exceeded legacy buffer (${capacity} bytes); update slopifc.wasm to a build exporting slopifc_wasm_edit_bim_exec`,
+                )
               }
+              capacity = size
+              return undefined
             }
-            const tuple = read()
-            if (!Array.isArray(tuple) || cursor !== out + size) throw new IfcAbiError('Invalid BIM result tuple')
-            return tuple
+            return decodeTuple(out, size)
           })
           if (result !== undefined) return result
         }

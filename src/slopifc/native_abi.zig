@@ -115,7 +115,7 @@ pub export fn slopifc_native_open_path(path: ?[*]const u8, len: u64, out: ?*?*Fi
         var message: [file_error.max_bytes]u8 = undefined;
         return fail(switch (err) {
             error.OutOfMemory => 5,
-            error.FileNotFound, error.AccessDenied, error.IsDir, error.IoError, error.FileTooBig => 4,
+            error.FileNotFound, error.AccessDenied, error.IsDir, error.BadPathName, error.IoError, error.FileTooBig => 4,
             else => 3,
         }, file_error.describe(&message, err, .open, name) orelse @errorName(err));
     };

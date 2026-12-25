@@ -211,6 +211,7 @@ pub const Model = struct {
             if (state.visibility) |*visibility| visibility.deinit();
             if (state.property_names) |*names| names.deinit();
             if (state.diff_bytes) |bytes| abi_allocator.free(bytes);
+            if (state.bim_bytes) |bytes| abi_allocator.free(bytes);
             if (state.prepared_index) |*prepared| prepared.deinit();
             if (state.prepared_delete_index) |*cache| cache.deinit();
             if (state.buffered_save) |save| abi_allocator.free(save.data.bytes);

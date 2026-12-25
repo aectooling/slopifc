@@ -510,6 +510,8 @@ const base_reason_entries = .{
     .{ "DestinationReadOnly", .replacement_failed },
     .{ "DestinationIsFolder", .replacement_failed },
     .{ "FileNotFound", .io_error },
+    .{ "NameTooLong", .io_error },
+    .{ "BadPathName", .io_error },
     .{ "AccessDenied", .io_error },
     .{ "PermissionDenied", .io_error },
     .{ "NotDir", .io_error },
