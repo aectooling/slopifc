@@ -253,6 +253,7 @@ const Cursor = struct {
     range_offset: u64 = 0,
     last_byte: ?u8 = null,
     deleted_gap: bool = false,
+    pending_indent: []const u8 = "",
     queued: []const u8 = "",
 
     fn isWhitespace(byte: u8) bool {
@@ -284,6 +285,14 @@ const Cursor = struct {
     }
     fn emit(self: *Cursor, span: []const u8) []const u8 {
         std.debug.assert(span.len != 0);
+        if (self.pending_indent.len != 0) {
+            const indent = self.pending_indent;
+            self.pending_indent = "";
+            self.deleted_gap = false;
+            self.queued = span;
+            self.last_byte = indent[indent.len - 1];
+            return indent;
+        }
         if (self.deleted_gap) {
             self.deleted_gap = false;
             if (needsSeparator(self.last_byte, span[0])) {
@@ -366,27 +375,33 @@ const Cursor = struct {
                     self.phase = .touched;
                     if (start != self.source_offset) {
                         var run = owned[self.source_offset..start];
-                        // If the upcoming base record is deleted and owns its
-                        // line, drop its leading line indentation so nothing
-                        // remains for that line.
+                        var deferred_indent: []const u8 = "";
+                        // If the upcoming base record is deleted, defer any
+                        // leading line indentation until a surviving record or
+                        // comment actually appears on this line; if all records
+                        // on the line are deleted, the indent is dropped too.
                         if (layout.overlay.?.state(layout.base, row) != .record) {
-                            const base_end = try statementEnd(layout.base.store.recordAt(row).?);
-                            const rec_end = start + base_end;
-                            const boundary = if (row + 1 < layout.base.store.count())
-                                layout.prefix + layout.base.store.recordStart(row + 1)
+                            var trimmed = run.len;
+                            while (trimmed > 0 and isHorizontalSpace(run[trimmed - 1])) trimmed -= 1;
+                            const starts_line = if (trimmed > 0)
+                                isLineEnd(run[trimmed - 1])
                             else
-                                layout.append_at;
-                            if (trailingLineEnd(owned[rec_end..boundary]) != null) {
-                                var trimmed = run.len;
-                                while (trimmed > 0 and isHorizontalSpace(run[trimmed - 1])) trimmed -= 1;
-                                const starts_line = if (trimmed > 0)
-                                    isLineEnd(run[trimmed - 1])
-                                else
-                                    (self.last_byte == null or isLineEnd(self.last_byte.?));
-                                if (starts_line) run = run[0..trimmed];
+                                (self.last_byte == null or isLineEnd(self.last_byte.?));
+                            if (starts_line and trimmed < run.len) {
+                                deferred_indent = run[trimmed..];
+                                run = run[0..trimmed];
                             }
                         }
-                        if (run.len != 0) return self.emit(run);
+                        if (run.len != 0) {
+                            const out = self.emit(run);
+                            if (deferred_indent.len != 0 and self.pending_indent.len == 0) {
+                                self.pending_indent = deferred_indent;
+                            }
+                            return out;
+                        }
+                        if (deferred_indent.len != 0 and self.pending_indent.len == 0) {
+                            self.pending_indent = deferred_indent;
+                        }
                     }
                 } else {
                     self.phase = if (layout.has_appends) .append_leading else .done;
@@ -418,6 +433,7 @@ const Cursor = struct {
                     layout.append_at;
                 if (self.last_byte == null or isLineEnd(self.last_byte.?)) {
                     if (trailingLineEnd(owned[rec_end..boundary])) |line_end| {
+                        self.pending_indent = "";
                         self.source_offset = rec_end + line_end;
                         self.deleted_gap = true;
                         continue;
@@ -428,7 +444,8 @@ const Cursor = struct {
             },
             .append_leading => {
                 self.phase = .appended;
-                if (self.last_byte == null or self.last_byte.? != '\n') return self.emit(layout.newline);
+                self.pending_indent = "";
+                if (self.last_byte == null or !isLineEnd(self.last_byte.?)) return self.emit(layout.newline);
             },
             .appended => {
                 if (self.bulkSpan(layout)) |span| {

@@ -286,32 +286,62 @@ pub noinline fn detectRoomBoundary(g: *const Graph, i: RoomDetectInput) !Result 
     const tol = i.snap_tolerance orelse 0.005 / scale;
     const eps = 0.001 / scale;
     if (!(tol >= 0 and tol <= 0.05 / scale)) return error.InvalidDimensions;
+    // Scan containment relationships once to gather candidate walls/curtain walls
+    // on this storey AND preserve Graph.parent()'s AmbiguousParent validation
+    // when any candidate is contained in more than one spatial-structure relation.
+    const Candidate = struct { rel: u64, ambiguous: bool };
+    var candidates: std.AutoHashMapUnmanaged(u64, Candidate) = .empty;
     var ids: std.ArrayList(u64) = .empty;
-    for (try g.related(i.storey_id, "IFCRELCONTAINEDINSPATIALSTRUCTURE")) |r| if (try g.link(r, 5) == i.storey_id) {
+    const containment_rels = try g.scanRows(0, 0, &.{"IFCRELCONTAINEDINSPATIALSTRUCTURE"});
+    for (containment_rels) |r| if (try g.link(r, 5) == i.storey_id) {
         for (try g.refs(r, 4)) |id| if (g.isA(id, "IFCWALL") or i.include_curtain_walls and g.isA(id, "IFCCURTAINWALL")) {
-            try ids.append(g.a, id);
+            const gop = try candidates.getOrPut(g.a, id);
+            if (gop.found_existing) {
+                if (gop.value_ptr.rel != r) gop.value_ptr.ambiguous = true;
+            } else {
+                gop.value_ptr.* = .{ .rel = r, .ambiguous = false };
+                try ids.append(g.a, id);
+            }
         };
     };
+    if (candidates.count() > 0) {
+        for (containment_rels) |r| {
+            const parent_id = try g.link(r, 5);
+            if (parent_id == 0 or parent_id == i.storey_id) continue;
+            var scan = c.deps.ref_scan.Scanner.initFragment((try g.attr(r, 4)).text);
+            while (scan.next()) |member| if (candidates.getPtr(member)) |entry| {
+                if (entry.rel != r) entry.ambiguous = true;
+            };
+        }
+    }
     std.sort.heap(u64, ids.items, {}, std.sort.asc(u64));
-    // Check once whether the model contains any IfcShapeAspect rows so
-    // per-wall recognition avoids rescanning the entire model for each wall.
-    const has_shape_aspects = (try g.scanRows(0, 0, &.{"IFCSHAPEASPECT"})).len != 0;
+    // Index all IfcShapeAspect reference targets once per query so unrelated
+    // shape aspects never trigger repeated per-wall model scans.
+    var shape_aspect_targets: c.ShapeAspectTargets = .empty;
+    for (try g.scanRows(0, 0, &.{"IFCSHAPEASPECT"})) |aspect_id| {
+        const record = g.lookup(aspect_id) orelse continue;
+        var scan = c.deps.ref_scan.Scanner.init(g.bytes(record));
+        while (scan.next()) |target_id| try shape_aspect_targets.put(g.a, target_id, {});
+    }
     var segs: std.ArrayList(Segment) = .empty;
     for (ids.items) |id| {
+        const is_ambiguous = candidates.get(id).?.ambiguous;
         if (g.isA(id, "IFCWALL")) {
             if (wall.recognizeWallWithOptions(g, id, .{
                 .check_sharing = false,
                 .check_voids = false,
                 .known_storey = i.storey_id,
                 .known_storey_placement = context.placement,
-                .check_aspects = has_shape_aspects,
+                .ambiguous_storey = is_ambiguous,
+                .shape_aspect_targets = &shape_aspect_targets,
             })) |w| {
                 if (tol >= w.thickness / 4) return error.InvalidDimensions;
                 try append(g.a, &segs, &w.corners(), id, w.height, i.point, eps, true);
             } else |err| {
                 if (err != error.NonRectangularProfile and err != error.UnsupportedBody) return err;
-                const sweep = try c.readPolygonBodyChecked(g, id, true, has_shape_aspects);
+                const sweep = try c.readPolygonBodyChecked(g, id, true, &shape_aspect_targets);
                 if (sweep.loops.len != 1) return error.UnsupportedBody;
+                if (is_ambiguous) return error.AmbiguousParent;
                 const f = (try g.relativePlacement(try g.link(id, 5), context.placement)).compose(sweep.frame);
                 if (!c.near(f.axes[2][2], 1)) return error.NonVerticalExtrusion;
                 const pts = try g.a.alloc(XY, sweep.loops[0].len);
@@ -323,7 +353,8 @@ pub noinline fn detectRoomBoundary(g: *const Graph, i: RoomDetectInput) !Result 
                 .check_sharing = false,
                 .known_storey = i.storey_id,
                 .known_storey_placement = context.placement,
-                .check_aspects = has_shape_aspects,
+                .ambiguous_storey = is_ambiguous,
+                .shape_aspect_targets = &shape_aspect_targets,
             });
             if (tol >= w.mullion_depth / 4) return error.InvalidDimensions;
             const d = c.sub(w.end_local, w.start_local);

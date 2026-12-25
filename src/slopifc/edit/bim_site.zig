@@ -331,7 +331,8 @@ pub const CurtainRecognizeOptions = struct {
     check_sharing: bool = true,
     known_storey: ?u64 = null,
     known_storey_placement: ?u64 = null,
-    check_aspects: bool = true,
+    ambiguous_storey: bool = false,
+    shape_aspect_targets: ?*const c.ShapeAspectTargets = null,
 };
 fn assembly(g: *const Graph, target: u64) !Assembly {
     return assemblyWithOptions(g, target, .{});
@@ -341,7 +342,7 @@ fn assemblyWithOptions(g: *const Graph, target: u64, options: CurtainRecognizeOp
     const id = if (g.isA(target, "IFCCURTAINWALL")) target else if (g.isA(target, "IFCMEMBER") or g.isA(target, "IFCPLATE")) c.parentOf(g, target, true) catch |err| return if (err == error.MissingParent) error.NotACurtainWall else err else return error.NotACurtainWall;
     if (!g.isA(id, "IFCCURTAINWALL")) return error.NotACurtainWall;
     if (try g.link(id, 6) != 0) return error.UnsupportedBody;
-    const storey = options.known_storey orelse try c.parentOf(g, id, false);
+    const storey = if (options.ambiguous_storey) return error.AmbiguousParent else options.known_storey orelse try c.parentOf(g, id, false);
     const at = try g.link(id, 5);
     const storey_placement = options.known_storey_placement orelse try g.link(storey, 5);
     const frame = try g.relativePlacement(at, storey_placement);
@@ -424,7 +425,9 @@ fn assemblyWithOptions(g: *const Graph, target: u64, options: CurtainRecognizeOp
                 if (refs.get(ch.definition).? != 1 or refs.get(ch.shape).? != 1 or refs.get(ch.mapped_item).? != 1) private.* = false;
             }
         }
-    } else if (options.check_aspects) {
+    } else if (options.shape_aspect_targets) |targets| {
+        for (all.items) |ch| if (targets.contains(ch.definition)) return error.UnsupportedBody;
+    } else {
         for (all.items) |ch| if ((try g.related(ch.definition, "IFCSHAPEASPECT")).len != 0) return error.UnsupportedBody;
     }
     const start = frame.origin;

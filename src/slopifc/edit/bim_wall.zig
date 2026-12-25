@@ -254,7 +254,8 @@ pub const WallRecognizeOptions = struct {
     check_voids: bool = true,
     known_storey: ?u64 = null,
     known_storey_placement: ?u64 = null,
-    check_aspects: bool = true,
+    ambiguous_storey: bool = false,
+    shape_aspect_targets: ?*const common.ShapeAspectTargets = null,
 };
 pub fn recognizeWall(g: *const Graph, id: u64) !Wall {
     return recognizeWallWithOptions(g, id, .{});
@@ -264,7 +265,7 @@ pub fn recognizeWallWithOptions(g: *const Graph, id: u64, options: WallRecognize
     try g.requireSchema();
     const entry = g.lookup(id) orelse return error.NotAWall;
     if (!g.base.schema.isA(entry.type_id, g.base.schema.entityIndex("IFCWALL").?)) return error.NotAWall;
-    const items = try common.bodyItemsChecked(g, id, true, options.check_aspects);
+    const items = try common.bodyItemsChecked(g, id, true, options.shape_aspect_targets);
     if (items.len != 1) return error.UnsupportedBody;
     var item = items[0];
     var detail: WallEnds = .{};
@@ -287,7 +288,7 @@ pub fn recognizeWallWithOptions(g: *const Graph, id: u64, options: WallRecognize
     std.mem.reverse(Plane, detail.clips[0..detail.count]);
     const b = try common.readRect(g, item, true);
     detail.skew = b.skew;
-    const storey = options.known_storey orelse try g.parent(id, "IFCRELCONTAINEDINSPATIALSTRUCTURE", 4, 5);
+    const storey = if (options.ambiguous_storey) return error.AmbiguousParent else options.known_storey orelse try g.parent(id, "IFCRELCONTAINEDINSPATIALSTRUCTURE", 4, 5);
     const storey_placement = options.known_storey_placement orelse try g.link(storey, 5);
     const f = try g.relativePlacement(try g.link(id, 5), storey_placement);
     if (!near(f.axes[2][0], 0) or !near(f.axes[2][1], 0) or !near(f.axes[2][2], 1)) return error.UnsupportedPlacement;

@@ -1264,3 +1264,155 @@ test "detectRoomBoundary matches between created and reopened model with extra p
     try t.expectEqualSlices(u64, created_room.wall_ids, reopened_room.wall_ids);
     try t.expectApproxEqAbs(created_room.recommended_height, reopened_room.recommended_height, 1e-9);
 }
+
+test "detectRoomBoundary enforces AmbiguousParent and indexes IfcShapeAspect targets (#230)" {
+    const ctx = @import("authoring_context.zig");
+    const wall = @import("bim_wall.zig");
+    const site = @import("bim_site.zig");
+    const room = @import("bim_room.zig");
+    const V = edit.values.Value;
+
+    // 1. Wall contained in two storeys -> AmbiguousParent; unrelated IfcShapeAspect -> allowed;
+    //    IfcShapeAspect on a room wall -> UnsupportedBody.
+    {
+        var store = try authoring.emptyStore(t.allocator, .ifc4);
+        defer store.deinit();
+        const base: edit.Base = .{ .store = &store, .schema = .ifc4 };
+        var o = edit.EditOverlay.init(t.allocator, 0);
+        defer o.deinit();
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const g: ctx.Graph = .{ .o = &o, .base = base, .a = arena.allocator() };
+
+        try o.begin();
+        const boot = try authoring.bootstrap(&o, base, .{ .project_name = "RoomChecks", .spatial = spatial }, &seededBytes());
+        _ = try o.commit(base);
+
+        const wall_specs = [_][2][2]f64{
+            .{ .{ 0, 0 }, .{ 4, 0 } },
+            .{ .{ 4, 0 }, .{ 4, 5 } },
+            .{ .{ 4, 5 }, .{ 0, 5 } },
+            .{ .{ 0, 5 }, .{ 0, 0 } },
+        };
+        var wall_ids: [4]u64 = undefined;
+        for (wall_specs, 0..) |seg, idx| {
+            var rand: [32]u8 = undefined;
+            for (&rand, 0..) |*b, j| b.* = @truncate((idx + 1) * 41 + j);
+            try o.begin();
+            wall_ids[idx] = (try wall.createStraightWall(&g, .{
+                .storey_id = boot.storey,
+                .start = seg[0],
+                .end = seg[1],
+                .base_z = 0,
+                .thickness = 0.2,
+                .height = 2.8,
+                .name = "W",
+                .random_bytes = &rand,
+            })).wall_id;
+            _ = try o.commit(base);
+        }
+
+        // Unrelated product with an IfcShapeAspect: room detection must still succeed.
+        try o.begin();
+        const other_shape = try o.createTyped(base, "IFCSHAPEREPRESENTATION", &.{ .{ .ref = boot.body_context }, .{ .string = "Body" }, .{ .string = "Brep" }, .{ .list = &.{} } });
+        const other_pds = try o.createTyped(base, "IFCPRODUCTDEFINITIONSHAPE", &.{ .omitted, .omitted, .{ .list = &.{.{ .ref = other_shape }} } });
+        const aspect_id = try o.createTyped(base, "IFCSHAPEASPECT", &.{ .{ .list = &.{.{ .ref = other_shape }} }, .{ .string = "Other" }, .omitted, .{ .logical = .false_ }, .{ .ref = other_pds } });
+        _ = try o.commit(base);
+
+        const ok_room = try room.detectRoomBoundary(&g, .{ .storey_id = boot.storey, .point = .{ 2.0, 2.5 } });
+        try t.expectEqual(@as(usize, 4), ok_room.wall_ids.len);
+
+        // Retarget the IfcShapeAspect onto wall_ids[0]'s ProductDefinitionShape -> UnsupportedBody.
+        const wall0_pds = try g.link(wall_ids[0], 6);
+        try o.begin();
+        try o.setAttribute(base, aspect_id, 4, .{ .ref = wall0_pds });
+        _ = try o.commit(base);
+        try t.expectError(error.UnsupportedBody, room.detectRoomBoundary(&g, .{ .storey_id = boot.storey, .point = .{ 2.0, 2.5 } }));
+        _ = try o.undo();
+
+        // Put wall_ids[0] into a second storey -> AmbiguousParent.
+        try o.begin();
+        const storey2 = try o.createTyped(base, "IFCBUILDINGSTOREY", &.{ .{ .string = "0000000000000000000901" }, .omitted, .{ .string = "L2" }, .omitted, .omitted, .omitted, .omitted, .omitted, .{ .enumeration = "ELEMENT" }, .{ .real64 = 3.0 } });
+        _ = try o.createTyped(base, "IFCRELCONTAINEDINSPATIALSTRUCTURE", &.{ .{ .string = "0000000000000000000902" }, .omitted, .omitted, .omitted, .{ .list = &[_]V{.{ .ref = wall_ids[0] }} }, .{ .ref = storey2 } });
+        _ = try o.commit(base);
+        try t.expectError(error.AmbiguousParent, room.detectRoomBoundary(&g, .{ .storey_id = boot.storey, .point = .{ 2.0, 2.5 } }));
+    }
+
+    // 2. Curtain wall contained in two storeys -> AmbiguousParent;
+    //    IfcShapeAspect on a curtain-wall member -> UnsupportedBody.
+    {
+        var store = try authoring.emptyStore(t.allocator, .ifc4);
+        defer store.deinit();
+        const base: edit.Base = .{ .store = &store, .schema = .ifc4 };
+        var o = edit.EditOverlay.init(t.allocator, 0);
+        defer o.deinit();
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const g: ctx.Graph = .{ .o = &o, .base = base, .a = arena.allocator() };
+
+        try o.begin();
+        const boot = try authoring.bootstrap(&o, base, .{ .project_name = "CurtainRoom", .spatial = spatial }, &seededBytes());
+        _ = try o.commit(base);
+
+        const wall_specs = [_][2][2]f64{
+            .{ .{ 0, 0 }, .{ 4, 0 } },
+            .{ .{ 4, 0 }, .{ 4, 5 } },
+            .{ .{ 4, 5 }, .{ 0, 5 } },
+        };
+        for (wall_specs, 0..) |seg, idx| {
+            var rand: [32]u8 = undefined;
+            for (&rand, 0..) |*b, j| b.* = @truncate((idx + 1) * 53 + j);
+            try o.begin();
+            _ = try wall.createStraightWall(&g, .{
+                .storey_id = boot.storey,
+                .start = seg[0],
+                .end = seg[1],
+                .base_z = 0,
+                .thickness = 0.2,
+                .height = 2.8,
+                .name = "W",
+                .random_bytes = &rand,
+            });
+            _ = try o.commit(base);
+        }
+
+        var cw_rand: [16 * 32]u8 = undefined;
+        for (&cw_rand, 0..) |*b, j| b.* = @truncate(100 + j * 13 + (j >> 4));
+        try o.begin();
+        const cw = try site.createCurtainWall(&g, .{
+            .storey_id = boot.storey,
+            .start = .{ 0, 5 },
+            .end = .{ 0, 0 },
+            .base_z = 0,
+            .height = 2.8,
+            .columns = 2,
+            .rows = 1,
+            .mullion_width = 0.08,
+            .mullion_depth = 0.2,
+            .transom_height = 0.08,
+            .panel_thickness = 0.04,
+            .name = "CW",
+            .random_bytes = &cw_rand,
+        });
+        _ = try o.commit(base);
+
+        const ok_room = try room.detectRoomBoundary(&g, .{ .storey_id = boot.storey, .point = .{ 2.0, 2.5 }, .include_curtain_walls = true });
+        try t.expectEqual(@as(usize, 4), ok_room.wall_ids.len);
+
+        // Attach an IfcShapeAspect to a curtain-wall member -> UnsupportedBody.
+        const member_pds = try g.link(cw.member_ids[0], 6);
+        const member_shape = (try g.refs(member_pds, 2))[0];
+        try o.begin();
+        _ = try o.createTyped(base, "IFCSHAPEASPECT", &.{ .{ .list = &.{.{ .ref = member_shape }} }, .{ .string = "MemberAspect" }, .omitted, .{ .logical = .false_ }, .{ .ref = member_pds } });
+        _ = try o.commit(base);
+        try t.expectError(error.UnsupportedBody, room.detectRoomBoundary(&g, .{ .storey_id = boot.storey, .point = .{ 2.0, 2.5 }, .include_curtain_walls = true }));
+        _ = try o.undo();
+
+        // Contain the curtain wall in a second storey -> AmbiguousParent.
+        try o.begin();
+        const storey2 = try o.createTyped(base, "IFCBUILDINGSTOREY", &.{ .{ .string = "0000000000000000000911" }, .omitted, .{ .string = "L2" }, .omitted, .omitted, .omitted, .omitted, .omitted, .{ .enumeration = "ELEMENT" }, .{ .real64 = 3.0 } });
+        _ = try o.createTyped(base, "IFCRELCONTAINEDINSPATIALSTRUCTURE", &.{ .{ .string = "0000000000000000000912" }, .omitted, .omitted, .omitted, .{ .list = &[_]V{.{ .ref = cw.curtain_wall_id }} }, .{ .ref = storey2 } });
+        _ = try o.commit(base);
+        try t.expectError(error.AmbiguousParent, room.detectRoomBoundary(&g, .{ .storey_id = boot.storey, .point = .{ 2.0, 2.5 }, .include_curtain_walls = true }));
+    }
+}

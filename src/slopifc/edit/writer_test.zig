@@ -230,3 +230,80 @@ test "writer deleting base records leaves zero stray space lines across LF, CRLF
         try t.expect(std.mem.indexOf(u8, resaved.bytes, "\n ") == null);
     }
 }
+
+test "deleting adjacent records on an indented line drops leading indent cleanly (#312)" {
+    for ([_][]const u8{ "\n", "\r\n", "\r" }) |nl| {
+        const prefix = try std.mem.join(t.allocator, nl, &.{
+            "ISO-10303-21;",
+            "HEADER;",
+            "FILE_DESCRIPTION((''),'2;1');",
+            "FILE_NAME('t','2026',('a'),('a'),'a','a','');",
+            "FILE_SCHEMA(('IFC4'));",
+            "ENDSEC;",
+            "DATA;",
+        });
+        defer t.allocator.free(prefix);
+        const suffix = try std.mem.join(t.allocator, nl, &.{
+            "ENDSEC;",
+            "END-ISO-10303-21;",
+            "",
+        });
+        defer t.allocator.free(suffix);
+
+        for ([_][]const u8{
+            " #1=IFCCARTESIANPOINT((1.,2.,3.));#2=IFCCARTESIANPOINT((4.,5.,6.));",
+            "  #1=IFCCARTESIANPOINT((1.,2.,3.));  #2=IFCCARTESIANPOINT((4.,5.,6.));  ",
+        }) |indented_line| {
+            const doc = try std.fmt.allocPrint(t.allocator, "{s}{s}{s}{s}{s}", .{ prefix, nl, indented_line, nl, suffix });
+            defer t.allocator.free(doc);
+
+            // Case 1: Delete BOTH #1 and #2 -> zero whitespace-only lines remain.
+            {
+                var store = try open(doc);
+                defer store.deinit();
+                const base = baseOf(&store);
+                var overlay = edit.EditOverlay.init(t.allocator, @intCast(store.count()));
+                defer overlay.deinit();
+
+                try overlay.begin();
+                try overlay.delete(base, 0);
+                try overlay.delete(base, 1);
+                _ = try overlay.commit(base);
+
+                const saved = try writer.buffered(t.allocator, base, &overlay);
+                defer t.allocator.free(saved.bytes);
+                const expected = try std.fmt.allocPrint(t.allocator, "{s}{s}{s}", .{ prefix, nl, suffix });
+                defer t.allocator.free(expected);
+                try t.expectEqualStrings(expected, saved.bytes);
+
+                const ws_line = try std.fmt.allocPrint(t.allocator, "{s} {s}", .{ nl, nl });
+                defer t.allocator.free(ws_line);
+                try t.expect(std.mem.indexOf(u8, saved.bytes, ws_line) == null);
+
+                var reopened = try open(saved.bytes);
+                defer reopened.deinit();
+                try t.expectEqual(@as(usize, 0), reopened.count());
+            }
+
+            // Case 2: Delete #1 while keeping #2 -> valid STEP preserving #2.
+            {
+                var store = try open(doc);
+                defer store.deinit();
+                const base = baseOf(&store);
+                var overlay = edit.EditOverlay.init(t.allocator, @intCast(store.count()));
+                defer overlay.deinit();
+
+                try overlay.begin();
+                try overlay.delete(base, 0);
+                _ = try overlay.commit(base);
+
+                const saved = try writer.buffered(t.allocator, base, &overlay);
+                defer t.allocator.free(saved.bytes);
+                var reopened = try open(saved.bytes);
+                defer reopened.deinit();
+                try t.expectEqual(@as(usize, 1), reopened.count());
+                try t.expectEqual(@as(u64, 2), reopened.express_ids.at(0));
+            }
+        }
+    }
+}

@@ -249,6 +249,19 @@ pub const EditOverlay = struct {
     reference_build_fallbacks: u30 = 0,
     /// Cached dominant newline of the immutable base store: 0 = unknown, 1 = LF, 2 = CRLF.
     dominant_newline: u8 = 0,
+    /// Small direct-mapped cache of comment-aware attribute spans for large
+    /// committed 6-attribute relationship records (avoids O(N^2) scans in
+    /// `properties.referenceOwners`). Keyed by `(revision, storage_generation, row)`.
+    rel6_cache: [32]Rel6CacheEntry = @splat(.{}),
+
+    pub const Rel6CacheEntry = struct {
+        revision: u64 = std.math.maxInt(u64),
+        storage_generation: u64 = 0,
+        row: u32 = std.math.maxInt(u32),
+        valid: bool = false,
+        exact_6: bool = false,
+        spans: [6][2]u32 = undefined,
+    };
 
     pub const SharedHeadroom = struct {
         ctx: *const anyopaque,

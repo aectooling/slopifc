@@ -472,4 +472,54 @@ describe('entity queries', () => {
       expect(elapsedMs).toBeLessThan(150)
     } finally { close() }
   })
+
+  it('setProperty stays O(N) on indexed path with trailing STEP comments and IFCPROPERTYSETDEFINITIONSET (#184)', async () => {
+    const runtime = await createSlopIfc({ wasmBinary })
+    const n = 2_000
+    for (const variant of ['trailing-comment', 'definition-set'] as const) {
+      const lines: string[] = [
+        'ISO-10303-21;',
+        'HEADER;',
+        "FILE_DESCRIPTION((''),'2;1');",
+        "FILE_NAME('t','2026-01-01T00:00:00Z',('a'),('a'),'a','a','');",
+        "FILE_SCHEMA(('IFC4'));",
+        'ENDSEC;',
+        'DATA;',
+        "#1=IFCPROPERTYSINGLEVALUE('FireRating',$,IFCLABEL('EI 30'),$);",
+        "#2=IFCPROPERTYSET('0000000000000000000002',$,'Pset_WallCommon',$,(#1));",
+        "#3=IFCPROPERTYSINGLEVALUE('Other',$,IFCLABEL('X'),$);",
+        "#4=IFCPROPERTYSET('0000000000000000000004',$,'Pset_Other',$,(#3));",
+      ]
+      const walls: bigint[] = []
+      for (let i = 0; i < n; i++) {
+        const wallId = 100 + i
+        walls.push(BigInt(wallId))
+        lines.push(`#${wallId}=IFCWALL('${String(wallId).padStart(22, '0')}',$,'W${i}',$,$,$,$,$);`)
+      }
+      const wallRefs = walls.map(id => `#${id}`).join(',')
+      if (variant === 'trailing-comment') {
+        lines.push(`#10=IFCRELDEFINESBYPROPERTIES('0000000000000000000010',$,$,$,(${wallRefs}),#2)/* trailing comment */;`)
+      } else {
+        lines.push(`#10=IFCRELDEFINESBYPROPERTIES('0000000000000000000010',$,$,$,(${wallRefs}),IFCPROPERTYSETDEFINITIONSET((#2)));`)
+      }
+      // Add N + 50 unrelated relationships so property-lookup takes the indexed `owners` path.
+      for (let i = 0; i < n + 50; i++) {
+        const dummyId = 10_000 + i
+        const relId = 20_000 + i
+        lines.push(`#${dummyId}=IFCWALL('${String(dummyId).padStart(22, '0')}',$,'U${i}',$,$,$,$,$);`)
+        lines.push(`#${relId}=IFCRELDEFINESBYPROPERTIES('${String(relId).padStart(22, '0')}',$,$,$,(#${dummyId}),#4);`)
+      }
+      lines.push('ENDSEC;', 'END-ISO-10303-21;', '')
+      const model = await runtime.open(new TextEncoder().encode(lines.join('\n')))
+      try {
+        const t0 = performance.now()
+        const res = model.edit.setProperty({ products: walls }, 'Pset_WallCommon', 'FireRating', 'EI 90')
+        const elapsedMs = performance.now() - t0
+        expect(res.products).toHaveLength(n)
+        expect(model.getEntities().get(1n)!.get('NominalValue')).toMatchObject({ kind: 'typed', typeName: 'IFCLABEL', values: [{ kind: 'string', value: 'EI 90' }] })
+        // Previously O(N^2) took ~150-600 ms at 2k-4k walls; O(N) should finish well under 250 ms.
+        expect(elapsedMs).toBeLessThan(250)
+      } finally { model.close() }
+    }
+  })
 })
