@@ -327,14 +327,25 @@ fn readChild(g: *const Graph, id: u64, parent_at: u64) !Child {
     return .{ .id = id, .origin = origin, .size = .{ box.w, box.d, box.h }, .item = box.item, .map = map, .mapped_item = items[0], .definition = definition, .shape = shapes[0], .placement = placement };
 }
 const Assembly = struct { refs: IdMap, reuse: [3]bool, info: Curtain, rel: u64, children: [3][]const u64, maps: [3]u64, styles: [3][]const V };
+pub const CurtainRecognizeOptions = struct {
+    check_sharing: bool = true,
+    known_storey: ?u64 = null,
+    known_storey_placement: ?u64 = null,
+    storey_error: ?anyerror = null,
+    shape_aspect_targets: ?*const c.ShapeAspectTargets = null,
+};
 fn assembly(g: *const Graph, target: u64) !Assembly {
+    return assemblyWithOptions(g, target, .{});
+}
+fn assemblyWithOptions(g: *const Graph, target: u64, options: CurtainRecognizeOptions) !Assembly {
     @branchHint(.cold);
     const id = if (g.isA(target, "IFCCURTAINWALL")) target else if (g.isA(target, "IFCMEMBER") or g.isA(target, "IFCPLATE")) c.parentOf(g, target, true) catch |err| return if (err == error.MissingParent) error.NotACurtainWall else err else return error.NotACurtainWall;
     if (!g.isA(id, "IFCCURTAINWALL")) return error.NotACurtainWall;
     if (try g.link(id, 6) != 0) return error.UnsupportedBody;
-    const storey = try c.parentOf(g, id, false);
+    const storey = if (options.storey_error) |err| return err else options.known_storey orelse try c.parentOf(g, id, false);
     const at = try g.link(id, 5);
-    const frame = try g.relativePlacement(at, try g.link(storey, 5));
+    const storey_placement = options.known_storey_placement orelse try g.link(storey, 5);
+    const frame = try g.relativePlacement(at, storey_placement);
     if (!c.near(frame.axes[2][2], 1)) return error.UnsupportedPlacement;
     var rel: u64 = 0;
     for (try g.related(id, "IFCRELAGGREGATES")) |r| if (try g.link(r, 4) == id) {
@@ -375,7 +386,7 @@ fn assembly(g: *const Graph, target: u64) !Assembly {
         if (count != group.items.len) return error.UnsupportedBody;
         const dst = try g.a.alloc(u64, count);
         maps[k] = group.items[0].map;
-        styles[k] = try c.stylesOf(g, group.items[0].item);
+        styles[k] = if (options.check_sharing) try c.stylesOf(g, group.items[0].item) else &.{};
         for (group.items, 0..) |ch, j| {
             for (ch.origin, b.origin(k, j), ch.size, size) |v, expected, s, d| if (!c.near(v, expected) or !c.near(s, d)) return error.UnsupportedBody;
             if (ch.map != maps[k]) return error.UnsupportedBody;
@@ -384,33 +395,40 @@ fn assembly(g: *const Graph, target: u64) !Assembly {
         children[k] = dst;
     }
     var refs: IdMap = .empty;
-    try refs.put(g.a, at, 0);
-    var lowest = at;
-    for (groups, maps) |group, map| {
-        const source = try g.link(map, 1);
-        for (group.items) |ch| for ([_]u64{ map, source, ch.mapped_item, ch.shape, ch.definition, ch.placement }) |target_id| {
-            try refs.put(g.a, target_id, 0);
-            lowest = @min(lowest, target_id);
-        };
-    }
-    const aspect_type = g.base.schema.entityIndex("IFCSHAPEASPECT").?;
-    for (try g.scanRows(0, lowest, &.{ "IFCREPRESENTATIONMAP", "IFCTYPEPRODUCT", "IFCSHAPEASPECT", "IFCMAPPEDITEM", "IFCREPRESENTATION", "IFCPRODUCTREPRESENTATION", "IFCPRODUCT", "IFCOBJECTPLACEMENT", "IFCSTRUCTURALANALYSISMODEL" })) |holder| {
-        const record = g.lookup(holder).?;
-        const aspect = aspect_type == record.type_id;
-        var scan = deps.ref_scan.Scanner.init(g.bytes(record));
-        while (scan.next()) |target_id| if (refs.getPtr(target_id)) |count| {
-            if (aspect and g.is(target_id, "IFCPRODUCTDEFINITIONSHAPE")) return error.UnsupportedBody;
-            count.* += 1;
-        };
-    }
-    var reuse: [3]bool = undefined;
-    var shared_at = refs.get(at).? != ids.len + 1;
-    for (groups, maps, &reuse) |group, map, *private| {
-        private.* = refs.get(map).? == group.items.len and refs.get(try g.link(map, 1)).? == 1;
-        for (group.items) |ch| {
-            if (refs.get(ch.placement).? != 1 or try g.link(ch.placement, 0) != at) shared_at = true;
-            if (refs.get(ch.definition).? != 1 or refs.get(ch.shape).? != 1 or refs.get(ch.mapped_item).? != 1) private.* = false;
+    var reuse: [3]bool = .{ false, false, false };
+    var shared_at = false;
+    if (options.check_sharing) {
+        try refs.put(g.a, at, 0);
+        var lowest = at;
+        for (groups, maps) |group, map| {
+            const source = try g.link(map, 1);
+            for (group.items) |ch| for ([_]u64{ map, source, ch.mapped_item, ch.shape, ch.definition, ch.placement }) |target_id| {
+                try refs.put(g.a, target_id, 0);
+                lowest = @min(lowest, target_id);
+            };
         }
+        const aspect_type = g.base.schema.entityIndex("IFCSHAPEASPECT").?;
+        for (try g.scanRows(0, lowest, &.{ "IFCREPRESENTATIONMAP", "IFCTYPEPRODUCT", "IFCSHAPEASPECT", "IFCMAPPEDITEM", "IFCREPRESENTATION", "IFCPRODUCTREPRESENTATION", "IFCPRODUCT", "IFCOBJECTPLACEMENT", "IFCSTRUCTURALANALYSISMODEL" })) |holder| {
+            const record = g.lookup(holder).?;
+            const aspect = aspect_type == record.type_id;
+            var scan = deps.ref_scan.Scanner.init(g.bytes(record));
+            while (scan.next()) |target_id| if (refs.getPtr(target_id)) |count| {
+                if (aspect and g.is(target_id, "IFCPRODUCTDEFINITIONSHAPE")) return error.UnsupportedBody;
+                count.* += 1;
+            };
+        }
+        shared_at = refs.get(at).? != ids.len + 1;
+        for (groups, maps, &reuse) |group, map, *private| {
+            private.* = refs.get(map).? == group.items.len and refs.get(try g.link(map, 1)).? == 1;
+            for (group.items) |ch| {
+                if (refs.get(ch.placement).? != 1 or try g.link(ch.placement, 0) != at) shared_at = true;
+                if (refs.get(ch.definition).? != 1 or refs.get(ch.shape).? != 1 or refs.get(ch.mapped_item).? != 1) private.* = false;
+            }
+        }
+    } else if (options.shape_aspect_targets) |targets| {
+        for (all.items) |ch| if (targets.contains(ch.definition)) return error.UnsupportedBody;
+    } else {
+        for (all.items) |ch| if ((try g.related(ch.definition, "IFCSHAPEASPECT")).len != 0) return error.UnsupportedBody;
     }
     const start = frame.origin;
     const x = frame.axes[0];
@@ -419,6 +437,10 @@ fn assembly(g: *const Graph, target: u64) !Assembly {
 pub fn recognizeCurtainWall(g: *const Graph, id: u64) !Curtain {
     @branchHint(.cold);
     return (try assembly(g, id)).info;
+}
+pub fn recognizeCurtainWallWithOptions(g: *const Graph, id: u64, options: CurtainRecognizeOptions) !Curtain {
+    @branchHint(.cold);
+    return (try assemblyWithOptions(g, id, options)).info;
 }
 
 fn writeCurtain(g: *const Graph, i: CurtainWallInput, old: ?Assembly) !CurtainWallIds {

@@ -54,6 +54,38 @@ export function createEntityStore(model: IfcModelAccess): IfcEntityStore {
         options.includeSubtypes ?? false,
       )
     },
+    expressIDs() {
+      model.assertReadable('entities.expressIDs()')
+      const liveCount = model.getEntityCount()
+      const limit = model.getSlotHighWater?.() ?? liveCount
+      let ids: Uint32Array | BigUint64Array = new Uint32Array(liveCount)
+      let i = 0
+      for (let slot = 0; slot < limit; slot++) {
+        if (model.isLiveAt?.(slot) === false) continue
+        const id = model.expressIDAt(slot)
+        if (id > 0xffffffffn && ids instanceof Uint32Array) ids = BigUint64Array.from(ids, BigInt)
+        if (ids instanceof Uint32Array) ids[i++] = Number(id)
+        else ids[i++] = id
+      }
+      return i === ids.length ? ids : ids.subarray(0, i)
+    },
+    *[Symbol.iterator]() {
+      model.assertReadable('entities iteration')
+      const generation = model.getReadGeneration?.() ?? 0
+      const check = () => {
+        model.assertReadable('entities iteration')
+        if ((model.getReadGeneration?.() ?? 0) !== generation) {
+          throw new IfcStaleRevisionError('entity iteration belongs to an older revision.')
+        }
+      }
+      const limit = model.getSlotHighWater?.() ?? model.getEntityCount()
+      for (let slot = 0; slot < limit; slot++) {
+        check()
+        if (model.isLiveAt?.(slot) === false) continue
+        yield new EntityView(model, slot)
+      }
+      check()
+    },
   }
 }
 

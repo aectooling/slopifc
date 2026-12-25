@@ -386,10 +386,7 @@ fn expectOracle(s: std.mem.Allocator, source: []const u8, stages: []const Stage,
     return expectOracleWith(s, source, stages, modes, seed, .{});
 }
 
-const OracleOptions = struct {
-    /// Require section 3.3's third normalisation at this stage (the case really occurs).
-    blank_lines_at: ?usize = null,
-};
+const OracleOptions = struct {};
 
 fn blankLines(bytes: []const u8) usize {
     var n: usize = 0;
@@ -442,7 +439,7 @@ fn withoutBlankLines(s: std.mem.Allocator, bytes: []const u8) ![]const u8 {
     return out.items;
 }
 
-fn expectOracleWith(s: std.mem.Allocator, source: []const u8, stages: []const Stage, modes: []const list.Mode, seed: [16]u8, options: OracleOptions) !void {
+fn expectOracleWith(s: std.mem.Allocator, source: []const u8, stages: []const Stage, modes: []const list.Mode, seed: [16]u8, _: OracleOptions) !void {
     var current: []const u8 = source;
     var published: std.ArrayList([]const u8) = .empty;
     var affected: std.AutoArrayHashMapUnmanaged(u64, void) = .empty;
@@ -464,16 +461,13 @@ fn expectOracleWith(s: std.mem.Allocator, source: []const u8, stages: []const St
         for (chain.run.engine.edits.items) |e| if (e.layer < k) try eq(list.Reason.none, e.reason);
         try std.testing.expectEqualStrings(try reportLayer(s, &stage, 0), try reportLayer(s, &chain, k));
         if (!stage.run.emitted) return; // A failed stage publishes nothing; the chain ends here.
-        // Section 3.3's third normalisation: a row an earlier layer created and this layer deletes
-        // was a base row of the reopened file, so the export keeps a whitespace-only line where it
-        // was; the chain never wrote it. Then, and only then, the bytes differ: by such lines, and
-        // (E9) by the Express IDs of rows created after them, since the chain keeps the deleted
-        // rows' IDs reserved and the reopened file reuses them. Compare those stages without
-        // blank lines and with IDs renumbered in file order.
-        if (options.blank_lines_at == k) try std.testing.expect(!std.mem.eql(u8, &stage.digest, &chain.digest));
+        // When a row an earlier layer created is deleted by this layer, the reopened stage
+        // reuses that freed Express ID for later creations, whereas the single-session chain
+        // keeps it reserved (E9). Neither leaves blank lines (#312), so their bytes differ
+        // only by the Express IDs of rows created after the deletion.
         if (!std.mem.eql(u8, &stage.digest, &chain.digest)) {
-            try std.testing.expect(blankLines(stage.bytes) > blankLines(chain.bytes));
-            try std.testing.expectEqualStrings(try renumbered(s, try withoutBlankLines(s, stage.bytes)), try renumbered(s, try withoutBlankLines(s, chain.bytes)));
+            try eq(blankLines(chain.bytes), blankLines(stage.bytes));
+            try std.testing.expectEqualStrings(try renumbered(s, stage.bytes), try renumbered(s, chain.bytes));
         }
         const mints = chain.run.mints;
         try std.testing.expect(mints.len >= stage.run.mints.len);

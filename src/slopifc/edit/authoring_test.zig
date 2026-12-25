@@ -1041,3 +1041,635 @@ test "Graph.hasRef and Graph.parent reject malformed trailing list members" {
     try t.expectError(error.MalformedToken, g.hasRef(14, 4, 10));
     try t.expectError(error.MalformedToken, g.parent(10, "IFCRELCONTAINEDINSPATIALSTRUCTURE", 4, 5));
 }
+
+test "composed builder batches in one transaction share points and directions identically to model batches (#311)" {
+    const c = @import("construct.zig");
+    const products = @import("products.zig");
+    const mapped = @import("mapped_items.zig");
+    const run = struct {
+        fn exec(in_transaction: bool) !struct { bytes: []u8, direction_count: usize, point_count: usize } {
+            var store = try authoring.emptyStore(t.allocator, .ifc4x3_add2);
+            defer store.deinit();
+            const base: edit.Base = .{ .store = &store, .schema = .ifc4x3_add2 };
+            var o = edit.EditOverlay.init(t.allocator, 0);
+            defer o.deinit();
+            try o.begin();
+            const boot = try authoring.bootstrap(&o, base, .{ .project_name = "P", .spatial = spatial }, &seededBytes());
+            _ = try o.commit(base);
+
+            const n = 3;
+            const swept_mod = @import("swept_solids.zig");
+            const profile_kinds = [n]swept_mod.ProfileKind{ .circle, .circle, .circle };
+            const profile_params = [n][4]f64{ .{ 1.0, 0, 0, 0 }, .{ 1.0, 0, 0, 0 }, .{ 1.0, 0, 0, 0 } };
+            const positions = [n][3]f64{ .{ 0, 0, 0 }, .{ 0, 0, 0 }, .{ 0, 0, 0 } };
+            const axes = [n][3]f64{ .{ 0, 1, 0 }, .{ 0, 1, 0 }, .{ 0, 1, 0 } };
+            const ref_dirs = [n][3]f64{ .{ 1, 0, 0 }, .{ 1, 0, 0 }, .{ 1, 0, 0 } };
+            const sweep_kinds = [n]swept_mod.SweepKind{ .extrusion, .extrusion, .extrusion };
+            const directions = [n][3]f64{ .{ 0, 0, 1 }, .{ 0, 0, 1 }, .{ 0, 0, 1 } };
+            const depths = [n]f64{ 1.0, 1.0, 1.0 };
+            const swept_in: authoring.SweptSolidColumns = .{
+                .profile_kinds = &profile_kinds,
+                .profile_parameters = &profile_params,
+                .placements = .{ .positions = &positions, .axes = &axes, .ref_directions = &ref_dirs },
+                .kinds = &sweep_kinds,
+                .directions = &directions,
+                .depths_or_angles = &depths,
+            };
+            var metrics: c.Metrics = .{};
+            var solid_ids: [n]u64 = undefined;
+            var mapped_ids: [n]u64 = undefined;
+            var product_ids: [n]u64 = undefined;
+            var product_rand: [(n + 1) * 16]u8 = undefined;
+
+            if (in_transaction) {
+                try o.begin();
+                o.composeBuilders();
+            }
+            for (0..5) |call_idx| {
+                if (!in_transaction) try o.begin();
+                try authoring.addSweptSolids(&o, base, swept_in, &solid_ids, &metrics, null);
+                if (in_transaction) _ = try o.finishStagedBuilder(base) else _ = try o.commit(base);
+
+                if (!in_transaction) try o.begin();
+                _ = try mapped.addMappedItems(&o, base, .{
+                    .body_context = boot.body_context,
+                    .items = solid_ids[0..1],
+                    .transforms = .{ .positions = &positions, .axes = &axes, .ref_directions = &ref_dirs },
+                }, &mapped_ids, &metrics, null);
+                if (in_transaction) _ = try o.finishStagedBuilder(base) else _ = try o.commit(base);
+
+                for (&product_rand, 0..) |*byte, bi| byte.* = @truncate(call_idx * 97 + bi + 1);
+                if (!in_transaction) try o.begin();
+                try products.addProducts(&o, base, .{
+                    .kinds = &.{ .wall, .wall, .wall },
+                    .placements = .{ .positions = &positions, .axes = &axes, .ref_directions = &ref_dirs },
+                    .containers = &.{ boot.storey, boot.storey, boot.storey },
+                    .body_context = boot.body_context,
+                    .items = &mapped_ids,
+                    .item_offsets = &.{ 0, 1, 2, 3 },
+                    .random_bytes = &product_rand,
+                }, &product_ids, &metrics, null);
+                if (in_transaction) _ = try o.finishStagedBuilder(base) else _ = try o.commit(base);
+            }
+            if (in_transaction) _ = try o.commit(base);
+
+            const saved = try writer.buffered(t.allocator, base, &o);
+            const dir_type = base.schema.entityIndex("IFCDIRECTION").?;
+            const pt_type = base.schema.entityIndex("IFCCARTESIANPOINT").?;
+            var dir_count: usize = 0;
+            var pt_count: usize = 0;
+            for (0..o.slotHighWater()) |slot| {
+                const st = o.state(base, @intCast(slot));
+                if (st == .record) {
+                    if (st.record.type_id == dir_type) dir_count += 1;
+                    if (st.record.type_id == pt_type) pt_count += 1;
+                }
+            }
+            return .{ .bytes = saved.bytes, .direction_count = dir_count, .point_count = pt_count };
+        }
+    }.exec;
+
+    const on_model = try run(false);
+    defer t.allocator.free(on_model.bytes);
+    const in_tx = try run(true);
+    defer t.allocator.free(in_tx.bytes);
+
+    try t.expectEqual(on_model.direction_count, in_tx.direction_count);
+    try t.expectEqual(on_model.point_count, in_tx.point_count);
+    try t.expectEqualStrings(on_model.bytes, in_tx.bytes);
+
+    // Verify rollback of a composed transaction does not leak staged interns,
+    // and undo of a committed composed transaction evicts its promoted interns.
+    var store = try authoring.emptyStore(t.allocator, .ifc4x3_add2);
+    defer store.deinit();
+    const base: edit.Base = .{ .store = &store, .schema = .ifc4x3_add2 };
+    var o = edit.EditOverlay.init(t.allocator, 0);
+    defer o.deinit();
+    try o.begin();
+    _ = try authoring.bootstrap(&o, base, .{ .project_name = "P", .spatial = spatial }, &seededBytes());
+    _ = try o.commit(base);
+    const swept_one: authoring.SweptSolidColumns = .{
+        .profile_kinds = &.{.circle},
+        .profile_parameters = &.{.{ 1.0, 0, 0, 0 }},
+        .placements = .{ .positions = &.{.{ 0, 0, 0 }}, .axes = &.{.{ 0, 1, 0 }}, .ref_directions = &.{.{ 1, 0, 0 }} },
+        .kinds = &.{.extrusion},
+        .directions = &.{.{ 0, 0, 1 }},
+        .depths_or_angles = &.{1.0},
+    };
+    var one_id: [1]u64 = undefined;
+    var metrics: c.Metrics = .{};
+    try o.begin();
+    o.composeBuilders();
+    try authoring.addSweptSolids(&o, base, swept_one, &one_id, &metrics, null);
+    _ = try o.finishStagedBuilder(base);
+    try t.expect(o.pending.?.staged_interns.count() > 0);
+    o.abort();
+    try t.expectEqual(@as(usize, 0), o.authoring_interns.count());
+    try t.expectEqual(@as(usize, 0), o.authoring_intern_rows.count());
+
+    try o.begin();
+    o.composeBuilders();
+    try authoring.addSweptSolids(&o, base, swept_one, &one_id, &metrics, null);
+    _ = try o.finishStagedBuilder(base);
+    _ = try o.commit(base);
+    try t.expect(o.authoring_interns.count() > 0);
+    try t.expectEqual(o.authoring_interns.count(), o.authoring_intern_rows.count());
+    _ = try o.undo();
+    try t.expectEqual(@as(usize, 0), o.authoring_interns.count());
+    try t.expectEqual(@as(usize, 0), o.authoring_intern_rows.count());
+}
+
+test "detectRoomBoundary matches between created and reopened model with extra products and holes (#230)" {
+    const ctx = @import("authoring_context.zig");
+    const wall = @import("bim_wall.zig");
+    const room = @import("bim_room.zig");
+    const records = @import("../parser/record_store.zig");
+
+    var store = try authoring.emptyStore(t.allocator, .ifc4);
+    defer store.deinit();
+    const base: edit.Base = .{ .store = &store, .schema = .ifc4 };
+    var o = edit.EditOverlay.init(t.allocator, 0);
+    defer o.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const g: ctx.Graph = .{ .o = &o, .base = base, .a = arena.allocator() };
+
+    try o.begin();
+    const boot = try authoring.bootstrap(&o, base, .{ .project_name = "Rooms", .spatial = spatial }, &seededBytes());
+    _ = try o.commit(base);
+
+    const wall_specs = [_][2][2]f64{
+        .{ .{ 0, 0 }, .{ 4, 0 } },
+        .{ .{ 4, 0 }, .{ 4, 5 } },
+        .{ .{ 4, 5 }, .{ 0, 5 } },
+        .{ .{ 0, 5 }, .{ 0, 0 } },
+    };
+    var wall_ids: [4]u64 = undefined;
+    for (wall_specs, 0..) |seg, idx| {
+        var rand: [32]u8 = undefined;
+        for (&rand, 0..) |*b, j| b.* = @truncate((idx + 1) * 31 + j);
+        try o.begin();
+        wall_ids[idx] = (try wall.createStraightWall(&g, .{
+            .storey_id = boot.storey,
+            .start = seg[0],
+            .end = seg[1],
+            .base_z = 0,
+            .thickness = 0.2,
+            .height = 2.8,
+            .name = "W",
+            .random_bytes = &rand,
+        })).wall_id;
+        _ = try o.commit(base);
+    }
+
+    // Add unrelated openings and IfcRelVoidsElement records.
+    try o.begin();
+    for (0..64) |k| {
+        var guid_buf: [22]u8 = undefined;
+        _ = try std.fmt.bufPrint(&guid_buf, "{d:0>22}", .{k + 1});
+        const opening = try o.createTyped(base, "IFCOPENINGELEMENT", &.{ .{ .string = &guid_buf }, .omitted, .omitted, .omitted, .omitted, .omitted, .omitted, .omitted, .omitted });
+        var rel_guid: [22]u8 = undefined;
+        _ = try std.fmt.bufPrint(&rel_guid, "1{d:0>21}", .{k + 1});
+        _ = try o.createTyped(base, "IFCRELVOIDSELEMENT", &.{ .{ .string = &rel_guid }, .omitted, .omitted, .omitted, .{ .ref = wall_ids[0] }, .{ .ref = opening } });
+    }
+    _ = try o.commit(base);
+
+    const created_room = try room.detectRoomBoundary(&g, .{ .storey_id = boot.storey, .point = .{ 2.0, 2.5 } });
+    const saved = try writer.buffered(t.allocator, base, &o);
+    defer t.allocator.free(saved.bytes);
+
+    const schema_ifc4: Schema = .ifc4;
+    const lookup: records.TypeLookup = .{
+        .context = &schema_ifc4,
+        .entityIndex = struct {
+            fn f(c_: *const anyopaque, name: []const u8) ?u16 {
+                return @as(*const Schema, @ptrCast(@alignCast(c_))).entityIndex(name);
+            }
+        }.f,
+        .entityName = struct {
+            fn f(c_: *const anyopaque, id: u16) []const u8 {
+                return @as(*const Schema, @ptrCast(@alignCast(c_))).entityName(id);
+            }
+        }.f,
+        .entityCount = schema_ifc4.entityCount(),
+    };
+    var reopened = try records.RecordStore.initEditable(t.allocator, try t.allocator.dupe(u8, saved.bytes), lookup, null);
+    defer reopened.deinit();
+    var o2 = edit.EditOverlay.init(t.allocator, @intCast(reopened.count()));
+    defer o2.deinit();
+    const g2: ctx.Graph = .{ .o = &o2, .base = .{ .store = &reopened, .schema = .ifc4 }, .a = arena.allocator() };
+    const reopened_room = try room.detectRoomBoundary(&g2, .{ .storey_id = boot.storey, .point = .{ 2.0, 2.5 } });
+
+    try t.expectApproxEqAbs(created_room.area, reopened_room.area, 1e-9);
+    try t.expectEqualSlices(u64, created_room.wall_ids, reopened_room.wall_ids);
+    try t.expectApproxEqAbs(created_room.recommended_height, reopened_room.recommended_height, 1e-9);
+}
+
+test "detectRoomBoundary enforces AmbiguousParent and indexes IfcShapeAspect targets (#230)" {
+    const ctx = @import("authoring_context.zig");
+    const wall = @import("bim_wall.zig");
+    const site = @import("bim_site.zig");
+    const room = @import("bim_room.zig");
+    const V = edit.values.Value;
+
+    // 1. Wall contained in two storeys -> AmbiguousParent; unrelated IfcShapeAspect -> allowed;
+    //    IfcShapeAspect on a room wall -> UnsupportedBody.
+    {
+        var store = try authoring.emptyStore(t.allocator, .ifc4);
+        defer store.deinit();
+        const base: edit.Base = .{ .store = &store, .schema = .ifc4 };
+        var o = edit.EditOverlay.init(t.allocator, 0);
+        defer o.deinit();
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const g: ctx.Graph = .{ .o = &o, .base = base, .a = arena.allocator() };
+
+        try o.begin();
+        const boot = try authoring.bootstrap(&o, base, .{ .project_name = "RoomChecks", .spatial = spatial }, &seededBytes());
+        _ = try o.commit(base);
+
+        const wall_specs = [_][2][2]f64{
+            .{ .{ 0, 0 }, .{ 4, 0 } },
+            .{ .{ 4, 0 }, .{ 4, 5 } },
+            .{ .{ 4, 5 }, .{ 0, 5 } },
+            .{ .{ 0, 5 }, .{ 0, 0 } },
+        };
+        var wall_ids: [4]u64 = undefined;
+        for (wall_specs, 0..) |seg, idx| {
+            var rand: [32]u8 = undefined;
+            for (&rand, 0..) |*b, j| b.* = @truncate((idx + 1) * 41 + j);
+            try o.begin();
+            wall_ids[idx] = (try wall.createStraightWall(&g, .{
+                .storey_id = boot.storey,
+                .start = seg[0],
+                .end = seg[1],
+                .base_z = 0,
+                .thickness = 0.2,
+                .height = 2.8,
+                .name = "W",
+                .random_bytes = &rand,
+            })).wall_id;
+            _ = try o.commit(base);
+        }
+
+        // Unrelated product with an IfcShapeAspect: room detection must still succeed.
+        try o.begin();
+        const other_shape = try o.createTyped(base, "IFCSHAPEREPRESENTATION", &.{ .{ .ref = boot.body_context }, .{ .string = "Body" }, .{ .string = "Brep" }, .{ .list = &.{} } });
+        const other_pds = try o.createTyped(base, "IFCPRODUCTDEFINITIONSHAPE", &.{ .omitted, .omitted, .{ .list = &.{.{ .ref = other_shape }} } });
+        const aspect_id = try o.createTyped(base, "IFCSHAPEASPECT", &.{ .{ .list = &.{.{ .ref = other_shape }} }, .{ .string = "Other" }, .omitted, .{ .logical = .false_ }, .{ .ref = other_pds } });
+        _ = try o.commit(base);
+
+        const ok_room = try room.detectRoomBoundary(&g, .{ .storey_id = boot.storey, .point = .{ 2.0, 2.5 } });
+        try t.expectEqual(@as(usize, 4), ok_room.wall_ids.len);
+
+        // Retarget the IfcShapeAspect onto wall_ids[0]'s ProductDefinitionShape -> UnsupportedBody.
+        const wall0_pds = try g.link(wall_ids[0], 6);
+        try o.begin();
+        try o.setAttribute(base, aspect_id, 4, .{ .ref = wall0_pds });
+        _ = try o.commit(base);
+        try t.expectError(error.UnsupportedBody, room.detectRoomBoundary(&g, .{ .storey_id = boot.storey, .point = .{ 2.0, 2.5 } }));
+        _ = try o.undo();
+
+        // Put wall_ids[0] into a second storey -> AmbiguousParent.
+        try o.begin();
+        const storey2 = try o.createTyped(base, "IFCBUILDINGSTOREY", &.{ .{ .string = "0000000000000000000901" }, .omitted, .{ .string = "L2" }, .omitted, .omitted, .omitted, .omitted, .omitted, .{ .enumeration = "ELEMENT" }, .{ .real64 = 3.0 } });
+        _ = try o.createTyped(base, "IFCRELCONTAINEDINSPATIALSTRUCTURE", &.{ .{ .string = "0000000000000000000902" }, .omitted, .omitted, .omitted, .{ .list = &[_]V{.{ .ref = wall_ids[0] }} }, .{ .ref = storey2 } });
+        _ = try o.commit(base);
+        try t.expectError(error.AmbiguousParent, room.detectRoomBoundary(&g, .{ .storey_id = boot.storey, .point = .{ 2.0, 2.5 } }));
+    }
+
+    // 2. Curtain wall contained in two storeys -> AmbiguousParent;
+    //    IfcShapeAspect on a curtain-wall member -> UnsupportedBody.
+    {
+        var store = try authoring.emptyStore(t.allocator, .ifc4);
+        defer store.deinit();
+        const base: edit.Base = .{ .store = &store, .schema = .ifc4 };
+        var o = edit.EditOverlay.init(t.allocator, 0);
+        defer o.deinit();
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const g: ctx.Graph = .{ .o = &o, .base = base, .a = arena.allocator() };
+
+        try o.begin();
+        const boot = try authoring.bootstrap(&o, base, .{ .project_name = "CurtainRoom", .spatial = spatial }, &seededBytes());
+        _ = try o.commit(base);
+
+        const wall_specs = [_][2][2]f64{
+            .{ .{ 0, 0 }, .{ 4, 0 } },
+            .{ .{ 4, 0 }, .{ 4, 5 } },
+            .{ .{ 4, 5 }, .{ 0, 5 } },
+        };
+        for (wall_specs, 0..) |seg, idx| {
+            var rand: [32]u8 = undefined;
+            for (&rand, 0..) |*b, j| b.* = @truncate((idx + 1) * 53 + j);
+            try o.begin();
+            _ = try wall.createStraightWall(&g, .{
+                .storey_id = boot.storey,
+                .start = seg[0],
+                .end = seg[1],
+                .base_z = 0,
+                .thickness = 0.2,
+                .height = 2.8,
+                .name = "W",
+                .random_bytes = &rand,
+            });
+            _ = try o.commit(base);
+        }
+
+        var cw_rand: [16 * 32]u8 = undefined;
+        for (&cw_rand, 0..) |*b, j| b.* = @truncate(100 + j * 13 + (j >> 4));
+        try o.begin();
+        const cw = try site.createCurtainWall(&g, .{
+            .storey_id = boot.storey,
+            .start = .{ 0, 5 },
+            .end = .{ 0, 0 },
+            .base_z = 0,
+            .height = 2.8,
+            .columns = 2,
+            .rows = 1,
+            .mullion_width = 0.08,
+            .mullion_depth = 0.2,
+            .transom_height = 0.08,
+            .panel_thickness = 0.04,
+            .name = "CW",
+            .random_bytes = &cw_rand,
+        });
+        _ = try o.commit(base);
+
+        const ok_room = try room.detectRoomBoundary(&g, .{ .storey_id = boot.storey, .point = .{ 2.0, 2.5 }, .include_curtain_walls = true });
+        try t.expectEqual(@as(usize, 4), ok_room.wall_ids.len);
+
+        // Attach an IfcShapeAspect to a curtain-wall member -> UnsupportedBody.
+        const member_pds = try g.link(cw.member_ids[0], 6);
+        const member_shape = (try g.refs(member_pds, 2))[0];
+        try o.begin();
+        _ = try o.createTyped(base, "IFCSHAPEASPECT", &.{ .{ .list = &.{.{ .ref = member_shape }} }, .{ .string = "MemberAspect" }, .omitted, .{ .logical = .false_ }, .{ .ref = member_pds } });
+        _ = try o.commit(base);
+        try t.expectError(error.UnsupportedBody, room.detectRoomBoundary(&g, .{ .storey_id = boot.storey, .point = .{ 2.0, 2.5 }, .include_curtain_walls = true }));
+        _ = try o.undo();
+
+        // Contain the curtain wall in a second storey -> AmbiguousParent.
+        try o.begin();
+        const storey2 = try o.createTyped(base, "IFCBUILDINGSTOREY", &.{ .{ .string = "0000000000000000000911" }, .omitted, .{ .string = "L2" }, .omitted, .omitted, .omitted, .omitted, .omitted, .{ .enumeration = "ELEMENT" }, .{ .real64 = 3.0 } });
+        _ = try o.createTyped(base, "IFCRELCONTAINEDINSPATIALSTRUCTURE", &.{ .{ .string = "0000000000000000000912" }, .omitted, .omitted, .omitted, .{ .list = &[_]V{.{ .ref = cw.curtain_wall_id }} }, .{ .ref = storey2 } });
+        _ = try o.commit(base);
+        try t.expectError(error.AmbiguousParent, room.detectRoomBoundary(&g, .{ .storey_id = boot.storey, .point = .{ 2.0, 2.5 }, .include_curtain_walls = true }));
+    }
+}
+
+test "detectRoomBoundary ignores unrelated malformed containment relations (#230)" {
+    const ctx = @import("authoring_context.zig");
+    const wall = @import("bim_wall.zig");
+    const room = @import("bim_room.zig");
+    const records = @import("../parser/record_store.zig");
+
+    var store = try authoring.emptyStore(t.allocator, .ifc4);
+    defer store.deinit();
+    const base: edit.Base = .{ .store = &store, .schema = .ifc4 };
+    var o = edit.EditOverlay.init(t.allocator, 0);
+    defer o.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const g: ctx.Graph = .{ .o = &o, .base = base, .a = arena.allocator() };
+
+    try o.begin();
+    const boot = try authoring.bootstrap(&o, base, .{ .project_name = "MalformedRel", .spatial = spatial }, &seededBytes());
+    _ = try o.commit(base);
+
+    const wall_specs = [_][2][2]f64{
+        .{ .{ 0, 0 }, .{ 4, 0 } },
+        .{ .{ 4, 0 }, .{ 4, 5 } },
+        .{ .{ 4, 5 }, .{ 0, 5 } },
+        .{ .{ 0, 5 }, .{ 0, 0 } },
+    };
+    for (wall_specs, 0..) |seg, idx| {
+        var rand: [32]u8 = undefined;
+        for (&rand, 0..) |*b, j| b.* = @truncate((idx + 1) * 67 + j);
+        try o.begin();
+        _ = try wall.createStraightWall(&g, .{
+            .storey_id = boot.storey,
+            .start = seg[0],
+            .end = seg[1],
+            .base_z = 0,
+            .thickness = 0.2,
+            .height = 2.8,
+            .name = "W",
+            .random_bytes = &rand,
+        });
+        _ = try o.commit(base);
+    }
+
+    const saved = try writer.buffered(t.allocator, base, &o);
+    defer t.allocator.free(saved.bytes);
+
+    // Inject unrelated furniture containment records missing attribute 5 (and another missing attribute 4)
+    // right before ENDSEC;, mimicking a malformed reopened file.
+    const marker = "ENDSEC;\nEND-ISO-10303-21;";
+    const pos = std.mem.indexOf(u8, saved.bytes, marker) orelse return error.TestUnexpectedResult;
+    const injected =
+        "#9000=IFCFURNISHINGELEMENT('0000000000000000009000',$,'Chair',$,$,$,$,$);\n" ++
+        "#9001=IFCRELCONTAINEDINSPATIALSTRUCTURE('0000000000000000009001',$,$,$,(#9000));\n" ++
+        "#9002=IFCRELCONTAINEDINSPATIALSTRUCTURE('0000000000000000009002',$,$,$);\n";
+    const patched = try std.mem.concat(t.allocator, u8, &.{ saved.bytes[0..pos], injected, saved.bytes[pos..] });
+    defer t.allocator.free(patched);
+
+    const schema_ifc4: Schema = .ifc4;
+    const lookup: records.TypeLookup = .{
+        .context = &schema_ifc4,
+        .entityIndex = struct {
+            fn f(c_: *const anyopaque, name: []const u8) ?u16 {
+                return @as(*const Schema, @ptrCast(@alignCast(c_))).entityIndex(name);
+            }
+        }.f,
+        .entityName = struct {
+            fn f(c_: *const anyopaque, id: u16) []const u8 {
+                return @as(*const Schema, @ptrCast(@alignCast(c_))).entityName(id);
+            }
+        }.f,
+        .entityCount = schema_ifc4.entityCount(),
+    };
+    var reopened = try records.RecordStore.initEditable(t.allocator, try t.allocator.dupe(u8, patched), lookup, null);
+    defer reopened.deinit();
+    var o2 = edit.EditOverlay.init(t.allocator, @intCast(reopened.count()));
+    defer o2.deinit();
+    const g2: ctx.Graph = .{ .o = &o2, .base = .{ .store = &reopened, .schema = .ifc4 }, .a = arena.allocator() };
+
+    const detected = try room.detectRoomBoundary(&g2, .{ .storey_id = boot.storey, .point = .{ 2.0, 2.5 } });
+    try t.expectEqual(@as(usize, 4), detected.wall_ids.len);
+    try t.expect(detected.area > 15.0);
+}
+
+test "detectRoomBoundary matches Graph.parent on malformed candidate containment rows (#230)" {
+    const ctx = @import("authoring_context.zig");
+    const wall = @import("bim_wall.zig");
+    const site = @import("bim_site.zig");
+    const room = @import("bim_room.zig");
+    const records = @import("../parser/record_store.zig");
+
+    const schema_ifc4: Schema = .ifc4;
+    const lookup: records.TypeLookup = .{
+        .context = &schema_ifc4,
+        .entityIndex = struct {
+            fn f(c_: *const anyopaque, name: []const u8) ?u16 {
+                return @as(*const Schema, @ptrCast(@alignCast(c_))).entityIndex(name);
+            }
+        }.f,
+        .entityName = struct {
+            fn f(c_: *const anyopaque, id: u16) []const u8 {
+                return @as(*const Schema, @ptrCast(@alignCast(c_))).entityName(id);
+            }
+        }.f,
+        .entityCount = schema_ifc4.entityCount(),
+    };
+
+    const Case = struct {
+        suffix: []const u8,
+        after_err: anyerror,
+        before_err: ?anyerror,
+    };
+    const cases = [_]Case{
+        .{ .suffix = "(#{d}),$", .after_err = error.AmbiguousParent, .before_err = null },
+        .{ .suffix = "(#{d},$),$", .after_err = error.MalformedToken, .before_err = error.MalformedToken },
+        .{ .suffix = "(#{d})", .after_err = error.AmbiguousParent, .before_err = error.MissingAttribute },
+        .{ .suffix = "(#{d}),42", .after_err = error.AmbiguousParent, .before_err = error.InvalidReference },
+    };
+
+    for ([_]bool{ false, true }) |use_curtain_wall| {
+        var store = try authoring.emptyStore(t.allocator, .ifc4);
+        defer store.deinit();
+        const base: edit.Base = .{ .store = &store, .schema = .ifc4 };
+        var o = edit.EditOverlay.init(t.allocator, 0);
+        defer o.deinit();
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const g: ctx.Graph = .{ .o = &o, .base = base, .a = arena.allocator() };
+
+        try o.begin();
+        const boot = try authoring.bootstrap(&o, base, .{ .project_name = "ParentParity", .spatial = spatial }, &seededBytes());
+        _ = try o.commit(base);
+
+        const wall_specs = [_][2][2]f64{
+            .{ .{ 0, 0 }, .{ 4, 0 } },
+            .{ .{ 4, 0 }, .{ 4, 5 } },
+            .{ .{ 4, 5 }, .{ 0, 5 } },
+            .{ .{ 0, 5 }, .{ 0, 0 } },
+        };
+        var target_id: u64 = 0;
+        for (wall_specs[0 .. if (use_curtain_wall) 3 else 4], 0..) |seg, idx| {
+            var rand: [32]u8 = undefined;
+            for (&rand, 0..) |*b, j| b.* = @truncate((idx + 1) * 71 + j);
+            try o.begin();
+            const wid = (try wall.createStraightWall(&g, .{
+                .storey_id = boot.storey,
+                .start = seg[0],
+                .end = seg[1],
+                .base_z = 0,
+                .thickness = 0.2,
+                .height = 2.8,
+                .name = "W",
+                .random_bytes = &rand,
+            })).wall_id;
+            _ = try o.commit(base);
+            if (!use_curtain_wall and idx == 0) target_id = wid;
+        }
+        if (use_curtain_wall) {
+            var cw_rand: [16 * 32]u8 = undefined;
+            for (&cw_rand, 0..) |*b, j| b.* = @truncate(150 + j * 17 + (j >> 4));
+            try o.begin();
+            target_id = (try site.createCurtainWall(&g, .{
+                .storey_id = boot.storey,
+                .start = .{ 0, 5 },
+                .end = .{ 0, 0 },
+                .base_z = 0,
+                .height = 2.8,
+                .columns = 2,
+                .rows = 1,
+                .mullion_width = 0.08,
+                .mullion_depth = 0.2,
+                .transom_height = 0.08,
+                .panel_thickness = 0.04,
+                .name = "CW",
+                .random_bytes = &cw_rand,
+            })).curtain_wall_id;
+            _ = try o.commit(base);
+        }
+
+        const saved = try writer.buffered(t.allocator, base, &o);
+        defer t.allocator.free(saved.bytes);
+        const end_marker = "ENDSEC;\nEND-ISO-10303-21;";
+        const data_marker = "DATA;\n";
+        const end_pos = std.mem.indexOf(u8, saved.bytes, end_marker) orelse return error.TestUnexpectedResult;
+        const data_pos = (std.mem.indexOf(u8, saved.bytes, data_marker) orelse return error.TestUnexpectedResult) + data_marker.len;
+
+        for (cases, 0..) |tc, ci| {
+            const tail = switch (ci) {
+                0 => try std.fmt.allocPrint(t.allocator, "(#{d}),$", .{target_id}),
+                1 => try std.fmt.allocPrint(t.allocator, "(#{d},$),$", .{target_id}),
+                2 => try std.fmt.allocPrint(t.allocator, "(#{d})", .{target_id}),
+                3 => try std.fmt.allocPrint(t.allocator, "(#{d}),42", .{target_id}),
+                else => unreachable,
+            };
+            defer t.allocator.free(tail);
+            _ = tc.suffix;
+            const extra_line = try std.fmt.allocPrint(
+                t.allocator,
+                "#9500=IFCRELCONTAINEDINSPATIALSTRUCTURE('0000000000000000009500',$,$,$,{s});\n",
+                .{tail},
+            );
+            defer t.allocator.free(extra_line);
+
+            // Test both unindexed (file order) and prepared overlay reference index (ascending ID order).
+            for ([_]bool{ false, true }) |prepare_index| {
+                // Order A: extra malformed row #9500 AFTER the valid containment row in file order.
+                {
+                    const patched = try std.mem.concat(t.allocator, u8, &.{ saved.bytes[0..end_pos], extra_line, saved.bytes[end_pos..] });
+                    defer t.allocator.free(patched);
+                    var reopened = try records.RecordStore.initEditable(t.allocator, try t.allocator.dupe(u8, patched), lookup, null);
+                    defer reopened.deinit();
+                    const base2: edit.Base = .{ .store = &reopened, .schema = .ifc4 };
+                    var o2 = edit.EditOverlay.init(t.allocator, @intCast(reopened.count()));
+                    defer o2.deinit();
+                    if (prepare_index) try o2.prepareReferenceIndex(base2, std.math.maxInt(u64));
+                    const g2: ctx.Graph = .{ .o = &o2, .base = base2, .a = arena.allocator() };
+                    try t.expectError(tc.after_err, g2.parent(target_id, "IFCRELCONTAINEDINSPATIALSTRUCTURE", 4, 5));
+                    try t.expectError(tc.after_err, room.detectRoomBoundary(&g2, .{
+                        .storey_id = boot.storey,
+                        .point = .{ 2.0, 2.5 },
+                        .include_curtain_walls = use_curtain_wall,
+                    }));
+                }
+
+                // Order B: extra malformed row #9500 BEFORE the valid lower-ID containment row in file order.
+                // When prepared_index is active, Graph.parent walks ascending ID order so valid < #9500 comes first.
+                {
+                    const patched = try std.mem.concat(t.allocator, u8, &.{ saved.bytes[0..data_pos], extra_line, saved.bytes[data_pos..] });
+                    defer t.allocator.free(patched);
+                    var reopened = try records.RecordStore.initEditable(t.allocator, try t.allocator.dupe(u8, patched), lookup, null);
+                    defer reopened.deinit();
+                    const base2: edit.Base = .{ .store = &reopened, .schema = .ifc4 };
+                    var o2 = edit.EditOverlay.init(t.allocator, @intCast(reopened.count()));
+                    defer o2.deinit();
+                    if (prepare_index) try o2.prepareReferenceIndex(base2, std.math.maxInt(u64));
+                    const g2: ctx.Graph = .{ .o = &o2, .base = base2, .a = arena.allocator() };
+                    const expected_before: ?anyerror = if (prepare_index) tc.after_err else tc.before_err;
+                    if (expected_before) |expected_err| {
+                        try t.expectError(expected_err, g2.parent(target_id, "IFCRELCONTAINEDINSPATIALSTRUCTURE", 4, 5));
+                        try t.expectError(expected_err, room.detectRoomBoundary(&g2, .{
+                            .storey_id = boot.storey,
+                            .point = .{ 2.0, 2.5 },
+                            .include_curtain_walls = use_curtain_wall,
+                        }));
+                    } else {
+                        try t.expectEqual(boot.storey, try g2.parent(target_id, "IFCRELCONTAINEDINSPATIALSTRUCTURE", 4, 5));
+                        const ok = try room.detectRoomBoundary(&g2, .{
+                            .storey_id = boot.storey,
+                            .point = .{ 2.0, 2.5 },
+                            .include_curtain_walls = use_curtain_wall,
+                        });
+                        try t.expectEqual(@as(usize, 4), ok.wall_ids.len);
+                    }
+                }
+            }
+        }
+    }
+}

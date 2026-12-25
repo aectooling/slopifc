@@ -437,6 +437,84 @@ const ActiveGuids = struct {
         return null;
     }
 };
+const Rel6Parts = struct {
+    attrs: [6][]const u8,
+    exact_6: bool,
+
+    fn fromSpans(text: []const u8, spans: [6][2]u32, exact_6: bool) Rel6Parts {
+        var attrs: [6][]const u8 = undefined;
+        for (spans, 0..) |span, i| attrs[i] = text[span[0]..][0..span[1]];
+        return .{ .attrs = attrs, .exact_6 = exact_6 };
+    }
+};
+
+/// Comment-aware, arity-safe extraction of attributes 0..5 for large
+/// relationship records, cached per `(revision, storage_generation, row)` in
+/// the overlay's 4-way set-associative cache so shared relationships (including
+/// those with STEP comments, IFCPROPERTYSETDEFINITIONSET, or power-of-2 row
+/// strides) are scanned at most once per revision.
+fn rel6Parts(o: *edit.EditOverlay, row: u32, text: []const u8) ?Rel6Parts {
+    if (text.len < 64) return null;
+    const is_staged_override = if (o.pending) |p| p.latest.contains(row) else false;
+    var slot: ?*edit.EditOverlay.Rel6CacheEntry = null;
+    if (!is_staged_override) {
+        const set_idx: usize = @intCast((row *% 0x9e3779b1) >> 28);
+        const ways = &o.rel6_cache[set_idx];
+        var free_way: ?usize = null;
+        for (ways, 0..) |*entry, w| {
+            if (entry.row == row and entry.revision == o.revision and entry.storage_generation == o.storage_generation) {
+                if (!entry.valid) return null;
+                return Rel6Parts.fromSpans(text, entry.spans, entry.exact_6);
+            }
+            if (free_way == null and (entry.revision != o.revision or entry.storage_generation != o.storage_generation)) {
+                free_way = w;
+            }
+        }
+        const chosen = free_way orelse blk: {
+            const rr = o.rel6_cache_rr[set_idx] & 3;
+            o.rel6_cache_rr[set_idx] = (rr + 1) & 3;
+            break :blk @as(usize, rr);
+        };
+        slot = &ways[chosen];
+    }
+    var iter = cold_host.parser_record_store.AttrIterator.init(text);
+    const prefix_end = @min(iter.pos, text.len);
+    var spans: [6][2]u32 = undefined;
+    const base_ptr = @intFromPtr(text.ptr);
+    for (0..6) |idx| {
+        const attr = iter.next() orelse {
+            if (slot) |s| s.* = .{
+                .revision = o.revision,
+                .storage_generation = o.storage_generation,
+                .row = row,
+                .valid = false,
+            };
+            return null;
+        };
+        spans[idx] = .{ @intCast(@intFromPtr(attr.ptr) - base_ptr), @intCast(attr.len) };
+    }
+    var prefix_scan = cold_host.ref_scan.Scanner.init(text[0..prefix_end]);
+    var tail_scan = cold_host.ref_scan.Scanner.initFragment(text[iter.pos..]);
+    const exact_6 = iter.done and prefix_scan.next() == null and tail_scan.next() == null;
+    if (slot) |s| s.* = .{
+        .revision = o.revision,
+        .storage_generation = o.storage_generation,
+        .row = row,
+        .valid = true,
+        .exact_6 = exact_6,
+        .spans = spans,
+    };
+    return Rel6Parts.fromSpans(text, spans, exact_6);
+}
+
+fn inAttrsOutside4(parts: Rel6Parts, id: u64) bool {
+    return containsReference(parts.attrs[0], id) or
+        containsReference(parts.attrs[1], id) or
+        containsReference(parts.attrs[2], id) or
+        containsReference(parts.attrs[3], id) or
+        containsReference(parts.attrs[5], id);
+}
+
 pub fn referenceOwners(o: *edit.EditOverlay, base: edit.Base, id: u64, kind: u32, a: std.mem.Allocator) ![]const u64 {
     try o.ensureReferenceIndexForHelper(base);
     var result: IDs = .empty;
@@ -448,19 +526,50 @@ pub fn referenceOwners(o: *edit.EditOverlay, base: edit.Base, id: u64, kind: u32
         3 => reference.holderTypes(base, &.{"IFCRELDEFINESBYPROPERTIES"}),
         else => return error.InvalidPropertyRequest,
     };
+    const rel_props_type = base.schema.entityIndex("IFCRELDEFINESBYPROPERTIES");
+    const rel_type_type = base.schema.entityIndex("IFCRELDEFINESBYTYPE");
     for (try o.referenceHoldersOfTypes(base, id, permitted, a)) |holder| {
-        const text = try record(o, base, holder);
+        const row = try rowFor(o, base, holder);
+        const entry = o.stagedState(base, row).record;
+        const text = o.bytes(base, entry);
         switch (kind) {
-            0, 3 => {
+            0 => {
+                if (containsReference(edit.EditOverlay.attr(text, 4) orelse continue, id)) try result.append(a, holder);
+            },
+            3 => {
+                if (rel_props_type != null and entry.type_id == rel_props_type.?) {
+                    if (rel6Parts(o, row, text)) |parts| {
+                        if (parts.exact_6 and !inAttrsOutside4(parts, id)) {
+                            try result.append(a, holder);
+                            continue;
+                        }
+                        if (containsReference(parts.attrs[4], id)) try result.append(a, holder);
+                        continue;
+                    }
+                }
                 if (containsReference(edit.EditOverlay.attr(text, 4) orelse continue, id)) try result.append(a, holder);
             },
             1 => {
+                if (rel_props_type != null and entry.type_id == rel_props_type.?) {
+                    if (rel6Parts(o, row, text)) |parts| {
+                        if (containsReference(parts.attrs[5], id)) try result.append(a, holder);
+                        continue;
+                    }
+                }
                 if (containsReference(edit.EditOverlay.attr(text, 5) orelse continue, id)) try result.append(a, holder);
             },
             2 => {
                 if (containsReference(edit.EditOverlay.attr(text, 5) orelse continue, id)) try result.appendSlice(a, try references(a, edit.EditOverlay.attr(text, 4).?));
             },
             4 => {
+                if (rel_type_type != null and entry.type_id == rel_type_type.?) {
+                    if (rel6Parts(o, row, text)) |parts| {
+                        if ((parts.exact_6 and !inAttrsOutside4(parts, id)) or containsReference(parts.attrs[4], id)) {
+                            try result.appendSlice(a, try references(a, parts.attrs[5]));
+                        }
+                        continue;
+                    }
+                }
                 if (containsReference(edit.EditOverlay.attr(text, 4) orelse continue, id)) try result.appendSlice(a, try references(a, edit.EditOverlay.attr(text, 5) orelse continue));
             },
             else => unreachable,

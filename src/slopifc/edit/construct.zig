@@ -171,11 +171,22 @@ pub const Plan = struct {
         self.lists.deinit(self.o.allocator);
     }
 
+    fn lookupIntern(self: *const Plan, key: Key) ?intern.Entry {
+        if (!self.reuse_published) return null;
+        if (self.o.authoring_interns.get(key)) |entry| {
+            if (self.o.stagedState(self.base, entry.row).live()) return entry;
+        }
+        if (self.o.pending) |*pending| {
+            if (pending.staged_interns.get(key)) |entry| {
+                if (self.o.stagedState(self.base, entry.row).live()) return entry;
+            }
+        }
+        return null;
+    }
+
     pub fn add(self: *Plan, key: Key) !u64 {
         try self.poller.tick(1);
-        if (self.reuse_published) if (self.o.authoring_interns.get(key)) |entry| {
-            if (self.o.stagedState(self.base, entry.row).live()) return entry.id;
-        };
+        if (self.lookupIntern(key)) |entry| return entry.id;
         if (self.keys.getIndex(key)) |index| return self.first + index;
         return self.push(key, .{});
     }
@@ -197,12 +208,10 @@ pub const Plan = struct {
         var salt: u64 = 0;
         while (true) : (salt += 1) {
             const key: Key = .list(kind, head, ids, salt);
-            if (self.reuse_published) if (self.o.authoring_interns.get(key)) |entry| {
-                if (self.o.stagedState(self.base, entry.row).live()) {
-                    if (self.liveListMatches(entry.id, kind, head, ids)) return entry.id;
-                    continue;
-                }
-            };
+            if (self.lookupIntern(key)) |entry| {
+                if (self.liveListMatches(entry.id, kind, head, ids)) return entry.id;
+                continue;
+            }
             if (self.keys.getIndex(key)) |index| {
                 const span = self.spans.items[index];
                 if (std.mem.eql(u64, self.lists.items[span.start..][0..span.len], ids)) return self.first + index;
@@ -251,7 +260,8 @@ pub const Plan = struct {
         const count = std.math.cast(u32, rows + self.keys.count()) orelse return error.SlotOverflow;
         if (@as(u64, count) * @sizeOf(u32) > std.math.maxInt(usize)) return memory.unknownOutOfMemory();
         metrics.upper_bound = @as(u64, count) * fixed_bound + extra + self.list_bound;
-        const cached = @min(self.keys.count(), intern.max_entries - self.o.authoring_interns.count());
+        const used_interns = self.o.authoring_interns.count() + self.o.pending.?.staged_interns.count();
+        const cached = @min(self.keys.count(), intern.max_entries -| used_interns);
         if (memory.is_wasm) memory.setBulkBound(metrics.upper_bound + @as(u64, count) * @sizeOf(u32) +
             @as(u64, cached) * @sizeOf(Key) + storage.page_bytes);
         errdefer if (memory.is_wasm) memory.setBulkBound(0);

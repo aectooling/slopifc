@@ -862,3 +862,73 @@ test "cancelled shared frozen-base reference index build reclaims unpublished he
     try eq(@as(usize, 0), shared.arena.chunks.items.len);
     try eq(@as(usize, 0), shared.arena.retainedBytes());
 }
+
+test "bootstrap CreatedView reports accurate first_id and record_count (#317)" {
+    // Minimal bootstrap (11 records starting at #1).
+    {
+        const owner = try newModel(2);
+        defer close(owner);
+        const random = fixedEntropy(16, 11);
+        const request: create.Bootstrap = .{
+            .flags = create.bootstrap_random_bytes,
+            .project_name = Bytes.from("Case"),
+            .random_bytes = Bytes.from(&random),
+        };
+        var result: ?*Result = null;
+        try eq(Status.ok, create.slopifc_native_edit_bootstrap(owner, &request, null, &result, null));
+        defer result.?.release();
+        const view = (try created(result.?)).view;
+        try eq(@as(u64, 1), view.first_id);
+        try eq(@as(u64, 11), view.record_count);
+        try eq(@as(u64, 11), view.bootstrap.project);
+        // Next ID allocated by a subsequent transaction starts at first_id + record_count = 12.
+        var tok: u64 = 0;
+        try eq(Status.ok, create.slopifc_native_edit_begin_transaction(owner, null, &tok, null));
+        defer _ = create.slopifc_native_edit_abort_transaction(owner, tok, null);
+        var next_id: u64 = 0;
+        try eq(Status.ok, create.slopifc_native_edit_reserve_ids(owner, tok, 1, &next_id, null));
+        try eq(view.first_id + view.record_count, next_id);
+    }
+
+    // Bootstrap with spatial + owner history (25 records starting at #1).
+    {
+        const owner = try newModel(0);
+        defer close(owner);
+        const random = fixedEntropy(7 * 16, 13);
+        const request = bootstrapRequest(&random, true, true);
+        var result: ?*Result = null;
+        try eq(Status.ok, create.slopifc_native_edit_bootstrap(owner, &request, null, &result, null));
+        defer result.?.release();
+        const view = (try created(result.?)).view;
+        try eq(@as(u64, 1), view.first_id);
+        try eq(@as(u64, 25), view.record_count);
+        const st = try state(owner);
+        try eq(st.entity_count, view.record_count);
+    }
+
+    // Empty model whose IDs 1..5 were previously burned: bootstrap starts at #6.
+    {
+        const owner = try newModel(2);
+        defer close(owner);
+        var tok: u64 = 0;
+        try eq(Status.ok, create.slopifc_native_edit_begin_transaction(owner, null, &tok, null));
+        var burned: u64 = 0;
+        try eq(Status.ok, create.slopifc_native_edit_reserve_ids(owner, tok, 5, &burned, null));
+        try eq(@as(u64, 1), burned);
+        try eq(Status.ok, create.slopifc_native_edit_abort_transaction(owner, tok, null));
+
+        const random = fixedEntropy(16, 17);
+        const request: create.Bootstrap = .{
+            .flags = create.bootstrap_random_bytes,
+            .project_name = Bytes.from("Offset"),
+            .random_bytes = Bytes.from(&random),
+        };
+        var result: ?*Result = null;
+        try eq(Status.ok, create.slopifc_native_edit_bootstrap(owner, &request, null, &result, null));
+        defer result.?.release();
+        const view = (try created(result.?)).view;
+        try eq(@as(u64, 6), view.first_id);
+        try eq(@as(u64, 11), view.record_count);
+        try eq(@as(u64, 16), view.bootstrap.project);
+    }
+}

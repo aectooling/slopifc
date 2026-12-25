@@ -278,6 +278,96 @@ noinline fn face(g: *const Graph, i: RoomDetectInput, scale: f64, nodes: []Node,
     }
     return error.RoomBoundaryTooComplex;
 }
+const ParentState = union(enum) {
+    none,
+    resolved: u64,
+    err: anyerror,
+};
+const Candidate = struct {
+    parent: ParentState = .none,
+    seen_rel: u64 = 0,
+    use_sorted: bool = false,
+};
+
+fn resolveContainmentParents(
+    g: *const Graph,
+    candidates: *std.AutoHashMapUnmanaged(u64, Candidate),
+    rels: []const u64,
+    for_sorted: bool,
+) !void {
+    var matched_in_r: std.ArrayList(u64) = .empty;
+    for (rels) |r| {
+        const record = g.lookup(r) orelse continue;
+        const body = g.bytes(record);
+        var touches_candidate = false;
+        var pre = c.deps.ref_scan.Scanner.init(body);
+        while (pre.next()) |member| {
+            if (candidates.get(member)) |st| if (st.use_sorted == for_sorted and st.parent != .err) {
+                touches_candidate = true;
+                break;
+            };
+        }
+        if (!touches_candidate) continue;
+
+        const attr4 = g.attr(r, 4) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            var raw = c.deps.ref_scan.Scanner.init(body);
+            while (raw.next()) |member| if (candidates.getPtr(member)) |st| {
+                if (st.use_sorted == for_sorted and st.parent != .err) st.parent = .{ .err = err };
+            };
+            continue;
+        };
+        var it = attr4.refs() catch |err| {
+            if (err == error.OutOfMemory) return err;
+            var raw = c.deps.ref_scan.Scanner.init(body);
+            while (raw.next()) |member| if (candidates.getPtr(member)) |st| {
+                if (st.use_sorted == for_sorted and st.parent != .err) st.parent = .{ .err = err };
+            };
+            continue;
+        };
+        matched_in_r.clearRetainingCapacity();
+        var list_err: ?anyerror = null;
+        while (it.next() catch |err| blk: {
+            if (err == error.OutOfMemory) return err;
+            list_err = err;
+            break :blk null;
+        }) |member| {
+            if (candidates.getPtr(member)) |st| if (st.use_sorted == for_sorted and st.parent != .err and st.seen_rel != r) {
+                st.seen_rel = r;
+                try matched_in_r.append(g.a, member);
+            };
+        }
+        if (list_err) |err| {
+            var raw = c.deps.ref_scan.Scanner.init(body);
+            while (raw.next()) |member| if (candidates.getPtr(member)) |st| {
+                if (st.use_sorted == for_sorted and st.parent != .err) st.parent = .{ .err = err };
+            };
+            continue;
+        }
+        var link_loaded = false;
+        var link_result: anyerror!u64 = 0;
+        for (matched_in_r.items) |member| {
+            const st = candidates.getPtr(member).?;
+            switch (st.parent) {
+                .err => {},
+                .resolved => st.parent = .{ .err = error.AmbiguousParent },
+                .none => {
+                    if (!link_loaded) {
+                        link_result = g.link(r, 5);
+                        link_loaded = true;
+                    }
+                    if (link_result) |parent_id| {
+                        if (parent_id != 0) st.parent = .{ .resolved = parent_id };
+                    } else |err| {
+                        if (err == error.OutOfMemory) return err;
+                        st.parent = .{ .err = err };
+                    }
+                },
+            }
+        }
+    }
+}
+
 pub noinline fn detectRoomBoundary(g: *const Graph, i: RoomDetectInput) !Result {
     if (!g.isA(i.storey_id, "IFCBUILDINGSTOREY")) return error.InvalidContainer;
     const context = try ctx.resolve(g, i.storey_id);
@@ -286,23 +376,71 @@ pub noinline fn detectRoomBoundary(g: *const Graph, i: RoomDetectInput) !Result 
     const tol = i.snap_tolerance orelse 0.005 / scale;
     const eps = 0.001 / scale;
     if (!(tol >= 0 and tol <= 0.05 / scale)) return error.InvalidDimensions;
+    // Scan containment relationships once to gather candidate walls/curtain walls
+    // on this storey AND mirror Graph.parent()'s exact per-candidate validation
+    // order (file/scanRows order when unindexed or read-only; ascending relation
+    // ID order when covered by a prepared overlay reference index), while
+    // skipping unrelated rows with zero overhead and zero errors.
+    var candidates: std.AutoHashMapUnmanaged(u64, Candidate) = .empty;
     var ids: std.ArrayList(u64) = .empty;
-    for (try g.related(i.storey_id, "IFCRELCONTAINEDINSPATIALSTRUCTURE")) |r| if (try g.link(r, 5) == i.storey_id) {
-        for (try g.refs(r, 4)) |id| if (g.isA(id, "IFCWALL") or i.include_curtain_walls and g.isA(id, "IFCCURTAINWALL")) {
-            try ids.append(g.a, id);
-        };
-    };
+    var has_sorted = false;
+    var has_unsorted = false;
+    const containment_rels = try g.scanRows(0, 0, &.{"IFCRELCONTAINEDINSPATIALSTRUCTURE"});
+    for (containment_rels) |r| {
+        const record = g.lookup(r) orelse continue;
+        if (!c.deps.ref_scan.contains(g.bytes(record), i.storey_id)) continue;
+        if (try g.link(r, 5) == i.storey_id) {
+            for (try g.refs(r, 4)) |id| if (g.isA(id, "IFCWALL") or i.include_curtain_walls and g.isA(id, "IFCCURTAINWALL")) {
+                const gop = try candidates.getOrPut(g.a, id);
+                if (!gop.found_existing) {
+                    const use_sorted = if (g.o) |o|
+                        if (o.reference_index) |*index| index.coversTarget(g.base, id) else false
+                    else
+                        false;
+                    if (use_sorted) has_sorted = true else has_unsorted = true;
+                    gop.value_ptr.* = .{ .use_sorted = use_sorted };
+                    try ids.append(g.a, id);
+                }
+            };
+        }
+    }
+    if (has_unsorted) try resolveContainmentParents(g, &candidates, containment_rels, false);
+    if (has_sorted) {
+        std.sort.heap(u64, containment_rels, {}, std.sort.asc(u64));
+        try resolveContainmentParents(g, &candidates, containment_rels, true);
+    }
     std.sort.heap(u64, ids.items, {}, std.sort.asc(u64));
+    // Index all IfcShapeAspect reference targets once per query so unrelated
+    // shape aspects never trigger repeated per-wall model scans.
+    var shape_aspect_targets: c.ShapeAspectTargets = .empty;
+    for (try g.scanRows(0, 0, &.{"IFCSHAPEASPECT"})) |aspect_id| {
+        const record = g.lookup(aspect_id) orelse continue;
+        var scan = c.deps.ref_scan.Scanner.init(g.bytes(record));
+        while (scan.next()) |target_id| try shape_aspect_targets.put(g.a, target_id, {});
+    }
     var segs: std.ArrayList(Segment) = .empty;
     for (ids.items) |id| {
+        const storey_err: ?anyerror = switch (candidates.get(id).?.parent) {
+            .resolved => |p| if (p == i.storey_id) null else error.AmbiguousParent,
+            .none => error.MissingParent,
+            .err => |e| e,
+        };
         if (g.isA(id, "IFCWALL")) {
-            if (wall.recognizeWall(g, id)) |w| {
+            if (wall.recognizeWallWithOptions(g, id, .{
+                .check_sharing = false,
+                .check_voids = false,
+                .known_storey = i.storey_id,
+                .known_storey_placement = context.placement,
+                .storey_error = storey_err,
+                .shape_aspect_targets = &shape_aspect_targets,
+            })) |w| {
                 if (tol >= w.thickness / 4) return error.InvalidDimensions;
                 try append(g.a, &segs, &w.corners(), id, w.height, i.point, eps, true);
             } else |err| {
                 if (err != error.NonRectangularProfile and err != error.UnsupportedBody) return err;
-                const sweep = try c.readPolygonBody(g, id, true);
+                const sweep = try c.readPolygonBodyChecked(g, id, true, &shape_aspect_targets);
                 if (sweep.loops.len != 1) return error.UnsupportedBody;
+                if (storey_err) |e| return e;
                 const f = (try g.relativePlacement(try g.link(id, 5), context.placement)).compose(sweep.frame);
                 if (!c.near(f.axes[2][2], 1)) return error.NonVerticalExtrusion;
                 const pts = try g.a.alloc(XY, sweep.loops[0].len);
@@ -310,7 +448,13 @@ pub noinline fn detectRoomBoundary(g: *const Graph, i: RoomDetectInput) !Result 
                 try append(g.a, &segs, pts, id, sweep.depth, i.point, eps, true);
             }
         } else {
-            const w = try site.recognizeCurtainWall(g, id);
+            const w = try site.recognizeCurtainWallWithOptions(g, id, .{
+                .check_sharing = false,
+                .known_storey = i.storey_id,
+                .known_storey_placement = context.placement,
+                .storey_error = storey_err,
+                .shape_aspect_targets = &shape_aspect_targets,
+            });
             if (tol >= w.mullion_depth / 4) return error.InvalidDimensions;
             const d = c.sub(w.end_local, w.start_local);
             const v: XY = .{ -d[1] / w.length, d[0] / w.length };
