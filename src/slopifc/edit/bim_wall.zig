@@ -122,10 +122,11 @@ fn wallShape(g: *const Graph, product_id: u64, context: *const ctx.Context, leng
     @branchHint(.cold);
     var solid: u64 = undefined;
     if (near(detail.skew[0], 0) and near(detail.skew[1], 0)) {
-        solid = try box(g, .{ length / 2, body_offset[1], body_offset[2] }, length, thickness, height);
+        solid = try box(g, .{ body_offset[0] + length / 2, body_offset[1], body_offset[2] }, length, thickness, height);
     } else {
         var pts = footprint(length, thickness, detail.skew);
-        if (!near(body_offset[1], 0)) for (&pts) |*p| {
+        if (!near(body_offset[0], 0) or !near(body_offset[1], 0)) for (&pts) |*p| {
+            p[0] += body_offset[0];
             p[1] += body_offset[1];
         };
         solid = try common.writePolygonSolid(g, &.{&pts}, height, context.metres_per_unit, &.{});
@@ -135,7 +136,7 @@ fn wallShape(g: *const Graph, product_id: u64, context: *const ctx.Context, leng
     try applyStyle(g, solid, styles);
     const b = try shape(g, product_id, context.body_context, "Body", if (detail.count > 0) "Clipping" else "SweptSolid", &.{ref(solid)});
     if (context.axis_context == 0) return definition(g, product_id, &.{b});
-    const line = try g.create("IFCPOLYLINE", &.{list(&.{ ref(try point(g, &.{ 0, axis_y })), ref(try point(g, &.{ length, axis_y })) })});
+    const line = try g.create("IFCPOLYLINE", &.{list(&.{ ref(try point(g, &.{ body_offset[0], axis_y })), ref(try point(g, &.{ body_offset[0] + length, axis_y })) })});
     return definition(g, product_id, &.{ try shape(g, product_id, context.axis_context, "Axis", "Curve2D", &.{ref(line)}), b });
 }
 
@@ -529,7 +530,24 @@ fn isWallHostedAttachment(g: *const Graph, id: u64) bool {
         g.isA(id, "IFCELEMENTCOMPONENT") or
         g.isA(id, "IFCBUILDINGELEMENTPROXY") or
         g.isA(id, "IFCANNOTATION") or
-        g.isA(id, "IFCFEATUREELEMENT");
+        g.isA(id, "IFCFEATUREELEMENTADDITION");
+}
+
+fn wallHostedAttachments(g: *const Graph, wall_id: u64) ![]const u64 {
+    var hosted: std.ArrayList(u64) = .empty;
+    const wall_at = try g.link(wall_id, 5);
+    if (wall_at != 0) {
+        for (try g.holders(wall_at, &.{"IFCLOCALPLACEMENT"})) |child_at| {
+            if (child_at == wall_at or try g.link(child_at, 0) != wall_at) continue;
+            for (try g.holders(child_at, &.{"IFCPRODUCT"})) |prod| {
+                if (prod == wall_id or try g.link(prod, 5) != child_at) continue;
+                if (isWallHostedAttachment(g, prod) and std.mem.indexOfScalar(u64, hosted.items, prod) == null) {
+                    try hosted.append(g.a, prod);
+                }
+            }
+        }
+    }
+    return hosted.items;
 }
 
 fn wallOwnedPlacementChildren(g: *const Graph, wall_id: u64, openings: []const u64) ![]const u64 {
@@ -540,45 +558,39 @@ fn wallOwnedPlacementChildren(g: *const Graph, wall_id: u64, openings: []const u
             if (std.mem.indexOfScalar(u64, owned.items, fill) == null) try owned.append(g.a, fill);
         }
     }
-    const wall_at = try g.link(wall_id, 5);
-    if (wall_at != 0) {
-        for (try g.holders(wall_at, &.{"IFCLOCALPLACEMENT"})) |child_at| {
-            if (child_at == wall_at or try g.link(child_at, 0) != wall_at) continue;
-            for (try g.holders(child_at, &.{"IFCPRODUCT"})) |prod| {
-                if (prod == wall_id or try g.link(prod, 5) != child_at) continue;
-                if (isWallHostedAttachment(g, prod) and std.mem.indexOfScalar(u64, owned.items, prod) == null) {
-                    try owned.append(g.a, prod);
-                }
-            }
-        }
+    for (try wallHostedAttachments(g, wall_id)) |prod| {
+        if (std.mem.indexOfScalar(u64, owned.items, prod) == null) try owned.append(g.a, prod);
     }
     return owned.items;
 }
 
-fn readAxisY(g: *const Graph, id: u64) !f64 {
+const AxisInfo = struct { has_axis: bool = false, y: f64 = 0 };
+
+fn readAxisInfo(g: *const Graph, id: u64) !AxisInfo {
     const rep = try g.link(id, 6);
-    if (rep == 0) return 0;
+    if (rep == 0) return .{};
     for (try g.refs(rep, 2)) |shape_id| {
         if (!g.is(shape_id, "IFCSHAPEREPRESENTATION") or !g.eq(shape_id, 1, .string, "Axis")) continue;
         const items = try g.refs(shape_id, 3);
-        if (items.len != 1) return 0;
-        const pts = common.readPolyline2d(g, items[0], false) catch {
-            if (!g.is(items[0], "IFCPOLYLINE")) return 0;
+        if (items.len != 1) return error.UnsupportedBody;
+        const pts = common.readPolyline2d(g, items[0], false) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            if (!g.is(items[0], "IFCPOLYLINE")) return error.UnsupportedBody;
             const ids = try g.refs(items[0], 0);
-            if (ids.len < 2) return 0;
-            const y0 = (g.vector(ids[0], "IFCCARTESIANPOINT") catch return 0)[1];
+            if (ids.len < 2) return error.UnsupportedBody;
+            const y0 = (g.vector(ids[0], "IFCCARTESIANPOINT") catch return error.UnsupportedBody)[1];
             for (ids[1..]) |pid| {
-                const p = g.vector(pid, "IFCCARTESIANPOINT") catch return 0;
-                if (!near(p[1], y0)) return 0;
+                const p = g.vector(pid, "IFCCARTESIANPOINT") catch return error.UnsupportedBody;
+                if (!near(p[1], y0)) return error.UnsupportedBody;
             }
-            return y0;
+            return .{ .has_axis = true, .y = y0 };
         };
-        if (pts.len < 2) return 0;
+        if (pts.len < 2) return error.UnsupportedBody;
         const y0 = pts[0][1];
-        for (pts[1..]) |pt| if (!near(pt[1], y0)) return 0;
-        return y0;
+        for (pts[1..]) |pt| if (!near(pt[1], y0)) return error.UnsupportedBody;
+        return .{ .has_axis = true, .y = y0 };
     }
-    return 0;
+    return .{};
 }
 
 const JoinMode = enum { l_miter, l_butt, t_butt };
@@ -696,19 +708,17 @@ fn proposedCorners(w: Wall, end: End, s: f64, skew: f64) [4]XY {
     return pts;
 }
 
-fn checkTStemOverlap(g: *const Graph, host_id: u64, other_id: u64, other_corners: *const [4]XY, skip_rel: u64) !bool {
-    for (try g.related(host_id, connection)) |r| {
+fn checkPartnerSiblingOverlap(g: *const Graph, partner_id: u64, edited_id: u64, edited_corners: *const [4]XY, skip_rel: u64) !bool {
+    for (try g.related(partner_id, connection)) |r| {
         if (r == skip_rel) continue;
         const ra = try g.link(r, 5);
         const rb = try g.link(r, 6);
-        if (ra != host_id and rb != host_id) continue;
-        const host_end = existingEnd(g, r, host_id) catch continue;
-        if (host_end != .ATPATH) continue;
-        const stem_id = if (ra == host_id) rb else ra;
-        if (stem_id == other_id) continue;
-        const stem = recognizeWall(g, stem_id) catch |err| return if (err == error.OutOfMemory) err else false;
-        const stem_corners = stem.corners();
-        if (try hasAreaOverlap(g.a, other_corners, &stem_corners)) return true;
+        if (ra != partner_id and rb != partner_id) continue;
+        const sibling_id = if (ra == partner_id) rb else ra;
+        if (sibling_id == edited_id) continue;
+        const sibling = recognizeWall(g, sibling_id) catch |err| return if (err == error.OutOfMemory) err else false;
+        const sibling_corners = sibling.corners();
+        if (try hasAreaOverlap(g.a, edited_corners, &sibling_corners)) return true;
     }
     return false;
 }
@@ -771,10 +781,10 @@ fn tryRejoin(g: *const Graph, updated_id: u64, j: JointRecord, start_changed: bo
     for (walls, ids, ends, stations, skews) |w, id, e, s, sk| {
         validateTrim(g, id, w, e, s, sk, context.metres_per_unit) catch |err| return if (err == error.OutOfMemory) err else false;
     }
-    // Reject thickening a corner wall into a partner's T-butt stem footprint (AmbiguousWallJunction).
-    if (thick_changed and !tee) {
+    // Reject thickening either a corner wall or a T-stem into a sibling wall joined to the same partner.
+    if (thick_changed) {
         const updated_corners = proposedCorners(walls[updated_idx], ends[updated_idx], stations[updated_idx], skews[updated_idx]);
-        if (try checkTStemOverlap(g, ids[1 - updated_idx], ids[updated_idx], &updated_corners, j.rel)) {
+        if (try checkPartnerSiblingOverlap(g, ids[1 - updated_idx], ids[updated_idx], &updated_corners, j.rel)) {
             return error.AmbiguousWallJunction;
         }
     }
@@ -832,10 +842,17 @@ pub fn updateWall(g: *const Graph, i: WallUpdate) !Ids {
             });
         }
         var idx: usize = 0;
-        const max_iters: usize = 64;
-        while (idx < queue.items.len and idx < max_iters) : (idx += 1) {
+        var visits: std.AutoHashMapUnmanaged(u64, u32) = .empty;
+        while (idx < queue.items.len) : (idx += 1) {
             const item = queue.items[idx];
             if (g.lookup(item.j.rel) == null) continue;
+            const seen_rel = try visits.getOrPut(g.a, item.j.rel);
+            if (!seen_rel.found_existing) {
+                seen_rel.value_ptr.* = 1;
+            } else {
+                if (seen_rel.value_ptr.* >= 8) continue;
+                seen_rel.value_ptr.* += 1;
+            }
             const item_plan_changed = item.start_changed or item.end_changed or item.thick_changed;
             if (!item_plan_changed) {
                 const updated = recognizeWall(g, item.updated_id) catch |err| return if (err == error.OutOfMemory) err else continue;
@@ -931,10 +948,14 @@ noinline fn reshapeWall(g: *const Graph, changes: *Replacements, i: WallUpdate, 
         cf.* = try captureFills(g, id);
     }
     const changed_shape = force or ends.count != 0 or w.ends.count != 0 or !std.meta.eql(ends.skew, w.ends.skew) or !near(f.length, w.length) or t != w.thickness or h != w.height;
-    // Preserve lateral (Y) and vertical (Z) body offset from the wall's reference line/placement
-    // so Axis and IfcMaterialLayerSetUsage (OffsetFromReferenceLine / DirectionSense) stay aligned (#199).
-    const new_body_start: Vec3 = if (changed_shape) .{ 0, w.body_start[1], w.body_start[2] } else w.body_start;
-    const recenter = changed_shape and !near(w.body_start[0], 0);
+    const axis_info = try readAxisInfo(g, i.wall_id);
+    const hosted_attachments = try wallHostedAttachments(g, i.wall_id);
+    // Preserve lateral (Y), vertical (Z), and longitudinal (X when Axis or hosted attachments
+    // exist or on height-only edits) body offsets so Axis, IfcMaterialLayerSetUsage, and
+    // hosted attachments stay aligned without shifting local X origin (#199).
+    const keep_x = axis_info.has_axis or hosted_attachments.len != 0 or (t == w.thickness and near(f.length, w.length) and std.meta.eql(ends.skew, w.ends.skew));
+    const new_body_start: Vec3 = if (changed_shape) .{ if (keep_x) w.body_start[0] else 0, w.body_start[1], w.body_start[2] } else w.body_start;
+    const recenter = changed_shape and !near(w.body_start[0], new_body_start[0]);
     const new_origin: Vec3 = .{
         f.origin[0] - f.x[0] * new_body_start[0] + f.x[1] * new_body_start[1],
         f.origin[1] - f.x[1] * new_body_start[0] - f.x[0] * new_body_start[1],
@@ -943,9 +964,18 @@ noinline fn reshapeWall(g: *const Graph, changes: *Replacements, i: WallUpdate, 
     const moved_pose = (i.start != null and (!near(i.start.?[0], w.start_local[0]) or !near(i.start.?[1], w.start_local[1]))) or
         (i.end != null and (!near(i.end.?[0], w.end_local[0]) or !near(i.end.?[1], w.end_local[1]))) or
         (i.base_z != null and !near(i.base_z.?, w.base_z));
-    const axis_y = if (changed_shape) try readAxisY(g, i.wall_id) else 0;
     const moving = moved_pose or recenter;
     const at = if (moving) try changePlacement(g, i.wall_id, context.placement, try axis3(g, new_origin, f.x), w.shared_placement) else old_at;
+    if (at != old_at) {
+        // When the wall placement forks to protect an unrelated placement branch, carry
+        // the wall's own hosted attachments (e.g. sockets/fixtures) onto the new placement.
+        for (hosted_attachments) |child| {
+            const child_at = try g.link(child, 5);
+            if (child_at == 0 or child_at == old_at) continue;
+            if (try g.link(child_at, 0) != old_at) continue;
+            _ = try changePlacement(g, child, at, try g.link(child_at, 1), try common.sharedExcept(g, child, 5, &.{}, hosted_attachments));
+        }
+    }
     for (w.opening_ids, opening_bounds, opening_boxes, opening_placements, opening_fills) |id, b, ob, placement, cf| {
         var center = ob.center;
         if (t != w.thickness) {
@@ -960,7 +990,7 @@ noinline fn reshapeWall(g: *const Graph, changes: *Replacements, i: WallUpdate, 
     }
     if (changed_shape) {
         const before = try ShapeEndpoints.read(g, i.wall_id);
-        try changes.assign(g, i.wall_id, before, try wallShape(g, if (w.shared_representation) 0 else i.wall_id, &context, f.length, t, h, ends, new_body_start, axis_y, try wallStyles(g, w)));
+        try changes.assign(g, i.wall_id, before, try wallShape(g, if (w.shared_representation) 0 else i.wall_id, &context, f.length, t, h, ends, new_body_start, axis_info.y, try wallStyles(g, w)));
     }
     return .{ .wall_id = i.wall_id };
 }
@@ -1107,16 +1137,22 @@ fn planeStatus(a: std.mem.Allocator, p: Plane, pts: *const [4]XY, h: f64, scale:
     return .active;
 }
 fn activePlanes(a: std.mem.Allocator, ends: *WallEnds, length: f64, t: f64, h: f64, scale: f64) !void {
+    _ = try activePlanesCount(a, ends, length, t, h, scale, true);
+}
+fn activePlanesCount(a: std.mem.Allocator, ends: *WallEnds, length: f64, t: f64, h: f64, scale: f64, keep_bounded: bool) !u32 {
     const pts = footprint(length, t, ends.skew);
     var active_count: u32 = 0;
+    var has_bounded = false;
     for (ends.clips[0..ends.count]) |p| {
+        if (p.boundary != null) has_bounded = true;
         switch (try planeStatus(a, p, &pts, h, scale)) {
             .erases => return error.ClipErasesWall,
             .active => active_count += 1,
             .inactive => {},
         }
     }
-    if (active_count == 0) ends.count = 0;
+    if (active_count == 0 and (!keep_bounded or !has_bounded)) ends.count = 0;
+    return active_count;
 }
 const connection = "IFCRELCONNECTSPATHELEMENTS";
 fn removeConnections(g: *const Graph, id: u64) !void {
@@ -1335,8 +1371,7 @@ pub noinline fn clipWallToRoof(g: *const Graph, i: WallRoofClipInput) !common.Si
         p.boundary = projected;
     }
     const scale = (try ctx.resolve(g, w.storey_id)).metres_per_unit;
-    try activePlanes(g.a, &ends, w.length, w.thickness, w.height, scale);
-    if (ends.count == 0) return error.WallBelowRoof;
+    if (try activePlanesCount(g.a, &ends, w.length, w.thickness, w.height, scale, false) == 0) return error.WallBelowRoof;
     for (w.opening_ids) |id| try openingClearance(g.a, try openingBounds(g, id, i.wall_id, w), w.thickness, ends, scale);
     try replaceClips(g, i.wall_id, w, ends);
     return .{ .id = i.wall_id };

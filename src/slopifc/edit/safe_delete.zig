@@ -1058,59 +1058,71 @@ const Work = struct {
         const pds_row = (try checks.rowForId(self.o, self.base, pds_id)) orelse return;
         const pds_state = self.o.stagedState(self.base, pds_row);
         if (pds_state != .record) return;
-        // Require private shape chain so squaring never mutates another wall's shared representation.
-        if (!try self.isPrivateTo(pds_id, wall_id)) return;
+        const pds_private = try self.isPrivateTo(pds_id, wall_id);
         const reps_raw = attribute(self.o.bytes(self.base, pds_state.record), 2) orelse return;
         const reps = try self.refList(reps_raw);
         var body_rep: u64 = 0;
-        for (reps) |rep_id| {
+        var body_rep_idx: usize = 0;
+        for (reps, 0..) |rep_id, idx| {
             const rep_row = (try checks.rowForId(self.o, self.base, rep_id)) orelse continue;
             const rep_state = self.o.stagedState(self.base, rep_row);
             if (rep_state != .record or !self.isA(rep_state.record.type_id, "IFCSHAPEREPRESENTATION")) continue;
             const ident = attribute(self.o.bytes(self.base, rep_state.record), 1) orelse continue;
             if (ident.kind == .string and std.ascii.eqlIgnoreCase(ident.payload, "Body")) {
                 body_rep = rep_id;
+                body_rep_idx = idx;
                 break;
             }
         }
         if (body_rep == 0) return;
-        if (!try self.isPrivateTo(body_rep, pds_id)) return;
+        const body_private = pds_private and try self.isPrivateTo(body_rep, pds_id);
         const body_row = (try checks.rowForId(self.o, self.base, body_rep)) orelse return;
-        const items_raw = attribute(self.o.bytes(self.base, self.o.stagedState(self.base, body_row).record), 3) orelse return;
+        const body_record = self.o.stagedState(self.base, body_row).record;
+        const items_raw = attribute(self.o.bytes(self.base, body_record), 3) orelse return;
         const items = try self.refList(items_raw);
         if (items.len != 1) return;
         var parent_item: u64 = body_rep;
         var solid_id = items[0];
+        var clip_ids: [3]u64 = undefined;
+        var clip_halves: [3]u64 = undefined;
+        var clip_priv: [3]bool = undefined;
         var clip_depth: usize = 0;
+        var chain_private = body_private;
         while (clip_depth < 3) : (clip_depth += 1) {
             const srow = (try checks.rowForId(self.o, self.base, solid_id)) orelse return;
             const sstate = self.o.stagedState(self.base, srow);
             if (sstate != .record) return;
             if (!self.isA(sstate.record.type_id, "IFCBOOLEANCLIPPINGRESULT")) break;
-            if (!try self.isPrivateTo(solid_id, parent_item)) return;
+            const c_priv = chain_private and try self.isPrivateTo(solid_id, parent_item);
             const first_attr = attribute(self.o.bytes(self.base, sstate.record), 1) orelse return;
-            if (first_attr.kind != .ref) return;
+            const second_attr = attribute(self.o.bytes(self.base, sstate.record), 2) orelse return;
+            if (first_attr.kind != .ref or second_attr.kind != .ref) return;
+            clip_ids[clip_depth] = solid_id;
+            clip_halves[clip_depth] = second_attr.ref;
+            clip_priv[clip_depth] = c_priv;
+            chain_private = c_priv;
             parent_item = solid_id;
             solid_id = first_attr.ref;
         }
         const solid_row = (try checks.rowForId(self.o, self.base, solid_id)) orelse return;
         const solid_state = self.o.stagedState(self.base, solid_row);
         if (solid_state != .record or !self.isA(solid_state.record.type_id, "IFCEXTRUDEDAREASOLID")) return;
-        if (!try self.isPrivateTo(solid_id, parent_item)) return;
-        const prof_attr = attribute(self.o.bytes(self.base, solid_state.record), 0) orelse return;
+        const solid_private = chain_private and try self.isPrivateTo(solid_id, parent_item);
+        const solid_bytes = self.o.bytes(self.base, solid_state.record);
+        const prof_attr = attribute(solid_bytes, 0) orelse return;
         if (prof_attr.kind != .ref) return;
         const prof_id = prof_attr.ref;
         const prof_row = (try checks.rowForId(self.o, self.base, prof_id)) orelse return;
         const prof_state = self.o.stagedState(self.base, prof_row);
         if (prof_state != .record or !self.isA(prof_state.record.type_id, "IFCARBITRARYCLOSEDPROFILEDEF")) return;
-        if (!try self.isPrivateTo(prof_id, solid_id)) return;
+        const prof_private = solid_private and try self.isPrivateTo(prof_id, solid_id);
         const curve_attr = attribute(self.o.bytes(self.base, prof_state.record), 2) orelse return;
         if (curve_attr.kind != .ref) return;
         const poly_id = curve_attr.ref;
         const poly_row = (try checks.rowForId(self.o, self.base, poly_id)) orelse return;
         const poly_state = self.o.stagedState(self.base, poly_row);
         if (poly_state != .record or !self.isA(poly_state.record.type_id, "IFCPOLYLINE")) return;
-        if (!try self.isPrivateTo(poly_id, prof_id)) return;
+        const poly_private = prof_private and try self.isPrivateTo(poly_id, prof_id);
         const pt_list_raw = attribute(self.o.bytes(self.base, poly_state.record), 0) orelse return;
         const pt_ids = try self.refList(pt_list_raw);
         if (pt_ids.len != 5) return;
@@ -1148,8 +1160,8 @@ const Work = struct {
             const y = pts[slot][1];
             const coords = [_]Value{ .{ .real64 = mid }, .{ .real64 = y } };
             const pt_holders = try self.o.referenceHolders(self.base, pid, self.a());
-            const private = pt_holders.len == 1 and pt_holders[0] == poly_id;
-            if (private) {
+            const private_pt = poly_private and pt_holders.len == 1 and pt_holders[0] == poly_id;
+            if (private_pt) {
                 try self.o.setAttribute(self.base, pid, 0, .{ .list = &coords });
             } else {
                 const new_pt = try self.o.createTyped(self.base, "IFCCARTESIANPOINT", &.{.{ .list = &coords }});
@@ -1158,9 +1170,97 @@ const Work = struct {
                 poly_changed = true;
             }
         }
-        if (poly_changed) {
-            try self.o.setAttribute(self.base, poly_id, 0, .{ .list = &poly_ids });
+        const new_poly: u64 = if (poly_private) blk: {
+            if (poly_changed) try self.o.setAttribute(self.base, poly_id, 0, .{ .list = &poly_ids });
+            break :blk poly_id;
+        } else try self.o.createTyped(self.base, "IFCPOLYLINE", &.{.{ .list = &poly_ids }});
+
+        const new_prof: u64 = if (prof_private) blk: {
+            if (new_poly != poly_id) try self.o.setAttribute(self.base, prof_id, 2, .{ .ref = new_poly });
+            break :blk prof_id;
+        } else try self.o.createTyped(self.base, "IFCARBITRARYCLOSEDPROFILEDEF", &.{ .{ .enumeration = "AREA" }, .omitted, .{ .ref = new_poly } });
+
+        var new_item: u64 = if (solid_private) blk: {
+            if (new_prof != prof_id) try self.o.setAttribute(self.base, solid_id, 0, .{ .ref = new_prof });
+            break :blk solid_id;
+        } else blk: {
+            const pos_attr = attribute(solid_bytes, 1) orelse return;
+            const dir_attr = attribute(solid_bytes, 2) orelse return;
+            const depth_attr = attribute(solid_bytes, 3) orelse return;
+            const depth: f64 = switch (depth_attr.kind) {
+                .real => depth_attr.real,
+                .integer => @floatFromInt(depth_attr.integer),
+                else => return,
+            };
+            const pos_val: Value = if (pos_attr.kind == .ref) .{ .ref = pos_attr.ref } else .omitted;
+            if (dir_attr.kind != .ref) return;
+            break :blk try self.o.createTyped(self.base, "IFCEXTRUDEDAREASOLID", &.{ .{ .ref = new_prof }, pos_val, .{ .ref = dir_attr.ref }, .{ .real64 = depth } });
+        };
+
+        // Re-wrap or update clipping chain from innermost to outermost.
+        var prev_child: u64 = solid_id;
+        var k: usize = clip_depth;
+        while (k > 0) {
+            k -= 1;
+            if (clip_priv[k]) {
+                if (new_item != prev_child) try self.o.setAttribute(self.base, clip_ids[k], 1, .{ .ref = new_item });
+                new_item = clip_ids[k];
+            } else {
+                new_item = try self.o.createTyped(self.base, "IFCBOOLEANCLIPPINGRESULT", &.{ .{ .enumeration = "DIFFERENCE" }, .{ .ref = new_item }, .{ .ref = clip_halves[k] } });
+            }
+            prev_child = clip_ids[k];
         }
+
+        const new_body: u64 = if (body_private) blk: {
+            if (new_item != items[0]) try self.o.setAttribute(self.base, body_rep, 3, .{ .list = &.{.{ .ref = new_item }} });
+            break :blk body_rep;
+        } else blk: {
+            const body_bytes = self.o.bytes(self.base, body_record);
+            const ctx_attr = attribute(body_bytes, 0) orelse return;
+            if (ctx_attr.kind != .ref) return;
+            const rep_type: []const u8 = if (clip_depth > 0) "Clipping" else "SweptSolid";
+            break :blk try self.o.createTyped(self.base, "IFCSHAPEREPRESENTATION", &.{ .{ .ref = ctx_attr.ref }, .{ .string = "Body" }, .{ .string = rep_type }, .{ .list = &.{.{ .ref = new_item }} } });
+        };
+
+        if (pds_private) {
+            if (new_body != body_rep) {
+                const new_reps = try self.a().alloc(Value, reps.len);
+                for (reps, new_reps, 0..) |rid, *slot, idx| slot.* = .{ .ref = if (idx == body_rep_idx) new_body else rid };
+                try self.o.setAttribute(self.base, pds_id, 2, .{ .list = new_reps });
+            }
+        } else {
+            const new_reps = try self.a().alloc(Value, reps.len);
+            for (reps, new_reps, 0..) |rid, *slot, idx| {
+                // IFC IfcShapeModel.WR11 requires each IfcShapeRepresentation to belong to
+                // exactly one IfcProductDefinitionShape, so shallow-clone non-Body reps.
+                slot.* = .{ .ref = if (idx == body_rep_idx) new_body else try self.cloneShapeRep(rid) };
+            }
+            const new_pds = try self.o.createTyped(self.base, "IFCPRODUCTDEFINITIONSHAPE", &.{ .omitted, .omitted, .{ .list = new_reps } });
+            try self.o.setAttribute(self.base, wall_id, 6, .{ .ref = new_pds });
+        }
+    }
+
+    fn cloneShapeRep(self: *Work, rep_id: u64) !u64 {
+        const row = (try checks.rowForId(self.o, self.base, rep_id)) orelse return rep_id;
+        const st = self.o.stagedState(self.base, row);
+        if (st != .record or !self.isA(st.record.type_id, "IFCSHAPEREPRESENTATION")) return rep_id;
+        const raw = self.o.bytes(self.base, st.record);
+        const ctx_attr = attribute(raw, 0) orelse return rep_id;
+        if (ctx_attr.kind != .ref) return rep_id;
+        const id_attr = attribute(raw, 1) orelse return rep_id;
+        const typ_attr = attribute(raw, 2) orelse return rep_id;
+        const items_attr = attribute(raw, 3) orelse return rep_id;
+        const item_ids = try self.refList(items_attr);
+        const item_vals = try self.a().alloc(Value, item_ids.len);
+        for (item_ids, item_vals) |iid, *slot| slot.* = .{ .ref = iid };
+        const id_val: Value = if (id_attr.kind == .string) .{ .string = lazy.decodeString(id_attr.payload, try self.a().alloc(u8, id_attr.payload.len)) } else .omitted;
+        const typ_val: Value = if (typ_attr.kind == .string) .{ .string = lazy.decodeString(typ_attr.payload, try self.a().alloc(u8, typ_attr.payload.len)) } else .omitted;
+        return try self.o.createTyped(self.base, "IFCSHAPEREPRESENTATION", &.{
+            .{ .ref = ctx_attr.ref },
+            id_val,
+            typ_val,
+            .{ .list = item_vals },
+        });
     }
 
     fn requireProductOwner(self: *Work, owned: *Owned, entry: edit.Entry, product: u64, attribute_name: []const u8, target: []const u8, inverse: []const u8) !void {

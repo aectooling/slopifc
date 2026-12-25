@@ -602,4 +602,260 @@ test "issue #200: 70-deep acyclic assembly resolves storey while cyclic assembly
     _ = try o.commit(base);
 
     try t.expectEqual(boot.storey, (try bim.recognizeWall(&g, wall_id)).storey_id);
+
+    // Explicit cyclic assembly check: a1 -> a2 -> a1 containing cyc_wall must return CyclicAggregation.
+    try o.begin();
+    const cyc_wall = (try bim.createStraightWall(&g, .{ .storey_id = boot.storey, .start = .{ 0, 5 }, .end = .{ 4, 5 }, .base_z = 0, .thickness = 0.2, .height = 3, .name = "Cyc", .random_bytes = rnd[64..96] })).wall_id;
+    for (try g.related(cyc_wall, "IFCRELCONTAINEDINSPATIALSTRUCTURE")) |rel| {
+        try o.delete(base, try common.deps.properties.rowFor(&o, base, rel));
+    }
+    const s1 = seedBytes(0x4001);
+    const s2 = seedBytes(0x4002);
+    const g1 = common.gid(&s1, 0);
+    const g2 = common.gid(&s2, 0);
+    const a1 = try g.create("IFCELEMENTASSEMBLY", &.{ ctx.str(&g1), .omitted, ctx.str("Cyc1"), .omitted, .omitted, .omitted, .omitted, .omitted, .omitted, .{ .enumeration = "NOTDEFINED" } });
+    const a2 = try g.create("IFCELEMENTASSEMBLY", &.{ ctx.str(&g2), .omitted, ctx.str("Cyc2"), .omitted, .omitted, .omitted, .omitted, .omitted, .omitted, .{ .enumeration = "NOTDEFINED" } });
+    try common.relation(&g, "IFCRELAGGREGATES", common.gid(&s1, 1), 0, ctx.ref(a1), ctx.list(&.{ ctx.ref(cyc_wall), ctx.ref(a2) }));
+    try common.relation(&g, "IFCRELAGGREGATES", common.gid(&s2, 1), 0, ctx.ref(a2), ctx.list(&.{ctx.ref(a1)}));
+    _ = try o.commit(base);
+
+    try t.expectError(error.CyclicAggregation, bim.recognizeWall(&g, cyc_wall));
+}
+
+test "issue #199: mixed placement branches carry hosted attachments while isolating unrelated wall" {
+    var store = try authoring.emptyStore(t.allocator, .ifc4);
+    defer store.deinit();
+    const base: edit.Base = .{ .store = &store, .schema = .ifc4 };
+    var o = edit.EditOverlay.init(t.allocator, 0);
+    defer o.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const g: ctx.Graph = .{ .o = &o, .base = base, .a = arena.allocator() };
+    const boot_rnd = seedBytes(0x2101);
+    const rnd = seedBytes(0x2102);
+
+    try o.begin();
+    const boot = try authoring.bootstrap(&o, base, .{ .project_name = "P", .spatial = spatial }, boot_rnd[0..112]);
+    _ = try o.commit(base);
+
+    try o.begin();
+    const wall_id = (try bim.createStraightWall(&g, .{ .storey_id = boot.storey, .start = .{ 0, 0 }, .end = .{ 4, 0 }, .base_z = 0, .thickness = 0.4, .height = 3, .name = "Host", .random_bytes = rnd[0..32] })).wall_id;
+    const wall_at = try g.link(wall_id, 5);
+    // Hosted socket (IfcOutlet) placed relative to wall_at
+    const sock_at = try g.create("IFCLOCALPLACEMENT", &.{ ctx.ref(wall_at), ctx.ref(try common.axis3(&g, .{ 1, 0.2, 0.3 }, .{ 1, 0, 0 })) });
+    const sock_g = common.gid(&rnd, 2);
+    const sock_id = try g.create("IFCOUTLET", &.{ ctx.str(&sock_g), .omitted, ctx.str("Socket"), .omitted, .omitted, ctx.ref(sock_at), .omitted, .omitted, .omitted });
+    // Unrelated wall placed relative to wall_at forces placement branching
+    const other_at = try g.create("IFCLOCALPLACEMENT", &.{ ctx.ref(wall_at), ctx.ref(try common.axis3(&g, .{ 3, 0.2, 0.8 }, .{ 1, 0, 0 })) });
+    const other_g = common.gid(&rnd, 3);
+    const other_id = try g.create("IFCWALL", &.{ ctx.str(&other_g), .omitted, ctx.str("Extra"), .omitted, .omitted, ctx.ref(other_at), .omitted, .omitted, .{ .enumeration = "SOLIDWALL" } });
+    try common.relation(&g, "IFCRELCONTAINEDINSPATIALSTRUCTURE", common.gid(&rnd, 4), 0, ctx.list(&.{ ctx.ref(sock_id), ctx.ref(other_id) }), ctx.ref(boot.storey));
+    _ = try o.commit(base);
+
+    try t.expect((try bim.recognizeWall(&g, wall_id)).shared_placement);
+
+    try o.begin();
+    _ = try bim.updateWall(&g, .{ .wall_id = wall_id, .start = .{ 0, 2 }, .end = .{ 4, 2 } });
+    _ = try o.commit(base);
+
+    const storey_at = try g.link(boot.storey, 5);
+    const sock_pose = try g.relativePlacement(try g.link(sock_id, 5), storey_at);
+    const other_pose = try g.relativePlacement(try g.link(other_id, 5), storey_at);
+    try t.expectApproxEqAbs(@as(f64, 2.2), sock_pose.origin[1], 1e-6);
+    try t.expectApproxEqAbs(@as(f64, 0.2), other_pose.origin[1], 1e-6);
+    try t.expectEqual(try g.link(wall_id, 5), try g.link(try g.link(sock_id, 5), 0));
+}
+
+test "issue #199: centered foreign wall keeps X origin on height edit and bent Axis is rejected" {
+    var store = try authoring.emptyStore(t.allocator, .ifc4);
+    defer store.deinit();
+    const base: edit.Base = .{ .store = &store, .schema = .ifc4 };
+    var o = edit.EditOverlay.init(t.allocator, 0);
+    defer o.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const g: ctx.Graph = .{ .o = &o, .base = base, .a = arena.allocator() };
+    const boot_rnd = seedBytes(0x2111);
+    const rnd = seedBytes(0x2112);
+
+    try o.begin();
+    const boot = try authoring.bootstrap(&o, base, .{ .project_name = "P", .spatial = spatial }, boot_rnd[0..112]);
+    _ = try o.commit(base);
+
+    // Centered foreign wall spanning local X = -2..2 with socket at X = 1
+    try o.begin();
+    const storey_at = try g.link(boot.storey, 5);
+    const wall_at = try g.create("IFCLOCALPLACEMENT", &.{ ctx.ref(storey_at), ctx.ref(try common.axis3(&g, .{ 0, 0, 0 }, .{ 1, 0, 0 })) });
+    const prof = try g.create("IFCRECTANGLEPROFILEDEF", &.{ .{ .enumeration = "AREA" }, .omitted, .omitted, .{ .real64 = 4.0 }, .{ .real64 = 0.4 } });
+    const solid = try g.create("IFCEXTRUDEDAREASOLID", &.{ ctx.ref(prof), ctx.ref(try common.axis3(&g, .{ 0, 0.2, 0 }, .{ 1, 0, 0 })), ctx.ref(try g.create("IFCDIRECTION", &.{ctx.list(&.{ .{ .real64 = 0 }, .{ .real64 = 0 }, .{ .real64 = 1 } })})), .{ .real64 = 3.0 } });
+    const p0 = try g.create("IFCCARTESIANPOINT", &.{ctx.list(&.{ .{ .real64 = -2 }, .{ .real64 = 0 } })});
+    const p1 = try g.create("IFCCARTESIANPOINT", &.{ctx.list(&.{ .{ .real64 = 2 }, .{ .real64 = 0 } })});
+    const axis_line = try g.create("IFCPOLYLINE", &.{ctx.list(&.{ ctx.ref(p0), ctx.ref(p1) })});
+    const axis_rep = try g.create("IFCSHAPEREPRESENTATION", &.{ ctx.ref(boot.axis_context), ctx.str("Axis"), ctx.str("Curve2D"), ctx.list(&.{ctx.ref(axis_line)}) });
+    const body_rep = try g.create("IFCSHAPEREPRESENTATION", &.{ ctx.ref(boot.body_context), ctx.str("Body"), ctx.str("SweptSolid"), ctx.list(&.{ctx.ref(solid)}) });
+    const shape = try g.create("IFCPRODUCTDEFINITIONSHAPE", &.{ .omitted, .omitted, ctx.list(&.{ ctx.ref(axis_rep), ctx.ref(body_rep) }) });
+    const wg = common.gid(&rnd, 0);
+    const wall_id = try g.create("IFCWALL", &.{ ctx.str(&wg), .omitted, ctx.str("Centered"), .omitted, .omitted, ctx.ref(wall_at), ctx.ref(shape), .omitted, .{ .enumeration = "SOLIDWALL" } });
+    const sock_at = try g.create("IFCLOCALPLACEMENT", &.{ ctx.ref(wall_at), ctx.ref(try common.axis3(&g, .{ 1, 0.4, 0.3 }, .{ 1, 0, 0 })) });
+    const sg = common.gid(&rnd, 1);
+    const sock_id = try g.create("IFCOUTLET", &.{ ctx.str(&sg), .omitted, ctx.str("Sock"), .omitted, .omitted, ctx.ref(sock_at), .omitted, .omitted, .omitted });
+    try common.relation(&g, "IFCRELCONTAINEDINSPATIALSTRUCTURE", common.gid(&rnd, 2), 0, ctx.list(&.{ ctx.ref(wall_id), ctx.ref(sock_id) }), ctx.ref(boot.storey));
+    _ = try o.commit(base);
+
+    try o.begin();
+    _ = try bim.updateWall(&g, .{ .wall_id = wall_id, .height = 3.5 });
+    _ = try o.commit(base);
+
+    const w_pose = try g.relativePlacement(try g.link(wall_id, 5), storey_at);
+    const s_pose = try g.relativePlacement(try g.link(sock_id, 5), storey_at);
+    try t.expectApproxEqAbs(@as(f64, 0.0), w_pose.origin[0], 1e-6);
+    try t.expectApproxEqAbs(@as(f64, 1.0), s_pose.origin[0], 1e-6);
+    try t.expectApproxEqAbs(@as(f64, -2.0), (try bim.recognizeWall(&g, wall_id)).start_local[0], 1e-6);
+    try t.expectApproxEqAbs(@as(f64, 2.0), (try bim.recognizeWall(&g, wall_id)).end_local[0], 1e-6);
+
+    // Bent 3-point Axis must be rejected with error.UnsupportedBody
+    try o.begin();
+    const bp0 = try g.create("IFCCARTESIANPOINT", &.{ctx.list(&.{ .{ .real64 = 0 }, .{ .real64 = 0.1 } })});
+    const bp1 = try g.create("IFCCARTESIANPOINT", &.{ctx.list(&.{ .{ .real64 = 2 }, .{ .real64 = 0.25 } })});
+    const bp2 = try g.create("IFCCARTESIANPOINT", &.{ctx.list(&.{ .{ .real64 = 4 }, .{ .real64 = 0.1 } })});
+    const bent_line = try g.create("IFCPOLYLINE", &.{ctx.list(&.{ ctx.ref(bp0), ctx.ref(bp1), ctx.ref(bp2) })});
+    const w_shape = try g.link(wall_id, 6);
+    const w_reps = try g.refs(w_shape, 2);
+    try g.set(w_reps[0], 3, ctx.list(&.{ctx.ref(bent_line)}));
+    _ = try o.commit(base);
+
+    try o.begin();
+    try t.expectError(error.UnsupportedBody, bim.updateWall(&g, .{ .wall_id = wall_id, .height = 4.0 }));
+    o.abort();
+}
+
+test "issue #177: thickening T-stem rejects overlap and 66 T-stems all update" {
+    var store = try authoring.emptyStore(t.allocator, .ifc4);
+    defer store.deinit();
+    const base: edit.Base = .{ .store = &store, .schema = .ifc4 };
+    var o = edit.EditOverlay.init(t.allocator, 0);
+    defer o.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const g: ctx.Graph = .{ .o = &o, .base = base, .a = arena.allocator() };
+    const boot_rnd = seedBytes(0x2121);
+    const rnd = seedBytes(0x2122);
+
+    try o.begin();
+    const boot = try authoring.bootstrap(&o, base, .{ .project_name = "P", .spatial = spatial }, boot_rnd[0..112]);
+    _ = try o.commit(base);
+
+    // Case 1: thickening T-stem D into corner wall B must return AmbiguousWallJunction
+    try o.begin();
+    const a = (try bim.createStraightWall(&g, .{ .storey_id = boot.storey, .start = .{ 0, 0 }, .end = .{ 5, 0 }, .base_z = 0, .thickness = 0.3, .height = 3, .name = "A", .random_bytes = rnd[0..32] })).wall_id;
+    const b = (try bim.createStraightWall(&g, .{ .storey_id = boot.storey, .start = .{ 5, 0 }, .end = .{ 5, 4 }, .base_z = 0, .thickness = 0.3, .height = 3, .name = "B", .random_bytes = rnd[32..64] })).wall_id;
+    const d = (try bim.createStraightWall(&g, .{ .storey_id = boot.storey, .start = .{ 4.65, 0 }, .end = .{ 4.65, 3 }, .base_z = 0, .thickness = 0.3, .height = 3, .name = "D", .random_bytes = rnd[64..96] })).wall_id;
+    _ = try bim.joinWalls(&g, .{ .wall_a_id = a, .wall_b_id = b, .random_bytes = rnd[96..112] });
+    _ = try bim.joinWalls(&g, .{ .wall_a_id = a, .wall_b_id = d, .mode = .t_butt, .random_bytes = rnd[112..128] });
+    _ = try o.commit(base);
+
+    try o.begin();
+    try t.expectError(error.AmbiguousWallJunction, bim.updateWall(&g, .{ .wall_id = d, .thickness = 1.0 }));
+    o.abort();
+
+    // Case 2: 66 T-stems on a 70 m host wall all update when host thickens from 0.3 to 0.5
+    try o.begin();
+    const host = (try bim.createStraightWall(&g, .{ .storey_id = boot.storey, .start = .{ 0, 20 }, .end = .{ 70, 20 }, .base_z = 0, .thickness = 0.3, .height = 3, .name = "Host70", .random_bytes = seedBytes(0x2130)[0..32] })).wall_id;
+    var stems: [66]u64 = undefined;
+    for (0..66) |idx| {
+        const x: f64 = 2.0 + @as(f64, @floatFromInt(idx));
+        const s = seedBytes(@intCast(0x2200 + idx));
+        stems[idx] = (try bim.createStraightWall(&g, .{ .storey_id = boot.storey, .start = .{ x, 20 }, .end = .{ x, 23 }, .base_z = 0, .thickness = 0.2, .height = 3, .name = "Stem", .random_bytes = s[0..32] })).wall_id;
+        _ = try bim.joinWalls(&g, .{ .wall_a_id = host, .wall_b_id = stems[idx], .mode = .t_butt, .random_bytes = s[32..48] });
+    }
+    _ = try o.commit(base);
+
+    try o.begin();
+    _ = try bim.updateWall(&g, .{ .wall_id = host, .thickness = 0.5 });
+    _ = try o.commit(base);
+
+    for (stems) |sid| {
+        const w = try bim.recognizeWall(&g, sid);
+        try t.expectApproxEqAbs(@as(f64, 20.25), w.start_local[1], 1e-6);
+    }
+}
+
+test "issue #177: removeProduct copy-on-writes shared representation without mutating other wall" {
+    var store = try authoring.emptyStore(t.allocator, .ifc4);
+    defer store.deinit();
+    const base: edit.Base = .{ .store = &store, .schema = .ifc4 };
+    var o = edit.EditOverlay.init(t.allocator, 0);
+    defer o.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const g: ctx.Graph = .{ .o = &o, .base = base, .a = arena.allocator() };
+    const boot_rnd = seedBytes(0x2141);
+    const rnd = seedBytes(0x2142);
+
+    try o.begin();
+    const boot = try authoring.bootstrap(&o, base, .{ .project_name = "P", .spatial = spatial }, boot_rnd[0..112]);
+    _ = try o.commit(base);
+
+    try o.begin();
+    const a = (try bim.createStraightWall(&g, .{ .storey_id = boot.storey, .start = .{ 0, 0 }, .end = .{ 5, 0 }, .base_z = 0, .thickness = 0.3, .height = 3, .name = "A", .random_bytes = rnd[0..32] })).wall_id;
+    const b = (try bim.createStraightWall(&g, .{ .storey_id = boot.storey, .start = .{ 5, 0 }, .end = .{ 5, 4 }, .base_z = 0, .thickness = 0.3, .height = 3, .name = "B", .random_bytes = rnd[32..64] })).wall_id;
+    const c = (try bim.createStraightWall(&g, .{ .storey_id = boot.storey, .start = .{ 5, 4 }, .end = .{ 0, 4 }, .base_z = 0, .thickness = 0.3, .height = 3, .name = "C", .random_bytes = rnd[64..96] })).wall_id;
+    _ = try bim.joinWalls(&g, .{ .wall_a_id = a, .wall_b_id = b, .random_bytes = rnd[96..112] });
+    _ = try bim.joinWalls(&g, .{ .wall_a_id = b, .wall_b_id = c, .random_bytes = rnd[112..128] });
+    // Create another wall sharing B's IfcProductDefinitionShape directly
+    const storey_at = try g.link(boot.storey, 5);
+    const other_at = try g.create("IFCLOCALPLACEMENT", &.{ ctx.ref(storey_at), ctx.ref(try common.axis3(&g, .{ 10, 10, 0 }, .{ 1, 0, 0 })) });
+    const other_g = common.gid(&seedBytes(0x2143), 0);
+    const other = try g.create("IFCWALL", &.{ ctx.str(&other_g), .omitted, ctx.str("Other"), .omitted, .omitted, ctx.ref(other_at), ctx.ref(try g.link(b, 6)), .omitted, .{ .enumeration = "SOLIDWALL" } });
+    try common.relation(&g, "IFCRELCONTAINEDINSPATIALSTRUCTURE", common.gid(&seedBytes(0x2143), 1), 0, ctx.list(&.{ctx.ref(other)}), ctx.ref(boot.storey));
+    _ = try o.commit(base);
+
+    const b_pds_before = try g.link(b, 6);
+    var del = try common.deps.safe_delete.removeProduct(&o, base, a, .{}, t.allocator);
+    defer del.deinit(t.allocator);
+
+    try t.expect(try g.link(b, 6) != b_pds_before);
+    try t.expectEqual(b_pds_before, try g.link(other, 6));
+    try t.expectApproxEqAbs(@as(f64, 0.0), (try bim.recognizeWallDetails(&g, b)).start_skew, 1e-9);
+    try t.expectApproxEqAbs(@as(f64, -0.15), (try bim.recognizeWallDetails(&g, b)).end_skew, 1e-9);
+    try t.expectApproxEqAbs(@as(f64, 0.15), (try bim.recognizeWallDetails(&g, other)).start_skew, 1e-9);
+    try t.expectApproxEqAbs(@as(f64, -0.15), (try bim.recognizeWallDetails(&g, other)).end_skew, 1e-9);
+}
+
+test "issue #201: gable-clipped wall moved outside roof footprint and back re-clips cleanly" {
+    var store = try authoring.emptyStore(t.allocator, .ifc4);
+    defer store.deinit();
+    const base: edit.Base = .{ .store = &store, .schema = .ifc4 };
+    var o = edit.EditOverlay.init(t.allocator, 0);
+    defer o.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const g: ctx.Graph = .{ .o = &o, .base = base, .a = arena.allocator() };
+    const boot_rnd = seedBytes(0x2151);
+    const rnd = seedBytes(0x2152);
+
+    try o.begin();
+    const boot = try authoring.bootstrap(&o, base, .{ .project_name = "P", .spatial = spatial }, boot_rnd[0..112]);
+    _ = try o.commit(base);
+
+    try o.begin();
+    const roof_id = (try shell.createGableRoof(&g, .{ .storey_id = boot.storey, .ridge_start = .{ 0, 0 }, .ridge_end = .{ 5, 0 }, .span = 4, .eave_z = 2.5, .thickness = 0.2, .pitch_radians = 0.4, .name = "G", .random_bytes = rnd[0..80] })).wall_id;
+    const wall_id = (try bim.createStraightWall(&g, .{ .storey_id = boot.storey, .start = .{ 0, -1 }, .end = .{ 9, -1 }, .base_z = 0, .thickness = 0.2, .height = 3.0, .name = "W", .random_bytes = rnd[80..112] })).wall_id;
+    _ = try bim.clipWallToRoof(&g, .{ .wall_id = wall_id, .roof_id = roof_id });
+    _ = try bim.updateWall(&g, .{ .wall_id = wall_id, .height = 8.0 });
+    _ = try o.commit(base);
+
+    try t.expectEqual(@as(u32, 2), (try bim.recognizeWallDetails(&g, wall_id)).clip_count);
+
+    // Move outside roof footprint: active clip count is 0, but bounded clips remain retained
+    try o.begin();
+    _ = try bim.updateWall(&g, .{ .wall_id = wall_id, .start = .{ 0, 3 }, .end = .{ 9, 3 } });
+    _ = try o.commit(base);
+    try t.expectEqual(@as(u32, 0), (try bim.recognizeWallDetails(&g, wall_id)).clip_count);
+
+    // Move back under roof footprint: both gable slopes automatically re-engage
+    try o.begin();
+    _ = try bim.updateWall(&g, .{ .wall_id = wall_id, .start = .{ 0, -1 }, .end = .{ 9, -1 } });
+    _ = try o.commit(base);
+    try t.expectEqual(@as(u32, 2), (try bim.recognizeWallDetails(&g, wall_id)).clip_count);
 }

@@ -864,7 +864,7 @@ def test_issue_177_partner_t_joint_cascade_and_thickening_conflict(tmp_path):
         with slopifc.create("IFC4") as model:
             at = model.bootstrap("P", spatial={"site": "S", "building": "B", "storey": "G"}).created_ids.bootstrap
             do = lambda cmd, **kw: model.execute_bim_command(cmd, kw).output
-            w = lambda n, s, e: do("create_straight_wall", storey_id=Ref(at.storey), start=s, end=e, base_z=0, thickness=0.3, height=3, name=n)["wall_id"]
+            w = lambda n, s, e: do("create_straight_wall", storey_id=Ref(at.storey), start=s, end=e, base_z=0, thickness=0.3, height=12.0, name=n)["wall_id"]
             a, b, d = w("A", (0, 0), (5, 0)), w("B", (5, 0), (5, 4)), w("D", (4.65, 0), (4.65, 3))
             do("join_walls", wall_a_id=a, wall_b_id=b, mode=mode)
             do("join_walls", wall_a_id=a, wall_b_id=d, mode="t_butt")
@@ -907,3 +907,306 @@ def test_issue_177_remove_product_squares_partner_end_and_keeps_other_joints(tmp
         db_undo = model.execute_bim_query("recognize_wall_details", b)
         assert db_undo["start_skew"] == pytest.approx(0.15)
         assert set(db_undo["connected_wall_ids"]) == {a, c}
+
+
+# ---------------------------------------------------------------------------
+# Round-2 edge-case regressions (PR #354)
+# ---------------------------------------------------------------------------
+
+
+def test_round2_mixed_placement_branches_and_bent_axis(tmp_path):
+    """Round-2 #1 & #6: mixed placement branches carry sockets without dragging unrelated products; bent Axis rejected."""
+    with slopifc.create("IFC4") as model:
+        at = model.bootstrap("P", spatial={"site": "S", "building": "B", "storey": "G"}).created_ids.bootstrap
+        storey_at = Ref(model.by_id(int(at.storey)).ObjectPlacement.id)
+        with model.transaction() as tx:
+            new = lambda kind, *a: Ref(tx.create_typed(kind, a))
+            root_e = lambda kind, *a: new(kind, slopifc.generate_global_id(), None, *a)
+            pt = lambda *c: new("IfcCartesianPoint", [float(v) for v in c])
+            axes = lambda *c: new("IfcAxis2Placement3D", pt(*c), None, None)
+            solid = new(
+                "IfcExtrudedAreaSolid",
+                new("IfcRectangleProfileDef", E("AREA"), None, None, 4.0, 0.4),
+                axes(2, 0.2, 0),
+                new("IfcDirection", [0.0, 0.0, 1.0]),
+                3.0,
+            )
+            line = new("IfcPolyline", [pt(0, 0), pt(4, 0)])
+            place = new("IfcLocalPlacement", storey_at, axes(0, 0, 0))
+            shape = new(
+                "IfcProductDefinitionShape",
+                None,
+                None,
+                [
+                    new("IfcShapeRepresentation", Ref(at.axis_context), "Axis", "Curve2D", [line]),
+                    new("IfcShapeRepresentation", Ref(at.body_context), "Body", "SweptSolid", [solid]),
+                ],
+            )
+            wall = root_e("IfcWall", "W", None, None, place, shape, None, E("SOLIDWALL"))
+            socket = root_e("IfcOutlet", "Socket", None, None, new("IfcLocalPlacement", place, axes(1, 0.4, 0.3)), None, None, None)
+            root_e("IfcRelContainedInSpatialStructure", None, None, [wall, socket], Ref(at.storey))
+        base_ifc = tmp_path / "base_mixed.ifc"
+        model.save(base_ifc)
+
+    cases = [
+        ("IfcWall", False, True, 0.0),
+        ("IfcWall", True, True, 0.0),
+        ("IfcBuildingElementProxy", False, False, 2.0),
+        ("IfcBuildingElementProxy", True, True, 0.0),
+        ("IfcFlowTerminal", False, False, 2.0),
+        ("IfcWindow", False, True, 0.0),
+    ]
+    for typ, direct, expect_shared, expect_extra_dy in cases:
+        f = ifcopenshell.open(str(base_ifc))
+        w = f.by_type("IfcWall")[0]
+        W = w.ObjectPlacement
+        loc = W if direct else f.createIfcLocalPlacement(W, f.createIfcAxis2Placement3D(f.createIfcCartesianPoint((3.0, 0.4, 0.8))))
+        extra = f.create_entity(typ, GlobalId=ifcopenshell.guid.new(), Name="extra", ObjectPlacement=loc)
+        rs = f.by_type("IfcRelContainedInSpatialStructure")[0]
+        rs.RelatedElements = rs.RelatedElements + (extra,)
+        in_path = tmp_path / f"in_{typ}_{direct}.ifc"
+        out_path = tmp_path / f"out_{typ}_{direct}.ifc"
+        f.write(str(in_path))
+        before_y = float(ifcopenshell.util.placement.get_local_placement(loc)[1, 3])
+        with slopifc.open_for_edit(in_path) as model:
+            assert model.execute_bim_query("recognize_wall", w.id())["shared_placement"] is expect_shared
+            model.execute_bim_command("update_wall", {"wall_id": w.id(), "start": (0, 2.2), "end": (4, 2.2)})
+            model.save(out_path)
+        _validate_ifc(out_path)
+        g = ifcopenshell.open(str(out_path))
+        after_y = float(ifcopenshell.util.placement.get_local_placement(g.by_id(extra.id()).ObjectPlacement)[1, 3])
+        sock_y = float(ifcopenshell.util.placement.get_local_placement(g.by_type("IfcOutlet")[0].ObjectPlacement)[1, 3])
+        assert after_y - before_y == pytest.approx(expect_extra_dy, abs=1e-6)
+        assert sock_y == pytest.approx(2.4, abs=1e-6)
+
+    # Bent 3-point Axis must be rejected instead of silently straightened.
+    f = ifcopenshell.open(str(base_ifc))
+    w = f.by_type("IfcWall")[0]
+    axis_rep = next(r for r in w.Representation.Representations if r.RepresentationIdentifier == "Axis")
+    axis_rep.Items[0].Points = (
+        f.createIfcCartesianPoint((0.0, 0.1)),
+        f.createIfcCartesianPoint((2.0, 0.25)),
+        f.createIfcCartesianPoint((4.0, 0.1)),
+    )
+    bent_path = tmp_path / "bent_axis.ifc"
+    f.write(str(bent_path))
+    with slopifc.open_for_edit(bent_path) as model:
+        with pytest.raises(slopifc.IfcEditError):
+            model.execute_bim_command("update_wall", {"wall_id": w.id(), "height": 3.5})
+
+
+def test_round2_centered_foreign_wall_height_preserves_socket_x(tmp_path):
+    """Round-2 #2: height edit on a centered (X=-2..2) foreign wall preserves local X origin and socket X."""
+    with slopifc.create("IFC4") as model:
+        at = model.bootstrap("P", spatial={"site": "S", "building": "B", "storey": "G"}).created_ids.bootstrap
+        storey_at = Ref(model.by_id(int(at.storey)).ObjectPlacement.id)
+        with model.transaction() as tx:
+            new = lambda kind, *a: Ref(tx.create_typed(kind, a))
+            root_e = lambda kind, *a: new(kind, slopifc.generate_global_id(), None, *a)
+            pt = lambda *c: new("IfcCartesianPoint", [float(v) for v in c])
+            axes = lambda *c: new("IfcAxis2Placement3D", pt(*c), None, None)
+            solid = new(
+                "IfcExtrudedAreaSolid",
+                new("IfcRectangleProfileDef", E("AREA"), None, None, 4.0, 0.4),
+                axes(0, 0.2, 0),
+                new("IfcDirection", [0.0, 0.0, 1.0]),
+                3.0,
+            )
+            line = new("IfcPolyline", [pt(-2, 0), pt(2, 0)])
+            place = new("IfcLocalPlacement", storey_at, axes(0, 0, 0))
+            shape = new(
+                "IfcProductDefinitionShape",
+                None,
+                None,
+                [
+                    new("IfcShapeRepresentation", Ref(at.axis_context), "Axis", "Curve2D", [line]),
+                    new("IfcShapeRepresentation", Ref(at.body_context), "Body", "SweptSolid", [solid]),
+                ],
+            )
+            wall = root_e("IfcWall", "Centered", None, None, place, shape, None, E("SOLIDWALL"))
+            socket = root_e("IfcOutlet", "Socket", None, None, new("IfcLocalPlacement", place, axes(1, 0.4, 0.3)), None, None, None)
+            root_e("IfcRelContainedInSpatialStructure", None, None, [wall, socket], Ref(at.storey))
+
+        model.execute_bim_command("update_wall", {"wall_id": wall, "height": 3.5})
+        out = tmp_path / "centered_x.ifc"
+        model.save(out)
+    _validate_ifc(out)
+    f = ifcopenshell.open(str(out))
+    w = f.by_type("IfcWall")[0]
+    so = f.by_type("IfcOutlet")[0]
+    settings = ifcopenshell.geom.settings()
+    settings.set("use-world-coords", True)
+    v = np.array(ifcopenshell.geom.create_shape(settings, w).geometry.verts).reshape(-1, 3)
+    assert float(v[:, 0].min()) == pytest.approx(-2.0, abs=1e-6)
+    assert float(v[:, 0].max()) == pytest.approx(2.0, abs=1e-6)
+    assert float(v[:, 2].max()) == pytest.approx(3.5, abs=1e-6)
+    assert ifcopenshell.util.placement.get_local_placement(w.ObjectPlacement)[:3, 3] == pytest.approx([0.0, 0.0, 0.0], abs=1e-6)
+    assert ifcopenshell.util.placement.get_local_placement(so.ObjectPlacement)[:3, 3] == pytest.approx([1.0, 0.4, 0.3], abs=1e-6)
+
+
+def test_round2_t_stem_thickening_conflict_and_66_stems(tmp_path):
+    """Round-2 #3 & #4: thickening T-stem rejects overlapping footprints; >64 T-stems all update."""
+    for mode in ("l_miter", "l_butt"):
+        for side in ("corner", "stem"):
+            with slopifc.create("IFC4") as model:
+                at = model.bootstrap("P", spatial={"site": "S", "building": "B", "storey": "G"}).created_ids.bootstrap
+                do = lambda cmd, **kw: model.execute_bim_command(cmd, kw).output
+                w = lambda n, s, e: do("create_straight_wall", storey_id=Ref(at.storey), start=s, end=e, base_z=0, thickness=0.3, height=12.0, name=n)["wall_id"]
+                a, b, d = w("A", (0, 0), (5, 0)), w("B", (5, 0), (5, 4)), w("D", (4.65, 0), (4.65, 3))
+                do("join_walls", wall_a_id=a, wall_b_id=b, mode=mode)
+                do("join_walls", wall_a_id=a, wall_b_id=d, mode="t_butt")
+                rev = model.get_revision()
+                with pytest.raises(slopifc.IfcEditError):
+                    do("update_wall", wall_id=b if side == "corner" else d, thickness=1.0)
+                assert model.get_revision() == rev
+
+    with slopifc.create("IFC4") as model:
+        at = model.bootstrap("P", spatial={"site": "S", "building": "B", "storey": "G"}).created_ids.bootstrap
+        do = lambda cmd, **kw: model.execute_bim_command(cmd, kw).output
+        host = do("create_straight_wall", storey_id=Ref(at.storey), start=(0, 0), end=(70, 0), base_z=0, thickness=0.3, height=3, name="Host")["wall_id"]
+        stems = []
+        for idx in range(66):
+            x = float(idx + 2)
+            sid = do("create_straight_wall", storey_id=Ref(at.storey), start=(x, 0), end=(x, 3), base_z=0, thickness=0.2, height=3, name=f"S{idx}")["wall_id"]
+            do("join_walls", wall_a_id=host, wall_b_id=sid, mode="t_butt")
+            stems.append(sid)
+        do("update_wall", wall_id=host, thickness=0.5)
+        for sid in stems:
+            assert model.execute_bim_query("recognize_wall", sid)["start_local"][1] == pytest.approx(0.25, abs=1e-6)
+        out = tmp_path / "stems66.ifc"
+        model.save(out)
+    _validate_ifc(out)
+
+
+def test_round2_remove_product_shared_rep_solid_point_and_style(tmp_path):
+    """Round-2 #5: remove_product copy-on-writes shared PDS/solid/point and preserves styles/clips/T-joints."""
+    settings = ifcopenshell.geom.settings()
+    settings.set("use-world-coords", True)
+
+    for mode in ("clipped", "tee", "style", "shared", "inner", "point"):
+        with slopifc.create("IFC4") as model:
+            at = model.bootstrap("P", spatial={"site": "S", "building": "B", "storey": "G"}).created_ids.bootstrap
+            do = lambda cmd, **kw: model.execute_bim_command(cmd, kw).output
+            w = lambda n, s, e: do("create_straight_wall", storey_id=Ref(at.storey), start=s, end=e, base_z=0, thickness=0.3, height=12.0, name=n)["wall_id"]
+            a, b, c = w("A", (0, 0), (5, 0)), w("B", (5, 0), (5, 4)), w("C", (5, 4), (0, 4))
+            do("join_walls", wall_a_id=a, wall_b_id=b)
+            do("join_walls", wall_a_id=b, wall_b_id=c)
+            if mode == "clipped":
+                r = do("create_gable_roof", storey_id=Ref(at.storey), ridge_start=(5, -1), ridge_end=(5, 5), span=4, eave_z=2.5, thickness=0.2, pitch_radians=0.4, name="G")["wall_id"]
+                do("clip_wall_to_roof", wall_id=b, roof_id=r)
+            if mode == "tee":
+                d = w("D", (5, 1), (8, 1))
+                do("join_walls", wall_a_id=b, wall_b_id=d, mode="t_butt")
+            in_path = tmp_path / f"del_{mode}.ifc"
+            model.save(in_path)
+
+        f = ifcopenshell.open(str(in_path))
+        wb = f.by_id(int(b))
+        body = next(r for r in wb.Representation.Representations if r.RepresentationIdentifier == "Body")
+        item = body.Items[0]
+        other = None
+        si = None
+        layer = None
+        ref_poly = None
+        orig_pt = None
+        if mode in ("shared", "inner", "point"):
+            pl = f.createIfcLocalPlacement(wb.ObjectPlacement.PlacementRelTo, f.createIfcAxis2Placement3D(f.createIfcCartesianPoint((10.0, 10.0, 0.0))))
+            rep = wb.Representation
+            if mode == "inner":
+                r = f.createIfcShapeRepresentation(body.ContextOfItems, "Body", "SweptSolid", [item])
+                rep = f.createIfcProductDefinitionShape(None, None, [r])
+            if mode == "point":
+                pt_ent = item.SweptArea.OuterCurve.Points[0]
+                orig_pt = pt_ent.Coordinates
+                ref_poly = f.createIfcPolyline([pt_ent, f.createIfcCartesianPoint((10.0, 10.0))])
+            else:
+                other = f.create_entity("IfcWall", GlobalId=ifcopenshell.guid.new(), ObjectPlacement=pl, Representation=rep)
+                rel = f.by_type("IfcRelContainedInSpatialStructure")[0]
+                rel.RelatedElements = rel.RelatedElements + (other,)
+        if mode == "style":
+            col = f.createIfcColourRgb(None, 0.2, 0.3, 0.4)
+            sh = f.createIfcSurfaceStyleShading(col, None)
+            st = f.createIfcSurfaceStyle("styled", "BOTH", [sh])
+            si = f.createIfcStyledItem(item, [st], None)
+            layer = f.createIfcPresentationLayerAssignment("layer", None, [body], None)
+        f.write(str(in_path))
+
+        other_before = (
+            np.array(ifcopenshell.geom.create_shape(settings, f.by_id(other.id())).geometry.verts).reshape(-1, 3)
+            if other is not None
+            else None
+        )
+        out_path = tmp_path / f"after_del_{mode}.ifc"
+        with slopifc.open_for_edit(in_path) as model:
+            before_db = model.execute_bim_query("recognize_wall_details", b)
+            model.remove_product(a)
+            after_db = model.execute_bim_query("recognize_wall_details", b)
+            assert after_db["start_skew"] == pytest.approx(0.0)
+            assert after_db["end_skew"] == pytest.approx(-0.15)
+            if mode == "clipped":
+                assert after_db["clip_count"] == 2
+            model.save(out_path)
+            model.undo()
+            assert model.execute_bim_query("recognize_wall_details", b)["start_skew"] == pytest.approx(before_db["start_skew"])
+            model.redo()
+            assert model.execute_bim_query("recognize_wall_details", b)["start_skew"] == pytest.approx(0.0)
+
+        _validate_ifc(out_path)
+        g = ifcopenshell.open(str(out_path))
+        vb = np.array(ifcopenshell.geom.create_shape(settings, g.by_id(int(b))).geometry.verts).reshape(-1, 3)
+        assert float(vb[:, 1].min()) == pytest.approx(0.0, abs=1e-6)
+        if other is not None:
+            other_after = np.array(ifcopenshell.geom.create_shape(settings, g.by_id(other.id())).geometry.verts).reshape(-1, 3)
+            assert np.allclose(other_before, other_after)
+        if mode == "style":
+            assert g.by_id(si.id()).Item.id() == item.id()
+            assert g.by_id(layer.id()).AssignedItems[0].id() == body.id()
+        if mode == "point":
+            assert g.by_id(ref_poly.id()).Points[0].Coordinates == orig_pt
+
+
+def test_round2_gable_wall_leaves_roof_and_returns_reclips(tmp_path):
+    """Round-2 #7: moving a gable-clipped wall outside the roof footprint and back preserves both slopes."""
+    settings = ifcopenshell.geom.settings()
+    settings.set("use-world-coords", True)
+
+    with slopifc.create("IFC4") as model:
+        at = model.bootstrap("P", spatial={"site": "S", "building": "B", "storey": "G"}).created_ids.bootstrap
+        do = lambda cmd, **kw: model.execute_bim_command(cmd, kw).output
+        roof = do(
+            "create_gable_roof",
+            storey_id=Ref(at.storey),
+            ridge_start=(0, 0),
+            ridge_end=(5, 0),
+            span=4,
+            eave_z=2.5,
+            thickness=0.2,
+            pitch_radians=0.4,
+            name="G",
+        )["wall_id"]
+        wall = do("create_straight_wall", storey_id=Ref(at.storey), start=(0, -1), end=(9, -1), base_z=0, thickness=0.2, height=3.0, name="W")["wall_id"]
+        do("clip_wall_to_roof", wall_id=wall, roof_id=roof)
+        do("update_wall", wall_id=wall, height=8.0)
+
+        for idx, (y, expect_clips, expect_under_z) in enumerate([(-1, 2, 2.965073), (1, 2, 2.965073), (3, 0, 8.0), (-1, 2, 2.965073)]):
+            do("update_wall", wall_id=wall, start=(0, y), end=(9, y))
+            assert model.execute_bim_query("recognize_wall_details", wall)["clip_count"] == expect_clips
+            out = tmp_path / f"gable_move_{idx}.ifc"
+            model.save(out)
+            _validate_ifc(out)
+            f = ifcopenshell.open(str(out))
+            assert len(f.by_type("IfcPolygonalBoundedHalfSpace")) == 2
+            vi = np.array(ifcopenshell.geom.create_shape(settings, f.by_id(int(wall))).geometry.verts).reshape(-1, 3)
+            assert float(vi[vi[:, 0] < 4.9, 2].max()) == pytest.approx(expect_under_z, abs=1e-4)
+            assert float(vi[:, 2].max()) == pytest.approx(8.0, abs=1e-4)
+            with slopifc.open(out) as rd:
+                geom = rd.prepare_geometry()
+                vs = np.vstack(
+                    [
+                        geom.instance_mesh(i).vertices.copy()
+                        for i, r in enumerate(geom.instances.entity_indices)
+                        if int(geom.entities.express_ids[int(r)]) == int(wall)
+                    ]
+                )
+                assert float(vs[vs[:, 0] < 4.9, 2].max()) == pytest.approx(expect_under_z, abs=1e-4)
+                assert float(vs[:, 2].max()) == pytest.approx(8.0, abs=1e-4)
