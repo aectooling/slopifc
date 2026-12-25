@@ -131,6 +131,7 @@ export interface WasmAbiExports {
   slopifc_wasm_edit_live_batch_stats?: (handle: number, out: number) => number
   slopifc_wasm_edit_live_admission?: (handle: number, pin: number, owner: bigint, out: number) => number
   slopifc_wasm_edit_live_reset?: (handle: number) => number
+  slopifc_wasm_edit_live_curve_quality?: (handle: number, mode: number, chordErrorMetres: number, maxAngleRadians: number, maxSegments: number) => number
   slopifc_wasm_edit_live_batch_descriptor?: (batch: number, out: number) => number
   slopifc_wasm_edit_live_batch_chunk?: (batch: number, kind: number, index: number, out: number) => number
   slopifc_wasm_edit_live_close_batch?: (batch: number) => number

@@ -2798,6 +2798,25 @@ export function createWasmRawApi(
     configureCurveQuality(handle: number, chordErrorMetres: number, maxAngleRadians: number, maxSegments: number) {
       check(requiredExport('slopifc_wasm_curve_quality')(handle, chordErrorMetres, maxAngleRadians, maxSegments))
     },
+    supportsLiveCurveQuality(): boolean {
+      return typeof exports.slopifc_wasm_edit_live_curve_quality === 'function'
+    },
+    configureLiveCurveQuality(
+      handle: number,
+      quality: { chordErrorMetres: number; maxAngleRadians: number; maxSegments: number } | null | 'inherit',
+    ) {
+      const call = exports.slopifc_wasm_edit_live_curve_quality
+      if (typeof call !== 'function') {
+        throw new IfcAbiError('WASM module does not support live curve quality configuration')
+      }
+      if (quality === 'inherit') {
+        check(call(handle, 2, 0, 0, 0))
+      } else if (quality === null) {
+        check(call(handle, 0, 0, 0, 0))
+      } else {
+        check(call(handle, 1, quality.chordErrorMetres, quality.maxAngleRadians, quality.maxSegments))
+      }
+    },
     geometryReport(handle: number): import('../core/geometry-report.js').GeometryReport | undefined {
       check(requiredExport('slopifc_wasm_geometry_report')(handle, scratchPtr))
       const json = readStringSpan()

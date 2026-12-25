@@ -276,3 +276,52 @@ test "failed eager slopifc_wasm_edit_prepare reclaims unpublished index runs" {
     try t.expectEqual(@as(usize, 0), prepared.arena.chunks.items.len);
     try t.expectEqual(@as(usize, 0), prepared.arena.retainedBytes());
 }
+
+test "live curve quality override works across states without mutating prepare quality" {
+    const live = @import("live_exports.zig");
+    const models = @import("model.zig");
+    const prepare = @import("prepare_exports.zig");
+    const geom_source = @embedFile("../testing/geometry.ifc.txt");
+
+    // Open model: live curve quality does not block metadata-only prepare().
+    {
+        const h = try helpers.openTestModel(geom_source);
+        defer _ = s.slopifc_wasm_close(h);
+
+        try t.expectEqual(@backingInt(types.Status.invalid_argument), live.slopifc_wasm_edit_live_curve_quality(h, 3, 0, 0, 0));
+        try t.expectEqual(@backingInt(types.Status.invalid_argument), live.slopifc_wasm_edit_live_curve_quality(h, 1, 0, 0.35, 64));
+        try t.expectEqual(0, live.slopifc_wasm_edit_live_curve_quality(h, 1, 0.0005, 0.35, 4096));
+        const model = models.active.?;
+        try t.expect(model.curve_quality_options == null);
+        const state = live.liveOf(model.edit_abi.?).?;
+        try t.expectEqual(@as(f64, 0.0005), live.curveQuality(model, state).?.chord_error_metres);
+
+        // Metadata-only prepare still succeeds because model.curve_quality_options is untouched.
+        try t.expectEqual(0, prepare.slopifc_wasm_prepare(h, prepare.prepare_flag_metadata));
+
+        // While sealed, live curve quality can switch to legacy (0), adaptive (1), or inherit (2).
+        try t.expectEqual(0, live.slopifc_wasm_edit_live_curve_quality(h, 0, 0, 0, 0));
+        try t.expect(live.curveQuality(model, state) == null);
+        try t.expectEqual(0, live.slopifc_wasm_edit_live_curve_quality(h, 1, 0.002, 0.2, 128));
+        try t.expectEqual(@as(f64, 0.002), live.curveQuality(model, state).?.chord_error_metres);
+        try t.expectEqual(0, live.slopifc_wasm_edit_live_curve_quality(h, 2, 0, 0, 0));
+        try t.expect(live.curveQuality(model, state) == null);
+    }
+
+    // prepare() curve quality is preserved across slopifc_wasm_edit_enter().
+    {
+        const h = try helpers.openTestModel(geom_source);
+        defer _ = s.slopifc_wasm_close(h);
+        const flags = prepare.prepare_flag_render | prepare.prepare_flag_scope_building | prepare.prepare_flag_coordinate_to_origin;
+        try t.expectEqual(0, prepare.slopifc_wasm_curve_quality(h, 0.0005, 0.35, 4096));
+        try t.expectEqual(0, prepare.slopifc_wasm_prepare(h, flags));
+        try t.expectEqual(0, prepare.slopifc_wasm_edit_enter(h, 0));
+        const model = models.active.?;
+        try t.expectEqual(@as(f64, 0.0005), model.curve_quality_options.?.chord_error_metres);
+        try t.expectEqual(0, live.slopifc_wasm_edit_live_curve_quality(h, 0, 0, 0, 0));
+        const state = live.liveOf(model.edit_abi.?).?;
+        try t.expect(live.curveQuality(model, state) == null);
+        try t.expectEqual(0, live.slopifc_wasm_edit_live_curve_quality(h, 2, 0, 0, 0));
+        try t.expectEqual(@as(f64, 0.0005), live.curveQuality(model, state).?.chord_error_metres);
+    }
+}
