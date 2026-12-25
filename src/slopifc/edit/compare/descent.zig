@@ -472,6 +472,8 @@ pub const Descent = struct {
         }
     };
 
+    const MatchedPair = struct { l: []const u8, r: []const u8 };
+
     const max_bipartite: usize = 64;
     const Edge = enum(u8) { unknown, equal, within, changed, unresolved };
 
@@ -525,8 +527,7 @@ pub const Descent = struct {
         }
         // Merge: complete matched members pair in canonical order; incomplete
         // or unmatched members stay as leftovers.
-        const Matched = struct { l: []const u8, r: []const u8 };
-        var matched: std.ArrayList(Matched) = .empty;
+        var matched: std.ArrayList(MatchedPair) = .empty;
         defer matched.deinit(self.scratch);
         var ls: std.ArrayList(Member) = .empty;
         defer ls.deinit(self.scratch);
@@ -574,20 +575,9 @@ pub const Descent = struct {
                     const outcome = try self.value(a, b, length, false);
                     if (outcome.verdict == .unresolved and outcome.reason == .tolerance_unresolved) return outcome;
                     if (outcome.verdict == .changed) {
-                        if (self.tolerance > 0) {
+                        if (self.tolerance > 0 and total > 1) {
                             self.labels.?.rollback(label_mark);
-                            var all_l: std.ArrayList(Member) = .empty;
-                            defer all_l.deinit(self.scratch);
-                            var all_r: std.ArrayList(Member) = .empty;
-                            defer all_r.deinit(self.scratch);
-                            try collectMembers(self.scratch, lv.inner, total, &all_l);
-                            try collectMembers(self.scratch, rv.inner, total, &all_r);
-                            const witness = try self.tryTopologySourceWitness(all_l.items, all_r.items, lv, rv, length);
-                            if (witness.verdict == .equal or witness.verdict == .within) {
-                                keep_labels = true;
-                                return witness;
-                            }
-                            if (witness.verdict == .unresolved and witness.reason == .tolerance_unresolved) return witness;
+                            return self.recheckExactTopology(lv, rv, total, matched.items, length, outcome, &keep_labels);
                         }
                         return outcome;
                     }
@@ -706,6 +696,45 @@ pub const Descent = struct {
         return witness;
     }
 
+    /// Reconsider an all-exact topology multiset (`lcount == 0`, `!tie`,
+    /// `total > 1`) whose canonical exact-digest pairing hit a label conflict
+    /// under active numeric tolerance. Only returns `.changed` if the exact-
+    /// digest bijection is proved unique even under standalone tolerance (no
+    /// member can match any non-partner member standalone).
+    fn recheckExactTopology(self: *Descent, lv: lazy.Value, rv: lazy.Value, total: usize, matched: []const MatchedPair, length: bool, exact_outcome: Outcome, keep_labels: *bool) anyerror!Outcome {
+        var all_l: std.ArrayList(Member) = .empty;
+        defer all_l.deinit(self.scratch);
+        try collectMembers(self.scratch, lv.inner, total, &all_l);
+
+        var all_r: std.ArrayList(Member) = .empty;
+        defer all_r.deinit(self.scratch);
+        try collectMembers(self.scratch, rv.inner, total, &all_r);
+
+        const witness = try self.tryTopologySourceWitness(all_l.items, all_r.items, lv, rv, length);
+        if (witness.verdict == .equal or witness.verdict == .within) {
+            keep_labels.* = true;
+            return witness;
+        }
+        if (witness.verdict == .unresolved) return witness;
+
+        if (total > max_bipartite) return .{ .verdict = .unresolved, .reason = .topology_unresolved };
+
+        const saved = self.labels;
+        self.labels = null;
+        defer self.labels = saved;
+        for (matched, 0..) |p_pair, p| {
+            const a = lazy.scan(p_pair.l) orelse continue;
+            for (matched, 0..) |q_pair, q| {
+                if (p == q) continue;
+                const b = lazy.scan(q_pair.r) orelse continue;
+                const outcome = try self.value(a, b, length, false);
+                if (outcome.verdict == .unresolved) return outcome;
+                if (outcome.verdict != .changed) return .{ .verdict = .unresolved, .reason = .topology_unresolved };
+            }
+        }
+        return exact_outcome;
+    }
+
     /// Recheck the full multiset (including previously cancelled exact pairs)
     /// when active numeric tolerance may admit a bijection across cancelled
     /// members (e.g. `[1.000000, 1.000008]` vs `[1.000008, 1.000016]`).
@@ -727,12 +756,12 @@ pub const Descent = struct {
                 keep_labels.* = true;
                 return witness;
             }
-            if (witness.verdict == .unresolved and witness.reason == .tolerance_unresolved) return witness;
+            if (witness.verdict == .unresolved) return witness;
             if (tie) return .{ .verdict = .unresolved, .reason = .topology_unresolved };
 
             // Otherwise test order-independent standalone disproof across all
             // leftovers against the full opposite set.
-            var first_unresolved: ?Outcome = if (witness.verdict == .unresolved) witness else null;
+            var first_unresolved: ?Outcome = null;
             const saved = self.labels;
             self.labels = null;
             defer self.labels = saved;
@@ -868,36 +897,43 @@ pub const Descent = struct {
 
         // Inside a shared topology scope, standalone comparisons ignore
         // cross-member sharing so they cannot prove equality, but they can
-        // prove inequality: if one leftover cannot match any opposite
-        // leftover even standalone, no bijection can exist.
+        // prove inequality: scan every leftover on both sides (starting at
+        // `fi` for fast disproof) so classification is independent of source
+        // order.
         if (self.labels != null) {
+            if (fail_outcome.verdict == .unresolved) return fail_outcome;
             if (tie) return .{ .verdict = .unresolved, .reason = .topology_unresolved };
+            var first_unresolved: ?Outcome = null;
             const saved = self.labels;
             self.labels = null;
             defer self.labels = saved;
-            const fa = lazy.scan(ls[fi].text) orelse return self.changed(lv.text, rv.text);
-            var diag_edge: Edge = .unknown;
-            var left_possible = false;
-            for (0..k) |step| {
-                const j = (fi + step) % k;
-                const b = lazy.scan(rs[j].text) orelse return self.changed(lv.text, rv.text);
-                const outcome = try self.value(fa, b, length, false);
-                if (outcome.verdict == .unresolved and outcome.reason == .tolerance_unresolved) return outcome;
-                if (j == fi) diag_edge = edgeOf(outcome);
-                if (outcome.verdict != .changed) {
-                    left_possible = true;
-                    break;
-                }
-            }
-            if (!left_possible) return self.changed(lv.text, rv.text);
-            if (diag_edge == .changed) {
-                const fb = lazy.scan(rs[fi].text) orelse return self.changed(lv.text, rv.text);
-                var right_possible = false;
-                for (ls, 0..) |x, i| {
-                    if (i == fi) continue;
-                    const a = lazy.scan(x.text) orelse return self.changed(lv.text, rv.text);
-                    const outcome = try self.value(a, fb, length, false);
+            for (0..k) |lstep| {
+                const i = (fi + lstep) % k;
+                const a = lazy.scan(ls[i].text) orelse return self.changed(lv.text, rv.text);
+                var left_possible = false;
+                for (0..k) |rstep| {
+                    const j = (i + rstep) % k;
+                    const b = lazy.scan(rs[j].text) orelse return self.changed(lv.text, rv.text);
+                    const outcome = try self.value(a, b, length, false);
                     if (outcome.verdict == .unresolved and outcome.reason == .tolerance_unresolved) return outcome;
+                    if (outcome.verdict == .unresolved and first_unresolved == null) first_unresolved = outcome;
+                    if (outcome.verdict != .changed) {
+                        left_possible = true;
+                        break;
+                    }
+                }
+                if (!left_possible) return self.changed(lv.text, rv.text);
+            }
+            for (0..k) |rstep| {
+                const j = (fi + rstep) % k;
+                const b = lazy.scan(rs[j].text) orelse return self.changed(lv.text, rv.text);
+                var right_possible = false;
+                for (0..k) |lstep| {
+                    const i = (j + lstep) % k;
+                    const a = lazy.scan(ls[i].text) orelse return self.changed(lv.text, rv.text);
+                    const outcome = try self.value(a, b, length, false);
+                    if (outcome.verdict == .unresolved and outcome.reason == .tolerance_unresolved) return outcome;
+                    if (outcome.verdict == .unresolved and first_unresolved == null) first_unresolved = outcome;
                     if (outcome.verdict != .changed) {
                         right_possible = true;
                         break;
@@ -905,7 +941,7 @@ pub const Descent = struct {
                 }
                 if (!right_possible) return self.changed(lv.text, rv.text);
             }
-            return .{ .verdict = .unresolved, .reason = .topology_unresolved };
+            return first_unresolved orelse Outcome{ .verdict = .unresolved, .reason = .topology_unresolved };
         }
 
         // Outside topology scopes: allocate the compatibility grid only when k
@@ -1930,8 +1966,10 @@ test "compare (#143 round-2 review): exact topology cancellation under tolerance
     }
 
     // 2. Depth exhaustion on redirected shared vertex (from.ifc vs redirected.ifc):
-    //    depth=8 must report partial/unresolved (never silently unchanged), while
-    //    depth=9 and default depth=192 report complete/changed.
+    //    depth=8 must report partial/unresolved (never silently unchanged). At
+    //    default tol=1e-5 the 9 um faces are mutually within tolerance, so the
+    //    all-exact topology check stays conservatively unresolved; at tol=0 (or
+    //    with well-separated 1 m faces at tol=1e-5) it proves changed.
     {
         const redirected = try buildSurface(a, .{ .z915 = "3.000001", .items = "#910,#901", .redirect_v31 = true });
         defer a.free(redirected);
@@ -1943,14 +1981,30 @@ test "compare (#143 round-2 review): exact topology cancellation under tolerance
         try t.expectEqual(types.ProductStatus.unresolved, at_8.products.items[0].status);
         try t.expect(at_8.products.items[0].reasons.contains(.over_budget));
 
-        for ([_]u32{ 9, 192 }) |depth| {
-            const res = try MultiItemTest.comparePair(a, from_src, redirected, .{ .limits = .{ .depth = depth } });
-            defer res.destroy();
-            try t.expectEqual(MultiItemTest.result_mod.Status.complete, res.status);
-            try t.expectEqual(@as(usize, 1), res.products.items.len);
-            try t.expectEqual(types.ProductStatus.changed, res.products.items[0].status);
-            try t.expectEqual(@as(u32, 1), res.products.items[0].counts[@backingInt(types.Category.representation)]);
-        }
+        const at_192 = try MultiItemTest.comparePair(a, from_src, redirected, .{ .limits = .{ .depth = 192 } });
+        defer at_192.destroy();
+        try t.expectEqual(@as(usize, 1), at_192.products.items.len);
+        try t.expectEqual(types.ProductStatus.unresolved, at_192.products.items[0].status);
+        try t.expect(at_192.products.items[0].reasons.contains(.topology_unresolved));
+
+        const exact = try MultiItemTest.comparePair(a, from_src, redirected, .{ .geometry_tolerance_metres = 0 });
+        defer exact.destroy();
+        try t.expectEqual(MultiItemTest.result_mod.Status.complete, exact.status);
+        try t.expectEqual(@as(usize, 1), exact.products.items.len);
+        try t.expectEqual(types.ProductStatus.changed, exact.products.items[0].status);
+        try t.expectEqual(@as(u32, 1), exact.products.items[0].counts[@backingInt(types.Category.representation)]);
+
+        // Well-separated faces (beyond 1e-5 of each other) prove changed at tol=1e-5.
+        const wide_from = try buildSurface(a, .{ .x2 = "2.000000", .x3 = "3.000000", .x4 = "4.000000" });
+        defer a.free(wide_from);
+        const wide_redir = try buildSurface(a, .{ .x2 = "2.000000", .x3 = "3.000000", .x4 = "4.000000", .z915 = "3.000001", .items = "#910,#901", .redirect_v31 = true });
+        defer a.free(wide_redir);
+        const wide_res = try MultiItemTest.comparePair(a, wide_from, wide_redir, .{});
+        defer wide_res.destroy();
+        try t.expectEqual(MultiItemTest.result_mod.Status.complete, wide_res.status);
+        try t.expectEqual(@as(usize, 1), wide_res.products.items.len);
+        try t.expectEqual(types.ProductStatus.changed, wide_res.products.items[0].status);
+        try t.expectEqual(@as(u32, 1), wide_res.products.items[0].counts[@backingInt(types.Category.representation)]);
     }
 }
 
@@ -2015,5 +2069,244 @@ test "compare (#143 round-2 review): large-set classification (n > 64) is indepe
         try t.expectEqual(@as(usize, 1), res.products.items.len);
         try t.expectEqual(types.ProductStatus.changed, res.products.items[0].status);
         try t.expectEqual(@as(u32, 1), res.products.items[0].counts[@backingInt(types.Category.representation)]);
+    }
+}
+
+test "compare (#143 round-3 review): all-exact topology permutations, depth propagation, and large shared-topology order independence" {
+    const t = std.testing;
+    const a = t.allocator;
+
+    const buildRing = struct {
+        fn make(alloc: std.mem.Allocator, offset: usize, face_order: [4][]const u8) ![]u8 {
+            const pts = [4][2][]const u8{
+                .{ "1.000000", "0.000000" },
+                .{ "1.000008", "0.000000" },
+                .{ "1.000008", "0.000008" },
+                .{ "1.000000", "0.000008" },
+            };
+            const p0 = pts[(0 + offset) % 4];
+            const p1 = pts[(1 + offset) % 4];
+            const p2 = pts[(2 + offset) % 4];
+            const p3 = pts[(3 + offset) % 4];
+            const p4 = pts[(4 + offset) % 4];
+            return std.fmt.allocPrint(alloc,
+                \\ISO-10303-21;
+                \\HEADER;
+                \\FILE_DESCRIPTION((''),'2;1');
+                \\FILE_NAME('','2026-01-01T00:00:00',(''),(''),'','','');
+                \\FILE_SCHEMA(('IFC4'));
+                \\ENDSEC;
+                \\DATA;
+                \\#1=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,(#2),#3);
+                \\#2=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#4,$);
+                \\#3=IFCUNITASSIGNMENT((#5));
+                \\#4=IFCAXIS2PLACEMENT3D(#6,$,$);
+                \\#5=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+                \\#6=IFCCARTESIANPOINT((0.,0.,0.));
+                \\#7=IFCLOCALPLACEMENT($,#4);
+                \\#20=IFCCARTESIANPOINT(({s},0.,{s}));
+                \\#30=IFCVERTEXPOINT(#20);
+                \\#21=IFCCARTESIANPOINT(({s},0.,{s}));
+                \\#31=IFCVERTEXPOINT(#21);
+                \\#22=IFCCARTESIANPOINT(({s},0.,{s}));
+                \\#32=IFCVERTEXPOINT(#22);
+                \\#23=IFCCARTESIANPOINT(({s},0.,{s}));
+                \\#33=IFCVERTEXPOINT(#23);
+                \\#24=IFCCARTESIANPOINT(({s},0.,{s}));
+                \\#34=IFCVERTEXPOINT(#24);
+                \\#40=IFCEDGE(#30,#31);
+                \\#41=IFCORIENTEDEDGE(*,*,#40,.T.);
+                \\#42=IFCEDGELOOP((#41,#101,#103));
+                \\#43=IFCFACEBOUND(#42,.T.);
+                \\#44=IFCFACE((#43));
+                \\#45=IFCEDGE(#31,#32);
+                \\#46=IFCORIENTEDEDGE(*,*,#45,.T.);
+                \\#47=IFCEDGELOOP((#46,#105,#107));
+                \\#48=IFCFACEBOUND(#47,.T.);
+                \\#49=IFCFACE((#48));
+                \\#50=IFCEDGE(#32,#33);
+                \\#51=IFCORIENTEDEDGE(*,*,#50,.T.);
+                \\#52=IFCEDGELOOP((#51,#109,#111));
+                \\#53=IFCFACEBOUND(#52,.T.);
+                \\#54=IFCFACE((#53));
+                \\#55=IFCEDGE(#33,#34);
+                \\#56=IFCORIENTEDEDGE(*,*,#55,.T.);
+                \\#57=IFCEDGELOOP((#56,#113,#115));
+                \\#58=IFCFACEBOUND(#57,.T.);
+                \\#59=IFCFACE((#58));
+                \\#900=IFCCONNECTEDFACESET(({s},{s},{s},{s}));
+                \\#60=IFCCARTESIANPOINT((0.,1.,0.));
+                \\#61=IFCVERTEXPOINT(#60);
+                \\#100=IFCEDGE(#31,#61);
+                \\#101=IFCORIENTEDEDGE(*,*,#100,.T.);
+                \\#102=IFCEDGE(#61,#30);
+                \\#103=IFCORIENTEDEDGE(*,*,#102,.T.);
+                \\#104=IFCEDGE(#32,#61);
+                \\#105=IFCORIENTEDEDGE(*,*,#104,.T.);
+                \\#106=IFCEDGE(#61,#31);
+                \\#107=IFCORIENTEDEDGE(*,*,#106,.T.);
+                \\#108=IFCEDGE(#33,#61);
+                \\#109=IFCORIENTEDEDGE(*,*,#108,.T.);
+                \\#110=IFCEDGE(#61,#32);
+                \\#111=IFCORIENTEDEDGE(*,*,#110,.T.);
+                \\#112=IFCEDGE(#34,#61);
+                \\#113=IFCORIENTEDEDGE(*,*,#112,.T.);
+                \\#114=IFCEDGE(#61,#33);
+                \\#115=IFCORIENTEDEDGE(*,*,#114,.T.);
+                \\#901=IFCFACEBASEDSURFACEMODEL((#900));
+                \\#910=IFCFACEBASEDSURFACEMODEL((#911));
+                \\#911=IFCCONNECTEDFACESET((#912));
+                \\#912=IFCFACE((#913));
+                \\#913=IFCFACEOUTERBOUND(#914,.T.);
+                \\#914=IFCPOLYLOOP((#915,#916,#917));
+                \\#915=IFCCARTESIANPOINT((0.,0.,3.000000));
+                \\#916=IFCCARTESIANPOINT((1.,0.,3.));
+                \\#917=IFCCARTESIANPOINT((0.,1.,3.));
+                \\#1000=IFCSHAPEREPRESENTATION(#2,'Body','SurfaceModel',(#901,#910));
+                \\#1001=IFCPRODUCTDEFINITIONSHAPE($,$,(#1000));
+                \\#1002=IFCDUCTFITTING('0000000000000000000002',$,'P0',$,$,#7,#1001,$,$);
+                \\ENDSEC;
+                \\END-ISO-10303-21;
+                \\
+            , .{
+                p0[0],         p0[1],         p1[0],         p1[1],
+                p2[0],         p2[1],         p3[0],         p3[1],
+                p4[0],         p4[1],         face_order[0], face_order[1],
+                face_order[2], face_order[3],
+            });
+        }
+    }.make;
+
+    const base_faces = [4][]const u8{ "#44", "#49", "#54", "#59" };
+    const ring_l = try buildRing(a, 0, base_faces);
+    defer a.free(ring_l);
+    const ring_r = try buildRing(a, 1, base_faces);
+    defer a.free(ring_r);
+
+    // 1. Depth propagation on ringL vs ringR: depths 9 and 10 must report
+    //    partial/depth_limit (never false changed); depths 11 and 192 report unchanged.
+    for ([_]u32{ 9, 10 }) |depth| {
+        const res = try MultiItemTest.comparePair(a, ring_l, ring_r, .{ .limits = .{ .depth = depth } });
+        defer res.destroy();
+        try t.expectEqual(MultiItemTest.result_mod.Status.partial, res.status);
+        try t.expectEqual(@as(usize, 1), res.products.items.len);
+        try t.expectEqual(types.ProductStatus.unresolved, res.products.items[0].status);
+        try t.expectEqualStrings("depth_limit", res.coverage[@backingInt(types.Category.representation)].reason);
+    }
+    for ([_]u32{ 11, 192 }) |depth| {
+        const res = try MultiItemTest.comparePair(a, ring_l, ring_r, .{ .limits = .{ .depth = depth } });
+        defer res.destroy();
+        try t.expectEqual(MultiItemTest.result_mod.Status.complete, res.status);
+        try t.expectEqual(@as(usize, 0), res.products.items.len);
+    }
+
+    // 2. All 24 face permutations of ringR vs ringL: identity is unchanged,
+    //    all other 23 permutations stay conservatively unresolved (never false changed).
+    var perm_count: usize = 0;
+    for (0..4) |p0| for (0..4) |p1| {
+        if (p1 == p0) continue;
+        for (0..4) |p2| {
+            if (p2 == p0 or p2 == p1) continue;
+            for (0..4) |p3| {
+                if (p3 == p0 or p3 == p1 or p3 == p2) continue;
+                perm_count += 1;
+                const perm_src = try buildRing(a, 1, .{ base_faces[p0], base_faces[p1], base_faces[p2], base_faces[p3] });
+                defer a.free(perm_src);
+                const res = try MultiItemTest.comparePair(a, ring_l, perm_src, .{});
+                defer res.destroy();
+                if (p0 == 0 and p1 == 1 and p2 == 2 and p3 == 3) {
+                    try t.expectEqual(MultiItemTest.result_mod.Status.complete, res.status);
+                    try t.expectEqual(@as(usize, 0), res.products.items.len);
+                } else {
+                    try t.expectEqual(@as(usize, 1), res.products.items.len);
+                    try t.expectEqual(types.ProductStatus.unresolved, res.products.items[0].status);
+                    try t.expect(res.products.items[0].reasons.contains(.topology_unresolved));
+                }
+            }
+        }
+    };
+    try t.expectEqual(@as(usize, 24), perm_count);
+
+    // 3. Large shared-topology fan (65 and 70 faces) with unmatched last face:
+    //    both unswapped and first-two-swapped orderings prove changed.
+    const buildFan = struct {
+        fn make(alloc: std.mem.Allocator, n: usize, edited: bool, swap_first_two: bool) ![]u8 {
+            var out: std.Io.Writer.Allocating = .init(alloc);
+            errdefer out.deinit();
+            const w = &out.writer;
+            try w.writeAll(
+                \\ISO-10303-21;
+                \\HEADER;
+                \\FILE_DESCRIPTION((''),'2;1');
+                \\FILE_NAME('','2026-01-01T00:00:00',(''),(''),'','','');
+                \\FILE_SCHEMA(('IFC4'));
+                \\ENDSEC;
+                \\DATA;
+                \\#1=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,(#2),#3);
+                \\#2=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#4,$);
+                \\#3=IFCUNITASSIGNMENT((#5));
+                \\#4=IFCAXIS2PLACEMENT3D(#6,$,$);
+                \\#5=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+                \\#6=IFCCARTESIANPOINT((0.,0.,0.));
+                \\#7=IFCLOCALPLACEMENT($,#4);
+                \\#60=IFCCARTESIANPOINT((0.,1.,0.));
+                \\#61=IFCVERTEXPOINT(#60);
+                \\
+            );
+            const frac: []const u8 = if (edited) "000001" else "000000";
+            for (0..n + 1) |i| {
+                const x: usize = if (edited and i == n) 299 else i + 1;
+                try w.print("#{d}=IFCCARTESIANPOINT(({d}.{s},0.,0.));\n#{d}=IFCVERTEXPOINT(#{d});\n", .{ 100 + i, x, frac, 200 + i, 100 + i });
+            }
+            for (0..n) |i| {
+                const j: usize = 10000 + 10 * i;
+                const vs = [4]usize{ 200 + i, 201 + i, 61, 200 + i };
+                for (0..3) |k| {
+                    const b = j + 2 * k;
+                    try w.print("#{d}=IFCEDGE(#{d},#{d});\n#{d}=IFCORIENTEDEDGE(*,*,#{d},.T.);\n", .{ b, vs[k], vs[k + 1], b + 1, b });
+                }
+                try w.print("#{d}=IFCEDGELOOP((#{d},#{d},#{d}));\n#{d}=IFCFACEBOUND(#{d},.T.);\n#{d}=IFCFACE((#{d}));\n", .{ j + 6, j + 1, j + 3, j + 5, j + 7, j + 6, j + 8, j + 7 });
+            }
+            try w.writeAll("#900=IFCCONNECTEDFACESET((");
+            for (0..n) |idx| {
+                const i = if (swap_first_two and idx == 0) 1 else if (swap_first_two and idx == 1) 0 else idx;
+                if (idx != 0) try w.writeByte(',');
+                try w.print("#{d}", .{10000 + 10 * i + 8});
+            }
+            try w.print(
+                \\));
+                \\#901=IFCFACEBASEDSURFACEMODEL((#900));
+                \\#910=IFCFACEBASEDSURFACEMODEL((#911));
+                \\#911=IFCCONNECTEDFACESET((#912));
+                \\#912=IFCFACE((#913));
+                \\#913=IFCFACEOUTERBOUND(#914,.T.);
+                \\#914=IFCPOLYLOOP((#915,#916,#917));
+                \\#915=IFCCARTESIANPOINT((0.,0.,3.{s}));
+                \\#916=IFCCARTESIANPOINT((1.,0.,3.));
+                \\#917=IFCCARTESIANPOINT((0.,1.,3.));
+                \\#1000=IFCSHAPEREPRESENTATION(#2,'Body','SurfaceModel',(#901,#910));
+                \\#1001=IFCPRODUCTDEFINITIONSHAPE($,$,(#1000));
+                \\#1002=IFCDUCTFITTING('0000000000000000000002',$,'P0',$,$,#7,#1001,$,$);
+                \\ENDSEC;
+                \\END-ISO-10303-21;
+                \\
+            , .{frac});
+            return out.toOwnedSlice();
+        }
+    }.make;
+
+    for ([_]usize{ 65, 70 }) |n| {
+        const fan0 = try buildFan(a, n, false, false);
+        defer a.free(fan0);
+        for ([_]bool{ false, true }) |swapped| {
+            const fan_edit = try buildFan(a, n, true, swapped);
+            defer a.free(fan_edit);
+            const res = try MultiItemTest.comparePair(a, fan0, fan_edit, .{});
+            defer res.destroy();
+            try t.expectEqual(MultiItemTest.result_mod.Status.complete, res.status);
+            try t.expectEqual(@as(usize, 1), res.products.items.len);
+            try t.expectEqual(types.ProductStatus.changed, res.products.items[0].status);
+            try t.expectEqual(@as(u32, 1), res.products.items[0].counts[@backingInt(types.Category.representation)]);
+        }
     }
 }
