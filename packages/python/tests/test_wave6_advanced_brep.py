@@ -1271,3 +1271,142 @@ def test_wave6_round2_review_regressions(tmp_path):
         g_ok = m.prepare_geometry(GeometryOptions(diagnostics="strict", diagnostic_capacity=99, curve_quality=CurveQuality(0.0005, 0.25, 72)))
         assert g_ok.report["records"] == []
         _assert_watertight_manifold(g_ok.instance_mesh(0, world_coordinates=False))
+
+
+def test_wave6_round3_review_regressions(tmp_path):
+    """End-to-end Python regressions for Round-3 review findings:
+    1) Exact Bezier meridian validation rejects quartic tangency/crossing,
+       spatial 3D tangency, and tangency/crossing right before a repeated knot;
+    2) Higher-order valid endpoint poles (u=t^2 spindle, cubic endpoint tangency)
+       succeed watertight with exact volume;
+    3) Near-stationary saddle succeeds across 0.00168..0.00172 and +10 m X baked
+       translation with zero flipped or negative-XY triangles.
+    """
+    free = E("UNSPECIFIED")
+
+    def start_model():
+        model = slopifc.create("IFC4")
+        body = Ref(model.bootstrap("case").created_ids.bootstrap.body_context)
+        tx = model.transaction().begin()
+
+        def new(kind, *args):
+            return Ref(tx.create_typed(kind, args))
+
+        def pt3(x, y, z):
+            return new("IfcCartesianPoint", [float(x), float(y), float(z)])
+
+        def pt2(x, y):
+            return new("IfcCartesianPoint", [float(x), float(y)])
+
+        def d3(x, y, z):
+            return new("IfcDirection", [float(x), float(y), float(z)])
+
+        def frame(o, z_axis, x_axis):
+            return new("IfcAxis2Placement3D", pt3(*o), d3(*z_axis), d3(*x_axis))
+
+        return model, tx, body, new, pt3, pt2, d3, frame
+
+    # 1) Invalid meridians with interior axis tangency/crossing (quartic, spatial 3D, repeated-knot)
+    bad_meridians = [
+        ("cross_0", 4, [5, 5], [0.0, 1.0], [(0.097212, 0.0, 0.0), (-0.132303, 0.15, 0.0), (0.1794445, 0.3, 0.0), (-0.2425455, 0.45, 0.0), (0.326727, 0.6, 0.0)]),
+        ("cross_1e7", 4, [5, 5], [0.0, 1.0], [(0.097212 - 1e-7, 0.0, 0.0), (-0.132303 - 1e-7, 0.15, 0.0), (0.1794445 - 1e-7, 0.3, 0.0), (-0.2425455 - 1e-7, 0.45, 0.0), (0.326727 - 1e-7, 0.6, 0.0)]),
+        ("spatial_touch", 4, [5, 5], [0.0, 1.0], [(0.097212, 0.0, 0.0), (-0.132303, 0.15, 1.2e-5), (0.1794445, 0.3, -2.4e-5), (-0.2425455, 0.45, 2.7e-5), (0.326727, 0.6, 0.0)]),
+        ("knot_099_0", 2, [3, 2, 3], [0.0, 0.5, 1.0], [(0.9801, 0.0, 0.0), (-0.0099, 0.15, 0.0), (0.0001, 0.3, 0.0), (0.00008, 0.45, 0.0), (0.36, 0.6, 0.0)]),
+    ]
+    for tag, deg, mults, knots, pts in bad_meridians:
+        model, tx, body, new, pt3, pt2, d3, frame = start_model()
+        p_crv = new("IfcBSplineCurveWithKnots", deg, [pt3(*p) for p in pts], free, False, False, mults, knots, free)
+        surf = new("IfcSurfaceOfRevolution", new("IfcArbitraryOpenProfileDef", E("CURVE"), None, p_crv), None, new("IfcAxis1Placement", pt3(0, 0, 0), d3(0, 1, 0)))
+        r0, r1 = pts[0][0], pts[-1][0]
+        v0 = new("IfcVertexPoint", pt3(r0, 0.0, 0.0))
+        v1 = new("IfcVertexPoint", pt3(r1, 0.6, 0.0))
+        c0 = new("IfcEdgeCurve", v0, v0, new("IfcCircle", frame((0, 0.0, 0), (0, 1, 0), (1, 0, 0)), r0), True)
+        c1 = new("IfcEdgeCurve", v1, v1, new("IfcCircle", frame((0, 0.6, 0), (0, 1, 0), (1, 0, 0)), r1), True)
+        oe = lambda e, s: new("IfcOrientedEdge", DERIVED, DERIVED, e, s)
+        side = new("IfcAdvancedFace", [
+            new("IfcFaceOuterBound", new("IfcEdgeLoop", [oe(c0, True)]), True),
+            new("IfcFaceBound", new("IfcEdgeLoop", [oe(c1, False)]), True),
+        ], surf, True)
+        bot = new("IfcAdvancedFace", [new("IfcFaceOuterBound", new("IfcEdgeLoop", [oe(c0, False)]), True)], new("IfcPlane", frame((0, 0.0, 0), (0, -1, 0), (1, 0, 0))), True)
+        top = new("IfcAdvancedFace", [new("IfcFaceOuterBound", new("IfcEdgeLoop", [oe(c1, True)]), True)], new("IfcPlane", frame((0, 0.6, 0), (0, 1, 0), (1, 0, 0))), True)
+        brep = new("IfcAdvancedBrep", new("IfcClosedShell", [side, bot, top]))
+        shape = new("IfcProductDefinitionShape", None, None, [new("IfcShapeRepresentation", body, "Body", "AdvancedBrep", [brep])])
+        new("IfcMember", f"01{tag[:10]:<10}0000000000", None, tag, None, None, new("IfcLocalPlacement", None, frame((0, 0, 0), (0, 0, 1), (1, 0, 0))), shape, None, None)
+        tx.publish()
+        p = tmp_path / f"r3_{tag}.ifc"
+        model.save(str(p))
+        model.close()
+        with slopifc.open(str(p)) as m:
+            with pytest.raises(slopifc.GeometryError) as exc_info:
+                m.prepare_geometry(GeometryOptions(diagnostics="strict", diagnostic_capacity=99, curve_quality=CurveQuality(0.0005, 0.25, 4096)))
+            assert any(r["detail"] == "invalid_attribute" for r in exc_info.value.report["records"]), tag
+
+    # 2) Valid higher-order endpoint poles: u=t^2 spindle & cubic endpoint-tangency poles
+    for tag, deg, mults, pts, exp_vol in (
+        ("spindle_t2", 4, [5, 5], [(0.0, 0.0), (0.0, 0.0), (0.2, 0.1), (0.6, 0.3), (0.0, 0.6)], math.pi * 1.44 * 0.6 / 30.0),
+        ("pole_0_0", 3, [4, 4], [(0.0, 0.0), (0.0, 0.2), (0.6, 0.4), (0.0, 0.6)], 0.0580),
+        ("pole_1_0", 3, [4, 4], [(0.0, 0.0), (0.6, 0.2), (0.0, 0.4), (0.0, 0.6)], 0.0580),
+    ):
+        model, tx, body, new, pt3, pt2, d3, frame = start_model()
+        p_crv = new("IfcBSplineCurveWithKnots", deg, [pt2(r, h) for r, h in pts], free, False, False, mults, [0.0, 1.0], free)
+        surf = new("IfcSurfaceOfRevolution", new("IfcArbitraryOpenProfileDef", E("CURVE"), None, p_crv), None, new("IfcAxis1Placement", pt3(0, 0, 0), d3(0, 1, 0)))
+        v0 = new("IfcVertexPoint", pt3(0.0, 0.0, 0.0))
+        v1 = new("IfcVertexPoint", pt3(0.0, 0.6, 0.0))
+        s_crv = new("IfcBSplineCurveWithKnots", deg, [pt3(r, h, 0.0) for r, h in pts], free, False, False, mults, [0.0, 1.0], free)
+        seam = new("IfcEdgeCurve", v0, v1, s_crv, True)
+        oe = lambda e, s: new("IfcOrientedEdge", DERIVED, DERIVED, e, s)
+        face = new("IfcAdvancedFace", [new("IfcFaceOuterBound", new("IfcEdgeLoop", [oe(seam, True), oe(seam, False)]), True)], surf, True)
+        brep = new("IfcAdvancedBrep", new("IfcClosedShell", [face]))
+        shape = new("IfcProductDefinitionShape", None, None, [new("IfcShapeRepresentation", body, "Body", "AdvancedBrep", [brep])])
+        new("IfcMember", f"01{tag[:10]:<10}0000000000", None, tag, None, None, new("IfcLocalPlacement", None, frame((0, 0, 0), (0, 0, 1), (1, 0, 0))), shape, None, None)
+        tx.publish()
+        p = tmp_path / f"r3_{tag}.ifc"
+        model.save(str(p))
+        model.close()
+        with slopifc.open(str(p)) as m:
+            g = m.prepare_geometry(GeometryOptions(diagnostics="strict", diagnostic_capacity=99, curve_quality=CurveQuality(0.0005, 0.25, 4096)))
+            assert g.report["records"] == []
+            mesh = g.instance_mesh(0, world_coordinates=False)
+            _assert_watertight_manifold(mesh)
+            assert abs(_mesh_volume(mesh) - exp_vol) / exp_vol < 1e-2
+
+    # 3) Near-stationary saddle across 0.00168..0.00172 and +10 m baked X translation at 0.0005
+    for dx, chords in ((0.0, (0.00168, 0.00169, 0.0017, 0.00171, 0.00172)), (10.0, (0.0005, 0.0015))):
+        model, tx, body, new, pt3, pt2, d3, frame = start_model()
+        grid = [
+            [pt3(dx + 0.0, 0.0, 0.0), pt3(dx + 0.0, 1.0, 0.0)],
+            [pt3(dx + 3.99999, 0.0, 0.0), pt3(dx + 3.99999, 1.0, 1.999995)],
+            [pt3(dx + 0.00001, 0.0, 0.0), pt3(dx + 0.00001, 1.0, 0.000005)],
+            [pt3(dx + 4.0, 0.0, 0.0), pt3(dx + 4.0, 1.0, 2.0)],
+        ]
+        surf = new("IfcBSplineSurfaceWithKnots", 3, 1, grid, free, False, False, False, [4, 4], [2, 2], [0.0, 1.0], [0.0, 1.0], free)
+        corners = [(dx + 0.0, 0.0, 0.0), (dx + 4.0, 0.0, 0.0), (dx + 4.0, 1.0, 2.0), (dx + 0.0, 1.0, 0.0)]
+        verts = [new("IfcVertexPoint", pt3(*c)) for c in corners]
+        oes = []
+        for i, j in ((3, 0), (0, 1), (1, 2), (2, 3)):
+            ec = new("IfcEdgeCurve", verts[i], verts[j], new("IfcPolyline", [pt3(*corners[i]), pt3(*corners[j])]), True)
+            oes.append(new("IfcOrientedEdge", DERIVED, DERIVED, ec, True))
+        face = new("IfcAdvancedFace", [new("IfcFaceOuterBound", new("IfcEdgeLoop", oes), True)], surf, True)
+        sbsm = new("IfcShellBasedSurfaceModel", [new("IfcOpenShell", [face])])
+        shape = new("IfcProductDefinitionShape", None, None, [new("IfcShapeRepresentation", body, "Body", "SurfaceModel", [sbsm])])
+        new("IfcMember", f"01sad{int(dx):03d}00000000000000", None, "saddle", None, None, new("IfcLocalPlacement", None, frame((0, 0, 0), (0, 0, 1), (1, 0, 0))), shape, None, None)
+        tx.publish()
+        p = tmp_path / f"r3_saddle_{int(dx)}.ifc"
+        model.save(str(p))
+        model.close()
+        for chord in chords:
+            with slopifc.open(str(p)) as m:
+                g = m.prepare_geometry(GeometryOptions(diagnostics="strict", diagnostic_capacity=99, curve_quality=CurveQuality(chord, 0.25, 4096)))
+                assert g.report["records"] == []
+                mesh = g.instance_mesh(0, world_coordinates=True)
+                v = mesh.vertices.astype(float)
+                v[:, 0] -= dx
+                t = mesh.triangles.astype(int)
+                a, b, c = v[t].transpose(1, 0, 2)
+                n = np.cross(b - a, c - a)
+                assert int(np.sum(n[:, 2] <= 0)) == 0, f"dx={dx}, chord={chord}: non-positive XY det"
+                assert abs(float(0.5 * n[:, 2].sum()) - 4.0) < 1e-4
+                cent = (a + b + c) / 3.0
+                exact = np.column_stack([-0.5 * cent[:, 1], -0.5 * cent[:, 0], np.ones(len(cent))])
+                dots = np.sum(n * exact, axis=1) / np.linalg.norm(n, axis=1) / np.linalg.norm(exact, axis=1)
+                assert int(np.sum(dots <= 0)) == 0, f"dx={dx}, chord={chord}: flipped 3D normal"

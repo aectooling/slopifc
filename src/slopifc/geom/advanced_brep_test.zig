@@ -2093,7 +2093,7 @@ test "hyperboloid wedge near neck (#337)" {
         const hyper_patch = try w.put(
             "IFCRATIONALBSPLINESURFACEWITHKNOTS(2,2,({s},{s},{s}),.UNSPECIFIED.,.F.,.F.,.F.,(3,3),(3,3),(0.,1.),(0.,1.),.UNSPECIFIED.,(({e},{e},{e}),({e},{e},{e}),({e},{e},{e})))",
             .{
-                row_strs[0], row_strs[1], row_strs[2],
+                row_strs[0],     row_strs[1],     row_strs[2],
                 u_w[0] * r_w[0], u_w[0] * r_w[1], u_w[0] * r_w[2],
                 u_w[1] * r_w[0], u_w[1] * r_w[1], u_w[1] * r_w[2],
                 u_w[2] * r_w[0], u_w[2] * r_w[1], u_w[2] * r_w[2],
@@ -2196,7 +2196,7 @@ test "hyperboloid wedge near neck (#337)" {
         const hyper_patch = try w.put(
             "IFCRATIONALBSPLINESURFACEWITHKNOTS(2,2,({s},{s},{s}),.UNSPECIFIED.,.F.,.F.,.F.,(3,3),(3,3),(0.,1.),(0.,1.),.UNSPECIFIED.,(({e},{e},{e}),({e},{e},{e}),({e},{e},{e})))",
             .{
-                row_strs[0], row_strs[1], row_strs[2],
+                row_strs[0],     row_strs[1],     row_strs[2],
                 u_w[0] * r_w[0], u_w[0] * r_w[1], u_w[0] * r_w[2],
                 u_w[1] * r_w[0], u_w[1] * r_w[1], u_w[1] * r_w[2],
                 u_w[2] * r_w[0], u_w[2] * r_w[1], u_w[2] * r_w[2],
@@ -2437,7 +2437,7 @@ test "revolved B-spline advanced faces cover full seam, sector, poles, holes, Sa
         // Closed rational quadratic circle of radius 1 centered at (3, 0, 0) in XZ plane, revolved around +Z.
         const s2 = @sqrt(0.5);
         const cp_coords = [9]V{
-            .{ 4, 0, 0 }, .{ 4, 0, 1 }, .{ 3, 0, 1 }, .{ 2, 0, 1 }, .{ 2, 0, 0 },
+            .{ 4, 0, 0 },  .{ 4, 0, 1 },  .{ 3, 0, 1 },  .{ 2, 0, 1 }, .{ 2, 0, 0 },
             .{ 2, 0, -1 }, .{ 3, 0, -1 }, .{ 4, 0, -1 }, .{ 4, 0, 0 },
         };
         var cp_ids: [9]u64 = undefined;
@@ -2802,7 +2802,7 @@ test "wave6 round2 regressions: interior axis dips/tangency, f32-quantized saddl
 
     // 2) Near-stationary cubic saddle x=[0, 3.99999, 0.00001, 4] on z = 0.5*x*y:
     //    every triangle must remain strictly positively oriented AFTER f32 quantization.
-    for ([_]f64{ 5e-4, 1e-3, 1.5e-3 }) |chord| {
+    for ([_]f64{ 5e-4, 1e-3, 1.5e-3, 1.69e-3, 1.7e-3, 1.71e-3 }) |chord| {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         const a = arena.allocator();
@@ -2943,5 +2943,211 @@ test "wave6 round2 regressions: interior axis dips/tangency, f32-quantized saddl
             // Exact integral pi * int_{0.25}^{0.30} (0.4 + 0.02t)^2 * (1.6 - 4t) dt ≈ 0.012914 m^3
             try testing.expectApproxEqRel(0.012914, m.volume, 5e-3);
         }
+    }
+}
+
+test "wave6 round3 regressions: bezier meridian axis validation, higher-order endpoint poles, and translated saddle collapse repair" {
+    const Y = V{ 0, 1, 0 };
+    const q_half_mm = Quality{ .chord_error = 5e-4, .max_angle = 0.25, .max_segments = 4096 };
+
+    // 1) Quartic planar tangency/crossing, spatial 3D tangency, and pre-repeated-knot
+    //    tangency must all be strictly rejected by exact Bezier de Casteljau checks.
+    const BadMeridian = struct {
+        deg: usize,
+        mults: []const u8,
+        knots: []const u8,
+        pts: []const V,
+    };
+    const bad_cases = [_]BadMeridian{
+        // cross-0: quartic tangency at t=0.4
+        .{
+            .deg = 4,
+            .mults = "5,5",
+            .knots = "0.,1.",
+            .pts = &.{
+                .{ 0.097212, 0.0, 0.0 },
+                .{ -0.132303, 0.15, 0.0 },
+                .{ 0.1794445, 0.3, 0.0 },
+                .{ -0.2425455, 0.45, 0.0 },
+                .{ 0.326727, 0.6, 0.0 },
+            },
+        },
+        // cross-1e-07: quartic crossing at t=0.4
+        .{
+            .deg = 4,
+            .mults = "5,5",
+            .knots = "0.,1.",
+            .pts = &.{
+                .{ 0.097212 - 1e-7, 0.0, 0.0 },
+                .{ -0.132303 - 1e-7, 0.15, 0.0 },
+                .{ 0.1794445 - 1e-7, 0.3, 0.0 },
+                .{ -0.2425455 - 1e-7, 0.45, 0.0 },
+                .{ 0.326727 - 1e-7, 0.6, 0.0 },
+            },
+        },
+        // spatial-0.4-0.0003: non-planar 3D interior touch at t=0.4
+        .{
+            .deg = 4,
+            .mults = "5,5",
+            .knots = "0.,1.",
+            .pts = &.{
+                .{ 0.097212, 0.0, 0.0 },
+                .{ -0.132303, 0.15, 1.2e-5 },
+                .{ 0.1794445, 0.3, -2.4e-5 },
+                .{ -0.2425455, 0.45, 2.7e-5 },
+                .{ 0.326727, 0.6, 0.0 },
+            },
+        },
+        // knot-0.99-0: tangency right before repeated interior knot at 0.5
+        .{
+            .deg = 2,
+            .mults = "3,2,3",
+            .knots = "0.,0.5,1.",
+            .pts = &.{
+                .{ 0.9801, 0.0, 0.0 },
+                .{ -0.0099, 0.15, 0.0 },
+                .{ 0.0001, 0.3, 0.0 },
+                .{ 0.00008, 0.45, 0.0 },
+                .{ 0.36, 0.6, 0.0 },
+            },
+        },
+    };
+    for (bad_cases) |bc| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var w = Writer{ .a = a };
+        const p_ids = try a.alloc(u64, bc.pts.len);
+        for (bc.pts, p_ids) |pt, *id| id.* = try w.point(pt);
+        const prof_crv = try w.put(
+            "IFCBSPLINECURVEWITHKNOTS({d},{s},.UNSPECIFIED.,.F.,.F.,({s}),({s}),.UNSPECIFIED.)",
+            .{ bc.deg, try w.refs(p_ids), bc.mults, bc.knots },
+        );
+        const prof = try w.put("IFCARBITRARYOPENPROFILEDEF(.CURVE.,$,#{d})", .{prof_crv});
+        const axis = try w.put("IFCAXIS1PLACEMENT(#{d},#{d})", .{ try w.point(@splat(0)), try w.put("IFCDIRECTION((0.,1.,0.))", .{}) });
+        const surf = try w.put("IFCSURFACEOFREVOLUTION(#{d},$,#{d})", .{ prof, axis });
+        const r0 = bc.pts[0][0];
+        const r1 = bc.pts[bc.pts.len - 1][0];
+        const v0 = try w.vertex(.{ r0, 0, 0 });
+        const v1 = try w.vertex(.{ r1, 0.6, 0 });
+        const c0 = try w.edge(v0, v0, try w.put("IFCCIRCLE(#{d},{d})", .{ try w.frame(@splat(0), Y, ahead), r0 }), true);
+        const c1 = try w.edge(v1, v1, try w.put("IFCCIRCLE(#{d},{d})", .{ try w.frame(.{ 0, 0.6, 0 }, Y, ahead), r1 }), true);
+        const side = try w.face(surf, true, &.{ &.{c0}, &.{-c1} });
+        const bot_f = try w.face(try w.plane(.{ 0, -1, 0 }, ahead, @splat(0)), true, &.{&.{-c0}});
+        const top_f = try w.face(try w.plane(Y, ahead, .{ 0, 0.6, 0 }), true, &.{&.{c1}});
+        const item = try w.brep(&.{ side, bot_f, top_f });
+        var file = try w.parse();
+        defer file.deinit();
+        var work: Work = .{};
+        try testing.expectError(error.MalformedGeometry, brep.collect(&file, a, file.byId(item).?, .identity(), q_half_mm, &work));
+    }
+
+    // 2) Valid higher-order endpoint poles: reparameterized degree-4 spindle (u = t^2)
+    //    and cubic endpoint-tangency spindles (pole-0-0, pole-1-0) must succeed watertight.
+    const GoodSpindle = struct {
+        deg: usize,
+        mults: []const u8,
+        pts: []const [2]f64,
+        vol: f64,
+    };
+    for ([_]GoodSpindle{
+        .{
+            .deg = 4,
+            .mults = "5,5",
+            .pts = &.{ .{ 0.0, 0.0 }, .{ 0.0, 0.0 }, .{ 0.2, 0.1 }, .{ 0.6, 0.3 }, .{ 0.0, 0.6 } },
+            .vol = pi * 1.44 * 0.6 / 30.0,
+        },
+        .{
+            .deg = 3,
+            .mults = "4,4",
+            .pts = &.{ .{ 0.0, 0.0 }, .{ 0.0, 0.2 }, .{ 0.6, 0.4 }, .{ 0.0, 0.6 } },
+            .vol = 0.0580,
+        },
+        .{
+            .deg = 3,
+            .mults = "4,4",
+            .pts = &.{ .{ 0.0, 0.0 }, .{ 0.6, 0.2 }, .{ 0.0, 0.4 }, .{ 0.0, 0.6 } },
+            .vol = 0.0580,
+        },
+    }) |gs| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var w = Writer{ .a = a };
+        const p2_ids = try a.alloc(u64, gs.pts.len);
+        const p3_ids = try a.alloc(u64, gs.pts.len);
+        for (gs.pts, p2_ids, p3_ids) |pt, *id2, *id3| {
+            id2.* = try w.put("IFCCARTESIANPOINT(({d},{d}))", .{ pt[0], pt[1] });
+            id3.* = try w.point(.{ pt[0], pt[1], 0 });
+        }
+        const prof_crv = try w.put("IFCBSPLINECURVEWITHKNOTS({d},{s},.UNSPECIFIED.,.F.,.F.,({s}),(0.,1.),.UNSPECIFIED.)", .{ gs.deg, try w.refs(p2_ids), gs.mults });
+        const prof = try w.put("IFCARBITRARYOPENPROFILEDEF(.CURVE.,$,#{d})", .{prof_crv});
+        const axis = try w.put("IFCAXIS1PLACEMENT(#{d},#{d})", .{ try w.point(@splat(0)), try w.put("IFCDIRECTION((0.,1.,0.))", .{}) });
+        const surf = try w.put("IFCSURFACEOFREVOLUTION(#{d},$,#{d})", .{ prof, axis });
+        const v_lo = try w.vertex(.{ 0, 0, 0 });
+        const v_hi = try w.vertex(.{ 0, 0.6, 0 });
+        const seam_crv = try w.put("IFCBSPLINECURVEWITHKNOTS({d},{s},.UNSPECIFIED.,.F.,.F.,({s}),(0.,1.),.UNSPECIFIED.)", .{ gs.deg, try w.refs(p3_ids), gs.mults });
+        const seam = try w.edge(v_lo, v_hi, seam_crv, true);
+        const item = try w.brep(&.{try w.face(surf, true, &.{&.{ seam, -seam }})});
+        var file = try w.parse();
+        defer file.deinit();
+        var work: Work = .{};
+        const solid = (try brep.collect(&file, a, file.byId(item).?, .identity(), q_half_mm, &work)).?;
+        const m = try closed_mesh.measure(a, solid);
+        try testing.expectApproxEqRel(gs.vol, m.volume, 1e-2);
+    }
+
+    // 3) Baked +10 m X-translated near-stationary saddle at 0.0005: zero f32 normal
+    //    flips and zero negative/zero projected XY determinants.
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var w = Writer{ .a = a };
+        const dx: f64 = 10.0;
+        const pts_u = [4][2]V{
+            .{ .{ dx + 0.0, 0.0, 0.0 }, .{ dx + 0.0, 1.0, 0.0 } },
+            .{ .{ dx + 3.99999, 0.0, 0.0 }, .{ dx + 3.99999, 1.0, 1.999995 } },
+            .{ .{ dx + 0.00001, 0.0, 0.0 }, .{ dx + 0.00001, 1.0, 0.000005 } },
+            .{ .{ dx + 4.0, 0.0, 0.0 }, .{ dx + 4.0, 1.0, 2.0 } },
+        };
+        var rows: [4][]const u8 = undefined;
+        for (0..4) |r| {
+            var cols: [2]u64 = undefined;
+            for (0..2) |c| cols[c] = try w.point(pts_u[r][c]);
+            rows[r] = try w.refs(&cols);
+        }
+        const surf = try w.put(
+            "IFCBSPLINESURFACEWITHKNOTS(3,1,({s},{s},{s},{s}),.UNSPECIFIED.,.F.,.F.,.F.,(4,4),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.)",
+            .{ rows[0], rows[1], rows[2], rows[3] },
+        );
+        const c0 = V{ dx + 0, 0, 0 };
+        const c1 = V{ dx + 4, 0, 0 };
+        const c2 = V{ dx + 4, 1, 2 };
+        const c3 = V{ dx + 0, 1, 0 };
+        const v0 = try w.vertex(c0);
+        const v1 = try w.vertex(c1);
+        const v2 = try w.vertex(c2);
+        const v3 = try w.vertex(c3);
+        const e0 = try w.edge(v3, v0, try w.put("IFCPOLYLINE((#{d},#{d}))", .{ try w.point(c3), try w.point(c0) }), true);
+        const e1 = try w.edge(v0, v1, try w.put("IFCPOLYLINE((#{d},#{d}))", .{ try w.point(c0), try w.point(c1) }), true);
+        const e2 = try w.edge(v1, v2, try w.put("IFCPOLYLINE((#{d},#{d}))", .{ try w.point(c1), try w.point(c2) }), true);
+        const e3 = try w.edge(v2, v3, try w.put("IFCPOLYLINE((#{d},#{d}))", .{ try w.point(c2), try w.point(c3) }), true);
+        const f_id = try w.face(surf, true, &.{&.{ e0, e1, e2, e3 }});
+        var file = try w.parse();
+        defer file.deinit();
+        var work: Work = .{};
+        var culprit: ?u64 = null;
+        const mesh = try brep.collectSurfaceFaces(&file, a, &.{f_id}, .identity(), q_half_mm, &work, &culprit, false);
+        var area_xy: f64 = 0;
+        for (mesh.tris) |t| {
+            const p0 = V{ @as(f32, @floatCast(mesh.verts[t[0]][0])), @as(f32, @floatCast(mesh.verts[t[0]][1])), @as(f32, @floatCast(mesh.verts[t[0]][2])) };
+            const p1 = V{ @as(f32, @floatCast(mesh.verts[t[1]][0])), @as(f32, @floatCast(mesh.verts[t[1]][1])), @as(f32, @floatCast(mesh.verts[t[1]][2])) };
+            const p2 = V{ @as(f32, @floatCast(mesh.verts[t[2]][0])), @as(f32, @floatCast(mesh.verts[t[2]][1])), @as(f32, @floatCast(mesh.verts[t[2]][2])) };
+            const tri_n = vec.cross(vec.sub(p1, p0), vec.sub(p2, p0));
+            try testing.expect(tri_n[2] > 0);
+            area_xy += 0.5 * tri_n[2];
+        }
+        try testing.expectApproxEqAbs(4.0, area_xy, 1e-4);
     }
 }

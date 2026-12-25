@@ -403,19 +403,173 @@ pub const Revolution = struct {
         return false;
     }
 
+    const Bez2H = [nurbs.max_degree + 1][3]f64;
+
+    fn bezierSeparated(pts: []const [2]f64, pole_tol: f64) bool {
+        var avg = [2]f64{ 0, 0 };
+        var max_len2: f64 = 0;
+        var farthest = [2]f64{ 0, 0 };
+        for (pts) |p| {
+            avg[0] += p[0];
+            avg[1] += p[1];
+            const l2 = p[0] * p[0] + p[1] * p[1];
+            if (l2 > max_len2) {
+                max_len2 = l2;
+                farthest = p;
+            }
+        }
+        const mid = pts[pts.len / 2];
+        const cands = [_][2]f64{ avg, mid, pts[0], pts[pts.len - 1], farthest };
+        for (cands) |c| {
+            const len = std.math.hypot(c[0], c[1]);
+            if (!(len > 0)) continue;
+            const dx = c[0] / len;
+            const dy = c[1] / len;
+            var all_pos = true;
+            for (pts) |p| {
+                if (!(p[0] * dx + p[1] * dy > pole_tol)) {
+                    all_pos = false;
+                    break;
+                }
+            }
+            if (all_pos) return true;
+        }
+        return false;
+    }
+
+    fn bezierEndpointPoleSafe(pts: []const [2]f64, from_start: bool, pole_tol: f64, neg_eps: f64) bool {
+        const n = pts.len;
+        var m: usize = 0;
+        if (from_start) {
+            while (m < n and std.math.hypot(pts[m][0], pts[m][1]) <= pole_tol) : (m += 1) {}
+            if (m == 0 or m == n) return false;
+        } else {
+            while (m < n and std.math.hypot(pts[n - 1 - m][0], pts[n - 1 - m][1]) <= pole_tol) : (m += 1) {}
+            if (m == 0 or m == n) return false;
+        }
+        const non_pole = if (from_start) pts[m..n] else pts[0 .. n - m];
+        const pole_grp = if (from_start) pts[0..m] else pts[n - m .. n];
+        var avg = [2]f64{ 0, 0 };
+        for (non_pole) |p| {
+            avg[0] += p[0];
+            avg[1] += p[1];
+        }
+        const cands = [_][2]f64{ avg, non_pole[0], non_pole[non_pole.len - 1] };
+        for (cands) |c| {
+            const len = std.math.hypot(c[0], c[1]);
+            if (!(len > 0)) continue;
+            const dx = c[0] / len;
+            const dy = c[1] / len;
+            var ok = true;
+            for (non_pole) |p| {
+                if (!(p[0] * dx + p[1] * dy > pole_tol)) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (!ok) continue;
+            for (pole_grp) |p| {
+                if (p[0] * dx + p[1] * dy < -neg_eps) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) return true;
+        }
+        return false;
+    }
+
+    fn checkBezierSubspan(
+        self: Revolution,
+        bez: *const Bez2H,
+        deg: usize,
+        t0: f64,
+        t1: f64,
+        pole_tol: f64,
+        neg_eps: f64,
+        splits: *usize,
+        depth: usize,
+    ) Error!void {
+        try self.work.spend(4 * (deg + 1));
+        var pts: [nurbs.max_degree + 1][2]f64 = undefined;
+        var max_abs_y: f64 = 0;
+        for (0..deg + 1) |k| {
+            const w = bez[k][2];
+            if (!(w > 0 and std.math.isFinite(w))) return invalid;
+            pts[k] = .{ bez[k][0] / w, bez[k][1] / w };
+            max_abs_y = @max(max_abs_y, @abs(pts[k][1]));
+        }
+        const slice = pts[0 .. deg + 1];
+
+        // 1) Certified strictly separated from the axis by a half-plane.
+        if (bezierSeparated(slice, pole_tol)) return;
+
+        const allow_lo = !self.v_closed and t0 == self.v_domain[0];
+        const allow_hi = !self.v_closed and t1 == self.v_domain[1];
+        const r0 = std.math.hypot(slice[0][0], slice[0][1]);
+        const r1 = std.math.hypot(slice[deg][0], slice[deg][1]);
+
+        // 2) Interior endpoints touching the axis are always invalid.
+        if (!allow_lo and r0 <= pole_tol) return invalid;
+        if (!allow_hi and r1 <= pole_tol) return invalid;
+
+        // 3) Planar sign-flip across x = 0 guarantees an interior axis crossing.
+        if (max_abs_y <= 1e-12 * @max(1.0, self.max_radius)) {
+            if ((slice[0][0] < -pole_tol and slice[deg][0] > pole_tol) or
+                (slice[deg][0] < -pole_tol and slice[0][0] > pole_tol))
+            {
+                return invalid;
+            }
+        }
+
+        // 4) Certified safe at a legitimate open endpoint pole (including
+        //    higher-order endpoint tangencies such as u = t^2 or cubic poles).
+        if (allow_lo and r0 <= pole_tol and bezierEndpointPoleSafe(slice, true, pole_tol, neg_eps)) return;
+        if (allow_hi and r1 <= pole_tol and bezierEndpointPoleSafe(slice, false, pole_tol, neg_eps)) return;
+
+        // 5) Exact homogeneous de Casteljau midpoint subdivision.
+        if (depth >= 40 or splits.* >= 8192) {
+            if (!allow_lo and !allow_hi) return invalid;
+            if (allow_lo and r1 <= pole_tol) return invalid;
+            if (allow_hi and r0 <= pole_tol) return invalid;
+            return;
+        }
+        splits.* += 1;
+
+        var work_pts: Bez2H = undefined;
+        var left: Bez2H = undefined;
+        var right: Bez2H = undefined;
+        for (0..deg + 1) |k| work_pts[k] = bez[k];
+        left[0] = work_pts[0];
+        right[deg] = work_pts[deg];
+        for (1..deg + 1) |r| {
+            for (0..deg + 1 - r) |i| {
+                for (0..3) |c| work_pts[i][c] = 0.5 * (work_pts[i][c] + work_pts[i + 1][c]);
+            }
+            left[r] = work_pts[0];
+            right[deg - r] = work_pts[deg - r];
+        }
+        const mid_w = left[deg][2];
+        const mid_r = std.math.hypot(left[deg][0] / mid_w, left[deg][1] / mid_w);
+        if (mid_r <= pole_tol) return invalid;
+
+        const t_mid = 0.5 * (t0 + t1);
+        try self.checkBezierSubspan(&left, deg, t0, t_mid, pole_tol, neg_eps, splits, depth + 1);
+        try self.checkBezierSubspan(&right, deg, t_mid, t1, pole_tol, neg_eps, splits, depth + 1);
+    }
+
     /// Reject revolution profiles that cross or touch the revolution axis in
     /// their interior, or self-intersect in the (r, h) meridian half-plane.
     fn validateMeridian(self: Revolution, alloc: A) Error!void {
         const pole_tol = 1e-9 * @max(1.0, self.max_radius);
-        const plane_tol = 1e-6 * @max(1.0, self.max_radius);
-        const v_span = self.v_domain[1] - self.v_domain[0];
-        const v_eps = 1e-9 * v_span;
+        const neg_eps = 1e-12 * @max(1.0, self.max_radius);
+        const ctrl_pts = self.curve.cartesian.?;
+        const deg = self.curve.basis.degree;
+        const knots = self.curve.basis.knots;
 
-        // First establish the meridian reference direction and planarity from
-        // control points so convex-hull checks can spot spans dipping near/past 0.
+        // Orthonormal basis (e1, e2) in the plane perpendicular to axis_dir.
         var ref_rad: V = @splat(0);
         var best_r: f64 = 0;
-        const ctrl_pts = self.curve.cartesian.?;
         for (ctrl_pts) |pt| {
             const rel = vec.sub(pt, self.axis_origin);
             const h = vec.dot(rel, self.axis_dir);
@@ -426,19 +580,50 @@ pub const Revolution = struct {
                 ref_rad = rad;
             }
         }
-        var ref_unit = vec.normalize(ref_rad) orelse return invalid;
-        var ref_perp = vec.cross(self.axis_dir, ref_unit);
-        var is_planar = true;
-        for (ctrl_pts) |pt| {
-            const rel = vec.sub(pt, self.axis_origin);
-            const h = vec.dot(rel, self.axis_dir);
-            const rad = vec.sub(rel, vec.scale(self.axis_dir, h));
-            if (@abs(vec.dot(rad, ref_perp)) > plane_tol) {
-                is_planar = false;
-                break;
+        const e1 = vec.normalize(ref_rad) orelse return invalid;
+        const e2 = vec.cross(self.axis_dir, e1);
+
+        // 1) Exact per-span Bezier extraction (de Boor blossoming) + recursive
+        //    homogeneous 2D de Casteljau convex-hull / endpoint-pole verification.
+        var splits: usize = 0;
+        var spans = self.curve.basis.spans();
+        while (spans.next()) |sp| {
+            const span_idx = self.curve.basis.find(0.5 * (sp[0] + sp[1]));
+            if (self.curve.constantSpan(span_idx)) {
+                const prof = self.profileRH(0.5 * (sp[0] + sp[1]));
+                if (prof.radius <= pole_tol) return invalid;
+                continue;
             }
+            var q_span: Bez2H = undefined;
+            for (0..deg + 1) |k| {
+                const ci = span_idx - deg + k;
+                const w = self.curve.net[ci][3];
+                const rel = vec.sub(ctrl_pts[ci], self.axis_origin);
+                const h = vec.dot(rel, self.axis_dir);
+                const rad = vec.sub(rel, vec.scale(self.axis_dir, h));
+                q_span[k] = .{ w * vec.dot(rad, e1), w * vec.dot(rad, e2), w };
+            }
+            // Extract exact Bezier control polygon of this knot span [sp[0], sp[1]].
+            var bez: Bez2H = undefined;
+            for (0..deg + 1) |j| {
+                var b: Bez2H = undefined;
+                for (0..deg + 1) |m| b[m] = q_span[m];
+                for (1..deg + 1) |r| {
+                    const u = if (r <= j) sp[1] else sp[0];
+                    var h_idx: usize = deg;
+                    while (h_idx >= r) : (h_idx -= 1) {
+                        const lo = knots[span_idx - deg + h_idx];
+                        const hi = knots[span_idx + 1 + h_idx - r];
+                        const alpha = (u - lo) / (hi - lo);
+                        for (0..3) |c| b[h_idx][c] = (1.0 - alpha) * b[h_idx - 1][c] + alpha * b[h_idx][c];
+                    }
+                }
+                bez[j] = b[deg];
+            }
+            try self.checkBezierSubspan(&bez, deg, sp[0], sp[1], pole_tol, neg_eps, &splits, 0);
         }
 
+        // 2) Self-intersection & fold-back checks in the 2D (r, h) meridian half-plane.
         var params: std.ArrayListUnmanaged(f64) = .empty;
         try params.append(alloc, self.v_domain[0]);
         const limit = nurbs.Curve.Limit{
@@ -446,29 +631,12 @@ pub const Revolution = struct {
             .sagitta = self.max_radius * 1e-3,
             .count = 2048,
         };
-        var spans = self.curve.basis.spans();
+        var spans2 = self.curve.basis.spans();
         var first_span = true;
-        while (spans.next()) |sp| {
+        while (spans2.next()) |sp| {
             if (!first_span) try nurbs.Curve.put(alloc, &params, sp[0], limit);
             first_span = false;
-            const span_idx = self.curve.basis.find(0.5 * (sp[0] + sp[1]));
-            if (!self.curve.constantSpan(span_idx)) {
-                // Check if any control point active on this span dips near/below 0.
-                var span_near_axis = !is_planar;
-                if (is_planar) {
-                    const deg = self.curve.basis.degree;
-                    const cp_start = span_idx - deg;
-                    for (cp_start .. span_idx + 1) |ci| {
-                        const rel = vec.sub(ctrl_pts[ci], self.axis_origin);
-                        const h = vec.dot(rel, self.axis_dir);
-                        const rad = vec.sub(rel, vec.scale(self.axis_dir, h));
-                        if (vec.dot(rad, ref_unit) <= pole_tol) {
-                            span_near_axis = true;
-                            break;
-                        }
-                    }
-                }
-                const before_len = params.items.len;
+            if (!self.curve.constantSpan(self.curve.basis.find(0.5 * (sp[0] + sp[1])))) {
                 self.curve.divide(alloc, self.work, &params, sp[0], sp[1], limit) catch |err| switch (err) {
                     error.GeometryTooLarge => {
                         const steps = self.curve.basis.degree + 2;
@@ -478,132 +646,19 @@ pub const Revolution = struct {
                     },
                     else => return err,
                 };
-                // For any span whose convex hull approaches or crosses the axis,
-                // ensure at least 2*degree+4 samples so every radial extremum is
-                // bracketed by a derivative sign change.
-                if (span_near_axis) {
-                    const min_sub = @max(@as(usize, 8), 2 * self.curve.basis.degree + 4);
-                    if (params.items.len - before_len < min_sub - 1) {
-                        params.shrinkRetainingCapacity(before_len);
-                        for (1..min_sub) |k| {
-                            try params.append(alloc, lerp(sp, ratio(k, min_sub)));
-                        }
-                    }
-                }
             }
         }
         try params.append(alloc, self.v_domain[1]);
         const n = params.items.len;
         if (n < 2) return invalid;
 
-        const rads = try alloc.alloc(V, n);
-        const drads = try alloc.alloc(V, n);
         const rh = try alloc.alloc(UV, n);
-        best_r = 0;
-        for (params.items, rads, drads, rh) |v, *rad, *drad, *pt| {
+        for (params.items, rh) |v, *pt| {
             try self.work.spend(self.cost());
             const prof = self.profileRH(v);
             if (!std.math.isFinite(prof.radius) or !std.math.isFinite(prof.height)) return invalid;
-            rad.* = prof.radial;
-            drad.* = prof.dradial;
             pt.* = .{ prof.radius, prof.height };
-            if (prof.radius > best_r) {
-                best_r = prof.radius;
-                ref_rad = prof.radial;
-            }
         }
-        ref_unit = vec.normalize(ref_rad) orelse return invalid;
-        ref_perp = vec.cross(self.axis_dir, ref_unit);
-        is_planar = true;
-        for (rads) |rad| {
-            if (@abs(vec.dot(rad, ref_perp)) > plane_tol) {
-                is_planar = false;
-                break;
-            }
-        }
-
-        // 1) Axis-crossing & interior axis-touch checks (discrete samples +
-        //    exact critical-point bisection on dr/dv == 0 across every interval).
-        for (0..n) |i| {
-            const r = rh[i][0];
-            if (is_planar) {
-                const signed_r = vec.dot(rads[i], ref_unit);
-                if (signed_r < -pole_tol) return invalid;
-            }
-            if ((self.v_closed or (i > 0 and i + 1 < n)) and r <= pole_tol) return invalid;
-        }
-        for (0..n - 1) |i| {
-            const va = params.items[i];
-            const vb = params.items[i + 1];
-            const ra = rads[i];
-            const rb = rads[i + 1];
-            const la = rh[i][0];
-            const lb = rh[i + 1][0];
-            if (la > pole_tol and lb > pole_tol) {
-                if (vec.length(vec.cross(ra, rb)) <= 1e-6 * la * lb and vec.dot(ra, rb) < 0) return invalid;
-                const dr = vec.sub(rb, ra);
-                const dr_sq = vec.dot(dr, dr);
-                if (dr_sq > 0) {
-                    const t_min = -vec.dot(ra, dr) / dr_sq;
-                    if (t_min > 1e-9 and t_min < 1.0 - 1e-9) {
-                        const closest = vec.add(ra, vec.scale(dr, t_min));
-                        if (vec.length(closest) <= pole_tol) return invalid;
-                    }
-                }
-            }
-            if (!(vb > va)) continue;
-            // Exact radial-minimum bisection catches dips and tangencies that
-            // fall strictly between discrete samples (e.g. r(t) = (t-0.4)^2 - eps).
-            if (is_planar) {
-                const fa = vec.dot(ra, ref_unit);
-                const fb = vec.dot(rb, ref_unit);
-                if ((fa < -pole_tol and fb > pole_tol) or (fb < -pole_tol and fa > pole_tol)) return invalid;
-                const dfa = vec.dot(drads[i], ref_unit);
-                const dfb = vec.dot(drads[i + 1], ref_unit);
-                if (dfa <= 0 and dfb >= 0 and (dfa < 0 or dfb > 0)) {
-                    var lo = va;
-                    var hi = vb;
-                    for (0..40) |_| {
-                        try self.work.spend(self.cost());
-                        const mid = 0.5 * (lo + hi);
-                        const pm = self.profileRH(mid);
-                        const fm = vec.dot(pm.radial, ref_unit);
-                        if (fm <= pole_tol and (self.v_closed or (mid > self.v_domain[0] + v_eps and mid < self.v_domain[1] - v_eps))) {
-                            return invalid;
-                        }
-                        if (vec.dot(pm.dradial, ref_unit) < 0) lo = mid else hi = mid;
-                    }
-                    const vm = 0.5 * (lo + hi);
-                    const pm = self.profileRH(vm);
-                    if (vec.dot(pm.radial, ref_unit) <= pole_tol and (self.v_closed or (vm > self.v_domain[0] + v_eps and vm < self.v_domain[1] - v_eps))) {
-                        return invalid;
-                    }
-                }
-            } else {
-                const ga = vec.dot(ra, drads[i]);
-                const gb = vec.dot(rb, drads[i + 1]);
-                if (ga <= 0 and gb >= 0 and (ga < 0 or gb > 0)) {
-                    var lo = va;
-                    var hi = vb;
-                    for (0..40) |_| {
-                        try self.work.spend(self.cost());
-                        const mid = 0.5 * (lo + hi);
-                        const pm = self.profileRH(mid);
-                        if (pm.radius <= pole_tol and (self.v_closed or (mid > self.v_domain[0] + v_eps and mid < self.v_domain[1] - v_eps))) {
-                            return invalid;
-                        }
-                        if (vec.dot(pm.radial, pm.dradial) < 0) lo = mid else hi = mid;
-                    }
-                    const vm = 0.5 * (lo + hi);
-                    const pm = self.profileRH(vm);
-                    if (pm.radius <= pole_tol and (self.v_closed or (vm > self.v_domain[0] + v_eps and vm < self.v_domain[1] - v_eps))) {
-                        return invalid;
-                    }
-                }
-            }
-        }
-
-        // 2) Self-intersection & fold-back checks in the 2D (r, h) meridian half-plane.
         const seg_eps = 1e-9 * @max(1.0, self.max_radius);
         for (0..n - 1) |i| {
             try self.work.spend(4 * (n - 1 - i));
@@ -1941,13 +1996,15 @@ pub fn append(ctx: *Context, e: Entity, same_sense: bool, authored: []const []co
         if (!(orient(v[t[0]].uv, v[t[1]].uv, v[t[2]].uv) > 0)) return invalid;
     }
     if (try overlapsPeriod(ctx, rings, triangles, &face, wraps)) return invalid;
+    const boundary = face.vertices.items.len;
+    const limit: usize = if (ctx.display) max_display else max_added;
     for (triangles) |t| try face.add(t);
-    if (!try face.refine(if (ctx.display) max_display else max_added)) return error.GeometryTooLarge;
+    if (!try face.refine(limit)) return error.GeometryTooLarge;
 
-    // Repair slivers whose orientation flips after f32 vertex publication, then
-    // never silently emit folded/reversed regular triangles in strict mode.
+    // Repair slivers whose orientation flips or severely tilts after f32 vertex
+    // publication, then never silently emit folded/reversed triangles in strict mode.
     if (!ctx.approximate and (surface == .spline or surface == .revolution)) {
-        try face.repairFoldedRounded();
+        try face.repairFoldedRounded(boundary);
         for (face.triangles.items) |t| {
             const v0 = face.vertices.items[t[0]];
             const v1 = face.vertices.items[t[1]];
@@ -2367,59 +2424,290 @@ pub const Face = struct {
         const surf_len = vec.length(surf_n);
         const scale_n = vec.length(s.du) * vec.length(s.dv);
         if (!(surf_len > 1e-10 * scale_n and scale_n > 0)) return false;
-        return !(tri_len > 0) or vec.dot(tri_n, surf_n) <= 0;
+        if (!(tri_len > 0) or vec.dot(tri_n, surf_n) <= 0) return true;
+        // Also flag severe f32 normal tilt (> ~30 deg from the true f64 plane),
+        // which can invert projected XY orientation even while 3D dot > 0.
+        const n64 = vec.cross(vec.sub(v1.point, v0.point), vec.sub(v2.point, v0.point));
+        const len64 = vec.length(n64);
+        return len64 > 0 and vec.dot(tri_n, n64) < 0.85 * tri_len * len64;
     }
 
-    /// Flip interior diagonals adjacent to triangles that reverse or collapse
-    /// after f32 vertex quantization (preserving watertight boundaries and
-    /// chord tolerance).
-    fn repairFoldedRounded(self: *Face) Error!void {
+    /// Collect all triangles incident to vertex `target` starting from half-edge
+    /// `start_edge` (whose origin is `target`), walking both CCW and CW around
+    /// `target` via `twins`. Returns false if the ring exceeds the stack cap.
+    fn collectVertexRing(self: *const Face, start_edge: u32, target: u32, out_tris: *[64]u32, out_len: *usize) bool {
+        out_len.* = 0;
+        // Walk CCW: from outgoing half-edge e=(target -> x) in tri i, prev edge in tri i
+        // is (y -> target); its twin is outgoing (target -> y) in the next CCW triangle.
+        var e = start_edge;
+        while (true) {
+            const ti = e / 3;
+            const ek = e % 3;
+            if (self.triangles.items[ti][ek] != target) return false;
+            if (out_len.* >= out_tris.len) return false;
+            out_tris[out_len.*] = ti;
+            out_len.* += 1;
+            const prev_e = 3 * ti + (ek + 2) % 3;
+            const twin = self.twins.items[prev_e];
+            if (twin == none or twin == start_edge) break;
+            e = twin;
+        }
+        // If we hit a boundary walking CCW, also walk CW from start_edge's twin.
+        const first_twin = self.twins.items[start_edge];
+        if (first_twin != none) {
+            var cur = first_twin;
+            while (true) {
+                const ti = cur / 3;
+                const ck = cur % 3;
+                // cur is (x -> target); its next edge in tri ti is outgoing (target -> z).
+                const out_e = 3 * ti + (ck + 1) % 3;
+                if (out_e == start_edge) break;
+                // Check if already collected in the closed-ring CCW walk.
+                var seen = false;
+                for (out_tris[0..out_len.*]) |prev_ti| if (prev_ti == ti) {
+                    seen = true;
+                    break;
+                };
+                if (seen) break;
+                if (out_len.* >= out_tris.len) return false;
+                out_tris[out_len.*] = ti;
+                out_len.* += 1;
+                const next_twin = self.twins.items[out_e];
+                if (next_twin == none) break;
+                cur = next_twin;
+            }
+        }
+        return true;
+    }
+
+    /// Collapse interior vertex `a` onto neighbor `b` along half-edge `e = (a -> b)`.
+    /// Never moves or deletes any boundary vertex (`a >= boundary`), checks the
+    /// manifold link condition, UV properness, chord tolerance, and non-folding
+    /// of every surviving triangle in `a`'s 1-ring.
+    fn tryCollapseInteriorEdge(self: *Face, e: u32, boundary: usize, dead: []bool) Error!bool {
+        const f = self.twins.items[e];
+        if (f == none) return false;
+        const t_left = e / 3;
+        const ek = e % 3;
+        const t_right = f / 3;
+        const fk = f % 3;
+        if (dead[t_left] or dead[t_right]) return false;
+        const a = self.triangles.items[t_left][ek];
+        const b = self.triangles.items[t_left][(ek + 1) % 3];
+        const c = self.triangles.items[t_left][(ek + 2) % 3];
+        const d = self.triangles.items[t_right][(fk + 2) % 3];
+        if (a < boundary or a == b or c == d) return false;
+
+        var a_tris: [64]u32 = undefined;
+        var a_len: usize = 0;
+        if (!self.collectVertexRing(e, a, &a_tris, &a_len)) return false;
+
+        var b_tris: [64]u32 = undefined;
+        var b_len: usize = 0;
+        if (!self.collectVertexRing(f, b, &b_tris, &b_len)) return false;
+
+        // Collect neighbors of b for the manifold link condition.
+        var b_nb: [128]u32 = undefined;
+        var b_nb_len: usize = 0;
+        for (b_tris[0..b_len]) |ti| {
+            if (dead[ti]) continue;
+            for (self.triangles.items[ti]) |vid| {
+                if (vid == b) continue;
+                var dup = false;
+                for (b_nb[0..b_nb_len]) |prev_v| if (prev_v == vid) {
+                    dup = true;
+                    break;
+                };
+                if (!dup) {
+                    if (b_nb_len >= b_nb.len) return false;
+                    b_nb[b_nb_len] = vid;
+                    b_nb_len += 1;
+                }
+            }
+        }
+
         const v = self.vertices.items;
-        for (0..4) |_| {
-            var changed = false;
+        var old_bad: usize = 0;
+        var new_bad: usize = 0;
+        var old_flipped: usize = 0;
+        var new_flipped: usize = 0;
+        for (a_tris[0..a_len]) |ti| {
+            if (dead[ti]) continue;
+            const tri = self.triangles.items[ti];
+            if (self.isBadRoundedTri(v[tri[0]], v[tri[1]], v[tri[2]])) old_bad += 1;
+            if (self.isFoldedRoundedTri(v[tri[0]], v[tri[1]], v[tri[2]])) old_flipped += 1;
+            if (ti == t_left or ti == t_right) continue;
+            // Find a's corner in tri = (a, u, w).
+            const k: usize = if (tri[0] == a) 0 else if (tri[1] == a) 1 else if (tri[2] == a) 2 else return false;
+            const u = tri[(k + 1) % 3];
+            const w = tri[(k + 2) % 3];
+            if (u == b or w == b) return false;
+            // Link condition: no neighbor of a outside {b, c, d} may already be adjacent to b.
+            for ([_]u32{ u, w }) |nb| {
+                if (nb == c or nb == d) continue;
+                for (b_nb[0..b_nb_len]) |existing| {
+                    if (existing == nb) return false;
+                }
+            }
+            if (!proper(v[b].uv, v[u].uv, v[w].uv)) return false;
+            if (self.isFoldedTri(v[b], v[u], v[w])) return false;
+            if (self.isFoldedRoundedTri(v[b], v[u], v[w])) new_flipped += 1;
+            if (self.isBadRoundedTri(v[b], v[u], v[w])) new_bad += 1;
+            // Check chord error on new radial edges (b, u) and (b, w).
+            if (u != c and u != d and !((try self.bow(v[b], v[u])).off <= self.chord)) return false;
+            if (w != c and w != d and !((try self.bow(v[b], v[w])).off <= self.chord)) return false;
+        }
+        const edge_tiny = vec.distance(v[a].point, v[b].point) <= 0.1 * self.chord;
+        const improves = (new_flipped < old_flipped) or
+            (new_flipped == 0 and new_bad < old_bad) or
+            (old_flipped > 0 and new_flipped <= old_flipped and edge_tiny);
+        if (!improves) return false;
+
+        // Commit half-edge collapse: rewire the two deleted triangles' outer twins.
+        const e_bc = 3 * t_left + (ek + 1) % 3;
+        const e_ca = 3 * t_left + (ek + 2) % 3;
+        const e_ad = 3 * t_right + (fk + 1) % 3;
+        const e_db = 3 * t_right + (fk + 2) % 3;
+        const t_bc = self.twins.items[e_bc];
+        const t_ca = self.twins.items[e_ca];
+        const t_ad = self.twins.items[e_ad];
+        const t_db = self.twins.items[e_db];
+        if (t_ca == none or t_ad == none) return false;
+
+        if (t_bc != none) {
+            self.bind(t_bc, t_ca, false);
+        } else {
+            self.twins.items[t_ca] = none;
+        }
+        if (t_db != none) {
+            self.bind(t_db, t_ad, false);
+        } else {
+            self.twins.items[t_ad] = none;
+        }
+
+        for (a_tris[0..a_len]) |ti| {
+            if (ti == t_left or ti == t_right or dead[ti]) continue;
+            for (&self.triangles.items[ti]) |*vid| {
+                if (vid.* == a) vid.* = b;
+            }
+        }
+        dead[t_left] = true;
+        dead[t_right] = true;
+        for (0..3) |k| {
+            self.twins.items[3 * t_left + k] = none;
+            self.twins.items[3 * t_right + k] = none;
+        }
+        return true;
+    }
+
+    /// Flip or collapse interior edges adjacent to triangles that reverse,
+    /// collapse, or severely tilt after f32 vertex quantization (preserving
+    /// watertight boundaries and chord tolerance).
+    fn repairFoldedRounded(self: *Face, boundary: usize) Error!void {
+        const nt = self.triangles.items.len;
+        const dead = try self.alloc.alloc(bool, nt);
+        @memset(dead, false);
+        var any_dead = false;
+
+        for (0..32) |_| {
+            var any_change = false;
+            // 1) Flip pass: prefer non-destructive twin-edge flips first.
+            for (0..4) |_| {
+                var changed = false;
+                var i: usize = 0;
+                while (i < nt) : (i += 1) {
+                    if (dead[i]) continue;
+                    const v = self.vertices.items;
+                    const t = self.triangles.items[i];
+                    if (!self.isBadRoundedTri(v[t[0]], v[t[1]], v[t[2]])) continue;
+                    for (0..3) |ek| {
+                        const e: u32 = @intCast(3 * i + ek);
+                        const f = self.twins.items[e];
+                        if (f == none) continue;
+                        const j = f / 3;
+                        if (dead[j]) continue;
+                        const fk = f % 3;
+                        const a = t[ek];
+                        const b = t[(ek + 1) % 3];
+                        const c = t[(ek + 2) % 3];
+                        const d = self.triangles.items[j][(fk + 2) % 3];
+                        if (!(proper(v[a].uv, v[d].uv, v[c].uv) and proper(v[d].uv, v[b].uv, v[c].uv))) continue;
+                        if (self.isFoldedTri(v[a], v[d], v[c]) or self.isFoldedTri(v[d], v[b], v[c])) continue;
+                        if (self.isBadRoundedTri(v[a], v[d], v[c]) or self.isBadRoundedTri(v[d], v[b], v[c])) continue;
+                        const diag = try self.bow(v[c], v[d]);
+                        if (!(diag.off <= self.chord)) continue;
+                        const e_bc: u32 = @intCast(3 * i + (ek + 1) % 3);
+                        const e_ca: u32 = @intCast(3 * i + (ek + 2) % 3);
+                        const e_ad: u32 = @intCast(3 * j + (fk + 1) % 3);
+                        const e_db: u32 = @intCast(3 * j + (fk + 2) % 3);
+                        const t_bc = self.twins.items[e_bc];
+                        const f_bc = self.flat_edges.items[e_bc];
+                        const t_ca = self.twins.items[e_ca];
+                        const f_ca = self.flat_edges.items[e_ca];
+                        const t_ad = self.twins.items[e_ad];
+                        const f_ad = self.flat_edges.items[e_ad];
+                        const t_db = self.twins.items[e_db];
+                        const f_db = self.flat_edges.items[e_db];
+                        self.triangles.items[i] = .{ a, d, c };
+                        self.triangles.items[j] = .{ d, b, c };
+                        self.bind(@intCast(3 * i + 0), t_ad, f_ad);
+                        self.bind(@intCast(3 * i + 2), t_ca, f_ca);
+                        self.bind(@intCast(3 * j + 0), t_db, f_db);
+                        self.bind(@intCast(3 * j + 1), t_bc, f_bc);
+                        self.bind(@intCast(3 * i + 1), @intCast(3 * j + 2), true);
+                        changed = true;
+                        any_change = true;
+                        break;
+                    }
+                }
+                if (!changed) break;
+            }
+
+            // 2) Collapse pass: remove sub-ULP interior vertex clusters where
+            //    f32 quantization collapses edge deltas below 1 ULP.
             var i: usize = 0;
-            while (i < self.triangles.items.len) : (i += 1) {
+            while (i < nt) : (i += 1) {
+                if (dead[i]) continue;
+                const v = self.vertices.items;
                 const t = self.triangles.items[i];
                 if (!self.isBadRoundedTri(v[t[0]], v[t[1]], v[t[2]])) continue;
-                for (0..3) |ek| {
+                // Order the 3 edges shortest-first so sub-ULP clusters collapse cleanly.
+                var order = [3]usize{ 0, 1, 2 };
+                const lens = [3]f64{
+                    vec.distance(v[t[0]].point, v[t[1]].point),
+                    vec.distance(v[t[1]].point, v[t[2]].point),
+                    vec.distance(v[t[2]].point, v[t[0]].point),
+                };
+                if (lens[order[1]] < lens[order[0]]) std.mem.swap(usize, &order[0], &order[1]);
+                if (lens[order[2]] < lens[order[1]]) std.mem.swap(usize, &order[1], &order[2]);
+                if (lens[order[1]] < lens[order[0]]) std.mem.swap(usize, &order[0], &order[1]);
+
+                for (order) |ek| {
                     const e: u32 = @intCast(3 * i + ek);
                     const f = self.twins.items[e];
                     if (f == none) continue;
-                    const j = f / 3;
-                    const fk = f % 3;
-                    const a = t[ek];
-                    const b = t[(ek + 1) % 3];
-                    const c = t[(ek + 2) % 3];
-                    const d = self.triangles.items[j][(fk + 2) % 3];
-                    if (!(proper(v[a].uv, v[d].uv, v[c].uv) and proper(v[d].uv, v[b].uv, v[c].uv))) continue;
-                    if (self.isFoldedTri(v[a], v[d], v[c]) or self.isFoldedTri(v[d], v[b], v[c])) continue;
-                    if (self.isBadRoundedTri(v[a], v[d], v[c]) or self.isBadRoundedTri(v[d], v[b], v[c])) continue;
-                    const diag = try self.bow(v[c], v[d]);
-                    if (!(diag.off <= self.chord)) continue;
-                    const e_bc: u32 = @intCast(3 * i + (ek + 1) % 3);
-                    const e_ca: u32 = @intCast(3 * i + (ek + 2) % 3);
-                    const e_ad: u32 = @intCast(3 * j + (fk + 1) % 3);
-                    const e_db: u32 = @intCast(3 * j + (fk + 2) % 3);
-                    const t_bc = self.twins.items[e_bc];
-                    const f_bc = self.flat_edges.items[e_bc];
-                    const t_ca = self.twins.items[e_ca];
-                    const f_ca = self.flat_edges.items[e_ca];
-                    const t_ad = self.twins.items[e_ad];
-                    const f_ad = self.flat_edges.items[e_ad];
-                    const t_db = self.twins.items[e_db];
-                    const f_db = self.flat_edges.items[e_db];
-                    self.triangles.items[i] = .{ a, d, c };
-                    self.triangles.items[j] = .{ d, b, c };
-                    self.bind(@intCast(3 * i + 0), t_ad, f_ad);
-                    self.bind(@intCast(3 * i + 2), t_ca, f_ca);
-                    self.bind(@intCast(3 * j + 0), t_db, f_db);
-                    self.bind(@intCast(3 * j + 1), t_bc, f_bc);
-                    self.bind(@intCast(3 * i + 1), @intCast(3 * j + 2), true);
-                    changed = true;
-                    break;
+                    // Try collapsing either endpoint (preferring interior -> boundary if one is on boundary).
+                    if (try self.tryCollapseInteriorEdge(e, boundary, dead) or
+                        try self.tryCollapseInteriorEdge(f, boundary, dead))
+                    {
+                        any_dead = true;
+                        any_change = true;
+                        break;
+                    }
                 }
             }
-            if (!changed) break;
+            if (!any_change) break;
+        }
+
+        if (any_dead) {
+            var write: usize = 0;
+            for (self.triangles.items, 0..) |tri, idx| {
+                if (!dead[idx]) {
+                    self.triangles.items[write] = tri;
+                    write += 1;
+                }
+            }
+            self.triangles.items.len = write;
         }
     }
 
@@ -2641,8 +2929,8 @@ pub const Face = struct {
         self.bind(3 * t2 + 0, 3 * right + 0, false);
         self.bind(3 * right + 1, 3 * t3 + 2, false);
         for ([_]u32{
-            3 * left + 0, 3 * left + 1,  3 * left + 2,
-            3 * t2 + 0,   3 * t2 + 1,    3 * right + 1,
+            3 * left + 0,  3 * left + 1, 3 * left + 2,
+            3 * t2 + 0,    3 * t2 + 1,   3 * right + 1,
             3 * right + 2, 3 * t3 + 1,
         }) |edge| {
             try self.queueFlip(edge);
