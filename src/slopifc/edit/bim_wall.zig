@@ -118,14 +118,24 @@ pub const WindowInput = struct {
 };
 pub const Ids = struct { wall_id: u64, opening_id: u64 = 0, window_id: u64 = 0 };
 
-fn wallShape(g: *const Graph, product_id: u64, context: *const ctx.Context, length: f64, thickness: f64, height: f64, detail: WallEnds, styles: []const V) !u64 {
+fn wallShape(g: *const Graph, product_id: u64, context: *const ctx.Context, length: f64, thickness: f64, height: f64, detail: WallEnds, body_offset: Vec3, axis_y: f64, styles: []const V) !u64 {
     @branchHint(.cold);
-    var solid = if (near(detail.skew[0], 0) and near(detail.skew[1], 0)) try box(g, .{ length / 2, 0, 0 }, length, thickness, height) else try common.writePolygonSolid(g, &.{&footprint(length, thickness, detail.skew)}, height, context.metres_per_unit, &.{});
-    solid = try clippedItem(g, solid, detail, .{ 0, 0, 0 });
+    var solid: u64 = undefined;
+    if (near(detail.skew[0], 0) and near(detail.skew[1], 0)) {
+        solid = try box(g, .{ length / 2, body_offset[1], body_offset[2] }, length, thickness, height);
+    } else {
+        var pts = footprint(length, thickness, detail.skew);
+        if (!near(body_offset[1], 0)) for (&pts) |*p| {
+            p[1] += body_offset[1];
+        };
+        solid = try common.writePolygonSolid(g, &.{&pts}, height, context.metres_per_unit, &.{});
+        if (!near(body_offset[2], 0)) try g.set(solid, 1, ref(try axis3(g, .{ 0, 0, body_offset[2] }, null)));
+    }
+    solid = try clippedItem(g, solid, detail, body_offset);
     try applyStyle(g, solid, styles);
     const b = try shape(g, product_id, context.body_context, "Body", if (detail.count > 0) "Clipping" else "SweptSolid", &.{ref(solid)});
     if (context.axis_context == 0) return definition(g, product_id, &.{b});
-    const line = try g.create("IFCPOLYLINE", &.{list(&.{ ref(try point(g, &.{ 0, 0 })), ref(try point(g, &.{ length, 0 })) })});
+    const line = try g.create("IFCPOLYLINE", &.{list(&.{ ref(try point(g, &.{ 0, axis_y })), ref(try point(g, &.{ length, axis_y })) })});
     return definition(g, product_id, &.{ try shape(g, product_id, context.axis_context, "Axis", "Curve2D", &.{ref(line)}), b });
 }
 
@@ -140,7 +150,11 @@ fn clippedItem(g: *const Graph, base: u64, detail: WallEnds, offset: Vec3) !u64 
         for (&origin, offset) |*v, d| v.* += d;
         const pos = try common.axisFull(g, .{ .origin = origin, .axes = .{ x, .{ 0, 1, 0 }, n } });
         const surface = try g.create("IFCPLANE", &.{ref(pos)});
-        const half = try g.create("IFCHALFSPACESOLID", &.{ ref(surface), .{ .boolean = false } });
+        const half = if (plane.boundary) |bound| blk: {
+            const bound_pos = try axis3(g, offset, null);
+            const curve = try common.polyline(g, bound, true, common.rings.signedArea2(bound) < 0);
+            break :blk try g.create("IFCPOLYGONALBOUNDEDHALFSPACE", &.{ ref(surface), .{ .boolean = false }, ref(bound_pos), ref(curve) });
+        } else try g.create("IFCHALFSPACESOLID", &.{ ref(surface), .{ .boolean = false } });
         solid = try g.create("IFCBOOLEANCLIPPINGRESULT", &.{ .{ .enumeration = "DIFFERENCE" }, ref(solid), ref(half) });
     }
     return solid;
@@ -207,7 +221,7 @@ pub fn createStraightWall(g: *const Graph, i: WallInput) !Ids {
     frame.origin[0] -= frame.x[1] * shift;
     frame.origin[1] += frame.x[0] * shift;
     const at = try local(g, context.placement, frame.origin, frame.x);
-    const rep = try wallShape(g, 0, &context, frame.length, i.thickness, i.height, .{}, try common.bodyStyles(g, i.body_rgba, i.body_style_name));
+    const rep = try wallShape(g, 0, &context, frame.length, i.thickness, i.height, .{}, .{ 0, 0, 0 }, 0, try common.bodyStyles(g, i.body_rgba, i.body_style_name));
     const wall = try product(g, "IFCWALL", gid(i.random_bytes, 0), owner, i.name, at, rep, 0, 0);
     try relation(g, "IFCRELCONTAINEDINSPATIALSTRUCTURE", gid(i.random_bytes, 1), owner, list(&.{ref(wall)}), ref(i.storey_id));
     return .{ .wall_id = wall };
@@ -217,6 +231,7 @@ const Rect = common.Rect;
 const Plane = struct {
     origin: Vec3,
     normal: Vec3,
+    boundary: ?common.Ring = null,
     fn distance(p: Plane, x: f64, y: f64, z: f64) f64 {
         return (x - p.origin[0]) * p.normal[0] + (y - p.origin[1]) * p.normal[1] + (z - p.origin[2]) * p.normal[2];
     }
@@ -272,7 +287,8 @@ pub fn recognizeWallWithOptions(g: *const Graph, id: u64, options: WallRecognize
     while (g.is(item, "IFCBOOLEANCLIPPINGRESULT")) {
         if (detail.count == 2 or !g.eq(item, 0, .enum_, "DIFFERENCE")) return error.ClippedSolid;
         const half = try g.link(item, 2);
-        if (!g.is(half, "IFCHALFSPACESOLID")) return error.ClippedSolid;
+        const bounded = g.is(half, "IFCPOLYGONALBOUNDEDHALFSPACE");
+        if (!bounded and !g.is(half, "IFCHALFSPACESOLID")) return error.ClippedSolid;
         const surface = try g.link(half, 0);
         if (!g.is(surface, "IFCPLANE")) return error.ClippedSolid;
         const plane = try g.axis(try g.link(surface, 0));
@@ -281,21 +297,35 @@ pub fn recognizeWallWithOptions(g: *const Graph, id: u64, options: WallRecognize
             for (&n) |*v| v.* = -v.*;
         } else if (!g.eq(half, 1, .enum_, "F")) return error.ClippedSolid;
         if (n[2] <= 1e-6) return error.ClippedSolid;
-        detail.clips[detail.count] = .{ .origin = plane.origin, .normal = n };
+        var boundary: ?common.Ring = null;
+        if (bounded) {
+            const bframe = g.axis(try g.link(half, 2)) catch |err| return if (err == error.OutOfMemory) err else error.ClippedSolid;
+            if (!near(bframe.axes[2][0], 0) or !near(bframe.axes[2][1], 0) or !near(@abs(bframe.axes[2][2]), 1)) return error.ClippedSolid;
+            const raw_pts = common.readPolyline2d(g, try g.link(half, 3), true) catch |err| return if (err == error.OutOfMemory) err else error.ClippedSolid;
+            const pts = try g.a.alloc(XY, raw_pts.len);
+            for (raw_pts, pts) |pt, *out| out.* = bframe.compose(.{ .origin = .{ pt[0], pt[1], 0 } }).origin[0..2].*;
+            boundary = pts;
+        }
+        detail.clips[detail.count] = .{ .origin = plane.origin, .normal = n, .boundary = boundary };
         detail.count += 1;
         item = try g.link(item, 1);
     }
     std.mem.reverse(Plane, detail.clips[0..detail.count]);
     const b = try common.readRect(g, item, true);
     detail.skew = b.skew;
-    const storey = if (options.storey_error) |err| return err else options.known_storey orelse try g.parent(id, "IFCRELCONTAINEDINSPATIALSTRUCTURE", 4, 5);
+    const storey = if (options.storey_error) |err| return err else options.known_storey orelse try common.parentOf(g, id, false);
     const storey_placement = options.known_storey_placement orelse try g.link(storey, 5);
     const f = try g.relativePlacement(try g.link(id, 5), storey_placement);
     if (!near(f.axes[2][0], 0) or !near(f.axes[2][1], 0) or !near(f.axes[2][2], 1)) return error.UnsupportedPlacement;
     const start: Vec3 = .{ b.center[0] - b.w / 2, b.center[1], b.center[2] };
-    for (detail.clips[0..detail.count]) |*p| for (0..3) |j| {
-        p.origin[j] -= start[j];
-    };
+    for (detail.clips[0..detail.count]) |*p| {
+        for (0..3) |j| p.origin[j] -= start[j];
+        if (p.boundary) |bound| {
+            const shifted = try g.a.alloc(XY, bound.len);
+            for (bound, shifted) |pt, *out| out.* = .{ pt[0] - start[0], pt[1] - start[1] };
+            p.boundary = shifted;
+        }
+    }
     const s = f.compose(.{ .origin = start }).origin;
     var openings: std.ArrayList(u64) = .empty;
     if (options.check_voids) {
@@ -327,7 +357,7 @@ const Bounds = struct { offset: f64, sill: f64, w: f64, h: f64 };
 fn openingBounds(g: *const Graph, id: u64, wall_id: u64, wall: Wall) !Bounds {
     @branchHint(.cold);
     const b = try singleBox(g, id, false);
-    const f = try g.transform(try g.link(id, 5), try g.link(wall_id, 5));
+    const f = try g.relativePlacement(try g.link(id, 5), try g.link(wall_id, 5));
     try checkAxes(f);
     if (@abs(f.origin[1] + b.center[1] - wall.body_start[1]) + wall.thickness / 2 > b.d / 2 + 1e-9) return error.UnsupportedBody;
     const x = f.origin[0] + b.center[0] - b.w / 2 - wall.body_start[0];
@@ -344,7 +374,7 @@ fn validateOpening(g: *const Graph, wall: Wall, id: u64, exclude: u64, b: Bounds
     @branchHint(.cold);
     try fits(b, wall.length, wall.height);
     if (!safeAlong(b, wall.length, wall.ends.skew)) return error.OpeningOutOfBounds;
-    if (wall.ends.count != 0) try openingClearance(b, wall.thickness, wall.ends, (try ctx.resolve(g, wall.storey_id)).metres_per_unit);
+    if (wall.ends.count != 0) try openingClearance(g.a, b, wall.thickness, wall.ends, (try ctx.resolve(g, wall.storey_id)).metres_per_unit);
     for (wall.opening_ids) |other| {
         if (other == exclude) continue;
         const s = try openingBounds(g, other, id, wall);
@@ -427,47 +457,310 @@ fn windowAssembly(g: *const Graph, id: u64, door: bool) !struct { window: Window
 pub const WallUpdate = struct { wall_id: u64, start: ?XY = null, end: ?XY = null, base_z: ?f64 = null, thickness: ?f64 = null, height: ?f64 = null };
 pub const WindowUpdate = struct { window_id: u64, offset_along_wall: ?f64 = null, sill_height: ?f64 = null, width: ?f64 = null, height: ?f64 = null };
 
-fn moveOpening(g: *const Graph, opening: u64, parent: u64, origin: Vec3) !void {
-    @branchHint(.cold);
-    const old = try g.link(opening, 5);
+const FillPlacement = struct {
+    fill: u64,
+    old_at: u64,
+    rel: ?ctx.Transform,
+};
+const CapturedFills = struct {
+    old_at: u64,
+    fills: []const u64,
+    placements: []const FillPlacement,
+};
+
+fn captureFills(g: *const Graph, opening: u64) !CapturedFills {
+    const old_at = try g.link(opening, 5);
     const fills = try common.openingFillings(g, opening);
-    for (fills) |fill| {
+    const placements = try g.a.alloc(FillPlacement, fills.len);
+    for (fills, placements) |fill, *slot| {
         const win_at = try g.link(fill, 5);
-        if (win_at == old) continue;
-        if (!g.is(win_at, "IFCLOCALPLACEMENT") or try g.link(win_at, 0) != old) return error.UnsupportedPlacement;
+        if (win_at == old_at or (g.is(win_at, "IFCLOCALPLACEMENT") and try g.link(win_at, 0) == old_at)) {
+            slot.* = .{ .fill = fill, .old_at = win_at, .rel = null };
+        } else {
+            slot.* = .{ .fill = fill, .old_at = win_at, .rel = try g.relativePlacement(win_at, old_at) };
+        }
     }
-    if (try g.link(old, 0) == parent) {
+    return .{ .old_at = old_at, .fills = fills, .placements = placements };
+}
+
+fn moveOpeningWithCaptured(g: *const Graph, opening: u64, captured: CapturedFills, parent: u64, origin: Vec3, wall_moved: bool) !void {
+    @branchHint(.cold);
+    const old = captured.old_at;
+    const same_local = (try g.link(old, 0) == parent) and blk: {
         const frame = try g.axis(try g.link(old, 1));
-        if (near(frame.origin[0], origin[0]) and near(frame.origin[1], origin[1]) and near(frame.origin[2], origin[2])) return;
+        break :blk near(frame.origin[0], origin[0]) and near(frame.origin[1], origin[1]) and near(frame.origin[2], origin[2]);
+    };
+    var at = old;
+    var opening_changed = wall_moved;
+    if (!same_local) {
+        at = try changePlacement(g, opening, parent, try axis3(g, origin, null), try shared(g, opening, 5, captured.fills));
+        opening_changed = true;
     }
-    const at = try changePlacement(g, opening, parent, try axis3(g, origin, null), try shared(g, opening, 5, fills));
-    if (at != old) {
-        for (fills) |fill| {
-            const win_at = try g.link(fill, 5);
+    if (!opening_changed) return;
+    for (captured.placements) |fp| {
+        if (fp.rel) |rel| {
+            // Fill was not placed relative to the opening (e.g. placed on the storey, as IfcOpenShell leaves it).
+            // Reparent it to the opening using its pre-move relative transform so it moves cleanly with its hole.
+            const cur_at = try g.link(fp.fill, 5);
+            if (cur_at == fp.old_at and try g.link(cur_at, 0) == at) continue;
+            _ = try changePlacement(g, fp.fill, at, try common.axisFull(g, rel), try common.sharedExcept(g, fp.fill, 5, &.{}, captured.fills));
+        } else if (at != old) {
+            const win_at = try g.link(fp.fill, 5);
             if (win_at == old) {
-                try g.set(fill, 5, ref(at));
+                try g.set(fp.fill, 5, ref(at));
                 continue;
             }
             if (try g.link(win_at, 0) == at) continue;
-            _ = try changePlacement(g, fill, at, try g.link(win_at, 1), try common.sharedExcept(g, fill, 5, &.{}, fills));
+            _ = try changePlacement(g, fp.fill, at, try g.link(win_at, 1), try common.sharedExcept(g, fp.fill, 5, &.{}, captured.fills));
         }
     }
 }
+
+fn moveOpening(g: *const Graph, opening: u64, parent: u64, origin: Vec3) !void {
+    @branchHint(.cold);
+    const captured = try captureFills(g, opening);
+    try moveOpeningWithCaptured(g, opening, captured, parent, origin, false);
+}
+
+fn readAxisY(g: *const Graph, id: u64) !f64 {
+    const rep = try g.link(id, 6);
+    if (rep == 0) return 0;
+    for (try g.refs(rep, 2)) |shape_id| {
+        if (!g.is(shape_id, "IFCSHAPEREPRESENTATION") or !g.eq(shape_id, 1, .string, "Axis")) continue;
+        const items = try g.refs(shape_id, 3);
+        if (items.len != 1) return 0;
+        const pts = common.readPolyline2d(g, items[0], false) catch {
+            if (!g.is(items[0], "IFCPOLYLINE")) return 0;
+            const ids = try g.refs(items[0], 0);
+            if (ids.len != 2) return 0;
+            const p0 = g.vector(ids[0], "IFCCARTESIANPOINT") catch return 0;
+            const p1 = g.vector(ids[1], "IFCCARTESIANPOINT") catch return 0;
+            if (near(p0[1], p1[1])) return p0[1];
+            return 0;
+        };
+        if (pts.len == 2 and near(pts[0][1], pts[1][1])) return pts[0][1];
+        return 0;
+    }
+    return 0;
+}
+
+const JoinMode = enum { l_miter, l_butt, t_butt };
+const JointRecord = struct {
+    rel: u64,
+    other_id: u64,
+    wall_is_relating: bool,
+    wall_end: End,
+    other_end: End,
+    mode: JoinMode,
+};
+
+fn detectJoinMode(a: Wall, b: Wall, end_a: End, end_b: End) JoinMode {
+    if (end_a == .ATPATH or end_b == .ATPATH) return .t_butt;
+    const ua = a.x_dir[0..2].*;
+    const ub = b.x_dir[0..2].*;
+    const cr = common.cross(ua, ub);
+    const sine = @abs(cr);
+    if (sine <= 1e-6) return .l_miter;
+    const d = common.sub(b.start_local, a.start_local);
+    const sa = common.cross(d, ub) / cr;
+    const sb = common.cross(d, ua) / cr;
+    const cur_a: f64 = if (end_a == .ATSTART) 0 else a.length;
+    const cur_b: f64 = if (end_b == .ATSTART) 0 else b.length;
+    const miter_err = @abs(cur_a - sa) + @abs(cur_b - sb);
+    const butt_sa = sa - end_a.away() * (b.thickness / 2) / sine;
+    const butt_sb = sb + end_b.away() * (a.thickness / 2) / sine;
+    const butt_err = @abs(cur_a - butt_sa) + @abs(cur_b - butt_sb);
+    return if (butt_err + 1e-6 < miter_err) .l_butt else .l_miter;
+}
+
+fn collectJoints(g: *const Graph, id: u64, w: Wall) ![]const JointRecord {
+    var out: std.ArrayList(JointRecord) = .empty;
+    for (try g.related(id, connection)) |r| {
+        const a_id = try g.link(r, 5);
+        const b_id = try g.link(r, 6);
+        if (a_id != id and b_id != id) continue;
+        const wall_is_relating = a_id == id;
+        const other_id = if (wall_is_relating) b_id else a_id;
+        const wall_end = existingEnd(g, r, id) catch continue;
+        const other_end = existingEnd(g, r, other_id) catch continue;
+        const mode: JoinMode = if (recognizeWall(g, other_id)) |other|
+            (if (wall_is_relating) detectJoinMode(w, other, wall_end, other_end) else detectJoinMode(other, w, other_end, wall_end))
+        else |err| blk: {
+            if (err == error.OutOfMemory) return err;
+            break :blk .l_miter;
+        };
+        try out.append(g.a, .{
+            .rel = r,
+            .other_id = other_id,
+            .wall_is_relating = wall_is_relating,
+            .wall_end = wall_end,
+            .other_end = other_end,
+            .mode = mode,
+        });
+    }
+    return out.items;
+}
+
+fn squareWallEnd(g: *const Graph, id: u64, end: End) !void {
+    if (end == .ATPATH) return;
+    const other = recognizeWall(g, id) catch |err| return if (err == error.OutOfMemory) err else {};
+    var ends = other.ends;
+    const slot: usize = @intFromBool(end == .ATEND);
+    if (near(ends.skew[slot], 0)) return;
+    ends.skew[slot] = 0;
+    var changes = Replacements.begin(g);
+    _ = try reshapeWall(g, &changes, .{ .wall_id = id }, other, ends, 0, true);
+    try changes.finish(g);
+}
+
+fn validateTrim(g: *const Graph, id: u64, w: Wall, end: End, s: f64, skew: f64, scale: f64) !void {
+    if (end == .ATPATH) return;
+    var ends = w.ends;
+    const start = end == .ATSTART;
+    ends.skew[@intFromBool(!start)] = skew;
+    if (near(w.ends.skew[@intFromBool(!start)], skew) and near(s, if (start) 0 else w.length)) return;
+    const len = if (start) w.length - s else s;
+    try positive(&.{len});
+    const pts = footprint(len, w.thickness, ends.skew);
+    if (len - @abs(ends.skew[1] - ends.skew[0]) < common.rings.separation(&pts, scale)) return error.JoinCollapsesWall;
+    common.rings.validate(g.a, &.{&pts}, scale) catch |err| return if (err == error.OutOfMemory) err else error.JoinCollapsesWall;
+    const start_shift: f64 = if (start) s else 0;
+    const p = common.advance(w.start_local, w.x_dir[0..2].*, s);
+    const f = try layout(if (start) p else w.start_local, if (start) w.end_local else p, w.base_z, w.thickness, w.height);
+    for (ends.clips[0..ends.count]) |*clip| {
+        try transformClipInPlace(g.a, clip, w, f.origin, f.x);
+    }
+    try activePlanes(g.a, &ends, f.length, w.thickness, w.height, scale);
+    for (w.opening_ids) |oid| {
+        var b = try openingBounds(g, oid, id, w);
+        b.offset -= start_shift;
+        if (!safeAlong(b, f.length, ends.skew)) return error.JoinClipsOpening;
+        try fits(b, f.length, w.height);
+        try openingClearance(g.a, b, w.thickness, ends, scale);
+    }
+}
+
+fn tryRejoin(g: *const Graph, updated_id: u64, j: JointRecord, start_changed: bool, end_changed: bool) !bool {
+    const ids = [2]u64{
+        if (j.wall_is_relating) updated_id else j.other_id,
+        if (j.wall_is_relating) j.other_id else updated_id,
+    };
+    const ends = [2]End{
+        if (j.wall_is_relating) j.wall_end else j.other_end,
+        if (j.wall_is_relating) j.other_end else j.wall_end,
+    };
+    const walls = [2]Wall{
+        recognizeWall(g, ids[0]) catch |err| return if (err == error.OutOfMemory) err else false,
+        recognizeWall(g, ids[1]) catch |err| return if (err == error.OutOfMemory) err else false,
+    };
+    const a = walls[0];
+    const b = walls[1];
+    if (a.storey_id != b.storey_id) return false;
+    if (@max(a.base_z, b.base_z) >= @min(a.base_z + a.height, b.base_z + b.height)) return false;
+    const ua = a.x_dir[0..2].*;
+    const ub = b.x_dir[0..2].*;
+    const cr = common.cross(ua, ub);
+    const sine = @abs(cr);
+    if (sine <= 1e-6) return false;
+    const d = common.sub(b.start_local, a.start_local);
+    var stations = [2]f64{ common.cross(d, ub) / cr, common.cross(d, ua) / cr };
+    const tee = ends[0] == .ATPATH or ends[1] == .ATPATH;
+    const min_angle = std.math.pi / 12.0;
+    const cosine = common.dot(ua, ub) * ends[0].away() * ends[1].away();
+    const angle = std.math.atan2(sine, if (tee) @abs(cosine) else cosine);
+    if (angle < min_angle or angle > std.math.pi - min_angle) return false;
+    const ha = a.thickness / 2;
+    const hb = b.thickness / 2;
+    const extension = 2 * @max(a.thickness, b.thickness);
+    const updated_idx: usize = if (j.wall_is_relating) 0 else 1;
+    for (walls, ends, stations, 0..) |w, e, s, k| {
+        if (e == .ATPATH) {
+            if (s < -1e-6 or s > w.length + 1e-6) return false;
+        } else if (k == updated_idx and ((e == .ATSTART and start_changed) or (e == .ATEND and end_changed))) {
+            // If the caller explicitly moved this wall's joined endpoint away from the partner's line,
+            // do not snap it back; drop the joint cleanly instead.
+            const endpoint: f64 = if (e == .ATSTART) 0 else w.length;
+            if (@abs(s - endpoint) > (ha + hb) / sine + 1e-6) return false;
+        } else {
+            if (s < -extension or s > w.length + extension) return false;
+        }
+    }
+    var skews: XY = undefined;
+    if (tee or j.mode == .l_butt) {
+        skews = .{ ha * common.dot(ua, ub) / cr, -hb * common.dot(ua, ub) / cr };
+        stations[0] += ends[0].away() * hb / sine * (if (tee) @as(f64, 1) else -1);
+        stations[1] += ends[1].away() * ha / sine;
+    } else {
+        const signed = std.math.copysign(sine, cr * ends[0].away() * ends[1].away());
+        skews = .{ (hb + ha * cosine) / signed, -(ha + hb * cosine) / signed };
+    }
+    const context = try ctx.resolve(g, a.storey_id);
+    for (walls, ids, ends, stations, skews) |w, id, e, s, sk| {
+        validateTrim(g, id, w, e, s, sk, context.metres_per_unit) catch |err| return if (err == error.OutOfMemory) err else false;
+    }
+    var changes = Replacements.begin(g);
+    for (walls, ids, ends, stations, skews) |w, id, e, s, sk| {
+        try trimEnd(g, &changes, id, w, e, s, sk, context.metres_per_unit);
+    }
+    try changes.finish(g);
+    return true;
+}
+
 pub fn updateWall(g: *const Graph, i: WallUpdate) !Ids {
     @branchHint(.cold);
     errdefer g.o.?.abort();
     try g.requireSchema();
     const w = try recognizeWall(g, i.wall_id);
+    const start_changed = i.start != null and (!near(i.start.?[0], w.start_local[0]) or !near(i.start.?[1], w.start_local[1]));
+    const end_changed = i.end != null and (!near(i.end.?[0], w.end_local[0]) or !near(i.end.?[1], w.end_local[1]));
+    const thick_changed = i.thickness != null and !near(i.thickness.?, w.thickness);
+    const z_changed = (i.base_z != null and !near(i.base_z.?, w.base_z)) or (i.height != null and !near(i.height.?, w.height));
+    const plan_changed = start_changed or end_changed or thick_changed;
+    const joints = if (plan_changed or z_changed) try collectJoints(g, i.wall_id, w) else &.{};
     var ends = w.ends;
-    if (i.start != null or i.end != null or i.thickness != null) {
-        ends.skew = .{ 0, 0 };
-        try removeConnections(g, i.wall_id);
-    }
+    if (plan_changed) ends.skew = .{ 0, 0 };
     var changes = Replacements.begin(g);
     const result = try reshapeWall(g, &changes, i, w, ends, 0, false);
     try changes.finish(g);
+    if (joints.len != 0) {
+        const updated = try recognizeWall(g, i.wall_id);
+        for (joints) |j| {
+            if (!plan_changed) {
+                // Only base_z/height changed: keep joint untouched if elevations still overlap.
+                if (recognizeWall(g, j.other_id)) |other| {
+                    if (@max(updated.base_z, other.base_z) < @min(updated.base_z + updated.height, other.base_z + other.height)) continue;
+                } else |err| {
+                    if (err == error.OutOfMemory) return err;
+                    continue;
+                }
+            }
+            if (try tryRejoin(g, i.wall_id, j, start_changed, end_changed)) continue;
+            try g.o.?.delete(g.base, try deps.properties.rowFor(g.o.?, g.base, j.rel));
+            try squareWallEnd(g, j.other_id, j.other_end);
+            if (!plan_changed) try squareWallEnd(g, i.wall_id, j.wall_end);
+        }
+    }
     return result;
 }
+
+fn transformClipInPlace(a: std.mem.Allocator, p: *Plane, w: Wall, new_origin: Vec3, new_x: Vec3) !void {
+    const nx = w.x_dir[0] * p.normal[0] - w.x_dir[1] * p.normal[1];
+    const ny = w.x_dir[1] * p.normal[0] + w.x_dir[0] * p.normal[1];
+    const x = w.start_local[0] + w.x_dir[0] * p.origin[0] - w.x_dir[1] * p.origin[1] - new_origin[0];
+    const y = w.start_local[1] + w.x_dir[1] * p.origin[0] + w.x_dir[0] * p.origin[1] - new_origin[1];
+    p.origin = .{ x * new_x[0] + y * new_x[1], -x * new_x[1] + y * new_x[0], w.base_z + p.origin[2] - new_origin[2] };
+    p.normal = .{ nx * new_x[0] + ny * new_x[1], -nx * new_x[1] + ny * new_x[0], p.normal[2] };
+    if (p.boundary) |bound| {
+        const moved = try a.alloc(XY, bound.len);
+        for (bound, moved) |pt, *out| {
+            const bx = w.start_local[0] + w.x_dir[0] * pt[0] - w.x_dir[1] * pt[1] - new_origin[0];
+            const by = w.start_local[1] + w.x_dir[1] * pt[0] + w.x_dir[0] * pt[1] - new_origin[1];
+            out.* = .{ bx * new_x[0] + by * new_x[1], -bx * new_x[1] + by * new_x[0] };
+        }
+        p.boundary = moved;
+    }
+}
+
 noinline fn reshapeWall(g: *const Graph, changes: *Replacements, i: WallUpdate, w: Wall, detail: WallEnds, start_shift: f64, force: bool) !Ids {
     var ends = detail;
     const context = try ctx.resolve(g, w.storey_id);
@@ -475,38 +768,43 @@ noinline fn reshapeWall(g: *const Graph, changes: *Replacements, i: WallUpdate, 
     if (t != w.thickness and try layerLocked(g, i.wall_id)) return error.MaterialLayerSetThicknessLocked;
     const h = i.height orelse w.height;
     const f = try layout(i.start orelse w.start_local, i.end orelse w.end_local, i.base_z orelse w.base_z, t, h);
-    // Keep clipping planes fixed in the storey frame when the centerline moves.
+    // Keep clipping planes (and bounded roof polygons) fixed in the storey frame when the centerline moves.
     for (ends.clips[0..ends.count]) |*p| {
-        const nx = w.x_dir[0] * p.normal[0] - w.x_dir[1] * p.normal[1];
-        const ny = w.x_dir[1] * p.normal[0] + w.x_dir[0] * p.normal[1];
-        const x = w.start_local[0] + w.x_dir[0] * p.origin[0] - w.x_dir[1] * p.origin[1] - f.origin[0];
-        const y = w.start_local[1] + w.x_dir[1] * p.origin[0] + w.x_dir[0] * p.origin[1] - f.origin[1];
-        p.origin = .{ x * f.x[0] + y * f.x[1], -x * f.x[1] + y * f.x[0], w.base_z + p.origin[2] - f.origin[2] };
-        p.normal = .{ nx * f.x[0] + ny * f.x[1], -nx * f.x[1] + ny * f.x[0], p.normal[2] };
+        try transformClipInPlace(g.a, p, w, f.origin, f.x);
     }
-    try activePlanes(&ends, f.length, t, h, context.metres_per_unit);
+    try activePlanes(g.a, &ends, f.length, t, h, context.metres_per_unit);
     const opening_bounds = try g.a.alloc(Bounds, w.opening_ids.len);
-    for (w.opening_ids, opening_bounds) |id, *b| {
+    const opening_boxes = try g.a.alloc(Rect, w.opening_ids.len);
+    const opening_placements = try g.a.alloc(ctx.Transform, w.opening_ids.len);
+    const opening_fills = try g.a.alloc(CapturedFills, w.opening_ids.len);
+    const old_at = try g.link(i.wall_id, 5);
+    for (w.opening_ids, opening_bounds, opening_boxes, opening_placements, opening_fills) |id, *b, *ob, *pl, *cf| {
         b.* = try openingBounds(g, id, i.wall_id, w);
         b.offset -= start_shift;
         if (!safeAlong(b.*, f.length, ends.skew) and force) return error.JoinClipsOpening;
         try fits(b.*, f.length, h);
-        try openingClearance(b.*, t, ends, context.metres_per_unit);
+        try openingClearance(g.a, b.*, t, ends, context.metres_per_unit);
+        ob.* = try singleBox(g, id, false);
+        pl.* = try g.relativePlacement(try g.link(id, 5), old_at);
+        cf.* = try captureFills(g, id);
     }
     const changed_shape = force or ends.count != 0 or w.ends.count != 0 or !std.meta.eql(ends.skew, w.ends.skew) or !near(f.length, w.length) or t != w.thickness or h != w.height;
-    const recenter = changed_shape and (w.body_start[0] != 0 or w.body_start[1] != 0 or w.body_start[2] != 0);
-    const new_origin: Vec3 = if (changed_shape) f.origin else .{
-        f.origin[0] - f.x[0] * w.body_start[0] + f.x[1] * w.body_start[1],
-        f.origin[1] - f.x[1] * w.body_start[0] - f.x[0] * w.body_start[1],
-        f.origin[2] - w.body_start[2],
+    // Preserve lateral (Y) and vertical (Z) body offset from the wall's reference line/placement
+    // so Axis and IfcMaterialLayerSetUsage (OffsetFromReferenceLine / DirectionSense) stay aligned (#199).
+    const new_body_start: Vec3 = if (changed_shape) .{ 0, w.body_start[1], w.body_start[2] } else w.body_start;
+    const recenter = changed_shape and !near(w.body_start[0], 0);
+    const new_origin: Vec3 = .{
+        f.origin[0] - f.x[0] * new_body_start[0] + f.x[1] * new_body_start[1],
+        f.origin[1] - f.x[1] * new_body_start[0] - f.x[0] * new_body_start[1],
+        f.origin[2] - new_body_start[2],
     };
-    const old_at = try g.link(i.wall_id, 5);
-    const moving = i.start != null or i.end != null or i.base_z != null or recenter;
+    const moved_pose = (i.start != null and (!near(i.start.?[0], w.start_local[0]) or !near(i.start.?[1], w.start_local[1]))) or
+        (i.end != null and (!near(i.end.?[0], w.end_local[0]) or !near(i.end.?[1], w.end_local[1]))) or
+        (i.base_z != null and !near(i.base_z.?, w.base_z));
+    const axis_y = if (changed_shape) try readAxisY(g, i.wall_id) else 0;
+    const moving = moved_pose or recenter;
     const at = if (moving) try changePlacement(g, i.wall_id, context.placement, try axis3(g, new_origin, f.x), w.shared_placement) else old_at;
-    for (w.opening_ids, opening_bounds) |id, b| {
-        const ob = try singleBox(g, id, false);
-        const base: Vec3 = if (changed_shape) .{ 0, 0, 0 } else w.body_start;
-        const placement = try g.transform(try g.link(id, 5), old_at);
+    for (w.opening_ids, opening_bounds, opening_boxes, opening_placements, opening_fills) |id, b, ob, placement, cf| {
         var center = ob.center;
         if (t != w.thickness) {
             // Recenter the cut across the new wall while preserving the opening's
@@ -516,11 +814,11 @@ noinline fn reshapeWall(g: *const Graph, changes: *Replacements, i: WallUpdate, 
             const before = try ShapeEndpoints.read(g, id);
             try changes.assign(g, id, before, try openingShape(g, private, &context, b, t, center));
         }
-        if (moving or t != w.thickness) try moveOpening(g, id, at, .{ base[0] + b.offset + b.w / 2 - center[0], base[1] - w.body_start[1] + placement.origin[1], base[2] + b.sill - center[2] });
+        if (moving or t != w.thickness) try moveOpeningWithCaptured(g, id, cf, at, .{ new_body_start[0] + b.offset + b.w / 2 - center[0], new_body_start[1] - w.body_start[1] + placement.origin[1], new_body_start[2] + b.sill - center[2] }, moving);
     }
     if (changed_shape) {
         const before = try ShapeEndpoints.read(g, i.wall_id);
-        try changes.assign(g, i.wall_id, before, try wallShape(g, if (w.shared_representation) 0 else i.wall_id, &context, f.length, t, h, ends, try wallStyles(g, w)));
+        try changes.assign(g, i.wall_id, before, try wallShape(g, if (w.shared_representation) 0 else i.wall_id, &context, f.length, t, h, ends, new_body_start, axis_y, try wallStyles(g, w)));
     }
     return .{ .wall_id = i.wall_id };
 }
@@ -530,7 +828,7 @@ fn readFrame(g: *const Graph, win: Window, door: bool) !struct { width: f64, dep
     @branchHint(.cold);
     const items = try bodyItems(g, win.window_id, false);
     if (items.len != 5 - @as(usize, @intFromBool(door))) return error.UnsupportedWindowFrame;
-    const at = try g.transform(try g.link(win.window_id, 5), try g.link(win.opening_id, 5));
+    const at = try g.relativePlacement(try g.link(win.window_id, 5), try g.link(win.opening_id, 5));
     try checkAxes(at);
     for (at.origin) |coord| if (!near(coord, 0)) return error.UnsupportedWindowFrame;
     var rects: [5]Rect = undefined;
@@ -631,19 +929,40 @@ fn wallStyles(g: *const Graph, w: Wall) ![]const V {
     const styles = try stylesOf(g, w.top_item_id);
     return if (styles.len == 0 and w.solid_id != w.top_item_id) stylesOf(g, w.solid_id) else styles;
 }
-fn openingClearance(b: Bounds, t: f64, ends: WallEnds, scale: f64) !void {
+fn openingClearance(a: std.mem.Allocator, b: Bounds, t: f64, ends: WallEnds, scale: f64) !void {
+    const open_quad = [4]XY{
+        .{ b.offset, -t / 2 },
+        .{ b.offset + b.w, -t / 2 },
+        .{ b.offset + b.w, t / 2 },
+        .{ b.offset, t / 2 },
+    };
     for (ends.clips[0..ends.count]) |p| {
-        const x = if (p.normal[0] > 0) b.offset + b.w else b.offset;
-        const y = if (p.normal[1] > 0) t / 2 else -t / 2;
-        if (p.distance(x, y, b.sill + b.h) > -0.001 / scale) return error.OpeningIntersectsRoofClip;
+        if (p.boundary) |bound| {
+            if (!try hasAreaOverlap(a, &open_quad, bound)) continue;
+            const verts = try overlapVertices(a, &open_quad, bound);
+            for (verts) |v| {
+                if (p.distance(v[0], v[1], b.sill + b.h) > -0.001 / scale) return error.OpeningIntersectsRoofClip;
+            }
+        } else {
+            const x = if (p.normal[0] > 0) b.offset + b.w else b.offset;
+            const y = if (p.normal[1] > 0) t / 2 else -t / 2;
+            if (p.distance(x, y, b.sill + b.h) > -0.001 / scale) return error.OpeningIntersectsRoofClip;
+        }
     }
 }
-fn activePlanes(ends: *WallEnds, length: f64, t: f64, h: f64, scale: f64) !void {
+fn activePlanes(a: std.mem.Allocator, ends: *WallEnds, length: f64, t: f64, h: f64, scale: f64) !void {
     const pts = footprint(length, t, ends.skew);
     var count: u32 = 0;
     for (ends.clips[0..ends.count]) |p| {
         var high = -std.math.inf(f64);
-        for (pts) |v| high = @max(high, p.distance(v[0], v[1], 0));
+        if (p.boundary) |bound| {
+            if (!try hasAreaOverlap(a, &pts, bound)) continue;
+            const verts = try overlapVertices(a, &pts, bound);
+            if (verts.len == 0) continue;
+            for (verts) |v| high = @max(high, p.distance(v[0], v[1], 0));
+        } else {
+            for (pts) |v| high = @max(high, p.distance(v[0], v[1], 0));
+        }
         if (high + h * p.normal[2] <= 0.001 / scale) continue;
         if (high > -@max(0.01 / scale, 0.001 * h)) return error.ClipErasesWall;
         ends.clips[count] = p;
@@ -688,12 +1007,16 @@ pub noinline fn recognizeWallDetails(g: *const Graph, id: u64) !WallDetails {
 pub noinline fn unjoinWall(g: *const Graph, id: u64) !common.SingleId {
     errdefer g.o.?.abort();
     const w = try recognizeWall(g, id);
+    const joints = try collectJoints(g, id, w);
     try removeConnections(g, id);
     var ends = w.ends;
     ends.skew = .{ 0, 0 };
     var changes = Replacements.begin(g);
     if (!std.meta.eql(ends.skew, w.ends.skew)) _ = try reshapeWall(g, &changes, .{ .wall_id = id }, w, ends, 0, true);
     try changes.finish(g);
+    for (joints) |j| {
+        try squareWallEnd(g, j.other_id, j.other_end);
+    }
     return .{ .id = id };
 }
 
@@ -847,23 +1170,126 @@ pub noinline fn clipWallToRoof(g: *const Graph, i: WallRoofClipInput) !common.Si
     const projected = try g.a.alloc(XY, plan.len);
     for (plan, projected) |v, *out| out.* = f.compose(.{ .origin = .{ v[0], v[1], 0 } }).origin[0..2].*;
     const corners = footprint(w.length, w.thickness, ends.skew);
-    if (!overlaps(&corners, projected)) return error.WallOutsideRoofFootprint;
+    if (!try hasAreaOverlap(g.a, &corners, projected)) return error.WallOutsideRoofFootprint;
+    const fully_covered = try containsPolygon(g.a, projected, &corners);
     for (ends.clips[0..ends.count]) |*p| {
         p.* = transformPlane(f, p.*);
         if (p.normal[2] <= 1e-6) return error.UnsupportedPlacement;
+        if (!fully_covered) p.boundary = projected;
     }
     const scale = (try ctx.resolve(g, w.storey_id)).metres_per_unit;
-    try activePlanes(&ends, w.length, w.thickness, w.height, scale);
+    try activePlanes(g.a, &ends, w.length, w.thickness, w.height, scale);
     if (ends.count == 0) return error.WallBelowRoof;
-    for (w.opening_ids) |id| try openingClearance(try openingBounds(g, id, i.wall_id, w), w.thickness, ends, scale);
+    for (w.opening_ids) |id| try openingClearance(g.a, try openingBounds(g, id, i.wall_id, w), w.thickness, ends, scale);
     try replaceClips(g, i.wall_id, w, ends);
     return .{ .id = i.wall_id };
 }
-fn overlaps(a: common.Ring, b: common.Ring) bool {
-    if (common.rings.inside(a, b[0]) or common.rings.inside(b, a[0])) return true;
-    for (a, 0..) |p, j| for (b, 0..) |q, k| {
-        if (common.rings.segmentDistance(p, a[(j + 1) % a.len], q, b[(k + 1) % b.len]) <= 1e-9) return true;
-    };
+fn pointOnRing(ring: common.Ring, p: XY) bool {
+    for (ring, 0..) |a, j| {
+        if (common.rings.pointSegment(p, a, ring[(j + 1) % ring.len]) <= 1e-9) return true;
+    }
+    return false;
+}
+fn pointInOrOn(ring: common.Ring, p: XY) bool {
+    return pointOnRing(ring, p) or common.rings.inside(ring, p);
+}
+fn pointStrictlyIn(ring: common.Ring, p: XY) bool {
+    return !pointOnRing(ring, p) and common.rings.inside(ring, p);
+}
+fn segmentIntersection(a: XY, b: XY, c_pt: XY, d: XY) ?struct { pt: XY, t: f64, u: f64 } {
+    const ab = common.sub(b, a);
+    const cd = common.sub(d, c_pt);
+    const cr = common.cross(ab, cd);
+    if (@abs(cr) <= 1e-12) return null;
+    const ac = common.sub(c_pt, a);
+    const t = common.cross(ac, cd) / cr;
+    const u = common.cross(ac, ab) / cr;
+    if (t < -1e-9 or t > 1 + 1e-9 or u < -1e-9 or u > 1 + 1e-9) return null;
+    const tc = std.math.clamp(t, 0, 1);
+    return .{ .pt = common.advance(a, ab, tc), .t = tc, .u = std.math.clamp(u, 0, 1) };
+}
+fn edgeSplitParams(alloc: std.mem.Allocator, p0: XY, p1: XY, other: common.Ring) ![]f64 {
+    var params: std.ArrayList(f64) = .empty;
+    try params.appendSlice(alloc, &.{ 0, 1 });
+    const d = common.sub(p1, p0);
+    const len2 = common.dot(d, d);
+    for (other, 0..) |q0, k| {
+        const q1 = other[(k + 1) % other.len];
+        if (segmentIntersection(p0, p1, q0, q1)) |hit| {
+            try params.append(alloc, hit.t);
+        } else if (len2 > 1e-18 and common.rings.pointSegment(q0, p0, p1) <= 1e-9) {
+            try params.append(alloc, std.math.clamp(common.dot(common.sub(q0, p0), d) / len2, 0, 1));
+        }
+    }
+    std.sort.heap(f64, params.items, {}, std.sort.asc(f64));
+    return params.items;
+}
+fn ringCentroid(ring: common.Ring) XY {
+    var cx: f64 = 0;
+    var cy: f64 = 0;
+    for (ring) |p| {
+        cx += p[0];
+        cy += p[1];
+    }
+    const n: f64 = @floatFromInt(ring.len);
+    return .{ cx / n, cy / n };
+}
+fn containsPolygon(alloc: std.mem.Allocator, outer: common.Ring, inner: common.Ring) !bool {
+    for (inner) |v| if (!pointInOrOn(outer, v)) return false;
+    for (outer) |u| if (pointStrictlyIn(inner, u)) return false;
+    if (!pointInOrOn(outer, ringCentroid(inner))) return false;
+    for (inner, 0..) |p0, j| {
+        const p1 = inner[(j + 1) % inner.len];
+        const params = try edgeSplitParams(alloc, p0, p1, outer);
+        const d = common.sub(p1, p0);
+        for (params[0 .. params.len - 1], params[1..]) |t0, t1| {
+            if (t1 - t0 <= 1e-9) continue;
+            if (!pointInOrOn(outer, common.advance(p0, d, (t0 + t1) / 2))) return false;
+        }
+    }
+    return true;
+}
+fn overlapVertices(alloc: std.mem.Allocator, a: common.Ring, b: common.Ring) ![]const XY {
+    var out: std.ArrayList(XY) = .empty;
+    for (a) |v| if (pointInOrOn(b, v)) try out.append(alloc, v);
+    for (b) |v| if (pointInOrOn(a, v)) try out.append(alloc, v);
+    for (a, 0..) |p0, j| {
+        const p1 = a[(j + 1) % a.len];
+        for (b, 0..) |q0, k| {
+            if (segmentIntersection(p0, p1, q0, b[(k + 1) % b.len])) |hit| {
+                try out.append(alloc, hit.pt);
+            }
+        }
+    }
+    return out.items;
+}
+fn hasAreaOverlap(alloc: std.mem.Allocator, quad: common.Ring, poly: common.Ring) !bool {
+    const center = ringCentroid(quad);
+    if (pointStrictlyIn(poly, center)) return true;
+    for (quad, 0..) |v, j| {
+        if (pointStrictlyIn(poly, v)) return true;
+        const next = quad[(j + 1) % quad.len];
+        if (pointStrictlyIn(poly, .{ (v[0] + next[0]) / 2, (v[1] + next[1]) / 2 })) return true;
+    }
+    for (poly, 0..) |v, j| {
+        if (pointStrictlyIn(quad, v)) return true;
+        const next = poly[(j + 1) % poly.len];
+        if (pointStrictlyIn(quad, .{ (v[0] + next[0]) / 2, (v[1] + next[1]) / 2 })) return true;
+    }
+    for (quad, 0..) |p0, j| {
+        const p1 = quad[(j + 1) % quad.len];
+        const params = try edgeSplitParams(alloc, p0, p1, poly);
+        const d = common.sub(p1, p0);
+        for (params[0 .. params.len - 1], params[1..]) |t0, t1| {
+            if (t1 - t0 <= 1e-9) continue;
+            const mid = common.advance(p0, d, (t0 + t1) / 2);
+            if (pointStrictlyIn(poly, mid)) return true;
+            if (pointOnRing(poly, mid)) {
+                const inward = common.advance(mid, common.sub(center, mid), 1e-6);
+                if (pointStrictlyIn(poly, inward)) return true;
+            }
+        }
+    }
     return false;
 }
 pub noinline fn unclipWall(g: *const Graph, id: u64) !common.SingleId {
@@ -875,4 +1301,8 @@ pub noinline fn unclipWall(g: *const Graph, id: u64) !common.SingleId {
         try replaceClips(g, id, w, ends);
     }
     return .{ .id = id };
+}
+
+test {
+    if (@import("builtin").is_test) _ = @import("bim_wall_test.zig");
 }

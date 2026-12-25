@@ -211,10 +211,10 @@ it('carries the fill of an offset foreign opening without moving unrelated place
   const stranded = await runtime.open(add(graph.split('#44=')[0]!.replace('#41=IFCLOCALPLACEMENT(#38', '#41=IFCLOCALPLACEMENT(#16')))
   try {
     expect(stranded.edit.recognizeWall(27).sharedPlacement).toBe(false)
-    expect(() => stranded.edit.updateWall({ wallId: 27, baseZ: 200 })).toThrowError(
-      expect.objectContaining({ code: 'unsupported_placement' }),
-    )
-    expect(stranded.edit.getRevision()).toBe(0n)
+    stranded.edit.updateWall({ wallId: 27, baseZ: 200 })
+    expect(stranded.edit.getRevision()).toBe(1n)
+    expect(stranded.edit.recognizeWall(27).baseZ).toBe(200)
+    expect(stranded.getEntities().get(41)!.getRef(0)!.getExpressID()).toBe(38n)
   } finally {
     stranded.close()
   }
