@@ -88,7 +88,13 @@ fn takesOver(row: *const [4]f64) bool {
 fn flipped(a: A, solid: PolySolid) E!PolySolid {
     const tris = try a.dupe(Tri, solid.tris);
     for (tris) |*t| std.mem.swap(u32, &t[0], &t[1]);
-    return .{ .verts = solid.verts, .tris = tris, .rounded = solid.rounded, .noise = solid.noise };
+    return .{
+        .verts = solid.verts,
+        .tris = tris,
+        .verts_are_welded = solid.verts_are_welded,
+        .rounded = solid.rounded,
+        .noise = solid.noise,
+    };
 }
 
 /// The volume between two outlines with corresponding points, whichever way
@@ -330,6 +336,7 @@ const Tree = struct {
             while (stack.items.len > 0) {
                 const step = &stack.items[stack.items.len - 1];
                 if (step.first) |first| {
+                    tree.culprit = step.id;
                     value = try tree.combine(step.op, first, value);
                 } else if (isHalfSpace(step.second)) {
                     value = try tree.clip(step.op, value, step.second);
@@ -376,7 +383,7 @@ const Tree = struct {
         // Without bounds there is no solid to return.
         if (op == .join) return error.UnsupportedBooleanOperand;
         if (item.isType("IFCPOLYGONALBOUNDEDHALFSPACE")) {
-            tree.curved = true;
+            if (curveUsesQuality(tree.file, tree.file.refAt(item, 3), 0)) tree.curved = true;
             const cutter = halfSpace(tree.a, tree.budget, tree.file, item, first.box, tree.issues, tree.quality) catch |err| {
                 try geom.errors_mod.propagateResource(err);
                 return if (err == error.InvalidBoolean) error.InvalidBoolean else error.UnsupportedBooleanOperand;
@@ -489,23 +496,41 @@ const Tree = struct {
     }
 
     fn place(tree: *Tree, shape: PolySolid, faces: planar.Faces, fast_convex: bool) E!PolySolid {
-        const verts = if (tree.transform.isIdentity()) shape.verts else blk: {
+        var noise: V = @splat(0);
+        for (&noise, 0..) |*n, axis| {
+            if (takesOver(tree.transform.m[4 * axis ..][0..4])) continue;
+            // f64 rounds each sum to 53 bits.
+            const size = tree.sizes.m[4 * axis ..][0..4];
+            for (shape.verts) |p| n.* = @max(n.*, 0x1p-50 * (size[0] * @abs(p[0]) + size[1] * @abs(p[1]) + size[2] * @abs(p[2]) + size[3]));
+        }
+        // Primitives freshly own their vertex and triangle buffers in `tree.a`,
+        // so transforming and reflecting them in-place avoids duplicating large
+        // meshes against the 64 MiB item limit.
+        const verts: []const V = if (tree.transform.isIdentity()) shape.verts else if (fast_convex) blk: {
+            const mutable = @constCast(shape.verts);
+            for (mutable) |*p| p.* = tree.transform.transformPoint(p.*);
+            break :blk mutable;
+        } else blk: {
             const transformed = try tree.a.alloc(V, shape.verts.len);
             for (shape.verts, transformed) |p, *q| q.* = tree.transform.transformPoint(p);
             break :blk transformed;
         };
-        var placed: PolySolid = .{ .verts = verts, .tris = shape.tris, .verts_are_welded = shape.verts_are_welded, .rounded = shape.rounded };
-        for (&placed.noise, 0..) |*noise, axis| {
-            if (takesOver(tree.transform.m[4 * axis ..][0..4])) continue;
-            // f64 rounds each sum to 53 bits.
-            const size = tree.sizes.m[4 * axis ..][0..4];
-            for (shape.verts) |p| noise.* = @max(noise.*, 0x1p-50 * (size[0] * @abs(p[0]) + size[1] * @abs(p[1]) + size[2] * @abs(p[2]) + size[3]));
-        }
+        var placed: PolySolid = .{
+            .verts = verts,
+            .tris = shape.tris,
+            .verts_are_welded = shape.verts_are_welded,
+            .rounded = shape.rounded,
+            .noise = noise,
+        };
         if (placed.rounded) |*frame| {
             frame.origin = tree.transform.transformPoint(frame.origin);
             for (&frame.axes) |*axis| axis.* = tree.transform.transformVec(axis.*);
         }
-        const oriented = if (tree.reflected) try flipped(tree.a, placed) else placed;
+        const oriented: PolySolid = if (!tree.reflected) placed else if (fast_convex) blk: {
+            const mutable_tris = @constCast(placed.tris);
+            for (mutable_tris) |*t| std.mem.swap(u32, &t[0], &t[1]);
+            break :blk placed;
+        } else try flipped(tree.a, placed);
         if (fast_convex and try primitiveAlreadyClosed(tree.budget, oriented)) return oriented;
         return admit(tree.a, tree.budget, oriented, faces);
     }
@@ -542,7 +567,11 @@ const Tree = struct {
             const l2 = v.length(e12);
             const max_edge = @max(l0, @max(l1, l2));
             const min_edge = @min(l0, @min(l1, l2));
-            const local_tol = @max(tol.everywhere, @max(@max(@abs(p0[0]), @max(@abs(p0[1]), @abs(p0[2]))), @max(@abs(p1[0]), @max(@abs(p1[1]), @abs(p1[2])))) * tol.share);
+            const max_coord = @max(
+                @max(@abs(p0[0]), @max(@abs(p0[1]), @abs(p0[2]))),
+                @max(@max(@abs(p1[0]), @max(@abs(p1[1]), @abs(p1[2]))), @max(@abs(p2[0]), @max(@abs(p2[1]), @abs(p2[2])))),
+            );
+            const local_tol = @max(tol.everywhere, max_coord * tol.share);
             if (!(min_edge > 4 * local_tol) or !(max_edge > 0) or !(area2 > 4 * local_tol * max_edge)) return false;
             volume += v.dot(v.sub(p0, origin), cross) / 6.0;
             film += local_tol * area2 * 0.25;
@@ -579,13 +608,13 @@ const Tree = struct {
                 for (@constCast(shape.verts)) |*p| p.* = position.transformPoint(p.*);
                 return shape;
             }
-            is_curved.* = true;
+            if (profileUsesQuality(file, file.refAt(item, 0), 0) or profileUsesQuality(file, file.refAt(item, 4), 0)) is_curved.* = true;
             const schema = file.header.schemaName() orelse "";
             if (mapping.sameType(schema, "IFC2X3") or mapping.sameType(schema, "IFC2X3TC1")) return error.UnsupportedBooleanOperand;
             return geom.tapered.buildExact(file, a, item, position, false, tree.quality);
         }
         if (mapping.isAdvancedBrep(item)) {
-            is_curved.* = true;
+            if (advancedBrepUsesQuality(file, item)) is_curved.* = true;
             var work: geom.Work = .{ .cancellation = planar.cancellation };
             return (try mapping.advanced_brep.collect(file, a, item, .identity(), tree.quality, &work)) orelse error.UnsupportedBooleanOperand;
         }
@@ -593,9 +622,7 @@ const Tree = struct {
         if (!geom.is_closed(file, item) or geom.invalid_placement(file, item)) return error.UnsupportedBooleanOperand;
         if (mapping.isFacetedBrep(item) and !(try refAt(file, item, 0)).isType("IFCCLOSEDSHELL")) return error.UnsupportedBooleanOperand;
         if (item.isType("IFCEXTRUDEDAREASOLID")) {
-            if (file.refAt(item, 0)) |profile| {
-                if (!profile.isType("IFCRECTANGLEPROFILEDEF")) is_curved.* = true;
-            }
+            if (profileUsesQuality(file, file.refAt(item, 0), 0)) is_curved.* = true;
             if (geom.has_voids(file, item)) {
                 if (try tree.hollow(item)) |shape| return shape;
             } else {
@@ -604,7 +631,11 @@ const Tree = struct {
             }
         }
         if (geom.closed_faceted(file, item)) return tree.collectFaceted(item, issues);
-        is_curved.* = true;
+        if (item.isType("IFCFIXEDREFERENCESWEPTAREASOLID") or item.isType("IFCSURFACECURVESWEPTAREASOLID")) {
+            if (profileUsesQuality(file, file.refAt(item, 0), 0) or curveUsesQuality(file, file.refAt(item, 2), 0)) is_curved.* = true;
+        } else {
+            is_curved.* = true;
+        }
         // The others only come as f32 meshes, which are most exact around their
         // own middle. `quality` already accounts for the placement.
         var middle: V = @splat(0);
@@ -679,6 +710,132 @@ pub noinline fn evaluateBooleanTree(mesh_alloc: A, openings: *const geom.opening
     return evaluateBodies(mesh_alloc, openings, file, &.{.{ .item = item, .transform = transform }}, host, placement, issues, quality, measured);
 }
 
+fn positiveRealAt(item: Entity, index: usize) bool {
+    const val = item.valueAt(index) orelse return false;
+    const r = val.asReal() orelse return false;
+    return std.math.isFinite(r) and r > 0;
+}
+
+/// Whether sampling `curve` actually depends on `CurveQuality` (false for
+/// purely straight lines, polylines, and linear-only indexed/composite curves).
+fn curveUsesQuality(file: *const File, maybe_curve: ?Entity, depth: usize) bool {
+    const curve = maybe_curve orelse return false;
+    if (depth >= 16) return true;
+    if (curve.isType("IFCPOLYLINE") or curve.isType("IFCLINE")) return false;
+    if (curve.isType("IFCINDEXEDPOLYCURVE")) {
+        const segments = curve.valueAt(1) orelse return false;
+        if (segments == .omitted) return false;
+        const list = switch (segments) {
+            .list => |l| l,
+            else => return true,
+        };
+        for (list) |entry| {
+            const seg = switch (entry.value) {
+                .typed_wrapper => |w| w,
+                else => return true,
+            };
+            if (!std.ascii.eqlIgnoreCase(seg.name, "IFCLINEINDEX")) return true;
+        }
+        return false;
+    }
+    if (curve.isType("IFCTRIMMEDCURVE")) return curveUsesQuality(file, file.refAt(curve, 0), depth + 1);
+    if (curve.isType("IFCCOMPOSITECURVE")) {
+        const segs = curve.listAt(0) orelse return true;
+        for (segs) |entry| {
+            const seg = file.byId(entry.value.asRef() orelse return true) orelse return true;
+            if (!seg.isType("IFCCOMPOSITECURVESEGMENT")) return true;
+            if (curveUsesQuality(file, file.refAt(seg, 2), depth + 1)) return true;
+        }
+        return false;
+    }
+    return true;
+}
+
+/// Whether sampling `prof` actually depends on `CurveQuality`.
+fn profileUsesQuality(file: *const File, maybe_prof: ?Entity, depth: usize) bool {
+    const prof = maybe_prof orelse return false;
+    if (depth >= 16) return true;
+    if (prof.isType("IFCRECTANGLEPROFILEDEF") or prof.isType("IFCTRAPEZIUMPROFILEDEF")) return false;
+    if (prof.isType("IFCRECTANGLEHOLLOWPROFILEDEF")) return positiveRealAt(prof, 6) or positiveRealAt(prof, 7);
+    if (prof.isType("IFCROUNDEDRECTANGLEPROFILEDEF")) return positiveRealAt(prof, 5);
+    if (prof.isType("IFCCIRCLEPROFILEDEF") or prof.isType("IFCCIRCLEHOLLOWPROFILEDEF") or prof.isType("IFCELLIPSEPROFILEDEF")) return true;
+    if (prof.isType("IFCDERIVEDPROFILEDEF") or prof.isType("IFCMIRROREDPROFILEDEF")) return profileUsesQuality(file, file.refAt(prof, 2), depth + 1);
+    if (prof.isType("IFCCOMPOSITEPROFILEDEF")) {
+        const list = prof.listAt(2) orelse return true;
+        for (list) |entry| {
+            if (profileUsesQuality(file, file.byId(entry.value.asRef() orelse return true), depth + 1)) return true;
+        }
+        return false;
+    }
+    if (prof.isType("IFCARBITRARYCLOSEDPROFILEDEF") or prof.isType("IFCARBITRARYOPENPROFILEDEF") or prof.isType("IFCCENTERLINEPROFILEDEF")) {
+        return curveUsesQuality(file, file.refAt(prof, 2), depth + 1);
+    }
+    if (prof.isType("IFCARBITRARYPROFILEDEFWITHVOIDS")) {
+        if (curveUsesQuality(file, file.refAt(prof, 2), depth + 1)) return true;
+        const inners = prof.listAt(3) orelse return false;
+        for (inners) |entry| {
+            if (curveUsesQuality(file, file.byId(entry.value.asRef() orelse return true), depth + 1)) return true;
+        }
+        return false;
+    }
+    if (prof.isType("IFCISHAPEPROFILEDEF")) {
+        const legacy = std.ascii.startsWithIgnoreCase(file.header.schemaName() orelse "", "IFC2X3");
+        return positiveRealAt(prof, 7) or (!legacy and positiveRealAt(prof, 8));
+    }
+    if (prof.isType("IFCASYMMETRICISHAPEPROFILEDEF")) {
+        const legacy = std.ascii.startsWithIgnoreCase(file.header.schemaName() orelse "", "IFC2X3");
+        return positiveRealAt(prof, 7) or positiveRealAt(prof, 10) or (!legacy and (positiveRealAt(prof, 11) or positiveRealAt(prof, 13)));
+    }
+    if (prof.isType("IFCLSHAPEPROFILEDEF")) return positiveRealAt(prof, 6) or positiveRealAt(prof, 7);
+    if (prof.isType("IFCUSHAPEPROFILEDEF") or prof.isType("IFCZSHAPEPROFILEDEF")) return positiveRealAt(prof, 7) or positiveRealAt(prof, 8);
+    if (prof.isType("IFCCSHAPEPROFILEDEF")) return positiveRealAt(prof, 7);
+    if (prof.isType("IFCTSHAPEPROFILEDEF")) return positiveRealAt(prof, 7) or positiveRealAt(prof, 8) or positiveRealAt(prof, 9);
+    if (prof.isType("IFCCRANERAILASHAPEPROFILEDEF") or prof.isType("IFCCRANERAILFSHAPEPROFILEDEF")) return positiveRealAt(prof, 5);
+    return true;
+}
+
+fn shellUsesQuality(file: *const File, maybe_shell: ?Entity) bool {
+    const shell = maybe_shell orelse return true;
+    const faces = shell.listAt(0) orelse return true;
+    for (faces) |f_entry| {
+        const face = file.byId(f_entry.value.asRef() orelse return true) orelse return true;
+        if (face.isType("IFCADVANCEDFACE")) {
+            const surf = file.refAt(face, 1) orelse return true;
+            if (!surf.isType("IFCPLANE")) return true;
+        }
+        const bounds = face.listAt(0) orelse return true;
+        for (bounds) |b_entry| {
+            const fb = file.byId(b_entry.value.asRef() orelse return true) orelse return true;
+            const loop = file.refAt(fb, 0) orelse return true;
+            if (loop.isType("IFCPOLYLOOP")) continue;
+            if (loop.isType("IFCEDGELOOP")) {
+                const edges = loop.listAt(0) orelse return true;
+                for (edges) |e_entry| {
+                    const oe = file.byId(e_entry.value.asRef() orelse return true) orelse return true;
+                    const ec = file.refAt(oe, 2) orelse return true;
+                    if (!ec.isType("IFCEDGECURVE")) return true;
+                    if (curveUsesQuality(file, file.refAt(ec, 2), 0)) return true;
+                }
+            } else return true;
+        }
+    }
+    return false;
+}
+
+fn advancedBrepUsesQuality(file: *const File, item: Entity) bool {
+    if (shellUsesQuality(file, file.refAt(item, 0))) return true;
+    if (item.isType("IFCADVANCEDBREPWITHVOIDS")) {
+        const voids = item.listAt(1) orelse return true;
+        for (voids) |v_entry| {
+            if (shellUsesQuality(file, file.byId(v_entry.value.asRef() orelse return true))) return true;
+        }
+    }
+    return false;
+}
+
+/// Test-only counter recording attempts taken by the latest `evaluateBodies` call.
+pub var test_last_evaluate_attempts: usize = 0;
+
 /// Combine every additive operand in a single frame before cutting openings.
 /// All operands share the same work, memory and depth limits. When curved
 /// operands hit a resource limit, retry with progressively coarser curve
@@ -695,9 +852,13 @@ pub noinline fn evaluateBodies(mesh_alloc: A, openings: *const geom.openings.Ope
     var coarsened = false;
     var coarsen_culprit: u64 = 0;
     var prev_curved_tris: usize = std.math.maxInt(usize);
+    var prev_zero_tris = false;
     var attempt: usize = 0;
+    if (comptime @import("builtin").is_test) test_last_evaluate_attempts = 0;
 
     while (true) : (attempt += 1) {
+        if (cancelled()) return error.OutOfMemory;
+        if (comptime @import("builtin").is_test) test_last_evaluate_attempts += 1;
         var limit = geom.limit.LimitedAllocator.init(mesh_alloc, memory_limit);
         var arena = std.heap.ArenaAllocator.init(limit.allocator());
         defer arena.deinit();
@@ -743,6 +904,7 @@ pub noinline fn evaluateBodies(mesh_alloc: A, openings: *const geom.openings.Ope
                     };
                     operand.* = tree.whole(body.item) catch |err| break :solve err;
                 }
+                tree.culprit = item.id;
                 solid = evaluate(a, &budget, operands, &.{}, .subtract) catch |err| break :solve err;
             }
             faceted = tree.faceted;
@@ -770,10 +932,14 @@ pub noinline fn evaluateBodies(mesh_alloc: A, openings: *const geom.openings.Ope
             if (measured) |out| out.* = if (faceted) bound else null;
             return mesh;
         } else |err| {
-            const is_limit = exhausted(err, &budget, &limit) or (err == error.GeometryTooLarge and !cancelled());
+            if (cancelled()) return error.OutOfMemory;
+            const is_limit = exhausted(err, &budget, &limit) or err == error.GeometryTooLarge;
             if (is_limit and issues != null and tree.curved and attempt < max_coarsen_attempts) {
                 if (current_quality) |*q| if (q.chord_error) |chord| {
-                    const progressed = attempt == 0 or tree.curved_tris == 0 or tree.curved_tris < prev_curved_tris;
+                    const progressed = if (tree.curved_tris > 0)
+                        (attempt == 0 or tree.curved_tris < prev_curved_tris)
+                    else
+                        !prev_zero_tris;
                     if (progressed) {
                         const ratio: f64 = if (tree.curved_tris > 0) @as(f64, @floatFromInt(tree.curved_tris)) / target_curved_tris else 4.0;
                         const factor: f64 = @max(4.0, ratio);
@@ -781,7 +947,12 @@ pub noinline fn evaluateBodies(mesh_alloc: A, openings: *const geom.openings.Ope
                         if (std.math.isFinite(next_chord) and next_chord > chord) {
                             if (!coarsened) coarsen_culprit = if (tree.culprit != 0) tree.culprit else item.id;
                             coarsened = true;
-                            if (tree.curved_tris > 0) prev_curved_tris = tree.curved_tris;
+                            if (tree.curved_tris > 0) {
+                                prev_curved_tris = tree.curved_tris;
+                                prev_zero_tris = false;
+                            } else {
+                                prev_zero_tris = true;
+                            }
                             q.chord_error = next_chord;
                             continue;
                         }
@@ -790,6 +961,7 @@ pub noinline fn evaluateBodies(mesh_alloc: A, openings: *const geom.openings.Ope
                         if (next_angle > q.max_angle) {
                             if (!coarsened) coarsen_culprit = if (tree.culprit != 0) tree.culprit else item.id;
                             coarsened = true;
+                            if (tree.curved_tris > 0) prev_curved_tris = tree.curved_tris;
                             q.max_angle = next_angle;
                             continue;
                         }
@@ -797,6 +969,7 @@ pub noinline fn evaluateBodies(mesh_alloc: A, openings: *const geom.openings.Ope
                 };
             }
             if (issues) |dst| dst.merge(attempt_issues);
+            const blame = if (tree.culprit != 0) tree.culprit else item.id;
             const detail: geom.diagnostic.Detail = switch (err) {
                 error.UnsupportedBooleanOperand => .unsupported_operand,
                 error.UnsupportedBooleanOperator => .unsupported_operator,
@@ -804,9 +977,14 @@ pub noinline fn evaluateBodies(mesh_alloc: A, openings: *const geom.openings.Ope
                 error.BooleanCycle => .cycle,
                 error.InvalidBoolean => .invalid_attribute,
                 error.BooleanOperationFailed => .boolean_operation_failed,
-                else => if (exhausted(err, &budget, &limit)) return geom.issue(issues, error.BooleanOperationFailed, .resource_limit, tree.culprit) else return err,
+                else => if (exhausted(err, &budget, &limit)) {
+                    return geom.issue(issues, error.BooleanOperationFailed, .resource_limit, blame);
+                } else {
+                    if (err == error.GeometryTooLarge) geom.diagnostic.noteDetail(issues, .resource_limit, .resource_limit, blame);
+                    return err;
+                },
             };
-            return geom.issue(issues, err, detail, tree.culprit);
+            return geom.issue(issues, err, detail, blame);
         }
     }
 }

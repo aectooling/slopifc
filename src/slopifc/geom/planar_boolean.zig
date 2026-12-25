@@ -1546,7 +1546,11 @@ pub fn close(a: A, budget: *Budget, solid: Solid, faces: Faces) Error!Solid {
     const tolerance = toleranceOf(budget, &.{&.{solid}});
     const joined = try inspect(budget, tolerance, solid);
     if (joined and try convex(budget, tolerance, solid)) return solid;
-    const closed = try settle(a, budget, tolerance, &.{solid}, &.{}, .join, if (joined) .contact else .check, faces) orelse return solid;
+    // Outlined inputs (e.g. concave lofted extrusions or face-void fallbacks)
+    // may carry overlapping reversed coplanar triangles that `.contact` does
+    // not inspect; always reconstruct them via `.check`.
+    const purpose: Purpose = if (joined and faces != .outlined) .contact else .check;
+    const closed = try settle(a, budget, tolerance, &.{solid}, &.{}, .join, purpose, faces) orelse return solid;
     return if (closed.tris.len > 0) closed else error.BooleanOperationFailed;
 }
 
