@@ -368,10 +368,29 @@ it('addSweptSolids accepts thin walls, far offsets, and short tile edges while r
     model.close()
   }
 
-  // Offset thin wall in mm units (150100..151100, 0.025 mm) is rejected at authoring time.
+  // Site-offset profiles in mm units (5 mm @ 300 m, 0.025 mm @ 150.1 m) remain accepted,
+  // while 0.002 mm slivers are rejected cleanly at authoring time.
   const mmModel = await rt.createModel({ schema: 'IFC4' })
   try {
     mmModel.edit.bootstrap({ projectName: 'P', lengthPrefix: 'milli' })
+    expect(
+      mmModel.edit.addSweptSolids({
+        profileKinds: Uint8Array.of(IfcProfileKind.polyline, IfcProfileKind.polyline),
+        profileParameters: new Float64Array(8),
+        placements: { positions: new Float64Array(6) },
+        kinds: Uint8Array.of(IfcSweepKind.extrusion, IfcSweepKind.extrusion),
+        directions: Float64Array.of(0, 0, 1, 0, 0, 1),
+        depthsOrAngles: Float64Array.of(1000, 1000),
+        ringPoints: Float64Array.from([
+          ...sq(300000, 301000),
+          ...sq(300005, 300995),
+          ...sq(150100, 151100),
+          ...sq(150100.025, 151099.975),
+        ]),
+        ringOffsets: BigUint64Array.of(0n, 4n, 8n, 12n, 16n),
+        profileRingOffsets: BigUint64Array.of(0n, 2n, 4n),
+      }).solidIDs,
+    ).toHaveLength(2)
     expect(() =>
       mmModel.edit.addSweptSolids({
         profileKinds: Uint8Array.of(IfcProfileKind.polyline),
@@ -380,7 +399,7 @@ it('addSweptSolids accepts thin walls, far offsets, and short tile edges while r
         kinds: Uint8Array.of(IfcSweepKind.extrusion),
         directions: Float64Array.of(0, 0, 1),
         depthsOrAngles: Float64Array.of(1000),
-        ringPoints: Float64Array.from([...sq(150100, 151100), ...sq(150100.025, 151099.975)]),
+        ringPoints: Float64Array.from([...sq(0, 1000), ...sq(0.002, 999.998)]),
         ringOffsets: BigUint64Array.of(0n, 4n, 8n),
         profileRingOffsets: BigUint64Array.of(0n, 2n),
       }),

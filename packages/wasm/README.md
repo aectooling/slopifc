@@ -323,14 +323,13 @@ subclasses are read through their internal slots.
   profile. Rings must be simple, with at least three vertices and nonzero
   area; consecutive vertices are at least `floor` apart, and nonadjacent
   edges, voids, and the outline are separated by strictly greater than
-  `floor`, where `floor` is the larger of 0.01 mm (converted to project
-  length units) and 2e-5 times `scale` (bounded below by 1e-10 and binary64
-  coordinate rounding), evaluated in the profile's locally rebased frame.
-  Here `scale` is the larger of the outline's bounding-box extent and its
-  largest absolute coordinate when the reader renders directly in binary32,
-  or just the outline's bounding-box extent once coordinates are far enough
-  from the origin (`32 * floatEps(f32) * maxAbs >= extent`) that the reader
-  rebases the sweep in binary64. A
+  `floor`, where `floor = max(0.01 mm, 2e-5 * extent, 16 * eps_f64 * maxAbs)`
+  (with `0.01 mm` converted to project length units and bounded below by
+  `1e-10`), evaluated in the profile's locally rebased frame. Large offsets
+  baked directly into polyline coordinates (rather than placed via
+  `IfcLocalPlacement`) remain subject to binary32 coordinate precision
+  against `IfcGeometricRepresentationContext.Precision` under strict
+  geometry preparation, the same as `createTyped`. A
   profile has at most 100,000 points, or 1,414 with voids, and coordinates
   within the binary32 range. Only extrusions take voids. A voided slab:
 

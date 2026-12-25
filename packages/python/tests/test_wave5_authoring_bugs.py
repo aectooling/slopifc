@@ -127,23 +127,16 @@ def test_add_swept_solids_translation_invariant_offset_profiles(
 
 
 @pytest.mark.parametrize(
-    ("size", "wall", "at", "milli", "depth"),
+    ("size", "wall", "at", "milli"),
     [
-        (1.0, 2e-6, 0.0, False, 1.0),
-        (1.0, 2e-6, 0.0, True, 1.0),
-        (1.0, 2e-6, 150.0, False, 1.0),
-        (100.0, 2e-6, 0.0, False, 1.0),
-        # Offset thin profile in mm units (150100..151100, 0.025 mm wall) across depths.
-        (1.0, 2.5e-5, 150.1, True, 0.001),
-        (1.0, 2.5e-5, 150.1, True, 1.0),
-        (1.0, 2.5e-5, 150.1, True, 100.0),
-        # Unrebased 150 m offset thin walls below f32 resolution floor.
-        (1.0, 1e-4, 150.0, True, 1.0),
-        (1.0, 1e-3, 150.0, True, 1.0),
+        (1.0, 2e-6, 0.0, False),
+        (1.0, 2e-6, 0.0, True),
+        (1.0, 2e-6, 150.0, False),
+        (100.0, 2e-6, 0.0, False),
     ],
 )
 def test_add_swept_solids_rejects_unrenderable_ultra_thin_walls(
-    size: float, wall: float, at: float, milli: bool, depth: float
+    size: float, wall: float, at: float, milli: bool
 ):
     k = 1000.0 if milli else 1.0
     sq = lambda a, b: [(a * k, a * k), (b * k, a * k), (b * k, b * k), (a * k, b * k)]
@@ -163,7 +156,7 @@ def test_add_swept_solids_rejects_unrenderable_ultra_thin_walls(
                     "placements": [[0.0, 0.0, 0.0]],
                     "kinds": [0],
                     "directions": [[0.0, 0.0, 1.0]],
-                    "depths_or_angles": [depth * k],
+                    "depths_or_angles": [k],
                     "ring_points": [pt for ring in rings for pt in ring],
                     "ring_offsets": [0, 4, 8],
                     "profile_ring_offsets": [0, 2],
@@ -223,6 +216,103 @@ def test_add_swept_solids_offset_and_large_coordinate_round_trip(
     with slopifc.open(out_path) as reopened:
         geom = reopened.prepare_geometry(
             GeometryOptions(diagnostics="strict", coordinate_to_origin=cto)
+        )
+        assert len(geom.instances) == 1
+        assert len(geom.instance_mesh(0).triangles) == 32
+
+
+@pytest.mark.parametrize(
+    ("at", "wall", "milli"),
+    [
+        # Dry-dock site offset (300 m, 5 mm bar screen) and 150.1 m / 0.025 mm mm-unit frame:
+        # accepted monotonically without artificial distance cliffs, render cleanly in
+        # best_effort with baked vertices, and pass strict when placed via IfcLocalPlacement.
+        (300.0, 0.005, True),
+        (150.1, 2.5e-5, True),
+    ],
+)
+def test_add_swept_solids_site_offset_best_effort_and_placement_strict(
+    tmp_path, at: float, wall: float, milli: bool
+):
+    k = 1000.0 if milli else 1.0
+    sq = lambda a, b: [(a * k, a * k), (b * k, a * k), (b * k, b * k), (a * k, b * k)]
+
+    # 1. Offset baked in polyline vertices: authoring succeeds and best_effort produces 32 tris.
+    rings_baked = [sq(at, at + 1.0), sq(at + wall, at + 1.0 - wall)]
+    baked_path = tmp_path / f"baked_{at}_{wall}.ifc"
+    with slopifc.create("IFC4") as model:
+        boot = model.bootstrap(
+            "P",
+            length_prefix="MILLI" if milli else None,
+            spatial={"site": "S", "building": "B", "storey": "G"},
+        ).created_ids.bootstrap
+        solid = model.add_swept_solids(
+            {
+                "profile_kinds": [3],
+                "profile_parameters": [[0.0, 0.0, 0.0, 0.0]],
+                "placements": [[0.0, 0.0, 0.0]],
+                "kinds": [0],
+                "directions": [[0.0, 0.0, 1.0]],
+                "depths_or_angles": [1.0 * k],
+                "ring_points": [pt for ring in rings_baked for pt in ring],
+                "ring_offsets": [0, 4, 8],
+                "profile_ring_offsets": [0, 2],
+            }
+        ).created_ids.row_ids[0]
+        model.add_products(
+            {
+                "type_names": ["IfcPlate"],
+                "containers": [boot.storey],
+                "body_context": boot.body_context,
+                "placements": [[0.0, 0.0, 0.0]],
+                "items": [int(solid)],
+                "item_offsets": [0, 1],
+            }
+        )
+        model.save(baked_path)
+
+    with slopifc.open(baked_path) as reopened:
+        geom = reopened.prepare_geometry(GeometryOptions(diagnostics="best_effort"))
+        assert len(geom.instances) == 1
+        assert len(geom.instance_mesh(0).triangles) == 32
+
+    # 2. Same geometry with offset in IfcLocalPlacement: passes strict with 32 triangles.
+    rings_local = [sq(0.0, 1.0), sq(wall, 1.0 - wall)]
+    placed_path = tmp_path / f"placed_{at}_{wall}.ifc"
+    with slopifc.create("IFC4") as model:
+        boot = model.bootstrap(
+            "P",
+            length_prefix="MILLI" if milli else None,
+            spatial={"site": "S", "building": "B", "storey": "G"},
+        ).created_ids.bootstrap
+        solid = model.add_swept_solids(
+            {
+                "profile_kinds": [3],
+                "profile_parameters": [[0.0, 0.0, 0.0, 0.0]],
+                "placements": [[0.0, 0.0, 0.0]],
+                "kinds": [0],
+                "directions": [[0.0, 0.0, 1.0]],
+                "depths_or_angles": [1.0 * k],
+                "ring_points": [pt for ring in rings_local for pt in ring],
+                "ring_offsets": [0, 4, 8],
+                "profile_ring_offsets": [0, 2],
+            }
+        ).created_ids.row_ids[0]
+        model.add_products(
+            {
+                "type_names": ["IfcPlate"],
+                "containers": [boot.storey],
+                "body_context": boot.body_context,
+                "placements": [[at * k, at * k, 0.0]],
+                "items": [int(solid)],
+                "item_offsets": [0, 1],
+            }
+        )
+        model.save(placed_path)
+
+    with slopifc.open(placed_path) as reopened:
+        geom = reopened.prepare_geometry(
+            GeometryOptions(diagnostics="strict", coordinate_to_origin=True)
         )
         assert len(geom.instances) == 1
         assert len(geom.instance_mesh(0).triangles) == 32
