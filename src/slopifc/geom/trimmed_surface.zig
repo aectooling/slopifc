@@ -1904,7 +1904,7 @@ fn refineAxisParams(
     const domain_span = params.items[params.items.len - 1] - params.items[0];
     const min_step = 1e-12 * domain_span;
 
-    for (0..24) |_| {
+    for (0..32) |_| {
         const segs = params.items.len - 1;
         const split = try ctx.alloc.alloc(bool, segs);
         @memset(split, false);
@@ -1994,9 +1994,12 @@ fn tessellateSplineRect(ctx: *Context, spline: Spline, u_range: UV, v_range: UV,
     const v_min_step = 1e-12 * (v_range[1] - v_range[0]);
 
     // Cell-level twist, bulge, and 3D-orientation refinement pass.
+    // Stop before mutating u_params/v_params on the final pass so grid_pts and
+    // cell_diag ALWAYS match the final parameter grid dimensions.
     var grid_pts: []V = &.{};
     var cell_diag: []u8 = &.{};
-    for (0..16) |_| {
+    const max_cell_passes: usize = 32;
+    for (0..max_cell_passes) |pass| {
         const nu_v = u_params.items.len;
         const nv_v = v_params.items.len;
         const nu = nu_v - 1;
@@ -2079,7 +2082,7 @@ fn tessellateSplineRect(ctx: *Context, spline: Spline, u_range: UV, v_range: UV,
                 }
             }
         }
-        if (!any_split) break;
+        if (!any_split or pass + 1 == max_cell_passes) break;
 
         var add_u: usize = 0;
         for (split_u) |s| if (s) {
@@ -2122,6 +2125,7 @@ fn tessellateSplineRect(ctx: *Context, spline: Spline, u_range: UV, v_range: UV,
     const nv_v = v_params.items.len;
     const nu = nu_v - 1;
     const nv = nv_v - 1;
+    if (grid_pts.len != nu_v * nv_v or cell_diag.len != nu * nv) return invalid;
     const base: u32 = @intCast(ctx.verts.items.len);
     if (grid_pts.len > advanced_brep.max_samples - ctx.verts.items.len) return error.GeometryTooLarge;
     try ctx.verts.appendSlice(ctx.alloc, grid_pts);

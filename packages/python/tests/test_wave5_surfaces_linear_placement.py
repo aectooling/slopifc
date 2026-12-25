@@ -992,3 +992,262 @@ def test_round1_review_regressions_all_10(tmp_path):
         )
         assert len(g_bad.instances.entity_indices) == 0
         assert any(r["reason"] == "unsupported_placement" for r in g_bad.report["records"])
+
+
+def test_round2_review_regressions_all_5(tmp_path):
+    """End-to-end regressions covering all 5 findings from Round-2 review."""
+    # --- Finding #1 (P1): Extreme-weight degree-(1,1) rational surface never crashes ---
+    surf_model = slopifc.create("IFC4X3_ADD2")
+    body = Ref(surf_model.bootstrap("P").created_ids.bootstrap.body_context)
+    with surf_model.transaction() as tx:
+        new = lambda kind, *a: Ref(tx.create_typed(kind, a))
+        pt = lambda p: new("IfcCartesianPoint", [float(v) for v in p])
+        rat_patch = new(
+            "IfcRationalBSplineSurfaceWithKnots",
+            1,
+            1,
+            [[pt((0, 0, 0)), pt((0, 1, 0))], [pt((10, 0, 0)), pt((10, 1, 1))]],
+            E("UNSPECIFIED"),
+            False,
+            False,
+            False,
+            [2, 2],
+            [2, 2],
+            [0.0, 1.0],
+            [0.0, 1.0],
+            E("UNSPECIFIED"),
+            [[1.0, 1.0], [1e6, 1e6]],
+        )
+        shape = new(
+            "IfcProductDefinitionShape",
+            None,
+            None,
+            [new("IfcShapeRepresentation", body, "Body", "Surface3D", [rat_patch])],
+        )
+        new(
+            "IfcPlate",
+            slopifc.generate_global_id(),
+            None,
+            "rat_1e6",
+            None,
+            None,
+            None,
+            shape,
+            None,
+            None,
+        )
+    surf_path = tmp_path / "round2_surface.ifc"
+    surf_model.save(str(surf_path))
+    surf_model.close()
+
+    with slopifc.open(str(surf_path)) as f:
+        q = CurveQuality(chord_error_metres=0.005, max_angle_radians=0.35, max_segments=1024)
+        g = f.prepare_geometry(GeometryOptions(curve_quality=q, diagnostics="strict"))
+        mesh = g.instance_mesh(0)
+        verts = np.asarray(mesh.vertices, float)
+        tris = np.asarray(mesh.triangles, int)
+        assert len(tris) >= 2
+        e1 = verts[tris[:, 1]] - verts[tris[:, 0]]
+        e2 = verts[tris[:, 2]] - verts[tris[:, 0]]
+        assert np.all(np.cross(e1, e2)[:, 2] > 0.0)
+
+    # --- Findings #2, #3, #4, #5: Linear placement numerical edge cases ---
+    lp_model = slopifc.create("IFC4X3_ADD2")
+    ids = lp_model.bootstrap(
+        "P", spatial={"site": "S", "building": "B", "storey": "G"}
+    ).created_ids.bootstrap
+    with lp_model.transaction() as tx:
+        new = lambda kind, *a: Ref(tx.create_typed(kind, a))
+        pt = lambda p: new("IfcCartesianPoint", [float(v) for v in p])
+        box_shape = new(
+            "IfcProductDefinitionShape",
+            None,
+            None,
+            [
+                new(
+                    "IfcShapeRepresentation",
+                    Ref(ids.body_context),
+                    "Body",
+                    "CSG",
+                    [
+                        new(
+                            "IfcBlock",
+                            new("IfcAxis2Placement3D", pt((-0.1, -0.1, -0.1)), None, None),
+                            0.2,
+                            0.2,
+                            0.2,
+                        )
+                    ],
+                )
+            ],
+        )
+
+        # #2: Rational kink with weights [1, 50/100/1000, 1, 1, 1].
+        kink_pts = [pt(p) for p in ((0, 0, 0), (5, 0, 0), (10, 0, 0), (10, 5, 0), (10, 10, 0))]
+        kink_curves = {}
+        for w in (50.0, 100.0, 1000.0):
+            kink_curves[int(w)] = new(
+                "IfcRationalBSplineCurveWithKnots",
+                2,
+                kink_pts,
+                E("UNSPECIFIED"),
+                False,
+                False,
+                [3, 2, 3],
+                [0.0, 1.0, 2.0],
+                E("UNSPECIFIED"),
+                [1.0, w, 1.0, 1.0, 1.0],
+            )
+
+        # #3A: Polyline basis corner (0,0)->(5,0)->(5,5) with constant vertical offset 1.
+        corner_pl = new("IfcPolyline", [pt((0, 0, 0)), pt((5, 0, 0)), pt((5, 5, 0))])
+        corner_off = new(
+            "IfcOffsetCurveByDistances",
+            corner_pl,
+            [new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 0.0), 0.0, 1.0, 0.0, corner_pl)],
+            None,
+        )
+
+        # #3B: Collapsed inward circular offset & cancelling ramp.
+        arc10 = new(
+            "IfcIndexedPolyCurve",
+            new("IfcCartesianPointList2D", [(10.0, 0.0), (10.0 * math.sqrt(0.5), 10.0 * math.sqrt(0.5)), (0.0, 10.0)], None),
+            [T("IfcArcIndex", ([1, 2, 3],))],
+            False,
+        )
+        collapsed_arc_off = new(
+            "IfcOffsetCurveByDistances",
+            arc10,
+            [new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 0.0), 10.0, 0.0, 0.0, arc10)],
+            None,
+        )
+        line10 = new(
+            "IfcBSplineCurveWithKnots",
+            1,
+            [pt((0, 0, 0)), pt((10, 0, 0))],
+            E("UNSPECIFIED"),
+            False,
+            False,
+            [2, 2],
+            [0.0, 1.0],
+            E("UNSPECIFIED"),
+        )
+        collapsed_ramp_off = new(
+            "IfcOffsetCurveByDistances",
+            line10,
+            [
+                new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 0.0), 0.0, 0.0, 0.0, line10),
+                new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 10.0), 0.0, 0.0, -10.0, line10),
+            ],
+            None,
+        )
+
+        # #3C: Conflicting duplicate offset stations.
+        dup_conflict_off = new(
+            "IfcOffsetCurveByDistances",
+            line10,
+            [
+                new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 5.0), 1.0, 0.0, 0.0, line10),
+                new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 5.0), 3.0, 0.0, 0.0, line10),
+            ],
+            None,
+        )
+
+        # #4: Extreme 1e20 rational spike.
+        spike_1e20 = new(
+            "IfcRationalBSplineCurveWithKnots",
+            2,
+            [pt((0, 0, 0)), pt((5, 0, 0)), pt((10, 0, 0)), pt((15, 0, 0)), pt((20, 0, 0))],
+            E("UNSPECIFIED"),
+            False,
+            False,
+            [3, 2, 3],
+            [0.0, 1.0, 2.0],
+            E("UNSPECIFIED"),
+            [1.0, 1e20, 1.0, 1.0, 1.0],
+        )
+
+        # #5: Large shifted knot domain [1e15, 1e15 + 1].
+        shifted_knots = new(
+            "IfcBSplineCurveWithKnots",
+            2,
+            [pt((0, 0, 0)), pt((2, 0, 0)), pt((10, 0, 0))],
+            E("UNSPECIFIED"),
+            False,
+            False,
+            [3, 3],
+            [1e15, 1e15 + 1.0],
+            E("UNSPECIFIED"),
+        )
+
+        good_cases = [
+            ("kink50_len", new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 10.0), 2.0, None, None, kink_curves[50])),
+            ("kink50_par", new("IfcPointByDistanceExpression", T("IfcParameterValue", 1.0), 2.0, None, None, kink_curves[50])),
+            ("kink100_len", new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 10.0), 2.0, None, None, kink_curves[100])),
+            ("kink1000_len", new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 10.0), 2.0, None, None, kink_curves[1000])),
+            ("corner_past", new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 5.000001), 1.0, None, None, corner_off)),
+            ("corner_at", new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 5.0), 1.0, None, None, corner_off)),
+            ("shifted_1", new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 1.0), None, None, None, shifted_knots)),
+        ]
+        bad_cases = [
+            ("collapsed_arc", new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 5.0), None, None, None, collapsed_arc_off)),
+            ("collapsed_ramp", new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 5.0), None, None, None, collapsed_ramp_off)),
+            ("dup_conflict", new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 5.0), None, None, None, dup_conflict_off)),
+            ("spike20_1", new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 1.0), None, None, None, spike_1e20)),
+            ("spike20_5", new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 5.0), None, None, None, spike_1e20)),
+        ]
+        boxes = []
+        for name, expr in good_cases + bad_cases:
+            boxes.append(
+                new(
+                    "IfcBuildingElementProxy",
+                    slopifc.generate_global_id(),
+                    None,
+                    name,
+                    None,
+                    None,
+                    new("IfcLinearPlacement", None, new("IfcAxis2PlacementLinear", expr, None, None), None),
+                    box_shape,
+                    None,
+                    None,
+                )
+            )
+        new(
+            "IfcRelContainedInSpatialStructure",
+            slopifc.generate_global_id(),
+            None,
+            None,
+            None,
+            boxes,
+            Ref(ids.storey),
+        )
+
+    lp_path = tmp_path / "round2_linear.ifc"
+    lp_model.save(str(lp_path))
+    lp_model.close()
+
+    with slopifc.open(str(lp_path)) as f:
+        by_name = {b.Name: b for b in f.by_type("IfcBuildingElementProxy")}
+        good_ids = [by_name[name].id for name, _ in good_cases]
+        g = f.prepare_geometry(GeometryOptions(express_ids=good_ids, diagnostics="strict"))
+        row = {int(g.entities.express_ids[int(r)]): i for i, r in enumerate(g.instances.entity_indices)}
+
+        def center_of(name: str) -> np.ndarray:
+            v = np.asarray(g.instance_mesh(row[by_name[name].id]).vertices, float)
+            return (v.min(0) + v.max(0)) / 2
+
+        for name in ("kink50_len", "kink50_par", "kink100_len", "kink1000_len"):
+            np.testing.assert_allclose(center_of(name), [10.0, 2.0, 0.0], atol=1e-5, err_msg=name)
+        np.testing.assert_allclose(center_of("corner_past"), [4.0, 0.000001, 1.0], atol=1e-5)
+        np.testing.assert_allclose(center_of("corner_at"), [5.0, 1.0, 1.0], atol=1e-5)
+        np.testing.assert_allclose(center_of("shifted_1"), [1.0, 0.0, 0.0], atol=1e-5)
+
+        for name, _ in bad_cases:
+            bad_id = by_name[name].id
+            with pytest.raises(Exception):
+                f.prepare_geometry(GeometryOptions(express_ids=[bad_id], diagnostics="strict"))
+            g_bad = f.prepare_geometry(
+                GeometryOptions(express_ids=[bad_id], diagnostics="best_effort", diagnostic_capacity=10)
+            )
+            assert len(g_bad.instances.entity_indices) == 0, name
+            assert any(r["reason"] == "unsupported_placement" for r in g_bad.report["records"]), name

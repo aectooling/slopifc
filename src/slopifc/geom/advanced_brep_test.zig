@@ -1910,3 +1910,38 @@ test "standalone B-spline orientation and strict max_segments caps (Round-1 #6 a
         try testing.expectError(error.GeometryTooLarge, trimmed.collectStandalone(&file, a, file.byId(q_cyl_bspline).?, .identity(), q_cap3, &work, &culprit, disp));
     }
 }
+
+test "standalone extreme-weight rational bilinear patch never panics on grid sync (Round-2 #1)" {
+    const trimmed = @import("trimmed_surface.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var w = Writer{ .a = a };
+
+    const p00 = try w.point(.{ 0, 0, 0 });
+    const p01 = try w.point(.{ 0, 1, 0 });
+    const p10 = try w.point(.{ 10, 0, 0 });
+    const p11 = try w.point(.{ 10, 1, 1 });
+    const rat_patch = try w.put(
+        "IFCRATIONALBSPLINESURFACEWITHKNOTS(1,1,((#{d},#{d}),(#{d},#{d})),.UNSPECIFIED.,.F.,.F.,.F.,(2,2),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.,((1.,1.),(1.E6,1.E6)))",
+        .{ p00, p01, p10, p11 },
+    );
+
+    var file = try w.parse();
+    defer file.deinit();
+
+    const q = Quality{ .chord_error = 0.005, .max_angle = 0.35, .max_segments = 1024 };
+    var work: Work = .{};
+    var culprit: ?u64 = null;
+    const mesh = try trimmed.collectStandalone(&file, a, file.byId(rat_patch).?, .identity(), q, &work, &culprit, false);
+    try testing.expect(mesh.tris.len >= 2);
+    try testing.expectEqual(@as(?u64, null), culprit);
+    for (mesh.tris) |t| {
+        const pa = mesh.verts[t[0]];
+        const pb = mesh.verts[t[1]];
+        const pc = mesh.verts[t[2]];
+        const n = vec.cross(vec.sub(pb, pa), vec.sub(pc, pa));
+        try testing.expect(vec.length(n) > 0);
+        try testing.expect(n[2] > 0);
+    }
+}
