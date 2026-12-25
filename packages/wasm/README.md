@@ -1051,7 +1051,9 @@ memory getters return their final copied snapshot after close (or `undefined` if
 snapshot acquisition failed). Geometry errors carry the report when available.
 
 Selection, scope, opening subtraction, normals, bounds and curve quality follow
-the render options. The first explicit `curveQuality` is fixed for the model's
+the render options. Curve quality defaults to adaptive sampling (`0.5 mm` chord
+error, `0.35 rad`, `4096` segments); pass `curveQuality: null` for legacy
+fixed-angle sampling. The first choice is fixed for the model's
 lifetime: later iterators and `prepare()` may repeat the same resolved settings
 or omit them to retain that quality. Different settings are rejected before
 changing model state; open another model to change them. Reports always collect counters; `diagnostics` accepts
@@ -1525,13 +1527,16 @@ and `maxFindings` defaults to `10_000`.
 
 ## Curve sampling
 
-Pass `render: { curveQuality: { chordErrorMetres: 0.001 } }` to `prepare()`, a
-snapshot or a session for opt-in physical-unit curve sampling. Optional
-`maxAngleRadians` and `maxSegments` default to `0.1` and `4096`. The cap is per
+By default, `prepare()`, snapshots and sessions use adaptive physical-unit curve
+sampling (`{ chordErrorMetres: 0.0005, maxAngleRadians: 0.35, maxSegments: 4096 }`),
+matching the Python and .NET bindings. Pass `render: { curveQuality: { chordErrorMetres: 0.001 } }`
+to override it; optional `maxAngleRadians` and `maxSegments` default to `0.1` and
+`4096` when supplying custom settings. Pass `render: { curveQuality: null }` for
+legacy fixed-angle sampling. The cap is per
 arc/sweep; exceeding it never relaxes the requested sampling. With diagnostics
 off or `best_effort` the product is excluded and reported as `resource_limit`;
 `strict` rejects the preparation with `IfcIntegerRangeError`.
-Omit `curveQuality` to preserve existing output. Use geometry diagnostics to
+Use geometry diagnostics to
 observe unsupported or malformed input. Existing cleanup and float32 limits
 still apply, so this is not a certified final-mesh error bound. These options
 do not configure browser `convert()`.

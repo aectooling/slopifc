@@ -163,7 +163,7 @@ export function createIfcModel(
     const buffer = requireMemory().buffer
     if (buffer !== observedBuffer) { observedBuffer = buffer; memoryGeneration++ }
   }
-  let configuredQuality: Required<CurveQualityOptions> | undefined
+  let configuredQuality: Required<CurveQualityOptions> | null | undefined
   const typeNames = new Map<number, string>()
   const typeIDsByName = new Map<string, number | undefined>()
   // Schema lookups are immutable across open/sealed states. Keep a bounded JS
@@ -206,19 +206,28 @@ export function createIfcModel(
     if (state === 'open' || state === 'sealed' || state === 'editing') return
     assertState(state, READABLE_STATES, operation)
   }
-  const checkCurveQuality = (quality: Required<CurveQualityOptions> | undefined) => {
-    if (quality && configuredQuality &&
-      (quality.chordErrorMetres !== configuredQuality.chordErrorMetres ||
-       quality.maxAngleRadians !== configuredQuality.maxAngleRadians ||
-       quality.maxSegments !== configuredQuality.maxSegments)) {
+  const sameCurveQuality = (
+    a: Required<CurveQualityOptions> | null,
+    b: Required<CurveQualityOptions> | null,
+  ) => a === null || b === null
+    ? a === b
+    : a.chordErrorMetres === b.chordErrorMetres &&
+      a.maxAngleRadians === b.maxAngleRadians &&
+      a.maxSegments === b.maxSegments
+  const checkCurveQuality = (quality: Required<CurveQualityOptions> | null | undefined, explicit: boolean) => {
+    if (quality === undefined || configuredQuality === undefined) return
+    if (explicit && !sameCurveQuality(quality, configuredQuality)) {
       throw new IfcInvalidStateError('curveQuality is fixed for this model; open another model to change it')
     }
   }
-  const configureCurveQuality = (quality: Required<CurveQualityOptions> | undefined) => {
-    checkCurveQuality(quality)
-    if (quality && !configuredQuality) {
+  const configureCurveQuality = (quality: Required<CurveQualityOptions> | null | undefined, explicit: boolean) => {
+    checkCurveQuality(quality, explicit)
+    if (quality === undefined || configuredQuality !== undefined) return
+    if (quality !== null) {
       requireRaw().configureCurveQuality(handle, quality.chordErrorMetres, quality.maxAngleRadians, quality.maxSegments)
       configuredQuality = { ...quality }
+    } else {
+      configuredQuality = null
     }
   }
   const selectGeometryIDs = (options: ReturnType<typeof resolveGeometrySelection> | undefined) => {
@@ -502,9 +511,10 @@ export function createIfcModel(
       checkBatchOptions(options)
       const limits = resolveBatchLimits(options)
       const resolved = resolvePrepareOptions({ render: { ...options, diagnostics }, metadata: false })
-      checkCurveQuality(resolved.render?.curveQuality)
+      const explicitQuality = options.curveQuality !== undefined
+      checkCurveQuality(resolved.render?.curveQuality, explicitQuality)
       const selected = selectGeometryIDs(resolved.render)
-      configureCurveQuality(resolved.render?.curveQuality)
+      configureCurveQuality(resolved.render?.curveQuality, explicitQuality)
       activeRaw.beginBatches(handle, prepareFlags(resolved) & ~PREPARE_FLAG_RENDER, selected, limits)
       try {
         activeBatchIterator = createGeometryBatchIterator(activeRaw, requireMemory(), handle, () => { activeBatchIterator = undefined })
@@ -635,7 +645,8 @@ export function createIfcModel(
       if (activeBatchIterator) throw new IfcInvalidStateError('close the geometry batch iterator before prepare()')
       checkPrepareOptions(options)
       const resolved = resolvePrepareOptions(options)
-      checkCurveQuality(resolved.render?.curveQuality)
+      const explicitQuality = typeof options.render === 'object' && options.render !== null && options.render.curveQuality !== undefined
+      checkCurveQuality(resolved.render?.curveQuality, explicitQuality)
       const activeRaw = requireRaw()
       if (hasEdited) activeRaw.checkPrepare(handle)
       semanticTolerant = resolved.semanticIndex === 'tolerant'
@@ -653,7 +664,7 @@ export function createIfcModel(
         }
         const render = resolved.render
         const selected = selectGeometryIDs(render)
-        configureCurveQuality(render?.curveQuality)
+        configureCurveQuality(render?.curveQuality, explicitQuality)
         if (render !== undefined && render.diagnostics !== 'off') {
           activeRaw.configureGeometryDiagnostics(handle, render.diagnostics === 'strict' ? 2 : 1, render.diagnosticCapacity)
           diagnosticsConfigured = true

@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 
-import { IfcClosedModelError, IfcError, IfcInvalidStateError, IfcParseError, IfcProductKind, IfcProfileKind, IfcSweepKind, createSlopIfc } from '../src/index.js'
+import { DEFAULT_RENDER_OPTIONS, IfcClosedModelError, IfcError, IfcInvalidStateError, IfcParseError, IfcProductKind, IfcProfileKind, IfcSweepKind, createSlopIfc, type EditValue } from '../src/index.js'
 import { createThreeScene } from '../src/three/index.js'
 
 // End-to-end smoke paths through the public API. Core behaviour is tested in Zig.
@@ -263,5 +263,59 @@ describe('WASM package smoke', () => {
       expect(containment.getRef('RelatingStructure')?.getExpressID()).toBe(upper)
       expect(containment.get('RelatedElements')).toMatchObject({ values: [{ kind: 'ref', expressID: wall }] })
     } finally { reopened.close() }
+  })
+
+  it('uses adaptive curve quality by default and supports null for legacy sampling (#277)', async () => {
+    expect(DEFAULT_RENDER_OPTIONS.curveQuality).toEqual({
+      chordErrorMetres: 0.0005,
+      maxAngleRadians: 0.35,
+      maxSegments: 4096,
+    })
+    type V = string | number | bigint | null | V[] | EditValue
+    const encode = (v: V): EditValue => v === null ? { kind: 'omitted' } : typeof v === 'string' ? { kind: 'string', value: v } : typeof v === 'number' ? { kind: 'real64', value: v } : typeof v === 'bigint' ? { kind: 'ref', expressID: v } : Array.isArray(v) ? { kind: 'list', values: v.map(encode) } : v
+    const runtime = await createSlopIfc({ wasmBinary })
+    const fine = { chordErrorMetres: 0.0005, maxAngleRadians: 0.35, maxSegments: 4096 }
+    const cable = [[0, 0, 0], [0, 0, -0.530865], [0.45, 0, -0.532114], [402, 21.06, 0.333613], [1374.4, 314.06, -0.0379], [1374.4, 314.06, 1.274291]] as const
+    let sampleBytes: Uint8Array | undefined
+    for (const [factor, radius] of [[1, 0.006], [1.000000364, 0.006], [0.5, 0.006], [1, 0.005], [1, 0.008]] as const) {
+      const model = await runtime.createModel({ schema: 'IFC4X3_ADD2' })
+      let bytes: Uint8Array
+      try {
+        const { bodyContext } = model.edit.bootstrap({ projectName: 'P' })
+        model.edit.transaction(tx => {
+          const make = (type: string, ...values: V[]) => tx.createTyped(type, values.map(encode))
+          const points = make('IfcCartesianPointList3D', cable.map(([x, y, z]) => [x * factor, y * factor, z]), null)
+          make('IfcCableSegment', model.edit.generateGlobalId(), null, null, null, null, null, make('IfcProductDefinitionShape', null, null, [make('IfcShapeRepresentation', bodyContext, 'Body', 'AdvancedSweptSolid', [make('IfcSweptDiskSolid', make('IfcIndexedPolyCurve', points, null, { kind: 'boolean', value: false }), radius, null, null, null)])]), null, null)
+        })
+        bytes = model.edit.save()
+      } finally { model.close() }
+      if (sampleBytes === undefined) sampleBytes = bytes
+      const triCounts: number[] = []
+      for (const curveQuality of [undefined, fine, null] as const) {
+        const session = await runtime.openSession(bytes, { worker: false })
+        try {
+          const render = { diagnostics: 'best_effort' as const, ...(curveQuality !== undefined ? { curveQuality } : {}) }
+          const { report, renderData } = await session.prepareSnapshot({ render })
+          expect(renderData!.instances.count).toBe(1)
+          expect(report!.counts.reasons.invalid_geometry).toBe(0)
+          triCounts.push(renderData!.geometries.indexCounts[0]! / 3)
+        } finally { await session.dispose() }
+      }
+      // Default matches adaptive settings; legacy null uses fixed 64-sided sampling.
+      expect(triCounts[0]).toBe(triCounts[1])
+      expect(triCounts[2]).toBeGreaterThan(triCounts[0]!)
+    }
+
+    // Per-model immutability: omitting curveQuality after an explicit choice retains it;
+    // passing a conflicting explicit choice (including null vs adaptive) is rejected.
+    const model = await runtime.open(sampleBytes!)
+    try {
+      const iter = model.iterGeometry({ curveQuality: null })
+      iter.close()
+      await expect(model.prepare({ render: { curveQuality: fine } })).rejects.toThrow(IfcInvalidStateError)
+      const prepared = await model.prepare()
+      expect(prepared.renderData!.instances.count).toBe(1)
+      prepared.dispose()
+    } finally { model.close() }
   })
 })

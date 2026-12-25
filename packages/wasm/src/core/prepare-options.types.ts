@@ -29,8 +29,8 @@ export interface RenderOptions {
   diagnostics?: 'off' | 'best_effort' | 'strict'
   /** Maximum detail records; zero retains counters only. */
   diagnosticCapacity?: number
-  /** First explicit settings are fixed per model; omit or repeat them to retain sampling. */
-  curveQuality?: CurveQualityOptions
+  /** Adaptive curve sampling by default (0.5 mm chord error, 0.35 rad, 4096 segments). Pass `null` for legacy fixed-angle sampling. First choice is fixed per model; omit or repeat it to retain sampling. */
+  curveQuality?: CurveQualityOptions | null
 }
 
 export interface MetadataProjection {

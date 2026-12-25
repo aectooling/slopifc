@@ -21,10 +21,14 @@ pub const Node = union(enum) {
     faceted: Faceted,
 };
 
-/// Vertex pool plus triangulated faces (direct passthrough).
+    /// Vertex pool plus triangulated faces (direct passthrough).
 pub const Faceted = struct {
     verts: []const Point3,
     tris: []const [3]u32,
+    /// Optional 0-based source face index for each emitted triangle (populated
+    /// for `IfcPolygonalFaceSet` when indexed colour maps are present).
+    tri_faces: []const u32 = &.{},
+    source_face_count: u32 = 0,
     /// True when `verts` is already a position-welded or source-indexed pool and
     /// triangles index it directly. This lets the mesh backend skip a second
     /// coordinate hash and pair of growable staging arrays.

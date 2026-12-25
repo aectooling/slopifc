@@ -203,6 +203,17 @@ pub const Curve = struct {
     /// has to meet the same sagitta. `count` limits the whole list.
     pub const Limit = struct { turn: f64, sagitta: f64, offset: f64 = 0, count: usize };
 
+    /// True when every control point active on `span` coincides within
+    /// normalization tolerance, so the span has zero length.
+    pub fn constantSpan(self: Curve, span: usize) bool {
+        const first = span - self.basis.degree;
+        const p0 = project(self.net[first]);
+        for (self.net[first + 1 ..][0..self.basis.degree]) |cp| {
+            if (vec.normalize(vec.sub(project(cp), p0)) != null) return false;
+        }
+        return true;
+    }
+
     /// Append the parameters that divide one knot span within the limit. They
     /// run from `from` to `to`, which may be the lower one, and exclude both.
     pub fn divide(self: Curve, alloc: A, work: *Work, out: *std.ArrayListUnmanaged(f64), from: f64, to: f64, limit: Limit) Error!void {

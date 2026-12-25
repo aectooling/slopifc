@@ -120,13 +120,65 @@ pub const Frame = struct {
     }
 };
 
-/// A deliberately small exact syntax, not parsed f64 equality. This avoids
-/// inferring zero from a rounded/underflowed nonzero authored direction.
+/// Exact syntactic check for 0, 1, or -1 in any valid STEP integer/real
+/// spelling (such as `0.0`, `0.000`, `0.E0`, `1.0`, `-1.00`), without relying
+/// on parsed f64 equality. This avoids inferring zero from a rounded or
+/// underflowed nonzero authored direction.
 pub fn canonicalLiteral(value: lazy.Value, expected: f64) bool {
     if (value.kind != .real and value.kind != .integer) return false;
-    const spellings: []const []const u8 = if (expected == 0) &.{ "0", "0.", "+0", "+0.", "-0", "-0." } else if (expected == 1) &.{ "1", "1.", "+1", "+1." } else if (expected == -1) &.{ "-1", "-1." } else return false;
-    for (spellings) |spelling| if (std.mem.eql(u8, value.text, spelling)) return true;
-    return false;
+    if (expected != 0 and expected != 1 and expected != -1) return false;
+    const text = value.text;
+    if (text.len == 0) return false;
+    var i: usize = 0;
+    var negative = false;
+    if (text[i] == '+' or text[i] == '-') {
+        negative = text[i] == '-';
+        i += 1;
+    }
+    if (expected == 1 and negative) return false;
+    if (expected == -1 and !negative) return false;
+
+    var digits: usize = 0;
+    var dot: ?usize = null;
+    var one_pos: ?usize = null;
+    while (i < text.len and text[i] != 'e' and text[i] != 'E') : (i += 1) {
+        const c = text[i];
+        if (c == '.') {
+            if (dot != null) return false;
+            dot = digits;
+        } else if (c >= '0' and c <= '9') {
+            if (c != '0') {
+                if (expected == 0 or c != '1' or one_pos != null) return false;
+                one_pos = digits;
+            }
+            digits += 1;
+        } else return false;
+    }
+    if (digits == 0) return false;
+    if (expected != 0 and one_pos == null) return false;
+
+    var exp: i64 = 0;
+    if (i < text.len) {
+        i += 1;
+        var exp_neg = false;
+        if (i < text.len and (text[i] == '+' or text[i] == '-')) {
+            exp_neg = text[i] == '-';
+            i += 1;
+        }
+        if (i >= text.len) return false;
+        const exp_start = i;
+        while (i < text.len) : (i += 1) {
+            if (text[i] < '0' or text[i] > '9') return false;
+        }
+        if (expected != 0) {
+            const mag = std.fmt.parseInt(i64, text[exp_start..], 10) catch return false;
+            exp = if (exp_neg) -mag else mag;
+        }
+    }
+    if (expected == 0) return true;
+    const int_digits: i64 = @intCast(dot orelse digits);
+    const place: i64 = int_digits - 1 - @as(i64, @intCast(one_pos.?));
+    return (std.math.add(i64, place, exp) catch return false) == 0;
 }
 
 /// Supplied exact unit axes have exact normalization and cross products. Other
@@ -382,4 +434,39 @@ pub fn parsedLiteral(raw: []const u8, nominal: f64) ?I {
     if (low > center) return .{ .low = nominal, .high = fallback.high };
     if (value.kind == .integer and wide == center) return exact(nominal);
     return fallback;
+}
+
+test "canonicalLiteral accepts exact decimal and scientific spellings of 0, 1, -1 (#272)" {
+    for ([_][]const u8{ "0", "0.", "+0", "+0.", "-0", "-0.", "0.0", "0.000", "+0.00", "-0.0", "0.E0", "0.0E-5", "0.0E+99" }) |raw| {
+        const value = lazy.scan(raw) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(canonicalLiteral(value, 0));
+        try std.testing.expect(!canonicalLiteral(value, 1));
+        try std.testing.expect(!canonicalLiteral(value, -1));
+    }
+    for ([_][]const u8{ "1", "1.", "+1", "+1.", "1.0", "1.000", "+1.00", "01.00", "1.E0", "1.0E+0", "1.0E-0", "0.1E1", "10.E-1" }) |raw| {
+        const value = lazy.scan(raw) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(canonicalLiteral(value, 1));
+        try std.testing.expect(!canonicalLiteral(value, 0));
+        try std.testing.expect(!canonicalLiteral(value, -1));
+    }
+    for ([_][]const u8{ "-1", "-1.", "-1.0", "-1.000", "-1.E0", "-0.1E1", "-10.E-1" }) |raw| {
+        const value = lazy.scan(raw) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(canonicalLiteral(value, -1));
+        try std.testing.expect(!canonicalLiteral(value, 0));
+        try std.testing.expect(!canonicalLiteral(value, 1));
+    }
+    // Non-exact and underflowed literals must still be declined.
+    for ([_]struct { raw: []const u8, expected: f64 }{
+        .{ .raw = "1.E-400", .expected = 0 },
+        .{ .raw = "-1.E-400", .expected = 0 },
+        .{ .raw = "0.0001", .expected = 0 },
+        .{ .raw = "0.99999999999999999", .expected = 1 },
+        .{ .raw = "1.00000000000000001", .expected = 1 },
+        .{ .raw = "1.1", .expected = 1 },
+        .{ .raw = "2.", .expected = 1 },
+        .{ .raw = "-1.00000000000000001", .expected = -1 },
+    }) |case| {
+        const value = lazy.scan(case.raw) orelse lazy.Value{ .kind = .real, .text = case.raw };
+        try std.testing.expect(!canonicalLiteral(value, case.expected));
+    }
 }

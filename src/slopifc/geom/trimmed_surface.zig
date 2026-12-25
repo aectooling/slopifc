@@ -304,9 +304,49 @@ const Surface = union(enum) {
         // A loop around the whole surface does not bound a parameter region.
         const back = nearest(out[0], out[out.len - 1], wraps);
         for (back, out[0], wraps) |a, b, p| if (@abs(a - b) > p / 2) return unsupported;
+        // At a collapsed/singular boundary parameter (where a whole interval of
+        // parameters maps to one 3D corner), prefer the endpoint of that interval
+        // that aligns the incident boundary edges with the surface.
+        if (self == .spline and out.len >= 3) {
+            const s = self.spline;
+            for (loop, 0..) |id, i| {
+                const sample = s.at(out[i]);
+                const area_n = vec.length(vec.cross(sample.du, sample.dv));
+                const scale_n = vec.length(sample.du) * vec.length(sample.dv);
+                if (area_n > 1e-12 * scale_n and scale_n > 0) continue;
+                const prev = (i + out.len - 1) % out.len;
+                const next = (i + 1) % out.len;
+                const p = ctx.verts.items[id];
+                const p_prev = ctx.verts.items[loop[prev]];
+                const p_next = ctx.verts.items[loop[next]];
+                const cur_err = edgeMidpointError(s, out[prev], out[i], p_prev, p) + edgeMidpointError(s, out[i], out[next], p, p_next);
+                var best_uv = out[i];
+                var best_err = cur_err;
+                for ([_]usize{ prev, next }) |nb| {
+                    const hit = try s.descend(p, out[nb]);
+                    if (!(hit.distance <= tolerance)) continue;
+                    const cand = nearest(hit.uv, out[i], wraps);
+                    const err = edgeMidpointError(s, out[prev], cand, p_prev, p) + edgeMidpointError(s, cand, out[next], p, p_next);
+                    if (err + 1e-12 < best_err) {
+                        best_err = err;
+                        best_uv = cand;
+                    }
+                }
+                out[i] = best_uv;
+            }
+        }
         return out;
     }
 };
+
+fn edgeMidpointError(s: Spline, uv0: UV, uv1: UV, p0: V, p1: V) f64 {
+    const mid = s.at(.{ (uv0[0] + uv1[0]) / 2, (uv0[1] + uv1[1]) / 2 }).point;
+    const line = vec.sub(p1, p0);
+    const sq = vec.dot(line, line);
+    const d = vec.sub(mid, p0);
+    const along = if (sq > 0) std.math.clamp(vec.dot(d, line) / sq, 0, 1) else 0;
+    return vec.length(vec.sub(d, vec.scale(line, along)));
+}
 
 fn number(e: Entity, index: usize) Error!f64 {
     const value = (e.valueAt(index) orelse return invalid).asReal() orelse return invalid;
@@ -747,8 +787,17 @@ const Face = struct {
                 if (try self.limited(left, side) or try self.limited(right, side)) continue;
                 const c = self.opposite(left, side);
                 const d = self.opposite(right, side);
+                const mid = self.between(a, b, at);
+                const v = self.vertices.items;
+                if (!(proper(a.uv, mid.uv, v[c].uv) and proper(mid.uv, b.uv, v[c].uv) and
+                    proper(b.uv, mid.uv, v[d].uv) and proper(mid.uv, a.uv, v[d].uv)))
+                {
+                    edge.flat = true;
+                    twin.flat = true;
+                    continue;
+                }
                 if (self.vertices.items.len - boundary >= limit) return false;
-                const m = try self.added(self.between(a, b, at));
+                const m = try self.added(mid);
                 _ = self.sides.remove(side);
                 _ = self.sides.remove(.{ side[1], side[0] });
                 try self.set(left, .{ side[0], m, c });
