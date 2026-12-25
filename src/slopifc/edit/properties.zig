@@ -774,10 +774,11 @@ pub const Batch = struct {
         };
         const entry = try self.minted.getOrPut(self.a(), id);
         if (entry.found_existing) return error.DuplicateGlobalId;
-        entry.value_ptr.* = if (self.o.reference_index) |*index|
-            if (index.mayHaveBaseGuid(id) or index.stagedGuidCount(id) != 0 or try index.hasBulkGuid(self.o, self.base, id)) 0 else std.math.maxInt(u32)
-        else
-            0;
+        entry.value_ptr.* = if (self.o.reference_index) |*index| blk: {
+            const borrow_guard = cold_host.memory.borrowReferenceIndex();
+            defer borrow_guard.release();
+            break :blk if (index.mayHaveBaseGuid(id) or index.stagedGuidCount(id) != 0 or try index.hasBulkGuid(self.o, self.base, id)) 0 else std.math.maxInt(u32);
+        } else 0;
         return id;
     }
     /// Only minted IDs are retained. One raw live-root pass at flush checks
@@ -981,7 +982,11 @@ pub const Batch = struct {
     fn ownerHistoryRows(self: *Batch) ![]const u32 {
         var rows: std.ArrayList(u32) = .empty;
         if (self.o.reference_index) |*index| {
-            try rows.appendSlice(self.a(), index.owner_rows);
+            {
+                const borrow_guard = cold_host.memory.borrowReferenceIndex();
+                defer borrow_guard.release();
+                try rows.appendSlice(self.a(), index.owner_rows);
+            }
             // Raw replacement can turn any original base type into OwnerHistory.
             var touched = self.o.touched_map.keyIterator();
             while (touched.next()) |row| try rows.append(self.a(), row.*);

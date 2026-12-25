@@ -199,6 +199,8 @@ pub const Index = struct {
     /// sync adds staged GlobalIds to it; every other base slice stays shared
     /// and read-only. `cap` bounds the segment as it does an owned build.
     pub fn borrow(a: std.mem.Allocator, arena: *storage.Arena, template: *const Index, cap: u64) !Index {
+        const borrow_guard = mem.borrowReferenceIndex();
+        defer borrow_guard.release();
         const retained = template.info.segment_bytes + template.info.filter_bytes;
         if (retained > cap) {
             mem.noteRequest(@intCast(@min(retained, std.math.maxInt(usize))));
@@ -230,6 +232,8 @@ pub const Index = struct {
         if (cancellation) |token| if (row & 4095 == 0) try token.check();
     }
     fn buildImpl(comptime probe_only: bool, a: std.mem.Allocator, arena: *storage.Arena, base: edit.Base, cap: u64, cancellation: ?Cancellation) !?Index {
+        const borrow_guard = mem.borrowReferenceIndex();
+        defer borrow_guard.release();
         const reserve = 2 * storage.page_bytes + if (probe_only) @as(usize, storage.page_bytes) else 0;
         const n = base.store.count();
         const by_id = base.store.max_express_id <= @as(u64, n) * 2 + 1024;
@@ -482,12 +486,16 @@ pub const Index = struct {
     }
 
     pub fn bulkEdges(self: *Index, o: *edit.EditOverlay, batch: edit.bulk.Batch, i: usize) ![]const BulkEdge {
+        const borrow_guard = mem.borrowReferenceIndex();
+        defer borrow_guard.release();
         const delta = try self.bulkDelta(i);
         if (delta.edges == null) delta.edges = try scanBulkEdges(self.allocator, o, batch, &self.info.scanned_bodies);
         return delta.edges.?;
     }
 
     pub fn bulkIntraEdges(self: *Index, o: *edit.EditOverlay, batch: edit.bulk.Batch, i: usize) ![]const BulkEdge {
+        const borrow_guard = mem.borrowReferenceIndex();
+        defer borrow_guard.release();
         const delta = try self.bulkDelta(i);
         if (delta.intra_edges == null) delta.intra_edges = try scanBulkIntraEdges(self.allocator, o, batch, &self.info.scanned_bodies);
         return delta.intra_edges.?;
@@ -496,6 +504,8 @@ pub const Index = struct {
     fn syncBulk(self: *Index, o: *edit.EditOverlay, base: edit.Base) !void {
         const index = &self.bulk_index;
         if (index.next == o.bulk_batches.items.len) return;
+        const borrow_guard = mem.borrowReferenceIndex();
+        defer borrow_guard.release();
         const a = self.allocator;
         // A partially indexed batch cannot be replayed over its own links.
         errdefer index.clear(a);
@@ -588,6 +598,8 @@ pub const Index = struct {
         // several times per write, so cost must follow the rows touched since
         // the last sync. An empty list costs nothing.
         if (o.reference_dirty_rows.items.len == 0) return;
+        const borrow_guard = mem.borrowReferenceIndex();
+        defer borrow_guard.release();
         for (o.reference_dirty_rows.items) |row| {
             const state = o.stagedState(base, row);
             const indexed = state == .record and state.record.handle == .arena and !o.isBulkOriginal(row, state);
@@ -665,6 +677,8 @@ pub const Index = struct {
     /// After sync, append exact live holder slots. Repeated tokens can emit a
     /// slot more than once. Callers choose how to deduplicate and order them.
     pub fn appendHolderRows(self: *Index, o: *edit.EditOverlay, base: edit.Base, target: u64, a: std.mem.Allocator, rows: *std.ArrayList(u32)) !void {
+        const borrow_guard = mem.borrowReferenceIndex();
+        defer borrow_guard.release();
         try self.appendIndexedRows(o, base, target, a, rows);
         try appendBulkEdgeRows(o, base, target, a, rows, self);
     }
@@ -697,6 +711,8 @@ pub const Index = struct {
     /// Stops at the second distinct holder, so a record that thousands of
     /// sets share costs the same as a private one.
     pub fn soleHolder(self: *Index, o: *edit.EditOverlay, base: edit.Base, target: u64, holder_row: u32, a: std.mem.Allocator) !bool {
+        const borrow_guard = mem.borrowReferenceIndex();
+        defer borrow_guard.release();
         try self.sync(o, base);
         var found = false;
         var cursor = self.targets.get(target) orelse none;
@@ -729,6 +745,8 @@ pub const Index = struct {
     /// Holders of the permitted types only. They are filtered before sorting:
     /// a storey can have one containment per element, none of them wanted.
     pub fn holdersOfTypes(self: *Index, o: *edit.EditOverlay, base: edit.Base, target: u64, permitted: ?[]const bool, a: std.mem.Allocator) ![]u64 {
+        const borrow_guard = mem.borrowReferenceIndex();
+        defer borrow_guard.release();
         // If the requested holder families never occur in the builders,
         // only original base rows and live overrides can contribute.
         const include_bulk = if (permitted) |types| include: {

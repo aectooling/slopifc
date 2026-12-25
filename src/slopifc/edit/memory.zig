@@ -274,6 +274,29 @@ pub fn prepareCost(rows: usize) usize {
     }
     return bytes;
 }
+var reference_index_borrows: u32 = 0;
+
+/// RAII borrow pin preventing WASM page-heap OOM reclamation from freeing a
+/// reference index while a stack frame holds a pointer or slice into it (or
+/// while one is being built). Compiled away on native targets.
+pub const ReferenceIndexBorrow = struct {
+    pub fn release(_: ReferenceIndexBorrow) void {
+        if (is_wasm) {
+            std.debug.assert(reference_index_borrows != 0);
+            reference_index_borrows -= 1;
+        }
+    }
+};
+
+pub fn borrowReferenceIndex() ReferenceIndexBorrow {
+    if (is_wasm) reference_index_borrows += 1;
+    return .{};
+}
+
+pub fn referenceIndexBorrowed() bool {
+    return is_wasm and reference_index_borrows != 0;
+}
+
 /// Return untouched pre-funded small-class pages and free large-class runs
 /// back to the shared WASM page heap so general allocations (such as
 /// `editSchema`) and tight-memory retries can reuse them. Never touches any

@@ -1563,11 +1563,14 @@ overlay. Clear-history leaves an active index intact and excludes it from
 reclaimable history bytes unless headroom pressure requires reclaiming optional
 index storage; failed eager `slopifc_wasm_edit_prepare` also returns any
 partial unpublished index runs and untouched pre-funded pages to the shared page
-heap. When an edit, schema read, or clear-history operation runs out of memory
-while optional index storage is resident, the runtime evicts it back to the
-shared page heap and retries once on the scan path without clearing an explicit
-`scanMode` preference. Model disposal releases the owner. Like body pages,
-committed WASM pages remain in the instance.
+heap. When a WASM allocation (transfer buffer, typed/raw edit, bulk builder,
+composed transaction, `slopifc_wasm_edit_bim_exec`, schema read, or clear-history)
+runs out of memory while optional index storage is resident, the shared WASM page
+heap evicts unborrowed index runs and untouched pre-funded pages back to its free
+list in place (and operations whose reference lookup hits OOM while borrowed
+unpin, evict, restore any staged ID cursor on rollback, and retry once on the
+scan path) without clearing an explicit `scanMode` preference. Model disposal
+releases the owner. Like body pages, committed WASM pages remain in the instance.
 
 If a lazy build runs out of memory, the helper releases any partial index,
 reports the fallback through `index_info`, and continues in exact-scan mode.

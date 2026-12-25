@@ -147,15 +147,19 @@ pub const Graph = struct {
         }
         var out: std.ArrayList(u64) = .empty;
         const base_count = g.base.store.count();
-        if (target != 0 and g.o == null) if (g.prepared) |idx| if (idx.baseHolderRows(g.base, target)) |rows| {
-            var previous: ?u32 = null;
-            for (rows) |row| {
-                const t = g.base.store.type_ids[row];
-                if (row != previous and t < permitted.len and permitted[t])
-                    try out.append(g.a, g.base.store.express_ids.at(row));
-                previous = row;
+        if (target != 0 and g.o == null) if (g.prepared) |idx| {
+            const borrow_guard = deps.memory.borrowReferenceIndex();
+            defer borrow_guard.release();
+            if (idx.baseHolderRows(g.base, target)) |rows| {
+                var previous: ?u32 = null;
+                for (rows) |row| {
+                    const t = g.base.store.type_ids[row];
+                    if (row != previous and t < permitted.len and permitted[t])
+                        try out.append(g.a, g.base.store.express_ids.at(row));
+                    previous = row;
+                }
+                return out.items;
             }
-            return out.items;
         };
         if (g.o) |o| {
             if (target != 0 and o.hasIndexedReferenceHolders(g.base, target))

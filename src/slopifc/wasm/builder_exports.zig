@@ -272,6 +272,7 @@ fn run(handle: u32, model: *models.Model, flags: u32, ids: []u64, out: *align(1)
     defer memory.bulk_clock = null;
     const now = memory.bulk_clock;
     const is_composing = editing.composing(model);
+    const can_retry = !is_composing or model.pendingIsEmpty();
     const id_mark: @import("../edit/overlay.zig").EditOverlay.IdCursor = if (model.overlay) |o| o.idCursor() else .{ .next = 0, .first = null, .exhausted = false };
     var attempt: u8 = 0;
     while (true) : (attempt += 1) {
@@ -288,8 +289,14 @@ fn run(handle: u32, model: *models.Model, flags: u32, ids: []u64, out: *align(1)
         model.overlay.?.bulk_cancellation = null;
         const map_id = staged catch |err| {
             model.abortTransaction();
-            if (err == error.OutOfMemory and attempt == 0 and !is_composing and model.reclaimReferenceIndexForOom()) {
-                if (model.overlay) |o| o.restoreIdCursor(id_mark);
+            if (err == error.OutOfMemory and attempt == 0 and can_retry and model.reclaimReferenceIndexForOom()) {
+                if (model.overlay) |o| {
+                    o.restoreIdCursor(id_mark);
+                    if (is_composing) {
+                        o.begin() catch return editing.failure(error.OutOfMemory);
+                        o.composeBuilders();
+                    }
+                }
                 continue;
             }
             if (builder == .analytic_breps) @memset(ids, 0);
@@ -297,8 +304,14 @@ fn run(handle: u32, model: *models.Model, flags: u32, ids: []u64, out: *align(1)
         };
         const commit = if (now) |read| read() else 0;
         const summary = editing.finishBuilder(model) catch |err| {
-            if (err == error.OutOfMemory and attempt == 0 and !is_composing and model.reclaimReferenceIndexForOom()) {
-                if (model.overlay) |o| o.restoreIdCursor(id_mark);
+            if (err == error.OutOfMemory and attempt == 0 and can_retry and model.reclaimReferenceIndexForOom()) {
+                if (model.overlay) |o| {
+                    o.restoreIdCursor(id_mark);
+                    if (is_composing) {
+                        o.begin() catch return editing.failure(error.OutOfMemory);
+                        o.composeBuilders();
+                    }
+                }
                 continue;
             }
             if (builder == .analytic_breps) @memset(ids, 0);

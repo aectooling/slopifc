@@ -171,12 +171,6 @@ pub export fn slopifc_wasm_edit_create_typed_at(handle: u32, id: u64, type_id: u
     return createTyped(handle, type_id, version, ptr, len, null, id);
 }
 
-fn ensureStagingHeadroom(model: *Model, was_empty: bool, hint_bytes: u64) void {
-    if (was_empty or !edit_memory.is_wasm) return;
-    const needed = @max(hint_bytes + 2 * edit_memory.page, 4 * edit_memory.page);
-    if (edit_memory.availableBytes() < needed) _ = model.reclaimReferenceIndexForOom();
-}
-
 fn retryEmptyStage(model: *Model, was_empty: bool, composing_before: bool, id_mark: edit.EditOverlay.IdCursor) bool {
     if (!was_empty) return false;
     if (!model.reclaimReferenceIndexForOom()) return false;
@@ -215,7 +209,6 @@ fn createTyped(handle: u32, type_id: u32, version: u32, ptr: [*]const u8, len: u
     const was_empty = model.pendingIsEmpty();
     const composing_before = composing(model);
     const id_mark = overlay.idCursor();
-    ensureStagingHeadroom(model, was_empty, @as(u64, len) * 2);
     var attempt: u8 = 0;
     while (true) : (attempt += 1) {
         const staged = if (out_id) |out| blk: {
@@ -253,7 +246,6 @@ pub export fn slopifc_wasm_edit_set_typed(handle: u32, express_id: u64, attribut
     const was_empty = model.pendingIsEmpty();
     const composing_before = composing(model);
     const id_mark = overlay.idCursor();
-    ensureStagingHeadroom(model, was_empty, @as(u64, len) * 2);
     var attempt: u8 = 0;
     while (true) : (attempt += 1) {
         overlay.setAttribute(model.editBase(), express_id, attribute, decoded.value) catch |err| {
@@ -352,7 +344,6 @@ pub export fn slopifc_wasm_edit_reserve_ids(handle: u32, count: u64, out_first: 
     const was_empty = model.pendingIsEmpty();
     const composing_before = composing(model);
     const id_mark = overlay.idCursor();
-    ensureStagingHeadroom(model, was_empty, 0);
     var attempt: u8 = 0;
     while (true) : (attempt += 1) {
         out_first.* = overlay.reserveIds(model.editBase(), count) catch |err| {
@@ -380,7 +371,6 @@ pub export fn slopifc_wasm_edit_replace_raw(handle: u32, express_id: u64, ptr: [
     const was_empty = model.pendingIsEmpty();
     const composing_before = composing(model);
     const id_mark = overlay.idCursor();
-    ensureStagingHeadroom(model, was_empty, len);
     var attempt: u8 = 0;
     while (true) : (attempt += 1) {
         overlay.replace(model.editBase(), row, text) catch |err| {
@@ -405,7 +395,6 @@ pub export fn slopifc_wasm_edit_create_raw(handle: u32, ptr: [*]const u8, len: u
     const was_empty = model.pendingIsEmpty();
     const composing_before = composing(model);
     const id_mark = overlay.idCursor();
-    ensureStagingHeadroom(model, was_empty, len);
     var attempt: u8 = 0;
     while (true) : (attempt += 1) {
         out_row.* = overlay.create(model.editBase(), text) catch |err| {
@@ -429,7 +418,6 @@ pub export fn slopifc_wasm_edit_delete(handle: u32, express_id: u64) i32 {
     const was_empty = model.pendingIsEmpty();
     const composing_before = composing(model);
     const id_mark = overlay.idCursor();
-    ensureStagingHeadroom(model, was_empty, 0);
     var attempt: u8 = 0;
     while (true) : (attempt += 1) {
         overlay.delete(model.editBase(), row) catch |err| {
@@ -446,7 +434,6 @@ pub export fn slopifc_wasm_edit_commit(handle: u32, out_revision: *align(1) u64)
         .status => |s| return s,
         .model => |m| m,
     };
-    if (edit_memory.is_wasm and edit_memory.availableBytes() < 4 * edit_memory.page) _ = model.reclaimReferenceIndexForOom();
     const summary = model.commitTransaction() catch |err| return typedFailure(model, err);
     out_revision.* = summary.revision;
     return ok;
@@ -1230,6 +1217,7 @@ pub export fn slopifc_wasm_edit_entity_index_for_global_id(handle: u32, ptr: [*]
 /// attached, and immutable reads continue through their unchanged path.
 pub export fn slopifc_wasm_edit_prepare(handle: u32, cap_bytes: u64) i32 {
     edit_memory.last_request = 0;
+    models.installOomReclaimer();
     const model = switch (models.requireModel(handle, &.{ .open, .editing })) {
         .status => |s| return s,
         .model => |m| m,

@@ -147,6 +147,7 @@ pub export fn slopifc_wasm_edit_triangle_meshes(handle: u32, request: *align(1) 
     defer memory.bulk_clock = null;
     const now = memory.bulk_clock;
     const is_composing = editing.composing(model);
+    const can_retry = !is_composing or model.pendingIsEmpty();
     const id_mark: @import("../edit/overlay.zig").EditOverlay.IdCursor = if (model.overlay) |o| o.idCursor() else .{ .next = 0, .first = null, .exhausted = false };
     var attempt: u8 = 0;
     while (true) : (attempt += 1) {
@@ -165,8 +166,14 @@ pub export fn slopifc_wasm_edit_triangle_meshes(handle: u32, request: *align(1) 
         model.overlay.?.bulk_cancellation = null;
         staged catch |err| {
             model.abortTransaction();
-            if (err == error.OutOfMemory and attempt == 0 and !is_composing and model.reclaimReferenceIndexForOom()) {
-                if (model.overlay) |o| o.restoreIdCursor(id_mark);
+            if (err == error.OutOfMemory and attempt == 0 and can_retry and model.reclaimReferenceIndexForOom()) {
+                if (model.overlay) |o| {
+                    o.restoreIdCursor(id_mark);
+                    if (is_composing) {
+                        o.begin() catch return editing.failure(error.OutOfMemory);
+                        o.composeBuilders();
+                    }
+                }
                 continue;
             }
             return editing.failure(err);
@@ -174,8 +181,14 @@ pub export fn slopifc_wasm_edit_triangle_meshes(handle: u32, request: *align(1) 
         metrics.bookkeeping_ms += setup_ms;
         const commit = if (now) |read| read() else 0;
         const summary = editing.finishBuilder(model) catch |err| {
-            if (err == error.OutOfMemory and attempt == 0 and !is_composing and model.reclaimReferenceIndexForOom()) {
-                if (model.overlay) |o| o.restoreIdCursor(id_mark);
+            if (err == error.OutOfMemory and attempt == 0 and can_retry and model.reclaimReferenceIndexForOom()) {
+                if (model.overlay) |o| {
+                    o.restoreIdCursor(id_mark);
+                    if (is_composing) {
+                        o.begin() catch return editing.failure(error.OutOfMemory);
+                        o.composeBuilders();
+                    }
+                }
                 continue;
             }
             return editing.failure(err);

@@ -48,6 +48,18 @@ fn PageHeap(comptime Memory: type) type {
         /// Smallest step while a bulk edit of known size is running.
         bulk_step: u32 = 0,
         grow_calls: u64 = 0,
+        /// Optional OOM callback that evicts rebuildable caches back to this
+        /// heap before failing a page allocation. Guarded against re-entrancy.
+        oom_reclaim: ?*const fn () bool = null,
+        reclaiming: bool = false,
+
+        fn tryReclaim(self: *Heap) bool {
+            if (self.reclaiming) return false;
+            const cb = self.oom_reclaim orelse return false;
+            self.reclaiming = true;
+            defer self.reclaiming = false;
+            return cb();
+        }
 
         pub fn run(self: *const Heap, first: u32) *Run {
             return @ptrFromInt(self.memory.address(first));
@@ -68,23 +80,32 @@ fn PageHeap(comptime Memory: type) type {
         /// The best-fitting run, or the end of memory when only that can grow
         /// to fit. Keeping the end for last keeps it free for growing arrays.
         pub fn takePages(self: *Heap, pages: u32) ?u32 {
-            const end = self.memory.size();
-            var link = &self.free_runs;
-            var best: ?*u32 = null;
-            while (link.* != 0) {
-                const entry = self.run(link.*);
-                if (link.* + entry.pages == end) break;
-                if (entry.pages >= pages and (best == null or entry.pages < self.run(best.?.*).pages)) best = link;
-                link = &entry.next;
+            var retried = false;
+            while (true) {
+                const end = self.memory.size();
+                var link = &self.free_runs;
+                var best: ?*u32 = null;
+                while (link.* != 0) {
+                    const entry = self.run(link.*);
+                    if (link.* + entry.pages == end) break;
+                    if (entry.pages >= pages and (best == null or entry.pages < self.run(best.?.*).pages)) best = link;
+                    link = &entry.next;
+                }
+                const slot = best orelse tail: {
+                    if (!self.growTail(pages)) {
+                        if (!retried) {
+                            retried = true;
+                            if (self.tryReclaim()) continue;
+                        }
+                        return null;
+                    }
+                    // Growing extends the run at `link` or appends one there.
+                    break :tail link;
+                };
+                const first = slot.*;
+                self.split(slot, pages);
+                return first;
             }
-            const slot = best orelse tail: {
-                if (!self.growTail(pages)) return null;
-                // Growing extends the run at `link` or appends one there.
-                break :tail link;
-            };
-            const first = slot.*;
-            self.split(slot, pages);
-            return first;
         }
 
         /// Remove the first `pages` pages of the run at `link`.
@@ -153,14 +174,25 @@ fn PageHeap(comptime Memory: type) type {
         fn extendPages(self: *Heap, first: u32, old: u32, new: u32) bool {
             const end = first + old;
             const more = new - old;
-            var link = &self.free_runs;
-            while (link.* != 0 and link.* < end) link = &self.run(link.*).next;
-            const available = if (link.* == end) self.run(end).pages else 0;
-            if (available < more) {
-                if (end + available != self.memory.size() or !self.growTail(more)) return false;
+            var retried = false;
+            while (true) {
+                var link = &self.free_runs;
+                while (link.* != 0 and link.* < end) link = &self.run(link.*).next;
+                const available = if (link.* == end) self.run(end).pages else 0;
+                if (available < more) {
+                    if (end + available != self.memory.size() or !self.growTail(more)) {
+                        if (!retried) {
+                            retried = true;
+                            if (self.tryReclaim()) continue;
+                        }
+                        return false;
+                    }
+                    link = &self.free_runs;
+                    while (link.* != 0 and link.* < end) link = &self.run(link.*).next;
+                }
+                self.split(link, more);
+                return true;
             }
-            self.split(link, more);
-            return true;
         }
 
         pub fn allocator(self: *Heap) Allocator {
@@ -535,4 +567,43 @@ test "the heap stops one page below 4 GiB" {
     _ = try a.alloc(u8, 38 * page_bytes);
     for (0..2) |_| _ = try a.alloc(u8, page_bytes / 2);
     try testing.expectError(error.OutOfMemory, a.alloc(u8, page_bytes / 2));
+}
+
+test "oom_reclaim frees optional pages in place before returning OutOfMemory" {
+    const State = struct {
+        var target: *TestHeap = undefined;
+        var optional_block: ?[]u8 = null;
+        var calls: usize = 0;
+
+        fn reclaim() bool {
+            calls += 1;
+            const block = optional_block orelse return false;
+            optional_block = null;
+            target.allocator().free(block);
+            return true;
+        }
+    };
+
+    var h: TestHeap = .{ .memory = try .init(1, 8) };
+    defer h.memory.deinit();
+    State.target = &h;
+    State.calls = 0;
+    h.oom_reclaim = State.reclaim;
+    const a = h.allocator();
+
+    State.optional_block = try a.alloc(u8, 3 * page_bytes);
+    const pinned = try a.alloc(u8, 3 * page_bytes);
+    defer a.free(pinned);
+
+    // Only 1 page remains below limit 8; requesting 3 pages invokes oom_reclaim
+    // and reuses the reclaimed 3-page run without growing memory past 7 pages.
+    const big = try a.alloc(u8, 3 * page_bytes);
+    defer a.free(big);
+    try testing.expectEqual(@as(usize, 1), State.calls);
+    try testing.expect(State.optional_block == null);
+    try testing.expectEqual(@as(usize, 7), h.memory.size());
+
+    // Without optional pages left, a second unfulfillable request returns OutOfMemory.
+    try testing.expectError(error.OutOfMemory, a.alloc(u8, 3 * page_bytes));
+    try testing.expectEqual(@as(usize, 2), State.calls);
 }

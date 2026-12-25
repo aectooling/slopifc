@@ -127,20 +127,33 @@ pub fn checkGuids(o: *edit.EditOverlay, base: edit.Base, random_bytes: []const u
     try o.ensureReferenceIndexForHelper(base);
     var end = edit.reference.bound(o);
     if (o.reference_index) |*index| {
-        try index.sync(o, base);
-        var fresh = seen.keyIterator();
-        while (fresh.next()) |id| if (index.stagedGuidCount(id.*) != 0) return duplicate(o, random_bytes, rows, id.*);
-        const check_bulk = try index.hasAnyBulkGuids(o, base);
-        const check_base = o.base_rows != 0;
-        if (!check_bulk and !check_base) return;
-        var base_candidate = false;
-        var keys = seen.keyIterator();
-        while (keys.next()) |id| {
-            if (check_bulk and try index.hasBulkGuid(o, base, id.*)) return duplicate(o, random_bytes, rows, id.*);
-            if (check_base and !base_candidate) base_candidate = index.mayHaveBaseGuid(id.*);
+        const mem_mod = @import("memory.zig");
+        const indexed_end: error{ OutOfMemory, DuplicateGlobalId }!?u32 = blk: {
+            const borrow_guard = mem_mod.borrowReferenceIndex();
+            defer borrow_guard.release();
+            index.sync(o, base) catch |err| break :blk err;
+            var fresh = seen.keyIterator();
+            while (fresh.next()) |id| if (index.stagedGuidCount(id.*) != 0) break :blk duplicate(o, random_bytes, rows, id.*);
+            const check_bulk = index.hasAnyBulkGuids(o, base) catch |err| break :blk err;
+            const check_base = o.base_rows != 0;
+            if (!check_bulk and !check_base) break :blk @as(?u32, null);
+            var base_candidate = false;
+            var keys = seen.keyIterator();
+            while (keys.next()) |id| {
+                if (check_bulk and (index.hasBulkGuid(o, base, id.*) catch |err| break :blk err)) break :blk duplicate(o, random_bytes, rows, id.*);
+                if (check_base and !base_candidate) base_candidate = index.mayHaveBaseGuid(id.*);
+            }
+            if (!base_candidate) break :blk @as(?u32, null);
+            break :blk @as(?u32, o.base_rows);
+        };
+        if (indexed_end) |maybe_end| {
+            end = maybe_end orelse return;
+        } else |err| {
+            if (err == error.OutOfMemory and mem_mod.is_wasm and !mem_mod.referenceIndexBorrowed()) {
+                o.reclaimReferenceIndexForRetry();
+                _ = mem_mod.reclaimUnusedPages();
+            } else return err;
         }
-        if (!base_candidate) return;
-        end = o.base_rows;
     }
     const schema = base.schema;
     const is_root = try o.allocator.alloc(bool, schema.entityCount());

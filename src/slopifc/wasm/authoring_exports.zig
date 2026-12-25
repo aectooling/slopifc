@@ -107,6 +107,7 @@ fn run(handle: u32, version: u32, ptr: [*]const u8, len: u32, comptime operation
     };
     defer input.deinit();
     const is_composing = operation == .storeys and editing.composing(model);
+    const can_retry = !is_composing or model.pendingIsEmpty();
     const id_mark: @import("../edit/overlay.zig").EditOverlay.IdCursor = if (model.overlay) |o| o.idCursor() else .{ .next = 0, .first = null, .exhausted = false };
     var attempt: u8 = 0;
     while (true) : (attempt += 1) {
@@ -117,8 +118,14 @@ fn run(handle: u32, version: u32, ptr: [*]const u8, len: u32, comptime operation
         if (status != types.ok) return status;
         const result = stage(model, a, input.value, operation) catch |err| {
             model.abortTransaction();
-            if (err == error.OutOfMemory and attempt == 0 and !is_composing and model.reclaimReferenceIndexForOom()) {
-                if (model.overlay) |o| o.restoreIdCursor(id_mark);
+            if (err == error.OutOfMemory and attempt == 0 and can_retry and model.reclaimReferenceIndexForOom()) {
+                if (model.overlay) |o| {
+                    o.restoreIdCursor(id_mark);
+                    if (is_composing) {
+                        o.begin() catch return editing.failure(error.OutOfMemory);
+                        o.composeBuilders();
+                    }
+                }
                 continue;
             }
             if (err == error.InsufficientEntropy) {
@@ -137,8 +144,14 @@ fn run(handle: u32, version: u32, ptr: [*]const u8, len: u32, comptime operation
         }
         if (operation == .storeys) {
             _ = editing.finishBuilder(model) catch |err| {
-                if (err == error.OutOfMemory and attempt == 0 and !is_composing and model.reclaimReferenceIndexForOom()) {
-                    if (model.overlay) |o| o.restoreIdCursor(id_mark);
+                if (err == error.OutOfMemory and attempt == 0 and can_retry and model.reclaimReferenceIndexForOom()) {
+                    if (model.overlay) |o| {
+                        o.restoreIdCursor(id_mark);
+                        if (is_composing) {
+                            o.begin() catch return editing.failure(error.OutOfMemory);
+                            o.composeBuilders();
+                        }
+                    }
                     continue;
                 }
                 return editing.failure(err);
@@ -461,7 +474,12 @@ fn bim(handle: u32, version: u32, ptr: [*]const u8, len: u32, out: [*]u8, capaci
             if (state.prepared_index) |*p| if (p.index) |*idx| break :blk idx;
             break :blk null;
         } else null;
-        const bytes = @import("../edit/bim_request.zig").run(&.{ .base = model.editBase(), .o = model.overlay, .prepared = prepared, .a = arena.allocator() }, ptr[0..len], command) catch |err| {
+        const run_result = run: {
+            const borrow_guard = if (prepared != null) @import("../edit/memory.zig").borrowReferenceIndex() else null;
+            defer if (borrow_guard) |g| g.release();
+            break :run @import("../edit/bim_request.zig").run(&.{ .base = model.editBase(), .o = model.overlay, .prepared = prepared, .a = arena.allocator() }, ptr[0..len], command);
+        };
+        const bytes = run_result catch |err| {
             if (command) model.abortTransaction();
             if (err == error.OutOfMemory and attempt == 0 and model.reclaimReferenceIndexForOom()) {
                 if (command) if (model.overlay) |o| o.restoreIdCursor(id_mark);
@@ -514,40 +532,64 @@ pub export fn slopifc_wasm_edit_bim_exec(handle: u32, version: u32, ptr: [*]cons
     const is_command = command == 1;
     const edit = @import("../edit/overlay.zig");
 
-    if (model.edit_abi == null) {
-        const state = mem.abi_allocator.create(@import("edit_state.zig").EditState) catch return editing.failure(error.OutOfMemory);
-        state.* = .{};
-        model.edit_abi = state;
-    }
-    var arena = std.heap.ArenaAllocator.init(mem.abi_allocator);
-    defer arena.deinit();
-    if (is_command) {
-        const status = editing.slopifc_wasm_edit_begin(handle);
-        if (status != types.ok) return status;
-    }
-    const prepared: ?*const edit.reference.Index = if (model.edit_abi) |state| blk: {
-        if (state.prepared_index) |*p| if (p.index) |*idx| break :blk idx;
-        break :blk null;
-    } else null;
-    const bytes = @import("../edit/bim_request.zig").run(&.{ .base = model.editBase(), .o = model.overlay, .prepared = prepared, .a = arena.allocator() }, ptr[0..len], is_command) catch |err| {
-        if (is_command) model.abortTransaction();
-        if (err == error.InsufficientEntropy) return editing.insufficientEntropy(@intCast(model.overlay.?.last_builder_failure.?.required_bytes), .{});
-        return editing.typedFailure(model, err);
-    };
-    const owned = mem.abi_allocator.dupe(u8, bytes) catch {
-        if (is_command) model.abortTransaction();
-        return editing.failure(error.OutOfMemory);
-    };
-    if (is_command) {
-        var revision: u64 = 0;
-        const status = editing.slopifc_wasm_edit_commit(handle, &revision);
-        if (status != types.ok) {
-            mem.abi_allocator.free(owned);
-            return status;
+    const id_mark: edit.EditOverlay.IdCursor = if (model.overlay) |o| o.idCursor() else .{ .next = 0, .first = null, .exhausted = false };
+    var attempt: u8 = 0;
+    while (true) : (attempt += 1) {
+        if (model.edit_abi == null) {
+            const state = mem.abi_allocator.create(@import("edit_state.zig").EditState) catch {
+                if (attempt == 0 and model.reclaimReferenceIndexForOom()) continue;
+                return editing.failure(error.OutOfMemory);
+            };
+            state.* = .{};
+            model.edit_abi = state;
         }
+        var arena = std.heap.ArenaAllocator.init(mem.abi_allocator);
+        defer arena.deinit();
+        if (is_command) {
+            const status = editing.slopifc_wasm_edit_begin(handle);
+            if (status != types.ok) return status;
+        }
+        const prepared: ?*const edit.reference.Index = if (model.edit_abi) |state| blk: {
+            if (state.prepared_index) |*p| if (p.index) |*idx| break :blk idx;
+            break :blk null;
+        } else null;
+        const run_result = run: {
+            const borrow_guard = if (prepared != null) @import("../edit/memory.zig").borrowReferenceIndex() else null;
+            defer if (borrow_guard) |g| g.release();
+            break :run @import("../edit/bim_request.zig").run(&.{ .base = model.editBase(), .o = model.overlay, .prepared = prepared, .a = arena.allocator() }, ptr[0..len], is_command);
+        };
+        const bytes = run_result catch |err| {
+            if (is_command) model.abortTransaction();
+            if (err == error.OutOfMemory and attempt == 0 and model.reclaimReferenceIndexForOom()) {
+                if (is_command) if (model.overlay) |o| o.restoreIdCursor(id_mark);
+                continue;
+            }
+            if (err == error.InsufficientEntropy) return editing.insufficientEntropy(@intCast(model.overlay.?.last_builder_failure.?.required_bytes), .{});
+            return editing.typedFailure(model, err);
+        };
+        const owned = mem.abi_allocator.dupe(u8, bytes) catch {
+            if (is_command) model.abortTransaction();
+            if (attempt == 0 and model.reclaimReferenceIndexForOom()) {
+                if (is_command) if (model.overlay) |o| o.restoreIdCursor(id_mark);
+                continue;
+            }
+            return editing.failure(error.OutOfMemory);
+        };
+        if (is_command) {
+            var revision: u64 = 0;
+            const status = editing.slopifc_wasm_edit_commit(handle, &revision);
+            if (status != types.ok) {
+                mem.abi_allocator.free(owned);
+                if (status == @backingInt(types.Status.out_of_memory) and attempt == 0 and model.reclaimReferenceIndexForOom()) {
+                    if (model.overlay) |o| o.restoreIdCursor(id_mark);
+                    continue;
+                }
+                return status;
+            }
+        }
+        if (model.edit_abi.?.bim_bytes) |old| mem.abi_allocator.free(old);
+        model.edit_abi.?.bim_bytes = owned;
+        out.* = types.Span.of(owned);
+        return types.ok;
     }
-    if (model.edit_abi.?.bim_bytes) |old| mem.abi_allocator.free(old);
-    model.edit_abi.?.bim_bytes = owned;
-    out.* = types.Span.of(owned);
-    return types.ok;
 }

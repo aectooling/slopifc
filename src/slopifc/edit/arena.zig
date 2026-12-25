@@ -75,16 +75,22 @@ pub const Arena = struct {
         }
         return false;
     }
-    /// Free all released index-pool runs so a failed or reclaimed lazy
-    /// reference index retains zero bytes against the owner's memory cap.
-    /// Trims trailing vacant slots and frees the list when empty so repeated
-    /// lazy-index failures do not accumulate chunk metadata.
-    pub fn reclaimFreeIndexRuns(self: *Arena) void {
+    /// Free all released index-pool page runs without shrinking or freeing
+    /// `self.chunks`, so an in-progress `reserveWriteMode` or `PrivateMark` on
+    /// the call stack keeps its chunk indices and reserved capacity intact.
+    pub fn reclaimFreeIndexPagesOnly(self: *Arena) void {
         for (self.chunks.items) |*chunk| {
             if (!chunk.reusable() or !chunk.index_pool or chunk.index_owned or chunk.bytes.len == 0) continue;
             if (wasm) @import("memory.zig").releasePages(chunk.bytes) else self.allocator.free(chunk.bytes);
             chunk.* = .{ .bytes = &.{}, .free = true };
         }
+    }
+    /// Free all released index-pool runs so a failed or reclaimed lazy
+    /// reference index retains zero bytes against the owner's memory cap.
+    /// Trims trailing vacant slots and frees the list when empty so repeated
+    /// lazy-index failures do not accumulate chunk metadata.
+    pub fn reclaimFreeIndexRuns(self: *Arena) void {
+        self.reclaimFreeIndexPagesOnly();
         while (self.chunks.items.len != 0) {
             const last = self.chunks.items[self.chunks.items.len - 1];
             if (last.bytes.len != 0 or last.pins != 0) break;
@@ -151,7 +157,7 @@ pub const Arena = struct {
         var best: ?u32 = null;
         var vacant: ?u32 = null;
         if (reuse) for (self.chunks.items, 0..) |chunk, index| {
-            if (chunk.bytes.len == 0) vacant = @intCast(index);
+            if (chunk.bytes.len == 0 and chunk.pins == 0) vacant = @intCast(index);
             if (chunk.reusable() and !chunk.index_pool and chunk.bytes.len >= capacity and (best == null or chunk.bytes.len < self.chunks.items[best.?].bytes.len)) best = @intCast(index);
         };
         const index = best orelse acquire: {

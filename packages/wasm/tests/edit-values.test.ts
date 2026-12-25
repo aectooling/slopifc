@@ -469,3 +469,139 @@ it('reclaims unpublished index pages when eager prepareReferenceIndex fails unde
     model.close()
   }
 })
+
+it('reclaims prepared reference index during multi-attribute typed commits across tight WASM caps', async () => {
+  const wasmBinary = readFileSync(new URL('../dist/slopifc.wasm', import.meta.url))
+  const longDesc = 'A'.repeat(120_000)
+  for (const maximumMemoryPages of [60, 61, 66, 67, 68, 69]) {
+    for (const mode of ['fresh', 'prepared', 'prepared-and-released'] as const) {
+      const runtime = await createSlopIfc({ wasmBinary, maximumMemoryPages })
+      const model = await runtime.open(tightFixture)
+      try {
+        if (mode === 'prepared' || mode === 'prepared-and-released') model.edit.prepareReferenceIndex()
+        if (mode === 'prepared-and-released') model.edit.releaseReferenceIndex()
+        model.edit.commit([
+          { expressID: 10n, attribute: 2, value: { kind: 'string', value: 'A' } },
+          { expressID: 10n, attribute: 3, value: { kind: 'string', value: longDesc } },
+        ])
+        expect(model.edit.getRevision()).toBe(1n)
+        expect(model.getEntities().get(10n)?.getString('Name')).toBe('A')
+        expect(model.getEntities().get(10n)?.getString('Description')).toBe(longDesc)
+      } finally {
+        model.close()
+      }
+    }
+  }
+})
+
+it('reclaims prepared reference index in slopifc_wasm_edit_bim_exec without leaking Express IDs at 53 pages', async () => {
+  const wasmBinary = readFileSync(new URL('../dist/slopifc.wasm', import.meta.url))
+  const bootstrap = readFileSync(new URL('../../../src/slopifc/testing/bootstrap-ifc4.ifc.txt', import.meta.url))
+  const wallInput = {
+    storeyId: 17,
+    start: [0, 0] as const,
+    end: [4000, 0] as const,
+    baseZ: 0,
+    height: 3000,
+    thickness: 200,
+    name: 'Wall',
+    randomBytes: Uint8Array.from({ length: 64 }, (_, i) => i + 1),
+  }
+  for (const mode of ['fresh', 'prepared', 'prepared-and-released'] as const) {
+    const runtime = await createSlopIfc({ wasmBinary, maximumMemoryPages: 53 })
+    const model = await runtime.open(bootstrap)
+    try {
+      if (mode === 'prepared' || mode === 'prepared-and-released') model.edit.prepareReferenceIndex()
+      if (mode === 'prepared-and-released') model.edit.releaseReferenceIndex()
+      const result = model.edit.createWall(wallInput)
+      expect(result.wallId).toBe(39n)
+      expect(result.revision).toBe(1n)
+      expect(model.edit.getRevision()).toBe(1n)
+      if (mode === 'prepared') expect(model.edit.getReferenceIndexInfo().present).toBe(false)
+    } finally {
+      model.close()
+    }
+  }
+})
+
+it('reclaims prepared reference index for composed builders inside edit.transaction at 53 pages', async () => {
+  const wasmBinary = readFileSync(new URL('../dist/slopifc.wasm', import.meta.url))
+  const bootstrap = readFileSync(new URL('../../../src/slopifc/testing/bootstrap-ifc4.ifc.txt', import.meta.url))
+
+  const makeStoreys = (count: number) =>
+    Array.from({ length: count }, (_, i) => ({ name: `L${i}`, elevation: (i + 1) * 3000 }))
+
+  const makeTriangleMeshes = (count: number) => {
+    const positions = new Float64Array(count * 9)
+    const indices = new Uint32Array(count * 3)
+    const offsets = new Uint32Array(count * 2)
+    const closed = new Uint8Array(count)
+    for (let i = 0; i < count; i += 1) {
+      positions[i * 9 + 0] = i
+      positions[i * 9 + 3] = i + 1
+      positions[i * 9 + 7] = 1
+      indices[i * 3 + 0] = 0
+      indices[i * 3 + 1] = 1
+      indices[i * 3 + 2] = 2
+      offsets[i * 2 + 0] = i * 3
+      offsets[i * 2 + 1] = i
+    }
+    return { positions, indices, offsets, closed }
+  }
+
+  const makeSweptSolids = (count: number) => {
+    const profileKinds = new Uint8Array(count).fill(IfcProfileKind.rectangle)
+    const profileParameters = new Float64Array(count * 4)
+    const positions = new Float64Array(count * 3)
+    const kinds = new Uint8Array(count).fill(IfcSweepKind.extrusion)
+    const directions = new Float64Array(count * 3)
+    const depthsOrAngles = new Float64Array(count).fill(3)
+    for (let i = 0; i < count; i += 1) {
+      profileParameters[i * 4 + 0] = 4
+      profileParameters[i * 4 + 1] = 0.2
+      directions[i * 3 + 2] = 1
+    }
+    return { profileKinds, profileParameters, placements: { positions }, kinds, directions, depthsOrAngles }
+  }
+
+  const cases: readonly [string, (tx: IfcEditTransaction) => number][] = [
+    ['100 storeys', tx => tx.addStoreys(15n, makeStoreys(100)).length],
+    ['400 triangle meshes', tx => tx.addTriangleMeshes(makeTriangleMeshes(400)).meshIDs.length],
+    ['600 swept solids', tx => tx.addSweptSolids(makeSweptSolids(600)).solidIDs.length],
+  ]
+
+  for (const [, run] of cases) {
+    for (const mode of ['fresh', 'prepared', 'prepared-and-released'] as const) {
+      const runtime = await createSlopIfc({ wasmBinary, maximumMemoryPages: 53 })
+      const model = await runtime.open(bootstrap)
+      try {
+        if (mode === 'prepared' || mode === 'prepared-and-released') model.edit.prepareReferenceIndex()
+        if (mode === 'prepared-and-released') model.edit.releaseReferenceIndex()
+        const count = model.edit.transaction(tx => run(tx))
+        expect(count).toBeGreaterThan(0)
+        expect(model.edit.getRevision()).toBe(1n)
+      } finally {
+        model.close()
+      }
+    }
+  }
+
+  // Prior staged edits in the same transaction must be preserved when a
+  // subsequent composed builder triggers OOM eviction of the prepared index.
+  const runtime = await createSlopIfc({ wasmBinary, maximumMemoryPages: 53 })
+  const model = await runtime.open(bootstrap)
+  try {
+    model.edit.prepareReferenceIndex()
+    expect(model.edit.getReferenceIndexInfo().present).toBe(true)
+    const ids = model.edit.transaction(tx => {
+      tx.stageAttributes([{ expressID: 17n, attribute: 2, value: { kind: 'string', value: 'GroundRenamed' } }])
+      return tx.addStoreys(15n, makeStoreys(100))
+    })
+    expect(ids).toHaveLength(100)
+    expect(model.edit.getRevision()).toBe(1n)
+    expect(model.getEntities().get(17n)?.getString('Name')).toBe('GroundRenamed')
+    expect(model.edit.getReferenceIndexInfo().present).toBe(false)
+  } finally {
+    model.close()
+  }
+})

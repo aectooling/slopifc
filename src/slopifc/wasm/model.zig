@@ -267,6 +267,7 @@ pub const Model = struct {
         return if (self.overlay) |overlay| overlay.storage_generation else self.base_storage_generation;
     }
     pub fn beginTransaction(self: *Model, allocator: std.mem.Allocator) !void {
+        installOomReclaimer();
         if ((self.state != .open and self.state != .editing) or self.batch_iterator != null) return error.InvalidState;
         if (self.overlay == null) {
             const overlay = try allocator.create(EditOverlay);
@@ -296,11 +297,20 @@ pub const Model = struct {
     /// edit-memory pages) on OutOfMemory so affordable WASM edits/schema reads
     /// can retry once without losing explicit scanMode.
     pub fn reclaimReferenceIndexForOom(self: *Model) bool {
+        return self.reclaimReferenceIndexForOomMode(true);
+    }
+    /// In-place variant invoked by `page_heap.oom_reclaim`: releases index pages
+    /// without compacting `overlay.arena.chunks` mid-write.
+    pub fn reclaimReferenceIndexForOomInPlace(self: *Model) bool {
+        return self.reclaimReferenceIndexForOomMode(false);
+    }
+    fn reclaimReferenceIndexForOomMode(self: *Model, compact_chunks: bool) bool {
         const edit_memory = @import("../edit/memory.zig");
+        if (edit_memory.referenceIndexBorrowed()) return false;
         var reclaimed = false;
         if (self.overlay) |o| {
             if (o.reference_index != null or o.arena.hasFreeIndexRuns()) {
-                o.reclaimReferenceIndexForRetry();
+                if (compact_chunks) o.reclaimReferenceIndexForRetry() else o.reclaimReferenceIndexInPlace();
                 reclaimed = true;
             }
         } else if (self.edit_abi) |state| {
@@ -653,6 +663,20 @@ fn editBaseRowForId(context: *const anyopaque, id: u64) ?u32 {
     const model: *const Model = @ptrCast(@alignCast(context));
     const row = model.baseIndexOfExpressId(id);
     return if (row == unresolved_entity_index) null else row;
+}
+
+/// Wire the WASM page heap's OOM reclaimer to evict optional reference-index
+/// pages and untouched pre-funded edit-memory pages before any allocation fails
+/// under a tight `maximumMemoryPages` cap.
+pub fn installOomReclaimer() void {
+    if (@import("types.zig").is_wasm) {
+        @import("page_heap.zig").heap.oom_reclaim = reclaimActiveModelForOom;
+    }
+}
+
+fn reclaimActiveModelForOom() bool {
+    const model = active orelse return false;
+    return model.reclaimReferenceIndexForOomInPlace();
 }
 
 /// The failure of a call that cannot leave out what needs an unreadable record.

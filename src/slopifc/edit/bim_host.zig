@@ -6,6 +6,7 @@ pub const units = @import("../units.zig");
 pub const ref_scan = @import("ref_scan.zig");
 pub const authoring = @import("authoring.zig");
 pub const construct = @import("construct.zig");
+pub const memory = @import("memory.zig");
 pub const meshes = @import("meshes.zig");
 pub const mapped = @import("mapped_items.zig");
 pub const products = @import("products.zig");
