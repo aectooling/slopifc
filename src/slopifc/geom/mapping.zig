@@ -3120,17 +3120,43 @@ fn linearOffsetCurveFrameSpan(file: *const IfcFile, curve: EntityInstance, measu
     var h = @min(1e-4 * @max(1.0, station), 0.1 * avail);
     if (!(h > 0) or !std.math.isFinite(h)) h = 0;
 
-    // When the longitudinal ramp cancels forward basis motion (1 + d_long == 0),
-    // evaluate analytically without BDF2 noise amplification.
-    const analytic_tan = base.transformVec(.{ 1.0 + piece.slope[0], piece.slope[1], piece.slope[2] });
-    if (@abs(1.0 + piece.slope[0]) <= 1e-9) {
-        if (@abs(piece.slope[1]) <= 1e-9 and @abs(piece.slope[2]) <= 1e-9) return null;
-        const frame = tangentFrame(p, base.transformVec(.{ 0.0, piece.slope[1], piece.slope[2] })) orelse return null;
-        return .{ .frame = frame, .seg_lo = smooth_lo, .seg_hi = smooth_hi };
+    // Check if the basis curve has constant orientation and linear velocity on
+    // the active smooth segment (straight line, straight B-spline, or nested
+    // straight offset). Measuring over a macroscopic step avoids amplifying
+    // arc-length inversion residuals while preserving true basis speed (e.g.
+    // speed != 1 on nested straight offsets). Curved bases always use BDF2.
+    const step_macro = @min(1.0, 0.5 * avail);
+    if (step_macro > 1e-12 * @max(1.0, station)) {
+        const s_mid = station + sign * 0.5 * step_macro;
+        const s_far = station + sign * step_macro;
+        if (s_mid >= smooth_lo and s_mid <= smooth_hi and s_mid >= 0 and
+            s_far >= smooth_lo and s_far <= smooth_hi and s_far >= 0)
+        {
+            if (linearCurveFrameSpan(file, basis, .{ .length = s_mid }, ancestors, depth + 1)) |sp_mid| {
+                if (linearCurveFrameSpan(file, basis, .{ .length = s_far }, ancestors, depth + 1)) |sp_far| {
+                    if (sameFrameRotation(base, sp_mid.frame, 1e-11) and sameFrameRotation(base, sp_far.frame, 1e-11)) {
+                        const b0 = base.transformPoint(.{ 0, 0, 0 });
+                        const bm = sp_mid.frame.transformPoint(.{ 0, 0, 0 });
+                        const bf = sp_far.frame.transformPoint(.{ 0, 0, 0 });
+                        const v_mid = vec.scale(vec.sub(bm, b0), sign / (0.5 * step_macro));
+                        const v_far = vec.scale(vec.sub(bf, b0), sign / step_macro);
+                        const v_scale = @max(1.0, vec.length(v_far));
+                        if (vec.distance(v_mid, v_far) <= 1e-7 * v_scale) {
+                            const dp_ds = vec.add(v_far, base.transformVec(piece.slope));
+                            const slope_scale = v_scale + vec.length(piece.slope);
+                            const inv_noise = 1e-10 * @max(1.0, station) / step_macro;
+                            const min_speed = @max(1e-7, 1e-9 * slope_scale + inv_noise);
+                            if (!(vec.length(dp_ds) > min_speed)) return null;
+                            const frame = tangentFrame(p, dp_ds) orelse return null;
+                            return .{ .frame = frame, .seg_lo = smooth_lo, .seg_hi = smooth_hi };
+                        }
+                    }
+                }
+            }
+        }
     }
 
     var dp_ds_opt: ?V3 = null;
-    var straight_basis = false;
     var used_h: f64 = h;
     if (h > 0) {
         for (0..6) |_| {
@@ -3143,12 +3169,6 @@ fn linearOffsetCurveFrameSpan(file: *const IfcFile, curve: EntityInstance, measu
                     const p1 = sp1.frame.transformPoint(piece.at(s1));
                     if (in_bounds_2) {
                         if (linearCurveFrameSpan(file, basis, .{ .length = s2 }, ancestors, depth + 1)) |sp2| {
-                            if (sameFrameRotation(base, sp1.frame, 1e-11) and sameFrameRotation(base, sp2.frame, 1e-11)) {
-                                // Constant basis orientation (straight segment): exact analytical derivative.
-                                straight_basis = true;
-                                dp_ds_opt = analytic_tan;
-                                break;
-                            }
                             const p2 = sp2.frame.transformPoint(piece.at(s2));
                             // BDF2: sign * (-3*p + 4*p1 - p2) / (2*h)
                             const raw = vec.add(vec.scale(p, -3.0), vec.sub(vec.scale(p1, 4.0), p2));
@@ -3156,11 +3176,6 @@ fn linearOffsetCurveFrameSpan(file: *const IfcFile, curve: EntityInstance, measu
                             used_h = h;
                             break;
                         }
-                    }
-                    if (sameFrameRotation(base, sp1.frame, 1e-11)) {
-                        straight_basis = true;
-                        dp_ds_opt = analytic_tan;
-                        break;
                     }
                     dp_ds_opt = vec.scale(vec.sub(p1, p), sign / h);
                     used_h = h;
@@ -3173,12 +3188,9 @@ fn linearOffsetCurveFrameSpan(file: *const IfcFile, curve: EntityInstance, measu
     }
     const coord_scale = @max(1.0, @max(@abs(p[0]), @max(@abs(p[1]), @abs(p[2]))));
     const slope_scale = 1.0 + vec.length(piece.slope);
-    const inv_noise = if (!straight_basis and used_h > 0) 1e-10 * @max(1.0, station) / used_h else 0.0;
-    const min_speed = if (straight_basis)
-        @max(1e-9, 1e-9 * slope_scale)
-    else
-        @max(1e-6, 1e-9 * slope_scale + inv_noise + (if (used_h > 0) 1e-11 * coord_scale / used_h else 0.0));
-    const dp_ds = dp_ds_opt orelse analytic_tan;
+    const inv_noise = if (used_h > 0) 1e-10 * @max(1.0, station) / used_h else 0.0;
+    const min_speed = @max(1e-6, 1e-9 * slope_scale + inv_noise + (if (used_h > 0) 1e-11 * coord_scale / used_h else 0.0));
+    const dp_ds = dp_ds_opt orelse base.transformVec(.{ 1.0 + piece.slope[0], piece.slope[1], piece.slope[2] });
     // Fail closed on collapsed / stationary offset curves instead of normalizing roundoff noise.
     if (!(vec.length(dp_ds) > min_speed)) return null;
     const frame = tangentFrame(p, dp_ds) orelse return null;
@@ -7880,6 +7892,71 @@ test "linear placement Round-3 edge cases: translated B-splines (1e4..1e8 m) and
         const tan = m.transformVec(.{ 1, 0, 0 });
         try std.testing.expectApproxEqAbs(@as(f64, 0.0), tan[0], 1e-12);
         try std.testing.expectApproxEqAbs(@as(f64, 1.0), tan[1], 1e-12);
+    }
+}
+
+test "linear placement Round-4 edge cases: curved d_long=-1 ramps and nested straight collapsed offsets" {
+    const a = std.testing.allocator;
+    const text =
+        \\ISO-10303-21;
+        \\HEADER;
+        \\FILE_DESCRIPTION(('ViewDefinition [ReferenceView]'),'2;1');
+        \\FILE_NAME('linear_round4.ifc','2026-01-01T00:00:00',(''),(''),'','','');
+        \\FILE_SCHEMA(('IFC4X3_ADD2'));
+        \\ENDSEC;
+        \\DATA;
+        \\/* #1: Radius-10 quarter circle (indexed arc & rational B-spline) with d_long=-1, d_lat=+0.5 at s=5 */
+        \\#1=IFCCARTESIANPOINTLIST2D(((10.,0.),(7.0710678118654755,7.0710678118654755),(0.,10.)));
+        \\#2=IFCINDEXEDPOLYCURVE(#1,(IFCARCINDEX((1,2,3))),.F.);
+        \\#3=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(0.),0.,0.,0.,#2);
+        \\#4=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(10.),5.,0.,-10.,#2);
+        \\#5=IFCOFFSETCURVEBYDISTANCES(#2,(#3,#4),$);
+        \\#6=IFCLINEARPLACEMENT($,#7,$);#7=IFCAXIS2PLACEMENTLINEAR(#8,$,$);#8=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(5.),$,$,$,#5);#9=IFCBUILDINGELEMENTPROXY('arc_curved',$,$,$,$,#6,$,$,$);
+        \\#10=IFCCARTESIANPOINT((10.,0.,0.));
+        \\#11=IFCCARTESIANPOINT((10.,10.,0.));
+        \\#12=IFCCARTESIANPOINT((0.,10.,0.));
+        \\#13=IFCRATIONALBSPLINECURVEWITHKNOTS(2,(#10,#11,#12),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),.UNSPECIFIED.,(1.,0.7071067811865476,1.));
+        \\#14=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(0.),0.,0.,0.,#13);
+        \\#15=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(10.),5.,0.,-10.,#13);
+        \\#16=IFCOFFSETCURVEBYDISTANCES(#13,(#14,#15),$);
+        \\#17=IFCLINEARPLACEMENT($,#18,$);#18=IFCAXIS2PLACEMENTLINEAR(#19,$,$);#19=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(5.),$,$,$,#16);#20=IFCBUILDINGELEMENTPROXY('rat_curved',$,$,$,$,#17,$,$,$);
+        \\/* #2: Nested straight 10m basis: inner +10 ramp (speed 2.0), outer -20 ramp (collapsed identically) */
+        \\#30=IFCCARTESIANPOINT((0.,0.,0.));
+        \\#31=IFCBSPLINECURVEWITHKNOTS(1,(#30,#10),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.);
+        \\#32=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(0.),0.,0.,0.,#31);
+        \\#33=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(10.),0.,0.,10.,#31);
+        \\#34=IFCOFFSETCURVEBYDISTANCES(#31,(#32,#33),$);
+        \\#35=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(0.),0.,0.,0.,#34);
+        \\#36=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(10.),0.,0.,-20.,#34);
+        \\#37=IFCOFFSETCURVEBYDISTANCES(#34,(#35,#36),$);
+        \\#38=IFCLINEARPLACEMENT($,#39,$);#39=IFCAXIS2PLACEMENTLINEAR(#40,$,$);#40=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(0.),$,$,$,#37);#41=IFCBUILDINGELEMENTPROXY('nest_0',$,$,$,$,#38,$,$,$);
+        \\#42=IFCLINEARPLACEMENT($,#43,$);#43=IFCAXIS2PLACEMENTLINEAR(#44,$,$);#44=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(5.),$,$,$,#37);#45=IFCBUILDINGELEMENTPROXY('nest_5',$,$,$,$,#42,$,$,$);
+        \\#46=IFCLINEARPLACEMENT($,#47,$);#47=IFCAXIS2PLACEMENTLINEAR(#48,$,$);#48=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(10.),$,$,$,#37);#49=IFCBUILDINGELEMENTPROXY('nest_10',$,$,$,$,#46,$,$,$);
+        \\ENDSEC;
+        \\END-ISO-10303-21;
+    ;
+
+    var file = try parser.parseBytes(a, text, "linear_round4.ifc");
+    defer file.deinit();
+
+    // #1: At s=5 on R=10 circle (phi=0.5), P'(5) = (1 - 1 - 0.1*2.5)*T + (0.1*(-5) + 0.5)*N = -0.25*T -> unit tangent -T(5)!
+    const phi: f64 = 0.5;
+    const expected_tan = V3{ @sin(phi), -@cos(phi), 0.0 };
+    for ([_]u64{ 9, 20 }) |id| {
+        var issues: diagnostics.Issues = .{};
+        const m = productPlacementCached(&file, file.byId(id).?, &issues, null).?;
+        try std.testing.expect(!issues.incomplete());
+        const tan = m.transformVec(.{ 1, 0, 0 });
+        try std.testing.expectApproxEqAbs(expected_tan[0], tan[0], 1e-6);
+        try std.testing.expectApproxEqAbs(expected_tan[1], tan[1], 1e-6);
+        try std.testing.expectApproxEqAbs(@as(f64, 0.0), tan[2], 1e-9);
+    }
+
+    // #2: Nested straight +10 inner / -20 outer collapsed offset fails closed at stations 0, 5, 10.
+    for ([_]u64{ 41, 45, 49 }) |bad_id| {
+        var issues: diagnostics.Issues = .{};
+        try std.testing.expect(productPlacementCached(&file, file.byId(bad_id).?, &issues, null) == null);
+        try std.testing.expect(issues.has(.unsupported_placement));
     }
 }
 

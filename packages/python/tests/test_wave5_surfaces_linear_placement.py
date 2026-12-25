@@ -1433,3 +1433,181 @@ def test_round3_review_regressions_translated_bsplines_and_collapsed_ramps(tmp_p
             )
             assert len(g_bad.instances.entity_indices) == 0, name
             assert any(r["reason"] == "unsupported_placement" for r in g_bad.report["records"]), name
+
+
+def test_round4_review_regressions_curved_ramps_and_nested_collapsed_offsets(tmp_path):
+    """End-to-end regressions for Round-4 findings: curved basis with d_long=-1, d_lat=+0.5
+    (indexed arc + rational B-spline) and nested straight +10 / -20 collapsed offset."""
+    model = slopifc.create("IFC4X3_ADD2")
+    ids = model.bootstrap(
+        "P", spatial={"site": "S", "building": "B", "storey": "G"}
+    ).created_ids.bootstrap
+    with model.transaction() as tx:
+        new = lambda kind, *a: Ref(tx.create_typed(kind, a))
+        pt = lambda p: new("IfcCartesianPoint", [float(v) for v in p])
+        box_shape = new(
+            "IfcProductDefinitionShape",
+            None,
+            None,
+            [
+                new(
+                    "IfcShapeRepresentation",
+                    Ref(ids.body_context),
+                    "Body",
+                    "CSG",
+                    [
+                        new(
+                            "IfcBlock",
+                            new("IfcAxis2Placement3D", pt((-0.1, -0.1, -0.1)), None, None),
+                            0.2,
+                            0.2,
+                            0.2,
+                        )
+                    ],
+                )
+            ],
+        )
+
+        # #1: Radius-10 quarter circles (indexed arc + rational B-spline) with d_long=-1, d_lat=+0.5.
+        arc10 = new(
+            "IfcIndexedPolyCurve",
+            new(
+                "IfcCartesianPointList2D",
+                [(10.0, 0.0), (10.0 * math.sqrt(0.5), 10.0 * math.sqrt(0.5)), (0.0, 10.0)],
+                None,
+            ),
+            [T("IfcArcIndex", ([1, 2, 3],))],
+            False,
+        )
+        arc_off = new(
+            "IfcOffsetCurveByDistances",
+            arc10,
+            [
+                new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 0.0), 0.0, 0.0, 0.0, arc10),
+                new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 10.0), 5.0, 0.0, -10.0, arc10),
+            ],
+            None,
+        )
+        rat10 = new(
+            "IfcRationalBSplineCurveWithKnots",
+            2,
+            [pt((10, 0, 0)), pt((10, 10, 0)), pt((0, 10, 0))],
+            E("UNSPECIFIED"),
+            False,
+            False,
+            [3, 3],
+            [0.0, 1.0],
+            E("UNSPECIFIED"),
+            [1.0, math.sqrt(0.5), 1.0],
+        )
+        rat_off = new(
+            "IfcOffsetCurveByDistances",
+            rat10,
+            [
+                new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 0.0), 0.0, 0.0, 0.0, rat10),
+                new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 10.0), 5.0, 0.0, -10.0, rat10),
+            ],
+            None,
+        )
+
+        # #2: Nested straight 10 m basis: inner +10 ramp (speed 2.0), outer -20 ramp (collapsed).
+        line10 = new(
+            "IfcBSplineCurveWithKnots",
+            1,
+            [pt((0, 0, 0)), pt((10, 0, 0))],
+            E("UNSPECIFIED"),
+            False,
+            False,
+            [2, 2],
+            [0.0, 1.0],
+            E("UNSPECIFIED"),
+        )
+        inner_off = new(
+            "IfcOffsetCurveByDistances",
+            line10,
+            [
+                new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 0.0), 0.0, 0.0, 0.0, line10),
+                new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 10.0), 0.0, 0.0, 10.0, line10),
+            ],
+            None,
+        )
+        outer_off = new(
+            "IfcOffsetCurveByDistances",
+            inner_off,
+            [
+                new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 0.0), 0.0, 0.0, 0.0, inner_off),
+                new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 10.0), 0.0, 0.0, -20.0, inner_off),
+            ],
+            None,
+        )
+
+        # Place with an extra +1 m lateral offset to verify the curved frame tangent is -T(5)!
+        good_cases = [
+            ("arc_curved", new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 5.0), 1.0, None, None, arc_off)),
+            ("rat_curved", new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 5.0), 1.0, None, None, rat_off)),
+        ]
+        bad_cases = [
+            ("nest_0", new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 0.0), None, None, None, outer_off)),
+            ("nest_5", new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 5.0), None, None, None, outer_off)),
+            ("nest_10", new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 10.0), None, None, None, outer_off)),
+        ]
+        boxes = []
+        for name, expr in good_cases + bad_cases:
+            boxes.append(
+                new(
+                    "IfcBuildingElementProxy",
+                    slopifc.generate_global_id(),
+                    None,
+                    name,
+                    None,
+                    None,
+                    new("IfcLinearPlacement", None, new("IfcAxis2PlacementLinear", expr, None, None), None),
+                    box_shape,
+                    None,
+                    None,
+                )
+            )
+        new(
+            "IfcRelContainedInSpatialStructure",
+            slopifc.generate_global_id(),
+            None,
+            None,
+            None,
+            boxes,
+            Ref(ids.storey),
+        )
+
+    path = tmp_path / "round4_linear.ifc"
+    model.save(str(path))
+    model.close()
+
+    with slopifc.open(str(path)) as f:
+        by_name = {b.Name: b for b in f.by_type("IfcBuildingElementProxy")}
+        g = f.prepare_geometry(
+            GeometryOptions(
+                express_ids=[by_name[n].id for n, _ in good_cases],
+                diagnostics="strict",
+            )
+        )
+        row = {int(g.entities.express_ids[int(r)]): i for i, r in enumerate(g.instances.entity_indices)}
+        phi = 0.5
+        base_p = np.array([10.0 * math.cos(phi), 10.0 * math.sin(phi), 0.0])
+        base_t = np.array([-math.sin(phi), math.cos(phi), 0.0])
+        base_n = np.array([-math.cos(phi), -math.sin(phi), 0.0])
+        # Offset point at s=5: base_p - 5*base_t + 2.5*base_n.
+        # Curved tangent is -base_t, so its left-normal is -base_n -> +1 m lateral shifts by -base_n!
+        expected_pos = base_p - 5.0 * base_t + 2.5 * base_n - 1.0 * base_n
+        for name, _ in good_cases:
+            v = np.asarray(g.instance_mesh(row[by_name[name].id]).vertices, float)
+            center = (v.min(0) + v.max(0)) / 2
+            np.testing.assert_allclose(center, expected_pos, atol=1e-4, err_msg=name)
+
+        for name, _ in bad_cases:
+            bad_id = by_name[name].id
+            with pytest.raises(Exception):
+                f.prepare_geometry(GeometryOptions(express_ids=[bad_id], diagnostics="strict"))
+            g_bad = f.prepare_geometry(
+                GeometryOptions(express_ids=[bad_id], diagnostics="best_effort", diagnostic_capacity=10)
+            )
+            assert len(g_bad.instances.entity_indices) == 0, name
+            assert any(r["reason"] == "unsupported_placement" for r in g_bad.report["records"]), name
