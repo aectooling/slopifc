@@ -64,31 +64,46 @@ fn portHostMotion(
 ) !HostMotion {
     var has_moving = false;
     var has_stationary = false;
-    var candidates: [2]u64 = .{ 0, 0 };
-    var count: usize = 0;
-    if (hosts.get(port_id)) |h| {
-        if (h == 0) return error.AmbiguousParent;
-        candidates[count] = h;
-        count += 1;
-    }
-    if (aggregates.get(port_id)) |a| {
-        if (a == 0) return error.AmbiguousParent;
-        if (count == 0 or candidates[0] != a) {
-            candidates[count] = a;
-            count += 1;
+    var queue: [64]u64 = undefined;
+    var head: usize = 0;
+    var tail: usize = 0;
+    var seen: IdMap = .empty;
+    try seen.put(g.a, port_id, 1);
+
+    if (owners.get(port_id)) |owner_spatial| {
+        if (owner_spatial == 0) return error.AmbiguousParent;
+        if (!try isOwnedByStorey(g, owner_spatial, storey, owners, hosts, aggregates)) {
+            has_stationary = true;
         }
     }
-    for (candidates[0..count]) |start| {
-        var cur = start;
-        var depth: usize = 0;
-        while (depth < 64 and g.isA(cur, "IFCPORT")) : (depth += 1) {
-            const next = hosts.get(cur) orelse aggregates.get(cur) orelse break;
-            if (next == 0) return error.AmbiguousParent;
-            cur = next;
+
+    const push = struct {
+        fn add(g_: *const Graph, q: *[64]u64, t: *usize, visited: *IdMap, id: u64) !void {
+            if (id == 0) return error.AmbiguousParent;
+            if (visited.contains(id)) return;
+            if (t.* >= q.len) return error.UnsupportedPlacement;
+            try visited.put(g_.a, id, 1);
+            q[t.*] = id;
+            t.* += 1;
         }
-        if (g.isA(cur, "IFCPORT") or g.isA(cur, "IFCBUILDINGSTOREY")) continue;
-        if (!try isOwnedByStorey(g, cur, storey, owners, hosts, aggregates)) continue;
-        if (located.contains(cur)) {
+    }.add;
+
+    if (hosts.get(port_id)) |h| try push(g, &queue, &tail, &seen, h);
+    if (aggregates.get(port_id)) |a| try push(g, &queue, &tail, &seen, a);
+
+    while (head < tail) : (head += 1) {
+        const cur = queue[head];
+        if (g.isA(cur, "IFCPORT")) {
+            if (hosts.get(cur)) |h| try push(g, &queue, &tail, &seen, h);
+            if (aggregates.get(cur)) |a| try push(g, &queue, &tail, &seen, a);
+            continue;
+        }
+        if (g.isA(cur, "IFCBUILDINGSTOREY")) {
+            if (cur == storey) has_moving = true else has_stationary = true;
+            continue;
+        }
+        const cur_own = try isOwnedByStorey(g, cur, storey, owners, hosts, aggregates);
+        if (cur_own and located.contains(cur)) {
             has_moving = true;
         } else {
             has_stationary = true;
@@ -191,11 +206,18 @@ fn placementOwners(g: *const Graph, storey: u64, at: u64, building_placement: u6
     }
     var it = located.iterator();
     while (it.next()) |entry| {
-        const own = try isOwnedByStorey(g, entry.key_ptr.*, storey, &owners, &hosts, &aggregates);
+        const pid = entry.key_ptr.*;
+        const own = try isOwnedByStorey(g, pid, storey, &owners, &hosts, &aggregates);
         const root = entry.value_ptr.*;
         if (!own) out.foreign = true;
-        if (root == 0 and own) try out.direct.append(g.a, entry.key_ptr.*);
+        if (root == 0 and own) try out.direct.append(g.a, pid);
         try out.branch_masks.put(g.a, root, (out.branch_masks.get(root) orelse 0) | (if (own) @as(u64, 1) else 2));
+        if (g.isA(pid, "IFCPORT")) {
+            const motion = try portHostMotion(g, pid, storey, &owners, &hosts, &aggregates, &located);
+            if (motion == .conflict or (own and motion == .stationary) or (!own and motion == .moving)) {
+                out.external_unsupported = true;
+            }
+        }
     }
 
     // Ports whose owning host moves with this storey, but whose own placements
@@ -1536,4 +1558,94 @@ test "updateStorey leaves external port stationary when its host is independentl
 
     try o.begin();
     try t.expectError(error.UnsupportedPlacement, updateStorey(&g, .{ .storey_id = boot.storey, .elevation = 2.0 }));
+}
+
+test "updateStorey refuses cross-storey conflicting port hosts and mixed-placement nested port chains" {
+    const t = std.testing;
+    const edit = deps.construct.edit;
+    const authoring = deps.authoring;
+    // Test both without and with prepared reference index.
+    for ([_]bool{ false, true }) |indexed| {
+        // 1. Cross-storey conflicting hosts: port connected to moving host in Ground AND stationary host in Upper.
+        {
+            var store = try authoring.emptyStore(t.allocator, .ifc4);
+            defer store.deinit();
+            const base: edit.Base = .{ .store = &store, .schema = .ifc4 };
+            var o = edit.EditOverlay.init(t.allocator, 0);
+            defer o.deinit();
+            var arena = std.heap.ArenaAllocator.init(t.allocator);
+            defer arena.deinit();
+            const g: Graph = .{ .o = &o, .base = base, .a = arena.allocator() };
+
+            const boot_rand = testSeedBytes(112, 420);
+            try o.begin();
+            const boot = try authoring.bootstrap(&o, base, .{
+                .project_name = "CrossConflict",
+                .spatial = .{ .site = "S", .building = "B", .storey = "Ground" },
+            }, &boot_rand);
+            _ = try o.commit(base);
+
+            const st2_rand = testSeedBytes(32, 421);
+            try o.begin();
+            const upper = (try createStorey(&g, .{
+                .building_id = boot.building,
+                .name = "Upper",
+                .elevation = 3.0,
+                .random_bytes = &st2_rand,
+            })).id;
+            const ground_pl = try g.link(boot.storey, 5);
+            const upper_pl = try g.link(upper, 5);
+            const ground_pan = try c.createProduct(&g, "IFCSANITARYTERMINAL", c.gid(&testSeedBytes(16, 422), 0), boot.owner_history, "GroundPan", try c.local(&g, ground_pl, .{ 1, 1, 0 }, null), 0, &.{ .omitted, .{ .enumeration = "TOILETPAN" } });
+            try c.group(&g, false, &testSeedBytes(16, 423), 0, boot.owner_history, boot.storey, ground_pan);
+            const upper_pan = try c.createProduct(&g, "IFCSANITARYTERMINAL", c.gid(&testSeedBytes(16, 424), 0), boot.owner_history, "UpperPan", try c.local(&g, upper_pl, .{ 1, 1, 0 }, null), 0, &.{ .omitted, .{ .enumeration = "TOILETPAN" } });
+            try c.group(&g, false, &testSeedBytes(16, 425), 0, boot.owner_history, upper, upper_pan);
+            const port = try c.createProduct(&g, "IFCDISTRIBUTIONPORT", c.gid(&testSeedBytes(16, 426), 0), boot.owner_history, "Outlet", try c.local(&g, 0, .{ 1, 1.2, 3.2 }, null), 0, &.{ .{ .enumeration = "SOURCE" }, .{ .enumeration = "PIPE" }, .{ .enumeration = "SEWAGE" } });
+            try c.relation(&g, "IFCRELNESTS", c.gid(&testSeedBytes(16, 427), 0), boot.owner_history, ref(ground_pan), ctx.list(&.{ref(port)}));
+            try c.relation(&g, "IFCRELCONNECTSPORTTOELEMENT", c.gid(&testSeedBytes(16, 428), 0), boot.owner_history, ref(port), ref(upper_pan));
+            _ = try o.commit(base);
+            if (indexed) try o.ensureReferenceIndexForHelper(base);
+
+            try o.begin();
+            try t.expectError(error.UnsupportedPlacement, updateStorey(&g, .{ .storey_id = boot.storey, .elevation = -1.0 }));
+            try t.expectApproxEqAbs(@as(f64, 3.2), (try g.relativePlacement(try g.link(port, 5), 0)).origin[2], 1e-9);
+            try t.expectApproxEqAbs(@as(f64, 3.0), (try g.relativePlacement(try g.link(upper_pan, 5), 0)).origin[2], 1e-9);
+        }
+
+        // 2. Mixed-placement nested port chain: stationary world host (3.0) -> storey-relative port1 (3.2) -> world-relative port2 (3.4).
+        {
+            var store = try authoring.emptyStore(t.allocator, .ifc4);
+            defer store.deinit();
+            const base: edit.Base = .{ .store = &store, .schema = .ifc4 };
+            var o = edit.EditOverlay.init(t.allocator, 0);
+            defer o.deinit();
+            var arena = std.heap.ArenaAllocator.init(t.allocator);
+            defer arena.deinit();
+            const g: Graph = .{ .o = &o, .base = base, .a = arena.allocator() };
+
+            const boot_rand = testSeedBytes(112, 440);
+            try o.begin();
+            const boot = try authoring.bootstrap(&o, base, .{
+                .project_name = "MixedPortChain",
+                .spatial = .{ .site = "S", .building = "B", .storey = "Ground" },
+            }, &boot_rand);
+            _ = try o.commit(base);
+
+            try o.begin();
+            const storey_pl = try g.link(boot.storey, 5);
+            const host = try c.createProduct(&g, "IFCSANITARYTERMINAL", c.gid(&testSeedBytes(16, 441), 0), boot.owner_history, "Host", try c.local(&g, 0, .{ 1, 1, 3.0 }, null), 0, &.{ .omitted, .{ .enumeration = "TOILETPAN" } });
+            try c.group(&g, false, &testSeedBytes(16, 442), 0, boot.owner_history, boot.storey, host);
+            const port1 = try c.createProduct(&g, "IFCDISTRIBUTIONPORT", c.gid(&testSeedBytes(16, 443), 0), boot.owner_history, "Port1", try c.local(&g, storey_pl, .{ 1, 1.2, 3.2 }, null), 0, &.{ .{ .enumeration = "SOURCE" }, .{ .enumeration = "PIPE" }, .{ .enumeration = "SEWAGE" } });
+            const port2 = try c.createProduct(&g, "IFCDISTRIBUTIONPORT", c.gid(&testSeedBytes(16, 444), 0), boot.owner_history, "Port2", try c.local(&g, 0, .{ 1, 1.4, 3.4 }, null), 0, &.{ .{ .enumeration = "SOURCE" }, .{ .enumeration = "PIPE" }, .{ .enumeration = "SEWAGE" } });
+            try c.relation(&g, "IFCRELNESTS", c.gid(&testSeedBytes(16, 445), 0), boot.owner_history, ref(host), ctx.list(&.{ref(port1)}));
+            try c.relation(&g, "IFCRELNESTS", c.gid(&testSeedBytes(16, 446), 0), boot.owner_history, ref(port1), ctx.list(&.{ref(port2)}));
+            _ = try o.commit(base);
+            if (indexed) try o.ensureReferenceIndexForHelper(base);
+
+            try o.begin();
+            try t.expectError(error.UnsupportedPlacement, updateStorey(&g, .{ .storey_id = boot.storey, .elevation = -1.0 }));
+            try t.expectApproxEqAbs(@as(f64, 3.0), (try g.relativePlacement(try g.link(host, 5), 0)).origin[2], 1e-9);
+            try t.expectApproxEqAbs(@as(f64, 3.2), (try g.relativePlacement(try g.link(port1, 5), 0)).origin[2], 1e-9);
+            try t.expectApproxEqAbs(@as(f64, 3.4), (try g.relativePlacement(try g.link(port2, 5), 0)).origin[2], 1e-9);
+        }
+    }
 }

@@ -1105,3 +1105,77 @@ def test_review2_nominal_panel_thickness_uses_majority_across_all_panes(mode: st
             solid = item.MappingSource.MappedRepresentation.Items[0]
             assert solid.SweptArea.YDim == pytest.approx(0.028)
         _validate_ifcopenshell(model.save_buffered().bytes)
+
+
+# ------------------------------------------------------------------ Round-3 Review Regressions
+
+
+@pytest.mark.parametrize("reopen", [False, True])
+def test_review3_cross_storey_conflicting_hosts_and_mixed_port_chain_refuse(reopen: bool):
+    """Round-3 P1: Cross-storey conflicting port hosts and mixed-placement nested port chains refuse atomically."""
+    # 1. Cross-storey conflicting hosts: port linked to moving host in Ground AND stationary host in Upper.
+    with slopifc.create("IFC4", timestamp="2026-01-01T00:00:00Z") as m0:
+        at = m0.bootstrap(
+            "P", spatial={"site": "S", "building": "B", "storey": "Ground"}
+        ).created_ids.bootstrap
+        upper = m0.execute_bim_command(
+            "create_storey", {"building_id": Ref(at.building), "name": "Upper", "elevation": 3.0}
+        ).output["id"]
+        with m0.transaction() as tx:
+            new = lambda kind, *a: Ref(tx.create_typed(kind, a))
+            guid = slopifc.generate_global_id
+            place = lambda parent, *p: new(
+                "IfcLocalPlacement",
+                parent,
+                new("IfcAxis2Placement3D", new("IfcCartesianPoint", list(p)), None, None),
+            )
+            ground_pl = m0.by_id(at.storey).ObjectPlacement
+            upper_pl = m0.by_id(upper).ObjectPlacement
+            ground_pan = new("IfcSanitaryTerminal", guid(), None, "GroundPan", None, None, place(ground_pl, 1.0, 1.0, 0.0), None, None, E("TOILETPAN"))
+            new("IfcRelContainedInSpatialStructure", guid(), None, None, None, [ground_pan], Ref(at.storey))
+            upper_pan = new("IfcSanitaryTerminal", guid(), None, "UpperPan", None, None, place(upper_pl, 1.0, 1.0, 0.0), None, None, E("TOILETPAN"))
+            new("IfcRelContainedInSpatialStructure", guid(), None, None, None, [upper_pan], Ref(upper))
+            port = new("IfcDistributionPort", guid(), None, "Outlet", None, None, place(None, 1.0, 1.2, 3.2), None, E("SOURCE"), E("PIPE"), E("SEWAGE"))
+            new("IfcRelNests", guid(), None, None, None, ground_pan, [port])
+            new("IfcRelConnectsPortToElement", guid(), None, None, None, port, upper_pan)
+        raw = m0.save_buffered().bytes
+        ground_id = at.storey
+
+    with slopifc.open_for_edit_bytes(raw) as model:
+        if reopen:
+            model.prepare_reference_index()
+        before = model.save_buffered().bytes
+        with pytest.raises(slopifc.IfcEditError):
+            model.execute_bim_command("update_storey", {"storey_id": ground_id, "elevation": -1.0})
+        assert model.save_buffered().bytes == before
+
+    # 2. Mixed-placement nested port chain: stationary world host (3.0) -> storey-relative port1 (3.2) -> world-relative port2 (3.4).
+    with slopifc.create("IFC4", timestamp="2026-01-01T00:00:00Z") as m1:
+        at = m1.bootstrap(
+            "P", spatial={"site": "S", "building": "B", "storey": "Ground"}
+        ).created_ids.bootstrap
+        with m1.transaction() as tx:
+            new = lambda kind, *a: Ref(tx.create_typed(kind, a))
+            guid = slopifc.generate_global_id
+            place = lambda parent, *p: new(
+                "IfcLocalPlacement",
+                parent,
+                new("IfcAxis2Placement3D", new("IfcCartesianPoint", list(p)), None, None),
+            )
+            storey_pl = m1.by_id(at.storey).ObjectPlacement
+            host = new("IfcSanitaryTerminal", guid(), None, "Host", None, None, place(None, 1.0, 1.0, 3.0), None, None, E("TOILETPAN"))
+            new("IfcRelContainedInSpatialStructure", guid(), None, None, None, [host], Ref(at.storey))
+            port1 = new("IfcDistributionPort", guid(), None, "Port1", None, None, place(storey_pl, 1.0, 1.2, 3.2), None, E("SOURCE"), E("PIPE"), E("SEWAGE"))
+            port2 = new("IfcDistributionPort", guid(), None, "Port2", None, None, place(None, 1.0, 1.4, 3.4), None, E("SOURCE"), E("PIPE"), E("SEWAGE"))
+            new("IfcRelNests", guid(), None, None, None, host, [port1])
+            new("IfcRelNests", guid(), None, None, None, port1, [port2])
+        raw2 = m1.save_buffered().bytes
+        ground_id2 = at.storey
+
+    with slopifc.open_for_edit_bytes(raw2) as model:
+        if reopen:
+            model.prepare_reference_index()
+        before = model.save_buffered().bytes
+        with pytest.raises(slopifc.IfcEditError):
+            model.execute_bim_command("update_storey", {"storey_id": ground_id2, "elevation": -1.0})
+        assert model.save_buffered().bytes == before
