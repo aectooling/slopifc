@@ -515,3 +515,107 @@ test "full live projection omits non-geometric records and matches oracle (#299)
     try t.expectEqual(base_full.stats.projected_rows, bloated_full.stats.projected_rows);
     try expectRevisionMatches(&bloated_owner);
 }
+
+test "edited, appended, deleted and restored omitted rows stay visible in window mode (#299)" {
+    const rows = base_rows ++ [_][]const u8{
+        "#500=IFCPROPERTYSINGLEVALUE('Initial',$,IFCLABEL('A'),$);",
+        "#501=IFCSTRUCTURALLOADSINGLEFORCE('F',0.,0.,-10.,$,$,$);",
+        "#502=IFCSTRUCTURALPOINTACTION('0000000000000000000502',$,'Act',$,$,#22,#13,#501,.GLOBAL_COORDS.,.F.);",
+    };
+    var owner = try Owner.open(document("IFC4", &rows));
+    defer owner.deinit();
+    const model = owner.model;
+    const o = &model.overlay;
+
+    const expectByIdParity = struct {
+        fn run(own: *Owner, check_ids: []const u64) !void {
+            var rev = try Revision.acquire(own);
+            defer rev.release();
+            for (modes) |mode| {
+                var stats: scoped.Stats = .{};
+                var proj: scoped.Projection = undefined;
+                proj.init(a, &rev.borrow, .{ .scope = .full, .topology = mode }, &stats) catch |err| {
+                    if (mode == .window and err == error.AddressWindow) continue;
+                    return err;
+                };
+                defer proj.deinit();
+                const prev = proj.bind();
+                defer proj.unbind(prev);
+                for (check_ids) |id| {
+                    const expected = rev.oracle.file.byId(id);
+                    const actual = proj.file.byId(id);
+                    if (expected) |exp| {
+                        const got = actual orelse return error.TestUnexpectedResult;
+                        try t.expectEqualStrings(exp.type_name, got.type_name);
+                        try t.expectEqual(rev.oracle.file.productPlacementAttr(exp), proj.file.productPlacementAttr(got));
+                    } else {
+                        try t.expect(actual == null);
+                    }
+                }
+            }
+        }
+    }.run;
+
+    // 1. Edit structural activity representation #13 -> $ (transitions semantic -> omitted).
+    try o.begin();
+    try model.replace(502, "#502=IFCSTRUCTURALPOINTACTION('0000000000000000000502',$,'Act',$,$,#22,$,#501,.GLOBAL_COORDS.,.F.);");
+    _ = try o.commit(model.base());
+    try expectByIdParity(&owner, &.{ 500, 501, 502 });
+    try expectRevisionMatches(&owner);
+
+    // 2. Delete omitted structural activity and property, then undo-of-delete and redo.
+    try o.begin();
+    try o.delete(model.base(), model.rowOf(500));
+    try o.delete(model.base(), model.rowOf(502));
+    _ = try o.commit(model.base());
+    try expectByIdParity(&owner, &.{ 500, 501, 502 });
+
+    _ = try o.undo();
+    try expectByIdParity(&owner, &.{ 500, 501, 502 });
+
+    _ = try o.redo();
+    try expectByIdParity(&owner, &.{ 500, 501, 502 });
+
+    _ = try o.undo();
+    try expectByIdParity(&owner, &.{ 500, 501, 502 });
+
+    // 3. Edit base omitted property and append a new omitted property, then point wall bodies at each.
+    try o.begin();
+    try model.replace(500, "#500=IFCPROPERTYSINGLEVALUE('Edited',$,IFCLABEL('B'),$);");
+    const created = try o.reserveIds(model.base(), 3);
+    const appended_prop = created;
+    const rep2 = created + 1;
+    const shape2 = created + 2;
+    var buf: [160]u8 = undefined;
+    _ = try o.create(model.base(), try print(&buf, "#{d}=IFCPROPERTYSINGLEVALUE('Appended',$,IFCLABEL('C'),$);", .{appended_prop}));
+    _ = try o.create(model.base(), try print(&buf, "#{d}=IFCSHAPEREPRESENTATION(#8,'Body','SweptSolid',(#{d}));", .{ rep2, appended_prop }));
+    _ = try o.create(model.base(), try print(&buf, "#{d}=IFCPRODUCTDEFINITIONSHAPE($,$,(#{d}));", .{ shape2, rep2 }));
+    try model.replace(12, "#12=IFCSHAPEREPRESENTATION(#8,'Body','SweptSolid',(#500));");
+    try model.replace(33, try print(&buf, "#33=IFCWALL('2O2Fr$t4X7Zf8NOew3FLOI',$,'Wall B',$,$,#32,#{d},$,$);", .{shape2}));
+    _ = try o.commit(model.base());
+    try expectByIdParity(&owner, &.{ 500, 501, 502, appended_prop });
+
+    // Malformed bodies referencing edited & appended omitted properties report unsupported_item (not missing_reference)
+    // identically across save/reopen oracle, native hook, and window mode.
+    var rev = try Revision.acquire(&owner);
+    defer rev.release();
+    var oracle_records: [8]diagnostics.Record = undefined;
+    var oracle_report: diagnostics.Report = .{ .records = &oracle_records };
+    var oracle_res = try rev.oracle.render(&.{ 23, 33 }, &oracle_report);
+    defer oracle_res.render_storage.deinit(a);
+    try t.expectEqual(@as(usize, 2), oracle_report.stored_count);
+    for (oracle_report.details()) |rec| {
+        try t.expectEqual(diagnostics.Reason.unsupported_item, rec.reason);
+    }
+
+    for (modes) |mode| {
+        var records: [8]diagnostics.Record = undefined;
+        var report: diagnostics.Report = .{ .records = &records };
+        var res = rev.prepareWith(&owner, .{ .selected_full = &.{ 23, 33 } }, &report, 0, mode, flags) catch |err| {
+            if (mode == .window and err == error.AddressWindow) continue;
+            return err;
+        };
+        defer res.result.render_storage.deinit(a);
+        try expectSameDetails(&oracle_report, &report);
+    }
+}

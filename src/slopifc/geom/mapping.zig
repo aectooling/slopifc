@@ -2401,7 +2401,11 @@ fn localPlacementTransform(file: *const IfcFile, placement: EntityInstance) Mat4
 }
 
 pub fn productPlacementTransform(file: *const IfcFile, product: EntityInstance) Mat4 {
-    const op = file.refAt(product, 5) orelse return Mat4.identity();
+    const op_id = switch (file.productPlacementAttr(product)) {
+        .ref_ => |id| id,
+        else => return Mat4.identity(),
+    };
+    const op = file.byId(op_id) orelse return Mat4.identity();
     if (op.isType("IFCLOCALPLACEMENT") or op.isType("IFCLINEARPLACEMENT")) return localPlacementTransform(file, op);
     return placementRefTransform(file, op);
 }
@@ -2432,9 +2436,13 @@ pub fn productPlacementReported(file: *const IfcFile, product: EntityInstance, i
 }
 
 pub fn productPlacementCached(file: *const IfcFile, product: EntityInstance, issues: *diagnostics.Issues, cache: ?*LinearPlacementCache) ?Mat4 {
-    const id = product.refIdAt(5) orelse {
-        if (product.valueAt(5)) |value| if (value != .omitted) issues.addDetail(.invalid_placement, .invalid_placement, product.id);
-        return Mat4.identity();
+    const id = switch (file.productPlacementAttr(product)) {
+        .ref_ => |ref_id| ref_id,
+        .omitted => return Mat4.identity(),
+        .invalid => {
+            issues.addDetail(.invalid_placement, .invalid_placement, product.id);
+            return Mat4.identity();
+        },
     };
     var current = file.byId(id) orelse {
         issues.addDetail(.missing_reference, .missing_reference, id);

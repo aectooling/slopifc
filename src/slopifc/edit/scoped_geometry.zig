@@ -512,13 +512,13 @@ const FullRows = struct {
         }
         const row = try self.rows.next() orelse return null;
         var live = liveRow(self.borrow, self.source_backed, row);
-        if (live.source_backed and live.base_row == null) if (self.patched) |map| {
-            live.base_row = map.get(row.slot);
-        };
         if (!live.source_backed and self.skip_omitted and omitFromFull(schema, row.type_id, live.record)) {
             live.source_backed = true;
             live.record = "";
         }
+        if (live.source_backed and live.base_row == null) if (self.patched) |map| {
+            live.base_row = map.get(row.slot);
+        };
         return live;
     }
 };
@@ -605,31 +605,40 @@ fn topologyCount(a: std.mem.Allocator, borrow: *const pin.Borrow) !usize {
 
 /// Patched (replaced, appended or bulk) live source-backed rows, in saved order.
 pub fn patchedTopology(a: std.mem.Allocator, borrow: *const pin.Borrow, source_backed: []const bool) ![]pin.Row {
+    return patchedSourceBacked(a, borrow, source_backed, false);
+}
+
+fn patchedSourceBacked(a: std.mem.Allocator, borrow: *const pin.Borrow, source_backed: []const bool, include_omitted: bool) ![]pin.Row {
     var out: std.ArrayList(pin.Row) = .empty;
     errdefer out.deinit(a);
     const o = borrow.snapshot.reader.overlay orelse return out.toOwnedSlice(a);
+    const schema = borrow.schema();
     if (o.touched.bit_length != 0) {
         var touched = o.touched.iterator(.{});
         while (touched.next()) |raw| {
             const row = borrow.rowAt(@intCast(raw)) orelse continue;
-            if (isBacked(source_backed, row.type_id)) try out.append(a, row);
+            if (isBacked(source_backed, row.type_id) or (include_omitted and omitFromFull(schema, row.type_id, borrow.record(row)))) {
+                try out.append(a, row);
+            }
         }
     }
     var appended = borrow.rows();
     appended.slot = appended.base_rows;
     while (try appended.next()) |row| {
-        if (isBacked(source_backed, row.type_id)) try out.append(a, row);
+        if (isBacked(source_backed, row.type_id) or (include_omitted and omitFromFull(schema, row.type_id, borrow.record(row)))) {
+            try out.append(a, row);
+        }
     }
     return out.toOwnedSlice(a);
 }
 
 /// Project every live row in saved order. In window mode the window holds
 /// every base row as one identity-numbered block plus the patched
-/// source-backed rows; it is built only when such a row exists (otherwise
-/// the base store serves). A touched row whose body is its own base record
-/// reads that record in the block.
+/// source-backed and omitted rows; it is built only when a patched body lies
+/// outside its own base record (otherwise the base store serves). A touched
+/// row whose body is its own base record reads that record in the block.
 pub fn projectFull(a: std.mem.Allocator, file: *IfcFile, borrow: *const pin.Borrow, mode: TopologyMode, window: *?Window) !void {
-    var setup = try FullSetup.init(a, borrow, mode, window);
+    var setup = try FullSetup.init(a, borrow, mode, window, true);
     defer setup.deinit(a);
     var rows = setup.rows(borrow);
     rows.skip_omitted = true;
@@ -645,9 +654,9 @@ pub fn projectFull(a: std.mem.Allocator, file: *IfcFile, borrow: *const pin.Borr
 }
 
 /// The store and patched-row map of a full projection: the base store, or
-/// in window mode (when a patched source-backed row exists) a `Window`
-/// holding every base row as one identity-numbered block plus the patched
-/// bodies.
+/// in window mode (when a patched source-backed row exists outside its base
+/// record) a `Window` holding every base row as one identity-numbered block
+/// plus the patched bodies.
 const FullSetup = struct {
     table: []bool,
     store: *const RecordStore,
@@ -655,14 +664,14 @@ const FullSetup = struct {
     leading_row: u32 = 0,
     mode: TopologyMode,
 
-    fn init(a: std.mem.Allocator, borrow: *const pin.Borrow, mode: TopologyMode, window: *?Window) !FullSetup {
+    fn init(a: std.mem.Allocator, borrow: *const pin.Borrow, mode: TopologyMode, window: *?Window, include_omitted: bool) !FullSetup {
         const table = try sourceBackedTypes(a, borrow);
         errdefer a.free(table);
         const base = borrow.snapshot.reader.file;
         var self: FullSetup = .{ .table = table, .store = base, .mode = mode };
         errdefer self.patched_map.deinit(a);
         if (mode == .window) {
-            const patched = try patchedTopology(a, borrow, table);
+            const patched = try patchedSourceBacked(a, borrow, table, include_omitted);
             defer a.free(patched);
             if (patched.len != 0) {
                 var spans: std.ArrayList(Window.Span) = try .initCapacity(a, patched.len);
@@ -673,15 +682,22 @@ const FullSetup = struct {
                     const span = Window.patchedSpan(borrow, row, @intCast(i));
                     if (Window.ownBaseRecord(base, row.slot, row, span)) own_rows.set(i) else spans.appendAssumeCapacity(span);
                 }
-                wasm_sort.sortUnstable(Window.Span, spans.items, {}, Window.byAddress);
-                const row_of = try a.alloc(u32, patched.len);
-                defer a.free(row_of);
-                var sorted: Window.Spans = .{ .base = base, .borrow = borrow, .patched = spans.items };
-                window.* = try Window.layout(a, base, @intCast(base.count()), &sorted, row_of, @intCast(spans.items.len));
-                self.leading_row = window.*.?.leading_row;
-                try self.patched_map.ensureTotalCapacity(a, @intCast(patched.len));
-                for (patched, row_of, 0..) |row, w, i| self.patched_map.putAssumeCapacity(row.slot, if (own_rows.isSet(i)) self.leading_row + row.slot else w);
-                self.store = &window.*.?.store;
+                if (spans.items.len != 0) {
+                    wasm_sort.sortUnstable(Window.Span, spans.items, {}, Window.byAddress);
+                    const row_of = try a.alloc(u32, patched.len);
+                    defer a.free(row_of);
+                    var sorted: Window.Spans = .{ .base = base, .borrow = borrow, .patched = spans.items };
+                    window.* = try Window.layout(a, base, @intCast(base.count()), &sorted, row_of, @intCast(spans.items.len));
+                    self.leading_row = window.*.?.leading_row;
+                    try self.patched_map.ensureTotalCapacity(a, @intCast(patched.len));
+                    for (patched, row_of, 0..) |row, w, i| self.patched_map.putAssumeCapacity(row.slot, if (own_rows.isSet(i)) self.leading_row + row.slot else w);
+                    self.store = &window.*.?.store;
+                } else {
+                    // Every patched row is its own base record (e.g. undo of delete):
+                    // resolve directly in the base store without building a window copy.
+                    try self.patched_map.ensureTotalCapacity(a, @intCast(patched.len));
+                    for (patched) |row| self.patched_map.putAssumeCapacity(row.slot, row.slot);
+                }
             }
         }
         return self;
@@ -726,7 +742,7 @@ const TableRows = struct {
 /// window mode `window` receives the full `Window` when a patched
 /// source-backed row exists; the table addresses `file.record_store`.
 pub fn projectRowTable(a: std.mem.Allocator, file: *IfcFile, borrow: *const pin.Borrow, mode: TopologyMode, window: *?Window, topology_only: bool) !void {
-    var setup = try FullSetup.init(a, borrow, mode, window);
+    var setup = try FullSetup.init(a, borrow, mode, window, false);
     defer setup.deinit(a);
     const topology = try topologyCount(a, borrow);
     const max_id = maxLiveId(borrow);

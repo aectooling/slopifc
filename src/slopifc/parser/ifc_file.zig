@@ -250,11 +250,26 @@ pub fn hasOmittedRepresentation(record: []const u8) bool {
     while (it.next()) |raw| : (i += 1) {
         if (i == 6) {
             const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-            return std.mem.eql(u8, trimmed, "$");
+            if (std.mem.eql(u8, trimmed, "$")) return true;
+            if (std.mem.indexOf(u8, trimmed, "/*") != null) {
+                var tk = Tokenizer.init(trimmed);
+                const tok = tk.next() catch return false;
+                const after = tk.next() catch return false;
+                return tok == .omitted and after == .eof;
+            }
+            return false;
         }
     }
     return true;
 }
+
+/// Attribute 5 (`ObjectPlacement`) of an `IfcProduct`, supporting both decoded
+/// instances and source-backed omitted `IfcStructuralActivity` rows.
+pub const ProductPlacementAttr = union(enum) {
+    omitted,
+    ref_: u64,
+    invalid,
+};
 
 pub const IfcFile = struct {
     allocator: std.mem.Allocator,
@@ -418,6 +433,40 @@ pub const IfcFile = struct {
     pub fn refAt(self: *const IfcFile, inst: EntityInstance, index: usize) ?EntityInstance {
         const id = inst.refIdAt(index) orelse return null;
         return self.byId(id);
+    }
+
+    /// Attribute 5 (`ObjectPlacement`) of an `IfcProduct`, falling back to
+    /// `product.source` when an omitted `IfcStructuralActivity` has no decoded args.
+    pub fn productPlacementAttr(self: *const IfcFile, product: EntityInstance) ProductPlacementAttr {
+        if (product.args.len != 0) {
+            const value = product.valueAt(5) orelse return .omitted;
+            return switch (value) {
+                .omitted => .omitted,
+                .ref_ => |id| .{ .ref_ = id },
+                else => .invalid,
+            };
+        }
+        return self.sourceProductPlacementAttr(product);
+    }
+
+    noinline fn sourceProductPlacementAttr(self: *const IfcFile, product: EntityInstance) ProductPlacementAttr {
+        @branchHint(.cold);
+        if (product.source.len == 0 or self.record_store == null) return .omitted;
+        var it = record_store_mod.AttrIterator.init(product.source);
+        var i: usize = 0;
+        while (it.next()) |raw| : (i += 1) {
+            if (i != 5) continue;
+            var tk = Tokenizer.init(raw);
+            const tok = tk.next() catch return .invalid;
+            const after = tk.next() catch return .invalid;
+            if (after != .eof) return .invalid;
+            return switch (tok) {
+                .omitted => .omitted,
+                .ref_ => |digits| if (Tokenizer_.parseU64Decimal(digits)) |id| .{ .ref_ = id } else .invalid,
+                else => .invalid,
+            };
+        }
+        return .omitted;
     }
 
     pub fn cursorById(self: *const IfcFile, id: u64) ?EntityCursor {

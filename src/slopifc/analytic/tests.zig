@@ -161,3 +161,50 @@ test "sets and curves that share their members stop at a work limit" {
     }
     try std.testing.expectEqual(q.Status.complete, batch.products[2].status);
 }
+
+test "omitted structural activity preserves authored ObjectPlacement in analytic queries (#299)" {
+    const text =
+        \\ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;
+        \\#1=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,$,#2);
+        \\#2=IFCUNITASSIGNMENT((#3));
+        \\#3=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+        \\#4=IFCCARTESIANPOINT((10.,20.,30.));
+        \\#5=IFCAXIS2PLACEMENT3D(#4,$,$);
+        \\#6=IFCLOCALPLACEMENT($,#5);
+        \\#7=IFCSTRUCTURALLOADSINGLEFORCE('F',0.,0.,-10.,$,$,$);
+        \\#8=IFCSTRUCTURALPOINTACTION('0000000000000000000008',$,'Placed',$,$,#6,$,#7,.GLOBAL_COORDS.,.F.);
+        \\#9=IFCSTRUCTURALPOINTACTION('0000000000000000000009',$,'Unplaced',$,$,$,$,#7,.GLOBAL_COORDS.,.F.);
+        \\#10=IFCSTRUCTURALPOINTACTION('0000000000000000000010',$,'BadPlace',$,$,42,$,#7,.GLOBAL_COORDS.,.F.);
+        \\ENDSEC;END-ISO-10303-21;
+    ;
+    var parsed = try parser.parseBytes(test_a, text, "structural-placement.ifc");
+    defer parsed.deinit();
+    const native = try @import("../native_file.zig").NativeFile.openBytes(test_a, text);
+    defer native.close();
+
+    const compact = try native.geometry();
+    // All three activities have Representation = $ and stay omitted from decoded semantic rows.
+    try std.testing.expectEqual(@as(?u32, null), compact.rowById(8));
+    try std.testing.expectEqual(@as(?u32, null), compact.rowById(9));
+    try std.testing.expectEqual(@as(?u32, null), compact.rowById(10));
+
+    const query_ids = [_]u64{ 7, 8, 9, 10 };
+    var json: [2][:0]u8 = undefined;
+    for ([_]*const parser.IfcFile{ &parsed, compact }, &json) |file, *out| {
+        var context = try q.Context.initFile(test_a, file);
+        defer context.deinit();
+        var batch = try context.query(test_a, &query_ids, .{});
+        defer batch.deinit();
+        try std.testing.expectEqual(q.Status.wrong_type, batch.products[0].status);
+        try std.testing.expectEqual(q.Status.complete, batch.products[1].status);
+        try std.testing.expectEqual(@as(usize, 1), batch.products[1].records.len);
+        try std.testing.expectEqual(q.Kind.placement, batch.products[1].records[0].kind);
+        try std.testing.expectEqualSlices(f64, &.{ 10, 20, 30 }, &batch.products[1].records[0].frame.?.origin);
+        try std.testing.expectEqual(q.Status.complete, batch.products[2].status);
+        try std.testing.expectEqual(@as(usize, 0), batch.products[2].records.len);
+        try std.testing.expectEqual(q.Status.partial, batch.products[3].status);
+        out.* = try batch.json(test_a);
+    }
+    defer for (json) |out| test_a.free(out);
+    try std.testing.expectEqualStrings(json[0], json[1]);
+}
