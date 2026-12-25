@@ -495,37 +495,45 @@ it('reclaims prepared reference index during multi-attribute typed commits acros
   }
 })
 
-it('reclaims prepared reference index in slopifc_wasm_edit_bim_exec without leaking Express IDs at 53 pages', async () => {
+it('reclaims prepared reference index in slopifc_wasm_edit_bim_exec without leaking Express IDs at tight page cap', async () => {
   const wasmBinary = readFileSync(new URL('../dist/slopifc.wasm', import.meta.url))
+  const minPages = planMemoryLayout(readModuleMemoryInfo(await compileSlopIfcModule({ wasmBinary })), undefined, undefined).minimumPages
+  const tightCap = minPages + 25
   const bootstrap = readFileSync(new URL('../../../src/slopifc/testing/bootstrap-ifc4.ifc.txt', import.meta.url))
-  const wallInput = {
-    storeyId: 17,
-    start: [0, 0] as const,
-    end: [4000, 0] as const,
-    baseZ: 0,
-    height: 3000,
-    thickness: 200,
-    name: 'Wall',
-    randomBytes: Uint8Array.from({ length: 64 }, (_, i) => i + 1),
-  }
   for (const mode of ['fresh', 'prepared', 'prepared-and-released'] as const) {
-    const runtime = await createSlopIfc({ wasmBinary, maximumMemoryPages: 53 })
+    const runtime = await createSlopIfc({ wasmBinary, maximumMemoryPages: tightCap })
     const model = await runtime.open(bootstrap)
     try {
       if (mode === 'prepared' || mode === 'prepared-and-released') model.edit.prepareReferenceIndex()
       if (mode === 'prepared-and-released') model.edit.releaseReferenceIndex()
-      const result = model.edit.createWall(wallInput)
-      expect(result.wallId).toBe(39n)
-      expect(result.revision).toBe(1n)
-      expect(model.edit.getRevision()).toBe(1n)
+      for (let i = 0; i < 36; i += 1) {
+        const result = model.edit.createWall({
+          storeyId: 17,
+          start: [0, 0] as const,
+          end: [4000, 0] as const,
+          baseZ: 0,
+          height: 3000,
+          thickness: 200,
+          name: `Wall${i}`,
+          randomBytes: Uint8Array.from({ length: 64 }, (_, k) => (k % 16 === 0 ? i + 1 : k + 1)),
+        })
+        expect(result.wallId).toBe(39n + 20n * BigInt(i))
+        expect(result.revision).toBe(BigInt(i + 1))
+        expect(model.edit.getRevision()).toBe(BigInt(i + 1))
+      }
+      if (mode === 'prepared') {
+        expect(model.edit.getReferenceIndexInfo().present).toBe(false)
+      }
     } finally {
       model.close()
     }
   }
 })
 
-it('reclaims prepared reference index for composed builders inside edit.transaction at 53 pages', async () => {
+it('reclaims prepared reference index for composed builders inside edit.transaction at tight page cap', async () => {
   const wasmBinary = readFileSync(new URL('../dist/slopifc.wasm', import.meta.url))
+  const minPages = planMemoryLayout(readModuleMemoryInfo(await compileSlopIfcModule({ wasmBinary })), undefined, undefined).minimumPages
+  const tightCap = minPages + 25
   const bootstrap = readFileSync(new URL('../../../src/slopifc/testing/bootstrap-ifc4.ifc.txt', import.meta.url))
 
   const makeStoreys = (count: number) =>
@@ -565,14 +573,14 @@ it('reclaims prepared reference index for composed builders inside edit.transact
   }
 
   const cases: readonly [string, (tx: IfcEditTransaction) => number][] = [
-    ['100 storeys', tx => tx.addStoreys(15n, makeStoreys(100)).length],
-    ['400 triangle meshes', tx => tx.addTriangleMeshes(makeTriangleMeshes(400)).meshIDs.length],
-    ['600 swept solids', tx => tx.addSweptSolids(makeSweptSolids(600)).solidIDs.length],
+    ['150 storeys', tx => tx.addStoreys(15n, makeStoreys(150)).length],
+    ['500 triangle meshes', tx => tx.addTriangleMeshes(makeTriangleMeshes(500)).meshIDs.length],
+    ['750 swept solids', tx => tx.addSweptSolids(makeSweptSolids(750)).solidIDs.length],
   ]
 
   for (const [, run] of cases) {
     for (const mode of ['fresh', 'prepared', 'prepared-and-released'] as const) {
-      const runtime = await createSlopIfc({ wasmBinary, maximumMemoryPages: 53 })
+      const runtime = await createSlopIfc({ wasmBinary, maximumMemoryPages: tightCap })
       const model = await runtime.open(bootstrap)
       try {
         if (mode === 'prepared' || mode === 'prepared-and-released') model.edit.prepareReferenceIndex()
@@ -580,6 +588,9 @@ it('reclaims prepared reference index for composed builders inside edit.transact
         const count = model.edit.transaction(tx => run(tx))
         expect(count).toBeGreaterThan(0)
         expect(model.edit.getRevision()).toBe(1n)
+        if (mode === 'prepared') {
+          expect(model.edit.getReferenceIndexInfo().present).toBe(false)
+        }
       } finally {
         model.close()
       }
@@ -588,7 +599,7 @@ it('reclaims prepared reference index for composed builders inside edit.transact
 
   // Prior staged edits in the same transaction must be preserved when a
   // subsequent composed builder triggers OOM eviction of the prepared index.
-  const runtime = await createSlopIfc({ wasmBinary, maximumMemoryPages: 53 })
+  const runtime = await createSlopIfc({ wasmBinary, maximumMemoryPages: tightCap })
   const model = await runtime.open(bootstrap)
   try {
     model.edit.prepareReferenceIndex()
@@ -634,10 +645,15 @@ it('keeps checkOccurrenceNames sound across multi-product allocation pressure an
   const doc = new TextEncoder().encode(lines.join('\n'))
   const randomBytes = Uint8Array.from({ length: 32 }, (_, i) => i + 5)
 
-  // Sweep tight page limits where the reference index fits on prepare (56..60)
-  // and checkOccurrenceNames hits allocation pressure mid-loop (56..58),
+  // Sweep tight page limits relative to static minimumPages where the reference
+  // index fits on prepare and addPropertySet hits allocation pressure,
   // evicting cleanly and falling back to the exact scan without trapping.
-  for (const maximumMemoryPages of [56, 57, 58, 59, 60]) {
+  const minPages = planMemoryLayout(readModuleMemoryInfo(await compileSlopIfcModule({ wasmBinary })), undefined, undefined).minimumPages
+  const dupPayload = 'v'.repeat(240_000)
+  const payload = 'v'.repeat(50_000)
+  let evictedOnDup = false
+  for (const offset of [28, 29, 30, 31, 32]) {
+    const maximumMemoryPages = minPages + offset
     const runtime = await createSlopIfc({ wasmBinary, maximumMemoryPages })
     const model = await runtime.open(doc)
     try {
@@ -649,17 +665,21 @@ it('keeps checkOccurrenceNames sound across multi-product allocation pressure an
         model.edit.addPropertySet({
           products,
           name: `Existing_${productCount - 1}`,
-          properties: [{ name: 'P', value: { kind: 'typed', name: 'IFCLABEL', value: { kind: 'string', value: 'v' } } }],
+          properties: [{ name: 'P', value: { kind: 'typed', name: 'IFCTEXT', value: { kind: 'string', value: dupPayload } } }],
           randomBytes,
         }),
       ).toThrow(/a set with this name already exists/i)
       expect(model.edit.getRevision()).toBe(0n)
+      const afterDup = model.edit.getReferenceIndexInfo()
+      if (!afterDup.present && afterDup.lazyBuildDeferred) {
+        evictedOnDup = true
+      }
 
       // Distinct property set across all 200 products must succeed cleanly.
       const setId = model.edit.addPropertySet({
         products,
         name: 'SharedNew',
-        properties: [{ name: 'P', value: { kind: 'typed', name: 'IFCLABEL', value: { kind: 'string', value: 'v' } } }],
+        properties: [{ name: 'P', value: { kind: 'typed', name: 'IFCTEXT', value: { kind: 'string', value: payload } } }],
         randomBytes,
       })
       expect(setId).toBe(2201n)
@@ -668,6 +688,7 @@ it('keeps checkOccurrenceNames sound across multi-product allocation pressure an
       model.close()
     }
   }
+  expect(evictedOnDup).toBe(true)
 })
 
 it('retains prepared reference index across consecutive large description resizes when memory headroom exists', async () => {
@@ -704,12 +725,15 @@ it('retains prepared reference index across consecutive large description resize
 
 it('reclaims and coalesces aborted staging pages for 150k/180k/200k multi-attribute commits under tight caps', async () => {
   const wasmBinary = readFileSync(new URL('../dist/slopifc.wasm', import.meta.url))
+  const minPages = planMemoryLayout(readModuleMemoryInfo(await compileSlopIfcModule({ wasmBinary })), undefined, undefined).minimumPages
   const cases: readonly [number, readonly number[], readonly number[]][] = [
-    [150_000, [56, 57, 61, 62, 63, 64], [56, 57]],
-    [180_000, [56, 57, 62, 63, 64, 65, 66, 67, 68], [56, 57]],
-    [200_000, [59, 60, 63, 64, 65, 66, 67, 68, 69], [59, 60]],
+    [150_000, [28, 29, 33, 34, 35, 36], [28, 29]],
+    [180_000, [28, 29, 34, 35, 36, 37, 38, 39, 40], [28, 29]],
+    [200_000, [31, 32, 35, 36, 37, 38, 39, 40, 41], [31, 32]],
   ]
-  for (const [len, pagesList, evictionPages] of cases) {
+  for (const [len, offsets, evictionOffsets] of cases) {
+    const pagesList = offsets.map(o => minPages + o)
+    const evictionPages = evictionOffsets.map(o => minPages + o)
     const longDesc = 'A'.repeat(len)
     for (const maximumMemoryPages of pagesList) {
       for (const mode of ['prepared', 'prepared-and-released'] as const) {
