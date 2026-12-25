@@ -483,6 +483,56 @@ it('nests cross-instance stitched holes, keeps overlapping wall SVG fills solid,
   expect(openHoleDxf.match(/\nHATCH\n/g)?.length).toBe(1)
   expect(openHoleDxf.match(/\nLWPOLYLINE\n/g)?.length).toBe(2)
 
+  // 1b. Nested 1x1 island inside the stitched 2x2 hole remains a standalone solid polygon.
+  const islandHalfA = verticalRibbonMesh([[[1.5, 1.5], [2.5, 1.5]], [[2.5, 1.5], [2.5, 2.5]]])
+  const islandHalfB = verticalRibbonMesh([[[2.5, 2.5], [1.5, 2.5]], [[1.5, 2.5], [1.5, 1.5]]])
+  const nestedIslandPlan = slicePlanCut({
+    renderData: makeWallRenderData([outerMesh, holeHalfA, holeHalfB, islandHalfA, islandHalfB]),
+    typeNames: wallTypeNames,
+    absoluteElevationMetres: 1.0,
+  })
+  expect(nestedIslandPlan.elements).toHaveLength(1)
+  expect(nestedIslandPlan.elements[0]!.polygons).toHaveLength(2)
+  expect(nestedIslandPlan.elements[0]!.polygons.map(p => [signedArea(p.outer), ...p.holes.map(signedArea)])).toEqual([[16, -4], [1]])
+
+  // 1c. Two overlapping 4x4 watertight boxes offset by 1 m, each with its own stitched 0.5x0.5 cutout,
+  //     must never nest one box into the other (in either instance order).
+  const boxA = verticalRibbonMesh([[[0, 0], [4, 0]], [[4, 0], [4, 4]], [[4, 4], [0, 4]], [[0, 4], [0, 0]]])
+  const boxB = verticalRibbonMesh([[[1, 0], [5, 0]], [[5, 0], [5, 4]], [[5, 4], [1, 4]], [[1, 4], [1, 0]]])
+  const cutA1 = verticalRibbonMesh([[[0.25, 1.75], [0.75, 1.75]], [[0.75, 1.75], [0.75, 2.25]]])
+  const cutA2 = verticalRibbonMesh([[[0.75, 2.25], [0.25, 2.25]], [[0.25, 2.25], [0.25, 1.75]]])
+  const cutB1 = verticalRibbonMesh([[[4.25, 1.75], [4.75, 1.75]], [[4.75, 1.75], [4.75, 2.25]]])
+  const cutB2 = verticalRibbonMesh([[[4.75, 2.25], [4.25, 2.25]], [[4.25, 2.25], [4.25, 1.75]]])
+  for (const order of [
+    [boxA, boxB, cutA1, cutA2, cutB1, cutB2],
+    [boxB, boxA, cutB2, cutB1, cutA2, cutA1],
+  ]) {
+    const overlapCutData = makeWallRenderData(order)
+    const overlapCutPlan = slicePlanCut({
+      renderData: overlapCutData,
+      typeNames: wallTypeNames,
+      absoluteElevationMetres: 1.0,
+    })
+    expect(overlapCutPlan.elements).toHaveLength(1)
+    expect(overlapCutPlan.elements[0]!.polygons).toHaveLength(2)
+    expect(overlapCutPlan.elements[0]!.segments).toHaveLength(0)
+    expect(overlapCutPlan.elements[0]!.polygons.map(p => [signedArea(p.outer), ...p.holes.map(signedArea)])).toEqual([
+      [16, -0.25],
+      [16, -0.25],
+    ])
+
+    // Cropping inside their overlap outside both cutouts must return 2 solid polygons, not 0.
+    const overlapCrop = slicePlanCut({
+      renderData: overlapCutData,
+      typeNames: wallTypeNames,
+      absoluteElevationMetres: 1.0,
+      cropEngineeringXY: [1.5, 0.5, 3.5, 1.5],
+    })
+    expect(overlapCrop.elements).toHaveLength(1)
+    expect(overlapCrop.elements[0]!.polygons).toHaveLength(2)
+    expect(overlapCrop.elements[0]!.segments).toHaveLength(0)
+  }
+
   // 2. Overlapping walls in one product emit separate filled <path> elements in SVG (never cancelling overlap).
   const wasmBinary = readFileSync(new URL('../dist/slopifc.wasm', import.meta.url))
   const runtime = await createSlopIfc({ wasmBinary })

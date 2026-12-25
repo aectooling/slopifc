@@ -181,38 +181,132 @@ function nestRings(rings: readonly PlanPoint[][]): PlanPolygon[] {
   return polygons.sort((a, b) => ringOrder(a.outer, b.outer))
 }
 
+function pointOnSegment(p: PlanPoint, a: PlanPoint, b: PlanPoint): boolean {
+  if (Math.hypot(p[0] - a[0], p[1] - a[1]) <= weld || Math.hypot(p[0] - b[0], p[1] - b[1]) <= weld) return true
+  return straight(a, p, b)
+}
+
+function pointOnOrInside(ring: readonly PlanPoint[], p: PlanPoint): boolean {
+  if (contains(ring as PlanPoint[], p)) return true
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    if (pointOnSegment(p, ring[j]!, ring[i]!)) return true
+  }
+  return false
+}
+
+function segmentsProperlyCross(a: PlanPoint, b: PlanPoint, c: PlanPoint, d: PlanPoint): boolean {
+  const cross = (o: PlanPoint, u: PlanPoint, v: PlanPoint) =>
+    (u[0] - o[0]) * (v[1] - o[1]) - (u[1] - o[1]) * (v[0] - o[0])
+  const tolAB = weld * Math.hypot(b[0] - a[0], b[1] - a[1])
+  const tolCD = weld * Math.hypot(d[0] - c[0], d[1] - c[1])
+  const o1 = cross(a, b, c), o2 = cross(a, b, d)
+  if (!((o1 > tolAB && o2 < -tolAB) || (o1 < -tolAB && o2 > tolAB))) return false
+  const o3 = cross(c, d, a), o4 = cross(c, d, b)
+  return (o3 > tolCD && o4 < -tolCD) || (o3 < -tolCD && o4 > tolCD)
+}
+
+/** True when `inner` lies geometrically inside `outer` with strictly smaller area. */
+function ringContainsRing(outer: readonly PlanPoint[], inner: readonly PlanPoint[]): boolean {
+  if (Math.abs(signedArea(inner)) >= Math.abs(signedArea(outer)) - weld * weld) return false
+  if (!contains(outer as PlanPoint[], interiorPoint(inner as PlanPoint[]))) return false
+  for (let i = 0; i < inner.length; i++) {
+    const a = inner[i]!, b = inner[(i + 1) % inner.length]!
+    if (!pointOnOrInside(outer, a)) return false
+    const mid: PlanPoint = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5]
+    if (!pointOnOrInside(outer, mid)) return false
+    for (let j = 0, k = outer.length - 1; j < outer.length; k = j++) {
+      if (segmentsProperlyCross(a, b, outer[k]!, outer[j]!)) return false
+    }
+  }
+  return true
+}
+
 /**
  * Combine polygons assembled from individual closed instances with polygons
- * stitched from loose edges across open-shell instances. Only polygons that
- * spatially interact with a stitched ring are re-nested so open-shell holes
- * attach to their outer ring while separate closed/overlapping solids stay
- * independent.
+ * stitched from loose edges across open-shell instances. Existing closed
+ * polygons never nest into each other; stitched rings attach as holes only to
+ * polygons that strictly contain them (with islands inside holes preserved as
+ * standalone polygons), and closed rings strictly inside a larger stitched
+ * outer ring attach as holes of that stitched ring.
  */
 export function mergeStitchedPolygons(existing: readonly PlanPolygon[], stitched: readonly PlanPolygon[]): PlanPolygon[] {
   if (!stitched.length) return [...existing].sort((a, b) => ringOrder(a.outer, b.outer))
   if (!existing.length) return [...stitched].sort((a, b) => ringOrder(a.outer, b.outer))
+
+  const existingPolys: PlanPolygon[] = existing.map(p => ({ outer: p.outer, holes: [...p.holes] }))
   const stitchedRings: PlanPoint[][] = []
   for (const p of stitched) {
     stitchedRings.push(p.outer)
     for (const h of p.holes) stitchedRings.push(h)
   }
-  const stitchedSamples = stitchedRings.map(interiorPoint)
-  const kept: PlanPolygon[] = []
-  const nestPool: PlanPoint[][] = [...stitchedRings]
-  for (const p of existing) {
-    const pSample = interiorPoint(p.outer)
-    const interacts =
-      stitchedSamples.some(sample => contains(p.outer, sample)) ||
-      stitchedRings.some(ring => contains(ring, pSample))
-    if (interacts) {
-      nestPool.push(p.outer)
-      for (const h of p.holes) nestPool.push(h)
+  stitchedRings.sort((a, b) => Math.abs(signedArea(b)) - Math.abs(signedArea(a)))
+
+  const placed: { ring: PlanPoint[]; area: number; solid: PlanPolygon | undefined }[] = []
+  const stitchedPolys: PlanPolygon[] = []
+
+  for (const ring of stitchedRings) {
+    const area = Math.abs(signedArea(ring))
+    let stitchedParent: { ring: PlanPoint[]; area: number; solid: PlanPolygon | undefined } | undefined
+    for (let i = placed.length - 1; i >= 0; i--) {
+      if (ringContainsRing(placed[i]!.ring, ring)) {
+        stitchedParent = placed[i]!
+        break
+      }
+    }
+
+    const containingExisting: PlanPolygon[] = []
+    for (const p of existingPolys) {
+      if (stitchedParent && Math.abs(signedArea(p.outer)) >= stitchedParent.area) continue
+      if (!ringContainsRing(p.outer, ring)) continue
+      if (p.holes.some(h => ringContainsRing(h, ring))) continue
+      containingExisting.push(p)
+    }
+    const minimalExisting = containingExisting.filter(
+      p => !containingExisting.some(other => other !== p && ringContainsRing(p.outer, other.outer)),
+    )
+
+    if (minimalExisting.length) {
+      const hole = canonicalRing(ring, false)
+      for (const p of minimalExisting) p.holes.push(hole)
+      placed.push({ ring, area, solid: undefined })
+    } else if (stitchedParent) {
+      if (stitchedParent.solid) {
+        stitchedParent.solid.holes.push(canonicalRing(ring, false))
+        placed.push({ ring, area, solid: undefined })
+      } else {
+        const island: PlanPolygon = { outer: canonicalRing(ring, true), holes: [] }
+        stitchedPolys.push(island)
+        placed.push({ ring, area, solid: island })
+      }
     } else {
-      kept.push(p)
+      const poly: PlanPolygon = { outer: canonicalRing(ring, true), holes: [] }
+      stitchedPolys.push(poly)
+      placed.push({ ring, area, solid: poly })
     }
   }
-  for (const p of nestRings(nestPool)) kept.push(p)
-  return kept.sort((a, b) => ringOrder(a.outer, b.outer))
+
+  const result: PlanPolygon[] = []
+  for (const p of stitchedPolys) result.push(p)
+  for (const p of existingPolys) {
+    let parent: PlanPolygon | undefined
+    let parentArea = Infinity
+    for (const q of stitchedPolys) {
+      const qArea = Math.abs(signedArea(q.outer))
+      if (qArea < parentArea && ringContainsRing(q.outer, p.outer) && !q.holes.some(h => ringContainsRing(h, p.outer))) {
+        parent = q
+        parentArea = qArea
+      }
+    }
+    if (parent) {
+      parent.holes.push(canonicalRing(p.outer, false))
+      for (const h of p.holes) result.push({ outer: canonicalRing(h, true), holes: [] })
+    } else {
+      result.push(p)
+    }
+  }
+
+  for (const p of result) p.holes.sort(ringOrder)
+  return result.sort((a, b) => ringOrder(a.outer, b.outer))
 }
 
 export function ringEdges(ring: PlanPoint[]): PlanSegment[] {
