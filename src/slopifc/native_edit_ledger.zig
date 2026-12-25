@@ -285,7 +285,9 @@ fn stepString(s: Allocator, raw: []const u8) ![]const u16 {
         }
         if (rest.len >= 5 and std.mem.startsWith(u8, rest, "\\X\\")) {
             if (hexValue(rest[3..5])) |byte| {
-                try decodeByte(s, &out, page, byte);
+                // ISO 10303-21: \X\xx always decodes as ISO 8859-1 (U+0000..U+00FF),
+                // independent of active \PA\..\PI\ codepage directives (which apply only to \S\).
+                try out.append(s, @truncate(byte));
                 i += 5;
                 continue;
             }

@@ -65,7 +65,8 @@ function stepString(raw: string): string {
     if (token === '\\\\') return '\\'
     if (token.startsWith('\\P')) { page = `iso-8859-${token.charCodeAt(2) - 64}`; return '' }
     if (token.startsWith('\\S\\')) return decodeByte(token.charCodeAt(3) + 128)
-    if (token.startsWith('\\X\\')) return decodeByte(parseInt(token.slice(3), 16))
+    // ISO 10303-21: \X\xx always decodes as ISO 8859-1 (U+0000..U+00FF), ignoring \PA\..\PI\.
+    if (token.startsWith('\\X\\')) return String.fromCharCode(parseInt(token.slice(3), 16))
     const width = token[2] === '2' ? 4 : 8, hex = token.slice(4, -4), codes: number[] = []
     for (let i = 0; i < hex.length; i += width) codes.push(parseInt(hex.slice(i, i + width), 16))
     return width === 4 ? String.fromCharCode(...codes) : String.fromCodePoint(...codes)

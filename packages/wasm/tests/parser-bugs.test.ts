@@ -266,6 +266,8 @@ describe('Wave 6 STEP parser compliance (#163, #161, #159)', () => {
     expect(editTokenValue("'O'\r\n'Brien'")).toEqual({ kind: 'string', value: "O'Brien" })
     expect(editTokenValue("'AB\\N\\CD'")).toEqual({ kind: 'string', value: 'ABCD' })
     expect(editTokenValue("'AB\\F\\CD'")).toEqual({ kind: 'string', value: 'ABCD' })
+    expect(editTokenValue("'\\PB\\\\X\\A1'")).toEqual({ kind: 'string', value: '\u00a1' })
+    expect(editTokenValue("'\\P\nB\\\\X\r\n\\A1'")).toEqual({ kind: 'string', value: '\u00a1' })
     expect(editRecordArguments("#1=IFCWALL('g',$,'O'\r\n'Brien, Jr.',$);")[2]).toBe("'O'\r\n'Brien, Jr.'")
 
     const runtime = await createSlopIfc({ wasmBinary })
@@ -274,6 +276,8 @@ describe('Wave 6 STEP parser compliance (#163, #161, #159)', () => {
       ["'O'\n'Brien, Jr.'", "O'Brien, Jr."],
       ["'AB\\N\\CD'", 'ABCD'],
       ["'Boden\nplatte'", 'Bodenplatte'],
+      ["'\\PB\\\\X\\A1'", '\u00a1'],
+      ["'\\P\nB\\\\X\r\n\\A1'", '\u00a1'],
     ] as const) {
       const doc = encode(
         HEAD + `#1=IFCWALL('0000000000000000000001',$,${rawLiteral},$,$,$,$,$,$);\n` + END,

@@ -99,12 +99,30 @@ pub const PrefixDecode = struct {
 /// exhaustion, so malformed escapes after the prefix still fail cleanly.
 pub fn decodeStringPayloadPrefixStrict(payload: []const u8, out: []u8) error{ MalformedToken, UnsupportedFeature }!PrefixDecode {
     var truncated = false;
-    const len = processStringPayload(.prefix, payload, out, &truncated, {}) catch |err| return switch (err) {
+    var len = processStringPayload(.prefix, payload, out, &truncated, {}) catch |err| return switch (err) {
         error.NoSpaceLeft => unreachable,
         error.MalformedToken => error.MalformedToken,
         error.UnsupportedFeature => error.UnsupportedFeature,
     };
+    if (truncated) {
+        len = trimIncompleteTrailingUtf8(out[0..len]);
+    }
     return .{ .prefix = out[0..len], .truncated = truncated };
+}
+
+fn trimIncompleteTrailingUtf8(slice: []const u8) usize {
+    var pos = slice.len;
+    var cont: usize = 0;
+    while (pos > 0 and cont < 3 and (slice[pos - 1] & 0xC0) == 0x80) : (cont += 1) {
+        pos -= 1;
+    }
+    if (pos == 0) return slice.len;
+    const lead_index = pos - 1;
+    const expected = std.unicode.utf8ByteSequenceLength(slice[lead_index]) catch return slice.len;
+    if (expected > 1 and lead_index + expected > slice.len) {
+        return lead_index;
+    }
+    return slice.len;
 }
 
 /// Validate string directives without allocating or materializing UTF-8.
@@ -412,6 +430,46 @@ test "ISO 10303-21 raw line breaks inside strings and escapes, plus \\N\\ and \\
         try std.testing.expectError(error.MalformedToken, validateStringPayloadStrict(bad));
         try std.testing.expectError(error.MalformedToken, decodeStringPayloadStrict(bad, &out));
     }
+}
+
+test "decodeStringPayloadPrefixStrict preserves whole raw UTF-8 code points across prefix boundary" {
+    const emoji = "\xF0\x9F\x98\x80"; // U+1F600 (4-byte UTF-8)
+    const payload = "AAAA" ++ emoji ++ "Z";
+    var buf: [16]u8 = undefined;
+
+    // 1, 2, or 3 bytes into the 4-byte emoji must trim back to "AAAA" (valid UTF-8).
+    inline for (.{ 5, 6, 7 }) |cap| {
+        const res = try decodeStringPayloadPrefixStrict(payload, buf[0..cap]);
+        try std.testing.expect(res.truncated);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(res.prefix));
+        try std.testing.expectEqualStrings("AAAA", res.prefix);
+    }
+
+    // 4 bytes (full emoji fits, trailing 'Z' causes truncation) keeps the complete emoji.
+    const exact_emoji = try decodeStringPayloadPrefixStrict(payload, buf[0..8]);
+    try std.testing.expect(exact_emoji.truncated);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(exact_emoji.prefix));
+    try std.testing.expectEqualStrings("AAAA" ++ emoji, exact_emoji.prefix);
+
+    // Entire payload fits without truncation.
+    const full = try decodeStringPayloadPrefixStrict(payload, buf[0..9]);
+    try std.testing.expect(!full.truncated);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(full.prefix));
+    try std.testing.expectEqualStrings(payload, full.prefix);
+
+    // Buffer smaller than a leading 4-byte emoji trims to empty valid UTF-8 prefix.
+    inline for (.{ 1, 2, 3 }) |cap| {
+        const small = try decodeStringPayloadPrefixStrict(emoji ++ "X", buf[0..cap]);
+        try std.testing.expect(small.truncated);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(small.prefix));
+        try std.testing.expectEqualStrings("", small.prefix);
+    }
+
+    // Still rejects malformed escapes past the truncated raw UTF-8 prefix.
+    try std.testing.expectError(
+        error.MalformedToken,
+        decodeStringPayloadPrefixStrict("AAAA" ++ emoji ++ "\\Q\\ZZ", buf[0..6]),
+    );
 }
 
 // Independent oracle generated with CPython iso8859_2 through iso8859_9 codecs,

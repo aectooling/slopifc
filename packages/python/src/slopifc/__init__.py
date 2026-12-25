@@ -587,8 +587,9 @@ class File:
 
     @property
     def schema(self) -> str:
+        handle = self._open()
         length = ctypes.c_size_t(0)
-        ptr = _short.slopifc_python_file_schema_bytes(self._open(), ctypes.byref(length))
+        ptr = _short.slopifc_python_file_schema_bytes(handle, ctypes.byref(length))
         if not ptr or length.value == 0:
             return ""
         return ctypes.string_at(ptr, length.value).decode("utf-8", "surrogateescape")

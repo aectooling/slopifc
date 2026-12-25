@@ -368,6 +368,8 @@ def test_oversized_and_nul_byte_schema_names_format_cleanly():
         (r"'AB\N\CD'", "ABCD"),
         (r"'AB\F\CD'", "ABCD"),
         ("'Boden\nplatte'", "Bodenplatte"),
+        (r"'\PB\\X\A1'", "\u00a1"),
+        ("'\\P\nB\\\\X\r\n\\A1'", "\u00a1"),
     ],
 )
 def test_edit_ledger_decodes_step_strings_without_spurious_value_changes(raw_literal, expected_name):
