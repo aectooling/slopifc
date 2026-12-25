@@ -171,6 +171,9 @@ test "unrelated attribute edits before or after batches preserve intern dedup an
         // `never` differs from `before`/`after` solely by the unset project description attribute.
         try t.expect(std.mem.indexOf(u8, before.bytes, "'a description'") != null);
         try t.expect(std.mem.indexOf(u8, never.bytes, "'a description'") == null);
+        const without_desc = try std.mem.replaceOwned(u8, t.allocator, before.bytes, "'a description'", "$");
+        defer t.allocator.free(without_desc);
+        try t.expectEqualStrings(without_desc, never.bytes);
     }
 }
 
@@ -915,4 +918,74 @@ test "unrelated edits with many cached interns stay O(1) and preserve mapped_ite
     // are reused across all 5 iterations.
     try t.expectEqual(before_dirs + 5 * 2, countType(&o, base, "IFCDIRECTION"));
     try t.expectEqual(before_pts + 5 * 2, countType(&o, base, "IFCCARTESIANPOINT"));
+}
+
+test "inactive bulk intern_keys are accounted in historyBytes and freed on clearHistory" {
+    for ([_]bool{ false, true }) |native| {
+        var store = try authoring.emptyStore(t.allocator, .ifc4);
+        defer store.deinit();
+        const base: edit.Base = .{ .store = &store, .schema = .ifc4 };
+        var o = edit.EditOverlay.init(t.allocator, 0);
+        defer o.deinit();
+
+        try o.begin();
+        _ = try authoring.bootstrap(&o, base, .{ .project_name = "ClearBulk" }, seededBytes()[0..16]);
+        _ = try o.commit(base);
+
+        // Commit a full 4096-entry bulk batch, save a savePoint so the batch remains saved
+        // across undo, then undo and clear history.
+        const n = 2047;
+        const kinds = try t.allocator.alloc(@import("swept_solids.zig").ProfileKind, n);
+        defer t.allocator.free(kinds);
+        @memset(kinds, .rectangle);
+        const params = try t.allocator.alloc([4]f64, n);
+        defer t.allocator.free(params);
+        @memset(params, .{ 1.0, 1.0, 0, 0 });
+        const positions = try t.allocator.alloc([3]f64, n);
+        defer t.allocator.free(positions);
+        for (positions, 0..) |*p, i| p.* = .{ @floatFromInt(i), 0, 0 };
+        const sweep_kinds = try t.allocator.alloc(@import("swept_solids.zig").SweepKind, n);
+        defer t.allocator.free(sweep_kinds);
+        @memset(sweep_kinds, .extrusion);
+        const dirs = try t.allocator.alloc([3]f64, n);
+        defer t.allocator.free(dirs);
+        @memset(dirs, .{ 0, 0, 1 });
+        const depths = try t.allocator.alloc(f64, n);
+        defer t.allocator.free(depths);
+        @memset(depths, 1.0);
+        const ids = try t.allocator.alloc(u64, n);
+        defer t.allocator.free(ids);
+
+        var metrics: c.Metrics = .{};
+        try o.begin();
+        try authoring.addSweptSolids(&o, base, .{
+            .profile_kinds = kinds,
+            .profile_parameters = params,
+            .placements = .{ .positions = positions },
+            .kinds = sweep_kinds,
+            .directions = dirs,
+            .depths_or_angles = depths,
+        }, ids, &metrics, null);
+        _ = try o.commit(base);
+        try o.savePoint();
+
+        const intern_bytes = intern.max_entries * @sizeOf(intern.Key);
+        try t.expectEqual(@as(usize, intern.max_entries), o.bulk_batches.items[0].intern_keys.len);
+        const live_history = if (native) o.nativeHistoryBytes() else o.historyBytes();
+
+        _ = try o.undo();
+        try t.expect(!o.bulk_batches.items[0].live);
+        try t.expect(o.bulk_batches.items[0].saved);
+        try t.expectEqual(@as(usize, intern.max_entries), o.bulk_batches.items[0].intern_keys.len);
+        const undone_history = if (native) o.nativeHistoryBytes() else o.historyBytes();
+        try t.expectEqual(live_history + intern_bytes, undone_history);
+
+        if (native) {
+            _ = try o.nativeClearHistory(1024 * 1024);
+        } else {
+            _ = try o.clearHistory(1024 * 1024);
+        }
+        try t.expectEqual(@as(usize, 0), o.bulk_batches.items[0].intern_keys.len);
+        try t.expectEqual(@as(usize, 0), if (native) o.nativeHistoryBytes() else o.historyBytes());
+    }
 }

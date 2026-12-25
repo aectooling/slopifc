@@ -1954,7 +1954,12 @@ pub const EditOverlay = struct {
             self.arena.chunks.items[chunk].retiring = false;
             self.arena.chunks.items[chunk].planning = false;
         }
+        self.discardRedoInternMetadata();
         for (self.bulk_batches.items) |*batch| {
+            if (!batch.live and batch.intern_keys.len != 0) {
+                self.allocator.free(batch.intern_keys);
+                batch.intern_keys = &.{};
+            }
             if (batch.live or batch.saved) {
                 batch.pin(&self.arena);
             } else if (batch.pins != 0) {
@@ -2010,6 +2015,9 @@ pub const EditOverlay = struct {
     fn historyBytesImpl(self: *const EditOverlay, comptime native: bool) usize {
         var total = self.history.capacity * @sizeOf(Transaction) + self.timeline.capacity * @sizeOf(usize);
         for (self.history.items) |transaction| total += transaction.changes.capacity * @sizeOf(Change) + transaction.ids.capacity * @sizeOf(u64) + transaction.intern_deltas.len * @sizeOf(InternDelta);
+        for (self.bulk_batches.items) |batch| {
+            if (!batch.live) total += batch.intern_keys.len * @sizeOf(intern.Key);
+        }
         // During a transaction exclude its uncommitted tail from history.
         if (self.pending) |pending| {
             for (self.arena.active.items[0..pending.mark.count], 0..) |index, position| total += if (position + 1 == pending.mark.count) pending.mark.used else self.arena.chunks.items[index].used;
