@@ -3151,3 +3151,84 @@ test "wave6 round3 regressions: bezier meridian axis validation, higher-order en
         try testing.expectApproxEqAbs(4.0, area_xy, 1e-4);
     }
 }
+
+test "wave6 round4 regressions: uncertified rational depth exhaustion and ULP knot span selection" {
+    const q_half_mm = Quality{ .chord_error = 5e-4, .max_angle = 0.25, .max_segments = 4096 };
+    const Y = V{ 0, 1, 0 };
+
+    // 1) Extreme-weight rational degree-4 Bezier crossing inside the first depth-40 interval
+    //    must fail closed when subdivision budget is exhausted on an uncertified sub-span.
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var w = Writer{ .a = a };
+        const pts = [_]V{
+            .{ 0.3, 0.0, 0.0 },
+            .{ 0.3, 0.0001, 0.0 },
+            .{ -1.0, 0.0002, 0.0 },
+            .{ 0.3, 0.0003, 0.0 },
+            .{ 0.3, 0.6, 0.0 },
+        };
+        var p_ids: [pts.len]u64 = undefined;
+        for (pts, &p_ids) |pt, *id| id.* = try w.point(pt);
+        const prof_crv = try w.put(
+            "IFCRATIONALBSPLINECURVEWITHKNOTS(4,{s},.UNSPECIFIED.,.F.,.F.,(5,5),(0.,1.),.UNSPECIFIED.,(1.E-42,1.E-28,1.E-14,1.,1.))",
+            .{try w.refs(&p_ids)},
+        );
+        const prof = try w.put("IFCARBITRARYOPENPROFILEDEF(.CURVE.,$,#{d})", .{prof_crv});
+        const axis = try w.put("IFCAXIS1PLACEMENT(#{d},#{d})", .{ try w.point(@splat(0)), try w.put("IFCDIRECTION((0.,1.,0.))", .{}) });
+        const surf = try w.put("IFCSURFACEOFREVOLUTION(#{d},$,#{d})", .{ prof, axis });
+        const v0 = try w.vertex(.{ 0.3, 0, 0 });
+        const v1 = try w.vertex(.{ 0.3, 0.6, 0 });
+        const c0 = try w.edge(v0, v0, try w.put("IFCCIRCLE(#{d},0.3)", .{try w.frame(@splat(0), Y, ahead)}), true);
+        const c1 = try w.edge(v1, v1, try w.put("IFCCIRCLE(#{d},0.3)", .{try w.frame(.{ 0, 0.6, 0 }, Y, ahead)}), true);
+        const side = try w.face(surf, true, &.{ &.{c0}, &.{-c1} });
+        const bot_f = try w.face(try w.plane(.{ 0, -1, 0 }, ahead, @splat(0)), true, &.{&.{-c0}});
+        const top_f = try w.face(try w.plane(Y, ahead, .{ 0, 0.6, 0 }), true, &.{&.{c1}});
+        const item = try w.brep(&.{ side, bot_f, top_f });
+        var file = try w.parse();
+        defer file.deinit();
+        var work: Work = .{};
+        try testing.expectError(error.MalformedGeometry, brep.collect(&file, a, file.byId(item).?, .identity(), q_half_mm, &work));
+    }
+
+    // 2) Adjacent representable knots where 0.5*(sp[0]+sp[1]) == sp[1]: span lookup must
+    //    select sp[0]'s span rather than skipping to the following cylinder span.
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var w = Writer{ .a = a };
+        const pts = [_]V{
+            .{ 0.3, 0.0, 0.0 },
+            .{ -0.4, -0.2, 0.0 },
+            .{ -0.4, -0.1, 0.0 },
+            .{ 0.3, 1.0e-10, 0.0 },
+            .{ 0.3, 0.2, 0.0 },
+            .{ 0.3, 0.4, 0.0 },
+            .{ 0.3, 0.6, 0.0 },
+        };
+        var p_ids: [pts.len]u64 = undefined;
+        for (pts, &p_ids) |pt, *id| id.* = try w.point(pt);
+        const prof_crv = try w.put(
+            "IFCBSPLINECURVEWITHKNOTS(3,{s},.UNSPECIFIED.,.F.,.F.,(4,3,4),(0.5000000000000001,0.5000000000000002,1.),.UNSPECIFIED.)",
+            .{try w.refs(&p_ids)},
+        );
+        const prof = try w.put("IFCARBITRARYOPENPROFILEDEF(.CURVE.,$,#{d})", .{prof_crv});
+        const axis = try w.put("IFCAXIS1PLACEMENT(#{d},#{d})", .{ try w.point(@splat(0)), try w.put("IFCDIRECTION((0.,1.,0.))", .{}) });
+        const surf = try w.put("IFCSURFACEOFREVOLUTION(#{d},$,#{d})", .{ prof, axis });
+        const v0 = try w.vertex(.{ 0.3, 0, 0 });
+        const v1 = try w.vertex(.{ 0.3, 0.6, 0 });
+        const c0 = try w.edge(v0, v0, try w.put("IFCCIRCLE(#{d},0.3)", .{try w.frame(@splat(0), Y, ahead)}), true);
+        const c1 = try w.edge(v1, v1, try w.put("IFCCIRCLE(#{d},0.3)", .{try w.frame(.{ 0, 0.6, 0 }, Y, ahead)}), true);
+        const side = try w.face(surf, true, &.{ &.{c0}, &.{-c1} });
+        const bot_f = try w.face(try w.plane(.{ 0, -1, 0 }, ahead, @splat(0)), true, &.{&.{-c0}});
+        const top_f = try w.face(try w.plane(Y, ahead, .{ 0, 0.6, 0 }), true, &.{&.{c1}});
+        const item = try w.brep(&.{ side, bot_f, top_f });
+        var file = try w.parse();
+        defer file.deinit();
+        var work: Work = .{};
+        try testing.expectError(error.MalformedGeometry, brep.collect(&file, a, file.byId(item).?, .identity(), q_half_mm, &work));
+    }
+}

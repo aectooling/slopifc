@@ -1410,3 +1410,72 @@ def test_wave6_round3_review_regressions(tmp_path):
                 exact = np.column_stack([-0.5 * cent[:, 1], -0.5 * cent[:, 0], np.ones(len(cent))])
                 dots = np.sum(n * exact, axis=1) / np.linalg.norm(n, axis=1) / np.linalg.norm(exact, axis=1)
                 assert int(np.sum(dots <= 0)) == 0, f"dx={dx}, chord={chord}: flipped 3D normal"
+
+
+def test_wave6_round4_review_regressions(tmp_path):
+    """End-to-end Python regressions for Round-4 review findings:
+    1) Extreme-weight rational degree-4 meridian crossing inside the first depth-40
+       subdivision interval fails closed (never accepts uncertified depth exhaustion);
+    2) Adjacent representable knots where 0.5*(sp[0]+sp[1]) == sp[1] select sp[0]'s
+       span rather than skipping the negative-radius cubic span.
+    """
+    free = E("UNSPECIFIED")
+
+    def build_band(tag, deg, mults, knots, pts, weights=None):
+        model = slopifc.create("IFC4")
+        body = Ref(model.bootstrap(tag).created_ids.bootstrap.body_context)
+        tx = model.transaction().begin()
+        new = lambda kind, *args: Ref(tx.create_typed(kind, args))
+        pt3 = lambda x, y, z: new("IfcCartesianPoint", [float(x), float(y), float(z)])
+        d3 = lambda x, y, z: new("IfcDirection", [float(x), float(y), float(z)])
+        frame = lambda o, z_axis, x_axis: new("IfcAxis2Placement3D", pt3(*o), d3(*z_axis), d3(*x_axis))
+        if weights is None:
+            p_crv = new("IfcBSplineCurveWithKnots", deg, [pt3(*p) for p in pts], free, False, False, mults, knots, free)
+        else:
+            p_crv = new("IfcRationalBSplineCurveWithKnots", deg, [pt3(*p) for p in pts], free, False, False, mults, knots, free, weights)
+        surf = new("IfcSurfaceOfRevolution", new("IfcArbitraryOpenProfileDef", E("CURVE"), None, p_crv), None, new("IfcAxis1Placement", pt3(0, 0, 0), d3(0, 1, 0)))
+        r0, r1 = pts[0][0], pts[-1][0]
+        v0 = new("IfcVertexPoint", pt3(r0, 0.0, 0.0))
+        v1 = new("IfcVertexPoint", pt3(r1, 0.6, 0.0))
+        c0 = new("IfcEdgeCurve", v0, v0, new("IfcCircle", frame((0, 0.0, 0), (0, 1, 0), (1, 0, 0)), r0), True)
+        c1 = new("IfcEdgeCurve", v1, v1, new("IfcCircle", frame((0, 0.6, 0), (0, 1, 0), (1, 0, 0)), r1), True)
+        oe = lambda e, s: new("IfcOrientedEdge", DERIVED, DERIVED, e, s)
+        side = new("IfcAdvancedFace", [
+            new("IfcFaceOuterBound", new("IfcEdgeLoop", [oe(c0, True)]), True),
+            new("IfcFaceBound", new("IfcEdgeLoop", [oe(c1, False)]), True),
+        ], surf, True)
+        bot = new("IfcAdvancedFace", [new("IfcFaceOuterBound", new("IfcEdgeLoop", [oe(c0, False)]), True)], new("IfcPlane", frame((0, 0.0, 0), (0, -1, 0), (1, 0, 0))), True)
+        top = new("IfcAdvancedFace", [new("IfcFaceOuterBound", new("IfcEdgeLoop", [oe(c1, True)]), True)], new("IfcPlane", frame((0, 0.6, 0), (0, 1, 0), (1, 0, 0))), True)
+        brep = new("IfcAdvancedBrep", new("IfcClosedShell", [side, bot, top]))
+        shape = new("IfcProductDefinitionShape", None, None, [new("IfcShapeRepresentation", body, "Body", "AdvancedBrep", [brep])])
+        new("IfcMember", f"01{tag[:10]:<10}0000000000", None, tag, None, None, new("IfcLocalPlacement", None, frame((0, 0, 0), (0, 0, 1), (1, 0, 0))), shape, None, None)
+        tx.publish()
+        p = tmp_path / f"r4_{tag}.ifc"
+        model.save(str(p))
+        model.close()
+        return p
+
+    bad_cases = [
+        (
+            "weighted_cross",
+            4,
+            [5, 5],
+            [0.0, 1.0],
+            [(0.3, 0.0, 0.0), (0.3, 0.0001, 0.0), (-1.0, 0.0002, 0.0), (0.3, 0.0003, 0.0), (0.3, 0.6, 0.0)],
+            [1e-42, 1e-28, 1e-14, 1.0, 1.0],
+        ),
+        (
+            "ulp_cross",
+            3,
+            [4, 3, 4],
+            [0.5000000000000001, 0.5000000000000002, 1.0],
+            [(0.3, 0.0, 0.0), (-0.4, -0.2, 0.0), (-0.4, -0.1, 0.0), (0.3, 1e-10, 0.0), (0.3, 0.2, 0.0), (0.3, 0.4, 0.0), (0.3, 0.6, 0.0)],
+            None,
+        ),
+    ]
+    for tag, deg, mults, knots, pts, weights in bad_cases:
+        p = build_band(tag, deg, mults, knots, pts, weights)
+        with slopifc.open(str(p)) as m:
+            with pytest.raises(slopifc.GeometryError) as exc_info:
+                m.prepare_geometry(GeometryOptions(diagnostics="strict", diagnostic_capacity=99, curve_quality=CurveQuality(0.0005, 0.25, 4096)))
+            assert any(r["detail"] == "invalid_attribute" for r in exc_info.value.report["records"]), tag

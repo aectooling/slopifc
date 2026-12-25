@@ -528,12 +528,7 @@ pub const Revolution = struct {
         if (allow_hi and r1 <= pole_tol and bezierEndpointPoleSafe(slice, false, pole_tol, neg_eps)) return;
 
         // 5) Exact homogeneous de Casteljau midpoint subdivision.
-        if (depth >= 40 or splits.* >= 8192) {
-            if (!allow_lo and !allow_hi) return invalid;
-            if (allow_lo and r1 <= pole_tol) return invalid;
-            if (allow_hi and r0 <= pole_tol) return invalid;
-            return;
-        }
+        if (depth >= 40 or splits.* >= 8192) return invalid;
         splits.* += 1;
 
         var work_pts: Bez2H = undefined;
@@ -588,9 +583,9 @@ pub const Revolution = struct {
         var splits: usize = 0;
         var spans = self.curve.basis.spans();
         while (spans.next()) |sp| {
-            const span_idx = self.curve.basis.find(0.5 * (sp[0] + sp[1]));
+            const span_idx = self.curve.basis.find(sp[0]);
             if (self.curve.constantSpan(span_idx)) {
-                const prof = self.profileRH(0.5 * (sp[0] + sp[1]));
+                const prof = self.profileRH(sp[0]);
                 if (prof.radius <= pole_tol) return invalid;
                 continue;
             }
