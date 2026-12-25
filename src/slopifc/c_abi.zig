@@ -415,6 +415,18 @@ pub export fn slopifc_python_file_schema(file: ?*NativeFile, out: ?*?[*:0]u8) vo
     pythonFileSchemaWithAllocator(abi_allocator, file, out);
 }
 
+/// Borrowed from the file (valid while the file stays open); returns the full
+/// UTF-8 schema bytes and byte length without NUL truncation.
+pub export fn slopifc_python_file_schema_bytes(file: ?*const NativeFile, out_len: ?*usize) ?[*]const u8 {
+    const f = file orelse {
+        if (out_len) |len| len.* = 0;
+        return null;
+    };
+    const schema = f.store.schema();
+    if (out_len) |len| len.* = schema.len;
+    return if (schema.len > 0) schema.ptr else null;
+}
+
 /// Borrowed from the file. ctypes copies it before it gives up the GIL.
 pub export fn slopifc_python_entity_type(file: ?*const NativeFile, id: u64) ?[*:0]const u8 {
     const f = file orelse return null;
@@ -850,6 +862,7 @@ comptime {
     _ = slopifc_last_error;
     _ = slopifc_file_count;
     _ = slopifc_file_schema;
+    _ = slopifc_python_file_schema_bytes;
     _ = slopifc_file_validate_json;
     _ = slopifc_file_georeferencing_json;
     _ = slopifc_file_by_id;
@@ -971,4 +984,14 @@ test "c_abi: an oversized schema name keeps the subtype query message" {
         "unsupported IFC schema \"" ++ repeat("X", 63) ++ "...\": subtype queries need a supported schema; query exact types instead",
         std.mem.span(slopifc_last_error()),
     );
+}
+
+test "c_abi: slopifc_python_file_schema_bytes preserves embedded NUL bytes" {
+    const src = "ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4\\X\\00XYZ'));ENDSEC;DATA;#5=IFCWALL('w',$,$,$,$,$,$,$,$);ENDSEC;END-ISO-10303-21;";
+    const f = slopifc_open_bytes(src.ptr, src.len) orelse return error.AbiOpenFailed;
+    defer slopifc_close(f);
+    var len: usize = 0;
+    const ptr = slopifc_python_file_schema_bytes(f, &len) orelse return error.MissingSchema;
+    try std.testing.expectEqual(@as(usize, 8), len);
+    try std.testing.expectEqualStrings("IFC4\x00XYZ", ptr[0..len]);
 }

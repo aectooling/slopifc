@@ -1091,26 +1091,35 @@ pub fn schemaNameFromSourceWithDetail(source: []const u8, detail: ?*OpenErrorDet
         break :blk len;
     };
     var buffer: [max_identifier_len]u8 = undefined;
-    const name = step_string.decodeStringPayloadBounded(raw, &buffer) catch |err| return switch (err) {
-        error.NoSpaceLeft => raw,
+    const res = step_string.decodeStringPayloadPrefixStrict(raw, &buffer) catch |err| return switch (err) {
         error.UnsupportedFeature => return error.UnsupportedFeature,
         else => return error.MalformedToken,
     };
-    return if (schema_registry.find(name)) |entry| entry.canonical_identifier else raw;
+    if (!res.truncated) {
+        if (schema_registry.find(res.prefix)) |entry| return entry.canonical_identifier;
+    }
+    return raw;
 }
 
 /// Format an unsupported-schema diagnostic into `detail`, decoding any STEP
 /// escapes in `raw_name` into stack scratch so the message displays the
-/// effective schema name cleanly.
+/// effective schema name cleanly (even for oversized >64 KiB names).
 pub fn formatUnsupportedSchemaDetail(detail: ?*OpenErrorDetail, raw_name: []const u8) void {
     const d = detail orelse return;
     if (!step_string.needsDecoding(raw_name)) {
         d.setUnsupportedSchema(raw_name);
         return;
     }
-    var decoded_buf: [128]u8 = undefined;
-    const display = step_string.decodeStringPayloadBounded(raw_name, &decoded_buf) catch raw_name;
-    d.setUnsupportedSchema(display);
+    // 68 bytes guarantees at least 65 decoded UTF-8 bytes whenever the schema
+    // name exceeds 64 bytes (max UTF-8 codepoint is 4 bytes), so
+    // `sanitizeSchemaName` always truncates on a 64-byte UTF-8 boundary and
+    // appends "...".
+    var decoded_buf: [68]u8 = undefined;
+    const res = step_string.decodeStringPayloadPrefixStrict(raw_name, &decoded_buf) catch {
+        d.setUnsupportedSchema(raw_name);
+        return;
+    };
+    d.setUnsupportedSchema(res.prefix);
 }
 
 /// Assign the next local type ID to a type token seen for the first time,
@@ -1851,6 +1860,35 @@ test "FILE_SCHEMA cardinality and unknown schema diagnostics (#159)" {
             "unknown schema 'ABC\\x00XYZ'; known: IFC2X3, IFC4, IFC4X3_ADD2",
             msg,
         );
+    }
+
+    // Malformed escape past known-schema length still fails with MalformedToken (not UnknownSchema).
+    {
+        const bad_suffix_doc = "ISO-10303-21;HEADER;FILE_SCHEMA(('ABCDEFGHIJKL\\Q\\ZZ'));ENDSEC;DATA;ENDSEC;END-ISO-10303-21;";
+        try std.testing.expectError(error.MalformedToken, RecordStore.initReader(allocator, try allocator.dupe(u8, bad_suffix_doc)));
+        try std.testing.expectError(error.MalformedToken, schemaNameFromSourceWithDetail(bad_suffix_doc, null));
+    }
+
+    // Known schema prefix with trailing character must not falsely match the known schema.
+    {
+        const prefix_doc = "ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4X3_ADD2\\N\\X'));ENDSEC;DATA;ENDSEC;END-ISO-10303-21;";
+        const raw = try schemaNameFromSourceWithDetail(prefix_doc, null);
+        try std.testing.expect(schema_registry.find(raw) == null);
+    }
+
+    // Oversized schema with leading \X\00 escape formats decoded sanitized prefix (not raw \X\00).
+    {
+        const tail = try allocator.alloc(u8, 70_000);
+        defer allocator.free(tail);
+        @memset(tail, 'A');
+        const raw_long = try std.fmt.allocPrint(allocator, "ABC\\X\\00XYZ{s}", .{tail});
+        defer allocator.free(raw_long);
+        var long_nul_detail: OpenErrorDetail = .{};
+        formatUnsupportedSchemaDetail(&long_nul_detail, raw_long);
+        const msg = long_nul_detail.slice().?;
+        try std.testing.expect(std.mem.indexOfScalar(u8, msg, 0) == null);
+        try std.testing.expect(std.mem.startsWith(u8, msg, "unknown schema 'ABC\\x00XYZAAA"));
+        try std.testing.expect(std.mem.endsWith(u8, msg, "...'; known: IFC2X3, IFC4, IFC4X3_ADD2"));
     }
 
     // Split doubled apostrophes inside entity records ('O'\n'Brien', 'O'\r\n'Brien').

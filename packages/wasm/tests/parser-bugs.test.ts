@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 
 import { IfcParseError, createSlopIfc } from '../src/index.js'
+import { buildEditLedger, editRecordArguments, editTokenValue } from '../src/snapshot/edit-ledger.js'
 
 const wasmBinary = readFileSync(new URL('../dist/slopifc.wasm', import.meta.url))
 const encode = (text: string) => new TextEncoder().encode(text)
@@ -239,5 +240,62 @@ describe('Wave 6 STEP parser compliance (#163, #161, #159)', () => {
     await expect(runtime.compare({ from: good, to: unsupportedSchema })).rejects.toThrow(
       /unknown schema 'IFC4X3'; known: IFC2X3, IFC4, IFC4X3_ADD2/,
     )
+
+    // Malformed escape past known-schema length fails with MalformedToken (not UnknownSchema) on both open and compare
+    const badSuffix = encode(GOOD.replace("('IFC4')", "('ABCDEFGHIJKL\\Q\\ZZ')"))
+    await expect(runtime.open(badSuffix)).rejects.toThrow(/MalformedToken/i)
+    await expect(runtime.compare({ from: good, to: badSuffix })).rejects.toThrow(/MalformedToken/i)
+
+    // Oversized schema with leading \X\00 escape reports decoded sanitized prefix (not raw \X\00) on both prepare and compare
+    const longNul = encode(GOOD.replace("('IFC4')", `('ABC\\X\\00XYZ${'A'.repeat(70_000)}')`))
+    await expect(runtime.compare({ from: good, to: longNul })).rejects.toThrow(
+      /unknown schema 'ABC\\x00XYZAAA.*\.\.\.'; known: IFC2X3, IFC4, IFC4X3_ADD2/,
+    )
+    const longNulModel = await runtime.open(longNul)
+    try {
+      await expect(longNulModel.prepare({ render: {} })).rejects.toThrow(
+        /unsupported IFC schema "ABC\\x00XYZAAA.*\.\.\."; known: IFC2X3, IFC4, IFC4X3_ADD2/,
+      )
+    } finally {
+      longNulModel.close()
+    }
+  })
+
+  it('WASM edit ledger decodes wrapped strings, split apostrophes, and \\N\\/\\F\\ without false value diffs', async () => {
+    // Direct unit checks on lexical helpers
+    expect(editTokenValue("'O'\r\n'Brien'")).toEqual({ kind: 'string', value: "O'Brien" })
+    expect(editTokenValue("'AB\\N\\CD'")).toEqual({ kind: 'string', value: 'ABCD' })
+    expect(editTokenValue("'AB\\F\\CD'")).toEqual({ kind: 'string', value: 'ABCD' })
+    expect(editRecordArguments("#1=IFCWALL('g',$,'O'\r\n'Brien, Jr.',$);")[2]).toBe("'O'\r\n'Brien, Jr.'")
+
+    const runtime = await createSlopIfc({ wasmBinary })
+    for (const [rawLiteral, expectedName] of [
+      ["'O'\r\n'Brien'", "O'Brien"],
+      ["'O'\n'Brien, Jr.'", "O'Brien, Jr."],
+      ["'AB\\N\\CD'", 'ABCD'],
+      ["'Boden\nplatte'", 'Bodenplatte'],
+    ] as const) {
+      const doc = encode(
+        HEAD + `#1=IFCWALL('0000000000000000000001',$,${rawLiteral},$,$,$,$,$,$);\n` + END,
+      )
+      const model = await runtime.open(doc)
+      try {
+        expect(model.getEntities().get(1n)?.getString(2)).toBe(expectedName)
+        model.edit.setAttribute(1n, 'Name', { kind: 'string', value: expectedName })
+        const roundTripLedger = buildEditLedger(model, 'saved')
+        expect(roundTripLedger.rows.filter(r => r.kind === 'value')).toEqual([])
+
+        model.edit.setAttribute(1n, 'Name', { kind: 'string', value: 'Updated' })
+        const changedLedger = buildEditLedger(model, 'saved')
+        const valueRows = changedLedger.rows.filter(r => r.kind === 'value')
+        expect(valueRows).toHaveLength(1)
+        expect(valueRows[0]!.field).toBe('Name')
+        expect(valueRows[0]!.before).toContain(expectedName)
+        expect(valueRows[0]!.before).not.toContain('\\N\\')
+        expect(valueRows[0]!.before).not.toContain('\\r\\n')
+      } finally {
+        model.close()
+      }
+    }
   })
 })

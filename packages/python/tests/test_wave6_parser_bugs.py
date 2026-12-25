@@ -339,6 +339,7 @@ def test_oversized_and_nul_byte_schema_names_format_cleanly():
     assert "IFC4X3_ADD2" in str(edit_err.value)
 
     with slopifc.open_bytes(nul_data) as model:
+        assert model.schema == "ABC\x00XYZ"
         with pytest.raises(RuntimeError) as table_err:
             model.table([1], ["Name"])
         assert "ABC\\x00XYZ" in str(table_err.value)
@@ -351,3 +352,89 @@ def test_oversized_and_nul_byte_schema_names_format_cleanly():
             model.prepare_geometry()
         assert "ABC\\x00XYZ" in str(geom_err.value)
         assert "IFC4X3_ADD2" in str(geom_err.value)
+
+
+# ---------------------------------------------------------------------------
+# Round-2 review regressions: edit ledger decoding, NUL-safe File.schema,
+# and full validation + decoded prefix diagnostics for bounded schema decoding
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("raw_literal", "expected_name"),
+    [
+        ("'O'\r\n'Brien'", "O'Brien"),
+        ("'O'\n'Brien, Jr.'", "O'Brien, Jr."),
+        (r"'AB\N\CD'", "ABCD"),
+        (r"'AB\F\CD'", "ABCD"),
+        ("'Boden\nplatte'", "Bodenplatte"),
+    ],
+)
+def test_edit_ledger_decodes_step_strings_without_spurious_value_changes(raw_literal, expected_name):
+    data = (
+        HEAD
+        + f"#1=IFCWALL('0000000000000000000001',$,{raw_literal},$,$,$,$,$,$);\n"
+        + END
+    ).encode("utf-8")
+    with slopifc.open_for_edit_bytes(data) as m:
+        assert m.by_id(1).Name == expected_name
+        # Round-tripping the decoded value must NOT emit a spurious 'value' row
+        m.set_attribute(1, "Name", m.by_id(1).Name)
+        value_rows = [r for r in m.get_edit_ledger()["rows"] if r["kind"] == "value"]
+        assert value_rows == []
+
+        # Changing to a different value must record the properly decoded `before` value
+        m.set_attribute(1, "Name", "Updated")
+        value_rows = [r for r in m.get_edit_ledger()["rows"] if r["kind"] == "value"]
+        assert len(value_rows) == 1
+        assert value_rows[0]["field"] == "Name"
+        assert expected_name in value_rows[0]["before"]
+        assert "\\N\\" not in value_rows[0]["before"]
+        assert "\\r\\n" not in value_rows[0]["before"]
+
+
+def test_python_file_schema_preserves_embedded_nul_bytes():
+    data = (SCHEMA_TEMPLATE % r"('IFC4\X\00XYZ')").encode("utf-8")
+    with slopifc.open_bytes(data) as m:
+        assert m.schema == "IFC4\x00XYZ"
+        assert m.schema_name == "IFC4\x00XYZ"
+        with pytest.raises(ValueError) as err:
+            m.by_type("IfcWall")
+        assert "'IFC4\\x00XYZ'" in str(err.value)
+
+
+def test_bounded_schema_decode_validates_suffix_and_preserves_decoded_prefix():
+    # 1. Malformed escape after known-schema max length must fail as MalformedToken (not UnknownSchema)
+    bad_suffix = (SCHEMA_TEMPLATE % r"('ABCDEFGHIJKL\Q\ZZ')").encode("utf-8")
+    with pytest.raises(OSError):
+        slopifc.open_bytes(bad_suffix)
+    with pytest.raises(slopifc.IfcEditError) as edit_err:
+        slopifc.open_for_edit_bytes(bad_suffix)
+    assert edit_err.value.code == "parse_error"
+    assert edit_err.value.status == 44
+    assert "unknown schema" not in str(edit_err.value).lower()
+
+    # 2. Oversized schema with leading \X\00 escape reports decoded sanitized prefix consistently
+    long_nul_raw = "ABC\\X\\00XYZ" + ("A" * 70_000)
+    long_nul_data = (SCHEMA_TEMPLATE % f"('{long_nul_raw}')").encode("utf-8")
+    with pytest.raises(slopifc.IfcEditError) as edit_long_err:
+        slopifc.open_for_edit_bytes(long_nul_data)
+    assert edit_long_err.value.code == "parse_error"
+    assert "ABC\\x00XYZAAA" in str(edit_long_err.value)
+    assert "ABC\\X\\00XYZ" not in str(edit_long_err.value)
+    assert "IFC4X3_ADD2" in str(edit_long_err.value)
+
+    with slopifc.open_bytes(long_nul_data) as model:
+        assert model.schema == "ABC\x00XYZ" + ("A" * 70_000)
+        with pytest.raises(RuntimeError) as table_err:
+            model.table([1], ["Name"])
+        assert "ABC\\x00XYZAAA" in str(table_err.value)
+        assert "ABC\\X\\00XYZ" not in str(table_err.value)
+        with pytest.raises(RuntimeError) as psets_err:
+            model.psets()
+        assert "ABC\\x00XYZAAA" in str(psets_err.value)
+        assert "ABC\\X\\00XYZ" not in str(psets_err.value)
+        with pytest.raises(ValueError) as geom_err:
+            model.prepare_geometry()
+        assert "ABC\\x00XYZAAA" in str(geom_err.value)
+        assert "ABC\\X\\00XYZ" not in str(geom_err.value)

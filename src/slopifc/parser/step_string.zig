@@ -49,7 +49,8 @@ pub fn decodeStringPayload(payload: []const u8, out: []u8) []u8 {
 /// Strict decoder for every string directive in the supported profile.
 pub fn decodeStringPayloadStrict(payload: []const u8, out: []u8) error{ MalformedToken, UnsupportedFeature }![]u8 {
     if (out.len < payload.len) return out[0..0];
-    const len = processStringPayload(true, payload, out, {}) catch |err| return switch (err) {
+    var truncated = false;
+    const len = processStringPayload(.strict, payload, out, &truncated, {}) catch |err| return switch (err) {
         error.NoSpaceLeft => unreachable, // Decoded text never exceeds its exchange spelling.
         error.MalformedToken => error.MalformedToken,
         error.UnsupportedFeature => error.UnsupportedFeature,
@@ -60,7 +61,8 @@ pub fn decodeStringPayloadStrict(payload: []const u8, out: []u8) error{ Malforme
 /// Best-effort decode with byte checkpoints, including within a Unicode escape.
 pub fn decodeStringPayloadPolling(payload: []const u8, out: []u8, poll: anytype) ![]u8 {
     if (out.len < payload.len) return out[0..0];
-    const len = processStringPayload(true, payload, out, poll) catch |err| switch (err) {
+    var truncated = false;
+    const len = processStringPayload(.strict, payload, out, &truncated, poll) catch |err| switch (err) {
         error.MalformedToken, error.UnsupportedFeature => {
             try poll.restart();
             var offset: usize = 0;
@@ -82,14 +84,36 @@ pub fn decodeStringPayloadPolling(payload: []const u8, out: []u8, poll: anytype)
 /// Useful for allocation-free lookups: arbitrarily many page directives or
 /// long Unicode escapes can still encode a short name. Fails on exhaustion.
 pub fn decodeStringPayloadBounded(payload: []const u8, out: []u8) ![]u8 {
-    const len = try processStringPayload(true, payload, out, {});
+    var truncated = false;
+    const len = try processStringPayload(.strict, payload, out, &truncated, {});
     return out[0..len];
+}
+
+pub const PrefixDecode = struct {
+    prefix: []u8,
+    truncated: bool,
+};
+
+/// Strictly validate the entire STEP string payload while capturing as many
+/// complete UTF-8 code points as fit into `out`. Never stops early on buffer
+/// exhaustion, so malformed escapes after the prefix still fail cleanly.
+pub fn decodeStringPayloadPrefixStrict(payload: []const u8, out: []u8) error{ MalformedToken, UnsupportedFeature }!PrefixDecode {
+    var truncated = false;
+    const len = processStringPayload(.prefix, payload, out, &truncated, {}) catch |err| return switch (err) {
+        error.NoSpaceLeft => unreachable,
+        error.MalformedToken => error.MalformedToken,
+        error.UnsupportedFeature => error.UnsupportedFeature,
+    };
+    return .{ .prefix = out[0..len], .truncated = truncated };
 }
 
 /// Validate string directives without allocating or materializing UTF-8.
 pub fn validateStringPayloadStrict(payload: []const u8) error{ MalformedToken, UnsupportedFeature, NoSpaceLeft }!void {
-    _ = try processStringPayload(false, payload, &.{}, {});
+    var truncated = false;
+    _ = try processStringPayload(.none, payload, &.{}, &truncated, {});
 }
+
+const OutputMode = enum { none, strict, prefix };
 
 fn PayloadError(comptime Poll: type) type {
     const Base = error{ MalformedToken, UnsupportedFeature, NoSpaceLeft };
@@ -111,7 +135,26 @@ fn nextSignificantByte(
     return null;
 }
 
-fn processStringPayload(comptime write_output: bool, payload: []const u8, out: []u8, poll: anytype) PayloadError(@TypeOf(poll))!usize {
+fn appendByte(comptime mode: OutputMode, byte: u8, out: []u8, offset: usize, truncated: *bool) error{NoSpaceLeft}!usize {
+    switch (mode) {
+        .none => return offset + 1,
+        .strict => {
+            if (offset == out.len) return error.NoSpaceLeft;
+            out[offset] = byte;
+            return offset + 1;
+        },
+        .prefix => {
+            if (!truncated.* and offset < out.len) {
+                out[offset] = byte;
+                return offset + 1;
+            }
+            truncated.* = true;
+            return offset;
+        },
+    }
+}
+
+fn processStringPayload(comptime mode: OutputMode, payload: []const u8, out: []u8, truncated: *bool, poll: anytype) PayloadError(@TypeOf(poll))!usize {
     var oi: usize = 0;
     var i: usize = 0;
     var page: u8 = 'A';
@@ -125,21 +168,13 @@ fn processStringPayload(comptime write_output: bool, payload: []const u8, out: [
         if (c == '\'') {
             i += 1;
             if ((try nextSignificantByte(payload, &i, poll)) != '\'') return error.MalformedToken;
-            if (write_output) {
-                if (oi == out.len) return error.NoSpaceLeft;
-                out[oi] = '\'';
-            }
-            oi += 1;
+            oi = try appendByte(mode, '\'', out, oi, truncated);
         } else if (c == '\\') {
             i += 1;
             const directive = (try nextSignificantByte(payload, &i, poll)) orelse return error.MalformedToken;
             switch (directive) {
                 '\\' => {
-                    if (write_output) {
-                        if (oi == out.len) return error.NoSpaceLeft;
-                        out[oi] = '\\';
-                    }
-                    oi += 1;
+                    oi = try appendByte(mode, '\\', out, oi, truncated);
                 },
                 'N', 'F' => {
                     // ISO 10303-21 Clause 13: \N\ (newline) and \F\ (form feed)
@@ -159,7 +194,7 @@ fn processStringPayload(comptime write_output: bool, payload: []const u8, out: [
                     if (byte < 0x20 or byte > 0x7E) return error.MalformedToken;
                     const code: u21 = if (page == 'A') @as(u21, byte) + 0x80 else alphabet_pages[page - 'B'][byte - 0x20];
                     if (code == 0) return error.MalformedToken;
-                    oi = try appendCodepoint(write_output, code, out, oi);
+                    oi = try appendCodepoint(mode, code, out, oi, truncated);
                 },
                 'X' => {
                     const sub = (try nextSignificantByte(payload, &i, poll)) orelse return error.MalformedToken;
@@ -167,10 +202,10 @@ fn processStringPayload(comptime write_output: bool, payload: []const u8, out: [
                         const h0 = hexNibble((try nextSignificantByte(payload, &i, poll)) orelse return error.MalformedToken) orelse return error.MalformedToken;
                         const h1 = hexNibble((try nextSignificantByte(payload, &i, poll)) orelse return error.MalformedToken) orelse return error.MalformedToken;
                         const code: u21 = (@as(u21, h0) << 4) | @as(u21, h1);
-                        oi = try appendCodepoint(write_output, code, out, oi);
+                        oi = try appendCodepoint(mode, code, out, oi, truncated);
                     } else if (sub == '2' or sub == '4') {
                         if ((try nextSignificantByte(payload, &i, poll)) != '\\') return error.MalformedToken;
-                        oi = try processXEscape(write_output, payload, &i, sub == '2', out, oi, poll);
+                        oi = try processXEscape(mode, payload, &i, sub == '2', out, oi, truncated, poll);
                     } else {
                         return error.MalformedToken;
                     }
@@ -178,11 +213,7 @@ fn processStringPayload(comptime write_output: bool, payload: []const u8, out: [
                 else => return error.MalformedToken,
             }
         } else {
-            if (write_output) {
-                if (oi == out.len) return error.NoSpaceLeft;
-                out[oi] = c;
-            }
-            oi += 1;
+            oi = try appendByte(mode, c, out, oi, truncated);
             i += 1;
         }
     }
@@ -205,18 +236,30 @@ pub const alphabet_pages = [8][95]u21{
 };
 
 fn appendCodepoint(
-    comptime write_output: bool,
+    comptime mode: OutputMode,
     codepoint: u21,
     out: []u8,
     offset: usize,
+    truncated: *bool,
 ) !usize {
     var encoded: [4]u8 = undefined;
     const len = std.unicode.utf8Encode(codepoint, &encoded) catch return error.MalformedToken;
-    if (write_output) {
-        if (len > out.len - offset) return error.NoSpaceLeft;
-        @memcpy(out[offset..][0..len], encoded[0..len]);
+    switch (mode) {
+        .none => return offset + len,
+        .strict => {
+            if (len > out.len - offset) return error.NoSpaceLeft;
+            @memcpy(out[offset..][0..len], encoded[0..len]);
+            return offset + len;
+        },
+        .prefix => {
+            if (!truncated.* and len <= out.len - offset) {
+                @memcpy(out[offset..][0..len], encoded[0..len]);
+                return offset + len;
+            }
+            truncated.* = true;
+            return offset;
+        },
     }
-    return offset + len;
 }
 
 fn hexNibble(c: u8) ?u8 {
@@ -237,12 +280,13 @@ pub fn startsXEscape(src: []const u8, i: usize) bool {
 }
 
 fn processXEscape(
-    comptime write_output: bool,
+    comptime mode: OutputMode,
     src: []const u8,
     index: *usize,
     is_ucs2: bool,
     out: []u8,
     oi: usize,
+    truncated: *bool,
     poll: anytype,
 ) PayloadError(@TypeOf(poll))!usize {
     const hex_len: usize = if (is_ucs2) 4 else 8;
@@ -279,7 +323,7 @@ fn processXEscape(
         } else {
             codepoint = std.math.cast(u21, code) orelse return error.MalformedToken;
         }
-        oi_local = try appendCodepoint(write_output, codepoint, out, oi_local);
+        oi_local = try appendCodepoint(mode, codepoint, out, oi_local, truncated);
     }
 }
 

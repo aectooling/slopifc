@@ -207,6 +207,7 @@ def _configure() -> None:
     for name, arguments, result in (
         ("file_count", [_c_void], _c_u64),
         ("python_file_schema", [_c_void, holder], None),
+        ("python_file_schema_bytes", [_c_void, ctypes.POINTER(ctypes.c_size_t)], _c_void),
         ("file_by_id", [_c_void, _c_u64], _c_u64),
         ("file_entity_ids", [_c_void, _c_u64, ids, ctypes.c_size_t], ctypes.c_size_t),
         ("python_is_entity_type", [_c_charptr], ctypes.c_bool),
@@ -586,7 +587,11 @@ class File:
 
     @property
     def schema(self) -> str:
-        return _take_string(_short.slopifc_python_file_schema, self._open()) or ""
+        length = ctypes.c_size_t(0)
+        ptr = _short.slopifc_python_file_schema_bytes(self._open(), ctypes.byref(length))
+        if not ptr or length.value == 0:
+            return ""
+        return ctypes.string_at(ptr, length.value).decode("utf-8", "surrogateescape")
 
     @property
     def schema_name(self) -> str:

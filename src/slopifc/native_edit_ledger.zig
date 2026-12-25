@@ -116,7 +116,19 @@ pub fn recordArguments(s: Allocator, raw: []const u8) ![]const []const u8 {
         }
         if (quote != 0) {
             if (char == quote) {
-                if (next == quote) i += 1 else quote = 0;
+                if (quote == '\'') {
+                    var peek = i + 1;
+                    while (peek < raw.len and (raw[peek] == '\r' or raw[peek] == '\n')) : (peek += 1) {}
+                    if (peek < raw.len and raw[peek] == '\'') {
+                        i = peek;
+                        continue;
+                    }
+                    quote = 0;
+                } else if (next == quote) {
+                    i += 1;
+                } else {
+                    quote = 0;
+                }
             }
             continue;
         }
@@ -205,9 +217,22 @@ fn hexRun(raw: []const u8, start: usize, width: usize) usize {
 const page_ff = [8]u21{ 0x02D9, 0x02D9, 0x02D9, 0x045F, 0, 0, 0, 0x00FF };
 
 /// TS stepString: STEP literal (with its quotes) to UTF-16 code units,
-/// including lone surrogates from `\X2\`.
+/// including lone surrogates from `\X2\`. Per ISO 10303-21 §5.2/§5.6/Clause 13,
+/// raw CR/LF octets inside the literal are stripped before interpreting escapes
+/// and `\N\`/`\F\` printer directives are dropped.
 fn stepString(s: Allocator, raw: []const u8) ![]const u16 {
-    const body = if (raw.len >= 2) raw[1 .. raw.len - 1] else "";
+    const raw_body = if (raw.len >= 2) raw[1 .. raw.len - 1] else "";
+    const body = if (std.mem.indexOfAny(u8, raw_body, "\r\n") != null) blk: {
+        const cleaned = try s.alloc(u8, raw_body.len);
+        var oi: usize = 0;
+        for (raw_body) |b| {
+            if (b != '\r' and b != '\n') {
+                cleaned[oi] = b;
+                oi += 1;
+            }
+        }
+        break :blk cleaned[0..oi];
+    } else raw_body;
     var out: std.ArrayList(u16) = .empty;
     var page: u8 = 'A';
     var i: usize = 0;
@@ -216,6 +241,10 @@ fn stepString(s: Allocator, raw: []const u8) ![]const u16 {
         if (std.mem.startsWith(u8, rest, "''")) {
             try out.append(s, '\'');
             i += 2;
+            continue;
+        }
+        if (rest.len >= 3 and rest[0] == '\\' and (rest[1] == 'N' or rest[1] == 'F') and rest[2] == '\\') {
+            i += 3;
             continue;
         }
         if (std.mem.startsWith(u8, rest, "\\X2\\") or std.mem.startsWith(u8, rest, "\\X4\\")) {
