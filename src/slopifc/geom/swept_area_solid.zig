@@ -16,6 +16,8 @@ const curves = @import("../analytic/curves.zig");
 const types = @import("../analytic/types.zig");
 const nurbs = @import("nurbs.zig");
 const pure_mesh = @import("pure_mesh.zig");
+const spatial_holes = @import("spatial_holes.zig");
+const wall_check = @import("wall_check.zig");
 const Spline = @import("trimmed_surface.zig").Spline;
 const tax = @import("taxonomy.zig");
 const units = @import("../units.zig");
@@ -505,35 +507,524 @@ pub noinline fn build(file: *const File, a: A, item: Entity, quality: ?Quality, 
     const stations = loft.stations.items;
     const n = section.points.len;
     if (n > max_vertices / stations.len) return error.GeometryTooLarge;
-    const verts = try a.alloc(V, n * stations.len);
-    for (stations, 0..) |station, i| try outline(station, section, verts[i * n ..][0..n]);
-    var tris: std.ArrayListUnmanaged([3]u32) = .empty;
+    var verts: std.ArrayListUnmanaged(V) = .empty;
+    try verts.ensureTotalCapacity(a, n * stations.len);
+    verts.items.len = n * stations.len;
+    for (stations, 0..) |station, i| try outline(station, section, verts.items[i * n ..][0..n]);
+
     const spans = if (loft.closed) stations.len else stations.len - 1;
-    try tris.ensureTotalCapacity(a, 2 * n * spans + 2 * section.caps.len);
+    const span_deltas = try a.alloc(f64, spans);
+    defer a.free(span_deltas);
+    const span_uniform = try a.alloc(f64, spans);
+    defer a.free(span_uniform);
+    const span_sagitta = try a.alloc(f64, spans);
+    defer a.free(span_sagitta);
+    const span_must_check = try a.alloc(bool, spans);
+    defer a.free(span_must_check);
+    var max_span_sagitta: f64 = 0;
     for (0..spans) |i| {
         const from: u32 = @intCast(i * n);
-        const to: u32 = @intCast((i + 1) % stations.len * n);
+        const next_station = (i + 1) % stations.len;
+        const to: u32 = @intCast(next_station * n);
+        var parallel_delta: f64 = 0;
+        var uniform_delta: f64 = 0;
+        var max_sagitta: f64 = 0;
         var first: usize = 0;
-        for (section.ends) |end| {
+        for (section.ends, 0..) |end, ring_idx| {
+            const is_hole = ring_idx != 0;
             for (first..end) |k| {
                 const j: u32 = @intCast(k);
                 const next: u32 = @intCast(if (k + 1 == end) first else k + 1);
                 // A section that reaches past a bend's centre runs backwards.
-                if (!(vec.dot(vec.sub(verts[to + j], verts[from + j]), stations[i].out.z) > 0)) return unsupported;
-                tris.appendAssumeCapacity(.{ from + j, from + next, to + next });
-                tris.appendAssumeCapacity(.{ from + j, to + next, to + j });
+                if (!(vec.dot(vec.sub(verts.items[to + j], verts.items[from + j]), stations[i].out.z) > 0)) return unsupported;
+                const a0 = verts.items[from + j];
+                const b0 = verts.items[from + next];
+                const d1 = verts.items[to + next];
+                const e1 = verts.items[to + j];
+                const q = quadVolumeDiff(a0, b0, d1, e1);
+                parallel_delta += if (is_hole) -q else q;
+                uniform_delta += q;
+                max_sagitta = @max(max_sagitta, quadSagitta(a0, b0, d1, e1));
             }
             first = end;
         }
+        span_deltas[i] = parallel_delta;
+        span_uniform[i] = uniform_delta;
+        span_sagitta[i] = max_sagitta;
+        max_span_sagitta = @max(max_span_sagitta, max_sagitta);
+        const s0 = stations[i];
+        const s1 = stations[next_station];
+        const unmitred = vec.dot(s0.in.z, s0.out.z) > 1.0 - 1e-12 and vec.dot(s1.in.z, s1.out.z) > 1.0 - 1e-12;
+        const turn = s0.out.turn(s1.in);
+        const span_len = vec.distance(s0.point, s1.point);
+        span_must_check[i] = !unmitred or turn >= 0.25 or span_len <= 2.0 * section.reach * @sin(turn * 0.5);
+    }
+
+    const min_clearance: f64 = if (max_span_sagitta == 0)
+        std.math.inf(f64)
+    else
+        try sectionMinClearance(a, section, 4.0 * max_span_sagitta);
+
+    var tris: std.ArrayListUnmanaged([3]u32) = .empty;
+    try tris.ensureTotalCapacity(a, 2 * n * spans + 2 * section.caps.len);
+    const scratch_tris = try a.alloc([3]u32, 2 * n);
+    defer a.free(scratch_tris);
+    var leaves: std.ArrayListUnmanaged(LeafSpan) = .empty;
+    defer leaves.deinit(a);
+    try leaves.ensureTotalCapacity(a, spans);
+    var emitter = SpanEmitter{
+        .a = a,
+        .work = work,
+        .section = section,
+        .verts = &verts,
+        .tris = &tris,
+        .scratch_tris = scratch_tris,
+        .leaves = &leaves,
+        .min_clearance = min_clearance,
+    };
+
+    var refined_any = false;
+    for (0..spans) |i| {
+        const from: u32 = @intCast(i * n);
+        const to: u32 = @intCast((i + 1) % stations.len * n);
+        const need_check = span_sagitta[i] > 0 and (span_must_check[i] or 4.0 * span_sagitta[i] >= min_clearance);
+        if (!need_check) {
+            try leaves.append(a, .{
+                .from = from,
+                .to = to,
+                .delta = span_deltas[i],
+                .force_check = span_must_check[i],
+                .depth = 0,
+                .kind = .both_safe,
+            });
+            continue;
+        }
+        const along = vec.sub(verts.items[to], verts.items[from]);
+        const pos_ok = try emitter.modePasses(from, to, .{ .outer_alt = false, .hole_alt = true, .delta = span_deltas[i] }, along);
+        const neg_ok = try emitter.modePasses(from, to, .{ .outer_alt = true, .hole_alt = false, .delta = -span_deltas[i] }, along);
+        if (pos_ok and neg_ok) {
+            try leaves.append(a, .{
+                .from = from,
+                .to = to,
+                .delta = span_deltas[i],
+                .force_check = span_must_check[i],
+                .depth = 0,
+                .kind = .both_safe,
+            });
+            continue;
+        }
+        refined_any = true;
+        if (verts.items.len + n <= max_vertices) {
+            const mid: u32 = @intCast(verts.items.len);
+            const ring = try verts.addManyAsSlice(a, n);
+            for (ring, 0..) |*dst, k| {
+                dst.* = vec.scale(vec.add(verts.items[from + k], verts.items[to + k]), 0.5);
+            }
+            try emitter.collectBisected(from, mid, span_must_check[i], 1);
+            try emitter.collectBisected(mid, to, span_must_check[i], 1);
+            continue;
+        }
+        try emitter.appendFixedLeaf(from, to, span_must_check[i], 0, pos_ok, neg_ok, span_deltas[i], span_uniform[i], along);
+    }
+
+    var flips: std.ArrayListUnmanaged(bool) = .empty;
+    defer flips.deinit(a);
+    try flips.resize(a, leaves.items.len);
+    var balance = try balanceLeaves(a, leaves.items, flips.items);
+    if (refined_any) {
+        var total_abs: f64 = 0;
+        for (leaves.items) |leaf| total_abs += @abs(leaf.delta);
+        var extra_splits: usize = 0;
+        while (extra_splits < 8 and verts.items.len + n <= max_vertices) : (extra_splits += 1) {
+            if (!(@abs(balance.bias) > 1e-9 * total_abs + @abs(balance.fixed_bias))) break;
+            var best_idx: ?usize = null;
+            var best_abs: f64 = 0;
+            for (leaves.items, 0..) |leaf, idx| {
+                if (leaf.kind != .both_safe or leaf.depth != 0) continue;
+                const ad = @abs(leaf.delta);
+                if (ad > best_abs) {
+                    best_abs = ad;
+                    best_idx = idx;
+                }
+            }
+            const idx = best_idx orelse break;
+            if (!(best_abs > 0)) break;
+            const leaf = leaves.items[idx];
+            const mid: u32 = @intCast(verts.items.len);
+            const ring = try verts.addManyAsSlice(a, n);
+            for (ring, 0..) |*dst, k| {
+                dst.* = vec.scale(vec.add(verts.items[leaf.from + k], verts.items[leaf.to + k]), 0.5);
+            }
+            _ = leaves.swapRemove(idx);
+            try emitter.collectBisected(leaf.from, mid, leaf.force_check, 1);
+            try emitter.collectBisected(mid, leaf.to, leaf.force_check, 1);
+            try flips.resize(a, leaves.items.len);
+            balance = try balanceLeaves(a, leaves.items, flips.items);
+        }
+    }
+
+    for (leaves.items, flips.items) |leaf, flip| {
+        const mode: StripMode = switch (leaf.kind) {
+            .both_safe => .{ .outer_alt = flip, .hole_alt = !flip, .delta = if (flip) -leaf.delta else leaf.delta },
+            .fixed_pos => .{ .outer_alt = false, .hole_alt = true, .delta = leaf.delta },
+            .fixed_neg => .{ .outer_alt = true, .hole_alt = false, .delta = leaf.delta },
+            .fixed_u0 => .{ .outer_alt = false, .hole_alt = false, .delta = leaf.delta },
+            .fixed_u1 => .{ .outer_alt = true, .hole_alt = true, .delta = leaf.delta },
+        };
+        try emitter.emitMode(leaf.from, leaf.to, mode);
     }
     if (!loft.closed) {
+        try tris.ensureUnusedCapacity(a, 2 * section.caps.len);
         const last: u32 = @intCast((stations.len - 1) * n);
         for (section.caps) |t| tris.appendAssumeCapacity(.{ t[0], t[2], t[1] });
         for (section.caps) |t| tris.appendAssumeCapacity(.{ last + t[0], last + t[1], last + t[2] });
     }
-    for (verts) |*p| p.* = position.transformPoint(p.*);
-    return .{ .verts = verts, .tris = tris.items, .verts_are_welded = true };
+    for (verts.items) |*p| p.* = position.transformPoint(p.*);
+    return .{ .verts = verts.items, .tris = tris.items, .verts_are_welded = true };
 }
+
+/// 6 * (V(a, b, d) + V(a, d, e) - V(a, b, e) - V(b, d, e)).
+/// Positive when diagonal a-d encloses more signed volume than diagonal b-e.
+fn quadVolumeDiff(a: V, b: V, d: V, e: V) f64 {
+    return vec.dot(vec.cross(vec.sub(d, a), vec.sub(b, a)), vec.sub(e, a));
+}
+
+/// Exact maximum Euclidean deviation between a triangulated quad and its bilinear ruled surface.
+fn quadSagitta(a: V, b: V, d: V, e: V) f64 {
+    const ad = vec.add(a, d);
+    const be = vec.add(b, e);
+    return 0.25 * vec.length(vec.sub(ad, be));
+}
+
+const LeafSpan = struct {
+    from: u32,
+    to: u32,
+    delta: f64,
+    force_check: bool,
+    depth: u8,
+    kind: enum { both_safe, fixed_pos, fixed_neg, fixed_u0, fixed_u1 },
+};
+
+const BalanceResult = struct { bias: f64, fixed_bias: f64 };
+
+fn balanceLeaves(a: A, leaves: []const LeafSpan, flips: []bool) !BalanceResult {
+    @memset(flips, false);
+    var fixed_bias: f64 = 0;
+    var count: usize = 0;
+    for (leaves) |leaf| {
+        if (leaf.kind == .both_safe) {
+            count += 1;
+        } else {
+            fixed_bias += leaf.delta;
+        }
+    }
+    if (count == 0) return .{ .bias = fixed_bias, .fixed_bias = fixed_bias };
+    const order = try a.alloc(usize, count);
+    defer a.free(order);
+    var out: usize = 0;
+    for (leaves, 0..) |leaf, i| if (leaf.kind == .both_safe) {
+        order[out] = i;
+        out += 1;
+    };
+    std.sort.pdq(usize, order, leaves, struct {
+        fn less(ls: []const LeafSpan, lhs: usize, rhs: usize) bool {
+            const al = @abs(ls[lhs].delta);
+            const ar = @abs(ls[rhs].delta);
+            if (al != ar) return al > ar;
+            return lhs < rhs;
+        }
+    }.less);
+    var bias: f64 = fixed_bias;
+    for (order) |idx| {
+        const d = leaves[idx].delta;
+        const flip = bias * d > 0;
+        flips[idx] = flip;
+        bias += if (flip) -d else d;
+    }
+    return .{ .bias = bias, .fixed_bias = fixed_bias };
+}
+
+fn pointSegmentDistSq2(p: P, a: P, b: P) f64 {
+    const abx = b[0] - a[0];
+    const aby = b[1] - a[1];
+    const len2 = abx * abx + aby * aby;
+    const t = if (len2 > 0) std.math.clamp(((p[0] - a[0]) * abx + (p[1] - a[1]) * aby) / len2, 0, 1) else 0;
+    const dx = p[0] - (a[0] + t * abx);
+    const dy = p[1] - (a[1] + t * aby);
+    return dx * dx + dy * dy;
+}
+
+fn segmentDistSq2(a: P, b: P, c: P, d: P) f64 {
+    return @min(
+        @min(pointSegmentDistSq2(a, c, d), pointSegmentDistSq2(b, c, d)),
+        @min(pointSegmentDistSq2(c, a, b), pointSegmentDistSq2(d, a, b)),
+    );
+}
+
+/// Minimum 2D clearance of `section` (across both acute adjacent corners and
+/// non-adjacent edges) if at most `threshold`; otherwise returns +inf so
+/// callers can safely skip wall_check.
+fn sectionMinClearance(a: A, section: Section, threshold: f64) !f64 {
+    const n = section.points.len;
+    const next_idx = try a.alloc(u32, n);
+    defer a.free(next_idx);
+    const thresh2 = threshold * threshold;
+    var min_d2 = std.math.inf(f64);
+    var first: usize = 0;
+    for (section.ends) |end| {
+        for (first..end) |k| {
+            const prev = if (k == first) end - 1 else k - 1;
+            const next = if (k + 1 == end) first else k + 1;
+            next_idx[k] = @intCast(next);
+            const p = section.points[k];
+            const pp = section.points[prev];
+            const pn = section.points[next];
+            const ux = pp[0] - p[0];
+            const uy = pp[1] - p[1];
+            const wx = pn[0] - p[0];
+            const wy = pn[1] - p[1];
+            if (ux * wx + uy * wy > 0) {
+                const d2 = @min(pointSegmentDistSq2(pp, p, pn), pointSegmentDistSq2(pn, p, pp));
+                if (d2 < min_d2) min_d2 = d2;
+            }
+        }
+        first = end;
+    }
+    if (min_d2 == 0) return 0;
+    if (n <= 128) {
+        for (0..n) |i| {
+            const ni = next_idx[i];
+            const pa = section.points[i];
+            const pb = section.points[ni];
+            for (i + 1..n) |j| {
+                const nj = next_idx[j];
+                if (ni == j or nj == i) continue;
+                const d2 = segmentDistSq2(pa, pb, section.points[j], section.points[nj]);
+                if (d2 < min_d2) min_d2 = d2;
+            }
+        }
+        return if (min_d2 <= thresh2) @sqrt(min_d2) else std.math.inf(f64);
+    }
+    const items = try a.alloc(spatial_holes.Bvh2D.Item, n);
+    defer a.free(items);
+    for (0..n) |i| {
+        const pa = section.points[i];
+        const pb = section.points[next_idx[i]];
+        var box: spatial_holes.Bounds = .{};
+        box.include(pa);
+        box.include(pb);
+        items[i] = .{ .bounds = box, .id = @intCast(i), .centroid = .{ (pa[0] + pb[0]) * 0.5, (pa[1] + pb[1]) * 0.5 } };
+    }
+    var bvh = try spatial_holes.Bvh2D.build(a, items);
+    defer bvh.deinit(a);
+    const Ctx = struct {
+        pts: []const P,
+        next: []const u32,
+        i: usize,
+        ni: usize,
+        pa: P,
+        pb: P,
+        min_d2: f64,
+    };
+    var ctx = Ctx{ .pts = section.points, .next = next_idx, .i = 0, .ni = 0, .pa = .{ 0, 0 }, .pb = .{ 0, 0 }, .min_d2 = min_d2 };
+    for (0..n) |i| {
+        const ni = next_idx[i];
+        const pa = section.points[i];
+        const pb = section.points[ni];
+        var qbox: spatial_holes.Bounds = .{};
+        qbox.include(pa);
+        qbox.include(pb);
+        ctx.i = i;
+        ctx.ni = ni;
+        ctx.pa = pa;
+        ctx.pb = pb;
+        const radius = if (ctx.min_d2 < thresh2) @sqrt(ctx.min_d2) else threshold;
+        bvh.queryBounds(qbox, radius, &ctx, struct {
+            fn visit(c: *Ctx, j_u32: u32) bool {
+                const j: usize = j_u32;
+                if (j <= c.i) return true;
+                const nj = c.next[j];
+                if (c.ni == j or nj == c.i) return true;
+                const d2 = segmentDistSq2(c.pa, c.pb, c.pts[j], c.pts[nj]);
+                if (d2 < c.min_d2) c.min_d2 = d2;
+                return true;
+            }
+        }.visit);
+    }
+    return if (ctx.min_d2 <= thresh2) @sqrt(ctx.min_d2) else std.math.inf(f64);
+}
+
+const StripMode = struct { outer_alt: bool, hole_alt: bool, delta: f64 };
+
+const SpanEmitter = struct {
+    const max_bisect_depth = 8;
+
+    a: A,
+    work: *Work,
+    section: Section,
+    verts: *std.ArrayListUnmanaged(V),
+    tris: *std.ArrayListUnmanaged([3]u32),
+    scratch_tris: [][3]u32,
+    leaves: *std.ArrayListUnmanaged(LeafSpan),
+    min_clearance: f64,
+
+    fn fillMode(self: *const SpanEmitter, out: [][3]u32, from: u32, to: u32, mode: StripMode) void {
+        var idx: usize = 0;
+        var first: usize = 0;
+        for (self.section.ends, 0..) |end, ring_idx| {
+            const use_alt = if (ring_idx == 0) mode.outer_alt else mode.hole_alt;
+            for (first..end) |k| {
+                const j: u32 = @intCast(k);
+                const next: u32 = @intCast(if (k + 1 == end) first else k + 1);
+                if (!use_alt) {
+                    out[idx] = .{ from + j, from + next, to + next };
+                    out[idx + 1] = .{ from + j, to + next, to + j };
+                } else {
+                    out[idx] = .{ from + j, from + next, to + j };
+                    out[idx + 1] = .{ from + next, to + next, to + j };
+                }
+                idx += 2;
+            }
+            first = end;
+        }
+    }
+
+    fn emitMode(self: *SpanEmitter, from: u32, to: u32, mode: StripMode) Error!void {
+        const dst = try self.tris.addManyAsSlice(self.a, 2 * self.section.points.len);
+        self.fillMode(dst, from, to, mode);
+    }
+
+    fn modePasses(self: *SpanEmitter, from: u32, to: u32, mode: StripMode, along: V) Error!bool {
+        self.fillMode(self.scratch_tris, from, to, mode);
+        try self.work.spend(self.scratch_tris.len);
+        const crosses = wall_check.cross(self.a, self.verts.items, self.scratch_tris, along) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return unsupported,
+        };
+        return !crosses;
+    }
+
+    fn appendFixedLeaf(
+        self: *SpanEmitter,
+        from: u32,
+        to: u32,
+        force_check: bool,
+        depth: usize,
+        pos_ok: bool,
+        neg_ok: bool,
+        parallel_delta: f64,
+        uniform_delta: f64,
+        along: V,
+    ) Error!void {
+        if (pos_ok) {
+            try self.leaves.append(self.a, .{
+                .from = from,
+                .to = to,
+                .delta = parallel_delta,
+                .force_check = force_check,
+                .depth = @intCast(depth),
+                .kind = .fixed_pos,
+            });
+            return;
+        }
+        if (neg_ok) {
+            try self.leaves.append(self.a, .{
+                .from = from,
+                .to = to,
+                .delta = -parallel_delta,
+                .force_check = force_check,
+                .depth = @intCast(depth),
+                .kind = .fixed_neg,
+            });
+            return;
+        }
+        if (self.section.ends.len > 1) {
+            if (try self.modePasses(from, to, .{ .outer_alt = false, .hole_alt = false, .delta = uniform_delta }, along)) {
+                try self.leaves.append(self.a, .{
+                    .from = from,
+                    .to = to,
+                    .delta = uniform_delta,
+                    .force_check = force_check,
+                    .depth = @intCast(depth),
+                    .kind = .fixed_u0,
+                });
+                return;
+            }
+            if (try self.modePasses(from, to, .{ .outer_alt = true, .hole_alt = true, .delta = -uniform_delta }, along)) {
+                try self.leaves.append(self.a, .{
+                    .from = from,
+                    .to = to,
+                    .delta = -uniform_delta,
+                    .force_check = force_check,
+                    .depth = @intCast(depth),
+                    .kind = .fixed_u1,
+                });
+                return;
+            }
+        }
+        return unsupported;
+    }
+
+    fn collectBisected(self: *SpanEmitter, from: u32, to: u32, force_check: bool, depth: usize) Error!void {
+        const n = self.section.points.len;
+        var parallel_delta: f64 = 0;
+        var uniform_delta: f64 = 0;
+        var max_sagitta: f64 = 0;
+        var first: usize = 0;
+        for (self.section.ends, 0..) |end, ring_idx| {
+            const is_hole = ring_idx != 0;
+            for (first..end) |k| {
+                const j: u32 = @intCast(k);
+                const next: u32 = @intCast(if (k + 1 == end) first else k + 1);
+                const a0 = self.verts.items[from + j];
+                const b0 = self.verts.items[from + next];
+                const d1 = self.verts.items[to + next];
+                const e1 = self.verts.items[to + j];
+                const q = quadVolumeDiff(a0, b0, d1, e1);
+                parallel_delta += if (is_hole) -q else q;
+                uniform_delta += q;
+                max_sagitta = @max(max_sagitta, quadSagitta(a0, b0, d1, e1));
+            }
+            first = end;
+        }
+        const need_check = max_sagitta > 0 and (force_check or 4.0 * max_sagitta >= self.min_clearance);
+        if (!need_check) {
+            try self.leaves.append(self.a, .{
+                .from = from,
+                .to = to,
+                .delta = parallel_delta,
+                .force_check = force_check,
+                .depth = @intCast(depth),
+                .kind = .both_safe,
+            });
+            return;
+        }
+        const along = vec.sub(self.verts.items[to], self.verts.items[from]);
+        const pos_ok = try self.modePasses(from, to, .{ .outer_alt = false, .hole_alt = true, .delta = parallel_delta }, along);
+        const neg_ok = try self.modePasses(from, to, .{ .outer_alt = true, .hole_alt = false, .delta = -parallel_delta }, along);
+        if (pos_ok and neg_ok) {
+            try self.leaves.append(self.a, .{
+                .from = from,
+                .to = to,
+                .delta = parallel_delta,
+                .force_check = force_check,
+                .depth = @intCast(depth),
+                .kind = .both_safe,
+            });
+            return;
+        }
+        if (depth < max_bisect_depth and self.verts.items.len + n <= max_vertices) {
+            const mid: u32 = @intCast(self.verts.items.len);
+            const ring = try self.verts.addManyAsSlice(self.a, n);
+            for (ring, 0..) |*dst, k| {
+                dst.* = vec.scale(vec.add(self.verts.items[from + k], self.verts.items[to + k]), 0.5);
+            }
+            try self.collectBisected(from, mid, force_check, depth + 1);
+            return self.collectBisected(mid, to, force_check, depth + 1);
+        }
+        return self.appendFixedLeaf(from, to, force_check, depth, pos_ok, neg_ok, parallel_delta, uniform_delta, along);
+    }
+};
 
 /// Extend the section along both tangents of a station to its bisector plane.
 fn outline(station: Station, section: Section, out: []V) Error!void {
@@ -1038,4 +1529,252 @@ test "swept areas follow every directrix, trim and reference with a closed secti
     const token = @import("work.zig").Cancellation.init(1);
     var cancelled = Work{ .cancellation = &token };
     try testing.expectError(error.GeometryTooLarge, build(&file, a, file.byId(133).?, fine, &cancelled));
+}
+
+test "twisted surface-curve and fixed-reference sweeps alternate quad diagonals for accurate volume (#280)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const long: f64 = 5.0;
+    const wide: f64 = 0.08;
+    const thick: f64 = 0.05;
+    const expected_vol = long * wide * thick;
+    const default_quality = Quality{ .chord_error = 5e-4, .max_angle = 0.35, .max_segments = 4096 };
+    for ([_]f64{ 20.0, -20.0 }) |degrees| {
+        for ([_]usize{ 4, 12, 36 }) |pieces| {
+            var buf: std.ArrayListUnmanaged(u8) = .empty;
+            try buf.appendSlice(
+                a,
+                "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('ViewDefinition [CoordinationView]'),'2;1');\n" ++
+                    "FILE_NAME('twist.ifc','2026-01-01T00:00:00',(''),(''),'','','');\n" ++
+                    "FILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n" ++
+                    "#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n" ++
+                    "#2=IFCSIUNIT(*,.PLANEANGLEUNIT.,$,.RADIAN.);\n" ++
+                    "#3=IFCUNITASSIGNMENT((#1,#2));\n" ++
+                    "#4=IFCPROJECT('p',$,$,$,$,$,$,$,#3);\n" ++
+                    "#5=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.05,0.08);\n",
+            );
+            var next_id: usize = 10;
+            const curve_pts = try a.alloc(usize, pieces + 1);
+            const surf_lo = try a.alloc(usize, pieces + 1);
+            const surf_hi = try a.alloc(usize, pieces + 1);
+            for (0..pieces + 1) |k| {
+                const frac = @as(f64, @floatFromInt(k)) / @as(f64, @floatFromInt(pieces));
+                const angle = degrees * std.math.pi / 180.0 * frac;
+                const x = long * frac;
+                const cy = @cos(angle);
+                const sy = @sin(angle);
+                curve_pts[k] = next_id;
+                try buf.print(a, "#{d}=IFCCARTESIANPOINT(({d:.9},0.,0.));\n", .{ next_id, x });
+                next_id += 1;
+                surf_hi[k] = next_id;
+                try buf.print(a, "#{d}=IFCCARTESIANPOINT(({d:.9},{d:.9},{d:.9}));\n", .{ next_id, x, (wide / 2) * cy, (wide / 2) * sy });
+                next_id += 1;
+                surf_lo[k] = next_id;
+                try buf.print(a, "#{d}=IFCCARTESIANPOINT(({d:.9},{d:.9},{d:.9}));\n", .{ next_id, x, -(wide / 2) * cy, -(wide / 2) * sy });
+                next_id += 1;
+            }
+            const curve_id = next_id;
+            next_id += 1;
+            try buf.print(a, "#{d}=IFCBSPLINECURVEWITHKNOTS(1,(", .{curve_id});
+            for (curve_pts, 0..) |id, k| {
+                if (k != 0) try buf.append(a, ',');
+                try buf.print(a, "#{d}", .{id});
+            }
+            try buf.appendSlice(a, "),.UNSPECIFIED.,.F.,.F.,(2");
+            for (1..pieces) |_| try buf.appendSlice(a, ",1");
+            try buf.appendSlice(a, ",2),(0.");
+            for (1..pieces + 1) |k| try buf.print(a, ",{d}.", .{k});
+            try buf.appendSlice(a, "),.UNSPECIFIED.);\n");
+
+            const surf_id = next_id;
+            next_id += 1;
+            try buf.print(a, "#{d}=IFCBSPLINESURFACEWITHKNOTS(1,1,(", .{surf_id});
+            for (0..pieces + 1) |k| {
+                if (k != 0) try buf.append(a, ',');
+                try buf.print(a, "(#{d},#{d})", .{ surf_hi[k], surf_lo[k] });
+            }
+            try buf.appendSlice(a, "),.UNSPECIFIED.,.F.,.F.,.F.,(2");
+            for (1..pieces) |_| try buf.appendSlice(a, ",1");
+            try buf.appendSlice(a, ",2),(2,2),(0.");
+            for (1..pieces + 1) |k| try buf.print(a, ",{d}.", .{k});
+            try buf.appendSlice(a, "),(0.,1.),.UNSPECIFIED.);\n");
+
+            const solid_id = next_id;
+            try buf.print(a, "#{d}=IFCSURFACECURVESWEPTAREASOLID(#5,$,#{d},$,$,#{d});\nENDSEC;\nEND-ISO-10303-21;\n", .{ solid_id, curve_id, surf_id });
+
+            var file = try @import("../parser/parser.zig").parseBytes(testing.allocator, buf.items, "twist.ifc");
+            defer file.deinit();
+            var work: Work = .{};
+            const solid = try build(&file, a, file.byId(solid_id).?, default_quality, &work);
+            const metrics = try closed_mesh.measure(a, solid);
+            // Zero extra triangles: 2 triangles per side quad + 2 per end cap.
+            try testing.expectEqual(2 * solid.verts.len - 4, solid.tris.len);
+            const rel_err = @abs(metrics.volume - expected_vol) / expected_vol;
+            try testing.expect(rel_err < 1e-4);
+        }
+    }
+
+    // Fixed-reference sweep along a 3D twisting curve (quarter-turn helix)
+    // stays watertight with accurate volume.
+    const helix_text = @import("../testing/step_fixture.zig").document("IFC4", &.{
+        "#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);",
+        "#2=IFCSIUNIT(*,.PLANEANGLEUNIT.,$,.RADIAN.);",
+        "#3=IFCUNITASSIGNMENT((#1,#2));",
+        "#4=IFCPROJECT('p',$,$,$,$,$,$,$,#3);",
+        "#5=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.05,0.08);",
+        "#6=IFCDIRECTION((0.,0.,1.));",
+        "#10=IFCCARTESIANPOINT((1.,0.,0.));",
+        "#11=IFCCARTESIANPOINT((1.,0.55228475,0.33333333));",
+        "#12=IFCCARTESIANPOINT((0.55228475,1.,0.66666667));",
+        "#13=IFCCARTESIANPOINT((0.,1.,1.));",
+        "#14=IFCBSPLINECURVEWITHKNOTS(3,(#10,#11,#12,#13),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.);",
+        "#15=IFCFIXEDREFERENCESWEPTAREASOLID(#5,$,#14,$,$,#6);",
+    });
+    var helix_file = try @import("../parser/parser.zig").parseBytes(testing.allocator, helix_text, "helix.ifc");
+    defer helix_file.deinit();
+    var work: Work = .{};
+    const helix_solid = try build(&helix_file, a, helix_file.byId(15).?, fine, &work);
+    const helix_metrics = try closed_mesh.measure(a, helix_solid);
+    try testing.expectEqual(2 * helix_solid.verts.len - 4, helix_solid.tris.len);
+    const path = try Path.read(&helix_file, a, &work, helix_file.byId(14).?);
+    const arc_len = try path.pieces.items[0].length(&work, 1.0);
+    try testing.expectApproxEqRel(arc_len * wide * thick, helix_metrics.volume, 5e-4);
+}
+
+test "hollow and reversing twisted sweeps avoid wall intersections and fold amplification (#280)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const long: f64 = 5.0;
+    const wide: f64 = 0.08;
+    const thick: f64 = 0.05;
+    const default_quality = Quality{ .chord_error = 5e-4, .max_angle = 0.35, .max_segments = 4096 };
+
+    const Helper = struct {
+        fn run(alloc: A, angles: []const f64, wall_t: ?f64, quality: Quality) !tax.Faceted {
+            const pieces = angles.len - 1;
+            var buf: std.ArrayListUnmanaged(u8) = .empty;
+            try buf.appendSlice(
+                alloc,
+                "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('ViewDefinition [CoordinationView]'),'2;1');\n" ++
+                    "FILE_NAME('twist.ifc','2026-01-01T00:00:00',(''),(''),'','','');\n" ++
+                    "FILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n" ++
+                    "#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n" ++
+                    "#2=IFCSIUNIT(*,.PLANEANGLEUNIT.,$,.RADIAN.);\n" ++
+                    "#3=IFCUNITASSIGNMENT((#1,#2));\n" ++
+                    "#4=IFCPROJECT('p',$,$,$,$,$,$,$,#3);\n",
+            );
+            if (wall_t) |t| {
+                try buf.print(alloc, "#5=IFCRECTANGLEHOLLOWPROFILEDEF(.AREA.,$,$,0.05,0.08,{d:.6},$,$);\n", .{t});
+            } else {
+                try buf.appendSlice(alloc, "#5=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.05,0.08);\n");
+            }
+            var next_id: usize = 10;
+            const curve_pts = try alloc.alloc(usize, pieces + 1);
+            const surf_lo = try alloc.alloc(usize, pieces + 1);
+            const surf_hi = try alloc.alloc(usize, pieces + 1);
+            for (angles, 0..) |deg, k| {
+                const frac = @as(f64, @floatFromInt(k)) / @as(f64, @floatFromInt(pieces));
+                const angle = deg * std.math.pi / 180.0;
+                const x = long * frac;
+                const cy = @cos(angle);
+                const sy = @sin(angle);
+                curve_pts[k] = next_id;
+                try buf.print(alloc, "#{d}=IFCCARTESIANPOINT(({d:.9},0.,0.));\n", .{ next_id, x });
+                next_id += 1;
+                surf_hi[k] = next_id;
+                try buf.print(alloc, "#{d}=IFCCARTESIANPOINT(({d:.9},{d:.9},{d:.9}));\n", .{ next_id, x, (wide / 2) * cy, (wide / 2) * sy });
+                next_id += 1;
+                surf_lo[k] = next_id;
+                try buf.print(alloc, "#{d}=IFCCARTESIANPOINT(({d:.9},{d:.9},{d:.9}));\n", .{ next_id, x, -(wide / 2) * cy, -(wide / 2) * sy });
+                next_id += 1;
+            }
+            const curve_id = next_id;
+            next_id += 1;
+            try buf.print(alloc, "#{d}=IFCBSPLINECURVEWITHKNOTS(1,(", .{curve_id});
+            for (curve_pts, 0..) |id, k| {
+                if (k != 0) try buf.append(alloc, ',');
+                try buf.print(alloc, "#{d}", .{id});
+            }
+            try buf.appendSlice(alloc, "),.UNSPECIFIED.,.F.,.F.,(2");
+            for (1..pieces) |_| try buf.appendSlice(alloc, ",1");
+            try buf.appendSlice(alloc, ",2),(0.");
+            for (1..pieces + 1) |k| try buf.print(alloc, ",{d}.", .{k});
+            try buf.appendSlice(alloc, "),.UNSPECIFIED.);\n");
+
+            const surf_id = next_id;
+            next_id += 1;
+            try buf.print(alloc, "#{d}=IFCBSPLINESURFACEWITHKNOTS(1,1,(", .{surf_id});
+            for (0..pieces + 1) |k| {
+                if (k != 0) try buf.append(alloc, ',');
+                try buf.print(alloc, "(#{d},#{d})", .{ surf_hi[k], surf_lo[k] });
+            }
+            try buf.appendSlice(alloc, "),.UNSPECIFIED.,.F.,.F.,.F.,(2");
+            for (1..pieces) |_| try buf.appendSlice(alloc, ",1");
+            try buf.appendSlice(alloc, ",2),(2,2),(0.");
+            for (1..pieces + 1) |k| try buf.print(alloc, ",{d}.", .{k});
+            try buf.appendSlice(alloc, "),(0.,1.),.UNSPECIFIED.);\n");
+
+            const solid_id = next_id;
+            try buf.print(alloc, "#{d}=IFCSURFACECURVESWEPTAREASOLID(#5,$,#{d},$,$,#{d});\nENDSEC;\nEND-ISO-10303-21;\n", .{ solid_id, curve_id, surf_id });
+            var file = try @import("../parser/parser.zig").parseBytes(testing.allocator, buf.items, "hollow.ifc");
+            defer file.deinit();
+            var work: Work = .{};
+            return build(&file, alloc, file.byId(solid_id).?, quality, &work);
+        }
+    };
+
+    // 1. 0.3 mm hollow bar twisting +/-20 deg over 36 pieces: zero inner/outer crossings and accurate volume.
+    for ([_]f64{ -20.0, 20.0 }) |deg| {
+        var angles: [37]f64 = undefined;
+        for (&angles, 0..) |*slot, k| slot.* = deg * @as(f64, @floatFromInt(k)) / 36.0;
+        const t = 0.0003;
+        const expected = long * (wide * thick - (wide - 2 * t) * (thick - 2 * t));
+        const solid = try Helper.run(a, &angles, t, default_quality);
+        const metrics = try closed_mesh.measure(a, solid);
+        try testing.expect(@abs(metrics.volume - expected) / expected < 1e-4);
+        // Every span's 16 wall triangles (8 outer + 8 inner) must be intersection-free.
+        const spans = (solid.verts.len / 8) - 1;
+        for (0..spans) |s| {
+            const strip = solid.tris[s * 16 ..][0..16];
+            const along = vec.sub(solid.verts[(s + 1) * 8], solid.verts[s * 8]);
+            try testing.expect(!try wall_check.cross(a, solid.verts, strip, along));
+        }
+    }
+
+    // 2. Reversing twist (0, 1, 0 deg) over 2 pieces: both solid and 1 mm hollow stay near -0.005% error.
+    const rev_angles = [_]f64{ 0.0, 1.0, 0.0 };
+    for ([_]?f64{ null, 0.001 }) |wall_t| {
+        const area = if (wall_t) |t| wide * thick - (wide - 2 * t) * (thick - 2 * t) else wide * thick;
+        const expected = long * area;
+        const solid = try Helper.run(a, &rev_angles, wall_t, default_quality);
+        const metrics = try closed_mesh.measure(a, solid);
+        try testing.expect(@abs(metrics.volume - expected) / expected < 2e-4);
+        if (wall_t != null) {
+            const spans = (solid.verts.len / 8) - 1;
+            for (0..spans) |s| {
+                const strip = solid.tris[s * 16 ..][0..16];
+                const along = vec.sub(solid.verts[(s + 1) * 8], solid.verts[s * 8]);
+                try testing.expect(!try wall_check.cross(a, solid.verts, strip, along));
+            }
+        }
+    }
+
+    // 3. Equal-span reversing twist [0, 0.5, 1, 0] deg via LPT balancing stays < 0.01% error.
+    const rev3_angles = [_]f64{ 0.0, 0.5, 1.0, 0.0 };
+    for ([_]?f64{ null, 0.001 }) |wall_t| {
+        const area = if (wall_t) |t| wide * thick - (wide - 2 * t) * (thick - 2 * t) else wide * thick;
+        const expected = long * area;
+        const solid = try Helper.run(a, &rev3_angles, wall_t, default_quality);
+        const metrics = try closed_mesh.measure(a, solid);
+        try testing.expect(@abs(metrics.volume - expected) / expected < 1e-4);
+    }
+
+    // 4. Acute-corner clearance catches a razor-sharp 0.1 mm x 60 mm solid triangle.
+    const acute_pts = [_]P{ .{ -0.00005, -0.03 }, .{ 0.00005, -0.03 }, .{ 0.0, 0.03 } };
+    const acute_ends = [_]usize{3};
+    const acute_section = Section{ .points = &acute_pts, .ends = &acute_ends, .reach = 0.03, .caps = &.{} };
+    const acute_clearance = try sectionMinClearance(a, acute_section, 0.01);
+    try testing.expect(acute_clearance < 1.1e-4 and acute_clearance > 9.0e-5);
 }

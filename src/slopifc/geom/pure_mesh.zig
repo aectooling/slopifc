@@ -849,12 +849,17 @@ fn cleanLoop(allocator: std.mem.Allocator, input: []const Point3) ![]Point3 {
 /// Keep projected predicates independent of the project unit for small
 /// profiles. Use a common binary scale for all rings so no coordinates are
 /// rounded by the rescaling. Indices still address the original vertices.
-fn conditionProjection(points: []Point2) void {
+fn conditionProjectionFactor(points: []Point2) f64 {
     var extent: f64 = 0;
     for (points) |p| extent = @max(extent, @abs(p[0]), @abs(p[1]));
-    if (!(extent > 0 and extent < 1)) return;
+    if (!(extent > 0 and extent < 1)) return 1;
     const factor = std.math.scalbn(@as(f64, 1), -std.math.ilogb(extent));
     for (points) |*p| p.* = .{ p[0] * factor, p[1] * factor };
+    return factor;
+}
+
+fn conditionProjection(points: []Point2) void {
+    _ = conditionProjectionFactor(points);
 }
 
 pub fn triangulateLoop(
@@ -997,6 +1002,8 @@ fn triangulateWithHolesPolicy(
             w.* = signedArea(points[offset..][0..len]) > 0;
             offset += len;
         }
+        const source = try allocator.alloc(Point3, total_points);
+        defer allocator.free(source);
         const base = try allocator.alloc(Point3, total_points);
         defer allocator.free(base);
         const top = try allocator.alloc(Point3, total_points);
@@ -1006,10 +1013,13 @@ fn triangulateWithHolesPolicy(
             const loop = if (li == 0) outer else holes[li - 1];
             for (loop) |p| {
                 const end = vec.add(p, sweep);
+                source[point_offset] = p;
                 for (0..3) |dimension| {
                     base[point_offset][dimension] = @as(f32, @floatCast(p[dimension]));
                     top[point_offset][dimension] = @as(f32, @floatCast(end[dimension]));
                 }
+                if (!isFinitePoint(base[point_offset]) or !isFinitePoint(top[point_offset]))
+                    return error.InvalidPolygon;
                 point_offset += 1;
             }
         }
@@ -1035,7 +1045,13 @@ fn triangulateWithHolesPolicy(
         }
         const ring = try bridge_holes.build(epsilon, allocator, points, outer.len, hole_lens);
         defer allocator.free(ring);
-        const rounded = RoundedCaps{ .base = base, .top = top, .normal = normal };
+        const rounded: RoundedCaps = .{
+            .source = source,
+            .base = base,
+            .top = top,
+            .normal = normal,
+            .drop = dominantAxis(normal),
+        };
         return earClipRingBudgeted(allocator, points, ring, &work_left, &rounded);
     }
     if (!reference and holes.len >= 16) {
@@ -1211,6 +1227,14 @@ test "stored cap retry rejects a notch that touches the opposite edge only after
     try std.testing.expectError(error.InvalidPolygon, triangulateRenderedLoop(std.testing.allocator, &loop, .{ 0, 0, 1 }, .{ 0, 0, 1 }));
 }
 
+fn dominantAxis(normal: Vec3) usize {
+    var drop: usize = 0;
+    for (1..3) |axis| if (@abs(normal[axis]) > @abs(normal[drop])) {
+        drop = axis;
+    };
+    return drop;
+}
+
 fn triangulateRenderedLoop(allocator: std.mem.Allocator, loop: []const Point3, normal: Vec3, sweep: Vec3) ![][3]u32 {
     const base = try allocator.alloc(Point3, loop.len);
     defer allocator.free(base);
@@ -1220,10 +1244,7 @@ fn triangulateRenderedLoop(allocator: std.mem.Allocator, loop: []const Point3, n
     defer allocator.free(points);
     const ring = try allocator.alloc(u32, loop.len);
     defer allocator.free(ring);
-    var drop: usize = 0;
-    for (1..3) |axis| if (@abs(normal[axis]) > @abs(normal[drop])) {
-        drop = axis;
-    };
+    const drop = dominantAxis(normal);
     for ([_]Vec3{ sweep, .{ 0, 0, 0 } }, 0..) |delta, cap| {
         for (loop, 0..) |p, i| {
             var stored: Point3 = undefined;
@@ -1241,8 +1262,21 @@ fn triangulateRenderedLoop(allocator: std.mem.Allocator, loop: []const Point3, n
         if (normal[drop] < 0) p[0] = -p[0];
         ring[i] = @intCast(i);
     }
-    conditionProjection(points);
-    const rounded: RoundedCaps = .{ .base = base, .top = top, .normal = normal };
+    const scale = conditionProjectionFactor(points);
+    var max_source_delta: f64 = 0;
+    const ax0 = (drop + 1) % 3;
+    const ax1 = (drop + 2) % 3;
+    for (loop, base) |s, b| {
+        max_source_delta = @max(max_source_delta, @abs(s[ax0] - b[ax0]), @abs(s[ax1] - b[ax1]));
+    }
+    const rounded: RoundedCaps = .{
+        .source = loop,
+        .base = base,
+        .top = top,
+        .normal = normal,
+        .drop = drop,
+        .bound_pad = 2 * max_source_delta * scale,
+    };
     // Large rings use the indexed search on retry too, honoring RoundedCaps
     // so near-collinear wavy outlines do not pick collapsed stored ears.
     if (loop.len >= 256) return EarIndex.clipRounded(allocator, points, ring, &rounded);
@@ -1250,22 +1284,61 @@ fn triangulateRenderedLoop(allocator: std.mem.Allocator, loop: []const Point3, n
     return earClipRingBudgeted(allocator, points, ring, &work, &rounded);
 }
 
-// Fallback ear choices must stay positive and nondegenerate after conversion
-// at both ends of the sweep. The ordinary path does not allocate these arrays.
+// Fallback ear choices must stay positive and nondegenerate in the f64 source
+// and after conversion at both ends of the sweep. The ordinary path does not
+// allocate these arrays.
 const RoundedCaps = struct {
+    source: []const Point3,
     base: []const Point3,
     top: []const Point3,
     normal: Vec3,
+    drop: usize,
+    bound_pad: f64 = 0,
+
+    fn projectedPositive(points: []const Point3, a: u32, b: u32, c: u32, drop: usize, want_pos: bool) bool {
+        const ax0 = (drop + 1) % 3;
+        const ax1 = (drop + 2) % 3;
+        const I = render_rounding.Interval;
+        const proj: [3][2]I = .{
+            .{ .{ .low = points[a][ax0], .high = points[a][ax0] }, .{ .low = points[a][ax1], .high = points[a][ax1] } },
+            .{ .{ .low = points[b][ax0], .high = points[b][ax0] }, .{ .low = points[b][ax1], .high = points[b][ax1] } },
+            .{ .{ .low = points[c][ax0], .high = points[c][ax0] }, .{ .low = points[c][ax1], .high = points[c][ax1] } },
+        };
+        return switch (render_rounding.projectedAreaSignFiniteOrdered(proj)) {
+            .positive => want_pos,
+            .negative => !want_pos,
+            .uncertain => blk: {
+                const area = render_rounding.projectedAreaFiniteOrdered(proj) orelse break :blk false;
+                break :blk if (want_pos) area.low > 0 else area.high < 0;
+            },
+        };
+    }
 
     fn supports(self: *const RoundedCaps, a: u32, b: u32, c: u32) bool {
+        const want_pos = self.normal[self.drop] > 0;
+        if (!projectedPositive(self.source, a, b, c, self.drop, want_pos)) return false;
         for ([_][]const Point3{ self.base, self.top }) |points| {
             const n = vec.cross(vec.sub(points[b], points[a]), vec.sub(points[c], points[a]));
             const squared = vec.dot(n, n);
             const alignment = vec.dot(n, self.normal);
             if (!std.math.isFinite(squared) or squared == 0 or
                 !std.math.isFinite(alignment) or alignment <= 0) return false;
+            if (!projectedPositive(points, a, b, c, self.drop, want_pos)) return false;
         }
         return true;
+    }
+
+    fn blocksSource(self: *const RoundedCaps, candidate: u32, a: u32, b: u32, c: u32) bool {
+        const ax0 = (self.drop + 1) % 3;
+        const ax1 = (self.drop + 2) % 3;
+        const pa: Point2 = .{ self.source[a][ax0], self.source[a][ax1] };
+        const pb: Point2 = .{ self.source[b][ax0], self.source[b][ax1] };
+        const pc: Point2 = .{ self.source[c][ax0], self.source[c][ax1] };
+        const p: Point2 = .{ self.source[candidate][ax0], self.source[candidate][ax1] };
+        if (self.normal[self.drop] > 0) {
+            return orient(pa, pb, p) >= 0 and orient(pb, pc, p) >= 0 and orient(pc, pa, p) >= 0;
+        }
+        return orient(pa, pb, p) <= 0 and orient(pb, pc, p) <= 0 and orient(pc, pa, p) <= 0;
     }
 };
 
@@ -1294,6 +1367,7 @@ const EarIndex = struct {
     links: []Link,
     ring: []const u32,
     points: []const Point2,
+    rounded: ?*const RoundedCaps = null,
 
     budget: *Budget,
 
@@ -1301,18 +1375,21 @@ const EarIndex = struct {
         self.budget.charge(count) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.MeshTooLarge;
     }
 
-    fn contains(self: *const EarIndex, node: usize, a: Point2, b: Point2, c: Point2) error{ MeshTooLarge, OutOfMemory }!bool {
+    fn contains(self: *const EarIndex, node: usize, a: Point2, b: Point2, c: Point2, va: u32, vb: u32, vc: u32) error{ MeshTooLarge, OutOfMemory }!bool {
         try self.charge(1);
         const bounds = self.nodes[node];
         if (bounds.count == 0 or bounds.outside(a, b) or bounds.outside(b, c) or bounds.outside(c, a)) return false;
         const leaves = self.nodes.len / 2;
-        if (node < leaves) return try self.contains(2 * node, a, b, c) or try self.contains(2 * node + 1, a, b, c);
+        if (node < leaves) return try self.contains(2 * node, a, b, c, va, vb, vc) or try self.contains(2 * node + 1, a, b, c, va, vb, vc);
         try self.charge(block);
         const first = (node - leaves) * block;
         for (first..@min(first + block, self.ring.len)) |i| {
             if (self.links[i].next == i) continue;
-            const p = self.points[self.ring[i]];
+            const v = self.ring[i];
+            if (v == va or v == vb or v == vc) continue;
+            const p = self.points[v];
             if (blocksEar(p, a, b, c)) return true;
+            if (self.rounded) |caps| if (caps.blocksSource(v, va, vb, vc)) return true;
         }
         return false;
     }
@@ -1339,7 +1416,8 @@ const EarIndex = struct {
         @memset(nodes, .{});
         const links = try allocator.alloc(Link, ring.len);
         defer allocator.free(links);
-        const tree: EarIndex = .{ .nodes = nodes, .links = links, .points = points, .ring = ring, .budget = budget };
+        const pad = if (rounded) |caps| caps.bound_pad else 0;
+        const tree: EarIndex = .{ .nodes = nodes, .links = links, .points = points, .ring = ring, .rounded = rounded, .budget = budget };
         for (ring, 0..) |v, i| {
             try tree.charge(levels);
             links[i] = .{ .prev = if (i == 0) ring.len - 1 else i - 1, .next = (i + 1) % ring.len };
@@ -1347,8 +1425,8 @@ const EarIndex = struct {
             while (node != 0) : (node /= 2) {
                 nodes[node].count += 1;
                 for (0..2) |axis| {
-                    nodes[node].lo[axis] = @min(nodes[node].lo[axis], points[v][axis]);
-                    nodes[node].hi[axis] = @max(nodes[node].hi[axis], points[v][axis]);
+                    nodes[node].lo[axis] = @min(nodes[node].lo[axis], points[v][axis] - pad);
+                    nodes[node].hi[axis] = @max(nodes[node].hi[axis], points[v][axis] + pad);
                 }
             }
         }
@@ -1356,7 +1434,8 @@ const EarIndex = struct {
         errdefer allocator.free(triangles);
         var first: usize = 0;
         var start: usize = 0;
-        for (triangles[0 .. triangles.len - 1]) |*triangle| {
+        for (triangles[0 .. triangles.len - 1], 0..) |*triangle, step| {
+            const is_quad = step + 2 == triangles.len;
             var i = start;
             var blocked = ring.len;
             while (true) {
@@ -1367,8 +1446,15 @@ const EarIndex = struct {
                 const c = points[ring[q]];
                 try tree.charge(1);
                 const convex = orient(a, b, c) > epsilon;
-                const supported = if (rounded) |caps| caps.supports(ring[p], ring[i], ring[q]) else true;
-                if (convex and supported and !try tree.contains(1, a, b, c)) {
+                var supported = if (rounded) |caps| caps.supports(ring[p], ring[i], ring[q]) else true;
+                if (convex and supported and is_quad) {
+                    const r = links[q].next;
+                    if (orient(a, c, points[ring[r]]) <= epsilon) supported = false;
+                    if (supported) if (rounded) |caps| if (!caps.supports(ring[p], ring[q], ring[r])) {
+                        supported = false;
+                    };
+                }
+                if (convex and supported and !try tree.contains(1, a, b, c, ring[p], ring[i], ring[q])) {
                     try tree.charge(levels);
                     triangle.* = .{ ring[p], ring[i], ring[q] };
                     links[p].next = q;
@@ -1467,7 +1553,9 @@ fn earClipRingPolicy(
             var contains = false;
             for (ring.items) |candidate| {
                 if (candidate == prev or candidate == curr or candidate == next) continue;
-                if (blocksEar(points[candidate], points[prev], points[curr], points[next])) {
+                if (blocksEar(points[candidate], points[prev], points[curr], points[next]) or
+                    (if (rounded) |caps| caps.blocksSource(candidate, prev, curr, next) else false))
+                {
                     contains = true;
                     break;
                 }
@@ -1885,4 +1973,90 @@ test "extrusion cache reuses exact input without aliasing mutable output" {
     var taller = try tessellateExtrude(a, a, &loop, .{ 0, 0, 1 }, 4);
     defer taller.deinit();
     try std.testing.expect(!std.mem.eql(f32, hit.verts, taller.verts));
+}
+
+test "extrusion with two almost-flat corners flipping in opposite directions at f32 (#323)" {
+    const a = std.testing.allocator;
+    const ring = [_]Point3{
+        .{ 0.05521843, -0.02861594, 0 },
+        .{ 0.24473626, -0.01872597, 0 },
+        .{ 0.43288963, 0.03138089, 0 },
+        .{ 0.45251863, 0.01810403, 0 },
+        .{ 0.45947561, -0.00026982, 0 },
+        .{ 0.46646374, -0.01872597, 0 },
+        .{ 0.90704703, -0.03620755, 0 },
+        .{ 1.10227839, 0.03523884, 0 },
+        .{ 1.1428824, -0.03620755, 0 },
+        .{ 1.22657702, -0.03241055, 0 },
+        .{ 1.37288331, 0.02034225, 0 },
+        .{ 1.37984283, -0.00024404, 0 },
+        .{ 1.38682842, -0.02090735, 0 },
+        .{ 1.39389416, -0.03620755, 0 },
+        .{ 1.36723526, 0.03620755, 0 },
+        .{ 1.1010471, 0.03620755, 0 },
+        .{ 0.43170645, 0.03241055, 0 },
+    };
+    const expected_area = vec.newellNormal(&ring)[2] * 0.5;
+    // Ordinary, reversed winding, negative sweep, power-of-2 scale, and inch scale.
+    {
+        var mesh = try tessellateExtrude(a, a, &ring, .{ 0, 0, 1 }, 2.8);
+        defer mesh.deinit();
+        try std.testing.expectEqual(@as(u32, 34), mesh.nv);
+        try std.testing.expectEqual(@as(u32, 64), mesh.nt);
+        try expectClosed(mesh);
+        try expectVolume(mesh, expected_area * 2.8);
+    }
+    {
+        var rev = ring;
+        std.mem.reverse(Point3, &rev);
+        var mesh = try tessellateExtrude(a, a, &rev, .{ 0, 0, -1 }, 2.8);
+        defer mesh.deinit();
+        try expectClosed(mesh);
+        try expectVolume(mesh, expected_area * 2.8);
+    }
+    for ([_]f64{ 64.0, 1.0 / 0.0254 }) |scale| {
+        var scaled: [ring.len]Point3 = undefined;
+        for (ring, &scaled) |p, *q| q.* = .{ p[0] * scale, p[1] * scale, 0 };
+        var mesh = try tessellateExtrude(a, a, &scaled, .{ 0, 0, 1 }, 2.8 * scale);
+        defer mesh.deinit();
+        try expectClosed(mesh);
+        try std.testing.expectApproxEqRel(expected_area * 2.8 * scale * scale * scale, signedMeshVolume(mesh), 1e-5);
+    }
+    // Large (>= 256 vertices) ring carrying the same two opposite-flipping corners
+    // exercises EarIndex.clipRounded with simultaneous source + stored cap checks.
+    {
+        const extra = 250;
+        const large = try a.alloc(Point3, ring.len + extra);
+        defer a.free(large);
+        @memcpy(large[0..16], ring[0..16]);
+        const p15 = ring[15];
+        const p16 = ring[16];
+        for (0..extra) |k| {
+            const t = @as(f64, @floatFromInt(k + 1)) / @as(f64, @floatFromInt(extra + 1));
+            large[16 + k] = .{
+                p15[0] + t * (p16[0] - p15[0]),
+                p15[1] + t * (p16[1] - p15[1]) + 0.01 * @sin(std.math.pi * t),
+                0,
+            };
+        }
+        large[16 + extra] = p16;
+        const large_area = vec.newellNormal(large)[2] * 0.5;
+        var mesh = try tessellateExtrude(a, a, large, .{ 0, 0, 1 }, 2.8);
+        defer mesh.deinit();
+        try expectClosed(mesh);
+        try expectVolume(mesh, large_area * 2.8);
+    }
+    // Voided extrusion using the same outer ring exercises RoundedCaps on holes.
+    {
+        const hole = [_]Point3{
+            .{ 0.65, -0.01, 0 },
+            .{ 0.75, -0.01, 0 },
+            .{ 0.75, 0.01, 0 },
+            .{ 0.65, 0.01, 0 },
+        };
+        var mesh = try tessellateExtrudeWithHoles(a, a, &ring, &.{&hole}, .{ 0, 0, 1 }, 2.8);
+        defer mesh.deinit();
+        try expectClosed(mesh);
+        try expectVolume(mesh, (expected_area - 0.002) * 2.8);
+    }
 }
