@@ -2644,6 +2644,10 @@ test "review regressions: component-local cancellation, large-offset cap, OOM sa
                 if (comps.tri_comp.len != 0) alloc.free(comps.tri_comp);
                 if (comps.tri_closed_bits.len != 0) alloc.free(comps.tri_closed_bits);
                 if (comps.tri_cancelled_bits.len != 0) alloc.free(comps.tri_cancelled_bits);
+                if (comps.tri_convex_nbr.len != 0) alloc.free(comps.tri_convex_nbr);
+                if (comps.tri_convex_vert.len != 0) alloc.free(comps.tri_convex_vert);
+                if (comps.vert_tri_off.len != 0) alloc.free(comps.vert_tri_off);
+                if (comps.vert_tris.len != 0) alloc.free(comps.vert_tris);
                 if (comps.ray_tree) |rt| {
                     alloc.free(rt.nodes);
                     alloc.free(rt.ids);
@@ -4012,6 +4016,466 @@ test "hollow pipe-vs-pipe round-3 regressions: multi-waist sleeve, competing 2D 
             const d_ba = try runDepth(a, &.{ steep_red, small }, pair_m[0], pair_m[1], true, 0.005);
             try std.testing.expect(d_ab > 0.0055 and d_ab < 0.006);
             try std.testing.expectApproxEqAbs(d_ab, d_ba, 1e-5);
+        }
+    }
+}
+
+fn buildInterlockingCombMesh(a: std.mem.Allocator, teeth: u32, upper: bool) !t.Mesh {
+    const pitch: f64 = 0.05;
+    const width: f64 = 0.05;
+    const depth: f64 = 0.05;
+    const long: f64 = @as(f64, @floatFromInt(teeth)) * 2.0 * pitch;
+
+    // 2D comb perimeter matching issue #324: `4*teeth + 2` vertices ->
+    // `8*teeth + 4` side triangles + `2*(4*teeth) = 8*teeth` ear-clipped cap triangles.
+    var poly: std.ArrayList([2]f64) = .empty;
+    defer poly.deinit(a);
+    for (0..teeth) |k| {
+        const x0 = @as(f64, @floatFromInt(k)) * 2.0 * pitch;
+        try poly.append(a, .{ x0, 0 });
+        try poly.append(a, .{ x0 + pitch, 0 });
+        try poly.append(a, .{ x0 + pitch, width });
+        try poly.append(a, .{ x0 + 2.0 * pitch, width });
+    }
+    const base_y: f64 = if (upper) 2.0 * width else -width;
+    try poly.append(a, .{ long, base_y });
+    try poly.append(a, .{ 0, base_y });
+
+    const n: u32 = @intCast(poly.items.len);
+    var verts: std.ArrayList(f32) = .empty;
+    var idx: std.ArrayList(u32) = .empty;
+    var bounds = t.Box{};
+    for ([_]f64{ 0.0, depth }) |z| {
+        for (poly.items) |pt| {
+            try verts.appendSlice(a, &.{ @floatCast(pt[0]), @floatCast(pt[1]), @floatCast(z) });
+            bounds = bounds.join(t.Box.point(.{ pt[0], pt[1], z }));
+        }
+    }
+
+    // Side quads with outward normals (lower polygon is CW in XY, upper is CCW in XY).
+    for (0..n) |i_us| {
+        const i: u32 = @intCast(i_us);
+        const j: u32 = (i + 1) % n;
+        if (upper) {
+            try idx.appendSlice(a, &.{ i, j, j + n, i, j + n, i + n });
+        } else {
+            try idx.appendSlice(a, &.{ i, j + n, j, i, i + n, j + n });
+        }
+    }
+
+    // Fan-triangulated caps matching extruded ear-clipping (long base-bar triangles
+    // spanning the full comb width, which trigger the #324 BVH overlap bottleneck).
+    const emitCap = struct {
+        fn run(al: std.mem.Allocator, out: *std.ArrayList(u32), v0: u32, v1: u32, v2: u32, top: bool, is_upper: bool) !void {
+            const flip = top != is_upper;
+            if (flip) {
+                try out.appendSlice(al, &.{ v0, v2, v1 });
+            } else {
+                try out.appendSlice(al, &.{ v0, v1, v2 });
+            }
+        }
+    }.run;
+    const bar = try a.alloc(u32, 2 * teeth);
+    defer a.free(bar);
+    for ([_]bool{ false, true }) |top| {
+        const off: u32 = if (top) n else 0;
+        const br: u32 = off + 4 * teeth;
+        const bl: u32 = off + 4 * teeth + 1;
+        if (!upper) {
+            for (0..teeth - 1) |k| {
+                const base: u32 = off + @as(u32, @intCast(k * 4));
+                try emitCap(a, &idx, base + 1, base + 2, base + 3, top, false);
+                try emitCap(a, &idx, base + 1, base + 3, base + 4, top, false);
+            }
+            {
+                const base: u32 = off + (teeth - 1) * 4;
+                try emitCap(a, &idx, base + 1, base + 2, base + 3, top, false);
+                try emitCap(a, &idx, base + 1, base + 3, br, top, false);
+            }
+            for (0..teeth) |k| {
+                bar[2 * k] = off + @as(u32, @intCast(k * 4));
+                bar[2 * k + 1] = off + @as(u32, @intCast(k * 4 + 1));
+            }
+            for (0..bar.len - 1) |i| {
+                try emitCap(a, &idx, bar[i], bar[i + 1], br, top, false);
+            }
+            try emitCap(a, &idx, bar[0], br, bl, top, false);
+        } else {
+            try emitCap(a, &idx, bl, off + 0, off + 1, top, true);
+            try emitCap(a, &idx, bl, off + 1, off + 2, top, true);
+            for (1..teeth) |k| {
+                const prev_top: u32 = off + @as(u32, @intCast((k - 1) * 4 + 3));
+                const base: u32 = off + @as(u32, @intCast(k * 4));
+                try emitCap(a, &idx, prev_top, base + 0, base + 1, top, true);
+                try emitCap(a, &idx, prev_top, base + 1, base + 2, top, true);
+            }
+            for (0..teeth) |k| {
+                bar[2 * k] = off + @as(u32, @intCast(k * 4 + 2));
+                bar[2 * k + 1] = off + @as(u32, @intCast(k * 4 + 3));
+            }
+            for (0..bar.len - 1) |i| {
+                try emitCap(a, &idx, bar[i], bar[i + 1], br, top, true);
+            }
+            try emitCap(a, &idx, bar[0], br, bl, top, true);
+        }
+    }
+    return .{ .vertices = verts.items, .indices = idx.items, .stride = 3, .bounds = bounds };
+}
+
+test "interlocking combs stay linear and exact across flush, separated, and clashing positions (#324)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const ident = t.Transform{ .cols = .{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } }, .offset = @splat(0) };
+    const rot = t.Transform{ .cols = .{ .{ 0.8, -0.6, 0 }, .{ 0.48, 0.64, -0.6 }, .{ 0.36, 0.48, 0.8 } }, .offset = @splat(0) };
+
+    // 1. Flush (0 mm) and separated (5 mm) combs scale linearly in work up to 32 teeth
+    //    and 100 pairs of 32-tooth combs finish well below the default 50M workBudget.
+    const counts = [_]u32{ 4, 8, 16, 32 };
+    for ([_]f64{ 0.0, 0.005 }) |apart| {
+        var works: [counts.len]u64 = undefined;
+        for (counts, 0..) |teeth, ci| {
+            const lower = try buildInterlockingCombMesh(a, teeth, false);
+            const upper = try buildInterlockingCombMesh(a, teeth, true);
+            const pair_count: usize = 100;
+            const prods = try a.alloc(t.Product, 2 * pair_count);
+            for (0..2 * pair_count) |q| {
+                prods[q] = .{
+                    .id = q + 1,
+                    .model = 0,
+                    .geometry = @intCast(q % 2),
+                    .set = 1,
+                    .origin = @splat(0),
+                    .matrix = .{
+                        .cols = ident.cols,
+                        .offset = .{ 0, if (q % 2 == 1) apart else 0, @as(f64, @floatFromInt(q / 2)) * 0.2 },
+                    },
+                };
+            }
+            var ctrl = t.Control{ .req = .{ .flags = 1, .hard_tolerance_m = 0.0001 } };
+            const res = try engine.run(a, std.testing.allocator, .{
+                .meshes = &.{ lower, upper },
+                .products = prods,
+                .excluded = .{},
+            }, &ctrl);
+            try std.testing.expectEqual(@as(usize, 0), res.rows.len);
+            try std.testing.expect(!res.partial);
+            works[ci] = res.work;
+        }
+        // Linear O(T) scaling: doubling triangles from 8->16 and 16->32 stays <= 2.6x work.
+        try std.testing.expect(works[2] * 10 <= works[1] * 26);
+        try std.testing.expect(works[3] * 10 <= works[2] * 26);
+        // 32 teeth x 100 pairs uses < 20% of the 50M default workBudget (previously exceeded 50M).
+        try std.testing.expect(works[3] < 10_000_000);
+    }
+
+    // 2. Rotated flush/separated combs and checkContainment=true still report 0 clashes.
+    {
+        const lower = try buildInterlockingCombMesh(a, 16, false);
+        const upper = try buildInterlockingCombMesh(a, 16, true);
+        for ([_]f64{ 0.0, 0.005 }) |apart| {
+            for ([_]u32{ 1, 33 }) |flags| {
+                const prods = [_]t.Product{
+                    .{ .id = 1, .model = 0, .geometry = 0, .set = 1, .origin = @splat(0), .matrix = rot },
+                    .{ .id = 2, .model = 0, .geometry = 1, .set = 1, .origin = @splat(0), .matrix = .{ .cols = rot.cols, .offset = rot.apply(.{ 0, apart, 0 }) } },
+                };
+                var ctrl = t.Control{ .req = .{ .flags = flags, .hard_tolerance_m = 0.0001 } };
+                const res = try engine.run(a, std.testing.allocator, .{
+                    .meshes = &.{ lower, upper },
+                    .products = &prods,
+                    .excluded = .{},
+                }, &ctrl);
+                try std.testing.expectEqual(@as(usize, 0), res.rows.len);
+            }
+        }
+    }
+
+    // 3. Positive control: shifting the upper comb down by 1 mm detects the exact 1 mm clash
+    //    across tooth counts, rigid rotation, ID swaps, and tolerance boundaries.
+    for ([_]u32{ 1, 4, 16, 32 }) |teeth| {
+        const lower = try buildInterlockingCombMesh(a, teeth, false);
+        const upper = try buildInterlockingCombMesh(a, teeth, true);
+        for ([_]t.Transform{ ident, rot }) |rm| {
+            for ([_]bool{ false, true }) |sw| {
+                const prods = [_]t.Product{
+                    .{ .id = if (sw) 2 else 1, .model = 0, .geometry = 0, .set = 1, .origin = @splat(0), .matrix = rm },
+                    .{ .id = if (sw) 1 else 2, .model = 0, .geometry = 1, .set = 1, .origin = @splat(0), .matrix = .{ .cols = rm.cols, .offset = rm.apply(.{ 0, -0.001, 0 }) } },
+                };
+                var ctrl = t.Control{ .req = .{ .flags = 1, .hard_tolerance_m = 0.0001 } };
+                const res = try engine.run(a, std.testing.allocator, .{
+                    .meshes = &.{ lower, upper },
+                    .products = &prods,
+                    .excluded = .{},
+                }, &ctrl);
+                try std.testing.expectEqual(@as(usize, 1), res.rows.len);
+                try std.testing.expectApproxEqAbs(@as(f64, 0.001), res.rows[0].penetration_depth_m, 1e-5);
+            }
+        }
+        // Threshold above 1 mm rejects the 1 mm clash cleanly.
+        const prods = [_]t.Product{
+            .{ .id = 1, .model = 0, .geometry = 0, .set = 1, .origin = @splat(0), .matrix = ident },
+            .{ .id = 2, .model = 0, .geometry = 1, .set = 1, .origin = @splat(0), .matrix = .{ .cols = ident.cols, .offset = .{ 0, -0.001, 0 } } },
+        };
+        var ctrl = t.Control{ .req = .{ .flags = 1, .hard_tolerance_m = 0.0015 } };
+        const res = try engine.run(a, std.testing.allocator, .{
+            .meshes = &.{ lower, upper },
+            .products = &prods,
+            .excluded = .{},
+        }, &ctrl);
+        try std.testing.expectEqual(@as(usize, 0), res.rows.len);
+    }
+
+    // 4. OOM safety on a comb pair exercising spatial-split BVH and convex-neighbor cache.
+    {
+        const lower = try buildInterlockingCombMesh(a, 8, false);
+        const upper = try buildInterlockingCombMesh(a, 8, true);
+        const prods = [_]t.Product{
+            .{ .id = 1, .model = 0, .geometry = 0, .set = 1, .origin = @splat(0), .matrix = ident },
+            .{ .id = 2, .model = 0, .geometry = 1, .set = 1, .origin = @splat(0), .matrix = ident },
+        };
+        const Ctx = struct { meshes: []const t.Mesh, products: []const t.Product };
+        try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+            fn run(al: std.mem.Allocator, ctx: Ctx) !void {
+                var res_arena = std.heap.ArenaAllocator.init(al);
+                defer res_arena.deinit();
+                var ctrl = t.Control{ .req = .{ .flags = 1, .hard_tolerance_m = 0.0001 } };
+                const r = try engine.run(res_arena.allocator(), al, .{
+                    .meshes = ctx.meshes,
+                    .products = ctx.products,
+                    .excluded = .{},
+                }, &ctrl);
+                try std.testing.expectEqual(@as(usize, 0), r.rows.len);
+            }
+        }.run, .{Ctx{ .meshes = &.{ lower, upper }, .products = &prods }});
+    }
+}
+
+test "PR #340 review regressions: point-length chord depth, hasOppositeTwin spanning-grid budget, and internal ridge tangency" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ident = t.Transform{ .cols = .{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } }, .offset = @splat(0) };
+    const rot = t.Transform{ .cols = .{ .{ 0.8, -0.6, 0 }, .{ 0.48, 0.64, -0.6 }, .{ 0.36, 0.48, 0.8 } }, .offset = @splat(0) };
+
+    const makeBox = struct {
+        fn run(al: std.mem.Allocator, lo: [3]f64, hi: [3]f64) !t.Mesh {
+            var b = MeshBuilder{ .a = al };
+            const pts = [8]t.V{
+                .{ lo[0], lo[1], lo[2] }, .{ hi[0], lo[1], lo[2] }, .{ hi[0], hi[1], lo[2] }, .{ lo[0], hi[1], lo[2] },
+                .{ lo[0], lo[1], hi[2] }, .{ hi[0], lo[1], hi[2] }, .{ hi[0], hi[1], hi[2] }, .{ lo[0], hi[1], hi[2] },
+            };
+            for (pts) |p| try b.vertex(p);
+            try b.quad(0, 3, 2, 1);
+            try b.quad(4, 5, 6, 7);
+            try b.quad(0, 1, 5, 4);
+            try b.quad(1, 2, 6, 5);
+            try b.quad(2, 3, 7, 6);
+            try b.quad(3, 0, 4, 7);
+            return b.mesh();
+        }
+    }.run;
+
+    // 1. Point-length chords must remain valid interior overlap witnesses:
+    //    [-1, 1]^3 cube vs 20-segment hollow pipe (r=1 m, wall=0.1 m, half-length=1 m)
+    //    at (1.9998, 0, 0) must report a 0.192582 mm hard clash at 0.18 mm tolerance
+    //    (not a zero-distance clearance in combined mode).
+    {
+        const cube = try makeBox(a, .{ -1, -1, -1 }, .{ 1, 1, 1 });
+        var pb = MeshBuilder{ .a = a };
+        const sides: u32 = 20;
+        for ([_]struct { z: f64, r: f64 }{
+            .{ .z = -1.0, .r = 1.0 },
+            .{ .z = 1.0, .r = 1.0 },
+            .{ .z = -1.0, .r = 0.9 },
+            .{ .z = 1.0, .r = 0.9 },
+        }) |ring| {
+            for (0..sides) |k| {
+                const ang = 2.0 * std.math.pi * @as(f64, @floatFromInt(k)) / @as(f64, @floatFromInt(sides));
+                try pb.vertex(.{ ring.r * @cos(ang), ring.r * @sin(ang), ring.z });
+            }
+        }
+        for (0..sides) |k| {
+            const i: u32 = @intCast(k);
+            const j: u32 = @intCast((k + 1) % sides);
+            try pb.quad(i, j, j + sides, i + sides);
+            try pb.quad(i + 2 * sides, i + 3 * sides, j + 3 * sides, j + 2 * sides);
+            try pb.quad(i, i + 2 * sides, j + 2 * sides, j);
+            try pb.quad(i + sides, j + sides, j + 3 * sides, i + 3 * sides);
+        }
+        const pipe = pb.mesh();
+        for ([_]t.Transform{ ident, rot }) |rm| {
+            for ([_]bool{ false, true }) |sw| {
+                const prods = [_]t.Product{
+                    .{ .id = if (sw) 2 else 1, .model = 0, .geometry = 0, .set = 1, .origin = @splat(0), .matrix = rm },
+                    .{ .id = if (sw) 1 else 2, .model = 0, .geometry = 1, .set = 1, .origin = @splat(0), .matrix = .{ .cols = rm.cols, .offset = rm.apply(.{ 1.9998, 0, 0 }) } },
+                };
+                var ctrl = t.Control{ .req = .{ .flags = 3, .hard_tolerance_m = 0.00018, .clearance_m = 0.01 } };
+                const res = try engine.run(a, std.testing.allocator, .{
+                    .meshes = &.{ cube, pipe },
+                    .products = &prods,
+                    .excluded = .{},
+                }, &ctrl);
+                try std.testing.expectEqual(@as(usize, 1), res.rows.len);
+                try std.testing.expectEqual(engine.report.Kind.hard, res.rows[0].kind);
+                try std.testing.expectApproxEqAbs(@as(f64, 0.000192582), res.rows[0].penetration_depth_m, 1e-6);
+            }
+        }
+    }
+
+    // 2. hasOppositeTwin on a spatial-split BVH (`has_dups == true`) must prune via
+    //    single-point containment so a spanning sloped triangle on a 63x63 grid with
+    //    5,000 separated clearance cubes stays well under budget (not 78.9M work).
+    {
+        var gb = MeshBuilder{ .a = a };
+        const n: u32 = 63;
+        for (0..n + 1) |y| {
+            for (0..n + 1) |x| {
+                try gb.vertex(.{ @as(f64, @floatFromInt(x)), @as(f64, @floatFromInt(y)), 0 });
+            }
+        }
+        for (0..n) |y| {
+            for (0..n) |x| {
+                const v0: u32 = @intCast(y * (n + 1) + x);
+                try gb.quad(v0, v0 + 1, v0 + (n + 1) + 1, v0 + (n + 1));
+            }
+        }
+        const bv: u32 = @intCast(gb.vertices.items.len / 3);
+        try gb.vertex(.{ 0, 0, 0.01 });
+        try gb.vertex(.{ 63, 0, 0.01 });
+        try gb.vertex(.{ 63, 63, 0.02 });
+        try gb.tri(bv, bv + 1, bv + 2);
+        const grid = gb.mesh();
+        const small_cube = try makeBox(a, .{ 0, 0, 0 }, .{ 0.1, 0.1, 0.1 });
+
+        const n_cubes: usize = 5000;
+        const prods = try a.alloc(t.Product, 1 + n_cubes);
+        prods[0] = .{ .id = 1, .model = 0, .geometry = 0, .set = 1, .origin = @splat(0), .matrix = ident };
+        for (0..n_cubes) |k| {
+            const gx = @as(f64, @floatFromInt(k % 100)) * 0.6 + 0.5;
+            const gy = @as(f64, @floatFromInt(k / 100)) * 1.2 + 0.5;
+            prods[1 + k] = .{
+                .id = 2 + k,
+                .model = 0,
+                .geometry = 1,
+                .set = 2,
+                .origin = @splat(0),
+                .matrix = .{ .cols = ident.cols, .offset = .{ gx, gy, 0.05 } },
+            };
+        }
+        var ctrl = t.Control{ .req = .{ .flags = 2 | 4, .clearance_m = 0.1 } };
+        const res = try engine.run(a, std.testing.allocator, .{
+            .meshes = &.{ grid, small_cube },
+            .products = prods,
+            .excluded = .{},
+        }, &ctrl);
+        try std.testing.expectEqual(n_cubes, res.rows.len);
+        try std.testing.expect(!res.partial);
+        try std.testing.expect(res.work < 2_000_000);
+    }
+
+    // 3. Internal ridge tangency (tetrahedron inside [-1, 1]^3 cube touching z=1 along
+    //    its sharp ridge) must never be rejected by localConvexEdgeReject and must stay
+    //    invariant to winding, disconnected components, and checkContainment.
+    {
+        const cube = try makeBox(a, .{ -1, -1, -1 }, .{ 1, 1, 1 });
+        for ([2]bool{ false, true }) |rev| {
+            for ([2]bool{ false, true }) |extra_comp| {
+                var tb = MeshBuilder{ .a = a };
+                try tb.vertex(.{ -0.5, 0, 1 });
+                try tb.vertex(.{ 0.5, 0, 1 });
+                try tb.vertex(.{ 0, 0.125, 0 });
+                try tb.vertex(.{ 0, -0.125, 0 });
+                const faces = [4][3]u32{ .{ 0, 1, 2 }, .{ 0, 3, 1 }, .{ 0, 2, 3 }, .{ 1, 3, 2 } };
+                for (faces) |f| {
+                    if (rev) {
+                        try tb.tri(f[0], f[2], f[1]);
+                    } else {
+                        try tb.tri(f[0], f[1], f[2]);
+                    }
+                }
+                if (extra_comp) {
+                    const base: u32 = 4;
+                    const pts = [8]t.V{
+                        .{ 10, 10, 10 }, .{ 11, 10, 10 }, .{ 11, 11, 10 }, .{ 10, 11, 10 },
+                        .{ 10, 10, 11 }, .{ 11, 10, 11 }, .{ 11, 11, 11 }, .{ 10, 11, 11 },
+                    };
+                    for (pts) |p| try tb.vertex(p);
+                    try tb.quad(base + 0, base + 3, base + 2, base + 1);
+                    try tb.quad(base + 4, base + 5, base + 6, base + 7);
+                    try tb.quad(base + 0, base + 1, base + 5, base + 4);
+                    try tb.quad(base + 1, base + 2, base + 6, base + 5);
+                    try tb.quad(base + 2, base + 3, base + 7, base + 6);
+                    try tb.quad(base + 3, base + 0, base + 4, base + 7);
+                }
+                const tet = tb.mesh();
+                const prods = [_]t.Product{
+                    .{ .id = 1, .model = 0, .geometry = 0, .set = 1, .origin = @splat(0), .matrix = ident },
+                    .{ .id = 2, .model = 0, .geometry = 1, .set = 1, .origin = @splat(0), .matrix = ident },
+                };
+                for ([_]u32{ 1, 33 }) |flags| {
+                    var ctrl = t.Control{ .req = .{ .flags = flags, .hard_tolerance_m = 0.001 } };
+                    const res = try engine.run(a, std.testing.allocator, .{
+                        .meshes = &.{ cube, tet },
+                        .products = &prods,
+                        .excluded = .{},
+                    }, &ctrl);
+                    try std.testing.expectEqual(@as(usize, 1), res.rows.len);
+                    try std.testing.expectApproxEqAbs(@as(f64, 0.25), res.rows[0].penetration_depth_m, 1e-6);
+                    try std.testing.expectEqual(false, res.rows[0].containment);
+                }
+            }
+        }
+    }
+
+    // 4. Pinched (non-manifold) vertex with two disconnected locally-convex face fans
+    //    sharing (1,1,1) in an 8-voxel connected shell must not let the opposite fan
+    //    reject an internally tangent tetrahedron across argument orders, containment,
+    //    and tetrahedron winding.
+    {
+        const vox = [_][3]i32{ .{ 0, 0, 0 }, .{ -1, 0, 0 }, .{ -1, 1, 0 }, .{ -1, 2, 0 }, .{ -1, 2, 1 }, .{ 0, 2, 1 }, .{ 1, 2, 1 }, .{ 1, 1, 1 } };
+        const face = [_][4]u32{ .{ 0, 3, 2, 1 }, .{ 4, 5, 6, 7 }, .{ 0, 1, 5, 4 }, .{ 1, 2, 6, 5 }, .{ 2, 3, 7, 6 }, .{ 3, 0, 4, 7 } };
+        const dirs = [_][3]i32{ .{ 0, 0, -1 }, .{ 0, 0, 1 }, .{ 0, -1, 0 }, .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ -1, 0, 0 } };
+        var nm = MeshBuilder{ .a = a };
+        for (vox, 0..) |vx, j| {
+            const b: u32 = @intCast(j * 8);
+            for (0..8) |i| try nm.vertex(@as(t.V, .{ vertices[3 * i], vertices[3 * i + 1], vertices[3 * i + 2] }) + @as(t.V, .{ @floatFromInt(vx[0]), @floatFromInt(vx[1]), @floatFromInt(vx[2]) }));
+            next: for (dirs, face) |dir, ids| {
+                for (vox) |w| if (w[0] == vx[0] + dir[0] and w[1] == vx[1] + dir[1] and w[2] == vx[2] + dir[2]) continue :next;
+                try nm.quad(b + ids[0], b + ids[1], b + ids[2], b + ids[3]);
+            }
+        }
+        const nm_mesh = nm.mesh();
+
+        for ([2]bool{ false, true }) |rev| {
+            var tb = MeshBuilder{ .a = a };
+            try tb.vertex(.{ 1, 1, 1 });
+            try tb.vertex(.{ 0.125, 0.125, 0.25 });
+            try tb.vertex(.{ 0.125, 0.25, 0.125 });
+            try tb.vertex(.{ 0.25, 0.125, 0.125 });
+            const tfaces = [4][3]u32{ .{ 0, 2, 1 }, .{ 0, 1, 3 }, .{ 0, 3, 2 }, .{ 1, 2, 3 } };
+            for (tfaces) |f| {
+                if (rev) {
+                    try tb.tri(f[0], f[2], f[1]);
+                } else {
+                    try tb.tri(f[0], f[1], f[2]);
+                }
+            }
+            const tet_mesh = tb.mesh();
+            for ([_]u32{ 1, 33, 3, 35 }) |flags| {
+                for ([_]bool{ false, true }) |swap| {
+                    var ps = [_]t.Product{ product(1, 0), product(2, 0) };
+                    ps[0].origin = @splat(0);
+                    ps[1].origin = @splat(0);
+                    ps[@intFromBool(!swap)].geometry = 1;
+                    var ctrl = t.Control{ .req = .{ .flags = flags, .hard_tolerance_m = 0.001, .clearance_m = 0.01 } };
+                    const r = try engine.run(a, std.testing.allocator, .{ .products = &ps, .meshes = &.{ nm_mesh, tet_mesh }, .excluded = .{} }, &ctrl);
+                    try std.testing.expectEqual(@as(usize, 1), r.rows.len);
+                    try std.testing.expectEqual(engine.report.Kind.hard, r.rows[0].kind);
+                    try std.testing.expectApproxEqAbs(@as(f64, 0.125), r.rows[0].penetration_depth_m, 1e-8);
+                    try std.testing.expect(!r.rows[0].containment);
+                }
+            }
         }
     }
 }
