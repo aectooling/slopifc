@@ -343,8 +343,8 @@ pub const Curve = struct {
             try self.bisect(alloc, work, out, span, mid, hi, limit, depth + 1);
             return;
         };
-        const start_dir = unitTangent(a) orelse self.oneSidedTangent(span, lo, .right, ref) orelse return invalid;
-        const end_dir = unitTangent(b) orelse self.oneSidedTangent(span, hi, .left, ref) orelse return invalid;
+        const start_dir = unitTangent(a) orelse self.oneSidedTangent(span, lo, if (lo <= hi) .right else .left, ref) orelse return invalid;
+        const end_dir = unitTangent(b) orelse self.oneSidedTangent(span, hi, if (lo <= hi) .left else .right, ref) orelse return invalid;
         const turn = 2 * std.math.asin(@min(1, vec.distance(start_dir, middle) / 2)) +
             2 * std.math.asin(@min(1, vec.distance(end_dir, middle) / 2));
         const chord = vec.sub(b.delta, a.delta);
@@ -580,4 +580,60 @@ test "de Boor one-sided tangent is exact for high-degree curved stationary endpo
     defer params.deinit(testing.allocator);
     try curve.divide(testing.allocator, &work, &params, 0, 1, .{ .turn = 0.1, .sagitta = 1e-3, .count = 4096 });
     try testing.expect(params.items.len > 0);
+}
+
+test "reverse divide handles stationary endpoints identically to forward divide" {
+    const quad_basis = try Basis.init(2, &.{ 0, 0, 0, 1, 1, 1 });
+    const a = V{ 0, 0, 0 };
+    const b = V{ 1, 0, 0 };
+    // Quadratic (A, A, B) and (A, B, B) with clamped knots (0, 0, 0, 1, 1, 1).
+    for ([_][3]V{ .{ a, a, b }, .{ a, b, b } }) |pts| {
+        var net: [3]H = undefined;
+        for (pts, 0..) |p, i| net[i] = homogeneous(p, 1);
+        const curve = Curve{ .basis = quad_basis, .net = &net, .cartesian = &pts };
+        var work: Work = .{};
+        var fwd: std.ArrayListUnmanaged(f64) = .empty;
+        defer fwd.deinit(testing.allocator);
+        var rev: std.ArrayListUnmanaged(f64) = .empty;
+        defer rev.deinit(testing.allocator);
+        const limit = Curve.Limit{ .turn = 0.1, .sagitta = 1e-3, .count = 4096 };
+        try curve.divide(testing.allocator, &work, &fwd, 0, 1, limit);
+        try curve.divide(testing.allocator, &work, &rev, 1, 0, limit);
+        try testing.expectEqual(fwd.items.len, rev.items.len);
+        for (fwd.items, 0..) |u, i| {
+            const rv = rev.items[rev.items.len - 1 - i];
+            try testing.expectApproxEqAbs(u, rv, 1e-14);
+            try testing.expect(vec.distance(curve.at(u).point, curve.at(rv).point) < 1e-14);
+        }
+    }
+
+    // Curved weighted degree-9 stationary-endpoint splines (leading and trailing)
+    // at x = 1e8: reverse divide(1, 0) matches forward divide(0, 1) in reverse order.
+    const fa = V{ 1e8, 0, 0 };
+    const fm = V{ 1e8, 1, 2 };
+    const fb = V{ 1e8 + 3, 4, 0 };
+    const deg9_basis = try Basis.init(9, &.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 });
+    for ([_][10]V{
+        .{ fa, fa, fa, fa, fa, fa, fa, fa, fm, fb },
+        .{ fa, fm, fb, fb, fb, fb, fb, fb, fb, fb },
+    }) |pts| {
+        var net: [10]H = undefined;
+        for (pts, 0..) |p, i| net[i] = homogeneous(vec.sub(p, pts[0]), 0.5 + 0.3 * @as(f64, @floatFromInt(i)));
+        const curve = Curve{ .basis = deg9_basis, .net = &net, .cartesian = &pts };
+        var work: Work = .{};
+        var fwd: std.ArrayListUnmanaged(f64) = .empty;
+        defer fwd.deinit(testing.allocator);
+        var rev: std.ArrayListUnmanaged(f64) = .empty;
+        defer rev.deinit(testing.allocator);
+        const limit = Curve.Limit{ .turn = 0.1, .sagitta = 1e-3, .count = 4096 };
+        try curve.divide(testing.allocator, &work, &fwd, 0, 1, limit);
+        try curve.divide(testing.allocator, &work, &rev, 1, 0, limit);
+        try testing.expect(fwd.items.len > 0);
+        try testing.expectEqual(fwd.items.len, rev.items.len);
+        for (fwd.items, 0..) |u, i| {
+            const rv = rev.items[rev.items.len - 1 - i];
+            try testing.expectApproxEqAbs(u, rv, 1e-13);
+            try testing.expect(vec.distance(curve.at(u).point, curve.at(rv).point) < 1e-10);
+        }
+    }
 }
