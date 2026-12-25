@@ -9,6 +9,7 @@ const writer = cold_host.writer;
 const edit = cold_host.overlay.EditOverlay;
 const Tokens = cold_host.parser_step_tokenizer.LazyTokenizer;
 const unescapeString = cold_host.parser_step_tokenizer.unescapeString;
+const step_string = cold_host.parser_step_string;
 const lazy = cold_host.parser_lazy_value;
 const Scanner = cold_host.ref_scan.Scanner;
 const Schema = cold_host.schema_metadata.Schema;
@@ -1337,7 +1338,9 @@ const Work = struct {
                 return self.fail(side, .missing_reference, id, .{ .same = row.id }, "");
         }
         if (schema.isA(row.type_id, kinds.root)) {
-            const guid = guidOf(bytes) orelse return self.fail(side, .invalid_global_id, row.id, null, "GlobalId");
+            var guid_buf: [22]u8 = undefined;
+            const raw_guid = guidOf(bytes, &guid_buf) orelse return self.fail(side, .invalid_global_id, row.id, null, "GlobalId");
+            const guid = if (raw_guid.ptr == &guid_buf) try self.a.dupe(u8, raw_guid) else raw_guid;
             const entry = try side.guids.getOrPut(self.plan.allocator, guid);
             if (entry.found_existing) return self.fail(side, .duplicate_global_id, row.id, .{ .same = entry.value_ptr.* }, "GlobalId");
             entry.value_ptr.* = row.id;
@@ -1569,7 +1572,7 @@ const Work = struct {
                 },
                 .string => |text| {
                     const payload = text[1 .. text.len - 1];
-                    if (std.mem.indexOfAny(u8, payload, "'\\") != null) {
+                    if (step_string.needsDecoding(payload)) {
                         const decoded = try unescapeString(self.a, text);
                         defer self.a.free(decoded);
                         hashLiteral(hash, @backingInt(token), decoded);
@@ -1683,7 +1686,8 @@ const Work = struct {
         const d = &self.donor;
         if (self.joined.contains(row.id)) return;
         const schema = d.source.schema();
-        const guid = guidOf(d.source.record(row)).?;
+        var guid_buf: [22]u8 = undefined;
+        const guid = guidOf(d.source.record(row), &guid_buf).?;
         const peer = t.source.byID(t.guids.get(guid) orelse return).?;
         if (row.type_id != peer.type_id or depth >= 128 or self.visiting.contains(row.id))
             return self.fail(d, .spatial_anchor_conflict, row.id, .{ .target = peer.id }, "Spatial anchor identity");
@@ -1856,7 +1860,8 @@ const Work = struct {
                 return self.fail(d, .unsupported_edge, id, .{ .same = row.id }, "IfcProject");
         }
         if (!d.source.schema().isA(row.type_id, root)) return;
-        const old = guidOf(bytes).?;
+        var guid_buf: [22]u8 = undefined;
+        const old = guidOf(bytes, &guid_buf).?;
         if (t.guids.contains(old)) {
             if (!request.regenerate_donor_conflicts or spatialAnchor(d.source.schema(), row))
                 return self.fail(d, .duplicate_global_id, row.id, .{ .target = t.guids.get(old).? }, "GlobalId");
@@ -1893,7 +1898,7 @@ const Work = struct {
     }
 
     fn stepString(self: *Work, value: lazy.Value) ![]const u8 {
-        if (std.mem.indexOfAny(u8, value.payload, "'\\") == null) return value.payload;
+        if (!step_string.needsDecoding(value.payload)) return value.payload;
         return unescapeString(self.a, value.text);
     }
 
@@ -2037,10 +2042,15 @@ fn placementVector(source: Source, row: Row) ?[3]f64 {
     return vector;
 }
 
-fn guidOf(bytes: []const u8) ?[]const u8 {
+fn guidOf(bytes: []const u8, scratch: *[22]u8) ?[]const u8 {
     const value = lazy.scan(edit.attr(bytes, 0) orelse return null) orelse return null;
-    if (value.kind != .string or !validGuid(value.payload)) return null;
-    return value.payload;
+    if (value.kind != .string) return null;
+    const decoded = if (step_string.needsDecoding(value.payload))
+        step_string.decodeStringPayloadBounded(value.payload, scratch) catch return null
+    else
+        value.payload;
+    if (!validGuid(decoded)) return null;
+    return decoded;
 }
 
 fn mint(seed: [16]u8, id: u64, attempt: u32) [22]u8 {

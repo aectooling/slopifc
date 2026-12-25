@@ -392,6 +392,12 @@ pub const GuidRead = struct {
     valid: bool,
 };
 
+// Rotating stack-independent slots so two simultaneous `readGuid` calls
+// (e.g. left and right root comparisons) keep independent decoded slices
+// without heap allocation or changing `GuidRead`'s borrowed layout.
+threadlocal var decoded_guid_slots: [4][22]u8 = undefined;
+threadlocal var decoded_guid_slot_next: usize = 0;
+
 pub fn readGuid(borrow: *const pin.Borrow, row: pin.Row) GuidRead {
     const record = borrow.record(row);
     const start = records.argumentListStart(record) orelse return .{ .text = "", .valid = false };
@@ -403,7 +409,15 @@ pub fn readGuid(borrow: *const pin.Borrow, row: pin.Row) GuidRead {
     const raw = fields.next() orelse return .{ .text = "", .valid = false };
     const value = lazy.scan(raw) orelse return .{ .text = "", .valid = false };
     if (value.kind != .string) return .{ .text = value.text, .valid = false };
-    return .{ .text = value.payload, .valid = types.validGuid(value.payload) };
+    if (!step_string.needsDecoding(value.payload)) {
+        return .{ .text = value.payload, .valid = types.validGuid(value.payload) };
+    }
+    const slot_idx = decoded_guid_slot_next & 3;
+    decoded_guid_slot_next +%= 1;
+    const decoded = step_string.decodeStringPayloadBounded(value.payload, &decoded_guid_slots[slot_idx]) catch {
+        return .{ .text = value.payload, .valid = false };
+    };
+    return .{ .text = decoded, .valid = types.validGuid(decoded) };
 }
 
 // ---------------------------------------------------------------------------

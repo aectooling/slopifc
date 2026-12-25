@@ -557,6 +557,8 @@ pub const Context = struct {
     file: ?struct { action: file_error.Action, path: []const u8 } = null,
     /// Optional human-readable error message (copied into `owned.message`).
     detail_message: ?[]const u8 = null,
+    /// Optional explicit status override (e.g. open-time STEP parse errors map to `.parse_error`).
+    code_override: ?Status = null,
     // Helper context. Text is copied into the owned error.
     product_index: ?usize = null,
     property_id: u64 = 0,
@@ -582,9 +584,24 @@ pub fn ownText(context: *Context, scratch: std.mem.Allocator) void {
     }
 }
 
+pub fn openParseCode(err: anyerror) ?Status {
+    return switch (err) {
+        error.MalformedToken,
+        error.UnexpectedEof,
+        error.NotStep,
+        error.MissingSection,
+        error.UnknownSchema,
+        error.UnsupportedFeature,
+        error.InvalidEncoding,
+        error.DuplicateId,
+        => .parse_error,
+        else => null,
+    };
+}
+
 pub fn fail(out: ?*?*Error, err: anyerror, context: Context) Status {
     last_reason = @errorName(err);
-    const code = if (err == error.WriteCheckFailed and context.detail != null) checkStatus(context.detail.?.reason) else map(err);
+    const code = context.code_override orelse if (err == error.WriteCheckFailed and context.detail != null) checkStatus(context.detail.?.reason) else map(err);
     const target = out orelse return code;
     const owned = a.create(Error) catch return code;
     owned.* = .{ .view = .{
@@ -791,6 +808,7 @@ fn openAbi(data: Bytes, options: ?*const Options, from_path: bool, out: ?*?*Owne
         return fail(err_out, err, .{
             .file = if (from_path) .{ .action = .open, .path = data.slice() catch "" } else null,
             .detail_message = detail.slice(),
+            .code_override = openParseCode(err),
         });
     return .ok;
 }

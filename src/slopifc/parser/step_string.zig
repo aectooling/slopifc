@@ -123,14 +123,13 @@ fn processStringPayload(comptime write_output: bool, payload: []const u8, out: [
             continue;
         }
         if (c == '\'') {
-            if (i + 1 >= payload.len or payload[i + 1] != '\'') return error.MalformedToken;
-            if (@TypeOf(poll) != void) try poll.before(i, 2);
+            i += 1;
+            if ((try nextSignificantByte(payload, &i, poll)) != '\'') return error.MalformedToken;
             if (write_output) {
                 if (oi == out.len) return error.NoSpaceLeft;
                 out[oi] = '\'';
             }
             oi += 1;
-            i += 2;
         } else if (c == '\\') {
             i += 1;
             const directive = (try nextSignificantByte(payload, &i, poll)) orelse return error.MalformedToken;
@@ -317,6 +316,11 @@ test "ISO 10303-21 raw line breaks inside strings and escapes, plus \\N\\ and \\
         .{ .encoded = "Boden\r\nplatte", .decoded = "Bodenplatte" },
         .{ .encoded = "Boden\rplatte", .decoded = "Bodenplatte" },
         .{ .encoded = "\n\r\nBoden\r\n\nplatte\r\n", .decoded = "Bodenplatte" },
+        // Doubled apostrophes split by CR/LF (ISO 10303-21 §5.2/§5.6)
+        .{ .encoded = "O'\n'Brien", .decoded = "O'Brien" },
+        .{ .encoded = "O'\r\n'Brien", .decoded = "O'Brien" },
+        .{ .encoded = "O'\r'Brien", .decoded = "O'Brien" },
+        .{ .encoded = "O'\n\r\n'Brien", .decoded = "O'Brien" },
         // Printer formatting directives \N\ and \F\ (including wrapped across line breaks)
         .{ .encoded = "Boden\\N\\platte", .decoded = "Bodenplatte" },
         .{ .encoded = "Boden\\F\\platte", .decoded = "Bodenplatte" },

@@ -109,7 +109,7 @@ pub const known_schemas_list = "IFC2X3, IFC4, IFC4X3_ADD2";
 /// Optional stack-allocated diagnostic detail populated on open failures
 /// before an owned source buffer is released.
 pub const OpenErrorDetail = struct {
-    buf: [256]u8 = undefined,
+    buf: [384]u8 = undefined,
     len: usize = 0,
 
     pub fn slice(self: *const OpenErrorDetail) ?[]const u8 {
@@ -122,10 +122,10 @@ pub const OpenErrorDetail = struct {
     }
 
     pub fn setUnsupportedSchema(self: *OpenErrorDetail, schema_name: []const u8) void {
-        const shown = truncateUtf8(schema_name, 64);
-        self.set("unknown schema '{s}{s}'; known: {s}", .{
+        var sanitized_buf: [260]u8 = undefined;
+        const shown = sanitizeSchemaName(&sanitized_buf, schema_name);
+        self.set("unknown schema '{s}'; known: {s}", .{
             shown,
-            if (shown.len < schema_name.len) "..." else "",
             known_schemas_list,
         });
     }
@@ -140,6 +140,28 @@ pub fn truncateUtf8(text: []const u8, max_bytes: usize) []const u8 {
     var end = @min(text.len, max_bytes);
     while (end > 0 and end < text.len and text[end] & 0xC0 == 0x80) end -= 1;
     return text[0..end];
+}
+
+/// Truncate `schema_name` to 64 bytes on a UTF-8 boundary (appending `"..."` if
+/// shortened) and escape embedded NUL (`\x00`) bytes as literal `\x00` so C ABI
+/// NUL-terminated error messages never truncate prematurely.
+pub fn sanitizeSchemaName(out: *[260]u8, schema_name: []const u8) []const u8 {
+    const prefix = truncateUtf8(schema_name, 64);
+    var oi: usize = 0;
+    for (prefix) |b| {
+        if (b == 0) {
+            @memcpy(out[oi..][0..4], "\\x00");
+            oi += 4;
+        } else {
+            out[oi] = b;
+            oi += 1;
+        }
+    }
+    if (prefix.len < schema_name.len) {
+        @memcpy(out[oi..][0..3], "...");
+        oi += 3;
+    }
+    return out[0..oi];
 }
 
 /// A record with a value that the parser refuses.
@@ -170,7 +192,7 @@ pub const RecordStore = struct {
     type_name_fn: ?*const fn (context: *const anyopaque, type_id: u16) []const u8 = null,
     type_name_ctx: *const anyopaque = undefined,
     schema_start: u32 = 0,
-    schema_len: u16 = 0,
+    schema_len: u32 = 0,
     decoded_schema_name: ?step_string.OwnedPayload = null,
     /// Longest quoted payload encountered while indexing entity records.
     /// Includes encoded STEP escapes, so it is a safe upper bound for decoded text.
@@ -247,13 +269,13 @@ pub const RecordStore = struct {
         return initEditIndex(allocator, source, lookup, false, true, cancellation);
     }
 
-    /// Index source bytes that the caller releases after `deinit`.
+    /// Index source bytes that the caller releases after `deinit` (used by WASM compare).
     pub fn initAdoptedWithLookup(
         allocator: std.mem.Allocator,
         owned_source: []u8,
         lookup: ?TypeLookup,
     ) !RecordStore {
-        return initWithLookup(allocator, owned_source, lookup, false, .plain, null, null);
+        return initWithLookup(allocator, owned_source, lookup, false, .wasm, null, null);
     }
 
     /// Native file handles. Refuses the structural damage that the eager parser
@@ -354,9 +376,9 @@ pub const RecordStore = struct {
         const locations = if (use == .reader) try readerLocations(allocator, source, detail) else try exchangeLocations(source, detail);
         if (locations.schema_start > std.math.maxInt(u32) or
             locations.data_start > std.math.maxInt(u32) or
-            locations.schema_len > std.math.maxInt(u16)) return error.OffsetOutOfRange;
+            locations.schema_len > std.math.maxInt(u32)) return error.OffsetOutOfRange;
         const schema_start: u32 = @intCast(locations.schema_start);
-        const schema_len: u16 = @intCast(locations.schema_len);
+        const schema_len: u32 = @intCast(locations.schema_len);
         const decoded_schema_name = if (use == .reader) locations.schema_name else try step_string.decodeOwnedIfNeeded(
             allocator,
             source[locations.schema_start .. locations.schema_start + locations.schema_len],
@@ -917,7 +939,12 @@ fn readHeaderWithDetail(allocator: std.mem.Allocator, source: []const u8, data_s
         if (try tk.next() != .semicolon) return error.MalformedToken;
         if (std.ascii.eqlIgnoreCase(section, "DATA")) break;
         if (!std.ascii.eqlIgnoreCase(section, "HEADER")) return error.MalformedToken;
-        try Header_.parse(&tk, &header);
+        Header_.parse(&tk, &header) catch |err| {
+            if (header.duplicate_file_schema) {
+                if (detail) |d| d.set("duplicate FILE_SCHEMA in header", .{});
+            }
+            return err;
+        };
     }
     if (header.schemaName() == null) {
         if (detail) |d| {
@@ -983,6 +1010,10 @@ fn exchangeLocations(source: []const u8, detail: ?*OpenErrorDetail) !ExchangeLoc
                     const payload = try Header_.readBalancedParens(&tk);
                     if (try tk.next() != .semicolon) return error.MalformedToken;
                     if (std.ascii.eqlIgnoreCase(kw, "FILE_SCHEMA")) {
+                        if (saw_file_schema) {
+                            if (detail) |d| d.set("duplicate FILE_SCHEMA in header", .{});
+                            return error.MalformedToken;
+                        }
                         saw_file_schema = true;
                         switch (Header_.inspectFileSchemaPayload(payload)) {
                             .single => |raw| {
@@ -1366,9 +1397,9 @@ fn scanString(source: []const u8, position: *usize) !usize {
             pos += 1;
             continue;
         }
-        if (pos + 1 < source.len and source[pos + 1] == '\'') {
+        if (step_tokenizer.doubledQuoteEnd(source, pos)) |after| {
             needs_validation = true;
-            pos += 2;
+            pos = after;
             continue;
         }
         if (needs_validation) {
@@ -1767,4 +1798,75 @@ test "FILE_SCHEMA cardinality and unknown schema diagnostics (#159)" {
         "unknown schema 'IFC4X3'; known: IFC2X3, IFC4, IFC4X3_ADD2",
         unknown_detail.slice().?,
     );
+
+    // Malformed bare identifier FILE_SCHEMA(IFC4); rejected on all paths.
+    const bare_doc = "ISO-10303-21;HEADER;FILE_SCHEMA(IFC4);ENDSEC;DATA;ENDSEC;END-ISO-10303-21;";
+    try std.testing.expectError(error.MalformedToken, RecordStore.initReader(allocator, try allocator.dupe(u8, bare_doc)));
+    try std.testing.expectError(error.MalformedToken, schemaNameFromSourceWithDetail(bare_doc, null));
+
+    // Duplicate FILE_SCHEMA statements rejected even when second is valid.
+    for ([_][]const u8{
+        "ISO-10303-21;HEADER;FILE_SCHEMA(());FILE_SCHEMA(('IFC4'));ENDSEC;DATA;ENDSEC;END-ISO-10303-21;",
+        "ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));FILE_SCHEMA(('IFC4'));ENDSEC;DATA;ENDSEC;END-ISO-10303-21;",
+    }) |dup_doc| {
+        var dup_reader_detail: OpenErrorDetail = .{};
+        try std.testing.expectError(
+            error.MalformedToken,
+            RecordStore.initReaderWithDetail(allocator, try allocator.dupe(u8, dup_doc), &dup_reader_detail),
+        );
+        try std.testing.expectEqualStrings("duplicate FILE_SCHEMA in header", dup_reader_detail.slice().?);
+        var dup_edit_detail: OpenErrorDetail = .{};
+        try std.testing.expectError(error.MalformedToken, schemaNameFromSourceWithDetail(dup_doc, &dup_edit_detail));
+        try std.testing.expectEqualStrings("duplicate FILE_SCHEMA in header", dup_edit_detail.slice().?);
+    }
+
+    // Oversized (>64 KiB) schema name does not fail with OffsetOutOfRange.
+    {
+        const long_name = try allocator.alloc(u8, 70_000);
+        defer allocator.free(long_name);
+        @memset(long_name, 'X');
+        const long_doc = try std.fmt.allocPrint(
+            allocator,
+            "ISO-10303-21;HEADER;FILE_SCHEMA(('{s}'));ENDSEC;DATA;ENDSEC;END-ISO-10303-21;",
+            .{long_name},
+        );
+        defer allocator.free(long_doc);
+        var r = try RecordStore.initReader(allocator, try allocator.dupe(u8, long_doc));
+        defer r.deinit();
+        try std.testing.expectEqual(@as(usize, 70_000), r.schema().len);
+
+        var long_detail: OpenErrorDetail = .{};
+        formatUnsupportedSchemaDetail(&long_detail, long_name);
+        const msg = long_detail.slice().?;
+        try std.testing.expect(std.mem.indexOf(u8, msg, "...'; known: IFC2X3, IFC4, IFC4X3_ADD2") != null);
+    }
+
+    // Embedded NUL byte (\X\00) in schema name is escaped so C-string diagnostics never truncate.
+    {
+        var nul_detail: OpenErrorDetail = .{};
+        formatUnsupportedSchemaDetail(&nul_detail, "ABC\\X\\00XYZ");
+        const msg = nul_detail.slice().?;
+        try std.testing.expect(std.mem.indexOfScalar(u8, msg, 0) == null);
+        try std.testing.expectEqualStrings(
+            "unknown schema 'ABC\\x00XYZ'; known: IFC2X3, IFC4, IFC4X3_ADD2",
+            msg,
+        );
+    }
+
+    // Split doubled apostrophes inside entity records ('O'\n'Brien', 'O'\r\n'Brien').
+    {
+        const split_doc =
+            "ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;\n" ++
+            "#1=IFCORGANIZATION($,'O'\n'Brien',$,$,$);\n" ++
+            "#2=IFCORGANIZATION($,'O'\r\n'Brien',$,$,$);\n" ++
+            "ENDSEC;END-ISO-10303-21;\n";
+        var r = try RecordStore.initReader(allocator, try allocator.dupe(u8, split_doc));
+        defer r.deinit();
+        try std.testing.expectEqual(@as(usize, 2), r.count());
+        var out_buf: [32]u8 = undefined;
+        for (0..2) |row| {
+            const raw = r.attrAt(row, 1).?;
+            try std.testing.expectEqualStrings("O'Brien", try step_string.decodeStringPayloadStrict(raw[1 .. raw.len - 1], &out_buf));
+        }
+    }
 }

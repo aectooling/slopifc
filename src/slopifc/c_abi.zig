@@ -62,11 +62,10 @@ fn setParserError(err: parse_error.Error) void {
 /// Format an `UnsupportedSchema` last-error message naming the file's declared
 /// schema and the known supported schemas.
 pub fn setUnsupportedSchemaError(file: *const NativeFile) void {
-    const name = file.store.schema();
-    const shown = record_store.truncateUtf8(name, 64);
-    setLastError("UnsupportedSchema: unknown schema '{s}{s}'; known: {s}", .{
+    var buf: [260]u8 = undefined;
+    const shown = record_store.sanitizeSchemaName(&buf, file.store.schema());
+    setLastError("UnsupportedSchema: unknown schema '{s}'; known: {s}", .{
         shown,
-        if (shown.len < name.len) "..." else "",
         record_store.known_schemas_list,
     });
 }
@@ -497,14 +496,9 @@ pub fn isA(file: *const NativeFile, row: u32, name: []const u8) bool {
 /// its place would silently omit every subtype.
 fn subtypeSchema(f: *const NativeFile) error{UnsupportedSchema}!Schema {
     return f.schema orelse {
-        const name = f.store.schema();
-        // The authored name is unbounded. Shorten it on a UTF-8 boundary so the
-        // message always fits the last-error buffer.
-        var end = @min(name.len, 64);
-        while (end > 0 and end < name.len and name[end] & 0xC0 == 0x80) end -= 1;
-        setLastError("unsupported IFC schema \"{s}{s}\": subtype queries need a supported schema; query exact types instead", .{
-            name[0..end], if (end < name.len) "..." else "",
-        });
+        var buf: [260]u8 = undefined;
+        const shown = record_store.sanitizeSchemaName(&buf, f.store.schema());
+        setLastError("unsupported IFC schema \"{s}\": subtype queries need a supported schema; query exact types instead", .{shown});
         return error.UnsupportedSchema;
     };
 }

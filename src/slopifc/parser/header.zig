@@ -17,6 +17,7 @@ pub const Header = struct {
     /// Borrowed from file_schema or decoded_schema_name; projections already
     /// provide a decoded name, which need not itself be an unquoted STEP token.
     schema_name: ?[]const u8 = null,
+    duplicate_file_schema: bool = false,
     extras: std.ArrayListUnmanaged([]u8) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) Header {
@@ -65,18 +66,13 @@ pub const FileSchemaInspection = union(enum) {
 };
 
 /// Inspect the inner payload of `FILE_SCHEMA(<payload>);`.
-/// Recognizes `(( 'NAME' ))` as `.single`, `(( ))` or `(( 'A', 'B', ... ))` as
-/// `.wrong_count`, bare `NAME` (record-store projections) as `.single`, and
-/// any other syntax as `.malformed`.
+/// Strictly requires parenthesized list syntax `(( 'NAME' ))`: returns
+/// `.single` for one string, `.wrong_count` for `(( ))` or `(( 'A', 'B', ... ))`,
+/// and `.malformed` for any other syntax (such as bare `FILE_SCHEMA(IFC4);`).
 pub fn inspectFileSchemaPayload(payload: []const u8) FileSchemaInspection {
     var tk = Tokenizer.init(payload);
     var token = tk.next() catch return .malformed;
-    if (token != .l_paren) {
-        if (token == .keyword and (tk.next() catch return .malformed) == .eof) {
-            return .{ .single = token.keyword };
-        }
-        return .malformed;
-    }
+    if (token != .l_paren) return .malformed;
     token = tk.next() catch return .malformed;
     if (token == .r_paren) {
         if ((tk.next() catch return .malformed) != .eof) return .malformed;
@@ -121,6 +117,10 @@ pub fn parse(tk: *Tokenizer, header: *Header) Error!void {
                 } else if (std.ascii.eqlIgnoreCase(kw, "FILE_NAME")) {
                     try replacePayload(header, &header.file_name, payload);
                 } else if (std.ascii.eqlIgnoreCase(kw, "FILE_SCHEMA")) {
+                    if (header.file_schema != null) {
+                        header.duplicate_file_schema = true;
+                        return Error.MalformedToken;
+                    }
                     const decoded = if (Header.rawSchemaName(payload)) |name|
                         try step_string.decodeOwnedIfNeeded(header.allocator, name)
                     else

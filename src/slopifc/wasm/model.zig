@@ -507,11 +507,10 @@ const EntityValidation = union(enum) {
 pub fn requireModel(handle: u32, comptime allowed: []const State) ModelValidation {
     const result = requireRawModel(handle, allowed);
     if (result == .model and result.model.schema.bound == null) {
-        const name = result.model.file.schema();
-        const shown = record_store.truncateUtf8(name, 64);
-        return .{ .status = fail(.parse, "unsupported IFC schema \"{s}{s}\"; known: {s}", .{
+        var buf: [260]u8 = undefined;
+        const shown = record_store.sanitizeSchemaName(&buf, result.model.file.schema());
+        return .{ .status = fail(.parse, "unsupported IFC schema \"{s}\"; known: {s}", .{
             shown,
-            if (shown.len < name.len) "..." else "",
             record_store.known_schemas_list,
         }) };
     }

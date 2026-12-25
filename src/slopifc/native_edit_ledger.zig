@@ -49,9 +49,11 @@ fn singleQuoted(raw: []const u8, start: usize) ?usize {
     var j = start + 1;
     while (j < raw.len) {
         if (raw[j] == '\'') {
-            if (j + 1 < raw.len and raw[j + 1] == '\'') {
+            var next = j + 1;
+            while (next < raw.len and (raw[next] == '\r' or raw[next] == '\n')) : (next += 1) {}
+            if (next < raw.len and raw[next] == '\'') {
                 fallback = j;
-                j += 2;
+                j = next + 1;
                 continue;
             }
             return j;

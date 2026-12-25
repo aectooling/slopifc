@@ -79,9 +79,11 @@ pub const Scanner = struct {
                         i = try scanEnd(quoteEnd, text, i, poll);
                         if (i == text.len) break;
                         i += 1;
-                        if (i < text.len and text[i] == '\'') {
-                            if (@TypeOf(poll) != void) try poll.before(i, 1);
-                            i += 1;
+                        var peek = i;
+                        while (peek < text.len and (text[peek] == '\r' or text[peek] == '\n')) : (peek += 1) {}
+                        if (peek < text.len and text[peek] == '\'') {
+                            if (@TypeOf(poll) != void) try poll.before(i, peek - i + 1);
+                            i = peek + 1;
                             continue;
                         }
                         break;

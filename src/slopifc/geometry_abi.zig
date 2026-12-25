@@ -135,11 +135,10 @@ pub export fn slopifc_geometry_abi_version() u32 {
 /// belongs to the caller on success and on failure.
 pub fn failSchema(file: ?*const File) u32 {
     if (file) |f| {
-        const name = f.store.schema();
-        const shown = record_store.truncateUtf8(name, 64);
-        c.setLastError("geometry preparation failed: UnsupportedSchema: unknown schema '{s}{s}'; known: {s}", .{
+        var buf: [260]u8 = undefined;
+        const shown = record_store.sanitizeSchemaName(&buf, f.store.schema());
+        c.setLastError("geometry preparation failed: UnsupportedSchema: unknown schema '{s}'; known: {s}", .{
             shown,
-            if (shown.len < name.len) "..." else "",
             record_store.known_schemas_list,
         });
     } else {

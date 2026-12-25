@@ -609,7 +609,7 @@ fn plainString(source: []const u8, start: u32) ?[]const u8 {
         );
         if (marks == 0) continue;
         const end = pos + @ctz(marks);
-        if (text[end] != '\'' or end + 1 == text.len or text[end + 1] == '\'') return null;
+        if (text[end] != '\'' or end + 1 == text.len or step_tokenizer.doubledQuoteEnd(text, end) != null) return null;
         return text[0..end];
     }
     return null;

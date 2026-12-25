@@ -4,6 +4,7 @@ const deps = @import("bim_host.zig").bim_dependencies;
 const build = deps.construct;
 const edit = build.edit;
 const lazy = deps.lazy_value;
+const step_string = deps.step_string;
 const placement = deps.placement;
 pub const Transform = placement.Transform;
 pub const Value = deps.value.Value;
@@ -77,7 +78,18 @@ pub const Graph = struct {
     }
     pub noinline fn eq(g: *const Graph, id: u64, index: usize, kind: lazy.Kind, s: []const u8) bool {
         const v = g.attr(id, index) catch return false;
-        return v.kind == kind and std.ascii.eqlIgnoreCase(v.payload, s);
+        if (v.kind != kind) return false;
+        if (kind == .string and step_string.needsDecoding(v.payload)) {
+            var stack_buf: [128]u8 = undefined;
+            if (s.len <= stack_buf.len) {
+                const decoded = step_string.decodeStringPayloadBounded(v.payload, stack_buf[0..s.len]) catch return false;
+                return std.ascii.eqlIgnoreCase(decoded, s);
+            }
+            const buf = g.a.alloc(u8, v.payload.len) catch return false;
+            const decoded = step_string.decodeStringPayloadStrict(v.payload, buf) catch return false;
+            return std.ascii.eqlIgnoreCase(decoded, s);
+        }
+        return std.ascii.eqlIgnoreCase(v.payload, s);
     }
     pub noinline fn refs(g: *const Graph, id: u64, index: usize) ![]u64 {
         var iter = try (try g.attr(id, index)).refs();

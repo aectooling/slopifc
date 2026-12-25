@@ -1972,9 +1972,9 @@ fn isPlainArguments(text: []const u8) bool {
             },
             '$', '*' => i += 1,
             '\'' => {
-                // An escape in the string needs the parser.
+                // An escape or doubled apostrophe (including split across CR/LF) needs the parser.
                 i = std.mem.indexOfAnyPos(u8, text, i + 1, "'\\") orelse return false;
-                if (text[i] != '\'') return false;
+                if (text[i] != '\'' or Tokenizer_.doubledQuoteEnd(text, i) != null) return false;
                 i += 1;
             },
             'A'...'Z' => {

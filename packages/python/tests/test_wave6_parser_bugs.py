@@ -32,6 +32,9 @@ ISSUE_163_CASES = [
     ("LF inside", "Boden\nplatte", "Bodenplatte"),
     ("CR LF inside", "Boden\r\nplatte", "Bodenplatte"),
     ("CR only inside", "Boden\rplatte", "Bodenplatte"),
+    ("split doubled apostrophe LF", "O'\n'Brien", "O'Brien"),
+    ("split doubled apostrophe CRLF", "O'\r\n'Brien", "O'Brien"),
+    ("split doubled apostrophe CR", "O'\r'Brien", "O'Brien"),
     ("LF in an escape", "\\X2\\8E0F\n307F\\X0\\", "踏み"),
     ("CRLF in an escape", "\\X2\\8E0F\r\n307F\\X0\\", "踏み"),
     ("LF after \\X2", "\\X2\n\\8E0F307F\\X0\\", "踏み"),
@@ -240,3 +243,111 @@ def test_issue_159_unsupported_schema_ifc4x3_messages():
     assert "IFC4X3" in str(create_err.value)
     assert "IFC2X3" in str(create_err.value)
     assert "IFC4X3_ADD2" in str(create_err.value)
+
+
+# ---------------------------------------------------------------------------
+# Round-1 review regressions: GlobalId compare, malformed/duplicate FILE_SCHEMA,
+# edit open status 44 (parse_error), >64 KiB schema name, and NUL-byte sanitization
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "wrapped_guid",
+    [
+        "0000000000\n000000000002",
+        "0000000000\r\n000000000002",
+        "0000000000\\N\\000000000002",
+        "0000000000\\F\\000000000002",
+    ],
+)
+def test_compare_decodes_wrapped_global_ids(wrapped_guid):
+    base_ifc = (
+        HEAD
+        + "#1=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,$,$);\n"
+        + "#2=IFCWALL('0000000000000000000002',$,'Wall',$,$,$,$,$,$);\n"
+        + END
+    ).encode("utf-8")
+    wrapped_ifc = base_ifc.replace(b"0000000000000000000002", wrapped_guid.encode("utf-8"))
+    with slopifc.open_for_edit_bytes(base_ifc) as left, slopifc.open_for_edit_bytes(wrapped_ifc) as right:
+        assert right.by_guid("0000000000000000000002") is not None
+        with left.acquire_view() as lv, right.acquire_view() as rv, slopifc.compare(lv, rv) as report:
+            summary = report.summary
+            products = summary["counts"]["products"]
+            assert products["added"] == 0
+            assert products["removed"] == 0
+            assert products["changed"] == 0
+            assert products["unresolved"] == 0
+
+
+@pytest.mark.parametrize(
+    "bad_header",
+    [
+        "FILE_SCHEMA(IFC4);",
+        "FILE_SCHEMA(123);",
+        "FILE_SCHEMA(());FILE_SCHEMA(('IFC4'));",
+        "FILE_SCHEMA(('IFC4'));FILE_SCHEMA(('IFC4'));",
+    ],
+)
+def test_malformed_and_duplicate_file_schema_rejected_with_parse_error(bad_header):
+    data = (
+        "ISO-10303-21;\nHEADER;\n"
+        "FILE_DESCRIPTION((''),'2;1');\n"
+        "FILE_NAME('','',(''),(''),'','','');\n"
+        f"{bad_header}\n"
+        "ENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\n"
+    ).encode("utf-8")
+    with pytest.raises(OSError):
+        slopifc.open_bytes(data)
+    with pytest.raises(slopifc.IfcEditError) as edit_err:
+        slopifc.open_for_edit_bytes(data)
+    assert edit_err.value.code == "parse_error"
+    assert edit_err.value.status == 44
+
+
+def test_open_for_edit_preserves_parse_error_status_44_on_damaged_headers():
+    truncated = b"ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'"
+    for payload in (
+        truncated,
+        GOOD.replace("$);\n#2", "$)\n#2").encode("utf-8"),
+        GOOD.replace("ENDSEC;\nDATA", "DATA").encode("utf-8"),
+        (GOOD + "ISO-10303-21;\n").encode("utf-8"),
+    ):
+        with pytest.raises(slopifc.IfcEditError) as err:
+            slopifc.open_for_edit_bytes(payload)
+        assert err.value.code == "parse_error"
+        assert err.value.status == 44
+
+
+def test_oversized_and_nul_byte_schema_names_format_cleanly():
+    # >64 KiB unknown schema name
+    long_schema = "X" * 70_000
+    long_data = (SCHEMA_TEMPLATE % f"('{long_schema}')").encode("utf-8")
+    with slopifc.open_bytes(long_data) as model:
+        assert model.schema == long_schema
+    with pytest.raises(slopifc.IfcEditError) as long_err:
+        slopifc.open_for_edit_bytes(long_data)
+    assert long_err.value.code == "parse_error"
+    assert "..." in str(long_err.value)
+    assert "IFC4X3_ADD2" in str(long_err.value)
+
+    # Embedded NUL byte (\X\00) must not truncate C-string error messages
+    nul_data = (SCHEMA_TEMPLATE % "('ABC\\X\\00XYZ')").encode("utf-8")
+    with pytest.raises(slopifc.IfcEditError) as edit_err:
+        slopifc.open_for_edit_bytes(nul_data)
+    assert edit_err.value.code == "parse_error"
+    assert "ABC\\x00XYZ" in str(edit_err.value)
+    assert "IFC4X3_ADD2" in str(edit_err.value)
+
+    with slopifc.open_bytes(nul_data) as model:
+        with pytest.raises(RuntimeError) as table_err:
+            model.table([1], ["Name"])
+        assert "ABC\\x00XYZ" in str(table_err.value)
+        assert "IFC4X3_ADD2" in str(table_err.value)
+        with pytest.raises(RuntimeError) as psets_err:
+            model.psets()
+        assert "ABC\\x00XYZ" in str(psets_err.value)
+        assert "IFC4X3_ADD2" in str(psets_err.value)
+        with pytest.raises(ValueError) as geom_err:
+            model.prepare_geometry()
+        assert "ABC\\x00XYZ" in str(geom_err.value)
+        assert "IFC4X3_ADD2" in str(geom_err.value)

@@ -52,6 +52,9 @@ pub export fn slopifc_native_edit_attach(reader: ?*const anyopaque, lease: ?*con
     const settings: AttachOptions = if (lease) |l| l.* else .{};
     if (settings.abi_version != 1 or settings.descriptor_size < @sizeOf(AttachOptions) or settings.reserved != 0) return abi.fail(err_out, error.InvalidArgument, .{});
     var detail: records.OpenErrorDetail = .{};
-    target.* = attachOwner(file, settings, options, &detail) catch |err| return abi.fail(err_out, err, .{ .detail_message = detail.slice() });
+    target.* = attachOwner(file, settings, options, &detail) catch |err| return abi.fail(err_out, err, .{
+        .detail_message = detail.slice(),
+        .code_override = abi.openParseCode(err),
+    });
     return .ok;
 }

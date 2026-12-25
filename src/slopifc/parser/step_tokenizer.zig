@@ -251,8 +251,8 @@ fn TokenizerWithWhitespace(comptime extended: bool) type {
             const start = self.pos;
             self.pos += 1;
             while (std.mem.indexOfScalarPos(u8, self.buf, self.pos, '\'')) |quote| {
-                if (quote + 1 < self.buf.len and self.buf[quote + 1] == '\'') {
-                    self.pos = quote + 2;
+                if (doubledQuoteEnd(self.buf, quote)) |after| {
+                    self.pos = after;
                     continue;
                 }
                 if (self.validate_value_payloads) {
@@ -315,8 +315,8 @@ pub const StructuralScanner = struct {
                 self.pos += 1;
                 if (comptime !validate_payloads) {
                     while (std.mem.indexOfScalarPos(u8, self.buf, self.pos, '\'')) |quote| {
-                        if (quote + 1 < self.buf.len and self.buf[quote + 1] == '\'') {
-                            self.pos = quote + 2;
+                        if (doubledQuoteEnd(self.buf, quote)) |after| {
+                            self.pos = after;
                             continue;
                         }
                         self.pos = quote + 1;
@@ -335,9 +335,9 @@ pub const StructuralScanner = struct {
                         self.pos += 1;
                         continue;
                     }
-                    if (self.pos + 1 < self.buf.len and self.buf[self.pos + 1] == '\'') {
+                    if (doubledQuoteEnd(self.buf, self.pos)) |after| {
                         needs_validation = true;
-                        self.pos += 2;
+                        self.pos = after;
                         continue;
                     }
                     self.longest_string_span = @max(self.longest_string_span, self.pos - payload_start);
@@ -385,6 +385,15 @@ pub const StructuralScanner = struct {
         return null;
     }
 };
+
+/// Given `quote` at `'\''` inside a STEP string, returns the offset right after
+/// a doubled apostrophe (`''`, skipping any raw CR/LF octets between the two
+/// apostrophes per ISO 10303-21 §5.2/§5.6), or null if `quote` closes the string.
+pub inline fn doubledQuoteEnd(buf: []const u8, quote: usize) ?usize {
+    var next = quote + 1;
+    while (next < buf.len and (buf[next] == '\n' or buf[next] == '\r')) : (next += 1) {}
+    return if (next < buf.len and buf[next] == '\'') next + 1 else null;
+}
 
 fn validateStringPayload(payload: []const u8) Error!void {
     step_string.validateStringPayloadStrict(payload) catch |err| return switch (err) {
