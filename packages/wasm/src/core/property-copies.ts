@@ -1,5 +1,5 @@
 /** The caller's half of property edits and saves: what runs before a call crosses to a worker. */
-import { copyArray, copyEditValue, copyText, copyBytes } from '../abi/edit-values.js'
+import { copyArray, copyEditValue, copyText, copyBytes, type EditValueInput } from '../abi/edit-values.js'
 import { IfcInvalidArgumentError, IfcInvalidStateError } from '../errors.js'
 import type { IfcOwnerHistory, IfcPropertyEdit, IfcAddPropertySet } from './property-editor.js'
 import { copyMutationOptions } from './named-editor.js'
@@ -47,7 +47,7 @@ function copyOwnerHistory(owner?: IfcOwnerHistory): IfcOwnerHistory | undefined 
   return { user: owner.user, application: owner.application, timestamp: owner.timestamp }
 }
 
-export function copyPropertyEdits(requests: readonly IfcPropertyEdit[]): IfcPropertyEdit[] {
+export function copyPropertyEdits(requests: readonly IfcPropertyEdit<EditValueInput>[]): IfcPropertyEdit[] {
   const batch = copyArray(requests, request => ({ request, options: copyMutationOptions(request) }))
   return batch.map(({ request, options }) => {
     const { propertySet, property, products, value, createName, valueType, scope, ownerHistory } = request
@@ -61,7 +61,7 @@ export function copyPropertyEdits(requests: readonly IfcPropertyEdit[]): IfcProp
   })
 }
 
-export function copyAddPropertySet(request: IfcAddPropertySet): IfcAddPropertySet {
+export function copyAddPropertySet(request: IfcAddPropertySet<EditValueInput>): IfcAddPropertySet {
   const options = copyMutationOptions(request)
   const { products, name, properties, ownerHistory, randomBytes } = request
   return {

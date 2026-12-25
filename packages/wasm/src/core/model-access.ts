@@ -6,7 +6,7 @@ import type { WasmRawApi } from '../abi/raw-api.js'
 import { IfcAbiError, IfcInvalidStateError } from '../errors.js'
 import type { IfcPreparedModel } from './model.types.js'
 import type { IfcSemanticRelationIndex } from '../tables/semantic-relation-index.types.js'
-import type { IfcRevisionChange, IfcAttributeEdit, IfcMutationResult, EnterEditingOptions, IfcEditingState } from '../snapshot/editing.types.js'
+import type { EditValueInput, IfcRevisionChange, IfcAttributeEdit, IfcMutationResult, EnterEditingOptions, IfcEditingState } from '../snapshot/editing.types.js'
 
 import type { CurveQualityOptions } from './prepare-options.types.js'
 
@@ -36,7 +36,7 @@ export interface ModelEditingControl {
   hasPublishedEdits(): boolean
   summary(): IfcRevisionChange
   canClearHistory(): import('../snapshot/editing.types.js').IfcClearHistoryPreflight
-  mutate(operation: 'commit' | 'undo' | 'redo' | 'clearHistory', edits?: readonly IfcAttributeEdit[], beforeInvalidate?: () => void): IfcMutationResult
+  mutate(operation: 'commit' | 'undo' | 'redo' | 'clearHistory', edits?: readonly IfcAttributeEdit<EditValueInput>[], beforeInvalidate?: () => void): IfcMutationResult
   enter(options?: EnterEditingOptions, beforeRelease?: () => void): IfcSemanticRelationIndex | undefined
   refresh(change: IfcRevisionChange, beforeInvalidate?: () => void, forceSemantics?: boolean, operation?: 'propertyValues' | 'commit' | 'undo' | 'redo' | 'clearHistory'): IfcSemanticRelationIndex | undefined
   topologyGeneration(): number

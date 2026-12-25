@@ -1,4 +1,4 @@
-import { encodeEditValue, editEntityId, type EditValue } from '../abi/edit-values.js'
+import { copyEditValue, encodeEditValue, editEntityId, type EditValue, type EditValueInput } from '../abi/edit-values.js'
 import { editErrorContext, IfcError, namedEditError, type IfcEditErrorDetails } from '../errors.js'
 import type { EditSchema } from './edit-schema.js'
 import type { IfcEntityStore } from './entities.types.js'
@@ -105,10 +105,11 @@ function domain(value: EditValue, table: EditSchemaTable, typeName?: string): vo
 }
 
 /** Validate before joining values into an anonymous native request tuple. */
-export function validateEditInput(value: EditValue, context: EditValidationContext | undefined, details: IfcEditErrorDetails | (() => IfcEditErrorDetails), expected?: { kind: string; typeName: string }): Uint8Array {
+export function validateEditInput(value: EditValueInput, context: EditValidationContext | undefined, details: IfcEditErrorDetails | (() => IfcEditErrorDetails), expected?: { kind: string; typeName: string }): Uint8Array {
   try {
-    domain(value, context?.table, expected?.typeName)
-    return encodeEditValue(value)
+    const normalized = copyEditValue(value)
+    domain(normalized, context?.table, expected?.typeName)
+    return encodeEditValue(normalized)
   } catch (error) {
     if (error instanceof IfcError && error.code === 'invalid_value' && expected) {
       // The schema target takes precedence over the malformed payload's encoder kind.
@@ -119,13 +120,17 @@ export function validateEditInput(value: EditValue, context: EditValidationConte
   }
 }
 
-export function validateAttributeInput(value: EditValue, context: EditValidationContext | undefined, id: number | bigint, index: number, requestIndex: number): Uint8Array {
+export function validateAttributeInput(value: EditValueInput, context: EditValidationContext | undefined, id: number | bigint, index: number, requestIndex: number): Uint8Array {
   // Only lists, enumerations and numbers read the slot's declared type. Other
   // kinds look the entity up only to describe a failure, on the path below.
-  const slotTyped = value.kind === 'list' || value.kind === 'enumeration' || value.kind === 'integer' || value.kind === 'real32' || value.kind === 'real64'
+  const kind = value?.kind
+  const slotTyped = kind === 'list' || kind === 'enum' || kind === 'enumeration' || kind === 'integer' || kind === 'real' || kind === 'real32' || kind === 'real64'
   if (!slotTyped) {
-    try { domain(value, context?.table); return encodeEditValue(value) }
-    catch { /* Repeat with the slot descriptor to report the failure. */ }
+    try {
+      const normalized = copyEditValue(value)
+      domain(normalized, context?.table)
+      return encodeEditValue(normalized)
+    } catch { /* Repeat with the slot descriptor to report the failure. */ }
   }
   let entityType: string | undefined
   let descriptor: AttributeSlotDescriptor | undefined

@@ -28,12 +28,15 @@ import {
   createSlopIfc,
   prepareSnapshot,
   resolvePrepareOptions,
+  toEditValue,
   toExpressID,
   toSafeNumber,
 } from '@aectooling/slopifc-wasm'
 
 import type {
   CreateSlopIfcOptions,
+  EditValue,
+  EditValueInput,
   IfcAnalyticBrepColumns,
   IfcAnalyticBrepResult,
   IfcGeometryBatchIterator,
@@ -115,12 +118,15 @@ export const publicValues = [
   createSlopIfc,
   prepareSnapshot,
   resolvePrepareOptions,
+  toEditValue,
   toExpressID,
   toSafeNumber,
 ] as const
 
 export type PublicTypes = {
   createOptions: CreateSlopIfcOptions
+  editValue: EditValue
+  editValueInput: EditValueInput
   batchTable: IfcBatchTable
   conversionFormat: IfcConversionFormat
   conversionGeometryOptions: IfcConversionGeometryOptions

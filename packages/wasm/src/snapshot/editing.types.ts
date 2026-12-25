@@ -33,15 +33,15 @@ export interface IfcEditingState {
   readonly anchorCount: number
   readonly semanticBytes: number
 }
-import type { EditValue } from '../abi/edit-values.js'
+import type { EditValue, EditValueInput } from '../abi/edit-values.js'
 
-export type { EditValue } from '../abi/edit-values.js'
+export type { EditValue, EditValueInput } from '../abi/edit-values.js'
 
 /** One typed attribute update, staged atomically with the rest of its batch. */
-export interface IfcAttributeEdit {
+export interface IfcAttributeEdit<V extends EditValueInput = EditValue> {
   expressID: bigint | number
   attribute: number
-  value: EditValue
+  value: V
 }
 
 /** One Express ID or a batch of Express IDs to delete in a single transaction. */

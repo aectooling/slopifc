@@ -1,5 +1,5 @@
 import { requireEditTarget, type EditValidationContext } from './edit-validation.js'
-import { copyArray, copyBytes, copyEditValue, editEntityId, type EditValue } from '../abi/edit-values.js'
+import { copyArray, copyBytes, copyEditValue, editEntityId, type EditValue, type EditValueInput } from '../abi/edit-values.js'
 import { IfcInvalidArgumentError, IfcError, editErrorContext, namedEditError } from '../errors.js'
 import type { EditSchema, IfcAttributeName, IfcEntityName, IfcSchemaRelease } from './edit-schema.js'
 import { createPropertyNameLookup } from './property-lookup.js'
@@ -23,11 +23,11 @@ export type IfcNamedPropertyOptions = IfcNamedEditOptions & {
 } & (
   /** Intentional wrapper conversion always requires a named target type. */
   { convert: true; valueType: string } | { convert?: false; valueType?: string })
-export type IfcPropertyInput = string | number | bigint | boolean | EditValue
+export type IfcPropertyInput = string | number | bigint | boolean | EditValueInput
 export interface IfcNamedAttributeEdit<T extends IfcEntityName = IfcEntityName, R extends IfcSchemaRelease = IfcSchemaRelease> extends IfcNamedEditOptions {
   expressID: number | bigint
   name: IfcAttributeName<T, R>
-  value: string | EditValue
+  value: string | EditValueInput
 }
 export interface IfcNamedEditResult {
   revision: bigint
@@ -37,7 +37,7 @@ export interface IfcNamedEditResult {
 /** Shared signatures for synchronous models and async local/worker sessions. */
 export interface IfcNamedEditor<Result = IfcNamedEditResult> {
   /** Set a scalar schema attribute on an IfcObjectDefinition, including inherited names. Refuses identity and structural slots. */
-  setAttribute<T extends IfcEntityName = IfcEntityName, R extends IfcSchemaRelease = IfcSchemaRelease>(id: IfcEditTarget, name: IfcAttributeName<T, R>, value: string | EditValue, options?: IfcNamedEditOptions): Result
+  setAttribute<T extends IfcEntityName = IfcEntityName, R extends IfcSchemaRelease = IfcSchemaRelease>(id: IfcEditTarget, name: IfcAttributeName<T, R>, value: string | EditValueInput, options?: IfcNamedEditOptions): Result
   /** Resolve every name before committing the entire selection as one transaction and undo step. */
   setAttributes<T extends IfcEntityName = IfcEntityName, R extends IfcSchemaRelease = IfcSchemaRelease>(edits: readonly IfcNamedAttributeEdit<T, R>[], options?: IfcNamedEditOptions): Result
   /** Edit a named scalar property. Defaults to only-this occurrence isolation, preserving its IFC wrapper. */
@@ -120,6 +120,19 @@ const kinds: Record<string, readonly string[]> = {
   boolean: ['boolean'], logical: ['logical', 'boolean'], enum: ['enumeration'],
   binary: ['binary'], aggregate: ['list'], entity: ['ref'],
 }
+function coerceForCategory(category: string | undefined, value: EditValue): EditValue {
+  if (value.kind !== 'enumeration' || typeof value.value !== 'string') return value
+  const upper = value.value.toUpperCase()
+  if (category === 'boolean') {
+    if (upper === 'T') return { kind: 'boolean', value: true }
+    if (upper === 'F') return { kind: 'boolean', value: false }
+  } else if (category === 'logical') {
+    if (upper === 'T') return { kind: 'logical', value: true }
+    if (upper === 'F') return { kind: 'logical', value: false }
+    if (upper === 'U') return { kind: 'logical', value: 'unknown' }
+  }
+  return value
+}
 function matches(category: string, value: EditValue): boolean {
   return value.kind === 'omitted' || value.kind === 'derived' || (kinds[category]?.includes(value.kind) ?? false)
 }
@@ -132,7 +145,7 @@ function attribute(table: EditSchema, type: string, name: string): readonly [num
   }
   return undefined
 }
-function scalar(value: Exclude<IfcPropertyInput, EditValue>): EditValue {
+function scalar(value: Exclude<IfcPropertyInput, EditValueInput>): EditValue {
   switch (typeof value) {
     case 'string': return { kind: 'string', value }
     case 'number': return { kind: 'real64', value }
@@ -190,7 +203,8 @@ export function createNamedEditor(editor: Pick<IfcPropertyEditor, 'commit' | 'ge
             if (edit.name === 'GlobalId' || edit.name === 'OwnerHistory' || category === 'entity' || category === 'aggregate' || category === 'select') {
               namedEditError(['GlobalId', 'OwnerHistory'].includes(edit.name) ? 'identity_attribute' : 'structural_attribute', `${type}.${edit.name} is identity or structural data.`, { entityId: id, entityType: type, attributeName: edit.name, productIndex }, 'Use an explicit indexed commit after checking identity and references.')
             }
-            const value = typeof edit.value === 'string' ? { kind: 'string' as const, value: edit.value } : edit.value
+            const rawValue = typeof edit.value === 'string' ? { kind: 'string' as const, value: edit.value } : (edit.value as EditValue)
+            const value = rawValue && typeof rawValue === 'object' ? coerceForCategory(category, rawValue) : rawValue
             if (!value || typeof value !== 'object' || !matches(category, value)) return editErrorContext(new IfcInvalidArgumentError('edit: value_kind'), { entityId: id, entityType: type, attributeName: edit.name, expectedKind: category, receivedKind: value?.kind ?? typeof value })
             const pair = `${id}:${index}`
             if (pairs.has(pair)) namedEditError('duplicate_attribute', `Attribute ${edit.name} on #${id} is targeted twice.`, { requestIndex, productIndex, entityId: id, entityType: type, attributeName: edit.name }, 'Supply one value per target and attribute in a batch.')
@@ -244,14 +258,21 @@ export function createNamedEditor(editor: Pick<IfcPropertyEditor, 'commit' | 'ge
           const hint = options.valueType?.toUpperCase()
           if (expected && hint && hint !== expected && !options.convert) namedEditError('property_type_change', `Expected existing wrapper ${expected}, received creation hint ${hint}.`, { ...details, expectedKind: expected, receivedKind: typeof value === 'object' && value !== null ? value.kind === 'typed' ? value.value.kind : value.kind : scalar(value).kind }, `Omit the creation hint for this existing property. ${scalarRecovery(expected, table.wrappers[expected], value)}`)
           const initialWrapper = options.convert || expected === undefined ? hint ?? expected : expected
-          let input = typeof value === 'object' && value !== null ? value : scalar(value as Exclude<IfcPropertyInput, EditValue>)
+          let input: EditValue = typeof value === 'object' && value !== null ? value : scalar(value as Exclude<IfcPropertyInput, EditValueInput>)
           if (!input || typeof input.kind !== 'string' || (input.kind === 'typed' && (typeof input.name !== 'string' || !input.value))) {
             namedEditError('property_type_change', `Expected ${initialWrapper ?? 'an explicit valueType'}, received ${typeof value}.`, { ...details, expectedKind: initialWrapper ?? 'an explicit valueType', receivedKind: typeof value }, scalarRecovery(initialWrapper, initialWrapper === undefined ? undefined : table.wrappers[initialWrapper], value))
           }
           const suppliedWrapper = input.kind === 'typed' ? input.name.toUpperCase() : undefined
           const wrapper = options.convert ? hint ?? expected : expected === undefined ? hint ?? suppliedWrapper : expected
-          const payload = input.kind === 'typed' ? input.value : input
           const category = wrapper === undefined ? undefined : table.wrappers[wrapper]
+          let payload = input.kind === 'typed' ? input.value : input
+          if (payload && typeof payload === 'object') {
+            const coerced = coerceForCategory(category, payload)
+            if (coerced !== payload) {
+              payload = coerced
+              input = input.kind === 'typed' ? { kind: 'typed', name: input.name, value: coerced } : coerced
+            }
+          }
           // No inference from lexical payload: the schema determines the wrapper category.
           if (!quantity && input.kind !== 'omitted' && (!wrapper || !category || !matches(category, payload) || payload.kind === 'derived' || (suppliedWrapper !== undefined && suppliedWrapper !== wrapper))) {
             namedEditError('property_type_change', `Expected ${wrapper ?? 'an explicit valueType'}, received ${suppliedWrapper && suppliedWrapper !== wrapper ? `${suppliedWrapper} (${payload.kind} payload)` : payload.kind}.`, { ...details, expectedKind: wrapper ?? 'an explicit valueType for an untyped/empty value', receivedKind: payload.kind }, scalarRecovery(wrapper, category, value))

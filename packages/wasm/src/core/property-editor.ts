@@ -1,7 +1,7 @@
 import {byogEditor, type IfcByogEditor} from './byog-editor.js'
 import { requireEditTarget, requireEditableType, attributeDescriptor, targetContext, validateAttributeInput, validateEditInput, isSchemaSubtype, type EditValidationContext } from './edit-validation.js'
 import { checkExpectedRevision, copyMutationOptions, createNamedEditor, type IfcMutationOptions, type IfcNamedEditor } from './named-editor.js'
-import { copyArray, copyBytes, copyEditValue, editEntityId, encodeEditAttributes, encodeEditValue, validateEditString, type EditValue } from '../abi/edit-values.js'
+import { copyArray, copyBytes, copyEditValue, editEntityId, encodeEditAttributes, encodeEditValue, validateEditString, type EditValue, type EditValueInput } from '../abi/edit-values.js'
 import type { IfcAttributeEdit, IfcDeleteTarget } from '../snapshot/editing.types.js'
 import { type WasmRawApi } from '../abi/raw-api.js'
 import { builderAbortReason, copyMappedItemColumns, copyProductColumns, copySweptSolidColumns, encodeProductNames, globalIdBytes, productEntropyBytes, type IfcBuilderOptions, type IfcMappedItemColumns, type IfcMappedItemResult, type IfcProductColumns, type IfcProductResult, type IfcSweptSolidColumns, type IfcSweptSolidResult, brepEncoding, copyAnalyticBrepColumns, type IfcAnalyticBrepColumns, type IfcAnalyticBrepOptions, type IfcAnalyticBrepResult } from './builders.js'
@@ -9,27 +9,27 @@ import { attributeBatchFailure, editErrorContext, IfcAbiError, IfcClosedModelErr
 import { abortReason, copyPrepareDeleteIndexOptions, DELETE_INDEX_CHUNK_ROWS, isPromiseLike, notifyObserver, type IfcDeleteIndexBudget, type IfcDeleteIndexInfo, type IfcPrepareDeleteIndexOptions } from './delete-index.js'
 import { copyPlacedProduct, encodeBootstrap, encodeHeaderStamp, encodePlacedProduct, encodeStoreys, type IfcAddStoreysOptions, type IfcBootstrapOptions, type IfcBootstrapResult, type IfcDeletePlanRow, type IfcHeaderStamp, type IfcPlacedProduct, type IfcProductDeletePlan, type IfcStorey } from './authoring.js'
 import type { IfcTriangleMeshColumns, IfcTriangleMeshOptions, IfcTriangleMeshResult } from './triangle-meshes.js'
-export type { EditValue } from '../abi/edit-values.js'
+export type { EditValue, EditValueInput } from '../abi/edit-values.js'
 /** @deprecated Use only-this or shared. Retained for existing viewer clients. */
 export type IfcLegacyPropertyScope = 'products' | 'shared-definition'
 export type IfcPropertyScope = 'only-this' | 'shared' | IfcLegacyPropertyScope
 export type IfcOwnerHistory = bigint | number | { user: bigint | number; application: bigint | number; timestamp: bigint }
-export type IfcSingleValueProperty = { name: string; value: EditValue }
-export type IfcAddPropertySet = IfcMutationOptions & {
+export type IfcSingleValueProperty<V extends EditValueInput = EditValue> = { name: string; value: V }
+export type IfcAddPropertySet<V extends EditValueInput = EditValue> = IfcMutationOptions & {
   products: readonly (bigint | number)[]
   name: string
-  properties: readonly IfcSingleValueProperty[]
+  properties: readonly IfcSingleValueProperty<V>[]
   ownerHistory?: IfcOwnerHistory
   /** Two independent 128-bit values (set and relationship). Default: crypto.getRandomValues. */
   randomBytes?: Uint8Array
 }
-export type IfcPropertyEdit = IfcMutationOptions & {
+export type IfcPropertyEdit<V extends EditValueInput = EditValue> = IfcMutationOptions & {
   products: readonly (bigint | number)[]
   propertySet: bigint | number
   property: bigint | number
   /** Add this missing single-value property to propertySet atomically. Internal named create path. */
   createName?: string
-  value: EditValue
+  value: V
   /** Explicitly opt in to changing the existing IFC wrapper type; must match value.name. */
   valueType?: string
   /** Product scope refuses unnamed inherited sets (UnnamedInheritedPropertySet). Shared-definition stays allowed. */
@@ -47,7 +47,7 @@ export type IfcDeleteOptions = IfcMutationOptions & {
 }
 import { bimEditor, type IfcBimEditor } from './bim-authoring.js'
 import { PULL_ID_SPAN, drawSaveOwner, copyPropertyEdits, copyAddPropertySet } from './property-copies.js'
-export type IfcCreateAttributes = readonly EditValue[] | Readonly<Record<string, EditValue>>
+export type IfcCreateAttributes = readonly EditValueInput[] | Readonly<Record<string, EditValueInput>>
 
 export interface IfcBulkBuilders {
   /** Append storeys to an existing IfcBuilding and return their Express IDs in input order. */
@@ -72,7 +72,7 @@ export interface IfcEditTransaction extends IfcBulkBuilders {
   reserveIds(count: number | bigint): bigint
   createTyped(type: string, attributes: IfcCreateAttributes): bigint
   createTypedAt(id: number | bigint, type: string, attributes: IfcCreateAttributes): bigint
-  stageAttributes(edits: readonly IfcAttributeEdit[]): void
+  stageAttributes(edits: readonly IfcAttributeEdit<EditValueInput>[]): void
 }
 
 export interface IfcPropertyEditor extends IfcBulkBuilders, IfcNamedEditor, IfcBimEditor, IfcByogEditor {
@@ -102,7 +102,7 @@ export interface IfcPropertyEditor extends IfcBulkBuilders, IfcNamedEditor, IfcB
   visiblePropertyUserCount(set: number | bigint, property: number | bigint): number
   visiblePropertyUsers(set: number | bigint, property: number | bigint): bigint[]
   /** Atomically replace indexed attributes without geometry preparation; returns a bigint revision. Wrapper conversions use setPropertyValue with valueType. */
-  commit(edits: readonly IfcAttributeEdit[], options?: IfcMutationOptions): bigint
+  commit(edits: readonly IfcAttributeEdit<EditValueInput>[], options?: IfcMutationOptions): bigint
   /** Delete one or more live entities in one undo step. Throws an IfcError with code `entity_referenced` if any surviving entity references a target. Returns the new revision. */
   deleteEntities(target: IfcDeleteTarget, options?: IfcDeleteOptions): bigint
   /** Build the complete base index used for delete checks, in chunks. A throw from
@@ -126,17 +126,17 @@ export interface IfcPropertyEditor extends IfcBulkBuilders, IfcNamedEditor, IfcB
   /** Add/remove occurrence membership in one atomic transaction. */
   updateRelationshipMembers(requests: readonly IfcRelationshipMembershipEdit[], options?: IfcMutationOptions): void
   /** Each call is one transaction and one undo entry. Returns the resulting set ID. */
-  addPropertySet(request: IfcAddPropertySet): bigint
+  addPropertySet(request: IfcAddPropertySet<EditValueInput>): bigint
   /** Create an IfcElementQuantity. Supply typed length, area, volume, count, mass or time measures. */
-  addQuantitySet(request: IfcAddPropertySet): bigint
+  addQuantitySet(request: IfcAddPropertySet<EditValueInput>): bigint
   /** Remove an occurrence set added since the saved baseline, including its private
    * single-value properties and added relationships. Refuses existing/shared records.
    * One atomic, undoable transaction; later unrelated edits are preserved. */
   removeAddedPropertySet(set: bigint | number, options?: IfcMutationOptions): bigint
   /** Edit one scalar, defaulting to isolation of the selected products. Preserves its wrapper type. */
-  setPropertyValue(request: IfcPropertyEdit, randomBytes?: Uint8Array, options?: IfcMutationOptions): bigint
+  setPropertyValue(request: IfcPropertyEdit<EditValueInput>, randomBytes?: Uint8Array, options?: IfcMutationOptions): bigint
   /** One transaction; relationship membership rewrites coalesce. Returns the last resulting set. */
-  setPropertyValues(requests: readonly IfcPropertyEdit[], randomBytes?: Uint8Array, options?: IfcMutationOptions): bigint
+  setPropertyValues(requests: readonly IfcPropertyEdit<EditValueInput>[], randomBytes?: Uint8Array, options?: IfcMutationOptions): bigint
   /** Undo one transaction; returns the new monotonic bigint revision. */
   undo(options?: IfcMutationOptions): bigint
   /** Redo one transaction; returns the new monotonic bigint revision. */
@@ -594,7 +594,7 @@ export function createPropertyEditor(raw: () => WasmRawApi, handle: number, asse
       propertyName: request.createName ?? readName(request.property, 0, 'IFCPROPERTYSINGLEVALUE'), setName: readName(request.propertySet, 2, 'IFCPROPERTYSET'),
     })
   }
-  const setValues = (input: readonly IfcPropertyEdit[], supplied?: Uint8Array, options?: IfcMutationOptions, routes?: import('../abi/raw-api.types.js').RawEditPropertyRoute[]) => {
+  const setValues = (input: readonly IfcPropertyEdit<EditValueInput>[], supplied?: Uint8Array, options?: IfcMutationOptions, routes?: import('../abi/raw-api.types.js').RawEditPropertyRoute[]) => {
     assertIdle()
     const settings = copyMutationOptions(options)
     const requests = copyPropertyEdits(input)
@@ -616,13 +616,14 @@ export function createPropertyEditor(raw: () => WasmRawApi, handle: number, asse
           const setEntity = info?.entities.get(request.propertySet)
           const propertySet = setEntity?.getTypeName().toUpperCase() === 'IFCPROPERTYSET' ? setEntity : undefined
           const nominal = singleValue?.get('NominalValue')
-          const expectedType = request.valueType ?? (nominal?.kind === 'typed' ? nominal.typeName : request.value.kind === 'typed' ? request.value.name : undefined)
-          validateEditInput(request.value, info, {
+          const normalizedValue = request.value as EditValue
+          const expectedType = request.valueType ?? (nominal?.kind === 'typed' ? nominal.typeName : normalizedValue.kind === 'typed' ? normalizedValue.name : undefined)
+          validateEditInput(normalizedValue, info, {
             ...targetContext(info, request.products[0]), requestIndex, productIndex: 0,
             propertyId: request.createName ? undefined : editEntityId(request.property), propertySetId: editEntityId(request.propertySet),
             propertyName: request.createName ?? singleValue?.getString('Name'), setName: propertySet?.getString('Name'),
           }, expectedType ? { typeName: expectedType, kind: info?.table?.wrappers[expectedType.toUpperCase()] ?? expectedType } : undefined)
-          return list([products(request.products), ref(request.propertySet), request.createName === undefined ? ref(request.property) : { kind: 'string', value: request.createName }, request.value, { kind: 'integer', value: (request.scope === 'shared-definition' || request.scope === 'shared') ? 1n : 0n }, history(request.ownerHistory), request.valueType === undefined ? { kind: 'omitted' } : { kind: 'string', value: request.valueType }])
+          return list([products(request.products), ref(request.propertySet), request.createName === undefined ? ref(request.property) : { kind: 'string', value: request.createName }, normalizedValue, { kind: 'integer', value: (request.scope === 'shared-definition' || request.scope === 'shared') ? 1n : 0n }, history(request.ownerHistory), request.valueType === undefined ? { kind: 'omitted' } : { kind: 'string', value: request.valueType }])
         } catch (error) {
           try { editErrorContext(error, { ...(error instanceof IfcError && error.entityId !== undefined ? {} : targetContext(context?.(), request.products[0])), requestIndex }) }
           catch (enriched) { return propertyFailure(enriched, requests) }
@@ -646,17 +647,18 @@ export function createPropertyEditor(raw: () => WasmRawApi, handle: number, asse
       }
     }
   }
-  const addDefinition = (input: IfcAddPropertySet, quantity: boolean) => {
+  const addDefinition = (input: IfcAddPropertySet<EditValueInput>, quantity: boolean) => {
     assertIdle()
     const request = copyAddPropertySet(input)
     assertEditable(); check(request)
     try {
       const encoded = encodeEditValue(list([entropy(32, request.randomBytes), products(request.products), { kind: 'string', value: request.name }, list(request.properties.map((property, requestIndex) => {
-        const info = context?.(), typeName = property.value.kind === 'typed' ? property.value.name : undefined
+        const normalizedValue = property.value as EditValue
+        const info = context?.(), typeName = normalizedValue.kind === 'typed' ? normalizedValue.name : undefined
         try { validateEditString(property.name) }
         catch (error) { return editErrorContext(error, { ...targetContext(info, request.products[0]), requestIndex, propertyName: property.name, setName: request.name }) }
-        validateEditInput(property.value, info, { ...targetContext(info, request.products[0]), requestIndex, productIndex: 0, setName: request.name, propertyName: property.name }, typeName ? { typeName, kind: info?.table?.wrappers[typeName.toUpperCase()] ?? typeName } : undefined)
-        return list([{ kind: 'string', value: property.name }, property.value])
+        validateEditInput(normalizedValue, info, { ...targetContext(info, request.products[0]), requestIndex, productIndex: 0, setName: request.name, propertyName: property.name }, typeName ? { typeName, kind: info?.table?.wrappers[typeName.toUpperCase()] ?? typeName } : undefined)
+        return list([{ kind: 'string', value: property.name }, normalizedValue])
       })), history(request.ownerHistory)]))
       return publish(request, () => {
         const result = raw().editProperties(handle, quantity ? 4 : 0, encoded)
@@ -689,8 +691,9 @@ export function createPropertyEditor(raw: () => WasmRawApi, handle: number, asse
         // Native #0 denotes a property that was never published; identify its product.
         delete error.entityId; delete error.entityType; delete error.propertyId
       }
+      const propertyValue = property?.value as EditValue | undefined
       return editErrorContext(error, { ...targetContext(info, request.products[0]), setName: request.name,
-        propertyName: property?.name, expectedType: property?.value.kind === 'typed' ? property.value.name : undefined })
+        propertyName: property?.name, expectedType: propertyValue?.kind === 'typed' ? propertyValue.name : undefined })
     }
   }
   const editor: Omit<IfcPropertyEditor, keyof IfcNamedEditor> = {

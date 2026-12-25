@@ -569,10 +569,10 @@ export class IfcInvalidStateError extends IfcError {}
 /** An argument was missing, malformed or out of the documented domain. */
 export class IfcInvalidArgumentError extends IfcError {}
 
-/** The requested schema has no from-scratch authoring support. */
+/** The requested schema is not supported for authoring or subtype queries. */
 export class IfcUnsupportedSchemaError extends IfcInvalidArgumentError {
-  constructor(readonly schema: string) {
-    super(`Unsupported IFC authoring schema "${schema}". Choose IFC4, IFC2X3 or IFC4X3_ADD2.`)
+  constructor(readonly schema: string, message?: string) {
+    super(message ?? `Unsupported IFC authoring schema "${schema}". Choose IFC4, IFC2X3 or IFC4X3_ADD2.`)
     this.code = 'invalid_value'
   }
 }
@@ -665,6 +665,7 @@ const WORKER_ERROR_TYPES = [
 
 export function workerErrorName(error: unknown) {
   if (error instanceof IfcAbiVersionError) return 'IfcAbiVersionError'
+  if (error instanceof IfcUnsupportedSchemaError) return 'IfcUnsupportedSchemaError'
   return WORKER_ERROR_TYPES.find(([, ErrorType]) => error instanceof ErrorType)?.[0] ?? 'Error'
 }
 
@@ -690,6 +691,7 @@ export function serializeWorkerError(error: unknown) {
           ...(error.actual === undefined ? {} : { actualAbiVersion: error.actual }),
         }
       : {}),
+    ...(error instanceof IfcUnsupportedSchemaError ? { schema: error.schema } : {}),
   }
 }
 
@@ -697,7 +699,9 @@ export function restoreWorkerError(message: Extract<ParserWorkerResponse, { type
   const ErrorType = WORKER_ERROR_TYPES.find(([name]) => name === message.name)?.[1]
   const error = message.name === 'IfcAbiVersionError' && message.expectedAbiVersion !== undefined
     ? new IfcAbiVersionError(message.expectedAbiVersion, message.actualAbiVersion)
-    : ErrorType === undefined ? new Error(message.message) : new ErrorType(message.message)
+    : message.name === 'IfcUnsupportedSchemaError' && message.schema !== undefined
+      ? new IfcUnsupportedSchemaError(message.schema, message.message)
+      : ErrorType === undefined ? new Error(message.message) : new ErrorType(message.message)
   error.message = message.message
   if (message.editError !== undefined && error instanceof IfcError) Object.assign(error, message.editError)
   if (message.report !== undefined && error instanceof IfcError) error.report = message.report

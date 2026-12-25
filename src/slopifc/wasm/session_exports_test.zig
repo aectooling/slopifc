@@ -58,8 +58,9 @@ test "interim schema permits positional reads without binding a different releas
     try testing.expectEqual(ok, entities.slopifc_wasm_type_count(handle, &count));
     try testing.expectEqual(2, count);
     var ids: [1]u64 = undefined;
-    try testing.expectEqual(ok, entities.slopifc_wasm_type_selection_ids(handle, 0, 1, &ids, ids.len));
+    try testing.expectEqual(ok, entities.slopifc_wasm_type_selection_ids(handle, 0, 0, &ids, ids.len));
     try testing.expectEqual(10, ids[0]);
+    try testing.expectEqual(@backingInt(Status.invalid_argument), entities.slopifc_wasm_type_selection_ids(handle, 0, 1, &ids, ids.len));
     // The legacy raw lookup checks the first positional string. The SDK
     // lookup requires a declared GlobalId attribute.
     var row: u32 = undefined;

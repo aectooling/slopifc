@@ -2,7 +2,7 @@ import type { IfcTransformMethods } from '../core/transform.js'
 import type { IfcSessionEditMethods } from './session-edit.js'
 import type { IfcMutationOptions } from '../core/named-editor.js'
 import type { IfcDeleteIndexInfo, IfcPrepareDeleteIndexOptions } from '../core/delete-index.js'
-import type { EnterEditingOptions, IfcRevisionChange, IfcEditingState, IfcAttributeEdit, IfcDeleteTarget, IfcMutationResult } from './editing.types.js'
+import type { EditValueInput, EnterEditingOptions, IfcRevisionChange, IfcEditingState, IfcAttributeEdit, IfcDeleteTarget, IfcMutationResult } from './editing.types.js'
 import type { IfcGeometryBatchOptions, IfcGeometryBatchMemory } from '../core/geometry-batches.types.js'
 import type { GeometryReport } from '../core/geometry-report.js'
 import type { IfcRenderData } from '../tables/render-data.types.js'
@@ -123,7 +123,7 @@ export interface IfcModelSession extends Disposable, IfcSessionEditMethods, IfcT
   /** Warm property references without mutating the document. Calling this method is optional; property mutations build the index lazily. */
   prepareEditReferences(): Promise<void>
   /** Atomically publish typed attribute updates after entering editing. */
-  commit(edits: readonly IfcAttributeEdit[], options?: IfcMutationOptions): Promise<IfcMutationResult>
+  commit(edits: readonly IfcAttributeEdit<EditValueInput>[], options?: IfcMutationOptions): Promise<IfcMutationResult>
   /** Delete one or more live entities atomically. Refuses if any surviving entity references a target. Check `change.geometryChanged` for an affected scene. */
   deleteEntities(target: IfcDeleteTarget, options?: IfcMutationOptions): Promise<IfcMutationResult>
   /** Build the complete base index used for delete checks. Chunks yield to the event loop,
@@ -134,9 +134,9 @@ export interface IfcModelSession extends Disposable, IfcSessionEditMethods, IfcT
   releaseDeleteIndex(): Promise<IfcDeleteIndexInfo>
   getDeleteIndexInfo(): Promise<IfcDeleteIndexInfo>
   /** Atomically edit scalar properties; product scope isolates occurrences and preserves IFC wrapper types. */
-  setPropertyValues(edits: readonly import('../core/property-editor.js').IfcPropertyEdit[], options?: IfcMutationOptions): Promise<IfcMutationResult>
+  setPropertyValues(edits: readonly import('../core/property-editor.js').IfcPropertyEdit<EditValueInput>[], options?: IfcMutationOptions): Promise<IfcMutationResult>
   /** Add one occurrence set to the requested products as a single undo step. */
-  addPropertySet(request: import('../core/property-editor.js').IfcAddPropertySet): Promise<IfcMutationResult>
+  addPropertySet(request: import('../core/property-editor.js').IfcAddPropertySet<EditValueInput>): Promise<IfcMutationResult>
   /** Remove a set added since the last save in one undoable transaction. */
   removeAddedPropertySet(set: bigint | number, options?: IfcMutationOptions): Promise<IfcMutationResult>
   /** Read owned edit fields and provenance at the current revision. Accepts a safe number or u64 bigint. */

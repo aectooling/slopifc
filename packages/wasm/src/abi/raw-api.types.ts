@@ -465,6 +465,10 @@ export interface RawValueDescriptor {
   readonly integer: bigint
   readonly real: number
   readonly text: string
+  /** True when `kind` is string and the decoded STEP bytes were not valid UTF-8. */
+  readonly invalidUtf8?: true
+  /** Caller-owned raw decoded STEP bytes when `invalidUtf8` is true. */
+  readonly rawBytes?: Uint8Array
   readonly binary: Uint8Array
   readonly bitLength: number
   readonly expressID: bigint

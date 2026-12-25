@@ -15,9 +15,11 @@ or call raw exports.
 Generated schema support covers IFC2X3 (`IFC2X3`, `IFC2X3TC1`), IFC4
 (`IFC4`, `IFC4ADD2`, `IFC4ADD2TC1`), and IFC 4.3 ADD2 (`IFC4X3_ADD2`). Other
 schema releases open for reading by Express ID, exact type and positional
-attribute index. `getOpenDiagnostics()` reports all their records as opaque.
-GlobalId lookups return `undefined` because opaque types have no known
-`GlobalId` attribute.
+attribute index. `byType(name, { includeSubtypes: true })` throws
+`IfcUnsupportedSchemaError` when the file's schema is unknown (query exact
+types without `includeSubtypes` instead). `getOpenDiagnostics()` reports all
+their records as opaque. GlobalId lookups return `undefined` because opaque
+types have no known `GlobalId` attribute.
 Named attributes, editing and geometry preparation require a supported schema.
 
 ## Editing
@@ -595,7 +597,26 @@ const value = found && model.getEntities().get(found.property)?.get('NominalValu
 integers are bigint and reals are numbers. Read wrappers have
 `{ kind: 'typed', typeName, values: [...] }`. IFC booleans/logicals read as enum
 children (`{ kind: 'enum', value: 'T' | 'F' | 'U' }`). References have `expressID`;
-lists have `values`. These read shapes differ from the write `EditValue` below.
+lists have `values`. `EditValue` write APIs also accept these read shapes
+directly, and `toEditValue(value)` converts any `IfcValue` into canonical
+`EditValue` form.
+
+Files from legacy exporters sometimes contain raw non-UTF-8 bytes (such as
+Windows-1252 `0xFC` for `ü`) inside STEP strings. `entity.get()` decodes those
+bytes lossily with `U+FFFD` (`\uFFFD`) in `value`, sets `invalidUtf8: true`, and
+attaches a caller-owned copy of the decoded STEP payload bytes in `rawBytes`.
+Because STEP Unicode escapes (such as `\X2\00F6\X0\`) are already expanded to
+UTF-8 in `rawBytes` alongside any raw legacy bytes, decode `rawBytes` with the
+file's legacy encoding (for example
+`new TextDecoder('windows-1252').decode(v.rawBytes)`) only for strings whose
+non-ASCII bytes are purely legacy-encoded; if a string mixes STEP Unicode
+escapes with raw legacy bytes, inspect `rawBytes` or `entity.rawLine()` instead
+of decoding the whole buffer blindly as Windows-1252. Valid UTF-8 strings —
+including intentional `U+FFFD` (`\X2\FFFD\X0\`) — leave `invalidUtf8` and
+`rawBytes` undefined. Passing a string `IfcValue` with `invalidUtf8: true`
+directly back to an edit API is refused instead of silently writing
+`\X2\FFFD\X0\`; decode `rawBytes` first and write the resulting string. Records
+that are not edited keep their original bytes unchanged on save.
 Entity wrappers are revision-bound: retain IDs and reacquire wrappers after edits.
 Stale entities and selections throw `IfcStaleRevisionError` with `stale_revision`
 and a re-read hint; a closed model still throws `IfcClosedModelError`.
@@ -704,9 +725,11 @@ See the [generated edit API reference](docs/edit-api.md). Generate it locally wi
 
 ### EditValue kinds
 
-Edit values describe STEP values, rather than JavaScript primitives. Read values
-use a separate `IfcValue` shape (for example `enum`, and `typed.typeName/values`);
-construct an `EditValue` when writing. All supported kinds are listed here:
+Edit values describe STEP values, rather than JavaScript primitives. Canonical
+write shapes are listed below; editing APIs also accept `IfcValue` objects
+returned by `entity.get()` (`real`, `enum`, `binary` with `value`/`bitLength: number`,
+and single-child `typed` with `typeName`/`values`), and `toEditValue()` converts
+them into canonical form:
 
 | Kind | Fields / example | STEP meaning |
 | --- | --- | --- |

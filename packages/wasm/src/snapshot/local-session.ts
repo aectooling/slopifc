@@ -21,7 +21,7 @@ import { runIds, dispatchIds } from '../ids/ids-runner.js'
 import { readEditContext, readPropertyScope } from './edit-context.js'
 import { inspectEditing } from './edit-inspection.js'
 import { prepareEditLedger, buildEditLedger, buildEditLedgers, editLedgerElements } from './edit-ledger.js'
-import type { IfcAttributeEdit, IfcMutationResult } from './editing.types.js'
+import type { EditValueInput, IfcAttributeEdit, IfcMutationResult } from './editing.types.js'
 import { type IfcElementDataResolver, type IfcElementDataSnapshot, createElementDataResolver, readElementIdentity } from './element-data.js'
 import { prepareSessionSnapshot } from './prepare-snapshot.js'
 import { createAsyncBatches } from './session-batches.js'
@@ -105,7 +105,7 @@ export async function openLocalSession(
     if (fault !== undefined) throw sessionFaultError(fault)
     if (disposed) throw new IfcClosedModelError('the model session is disposed')
   }
-  const mutate = async (operation: 'commit' | 'undo' | 'redo' | 'clearHistory', edits: readonly IfcAttributeEdit[] = [], options: IfcMutationOptions = {}): Promise<IfcMutationResult> => {
+  const mutate = async (operation: 'commit' | 'undo' | 'redo' | 'clearHistory', edits: readonly IfcAttributeEdit<EditValueInput>[] = [], options: IfcMutationOptions = {}): Promise<IfcMutationResult> => {
     const settings = copyMutationOptions(options)
     const batch = copyAttributeEdits(edits)
     assertUsable()
