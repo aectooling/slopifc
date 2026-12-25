@@ -206,11 +206,11 @@ test "open surface flush on bent block has no hard clash, while piercing sheet d
             0, 0, 1, 1, 0, 1 + bend, 2, 0, 1, 0, 1, 1, 1, 1, 1 + bend, 2, 1, 1,
         };
         const block_i = [_]u32{
-            0, 4, 1, 0, 3, 4,  1, 5, 2, 1, 4,  5,
-            6, 7, 10, 6, 10, 9, 7, 8, 11, 7, 11, 10,
-            0, 1, 7, 0, 7, 6,  1, 2, 8, 1, 8,  7,
-            4, 3, 9, 4, 9, 10, 5, 4, 10, 5, 10, 11,
-            3, 0, 6, 3, 6, 9,  2, 5, 11, 2, 11, 8,
+            0, 4, 1,  0, 3,  4,  1, 5, 2,  1, 4,  5,
+            6, 7, 10, 6, 10, 9,  7, 8, 11, 7, 11, 10,
+            0, 1, 7,  0, 7,  6,  1, 2, 8,  1, 8,  7,
+            4, 3, 9,  4, 9,  10, 5, 4, 10, 5, 10, 11,
+            3, 0, 6,  3, 6,  9,  2, 5, 11, 2, 11, 8,
         };
         const sheet_v = [_]f32{
             0, 0, 1, 1, 0, 1 + bend, 2, 0, 1, 0, 1, 1, 1, 1, 1 + bend, 2, 1, 1,
@@ -500,29 +500,31 @@ test "open surface flush on bent block has no hard clash, while piercing sheet d
     {
         const l_verts = [_]f32{
             // Bottom z=0: 0..3
-            0, 0, 0,   1, 0, 0,   1, 1, 0,   0, 1, 0,
+            0, 0,   0,   1, 0,   0,   1, 1,   0,   0, 1,   0,
             // Step z=0.5: 4..7 (y=0.5 and y=1)
-            0, 0.5, 0.5, 1, 0.5, 0.5, 1, 1, 0.5, 0, 1, 0.5,
+            0, 0.5, 0.5, 1, 0.5, 0.5, 1, 1,   0.5, 0, 1,   0.5,
             // Top z=1: 8..11 (y=0 and y=0.5)
-            0, 0, 1,   1, 0, 1,   1, 0.5, 1, 0, 0.5, 1,
+            0, 0,   1,   1, 0,   1,   1, 0.5, 1,   0, 0.5, 1,
         };
         const l_idx = [_]u32{
             // Bottom (z=0, -Z)
-            0, 2, 1, 0, 3, 2,
+            0, 2,  1,  0, 3,  2,
             // Top of tall leg (z=1, +Z)
-            8, 9, 10, 8, 10, 11,
+            8, 9,  10, 8, 10, 11,
             // Step horizontal face (z=0.5, +Z)
-            4, 5, 6, 4, 6, 7,
+            4, 5,  6,  4, 6,  7,
             // Front (y=0, -Y)
-            0, 1, 9, 0, 9, 8,
+            0, 1,  9,  0, 9,  8,
             // Back (y=1, +Y)
-            3, 7, 6, 3, 6, 2,
+            3, 7,  6,  3, 6,  2,
             // Step riser (y=0.5, +Y)
             4, 11, 10, 4, 10, 5,
             // Left (x=0, -X): lower rect + upper tall leg
-            0, 8, 11, 0, 11, 4, 0, 4, 7, 0, 7, 3,
+            0, 8,  11, 0, 11, 4,
+            0, 4,  7,  0, 7,  3,
             // Right (x=1, +X): lower rect + upper tall leg
-            1, 5, 10, 1, 10, 9, 1, 2, 6, 1, 6, 5,
+            1, 5,  10, 1, 10, 9,
+            1, 2,  6,  1, 6,  5,
         };
         const l_m = t.Mesh{ .vertices = &l_verts, .indices = &l_idx, .stride = 3, .bounds = .{ .lo = .{ 0, 0, 0 }, .hi = .{ 1, 1, 1 } } };
         const step_tri_v = [_]f32{ 0.5, 0.25, 0.5, 0.2, 0.8, 0.5, 0.8, 0.8, 0.5 };
@@ -1063,12 +1065,13 @@ test "touching sloped boxes and bend-edge contact reject grazing spikes (#251, #
         };
         const g_i = [_]u32{
             // front cap (y=0, outward -Y)
-            0, 1, 6, 0, 6, 7, 1, 2, 5, 1, 5, 6, 2, 3, 4, 2, 4, 5,
+            0, 1,  6,  0, 6,  7,  1, 2,  5,  1, 5,  6,  2,  3,  4,  2,  4,  5,
             // back cap (y=9, outward +Y)
-            8, 14, 9, 8, 15, 14, 9, 13, 10, 9, 14, 13, 10, 12, 11, 10, 13, 12,
+            8, 14, 9,  8, 15, 14, 9, 13, 10, 9, 14, 13, 10, 12, 11, 10, 13, 12,
             // side ring
-            0, 8, 9, 0, 9, 1, 1, 9, 10, 1, 10, 2, 2, 10, 11, 2, 11, 3, 3, 11, 12, 3, 12, 4,
-            4, 12, 13, 4, 13, 5, 5, 13, 14, 5, 14, 6, 6, 14, 15, 6, 15, 7, 7, 15, 8, 7, 8, 0,
+            0, 8,  9,  0, 9,  1,  1, 9,  10, 1, 10, 2,  2,  10, 11, 2,  11, 3,
+            3, 11, 12, 3, 12, 4,  4, 12, 13, 4, 13, 5,  5,  13, 14, 5,  14, 6,
+            6, 14, 15, 6, 15, 7,  7, 15, 8,  7, 8,  0,
         };
         const ground_m = t.Mesh{ .vertices = &g_v, .indices = &g_i, .stride = 3, .bounds = .{ .lo = .{ -5, 0, -0.15 }, .hi = .{ 11, 9, z } } };
         var ground_p = product(1, 0);
@@ -1612,14 +1615,14 @@ test "hollow-duct regression checks: U-channel + plate, slotted C-channel, retri
     {
         // U-channel open at -Y: left wall, top wall, right wall (1 mm thick)
         const u_outline = [_][2]f64{
-            .{ -0.25, -0.125 },  // 0
+            .{ -0.25, -0.125 }, // 0
             .{ -0.249, -0.125 }, // 1
-            .{ -0.249, 0.124 },  // 2
-            .{ 0.249, 0.124 },   // 3
-            .{ 0.249, -0.125 },  // 4
-            .{ 0.25, -0.125 },   // 5
-            .{ 0.25, 0.125 },    // 6
-            .{ -0.25, 0.125 },   // 7
+            .{ -0.249, 0.124 }, // 2
+            .{ 0.249, 0.124 }, // 3
+            .{ 0.249, -0.125 }, // 4
+            .{ 0.25, -0.125 }, // 5
+            .{ 0.25, 0.125 }, // 6
+            .{ -0.25, 0.125 }, // 7
         };
         const u_caps = [_][4]u32{
             .{ 0, 1, 2, 7 }, // left leg + top-left corner
@@ -1655,18 +1658,18 @@ test "hollow-duct regression checks: U-channel + plate, slotted C-channel, retri
     // must NOT promote 1 mm -> 248 mm (0 clashes at 5 mm tol).
     {
         const c_outline = [_][2]f64{
-            .{ 0.20, 0.125 },   // 0
-            .{ 0.20, 0.124 },   // 1
-            .{ 0.249, 0.124 },  // 2
+            .{ 0.20, 0.125 }, // 0
+            .{ 0.20, 0.124 }, // 1
+            .{ 0.249, 0.124 }, // 2
             .{ 0.249, -0.124 }, // 3
             .{ -0.249, -0.124 }, // 4
             .{ -0.249, 0.124 }, // 5
-            .{ 0.11, 0.124 },   // 6
-            .{ 0.11, 0.125 },   // 7
-            .{ -0.25, 0.125 },  // 8
+            .{ 0.11, 0.124 }, // 6
+            .{ 0.11, 0.125 }, // 7
+            .{ -0.25, 0.125 }, // 8
             .{ -0.25, -0.125 }, // 9
-            .{ 0.25, -0.125 },  // 10
-            .{ 0.25, 0.125 },   // 11
+            .{ 0.25, -0.125 }, // 10
+            .{ 0.25, 0.125 }, // 11
         };
         const c_caps = [_][4]u32{
             .{ 0, 1, 2, 11 }, // upper-right lip
@@ -2253,9 +2256,9 @@ test "opposite-winding duplicate triangles cancel before closure classification 
         // Cube 1 +X face is (1,2,6) and (1,6,5); Cube 2 -X face uses matching opposite
         // diagonal (1,6,2) and (1,5,6) so both internal triangles cancel identically.
         const two_i = indices ++ [_]u32{
-            1, 9,  8,  1, 2, 9,  5, 10, 11, 5, 11, 6,
-            1, 8,  10, 1, 10, 5, 8, 9,  11, 8, 11, 10,
-            9, 2,  6,  9, 6, 11, 1, 6,  2,  1, 5,  6,
+            1, 9, 8,  1, 2,  9,  5, 10, 11, 5, 11, 6,
+            1, 8, 10, 1, 10, 5,  8, 9,  11, 8, 11, 10,
+            9, 2, 6,  9, 6,  11, 1, 6,  2,  1, 5,  6,
         };
         const two_m = t.Mesh{ .vertices = &two_v, .indices = &two_i, .stride = 3, .bounds = .{ .lo = @splat(0), .hi = .{ 2, 1, 1 } } };
         var ctrl = t.Control{ .req = .{} };
@@ -2300,7 +2303,7 @@ test "opposite-winding duplicate triangles cancel before closure classification 
     {
         const mix_sheet_v = [_]f32{
             -2.0, -0.5, 0.5, -1.0, -0.5, 0.5, -1.0, 1.5, 0.5, // single-sided outside cube
-            -0.5, -0.5, 0.5, 1.5,  -0.5, 0.5, 1.5,  1.5, 0.5, // double-sided piercing cube
+            -0.5, -0.5, 0.5, 1.5, -0.5, 0.5, 1.5, 1.5, 0.5, // double-sided piercing cube
         };
         const mix_sheet_i = [_]u32{ 0, 1, 2, 3, 4, 5, 5, 4, 3 };
         const mix_sheet_m = t.Mesh{
@@ -3500,5 +3503,299 @@ test "hollow pipe-vs-pipe review regressions: tapered sleeve nick, external rib,
         try std.testing.expectError(error.WorkBudget, engine.run(a, std.testing.allocator, .{ .meshes = &.{ sleeve_hi, inner_hi }, .products = &.{ p0, p1 }, .excluded = .{} }, &tight));
         var cancel = t.Control{ .req = .{ .flags = 33, .hard_tolerance_m = 0.005, .cancel_at_work = res.work - 10 } };
         try std.testing.expectError(error.Cancelled, engine.run(a, std.testing.allocator, .{ .meshes = &.{ sleeve_hi, inner_hi }, .products = &.{ p0, p1 }, .excluded = .{} }, &cancel));
+    }
+}
+
+test "hollow pipe-vs-pipe round-2 regressions: narrowed sleeve unsubdivided edges, stepped/opposing ribs across angles, tapered 1024-gon cone scaling, OOM (#300)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ident = t.Transform{ .cols = .{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } }, .offset = @splat(0) };
+    const across = t.Transform{ .cols = .{ .{ 0, 0, -1 }, .{ 0, 1, 0 }, .{ 1, 0, 0 } }, .offset = @splat(0) };
+    const rot = t.Transform{ .cols = .{ .{ 0.8, -0.6, 0 }, .{ 0.48, 0.64, -0.6 }, .{ 0.36, 0.48, 0.8 } }, .offset = @splat(0) };
+
+    const shiftM = struct {
+        fn run(m: t.Transform, x: f64, y: f64, z: f64) t.Transform {
+            var n = m;
+            n.offset = .{ x, y, z };
+            return n;
+        }
+    }.run;
+    const yrotM = struct {
+        fn run(r: f64) t.Transform {
+            const s = @sin(r);
+            const c = @cos(r);
+            return .{ .cols = .{ .{ c, 0, -s }, .{ 0, 1, 0 }, .{ s, 0, c } }, .offset = @splat(0) };
+        }
+    }.run;
+    const mulM = struct {
+        fn run(lhs: t.Transform, rhs: t.Transform) t.Transform {
+            var m = rhs;
+            for (rhs.cols, 0..) |v, i| m.cols[i] = lhs.apply(v) - lhs.offset;
+            m.offset = lhs.apply(rhs.offset);
+            return m;
+        }
+    }.run;
+    const runDepth = struct {
+        fn run(al: std.mem.Allocator, ms: []const t.Mesh, ma: t.Transform, mb: t.Transform, swap_ids: bool, tol: f64) !f64 {
+            var p = product(if (swap_ids) 2 else 1, 0);
+            var q = product(if (swap_ids) 1 else 2, 0);
+            p.matrix = ma;
+            q.matrix = mb;
+            q.geometry = @intFromBool(ms.len > 1);
+            p.origin = .{ 1e11, -2e11, 3e11 };
+            q.origin = p.origin;
+            var ctrl = t.Control{ .req = .{ .flags = 33, .hard_tolerance_m = tol } };
+            const r = try engine.run(al, std.testing.allocator, .{ .meshes = ms, .products = &.{ p, q }, .excluded = .{} }, &ctrl);
+            return if (r.rows.len == 0) 0 else r.rows[0].penetration_depth_m;
+        }
+    }.run;
+
+    const small = try buildHollowCircleMesh(a, 32, 0.0302, 0.0029, 1.0, ident);
+
+    // 1. Round-2 Finding 1: Narrowed rectangular sleeve waist (y: 100 mm -> 80 mm at zc = 0, 0.25, 0.4)
+    //    must give identical depth (~55.07 / ~50.08 / ~45.09 mm) whether the protruding DN50 pipe is
+    //    unsubdivided (split=false) or subdivided at zc (split=true), unrotated or rotated, and ID-swapped.
+    {
+        for ([_]f64{ 0.0, 0.25, 0.4 }) |zc| {
+            var hb = MeshBuilder{ .a = a };
+            const zs = [_]f64{ -1, zc - 0.12, zc - 0.1, zc + 0.1, zc + 0.12, 1 };
+            for ([_]f64{ 0, 0.001 }) |d| {
+                for (zs, 0..) |z, k| {
+                    const y: f64 = if (k == 2 or k == 3) 0.08 else 0.10;
+                    const x = 0.16 - d;
+                    try hb.vertex(.{ -x, -y + d, z });
+                    try hb.vertex(.{ x, -y + d, z });
+                    try hb.vertex(.{ x, y - d, z });
+                    try hb.vertex(.{ -x, y - d, z });
+                }
+            }
+            for (0..4) |k| {
+                const i: u32 = @intCast(k);
+                const j = (i + 1) % 4;
+                for (0..5) |l| {
+                    const b: u32 = @intCast(l * 4);
+                    try hb.quad(i + b, j + b, j + b + 4, i + b + 4);
+                    try hb.quad(i + b + 24, i + b + 28, j + b + 28, j + b + 24);
+                }
+                try hb.quad(i, i + 24, j + 24, j);
+                try hb.quad(i + 20, j + 20, j + 44, i + 44);
+            }
+            const host = hb.mesh();
+
+            var pipe_meshes: [2]t.Mesh = undefined;
+            for ([2]bool{ false, true }, 0..) |split, si| {
+                var pipe = MeshBuilder{ .a = a };
+                const plen: f64 = 0.9;
+                const zpipe = if (split) @as([]const f64, &.{ -plen, zc, plen }) else @as([]const f64, &.{ -plen, plen });
+                const first_in: u32 = @intCast(zpipe.len * 32);
+                for ([_]f64{ 0.0302, 0.0273 }) |r| {
+                    for (zpipe) |z| {
+                        for (0..32) |k| {
+                            const ang = 2 * std.math.pi * @as(f64, @floatFromInt(k)) / 32;
+                            try pipe.vertex(.{ r * @cos(ang), r * @sin(ang), z });
+                        }
+                    }
+                }
+                for (0..32) |k| {
+                    const i: u32 = @intCast(k);
+                    const j = (i + 1) % 32;
+                    for (0..zpipe.len - 1) |l| {
+                        const b: u32 = @intCast(l * 32);
+                        try pipe.quad(i + b, j + b, j + b + 32, i + b + 32);
+                        try pipe.quad(i + b + first_in, i + b + first_in + 32, j + b + first_in + 32, j + b + first_in);
+                    }
+                    try pipe.quad(i, i + first_in, j + first_in, j);
+                    const top = first_in - 32;
+                    try pipe.quad(i + top, j + top, j + top + first_in, i + top + first_in);
+                }
+                pipe_meshes[si] = pipe.mesh();
+            }
+
+            for ([_]struct { y: f64, expected: f64 }{
+                .{ .y = 0.055, .expected = 0.055067 },
+                .{ .y = 0.060, .expected = 0.050079 },
+                .{ .y = 0.065, .expected = 0.045091 },
+            }) |tc| {
+                const mb = shiftM(ident, 0, tc.y, 0);
+                const d_unsub = try runDepth(a, &.{ host, pipe_meshes[0] }, ident, mb, false, 0.005);
+                const d_unsub_sw = try runDepth(a, &.{ host, pipe_meshes[0] }, ident, mb, true, 0.005);
+                const d_unsub_rot = try runDepth(a, &.{ host, pipe_meshes[0] }, rot, mulM(rot, mb), false, 0.005);
+                const d_sub = try runDepth(a, &.{ host, pipe_meshes[1] }, ident, mb, false, 0.005);
+                try std.testing.expectApproxEqAbs(tc.expected, d_unsub, 5e-4);
+                try std.testing.expectApproxEqAbs(d_unsub, d_sub, 1e-5);
+                try std.testing.expectApproxEqAbs(d_unsub, d_unsub_sw, 1e-6);
+                try std.testing.expectApproxEqAbs(d_unsub, d_unsub_rot, 1e-5);
+            }
+        }
+    }
+
+    // 2. Round-2 Finding 2: Stepped external ribs (single/double/trough crests & shoulders),
+    //    opposing ribbed ducts, and oblique crossing angles (0..1.57 rad) must clamp strictly
+    //    to the exact 3D outer boundary (< 5 mm at y=0.14) with full rigid-rotation & ID-swap invariance.
+    {
+        var stepped_hosts: [5]t.Mesh = undefined;
+        for (0..5) |case| {
+            var rb = MeshBuilder{ .a = a };
+            const zlist = [_]f64{ 0, 0.0005, 0.0006, 0.00172, 0.00178, 0.00192, 0.00198, 0.0028, 0.0029, 0.00485, 0.00495, 0.00512, 0.00522, 0.0073, 0.0074, 1 };
+            const nr = 2 * zlist.len - 1;
+            for (0..nr) |k| {
+                const i = if (k < zlist.len) zlist.len - 1 - k else k - (zlist.len - 1);
+                const z = if (k < zlist.len) -zlist[i] else zlist[i];
+                const top: f64 = switch (case) {
+                    0 => if (i <= 1) 0.115 else 0.1,
+                    1 => if (i <= 1) 0.115 else if (i <= 13) 0.11305 else 0.1,
+                    2 => if (i <= 1 or i == 10 or i == 11) 0.115 else if (i <= 13) 0.1082 else 0.1,
+                    3 => if (i <= 1) 0.115 else if (i <= 7) 0.1143 else 0.1,
+                    else => if (i <= 1 or i == 4 or i == 5) 0.115 else if (i <= 7) 0.1126 else 0.1,
+                };
+                try rb.vertex(.{ -0.2, -0.1, z });
+                try rb.vertex(.{ 0.2, -0.1, z });
+                try rb.vertex(.{ 0.2, top, z });
+                try rb.vertex(.{ -0.2, top, z });
+            }
+            for ([_]f64{ -1, 1 }) |z| {
+                try rb.vertex(.{ -0.199, -0.099, z });
+                try rb.vertex(.{ 0.199, -0.099, z });
+                try rb.vertex(.{ 0.199, 0.099, z });
+                try rb.vertex(.{ -0.199, 0.099, z });
+            }
+            const inner_first: u32 = nr * 4;
+            for (0..4) |k| {
+                const i: u32 = @intCast(k);
+                const j = (i + 1) % 4;
+                for (0..nr - 1) |l| {
+                    const off0: u32 = @intCast(l * 4);
+                    try rb.quad(i + off0, j + off0, j + off0 + 4, i + off0 + 4);
+                }
+                try rb.quad(i + inner_first, i + inner_first + 4, j + inner_first + 4, j + inner_first);
+                try rb.quad(i, i + inner_first, j + inner_first, j);
+                try rb.quad(i + inner_first - 4, j + inner_first - 4, j + inner_first + 4, i + inner_first + 4);
+            }
+            stepped_hosts[case] = rb.mesh();
+            for ([2]t.Transform{ ident, across }) |ax_m| {
+                const mb = shiftM(ax_m, 0, 0.1400, 0);
+                const d0 = try runDepth(a, &.{ stepped_hosts[case], small }, ident, mb, false, 0.0);
+                const d0_sw = try runDepth(a, &.{ stepped_hosts[case], small }, ident, mb, true, 0.0);
+                try std.testing.expect(d0 > 0 and d0 < 0.005);
+                try std.testing.expectApproxEqAbs(d0, d0_sw, 1e-6);
+                try std.testing.expectEqual(@as(f64, 0), try runDepth(a, &.{ stepped_hosts[case], small }, ident, mb, false, 0.005));
+            }
+        }
+
+        // Oblique crossing angles (including 0.3 rad) on stepped rib 3 must stay 0 at 5 mm tolerance
+        // across both unrotated and rigidly rotated placements and ID swaps.
+        for ([_]f64{ 0.0, 0.3, 0.8, 1.57 }) |ang| {
+            const mb = shiftM(yrotM(ang), 0, 0.14, 0);
+            try std.testing.expectEqual(@as(f64, 0), try runDepth(a, &.{ stepped_hosts[3], small }, ident, mb, false, 0.005));
+            try std.testing.expectEqual(@as(f64, 0), try runDepth(a, &.{ stepped_hosts[3], small }, ident, mb, true, 0.005));
+            try std.testing.expectEqual(@as(f64, 0), try runDepth(a, &.{ stepped_hosts[3], small }, rot, mulM(rot, mb), false, 0.005));
+            try std.testing.expectEqual(@as(f64, 0), try runDepth(a, &.{ stepped_hosts[3], small }, rot, mulM(rot, mb), true, 0.005));
+        }
+
+        // Opposing stepped ribs (duct A with 1 mm crest + 14.6 mm shoulder vs flipped duct B with 11.2 mm rib)
+        // must match exactly across unrotated, rotated, and ID-swapped placements (no false 10 mm inflation at y=0.220).
+        var opp_hosts: [2]t.Mesh = undefined;
+        for (0..2) |case| {
+            var rb = MeshBuilder{ .a = a };
+            const zlist = [_]f64{ 0.0, 0.0005, 0.0006, 0.0028, 0.0029, 0.0056, 0.0057, 0.0073, 0.0074, 1 };
+            const hx: f64 = if (case == 1) 0.15 else 0.2;
+            const nr = 2 * zlist.len - 1;
+            for (0..nr) |k| {
+                const i = if (k < zlist.len) zlist.len - 1 - k else k - (zlist.len - 1);
+                const z = if (k < zlist.len) -zlist[i] else zlist[i];
+                const top: f64 = if (case == 0)
+                    (if (i <= 1) 0.115 else if (i <= 7) 0.1082 else 0.10)
+                else
+                    (if (i <= 5) 0.115 else 0.10);
+                try rb.vertex(.{ -hx, -0.1, z });
+                try rb.vertex(.{ hx, -0.1, z });
+                try rb.vertex(.{ hx, top, z });
+                try rb.vertex(.{ -hx, top, z });
+            }
+            for ([_]f64{ -1, 1 }) |z| {
+                try rb.vertex(.{ -(hx - 0.001), -0.099, z });
+                try rb.vertex(.{ (hx - 0.001), -0.099, z });
+                try rb.vertex(.{ (hx - 0.001), 0.099, z });
+                try rb.vertex(.{ -(hx - 0.001), 0.099, z });
+            }
+            const inner_first: u32 = nr * 4;
+            for (0..4) |k| {
+                const i: u32 = @intCast(k);
+                const j = (i + 1) % 4;
+                for (0..nr - 1) |l| {
+                    const off0: u32 = @intCast(l * 4);
+                    try rb.quad(i + off0, j + off0, j + off0 + 4, i + off0 + 4);
+                }
+                try rb.quad(i + inner_first, i + inner_first + 4, j + inner_first + 4, j + inner_first);
+                try rb.quad(i, i + inner_first, j + inner_first, j);
+                try rb.quad(i + inner_first - 4, j + inner_first - 4, j + inner_first + 4, i + inner_first + 4);
+            }
+            opp_hosts[case] = rb.mesh();
+        }
+        for ([_]struct { y: f64, max_d: f64 }{
+            .{ .y = 0.215, .max_d = 0.009 },
+            .{ .y = 0.220, .max_d = 0.004 },
+            .{ .y = 0.222, .max_d = 0.002 },
+        }) |tc| {
+            const mb = t.Transform{ .cols = .{ .{ -1, 0, 0 }, .{ 0, -1, 0 }, .{ 0, 0, 1 } }, .offset = .{ 0, tc.y, 0 } };
+            const d_ab = try runDepth(a, &opp_hosts, ident, mb, false, 0.0);
+            const d_ba = try runDepth(a, &opp_hosts, ident, mb, true, 0.0);
+            const d_rot = try runDepth(a, &opp_hosts, rot, mulM(rot, mb), false, 0.0);
+            const d_rot_sw = try runDepth(a, &opp_hosts, rot, mulM(rot, mb), true, 0.0);
+            try std.testing.expect(d_ab > 0 and d_ab <= tc.max_d);
+            try std.testing.expectApproxEqAbs(d_ab, d_ba, 1e-6);
+            try std.testing.expectApproxEqAbs(d_ab, d_rot, 1e-5);
+            try std.testing.expectApproxEqAbs(d_ab, d_rot_sw, 1e-5);
+        }
+    }
+
+    // 3. Round-2 Finding 3: Tapered cone sleeve (no per-vertex slice rebuilds) and straight
+    //    sleeve scale cleanly with sides and enforce tight work_budget / cancel_at_work.
+    {
+        var work_256: u64 = 0;
+        var work_512: u64 = 0;
+        for ([_]u32{ 256, 512 }) |sides| {
+            const hm = try buildSplitEdgeTubeMesh(a, sides, 0.10, 0.15, 0.0006, 2.0, false, shiftM(ident, 0, 0, -1.0));
+            const im = try buildSplitEdgeTubeMesh(a, sides, 0.0998, 0.149, 0.0029, 1.99, false, shiftM(ident, 0, 0, -0.995));
+            var p = product(1, 0);
+            var q = product(2, 0);
+            p.origin = @splat(0);
+            q.origin = @splat(0);
+            q.geometry = 1;
+            var ctrl = t.Control{ .req = .{ .flags = 33, .hard_tolerance_m = 0.005, .work_budget = 20_000_000 } };
+            const res = try engine.run(a, std.testing.allocator, .{ .meshes = &.{ hm, im }, .products = &.{ p, q }, .excluded = .{} }, &ctrl);
+            try std.testing.expectEqual(@as(usize, 0), res.rows.len);
+            if (sides == 256) work_256 = res.work else work_512 = res.work;
+            if (sides == 256) {
+                var tight = t.Control{ .req = .{ .flags = 33, .hard_tolerance_m = 0.005, .work_budget = res.work - 10 } };
+                try std.testing.expectError(error.WorkBudget, engine.run(a, std.testing.allocator, .{ .meshes = &.{ hm, im }, .products = &.{ p, q }, .excluded = .{} }, &tight));
+                var cancel = t.Control{ .req = .{ .flags = 33, .hard_tolerance_m = 0.005, .cancel_at_work = res.work - 10 } };
+                try std.testing.expectError(error.Cancelled, engine.run(a, std.testing.allocator, .{ .meshes = &.{ hm, im }, .products = &.{ p, q }, .excluded = .{} }, &cancel));
+            }
+        }
+        try std.testing.expect(work_512 < 6_000_000);
+        try std.testing.expect(work_512 < work_256 * 4);
+    }
+
+    // 4. Exhaustive OOM safety across SliceCache, extendsOutsideActual3D, and outerSurfaceDistance3D.
+    {
+        const oomRun = struct {
+            fn run(alloc: std.mem.Allocator, ms: []const t.Mesh, ma: t.Transform, mb: t.Transform) !void {
+                var res_arena = std.heap.ArenaAllocator.init(alloc);
+                defer res_arena.deinit();
+                var p = product(1, 0);
+                var q = product(2, 0);
+                p.matrix = ma;
+                q.matrix = mb;
+                q.geometry = 1;
+                var ctrl = t.Control{ .req = .{ .flags = 33, .hard_tolerance_m = 0.005 } };
+                _ = try engine.run(res_arena.allocator(), alloc, .{ .meshes = ms, .products = &.{ p, q }, .excluded = .{} }, &ctrl);
+            }
+        }.run;
+        const om1 = try buildHollowCircleMesh(a, 8, 0.0841, 0.0045, 1.0, ident);
+        const om2 = try buildHollowCircleMesh(a, 8, 0.0302, 0.0029, 1.0, ident);
+        try std.testing.checkAllAllocationFailures(std.testing.allocator, oomRun, .{ &[_]t.Mesh{ om1, om2 }, ident, across });
+        try std.testing.checkAllAllocationFailures(std.testing.allocator, oomRun, .{ &[_]t.Mesh{ om1, om2 }, ident, shiftM(ident, 0, 0.05, 0) });
     }
 }
