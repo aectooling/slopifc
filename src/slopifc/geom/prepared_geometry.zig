@@ -1343,6 +1343,109 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             min_area_over_edge_sum: f64 = std.math.inf(f64),
         };
 
+        const VolStats = struct {
+            volume6: f64 = 0,
+            area_sum: f64 = 0,
+            len_sum: f64 = 0,
+            cubic_sum: f64 = 0,
+
+            inline fn addTriangle(self: *VolStats, p0: [3]f64, p1: [3]f64, p2: [3]f64, origin: [3]f64) void {
+                const a0 = vec.sub(p0, origin);
+                const b0 = vec.sub(p1, origin);
+                const c0 = vec.sub(p2, origin);
+                const bc = vec.cross(b0, c0);
+                const ca = vec.cross(c0, a0);
+                const ab = vec.cross(a0, b0);
+                const la = vec.length(a0);
+                const lb = vec.length(b0);
+                const lc = vec.length(c0);
+                self.volume6 += vec.dot(a0, bc);
+                self.area_sum += vec.length(bc) + vec.length(ca) + vec.length(ab);
+                self.len_sum += la + lb + lc;
+                // Rotation-invariant pre-cancellation upper bound on |a0·(b0×c0)|.
+                self.cubic_sum += la * lb * lc;
+            }
+        };
+
+        /// Exact 2D XY convex hull of a pinned master's unscaled vertices plus
+        /// exact Z extrema, for bit-identical O(|hull|) bounds on XY rotations.
+        const XyHull = struct {
+            points: [][2]f32,
+            z_lo: f32,
+            z_hi: f32,
+
+            fn deinit(self: XyHull, allocator: std.mem.Allocator) void {
+                if (self.points.len != 0) allocator.free(self.points);
+            }
+        };
+
+        fn buildXyHull(allocator: std.mem.Allocator, verts: []const f32, nv: u32) ?XyHull {
+            if (nv == 0 or verts.len < @as(usize, nv) * 3) return null;
+            var z_lo: f32 = std.math.inf(f32);
+            var z_hi: f32 = -std.math.inf(f32);
+            const pts = allocator.alloc([2]f32, nv) catch return null;
+            defer allocator.free(pts);
+            for (0..nv) |i| {
+                const vx = verts[3 * i];
+                const vy = verts[3 * i + 1];
+                const vz = verts[3 * i + 2];
+                if (!std.math.isFinite(vx) or !std.math.isFinite(vy) or !std.math.isFinite(vz)) return null;
+                pts[i] = .{ vx, vy };
+                if (vz < z_lo) z_lo = vz;
+                if (vz > z_hi) z_hi = vz;
+            }
+            std.sort.pdq([2]f32, pts, {}, struct {
+                fn less(_: void, a: [2]f32, b: [2]f32) bool {
+                    if (a[0] != b[0]) return a[0] < b[0];
+                    return a[1] < b[1];
+                }
+            }.less);
+            var uniq: usize = 0;
+            for (pts) |pt| {
+                if (uniq == 0 or pts[uniq - 1][0] != pt[0] or pts[uniq - 1][1] != pt[1]) {
+                    pts[uniq] = pt;
+                    uniq += 1;
+                }
+            }
+            const unique_pts = pts[0..uniq];
+            if (uniq <= 2) {
+                const owned = allocator.dupe([2]f32, unique_pts) catch return null;
+                return .{ .points = owned, .z_lo = z_lo, .z_hi = z_hi };
+            }
+            const hull_buf = allocator.alloc([2]f32, uniq * 2) catch return null;
+            defer allocator.free(hull_buf);
+            const strictlyConcave = struct {
+                inline fn check(o: [2]f32, a: [2]f32, b: [2]f32) bool {
+                    const ax = @as(f64, a[0]) - @as(f64, o[0]);
+                    const ay = @as(f64, a[1]) - @as(f64, o[1]);
+                    const bx = @as(f64, b[0]) - @as(f64, o[0]);
+                    const by = @as(f64, b[1]) - @as(f64, o[1]);
+                    const p1 = ax * by;
+                    const p2 = ay * bx;
+                    const tol = 16.0 * std.math.floatEps(f64) * (@abs(p1) + @abs(p2));
+                    return (p1 - p2) < -tol;
+                }
+            }.check;
+            var k: usize = 0;
+            for (unique_pts) |pt| {
+                while (k >= 2 and strictlyConcave(hull_buf[k - 2], hull_buf[k - 1], pt)) k -= 1;
+                hull_buf[k] = pt;
+                k += 1;
+            }
+            const lower_len = k;
+            var rev: usize = uniq - 1;
+            while (rev > 0) {
+                rev -= 1;
+                const pt = unique_pts[rev];
+                while (k > lower_len and strictlyConcave(hull_buf[k - 2], hull_buf[k - 1], pt)) k -= 1;
+                hull_buf[k] = pt;
+                k += 1;
+            }
+            const hull_len = if (k > 1) k - 1 else k;
+            const owned = allocator.dupe([2]f32, hull_buf[0..hull_len]) catch return null;
+            return .{ .points = owned, .z_lo = z_lo, .z_hi = z_hi };
+        }
+
         /// Lazy, immutable per-geometry summary computed at most once per shared
         /// uploaded geometry. Provides sound O(1) sufficient certificates for
         /// rebased precision, all-orders positive support, closed volume, and
@@ -1359,13 +1462,18 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             min_longest_edge: f64 = std.math.inf(f64),
             min_edge_sum: f64 = std.math.inf(f64),
             min_area_over_edge_sum: f64 = std.math.inf(f64),
-            volume6: f64 = 0,
-            vol_area_sum: f64 = 0,
-            vol_len_sum: f64 = 0,
-            vol_abs_sum: f64 = 0,
+            // Exact origin-matched volume statistics:
+            // vol_v0 uses vertices[0] (matching render_matrix.renderedSupport),
+            // vol_i0 uses vertices[indices[0] - vertex_offset] (matching render_tolerance.acceptableWithBounds).
+            vol_v0: VolStats = .{},
+            vol_i0: VolStats = .{},
             nt: usize = 0,
             max_tri_area: f64 = 0,
             max_tri_edge_sum: f64 = 0,
+            // Up to 4 actual mesh vertices forming a maximal-volume simplex,
+            // giving sound per-axis lower bounds on transformed mesh extents.
+            witness_verts: [4][3]f32 = .{ .{ 0, 0, 0 }, .{ 0, 0, 0 }, .{ 0, 0, 0 }, .{ 0, 0, 0 } },
+            witness_count: u8 = 0,
             gap_ready: bool = false,
             min_distinct_gap: f64 = 0,
 
@@ -1373,17 +1481,72 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 if (self.tri_ready) return;
                 self.tri_ready = true;
                 if ((stride != 3 and stride != 6) or count == 0 or count > vertices.len / stride or indices.len == 0 or indices.len % 3 != 0) return;
+                var min_x_idx: usize = 0;
+                var max_x_idx: usize = 0;
                 for (0..count) |v| {
                     const base = v * stride;
                     if (!std.math.isFinite(vertices[base]) or !std.math.isFinite(vertices[base + 1]) or !std.math.isFinite(vertices[base + 2])) return;
+                    if (vertices[base] < vertices[min_x_idx * stride]) min_x_idx = v;
+                    if (vertices[base] > vertices[max_x_idx * stride]) max_x_idx = v;
                 }
-                const origin: [3]f64 = .{ vertices[0], vertices[1], vertices[2] };
+                // Pick up to 4 actual mesh vertices spanning the mesh in 3D.
+                const v0_pt: [3]f64 = .{ vertices[min_x_idx * stride], vertices[min_x_idx * stride + 1], vertices[min_x_idx * stride + 2] };
+                var w1_idx = max_x_idx;
+                var best_d2: f64 = -1;
+                if (w1_idx == min_x_idx) {
+                    for (0..count) |v| {
+                        const base = v * stride;
+                        const d = vec.sub(.{ vertices[base], vertices[base + 1], vertices[base + 2] }, v0_pt);
+                        const d2 = vec.dot(d, d);
+                        if (d2 > best_d2) {
+                            best_d2 = d2;
+                            w1_idx = v;
+                        }
+                    }
+                }
+                const v1_pt: [3]f64 = .{ vertices[w1_idx * stride], vertices[w1_idx * stride + 1], vertices[w1_idx * stride + 2] };
+                const seg = vec.sub(v1_pt, v0_pt);
+                var w2_idx = w1_idx;
+                var best_area2: f64 = -1;
+                for (0..count) |v| {
+                    const base = v * stride;
+                    const cr = vec.cross(seg, vec.sub(.{ vertices[base], vertices[base + 1], vertices[base + 2] }, v0_pt));
+                    const a2 = vec.dot(cr, cr);
+                    if (a2 > best_area2) {
+                        best_area2 = a2;
+                        w2_idx = v;
+                    }
+                }
+                const v2_pt: [3]f64 = .{ vertices[w2_idx * stride], vertices[w2_idx * stride + 1], vertices[w2_idx * stride + 2] };
+                const plane_n = vec.cross(seg, vec.sub(v2_pt, v0_pt));
+                var w3_idx = w2_idx;
+                var best_vol: f64 = -1;
+                for (0..count) |v| {
+                    const base = v * stride;
+                    const vol = @abs(vec.dot(plane_n, vec.sub(.{ vertices[base], vertices[base + 1], vertices[base + 2] }, v0_pt)));
+                    if (vol > best_vol) {
+                        best_vol = vol;
+                        w3_idx = v;
+                    }
+                }
+                const w_indices = [4]usize{ min_x_idx, w1_idx, w2_idx, w3_idx };
+                for (w_indices, 0..) |wi, slot| {
+                    const b = wi * stride;
+                    self.witness_verts[slot] = .{ vertices[b], vertices[b + 1], vertices[b + 2] };
+                }
+                self.witness_count = 4;
+
+                const first_idx = indices[0];
+                if (first_idx < vertex_offset or first_idx - vertex_offset >= count) return;
+                const origin_v0: [3]f64 = .{ vertices[0], vertices[1], vertices[2] };
+                const i0_local: usize = first_idx - vertex_offset;
+                const origin_i0: [3]f64 = .{ vertices[i0_local * stride], vertices[i0_local * stride + 1], vertices[i0_local * stride + 2] };
+                const distinct_origins = i0_local != 0;
+
                 var all_nonzero = true;
                 var has_nonzero = false;
-                var vol6: f64 = 0;
-                var vol_area_sum: f64 = 0;
-                var vol_len_sum: f64 = 0;
-                var vol_abs_sum: f64 = 0;
+                var vol_v0: VolStats = .{};
+                var vol_i0: VolStats = .{};
                 var i: usize = 0;
                 while (i < indices.len) : (i += 3) {
                     var p: [3][3]f64 = undefined;
@@ -1432,25 +1595,14 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                     } else {
                         all_nonzero = false;
                     }
-                    const a0 = vec.sub(p[0], origin);
-                    const b0 = vec.sub(p[1], origin);
-                    const c0 = vec.sub(p[2], origin);
-                    const bc = vec.cross(b0, c0);
-                    const ca = vec.cross(c0, a0);
-                    const ab = vec.cross(a0, b0);
-                    const tri_vol = vec.dot(a0, bc);
-                    vol6 += tri_vol;
-                    vol_abs_sum += @abs(tri_vol);
-                    vol_area_sum += vec.length(bc) + vec.length(ca) + vec.length(ab);
-                    vol_len_sum += vec.length(a0) + vec.length(b0) + vec.length(c0);
+                    vol_v0.addTriangle(p[0], p[1], p[2], origin_v0);
+                    if (distinct_origins) vol_i0.addTriangle(p[0], p[1], p[2], origin_i0);
                 }
                 self.valid_layout = true;
                 self.all_normals_nonzero = all_nonzero;
                 self.has_nonzero_normal = has_nonzero;
-                self.volume6 = vol6;
-                self.vol_area_sum = vol_area_sum;
-                self.vol_len_sum = vol_len_sum;
-                self.vol_abs_sum = vol_abs_sum;
+                self.vol_v0 = vol_v0;
+                self.vol_i0 = if (distinct_origins) vol_i0 else vol_v0;
                 self.nt = indices.len / 3;
             }
 
@@ -1624,11 +1776,13 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             return out;
         }
 
-        /// O(1) sound certificate that every non-degenerate triangle in `summary`
-        /// preserves positive orientation and stays strictly within the 5-degree facet cone
+        /// O(1) sound certificate that every triangle in `summary` preserves
+        /// positive orientation and stays strictly within the 5-degree facet cone
         /// under any per-axis vertex perturbation bounded by `delta`.
+        /// Declines whenever any triangle has a locally zero normal so exact
+        /// validation handles collinear/degenerate facets under rotation.
         fn allBucketsPreserveCone(summary: *const MeshSummary, linear: mapping.Mat4, sv: SingularBounds, delta: [3]f64) bool {
-            if (!summary.valid_layout or !summary.has_nonzero_normal) return false;
+            if (!summary.valid_layout or !summary.all_normals_nonzero or !summary.has_nonzero_normal) return false;
             const t: f64 = 0.087488663525924 * (1 - 1e-9);
             const c_cone: f64 = (t / (1 + t)) * (1 - 1e-6);
             const r_iso = @sqrt(delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]) * (1 + 1e-9);
@@ -1673,17 +1827,26 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
         }
 
         /// O(1) sound certificate that closed signed volume6 remains finite and nonzero
-        /// under vertex perturbation bounded by Euclidean radius `r`.
-        fn volumePreserved(summary: *const MeshSummary, sv: SingularBounds, r: f64) bool {
-            if (!summary.valid_layout or !std.math.isFinite(summary.volume6) or summary.volume6 == 0) return false;
-            const ideal = sv.det_abs * @abs(summary.volume6);
+        /// under vertex perturbation bounded by Euclidean radius `r`, using a
+        /// pre-cancellation rotation-invariant product bound so flat shells with
+        /// f64 rounding residuals never falsely pass.
+        fn volumePreserved(vol: VolStats, nt: usize, sv: SingularBounds, r: f64) bool {
+            if (!std.math.isFinite(vol.volume6) or vol.volume6 == 0 or !std.math.isFinite(vol.cubic_sum)) return false;
             const s1 = sv.sigma_max;
             const s2 = s1 * s1;
             const s3 = s2 * s1;
-            const nt_f: f64 = @floatFromInt(summary.nt);
-            const pert = (2 * r * s2 * summary.vol_area_sum + 4 * r * r * s1 * summary.vol_len_sum + 8 * r * r * r * nt_f) * (1 + 1e-6) +
-                128 * std.math.floatEps(f64) * s3 * summary.vol_abs_sum;
-            return std.math.isFinite(ideal) and std.math.isFinite(pert) and ideal > pert;
+            const nt_f: f64 = @floatFromInt(nt);
+            const fp_factor = (64.0 + 4.0 * nt_f) * 6.0 * std.math.floatEps(f64);
+            const local_fp_err = fp_factor * vol.cubic_sum;
+            const local_min = @abs(vol.volume6) - local_fp_err;
+            if (!std.math.isFinite(local_min) or local_min <= 0) return false;
+            const det_min = sv.det_abs - 64.0 * std.math.floatEps(f64) * s3;
+            if (!std.math.isFinite(det_min) or det_min <= 0) return false;
+            const ideal_min = det_min * local_min;
+            const geom_pert = (2.0 * r * s2 * vol.area_sum + 4.0 * r * r * s1 * vol.len_sum + 8.0 * r * r * r * nt_f) * (1.0 + 1e-6);
+            const transformed_fp_err = fp_factor * (s3 * vol.cubic_sum + geom_pert);
+            const total_err = geom_pert + transformed_fp_err;
+            return std.math.isFinite(ideal_min) and std.math.isFinite(total_err) and ideal_min > total_err;
         }
 
         fn serializedToRounded(serialized: []const f32) [12]f32 {
@@ -1697,7 +1860,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
         fn preservesPositiveSupportFast(summary: *MeshSummary, vertices: []const f32, indices: []const u32, stride: usize, vertex_offset: u32, count: usize, bounds: [6]f32, linear: mapping.Mat4, serialized: []const f32) bool {
             if (serialized.len != 16) return false;
             summary.ensureTriangles(vertices, indices, stride, vertex_offset, count);
-            if (!summary.valid_layout or !summary.has_nonzero_normal) return false;
+            if (!summary.valid_layout or !summary.all_normals_nonzero or !summary.has_nonzero_normal) return false;
             const sv = singularBounds(linear) orelse return false;
             const delta = allOrdersRowErrors(serializedToRounded(serialized), linear, bounds) orelse return false;
             return allBucketsPreserveCone(summary, linear, sv, delta);
@@ -1714,7 +1877,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             const max_area_min = sv.sigma_min * sv.sigma_min * summary.max_tri_area;
             const max_area_err = (2 * r * sv.sigma_max * summary.max_tri_edge_sum + 4 * r * r) * (1 + 1e-6);
             if (!std.math.isFinite(max_area_min) or !std.math.isFinite(max_area_err) or max_area_min <= max_area_err) return false;
-            if (closed and !volumePreserved(summary, sv, r)) return false;
+            if (closed and !volumePreserved(summary.vol_v0, summary.nt, sv, r)) return false;
             return true;
         }
 
@@ -1786,7 +1949,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             const delta = canonicalRowErrors(rounded, nominal, bounds) orelse return false;
             if (!allBucketsPreserveCone(summary, nominal, sv, delta)) return false;
             const r = @sqrt(delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]) * (1 + 1e-9);
-            if (closed and !volumePreserved(summary, sv, r)) return false;
+            if (closed and !volumePreserved(summary.vol_i0, summary.nt, sv, r)) return false;
             if (zero_loss_out) |z| z.* = summary.all_normals_nonzero;
             return true;
         }
@@ -1837,18 +2000,33 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             const edge_delta = canonicalRowErrors(rounded, matrix, bounds) orelse return false;
             const r_edge = @sqrt(edge_delta[0] * edge_delta[0] + edge_delta[1] * edge_delta[1] + edge_delta[2] * edge_delta[2]) * (1 + 1e-9);
             if (!std.math.isFinite(r_edge)) return false;
+            var point_err: [3]f64 = undefined;
             var max_point_err: f64 = 0;
             for (0..3) |row| {
                 const t_err = @abs(ideal_translation[row] - @as(f64, rounded[4 * row + 3]));
                 const p_err = (edge_delta[row] + t_err) * (1 + 1e-9);
                 if (!std.math.isFinite(p_err)) return false;
+                point_err[row] = p_err;
                 max_point_err = render_rounding.maxF64(max_point_err, p_err);
             }
             const floor = render_rounding.minF64(precision.declared, 0.0001);
-            // 1. Axis displacement against extent (and triangle_error against longest edge).
-            const min_extent = sv.sigma_min * summary.min_longest_edge / @sqrt(3.0);
-            const axis_limit = @import("render_tolerance.zig").relative(min_extent, precision.declared);
-            if (max_point_err > axis_limit) return false;
+            // 1. Per-axis displacement against sound witness-vertex lower bounds
+            // on the transformed mesh extent (never overestimating a thin axis).
+            var w_min: [3]f64 = @splat(std.math.inf(f64));
+            var w_max: [3]f64 = @splat(-std.math.inf(f64));
+            for (summary.witness_verts[0..summary.witness_count]) |wv| {
+                const tp = matrix.transformVec(.{ wv[0], wv[1], wv[2] });
+                for (0..3) |axis| {
+                    if (!std.math.isFinite(tp[axis])) return false;
+                    w_min[axis] = render_rounding.minF64(w_min[axis], tp[axis]);
+                    w_max[axis] = render_rounding.maxF64(w_max[axis], tp[axis]);
+                }
+            }
+            for (0..3) |axis| {
+                const w_span = render_rounding.maxF64(0, (w_max[axis] - w_min[axis]) * (1.0 - 1e-12));
+                const axis_limit = @import("render_tolerance.zig").relative(w_span, precision.declared);
+                if (point_err[axis] > axis_limit) return false;
+            }
             const tri_limit = @import("render_tolerance.zig").relative(sv.sigma_min * summary.min_longest_edge, precision.declared);
             if (max_point_err > tri_limit) return false;
             // 2. Per-triangle edge error <= relative(length, declared).
@@ -2813,6 +2991,13 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             // This rare upload table stores geometry, not source approval.
             var reference_geometry: std.AutoHashMapUnmanaged(SharedGeometryKey, u32) = .empty;
             defer reference_geometry.deinit(abi_allocator);
+            // Lazily cached exact 2D XY convex hulls keyed by pinned master ID.
+            var master_xy_hulls: std.AutoHashMapUnmanaged(usize, ?XyHull) = .empty;
+            defer {
+                var hull_it = master_xy_hulls.valueIterator();
+                while (hull_it.next()) |opt| if (opt.*) |hull| hull.deinit(abi_allocator);
+                master_xy_hulls.deinit(abi_allocator);
+            }
 
             const include_bounds = flags & prepare_flag_include_bounds != 0;
             const include_normals = flags & prepare_flag_include_normals != 0;
@@ -3092,37 +3277,114 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                             updateBounds(&product_bounds, lo);
                             updateBounds(&product_bounds, hi);
                             fast_bounds_done = true;
-                        } else if (group.mesh.nv > 64 and group.representation_map_id != null) {
-                            // O(1) sound OBB bounds for large rotated shared mapped meshes
-                            // (matching the 8-corner OBB already used for rendered_bounds).
-                            var lo: [3]f64 = undefined;
-                            var hi: [3]f64 = undefined;
-                            for (0..3) |row| {
-                                var d_lo: f64 = 0;
-                                var d_hi: f64 = 0;
-                                for (0..3) |col| {
-                                    const c = m[row * 4 + col];
-                                    const a = c * @as(f64, rb[col]);
-                                    const b = c * @as(f64, rb[col + 3]);
-                                    d_lo += render_rounding.minF64(a, b);
-                                    d_hi += render_rounding.maxF64(a, b);
-                                }
-                                lo[row] = (d_lo + ref_delta[row]) * unit_scale;
-                                hi[row] = (d_hi + ref_delta[row]) * unit_scale;
-                                if (!std.math.isFinite(lo[row]) or !std.math.isFinite(hi[row])) break :upload error.GeometryTooLarge;
-                            }
-                            updateBounds(&product_bounds, lo);
-                            updateBounds(&product_bounds, hi);
-                            fast_bounds_done = true;
                         }
                     }
+                    if (!fast_bounds_done and group.mesh.borrowed and group.immutable_master_id != 0 and group.mesh.nv > 32 and unit_scale > 0) xy_fast: {
+                        // Exact bit-identical tight bounds for XY-plane rotations (z decoupled)
+                        // via the cached exact 2D XY convex hull of the pinned master.
+                        const m = mesh_to_world.m;
+                        if (m[2] != 0 or m[6] != 0 or m[8] != 0 or m[9] != 0) break :xy_fast;
+                        const entry = master_xy_hulls.getOrPut(abi_allocator, group.immutable_master_id) catch break :xy_fast;
+                        if (!entry.found_existing) {
+                            entry.value_ptr.* = buildXyHull(abi_allocator, group.mesh.verts, group.mesh.nv);
+                        }
+                        const hull = entry.value_ptr.* orelse break :xy_fast;
+                        var x_lo = std.math.inf(f64);
+                        var x_hi = -std.math.inf(f64);
+                        var y_lo = std.math.inf(f64);
+                        var y_hi = -std.math.inf(f64);
+                        for (hull.points) |pt| {
+                            const px: f64 = pt[0];
+                            const py: f64 = pt[1];
+                            const dx = m[0] * px + m[1] * py;
+                            const dy = m[4] * px + m[5] * py;
+                            if (dx < x_lo) x_lo = dx;
+                            if (dx > x_hi) x_hi = dx;
+                            if (dy < y_lo) y_lo = dy;
+                            if (dy > y_hi) y_hi = dy;
+                        }
+                        const za = m[10] * @as(f64, hull.z_lo);
+                        const zb = m[10] * @as(f64, hull.z_hi);
+                        const lo = [3]f64{
+                            (x_lo + ref_delta[0]) * unit_scale,
+                            (y_lo + ref_delta[1]) * unit_scale,
+                            (render_rounding.minF64(za, zb) + ref_delta[2]) * unit_scale,
+                        };
+                        const hi = [3]f64{
+                            (x_hi + ref_delta[0]) * unit_scale,
+                            (y_hi + ref_delta[1]) * unit_scale,
+                            (render_rounding.maxF64(za, zb) + ref_delta[2]) * unit_scale,
+                        };
+                        for (0..3) |axis| {
+                            if (!std.math.isFinite(lo[axis]) or !std.math.isFinite(hi[axis])) break :upload error.GeometryTooLarge;
+                        }
+                        updateBounds(&product_bounds, lo);
+                        updateBounds(&product_bounds, hi);
+                        fast_bounds_done = true;
+                    }
                     if (!fast_bounds_done) {
-                        for (0..group.mesh.nv) |vertex_index| {
-                            const base = vertex_index * 3;
+                        const m = mesh_to_world.m;
+                        const V = @Vector(4, f64);
+                        const inf_v: V = @splat(std.math.inf(f64));
+                        var vx_lo: V = @splat(std.math.inf(f64));
+                        var vx_hi: V = @splat(-std.math.inf(f64));
+                        var vy_lo: V = @splat(std.math.inf(f64));
+                        var vy_hi: V = @splat(-std.math.inf(f64));
+                        var vz_lo: V = @splat(std.math.inf(f64));
+                        var vz_hi: V = @splat(-std.math.inf(f64));
+                        const m00: V = @splat(m[0]);
+                        const m01: V = @splat(m[1]);
+                        const m02: V = @splat(m[2]);
+                        const m10: V = @splat(m[4]);
+                        const m11: V = @splat(m[5]);
+                        const m12: V = @splat(m[6]);
+                        const m20: V = @splat(m[8]);
+                        const m21: V = @splat(m[9]);
+                        const m22: V = @splat(m[10]);
+                        const verts = group.mesh.verts;
+                        const nv: usize = group.mesh.nv;
+                        var vi: usize = 0;
+                        if (unit_scale > 0) {
+                            while (vi + 4 <= nv) : (vi += 4) {
+                                const b = vi * 3;
+                                const px: V = .{ verts[b], verts[b + 3], verts[b + 6], verts[b + 9] };
+                                const py: V = .{ verts[b + 1], verts[b + 4], verts[b + 7], verts[b + 10] };
+                                const pz: V = .{ verts[b + 2], verts[b + 5], verts[b + 8], verts[b + 11] };
+                                const dx = m00 * px + m01 * py + m02 * pz;
+                                const dy = m10 * px + m11 * py + m12 * pz;
+                                const dz = m20 * px + m21 * py + m22 * pz;
+                                if (!@reduce(.And, @abs(dx) < inf_v) or !@reduce(.And, @abs(dy) < inf_v) or !@reduce(.And, @abs(dz) < inf_v)) break :upload error.GeometryTooLarge;
+                                vx_lo = @min(vx_lo, dx);
+                                vx_hi = @max(vx_hi, dx);
+                                vy_lo = @min(vy_lo, dy);
+                                vy_hi = @max(vy_hi, dy);
+                                vz_lo = @min(vz_lo, dz);
+                                vz_hi = @max(vz_hi, dz);
+                            }
+                            if (vi > 0) {
+                                const lo = [3]f64{
+                                    (@reduce(.Min, vx_lo) + ref_delta[0]) * unit_scale,
+                                    (@reduce(.Min, vy_lo) + ref_delta[1]) * unit_scale,
+                                    (@reduce(.Min, vz_lo) + ref_delta[2]) * unit_scale,
+                                };
+                                const hi = [3]f64{
+                                    (@reduce(.Max, vx_hi) + ref_delta[0]) * unit_scale,
+                                    (@reduce(.Max, vy_hi) + ref_delta[1]) * unit_scale,
+                                    (@reduce(.Max, vz_hi) + ref_delta[2]) * unit_scale,
+                                };
+                                for (0..3) |axis| {
+                                    if (!std.math.isFinite(lo[axis]) or !std.math.isFinite(hi[axis])) break :upload error.GeometryTooLarge;
+                                }
+                                updateBounds(&product_bounds, lo);
+                                updateBounds(&product_bounds, hi);
+                            }
+                        }
+                        while (vi < nv) : (vi += 1) {
+                            const base = vi * 3;
                             const displacement = mesh_to_world.transformVec(.{
-                                group.mesh.verts[base],
-                                group.mesh.verts[base + 1],
-                                group.mesh.verts[base + 2],
+                                verts[base],
+                                verts[base + 1],
+                                verts[base + 2],
                             });
                             const sx = (displacement[0] + ref_delta[0]) * unit_scale;
                             const sy = (displacement[1] + ref_delta[1]) * unit_scale;
@@ -4656,4 +4918,426 @@ test "rotated mapped copies share one geometry with exact transforms and sound b
     try std.testing.expectApproxEqAbs(@as(f32, -0.6), m0[4], 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 0.8), m0[5], 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 400.0), @abs(m1[14] - m0[14]), 1e-3);
+}
+
+test "volumePreserved rejects mathematically flat tetrahedron with f64 residual" {
+    const a = std.testing.allocator;
+    const render = Implementation(struct {}, struct {});
+    // Flat closed tetrahedron on z = x + y (exact volume = 0, local f64 residual ~1.39e-17).
+    const denom: f32 = 4194304.0;
+    const verts = [_]f32{
+        0.0,                0.0,                0.0,
+        364413.0 / denom,   -2496010.0 / denom, -2131597.0 / denom,
+        -3314609.0 / denom, -729891.0 / denom,  -4044500.0 / denom,
+        3341992.0 / denom,  -4108703.0 / denom, -766711.0 / denom,
+    };
+    const tris = [_]u32{ 0, 2, 1, 0, 1, 3, 0, 3, 2, 3, 1, 2 };
+    var bounds = [6]f32{ std.math.inf(f32), std.math.inf(f32), std.math.inf(f32), -std.math.inf(f32), -std.math.inf(f32), -std.math.inf(f32) };
+    for (0..4) |v| for (0..3) |axis| {
+        bounds[axis] = @min(bounds[axis], verts[3 * v + axis]);
+        bounds[axis + 3] = @max(bounds[axis + 3], verts[3 * v + axis]);
+    };
+    // Rotation (x, y, z) -> (x, -z, y) makes transformed volume exact 0.
+    const rot: mapping.Mat4 = .{ .m = .{
+        1, 0, 0,  0,
+        0, 0, -1, 0,
+        0, 1, 0,  0,
+        0, 0, 0,  1,
+    } };
+    const ser = [_]f32{
+        1, 0,  0, 0,
+        0, 0,  1, 0,
+        0, -1, 0, 0,
+        0, 0,  0, 1,
+    };
+    const prec = render.RenderPrecision{
+        .declared = 1e-5,
+        .minimum_altitude = render.renderMinimumAltitude(&verts, &tris, 3, 0),
+        .magnitude = .{ 1, 1, 1 },
+    };
+    var summary: render.MeshSummary = .{};
+    var zero_loss = false;
+    try std.testing.expect(!render.renderedSupportFast(&summary, &verts, &tris, 3, 0, 4, bounds, rot, &ser, true));
+    try std.testing.expect(!render.acceptableOccurrenceFast(&summary, &verts, &tris, 3, 0, 4, bounds, prec, .{ 0, 0, 0 }, rot, &ser, 1.0, .{ 0, 0, 0 }, .{ 0, 0, 0 }, true, &zero_loss));
+    try std.testing.expect(!try @import("render_matrix.zig").renderedSupport(&verts, &tris, 3, 0, 4, &ser, true));
+
+    // End-to-end IFC check under both full cache (1 MiB) and evicted cache (1 byte):
+    // must emit 0 instances and record diagnostics in both modes.
+    const Model = struct {
+        file: *const parser.IfcFile,
+        pub fn expressIdAt(self: *const @This(), row: usize) u64 {
+            return self.file.ids.items[row];
+        }
+        pub fn typeIdAt(self: *const @This(), row: usize) u16 {
+            return self.file.type_ids.items[row];
+        }
+        pub fn indexOfExpressId(self: *const @This(), id: u64) u32 {
+            return @intCast(self.file.rowById(id) orelse return std.math.maxInt(u32));
+        }
+    };
+    const Span = struct {
+        ptr: ?*const anyopaque = null,
+        len: u64 = 0,
+        pub fn ofSlice(comptime T: type, s: []const T) @This() {
+            return .{ .ptr = if (s.len == 0) null else @ptrCast(s.ptr), .len = s.len };
+        }
+        pub fn of(s: []const u8) @This() {
+            return ofSlice(u8, s);
+        }
+    };
+    const Desc = struct {
+        feature_flags: u32 = 0,
+        vertex_stride: u32 = 0,
+        vertex_chunks: Span = .{},
+        index_chunks: Span = .{},
+        geometry_count: u32 = 0,
+        instance_count: u32 = 0,
+        batch_count: u32 = 0,
+        material_count: u32 = 0,
+        entity_count: u32 = 0,
+        geometry_vertex_offsets: Span = .{},
+        geometry_vertex_counts: Span = .{},
+        geometry_index_offsets: Span = .{},
+        geometry_index_counts: Span = .{},
+        geometry_vertex_chunk_indices: Span = .{},
+        geometry_index_chunk_indices: Span = .{},
+        geometry_bounds: Span = .{},
+        geometry_representation_item_ids: Span = .{},
+        instance_geometry_indices: Span = .{},
+        instance_material_indices: Span = .{},
+        instance_entity_indices: Span = .{},
+        instance_matrices: Span = .{},
+        instance_flags: Span = .{},
+        batch_geometry_indices: Span = .{},
+        batch_material_indices: Span = .{},
+        batch_instance_offsets: Span = .{},
+        batch_instance_counts: Span = .{},
+        batch_flags: Span = .{},
+        material_rgba: Span = .{},
+        material_name_data: Span = .{},
+        material_name_offsets: Span = .{},
+        entity_express_ids: Span = .{},
+        entity_type_ids: Span = .{},
+        model_origin: Span = .{},
+        world_from_model: Span = .{},
+        model_bounds: Span = .{},
+    };
+    const full_render = Implementation(Span, Desc);
+    const source = try std.fmt.allocPrint(a,
+        \\ISO-10303-21;
+        \\HEADER;
+        \\FILE_DESCRIPTION((''),'2;1');
+        \\FILE_NAME('','2026-01-01T00:00:00',(''),(''),'','','');
+        \\FILE_SCHEMA(('IFC4'));
+        \\ENDSEC;
+        \\DATA;
+        \\#1=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,(#2),#3);
+        \\#2=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#4,$);
+        \\#3=IFCUNITASSIGNMENT((#5));
+        \\#4=IFCAXIS2PLACEMENT3D(#6,$,$);
+        \\#5=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+        \\#6=IFCCARTESIANPOINT((0.,0.,0.));
+        \\#7=IFCDIRECTION((1.,0.,0.));
+        \\#8=IFCDIRECTION((0.,0.,1.));
+        \\#9=IFCDIRECTION((0.,-1.,0.));
+        \\#10=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),({d:.17},{d:.17},{d:.17}),({d:.17},{d:.17},{d:.17}),({d:.17},{d:.17},{d:.17})));
+        \\#11=IFCTRIANGULATEDFACESET(#10,$,.T.,((1,3,2),(1,2,4),(1,4,3),(4,2,3)),$);
+        \\#12=IFCSHAPEREPRESENTATION(#2,'Body','Tessellation',(#11));
+        \\#13=IFCREPRESENTATIONMAP(#4,#12);
+        \\#14=IFCCARTESIANTRANSFORMATIONOPERATOR3D(#7,#8,#6,1.,#9);
+        \\#15=IFCMAPPEDITEM(#13,#14);
+        \\#16=IFCCARTESIANPOINT((5.,0.,0.));
+        \\#17=IFCCARTESIANTRANSFORMATIONOPERATOR3D(#7,#8,#16,1.,#9);
+        \\#18=IFCMAPPEDITEM(#13,#17);
+        \\#19=IFCSHAPEREPRESENTATION(#2,'Body','MappedRepresentation',(#15,#18));
+        \\#20=IFCPRODUCTDEFINITIONSHAPE($,$,(#19));
+        \\#21=IFCLOCALPLACEMENT($,#4);
+        \\#22=IFCMEMBER('0000000000000000000022',$,'Flat',$,$,#21,#20,$,$);
+        \\ENDSEC;
+        \\END-ISO-10303-21;
+    , .{
+        @as(f64, verts[3]), @as(f64, verts[4]),  @as(f64, verts[5]),
+        @as(f64, verts[6]), @as(f64, verts[7]),  @as(f64, verts[8]),
+        @as(f64, verts[9]), @as(f64, verts[10]), @as(f64, verts[11]),
+    });
+    defer a.free(source);
+    var file = try @import("../parser/parser.zig").parseBytes(a, source, "flat-tet.ifc");
+    defer file.deinit();
+    const model = Model{ .file = &file };
+    const flags = prepare_flag_include_bounds | prepare_flag_include_normals | prepare_flag_coordinate_to_origin | prepare_flag_scope_building;
+    for ([_]usize{ 1, 1024 * 1024 }) |budget| {
+        var prep = try geom.PreparationContext.initWithQuality(a, &file, budget, null);
+        defer prep.deinit();
+        var scratch = full_render.initScratch(a);
+        defer scratch.deinit();
+        var colors = try color_mod.ColorIndex.build(&file, a);
+        defer colors.deinit(a);
+        var report = geom.diagnostics.Report{ .mode = .best_effort };
+        var res = try full_render.buildWithContext(a, &file, model, flags, null, &report, .{
+            .preparation = &prep,
+            .product_scratch = &scratch,
+            .colors = &colors,
+            .selection = null,
+        }, null);
+        defer res.render_storage.deinit(a);
+        try std.testing.expectEqual(@as(u32, 0), res.render.instance_count);
+        try std.testing.expectEqual(@as(usize, 1), report.observed_count);
+    }
+}
+
+test "checkRebasedInstanceSummaryFast rejects thin-Z tetrahedron flattened in f32" {
+    const a = std.testing.allocator;
+    const render = Implementation(struct {}, struct {});
+    const verts = [_]f32{
+        0.0,  0.0,   0.0,
+        0.04, 0.0,   0.0,
+        0.02, 0.011, 0.0,
+        0.06, 0.011, 0.0000075,
+    };
+    const tris = [_]u32{ 0, 2, 1, 0, 1, 3, 1, 2, 3, 2, 0, 3 };
+    const bounds = [6]f32{ 0.0, 0.0, 0.0, 0.06, 0.011, 0.0000075 };
+    const prec = render.RenderPrecision{
+        .declared = 0.000013,
+        .minimum_altitude = render.renderMinimumAltitude(&verts, &tris, 3, 0),
+        .magnitude = .{ 0.06, 0.011, 0.0000075 },
+    };
+    var summary: render.MeshSummary = .{};
+    for ([_]f64{ 1.0, 1.01 }) |sx| {
+        const mat: mapping.Mat4 = .{ .m = .{
+            sx, 0, 0, 0,
+            0,  1, 0, 0,
+            0,  0, 1, 128.0000075,
+            0,  0, 0, 1,
+        } };
+        var rounded: [12]f32 = undefined;
+        for (0..3) |row| for (0..4) |col| {
+            rounded[4 * row + col] = @floatCast(mat.m[4 * row + col]);
+        };
+        const ideal_t = [3]f64{ 0.0, 0.0, 128.0000075 };
+        try std.testing.expect(!render.checkRebasedInstanceSummaryFast(a, &summary, bounds, &verts, &tris, 3, 0, 4, prec, mat, rounded, ideal_t));
+        try std.testing.expectError(error.IncompleteGeometry, render.checkRebasedInstance(a, &verts, &tris, 3, 0, 4, prec, mat, 1.0, .{ 0, 0, 0 }, .{ 0, 0, 0 }));
+        try std.testing.expectError(error.IncompleteGeometry, render.checkRebasedInstanceReportedCached(a, &summary, bounds, &verts, &tris, 3, 0, 4, prec, mat, 1.0, .{ 0, 0, 0 }, .{ 0, 0, 0 }, null));
+    }
+}
+
+test "preservesPositiveSupportFast declines mesh containing locally collinear zero-normal triangle" {
+    const render = Implementation(struct {}, struct {});
+    const verts = [_]f32{
+        0, 0, 0,
+        3, 1, 0,
+        9, 3, 0,
+        0, 1, 0,
+    };
+    const tris = [_]u32{ 0, 1, 2, 0, 1, 3 };
+    const bounds = [6]f32{ 0, 0, 0, 9, 3, 0 };
+    const rot: mapping.Mat4 = .{ .m = .{
+        0.8, -0.6, 0, 0,
+        0.6, 0.8,  0, 0,
+        0,   0,    1, 0,
+        0,   0,    0, 1,
+    } };
+    const ser = [_]f32{
+        0.8,  0.6, 0, 0,
+        -0.6, 0.8, 0, 0,
+        0,    0,   1, 0,
+        0,    0,   0, 1,
+    };
+    const prec = render.RenderPrecision{
+        .declared = 1e-5,
+        .minimum_altitude = 0,
+        .magnitude = .{ 9, 3, 0 },
+    };
+    var summary: render.MeshSummary = .{};
+    var zero_loss = false;
+    try std.testing.expect(!render.preservesPositiveSupportFast(&summary, &verts, &tris, 3, 0, 4, bounds, rot, &ser));
+    try std.testing.expect(!render.acceptableOccurrenceFast(&summary, &verts, &tris, 3, 0, 4, bounds, prec, .{ 0, 0, 0 }, rot, &ser, 1.0, .{ 0, 0, 0 }, .{ 0, 0, 0 }, false, &zero_loss));
+    try std.testing.expect(!try @import("render_matrix.zig").preservesPositiveSupport(&verts, 3, &verts, 3, 4, &tris, 0, rot, &ser));
+}
+
+test "ensureDistinctGap OOM fallback cleanly disables gap certificate with zero leaks" {
+    const render = Implementation(struct {}, struct {});
+    const verts = [_]f32{
+        0, 0, 0,
+        1, 0, 0,
+        0, 1, 0,
+    };
+    const tris = [_]u32{ 0, 1, 2 };
+    const bounds = [6]f32{ 0, 0, 0, 1, 1, 0 };
+    const rounded = [_]f32{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 };
+    for ([_]usize{ 0, 1 }) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+        var summary: render.MeshSummary = .{};
+        try std.testing.expect(!render.checkDistinctPositionsWithinFast(failing.allocator(), &summary, &verts, &tris, 3, 0, 3, bounds, rounded, mapping.Mat4.identity(), 1e-6));
+        try std.testing.expect(summary.gap_ready);
+        try std.testing.expectEqual(@as(f64, 0), summary.min_distinct_gap);
+    }
+}
+
+test "rotated 91-vertex asymmetric grid produces identical model origin across cache budgets" {
+    const a = std.testing.allocator;
+    const Model = struct {
+        file: *const parser.IfcFile,
+        pub fn expressIdAt(self: *const @This(), row: usize) u64 {
+            return self.file.ids.items[row];
+        }
+        pub fn typeIdAt(self: *const @This(), row: usize) u16 {
+            return self.file.type_ids.items[row];
+        }
+        pub fn indexOfExpressId(self: *const @This(), id: u64) u32 {
+            return @intCast(self.file.rowById(id) orelse return std.math.maxInt(u32));
+        }
+    };
+    const Span = struct {
+        ptr: ?*const anyopaque = null,
+        len: u64 = 0,
+        pub fn ofSlice(comptime T: type, s: []const T) @This() {
+            return .{ .ptr = if (s.len == 0) null else @ptrCast(s.ptr), .len = s.len };
+        }
+        pub fn of(s: []const u8) @This() {
+            return ofSlice(u8, s);
+        }
+    };
+    const Desc = struct {
+        feature_flags: u32 = 0,
+        vertex_stride: u32 = 0,
+        vertex_chunks: Span = .{},
+        index_chunks: Span = .{},
+        geometry_count: u32 = 0,
+        instance_count: u32 = 0,
+        batch_count: u32 = 0,
+        material_count: u32 = 0,
+        entity_count: u32 = 0,
+        geometry_vertex_offsets: Span = .{},
+        geometry_vertex_counts: Span = .{},
+        geometry_index_offsets: Span = .{},
+        geometry_index_counts: Span = .{},
+        geometry_vertex_chunk_indices: Span = .{},
+        geometry_index_chunk_indices: Span = .{},
+        geometry_bounds: Span = .{},
+        geometry_representation_item_ids: Span = .{},
+        instance_geometry_indices: Span = .{},
+        instance_material_indices: Span = .{},
+        instance_entity_indices: Span = .{},
+        instance_matrices: Span = .{},
+        instance_flags: Span = .{},
+        batch_geometry_indices: Span = .{},
+        batch_material_indices: Span = .{},
+        batch_instance_offsets: Span = .{},
+        batch_instance_counts: Span = .{},
+        batch_flags: Span = .{},
+        material_rgba: Span = .{},
+        material_name_data: Span = .{},
+        material_name_offsets: Span = .{},
+        entity_express_ids: Span = .{},
+        entity_type_ids: Span = .{},
+        model_origin: Span = .{},
+        world_from_model: Span = .{},
+        model_bounds: Span = .{},
+    };
+    const render = Implementation(Span, Desc);
+    // Asymmetric 91-vertex (13 x 7) right-triangular mesh: vertices (x, y, 0) for x=0..12, y=0..6
+    // with y <= x/2, creating an asymmetric triangle in XY whose tight rotated Y bounds differ
+    // sharply from its transformed OBB bounds (nv = 91 > 64).
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer buf.deinit(a);
+    try buf.appendSlice(a,
+        \\ISO-10303-21;
+        \\HEADER;
+        \\FILE_DESCRIPTION((''),'2;1');
+        \\FILE_NAME('','2026-01-01T00:00:00',(''),(''),'','','');
+        \\FILE_SCHEMA(('IFC4'));
+        \\ENDSEC;
+        \\DATA;
+        \\#1=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,(#2),#3);
+        \\#2=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#4,$);
+        \\#3=IFCUNITASSIGNMENT((#5));
+        \\#4=IFCAXIS2PLACEMENT3D(#6,$,$);
+        \\#5=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+        \\#6=IFCCARTESIANPOINT((0.,0.,0.));
+        \\#7=IFCDIRECTION((0.,0.,1.));
+        \\#8=IFCCARTESIANPOINTLIST3D((
+    );
+    var pt_count: usize = 0;
+    for (0..13) |ix| {
+        for (0..7) |iy| {
+            if (pt_count != 0) try buf.append(a, ',');
+            // Shear y upward only near x=0 so the point cloud lies along the diagonal (0,12)-(12,0),
+            // giving tight rotated bounds completely distinct from the OBB.
+            const fx: f64 = @floatFromInt(ix);
+            const fy: f64 = @as(f64, @floatFromInt(iy)) * (12.0 - fx) / 6.0;
+            try buf.print(a, "({d:.6},{d:.6},0.)", .{ fx, fy });
+            pt_count += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 91), pt_count);
+    try buf.appendSlice(a, "));\n#9=IFCTRIANGULATEDFACESET(#8,$,.F.,(");
+    var tri_count: usize = 0;
+    for (0..12) |ix| {
+        for (0..6) |iy| {
+            const p00 = ix * 7 + iy + 1;
+            const p10 = (ix + 1) * 7 + iy + 1;
+            const p01 = ix * 7 + (iy + 1) + 1;
+            const p11 = (ix + 1) * 7 + (iy + 1) + 1;
+            if (tri_count != 0) try buf.append(a, ',');
+            try buf.print(a, "({d},{d},{d}),({d},{d},{d})", .{ p00, p10, p11, p00, p11, p01 });
+            tri_count += 2;
+        }
+    }
+    try buf.appendSlice(a,
+        \\),$);
+        \\#10=IFCSHAPEREPRESENTATION(#2,'Body','Tessellation',(#9));
+        \\#11=IFCREPRESENTATIONMAP(#4,#10);
+        \\#20=IFCDIRECTION((0.8,0.6,0.));
+        \\#21=IFCDIRECTION((-0.6,0.8,0.));
+        \\#24=IFCCARTESIANTRANSFORMATIONOPERATOR3D(#20,#21,#6,1.,#7);
+        \\#26=IFCMAPPEDITEM(#11,#24);
+        \\#28=IFCSHAPEREPRESENTATION(#2,'Body','MappedRepresentation',(#26));
+        \\#29=IFCPRODUCTDEFINITIONSHAPE($,$,(#28));
+        \\#30=IFCLOCALPLACEMENT($,#4);
+        \\#31=IFCMEMBER('0000000000000000000031',$,'A',$,$,#30,#29,$,$);
+        \\#32=IFCMEMBER('0000000000000000000032',$,'B',$,$,#30,#29,$,$);
+        \\#33=IFCMEMBER('0000000000000000000033',$,'C',$,$,#30,#29,$,$);
+        \\ENDSEC;
+        \\END-ISO-10303-21;
+    );
+
+    var file = try @import("../parser/parser.zig").parseBytes(a, buf.items, "asym-91.ifc");
+    defer file.deinit();
+    const model = Model{ .file = &file };
+    const flags = prepare_flag_include_bounds | prepare_flag_include_normals | prepare_flag_coordinate_to_origin | prepare_flag_scope_building;
+
+    const Case = struct { budget: usize, workers: u32 };
+    var origins: [3][3]f64 = undefined;
+    var bounds_out: [3][6]f32 = undefined;
+    for ([_]Case{
+        .{ .budget = 1, .workers = 1 },
+        .{ .budget = 1024 * 1024, .workers = 1 },
+        .{ .budget = 1024 * 1024, .workers = 2 },
+    }, 0..) |cfg, ci| {
+        var prep = try geom.PreparationContext.initWithQuality(a, &file, cfg.budget, null);
+        defer prep.deinit();
+        var scratch = render.initScratch(a);
+        defer scratch.deinit();
+        var colors = try color_mod.ColorIndex.build(&file, a);
+        defer colors.deinit(a);
+        var report = geom.diagnostics.Report{ .mode = .best_effort };
+        var res = try render.buildWithContext(a, &file, model, flags, null, &report, .{
+            .preparation = &prep,
+            .product_scratch = &scratch,
+            .colors = &colors,
+            .selection = null,
+            .execution = .{ .workers = cfg.workers },
+        }, null);
+        defer res.render_storage.deinit(a);
+        try std.testing.expectEqual(@as(u32, 3), res.render.instance_count);
+        @memcpy(&origins[ci], res.render_storage.model_origin[0..3]);
+        @memcpy(&bounds_out[ci], res.render_storage.model_bounds[0..6]);
+    }
+    // Tight rotated vertex bounds: corners (0,0)->(0,0), (12,0)->(9.6,7.2), (0,12)->(-7.2,9.6),
+    // so rotated Y is in [0, 9.6], exact midpoint Y = 4.8 (NOT OBB midpoint 8.4!).
+    try std.testing.expectApproxEqAbs(@as(f64, 4.8), origins[0][1], 1e-6);
+    try std.testing.expectEqualSlices(f64, &origins[0], &origins[1]);
+    try std.testing.expectEqualSlices(f64, &origins[0], &origins[2]);
+    try std.testing.expectEqualSlices(f32, &bounds_out[0], &bounds_out[1]);
+    try std.testing.expectEqualSlices(f32, &bounds_out[0], &bounds_out[2]);
 }

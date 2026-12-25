@@ -3158,7 +3158,9 @@ fn mapBodyItemMesh(
             }
             const own = masters orelse return mesh;
             if (!preserve_map_transform.*) return try own.use(mesh);
-            return try own.hold(key, .{ .mesh = mesh, .measured = error_out != null, .error_bound = if (error_out) |out| out.* else null, .origin = used_origin, .issues = found, .master_id = master_meta.id, .master_flags = master_meta.flags });
+            const held = try own.hold(key, .{ .mesh = mesh, .measured = error_out != null, .error_bound = if (error_out) |out| out.* else null, .origin = used_origin, .issues = found, .master_id = master_meta.id, .master_flags = master_meta.flags });
+            if (master_meta_out) |out| out.* = held.meta;
+            return held.mesh;
         }
     }
     preserve_map_transform.* = false;

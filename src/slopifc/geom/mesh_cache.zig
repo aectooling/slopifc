@@ -166,7 +166,9 @@ pub const Masters = struct {
         return error.GeometryTooLarge;
     }
 
-    pub fn hold(self: *Masters, id: Key, master: Master) error{ GeometryTooLarge, OutOfMemory }!Mesh {
+    pub const HeldResult = struct { mesh: Mesh, meta: MasterMeta };
+
+    pub fn hold(self: *Masters, id: Key, master: Master) error{ GeometryTooLarge, OutOfMemory }!HeldResult {
         var again = master.mesh;
         const entry = self.held.getOrPut(self.meshes, id) catch |err| {
             again.deinit();
@@ -183,7 +185,10 @@ pub const Masters = struct {
             errdefer self.held.removeByPtr(entry.key_ptr);
             _ = try self.use(master.mesh);
         }
-        return entry.value_ptr.borrow();
+        return .{
+            .mesh = entry.value_ptr.borrow(),
+            .meta = .{ .id = entry.value_ptr.master_id, .flags = entry.value_ptr.master_flags },
+        };
     }
 };
 
@@ -1159,4 +1164,47 @@ test "MapMeshCache builds a shared key once under concurrency" {
     try testing.expectEqual(@as(usize, 1), cache.misses);
     try testing.expectEqual(@as(usize, n - 1), cache.hits);
     for (outputs) |mesh| try testing.expect(mesh != null);
+}
+
+test "Masters.hold returns existing held metadata on duplicate key" {
+    const a = testing.allocator;
+    var held: Masters.Held = .empty;
+    defer {
+        Masters.release(&held);
+        held.deinit(a);
+    }
+    var masters: Masters = .{
+        .arena = ReusableScratchAllocator.init(a, 64 * 1024, 4096),
+        .meshes = a,
+    };
+    defer masters.arena.deinit();
+    masters.begin(&held);
+
+    const key: Masters.Key = .{ .id = 42, .anchored = false };
+    const m1 = (try makeTriangle(undefined, a, a, undefined)).?;
+    const r1 = try masters.hold(key, .{
+        .mesh = m1,
+        .measured = false,
+        .error_bound = null,
+        .issues = .{},
+        .master_id = 111,
+        .master_flags = .{ .checked = true, .export_valid = true, .positive_support = true, .nondegenerate = true },
+    });
+    try testing.expectEqual(@as(usize, 111), r1.meta.id);
+    try testing.expect(r1.meta.flags.export_valid);
+
+    // Second hold on same key with different metadata must discard the new mesh
+    // and return the actually held entry's metadata (id = 111).
+    const m2 = (try makeTriangle(undefined, a, a, undefined)).?;
+    const r2 = try masters.hold(key, .{
+        .mesh = m2,
+        .measured = true,
+        .error_bound = .{ 0, 0, 0 },
+        .issues = .{},
+        .master_id = 999,
+        .master_flags = .{ .checked = false },
+    });
+    try testing.expectEqual(@as(usize, 111), r2.meta.id);
+    try testing.expect(r2.meta.flags.export_valid);
+    try testing.expectEqual(r1.mesh.verts.ptr, r2.mesh.verts.ptr);
 }
