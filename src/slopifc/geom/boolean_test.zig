@@ -1813,3 +1813,330 @@ test "intersection resource_limit blames the boolean node regardless of operand 
         try testing.expectApproxEqRel(expected, res.volume, 2e-2);
     }
 }
+
+test "Reference-only opening is not subtracted and emits zero diagnostics (#236)" {
+    const Case = struct { reps: []const []const u8, volume: f64, detail: ?Detail, strict_ok: bool };
+    for ([_]Case{
+        .{ .reps = &.{"Body"}, .volume = 2.2, .detail = null, .strict_ok = true },
+        .{ .reps = &.{"Reference"}, .volume = 2.4, .detail = null, .strict_ok = true },
+        .{ .reps = &.{"reference"}, .volume = 2.4, .detail = null, .strict_ok = true },
+        .{ .reps = &.{ "Reference", "Body" }, .volume = 2.2, .detail = null, .strict_ok = true },
+        .{ .reps = &.{"Box"}, .volume = 2.2, .detail = .alternate_representation, .strict_ok = false },
+    }) |case| {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(1e-5);
+        const wall_solid = try m.box(.{ 0, 0, 0 }, .{ 4, 0.2, 3 });
+        const host = try m.wall(wall_solid, &.{});
+        const cut_solid = try m.box(.{ 1, -0.1, 1 }, .{ 2, 0.3, 2 });
+        var rep_ids: [2]u32 = undefined;
+        for (case.reps, 0..) |ident, i| {
+            rep_ids[i] = try m.add("IFCSHAPEREPRESENTATION(#5,'{s}','SweptSolid',(#{d}))", .{ ident, cut_solid });
+        }
+        const shape = if (case.reps.len == 1)
+            try m.add("IFCPRODUCTDEFINITIONSHAPE($,$,(#{d}))", .{rep_ids[0]})
+        else
+            try m.add("IFCPRODUCTDEFINITIONSHAPE($,$,(#{d},#{d}))", .{ rep_ids[0], rep_ids[1] });
+        const opening = try m.add("IFCOPENINGELEMENT('op',$,$,$,$,#4,#{d},$,.OPENING.)", .{shape});
+        _ = try m.add("IFCRELVOIDSELEMENT('v',$,$,$,#{d},#{d})", .{ host, opening });
+        const res = try m.prepare(host, .best_effort);
+        try testing.expectApproxEqAbs(case.volume, res.volume, 1e-3);
+        try testing.expectEqual(case.detail, res.detail);
+        if (case.strict_ok) {
+            const strict = try m.prepare(host, .strict);
+            try testing.expectApproxEqAbs(case.volume, strict.volume, 1e-3);
+            try testing.expectEqual(@as(?Detail, null), strict.detail);
+        } else {
+            try testing.expectError(error.IncompleteGeometry, m.prepare(host, .strict));
+        }
+    }
+}
+
+test "openings cut straight and bent IfcSweptDiskSolid and report opening_no_intersection when disjoint (#188)" {
+    const quality: @import("curve_quality.zig").Options = .{
+        .chord_error_metres = 0.0005,
+        .max_angle_radians = 0.35,
+        .max_segments = 4096,
+    };
+    const Kind = enum { straight, bent, polygonal };
+    for ([_]Kind{ .straight, .bent, .polygonal }) |kind| {
+        for ([_]bool{ false, true }) |far| {
+            var m = try Model.init(testing.allocator);
+            defer m.text.deinit();
+            try m.declare(1e-5);
+            const solid = switch (kind) {
+                .straight => try m.rod(.{ 0, 0, 0 }, .{ 2, 0, 0 }, 0.01),
+                .bent => blk: {
+                    const line = try m.polyline(&.{
+                        try m.point(.{ 0, 0, 0 }),
+                        try m.point(.{ 1, 0, 0 }),
+                        try m.point(.{ 2, 0, 0.3 }),
+                    });
+                    break :blk try m.add("IFCSWEPTDISKSOLID(#{d},0.01,$,$,$)", .{line});
+                },
+                .polygonal => blk: {
+                    const line = try m.polyline(&.{
+                        try m.point(.{ 0, 0, 0 }),
+                        try m.point(.{ 1, 0, 0 }),
+                        try m.point(.{ 2, 0, 0.3 }),
+                    });
+                    break :blk try m.add("IFCSWEPTDISKSOLIDPOLYGONAL(#{d},0.01,$,$,$,0.05)", .{line});
+                },
+            };
+            const x0: f64 = if (far) 3.9 else 0.4;
+            const cutter = try m.box(.{ x0, -0.1, -0.1 }, .{ x0 + 0.2, 0.1, 0.1 });
+            const host = try m.wall(solid, &.{cutter});
+            const res = try prepareWithCurveQualityMode(&m, host, quality, .best_effort);
+            const cm3 = res.volume * 1e6;
+            if (far) {
+                try testing.expect(cm3 > 610.0);
+                try testing.expectEqual(@as(?Detail, .opening_no_intersection), res.detail);
+            } else {
+                try testing.expect(cm3 > 550.0 and cm3 < 575.0);
+                try testing.expectEqual(@as(?Detail, null), res.detail);
+                try testing.expectEqual(geom.diagnostic.Outcome.complete, res.outcome);
+                const strict = try prepareWithCurveQuality(&m, host, quality);
+                try testing.expectApproxEqRel(res.volume, strict.volume, 1e-4);
+            }
+        }
+    }
+}
+
+test "unsupported open host checks opening bounding box before reporting unsupported_opening (#188)" {
+    const full = @import("geom.zig");
+    for ([_]bool{ true, false }) |disjoint| {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(1e-5);
+        // An open single-triangle sheet cannot be admitted as a closed solid for Boolean cutting.
+        const pts = try m.add("IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(2.,0.,0.),(0.,2.,0.)))", .{});
+        const sheet = try m.add("IFCTRIANGULATEDFACESET(#{d},$,.F.,((1,2,3)),$)", .{pts});
+        const cutter = if (disjoint)
+            try m.box(.{ 10, 10, -1 }, .{ 11, 11, 1 })
+        else
+            try m.box(.{ 0.2, 0.2, -1 }, .{ 0.8, 0.8, 1 });
+        const host = try m.wall(sheet, &.{cutter});
+        var file = try m.parse();
+        defer file.deinit();
+        var ctx = try full.PreparationContext.init(testing.allocator, &file);
+        defer ctx.deinit();
+        var records: [8]geom.diagnostic.Record = undefined;
+        var report: geom.diagnostic.Report = .{ .mode = .best_effort, .capture_details = true, .records = &records };
+        const groups = (try full.walkElementGrouped(&ctx, &file, testing.allocator, file.byId(host).?, .{ .diagnostics = &report }, true)) orelse return error.TestUnexpectedResult;
+        defer {
+            for (groups) |*g| g.mesh.deinit();
+            testing.allocator.free(groups);
+        }
+        try testing.expectEqual(@as(usize, 1), report.details().len);
+        try testing.expectEqual(if (disjoint) Detail.opening_no_intersection else Detail.unsupported_opening, report.details()[0].detail);
+    }
+}
+
+test "curved opening bounds padding prevents false disjoint on open sheet (#188)" {
+    const full = @import("geom.zig");
+    const quality: @import("curve_quality.zig").Options = .{
+        .chord_error_metres = 0.0005,
+        .max_angle_radians = 0.35,
+        .max_segments = 4096,
+    };
+    for ([_]bool{ false, true }) |inherited| {
+        for ([_]bool{ false, true }) |bent| {
+            var m = try Model.init(testing.allocator);
+            defer m.text.deinit();
+            try m.declare(1e-5);
+            const pts = try m.add("IFCCARTESIANPOINTLIST3D(((0.2,-0.2,0.00995),(0.8,0.,0.00995),(0.2,0.2,0.00995)))", .{});
+            const sheet = try m.add("IFCTRIANGULATEDFACESET(#{d},$,.F.,((1,2,3)),$)", .{pts});
+            const cutter = if (bent) blk: {
+                const line = try m.polyline(&.{
+                    try m.point(.{ 0, 0, 0 }),
+                    try m.point(.{ 1, 0, 0 }),
+                    try m.point(.{ 2, 0, 0.3 }),
+                });
+                break :blk try m.add("IFCSWEPTDISKSOLID(#{d},0.01,$,$,$)", .{line});
+            } else try m.rod(.{ 0, 0, 0 }, .{ 2, 0, 0 }, 0.01);
+            const host = if (inherited) blk: {
+                const part = try m.wall(sheet, &.{});
+                const parent = try m.add("IFCELEMENTASSEMBLY('asm',$,$,$,$,#4,$,$,$,$)", .{});
+                _ = try m.add("IFCRELAGGREGATES('agg',$,$,$,#{d},(#{d}))", .{ parent, part });
+                try m.open(parent, cutter);
+                break :blk part;
+            } else try m.wall(sheet, &.{cutter});
+            var file = try m.parse();
+            defer file.deinit();
+            var ctx = try full.PreparationContext.initWithQuality(testing.allocator, &file, 0, quality);
+            defer ctx.deinit();
+            var records: [8]geom.diagnostic.Record = undefined;
+            var report: geom.diagnostic.Report = .{ .mode = .best_effort, .capture_details = true, .records = &records };
+            const groups = (try full.walkElementGrouped(&ctx, &file, testing.allocator, file.byId(host).?, .{ .diagnostics = &report }, true)) orelse return error.TestUnexpectedResult;
+            defer {
+                for (groups) |*g| g.mesh.deinit();
+                testing.allocator.free(groups);
+            }
+            try testing.expectEqual(@as(usize, 1), report.details().len);
+            try testing.expectEqual(Detail.unsupported_opening, report.details()[0].detail);
+        }
+    }
+}
+
+test "opening curve limits preserve renderable open host (#188)" {
+    const full = @import("geom.zig");
+    const quality: @import("curve_quality.zig").Options = .{
+        .chord_error_metres = 0.0005,
+        .max_angle_radians = 0.35,
+        .max_segments = 8,
+    };
+    for ([_]bool{ false, true }) |inherited| {
+        for ([_]bool{ true, false }) |far| {
+            var m = try Model.init(testing.allocator);
+            defer m.text.deinit();
+            try m.declare(1e-5);
+            const pts = try m.add("IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(1.,0.,0.),(0.,1.,0.)))", .{});
+            const sheet = try m.add("IFCTRIANGULATEDFACESET(#{d},$,.F.,((1,2,3)),$)", .{pts});
+            const cutter = if (far)
+                try m.rod(.{ 50, 0, 0 }, .{ 52, 0, 0 }, 0.05)
+            else
+                try m.rod(.{ 0, 0, 0 }, .{ 2, 0, 0 }, 0.05);
+            const host = if (inherited) blk: {
+                const part = try m.wall(sheet, &.{});
+                const parent = try m.add("IFCELEMENTASSEMBLY('asm',$,$,$,$,#4,$,$,$,$)", .{});
+                _ = try m.add("IFCRELAGGREGATES('agg',$,$,$,#{d},(#{d}))", .{ parent, part });
+                try m.open(parent, cutter);
+                break :blk part;
+            } else try m.wall(sheet, &.{cutter});
+            var file = try m.parse();
+            defer file.deinit();
+            var ctx = try full.PreparationContext.initWithQuality(testing.allocator, &file, 0, quality);
+            defer ctx.deinit();
+            var records: [8]geom.diagnostic.Record = undefined;
+            var report: geom.diagnostic.Report = .{ .mode = if (far and inherited) .strict else .best_effort, .capture_details = true, .records = &records };
+            const groups = (try full.walkElementGrouped(&ctx, &file, testing.allocator, file.byId(host).?, .{ .diagnostics = &report }, true)) orelse return error.TestUnexpectedResult;
+            defer {
+                for (groups) |*g| g.mesh.deinit();
+                testing.allocator.free(groups);
+            }
+            try testing.expectEqual(@as(usize, 1), groups.len);
+            if (far and inherited) {
+                try testing.expectEqual(@as(usize, 0), report.details().len);
+            } else if (far) {
+                try testing.expectEqual(@as(usize, 1), report.details().len);
+                try testing.expectEqual(Detail.opening_no_intersection, report.details()[0].detail);
+            } else {
+                try testing.expectEqual(@as(usize, 1), report.details().len);
+                try testing.expectEqual(Detail.unsupported_opening, report.details()[0].detail);
+            }
+        }
+    }
+}
+
+test "planar_boolean storable rejects non-finite f32 overflow even when narrow is false" {
+    const planar = @import("planar_boolean.zig");
+    var budget: planar.Budget = .{ .scratch = testing.allocator, .precision = 1e-5, .narrow = false };
+    const verts = [_]V{
+        .{ 1e40, 0, 0 },
+        .{ 2e40, 0, 0 },
+        .{ 1e40, 1e40, 0 },
+        .{ 1e40, 0, 1e40 },
+    };
+    const tris = [_][3]u32{
+        .{ 0, 2, 1 },
+        .{ 0, 1, 3 },
+        .{ 1, 2, 3 },
+        .{ 2, 0, 3 },
+    };
+    try testing.expect(!(try planar.storable(testing.allocator, &budget, .{ .verts = &verts, .tris = &tris })));
+}
+
+test "opening curve limits preserve closed host for distant rod (#188)" {
+    const full = @import("geom.zig");
+    const quality: @import("curve_quality.zig").Options = .{
+        .chord_error_metres = 0.0005,
+        .max_angle_radians = 0.35,
+        .max_segments = 8,
+    };
+    for ([_]bool{ false, true }) |inherited| {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(1e-5);
+        const plate = try m.box(.{ 0, 0, 0 }, .{ 1, 1, 0.1 });
+        const cutter = try m.rod(.{ 50, 0, 0 }, .{ 52, 0, 0 }, 0.05);
+        const host = if (inherited) blk: {
+            const part = try m.wall(plate, &.{});
+            const parent = try m.add("IFCELEMENTASSEMBLY('asm',$,$,$,$,#4,$,$,$,$)", .{});
+            _ = try m.add("IFCRELAGGREGATES('agg',$,$,$,#{d},(#{d}))", .{ parent, part });
+            try m.open(parent, cutter);
+            break :blk part;
+        } else try m.wall(plate, &.{cutter});
+        var file = try m.parse();
+        defer file.deinit();
+        var ctx = try full.PreparationContext.initWithQuality(testing.allocator, &file, 0, quality);
+        defer ctx.deinit();
+        var records: [8]geom.diagnostic.Record = undefined;
+        var report: geom.diagnostic.Report = .{ .mode = if (inherited) .strict else .best_effort, .capture_details = true, .records = &records };
+        const groups = (try full.walkElementGrouped(&ctx, &file, testing.allocator, file.byId(host).?, .{ .diagnostics = &report }, true)) orelse return error.TestUnexpectedResult;
+        defer {
+            for (groups) |*g| g.mesh.deinit();
+            testing.allocator.free(groups);
+        }
+        try testing.expectEqual(@as(usize, 1), groups.len);
+        if (inherited) {
+            try testing.expectEqual(@as(usize, 0), report.details().len);
+        } else {
+            try testing.expectEqual(@as(usize, 1), report.details().len);
+            try testing.expectEqual(Detail.opening_no_intersection, report.details()[0].detail);
+        }
+    }
+}
+
+test "thin 0.5 mm plate cuts small square opening and complete removal cleanly at 500 m (#235)" {
+    const full = @import("geom.zig");
+    // Case 1: 0.5 mm square through-opening in a 0.5 mm thick plate with 0.1 mm precision -> carved (32 tris).
+    {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(0.0001);
+        const pts = try m.add("IFCCARTESIANPOINTLIST3D(((500.,500.,0.),(501.,500.,0.),(501.,501.,0.),(500.,501.,0.),(500.,500.,0.0005),(501.,500.,0.0005),(501.,501.,0.0005),(500.,501.,0.0005)))", .{});
+        const plate = try m.add("IFCTRIANGULATEDFACESET(#{d},$,.T.,((4,3,2),(4,2,1),(5,6,7),(5,7,8),(1,2,6),(1,6,5),(2,3,7),(2,7,6),(3,4,8),(3,8,7),(4,1,5),(4,5,8)),$)", .{pts});
+        const cutter = try m.box(.{ 500.49975, 500.49975, -0.1 }, .{ 500.50025, 500.50025, 0.1 });
+        const host = try m.wall(plate, &.{cutter});
+        var file = try m.parse();
+        defer file.deinit();
+        var ctx = try full.PreparationContext.init(testing.allocator, &file);
+        defer ctx.deinit();
+        var report: geom.diagnostic.Report = .{ .mode = .strict };
+        const groups = (try full.walkElementGrouped(&ctx, &file, testing.allocator, file.byId(host).?, .{ .diagnostics = &report }, true)) orelse return error.TestUnexpectedResult;
+        defer {
+            for (groups) |*g| g.mesh.deinit();
+            testing.allocator.free(groups);
+        }
+        try testing.expectEqual(@as(usize, 0), report.observed_count);
+        try testing.expectEqual(@as(usize, 1), groups.len);
+        try testing.expectEqual(@as(u32, 32), groups[0].mesh.nt);
+    }
+    // Case 2: 3 m opening completely removing a 0.5 mm thick plate with 0.25 mm precision -> empty.
+    {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(0.00025);
+        const pts = try m.add("IFCCARTESIANPOINTLIST3D(((500.,500.,0.),(501.,500.,0.),(501.,501.,0.),(500.,501.,0.),(500.,500.,0.0005),(501.,500.,0.0005),(501.,501.,0.0005),(500.,501.,0.0005)))", .{});
+        const plate = try m.add("IFCTRIANGULATEDFACESET(#{d},$,.T.,((4,3,2),(4,2,1),(5,6,7),(5,7,8),(1,2,6),(1,6,5),(2,3,7),(2,7,6),(3,4,8),(3,8,7),(4,1,5),(4,5,8)),$)", .{pts});
+        const cutter = try m.box(.{ 499.0, 499.0, -0.1 }, .{ 502.0, 502.0, 0.1 });
+        const host = try m.wall(plate, &.{cutter});
+        var file = try m.parse();
+        defer file.deinit();
+        var ctx = try full.PreparationContext.init(testing.allocator, &file);
+        defer ctx.deinit();
+        var report: geom.diagnostic.Report = .{ .mode = .strict };
+        const groups = try full.walkElementGrouped(&ctx, &file, testing.allocator, file.byId(host).?, .{ .diagnostics = &report }, true);
+        defer if (groups) |gs| {
+            for (gs) |*g| g.mesh.deinit();
+            testing.allocator.free(gs);
+        };
+        try testing.expectEqual(@as(usize, 0), report.observed_count);
+        const total_tris: u32 = if (groups) |gs| blk: {
+            var n: u32 = 0;
+            for (gs) |g| n += g.mesh.nt;
+            break :blk n;
+        } else 0;
+        try testing.expectEqual(@as(u32, 0), total_tris);
+    }
+}

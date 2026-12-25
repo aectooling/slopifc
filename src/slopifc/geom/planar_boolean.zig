@@ -85,6 +85,12 @@ pub const Budget = struct {
     /// Whether some faces came so close that storing them as f32 could join
     /// them or make them change places.
     narrow: bool = false,
+    /// Arranged `left \cap right` divergence-theorem metrics from the latest `.cut`
+    /// subtraction so `classifyRemoval` can distinguish sub-tolerance coplanar
+    /// re-cut jitter from genuine cuts and complete removals.
+    last_cut_removed_vol3: f64 = 0,
+    last_cut_removed_area: f64 = 0,
+    last_cut_tolerance: f64 = 0,
 
     pub const max_work = 400_000_000;
 
@@ -1558,12 +1564,22 @@ pub fn close(a: A, budget: *Budget, solid: Solid, faces: Faces) Error!Solid {
 /// Neither the material between two of its faces nor the space between them may
 /// lose all its thickness, nor a triangle its area.
 pub fn storable(a: A, budget: *Budget, solid: Solid) Error!bool {
-    if (!budget.narrow or solid.tris.len == 0) return true;
-    const stored = try narrowed(a, solid);
-    for (stored.tris) |t| {
-        const n = vec.cross(vec.sub(stored.verts[t[1]], stored.verts[t[0]]), vec.sub(stored.verts[t[2]], stored.verts[t[0]]));
-        if (magnitude(n) == 0) return false;
+    if (solid.tris.len == 0) return true;
+    for (solid.verts) |p| {
+        for (p) |x| if (!std.math.isFinite(@as(f32, @floatCast(x)))) return false;
     }
+    for (solid.tris) |t| {
+        const p0 = solid.verts[t[0]];
+        const p1 = solid.verts[t[1]];
+        const p2 = solid.verts[t[2]];
+        const s0 = V{ @as(f32, @floatCast(p0[0])), @as(f32, @floatCast(p0[1])), @as(f32, @floatCast(p0[2])) };
+        const s1 = V{ @as(f32, @floatCast(p1[0])), @as(f32, @floatCast(p1[1])), @as(f32, @floatCast(p1[2])) };
+        const s2 = V{ @as(f32, @floatCast(p2[0])), @as(f32, @floatCast(p2[1])), @as(f32, @floatCast(p2[2])) };
+        const n = vec.cross(vec.sub(s1, s0), vec.sub(s2, s0));
+        if (!std.math.isFinite(n[0]) or !std.math.isFinite(n[1]) or !std.math.isFinite(n[2]) or magnitude(n) == 0) return false;
+    }
+    if (!budget.narrow) return true;
+    const stored = try narrowed(a, solid);
     const checked = check: {
         const joined = inspect(budget, .finest, stored) catch |err| break :check err;
         _ = arrange(a, budget, .finest, &.{stored}, &.{}, .join, if (joined) .contact else .check, .apart, null) catch |err| break :check err;
@@ -1572,15 +1588,38 @@ pub fn storable(a: A, budget: *Budget, solid: Solid) Error!bool {
     return true;
 }
 
+/// Volume of a 1-ULP f32 boundary shell around `solid`, scaled by 6.
+fn f32FilmVolume6(solid: Solid) f64 {
+    var film6: f64 = 0;
+    for (solid.tris) |t| {
+        const p0 = solid.verts[t[0]];
+        const p1 = solid.verts[t[1]];
+        const p2 = solid.verts[t[2]];
+        const area2 = vec.length(vec.cross(vec.sub(p1, p0), vec.sub(p2, p0)));
+        const max_coord = greater(magnitude(p0), greater(magnitude(p1), magnitude(p2)));
+        const ulp = greater(max_coord * std.math.floatEps(f32), std.math.floatTrueMin(f32));
+        film6 += 3.0 * area2 * ulp;
+    }
+    return film6;
+}
+
 /// What a solid encloses once its corners are stored as f32. Only faces that then
 /// lie on each other or change places are lost, and those that come as close to
 /// that as it takes to get a solid which can be stored. Without one it fails.
 pub fn collapsed(a: A, budget: *Budget, solid: Solid) Error!Solid {
     const stored = try narrowed(a, solid);
+    budget.narrow = true;
+    const orig_vol6 = volume6(solid);
+    const film6 = f32FilmVolume6(solid);
+    // A macroscopic solid far thicker than f32 quantization across its surface
+    // must never silently collapse to empty; treat that as arrangement failure
+    // so callers can try coarser tolerances or fall back to the uncut host.
+    const must_remain_nonempty = orig_vol6 > 8.0 * film6;
     var tolerance: Tolerance = .finest;
     for ([_]f64{ tolerance.share, 0x1p-24, 0x1p-23, 0x1p-22, 0x1p-21, 0x1p-20, 0x1p-19 }) |share| {
         tolerance.share = share;
         const rest = (arrange(a, budget, tolerance, &.{stored}, &.{}, .join, .result, .outlined, null) catch |err| if (err == error.BooleanOperationFailed) continue else return err).?;
+        if (must_remain_nonempty and rest.tris.len == 0) continue;
         if (try storable(a, budget, rest)) return rest;
     }
     return error.BooleanOperationFailed;
@@ -1603,12 +1642,15 @@ fn maxDrift(budget: *Budget, solid: Solid) Error!f64 {
     return furthest;
 }
 
-/// Whether the cutter takes more than a film from the solid. Their boxes may
-/// overlap without that. One that cannot be cut may do so.
-pub fn removes(a: A, budget: *Budget, solid: Solid, cutter: Solid) Error!bool {
+pub const Removal = enum { none, film, cut };
+
+/// Whether the cutter removes nothing, only a sub-tolerance film (e.g. re-cutting
+/// an already-cut hole whose walls jitter within model precision), or genuine solid
+/// volume. One that cannot be cut is classified as `.cut`.
+pub fn classifyRemoval(a: A, budget: *Budget, solid: Solid, cutter: Solid) Error!Removal {
     const box: Box = .of(solid.verts);
     const other: Box = .of(cutter.verts);
-    if (!box.overlaps(other)) return false;
+    if (!box.overlaps(other)) return .none;
     // The middle of what the boxes share is mostly well inside both.
     var middle: V = undefined;
     for (&middle, 0..) |*x, i| x.* = (greater(box.lo[i], other.lo[i]) + lesser(box.hi[i], other.hi[i])) / 2;
@@ -1616,7 +1658,7 @@ pub fn removes(a: A, budget: *Budget, solid: Solid, cutter: Solid) Error!bool {
     // Require strict clearance past any coordinate movement `focus()` could
     // apply to f32-rounded operands before declaring a definite intersection.
     const clearance = depth + try maxDrift(budget, solid) + try maxDrift(budget, cutter);
-    if (contains(cutter, middle, clearance) and contains(solid, middle, clearance)) return true;
+    if (contains(cutter, middle, clearance) and contains(solid, middle, clearance)) return .cut;
     // A thin or bent solid is elsewhere. Look right behind its faces.
     try budget.charge(solid.tris.len);
     var tries: usize = 32;
@@ -1628,13 +1670,46 @@ pub fn removes(a: A, budget: *Budget, solid: Solid, cutter: Solid) Error!bool {
         try budget.charge(cutter.tris.len);
         if (contains(cutter, p, clearance)) {
             try budget.charge(solid.tris.len);
-            if (contains(solid, p, clearance)) return true;
+            if (contains(solid, p, clearance)) return .cut;
         }
         tries -= 1;
         if (tries == 0) break;
     }
-    const rest = subtract(a, budget, solid, &.{cutter}) catch |err| return if (err == error.BooleanOperationFailed) true else err;
-    return rest != null;
+    budget.last_cut_removed_vol3 = 0;
+    budget.last_cut_removed_area = 0;
+    budget.last_cut_tolerance = 0;
+    const rest = subtract(a, budget, solid, &.{cutter}) catch |err| return if (err == error.BooleanOperationFailed) .cut else err;
+    const cut_solid = rest orelse return .none;
+    // Complete removal is never a sub-tolerance film.
+    if (cut_solid.tris.len == 0) return .cut;
+    const orig_vol = volume6(solid) / 6.0;
+    const kept_vol = volume6(cut_solid) / 6.0;
+    if (!(orig_vol > 0) or !(kept_vol > 0)) return .cut;
+    var host_area: f64 = 0;
+    for (solid.tris) |t| {
+        const p0 = solid.verts[t[0]];
+        const p1 = solid.verts[t[1]];
+        const p2 = solid.verts[t[2]];
+        host_area += 0.5 * vec.length(vec.cross(vec.sub(p1, p0), vec.sub(p2, p0)));
+    }
+    if (!(host_area > 0)) return .cut;
+    const box_min_span = lesser(box.hi[0] - box.lo[0], lesser(box.hi[1] - box.lo[1], box.hi[2] - box.lo[2]));
+    // Use min of AABB span and rotation-invariant mean thickness (2V/A) so thin
+    // plates stay protected even when rotated off-axis.
+    const host_thickness = lesser(box_min_span, 2.0 * orig_vol / host_area);
+    const removed_vol = greater(budget.last_cut_removed_vol3 / 3.0, 0);
+    const removed_area = budget.last_cut_removed_area;
+    const film_limit = lesser(2.0 * budget.last_cut_tolerance, 0.01 * host_thickness);
+    if (removed_area > 0 and removed_vol < 1e-3 * orig_vol and 2.0 * removed_vol <= film_limit * removed_area) {
+        return .film;
+    }
+    return .cut;
+}
+
+/// Whether the cutter takes more than a film from the solid. Their boxes may
+/// overlap without that. One that cannot be cut may do so.
+pub fn removes(a: A, budget: *Budget, solid: Solid, cutter: Solid) Error!bool {
+    return (try classifyRemoval(a, budget, solid, cutter)) != .none;
 }
 
 /// The middle of the corners of what a box leaves of a triangle.
@@ -1971,6 +2046,7 @@ const Region = struct {
     front: [2]i32 = .{ 0, 0 },
     area: f64 = 0,
     known: bool = false,
+    counted: bool = false,
     /// How it bounds the left side, the right side and the result: 1 as a face
     /// along the plane normal, -1 against it.
     bounds: [3]i32 = @splat(0),
@@ -2033,6 +2109,9 @@ const Arrangement = struct {
     contact: bool = false,
     /// Whether the right side changes any face of the left.
     changed: bool = false,
+    /// Divergence-theorem volume*3 and boundary area of `left \cap right` during subtraction.
+    removed_vol3: f64 = 0,
+    removed_area: f64 = 0,
     /// Size of the welding grid.
     cell: f64 = 0,
     points: std.ArrayList(V) = .empty,
@@ -2105,6 +2184,11 @@ const Arrangement = struct {
         }
         if (!try self.consistent()) return error.BooleanOperationFailed;
         if (self.purpose == .cut and !self.changed) return null;
+        if (self.op == .subtract and self.purpose == .cut) {
+            self.budget.last_cut_removed_vol3 = self.removed_vol3;
+            self.budget.last_cut_removed_area = self.removed_area;
+            self.budget.last_cut_tolerance = self.tolerance.everywhere;
+        }
         // The final sort is complete. Reuse its budget for triangulation.
         self.spare.deinit(self.budget.scratch);
         self.spare = .empty;
@@ -2931,7 +3015,8 @@ const Arrangement = struct {
         }
         for (uses) |use| for (use.regions) |id| {
             const r = &regions[id];
-            if (!r.covered()) continue;
+            if (!r.covered() or r.counted) continue;
+            r.counted = true;
             var winding = [2][2]i32{ r.front, .{ r.front[0] + r.cover[0], r.front[1] + r.cover[1] } };
             if (self.layers()) {
                 if (self.boundary == .apart and r.cover[0] != 0 and r.cover[1] != 0) return error.BooleanOperationFailed;
@@ -2946,7 +3031,19 @@ const Arrangement = struct {
             for (&r.bounds, [_]bool{ front[0], front[1], self.op.keeps(front[0], front[1]) }, [_]bool{ back[0], back[1], self.op.keeps(back[0], back[1]) }) |*bound, before, behind| {
                 bound.* = @as(i32, @intFromBool(behind)) - @intFromBool(before);
             }
-            if (r.bounds[2] != r.bounds[0]) self.changed = true;
+            if (r.bounds[2] != r.bounds[0]) {
+                self.changed = true;
+                if (self.op == .subtract and self.points.items.len > 0) {
+                    const plane = &self.planes.items[index];
+                    const axis_n = @abs(plane.normal[plane.axis()]);
+                    if (axis_n > 0) {
+                        const area3d = 0.5 * @abs(r.area) / axis_n;
+                        const h = vec.dot(vec.sub(plane.origin, self.points.items[0]), plane.normal);
+                        self.removed_vol3 += @as(f64, @floatFromInt(r.bounds[0] - r.bounds[2])) * area3d * h;
+                        self.removed_area += area3d;
+                    }
+                }
+            }
         };
     }
 

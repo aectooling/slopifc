@@ -599,17 +599,39 @@ const Tree = struct {
             };
             break :blk try geom.transform_quality(default_q, tree.placement, tree.transform, null);
         } else null;
-        const collected = (try mapping.collectFacetedWithQuality(tree.file, scratch, item, .identity(), issues, false, quality, false, null, planar.cancellation)) orelse return error.UnsupportedBooleanOperand;
+        // Pre-shift distant faceted items near the origin before mapping.zig's
+        // PositionTable runs f32 coordinate welding; otherwise distinct corners
+        // of small holes or openings at kilometre-scale coordinates collapse.
+        const anchor: ?V = if (geom.source_point(tree.file, item)) |pt| blk: {
+            const mag = @max(@abs(pt[0]), @max(@abs(pt[1]), @abs(pt[2])));
+            if (std.math.isFinite(pt[0]) and std.math.isFinite(pt[1]) and std.math.isFinite(pt[2]) and mag > 64.0) {
+                break :blk .{ @round(pt[0]), @round(pt[1]), @round(pt[2]) };
+            }
+            break :blk null;
+        } else null;
+        var pre = Mat4.identity();
+        if (anchor) |at| {
+            pre.m[3] = -at[0];
+            pre.m[7] = -at[1];
+            pre.m[11] = -at[2];
+        }
+        const collected = (try mapping.collectFacetedWithQuality(tree.file, scratch, item, pre, issues, false, quality, false, null, planar.cancellation)) orelse return error.UnsupportedBooleanOperand;
         defer {
             scratch.free(collected.verts);
             scratch.free(collected.tris);
             if (collected.tri_faces.len != 0) scratch.free(collected.tri_faces);
         }
+        const verts = try tree.a.dupe(V, collected.verts);
+        var rounded = collected.rounded;
+        if (anchor) |at| {
+            for (verts) |*p| p.* = v.add(p.*, at);
+            if (rounded) |*frame| frame.origin = v.add(frame.origin, at);
+        }
         return .{
-            .verts = try tree.a.dupe(V, collected.verts),
+            .verts = verts,
             .tris = try tree.a.dupe(Tri, collected.tris),
             .verts_are_welded = collected.verts_are_welded,
-            .rounded = collected.rounded,
+            .rounded = rounded,
             .noise = collected.noise,
         };
     }
@@ -668,7 +690,16 @@ const Tree = struct {
         while (true) {
             var frame: Mat4 = .identity();
             for (middle, 0..) |x, i| frame.m[4 * i + 3] = -x;
-            const mesh = (try geom.map_item(a, tree.openings, file, a, item, frame, null, false, .identity(), null, issues, tree.quality, null, planar.cancellation)) orelse return error.UnsupportedBooleanOperand;
+            var map_issues: Issues = .{};
+            const mapped = try geom.map_item(a, tree.openings, file, a, item, frame, null, false, .identity(), null, &map_issues, tree.quality, null, planar.cancellation);
+            const mesh = mapped orelse {
+                if (mapping.isSweptDisk(item) and v.length(middle) == 0) {
+                    return (try geom.swept_disk.collect(file, a, tree.budget.scratch, item, .identity(), tree.quality, issues)) orelse error.UnsupportedBooleanOperand;
+                }
+                issues.merge(map_issues);
+                return error.UnsupportedBooleanOperand;
+            };
+            issues.merge(map_issues);
             var shape = try fromMesh(a, mesh);
             const box = planar.Box.of(shape.verts);
             const center = v.scale(v.add(box.lo, box.hi), 0.5);
@@ -866,13 +897,24 @@ fn fromMesh(a: A, mesh: geom.MeshType) E!PolySolid {
 /// into nothing. That is reported, and best effort goes on without them.
 fn store(mesh_alloc: A, a: A, budget: *Budget, exact: PolySolid, issues: ?*Issues, id: u64, stored: *?Bound) geom.GeomError!geom.MeshType {
     var solid = exact;
+    var exact_bound: Bound = @splat(0);
+    var was_collapsed = false;
     if (!try planar.storable(a, budget, solid)) {
         geom.diagnostic.noteDetail(issues, .invalid_geometry, .precision_loss, id);
         if (issues == null) return error.IncompleteGeometry;
+        for (exact.verts) |p| {
+            const q: [3]f32 = .{ @floatCast(p[0]), @floatCast(p[1]), @floatCast(p[2]) };
+            try geom.absolute_error.cast(&exact_bound, p, q);
+        }
         solid = try planar.collapsed(a, budget, solid);
+        was_collapsed = true;
     }
     if (solid.tris.len == 0) return geom.MeshType.empty(mesh_alloc);
-    return (try geom.build_mesh(mesh_alloc, solid, stored)) orelse error.BooleanOperationFailed;
+    const mesh = (try geom.build_mesh(mesh_alloc, solid, stored)) orelse return error.BooleanOperationFailed;
+    if (was_collapsed) if (stored.*) |*b| {
+        for (b, exact_bound) |*axis, eb| axis.* = @max(axis.*, eb);
+    };
+    return mesh;
 }
 
 /// Evaluates a boolean item into one closed mesh, which is empty when nothing
@@ -1110,20 +1152,30 @@ pub noinline fn subtractOpenings(mesh_alloc: A, openings: *const geom.openings.O
     var budget: Budget = .{ .scratch = limit.allocator(), .precision = precisionOf(file) };
     var cutting: Cutting = .init(a, &budget, openings, file, host, placement, issues, quality);
     var observed: Issues = .{};
+    var store_issues: Issues = .{};
     var stored: ?Bound = null;
     const cut = solve: {
         const body = (cutting.body(item, transform, mesh.*, &observed) catch |err| break :solve err) orelse {
-            cutting.skipAll(.unsupported_opening);
-            return .{ .incomplete = true };
+            try cutting.skipIntersecting(mesh.*, .unsupported_opening);
+            return .{ .incomplete = cutting.incomplete };
         };
         const rest = try cutting.apply(body, &limit) orelse if (observed.has(.invalid_geometry)) body else return .{ .incomplete = cutting.incomplete };
-        break :solve store(mesh_alloc, a, &budget, rest, issues, item.id, &stored);
+        break :solve store(mesh_alloc, a, &budget, rest, if (issues != null) &store_issues else null, item.id, &stored);
     } catch |err| {
-        if (!exhausted(err, &budget, &limit)) return err;
-        cutting.skipAll(.resource_limit);
-        return .{ .incomplete = true };
+        if (exhausted(err, &budget, &limit)) {
+            cutting.skipAll(.resource_limit);
+            return .{ .incomplete = true };
+        }
+        if (err == error.BooleanOperationFailed and issues != null) {
+            cutting.skipAll(.boolean_operation_failed);
+            return .{ .incomplete = true };
+        }
+        return err;
     };
-    if (issues) |seen| seen.merge(observed);
+    if (issues) |seen| {
+        seen.merge(observed);
+        seen.merge(store_issues);
+    }
     if (mesh.*) |*old| old.deinit();
     mesh.* = cut;
     const bound = stored orelse @as(Bound, @splat(0));
@@ -1167,6 +1219,166 @@ const Cutting = struct {
     fn skipAll(self: *Cutting, detail: geom.diagnostic.Detail) void {
         if (self.progress) |p| @memset(p.met, true);
         self.skip(detail, geom.openings.firstOpeningId(self.index, self.host));
+    }
+
+    /// When the host solid cannot be admitted for Boolean cutting, only report
+    /// `detail` for openings whose bounds actually intersect the host mesh.
+    /// Non-intersecting direct openings remain unmet so the caller records
+    /// `opening_no_intersection`, while non-intersecting inherited openings
+    /// produce zero diagnostics (matching extruded hosts).
+    fn skipIntersecting(self: *Cutting, host_mesh: ?geom.MeshType, detail: geom.diagnostic.Detail) geom.GeomError!void {
+        const m = host_mesh orelse {
+            self.skipAll(detail);
+            return;
+        };
+        if (m.nv == 0) {
+            self.skipAll(detail);
+            return;
+        }
+        var host_box: planar.Box = .{};
+        for (0..m.nv) |vi| {
+            host_box.add(.{ m.verts[3 * vi], m.verts[3 * vi + 1], m.verts[3 * vi + 2] });
+        }
+        var openings: std.ArrayList(Entity) = .empty;
+        const direct = try geom.openings.openingsForHostIndexed(self.a, self.index, self.host, &openings);
+        const met: []bool = if (self.progress) |p| p.met else &.{};
+        const to_host = self.placement.invertOrthonormal();
+        var nodes: usize = max_nodes;
+        var probe = std.heap.ArenaAllocator.init(self.budget.scratch);
+        defer probe.deinit();
+        for (openings.items, 0..) |opening, i| {
+            if (geom.is_reference_opening(self.file, opening)) {
+                if (i < met.len) met[i] = true;
+                continue;
+            }
+            _ = probe.reset(.free_all);
+            const probe_a = probe.allocator();
+            var observed: Issues = .{};
+            const position = mapping.productPlacementReported(self.file, opening, &observed);
+            const items = try mapping.openingItems(self.file, probe_a, opening, &observed);
+            var reaches = false;
+            for (items) |opening_item| {
+                const transform = Mat4.mul(to_host, Mat4.mul(position, opening_item.transform));
+                if (geom.affine(transform) == null) {
+                    reaches = true;
+                    break;
+                }
+                const fast_miss = self.misses(host_box, opening_item.item, transform) catch |err| {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                    reaches = true;
+                    break;
+                };
+                if (fast_miss) continue;
+                if (try self.openingItemMissesBox(probe_a, host_box, opening_item.item, transform, &nodes)) continue;
+                reaches = true;
+                break;
+            }
+            if (!reaches) {
+                if (i < direct and observed.incomplete()) {
+                    if (i < met.len) met[i] = true;
+                    if (self.issues) |dst| dst.merge(observed);
+                    self.incomplete = true;
+                }
+                continue;
+            }
+            if (i < met.len) met[i] = true;
+            self.skip(detail, opening.id);
+        }
+    }
+
+    fn boxesDisjoint(a_box: planar.Box, b_box: planar.Box, pad: f64) bool {
+        for (0..3) |i| {
+            if (a_box.hi[i] + pad < b_box.lo[i] or b_box.hi[i] + pad < a_box.lo[i]) return true;
+        }
+        return false;
+    }
+
+    /// Conservative outward padding for sampled curved opening AABBs in
+    /// host-local coordinates so inscribed polygons/arcs never falsely miss
+    /// a genuinely intersecting host surface.
+    fn curvedBoundsPad(self: *Cutting, item: Entity, box: planar.Box, local_quality: Quality, transform: Mat4) f64 {
+        const half_diag = 0.5 * v.distance(box.lo, box.hi);
+        const max_coord = @max(
+            @max(@abs(box.lo[0]), @abs(box.hi[0])),
+            @max(@max(@abs(box.lo[1]), @abs(box.hi[1])), @max(@abs(box.lo[2]), @abs(box.hi[2]))),
+        );
+        const tol_slack = @max(self.budget.precision, 1e-6) + max_coord * 0x1p-22;
+        const stretch = geom.quality_options.stretchBound(transform.m) catch return std.math.inf(f64);
+        const curve_pad: f64 = if (local_quality) |q| blk: {
+            const seg_half = std.math.pi / @as(f64, @floatFromInt(@max(q.max_segments, 3)));
+            const ang_half = @min(std.math.pi / 3.0, @max(0.5 * q.max_angle, seg_half));
+            if (q.chord_error) |ce| {
+                // Factor 2 covers composed curved sweeps (e.g. curved rail + circular cross-section).
+                break :blk @max(2.0 * ce * stretch, half_diag * (1.0 - @cos(seg_half)));
+            }
+            break :blk 2.0 * half_diag * (1.0 - @cos(ang_half));
+        } else blk: {
+            const legacy_sagitta = half_diag * (1.0 - @cos(std.math.pi / 12.0));
+            break :blk @max(legacy_sagitta, if (item.isType("IFCREVOLVEDAREASOLID")) 0.1 * stretch else 0.0);
+        };
+        if (!std.math.isFinite(curve_pad) or !std.math.isFinite(tol_slack)) return std.math.inf(f64);
+        return curve_pad + tol_slack;
+    }
+
+    const BoundsProbe = enum { misses, hits, retry_coarse, failed };
+
+    fn openingItemMissesBoxWithQuality(self: *Cutting, probe_a: A, host_box: planar.Box, item: Entity, transform: Mat4, reflected: bool, local_quality: Quality, nodes: *usize) geom.GeomError!BoundsProbe {
+        var ignored: Issues = .{};
+        var item_curved = false;
+        var tree: Tree = .{
+            .a = probe_a,
+            .file = self.file,
+            .openings = self.index,
+            .placement = self.placement,
+            .transform = transform,
+            .reflected = reflected,
+            .sizes = sizesOf(transform),
+            .issues = &ignored,
+            .quality = local_quality,
+            .budget = self.budget,
+            .nodes = nodes,
+        };
+        if (tree.source(item, &ignored, &item_curved)) |bounds| {
+            var there: planar.Box = .{};
+            for (bounds.verts) |p| there.add(transform.transformPoint(p));
+            const pad: f64 = if (item_curved) self.curvedBoundsPad(item, there, local_quality, transform) else 0.0;
+            return if (boxesDisjoint(host_box, there, pad)) .misses else .hits;
+        } else |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            if (err == error.GeometryTooLarge and local_quality != null and self.budget.work > 0) return .retry_coarse;
+        }
+        const value = tree.operand(item) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            if (err == error.GeometryTooLarge and local_quality != null and self.budget.work > 0) return .retry_coarse;
+            return .failed;
+        };
+        for (value.add.items) |s| {
+            const there = planar.Box.of(s.verts);
+            const pad: f64 = if (tree.curved) self.curvedBoundsPad(item, there, local_quality, transform) else 0.0;
+            if (!boxesDisjoint(host_box, there, pad)) return .hits;
+        }
+        return .misses;
+    }
+
+    fn openingItemMissesBox(self: *Cutting, probe_a: A, host_box: planar.Box, item: Entity, transform: Mat4, nodes: *usize) geom.GeomError!bool {
+        const frame = geom.affine(transform) orelse return false;
+        // Sampling limits (GeometryTooLarge) on an opening must never drop an
+        // otherwise renderable host or misclassify a clearly distant opening:
+        // fall back to a coarse bounds-only probe with conservative sagitta
+        // padding before treating the opening as reaching.
+        const local_quality: Quality = geom.transform_quality(self.quality, self.placement, transform, null) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.GeometryTooLarge => null,
+            else => return false,
+        };
+        return switch (try self.openingItemMissesBoxWithQuality(probe_a, host_box, item, transform, frame.reflected, local_quality, nodes)) {
+            .misses => true,
+            .hits, .failed => false,
+            .retry_coarse => switch (try self.openingItemMissesBoxWithQuality(probe_a, host_box, item, transform, frame.reflected, null, nodes)) {
+                .misses => true,
+                .hits, .retry_coarse, .failed => false,
+            },
+        };
     }
 
     /// The item as a closed solid, or the mesh in its place.
@@ -1230,7 +1442,7 @@ const Cutting = struct {
 
     fn missesUncached(self: *Cutting, memo: *std.AutoHashMapUnmanaged(u64, MissState), box: planar.Box, item: Entity, transform: Mat4, depth: usize) planar.Error!bool {
         if (item.isType("IFCTRIANGULATEDFACESET") or item.isType("IFCPOLYGONALFACESET")) {
-            const id = item.refIdAt(0) orelse return false;
+            const id = item.refIdAt(0) orelse (if (self.file.cursorById(item.id)) |c| c.refAt(0) else null) orelse return false;
             var bounds: planar.Box = .{};
             if (self.file.cursorById(id)) |cursor| {
                 var coordinates = cursor.cartesianPointList3DCoordinates() orelse return false;
@@ -1398,6 +1610,10 @@ const Cutting = struct {
         var probe = std.heap.ArenaAllocator.init(self.budget.scratch);
         defer probe.deinit();
         for (openings.items, 0..) |opening, i| {
+            if (geom.is_reference_opening(file, opening)) {
+                if (i < met.len) met[i] = true;
+                continue;
+            }
             _ = probe.reset(.free_all);
             const probe_a = probe.allocator();
             var observed: Issues = .{};
@@ -1415,7 +1631,14 @@ const Cutting = struct {
                     continue;
                 };
                 if (try self.misses(box, item.item, transform)) continue;
+                const saved_observed = observed;
                 const local_quality = geom.transform_quality(self.quality, self.placement, transform, null) catch |err| {
+                    if (err == error.GeometryTooLarge and self.budget.work > 0) {
+                        if (try self.openingItemMissesBox(probe_a, box, item.item, transform, &nodes)) {
+                            observed = saved_observed;
+                            continue;
+                        }
+                    }
                     try geom.errors_mod.propagateResource(err);
                     observed.addDetail(.opening_fallback, .invalid_placement, opening.id);
                     continue;
@@ -1440,21 +1663,35 @@ const Cutting = struct {
                     break :solve tree.solids(value);
                 } catch |err| {
                     if (err == error.OutOfMemory or self.budget.work == 0) return err;
+                    if (err == error.GeometryTooLarge) {
+                        // A tight curve-sampling cap on a distant opening must not
+                        // drop a closed host; probe coarse padded bounds first.
+                        if (try self.openingItemMissesBox(probe_a, box, item.item, transform, &nodes)) {
+                            observed = saved_observed;
+                            continue;
+                        }
+                        return error.GeometryTooLarge;
+                    }
                     // The bounds of a shell with gaps still tell where it is.
-                    var ignored_curved = false;
-                    if (tree.source(item.item, tree.issues, &ignored_curved)) |bounds| {
-                        var there: planar.Box = .{};
-                        for (bounds.verts) |p| there.add(transform.transformPoint(p));
-                        if (!box.overlaps(there)) continue;
-                    } else |reason| try geom.errors_mod.propagateResource(reason);
+                    if (try self.openingItemMissesBox(probe_a, box, item.item, transform, &nodes)) {
+                        observed = saved_observed;
+                        continue;
+                    }
                     reaches = true;
                     if (!observed.has(.opening_fallback)) observed.addDetail(.opening_fallback, if (err == error.BooleanDepthExceeded) .resource_limit else .unsupported_opening, item.item.id);
                     continue;
                 };
                 // One that takes nothing from this item asks nothing of it.
-                for (solids) |cutter| if (try planar.removes(probe_a, self.budget, solid, cutter)) {
-                    reaches = true;
-                    try cutters.append(a, .{ .solid = try cloneSolid(a, cutter), .opening = opening.id, .faceted = tree.faceted });
+                // A sub-tolerance film (e.g. re-cutting an already-cut hole
+                // whose corners jitter within model precision) counts as reaching
+                // without re-triangulating the host.
+                for (solids) |cutter| switch (try planar.classifyRemoval(probe_a, self.budget, solid, cutter)) {
+                    .none => {},
+                    .film => reaches = true,
+                    .cut => {
+                        reaches = true;
+                        try cutters.append(a, .{ .solid = try cloneSolid(a, cutter), .opening = opening.id, .faceted = tree.faceted });
+                    },
                 };
             }
             // It is reported when no item of the product loses anything.
@@ -1471,7 +1708,38 @@ const Cutting = struct {
             }
             if (observed.has(.invalid_placement)) cutters.items.len = first;
         }
+        if (cutters.items.len == 0) return null;
+        if (localAnchor(solid)) |anchor| {
+            const neg = v.scale(anchor, -1);
+            const shifted_solid = try shiftSolid(a, solid, neg);
+            const shifted_cutters = try a.alloc(Cutter, cutters.items.len);
+            for (cutters.items, shifted_cutters) |c, *sc| {
+                sc.* = .{ .solid = try shiftSolid(a, c.solid, neg), .opening = c.opening, .faceted = c.faceted };
+            }
+            const rest = (try self.cutAll(shifted_solid, shifted_cutters)) orelse return null;
+            self.budget.narrow = true;
+            return try shiftSolid(a, rest, anchor);
+        }
         return self.cutAll(solid, cutters.items);
+    }
+
+    fn localAnchor(solid: PolySolid) ?V {
+        if (solid.verts.len == 0) return null;
+        const box = planar.Box.of(solid.verts);
+        const center = v.scale(v.add(box.lo, box.hi), 0.5);
+        const size = v.distance(box.lo, box.hi);
+        const mag = @max(@abs(center[0]), @max(@abs(center[1]), @abs(center[2])));
+        if (!std.math.isFinite(mag) or !(mag > @max(size, 64.0))) return null;
+        return .{ @round(center[0]), @round(center[1]), @round(center[2]) };
+    }
+
+    fn shiftSolid(a: A, solid: PolySolid, delta: V) error{OutOfMemory}!PolySolid {
+        const verts = try a.alloc(V, solid.verts.len);
+        for (solid.verts, verts) |p, *q| q.* = v.add(p, delta);
+        var out = solid;
+        out.verts = verts;
+        if (out.rounded) |*frame| frame.origin = v.add(frame.origin, delta);
+        return out;
     }
 
     fn solidsOf(self: *Cutting, cutters: []const Cutter) error{OutOfMemory}![]const PolySolid {
@@ -1483,7 +1751,18 @@ const Cutting = struct {
     /// All cuts at once. If that fails, halve the list until only the openings
     /// that cannot be cut are left out. Null when nothing is cut.
     fn cutAll(self: *Cutting, solid: PolySolid, cutters: []const Cutter) error{OutOfMemory}!?PolySolid {
-        const rest = planar.subtract(self.a, self.budget, solid, try self.solidsOf(cutters)) catch |err| {
+        const orig_vol6 = planar.volume6(solid);
+        const rest: ?PolySolid = blk: {
+            const candidate = (planar.subtract(self.a, self.budget, solid, try self.solidsOf(cutters)) catch |err| break :blk err) orelse break :blk null;
+            // Regularized subtraction cannot add macroscopic material to the host solid.
+            if (orig_vol6 > 0 and candidate.tris.len > 0) {
+                const next_vol6 = planar.volume6(candidate);
+                if (!std.math.isFinite(next_vol6) or next_vol6 > orig_vol6 + @max(orig_vol6 * 1e-5, 6e-6)) {
+                    break :blk error.BooleanOperationFailed;
+                }
+            }
+            break :blk candidate;
+        } catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             if (cutters.len == 1 or err == error.GeometryTooLarge) {
                 self.skip(if (err == error.GeometryTooLarge) .resource_limit else .boolean_operation_failed, cutters[0].opening);
