@@ -16,7 +16,6 @@ const curves = @import("../analytic/curves.zig");
 const types = @import("../analytic/types.zig");
 const nurbs = @import("nurbs.zig");
 const pure_mesh = @import("pure_mesh.zig");
-const convex_loop = @import("convex_loop.zig");
 const spatial_holes = @import("spatial_holes.zig");
 const wall_check = @import("wall_check.zig");
 const Spline = @import("trimmed_surface.zig").Spline;
@@ -516,6 +515,10 @@ pub noinline fn build(file: *const File, a: A, item: Entity, quality: ?Quality, 
     const spans = if (loft.closed) stations.len else stations.len - 1;
     const span_deltas = try a.alloc(f64, spans);
     defer a.free(span_deltas);
+    const span_uniform = try a.alloc(f64, spans);
+    defer a.free(span_uniform);
+    const span_sagitta = try a.alloc(f64, spans);
+    defer a.free(span_sagitta);
     const span_must_check = try a.alloc(bool, spans);
     defer a.free(span_must_check);
     var max_span_sagitta: f64 = 0;
@@ -524,6 +527,7 @@ pub noinline fn build(file: *const File, a: A, item: Entity, quality: ?Quality, 
         const next_station = (i + 1) % stations.len;
         const to: u32 = @intCast(next_station * n);
         var parallel_delta: f64 = 0;
+        var uniform_delta: f64 = 0;
         var max_sagitta: f64 = 0;
         var first: usize = 0;
         for (section.ends, 0..) |end, ring_idx| {
@@ -539,11 +543,14 @@ pub noinline fn build(file: *const File, a: A, item: Entity, quality: ?Quality, 
                 const e1 = verts.items[to + j];
                 const q = quadVolumeDiff(a0, b0, d1, e1);
                 parallel_delta += if (is_hole) -q else q;
+                uniform_delta += q;
                 max_sagitta = @max(max_sagitta, quadSagitta(a0, b0, d1, e1));
             }
             first = end;
         }
         span_deltas[i] = parallel_delta;
+        span_uniform[i] = uniform_delta;
+        span_sagitta[i] = max_sagitta;
         max_span_sagitta = @max(max_span_sagitta, max_sagitta);
         const s0 = stations[i];
         const s1 = stations[next_station];
@@ -553,30 +560,70 @@ pub noinline fn build(file: *const File, a: A, item: Entity, quality: ?Quality, 
         span_must_check[i] = !unmitred or turn >= 0.25 or span_len <= 2.0 * section.reach * @sin(turn * 0.5);
     }
 
-    const convex_single = section.ends.len == 1 and convex_loop.weakConvexWinding(section.points) != null;
-    const min_clearance: f64 = if (convex_single or max_span_sagitta == 0)
+    const min_clearance: f64 = if (max_span_sagitta == 0)
         std.math.inf(f64)
     else
         try sectionMinClearance(a, section, 4.0 * max_span_sagitta);
 
-    const lpt_flips = try assignLptFlips(a, span_deltas);
-    defer a.free(lpt_flips);
-
     var tris: std.ArrayListUnmanaged([3]u32) = .empty;
     try tris.ensureTotalCapacity(a, 2 * n * spans + 2 * section.caps.len);
+    const scratch_tris = try a.alloc([3]u32, 2 * n);
+    defer a.free(scratch_tris);
     var emitter = SpanEmitter{
         .a = a,
         .work = work,
         .section = section,
         .verts = &verts,
         .tris = &tris,
-        .check_walls = !convex_single,
+        .scratch_tris = scratch_tris,
         .min_clearance = min_clearance,
     };
+
+    const span_status = try a.alloc(SpanStatus, spans);
+    defer a.free(span_status);
+    for (0..spans) |i| {
+        const need_check = span_sagitta[i] > 0 and (span_must_check[i] or 4.0 * span_sagitta[i] >= min_clearance);
+        if (!need_check) {
+            span_status[i] = .both_safe;
+            continue;
+        }
+        const from: u32 = @intCast(i * n);
+        const to: u32 = @intCast((i + 1) % stations.len * n);
+        const along = vec.sub(verts.items[to], verts.items[from]);
+        const pos_ok = try emitter.modePasses(from, to, .{ .outer_alt = false, .hole_alt = true, .delta = span_deltas[i] }, along);
+        const neg_ok = try emitter.modePasses(from, to, .{ .outer_alt = true, .hole_alt = false, .delta = -span_deltas[i] }, along);
+        span_status[i] = if (pos_ok and neg_ok)
+            .both_safe
+        else if (pos_ok)
+            .only_pos
+        else if (neg_ok)
+            .only_neg
+        else
+            .neither;
+    }
+
+    const lpt_flips = try assignLptFlips(a, span_deltas, span_status);
+    defer a.free(lpt_flips);
+
     for (0..spans) |i| {
         const from: u32 = @intCast(i * n);
         const to: u32 = @intCast((i + 1) % stations.len * n);
-        try emitter.emitOrBisect(from, to, lpt_flips[i], span_must_check[i], 0);
+        if (span_status[i] == .both_safe) {
+            const flip = lpt_flips[i];
+            try emitter.emitMode(from, to, .{ .outer_alt = flip, .hole_alt = !flip, .delta = if (flip) -span_deltas[i] else span_deltas[i] });
+            continue;
+        }
+        if (verts.items.len + n <= max_vertices) {
+            const mid: u32 = @intCast(verts.items.len);
+            const ring = try verts.addManyAsSlice(a, n);
+            for (ring, 0..) |*dst, k| {
+                dst.* = vec.scale(vec.add(verts.items[from + k], verts.items[to + k]), 0.5);
+            }
+            try emitter.emitBisected(from, mid, span_must_check[i], 1);
+            try emitter.emitBisected(mid, to, span_must_check[i], 1);
+            continue;
+        }
+        try emitter.emitFallback(from, to, span_status[i], span_deltas[i], span_uniform[i]);
     }
     if (!loft.closed) {
         try tris.ensureUnusedCapacity(a, 2 * section.caps.len);
@@ -601,10 +648,23 @@ fn quadSagitta(a: V, b: V, d: V, e: V) f64 {
     return 0.25 * vec.length(vec.sub(ad, be));
 }
 
-fn assignLptFlips(a: A, deltas: []const f64) ![]bool {
-    const order = try a.alloc(usize, deltas.len);
+const SpanStatus = enum { both_safe, only_pos, only_neg, neither };
+
+fn assignLptFlips(a: A, deltas: []const f64, status: []const SpanStatus) ![]bool {
+    const flips = try a.alloc(bool, deltas.len);
+    @memset(flips, false);
+    var count: usize = 0;
+    for (status) |s| if (s == .both_safe) {
+        count += 1;
+    };
+    if (count == 0) return flips;
+    const order = try a.alloc(usize, count);
     defer a.free(order);
-    for (order, 0..) |*slot, i| slot.* = i;
+    var out: usize = 0;
+    for (status, 0..) |s, i| if (s == .both_safe) {
+        order[out] = i;
+        out += 1;
+    };
     std.sort.pdq(usize, order, deltas, struct {
         fn less(ds: []const f64, lhs: usize, rhs: usize) bool {
             const al = @abs(ds[lhs]);
@@ -613,7 +673,6 @@ fn assignLptFlips(a: A, deltas: []const f64) ![]bool {
             return lhs < rhs;
         }
     }.less);
-    const flips = try a.alloc(bool, deltas.len);
     var bias: f64 = 0;
     for (order) |idx| {
         const d = deltas[idx];
@@ -641,19 +700,36 @@ fn segmentDistSq2(a: P, b: P, c: P, d: P) f64 {
     );
 }
 
-/// Minimum 2D distance between any two non-adjacent edges of `section` if less
-/// than `threshold`; otherwise returns +inf so callers can safely skip wall_check.
+/// Minimum 2D clearance of `section` (across both acute adjacent corners and
+/// non-adjacent edges) if at most `threshold`; otherwise returns +inf so
+/// callers can safely skip wall_check.
 fn sectionMinClearance(a: A, section: Section, threshold: f64) !f64 {
     const n = section.points.len;
     const next_idx = try a.alloc(u32, n);
     defer a.free(next_idx);
-    var first: usize = 0;
-    for (section.ends) |end| {
-        for (first..end) |k| next_idx[k] = @intCast(if (k + 1 == end) first else k + 1);
-        first = end;
-    }
     const thresh2 = threshold * threshold;
     var min_d2 = std.math.inf(f64);
+    var first: usize = 0;
+    for (section.ends) |end| {
+        for (first..end) |k| {
+            const prev = if (k == first) end - 1 else k - 1;
+            const next = if (k + 1 == end) first else k + 1;
+            next_idx[k] = @intCast(next);
+            const p = section.points[k];
+            const pp = section.points[prev];
+            const pn = section.points[next];
+            const ux = pp[0] - p[0];
+            const uy = pp[1] - p[1];
+            const wx = pn[0] - p[0];
+            const wy = pn[1] - p[1];
+            if (ux * wx + uy * wy > 0) {
+                const d2 = @min(pointSegmentDistSq2(pp, p, pn), pointSegmentDistSq2(pn, p, pp));
+                if (d2 < min_d2) min_d2 = d2;
+            }
+        }
+        first = end;
+    }
+    if (min_d2 == 0) return 0;
     if (n <= 128) {
         for (0..n) |i| {
             const ni = next_idx[i];
@@ -666,7 +742,7 @@ fn sectionMinClearance(a: A, section: Section, threshold: f64) !f64 {
                 if (d2 < min_d2) min_d2 = d2;
             }
         }
-        return if (min_d2 < thresh2) @sqrt(min_d2) else std.math.inf(f64);
+        return if (min_d2 <= thresh2) @sqrt(min_d2) else std.math.inf(f64);
     }
     const items = try a.alloc(spatial_holes.Bvh2D.Item, n);
     defer a.free(items);
@@ -689,7 +765,7 @@ fn sectionMinClearance(a: A, section: Section, threshold: f64) !f64 {
         pb: P,
         min_d2: f64,
     };
-    var ctx = Ctx{ .pts = section.points, .next = next_idx, .i = 0, .ni = 0, .pa = .{ 0, 0 }, .pb = .{ 0, 0 }, .min_d2 = thresh2 };
+    var ctx = Ctx{ .pts = section.points, .next = next_idx, .i = 0, .ni = 0, .pa = .{ 0, 0 }, .pb = .{ 0, 0 }, .min_d2 = min_d2 };
     for (0..n) |i| {
         const ni = next_idx[i];
         const pa = section.points[i];
@@ -701,7 +777,8 @@ fn sectionMinClearance(a: A, section: Section, threshold: f64) !f64 {
         ctx.ni = ni;
         ctx.pa = pa;
         ctx.pb = pb;
-        bvh.queryBounds(qbox, threshold, &ctx, struct {
+        const radius = if (ctx.min_d2 < thresh2) @sqrt(ctx.min_d2) else threshold;
+        bvh.queryBounds(qbox, radius, &ctx, struct {
             fn visit(c: *Ctx, j_u32: u32) bool {
                 const j: usize = j_u32;
                 if (j <= c.i) return true;
@@ -713,7 +790,7 @@ fn sectionMinClearance(a: A, section: Section, threshold: f64) !f64 {
             }
         }.visit);
     }
-    return if (ctx.min_d2 < thresh2) @sqrt(ctx.min_d2) else std.math.inf(f64);
+    return if (ctx.min_d2 <= thresh2) @sqrt(ctx.min_d2) else std.math.inf(f64);
 }
 
 const StripMode = struct { outer_alt: bool, hole_alt: bool, delta: f64 };
@@ -726,13 +803,12 @@ const SpanEmitter = struct {
     section: Section,
     verts: *std.ArrayListUnmanaged(V),
     tris: *std.ArrayListUnmanaged([3]u32),
-    check_walls: bool,
+    scratch_tris: [][3]u32,
     min_clearance: f64,
-    running_bias: f64 = 0,
-    bisected_any: bool = false,
+    bisect_bias: f64 = 0,
 
-    fn emitMode(self: *SpanEmitter, from: u32, to: u32, mode: StripMode) Error!void {
-        try self.tris.ensureUnusedCapacity(self.a, 2 * self.section.points.len);
+    fn fillMode(self: *const SpanEmitter, out: [][3]u32, from: u32, to: u32, mode: StripMode) void {
+        var idx: usize = 0;
         var first: usize = 0;
         for (self.section.ends, 0..) |end, ring_idx| {
             const use_alt = if (ring_idx == 0) mode.outer_alt else mode.hole_alt;
@@ -740,18 +816,71 @@ const SpanEmitter = struct {
                 const j: u32 = @intCast(k);
                 const next: u32 = @intCast(if (k + 1 == end) first else k + 1);
                 if (!use_alt) {
-                    self.tris.appendAssumeCapacity(.{ from + j, from + next, to + next });
-                    self.tris.appendAssumeCapacity(.{ from + j, to + next, to + j });
+                    out[idx] = .{ from + j, from + next, to + next };
+                    out[idx + 1] = .{ from + j, to + next, to + j };
                 } else {
-                    self.tris.appendAssumeCapacity(.{ from + j, from + next, to + j });
-                    self.tris.appendAssumeCapacity(.{ from + next, to + next, to + j });
+                    out[idx] = .{ from + j, from + next, to + j };
+                    out[idx + 1] = .{ from + next, to + next, to + j };
                 }
+                idx += 2;
             }
             first = end;
         }
     }
 
-    fn emitOrBisect(self: *SpanEmitter, from: u32, to: u32, lpt_flip: bool, force_check: bool, depth: usize) Error!void {
+    fn emitMode(self: *SpanEmitter, from: u32, to: u32, mode: StripMode) Error!void {
+        const dst = try self.tris.addManyAsSlice(self.a, 2 * self.section.points.len);
+        self.fillMode(dst, from, to, mode);
+    }
+
+    fn modePasses(self: *SpanEmitter, from: u32, to: u32, mode: StripMode, along: V) Error!bool {
+        self.fillMode(self.scratch_tris, from, to, mode);
+        try self.work.spend(self.scratch_tris.len);
+        const crosses = wall_check.cross(self.a, self.verts.items, self.scratch_tris, along) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return unsupported,
+        };
+        return !crosses;
+    }
+
+    fn emitUniformFallback(self: *SpanEmitter, from: u32, to: u32, uniform_delta: f64, along: V) Error!void {
+        if (self.section.ends.len <= 1) return unsupported;
+        const prefer_alt = self.bisect_bias * uniform_delta > 0;
+        const modes = [2]StripMode{
+            .{ .outer_alt = prefer_alt, .hole_alt = prefer_alt, .delta = if (prefer_alt) -uniform_delta else uniform_delta },
+            .{ .outer_alt = !prefer_alt, .hole_alt = !prefer_alt, .delta = if (!prefer_alt) -uniform_delta else uniform_delta },
+        };
+        for (modes) |candidate| {
+            if (try self.modePasses(from, to, candidate, along)) {
+                try self.emitMode(from, to, candidate);
+                self.bisect_bias += candidate.delta;
+                return;
+            }
+        }
+        return unsupported;
+    }
+
+    fn emitFallback(self: *SpanEmitter, from: u32, to: u32, status: SpanStatus, parallel_delta: f64, uniform_delta: f64) Error!void {
+        switch (status) {
+            .only_pos => {
+                const mode = StripMode{ .outer_alt = false, .hole_alt = true, .delta = parallel_delta };
+                try self.emitMode(from, to, mode);
+                self.bisect_bias += mode.delta;
+            },
+            .only_neg => {
+                const mode = StripMode{ .outer_alt = true, .hole_alt = false, .delta = -parallel_delta };
+                try self.emitMode(from, to, mode);
+                self.bisect_bias += mode.delta;
+            },
+            .neither => {
+                const along = vec.sub(self.verts.items[to], self.verts.items[from]);
+                try self.emitUniformFallback(from, to, uniform_delta, along);
+            },
+            .both_safe => unreachable,
+        }
+    }
+
+    fn emitBisected(self: *SpanEmitter, from: u32, to: u32, force_check: bool, depth: usize) Error!void {
         const n = self.section.points.len;
         var parallel_delta: f64 = 0;
         var uniform_delta: f64 = 0;
@@ -774,72 +903,43 @@ const SpanEmitter = struct {
             first = end;
         }
         const eps_bias = 1e-12 * @abs(parallel_delta);
-        const preferred_flip = if (depth == 0 and !self.bisected_any)
-            lpt_flip
-        else if (@abs(self.running_bias) <= eps_bias)
-            false
-        else
-            self.running_bias * parallel_delta > 0;
-        const modes = [4]StripMode{
-            .{ .outer_alt = preferred_flip, .hole_alt = !preferred_flip, .delta = if (preferred_flip) -parallel_delta else parallel_delta },
-            .{ .outer_alt = !preferred_flip, .hole_alt = preferred_flip, .delta = if (!preferred_flip) -parallel_delta else parallel_delta },
-            .{ .outer_alt = false, .hole_alt = false, .delta = uniform_delta },
-            .{ .outer_alt = true, .hole_alt = true, .delta = -uniform_delta },
-        };
-        const strip_start = self.tris.items.len;
-        if (depth == 0 and self.bisected_any and @abs(self.running_bias + modes[0].delta) > @abs(self.running_bias) + eps_bias and
-            self.verts.items.len + n <= max_vertices)
-        {
-            const mid: u32 = @intCast(self.verts.items.len);
-            const ring = try self.verts.addManyAsSlice(self.a, n);
-            for (ring, 0..) |*dst, k| {
-                dst.* = vec.scale(vec.add(self.verts.items[from + k], self.verts.items[to + k]), 0.5);
-            }
-            try self.emitOrBisect(from, mid, preferred_flip, force_check, depth + 1);
-            return self.emitOrBisect(mid, to, preferred_flip, force_check, depth + 1);
-        }
-        try self.emitMode(from, to, modes[0]);
-        const need_check = self.check_walls and max_sagitta > 0 and (force_check or 4.0 * max_sagitta >= self.min_clearance);
+        const preferred_flip = if (@abs(self.bisect_bias) <= eps_bias) false else self.bisect_bias * parallel_delta > 0;
+        const mode_pref = StripMode{ .outer_alt = preferred_flip, .hole_alt = !preferred_flip, .delta = if (preferred_flip) -parallel_delta else parallel_delta };
+        const mode_other = StripMode{ .outer_alt = !preferred_flip, .hole_alt = preferred_flip, .delta = if (!preferred_flip) -parallel_delta else parallel_delta };
+        const need_check = max_sagitta > 0 and (force_check or 4.0 * max_sagitta >= self.min_clearance);
         if (!need_check) {
-            self.running_bias += modes[0].delta;
+            try self.emitMode(from, to, mode_pref);
+            self.bisect_bias += mode_pref.delta;
             return;
         }
         const along = vec.sub(self.verts.items[to], self.verts.items[from]);
-        try self.work.spend(self.tris.items.len - strip_start);
-        const initial_cross = wall_check.cross(self.a, self.verts.items, self.tris.items[strip_start..], along) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => true,
-        };
-        if (!initial_cross) {
-            self.running_bias += modes[0].delta;
+        const pref_ok = try self.modePasses(from, to, mode_pref, along);
+        const other_ok = try self.modePasses(from, to, mode_other, along);
+        if (pref_ok and other_ok) {
+            try self.emitMode(from, to, mode_pref);
+            self.bisect_bias += mode_pref.delta;
             return;
         }
-        self.bisected_any = true;
         if (depth < max_bisect_depth and self.verts.items.len + n <= max_vertices) {
-            self.tris.items.len = strip_start;
             const mid: u32 = @intCast(self.verts.items.len);
             const ring = try self.verts.addManyAsSlice(self.a, n);
             for (ring, 0..) |*dst, k| {
                 dst.* = vec.scale(vec.add(self.verts.items[from + k], self.verts.items[to + k]), 0.5);
             }
-            try self.emitOrBisect(from, mid, preferred_flip, force_check, depth + 1);
-            return self.emitOrBisect(mid, to, preferred_flip, force_check, depth + 1);
+            try self.emitBisected(from, mid, force_check, depth + 1);
+            return self.emitBisected(mid, to, force_check, depth + 1);
         }
-        const mode_count: usize = if (self.section.ends.len > 1) 4 else 2;
-        for (modes[1..mode_count]) |candidate| {
-            self.tris.items.len = strip_start;
-            try self.emitMode(from, to, candidate);
-            try self.work.spend(self.tris.items.len - strip_start);
-            const crosses = wall_check.cross(self.a, self.verts.items, self.tris.items[strip_start..], along) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => true,
-            };
-            if (!crosses) {
-                self.running_bias += candidate.delta;
-                return;
-            }
+        if (pref_ok) {
+            try self.emitMode(from, to, mode_pref);
+            self.bisect_bias += mode_pref.delta;
+            return;
         }
-        return unsupported;
+        if (other_ok) {
+            try self.emitMode(from, to, mode_other);
+            self.bisect_bias += mode_other.delta;
+            return;
+        }
+        return self.emitUniformFallback(from, to, uniform_delta, along);
     }
 };
 
@@ -1587,4 +1687,11 @@ test "hollow and reversing twisted sweeps avoid wall intersections and fold ampl
         const metrics = try closed_mesh.measure(a, solid);
         try testing.expect(@abs(metrics.volume - expected) / expected < 1e-4);
     }
+
+    // 4. Acute-corner clearance catches a razor-sharp 0.1 mm x 60 mm solid triangle.
+    const acute_pts = [_]P{ .{ -0.00005, -0.03 }, .{ 0.00005, -0.03 }, .{ 0.0, 0.03 } };
+    const acute_ends = [_]usize{3};
+    const acute_section = Section{ .points = &acute_pts, .ends = &acute_ends, .reach = 0.03, .caps = &.{} };
+    const acute_clearance = try sectionMinClearance(a, acute_section, 0.01);
+    try testing.expect(acute_clearance < 1.1e-4 and acute_clearance > 9.0e-5);
 }

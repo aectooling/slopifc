@@ -572,11 +572,33 @@ fn buildLoft(file: *const parser.IfcFile, a: A, original: Path, areas: []const E
     const span_count = (initial_verts - n) / n;
     const span_deltas = try a.alloc(f64, span_count);
     defer a.free(span_deltas);
+    const span_uniform = try a.alloc(f64, span_count);
+    defer a.free(span_uniform);
+    const span_status = try a.alloc(SpanStatus, span_count);
+    defer a.free(span_status);
+
+    const scratch_tris = try a.alloc([3]u32, 2 * n);
+    defer a.free(scratch_tris);
+    var emitter = SectionSpanEmitter{
+        .a = a,
+        .work = work,
+        .vertices = &loft.vertices,
+        .triangles = &triangles,
+        .scratch_tris = scratch_tris,
+        .following = following.items,
+        .outer_len = outer_len,
+        .has_holes = has_holes,
+        .curved = path.curved(),
+        .remaining_fans = fans.items.len,
+    };
     {
         var scan_next: usize = 0;
         for (0..span_count) |span_idx| {
             const base_i = span_idx * n;
+            const has_fan = scan_next < fans.items.len and fans.items[scan_next] < base_i + n;
             var parallel_delta: f64 = 0;
+            var uniform_delta: f64 = 0;
+            var max_sagitta: f64 = 0;
             for (0..n) |local| {
                 const j: u32 = @intCast(base_i + local);
                 if (scan_next < fans.items.len and fans.items[scan_next] == j) {
@@ -584,59 +606,75 @@ fn buildLoft(file: *const parser.IfcFile, a: A, original: Path, areas: []const E
                     continue;
                 }
                 const k: u32 = @intCast(base_i + following.items[local]);
-                const q = quadVolumeDiff(
-                    loft.vertices.items[j],
-                    loft.vertices.items[k],
-                    loft.vertices.items[k + width],
-                    loft.vertices.items[j + width],
-                );
+                const a0 = loft.vertices.items[j];
+                const b0 = loft.vertices.items[k];
+                const d1 = loft.vertices.items[k + width];
+                const e1 = loft.vertices.items[j + width];
+                const q = quadVolumeDiff(a0, b0, d1, e1);
                 parallel_delta += if (local >= outer_len) -q else q;
+                uniform_delta += q;
+                max_sagitta = @max(max_sagitta, quadSagitta(a0, b0, d1, e1));
             }
             span_deltas[span_idx] = parallel_delta;
+            span_uniform[span_idx] = uniform_delta;
+            if (has_fan) {
+                span_status[span_idx] = .has_fan;
+                continue;
+            }
+            if (!emitter.curved) {
+                span_status[span_idx] = .both_safe;
+                continue;
+            }
+            const from: u32 = @intCast(base_i);
+            const to: u32 = @intCast(base_i + n);
+            const along = vec.sub(loft.vertices.items[to], loft.vertices.items[from]);
+            const pos_ok = try emitter.modePasses(from, to, .{ .outer_alt = false, .hole_alt = true, .delta = parallel_delta }, along);
+            const neg_ok = if (max_sagitta == 0)
+                pos_ok
+            else
+                try emitter.modePasses(from, to, .{ .outer_alt = true, .hole_alt = false, .delta = -parallel_delta }, along);
+            span_status[span_idx] = if (pos_ok and neg_ok)
+                .both_safe
+            else if (pos_ok)
+                .only_pos
+            else if (neg_ok)
+                .only_neg
+            else
+                .neither;
         }
     }
-    const lpt_flips = try assignLptFlips(a, span_deltas);
+    const lpt_flips = try assignLptFlips(a, span_deltas, span_status);
     defer a.free(lpt_flips);
 
-    var emitter = SectionSpanEmitter{
-        .a = a,
-        .work = work,
-        .vertices = &loft.vertices,
-        .triangles = &triangles,
-        .following = following.items,
-        .outer_len = outer_len,
-        .has_holes = has_holes,
-        .curved = path.curved(),
-    };
-    const StripMode = struct { outer_alt: bool, hole_alt: bool, delta: f64 };
+    const StripMode = SectionSpanEmitter.StripMode;
     var next: usize = 0;
     for (0..span_count) |span_idx| {
         const base_i = span_idx * n;
-        const has_fan = next < fans.items.len and fans.items[next] < base_i + n;
-        if (!has_fan) {
-            try emitter.emitOrBisect(@intCast(base_i), @intCast(base_i + n), lpt_flips[span_idx], 0);
-            continue;
-        }
-        var parallel_delta: f64 = 0;
-        var uniform_delta: f64 = 0;
-        var scan_next = next;
-        for (0..n) |local| {
-            const j: u32 = @intCast(base_i + local);
-            if (scan_next < fans.items.len and fans.items[scan_next] == j) {
-                scan_next += 1;
+        if (span_status[span_idx] != .has_fan) {
+            const from: u32 = @intCast(base_i);
+            const to: u32 = @intCast(base_i + n);
+            emitter.remaining_fans = fans.items.len - next;
+            if (span_status[span_idx] == .both_safe) {
+                const flip = lpt_flips[span_idx];
+                try emitter.emitMode(from, to, .{ .outer_alt = flip, .hole_alt = !flip, .delta = if (flip) -span_deltas[span_idx] else span_deltas[span_idx] });
                 continue;
             }
-            const k: u32 = @intCast(base_i + following.items[local]);
-            const q = quadVolumeDiff(
-                loft.vertices.items[j],
-                loft.vertices.items[k],
-                loft.vertices.items[k + width],
-                loft.vertices.items[j + width],
-            );
-            parallel_delta += if (local >= outer_len) -q else q;
-            uniform_delta += q;
+            if (loft.vertices.items.len + n + emitter.remaining_fans <= max_vertices) {
+                const mid: u32 = @intCast(loft.vertices.items.len);
+                const ring = try loft.vertices.addManyAsSlice(a, n);
+                for (ring, 0..) |*dst, k| {
+                    dst.* = vec.scale(vec.add(loft.vertices.items[from + k], loft.vertices.items[to + k]), 0.5);
+                }
+                try emitter.emitBisected(from, mid, 1);
+                try emitter.emitBisected(mid, to, 1);
+                continue;
+            }
+            try emitter.emitFallback(from, to, span_status[span_idx], span_deltas[span_idx], span_uniform[span_idx]);
+            continue;
         }
-        const preferred_flip = if (!emitter.bisected_any) lpt_flips[span_idx] else (emitter.running_bias * parallel_delta > 0);
+        const parallel_delta = span_deltas[span_idx];
+        const uniform_delta = span_uniform[span_idx];
+        const preferred_flip = emitter.bisect_bias * parallel_delta > 0;
         const candidates = [4]StripMode{
             .{ .outer_alt = preferred_flip, .hole_alt = !preferred_flip, .delta = if (preferred_flip) -parallel_delta else parallel_delta },
             .{ .outer_alt = !preferred_flip, .hole_alt = preferred_flip, .delta = if (!preferred_flip) -parallel_delta else parallel_delta },
@@ -678,7 +716,7 @@ fn buildLoft(file: *const parser.IfcFile, a: A, original: Path, areas: []const E
             const along = vec.sub(loft.vertices.items[base_i + n], loft.vertices.items[base_i]);
             try work.spend(triangles.items.len - strip);
             if (try wall_check.cross(a, loft.vertices.items, triangles.items[strip..], along)) continue;
-            emitter.running_bias += mode.delta;
+            emitter.bisect_bias += mode.delta;
             accepted = true;
             break;
         }
@@ -687,10 +725,23 @@ fn buildLoft(file: *const parser.IfcFile, a: A, original: Path, areas: []const E
     return .{ .verts = loft.vertices.items, .tris = triangles.items, .verts_are_welded = true };
 }
 
-fn assignLptFlips(a: A, deltas: []const f64) ![]bool {
-    const order = try a.alloc(usize, deltas.len);
+const SpanStatus = enum { both_safe, only_pos, only_neg, neither, has_fan };
+
+fn assignLptFlips(a: A, deltas: []const f64, status: []const SpanStatus) ![]bool {
+    const flips = try a.alloc(bool, deltas.len);
+    @memset(flips, false);
+    var count: usize = 0;
+    for (status) |s| if (s == .both_safe) {
+        count += 1;
+    };
+    if (count == 0) return flips;
+    const order = try a.alloc(usize, count);
     defer a.free(order);
-    for (order, 0..) |*slot, i| slot.* = i;
+    var out: usize = 0;
+    for (status, 0..) |s, i| if (s == .both_safe) {
+        order[out] = i;
+        out += 1;
+    };
     std.sort.pdq(usize, order, deltas, struct {
         fn less(ds: []const f64, lhs: usize, rhs: usize) bool {
             const al = @abs(ds[lhs]);
@@ -699,7 +750,6 @@ fn assignLptFlips(a: A, deltas: []const f64) ![]bool {
             return lhs < rhs;
         }
     }.less);
-    const flips = try a.alloc(bool, deltas.len);
     var bias: f64 = 0;
     for (order) |idx| {
         const d = deltas[idx];
@@ -718,16 +768,16 @@ const SectionSpanEmitter = struct {
     work: *Work,
     vertices: *std.ArrayListUnmanaged(V),
     triangles: *std.ArrayListUnmanaged([3]u32),
+    scratch_tris: [][3]u32,
     following: []const u32,
     outer_len: usize,
     has_holes: bool,
     curved: bool,
-    running_bias: f64 = 0,
-    bisected_any: bool = false,
+    remaining_fans: usize,
+    bisect_bias: f64 = 0,
 
-    fn emitMode(self: *SectionSpanEmitter, from: u32, to: u32, mode: StripMode) !void {
+    fn fillMode(self: *const SectionSpanEmitter, out: [][3]u32, from: u32, to: u32, mode: StripMode) void {
         const n = self.following.len;
-        try self.triangles.ensureUnusedCapacity(self.a, 2 * n);
         for (0..n) |local| {
             const j: u32 = from + @as(u32, @intCast(local));
             const k: u32 = from + self.following[local];
@@ -735,86 +785,114 @@ const SectionSpanEmitter = struct {
             const k_top: u32 = to + self.following[local];
             const use_alt = if (local < self.outer_len) mode.outer_alt else mode.hole_alt;
             if (!use_alt) {
-                self.triangles.appendAssumeCapacity(.{ j, k, k_top });
-                self.triangles.appendAssumeCapacity(.{ j, k_top, j_top });
+                out[2 * local] = .{ j, k, k_top };
+                out[2 * local + 1] = .{ j, k_top, j_top };
             } else {
-                self.triangles.appendAssumeCapacity(.{ j, k, j_top });
-                self.triangles.appendAssumeCapacity(.{ k, k_top, j_top });
+                out[2 * local] = .{ j, k, j_top };
+                out[2 * local + 1] = .{ k, k_top, j_top };
             }
         }
     }
 
-    fn emitOrBisect(self: *SectionSpanEmitter, from: u32, to: u32, lpt_flip: bool, depth: usize) !void {
+    fn emitMode(self: *SectionSpanEmitter, from: u32, to: u32, mode: StripMode) !void {
+        const dst = try self.triangles.addManyAsSlice(self.a, 2 * self.following.len);
+        self.fillMode(dst, from, to, mode);
+    }
+
+    fn modePasses(self: *SectionSpanEmitter, from: u32, to: u32, mode: StripMode, along: V) !bool {
+        self.fillMode(self.scratch_tris, from, to, mode);
+        try self.work.spend(self.scratch_tris.len);
+        return !try wall_check.cross(self.a, self.vertices.items, self.scratch_tris, along);
+    }
+
+    fn emitUniformFallback(self: *SectionSpanEmitter, from: u32, to: u32, uniform_delta: f64, along: V) !void {
+        if (!self.has_holes) return error.UnsupportedEntity;
+        const prefer_alt = self.bisect_bias * uniform_delta > 0;
+        const modes = [2]StripMode{
+            .{ .outer_alt = prefer_alt, .hole_alt = prefer_alt, .delta = if (prefer_alt) -uniform_delta else uniform_delta },
+            .{ .outer_alt = !prefer_alt, .hole_alt = !prefer_alt, .delta = if (!prefer_alt) -uniform_delta else uniform_delta },
+        };
+        for (modes) |mode| {
+            if (try self.modePasses(from, to, mode, along)) {
+                try self.emitMode(from, to, mode);
+                self.bisect_bias += mode.delta;
+                return;
+            }
+        }
+        return error.UnsupportedEntity;
+    }
+
+    fn emitFallback(self: *SectionSpanEmitter, from: u32, to: u32, status: SpanStatus, parallel_delta: f64, uniform_delta: f64) !void {
+        switch (status) {
+            .only_pos => {
+                const mode = StripMode{ .outer_alt = false, .hole_alt = true, .delta = parallel_delta };
+                try self.emitMode(from, to, mode);
+                self.bisect_bias += mode.delta;
+            },
+            .only_neg => {
+                const mode = StripMode{ .outer_alt = true, .hole_alt = false, .delta = -parallel_delta };
+                try self.emitMode(from, to, mode);
+                self.bisect_bias += mode.delta;
+            },
+            .neither => {
+                const along = vec.sub(self.vertices.items[to], self.vertices.items[from]);
+                try self.emitUniformFallback(from, to, uniform_delta, along);
+            },
+            .both_safe, .has_fan => unreachable,
+        }
+    }
+
+    fn emitBisected(self: *SectionSpanEmitter, from: u32, to: u32, depth: usize) !void {
         const n = self.following.len;
         var parallel_delta: f64 = 0;
         var uniform_delta: f64 = 0;
+        var max_sagitta: f64 = 0;
         for (0..n) |local| {
             const j: u32 = from + @as(u32, @intCast(local));
             const k: u32 = from + self.following[local];
             const j_top: u32 = to + @as(u32, @intCast(local));
             const k_top: u32 = to + self.following[local];
-            const q = quadVolumeDiff(self.vertices.items[j], self.vertices.items[k], self.vertices.items[k_top], self.vertices.items[j_top]);
+            const a0 = self.vertices.items[j];
+            const b0 = self.vertices.items[k];
+            const d1 = self.vertices.items[k_top];
+            const e1 = self.vertices.items[j_top];
+            const q = quadVolumeDiff(a0, b0, d1, e1);
             parallel_delta += if (local >= self.outer_len) -q else q;
             uniform_delta += q;
+            max_sagitta = @max(max_sagitta, quadSagitta(a0, b0, d1, e1));
         }
         const eps_bias = 1e-12 * @abs(parallel_delta);
-        const preferred_flip = if (depth == 0 and !self.bisected_any)
-            lpt_flip
-        else if (@abs(self.running_bias) <= eps_bias)
-            false
-        else
-            self.running_bias * parallel_delta > 0;
-        const candidates = [4]StripMode{
-            .{ .outer_alt = preferred_flip, .hole_alt = !preferred_flip, .delta = if (preferred_flip) -parallel_delta else parallel_delta },
-            .{ .outer_alt = !preferred_flip, .hole_alt = preferred_flip, .delta = if (!preferred_flip) -parallel_delta else parallel_delta },
-            .{ .outer_alt = false, .hole_alt = false, .delta = uniform_delta },
-            .{ .outer_alt = true, .hole_alt = true, .delta = -uniform_delta },
-        };
-        const strip = self.triangles.items.len;
-        if (depth == 0 and self.bisected_any and @abs(self.running_bias + candidates[0].delta) > @abs(self.running_bias) + eps_bias and
-            self.vertices.items.len + n <= max_vertices)
-        {
-            const mid: u32 = @intCast(self.vertices.items.len);
-            const ring = try self.vertices.addManyAsSlice(self.a, n);
-            for (ring, 0..) |*dst, k| {
-                dst.* = vec.scale(vec.add(self.vertices.items[from + k], self.vertices.items[to + k]), 0.5);
-            }
-            try self.emitOrBisect(from, mid, preferred_flip, depth + 1);
-            return self.emitOrBisect(mid, to, preferred_flip, depth + 1);
-        }
-        try self.emitMode(from, to, candidates[0]);
-        if (!self.curved) {
-            self.running_bias += candidates[0].delta;
-            return;
-        }
+        const preferred_flip = if (@abs(self.bisect_bias) <= eps_bias) false else self.bisect_bias * parallel_delta > 0;
+        const mode_pref = StripMode{ .outer_alt = preferred_flip, .hole_alt = !preferred_flip, .delta = if (preferred_flip) -parallel_delta else parallel_delta };
+        const mode_other = StripMode{ .outer_alt = !preferred_flip, .hole_alt = preferred_flip, .delta = if (!preferred_flip) -parallel_delta else parallel_delta };
         const along = vec.sub(self.vertices.items[to], self.vertices.items[from]);
-        try self.work.spend(self.triangles.items.len - strip);
-        if (!try wall_check.cross(self.a, self.vertices.items, self.triangles.items[strip..], along)) {
-            self.running_bias += candidates[0].delta;
+        const pref_ok = try self.modePasses(from, to, mode_pref, along);
+        const other_ok = if (max_sagitta == 0) pref_ok else try self.modePasses(from, to, mode_other, along);
+        if (pref_ok and other_ok) {
+            try self.emitMode(from, to, mode_pref);
+            self.bisect_bias += mode_pref.delta;
             return;
         }
-        self.bisected_any = true;
-        if (depth < max_bisect_depth and self.vertices.items.len + n <= max_vertices) {
-            self.triangles.items.len = strip;
+        if (depth < max_bisect_depth and self.vertices.items.len + n + self.remaining_fans <= max_vertices) {
             const mid: u32 = @intCast(self.vertices.items.len);
             const ring = try self.vertices.addManyAsSlice(self.a, n);
             for (ring, 0..) |*dst, k| {
                 dst.* = vec.scale(vec.add(self.vertices.items[from + k], self.vertices.items[to + k]), 0.5);
             }
-            try self.emitOrBisect(from, mid, preferred_flip, depth + 1);
-            return self.emitOrBisect(mid, to, preferred_flip, depth + 1);
+            try self.emitBisected(from, mid, depth + 1);
+            return self.emitBisected(mid, to, depth + 1);
         }
-        const mode_count: usize = if (self.has_holes) 4 else 2;
-        for (candidates[1..mode_count]) |mode| {
-            self.triangles.items.len = strip;
-            try self.emitMode(from, to, mode);
-            try self.work.spend(self.triangles.items.len - strip);
-            if (!try wall_check.cross(self.a, self.vertices.items, self.triangles.items[strip..], along)) {
-                self.running_bias += mode.delta;
-                return;
-            }
+        if (pref_ok) {
+            try self.emitMode(from, to, mode_pref);
+            self.bisect_bias += mode_pref.delta;
+            return;
         }
-        return error.UnsupportedEntity;
+        if (other_ok) {
+            try self.emitMode(from, to, mode_other);
+            self.bisect_bias += mode_other.delta;
+            return;
+        }
+        return self.emitUniformFallback(from, to, uniform_delta, along);
     }
 };
 
@@ -822,6 +900,13 @@ const SectionSpanEmitter = struct {
 /// Positive when diagonal a-d encloses more signed volume than diagonal b-e.
 fn quadVolumeDiff(a: V, b: V, d: V, e: V) f64 {
     return vec.dot(vec.cross(vec.sub(d, a), vec.sub(b, a)), vec.sub(e, a));
+}
+
+/// Exact maximum Euclidean deviation between a triangulated quad and its bilinear ruled surface.
+fn quadSagitta(a: V, b: V, d: V, e: V) f64 {
+    const ad = vec.add(a, d);
+    const be = vec.add(b, e);
+    return 0.25 * vec.length(vec.sub(ad, be));
 }
 
 fn buildTest(file: *const parser.IfcFile, a: A, item: Entity, quality: ?Quality) !tax.Faceted {

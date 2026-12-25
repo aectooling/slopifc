@@ -391,11 +391,19 @@ def _count_non_adjacent_triangle_intersections(mesh) -> int:
 
     hits = 0
     n = len(tris)
-    for i in range(n):
+    spreads = maxs.max(axis=0) - mins.min(axis=0)
+    axis = int(np.argmax(spreads))
+    order = np.argsort(mins[:, axis], kind="mergesort")
+    for pos_a in range(n):
+        i = int(order[pos_a])
         ti = tris[i]
         ti_set = {int(ti[0]), int(ti[1]), int(ti[2])}
         p0, p1, p2 = verts[ti[0]], verts[ti[1]], verts[ti[2]]
-        for j in range(i + 1, n):
+        max_a = maxs[i, axis] + eps
+        for pos_b in range(pos_a + 1, n):
+            j = int(order[pos_b])
+            if mins[j, axis] > max_a:
+                break
             tj = tris[j]
             if int(tj[0]) in ti_set or int(tj[1]) in ti_set or int(tj[2]) in ti_set:
                 continue
@@ -760,24 +768,252 @@ def _build_profile_sweep(
         return vol, expected_vol, watertight, hits
 
 
+@pytest.mark.parametrize("pieces", [18, 36])
 @pytest.mark.parametrize("degrees", [-20.0, 20.0])
 @pytest.mark.parametrize("web", [0.0003, 0.0001])
 def test_multihole_thin_web_twisted_sweep_zero_crossings_and_accurate_volume_280(
-    tmp_path, degrees, web
+    tmp_path, pieces, degrees, web
 ):
-    """Two-void bar with 0.3 mm / 0.1 mm central web twisting +/-20 deg has 0 crossings and <0.05% error."""
-    stations_x = [5.0 * k / 36.0 for k in range(37)]
-    angles = [degrees * k / 36.0 for k in range(37)]
+    """Two-void bar with 0.3 mm / 0.1 mm central web twisting +/-20 deg over 18 or 36 pieces has 0 crossings and <0.05% error."""
+    stations_x = [5.0 * k / pieces for k in range(pieces + 1)]
+    angles = [degrees * k / pieces for k in range(pieces + 1)]
     outer = [(-0.025, -0.04), (0.025, -0.04), (0.025, 0.04), (-0.025, 0.04)]
     half_web = web / 2.0
     h1 = [(-0.0247, -0.0397), (-half_web, -0.0397), (-half_web, 0.0397), (-0.0247, 0.0397)]
     h2 = [(half_web, -0.0397), (0.0247, -0.0397), (0.0247, 0.0397), (half_web, 0.0397)]
     vol, expected_vol, watertight, hits = _build_profile_sweep(
-        tmp_path, f"twin_{int(degrees)}_{web}", stations_x, angles, outer, [h1, h2]
+        tmp_path, f"twin_{pieces}_{int(degrees)}_{web}", stations_x, angles, outer, [h1, h2]
     )
     assert watertight
     assert hits == 0
     assert abs(vol / expected_vol - 1.0) < 0.0005
+
+
+@pytest.mark.parametrize("sign", [1.0, -1.0])
+@pytest.mark.parametrize("as_void", [False, True])
+def test_acute_needle_triangle_twisted_sweep_zero_crossings_280(tmp_path, sign, as_void):
+    """Razor-sharp triangular solid and triangular void twisting [0, +/-1, +/-2] deg have 0 self-intersections."""
+    needle = [(-0.00005, -0.03), (0.00005, -0.03), (0.0, 0.03)]
+    if as_void:
+        outer = [(-0.025, -0.04), (0.025, -0.04), (0.025, 0.04), (-0.025, 0.04)]
+        holes = [needle]
+    else:
+        outer = needle
+        holes = []
+    vol, expected_vol, watertight, hits = _build_profile_sweep(
+        tmp_path,
+        f"acute_{int(sign)}_{int(as_void)}",
+        [0.0, 2.5, 5.0],
+        [0.0, sign * 1.0, sign * 2.0],
+        outer,
+        holes,
+    )
+    assert watertight
+    assert hits == 0
+    assert abs(vol / expected_vol - 1.0) < 0.0005
+
+
+def _step_profile_with_voids(
+    outer: list[tuple[float, float]],
+    holes: list[list[tuple[float, float]]],
+    start_id: int,
+    profile_id: int,
+) -> str:
+    lines: list[str] = []
+    next_id = start_id
+
+    def emit_ring(pts: list[tuple[float, float]]) -> int:
+        nonlocal next_id
+        pids: list[str] = []
+        for x, y in pts:
+            lines.append(f"#{next_id}=IFCCARTESIANPOINT(({x:.15f},{y:.15f}));")
+            pids.append(f"#{next_id}")
+            next_id += 1
+        pids.append(pids[0])
+        poly_id = next_id
+        next_id += 1
+        lines.append(f"#{poly_id}=IFCPOLYLINE(({','.join(pids)}));")
+        return poly_id
+
+    outer_id = emit_ring(outer)
+    hole_ids = [f"#{emit_ring(h)}" for h in holes]
+    lines.append(
+        f"#{profile_id}=IFCARBITRARYPROFILEDEFWITHVOIDS(.AREA.,$,#{outer_id},({','.join(hole_ids)}));"
+    )
+    return "\n".join(lines) + "\n"
+
+
+def _write_cant_ifc(
+    path,
+    sign: float,
+    profile_lines: str,
+    station_lines: str,
+    section_entity: str,
+) -> None:
+    long = 5.0
+    sin20 = sign * math.sin(math.radians(20.0))
+    cos20 = math.cos(math.radians(20.0))
+    lift = 0.5 * sin20
+    slope = lift / long
+    text = (
+        "ISO-10303-21;\nHEADER;\n"
+        "FILE_DESCRIPTION(('ViewDefinition [Alignment-basedReferenceView]'),'2;1');\n"
+        "FILE_NAME('cant.ifc','2026-01-01T00:00:00',(''),(''),'','','');\n"
+        "FILE_SCHEMA(('IFC4X3_ADD2'));\nENDSEC;\nDATA;\n"
+        "#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n"
+        "#2=IFCSIUNIT(*,.PLANEANGLEUNIT.,$,.RADIAN.);\n"
+        "#3=IFCUNITASSIGNMENT((#1,#2));\n"
+        "#4=IFCCARTESIANPOINT((0.,0.,0.));\n"
+        "#5=IFCAXIS2PLACEMENT3D(#4,$,$);\n"
+        "#6=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#5,$);\n"
+        "#7=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,(#6),#3);\n"
+        "#10=IFCCARTESIANPOINT((0.,0.));\n"
+        "#11=IFCAXIS2PLACEMENT2D(#10,$);\n"
+        "#12=IFCDIRECTION((1.,0.));\n"
+        "#13=IFCVECTOR(#12,1.);\n"
+        "#14=IFCLINE(#10,#13);\n"
+        "#15=IFCCURVESEGMENT(.CONTINUOUS.,#11,IFCLENGTHMEASURE(0.),IFCLENGTHMEASURE(10.),#14);\n"
+        "#16=IFCCOMPOSITECURVE((#15),.F.);\n"
+        "#17=IFCGRADIENTCURVE((#15),.F.,#16,$);\n"
+        f"#18=IFCDIRECTION((1.,{slope:.15f},0.));\n"
+        "#19=IFCDIRECTION((0.,0.,1.));\n"
+        "#20=IFCAXIS2PLACEMENT3D(#4,#19,#18);\n"
+        "#21=IFCCURVESEGMENT(.CONTINUOUS.,#20,IFCLENGTHMEASURE(0.),IFCLENGTHMEASURE(5.),#14);\n"
+        f"#22=IFCCARTESIANPOINT((5.,{lift:.15f},0.));\n"
+        f"#23=IFCDIRECTION((0.,{sin20:.15f},{cos20:.15f}));\n"
+        "#24=IFCDIRECTION((1.,0.,0.));\n"
+        "#25=IFCAXIS2PLACEMENT3D(#22,#23,#24);\n"
+        "#26=IFCCURVESEGMENT(.DISCONTINUOUS.,#25,IFCLENGTHMEASURE(0.),IFCLENGTHMEASURE(5.),#14);\n"
+        "#27=IFCSEGMENTEDREFERENCECURVE((#21,#26),.F.,#17,$);\n"
+        f"{profile_lines}"
+        f"{station_lines}"
+        f"{section_entity}"
+        "#34=IFCSHAPEREPRESENTATION(#6,'Body','AdvancedSweptSolid',(#33));\n"
+        "#35=IFCPRODUCTDEFINITIONSHAPE($,$,(#34));\n"
+        "#36=IFCLOCALPLACEMENT($,#5);\n"
+        "#37=IFCBUILDINGELEMENTPROXY('0000000000000000000002',$,'Road',$,$,#36,#35,$,$);\n"
+        "#38=IFCRELAGGREGATES('0000000000000000000003',$,$,$,#7,(#37));\n"
+        "ENDSEC;\nEND-ISO-10303-21;\n"
+    )
+    path.write_text(text, encoding="utf-8")
+
+
+@pytest.mark.parametrize("sign", [-1.0, 1.0])
+def test_multihole_cant_sectioned_solid_accurate_volume_and_zero_crossings_280(tmp_path, sign):
+    """Two-void 0.3 mm central-web IfcSectionedSolidHorizontal at +/-20 deg cant has 0 crossings and no fold amplification."""
+    w = 0.0003
+    half_w = w / 2.0
+    # 1.0 x 0.2 m deck profile with 0.3 mm central web at 0.05 mm chord -> < 0.05% error.
+    deck_outer = [(-0.5, -0.1), (0.5, -0.1), (0.5, 0.1), (-0.5, 0.1)]
+    deck_holes = [
+        [(-0.49, -0.09), (-half_w, -0.09), (-half_w, 0.09), (-0.49, 0.09)],
+        [(half_w, -0.09), (0.49, -0.09), (0.49, 0.09), (half_w, 0.09)],
+    ]
+    deck_path = tmp_path / f"cant_deck_twin_{int(sign)}.ifc"
+    station_lines = (
+        "#28=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(0.),$,$,$,#27);\n"
+        "#29=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(5.),$,$,$,#27);\n"
+        "#30=IFCAXIS2PLACEMENTLINEAR(#28,$,$);\n"
+        "#31=IFCAXIS2PLACEMENTLINEAR(#29,$,$);\n"
+    )
+    _write_cant_ifc(
+        deck_path,
+        sign,
+        _step_profile_with_voids(deck_outer, deck_holes, 100, 32),
+        station_lines,
+        "#33=IFCSECTIONEDSOLIDHORIZONTAL(#27,(#32,#32),(#30,#31));\n",
+    )
+    deck_expected = 5.0 * (
+        abs(_polygon_area(deck_outer)) - sum(abs(_polygon_area(h)) for h in deck_holes)
+    )
+    with slopifc.open(deck_path) as file:
+        geom = file.prepare_geometry(
+            GeometryOptions(curve_quality=CurveQuality(chord_error_metres=5e-5))
+        )
+        assert len(geom.instances) == 1
+        mesh = geom.instance_mesh(0)
+        vol, watertight = _mesh_volume_and_watertight(mesh)
+        assert watertight
+        assert _count_non_adjacent_triangle_intersections(mesh) == 0
+        assert abs(vol / deck_expected - 1.0) < 0.0005
+
+    # Compact 80 x 50 mm two-void 0.3 mm web profile at 0.05 mm chord (4 coarse spans) and 0.01 mm chord.
+    bar_outer = [(-0.025, -0.04), (0.025, -0.04), (0.025, 0.04), (-0.025, 0.04)]
+    bar_holes = [
+        [(-0.0247, -0.0397), (-half_w, -0.0397), (-half_w, 0.0397), (-0.0247, 0.0397)],
+        [(half_w, -0.0397), (0.0247, -0.0397), (0.0247, 0.0397), (half_w, 0.0397)],
+    ]
+    bar_path = tmp_path / f"cant_bar_twin_{int(sign)}.ifc"
+    _write_cant_ifc(
+        bar_path,
+        sign,
+        _step_profile_with_voids(bar_outer, bar_holes, 100, 32),
+        station_lines,
+        "#33=IFCSECTIONEDSOLIDHORIZONTAL(#27,(#32,#32),(#30,#31));\n",
+    )
+    bar_expected = 5.0 * (
+        abs(_polygon_area(bar_outer)) - sum(abs(_polygon_area(h)) for h in bar_holes)
+    )
+    for chord, tol in [(5e-5, 0.0015), (1e-5, 0.0002)]:
+        with slopifc.open(bar_path) as file:
+            geom = file.prepare_geometry(
+                GeometryOptions(curve_quality=CurveQuality(chord_error_metres=chord))
+            )
+            assert len(geom.instances) == 1
+            mesh = geom.instance_mesh(0)
+            vol, watertight = _mesh_volume_and_watertight(mesh)
+            assert watertight
+            assert _count_non_adjacent_triangle_intersections(mesh) == 0
+            assert abs(vol / bar_expected - 1.0) < tol
+
+
+@pytest.mark.parametrize("sign", [1.0, -1.0])
+def test_sectioned_solid_bisection_respects_max_vertices_with_fans_280(tmp_path, sign):
+    """255-station x 256-vertex cant with 0.04 mm central web and trailing fan span stays <= 65,536 vertices."""
+    n_outer = 248
+    n_stations = 255
+    outer = [
+        (0.06 * math.cos(i * 2.0 * math.pi / n_outer), 0.06 * math.sin(i * 2.0 * math.pi / n_outer))
+        for i in range(n_outer)
+    ]
+    last_outer = list(outer)
+    last_outer[0] = (0.060001, 0.0)
+    half_w = 0.00004 / 2.0
+    holes = [
+        [(-0.0247, -0.0397), (-half_w, -0.0397), (-half_w, 0.0397), (-0.0247, 0.0397)],
+        [(half_w, -0.0397), (0.0247, -0.0397), (0.0247, 0.0397), (half_w, 0.0397)],
+    ]
+    profile_lines = _step_profile_with_voids(outer, holes, 100, 32) + _step_profile_with_voids(
+        last_outer, holes, 1000, 39
+    )
+    station_lines_list: list[str] = []
+    placement_ids: list[str] = []
+    for i in range(n_stations):
+        eid = 2000 + 2 * i
+        dist = 5.0 * i / (n_stations - 1)
+        station_lines_list.append(
+            f"#{eid}=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE({dist:.15f}),$,$,$,#27);"
+        )
+        station_lines_list.append(f"#{eid + 1}=IFCAXIS2PLACEMENTLINEAR(#{eid},$,$);")
+        placement_ids.append(f"#{eid + 1}")
+    profile_refs = ",".join(["#32"] * (n_stations - 1) + ["#39"])
+    section_entity = (
+        f"#33=IFCSECTIONEDSOLIDHORIZONTAL(#27,({profile_refs}),({','.join(placement_ids)}));\n"
+    )
+    path = tmp_path / f"mix_cap_{int(sign)}.ifc"
+    _write_cant_ifc(path, sign, profile_lines, "\n".join(station_lines_list) + "\n", section_entity)
+
+    with slopifc.open(path) as file:
+        geom = file.prepare_geometry(
+            GeometryOptions(curve_quality=CurveQuality(chord_error_metres=5e-5))
+        )
+        assert len(geom.instances) == 1
+        mesh = geom.instance_mesh(0)
+        assert len(mesh.vertices) <= 65536
+        tris = np.asarray(mesh.triangles, dtype=np.int64)
+        assert int(np.max(tris)) < len(mesh.vertices)
+        _, watertight = _mesh_volume_and_watertight(mesh)
+        assert watertight
 
 
 @pytest.mark.parametrize("degrees", [-20.0, 20.0])
