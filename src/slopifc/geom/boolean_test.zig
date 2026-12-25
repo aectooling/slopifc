@@ -2261,24 +2261,56 @@ test "shapeless IfcEarthworksCut and IfcOpeningElement skip cleanly without open
             "#30=IFCWALL('W1',$,'EmptyWall',$,$,#7,$,$,$);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#14,#30);",
             Detail.missing_reference,
         },
-        // IfcMaterialDefinitionRepresentation with empty list is not an IfcProductDefinitionShape.
+        // IfcMaterialDefinitionRepresentation and IfcPresentationLayerAssignment are not IfcProductDefinitionShape
+        // and must NEVER subtract a host even when attribute 2 holds a Body representation list.
         .{
             "#29=IFCMATERIAL('M',$,$);\n#28=IFCMATERIALDEFINITIONREPRESENTATION($,$,(),#29);\n" ++
                 "#30=IFCOPENINGELEMENT('O1',$,'Op',$,$,#7,#28,$,.OPENING.);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#14,#30);",
-            Detail.alternate_representation,
+            Detail.invalid_attribute,
         },
-        // Malformed siblings alongside a Reference representation must NOT be hidden.
+        .{
+            "#28=IFCPRESENTATIONLAYERASSIGNMENT('L',$,(#22),$);\n" ++
+                "#30=IFCOPENINGELEMENT('O1',$,'Op',$,$,#7,#28,$,.OPENING.);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#14,#30);",
+            Detail.invalid_attribute,
+        },
+        // Malformed siblings alongside a Reference representation must report opening_fallback
+        // AND keep the best-effort host uncut (12 triangles, never subtracting Reference).
         .{
             "#25=IFCSHAPEREPRESENTATION(#5,'Reference','SweptSolid',(#21));\n" ++
                 "#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#25,#999999));\n" ++
                 "#30=IFCOPENINGELEMENT('O1',$,'Op',$,$,#7,#26,$,.OPENING.);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#14,#30);",
-            Detail.alternate_representation,
+            Detail.missing_reference,
         },
         .{
             "#25=IFCSHAPEREPRESENTATION(#5,'Reference','SweptSolid',(#21));\n" ++
                 "#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#25,#3));\n" ++
                 "#30=IFCOPENINGELEMENT('O1',$,'Op',$,$,#7,#26,$,.OPENING.);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#14,#30);",
-            Detail.alternate_representation,
+            Detail.empty_representation,
+        },
+        // Displaced inherited openings with malformed Reference siblings must still report opening_fallback.
+        .{
+            "#40=IFCELEMENTASSEMBLY('A1',$,'Asm',$,$,#7,$,$,$,$);\n#41=IFCRELAGGREGATES('AG',$,$,$,#40,(#14));\n" ++
+                "#42=IFCCARTESIANPOINT((100.,0.,0.));\n#43=IFCAXIS2PLACEMENT3D(#42,$,$);\n#44=IFCLOCALPLACEMENT($,#43);\n" ++
+                "#25=IFCSHAPEREPRESENTATION(#5,'Reference','SweptSolid',(#21));\n" ++
+                "#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#25,#999999));\n" ++
+                "#30=IFCOPENINGELEMENT('O1',$,'Op',$,$,#44,#26,$,.OPENING.);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#40,#30);",
+            Detail.missing_reference,
+        },
+        .{
+            "#40=IFCELEMENTASSEMBLY('A1',$,'Asm',$,$,#7,$,$,$,$);\n#41=IFCRELAGGREGATES('AG',$,$,$,#40,(#14));\n" ++
+                "#42=IFCCARTESIANPOINT((100.,0.,0.));\n#43=IFCAXIS2PLACEMENT3D(#42,$,$);\n#44=IFCLOCALPLACEMENT($,#43);\n" ++
+                "#25=IFCSHAPEREPRESENTATION(#5,'Reference','SweptSolid',(#21));\n" ++
+                "#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#25,#3));\n" ++
+                "#30=IFCOPENINGELEMENT('O1',$,'Op',$,$,#44,#26,$,.OPENING.);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#40,#30);",
+            Detail.empty_representation,
+        },
+        // Displaced inherited opening with Body + malformed sibling must also report opening_fallback.
+        .{
+            "#40=IFCELEMENTASSEMBLY('A1',$,'Asm',$,$,#7,$,$,$,$);\n#41=IFCRELAGGREGATES('AG',$,$,$,#40,(#14));\n" ++
+                "#42=IFCCARTESIANPOINT((100.,0.,0.));\n#43=IFCAXIS2PLACEMENT3D(#42,$,$);\n#44=IFCLOCALPLACEMENT($,#43);\n" ++
+                "#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#22,#999999));\n" ++
+                "#30=IFCOPENINGELEMENT('O1',$,'Op',$,$,#44,#26,$,.OPENING.);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#40,#30);",
+            Detail.missing_reference,
         },
         // Malformed inherited openings (dangling #ref, wrong-type Representation, non-subtraction target).
         .{
@@ -2310,6 +2342,9 @@ test "shapeless IfcEarthworksCut and IfcOpeningElement skip cleanly without open
             for (groups) |*g| g.mesh.deinit();
             testing.allocator.free(groups);
         }
+        // Best-effort host must remain completely uncut (12 triangles, never subtracting Reference or PresentationLayerAssignment).
+        try testing.expectEqual(@as(usize, 1), groups.len);
+        try testing.expectEqual(@as(u32, 12), groups[0].mesh.nt);
         var found = false;
         for (report.details()) |rec| {
             if (rec.reason == geom.diagnostic.Reason.opening_fallback and rec.detail == case[1]) {

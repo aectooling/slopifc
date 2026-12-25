@@ -778,9 +778,13 @@ fn tessellateCompatibleHostVoidsMeasured(
     }
     try holes.appendSlice(alloc, existing_holes);
     for (openings.items, missed) |opening, *miss| {
-        if (isNonCuttingOpening(file, opening)) {
-            miss.* = false;
-            continue;
+        switch (classifyNonCuttingOpening(file, opening, &observed)) {
+            .none => {},
+            .silent => {
+                miss.* = false;
+                continue;
+            },
+            .with_issues => return null,
         }
         const sweep = (mapping_mod.mapOpeningExtrude(file, alloc, opening, &observed, quality) catch |err| {
             try errors.propagateResource(err);
@@ -3404,7 +3408,11 @@ fn localSweep(mesh_alloc: std.mem.Allocator, scratch: std.mem.Allocator, file: *
         var related: std.ArrayListUnmanaged(EntityInstance) = .empty;
         _ = try void_graph_mod.openingsForHostIndexed(a, openings, h.id, &related);
         for (related.items) |opening| {
-            if (isNonCuttingOpening(file, opening)) continue;
+            switch (classifyNonCuttingOpening(file, opening, null)) {
+                .none => {},
+                .silent => continue,
+                .with_issues => return null,
+            }
             const world = (try mapping_mod.mapOpeningExtrude(file, a, opening, &observed, quality)) orelse return null;
             if (observed.incomplete()) return null;
             const ex = try transformExtrude(a, world, placement.invertOrthonormal());
@@ -4324,7 +4332,8 @@ pub const PolyContext = struct {
     pub const MeshType = Mesh;
     pub const tapered = @import("tapered_extrude.zig");
     pub const swept_disk = @import("swept_disk.zig");
-    pub const is_non_cutting_opening = isNonCuttingOpening;
+    pub const OpeningSkip = OpeningDisposition;
+    pub const classify_opening = classifyNonCuttingOpening;
     pub const source_point = sourcePoint;
     pub const limit = @import("../limited_allocator.zig");
 };
@@ -4802,31 +4811,55 @@ fn isRepresentationEntity(file: *const IfcFile, rep: EntityInstance) bool {
     return isA(rep.type_name, "IFCREPRESENTATION");
 }
 
-/// Openings (`IfcFeatureElementSubtraction` subtypes) that carry no cutting
-/// geometry:
-/// - `Representation` omitted (`$`), e.g. quantity-only `IfcOpeningElement` or
-///   `IfcEarthworksCut`,
-/// - an `IfcProductDefinitionShape` whose `Representations` list is empty `()`,
-/// - per IFC4/4X3, a `Reference` shape representation with no `Body` (which
-///   documents an opening already cut into the voided host's `Body`).
-/// Non-subtraction targets, dangling references, wrong entity types, and
-/// malformed representation members return `false` so callers still record
-/// `opening_fallback`.
-fn isNonCuttingOpening(file: *const IfcFile, opening: EntityInstance) bool {
-    if (!scope_mod.isFeatureSubtraction(file, opening.type_name)) return false;
-    const rep_value = opening.valueAt(6) orelse return false;
-    if (rep_value == .omitted) return true;
-    const pds_id = rep_value.asRef() orelse return false;
-    const pds = file.byId(pds_id) orelse return false;
-    if (!pds.isType("IFCPRODUCTDEFINITIONSHAPE")) return false;
-    const reps = pds.listAt(2) orelse return false;
-    if (reps.len == 0) return true;
+pub const OpeningDisposition = enum {
+    /// Normal opening that may carry cutting geometry.
+    none,
+    /// Valid non-cutting opening: skip silently with zero diagnostics.
+    silent,
+    /// Malformed opening representation that must never cut the host; record
+    /// `issues_out` as `opening_fallback` and fail strict mode.
+    with_issues,
+};
+
+/// Classify openings that carry no cutting geometry:
+/// - `Representation` omitted (`$`) on an `IfcFeatureElementSubtraction`,
+/// - an `IfcProductDefinitionShape` with empty `Representations = ()` on an
+///   `IfcFeatureElementSubtraction`,
+/// - per IFC4/4X3, a `Reference` shape representation with no `Body` on an
+///   `IfcFeatureElementSubtraction` (never cut even if malformed siblings exist;
+///   malformed siblings return `.with_issues` so they are reported without
+///   subtracting the `Reference` shape),
+/// - a non-`IfcProductDefinitionShape` `Representation` target (such as
+///   `IfcPresentationLayerAssignment` or `IfcMaterialDefinitionRepresentation`),
+///   which returns `.with_issues` so its items cannot masquerade as a cutter.
+fn classifyNonCuttingOpening(file: *const IfcFile, opening: EntityInstance, issues_out: ?*diagnostics.Issues) OpeningDisposition {
+    const is_subtraction = scope_mod.isFeatureSubtraction(file, opening.type_name);
+    const rep_value = opening.valueAt(6) orelse return .none;
+    if (rep_value == .omitted) return if (is_subtraction) .silent else .none;
+    const pds_id = rep_value.asRef() orelse return .none;
+    const pds = file.byId(pds_id) orelse return .none;
+    if (!pds.isType("IFCPRODUCTDEFINITIONSHAPE")) {
+        if (issues_out) |dst| dst.addDetail(.opening_fallback, .invalid_attribute, pds.id);
+        return .with_issues;
+    }
+    const reps = pds.listAt(2) orelse return .none;
+    if (reps.len == 0) return if (is_subtraction) .silent else .none;
     var has_body = false;
     var has_reference = false;
+    var malformed: diagnostics.Issues = .{};
     for (reps) |arg| {
-        const rep_id = arg.value.asRef() orelse return false;
-        const rep = file.byId(rep_id) orelse return false;
-        if (!isRepresentationEntity(file, rep)) return false;
+        const rep_id = arg.value.asRef() orelse {
+            malformed.addDetail(.opening_fallback, .non_reference_member, pds.id);
+            continue;
+        };
+        const rep = file.byId(rep_id) orelse {
+            malformed.addDetail(.opening_fallback, .missing_reference, rep_id);
+            continue;
+        };
+        if (!isRepresentationEntity(file, rep)) {
+            malformed.addDetail(.opening_fallback, .empty_representation, rep.id);
+            continue;
+        }
         if (!rep.isType("IFCSHAPEREPRESENTATION")) continue;
         const name = rep.stringAt(1) orelse continue;
         if (std.ascii.eqlIgnoreCase(name, "Body")) {
@@ -4837,7 +4870,13 @@ fn isNonCuttingOpening(file: *const IfcFile, opening: EntityInstance) bool {
             has_reference = true;
         }
     }
-    return has_reference and !has_body;
+    if (has_body) return .none;
+    if (has_reference and is_subtraction) {
+        if (malformed.bits == 0) return .silent;
+        if (issues_out) |dst| dst.merge(malformed);
+        return .with_issues;
+    }
+    return .none;
 }
 
 /// Opening mapping has its own representation and placement. Check those
@@ -4860,12 +4899,22 @@ fn validatedOpeningIndex(
     {
         const direct = direct_count;
         for (openings.items, 0..) |opening, i| {
-            if (isNonCuttingOpening(file, opening)) {
-                if (i < direct) direct_count -= 1;
-                continue;
+            var issues: diagnostics.Issues = .{};
+            switch (classifyNonCuttingOpening(file, opening, &issues)) {
+                .none => {
+                    openings.items[kept] = opening;
+                    kept += 1;
+                },
+                .silent => {
+                    if (i < direct) direct_count -= 1;
+                },
+                .with_issues => {
+                    if (i < direct) direct_count -= 1;
+                    if (observer) |observed| {
+                        observed.record(opening.id, issues);
+                    } else return error.IncompleteGeometry;
+                },
             }
-            openings.items[kept] = opening;
-            kept += 1;
         }
         openings.shrinkRetainingCapacity(kept);
         kept = 0;

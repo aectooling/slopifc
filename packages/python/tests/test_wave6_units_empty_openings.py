@@ -278,6 +278,12 @@ def test_issue_154_opening_empty_pds_inherited_and_broken_refs():
             "missing_reference",
         ),
         (
+            "#28=IFCPRESENTATIONLAYERASSIGNMENT('L',$,(#22),$);\n"
+            "#30=IFCOPENINGELEMENT('0000000000000000000030',$,'Op',$,$,#7,#28,$,.OPENING.);\n"
+            "#31=IFCRELVOIDSELEMENT('0000000000000000000031',$,$,$,#14,#30);\n",
+            "invalid_attribute",
+        ),
+        (
             "#25=IFCSHAPEREPRESENTATION(#5,'Reference','SweptSolid',(#21));\n"
             "#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#25,#999999));\n"
             "#30=IFCOPENINGELEMENT('0000000000000000000030',$,'Op',$,$,#7,#26,$,.OPENING.);\n"
@@ -289,6 +295,30 @@ def test_issue_154_opening_empty_pds_inherited_and_broken_refs():
             "#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#25,#3));\n"
             "#30=IFCOPENINGELEMENT('0000000000000000000030',$,'Op',$,$,#7,#26,$,.OPENING.);\n"
             "#31=IFCRELVOIDSELEMENT('0000000000000000000031',$,$,$,#14,#30);\n",
+            "empty_representation",
+        ),
+        (
+            "#40=IFCELEMENTASSEMBLY('0000000000000000000040',$,'Asm',$,$,#7,$,$,$,$);\n"
+            "#41=IFCRELAGGREGATES('0000000000000000000041',$,$,$,#40,(#14));\n"
+            "#42=IFCCARTESIANPOINT((100.,0.,0.));\n"
+            "#43=IFCAXIS2PLACEMENT3D(#42,$,$);\n"
+            "#44=IFCLOCALPLACEMENT($,#43);\n"
+            "#25=IFCSHAPEREPRESENTATION(#5,'Reference','SweptSolid',(#21));\n"
+            "#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#25,#999999));\n"
+            "#30=IFCOPENINGELEMENT('0000000000000000000030',$,'Op',$,$,#44,#26,$,.OPENING.);\n"
+            "#31=IFCRELVOIDSELEMENT('0000000000000000000031',$,$,$,#40,#30);\n",
+            "missing_reference",
+        ),
+        (
+            "#40=IFCELEMENTASSEMBLY('0000000000000000000040',$,'Asm',$,$,#7,$,$,$,$);\n"
+            "#41=IFCRELAGGREGATES('0000000000000000000041',$,$,$,#40,(#14));\n"
+            "#42=IFCCARTESIANPOINT((100.,0.,0.));\n"
+            "#43=IFCAXIS2PLACEMENT3D(#42,$,$);\n"
+            "#44=IFCLOCALPLACEMENT($,#43);\n"
+            "#25=IFCSHAPEREPRESENTATION(#5,'Reference','SweptSolid',(#21));\n"
+            "#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#25,#3));\n"
+            "#30=IFCOPENINGELEMENT('0000000000000000000030',$,'Op',$,$,#44,#26,$,.OPENING.);\n"
+            "#31=IFCRELVOIDSELEMENT('0000000000000000000031',$,$,$,#40,#30);\n",
             "empty_representation",
         ),
         (
@@ -310,6 +340,8 @@ def test_issue_154_opening_empty_pds_inherited_and_broken_refs():
             g = model.prepare_geometry(
                 slopifc.GeometryOptions(diagnostics="best_effort", diagnostic_capacity=16)
             )
+            # Best-effort host must remain completely uncut (12 triangles, never subtracting Reference or PresentationLayerAssignment).
+            assert len(g.instance_mesh(0).triangles) == 12
             details = [(r["reason"], r["detail"]) for r in g.report["records"]]
             assert ("opening_fallback", expected_detail) in details, details
             assert g.products.opening_fallbacks >= 1

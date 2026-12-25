@@ -1247,15 +1247,26 @@ const Cutting = struct {
         var probe = std.heap.ArenaAllocator.init(self.budget.scratch);
         defer probe.deinit();
         for (openings.items, 0..) |opening, i| {
-            if (geom.is_non_cutting_opening(self.file, opening)) {
-                if (i < met.len) met[i] = true;
-                continue;
+            var skip_issues: Issues = .{};
+            switch (geom.classify_opening(self.file, opening, &skip_issues)) {
+                .none => {},
+                .silent => {
+                    if (i < met.len) met[i] = true;
+                    continue;
+                },
+                .with_issues => {
+                    if (i < met.len) met[i] = true;
+                    if (self.issues) |dst| dst.merge(skip_issues);
+                    self.incomplete = true;
+                    continue;
+                },
             }
             _ = probe.reset(.free_all);
             const probe_a = probe.allocator();
             var observed: Issues = .{};
             const position = mapping.productPlacementReported(self.file, opening, &observed);
             const items = try mapping.openingItems(self.file, probe_a, opening, &observed);
+            const rep_incomplete = observed.incomplete();
             var reaches = false;
             for (items) |opening_item| {
                 const transform = Mat4.mul(to_host, Mat4.mul(position, opening_item.transform));
@@ -1274,7 +1285,7 @@ const Cutting = struct {
                 break;
             }
             if (!reaches) {
-                if ((i < direct or items.len == 0) and observed.incomplete()) {
+                if ((i < direct or rep_incomplete) and observed.incomplete()) {
                     if (i < met.len) met[i] = true;
                     if (self.issues) |dst| dst.merge(observed);
                     self.incomplete = true;
@@ -1610,15 +1621,26 @@ const Cutting = struct {
         var probe = std.heap.ArenaAllocator.init(self.budget.scratch);
         defer probe.deinit();
         for (openings.items, 0..) |opening, i| {
-            if (geom.is_non_cutting_opening(file, opening)) {
-                if (i < met.len) met[i] = true;
-                continue;
+            var skip_issues: Issues = .{};
+            switch (geom.classify_opening(file, opening, &skip_issues)) {
+                .none => {},
+                .silent => {
+                    if (i < met.len) met[i] = true;
+                    continue;
+                },
+                .with_issues => {
+                    if (i < met.len) met[i] = true;
+                    if (self.issues) |dst| dst.merge(skip_issues);
+                    self.incomplete = true;
+                    continue;
+                },
             }
             _ = probe.reset(.free_all);
             const probe_a = probe.allocator();
             var observed: Issues = .{};
             const position = mapping.productPlacementReported(file, opening, &observed);
             const items = try mapping.openingItems(file, probe_a, opening, &observed);
+            const rep_incomplete = observed.incomplete();
             // An opening shared with other parts may miss this one. Only its
             // bounds need to be trustworthy then.
             var reaches = false;
@@ -1695,9 +1717,9 @@ const Cutting = struct {
                 };
             }
             // It is reported when no item of the product loses anything.
-            // An inherited opening with no readable items cannot prove it misses
-            // this part, so its representation failure is still reported.
-            if (!reaches and ((i >= direct and items.len != 0) or !observed.incomplete())) continue;
+            // An inherited opening with malformed representation diagnostics
+            // cannot be silently ignored even when displaced from this part.
+            if (!reaches and ((i >= direct and !rep_incomplete) or !observed.incomplete())) continue;
             if (i < met.len) met[i] = true;
             if (observed.incomplete()) {
                 // A shell that is only inside out is cut nevertheless.
