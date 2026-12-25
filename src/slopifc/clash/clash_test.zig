@@ -4741,3 +4741,131 @@ test "curved open sheet on curved vault, doubly-curved dome, and cladding rails 
         }
     }
 }
+
+test "PR #344 review regressions: cancelling BVH bounds, cyclic vertex witness/depth invariance, and 1024-component linear work (#332)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ident = t.Transform{ .cols = .{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } }, .offset = @splat(0) };
+
+    const runOne = struct {
+        fn run(al: std.mem.Allocator, sh: t.Mesh, xf: t.Transform, ht: f64, flags: u32, sw: bool) !engine.Result {
+            var p = product(if (sw) 2 else 1, 0);
+            p.origin = @splat(0);
+            p.matrix = xf;
+            var q = product(if (sw) 1 else 2, 0);
+            q.origin = @splat(0);
+            q.geometry = 1;
+            var ctrl = t.Control{ .req = .{ .flags = flags, .hard_tolerance_m = ht, .clearance_m = 0.1 } };
+            return engine.run(al, std.testing.allocator, .{ .meshes = &.{ sh, mesh }, .products = &.{ p, q }, .excluded = .{} }, &ctrl);
+        }
+    }.run;
+
+    // 1. Finding 1: Transformed BVH node bounds cancellation at M = 100k, 4194304, 16777216
+    //    must never drop hard clashes at h - 1e-12 or h, nor flip combined mode to clearance.
+    for ([_]f64{ 100_000, 4_194_304, 16_777_216 }) |m| {
+        const h: f64 = if (m == 4_194_304) 0.05 else 0.06;
+        const dx: f64 = if (m == 16_777_216) 1.0 else 0.25;
+        var s = MeshBuilder{ .a = a };
+        for (0..33) |j| {
+            const y = 0.25 + @as(f64, @floatFromInt(j)) / 64.0;
+            try s.vertex(.{ m - dx, m, y });
+            try s.vertex(.{ m, m, y });
+            const u: u32 = @intCast(j * 2);
+            if (j > 0) try s.quad(u - 2, u, u + 1, u - 1);
+        }
+        const xf = t.Transform{
+            .cols = .{ .{ 1, 0, 1 }, .{ 0, 0, -1 }, .{ 0, 1, 0 } },
+            .offset = .{ 0.5 - m, 0, h },
+        };
+        for ([_]f64{ h - 1e-8, h - 1e-12, h, h + 1e-12 }) |ht| {
+            const expect_hard = ht <= h;
+            for ([_]struct { flags: u32, sw: bool }{
+                .{ .flags = 1, .sw = false },
+                .{ .flags = 33, .sw = true },
+                .{ .flags = 3, .sw = true },
+            }) |cfg| {
+                const res = try runOne(a, s.mesh(), xf, ht, cfg.flags, cfg.sw);
+                if (expect_hard) {
+                    try std.testing.expectEqual(@as(usize, 1), res.rows.len);
+                    try std.testing.expect(res.rows[0].kind == .hard);
+                    try std.testing.expectApproxEqAbs(h, res.rows[0].penetration_depth_m, 1e-9);
+                } else if (cfg.flags == 3) {
+                    try std.testing.expectEqual(@as(usize, 1), res.rows.len);
+                    try std.testing.expect(res.rows[0].kind == .clearance);
+                    try std.testing.expectEqual(@as(f64, 0), res.rows[0].penetration_depth_m);
+                } else {
+                    try std.testing.expectEqual(@as(usize, 0), res.rows.len);
+                }
+            }
+        }
+    }
+
+    // 2. Finding 3: Cyclic vertex rotation must preserve both exact depth and contact point.
+    for ([_]f64{ 0.03125, 0.0312505 }) |hi| {
+        const hf: f32 = @floatCast(hi);
+        const h_exact: f64 = @as(f64, hf);
+        var ref_depth: f64 = 0;
+        var ref_cp: t.V = @splat(0);
+        for (0..3) |order| {
+            var s = MeshBuilder{ .a = a };
+            const vs = [_]t.V{
+                .{ 0.25, 0.625, 0.03125 },
+                .{ 0.5, 0.875, hi },
+                .{ -0.25, 0.625, 0.03125 },
+            };
+            for (0..3) |i| try s.vertex(vs[(i + order) % 3]);
+            try s.tri(0, 1, 2);
+
+            const r_low = try runOne(a, s.mesh(), ident, 0.001, 1, false);
+            try std.testing.expectEqual(@as(usize, 1), r_low.rows.len);
+            try std.testing.expectApproxEqAbs(h_exact, r_low.rows[0].penetration_depth_m, 1e-12);
+            if (order == 0) {
+                ref_depth = r_low.rows[0].penetration_depth_m;
+                ref_cp = r_low.rows[0].contact_point;
+            } else {
+                try std.testing.expectEqual(ref_depth, r_low.rows[0].penetration_depth_m);
+                try std.testing.expectEqual(ref_cp, r_low.rows[0].contact_point);
+            }
+            const r_sw = try runOne(a, s.mesh(), ident, 0.001, 1, true);
+            try std.testing.expectEqual(@as(usize, 1), r_sw.rows.len);
+            try std.testing.expectEqual(ref_depth, r_sw.rows[0].penetration_depth_m);
+            try std.testing.expectEqual(ref_cp, r_sw.rows[0].contact_point);
+
+            const r_below = try runOne(a, s.mesh(), ident, h_exact - 1e-12, 1, false);
+            try std.testing.expectEqual(@as(usize, 1), r_below.rows.len);
+            const r_at = try runOne(a, s.mesh(), ident, h_exact, 1, false);
+            try std.testing.expectEqual(@as(usize, 1), r_at.rows.len);
+            const r_above = try runOne(a, s.mesh(), ident, h_exact + 1e-12, 1, false);
+            try std.testing.expectEqual(@as(usize, 0), r_above.rows.len);
+        }
+    }
+
+    // 3. Finding 4: Multi-component open mesh (1,024 components x 64 tris = 65,536 tris)
+    //    must scale linearly without quadratic whole-mesh BVH rescans or WorkBudget overflow.
+    {
+        var work_64: u64 = 0;
+        var work_1024: u64 = 0;
+        for ([_]usize{ 64, 1024 }) |count| {
+            var s = MeshBuilder{ .a = a };
+            for (0..count) |i| {
+                const z = 0.1 + 0.3 * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(count));
+                const k: u32 = @intCast(i * 66);
+                for (0..33) |j| {
+                    const x = 0.25 + @as(f64, @floatFromInt(j)) / 64.0;
+                    try s.vertex(.{ x, 0.375, z });
+                    try s.vertex(.{ x, 0.625, z });
+                    const u: u32 = k + @as(u32, @intCast(j * 2));
+                    if (j > 0) try s.quad(u - 2, u, u + 1, u - 1);
+                }
+            }
+            const res = try runOne(a, s.mesh(), ident, 0.001, 33, false);
+            try std.testing.expectEqual(@as(usize, 1), res.rows.len);
+            try std.testing.expect(res.rows[0].containment);
+            try std.testing.expect(res.rows[0].penetration_depth_m > 0.39 and res.rows[0].penetration_depth_m < 0.405);
+            if (count == 64) work_64 = res.work else work_1024 = res.work;
+        }
+        try std.testing.expect(work_1024 < 6_000_000);
+        try std.testing.expect(work_1024 < work_64 * 20);
+    }
+}

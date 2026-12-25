@@ -6933,6 +6933,61 @@ fn projectTriToPlane(tr: Tri, plane_pt: V, plane_n: V) Tri {
     };
 }
 
+/// Guaranteed conservative upper bound on `dist(p, tr)` independent of
+/// triangle aspect ratio or normal cancellation. Reconstructs every candidate
+/// point directly as a convex combination `u*A + v*B + w*C` (`u,v,w >= 0`,
+/// `u + v + w = 1`) of the face vertices so `q` always lies on `tr` up to
+/// a few ULPs, then adds a conservative IEEE-754 rounding margin.
+noinline fn upperBoundDistToFace(p: V, tr: Tri) f64 {
+    const a = tr[0];
+    const b = tr[1];
+    const c = tr[2];
+    const face_mag = @max(@max(@reduce(.Max, @abs(a)), @reduce(.Max, @abs(b))), @reduce(.Max, @abs(c)));
+    const p_mag = @reduce(.Max, @abs(p));
+    const pad = 64.0 * std.math.floatEps(f64) * @max(@max(face_mag, p_mag), 1.0);
+
+    var best_sq = t.inf;
+    // 1. Edges and vertices via direct convex combinations `(1 - t)*v0 + t*v1`.
+    inline for (0..3) |i| {
+        const v0 = tr[i];
+        const v1 = tr[(i + 1) % 3];
+        const d = v1 - v0;
+        const dd = dot(d, d);
+        var frac: f64 = 0.0;
+        if (dd > 0 and std.math.isFinite(dd)) {
+            const raw = dot(p - v0, d) / dd;
+            if (std.math.isFinite(raw)) frac = clamp(raw);
+        }
+        const q = scale(v0, 1.0 - frac) + scale(v1, frac);
+        const diff = q - p;
+        const sq = dot(diff, diff);
+        if (sq < best_sq) best_sq = sq;
+    }
+    // 2. Interior projection via 2x2 Gram solve, accepted only inside the simplex
+    //    and reconstructed directly as `u*A + v*B + w*C` with `u, v, w >= 0`.
+    const e0 = b - a;
+    const e1 = c - a;
+    const d00 = dot(e0, e0);
+    const d01 = dot(e0, e1);
+    const d11 = dot(e1, e1);
+    const det = d00 * d11 - d01 * d01;
+    if (det > 0 and std.math.isFinite(det)) {
+        const r = p - a;
+        const r0 = dot(r, e0);
+        const r1 = dot(r, e1);
+        const v = (d11 * r0 - d01 * r1) / det;
+        const w = (d00 * r1 - d01 * r0) / det;
+        if (std.math.isFinite(v) and std.math.isFinite(w) and v >= 0.0 and w >= 0.0 and v + w <= 1.0) {
+            const u = @max(0.0, 1.0 - v - w);
+            const q = scale(a, u) + scale(b, v) + scale(c, w);
+            const diff = q - p;
+            const sq = dot(diff, diff);
+            if (sq < best_sq) best_sq = sq;
+        }
+    }
+    return @sqrt(best_sq) + pad;
+}
+
 const OpenFaceCache = struct {
     const cap_faces = 8;
     faces: [cap_faces]Tri = undefined,
@@ -6979,25 +7034,12 @@ const OpenFaceCache = struct {
         self.tis[0] = ti;
     }
 
-    fn prunesPoint(self: *OpenFaceCache, p: V, limit_sq: f64) bool {
-        if (limit_sq <= 0) return false;
-        for (0..self.len) |i| {
-            const d = closestPoint(p, self.faces[i]) - p;
-            if (dot(d, d) <= limit_sq) {
-                self.promote(i);
-                return true;
-            }
-        }
-        return false;
-    }
-
-    fn prunesTri(self: *OpenFaceCache, tr: Tri, limit_sq: f64) bool {
-        if (limit_sq <= 0) return false;
+    fn prunesTri(self: *OpenFaceCache, tr: Tri, limit: f64) bool {
+        if (limit <= 0) return false;
         outer: for (0..self.len) |i| {
             const f = self.faces[i];
             inline for (0..3) |k| {
-                const d = closestPoint(tr[k], f) - tr[k];
-                if (dot(d, d) > limit_sq) continue :outer;
+                if (upperBoundDistToFace(tr[k], f) > limit) continue :outer;
             }
             self.promote(i);
             return true;
@@ -7005,8 +7047,8 @@ const OpenFaceCache = struct {
         return false;
     }
 
-    fn prunesBox(self: *OpenFaceCache, b: Box, limit_sq: f64) bool {
-        if (limit_sq <= 0 or self.len == 0) return false;
+    fn prunesBox(self: *OpenFaceCache, b: Box, limit: f64) bool {
+        if (limit <= 0 or self.len == 0) return false;
         const c = b.center();
         const lo: [3]f64 = b.lo;
         const hi: [3]f64 = b.hi;
@@ -7014,16 +7056,14 @@ const OpenFaceCache = struct {
         const check_n = @min(self.len, 3);
         outer: for (0..check_n) |i| {
             const f = self.faces[i];
-            const dc = closestPoint(c, f) - c;
-            if (dot(dc, dc) > limit_sq) continue;
+            if (upperBoundDistToFace(c, f) > limit) continue;
             inline for (0..8) |ci| {
                 const corner: V = .{
                     if ((ci & 1) != 0) hi[0] else lo[0],
                     if ((ci & 2) != 0) hi[1] else lo[1],
                     if ((ci & 4) != 0) hi[2] else lo[2],
                 };
-                const d = closestPoint(corner, f) - corner;
-                if (dot(d, d) > limit_sq) continue :outer;
+                if (upperBoundDistToFace(corner, f) > limit) continue :outer;
             }
             self.promote(i);
             return true;
@@ -7031,23 +7071,22 @@ const OpenFaceCache = struct {
         return false;
     }
 
-    fn nearestToPoint(self: *const OpenFaceCache, p: V) struct { found: bool, dist_sq: f64, face: Tri, ti: u32 } {
-        var best_sq = t.inf;
+    fn nearestToPoint(self: *const OpenFaceCache, p: V) struct { found: bool, dist: f64, face: Tri, ti: u32 } {
+        var best_d = t.inf;
         var best_idx: usize = 0;
         var found = false;
         for (0..self.len) |i| {
-            const d = closestPoint(p, self.faces[i]) - p;
-            const sq = dot(d, d);
-            if (sq < best_sq) {
-                best_sq = sq;
+            const d = upperBoundDistToFace(p, self.faces[i]);
+            if (d < best_d) {
+                best_d = d;
                 best_idx = i;
                 found = true;
             }
         }
         return if (found)
-            .{ .found = true, .dist_sq = best_sq, .face = self.faces[best_idx], .ti = self.tis[best_idx] }
+            .{ .found = true, .dist = best_d, .face = self.faces[best_idx], .ti = self.tis[best_idx] }
         else
-            .{ .found = false, .dist_sq = t.inf, .face = undefined, .ti = 0 };
+            .{ .found = false, .dist = t.inf, .face = undefined, .ti = 0 };
     }
 };
 
@@ -7288,9 +7327,6 @@ noinline fn maxOpenComponentDepth(
             const m = @max(@reduce(.Max, @abs(b.lo)), @reduce(.Max, @abs(b.hi)));
             return 64.0 * std.math.floatEps(f64) * @max(m, 1.0);
         }
-        inline fn fromPoint(p: V) f64 {
-            return 64.0 * std.math.floatEps(f64) * @max(@reduce(.Max, @abs(p)), 1.0);
-        }
     };
 
     const samplePoint = struct {
@@ -7316,15 +7352,18 @@ noinline fn maxOpenComponentDepth(
         }
     }.run;
 
-    // For small open components, sample all unique vertices up front to seed `best`
-    // immediately; for larger components with a BVH, rely on BVH-pruned triangles
-    // + face-cache pruning to avoid thousands of exterior ray casts.
-    if (s.tree == null or comp.vert_count <= 64) {
+    // Whole-mesh BVH traversal is only used when this component dominates the
+    // mesh (single-component open mesh or >= half of all triangles), avoiding
+    // quadratic O(K * N) rescans on multi-component open meshes.
+    const use_bvh = s.tree != null and comp.tri_count >= 32 and
+        (s_comps.items.len == 1 or @as(usize, comp.tri_count) * 2 >= s.mesh.indices.len / 3);
+
+    // Sample all unique vertices up front (with full per-vertex tick accounting
+    // and zero cache-skipping so vertex order never shifts witnesses or depth)
+    // whenever not using the large-component BVH path.
+    if (!use_bvh or comp.vert_count <= 64) {
         for (s_comps.unique_verts[comp.first_vert..][0..comp.vert_count]) |lv| {
-            const w = s.m.apply(lv);
-            const lim = pruneLimit.run(best, hard_tol, stop_on_any_hit, w) - coordPad.fromPoint(w);
-            if (lim > 0 and face_cache.prunesPoint(w, lim * lim)) continue;
-            try samplePoint(w, null, null, other, ob, hard_tol, &best, hit_box, &face_cache, c);
+            try samplePoint(s.m.apply(lv), null, null, other, ob, hard_tol, &best, hit_box, &face_cache, c);
             if (stop_on_any_hit and best > eps) return best;
         }
     }
@@ -7349,7 +7388,9 @@ noinline fn maxOpenComponentDepth(
             cache: *OpenFaceCache,
             ctrl: *t.Control,
         ) !CoverResult {
-            const rpad = coordPad.fromTri(tr);
+            // 4x `coordPad.fromTri` covers up to `max_splits = 16` sequential
+            // `clipCoverPoly` edge clips at large world coordinates (e.g. 1e5 m).
+            const rpad = 4.0 * coordPad.fromTri(tr);
             const tri_band = exactBand.fromTri(tr, h_tol);
             var polys: [24]CoverPoly = undefined;
             polys[0] = .{
@@ -7378,26 +7419,25 @@ noinline fn maxOpenComponentDepth(
                 try ctrl.tick();
                 var safe_lim = pruneLimit.fromBand(best_ptr.*, h_tol, any_hit, tri_band) - rpad;
                 if (safe_lim <= 0) return .unresolved;
-                var safe_lim_sq = safe_lim * safe_lim;
 
-                // Check poly against its assigned face.
-                var max_d_sq: f64 = -1;
-                var min_d_sq: f64 = t.inf;
+                // Check poly against its assigned face using the aspect-ratio-independent
+                // convex-combination upper bound `upperBoundDistToFace`.
+                var max_d: f64 = -1;
+                var min_d: f64 = t.inf;
                 var worst_idx: usize = 0;
                 var best_idx: usize = 0;
                 for (0..poly.len) |vi| {
-                    const dv = closestPoint(poly.verts[vi], poly.face) - poly.verts[vi];
-                    const sq = dot(dv, dv);
-                    if (sq > max_d_sq) {
-                        max_d_sq = sq;
+                    const d = upperBoundDistToFace(poly.verts[vi], poly.face);
+                    if (d > max_d) {
+                        max_d = d;
                         worst_idx = vi;
                     }
-                    if (sq < min_d_sq) {
-                        min_d_sq = sq;
+                    if (d < min_d) {
+                        min_d = d;
                         best_idx = vi;
                     }
                 }
-                if (max_d_sq <= safe_lim_sq) continue;
+                if (max_d <= safe_lim) continue;
 
                 // Check if any already-known local face covers the entire polygon.
                 var covered_by_known = false;
@@ -7405,8 +7445,7 @@ noinline fn maxOpenComponentDepth(
                     if (local_tis[fi] == poly.tri_idx) continue;
                     var ok = true;
                     for (0..poly.len) |vi| {
-                        const dv = closestPoint(poly.verts[vi], local_faces[fi]) - poly.verts[vi];
-                        if (dot(dv, dv) > safe_lim_sq) {
+                        if (upperBoundDistToFace(poly.verts[vi], local_faces[fi]) > safe_lim) {
                             ok = false;
                             break;
                         }
@@ -7426,13 +7465,12 @@ noinline fn maxOpenComponentDepth(
                 var found_f2 = false;
 
                 // Try local faces and global face cache for `v_worst` before a BVH query.
-                var best_f2_sq = safe_lim_sq;
+                var best_f2_d = safe_lim;
                 for (0..n_local) |fi| {
                     if (local_tis[fi] == poly.tri_idx) continue;
-                    const dv = closestPoint(v_worst, local_faces[fi]) - v_worst;
-                    const sq = dot(dv, dv);
-                    if (sq <= best_f2_sq) {
-                        best_f2_sq = sq;
+                    const d = upperBoundDistToFace(v_worst, local_faces[fi]);
+                    if (d <= best_f2_d) {
+                        best_f2_d = d;
                         f2 = local_faces[fi];
                         ti2 = local_tis[fi];
                         found_f2 = true;
@@ -7441,10 +7479,9 @@ noinline fn maxOpenComponentDepth(
                 if (!found_f2) {
                     for (0..cache.len) |ci| {
                         if (cache.tis[ci] == poly.tri_idx) continue;
-                        const dv = closestPoint(v_worst, cache.faces[ci]) - v_worst;
-                        const sq = dot(dv, dv);
-                        if (sq <= best_f2_sq) {
-                            best_f2_sq = sq;
+                        const d = upperBoundDistToFace(v_worst, cache.faces[ci]);
+                        if (d <= best_f2_d) {
+                            best_f2_d = d;
                             f2 = cache.faces[ci];
                             ti2 = cache.tis[ci];
                             found_f2 = true;
@@ -7467,7 +7504,8 @@ noinline fn maxOpenComponentDepth(
                             n_local += 1;
                         }
                     }
-                    if (sd_w.dist > safe_lim) {
+                    const ub_w = upperBoundDistToFace(v_worst, fw);
+                    if (sd_w.dist > safe_lim or ub_w > safe_lim) {
                         // Either v_worst is OUTSIDE other (tr crosses boundary!), OR v_worst is
                         // a genuinely deeper interior witness that raises `best`.
                         if (!box_ob.contains(Box.point(v_worst))) return .exterior_vertex;
@@ -7487,9 +7525,8 @@ noinline fn maxOpenComponentDepth(
                         }
                         safe_lim = pruneLimit.fromBand(best_ptr.*, h_tol, any_hit, tri_band) - rpad;
                         if (safe_lim <= 0) return .unresolved;
-                        safe_lim_sq = safe_lim * safe_lim;
-                        if (max_d_sq <= safe_lim_sq) continue;
-                        if (sd_w.dist > safe_lim) return .unresolved;
+                        if (max_d <= safe_lim) continue;
+                        if (ub_w > safe_lim) return .unresolved;
                     }
                     f2 = fw;
                     ti2 = sd_w.tri_idx;
@@ -7639,7 +7676,9 @@ noinline fn maxOpenComponentDepth(
                 if (ax_bound <= eps) return;
                 tri_cap = @min(tri_cap, ax_bound);
             }
-            const rpad = coordPad.fromTri(tr);
+            // 4x `coordPad.fromTri` covers up to `max_splits = 16` sequential
+            // `clipCoverPoly` edge clips at large world coordinates (e.g. 1e5 m).
+            const rpad = 4.0 * coordPad.fromTri(tr);
             const tri_band = exactBand.fromTri(tr, h_tol);
             const init_lim = pruneLimit.fromBand(best_ptr.*, h_tol, any_hit, tri_band);
             if (h_tol > 0 and best_ptr.* < h_tol and tri_cap + tri_band < h_tol) return;
@@ -7648,7 +7687,7 @@ noinline fn maxOpenComponentDepth(
                 if (tri_cap <= best_ptr.* + tri_mg) return;
             }
             // Zero-BVH fast reject against cached closed faces.
-            if (init_lim > rpad and cache.prunesTri(tr, (init_lim - rpad) * (init_lim - rpad))) return;
+            if (init_lim > rpad and cache.prunesTri(tr, init_lim - rpad)) return;
 
             const t0: [3]f64 = tr[0];
             const t1: [3]f64 = tr[1];
@@ -7706,11 +7745,8 @@ noinline fn maxOpenComponentDepth(
                                 const n_kids = splitTriByPlane(tr, hit_face[0], n_f, &kids, &cuts);
                                 if (n_kids > 0) {
                                     for (cuts) |cp| {
-                                        const lim_c = pruneLimit.run(best_ptr.*, h_tol, any_hit, cp) - coordPad.fromPoint(cp);
-                                        if (!(lim_c > 0 and cache.prunesPoint(cp, lim_c * lim_c))) {
-                                            try samplePoint(cp, null, root_tr, oth, box_ob, h_tol, best_ptr, hbox, cache, ctrl);
-                                            if (any_hit and best_ptr.* > eps) return;
-                                        }
+                                        try samplePoint(cp, null, root_tr, oth, box_ob, h_tol, best_ptr, hbox, cache, ctrl);
+                                        if (any_hit and best_ptr.* > eps) return;
                                     }
                                     for (kids[0..n_kids]) |kid| {
                                         try run(a, q, kid, root_tr, oth, box_ob, cap_val, h_tol, any_hit, best_ptr, hbox, cache, seed_buf, ctrl, split_budget - 1, allow_coplanar_strip);
@@ -7732,17 +7768,17 @@ noinline fn maxOpenComponentDepth(
                             hbox.* = hbox.join(Box.point(center));
                             if (any_hit) return;
                         }
-                        upper = @min(sd.dist + radius, tri_cap);
+                        const sd_ub = if (sd.face) |f| upperBoundDistToFace(center, f) else sd.dist;
+                        upper = @min(sd_ub + radius, tri_cap);
                         if (sd.face) |face| {
-                            // 1. Fast 0-BVH single-face convex upper bound first.
-                            var single_max_sq: f64 = 0;
+                            // 1. Fast 0-BVH single-face convex upper bound first (aspect-ratio-independent).
+                            var single_max: f64 = 0;
                             inline for (0..3) |k| {
-                                const df = closestPoint(tr[k], face) - tr[k];
-                                single_max_sq = @max(single_max_sq, dot(df, df));
+                                single_max = @max(single_max, upperBoundDistToFace(tr[k], face));
                             }
-                            upper = @min(upper, @sqrt(single_max_sq));
+                            upper = @min(upper, single_max);
                             const cur_lim = pruneLimit.fromBand(best_ptr.*, h_tol, any_hit, tri_band);
-                            if (upper + rpad <= cur_lim) return;
+                            if (upper <= cur_lim) return;
 
                             // 2. Exact multi-face convex polygon cover certificate:
                             //    partitions `tr` across curved facet seams in O(facets)
@@ -7761,11 +7797,8 @@ noinline fn maxOpenComponentDepth(
                                                 const n_kids = splitTriByPlane(tr, hit_face[0], n_f, &kids, &cuts);
                                                 if (n_kids > 0) {
                                                     for (cuts) |cp| {
-                                                        const lim_c = pruneLimit.run(best_ptr.*, h_tol, any_hit, cp) - coordPad.fromPoint(cp);
-                                                        if (!(lim_c > 0 and cache.prunesPoint(cp, lim_c * lim_c))) {
-                                                            try samplePoint(cp, null, root_tr, oth, box_ob, h_tol, best_ptr, hbox, cache, ctrl);
-                                                            if (any_hit and best_ptr.* > eps) return;
-                                                        }
+                                                        try samplePoint(cp, null, root_tr, oth, box_ob, h_tol, best_ptr, hbox, cache, ctrl);
+                                                        if (any_hit and best_ptr.* > eps) return;
                                                     }
                                                     for (kids[0..n_kids]) |kid| {
                                                         try run(a, q, kid, root_tr, oth, box_ob, tri_cap, h_tol, any_hit, best_ptr, hbox, cache, seed_buf, ctrl, split_budget - 1, allow_coplanar_strip);
@@ -7854,11 +7887,8 @@ noinline fn maxOpenComponentDepth(
                                             const n_kids = splitTriByPlane(tr, hit_face[0], n_f, &kids, &cuts);
                                             if (n_kids > 0) {
                                                 for (cuts) |cp| {
-                                                    const lim_c = pruneLimit.run(best_ptr.*, h_tol, any_hit, cp) - coordPad.fromPoint(cp);
-                                                    if (!(lim_c > 0 and cache.prunesPoint(cp, lim_c * lim_c))) {
-                                                        try samplePoint(cp, null, root_tr, oth, box_ob, h_tol, best_ptr, hbox, cache, ctrl);
-                                                        if (any_hit and best_ptr.* > eps) return;
-                                                    }
+                                                    try samplePoint(cp, null, root_tr, oth, box_ob, h_tol, best_ptr, hbox, cache, ctrl);
+                                                    if (any_hit and best_ptr.* > eps) return;
                                                 }
                                                 for (kids[0..n_kids]) |kid| {
                                                     try run(a, q, kid, root_tr, oth, box_ob, cap_val, h_tol, any_hit, best_ptr, hbox, cache, seed_buf, ctrl, split_budget - 1, allow_coplanar_strip);
@@ -7966,11 +7996,8 @@ noinline fn maxOpenComponentDepth(
                             const n_kids = splitTriByPlane(tr, hit_face[0], n_f, &kids, &cuts);
                             if (n_kids > 0) {
                                 for (cuts) |cp| {
-                                    const lim_c = pruneLimit.run(best_ptr.*, h_tol, any_hit, cp) - coordPad.fromPoint(cp);
-                                    if (!(lim_c > 0 and cache.prunesPoint(cp, lim_c * lim_c))) {
-                                        try samplePoint(cp, null, root_tr, oth, box_ob, h_tol, best_ptr, hbox, cache, ctrl);
-                                        if (any_hit and best_ptr.* > eps) return;
-                                    }
+                                    try samplePoint(cp, null, root_tr, oth, box_ob, h_tol, best_ptr, hbox, cache, ctrl);
+                                    if (any_hit and best_ptr.* > eps) return;
                                 }
                                 for (kids[0..n_kids]) |kid| {
                                     try run(a, q, kid, root_tr, oth, box_ob, tri_cap, h_tol, any_hit, best_ptr, hbox, cache, seed_buf, ctrl, split_budget - 1, allow_coplanar_strip);
@@ -7993,12 +8020,11 @@ noinline fn maxOpenComponentDepth(
                     if (sd.face) |f| cache.add(f, sd.tri_idx);
                     upper = @min(radius - sd.dist, tri_cap);
                     if (sd.face) |face| {
-                        var face_max_sq: f64 = 0;
+                        var face_max: f64 = 0;
                         inline for (0..3) |k| {
-                            const df = closestPoint(tr[k], face) - tr[k];
-                            face_max_sq = @max(face_max_sq, dot(df, df));
+                            face_max = @max(face_max, upperBoundDistToFace(tr[k], face));
                         }
-                        upper = @min(upper, @sqrt(face_max_sq));
+                        upper = @min(upper, face_max);
                     }
                 }
             } else {
@@ -8017,11 +8043,8 @@ noinline fn maxOpenComponentDepth(
                             const n_kids = splitTriByPlane(tr, hit_face[0], n_f, &kids, &cuts);
                             if (n_kids > 0) {
                                 for (cuts) |cp| {
-                                    const lim_c = pruneLimit.run(best_ptr.*, h_tol, any_hit, cp) - coordPad.fromPoint(cp);
-                                    if (!(lim_c > 0 and cache.prunesPoint(cp, lim_c * lim_c))) {
-                                        try samplePoint(cp, null, root_tr, oth, box_ob, h_tol, best_ptr, hbox, cache, ctrl);
-                                        if (any_hit and best_ptr.* > eps) return;
-                                    }
+                                    try samplePoint(cp, null, root_tr, oth, box_ob, h_tol, best_ptr, hbox, cache, ctrl);
+                                    if (any_hit and best_ptr.* > eps) return;
                                 }
                                 for (kids[0..n_kids]) |kid| {
                                     try run(a, q, kid, root_tr, oth, box_ob, tri_cap, h_tol, any_hit, best_ptr, hbox, cache, seed_buf, ctrl, split_budget - 1, allow_coplanar_strip);
@@ -8083,22 +8106,18 @@ noinline fn maxOpenComponentDepth(
             const rpad = coordPad.fromTri(tr);
             const cur_lim = pruneLimit.fromBand(best_ptr.*, h_tol, any_hit, tri_band);
             if (tri_cap + rpad <= cur_lim) return;
-            if (cur_lim > rpad and cache.prunesTri(tr, (cur_lim - rpad) * (cur_lim - rpad))) return;
+            if (cur_lim > rpad and cache.prunesTri(tr, cur_lim - rpad)) return;
 
             if (small_comp) {
-                const cp = closestPoint(box_ob_center, tr);
-                const lim_c = pruneLimit.run(best_ptr.*, h_tol, any_hit, cp) - coordPad.fromPoint(cp);
-                if (!(lim_c > 0 and cache.prunesPoint(cp, lim_c * lim_c))) {
-                    try samplePoint(cp, null, tr, oth, box_ob, h_tol, best_ptr, hbox, cache, ctrl);
-                    if (any_hit and best_ptr.* > eps) return;
-                }
+                try samplePoint(closestPoint(box_ob_center, tr), null, tr, oth, box_ob, h_tol, best_ptr, hbox, cache, ctrl);
+                if (any_hit and best_ptr.* > eps) return;
             }
             try EvalPush.run(a, q, tr, tr, oth, box_ob, tri_cap, h_tol, any_hit, best_ptr, hbox, cache, seed_buf, ctrl, 6, true);
         }
     }.run;
 
     const small_comp = comp.tri_count <= 32;
-    if (s.tree != null and comp.tri_count >= 32) {
+    if (use_bvh) {
         const tree = s.tree.?;
         const has_dups = tree.has_dups;
         var seen_open: std.AutoHashMapUnmanaged(u32, void) = .{};
@@ -8111,7 +8130,17 @@ noinline fn maxOpenComponentDepth(
             sp -= 1;
             const id = todo[sp];
             try c.tick();
-            const nb = s.bounds(id);
+            // Pad transformed BVH node bounds conservatively for worst-case f64
+            // cancellation in `treeTransform().bounds(local)` so large-offset
+            // shearing/cancelling placements never clip a surviving vertex.
+            const nb_loc = s.local(id);
+            const nb_raw = s.treeTransform().bounds(nb_loc);
+            const nb_mag = transformWorldMag(s.treeTransform(), nb_loc);
+            const nb_err = 64.0 * std.math.floatEps(f64) * nb_mag;
+            const nb = Box{
+                .lo = nb_raw.lo - @as(V, @splat(nb_err)),
+                .hi = nb_raw.hi + @as(V, @splat(nb_err)),
+            };
             if (nb.distance(ob) > 0) continue;
             var node_cap = cap;
             inline for (0..3) |ax| {
@@ -8124,8 +8153,8 @@ noinline fn maxOpenComponentDepth(
             }
             if (node_cap <= eps) continue;
             const nb_center = nb.center();
-            const npad = coordPad.fromBox(nb);
-            const nband = exactBand.fromBox(nb, hard_tol);
+            const npad = @max(nb_err, coordPad.fromBox(nb));
+            const nband = exactBand.fromMag(@max(nb_mag, @max(@reduce(.Max, @abs(nb.lo)), @reduce(.Max, @abs(nb.hi)))), hard_tol);
             const nlim = pruneLimit.fromBand(best, hard_tol, stop_on_any_hit, nband);
             if (hard_tol > 0 and best < hard_tol and node_cap + nband < hard_tol) continue;
             if (node_cap + npad <= nlim) continue;
@@ -8133,12 +8162,12 @@ noinline fn maxOpenComponentDepth(
             const n = s.count(id);
             if (n == 0) {
                 const safe_nlim = nlim - npad;
-                if (safe_nlim > 0 and face_cache.prunesBox(nb, safe_nlim * safe_nlim)) continue;
+                if (safe_nlim > 0 and face_cache.prunesBox(nb, safe_nlim)) continue;
                 // Node-level exterior ball & face-cache seeding check on large trees.
                 const half_diag = nb.hi - nb_center;
                 const nR = @sqrt(dot(half_diag, half_diag));
                 const near_c = face_cache.nearestToPoint(nb_center);
-                const cache_far = !near_c.found or near_c.dist_sq > (nR + @max(safe_nlim, 0.0)) * (nR + @max(safe_nlim, 0.0));
+                const cache_far = !near_c.found or near_c.dist > nR + @max(safe_nlim, 0.0);
                 if (cache_far) {
                     const sd_n = try surfaceDistanceWithFace(other, nb_center, c);
                     if (sd_n.face) |fn_face| face_cache.add(fn_face, sd_n.tri_idx);
@@ -8147,8 +8176,10 @@ noinline fn maxOpenComponentDepth(
                         const pr_n = try ray(other, nb_center, c);
                         if (!pr_n.inside and !pr_n.grazed) continue;
                     } else if (safe_nlim > 0) {
-                        if (sd_n.dist + nR <= safe_nlim) continue;
-                        if (face_cache.prunesBox(nb, safe_nlim * safe_nlim)) continue;
+                        if (sd_n.face) |fn_face| {
+                            if (upperBoundDistToFace(nb_center, fn_face) + nR <= safe_nlim) continue;
+                        }
+                        if (face_cache.prunesBox(nb, safe_nlim)) continue;
                     }
                 }
                 const first = tree.nodes[id].first;
@@ -8395,4 +8426,83 @@ test "90-degree hollow elbow outer classification ignores all cavity triangles a
             }
         }
     }
+}
+
+test "upperBoundDistToFace is conservative on 100 km skinny faces and no-tree vertex scan charges linear work (PR #344 Findings 2 & 5)" {
+    // Finding 2: 100 km skinny faces where `closestPoint` underestimates due to
+    // normal cancellation must NEVER underestimate in `upperBoundDistToFace` or
+    // allow `OpenFaceCache.prunesTri` to unsoundly prune a deeper triangle.
+    const p: V = .{ 0, 0, 0 };
+    const a_vec: V = .{ 100_000, 80_000, 70_000 };
+    for ([_]f64{ 0.01, 0.02, 0.03, 0.04, 0.05, 0.1, 0.11, 0.12, 0.13, 0.14, 0.15, 0.16, 0.17, 0.18, 0.19, 0.2, 1, 10, 100 }) |d| {
+        const off: V = .{ -0.001, -0.002, -0.005 };
+        const m = t.Transform{
+            .cols = .{ scale(a_vec, -2), scale(a_vec, -0.9) + @as(V, .{ d, -d, d }), .{ 0, 0, 1 } },
+            .offset = a_vec + off,
+        };
+        const tr: Tri = .{ m.apply(.{ 0, 0, 0 }), m.apply(.{ 1, 0, 0 }), m.apply(.{ 0, 1, 0 }) };
+        const q128 = closestPointOnTri128(.{ 0, 0, 0 }, tr);
+        const exact: f64 = @floatCast(sqrt128(q128[0] * q128[0] + q128[1] * q128[1] + q128[2] * q128[2]));
+        const ub = upperBoundDistToFace(p, tr);
+        try std.testing.expect(ub >= exact);
+
+        const q_approx = closestPoint(p, tr);
+        const approx = @sqrt(dot(q_approx, q_approx));
+        const h = (approx + exact) * 0.5;
+        const lim = h - 1e-10 - 64.0 * std.math.floatEps(f64);
+        var cache = OpenFaceCache{};
+        cache.add(tr, 0);
+        if (exact > h) {
+            try std.testing.expect(!cache.prunesTri(.{ p, .{ 1e-6, 0, 0 }, .{ 0, 1e-6, 0 } }, lim));
+        }
+    }
+
+    // Also verify `clipCoverPoly` inward edge rounding at 1e5 m is strictly
+    // dominated by `4 * coordPad.fromTri`.
+    var poly: CoverPoly = .{ .len = 3, .verts = undefined, .face = undefined, .tri_idx = 0 };
+    poly.verts[0] = .{ 100_000, 100_000, 0 };
+    poly.verts[1] = .{ 100_003, 100_001, 0 };
+    poly.verts[2] = .{ 100_000, 100_002, 0 };
+    var neg: CoverPoly = undefined;
+    var pos: CoverPoly = undefined;
+    var cuts: [2]V = undefined;
+    var n_cuts: usize = 0;
+    const pad_1e5 = 4.0 * 64.0 * std.math.floatEps(f64) * 100_003.0;
+    for ([_]f64{ 1, 2 }) |dx| {
+        try std.testing.expect(clipCoverPoly(poly, .{ 100_000 + dx, 0, 0 }, .{ 1, 0, 0 }, undefined, 1, &neg, &pos, &cuts, &n_cuts));
+        const inward_err = @abs(cuts[0][1] - 100_000.0 - dx / 3.0);
+        try std.testing.expect(inward_err * 16.0 < pad_1e5);
+    }
+
+    // Finding 5: `tree == null` unique-vertex loop must charge per-vertex work
+    // (no cache-skip bypass) and honor `cancel_at_work`.
+    const cube_verts = [_]f32{ 0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 0, 0, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1 };
+    const cube_idx = [_]u32{ 0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7, 0, 1, 5, 0, 5, 4, 1, 2, 6, 1, 6, 5, 2, 3, 7, 2, 7, 6, 3, 0, 4, 3, 4, 7 };
+    const cube = t.Mesh{ .vertices = &cube_verts, .indices = &cube_idx, .stride = 3, .bounds = .{ .lo = @splat(0), .hi = @splat(1) } };
+    const ident = t.Transform{ .cols = .{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } }, .offset = @splat(0) };
+    const sh_cube = Shape{ .mesh = cube, .m = ident, .tree = null };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const al = arena.allocator();
+    const count: usize = 32_768; // 65,536 vertices
+    const verts = try al.alloc(f32, 6 * count);
+    const ids = try al.alloc(u32, 6 * (count - 1));
+    for (0..count) |i| {
+        const x: f32 = 0.25 + 0.125 * @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(count));
+        @memcpy(verts[i * 6 ..][0..6], &[_]f32{ x, 0.625, 0.03125, x, 0.75, 0.03125 });
+        const j: u32 = @intCast(i * 2);
+        if (i > 0) @memcpy(ids[(i - 1) * 6 ..][0..6], &[_]u32{ j - 2, j, j + 1, j - 2, j + 1, j - 1 });
+    }
+    const sheet = t.Mesh{ .vertices = verts, .indices = ids, .stride = 3, .bounds = .{ .lo = .{ 0.25, 0.625, 0.03125 }, .hi = .{ 0.375, 0.75, 0.03125 } } };
+    var cc = t.Control{ .req = .{} };
+    const comps = try buildComponents(al, std.testing.allocator, sheet, &cc);
+    var box = Box{};
+    var c = t.Control{ .req = .{} };
+    const depth = try maxOpenComponentDepth(al, .{ .mesh = sheet, .m = ident, .tree = null }, comps, comps.items[0], 0, sh_cube, cube.bounds, 0.03125, &box, &c, 0.001, false);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.03125), depth, 1e-9);
+    try std.testing.expect(c.work >= comps.items[0].vert_count);
+
+    var box_cancel = Box{};
+    var c_cancel = t.Control{ .req = .{ .cancel_at_work = 1000 } };
+    try std.testing.expectError(error.Cancelled, maxOpenComponentDepth(al, .{ .mesh = sheet, .m = ident, .tree = null }, comps, comps.items[0], 0, sh_cube, cube.bounds, 0.03125, &box_cancel, &c_cancel, 0.001, false));
 }

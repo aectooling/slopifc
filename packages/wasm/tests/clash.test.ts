@@ -1070,5 +1070,50 @@ ${pipe(10, 'A', a[0], a[1], '$')}${pipe(20, 'B', b[0], b[1], '#33')}ENDSEC;END-I
     expect(fwd.rows[0]!.contact_point[0]).toBeCloseTo(rev.rows[0]!.contact_point[0], 7)
     expect(fwd.rows[0]!.contact_point[1]).toBeCloseTo(rev.rows[0]!.contact_point[1], 7)
     expect(fwd.rows[0]!.contact_point[2]).toBeCloseTo(rev.rows[0]!.contact_point[2], 7)
+
+    // Cyclic vertex-order invariance on a single crossing triangle (PR #344 Finding 3).
+    const cube: Mesh = {
+      points: [
+        [0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0],
+        [0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1],
+      ],
+      faces: [
+        [1, 3, 2], [1, 4, 3], [5, 6, 7], [5, 7, 8],
+        [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6],
+        [3, 4, 8], [3, 8, 7], [4, 1, 5], [4, 5, 8],
+      ],
+    }
+    for (const high of [0.03125, 0.031251]) {
+      const hExact = Math.fround(high)
+      let refDepth: number | null = null
+      let refCp: number[] | null = null
+      const basePts = [
+        [0.25, 0.625, 0.03125],
+        [0.5, 0.875, high],
+        [-0.25, 0.625, 0.03125],
+      ]
+      for (let rotIdx = 0; rotIdx < 3; rotIdx++) {
+        const triSheet: Mesh = {
+          points: basePts.slice(rotIdx).concat(basePts.slice(0, rotIdx)),
+          faces: [[1, 2, 3]],
+        }
+        const rLow = await runPair(triSheet, cube, 0.001)
+        expect(rLow.rows).toHaveLength(1)
+        expect(rLow.rows[0]!.penetration_depth_m).toBeCloseTo(hExact, 7)
+        if (refDepth === null) {
+          refDepth = rLow.rows[0]!.penetration_depth_m
+          refCp = [...rLow.rows[0]!.contact_point]
+        } else {
+          expect(rLow.rows[0]!.penetration_depth_m).toBe(refDepth)
+          expect(rLow.rows[0]!.contact_point).toEqual(refCp)
+        }
+        const rBelow = await runPair(triSheet, cube, hExact - 1e-12)
+        expect(rBelow.rows).toHaveLength(1)
+        const rAt = await runPair(triSheet, cube, hExact)
+        expect(rAt.rows).toHaveLength(1)
+        const rAbove = await runPair(triSheet, cube, hExact + 1e-12)
+        expect(rAbove.rows).toHaveLength(0)
+      }
+    }
   })
 })
