@@ -69,7 +69,14 @@ fn inspect(g: *const Graph, id: u64, k: Kind) !Product {
         }
         ring.* = plan;
     }
-    return .{ .id = id, .storey = storey, .geometry = .{ .outline = sweep.loops[0], .voids = sweep.loops[1..], .z = z, .depth = sweep.depth, .pitch = pitch, .ascent = if (h > 1e-9) .{ -n[0] / h, -n[1] / h } else .{ 1, 0 } }, .item = sweep.item, .shared_rep = try c.shared(g, id, 6, &.{}), .shared_at = try c.shared(g, id, 5, &.{}) };
+    const ascent: XY = if (h > 1e-9)
+        .{ -n[0] / h, -n[1] / h }
+    else if (k == .roof) blk: {
+        const fx = f.axes[0];
+        const xh = std.math.hypot(fx[0], fx[1]);
+        break :blk if (xh > 1e-9) .{ fx[0] / xh, fx[1] / xh } else .{ 1, 0 };
+    } else .{ 1, 0 };
+    return .{ .id = id, .storey = storey, .geometry = .{ .outline = sweep.loops[0], .voids = sweep.loops[1..], .z = z, .depth = sweep.depth, .pitch = pitch, .ascent = ascent }, .item = sweep.item, .shared_rep = try c.shared(g, id, 6, &.{}), .shared_at = try c.shared(g, id, 5, &.{}) };
 }
 pub const RecognizedSlab = struct {
     slab_id: u64,
@@ -150,14 +157,22 @@ pub fn recognizeRoof(g: *const Graph, id: u64) !RecognizedRoof {
         .shared_placement = p.shared_at,
     };
 }
-fn writeGeometry(g: *const Graph, context: ctx.Context, p: ?Product, s: Geometry, styles: []const V) !struct { at: u64, rep: u64 } {
+fn bodyShapeId(g: *const Graph, product_id: u64) !u64 {
+    const rep = try g.link(product_id, 6);
+    if (rep == 0) return 0;
+    for (try g.refs(rep, 2)) |shape_id| {
+        if (g.eq(shape_id, 1, .string, "Body")) return shape_id;
+    }
+    return 0;
+}
+fn writeGeometry(g: *const Graph, context: ctx.Context, p: ?Product, s: Geometry, styles: []const V) !struct { at: u64, rep: u64, solid: u64 } {
     @branchHint(.cold);
     if (!std.math.isFinite(s.pitch) or s.pitch < 0 or s.pitch > max_pitch) return error.InvalidRoofPitch;
     try deps.construct.finite(&.{ s.z, s.ascent[0], s.ascent[1] });
     const tilted = s.pitch > 1e-9;
     const norm = std.math.hypot(s.ascent[0], s.ascent[1]);
     if (tilted and norm == 0) return error.InvalidRoofPitch;
-    const u: XY = if (tilted) .{ s.ascent[0] / norm, s.ascent[1] / norm } else .{ 1, 0 };
+    const u: XY = if (norm > 0) .{ s.ascent[0] / norm, s.ascent[1] / norm } else .{ 1, 0 };
     const v: XY = .{ -u[1], u[0] };
     const cs = @cos(s.pitch);
     const sn = @sin(s.pitch);
@@ -185,7 +200,7 @@ fn writeGeometry(g: *const Graph, context: ctx.Context, p: ?Product, s: Geometry
     const private = if (p) |old| (if (old.shared_rep) @as(u64, 0) else old.id) else 0;
     const rep = try c.definition(g, private, &.{try c.body(g, private, context.body_context, &.{ref(solid)})});
     const at = if (p) |old| try c.changePlacement(g, old.id, context.placement, axis, old.shared_at) else try g.create("IFCLOCALPLACEMENT", &.{ ref(context.placement), ref(axis) });
-    return .{ .rep = rep, .at = at };
+    return .{ .rep = rep, .at = at, .solid = solid };
 }
 fn create(g: *const Graph, k: Kind, storey: u64, name: []const u8, owner: ?u64, bytes: []const u8, s: Geometry, rgba: ?Color, style_name: ?[]const u8, tail: []const V) !SingleId {
     @branchHint(.cold);
@@ -218,8 +233,22 @@ fn update(g: *const Graph, p: Product, name: ?[]const u8, changed: bool) !Single
         try g.set(p.id, 2, ctx.str(n));
     }
     if (changed) {
+        const changes_start = g.o.?.pending.?.changes.items.len;
+        const old_body = try bodyShapeId(g, p.id);
         const shape = try writeGeometry(g, try ctx.resolve(g, p.storey), p, p.geometry, try c.stylesOf(g, p.item));
         try c.assignShape(g, p.id, shape.rep);
+        const new_body = try bodyShapeId(g, p.id);
+        var pairs: [2]deps.safe_delete.Replacement = undefined;
+        var pair_count: usize = 0;
+        if (old_body != 0 and old_body != new_body) {
+            pairs[pair_count] = .{ .old = old_body, .new = new_body };
+            pair_count += 1;
+        }
+        if (p.item != 0 and p.item != shape.solid) {
+            pairs[pair_count] = .{ .old = p.item, .new = shape.solid };
+            pair_count += 1;
+        }
+        try deps.safe_delete.reclaimReplacedGeometry(g.o.?, g.base, changes_start, pairs[0..pair_count]);
     }
     return .{ .id = p.id };
 }
@@ -356,16 +385,21 @@ noinline fn writeGable(g: *const Graph, i: GableRoofInput, old: ?Gable) !Ids {
     const context = try ctx.resolveWithOwner(g, i.storey_id, i.owner_history);
     const owner = context.owner_history;
     if (old == null) try deps.products.checkGuids(g.o.?, g.base, i.random_bytes, 1, 5);
+    const changes_start = g.o.?.pending.?.changes.items.len;
     const axis = try c.axis3(g, f.origin, f.x);
     const at = if (old) |o| try c.changePlacement(g, o.roof_id, context.placement, axis, o.shared_placement) else try g.create("IFCLOCALPLACEMENT", &.{ ref(context.placement), ref(axis) });
     const roof = if (old) |o| o.roof_id else try c.createProduct(g, "IFCROOF", c.gid(i.random_bytes, 0), owner, i.name, at, 0, &.{ .omitted, .{ .enumeration = "GABLE_ROOF" } });
     const color: []const V = try c.bodyStyles(g, i.body_rgba, i.body_style_name);
     var ids: [2]u64 = undefined;
+    var pairs: [4]deps.safe_delete.Replacement = undefined;
+    var pair_count: usize = 0;
     const half = i.span / 2;
     for (&ids, 0..) |*id, k| {
         const prev = if (old) |o| o.slab_ids[k] else 0;
+        const old_body = if (prev != 0) try bodyShapeId(g, prev) else 0;
+        const old_solid = if (prev != 0) (try c.bodyItems(g, prev, false))[0] else 0;
         const private = if (prev != 0 and !try c.shared(g, prev, 6, &.{})) prev else 0;
-        const styles = if (prev == 0) color else try c.stylesOf(g, (try c.bodyItems(g, prev, false))[0]);
+        const styles = if (prev == 0) color else try c.stylesOf(g, old_solid);
         const profile = slopeProfile(half, half * @tan(i.pitch_radians), i.thickness / @cos(i.pitch_radians), k == 1);
         const item = try c.writePolygonSolid(g, &.{&profile}, f.length, context.metres_per_unit, styles);
         const rep = try c.definition(g, private, &.{try c.body(g, private, context.body_context, &.{ref(item)})});
@@ -373,6 +407,15 @@ noinline fn writeGable(g: *const Graph, i: GableRoofInput, old: ?Gable) !Ids {
         if (prev != 0) {
             _ = try c.changePlacement(g, prev, at, slab_axis, try c.shared(g, prev, 5, &.{}));
             try c.assignShape(g, prev, rep);
+            const new_body = try bodyShapeId(g, prev);
+            if (old_body != 0 and old_body != new_body) {
+                pairs[pair_count] = .{ .old = old_body, .new = new_body };
+                pair_count += 1;
+            }
+            if (old_solid != 0 and old_solid != item) {
+                pairs[pair_count] = .{ .old = old_solid, .new = item };
+                pair_count += 1;
+            }
             id.* = prev;
         } else {
             const placement = try g.create("IFCLOCALPLACEMENT", &.{ ref(at), ref(slab_axis) });
@@ -382,6 +425,8 @@ noinline fn writeGable(g: *const Graph, i: GableRoofInput, old: ?Gable) !Ids {
     if (old == null) {
         try c.relation(g, "IFCRELAGGREGATES", c.gid(i.random_bytes, 3), owner, ref(roof), ctx.list(&.{ ref(ids[0]), ref(ids[1]) }));
         try c.group(g, false, i.random_bytes, 4, owner, i.storey_id, roof);
+    } else {
+        try deps.safe_delete.reclaimReplacedGeometry(g.o.?, g.base, changes_start, pairs[0..pair_count]);
     }
     return .{ .wall_id = roof, .opening_id = ids[0], .window_id = ids[1] };
 }
@@ -393,8 +438,196 @@ pub noinline fn updateGableRoof(g: *const Graph, i: GableRoofUpdate) !Ids {
     const o = try recognizeGableRoof(g, i.roof_id);
     if (i.name) |n| {
         try deps.authoring.validateName(g.base.schema, n);
+        const old_name = try c.readLabel(g, o.roof_id, 2);
         try g.set(o.roof_id, 2, ctx.str(n));
+        for (o.slab_ids) |slab_id| {
+            const slab_name = try c.readLabel(g, slab_id, 2);
+            const matches_old = if (old_name) |old_label|
+                (if (slab_name) |cur| std.mem.eql(u8, cur, old_label) else false)
+            else
+                slab_name == null;
+            if (matches_old) try g.set(slab_id, 2, ctx.str(n));
+        }
     }
     if (i.ridge_start == null and i.ridge_end == null and i.span == null and i.eave_z == null and i.thickness == null and i.pitch_radians == null) return .{ .wall_id = o.roof_id, .opening_id = o.slab_ids[0], .window_id = o.slab_ids[1] };
     return writeGable(g, .{ .storey_id = o.storey_id, .ridge_start = i.ridge_start orelse o.ridge_start, .ridge_end = i.ridge_end orelse o.ridge_end, .span = i.span orelse o.span, .eave_z = i.eave_z orelse o.eave_z, .thickness = i.thickness orelse o.thickness, .pitch_radians = i.pitch_radians orelse o.pitch_radians, .name = "", .random_bytes = &.{} }, o);
+}
+
+fn testSeedBytes(comptime n: usize, seed: u32) [n]u8 {
+    var state: u32 = 0x5eed ^ (seed *% 0x9e3779b9);
+    if (state == 0) state = 1;
+    var out: [n]u8 = undefined;
+    for (&out) |*b| {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        b.* = @truncate(state);
+    }
+    return out;
+}
+
+test "updateSlab, updateSpace, updateRoof, and updateGableRoof reclaim replaced geometry (#216)" {
+    const t = std.testing;
+    const edit = deps.construct.edit;
+    const authoring = deps.authoring;
+    var store = try authoring.emptyStore(t.allocator, .ifc4);
+    defer store.deinit();
+    const base: edit.Base = .{ .store = &store, .schema = .ifc4 };
+    var o = edit.EditOverlay.init(t.allocator, 0);
+    defer o.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const g: Graph = .{ .o = &o, .base = base, .a = arena.allocator() };
+
+    const boot_rand = testSeedBytes(112, 1);
+    try o.begin();
+    const boot = try authoring.bootstrap(&o, base, .{
+        .project_name = "ShellReclaim",
+        .spatial = .{ .site = "S", .building = "B", .storey = "G" },
+    }, &boot_rand);
+    _ = try o.commit(base);
+
+    const outline = [_]XY{ .{ 0, 0 }, .{ 4, 0 }, .{ 4, 3 }, .{ 0, 3 } };
+    const r1 = testSeedBytes(32, 11);
+    const r2 = testSeedBytes(32, 23);
+    const r3 = testSeedBytes(32, 37);
+    const r4 = testSeedBytes(80, 51);
+    try o.begin();
+    const slab = (try createSlab(&g, .{ .storey_id = boot.storey, .outline = &outline, .base_z = -0.2, .thickness = 0.2, .name = "Slab", .body_rgba = .{ 0.5, 0.5, 0.5, 1 }, .body_style_name = "Concrete", .random_bytes = &r1 })).id;
+    const space = (try createSpace(&g, .{ .storey_id = boot.storey, .outline = &outline, .base_z = 0, .height = 2.6, .name = "Room", .body_rgba = .{ 0.2, 0.6, 0.8, 0.4 }, .random_bytes = &r2 })).id;
+    const roof = (try createRoof(&g, .{ .storey_id = boot.storey, .outline = &outline, .eave_z = 2.6, .thickness = 0.2, .pitch_radians = 0.2, .slope_direction = .{ 0, 1 }, .name = "Roof", .body_rgba = .{ 0.6, 0.2, 0.2, 1 }, .random_bytes = &r3 })).id;
+    const gable = (try createGableRoof(&g, .{ .storey_id = boot.storey, .ridge_start = .{ 10, 3 }, .ridge_end = .{ 16, 3 }, .span = 4, .eave_z = 2.6, .thickness = 0.2, .pitch_radians = 0.5, .name = "Gable", .body_rgba = .{ 0.4, 0.3, 0.2, 1 }, .random_bytes = &r4 })).wall_id;
+    _ = try o.commit(base);
+
+    const initial_live = o.live_count;
+    for ([_]f64{ 5, 6, 7 }) |x| {
+        const next_outline = [_]XY{ .{ 0, 0 }, .{ x, 0 }, .{ x, 3 }, .{ 0, 3 } };
+        try o.begin();
+        _ = try updateSlab(&g, .{ .slab_id = slab, .outline = &next_outline });
+        _ = try updateSpace(&g, .{ .space_id = space, .outline = &next_outline });
+        _ = try updateRoof(&g, .{ .roof_id = roof, .outline = &next_outline });
+        _ = try updateGableRoof(&g, .{ .roof_id = gable, .span = x });
+        _ = try o.commit(base);
+    }
+    try t.expectEqual(initial_live, o.live_count);
+    try t.expectEqual(@as(usize, 5), (try g.related(0, "IFCEXTRUDEDAREASOLID")).len);
+    try t.expectEqual(@as(usize, 5), (try g.related(0, "IFCSTYLEDITEM")).len);
+
+    _ = try o.undo();
+    _ = try o.undo();
+    _ = try o.undo();
+    try t.expectEqual(initial_live, o.live_count);
+}
+
+test "updateGableRoof syncs matching slab names and preserves custom overrides (#213)" {
+    const t = std.testing;
+    const edit = deps.construct.edit;
+    const authoring = deps.authoring;
+    var store = try authoring.emptyStore(t.allocator, .ifc4);
+    defer store.deinit();
+    const base: edit.Base = .{ .store = &store, .schema = .ifc4 };
+    var o = edit.EditOverlay.init(t.allocator, 0);
+    defer o.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const g: Graph = .{ .o = &o, .base = base, .a = arena.allocator() };
+
+    const boot_rand = testSeedBytes(112, 3);
+    try o.begin();
+    const boot = try authoring.bootstrap(&o, base, .{
+        .project_name = "GableRename",
+        .spatial = .{ .site = "S", .building = "B", .storey = "G" },
+    }, &boot_rand);
+    _ = try o.commit(base);
+
+    const roof_rand = testSeedBytes(80, 17);
+    try o.begin();
+    const ids = try createGableRoof(&g, .{
+        .storey_id = boot.storey,
+        .ridge_start = .{ 0, 3 },
+        .ridge_end = .{ 8, 3 },
+        .span = 6,
+        .eave_z = 2.5,
+        .thickness = 0.2,
+        .pitch_radians = 0.6,
+        .name = "House",
+        .random_bytes = &roof_rand,
+    });
+    _ = try o.commit(base);
+
+    try o.begin();
+    _ = try updateGableRoof(&g, .{ .roof_id = ids.wall_id, .name = "Barn" });
+    _ = try o.commit(base);
+    try t.expectEqualStrings("Barn", (try c.readLabel(&g, ids.wall_id, 2)).?);
+    try t.expectEqualStrings("Barn", (try c.readLabel(&g, ids.opening_id, 2)).?);
+    try t.expectEqualStrings("Barn", (try c.readLabel(&g, ids.window_id, 2)).?);
+
+    // Custom-named slab keeps its override while the matching slab syncs.
+    try o.begin();
+    try g.set(ids.opening_id, 2, ctx.str("South Slope"));
+    _ = try o.commit(base);
+    try o.begin();
+    _ = try updateGableRoof(&g, .{ .roof_id = ids.wall_id, .name = "Shed" });
+    _ = try o.commit(base);
+    try t.expectEqualStrings("Shed", (try c.readLabel(&g, ids.wall_id, 2)).?);
+    try t.expectEqualStrings("South Slope", (try c.readLabel(&g, ids.opening_id, 2)).?);
+    try t.expectEqualStrings("Shed", (try c.readLabel(&g, ids.window_id, 2)).?);
+
+    _ = try o.undo();
+    try t.expectEqualStrings("Barn", (try c.readLabel(&g, ids.wall_id, 2)).?);
+    try t.expectEqualStrings("South Slope", (try c.readLabel(&g, ids.opening_id, 2)).?);
+    try t.expectEqualStrings("Barn", (try c.readLabel(&g, ids.window_id, 2)).?);
+}
+
+test "updateRoof preserves slope direction across a level pitch (#211)" {
+    const t = std.testing;
+    const edit = deps.construct.edit;
+    const authoring = deps.authoring;
+    var store = try authoring.emptyStore(t.allocator, .ifc4);
+    defer store.deinit();
+    const base: edit.Base = .{ .store = &store, .schema = .ifc4 };
+    var o = edit.EditOverlay.init(t.allocator, 0);
+    defer o.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const g: Graph = .{ .o = &o, .base = base, .a = arena.allocator() };
+
+    const boot_rand = testSeedBytes(112, 5);
+    try o.begin();
+    const boot = try authoring.bootstrap(&o, base, .{
+        .project_name = "RoofDir",
+        .spatial = .{ .site = "S", .building = "B", .storey = "G" },
+    }, &boot_rand);
+    _ = try o.commit(base);
+
+    const outline = [_]XY{ .{ 0, 0 }, .{ 4, 0 }, .{ 4, 3 }, .{ 0, 3 } };
+    const roof_rand = testSeedBytes(32, 29);
+    try o.begin();
+    const roof = (try createRoof(&g, .{
+        .storey_id = boot.storey,
+        .outline = &outline,
+        .eave_z = 2.5,
+        .thickness = 0.2,
+        .pitch_radians = 0.2,
+        .slope_direction = .{ 0, 1 },
+        .name = "Shed",
+        .random_bytes = &roof_rand,
+    })).id;
+    _ = try o.commit(base);
+
+    try o.begin();
+    _ = try updateRoof(&g, .{ .roof_id = roof, .pitch_radians = 0 });
+    _ = try o.commit(base);
+    const flat = try recognizeRoof(&g, roof);
+    try t.expectApproxEqAbs(@as(f64, 0), flat.pitch_radians, 1e-9);
+    try t.expectApproxEqAbs(@as(f64, 0), flat.slope_direction[0], 1e-9);
+    try t.expectApproxEqAbs(@as(f64, 1), flat.slope_direction[1], 1e-9);
+
+    try o.begin();
+    _ = try updateRoof(&g, .{ .roof_id = roof, .pitch_radians = 0.2 });
+    _ = try o.commit(base);
+    const sloped = try recognizeRoof(&g, roof);
+    try t.expectApproxEqAbs(@as(f64, 0.2), sloped.pitch_radians, 1e-9);
+    try t.expectApproxEqAbs(@as(f64, 0), sloped.slope_direction[0], 1e-9);
+    try t.expectApproxEqAbs(@as(f64, 1), sloped.slope_direction[1], 1e-9);
 }

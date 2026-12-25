@@ -1,0 +1,718 @@
+"""Regression tests for wave 7 BIM shell, storey & curtain wall fixes (#232, #216, #213, #211, #203, #202)."""
+
+from __future__ import annotations
+
+import math
+
+import pytest
+import slopifc
+from slopifc import Enumeration as E, Ref, TypedValue
+
+
+def _validate_ifcopenshell(ifc_bytes: bytes) -> None:
+    ifcopenshell = pytest.importorskip("ifcopenshell")
+    import ifcopenshell.validate
+
+    parsed = ifcopenshell.file.from_string(ifc_bytes.decode("utf-8"))
+    logger = ifcopenshell.validate.json_logger()
+    ifcopenshell.validate.validate(parsed, logger, express_rules=True)
+    assert not logger.statements, logger.statements
+
+
+def _world_z(placement) -> float:
+    z = 0.0
+    cur = placement
+    while cur is not None:
+        z += float(cur.RelativePlacement.Location.Coordinates[2])
+        cur = cur.PlacementRelTo
+    return z
+
+
+def _world_origin(placement) -> tuple[float, float, float]:
+    x = y = z = 0.0
+    cur = placement
+    while cur is not None:
+        coords = cur.RelativePlacement.Location.Coordinates
+        x += float(coords[0])
+        y += float(coords[1])
+        z += float(coords[2])
+        cur = cur.PlacementRelTo
+    return (x, y, z)
+
+
+# ------------------------------------------------------------------ #232
+
+
+@pytest.mark.parametrize("placed", [None, "the pan", "the storey"])
+def test_issue_232_update_storey_moves_nested_ports_ifc4(placed: str | None):
+    """#232: update_storey moves ports nested via IfcRelNests whether placed on the element or storey."""
+    with slopifc.create("IFC4", timestamp="2026-01-01T00:00:00Z") as model:
+        at = model.bootstrap(
+            "P", spatial={"site": "S", "building": "B", "storey": "Ground"}
+        ).created_ids.bootstrap
+        with model.transaction() as tx:
+            new = lambda kind, *a: Ref(tx.create_typed(kind, a))
+            guid = slopifc.generate_global_id
+            place = lambda parent, *p: new(
+                "IfcLocalPlacement",
+                parent,
+                new("IfcAxis2Placement3D", new("IfcCartesianPoint", list(p)), None, None),
+            )
+            storey_pl = model.by_id(at.storey).ObjectPlacement
+            pan_pl = place(storey_pl, 1.0, 1.0, 0.0)
+            pan = new(
+                "IfcSanitaryTerminal",
+                guid(),
+                None,
+                "Pan",
+                None,
+                None,
+                pan_pl,
+                None,
+                None,
+                E("TOILETPAN"),
+            )
+            new("IfcRelContainedInSpatialStructure", guid(), None, None, None, [pan], Ref(at.storey))
+            if placed is not None:
+                port_parent = pan_pl if placed == "the pan" else storey_pl
+                port = new(
+                    "IfcDistributionPort",
+                    guid(),
+                    None,
+                    "Outlet",
+                    None,
+                    None,
+                    place(port_parent, 0.0, 0.2, 0.2),
+                    None,
+                    E("SOURCE"),
+                    E("PIPE"),
+                    E("SEWAGE"),
+                )
+                new("IfcRelNests", guid(), None, None, None, pan, [port])
+
+        rec = model.execute_bim_query("recognize_storey", at.storey)
+        assert rec["shared_placement"] is False
+        before_bytes = model.save_buffered().bytes
+
+        model.execute_bim_command("update_storey", {"storey_id": at.storey, "elevation": 3.0})
+        zs = {
+            e.Name: round(_world_z(e.ObjectPlacement), 6)
+            for kind in ("IfcSanitaryTerminal", "IfcDistributionPort")
+            for e in model.by_type(kind)
+        }
+        expected = {"Pan": 3.0} if placed is None else {"Pan": 3.0, "Outlet": 3.2}
+        assert zs == expected
+        after_bytes = model.save_buffered().bytes
+        _validate_ifcopenshell(after_bytes)
+
+        model.undo()
+        assert model.save_buffered().bytes == before_bytes
+        model.redo()
+        assert model.save_buffered().bytes == after_bytes
+
+
+@pytest.mark.parametrize("placed", ["the pan", "the storey"])
+def test_issue_232_update_storey_moves_ports_ifc2x3(placed: str):
+    """#232: IFC2X3 ports linked via IfcRelConnectsPortToElement also move with their storey."""
+    with slopifc.create("IFC2X3", timestamp="2026-01-01T00:00:00Z") as model:
+        at = model.bootstrap(
+            "P",
+            spatial={"site": "S", "building": "B", "storey": "Ground"},
+            owner={
+                "person": "Test",
+                "organization": "Org",
+                "application": "App",
+                "application_identifier": "app",
+                "application_version": "1",
+                "timestamp": 0,
+            },
+        ).created_ids.bootstrap
+        oh = Ref(at.owner_history)
+        with model.transaction() as tx:
+            new = lambda kind, *a: Ref(tx.create_typed(kind, a))
+            guid = slopifc.generate_global_id
+            place = lambda parent, *p: new(
+                "IfcLocalPlacement",
+                parent,
+                new("IfcAxis2Placement3D", new("IfcCartesianPoint", list(p)), None, None),
+            )
+            storey_pl = model.by_id(at.storey).ObjectPlacement
+            pan_pl = place(storey_pl, 1.0, 1.0, 0.0)
+            pan = new(
+                "IfcFlowTerminal",
+                guid(),
+                oh,
+                "Pan",
+                None,
+                None,
+                pan_pl,
+                None,
+                None,
+            )
+            new("IfcRelContainedInSpatialStructure", guid(), oh, None, None, [pan], Ref(at.storey))
+            port_parent = pan_pl if placed == "the pan" else storey_pl
+            port = new(
+                "IfcDistributionPort",
+                guid(),
+                oh,
+                "Outlet",
+                None,
+                None,
+                place(port_parent, 0.0, 0.2, 0.2),
+                None,
+                E("SOURCE"),
+            )
+            new("IfcRelConnectsPortToElement", guid(), oh, None, None, port, pan)
+
+        model.execute_bim_command("update_storey", {"storey_id": at.storey, "elevation": 3.0})
+        zs = {
+            e.Name: round(_world_z(e.ObjectPlacement), 6)
+            for kind in ("IfcFlowTerminal", "IfcDistributionPort")
+            for e in model.by_type(kind)
+        }
+        assert zs == {"Pan": 3.0, "Outlet": 3.2}
+        _validate_ifcopenshell(model.save_buffered().bytes)
+
+
+def test_issue_232_foreign_nested_port_stays_put_and_mixed_branch_refuses():
+    """#232: A port belonging to another storey is still treated as foreign (not dragged)."""
+    with slopifc.create("IFC4", timestamp="2026-01-01T00:00:00Z") as model:
+        at = model.bootstrap(
+            "P", spatial={"site": "S", "building": "B", "storey": "Ground"}
+        ).created_ids.bootstrap
+        upper = model.execute_bim_command(
+            "create_storey", {"building_id": Ref(at.building), "name": "Upper", "elevation": 4.0}
+        ).output["id"]
+        with model.transaction() as tx:
+            new = lambda kind, *a: Ref(tx.create_typed(kind, a))
+            guid = slopifc.generate_global_id
+            place = lambda parent, *p: new(
+                "IfcLocalPlacement",
+                parent,
+                new("IfcAxis2Placement3D", new("IfcCartesianPoint", list(p)), None, None),
+            )
+            ground_pl = model.by_id(at.storey).ObjectPlacement
+            upper_pl = model.by_id(upper).ObjectPlacement
+            pan_ground_pl = place(ground_pl, 1.0, 0.0, 0.0)
+            pan_ground = new("IfcSanitaryTerminal", guid(), None, "GroundPan", None, None, pan_ground_pl, None, None, E("TOILETPAN"))
+            new("IfcRelContainedInSpatialStructure", guid(), None, None, None, [pan_ground], Ref(at.storey))
+
+            pan_upper = new("IfcSanitaryTerminal", guid(), None, "UpperPan", None, None, place(upper_pl, 2.0, 0.0, 0.0), None, None, E("TOILETPAN"))
+            new("IfcRelContainedInSpatialStructure", guid(), None, None, None, [pan_upper], Ref(upper))
+            # Foreign port nested in UpperPan but placed directly on Ground storey's placement.
+            foreign_port = new("IfcDistributionPort", guid(), None, "ForeignOutlet", None, None, place(ground_pl, 0.0, 0.0, 0.5), None, E("SOURCE"), E("PIPE"), E("SEWAGE"))
+            new("IfcRelNests", guid(), None, None, None, pan_upper, [foreign_port])
+
+        rec = model.execute_bim_query("recognize_storey", at.storey)
+        assert rec["shared_placement"] is True
+        model.execute_bim_command("update_storey", {"storey_id": at.storey, "elevation": 2.0})
+        zs = {
+            e.Name: round(_world_z(e.ObjectPlacement), 6)
+            for kind in ("IfcSanitaryTerminal", "IfcDistributionPort")
+            for e in model.by_type(kind)
+        }
+        assert zs == {"GroundPan": 2.0, "UpperPan": 4.0, "ForeignOutlet": 0.5}
+
+        # Mixed branch: a port nested in UpperPan placed on GroundPan's own placement must still be refused.
+        with model.transaction() as tx:
+            new = lambda kind, *a: Ref(tx.create_typed(kind, a))
+            guid = slopifc.generate_global_id
+            place = lambda parent, *p: new(
+                "IfcLocalPlacement",
+                parent,
+                new("IfcAxis2Placement3D", new("IfcCartesianPoint", list(p)), None, None),
+            )
+            mixed_port = new(
+                "IfcDistributionPort",
+                guid(),
+                None,
+                "MixedOutlet",
+                None,
+                None,
+                place(model.by_id(pan_ground.express_id).ObjectPlacement, 0.0, 0.0, 0.1),
+                None,
+                E("SOURCE"),
+                E("PIPE"),
+                E("SEWAGE"),
+            )
+            new("IfcRelNests", guid(), None, None, None, pan_upper, [mixed_port])
+        with pytest.raises(slopifc.IfcEditError):
+            model.execute_bim_command("update_storey", {"storey_id": at.storey, "elevation": 2.5})
+
+
+# ------------------------------------------------------------------ #216
+
+
+def test_issue_216_updates_reclaim_replaced_solids_and_placements():
+    """#216: Repeated update_wall/slab/roof/space/storey/gable_roof/curtain_wall leave entity count flat."""
+    with slopifc.create("IFC4", timestamp="2026-01-01T00:00:00Z") as model:
+        at = model.bootstrap(
+            "P", spatial={"site": "S", "building": "B", "storey": "G"}
+        ).created_ids.bootstrap
+        do = lambda cmd, **kw: model.execute_bim_command(cmd, kw).output
+        counts = lambda: (
+            len(model),
+            len(model.by_type("IfcExtrudedAreaSolid")),
+            len(model.by_type("IfcAxis2Placement3D")),
+        )
+
+        upper = do("create_storey", building_id=Ref(at.building), name="Upper", elevation=3.0)["id"]
+        outline = [(0.0, 0.0), (4.0, 0.0), (4.0, 3.0), (0.0, 3.0)]
+        wall = do("create_straight_wall", storey_id=upper, name="Wall", start=(0, 0), end=(4, 0), base_z=0, thickness=0.2, height=2.5)["wall_id"]
+        slab = do("create_slab", storey_id=upper, name="Slab", outline=outline, base_z=-0.2, thickness=0.2)["id"]
+        roof = do("create_roof", storey_id=upper, name="Roof", outline=outline, eave_z=2.5, thickness=0.2, pitch_radians=0.2, slope_direction=(0, 1))["id"]
+        space = do("create_space", storey_id=upper, name="Room", outline=outline, base_z=0.0, height=2.5)["id"]
+        gable = do("create_gable_roof", storey_id=upper, name="Gable", ridge_start=(10, 3), ridge_end=(16, 3), span=4.0, eave_z=2.5, thickness=0.2, pitch_radians=0.5)["wall_id"]
+        cw = do("create_curtain_wall", storey_id=upper, start=(0, 6), end=(4, 6), base_z=0, height=2.5, columns=2, rows=2, mullion_width=0.05, mullion_depth=0.15, transom_height=0.05, panel_thickness=0.028, name="CW")["curtain_wall_id"]
+
+        made = counts()
+        saved_made = model.save_buffered().bytes
+
+        for h in (2.6, 2.7, 2.8):
+            do("update_wall", wall_id=wall, height=h)
+        assert counts() == made
+
+        for x in (5.0, 6.0, 7.0):
+            do("update_slab", slab_id=slab, outline=[(0.0, 0.0), (x, 0.0), (x, 3.0), (0.0, 3.0)])
+        assert counts() == made
+
+        for pitch in (0.3, 0.4, 0.5):
+            do("update_roof", roof_id=roof, pitch_radians=pitch)
+        assert counts() == made
+
+        for h in (2.6, 2.7, 2.8):
+            do("update_space", space_id=space, height=h)
+        assert counts() == made
+
+        for span in (4.5, 5.0, 5.5):
+            do("update_gable_roof", roof_id=gable, span=span)
+        assert counts() == made
+
+        for h in (2.7, 2.9, 3.1):
+            do("update_curtain_wall", curtain_wall_id=cw, height=h)
+        assert counts() == made
+
+        for z in (3.1, 3.2, 3.3):
+            do("update_storey", storey_id=upper, elevation=z)
+        assert counts() == made
+
+        assert model.purge_unreferenced().removed_ids == ()
+        saved_after = model.save_buffered().bytes
+        _validate_ifcopenshell(saved_after)
+
+        for _ in range(21):
+            model.undo()
+        assert model.save_buffered().bytes == saved_made
+        for _ in range(21):
+            model.redo()
+        assert model.save_buffered().bytes == saved_after
+
+
+@pytest.mark.parametrize("kind", ["slab", "roof", "space"])
+def test_issue_216_colored_shell_updates_reclaim_styled_solids(kind: str):
+    """#216: Colored slab/roof/space updates reclaim old solids and IfcStyledItems cleanly."""
+    with slopifc.create("IFC4", timestamp="2026-01-01T00:00:00Z") as model:
+        at = model.bootstrap(
+            "P", spatial={"site": "S", "building": "B", "storey": "G"}
+        ).created_ids.bootstrap
+        do = lambda cmd, **kw: model.execute_bim_command(cmd, kw).output
+        outline = [(0.0, 0.0), (4.0, 0.0), (4.0, 3.0), (0.0, 3.0)]
+        style = {"body_rgba": (0.5, 0.5, 0.5, 1.0), "body_style_name": "Concrete"}
+        if kind == "slab":
+            elem_id = do("create_slab", storey_id=Ref(at.storey), name="Slab", outline=outline, base_z=-0.2, thickness=0.2, **style)["id"]
+        elif kind == "roof":
+            elem_id = do("create_roof", storey_id=Ref(at.storey), name="Roof", outline=outline, eave_z=2.5, thickness=0.2, pitch_radians=0.2, slope_direction=(0, 1), **style)["id"]
+        else:
+            elem_id = do("create_space", storey_id=Ref(at.storey), name="Room", outline=outline, base_z=0.0, height=2.5, **style)["id"]
+
+        made = (
+            len(model),
+            len(model.by_type("IfcExtrudedAreaSolid")),
+            len(model.by_type("IfcStyledItem")),
+            len(model.by_type("IfcSurfaceStyle")),
+        )
+        for x in (5.0, 6.0, 7.0):
+            new_outline = [(0.0, 0.0), (x, 0.0), (x, 3.0), (0.0, 3.0)]
+            do(f"update_{kind}", **{f"{kind}_id": elem_id, "outline": new_outline})
+
+        after = (
+            len(model),
+            len(model.by_type("IfcExtrudedAreaSolid")),
+            len(model.by_type("IfcStyledItem")),
+            len(model.by_type("IfcSurfaceStyle")),
+        )
+        assert after == made
+        assert model.purge_unreferenced().removed_ids == ()
+        _validate_ifcopenshell(model.save_buffered().bytes)
+
+
+def test_issue_216_shared_slab_representation_retained_on_update():
+    """#216: Updating one slab that shares its representation with another slab preserves the shared solid."""
+    with slopifc.create("IFC4", timestamp="2026-01-01T00:00:00Z") as model:
+        at = model.bootstrap(
+            "P", spatial={"site": "S", "building": "B", "storey": "G"}
+        ).created_ids.bootstrap
+        do = lambda cmd, **kw: model.execute_bim_command(cmd, kw).output
+        outline = [(0.0, 0.0), (4.0, 0.0), (4.0, 3.0), (0.0, 3.0)]
+        slab1 = do("create_slab", storey_id=Ref(at.storey), name="S1", outline=outline, base_z=0.0, thickness=0.2)["id"]
+        slab2 = do("create_slab", storey_id=Ref(at.storey), name="S2", outline=outline, base_z=3.0, thickness=0.2)["id"]
+        rep1 = model.by_id(slab1).Representation
+        with model.transaction() as tx:
+            tx.stage_attributes([(slab2, 6, Ref(rep1.id))])
+        model.purge_unreferenced()
+
+        assert model.execute_bim_query("recognize_slab", slab1)["shared_representation"] is True
+        do("update_slab", slab_id=slab1, outline=[(0.0, 0.0), (6.0, 0.0), (6.0, 3.0), (0.0, 3.0)])
+        assert model.by_id(slab1).Representation != rep1
+        assert model.by_id(slab2).Representation == rep1
+        assert model.execute_bim_query("recognize_slab", slab2)["outline"] == [[0.0, 0.0], [4.0, 0.0], [4.0, 3.0], [0.0, 3.0]]
+        _validate_ifcopenshell(model.save_buffered().bytes)
+
+
+# ------------------------------------------------------------------ #213
+
+
+def test_issue_213_update_gable_roof_syncs_slab_names_and_preserves_overrides():
+    """#213: update_gable_roof renames slabs still matching the roof's old name and preserves custom slab names."""
+    with slopifc.create("IFC4", timestamp="2026-01-01T00:00:00Z") as model:
+        storey = Ref(
+            model.bootstrap("P", spatial={"site": "S", "building": "B", "storey": "G"}).created_ids.bootstrap.storey
+        )
+        do = lambda cmd, **kw: model.execute_bim_command(cmd, kw).output
+        out = do(
+            "create_gable_roof",
+            storey_id=storey,
+            name="House",
+            ridge_start=(0, 3),
+            ridge_end=(8, 3),
+            span=6.0,
+            eave_z=2.5,
+            thickness=0.2,
+            pitch_radians=0.6,
+        )
+        roof_id = out["wall_id"]
+        slab0, slab1 = out["opening_id"], out["window_id"]
+        assert [model.by_id(i).Name for i in (roof_id, slab0, slab1)] == ["House", "House", "House"]
+
+        # Normal rename updates roof and both matching slabs.
+        before_rename = model.save_buffered().bytes
+        do("update_gable_roof", roof_id=roof_id, name="Barn")
+        assert [model.by_id(i).Name for i in (roof_id, slab0, slab1)] == ["Barn", "Barn", "Barn"]
+
+        # Subsequent rename continues to sync.
+        do("update_gable_roof", roof_id=roof_id, name="屋根")
+        assert [model.by_id(i).Name for i in (roof_id, slab0, slab1)] == ["屋根", "屋根", "屋根"]
+
+        # Custom user override on one slab is preserved while the matching slab updates.
+        model.set_attribute(slab0, "Name", "South Slope")
+        do("update_gable_roof", roof_id=roof_id, name="Studio", span=7.0)
+        assert [model.by_id(i).Name for i in (roof_id, slab0, slab1)] == ["Studio", "South Slope", "Studio"]
+        assert model.execute_bim_query("recognize_gable_roof", roof_id)["span"] == pytest.approx(7.0)
+        _validate_ifcopenshell(model.save_buffered().bytes)
+
+        # Undo all back to House.
+        for _ in range(4):
+            model.undo()
+        assert model.save_buffered().bytes == before_rename
+
+
+# ------------------------------------------------------------------ #211
+
+
+def test_issue_211_update_roof_preserves_slope_direction_across_level():
+    """#211: A roof flattened to pitch=0 retains its slope_direction when made sloping again."""
+    with slopifc.create("IFC4", timestamp="2026-01-01T00:00:00Z") as model:
+        storey = Ref(
+            model.bootstrap("P", spatial={"site": "S", "building": "B", "storey": "G"}).created_ids.bootstrap.storey
+        )
+        do = lambda cmd, **kw: model.execute_bim_command(cmd, kw).output
+        roof = do(
+            "create_roof",
+            storey_id=storey,
+            name="Shed",
+            outline=[(0, 0), (4, 0), (4, 3), (0, 3)],
+            eave_z=2.5,
+            thickness=0.2,
+            pitch_radians=0.2,
+            slope_direction=(0, 1),
+        )["id"]
+
+        rec = model.execute_bim_query("recognize_roof", roof)
+        assert rec["pitch_radians"] == pytest.approx(0.2)
+        assert rec["slope_direction"] == pytest.approx([0.0, 1.0])
+
+        do("update_roof", roof_id=roof, pitch_radians=0.0)
+        rec = model.execute_bim_query("recognize_roof", roof)
+        assert rec["pitch_radians"] == pytest.approx(0.0)
+        assert rec["slope_direction"] == pytest.approx([0.0, 1.0])
+
+        do("update_roof", roof_id=roof, pitch_radians=0.2)
+        rec = model.execute_bim_query("recognize_roof", roof)
+        assert rec["pitch_radians"] == pytest.approx(0.2)
+        assert rec["slope_direction"] == pytest.approx([0.0, 1.0])
+
+        # Explicit slope_direction alongside pitch_radians=0 is also preserved.
+        inv_sqrt2 = 1.0 / math.sqrt(2.0)
+        do("update_roof", roof_id=roof, pitch_radians=0.0, slope_direction=(-1.0, -1.0))
+        rec = model.execute_bim_query("recognize_roof", roof)
+        assert rec["pitch_radians"] == pytest.approx(0.0)
+        assert rec["slope_direction"] == pytest.approx([-inv_sqrt2, -inv_sqrt2])
+
+        do("update_roof", roof_id=roof, pitch_radians=0.25)
+        rec = model.execute_bim_query("recognize_roof", roof)
+        assert rec["pitch_radians"] == pytest.approx(0.25)
+        assert rec["slope_direction"] == pytest.approx([-inv_sqrt2, -inv_sqrt2])
+
+        # Creating a flat roof directly with a custom slope_direction preserves it too.
+        flat = do(
+            "create_roof",
+            storey_id=storey,
+            name="Flat",
+            outline=[(6, 0), (10, 0), (10, 3), (6, 3)],
+            eave_z=2.5,
+            thickness=0.2,
+            pitch_radians=0.0,
+            slope_direction=(0, -1),
+        )["id"]
+        assert model.execute_bim_query("recognize_roof", flat)["slope_direction"] == pytest.approx([0.0, -1.0])
+        do("update_roof", roof_id=flat, pitch_radians=0.15)
+        assert model.execute_bim_query("recognize_roof", flat)["slope_direction"] == pytest.approx([0.0, -1.0])
+        _validate_ifcopenshell(model.save_buffered().bytes)
+
+
+# ------------------------------------------------------------------ #203
+
+
+def test_issue_203_curtain_wall_with_removed_panes_stays_editable():
+    """#203: Removing one or more panes keeps the curtain wall recognized and empty cells empty across updates."""
+    with slopifc.create("IFC4", timestamp="2026-01-01T00:00:00Z") as model:
+        storey = Ref(
+            model.bootstrap("P", spatial={"site": "S", "building": "B", "storey": "G"}).created_ids.bootstrap.storey
+        )
+        do = lambda cmd, **kw: model.execute_bim_command(cmd, kw).output
+        cw = do(
+            "create_curtain_wall",
+            storey_id=storey,
+            start=(0, 0),
+            end=(6, 0),
+            base_z=0,
+            height=3.6,
+            columns=4,
+            rows=2,
+            mullion_width=0.05,
+            mullion_depth=0.15,
+            transom_height=0.05,
+            panel_thickness=0.028,
+            name="Front",
+        )
+        cw_id = cw["curtain_wall_id"]
+        plates = cw["plate_ids"]
+        model.set_attributes(
+            [{"express_id": pid, "name": "Name", "value": f"c{i // 2 + 1}r{i % 2 + 1}"} for i, pid in enumerate(plates)]
+        )
+
+        # Remove the last pane (col 4, row 2) AND an interior pane (col 2, row 1).
+        model.remove_product(plates[7])
+        rec = model.execute_bim_query("recognize_curtain_wall", cw_id)
+        assert (rec["columns"], rec["rows"]) == (4, 2)
+        assert rec["plate_ids"] == plates[:7]
+
+        # Undo and verify full recovery, then redo.
+        model.undo()
+        assert len(model.execute_bim_query("recognize_curtain_wall", cw_id)["plate_ids"]) == 8
+        model.redo()
+
+        model.remove_product(plates[2])  # col 2, row 1 (index 2)
+        expected_remaining = [plates[0], plates[1], plates[3], plates[4], plates[5], plates[6]]
+        rec = model.execute_bim_query("recognize_curtain_wall", cw_id)
+        assert rec["plate_ids"] == expected_remaining
+
+        # Update height: empty cells stay empty, surviving panes keep their (col, row) positions.
+        upd = do("update_curtain_wall", curtain_wall_id=cw_id, height=4.2)
+        assert upd["plate_ids"] == expected_remaining
+        rec = model.execute_bim_query("recognize_curtain_wall", cw_id)
+        assert rec["height"] == pytest.approx(4.2)
+        assert rec["plate_ids"] == expected_remaining
+        assert [model.by_id(pid).Name for pid in rec["plate_ids"]] == [
+            "c1r1", "c1r2", "c2r2", "c3r1", "c3r2", "c4r1"
+        ]
+
+        # Expand rows 2 -> 3: previously emptied cells (2,1) and (4,2) remain empty, new row 3 gets 4 panes!
+        upd_rows = do("update_curtain_wall", curtain_wall_id=cw_id, rows=3)
+        assert len(upd_rows["plate_ids"]) == 10
+        names_after_expand = [model.by_id(pid).Name for pid in upd_rows["plate_ids"]]
+        assert names_after_expand == [
+            "c1r1", "c1r2", "Panel",
+            "c2r2", "Panel",
+            "c3r1", "c3r2", "Panel",
+            "c4r1", "Panel",
+        ]
+        _validate_ifcopenshell(model.save_buffered().bytes)
+
+
+def test_issue_203_curtain_wall_with_all_panes_removed_and_room_detection():
+    """#203: Even a 1x1 curtain wall with its sole pane removed stays recognized, updatable, and bounds rooms."""
+    with slopifc.create("IFC4", timestamp="2026-01-01T00:00:00Z") as model:
+        storey = Ref(
+            model.bootstrap("P", spatial={"site": "S", "building": "B", "storey": "G"}).created_ids.bootstrap.storey
+        )
+        do = lambda cmd, **kw: model.execute_bim_command(cmd, kw).output
+        for start, end in [((0, 0), (4, 0)), ((4, 0), (4, 4)), ((4, 4), (0, 4))]:
+            do("create_straight_wall", storey_id=storey, start=start, end=end, base_z=0, thickness=0.2, height=3.0, name="W")
+        cw = do(
+            "create_curtain_wall",
+            storey_id=storey,
+            start=(0, 4),
+            end=(0, 0),
+            base_z=0,
+            height=3.0,
+            columns=1,
+            rows=1,
+            mullion_width=0.05,
+            mullion_depth=0.2,
+            transom_height=0.05,
+            panel_thickness=0.028,
+            name="OpenBay",
+        )
+        cw_id = cw["curtain_wall_id"]
+        model.remove_product(cw["plate_ids"][0])
+
+        rec = model.execute_bim_query("recognize_curtain_wall", cw_id)
+        assert (rec["columns"], rec["rows"], rec["plate_ids"]) == (1, 1, [])
+
+        # Room boundary detection still works with the open curtain wall bay.
+        room = model.execute_bim_query(
+            "detect_room_boundary", {"storey_id": storey, "point": [2.0, 2.0], "include_curtain_walls": True}
+        )
+        assert cw_id in room["wall_ids"]
+
+        # Updating height keeps 0 panes without leaking any geometry.
+        upd = do("update_curtain_wall", curtain_wall_id=cw_id, height=3.5)
+        assert upd["plate_ids"] == []
+        assert model.execute_bim_query("recognize_curtain_wall", cw_id)["height"] == pytest.approx(3.5)
+
+        # Adding a column with explicit panel_thickness populates the new column while keeping (1,1) empty.
+        upd2 = do("update_curtain_wall", curtain_wall_id=cw_id, columns=2, panel_thickness=0.03)
+        assert len(upd2["plate_ids"]) == 1
+        _validate_ifcopenshell(model.save_buffered().bytes)
+
+
+# ------------------------------------------------------------------ #202
+
+
+def test_issue_202_update_curtain_wall_preserves_pane_and_transom_grid_slots():
+    """#202: Changing rows/columns matches panes and transoms by (col, row), keeping IDs, GlobalIds, names & psets."""
+    with slopifc.create("IFC4", timestamp="2026-01-01T00:00:00Z") as model:
+        storey = Ref(
+            model.bootstrap("P", spatial={"site": "S", "building": "B", "storey": "G"}).created_ids.bootstrap.storey
+        )
+        do = lambda cmd, **kw: model.execute_bim_command(cmd, kw).output
+        cw = do(
+            "create_curtain_wall",
+            storey_id=storey,
+            start=(0, 0),
+            end=(6, 0),
+            base_z=0,
+            height=3.6,
+            columns=4,
+            rows=2,
+            mullion_width=0.05,
+            mullion_depth=0.15,
+            transom_height=0.05,
+            panel_thickness=0.028,
+            name="Front",
+        )
+        cw_id = cw["curtain_wall_id"]
+        orig_plates = cw["plate_ids"]
+        orig_mullions = cw["member_ids"][:5]
+        orig_transoms = cw["member_ids"][5:]
+
+        plate_meta: dict[tuple[int, int], tuple[int, str, str]] = {}
+        transom_meta: dict[tuple[int, int], tuple[int, str, str]] = {}
+        edits = []
+        for col in range(4):
+            for row in range(2):
+                pid = orig_plates[col * 2 + row]
+                label = f"column {col + 1}, row {row + 1}"
+                edits.append({"express_id": pid, "name": "Name", "value": label})
+                plate_meta[(col, row)] = (pid, model.by_id(pid).GlobalId, label)
+            for row in range(3):
+                tid = orig_transoms[col * 3 + row]
+                label = f"transom {col + 1}/{row + 1}"
+                edits.append({"express_id": tid, "name": "Name", "value": label})
+                transom_meta[(col, row)] = (tid, model.by_id(tid).GlobalId, label)
+        model.set_attributes(edits)
+
+        # Attach a property set to pane (2, 1) (1-based) to verify pset identity stays in slot (1, 0).
+        escape_pane_id = orig_plates[1 * 2 + 0]
+        model.add_property_set({
+            "products": [escape_pane_id],
+            "name": "Pset_PlateCommon",
+            "properties": [{"name": "FireRating", "value": TypedValue("IfcLabel", "EI60")}],
+        })
+        before_resize = model.save_buffered().bytes
+
+        # Grow rows 2 -> 3: all 8 original panes and 12 original transoms stay at their exact (col, row).
+        do("update_curtain_wall", curtain_wall_id=cw_id, rows=3)
+        rec = model.execute_bim_query("recognize_curtain_wall", cw_id)
+        assert (rec["columns"], rec["rows"]) == (4, 3)
+        assert rec["member_ids"][:5] == orig_mullions
+
+        new_plates = rec["plate_ids"]
+        new_transoms = rec["member_ids"][5:]
+        for col in range(4):
+            for row in range(3):
+                pid = new_plates[col * 3 + row]
+                ent = model.by_id(pid)
+                if row < 2:
+                    exp_id, exp_guid, exp_name = plate_meta[(col, row)]
+                    assert (pid, ent.GlobalId, ent.Name) == (exp_id, exp_guid, exp_name)
+                else:
+                    assert ent.Name == "Panel"
+            for row in range(4):
+                tid = new_transoms[col * 4 + row]
+                ent = model.by_id(tid)
+                if row < 3:
+                    exp_id, exp_guid, exp_name = transom_meta[(col, row)]
+                    assert (tid, ent.GlobalId, ent.Name) == (exp_id, exp_guid, exp_name)
+                else:
+                    assert ent.Name == "Transom"
+
+        # Escape pane pset is still on (col=1, row=0) -> index 1*3 + 0 = 3.
+        assert new_plates[1 * 3 + 0] == escape_pane_id
+        prop = model.find_property_by_name(escape_pane_id, "Pset_PlateCommon", "FireRating")
+        assert prop is not None and model.by_id(prop.property).NominalValue.values == ("EI60",)
+        after_grow = model.save_buffered().bytes
+        _validate_ifcopenshell(after_grow)
+
+        # Shrink columns 4 -> 2 while keeping rows 3, then shrink rows 3 -> 2:
+        # surviving cells keep their exact IDs/GlobalIds/names/psets.
+        do("update_curtain_wall", curtain_wall_id=cw_id, columns=2, rows=2)
+        rec2 = model.execute_bim_query("recognize_curtain_wall", cw_id)
+        assert (rec2["columns"], rec2["rows"]) == (2, 2)
+        for col in range(2):
+            for row in range(2):
+                pid = rec2["plate_ids"][col * 2 + row]
+                ent = model.by_id(pid)
+                exp_id, exp_guid, exp_name = plate_meta[(col, row)]
+                assert (pid, ent.GlobalId, ent.Name) == (exp_id, exp_guid, exp_name)
+        prop2 = model.find_property_by_name(escape_pane_id, "Pset_PlateCommon", "FireRating")
+        assert prop2 is not None and model.by_id(prop2.property).NominalValue.values == ("EI60",)
+
+        # Simultaneous shrink columns + grow rows (2x2 -> 1x3, then undo/redo):
+        do("update_curtain_wall", curtain_wall_id=cw_id, columns=1, rows=3)
+        rec3 = model.execute_bim_query("recognize_curtain_wall", cw_id)
+        assert (rec3["columns"], rec3["rows"]) == (1, 3)
+        for row in range(2):
+            pid = rec3["plate_ids"][row]
+            exp_id, exp_guid, exp_name = plate_meta[(0, row)]
+            assert (pid, model.by_id(pid).GlobalId, model.by_id(pid).Name) == (exp_id, exp_guid, exp_name)
+        assert model.by_id(rec3["plate_ids"][2]).Name == "Panel"
+        _validate_ifcopenshell(model.save_buffered().bytes)
+
+        # Undo all 3 updates restores exact bytes before resize.
+        for _ in range(3):
+            model.undo()
+        assert model.save_buffered().bytes == before_resize
+        model.redo()
+        assert model.save_buffered().bytes == after_grow
