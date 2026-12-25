@@ -1759,17 +1759,73 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
                         boxOverlapDepth(other_local, other.m, comp.bounds, other_from_s),
                         other_min_dim,
                     );
-                    for (s_comps.unique_verts[comp.first_vert..][0..comp.vert_count]) |lv| {
-                        try c.tick();
-                        const w = s.m.apply(lv);
-                        if (!ob.contains(Box.point(w))) continue;
-                        const pr = try ray(other, w, c);
-                        if (!pr.inside or pr.grazed) continue;
-                        const sd = try surfaceDistanceWithFace(other, w, c);
-                        if (!other.pointAllowed(pr.allowed_odd, sd.tri_idx)) continue;
-                        if (sd.dist <= eps) continue;
-                        hit.depth = @max(hit.depth, @min(sd.dist, cap_depth));
-                        hit.box = hit.box.join(Box.point(w));
+                    if (s.tree != null and comp.vert_count >= 128) {
+                        // A vertex inside `ob` must belong to a triangle whose BVH leaf overlaps `ob`.
+                        // Stream overlapping leaves directly with PosKey deduplication to avoid scanning
+                        // distant vertices on large terrain/grid meshes while keeping identical probes.
+                        var seen_pos: std.AutoHashMapUnmanaged(PosKey, void) = .{};
+                        defer seen_pos.deinit(alloc);
+                        var todo: [65]u32 = undefined;
+                        todo[0] = 0;
+                        var sp: usize = 1;
+                        while (sp > 0) {
+                            sp -= 1;
+                            const id = todo[sp];
+                            try c.tick();
+                            if (s.bounds(id).distance(ob) > eps * eps) continue;
+                            const n = s.count(id);
+                            if (n == 0) {
+                                const first = s.tree.?.nodes[id].first;
+                                todo[sp] = first;
+                                todo[sp + 1] = first + 1;
+                                sp += 2;
+                                continue;
+                            }
+                            for (0..n) |k| {
+                                try c.tick();
+                                const ti = s.prim(id, k);
+                                if (s_comps.componentOf(ti) != cid) continue;
+                                const base = @as(usize, ti) * 3;
+                                const v0 = s.mesh.indices[base + 0];
+                                const v1 = s.mesh.indices[base + 1];
+                                const v2 = s.mesh.indices[base + 2];
+                                if (v0 == v1 or v1 == v2 or v2 == v0) continue;
+                                const p0 = s.mesh.vertices[@as(usize, v0) * s.mesh.stride ..][0..3].*;
+                                const p1 = s.mesh.vertices[@as(usize, v1) * s.mesh.stride ..][0..3].*;
+                                const p2 = s.mesh.vertices[@as(usize, v2) * s.mesh.stride ..][0..3].*;
+                                const k0 = posKey(p0);
+                                const k1 = posKey(p1);
+                                const k2 = posKey(p2);
+                                if (std.meta.eql(k0, k1) or std.meta.eql(k1, k2) or std.meta.eql(k2, k0)) continue;
+                                for ([3][3]f32{ p0, p1, p2 }, [3]PosKey{ k0, k1, k2 }) |xyz, pk| {
+                                    const w = s.m.apply(.{ xyz[0], xyz[1], xyz[2] });
+                                    if (!ob.contains(Box.point(w))) continue;
+                                    const gop = try seen_pos.getOrPut(alloc, pk);
+                                    if (gop.found_existing) continue;
+                                    try c.tick();
+                                    const pr = try ray(other, w, c);
+                                    if (!pr.inside or pr.grazed) continue;
+                                    const sd = try surfaceDistanceWithFace(other, w, c);
+                                    if (!other.pointAllowed(pr.allowed_odd, sd.tri_idx)) continue;
+                                    if (sd.dist <= eps) continue;
+                                    hit.depth = @max(hit.depth, @min(sd.dist, cap_depth));
+                                    hit.box = hit.box.join(Box.point(w));
+                                }
+                            }
+                        }
+                    } else {
+                        for (s_comps.unique_verts[comp.first_vert..][0..comp.vert_count]) |lv| {
+                            try c.tick();
+                            const w = s.m.apply(lv);
+                            if (!ob.contains(Box.point(w))) continue;
+                            const pr = try ray(other, w, c);
+                            if (!pr.inside or pr.grazed) continue;
+                            const sd = try surfaceDistanceWithFace(other, w, c);
+                            if (!other.pointAllowed(pr.allowed_odd, sd.tri_idx)) continue;
+                            if (sd.dist <= eps) continue;
+                            hit.depth = @max(hit.depth, @min(sd.dist, cap_depth));
+                            hit.box = hit.box.join(Box.point(w));
+                        }
                     }
                     continue;
                 }
@@ -1853,8 +1909,220 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
                 return hit;
             }
         }
+        if (cross_pairs.count() > 0 and hit.depth > eps) {
+            try measureThroughObstruction(a, a_comps, b, b_comps, &cross_pairs, a_from_b, b_from_a, &hit, c);
+        }
     }
     return hit;
+}
+
+/// Probe a candidate cavity point `center` inside `host` and outside thin-walled
+/// closed `shell` along orthogonal transverse directions `(±u, ±v)` and axial
+/// sweep `±sweep`. Returns the blocked cavity span when `center` lies inside an
+/// enclosed thin-walled cavity and `host` pierces continuously through at least
+/// two walls while `shell` extends beyond `host` on both axial sides.
+noinline fn probeCavity(shell: Shape, host: Shape, center: V, sweep: V, u: V, v: V, c: *t.Control) !f64 {
+    const cavity = try ray(shell, center, c);
+    if (cavity.inside or cavity.grazed) return 0;
+    const solid = try ray(host, center, c);
+    if (!solid.inside or solid.grazed) return 0;
+
+    const step = eps * 32;
+    var span = t.inf;
+    var min_chord = t.inf;
+    var pierced_walls: u32 = 0;
+
+    for ([2]V{ u, v }) |ax| {
+        var entry_dist: [2]f64 = undefined;
+        var thickness: [2]f64 = undefined;
+        var outer_dist: [2]f64 = undefined;
+        var across_dist: [2]f64 = undefined;
+        const dirs = [2]V{ ax, -ax };
+        for (dirs, 0..) |d, si| {
+            const entry = try rayExit(shell, center, d, c);
+            if (entry.grazed or !std.math.isFinite(entry.exit) or entry.exit <= step) return 0;
+            const probe_wall = center + scale(d, entry.exit + step);
+            const in_wall = try ray(shell, probe_wall, c);
+            if (!in_wall.inside or in_wall.grazed) return 0;
+            const wall = try rayExit(shell, probe_wall, d, c);
+            if (wall.grazed or !std.math.isFinite(wall.exit)) return 0;
+            const thick = wall.exit + step;
+            const outer = entry.exit + thick;
+            const probe_out = center + scale(d, outer + step);
+            const out_shell = try ray(shell, probe_out, c);
+            if (out_shell.inside or out_shell.grazed) return 0;
+            const across = try rayExit(host, center, d, c);
+            if (across.grazed or !std.math.isFinite(across.exit) or across.exit <= step) return 0;
+            entry_dist[si] = entry.exit;
+            thickness[si] = thick;
+            outer_dist[si] = outer;
+            across_dist[si] = across.exit;
+        }
+        const cavity_w = entry_dist[0] + entry_dist[1];
+        if (thickness[0] >= cavity_w * 0.25 or thickness[1] >= cavity_w * 0.25) return 0;
+
+        var blocked_w: f64 = 0;
+        for (dirs, 0..) |d, si| {
+            blocked_w += @min(entry_dist[si], across_dist[si]);
+            if (across_dist[si] > outer_dist[si] + step) {
+                const witness = center + scale(d, entry_dist[si] + 0.5 * thickness[si]);
+                const hw = try ray(host, witness, c);
+                const sw = try ray(shell, witness, c);
+                if (!hw.inside or hw.grazed or !sw.inside or sw.grazed) return 0;
+                var chord_length: f64 = 0;
+                for ([_]V{ sweep, -sweep }) |along| {
+                    const beam = try rayExit(host, witness, along, c);
+                    const duct = try rayExit(shell, witness, along, c);
+                    if (beam.grazed or duct.grazed or
+                        !std.math.isFinite(beam.exit) or !std.math.isFinite(duct.exit) or
+                        duct.exit <= beam.exit + step) return 0;
+                    chord_length += beam.exit;
+                }
+                pierced_walls += 1;
+                min_chord = @min(min_chord, chord_length);
+            }
+        }
+        span = @min(span, blocked_w);
+    }
+    if (pierced_walls < 2) return 0;
+    span = @min(span, min_chord);
+    return if (std.math.isFinite(span) and span > eps) span else 0;
+}
+
+/// Measure through-obstruction span for one closed shell component against a
+/// crossed closed host using a world-space PCA frame of the shell component
+/// (rotation-invariant for both placement transforms and baked vertices).
+noinline fn componentObstruction(
+    shell: Shape,
+    shell_comps: Components,
+    comp: Component,
+    host: Shape,
+    comp_ov: Box,
+    hit_box: Box,
+    c: *t.Control,
+) !f64 {
+    const verts = shell_comps.unique_verts[comp.first_vert..][0..comp.vert_count];
+    if (verts.len < 6) return 0;
+
+    const stride = @max(@as(usize, 1), verts.len / 1024);
+    var mean: V = @splat(0);
+    var sampled: f64 = 0;
+    var vi: usize = 0;
+    while (vi < verts.len) : (vi += stride) {
+        try c.tick();
+        mean += shell.m.apply(verts[vi]);
+        sampled += 1;
+    }
+    if (sampled < 6) return 0;
+    mean = scale(mean, 1.0 / sampled);
+
+    var cov = [3][3]f64{ .{ 0, 0, 0 }, .{ 0, 0, 0 }, .{ 0, 0, 0 } };
+    vi = 0;
+    while (vi < verts.len) : (vi += stride) {
+        const q: [3]f64 = shell.m.apply(verts[vi]) - mean;
+        inline for (0..3) |r| {
+            inline for (0..3) |col| cov[r][col] += q[r] * q[col];
+        }
+    }
+    const raw_basis = jacobiBasis(cov);
+
+    var lo = [3]f64{ t.inf, t.inf, t.inf };
+    var hi = [3]f64{ -t.inf, -t.inf, -t.inf };
+    vi = 0;
+    while (vi < verts.len) : (vi += stride) {
+        const w = shell.m.apply(verts[vi]);
+        inline for (0..3) |k| {
+            const p = dot(w, raw_basis[k]);
+            lo[k] = @min(lo[k], p);
+            hi[k] = @max(hi[k], p);
+        }
+    }
+    const spans = [3]f64{ hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2] };
+    var order = [3]usize{ 0, 1, 2 };
+    if (spans[order[0]] < spans[order[1]]) std.mem.swap(usize, &order[0], &order[1]);
+    if (spans[order[1]] < spans[order[2]]) std.mem.swap(usize, &order[1], &order[2]);
+    if (spans[order[0]] < spans[order[1]]) std.mem.swap(usize, &order[0], &order[1]);
+
+    const axes = [3]V{ raw_basis[order[0]], raw_basis[order[1]], raw_basis[order[2]] };
+    const base = scale(raw_basis[0], 0.5 * (lo[0] + hi[0])) +
+        scale(raw_basis[1], 0.5 * (lo[1] + hi[1])) +
+        scale(raw_basis[2], 0.5 * (lo[2] + hi[2]));
+    const ov_center = comp_ov.center();
+    const local_hit = Box{ .lo = @max(hit_box.lo, comp_ov.lo), .hi = @min(hit_box.hi, comp_ov.hi) };
+    const has_local_hit = local_hit.lo[0] <= local_hit.hi[0] and local_hit.lo[1] <= local_hit.hi[1] and local_hit.lo[2] <= local_hit.hi[2];
+    const ref = if (has_local_hit) local_hit.center() else ov_center;
+
+    var best: f64 = 0;
+    for (0..3) |zi| {
+        const sweep = axes[zi];
+        const u = axes[(zi + 1) % 3];
+        const v = axes[(zi + 2) % 3];
+        const c_axis = base + scale(sweep, dot(ref - base, sweep));
+        const cands: [3]V = .{ c_axis, ref, ov_center };
+        var n_cands: usize = 0;
+        var uniq: [3]V = undefined;
+        for (cands) |cand| {
+            var dup = false;
+            for (uniq[0..n_cands]) |prev| {
+                const diff = cand - prev;
+                if (dot(diff, diff) <= (eps * 16) * (eps * 16)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                uniq[n_cands] = cand;
+                n_cands += 1;
+            }
+        }
+        for (uniq[0..n_cands]) |center| {
+            const span = try probeCavity(shell, host, center, sweep, u, v, c);
+            if (span > best) best = span;
+            if (best > eps) break;
+        }
+        if (best > eps) break;
+    }
+    return best;
+}
+
+/// Only runs after a confirmed material crossing with positive depth (`hit.depth > eps`).
+/// For each crossed closed-component pair whose overlap cap exceeds `hit.depth`, checks
+/// whether a thin-walled hollow closed shell passes through a solid host so standard
+/// tolerances (e.g. 1–5 mm) do not hide a through-duct behind its sheet thickness.
+noinline fn measureThroughObstruction(
+    a: Shape,
+    a_comps: Components,
+    b: Shape,
+    b_comps: Components,
+    cross_pairs: *const std.AutoHashMapUnmanaged(CrossPair, void),
+    a_from_b: ?t.Transform,
+    b_from_a: ?t.Transform,
+    hit: *Hit,
+    c: *t.Control,
+) !void {
+    if (!a_comps.any_closed or !b_comps.any_closed) return;
+    var it = cross_pairs.keyIterator();
+    while (it.next()) |pair| {
+        try c.tick();
+        const ca = a_comps.items[pair.a];
+        const cb = b_comps.items[pair.b];
+        if (!ca.closed or !cb.closed) continue;
+        const ab_comp = a.m.bounds(ca.bounds);
+        const bb_comp = b.m.bounds(cb.bounds);
+        const comp_ov = Box{ .lo = @max(ab_comp.lo, bb_comp.lo), .hi = @min(ab_comp.hi, bb_comp.hi) };
+        const ov_min = @reduce(.Min, comp_ov.hi - comp_ov.lo);
+        if (ov_min <= hit.depth + eps) continue;
+        const comp_cap = @min(
+            ov_min,
+            boxOverlapDepth(ca.bounds, a.m, cb.bounds, a_from_b),
+            boxOverlapDepth(cb.bounds, b.m, ca.bounds, b_from_a),
+        );
+        if (comp_cap <= hit.depth + eps) continue;
+        const span_ab = try componentObstruction(a, a_comps, ca, b, comp_ov, hit.box, c);
+        const span_ba = try componentObstruction(b, b_comps, cb, a, comp_ov, hit.box, c);
+        const span = @min(@max(span_ab, span_ba), comp_cap);
+        if (span > hit.depth) hit.depth = span;
+    }
 }
 
 /// Split triangle `tr` by a 3D plane `(plane_pt, plane_n)` into 1..3 child

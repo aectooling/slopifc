@@ -3,6 +3,7 @@ pub const types = @import("types.zig");
 pub const exclusions = @import("exclusions.zig");
 pub const report = @import("report.zig");
 const narrow = @import("narrow.zig");
+const envelope = @import("envelope.zig");
 const Tree = @import("bvh.zig").Tree;
 const Box = types.Box;
 pub const Scene = struct { meshes: []const types.Mesh, products: []const types.Product, excluded: exclusions.Index };
@@ -35,6 +36,8 @@ pub noinline fn run(result: std.mem.Allocator, scratch: std.mem.Allocator, s: Sc
     @memset(trees, null);
     const comps = try alloc.alloc(?narrow.Components, s.meshes.len);
     @memset(comps, null);
+    const cylinders = try alloc.alloc(?envelope.Cylinder, s.meshes.len);
+    @memset(cylinders, null);
     const boxes = try alloc.alloc(Box, s.products.len);
     var origin: types.V = @splat(types.inf);
     for (s.products) |p| origin = @min(origin, p.origin);
@@ -88,6 +91,7 @@ pub noinline fn run(result: std.mem.Allocator, scratch: std.mem.Allocator, s: Sc
                     excluded_pairs += 1;
                     continue;
                 }
+                if (try envelope.reject(s.meshes, prod, other, origin, cylinders, c)) continue;
                 const swap = prod.model > other.model or (prod.model == other.model and prod.id > other.id);
                 const a = if (swap) other else prod;
                 const b = if (swap) prod else other;
