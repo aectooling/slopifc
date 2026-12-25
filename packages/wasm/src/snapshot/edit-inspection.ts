@@ -26,7 +26,7 @@ export type IfcEditableProperty = {
 export type IfcEditInspection = {
   revision: number
   index: { buildMs: number; setCount: number; mostShared: { set: number; product: number; users: number } | null }
-  identity: { name: string; attribute: number; value: string; omitted: boolean }[]
+  identity: { name: string; attribute: number; value: string; omitted: boolean; invalidUtf8?: true; rawBytes?: Uint8Array }[]
   occurrenceSetNames: string[]
   globalId: string
   ownerHistory?: bigint | undefined
@@ -45,7 +45,10 @@ function refs(value: IfcValue | undefined): bigint[] {
 function scalar(value: IfcValue | undefined): EditValue | undefined {
   switch (value?.kind) {
     case 'omitted': return value
-    case 'string': return { kind: 'string', value: value.value }
+    case 'string':
+      return value.invalidUtf8
+        ? { kind: 'string', value: value.value, invalidUtf8: true, rawBytes: value.rawBytes! }
+        : { kind: 'string', value: value.value }
     case 'integer': return value
     case 'real': return { kind: 'real64', value: value.value }
     case 'enum': return { kind: 'enumeration', value: value.value }
@@ -151,5 +154,21 @@ function inspectEditingInner(model: IfcModel, data: { expressID: number | bigint
     }
     if (entry.source === 'occurrence') overrides.set(setName, names)
   }
-  return { revision, index: metrics, occurrenceSetNames, identity: identity.map(field => ({ ...field, value: product.getString(field.attribute) ?? '', omitted: product.get(field.attribute).kind === 'omitted' })), globalId: product.getString('GlobalId') ?? '', ...(get(product, 'OwnerHistory')?.kind === 'ref' ? { ownerHistory: product.getRef('OwnerHistory')?.getExpressID() } : {}), properties }
+  return {
+    revision,
+    index: metrics,
+    occurrenceSetNames,
+    identity: identity.map(field => {
+      const attr = product.get(field.attribute)
+      return {
+        ...field,
+        value: attr.kind === 'string' || attr.kind === 'enum' ? attr.value : '',
+        omitted: attr.kind === 'omitted',
+        ...(attr.kind === 'string' && attr.invalidUtf8 ? { invalidUtf8: true as const, rawBytes: attr.rawBytes! } : {}),
+      }
+    }),
+    globalId: product.getString('GlobalId') ?? '',
+    ...(get(product, 'OwnerHistory')?.kind === 'ref' ? { ownerHistory: product.getRef('OwnerHistory')?.getExpressID() } : {}),
+    properties,
+  }
 }

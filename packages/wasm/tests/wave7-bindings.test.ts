@@ -1,4 +1,6 @@
+import { execFile } from 'node:child_process'
 import { readFileSync } from 'node:fs'
+import { promisify } from 'node:util'
 import { describe, expect, it } from 'vitest'
 
 import {
@@ -8,9 +10,12 @@ import {
   IfcUnsupportedSchemaError,
   toEditValue,
   type EditValue,
+  type EditValueInput,
   type IfcValue,
 } from '../src/index.js'
+import { restoreWorkerError, serializeWorkerError } from '../src/errors.js'
 
+const runExecFile = promisify(execFile)
 const wasmBinary = readFileSync(new URL('../dist/slopifc.wasm', import.meta.url))
 const encoder = new TextEncoder()
 
@@ -144,6 +149,109 @@ describe('#175: byType with includeSubtypes on unknown schemas', () => {
       model.close()
     }
   })
+
+  it('throws IfcUnsupportedSchemaError consistently across prepare, prepareEditedGeometry, and iterGeometry for present and absent types on IFC4X3', async () => {
+    const runtime = await createSlopIfc({ wasmBinary })
+    const ifc4x3Bytes = buildIfcBytes('IFC4X3', records)
+
+    for (const entityTypes of [['IfcSite'], ['IfcWallStandardCase'], ['IfcProduct'], ['IfcWall']] as const) {
+      // prepare()
+      const m1 = await runtime.open(ifc4x3Bytes)
+      try {
+        let caught: unknown
+        try {
+          await m1.prepare({ render: { entityTypes: [...entityTypes], includeSubtypes: true } })
+        } catch (error) {
+          caught = error
+        }
+        expect(caught).toBeInstanceOf(IfcUnsupportedSchemaError)
+        expect((caught as IfcUnsupportedSchemaError).schema).toBe('IFC4X3')
+      } finally {
+        m1.close()
+      }
+
+      // prepareEditedGeometry()
+      const m2 = await runtime.open(ifc4x3Bytes)
+      try {
+        let caught: unknown
+        try {
+          m2.prepareEditedGeometry({ entityTypes: [...entityTypes], includeSubtypes: true })
+        } catch (error) {
+          caught = error
+        }
+        expect(caught).toBeInstanceOf(IfcUnsupportedSchemaError)
+        expect((caught as IfcUnsupportedSchemaError).schema).toBe('IFC4X3')
+      } finally {
+        m2.close()
+      }
+
+      // iterGeometry()
+      const m3 = await runtime.open(ifc4x3Bytes)
+      try {
+        let caught: unknown
+        try {
+          m3.iterGeometry({ entityTypes: [...entityTypes], includeSubtypes: true })
+        } catch (error) {
+          caught = error
+        }
+        expect(caught).toBeInstanceOf(IfcUnsupportedSchemaError)
+        expect((caught as IfcUnsupportedSchemaError).schema).toBe('IFC4X3')
+      } finally {
+        m3.close()
+      }
+    }
+  })
+
+  it('preserves IfcUnsupportedSchemaError class and schema across worker error serialization and packaged worker sessions', async () => {
+    const original = new IfcUnsupportedSchemaError('IFC4X3', 'unsupported IFC schema "IFC4X3": subtype queries need a supported schema')
+    const wire = serializeWorkerError(original)
+    const restored = restoreWorkerError({ type: 'error', ...wire })
+    expect(restored).toBeInstanceOf(IfcUnsupportedSchemaError)
+    expect((restored as IfcUnsupportedSchemaError).schema).toBe('IFC4X3')
+    expect(restored.message).toBe(original.message)
+
+    // Verify local session and real packaged Bun worker session both throw IfcUnsupportedSchemaError with schema === 'IFC4X3'.
+    const runtime = await createSlopIfc({ wasmBinary })
+    const ifc4x3Bytes = buildIfcBytes('IFC4X3', records)
+    const localSession = await runtime.openSession(ifc4x3Bytes, { worker: false })
+    try {
+      let caught: unknown
+      try {
+        await localSession.findPropertyByName(1n, 'Pset_SiteCommon', 'Reference')
+      } catch (error) {
+        caught = error
+      }
+      expect(caught).toBeInstanceOf(IfcUnsupportedSchemaError)
+      expect((caught as IfcUnsupportedSchemaError).schema).toBe('IFC4X3')
+    } finally {
+      localSession.dispose()
+    }
+
+    const distUrl = new URL('../dist/index.js', import.meta.url).href
+    const workerScript = `
+      import { createSlopIfc, IfcUnsupportedSchemaError } from ${JSON.stringify(distUrl)}
+      const src = new TextEncoder().encode(${JSON.stringify(new TextDecoder().decode(ifc4x3Bytes))})
+      const runtime = await createSlopIfc()
+      const session = await runtime.openSession(src, { worker: true })
+      try {
+        let caught
+        try {
+          await session.findPropertyByName(1n, 'Pset_SiteCommon', 'Reference')
+        } catch (error) {
+          caught = error
+        }
+        if (!(caught instanceof IfcUnsupportedSchemaError)) {
+          throw new Error('Expected IfcUnsupportedSchemaError, got ' + caught?.constructor?.name + ': ' + caught?.message)
+        }
+        if (caught.schema !== 'IFC4X3') {
+          throw new Error('Expected schema IFC4X3, got ' + String(caught.schema))
+        }
+      } finally {
+        session.dispose()
+      }
+    `
+    await runExecFile('bun', ['-e', workerScript], { timeout: 30_000 })
+  }, 35_000)
 })
 
 describe('#149: round-tripping read IfcValue shapes into EditValue APIs', () => {
@@ -342,6 +450,22 @@ describe('#149: round-tripping read IfcValue shapes into EditValue APIs', () => 
     expect(() => toEditValue({ kind: 'typed', typeName: 'IFCLABEL', values: [] })).toThrow(IfcInvalidArgumentError)
     expect(() => toEditValue({ kind: 'binary', value: Uint8Array.of(1), bitLength: -1 })).toThrow(IfcInvalidArgumentError)
     expect(() => toEditValue({ kind: 'binary', value: Uint8Array.of(1), bitLength: 1.5 })).toThrow(IfcInvalidArgumentError)
+
+    // Hybrid or malformed typed shapes must never crash with a native TypeError.
+    const hybrid = {
+      kind: 'typed',
+      name: 'IFCLABEL',
+      typeName: 'IFCLABEL',
+      values: [{ kind: 'string', value: 'A' }],
+    } as unknown as EditValueInput
+    expect(toEditValue(hybrid)).toEqual({
+      kind: 'typed',
+      name: 'IFCLABEL',
+      value: { kind: 'string', value: 'A' },
+    })
+    expect(() => toEditValue({ kind: 'typed', name: 'IFCLABEL' } as unknown as EditValueInput)).toThrow(IfcInvalidArgumentError)
+    expect(() => toEditValue({ kind: 'typed', name: 'IFCLABEL', value: null } as unknown as EditValueInput)).toThrow(IfcInvalidArgumentError)
+    expect(() => toEditValue({ kind: 'typed', typeName: 'IFCLABEL', values: [null] } as unknown as EditValueInput)).toThrow(IfcInvalidArgumentError)
   })
 
   it('accepts read IfcValue shapes through IfcModelSession setAttribute, setAttributes, setProperty, and commit', async () => {
@@ -608,4 +732,72 @@ describe('#176: non-UTF-8 raw bytes detection, access, lossy round-trip guard, a
       model.close()
     }
   })
+
+  it('preserves invalidUtf8 and rawBytes through local and worker session inspectEdit and refuses lossy write-back', async () => {
+    const runtime = await createSlopIfc({ wasmBinary })
+
+    // Local session (`worker: false`)
+    const localSession = await runtime.openSession(fixture, { worker: false })
+    try {
+      await localSession.prepareSnapshot({ render: false })
+      await localSession.enterEditing()
+      const inspected = await localSession.inspectEdit(1)
+      const zone = inspected.properties.find(p => p.name === 'Zone')
+      expect(zone?.value).toEqual({
+        kind: 'typed',
+        name: 'IFCLABEL',
+        value: {
+          kind: 'string',
+          value: 'S\uFFFDd',
+          invalidUtf8: true,
+          rawBytes: Uint8Array.of(0x53, 0xfc, 0x64),
+        },
+      })
+      const nameIdentity = inspected.identity.find(field => field.name === 'Name')
+      expect(nameIdentity).toMatchObject({
+        name: 'Name',
+        value: 'S\uFFFDdwand',
+        invalidUtf8: true,
+        rawBytes: Uint8Array.of(0x53, 0xfc, 0x64, 0x77, 0x61, 0x6e, 0x64),
+      })
+      await expect(localSession.setProperty(1, 'Pset_Test', 'Zone', zone!.value)).rejects.toThrow(/not valid UTF-8/i)
+      expect(await localSession.getRevision()).toBe(0n)
+    } finally {
+      localSession.dispose()
+    }
+
+    // Real packaged worker session (`worker: true`) under Bun
+    const distUrl = new URL('../dist/index.js', import.meta.url).href
+    const fixtureArray = Array.from(fixture)
+    const workerScript = `
+      import { createSlopIfc } from ${JSON.stringify(distUrl)}
+      const src = Uint8Array.from(${JSON.stringify(fixtureArray)})
+      const runtime = await createSlopIfc()
+      const session = await runtime.openSession(src, { worker: true })
+      try {
+        await session.prepareSnapshot({ render: false })
+        await session.enterEditing()
+        const inspected = await session.inspectEdit(1)
+        const zone = inspected.properties.find(p => p.name === 'Zone')
+        const inner = zone?.value?.kind === 'typed' ? zone.value.value : undefined
+        if (inner?.kind !== 'string' || inner.invalidUtf8 !== true) {
+          throw new Error('Expected invalidUtf8: true on worker inspectEdit property value')
+        }
+        if (!(inner.rawBytes instanceof Uint8Array) || inner.rawBytes.length !== 3 || inner.rawBytes[1] !== 0xfc) {
+          throw new Error('Expected rawBytes [0x53, 0xfc, 0x64] on worker inspectEdit property value')
+        }
+        let refused = false
+        try {
+          await session.setProperty(1, 'Pset_Test', 'Zone', zone.value)
+        } catch (error) {
+          refused = /not valid UTF-8/i.test(error?.message ?? '')
+        }
+        if (!refused) throw new Error('Expected worker session.setProperty to refuse invalidUtf8 value')
+        if ((await session.getRevision()) !== 0n) throw new Error('Expected revision to remain 0n')
+      } finally {
+        session.dispose()
+      }
+    `
+    await runExecFile('bun', ['-e', workerScript], { timeout: 30_000 })
+  }, 35_000)
 })

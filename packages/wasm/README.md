@@ -604,9 +604,14 @@ directly, and `toEditValue(value)` converts any `IfcValue` into canonical
 Files from legacy exporters sometimes contain raw non-UTF-8 bytes (such as
 Windows-1252 `0xFC` for `ü`) inside STEP strings. `entity.get()` decodes those
 bytes lossily with `U+FFFD` (`\uFFFD`) in `value`, sets `invalidUtf8: true`, and
-attaches a caller-owned copy of the decoded STEP bytes in `rawBytes` so you can
-decode them with the file's encoding (for example
-`new TextDecoder('windows-1252').decode(v.rawBytes)`). Valid UTF-8 strings —
+attaches a caller-owned copy of the decoded STEP payload bytes in `rawBytes`.
+Because STEP Unicode escapes (such as `\X2\00F6\X0\`) are already expanded to
+UTF-8 in `rawBytes` alongside any raw legacy bytes, decode `rawBytes` with the
+file's legacy encoding (for example
+`new TextDecoder('windows-1252').decode(v.rawBytes)`) only for strings whose
+non-ASCII bytes are purely legacy-encoded; if a string mixes STEP Unicode
+escapes with raw legacy bytes, inspect `rawBytes` or `entity.rawLine()` instead
+of decoding the whole buffer blindly as Windows-1252. Valid UTF-8 strings —
 including intentional `U+FFFD` (`\X2\FFFD\X0\`) — leave `invalidUtf8` and
 `rawBytes` undefined. Passing a string `IfcValue` with `invalidUtf8: true`
 directly back to an edit API is refused instead of silently writing

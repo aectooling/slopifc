@@ -265,10 +265,23 @@ export function createIfcModel(
   ) => {
     applyFixedLiveCurveQuality(activeRaw, effectiveLiveCurveQuality(resolvedQuality, explicit), explicit)
   }
+  const checkSubtypeQueriesSupported = (typeID?: number) => {
+    if (subtypeQueriesSupported === true) return
+    try {
+      requireRaw().typeSelectionCount(handle, typeID ?? 0, true)
+      subtypeQueriesSupported = true
+    } catch (error) {
+      if (error instanceof IfcInvalidArgumentError && /unsupported IFC schema/i.test(error.message)) {
+        throw new IfcUnsupportedSchemaError(info.schema, error.message)
+      }
+      throw error
+    }
+  }
   const selectGeometryIDs = (options: ReturnType<typeof resolveGeometrySelection> | undefined) => {
     let selected = options?.expressIDs === undefined ? undefined : new Set(options.expressIDs)
     if (options?.entityTypes !== undefined) {
       const activeRaw = requireRaw()
+      if (options.includeSubtypes) checkSubtypeQueriesSupported()
       const typed = new Set<bigint>()
       for (const name of options.entityTypes) {
         const typeID = activeRaw.typeIDForName(handle, name)
@@ -708,6 +721,9 @@ export function createIfcModel(
       try {
         const projection = resolved.metadata
         if (projection !== undefined) {
+          if (projection.entityTypes.length > 0 && projection.includeSubtypes) {
+            checkSubtypeQueriesSupported()
+          }
           for (const type of projection.entityTypes) {
             activeRaw.projectMetadataType(handle, type)
           }
@@ -900,16 +916,7 @@ export function createIfcModel(
     },
     assertSubtypeQueriesSupported(typeID?: number) {
       assertReadable('entities.byType()')
-      if (subtypeQueriesSupported === true) return
-      try {
-        requireRaw().typeSelectionCount(handle, typeID ?? 0, true)
-        subtypeQueriesSupported = true
-      } catch (error) {
-        if (error instanceof IfcInvalidArgumentError && /unsupported IFC schema/i.test(error.message)) {
-          throw new IfcUnsupportedSchemaError(info.schema, error.message)
-        }
-        throw error
-      }
+      checkSubtypeQueriesSupported(typeID)
     },
     typeSelectionCount(typeID: number, includeSubtypes: boolean) {
       assertReadable('type selection count lookup')

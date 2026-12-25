@@ -204,5 +204,6 @@ export type ParserWorkerResponse = { revision?: number } & (
       sessionClosed?: boolean
       expectedAbiVersion?: number
       actualAbiVersion?: number
+      schema?: string
     }
 )

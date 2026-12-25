@@ -29,7 +29,8 @@ export type EditValue =
   | { kind: 'real32' | 'real64'; value: number }
   | { kind: 'boolean'; value: boolean }
   | { kind: 'logical'; value: boolean | 'unknown' }
-  | { kind: 'string' | 'enumeration'; value: string }
+  | { kind: 'string'; value: string; invalidUtf8?: true; rawBytes?: Uint8Array }
+  | { kind: 'enumeration'; value: string }
   | { kind: 'binary'; bytes: Uint8Array; bitLength: bigint }
   | { kind: 'ref'; expressID: bigint | number }
   | { kind: 'typed'; name: string; value: EditValue }
@@ -48,11 +49,11 @@ export type EditValueInput =
   | { kind: 'logical'; value: boolean | 'unknown' }
   | { kind: 'string'; value: string; invalidUtf8?: boolean; rawBytes?: Uint8Array }
   | { kind: 'enum' | 'enumeration'; value: string }
-  | { kind: 'binary'; bytes: Uint8Array; bitLength: bigint | number }
-  | { kind: 'binary'; value: Uint8Array; bitLength: bigint | number }
+  | { kind: 'binary'; bytes: Uint8Array; bitLength: bigint | number; value?: never }
+  | { kind: 'binary'; value: Uint8Array; bitLength: bigint | number; bytes?: never }
   | { kind: 'ref'; expressID: bigint | number }
-  | { kind: 'typed'; name: string; value: EditValueInput }
-  | { kind: 'typed'; typeName: string; values: readonly EditValueInput[] }
+  | { kind: 'typed'; name: string; value: EditValueInput; typeName?: never; values?: never }
+  | { kind: 'typed'; typeName: string; values: readonly EditValueInput[]; name?: never; value?: never }
   | { kind: 'list'; values: readonly EditValueInput[] }
 
 /**
@@ -107,7 +108,7 @@ function normalizeBitLength(rawBits: bigint | number): bigint {
 }
 
 function coerceWrappedEnum(wrapperName: unknown, child: EditValue): EditValue {
-  if (typeof wrapperName !== 'string' || child.kind !== 'enumeration' || typeof child.value !== 'string') {
+  if (typeof wrapperName !== 'string' || !child || typeof child !== 'object' || child.kind !== 'enumeration' || typeof child.value !== 'string') {
     return child
   }
   const upperWrapper = wrapperName.toUpperCase()
@@ -138,9 +139,13 @@ export function copyEditValue(value: EditValueInput, depth = 0): EditValue {
       const rawName = record.name !== undefined ? record.name : record.typeName
       const name = copyText(rawName) as string
       let child: EditValue
-      if (record.name !== undefined || record.value !== undefined) {
-        child = copyEditValue(record.value as EditValueInput, depth + 1)
-      } else {
+      if (record.value !== undefined) {
+        const copied = copyEditValue(record.value, depth + 1)
+        if (copied === null || typeof copied !== 'object') {
+          throw new IfcInvalidArgumentError('typed edit value child must be an edit value object')
+        }
+        child = copied
+      } else if (record.values !== undefined) {
         const values = record.values
         if (!values || typeof values !== 'object' || typeof values.length !== 'number') {
           throw new IfcInvalidArgumentError('typed edit value must supply value or a single-element values array')
@@ -149,7 +154,13 @@ export function copyEditValue(value: EditValueInput, depth = 0): EditValue {
         if (copied.length !== 1) {
           throw new IfcInvalidArgumentError(`typed edit value must wrap exactly one child value, received ${copied.length}`)
         }
-        child = copied[0]!
+        const single = copied[0]
+        if (single === null || typeof single !== 'object') {
+          throw new IfcInvalidArgumentError('typed edit value child must be an edit value object')
+        }
+        child = single
+      } else {
+        throw new IfcInvalidArgumentError('typed edit value must supply value or a single-element values array')
       }
       return { kind, name, value: coerceWrappedEnum(name, child) }
     }
@@ -322,9 +333,9 @@ class Encoder {
         const record = value as { name?: string; value?: EditValueInput; typeName?: string; values?: readonly EditValueInput[] }
         const name = record.name !== undefined ? record.name : record.typeName
         let child: EditValueInput
-        if (record.name !== undefined || record.value !== undefined) {
-          child = record.value as EditValueInput
-        } else {
+        if (record.value !== undefined) {
+          child = record.value
+        } else if (record.values !== undefined) {
           const values = record.values
           if (!values || typeof values !== 'object' || typeof values.length !== 'number') {
             throw new IfcInvalidArgumentError('typed edit value must supply value or a single-element values array')
@@ -333,6 +344,8 @@ class Encoder {
             throw new IfcInvalidArgumentError(`typed edit value must wrap exactly one child value, received ${values.length}`)
           }
           child = values[0]!
+        } else {
+          throw new IfcInvalidArgumentError('typed edit value must supply value or a single-element values array')
         }
         this.byte(11); this.blob(name as string); this.value(child, depth + 1); break
       }
