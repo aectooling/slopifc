@@ -2140,3 +2140,339 @@ test "thin 0.5 mm plate cuts small square opening and complete removal cleanly a
         try testing.expectEqual(@as(u32, 0), total_tris);
     }
 }
+
+test "shapeless IfcEarthworksCut and IfcOpeningElement skip cleanly without opening_fallback (#154)" {
+    const full = @import("geom.zig");
+    const parser = @import("../parser/parser.zig");
+    const step = @import("../testing/step_fixture.zig");
+
+    const base_decls =
+        "#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n" ++
+        "#2=IFCUNITASSIGNMENT((#1));\n" ++
+        "#3=IFCCARTESIANPOINT((0.,0.,0.));\n" ++
+        "#4=IFCAXIS2PLACEMENT3D(#3,$,$);\n" ++
+        "#5=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#4,$);\n" ++
+        "#6=IFCPROJECT('P',$,'P',$,$,$,$,(#5),#2);\n" ++
+        "#7=IFCLOCALPLACEMENT($,#4);\n" ++
+        "#8=IFCDIRECTION((0.,0.,1.));\n" ++
+        "#10=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,10.,10.);\n" ++
+        "#11=IFCEXTRUDEDAREASOLID(#10,#4,#8,1.);\n" ++
+        "#12=IFCSHAPEREPRESENTATION(#5,'Body','SweptSolid',(#11));\n" ++
+        "#13=IFCPRODUCTDEFINITIONSHAPE($,$,(#12));\n" ++
+        "#14=IFCGEOTECHNICALSTRATUM('G',$,'Ground',$,$,#7,#13,$,.SOLID.);\n" ++
+        "#20=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,2.,2.);\n" ++
+        "#21=IFCEXTRUDEDAREASOLID(#20,#4,#8,1.);\n" ++
+        "#22=IFCSHAPEREPRESENTATION(#5,'Body','SweptSolid',(#21));\n" ++
+        "#23=IFCPRODUCTDEFINITIONSHAPE($,$,(#22));\n" ++
+        "#24=IFCPRODUCTDEFINITIONSHAPE($,$,());\n";
+
+    // 1) Issue #154 exact cases on IFC4X3_ADD2: (1 shaped, 0 shapeless), (0, 1), (1, 1),
+    //    plus empty IfcProductDefinitionShape($,$,()) and IfcOpeningElement with $.
+    const clean_cases = .{
+        .{
+            "#30=IFCEARTHWORKSCUT('C1',$,'Cut',$,$,#7,#23,$,.EXCAVATION.);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#14,#30);",
+            @as(u32, 32),
+        },
+        .{
+            "#30=IFCEARTHWORKSCUT('C1',$,'Cut',$,$,#7,$,$,.EXCAVATION.);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#14,#30);",
+            @as(u32, 12),
+        },
+        .{
+            "#30=IFCEARTHWORKSCUT('C1',$,'Cut',$,$,#7,#23,$,.EXCAVATION.);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#14,#30);\n" ++
+                "#32=IFCEARTHWORKSCUT('C2',$,'Cut2',$,$,#7,$,$,.EXCAVATION.);\n#33=IFCRELVOIDSELEMENT('V2',$,$,$,#14,#32);",
+            @as(u32, 32),
+        },
+        .{
+            "#30=IFCEARTHWORKSCUT('C1',$,'Cut',$,$,#7,#24,$,.EXCAVATION.);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#14,#30);",
+            @as(u32, 12),
+        },
+        .{
+            "#30=IFCOPENINGELEMENT('O1',$,'Op',$,$,#7,$,$,.OPENING.);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#14,#30);",
+            @as(u32, 12),
+        },
+        .{
+            "#30=IFCOPENINGELEMENT('O1',$,'Op',$,$,#7,#24,$,.OPENING.);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#14,#30);\n" ++
+                "#32=IFCOPENINGELEMENT('O2',$,'Op2',$,$,#7,#23,$,.OPENING.);\n#33=IFCRELVOIDSELEMENT('V2',$,$,$,#14,#32);",
+            @as(u32, 32),
+        },
+        // Inherited shapeless opening on parent assembly (both alone and mixed with direct shaped cut).
+        .{
+            "#40=IFCELEMENTASSEMBLY('A1',$,'Asm',$,$,#7,$,$,$,$);\n#41=IFCRELAGGREGATES('AG',$,$,$,#40,(#14));\n" ++
+                "#30=IFCEARTHWORKSCUT('C1',$,'Cut',$,$,#7,$,$,.EXCAVATION.);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#40,#30);",
+            @as(u32, 12),
+        },
+        .{
+            "#40=IFCELEMENTASSEMBLY('A1',$,'Asm',$,$,#7,$,$,$,$);\n#41=IFCRELAGGREGATES('AG',$,$,$,#40,(#14));\n" ++
+                "#30=IFCEARTHWORKSCUT('C1',$,'Cut',$,$,#7,$,$,.EXCAVATION.);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#40,#30);\n" ++
+                "#32=IFCEARTHWORKSCUT('C2',$,'Cut2',$,$,#7,#23,$,.EXCAVATION.);\n#33=IFCRELVOIDSELEMENT('V2',$,$,$,#14,#32);",
+            @as(u32, 32),
+        },
+        // Direct shapeless opening + inherited shaped cut on parent assembly.
+        .{
+            "#40=IFCELEMENTASSEMBLY('A1',$,'Asm',$,$,#7,$,$,$,$);\n#41=IFCRELAGGREGATES('AG',$,$,$,#40,(#14));\n" ++
+                "#30=IFCEARTHWORKSCUT('C1',$,'Cut',$,$,#7,#23,$,.EXCAVATION.);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#40,#30);\n" ++
+                "#32=IFCEARTHWORKSCUT('C2',$,'Cut2',$,$,#7,$,$,.EXCAVATION.);\n#33=IFCRELVOIDSELEMENT('V2',$,$,$,#14,#32);",
+            @as(u32, 32),
+        },
+    };
+    inline for (clean_cases) |case| {
+        const src = step.document("IFC4X3_ADD2", &.{ base_decls, case[0] });
+        inline for (.{ geom.diagnostic.Mode.best_effort, geom.diagnostic.Mode.strict }) |mode| {
+            var file = try parser.parseBytes(testing.allocator, src, "cut154.ifc");
+            defer file.deinit();
+            var ctx = try full.PreparationContext.init(testing.allocator, &file);
+            defer ctx.deinit();
+            var records: [8]geom.diagnostic.Record = undefined;
+            var report: geom.diagnostic.Report = .{ .mode = mode, .capture_details = true, .records = &records };
+            const groups = (try full.walkElementGrouped(&ctx, &file, testing.allocator, file.byId(14).?, .{ .diagnostics = &report }, true)) orelse return error.TestUnexpectedResult;
+            defer {
+                for (groups) |*g| g.mesh.deinit();
+                testing.allocator.free(groups);
+            }
+            try testing.expectEqual(@as(u64, 0), report.observed_count);
+            try testing.expectEqual(@as(usize, 0), report.details().len);
+            try testing.expectEqual(@as(usize, 1), groups.len);
+            try testing.expectEqual(case[1], groups[0].mesh.nt);
+        }
+    }
+
+    // 2) Broken references (dangling #ref, wrong entity type, non-subtraction target,
+    //    malformed sibling alongside Reference, or malformed inherited opening) MUST still
+    //    report opening_fallback and fail strict mode.
+    const broken_cases = .{
+        .{
+            "#30=IFCEARTHWORKSCUT('C1',$,'Cut',$,$,#7,#99999,$,.EXCAVATION.);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#14,#30);",
+            Detail.missing_reference,
+        },
+        .{
+            "#30=IFCOPENINGELEMENT('O1',$,'Op',$,$,#7,#3,$,.OPENING.);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#14,#30);",
+            Detail.invalid_attribute,
+        },
+        // Non-subtraction targets (IfcProject, IfcProjectLibrary, IfcWall with $, Reference,
+        // Reference+#3, or Reference+#999999 — direct and inherited) must report opening_fallback
+        // and leave the best-effort host completely uncut (12 triangles).
+        .{
+            "#31=IFCRELVOIDSELEMENT('V1',$,$,$,#14,#6);",
+            Detail.invalid_attribute,
+        },
+        .{
+            "#30=IFCPROJECTLIBRARY('L1',$,'Lib',$,$,$,$,$,#2);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#14,#30);",
+            Detail.invalid_attribute,
+        },
+        .{
+            "#30=IFCWALL('W1',$,'EmptyWall',$,$,#7,$,$,$);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#14,#30);",
+            Detail.invalid_attribute,
+        },
+        .{
+            "#25=IFCSHAPEREPRESENTATION(#5,'Reference','SweptSolid',(#21));\n" ++
+                "#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#25));\n" ++
+                "#30=IFCWALL('W1',$,'RefWall',$,$,#7,#26,$,$);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#14,#30);",
+            Detail.invalid_attribute,
+        },
+        .{
+            "#25=IFCSHAPEREPRESENTATION(#5,'Reference','SweptSolid',(#21));\n" ++
+                "#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#25,#3));\n" ++
+                "#30=IFCWALL('W1',$,'RefWall',$,$,#7,#26,$,$);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#14,#30);",
+            Detail.invalid_attribute,
+        },
+        .{
+            "#25=IFCSHAPEREPRESENTATION(#5,'Reference','SweptSolid',(#21));\n" ++
+                "#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#25,#999999));\n" ++
+                "#30=IFCWALL('W1',$,'RefWall',$,$,#7,#26,$,$);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#14,#30);",
+            Detail.invalid_attribute,
+        },
+        .{
+            "#40=IFCELEMENTASSEMBLY('A1',$,'Asm',$,$,#7,$,$,$,$);\n#41=IFCRELAGGREGATES('AG',$,$,$,#40,(#14));\n" ++
+                "#25=IFCSHAPEREPRESENTATION(#5,'Reference','SweptSolid',(#21));\n" ++
+                "#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#25,#3));\n" ++
+                "#30=IFCWALL('W1',$,'RefWall',$,$,#7,#26,$,$);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#40,#30);",
+            Detail.invalid_attribute,
+        },
+        // IfcMaterialDefinitionRepresentation and IfcPresentationLayerAssignment are not IfcProductDefinitionShape
+        // and must NEVER subtract a host even when attribute 2 holds a Body representation list.
+        .{
+            "#29=IFCMATERIAL('M',$,$);\n#28=IFCMATERIALDEFINITIONREPRESENTATION($,$,(),#29);\n" ++
+                "#30=IFCOPENINGELEMENT('O1',$,'Op',$,$,#7,#28,$,.OPENING.);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#14,#30);",
+            Detail.invalid_attribute,
+        },
+        .{
+            "#28=IFCPRESENTATIONLAYERASSIGNMENT('L',$,(#22),$);\n" ++
+                "#30=IFCOPENINGELEMENT('O1',$,'Op',$,$,#7,#28,$,.OPENING.);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#14,#30);",
+            Detail.invalid_attribute,
+        },
+        // Malformed siblings alongside a Reference representation must report opening_fallback
+        // AND keep the best-effort host uncut (12 triangles, never subtracting Reference).
+        .{
+            "#25=IFCSHAPEREPRESENTATION(#5,'Reference','SweptSolid',(#21));\n" ++
+                "#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#25,#999999));\n" ++
+                "#30=IFCOPENINGELEMENT('O1',$,'Op',$,$,#7,#26,$,.OPENING.);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#14,#30);",
+            Detail.missing_reference,
+        },
+        .{
+            "#25=IFCSHAPEREPRESENTATION(#5,'Reference','SweptSolid',(#21));\n" ++
+                "#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#25,#3));\n" ++
+                "#30=IFCOPENINGELEMENT('O1',$,'Op',$,$,#7,#26,$,.OPENING.);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#14,#30);",
+            Detail.invalid_attribute,
+        },
+        // Displaced inherited openings with malformed Reference siblings must still report opening_fallback.
+        .{
+            "#40=IFCELEMENTASSEMBLY('A1',$,'Asm',$,$,#7,$,$,$,$);\n#41=IFCRELAGGREGATES('AG',$,$,$,#40,(#14));\n" ++
+                "#42=IFCCARTESIANPOINT((100.,0.,0.));\n#43=IFCAXIS2PLACEMENT3D(#42,$,$);\n#44=IFCLOCALPLACEMENT($,#43);\n" ++
+                "#25=IFCSHAPEREPRESENTATION(#5,'Reference','SweptSolid',(#21));\n" ++
+                "#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#25,#999999));\n" ++
+                "#30=IFCOPENINGELEMENT('O1',$,'Op',$,$,#44,#26,$,.OPENING.);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#40,#30);",
+            Detail.missing_reference,
+        },
+        .{
+            "#40=IFCELEMENTASSEMBLY('A1',$,'Asm',$,$,#7,$,$,$,$);\n#41=IFCRELAGGREGATES('AG',$,$,$,#40,(#14));\n" ++
+                "#42=IFCCARTESIANPOINT((100.,0.,0.));\n#43=IFCAXIS2PLACEMENT3D(#42,$,$);\n#44=IFCLOCALPLACEMENT($,#43);\n" ++
+                "#25=IFCSHAPEREPRESENTATION(#5,'Reference','SweptSolid',(#21));\n" ++
+                "#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#25,#3));\n" ++
+                "#30=IFCOPENINGELEMENT('O1',$,'Op',$,$,#44,#26,$,.OPENING.);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#40,#30);",
+            Detail.invalid_attribute,
+        },
+        // Displaced inherited opening with Body + malformed sibling (#999999 or #3 in either order).
+        .{
+            "#40=IFCELEMENTASSEMBLY('A1',$,'Asm',$,$,#7,$,$,$,$);\n#41=IFCRELAGGREGATES('AG',$,$,$,#40,(#14));\n" ++
+                "#42=IFCCARTESIANPOINT((100.,0.,0.));\n#43=IFCAXIS2PLACEMENT3D(#42,$,$);\n#44=IFCLOCALPLACEMENT($,#43);\n" ++
+                "#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#22,#999999));\n" ++
+                "#30=IFCOPENINGELEMENT('O1',$,'Op',$,$,#44,#26,$,.OPENING.);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#40,#30);",
+            Detail.missing_reference,
+        },
+        .{
+            "#40=IFCELEMENTASSEMBLY('A1',$,'Asm',$,$,#7,$,$,$,$);\n#41=IFCRELAGGREGATES('AG',$,$,$,#40,(#14));\n" ++
+                "#42=IFCCARTESIANPOINT((100.,0.,0.));\n#43=IFCAXIS2PLACEMENT3D(#42,$,$);\n#44=IFCLOCALPLACEMENT($,#43);\n" ++
+                "#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#22,#3));\n" ++
+                "#30=IFCOPENINGELEMENT('O1',$,'Op',$,$,#44,#26,$,.OPENING.);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#40,#30);",
+            Detail.invalid_attribute,
+        },
+        .{
+            "#40=IFCELEMENTASSEMBLY('A1',$,'Asm',$,$,#7,$,$,$,$);\n#41=IFCRELAGGREGATES('AG',$,$,$,#40,(#14));\n" ++
+                "#42=IFCCARTESIANPOINT((100.,0.,0.));\n#43=IFCAXIS2PLACEMENT3D(#42,$,$);\n#44=IFCLOCALPLACEMENT($,#43);\n" ++
+                "#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#3,#22));\n" ++
+                "#30=IFCOPENINGELEMENT('O1',$,'Op',$,$,#44,#26,$,.OPENING.);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#40,#30);",
+            Detail.invalid_attribute,
+        },
+        // Malformed inherited openings (dangling #ref, wrong-type Representation, non-subtraction target).
+        .{
+            "#40=IFCELEMENTASSEMBLY('A1',$,'Asm',$,$,#7,$,$,$,$);\n#41=IFCRELAGGREGATES('AG',$,$,$,#40,(#14));\n" ++
+                "#30=IFCEARTHWORKSCUT('C1',$,'Cut',$,$,#7,#999999,$,.EXCAVATION.);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#40,#30);",
+            Detail.missing_reference,
+        },
+        .{
+            "#40=IFCELEMENTASSEMBLY('A1',$,'Asm',$,$,#7,$,$,$,$);\n#41=IFCRELAGGREGATES('AG',$,$,$,#40,(#14));\n" ++
+                "#30=IFCOPENINGELEMENT('O1',$,'Op',$,$,#7,#3,$,.OPENING.);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#40,#30);",
+            Detail.invalid_attribute,
+        },
+        .{
+            "#40=IFCELEMENTASSEMBLY('A1',$,'Asm',$,$,#7,$,$,$,$);\n#41=IFCRELAGGREGATES('AG',$,$,$,#40,(#14));\n" ++
+                "#31=IFCRELVOIDSELEMENT('V1',$,$,$,#40,#6);",
+            Detail.invalid_attribute,
+        },
+    };
+    inline for (broken_cases) |case| {
+        const src = step.document("IFC4X3_ADD2", &.{ base_decls, case[0] });
+        var file = try parser.parseBytes(testing.allocator, src, "broken154.ifc");
+        defer file.deinit();
+        var ctx = try full.PreparationContext.init(testing.allocator, &file);
+        defer ctx.deinit();
+        var records: [8]geom.diagnostic.Record = undefined;
+        var report: geom.diagnostic.Report = .{ .mode = .best_effort, .capture_details = true, .records = &records };
+        const groups = (try full.walkElementGrouped(&ctx, &file, testing.allocator, file.byId(14).?, .{ .diagnostics = &report }, true)) orelse return error.TestUnexpectedResult;
+        defer {
+            for (groups) |*g| g.mesh.deinit();
+            testing.allocator.free(groups);
+        }
+        // Best-effort host must remain completely uncut (12 triangles, never subtracting Reference or PresentationLayerAssignment).
+        try testing.expectEqual(@as(usize, 1), groups.len);
+        try testing.expectEqual(@as(u32, 12), groups[0].mesh.nt);
+        var found = false;
+        for (report.details()) |rec| {
+            if (rec.reason == geom.diagnostic.Reason.opening_fallback and rec.detail == case[1]) {
+                found = true;
+                break;
+            }
+        }
+        try testing.expect(found);
+
+        var strict: geom.diagnostic.Report = .{ .mode = .strict };
+        try testing.expectError(error.IncompleteGeometry, full.walkElementGrouped(&ctx, &file, testing.allocator, file.byId(14).?, .{ .diagnostics = &strict }, true));
+    }
+
+    // 2b) Intersecting direct & inherited openings with Body + wrong-type sibling (#22,#3) / (#3,#22):
+    //     retain the valid Body cut in best_effort (32 tris) while reporting opening_fallback and failing strict!
+    const body_plus_bad_cases = .{
+        "#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#22,#3));\n#30=IFCOPENINGELEMENT('O1',$,'Op',$,$,#7,#26,$,.OPENING.);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#14,#30);",
+        "#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#3,#22));\n#30=IFCOPENINGELEMENT('O1',$,'Op',$,$,#7,#26,$,.OPENING.);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#14,#30);",
+        "#40=IFCELEMENTASSEMBLY('A1',$,'Asm',$,$,#7,$,$,$,$);\n#41=IFCRELAGGREGATES('AG',$,$,$,#40,(#14));\n#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#22,#3));\n#30=IFCOPENINGELEMENT('O1',$,'Op',$,$,#7,#26,$,.OPENING.);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#40,#30);",
+        "#40=IFCELEMENTASSEMBLY('A1',$,'Asm',$,$,#7,$,$,$,$);\n#41=IFCRELAGGREGATES('AG',$,$,$,#40,(#14));\n#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#3,#22));\n#30=IFCOPENINGELEMENT('O1',$,'Op',$,$,#7,#26,$,.OPENING.);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#40,#30);",
+    };
+    inline for (body_plus_bad_cases) |extra| {
+        const src = step.document("IFC4X3_ADD2", &.{ base_decls, extra });
+        var file = try parser.parseBytes(testing.allocator, src, "bodybad154.ifc");
+        defer file.deinit();
+        var ctx = try full.PreparationContext.init(testing.allocator, &file);
+        defer ctx.deinit();
+        var records: [8]geom.diagnostic.Record = undefined;
+        var report: geom.diagnostic.Report = .{ .mode = .best_effort, .capture_details = true, .records = &records };
+        const groups = (try full.walkElementGrouped(&ctx, &file, testing.allocator, file.byId(14).?, .{ .diagnostics = &report }, true)) orelse return error.TestUnexpectedResult;
+        defer {
+            for (groups) |*g| g.mesh.deinit();
+            testing.allocator.free(groups);
+        }
+        try testing.expectEqual(@as(usize, 1), groups.len);
+        try testing.expectEqual(@as(u32, 32), groups[0].mesh.nt);
+        var found = false;
+        for (report.details()) |rec| {
+            if (rec.reason == geom.diagnostic.Reason.opening_fallback and rec.detail == Detail.invalid_attribute) {
+                found = true;
+                break;
+            }
+        }
+        try testing.expect(found);
+
+        var strict: geom.diagnostic.Report = .{ .mode = .strict };
+        try testing.expectError(error.IncompleteGeometry, full.walkElementGrouped(&ctx, &file, testing.allocator, file.byId(14).?, .{ .diagnostics = &strict }, true));
+    }
+
+    // 3) Direct poly_csg.subtractOpenings with an unfiltered OpeningsIndex:
+    //    - skips shapeless openings cleanly,
+    //    - flags Body + wrong-type sibling (#22,#3) and (#3,#22) as incomplete with opening_fallback.
+    {
+        const poly = @import("poly_csg.zig");
+        const src = step.document("IFC4X3_ADD2", &.{
+            base_decls,
+            "#30=IFCEARTHWORKSCUT('C1',$,'Cut',$,$,#7,$,$,.EXCAVATION.);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#14,#30);",
+        });
+        var file = try parser.parseBytes(testing.allocator, src, "direct154.ifc");
+        defer file.deinit();
+        var openings = try geom.openings.buildOpeningsIndex(&file, testing.allocator);
+        defer geom.openings.deinitOpeningsIndex(&openings, testing.allocator);
+        var mesh: ?geom.MeshType = null;
+        var issues: geom.diagnostic.Issues = .{};
+        const sub = try poly.subtractOpenings(testing.allocator, &openings, &file, file.byId(14).?, file.byId(11).?, geom.mapping.Mat4.identity(), &mesh, geom.mapping.Mat4.identity(), &issues, null, null);
+        if (mesh) |*m| m.deinit();
+        try testing.expect(!sub.cut_any);
+        try testing.expect(!sub.incomplete);
+        try testing.expect(!issues.incomplete());
+    }
+    inline for (.{ "(#22,#3)", "(#3,#22)" }) |pair| {
+        const poly = @import("poly_csg.zig");
+        const src = step.document("IFC4X3_ADD2", &.{
+            base_decls,
+            "#26=IFCPRODUCTDEFINITIONSHAPE($,$," ++ pair ++ ");\n" ++
+                "#30=IFCOPENINGELEMENT('O1',$,'Op',$,$,#7,#26,$,.OPENING.);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#14,#30);",
+        });
+        var file = try parser.parseBytes(testing.allocator, src, "directbodybad154.ifc");
+        defer file.deinit();
+        var openings = try geom.openings.buildOpeningsIndex(&file, testing.allocator);
+        defer geom.openings.deinitOpeningsIndex(&openings, testing.allocator);
+        var mesh: ?geom.MeshType = null;
+        var issues: geom.diagnostic.Issues = .{};
+        const sub = try poly.subtractOpenings(testing.allocator, &openings, &file, file.byId(14).?, file.byId(11).?, geom.mapping.Mat4.identity(), &mesh, geom.mapping.Mat4.identity(), &issues, null, null);
+        defer if (mesh) |*m| m.deinit();
+        try testing.expect(sub.cut_any);
+        try testing.expect(sub.incomplete);
+        try testing.expect(issues.has(.opening_fallback));
+    }
+}

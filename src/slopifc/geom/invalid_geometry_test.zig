@@ -2363,3 +2363,72 @@ test "slab #875 with real 2x2 mm through-opening cuts cleanly as second or sole 
         try std.testing.expect(tris >= 48);
     }
 }
+
+test "omitted IfcProject.UnitsInContext agrees across resolvers with unused or library units (#162)" {
+    const prepared = @import("prepared_geometry.zig");
+    const units_mm =
+        "#1=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);\n" ++
+        "#2=IFCUNITASSIGNMENT((#1));\n";
+    const slab_prefix = "#3=IFCPROJECT('0000000000000000000003',$,'House',$,$,$,$,(#4),";
+    const slab_rest =
+        ");\n" ++
+        "#4=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#5,$);\n" ++
+        "#5=IFCAXIS2PLACEMENT3D(#6,$,$);\n" ++
+        "#6=IFCCARTESIANPOINT((0.,0.,0.));\n" ++
+        "#7=IFCDIRECTION((0.,0.,1.));\n" ++
+        "#8=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,6000.,4000.);\n" ++
+        "#9=IFCEXTRUDEDAREASOLID(#8,#5,#7,200.);\n" ++
+        "#10=IFCSHAPEREPRESENTATION(#4,'Body','SweptSolid',(#9));\n" ++
+        "#11=IFCPRODUCTDEFINITIONSHAPE($,$,(#10));\n" ++
+        "#12=IFCLOCALPLACEMENT($,#5);\n" ++
+        "#13=IFCSLAB('0000000000000000000013',$,'Slab',$,$,#12,#11,$,$);\n";
+    const library_m =
+        "#21=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n" ++
+        "#22=IFCUNITASSIGNMENT((#21));\n" ++
+        "#23=IFCPROJECTLIBRARY('0000000000000000000023',$,'Library',$,$,$,$,$,#22);\n" ++
+        "#24=IFCRELDECLARES('0000000000000000000024',$,$,$,#3,(#23));\n";
+    const library_mm =
+        "#21=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);\n" ++
+        "#22=IFCUNITASSIGNMENT((#21));\n" ++
+        "#23=IFCPROJECTLIBRARY('0000000000000000000023',$,'Library',$,$,$,$,$,#22);\n" ++
+        "#24=IFCRELDECLARES('0000000000000000000024',$,$,$,#3,(#23));\n";
+
+    const render_flags = flags | prepared.prepare_flag_coordinate_to_origin | prepared.prepare_flag_include_bounds | prepared.prepare_flag_include_normals;
+    const cases = .{
+        .{ units_mm ++ slab_prefix ++ "#2" ++ slab_rest, @as(f64, 6.0) },
+        .{ units_mm ++ slab_prefix ++ "#2" ++ slab_rest ++ library_m, @as(f64, 6.0) },
+        .{ library_m ++ units_mm ++ slab_prefix ++ "#2" ++ slab_rest, @as(f64, 6.0) },
+        .{ units_mm ++ slab_prefix ++ "$" ++ slab_rest, @as(f64, 6000.0) },
+        .{ slab_prefix ++ "$" ++ slab_rest, @as(f64, 6000.0) },
+        .{ library_mm ++ slab_prefix ++ "$" ++ slab_rest, @as(f64, 6000.0) },
+        .{ slab_prefix ++ "$" ++ slab_rest ++ library_mm, @as(f64, 6000.0) },
+    };
+    inline for (cases) |case| {
+        const doc = step.document("IFC4", &.{case[0]});
+        inline for (.{ diag.Mode.best_effort, diag.Mode.strict }) |mode| {
+            var file = try parser.parseBytes(a, doc, "units162.ifc");
+            defer file.deinit();
+            var records: [8]diag.Record = undefined;
+            var report: diag.Report = .{ .mode = mode, .capture_details = true, .records = &records };
+            var res = try native.buildReported(a, &file, render_flags, null, &report);
+            defer res.render_storage.deinit(a);
+            try std.testing.expectEqual(@as(u32, 1), res.render.instance_count);
+            try std.testing.expectEqual(@as(u64, 0), report.observed_count);
+            try std.testing.expectEqual(@as(usize, 0), report.details().len);
+            const width: f64 = @as(f64, res.render_storage.model_bounds[3]) - @as(f64, res.render_storage.model_bounds[0]);
+            try std.testing.expectApproxEqRel(case[1], width, 1e-4);
+        }
+    }
+
+    // Conflicting length units in the project assignment must still fail cleanly.
+    const conflicting = step.document("IFC4", &.{
+        "#1=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);\n" ++
+            "#21=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n" ++
+            "#2=IFCUNITASSIGNMENT((#1,#21));\n" ++
+            slab_prefix ++ "#2" ++ slab_rest,
+    });
+    var bad_file = try parser.parseBytes(a, conflicting, "conflict162.ifc");
+    defer bad_file.deinit();
+    var strict: diag.Report = .{ .mode = .strict };
+    try std.testing.expectError(error.IncompleteGeometry, native.buildReported(a, &bad_file, render_flags, null, &strict));
+}

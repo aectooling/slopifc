@@ -127,35 +127,21 @@ function polylinePoints(model: IfcModel, curve: IfcEntity): Vec3[] {
 }
 
 export function resolveLengthScale(model: IfcModel) {
-  let hasProjectAssignment = false
-  for (const project of model.getEntities().byType('IFCPROJECT', { includeSubtypes: true })) {
+  let sawProject = false
+  for (const project of model.getEntities().byType('IFCPROJECT')) {
+    sawProject = true
     // UnitsInContext is attribute 8 in every bundled IFC schema.
     const assignmentValue = optionalUnitAttribute(project, 8)
-    if (assignmentValue?.kind !== 'ref') continue
-    hasProjectAssignment = true
+    if (assignmentValue === undefined || assignmentValue.kind === 'omitted') continue
+    if (assignmentValue.kind !== 'ref') return 1
     const assignment = model.getEntities().get(assignmentValue.expressID)
-    const scale = assignmentLengthScale(model, assignment)
-    if (scale !== undefined) return scale
+    return assignmentLengthScale(model, assignment) ?? 1
   }
-  // An explicit project assignment makes unrelated unit declarations irrelevant.
-  if (hasProjectAssignment) return 1
+  // Once a project is present, unrelated unit declarations are never consulted.
+  if (sawProject) return 1
 
-  let hasAssignment = false
   for (const assignment of model.getEntities().byType('IFCUNITASSIGNMENT')) {
-    hasAssignment = true
-    const scale = assignmentLengthScale(model, assignment)
-    if (scale !== undefined) return scale
-  }
-  if (hasAssignment) return 1
-
-  // Keep support for older focused fixtures containing only a bare unit.
-  for (const unit of model.getEntities().byType('IFCCONVERSIONBASEDUNIT', { includeSubtypes: true })) {
-    const scale = lengthUnitScale(unit)
-    if (scale !== undefined) return scale
-  }
-  for (const unit of model.getEntities().byType('IFCSIUNIT')) {
-    const scale = lengthUnitScale(unit)
-    if (scale !== undefined) return scale
+    return assignmentLengthScale(model, assignment) ?? 1
   }
   return 1
 }
