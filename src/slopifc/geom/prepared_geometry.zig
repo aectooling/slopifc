@@ -965,11 +965,18 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             vertices.* = output;
         }
 
+        const GeometryTriFaces = struct {
+            tri_faces: []u32,
+            source_face_count: u32,
+        };
+        const TriFaceMap = std.AutoHashMapUnmanaged(u32, GeometryTriFaces);
+
         const FaceGroup = struct {
             end: usize,
             palette: ?color_mod.FaceColors = null,
+            tri_faces: ?[]const u32 = null,
 
-            fn read(instances: []const TempInstance, start: usize, columns: GeometryColumns, materials: *material_mod.MaterialTable, cancellation: ?*const std.atomic.Value(u32)) RenderBuildError!FaceGroup {
+            fn read(instances: []const TempInstance, start: usize, columns: GeometryColumns, materials: *material_mod.MaterialTable, tri_face_map: *const TriFaceMap, cancellation: ?*const std.atomic.Value(u32)) RenderBuildError!FaceGroup {
                 if (cancellation) |token| if (token.load(.acquire) != 0) return error.Cancelled;
                 const first = instances[start];
                 const g = first.geometry_index;
@@ -980,7 +987,14 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 // Cuts and dropped faces invalidate the original face ordering.
                 if (!first.mapped_style) {
                     if (materials.colors.by_face.get(columns.item_ids.items[g])) |palette| {
-                        if (palette.indices.len == columns.index_counts.items[g] / 3) return .{ .end = end, .palette = palette };
+                        const tri_count = columns.index_counts.items[g] / 3;
+                        if (tri_face_map.get(g)) |face_map| {
+                            if (face_map.source_face_count == palette.indices.len and face_map.tri_faces.len == tri_count) {
+                                return .{ .end = end, .palette = palette, .tri_faces = face_map.tri_faces };
+                            }
+                        } else if (palette.indices.len == tri_count) {
+                            return .{ .end = end, .palette = palette };
+                        }
                     }
                 }
                 return .{ .end = end };
@@ -1010,24 +1024,31 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
         /// Partition only after the whole solid passes the precision checks.
         /// A material subset alone is generally an open surface. Reuse each
         /// partition for every occurrence of its original geometry.
-        fn splitFaceColors(a: std.mem.Allocator, expansion: *FaceRows, instances: *std.ArrayList(TempInstance), matrices: *std.ArrayList(f32), stride: u32, vertices: *ChunkedRenderList(f32), indices: *ChunkedRenderList(u32), columns: GeometryColumns, materials: *material_mod.MaterialTable, cancellation: ?*const std.atomic.Value(u32)) RenderBuildError!bool {
+        fn splitFaceColors(a: std.mem.Allocator, expansion: *FaceRows, instances: *std.ArrayList(TempInstance), matrices: *std.ArrayList(f32), stride: u32, vertices: *ChunkedRenderList(f32), indices: *ChunkedRenderList(u32), columns: GeometryColumns, materials: *material_mod.MaterialTable, tri_face_map: *const TriFaceMap, cancellation: ?*const std.atomic.Value(u32)) RenderBuildError!bool {
             if (materials.colors.by_face.count() == 0) return false;
             // Preflight the cross product before allocating any output. Count
-            // only palette entries actually referenced by the source faces.
+            // only palette entries actually referenced by emitted triangles.
             var local: std.AutoHashMapUnmanaged(u32, u32) = .empty;
             defer local.deinit(a);
             var start: usize = 0;
             var rows: usize = 0;
             var changed = false;
             while (start < instances.items.len) {
-                const group = try FaceGroup.read(instances.items, start, columns, materials, cancellation);
+                const group = try FaceGroup.read(instances.items, start, columns, materials, tri_face_map, cancellation);
                 var partitions: usize = 1;
                 if (group.palette) |palette| {
                     changed = true;
                     local.clearAndFree(a);
-                    for (palette.indices, 0..) |arg, i| {
-                        if (i % 1024 == 0) if (cancellation) |token| if (token.load(.acquire) != 0) return error.Cancelled;
-                        try local.put(a, @intCast(arg.value.integer), 0);
+                    if (group.tri_faces) |tf| {
+                        for (tf, 0..) |face_idx, i| {
+                            if (i % 1024 == 0) if (cancellation) |token| if (token.load(.acquire) != 0) return error.Cancelled;
+                            try local.put(a, @intCast(palette.indices[face_idx].value.integer), 0);
+                        }
+                    } else {
+                        for (palette.indices, 0..) |arg, i| {
+                            if (i % 1024 == 0) if (cancellation) |token| if (token.load(.acquire) != 0) return error.Cancelled;
+                            try local.put(a, @intCast(arg.value.integer), 0);
+                        }
                     }
                     partitions = local.count();
                 }
@@ -1057,7 +1078,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             while (start < instances.items.len) {
                 const g = instances.items[start].geometry_index;
                 const item_id = columns.item_ids.items[g];
-                const group = try FaceGroup.read(instances.items, start, columns, materials, cancellation);
+                const group = try FaceGroup.read(instances.items, start, columns, materials, tri_face_map, cancellation);
                 const end = group.end;
                 defer start = end;
                 const palette = group.palette orelse {
@@ -1067,23 +1088,32 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 };
                 const source_vertices = vertices.chunks.items[columns.vertex_chunk_indices.items[g]];
                 const source_indices = indices.chunks.items[columns.index_chunk_indices.items[g]][columns.index_offsets.items[g]..][0..columns.index_counts.items[g]];
-                faces.clearRetainingCapacity();
-                try faces.resize(a, palette.indices.len);
-                for (faces.items, 0..) |*face, i| face.* = @intCast(i);
-                @import("../wasm_sort.zig").sortUnstable(u32, faces.items, palette, struct {
-                    fn less(p: color_mod.FaceColors, l: u32, r: u32) bool {
-                        const li = p.indices[l].value.integer;
-                        const ri = p.indices[r].value.integer;
+                const tri_count = source_indices.len / 3;
+                const SortCtx = struct {
+                    palette: color_mod.FaceColors,
+                    tri_faces: ?[]const u32,
+                    fn faceIndex(self: @This(), tri: u32) usize {
+                        return if (self.tri_faces) |tf| tf[tri] else tri;
+                    }
+                    fn less(self: @This(), l: u32, r: u32) bool {
+                        const li = self.palette.indices[self.faceIndex(l)].value.integer;
+                        const ri = self.palette.indices[self.faceIndex(r)].value.integer;
                         return if (li == ri) l < r else li < ri;
                     }
-                }.less);
+                };
+                const sort_ctx = SortCtx{ .palette = palette, .tri_faces = group.tri_faces };
+                faces.clearRetainingCapacity();
+                try faces.resize(a, tri_count);
+                for (faces.items, 0..) |*tri, i| tri.* = @intCast(i);
+                @import("../wasm_sort.zig").sortUnstable(u32, faces.items, sort_ctx, SortCtx.less);
                 var lo: usize = 0;
                 while (lo < faces.items.len) {
                     if (cancellation) |token| if (token.load(.acquire) != 0) return error.Cancelled;
-                    const face = faces.items[lo];
-                    const color = palette.at(face);
+                    const first_face = sort_ctx.faceIndex(faces.items[lo]);
+                    const first_key = palette.indices[first_face].value.integer;
+                    const color = palette.at(first_face);
                     var hi = lo + 1;
-                    while (hi < faces.items.len and palette.indices[faces.items[hi]].value.integer == palette.indices[face].value.integer) hi += 1;
+                    while (hi < faces.items.len and palette.indices[sort_ctx.faceIndex(faces.items[hi])].value.integer == first_key) hi += 1;
                     defer lo = hi;
                     const corners = try indices.reserve((hi - lo) * 3);
                     if (local.capacity() / 32 > hi - lo) local.clearAndFree(a) else local.clearRetainingCapacity();
@@ -2187,6 +2217,12 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             defer geometry_bounds.deinit(abi_allocator);
             var geometry_precision: std.ArrayListUnmanaged(RenderPrecision) = .empty;
             defer geometry_precision.deinit(abi_allocator);
+            var geometry_tri_faces: TriFaceMap = .empty;
+            defer {
+                var tf_it = geometry_tri_faces.valueIterator();
+                while (tf_it.next()) |entry| abi_allocator.free(entry.tri_faces);
+                geometry_tri_faces.deinit(abi_allocator);
+            }
             var representation_item_ids: std.ArrayListUnmanaged(u64) = .empty;
             errdefer representation_item_ids.deinit(abi_allocator);
             var temp_instances: std.ArrayListUnmanaged(TempInstance) = .empty;
@@ -2704,6 +2740,16 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                             try product_shared_inserts.append(abi_allocator, if (reference_map != null) .{ .reference = shared_key } else .{ .shared = shared_key });
                             try sharing.put(abi_allocator, shared_key, geometry_index);
                         }
+                        if (group.mesh.tri_faces.len == group.mesh.nt and group.mesh.source_face_count != 0 and
+                            materials.colors.by_face.contains(group.item_id))
+                        {
+                            const owned = try abi_allocator.dupe(u32, group.mesh.tri_faces);
+                            errdefer abi_allocator.free(owned);
+                            try geometry_tri_faces.put(abi_allocator, geometry_index, .{
+                                .tri_faces = owned,
+                                .source_face_count = group.mesh.source_face_count,
+                            });
+                        }
                     }
 
                     if ((measured != null or placement_owed or placement_candidate) and geometry_index < product_geometry_start)
@@ -2875,6 +2921,11 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                     }
                     has_reference = reference_checkpoint[0];
                     bounds_reference = reference_checkpoint[1];
+                    for (product_geometry_start..geometry_vertex_offsets.items.len) |dropped_g| {
+                        if (geometry_tri_faces.fetchRemove(@intCast(dropped_g))) |removed| {
+                            abi_allocator.free(removed.value.tri_faces);
+                        }
+                    }
                     inline for (.{ &geometry_vertex_chunk_indices, &geometry_index_chunk_indices, &geometry_vertex_offsets, &geometry_vertex_counts, &geometry_index_offsets, &geometry_index_counts, &representation_item_ids, &geometry_precision }) |column| {
                         column.shrinkRetainingCapacity(@min(column.items.len, product_geometry_start));
                     }
@@ -3277,7 +3328,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             }
             var expansion = FaceRows{ .budget = &render_budget };
             defer expansion.release();
-            if (try splitFaceColors(abi_allocator, &expansion, &temp_instances, &instance_matrices, vertex_stride, &vertex_data, &indices, geometry_columns, &materials, cancellation)) compact_geometry = true;
+            if (try splitFaceColors(abi_allocator, &expansion, &temp_instances, &instance_matrices, vertex_stride, &vertex_data, &indices, geometry_columns, &materials, &geometry_tri_faces, cancellation)) compact_geometry = true;
             // Final-stage exclusions can leave materials only they referenced.
             if (compact_geometry) try compactMaterials(abi_allocator, temp_instances.items, &materials);
             if (compact_geometry or instancing) try compactGeometry(abi_allocator, temp_instances.items, vertex_stride, &vertex_data, &indices, geometry_columns, instancing);

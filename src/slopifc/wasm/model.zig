@@ -119,6 +119,7 @@ pub const Model = struct {
     anchor_unit_scale: ?f64 = null,
     geometry_diagnostics: ?*geometry_report.Owned = null,
     curve_quality_options: ?curve_quality.Options = null,
+    curve_quality_used_by_batches: bool = false,
     semantic_index: ?SemanticRelationIndex = null,
     semantic_queries: ?*@import("../semantic/queries.zig").Context = null,
     semantic_descriptor: SemanticIndexDescriptor = .{},
@@ -187,6 +188,7 @@ pub const Model = struct {
         const file = try self.projection(false);
         file.usable(options.mode == .best_effort) catch return error.UnreadableRecord;
         self.batch_iterator = try batches.Iterator.createWithQuality(abi_allocator, file, flags, ids, options, &self.batch_cancel, &.{}, self.curve_quality_options);
+        if (self.curve_quality_options != null) self.curve_quality_used_by_batches = true;
     }
 
     pub fn nextBatch(self: *Model) !?*batches.Batch {

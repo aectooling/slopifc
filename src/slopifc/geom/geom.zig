@@ -1693,6 +1693,7 @@ fn buildMeshFromFaceted(
 ) error{ OutOfMemory, GeometryTooLarge, IncompleteGeometry }!?Mesh {
     defer alloc.free(f.verts);
     defer alloc.free(f.tris);
+    defer if (f.tri_faces.len != 0) alloc.free(f.tri_faces);
     if (f.verts_are_welded) return buildMeshFromIndexedFaceted(mesh_alloc, f, error_out);
     if (error_out) |out| out.* = .{ 0, 0, 0 };
     var valid: usize = 0;
@@ -1707,6 +1708,9 @@ fn buildMeshFromFaceted(
     try weld.ensureTotalCapacity(alloc, reserve);
     const tris = try mesh_alloc.alloc(u32, valid * 3);
     errdefer mesh_alloc.free(tris);
+    const has_face_map = f.tri_faces.len == f.tris.len and f.source_face_count != 0;
+    const tri_faces: []u32 = if (has_face_map) try mesh_alloc.alloc(u32, valid) else &.{};
+    errdefer if (tri_faces.len != 0) mesh_alloc.free(tri_faces);
 
     var stack_remap: [1024]u32 = undefined;
     const heap_remap = if (f.verts.len > stack_remap.len) try alloc.alloc(u32, f.verts.len) else null;
@@ -1716,7 +1720,7 @@ fn buildMeshFromFaceted(
     @memset(remap, unmapped);
 
     var ti: usize = 0;
-    for (f.tris) |t| {
+    for (f.tris, 0..) |t, src_i| {
         if (t[0] >= f.verts.len or t[1] >= f.verts.len or t[2] >= f.verts.len) continue;
         inline for (0..3) |corner| {
             const source_index = t[corner];
@@ -1736,6 +1740,7 @@ fn buildMeshFromFaceted(
                 tris[3 * ti + corner] = mapped;
             }
         }
+        if (has_face_map) tri_faces[ti] = f.tri_faces[src_i];
         ti += 1;
     }
 
@@ -1764,6 +1769,8 @@ fn buildMeshFromFaceted(
         .verts = verts,
         .norms = norms,
         .tris = tris,
+        .tri_faces = tri_faces,
+        .source_face_count = if (has_face_map) f.source_face_count else 0,
         .raw_bounds = Mesh.computeRawBounds(verts, nv),
     };
 }
@@ -3854,6 +3861,7 @@ fn mapBodyItemMeshWithBooleans(
             if (f) |partial| {
                 alloc.free(partial.verts);
                 alloc.free(partial.tris);
+                if (partial.tri_faces.len != 0) alloc.free(partial.tri_faces);
             }
             return error.IncompleteGeometry;
         }
@@ -4954,8 +4962,19 @@ fn walkElementGroupedCore(
         {
             mapped_source = try mappedVoidedSelection(alloc, file, inst, bi.item, analytical);
             // This restricted source decoder is eligibility, not ordinary
-            // placement validation. General valid frames keep their old route.
-            if (mapped_source != null and @import("source_frame.zig").product(file, inst) == null) mapped_source = null;
+            // placement validation. General valid frames and non-canonical
+            // contexts keep their ordinary measured route.
+            if (mapped_source) |selected| {
+                const source_frame = @import("source_frame.zig");
+                const unit_scale = context.strict_unit_scale;
+                if (source_frame.product(file, inst) == null or
+                    !source_frame.canonicalContext(file, selected.selection.root_representation_id) or
+                    !source_frame.canonicalContext(file, selected.selection.representation_id) or
+                    unit_scale == null or source_frame.explicitLengthScale(file, unit_scale.?) == null)
+                {
+                    mapped_source = null;
+                }
+            }
         }
         const anchorable = ordinary_faceted and measurements != null and !bake_product_placement and !want_analytic and
             if (ordinaryProductPrecision(alloc, file, inst, bi.item, analytical)) |_| true else |err| if (err == error.OutOfMemory) return error.OutOfMemory else false;
@@ -5145,14 +5164,18 @@ fn walkElementGroupedCore(
                 const outer = source_frame.product(file, inst) orelse break :reference;
                 if (!std.mem.eql(f64, &outer.nominal.m, &placement.m)) break :reference;
                 const unit_scale = context.strict_unit_scale orelse break :reference;
+                if (source_frame.explicitLengthScale(file, unit_scale) == null) break :reference;
                 var marker: preparation_context_mod.SourceMarker = undefined;
                 var selected_map: ?MappedSourceSelection = null;
                 if (bi.via_map) {
                     selected_map = try mappedVoidedSelection(alloc, file, inst, bi.item, analytical) orelse break :reference;
                     if (!mappedSourceOrder(file, selected_map.?.path, body_items, body_ordinal)) break :reference;
+                    if (!source_frame.canonicalContext(file, selected_map.?.selection.root_representation_id) or
+                        !source_frame.canonicalContext(file, selected_map.?.selection.representation_id)) break :reference;
                     marker = mappedSourceMarker(inst, bi.item, selected_map.?, analytical, groups.items.len);
                 } else {
                     marker = try directSourceMarker(alloc, file, inst, bi.item, analytical, groups.items.len) orelse break :reference;
+                    if (!source_frame.canonicalContext(file, marker.representation_id)) break :reference;
                 }
                 var candidate = (mappedVoidedReference(mesh_alloc, alloc, file, bi.item, context.curve_quality) catch |err| {
                     try errors.propagateResource(err);

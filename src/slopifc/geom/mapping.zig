@@ -3581,6 +3581,7 @@ fn earclip2Budgeted(
 }
 
 fn earclip2WithPolicy(alloc: std.mem.Allocator, pts2: []const V2, idx: *std.ArrayListUnmanaged(u32), out_tris: *std.ArrayListUnmanaged([3]u32), work_left: ?*usize) !bool {
+    const tri_start = out_tris.items.len;
     // Ensure CCW so ear tips have positive orientation. Area is taken in
     // current `idx` order (pts2 itself may be a larger pool).
     const signed_area = blk: {
@@ -3665,9 +3666,117 @@ fn earclip2WithPolicy(alloc: std.mem.Allocator, pts2: []const V2, idx: *std.Arra
     }
     if (idx.items.len == 3) {
         try out_tris.append(alloc, .{ idx.items[0], idx.items[1], idx.items[2] });
+        try relaxDiagonals2(alloc, pts2, out_tris.items[tri_start..]);
         return true;
     }
     return false;
+}
+
+/// Swap interior diagonals towards a Delaunay triangulation so collinear or
+/// nearly-collinear corners along a straight side do not leave zero-area
+/// slivers that collapse or flip under f32 placement.
+fn relaxDiagonals2(alloc: std.mem.Allocator, points: []const V2, tris: [][3]u32) !void {
+    if (tris.len < 2) return;
+    const none = std.math.maxInt(u32);
+    const count = std.math.mul(usize, 3, tris.len) catch return error.GeometryTooLarge;
+    if (count >= none) return error.GeometryTooLarge;
+    const Side = struct { ends: u64, edge: u32 };
+    const stack_edges = 96;
+    var twins_buf: [stack_edges]u32 = undefined;
+    var queued_buf: [stack_edges]bool = undefined;
+    var pending_buf: [stack_edges]u32 = undefined;
+    var sides_buf: [stack_edges]Side = undefined;
+
+    const use_heap = count > stack_edges;
+    const twins = if (use_heap) try alloc.alloc(u32, count) else twins_buf[0..count];
+    defer if (use_heap) alloc.free(twins);
+    @memset(twins, none);
+    const queued = if (use_heap) try alloc.alloc(bool, count) else queued_buf[0..count];
+    defer if (use_heap) alloc.free(queued);
+    @memset(queued, false);
+    const pending = if (use_heap) try alloc.alloc(u32, count) else pending_buf[0..count];
+    defer if (use_heap) alloc.free(pending);
+    var pending_len: usize = 0;
+
+    {
+        const sides = if (use_heap) try alloc.alloc(Side, count) else sides_buf[0..count];
+        defer if (use_heap) alloc.free(sides);
+        for (sides, 0..) |*side, e| {
+            const a = tris[e / 3][e % 3];
+            const b = tris[e / 3][(e + 1) % 3];
+            side.* = .{ .ends = @as(u64, @min(a, b)) << 32 | @max(a, b), .edge = @intCast(e) };
+        }
+        std.mem.sortUnstable(Side, sides, {}, struct {
+            fn before(_: void, p: Side, q: Side) bool {
+                return p.ends < q.ends;
+            }
+        }.before);
+        var start: usize = 0;
+        while (start < count) {
+            var end = start + 1;
+            while (end < count and sides[end].ends == sides[start].ends) end += 1;
+            const same = sides[start..end];
+            start = end;
+            if (same.len != 2) continue;
+            const e = same[0].edge;
+            const f = same[1].edge;
+            if (tris[e / 3][e % 3] == tris[f / 3][f % 3]) continue;
+            twins[e] = f;
+            twins[f] = e;
+            pending[pending_len] = e;
+            pending_len += 1;
+            queued[e] = true;
+        }
+    }
+
+    var swaps_left = @min(tris.len *| tris.len, 64 *| tris.len);
+    while (pending_len != 0) {
+        pending_len -= 1;
+        const e = pending[pending_len];
+        queued[e] = false;
+        const f = twins[e];
+        if (f == none) continue;
+        const i = e / 3;
+        const j = f / 3;
+        const a = tris[i][e % 3];
+        const b = tris[i][(e + 1) % 3];
+        const c = tris[i][(e + 2) % 3];
+        const d = tris[j][(f + 2) % 3];
+        if (!insideCircle2(points[a], points[b], points[c], points[d]) or
+            orient2(points[a], points[d], points[c]) <= face_orientation_epsilon or
+            orient2(points[d], points[b], points[c]) <= face_orientation_epsilon) continue;
+        if (swaps_left == 0) return;
+        swaps_left -= 1;
+        const bc = twins[3 * i + (e + 1) % 3];
+        const ca = twins[3 * i + (e + 2) % 3];
+        const ad = twins[3 * j + (f + 1) % 3];
+        const db = twins[3 * j + (f + 2) % 3];
+        tris[i] = .{ a, d, c };
+        tris[j] = .{ d, b, c };
+        twins[3 * i + 1] = 3 * j + 2;
+        twins[3 * j + 2] = 3 * i + 1;
+        for ([_]u32{ 3 * i, 3 * i + 2, 3 * j, 3 * j + 1 }, [_]u32{ ad, ca, db, bc }) |edge, twin| {
+            twins[edge] = twin;
+            if (twin == none) continue;
+            twins[twin] = edge;
+            if (queued[edge]) continue;
+            queued[edge] = true;
+            pending[pending_len] = edge;
+            pending_len += 1;
+        }
+    }
+}
+
+fn insideCircle2(a: V2, b: V2, c: V2, d: V2) bool {
+    var m: [3][3]f64 = undefined;
+    var size: f64 = 0;
+    for ([_]V2{ a, b, c }, &m) |p, *row| {
+        const x = p[0] - d[0];
+        const y = p[1] - d[1];
+        row.* = .{ x, y, x * x + y * y };
+        size = @max(size, row[2]);
+    }
+    return vec.dot(m[0], vec.cross(m[1], m[2])) > 1e-5 * size * size;
 }
 
 test "faceted cuts preserve subdivided edges without clipping sliver ears" {
@@ -5157,6 +5266,8 @@ fn collectPolygonalFaceSet(
     accum: Mat4,
     verts: *std.ArrayListUnmanaged(tax.Point3),
     tris: *std.ArrayListUnmanaged([3]u32),
+    tri_faces: ?*std.ArrayListUnmanaged(u32),
+    source_face_count: ?*u32,
     issues: ?*diagnostics.Issues,
 ) !void {
     const diagnostic_context = diagnostics.enter(issues, inst.id);
@@ -5184,104 +5295,115 @@ fn collectPolygonalFaceSet(
         diagnostics.noteDetail(issues, .dropped_topology, .empty_bound, inst.id);
         return;
     }; // Faces (arg2; Closed is arg1)
+    if (source_face_count) |count| count.* = std.math.cast(u32, faces.len) orelse 0;
     var outer: std.ArrayListUnmanaged(V3) = .empty;
     defer outer.deinit(alloc);
-    for (faces) |f| {
-        const id = switch (f.value) {
-            .ref_ => |ref_id| ref_id,
-            else => {
-                diagnostics.noteDetail(issues, .dropped_topology, .non_reference_member, inst.id);
-                continue;
-            },
-        };
-        if (file.cursorById(id)) |cursor| {
-            if (cursor.indexedPolygonalFaceCoordIndices()) |indices_val| {
-                var indices = indices_val;
-                outer.clearRetainingCapacity();
-                while (indices.next()) |one_based| {
-                    var pi: usize = if (one_based == 0) {
-                        diagnostics.noteDetail(issues, .dropped_topology, .invalid_index, 0);
-                        continue;
-                    } else one_based - 1;
-                    if (pn_index) |pnl| {
-                        if (pi >= pnl.len) {
+    for (faces, 0..) |f, face_index| {
+        const tri_start = tris.items.len;
+        face_body: {
+            const id = switch (f.value) {
+                .ref_ => |ref_id| ref_id,
+                else => {
+                    diagnostics.noteDetail(issues, .dropped_topology, .non_reference_member, inst.id);
+                    break :face_body;
+                },
+            };
+            if (file.cursorById(id)) |cursor| {
+                if (cursor.indexedPolygonalFaceCoordIndices()) |indices_val| {
+                    var indices = indices_val;
+                    outer.clearRetainingCapacity();
+                    while (indices.next()) |one_based| {
+                        var pi: usize = if (one_based == 0) {
+                            diagnostics.noteDetail(issues, .dropped_topology, .invalid_index, 0);
+                            continue;
+                        } else one_based - 1;
+                        if (pn_index) |pnl| {
+                            if (pi >= pnl.len) {
+                                diagnostics.noteDetail(issues, .dropped_topology, .invalid_index, 0);
+                                continue;
+                            }
+                            const mapped = positiveStepIndex(pnl[pi]) orelse {
+                                diagnostics.noteDetail(issues, .dropped_topology, .invalid_index, 0);
+                                continue;
+                            };
+                            pi = mapped - 1;
+                        }
+                        if (pi >= raw_pts.len) {
                             diagnostics.noteDetail(issues, .dropped_topology, .invalid_index, 0);
                             continue;
                         }
-                        const mapped = positiveStepIndex(pnl[pi]) orelse {
-                            diagnostics.noteDetail(issues, .dropped_topology, .invalid_index, 0);
-                            continue;
+                        try outer.append(alloc, raw_pts[pi]);
+                    }
+                    if (!indices.finishSingleListRecord()) {
+                        diagnostics.noteDetail(issues, .dropped_topology, .invalid_index, id);
+                        break :face_body;
+                    }
+                    if (outer.items.len < 3) {
+                        diagnostics.noteDetail(issues, .dropped_topology, .too_few_points, id);
+                        break :face_body;
+                    }
+                    try appendPolygon(alloc, verts, tris, outer.items, issues, &.{ .file = file, .transform = &accum });
+                    break :face_body;
+                }
+            }
+            const face = file.byId(id) orelse {
+                diagnostics.noteDetail(issues, .dropped_topology, .missing_reference, id);
+                break :face_body;
+            };
+            const idx_list = face.listAt(0) orelse {
+                diagnostics.noteDetail(issues, .dropped_topology, .empty_bound, face.id);
+                break :face_body;
+            }; // CoordIndex
+            outer.clearRetainingCapacity();
+            try appendIndexedRingTransformed(alloc, idx_list, pn_index, raw_pts, &outer, issues);
+            if (outer.items.len < 3) {
+                diagnostics.noteDetail(issues, .dropped_topology, .too_few_points, face.id);
+                break :face_body;
+            }
+            if (face.isType("IFCINDEXEDPOLYGONALFACEWITHVOIDS")) {
+                if (face.listAt(1)) |inner_lists| {
+                    var hole_storage: std.ArrayListUnmanaged([]V3) = .empty;
+                    defer {
+                        for (hole_storage.items) |h| alloc.free(h);
+                        hole_storage.deinit(alloc);
+                    }
+                    for (inner_lists) |inner| {
+                        const hole_idx = switch (inner.value) {
+                            .list => |l| l,
+                            else => {
+                                diagnostics.noteDetail(issues, .dropped_topology, .invalid_index, face.id);
+                                continue;
+                            },
                         };
-                        pi = mapped - 1;
-                    }
-                    if (pi >= raw_pts.len) {
-                        diagnostics.noteDetail(issues, .dropped_topology, .invalid_index, 0);
-                        continue;
-                    }
-                    try outer.append(alloc, raw_pts[pi]);
-                }
-                if (!indices.finishSingleListRecord()) {
-                    diagnostics.noteDetail(issues, .dropped_topology, .invalid_index, id);
-                    continue;
-                }
-                if (outer.items.len < 3) {
-                    diagnostics.noteDetail(issues, .dropped_topology, .too_few_points, id);
-                    continue;
-                }
-                try appendPolygon(alloc, verts, tris, outer.items, issues, &.{ .file = file, .transform = &accum });
-                continue;
-            }
-        }
-        const face = file.byId(id) orelse {
-            diagnostics.noteDetail(issues, .dropped_topology, .missing_reference, id);
-            continue;
-        };
-        const idx_list = face.listAt(0) orelse {
-            diagnostics.noteDetail(issues, .dropped_topology, .empty_bound, face.id);
-            continue;
-        }; // CoordIndex
-        outer.clearRetainingCapacity();
-        try appendIndexedRingTransformed(alloc, idx_list, pn_index, raw_pts, &outer, issues);
-        if (outer.items.len < 3) {
-            diagnostics.noteDetail(issues, .dropped_topology, .too_few_points, face.id);
-            continue;
-        }
-        if (face.isType("IFCINDEXEDPOLYGONALFACEWITHVOIDS")) {
-            if (face.listAt(1)) |inner_lists| {
-                var hole_storage: std.ArrayListUnmanaged([]V3) = .empty;
-                defer {
-                    for (hole_storage.items) |h| alloc.free(h);
-                    hole_storage.deinit(alloc);
-                }
-                for (inner_lists) |inner| {
-                    const hole_idx = switch (inner.value) {
-                        .list => |l| l,
-                        else => {
-                            diagnostics.noteDetail(issues, .dropped_topology, .invalid_index, face.id);
+                        var hole: std.ArrayListUnmanaged(V3) = .empty;
+                        errdefer hole.deinit(alloc);
+                        try appendIndexedRingTransformed(alloc, hole_idx, pn_index, raw_pts, &hole, issues);
+                        if (hole.items.len < 3) {
+                            diagnostics.noteDetail(issues, .dropped_topology, .too_few_points, face.id);
+                            hole.deinit(alloc);
                             continue;
-                        },
-                    };
-                    var hole: std.ArrayListUnmanaged(V3) = .empty;
-                    errdefer hole.deinit(alloc);
-                    try appendIndexedRingTransformed(alloc, hole_idx, pn_index, raw_pts, &hole, issues);
-                    if (hole.items.len < 3) {
-                        diagnostics.noteDetail(issues, .dropped_topology, .too_few_points, face.id);
-                        hole.deinit(alloc);
-                        continue;
+                        }
+                        const owned_hole = try hole.toOwnedSlice(alloc);
+                        errdefer alloc.free(owned_hole);
+                        try hole_storage.append(alloc, owned_hole);
                     }
-                    const owned_hole = try hole.toOwnedSlice(alloc);
-                    errdefer alloc.free(owned_hole);
-                    try hole_storage.append(alloc, owned_hole);
+                    if (hole_storage.items.len > 0) {
+                        try appendPolygonWithHoles(alloc, verts, tris, outer.items, hole_storage.items, issues, &.{ .file = file, .transform = &accum });
+                        break :face_body;
+                    }
                 }
-                if (hole_storage.items.len > 0) {
-                    try appendPolygonWithHoles(alloc, verts, tris, outer.items, hole_storage.items, issues, &.{ .file = file, .transform = &accum });
-                    continue;
-                }
+                diagnostics.noteDetail(issues, .dropped_topology, .empty_bound, face.id);
+                diagnostics.noteDetail(issues, .face_void_fallback, .empty_bound, face.id);
             }
-            diagnostics.noteDetail(issues, .dropped_topology, .empty_bound, face.id);
-            diagnostics.noteDetail(issues, .face_void_fallback, .empty_bound, face.id);
+            try appendPolygon(alloc, verts, tris, outer.items, issues, &.{ .file = file, .transform = &accum });
         }
-        try appendPolygon(alloc, verts, tris, outer.items, issues, &.{ .file = file, .transform = &accum });
+        if (tri_faces) |out| {
+            const added = tris.items.len - tri_start;
+            if (added != 0) {
+                const index = std.math.cast(u32, face_index) orelse return error.GeometryTooLarge;
+                try out.appendNTimes(alloc, index, added);
+            }
+        }
     }
 }
 
@@ -5338,6 +5460,9 @@ pub fn collectFacetedWithReplay(file: *const IfcFile, alloc: std.mem.Allocator, 
     defer verts.deinit(alloc);
     var tris: std.ArrayListUnmanaged([3]u32) = .empty;
     defer tris.deinit(alloc);
+    var tri_faces: std.ArrayListUnmanaged(u32) = .empty;
+    defer tri_faces.deinit(alloc);
+    var source_face_count: u32 = 0;
 
     const shell_based = isFacetedBrep(item) or
         item.isType("IFCSHELLBASEDSURFACEMODEL") or
@@ -5373,7 +5498,8 @@ pub fn collectFacetedWithReplay(file: *const IfcFile, alloc: std.mem.Allocator, 
     } else if (isTriangulatedFaceSet(item.type_name)) {
         try collectTriangulatedFaceSet(file, alloc, item, accum, &verts, &tris, issues);
     } else if (item.isType("IFCPOLYGONALFACESET") or item.isType("IFCTESSELLATEDFACESET")) {
-        try collectPolygonalFaceSet(file, alloc, item, accum, &verts, &tris, issues);
+        const track_faces = item.isType("IFCPOLYGONALFACESET") and file.byType("IFCINDEXEDCOLOURMAP").count() != 0;
+        try collectPolygonalFaceSet(file, alloc, item, accum, &verts, &tris, if (track_faces) &tri_faces else null, if (track_faces) &source_face_count else null, issues);
     } else {
         return null;
     }
@@ -5381,9 +5507,17 @@ pub fn collectFacetedWithReplay(file: *const IfcFile, alloc: std.mem.Allocator, 
     if (tris.items.len == 0 or verts.items.len == 0) return null;
     const owned_verts = try verts.toOwnedSlice(alloc);
     errdefer alloc.free(owned_verts);
+    const owned_tris = try tris.toOwnedSlice(alloc);
+    errdefer alloc.free(owned_tris);
+    const owned_faces = if (tri_faces.items.len == owned_tris.len and source_face_count != 0)
+        try tri_faces.toOwnedSlice(alloc)
+    else
+        &.{};
     return tax.Faceted{
         .verts = owned_verts,
-        .tris = try tris.toOwnedSlice(alloc),
+        .tris = owned_tris,
+        .tri_faces = owned_faces,
+        .source_face_count = if (owned_faces.len != 0) source_face_count else 0,
         .verts_are_welded = source_indexed,
     };
 }

@@ -776,13 +776,16 @@ pub const MapMeshCache = struct {
 
 fn packMasterIntoArena(arena_alloc: std.mem.Allocator, src: Mesh) error{OutOfMemory}!Mesh {
     const vn = std.math.add(usize, src.verts.len, src.norms.len) catch return error.OutOfMemory;
-    const total_words = std.math.add(usize, vn, src.tris.len) catch return error.OutOfMemory;
+    const vnt = std.math.add(usize, vn, src.tris.len) catch return error.OutOfMemory;
+    const total_words = std.math.add(usize, vnt, src.tri_faces.len) catch return error.OutOfMemory;
     if (total_words == 0) {
         return .{
             .allocator = arena_alloc,
             .verts = &.{},
             .norms = &.{},
             .tris = &.{},
+            .tri_faces = &.{},
+            .source_face_count = src.source_face_count,
             .nv = src.nv,
             .nt = src.nt,
             .raw_bounds = src.raw_bounds,
@@ -793,14 +796,18 @@ fn packMasterIntoArena(arena_alloc: std.mem.Allocator, src: Mesh) error{OutOfMem
     const verts: []f32 = @ptrCast(words[0..src.verts.len]);
     const norms: []f32 = @ptrCast(words[src.verts.len..][0..src.norms.len]);
     const tris: []u32 = words[src.verts.len + src.norms.len ..][0..src.tris.len];
+    const tri_faces: []u32 = if (src.tri_faces.len != 0) words[vnt..][0..src.tri_faces.len] else &.{};
     @memcpy(verts, src.verts);
     @memcpy(norms, src.norms);
     @memcpy(tris, src.tris);
+    if (tri_faces.len != 0) @memcpy(tri_faces, src.tri_faces);
     return .{
         .allocator = arena_alloc,
         .verts = verts,
         .norms = norms,
         .tris = tris,
+        .tri_faces = tri_faces,
+        .source_face_count = src.source_face_count,
         .nv = src.nv,
         .nt = src.nt,
         .raw_bounds = src.raw_bounds,
@@ -811,7 +818,8 @@ fn packMasterIntoArena(arena_alloc: std.mem.Allocator, src: Mesh) error{OutOfMem
 fn meshBytes(mesh: Mesh) ?usize {
     var total = std.math.mul(usize, mesh.verts.len, @sizeOf(f32)) catch return null;
     total = std.math.add(usize, total, std.math.mul(usize, mesh.norms.len, @sizeOf(f32)) catch return null) catch return null;
-    return std.math.add(usize, total, std.math.mul(usize, mesh.tris.len, @sizeOf(u32)) catch return null) catch null;
+    total = std.math.add(usize, total, std.math.mul(usize, mesh.tris.len, @sizeOf(u32)) catch return null) catch return null;
+    return std.math.add(usize, total, std.math.mul(usize, mesh.tri_faces.len, @sizeOf(u32)) catch return null) catch null;
 }
 
 fn isCanonicalIdentity(accum: mapping.Mat4) bool {
@@ -884,15 +892,20 @@ fn cloneAndTransform(
     errdefer allocator.free(norms);
     const tris = try allocator.dupe(u32, master.tris);
     errdefer allocator.free(tris);
+    const tri_faces: []u32 = if (master.tri_faces.len != 0) try allocator.dupe(u32, master.tri_faces) else &.{};
+    errdefer if (tri_faces.len != 0) allocator.free(tri_faces);
     if (builtin.is_test) {
-        if (measurement.enabled.load(.monotonic)) _ = measurement.bytes.fetchAdd((verts.len + norms.len + tris.len) * 4, .monotonic);
+        if (measurement.enabled.load(.monotonic)) _ = measurement.bytes.fetchAdd((verts.len + norms.len + tris.len + tri_faces.len) * 4, .monotonic);
     }
     var mesh = Mesh.fromOwned(allocator, verts, norms, tris) catch {
         allocator.free(verts);
         allocator.free(norms);
         allocator.free(tris);
+        if (tri_faces.len != 0) allocator.free(tri_faces);
         return null;
     };
+    mesh.tri_faces = tri_faces;
+    mesh.source_face_count = master.source_face_count;
     mesh.oblique = master.oblique;
     if (master.nv > mesh.nv) {
         var invalid = mesh;

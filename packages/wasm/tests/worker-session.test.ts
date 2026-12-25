@@ -12,6 +12,7 @@ const run = promisify(execFile)
 describe.concurrent('worker session', () => {
   it.each([
     'streams geometry and reads elements as an in-thread session does',
+    'allows metadata-only prepareSnapshot() after iterGeometry().close()',
     'refuses option keys it does not know',
     'accepts every option prepareSnapshot documents',
     'reads the runtime options once and names a broken WASM file',

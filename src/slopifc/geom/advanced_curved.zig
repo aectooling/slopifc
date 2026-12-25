@@ -100,7 +100,13 @@ const Sampler = struct {
         return true;
     }
 
+    fn degenerate(b: Cubic) bool {
+        for (b[1..]) |p| if (vec.normalize(vec.sub(p, b[0])) != null) return false;
+        return true;
+    }
+
     fn emit(self: *Sampler, b: Cubic, depth: usize) Error!void {
+        if (degenerate(b)) return;
         if (self.remaining == 0) return error.GeometryTooLarge;
         try self.ctx.work.spend(64);
         if (self.flat(b)) {
@@ -145,11 +151,15 @@ fn general(ctx: *Context, e: Entity) Error![2]V {
     };
     var parameters: std.ArrayListUnmanaged(f64) = .empty;
     var spans = curve.basis.spans();
+    var had_active = false;
     while (spans.next()) |span| {
-        // A joint between two spans ends a segment too.
-        if (span[0] > curve.basis.domain()[0]) try nurbs.Curve.put(ctx.alloc, &parameters, span[0], limit);
+        if (curve.constantSpan(curve.basis.find((span[0] + span[1]) / 2))) continue;
+        // A joint between two active spans ends a segment too.
+        if (had_active) try nurbs.Curve.put(ctx.alloc, &parameters, span[0], limit);
         try curve.divide(ctx.alloc, ctx.work, &parameters, span[0], span[1], limit);
+        had_active = true;
     }
+    if (!had_active) return invalid;
     for (parameters.items) |u| try ctx.verts.append(ctx.alloc, curve.at(u).point);
     const range = curve.basis.domain();
     return .{ curve.at(range[0]).point, curve.at(range[1]).point };
@@ -168,9 +178,11 @@ fn cubic(ctx: *Context, curve: Entity) Error![2]V {
         .cos_turn = @cos(if (q) |v| v.max_angle / 2 else @as(f64, std.math.pi / 32.0)),
         .remaining = if (q) |v| @min(v.max_segments, 65536) else 4096,
     };
+    const first = ctx.verts.items.len;
     for (3..cp.len) |i| if (k[i] < k[i + 1]) {
         try sampler.emit(bezier(cp, k, i, k[i], k[i + 1]), 0);
     };
+    if (ctx.verts.items.len == first) return invalid;
     // The edge already owns its exact end points.
     _ = ctx.verts.pop();
     return .{ cp[0], cp[cp.len - 1] };
@@ -781,4 +793,139 @@ test "advanced curved spline hull refinement preserves the tolerance" {
     const diff = Cubic{ .{ 0, 0, 0 }, .{ 1.25, 0, 0 }, .{ 1.25, 0, 0 }, .{ 0, 0, 0 } };
     try std.testing.expect(withinTolerance(diff, 1, 4));
     try std.testing.expect(!withinTolerance(diff, 0.93, 4));
+}
+
+test "advanced curved splines skip zero-length cubic and general spans without duplicate vertices (#285)" {
+    const source = document("IFC4", &.{
+        "#1=IFCCARTESIANPOINT((0.,0.,1.));",
+        "#2=IFCCARTESIANPOINT((0.333333333,0.,1.));",
+        "#3=IFCCARTESIANPOINT((0.666666667,0.,1.));",
+        "#4=IFCCARTESIANPOINT((1.,0.,1.));",
+        "#5=IFCCARTESIANPOINT((0.5,0.,1.));",
+        // Leading and trailing zero-length cubic spans.
+        "#10=IFCBSPLINECURVEWITHKNOTS(3,(#1,#1,#1,#1,#2,#3,#4,#4,#4,#4),.UNSPECIFIED.,.F.,.F.,(4,3,3,4),(0.,1.,2.,3.),.UNSPECIFIED.);",
+        // Middle zero-length cubic span.
+        "#11=IFCBSPLINECURVEWITHKNOTS(3,(#1,#2,#5,#5,#5,#5,#5,#3,#4,#4),.UNSPECIFIED.,.F.,.F.,(4,3,3,4),(0.,1.,2.,3.),.UNSPECIFIED.);",
+        // Degree-2 spline with leading and trailing zero-length spans (general path).
+        "#12=IFCBSPLINECURVEWITHKNOTS(2,(#1,#1,#1,#5,#4,#4,#4),.UNSPECIFIED.,.F.,.F.,(3,2,2,3),(0.,1.,2.,3.),.UNSPECIFIED.);",
+    });
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var file = try parseBytes(alloc, source, "zero-span.ifc");
+    defer file.deinit();
+    var work: Work = .{};
+    var ctx = Context{ .alloc = alloc, .file = &file, .work = &work, .quality = .{ .chord_error = 0.0005, .max_angle = 0.35, .max_segments = 4096 } };
+    const a = V{ 0, 0, 1 };
+    const b = V{ 1, 0, 1 };
+    try sample(&ctx, file.byId(10).?, .init(a), .init(b), true);
+    try std.testing.expectEqual(@as(usize, 0), ctx.verts.items.len);
+    try sample(&ctx, file.byId(10).?, .init(b), .init(a), false);
+    try std.testing.expectEqual(@as(usize, 0), ctx.verts.items.len);
+    try sample(&ctx, file.byId(11).?, .init(a), .init(b), true);
+    try std.testing.expectEqual(@as(usize, 1), ctx.verts.items.len);
+    try std.testing.expectEqual(V{ 0.5, 0, 1 }, ctx.verts.items[0]);
+    ctx.verts.clearRetainingCapacity();
+    try sample(&ctx, file.byId(12).?, .init(a), .init(b), true);
+    // Degree-2 general curve divides its single active span into degree=2 parts (1 midpoint),
+    // skipping both collapsed end spans with no duplicate endpoints.
+    try std.testing.expectEqual(@as(usize, 1), ctx.verts.items.len);
+    try std.testing.expectEqual(V{ 0.5, 0, 1 }, ctx.verts.items[0]);
+}
+
+test "rational cubic and quadratic splines with collapsed spans handle stationary endpoints and reject wholly collapsed curves" {
+    const source = document("IFC4", &.{
+        "#1=IFCCARTESIANPOINT((0.,0.,1.));",
+        "#2=IFCCARTESIANPOINT((1.,0.,1.));",
+        // Rational cubic (A,A,A,A,B) with unit weights, knots (0,1,2) mults (4,1,4).
+        "#10=IFCRATIONALBSPLINECURVEWITHKNOTS(3,(#1,#1,#1,#1,#2),.UNSPECIFIED.,.F.,.F.,(4,1,4),(0.,1.,2.),.UNSPECIFIED.,(1.,1.,1.,1.,1.));",
+        // Quadratic (A,A,A,B) with knots (0,1,2) mults (3,1,3).
+        "#11=IFCBSPLINECURVEWITHKNOTS(2,(#1,#1,#1,#2),.UNSPECIFIED.,.F.,.F.,(3,1,3),(0.,1.,2.),.UNSPECIFIED.);",
+        // Trailing collapsed spans: stationary end tangents.
+        "#12=IFCRATIONALBSPLINECURVEWITHKNOTS(3,(#1,#2,#2,#2,#2),.UNSPECIFIED.,.F.,.F.,(4,1,4),(0.,1.,2.),.UNSPECIFIED.,(1.,1.,1.,1.,1.));",
+        "#13=IFCBSPLINECURVEWITHKNOTS(2,(#1,#2,#2,#2),.UNSPECIFIED.,.F.,.F.,(3,1,3),(0.,1.,2.),.UNSPECIFIED.);",
+        // Entirely collapsed cubic and rational cubic curves.
+        "#14=IFCBSPLINECURVEWITHKNOTS(3,(#1,#1,#1,#1),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.);",
+        "#15=IFCRATIONALBSPLINECURVEWITHKNOTS(3,(#1,#1,#1,#1),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.,(1.,1.,1.,1.));",
+    });
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var file = try parseBytes(alloc, source, "stationary-and-collapsed.ifc");
+    defer file.deinit();
+    var work: Work = .{};
+    var ctx = Context{ .alloc = alloc, .file = &file, .work = &work, .quality = .{ .chord_error = 0.0005, .max_angle = 0.35, .max_segments = 4096 } };
+    const a = V{ 0, 0, 1 };
+    const b = V{ 1, 0, 1 };
+    for ([_]u64{ 10, 11, 12, 13 }) |id| {
+        for ([_]bool{ true, false }) |forward| {
+            ctx.verts.clearRetainingCapacity();
+            try sample(&ctx, file.byId(id).?, .init(if (forward) a else b), .init(if (forward) b else a), forward);
+            try std.testing.expect(ctx.verts.items.len > 0);
+            for (ctx.verts.items) |p| {
+                try std.testing.expect(p[0] > 0 and p[0] < 1);
+                try std.testing.expectApproxEqAbs(@as(f64, 0), p[1], 1e-12);
+                try std.testing.expectApproxEqAbs(@as(f64, 1), p[2], 1e-12);
+            }
+        }
+    }
+    for ([_]u64{ 14, 15 }) |id| {
+        ctx.verts.clearRetainingCapacity();
+        try std.testing.expectError(error.MalformedGeometry, sample(&ctx, file.byId(id).?, .init(a), .init(a), true));
+    }
+}
+
+test "high-degree stationary endpoints and far-coordinate rational splines sample cleanly" {
+    const source = document("IFC4", &.{
+        "#1=IFCCARTESIANPOINT((0.,0.,1.));",
+        "#2=IFCCARTESIANPOINT((1.,0.,1.));",
+        "#3=IFCCARTESIANPOINT((1.E8,0.,0.));",
+        "#4=IFCCARTESIANPOINT((1.E8,1.,0.));",
+        // Degree-9 leading and trailing stationary endpoints: mults (10,1,10), knots (0,1,2).
+        "#10=IFCBSPLINECURVEWITHKNOTS(9,(#1,#1,#1,#1,#1,#1,#1,#1,#1,#1,#2),.UNSPECIFIED.,.F.,.F.,(10,1,10),(0.,1.,2.),.UNSPECIFIED.);",
+        "#11=IFCBSPLINECURVEWITHKNOTS(9,(#1,#2,#2,#2,#2,#2,#2,#2,#2,#2,#2),.UNSPECIFIED.,.F.,.F.,(10,1,10),(0.,1.,2.),.UNSPECIFIED.);",
+        // Degree-15 leading and trailing stationary endpoints: mults (16,1,16), knots (0,1,2).
+        "#12=IFCBSPLINECURVEWITHKNOTS(15,(#1,#1,#1,#1,#1,#1,#1,#1,#1,#1,#1,#1,#1,#1,#1,#1,#2),.UNSPECIFIED.,.F.,.F.,(16,1,16),(0.,1.,2.),.UNSPECIFIED.);",
+        "#13=IFCBSPLINECURVEWITHKNOTS(15,(#1,#2,#2,#2,#2,#2,#2,#2,#2,#2,#2,#2,#2,#2,#2,#2,#2),.UNSPECIFIED.,.F.,.F.,(16,1,16),(0.,1.,2.),.UNSPECIFIED.);",
+        // Rational cubic (A,A,A,A,B) and (A,B,B,B,B) with unit weights at x = 1e8.
+        "#14=IFCRATIONALBSPLINECURVEWITHKNOTS(3,(#3,#3,#3,#3,#4),.UNSPECIFIED.,.F.,.F.,(4,1,4),(0.,1.,2.),.UNSPECIFIED.,(1.,1.,1.,1.,1.));",
+        "#15=IFCRATIONALBSPLINECURVEWITHKNOTS(3,(#3,#4,#4,#4,#4),.UNSPECIFIED.,.F.,.F.,(4,1,4),(0.,1.,2.),.UNSPECIFIED.,(1.,1.,1.,1.,1.));",
+        // Rational degree-9 leading with unequal weights at x = 1e8.
+        "#16=IFCRATIONALBSPLINECURVEWITHKNOTS(9,(#3,#3,#3,#3,#3,#3,#3,#3,#3,#3,#4),.UNSPECIFIED.,.F.,.F.,(10,1,10),(0.,1.,2.),.UNSPECIFIED.,(0.5,1.2,0.8,2.1,0.3,1.7,0.9,1.1,0.6,1.4,2.5));",
+    });
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var file = try parseBytes(alloc, source, "high-degree-and-far.ifc");
+    defer file.deinit();
+    var work: Work = .{};
+    var ctx = Context{ .alloc = alloc, .file = &file, .work = &work, .quality = .{ .chord_error = 0.0005, .max_angle = 0.35, .max_segments = 4096 } };
+    const a = V{ 0, 0, 1 };
+    const b = V{ 1, 0, 1 };
+    for ([_]u64{ 10, 11, 12, 13 }) |id| {
+        for ([_]bool{ true, false }) |forward| {
+            ctx.verts.clearRetainingCapacity();
+            try sample(&ctx, file.byId(id).?, .init(if (forward) a else b), .init(if (forward) b else a), forward);
+            try std.testing.expect(ctx.verts.items.len > 0);
+            for (ctx.verts.items) |p| {
+                try std.testing.expect(p[0] >= 0 and p[0] <= 1);
+                try std.testing.expectApproxEqAbs(@as(f64, 0), p[1], 1e-12);
+                try std.testing.expectApproxEqAbs(@as(f64, 1), p[2], 1e-12);
+            }
+        }
+    }
+    const fa = V{ 1e8, 0, 0 };
+    const fb = V{ 1e8, 1, 0 };
+    for ([_]u64{ 14, 15, 16 }) |id| {
+        for ([_]bool{ true, false }) |forward| {
+            ctx.verts.clearRetainingCapacity();
+            try sample(&ctx, file.byId(id).?, .init(if (forward) fa else fb), .init(if (forward) fb else fa), forward);
+            try std.testing.expect(ctx.verts.items.len > 0);
+            for (ctx.verts.items) |p| {
+                try std.testing.expectApproxEqAbs(@as(f64, 1e8), p[0], 1e-9);
+                try std.testing.expect(p[1] >= 0 and p[1] <= 1);
+                try std.testing.expectApproxEqAbs(@as(f64, 0), p[2], 1e-12);
+            }
+        }
+    }
 }

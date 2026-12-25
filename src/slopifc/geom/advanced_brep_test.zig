@@ -1308,3 +1308,144 @@ test "torus grid rejects meridian sweeps past one revolution and reversed contra
         try testing.expectError(error.MalformedGeometry, brep.collectOpen(&file, a, file.byId(item).?, .identity(), quality, &work));
     }
 }
+
+test "a cubic B-spline advanced brep face with zero-length boundary spans closes with full volume (#285)" {
+    const gaps = [_]f64{ 0.3, 0.001, 0.0 };
+    for (gaps) |gap| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var w = Writer{ .a = arena.allocator() };
+        var front: [10]V = undefined;
+        var rear: [10]V = undefined;
+        for ([_]struct { y: f64, g: f64, out: *[10]V }{
+            .{ .y = 0, .g = gap, .out = &front },
+            .{ .y = 1, .g = 0.3, .out = &rear },
+        }) |row| {
+            const stops = [4]V{ .{ 0, row.y, 1 }, .{ row.g, row.y, 1 }, .{ 1 - row.g, row.y, 1 }, .{ 1, row.y, 1 } };
+            row.out[0] = stops[0];
+            for (0..3) |seg| for (1..4) |k| {
+                const t = @as(f64, @floatFromInt(k)) / 3.0;
+                row.out[seg * 3 + k] = vec.add(stops[seg], vec.scale(vec.sub(stops[seg + 1], stops[seg]), t));
+            };
+        }
+        var net_rows: [10][]const u8 = undefined;
+        for (0..10) |i| {
+            var cols: [4]u64 = undefined;
+            for (0..4) |k| {
+                const t = @as(f64, @floatFromInt(k)) / 3.0;
+                cols[k] = try w.point(vec.add(front[i], vec.scale(vec.sub(rear[i], front[i]), t)));
+            }
+            net_rows[i] = try w.refs(&cols);
+        }
+        var net_buf: std.ArrayListUnmanaged(u8) = .empty;
+        for (net_rows, 0..) |r, i| {
+            if (i != 0) try net_buf.append(w.a, ',');
+            try net_buf.appendSlice(w.a, r);
+        }
+        const top_surface = try w.put(
+            "IFCBSPLINESURFACEWITHKNOTS(3,3,({s}),.UNSPECIFIED.,.F.,.F.,.F.,(4,3,3,4),(4,4),(0.,1.,2.,3.),(0.,1.),.UNSPECIFIED.)",
+            .{net_buf.items},
+        );
+        const A = V{ 0, 0, 0 };
+        const B = V{ 1, 0, 0 };
+        const C = V{ 1, 1, 0 };
+        const D = V{ 0, 1, 0 };
+        const a = front[0];
+        const b = front[9];
+        const c = rear[9];
+        const d = rear[0];
+        const vA = try w.vertex(A);
+        const vB = try w.vertex(B);
+        const vC = try w.vertex(C);
+        const vD = try w.vertex(D);
+        const va = try w.vertex(a);
+        const vb = try w.vertex(b);
+        const vc = try w.vertex(c);
+        const vd = try w.vertex(d);
+
+        var front_pts: [10]u64 = undefined;
+        var rear_pts: [10]u64 = undefined;
+        for (0..10) |i| {
+            front_pts[i] = try w.point(front[i]);
+            rear_pts[i] = try w.point(rear[i]);
+        }
+        const front_curve = try w.put("IFCBSPLINECURVEWITHKNOTS(3,{s},.UNSPECIFIED.,.F.,.F.,(4,3,3,4),(0.,1.,2.,3.),.UNSPECIFIED.)", .{try w.refs(&front_pts)});
+        const rear_curve = try w.put("IFCBSPLINECURVEWITHKNOTS(3,{s},.UNSPECIFIED.,.F.,.F.,(4,3,3,4),(0.,1.,2.,3.),.UNSPECIFIED.)", .{try w.refs(&rear_pts)});
+        const e_ab = try w.edge(va, vb, front_curve, true);
+        const e_dc = try w.edge(vd, vc, rear_curve, true);
+        const e_bc = try w.straight(vb, vc, b, c);
+        const e_da = try w.straight(vd, va, d, a);
+        const e_AB = try w.straight(vA, vB, A, B);
+        const e_BC = try w.straight(vB, vC, B, C);
+        const e_CD = try w.straight(vC, vD, C, D);
+        const e_DA = try w.straight(vD, vA, D, A);
+        const e_Aa = try w.straight(vA, va, A, a);
+        const e_Bb = try w.straight(vB, vb, B, b);
+        const e_Cc = try w.straight(vC, vc, C, c);
+        const e_Dd = try w.straight(vD, vd, D, d);
+
+        const faces = [6]u64{
+            try w.face(top_surface, true, &.{&.{ e_ab, e_bc, -e_dc, e_da }}),
+            try w.face(try w.plane(.{ 0, 0, -1 }, .{ 1, 0, 0 }, A), true, &.{&.{ -e_CD, -e_BC, -e_AB, -e_DA }}),
+            try w.face(try w.plane(.{ 0, -1, 0 }, .{ 1, 0, 0 }, A), true, &.{&.{ e_AB, e_Bb, -e_ab, -e_Aa }}),
+            try w.face(try w.plane(.{ 0, 1, 0 }, .{ 1, 0, 0 }, C), true, &.{&.{ e_CD, e_Dd, e_dc, -e_Cc }}),
+            try w.face(try w.plane(.{ 1, 0, 0 }, .{ 0, 1, 0 }, B), true, &.{&.{ e_BC, e_Cc, -e_bc, -e_Bb }}),
+            try w.face(try w.plane(.{ -1, 0, 0 }, .{ 0, 1, 0 }, D), true, &.{&.{ e_DA, e_Aa, -e_da, -e_Dd }}),
+        };
+        try expectSolid(&w, try w.brep(&faces), 1.0, @splat(0), .{ 1, 1, 1 }, 1e-6);
+    }
+}
+
+test "entirely collapsed B-spline edge on a far thin box is rejected as MalformedGeometry" {
+    const Kind = enum { cubic, rational_cubic_unit, rational_linear_unequal, rational_cubic_unequal };
+    for ([_]Kind{ .cubic, .rational_cubic_unit, .rational_linear_unequal, .rational_cubic_unequal }) |kind| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var w = Writer{ .a = arena.allocator() };
+        const lo = V{ 1e8, 0, 0 };
+        const size = V{ 1, 1, 1e-6 };
+        var p: [8]V = undefined;
+        var v: [8]u64 = undefined;
+        for (&p, &v, 0..) |*corner, *id, i| {
+            for (corner, lo, size, 0..) |*x, from, length, axis| x.* = from + if (i >> @intCast(axis) & 1 == 1) length else 0;
+            id.* = try w.vertex(corner.*);
+        }
+        const collapsed_pt = try w.point(p[0]);
+        const collapsed_curve = switch (kind) {
+            .cubic => try w.put("IFCBSPLINECURVEWITHKNOTS(3,(#{d},#{d},#{d},#{d}),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.)", .{ collapsed_pt, collapsed_pt, collapsed_pt, collapsed_pt }),
+            .rational_cubic_unit => try w.put("IFCRATIONALBSPLINECURVEWITHKNOTS(3,(#{d},#{d},#{d},#{d}),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.,(1.,1.,1.,1.))", .{ collapsed_pt, collapsed_pt, collapsed_pt, collapsed_pt }),
+            .rational_linear_unequal => try w.put("IFCRATIONALBSPLINECURVEWITHKNOTS(1,(#{d},#{d}),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.,(0.01,2.74))", .{ collapsed_pt, collapsed_pt }),
+            .rational_cubic_unequal => try w.put("IFCRATIONALBSPLINECURVEWITHKNOTS(3,(#{d},#{d},#{d},#{d}),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.,(1.,0.69,1.,1.))", .{ collapsed_pt, collapsed_pt, collapsed_pt, collapsed_pt }),
+        };
+        const rings = [6][4]u8{ .{ 0, 4, 6, 2 }, .{ 1, 3, 7, 5 }, .{ 0, 1, 5, 4 }, .{ 2, 6, 7, 3 }, .{ 0, 2, 3, 1 }, .{ 4, 5, 7, 6 } };
+        var edges: [8][8]i64 = @splat(@splat(0));
+        var faces: [6]u64 = undefined;
+        for (rings, &faces, 0..) |ring, *id, f| {
+            var loop: [4]i64 = undefined;
+            for (&loop, ring, 0..) |*edge_id, from, i| {
+                const to = ring[(i + 1) % 4];
+                if (edges[from][to] == 0) {
+                    edges[from][to] = if (from == 0 and to == 4)
+                        try w.edge(v[from], v[to], collapsed_curve, true)
+                    else
+                        try w.straight(v[from], v[to], p[from], p[to]);
+                    edges[to][from] = -edges[from][to];
+                }
+                edge_id.* = edges[from][to];
+            }
+            var normal: V = @splat(0);
+            normal[f / 2] = if (f % 2 == 1) 1 else -1;
+            var x: V = @splat(0);
+            x[(f / 2 + 1) % 3] = 1;
+            id.* = try w.face(try w.plane(normal, x, p[ring[0]]), true, &.{&loop});
+        }
+        const item = try w.brep(&faces);
+        var file = try w.parse();
+        defer file.deinit();
+        var work: Work = .{};
+        try testing.expectError(
+            error.MalformedGeometry,
+            brep.collect(&file, w.a, file.byId(item).?, .identity(), fine, &work),
+        );
+    }
+}

@@ -9,6 +9,10 @@ pub const Mesh = struct {
     verts: []f32,
     norms: []f32,
     tris: []u32,
+    /// Optional 0-based source face index for each triangle (used to map
+    /// `IfcIndexedColourMap` face colours onto triangulated `IfcPolygonalFaceSet`).
+    tri_faces: []u32 = &.{},
+    source_face_count: u32 = 0,
     borrowed: bool = false,
     /// Optional exact min/max of finite `verts` (`[min_x, min_y, min_z, max_x, max_y, max_z]`),
     /// populated by `MapMeshCache` for pre-validated canonical identity masters.
@@ -68,6 +72,9 @@ pub const Mesh = struct {
 
     pub fn clone(self: Mesh, allocator: std.mem.Allocator) !Mesh {
         var copy = try initCopy(allocator, self.verts, self.norms, self.tris);
+        errdefer copy.deinit();
+        if (self.tri_faces.len != 0) copy.tri_faces = try allocator.dupe(u32, self.tri_faces);
+        copy.source_face_count = self.source_face_count;
         copy.oblique = self.oblique;
         return copy;
     }
@@ -115,7 +122,7 @@ pub const Mesh = struct {
 
     /// Buffer sizes, zero when they belong to another mesh.
     pub fn ownBytes(self: Mesh) usize {
-        return if (self.borrowed) 0 else 4 * (self.verts.len + self.norms.len + self.tris.len);
+        return if (self.borrowed) 0 else 4 * (self.verts.len + self.norms.len + self.tris.len + self.tri_faces.len);
     }
 
     pub fn deinit(self: *Mesh) void {
@@ -123,6 +130,7 @@ pub const Mesh = struct {
             self.allocator.free(self.verts);
             self.allocator.free(self.norms);
             self.allocator.free(self.tris);
+            if (self.tri_faces.len != 0) self.allocator.free(self.tri_faces);
         }
         self.* = undefined;
     }

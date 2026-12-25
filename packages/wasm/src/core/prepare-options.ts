@@ -26,6 +26,11 @@ export const DEFAULT_RENDER_OPTIONS = {
   includeSubtypes: true,
   diagnostics: 'off' as const,
   diagnosticCapacity: 0,
+  curveQuality: {
+    chordErrorMetres: 0.0005,
+    maxAngleRadians: 0.35,
+    maxSegments: 4096,
+  } as const,
 }
 
 const VALID_SCOPES: readonly IfcRenderScope[] = ['building', 'analytical', 'void']
@@ -34,10 +39,14 @@ function resolveRenderOptions(options: RenderOptions) {
   if (options.creaseNormals !== undefined && typeof options.creaseNormals !== 'boolean') {
     throw new IfcInvalidArgumentError('render.creaseNormals must be boolean')
   }
-  let curveQuality
-  if (options.curveQuality !== undefined) {
-    if (options.curveQuality === null || typeof options.curveQuality !== 'object') {
-      throw new IfcInvalidArgumentError('curveQuality must be an options object')
+  let curveQuality: { chordErrorMetres: number; maxAngleRadians: number; maxSegments: number } | null
+  if (options.curveQuality === undefined) {
+    curveQuality = { ...DEFAULT_RENDER_OPTIONS.curveQuality }
+  } else if (options.curveQuality === null) {
+    curveQuality = null
+  } else {
+    if (typeof options.curveQuality !== 'object') {
+      throw new IfcInvalidArgumentError('curveQuality must be an options object or null')
     }
     const { chordErrorMetres, maxAngleRadians = 0.1, maxSegments = 4096 } = options.curveQuality
     if (!Number.isFinite(chordErrorMetres) || chordErrorMetres <= 0 ||

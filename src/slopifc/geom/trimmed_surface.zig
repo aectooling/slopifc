@@ -439,6 +439,41 @@ const Surface = union(enum) {
             if (!(distance <= tolerance)) return invalid;
             if (previous) |q| uv.* = nearest(uv.*, q, wraps);
         }
+        // At a collapsed/singular boundary parameter (where a whole interval of
+        // parameters maps to one 3D corner), prefer the endpoint of that interval
+        // that aligns the incident boundary edges with the surface.
+        if (self == .spline and out.len >= 3) {
+            const probe = nearest(out[0], out[out.len - 1], wraps);
+            const is_wrapping = @abs(probe[0] - out[0][0]) > wraps[0] / 2 or @abs(probe[1] - out[0][1]) > wraps[1] / 2;
+            if (!is_wrapping) {
+                const s = self.spline;
+                for (loop, 0..) |id, i| {
+                    const sample = s.at(out[i]);
+                    const area_n = vec.length(vec.cross(sample.du, sample.dv));
+                    const scale_n = vec.length(sample.du) * vec.length(sample.dv);
+                    if (area_n > 1e-12 * scale_n and scale_n > 0) continue;
+                    const prev = (i + out.len - 1) % out.len;
+                    const next = (i + 1) % out.len;
+                    const p = ctx.verts.items[id];
+                    const p_prev = ctx.verts.items[loop[prev]];
+                    const p_next = ctx.verts.items[loop[next]];
+                    const cur_err = edgeMidpointError(s, out[prev], out[i], p_prev, p) + edgeMidpointError(s, out[i], out[next], p, p_next);
+                    var best_uv = out[i];
+                    var best_err = cur_err;
+                    for ([_]usize{ prev, next }) |nb| {
+                        const hit = try s.descend(p, out[nb]);
+                        if (!(hit.distance <= tolerance)) continue;
+                        const cand = nearest(hit.uv, out[i], wraps);
+                        const err = edgeMidpointError(s, out[prev], cand, p_prev, p) + edgeMidpointError(s, cand, out[next], p, p_next);
+                        if (err + 1e-12 < best_err) {
+                            best_err = err;
+                            best_uv = cand;
+                        }
+                    }
+                    out[i] = best_uv;
+                }
+            }
+        }
         const back = nearest(out[0], out[out.len - 1], wraps);
         return .{ .ids = loop, .uv = out, .turn = .{ back[0] - out[0][0], back[1] - out[0][1] } };
     }
@@ -455,6 +490,15 @@ const Ring = struct {
         return @abs(self.turn[0]) > period[0] / 2 or @abs(self.turn[1]) > period[1] / 2;
     }
 };
+
+fn edgeMidpointError(s: Spline, uv0: UV, uv1: UV, p0: V, p1: V) f64 {
+    const mid = s.at(.{ (uv0[0] + uv1[0]) / 2, (uv0[1] + uv1[1]) / 2 }).point;
+    const line = vec.sub(p1, p0);
+    const sq = vec.dot(line, line);
+    const d = vec.sub(mid, p0);
+    const along = if (sq > 0) std.math.clamp(vec.dot(d, line) / sq, 0, 1) else 0;
+    return vec.length(vec.sub(d, vec.scale(line, along)));
+}
 
 fn number(e: Entity, index: usize) Error!f64 {
     const value = (e.valueAt(index) orelse return invalid).asReal() orelse return invalid;
@@ -1244,8 +1288,15 @@ pub const Face = struct {
                 if (try self.limited(left, side) or try self.limited(right, side)) continue;
                 const c = self.opposite(left, side);
                 const d = self.opposite(right, side);
+                const mid = self.between(a, b, at);
+                const v = self.vertices.items;
+                // Never mark an out-of-tolerance edge flat when UV precision
+                // collapses the split triangles; fail refinement instead.
+                if (!(orient(a.uv, mid.uv, v[c].uv) > 0 and orient(mid.uv, b.uv, v[c].uv) > 0 and
+                    orient(b.uv, mid.uv, v[d].uv) > 0 and orient(mid.uv, a.uv, v[d].uv) > 0))
+                    return invalid;
                 if (self.vertices.items.len - boundary >= limit) return false;
-                const m = try self.added(self.between(a, b, at));
+                const m = try self.added(mid);
                 _ = self.sides.remove(side);
                 _ = self.sides.remove(.{ side[1], side[0] });
                 try self.set(left, .{ side[0], m, c });
@@ -1473,5 +1524,51 @@ test "a hole on a surface that wraps in both directions moves in each on its own
         }
         try append(&ctx, file.byId(id).?, true, &loops);
         try std.testing.expect(ctx.tris.items.len > 160);
+    }
+}
+
+test "narrow knot span never silently accepts an out-of-tolerance mesh" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Writer = @import("../testing/brep_writer.zig").Writer;
+    // Degree-(1,1) surface with a narrow U knot span trimmed to the first patch:
+    // z = x * y has midpoint Z error 0.25 (125x chord=0.002) across a 2-triangle
+    // quad. Refinement must either subdivide within tolerance or fail closed
+    // (MalformedGeometry / GeometryTooLarge), never silently mark the diagonal flat.
+    inline for (.{ "3.E-10", "1.E-18" }) |knot| {
+        var w = Writer{ .a = a };
+        const p00 = try w.point(.{ 0, 0, 0 });
+        const p01 = try w.point(.{ 0, 1, 0 });
+        const p10 = try w.point(.{ 1, 0, 0 });
+        const p11 = try w.point(.{ 1, 1, 1 });
+        const p20 = try w.point(.{ 2, 0, 0 });
+        const p21 = try w.point(.{ 2, 1, 1 });
+        const id = try w.put(
+            "IFCBSPLINESURFACEWITHKNOTS(1,1,((#{d},#{d}),(#{d},#{d}),(#{d},#{d})),.UNSPECIFIED.,.F.,.F.,.F.,(2,1,2),(2,2),(0.," ++ knot ++ ",1.),(0.,1.),.UNSPECIFIED.)",
+            .{ p00, p01, p10, p11, p20, p21 },
+        );
+        var file = try w.parse();
+        defer file.deinit();
+        var work: Work = .{};
+        var ctx = Context{ .alloc = a, .file = &file, .work = &work, .quality = .{ .chord_error = 0.002, .max_angle = 0.1, .max_segments = 4096 } };
+        try ctx.verts.appendSlice(a, &.{ .{ 0, 0, 0 }, .{ 1, 0, 0 }, .{ 1, 1, 1 }, .{ 0, 1, 0 } });
+        if (append(&ctx, file.byId(id).?, true, &.{&.{ 0, 1, 2, 3 }})) {
+            try std.testing.expect(ctx.tris.items.len > 2);
+            for (ctx.tris.items) |t| {
+                for ([_]V{
+                    .{ 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0 },
+                    .{ 0.5, 0.5, 0.0 },
+                    .{ 0.0, 0.5, 0.5 },
+                    .{ 0.5, 0.0, 0.5 },
+                }) |weights| {
+                    var q: V = @splat(0);
+                    for (weights, t) |weight, corner| q = vec.add(q, vec.scale(ctx.verts.items[corner], weight));
+                    try std.testing.expect(@abs(q[2] - q[0] * q[1]) <= 0.0025);
+                }
+            }
+        } else |err| {
+            try std.testing.expect(err == error.MalformedGeometry or err == error.GeometryTooLarge);
+        }
     }
 }

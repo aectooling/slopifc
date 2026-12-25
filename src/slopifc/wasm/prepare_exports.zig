@@ -223,7 +223,7 @@ fn prepareSelectedImpl(handle: u32, flags: u32, selected: ?[]const u64) i32 {
     if (flags & prepare_flag_render == 0) {
         if (model.geometry_diagnostics != null)
             return fail(.invalid_argument, "geometry diagnostics require render preparation", .{});
-        if (model.curve_quality_options != null)
+        if (model.curve_quality_options != null and !model.curve_quality_used_by_batches)
             return fail(.invalid_argument, "curve quality requires render preparation", .{});
     }
     if (flags & (prepare_flag_render | prepare_flag_metadata | prepare_flag_semantic_index) == 0) {
@@ -510,6 +510,7 @@ pub export fn slopifc_wasm_edit_enter(handle: u32, retain_projection: u32) i32 {
     if (model.geometry_diagnostics) |report| report.destroy();
     model.geometry_diagnostics = null;
     model.curve_quality_options = null;
+    model.curve_quality_used_by_batches = false;
     model.state = .editing;
     return ok;
 }

@@ -757,9 +757,41 @@ fn sweep(r: *Reader, alloc: std.mem.Allocator, solid: Entity, transform: mapping
     if (!std.math.isFinite(section_radius)) return error.GeometryTooLarge;
     const sides: usize = if (quality) |q| try q.segments(section_radius, 2 * std.math.pi, 3) else 64;
     const layers: usize = if (inner != null) 2 else 1;
-    const vertices = std.math.mul(usize, rings * layers, sides) catch return error.GeometryTooLarge;
+    const origin = if (localize) stations.items[0].point else V{ 0, 0, 0 };
+    // A perimeter fan on an open solid cap has ear height r*(1 - cos(2*pi/sides))
+    // in transformed coordinates. On a long thin cable (including scaled mapped
+    // cables) with 64 legacy sides, that height can fall below binary32 precision
+    // at the far cap and collapse. Insert cap centers when either cap risks collapse.
+    const cap_centers: usize = if (!closed and inner == null) blk: {
+        const sagitta_ratio = 1.0 - @cos(2.0 * std.math.pi / @as(f64, @floatFromInt(sides)));
+        var needs_centers = false;
+        for ([_]usize{ 0, rings - 1 }) |end_ring| {
+            const station = stations.items[end_ring];
+            const rel = vec.sub(station.point, origin);
+            const p = if (localize) transform.transformVec(rel) else transform.transformPoint(rel);
+            var max_coord: f64 = 0;
+            for (p) |v| max_coord = @max(max_coord, @abs(v));
+            const ulp = @max(max_coord * std.math.floatEps(f32), std.math.floatTrueMin(f32));
+            const cap_t = if (end_ring == 0) station.outgoing else station.incoming;
+            const ref: V = if (@abs(cap_t[2]) < 0.9) .{ 0, 0, 1 } else .{ 0, 1, 0 };
+            const u = unit(vec.cross(ref, cap_t)) orelse continue;
+            const w = vec.cross(cap_t, u);
+            const tu = transform.transformVec(u);
+            const tw = transform.transformVec(w);
+            const max_len = @max(vec.length(tu), vec.length(tw));
+            const min_scale = if (max_len > 0) vec.length(vec.cross(tu, tw)) / max_len else 0;
+            const ear_height = radius * min_scale * sagitta_ratio;
+            if (ear_height <= 16.0 * ulp) {
+                needs_centers = true;
+                break;
+            }
+        }
+        break :blk if (needs_centers) @as(usize, 2) else 0;
+    } else 0;
+    const ring_vertices = std.math.mul(usize, rings * layers, sides) catch return error.GeometryTooLarge;
+    const vertices = std.math.add(usize, ring_vertices, cap_centers) catch return error.GeometryTooLarge;
     const joins = if (closed) rings else rings - 1;
-    const caps = if (closed) 0 else std.math.mul(usize, if (inner != null) 4 else 2, if (inner != null) sides else sides - 2) catch return error.GeometryTooLarge;
+    const caps = if (closed) 0 else std.math.mul(usize, if (inner != null) 4 else 2, if (inner != null or cap_centers != 0) sides else sides - 2) catch return error.GeometryTooLarge;
     const triangles = std.math.add(usize, std.math.mul(usize, joins * layers * 2, sides) catch return error.GeometryTooLarge, caps) catch return error.GeometryTooLarge;
     Mesh.checkCounts(vertices, triangles) catch return error.GeometryTooLarge;
     var mesh = Mesh{ .allocator = alloc, .nv = @intCast(vertices), .nt = @intCast(triangles), .verts = try alloc.alloc(f32, vertices * 3), .norms = &.{}, .tris = &.{} };
@@ -767,7 +799,6 @@ fn sweep(r: *Reader, alloc: std.mem.Allocator, solid: Entity, transform: mapping
     mesh.norms = try alloc.alloc(f32, vertices * 3);
     @memset(mesh.norms, 0);
     mesh.tris = try alloc.alloc(u32, triangles * 3);
-    const origin = if (localize) stations.items[0].point else V{ 0, 0, 0 };
     const anchor = if (localize) transform.transformPoint(origin) else V{ 0, 0, 0 };
     var bound: absolute.Bound = .{ 0, 0, 0 };
     const first_tangent = stations.items[0].outgoing;
@@ -823,6 +854,19 @@ fn sweep(r: *Reader, alloc: std.mem.Allocator, solid: Entity, transform: mapping
         x = transport(x, tangent, station.outgoing) orelse return r.bad(solid.id, .invalid_direction);
         previous_tangent = station.outgoing;
     }
+    if (cap_centers != 0) for (0..2) |end| {
+        const station = stations.items[if (end == 0) 0 else rings - 1];
+        const relative = vec.sub(station.point, origin);
+        const p = if (localize) transform.transformVec(relative) else transform.transformPoint(relative);
+        const index = ring_vertices + end;
+        var q: [3]f32 = undefined;
+        for (0..3) |axis| {
+            q[axis] = @floatCast(p[axis]);
+            if (!std.math.isFinite(q[axis])) return error.GeometryTooLarge;
+            mesh.verts[index * 3 + axis] = q[axis];
+        }
+        try absolute.cast(&bound, p, q);
+    };
     var ti: usize = 0;
     for (0..joins) |ring| for (0..layers) |layer| for (0..sides) |side| {
         const a = (ring * layers + layer) * sides + side;
@@ -843,6 +887,12 @@ fn sweep(r: *Reader, alloc: std.mem.Allocator, solid: Entity, transform: mapping
                 const next = (side + 1) % sides;
                 triangle(&mesh, &ti, offset + side, offset + sides + side, offset + sides + next, end == 1);
                 triangle(&mesh, &ti, offset + side, offset + sides + next, offset + next, end == 1);
+            }
+        } else if (cap_centers != 0) {
+            const center = ring_vertices + end;
+            for (0..sides) |side| {
+                const next = (side + 1) % sides;
+                triangle(&mesh, &ti, center, offset + side, offset + next, end == 0);
             }
         } else for (1..sides - 1) |side| triangle(&mesh, &ti, offset, offset + side, offset + side + 1, end == 0);
     };
@@ -1430,5 +1480,46 @@ test "composite B-spline rail uses analytic knot domain, exact join tangents, qu
         }
         try std.testing.expectApproxEqAbs(case[1], min_x, 0.05);
         try std.testing.expectApproxEqAbs(case[2], max_x, 0.05);
+    }
+}
+
+test "swept_disk: 1.4 km thin cable builds cleanly under both legacy and adaptive quality (#277)" {
+    const a = std.testing.allocator;
+    const factors = [_]struct { factor: f64, radius: f64 }{
+        .{ .factor = 1.0, .radius = 0.006 },
+        .{ .factor = 1.000000364, .radius = 0.006 },
+        .{ .factor = 0.5, .radius = 0.006 },
+        .{ .factor = 1.0, .radius = 0.005 },
+        .{ .factor = 1.0, .radius = 0.008 },
+    };
+    const pts = [_][3]f64{
+        .{ 0, 0, 0 },
+        .{ 0, 0, -0.530865 },
+        .{ 0.45, 0, -0.532114 },
+        .{ 402, 21.06, 0.333613 },
+        .{ 1374.4, 314.06, -0.0379 },
+        .{ 1374.4, 314.06, 1.274291 },
+    };
+    for (factors) |case| {
+        var buf: std.Io.Writer.Allocating = .init(a);
+        defer buf.deinit();
+        const w = &buf.writer;
+        try w.writeAll("ISO-10303-21;HEADER;FILE_DESCRIPTION((''),'2;1');FILE_NAME('','2026-01-01T00:00:00',(''),(''),'','','');FILE_SCHEMA(('IFC4X3_ADD2'));ENDSEC;DATA;\n");
+        try w.writeAll("#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);#2=IFCUNITASSIGNMENT((#1));#3=IFCPROJECT('P',$,$,$,$,$,$,$,#2);\n#4=IFCCARTESIANPOINTLIST3D((");
+        for (pts, 0..) |p, i| {
+            if (i != 0) try w.writeByte(',');
+            try w.print("({d:.12},{d:.12},{d:.12})", .{ p[0] * case.factor, p[1] * case.factor, p[2] });
+        }
+        try w.print("),$);\n#5=IFCINDEXEDPOLYCURVE(#4,$,.F.);\n#6=IFCSWEPTDISKSOLID(#5,{d:.6},$,$,$);\nENDSEC;END-ISO-10303-21;\n", .{case.radius});
+        var file = try parser.parseBytes(a, buf.written(), "cable277.ifc");
+        defer file.deinit();
+        const adaptive = try quality_mod.Resolved.init(&file, .{ .chord_error_metres = 0.0005, .max_angle_radians = 0.35, .max_segments = 4096 });
+        for ([_]?quality_mod.Resolved{ null, adaptive }) |q| {
+            var issues: diag.Issues = .{};
+            var built = (try build(&file, a, a, file.byId(6).?, .identity(), q, true, &issues)) orelse return error.TestUnexpectedResult;
+            defer built.mesh.deinit();
+            try std.testing.expect(!issues.incomplete());
+            try built.mesh.validateForExport();
+        }
     }
 }

@@ -1093,3 +1093,192 @@ test "slanted near-collinear corner, >256-point wavy profile, and off-origin map
         try std.testing.expect(cut.render_storage.geometry_index_counts[0] > uncut.render_storage.geometry_index_counts[0]);
     }
 }
+
+test "mapped voided slab draws for 0.0 and non-zero context origins (#272)" {
+    const prepared = @import("prepared_geometry.zig");
+    const prep_flags = flags | prepared.prepare_flag_coordinate_to_origin | prepared.prepare_flag_include_bounds | prepared.prepare_flag_include_normals;
+    inline for (.{ "0.", "0.0", "0.000", "0.E0", "-0.3", "5." }) |height| {
+        const src = comptime step.document("IFC4", &.{
+            "#1=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,(#2),#3);",
+            "#2=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-05,#5,$);",
+            "#3=IFCUNITASSIGNMENT((#4));",
+            "#4=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);",
+            "#5=IFCAXIS2PLACEMENT3D(#6,$,$);",
+            "#6=IFCCARTESIANPOINT((0.,0.," ++ height ++ "));",
+            "#7=IFCAXIS2PLACEMENT3D(#8,$,$);",
+            "#8=IFCCARTESIANPOINT((0.,0.,0.));",
+            "#9=IFCLOCALPLACEMENT($,#7);",
+            "#10=IFCDIRECTION((0.,0.,1.));",
+            "#11=IFCCARTESIANPOINTLIST2D(((-7.0,-7.0),(7.0,-7.0),(7.0,7.0),(-7.0,7.0),(-7.0,-7.0)));",
+            "#12=IFCINDEXEDPOLYCURVE(#11,$,.F.);",
+            "#13=IFCCARTESIANPOINTLIST2D(((-4.0,-4.0),(4.0,-4.0),(4.0,4.0),(-4.0,4.0),(-4.0,-4.0)));",
+            "#14=IFCINDEXEDPOLYCURVE(#13,$,.F.);",
+            "#15=IFCARBITRARYPROFILEDEFWITHVOIDS(.AREA.,$,#12,(#14));",
+            "#16=IFCEXTRUDEDAREASOLID(#15,$,#10,0.12);",
+            "#17=IFCSHAPEREPRESENTATION(#24,'Body','SweptSolid',(#16));",
+            "#18=IFCREPRESENTATIONMAP(#7,#17);",
+            "#19=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#8,$,$);",
+            "#20=IFCMAPPEDITEM(#18,#19);",
+            "#21=IFCSHAPEREPRESENTATION(#24,'Body','MappedRepresentation',(#20));",
+            "#22=IFCPRODUCTDEFINITIONSHAPE($,$,(#21));",
+            "#23=IFCSLAB('0000000000000000000002',$,'s',$,$,#9,#22,$,$);",
+            "#24=IFCGEOMETRICREPRESENTATIONSUBCONTEXT('Body','Model',*,*,*,*,#2,$,.MODEL_VIEW.,$);",
+        });
+        var file = try parser.parseBytes(a, src, "origin272.ifc");
+        defer file.deinit();
+        inline for (.{ diag.Mode.best_effort, diag.Mode.strict }) |mode| {
+            var report: diag.Report = .{ .mode = mode };
+            var res = try native.buildSelectedReportedQuality(a, &file, prep_flags, null, null, &report, null);
+            defer res.render_storage.deinit(a);
+            try std.testing.expectEqual(@as(usize, 1), res.render.instance_count);
+            try std.testing.expectEqual(@as(usize, 0), report.observed_count);
+        }
+    }
+}
+
+test "IfcIndexedColourMap applies multi-colour palettes to polygonal quad and voided face sets (#273)" {
+    const prepared = @import("prepared_geometry.zig");
+    const prep_flags = flags | prepared.prepare_flag_coordinate_to_origin | prepared.prepare_flag_include_bounds | prepared.prepare_flag_include_normals;
+    const src = comptime step.document("IFC4", &.{
+        metres,
+        "#1=IFCCARTESIANPOINT((0.,0.,0.));",
+        "#2=IFCAXIS2PLACEMENT3D(#1,$,$);",
+        "#3=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#2,$);",
+        "#4=IFCLOCALPLACEMENT($,#2);",
+        "#20=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(1.,0.,0.),(1.,1.,0.),(0.,1.,0.),(0.,0.,1.),(1.,0.,1.),(1.,1.,1.),(0.,1.,1.)));",
+        "#21=IFCINDEXEDPOLYGONALFACE((5,6,7,8));",
+        "#22=IFCINDEXEDPOLYGONALFACE((1,4,3,2));",
+        "#23=IFCINDEXEDPOLYGONALFACE((1,2,6,5));",
+        "#24=IFCINDEXEDPOLYGONALFACE((2,3,7,6));",
+        "#25=IFCINDEXEDPOLYGONALFACE((3,4,8,7));",
+        "#26=IFCINDEXEDPOLYGONALFACE((4,1,5,8));",
+        "#27=IFCPOLYGONALFACESET(#20,.T.,(#21,#22,#23,#24,#25,#26),$);",
+        "#28=IFCCOLOURRGBLIST(((0.8,0.1,0.1),(0.1,0.1,0.8)));",
+        "#29=IFCINDEXEDCOLOURMAP(#27,$,#28,(1,2,2,2,2,2));",
+        "#30=IFCSHAPEREPRESENTATION(#3,'Body','Tessellation',(#27));",
+        "#31=IFCPRODUCTDEFINITIONSHAPE($,$,(#30));",
+        "#32=IFCCOVERING('0000000000000000000003',$,'cube',$,$,#4,#31,$,$);",
+    });
+    var file = try parser.parseBytes(a, src, "colourmap273.ifc");
+    defer file.deinit();
+    var report: diag.Report = .{ .mode = .strict };
+    var res = try native.buildSelectedReportedQuality(a, &file, prep_flags, null, null, &report, null);
+    defer res.render_storage.deinit(a);
+    try std.testing.expectEqual(@as(usize, 0), report.observed_count);
+    try std.testing.expectEqual(@as(usize, 2), res.render.instance_count);
+    try std.testing.expectEqual(@as(usize, 2), res.render.material_count);
+    var saw_red = false;
+    var saw_blue = false;
+    var total_tris: u32 = 0;
+    for (0..res.render.instance_count) |i| {
+        const g = res.render_storage.instance_geometry_indices[i];
+        const m = res.render_storage.instance_material_indices[i];
+        const tris = res.render_storage.geometry_index_counts[g] / 3;
+        total_tris += tris;
+        const r = res.render_storage.material_rgba[4 * m];
+        const b = res.render_storage.material_rgba[4 * m + 2];
+        if (@abs(r - 0.8) < 0.01 and @abs(b - 0.1) < 0.01) {
+            saw_red = true;
+            try std.testing.expectEqual(@as(u32, 2), tris);
+        } else if (@abs(r - 0.1) < 0.01 and @abs(b - 0.8) < 0.01) {
+            saw_blue = true;
+            try std.testing.expectEqual(@as(u32, 10), tris);
+        }
+    }
+    try std.testing.expect(saw_red and saw_blue);
+    try std.testing.expectEqual(@as(u32, 12), total_tris);
+}
+
+test "half-star polygonal prisms with collinear corners report no render slivers (#274)" {
+    const prepared = @import("prepared_geometry.zig");
+    const prep_flags = flags | prepared.prepare_flag_coordinate_to_origin | prepared.prepare_flag_include_bounds | prepared.prepare_flag_include_normals;
+    const outline = [_][2]f64{
+        .{ 0.0, 0.0 },
+        .{ 0.041311896, -0.03001485 },
+        .{ 0.057091636, -0.078579896 },
+        .{ 0.108155948, -0.078579896 },
+        .{ 0.149467844, -0.108594746 },
+        .{ 0.149467844, 0.048565046 },
+        .{ 0.01577974, 0.048565046 },
+    };
+    for ([_]f64{ 1.0, 30.0, 300.0 }) |away| {
+        var buf: std.Io.Writer.Allocating = .init(a);
+        defer buf.deinit();
+        const w = &buf.writer;
+        try w.writeAll("ISO-10303-21;HEADER;FILE_DESCRIPTION((''),'2;1');FILE_NAME('','2026-01-01T00:00:00',(''),(''),'','','');FILE_SCHEMA(('IFC4'));ENDSEC;DATA;\n");
+        try w.writeAll("#1=IFCCARTESIANPOINT((0.,0.,0.));#2=IFCAXIS2PLACEMENT3D(#1,$,$);#3=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#2,$);\n");
+        try w.writeAll(metres ++ "\n#20=IFCCARTESIANPOINTLIST3D((");
+        for ([_]f64{ 0.0, 0.02 }, 0..) |z, zi| for (outline, 0..) |p, pi| {
+            if (zi != 0 or pi != 0) try w.writeByte(',');
+            try w.print("({d:.9},{d:.9},{d:.2})", .{ p[0], p[1], z });
+        };
+        try w.writeAll("));\n");
+        try w.writeAll("#21=IFCINDEXEDPOLYGONALFACE((7,6,5,4,3,2,1));\n");
+        try w.writeAll("#22=IFCINDEXEDPOLYGONALFACE((8,9,10,11,12,13,14));\n");
+        for (0..7) |k| {
+            const nxt = (k + 1) % 7;
+            try w.print("#{d}=IFCINDEXEDPOLYGONALFACE(({d},{d},{d},{d}));\n", .{ 23 + k, k + 1, nxt + 1, nxt + 8, k + 8 });
+        }
+        try w.writeAll("#30=IFCPOLYGONALFACESET(#20,.T.,(#21,#22,#23,#24,#25,#26,#27,#28,#29),$);\n");
+        try w.writeAll("#31=IFCSHAPEREPRESENTATION(#3,'Body','Tessellation',(#30));\n");
+        try w.writeAll("#32=IFCPRODUCTDEFINITIONSHAPE($,$,(#31));\n");
+        try w.writeAll("#33=IFCLOCALPLACEMENT($,#2);\n");
+        try w.print("#34=IFCCARTESIANPOINT(({d:.1},0.,0.));#35=IFCAXIS2PLACEMENT3D(#34,$,$);#36=IFCLOCALPLACEMENT($,#35);\n", .{away});
+        try w.writeAll("#37=IFCCOVERING('0000000000000000000010',$,'tile0',$,$,#33,#32,$,$);\n");
+        try w.writeAll("#38=IFCCOVERING('0000000000000000000011',$,'tile1',$,$,#36,#32,$,$);\n");
+        try w.writeAll("ENDSEC;END-ISO-10303-21;\n");
+        var file = try parser.parseBytes(a, buf.written(), "star274.ifc");
+        defer file.deinit();
+        inline for (.{ diag.Mode.best_effort, diag.Mode.strict }) |mode| {
+            var records: [10]diag.Record = undefined;
+            var report: diag.Report = .{ .mode = mode, .capture_details = true, .records = &records };
+            var res = try native.buildSelectedReportedQuality(a, &file, prep_flags, null, null, &report, null);
+            defer res.render_storage.deinit(a);
+            try std.testing.expectEqual(@as(usize, 0), report.observed_count);
+            try std.testing.expectEqual(@as(usize, 2), res.render.instance_count);
+            for (0..2) |idx| {
+                const g = res.render_storage.instance_geometry_indices[idx];
+                try std.testing.expectEqual(@as(u32, 24), res.render_storage.geometry_index_counts[g] / 3);
+            }
+        }
+    }
+}
+
+test "scaled mapped cable builds cleanly under legacy sampling (#277)" {
+    const prepared = @import("prepared_geometry.zig");
+    const prep_flags = flags | prepared.prepare_flag_coordinate_to_origin | prepared.prepare_flag_include_bounds | prepared.prepare_flag_include_normals;
+    const adaptive: ?@import("curve_quality.zig").Options = .{ .chord_error_metres = 0.0005, .max_angle_radians = 0.35, .max_segments = 4096 };
+    inline for (.{ .{ "1.E-5", false }, .{ "1.E-3", true } }) |case| {
+        const src = comptime step.document("IFC4X3_ADD2", &.{
+            metres,
+            "#1=IFCCARTESIANPOINT((0.,0.,0.));",
+            "#2=IFCAXIS2PLACEMENT3D(#1,$,$);",
+            "#3=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3," ++ case[0] ++ ",#2,$);",
+            "#4=IFCLOCALPLACEMENT($,#2);",
+            // Cable coordinates and radius scaled up by 1000x, then mapped back by 0.001x.
+            "#20=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(0.,0.,-530.865),(450.,0.,-532.114),(402000.,21060.,333.613),(1374400.,314060.,-37.9),(1374400.,314060.,1274.291)));",
+            "#21=IFCINDEXEDPOLYCURVE(#20,$,.F.);",
+            "#22=IFCSWEPTDISKSOLID(#21,6.,$,$,$);",
+            "#23=IFCSHAPEREPRESENTATION(#3,'Body','AdvancedSweptSolid',(#22));",
+            "#24=IFCREPRESENTATIONMAP(#2,#23);",
+            "#25=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#1,0.001,$);",
+            "#26=IFCMAPPEDITEM(#24,#25);",
+            "#27=IFCSHAPEREPRESENTATION(#3,'Body','MappedRepresentation',(#26));",
+            "#28=IFCPRODUCTDEFINITIONSHAPE($,$,(#27));",
+            "#29=IFCCABLESEGMENT('0000000000000000000020',$,'cable',$,$,#4,#28,$,$);",
+        });
+        var file = try parser.parseBytes(a, src, "scaled-cable277.ifc");
+        defer file.deinit();
+        for ([_]?@import("curve_quality.zig").Options{ null, adaptive }) |quality| {
+            inline for (.{ diag.Mode.best_effort, diag.Mode.strict }) |mode| {
+                if (mode == .strict and !case[1]) continue;
+                var records: [8]diag.Record = undefined;
+                var report: diag.Report = .{ .mode = mode, .capture_details = true, .records = &records };
+                var res = try native.buildSelectedReportedQuality(a, &file, prep_flags, null, null, &report, quality);
+                defer res.render_storage.deinit(a);
+                try std.testing.expectEqual(@as(usize, 0), report.observed_count);
+                try std.testing.expectEqual(@as(usize, 1), res.render.instance_count);
+            }
+        }
+    }
+}
