@@ -360,3 +360,273 @@ def test_twisted_cant_sectioned_solid_volume_accuracy_280(tmp_path, sign):
         assert watertight
         assert len(mesh.triangles) == 2 * len(mesh.vertices) - 4
         assert abs(vol / expected_vol - 1.0) < 0.0005
+
+
+def _count_non_adjacent_triangle_intersections(mesh) -> int:
+    verts = np.asarray(mesh.vertices, dtype=float)
+    tris = np.asarray(mesh.triangles, dtype=np.int64)
+    mins = verts[tris].min(axis=1)
+    maxs = verts[tris].max(axis=1)
+    eps = 1e-12
+
+    def seg_hits_tri(a, b, t0, t1, t2) -> bool:
+        e1 = t1 - t0
+        e2 = t2 - t0
+        d = b - a
+        h = np.cross(d, e2)
+        det = float(np.dot(e1, h))
+        if abs(det) < eps:
+            return False
+        inv = 1.0 / det
+        s = a - t0
+        u = float(np.dot(s, h)) * inv
+        if u < -eps or u > 1.0 + eps:
+            return False
+        q = np.cross(s, e1)
+        v = float(np.dot(d, q)) * inv
+        if v < -eps or u + v > 1.0 + eps:
+            return False
+        t = float(np.dot(e2, q)) * inv
+        return eps < t < 1.0 - eps
+
+    hits = 0
+    n = len(tris)
+    for i in range(n):
+        ti = tris[i]
+        ti_set = {int(ti[0]), int(ti[1]), int(ti[2])}
+        p0, p1, p2 = verts[ti[0]], verts[ti[1]], verts[ti[2]]
+        for j in range(i + 1, n):
+            tj = tris[j]
+            if int(tj[0]) in ti_set or int(tj[1]) in ti_set or int(tj[2]) in ti_set:
+                continue
+            if np.any(maxs[i] < mins[j] - eps) or np.any(maxs[j] < mins[i] - eps):
+                continue
+            q0, q1, q2 = verts[tj[0]], verts[tj[1]], verts[tj[2]]
+            if (
+                seg_hits_tri(p0, p1, q0, q1, q2)
+                or seg_hits_tri(p1, p2, q0, q1, q2)
+                or seg_hits_tri(p2, p0, q0, q1, q2)
+                or seg_hits_tri(q0, q1, p0, p1, p2)
+                or seg_hits_tri(q1, q2, p0, p1, p2)
+                or seg_hits_tri(q2, q0, p0, p1, p2)
+            ):
+                hits += 1
+    return hits
+
+
+def _build_angle_sweep(tmp_path, name: str, angles: list[float], hollow_wall: float | None):
+    long, wide, thick = 5.0, 0.08, 0.05
+    pieces = len(angles) - 1
+    path = tmp_path / f"{name}.ifc"
+    with slopifc.create("IFC4") as model:
+        ids = model.bootstrap(
+            "P", spatial={"site": "S", "building": "B", "storey": "G"}
+        ).created_ids.bootstrap
+        with model.transaction() as tx:
+            new = lambda kind, *a: Ref(tx.create_typed(kind, a))
+            point = lambda *p: new("IfcCartesianPoint", [round(v, 9) for v in p])
+
+            def turned(k: int, y: float, z: float):
+                a = math.radians(angles[k])
+                return (
+                    long * k / pieces,
+                    round(y * math.cos(a) - z * math.sin(a), 9),
+                    round(y * math.sin(a) + z * math.cos(a), 9),
+                )
+
+            curve = new(
+                "IfcBSplineCurveWithKnots",
+                1,
+                [point(*turned(k, 0.0, 0.0)) for k in range(pieces + 1)],
+                E("UNSPECIFIED"),
+                False,
+                False,
+                [2, *[1] * (pieces - 1), 2],
+                [float(k) for k in range(pieces + 1)],
+                E("UNSPECIFIED"),
+            )
+            rows = [
+                [point(*turned(k, y, 0.0)) for y in (wide / 2, -wide / 2)]
+                for k in range(pieces + 1)
+            ]
+            surface = new(
+                "IfcBSplineSurfaceWithKnots",
+                1,
+                1,
+                rows,
+                E("UNSPECIFIED"),
+                False,
+                False,
+                False,
+                [2, *[1] * (pieces - 1), 2],
+                [2, 2],
+                [float(k) for k in range(pieces + 1)],
+                [0.0, 1.0],
+                E("UNSPECIFIED"),
+            )
+            if hollow_wall is None:
+                profile = new("IfcRectangleProfileDef", E("AREA"), None, None, thick, wide)
+                area = wide * thick
+            else:
+                profile = new(
+                    "IfcRectangleHollowProfileDef",
+                    E("AREA"),
+                    None,
+                    None,
+                    thick,
+                    wide,
+                    hollow_wall,
+                    None,
+                    None,
+                )
+                area = wide * thick - (wide - 2 * hollow_wall) * (thick - 2 * hollow_wall)
+            item = new("IfcSurfaceCurveSweptAreaSolid", profile, None, curve, None, None, surface)
+            shape = new(
+                "IfcProductDefinitionShape",
+                None,
+                None,
+                [
+                    new(
+                        "IfcShapeRepresentation",
+                        Ref(ids.body_context),
+                        "Body",
+                        "AdvancedSweptSolid",
+                        [item],
+                    )
+                ],
+            )
+            place = new(
+                "IfcLocalPlacement",
+                None,
+                new(
+                    "IfcAxis2Placement3D",
+                    new("IfcCartesianPoint", [0.0, 0.0, 0.0]),
+                    None,
+                    None,
+                ),
+            )
+            member = new(
+                "IfcMember",
+                slopifc.generate_global_id(),
+                None,
+                "Lath",
+                None,
+                None,
+                place,
+                shape,
+                None,
+                None,
+            )
+            new(
+                "IfcRelContainedInSpatialStructure",
+                slopifc.generate_global_id(),
+                None,
+                None,
+                None,
+                [member],
+                Ref(ids.storey),
+            )
+        model.save(path)
+    with slopifc.open(path) as file:
+        mesh = file.prepare_geometry().instance_mesh(0)
+        vol, watertight = _mesh_volume_and_watertight(mesh)
+        hits = _count_non_adjacent_triangle_intersections(mesh)
+        return vol, long * area, watertight, hits, len(mesh.triangles)
+
+
+@pytest.mark.parametrize("degrees", [-20.0, 20.0])
+def test_hollow_twisted_sweep_has_zero_wall_intersections_280(tmp_path, degrees):
+    """0.3 mm hollow bar twisting +/-20 deg over 36 pieces has zero inner/outer wall crossings."""
+    angles = [degrees * k / 36.0 for k in range(37)]
+    vol, expected_vol, watertight, hits, _ = _build_angle_sweep(
+        tmp_path, f"hollow_03mm_{int(degrees)}", angles, hollow_wall=0.0003
+    )
+    assert watertight
+    assert hits == 0
+    assert abs(vol / expected_vol - 1.0) < 0.0001
+
+
+@pytest.mark.parametrize("hollow_wall", [None, 0.001])
+def test_reversing_twist_does_not_amplify_volume_error_280(tmp_path, hollow_wall):
+    """Reversing twist (0, 1, 0 deg) cancels fold bias on both solid and 1 mm hollow rectangles."""
+    label = "solid" if hollow_wall is None else "hollow1mm"
+    vol, expected_vol, watertight, hits, _ = _build_angle_sweep(
+        tmp_path, f"reversing_{label}", [0.0, 1.0, 0.0], hollow_wall=hollow_wall
+    )
+    assert watertight
+    assert hits == 0
+    assert abs(vol / expected_vol - 1.0) < 0.0002
+
+
+@pytest.mark.parametrize("sign", [1.0, -1.0])
+def test_hollow_cant_sectioned_solid_renders_without_crossings_280(tmp_path, sign):
+    """Hollow IfcSectionedSolidHorizontal (1.0 x 0.2 m, 0.01 m wall, +/-20 deg cant) renders cleanly."""
+    long, wide, thick, wall = 5.0, 1.0, 0.2, 0.01
+    expected_vol = long * (wide * thick - (wide - 2 * wall) * (thick - 2 * wall))
+    sin20 = sign * math.sin(math.radians(20.0))
+    cos20 = math.cos(math.radians(20.0))
+    lift = 0.5 * sin20
+    slope = lift / long
+    path = tmp_path / f"cant_hollow_{int(sign)}.ifc"
+
+    text = (
+        "ISO-10303-21;\nHEADER;\n"
+        "FILE_DESCRIPTION(('ViewDefinition [Alignment-basedReferenceView]'),'2;1');\n"
+        "FILE_NAME('cant.ifc','2026-01-01T00:00:00',(''),(''),'','','');\n"
+        "FILE_SCHEMA(('IFC4X3_ADD2'));\nENDSEC;\nDATA;\n"
+        "#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n"
+        "#2=IFCSIUNIT(*,.PLANEANGLEUNIT.,$,.RADIAN.);\n"
+        "#3=IFCUNITASSIGNMENT((#1,#2));\n"
+        "#4=IFCCARTESIANPOINT((0.,0.,0.));\n"
+        "#5=IFCAXIS2PLACEMENT3D(#4,$,$);\n"
+        "#6=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#5,$);\n"
+        "#7=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,(#6),#3);\n"
+        "#10=IFCCARTESIANPOINT((0.,0.));\n"
+        "#11=IFCAXIS2PLACEMENT2D(#10,$);\n"
+        "#12=IFCDIRECTION((1.,0.));\n"
+        "#13=IFCVECTOR(#12,1.);\n"
+        "#14=IFCLINE(#10,#13);\n"
+        "#15=IFCCURVESEGMENT(.CONTINUOUS.,#11,IFCLENGTHMEASURE(0.),IFCLENGTHMEASURE(10.),#14);\n"
+        "#16=IFCCOMPOSITECURVE((#15),.F.);\n"
+        "#17=IFCGRADIENTCURVE((#15),.F.,#16,$);\n"
+        f"#18=IFCDIRECTION((1.,{slope:.15f},0.));\n"
+        "#19=IFCDIRECTION((0.,0.,1.));\n"
+        "#20=IFCAXIS2PLACEMENT3D(#4,#19,#18);\n"
+        "#21=IFCCURVESEGMENT(.CONTINUOUS.,#20,IFCLENGTHMEASURE(0.),IFCLENGTHMEASURE(5.),#14);\n"
+        f"#22=IFCCARTESIANPOINT((5.,{lift:.15f},0.));\n"
+        f"#23=IFCDIRECTION((0.,{sin20:.15f},{cos20:.15f}));\n"
+        "#24=IFCDIRECTION((1.,0.,0.));\n"
+        "#25=IFCAXIS2PLACEMENT3D(#22,#23,#24);\n"
+        "#26=IFCCURVESEGMENT(.DISCONTINUOUS.,#25,IFCLENGTHMEASURE(0.),IFCLENGTHMEASURE(5.),#14);\n"
+        "#27=IFCSEGMENTEDREFERENCECURVE((#21,#26),.F.,#17,$);\n"
+        "#28=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(0.),$,$,$,#27);\n"
+        "#29=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(5.),$,$,$,#27);\n"
+        "#30=IFCAXIS2PLACEMENTLINEAR(#28,$,$);\n"
+        "#31=IFCAXIS2PLACEMENTLINEAR(#29,$,$);\n"
+        f"#32=IFCRECTANGLEHOLLOWPROFILEDEF(.AREA.,$,$,{wide},{thick},{wall},$,$);\n"
+        "#33=IFCSECTIONEDSOLIDHORIZONTAL(#27,(#32,#32),(#30,#31));\n"
+        "#34=IFCSHAPEREPRESENTATION(#6,'Body','AdvancedSweptSolid',(#33));\n"
+        "#35=IFCPRODUCTDEFINITIONSHAPE($,$,(#34));\n"
+        "#36=IFCLOCALPLACEMENT($,#5);\n"
+        "#37=IFCBUILDINGELEMENTPROXY('0000000000000000000002',$,'Road',$,$,#36,#35,$,$);\n"
+        "#38=IFCRELAGGREGATES('0000000000000000000003',$,$,$,#7,(#37));\n"
+        "ENDSEC;\nEND-ISO-10303-21;\n"
+    )
+    path.write_text(text, encoding="utf-8")
+
+    with slopifc.open(path) as file:
+        geom = file.prepare_geometry(
+            GeometryOptions(
+                curve_quality=CurveQuality(chord_error_metres=5e-5),
+                diagnostics="best_effort",
+                diagnostic_capacity=5,
+            )
+        )
+        assert len(geom.instances) == 1
+        mesh = geom.instance_mesh(0)
+        vol, watertight = _mesh_volume_and_watertight(mesh)
+        assert watertight
+        assert len(mesh.vertices) == 136
+        assert len(mesh.triangles) == 272
+        assert _count_non_adjacent_triangle_intersections(mesh) == 0
+        assert abs(vol / expected_vol - 1.0) < 0.0002

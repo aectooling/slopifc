@@ -16,6 +16,7 @@ const curves = @import("../analytic/curves.zig");
 const types = @import("../analytic/types.zig");
 const nurbs = @import("nurbs.zig");
 const pure_mesh = @import("pure_mesh.zig");
+const wall_check = @import("wall_check.zig");
 const Spline = @import("trimmed_surface.zig").Spline;
 const tax = @import("taxonomy.zig");
 const units = @import("../units.zig");
@@ -510,29 +511,72 @@ pub noinline fn build(file: *const File, a: A, item: Entity, quality: ?Quality, 
     var tris: std.ArrayListUnmanaged([3]u32) = .empty;
     const spans = if (loft.closed) stations.len else stations.len - 1;
     try tris.ensureTotalCapacity(a, 2 * n * spans + 2 * section.caps.len);
+    var volume_bias: f64 = 0;
     for (0..spans) |i| {
         const from: u32 = @intCast(i * n);
         const to: u32 = @intCast((i + 1) % stations.len * n);
-        const flip = (i & 1) != 0;
+        var parallel_delta: f64 = 0;
+        var uniform_delta: f64 = 0;
+        var quad_twisted = false;
         var first: usize = 0;
-        for (section.ends) |end| {
+        for (section.ends, 0..) |end, ring_idx| {
+            const is_hole = ring_idx != 0;
             for (first..end) |k| {
                 const j: u32 = @intCast(k);
                 const next: u32 = @intCast(if (k + 1 == end) first else k + 1);
                 // A section that reaches past a bend's centre runs backwards.
                 if (!(vec.dot(vec.sub(verts[to + j], verts[from + j]), stations[i].out.z) > 0)) return unsupported;
-                // Alternate the quad diagonal on every second ring so the
-                // fold bias of a twisted sweep cancels without extra triangles.
-                if (!flip) {
-                    tris.appendAssumeCapacity(.{ from + j, from + next, to + next });
-                    tris.appendAssumeCapacity(.{ from + j, to + next, to + j });
-                } else {
-                    tris.appendAssumeCapacity(.{ from + j, from + next, to + j });
-                    tris.appendAssumeCapacity(.{ from + next, to + next, to + j });
-                }
+                const q = quadVolumeDiff(verts[from + j], verts[from + next], verts[to + next], verts[to + j]);
+                if (q != 0) quad_twisted = true;
+                parallel_delta += if (is_hole) -q else q;
+                uniform_delta += q;
             }
             first = end;
         }
+        // Choose the spatial fold polarity that cancels accumulated signed
+        // volume bias (handling both monotonic and reversing twists), and flip
+        // inner CW hole rings relative to outer CCW rings so hollow walls fold
+        // in parallel instead of toward each other.
+        const preferred_flip = volume_bias * parallel_delta > 0;
+        const modes = [4]StripMode{
+            .{ .outer_alt = preferred_flip, .hole_alt = !preferred_flip, .delta = if (preferred_flip) -parallel_delta else parallel_delta },
+            .{ .outer_alt = !preferred_flip, .hole_alt = preferred_flip, .delta = if (!preferred_flip) -parallel_delta else parallel_delta },
+            .{ .outer_alt = false, .hole_alt = false, .delta = uniform_delta },
+            .{ .outer_alt = true, .hole_alt = true, .delta = -uniform_delta },
+        };
+        const strip_start = tris.items.len;
+        emitSpan(&tris, section, from, to, modes[0]);
+        var chosen = modes[0];
+        if (section.ends.len > 1 and quad_twisted) {
+            const along = vec.sub(verts[to], verts[from]);
+            try work.spend(tris.items.len - strip_start);
+            const initial_cross = wall_check.cross(a, verts, tris.items[strip_start..], along) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => false,
+            };
+            if (initial_cross) {
+                var found = false;
+                for (modes[1..]) |candidate| {
+                    tris.items.len = strip_start;
+                    emitSpan(&tris, section, from, to, candidate);
+                    try work.spend(tris.items.len - strip_start);
+                    const crosses = wall_check.cross(a, verts, tris.items[strip_start..], along) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => true,
+                    };
+                    if (!crosses) {
+                        chosen = candidate;
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    tris.items.len = strip_start;
+                    emitSpan(&tris, section, from, to, modes[0]);
+                }
+            }
+        }
+        volume_bias += chosen.delta;
     }
     if (!loft.closed) {
         const last: u32 = @intCast((stations.len - 1) * n);
@@ -541,6 +585,33 @@ pub noinline fn build(file: *const File, a: A, item: Entity, quality: ?Quality, 
     }
     for (verts) |*p| p.* = position.transformPoint(p.*);
     return .{ .verts = verts, .tris = tris.items, .verts_are_welded = true };
+}
+
+/// 6 * (V(a, b, d) + V(a, d, e) - V(a, b, e) - V(b, d, e)).
+/// Positive when diagonal a-d encloses more signed volume than diagonal b-e.
+fn quadVolumeDiff(a: V, b: V, d: V, e: V) f64 {
+    return vec.dot(vec.cross(vec.sub(d, a), vec.sub(b, a)), vec.sub(e, a));
+}
+
+const StripMode = struct { outer_alt: bool, hole_alt: bool, delta: f64 };
+
+fn emitSpan(tris: *std.ArrayListUnmanaged([3]u32), section: Section, from: u32, to: u32, mode: StripMode) void {
+    var first: usize = 0;
+    for (section.ends, 0..) |end, ring_idx| {
+        const use_alt = if (ring_idx == 0) mode.outer_alt else mode.hole_alt;
+        for (first..end) |k| {
+            const j: u32 = @intCast(k);
+            const next: u32 = @intCast(if (k + 1 == end) first else k + 1);
+            if (!use_alt) {
+                tris.appendAssumeCapacity(.{ from + j, from + next, to + next });
+                tris.appendAssumeCapacity(.{ from + j, to + next, to + j });
+            } else {
+                tris.appendAssumeCapacity(.{ from + j, from + next, to + j });
+                tris.appendAssumeCapacity(.{ from + next, to + next, to + j });
+            }
+        }
+        first = end;
+    }
 }
 
 /// Extend the section along both tangents of a station to its bisector plane.
@@ -1157,4 +1228,124 @@ test "twisted surface-curve and fixed-reference sweeps alternate quad diagonals 
     const path = try Path.read(&helix_file, a, &work, helix_file.byId(14).?);
     const arc_len = try path.pieces.items[0].length(&work, 1.0);
     try testing.expectApproxEqRel(arc_len * wide * thick, helix_metrics.volume, 5e-4);
+}
+
+test "hollow and reversing twisted sweeps avoid wall intersections and fold amplification (#280)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const long: f64 = 5.0;
+    const wide: f64 = 0.08;
+    const thick: f64 = 0.05;
+    const default_quality = Quality{ .chord_error = 5e-4, .max_angle = 0.35, .max_segments = 4096 };
+
+    const Helper = struct {
+        fn run(alloc: A, angles: []const f64, wall_t: ?f64, quality: Quality) !tax.Faceted {
+            const pieces = angles.len - 1;
+            var buf: std.ArrayListUnmanaged(u8) = .empty;
+            try buf.appendSlice(
+                alloc,
+                "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('ViewDefinition [CoordinationView]'),'2;1');\n" ++
+                    "FILE_NAME('twist.ifc','2026-01-01T00:00:00',(''),(''),'','','');\n" ++
+                    "FILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n" ++
+                    "#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n" ++
+                    "#2=IFCSIUNIT(*,.PLANEANGLEUNIT.,$,.RADIAN.);\n" ++
+                    "#3=IFCUNITASSIGNMENT((#1,#2));\n" ++
+                    "#4=IFCPROJECT('p',$,$,$,$,$,$,$,#3);\n",
+            );
+            if (wall_t) |t| {
+                try buf.print(alloc, "#5=IFCRECTANGLEHOLLOWPROFILEDEF(.AREA.,$,$,0.05,0.08,{d:.6},$,$);\n", .{t});
+            } else {
+                try buf.appendSlice(alloc, "#5=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.05,0.08);\n");
+            }
+            var next_id: usize = 10;
+            const curve_pts = try alloc.alloc(usize, pieces + 1);
+            const surf_lo = try alloc.alloc(usize, pieces + 1);
+            const surf_hi = try alloc.alloc(usize, pieces + 1);
+            for (angles, 0..) |deg, k| {
+                const frac = @as(f64, @floatFromInt(k)) / @as(f64, @floatFromInt(pieces));
+                const angle = deg * std.math.pi / 180.0;
+                const x = long * frac;
+                const cy = @cos(angle);
+                const sy = @sin(angle);
+                curve_pts[k] = next_id;
+                try buf.print(alloc, "#{d}=IFCCARTESIANPOINT(({d:.9},0.,0.));\n", .{ next_id, x });
+                next_id += 1;
+                surf_hi[k] = next_id;
+                try buf.print(alloc, "#{d}=IFCCARTESIANPOINT(({d:.9},{d:.9},{d:.9}));\n", .{ next_id, x, (wide / 2) * cy, (wide / 2) * sy });
+                next_id += 1;
+                surf_lo[k] = next_id;
+                try buf.print(alloc, "#{d}=IFCCARTESIANPOINT(({d:.9},{d:.9},{d:.9}));\n", .{ next_id, x, -(wide / 2) * cy, -(wide / 2) * sy });
+                next_id += 1;
+            }
+            const curve_id = next_id;
+            next_id += 1;
+            try buf.print(alloc, "#{d}=IFCBSPLINECURVEWITHKNOTS(1,(", .{curve_id});
+            for (curve_pts, 0..) |id, k| {
+                if (k != 0) try buf.append(alloc, ',');
+                try buf.print(alloc, "#{d}", .{id});
+            }
+            try buf.appendSlice(alloc, "),.UNSPECIFIED.,.F.,.F.,(2");
+            for (1..pieces) |_| try buf.appendSlice(alloc, ",1");
+            try buf.appendSlice(alloc, ",2),(0.");
+            for (1..pieces + 1) |k| try buf.print(alloc, ",{d}.", .{k});
+            try buf.appendSlice(alloc, "),.UNSPECIFIED.);\n");
+
+            const surf_id = next_id;
+            next_id += 1;
+            try buf.print(alloc, "#{d}=IFCBSPLINESURFACEWITHKNOTS(1,1,(", .{surf_id});
+            for (0..pieces + 1) |k| {
+                if (k != 0) try buf.append(alloc, ',');
+                try buf.print(alloc, "(#{d},#{d})", .{ surf_hi[k], surf_lo[k] });
+            }
+            try buf.appendSlice(alloc, "),.UNSPECIFIED.,.F.,.F.,.F.,(2");
+            for (1..pieces) |_| try buf.appendSlice(alloc, ",1");
+            try buf.appendSlice(alloc, ",2),(2,2),(0.");
+            for (1..pieces + 1) |k| try buf.print(alloc, ",{d}.", .{k});
+            try buf.appendSlice(alloc, "),(0.,1.),.UNSPECIFIED.);\n");
+
+            const solid_id = next_id;
+            try buf.print(alloc, "#{d}=IFCSURFACECURVESWEPTAREASOLID(#5,$,#{d},$,$,#{d});\nENDSEC;\nEND-ISO-10303-21;\n", .{ solid_id, curve_id, surf_id });
+            var file = try @import("../parser/parser.zig").parseBytes(testing.allocator, buf.items, "hollow.ifc");
+            defer file.deinit();
+            var work: Work = .{};
+            return build(&file, alloc, file.byId(solid_id).?, quality, &work);
+        }
+    };
+
+    // 1. 0.3 mm hollow bar twisting +/-20 deg over 36 pieces: zero inner/outer crossings and accurate volume.
+    for ([_]f64{ -20.0, 20.0 }) |deg| {
+        var angles: [37]f64 = undefined;
+        for (&angles, 0..) |*slot, k| slot.* = deg * @as(f64, @floatFromInt(k)) / 36.0;
+        const t = 0.0003;
+        const expected = long * (wide * thick - (wide - 2 * t) * (thick - 2 * t));
+        const solid = try Helper.run(a, &angles, t, default_quality);
+        const metrics = try closed_mesh.measure(a, solid);
+        try testing.expect(@abs(metrics.volume - expected) / expected < 1e-4);
+        // Every span's 16 wall triangles (8 outer + 8 inner) must be intersection-free.
+        const spans = (solid.verts.len / 8) - 1;
+        for (0..spans) |s| {
+            const strip = solid.tris[s * 16 ..][0..16];
+            const along = vec.sub(solid.verts[(s + 1) * 8], solid.verts[s * 8]);
+            try testing.expect(!try wall_check.cross(a, solid.verts, strip, along));
+        }
+    }
+
+    // 2. Reversing twist (0, 1, 0 deg) over 2 pieces: both solid and 1 mm hollow stay near -0.005% error.
+    const rev_angles = [_]f64{ 0.0, 1.0, 0.0 };
+    for ([_]?f64{ null, 0.001 }) |wall_t| {
+        const area = if (wall_t) |t| wide * thick - (wide - 2 * t) * (thick - 2 * t) else wide * thick;
+        const expected = long * area;
+        const solid = try Helper.run(a, &rev_angles, wall_t, default_quality);
+        const metrics = try closed_mesh.measure(a, solid);
+        try testing.expect(@abs(metrics.volume - expected) / expected < 2e-4);
+        if (wall_t != null) {
+            const spans = (solid.verts.len / 8) - 1;
+            for (0..spans) |s| {
+                const strip = solid.tris[s * 16 ..][0..16];
+                const along = vec.sub(solid.verts[(s + 1) * 8], solid.verts[s * 8]);
+                try testing.expect(!try wall_check.cross(a, solid.verts, strip, along));
+            }
+        }
+    }
 }

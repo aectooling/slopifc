@@ -567,45 +567,92 @@ fn buildLoft(file: *const parser.IfcFile, a: A, original: Path, areas: []const E
             .{ base + tri[0], base + tri[1], base + tri[2] });
     }
     const width: u32 = @intCast(n);
+    const outer_len = sections[0][0].len;
+    const has_holes = outer_len < n;
+    const span_count = (vertices.len - n) / n;
+    const StripMode = struct { outer_alt: bool, hole_alt: bool, delta: f64 };
     var next: usize = 0;
-    var strip = triangles.items.len;
-    var twisted = false;
-    for (0..vertices.len - n) |i| {
-        const j: u32 = @intCast(i);
-        const k = j - j % width + following.items[i % n];
-        if (next < fans.items.len and fans.items[next] == j) {
-            // Choosing either diagonal biases the signed volume of a
-            // twisted side. The bilinear centre gives their exact mean.
-            next += 1;
-            twisted = true;
-            const center: u32 = @intCast(loft.vertices.items.len);
-            const d1 = vec.add(vertices[j], vertices[k + width]);
-            const d2 = vec.add(vertices[k], vertices[j + width]);
-            loft.vertices.appendAssumeCapacity(vec.scale(vec.add(d1, d2), 0.25));
-            triangles.appendSliceAssumeCapacity(&.{ .{ j, k, center }, .{ k, k + width, center }, .{ k + width, j + width, center }, .{ j + width, j, center } });
-        } else {
-            // Alternate the quad diagonal on every second ring so the fold
-            // bias along a twisting alignment cancels without extra triangles.
-            if (((i / n) & 1) == 0) {
-                triangles.appendAssumeCapacity(.{ j, k, k + width });
-                triangles.appendAssumeCapacity(.{ j, k + width, j + width });
-            } else {
-                triangles.appendAssumeCapacity(.{ j, k, j + width });
-                triangles.appendAssumeCapacity(.{ k, k + width, j + width });
+    var volume_bias: f64 = 0;
+    for (0..span_count) |span_idx| {
+        const base_i = span_idx * n;
+        var parallel_delta: f64 = 0;
+        var uniform_delta: f64 = 0;
+        var scan_next = next;
+        for (0..n) |local| {
+            const j: u32 = @intCast(base_i + local);
+            if (scan_next < fans.items.len and fans.items[scan_next] == j) {
+                scan_next += 1;
+                continue;
             }
+            const k: u32 = @intCast(base_i + following.items[local]);
+            const q = quadVolumeDiff(vertices[j], vertices[k], vertices[k + width], vertices[j + width]);
+            parallel_delta += if (local >= outer_len) -q else q;
+            uniform_delta += q;
         }
-        if (i % n != n - 1) continue;
-        // `collides` settles flat walls. Triangles stand off twisted ones, and
-        // a bend twists even the walls of an unchanging section.
-        if (twisted or path.curved()) {
-            const along = vec.sub(vertices[i + 1], vertices[i + 1 - n]);
-            try work.spend(triangles.items.len - strip);
-            if (try wall_check.cross(a, loft.vertices.items, triangles.items[strip..], along)) return error.UnsupportedEntity;
+        // Choose the spatial fold polarity that cancels accumulated signed
+        // volume bias, keeping inner CW hole rings parallel to the outer CCW
+        // ring and falling back cleanly if wall_check detects a crossing.
+        const preferred_flip = volume_bias * parallel_delta > 0;
+        const candidates = [4]StripMode{
+            .{ .outer_alt = preferred_flip, .hole_alt = !preferred_flip, .delta = if (preferred_flip) -parallel_delta else parallel_delta },
+            .{ .outer_alt = !preferred_flip, .hole_alt = preferred_flip, .delta = if (!preferred_flip) -parallel_delta else parallel_delta },
+            .{ .outer_alt = false, .hole_alt = false, .delta = uniform_delta },
+            .{ .outer_alt = true, .hole_alt = true, .delta = -uniform_delta },
+        };
+        const mode_count: usize = if (has_holes) 4 else 2;
+        const strip = triangles.items.len;
+        const vert_mark = loft.vertices.items.len;
+        const fan_mark = next;
+        var accepted = false;
+        for (candidates[0..mode_count]) |mode| {
+            triangles.items.len = strip;
+            loft.vertices.items.len = vert_mark;
+            next = fan_mark;
+            var twisted = false;
+            for (0..n) |local| {
+                const j: u32 = @intCast(base_i + local);
+                const k: u32 = @intCast(base_i + following.items[local]);
+                if (next < fans.items.len and fans.items[next] == j) {
+                    // Choosing either diagonal biases the signed volume of a
+                    // twisted side. The bilinear centre gives their exact mean.
+                    next += 1;
+                    twisted = true;
+                    const center: u32 = @intCast(loft.vertices.items.len);
+                    const d1 = vec.add(vertices[j], vertices[k + width]);
+                    const d2 = vec.add(vertices[k], vertices[j + width]);
+                    loft.vertices.appendAssumeCapacity(vec.scale(vec.add(d1, d2), 0.25));
+                    triangles.appendSliceAssumeCapacity(&.{ .{ j, k, center }, .{ k, k + width, center }, .{ k + width, j + width, center }, .{ j + width, j, center } });
+                } else {
+                    const use_alt = if (local < outer_len) mode.outer_alt else mode.hole_alt;
+                    if (!use_alt) {
+                        triangles.appendAssumeCapacity(.{ j, k, k + width });
+                        triangles.appendAssumeCapacity(.{ j, k + width, j + width });
+                    } else {
+                        triangles.appendAssumeCapacity(.{ j, k, j + width });
+                        triangles.appendAssumeCapacity(.{ k, k + width, j + width });
+                    }
+                }
+            }
+            // `collides` settles flat walls. Triangles stand off twisted ones, and
+            // a bend twists even the walls of an unchanging section.
+            if (twisted or path.curved()) {
+                const along = vec.sub(vertices[base_i + n], vertices[base_i]);
+                try work.spend(triangles.items.len - strip);
+                if (try wall_check.cross(a, loft.vertices.items, triangles.items[strip..], along)) continue;
+            }
+            volume_bias += mode.delta;
+            accepted = true;
+            break;
         }
-        strip = triangles.items.len;
-        twisted = false;
+        if (!accepted) return error.UnsupportedEntity;
     }
     return .{ .verts = loft.vertices.items, .tris = triangles.items, .verts_are_welded = true };
+}
+
+/// 6 * (V(a, b, d) + V(a, d, e) - V(a, b, e) - V(b, d, e)).
+/// Positive when diagonal a-d encloses more signed volume than diagonal b-e.
+fn quadVolumeDiff(a: V, b: V, d: V, e: V) f64 {
+    return vec.dot(vec.cross(vec.sub(d, a), vec.sub(b, a)), vec.sub(e, a));
 }
 
 fn buildTest(file: *const parser.IfcFile, a: A, item: Entity, quality: ?Quality) !tax.Faceted {
@@ -1287,6 +1334,8 @@ test "cant-rolling sectioned solid alternates quad diagonals for accurate volume
             "#24=IFCAXIS2PLACEMENTLINEAR(#22,$,$);",
             "#25=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,1.,0.2);",
             "#26=IFCSECTIONEDSOLIDHORIZONTAL(#20,(#25,#25),(#23,#24));",
+            "#27=IFCRECTANGLEHOLLOWPROFILEDEF(.AREA.,$,$,1.,0.2,0.01,$,$);",
+            "#28=IFCSECTIONEDSOLIDHORIZONTAL(#20,(#27,#27),(#23,#24));",
         });
         var file = try parser.parseBytes(std.testing.allocator, text, "cant-twist.ifc");
         defer file.deinit();
@@ -1294,5 +1343,13 @@ test "cant-rolling sectioned solid alternates quad diagonals for accurate volume
         const metrics = try closed_mesh.measure(a, solid);
         try std.testing.expectEqual(2 * solid.verts.len - 4, solid.tris.len);
         try std.testing.expectApproxEqRel(@as(f64, 5.0 * 1.0 * 0.2), metrics.volume, 2e-4);
+
+        // Hollow 1.0 x 0.2 m, 0.01 m wall cant-rolling solid keeps parallel walls
+        // without triggering wall_check crossings or losing volume accuracy.
+        const hollow = try buildTest(&file, a, file.byId(28).?, .{ .chord_error = 5e-5, .max_angle = 0.35, .max_segments = 4096 });
+        const hollow_metrics = try closed_mesh.measure(a, hollow);
+        try std.testing.expectEqual(@as(usize, 136), hollow.verts.len);
+        try std.testing.expectEqual(@as(usize, 272), hollow.tris.len);
+        try std.testing.expectApproxEqRel(@as(f64, 5.0 * (1.0 * 0.2 - 0.98 * 0.18)), hollow_metrics.volume, 2e-4);
     }
 }
