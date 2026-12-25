@@ -122,8 +122,10 @@ Things that work today, and things that don't, listed by feature area.
   chord error and a fresh budget, at most twice. This samples all edges anew,
   so the solid stays closed, and keeps the angle limit. It reports a partial
   item with `resource_limit` and the ID of the surface or curve that exceeded
-  the limit. Strict mode rejects this approximation. Boolean operands do not
-  retry. A coarsened host stays uncut and reports
+  the limit. Strict mode rejects this approximation. Boolean trees with curved
+  operands also retry progressively coarser curve quality when an evaluation
+  exhausts its work or memory budget, reporting the same `resource_limit`
+  partial-item diagnostic. A coarsened host stays uncut and reports
   `opening_fallback/resource_limit` when openings are requested.
   An `unsupported_type` record names the surface or curve that has no reader.
   Unsupported faces prevent the entire shell from being exported.
@@ -337,7 +339,11 @@ a particular target emits; an explicit WASM SIMD experiment remains separate.
 
 1. A tree is walked with an explicit stack. Chains of unions and differences
    collect in one list of solids to add and one to cut, however deep they nest.
-   Half-spaces become prisms that reach past the solid they trim.
+   Unbounded `IfcHalfSpaceSolid` (and enclosing `IfcBoxedHalfSpace`) cuts clip
+   each additive solid directly against the plane and cap the resulting planar
+   cross-section, avoiding quadratic mutual intersections between half-space
+   prisms; `IfcPolygonalBoundedHalfSpace` and fallback cases evaluate as prisms
+   that reach past the solid they trim.
 2. All solids of an evaluation enter one planar arrangement. Vertices within
    the tolerance are welded, and faces in the same plane share that plane.
    Intersecting faces split each other until no segment crosses another.
@@ -389,7 +395,12 @@ crosses an extruded host along its sweep, within the declared precision, becomes
 a hole of the profile. All others are evaluated as described above.
 
 A tree may visit 65,536 nodes, and an item may use 64 MiB of scratch and 400
-million steps; a host with 1,000 separate openings stays within that. Beyond it
+million steps; a host with 1,000 separate openings stays within that. When a
+Boolean tree with curved operands exhausts its work or memory limit under an
+explicit curve quality, it retries with progressively coarser chord error
+(scaled from the curved operand triangle count, and relaxing `max_angle` only
+if chord escalation stalls) and records a partial item with `resource_limit`
+(rejected in strict mode). Beyond those retries or for purely faceted trees,
 the item reports `depth_limit` or `resource_limit`, and an opening always the
 latter. Cancelling a preparation
 also ends the evaluation in progress.

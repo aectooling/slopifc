@@ -160,8 +160,13 @@ pub fn horizontalPocket(a: A, file: *File, item: Entity) !Pocket {
     return .{ .ring = ring, .direction = axisZ(&plane)[2] };
 }
 
-/// The part of a half-space that can reach `box`, as a prism.
-fn halfSpace(a: A, budget: *Budget, file: *File, item: Entity, box: planar.Box, issues: *Issues, quality: Quality) !PolySolid {
+const HalfSpacePlane = struct {
+    frame: Mat4,
+    origin: V,
+    normal: V,
+};
+
+fn parseHalfSpacePlane(file: *File, item: Entity, box: planar.Box) !HalfSpacePlane {
     const surface = try refAt(file, item, 0);
     if (!surface.isType("IFCPLANE")) return error.UnsupportedBooleanOperand;
     const surface_frame = try placement3(file, surface, 0);
@@ -170,11 +175,8 @@ fn halfSpace(a: A, budget: *Budget, file: *File, item: Entity, box: planar.Box, 
     if (!agreement and !mapping.sameType(flag, ".F.")) return error.InvalidBoolean;
     const origin = axisOrigin(&surface_frame);
     const normal = v.scale(axisZ(&surface_frame), if (agreement) 1 else -1);
-    var frame = surface_frame;
-    var points: ?[]const [2]f64 = null;
-    var open = false;
     if (item.isType("IFCBOXEDHALFSPACE")) {
-        // The unbounded prism is equivalent only when the enclosure contains
+        // The unbounded plane is equivalent only when the enclosure contains
         // the entire operand. A partial enclosure adds clipping planes.
         const enclosure = try refAt(file, item, 2);
         if (!enclosure.isType("IFCBOUNDINGBOX") or enclosure.args.len != 4) return error.InvalidBoolean;
@@ -185,7 +187,19 @@ fn halfSpace(a: A, budget: *Budget, file: *File, item: Entity, box: planar.Box, 
             if (!std.math.isFinite(hi) or hi <= lo) return error.InvalidBoolean;
             if (lo > box.lo[i] or hi < box.hi[i]) return error.UnsupportedBooleanOperand;
         }
-    } else if (item.isType("IFCPOLYGONALBOUNDEDHALFSPACE")) {
+    }
+    return .{ .frame = surface_frame, .origin = origin, .normal = normal };
+}
+
+/// The part of a half-space that can reach `box`, as a prism.
+fn halfSpace(a: A, budget: *Budget, file: *File, item: Entity, box: planar.Box, issues: *Issues, quality: Quality) !PolySolid {
+    const plane = try parseHalfSpacePlane(file, item, box);
+    const origin = plane.origin;
+    const normal = plane.normal;
+    var frame = plane.frame;
+    var points: ?[]const [2]f64 = null;
+    var open = false;
+    if (item.isType("IFCPOLYGONALBOUNDEDHALFSPACE")) {
         const boundary = mapping.mapHalfSpaceBoundary(file, a, item, issues, quality) catch |err| return if (err == error.MalformedGeometry) error.InvalidBoolean else err;
         open = boundary.open;
         if (!open) {
@@ -269,6 +283,11 @@ const Tree = struct {
     shells: bool = false,
     /// Whether an operand is bound to follow its source faces.
     faceted: bool = false,
+    /// Whether any operand in this evaluation depends on `quality` and can be
+    /// re-tessellated more coarsely on a resource limit.
+    curved: bool = false,
+    /// Total triangles produced by curved operands in this attempt.
+    curved_tris: usize = 0,
     /// Optional target AABB for single-leaf opening culling before `outward`/`admit`.
     clip_box: ?planar.Box = null,
     /// The entity to blame for a failure.
@@ -356,18 +375,88 @@ const Tree = struct {
         tree.culprit = item.id;
         // Without bounds there is no solid to return.
         if (op == .join) return error.UnsupportedBooleanOperand;
+        if (item.isType("IFCPOLYGONALBOUNDEDHALFSPACE")) {
+            tree.curved = true;
+            const cutter = halfSpace(tree.a, tree.budget, tree.file, item, first.box, tree.issues, tree.quality) catch |err| {
+                try geom.errors_mod.propagateResource(err);
+                return if (err == error.InvalidBoolean) error.InvalidBoolean else error.UnsupportedBooleanOperand;
+            };
+            var second: Value = .{};
+            try second.add.append(tree.a, try tree.place(cutter, .outlined, false));
+            return tree.combine(op, first, second);
+        }
+
+        // Unbounded IfcHalfSpaceSolid / enclosing IfcBoxedHalfSpace: clip each
+        // additive solid directly against the plane, avoiding O(K^2) mutual
+        // prism intersections when many half-spaces meet at one tip (#314).
+        const plane = parseHalfSpacePlane(tree.file, item, first.box) catch |err| {
+            try geom.errors_mod.propagateResource(err);
+            return if (err == error.InvalidBoolean) error.InvalidBoolean else error.UnsupportedBooleanOperand;
+        };
+        if (first.add.items.len == 0) {
+            var empty = first;
+            empty.cut.clearRetainingCapacity();
+            empty.box = .{};
+            return empty;
+        }
+        const cut_normal_local = if (op == .subtract) v.scale(plane.normal, -1) else plane.normal;
+        const origin_w = tree.transform.transformPoint(plane.origin);
+        const ax: V = .{ plane.frame.m[0], plane.frame.m[4], plane.frame.m[8] };
+        const ay: V = .{ plane.frame.m[1], plane.frame.m[5], plane.frame.m[9] };
+        const flip_tangents = v.dot(v.cross(ax, ay), cut_normal_local) < 0;
+        const u_w = tree.transform.transformVec(if (flip_tangents) ay else ax);
+        const w_w = tree.transform.transformVec(if (flip_tangents) ax else ay);
+        const raw_n = v.cross(u_w, w_w);
+        const cut_normal = v.normalize(if (tree.reflected) v.scale(raw_n, -1) else raw_n) orelse return error.InvalidBoolean;
+
+        var next_add: std.ArrayList(PolySolid) = .empty;
+        var direct_ok = true;
+        for (first.add.items) |solid| {
+            const clipped = planar.clipHalfSpace(tree.a, tree.budget, solid, origin_w, cut_normal) catch |err| {
+                if (err == error.BooleanOperationFailed) {
+                    direct_ok = false;
+                    break;
+                }
+                return err;
+            };
+            if (clipped.tris.len > 0) try next_add.append(tree.a, clipped);
+        }
+        if (direct_ok) {
+            var result: Value = .{ .add = next_add, .cut = first.cut, .box = first.box };
+            if (next_add.items.len == 0) {
+                result.cut.clearRetainingCapacity();
+                result.box = .{};
+            } else if (tree.transform.isIdentity()) {
+                result.box = .{};
+                for (next_add.items) |s| result.box.merge(.of(s.verts));
+            }
+            return result;
+        }
+
+        // Fallback for f32-rounded operands or sub-tolerance grazing cuts:
+        // evaluate this single half-space immediately against `first.add` so
+        // prisms never accumulate into O(K^2) mutual intersections.
         const cutter = halfSpace(tree.a, tree.budget, tree.file, item, first.box, tree.issues, tree.quality) catch |err| {
             try geom.errors_mod.propagateResource(err);
             return if (err == error.InvalidBoolean) error.InvalidBoolean else error.UnsupportedBooleanOperand;
         };
-        var second: Value = .{};
-        try second.add.append(tree.a, try tree.place(cutter, .outlined));
-        return tree.combine(op, first, second);
+        const placed = try tree.place(cutter, .outlined, false);
+        const clipped = try evaluate(tree.a, tree.budget, first.add.items, &.{placed}, op);
+        var result: Value = .{ .cut = first.cut, .box = first.box };
+        if (clipped.tris.len > 0) {
+            try result.add.append(tree.a, clipped);
+            if (tree.transform.isIdentity()) result.box = .of(clipped.verts);
+        } else {
+            result.cut.clearRetainingCapacity();
+            result.box = .{};
+        }
+        return result;
     }
 
     /// The item as one closed solid.
     fn whole(tree: *Tree, item: Entity) geom.GeomError!PolySolid {
         const value = try tree.operand(item);
+        if (value.add.items.len == 0) return .{ .verts = &.{}, .tris = &.{} };
         if (value.add.items.len == 1 and value.cut.items.len == 0) return value.add.items[0];
         tree.culprit = item.id;
         return evaluate(tree.a, tree.budget, value.add.items, value.cut.items, .subtract);
@@ -375,12 +464,15 @@ const Tree = struct {
 
     fn leaf(tree: *Tree, item: Entity) geom.GeomError!Value {
         var observed: Issues = .{};
-        const read = tree.source(item, &observed);
+        var leaf_curved = false;
+        const read = tree.source(item, &observed, &leaf_curved);
+        if (leaf_curved) tree.curved = true;
         tree.issues.merge(observed);
         const shape = read catch |err| {
             try geom.errors_mod.propagateResource(err);
             return error.UnsupportedBooleanOperand;
         };
+        if (leaf_curved) tree.curved_tris +|= shape.tris.len;
         tree.faceted = tree.faceted or geom.ordinary_faceted(item);
         var value: Value = .{ .box = .of(shape.verts) };
         if (tree.clip_box) |target| {
@@ -391,11 +483,12 @@ const Tree = struct {
         // A hole that could not be cut into its face is reported, and lies on
         // the whole face as one that is turned over.
         const faces: planar.Faces = if (item.isType("IFCEXTRUDEDAREASOLID") or observed.has(.face_void_fallback)) .outlined else .exact;
-        try value.add.append(tree.a, try tree.place(try outward(tree.a, shape, tree.issues, item.id), faces));
+        const fast_convex = geom.primitive.kind(item) != null;
+        try value.add.append(tree.a, try tree.place(try outward(tree.a, shape, tree.issues, item.id), faces, fast_convex));
         return value;
     }
 
-    fn place(tree: *Tree, shape: PolySolid, faces: planar.Faces) E!PolySolid {
+    fn place(tree: *Tree, shape: PolySolid, faces: planar.Faces, fast_convex: bool) E!PolySolid {
         const verts = if (tree.transform.isIdentity()) shape.verts else blk: {
             const transformed = try tree.a.alloc(V, shape.verts.len);
             for (shape.verts, transformed) |p, *q| q.* = tree.transform.transformPoint(p);
@@ -412,7 +505,49 @@ const Tree = struct {
             frame.origin = tree.transform.transformPoint(frame.origin);
             for (&frame.axes) |*axis| axis.* = tree.transform.transformVec(axis.*);
         }
-        return admit(tree.a, tree.budget, if (tree.reflected) try flipped(tree.a, placed) else placed, faces);
+        const oriented = if (tree.reflected) try flipped(tree.a, placed) else placed;
+        if (fast_convex and try primitiveAlreadyClosed(tree.budget, oriented)) return oriented;
+        return admit(tree.a, tree.budget, oriented, faces);
+    }
+
+    /// CSG primitives are built as welded, outward-oriented convex polyhedra.
+    /// When the placed transform preserves non-degenerate triangles well above
+    /// model tolerance, skip the O(F*V) `planar.close()` convexity check so
+    /// high-tessellation spheres (#301) can enter direct half-space clipping.
+    fn primitiveAlreadyClosed(budget: *Budget, solid: PolySolid) E!bool {
+        if (!solid.verts_are_welded or solid.rounded != null or solid.tris.len < 4 or solid.verts.len < 4) return false;
+        try budget.charge(solid.verts.len + solid.tris.len);
+        var extent: f64 = 0;
+        for (solid.verts) |p| {
+            for (p) |x| {
+                if (!std.math.isFinite(x)) return false;
+                extent = @max(extent, @abs(x));
+            }
+        }
+        const tol = planar.Tolerance.init(budget.precision, extent);
+        var volume: f64 = 0;
+        var film: f64 = 0;
+        const origin = solid.verts[0];
+        for (solid.tris) |t| {
+            const p0 = solid.verts[t[0]];
+            const p1 = solid.verts[t[1]];
+            const p2 = solid.verts[t[2]];
+            const e01 = v.sub(p1, p0);
+            const e02 = v.sub(p2, p0);
+            const e12 = v.sub(p2, p1);
+            const cross = v.cross(e01, e02);
+            const area2 = v.length(cross);
+            const l0 = v.length(e01);
+            const l1 = v.length(e02);
+            const l2 = v.length(e12);
+            const max_edge = @max(l0, @max(l1, l2));
+            const min_edge = @min(l0, @min(l1, l2));
+            const local_tol = @max(tol.everywhere, @max(@max(@abs(p0[0]), @max(@abs(p0[1]), @abs(p0[2]))), @max(@abs(p1[0]), @max(@abs(p1[1]), @abs(p1[2])))) * tol.share);
+            if (!(min_edge > 4 * local_tol) or !(max_edge > 0) or !(area2 > 4 * local_tol * max_edge)) return false;
+            volume += v.dot(v.sub(p0, origin), cross) / 6.0;
+            film += local_tol * area2 * 0.25;
+        }
+        return volume > film;
     }
 
     fn collectFaceted(tree: *Tree, item: Entity, issues: *Issues) !PolySolid {
@@ -431,7 +566,7 @@ const Tree = struct {
         };
     }
 
-    fn source(tree: *Tree, item: Entity, issues: *Issues) !PolySolid {
+    fn source(tree: *Tree, item: Entity, issues: *Issues, is_curved: *bool) !PolySolid {
         const a = tree.a;
         const file = tree.file;
         const tapered = mapping.sameType(item.type_name, "IFCEXTRUDEDAREASOLIDTAPERED");
@@ -439,15 +574,18 @@ const Tree = struct {
         if (kind != null or tapered) {
             const position = geom.solid_position(file, item, tapered) orelse return error.InvalidBoolean;
             if (kind) |k| {
+                if (k == .sphere or k == .cylinder or k == .cone) is_curved.* = true;
                 const shape = try geom.primitive.build(a, item, k, tree.quality);
                 for (@constCast(shape.verts)) |*p| p.* = position.transformPoint(p.*);
                 return shape;
             }
+            is_curved.* = true;
             const schema = file.header.schemaName() orelse "";
             if (mapping.sameType(schema, "IFC2X3") or mapping.sameType(schema, "IFC2X3TC1")) return error.UnsupportedBooleanOperand;
             return geom.tapered.buildExact(file, a, item, position, false, tree.quality);
         }
         if (mapping.isAdvancedBrep(item)) {
+            is_curved.* = true;
             var work: geom.Work = .{ .cancellation = planar.cancellation };
             return (try mapping.advanced_brep.collect(file, a, item, .identity(), tree.quality, &work)) orelse error.UnsupportedBooleanOperand;
         }
@@ -455,6 +593,9 @@ const Tree = struct {
         if (!geom.is_closed(file, item) or geom.invalid_placement(file, item)) return error.UnsupportedBooleanOperand;
         if (mapping.isFacetedBrep(item) and !(try refAt(file, item, 0)).isType("IFCCLOSEDSHELL")) return error.UnsupportedBooleanOperand;
         if (item.isType("IFCEXTRUDEDAREASOLID")) {
+            if (file.refAt(item, 0)) |profile| {
+                if (!profile.isType("IFCRECTANGLEPROFILEDEF")) is_curved.* = true;
+            }
             if (geom.has_voids(file, item)) {
                 if (try tree.hollow(item)) |shape| return shape;
             } else {
@@ -463,6 +604,7 @@ const Tree = struct {
             }
         }
         if (geom.closed_faceted(file, item)) return tree.collectFaceted(item, issues);
+        is_curved.* = true;
         // The others only come as f32 meshes, which are most exact around their
         // own middle. `quality` already accounts for the placement.
         var middle: V = @splat(0);
@@ -538,82 +680,135 @@ pub noinline fn evaluateBooleanTree(mesh_alloc: A, openings: *const geom.opening
 }
 
 /// Combine every additive operand in a single frame before cutting openings.
-/// All operands share the same work, memory and depth limits.
+/// All operands share the same work, memory and depth limits. When curved
+/// operands hit a resource limit, retry with progressively coarser curve
+/// quality and record `resource_limit` on the resulting partial item (#301, #315).
 pub noinline fn evaluateBodies(mesh_alloc: A, openings: *const geom.openings.OpeningsIndex, file: *File, bodies: []const mapping.BodyItem, host: ?Entity, placement: Mat4, issues: ?*Issues, quality: Quality, measured: ?*?Bound) geom.GeomError!geom.MeshType {
     @branchHint(.cold);
     const item = bodies[0].item;
     const transform = bodies[0].transform;
-    var limit = geom.limit.LimitedAllocator.init(mesh_alloc, memory_limit);
-    var arena = std.heap.ArenaAllocator.init(limit.allocator());
-    defer arena.deinit();
-    const a = arena.allocator();
-    const local_quality = geom.transform_quality(quality, placement, transform, issues) catch |err| {
-        try geom.errors_mod.propagateResource(err);
-        return error.IncompleteGeometry;
-    };
-    var unreported: Issues = .{};
-    var budget: Budget = .{ .scratch = limit.allocator(), .precision = precisionOf(file) };
-    var nodes: usize = max_nodes;
-    var tree: Tree = .{
-        .a = a,
-        .file = file,
-        .openings = openings,
-        .transform = transform,
-        .sizes = sizesOf(transform),
-        .reflected = (geom.affine(transform) orelse return error.IncompleteGeometry).reflected,
-        .issues = issues orelse &unreported,
-        .quality = local_quality,
-        .budget = &budget,
-        .nodes = &nodes,
-    };
-    var faceted = false;
-    var bound: ?Bound = null;
-    var mesh = solve: {
-        var solid = tree.whole(item) catch |err| break :solve err;
-        if (bodies.len > 1) {
-            const operands = a.alloc(PolySolid, bodies.len) catch |err| break :solve err;
-            operands[0] = solid;
-            for (bodies[1..], operands[1..]) |body, *operand| {
-                tree.transform = body.transform;
-                tree.sizes = sizesOf(body.transform);
-                tree.reflected = (geom.affine(body.transform) orelse {
-                    tree.culprit = body.item.id;
-                    break :solve error.InvalidBoolean;
-                }).reflected;
-                tree.quality = geom.transform_quality(quality, placement, body.transform, issues) catch |err| {
-                    try geom.errors_mod.propagateResource(err);
-                    return error.IncompleteGeometry;
-                };
-                operand.* = tree.whole(body.item) catch |err| break :solve err;
+    const first_affine = geom.affine(transform) orelse return error.IncompleteGeometry;
+
+    const max_coarsen_attempts: usize = 6;
+    const target_curved_tris: f64 = 8_000.0;
+    var current_quality = quality;
+    var coarsened = false;
+    var coarsen_culprit: u64 = 0;
+    var prev_curved_tris: usize = std.math.maxInt(usize);
+    var attempt: usize = 0;
+
+    while (true) : (attempt += 1) {
+        var limit = geom.limit.LimitedAllocator.init(mesh_alloc, memory_limit);
+        var arena = std.heap.ArenaAllocator.init(limit.allocator());
+        defer arena.deinit();
+        const a = arena.allocator();
+        var attempt_issues: Issues = .{};
+        const report_issues: ?*Issues = if (issues != null) &attempt_issues else null;
+        const local_quality = geom.transform_quality(current_quality, placement, transform, report_issues) catch |err| {
+            if (issues) |dst| dst.merge(attempt_issues);
+            try geom.errors_mod.propagateResource(err);
+            return error.IncompleteGeometry;
+        };
+        var budget: Budget = .{ .scratch = limit.allocator(), .precision = precisionOf(file) };
+        var nodes: usize = max_nodes;
+        var tree: Tree = .{
+            .a = a,
+            .file = file,
+            .openings = openings,
+            .transform = transform,
+            .sizes = sizesOf(transform),
+            .reflected = first_affine.reflected,
+            .issues = &attempt_issues,
+            .quality = local_quality,
+            .budget = &budget,
+            .nodes = &nodes,
+        };
+        var faceted = false;
+        var bound: ?Bound = null;
+        const solved: geom.GeomError!geom.MeshType = solve: {
+            var solid = tree.whole(item) catch |err| break :solve err;
+            if (bodies.len > 1) {
+                const operands = a.alloc(PolySolid, bodies.len) catch |err| break :solve err;
+                operands[0] = solid;
+                for (bodies[1..], operands[1..]) |body, *operand| {
+                    tree.transform = body.transform;
+                    tree.sizes = sizesOf(body.transform);
+                    tree.reflected = (geom.affine(body.transform) orelse {
+                        tree.culprit = body.item.id;
+                        break :solve error.InvalidBoolean;
+                    }).reflected;
+                    tree.quality = geom.transform_quality(current_quality, placement, body.transform, report_issues) catch |err| {
+                        try geom.errors_mod.propagateResource(err);
+                        break :solve error.IncompleteGeometry;
+                    };
+                    operand.* = tree.whole(body.item) catch |err| break :solve err;
+                }
+                solid = evaluate(a, &budget, operands, &.{}, .subtract) catch |err| break :solve err;
             }
-            solid = evaluate(a, &budget, operands, &.{}, .subtract) catch |err| break :solve err;
+            faceted = tree.faceted;
+            if (host) |h| if (solid.tris.len > 0) {
+                var cutting: Cutting = .init(a, &budget, openings, file, h, placement, report_issues, current_quality);
+                if (coarsened) {
+                    if (openings.contains(h.id)) cutting.skipAll(.resource_limit);
+                } else {
+                    if (try cutting.apply(solid, &limit)) |rest| solid = rest;
+                    if (cutting.incomplete and issues == null and !transform.isIdentity()) break :solve error.IncompleteGeometry;
+                    faceted = faceted or cutting.faceted;
+                }
+            };
+            break :solve store(mesh_alloc, a, &budget, solid, report_issues, item.id, &bound);
+        };
+        if (solved) |m| {
+            var mesh = m;
+            if (issues) |dst| {
+                dst.merge(attempt_issues);
+                if (coarsened) geom.diagnostic.noteDetail(dst, .resource_limit, .resource_limit, coarsen_culprit);
+            } else if (attempt_issues.incomplete() or coarsened) {
+                mesh.deinit();
+                return error.IncompleteGeometry;
+            }
+            if (measured) |out| out.* = if (faceted) bound else null;
+            return mesh;
+        } else |err| {
+            const is_limit = exhausted(err, &budget, &limit) or (err == error.GeometryTooLarge and !cancelled());
+            if (is_limit and issues != null and tree.curved and attempt < max_coarsen_attempts) {
+                if (current_quality) |*q| if (q.chord_error) |chord| {
+                    const progressed = attempt == 0 or tree.curved_tris == 0 or tree.curved_tris < prev_curved_tris;
+                    if (progressed) {
+                        const ratio: f64 = if (tree.curved_tris > 0) @as(f64, @floatFromInt(tree.curved_tris)) / target_curved_tris else 4.0;
+                        const factor: f64 = @max(4.0, ratio);
+                        const next_chord = chord * factor;
+                        if (std.math.isFinite(next_chord) and next_chord > chord) {
+                            if (!coarsened) coarsen_culprit = if (tree.culprit != 0) tree.culprit else item.id;
+                            coarsened = true;
+                            if (tree.curved_tris > 0) prev_curved_tris = tree.curved_tris;
+                            q.chord_error = next_chord;
+                            continue;
+                        }
+                    } else if (q.max_angle < std.math.pi / 4.0) {
+                        const next_angle = @min(std.math.pi / 4.0, q.max_angle * 2.0);
+                        if (next_angle > q.max_angle) {
+                            if (!coarsened) coarsen_culprit = if (tree.culprit != 0) tree.culprit else item.id;
+                            coarsened = true;
+                            q.max_angle = next_angle;
+                            continue;
+                        }
+                    }
+                };
+            }
+            if (issues) |dst| dst.merge(attempt_issues);
+            const detail: geom.diagnostic.Detail = switch (err) {
+                error.UnsupportedBooleanOperand => .unsupported_operand,
+                error.UnsupportedBooleanOperator => .unsupported_operator,
+                error.BooleanDepthExceeded => .depth_limit,
+                error.BooleanCycle => .cycle,
+                error.InvalidBoolean => .invalid_attribute,
+                error.BooleanOperationFailed => .boolean_operation_failed,
+                else => if (exhausted(err, &budget, &limit)) return geom.issue(issues, error.BooleanOperationFailed, .resource_limit, tree.culprit) else return err,
+            };
+            return geom.issue(issues, err, detail, tree.culprit);
         }
-        faceted = tree.faceted;
-        if (host) |h| if (solid.tris.len > 0) {
-            var cutting: Cutting = .init(a, &budget, openings, file, h, placement, issues, quality);
-            if (try cutting.apply(solid, &limit)) |rest| solid = rest;
-            if (cutting.incomplete and issues == null and !transform.isIdentity()) return error.IncompleteGeometry;
-            faceted = faceted or cutting.faceted;
-        };
-        break :solve store(mesh_alloc, a, &budget, solid, issues, item.id, &bound);
-    } catch |err| {
-        const detail: geom.diagnostic.Detail = switch (err) {
-            error.UnsupportedBooleanOperand => .unsupported_operand,
-            error.UnsupportedBooleanOperator => .unsupported_operator,
-            error.BooleanDepthExceeded => .depth_limit,
-            error.BooleanCycle => .cycle,
-            error.InvalidBoolean => .invalid_attribute,
-            error.BooleanOperationFailed => .boolean_operation_failed,
-            else => if (exhausted(err, &budget, &limit)) return geom.issue(issues, error.BooleanOperationFailed, .resource_limit, tree.culprit) else return err,
-        };
-        return geom.issue(issues, err, detail, tree.culprit);
-    };
-    if (issues == null and unreported.incomplete()) {
-        mesh.deinit();
-        return error.IncompleteGeometry;
     }
-    if (measured) |out| out.* = if (faceted) bound else null;
-    return mesh;
 }
 
 /// Whether the limits of this evaluation caused the error.
@@ -981,7 +1176,8 @@ const Cutting = struct {
                 } catch |err| {
                     if (err == error.OutOfMemory or self.budget.work == 0) return err;
                     // The bounds of a shell with gaps still tell where it is.
-                    if (tree.source(item.item, tree.issues)) |bounds| {
+                    var ignored_curved = false;
+                    if (tree.source(item.item, tree.issues, &ignored_curved)) |bounds| {
                         var there: planar.Box = .{};
                         for (bounds.verts) |p| there.add(transform.transformPoint(p));
                         if (!box.overlaps(there)) continue;
@@ -1126,7 +1322,7 @@ test "a placed operand still tells which numbers were rounded" {
         tree.reflected = stretch < 0;
         tree.transform = .{ .m = .{ 0.6, -0.8 * stretch, 0, 300, 0.8, 0.6 * stretch, 0, -40, 0, 0, 1, 7, 0, 0, 0, 1 } };
         tree.sizes = sizesOf(tree.transform);
-        const placed = try tree.place(shape, .outlined);
+        const placed = try tree.place(shape, .outlined, false);
         for (placed.noise) |x| try testing.expect(x > 0 and x < 1e-12);
         const frame = placed.rounded.?;
         try testing.expectEqual(8, placed.verts.len);
@@ -1144,7 +1340,7 @@ test "a placed operand still tells which numbers were rounded" {
         for ([_][4]f64{ .{ 0, turn, 0, 0 }, .{ 0, turn, 0, 2 }, .{ 0, turn, 1, 0 }, .{ 1e-16, turn, 0, 0 } }, 0..) |row, i| {
             tree.transform.m[4..8].* = row;
             tree.sizes = sizesOf(tree.transform);
-            try testing.expectEqual(i == 0, (try tree.place(shape, .outlined)).noise[1] == 0);
+            try testing.expectEqual(i == 0, (try tree.place(shape, .outlined, false)).noise[1] == 0);
         }
     }
 }
