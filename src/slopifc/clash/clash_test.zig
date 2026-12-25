@@ -4427,4 +4427,55 @@ test "PR #340 review regressions: point-length chord depth, hasOppositeTwin span
             }
         }
     }
+
+    // 4. Pinched (non-manifold) vertex with two disconnected locally-convex face fans
+    //    sharing (1,1,1) in an 8-voxel connected shell must not let the opposite fan
+    //    reject an internally tangent tetrahedron across argument orders, containment,
+    //    and tetrahedron winding.
+    {
+        const vox = [_][3]i32{ .{ 0, 0, 0 }, .{ -1, 0, 0 }, .{ -1, 1, 0 }, .{ -1, 2, 0 }, .{ -1, 2, 1 }, .{ 0, 2, 1 }, .{ 1, 2, 1 }, .{ 1, 1, 1 } };
+        const face = [_][4]u32{ .{ 0, 3, 2, 1 }, .{ 4, 5, 6, 7 }, .{ 0, 1, 5, 4 }, .{ 1, 2, 6, 5 }, .{ 2, 3, 7, 6 }, .{ 3, 0, 4, 7 } };
+        const dirs = [_][3]i32{ .{ 0, 0, -1 }, .{ 0, 0, 1 }, .{ 0, -1, 0 }, .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ -1, 0, 0 } };
+        var nm = MeshBuilder{ .a = a };
+        for (vox, 0..) |vx, j| {
+            const b: u32 = @intCast(j * 8);
+            for (0..8) |i| try nm.vertex(@as(t.V, .{ vertices[3 * i], vertices[3 * i + 1], vertices[3 * i + 2] }) + @as(t.V, .{ @floatFromInt(vx[0]), @floatFromInt(vx[1]), @floatFromInt(vx[2]) }));
+            next: for (dirs, face) |dir, ids| {
+                for (vox) |w| if (w[0] == vx[0] + dir[0] and w[1] == vx[1] + dir[1] and w[2] == vx[2] + dir[2]) continue :next;
+                try nm.quad(b + ids[0], b + ids[1], b + ids[2], b + ids[3]);
+            }
+        }
+        const nm_mesh = nm.mesh();
+
+        for ([2]bool{ false, true }) |rev| {
+            var tb = MeshBuilder{ .a = a };
+            try tb.vertex(.{ 1, 1, 1 });
+            try tb.vertex(.{ 0.125, 0.125, 0.25 });
+            try tb.vertex(.{ 0.125, 0.25, 0.125 });
+            try tb.vertex(.{ 0.25, 0.125, 0.125 });
+            const tfaces = [4][3]u32{ .{ 0, 2, 1 }, .{ 0, 1, 3 }, .{ 0, 3, 2 }, .{ 1, 2, 3 } };
+            for (tfaces) |f| {
+                if (rev) {
+                    try tb.tri(f[0], f[2], f[1]);
+                } else {
+                    try tb.tri(f[0], f[1], f[2]);
+                }
+            }
+            const tet_mesh = tb.mesh();
+            for ([_]u32{ 1, 33, 3, 35 }) |flags| {
+                for ([_]bool{ false, true }) |swap| {
+                    var ps = [_]t.Product{ product(1, 0), product(2, 0) };
+                    ps[0].origin = @splat(0);
+                    ps[1].origin = @splat(0);
+                    ps[@intFromBool(!swap)].geometry = 1;
+                    var ctrl = t.Control{ .req = .{ .flags = flags, .hard_tolerance_m = 0.001, .clearance_m = 0.01 } };
+                    const r = try engine.run(a, std.testing.allocator, .{ .products = &ps, .meshes = &.{ nm_mesh, tet_mesh }, .excluded = .{} }, &ctrl);
+                    try std.testing.expectEqual(@as(usize, 1), r.rows.len);
+                    try std.testing.expectEqual(engine.report.Kind.hard, r.rows[0].kind);
+                    try std.testing.expectApproxEqAbs(@as(f64, 0.125), r.rows[0].penetration_depth_m, 1e-8);
+                    try std.testing.expect(!r.rows[0].containment);
+                }
+            }
+        }
+    }
 }

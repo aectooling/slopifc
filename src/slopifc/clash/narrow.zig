@@ -987,6 +987,37 @@ noinline fn buildComponentsOpts(cache_alloc: std.mem.Allocator, scratch: std.mem
                         }
                     }
                 }
+                // Verify each admitted convex vertex's incident triangles form a
+                // single edge-connected 2-manifold fan around `vid`. Pinched
+                // non-manifold vertices (multiple disconnected fans sharing one
+                // vertex) must never be admitted into `tri_convex_vert`.
+                for (0..verts.items.len) |vid_us| {
+                    const cv = vid_to_cv[vid_us];
+                    if (cv == none_tri) continue;
+                    const vid: u32 = @intCast(vid_us);
+                    const star = vert_tris[vert_tri_off[cv]..vert_tri_off[cv + 1]];
+                    const start_ti = star[0];
+                    var cur = start_ti;
+                    var visited: usize = 0;
+                    while (visited < star.len) {
+                        visited += 1;
+                        const ids = tri_vids[cur];
+                        const next_v = if (ids[0] == vid) ids[1] else if (ids[1] == vid) ids[2] else ids[0];
+                        const lo = @min(vid, next_v);
+                        const hi = @max(vid, next_v);
+                        const info = edge_map.get((@as(u64, lo) << 32) | hi) orelse break;
+                        cur = if (info.first_tri == cur) info.second_tri else info.first_tri;
+                        if (cur == start_ti) break;
+                    }
+                    if (visited != star.len or cur != start_ti) {
+                        for (star) |sti| {
+                            const ids = tri_vids[sti];
+                            inline for (0..3) |ci| {
+                                if (ids[ci] == vid) tri_convex_vert[sti][ci] = none_tri;
+                            }
+                        }
+                    }
+                }
             }
         }
     }
