@@ -640,6 +640,7 @@ fn revolveBSpline(ctx: *Context, surface: Entity, same_sense: bool, edges: []con
         const target_v = v_pole orelse return unsupported;
         var v_rows: std.ArrayListUnmanaged(f64) = .empty;
         try revSampleInterval(ctx, rev.curve, v_rim, target_v, &v_rows);
+        if (ctx.quality) |q| if (v_rows.items.len + 1 > q.max_segments) return error.GeometryTooLarge;
         const rim_segments = top.len - 1;
         if (rim_segments < 3) return invalid;
         var remaining: usize = 65536 -| rim_segments;
@@ -774,6 +775,7 @@ fn revolveBSpline(ctx: *Context, surface: Entity, same_sense: bool, edges: []con
 
     const rim_segments = @max(min_rim_segments, @max(top.len, bottom.len) - 1);
     const nv = v_rows.len + 1;
+    if (ctx.quality) |q| if (nv > q.max_segments) return error.GeometryTooLarge;
     if (rim_segments < 2 or rim_segments > 65536 / nv) return error.GeometryTooLarge;
     var remaining: usize = 65536 - rim_segments;
     var prev: []const u32 = top;

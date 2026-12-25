@@ -406,6 +406,39 @@ pub const Revolution = struct {
     /// Reject revolution profiles that cross or touch the revolution axis in
     /// their interior, or self-intersect in the (r, h) meridian half-plane.
     fn validateMeridian(self: Revolution, alloc: A) Error!void {
+        const pole_tol = 1e-9 * @max(1.0, self.max_radius);
+        const plane_tol = 1e-6 * @max(1.0, self.max_radius);
+        const v_span = self.v_domain[1] - self.v_domain[0];
+        const v_eps = 1e-9 * v_span;
+
+        // First establish the meridian reference direction and planarity from
+        // control points so convex-hull checks can spot spans dipping near/past 0.
+        var ref_rad: V = @splat(0);
+        var best_r: f64 = 0;
+        const ctrl_pts = self.curve.cartesian.?;
+        for (ctrl_pts) |pt| {
+            const rel = vec.sub(pt, self.axis_origin);
+            const h = vec.dot(rel, self.axis_dir);
+            const rad = vec.sub(rel, vec.scale(self.axis_dir, h));
+            const r = vec.length(rad);
+            if (r > best_r) {
+                best_r = r;
+                ref_rad = rad;
+            }
+        }
+        var ref_unit = vec.normalize(ref_rad) orelse return invalid;
+        var ref_perp = vec.cross(self.axis_dir, ref_unit);
+        var is_planar = true;
+        for (ctrl_pts) |pt| {
+            const rel = vec.sub(pt, self.axis_origin);
+            const h = vec.dot(rel, self.axis_dir);
+            const rad = vec.sub(rel, vec.scale(self.axis_dir, h));
+            if (@abs(vec.dot(rad, ref_perp)) > plane_tol) {
+                is_planar = false;
+                break;
+            }
+        }
+
         var params: std.ArrayListUnmanaged(f64) = .empty;
         try params.append(alloc, self.v_domain[0]);
         const limit = nurbs.Curve.Limit{
@@ -418,11 +451,26 @@ pub const Revolution = struct {
         while (spans.next()) |sp| {
             if (!first_span) try nurbs.Curve.put(alloc, &params, sp[0], limit);
             first_span = false;
-            if (!self.curve.constantSpan(self.curve.basis.find(0.5 * (sp[0] + sp[1])))) {
+            const span_idx = self.curve.basis.find(0.5 * (sp[0] + sp[1]));
+            if (!self.curve.constantSpan(span_idx)) {
+                // Check if any control point active on this span dips near/below 0.
+                var span_near_axis = !is_planar;
+                if (is_planar) {
+                    const deg = self.curve.basis.degree;
+                    const cp_start = span_idx - deg;
+                    for (cp_start .. span_idx + 1) |ci| {
+                        const rel = vec.sub(ctrl_pts[ci], self.axis_origin);
+                        const h = vec.dot(rel, self.axis_dir);
+                        const rad = vec.sub(rel, vec.scale(self.axis_dir, h));
+                        if (vec.dot(rad, ref_unit) <= pole_tol) {
+                            span_near_axis = true;
+                            break;
+                        }
+                    }
+                }
+                const before_len = params.items.len;
                 self.curve.divide(alloc, self.work, &params, sp[0], sp[1], limit) catch |err| switch (err) {
                     error.GeometryTooLarge => {
-                        // Fall back to uniform per-span sampling when curve is very wiggly
-                        // so validation still catches axis/self crossings without failing early.
                         const steps = self.curve.basis.degree + 2;
                         for (1..steps) |k| {
                             if (params.items.len < 2048) try params.append(alloc, lerp(sp, ratio(k, steps)));
@@ -430,6 +478,18 @@ pub const Revolution = struct {
                     },
                     else => return err,
                 };
+                // For any span whose convex hull approaches or crosses the axis,
+                // ensure at least 2*degree+4 samples so every radial extremum is
+                // bracketed by a derivative sign change.
+                if (span_near_axis) {
+                    const min_sub = @max(@as(usize, 8), 2 * self.curve.basis.degree + 4);
+                    if (params.items.len - before_len < min_sub - 1) {
+                        params.shrinkRetainingCapacity(before_len);
+                        for (1..min_sub) |k| {
+                            try params.append(alloc, lerp(sp, ratio(k, min_sub)));
+                        }
+                    }
+                }
             }
         }
         try params.append(alloc, self.v_domain[1]);
@@ -437,26 +497,24 @@ pub const Revolution = struct {
         if (n < 2) return invalid;
 
         const rads = try alloc.alloc(V, n);
+        const drads = try alloc.alloc(V, n);
         const rh = try alloc.alloc(UV, n);
-        var ref_rad: V = @splat(0);
-        var best_r: f64 = 0;
-        for (params.items, rads, rh) |v, *rad, *pt| {
+        best_r = 0;
+        for (params.items, rads, drads, rh) |v, *rad, *drad, *pt| {
             try self.work.spend(self.cost());
             const prof = self.profileRH(v);
             if (!std.math.isFinite(prof.radius) or !std.math.isFinite(prof.height)) return invalid;
             rad.* = prof.radial;
+            drad.* = prof.dradial;
             pt.* = .{ prof.radius, prof.height };
             if (prof.radius > best_r) {
                 best_r = prof.radius;
                 ref_rad = prof.radial;
             }
         }
-        const ref_unit = vec.normalize(ref_rad) orelse return invalid;
-        const ref_perp = vec.cross(self.axis_dir, ref_unit);
-        const pole_tol = 1e-9 * @max(1.0, self.max_radius);
-        const plane_tol = 1e-6 * @max(1.0, self.max_radius);
-
-        var is_planar = true;
+        ref_unit = vec.normalize(ref_rad) orelse return invalid;
+        ref_perp = vec.cross(self.axis_dir, ref_unit);
+        is_planar = true;
         for (rads) |rad| {
             if (@abs(vec.dot(rad, ref_perp)) > plane_tol) {
                 is_planar = false;
@@ -464,16 +522,19 @@ pub const Revolution = struct {
             }
         }
 
-        // 1) Axis-crossing & interior axis-touch checks.
+        // 1) Axis-crossing & interior axis-touch checks (discrete samples +
+        //    exact critical-point bisection on dr/dv == 0 across every interval).
         for (0..n) |i| {
             const r = rh[i][0];
             if (is_planar) {
                 const signed_r = vec.dot(rads[i], ref_unit);
                 if (signed_r < -pole_tol) return invalid;
             }
-            if (i > 0 and i + 1 < n and r <= pole_tol) return invalid;
+            if ((self.v_closed or (i > 0 and i + 1 < n)) and r <= pole_tol) return invalid;
         }
         for (0..n - 1) |i| {
+            const va = params.items[i];
+            const vb = params.items[i + 1];
             const ra = rads[i];
             const rb = rads[i + 1];
             const la = rh[i][0];
@@ -487,6 +548,56 @@ pub const Revolution = struct {
                     if (t_min > 1e-9 and t_min < 1.0 - 1e-9) {
                         const closest = vec.add(ra, vec.scale(dr, t_min));
                         if (vec.length(closest) <= pole_tol) return invalid;
+                    }
+                }
+            }
+            if (!(vb > va)) continue;
+            // Exact radial-minimum bisection catches dips and tangencies that
+            // fall strictly between discrete samples (e.g. r(t) = (t-0.4)^2 - eps).
+            if (is_planar) {
+                const fa = vec.dot(ra, ref_unit);
+                const fb = vec.dot(rb, ref_unit);
+                if ((fa < -pole_tol and fb > pole_tol) or (fb < -pole_tol and fa > pole_tol)) return invalid;
+                const dfa = vec.dot(drads[i], ref_unit);
+                const dfb = vec.dot(drads[i + 1], ref_unit);
+                if (dfa <= 0 and dfb >= 0 and (dfa < 0 or dfb > 0)) {
+                    var lo = va;
+                    var hi = vb;
+                    for (0..40) |_| {
+                        try self.work.spend(self.cost());
+                        const mid = 0.5 * (lo + hi);
+                        const pm = self.profileRH(mid);
+                        const fm = vec.dot(pm.radial, ref_unit);
+                        if (fm <= pole_tol and (self.v_closed or (mid > self.v_domain[0] + v_eps and mid < self.v_domain[1] - v_eps))) {
+                            return invalid;
+                        }
+                        if (vec.dot(pm.dradial, ref_unit) < 0) lo = mid else hi = mid;
+                    }
+                    const vm = 0.5 * (lo + hi);
+                    const pm = self.profileRH(vm);
+                    if (vec.dot(pm.radial, ref_unit) <= pole_tol and (self.v_closed or (vm > self.v_domain[0] + v_eps and vm < self.v_domain[1] - v_eps))) {
+                        return invalid;
+                    }
+                }
+            } else {
+                const ga = vec.dot(ra, drads[i]);
+                const gb = vec.dot(rb, drads[i + 1]);
+                if (ga <= 0 and gb >= 0 and (ga < 0 or gb > 0)) {
+                    var lo = va;
+                    var hi = vb;
+                    for (0..40) |_| {
+                        try self.work.spend(self.cost());
+                        const mid = 0.5 * (lo + hi);
+                        const pm = self.profileRH(mid);
+                        if (pm.radius <= pole_tol and (self.v_closed or (mid > self.v_domain[0] + v_eps and mid < self.v_domain[1] - v_eps))) {
+                            return invalid;
+                        }
+                        if (vec.dot(pm.radial, pm.dradial) < 0) lo = mid else hi = mid;
+                    }
+                    const vm = 0.5 * (lo + hi);
+                    const pm = self.profileRH(vm);
+                    if (pm.radius <= pole_tol and (self.v_closed or (vm > self.v_domain[0] + v_eps and vm < self.v_domain[1] - v_eps))) {
+                        return invalid;
                     }
                 }
             }
@@ -600,7 +711,17 @@ pub const Revolution = struct {
                 if (denom > 0) {
                     const s_pos = (rp * dr_len + eh * dh) / denom;
                     const s_neg = (-rp * dr_len + eh * dh) / denom;
-                    if (s_pos > 0) step = s_pos else if (s_neg < 0) step = s_neg;
+                    const can_pos = s_pos > 0 and (wrap_range or best_v < hi);
+                    const can_neg = s_neg < 0 and (wrap_range or best_v > lo);
+                    if (can_pos and can_neg) {
+                        const c_pos = if (wrap_range) self.wrapV(best_v + s_pos) else std.math.clamp(best_v + s_pos, lo, hi);
+                        const c_neg = if (wrap_range) self.wrapV(best_v + s_neg) else std.math.clamp(best_v + s_neg, lo, hi);
+                        step = if (self.meridianDist(c_pos, rp, hp) <= self.meridianDist(c_neg, rp, hp)) s_pos else s_neg;
+                    } else if (can_pos) {
+                        step = s_pos;
+                    } else if (can_neg) {
+                        step = s_neg;
+                    }
                 }
             }
             if (!std.math.isFinite(step) or step == 0) break;
@@ -637,8 +758,9 @@ pub const Revolution = struct {
     }
 
     /// Nearest surface point via 1D projection in the meridian (r, h) half-plane
-    /// across all knot spans (so multi-branch / U-turn profiles never stall on
-    /// an adjacent branch) followed by exact analytic azimuth recovery.
+    /// across all competing local minima in every knot span (so multi-branch /
+    /// U-turn profiles within a single span never stall on an adjacent branch),
+    /// followed by exact analytic azimuth recovery.
     pub fn locate(self: Revolution, p: V, previous: ?UV, tolerance: f64) Error!Hit {
         const rel_p = vec.sub(p, self.axis_origin);
         const hp = vec.dot(rel_p, self.axis_dir);
@@ -655,35 +777,96 @@ pub const Revolution = struct {
         var best_pref_d = std.math.inf(f64);
         var best_pref_dv = std.math.inf(f64);
         const v_period = self.v_domain[1] - self.v_domain[0];
+        const pole_eps = 1e-12 * @max(1.0, self.max_radius, rp);
+
+        const Consider = struct {
+            best_v: *f64,
+            best_d: *f64,
+            best_pref_v: *f64,
+            best_pref_d: *f64,
+            best_pref_dv: *f64,
+            v_closed: bool,
+            v_period: f64,
+            previous: ?UV,
+            tolerance: f64,
+
+            fn record(st: @This(), v: f64, dist: f64) void {
+                if (dist < st.best_d.*) {
+                    st.best_d.* = dist;
+                    st.best_v.* = v;
+                }
+                if (st.previous) |prev| if (dist <= st.tolerance) {
+                    var dv = @abs(v - prev[1]);
+                    if (st.v_closed and st.v_period > 0) dv = @min(dv, st.v_period - dv);
+                    if (dv < st.best_pref_dv.* or (dv == st.best_pref_dv.* and dist < st.best_pref_d.*)) {
+                        st.best_pref_dv.* = dv;
+                        st.best_pref_d.* = dist;
+                        st.best_pref_v.* = v;
+                    }
+                };
+            }
+        };
+        const consider = Consider{
+            .best_v = &best_v,
+            .best_d = &best_d,
+            .best_pref_v = &best_pref_v,
+            .best_pref_d = &best_pref_d,
+            .best_pref_dv = &best_pref_dv,
+            .v_closed = self.v_closed,
+            .v_period = v_period,
+            .previous = previous,
+            .tolerance = tolerance,
+        };
+
         var spans = self.curve.basis.spans();
-        const steps = self.curve.basis.degree + 2;
+        const steps = @max(@as(usize, 8), 2 * self.curve.basis.degree + 4);
         while (spans.next()) |span| {
             var span_v = span[0];
             var span_d = std.math.inf(f64);
+            var prev_v_s: f64 = span[0];
+            var prev_slope: f64 = 0;
+            var prev_drv: f64 = 0;
+            var prev_dh: f64 = 0;
             for (0..steps + 1) |i| {
                 try self.work.spend(self.cost());
                 const v = lerp(span, ratio(i, steps));
-                const d = self.meridianDist(v, rp, hp);
+                const prof = self.profileRH(v);
+                const d = vec.length2(.{ prof.radius - rp, prof.height - hp });
+                const drv = if (prof.radius > pole_eps) vec.dot(prof.radial, prof.dradial) / prof.radius else vec.length(prof.dradial);
+                const slope = (prof.radius - rp) * drv + (prof.height - hp) * prof.dh;
                 if (d < span_d) {
                     span_d = d;
                     span_v = v;
                 }
+                if (i == 0 and slope >= 0) {
+                    const res = try self.descendVRange(rp, hp, span[0], span[0], span[1], false);
+                    consider.record(res.v, res.dist);
+                } else if (i > 0) {
+                    const local_min_bracket = prev_slope <= 0 and slope >= 0;
+                    const turn_bracket = (prev_dh * prof.dh <= 0 and (prev_dh != 0 or prof.dh != 0)) or
+                        (prev_drv * drv <= 0 and (prev_drv != 0 or drv != 0));
+                    if (local_min_bracket) {
+                        const res = try self.descendVRange(rp, hp, 0.5 * (prev_v_s + v), prev_v_s, v, false);
+                        consider.record(res.v, res.dist);
+                    } else if (turn_bracket) {
+                        for ([_]f64{ 0.25, 0.75 }) |frac| {
+                            const res = try self.descendVRange(rp, hp, lerp(.{ prev_v_s, v }, frac), prev_v_s, v, false);
+                            consider.record(res.v, res.dist);
+                        }
+                    }
+                    if (i == steps and slope <= 0) {
+                        const res = try self.descendVRange(rp, hp, span[1], span[0], span[1], false);
+                        consider.record(res.v, res.dist);
+                    }
+                }
+                prev_v_s = v;
+                prev_slope = slope;
+                prev_drv = drv;
+                prev_dh = prof.dh;
             }
             if (!std.math.isFinite(span_d)) continue;
             const res = try self.descendVRange(rp, hp, span_v, span[0], span[1], false);
-            if (res.dist < best_d) {
-                best_d = res.dist;
-                best_v = res.v;
-            }
-            if (previous) |prev| if (res.dist <= tolerance) {
-                var dv = @abs(res.v - prev[1]);
-                if (self.v_closed and v_period > 0) dv = @min(dv, v_period - dv);
-                if (dv < best_pref_dv or (dv == best_pref_dv and res.dist < best_pref_d)) {
-                    best_pref_dv = dv;
-                    best_pref_d = res.dist;
-                    best_pref_v = res.v;
-                }
-            };
+            consider.record(res.v, res.dist);
         }
         if (std.math.isFinite(best_pref_d)) {
             return self.hitAtV(p, rad_p, rp, best_pref_v, previous);
@@ -1761,13 +1944,15 @@ pub fn append(ctx: *Context, e: Entity, same_sense: bool, authored: []const []co
     for (triangles) |t| try face.add(t);
     if (!try face.refine(if (ctx.display) max_display else max_added)) return error.GeometryTooLarge;
 
-    // Never silently emit folded/reversed regular triangles in strict mode.
+    // Repair slivers whose orientation flips after f32 vertex publication, then
+    // never silently emit folded/reversed regular triangles in strict mode.
     if (!ctx.approximate and (surface == .spline or surface == .revolution)) {
+        try face.repairFoldedRounded();
         for (face.triangles.items) |t| {
             const v0 = face.vertices.items[t[0]];
             const v1 = face.vertices.items[t[1]];
             const v2 = face.vertices.items[t[2]];
-            if (face.isFoldedTri(v0, v1, v2)) return invalid;
+            if (face.isFoldedTri(v0, v1, v2) or face.isFoldedRoundedTri(v0, v1, v2)) return invalid;
         }
     }
 
@@ -2126,6 +2311,10 @@ pub const Face = struct {
         return .{ self.origin[0] + v.uv[0] / self.scale[0], self.origin[1] + v.uv[1] / self.scale[1] };
     }
 
+    fn stored(p: V) V {
+        return .{ @as(f32, @floatCast(p[0])), @as(f32, @floatCast(p[1])), @as(f32, @floatCast(p[2])) };
+    }
+
     fn isFoldedTri(self: Face, v0: Vertex, v1: Vertex, v2: Vertex) bool {
         if (self.surface != .spline and self.surface != .revolution) return false;
         const tri_n = vec.cross(vec.sub(v1.point, v0.point), vec.sub(v2.point, v0.point));
@@ -2141,6 +2330,97 @@ pub const Face = struct {
         const surf_len = vec.length(surf_n);
         const scale_n = vec.length(s.du) * vec.length(s.dv);
         return surf_len > 1e-10 * scale_n and scale_n > 0 and vec.dot(tri_n, surf_n) < -1e-6 * tri_len * surf_len;
+    }
+
+    fn isFoldedRoundedTri(self: Face, v0: Vertex, v1: Vertex, v2: Vertex) bool {
+        if (self.surface != .spline and self.surface != .revolution) return false;
+        const a = stored(v0.point);
+        const b = stored(v1.point);
+        const c = stored(v2.point);
+        const tri_n = vec.cross(vec.sub(b, a), vec.sub(c, a));
+        const tri_len = vec.length(tri_n);
+        if (!(tri_len > 0)) return false;
+        const uv0 = self.parameters(v0);
+        const uv1 = self.parameters(v1);
+        const uv2 = self.parameters(v2);
+        const uv_c = UV{ (uv0[0] + uv1[0] + uv2[0]) / 3.0, (uv0[1] + uv1[1] + uv2[1]) / 3.0 };
+        const s = self.surface.sampleDerivative(uv_c);
+        const surf_n = vec.cross(s.du, s.dv);
+        const surf_len = vec.length(surf_n);
+        const scale_n = vec.length(s.du) * vec.length(s.dv);
+        return surf_len > 1e-10 * scale_n and scale_n > 0 and vec.dot(tri_n, surf_n) < -1e-6 * tri_len * surf_len;
+    }
+
+    fn isBadRoundedTri(self: Face, v0: Vertex, v1: Vertex, v2: Vertex) bool {
+        if (self.surface != .spline and self.surface != .revolution) return false;
+        const a = stored(v0.point);
+        const b = stored(v1.point);
+        const c = stored(v2.point);
+        const tri_n = vec.cross(vec.sub(b, a), vec.sub(c, a));
+        const tri_len = vec.length(tri_n);
+        const uv0 = self.parameters(v0);
+        const uv1 = self.parameters(v1);
+        const uv2 = self.parameters(v2);
+        const uv_c = UV{ (uv0[0] + uv1[0] + uv2[0]) / 3.0, (uv0[1] + uv1[1] + uv2[1]) / 3.0 };
+        const s = self.surface.sampleDerivative(uv_c);
+        const surf_n = vec.cross(s.du, s.dv);
+        const surf_len = vec.length(surf_n);
+        const scale_n = vec.length(s.du) * vec.length(s.dv);
+        if (!(surf_len > 1e-10 * scale_n and scale_n > 0)) return false;
+        return !(tri_len > 0) or vec.dot(tri_n, surf_n) <= 0;
+    }
+
+    /// Flip interior diagonals adjacent to triangles that reverse or collapse
+    /// after f32 vertex quantization (preserving watertight boundaries and
+    /// chord tolerance).
+    fn repairFoldedRounded(self: *Face) Error!void {
+        const v = self.vertices.items;
+        for (0..4) |_| {
+            var changed = false;
+            var i: usize = 0;
+            while (i < self.triangles.items.len) : (i += 1) {
+                const t = self.triangles.items[i];
+                if (!self.isBadRoundedTri(v[t[0]], v[t[1]], v[t[2]])) continue;
+                for (0..3) |ek| {
+                    const e: u32 = @intCast(3 * i + ek);
+                    const f = self.twins.items[e];
+                    if (f == none) continue;
+                    const j = f / 3;
+                    const fk = f % 3;
+                    const a = t[ek];
+                    const b = t[(ek + 1) % 3];
+                    const c = t[(ek + 2) % 3];
+                    const d = self.triangles.items[j][(fk + 2) % 3];
+                    if (!(proper(v[a].uv, v[d].uv, v[c].uv) and proper(v[d].uv, v[b].uv, v[c].uv))) continue;
+                    if (self.isFoldedTri(v[a], v[d], v[c]) or self.isFoldedTri(v[d], v[b], v[c])) continue;
+                    if (self.isBadRoundedTri(v[a], v[d], v[c]) or self.isBadRoundedTri(v[d], v[b], v[c])) continue;
+                    const diag = try self.bow(v[c], v[d]);
+                    if (!(diag.off <= self.chord)) continue;
+                    const e_bc: u32 = @intCast(3 * i + (ek + 1) % 3);
+                    const e_ca: u32 = @intCast(3 * i + (ek + 2) % 3);
+                    const e_ad: u32 = @intCast(3 * j + (fk + 1) % 3);
+                    const e_db: u32 = @intCast(3 * j + (fk + 2) % 3);
+                    const t_bc = self.twins.items[e_bc];
+                    const f_bc = self.flat_edges.items[e_bc];
+                    const t_ca = self.twins.items[e_ca];
+                    const f_ca = self.flat_edges.items[e_ca];
+                    const t_ad = self.twins.items[e_ad];
+                    const f_ad = self.flat_edges.items[e_ad];
+                    const t_db = self.twins.items[e_db];
+                    const f_db = self.flat_edges.items[e_db];
+                    self.triangles.items[i] = .{ a, d, c };
+                    self.triangles.items[j] = .{ d, b, c };
+                    self.bind(@intCast(3 * i + 0), t_ad, f_ad);
+                    self.bind(@intCast(3 * i + 2), t_ca, f_ca);
+                    self.bind(@intCast(3 * j + 0), t_db, f_db);
+                    self.bind(@intCast(3 * j + 1), t_bc, f_bc);
+                    self.bind(@intCast(3 * i + 1), @intCast(3 * j + 2), true);
+                    changed = true;
+                    break;
+                }
+            }
+            if (!changed) break;
+        }
     }
 
     fn charge(self: Face, evaluations: usize) Error!void {
