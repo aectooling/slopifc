@@ -649,8 +649,9 @@ it('keeps checkOccurrenceNames sound across multi-product allocation pressure an
   // index fits on prepare and addPropertySet hits allocation pressure,
   // evicting cleanly and falling back to the exact scan without trapping.
   const minPages = planMemoryLayout(readModuleMemoryInfo(await compileSlopIfcModule({ wasmBinary })), undefined, undefined).minimumPages
+  const dupPayload = 'v'.repeat(240_000)
   const payload = 'v'.repeat(50_000)
-  let evicted = false
+  let evictedOnDup = false
   for (const offset of [28, 29, 30, 31, 32]) {
     const maximumMemoryPages = minPages + offset
     const runtime = await createSlopIfc({ wasmBinary, maximumMemoryPages })
@@ -664,11 +665,15 @@ it('keeps checkOccurrenceNames sound across multi-product allocation pressure an
         model.edit.addPropertySet({
           products,
           name: `Existing_${productCount - 1}`,
-          properties: [{ name: 'P', value: { kind: 'typed', name: 'IFCTEXT', value: { kind: 'string', value: payload } } }],
+          properties: [{ name: 'P', value: { kind: 'typed', name: 'IFCTEXT', value: { kind: 'string', value: dupPayload } } }],
           randomBytes,
         }),
       ).toThrow(/a set with this name already exists/i)
       expect(model.edit.getRevision()).toBe(0n)
+      const afterDup = model.edit.getReferenceIndexInfo()
+      if (!afterDup.present && afterDup.lazyBuildDeferred) {
+        evictedOnDup = true
+      }
 
       // Distinct property set across all 200 products must succeed cleanly.
       const setId = model.edit.addPropertySet({
@@ -679,14 +684,11 @@ it('keeps checkOccurrenceNames sound across multi-product allocation pressure an
       })
       expect(setId).toBe(2201n)
       expect(model.edit.getRevision()).toBe(1n)
-      if (!model.edit.getReferenceIndexInfo().present) {
-        evicted = true
-      }
     } finally {
       model.close()
     }
   }
-  expect(evicted).toBe(true)
+  expect(evictedOnDup).toBe(true)
 })
 
 it('retains prepared reference index across consecutive large description resizes when memory headroom exists', async () => {
