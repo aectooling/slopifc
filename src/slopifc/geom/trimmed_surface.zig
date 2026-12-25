@@ -993,23 +993,42 @@ const Side = [2]u32;
 /// How far a side leaves the surface, and where to split it.
 const Bow = struct { off: f64 = 0, at: f64 = 0.5 };
 
-/// O(N) zigzag triangulation for a weakly-convex CCW parameter ring (such as
-/// a rectangular UV patch or a seam-cut ruled face). Avoids the O(N^2) fan
-/// triangulation produced by ear clipping on long thin two-rail strips.
-/// Returns null if the ring is not weakly convex or any emitted triangle is
-/// degenerate, letting the caller fall back to general ear clipping.
+/// O(N) zigzag triangulation for a simple weakly-convex CCW parameter ring
+/// (such as a rectangular UV patch or a seam-cut ruled face). Avoids the O(N^2)
+/// fan triangulation produced by ear clipping on long thin two-rail strips.
+/// Requires exact non-negative turns, no zero-length edges or 180-degree
+/// fold-backs, winding number 1, and exact monotone chains (zero tolerance);
+/// any ring failing these checks falls back to general ear clipping.
 fn triangulateConvexStrip(alloc: A, verts: []const Vertex) Error!?[][3]u32 {
     const n = verts.len;
     if (n < 8) return null;
+    const upperHalf = struct {
+        fn check(e: UV) bool {
+            return e[1] > 0 or (e[1] == 0 and e[0] >= 0);
+        }
+    }.check;
     var signed2: f64 = 0;
+    var wraps: usize = 0;
     for (0..n) |i| {
         const a = verts[i].uv;
         const b = verts[(i + 1) % n].uv;
         const c = verts[(i + 2) % n].uv;
-        if (orient(a, b, c) < -1e-12) return null;
+        const e1 = UV{ b[0] - a[0], b[1] - a[1] };
+        const e2 = UV{ c[0] - b[0], c[1] - b[1] };
+        const len1_sq = e1[0] * e1[0] + e1[1] * e1[1];
+        const len2_sq = e2[0] * e2[0] + e2[1] * e2[1];
+        if (!(len1_sq > 0 and len2_sq > 0 and std.math.isFinite(len1_sq + len2_sq))) return null;
+        const turn = orient(a, b, c);
+        if (!std.math.isFinite(turn) or turn < 0) return null;
+        // Reject 180-degree fold-backs on collinear consecutive edges.
+        if (turn == 0 and !(e1[0] * e2[0] + e1[1] * e2[1] > 0)) return null;
+        if (upperHalf(e1) != upperHalf(e2) and upperHalf(e2)) {
+            wraps += 1;
+            if (wraps > 1) return null;
+        }
         signed2 += a[0] * b[1] - a[1] * b[0];
     }
-    if (!(signed2 > 0)) return null;
+    if (!(signed2 > 0) or wraps != 1) return null;
     var lo_uv = verts[0].uv;
     var hi_uv = verts[0].uv;
     for (verts[1..]) |v| {
@@ -1033,10 +1052,10 @@ fn triangulateConvexStrip(alloc: A, verts: []const Vertex) Error!?[][3]u32 {
     const upper_len = (left + n - right) % n + 1;
     if (lower_len < 2 or upper_len < 2) return null;
     for (0..lower_len - 1) |k| {
-        if (verts[(left + k + 1) % n].uv[axis] < verts[(left + k) % n].uv[axis] - 1e-12) return null;
+        if (!(verts[(left + k + 1) % n].uv[axis] >= verts[(left + k) % n].uv[axis])) return null;
     }
     for (0..upper_len - 1) |k| {
-        if (verts[(left + n - k - 1) % n].uv[axis] < verts[(left + n - k) % n].uv[axis] - 1e-12) return null;
+        if (!(verts[(left + n - k - 1) % n].uv[axis] >= verts[(left + n - k) % n].uv[axis])) return null;
     }
     const tris = try alloc.alloc([3]u32, n - 2);
     var keep = false;
@@ -1819,4 +1838,44 @@ test "narrow knot span never silently accepts an out-of-tolerance mesh" {
             try std.testing.expect(err == error.MalformedGeometry or err == error.GeometryTooLarge);
         }
     }
+}
+
+test "triangulateConvexStrip declines narrow self-intersecting UV rings and cylinder append rejects them (#313)" {
+    const a = std.testing.allocator;
+    const uv_ring = [_]UV{
+        .{ 0.0, 0.0 },
+        .{ 2e-13, -0.1 },
+        .{ 3e-13, 0.1 },
+        .{ 1e-13, 0.2 },
+        .{ 0.5e-13, 0.0 },
+        .{ 1e-13, -0.1 },
+        .{ 0.5, -0.1 },
+        .{ 1.0, 0.0 },
+        .{ 1e-13, 0.0 },
+    };
+    var verts: [uv_ring.len]Vertex = undefined;
+    for (uv_ring, &verts) |uv, *v| v.* = .{ .uv = uv, .point = .{ uv[0], uv[1], 0 } };
+    try std.testing.expectEqual(@as(?[][3]u32, null), try triangulateConvexStrip(a, &verts));
+
+    // Through trimmed_surface.append on a unit cylinder, the exact same 9-point UV
+    // ring must be rejected as MalformedGeometry rather than emitting overlapping tris.
+    const fixture = @import("../testing/step_fixture.zig");
+    const src = fixture.document("IFC4", &.{
+        "#1=IFCCARTESIANPOINT((0.,0.,0.));",
+        "#2=IFCAXIS2PLACEMENT3D(#1,$,$);",
+        "#3=IFCCYLINDRICALSURFACE(#2,1.);",
+    });
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var file = try @import("../parser/parser.zig").parseBytes(aa, src, "self_intersect_cyl.ifc");
+    defer file.deinit();
+    var work: Work = .{};
+    var ctx = Context{ .alloc = aa, .file = &file, .work = &work, .quality = .{ .chord_error = 0.001, .max_angle = 0.2, .max_segments = 4096 } };
+    var loop: [uv_ring.len]u32 = undefined;
+    for (uv_ring, &loop, 0..) |uv, *id, i| {
+        id.* = @intCast(i);
+        try ctx.verts.append(aa, .{ @cos(uv[0]), @sin(uv[0]), uv[1] });
+    }
+    try std.testing.expectError(error.MalformedGeometry, append(&ctx, file.byId(3).?, true, &.{&loop}));
 }

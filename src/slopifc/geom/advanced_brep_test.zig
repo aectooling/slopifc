@@ -1511,9 +1511,10 @@ test "curved IfcAdvancedFace in IfcShellBasedSurfaceModel and IfcFaceBasedSurfac
         var file = try w.parse();
         defer file.deinit();
 
+        const dome_quality = Quality{ .chord_error = 5e-4, .max_angle = 0.35, .max_segments = 4096 };
         for ([_]u64{ sbsm, fbsm }) |model_id| {
             var issues: diag.Issues = .{};
-            const faceted = (try mapping.collectFacetedReported(&file, a, file.byId(model_id).?, .identity(), &issues)).?;
+            const faceted = (try mapping.collectFacetedWithQuality(&file, a, file.byId(model_id).?, .identity(), &issues, false, dome_quality, null)).?;
             try testing.expect(!issues.incomplete());
             try testing.expect(faceted.tris.len > 1000);
             var z_max: f64 = -std.math.inf(f64);
@@ -1529,7 +1530,7 @@ test "curved IfcAdvancedFace in IfcShellBasedSurfaceModel and IfcFaceBasedSurfac
         // Planar IfcAdvancedFace with straight or curved B-spline trim in a surface model.
         {
             var issues: diag.Issues = .{};
-            const faceted = (try mapping.collectFacetedReported(&file, a, file.byId(planar_sbsm).?, .identity(), &issues)).?;
+            const faceted = (try mapping.collectFacetedWithQuality(&file, a, file.byId(planar_sbsm).?, .identity(), &issues, false, dome_quality, null)).?;
             try testing.expect(!issues.incomplete());
             var z_max: f64 = -std.math.inf(f64);
             var y_min: f64 = std.math.inf(f64);
@@ -1547,7 +1548,7 @@ test "curved IfcAdvancedFace in IfcShellBasedSurfaceModel and IfcFaceBasedSurfac
             var issues: diag.Issues = .{};
             try testing.expectError(
                 error.UnsupportedEntity,
-                mapping.collectFacetedReported(&file, a, file.byId(unsup_sbsm).?, .identity(), &issues),
+                mapping.collectFacetedWithQuality(&file, a, file.byId(unsup_sbsm).?, .identity(), &issues, false, dome_quality, null),
             );
             try testing.expect(issues.has(.unsupported_item));
         }
@@ -1633,22 +1634,24 @@ test "closed ruled 3x1 B-spline face matches 6-face volume and scales linearly (
         }
     }.build;
 
-    const quality = Quality{ .chord_error = 5e-4, .max_angle = 0.35, .max_segments = 4096 };
-    var one_tris: usize = 0;
-    var six_tris: usize = 0;
-    for ([_]bool{ true, false }) |one_face| {
-        var arena = std.heap.ArenaAllocator.init(testing.allocator);
-        defer arena.deinit();
-        const a = arena.allocator();
-        var w = Writer{ .a = a };
-        const id = try buildLeaningOval(&w, one_face);
-        var file = try w.parse();
-        defer file.deinit();
-        var work: Work = .{};
-        const solid = (try brep.collect(&file, a, file.byId(id).?, .identity(), quality, &work)).?;
-        try closed_mesh.expect(a, solid, 750.7, .{ -9.0, -3.0, 0 }, .{ 9.0, 3.0, 16 }, 0.5);
-        if (one_face) one_tris = solid.tris.len else six_tris = solid.tris.len;
+    for ([_]f64{ 8e-3, 2e-3, 5e-4 }) |chord| {
+        const quality = Quality{ .chord_error = chord, .max_angle = 0.35, .max_segments = 4096 };
+        var one_tris: usize = 0;
+        var six_tris: usize = 0;
+        for ([_]bool{ true, false }) |one_face| {
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var w = Writer{ .a = a };
+            const id = try buildLeaningOval(&w, one_face);
+            var file = try w.parse();
+            defer file.deinit();
+            var work: Work = .{};
+            const solid = (try brep.collect(&file, a, file.byId(id).?, .identity(), quality, &work)).?;
+            try closed_mesh.expect(a, solid, 750.5, .{ -9.0, -3.0, 0 }, .{ 9.0, 3.0, 16 }, 0.6);
+            if (one_face) one_tris = solid.tris.len else six_tris = solid.tris.len;
+        }
+        try testing.expectEqual(six_tris, one_tris);
+        if (chord == 5e-4) try testing.expect(one_tris >= 1500);
     }
-    try testing.expectEqual(six_tris, one_tris);
-    try testing.expect(one_tris >= 1500);
 }

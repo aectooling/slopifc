@@ -3853,7 +3853,13 @@ fn mapBodyItemMeshWithBooleans(
         var local_issues: diagnostics.Issues = .{};
         const track_unreported = issues == null and item.isType("IFCPOLYGONALFACESET");
         const observed: ?*diagnostics.Issues = if (track_unreported) &local_issues else issues;
-        const f = mapping_mod.collectFacetedWithReplay(file, alloc, item, accum, observed, false, cancellation) catch |err| {
+        const surface_model = std.ascii.eqlIgnoreCase(tn, "IFCSHELLBASEDSURFACEMODEL") or
+            std.ascii.eqlIgnoreCase(tn, "IFCFACEBASEDSURFACEMODEL");
+        const local_quality = if (surface_model) transformedQuality(quality, placement, accum, issues) catch |err| {
+            try errors.propagateResource(err);
+            return null;
+        } else null;
+        const f = mapping_mod.collectFacetedWithQuality(file, alloc, item, accum, observed, false, local_quality, cancellation) catch |err| {
             try errors.propagateResource(err);
             return null;
         };

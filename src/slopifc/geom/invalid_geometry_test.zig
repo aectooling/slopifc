@@ -1380,7 +1380,7 @@ test "IfcPolygonalFaceSet reuses scratch per face, fits tight scratch budget, an
         const faceted = (try mapping.collectFacetedWithReplay(&file, arena.allocator(), file.byId(pfs_id).?, .identity(), null, false, null)).?;
         try std.testing.expectEqual(@as(usize, n * n), faceted.verts.len);
         try std.testing.expectEqual(@as(usize, 2 * side * side), faceted.tris.len);
-        try std.testing.expect(faceted.verts_are_welded);
+        try std.testing.expect(!faceted.verts_are_welded);
         try std.testing.expect(tracker.total_allocated < 3 * 1024 * 1024);
     }
 
@@ -1450,9 +1450,241 @@ test "IfcPolygonalFaceSet reuses scratch per face, fits tight scratch budget, an
         const faceted = (try mapping.collectFacetedWithReplay(&file, arena.allocator(), file.byId(pfs_id).?, .identity(), null, false, null)).?;
         try std.testing.expectEqual(@as(usize, 8), faceted.verts.len);
         try std.testing.expectEqual(@as(usize, count * 8), faceted.tris.len);
-        try std.testing.expect(faceted.verts_are_welded);
+        try std.testing.expect(!faceted.verts_are_welded);
         // 400 voided faces share 8 welded vertices and reuse a single per-face scratch arena:
         // total retained arena memory stays well under 512 KiB.
         try std.testing.expect(arena.queryCapacity() < 512 * 1024);
+    }
+
+    // 4) Large coordinates (X = 100000000..100000001) must preserve full f64 coordinates
+    //    through triangulation so rebasing succeeds in strict mode (both uncoloured and coloured),
+    //    and an unused point sharing an f32 key with a referenced point must never overwrite it.
+    inline for (.{ false, true }) |coloured| {
+        const src = comptime step.document("IFC4", &.{
+            metres,
+            "#1=IFCCARTESIANPOINT((0.,0.,0.));",
+            "#2=IFCAXIS2PLACEMENT3D(#1,$,$);",
+            "#3=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#2,$);",
+            "#4=IFCLOCALPLACEMENT($,#2);",
+            // Point 1 is unused and collides in f32 with point 2 & point 3 at 1e8.
+            "#20=IFCCARTESIANPOINTLIST3D(((100000000.0,0.,0.),(100000000.0,0.,0.),(100000001.0,0.,0.),(100000001.0,1.,0.),(100000000.0,1.,0.)));",
+            "#21=IFCINDEXEDPOLYGONALFACE((2,3,4,5));",
+            "#22=IFCPOLYGONALFACESET(#20,.F.,(#21),$);",
+            if (coloured) "#23=IFCCOLOURRGBLIST(((0.8,0.2,0.2)));\n#24=IFCINDEXEDCOLOURMAP(#22,$,#23,(1));" else "",
+            "#25=IFCSHAPEREPRESENTATION(#3,'Body','Tessellation',(#22));",
+            "#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#25));",
+            "#27=IFCCOVERING('0000000000000000003081',$,'far-square',$,$,#4,#26,$,$);",
+        });
+        var file = try parser.parseBytes(a, src, "pfs308-far.ifc");
+        defer file.deinit();
+        var report: diag.Report = .{ .mode = .strict };
+        var res = try native.buildSelectedReportedQuality(a, &file, prep_flags, null, null, &report, null);
+        defer res.render_storage.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), report.observed_count);
+        try std.testing.expectEqual(@as(usize, 1), res.render.instance_count);
+        const g = res.render_storage.instance_geometry_indices[0];
+        try std.testing.expectEqual(@as(u32, 2), res.render_storage.geometry_index_counts[g] / 3);
+    }
+
+    // 5) Unused outlier coordinate (9999, 8888, 7777) in IfcCartesianPointList3D must be
+    //    compacted out so vertex count (3) and bounds (0,0,0)..(2,1,0) match with or without colours.
+    inline for (.{ false, true }) |coloured| {
+        const src = comptime step.document("IFC4", &.{
+            metres,
+            "#1=IFCCARTESIANPOINT((0.,0.,0.));",
+            "#2=IFCAXIS2PLACEMENT3D(#1,$,$);",
+            "#3=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#2,$);",
+            "#4=IFCLOCALPLACEMENT($,#2);",
+            "#20=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(2.,0.,0.),(0.,1.,0.),(9999.,8888.,7777.)));",
+            "#21=IFCINDEXEDPOLYGONALFACE((1,2,3));",
+            "#22=IFCPOLYGONALFACESET(#20,.F.,(#21),$);",
+            if (coloured) "#23=IFCCOLOURRGBLIST(((0.2,0.7,0.3)));\n#24=IFCINDEXEDCOLOURMAP(#22,$,#23,(1));" else "",
+            "#25=IFCSHAPEREPRESENTATION(#3,'Body','Tessellation',(#22));",
+            "#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#25));",
+            "#27=IFCCOVERING('0000000000000000003082',$,'unused-pt',$,$,#4,#26,$,$);",
+        });
+        var file = try parser.parseBytes(a, src, "pfs308-unused.ifc");
+        defer file.deinit();
+        var report: diag.Report = .{ .mode = .strict };
+        var res = try native.buildSelectedReportedQuality(a, &file, prep_flags, null, null, &report, null);
+        defer res.render_storage.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), report.observed_count);
+        try std.testing.expectEqual(@as(usize, 1), res.render.instance_count);
+        const g = res.render_storage.instance_geometry_indices[0];
+        try std.testing.expectEqual(@as(u32, 3), res.render_storage.geometry_vertex_counts[g]);
+        try std.testing.expectEqual(@as(u32, 1), res.render_storage.geometry_index_counts[g] / 3);
+        const b = res.render_storage.geometry_bounds[g * 6 ..][0..6];
+        try std.testing.expectApproxEqAbs(@as(f32, 0.0), b[0], 1e-4);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.0), b[1], 1e-4);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.0), b[2], 1e-4);
+        try std.testing.expectApproxEqAbs(@as(f32, 2.0), b[3], 1e-4);
+        try std.testing.expectApproxEqAbs(@as(f32, 1.0), b[4], 1e-4);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.0), b[5], 1e-4);
+    }
+}
+
+test "surface model honours caller CurveQuality, reports coarsening, rejects cyclic units and malformed members (#293)" {
+    const prepared = @import("prepared_geometry.zig");
+    const cq = @import("curve_quality.zig");
+    const prep_flags = flags | prepared.prepare_flag_coordinate_to_origin | prepared.prepare_flag_include_bounds | prepared.prepare_flag_include_normals;
+
+    // 1) 1 m radius circular IfcAdvancedFace in IfcShellBasedSurfaceModel scales segment
+    //    count with caller CurveQuality (chord 0.05 vs 0.00001).
+    {
+        const src = comptime step.document("IFC4", &.{
+            metres,
+            "#1=IFCCARTESIANPOINT((0.,0.,0.));",
+            "#2=IFCAXIS2PLACEMENT3D(#1,$,$);",
+            "#3=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#2,$);",
+            "#4=IFCLOCALPLACEMENT($,#2);",
+            "#20=IFCCARTESIANPOINT((1.,0.,0.));",
+            "#21=IFCVERTEXPOINT(#20);",
+            "#22=IFCCIRCLE(#2,1.);",
+            "#23=IFCEDGECURVE(#21,#21,#22,.T.);",
+            "#24=IFCORIENTEDEDGE(*,*,#23,.T.);",
+            "#25=IFCEDGELOOP((#24));",
+            "#26=IFCFACEOUTERBOUND(#25,.T.);",
+            "#27=IFCPLANE(#2);",
+            "#28=IFCADVANCEDFACE((#26),#27,.T.);",
+            "#29=IFCOPENSHELL((#28));",
+            "#30=IFCSHELLBASEDSURFACEMODEL((#29));",
+            "#31=IFCSHAPEREPRESENTATION(#3,'Body','SurfaceModel',(#30));",
+            "#32=IFCPRODUCTDEFINITIONSHAPE($,$,(#31));",
+            "#33=IFCCOVERING('0000000000000000002931',$,'disc',$,$,#4,#32,$,$);",
+        });
+        var file = try parser.parseBytes(a, src, "disc293.ifc");
+        defer file.deinit();
+        var coarse_report: diag.Report = .{ .mode = .strict };
+        var coarse = try native.buildSelectedReportedQuality(a, &file, prep_flags, null, null, &coarse_report, cq.Options{ .chord_error_metres = 0.05, .max_angle_radians = 0.35, .max_segments = 4096 });
+        defer coarse.render_storage.deinit(a);
+        var fine_report: diag.Report = .{ .mode = .strict };
+        var fine_res = try native.buildSelectedReportedQuality(a, &file, prep_flags, null, null, &fine_report, cq.Options{ .chord_error_metres = 0.00001, .max_angle_radians = 0.35, .max_segments = 4096 });
+        defer fine_res.render_storage.deinit(a);
+        const coarse_tris = coarse.render_storage.geometry_index_counts[coarse.render_storage.instance_geometry_indices[0]] / 3;
+        const fine_tris = fine_res.render_storage.geometry_index_counts[fine_res.render_storage.instance_geometry_indices[0]] / 3;
+        try std.testing.expect(coarse_tris < 30);
+        try std.testing.expect(fine_tris > 500);
+    }
+
+    // 2) 2,000 m radius circular trim triggers display coarsening (>4096 segments -> 2222):
+    //    best_effort records resource_limit and strict mode rejects it.
+    {
+        const src = comptime step.document("IFC4", &.{
+            metres,
+            "#1=IFCCARTESIANPOINT((0.,0.,0.));",
+            "#2=IFCAXIS2PLACEMENT3D(#1,$,$);",
+            "#3=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#2,$);",
+            "#4=IFCLOCALPLACEMENT($,#2);",
+            "#20=IFCCARTESIANPOINT((2000.,0.,0.));",
+            "#21=IFCVERTEXPOINT(#20);",
+            "#22=IFCCIRCLE(#2,2000.);",
+            "#23=IFCEDGECURVE(#21,#21,#22,.T.);",
+            "#24=IFCORIENTEDEDGE(*,*,#23,.T.);",
+            "#25=IFCEDGELOOP((#24));",
+            "#26=IFCFACEOUTERBOUND(#25,.T.);",
+            "#27=IFCPLANE(#2);",
+            "#28=IFCADVANCEDFACE((#26),#27,.T.);",
+            "#29=IFCOPENSHELL((#28));",
+            "#30=IFCSHELLBASEDSURFACEMODEL((#29));",
+            "#31=IFCSHAPEREPRESENTATION(#3,'Body','SurfaceModel',(#30));",
+            "#32=IFCPRODUCTDEFINITIONSHAPE($,$,(#31));",
+            "#33=IFCCOVERING('0000000000000000002932',$,'huge-disc',$,$,#4,#32,$,$);",
+        });
+        var file = try parser.parseBytes(a, src, "coarsen293.ifc");
+        defer file.deinit();
+        const q = cq.Options{ .chord_error_metres = 0.0005, .max_angle_radians = 0.35, .max_segments = 4096 };
+        var records: [8]diag.Record = undefined;
+        var be_report: diag.Report = .{ .mode = .best_effort, .capture_details = true, .records = &records };
+        var be = try native.buildSelectedReportedQuality(a, &file, prep_flags, null, null, &be_report, q);
+        defer be.render_storage.deinit(a);
+        try std.testing.expect(be_report.observed_count > 0);
+        try std.testing.expectEqual(diag.Reason.resource_limit, records[0].reason);
+
+        var strict_report: diag.Report = .{ .mode = .strict };
+        try std.testing.expectError(
+            error.IncompleteGeometry,
+            native.buildSelectedReportedQuality(a, &file, prep_flags, null, null, &strict_report, q),
+        );
+    }
+
+    // 3) Cyclic conversion-based unit on a shallow 10 mm-rise B-spline dome in both
+    //    IfcShellBasedSurfaceModel and IfcFaceBasedSurfaceModel fails cleanly instead
+    //    of silently flattening to 2 planar triangles.
+    inline for (.{
+        "#50=IFCOPENSHELL((#48));\n#51=IFCSHELLBASEDSURFACEMODEL((#50));",
+        "#50=IFCCONNECTEDFACESET((#48));\n#51=IFCFACEBASEDSURFACEMODEL((#50));",
+    }) |model_decl| {
+        const src = comptime step.document("IFC4", &.{
+            unusable,
+            "#1=IFCCARTESIANPOINT((0.,0.,0.));",
+            "#2=IFCAXIS2PLACEMENT3D(#1,$,$);",
+            "#3=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#2,$);",
+            "#4=IFCLOCALPLACEMENT($,#2);",
+            "#20=IFCCARTESIANPOINT((0.,0.,0.));#21=IFCCARTESIANPOINT((0.,5.,0.));#22=IFCCARTESIANPOINT((0.,10.,0.));",
+            "#23=IFCCARTESIANPOINT((5.,0.,0.));#24=IFCCARTESIANPOINT((5.,5.,0.04));#25=IFCCARTESIANPOINT((5.,10.,0.));",
+            "#26=IFCCARTESIANPOINT((10.,0.,0.));#27=IFCCARTESIANPOINT((10.,5.,0.));#28=IFCCARTESIANPOINT((10.,10.,0.));",
+            "#30=IFCVERTEXPOINT(#20);#31=IFCVERTEXPOINT(#26);#32=IFCVERTEXPOINT(#28);#33=IFCVERTEXPOINT(#22);",
+            "#34=IFCPOLYLINE((#20,#26));#35=IFCPOLYLINE((#26,#28));#36=IFCPOLYLINE((#28,#22));#37=IFCPOLYLINE((#22,#20));",
+            "#38=IFCEDGECURVE(#30,#31,#34,.T.);#39=IFCEDGECURVE(#31,#32,#35,.T.);#40=IFCEDGECURVE(#32,#33,#36,.T.);#41=IFCEDGECURVE(#33,#30,#37,.T.);",
+            "#42=IFCORIENTEDEDGE(*,*,#38,.T.);#43=IFCORIENTEDEDGE(*,*,#39,.T.);#44=IFCORIENTEDEDGE(*,*,#40,.T.);#45=IFCORIENTEDEDGE(*,*,#41,.T.);",
+            "#46=IFCEDGELOOP((#42,#43,#44,#45));",
+            "#47=IFCFACEOUTERBOUND(#46,.T.);",
+            "#49=IFCBSPLINESURFACEWITHKNOTS(2,2,((#20,#21,#22),(#23,#24,#25),(#26,#27,#28)),.UNSPECIFIED.,.F.,.F.,.F.,(3,3),(3,3),(0.,1.),(0.,1.),.UNSPECIFIED.);",
+            "#48=IFCADVANCEDFACE((#47),#49,.T.);",
+            model_decl,
+            "#52=IFCSHAPEREPRESENTATION(#3,'Body','SurfaceModel',(#51));",
+            "#53=IFCPRODUCTDEFINITIONSHAPE($,$,(#52));",
+            "#54=IFCCOVERING('0000000000000000002933',$,'cyclic-dome',$,$,#4,#53,$,$);",
+        });
+        var file = try parser.parseBytes(a, src, "cyclic293.ifc");
+        defer file.deinit();
+        const q = cq.Options{ .chord_error_metres = 0.0005, .max_angle_radians = 0.35, .max_segments = 4096 };
+        var records: [8]diag.Record = undefined;
+        var be_report: diag.Report = .{ .mode = .best_effort, .capture_details = true, .records = &records };
+        var be = try native.buildSelectedReportedQuality(a, &file, prep_flags, null, null, &be_report, q);
+        defer be.render_storage.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), be.render.instance_count);
+        try std.testing.expect(be_report.observed_count > 0);
+        try std.testing.expectEqual(diag.Reason.invalid_geometry, records[0].reason);
+    }
+
+    // 4) All-advanced surface model with a valid face, a `$` face member, and a missing
+    //    shell ref `#999999` must report dropped_topology and fail strict mode.
+    {
+        const src = comptime step.document("IFC4", &.{
+            metres,
+            "#1=IFCCARTESIANPOINT((0.,0.,0.));",
+            "#2=IFCAXIS2PLACEMENT3D(#1,$,$);",
+            "#3=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#2,$);",
+            "#4=IFCLOCALPLACEMENT($,#2);",
+            "#20=IFCCARTESIANPOINT((0.,0.,0.));#21=IFCCARTESIANPOINT((2.,0.,0.));#22=IFCCARTESIANPOINT((0.,2.,0.));",
+            "#23=IFCVERTEXPOINT(#20);#24=IFCVERTEXPOINT(#21);#25=IFCVERTEXPOINT(#22);",
+            "#26=IFCPOLYLINE((#20,#21));#27=IFCPOLYLINE((#21,#22));#28=IFCPOLYLINE((#22,#20));",
+            "#29=IFCEDGECURVE(#23,#24,#26,.T.);#30=IFCEDGECURVE(#24,#25,#27,.T.);#31=IFCEDGECURVE(#25,#23,#28,.T.);",
+            "#32=IFCORIENTEDEDGE(*,*,#29,.T.);#33=IFCORIENTEDEDGE(*,*,#30,.T.);#34=IFCORIENTEDEDGE(*,*,#31,.T.);",
+            "#35=IFCEDGELOOP((#32,#33,#34));",
+            "#36=IFCFACEOUTERBOUND(#35,.T.);",
+            "#37=IFCPLANE(#2);",
+            "#38=IFCADVANCEDFACE((#36),#37,.T.);",
+            "#39=IFCOPENSHELL((#38,$));",
+            "#40=IFCSHELLBASEDSURFACEMODEL((#39,#999999));",
+            "#41=IFCSHAPEREPRESENTATION(#3,'Body','SurfaceModel',(#40));",
+            "#42=IFCPRODUCTDEFINITIONSHAPE($,$,(#41));",
+            "#43=IFCCOVERING('0000000000000000002934',$,'malformed-sbsm',$,$,#4,#42,$,$);",
+        });
+        var file = try parser.parseBytes(a, src, "malformed293.ifc");
+        defer file.deinit();
+        var records: [8]diag.Record = undefined;
+        var be_report: diag.Report = .{ .mode = .best_effort, .capture_details = true, .records = &records };
+        var be = try native.buildSelectedReportedQuality(a, &file, prep_flags, null, null, &be_report, null);
+        defer be.render_storage.deinit(a);
+        try std.testing.expect(be_report.observed_count > 0);
+        try std.testing.expectEqual(diag.Reason.dropped_topology, records[0].reason);
+
+        var strict_report: diag.Report = .{ .mode = .strict };
+        try std.testing.expectError(
+            error.IncompleteGeometry,
+            native.buildSelectedReportedQuality(a, &file, prep_flags, null, null, &strict_report, null),
+        );
     }
 }
