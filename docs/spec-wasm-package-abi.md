@@ -1019,6 +1019,16 @@ only once. Calling it after configuration or sealing returns ERR_INVALID_STATE;
 invalid values return ERR_INVALID_ARGUMENT. It requires the render prepare flag.
 Existing entrypoints and descriptor layouts remain unchanged.
 
+`slopifc_wasm_edit_live_curve_quality(handle, mode: u32, chordErrorMetres: f64,
+maxAngleRadians: f64, maxSegments: u32)` is an additive export that configures
+curve sampling for subsequent live-geometry and refresh calls (`live_prepare`,
+`live_prepare_view`, `live_begin_batches`, `live_begin_stream`,
+`refresh_scene_open`) while the model is open, sealed or editing without
+mutating `slopifc_wasm_curve_quality` state. `mode` is 0 (legacy fixed-angle
+sampling), 1 (adaptive sampling with validated error/angle/cap), or 2 (inherit
+the model's `prepare()` curve quality). `slopifc_wasm_edit_enter` preserves any
+configured `prepare()` curve quality.
+
 JavaScript exposes `render.curveQuality: { chordErrorMetres, maxAngleRadians?,
 maxSegments? }`, defaulting the optional angle/cap to 0.1/4096. Omission preserves
 existing sampling. A segment-cap failure excludes its product with a

@@ -2,12 +2,13 @@ export type PlanPoint = readonly [number, number]
 export type PlanSegment = readonly [PlanPoint, PlanPoint]
 export type PlanBounds = readonly [number, number, number, number]
 export interface PlanPolygon { outer: PlanPoint[]; holes: PlanPoint[][] }
+export interface PlanSourcedPolygon { polygon: PlanPolygon; sourceId: number }
 export interface PlanContours { polygons: PlanPolygon[]; segments: PlanSegment[] }
 
 const weld = 1e-6 // engineering metres
 const compare = (a: PlanPoint, b: PlanPoint) => a[0] - b[0] || a[1] - b[1]
 const ordered = (a: PlanPoint, b: PlanPoint): PlanSegment => compare(a, b) <= 0 ? [a, b] : [b, a]
-const compareEdges = (a: PlanSegment, b: PlanSegment) => compare(a[0], b[0]) || compare(a[1], b[1])
+export const compareEdges = (a: PlanSegment, b: PlanSegment) => compare(a[0], b[0]) || compare(a[1], b[1])
 
 export function signedArea(ring: readonly PlanPoint[]) {
   // Triangulate about a local vertex to avoid subtracting products of UTM eastings/northings.
@@ -41,7 +42,7 @@ function canonicalRing(ring: PlanPoint[], ccw: boolean) {
   return ring.slice(start).concat(ring.slice(0, start))
 }
 
-function ringOrder(a: PlanPoint[], b: PlanPoint[]) {
+export function ringOrder(a: PlanPoint[], b: PlanPoint[]) {
   const minY = (r: PlanPoint[]) => r.reduce((y, p) => Math.min(y, p[1]), Infinity)
   return a[0]![0] - b[0]![0] || minY(a) - minY(b) || signedArea(a) - signedArea(b) || compare(a[0]!, b[0]!)
 }
@@ -145,26 +146,31 @@ export function chainSegments(input: PlanSegment[], boundaryOnly = false): PlanC
   for (const junctions of [true, false]) neighbors.forEach((adj, i) => {
     if ((adj.length !== 2) === junctions) for (const j of adj) if (graph[i]!.has(j)) walk(i, j)
   })
-  const interiorPoint = (ring: PlanPoint[]): PlanPoint => {
-    const ys = [...new Set(ring.map(p => p[1]))].sort((a, b) => a - b)
-    if (ys.length < 2) return ring[0]!
-    const y = (ys[0]! + ys[1]!) * 0.5
-    const xs: number[] = []
-    for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
-      const a = ring[i]!, b = ring[j]!
-      if ((a[1] > y) !== (b[1] > y)) xs.push(a[0] + (y - a[1]) * (b[0] - a[0]) / (b[1] - a[1]))
-    }
-    if (xs.length < 2) return ring[0]!
-    xs.sort((a, b) => a - b)
-    return [(xs[0]! + xs[1]!) * 0.5, y]
+  return { polygons: nestRings(rings), segments: segments.sort(compareEdges) }
+}
+
+function interiorPoint(ring: PlanPoint[]): PlanPoint {
+  const ys = [...new Set(ring.map(p => p[1]))].sort((a, b) => a - b)
+  if (ys.length < 2) return ring[0]!
+  const y = (ys[0]! + ys[1]!) * 0.5
+  const xs: number[] = []
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const a = ring[i]!, b = ring[j]!
+    if ((a[1] > y) !== (b[1] > y)) xs.push(a[0] + (y - a[1]) * (b[0] - a[0]) / (b[1] - a[1]))
   }
-  rings.sort((a, b) => Math.abs(signedArea(b)) - Math.abs(signedArea(a)))
+  if (xs.length < 2) return ring[0]!
+  xs.sort((a, b) => a - b)
+  return [(xs[0]! + xs[1]!) * 0.5, y]
+}
+
+function nestRings(rings: readonly PlanPoint[][]): PlanPolygon[] {
+  const sorted = [...rings].sort((a, b) => Math.abs(signedArea(b)) - Math.abs(signedArea(a)))
   const polygons: PlanPolygon[] = []
   const owners: (PlanPolygon | undefined)[] = []
-  for (const [i, ring] of rings.entries()) {
+  for (const [i, ring] of sorted.entries()) {
     const sample = interiorPoint(ring)
     let parent = i - 1
-    while (parent >= 0 && !contains(rings[parent]!, sample)) parent--
+    while (parent >= 0 && !contains(sorted[parent]!, sample)) parent--
     const owner = owners[parent]
     if (owner) owner.holes.push(canonicalRing(ring, false))
     else {
@@ -173,7 +179,190 @@ export function chainSegments(input: PlanSegment[], boundaryOnly = false): PlanC
     }
   }
   for (const polygon of polygons) polygon.holes.sort(ringOrder)
-  return { polygons: polygons.sort((a, b) => ringOrder(a.outer, b.outer)), segments: segments.sort(compareEdges) }
+  return polygons.sort((a, b) => ringOrder(a.outer, b.outer))
+}
+
+function pointOnSegment(p: PlanPoint, a: PlanPoint, b: PlanPoint): boolean {
+  if (Math.hypot(p[0] - a[0], p[1] - a[1]) <= weld || Math.hypot(p[0] - b[0], p[1] - b[1]) <= weld) return true
+  return straight(a, p, b)
+}
+
+function pointOnRing(ring: readonly PlanPoint[], p: PlanPoint): boolean {
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    if (pointOnSegment(p, ring[j]!, ring[i]!)) return true
+  }
+  return false
+}
+
+function pointOnOrInside(ring: readonly PlanPoint[], p: PlanPoint): boolean {
+  return contains(ring as PlanPoint[], p) || pointOnRing(ring, p)
+}
+
+function ringBoundaryOn(a: readonly PlanPoint[], b: readonly PlanPoint[]): boolean {
+  for (let i = 0; i < a.length; i++) {
+    const u = a[i]!, v = a[(i + 1) % a.length]!
+    if (!pointOnRing(b, u)) return false
+    if (!pointOnRing(b, [(u[0] + v[0]) * 0.5, (u[1] + v[1]) * 0.5])) return false
+  }
+  return true
+}
+
+/** True when two simple closed rings trace the same boundary within `weld`. */
+function ringsCoincident(a: readonly PlanPoint[], b: readonly PlanPoint[]): boolean {
+  return ringBoundaryOn(a, b) && ringBoundaryOn(b, a)
+}
+
+function addUniqueHole(polygon: PlanPolygon, ring: PlanPoint[]): void {
+  const hole = canonicalRing(ring, false)
+  if (!polygon.holes.some(existing => ringsCoincident(existing, hole))) {
+    polygon.holes.push(hole)
+  }
+}
+
+function segmentsProperlyCross(a: PlanPoint, b: PlanPoint, c: PlanPoint, d: PlanPoint): boolean {
+  const cross = (o: PlanPoint, u: PlanPoint, v: PlanPoint) =>
+    (u[0] - o[0]) * (v[1] - o[1]) - (u[1] - o[1]) * (v[0] - o[0])
+  const tolAB = weld * Math.hypot(b[0] - a[0], b[1] - a[1])
+  const tolCD = weld * Math.hypot(d[0] - c[0], d[1] - c[1])
+  const o1 = cross(a, b, c), o2 = cross(a, b, d)
+  if (!((o1 > tolAB && o2 < -tolAB) || (o1 < -tolAB && o2 > tolAB))) return false
+  const o3 = cross(c, d, a), o4 = cross(c, d, b)
+  return (o3 > tolCD && o4 < -tolCD) || (o3 < -tolCD && o4 > tolCD)
+}
+
+/** True when `inner` lies geometrically inside `outer` with strictly smaller area. */
+function ringContainsRing(outer: readonly PlanPoint[], inner: readonly PlanPoint[]): boolean {
+  if (Math.abs(signedArea(inner)) >= Math.abs(signedArea(outer)) - weld * weld) return false
+  if (ringsCoincident(outer, inner)) return false
+  if (!contains(outer as PlanPoint[], interiorPoint(inner as PlanPoint[]))) return false
+  for (let i = 0; i < inner.length; i++) {
+    const a = inner[i]!, b = inner[(i + 1) % inner.length]!
+    if (!pointOnOrInside(outer, a)) return false
+    const mid: PlanPoint = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5]
+    if (!pointOnOrInside(outer, mid)) return false
+    for (let j = 0, k = outer.length - 1; j < outer.length; k = j++) {
+      if (segmentsProperlyCross(a, b, outer[k]!, outer[j]!)) return false
+    }
+  }
+  return true
+}
+
+/**
+ * Combine polygons assembled from individual closed instances (tagged with
+ * their originating instance `sourceId`) with polygons stitched from loose
+ * edges across open-shell instances.
+ *
+ * Processing all rings in descending area order preserves arbitrary-depth
+ * mixed concentric nesting while upholding two geometric ownership invariants:
+ * - An existing closed-instance outer ring never becomes a hole of a solid
+ *   existing polygon from a different `sourceId`, so overlapping or embedded
+ *   closed solids stay independent. When it sits directly inside a hole, it
+ *   becomes a solid island linked to that hole's ancestor chain.
+ * - An existing hole ring only re-parents to stitched rings or rings whose
+ *   ancestor chain includes its own `sourceId`, so holes re-attach cleanly
+ *   onto inserted stitched or closed islands without leaking across unrelated
+ *   overlapping solids.
+ */
+export function mergeStitchedPolygons(existing: readonly PlanSourcedPolygon[], stitched: readonly PlanPolygon[]): PlanPolygon[] {
+  if (!stitched.length) return existing.map(e => e.polygon).sort((a, b) => ringOrder(a.outer, b.outer))
+  if (!existing.length) return [...stitched].sort((a, b) => ringOrder(a.outer, b.outer))
+
+  type RingKind = 'existing_outer' | 'existing_hole' | 'stitched'
+  interface RingNode {
+    ring: PlanPoint[]
+    area: number
+    kind: RingKind
+    sourceId: number
+    solid: PlanPolygon | undefined
+    ancestorSources: Set<number>
+  }
+
+  const recordParents = (node: RingNode, parents: readonly RingNode[]) => {
+    for (const parent of parents) {
+      for (const id of parent.ancestorSources) node.ancestorSources.add(id)
+    }
+  }
+
+  const minimalContaining = (candidates: readonly RingNode[]): RingNode[] =>
+    candidates.filter(c => !candidates.some(other => other !== c && ringContainsRing(c.ring, other.ring)))
+
+  const nodes: RingNode[] = []
+  for (const { polygon: p, sourceId } of existing) {
+    nodes.push({ ring: p.outer, area: Math.abs(signedArea(p.outer)), kind: 'existing_outer', sourceId, solid: undefined, ancestorSources: new Set([sourceId]) })
+    for (const h of p.holes) {
+      nodes.push({ ring: h, area: Math.abs(signedArea(h)), kind: 'existing_hole', sourceId, solid: undefined, ancestorSources: new Set([sourceId]) })
+    }
+  }
+  for (const p of stitched) {
+    nodes.push({ ring: p.outer, area: Math.abs(signedArea(p.outer)), kind: 'stitched', sourceId: -1, solid: undefined, ancestorSources: new Set() })
+    for (const h of p.holes) {
+      nodes.push({ ring: h, area: Math.abs(signedArea(h)), kind: 'stitched', sourceId: -1, solid: undefined, ancestorSources: new Set() })
+    }
+  }
+  nodes.sort((a, b) => b.area - a.area)
+
+  const placed: RingNode[] = []
+  const result: PlanPolygon[] = []
+
+  for (const node of nodes) {
+    if (node.kind === 'existing_outer') {
+      const containing: RingNode[] = []
+      for (const candidate of placed) {
+        if (ringContainsRing(candidate.ring, node.ring)) containing.push(candidate)
+      }
+      const minimal = minimalContaining(containing)
+      const allowedSolids = minimal.filter(
+        c => c.solid !== undefined && (c.kind === 'stitched' || c.sourceId === node.sourceId),
+      )
+      if (allowedSolids.length) {
+        for (const parent of allowedSolids) addUniqueHole(parent.solid!, node.ring)
+        recordParents(node, allowedSolids)
+      } else {
+        const poly: PlanPolygon = { outer: canonicalRing(node.ring, true), holes: [] }
+        node.solid = poly
+        recordParents(node, minimal.filter(c => c.solid === undefined))
+        result.push(poly)
+      }
+    } else if (node.kind === 'existing_hole') {
+      const containing: RingNode[] = []
+      for (const candidate of placed) {
+        if ((candidate.kind === 'stitched' || candidate.ancestorSources.has(node.sourceId)) && ringContainsRing(candidate.ring, node.ring)) {
+          containing.push(candidate)
+        }
+      }
+      const minimal = minimalContaining(containing)
+      const solidParents = minimal.filter(c => c.solid !== undefined)
+      if (solidParents.length) {
+        for (const parent of solidParents) addUniqueHole(parent.solid!, node.ring)
+        recordParents(node, solidParents)
+      } else {
+        const poly: PlanPolygon = { outer: canonicalRing(node.ring, true), holes: [] }
+        node.solid = poly
+        recordParents(node, minimal)
+        result.push(poly)
+      }
+    } else {
+      const containing: RingNode[] = []
+      for (const candidate of placed) {
+        if (ringContainsRing(candidate.ring, node.ring)) containing.push(candidate)
+      }
+      const minimal = minimalContaining(containing)
+      const solidParents = minimal.filter(c => c.solid !== undefined)
+      if (solidParents.length) {
+        for (const parent of solidParents) addUniqueHole(parent.solid!, node.ring)
+        recordParents(node, solidParents)
+      } else {
+        const poly: PlanPolygon = { outer: canonicalRing(node.ring, true), holes: [] }
+        node.solid = poly
+        recordParents(node, minimal)
+        result.push(poly)
+      }
+    }
+    placed.push(node)
+  }
+
+  for (const p of result) p.holes.sort(ringOrder)
+  return result.sort((a, b) => ringOrder(a.outer, b.outer))
 }
 
 export function ringEdges(ring: PlanPoint[]): PlanSegment[] {
@@ -199,30 +388,42 @@ export function clipLine([a, b]: PlanSegment, box: PlanBounds, lo = 0, hi = 1): 
 }
 
 export function cropContours(contours: PlanContours, box: PlanBounds): PlanContours {
-  let edges = contours.polygons.flatMap(p => [p.outer, ...p.holes].flatMap(ringEdges))
-  // On each crop edge the inside intervals alternate. Pair crossings across all
-  // rings so cropped holes open into their outer and concave rings may split.
-  for (const side of [0, 1, 2, 3] as const) {
-    const axis = side % 2 as 0 | 1, limit = box[side]
-    const hits: PlanPoint[] = [], kept: PlanSegment[] = []
-    for (const [a, b] of edges) {
-      const inside = (p: PlanPoint) => side < 2 ? p[axis] > limit : p[axis] < limit
-      if (inside(a) && inside(b)) kept.push([a, b])
-      else if (inside(a) !== inside(b)) {
-        const t = (limit - a[axis]) / (b[axis] - a[axis])
-        const hit: PlanPoint = axis === 0 ? [limit, a[1] + t * (b[1] - a[1])] : [a[0] + t * (b[0] - a[0]), limit]
-        hits.push(hit)
-        kept.push([inside(a) ? a : b, hit])
+  const polygons: PlanPolygon[] = []
+  const segments: PlanSegment[] = []
+  // Crop each polygon independently so touching sibling bodies do not fuse
+  // into T-junctions when re-chaining, while each polygon's outer and holes
+  // still pair their crop-edge crossings together.
+  for (const polygon of contours.polygons) {
+    let edges = [polygon.outer, ...polygon.holes].flatMap(ringEdges)
+    // On each crop edge the inside intervals alternate. Pair crossings across all
+    // rings of this polygon so cropped holes open into their outer and concave rings may split.
+    for (const side of [0, 1, 2, 3] as const) {
+      const axis = side % 2 as 0 | 1, limit = box[side]
+      const hits: PlanPoint[] = [], kept: PlanSegment[] = []
+      for (const [a, b] of edges) {
+        const inside = (p: PlanPoint) => side < 2 ? p[axis] > limit : p[axis] < limit
+        if (inside(a) && inside(b)) kept.push([a, b])
+        else if (inside(a) !== inside(b)) {
+          const t = (limit - a[axis]) / (b[axis] - a[axis])
+          const hit: PlanPoint = axis === 0 ? [limit, a[1] + t * (b[1] - a[1])] : [a[0] + t * (b[0] - a[0]), limit]
+          hits.push(hit)
+          kept.push([inside(a) ? a : b, hit])
+        }
       }
+      hits.sort(compare)
+      for (let i = 1; i < hits.length; i += 2) kept.push([hits[i - 1]!, hits[i]!])
+      edges = kept
     }
-    hits.sort(compare)
-    for (let i = 1; i < hits.length; i += 2) kept.push([hits[i - 1]!, hits[i]!])
-    edges = kept
+    const clipped = chainSegments(edges)
+    for (const p of clipped.polygons) polygons.push(p)
+    for (const s of clipped.segments) segments.push(s)
   }
-  const clipped = chainSegments(edges)
   for (const edge of contours.segments) {
     const line = clipLine(edge, box)
-    if (line) clipped.segments.push(line)
+    if (line) segments.push(line)
   }
-  return clipped
+  return {
+    polygons: polygons.sort((a, b) => ringOrder(a.outer, b.outer)),
+    segments: segments.sort(compareEdges),
+  }
 }

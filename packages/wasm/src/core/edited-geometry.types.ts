@@ -7,7 +7,7 @@ import type { RawBatchMemory, RawLiveStats } from '../abi/raw-api.types.js'
  * save/reopen. `expressIDs`/`entityTypes` select products; omit both for the
  * full scene. Output equals a save/reopen of the same revision.
  */
-export interface IfcEditedGeometryOptions extends Omit<RenderOptions, 'diagnostics' | 'diagnosticCapacity' | 'curveQuality'> {
+export interface IfcEditedGeometryOptions extends Omit<RenderOptions, 'diagnostics' | 'diagnosticCapacity'> {
   /** Refuse unless the model is still at this content revision. */
   expectedRevision?: bigint
   /**

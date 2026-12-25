@@ -509,7 +509,6 @@ pub export fn slopifc_wasm_edit_enter(handle: u32, retain_projection: u32) i32 {
     releaseSemanticIndex(model);
     if (model.geometry_diagnostics) |report| report.destroy();
     model.geometry_diagnostics = null;
-    model.curve_quality_options = null;
     model.curve_quality_used_by_batches = false;
     model.state = .editing;
     return ok;

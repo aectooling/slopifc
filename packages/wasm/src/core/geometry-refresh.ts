@@ -89,7 +89,7 @@ function countsOf(info: RawRefreshInfo): IfcGeometryRefreshCounts {
  * 'capped'` a routed refresh discards its patch and tries a capped full
  * preparation instead.
  */
-export function refreshEditedGeometry(raw: WasmRawApi, memory: WebAssembly.Memory, handle: number, scene: IfcGeometryRefreshScene, options: IfcGeometryRefreshOptions, stats: () => IfcEditedGeometryStats, streams?: StreamHooks): IfcGeometryRefresh {
+export function refreshEditedGeometry(raw: WasmRawApi, memory: WebAssembly.Memory, handle: number, scene: IfcGeometryRefreshScene, options: IfcGeometryRefreshOptions, stats: () => IfcEditedGeometryStats, streams?: StreamHooks, beforeFullPrepare?: () => void): IfcGeometryRefresh {
   const info = raw.refresh(handle, scene.id, scene.owner, validateRefreshOptions(options))
   try {
     const counts = countsOf(info)
@@ -107,6 +107,7 @@ export function refreshEditedGeometry(raw: WasmRawApi, memory: WebAssembly.Memor
       raw.refreshDiscard(handle, info.patch, scene.owner)
       const cap = options.fullMaxRequestBytes === undefined ? DEFAULT_FULL_REFRESH_BYTES : resolveRequestCap(options.fullMaxRequestBytes)
       try {
+        beforeFullPrepare?.()
         const geometry = prepareEditedGeometry(raw, memory, handle, scene.flags, undefined, cap, info.toRevision)
         return Object.freeze({ kind: 'full' as const, owner: scene.owner, fromRenderedRevision: info.fromRevision, contentRevision: geometry.revision, reason: routed, geometry })
       } catch (error) {
