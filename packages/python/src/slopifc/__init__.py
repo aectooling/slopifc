@@ -9,9 +9,11 @@ import ctypes
 import builtins
 import functools
 import json
+import math
 import os
 import platform
 import stat
+import struct
 from array import array
 from dataclasses import dataclass
 from numbers import Integral, Real
@@ -303,14 +305,40 @@ _TYPED_TAG_BOOL = 0
 _TYPED_TAG_NUM = 1
 _TYPED_TAG_SEQ = 2
 _TYPED_TAG_OTHER = 3
+_PACK_F32 = struct.Struct("<f").pack
+_UNPACK_F32 = struct.Struct("<f").unpack
 
 
-def _typed_value_key(value, *, for_hash: bool):
+def _f32_roundtrip_float(value):
+    """Canonical Python float produced by STEP f32 serialization of ``value``."""
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return value
+    if not math.isfinite(num) or num == 0.0:
+        return num
+    try:
+        raw = _PACK_F32(num)
+    except OverflowError:
+        return num
+    f32 = _UNPACK_F32(raw)[0]
+    if f32 == 0.0:
+        return f32
+    for digits in range(1, 10):
+        candidate = float(f"{f32:.{digits}g}")
+        if _PACK_F32(candidate) == raw:
+            return candidate
+    return f32
+
+
+def _typed_value_key(value, *, for_hash: bool, is_logical: bool):
     """Canonical comparison/hash key for an item inside ``TypedValue.values``.
 
-    Separates booleans from integers/reals, aligns ``Real32`` and ``Logical``
-    wrappers with their read-back Python values, and compares ``list`` and
-    ``tuple`` aggregates structurally while keeping lists unhashable.
+    Canonicalizes non-bool numeric scalars (including NumPy scalars) to plain
+    Python ``int`` / ``float``, quantizes ``Real32`` to its STEP f32 round-trip
+    float, separates booleans from numbers, aligns ``Logical`` with read-back
+    values on ``IfcLogical``, and compares ``list`` and ``tuple`` aggregates
+    structurally while keeping lists unhashable.
     """
     t = type(value)
     if t is bool:
@@ -320,30 +348,31 @@ def _typed_value_key(value, *, for_hash: bool):
     if t is str or value is None:
         return (_TYPED_TAG_OTHER, value)
     if t is tuple:
-        return (_TYPED_TAG_SEQ, tuple(_typed_value_key(item, for_hash=for_hash) for item in value))
+        return (_TYPED_TAG_SEQ, tuple(_typed_value_key(item, for_hash=for_hash, is_logical=False) for item in value))
     if t is list:
         if for_hash:
             raise TypeError("unhashable type: 'list'")
-        return (_TYPED_TAG_SEQ, tuple(_typed_value_key(item, for_hash=False) for item in value))
-    if isinstance(value, Logical):
+        return (_TYPED_TAG_SEQ, tuple(_typed_value_key(item, for_hash=False, is_logical=False) for item in value))
+    if is_logical and isinstance(value, Logical):
         if value.value == "unknown":
             return (_TYPED_TAG_OTHER, "UNKNOWN")
         return (_TYPED_TAG_BOOL, value.value)
     if isinstance(value, Real32):
-        raw = value.value
-        return (_TYPED_TAG_NUM, float(raw) if isinstance(raw, bool) else raw)
+        return (_TYPED_TAG_NUM, _f32_roundtrip_float(value.value))
     if _NUMPY is not None and isinstance(value, _NUMPY.bool_):
         return (_TYPED_TAG_BOOL, bool(value))
     if isinstance(value, bool):
         return (_TYPED_TAG_BOOL, bool(value))
-    if isinstance(value, (Integral, Real)):
-        return (_TYPED_TAG_NUM, value)
+    if isinstance(value, Integral):
+        return (_TYPED_TAG_NUM, int(value))
+    if isinstance(value, Real):
+        return (_TYPED_TAG_NUM, float(value))
     if isinstance(value, tuple):
-        return (_TYPED_TAG_SEQ, tuple(_typed_value_key(item, for_hash=for_hash) for item in value))
+        return (_TYPED_TAG_SEQ, tuple(_typed_value_key(item, for_hash=for_hash, is_logical=False) for item in value))
     if isinstance(value, list):
         if for_hash:
             raise TypeError("unhashable type: 'list'")
-        return (_TYPED_TAG_SEQ, tuple(_typed_value_key(item, for_hash=False) for item in value))
+        return (_TYPED_TAG_SEQ, tuple(_typed_value_key(item, for_hash=False, is_logical=False) for item in value))
     return (_TYPED_TAG_OTHER, value)
 
 
@@ -365,14 +394,16 @@ class TypedValue:
         right = other.type_name.upper() if isinstance(other.type_name, str) else other.type_name
         if left != right or len(self.values) != len(other.values):
             return False
+        is_logical = left == "IFCLOGICAL"
         return (
-            tuple(_typed_value_key(item, for_hash=False) for item in self.values)
-            == tuple(_typed_value_key(item, for_hash=False) for item in other.values)
+            tuple(_typed_value_key(item, for_hash=False, is_logical=is_logical) for item in self.values)
+            == tuple(_typed_value_key(item, for_hash=False, is_logical=is_logical) for item in other.values)
         )
 
     def __hash__(self) -> int:
         name = self.type_name.upper() if isinstance(self.type_name, str) else self.type_name
-        key = tuple(_typed_value_key(item, for_hash=True) for item in self.values)
+        is_logical = name == "IFCLOGICAL"
+        key = tuple(_typed_value_key(item, for_hash=True, is_logical=is_logical) for item in self.values)
         return hash(("TypedValue", name, key))
 
 

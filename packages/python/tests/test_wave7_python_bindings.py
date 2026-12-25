@@ -468,7 +468,7 @@ def test_typed_value_normalization_case_insensitivity_and_hash_invariants():
     assert empty != single != pair != empty
     assert len({empty, single, pair}) == 3
 
-    # Logical wrappers match their read-back Python values (True, False, "UNKNOWN") and hashes.
+    # Logical wrappers match their read-back Python values on IfcLogical, not on unrelated types.
     for logical, read_back in (
         (Logical(True), True),
         (Logical(False), False),
@@ -478,6 +478,8 @@ def test_typed_value_normalization_case_insensitivity_and_hash_invariants():
         b = TypedValue("IFCLOGICAL", (read_back,))
         assert a == b and b == a
         assert hash(a) == hash(b)
+    assert TypedValue("IfcLabel", "UNKNOWN") != TypedValue("IfcLabel", Logical.UNKNOWN)
+    assert TypedValue("IfcBoolean", True) != TypedValue("IfcBoolean", Logical(True))
 
     # Booleans and integers/reals remain distinct inside TypedValue.
     assert TypedValue("IfcInteger", 1) != TypedValue("IfcInteger", True)
@@ -522,6 +524,8 @@ def test_typed_value_round_trips_across_ifc_types():
         ("LenInt", TypedValue("IfcLengthMeasure", 5)),
         ("LenF32", TypedValue("IfcLengthMeasure", Real32(5.0))),
         ("LenF32Frac", TypedValue("IfcLengthMeasure", Real32(0.1))),
+        ("LenF32Prec", TypedValue("IfcLengthMeasure", Real32(1.234567890123))),
+        ("LenF32Neg", TypedValue("IfcLengthMeasure", Real32(-1.234567890123))),
         ("Label", TypedValue("IfcLabel", "Hello")),
         ("Flag", TypedValue("IfcBoolean", True)),
         ("LogTrue", TypedValue("IfcLogical", Logical(True))),
@@ -590,7 +594,7 @@ def test_enumeration_ref_real32_logical_equality_and_hash_invariants():
         assert hash(r_np) == hash(r1)
         assert encode_value(r_np) == encode_value(r1)
 
-        # NumPy scalars inside TypedValue preserve bool/numeric separation and hash consistency.
+        # NumPy scalars inside TypedValue preserve bool/numeric separation, transitivity, and hash consistency.
         assert TypedValue("IfcBoolean", np_mod.bool_(True)) == TypedValue("IFCBOOLEAN", True)
         assert hash(TypedValue("IfcBoolean", np_mod.bool_(True))) == hash(TypedValue("IFCBOOLEAN", True))
         assert TypedValue("IfcBoolean", np_mod.bool_(True)) != TypedValue("IfcBoolean", 1)
@@ -598,6 +602,33 @@ def test_enumeration_ref_real32_logical_equality_and_hash_invariants():
         assert hash(TypedValue("IfcLengthMeasure", np_mod.float32(5.0))) == hash(TypedValue("IFCLENGTHMEASURE", 5.0))
         assert TypedValue("IfcInteger", np_mod.int64(7)) == TypedValue("IFCINTEGER", 7)
         assert hash(TypedValue("IfcInteger", np_mod.int64(7))) == hash(TypedValue("IFCINTEGER", 7))
+        big = 2**62 + 1
+        assert TypedValue("IfcInteger", np_mod.int64(big)) == TypedValue("IFCINTEGER", big)
+        assert hash(TypedValue("IfcInteger", np_mod.int64(big))) == hash(TypedValue("IFCINTEGER", big))
+        assert TypedValue("IfcInteger", np_mod.int64(big)) != TypedValue("IFCINTEGER", big + 1)
+
+        # Fractional float32 precision boundary: canonicalized to float(np.float32(0.1)) so == is transitive and hash-consistent.
+        a = TypedValue("IfcLengthMeasure", 0.1)
+        b = TypedValue("IfcLengthMeasure", np_mod.float32(0.1))
+        c = TypedValue("IfcLengthMeasure", float(np_mod.float32(0.1)))
+        assert b == c and c == b
+        assert hash(b) == hash(c)
+        assert a != b and b != a
+        assert a != c and c != a
+        table = {a: "f64", b: "f32"}
+        assert len(table) == 2
+        assert table[a] == "f64"
+        assert table[b] == "f32"
+        assert table[c] == "f32"
+        assert len({a, b, c}) == 2
+
+    # Real32 precision quantization matches STEP shortest f32 representation consistently.
+    r_prec = TypedValue("IfcLengthMeasure", Real32(1.234567890123))
+    r_round = TypedValue("IFCLENGTHMEASURE", 1.2345679)
+    assert r_prec == r_round and r_round == r_prec
+    assert hash(r_prec) == hash(r_round)
+    assert {r_prec: "hit"}[r_round] == "hit"
+    assert r_prec != TypedValue("IFCLENGTHMEASURE", 1.234567890123)
 
     with slopifc.create("IFC4") as model:
         with model.transaction() as tx:
